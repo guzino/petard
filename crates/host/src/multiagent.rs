@@ -29,9 +29,14 @@ use tokio::task::JoinHandle;
 
 /// Maximum concurrent active worker agents per coordinator turn.
 pub const MAX_CONCURRENT_WORKERS: usize = 4;
-/// Maximum rounds any single worker may execute.
-pub const MAX_WORKER_ROUNDS: u32 = 48;
-/// When this many rounds are left, a worker is told to start wrapping up.
+/// Runaway guard on worker rounds. A worker normally stops by answering; the stall
+/// detector and this ceiling only end a run that never does. See [`worker_max_rounds`].
+pub const DEFAULT_WORKER_MAX_ROUNDS: u32 = 200;
+/// Guard on the size of one worker model call (its input tokens), until worker context
+/// compaction lands. Total tokens are reported, not capped: every round re-sends the
+/// context, so a total cap would act as a round budget. See [`worker_max_context_tokens`].
+pub const DEFAULT_WORKER_MAX_CONTEXT_TOKENS: u64 = 600_000;
+/// When this many rounds are left before the ceiling, a worker is told to start wrapping up.
 const WORKER_WRAP_UP_ROUNDS: u32 = 3;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -63,15 +68,6 @@ impl AgentRole {
             "editor" | "coder" => Some(AgentRole::Editor),
             "verifier" | "tester" => Some(AgentRole::Verifier),
             _ => None,
-        }
-    }
-
-    pub fn default_max_rounds(self) -> u32 {
-        match self {
-            AgentRole::Coordinator => 24,
-            AgentRole::Debugger => 32,
-            AgentRole::Editor => 28,
-            AgentRole::Researcher | AgentRole::Verifier => 20,
         }
     }
 
@@ -155,6 +151,15 @@ pub struct AgentSummary {
     pub touched_files: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub evidence_node_ids: Vec<String>,
+    /// Why a finished worker stopped (see [`WorkerReport::stop_reason`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stop_reason: Option<String>,
+    /// The report is not the worker's own final answer.
+    #[serde(default)]
+    pub partial: bool,
+    /// Input tokens the worker used.
+    #[serde(default)]
+    pub prompt_tokens: u64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -172,6 +177,13 @@ pub struct WorkerReport {
     pub summary: String,
     pub error: Option<String>,
     pub rounds_used: u32,
+    /// Input tokens the worker's model calls used.
+    pub prompt_tokens: u64,
+    /// Why it stopped: `answered`, `cancelled`, `user_stop`, `stalled`, `round_ceiling`,
+    /// `token_ceiling` or `error`.
+    pub stop_reason: String,
+    /// True when the report is not the worker's own final answer.
+    pub partial: bool,
     pub touched_files: Vec<String>,
     pub evidence_node_ids: Vec<String>,
 }
@@ -185,6 +197,9 @@ impl WorkerReport {
             "summary": self.summary,
             "error": self.error,
             "rounds_used": self.rounds_used,
+            "prompt_tokens": self.prompt_tokens,
+            "stop_reason": self.stop_reason,
+            "partial": self.partial,
             "touched_files": self.touched_files,
             "evidence_node_ids": self.evidence_node_ids,
         })
@@ -442,6 +457,40 @@ impl MultiAgentRegistry {
         }
     }
 
+    /// Records how a finished worker ended: its stop reason, whether the report is partial,
+    /// and its token use.
+    pub fn set_outcome(
+        &mut self,
+        agent_id: &str,
+        stop_reason: &str,
+        partial: bool,
+        prompt_tokens: u64,
+    ) {
+        if let Some(a) = self.agents.iter_mut().find(|a| a.agent_id == agent_id) {
+            a.stop_reason = Some(stop_reason.to_string());
+            a.partial = partial;
+            a.prompt_tokens = prompt_tokens;
+        }
+    }
+
+    /// Marks a worker the turn end had to abort before it could report. Keeps its rounds.
+    pub fn mark_stopped_without_report(&mut self, agent_id: &str, summary: &str) {
+        self.release_workspace_write(agent_id);
+        if let Some(a) = self.agents.iter_mut().find(|a| a.agent_id == agent_id) {
+            if matches!(
+                a.status,
+                AgentRunStatus::Running | AgentRunStatus::WaitingGate
+            ) {
+                a.status = AgentRunStatus::Cancelled;
+                a.active_tool = None;
+                a.finished_at_ms = Some(now_ms());
+                a.summary = Some(summary.to_string());
+                a.stop_reason = Some("turn_end".into());
+                a.partial = true;
+            }
+        }
+    }
+
     pub fn cancel_one(&mut self, agent_id: &str) -> bool {
         if let Some(flag) = self.worker_cancels.get(agent_id) {
             flag.store(true, Ordering::SeqCst);
@@ -616,7 +665,7 @@ pub fn orchestration_tool_defs() -> Vec<Value> {
             "type": "function",
             "function": {
                 "name": "spawn_agent",
-                "description": "Spawn a specialist worker agent in the background. Roles: `debugger` (exclusive Single-Debugger Lease holder; at most one may run at a time), `researcher` (read-only static/IR/web/GitHub explorer, parallelizable), `editor` (single-writer workspace edits + build/test, no debugger), `verifier` (read-only build/test runner, no debugger). Workers cannot spawn sub-agents or call `project`.",
+                "description": "Delegate a sub-task to a specialist worker agent. By default the call blocks until the worker finishes and returns its report; several spawn_agent calls in one reply run in parallel. Set `background: true` to keep working while it runs: its report is then delivered to you automatically when it finishes (no polling needed). Workers run until they answer; there is no round budget to set. Delegate only independent or context-heavy work, and do not repeat a worker's work yourself while it runs. Roles: `debugger` (exclusive Single-Debugger Lease holder; at most one may run at a time), `researcher` (read-only static/IR/web/GitHub explorer, parallelizable), `editor` (single-writer workspace edits + build/test, no debugger), `verifier` (read-only build/test runner, no debugger). Workers cannot spawn sub-agents or call `project`.",
                 "parameters": {
                     "type": "object",
                     "properties": {
@@ -633,11 +682,9 @@ pub fn orchestration_tool_defs() -> Vec<Value> {
                             "type": "boolean",
                             "description": "Required/default true for role=debugger; rejected for all other roles. Transfers the exclusive debugger lease to this worker until it finishes or hands it back."
                         },
-                        "max_rounds": {
-                            "type": "integer",
-                            "minimum": 1,
-                            "maximum": MAX_WORKER_ROUNDS,
-                            "description": "Optional round budget for this worker. It can only raise the role's default budget, never lower it."
+                        "background": {
+                            "type": "boolean",
+                            "description": "Run without blocking (default false). The report is delivered to you automatically when the worker finishes."
                         },
                         "model_tier": {
                             "type": "string",
@@ -653,7 +700,7 @@ pub fn orchestration_tool_defs() -> Vec<Value> {
             "type": "function",
             "function": {
                 "name": "wait_agents",
-                "description": "Wait for one or more spawned worker agents to finish and return their structured reports (summary, touched files, evidence node ids, debugger lease holder).",
+                "description": "Wait for background worker agents to finish and return their reports (summary, touched files, evidence node ids, debugger lease holder). Without timeout_secs it waits until they finish. If timeout_secs passes first, the worker keeps running and is reported as `running`; waiting never cancels a worker.",
                 "parameters": {
                     "type": "object",
                     "properties": {
@@ -665,8 +712,7 @@ pub fn orchestration_tool_defs() -> Vec<Value> {
                         "timeout_secs": {
                             "type": "integer",
                             "minimum": 1,
-                            "maximum": 600,
-                            "default": 180
+                            "description": "Optional: stop waiting after this many seconds. The worker is not cancelled."
                         }
                     },
                     "required": ["agent_ids"]
@@ -677,7 +723,7 @@ pub fn orchestration_tool_defs() -> Vec<Value> {
             "type": "function",
             "function": {
                 "name": "cancel_agent",
-                "description": "Cancel a running worker agent cleanly and reclaim any workspace or debugger lease it holds.",
+                "description": "Cancel a running worker agent and reclaim any workspace or debugger lease it holds. Its partial findings are still returned.",
                 "parameters": {
                     "type": "object",
                     "properties": {
@@ -936,6 +982,12 @@ pub(crate) fn spawn_worker_task(
                 report.touched_files.clone(),
                 report.evidence_node_ids.clone(),
             );
+            reg.set_outcome(
+                &agent_id,
+                &report.stop_reason,
+                report.partial,
+                report.prompt_tokens,
+            );
             if had_lease {
                 let _ = reg.release_debugger_to(&agent_id, Some(&coord));
             }
@@ -992,6 +1044,336 @@ where
     }
 }
 
+/// Why a worker stopped. Every exit goes through [`finalize_worker`], so each one still
+/// yields a report.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum WorkerExit {
+    /// The worker replied without tool calls: its answer is the report.
+    Answered(String),
+    /// The coordinator cancelled it (`cancel_agent`).
+    Cancelled,
+    /// The user stopped the turn.
+    UserStop,
+    /// The stall detector stopped it after a warning.
+    Stalled(String),
+    /// The runaway round ceiling was reached.
+    RoundCeiling(u32),
+    /// One call's context reached the input-token ceiling.
+    TokenCeiling(u64),
+    /// A model or transport error ended the run.
+    Failed(String),
+}
+
+impl WorkerExit {
+    fn stop_reason(&self) -> &'static str {
+        match self {
+            WorkerExit::Answered(_) => "answered",
+            WorkerExit::Cancelled => "cancelled",
+            WorkerExit::UserStop => "user_stop",
+            WorkerExit::Stalled(_) => "stalled",
+            WorkerExit::RoundCeiling(_) => "round_ceiling",
+            WorkerExit::TokenCeiling(_) => "token_ceiling",
+            WorkerExit::Failed(_) => "error",
+        }
+    }
+
+    /// One line for the report: why the worker stopped.
+    fn headline(&self) -> String {
+        match self {
+            WorkerExit::Answered(_) => "Finished.".into(),
+            WorkerExit::Cancelled => "Stopped: cancelled by the coordinator.".into(),
+            WorkerExit::UserStop => "Stopped: the user stopped the turn.".into(),
+            WorkerExit::Stalled(why) => format!("Stopped: no progress ({why})."),
+            WorkerExit::RoundCeiling(n) => {
+                format!("Stopped: reached the {n}-round safety ceiling.")
+            }
+            WorkerExit::TokenCeiling(n) => {
+                format!("Stopped: its context reached the {n}-token safety ceiling.")
+            }
+            WorkerExit::Failed(e) => format!("Stopped: {e}"),
+        }
+    }
+
+    /// Exits after which one more text-only model call can still recover the findings.
+    fn wants_wrap_up_call(&self) -> bool {
+        matches!(
+            self,
+            WorkerExit::Stalled(_) | WorkerExit::RoundCeiling(_) | WorkerExit::TokenCeiling(_)
+        )
+    }
+}
+
+/// What a worker did so far, kept so that any exit can still report it.
+#[derive(Debug, Default)]
+struct WorkerProgress {
+    messages: Vec<ChatMsg>,
+    rounds_used: u32,
+    /// Input tokens over all calls (reported).
+    prompt_tokens: u64,
+    /// Input tokens of the latest call: the size of the context (capped).
+    last_prompt_tokens: u64,
+    touched_files: Vec<String>,
+    evidence_node_ids: Vec<String>,
+    /// One line per tool call: `name target -> ok|error`.
+    activity: Vec<String>,
+    /// The last non-empty text the worker wrote next to its tool calls.
+    last_note: Option<String>,
+}
+
+/// The part of a tool call's arguments worth showing in a one-line activity entry.
+fn activity_target(args: &Value) -> String {
+    for key in [
+        "path", "command", "cmd", "query", "url", "repo", "binary", "pattern", "expr",
+    ] {
+        if let Some(v) = args.get(key).and_then(Value::as_str) {
+            let mut s: String = v.chars().take(100).collect();
+            if v.chars().count() > 100 {
+                s.push('…');
+            }
+            if let (Some(a), Some(b)) = (
+                args.get("start_line").and_then(Value::as_u64),
+                args.get("end_line").and_then(Value::as_u64),
+            ) {
+                s.push_str(&format!(":{a}-{b}"));
+            }
+            return s;
+        }
+    }
+    let raw = args.to_string();
+    if raw == "{}" || raw == "null" {
+        return String::new();
+    }
+    let mut s: String = raw.chars().take(80).collect();
+    if raw.chars().count() > 80 {
+        s.push('…');
+    }
+    s
+}
+
+/// A report built from the transcript alone, for exits where no model call is possible.
+fn local_report(exit: &WorkerExit, p: &WorkerProgress) -> String {
+    const SHOWN: usize = 25;
+    let mut out = exit.headline();
+    if let Some(note) = p.last_note.as_deref() {
+        out.push_str("\n\nLast notes from the worker:\n");
+        out.push_str(note.trim());
+    }
+    if p.activity.is_empty() {
+        out.push_str("\n\nIt made no tool calls.");
+    } else {
+        let skip = p.activity.len().saturating_sub(SHOWN);
+        out.push_str(&format!(
+            "\n\nWhat it did ({} tool call(s){}):",
+            p.activity.len(),
+            if skip > 0 {
+                format!(", last {SHOWN} shown")
+            } else {
+                String::new()
+            }
+        ));
+        for line in &p.activity[skip..] {
+            out.push_str("\n- ");
+            out.push_str(line);
+        }
+    }
+    if !p.touched_files.is_empty() {
+        out.push_str(&format!(
+            "\n\nFiles written: {}",
+            p.touched_files.join(", ")
+        ));
+    }
+    out
+}
+
+fn wrap_up_prompt(exit: &WorkerExit) -> String {
+    format!(
+        "{} You cannot call any more tools. Reply now with your structured findings so far: \
+         what you established (with exact file:line citations and evidence), what you suspect \
+         but did not verify, and the next steps you would take.",
+        exit.headline()
+    )
+}
+
+/// The runaway ceiling on worker rounds. Workers normally stop by answering; this only ends
+/// a loop that never does. `PETARD_WORKER_MAX_ROUNDS` overrides it.
+pub fn worker_max_rounds() -> u32 {
+    std::env::var("PETARD_WORKER_MAX_ROUNDS")
+        .ok()
+        .and_then(|v| v.trim().parse::<u32>().ok())
+        .filter(|n| *n > 0)
+        .unwrap_or(DEFAULT_WORKER_MAX_ROUNDS)
+}
+
+/// The ceiling on one worker call's input tokens. `PETARD_WORKER_MAX_CONTEXT_TOKENS`
+/// overrides it.
+pub fn worker_max_context_tokens() -> u64 {
+    std::env::var("PETARD_WORKER_MAX_CONTEXT_TOKENS")
+        .ok()
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .filter(|n| *n > 0)
+        .unwrap_or(DEFAULT_WORKER_MAX_CONTEXT_TOKENS)
+}
+
+/// Tools that change the debug target or the workspace. After one of them, earlier reads
+/// can return something new, so the stall detector starts over.
+fn changes_state(tool: &str) -> bool {
+    matches!(
+        tool,
+        "launch"
+            | "attach"
+            | "stop"
+            | "detach"
+            | "reset"
+            | "continue"
+            | "step"
+            | "step_over"
+            | "select_target"
+            | "select_thread"
+            | "set_breakpoint"
+            | "remove_breakpoint"
+            | "write_memory"
+            | "set_regs"
+            | "restore_snapshot"
+            | "workspace_write"
+            | "workspace_patch"
+            | "exec_build"
+            | "exec_test"
+            | "run_binary"
+            | "project"
+    )
+}
+
+/// A hash of a tool result for the stall detector, ignoring fields that change on every
+/// call (timings, timestamps, sequence numbers), so only a real change in content counts.
+pub fn result_fingerprint(result: &Value) -> u64 {
+    use std::hash::{Hash, Hasher};
+    fn volatile(key: &str) -> bool {
+        key.ends_with("_ms")
+            || key.ends_with("_ns")
+            || key.ends_with("_at")
+            || matches!(
+                key,
+                "ts" | "timestamp" | "time" | "elapsed" | "duration" | "took" | "seq" | "epoch"
+            )
+    }
+    fn strip(v: &Value) -> Value {
+        match v {
+            Value::Object(m) => Value::Object(
+                m.iter()
+                    .filter(|(k, _)| !volatile(k))
+                    .map(|(k, v)| (k.clone(), strip(v)))
+                    .collect(),
+            ),
+            Value::Array(a) => Value::Array(a.iter().map(strip).collect()),
+            other => other.clone(),
+        }
+    }
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    strip(result).to_string().hash(&mut h);
+    h.finish()
+}
+
+/// What the stall detector concluded about one round of tool calls.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum StallVerdict {
+    Progress,
+    /// First stall: tell the model to change approach or report.
+    Warn(String),
+    /// Stalled again after the warning: stop.
+    Stalled(String),
+}
+
+/// Spots an agent that keeps calling tools without learning anything new: the same calls
+/// round after round, or many rounds of calls it has already made. Progress is measured,
+/// not rounds counted.
+#[derive(Debug, Default)]
+pub struct StallDetector {
+    seen: std::collections::HashSet<String>,
+    last_round: Option<Vec<String>>,
+    identical_streak: u32,
+    stale_streak: u32,
+    warned: bool,
+}
+
+impl StallDetector {
+    /// Rounds in a row with exactly the same calls.
+    pub const IDENTICAL_ROUNDS: u32 = 3;
+    /// Rounds in a row whose calls were all made before.
+    pub const STALE_ROUNDS: u32 = 6;
+
+    fn signature(name: &str, args: &Value, result: u64) -> String {
+        format!("{name} {args} #{result:016x}")
+    }
+
+    /// Feeds one round's tool calls: (name, args, [`result_fingerprint`] of the result).
+    /// A call that returns something new is progress even when its arguments repeat, so
+    /// re-running a build or a log command after a change is never a stall.
+    pub fn observe<'a>(
+        &mut self,
+        calls: impl IntoIterator<Item = (&'a str, &'a Value, u64)>,
+    ) -> StallVerdict {
+        let mut round: Vec<String> = calls
+            .into_iter()
+            .map(|(n, a, r)| Self::signature(n, a, r))
+            .collect();
+        if round.is_empty() {
+            return StallVerdict::Progress;
+        }
+        round.sort();
+        // Stepping, continuing, writing memory or files, building: the target or workspace
+        // changed, so repeating an earlier read is new information again.
+        if round
+            .iter()
+            .any(|sig| changes_state(sig.split(' ').next().unwrap_or("")))
+        {
+            self.seen.clear();
+            self.seen.extend(round.iter().cloned());
+            self.last_round = Some(round);
+            self.identical_streak = 0;
+            self.stale_streak = 0;
+            return StallVerdict::Progress;
+        }
+        let identical = self.last_round.as_ref() == Some(&round);
+        self.identical_streak = if identical {
+            self.identical_streak + 1
+        } else {
+            1
+        };
+        let mut new = false;
+        for sig in &round {
+            new |= self.seen.insert(sig.clone());
+        }
+        self.stale_streak = if new { 0 } else { self.stale_streak + 1 };
+        self.last_round = Some(round);
+
+        let why = if self.identical_streak >= Self::IDENTICAL_ROUNDS {
+            format!(
+                "the same tool calls {} rounds in a row",
+                self.identical_streak
+            )
+        } else if self.stale_streak >= Self::STALE_ROUNDS {
+            format!(
+                "{} rounds in a row repeating calls it had already made",
+                self.stale_streak
+            )
+        } else {
+            return StallVerdict::Progress;
+        };
+        self.identical_streak = 0;
+        self.stale_streak = 0;
+        if self.warned {
+            StallVerdict::Stalled(why)
+        } else {
+            self.warned = true;
+            StallVerdict::Warn(format!(
+                "You are not making progress: {why}, with the same results. \
+                 Either try a different approach (another file, command or hypothesis), \
+                 or stop calling tools and report your findings now."
+            ))
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn run_worker_turn(
     control: &str,
@@ -1010,28 +1392,6 @@ async fn run_worker_turn(
     workspace_hint: &str,
     constraints_prompt: &str,
 ) -> WorkerReport {
-    let is_cancelled =
-        || parent_cancel.load(Ordering::SeqCst) || worker_cancel.load(Ordering::SeqCst);
-    let mut touched_files: Vec<String> = Vec::new();
-    let mut evidence_node_ids: Vec<String> = Vec::new();
-    let mut rounds_used: u32 = 0;
-
-    let mut client = match turn::mcp_handshake(control, worker_cancel).await {
-        Ok((c, _)) => c,
-        Err(e) => {
-            return WorkerReport {
-                agent_id: agent_id.to_string(),
-                role: role.as_str().to_string(),
-                status: "failed".into(),
-                summary: format!("Worker failed to connect to control MCP: {e:#}"),
-                error: Some(format!("{e:#}")),
-                rounds_used: 0,
-                touched_files,
-                evidence_node_ids,
-            };
-        }
-    };
-
     let sys = worker_system_prompt(
         role,
         agent_id,
@@ -1039,22 +1399,175 @@ async fn run_worker_turn(
         workspace_hint,
         constraints_prompt,
     );
-    let mut messages = vec![ChatMsg::system(sys), ChatMsg::user(task.to_string())];
+    let mut progress = WorkerProgress {
+        messages: vec![ChatMsg::system(sys), ChatMsg::user(task.to_string())],
+        ..WorkerProgress::default()
+    };
+    let exit = drive_worker(
+        control,
+        state,
+        chat_msg,
+        parent_cancel,
+        worker_cancel,
+        model_cfg,
+        all_openai_tools,
+        agent_id,
+        role,
+        max_rounds,
+        &mut progress,
+    )
+    .await;
+    finalize_worker(
+        state,
+        chat_msg,
+        parent_cancel,
+        worker_cancel,
+        model_cfg,
+        all_openai_tools,
+        agent_id,
+        role,
+        exit,
+        progress,
+    )
+    .await
+}
 
-    for round in 0..max_rounds {
-        if is_cancelled() {
-            return WorkerReport {
-                agent_id: agent_id.to_string(),
-                role: role.as_str().to_string(),
-                status: "cancelled".into(),
-                summary: "Cancelled by coordinator or user stop.".into(),
-                error: None,
-                rounds_used,
-                touched_files,
-                evidence_node_ids,
-            };
+/// Turns any worker exit into a report. Nothing the worker learned is thrown away: an
+/// answer is the report; a stall or ceiling gets one text-only call to write up findings;
+/// cancels, stops and errors get a report rebuilt from the transcript.
+#[allow(clippy::too_many_arguments)]
+async fn finalize_worker(
+    state: &Arc<Mutex<HostState>>,
+    chat_msg: u64,
+    parent_cancel: &Arc<AtomicBool>,
+    worker_cancel: &Arc<AtomicBool>,
+    model_cfg: &ModelConfig,
+    all_openai_tools: &[Value],
+    agent_id: &str,
+    role: AgentRole,
+    exit: WorkerExit,
+    mut p: WorkerProgress,
+) -> WorkerReport {
+    let mut report = WorkerReport {
+        agent_id: agent_id.to_string(),
+        role: role.as_str().to_string(),
+        status: "completed".into(),
+        summary: String::new(),
+        error: None,
+        rounds_used: p.rounds_used,
+        prompt_tokens: p.prompt_tokens,
+        stop_reason: exit.stop_reason().to_string(),
+        partial: true,
+        touched_files: std::mem::take(&mut p.touched_files),
+        evidence_node_ids: std::mem::take(&mut p.evidence_node_ids),
+    };
+    if let WorkerExit::Answered(text) = &exit {
+        report.summary = text.clone();
+        report.partial = false;
+        return report;
+    }
+
+    let mut written: Option<String> = None;
+    let cancelled = || parent_cancel.load(Ordering::SeqCst) || worker_cancel.load(Ordering::SeqCst);
+    if exit.wants_wrap_up_call() && !cancelled() {
+        p.messages.push(ChatMsg::user(wrap_up_prompt(&exit)));
+        let tools = filter_tools_for_role(all_openai_tools, role, false, false, false);
+        let started = std::time::Instant::now();
+        if let Ok(outcome) = cancellable_worker(
+            parent_cancel,
+            worker_cancel,
+            provider::chat_completions_text_only(model_cfg, &p.messages, &tools),
+        )
+        .await
+        {
+            {
+                let mut st = state.lock().await;
+                crate::worker_chat::round(
+                    &mut st,
+                    agent_id,
+                    chat_msg,
+                    p.rounds_used,
+                    &outcome,
+                    false,
+                    started.elapsed().as_millis() as u64,
+                );
+            }
+            written = outcome
+                .message
+                .content
+                .map(|c| c.trim().to_string())
+                .filter(|c| !c.is_empty());
         }
-        rounds_used = round + 1;
+    }
+
+    report.summary = match written {
+        Some(text) => format!(
+            "{text}\n\n_{} These findings may be incomplete; the worker can be resumed._",
+            exit.headline()
+        ),
+        None => local_report(&exit, &p),
+    };
+    match &exit {
+        WorkerExit::Cancelled | WorkerExit::UserStop => report.status = "cancelled".into(),
+        WorkerExit::Failed(e) => {
+            report.error = Some(e.clone());
+            if p.activity.is_empty() && p.last_note.is_none() {
+                report.status = "failed".into();
+            }
+        }
+        _ => {}
+    }
+    report
+}
+
+/// The worker's model/tool loop. Returns why it stopped; `progress` keeps everything it did.
+#[allow(clippy::too_many_arguments)]
+async fn drive_worker(
+    control: &str,
+    state: &Arc<Mutex<HostState>>,
+    chat_msg: u64,
+    parent_cancel: &Arc<AtomicBool>,
+    worker_cancel: &Arc<AtomicBool>,
+    model_cfg: &ModelConfig,
+    all_openai_tools: &[Value],
+    agent_id: &str,
+    role: AgentRole,
+    max_rounds: u32,
+    p: &mut WorkerProgress,
+) -> WorkerExit {
+    let cancel_exit = || {
+        if parent_cancel.load(Ordering::SeqCst) {
+            Some(WorkerExit::UserStop)
+        } else if worker_cancel.load(Ordering::SeqCst) {
+            Some(WorkerExit::Cancelled)
+        } else {
+            None
+        }
+    };
+    let max_context = worker_max_context_tokens();
+    let mut stall = StallDetector::default();
+
+    let mut client = match turn::mcp_handshake(control, worker_cancel).await {
+        Ok((c, _)) => c,
+        Err(e) => {
+            return cancel_exit().unwrap_or_else(|| {
+                WorkerExit::Failed(format!("could not connect to control MCP: {e:#}"))
+            });
+        }
+    };
+
+    loop {
+        if let Some(exit) = cancel_exit() {
+            return exit;
+        }
+        if p.rounds_used >= max_rounds {
+            return WorkerExit::RoundCeiling(max_rounds);
+        }
+        if p.last_prompt_tokens >= max_context {
+            return WorkerExit::TokenCeiling(max_context);
+        }
+        p.rounds_used += 1;
+        let rounds_used = p.rounds_used;
         let (cur_lease, can_write) = {
             let mut st = state.lock().await;
             let flags = if let Ok(mut reg) = st.multiagent.lock() {
@@ -1072,43 +1585,27 @@ async fn run_worker_turn(
         let worker_tools =
             filter_tools_for_role(all_openai_tools, role, cur_lease, can_write, false);
         if let Some(note) = budget_warning(rounds_used, max_rounds) {
-            messages.push(ChatMsg::user(note));
+            p.messages.push(ChatMsg::user(note));
         }
 
         let round_started = std::time::Instant::now();
         let outcome = match cancellable_worker(
             parent_cancel,
             worker_cancel,
-            provider::chat_completions(model_cfg, &messages, &worker_tools),
+            provider::chat_completions(model_cfg, &p.messages, &worker_tools),
         )
         .await
         {
             Ok(o) => o,
             Err(e) => {
-                if is_cancelled() {
-                    return WorkerReport {
-                        agent_id: agent_id.to_string(),
-                        role: role.as_str().to_string(),
-                        status: "cancelled".into(),
-                        summary: "Cancelled during model call.".into(),
-                        error: None,
-                        rounds_used,
-                        touched_files,
-                        evidence_node_ids,
-                    };
-                }
-                return WorkerReport {
-                    agent_id: agent_id.to_string(),
-                    role: role.as_str().to_string(),
-                    status: "failed".into(),
-                    summary: format!("Worker model call failed: {e:#}"),
-                    error: Some(format!("{e:#}")),
-                    rounds_used,
-                    touched_files,
-                    evidence_node_ids,
-                };
+                return cancel_exit()
+                    .unwrap_or_else(|| WorkerExit::Failed(format!("model call failed: {e:#}")));
             }
         };
+        if let Some(u) = outcome.usage.as_ref() {
+            p.last_prompt_tokens = u64::from(u.prompt_tokens);
+            p.prompt_tokens = p.prompt_tokens.saturating_add(p.last_prompt_tokens);
+        }
 
         let tool_calls = provider::extract_tool_calls(&outcome.message);
         {
@@ -1123,36 +1620,25 @@ async fn run_worker_turn(
                 round_started.elapsed().as_millis() as u64,
             );
         }
+        let text = outcome
+            .message
+            .content
+            .as_deref()
+            .map(str::trim)
+            .filter(|c| !c.is_empty())
+            .map(str::to_string);
         if tool_calls.is_empty() {
-            let final_summary = outcome
-                .message
-                .content
-                .unwrap_or_else(|| "Completed.".into());
-            return WorkerReport {
-                agent_id: agent_id.to_string(),
-                role: role.as_str().to_string(),
-                status: "completed".into(),
-                summary: final_summary,
-                error: None,
-                rounds_used,
-                touched_files,
-                evidence_node_ids,
-            };
+            return WorkerExit::Answered(text.unwrap_or_else(|| "Completed.".into()));
         }
-        messages.push(outcome.message);
+        if text.is_some() {
+            p.last_note = text;
+        }
+        p.messages.push(outcome.message);
+        let mut observed: Vec<(String, Value, u64)> = Vec::with_capacity(tool_calls.len());
 
         for (call_id, name, args, _extra) in tool_calls {
-            if is_cancelled() {
-                return WorkerReport {
-                    agent_id: agent_id.to_string(),
-                    role: role.as_str().to_string(),
-                    status: "cancelled".into(),
-                    summary: "Cancelled during tool execution.".into(),
-                    error: None,
-                    rounds_used,
-                    touched_files,
-                    evidence_node_ids,
-                };
+            if let Some(exit) = cancel_exit() {
+                return exit;
             }
             let step_id = if call_id.is_empty() {
                 format!("wcall_{rounds_used}_{name}")
@@ -1215,19 +1701,12 @@ async fn run_worker_turn(
                 )
                 .await
                 {
-                    Err(_) if is_cancelled() => {
-                        return WorkerReport {
-                            agent_id: agent_id.to_string(),
-                            role: role.as_str().to_string(),
-                            status: "cancelled".into(),
-                            summary: "Cancelled while waiting on gate.".into(),
-                            error: None,
-                            rounds_used,
-                            touched_files,
-                            evidence_node_ids,
-                        };
+                    Err(e) => {
+                        if let Some(exit) = cancel_exit() {
+                            return exit;
+                        }
+                        json!({ "ok": false, "error": format!("gate error: {e:#}") })
                     }
-                    Err(e) => json!({ "ok": false, "error": format!("gate error: {e:#}") }),
                     Ok(false) => json!({
                         "ok": false,
                         "rejected": true,
@@ -1259,12 +1738,22 @@ async fn run_worker_turn(
                 }
             };
 
+            let ok = result.get("ok").and_then(Value::as_bool) != Some(false);
+            observed.push((name.clone(), args.clone(), result_fingerprint(&result)));
+            let target = activity_target(&args);
+            p.activity.push(format!(
+                "{name}{}{} -> {}",
+                if target.is_empty() { "" } else { " " },
+                target,
+                if ok { "ok" } else { "error" }
+            ));
+            // Only a write that reports success counts as a file written.
             if matches!(name.as_str(), "workspace_write" | "workspace_patch")
                 && result.get("ok").and_then(Value::as_bool) == Some(true)
             {
-                if let Some(p) = args.get("path").and_then(Value::as_str) {
-                    if !touched_files.iter().any(|x| x == p) {
-                        touched_files.push(p.to_string());
+                if let Some(path) = args.get("path").and_then(Value::as_str) {
+                    if !p.touched_files.iter().any(|x| x == path) {
+                        p.touched_files.push(path.to_string());
                     }
                 }
             }
@@ -1273,8 +1762,8 @@ async fn run_worker_turn(
                 .or_else(|| result.pointer("/structuredContent/node_id"))
                 .and_then(Value::as_str)
             {
-                if !evidence_node_ids.iter().any(|x| x == node_id) {
-                    evidence_node_ids.push(node_id.to_string());
+                if !p.evidence_node_ids.iter().any(|x| x == node_id) {
+                    p.evidence_node_ids.push(node_id.to_string());
                 }
             }
             {
@@ -1294,113 +1783,28 @@ async fn run_worker_turn(
             } else {
                 call_id
             };
-            messages.push(ChatMsg::tool_result(id, content));
+            p.messages.push(ChatMsg::tool_result(id, content));
         }
-    }
 
-    // Out of rounds. Rather than throw away everything the worker learned, give it one
-    // last text-only round to report its findings so far.
-    let exhausted =
-        format!("Worker `{agent_id}` reached its {max_rounds}-round budget without completing.");
-    if is_cancelled() {
-        return WorkerReport {
-            agent_id: agent_id.to_string(),
-            role: role.as_str().to_string(),
-            status: "cancelled".into(),
-            summary: "Cancelled by coordinator or user stop.".into(),
-            error: None,
-            rounds_used,
-            touched_files,
-            evidence_node_ids,
-        };
-    }
-    messages.push(ChatMsg::user(budget_exhausted_prompt(max_rounds)));
-    let worker_tools = filter_tools_for_role(all_openai_tools, role, false, false, false);
-    let round_started = std::time::Instant::now();
-    let wrap_up = cancellable_worker(
-        parent_cancel,
-        worker_cancel,
-        provider::chat_completions_text_only(model_cfg, &messages, &worker_tools),
-    )
-    .await;
-    let summary = match wrap_up {
-        Ok(outcome) => {
-            {
-                let mut st = state.lock().await;
-                crate::worker_chat::round(
-                    &mut st,
-                    agent_id,
-                    chat_msg,
-                    rounds_used,
-                    &outcome,
-                    false,
-                    round_started.elapsed().as_millis() as u64,
-                );
-            }
-            outcome
-                .message
-                .content
-                .map(|c| c.trim().to_string())
-                .filter(|c| !c.is_empty())
+        match stall.observe(observed.iter().map(|(n, a, r)| (n.as_str(), a, *r))) {
+            StallVerdict::Progress => {}
+            StallVerdict::Warn(note) => p.messages.push(ChatMsg::user(note)),
+            StallVerdict::Stalled(why) => return WorkerExit::Stalled(why),
         }
-        Err(_) => None,
-    };
-    match summary {
-        Some(text) => WorkerReport {
-            agent_id: agent_id.to_string(),
-            role: role.as_str().to_string(),
-            status: "completed".into(),
-            summary: format!(
-                "{text}\n\n_Stopped at its {max_rounds}-round budget; these findings may be incomplete._"
-            ),
-            error: None,
-            rounds_used,
-            touched_files,
-            evidence_node_ids,
-        },
-        None if is_cancelled() => WorkerReport {
-            agent_id: agent_id.to_string(),
-            role: role.as_str().to_string(),
-            status: "cancelled".into(),
-            summary: "Cancelled during model call.".into(),
-            error: None,
-            rounds_used,
-            touched_files,
-            evidence_node_ids,
-        },
-        None => WorkerReport {
-            agent_id: agent_id.to_string(),
-            role: role.as_str().to_string(),
-            status: "failed".into(),
-            summary: String::new(),
-            error: Some(exhausted),
-            rounds_used,
-            touched_files,
-            evidence_node_ids,
-        },
     }
 }
 
-/// A note for the worker when its round budget is nearly spent, so it reports in time
-/// instead of being cut off mid-investigation. Sent once, `WORKER_WRAP_UP_ROUNDS` rounds
-/// before the end.
+/// A note for the worker when the round ceiling is near, so it reports in time instead of
+/// being cut off. Sent once, `WORKER_WRAP_UP_ROUNDS` rounds before the ceiling.
 fn budget_warning(round: u32, max_rounds: u32) -> Option<String> {
     if max_rounds <= WORKER_WRAP_UP_ROUNDS || round != max_rounds - WORKER_WRAP_UP_ROUNDS + 1 {
         return None;
     }
     Some(format!(
-        "Round budget: this is round {round} of {max_rounds}, so you have {WORKER_WRAP_UP_ROUNDS} rounds left including this one. \
+        "Safety ceiling: this is round {round} of at most {max_rounds}, so you have {WORKER_WRAP_UP_ROUNDS} rounds left including this one. \
          Finish only the most important remaining check, then reply without tool calls with your structured findings \
          (exact file:line citations, evidence, and what is still unverified)."
     ))
-}
-
-fn budget_exhausted_prompt(max_rounds: u32) -> String {
-    format!(
-        "You have used all {max_rounds} rounds and cannot call any more tools. \
-         Reply now with your structured findings so far: what you established (with exact file:line citations and evidence), \
-         what you suspect but did not verify, and the next steps you would take."
-    )
 }
 
 fn now_ms() -> u64 {
@@ -1449,40 +1853,190 @@ mod tests {
     }
 
     #[test]
-    fn worker_budgets_leave_room_for_real_investigations() {
-        for role in [
-            AgentRole::Debugger,
-            AgentRole::Researcher,
-            AgentRole::Editor,
-            AgentRole::Verifier,
-        ] {
-            assert!(role.default_max_rounds() >= 20, "{role:?}");
-            assert!(role.default_max_rounds() <= MAX_WORKER_ROUNDS, "{role:?}");
-        }
-        let spawn = orchestration_tool_defs()
-            .into_iter()
-            .find(|t| t.pointer("/function/name") == Some(&json!("spawn_agent")))
-            .unwrap();
-        assert_eq!(
-            spawn.pointer("/function/parameters/properties/max_rounds/maximum"),
-            Some(&json!(MAX_WORKER_ROUNDS))
-        );
+    fn workers_have_no_round_budget_only_a_high_ceiling() {
+        const { assert!(DEFAULT_WORKER_MAX_ROUNDS >= 200) };
+        const { assert!(DEFAULT_WORKER_MAX_CONTEXT_TOKENS >= 200_000) };
+        let defs = orchestration_tool_defs();
+        let def = |name: &str| {
+            defs.iter()
+                .find(|t| t.pointer("/function/name") == Some(&json!(name)))
+                .cloned()
+                .unwrap()
+        };
+        let spawn = def("spawn_agent");
+        let props = spawn.pointer("/function/parameters/properties").unwrap();
+        assert!(props.get("max_rounds").is_none(), "no round budget to set");
+        assert_eq!(props.pointer("/background/type"), Some(&json!("boolean")));
+        let desc = spawn["function"]["description"].as_str().unwrap();
+        assert!(desc.contains("blocks until the worker finishes"), "{desc}");
+        let wait = def("wait_agents");
+        let desc = wait["function"]["description"].as_str().unwrap();
+        assert!(desc.contains("never cancels"), "{desc}");
+        assert!(wait
+            .pointer("/function/parameters/properties/timeout_secs/maximum")
+            .is_none());
     }
 
     #[test]
-    fn budget_warning_fires_once_before_the_last_rounds() {
+    fn budget_warning_fires_once_before_the_ceiling() {
         let warned: Vec<u32> = (1..=20)
             .filter(|r| budget_warning(*r, 20).is_some())
             .collect();
         assert_eq!(warned, vec![18]);
         let note = budget_warning(18, 20).unwrap();
-        assert!(note.contains("round 18 of 20") && note.contains("3 rounds left"));
+        assert!(note.contains("round 18 of at most 20") && note.contains("3 rounds left"));
         assert!(!note.contains("  "), "no stray indentation: {note}");
-        // Tiny budgets get no warning; the wrap-up prompt still covers them.
         assert!((1..=3).all(|r| budget_warning(r, 3).is_none()));
-        let wrap = budget_exhausted_prompt(20);
-        assert!(wrap.contains("all 20 rounds") && wrap.contains("file:line"));
-        assert!(!wrap.contains("  "));
+    }
+
+    #[test]
+    fn stall_detector_warns_then_stops_on_identical_rounds() {
+        let mut d = StallDetector::default();
+        let args = json!({ "path": "util/netevent.c" });
+        let round = || vec![("workspace_read", &args, 7)];
+        assert_eq!(d.observe(round()), StallVerdict::Progress);
+        assert_eq!(d.observe(round()), StallVerdict::Progress);
+        let StallVerdict::Warn(note) = d.observe(round()) else {
+            panic!("third identical round should warn");
+        };
+        assert!(
+            note.contains("3 rounds in a row") && note.contains("report"),
+            "{note}"
+        );
+        assert_eq!(d.observe(round()), StallVerdict::Progress);
+        assert_eq!(d.observe(round()), StallVerdict::Progress);
+        assert!(matches!(d.observe(round()), StallVerdict::Stalled(_)));
+    }
+
+    #[test]
+    fn stall_detector_counts_repeated_calls_not_rounds() {
+        // A long run that keeps reading new places is progress, however many rounds.
+        let mut d = StallDetector::default();
+        for i in 0..300 {
+            let args = json!({ "path": format!("f{i}.c") });
+            assert_eq!(
+                d.observe(vec![("workspace_read", &args, 7)]),
+                StallVerdict::Progress
+            );
+        }
+        // Cycling through calls it has already made, in different orders, is not.
+        let a = json!({ "path": "f1.c" });
+        let b = json!({ "path": "f2.c" });
+        let mut verdicts = Vec::new();
+        for i in 0..6 {
+            let round = if i % 2 == 0 {
+                vec![("workspace_read", &a, 7)]
+            } else {
+                vec![("workspace_read", &b, 7)]
+            };
+            verdicts.push(d.observe(round));
+        }
+        assert!(
+            matches!(verdicts.last(), Some(StallVerdict::Warn(_))),
+            "{verdicts:?}"
+        );
+        // A round with no tool calls never counts.
+        assert_eq!(d.observe(Vec::new()), StallVerdict::Progress);
+    }
+
+    #[test]
+    fn stepping_through_code_is_never_a_stall() {
+        let mut d = StallDetector::default();
+        let none = json!({});
+        let regs = json!({ "thread": 1 });
+        for _ in 0..50 {
+            assert_eq!(d.observe(vec![("step", &none, 1)]), StallVerdict::Progress);
+            assert_eq!(
+                d.observe(vec![("get_regs", &regs, 2)]),
+                StallVerdict::Progress
+            );
+        }
+        // Without a state change in between, the same read is a repeat.
+        assert_eq!(
+            d.observe(vec![("get_regs", &regs, 2)]),
+            StallVerdict::Progress
+        );
+        assert!(matches!(
+            d.observe(vec![("get_regs", &regs, 2)]),
+            StallVerdict::Warn(_)
+        ));
+    }
+
+    #[test]
+    fn a_repeated_call_with_new_output_is_progress() {
+        // Re-running the same terminal, sweep or test command is fine while its output
+        // changes; only the same call with the same output repeats.
+        let mut d = StallDetector::default();
+        let args = json!({ "command": "make check" });
+        for i in 0..50u64 {
+            assert_eq!(
+                d.observe(vec![("terminal", &args, i)]),
+                StallVerdict::Progress
+            );
+        }
+        assert_eq!(
+            d.observe(vec![("terminal", &args, 49)]),
+            StallVerdict::Progress
+        );
+        assert!(matches!(
+            d.observe(vec![("terminal", &args, 49)]),
+            StallVerdict::Warn(_)
+        ));
+    }
+
+    #[test]
+    fn result_fingerprint_ignores_timings() {
+        let a = json!({ "ok": true, "output": "PASS", "elapsed_ms": 12, "meta": { "ts": 1 } });
+        let b = json!({ "ok": true, "output": "PASS", "elapsed_ms": 99, "meta": { "ts": 2 } });
+        let c = json!({ "ok": true, "output": "FAIL", "elapsed_ms": 12, "meta": { "ts": 1 } });
+        assert_eq!(result_fingerprint(&a), result_fingerprint(&b));
+        assert_ne!(result_fingerprint(&a), result_fingerprint(&c));
+    }
+
+    #[test]
+    fn local_report_keeps_what_the_worker_did() {
+        let p = WorkerProgress {
+            rounds_used: 18,
+            last_note: Some("Suspect comm_timer_delete frees a live event.".into()),
+            activity: (0..30)
+                .map(|i| format!("workspace_read util/netevent.c:{i}-{} -> ok", i + 10))
+                .collect(),
+            touched_files: vec!["notes.md".into()],
+            ..WorkerProgress::default()
+        };
+        let text = local_report(&WorkerExit::Cancelled, &p);
+        assert!(
+            text.starts_with("Stopped: cancelled by the coordinator."),
+            "{text}"
+        );
+        assert!(text.contains("Suspect comm_timer_delete"), "{text}");
+        assert!(text.contains("30 tool call(s), last 25 shown"), "{text}");
+        assert!(text.contains("util/netevent.c:29-39 -> ok"), "{text}");
+        assert!(
+            !text.contains("util/netevent.c:4-14"),
+            "oldest entries are trimmed"
+        );
+        assert!(text.contains("Files written: notes.md"), "{text}");
+
+        let empty = local_report(&WorkerExit::UserStop, &WorkerProgress::default());
+        assert!(empty.contains("the user stopped the turn") && empty.contains("no tool calls"));
+    }
+
+    #[test]
+    fn exits_map_to_stop_reasons_and_wrap_up_calls() {
+        assert_eq!(WorkerExit::Answered("x".into()).stop_reason(), "answered");
+        assert_eq!(WorkerExit::RoundCeiling(200).stop_reason(), "round_ceiling");
+        assert!(WorkerExit::Stalled("loop".into()).wants_wrap_up_call());
+        assert!(WorkerExit::TokenCeiling(3).wants_wrap_up_call());
+        // A cancel or stop must not wait on another model call.
+        assert!(!WorkerExit::Cancelled.wants_wrap_up_call());
+        assert!(!WorkerExit::UserStop.wants_wrap_up_call());
+        assert!(!WorkerExit::Failed("boom".into()).wants_wrap_up_call());
+        assert_eq!(
+            activity_target(&json!({ "path": "a.c", "start_line": 4, "end_line": 9 })),
+            "a.c:4-9"
+        );
+        assert_eq!(activity_target(&json!({})), "");
     }
 
     #[test]
@@ -1616,6 +2170,9 @@ mod tests {
                 error: None,
                 touched_files: vec![],
                 evidence_node_ids: vec![],
+                stop_reason: None,
+                partial: false,
+                prompt_tokens: 0,
             },
             Arc::new(AtomicBool::new(false)),
         );
@@ -1722,6 +2279,9 @@ mod tests {
                 error: None,
                 touched_files: Vec::new(),
                 evidence_node_ids: Vec::new(),
+                stop_reason: None,
+                partial: false,
+                prompt_tokens: 0,
             },
             Arc::clone(&c1),
         );
@@ -1741,6 +2301,9 @@ mod tests {
                 error: None,
                 touched_files: Vec::new(),
                 evidence_node_ids: Vec::new(),
+                stop_reason: None,
+                partial: false,
+                prompt_tokens: 0,
             },
             Arc::clone(&c2),
         );

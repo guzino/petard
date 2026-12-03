@@ -9,13 +9,14 @@
 //! stays on `PetardApp`.
 
 use crate::app_state::{Banner, ProjectRef};
+use crate::console::{ConsoleFlash, ConsoleViewState};
 use crate::facts::{self, FactsViewState};
 use crate::ir_graph::IrViewState;
 use crate::memory::{self, MemoryViewState};
 use crate::settings::UiSettings;
 use crate::theme::Tokens;
 use crate::transport::BottomBarState;
-use crate::{chat, ConsoleFlash, NavId};
+use crate::{chat, NavId};
 use eframe::egui::{self, Frame, RichText, Stroke};
 
 pub struct WorkspaceUi {
@@ -33,6 +34,8 @@ pub struct WorkspaceUi {
     pub chat_draft: String,
     pub focus_chat_composer: bool,
     pub console_flash: Option<ConsoleFlash>,
+    /// Console filter, clear point and row menu (per project).
+    pub console_view: ConsoleViewState,
 }
 
 impl WorkspaceUi {
@@ -62,6 +65,7 @@ impl WorkspaceUi {
             chat_draft: String::new(),
             focus_chat_composer: false,
             console_flash: None,
+            console_view: ConsoleViewState::default(),
         };
         ws.apply_prefs(prefs);
         ws

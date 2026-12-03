@@ -7,7 +7,7 @@
 //! model tier defaults), so the Facts page cannot drift from what the host enforces.
 
 use super::tools::ToolEntry;
-use crate::multiagent::{self, AgentRole, MAX_CONCURRENT_WORKERS, MAX_WORKER_ROUNDS};
+use crate::multiagent::{self, AgentRole, MAX_CONCURRENT_WORKERS};
 use serde::Serialize;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -24,6 +24,8 @@ pub struct AgentEntry {
     /// Attached tools this role may call (Layer-2 policy, debugger lease assumed when the
     /// role can hold it).
     pub tools: Vec<String>,
+    /// Workers have no round budget: they run until they answer. Both fields carry the
+    /// runaway ceiling (kept for the app's Facts view).
     pub default_max_rounds: u32,
     pub max_rounds_cap: u32,
     /// `fast` or `primary`.
@@ -87,8 +89,8 @@ pub fn catalog(tools: &[ToolEntry], enabled: bool) -> Vec<AgentEntry> {
                 guidance: role.guidance(),
                 aliases: role.aliases().to_vec(),
                 tools,
-                default_max_rounds: role.default_max_rounds(),
-                max_rounds_cap: MAX_WORKER_ROUNDS,
+                default_max_rounds: multiagent::worker_max_rounds(),
+                max_rounds_cap: multiagent::worker_max_rounds(),
                 default_model_tier: if role.defaults_to_fast_model() {
                     "fast"
                 } else {

@@ -294,7 +294,7 @@ fn draw_unified_diff(
     let rows = &cache.unified_rows;
     let mut frac = (0.0_f32, 1.0_f32);
 
-    scroll.show_viewport(ui, |ui, viewport| {
+    let scroll_out = scroll.show_viewport(ui, |ui, viewport| {
         frac = (
             (viewport.min.y / total_h).clamp(0.0, 1.0),
             (viewport.max.y / total_h).clamp(0.0, 1.0),
@@ -334,6 +334,7 @@ fn draw_unified_diff(
             }
         }
     });
+    crate::shell::middle_autoscroll(ui, &scroll_out);
     cache.last_viewport_frac = frac;
 }
 
@@ -378,7 +379,7 @@ fn draw_split_diff(
     let mut h_scroll = cache.split_h_scroll;
     let mut frac = (0.0_f32, 1.0_f32);
 
-    scroll.show_viewport(ui, |ui, viewport| {
+    let scroll_out = scroll.show_viewport(ui, |ui, viewport| {
         frac = (
             (viewport.min.y / total_h).clamp(0.0, 1.0),
             (viewport.max.y / total_h).clamp(0.0, 1.0),
@@ -451,6 +452,7 @@ fn draw_split_diff(
             }
         }
     });
+    crate::shell::middle_autoscroll(ui, &scroll_out);
 
     if show_hbar {
         draw_sync_hbar(
