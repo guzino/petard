@@ -14,7 +14,7 @@ use super::palette;
 use super::timeline;
 use eframe::egui::{
     self, Align, Align2, Area, Color32, CornerRadius, CursorIcon, FontId, Frame, Id, Key, Layout,
-    Order, Pos2, Rect, RichText, ScrollArea, Sense, Ui, Vec2,
+    Modifiers, Order, Pos2, Rect, RichText, ScrollArea, Sense, Ui, Vec2,
 };
 use std::path::Path;
 
@@ -210,6 +210,7 @@ pub fn show_popup(
                             sel_start,
                             sel_end,
                             fresh,
+                            workspace_root,
                             &mut out,
                         ),
                     }
@@ -478,7 +479,7 @@ fn show_image_body(
 
     ui.add_space(8.0);
     ui.horizontal(|ui| {
-        let local = local_image_path(workspace_root, path).filter(|p| p.is_file());
+        let local = local_file_path(workspace_root, path).filter(|p| p.is_file());
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
             let open = palette::flat_pill_button(
                 ui,
@@ -547,7 +548,7 @@ fn zoom_at(zoom: f32, pan: Vec2, factor: f32, cursor: Vec2) -> (f32, Vec2) {
 }
 
 /// The previewed file on this machine: absolute, or under the local project folder.
-fn local_image_path(workspace_root: Option<&Path>, path: &str) -> Option<std::path::PathBuf> {
+fn local_file_path(workspace_root: Option<&Path>, path: &str) -> Option<std::path::PathBuf> {
     let p = Path::new(path);
     let full = if p.is_absolute() {
         p.to_path_buf()
@@ -640,8 +641,45 @@ fn show_file_body(
     sel_start: &mut Option<usize>,
     sel_end: &mut Option<usize>,
     fresh: &mut bool,
+    workspace_root: Option<&Path>,
     out: &mut PopupOutput,
 ) {
+    let line_count = content.map_or(0, |t| t.lines().count().min(FILE_VIEW_MAX_LINES));
+    // Keyboard (#285): Up / Down move the selected line, Shift extends it, Ctrl+C copies it.
+    let mut stepped = false;
+    if line_count > 0 {
+        let (up, down, shift_up, shift_down) = ui.input_mut(|i| {
+            (
+                i.consume_key(Modifiers::NONE, Key::ArrowUp),
+                i.consume_key(Modifiers::NONE, Key::ArrowDown),
+                i.consume_key(Modifiers::SHIFT, Key::ArrowUp),
+                i.consume_key(Modifiers::SHIFT, Key::ArrowDown),
+            )
+        });
+        for (go, delta, extend) in [
+            (up, -1, false),
+            (down, 1, false),
+            (shift_up, -1, true),
+            (shift_down, 1, true),
+        ] {
+            if go {
+                (*sel_start, *sel_end) =
+                    step_selection(*sel_start, *sel_end, delta, extend, line_count, target_line);
+                stepped = true;
+            }
+        }
+    }
+    if let (Some(text), Some((lo, hi))) = (content, selection_range(*sel_start, *sel_end)) {
+        let copy = ui.input_mut(|i| {
+            let n = i.events.len();
+            i.events.retain(|e| !matches!(e, egui::Event::Copy));
+            i.events.len() != n
+        });
+        if copy {
+            ui.ctx().copy_text(selected_excerpt(text, lo, hi));
+            out.toast = Some(format!("Copied lines {lo}–{hi}"));
+        }
+    }
     ui.horizontal(|ui| {
         ui.style_mut().interaction.selectable_labels = false;
         ui.label(
@@ -687,16 +725,7 @@ fn show_file_body(
                 )
                 .clicked()
                 {
-                    let excerpt: String = text
-                        .lines()
-                        .enumerate()
-                        .filter(|(idx, _)| {
-                            let ln = idx + 1;
-                            ln >= lo && ln <= hi
-                        })
-                        .map(|(_, l)| l)
-                        .collect::<Vec<_>>()
-                        .join("\n");
+                    let excerpt = selected_excerpt(text, lo, hi);
                     out.attach_chip = Some(ContextChip::from_selection(path, lo, hi, excerpt));
                     out.toast = Some(format!("Attached {path} :{lo}–{hi}"));
                     out.close = true;
@@ -706,13 +735,26 @@ fn show_file_body(
     });
 
     ui.add_space(6.0);
-    ui.label(
-        RichText::new(
-            "Click a line number (Shift+click for range) to attach a selection card to Chat.",
-        )
-        .size(11.0)
-        .color(palette::TEXT_MUTED),
-    );
+    ui.horizontal(|ui| {
+        ui.label(
+            RichText::new(
+                "Click a line (Shift+click or Shift+arrows for a range) to attach it to Chat; \
+                 Ctrl+C copies it.",
+            )
+            .size(11.0)
+            .color(palette::TEXT_MUTED),
+        );
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            file_actions(
+                ui,
+                path,
+                target_line,
+                (*sel_start, *sel_end),
+                workspace_root,
+                out,
+            );
+        });
+    });
     ui.add_space(6.0);
 
     if let Some(err) = error {
@@ -805,6 +847,9 @@ fn show_file_body(
                     if is_target && first_frame {
                         ui.scroll_to_rect(r, Some(Align::Center));
                     }
+                    if stepped && *sel_end == Some(ln) {
+                        ui.scroll_to_rect(r, None);
+                    }
                     if !ui.is_rect_visible(r) {
                         continue;
                     }
@@ -852,6 +897,139 @@ fn show_file_body(
                 }
             });
         });
+}
+
+/// Copy path, Copy path:line, Open externally and Show in folder for the viewed file.
+fn file_actions(
+    ui: &mut Ui,
+    path: &str,
+    target_line: Option<usize>,
+    (sel_start, sel_end): (Option<usize>, Option<usize>),
+    workspace_root: Option<&Path>,
+    out: &mut PopupOutput,
+) {
+    let pill = |ui: &mut Ui, label: &str, enabled: bool| {
+        palette::flat_pill_button(
+            ui,
+            label,
+            FontId::proportional(11.0),
+            palette::SURFACE_2,
+            palette::SURFACE_3,
+            if enabled {
+                palette::TEXT_SECONDARY
+            } else {
+                palette::TEXT_MUTED
+            },
+            palette::TEXT_PRIMARY,
+            Vec2::new(8.0, 3.0),
+            palette::R_CTRL,
+        )
+    };
+    let local = local_file_path(workspace_root, path).filter(|p| p.is_file());
+    let not_here = "The file is not on this machine";
+    let folder = pill(ui, "Show in folder", local.is_some());
+    let folder = match &local {
+        Some(_) => folder,
+        None => folder.on_hover_text(not_here),
+    };
+    if folder.clicked() {
+        if let Some(file) = &local {
+            if let Err(e) = show_in_folder(file) {
+                out.toast = Some(format!("Could not show {path}: {e}"));
+            }
+        }
+    }
+    let open = pill(ui, "Open externally", local.is_some());
+    let open = match &local {
+        Some(_) => open.on_hover_text("Open with the default application"),
+        None => open.on_hover_text(not_here),
+    };
+    if open.clicked() {
+        if let Some(file) = &local {
+            if let Err(e) = open_with_default_app(file) {
+                out.toast = Some(format!("Could not open {path}: {e}"));
+            }
+        }
+    }
+    if let Some(at) = path_with_lines(path, selection_range(sel_start, sel_end), target_line) {
+        if pill(ui, "Copy path:line", true).clicked() {
+            ui.ctx().copy_text(at.clone());
+            out.toast = Some(format!("Copied {at}"));
+        }
+    }
+    if pill(ui, "Copy path", true).clicked() {
+        ui.ctx().copy_text(path.to_string());
+        out.toast = Some("Path copied".into());
+    }
+}
+
+/// The selected line range, low to high.
+fn selection_range(start: Option<usize>, end: Option<usize>) -> Option<(usize, usize)> {
+    let s = start?;
+    let e = end.unwrap_or(s);
+    Some((s.min(e), s.max(e)))
+}
+
+/// Lines `lo..=hi` (1-based) of `text`.
+fn selected_excerpt(text: &str, lo: usize, hi: usize) -> String {
+    text.lines()
+        .skip(lo.saturating_sub(1))
+        .take(hi + 1 - lo.max(1))
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// `path:lo` or `path:lo-hi` for the selection, else `path:target`; `None` with neither.
+fn path_with_lines(
+    path: &str,
+    selection: Option<(usize, usize)>,
+    target_line: Option<usize>,
+) -> Option<String> {
+    match (selection, target_line) {
+        (Some((lo, hi)), _) if lo == hi => Some(format!("{path}:{lo}")),
+        (Some((lo, hi)), _) => Some(format!("{path}:{lo}-{hi}")),
+        (None, Some(t)) => Some(format!("{path}:{t}")),
+        (None, None) => None,
+    }
+}
+
+/// Up / Down (`delta` -1 / 1) on the line selection: moves a single selected line, or with
+/// `extend` moves only the end. With nothing selected it starts at the target line or 1.
+fn step_selection(
+    start: Option<usize>,
+    end: Option<usize>,
+    delta: isize,
+    extend: bool,
+    lines: usize,
+    target_line: Option<usize>,
+) -> (Option<usize>, Option<usize>) {
+    let clamp = |n: isize| n.clamp(1, lines.max(1) as isize) as usize;
+    let Some(s) = start else {
+        let at = clamp(target_line.unwrap_or(1) as isize);
+        return (Some(at), Some(at));
+    };
+    let next = clamp(end.unwrap_or(s) as isize + delta);
+    if extend {
+        (Some(s), Some(next))
+    } else {
+        (Some(next), Some(next))
+    }
+}
+
+/// Reveal a local file in the system file manager (selected on Windows).
+fn show_in_folder(file: &Path) -> std::io::Result<()> {
+    #[cfg(windows)]
+    {
+        std::process::Command::new("explorer")
+            .arg(format!("/select,{}", file.display()))
+            .spawn()
+            .map(|_| ())
+    }
+    #[cfg(not(windows))]
+    {
+        let dir = file.parent().unwrap_or(file);
+        open_with_default_app(dir)
+    }
 }
 
 /// Line-number gutter width (numbers right-aligned at 34, code starts at 44).
@@ -1018,6 +1196,55 @@ pub fn show_selection_popover(
 #[cfg(test)]
 mod tests {
     #[test]
+    fn keyboard_line_selection_moves_and_extends() {
+        use super::step_selection as step;
+        // Nothing selected: start at the target line, else line 1.
+        assert_eq!(step(None, None, 1, false, 50, Some(7)), (Some(7), Some(7)));
+        assert_eq!(step(None, None, -1, false, 50, None), (Some(1), Some(1)));
+        // Move a single line, clamped to the file.
+        assert_eq!(
+            step(Some(7), Some(7), 1, false, 50, None),
+            (Some(8), Some(8))
+        );
+        assert_eq!(
+            step(Some(1), Some(1), -1, false, 50, None),
+            (Some(1), Some(1))
+        );
+        assert_eq!(
+            step(Some(50), Some(50), 1, false, 50, None),
+            (Some(50), Some(50))
+        );
+        // Shift extends the end only, in either direction.
+        assert_eq!(
+            step(Some(7), Some(9), 1, true, 50, None),
+            (Some(7), Some(10))
+        );
+        assert_eq!(
+            step(Some(7), Some(7), -1, true, 50, None),
+            (Some(7), Some(6))
+        );
+        // Plain arrows from a range collapse to one line past its end.
+        assert_eq!(
+            step(Some(7), Some(9), 1, false, 50, None),
+            (Some(10), Some(10))
+        );
+    }
+
+    #[test]
+    fn copy_text_and_path_with_lines() {
+        let text = "one\ntwo\nthree\nfour";
+        assert_eq!(super::selected_excerpt(text, 2, 3), "two\nthree");
+        assert_eq!(super::selected_excerpt(text, 4, 4), "four");
+        assert_eq!(super::selection_range(Some(5), Some(2)), Some((2, 5)));
+        assert_eq!(super::selection_range(Some(5), None), Some((5, 5)));
+        let p = |sel, t| super::path_with_lines("src/a.rs", sel, t);
+        assert_eq!(p(Some((4, 4)), None).as_deref(), Some("src/a.rs:4"));
+        assert_eq!(p(Some((4, 9)), Some(1)).as_deref(), Some("src/a.rs:4-9"));
+        assert_eq!(p(None, Some(12)).as_deref(), Some("src/a.rs:12"));
+        assert_eq!(p(None, None), None);
+    }
+
+    #[test]
     fn wheel_zoom_keeps_the_point_under_the_pointer() {
         use eframe::egui::Vec2;
         let (zoom, pan) = (1.0, Vec2::new(10.0, -5.0));
@@ -1036,13 +1263,13 @@ mod tests {
     }
 
     #[test]
-    fn local_image_path_resolves_against_the_project_folder() {
+    fn local_file_path_resolves_against_the_project_folder() {
         let root = std::path::Path::new("/work/proj");
         assert_eq!(
-            super::local_image_path(Some(root), "out/plot.svg"),
+            super::local_file_path(Some(root), "out/plot.svg"),
             Some(root.join("out/plot.svg"))
         );
-        assert_eq!(super::local_image_path(None, "out/plot.svg"), None);
+        assert_eq!(super::local_file_path(None, "out/plot.svg"), None);
     }
 
     #[test]
