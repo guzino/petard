@@ -15,8 +15,19 @@ name = "petard-ui"
 path = "src/main.rs"
 
 [dependencies]
-eframe = { version = "0.31", default-features = true, features = ["default_fonts", "glow", "persistence"] }
+# Rendered through wgpu (DX12 on Windows), not glow/WGL: on hybrid Intel+NVIDIA laptops the
+# Intel WGL driver could silently stop presenting frames while the app kept running.
+eframe = { version = "0.31", default-features = false, features = [
+    "accesskit",
+    "default_fonts",
+    "persistence",
+    "wayland",
+    "wgpu",
+    "x11",
+] }
 egui = "0.31"
+# Receives eframe/wgpu warnings for the file logger in `src/logging.rs`.
+log = "0.4"
 egui_material_icons = "0.3.0"
 # Chat attachments (#173): clipboard images and PNG encoding. Both are already built for
 # eframe's clipboard support (egui-winit); naming them keeps the features explicit.
@@ -35,3 +46,5 @@ zip = { version = "2", default-features = false, features = ["deflate"] }
 [target.'cfg(windows)'.dependencies]
 rfd = { version = "0.15", default-features = false }
 raw-window-handle = "0.6"
+# eframe builds wgpu without default features; enable the DX12 backend the shell renders with.
+wgpu = { version = "24", default-features = false, features = ["dx12"] }
