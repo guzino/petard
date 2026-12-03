@@ -1342,12 +1342,15 @@ async fn chat_completions_with_choice(
             log.push(messages.to_vec());
         }
         if let Ok(mut log) = cfg.script_tools.lock() {
-            log.push(
+            // The tools the model may call: none under `tool_choice: "none"`.
+            log.push(if tool_choice == Some("none") {
+                Vec::new()
+            } else {
                 tools
                     .iter()
                     .filter_map(|t| t["function"]["name"].as_str().map(str::to_string))
-                    .collect(),
-            );
+                    .collect()
+            });
         }
         let next = cfg.script_queue.lock().ok().and_then(|mut q| q.pop_front());
         if let Some(ms) = next.as_ref().and_then(|s| s.delay_ms) {

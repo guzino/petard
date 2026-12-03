@@ -30,7 +30,9 @@ use tokio::task::JoinHandle;
 /// Maximum concurrent active worker agents per coordinator turn.
 pub const MAX_CONCURRENT_WORKERS: usize = 4;
 /// Maximum rounds any single worker may execute.
-pub const MAX_WORKER_ROUNDS: u32 = 20;
+pub const MAX_WORKER_ROUNDS: u32 = 48;
+/// When this many rounds are left, a worker is told to start wrapping up.
+const WORKER_WRAP_UP_ROUNDS: u32 = 3;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -67,9 +69,9 @@ impl AgentRole {
     pub fn default_max_rounds(self) -> u32 {
         match self {
             AgentRole::Coordinator => 24,
-            AgentRole::Debugger => 14,
-            AgentRole::Editor => 12,
-            AgentRole::Researcher | AgentRole::Verifier => 8,
+            AgentRole::Debugger => 32,
+            AgentRole::Editor => 28,
+            AgentRole::Researcher | AgentRole::Verifier => 20,
         }
     }
 
@@ -632,8 +634,8 @@ pub fn orchestration_tool_defs() -> Vec<Value> {
                         "max_rounds": {
                             "type": "integer",
                             "minimum": 1,
-                            "maximum": 20,
-                            "description": "Optional round cap for this worker."
+                            "maximum": MAX_WORKER_ROUNDS,
+                            "description": "Optional round budget for this worker. It can only raise the role's default budget, never lower it."
                         },
                         "model_tier": {
                             "type": "string",
@@ -1067,6 +1069,9 @@ async fn run_worker_turn(
         };
         let worker_tools =
             filter_tools_for_role(all_openai_tools, role, cur_lease, can_write, false);
+        if let Some(note) = budget_warning(rounds_used, max_rounds) {
+            messages.push(ChatMsg::user(note));
+        }
 
         let round_started = std::time::Instant::now();
         let outcome = match cancellable_worker(
@@ -1291,18 +1296,109 @@ async fn run_worker_turn(
         }
     }
 
-    WorkerReport {
-        agent_id: agent_id.to_string(),
-        role: role.as_str().to_string(),
-        status: "failed".into(),
-        summary: String::new(),
-        error: Some(format!(
-            "Worker `{agent_id}` reached its {max_rounds}-round budget without completing."
-        )),
-        rounds_used,
-        touched_files,
-        evidence_node_ids,
+    // Out of rounds. Rather than throw away everything the worker learned, give it one
+    // last text-only round to report its findings so far.
+    let exhausted =
+        format!("Worker `{agent_id}` reached its {max_rounds}-round budget without completing.");
+    if is_cancelled() {
+        return WorkerReport {
+            agent_id: agent_id.to_string(),
+            role: role.as_str().to_string(),
+            status: "cancelled".into(),
+            summary: "Cancelled by coordinator or user stop.".into(),
+            error: None,
+            rounds_used,
+            touched_files,
+            evidence_node_ids,
+        };
     }
+    messages.push(ChatMsg::user(budget_exhausted_prompt(max_rounds)));
+    let worker_tools = filter_tools_for_role(all_openai_tools, role, false, false, false);
+    let round_started = std::time::Instant::now();
+    let wrap_up = cancellable_worker(
+        parent_cancel,
+        worker_cancel,
+        provider::chat_completions_text_only(model_cfg, &messages, &worker_tools),
+    )
+    .await;
+    let summary = match wrap_up {
+        Ok(outcome) => {
+            {
+                let mut st = state.lock().await;
+                crate::worker_chat::round(
+                    &mut st,
+                    agent_id,
+                    chat_msg,
+                    rounds_used,
+                    &outcome,
+                    false,
+                    round_started.elapsed().as_millis() as u64,
+                );
+            }
+            outcome
+                .message
+                .content
+                .map(|c| c.trim().to_string())
+                .filter(|c| !c.is_empty())
+        }
+        Err(_) => None,
+    };
+    match summary {
+        Some(text) => WorkerReport {
+            agent_id: agent_id.to_string(),
+            role: role.as_str().to_string(),
+            status: "completed".into(),
+            summary: format!(
+                "{text}\n\n_Stopped at its {max_rounds}-round budget; these findings may be incomplete._"
+            ),
+            error: None,
+            rounds_used,
+            touched_files,
+            evidence_node_ids,
+        },
+        None if is_cancelled() => WorkerReport {
+            agent_id: agent_id.to_string(),
+            role: role.as_str().to_string(),
+            status: "cancelled".into(),
+            summary: "Cancelled during model call.".into(),
+            error: None,
+            rounds_used,
+            touched_files,
+            evidence_node_ids,
+        },
+        None => WorkerReport {
+            agent_id: agent_id.to_string(),
+            role: role.as_str().to_string(),
+            status: "failed".into(),
+            summary: String::new(),
+            error: Some(exhausted),
+            rounds_used,
+            touched_files,
+            evidence_node_ids,
+        },
+    }
+}
+
+/// A note for the worker when its round budget is nearly spent, so it reports in time
+/// instead of being cut off mid-investigation. Sent once, `WORKER_WRAP_UP_ROUNDS` rounds
+/// before the end.
+fn budget_warning(round: u32, max_rounds: u32) -> Option<String> {
+    if max_rounds <= WORKER_WRAP_UP_ROUNDS || round != max_rounds - WORKER_WRAP_UP_ROUNDS + 1 {
+        return None;
+    }
+    Some(format!(
+        "Round budget: this is round {round} of {max_rounds}, so you have {WORKER_WRAP_UP_ROUNDS} rounds left including this one. \
+         Finish only the most important remaining check, then reply without tool calls with your structured findings \
+         (exact file:line citations, evidence, and what is still unverified)."
+    ))
+}
+
+fn budget_exhausted_prompt(max_rounds: u32) -> String {
+    format!(
+        "You have used all {max_rounds} rounds and cannot call any more tools. \
+         Reply now with your structured findings so far: what you established (with exact file:line citations and evidence), \
+         what you suspect but did not verify, and the next steps you would take."
+    )
 }
 
 fn now_ms() -> u64 {
@@ -1348,6 +1444,43 @@ mod tests {
             .filter_map(|v| v.pointer("/function/name").and_then(Value::as_str))
             .map(str::to_string)
             .collect()
+    }
+
+    #[test]
+    fn worker_budgets_leave_room_for_real_investigations() {
+        for role in [
+            AgentRole::Debugger,
+            AgentRole::Researcher,
+            AgentRole::Editor,
+            AgentRole::Verifier,
+        ] {
+            assert!(role.default_max_rounds() >= 20, "{role:?}");
+            assert!(role.default_max_rounds() <= MAX_WORKER_ROUNDS, "{role:?}");
+        }
+        let spawn = orchestration_tool_defs()
+            .into_iter()
+            .find(|t| t.pointer("/function/name") == Some(&json!("spawn_agent")))
+            .unwrap();
+        assert_eq!(
+            spawn.pointer("/function/parameters/properties/max_rounds/maximum"),
+            Some(&json!(MAX_WORKER_ROUNDS))
+        );
+    }
+
+    #[test]
+    fn budget_warning_fires_once_before_the_last_rounds() {
+        let warned: Vec<u32> = (1..=20)
+            .filter(|r| budget_warning(*r, 20).is_some())
+            .collect();
+        assert_eq!(warned, vec![18]);
+        let note = budget_warning(18, 20).unwrap();
+        assert!(note.contains("round 18 of 20") && note.contains("3 rounds left"));
+        assert!(!note.contains("  "), "no stray indentation: {note}");
+        // Tiny budgets get no warning; the wrap-up prompt still covers them.
+        assert!((1..=3).all(|r| budget_warning(r, 3).is_none()));
+        let wrap = budget_exhausted_prompt(20);
+        assert!(wrap.contains("all 20 rounds") && wrap.contains("file:line"));
+        assert!(!wrap.contains("  "));
     }
 
     #[test]
