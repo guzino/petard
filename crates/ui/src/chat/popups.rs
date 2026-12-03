@@ -549,15 +549,66 @@ fn zoom_at(zoom: f32, pan: Vec2, factor: f32, cursor: Vec2) -> (f32, Vec2) {
 /// The previewed file on this machine: absolute, or under the local project folder.
 fn local_image_path(workspace_root: Option<&Path>, path: &str) -> Option<std::path::PathBuf> {
     let p = Path::new(path);
-    if p.is_absolute() {
-        Some(p.to_path_buf())
+    let full = if p.is_absolute() {
+        p.to_path_buf()
     } else {
-        workspace_root.map(|root| root.join(p))
-    }
+        workspace_root?.join(p)
+    };
+    // Rebuild from components: on Windows this turns the `/` in agent-written paths into
+    // `\`, which explorer needs (a mixed `C:\proj\out/plot.png` opens a default folder).
+    Some(full.components().collect())
+}
+
+/// Extensions the desktop would run rather than show. Paths come from agent output, so
+/// "Open externally" refuses them instead of executing a planted script.
+const RUNNABLE_EXTENSIONS: &[&str] = &[
+    "exe",
+    "com",
+    "bat",
+    "cmd",
+    "ps1",
+    "psm1",
+    "vbs",
+    "vbe",
+    "js",
+    "jse",
+    "wsf",
+    "wsh",
+    "hta",
+    "lnk",
+    "msi",
+    "msp",
+    "scr",
+    "pif",
+    "cpl",
+    "reg",
+    "jar",
+    "url",
+    "application",
+    "appref-ms",
+    "sh",
+    "command",
+    "app",
+    "desktop",
+    "appimage",
+    "run",
+];
+
+/// Whether opening `file` with its default app would run it.
+fn is_runnable(file: &Path) -> bool {
+    file.extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| RUNNABLE_EXTENSIONS.contains(&e.to_ascii_lowercase().as_str()))
 }
 
 /// Open a local file with the desktop's default application.
 fn open_with_default_app(file: &Path) -> std::io::Result<()> {
+    if is_runnable(file) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "not opened: this file type would run as a program",
+        ));
+    }
     #[cfg(windows)]
     let mut cmd = {
         // `explorer <file>` opens it with its associated app, with no console window.
@@ -993,6 +1044,22 @@ mod tests {
             Some(root.join("out/plot.svg"))
         );
         assert_eq!(super::local_image_path(None, "out/plot.svg"), None);
+    }
+
+    #[test]
+    fn opened_paths_use_native_separators_and_refuse_programs() {
+        let root = std::env::temp_dir();
+        let p = super::local_image_path(Some(&root), "out/plot.png").unwrap();
+        assert_eq!(p, root.join("out").join("plot.png"));
+        #[cfg(windows)]
+        assert!(!p.to_string_lossy().contains('/'), "{p:?}");
+        for f in ["build.bat", "x.EXE", "run.lnk", "a.vbs", "s.js", "setup.sh"] {
+            assert!(super::is_runnable(std::path::Path::new(f)), "{f}");
+            assert!(super::open_with_default_app(std::path::Path::new(f)).is_err());
+        }
+        for f in ["plot.png", "notes.txt", "src/main.rs", "Makefile"] {
+            assert!(!super::is_runnable(std::path::Path::new(f)), "{f}");
+        }
     }
 
     use super::*;
