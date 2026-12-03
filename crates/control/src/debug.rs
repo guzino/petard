@@ -111,11 +111,12 @@ fn check_condition_syntax(cond: &str, regs: &Value) -> Result<()> {
 }
 
 /// Turn the last auto-resumed stop into a `log_limit` hand-back. That breakpoint only
-/// logged or had a false condition, so the stop must not name it as `breakpoint_id`:
-/// agents read `breakpoint_id` as "this breakpoint fired for me". Its id is returned so
-/// the caller can report it under `logged.last_resumed_breakpoint_id`.
+/// logged or had a false condition, so the stop must not name it as `breakpoint_id`
+/// nor carry its watchpoint bytes: agents read either as "this fired for me". Its id is
+/// returned so the caller can report it under `logged.last_resumed_breakpoint_id`.
 fn hand_back_at_cap(mut reason: StopReason) -> (StopReason, Option<u64>) {
     reason.kind = "log_limit".into();
+    reason.watch = None;
     let resumed = reason.breakpoint_id.take();
     (reason, resumed)
 }
@@ -3391,14 +3392,16 @@ pub(crate) mod tests {
         assert_eq!(auto_resume_cap(MAX_AUTO_HITS, Duration::ZERO), Some("hits"));
         assert_eq!(auto_resume_cap(1, MAX_AUTO_TIME), Some("time"));
         let reason = StopReason {
-            kind: "breakpoint".into(),
+            kind: "watchpoint".into(),
             signal: Some("SIGTRAP".into()),
             breakpoint_id: Some(2),
+            watch: Some(serde_json::json!({ "old_hex": "00", "new_hex": "01" })),
             ..Default::default()
         };
         let (r, resumed) = hand_back_at_cap(reason);
         assert_eq!(r.kind, "log_limit");
         assert_eq!(r.breakpoint_id, None);
+        assert!(r.watch.is_none(), "a capped watchpoint must not look fired");
         assert_eq!(resumed, Some(2));
     }
 
