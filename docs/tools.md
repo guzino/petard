@@ -23,6 +23,7 @@ Same as prior phases. `launch` may keep prior targets (Phase 3). Soft-BP `contin
 - `software` (default): plant `int3`.
 - `hardware`: use an x86_64 DR0..DR3 slot (max **4**). Fails with a clear limit error when full.
 - `breakpoint_limits` reports soft used vs hardware limit/used/remaining/slots.
+- Multi-threaded targets: other threads that hit the same `int3` while the first hit was being reported keep that hit and report it on the next `continue`. Removing a software breakpoint rewinds those threads onto the restored instruction and drops their pending hit, so they resume cleanly instead of one byte into it; the result lists them in `rewound_threads`.
 - `condition` is checked for grammar and register names when planted; loads are only performed at hits, so `*(u16)(rdi+16) != 128` is accepted on a function entry even while `rdi` is not a pointer. The check does not tell whether a condition can ever hold: `*(u64)rdi == *(u64)rdi + 1` is accepted and never stops.
 
 ## runtime_info

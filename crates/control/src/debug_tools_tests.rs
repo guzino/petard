@@ -264,18 +264,55 @@ int main(void) {
 }
 "#;
 
+/// Two workers spinning on a noinline `tick` until the debugger sets `go`; both reach
+/// user space (`ready == 2`) before either calls `tick`.
+const SPIN_FIXTURE: &str = r#"#include <pthread.h>
+#include <stdio.h>
+volatile int go;
+volatile int ready;
+volatile long ticks;
+__attribute__((noinline)) void tick(void) {
+    ticks++;
+}
+void *spinner(void *arg) {
+    (void)arg;
+    __atomic_add_fetch(&ready, 1, __ATOMIC_SEQ_CST);
+    while (ready < 2) {
+    }
+    while (!go) tick();
+    return NULL;
+}
+int main(void) {
+    pthread_t t[2];
+    for (int i = 0; i < 2; i++) pthread_create(&t[i], NULL, spinner, NULL);
+    for (int i = 0; i < 2; i++) pthread_join(t[i], NULL);
+    printf("done\n");
+    return 0;
+}
+"#;
+
 async fn threads_state(name: &str) -> (Arc<Mutex<AppState>>, std::path::PathBuf) {
+    pthread_state(name, "threads", THREADS_FIXTURE).await
+}
+
+/// Build `src` as `<bin>` (gcc -pthread) in a fresh project root registered as `p1`.
+async fn pthread_state(
+    name: &str,
+    bin: &str,
+    src: &str,
+) -> (Arc<Mutex<AppState>>, std::path::PathBuf) {
     let base = scratch(name);
     let workspace = base.join("workspace");
     let root = workspace.join("projects").join("p1");
     std::fs::create_dir_all(&root).unwrap();
-    std::fs::write(root.join("threads.c"), THREADS_FIXTURE).unwrap();
+    let file = format!("{bin}.c");
+    std::fs::write(root.join(&file), src).unwrap();
     let status = std::process::Command::new("gcc")
-        .args(["-O0", "-g", "-pthread", "-o", "threads", "threads.c"])
+        .args(["-O0", "-g", "-pthread", "-o", bin, &file])
         .current_dir(&root)
         .status()
         .expect("gcc available (run in the Docker test container)");
-    assert!(status.success(), "threads fixture build failed");
+    assert!(status.success(), "{bin} fixture build failed");
     let state = Arc::new(Mutex::new(AppState::new(workspace, base.join("review"))));
     {
         let mut app = state.lock().await;
@@ -344,6 +381,104 @@ async fn breakpoints_and_steps_in_worker_threads_then_clean_exit() {
         exit["stop_reason"]["output"]["stdout"]["text"],
         "shared=3\n"
     );
+}
+
+/// pc of every traced thread, and the threads holding an unreported stop.
+async fn thread_pcs(state: &Arc<Mutex<AppState>>) -> (Vec<(i64, u64)>, Vec<(i64, u64, String)>) {
+    let threads = tool(state, "list_threads", json!({})).await;
+    let mut pcs = Vec::new();
+    let mut held = Vec::new();
+    for t in threads["threads"].as_array().unwrap() {
+        let tid = t["tid"].as_i64().unwrap();
+        let pc = t["pc"].as_u64().unwrap_or(0);
+        pcs.push((tid, pc));
+        if let Some(h) = t["held_stop"].as_str() {
+            held.push((tid, pc, h.to_string()));
+        }
+    }
+    (pcs, held)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn removing_a_breakpoint_rewinds_threads_holding_its_trap() {
+    let _serial = crate::tracer::TEST_SERIAL.lock().await;
+    let (state, _root) = pthread_state("debug-threads-held-trap", "spin", SPIN_FIXTURE).await;
+    let launched = tool(&state, "launch", json!({ "binary": "spin" })).await;
+    let leader = launched["pid"].as_i64().unwrap();
+
+    // First hit: one worker (x) stops on `tick`, rewound onto it.
+    let bp = tool(&state, "set_breakpoint", json!({ "addr": "tick" })).await;
+    let stop = cont(&state).await;
+    assert_eq!(stop["stop_reason"]["kind"], "breakpoint", "{stop}");
+    let x = stop["stop_reason"]["tid"].as_i64().unwrap();
+    let tick = tool(&state, "get_regs", json!({})).await["regs"]["rip"]
+        .as_u64()
+        .unwrap();
+    tool(&state, "remove_breakpoint", json!({ "id": bp["id"] })).await;
+
+    // Walk the other worker (y) onto `tick` too, so both sit on it when it is re-planted.
+    let (pcs, _) = thread_pcs(&state).await;
+    let y = pcs
+        .iter()
+        .map(|(tid, _)| *tid)
+        .find(|tid| *tid != x && *tid != leader)
+        .expect("second worker is traced");
+    tool(&state, "select_thread", json!({ "tid": y })).await;
+    for _ in 0..500 {
+        let rip = tool(&state, "get_regs", json!({})).await["regs"]["rip"]
+            .as_u64()
+            .unwrap();
+        if rip == tick {
+            break;
+        }
+        tool(&state, "step", json!({})).await;
+    }
+    let (pcs, _) = thread_pcs(&state).await;
+    assert!(
+        pcs.contains(&(x, tick)) && pcs.contains(&(y, tick)),
+        "{pcs:?}"
+    );
+
+    // Re-plant: both execute the int3 at once. One is reported, the other holds its
+    // SIGTRAP one byte into `tick`. (Rarely the second thread is stopped before its
+    // int3; then keep going until a run leaves one held.)
+    let bp = tool(&state, "set_breakpoint", json!({ "addr": "tick" })).await;
+    let mut held = Vec::new();
+    for _ in 0..50 {
+        let stop = cont(&state).await;
+        assert_eq!(stop["stop_reason"]["kind"], "breakpoint", "{stop}");
+        held = thread_pcs(&state).await.1;
+        if !held.is_empty() {
+            break;
+        }
+    }
+    assert_eq!(
+        held.len(),
+        1,
+        "one thread holds the breakpoint's trap: {held:?}"
+    );
+    let (h, pc, status) = held[0].clone();
+    assert_eq!(pc, tick + 1, "{held:?}");
+    assert!(status.contains("SIGTRAP"), "{status}");
+
+    // Removing the breakpoint rewinds the held thread and drops its stale trap.
+    let removed = tool(&state, "remove_breakpoint", json!({ "id": bp["id"] })).await;
+    assert_eq!(removed["rewound_threads"], json!([h]), "{removed}");
+    let (pcs, held) = thread_pcs(&state).await;
+    assert!(held.is_empty(), "{held:?}");
+    assert!(pcs.contains(&(h, tick)), "{pcs:?}");
+
+    // Release the workers: the next stop is a clean exit, never a bare SIGTRAP.
+    tool(
+        &state,
+        "write_memory",
+        json!({ "addr": "go", "data": "01000000" }),
+    )
+    .await;
+    let exit = cont(&state).await;
+    assert_eq!(exit["stop_reason"]["kind"], "exited", "{exit}");
+    assert_eq!(exit["stop_reason"]["exit_code"], 0, "{exit}");
+    assert_eq!(exit["stop_reason"]["output"]["stdout"]["text"], "done\n");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

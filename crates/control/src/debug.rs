@@ -2065,8 +2065,55 @@ impl DebugSession {
         } else if let Some(original) = bp.original {
             write_proc_mem(pid, bp.addr, &[original]).map_err(|e| self.escalate_gone(e))?;
         }
+        let rewound = if bp.original.is_some() {
+            self.rewind_held_traps(bp.addr)
+        } else {
+            Vec::new()
+        };
         self.sync_ir_breakpoints();
-        Ok(serde_json::json!({ "ok": true, "kind": bp.kind.name() }))
+        let mut out = serde_json::json!({ "ok": true, "kind": bp.kind.name() });
+        if !rewound.is_empty() {
+            out["rewound_threads"] = serde_json::json!(rewound);
+        }
+        Ok(out)
+    }
+
+    /// Other threads that executed a software breakpoint's int3 in the same run as the
+    /// reported stop hold a SIGTRAP with RIP one byte past `addr`. Once that breakpoint
+    /// is gone, nothing would rewind them: put RIP back on `addr` (the restored
+    /// original instruction) and drop the held stop, which belonged to the removed
+    /// breakpoint. Returns the rewound tids.
+    fn rewind_held_traps(&mut self, addr: u64) -> Vec<i32> {
+        let Ok(slot) = self.active_slot_mut() else {
+            return Vec::new();
+        };
+        let mut rewound = Vec::new();
+        for tid in slot.tasks.tids() {
+            let Some(task) = slot.tasks.get_mut(tid) else {
+                continue;
+            };
+            if !matches!(task.held, Some(WaitStatus::Stopped(_, Signal::SIGTRAP))) {
+                continue;
+            }
+            let tp = Pid::from_raw(tid);
+            // A data watchpoint after a 1-byte instruction at `addr` also leaves RIP
+            // there: DR6 tells it apart, and that stop is kept.
+            if peek_debug_reg(tp, 6).is_ok_and(|dr6| dr6 & 0xF != 0) {
+                continue;
+            }
+            let Ok(mut regs) = get_user_regs(tp) else {
+                continue;
+            };
+            if regs.get("rip").and_then(Value::as_u64) != Some(addr.wrapping_add(1)) {
+                continue;
+            }
+            regs["rip"] = serde_json::json!(addr);
+            if set_user_regs(tp, &regs).is_ok() {
+                task.held = None;
+                rewound.push(tid);
+            }
+        }
+        rewound
     }
 
     pub fn maps(&mut self) -> Result<Vec<MapEntry>> {
