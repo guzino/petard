@@ -285,6 +285,9 @@ pub struct DebugSession {
     hit_log: HitLog,
     /// The last run's log once a new launch/attach replaced it, if it had hits.
     previous_hit_log: Option<HitLog>,
+    /// Logs of other live targets while another is selected, by pid: each target keeps
+    /// its own counts across `select_target`.
+    parked_hit_logs: HashMap<i32, HitLog>,
 }
 
 impl DebugSession {
@@ -299,6 +302,7 @@ impl DebugSession {
             last_output: None,
             hit_log: HitLog::default(),
             previous_hit_log: None,
+            parked_hit_logs: HashMap::new(),
         }
     }
 
@@ -374,6 +378,7 @@ impl DebugSession {
             bail!("unknown target pid {pid}; call list_targets");
         }
         self.active_pid = Some(pid);
+        self.switch_hit_log(pid);
         if let Ok(regions) = memory::read_regions(pid) {
             self.memory.refresh_regions(pid, regions);
         }
@@ -1259,8 +1264,33 @@ impl DebugSession {
             ..HitLog::default()
         };
         let old = std::mem::replace(&mut self.hit_log, fresh);
-        if old.total > 0 {
-            self.previous_hit_log = Some(old);
+        match old.pid {
+            // Another target still alive (multi-target): park its log, it is not a past run.
+            Some(p) if p != pid && self.targets.contains_key(&p) => {
+                self.parked_hit_logs.insert(p, old);
+            }
+            _ if old.total > 0 => self.previous_hit_log = Some(old),
+            _ => {}
+        }
+    }
+
+    /// `select_target`: make `pid`'s log the current one, parking the one it replaces.
+    fn switch_hit_log(&mut self, pid: i32) {
+        if self.hit_log.pid == Some(pid) {
+            return;
+        }
+        self.parked_hit_logs
+            .retain(|p, _| self.targets.contains_key(p));
+        // A target with no log yet starts one, so its hits never land in another's.
+        let log = self.parked_hit_logs.remove(&pid).unwrap_or_else(|| HitLog {
+            pid: Some(pid),
+            started_by: "select_target",
+            run: self.hit_log.run + 1,
+            ..HitLog::default()
+        });
+        let current = std::mem::replace(&mut self.hit_log, log);
+        if let Some(p) = current.pid.filter(|p| self.targets.contains_key(p)) {
+            self.parked_hit_logs.insert(p, current);
         }
     }
 
