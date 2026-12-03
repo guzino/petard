@@ -11,7 +11,7 @@ pub use feed::{spawn_ir_poller, IrFeedState};
 
 use crate::theme::Tokens;
 use eframe::egui::{
-    self, Align2, CornerRadius, CursorIcon, FontId, Key, PointerButton, Pos2, Rect, Sense, Ui, Vec2,
+    self, CornerRadius, CursorIcon, FontId, Key, PointerButton, Pos2, Rect, Sense, Ui, Vec2,
 };
 use layout::{
     fit_all_view, focus_card_view, initial_view, layout_graph, neighbors, reset_100_view, CardKind,
@@ -23,21 +23,32 @@ use std::collections::{BTreeSet, HashSet};
 const EMPTY_IR_TEXT: &str = "No IR nodes yet - launch a target or wait for project";
 /// Rows of the empty-state message before it is elided (the tooltip has the rest).
 const EMPTY_STATE_MAX_ROWS: usize = 6;
+/// Approximate row height of the 14 pt empty-state text, for fitting a short canvas.
+const EMPTY_STATE_ROW_H: f32 = 18.0;
 
-/// Centered, wrapped layout for the empty-canvas message: at most 560 px wide and never
-/// wider than the canvas less a margin; long tokens (URLs, paths) break anywhere.
-fn empty_state_job(msg: &str, canvas_width: f32, color: egui::Color32) -> egui::text::LayoutJob {
+/// Centered, wrapped layout for the empty-canvas message: at most 560 px wide, never wider
+/// than the canvas less a margin, and no more rows than fit its height (elided with `…`).
+/// Words wrap whole; only a token longer than a row (a URL) is split.
+fn empty_state_job(msg: &str, canvas: Rect, color: egui::Color32) -> egui::text::LayoutJob {
     let mut job = egui::text::LayoutJob::simple(
         msg.to_owned(),
         FontId::proportional(14.0),
         color,
-        (canvas_width - 48.0).clamp(80.0, 560.0),
+        (canvas.width() - 48.0).clamp(80.0, 560.0),
     );
     job.halign = egui::Align::Center;
-    job.wrap.max_rows = EMPTY_STATE_MAX_ROWS;
-    job.wrap.break_anywhere = true;
+    let fit = ((canvas.height() - 16.0) / EMPTY_STATE_ROW_H)
+        .floor()
+        .max(1.0) as usize;
+    job.wrap.max_rows = fit.min(EMPTY_STATE_MAX_ROWS);
     job.wrap.overflow_character = Some('…');
     job
+}
+
+/// Where to paint a galley so its text is centered on the canvas. A center-aligned galley
+/// is laid out around x = 0 (`rect.min.x` is negative), so its own rect has to be used.
+fn empty_state_origin(canvas: Rect, galley_rect: Rect) -> Pos2 {
+    canvas.center() - galley_rect.center().to_vec2()
 }
 const ZOOM_MIN: f32 = 0.25;
 const ZOOM_MAX: f32 = 2.5;
@@ -288,14 +299,12 @@ pub fn draw_ir_panel(
         };
         // A raw OS network error can be far wider than the canvas (#304): wrap it to the
         // canvas, elide past a few rows, and keep the whole text in a tooltip.
-        let job = empty_state_job(&msg, canvas_rect.width(), t.muted);
+        let job = empty_state_job(&msg, canvas_rect, t.muted);
         let galley = ui.fonts(|f| f.layout_job(job));
         if galley.elided {
             canvas_resp.clone().on_hover_text(&msg);
         }
-        let pos = Align2::CENTER_CENTER
-            .anchor_size(canvas_rect.center(), galley.size())
-            .min;
+        let pos = empty_state_origin(canvas_rect, galley.rect);
         ui.painter()
             .with_clip_rect(canvas_rect)
             .galley(pos, galley, t.muted);
@@ -697,22 +706,44 @@ mod tests {
                    because the target machine actively refused it. (os error 10061)";
         let ctx = egui::Context::default();
         let _ = ctx.run(Default::default(), |_| {});
-        let canvas_w = 420.0;
-        let layout = |msg: &str| {
-            ctx.fonts(|f| f.layout_job(empty_state_job(msg, canvas_w, egui::Color32::GRAY)))
+        let layout = |msg: &str, canvas: Rect| {
+            let galley =
+                ctx.fonts(|f| f.layout_job(empty_state_job(msg, canvas, egui::Color32::GRAY)));
+            let placed = galley
+                .rect
+                .translate(empty_state_origin(canvas, galley.rect).to_vec2());
+            (galley, placed)
         };
-        let galley = layout(err);
-        assert!(
-            galley.size().x <= canvas_w - 48.0 + 0.5,
-            "{:?}",
-            galley.size()
-        );
-        assert!(galley.rows.len() > 2 && galley.rows.len() <= EMPTY_STATE_MAX_ROWS);
-        assert!(!galley.elided);
+        // Painted inside the canvas and centered on it, at every width (the tester saw rows
+        // centered on the left edge, half clipped).
+        for w in [700.0, 420.0, 200.0, 110.0] {
+            let canvas = Rect::from_min_size(Pos2::new(300.0, 50.0), Vec2::new(w, 500.0));
+            let (galley, placed) = layout(err, canvas);
+            assert!(
+                canvas.contains_rect(placed),
+                "w={w}: {placed:?} outside {canvas:?}"
+            );
+            assert!((placed.center().x - canvas.center().x).abs() < 1.0, "w={w}");
+            assert!(galley.rows.len() <= EMPTY_STATE_MAX_ROWS);
+        }
+        let canvas = Rect::from_min_size(Pos2::ZERO, Vec2::new(420.0, 500.0));
+        let (galley, _) = layout(err, canvas);
+        assert!(galley.rows.len() > 2 && !galley.elided);
+        // Whole words: "for" and "connection" are not split across rows.
+        let rows: Vec<String> = galley.rows.iter().map(|r| r.text()).collect();
+        assert!(rows.iter().any(|r| r.contains("connection")), "{rows:?}");
         // A huge error is elided rather than painted past the row limit.
-        let galley = layout(&err.repeat(20));
+        let (galley, _) = layout(&err.repeat(20), canvas);
         assert!(galley.elided);
-        assert!(galley.rows.len() <= EMPTY_STATE_MAX_ROWS);
+        // A short canvas gets fewer rows, elided, so the tooltip carries the rest.
+        let short = Rect::from_min_size(Pos2::ZERO, Vec2::new(420.0, 60.0));
+        let (galley, placed) = layout(err, short);
+        assert!(
+            galley.elided && galley.rows.len() <= 2,
+            "{}",
+            galley.rows.len()
+        );
+        assert!(placed.height() <= short.height());
     }
 
     #[test]
