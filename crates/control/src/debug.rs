@@ -1891,7 +1891,18 @@ impl DebugSession {
         // Stopped on a function's first instructions (a breakpoint on its name): the
         // prologue has not stored parameters or set up the frame yet, so stack slots hold
         // stale data. Their values are withheld rather than shown wrong.
-        let in_prologue = frame == 0 && scope.body_start.is_some_and(|b| rel < b);
+        // Before the body only stack slots are stale; a function whose variables all live in
+        // registers or location lists (optimized code) reads fine at entry.
+        let in_prologue = frame == 0
+            && scope.body_start.is_some_and(|b| rel < b)
+            && scope.vars.iter().any(|v| {
+                !v.location_listed
+                    && matches!(
+                        v.location,
+                        crate::symbols::VarLocation::FrameBase(_)
+                            | crate::symbols::VarLocation::RegisterOffset(..)
+                    )
+            });
         // Registers known in this frame: all of them in frame 0, else only sp, bp and pc.
         let reg_value = |n: u16| -> Option<u64> {
             match crate::symbols::dwarf_reg_name(n)? {
