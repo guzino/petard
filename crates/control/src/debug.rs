@@ -3849,10 +3849,10 @@ fn unwind_step(
     }
 }
 
-/// One `type_layout` member as a line: `+0x8 b: long [8] @0x55d0… = 2`, with
-/// `bits a..b` for bitfields; address and value appear only when an instance was given.
 const PROLOGUE_NOTE: &str = "in prologue: not stored yet";
 
+/// One `type_layout` member as a line: `+0x8 b: long [8] @0x55d0… = 2`, with
+/// `bits a..b` for bitfields; address and value appear only when an instance was given.
 fn member_line(m: &Value) -> String {
     let mut s = format!(
         "+0x{:x} {}: {}",
