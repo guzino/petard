@@ -614,10 +614,10 @@ fn is_blank_reply(content: Option<&str>) -> bool {
     content.is_none_or(|c| c.trim().is_empty())
 }
 
-/// Model rounds in one user turn, including a tool-less closer. Long live-debugging
-/// investigations make one or two tool calls per round, so this leaves room for them;
-/// mid-turn compaction keeps the history before the turn small.
-pub(crate) const MAX_TURN_MODEL_ROUNDS: u32 = 128;
+/// Runaway guard on model rounds in one user turn, including a tool-less closer. A turn
+/// normally ends when the model answers; the stall detector ends one that keeps repeating
+/// itself long before this. Mid-turn compaction keeps the history before the turn small.
+pub(crate) const MAX_TURN_MODEL_ROUNDS: u32 = 200;
 /// When this many rounds are left in the turn, the model is told to start wrapping up.
 const TURN_WRAP_UP_ROUNDS: u32 = 4;
 /// The closing round once the turn's tools are withdrawn.
@@ -1743,6 +1743,10 @@ async fn model_turn_inner(
         String,
         tokio::task::JoinHandle<crate::multiagent::WorkerReport>,
     > = std::collections::HashMap::new();
+    // Stops a turn that keeps making calls it already made (see `StallDetector`).
+    let mut turn_stall = crate::multiagent::StallDetector::default();
+    let mut turn_stalled = false;
+    let mut pending_stall_note: Option<String> = None;
     let workspace_hint_for_workers = workspace_path.clone().unwrap_or_else(|| ".".to_string());
     let mut constraints_prompt = String::new();
     let mut seen_constraints = match review_client::fetch_constraints(&surface).await {
@@ -1890,7 +1894,7 @@ async fn model_turn_inner(
     'bursts: loop {
         round = 0;
         let burst_start_rounds = stats.model_rounds;
-        while round < max_total && stats.model_rounds < MAX_TURN_MODEL_ROUNDS {
+        while round < max_total && (!turn_stalled && stats.model_rounds < MAX_TURN_MODEL_ROUNDS) {
             if cancel.load(Ordering::SeqCst) {
                 return Err(anyhow!("cancelled"));
             }
@@ -1987,6 +1991,14 @@ async fn model_turn_inner(
                 fast = use_fast,
                 "model chat completions"
             );
+            if let Some(note) = pending_stall_note.take() {
+                messages.push(ChatMsg::user(note));
+            }
+            if multiagent_on {
+                for note in finished_worker_reports(&mut worker_handles).await {
+                    messages.push(ChatMsg::user(note));
+                }
+            }
             if let Some(note) = turn_wrap_up_note(stats.model_rounds) {
                 tracing::info!(
                     rounds = stats.model_rounds,
@@ -2162,7 +2174,7 @@ async fn model_turn_inner(
                     && stats.ops > 0
                     && is_blank_reply(outcome.message.content.as_deref())
                     && continuations < MAX_CONTINUATIONS
-                    && stats.model_rounds < MAX_TURN_MODEL_ROUNDS
+                    && (!turn_stalled && stats.model_rounds < MAX_TURN_MODEL_ROUNDS)
                 {
                     if cancel.load(Ordering::SeqCst) {
                         return Err(anyhow!("cancelled"));
@@ -2171,9 +2183,22 @@ async fn model_turn_inner(
                     round = 0;
                     continue;
                 }
+                if multiagent_on && !worker_handles.is_empty() && !cancel.load(Ordering::SeqCst) {
+                    let notes = drain_background_workers(cancel, &mut worker_handles).await;
+                    if !notes.is_empty() && !cancel.load(Ordering::SeqCst) {
+                        let text = std::mem::take(&mut final_text);
+                        if !text.trim().is_empty() {
+                            messages.push(ChatMsg::assistant_text(text));
+                        }
+                        messages.extend(notes.into_iter().map(ChatMsg::user));
+                        messages.push(ChatMsg::user(WORKERS_FINISHED_NOTE.to_string()));
+                        round += 1;
+                        continue;
+                    }
+                }
                 if !is_scripted
                     && claim_checks < MAX_CLAIM_CHECKS
-                    && stats.model_rounds < MAX_TURN_MODEL_ROUNDS
+                    && (!turn_stalled && stats.model_rounds < MAX_TURN_MODEL_ROUNDS)
                 {
                     let issues = unbacked_claims(state, &final_text, project_ok).await;
                     if !issues.is_empty() {
@@ -2188,7 +2213,7 @@ async fn model_turn_inner(
                 match closer_decision(
                     &final_text,
                     continuations,
-                    stats.model_rounds,
+                    closer_rounds(stats.model_rounds, turn_stalled),
                     false,
                     project_ok,
                 ) {
@@ -2208,6 +2233,20 @@ async fn model_turn_inner(
                 }
             }
 
+            if !is_scripted {
+                match turn_stall.observe(tool_calls.iter().map(|(_, n, a, _)| (n.as_str(), a))) {
+                    crate::multiagent::StallVerdict::Progress => {}
+                    crate::multiagent::StallVerdict::Warn(note) => {
+                        tracing::info!("turn stall warning");
+                        pending_stall_note = Some(note);
+                    }
+                    crate::multiagent::StallVerdict::Stalled(why) => {
+                        tracing::warn!(%why, "turn stalled; closing with tools removed");
+                        turn_stalled = true;
+                    }
+                }
+            }
+
             // Keep the assistant tool_calls message in the transcript.
             messages.push(outcome.message);
 
@@ -2223,8 +2262,42 @@ async fn model_turn_inner(
             }
 
             set_pending_calls(state, tool_calls.len()).await;
+            // Foreground workers asked for in this reply start together, so they run in
+            // parallel; each `spawn_agent` call below then waits for its own report.
+            let mut prestarted: std::collections::HashMap<usize, Value> =
+                std::collections::HashMap::new();
+            if multiagent_on {
+                for (i, (_, name, args, _)) in tool_calls.iter().enumerate() {
+                    if name != "spawn_agent"
+                        || spawn_is_background(args)
+                        || cancel.load(Ordering::SeqCst)
+                    {
+                        continue;
+                    }
+                    let mut start_args = args.clone();
+                    if let Some(o) = start_args.as_object_mut() {
+                        o.insert("background".into(), json!(true));
+                    }
+                    let started = execute_orchestration_tool(
+                        control,
+                        &surface,
+                        host_token.as_deref(),
+                        state,
+                        cancel,
+                        cfg,
+                        &openai_tools,
+                        &workspace_hint_for_workers,
+                        &constraints_prompt,
+                        &mut worker_handles,
+                        name,
+                        &start_args,
+                    )
+                    .await;
+                    prestarted.insert(i, started);
+                }
+            }
             let mut touched: Vec<String> = Vec::new();
-            for (call_id, name, args, extra) in tool_calls {
+            for (call_idx, (call_id, name, args, extra)) in tool_calls.into_iter().enumerate() {
                 if cancel.load(Ordering::SeqCst) {
                     return Err(anyhow!("cancelled"));
                 }
@@ -2248,21 +2321,28 @@ async fn model_turn_inner(
                         extra,
                     )
                     .await;
-                    let result = execute_orchestration_tool(
-                        control,
-                        &surface,
-                        host_token.as_deref(),
-                        state,
-                        cancel,
-                        cfg,
-                        &openai_tools,
-                        &workspace_hint_for_workers,
-                        &constraints_prompt,
-                        &mut worker_handles,
-                        &name,
-                        &args,
-                    )
-                    .await;
+                    let result = match prestarted.remove(&call_idx) {
+                        Some(started) => {
+                            finish_foreground_spawn(cancel, &mut worker_handles, started).await
+                        }
+                        None => {
+                            execute_orchestration_tool(
+                                control,
+                                &surface,
+                                host_token.as_deref(),
+                                state,
+                                cancel,
+                                cfg,
+                                &openai_tools,
+                                &workspace_hint_for_workers,
+                                &constraints_prompt,
+                                &mut worker_handles,
+                                &name,
+                                &args,
+                            )
+                            .await
+                        }
+                    };
                     let ok = result.get("ok").and_then(Value::as_bool).unwrap_or(true);
                     let dur = t0_orch.elapsed().as_millis() as u64;
                     record_tool_step_update(
@@ -2817,7 +2897,7 @@ async fn model_turn_inner(
             return Err(anyhow!("cancelled"));
         }
         if final_text.is_empty()
-            && stats.model_rounds < MAX_TURN_MODEL_ROUNDS
+            && (!turn_stalled && stats.model_rounds < MAX_TURN_MODEL_ROUNDS)
             && stats.model_rounds > burst_start_rounds
         {
             // Budget spent on tool calls. A tool-less summary is not a closer, so
@@ -2843,10 +2923,27 @@ async fn model_turn_inner(
             )
             .await?;
         }
+        if multiagent_on
+            && !tools_removed
+            && !worker_handles.is_empty()
+            && !cancel.load(Ordering::SeqCst)
+        {
+            let notes = drain_background_workers(cancel, &mut worker_handles).await;
+            if !notes.is_empty() && !cancel.load(Ordering::SeqCst) {
+                let text = std::mem::take(&mut final_text);
+                if !text.trim().is_empty() {
+                    messages.push(ChatMsg::assistant_text(text));
+                }
+                messages.extend(notes.into_iter().map(ChatMsg::user));
+                messages.push(ChatMsg::user(WORKERS_FINISHED_NOTE.to_string()));
+                force_strip = false;
+                continue 'bursts;
+            }
+        }
         if !is_scripted
             && !tools_removed
             && claim_checks < MAX_CLAIM_CHECKS
-            && stats.model_rounds < MAX_TURN_MODEL_ROUNDS
+            && (!turn_stalled && stats.model_rounds < MAX_TURN_MODEL_ROUNDS)
         {
             let issues = unbacked_claims(state, &final_text, project_ok).await;
             if !issues.is_empty() {
@@ -2864,7 +2961,7 @@ async fn model_turn_inner(
         match closer_decision(
             &final_text,
             continuations,
-            stats.model_rounds,
+            closer_rounds(stats.model_rounds, turn_stalled),
             tools_removed,
             project_ok,
         ) {
@@ -3223,6 +3320,183 @@ pub(crate) async fn run_host_local_tool_for_worker(
     }
 }
 
+/// Told to the coordinator after the host waited for its background workers at the end of
+/// its turn.
+const WORKERS_FINISHED_NOTE: &str =
+    "Your background workers have finished and their reports are above. \
+     Use them to finish your reply; call tools only if something in them still needs checking.";
+
+/// How long a stopped turn waits for a worker to write its partial report before aborting it.
+const WORKER_STOP_GRACE: Duration = Duration::from_secs(10);
+
+/// `spawn_agent(background: true)`: the coordinator keeps working and gets the report later.
+fn spawn_is_background(args: &Value) -> bool {
+    args.get("background").and_then(Value::as_bool) == Some(true)
+}
+
+/// The round count `closer_decision` sees: a stalled turn counts as out of rounds.
+fn closer_rounds(model_rounds: u32, stalled: bool) -> u32 {
+    if stalled {
+        model_rounds.max(MAX_TURN_MODEL_ROUNDS)
+    } else {
+        model_rounds
+    }
+}
+
+#[derive(Debug)]
+enum WorkerWait {
+    /// The worker finished: its report.
+    Done(Value),
+    /// The wait timed out; the worker keeps running and its handle stays registered.
+    Running,
+    /// No running worker with that id in this turn.
+    Missing,
+}
+
+/// Waits for a worker's report. A timeout leaves the worker running: waiting never cancels.
+/// When the user stops the turn the worker stops itself and reports; it is aborted only if
+/// it does not within [`WORKER_STOP_GRACE`].
+async fn await_worker_report(
+    cancel: &AtomicBool,
+    worker_handles: &mut std::collections::HashMap<
+        String,
+        tokio::task::JoinHandle<crate::multiagent::WorkerReport>,
+    >,
+    id: &str,
+    timeout: Option<Duration>,
+) -> WorkerWait {
+    let Some(mut handle) = worker_handles.remove(id) else {
+        return WorkerWait::Missing;
+    };
+    let deadline = timeout.map(|t| std::time::Instant::now() + t);
+    let mut stop_seen: Option<std::time::Instant> = None;
+    let mut tick = tokio::time::interval(Duration::from_millis(200));
+    loop {
+        tokio::select! {
+            res = &mut handle => {
+                return WorkerWait::Done(match res {
+                    Ok(rep) => rep.to_json(),
+                    Err(e) => json!({
+                        "agent_id": id,
+                        "status": "failed",
+                        "error": format!("worker task ended abnormally: {e}"),
+                    }),
+                });
+            }
+            _ = tick.tick() => {
+                if cancel.load(Ordering::SeqCst) {
+                    let seen = *stop_seen.get_or_insert_with(std::time::Instant::now);
+                    if seen.elapsed() >= WORKER_STOP_GRACE {
+                        handle.abort();
+                        return WorkerWait::Done(json!({
+                            "agent_id": id,
+                            "status": "cancelled",
+                            "stop_reason": "user_stop",
+                            "summary": "Stopped: the user stopped the turn.",
+                        }));
+                    }
+                } else if deadline.is_some_and(|d| std::time::Instant::now() >= d) {
+                    worker_handles.insert(id.to_string(), handle);
+                    return WorkerWait::Running;
+                }
+            }
+        }
+    }
+}
+
+/// Completes a foreground `spawn_agent`: waits for the started worker and returns its
+/// report as the tool result. A failed start is returned as is.
+async fn finish_foreground_spawn(
+    cancel: &AtomicBool,
+    worker_handles: &mut std::collections::HashMap<
+        String,
+        tokio::task::JoinHandle<crate::multiagent::WorkerReport>,
+    >,
+    started: Value,
+) -> Value {
+    if started.get("ok").and_then(Value::as_bool) != Some(true) {
+        return started;
+    }
+    let id = started
+        .get("agent_id")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_string();
+    match await_worker_report(cancel, worker_handles, &id, None).await {
+        WorkerWait::Done(mut report) => {
+            if let Some(o) = report.as_object_mut() {
+                o.insert("ok".into(), json!(true));
+            }
+            report
+        }
+        WorkerWait::Running | WorkerWait::Missing => started,
+    }
+}
+
+/// The message that hands a background worker's report to the coordinator.
+fn worker_report_note(id: &str, report: &Value) -> String {
+    format!(
+        "[worker report] Background worker `{id}` finished:\n{}",
+        provider::truncate_tool_content(report, 8000)
+    )
+}
+
+/// Reports of background workers that have finished since the last round. Nothing waits:
+/// workers still running stay registered.
+async fn finished_worker_reports(
+    worker_handles: &mut std::collections::HashMap<
+        String,
+        tokio::task::JoinHandle<crate::multiagent::WorkerReport>,
+    >,
+) -> Vec<String> {
+    let mut done: Vec<String> = worker_handles
+        .iter()
+        .filter(|(_, h)| h.is_finished())
+        .map(|(id, _)| id.clone())
+        .collect();
+    done.sort();
+    let mut notes = Vec::new();
+    for id in done {
+        if let Some(handle) = worker_handles.remove(&id) {
+            let report = match handle.await {
+                Ok(rep) => rep.to_json(),
+                Err(e) => json!({
+                    "agent_id": id,
+                    "status": "failed",
+                    "error": format!("worker task ended abnormally: {e}"),
+                }),
+            };
+            notes.push(worker_report_note(&id, &report));
+        }
+    }
+    notes
+}
+
+/// Waits for every background worker still running, for the end of the turn.
+async fn drain_background_workers(
+    cancel: &AtomicBool,
+    worker_handles: &mut std::collections::HashMap<
+        String,
+        tokio::task::JoinHandle<crate::multiagent::WorkerReport>,
+    >,
+) -> Vec<String> {
+    let mut ids: Vec<String> = worker_handles.keys().cloned().collect();
+    ids.sort();
+    tracing::info!(
+        n = ids.len(),
+        "waiting for background workers before closing the turn"
+    );
+    let mut notes = Vec::new();
+    for id in ids {
+        if let WorkerWait::Done(report) =
+            await_worker_report(cancel, worker_handles, &id, None).await
+        {
+            notes.push(worker_report_note(&id, &report));
+        }
+    }
+    notes
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn execute_orchestration_tool(
     control: &str,
@@ -3242,8 +3516,8 @@ async fn execute_orchestration_tool(
     args: &Value,
 ) -> Value {
     use crate::multiagent::{
-        sync_control_lease, AgentRole, AgentRunStatus, AgentSummary, LeaseSyncOutcome,
-        MAX_CONCURRENT_WORKERS, MAX_WORKER_ROUNDS,
+        sync_control_lease, worker_max_rounds, AgentRole, AgentRunStatus, AgentSummary,
+        LeaseSyncOutcome, MAX_CONCURRENT_WORKERS,
     };
 
     match name {
@@ -3277,11 +3551,10 @@ async fn execute_orchestration_tool(
                     "detail": "only role=debugger may hold the exclusive debugger lease",
                 });
             }
-            let max_rounds = args
-                .get("max_rounds")
-                .and_then(Value::as_u64)
-                .map(|v| (v as u32).clamp(role.default_max_rounds(), MAX_WORKER_ROUNDS))
-                .unwrap_or_else(|| role.default_max_rounds());
+            // No round budget: the worker runs until it answers. This is only the
+            // runaway ceiling.
+            let max_rounds = worker_max_rounds();
+            let background = spawn_is_background(args);
             let use_fast = match args.get("model_tier").and_then(Value::as_str) {
                 Some("fast") => true,
                 Some("primary") => false,
@@ -3358,6 +3631,9 @@ async fn execute_orchestration_tool(
                         error: None,
                         touched_files: Vec::new(),
                         evidence_node_ids: Vec::new(),
+                        stop_reason: None,
+                        partial: false,
+                        prompt_tokens: 0,
                     },
                     Arc::clone(&wcancel),
                 );
@@ -3421,14 +3697,19 @@ async fn execute_orchestration_tool(
                 constraints_prompt.to_string(),
             );
             worker_handles.insert(worker_id.clone(), handle);
-            json!({
+            let started = json!({
                 "ok": true,
                 "agent_id": worker_id,
                 "role": role.as_str(),
                 "holds_debugger_lease": want_lease,
-                "max_rounds": max_rounds,
+                "background": background,
                 "status": "running",
-            })
+            });
+            if background {
+                started
+            } else {
+                finish_foreground_spawn(parent_cancel, worker_handles, started).await
+            }
         }
         "wait_agents" => {
             let ids: Vec<String> = args
@@ -3441,47 +3722,31 @@ async fn execute_orchestration_tool(
                         .collect()
                 })
                 .unwrap_or_default();
-            let timeout = Duration::from_secs(
-                args.get("timeout_secs")
-                    .and_then(Value::as_u64)
-                    .unwrap_or(180)
-                    .clamp(1, 600),
-            );
+            // No timeout means "until they finish". A timeout never cancels a worker.
+            let timeout = args
+                .get("timeout_secs")
+                .and_then(Value::as_u64)
+                .filter(|n| *n > 0)
+                .map(Duration::from_secs);
             let mut reports: Vec<Value> = Vec::new();
             for id in ids {
                 if parent_cancel.load(Ordering::SeqCst) {
                     break;
                 }
-                if let Some(handle) = worker_handles.remove(&id) {
-                    match tokio::time::timeout(timeout, handle).await {
-                        Ok(Ok(rep)) => reports.push(rep.to_json()),
-                        Ok(Err(e)) => reports.push(json!({
-                            "agent_id": id,
-                            "status": "failed",
-                            "error": format!("worker join error: {e}"),
-                        })),
-                        Err(_) => {
-                            if let Ok(mut reg) = state.lock().await.multiagent.lock() {
-                                reg.cancel_one(&id);
-                            }
-                            reports.push(json!({
+                match await_worker_report(parent_cancel, worker_handles, &id, timeout).await {
+                    WorkerWait::Done(report) => reports.push(report),
+                    WorkerWait::Running | WorkerWait::Missing => {
+                        let st = state.lock().await;
+                        let existing = st.multiagent.lock().ok().and_then(|reg| {
+                            reg.snapshot_agents().into_iter().find(|a| a.agent_id == id)
+                        });
+                        match existing {
+                            Some(a) => reports.push(json!(a)),
+                            None => reports.push(json!({
                                 "agent_id": id,
-                                "status": "timeout",
-                                "error": format!("worker timed out after {}s", timeout.as_secs()),
-                            }));
+                                "status": "not_found",
+                            })),
                         }
-                    }
-                } else {
-                    let st = state.lock().await;
-                    let existing = st.multiagent.lock().ok().and_then(|reg| {
-                        reg.snapshot_agents().into_iter().find(|a| a.agent_id == id)
-                    });
-                    match existing {
-                        Some(a) => reports.push(json!(a)),
-                        None => reports.push(json!({
-                            "agent_id": id,
-                            "status": "not_found",
-                        })),
                     }
                 }
             }
@@ -3525,13 +3790,15 @@ async fn execute_orchestration_tool(
             }
             // Wait for the worker task to finish (abort + await if grace window expires) BEFORE
             // releasing the workspace write slot or debugger lease so no write can overlap.
+            let mut partial_report: Option<Value> = None;
             if let Some(mut handle) = worker_handles.remove(&id) {
-                if tokio::time::timeout(Duration::from_secs(2), &mut handle)
-                    .await
-                    .is_err()
-                {
-                    handle.abort();
-                    let _ = handle.await;
+                match tokio::time::timeout(Duration::from_secs(5), &mut handle).await {
+                    Ok(Ok(rep)) => partial_report = Some(rep.to_json()),
+                    Ok(Err(_)) => {}
+                    Err(_) => {
+                        handle.abort();
+                        let _ = handle.await;
+                    }
                 }
             }
             let (handed_back, coord_meta_id, turn_id) = {
@@ -3564,6 +3831,7 @@ async fn execute_orchestration_tool(
                 "ok": existed,
                 "agent_id": id,
                 "status": if existed { "cancelled" } else { "not_found" },
+                "report": partial_report,
             })
         }
         "handoff_debugger_lease" => {
@@ -5125,6 +5393,86 @@ fn resume_pending_inbox(st: &mut HostState, state: &Arc<Mutex<HostState>>) {
 mod tests {
     use super::*;
     use crate::review_client::test_support::{closed_surface, fake_surface};
+
+    fn report(summary: &str) -> crate::multiagent::WorkerReport {
+        crate::multiagent::WorkerReport {
+            agent_id: "researcher-1".into(),
+            status: "completed".into(),
+            summary: summary.into(),
+            stop_reason: "answered".into(),
+            ..Default::default()
+        }
+    }
+
+    #[tokio::test]
+    async fn a_wait_that_times_out_leaves_the_worker_running() {
+        let mut handles = std::collections::HashMap::new();
+        handles.insert(
+            "researcher-1".to_string(),
+            tokio::spawn(async {
+                tokio::time::sleep(Duration::from_millis(400)).await;
+                report("found it")
+            }),
+        );
+        let cancel = AtomicBool::new(false);
+        let w = await_worker_report(
+            &cancel,
+            &mut handles,
+            "researcher-1",
+            Some(Duration::from_millis(50)),
+        )
+        .await;
+        assert!(matches!(w, WorkerWait::Running), "{w:?}");
+        assert!(
+            handles.contains_key("researcher-1"),
+            "still registered, not cancelled"
+        );
+        let WorkerWait::Done(rep) =
+            await_worker_report(&cancel, &mut handles, "researcher-1", None).await
+        else {
+            panic!("waiting without a timeout returns the report");
+        };
+        assert_eq!(rep["summary"], "found it");
+        assert!(matches!(
+            await_worker_report(&cancel, &mut handles, "researcher-1", None).await,
+            WorkerWait::Missing
+        ));
+    }
+
+    #[tokio::test]
+    async fn finished_background_workers_are_reported_once() {
+        let mut handles = std::collections::HashMap::new();
+        handles.insert(
+            "researcher-1".to_string(),
+            tokio::spawn(async { report("done early") }),
+        );
+        handles.insert(
+            "researcher-2".to_string(),
+            tokio::spawn(async {
+                tokio::time::sleep(Duration::from_secs(30)).await;
+                report("late")
+            }),
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let notes = finished_worker_reports(&mut handles).await;
+        assert_eq!(notes.len(), 1, "{notes:?}");
+        assert!(notes[0].starts_with("[worker report] Background worker `researcher-1` finished"));
+        assert!(notes[0].contains("done early"));
+        assert!(finished_worker_reports(&mut handles).await.is_empty());
+        assert!(
+            handles.contains_key("researcher-2"),
+            "running workers are left alone"
+        );
+        handles.remove("researcher-2").unwrap().abort();
+    }
+
+    #[test]
+    fn a_stalled_turn_counts_as_out_of_rounds_for_the_closer() {
+        assert_eq!(closer_rounds(7, false), 7);
+        assert_eq!(closer_rounds(7, true), MAX_TURN_MODEL_ROUNDS);
+        assert!(spawn_is_background(&json!({ "background": true })));
+        assert!(!spawn_is_background(&json!({ "role": "researcher" })));
+    }
 
     fn constraints_body(hash: &str, keys: &[&str]) -> String {
         let items: Vec<Value> = keys

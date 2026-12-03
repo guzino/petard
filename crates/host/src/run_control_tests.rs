@@ -1096,7 +1096,18 @@ async fn fast_forward_holds_at_post_project() {
 async fn post_proof_cap_without_a_host_local_step_lets_the_model_finish() {
     // The rig's budget is 8 rounds: the cap lands in the second burst, past the budget,
     // where the close-loop nudge rounds no longer run.
-    let mut steps: Vec<Value> = (0..6).map(|_| tools(&["get_regs"])).collect();
+    // Six different reads: real investigation, not a repeat loop the stall detector stops.
+    let mut steps: Vec<Value> = [
+        "get_regs",
+        "maps",
+        "backtrace",
+        "list_threads",
+        "runtime_info",
+        "hit_summary",
+    ]
+    .iter()
+    .map(|t| tools(&[t]))
+    .collect();
     steps.push(tools(&["write_memory"]));
     steps.extend((0..4).map(|_| tools(&["read_memory"])));
     steps.push(text_reply("fixed and tested"));
@@ -1104,7 +1115,7 @@ async fn post_proof_cap_without_a_host_local_step_lets_the_model_finish() {
     r.start("prove then fix").await;
     let run = r.finished().await;
     // Every scripted reply was requested (the model kept driving after the cap), and the
-    // turn stayed well inside the 64-round hard cap.
+    // turn stayed well inside the hard round ceiling.
     let requests = r.model.requests.load(Ordering::SeqCst);
     assert!(
         (12..=20).contains(&requests),
@@ -4691,4 +4702,94 @@ async fn auto_summarize_mid_turn_keeps_the_turns_own_messages() {
     assert!(st.chat[0].is_summary());
     assert!(st.chat.iter().any(|m| m.text == "CURRENT_Q"));
     assert!(!st.compacting);
+}
+
+/// Worker model calls carry the worker system prompt; everything else is the coordinator.
+fn is_worker_call(raw: &str) -> bool {
+    raw.contains("You are Petard worker")
+}
+
+fn coordinator_bodies(bodies: &[Value]) -> Vec<String> {
+    bodies
+        .iter()
+        .map(Value::to_string)
+        .filter(|b| !is_worker_call(b))
+        .collect()
+}
+
+// A foreground `spawn_agent` blocks until the worker answers and returns its report as
+// the tool result, instead of "running" plus a separate wait.
+#[tokio::test]
+async fn foreground_worker_report_is_the_spawn_tool_result() {
+    let coord = Arc::new(AtomicUsize::new(0));
+    let c = Arc::clone(&coord);
+    let (reply, bodies) = capture(Arc::new(move |_idx, raw: &str| {
+        if is_worker_call(raw) {
+            return text_reply("WORKER-FINDING: comm_timer_delete frees a live event");
+        }
+        match c.fetch_add(1, Ordering::SeqCst) {
+            0 => tool_reply(&[(
+                "spawn_agent",
+                json!({ "role": "researcher", "task": "audit util/netevent.c" }),
+            )]),
+            _ => text_reply("The worker found the free of a live event."),
+        }
+    }));
+    let r = rig(reply, false, false).await;
+    r.start("find the bug").await;
+    r.finished().await;
+    assert_eq!(
+        last_assistant(&r).await.0,
+        "The worker found the free of a live event."
+    );
+    let coord_bodies = coordinator_bodies(&bodies.lock().unwrap());
+    assert_eq!(coord_bodies.len(), 2, "one round to spawn, one to answer");
+    let second = &coord_bodies[1];
+    assert!(second.contains("WORKER-FINDING"), "{second}");
+    assert!(
+        second.contains("answered"),
+        "stop reason reaches the coordinator: {second}"
+    );
+    assert!(
+        !second.contains("[worker report]"),
+        "not delivered twice: {second}"
+    );
+}
+
+// A background worker still running when the coordinator wants to finish: the host waits
+// for it and hands its report over, so the final answer can use it.
+#[tokio::test]
+async fn turn_waits_for_background_workers_and_delivers_their_reports() {
+    let coord = Arc::new(AtomicUsize::new(0));
+    let c = Arc::clone(&coord);
+    let (reply, bodies) = capture(Arc::new(move |_idx, raw: &str| {
+        if is_worker_call(raw) {
+            // Slower than the coordinator's next round.
+            std::thread::sleep(std::time::Duration::from_millis(400));
+            return text_reply("WORKER-FINDING: the ring links to itself");
+        }
+        match c.fetch_add(1, Ordering::SeqCst) {
+            0 => tool_reply(&[(
+                "spawn_agent",
+                json!({ "role": "researcher", "task": "audit evmap", "background": true }),
+            )]),
+            1 => text_reply("Waiting on the researcher."),
+            _ => text_reply("Final answer using the worker report."),
+        }
+    }));
+    let r = rig(reply, false, false).await;
+    r.start("find the bug").await;
+    r.finished().await;
+    assert_eq!(
+        last_assistant(&r).await.0,
+        "Final answer using the worker report."
+    );
+    let coord_bodies = coordinator_bodies(&bodies.lock().unwrap());
+    let last = coord_bodies.last().unwrap();
+    assert!(last.contains("[worker report]"), "{last}");
+    assert!(last.contains("WORKER-FINDING"), "{last}");
+    assert!(
+        last.contains("Your background workers have finished"),
+        "{last}"
+    );
 }
