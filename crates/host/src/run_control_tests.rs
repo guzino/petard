@@ -3211,16 +3211,17 @@ async fn third_empty_reply_fails_the_turn_instead_of_completed_zero_tool_calls()
     assert_eq!(usage.completion_tokens, 0);
 }
 
-// #140: the tool-less summary call sends neither `tools` nor `tool_choice`.
+// #140: the summary call never sends `tool_choice` without `tools`. It keeps the turn's tools
+// and sends `tool_choice: "none"`, so the model has to answer in text.
 #[tokio::test]
-async fn summary_call_omits_tools_and_tool_choice() {
+async fn summary_call_keeps_tools_with_tool_choice_none() {
     let (reply, bodies) = capture(Arc::new(|idx, raw: &str| {
         if idx == 0 {
             tools(&["get_regs"])
-        } else if raw.contains("\"tools\"") {
-            empty_reply(0)
-        } else {
+        } else if raw.contains("\"tool_choice\":\"none\"") {
             text_reply("Summary after tools.")
+        } else {
+            empty_reply(0)
         }
     }));
     let r = rig(reply, false, false).await;
@@ -3229,12 +3230,48 @@ async fn summary_call_omits_tools_and_tool_choice() {
     assert_eq!(last_assistant(&r).await.0, "Summary after tools.");
     let bodies = bodies.lock().unwrap().clone();
     let summary = bodies.last().unwrap();
-    assert!(summary.get("tools").is_none(), "{summary}");
-    assert!(summary.get("tool_choice").is_none(), "{summary}");
+    assert_eq!(summary["tool_choice"], "none", "{summary}");
+    assert!(
+        summary["tools"].as_array().is_some_and(|t| !t.is_empty()),
+        "{summary}"
+    );
     for b in &bodies[..bodies.len() - 1] {
         assert_eq!(b["tool_choice"], "auto");
         assert!(b["tools"].as_array().is_some_and(|t| !t.is_empty()));
     }
+}
+
+// A summary that comes back as a tool call with no text (Gemini does this) is asked once
+// more in plain text instead of ending on "Completed N tool call(s).".
+#[tokio::test]
+async fn summary_that_returns_a_tool_call_is_retried_for_text() {
+    let summaries = Arc::new(AtomicUsize::new(0));
+    let seen = Arc::clone(&summaries);
+    let (reply, bodies) = capture(Arc::new(move |idx, raw: &str| {
+        if idx == 0 {
+            tools(&["get_regs"])
+        } else if raw.contains("\"tool_choice\":\"none\"") {
+            if seen.fetch_add(1, Ordering::SeqCst) == 0 {
+                tools(&["get_regs"])
+            } else {
+                text_reply("Registers read; nothing else verified.")
+            }
+        } else {
+            empty_reply(0)
+        }
+    }));
+    let r = rig(reply, false, false).await;
+    r.start("read the registers").await;
+    r.finished().await;
+    assert_eq!(
+        last_assistant(&r).await.0,
+        "Registers read; nothing else verified."
+    );
+    assert_eq!(summaries.load(Ordering::SeqCst), 2);
+    let bodies = bodies.lock().unwrap().clone();
+    let retry = bodies.last().unwrap().to_string();
+    assert!(retry.contains("Your last reply had no text."), "{retry}");
+    assert!(retry.contains("tools are now disabled"), "{retry}");
 }
 
 // #141: host-written tool-count fallbacks are not replayed to the model as its own answers.
@@ -4003,7 +4040,7 @@ async fn four_continuations_then_a_final_with_tools_removed() {
 async fn tool_bursts_do_not_stop_at_four_continuations_before_turn_cap() {
     let control = project_case_mcp().await;
     // 12 tool calls with max_rounds=2 requires 6 bursts (5 burst boundaries),
-    // which exceeds MAX_CONTINUATIONS (4) but stays well below MAX_TURN_MODEL_ROUNDS (64).
+    // which exceeds MAX_CONTINUATIONS (4) but stays well below MAX_TURN_MODEL_ROUNDS.
     let mut steps: Vec<provider::ScriptStep> =
         (0..12).map(|_| continue_tool("read_memory", "")).collect();
     steps.push(continue_text("done after 12 tool calls"));
@@ -4020,24 +4057,42 @@ async fn tool_bursts_do_not_stop_at_four_continuations_before_turn_cap() {
 }
 
 #[tokio::test]
-async fn sixty_four_model_rounds_then_a_final_with_tools_removed() {
+async fn turn_round_cap_then_a_final_with_tools_removed() {
     let control = project_case_mcp().await;
+    let cap = crate::turn::MAX_TURN_MODEL_ROUNDS as usize;
     let mut steps = Vec::new();
-    for _ in 0..64 {
+    for _ in 0..cap {
         steps.push(continue_tool("read_memory", ""));
     }
     steps.push(continue_text("I will continue"));
-    let (state, model_cfg, root) = run_scripted_chat(control, steps, 64).await;
+    let (state, model_cfg, root) = run_scripted_chat(control, steps, cap as u32).await;
     let log = model_cfg.script_log_snapshot();
     let tools = model_cfg.script_tools_snapshot();
-    assert_eq!(log.len(), 65);
-    assert!(tools[..64].iter().all(|t| !t.is_empty()));
-    assert!(tools[64].is_empty());
+    assert_eq!(log.len(), cap + 1);
+    assert!(tools[..cap].iter().all(|t| !t.is_empty()));
+    assert!(tools[cap].is_empty());
     assert_eq!(nudge_hits(&log), 0);
+    // Warned once, four rounds before the cap, and told to write the closing reply.
+    let warned: Vec<usize> = log
+        .iter()
+        .enumerate()
+        .filter(|(_, msgs)| {
+            msgs.last()
+                .and_then(|m| m.content.as_deref())
+                .is_some_and(|c| c.starts_with("Round budget:"))
+        })
+        .map(|(i, _)| i)
+        .collect();
+    assert_eq!(warned, vec![cap - 4]);
+    let closer = log[cap]
+        .last()
+        .and_then(|m| m.content.clone())
+        .unwrap_or_default();
+    assert!(closer.contains("tools are now disabled"), "{closer}");
     assert_eq!(model_cfg.pending_script_steps(), 0);
     let st = state.lock().await;
     assert_eq!(st.chat.last().unwrap().text, "I will continue");
-    assert_eq!(st.last_model_rounds, 65);
+    assert_eq!(st.last_model_rounds, cap as u32 + 1);
     drop(st);
     let _ = std::fs::remove_dir_all(root);
 }

@@ -328,9 +328,67 @@ async fn model_round(
     assistant_msg_id: Option<u64>,
     round: u32,
 ) -> Result<CompletionOutcome> {
+    model_round_with(
+        state,
+        cancel,
+        cfg,
+        messages,
+        tools,
+        assistant_msg_id,
+        round,
+        false,
+    )
+    .await
+}
+
+/// A model round that must answer in text: `tools` are still sent (they are part of the
+/// cached prompt prefix and tell the model what its transcript's tool calls were), but with
+/// `tool_choice: "none"`. Leaving the tools out is not enough: with a transcript full of
+/// tool calls, some models (Gemini) answer with another tool call and no text anyway.
+async fn model_round_text_only(
+    state: &Arc<Mutex<HostState>>,
+    cancel: &AtomicBool,
+    cfg: &ModelConfig,
+    messages: &[ChatMsg],
+    tools: &[Value],
+    assistant_msg_id: Option<u64>,
+    round: u32,
+) -> Result<CompletionOutcome> {
+    model_round_with(
+        state,
+        cancel,
+        cfg,
+        messages,
+        tools,
+        assistant_msg_id,
+        round,
+        true,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn model_round_with(
+    state: &Arc<Mutex<HostState>>,
+    cancel: &AtomicBool,
+    cfg: &ModelConfig,
+    messages: &[ChatMsg],
+    tools: &[Value],
+    assistant_msg_id: Option<u64>,
+    round: u32,
+    text_only: bool,
+) -> Result<CompletionOutcome> {
     set_substate(state, Some(Substate::WaitingModel)).await;
     let t0 = std::time::Instant::now();
-    let out = cancellable(cancel, provider::chat_completions(cfg, messages, tools)).await;
+    let out = if text_only {
+        cancellable(
+            cancel,
+            provider::chat_completions_text_only(cfg, messages, tools),
+        )
+        .await
+    } else {
+        cancellable(cancel, provider::chat_completions(cfg, messages, tools)).await
+    };
     let round_ms = t0.elapsed().as_millis() as u64;
     set_substate(state, None).await;
     if let Ok(ref outcome) = out {
@@ -339,6 +397,7 @@ async fn model_round(
             round,
             model = %cfg.model,
             tools = tools.len(),
+            text_only,
             finish_reason = %outcome.finish_reason,
             content_len = outcome.message.content.as_deref().map_or(0, str::len),
             tool_calls = provider::extract_tool_calls(&outcome.message).len(),
@@ -555,8 +614,29 @@ fn is_blank_reply(content: Option<&str>) -> bool {
     content.is_none_or(|c| c.trim().is_empty())
 }
 
-/// Model rounds in one user turn, including a tool-less closer.
-const MAX_TURN_MODEL_ROUNDS: u32 = 64;
+/// Model rounds in one user turn, including a tool-less closer. Long live-debugging
+/// investigations make one or two tool calls per round, so this leaves room for them;
+/// mid-turn compaction keeps the history before the turn small.
+pub(crate) const MAX_TURN_MODEL_ROUNDS: u32 = 128;
+/// When this many rounds are left in the turn, the model is told to start wrapping up.
+const TURN_WRAP_UP_ROUNDS: u32 = 4;
+/// The closing round once the turn's tools are withdrawn.
+const STRIP_FINAL_PROMPT: &str = "The tool budget for this turn is spent and tools are now disabled. \
+     Write your final reply in plain text: what you established (with evidence and exact file:line citations), \
+     what is still unverified, and the concrete next steps. Do not call tools and do not claim work no tool result shows.";
+const STRIP_FINAL_RETRY: &str =
+    "Your last reply had no text. Tools are disabled: answer in plain text only, now.";
+
+/// A note for the model when the turn's round budget is nearly spent, sent once.
+fn turn_wrap_up_note(model_rounds: u32) -> Option<String> {
+    let left = MAX_TURN_MODEL_ROUNDS.checked_sub(model_rounds)?;
+    (left == TURN_WRAP_UP_ROUNDS).then(|| {
+        format!(
+            "Round budget: {left} model rounds are left in this turn. Finish the most important remaining \
+             step, then reply in text with your findings and evidence; anything unfinished goes under next steps."
+        )
+    })
+}
 /// Tool bursts started after an idle closer. The next reply is a real final.
 const MAX_CONTINUATIONS: u32 = 4;
 const CONTINUE_NUDGE: &str =
@@ -604,6 +684,148 @@ fn arm_continuation(messages: &mut Vec<ChatMsg>, final_text: &mut String, contin
         messages.push(ChatMsg::assistant_text(text));
     }
     messages.push(ChatMsg::user(CONTINUE_NUDGE.to_string()));
+}
+
+/// Times one turn is sent back to back up the claims in its closing reply.
+const MAX_CLAIM_CHECKS: u32 = 2;
+
+fn is_negation_word(word: &str) -> bool {
+    matches!(
+        word,
+        "not"
+            | "no"
+            | "nothing"
+            | "never"
+            | "none"
+            | "haven"
+            | "hasn"
+            | "didn"
+            | "don"
+            | "wasn"
+            | "weren"
+            | "won"
+            | "cannot"
+            | "couldn"
+            | "without"
+            | "yet"
+    )
+}
+
+/// The reply says the work was projected (proposed) for human review.
+fn claims_projection(text: &str) -> bool {
+    closer_sentences(text).iter().any(|s| {
+        let has = |w: &str| s.iter().any(|x| x == w);
+        let claim = has("projected")
+            || ((has("proposed") || has("submitted")) && (has("review") || has("revision")));
+        claim && !s.iter().any(|w| is_negation_word(w))
+    })
+}
+
+/// A backticked token that reads as a workspace-relative path (`dir/`, `a/b.c`, `x.py`).
+fn path_like(token: &str) -> bool {
+    if token.is_empty()
+        || token.len() > 200
+        || token.starts_with(['/', '-', '~', '.'])
+        || token.contains("..")
+        || !token
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.' | '/'))
+    {
+        return false;
+    }
+    if token.contains('/') {
+        return true;
+    }
+    match token.rsplit_once('.') {
+        Some((stem, ext)) => {
+            !stem.is_empty()
+                && (1..=4).contains(&ext.len())
+                && ext.chars().all(|c| c.is_ascii_alphabetic())
+        }
+        None => false,
+    }
+}
+
+/// Paths the reply says it created, wrote or added (backticked, in a sentence with such a verb).
+fn claimed_new_paths(text: &str) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for line in text.lines() {
+        let words = closer_words(line);
+        let creates = words.iter().any(|w| {
+            matches!(
+                w.as_str(),
+                "created" | "added" | "wrote" | "written" | "saved" | "generated"
+            )
+        });
+        if !creates || words.iter().any(|w| is_negation_word(w)) {
+            continue;
+        }
+        for (i, token) in line.split('`').enumerate() {
+            if i % 2 == 1 && path_like(token) && !out.iter().any(|p| p == token) {
+                out.push(token.to_string());
+            }
+        }
+    }
+    out
+}
+
+/// Claims in a closing reply that this turn's tool calls and the workspace do not back:
+/// a projection with no accepted `project` call, or created paths that do not exist.
+async fn unbacked_claims(
+    state: &Arc<Mutex<HostState>>,
+    text: &str,
+    project_ok: bool,
+) -> Vec<String> {
+    let mut issues = Vec::new();
+    if !project_ok && claims_projection(text) {
+        issues.push(
+            "it says the work was projected for review, but no `project` call succeeded in this turn"
+                .to_string(),
+        );
+    }
+    let paths = claimed_new_paths(text);
+    if paths.is_empty() {
+        return issues;
+    }
+    let root = {
+        let st = state.lock().await;
+        workspace_fs::require_project_root(st.project.as_ref()).ok()
+    };
+    if let Some(root) = root {
+        let missing: Vec<String> = paths
+            .into_iter()
+            .filter(|p| workspace_fs::path_exists(&root, p) == Some(false))
+            .map(|p| format!("`{p}`"))
+            .collect();
+        if !missing.is_empty() {
+            issues.push(format!(
+                "it says it created {}, but {} not exist in the workspace",
+                missing.join(", "),
+                if missing.len() == 1 {
+                    "that path does"
+                } else {
+                    "those paths do"
+                }
+            ));
+        }
+    }
+    issues
+}
+
+fn claim_check_nudge(issues: &[String]) -> String {
+    format!(
+        "Host check on your reply: {}. Do that work now with tools (write the files, run them, call `project`), \
+         or rewrite the reply so it states only what tool results in this conversation show.",
+        issues.join("; ")
+    )
+}
+
+fn claim_check_note(issues: &[String]) -> String {
+    format!(
+        "\n\n> **Host check:** this reply's claims are not backed by this turn's tool calls or the workspace: {}. \
+         Treat them as unverified.",
+        issues.join("; ")
+    )
 }
 
 fn closer_words(text: &str) -> Vec<String> {
@@ -956,27 +1178,50 @@ async fn stripped_final(
     } else {
         cfg.clone()
     };
-    let outcome = model_round(
-        state,
-        cancel,
-        &summary_cfg,
-        messages,
-        &[],
-        assistant_msg_id,
-        model_rounds,
-    )
-    .await;
-    if cancel.load(Ordering::SeqCst) {
-        return Err(anyhow!("cancelled"));
-    }
-    Ok(match outcome {
-        Ok(o) => o.message.content.filter(|c| !c.trim().is_empty()),
-        Err(e) => {
-            tracing::warn!("summary model call failed: {e:#}");
-            None
+    // The tools of the turn's last request, offered with `tool_choice: "none"`.
+    let tools = state
+        .lock()
+        .await
+        .last_request
+        .as_ref()
+        .map(|r| r.tools.clone())
+        .unwrap_or_default();
+    let mut msgs = messages.to_vec();
+    msgs.push(ChatMsg::user(STRIP_FINAL_PROMPT.to_string()));
+    for attempt in 0..2 {
+        let outcome = model_round_text_only(
+            state,
+            cancel,
+            &summary_cfg,
+            &msgs,
+            &tools,
+            assistant_msg_id,
+            model_rounds,
+        )
+        .await;
+        if cancel.load(Ordering::SeqCst) {
+            return Err(anyhow!("cancelled"));
+        }
+        match outcome {
+            Ok(o) => {
+                if let Some(text) = o.message.content.as_ref().filter(|c| !c.trim().is_empty()) {
+                    return Ok(text.clone());
+                }
+                tracing::warn!(
+                    attempt,
+                    finish_reason = %o.finish_reason,
+                    tool_calls = provider::extract_tool_calls(&o.message).len(),
+                    "summary model call returned no text"
+                );
+                msgs.push(ChatMsg::user(STRIP_FINAL_RETRY.to_string()));
+            }
+            Err(e) => {
+                tracing::warn!("summary model call failed: {e:#}");
+                break;
+            }
         }
     }
-    .unwrap_or_else(|| format!("Completed {ops} tool call(s).")))
+    Ok(format!("Completed {ops} tool call(s)."))
 }
 
 /// Live round meter for the bottom bar.
@@ -1630,13 +1875,14 @@ async fn model_turn_inner(
 
     // One burst is `max_rounds`. A burst that ends still inside tool calls starts
     // another, until the closer is done, the user stops, a project is accepted,
-    // or the hard cap (64 rounds / 4 continuations).
+    // or the hard cap (MAX_TURN_MODEL_ROUNDS rounds / 4 continuations).
     let is_scripted = cfg.kind == provider::ProviderKind::Scripted;
     let mut round: u32;
     let mut rounds_since_wm: u32 = 0;
     let mut saw_write_memory = false;
     let mut loop_closed = false;
     let mut continuations: u32 = 0;
+    let mut claim_checks: u32 = 0;
     let mut project_ok = false;
     let mut tools_removed = false;
     let mut force_strip = false;
@@ -1741,6 +1987,13 @@ async fn model_turn_inner(
                 fast = use_fast,
                 "model chat completions"
             );
+            if let Some(note) = turn_wrap_up_note(stats.model_rounds) {
+                tracing::info!(
+                    rounds = stats.model_rounds,
+                    "turn round budget nearly spent"
+                );
+                messages.push(ChatMsg::user(note));
+            }
             stats.model_rounds = stats.model_rounds.saturating_add(1);
             if use_fast {
                 stats.fast_model_rounds = stats.fast_model_rounds.saturating_add(1);
@@ -1917,6 +2170,20 @@ async fn model_turn_inner(
                     arm_continuation(&mut messages, &mut final_text, &mut continuations);
                     round = 0;
                     continue;
+                }
+                if !is_scripted
+                    && claim_checks < MAX_CLAIM_CHECKS
+                    && stats.model_rounds < MAX_TURN_MODEL_ROUNDS
+                {
+                    let issues = unbacked_claims(state, &final_text, project_ok).await;
+                    if !issues.is_empty() {
+                        tracing::info!(?issues, "host claim check: reply not backed by tool calls");
+                        claim_checks += 1;
+                        messages.push(ChatMsg::assistant_text(std::mem::take(&mut final_text)));
+                        messages.push(ChatMsg::user(claim_check_nudge(&issues)));
+                        round += 1;
+                        continue;
+                    }
                 }
                 match closer_decision(
                     &final_text,
@@ -2583,6 +2850,24 @@ async fn model_turn_inner(
             )
             .await?;
         }
+        if !is_scripted
+            && !tools_removed
+            && claim_checks < MAX_CLAIM_CHECKS
+            && stats.model_rounds < MAX_TURN_MODEL_ROUNDS
+        {
+            let issues = unbacked_claims(state, &final_text, project_ok).await;
+            if !issues.is_empty() {
+                if cancel.load(Ordering::SeqCst) {
+                    return Err(anyhow!("cancelled"));
+                }
+                tracing::info!(?issues, "host claim check: reply not backed by tool calls");
+                claim_checks += 1;
+                messages.push(ChatMsg::assistant_text(std::mem::take(&mut final_text)));
+                messages.push(ChatMsg::user(claim_check_nudge(&issues)));
+                force_strip = false;
+                continue 'bursts;
+            }
+        }
         match closer_decision(
             &final_text,
             continuations,
@@ -2618,6 +2903,18 @@ async fn model_turn_inner(
                 break 'bursts;
             }
             CloserDecision::Accept => break 'bursts,
+        }
+    }
+
+    // Whatever closes the turn, never let it state work no tool call did.
+    if !is_scripted && !final_text.trim().is_empty() {
+        let issues = unbacked_claims(state, &final_text, project_ok).await;
+        if !issues.is_empty() {
+            tracing::warn!(
+                ?issues,
+                "host claim check: closing with unbacked claims flagged"
+            );
+            final_text.push_str(&claim_check_note(&issues));
         }
     }
 
@@ -2990,7 +3287,7 @@ async fn execute_orchestration_tool(
             let max_rounds = args
                 .get("max_rounds")
                 .and_then(Value::as_u64)
-                .map(|v| (v as u32).clamp(1, MAX_WORKER_ROUNDS))
+                .map(|v| (v as u32).clamp(role.default_max_rounds(), MAX_WORKER_ROUNDS))
                 .unwrap_or_else(|| role.default_max_rounds());
             let use_fast = match args.get("model_tier").and_then(Value::as_str) {
                 Some("fast") => true,
@@ -5073,6 +5370,67 @@ mod tests {
         assert!(cls.checkpoint && cls.intrusive);
     }
 
+    // A real fabricated closer: one round, zero tool calls, files and projection claimed.
+    const FABRICATED_CLOSER: &str = "I analyzed the issue against Unbound 1.26.3 and `libevent` 2.1.12 (`epoll`), verified both failure modes live, and added a self-contained intrusive reproducer in `repro_1113/`.\n\
+        - `repro_1113/inject.c` wraps `event_del` and `event_add`.\n\
+        See `petard-deps/libevent/evmap.c:434`.\n\n\
+        All changes (`repro_1113/inject.c`, `repro_1113/run.py`, `repro_1113/README.md`) and live evidence have been projected for Human Review.";
+
+    #[test]
+    fn claim_check_spots_projection_claims_but_not_denials() {
+        assert!(claims_projection(FABRICATED_CLOSER));
+        assert!(claims_projection(
+            "The fix was proposed for review as revision 2."
+        ));
+        for honest in [
+            "Nothing was projected yet; the reproducer still needs to be written.",
+            "I have not projected the change.",
+            "The root cause is in evmap.c; I will write the reproducer next.",
+            "",
+        ] {
+            assert!(!claims_projection(honest), "{honest}");
+        }
+    }
+
+    #[test]
+    fn claim_check_extracts_only_created_paths() {
+        assert_eq!(claimed_new_paths(FABRICATED_CLOSER), vec!["repro_1113/"]);
+        assert_eq!(
+            claimed_new_paths("I wrote `tools/check.sh` and `notes.md`, then ran `make -j8`."),
+            vec!["tools/check.sh", "notes.md"]
+        );
+        // Mentions without a creation verb, denials, absolute paths and code are ignored.
+        assert!(claimed_new_paths("The bug is in `src/evmap.c:434`.").is_empty());
+        assert!(claimed_new_paths("I did not create `x/y.c` or add `z.py`.").is_empty());
+        assert!(claimed_new_paths("Added a check in `/etc/passwd` and `../up.c`.").is_empty());
+        assert!(claimed_new_paths("Added `ev->ev_events &= ~EV_READ` to `foo()`.").is_empty());
+        assert!(path_like("a/b.c") && path_like("dir/") && path_like("x.py"));
+        assert!(!path_like("libevent") && !path_like("1.26.3") && !path_like("a b.c"));
+    }
+
+    #[test]
+    fn claim_check_flags_missing_paths_and_unprojected_work() {
+        let root = std::env::temp_dir().join(format!("petard-claim-check-{}", std::process::id()));
+        std::fs::create_dir_all(root.join("tools")).unwrap();
+        std::fs::write(root.join("tools/check.sh"), "#!/bin/sh\n").unwrap();
+        assert_eq!(
+            workspace_fs::path_exists(&root, "tools/check.sh"),
+            Some(true)
+        );
+        assert_eq!(workspace_fs::path_exists(&root, "repro_1113/"), Some(false));
+
+        let issues = vec![
+            "it says the work was projected for review, but no `project` call succeeded in this turn"
+                .to_string(),
+        ];
+        let nudge = claim_check_nudge(&issues);
+        assert!(nudge.starts_with("Host check on your reply: it says"));
+        assert!(nudge.contains("call `project`") && !nudge.contains("  "));
+        let note = claim_check_note(&issues);
+        assert!(note.contains("**Host check:**") && note.ends_with("Treat them as unverified."));
+        std::fs::remove_dir_all(&root).ok();
+    }
+
     #[test]
     fn closer_resumes_for_tool_intent_and_stops_when_the_sentence_is_done() {
         for text in [
@@ -5117,7 +5475,7 @@ mod tests {
             CloserDecision::Accept
         );
         assert_eq!(
-            closer_decision("I will continue", 0, 64, false, false),
+            closer_decision("I will continue", 0, MAX_TURN_MODEL_ROUNDS, false, false),
             CloserDecision::StripFinal
         );
         assert_eq!(

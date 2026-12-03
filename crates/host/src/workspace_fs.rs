@@ -61,6 +61,14 @@ fn resolve_under_project(project_root: &Path, rel: &str) -> Result<(PathBuf, Pat
     Ok((full, clean))
 }
 
+/// Whether `rel` names an existing file or directory under `project_root`.
+/// `None` when the path cannot be judged (it escapes the workspace or is malformed).
+pub fn path_exists(project_root: &Path, rel: &str) -> Option<bool> {
+    resolve_under_project(project_root, rel)
+        .ok()
+        .map(|(full, _)| full.exists())
+}
+
 /// An existing regular file under `project_root` (same jail as reads and writes).
 pub fn resolve_existing_file(project_root: &Path, rel: &str) -> Result<PathBuf> {
     let (full, _) = resolve_under_project(project_root, rel)?;
