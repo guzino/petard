@@ -42,7 +42,8 @@ struct quals {
     const double cd;
     my_pid pid;
     enum mood m;
-} g_quals = {-6, -11, -12, 1.5, -7, SAD};
+    union { int u_i; float u_f; } u;
+} g_quals = {-6, -11, -12, 1.5, -7, SAD, {5}};
 "#;
 /// Line of `*p += 1;` in `FIXTURE`.
 const LEAF_LINE: u32 = 4;
@@ -531,4 +532,30 @@ async fn type_layout_values_follow_typedefs_qualifiers_and_enums() {
     assert_eq!(value("cd"), "1.5", "{lines:?}");
     assert_eq!(value("pid"), "-7", "{lines:?}");
     assert_eq!(value("m"), "-2", "{lines:?}");
+    let union_line = lines.iter().find(|l| l.contains(" u: ")).unwrap();
+    assert!(
+        !union_line.contains(" = "),
+        "aggregates have no scalar value: {union_line}"
+    );
+
+    let detail = tool(
+        &state,
+        "type_layout",
+        json!({ "type": "quals", "addr": "g_quals", "detail": true }),
+    )
+    .await;
+    let field = |name: &str| {
+        detail["members"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|m| m["name"] == name)
+            .unwrap()
+            .clone()
+    };
+    assert_eq!(field("ll")["value"], -6, "{detail}");
+    assert_eq!(field("ll")["kind"], "signed");
+    assert_eq!(field("ll")["raw_hex"], "0xfffffffffffffffa");
+    assert_eq!(field("cd")["value"], 1.5, "{detail}");
+    assert!(field("u").get("value").is_none(), "{detail}");
 }

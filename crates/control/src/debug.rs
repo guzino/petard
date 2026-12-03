@@ -1184,7 +1184,10 @@ impl DebugSession {
                     let at = base + m.offset;
                     v["addr"] = serde_json::json!(at);
                     v["addr_hex"] = serde_json::json!(format!("0x{at:x}"));
-                    if let (Some(n @ 1..=8), Some(t), None) = (m.size, tid, m.bit_size) {
+                    // Scalars only: an aggregate that happens to fit in 8 bytes has no value.
+                    if let (Some(n @ 1..=8), Some(t), None, Some(_)) =
+                        (m.size, tid, m.bit_size, m.kind)
+                    {
                         let mut buf = vec![0u8; n as usize];
                         if read_proc_mem(t, at, &mut buf).is_ok() {
                             let mut word = [0u8; 8];
@@ -1194,6 +1197,18 @@ impl DebugSession {
                     }
                 }
                 if detail {
+                    // The decoded value, with the raw little-endian word beside it.
+                    if let (Some(raw), Some(n), Some(kind)) = (v["value"].as_u64(), m.size, m.kind)
+                    {
+                        let shown = kind_value(raw, n, kind.as_str());
+                        v["raw_hex"] = serde_json::json!(format!("0x{raw:x}"));
+                        v["value"] = shown
+                            .parse::<i64>()
+                            .map(Value::from)
+                            .or_else(|_| shown.parse::<u64>().map(Value::from))
+                            .or_else(|_| shown.parse::<f64>().map(Value::from))
+                            .unwrap_or(Value::from(shown));
+                    }
                     v
                 } else {
                     serde_json::json!(member_line(&v))
