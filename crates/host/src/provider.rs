@@ -2055,6 +2055,24 @@ pub fn empty_reply_error(finish_reason: &str, reasoning_tokens: Option<u32>) -> 
     format!("Model returned an empty reply (finish_reason={finish_reason}, reasoning_tokens={reasoning})")
 }
 
+/// Experiments that verify a logic, counting or concurrency fix: logged hit counts, sweeps
+/// over inputs and recorded test evidence. No single memory write can prove such a fix
+/// (#315). A plain `exec_test` run is not one: it routinely follows a wrong-constant fix
+/// too, which should still be proven live.
+fn verifies_logic(tool: &str) -> bool {
+    matches!(tool, "sweep" | "record_test" | "hit_summary")
+}
+
+/// Whether to remind the model to prove a fix with `write_memory` before promoting it:
+/// it launched or attached and edited source with no live write, and the turn shows no
+/// logic verification. Shared by the mid-turn nudge and `close_loop_gap` (#315).
+pub fn live_proof_nudge_due(tools: &[String]) -> bool {
+    let has_launch = tools.iter().any(|t| t == "launch" || t == "attach");
+    let has_ww = tools.iter().any(|t| is_workspace_write_tool(t));
+    let has_wm = tools.iter().any(|t| t == "write_memory");
+    has_launch && has_ww && !has_wm && !tools.iter().any(|t| verifies_logic(t))
+}
+
 /// If the turn used live tools without closing the human-review loop, return a
 /// host nudge. Prefer product pressure over eval coaching.
 ///
@@ -2113,8 +2131,7 @@ pub fn close_loop_gap(
     }
     // Launched and promoted with no live memory proof — push invasive path when relevant,
     // unless the turn is verifying a logic fix with experiments (#315).
-    let verifying_logic = tools.iter().any(|t| t == "sweep" || t == "record_test");
-    if has_launch && has_ww && !has_wm && !verifying_logic {
+    if live_proof_nudge_due(tools) {
         return Some(
             "Host check: launch/attach and workspace_write without write_memory. If \
              the failure is a wrong live value or intentional trap, relaunch, \
@@ -3185,9 +3202,27 @@ mod tests {
         let tools: Vec<String> = vec!["launch".into(), "workspace_patch".into()];
         let gap = close_loop_gap(&tools, None).unwrap_or_default();
         assert!(gap.contains("without write_memory"), "{gap}");
-        let tools: Vec<String> = vec!["launch".into(), "sweep".into(), "workspace_patch".into()];
-        let gap = close_loop_gap(&tools, None).unwrap_or_default();
-        assert!(!gap.contains("without write_memory"), "{gap}");
+        for verify in ["sweep", "record_test", "hit_summary"] {
+            let tools: Vec<String> = vec!["launch".into(), verify.into(), "workspace_patch".into()];
+            let gap = close_loop_gap(&tools, None).unwrap_or_default();
+            assert!(!gap.contains("without write_memory"), "{verify}: {gap}");
+            assert!(!super::live_proof_nudge_due(&tools), "{verify}");
+        }
+        // A test run alone does not exempt a wrong-constant fix from the live proof.
+        let tools: Vec<String> = vec![
+            "launch".into(),
+            "workspace_patch".into(),
+            "exec_test".into(),
+            "project".into(),
+        ];
+        assert!(super::live_proof_nudge_due(&tools));
+        // A live write already proved it: no reminder either.
+        let tools: Vec<String> = vec![
+            "attach".into(),
+            "write_memory".into(),
+            "workspace_patch".into(),
+        ];
+        assert!(!super::live_proof_nudge_due(&tools));
     }
 
     #[test]

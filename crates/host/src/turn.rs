@@ -2475,25 +2475,18 @@ async fn model_turn_inner(
 
                 // Mid-turn: launched and promoted with no live memory proof yet.
                 if close_loop_nudges < 2 && !closed {
-                    let has_launch = turn_tools.iter().any(|t| t == "launch" || t == "attach");
-                    let has_ww = turn_tools
-                        .iter()
-                        .any(|t| provider::is_workspace_write_tool(t));
-                    let has_wm = turn_tools.iter().any(|t| t == "write_memory");
-                    // A logic or accounting fix verified by experiments has no live value
-                    // to patch; do not push write_memory on it (#315).
-                    let verifying_logic = turn_tools
-                        .iter()
-                        .any(|t| t == "sweep" || t == "record_test");
-                    if has_launch && has_ww && !has_wm && !verifying_logic {
+                    // A logic or accounting fix verified by hit counts, sweeps or recorded
+                    // tests has no live value to patch; do not push write_memory on it (#315).
+                    if provider::live_proof_nudge_due(&turn_tools) {
                         tracing::info!("host mid-turn live-proof-before-promote nudge");
                         close_loop_nudges += 1;
                         messages.push(ChatMsg::user(
                             "Host check: you promoted after launch/attach without write_memory. \
                          If the bug is a wrong live value or a trap, prove the fix with \
-                         write_memory before further source edits. If the fix changes logic or \
-                         accounting that no single memory write can show, skip this (no reply \
-                         needed) and verify with sweep and tests instead."
+                         write_memory before further source edits. If the fix changes logic, \
+                         counting or thread interplay that no single memory write can show, \
+                         ignore this check without replying to it and verify with \
+                         hit_summary, sweep or the tests instead."
                                 .to_string(),
                         ));
                     }
