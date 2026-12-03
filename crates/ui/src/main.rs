@@ -1962,11 +1962,15 @@ impl PetardApp {
 
     /// The palette's rows, built when it opens: menu commands (enabled ones), recent
     /// projects, pages, panes and Facts items; files come from the project's file index.
+    /// Also returns the project root to list files from and, for quick open, the files the
+    /// chat last indexed (possibly stale; the palette rescans off the UI thread).
     fn palette_entries(
         &mut self,
         snap: &StatusSnapshot,
+        mode: command_palette::PaletteMode,
     ) -> (
         Vec<command_palette::PaletteEntry>,
+        Option<std::path::PathBuf>,
         Vec<command_palette::PaletteEntry>,
     ) {
         use command_palette::{PaletteCommand as C, PaletteEntry as E};
@@ -2001,6 +2005,7 @@ impl PetardApp {
             }
         }
         let mut files = Vec::new();
+        let mut root = None;
         if let Some(ws) = self.workspace.as_mut() {
             // Sidebar order, with the Ctrl+1..5 chords that open them.
             const CHORDS: [&str; 5] = ["Ctrl+1", "Ctrl+2", "Ctrl+3", "Ctrl+4", "Ctrl+5"];
@@ -2020,16 +2025,21 @@ impl PetardApp {
                 } else {
                     &item.title
                 };
-                let mut e = E::command(&format!("Fact: {title}"), "", C::OpenFact(item.id.clone()));
-                e.detail = item.kind.label().to_string();
-                cmds.push(e);
+                cmds.push(E::command_with_detail(
+                    &format!("Fact: {title}"),
+                    item.kind.label(),
+                    "",
+                    C::OpenFact(item.id.clone()),
+                ));
             }
-            ws.chat_view.stream.refresh_file_index();
-            if let Some(idx) = ws.chat_view.stream.file_index() {
-                files = idx.files().map(E::file).collect();
+            root = ws.chat_view.stream.workspace_root.clone();
+            if mode == command_palette::PaletteMode::Files {
+                if let Some(idx) = ws.chat_view.stream.file_index() {
+                    files = idx.files().map(E::file).collect();
+                }
             }
         }
-        (cmds, files)
+        (cmds, root, files)
     }
 
     fn run_palette_command(
@@ -3113,22 +3123,23 @@ impl eframe::App for PetardApp {
                 .workspace
                 .as_ref()
                 .is_some_and(|w| w.nav == NavId::Facts);
-        let shortcut_action = match shortcuts::handle_app_shortcuts(ctx, app_blocked) {
-            shortcuts::AppShortcut::NewProject if facts_active => {
-                if let Some(ws) = &mut self.workspace {
-                    ws.facts_view.open_new_item_strip();
+        let shortcut_action =
+            match shortcuts::handle_app_shortcuts(ctx, app_blocked || self.palette.open) {
+                shortcuts::AppShortcut::NewProject if facts_active => {
+                    if let Some(ws) = &mut self.workspace {
+                        ws.facts_view.open_new_item_strip();
+                    }
+                    None
                 }
-                None
-            }
-            shortcuts::AppShortcut::NewProject => Some(menu::AppMenuAction::NewProject),
-            shortcuts::AppShortcut::OpenProject => Some(menu::AppMenuAction::OpenProject),
-            shortcuts::AppShortcut::CloseProject => Some(menu::AppMenuAction::CloseProject),
-            shortcuts::AppShortcut::ToggleMenu => {
-                self.app_menu.toggle(ctx, &menu_rows, true);
-                None
-            }
-            shortcuts::AppShortcut::None => None,
-        };
+                shortcuts::AppShortcut::NewProject => Some(menu::AppMenuAction::NewProject),
+                shortcuts::AppShortcut::OpenProject => Some(menu::AppMenuAction::OpenProject),
+                shortcuts::AppShortcut::CloseProject => Some(menu::AppMenuAction::CloseProject),
+                shortcuts::AppShortcut::ToggleMenu => {
+                    self.app_menu.toggle(ctx, &menu_rows, true);
+                    None
+                }
+                shortcuts::AppShortcut::None => None,
+            };
         if let Some(action) = shortcut_action {
             self.app_menu.close(ctx);
             menu_action = Some(action);
@@ -3137,8 +3148,8 @@ impl eframe::App for PetardApp {
             self.palette.close();
         } else if let Some(mode) = command_palette::open_requested(ctx) {
             self.app_menu.close(ctx);
-            let (cmds, files) = self.palette_entries(&snap);
-            self.palette.open(mode, cmds, files);
+            let (cmds, root, files) = self.palette_entries(&snap, mode);
+            self.palette.open(mode, cmds, root, files);
         }
         // Drawn before the pages so its Esc / arrows / Enter are taken first; it is a
         // Foreground area, so it still paints over them.

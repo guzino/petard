@@ -30,30 +30,93 @@ pub struct PaletteEntry {
     pub detail: String,
     pub shortcut: &'static str,
     pub cmd: PaletteCommand,
+    /// What the query is matched against, built once: for a file `dir/name` (its name from
+    /// `split`), for a command `label detail` (its label up to `split`).
+    hay: Vec<char>,
+    hay_lower: Vec<char>,
+    split: usize,
 }
 
 impl PaletteEntry {
     pub fn command(label: &str, shortcut: &'static str, cmd: PaletteCommand) -> Self {
-        Self {
-            label: label.to_string(),
-            detail: String::new(),
-            shortcut,
-            cmd,
-        }
+        Self::build(label.to_string(), String::new(), shortcut, cmd)
+    }
+
+    /// A command with muted detail text (matched after the label).
+    pub fn command_with_detail(
+        label: &str,
+        detail: &str,
+        shortcut: &'static str,
+        cmd: PaletteCommand,
+    ) -> Self {
+        Self::build(label.to_string(), detail.to_string(), shortcut, cmd)
     }
 
     pub fn file(rel_path: &str) -> Self {
         let (dir, name) = rel_path.rsplit_once('/').unwrap_or(("", rel_path));
+        Self::build(
+            name.to_string(),
+            dir.to_string(),
+            "",
+            PaletteCommand::OpenFile(rel_path.to_string()),
+        )
+    }
+
+    fn build(label: String, detail: String, shortcut: &'static str, cmd: PaletteCommand) -> Self {
+        let is_file = matches!(cmd, PaletteCommand::OpenFile(_));
+        let (hay, split): (Vec<char>, usize) = if is_file {
+            let full = match detail.is_empty() {
+                true => label.clone(),
+                false => format!("{detail}/{label}"),
+            };
+            let chars: Vec<char> = full.chars().collect();
+            let split = chars.len() - label.chars().count();
+            (chars, split)
+        } else {
+            let full = match detail.is_empty() {
+                true => label.clone(),
+                false => format!("{label} {detail}"),
+            };
+            (full.chars().collect(), label.chars().count())
+        };
+        let hay_lower = hay
+            .iter()
+            .map(|c| c.to_lowercase().next().unwrap_or(*c))
+            .collect();
         Self {
-            label: name.to_string(),
-            detail: dir.to_string(),
-            shortcut: "",
-            cmd: PaletteCommand::OpenFile(rel_path.to_string()),
+            label,
+            detail,
+            shortcut,
+            cmd,
+            hay,
+            hay_lower,
+            split,
         }
     }
 
     fn is_file(&self) -> bool {
         matches!(self.cmd, PaletteCommand::OpenFile(_))
+    }
+
+    /// This row's score for `needle` (lowercase, no spaces); `None` when it does not match.
+    fn score(&self, needle: &[char]) -> Option<i32> {
+        if self.is_file() {
+            // A file's own name outranks its folders.
+            let whole = fuzzy_chars(&self.hay, &self.hay_lower, needle)?;
+            let name = fuzzy_chars(
+                &self.hay[self.split..],
+                &self.hay_lower[self.split..],
+                needle,
+            );
+            Some(whole.max(name.map_or(whole, |s| s + 20)))
+        } else {
+            fuzzy_chars(
+                &self.hay[..self.split],
+                &self.hay_lower[..self.split],
+                needle,
+            )
+            .or_else(|| fuzzy_chars(&self.hay, &self.hay_lower, needle))
+        }
     }
 }
 
@@ -70,6 +133,16 @@ const W: f32 = 560.0;
 /// Twelve rows of the kit's selectable height.
 const LIST_MAX_H: f32 = 12.0 * 26.0;
 
+/// The matches for one query: every matching index (kept so a longer query only re-ranks
+/// these) and the best [`MAX_ROWS`] of them in order.
+#[derive(Debug, Clone)]
+struct Ranked {
+    query: String,
+    needle: Vec<char>,
+    all: Vec<usize>,
+    shown: Vec<usize>,
+}
+
 #[derive(Debug, Default)]
 pub struct PaletteState {
     pub open: bool,
@@ -79,19 +152,25 @@ pub struct PaletteState {
     focus: bool,
     commands: Vec<PaletteEntry>,
     files: Vec<PaletteEntry>,
-    /// The query the filtered list was computed for, and that list (indices, best first).
-    filtered: Option<(String, Vec<usize>)>,
+    ranked: Option<Ranked>,
     /// The active row changed by key: scroll it into view.
     scroll_active: bool,
+    /// Project root to list files from, and the background scan of it once started.
+    files_root: Option<std::path::PathBuf>,
+    scan: Option<std::sync::mpsc::Receiver<Vec<String>>>,
+    scan_started: bool,
 }
 
 impl PaletteState {
-    /// Opens on `mode` with the rows it can offer (built by the caller at open time).
+    /// Opens on `mode` with the rows it can offer. `cached_files` (possibly stale) show at
+    /// once; the files under `files_root` are rescanned off the UI thread the first time the
+    /// file list is shown.
     pub fn open(
         &mut self,
         mode: PaletteMode,
         commands: Vec<PaletteEntry>,
-        files: Vec<PaletteEntry>,
+        files_root: Option<std::path::PathBuf>,
+        cached_files: Vec<PaletteEntry>,
     ) {
         *self = Self {
             open: true,
@@ -101,7 +180,8 @@ impl PaletteState {
             },
             focus: true,
             commands,
-            files,
+            files: cached_files,
+            files_root,
             ..Self::default()
         };
     }
@@ -118,6 +198,42 @@ impl PaletteState {
         }
     }
 
+    /// Whether the file list is still being scanned.
+    pub fn scanning(&self) -> bool {
+        self.scan.is_some()
+    }
+
+    /// Starts the background file scan the first time the file list shows, and takes its
+    /// result when it is done.
+    fn poll_files(&mut self, ctx: &egui::Context) {
+        if self.mode() == PaletteMode::Files && !self.scan_started {
+            self.scan_started = true;
+            if let Some(root) = self.files_root.clone() {
+                let (tx, rx) = std::sync::mpsc::channel();
+                let ctx = ctx.clone();
+                std::thread::spawn(move || {
+                    let idx = crate::chat::stream::markdown::WorkspaceFileIndex::scan(&root);
+                    let _ = tx.send(idx.files().map(str::to_string).collect());
+                    ctx.request_repaint();
+                });
+                self.scan = Some(rx);
+            }
+        }
+        if let Some(rx) = &self.scan {
+            match rx.try_recv() {
+                Ok(paths) => {
+                    self.files = paths.iter().map(|p| PaletteEntry::file(p)).collect();
+                    self.scan = None;
+                    if self.mode() == PaletteMode::Files {
+                        self.ranked = None;
+                    }
+                }
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => self.scan = None,
+                Err(std::sync::mpsc::TryRecvError::Empty) => {}
+            }
+        }
+    }
+
     fn pool(&self) -> &[PaletteEntry] {
         match self.mode() {
             PaletteMode::Commands => &self.commands,
@@ -127,48 +243,77 @@ impl PaletteState {
 
     /// The rows matching the query, best first (at most [`MAX_ROWS`]).
     pub fn visible(&mut self) -> Vec<&PaletteEntry> {
-        if self.filtered.as_ref().is_none_or(|(q, _)| *q != self.query) {
-            let needle = self.query.trim_start_matches('>').trim().to_string();
-            let list = rank(self.pool(), &needle);
-            self.filtered = Some((self.query.clone(), list));
+        if self.ranked.as_ref().is_none_or(|r| r.query != self.query) {
+            let needle: Vec<char> = self
+                .query
+                .trim_start_matches('>')
+                .chars()
+                .filter(|c| !c.is_whitespace())
+                .flat_map(char::to_lowercase)
+                .collect();
+            // A longer query in the same list only narrows the last matches.
+            let same_list = |r: &Ranked| r.query.starts_with('>') == self.query.starts_with('>');
+            let from = self
+                .ranked
+                .as_ref()
+                .filter(|r| same_list(r) && needle.starts_with(&r.needle))
+                .map(|r| r.all.clone());
+            let ranked = rank_in(self.pool(), &needle, from);
+            self.ranked = Some(Ranked {
+                query: self.query.clone(),
+                ..ranked
+            });
             self.active = 0;
         }
         let pool = self.pool();
-        self.filtered
+        self.ranked
             .as_ref()
-            .map(|(_, l)| l.iter().map(|&i| &pool[i]).collect())
+            .map(|r| r.shown.iter().map(|&i| &pool[i]).collect())
             .unwrap_or_default()
+    }
+}
+
+/// Ranks `candidates` (all of `pool` when `None`) for `needle`.
+fn rank_in(pool: &[PaletteEntry], needle: &[char], candidates: Option<Vec<usize>>) -> Ranked {
+    let candidates = candidates.unwrap_or_else(|| (0..pool.len()).collect());
+    if needle.is_empty() {
+        return Ranked {
+            query: String::new(),
+            needle: Vec::new(),
+            shown: candidates.iter().copied().take(MAX_ROWS).collect(),
+            all: candidates,
+        };
+    }
+    let mut scored: Vec<(i32, usize)> = candidates
+        .into_iter()
+        .filter_map(|i| Some((pool[i].score(needle)?, i)))
+        .collect();
+    // Best score first; on a tie the shorter text (README.md before docs/x/readme.md).
+    scored.sort_by(|a, b| {
+        b.0.cmp(&a.0)
+            .then(pool[a.1].hay.len().cmp(&pool[b.1].hay.len()))
+            .then(a.1.cmp(&b.1))
+    });
+    let mut all: Vec<usize> = scored.iter().map(|&(_, i)| i).collect();
+    let shown = all.iter().copied().take(MAX_ROWS).collect();
+    all.sort_unstable();
+    Ranked {
+        query: String::new(),
+        needle: needle.to_vec(),
+        all,
+        shown,
     }
 }
 
 /// Indices of `pool` entries matching `needle`, best first, at most [`MAX_ROWS`]. An empty
 /// needle keeps the pool's own order.
 pub fn rank(pool: &[PaletteEntry], needle: &str) -> Vec<usize> {
-    if needle.is_empty() {
-        return (0..pool.len().min(MAX_ROWS)).collect();
-    }
-    let mut scored: Vec<(i32, usize)> = pool
-        .iter()
-        .enumerate()
-        .filter_map(|(i, e)| {
-            let score = if e.is_file() {
-                // A file's own name outranks its folders.
-                let full = if e.detail.is_empty() {
-                    e.label.clone()
-                } else {
-                    format!("{}/{}", e.detail, e.label)
-                };
-                let whole = fuzzy_score(&full, needle)?;
-                whole.max(fuzzy_score(&e.label, needle).map_or(whole, |s| s + 20))
-            } else {
-                fuzzy_score(&e.label, needle)
-                    .or_else(|| fuzzy_score(&format!("{} {}", e.label, e.detail), needle))?
-            };
-            Some((score, i))
-        })
+    let needle: Vec<char> = needle
+        .chars()
+        .filter(|c| !c.is_whitespace())
+        .flat_map(char::to_lowercase)
         .collect();
-    scored.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)));
-    scored.into_iter().take(MAX_ROWS).map(|(_, i)| i).collect()
+    rank_in(pool, &needle, None).shown
 }
 
 /// Subsequence match of `needle` in `hay` (case-insensitive, spaces in the needle ignored).
@@ -180,18 +325,28 @@ pub fn fuzzy_score(hay: &str, needle: &str) -> Option<i32> {
         .filter(|c| !c.is_whitespace())
         .flat_map(char::to_lowercase)
         .collect();
+    let hay: Vec<char> = hay.chars().collect();
+    let lower: Vec<char> = hay
+        .iter()
+        .map(|c| c.to_lowercase().next().unwrap_or(*c))
+        .collect();
+    fuzzy_chars(&hay, &lower, &needle)
+}
+
+/// [`fuzzy_score`] over precomputed chars: `lower` is `hay` lowercased one char each.
+fn fuzzy_chars(hay: &[char], lower: &[char], needle: &[char]) -> Option<i32> {
     if needle.is_empty() {
         return Some(0);
     }
-    let hay: Vec<char> = hay.chars().collect();
     let (mut k, mut score, mut prev) = (0usize, 0i32, None::<usize>);
-    for (i, &c) in hay.iter().enumerate() {
+    for (i, &lc) in lower.iter().enumerate() {
         if k == needle.len() {
             break;
         }
-        if c.to_lowercase().next() != Some(needle[k]) {
+        if lc != needle[k] {
             continue;
         }
+        let c = hay[i];
         let before = i.checked_sub(1).map(|j| hay[j]);
         let word_start = before.is_none_or(|b| {
             matches!(b, '/' | '\\' | '_' | '-' | ' ' | '.' | ':' | '(')
@@ -237,7 +392,12 @@ pub fn show(ctx: &egui::Context, t: &Tokens, state: &mut PaletteState) -> Option
     if !state.open {
         return None;
     }
-    // Keys first, so the query box never sees them.
+    state.poll_files(ctx);
+    // Keys first, so the query box never sees them. Tab would walk focus out of the box.
+    ctx.input_mut(|i| {
+        i.consume_key(egui::Modifiers::NONE, Key::Tab);
+        i.consume_key(egui::Modifiers::SHIFT, Key::Tab);
+    });
     let (up, down, enter, esc) = ctx.input_mut(|i| {
         (
             i.consume_key(egui::Modifiers::NONE, Key::ArrowUp),
@@ -303,9 +463,15 @@ pub fn show(ctx: &egui::Context, t: &Tokens, state: &mut PaletteState) -> Option
                     ui.add_space(6.0);
                     let active = state.active;
                     let scroll_active = std::mem::take(&mut state.scroll_active);
+                    let scanning = state.scanning() && state.mode() == PaletteMode::Files;
                     let rows = state.visible();
                     if rows.is_empty() {
-                        ui.label(egui::RichText::new("No matches").size(12.0).color(t.muted));
+                        let note = if scanning {
+                            "Listing files..."
+                        } else {
+                            "No matches"
+                        };
+                        ui.label(egui::RichText::new(note).size(12.0).color(t.muted));
                         return;
                     }
                     egui::ScrollArea::vertical()
@@ -426,9 +592,57 @@ mod tests {
     }
 
     #[test]
+    fn a_longer_query_narrows_the_last_matches_and_ties_prefer_short_paths() {
+        let pool: Vec<PaletteEntry> = ["docs/guide/readme.md", "README.md", "src/main.rs"]
+            .iter()
+            .map(|p| PaletteEntry::file(p))
+            .collect();
+        let top = rank(&pool, "readme")[0];
+        assert_eq!(pool[top].detail, "");
+        let mut st = PaletteState::default();
+        st.open(PaletteMode::Files, Vec::new(), None, pool);
+        st.query = "re".into();
+        assert_eq!(st.visible().len(), 2);
+        st.query = "rea".into();
+        let narrowed: Vec<String> = st.visible().iter().map(|e| e.label.clone()).collect();
+        assert_eq!(narrowed, vec!["README.md", "readme.md"]);
+        // Shortening the query ranks the whole list again.
+        st.query = "m".into();
+        assert_eq!(st.visible().len(), 3);
+    }
+
+    #[test]
+    fn files_are_scanned_off_the_ui_thread() {
+        let dir = std::env::temp_dir().join(format!("petard-palette-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("src")).unwrap();
+        std::fs::write(dir.join("src").join("lib.rs"), "").unwrap();
+        let ctx = egui::Context::default();
+        let mut st = PaletteState::default();
+        // Opened on commands: nothing is scanned.
+        st.open(PaletteMode::Commands, cmds(), Some(dir.clone()), Vec::new());
+        st.poll_files(&ctx);
+        assert!(!st.scanning() && !st.scan_started);
+        // Switching to files starts the scan; the cached list (empty) shows meanwhile.
+        st.query.clear();
+        st.poll_files(&ctx);
+        assert!(st.scan_started);
+        let t0 = std::time::Instant::now();
+        while st.scanning() && t0.elapsed() < std::time::Duration::from_secs(10) {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+            st.poll_files(&ctx);
+        }
+        assert!(!st.scanning());
+        assert_eq!(
+            st.visible()[0].cmd,
+            PaletteCommand::OpenFile("src/lib.rs".into())
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn the_leading_angle_switches_lists() {
         let mut st = PaletteState::default();
-        st.open(PaletteMode::Commands, cmds(), files());
+        st.open(PaletteMode::Commands, cmds(), None, files());
         assert_eq!(st.query, ">");
         assert_eq!(st.visible().len(), 3);
         st.query = ">memory".into();
@@ -466,7 +680,7 @@ mod tests {
                 |ctx| {
                     if let Some(mode) = open_requested(ctx) {
                         out.0 = Some(mode);
-                        st.open(mode, cmds(), files());
+                        st.open(mode, cmds(), None, files());
                     }
                     out.1 = show(ctx, &t, st);
                 },
