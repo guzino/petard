@@ -14,7 +14,7 @@ use super::palette;
 use super::timeline;
 use eframe::egui::{
     self, Align, Align2, Area, Color32, CornerRadius, CursorIcon, FontId, Frame, Id, Key, Layout,
-    Order, Pos2, Rect, RichText, ScrollArea, Sense, Ui, Vec2,
+    Modifiers, Order, Pos2, Rect, RichText, ScrollArea, Sense, Ui, Vec2,
 };
 use std::path::Path;
 
@@ -210,6 +210,7 @@ pub fn show_popup(
                             sel_start,
                             sel_end,
                             fresh,
+                            workspace_root,
                             &mut out,
                         ),
                     }
@@ -478,7 +479,7 @@ fn show_image_body(
 
     ui.add_space(8.0);
     ui.horizontal(|ui| {
-        let local = local_image_path(workspace_root, path).filter(|p| p.is_file());
+        let local = local_file_path(workspace_root, path).filter(|p| p.is_file());
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
             let open = palette::flat_pill_button(
                 ui,
@@ -547,7 +548,7 @@ fn zoom_at(zoom: f32, pan: Vec2, factor: f32, cursor: Vec2) -> (f32, Vec2) {
 }
 
 /// The previewed file on this machine: absolute, or under the local project folder.
-fn local_image_path(workspace_root: Option<&Path>, path: &str) -> Option<std::path::PathBuf> {
+fn local_file_path(workspace_root: Option<&Path>, path: &str) -> Option<std::path::PathBuf> {
     let p = Path::new(path);
     let full = if p.is_absolute() {
         p.to_path_buf()
@@ -590,6 +591,13 @@ fn open_with_default_app(file: &Path) -> std::io::Result<()> {
         return Err(std::io::Error::new(
             std::io::ErrorKind::PermissionDenied,
             "not opened: only images, documents, text and source open externally",
+        ));
+    }
+    // A folder named like a file (`shots.png`) would open in Explorer instead.
+    if !file.is_file() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "not opened: not a file",
         ));
     }
     // explorer splits its argument at commas (`evil.bat,.png`); refuse rather than guess.
@@ -640,8 +648,50 @@ fn show_file_body(
     sel_start: &mut Option<usize>,
     sel_end: &mut Option<usize>,
     fresh: &mut bool,
+    workspace_root: Option<&Path>,
     out: &mut PopupOutput,
 ) {
+    let line_count = content.map_or(0, |t| t.lines().count().min(FILE_VIEW_MAX_LINES));
+    // Keyboard (#285): Up / Down move the selected line, Shift extends it, Ctrl+C copies it.
+    let mut stepped = false;
+    // The viewer owns the keyboard: a text box focused behind it (the composer) would
+    // otherwise also take these arrows and Ctrl+C. Only when it opens, so a dialog opened
+    // over the viewer later (Settings) keeps its own text focus. Only once there are lines
+    // to own: `fresh` clears on the first frame that shows content, so an errored or still
+    // loading viewer must not take focus every frame.
+    if *fresh && content.is_some() && crate::shortcuts::text_input_focused(ui.ctx()) {
+        ui.memory_mut(|m| {
+            if let Some(id) = m.focused() {
+                m.surrender_focus(id);
+            }
+        });
+    }
+    if line_count > 0 {
+        let (shift_up, shift_down, up, down) = ui.input_mut(take_line_arrows);
+        for (go, delta, extend) in [
+            (up, -1, false),
+            (down, 1, false),
+            (shift_up, -1, true),
+            (shift_down, 1, true),
+        ] {
+            if go {
+                (*sel_start, *sel_end) =
+                    step_selection(*sel_start, *sel_end, delta, extend, line_count, target_line);
+                stepped = true;
+            }
+        }
+    }
+    if let (Some(text), Some((lo, hi))) = (content, selection_range(*sel_start, *sel_end)) {
+        let copy = ui.input_mut(|i| {
+            let n = i.events.len();
+            i.events.retain(|e| !matches!(e, egui::Event::Copy));
+            i.events.len() != n
+        });
+        if copy {
+            ui.ctx().copy_text(selected_excerpt(text, lo, hi));
+            out.toast = Some(format!("Copied lines {lo}–{hi}"));
+        }
+    }
     ui.horizontal(|ui| {
         ui.style_mut().interaction.selectable_labels = false;
         ui.label(
@@ -687,16 +737,7 @@ fn show_file_body(
                 )
                 .clicked()
                 {
-                    let excerpt: String = text
-                        .lines()
-                        .enumerate()
-                        .filter(|(idx, _)| {
-                            let ln = idx + 1;
-                            ln >= lo && ln <= hi
-                        })
-                        .map(|(_, l)| l)
-                        .collect::<Vec<_>>()
-                        .join("\n");
+                    let excerpt = selected_excerpt(text, lo, hi);
                     out.attach_chip = Some(ContextChip::from_selection(path, lo, hi, excerpt));
                     out.toast = Some(format!("Attached {path} :{lo}–{hi}"));
                     out.close = true;
@@ -706,13 +747,26 @@ fn show_file_body(
     });
 
     ui.add_space(6.0);
-    ui.label(
-        RichText::new(
-            "Click a line number (Shift+click for range) to attach a selection card to Chat.",
-        )
-        .size(11.0)
-        .color(palette::TEXT_MUTED),
-    );
+    ui.horizontal(|ui| {
+        ui.label(
+            RichText::new(
+                "Click a line (Shift+click or Shift+arrows for a range) to attach it to Chat; \
+                 Ctrl+C copies it.",
+            )
+            .size(11.0)
+            .color(palette::TEXT_MUTED),
+        );
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            file_actions(
+                ui,
+                path,
+                target_line,
+                (*sel_start, *sel_end),
+                workspace_root,
+                out,
+            );
+        });
+    });
     ui.add_space(6.0);
 
     if let Some(err) = error {
@@ -805,6 +859,9 @@ fn show_file_body(
                     if is_target && first_frame {
                         ui.scroll_to_rect(r, Some(Align::Center));
                     }
+                    if stepped && *sel_end == Some(ln) {
+                        ui.scroll_to_rect(r, None);
+                    }
                     if !ui.is_rect_visible(r) {
                         continue;
                     }
@@ -852,6 +909,172 @@ fn show_file_body(
                 }
             });
         });
+}
+
+/// Copy path, Copy path:line, Open externally and Show in folder for the viewed file.
+fn file_actions(
+    ui: &mut Ui,
+    path: &str,
+    target_line: Option<usize>,
+    (sel_start, sel_end): (Option<usize>, Option<usize>),
+    workspace_root: Option<&Path>,
+    out: &mut PopupOutput,
+) {
+    let pill = |ui: &mut Ui, label: &str, enabled: bool| {
+        palette::flat_pill_button(
+            ui,
+            label,
+            FontId::proportional(11.0),
+            palette::SURFACE_2,
+            palette::SURFACE_3,
+            if enabled {
+                palette::TEXT_SECONDARY
+            } else {
+                palette::TEXT_MUTED
+            },
+            palette::TEXT_PRIMARY,
+            Vec2::new(8.0, 3.0),
+            palette::R_CTRL,
+        )
+    };
+    let local = local_file_path(workspace_root, path).filter(|p| p.is_file());
+    let not_here = "The file is not on this machine";
+    let folder = pill(ui, "Show in folder", local.is_some());
+    let folder = match &local {
+        Some(_) => folder,
+        None => folder.on_hover_text(not_here),
+    };
+    if folder.clicked() {
+        if let Some(file) = &local {
+            if let Err(e) = show_in_folder(file) {
+                out.toast = Some(format!("Could not show {path}: {e}"));
+            }
+        }
+    }
+    let open = pill(ui, "Open externally", local.is_some());
+    let open = match &local {
+        Some(_) => open.on_hover_text("Open with the default application"),
+        None => open.on_hover_text(not_here),
+    };
+    if open.clicked() {
+        if let Some(file) = &local {
+            if let Err(e) = open_with_default_app(file) {
+                out.toast = Some(format!("Could not open {path}: {e}"));
+            }
+        }
+    }
+    if let Some(at) = path_with_lines(path, selection_range(sel_start, sel_end), target_line) {
+        if pill(ui, "Copy path:line", true).clicked() {
+            ui.ctx().copy_text(at.clone());
+            out.toast = Some(format!("Copied {at}"));
+        }
+    }
+    if pill(ui, "Copy path", true).clicked() {
+        ui.ctx().copy_text(path.to_string());
+        out.toast = Some("Path copied".into());
+    }
+}
+
+/// The selected line range, low to high.
+fn selection_range(start: Option<usize>, end: Option<usize>) -> Option<(usize, usize)> {
+    let s = start?;
+    let e = end.unwrap_or(s);
+    Some((s.min(e), s.max(e)))
+}
+
+/// Lines `lo..=hi` (1-based) of `text`.
+fn selected_excerpt(text: &str, lo: usize, hi: usize) -> String {
+    // A target line past the end of the file selects nothing real: copy the last line.
+    let count = text.lines().count().max(1);
+    let (lo, hi) = (lo.min(count), hi.min(count));
+    text.lines()
+        .skip(lo.saturating_sub(1))
+        .take(hi + 1 - lo.max(1))
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// `path:lo` or `path:lo-hi` for the selection, else `path:target`; `None` with neither.
+fn path_with_lines(
+    path: &str,
+    selection: Option<(usize, usize)>,
+    target_line: Option<usize>,
+) -> Option<String> {
+    match (selection, target_line) {
+        (Some((lo, hi)), _) if lo == hi => Some(format!("{path}:{lo}")),
+        (Some((lo, hi)), _) => Some(format!("{path}:{lo}-{hi}")),
+        (None, Some(t)) => Some(format!("{path}:{t}")),
+        (None, None) => None,
+    }
+}
+
+/// Up / Down (`delta` -1 / 1) on the line selection: moves a single selected line, or with
+/// `extend` moves only the end. With nothing selected it starts at the target line or 1.
+fn step_selection(
+    start: Option<usize>,
+    end: Option<usize>,
+    delta: isize,
+    extend: bool,
+    lines: usize,
+    target_line: Option<usize>,
+) -> (Option<usize>, Option<usize>) {
+    let clamp = |n: isize| n.clamp(1, lines.max(1) as isize) as usize;
+    let Some(s) = start else {
+        let at = clamp(target_line.unwrap_or(1) as isize);
+        return (Some(at), Some(at));
+    };
+    let next = clamp(end.unwrap_or(s) as isize + delta);
+    if extend {
+        (Some(s), Some(next))
+    } else {
+        (Some(next), Some(next))
+    }
+}
+
+/// Reveal a local file in the system file manager (selected on Windows).
+/// File-viewer arrows as `(shift_up, shift_down, up, down)`. Shift is taken first:
+/// `consume_key(NONE, ..)` also matches a Shift+arrow press.
+fn take_line_arrows(i: &mut egui::InputState) -> (bool, bool, bool, bool) {
+    (
+        i.consume_key(Modifiers::SHIFT, Key::ArrowUp),
+        i.consume_key(Modifiers::SHIFT, Key::ArrowDown),
+        i.consume_key(Modifiers::NONE, Key::ArrowUp),
+        i.consume_key(Modifiers::NONE, Key::ArrowDown),
+    )
+}
+
+/// explorer's `/select,"path"` argument.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn select_arg(file: &Path) -> String {
+    format!("/select,\"{}\"", file.display())
+}
+
+fn show_in_folder(file: &Path) -> std::io::Result<()> {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        // explorer parses `/select,"path"` itself and rejects Rust's quoting of the whole
+        // argument, so pass it raw; the path is already native (see `local_file_path`).
+        std::process::Command::new("explorer")
+            .raw_arg(select_arg(file))
+            .spawn()
+            .map(|_| ())
+    }
+    // `open -R` reveals in Finder without opening anything: opening the parent folder
+    // would launch it when it is a bundle (`Report.app/notes.txt`).
+    #[cfg(target_os = "macos")]
+    {
+        let mut cmd = std::process::Command::new("open");
+        cmd.arg("-R").arg(file);
+        spawn_detached(cmd)
+    }
+    // The parent folder in the file manager; a directory is never executed by xdg-open.
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        let mut cmd = std::process::Command::new("xdg-open");
+        cmd.arg(file.parent().unwrap_or(file));
+        spawn_detached(cmd)
+    }
 }
 
 /// Line-number gutter width (numbers right-aligned at 34, code starts at 44).
@@ -1018,6 +1241,84 @@ pub fn show_selection_popover(
 #[cfg(test)]
 mod tests {
     #[test]
+    fn shift_arrows_are_read_as_extend_not_move() {
+        let ctx = egui::Context::default();
+        let press = |key, modifiers| egui::Event::Key {
+            key,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers,
+        };
+        let mut got = None;
+        let _ = ctx.run(
+            egui::RawInput {
+                events: vec![
+                    press(egui::Key::ArrowDown, egui::Modifiers::SHIFT),
+                    press(egui::Key::ArrowUp, egui::Modifiers::NONE),
+                ],
+                ..Default::default()
+            },
+            |ctx| got = Some(ctx.input_mut(super::take_line_arrows)),
+        );
+        assert_eq!(got, Some((false, true, true, false)));
+    }
+
+    #[test]
+    fn keyboard_line_selection_moves_and_extends() {
+        use super::step_selection as step;
+        // Nothing selected: start at the target line, else line 1.
+        assert_eq!(step(None, None, 1, false, 50, Some(7)), (Some(7), Some(7)));
+        assert_eq!(step(None, None, -1, false, 50, None), (Some(1), Some(1)));
+        // Move a single line, clamped to the file.
+        assert_eq!(
+            step(Some(7), Some(7), 1, false, 50, None),
+            (Some(8), Some(8))
+        );
+        assert_eq!(
+            step(Some(1), Some(1), -1, false, 50, None),
+            (Some(1), Some(1))
+        );
+        assert_eq!(
+            step(Some(50), Some(50), 1, false, 50, None),
+            (Some(50), Some(50))
+        );
+        // Shift extends the end only, in either direction.
+        assert_eq!(
+            step(Some(7), Some(9), 1, true, 50, None),
+            (Some(7), Some(10))
+        );
+        assert_eq!(
+            step(Some(7), Some(7), -1, true, 50, None),
+            (Some(7), Some(6))
+        );
+        // Plain arrows from a range collapse to one line past its end.
+        assert_eq!(
+            step(Some(7), Some(9), 1, false, 50, None),
+            (Some(10), Some(10))
+        );
+    }
+
+    #[test]
+    fn copy_text_and_path_with_lines() {
+        let text = "one\ntwo\nthree\nfour";
+        assert_eq!(super::selected_excerpt(text, 2, 3), "two\nthree");
+        assert_eq!(super::selected_excerpt(text, 4, 4), "four");
+        assert_eq!(
+            super::selected_excerpt(text, 40, 40),
+            "four",
+            "past EOF clamps"
+        );
+        assert_eq!(super::selection_range(Some(5), Some(2)), Some((2, 5)));
+        assert_eq!(super::selection_range(Some(5), None), Some((5, 5)));
+        let p = |sel, t| super::path_with_lines("src/a.rs", sel, t);
+        assert_eq!(p(Some((4, 4)), None).as_deref(), Some("src/a.rs:4"));
+        assert_eq!(p(Some((4, 9)), Some(1)).as_deref(), Some("src/a.rs:4-9"));
+        assert_eq!(p(None, Some(12)).as_deref(), Some("src/a.rs:12"));
+        assert_eq!(p(None, None), None);
+    }
+
+    #[test]
     fn wheel_zoom_keeps_the_point_under_the_pointer() {
         use eframe::egui::Vec2;
         let (zoom, pan) = (1.0, Vec2::new(10.0, -5.0));
@@ -1036,19 +1337,23 @@ mod tests {
     }
 
     #[test]
-    fn local_image_path_resolves_against_the_project_folder() {
+    fn local_file_path_resolves_against_the_project_folder() {
         let root = std::path::Path::new("/work/proj");
         assert_eq!(
-            super::local_image_path(Some(root), "out/plot.svg"),
+            super::local_file_path(Some(root), "out/plot.svg"),
             Some(root.join("out/plot.svg"))
         );
-        assert_eq!(super::local_image_path(None, "out/plot.svg"), None);
+        assert_eq!(super::local_file_path(None, "out/plot.svg"), None);
     }
 
     #[test]
     fn opened_paths_use_native_separators_and_refuse_programs() {
         let root = std::env::temp_dir();
-        let p = super::local_image_path(Some(&root), "out/plot.png").unwrap();
+        let p = super::local_file_path(Some(&root), "out/plot.png").unwrap();
+        assert_eq!(
+            super::select_arg(std::path::Path::new("my dir/a b.png")),
+            "/select,\"my dir/a b.png\""
+        );
         assert_eq!(p, root.join("out").join("plot.png"));
         #[cfg(windows)]
         assert!(!p.to_string_lossy().contains('/'), "{p:?}");
@@ -1077,6 +1382,12 @@ mod tests {
         }
         #[cfg(windows)]
         assert!(super::open_with_default_app(std::path::Path::new("evil.bat,.png")).is_err());
+        // A folder with a viewable name is not opened (it would open in Explorer).
+        let dir = std::env::temp_dir().join(format!("petard-dir-{}.png", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let opened = super::open_with_default_app(&dir);
+        let _ = std::fs::remove_dir(&dir);
+        assert!(opened.is_err(), "a directory opened externally");
         for f in [
             "plot.png",
             "notes.TXT",
@@ -1333,6 +1644,66 @@ mod tests {
             paints(out.as_ref().unwrap(), "row1"),
             "reopened viewer starts at the top"
         );
+    }
+
+    #[test]
+    fn errored_or_loading_viewer_leaves_a_text_box_over_it_focused() {
+        // A text box drawn over the viewer (Settings) keeps typing while the viewer has no
+        // lines; once a file's content arrives the viewer takes the keyboard once.
+        let ctx = egui::Context::default();
+        let mut cache = ArtifactImageCache::default();
+        let mut draft = String::new();
+        let mut frame = |popup: &mut ChatPopup, n: u32, draft: &mut String| {
+            let events = if n > 0 {
+                vec![egui::Event::Text("k".into())]
+            } else {
+                Vec::new()
+            };
+            let _ = ctx.run(
+                egui::RawInput {
+                    time: Some(n as f64 * 0.05),
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1480.0, 705.0))),
+                    events,
+                    ..Default::default()
+                },
+                |ctx| {
+                    let _ = show_popup(ctx, popup, None, &mut cache);
+                    egui::Area::new(egui::Id::new("over_viewer"))
+                        .order(egui::Order::Foreground)
+                        .fixed_pos(Pos2::new(20.0, 20.0))
+                        .show(ctx, |ui| {
+                            let r = ui.text_edit_singleline(draft);
+                            if n == 0 {
+                                r.request_focus();
+                            }
+                        });
+                },
+            );
+        };
+        let mut errored = ChatPopup::open_file(None, "missing.md".into(), None);
+        if let ChatPopup::FileViewer { error, .. } = &mut errored {
+            *error = Some("file not found".into());
+        }
+        for n in 0..7 {
+            frame(&mut errored, n, &mut draft);
+        }
+        assert_eq!(draft, "kkkkkk", "errored viewer stole focus");
+
+        let mut loading = ChatPopup::open_file(None, "README.md".into(), None);
+        if let ChatPopup::FileViewer { content, error, .. } = &mut loading {
+            (*content, *error) = (None, None);
+        }
+        draft.clear();
+        for n in 0..4 {
+            frame(&mut loading, n, &mut draft);
+        }
+        assert_eq!(draft, "kkk", "loading viewer stole focus");
+        if let ChatPopup::FileViewer { content, .. } = &mut loading {
+            *content = Some("line one\nline two\n".into());
+        }
+        frame(&mut loading, 4, &mut draft);
+        assert_eq!(draft, "kkk", "loaded viewer takes the keyboard once");
+        assert!(!ctx.memory(|m| m.focused().is_some()));
     }
 
     #[test]
