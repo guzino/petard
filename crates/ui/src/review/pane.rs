@@ -528,6 +528,7 @@ fn draw_open_review_body(
                                     &mut state.docked_story_open,
                                 );
                                 apply_nav_response(state, nav.jump_to_unit, nav.toggle_reviewed);
+                                actions.extend(nav.actions);
                             });
                         },
                     );
@@ -602,6 +603,7 @@ fn draw_open_review_body(
                     &mut state.docked_story_open,
                 );
                 apply_nav_response(state, nav.jump_to_unit, nav.toggle_reviewed);
+                actions.extend(nav.actions);
                 ui.add_space(4.0);
 
                 let diff_out = draw_source_diff(

@@ -24,6 +24,66 @@ use std::collections::HashSet;
 pub struct NavResponse {
     pub jump_to_unit: Option<String>,
     pub toggle_reviewed: Option<String>,
+    /// Row menu picks the app handles (open, reveal, attach).
+    pub actions: Vec<crate::review::ReviewAction>,
+}
+
+/// What a Change Story row's right-click menu can do (#276).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RowMenuAction {
+    OpenFile,
+    CopyPath,
+    CopySymbol,
+    ToggleReviewed,
+    AttachToChat,
+    ShowInExplorer,
+}
+
+/// The row menu as `(label, action, enabled)`, `None` for a separator. A deleted file has
+/// nothing on disk to open or show.
+fn row_menu_rows(
+    unit: &ChangeUnit,
+    reviewed: bool,
+) -> Vec<Option<(&'static str, RowMenuAction, bool)>> {
+    let on_disk = unit.change_kind != FileChangeKind::Deleted;
+    vec![
+        Some(("Open file", RowMenuAction::OpenFile, on_disk)),
+        Some(("Show in Explorer", RowMenuAction::ShowInExplorer, on_disk)),
+        None,
+        Some(("Copy path", RowMenuAction::CopyPath, true)),
+        Some(("Copy symbol", RowMenuAction::CopySymbol, true)),
+        None,
+        Some((
+            if reviewed {
+                "Mark unreviewed"
+            } else {
+                "Mark reviewed"
+            },
+            RowMenuAction::ToggleReviewed,
+            true,
+        )),
+        Some(("Attach to Chat", RowMenuAction::AttachToChat, true)),
+    ]
+}
+
+fn apply_row_menu(ui: &Ui, unit: &ChangeUnit, action: RowMenuAction, out: &mut NavResponse) {
+    use crate::review::ReviewAction;
+    match action {
+        RowMenuAction::OpenFile => out.actions.push(ReviewAction::OpenFile {
+            path: unit.file_path.clone(),
+            line: unit.line,
+        }),
+        RowMenuAction::ShowInExplorer => {
+            out.actions
+                .push(ReviewAction::RevealFile(unit.file_path.clone()));
+        }
+        RowMenuAction::CopyPath => ui.ctx().copy_text(unit.file_path.clone()),
+        RowMenuAction::CopySymbol => ui.ctx().copy_text(unit.symbol.clone()),
+        RowMenuAction::ToggleReviewed => out.toggle_reviewed = Some(unit.id.clone()),
+        RowMenuAction::AttachToChat => out
+            .actions
+            .push(ReviewAction::AttachFileToChat(unit.file_path.clone())),
+    }
 }
 
 /// Paints the semantic Change Story list (`symbol @ basename`, `+A -D`, neutral muted dot for
@@ -269,6 +329,30 @@ fn draw_change_unit_row(
     } else if row_resp.clicked() {
         out.jump_to_unit = Some(unit.id.clone());
     }
+    // Right-click: the shared region menu, so the row and its checkbox keep their clicks.
+    let mut picked = None;
+    crate::shell::themed_region_menu(
+        ui,
+        egui::Id::new(("review_row_menu", &unit.id)),
+        rect,
+        |ui| {
+            for row in row_menu_rows(unit, is_reviewed) {
+                match row {
+                    Some((label, action, enabled)) => {
+                        let item = crate::shell::MenuItem::new(label).enabled(enabled);
+                        if crate::shell::themed_menu_item(ui, t, item) {
+                            picked = Some(action);
+                        }
+                    }
+                    None => crate::shell::themed_menu_separator(ui),
+                }
+            }
+            picked.is_some()
+        },
+    );
+    if let Some(action) = picked {
+        apply_row_menu(ui, unit, action, out);
+    }
     if row_resp.hovered() || check_resp.hovered() {
         ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
     }
@@ -409,6 +493,130 @@ mod tests {
                 _ => None,
             })
             .collect()
+    }
+
+    fn unit(id: &str, path: &str, kind: FileChangeKind) -> ChangeUnit {
+        ChangeUnit {
+            id: id.into(),
+            file_idx: 0,
+            hunk_idx: Some(0),
+            file_path: path.into(),
+            basename: path.rsplit('/').next().unwrap().into(),
+            symbol: format!("{id}_fn"),
+            change_kind: kind,
+            category: crate::review::layout::FileCategory::Source,
+            additions: 2,
+            deletions: 1,
+            is_binary: false,
+            too_large: false,
+            line: Some(42),
+        }
+    }
+
+    #[test]
+    fn row_menu_disables_disk_actions_for_deleted_files() {
+        let labels = |u: &ChangeUnit, reviewed| -> Vec<(String, bool)> {
+            row_menu_rows(u, reviewed)
+                .into_iter()
+                .flatten()
+                .map(|(l, _, on)| (l.to_string(), on))
+                .collect()
+        };
+        let live = labels(&unit("a", "src/a.c", FileChangeKind::Modified), false);
+        assert_eq!(
+            live.iter().map(|(l, _)| l.as_str()).collect::<Vec<_>>(),
+            [
+                "Open file",
+                "Show in Explorer",
+                "Copy path",
+                "Copy symbol",
+                "Mark reviewed",
+                "Attach to Chat"
+            ]
+        );
+        assert!(live.iter().all(|(_, on)| *on));
+        let gone = labels(&unit("b", "src/b.c", FileChangeKind::Deleted), true);
+        assert_eq!(gone[0], ("Open file".to_string(), false));
+        assert_eq!(gone[1], ("Show in Explorer".to_string(), false));
+        assert_eq!(gone[4], ("Mark unreviewed".to_string(), true));
+    }
+
+    #[test]
+    fn right_click_on_a_change_row_opens_its_menu_without_jumping() {
+        let ctx = egui::Context::default();
+        ctx.enable_accesskit();
+        let t = Tokens::default();
+        let units = vec![
+            unit("a", "src/a.c", FileChangeKind::Modified),
+            unit("b", "src/b.c", FileChangeKind::Modified),
+        ];
+        let reviewed = HashSet::new();
+        let mut open = true;
+        let mut run = |events: Vec<egui::Event>| {
+            let mut nav = NavResponse::default();
+            let out = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(400.0, 400.0))),
+                    events,
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        nav = draw_change_story(ui, &t, &units, None, &reviewed, false, &mut open);
+                    });
+                },
+            );
+            (out, nav)
+        };
+        let (out, _) = run(Vec::new());
+        let row_b = out
+            .shapes
+            .iter()
+            .find_map(|c| match &c.shape {
+                egui::Shape::Text(ts) if ts.galley.text() == "b_fn" => Some(ts.pos),
+                _ => None,
+            })
+            .expect("row b painted")
+            + Vec2::new(10.0, 6.0);
+        let click = |pos: Pos2, button| {
+            let ev = |pressed| egui::Event::PointerButton {
+                pos,
+                button,
+                pressed,
+                modifiers: egui::Modifiers::NONE,
+            };
+            [
+                vec![egui::Event::PointerMoved(pos), ev(true)],
+                vec![ev(false)],
+            ]
+        };
+        let mut jumped = false;
+        for e in click(row_b, egui::PointerButton::Secondary) {
+            jumped |= run(e).1.jump_to_unit.is_some();
+        }
+        run(Vec::new());
+        let (out, _) = run(Vec::new());
+        assert!(!jumped, "right-click does not jump");
+        let item = |label: &str| {
+            let update = out.platform_output.accesskit_update.as_ref().unwrap();
+            let b = update
+                .nodes
+                .iter()
+                .find(|(_, n)| n.label() == Some(label))
+                .and_then(|(_, n)| n.bounds())
+                .unwrap_or_else(|| panic!("menu misses {label}"));
+            Pos2::new(((b.x0 + b.x1) / 2.0) as f32, ((b.y0 + b.y1) / 2.0) as f32)
+        };
+        let open_at = item("Open file");
+        let mut actions = Vec::new();
+        for e in click(open_at, egui::PointerButton::Primary) {
+            actions.extend(run(e).1.actions);
+        }
+        assert!(
+            matches!(&actions[..], [crate::review::ReviewAction::OpenFile { path, line: Some(42) }]
+                if path == "src/b.c"),
+            "{actions:?}"
+        );
     }
 
     #[test]

@@ -223,6 +223,9 @@ pub struct ChangeUnit {
     pub deletions: usize,
     pub is_binary: bool,
     pub too_large: bool,
+    /// First changed line on the new side (1-based), for "Open file"; `None` for a whole-file
+    /// unit with no hunks.
+    pub line: Option<u32>,
 }
 
 /// Flattens `files` into semantic change units ordered Source -> Tests -> Config.
@@ -249,6 +252,7 @@ pub fn build_change_units(files: &[DiffFileDto]) -> Vec<ChangeUnit> {
                     deletions: file.deletions,
                     is_binary: file.is_binary,
                     too_large: file.too_large,
+                    line: None,
                 },
             ));
             seq += 1;
@@ -280,6 +284,7 @@ pub fn build_change_units(files: &[DiffFileDto]) -> Vec<ChangeUnit> {
                         deletions: dels,
                         is_binary: false,
                         too_large: false,
+                        line: Some(first_changed_line(hunk)),
                     },
                 ));
                 seq += 1;
@@ -288,6 +293,21 @@ pub fn build_change_units(files: &[DiffFileDto]) -> Vec<ChangeUnit> {
     }
     indexed.sort_by_key(|(cat, ord, _)| (*cat, *ord));
     indexed.into_iter().map(|(_, _, u)| u).collect()
+}
+
+/// The new-side line of a hunk's first added or deleted line (a deletion maps to the line
+/// that follows it), else the hunk start.
+fn first_changed_line(hunk: &crate::review::feed::DiffHunkDto) -> u32 {
+    let first_change = hunk
+        .lines
+        .iter()
+        .position(|l| l.kind != DiffLineKind::Ctx)
+        .unwrap_or(0);
+    hunk.lines[first_change..]
+        .iter()
+        .find_map(|l| l.new_line)
+        .unwrap_or(hunk.new_start)
+        .max(1)
 }
 
 /// Identifies a foldable unchanged context gap in a file.
@@ -814,6 +834,47 @@ mod tests {
     use crate::review::feed::ProjectionViewDto;
 
     const REV3_JSON: &str = include_str!("../../../../fixtures/review/projection-rev3.json");
+
+    #[test]
+    fn change_units_point_open_file_at_the_first_changed_line() {
+        use crate::review::feed::DiffHunkDto;
+        let line = |kind, old: Option<u32>, new: Option<u32>| DiffLineDto {
+            kind,
+            old_line: old,
+            new_line: new,
+            text: String::new(),
+            spans: Vec::new(),
+        };
+        let hunk = DiffHunkDto {
+            id: "h1".into(),
+            new_start: 10,
+            lines: vec![
+                line(DiffLineKind::Ctx, Some(10), Some(10)),
+                line(DiffLineKind::Ctx, Some(11), Some(11)),
+                // A deletion has no new line: it maps to the line that follows it.
+                line(DiffLineKind::Del, Some(12), None),
+                line(DiffLineKind::Add, None, Some(12)),
+            ],
+            ..Default::default()
+        };
+        let file = DiffFileDto {
+            path: "src/parse.c".into(),
+            hunks: vec![hunk],
+            ..Default::default()
+        };
+        let deleted_only = DiffFileDto {
+            path: "src/gone.c".into(),
+            ..Default::default()
+        };
+        let units = build_change_units(&[file, deleted_only]);
+        let by_path = |p: &str| units.iter().find(|u| u.file_path == p).unwrap().line;
+        assert_eq!(by_path("src/parse.c"), Some(12));
+        assert_eq!(
+            by_path("src/gone.c"),
+            None,
+            "a file with no hunks opens at the top"
+        );
+    }
 
     #[test]
     fn auto_layout_hysteresis_prevents_boundary_oscillation() {
