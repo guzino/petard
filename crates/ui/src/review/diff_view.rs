@@ -13,6 +13,7 @@ use crate::review::layout::{
     build_ribbon_marks, build_split_rows, build_unified_rows, ChangeUnit, CodeMetrics,
     ExpandedGapState, FoldKey, GapSpec, SplitRow, UnifiedRow, VirtualMetrics, CHANGE_RIBBON_WIDTH,
 };
+use crate::review::line_select::{self, LineSelection, RowInfo};
 use crate::review::navigator::{draw_change_ribbon, paint_reviewed_check};
 use crate::review::ReviewAction;
 use crate::shell::{paint_control_border, CONTROL_BG, CONTROL_HOVER_BG, CONTROL_RADIUS};
@@ -57,6 +58,8 @@ pub struct DiffViewOutput {
     pub toggle_reviewed: Option<String>,
     /// Make this hunk the active unit without scrolling to it (a right-click on its header).
     pub activate_unit: Option<String>,
+    /// Open the constraint form with this draft (a line range's "Add constraint", #277).
+    pub constraint_for: Option<String>,
     pub expand_fold: Option<FoldExpandRequest>,
     pub jump_to_unit: Option<String>,
     pub actions: Vec<ReviewAction>,
@@ -73,6 +76,8 @@ pub struct DiffRenderCache {
     pub split_h_scroll: f32,
     pub last_viewport_frac: (f32, f32),
     pub code: CodeMetrics,
+    /// Selected code lines (#277); dropped whenever the rows are rebuilt.
+    pub line_sel: Option<LineSelection>,
 }
 
 impl DiffRenderCache {
@@ -103,6 +108,7 @@ impl DiffRenderCache {
                 VirtualMetrics::build_split(&view.files, &self.split_rows, self.code, key.clone());
             self.unified_metrics.cache_key.clear();
             self.rows_key = key;
+            self.line_sel = None;
         }
     }
 
@@ -295,14 +301,20 @@ fn draw_unified_diff(
     let metrics = &cache.unified_metrics;
     let rows = &cache.unified_rows;
     let mut frac = (0.0_f32, 1.0_f32);
+    let mut sel = cache.line_sel.filter(|s| !s.split);
+    let mut menu = None;
 
     let scroll_out = scroll.show_viewport(ui, |ui, viewport| {
         frac = (
             (viewport.min.y / total_h).clamp(0.0, 1.0),
             (viewport.max.y / total_h).clamp(0.0, 1.0),
         );
-        let (canvas_rect, _) =
-            ui.allocate_exact_size(Vec2::new(content_w, total_h), Sense::hover());
+        let (canvas_rect, canvas_resp) =
+            ui.allocate_exact_size(Vec2::new(content_w, total_h), Sense::click());
+        let info = |i| line_select::unified_info(rows, i);
+        if let Some(idx) = clicked_row(&canvas_resp, canvas_rect, metrics) {
+            sel = apply_row_click(ui, &canvas_resp, sel, info, idx, false, true);
+        }
         ui.painter().rect_filled(canvas_rect, 0.0, t.bg_elevated);
 
         let vis = metrics.visible_range(viewport.min.y, viewport.max.y, 2);
@@ -332,12 +344,147 @@ fn draw_unified_diff(
                 }
                 UnifiedRow::CodeLine { line } => {
                     paint_unified_code_line(ui, t, row_rect, line, text_col_w, cache.code);
+                    if sel.is_some_and(|s| s.contains(idx)) {
+                        paint_line_selected(ui, row_rect);
+                    }
                 }
             }
         }
+        menu = line_menu(t, &canvas_resp, sel);
     });
     crate::shell::middle_autoscroll(ui, &scroll_out);
     cache.last_viewport_frac = frac;
+    if let Some(s) = sel {
+        let unified_rows = &cache.unified_rows;
+        let info = move |i| line_select::unified_info(unified_rows, i);
+        apply_line_menu(ui, view, s, info, menu, &scroll_out, out);
+    }
+    cache.line_sel = sel;
+}
+
+/// The row under a primary or secondary click on the diff canvas.
+fn clicked_row(
+    resp: &egui::Response,
+    canvas_rect: Rect,
+    metrics: &VirtualMetrics,
+) -> Option<usize> {
+    if !(resp.clicked() || resp.secondary_clicked()) {
+        return None;
+    }
+    let p = resp.interact_pointer_pos()?;
+    metrics.row_at(p.y - canvas_rect.top())
+}
+
+/// A primary click (re)selects or, with Shift, extends; a right-click outside the selection
+/// selects the clicked line so the menu acts on it.
+fn apply_row_click<'a>(
+    ui: &Ui,
+    resp: &egui::Response,
+    sel: Option<LineSelection>,
+    info: impl Fn(usize) -> RowInfo<'a> + Copy,
+    idx: usize,
+    split: bool,
+    new_side: bool,
+) -> Option<LineSelection> {
+    if resp.clicked() {
+        let shift = ui.input(|i| i.modifiers.shift);
+        line_select::click(sel, info, idx, shift, split, new_side)
+    } else if sel.is_some_and(|s| s.contains(idx) && s.new_side == new_side && s.split == split) {
+        sel
+    } else {
+        line_select::click(None, info, idx, false, split, new_side).or(sel)
+    }
+}
+
+/// Selected-line wash over a code row (or one side of a split pair).
+fn paint_line_selected(ui: &Ui, rect: Rect) {
+    ui.painter()
+        .rect_filled(rect, 0.0, crate::shell::ACCENT_FOCUS.gamma_multiply(0.16));
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LineMenuAction {
+    Copy,
+    AttachToChat,
+    AddConstraint,
+}
+
+/// The selected lines' right-click menu.
+fn line_menu(
+    t: &Tokens,
+    resp: &egui::Response,
+    sel: Option<LineSelection>,
+) -> Option<LineMenuAction> {
+    use crate::shell::{themed_menu_item as item, MenuItem};
+    let (lo, hi) = sel?.range();
+    // `context_menu` re-registers a click sense over the whole canvas, which would sit on top
+    // of the hunk headers drawn after it; attach the menu only when the canvas itself got the
+    // right-click (a header keeps its own), or while the menu is already open.
+    if !resp.secondary_clicked() && !resp.context_menu_opened() {
+        return None;
+    }
+    let mut picked = None;
+    let n = hi - lo + 1;
+    crate::shell::themed_context_menu(resp, |ui| {
+        let copy = if n == 1 { "Copy line" } else { "Copy lines" };
+        if item(ui, t, MenuItem::new(copy).shortcut("Ctrl+C")) {
+            picked = Some(LineMenuAction::Copy);
+        }
+        if item(ui, t, MenuItem::new("Attach to Chat")) {
+            picked = Some(LineMenuAction::AttachToChat);
+        }
+        if item(ui, t, MenuItem::new("Add constraint for these lines")) {
+            picked = Some(LineMenuAction::AddConstraint);
+        }
+    });
+    picked
+}
+
+/// Runs a line menu pick, or Ctrl+C over the diff while lines are selected.
+fn apply_line_menu<'a, R>(
+    ui: &Ui,
+    view: &ProjectionViewDto,
+    sel: LineSelection,
+    info: impl Fn(usize) -> RowInfo<'a> + Copy,
+    menu: Option<LineMenuAction>,
+    scroll_out: &egui::scroll_area::ScrollAreaOutput<R>,
+    out: &mut DiffViewOutput,
+) {
+    let ctrl_c = ui.rect_contains_pointer(scroll_out.inner_rect)
+        && !crate::shortcuts::text_input_focused(ui.ctx())
+        && ui.input(|i| i.events.iter().any(|e| matches!(e, egui::Event::Copy)));
+    let Some(action) = menu.or(ctrl_c.then_some(LineMenuAction::Copy)) else {
+        return;
+    };
+    let lines = line_select::lines(sel, info);
+    let Some(file) = line_select::file_of(info, sel.range().0).and_then(|f| view.files.get(f))
+    else {
+        return;
+    };
+    let Some(span) = line_select::span(&lines) else {
+        return;
+    };
+    let (first, last) = (span.first, span.last);
+    match action {
+        LineMenuAction::Copy => ui.ctx().copy_text(line_select::copy_text(&lines)),
+        LineMenuAction::AttachToChat => out.actions.push(ReviewAction::AttachLinesToChat {
+            path: file.path.clone(),
+            first,
+            last,
+            excerpt: if span.old_file {
+                // The numbers name lines the current file no longer has.
+                format!(
+                    "(deleted lines; numbered as in the old file)\n{}",
+                    line_select::excerpt(&lines)
+                )
+            } else {
+                line_select::excerpt(&lines)
+            },
+        }),
+        LineMenuAction::AddConstraint => {
+            out.constraint_for = Some(format!("{}: ", span.location(&file.path)));
+        }
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -380,6 +527,8 @@ fn draw_split_diff(
     let split_h = code.split_line_height();
     let mut h_scroll = cache.split_h_scroll;
     let mut frac = (0.0_f32, 1.0_f32);
+    let mut sel = cache.line_sel.filter(|s| s.split);
+    let mut menu = None;
 
     let scroll_out = scroll.show_viewport(ui, |ui, viewport| {
         frac = (
@@ -387,7 +536,15 @@ fn draw_split_diff(
             (viewport.max.y / total_h).clamp(0.0, 1.0),
         );
         let (canvas_rect, resp) =
-            ui.allocate_exact_size(Vec2::new(content_w, total_h), Sense::hover());
+            ui.allocate_exact_size(Vec2::new(content_w, total_h), Sense::click());
+        if let Some(idx) = clicked_row(&resp, canvas_rect, metrics) {
+            // The column under the click picks the side.
+            let new_side = resp
+                .interact_pointer_pos()
+                .is_some_and(|p| p.x > canvas_rect.left() + side_w);
+            let info = move |i| line_select::split_info(rows, i, new_side);
+            sel = apply_row_click(ui, &resp, sel, info, idx, true, new_side);
+        }
         ui.painter().rect_filled(canvas_rect, 0.0, t.bg_elevated);
 
         // Synchronized horizontal scroll via trackpad horizontal delta or Shift+wheel.
@@ -450,11 +607,28 @@ fn draw_split_diff(
                     );
                     paint_split_cell(ui, t, left_rect, left.as_ref(), true, h_scroll, code);
                     paint_split_cell(ui, t, right_rect, right.as_ref(), false, h_scroll, code);
+                    if let Some(s) = sel.filter(|s| s.contains(idx)) {
+                        let (side, line) = if s.new_side {
+                            (right_rect, right)
+                        } else {
+                            (left_rect, left)
+                        };
+                        if line.is_some() {
+                            paint_line_selected(ui, side);
+                        }
+                    }
                 }
             }
         }
+        menu = line_menu(t, &resp, sel);
     });
     crate::shell::middle_autoscroll(ui, &scroll_out);
+    if let Some(s) = sel {
+        let split_rows = &cache.split_rows;
+        let info = move |i| line_select::split_info(split_rows, i, s.new_side);
+        apply_line_menu(ui, view, s, info, menu, &scroll_out, out);
+    }
+    cache.line_sel = sel;
 
     if show_hbar {
         draw_sync_hbar(
@@ -1218,6 +1392,191 @@ mod tests {
             ask.contains(":\n````diff\n") && ask.ends_with("\n````\n"),
             "{ask}"
         );
+    }
+
+    /// Click / Shift+click selects diff lines in both layouts; the right-click menu copies
+    /// them, attaches them to Chat, or opens a constraint for the range (#277).
+    #[test]
+    fn diff_lines_select_copy_attach_and_constrain() {
+        for split in [false, true] {
+            let ctx = egui::Context::default();
+            ctx.enable_accesskit();
+            let t = Tokens::default();
+            let view = menu_view();
+            let units = crate::review::layout::build_change_units(&view.files);
+            let cache = std::cell::RefCell::new(DiffRenderCache::default());
+            let reviewed = HashSet::new();
+            let expanded = HashMap::new();
+            let run = |events: Vec<egui::Event>| -> (egui::FullOutput, DiffViewOutput) {
+                let modifiers = events
+                    .iter()
+                    .find_map(|e| match e {
+                        egui::Event::PointerButton { modifiers, .. } => Some(*modifiers),
+                        _ => None,
+                    })
+                    .unwrap_or_default();
+                let mut out = DiffViewOutput::default();
+                let full = ctx.run(
+                    egui::RawInput {
+                        screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(900.0, 500.0))),
+                        modifiers,
+                        events,
+                        ..Default::default()
+                    },
+                    |ctx| {
+                        egui::CentralPanel::default().show(ctx, |ui| {
+                            let mut pending = None;
+                            out = draw_source_diff(
+                                ui,
+                                &t,
+                                &view,
+                                &units,
+                                split,
+                                None,
+                                &reviewed,
+                                &expanded,
+                                0,
+                                &mut pending,
+                                &mut cache.borrow_mut(),
+                            );
+                        });
+                    },
+                );
+                (full, out)
+            };
+            let (first, _) = run(Vec::new());
+            // The rightmost copy of a line's text: the new side in split view.
+            let at = |needle: &str| {
+                first
+                    .shapes
+                    .iter()
+                    .filter_map(|c| match &c.shape {
+                        egui::Shape::Text(ts) if ts.galley.text().trim() == needle.trim() => {
+                            Some(ts.pos)
+                        }
+                        _ => None,
+                    })
+                    .max_by(|a, b| a.x.total_cmp(&b.x))
+                    .unwrap_or_else(|| panic!("no {needle:?} (split {split})"))
+                    + Vec2::new(4.0, 4.0)
+            };
+            let click = |pos: Pos2, button, modifiers| {
+                let ev = |pressed| egui::Event::PointerButton {
+                    pos,
+                    button,
+                    pressed,
+                    modifiers,
+                };
+                [
+                    vec![egui::Event::PointerMoved(pos), ev(true)],
+                    vec![ev(false)],
+                ]
+            };
+            let none = egui::Modifiers::NONE;
+            let top = at("fn tick() {");
+            let bottom = at("    if !ptr.is_null() { read(ptr); }");
+            for e in click(top, egui::PointerButton::Primary, none) {
+                run(e);
+            }
+            for e in click(bottom, egui::PointerButton::Primary, egui::Modifiers::SHIFT) {
+                run(e);
+            }
+            let s = cache.borrow().line_sel.expect("a selection");
+            assert_eq!(s.split, split);
+            assert!(s.new_side, "the right column");
+
+            let pick = |label: &str| {
+                for e in click(top, egui::PointerButton::Secondary, none) {
+                    run(e);
+                }
+                let (out, _) = run(Vec::new());
+                let update = out.platform_output.accesskit_update.as_ref().unwrap();
+                let b = update
+                    .nodes
+                    .iter()
+                    .find(|(_, n)| n.label() == Some(label))
+                    .and_then(|(_, n)| n.bounds())
+                    .unwrap_or_else(|| panic!("menu misses {label} (split {split})"));
+                let item = Pos2::new(((b.x0 + b.x1) / 2.0) as f32, ((b.y0 + b.y1) / 2.0) as f32);
+                let mut got = DiffViewOutput::default();
+                let mut copied = None;
+                for e in click(item, egui::PointerButton::Primary, none) {
+                    let (full, o) = run(e);
+                    copied =
+                        copied.or(full.platform_output.commands.iter().find_map(|c| match c {
+                            egui::OutputCommand::CopyText(s) => Some(s.clone()),
+                            _ => None,
+                        }));
+                    got.actions.extend(o.actions);
+                    got.constraint_for = got.constraint_for.or(o.constraint_for);
+                }
+                (got, copied)
+            };
+
+            let (_, copied) = pick("Copy lines");
+            let want = if split {
+                "fn tick() {\n    if !ptr.is_null() { read(ptr); }"
+            } else {
+                "fn tick() {\n    read(ptr);\n    if !ptr.is_null() { read(ptr); }"
+            };
+            assert_eq!(copied.as_deref(), Some(want), "split {split}");
+            assert!(
+                cache.borrow().line_sel.is_some(),
+                "a right-click inside keeps the range"
+            );
+
+            let (got, _) = pick("Attach to Chat");
+            match &got.actions[..] {
+                [ReviewAction::AttachLinesToChat {
+                    path,
+                    first,
+                    last,
+                    excerpt,
+                }] => {
+                    assert_eq!((path.as_str(), *first, *last), ("src/engine.rs", 10, 11));
+                    assert!(excerpt.starts_with(" fn tick() {\n") && excerpt.contains("\n+    if"));
+                }
+                other => panic!("{other:?}"),
+            }
+
+            let (got, _) = pick("Add constraint for these lines");
+            assert_eq!(got.constraint_for.as_deref(), Some("src/engine.rs:10-11: "));
+
+            // A plain click on one line narrows the selection to it.
+            for e in click(bottom, egui::PointerButton::Primary, none) {
+                run(e);
+            }
+            let s = cache.borrow().line_sel.unwrap();
+            assert_eq!(s.range().0, s.range().1);
+
+            // With lines selected, the hunk header keeps its own controls: the checkbox
+            // toggles on every click and a right-click opens the hunk menu, not the line menu.
+            let tick = at("tick");
+            let checkbox = Pos2::new(22.0, tick.y + 2.0);
+            let mut toggles = 0;
+            for _ in 0..2 {
+                for e in click(checkbox, egui::PointerButton::Primary, none) {
+                    toggles += usize::from(run(e).1.toggle_reviewed.is_some());
+                }
+            }
+            assert_eq!(toggles, 2, "both checkbox clicks toggle (split {split})");
+            assert!(cache.borrow().line_sel.is_some());
+            for e in click(tick, egui::PointerButton::Secondary, none) {
+                run(e);
+            }
+            let (out, _) = run(Vec::new());
+            let labels: Vec<String> = out
+                .platform_output
+                .accesskit_update
+                .as_ref()
+                .unwrap()
+                .nodes
+                .iter()
+                .filter_map(|(_, n)| n.label().map(str::to_string))
+                .collect();
+            assert!(labels.iter().any(|l| l == "Copy hunk"), "{labels:?}");
+            assert!(!labels.iter().any(|l| l == "Copy line"), "{labels:?}");
+        }
     }
 
     /// Right-click on a hunk header in both layouts: Mark reviewed, Copy hunk, Ask Agent and

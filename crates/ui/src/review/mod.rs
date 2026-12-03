@@ -9,6 +9,7 @@ pub mod chrome;
 pub mod diff_view;
 pub mod feed;
 pub mod layout;
+pub mod line_select;
 pub mod navigator;
 pub mod pane;
 pub mod pr;
@@ -155,6 +156,13 @@ pub enum ReviewAction {
     AttachFileToChat(String),
     /// Put a prompt about a hunk into the Agents composer (hunk header menu, #278).
     AskAgent(String),
+    /// Attach selected diff lines to the Agents composer as a selection chip (#277).
+    AttachLinesToChat {
+        path: String,
+        first: u32,
+        last: u32,
+        excerpt: String,
+    },
 }
 
 type PendingGapResult = (FoldKey, Result<Vec<DiffLineDto>, String>);
@@ -731,7 +739,8 @@ impl ReviewViewState {
             | ReviewAction::OpenFile { .. }
             | ReviewAction::RevealFile(_)
             | ReviewAction::AttachFileToChat(_)
-            | ReviewAction::AskAgent(_) => {}
+            | ReviewAction::AskAgent(_)
+            | ReviewAction::AttachLinesToChat { .. } => {}
         }
     }
 }

@@ -429,11 +429,13 @@ pub struct ChipShelf {
 
 impl ChipShelf {
     pub fn push(&mut self, chip: ContextChip) {
-        if self
-            .chips
-            .iter()
-            .any(|c| c.kind == chip.kind && c.label == chip.label)
-        {
+        if self.chips.iter().any(|c| {
+            // A selection's label is only the file name and range; two files with the
+            // same name differ in their full path (`detail`).
+            c.kind == chip.kind
+                && c.label == chip.label
+                && (chip.kind != ChipKind::Selection || c.detail == chip.detail)
+        }) {
             return;
         }
         self.chips.push(chip);
@@ -506,10 +508,22 @@ impl ChipShelf {
         // Attachment chips travel as `attachments[]`, not as prompt text.
         for chip in self.chips.iter().filter(|c| c.attachment.is_none()) {
             if chip.payload.contains('\n') {
+                // A selection names its full path and range (its label has only the file
+                // name); the fence outlasts any backtick run in the code.
+                let label = match chip.to_selection_attachment() {
+                    Some(s) => format!("{}:{}\u{2013}{}", s.path, s.start_line, s.end_line),
+                    None => chip.label.clone(),
+                };
+                let ticks = chip
+                    .payload
+                    .split(|c| c != '`')
+                    .map(str::len)
+                    .max()
+                    .unwrap_or(0);
+                let fence = "`".repeat(ticks.max(2) + 1);
                 lines.push(format!(
-                    "[attached {}: {}]\n```\n{}\n```",
+                    "[attached {}: {label}]\n{fence}\n{}\n{fence}",
                     chip.kind.tag(),
-                    chip.label,
                     chip.payload
                 ));
             } else {
@@ -679,6 +693,23 @@ mod tests {
         // Deduping ignores duplicate (kind, label).
         shelf.push(ContextChip::new(ChipKind::File, "sample_file", "dup"));
         assert_eq!(shelf.len(), 7);
+        // Same-named files with the same range are two selections; the same one is not.
+        let mut sel = ChipShelf::default();
+        sel.push(ContextChip::from_selection("a/lib.rs", 1, 2, "x".into()));
+        sel.push(ContextChip::from_selection("b/lib.rs", 1, 2, "y".into()));
+        sel.push(ContextChip::from_selection("a/lib.rs", 1, 2, "x".into()));
+        assert_eq!(sel.len(), 2);
+        // In the prompt each names its full path, and code with a fence in it stays inside.
+        let mut sel = ChipShelf::default();
+        sel.push(ContextChip::from_selection(
+            "a/lib.rs",
+            1,
+            2,
+            "x\n```\ny".into(),
+        ));
+        let prompt = sel.format_for_prompt("why?");
+        assert!(prompt.contains("a/lib.rs:1\u{2013}2"), "{prompt}");
+        assert!(prompt.contains("\n````\nx\n```\ny\n````"), "{prompt}");
 
         let attachments = shelf.to_attachments_json();
         assert_eq!(attachments.len(), 7);

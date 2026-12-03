@@ -629,6 +629,7 @@ fn draw_open_review_body(
                                     diff_out.toggle_reviewed,
                                 );
                                 activate_unit(state, diff_out.activate_unit);
+                                open_constraint_for(state, diff_out.constraint_for);
                                 fold_req = diff_out.expand_fold;
                                 actions.extend(diff_out.actions);
                             });
@@ -676,6 +677,7 @@ fn draw_open_review_body(
                 );
                 apply_nav_response(state, diff_out.jump_to_unit, diff_out.toggle_reviewed);
                 activate_unit(state, diff_out.activate_unit);
+                open_constraint_for(state, diff_out.constraint_for);
                 fold_req = diff_out.expand_fold;
                 actions.extend(diff_out.actions);
             });
@@ -745,6 +747,14 @@ fn draw_open_review_body(
 }
 
 /// Marks a hunk active (so `X` and J / K continue from it) without scrolling to it.
+/// Opens the constraint form prefilled with a line range picked in the diff (#277).
+fn open_constraint_for(state: &mut ReviewViewState, draft: Option<String>) {
+    if let Some(draft) = draft {
+        state.open_constraint_form();
+        state.constraint_draft = draft;
+    }
+}
+
 fn activate_unit(state: &mut ReviewViewState, id: Option<String>) {
     if let Some(id) = id {
         state.active_unit_id = Some(id);
