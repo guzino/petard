@@ -159,6 +159,11 @@ shell::themed_context_menu(&resp, |ui| {
 });
 ```
 
+For a region whose children keep their own clicks (a chat bubble with selectable text and
+links), use `shell::themed_region_menu(ui, id, rect, |ui| -> bool)` instead: it adds no click
+sense over the region, so selection and links inside still work. Return `true` from the closure
+once an item ran, to close the menu.
+
 - Menus open `MENU_MIN_W` (200 pt) wide with full-width rows.
 - Labels are sentence-case verbs ("Copy path", "Show in Console") with no trailing shortcut
   text: shortcuts go in `.shortcut("Ctrl+C")`, drawn right-aligned and muted.

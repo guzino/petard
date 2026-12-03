@@ -23,6 +23,7 @@ use super::reveal::{RevealTracker, REVEAL_REPAINT};
 use super::timeline::{self, TimelineLink};
 use super::turn_rail::{self, TurnRailEntry, TurnRailState, RAIL_COL_W};
 use super::working;
+use crate::shell;
 use crate::theme::Tokens;
 use crate::transport::{PauseBoundary, PauseReason, RunSnapshot, RunState, RunSubstate};
 use eframe::egui::{
@@ -1588,9 +1589,10 @@ fn user_message(
         }
 
         // 3. Asymmetric `SURFACE_2` (`12 12 4 12`) user bubble (`TEXT_HEADING`, `14pt`).
+        let mut bubble_rect = Rect::NOTHING;
         ui.horizontal_top(|ui| {
             ui.add_space(left_gap);
-            Frame::NONE
+            bubble_rect = Frame::NONE
                 .fill(USER_MSG_BG)
                 .corner_radius(palette::R_USER_BUBBLE)
                 .inner_margin(egui::Margin::symmetric(15, 10))
@@ -1614,8 +1616,13 @@ fn user_message(
                         );
                         ui.add(Label::new(job).wrap());
                     });
-                });
+                })
+                .response
+                .rect;
         });
+        if let Some(action) = bubble_menu(ui, t, key, bubble_rect, BubbleKind::User) {
+            apply_bubble_action(ui, state, key, msg, BubbleKind::User, action);
+        }
 
         // 4. Quiet right-aligned icon-only `Reply · Reuse · Copy` strip beneath user bubble.
         ui.allocate_ui_with_layout(
@@ -1666,6 +1673,104 @@ fn user_message(
             },
         );
     });
+}
+
+/// Which side of the transcript a message bubble sits on; picks its right-click menu items.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BubbleKind {
+    User,
+    Assistant,
+}
+
+/// What the message-bubble right-click menu asked for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BubbleAction {
+    /// The message as written (Markdown for responses).
+    Copy,
+    /// The message with Markdown markers stripped.
+    CopyPlain,
+    Reply,
+    /// Load a sent prompt back into the composer.
+    Reuse,
+}
+
+/// Rows of the bubble menu, in order; `None` is a separator.
+fn bubble_menu_rows(kind: BubbleKind) -> &'static [Option<(&'static str, BubbleAction)>] {
+    match kind {
+        BubbleKind::User => &[
+            Some(("Copy", BubbleAction::Copy)),
+            Some(("Copy as plain text", BubbleAction::CopyPlain)),
+            None,
+            Some(("Reply", BubbleAction::Reply)),
+            Some(("Reuse prompt", BubbleAction::Reuse)),
+        ],
+        BubbleKind::Assistant => &[
+            Some(("Copy as Markdown", BubbleAction::Copy)),
+            Some(("Copy as plain text", BubbleAction::CopyPlain)),
+            None,
+            Some(("Reply", BubbleAction::Reply)),
+        ],
+    }
+}
+
+/// Right-click menu over a message bubble (#268). The bubble keeps its own clicks, so text
+/// selection and links inside still work.
+fn bubble_menu(
+    ui: &Ui,
+    t: &Tokens,
+    key: &str,
+    region: Rect,
+    kind: BubbleKind,
+) -> Option<BubbleAction> {
+    let mut picked = None;
+    shell::themed_region_menu(ui, egui::Id::new(("chat_bubble_menu", key)), region, |ui| {
+        for row in bubble_menu_rows(kind) {
+            match row {
+                Some((label, action)) => {
+                    if shell::themed_menu_item(ui, t, shell::MenuItem::new(label)) {
+                        picked = Some(*action);
+                    }
+                }
+                None => shell::themed_menu_separator(ui),
+            }
+        }
+        picked.is_some()
+    });
+    picked
+}
+
+fn apply_bubble_action(
+    ui: &Ui,
+    state: &mut StreamState,
+    key: &str,
+    msg: &ChatMessage,
+    kind: BubbleKind,
+    action: BubbleAction,
+) {
+    let (copy_key, author) = match kind {
+        BubbleKind::User => (format!("user_copy:{key}"), "You"),
+        BubbleKind::Assistant => (format!("asst_copy:{key}"), "Petard"),
+    };
+    match action {
+        BubbleAction::Copy | BubbleAction::CopyPlain => {
+            let text = if action == BubbleAction::Copy {
+                msg.text.clone()
+            } else {
+                markdown::plain_text(&msg.text)
+            };
+            ui.ctx().copy_text(text);
+            // Flash the bubble's own Copy icon, as the hover button does.
+            state.copied_feedback = Some((copy_key, Instant::now()));
+        }
+        BubbleAction::Reply => state
+            .pending_actions
+            .push(StreamAction::ReplyTo(ChatReplyQuote {
+                author: author.into(),
+                snippet: clip(&msg.text, 90),
+                msg_id: Some(key.to_string()),
+            })),
+        BubbleAction::Reuse => state.pending_reuse = Some(msg.text.clone()),
+    }
 }
 
 fn steer_pill(ui: &mut Ui, label: &str, color: Color32) {
@@ -1837,6 +1942,8 @@ fn assistant_message(
         (!state.active_model_label.is_empty()).then_some(state.active_model_label.as_str())
     });
 
+    // Applied after the body: `model_str` keeps `state` borrowed inside it.
+    let mut bubble_pick = None;
     ui.vertical(|ui| {
         ui.set_width(ui.available_width());
         ui.spacing_mut().item_spacing.y = 11.0;
@@ -2036,15 +2143,19 @@ fn assistant_message(
         } else {
             let reveal_slice = state.reveal.slice(key, &msg.text);
             let file_index = state.file_index_cache.as_ref().map(|(_, _, idx)| idx);
-            let md_out = markdown::render_with_index(
-                ui,
-                t,
-                key,
-                reveal_slice.text,
-                state.copied_feedback.as_ref(),
-                &mut state.expanded_code,
-                file_index,
-            );
+            let md_scope = ui.scope(|ui| {
+                markdown::render_with_index(
+                    ui,
+                    t,
+                    key,
+                    reveal_slice.text,
+                    state.copied_feedback.as_ref(),
+                    &mut state.expanded_code,
+                    file_index,
+                )
+            });
+            let md_out = md_scope.inner;
+            bubble_pick = bubble_menu(ui, t, key, md_scope.response.rect, BubbleKind::Assistant);
             if let Some(copied) = md_out.copied_key {
                 state.copied_feedback = Some((copied, Instant::now()));
             }
@@ -2185,6 +2296,9 @@ fn assistant_message(
             }
         }
     });
+    if let Some(action) = bubble_pick {
+        apply_bubble_action(ui, state, key, msg, BubbleKind::Assistant, action);
+    }
 }
 
 /// Run fields behind the active turn's status line.
@@ -3478,6 +3592,154 @@ mod tests {
         assert!(s.has_new_output(6));
         s.request_jump();
         assert!(s.pin_to_bottom && s.jump_requested);
+    }
+
+    /// One frame of the stream with `events`; returns every painted text with its center and
+    /// the text copied to the clipboard this frame, if any.
+    fn stream_frame(
+        ctx: &egui::Context,
+        msgs: &[ChatMessage],
+        state: &mut StreamState,
+        events: Vec<egui::Event>,
+    ) -> (Vec<(String, egui::Pos2)>, Option<String>) {
+        let t = Tokens::default();
+        let raw = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(
+                egui::Pos2::ZERO,
+                Vec2::new(900.0, 400.0),
+            )),
+            events,
+            ..Default::default()
+        };
+        let out = ctx.run(raw, |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                show(
+                    ui,
+                    &t,
+                    "s",
+                    msgs,
+                    StreamGeom {
+                        col_w: 760.0,
+                        side_pad: 50.0,
+                    },
+                    state,
+                );
+            });
+        });
+        let copied = out.platform_output.commands.iter().find_map(|c| match c {
+            egui::OutputCommand::CopyText(text) => Some(text.clone()),
+            _ => None,
+        });
+        let texts = out
+            .shapes
+            .iter()
+            .filter_map(|c| match &c.shape {
+                egui::Shape::Text(ts) => Some((
+                    ts.galley.text().to_string(),
+                    ts.pos + ts.galley.rect.center().to_vec2(),
+                )),
+                _ => None,
+            })
+            .collect();
+        (texts, copied)
+    }
+
+    fn click(pos: egui::Pos2, button: egui::PointerButton) -> Vec<Vec<egui::Event>> {
+        let press = |pressed| egui::Event::PointerButton {
+            pos,
+            button,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        vec![
+            vec![egui::Event::PointerMoved(pos)],
+            vec![press(true)],
+            vec![press(false)],
+            // A new popup area spends its first frame on a sizing pass.
+            vec![],
+        ]
+    }
+
+    fn at(texts: &[(String, egui::Pos2)], needle: &str) -> Option<egui::Pos2> {
+        texts.iter().find(|(t, _)| t == needle).map(|(_, p)| *p)
+    }
+
+    #[test]
+    fn right_click_on_bubbles_offers_copy_reply_and_reuse() {
+        let ctx = egui::Context::default();
+        let mut state = StreamState::default();
+        let prompt = "Why is `len` **off** by one?";
+        let answer = "The loop uses `<=`.
+
+- fix the bound";
+        let msgs = vec![
+            ChatMessage::local("user", prompt),
+            ChatMessage::local("assistant", answer),
+        ];
+        let (texts, _) = stream_frame(&ctx, &msgs, &mut state, vec![]);
+        let (texts, _) = if at(&texts, prompt).is_none() {
+            stream_frame(&ctx, &msgs, &mut state, vec![])
+        } else {
+            (texts, None)
+        };
+        let bubble = at(&texts, prompt).expect("user bubble painted");
+
+        // Right-click the user bubble: the user menu opens, with Reuse.
+        let mut texts = Vec::new();
+        for events in click(bubble, egui::PointerButton::Secondary) {
+            texts = stream_frame(&ctx, &msgs, &mut state, events).0;
+        }
+        assert!(at(&texts, "Copy as plain text").is_some(), "{texts:?}");
+        let reuse = at(&texts, "Reuse prompt").expect("user menu has Reuse");
+        assert!(at(&texts, "Copy as Markdown").is_none());
+
+        for events in click(reuse, egui::PointerButton::Primary) {
+            texts = stream_frame(&ctx, &msgs, &mut state, events).0;
+        }
+        assert_eq!(state.pending_reuse.as_deref(), Some(prompt));
+        assert!(
+            at(&texts, "Reuse prompt").is_none(),
+            "menu closes after a pick"
+        );
+
+        // Right-click the response: Markdown and plain-text copies, no Reuse.
+        // Prose paints word by word.
+        let reply_text = at(&texts, "loop ").expect("response painted");
+        for events in click(reply_text, egui::PointerButton::Secondary) {
+            texts = stream_frame(&ctx, &msgs, &mut state, events).0;
+        }
+        assert!(at(&texts, "Reuse prompt").is_none());
+        let plain = at(&texts, "Copy as plain text").expect("response menu");
+        let mut copied = None;
+        for events in click(plain, egui::PointerButton::Primary) {
+            let (t, c) = stream_frame(&ctx, &msgs, &mut state, events);
+            texts = t;
+            copied = copied.or(c);
+        }
+        assert_eq!(
+            copied.as_deref(),
+            Some(
+                "The loop uses <=.
+
+- fix the bound"
+            )
+        );
+
+        // Escape closes an open menu without acting.
+        for events in click(reply_text, egui::PointerButton::Secondary) {
+            texts = stream_frame(&ctx, &msgs, &mut state, events).0;
+        }
+        assert!(at(&texts, "Reply").is_some());
+        let key = |pressed| egui::Event::Key {
+            key: egui::Key::Escape,
+            physical_key: None,
+            pressed,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        };
+        stream_frame(&ctx, &msgs, &mut state, vec![key(true)]);
+        let (texts, _) = stream_frame(&ctx, &msgs, &mut state, vec![key(false)]);
+        assert!(at(&texts, "Reply").is_none(), "{texts:?}");
     }
 
     fn run_stream(ctx: &egui::Context, msgs: &[ChatMessage], state: &mut StreamState) {

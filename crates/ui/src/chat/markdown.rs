@@ -1679,6 +1679,49 @@ pub fn plain_snippet(markdown: &str) -> String {
     strip_inline_markers(markdown)
 }
 
+/// The whole message as plain text: inline markers stripped, one blank line between blocks,
+/// list items as `- ` / `1. ` lines, code fences as their bare code, tables as tab-separated
+/// rows. What "Copy as plain text" puts on the clipboard.
+pub fn plain_text(markdown: &str) -> String {
+    let mut parts: Vec<String> = Vec::new();
+    for block in parse_blocks(markdown) {
+        let part = match block {
+            Block::Heading { text, .. } => strip_inline_markers(&text),
+            Block::Paragraph(p) => strip_inline_markers(&p),
+            Block::Blockquote(q) => strip_inline_markers(&q),
+            Block::HorizontalRule => continue,
+            Block::CodeFence { code, .. } => code.trim_end_matches('\n').to_string(),
+            Block::List { ordered, items } => items
+                .iter()
+                .enumerate()
+                .map(|(i, item)| {
+                    let text = strip_inline_markers(item);
+                    if ordered {
+                        format!("{}. {text}", i + 1)
+                    } else {
+                        format!("- {text}")
+                    }
+                })
+                .collect::<Vec<_>>()
+                .join("\n"),
+            Block::Table { headers, rows } => std::iter::once(&headers)
+                .chain(rows.iter())
+                .map(|row| {
+                    row.iter()
+                        .map(|cell| strip_inline_markers(cell))
+                        .collect::<Vec<_>>()
+                        .join("\t")
+                })
+                .collect::<Vec<_>>()
+                .join("\n"),
+        };
+        if !part.trim().is_empty() {
+            parts.push(part);
+        }
+    }
+    parts.join("\n\n")
+}
+
 fn strip_inline_markers(text: &str) -> String {
     let mut out = String::new();
     for tok in parse_inlines(text) {
@@ -2644,6 +2687,47 @@ fn render_code_fence(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn plain_text_strips_markers_but_keeps_structure() {
+        let src = "## Root **cause**
+
+The `len` field is *off* by one.
+
+- first
+- second
+
+1. a
+2. b
+
+```c
+int x = 1;
+```
+
+---
+
+| k | v |
+|---|---|
+| a | `1` |
+";
+        assert_eq!(
+            plain_text(src),
+            "Root cause
+
+The len field is off by one.
+
+- first
+- second
+
+1. a
+2. b
+
+int x = 1;
+
+k	v
+a	1"
+        );
+    }
 
     #[test]
     fn parses_headings_paragraphs_lists_tables_blockquotes_and_code_fences() {
