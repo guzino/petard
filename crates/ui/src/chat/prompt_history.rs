@@ -37,6 +37,12 @@ impl PromptHistory {
             && (draft.is_empty() || self.at.is_some_and(|i| self.entries[i] == draft))
     }
 
+    /// The draft is still a recalled prompt, untouched. Popovers stay shut for it, so a
+    /// recalled `/help` or `@file` does not trap the arrows.
+    pub fn is_browsing(&self, draft: &str) -> bool {
+        self.at.is_some_and(|i| self.entries[i] == draft)
+    }
+
     /// Up: the prompt before the one shown (the newest from an empty draft). `None` at the
     /// oldest prompt, or when the arrows do not belong to the history.
     pub fn older(&mut self, draft: &str) -> Option<String> {
