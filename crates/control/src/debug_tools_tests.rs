@@ -388,6 +388,224 @@ async fn watchpoint_fires_in_any_thread_and_reset_never_hangs() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn frame_locals_reads_parameters_and_locals_in_every_frame() {
+    let _serial = crate::tracer::TEST_SERIAL.lock().await;
+    let base = scratch("debug-frame-locals");
+    let workspace = base.join("workspace");
+    let root = workspace.join("projects").join("p1");
+    std::fs::create_dir_all(&root).unwrap();
+    build_fixture(&root);
+    let state = Arc::new(Mutex::new(AppState::new(workspace, base.join("review"))));
+    tool(
+        &state,
+        "launch",
+        json!({ "binary": "fixture", "cwd": root.display().to_string() }),
+    )
+    .await;
+    tool(
+        &state,
+        "set_breakpoint",
+        json!({ "addr": format!("fixture.c:{LEAF_LINE}") }),
+    )
+    .await;
+    let stop = cont(&state).await;
+    assert_eq!(stop["stop_reason"]["kind"], "breakpoint", "{stop}");
+
+    // #309: leaf(int *p) in frame 0, middle(int *p) in 1, main's `int x = 41` in 2.
+    let var = |out: &Value, name: &str| {
+        out["vars"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|v| v["name"] == name)
+            .unwrap_or_else(|| panic!("no {name}: {out}"))
+            .clone()
+    };
+    let leaf = tool(&state, "frame_locals", json!({ "detail": true })).await;
+    assert_eq!(leaf["function"], "leaf", "{leaf}");
+    let p = var(&leaf, "p");
+    assert_eq!(p["role"], "param");
+    assert_eq!(p["type"], "int *");
+    assert_eq!(p["kind"], "pointer");
+    let x_addr = text(&p["value"]).to_string();
+    assert!(
+        x_addr.starts_with("0x7f"),
+        "p points at main's stack: {leaf}"
+    );
+
+    let main = tool(
+        &state,
+        "frame_locals",
+        json!({ "frame": 2, "detail": true }),
+    )
+    .await;
+    assert_eq!(main["function"], "main", "{main}");
+    let x = var(&main, "x");
+    assert_eq!(x["role"], "local");
+    assert_eq!(x["value"], "41", "{main}");
+    assert_eq!(text(&x["addr_hex"]), x_addr, "leaf's p is &x in main");
+
+    let middle = tool(&state, "frame_locals", json!({ "frame": 1 })).await;
+    assert_eq!(middle["function"], "middle", "{middle}");
+    let lines = middle["vars"].as_array().unwrap();
+    assert_eq!(lines.len(), 1, "{middle}");
+    let line = text(&lines[0]);
+    assert!(
+        line.starts_with("param p: int * @0x") && line.ends_with(&format!("= {x_addr}")),
+        "{middle}"
+    );
+
+    // `names` narrows; a frame past the stack is an error, not a guess.
+    let none = tool(
+        &state,
+        "frame_locals",
+        json!({ "frame": 2, "names": ["nope"] }),
+    )
+    .await;
+    assert_eq!(none["vars"].as_array().unwrap().len(), 0, "{none}");
+    assert_eq!(none["vars_filtered_out"], 1);
+    let deep = call_tool("frame_locals", json!({ "frame": 200 }), &state).await;
+    assert!(
+        deep.unwrap_err().to_string().contains("past the stack"),
+        "frame 200"
+    );
+    let beyond = call_tool("frame_locals", json!({ "frame": 300 }), &state).await;
+    assert!(beyond.unwrap_err().to_string().contains("256"), "frame 300");
+    // main's caller is libc's start code, without DWARF: named, with no variables.
+    let libc = tool(&state, "frame_locals", json!({ "frame": 3 })).await;
+    assert_eq!(libc["vars"].as_array().unwrap().len(), 0, "{libc}");
+    assert!(text(&libc["note"]).starts_with("no variables"), "{libc}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn frame_locals_names_an_optimized_out_of_line_instance() {
+    // At -O2 gcc inlines `twice` into main and keeps an out-of-line copy for the call
+    // through the pointer. That copy's DIEs carry only DW_AT_abstract_origin and their
+    // locations: names and types come from the abstract instance.
+    let _serial = crate::tracer::TEST_SERIAL.lock().await;
+    let base = scratch("debug-frame-origin");
+    let workspace = base.join("workspace");
+    let root = workspace.join("projects").join("p1");
+    std::fs::create_dir_all(&root).unwrap();
+    std::fs::write(
+        root.join("origin.c"),
+        "int g = 1;\nint twice(int v)\n{\n    int w = v * 2 + g;\n    return w;\n}\n\
+         int (*volatile fp)(int) = twice;\n\
+         int main(void) { return twice(g) + fp(3) - 10; }\n",
+    )
+    .unwrap();
+    let status = std::process::Command::new("gcc")
+        .args(["-O2", "-g", "-o", "origin", "origin.c"])
+        .current_dir(&root)
+        .status()
+        .expect("gcc available (run in the Docker test container)");
+    assert!(status.success());
+    let state = Arc::new(Mutex::new(AppState::new(workspace, base.join("review"))));
+    tool(
+        &state,
+        "launch",
+        json!({ "binary": "origin", "cwd": root.display().to_string() }),
+    )
+    .await;
+    tool(&state, "set_breakpoint", json!({ "addr": "twice" })).await;
+    let stop = cont(&state).await;
+    assert_eq!(stop["stop_reason"]["kind"], "breakpoint", "{stop}");
+    let locals = tool(&state, "frame_locals", json!({ "detail": true })).await;
+    assert_eq!(locals["function"], "twice", "{locals}");
+    let vars = locals["vars"].as_array().unwrap();
+    let v = vars
+        .iter()
+        .find(|x| x["name"] == "v")
+        .expect("param v named");
+    assert_eq!(v["type"], "int", "{locals}");
+    assert_eq!(v["value"], "3", "{locals}");
+    assert!(vars.iter().any(|x| x["name"] == "w"), "{locals}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn frame_locals_finds_the_body_of_a_one_line_function() {
+    // gcc -O0 puts every line row of a one-line function on that line and marks no
+    // prologue_end: the body starts at the second statement row.
+    let _serial = crate::tracer::TEST_SERIAL.lock().await;
+    let base = scratch("debug-frame-oneline");
+    let workspace = base.join("workspace");
+    let root = workspace.join("projects").join("p1");
+    std::fs::create_dir_all(&root).unwrap();
+    std::fs::write(
+        root.join("one.c"),
+        "__attribute__((noinline)) long sink(long v) { return v * 2; }
+int main(void) { return (int)sink(3) - 6; }
+",
+    )
+    .unwrap();
+    let status = std::process::Command::new("gcc")
+        .args(["-O0", "-g", "-fno-omit-frame-pointer", "-o", "one", "one.c"])
+        .current_dir(&root)
+        .status()
+        .expect("gcc available (run in the Docker test container)");
+    assert!(status.success());
+    let state = Arc::new(Mutex::new(AppState::new(workspace, base.join("review"))));
+    tool(
+        &state,
+        "launch",
+        json!({ "binary": "one", "cwd": root.display().to_string() }),
+    )
+    .await;
+    tool(&state, "set_breakpoint", json!({ "addr": "sink" })).await;
+    let stop = cont(&state).await;
+    assert_eq!(stop["stop_reason"]["kind"], "breakpoint", "{stop}");
+    let entry = tool(&state, "frame_locals", json!({ "detail": true })).await;
+    assert_eq!(entry["in_prologue"], true, "{entry}");
+    assert!(entry["vars"][0]["value"].is_null(), "{entry}");
+    let body = text(&entry["body_start_hex"]).to_string();
+    tool(&state, "set_breakpoint", json!({ "addr": body })).await;
+    let stop = cont(&state).await;
+    assert_eq!(stop["stop_reason"]["kind"], "breakpoint", "{stop}");
+    let at_body = tool(&state, "frame_locals", json!({ "detail": true })).await;
+    assert_eq!(at_body["vars"][0]["value"], "3", "{at_body}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn frame_locals_withholds_stack_values_in_the_prologue() {
+    let _serial = crate::tracer::TEST_SERIAL.lock().await;
+    let base = scratch("debug-frame-prologue");
+    let workspace = base.join("workspace");
+    let root = workspace.join("projects").join("p1");
+    std::fs::create_dir_all(&root).unwrap();
+    build_fixture(&root);
+    let state = Arc::new(Mutex::new(AppState::new(workspace, base.join("review"))));
+    tool(
+        &state,
+        "launch",
+        json!({ "binary": "fixture", "cwd": root.display().to_string() }),
+    )
+    .await;
+    // A breakpoint on the name stops on leaf's first instruction, before `push rbp`.
+    tool(&state, "set_breakpoint", json!({ "addr": "leaf" })).await;
+    let stop = cont(&state).await;
+    assert_eq!(stop["stop_reason"]["kind"], "breakpoint", "{stop}");
+    let entry = tool(&state, "frame_locals", json!({ "detail": true })).await;
+    assert_eq!(entry["in_prologue"], true, "{entry}");
+    let p = &entry["vars"][0];
+    assert_eq!(p["name"], "p", "{entry}");
+    assert!(p["value"].is_null(), "no stale value: {entry}");
+    assert_eq!(p["note"], "in prologue: not stored yet", "{entry}");
+    let body = text(&entry["body_start_hex"]).to_string();
+    assert!(text(&entry["note"]).contains("prologue"), "{entry}");
+
+    // At the body start the parameter is stored and reads as main's &x.
+    tool(&state, "set_breakpoint", json!({ "addr": body })).await;
+    let stop = cont(&state).await;
+    assert_eq!(stop["stop_reason"]["kind"], "breakpoint", "{stop}");
+    let body = tool(&state, "frame_locals", json!({ "detail": true })).await;
+    assert!(body.get("in_prologue").is_none(), "{body}");
+    assert!(
+        text(&body["vars"][0]["value"]).starts_with("0x7f"),
+        "p points at main's stack: {body}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn type_layout_reads_struct_fields_by_name() {
     let _serial = crate::tracer::TEST_SERIAL.lock().await;
     let base = scratch("debug-type-layout");
