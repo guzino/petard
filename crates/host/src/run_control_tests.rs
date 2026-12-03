@@ -4887,11 +4887,22 @@ async fn chat_rewind_retries_and_edits_a_prompt() {
 
     // Only a user prompt in the thread can be rewound to.
     let asst = two["assistant_message_id"].as_u64().unwrap();
-    for bad in [asst, 9999] {
+    // Review feedback is a user message too, but not a prompt to rerun.
+    let review = {
+        let mut st = state.lock().await;
+        st.push_chat_msg(
+            "user",
+            "Rejected: keep the bounds check".into(),
+            Some("review"),
+            None,
+        )
+    };
+    for bad in [asst, review, 9999] {
         let (c, b) = handle_chat_post(&state, &json!({ "rewind_to": bad })).await;
         assert_eq!(c, 404, "{b}");
         assert_eq!(b["error"], "rewind_target_not_found");
     }
+    state.lock().await.chat.retain(|m| m.id != review);
     assert_eq!(
         users(&*state.lock().await),
         ["one", "two"],
