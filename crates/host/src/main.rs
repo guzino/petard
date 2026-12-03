@@ -17,9 +17,9 @@ mod project_store;
 mod provider;
 mod review_client;
 mod run_control;
-mod sweep;
 #[cfg(test)]
 mod run_control_tests;
+mod sweep;
 mod terminal;
 mod toolchain;
 mod turn;
@@ -1995,12 +1995,41 @@ fn check_chat_project_ready(project: Option<&Project>) -> Result<(), String> {
 /// the turn under a single `HostState` lock so concurrent sends can never race or orphan.
 /// `command: { id, args? }` (or a leading `/slug args` naming an enabled Facts command) is
 /// recorded as `/slug args` and the turn runs on the expanded prompt.
+/// A prompt that Retry or edit-and-resend may rewind to: one the user sent to the primary
+/// agent, not a mid-turn steer.
+fn is_rewind_target(m: &ChatMessage) -> bool {
+    m.role == "user"
+        && m.agent_id == DEFAULT_AGENT_ID
+        && !m.status.as_deref().is_some_and(|s| s.starts_with("steer"))
+}
+
 async fn handle_chat_post(state: &Arc<Mutex<HostState>>, body: &Value) -> (u16, Value) {
+    // Retry and edit-and-resend (#269): `rewind_to` names an earlier prompt. It and every
+    // message after it leave the thread, and this message takes its place. Without a
+    // `message` the prompt goes out again as written. Either way it keeps its reply quote,
+    // selection and attachments unless the body brings its own.
+    let rewind_to = body.get("rewind_to").and_then(Value::as_u64);
+    let rewind_src: Option<ChatMessage> = match rewind_to {
+        None => None,
+        Some(id) => {
+            let st = state.lock().await;
+            match st.chat.iter().find(|m| m.id == id) {
+                Some(m) if is_rewind_target(m) => Some(m.clone()),
+                _ => {
+                    return (
+                        404,
+                        json!({ "ok": false, "error": "rewind_target_not_found", "rewind_to": id }),
+                    )
+                }
+            }
+        }
+    };
     let message = body
         .get("message")
         .and_then(|v| v.as_str())
         .map(str::trim)
-        .filter(|s| !s.is_empty());
+        .filter(|s| !s.is_empty())
+        .or_else(|| rewind_src.as_ref().map(|m| m.text.as_str()));
     let command = body.get("command").filter(|v| !v.is_null());
     if message.is_none() && command.is_none() {
         return (400, json!({ "ok": false, "error": "message required" }));
@@ -2024,10 +2053,12 @@ async fn handle_chat_post(state: &Arc<Mutex<HostState>>, body: &Value) -> (u16, 
     let reply_to: Option<ChatReplyQuote> = body
         .get("reply_to")
         .and_then(|v| serde_json::from_value(v.clone()).ok())
+        .or_else(|| rewind_src.as_ref().and_then(|m| m.reply_to.clone()))
         .filter(|q: &ChatReplyQuote| !q.snippet.trim().is_empty());
     let selection: Option<ChatSelectionAttachment> = body
         .get("selection")
         .and_then(|v| serde_json::from_value(v.clone()).ok())
+        .or_else(|| rewind_src.as_ref().and_then(|m| m.selection.clone()))
         .filter(|s: &ChatSelectionAttachment| !s.path.trim().is_empty());
     let mut turn_text = expansion
         .as_ref()
@@ -2078,6 +2109,26 @@ async fn handle_chat_post(state: &Arc<Mutex<HostState>>, body: &Value) -> (u16, 
     // Attachments: validated and staged in the project before anything is recorded, so a
     // rejected file leaves no user message behind and the composer keeps its draft.
     let attached = match body.get("attachments") {
+        // A rewound prompt's files are already in the project.
+        None | Some(Value::Null)
+            if rewind_src
+                .as_ref()
+                .is_some_and(|m| !m.attachments.is_empty()) =>
+        {
+            let src = rewind_src
+                .as_ref()
+                .map(|m| m.attachments.clone())
+                .unwrap_or_default();
+            if let Some(p) = st.project.as_ref() {
+                let root = std::path::PathBuf::from(&p.workspace_path);
+                turn_text.push_str(&attachments::model_text(
+                    &root,
+                    &src,
+                    st.model.supports_vision(),
+                ));
+            }
+            src
+        }
         None | Some(Value::Null) => Vec::new(),
         Some(raw) => {
             let root = match st.project.as_ref() {
@@ -2108,6 +2159,24 @@ async fn handle_chat_post(state: &Arc<Mutex<HostState>>, body: &Value) -> (u16, 
         }
     };
 
+    // Everything is checked: only now does the rewind cut the thread.
+    let dropped = match rewind_to {
+        None => Vec::new(),
+        Some(id) => match st.chat.iter().position(|m| m.id == id) {
+            Some(at) => {
+                // The replayed history changes, so the last prompt size no longer holds.
+                st.last_prompt_tokens = None;
+                st.chat.split_off(at)
+            }
+            None => {
+                return (
+                    409,
+                    json!({ "ok": false, "error": "rewind_target_not_found", "rewind_to": id }),
+                )
+            }
+        },
+    };
+    let rewound = dropped.len();
     let model_ready = st.model.ready();
     let user_msg_id = st.push_chat_msg("user", text.clone(), None, None);
     if let Some(m) = st.chat_msg_mut(user_msg_id) {
@@ -2125,6 +2194,7 @@ async fn handle_chat_post(state: &Arc<Mutex<HostState>>, body: &Value) -> (u16, 
     if !spawn_chat_turn_locked(&mut st, state, turn_text, Some(assistant_msg_id)) {
         st.chat
             .retain(|m| m.id != user_msg_id && m.id != assistant_msg_id);
+        st.chat.extend(dropped);
         return (
             409,
             json!({
@@ -2154,6 +2224,9 @@ async fn handle_chat_post(state: &Arc<Mutex<HostState>>, body: &Value) -> (u16, 
         obj.insert("turn_id".into(), json!(turn_id));
         obj.insert("agent_id".into(), json!(agent_id));
         obj.insert("rev".into(), json!(rev));
+        if rewind_to.is_some() {
+            obj.insert("rewound_messages".into(), json!(rewound));
+        }
     }
     (200, out)
 }

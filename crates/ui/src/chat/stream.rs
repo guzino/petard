@@ -142,6 +142,21 @@ pub enum StreamAction {
     },
     RebuildAndLaunch,
     Toast(String),
+    /// Retry or edit-and-resend (#269): send `message` (the prompt as written when `None`)
+    /// in place of the prompt `rewind_to`, dropping it and everything after it.
+    Resend {
+        rewind_to: u64,
+        message: Option<String>,
+    },
+}
+
+/// A sent prompt being edited in place before it goes out again (#269).
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct PromptEdit {
+    pub id: u64,
+    pub draft: String,
+    /// The edit field's id once drawn; focus moves there on the first frame.
+    edit_id: Option<egui::Id>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -229,6 +244,12 @@ pub struct StreamState {
     pub find: super::find::FindState,
     /// Middle-click autoscroll is driving the transcript (it turns stick-to-bottom off).
     pub autoscrolling: bool,
+    /// Retry and Edit may send now (#269): the primary thread, idle, with a ready model.
+    pub rewind_ready: bool,
+    /// The prompt being edited in place, if any.
+    pub editing: Option<PromptEdit>,
+    /// `(response id, prompt id)` of the turn Retry runs again this frame.
+    retry_for: Option<(u64, u64)>,
 }
 
 impl Default for StreamState {
@@ -268,6 +289,9 @@ impl Default for StreamState {
             image_cache: ArtifactImageCache::default(),
             selection_popover: SelectionPopoverState::default(),
             active_model_label: String::new(),
+            rewind_ready: false,
+            editing: None,
+            retry_for: None,
             find: super::find::FindState::default(),
             autoscrolling: false,
         }
@@ -790,6 +814,13 @@ pub fn show(
     let last_assistant_idx = messages
         .iter()
         .rposition(|m| m.role != "user" && m.role != "system");
+    state.retry_for = retry_target(messages).filter(|_| state.rewind_ready);
+    if state.editing.as_ref().is_some_and(|e| {
+        !state.rewind_ready || !messages.iter().any(|m| m.id == e.id && is_rewindable(m))
+    }) {
+        // A turn started, or the prompt left the thread: nothing left to edit.
+        state.editing = None;
+    }
 
     let reduce_motion = crate::motion::reduce_motion();
     let now = Instant::now();
@@ -1313,6 +1344,26 @@ fn msg_top_y(state: &StreamState, messages: &[ChatMessage], target: usize) -> f3
         .sum()
 }
 
+/// A prompt Retry or Edit may rewind to: one the user sent to the primary agent (not a
+/// mid-turn steer) that the host has recorded.
+fn is_rewindable(m: &ChatMessage) -> bool {
+    m.id > 0
+        && m.role == "user"
+        && m.agent_id == super::client::PRIMARY_ID
+        && !m.status.as_deref().is_some_and(|s| s.starts_with("steer"))
+}
+
+/// `(response id, prompt id)` when the thread ends in a finished response to a prompt
+/// Retry can run again.
+pub fn retry_target(messages: &[ChatMessage]) -> Option<(u64, u64)> {
+    let last = messages.last()?;
+    if last.role != "assistant" || last.id == 0 || last.status.as_deref() == Some("running") {
+        return None;
+    }
+    let prompt = messages.iter().rev().find(|m| m.role == "user")?;
+    is_rewindable(prompt).then_some((last.id, prompt.id))
+}
+
 fn msg_key(idx: usize, msg: &ChatMessage) -> String {
     if msg.id > 0 {
         format!("id:{}", msg.id)
@@ -1781,6 +1832,16 @@ fn user_message(
             );
         }
 
+        // Edit and resend (#269): the bubble becomes an editor until it is sent or cancelled.
+        if state.editing.as_ref().is_some_and(|e| e.id == msg.id) {
+            let later = all_messages
+                .iter()
+                .position(|m| m.id == msg.id)
+                .map_or(0, |i| all_messages.len() - i - 1);
+            prompt_editor(ui, t, col_w, max_w, later, state);
+            return;
+        }
+
         // 3. Asymmetric `SURFACE_2` (`12 12 4 12`) user bubble (`TEXT_HEADING`, `14pt`).
         let mut bubble_rect = Rect::NOTHING;
         ui.horizontal_top(|ui| {
@@ -1814,7 +1875,8 @@ fn user_message(
                 .response
                 .rect;
         });
-        if let Some(action) = bubble_menu(ui, t, key, bubble_rect, BubbleKind::User) {
+        let editable = state.rewind_ready && is_rewindable(msg);
+        if let Some(action) = bubble_menu(ui, t, key, bubble_rect, BubbleKind::User, editable) {
             apply_bubble_action(ui, state, key, msg, BubbleKind::User, action);
         }
 
@@ -1837,6 +1899,17 @@ fn user_message(
                 if palette::ghost_icon_button(ui, c_ic, c_col, c_tip).clicked() {
                     ui.ctx().copy_text(msg.text.clone());
                     state.copied_feedback = Some((copy_key, Instant::now()));
+                }
+                if editable
+                    && palette::ghost_icon_button(
+                        ui,
+                        palette::GlyphIcon::Edit,
+                        palette::TEXT_MUTED,
+                        "Edit and resend this prompt",
+                    )
+                    .clicked()
+                {
+                    state.editing = Some(PromptEdit::of(msg));
                 }
                 if palette::ghost_icon_button(
                     ui,
@@ -1886,25 +1959,37 @@ enum BubbleAction {
     Reply,
     /// Load a sent prompt back into the composer.
     Reuse,
+    /// Edit a sent prompt in place and send it again (#269).
+    Edit,
+    /// Run the last prompt again (#269).
+    Retry,
 }
 
-/// Rows of the bubble menu, in order; `None` is a separator.
-fn bubble_menu_rows(kind: BubbleKind) -> &'static [Option<(&'static str, BubbleAction)>] {
-    match kind {
-        BubbleKind::User => &[
+/// Rows of the bubble menu, in order; `None` is a separator. `rewind` adds Edit (prompts)
+/// or Retry (the last response) when the thread can take them now.
+fn bubble_menu_rows(kind: BubbleKind, rewind: bool) -> Vec<Option<(&'static str, BubbleAction)>> {
+    let mut rows = match kind {
+        BubbleKind::User => vec![
             Some(("Copy", BubbleAction::Copy)),
             Some(("Copy as plain text", BubbleAction::CopyPlain)),
             None,
             Some(("Reply", BubbleAction::Reply)),
             Some(("Reuse prompt", BubbleAction::Reuse)),
         ],
-        BubbleKind::Assistant => &[
+        BubbleKind::Assistant => vec![
             Some(("Copy as Markdown", BubbleAction::Copy)),
             Some(("Copy as plain text", BubbleAction::CopyPlain)),
             None,
             Some(("Reply", BubbleAction::Reply)),
         ],
+    };
+    if rewind {
+        rows.push(Some(match kind {
+            BubbleKind::User => ("Edit and resend", BubbleAction::Edit),
+            BubbleKind::Assistant => ("Retry", BubbleAction::Retry),
+        }));
     }
+    rows
 }
 
 /// Right-click menu over a message bubble (#268). The bubble keeps its own clicks, so text
@@ -1915,14 +2000,15 @@ fn bubble_menu(
     key: &str,
     region: Rect,
     kind: BubbleKind,
+    rewind: bool,
 ) -> Option<BubbleAction> {
     let mut picked = None;
     shell::themed_region_menu(ui, egui::Id::new(("chat_bubble_menu", key)), region, |ui| {
-        for row in bubble_menu_rows(kind) {
+        for row in bubble_menu_rows(kind, rewind) {
             match row {
                 Some((label, action)) => {
                     if shell::themed_menu_item(ui, t, shell::MenuItem::new(label)) {
-                        picked = Some(*action);
+                        picked = Some(action);
                     }
                 }
                 None => shell::themed_menu_separator(ui),
@@ -1964,6 +2050,114 @@ fn apply_bubble_action(
                 msg_id: Some(key.to_string()),
             })),
         BubbleAction::Reuse => state.pending_reuse = Some(msg.text.clone()),
+        BubbleAction::Edit => state.editing = Some(PromptEdit::of(msg)),
+        BubbleAction::Retry => {
+            if let Some((_, prompt)) = state.retry_for {
+                state.pending_actions.push(StreamAction::Resend {
+                    rewind_to: prompt,
+                    message: None,
+                });
+            }
+        }
+    }
+}
+
+impl PromptEdit {
+    fn of(msg: &ChatMessage) -> Self {
+        Self {
+            id: msg.id,
+            draft: msg.text.clone(),
+            edit_id: None,
+        }
+    }
+}
+
+/// The in-place editor for a sent prompt (#269): Enter sends and Shift+Enter breaks the line,
+/// as in the composer; Esc cancels. `later` counts the messages the resend drops.
+fn prompt_editor(
+    ui: &mut Ui,
+    t: &Tokens,
+    col_w: f32,
+    max_w: f32,
+    later: usize,
+    state: &mut StreamState,
+) {
+    let Some(edit) = state.editing.as_mut() else {
+        return;
+    };
+    let focused = edit
+        .edit_id
+        .is_some_and(|id| ui.ctx().memory(|m| m.has_focus(id)));
+    let (mut send, mut cancel) = (false, false);
+    if focused {
+        // Read before the field draws, so it never inserts the newline or drops focus.
+        ui.input_mut(|i| {
+            // `consume_key` ignores Shift, so look at the key's own modifiers first.
+            let plain_enter = i.events.iter().any(|e| {
+                matches!(e, egui::Event::Key { key: egui::Key::Enter, pressed: true, modifiers, .. }
+                    if !modifiers.shift)
+            });
+            send = plain_enter && i.consume_key(egui::Modifiers::NONE, egui::Key::Enter);
+            cancel = i.consume_key(egui::Modifiers::NONE, egui::Key::Escape);
+        });
+    }
+    ui.horizontal_top(|ui| {
+        ui.add_space((col_w - max_w).max(0.0));
+        ui.vertical(|ui| {
+            ui.set_width(max_w);
+            ui.spacing_mut().item_spacing.y = 6.0;
+            let resp = crate::widgets::themed_text_area(
+                ui,
+                t,
+                ("chat_prompt_edit", edit.id),
+                &mut edit.draft,
+                "Edit the prompt",
+                max_w,
+                2,
+                false,
+            );
+            if edit.edit_id.is_none() {
+                resp.request_focus();
+            }
+            edit.edit_id = Some(resp.id);
+            let note = match later {
+                0 => "Sends the edited prompt.".to_string(),
+                1 => "Replaces this prompt and its response; workspace changes stay.".to_string(),
+                n => format!(
+                    "Replaces this prompt and the {n} messages after it; workspace changes stay."
+                ),
+            };
+            ui.add(
+                Label::new(
+                    RichText::new(note)
+                        .font(FontId::proportional(11.5))
+                        .color(palette::TEXT_MUTED),
+                )
+                .wrap(),
+            );
+            ui.allocate_ui_with_layout(
+                Vec2::new(max_w, shell::CONTROL_HEIGHT),
+                egui::Layout::right_to_left(egui::Align::Center),
+                |ui| {
+                    let can_send = !edit.draft.trim().is_empty();
+                    send |=
+                        crate::widgets::themed_primary_button(ui, t, "Send", can_send).clicked();
+                    cancel |=
+                        crate::widgets::themed_secondary_button(ui, t, "Cancel", true).clicked();
+                },
+            );
+        });
+    });
+    let draft = edit.draft.trim().to_string();
+    if send && !draft.is_empty() {
+        let rewind_to = edit.id;
+        state.editing = None;
+        state.pending_actions.push(StreamAction::Resend {
+            rewind_to,
+            message: Some(draft),
+        });
+    } else if cancel {
+        state.editing = None;
     }
 }
 
@@ -2332,7 +2526,15 @@ fn assistant_message(
                 )
             });
             let md_out = md_scope.inner;
-            bubble_pick = bubble_menu(ui, t, key, md_scope.response.rect, BubbleKind::Assistant);
+            let retry = state.retry_for.is_some_and(|(id, _)| id == msg.id);
+            bubble_pick = bubble_menu(
+                ui,
+                t,
+                key,
+                md_scope.response.rect,
+                BubbleKind::Assistant,
+                retry,
+            );
             if let Some(copied) = md_out.copied_key {
                 state.copied_feedback = Some((copied, Instant::now()));
             }
@@ -2442,6 +2644,21 @@ fn assistant_message(
                     if palette::ghost_icon_button(ui, c_ic, c_col, c_tip).clicked() {
                         ui.ctx().copy_text(msg.text.clone());
                         state.copied_feedback = Some((copy_key, Instant::now()));
+                    }
+                    if let Some((_, prompt)) = state.retry_for.filter(|(id, _)| *id == msg.id) {
+                        if palette::ghost_icon_button(
+                            ui,
+                            palette::GlyphIcon::Retry,
+                            palette::TEXT_MUTED,
+                            "Retry: run the prompt again",
+                        )
+                        .clicked()
+                        {
+                            state.pending_actions.push(StreamAction::Resend {
+                                rewind_to: prompt,
+                                message: None,
+                            });
+                        }
                     }
 
                     for part in assistant_footer_parts(msg) {
@@ -5524,5 +5741,214 @@ SECRET_DETAIL_LINE",
         assert!(!state.autoscrolling);
         assert!((state.last_offset - bottom).abs() < 1.0);
         assert!(state.pin_to_bottom);
+    }
+
+    fn rewind_thread() -> Vec<ChatMessage> {
+        [
+            (1, "user", "first prompt"),
+            (2, "assistant", "first answer"),
+            (3, "user", "second prompt"),
+            (4, "assistant", "second answer"),
+        ]
+        .into_iter()
+        .map(|(id, role, text)| {
+            let mut m = ChatMessage::local(role, text);
+            m.id = id;
+            m.status = (role == "assistant").then(|| "final".into());
+            m
+        })
+        .collect()
+    }
+
+    #[test]
+    fn retry_targets_only_a_finished_last_turn() {
+        let msgs = rewind_thread();
+        assert_eq!(retry_target(&msgs), Some((4, 3)));
+        let mut running = msgs.clone();
+        running[3].status = Some("running".into());
+        assert_eq!(retry_target(&running), None, "not while it runs");
+        assert_eq!(retry_target(&msgs[..3]), None, "no response yet");
+        let mut steer = msgs.clone();
+        steer[2].status = Some("steer".into());
+        assert_eq!(retry_target(&steer), None, "a steer is not a prompt");
+        let mut local = msgs.clone();
+        local[2].id = 0;
+        assert_eq!(
+            retry_target(&local),
+            None,
+            "the host has not recorded it yet"
+        );
+        let mut worker = msgs;
+        worker[2].agent_id = "researcher-1".into();
+        assert_eq!(retry_target(&worker), None);
+    }
+
+    /// Retry on the last response and Edit on a prompt (#269) send a `Resend`; Esc or Cancel
+    /// leave the prompt as it was; nothing is offered while a turn runs.
+    #[test]
+    fn retry_and_edit_resend_a_prompt() {
+        let ctx = egui::Context::default();
+        ctx.enable_accesskit();
+        let msgs = rewind_thread();
+        let mut state = StreamState {
+            rewind_ready: true,
+            ..Default::default()
+        };
+        let frame = |state: &mut StreamState, events: Vec<egui::Event>| {
+            let t = Tokens::default();
+            let out = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(900.0, 700.0))),
+                    events,
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        show(
+                            ui,
+                            &t,
+                            "s",
+                            &msgs,
+                            StreamGeom {
+                                col_w: 760.0,
+                                side_pad: 50.0,
+                            },
+                            state,
+                        );
+                    });
+                },
+            );
+            let mut found: Vec<(String, Pos2)> = out
+                .platform_output
+                .accesskit_update
+                .as_ref()
+                .map(|u| {
+                    u.nodes
+                        .iter()
+                        .filter_map(|(_, n)| {
+                            let b = n.bounds()?;
+                            let c = Pos2::new(
+                                ((b.x0 + b.x1) / 2.0) as f32,
+                                ((b.y0 + b.y1) / 2.0) as f32,
+                            );
+                            Some((n.label()?.to_string(), c))
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+            // Painted text too: kit buttons and notes carry no accessible label.
+            found.extend(out.shapes.iter().filter_map(|c| match &c.shape {
+                egui::Shape::Text(ts) => Some((
+                    ts.galley.text().to_string(),
+                    ts.pos + ts.galley.rect.center().to_vec2(),
+                )),
+                _ => None,
+            }));
+            found.sort_by(|a, b| a.1.y.total_cmp(&b.1.y));
+            found
+        };
+        let click = |pos: Pos2| {
+            let ev = |pressed| egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers: egui::Modifiers::NONE,
+            };
+            vec![
+                vec![egui::Event::PointerMoved(pos), ev(true)],
+                vec![ev(false)],
+            ]
+        };
+        let key = |key, modifiers| {
+            vec![egui::Event::Key {
+                key,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers,
+            }]
+        };
+        let all = |found: &[(String, Pos2)], label: &str| -> Vec<Pos2> {
+            found
+                .iter()
+                .filter(|(l, _)| l == label)
+                .map(|(_, p)| *p)
+                .collect()
+        };
+        const RETRY: &str = "Retry: run the prompt again";
+        const EDIT: &str = "Edit and resend this prompt";
+
+        frame(&mut state, vec![]);
+        let found = frame(&mut state, vec![]);
+        let retry = all(&found, RETRY);
+        assert_eq!(retry.len(), 1, "Retry sits on the last response only");
+        assert!(retry[0].y > all(&found, "second answer").first().map_or(0.0, |p| p.y) - 1.0);
+        assert_eq!(all(&found, EDIT).len(), 2, "every prompt can be edited");
+        for e in click(retry[0]) {
+            frame(&mut state, e);
+        }
+        assert_eq!(
+            state.take_pending_actions(),
+            [StreamAction::Resend {
+                rewind_to: 3,
+                message: None
+            }]
+        );
+
+        // Edit the first prompt: Shift+Enter breaks the line, Enter sends.
+        let edit = all(&found, EDIT)[0];
+        for e in click(edit) {
+            frame(&mut state, e);
+        }
+        assert_eq!(state.editing.as_ref().map(|e| e.id), Some(1));
+        frame(&mut state, vec![]);
+        frame(&mut state, vec![]);
+        frame(&mut state, key(egui::Key::A, egui::Modifiers::COMMAND));
+        frame(&mut state, vec![egui::Event::Text("uno".into())]);
+        frame(&mut state, key(egui::Key::Enter, egui::Modifiers::SHIFT));
+        frame(&mut state, vec![egui::Event::Text("dos".into())]);
+        assert_eq!(state.editing.as_ref().unwrap().draft, "uno\ndos");
+        assert!(state.take_pending_actions().is_empty());
+        let found = frame(&mut state, vec![]);
+        assert!(
+            found
+                .iter()
+                .any(|(l, _)| l.starts_with("Replaces this prompt and the 3 messages")),
+            "the editor says what the resend drops"
+        );
+        frame(&mut state, key(egui::Key::Enter, egui::Modifiers::NONE));
+        assert_eq!(
+            state.take_pending_actions(),
+            [StreamAction::Resend {
+                rewind_to: 1,
+                message: Some("uno\ndos".into())
+            }]
+        );
+        assert!(state.editing.is_none());
+
+        // Esc, and the Cancel button, leave it unsent.
+        for e in click(edit) {
+            frame(&mut state, e);
+        }
+        frame(&mut state, vec![]);
+        frame(&mut state, vec![]);
+        frame(&mut state, key(egui::Key::Escape, egui::Modifiers::NONE));
+        assert!(state.editing.is_none(), "Esc cancels");
+        for e in click(edit) {
+            frame(&mut state, e);
+        }
+        let found = frame(&mut state, vec![]);
+        for e in click(all(&found, "Cancel")[0]) {
+            frame(&mut state, e);
+        }
+        assert!(state.editing.is_none(), "Cancel cancels");
+        assert!(state.take_pending_actions().is_empty());
+
+        // A running turn takes both away, and closes an open editor.
+        state.editing = Some(PromptEdit::of(&msgs[0]));
+        state.rewind_ready = false;
+        let found = frame(&mut state, vec![]);
+        assert!(all(&found, RETRY).is_empty() && all(&found, EDIT).is_empty());
+        assert!(state.editing.is_none());
     }
 }

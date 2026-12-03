@@ -133,8 +133,12 @@ pub enum GlyphIcon {
     Check,
     /// Two offset rounded sheets (`Copy`).
     Copy,
-    /// Pencil (`Reuse`: load a prompt back into the composer to edit and resend).
+    /// Arrow down into a tray (`Reuse`: load a prompt back into the composer).
     Reuse,
+    /// Pencil (`Edit`: edit a sent prompt in place and resend it).
+    Edit,
+    /// Circular arrow (`Retry`: run the last prompt again).
+    Retry,
 }
 
 /// Paint a crisp geometric `GlyphIcon` centered at `c` (roughly 10×10 pt visual bounds).
@@ -293,6 +297,54 @@ pub fn paint_glyph_icon(p: &Painter, c: Pos2, icon: GlyphIcon, color: Color32) {
             );
         }
         GlyphIcon::Reuse => {
+            // Open tray with an arrow dropping into it.
+            p.add(Shape::line(
+                vec![
+                    c + Vec2::new(-4.3, 1.2),
+                    c + Vec2::new(-4.3, 4.3),
+                    c + Vec2::new(4.3, 4.3),
+                    c + Vec2::new(4.3, 1.2),
+                ],
+                s,
+            ));
+            p.add(Shape::line_segment(
+                [c + Vec2::new(0.0, -4.6), c + Vec2::new(0.0, 1.8)],
+                s,
+            ));
+            p.add(Shape::line(
+                vec![
+                    c + Vec2::new(-2.4, -0.6),
+                    c + Vec2::new(0.0, 1.8),
+                    c + Vec2::new(2.4, -0.6),
+                ],
+                s,
+            ));
+        }
+        GlyphIcon::Retry => {
+            // Three-quarter circle, open at the top right, with its arrowhead.
+            let r = 4.0_f32;
+            let pts: Vec<Pos2> = (0..=16)
+                .map(|i| {
+                    let a = (-60.0_f32 + 285.0 * i as f32 / 16.0).to_radians();
+                    c + Vec2::new(a.cos(), a.sin()) * r
+                })
+                .collect();
+            // The stroke runs back toward the gap; its head points along that tangent.
+            let a0 = (-60.0_f32).to_radians();
+            let dir = Vec2::new(a0.sin(), -a0.cos());
+            let side = Vec2::new(-dir.y, dir.x);
+            let end = pts[0];
+            p.add(Shape::line(pts, s));
+            p.add(Shape::line(
+                vec![
+                    end - dir * 2.2 + side * 1.9,
+                    end,
+                    end - dir * 2.2 - side * 1.9,
+                ],
+                s,
+            ));
+        }
+        GlyphIcon::Edit => {
             // Diagonal pencil: two parallel body edges, a pointed tip, and a capped end.
             let n = Vec2::new(1.1, 1.1);
             let top = c + Vec2::new(2.8, -4.4);
