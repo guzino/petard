@@ -246,6 +246,9 @@ pub struct StreamState {
     pub autoscrolling: bool,
     /// Retry and Edit may send now (#269): the primary thread, idle, with a ready model.
     pub rewind_ready: bool,
+    /// Id of the newest review feedback in the thread (0 when none): prompts at or before
+    /// it cannot be retried or edited, since that would cut the human's review record.
+    pub rewind_floor: u64,
     /// The prompt being edited in place, if any.
     pub editing: Option<PromptEdit>,
     /// `(response id, prompt id)` of the turn Retry runs again this frame.
@@ -290,6 +293,7 @@ impl Default for StreamState {
             selection_popover: SelectionPopoverState::default(),
             active_model_label: String::new(),
             rewind_ready: false,
+            rewind_floor: 0,
             editing: None,
             retry_for: None,
             find: super::find::FindState::default(),
@@ -814,9 +818,14 @@ pub fn show(
     let last_assistant_idx = messages
         .iter()
         .rposition(|m| m.role != "user" && m.role != "system");
+    state.rewind_floor = rewind_floor(messages);
     state.retry_for = retry_target(messages).filter(|_| state.rewind_ready);
+    let floor = state.rewind_floor;
     if state.editing.as_ref().is_some_and(|e| {
-        !state.rewind_ready || !messages.iter().any(|m| m.id == e.id && is_rewindable(m))
+        !state.rewind_ready
+            || !messages
+                .iter()
+                .any(|m| m.id == e.id && m.id > floor && is_rewindable(m))
     }) {
         // A turn started, or the prompt left the thread: nothing left to edit.
         state.editing = None;
@@ -1359,6 +1368,17 @@ fn is_rewindable(m: &ChatMessage) -> bool {
     m.id > 0 && m.agent_id == super::client::PRIMARY_ID && is_prompt(m)
 }
 
+/// Id of the newest review feedback (`status: review`), 0 when there is none. A rewind to a
+/// prompt at or before it would drop that human review record, so none is offered.
+pub fn rewind_floor(messages: &[ChatMessage]) -> u64 {
+    messages
+        .iter()
+        .filter(|m| m.role == "user" && m.status.as_deref() == Some("review"))
+        .map(|m| m.id)
+        .max()
+        .unwrap_or(0)
+}
+
 /// `(response id, prompt id)` when the thread ends in a finished response to a prompt
 /// Retry can run again.
 pub fn retry_target(messages: &[ChatMessage]) -> Option<(u64, u64)> {
@@ -1368,7 +1388,7 @@ pub fn retry_target(messages: &[ChatMessage]) -> Option<(u64, u64)> {
     }
     // The last real prompt: a steer or review feedback after it is part of its turn.
     let prompt = messages.iter().rev().find(|m| is_prompt(m))?;
-    is_rewindable(prompt).then_some((last.id, prompt.id))
+    (is_rewindable(prompt) && prompt.id > rewind_floor(messages)).then_some((last.id, prompt.id))
 }
 
 fn msg_key(idx: usize, msg: &ChatMessage) -> String {
@@ -1882,7 +1902,7 @@ fn user_message(
                 .response
                 .rect;
         });
-        let editable = state.rewind_ready && is_rewindable(msg);
+        let editable = state.rewind_ready && msg.id > state.rewind_floor && is_rewindable(msg);
         if let Some(action) = bubble_menu(ui, t, key, bubble_rect, BubbleKind::User, editable) {
             apply_bubble_action(ui, state, key, msg, BubbleKind::User, action);
         }
@@ -5786,13 +5806,24 @@ SECRET_DETAIL_LINE",
         review[2].status = Some("review".into());
         assert_eq!(
             retry_target(&review),
-            Some((4, 1)),
-            "nor is review feedback"
+            None,
+            "Retry would cut the review feedback after the prompt"
         );
         assert!(
             !is_rewindable(&review[2]),
             "no Edit pencil on review feedback"
         );
+        assert_eq!(rewind_floor(&review), 3, "prompts up to it stay put");
+        assert_eq!(rewind_floor(&msgs), 0);
+        // A prompt after the feedback can be retried again.
+        let mut later = review.clone();
+        for (id, role, status) in [(5, "user", None), (6, "assistant", Some("final"))] {
+            let mut m = ChatMessage::local(role, "after review");
+            m.id = id;
+            m.status = status.map(str::to_string);
+            later.push(m);
+        }
+        assert_eq!(retry_target(&later), Some((6, 5)));
         let mut local = msgs.clone();
         local[2].id = 0;
         assert_eq!(
