@@ -326,7 +326,8 @@ fn draw_pins_menu(
                         ui.close_menu();
                     }
                 }
-                if let Some(c) = state.hex.cursor {
+                // The selection start, like the hex menu's Pin.
+                if let Some((c, _)) = state.hex.selection() {
                     let verb = if state.pinned.contains(&c) {
                         "Unpin"
                     } else {
