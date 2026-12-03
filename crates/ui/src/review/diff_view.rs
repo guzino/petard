@@ -417,6 +417,12 @@ fn line_menu(
 ) -> Option<LineMenuAction> {
     use crate::shell::{themed_menu_item as item, MenuItem};
     let (lo, hi) = sel?.range();
+    // `context_menu` re-registers a click sense over the whole canvas, which would sit on top
+    // of the hunk headers drawn after it; attach the menu only when the canvas itself got the
+    // right-click (a header keeps its own), or while the menu is already open.
+    if !resp.secondary_clicked() && !resp.context_menu_opened() {
+        return None;
+    }
     let mut picked = None;
     let n = hi - lo + 1;
     crate::shell::themed_context_menu(resp, |ui| {
@@ -1538,6 +1544,34 @@ mod tests {
             }
             let s = cache.borrow().line_sel.unwrap();
             assert_eq!(s.range().0, s.range().1);
+
+            // With lines selected, the hunk header keeps its own controls: the checkbox
+            // toggles on every click and a right-click opens the hunk menu, not the line menu.
+            let tick = at("tick");
+            let checkbox = Pos2::new(22.0, tick.y + 2.0);
+            let mut toggles = 0;
+            for _ in 0..2 {
+                for e in click(checkbox, egui::PointerButton::Primary, none) {
+                    toggles += usize::from(run(e).1.toggle_reviewed.is_some());
+                }
+            }
+            assert_eq!(toggles, 2, "both checkbox clicks toggle (split {split})");
+            assert!(cache.borrow().line_sel.is_some());
+            for e in click(tick, egui::PointerButton::Secondary, none) {
+                run(e);
+            }
+            let (out, _) = run(Vec::new());
+            let labels: Vec<String> = out
+                .platform_output
+                .accesskit_update
+                .as_ref()
+                .unwrap()
+                .nodes
+                .iter()
+                .filter_map(|(_, n)| n.label().map(str::to_string))
+                .collect();
+            assert!(labels.iter().any(|l| l == "Copy hunk"), "{labels:?}");
+            assert!(!labels.iter().any(|l| l == "Copy line"), "{labels:?}");
         }
     }
 
