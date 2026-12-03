@@ -388,6 +388,90 @@ async fn watchpoint_fires_in_any_thread_and_reset_never_hangs() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn frame_locals_reads_parameters_and_locals_in_every_frame() {
+    let _serial = crate::tracer::TEST_SERIAL.lock().await;
+    let base = scratch("debug-frame-locals");
+    let workspace = base.join("workspace");
+    let root = workspace.join("projects").join("p1");
+    std::fs::create_dir_all(&root).unwrap();
+    build_fixture(&root);
+    let state = Arc::new(Mutex::new(AppState::new(workspace, base.join("review"))));
+    tool(
+        &state,
+        "launch",
+        json!({ "binary": "fixture", "cwd": root.display().to_string() }),
+    )
+    .await;
+    tool(
+        &state,
+        "set_breakpoint",
+        json!({ "addr": format!("fixture.c:{LEAF_LINE}") }),
+    )
+    .await;
+    let stop = cont(&state).await;
+    assert_eq!(stop["stop_reason"]["kind"], "breakpoint", "{stop}");
+
+    // #309: leaf(int *p) in frame 0, middle(int *p) in 1, main's `int x = 41` in 2.
+    let var = |out: &Value, name: &str| {
+        out["vars"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|v| v["name"] == name)
+            .unwrap_or_else(|| panic!("no {name}: {out}"))
+            .clone()
+    };
+    let leaf = tool(&state, "frame_locals", json!({ "detail": true })).await;
+    assert_eq!(leaf["function"], "leaf", "{leaf}");
+    let p = var(&leaf, "p");
+    assert_eq!(p["role"], "param");
+    assert_eq!(p["type"], "int *");
+    assert_eq!(p["kind"], "pointer");
+    let x_addr = text(&p["value"]).to_string();
+    assert!(
+        x_addr.starts_with("0x7f"),
+        "p points at main's stack: {leaf}"
+    );
+
+    let main = tool(
+        &state,
+        "frame_locals",
+        json!({ "frame": 2, "detail": true }),
+    )
+    .await;
+    assert_eq!(main["function"], "main", "{main}");
+    let x = var(&main, "x");
+    assert_eq!(x["role"], "local");
+    assert_eq!(x["value"], "41", "{main}");
+    assert_eq!(text(&x["addr_hex"]), x_addr, "leaf's p is &x in main");
+
+    let middle = tool(&state, "frame_locals", json!({ "frame": 1 })).await;
+    assert_eq!(middle["function"], "middle", "{middle}");
+    let lines = middle["vars"].as_array().unwrap();
+    assert_eq!(lines.len(), 1, "{middle}");
+    let line = text(&lines[0]);
+    assert!(
+        line.starts_with("param p: int * @0x") && line.ends_with(&format!("= {x_addr}")),
+        "{middle}"
+    );
+
+    // `names` narrows; a frame past the stack is an error, not a guess.
+    let none = tool(
+        &state,
+        "frame_locals",
+        json!({ "frame": 2, "names": ["nope"] }),
+    )
+    .await;
+    assert_eq!(none["vars"].as_array().unwrap().len(), 0, "{none}");
+    assert_eq!(none["vars_filtered_out"], 1);
+    let deep = call_tool("frame_locals", json!({ "frame": 200 }), &state).await;
+    assert!(
+        deep.unwrap_err().to_string().contains("past the stack"),
+        "frame 200"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn type_layout_reads_struct_fields_by_name() {
     let _serial = crate::tracer::TEST_SERIAL.lock().await;
     let base = scratch("debug-type-layout");

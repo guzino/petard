@@ -315,6 +315,31 @@
       "name": "backtrace"
     },
     {
+      "description": "Parameters and locals of a stack frame by name, from DWARF: one line per variable, `param p: int * @0x7ffe… = 0x7ffe…` (address and current scalar value) or `local n: long (in rbx) = 5`. frame 0 is the innermost (as numbered by backtrace). Stack and static variables work in every frame; register-held ones only in frame 0. Pass names to keep only matching variables, detail=true for per-variable objects with the DWARF location.",
+      "inputSchema": {
+        "properties": {
+          "detail": {
+            "default": false,
+            "type": "boolean"
+          },
+          "frame": {
+            "default": 0,
+            "description": "Frame number from backtrace",
+            "type": "integer"
+          },
+          "names": {
+            "description": "Only variables whose name contains one of these (case ignored)",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          }
+        },
+        "type": "object"
+      },
+      "name": "frame_locals"
+    },
+    {
       "description": "Resolve symbols in the live target. An address returns its symbol+off and file:line; a name, symbol+off or file:line returns its runtime address (PIE base applied); any other text searches symbol names.",
       "inputSchema": {
         "properties": {

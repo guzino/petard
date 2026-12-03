@@ -581,6 +581,12 @@ impl Resolver {
         })
     }
 
+    /// The ELF path, module-relative address and load bias for runtime `addr`.
+    pub fn module_of(&self, addr: u64) -> Option<(String, u64, u64)> {
+        let m = self.module_at(addr)?;
+        Some((m.info.path.clone(), addr.wrapping_sub(m.bias()), m.bias()))
+    }
+
     /// Path of the main program's ELF file, falling back to the first mapped module.
     pub fn main_module_path(&self) -> Option<String> {
         self.modules.first().map(|m| m.info.path.clone())
@@ -954,4 +960,267 @@ fn describe_type(
         gimli::DW_TAG_subroutine_type => ("function".into(), None),
         _ => (named.unwrap_or_else(|| "?".into()), size),
     }
+}
+
+/// Where a variable lives at one pc, from its DWARF location (expression or list entry).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum VarLocation {
+    /// `DW_OP_fbreg`: frame base + offset is the variable's address.
+    FrameBase(i64),
+    /// `DW_OP_addr`: a static, at this module-relative address (load bias not applied).
+    Static(u64),
+    /// `DW_OP_regN`: the value is in DWARF register N.
+    Register(u16),
+    /// `DW_OP_bregN off`: register N + offset is the variable's address.
+    RegisterOffset(u16, i64),
+    /// `DW_AT_const_value`: folded to a constant.
+    Const(i64),
+    /// No location covers this pc (optimized out or not yet live).
+    Unavailable,
+    /// A location expression not evaluated here (pieces, computed values, ...).
+    Unsupported(String),
+}
+
+/// How a function's `DW_AT_frame_base` is computed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FrameBaseRule {
+    /// `DW_OP_call_frame_cfa`: the frame's CFA.
+    Cfa,
+    /// `DW_OP_regN` (offset 0) or `DW_OP_bregN off`: register N's value plus offset.
+    Register(u16, i64),
+    Unknown,
+}
+
+/// One parameter or local in scope at a pc.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FrameVar {
+    pub name: String,
+    pub is_param: bool,
+    pub type_name: String,
+    pub size: Option<u64>,
+    pub kind: Option<ScalarKind>,
+    pub location: VarLocation,
+    pub decl_line: Option<u64>,
+}
+
+/// The function containing a pc and its variables in scope there.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FrameScope {
+    pub function: String,
+    pub frame_base: FrameBaseRule,
+    pub vars: Vec<FrameVar>,
+}
+
+/// Parameters and locals in scope at module-relative `rel_pc`, from the DWARF of `path`.
+/// Lexical blocks count only when they cover the pc; inlined callees are left out.
+pub fn frame_variables(path: &str, rel_pc: u64) -> Result<FrameScope> {
+    use gimli::{EndianSlice, RunTimeEndian};
+    let data = fs::read(path).with_context(|| format!("read {path}"))?;
+    let file = object::File::parse(&*data).context("parse ELF")?;
+    let endian = if file.is_little_endian() {
+        RunTimeEndian::Little
+    } else {
+        RunTimeEndian::Big
+    };
+    let load = |id: gimli::SectionId| -> std::result::Result<EndianSlice<'_, RunTimeEndian>, gimli::Error> {
+        let data = file
+            .section_by_name(id.name())
+            .and_then(|s| s.data().ok())
+            .unwrap_or(&[]);
+        Ok(EndianSlice::new(data, endian))
+    };
+    let dwarf = gimli::Dwarf::load(load)?;
+    let mut units = dwarf.units();
+    while let Some(header) = units.next()? {
+        let unit = dwarf.unit(header)?;
+        if !ranges_cover(dwarf.unit_ranges(&unit)?, rel_pc)? {
+            continue;
+        }
+        let mut found = None;
+        let mut entries = unit.entries();
+        while let Some(entry) = entries.next_dfs()? {
+            if entry.tag() == gimli::DW_TAG_subprogram
+                && ranges_cover(dwarf.die_ranges(&unit, entry)?, rel_pc)?
+            {
+                found = Some(entry.offset());
+                break;
+            }
+        }
+        let Some(offset) = found else { continue };
+        let sub = unit.entry(offset)?;
+        let function = die_name(&dwarf, &unit, &sub)
+            .or_else(|| {
+                // An out-of-line definition names itself through DW_AT_specification.
+                match sub.attr_value(gimli::DW_AT_specification) {
+                    Some(gimli::AttributeValue::UnitRef(o)) => {
+                        let spec = unit.entry(o).ok()?;
+                        die_name(&dwarf, &unit, &spec)
+                    }
+                    _ => None,
+                }
+            })
+            .unwrap_or_else(|| "<anon>".into());
+        let frame_base = match sub.attr_value(gimli::DW_AT_frame_base) {
+            Some(gimli::AttributeValue::Exprloc(e)) => frame_base_rule(e, unit.encoding()),
+            _ => FrameBaseRule::Unknown,
+        };
+        let mut vars = Vec::new();
+        let mut tree = unit.entries_tree(Some(offset))?;
+        collect_vars(&dwarf, &unit, tree.root()?, rel_pc, &mut vars)?;
+        return Ok(FrameScope {
+            function,
+            frame_base,
+            vars,
+        });
+    }
+    bail!("no DWARF function covers pc 0x{rel_pc:x} in {path} (built with -g?)")
+}
+
+fn ranges_cover(mut ranges: gimli::RangeIter<Reader<'_>>, pc: u64) -> Result<bool> {
+    while let Some(r) = ranges.next()? {
+        if pc >= r.begin && pc < r.end {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+fn collect_vars<'a>(
+    dwarf: &gimli::Dwarf<Reader<'a>>,
+    unit: &gimli::Unit<Reader<'a>>,
+    node: gimli::EntriesTreeNode<'_, '_, Reader<'a>>,
+    pc: u64,
+    out: &mut Vec<FrameVar>,
+) -> Result<()> {
+    let mut children = node.children();
+    while let Some(child) = children.next()? {
+        let e = child.entry();
+        match e.tag() {
+            gimli::DW_TAG_formal_parameter | gimli::DW_TAG_variable => {
+                let Some(name) = die_name(dwarf, unit, e) else {
+                    continue;
+                };
+                let (type_name, size, kind) = match e.attr_value(gimli::DW_AT_type) {
+                    Some(gimli::AttributeValue::UnitRef(o)) => {
+                        let (n, s) = describe_type(dwarf, unit, o, 0);
+                        (n, s, scalar_kind(unit, o, 0))
+                    }
+                    _ => ("?".to_string(), None, None),
+                };
+                out.push(FrameVar {
+                    name,
+                    is_param: e.tag() == gimli::DW_TAG_formal_parameter,
+                    type_name,
+                    size,
+                    kind,
+                    location: var_location(dwarf, unit, e, pc)?,
+                    decl_line: e
+                        .attr_value(gimli::DW_AT_decl_line)
+                        .and_then(|v| v.udata_value()),
+                });
+            }
+            gimli::DW_TAG_lexical_block => {
+                // A block with no ranges spans its whole parent.
+                let has_ranges = e.attr_value(gimli::DW_AT_low_pc).is_some()
+                    || e.attr_value(gimli::DW_AT_ranges).is_some();
+                if !has_ranges || ranges_cover(dwarf.die_ranges(unit, e)?, pc)? {
+                    collect_vars(dwarf, unit, child, pc, out)?;
+                }
+            }
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
+fn var_location<'a>(
+    dwarf: &gimli::Dwarf<Reader<'a>>,
+    unit: &gimli::Unit<Reader<'a>>,
+    e: &gimli::DebuggingInformationEntry<Reader<'a>>,
+    pc: u64,
+) -> Result<VarLocation> {
+    let Some(attr) = e.attr_value(gimli::DW_AT_location) else {
+        return Ok(match e.attr_value(gimli::DW_AT_const_value) {
+            Some(v) => v
+                .sdata_value()
+                .or_else(|| v.udata_value().and_then(|u| i64::try_from(u).ok()))
+                .map_or(
+                    VarLocation::Unsupported("const_value".into()),
+                    VarLocation::Const,
+                ),
+            None => VarLocation::Unavailable,
+        });
+    };
+    if let gimli::AttributeValue::Exprloc(expr) = attr {
+        return Ok(location_expr(expr, unit.encoding()));
+    }
+    let Some(mut list) = dwarf.attr_locations(unit, attr)? else {
+        return Ok(VarLocation::Unsupported("location form".into()));
+    };
+    while let Some(entry) = list.next()? {
+        if pc >= entry.range.begin && pc < entry.range.end {
+            return Ok(location_expr(entry.data, unit.encoding()));
+        }
+    }
+    Ok(VarLocation::Unavailable)
+}
+
+/// A one-operation location expression; anything longer is reported, not evaluated.
+fn location_expr(expr: gimli::Expression<Reader<'_>>, encoding: gimli::Encoding) -> VarLocation {
+    let mut ops = expr.operations(encoding);
+    let first = match ops.next() {
+        Ok(Some(op)) => op,
+        Ok(None) => return VarLocation::Unavailable,
+        Err(e) => return VarLocation::Unsupported(format!("bad expression: {e}")),
+    };
+    let rest = !matches!(ops.next(), Ok(None));
+    match first {
+        _ if rest => VarLocation::Unsupported(format!("{first:?} + more")),
+        gimli::Operation::FrameOffset { offset } => VarLocation::FrameBase(offset),
+        gimli::Operation::Address { address } => VarLocation::Static(address),
+        gimli::Operation::Register { register } => VarLocation::Register(register.0),
+        gimli::Operation::RegisterOffset {
+            register, offset, ..
+        } => VarLocation::RegisterOffset(register.0, offset),
+        other => VarLocation::Unsupported(format!("{other:?}")),
+    }
+}
+
+fn frame_base_rule(
+    expr: gimli::Expression<Reader<'_>>,
+    encoding: gimli::Encoding,
+) -> FrameBaseRule {
+    let mut ops = expr.operations(encoding);
+    match ops.next() {
+        Ok(Some(gimli::Operation::CallFrameCFA)) => FrameBaseRule::Cfa,
+        Ok(Some(gimli::Operation::Register { register })) => FrameBaseRule::Register(register.0, 0),
+        Ok(Some(gimli::Operation::RegisterOffset {
+            register, offset, ..
+        })) => FrameBaseRule::Register(register.0, offset),
+        _ => FrameBaseRule::Unknown,
+    }
+}
+
+/// x86-64 DWARF register number → `user_regs_struct` name (System V psABI numbering).
+pub fn dwarf_reg_name(n: u16) -> Option<&'static str> {
+    Some(match n {
+        0 => "rax",
+        1 => "rdx",
+        2 => "rcx",
+        3 => "rbx",
+        4 => "rsi",
+        5 => "rdi",
+        6 => "rbp",
+        7 => "rsp",
+        8 => "r8",
+        9 => "r9",
+        10 => "r10",
+        11 => "r11",
+        12 => "r12",
+        13 => "r13",
+        14 => "r14",
+        15 => "r15",
+        16 => "rip",
+        _ => return None,
+    })
 }

@@ -213,6 +213,7 @@ pub fn is_debugger_tool(name: &str) -> bool {
             | "select_thread"
             | "hit_summary"
             | "type_layout"
+            | "frame_locals"
             | "disassemble"
             | "set_breakpoint"
             | "remove_breakpoint"
@@ -444,6 +445,18 @@ pub fn tool_schemas() -> Value {
                 "type": "object",
                 "properties": {
                     "max_frames": { "type": "integer", "default": 32 },
+                    "detail": { "type": "boolean", "default": false }
+                }
+            }
+        },
+        {
+            "name": "frame_locals",
+            "description": "Parameters and locals of a stack frame by name, from DWARF: one line per variable, `param p: int * @0x7ffe… = 0x7ffe…` (address and current scalar value) or `local n: long (in rbx) = 5`. frame 0 is the innermost (as numbered by backtrace). Stack and static variables work in every frame; register-held ones only in frame 0. Pass names to keep only matching variables, detail=true for per-variable objects with the DWARF location.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "frame": { "type": "integer", "default": 0, "description": "Frame number from backtrace" },
+                    "names": { "type": "array", "items": { "type": "string" }, "description": "Only variables whose name contains one of these (case ignored)" },
                     "detail": { "type": "boolean", "default": false }
                 }
             }
@@ -1027,6 +1040,20 @@ pub(crate) async fn call_tool_with_meta(
                     .and_then(|v| v.as_i64())
                     .ok_or_else(|| anyhow::anyhow!("tid required"))? as i32;
                 app.session.select_thread(tid)
+            }
+            "frame_locals" => {
+                let frame = args.get("frame").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
+                let names: Vec<String> = args
+                    .get("names")
+                    .and_then(|v| v.as_array())
+                    .map(|a| {
+                        a.iter()
+                            .filter_map(|x| x.as_str().map(str::to_string))
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                let detail = args.get("detail").and_then(|v| v.as_bool()).unwrap_or(false);
+                app.session.frame_locals(frame, &names, detail)
             }
             "backtrace" => {
                 let max = args

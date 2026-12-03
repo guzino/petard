@@ -1752,7 +1752,8 @@ pub fn system_prompt(
          - Experiments: sweep (run one command over a parameter grid; reports which \
          parameter alone changes the result, and nondeterminism)\n\
          - Counting: set_breakpoint action=log / condition, then hit_summary (hits by \
-         line and thread in one continue); type_layout (struct fields by name)\n\
+         line and thread in one continue); type_layout (struct fields by name); \
+         frame_locals (a frame's parameters and locals by name)\n\
          - Evidence: snapshot_ir / project\n\
          \n\
          Required loop (do not skip steps):\n\
@@ -1773,7 +1774,8 @@ pub fn system_prompt(
          units independently of the code under test (from the input itself or a \
          reference) and make the fix match that count, not just be consistent.\n\
          - Count events with action=log breakpoints/watchpoints and hit_summary instead \
-         of one continue per hit; read struct fields with type_layout.\n\
+         of one continue per hit; read struct fields with type_layout and a frame's \
+         parameters and locals with frame_locals, not by decoding registers by hand.\n\
          - A check's expected value must equal the ground truth you established; if it \
          differs (for example a degenerate input), say why in resolution.notes.\n\
          - Make the resolution self-evident in project evidence: the before/after sweep, \
@@ -1984,6 +1986,7 @@ pub fn is_debugger_tool(name: &str) -> bool {
             | "select_thread"
             | "hit_summary"
             | "type_layout"
+            | "frame_locals"
     )
 }
 
@@ -2006,6 +2009,7 @@ pub fn is_parallel_safe_tool(name: &str) -> bool {
             | "disassemble"
             | "read_output"
             | "type_layout"
+            | "frame_locals"
             | "hit_summary"
             | "snapshot_ir"
             | "list_processes"

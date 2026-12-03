@@ -509,6 +509,7 @@ pub fn is_debugger_tool(name: &str) -> bool {
             | "select_thread"
             | "hit_summary"
             | "type_layout"
+            | "frame_locals"
     )
 }
 
