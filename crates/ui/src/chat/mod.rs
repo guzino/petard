@@ -414,6 +414,16 @@ pub fn draw_agents_page(
                 view.active_tab_id = "primary".into();
             }
         }
+        Some(header::HeaderAction::CloseTabs(ids)) => {
+            view.extra_tabs.retain(|tab| !ids.contains(&tab.id));
+            if ids.contains(&view.active_tab_id) {
+                view.active_tab_id = "primary".into();
+            }
+        }
+        Some(header::HeaderAction::CopyAgentId(id)) => {
+            ui.ctx().copy_text(id);
+            view.post(ActivityKind::Done, "Copied agent id");
+        }
         Some(header::HeaderAction::NewAgentTab) => {
             view.next_tab_seq += 1;
             let seq = view.next_tab_seq;
