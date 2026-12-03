@@ -2562,7 +2562,8 @@ fn shrink_largest_list(v: &Value, max: usize) -> Option<String> {
     };
     // The largest prefix that fits; none fits when the other fields alone are too big.
     let (mut lo, mut hi) = (0usize, items.len());
-    if render(0).len() > max {
+    // Not even the first item fits: a char cut keeps some of it, an empty list keeps none.
+    if items.is_empty() || render(0).len() > max || render(1).len() > max {
         return None;
     }
     while lo < hi {
