@@ -690,4 +690,28 @@ async fn disassemble_masks_breakpoints_and_annotates_symbols_and_lines() {
     assert!(!ranged.is_empty() && ranged.len() <= 4, "{ranged:?}");
     let unmapped = call_tool("disassemble", json!({ "addr": 16 }), &state).await;
     assert!(unmapped.unwrap_err().to_string().contains("not readable"));
+    // The top of the address space errors instead of overflowing.
+    let top = call_tool("disassemble", json!({ "addr": u64::MAX - 2 }), &state).await;
+    assert!(top.is_err());
+
+    // Patching over an armed breakpoint keeps it armed; removing it keeps the patch.
+    let leaf_addr = text(&at_leaf["addr_hex"]).to_string();
+    let wrote = tool(
+        &state,
+        "write_memory",
+        json!({ "addr": leaf_addr, "data": "90" }),
+    )
+    .await;
+    assert_eq!(wrote["breakpoints_kept"], json!([leaf_bp["id"]]), "{wrote}");
+    let patched = tool(&state, "disassemble", json!({ "addr": "leaf", "count": 1 })).await;
+    assert_eq!(patched["masked_breakpoints"], 1, "still armed: {patched}");
+    assert_eq!(patched["instructions"][0]["text"], "nop", "{patched}");
+    tool(&state, "remove_breakpoint", json!({ "id": leaf_bp["id"] })).await;
+    let after = tool(&state, "disassemble", json!({ "addr": "leaf", "count": 1 })).await;
+    assert_eq!(after["masked_breakpoints"], 0, "{after}");
+    assert_eq!(
+        after["instructions"][0]["text"], "nop",
+        "patch survives removal: {after}"
+    );
+    assert!(crate::mcp::is_debugger_tool("disassemble"), "lease-gated");
 }

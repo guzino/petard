@@ -984,6 +984,7 @@ impl DebugSession {
             bail!("data length must be 1..=1048576");
         }
         write_proc_mem(pid, addr, &data).map_err(|e| self.escalate_gone(e))?;
+        let rearmed = self.keep_breakpoints_armed(pid, addr, &data)?;
         self.memory.wrote(pid.as_raw(), None);
         let before_digest = before_bytes.map(crate::memory::ledger::sha256_hex);
         let after_digest = crate::memory::ledger::sha256_hex(&data);
@@ -1003,8 +1004,44 @@ impl DebugSession {
                         .is_some_and(|b| b.len() > crate::memory::ledger::PAYLOAD_BYTE_CAP),
             },
         );
-        let val = serde_json::json!({ "ok": true, "addr": addr, "len": data.len() });
+        let mut val = serde_json::json!({ "ok": true, "addr": addr, "len": data.len() });
+        if !rearmed.is_empty() {
+            val["breakpoints_kept"] = serde_json::json!(rearmed);
+            val["note"] = serde_json::json!(
+                "The write covered software breakpoints: they stay armed over the new bytes, which they restore when removed."
+            );
+        }
         Ok((val, data, node_id))
+    }
+
+    /// A write over software breakpoints replaced their int3: adopt the written byte as
+    /// each one's original (so removing it restores the patch, not the stale byte) and put
+    /// the int3 back unless that breakpoint is the one currently stepped over. Returns the
+    /// ids kept armed.
+    fn keep_breakpoints_armed(&mut self, pid: Pid, addr: u64, data: &[u8]) -> Result<Vec<u64>> {
+        let end = addr.saturating_add(data.len() as u64);
+        let slot = self.active_slot_mut()?;
+        let stepping = slot.pending_rearm.map(|(id, _)| id);
+        let mut kept = Vec::new();
+        let mut rewrite = Vec::new();
+        for bp in slot.breakpoints.values_mut() {
+            if bp.original.is_none() || bp.addr < addr || bp.addr >= end {
+                continue;
+            }
+            bp.original = Some(data[(bp.addr - addr) as usize]);
+            if bp.enabled && stepping != Some(bp.id) {
+                rewrite.push(bp.addr);
+            }
+            kept.push(bp.id);
+        }
+        for at in rewrite {
+            write_proc_mem(pid, at, &[0xCC]).map_err(|e| self.escalate_gone(e))?;
+        }
+        if !kept.is_empty() {
+            self.sync_ir_breakpoints();
+        }
+        kept.sort_unstable();
+        Ok(kept)
     }
 
     pub fn get_regs(&mut self) -> Result<serde_json::Value> {
@@ -1540,6 +1577,8 @@ impl DebugSession {
                 (c, (c * crate::disasm::MAX_INSN_LEN).min(MAX_BYTES))
             }
         };
+        // Never past the top of the address space.
+        let window = window.min((u64::MAX - addr).max(1) as usize);
         let regions = memory::read_regions(pid.as_raw())?;
         let chunk = crate::memory::source::ProcPtraceSource::read(
             pid.as_raw(),
@@ -1594,6 +1633,21 @@ impl DebugSession {
                 }
                 last_line = Some(line);
             }
+            if let Some(mem) = i.rip_target {
+                row["rip_target"] = Value::from(
+                    resolver
+                        .locate(mem)
+                        .and_then(|t| {
+                            let sym = t.symbol?;
+                            Some(if t.offset == 0 {
+                                format!("0x{mem:x} <{sym}>")
+                            } else {
+                                format!("0x{mem:x} <{sym}+0x{:x}>", t.offset)
+                            })
+                        })
+                        .unwrap_or_else(|| format!("0x{mem:x}")),
+                );
+            }
             if let Some(target) = i.target {
                 row["target"] = Value::from(
                     resolver
@@ -1632,7 +1686,7 @@ impl DebugSession {
             "next_addr_hex": format!("0x{next:x}"),
             "masked_breakpoints": chunk.masked.len(),
             "truncated_at_unreadable": readable < chunk.bytes.len(),
-            "note": "Breakpoint bytes are shown as the original instruction. To patch, write the new encoding with write_memory at addr_hex and disassemble again to check it.",
+            "note": "Breakpoint bytes are shown as the original instruction. To patch, write the new encoding with write_memory at addr_hex (breakpoints there stay armed over it) and disassemble again to check it. Starting mid-instruction decodes misaligned bytes: start at a symbol or a previous row's addr_hex.",
         }))
     }
 

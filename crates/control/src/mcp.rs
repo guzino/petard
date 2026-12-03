@@ -213,6 +213,7 @@ pub fn is_debugger_tool(name: &str) -> bool {
             | "select_thread"
             | "hit_summary"
             | "type_layout"
+            | "disassemble"
             | "set_breakpoint"
             | "remove_breakpoint"
             | "breakpoint_limits"

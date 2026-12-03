@@ -4,7 +4,9 @@
 //! x86-64 instruction decoding for the `disassemble` tool (#311). Pure: bytes in,
 //! instructions out; the debugger reads the bytes (breakpoints masked) and annotates them.
 
-use iced_x86::{Decoder, DecoderOptions, FlowControl, Formatter, IntelFormatter, OpKind};
+use iced_x86::{
+    Decoder, DecoderOptions, FlowControl, Formatter, IntelFormatter, MemorySizeOptions, OpKind,
+};
 
 /// Longest x86-64 instruction; reads for `count` instructions size their window by it.
 pub const MAX_INSN_LEN: usize = 15;
@@ -18,6 +20,8 @@ pub struct Insn {
     pub text: String,
     /// Direct branch or call target, when the instruction has one.
     pub target: Option<u64>,
+    /// Absolute address a `[rip+disp]` operand refers to.
+    pub rip_target: Option<u64>,
     /// `call`, `jump`, `cond_jump`, `return`, `interrupt` or `None` for straight-line code.
     pub flow: Option<&'static str>,
     /// The bytes do not decode (data, or a cut-off instruction at the end of the window).
@@ -48,6 +52,10 @@ pub fn decode(bytes: &[u8], base: u64, max: usize) -> Vec<Insn> {
         o.set_uppercase_hex(false);
         o.set_branch_leading_zeros(false);
         o.set_show_branch_size(false);
+        // objdump-like: operand sizes always shown, every number in hex.
+        o.set_memory_size_options(MemorySizeOptions::Always);
+        o.set_small_hex_numbers_in_decimal(false);
+        o.set_rip_relative_addresses(true);
     }
     let mut out = Vec::new();
     let mut insn = iced_x86::Instruction::default();
@@ -71,6 +79,8 @@ pub fn decode(bytes: &[u8], base: u64, max: usize) -> Vec<Insn> {
             }
             _ => None,
         };
+        let rip_target =
+            (!invalid && insn.is_ip_rel_memory_operand()).then(|| insn.ip_rel_memory_address());
         let flow = if invalid {
             None
         } else {
@@ -98,6 +108,7 @@ pub fn decode(bytes: &[u8], base: u64, max: usize) -> Vec<Insn> {
             bytes: bytes[pos..end].to_vec(),
             text,
             target,
+            rip_target,
             flow,
             invalid,
         });
@@ -135,6 +146,19 @@ mod tests {
         assert_eq!(insns[3].target, Some(0x40100e));
         assert_eq!(insns[3].flow, Some("cond_jump"));
         assert_eq!(insns[6].flow, Some("return"));
+    }
+
+    #[test]
+    fn sizes_hex_and_rip_relative_operands() {
+        // mov dword ptr [rbp-0x4],0x1 ; mov eax,dword ptr [rip+0x10]
+        let code = [
+            0xc7, 0x45, 0xfc, 0x01, 0x00, 0x00, 0x00, 0x8b, 0x05, 0x10, 0x00, 0x00, 0x00,
+        ];
+        let insns = decode(&code, 0x1000, 4);
+        assert_eq!(insns[0].text, "mov dword ptr [rbp-0x4],0x1");
+        assert_eq!(insns[0].rip_target, None);
+        assert_eq!(insns[1].text, "mov eax,dword ptr [rip+0x10]");
+        assert_eq!(insns[1].rip_target, Some(0x1007 + 6 + 0x10));
     }
 
     #[test]

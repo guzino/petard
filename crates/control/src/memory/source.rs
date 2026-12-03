@@ -74,7 +74,9 @@ impl ProcPtraceSource {
             };
         }
         let mem = std::fs::File::open(format!("/proc/{pid}/mem")).ok();
-        let end = addr + len as u64;
+        // Near the top of the address space the window ends at u64::MAX.
+        let end = addr.saturating_add(len as u64);
+        bytes.truncate((end - addr) as usize);
         let mut cur = addr;
         while cur < end {
             let next = ((cur / PAGE) + 1).saturating_mul(PAGE).min(end);
