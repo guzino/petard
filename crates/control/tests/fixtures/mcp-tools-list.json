@@ -122,7 +122,7 @@
       "name": "read_memory"
     },
     {
-      "description": "Write target memory from hex-encoded bytes. For wrong live values / traps: call this to prove the fix under the debugger BEFORE editing source. A live patch proves a fix only for this process; you must still promote it to source (workspace_patch or workspace_write), build and test, and call project before ending the turn.",
+      "description": "Write target memory from hex-encoded bytes, or one struct field by name: addr = the instance, type + field (dotted for nested, e.g. hdr.len) + value, and the bytes are encoded from DWARF (scalars only; out-of-range values are refused). For wrong live values / traps: call this to prove the fix under the debugger BEFORE editing source. A live patch proves a fix only for this process; you must still promote it to source (workspace_patch or workspace_write), build and test, and call project before ending the turn.",
       "inputSchema": {
         "properties": {
           "addr": {
@@ -135,11 +135,27 @@
           "data": {
             "description": "Hex-encoded bytes",
             "type": "string"
+          },
+          "field": {
+            "description": "Member to write instead of data, e.g. len or hdr.len",
+            "type": "string"
+          },
+          "type": {
+            "description": "With field: struct/union/typedef name of the instance at addr",
+            "type": "string"
+          },
+          "value": {
+            "description": "With field: the new value (integer, \"0x..\", \"-3\", or a float for float fields)",
+            "type": [
+              "integer",
+              "number",
+              "string",
+              "boolean"
+            ]
           }
         },
         "required": [
-          "addr",
-          "data"
+          "addr"
         ],
         "type": "object"
       },
@@ -249,7 +265,7 @@
       "name": "hit_summary"
     },
     {
-      "description": "DWARF layout of a struct/union/typedef in the target binary, one line per member: `+offset name: type [size]`. With addr (an address or symbol), also each member's address and current scalar value (`@0x… = v`), so a field can be read or watched by name. For large structs pass fields to list only matching members; member_count is the full count. detail=true returns per-member objects.",
+      "description": "DWARF layout of a struct/union/typedef in the target binary, one line per member: `+offset name: type [size]`. With addr (an address or symbol), also each member's address and current scalar value (`@0x… = v`), so a field can be read or watched by name; a pointer that lands on a symbol shows it (`= 0x… <g_pair>`). depth=N expands nested struct/union members N levels (`hdr.len`, offsets from the outer struct). For large structs pass fields to list only matching members; member_count is the full count. detail=true returns per-member objects. To change a field, use write_memory with type + field + value.",
       "inputSchema": {
         "properties": {
           "addr": {
@@ -258,6 +274,11 @@
               "integer",
               "string"
             ]
+          },
+          "depth": {
+            "default": 0,
+            "description": "Expand nested struct/union members this many levels (max 4)",
+            "type": "integer"
           },
           "detail": {
             "default": false,

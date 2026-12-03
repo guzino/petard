@@ -538,7 +538,20 @@ pub fn summarize_args(tool: &str, args: &Value) -> String {
             "id={}",
             args.get("id").and_then(|v| v.as_u64()).unwrap_or(0)
         ),
-        "read_memory" | "write_memory" => format!("addr={}", addr_arg(args)),
+        "read_memory" => format!("addr={}", addr_arg(args)),
+        // A by-name field write shows which field it set.
+        "write_memory" => match args.get("field").and_then(|v| v.as_str()) {
+            Some(field) => truncate(
+                &format!(
+                    "addr={} {}.{field}={}",
+                    addr_arg(args),
+                    args.get("type").and_then(|v| v.as_str()).unwrap_or("?"),
+                    args.get("value").map(|v| v.to_string()).unwrap_or_default()
+                ),
+                64,
+            ),
+            None => format!("addr={}", addr_arg(args)),
+        },
         "evaluate" => truncate(args.get("expr").and_then(|v| v.as_str()).unwrap_or(""), 48),
         "apply_constraint" | "record_test" | "record_trace" => truncate(
             args.get("key")

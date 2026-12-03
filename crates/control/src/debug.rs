@@ -5,7 +5,7 @@
 
 use crate::ir::IrGraph;
 use crate::memory::{self, MemoryView};
-use crate::symbols::{CfaReg, Resolver, SymbolCache};
+use crate::symbols::{CfaReg, Resolver, ScalarKind, SymbolCache};
 use crate::target_output::OutputCapture;
 use crate::threads::{self, Tasks};
 use anyhow::{anyhow, bail, Context, Result};
@@ -1249,18 +1249,21 @@ impl DebugSession {
     /// `fields` keeps only members whose name contains one of the given substrings (case
     /// ignored), so one field of a large struct can be read without the rest (#320).
     /// Members are one line each (`+0x8 b: long [8] @0x55d0… = 2`) unless `detail`.
+    /// `depth` expands nested struct/union members (`hdr.len`) that many levels (#309); a
+    /// pointer value that lands on a symbol is labelled with it (`= 0x55d0… <g_pair>`).
     pub fn type_layout(
         &mut self,
         name: &str,
         addr: Option<u64>,
         fields: &[String],
         detail: bool,
+        depth: usize,
     ) -> Result<serde_json::Value> {
         let resolver = self.resolver()?;
         let path = resolver
             .main_module_path()
             .ok_or_else(|| anyhow!("no mapped ELF module for the target"))?;
-        let (resolved, size, members) = crate::symbols::type_layout(&path, name)?;
+        let (resolved, size, members) = crate::symbols::type_layout(&path, name, depth)?;
         let total = members.len();
         let wanted: Vec<String> = fields.iter().map(|f| f.to_lowercase()).collect();
         let tid = self.current_tid().ok();
@@ -1296,7 +1299,17 @@ impl DebugSession {
                         if read_proc_mem(t, at, &mut buf).is_ok() {
                             let mut word = [0u8; 8];
                             word[..buf.len()].copy_from_slice(&buf);
-                            v["value"] = serde_json::json!(u64::from_le_bytes(word));
+                            let raw = u64::from_le_bytes(word);
+                            v["value"] = serde_json::json!(raw);
+                            if m.kind == Some(ScalarKind::Pointer) && raw != 0 {
+                                if let Some(sym) = resolver
+                                    .locate(raw)
+                                    .filter(|l| l.symbol.is_some())
+                                    .map(|l| l.label())
+                                {
+                                    v["points_to"] = serde_json::json!(sym);
+                                }
+                            }
                         }
                     }
                 }
@@ -1340,6 +1353,53 @@ impl DebugSession {
             out["members_filtered_out"] = serde_json::json!(total - members.len());
         }
         Ok(out)
+    }
+
+    /// `write_memory` by field name (#309): the address and little-endian bytes that set
+    /// member `field` (dotted for nested structs, `hdr.len`) of the `type_name` instance at
+    /// `base` to `value`, plus a note for the result. Scalars only; a value that does not fit
+    /// the field is refused rather than truncated.
+    pub fn plan_field_write(
+        &mut self,
+        type_name: &str,
+        base: u64,
+        field: &str,
+        value: &Value,
+    ) -> Result<(u64, String, Value)> {
+        let resolver = self.resolver()?;
+        let path = resolver
+            .main_module_path()
+            .ok_or_else(|| anyhow!("no mapped ELF module for the target"))?;
+        let depth = field.matches('.').count();
+        let (resolved, _, members) = crate::symbols::type_layout(&path, type_name, depth)?;
+        let m = members.iter().find(|m| m.name == field).ok_or_else(|| {
+            let names: Vec<&str> = members.iter().map(|m| m.name.as_str()).collect();
+            anyhow!(
+                "no member `{field}` in {resolved}; members: {}",
+                names.join(", ")
+            )
+        })?;
+        if m.bit_size.is_some() {
+            bail!("`{field}` is a bitfield; write its containing bytes with data instead");
+        }
+        let (Some(kind), Some(size @ 1..=8)) = (m.kind, m.size) else {
+            bail!(
+                "`{field}` is {} and not a scalar; write a scalar member, or bytes with data",
+                m.type_name
+            );
+        };
+        let bytes = encode_field_value(value, kind, size)
+            .map_err(|e| anyhow!("value for `{field}` ({}, {size} bytes): {e}", m.type_name))?;
+        let at = base.wrapping_add(m.offset);
+        let note = serde_json::json!({
+            "type": resolved,
+            "field": field,
+            "field_type": m.type_name,
+            "offset": m.offset,
+            "size": size,
+            "value": value,
+        });
+        Ok((at, hex::encode(bytes), note))
     }
 
     /// A new target gets a fresh hit log; the old one is kept as the previous run when
@@ -1891,7 +1951,18 @@ impl DebugSession {
         // Stopped on a function's first instructions (a breakpoint on its name): the
         // prologue has not stored parameters or set up the frame yet, so stack slots hold
         // stale data. Their values are withheld rather than shown wrong.
-        let in_prologue = frame == 0 && scope.body_start.is_some_and(|b| rel < b);
+        // Before the body only stack slots are stale; a function whose variables all live in
+        // registers or location lists (optimized code) reads fine at entry.
+        let in_prologue = frame == 0
+            && scope.body_start.is_some_and(|b| rel < b)
+            && scope.vars.iter().any(|v| {
+                !v.location_listed
+                    && matches!(
+                        v.location,
+                        crate::symbols::VarLocation::FrameBase(_)
+                            | crate::symbols::VarLocation::RegisterOffset(..)
+                    )
+            });
         // Registers known in this frame: all of them in frame 0, else only sp, bp and pc.
         let reg_value = |n: u16| -> Option<u64> {
             match crate::symbols::dwarf_reg_name(n)? {
@@ -3861,6 +3932,70 @@ fn unwind_step(
     }
 }
 
+/// Little-endian bytes of `value` for a scalar field of `size` bytes and `kind`. Integers
+/// may be JSON numbers or strings (`-3`, `0x10`); pointers also take a symbol-free address.
+fn encode_field_value(value: &Value, kind: ScalarKind, size: u64) -> Result<Vec<u8>> {
+    let n = size as usize;
+    if kind == ScalarKind::Float {
+        let f = match value {
+            Value::Number(x) => x.as_f64(),
+            Value::String(t) => t.trim().parse::<f64>().ok(),
+            _ => None,
+        }
+        .ok_or_else(|| anyhow!("expected a number, got {value}"))?;
+        let fits = match n {
+            4 => (f as f32).is_finite() || !f.is_finite(),
+            _ => true,
+        };
+        if !fits {
+            bail!("{f} does not fit a 4-byte float");
+        }
+        return match n {
+            4 => Ok((f as f32).to_le_bytes().to_vec()),
+            8 => Ok(f.to_le_bytes().to_vec()),
+            _ => bail!("float of {n} bytes is not supported"),
+        };
+    }
+    let int: i128 = match value {
+        Value::Number(x) => x
+            .as_i64()
+            .map(i128::from)
+            .or_else(|| x.as_u64().map(i128::from))
+            .ok_or_else(|| anyhow!("expected an integer, got {value}"))?,
+        Value::Bool(b) => i128::from(*b),
+        Value::String(t) => {
+            let t = t.trim();
+            let (neg, digits) = match t.strip_prefix('-') {
+                Some(rest) => (true, rest),
+                None => (false, t),
+            };
+            let mag = match digits
+                .strip_prefix("0x")
+                .or_else(|| digits.strip_prefix("0X"))
+            {
+                Some(h) => u64::from_str_radix(h, 16),
+                None => digits.parse::<u64>(),
+            }
+            .map_err(|_| anyhow!("expected an integer, got {t:?}"))?;
+            if neg {
+                -i128::from(mag)
+            } else {
+                i128::from(mag)
+            }
+        }
+        _ => bail!("expected an integer, got {value}"),
+    };
+    let bits = 8 * n as u32;
+    let (lo, hi) = match kind {
+        ScalarKind::Signed => (-(1i128 << (bits - 1)), (1i128 << (bits - 1)) - 1),
+        _ => (0, (1i128 << bits) - 1),
+    };
+    if int < lo || int > hi {
+        bail!("{int} does not fit ({lo}..={hi})");
+    }
+    Ok((int as u64).to_le_bytes()[..n].to_vec())
+}
+
 const PROLOGUE_NOTE: &str = "in prologue: not stored yet";
 
 /// One `type_layout` member as a line: `+0x8 b: long [8] @0x55d0… = 2`, with
@@ -3890,6 +4025,9 @@ fn member_line(m: &Value) -> String {
                 None => typed_value(v, n, m["type"].as_str().unwrap_or("")),
             }
         ));
+        if let Some(sym) = m["points_to"].as_str() {
+            s.push_str(&format!(" <{sym}>"));
+        }
     }
     s
 }

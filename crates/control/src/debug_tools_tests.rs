@@ -44,6 +44,14 @@ struct quals {
     enum mood m;
     union { int u_i; float u_f; } u;
 } g_quals = {-6, -11, -12, 1.5, -7, SAD, {5}};
+struct holder {
+    signed char tc;
+    struct pair hdr;
+    struct pair *next;
+    void (*fn)(int *);
+    union { int as_int; float as_float; };
+    double ratio;
+} g_holder = {7, {8, 9, {1, 2, 3}}, &g_pair, leaf, {10}, 0.25};
 "#;
 /// Line of `*p += 1;` in `FIXTURE`.
 const LEAF_LINE: u32 = 4;
@@ -512,6 +520,8 @@ async fn frame_locals_names_an_optimized_out_of_line_instance() {
     assert_eq!(stop["stop_reason"]["kind"], "breakpoint", "{stop}");
     let locals = tool(&state, "frame_locals", json!({ "detail": true })).await;
     assert_eq!(locals["function"], "twice", "{locals}");
+    // Everything lives in registers or location lists: nothing is stale at entry.
+    assert!(locals["in_prologue"].is_null(), "{locals}");
     let vars = locals["vars"].as_array().unwrap();
     let v = vars
         .iter()
@@ -823,6 +833,153 @@ async fn type_layout_values_follow_typedefs_qualifiers_and_enums() {
     assert_eq!(field("ll")["raw_hex"], "0xfffffffffffffffa");
     assert_eq!(field("cd")["value"], 1.5, "{detail}");
     assert!(field("u").get("value").is_none(), "{detail}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn type_layout_expands_nested_structs_and_write_memory_sets_fields_by_name() {
+    let _serial = crate::tracer::TEST_SERIAL.lock().await;
+    let base = scratch("debug-type-nested");
+    let workspace = base.join("workspace");
+    let root = workspace.join("projects").join("p1");
+    std::fs::create_dir_all(&root).unwrap();
+    build_fixture(&root);
+    let state = Arc::new(Mutex::new(AppState::new(workspace, base.join("review"))));
+    tool(
+        &state,
+        "launch",
+        json!({ "binary": "fixture", "cwd": root.display().to_string() }),
+    )
+    .await;
+    // Run to main so ld.so has relocated the PIE's pointer initializers.
+    tool(&state, "set_breakpoint", json!({ "addr": "main" })).await;
+    let stop = cont(&state).await;
+    assert_eq!(stop["stop_reason"]["kind"], "breakpoint", "{stop}");
+    let lines = |v: &Value| -> Vec<String> {
+        v["members"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|l| l.as_str().map(str::to_string))
+            .collect()
+    };
+    let line_of = |lines: &[String], name: &str| -> Option<String> {
+        lines
+            .iter()
+            .find(|l| l.contains(&format!(" {name}: ")))
+            .cloned()
+    };
+
+    // depth 0: the nested struct is one member; the anonymous union's fields are the
+    // holder's own; pointers that land on symbols are labelled.
+    let flat = tool(
+        &state,
+        "type_layout",
+        json!({ "type": "holder", "addr": "g_holder" }),
+    )
+    .await;
+    let flat = lines(&flat);
+    assert!(line_of(&flat, "hdr").is_some(), "{flat:?}");
+    assert!(line_of(&flat, "hdr.b").is_none(), "{flat:?}");
+    assert!(
+        line_of(&flat, "as_int").unwrap().ends_with(" = 10"),
+        "{flat:?}"
+    );
+    let next = line_of(&flat, "next").unwrap();
+    assert!(next.ends_with(" <g_pair>"), "{next}");
+    let func = line_of(&flat, "fn").unwrap();
+    assert!(func.contains(" <leaf"), "{func}");
+
+    // depth 1: hdr's members, dotted, at offsets from the holder.
+    let nested = tool(
+        &state,
+        "type_layout",
+        json!({ "type": "holder", "addr": "g_holder", "depth": 1, "detail": true }),
+    )
+    .await;
+    let field = |name: &str| {
+        nested["members"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|m| m["name"] == name)
+            .unwrap_or_else(|| panic!("{name} in {nested}"))
+            .clone()
+    };
+    assert_eq!(field("hdr.a")["value"], 8, "{nested}");
+    assert_eq!(field("hdr.b")["value"], 9, "{nested}");
+    assert_eq!(
+        field("hdr.b")["offset"].as_u64().unwrap(),
+        field("hdr")["offset"].as_u64().unwrap() + 8
+    );
+    assert_eq!(field("next")["points_to"], "g_pair", "{nested}");
+
+    // Field writes go through write_memory with type + field + value.
+    let w = tool(
+        &state,
+        "write_memory",
+        json!({ "addr": "g_holder", "type": "holder", "field": "hdr.b", "value": -5 }),
+    )
+    .await;
+    assert_eq!(w["field"]["field"], "hdr.b", "{w}");
+    tool(
+        &state,
+        "write_memory",
+        json!({ "addr": "g_holder", "type": "holder", "field": "tc", "value": "0x7f" }),
+    )
+    .await;
+    tool(
+        &state,
+        "write_memory",
+        json!({ "addr": "g_holder", "type": "holder", "field": "ratio", "value": 2.5 }),
+    )
+    .await;
+    let after = tool(
+        &state,
+        "type_layout",
+        json!({ "type": "holder", "addr": "g_holder", "depth": 1 }),
+    )
+    .await;
+    let after = lines(&after);
+    assert!(
+        line_of(&after, "hdr.b").unwrap().ends_with(" = -5"),
+        "{after:?}"
+    );
+    assert!(
+        line_of(&after, "tc").unwrap().ends_with(" = 127"),
+        "{after:?}"
+    );
+    assert!(
+        line_of(&after, "ratio").unwrap().ends_with(" = 2.5"),
+        "{after:?}"
+    );
+
+    // Refusals: out of range, not a scalar, unknown member, data and field together.
+    let err = |args: Value| {
+        let state = state.clone();
+        async move {
+            call_tool("write_memory", args, &state)
+                .await
+                .unwrap_err()
+                .to_string()
+        }
+    };
+    let e = err(json!({ "addr": "g_holder", "type": "holder", "field": "tc", "value": 128 })).await;
+    assert!(e.contains("does not fit"), "{e}");
+    let e = err(json!({ "addr": "g_holder", "type": "holder", "field": "hdr", "value": 1 })).await;
+    assert!(e.contains("not a scalar"), "{e}");
+    let e = err(json!({ "addr": "g_holder", "type": "holder", "field": "nope", "value": 1 })).await;
+    assert!(e.contains("no member `nope`"), "{e}");
+    let e = err(
+        json!({ "addr": "g_holder", "type": "holder", "field": "tc", "value": 1, "data": "00" }),
+    )
+    .await;
+    assert!(e.contains("not both"), "{e}");
+    let e =
+        err(json!({ "addr": "g_holder", "type": "holder", "field": "as_float", "value": 1e40 }))
+            .await;
+    assert!(e.contains("does not fit a 4-byte float"), "{e}");
+    let e = err(json!({ "addr": "g_holder", "type": "holder", "value": 1, "data": "00" })).await;
+    assert!(e.contains("pass field too"), "{e}");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

@@ -1071,6 +1071,7 @@ pub struct RoundExplainOutput {
     pub copied_key: Option<String>,
     pub copied_toast: Option<String>,
     pub clicked_links: Vec<DeepLinkToken>,
+    pub background_links: Vec<DeepLinkToken>,
 }
 
 /// Renders per-round explanations with interactive word-chunk typing and auto-collapse of
@@ -1449,6 +1450,7 @@ pub fn render_round_explanations(
                                             out.copied_toast = Some(toast);
                                         }
                                         out.clicked_links.extend(md_out.clicked_links);
+                                        out.background_links.extend(md_out.background_links);
                                         // The typing bar always reserves its row so the card
                                         // does not snap shorter the moment the reveal ends.
                                         ui.add_space(4.0);

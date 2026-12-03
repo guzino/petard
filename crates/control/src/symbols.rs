@@ -762,7 +762,15 @@ fn scalar_kind(
 
 /// Layout of a named struct, union or typedef to one, from the DWARF of `path`:
 /// `(resolved name, byte size, members)`.
-pub fn type_layout(path: &str, name: &str) -> Result<(String, Option<u64>, Vec<Member>)> {
+///
+/// With `depth` > 0, members that are themselves structs or unions are followed by their own
+/// members, `depth` levels deep, named `outer.inner` with offsets from the outer struct.
+/// Anonymous struct/union members add their fields under the outer name, as C reads them.
+pub fn type_layout(
+    path: &str,
+    name: &str,
+    depth: usize,
+) -> Result<(String, Option<u64>, Vec<Member>)> {
     use gimli::{EndianSlice, RunTimeEndian};
     let data = fs::read(path).with_context(|| format!("read {path}"))?;
     let file = object::File::parse(&*data).context("parse ELF")?;
@@ -821,41 +829,7 @@ pub fn type_layout(path: &str, name: &str) -> Result<(String, Option<u64>, Vec<M
                 .and_then(|v| v.udata_value());
             let resolved = die_name(&dwarf, &unit, &die).unwrap_or_else(|| name.to_string());
             let mut members = Vec::new();
-            let mut tree = unit.entries_tree(Some(offset))?;
-            let root = tree.root()?;
-            let mut children = root.children();
-            while let Some(child) = children.next()? {
-                let m = child.entry();
-                if m.tag() != gimli::DW_TAG_member {
-                    continue;
-                }
-                let bit_offset = m
-                    .attr_value(gimli::DW_AT_data_bit_offset)
-                    .and_then(|v| v.udata_value());
-                let offset = m
-                    .attr_value(gimli::DW_AT_data_member_location)
-                    .and_then(|v| v.udata_value())
-                    .or(bit_offset.map(|b| b / 8))
-                    .unwrap_or(0);
-                let (type_name, msize, kind) = match m.attr_value(gimli::DW_AT_type) {
-                    Some(gimli::AttributeValue::UnitRef(o)) => {
-                        let (n, s) = describe_type(&dwarf, &unit, o, 0);
-                        (n, s, scalar_kind(&unit, o, 0))
-                    }
-                    _ => ("?".to_string(), None, None),
-                };
-                members.push(Member {
-                    name: die_name(&dwarf, &unit, m).unwrap_or_else(|| "<anon>".into()),
-                    offset,
-                    size: msize,
-                    type_name,
-                    bit_size: m
-                        .attr_value(gimli::DW_AT_bit_size)
-                        .and_then(|v| v.udata_value()),
-                    bit_offset,
-                    kind,
-                });
-            }
+            collect_members(&dwarf, &unit, offset, "", 0, depth, &mut members)?;
             return Ok((resolved, size, members));
         }
     }
@@ -865,6 +839,113 @@ pub fn type_layout(path: &str, name: &str) -> Result<(String, Option<u64>, Vec<M
 }
 
 type Reader<'a> = gimli::EndianSlice<'a, gimli::RunTimeEndian>;
+
+/// Members of the struct/union at `offset`, named `prefix` + name and placed `base` bytes
+/// into the outermost struct; nested aggregates are expanded `depth` more levels.
+fn collect_members(
+    dwarf: &gimli::Dwarf<Reader<'_>>,
+    unit: &gimli::Unit<Reader<'_>>,
+    offset: gimli::UnitOffset,
+    prefix: &str,
+    base: u64,
+    depth: usize,
+    out: &mut Vec<Member>,
+) -> Result<()> {
+    let mut tree = unit.entries_tree(Some(offset))?;
+    let root = tree.root()?;
+    let mut children = root.children();
+    while let Some(child) = children.next()? {
+        let m = child.entry();
+        if m.tag() != gimli::DW_TAG_member {
+            continue;
+        }
+        let bit_offset = m
+            .attr_value(gimli::DW_AT_data_bit_offset)
+            .and_then(|v| v.udata_value());
+        let rel = m
+            .attr_value(gimli::DW_AT_data_member_location)
+            .and_then(|v| v.udata_value())
+            .or(bit_offset.map(|b| b / 8))
+            .unwrap_or(0);
+        let type_ref = match m.attr_value(gimli::DW_AT_type) {
+            Some(gimli::AttributeValue::UnitRef(o)) => Some(o),
+            _ => None,
+        };
+        let (type_name, msize, kind) = match type_ref {
+            Some(o) => {
+                let (n, s) = describe_type(dwarf, unit, o, 0);
+                (n, s, scalar_kind(unit, o, 0))
+            }
+            None => ("?".to_string(), None, None),
+        };
+        let own = die_name(dwarf, unit, m);
+        let bit_size = m
+            .attr_value(gimli::DW_AT_bit_size)
+            .and_then(|v| v.udata_value());
+        let nested = type_ref
+            .filter(|_| bit_size.is_none())
+            .and_then(|o| aggregate_of(unit, o, 0));
+        // An anonymous struct/union: C reads its fields as the outer struct's own.
+        if own.is_none() {
+            if let Some(inner) = nested {
+                collect_members(dwarf, unit, inner, prefix, base + rel, depth, out)?;
+                continue;
+            }
+        }
+        let name = format!("{prefix}{}", own.as_deref().unwrap_or("<anon>"));
+        out.push(Member {
+            name: name.clone(),
+            offset: base + rel,
+            size: msize,
+            type_name,
+            bit_size,
+            bit_offset: bit_offset.map(|b| b + base * 8),
+            kind,
+        });
+        if let (Some(inner), true) = (nested, depth > 0) {
+            collect_members(
+                dwarf,
+                unit,
+                inner,
+                &format!("{name}."),
+                base + rel,
+                depth - 1,
+                out,
+            )?;
+        }
+    }
+    Ok(())
+}
+
+/// The struct/union DIE a type names once typedefs and qualifiers are followed; `None` for
+/// scalars, pointers, arrays and declarations without members.
+fn aggregate_of(
+    unit: &gimli::Unit<Reader<'_>>,
+    offset: gimli::UnitOffset,
+    hops: usize,
+) -> Option<gimli::UnitOffset> {
+    let die = unit.entry(offset).ok()?;
+    match die.tag() {
+        gimli::DW_TAG_structure_type | gimli::DW_TAG_union_type
+            if die.attr_value(gimli::DW_AT_declaration).is_none() =>
+        {
+            Some(offset)
+        }
+        gimli::DW_TAG_typedef
+        | gimli::DW_TAG_const_type
+        | gimli::DW_TAG_volatile_type
+        | gimli::DW_TAG_restrict_type
+        | gimli::DW_TAG_atomic_type
+            if hops < 8 =>
+        {
+            match die.attr_value(gimli::DW_AT_type) {
+                Some(gimli::AttributeValue::UnitRef(o)) => aggregate_of(unit, o, hops + 1),
+                _ => None,
+            }
+        }
+        _ => None,
+    }
+}
 
 fn die_name(
     dwarf: &gimli::Dwarf<Reader<'_>>,
@@ -884,13 +965,15 @@ fn die_name(
 /// `at` on `entry`, or on the DIE it is a concrete instance or definition of: an optimized
 /// out-of-line copy of an inlined function (or a `.constprop` / `.isra` / `.part` clone)
 /// carries only `DW_AT_abstract_origin` plus its own location, and its name, type and
-/// declaration line live on the abstract DIE. A few hops at most, within the unit.
+/// declaration line live on the abstract DIE. A few hops at most, within the unit (an
+/// LTO `DW_FORM_ref_addr` origin is followed when it points into the same unit).
 fn origin_attr<'a>(
     unit: &gimli::Unit<Reader<'a>>,
     entry: &gimli::DebuggingInformationEntry<Reader<'a>>,
     at: gimli::DwAt,
 ) -> Option<gimli::AttributeValue<Reader<'a>>> {
     fn origin_of<'a>(
+        unit: &gimli::Unit<Reader<'a>>,
         e: &gimli::DebuggingInformationEntry<Reader<'a>>,
     ) -> Option<gimli::UnitOffset> {
         match e
@@ -898,19 +981,20 @@ fn origin_attr<'a>(
             .or_else(|| e.attr_value(gimli::DW_AT_specification))
         {
             Some(gimli::AttributeValue::UnitRef(o)) => Some(o),
+            Some(gimli::AttributeValue::DebugInfoRef(o)) => o.to_unit_offset(&unit.header),
             _ => None,
         }
     }
     if let Some(v) = entry.attr_value(at) {
         return Some(v);
     }
-    let mut next = origin_of(entry);
+    let mut next = origin_of(unit, entry);
     for _ in 0..4 {
         let die = unit.entry(next?).ok()?;
         if let Some(v) = die.attr_value(at) {
             return Some(v);
         }
-        next = origin_of(&die);
+        next = origin_of(unit, &die);
     }
     None
 }
