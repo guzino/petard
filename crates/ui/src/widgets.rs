@@ -2012,12 +2012,13 @@ pub fn modal_chrome<R>(
     (inner, close_clicked)
 }
 
-/// Checks shared by the per-width overlay render tests (Open Project, Close/Exit guard, Stop
-/// popover, Settings).
 /// Middle-click autoscroll state for one scroll area (keyed by its id).
 #[derive(Clone, Copy, Debug)]
 struct AutoScroll {
     anchor: Pos2,
+    /// The pass this state was last updated in. State from an area that was not drawn on
+    /// the previous pass (a closed popup, another session) is dropped, never resumed.
+    pass: u64,
     /// When the middle button went down: a quick click enters sticky mode, a hold scrolls
     /// only until release.
     started: f64,
@@ -2062,7 +2063,10 @@ pub fn middle_autoscroll<R>(ui: &Ui, out: &egui::scroll_area::ScrollAreaOutput<R
             i.stable_dt.min(0.1),
         )
     });
-    let mut st: Option<AutoScroll> = ctx.data(|d| d.get_temp(key));
+    let pass = ctx.cumulative_pass_nr();
+    let mut st: Option<AutoScroll> = ctx
+        .data(|d| d.get_temp::<AutoScroll>(key))
+        .filter(|s| s.pass + 1 >= pass);
     let mut started_now = false;
     if st.is_none()
         && pressed_mid
@@ -2073,6 +2077,7 @@ pub fn middle_autoscroll<R>(ui: &Ui, out: &egui::scroll_area::ScrollAreaOutput<R
     {
         st = pointer.map(|anchor| AutoScroll {
             anchor,
+            pass,
             started: now,
             dragged: false,
             held: true,
@@ -2112,6 +2117,7 @@ pub fn middle_autoscroll<R>(ui: &Ui, out: &egui::scroll_area::ScrollAreaOutput<R
             );
             ctx.set_cursor_icon(CursorIcon::AllScroll);
             ctx.request_repaint();
+            s.pass = pass;
             st = Some(s);
         }
     }
@@ -2143,6 +2149,8 @@ fn paint_autoscroll_anchor(ctx: &egui::Context, key: Id, at: Pos2, sideways: boo
     }
 }
 
+/// Checks shared by the per-width overlay render tests (Open Project, Close/Exit guard, Stop
+/// popover, Settings).
 #[cfg(test)]
 pub(crate) mod overlay_test {
     use eframe::egui::{self, epaint::Shape, Rect};
@@ -3107,5 +3115,49 @@ mod tests {
             &mut active,
         );
         assert!(!active);
+    }
+
+    #[test]
+    fn sticky_autoscroll_is_dropped_when_its_area_was_not_drawn() {
+        let ctx = egui::Context::default();
+        let mut time = 0.0;
+        let mut frame = |events: Vec<Event>, draw: bool| -> bool {
+            time += 1.0 / 60.0;
+            let mut active = false;
+            let _ = ctx.run(
+                RawInput {
+                    time: Some(time),
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(400.0, 400.0))),
+                    events,
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        if draw {
+                            let out = egui::ScrollArea::vertical()
+                                .id_salt("autoscroll_stale_probe")
+                                .max_height(300.0)
+                                .show(ui, |ui| ui.set_min_height(5000.0));
+                            active = middle_autoscroll(ui, &out);
+                        }
+                    });
+                },
+            );
+            active
+        };
+        let at = Pos2::new(200.0, 100.0);
+        let mid = |pressed| Event::PointerButton {
+            pos: at,
+            button: PointerButton::Middle,
+            pressed,
+            modifiers: Modifiers::NONE,
+        };
+        frame(vec![Event::PointerMoved(at)], true);
+        assert!(frame(vec![mid(true)], true));
+        assert!(frame(vec![mid(false)], true), "sticky");
+        // The area goes away (a popup closed on Esc) and comes back: no stale autoscroll.
+        frame(Vec::new(), false);
+        frame(Vec::new(), false);
+        assert!(!frame(Vec::new(), true), "stale state is dropped");
     }
 }
