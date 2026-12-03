@@ -38,6 +38,8 @@ pub enum ReviewShortcut {
     CycleLayout,
     ToggleExpanded,
     StepDownMode,
+    /// `X`: toggle the reviewed check of the active hunk (#278). Not Approve.
+    ToggleReviewed,
 }
 
 /// Pure input snapshot for `decide_review_shortcut` (unit-tested for isolation & safety).
@@ -51,6 +53,7 @@ pub struct ShortcutInput {
     pub key_n: bool,
     pub key_p: bool,
     pub key_u: bool,
+    pub key_x: bool,
     pub key_shift_r: bool,
     pub key_esc: bool,
     /// Deliberately included to assert in tests that `A` / `Enter` never trigger Approve.
@@ -91,6 +94,9 @@ pub fn decide_review_shortcut(inp: ShortcutInput) -> Option<ReviewShortcut> {
     if inp.key_u {
         return Some(ReviewShortcut::CycleLayout);
     }
+    if inp.key_x {
+        return Some(ReviewShortcut::ToggleReviewed);
+    }
     // `key_a` and `key_enter` intentionally produce `None` (no single-key Approve).
     let _ = (inp.key_a, inp.key_enter);
     None
@@ -127,6 +133,7 @@ pub fn handle_review_shortcuts(
                 snap.key_n = i.key_pressed(Key::N);
                 snap.key_p = i.key_pressed(Key::P);
                 snap.key_u = i.key_pressed(Key::U);
+                snap.key_x = i.key_pressed(Key::X);
                 snap.key_a = i.key_pressed(Key::A);
                 snap.key_enter = i.key_pressed(Key::Enter);
             }
@@ -167,6 +174,7 @@ pub fn apply_shortcut_command(
             };
         }
         ReviewShortcut::ToggleExpanded => state.toggle_docked_expanded(),
+        ReviewShortcut::ToggleReviewed => toggle_active_reviewed(state, units),
         ReviewShortcut::StepDownMode => {
             if state.has_inline_form() {
                 state.close_inline_forms();
@@ -181,6 +189,22 @@ pub fn apply_shortcut_command(
                 }
             }
         }
+    }
+}
+
+/// Toggles the reviewed check of the active hunk. A whole-file unit (no hunks) has no check;
+/// with no active hunk it does nothing, so `X` never marks something the reviewer has not
+/// stepped to.
+fn toggle_active_reviewed(state: &mut ReviewViewState, units: &[ChangeUnit]) {
+    let Some(id) = state.active_unit_id.as_deref() else {
+        return;
+    };
+    if !units.iter().any(|u| u.id == id && u.hunk_idx.is_some()) {
+        return;
+    }
+    let id = id.to_string();
+    if !state.reviewed_hunks.remove(&id) {
+        state.reviewed_hunks.insert(id);
     }
 }
 
@@ -1414,6 +1438,64 @@ mod tests {
     use crate::shell::{
         ACCENT, ACCENT_FOCUS, CONTROL_BORDER, CONTROL_BORDER_HOVER, MODAL_HEADER_H, SHELL_BG,
     };
+
+    #[test]
+    fn x_toggles_reviewed_on_the_active_hunk_only() {
+        let base = ShortcutInput {
+            pane_active: true,
+            key_x: true,
+            ..Default::default()
+        };
+        assert_eq!(
+            decide_review_shortcut(base),
+            Some(ReviewShortcut::ToggleReviewed)
+        );
+        let typing = ShortcutInput {
+            wants_keyboard_input: true,
+            ..base
+        };
+        assert_eq!(
+            decide_review_shortcut(typing),
+            None,
+            "typing an x never marks"
+        );
+        let outside = ShortcutInput {
+            pane_active: false,
+            ..base
+        };
+        assert_eq!(decide_review_shortcut(outside), None);
+
+        let unit = |id: &str, hunk: Option<usize>| ChangeUnit {
+            id: id.into(),
+            file_idx: 0,
+            hunk_idx: hunk,
+            file_path: "src/a.rs".into(),
+            basename: "a.rs".into(),
+            symbol: String::new(),
+            change_kind: Default::default(),
+            category: crate::review::layout::FileCategory::Source,
+            additions: 0,
+            deletions: 0,
+            is_binary: false,
+            too_large: false,
+            line: None,
+        };
+        let units = [unit("h1", Some(0)), unit("file:src/b.rs", None)];
+        let mut state = ReviewViewState::default();
+        apply_shortcut_command(&mut state, &units, ReviewShortcut::ToggleReviewed);
+        assert!(state.reviewed_hunks.is_empty(), "no active hunk: nothing");
+        state.active_unit_id = Some("h1".into());
+        apply_shortcut_command(&mut state, &units, ReviewShortcut::ToggleReviewed);
+        assert!(state.reviewed_hunks.contains("h1"));
+        apply_shortcut_command(&mut state, &units, ReviewShortcut::ToggleReviewed);
+        assert!(!state.reviewed_hunks.contains("h1"), "X again unmarks");
+        state.active_unit_id = Some("file:src/b.rs".into());
+        apply_shortcut_command(&mut state, &units, ReviewShortcut::ToggleReviewed);
+        assert!(
+            state.reviewed_hunks.is_empty(),
+            "a whole-file unit has no check"
+        );
+    }
 
     #[test]
     fn shortcuts_never_fire_outside_review_pane_or_while_typing() {

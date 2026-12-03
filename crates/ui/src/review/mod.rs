@@ -151,6 +151,8 @@ pub enum ReviewAction {
     RevealFile(String),
     /// Attach a changed file to the Agents composer as a file chip.
     AttachFileToChat(String),
+    /// Put a prompt about a hunk into the Agents composer (hunk header menu, #278).
+    AskAgent(String),
 }
 
 type PendingGapResult = (FoldKey, Result<Vec<DiffLineDto>, String>);
@@ -722,7 +724,8 @@ impl ReviewViewState {
             | ReviewAction::JumpToMemoryOp { .. }
             | ReviewAction::OpenFile { .. }
             | ReviewAction::RevealFile(_)
-            | ReviewAction::AttachFileToChat(_) => {}
+            | ReviewAction::AttachFileToChat(_)
+            | ReviewAction::AskAgent(_) => {}
         }
     }
 }

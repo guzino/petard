@@ -319,6 +319,11 @@ pub const SHORTCUTS: &[ShortcutEntry] = &[
     },
     ShortcutEntry {
         scope: ShortcutScope::Review,
+        chord: "X",
+        action: "Mark the active hunk reviewed / unreviewed",
+    },
+    ShortcutEntry {
+        scope: ShortcutScope::Review,
         chord: "Shift+R",
         action: "Expand / dock side panel",
     },
