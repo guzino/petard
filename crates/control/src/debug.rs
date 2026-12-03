@@ -2393,18 +2393,46 @@ impl DebugSession {
             write_proc_mem(pid, addr, &[0xCCu8]).map_err(|e| self.escalate_gone(e))?;
             return Ok(());
         }
+        // A signal queued for the thread is taken on this step, before the instruction
+        // runs. The step-off must still run that instruction before int3 goes back in:
+        // re-arming with RIP on `addr` makes the thread (or a handler returning there)
+        // hit the same breakpoint again. So nothing is injected into the step-off;
+        // a signal that stops it before the instruction ran is held (sent signals: this
+        // `continue` reports it, the way `stop_other_tasks` holds one) or kept for the
+        // next resume (pass-through signals), and the step is retried.
+        let mut later = self
+            .active_slot_mut()?
+            .tasks
+            .get_mut(tid)
+            .and_then(|t| t.deliver.take());
         let mut status = self.single_step_task(tid)?;
-        // A signal sent to the target (kill, SIGPIPE, SIGUSR1) can stop the step-off
-        // before the instruction runs. Hold it so this `continue` reports it, the way
-        // `stop_other_tasks` holds one, and finish the step-off: delivering it silently
-        // would hide it from the agent for good.
-        if let WaitStatus::Stopped(_, sig) = status {
-            if let Some(t) = self.active_slot_mut()?.tasks.get_mut(tid) {
-                if threads::report_during_step_off(sig) && t.held.is_none() {
-                    t.held = Some(status);
-                    status = self.single_step_task(tid)?;
-                }
+        for _ in 0..8 {
+            let WaitStatus::Stopped(_, sig) = status else {
+                break;
+            };
+            if sig == Signal::SIGTRAP {
+                break;
             }
+            // Retry only while the instruction has not run. A signal the instruction
+            // raised itself (`syscall` doing `kill`) stops the thread past `addr`.
+            let rip = get_user_regs(Pid::from_raw(tid))
+                .ok()
+                .and_then(|r| r.get("rip").and_then(|v| v.as_u64()));
+            if rip != Some(addr) {
+                break;
+            }
+            let Some(t) = self.active_slot_mut()?.tasks.get_mut(tid) else {
+                break;
+            };
+            if threads::report_during_step_off(sig) && t.held.is_none() {
+                t.held = Some(status);
+            } else if threads::pass_silently(sig) && later.is_none() {
+                later = Some(sig);
+            } else {
+                // A fault from the instruction itself would recur on every retry.
+                break;
+            }
+            status = self.single_step_task(tid)?;
         }
         match status {
             WaitStatus::Exited(..) | WaitStatus::Signaled(..) if tid == pid.as_raw() => {
@@ -2417,15 +2445,29 @@ impl DebugSession {
                 }
             }
             WaitStatus::Stopped(_, sig) => {
-                // A fault raised by the stepped instruction itself (SIGSEGV), a
-                // pass-through signal, or a second signal is delivered on resume.
-                if let Some(d) = threads::deliverable(sig) {
-                    if let Some(t) = self.active_slot_mut()?.tasks.get_mut(tid) {
-                        t.deliver = Some(d);
+                // A signal raised by the stepped instruction itself: a sent one is
+                // reported, a fault (SIGSEGV) or anything else is delivered on resume.
+                if let Some(t) = self.active_slot_mut()?.tasks.get_mut(tid) {
+                    if threads::report_during_step_off(sig) && t.held.is_none() {
+                        t.held = Some(status);
+                    } else if let Some(d) = threads::deliverable(sig) {
+                        if let Some(prev) = later.replace(d) {
+                            tracing::warn!(
+                                ?prev,
+                                ?d,
+                                tid,
+                                "step-off: two signals to deliver; keeping the later"
+                            );
+                        }
                     }
                 }
             }
             _ => {}
+        }
+        if let Some(d) = later {
+            if let Some(t) = self.active_slot_mut()?.tasks.get_mut(tid) {
+                t.deliver = Some(d);
+            }
         }
         if let Ok(slot) = self.active_slot_mut() {
             if let Some(bp) = slot.breakpoints.get_mut(&bp_id) {

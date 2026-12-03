@@ -393,6 +393,33 @@ async fn signal_sent_during_breakpoint_step_off_is_reported() {
     assert_eq!(gone["stop_reason"]["signal"], "SIGUSR1", "{gone}");
 }
 
+// A pass-through signal (SIGCHLD) taken by the step-off must not leave the thread on the
+// breakpoint with int3 re-armed: it would hit the same breakpoint again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn pass_through_signal_during_step_off_does_not_repeat_the_hit() {
+    let _serial = crate::tracer::TEST_SERIAL.lock().await;
+    let (state, _root) = threads_state("debug-step-off-sigchld").await;
+    let launched = tool(&state, "launch", json!({ "binary": "threads" })).await;
+    let pid = launched["pid"].as_i64().unwrap() as i32;
+    tool(&state, "set_breakpoint", json!({ "addr": "bump" })).await;
+    let hit = cont(&state).await;
+    assert_eq!(hit["stop_reason"]["kind"], "breakpoint", "{hit}");
+    let tid = hit["stop_reason"]["tid"].as_i64().unwrap() as i32;
+
+    let r = unsafe { libc::syscall(libc::SYS_tgkill, pid, tid, libc::SIGCHLD) };
+    assert_eq!(r, 0, "tgkill");
+    let mut hits_by_tid = 0;
+    let mut stop = cont(&state).await;
+    while stop["stop_reason"]["kind"] == "breakpoint" {
+        if stop["stop_reason"]["tid"].as_i64() == Some(tid as i64) {
+            hits_by_tid += 1;
+        }
+        stop = cont(&state).await;
+    }
+    assert_eq!(hits_by_tid, 0, "the same hit was reported twice");
+    assert_eq!(stop["stop_reason"]["kind"], "exited", "{stop}");
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn watchpoint_fires_in_any_thread_and_reset_never_hangs() {
     let _serial = crate::tracer::TEST_SERIAL.lock().await;
