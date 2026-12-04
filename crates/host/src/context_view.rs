@@ -78,7 +78,8 @@ pub(crate) async fn sections(state: &SharedState) -> Sections {
         project_name.as_deref(),
         toolchain.as_deref(),
     );
-    if !scripted && crate::multiagent::multiagent_enabled() {
+    let multiagent_on = !scripted && crate::multiagent::multiagent_enabled();
+    if multiagent_on {
         system.push_str(crate::multiagent::COORDINATOR_PROMPT_SECTION);
     }
 
@@ -147,12 +148,49 @@ pub(crate) async fn sections(state: &SharedState) -> Sections {
     let mut all = provider::mcp_tools_to_openai(&mcp);
     all.extend(host_tools);
     all.extend(external);
+    // With multi-agent on, a turn sends the coordinator's set: role-filtered, plus the
+    // orchestration tools (spawn_agent, wait_agents, ...), which count as host tools.
+    if multiagent_on {
+        // A new turn starts with the coordinator holding the debugger lease and the
+        // workspace (`reset_for_turn`); mid-turn, the registry says who holds them now.
+        let (holds_lease, can_write) = {
+            let st = state.lock().await;
+            let coord = st.session_id.clone();
+            if st.turn.is_none() {
+                (true, true)
+            } else {
+                st.multiagent
+                    .lock()
+                    .map(|r| {
+                        (
+                            r.holds_debugger_lease(&coord),
+                            r.coordinator_can_write_workspace(),
+                        )
+                    })
+                    .unwrap_or((true, true))
+            }
+        };
+        let (detached_defs, attached): (Vec<Value>, Vec<Value>) = all.into_iter().partition(|t| {
+            crate::facts::tools::openai_name(t)
+                .is_some_and(|n| detached_names.iter().any(|d| d == n))
+        });
+        all = crate::multiagent::filter_tools_for_role(
+            &attached,
+            crate::multiagent::AgentRole::Coordinator,
+            holds_lease,
+            can_write,
+            true,
+        );
+        all.extend(detached_defs);
+    }
     let (mut tools, mut detached) = (Vec::new(), Vec::new());
     for t in &all {
         let Some(name) = crate::facts::tools::openai_name(t) else {
             continue;
         };
-        let origin = if host_names.iter().any(|h| h == name) {
+        let origin = if host_names.iter().any(|h| h == name)
+            || crate::multiagent::is_orchestration_tool(name)
+        {
             "host"
         } else if crate::mcp_ext::is_external(name) {
             "external"

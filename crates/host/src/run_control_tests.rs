@@ -5453,6 +5453,46 @@ async fn a_todo_update_reaches_the_assistant_message() {
     );
 }
 
+
+// #266: with multi-agent on, /context lists the coordinator's tools (role-filtered, plus
+// spawn_agent, wait_agents, ...) exactly as the turn sends them.
+#[tokio::test]
+async fn context_lists_the_tools_a_multi_agent_turn_sends() {
+    let sent: Arc<StdMutex<Vec<String>>> = Arc::new(StdMutex::new(Vec::new()));
+    let seen = Arc::clone(&sent);
+    let reply: Reply = Arc::new(move |_, body: &str| {
+        let json = body.split_once("\r\n\r\n").map_or(body, |(_, b)| b);
+        if let Ok(v) = serde_json::from_str::<Value>(json) {
+            let mut names: Vec<String> = v["tools"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|t| t.pointer("/function/name").and_then(Value::as_str))
+                .map(str::to_string)
+                .collect();
+            names.sort_unstable();
+            let mut out = seen.lock().unwrap();
+            if out.is_empty() {
+                *out = names;
+            }
+        }
+        text_reply("done")
+    });
+    let r = rig(reply, false, false).await;
+    let s = crate::context_view::sections(&r.state).await;
+    r.start("hello").await;
+    r.requests(1).await;
+    let mut listed: Vec<String> = s.tools.iter().map(|t| t.0.clone()).collect();
+    listed.sort_unstable();
+    let sent = sent.lock().unwrap().clone();
+    assert!(!sent.is_empty(), "the turn sent tools");
+    assert_eq!(listed, sent, "/context lists what the turn sends");
+    if crate::multiagent::multiagent_enabled() {
+        let spawn = s.tools.iter().find(|t| t.0 == "spawn_agent");
+        assert_eq!(spawn.map(|t| t.1), Some("host"), "orchestration tools count as host");
+    }
+}
+
 // #165: a tool of a project MCP server a person started reaches the model, waits at the
 // mutation gate like any intrusive call, then runs on that server; with no server started
 // the same name gets a plain error and nothing runs on control.
