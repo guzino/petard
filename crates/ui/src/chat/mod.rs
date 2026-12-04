@@ -9,6 +9,7 @@
 //! actions.
 
 pub mod artifacts;
+pub mod ask;
 pub mod attach;
 pub mod chips;
 pub mod client;
@@ -251,6 +252,8 @@ pub fn draw_agents_page(
     let busy = page_busy(chat, page.run);
     let ready = chat.reachable && chat.has_chat_project();
     let turn_id = page.run.and_then(|r| r.turn_id.as_deref());
+    // The agent waits on a question: Enter in the composer answers it (#166).
+    let question_open = busy && client::open_question(&chat.messages).is_some();
     // Only a Stop that was actually sent pauses the queue; opening (or cancelling) the
     // Stop popover does not.
     let stop_seq = crate::transport::stop_dispatch_seq(ui.ctx());
@@ -690,6 +693,9 @@ pub fn draw_agents_page(
             stream::StreamAction::Resend { rewind_to, message } => {
                 client::resend(Arc::clone(slot), rewind_to, message);
             }
+            stream::StreamAction::AnswerQuestion { call_id, answers } => {
+                client::answer_question(Arc::clone(slot), call_id, answers);
+            }
         }
     }
     // Intercept FilePath deep links to open our native borderless FileViewer popup (with Selection attach!).
@@ -798,6 +804,7 @@ pub fn draw_agents_page(
         let ws_root = view.stream.workspace_root.clone();
         let cm = composer::ComposerModel {
             busy,
+            question_open,
             ready,
             model_label: page.model_label.clone(),
             model_tooltip: page.model_tooltip.clone(),
@@ -880,7 +887,16 @@ pub fn draw_agents_page(
         }
         if let Some(intent) = out.intent {
             view.active_tab_id = "primary".into();
-            submit(intent, busy, ready, turn_id, draft, view, slot);
+            submit(
+                intent,
+                busy,
+                question_open,
+                ready,
+                turn_id,
+                draft,
+                view,
+                slot,
+            );
         }
         if let Some(cmd) = out.command {
             run_slash_command(cmd, page, busy, view, slot, ui.ctx(), &mut actions);
@@ -1080,9 +1096,11 @@ pub fn chat_help_text() -> String {
 }
 
 /// Routes a composer intent: idle sends go to the host, busy intents go to the queue.
+#[allow(clippy::too_many_arguments)]
 fn submit(
     intent: ComposerIntent,
     busy: bool,
+    question_open: bool,
     ready: bool,
     turn_id: Option<&str>,
     draft: &mut String,
@@ -1110,7 +1128,7 @@ fn submit(
         return;
     }
     let reply_to = view.composer.reply_to.clone();
-    let intent = resolve_intent(intent, busy);
+    let intent = answer_intent(resolve_intent(intent, busy), question_open);
     if !attachments.is_empty() && intent != ComposerIntent::Send {
         // Queue and steer carry text only; files wait in the composer for the next send.
         view.post(
@@ -1234,6 +1252,15 @@ pub fn resolve_intent(intent: ComposerIntent, busy: bool) -> ComposerIntent {
         (ComposerIntent::Send, true) => ComposerIntent::Queue,
         (_, false) => ComposerIntent::Send,
         (other, true) => other,
+    }
+}
+
+/// While the agent waits on a question a queued reply would never run (the turn waits for
+/// it), so it goes now, as the answer (#166).
+pub fn answer_intent(intent: ComposerIntent, question_open: bool) -> ComposerIntent {
+    match intent {
+        ComposerIntent::Queue if question_open => ComposerIntent::Steer,
+        other => other,
     }
 }
 
@@ -1363,6 +1390,13 @@ mod tests {
         assert_eq!(resolve_intent(Steer, true), Steer);
         assert_eq!(resolve_intent(Queue, false), Send);
         assert_eq!(resolve_intent(Steer, false), Send);
+        assert_eq!(
+            answer_intent(Queue, true),
+            Steer,
+            "a reply answers the question"
+        );
+        assert_eq!(answer_intent(Queue, false), Queue);
+        assert_eq!(answer_intent(Send, true), Send);
     }
 
     #[test]
@@ -1391,6 +1425,7 @@ mod tests {
         submit(
             ComposerIntent::Queue,
             true,
+            false,
             true,
             Some("t-1"),
             &mut draft,
@@ -1402,6 +1437,7 @@ mod tests {
         let mut empty = String::new();
         submit(
             ComposerIntent::Send,
+            false,
             false,
             true,
             None,
@@ -1420,6 +1456,7 @@ mod tests {
         submit(
             ComposerIntent::Steer,
             true,
+            false,
             true,
             None,
             &mut draft,

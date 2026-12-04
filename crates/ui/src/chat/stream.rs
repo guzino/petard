@@ -148,6 +148,11 @@ pub enum StreamAction {
         rewind_to: u64,
         message: Option<String>,
     },
+    /// The person answered the agent's open question (`ask_user`, #166).
+    AnswerQuestion {
+        call_id: String,
+        answers: serde_json::Value,
+    },
 }
 
 /// A sent prompt being edited in place before it goes out again (#269).
@@ -202,6 +207,8 @@ pub struct StreamState {
     pub expanded_code: HashSet<String>,
     /// Expanded delegated worker cards (`deleg:<msg_key>:<agent_id>`).
     pub expanded_delegations: HashSet<String>,
+    /// Picks on the agent's open question cards, by call id (#166).
+    pub ask_drafts: HashMap<String, super::ask::AskDraft>,
     /// Live worker summaries for the currently running turn.
     pub live_agents: Vec<crate::transport::AgentRunSummary>,
     /// Most recent copy-button flash (`(key, when)`).
@@ -272,6 +279,7 @@ impl Default for StreamState {
             expanded_steps: HashSet::new(),
             expanded_code: HashSet::new(),
             expanded_delegations: HashSet::new(),
+            ask_drafts: HashMap::new(),
             live_agents: Vec::new(),
             copied_feedback: None,
             waiting_model_since: None,
@@ -2502,6 +2510,18 @@ fn assistant_message(
             is_active_assistant && in_progress,
             &mut state.expanded_delegations,
         );
+
+        for card in &msg.asks {
+            ui.add_space(4.0);
+            let live = is_active_assistant && in_progress;
+            if let Some((call_id, answers)) =
+                super::ask::render(ui, t, card, live, &mut state.ask_drafts)
+            {
+                state
+                    .pending_actions
+                    .push(StreamAction::AnswerQuestion { call_id, answers });
+            }
+        }
 
         render_gate_resolutions(ui, t, &msg.gate_resolutions, &mut state.pending_links);
 

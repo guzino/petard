@@ -3,6 +3,7 @@
 
 //! Petard agent host: session, stub/model turns (H2), project mounts, chat → MCP tools.
 
+mod ask_user;
 mod attachments;
 mod compact;
 mod context_index;
@@ -257,6 +258,9 @@ pub(crate) struct ChatMessage {
     /// The agent's todo list for this turn (`update_todos`, #166): its last call wins.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub todos: Vec<todos::Todo>,
+    /// Questions the agent asked in this turn (`ask_user`, #166) and their answers.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub asks: Vec<ask_user::AskCard>,
     /// Optional reply quote attached to a user turn (`↳ Replying to ...`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reply_to: Option<ChatReplyQuote>,
@@ -301,6 +305,7 @@ impl ChatMessage {
             expanded_text: None,
             delegations: Vec::new(),
             todos: Vec::new(),
+            asks: Vec::new(),
             reply_to: None,
             selection: None,
             attachments: Vec::new(),
@@ -440,6 +445,9 @@ struct HostState {
     /// `(turn assistant id, current segment id)` once a mid-turn steer split the assistant
     /// message. The turn keeps its original id; live updates resolve to the segment.
     assistant_segment: Option<(u64, u64)>,
+    /// The `ask_user` card the running turn waits on (#166). Answered by `POST /chat/answer`
+    /// or a steer; Stop cancels it.
+    pending_ask: Option<PendingAsk>,
     /// Revision the human approved mid-turn; the turn stops editing at the next round.
     review_stop: Option<u32>,
     last_review: Option<Value>,
@@ -632,6 +640,7 @@ impl HostState {
             surface_url: review_client::surface_url_from_env(),
             turn_inbox: Vec::new(),
             assistant_segment: None,
+            pending_ask: None,
             review_stop: None,
             last_review: None,
             review_session: None,
@@ -1169,6 +1178,7 @@ impl HostState {
             expanded_text: None,
             delegations: Vec::new(),
             todos: Vec::new(),
+            asks: Vec::new(),
             reply_to: None,
             selection: None,
             attachments: Vec::new(),
@@ -1948,6 +1958,13 @@ pub(crate) fn spawn_chat_turn_locked(
     st.last_error = None;
     st.turn_inbox.clear();
     st.assistant_segment = None;
+    // A question an earlier turn never got an answer to (the turn was aborted) is closed.
+    st.pending_ask = None;
+    for card in st.chat.iter_mut().flat_map(|m| m.asks.iter_mut()) {
+        if card.is_open() {
+            card.cancelled = true;
+        }
+    }
     st.review_stop = None;
     st.turn_epoch = st.turn_epoch.wrapping_add(1);
     st.status = HostStatus::Starting;
@@ -2529,6 +2546,18 @@ async fn handle_chat_steer(state: &Arc<Mutex<HostState>>, body: &Value) -> (u16,
             }),
         );
     }
+    // A steer while the agent waits on a question answers it with the steer's text (#166),
+    // so a steer never queues behind a question.
+    if let Some(pending) = st.pending_ask.take() {
+        let answers = ask_user::free_text_answers(&pending.questions, &text);
+        st.resolve_ask(pending, answers);
+        let rev = st.bump_chat_rev();
+        publish_chat_state(&mut st);
+        return (
+            200,
+            json!({ "ok": true, "accepted": "answer", "turn_id": req_turn_id, "rev": rev }),
+        );
+    }
     let msg_id = st.push_steer_msg(text.clone(), &req_turn_id);
     st.push_steer_inbox(text, Some(msg_id));
     let rev = st.bump_chat_rev();
@@ -2545,6 +2574,65 @@ async fn handle_chat_steer(state: &Arc<Mutex<HostState>>, body: &Value) -> (u16,
             "rev": rev,
         }),
     )
+}
+
+/// The `ask_user` call a running turn waits on.
+pub(crate) struct PendingAsk {
+    pub call_id: String,
+    pub questions: Vec<ask_user::AskQuestion>,
+    pub tx: tokio::sync::oneshot::Sender<serde_json::Map<String, Value>>,
+}
+
+impl HostState {
+    /// The card of `call_id`, wherever a steer left it (sealed segments included).
+    pub(crate) fn ask_card_mut(&mut self, call_id: &str) -> Option<&mut ask_user::AskCard> {
+        self.chat
+            .iter_mut()
+            .rev()
+            .flat_map(|m| m.asks.iter_mut())
+            .find(|c| c.call_id == call_id)
+    }
+
+    /// Records the answers on the card and wakes the waiting tool call.
+    pub(crate) fn resolve_ask(
+        &mut self,
+        pending: PendingAsk,
+        answers: serde_json::Map<String, Value>,
+    ) {
+        if let Some(card) = self.ask_card_mut(&pending.call_id) {
+            card.answers = Some(answers.clone());
+        }
+        let _ = pending.tx.send(answers);
+    }
+}
+
+/// `POST /chat/answer` `{ call_id, answers }`: the person answers the agent's open question.
+/// Only the app calls it; the agent has no tool that can.
+async fn handle_chat_answer(state: &Arc<Mutex<HostState>>, body: &Value) -> (u16, Value) {
+    let call_id = body.get("call_id").and_then(Value::as_str).unwrap_or("");
+    let mut st = state.lock().await;
+    let Some(pending) = st.pending_ask.take() else {
+        return (409, json!({ "ok": false, "error": "no_open_question" }));
+    };
+    if pending.call_id != call_id {
+        let open = pending.call_id.clone();
+        st.pending_ask = Some(pending);
+        return (
+            409,
+            json!({ "ok": false, "error": "stale_question", "open_call_id": open }),
+        );
+    }
+    let answers = match ask_user::check_answers(&pending.questions, body) {
+        Ok(a) => a,
+        Err(e) => {
+            st.pending_ask = Some(pending);
+            return (400, json!({ "ok": false, "error": e }));
+        }
+    };
+    st.resolve_ask(pending, answers);
+    let rev = st.bump_chat_rev();
+    publish_chat_state(&mut st);
+    (200, json!({ "ok": true, "rev": rev }))
 }
 
 /// `POST /review/feedback` from control. Never cancels a tool call or touches files:
@@ -4616,6 +4704,7 @@ async fn handle_http(stream: &mut TcpStream, state: Arc<Mutex<HostState>>) -> Re
         }
         ("POST", "/chat") => handle_chat_post(&state, &body_json).await,
         ("POST", "/chat/steer") => handle_chat_steer(&state, &body_json).await,
+        ("POST", "/chat/answer") => handle_chat_answer(&state, &body_json).await,
         ("POST", "/chat/clear") => handle_chat_clear(&state).await,
         ("POST", "/chat/summarize") => compact::handle_summarize(&state, &body_json).await,
         ("GET", "/context") => context_view::handle_context(&state).await,
@@ -4948,7 +5037,7 @@ async fn handle_http(stream: &mut TcpStream, state: Arc<Mutex<HostState>>) -> Re
                 "paths": [
                     "/health", "/status", "/start", "/stop", "/last_error",
                     "/run/control", "/run/mode", "/run/policy", "/model", "/model/key", "/model/test",
-                    "/projects", "/project", "/project/open", "/project/close", "/chat", "/chat/clear", "/chat/summarize",
+                    "/projects", "/project", "/project/open", "/project/close", "/chat", "/chat/clear", "/chat/summarize", "/chat/answer",
                     "/workspace/list", "/workspace/read", "/workspace/write", "/index/status",
                     "/toolchains", "/exec_build", "/exec_test", "/run_binary", "/review/feedback",
                     "/github/session", "/github/status", "/github/installation",

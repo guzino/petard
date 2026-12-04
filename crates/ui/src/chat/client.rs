@@ -377,6 +377,9 @@ pub struct ChatMessage {
     /// The agent's todo list for this turn (`update_todos`, #166).
     #[serde(default, deserialize_with = "lenient_vec")]
     pub todos: Vec<TodoItem>,
+    /// Questions the agent asked in this turn (`ask_user`, #166).
+    #[serde(default, deserialize_with = "lenient_vec")]
+    pub asks: Vec<AskCard>,
     /// Optional reply quote pill rendered above a user bubble.
     #[serde(default, deserialize_with = "lenient_opt")]
     pub reply_to: Option<ChatReplyQuote>,
@@ -397,6 +400,53 @@ pub struct TodoItem {
     pub content: String,
     #[serde(default)]
     pub status: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+pub struct AskOption {
+    pub label: String,
+    #[serde(default)]
+    pub description: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+pub struct AskQuestion {
+    pub question: String,
+    #[serde(default)]
+    pub header: String,
+    #[serde(default)]
+    pub multi_select: bool,
+    #[serde(default)]
+    pub options: Vec<AskOption>,
+}
+
+/// One `ask_user` call: open until answered or cancelled.
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+pub struct AskCard {
+    pub call_id: String,
+    #[serde(default)]
+    pub questions: Vec<AskQuestion>,
+    /// By question text: a label, several labels, or free text.
+    #[serde(default)]
+    pub answers: Option<serde_json::Map<String, Value>>,
+    #[serde(default)]
+    pub cancelled: bool,
+}
+
+impl AskCard {
+    pub fn is_open(&self) -> bool {
+        self.answers.is_none() && !self.cancelled
+    }
+}
+
+/// The question the running turn waits on: an open card on a running assistant message.
+pub fn open_question(messages: &[ChatMessage]) -> Option<&AskCard> {
+    messages
+        .iter()
+        .rev()
+        .filter(|m| m.role == "assistant" && m.status.as_deref() == Some("running"))
+        .flat_map(|m| m.asks.iter())
+        .find(|c| c.is_open())
 }
 
 impl Default for ChatMessage {
@@ -431,6 +481,7 @@ impl ChatMessage {
             usage: None,
             delegations: Vec::new(),
             todos: Vec::new(),
+            asks: Vec::new(),
             reply_to: None,
             selection: None,
             attachments: Vec::new(),
@@ -1671,6 +1722,35 @@ pub fn apply_steer_result(state: &mut ChatState, result: SteerResult, message: &
             false
         }
     }
+}
+
+/// The person's answers to the agent's open question (`POST /chat/answer`, #166).
+pub fn answer_question(slot: Arc<Mutex<ChatState>>, call_id: String, answers: Value) {
+    std::thread::Builder::new()
+        .name("petard-chat-answer".into())
+        .spawn(move || {
+            let result = post_once(
+                "/api/chat/answer",
+                "/chat/answer",
+                Some(json!({ "call_id": call_id, "answers": answers })),
+            );
+            let error = match result {
+                Ok((200..=299, _)) => None,
+                Ok((_, v)) => Some(match v.get("error").and_then(Value::as_str) {
+                    Some("no_open_question") | Some("stale_question") => {
+                        "That question is no longer open.".to_string()
+                    }
+                    Some(e) => format!("Answer not sent: {e}"),
+                    None => "Answer not sent.".to_string(),
+                }),
+                Err(e) => Some(format!("Answer not sent: {e}")),
+            };
+            if let Ok(mut g) = slot.lock() {
+                g.action_error = error;
+            }
+            refresh_chat(&slot);
+        })
+        .ok();
 }
 
 /// Native mid-turn steer (`POST /chat/steer`, one target, never retried on a fallback URL).

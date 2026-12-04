@@ -1780,6 +1780,7 @@ pub fn is_host_local_tool(name: &str) -> bool {
                 | "terminal_input"
                 | "sweep"
                 | "update_todos"
+                | "ask_user"
         )
 }
 
@@ -1874,6 +1875,7 @@ pub fn host_local_tool_schemas() -> Vec<Value> {
         crate::terminal_session::input_tool_schema(),
         crate::sweep::tool_schema(),
         crate::todos::schema(),
+        crate::ask_user::schema(),
     ]);
     if crate::web_fetch::is_enabled() {
         tools.push(crate::web_fetch::tool_schema());
@@ -1923,6 +1925,9 @@ pub fn system_prompt(
          - Evidence: snapshot_ir / project\n\
          - Plan: update_todos (a live checklist for the user; send the whole list each \
          time, one item in_progress, for work of three or more steps, not one-step answers)\n\
+         - Ask: ask_user (when the request is ambiguous and a wrong guess would waste the \
+         turn, ask 1-4 questions with options and wait; never to approve, reject, commit \
+         or merge: those are Human Review actions)\n\
          \n\
          Required loop (do not skip steps):\n\
          1) Prefer live inspect (launch/attach, regs/memory/maps) before file-only edits \
