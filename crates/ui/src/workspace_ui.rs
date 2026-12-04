@@ -22,6 +22,8 @@ use eframe::egui::{self, Frame, RichText, Stroke};
 pub struct WorkspaceUi {
     pub project: ProjectRef,
     pub nav: NavId,
+    /// Where the last page change this frame came from, for the page-change log (#305).
+    pub nav_cause: Option<&'static std::panic::Location<'static>>,
     /// Back / forward over pages (`crate::nav_history`).
     pub nav_history: crate::nav_history::NavHistory<NavId>,
     pub ir_view: IrViewState,
@@ -54,6 +56,7 @@ impl WorkspaceUi {
         let mut ws = Self {
             project,
             nav,
+            nav_cause: None,
             nav_history: Default::default(),
             ir_view: IrViewState::default(),
             memory_view: MemoryViewState::default(),
@@ -69,6 +72,31 @@ impl WorkspaceUi {
         };
         ws.apply_prefs(prefs);
         ws
+    }
+
+    /// Switches the page and records the call site, so the page-change log names what fired
+    /// a switch (#305).
+    #[track_caller]
+    pub fn go_to(&mut self, page: NavId) {
+        if page != self.nav {
+            self.nav_cause = Some(std::panic::Location::caller());
+        }
+        self.nav = page;
+    }
+
+    /// The page-change log line for this frame, or `None` when the page stayed. Clears the
+    /// recorded cause.
+    pub fn take_page_change(&mut self, was: NavId) -> Option<String> {
+        let cause = self.nav_cause.take();
+        (was != self.nav).then(|| match cause {
+            Some(at) => format!(
+                "page {was:?} -> {:?} (from {}:{})",
+                self.nav,
+                at.file(),
+                at.line()
+            ),
+            None => format!("page {was:?} -> {:?} (no recorded cause)", self.nav),
+        })
     }
 
     pub fn production(
@@ -218,6 +246,25 @@ mod tests {
         assert!(ws.console_flash.is_none());
         assert!(!ws.focus_chat_composer);
         assert!(ws.memory_view.chosen_target.is_none());
+    }
+
+    #[test]
+    fn a_page_change_logs_the_line_that_made_it() {
+        let mut ws = workspace();
+        let from = ws.nav;
+        ws.go_to(NavId::IrGraph);
+        let at = line!() + 1;
+        ws.go_to(NavId::Console);
+        let line = ws.take_page_change(from).unwrap();
+        assert!(line.contains("-> Console (from "), "{line}");
+        assert!(
+            line.ends_with(&format!(":{at})")),
+            "the caller's line: {line}"
+        );
+        assert_eq!(ws.take_page_change(NavId::Console), None, "the page stayed");
+        ws.nav = NavId::Facts;
+        let line = ws.take_page_change(NavId::Console).unwrap();
+        assert!(line.ends_with("(no recorded cause)"), "{line}");
     }
 
     #[test]
