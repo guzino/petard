@@ -345,13 +345,24 @@ fn mcp_args_hide_url_credentials_bearer_headers_and_jwts() {
         "Bearer xyz",
         jwt,
         "https://example.com/plain",
+        "X-Api-Key: HDRVAL",
+        "token:TOKVAL",
+        "-pMYPASS",
+        "Server=db.local;User Id=sa;Password=CONNVAL;",
+        "-p8080",
     ]
     .iter()
     .map(|s| s.to_string())
     .collect();
     let out = index::redact_args(&args).join(" ");
-    for secret in ["PASS", "abc.def.ghi", "xyz", "eyJhbGci", "sslkey"] {
+    for secret in [
+        "PASS", "abc.def.ghi", "xyz", "eyJhbGci", "sslkey", "HDRVAL", "TOKVAL", "MYPASS",
+        "CONNVAL",
+    ] {
         assert!(!out.contains(secret), "{secret}: {out}");
+    }
+    for kept in ["X-Api-Key:", "Server=db.local;User Id=sa;Password=", "-p8080"] {
+        assert!(out.contains(kept), "{kept}: {out}");
     }
     assert!(out.contains("postgresql://db.local:5432/app"), "{out}");
     assert!(out.contains("https://example.com/plain"), "{out}");

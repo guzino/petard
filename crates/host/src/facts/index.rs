@@ -862,13 +862,50 @@ fn redact_embedded_url(a: &str) -> Option<String> {
     (clean != url).then(|| format!("{}{clean}{}", &a[..start], &a[end..]))
 }
 
+/// `Server=db;User Id=sa;Password=V;`: each `key=value` part whose key looks secret.
+fn redact_connection_string(a: &str) -> Option<String> {
+    if !a.contains(';') || !a.contains('=') {
+        return None;
+    }
+    let mut changed = false;
+    let parts: Vec<String> = a
+        .split(';')
+        .map(|part| match part.split_once('=') {
+            Some((k, _)) if looks_secret(k) => {
+                changed = true;
+                format!("{k}={REDACTED}")
+            }
+            _ => part.to_string(),
+        })
+        .collect();
+    changed.then(|| parts.join(";"))
+}
+
+/// A short flag with its value attached, the way `mysql -pPASS` takes a password. A number
+/// (`-p8080`, `-p22`) is a port and stays.
+fn attached_password(a: &str) -> bool {
+    a.strip_prefix("-p").is_some_and(|v| {
+        !v.is_empty() && !v.starts_with('-') && !v.chars().all(|c| c.is_ascii_digit())
+    })
+}
+
 pub(crate) fn redact_args(args: &[String]) -> Vec<String> {
     let mut out = Vec::with_capacity(args.len());
     let mut prev_secret_flag = false;
     for a in args {
         let lower = a.to_ascii_lowercase();
-        let red = if let Some((k, _)) = a.split_once('=').filter(|(k, _)| looks_secret(k)) {
+        let header = a
+            .split_once(':')
+            .filter(|(k, v)| !k.contains(' ') && !v.starts_with("//") && looks_secret(k));
+        let red = if let Some(clean) = redact_connection_string(a) {
+            clean
+        } else if let Some((k, _)) = a.split_once('=').filter(|(k, _)| looks_secret(k)) {
             format!("{k}={REDACTED}")
+        } else if let Some((k, _)) = header {
+            // `X-Api-Key: V`, `token:V`
+            format!("{k}: {REDACTED}")
+        } else if attached_password(a) {
+            format!("-p{REDACTED}")
         } else if lower.contains("bearer") || lower.contains("authorization") {
             match a.split_once(':') {
                 Some((k, _)) if !k.contains(' ') => format!("{k}: {REDACTED}"),
