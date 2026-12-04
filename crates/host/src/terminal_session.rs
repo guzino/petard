@@ -17,7 +17,9 @@ use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::io::AsyncWriteExt;
-use tokio::process::ChildStdin;
+
+/// Where a session's input goes: the command's stdin pipe, or its pseudo-terminal.
+pub type Input = Box<dyn tokio::io::AsyncWrite + Send + Unpin>;
 use tokio::sync::watch;
 
 pub const INPUT_TOOL_NAME: &str = "terminal_input";
@@ -151,7 +153,7 @@ pub struct Session {
     cwd: String,
     started_unix_ms: u64,
     group: Option<u32>,
-    stdin: tokio::sync::Mutex<Option<ChildStdin>>,
+    stdin: tokio::sync::Mutex<Option<Input>>,
     transcript: Mutex<Transcript>,
     /// Scrubbed from everything served. Starts with the spawn's tokens; a person's
     /// answer to a secret prompt joins it, so an echo of it never reaches the agent.
@@ -164,6 +166,9 @@ pub struct Session {
     /// The project's prompt policy, shared with the store so a change applies to running
     /// sessions. Unset until the session joins a store.
     policy: std::sync::OnceLock<Arc<RwLock<Policy>>>,
+    /// The pseudo-terminal the command runs in (unix), unset for a piped one.
+    #[cfg(unix)]
+    pty: std::sync::OnceLock<crate::terminal::pty::PtyMaster>,
 }
 
 impl Session {
@@ -173,7 +178,7 @@ impl Session {
         command: String,
         cwd: String,
         group: Option<u32>,
-        stdin: Option<ChildStdin>,
+        stdin: Option<Input>,
         secrets: Vec<String>,
     ) -> Self {
         let started_unix_ms = SystemTime::now()
@@ -195,11 +200,39 @@ impl Session {
             stop_requested: AtomicBool::new(false),
             readers_open: AtomicUsize::new(0),
             policy: std::sync::OnceLock::new(),
+            #[cfg(unix)]
+            pty: std::sync::OnceLock::new(),
         }
+    }
+
+    /// Marks the session as running in `pty`: its echo state tells a secret prompt, and
+    /// end of input is Ctrl+D.
+    #[cfg(unix)]
+    pub(crate) fn set_pty(&self, pty: crate::terminal::pty::PtyMaster) {
+        let _ = self.pty.set(pty);
+    }
+
+    fn is_pty(&self) -> bool {
+        #[cfg(unix)]
+        return self.pty.get().is_some();
+        #[cfg(not(unix))]
+        return false;
+    }
+
+    /// The command turned echo off in line mode, as `getpass` and `read -s` do: it is
+    /// reading a secret, whatever the prompt says.
+    fn reading_secret(&self) -> bool {
+        #[cfg(unix)]
+        return self.pty.get().is_some_and(|p| p.reading_secret());
+        #[cfg(not(unix))]
+        return false;
     }
 
     /// Why this prompt must be answered by a person: the built-in rules, then the project's.
     pub(crate) fn needs_human(&self, context: &str) -> Option<&'static str> {
+        if self.reading_secret() {
+            return Some("secret");
+        }
         match self.policy.get() {
             Some(policy) => policy
                 .read()
@@ -273,7 +306,7 @@ impl Session {
 
     /// A person's input is a secret when they marked it hidden or the prompt asks for one.
     pub(crate) fn human_input_is_secret(&self, marked: bool) -> bool {
-        marked || needs_human(&self.prompt_context()) == Some("secret")
+        marked || self.reading_secret() || needs_human(&self.prompt_context()) == Some("secret")
     }
 
     fn scrub(&self, text: &str) -> String {
@@ -386,6 +419,11 @@ impl Session {
         if self.exit_status().is_some() {
             anyhow::bail!("the command has already exited");
         }
+        // A person's answer to a secret prompt is scrubbed from all output, the terminal's
+        // echo included. Checked before writing: the command may turn echo back on after.
+        if !record && self.human_input_is_secret(false) {
+            self.add_secret(input);
+        }
         let mut stdin = self.stdin.lock().await;
         let pipe = stdin
             .as_mut()
@@ -400,13 +438,20 @@ impl Session {
         }
         if !input.is_empty() || !close {
             pipe.write_all(line.as_bytes()).await?;
-            pipe.flush().await?;
         }
+        if close && self.is_pty() {
+            // A terminal has no stdin to close: Ctrl+D at the start of a line ends input.
+            pipe.write_all(b"\x04").await?;
+        }
+        pipe.flush().await?;
         {
             let mut t = self.transcript();
             t.answered = true;
             if record {
-                t.push(Stream::In, line);
+                // A terminal echoes what the agent typed; a pipe shows nothing.
+                if !self.is_pty() {
+                    t.push(Stream::In, line);
+                }
             } else {
                 t.push(Stream::In, "[input provided by user]\n".into());
             }
