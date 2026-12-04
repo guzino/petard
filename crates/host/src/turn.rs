@@ -6481,15 +6481,31 @@ mod needs_you_tests {
         let (code, got) = route("GET", json!({})).await;
         assert_eq!(code, 200);
         assert_eq!(got["all_prompts"], false, "{got}");
-        let (code, got) = route("POST", json!({ "phrases": 3 })).await;
+        assert_eq!(got["set"], false, "{got}");
+        let (code, got) = route("POST", json!({ "project_id": "p", "phrases": 3 })).await;
         assert_eq!(code, 400, "{got}");
-        let (code, got) = route(
-            "POST",
-            json!({ "all_prompts": true, "phrases": [" Deploy "] }),
-        )
-        .await;
+        let wanted = json!({ "all_prompts": true, "phrases": [" Deploy "] });
+        let (code, got) = route("POST", wanted.clone()).await;
+        assert_eq!(code, 400, "the project must be named: {got}");
+        let mut elsewhere = wanted.clone();
+        elsewhere["project_id"] = json!("other");
+        let (code, got) = route("POST", elsewhere).await;
+        assert_eq!(code, 409, "a save meant for another project: {got}");
+        assert!(!store.policy_set(&dir));
+        let mut here = wanted;
+        here["project_id"] = json!("p");
+        let (code, got) = route("POST", here).await;
         assert_eq!(code, 200, "{got}");
         assert_eq!(got["phrases"], json!(["deploy"]));
+        assert_eq!(got["set"], true, "{got}");
+        let (_, listed) =
+            crate::terminal_session::handle(&state, "GET", "/terminal/sessions", "", &json!({}))
+                .await;
+        assert_eq!(listed["policy_set"], true, "{listed}");
+        assert!(
+            !dir.join(".petard").exists(),
+            "nothing is written into the project"
+        );
 
         #[cfg(windows)]
         let command = "set /p PETARD_PN=Name? & call echo got %PETARD_PN%";

@@ -2510,7 +2510,34 @@ impl PetardApp {
         self.review_view.context.poll(ctx, context_visible);
         let terminal_visible = self.review_view.dock.is_open()
             && self.review_view.dock.active == dock::DockTab::Terminal;
+        // The Terminal tab follows the host's project; the app keeps each project's policy.
+        let host_project = self
+            .status
+            .lock()
+            .ok()
+            .and_then(|s| s.host.as_ref()?.project.as_ref().map(|p| p.id.clone()))
+            .filter(|id| !id.is_empty());
+        let stored = host_project.as_ref().and_then(|id| {
+            self.settings
+                .get()
+                .projects
+                .terminal_policies
+                .get(id)
+                .cloned()
+        });
+        self.review_view
+            .terminal
+            .set_project(host_project.as_deref(), stored);
         self.review_view.terminal.poll(ctx, terminal_visible);
+        if let Some((id, policy)) = self.review_view.terminal.take_saved_policy() {
+            self.settings.update(|s| {
+                if policy == settings::TerminalPolicy::default() {
+                    s.projects.terminal_policies.remove(&id);
+                } else {
+                    s.projects.terminal_policies.insert(id, policy);
+                }
+            });
+        }
         let review_actions = review::show_review_panel(
             ctx,
             t,

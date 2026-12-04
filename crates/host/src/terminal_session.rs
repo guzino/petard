@@ -562,8 +562,10 @@ fn ends_with_counter(line: &str) -> bool {
 /// A project's own prompt rules (#293), on top of [`needs_human`]. They only add prompts
 /// that need a person: secrets, host keys and destructive confirmations always do.
 ///
-/// Set by a person through `POST /terminal/policy` (never an agent tool) and kept in
-/// `.petard/terminal_policy.json` under the project.
+/// Set by a person through `POST /terminal/policy` (never an agent tool). The host keeps it
+/// in memory only: any file in the sandbox is one the agent's shell can rewrite. The
+/// desktop app keeps the person's copy and sends it again when the host reports none set
+/// (after a restart).
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Policy {
@@ -628,30 +630,6 @@ impl Policy {
             phrases,
         })
     }
-
-    fn path(project: &Path) -> PathBuf {
-        project.join(".petard").join("terminal_policy.json")
-    }
-
-    /// The saved policy, or the default when there is none or it does not parse.
-    fn load(project: &Path) -> Self {
-        std::fs::read_to_string(Self::path(project))
-            .ok()
-            .and_then(|text| serde_json::from_str::<Value>(&text).ok())
-            .and_then(|v| Self::from_body(&v).ok())
-            .unwrap_or_default()
-    }
-
-    fn save(&self, project: &Path) -> anyhow::Result<()> {
-        let path = Self::path(project);
-        if let Some(dir) = path.parent() {
-            std::fs::create_dir_all(dir)?;
-        }
-        let tmp = path.with_extension("json.tmp");
-        std::fs::write(&tmp, serde_json::to_vec_pretty(self)?)?;
-        std::fs::rename(&tmp, &path)?;
-        Ok(())
-    }
 }
 
 /// Why a prompt must be answered by a person, or `None` when the agent may answer it.
@@ -702,13 +680,16 @@ pub fn needs_human(context: &str) -> Option<&'static str> {
     }
 }
 
+/// A project's policy, shared by its sessions so a change reaches running ones.
+type SharedPolicy = Arc<RwLock<Policy>>;
+
 /// Every terminal session the host started, scoped by project.
 #[derive(Default)]
 pub struct Store {
     sessions: Mutex<Vec<Arc<Session>>>,
     next: AtomicU64,
-    /// Each project's prompt policy, loaded on first use.
-    policies: Mutex<std::collections::HashMap<PathBuf, Arc<RwLock<Policy>>>>,
+    /// Each project's prompt policy, and whether a person set it in this host run.
+    policies: Mutex<std::collections::HashMap<PathBuf, (SharedPolicy, bool)>>,
 }
 
 impl Store {
@@ -724,17 +705,27 @@ impl Store {
     pub fn policy(&self, project: &Path) -> Arc<RwLock<Policy>> {
         let mut all = self.policies.lock().unwrap_or_else(|e| e.into_inner());
         Arc::clone(
-            all.entry(project.to_path_buf())
-                .or_insert_with(|| Arc::new(RwLock::new(Policy::load(project)))),
+            &all.entry(project.to_path_buf())
+                .or_insert_with(|| (Arc::new(RwLock::new(Policy::default())), false))
+                .0,
         )
     }
 
-    /// Saves the project's policy and applies it to its sessions, running ones included.
-    pub fn set_policy(&self, project: &Path, policy: Policy) -> anyhow::Result<()> {
-        policy.save(project)?;
+    /// Whether a person set the project's policy in this host run. Until then only the
+    /// built-in rules apply.
+    pub fn policy_set(&self, project: &Path) -> bool {
+        let all = self.policies.lock().unwrap_or_else(|e| e.into_inner());
+        all.get(project).is_some_and(|(_, set)| *set)
+    }
+
+    /// Applies the project's policy to its sessions, running ones included.
+    pub fn set_policy(&self, project: &Path, policy: Policy) {
         let shared = self.policy(project);
         *shared.write().unwrap_or_else(|e| e.into_inner()) = policy;
-        Ok(())
+        let mut all = self.policies.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(entry) = all.get_mut(project) {
+            entry.1 = true;
+        }
     }
 
     /// Adds `session`, dropping the project's oldest finished sessions past the limit.
@@ -776,6 +767,7 @@ fn policy_json(store: &Store, project: &Path) -> Value {
         "ok": true,
         "all_prompts": policy.all_prompts,
         "phrases": policy.phrases,
+        "set": store.policy_set(project),
         "always": ["secret", "host_key", "destructive"],
     })
 }
@@ -917,10 +909,11 @@ pub async fn handle(
     query: &str,
     body: &Value,
 ) -> (u16, Value) {
-    let (store, root) = {
+    let (store, root, project_id) = {
         let st = state.lock().await;
         let root = crate::workspace_fs::require_project_root(st.project.as_ref());
-        (Arc::clone(&st.terminal_sessions), root)
+        let id = st.project.as_ref().map(|p| p.id.clone());
+        (Arc::clone(&st.terminal_sessions), root, id)
     };
     let root = match root {
         Ok(root) => root,
@@ -930,16 +923,27 @@ pub async fn handle(
         // A person's setting: this route is HTTP-only, never an agent tool.
         return match method {
             "GET" => (200, policy_json(&store, &root)),
-            "POST" => match Policy::from_body(body) {
-                Ok(policy) => match store.set_policy(&root, policy) {
-                    Ok(()) => (200, policy_json(&store, &root)),
-                    Err(e) => (
-                        500,
-                        json!({ "ok": false, "error": format!("could not save the policy: {e}") }),
-                    ),
-                },
-                Err(e) => (400, json!({ "ok": false, "error": e })),
-            },
+            "POST" => {
+                // Named by the sender, so a save from a view of another project (the app
+                // switched meanwhile) cannot land here.
+                match body.get("project_id").and_then(Value::as_str) {
+                    None => return (400, json!({ "ok": false, "error": "project_id required" })),
+                    Some(id) if Some(id) != project_id.as_deref() => {
+                        return (
+                            409,
+                            json!({ "ok": false, "error": "the sandbox has another project open" }),
+                        )
+                    }
+                    Some(_) => {}
+                }
+                match Policy::from_body(body) {
+                    Ok(policy) => {
+                        store.set_policy(&root, policy);
+                        (200, policy_json(&store, &root))
+                    }
+                    Err(e) => (400, json!({ "ok": false, "error": e })),
+                }
+            }
             _ => (405, json!({ "ok": false, "error": "method not allowed" })),
         };
     }
@@ -953,7 +957,14 @@ pub async fn handle(
     };
     if id.is_empty() {
         return match method {
-            "GET" => (200, json!({ "ok": true, "sessions": store.list(&root) })),
+            "GET" => (
+                200,
+                json!({
+                    "ok": true,
+                    "sessions": store.list(&root),
+                    "policy_set": store.policy_set(&root),
+                }),
+            ),
             _ => (405, json!({ "ok": false, "error": "method not allowed" })),
         };
     }
@@ -1169,18 +1180,12 @@ mod tests {
         }
     }
 
-    /// A saved policy applies to the project's running sessions at once, survives a new
-    /// store (a host restart), and never reaches another project.
+    /// A policy applies to the project's running sessions at once and never reaches
+    /// another project. It lives in memory only: nothing in the project tree can set it,
+    /// and a new store (a host restart) starts unset, at the built-in rules.
     #[test]
-    fn a_saved_policy_reaches_running_sessions_and_persists() {
-        let dir = std::env::temp_dir().join(format!(
-            "petard-terminal-policy-{}-{}",
-            std::process::id(),
-            SEQ_FOR_TESTS.fetch_add(1, Ordering::SeqCst)
-        ));
-        let (a, b) = (dir.join("a"), dir.join("b"));
-        std::fs::create_dir_all(&a).unwrap();
-        std::fs::create_dir_all(&b).unwrap();
+    fn a_set_policy_reaches_running_sessions_and_stays_out_of_the_sandbox() {
+        let (a, b) = (Path::new("/p/a"), Path::new("/p/b"));
         let store = Store::default();
         let session = |project: &Path| {
             let s = Arc::new(Session::new(
@@ -1195,34 +1200,27 @@ mod tests {
             store.insert(Arc::clone(&s));
             s
         };
-        let running = session(&a);
-        let other = session(&b);
+        let running = session(a);
+        let other = session(b);
         let ask = "Publish 1.2.0 to the registry? [y/N]";
         assert_eq!(running.needs_human(ask), None);
+        assert!(!store.policy_set(a));
 
         let policy = Policy::from_body(&json!({ "phrases": ["publish"] })).unwrap();
-        store.set_policy(&a, policy.clone()).unwrap();
+        store.set_policy(a, policy.clone());
+        assert!(store.policy_set(a));
+        assert!(!store.policy_set(b));
         assert_eq!(
             running.needs_human(ask),
             Some("project_rule"),
             "applies live"
         );
         assert_eq!(other.needs_human(ask), None, "per project");
-        assert!(a.join(".petard/terminal_policy.json").is_file());
 
         let restarted = Store::default();
-        assert_eq!(*restarted.policy(&a).read().unwrap(), policy);
-        assert_eq!(*restarted.policy(&b).read().unwrap(), Policy::default());
-        // A file that does not parse falls back to the built-in rules.
-        std::fs::write(a.join(".petard/terminal_policy.json"), "{not json").unwrap();
-        assert_eq!(
-            *Store::default().policy(&a).read().unwrap(),
-            Policy::default()
-        );
-        let _ = std::fs::remove_dir_all(&dir);
+        assert!(!restarted.policy_set(a), "the app sends it again");
+        assert_eq!(*restarted.policy(a).read().unwrap(), Policy::default());
     }
-
-    static SEQ_FOR_TESTS: AtomicU64 = AtomicU64::new(0);
 
     #[test]
     fn the_store_scopes_sessions_by_project_and_prunes_finished_ones() {
