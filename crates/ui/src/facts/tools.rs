@@ -257,11 +257,20 @@ pub fn mcp_server_state<'a>(
 ) -> (McpServerState, Vec<&'a ToolEntryDto>) {
     let server_id = format!("tool:mcp:{}", mcp.name);
     let label = format!("MCP: {}", mcp.name);
-    let state = match tools.iter().find(|x| x.id == server_id) {
-        Some(e) if e.attached && e.health == ToolHealth::Offline => McpServerState::Failing,
-        Some(e) if e.attached => McpServerState::Running,
-        _ => McpServerState::NotStarted,
+    // The host's per-config view when the UI has it (`apply_mcp_runs`), else the catalog.
+    let state = match mcp.health.as_str() {
+        "running" => McpServerState::Running,
+        "error" => McpServerState::Failing,
+        "not_started" => McpServerState::NotStarted,
+        _ => match tools.iter().find(|x| x.id == server_id) {
+            Some(e) if e.attached && e.health == ToolHealth::Offline => McpServerState::Failing,
+            Some(e) if e.attached => McpServerState::Running,
+            _ => McpServerState::NotStarted,
+        },
     };
+    if state == McpServerState::NotStarted {
+        return (state, Vec::new());
+    }
     let own = tools
         .iter()
         .filter(|x| x.id != server_id && x.provider_label == label)
@@ -285,15 +294,20 @@ pub fn draw_mcp_server_detail(
 ) {
     let (state, own) = mcp_server_state(mcp, tools);
     let startable = mcp_server_startable(mcp);
-    ui.horizontal_wrapped(|ui| {
-        ui.spacing_mut().item_spacing = Vec2::new(8.0, 4.0);
-        ui.label(
+    // The name on its own line, cut to the column; a wrapped row cannot truncate it.
+    ui.add(
+        egui::Label::new(
             RichText::new(&mcp.name)
                 .monospace()
                 .strong()
                 .size(14.0)
                 .color(t.ink),
-        );
+        )
+        .truncate(),
+    );
+    ui.add_space(4.0);
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing = Vec2::new(8.0, 4.0);
         badge_pill(ui, t.bg_elevated, t.muted, mcp.origin.badge());
         let (fill, fg, text) = match state {
             McpServerState::Running => (t.ok.gamma_multiply(0.16), t.ok, "Running"),
@@ -308,11 +322,14 @@ pub fn draw_mcp_server_detail(
     });
 
     ui.add_space(4.0);
-    ui.label(
-        RichText::new(&mcp.rel_path)
-            .monospace()
-            .size(11.0)
-            .color(t.muted),
+    ui.add(
+        egui::Label::new(
+            RichText::new(&mcp.rel_path)
+                .monospace()
+                .size(11.0)
+                .color(t.muted),
+        )
+        .wrap(),
     );
 
     ui.add_space(6.0);
@@ -339,10 +356,23 @@ pub fn draw_mcp_server_detail(
             ui.add_space(6.0);
             let running = state != McpServerState::NotStarted;
             if running || startable {
-                let clicked = if running {
-                    widgets::themed_secondary_button(ui, t, "Stop server", true).clicked()
-                } else {
-                    widgets::themed_primary_button(ui, t, "Start server", true).clicked()
+                // While a request is on its way the button says so and takes no click.
+                let ready = !mcp.pending;
+                let clicked = match (running, ready) {
+                    (true, true) => {
+                        widgets::themed_secondary_button(ui, t, "Stop server", true).clicked()
+                    }
+                    (true, false) => {
+                        widgets::themed_secondary_button(ui, t, "Stopping…", false);
+                        false
+                    }
+                    (false, true) => {
+                        widgets::themed_primary_button(ui, t, "Start server", true).clicked()
+                    }
+                    (false, false) => {
+                        widgets::themed_primary_button(ui, t, "Starting…", false);
+                        false
+                    }
                 };
                 if clicked {
                     actions.push(FactsAction::SetMcpServer {
@@ -417,12 +447,18 @@ pub fn draw_mcp_server_detail(
             if mcp.env_keys.is_empty() {
                 ui.label(RichText::new("None").size(11.5).color(t.muted));
             } else {
-                ui.horizontal_wrapped(|ui| {
-                    ui.spacing_mut().item_spacing = Vec2::new(6.0, 4.0);
-                    for key in &mcp.env_keys {
-                        badge_pill(ui, t.bg_elevated, t.ink, &format!("{key}=[REDACTED]"));
-                    }
-                });
+                // One line per key, cut to the column: many or long keys never widen the page.
+                for key in &mcp.env_keys {
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(format!("{key}=[REDACTED]"))
+                                .monospace()
+                                .size(11.0)
+                                .color(t.ink),
+                        )
+                        .truncate(),
+                    );
+                }
             }
         });
 }
@@ -452,6 +488,34 @@ pub fn badge_pill(ui: &mut Ui, fill: Color32, fg: Color32, text: &str) {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn a_server_page_with_long_fields_and_many_keys_stays_inside_its_column() {
+        let mut mcp = server();
+        mcp.name = "a-very-long-server-name-that-keeps-going-and-going".into();
+        mcp.rel_path = "some/deeply/nested/folder/structure/.cursor/mcp.json".into();
+        mcp.args = vec!["--a-very-long-argument-without-spaces-0123456789abcdef".into()];
+        mcp.env_keys = (0..25)
+            .map(|i| format!("A_RATHER_LONG_ENVIRONMENT_KEY_{i}"))
+            .collect();
+        for width in [300.0_f32, 360.0] {
+            let ctx = egui::Context::default();
+            let t = Tokens::default();
+            let mut used = 0.0;
+            for _ in 0..2 {
+                let _ = ctx.run(egui::RawInput::default(), |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        let mut actions = Vec::new();
+                        ui.allocate_ui(Vec2::new(width, 4000.0), |ui| {
+                            draw_mcp_server_detail(ui, &t, &mcp, &[], &mut actions);
+                            used = ui.min_rect().width();
+                        });
+                    });
+                });
+            }
+            assert!(used <= width + 0.5, "{width}: the page grew to {used}");
+        }
+    }
 
     fn server() -> McpServerEntryDto {
         serde_json::from_value(json!({

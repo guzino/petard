@@ -470,6 +470,55 @@ pub struct McpServerEntryDto {
     /// only the config the person saw (#165).
     #[serde(default)]
     pub fingerprint: String,
+    /// A Start or Stop is on its way (UI only): the button waits for the reply.
+    #[serde(skip)]
+    pub pending: bool,
+}
+
+/// One row of `GET /facts/mcp/servers` (#165): whether a server from one config file runs.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+pub struct McpRunDto {
+    #[serde(default)]
+    pub name: String,
+    #[serde(default)]
+    pub rel_path: String,
+    #[serde(default)]
+    pub started: bool,
+    #[serde(default)]
+    pub in_config: bool,
+    /// `not_started`, `running` or `error`.
+    #[serde(default)]
+    pub health: String,
+    #[serde(default)]
+    pub tools: Vec<String>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct McpServersReply {
+    #[serde(default)]
+    pub servers: Vec<McpRunDto>,
+}
+
+/// Applies the host's per-config run state to the listed servers, so a server name used in
+/// two configs shows Running only on the one that was started, and lists running servers
+/// whose config entry is gone.
+pub fn apply_mcp_runs(idx: &mut FactsIndexDto, runs: &[McpRunDto]) {
+    for m in &mut idx.mcp_servers {
+        let run = runs
+            .iter()
+            .find(|r| r.in_config && r.name == m.name && r.rel_path == m.rel_path);
+        m.health = run.map_or("not_started", |r| r.health.as_str()).to_string();
+    }
+    for r in runs.iter().filter(|r| r.started && !r.in_config) {
+        idx.mcp_servers.push(McpServerEntryDto {
+            id: format!("mcp:running:{}", r.name),
+            name: r.name.clone(),
+            rel_path: "(no longer in the config)".into(),
+            transport: "stdio".into(),
+            health: r.health.clone(),
+            ..Default::default()
+        });
+    }
 }
 
 /// A running server whose config entry was renamed or removed still has a catalog entry
