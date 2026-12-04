@@ -271,18 +271,26 @@ pub fn draw_agents_page(
     let page_rect = egui::Rect::from_min_size(ui.cursor().min, ui.available_size());
     let outer = page_rect.shrink(layout::PAGE_PAD);
     let outer_w = outer.width().max(1.0);
-    let top_bar_rect = egui::Rect::from_min_size(outer.min, Vec2::new(outer_w, layout::HEADER_H));
-    let well_top = (top_bar_rect.bottom() + layout::TOP_BAR_GAP).min(outer.bottom());
-    let well_rect = egui::Rect::from_min_max(
-        egui::pos2(outer.left(), well_top),
-        egui::pos2(outer.right(), outer.bottom().max(well_top + 1.0)),
-    );
-    // Workspace island: borderless `#08090D` well with symmetric `R_ISLAND` corners. Separation
-    // comes from tonal contrast alone (no stroke, no corner masks painted over the backdrop).
+    // Workspace island: borderless `#08090D` well with symmetric `R_ISLAND` corners, full page
+    // height like every other page's island. The header row sits inside its top edge, padded
+    // like the side dock's header so the two rows line up. Separation comes from tonal
+    // contrast alone (no stroke, no corner masks painted over the backdrop).
+    let well_rect = outer;
     ui.painter()
         .rect_filled(well_rect, palette::R_ISLAND, palette::WELL_BG);
-
-    let content = well_rect.shrink2(Vec2::new(0.0, 0.0));
+    let header_left = well_rect.left() + crate::shell::ISLAND_HEADER_INSET_X;
+    let header_top =
+        (well_rect.top() + crate::shell::ISLAND_HEADER_INSET_TOP).min(well_rect.bottom());
+    let top_bar_rect = egui::Rect::from_min_size(
+        egui::pos2(header_left, header_top),
+        Vec2::new(
+            (outer_w - 2.0 * crate::shell::ISLAND_HEADER_INSET_X).max(1.0),
+            layout::HEADER_H,
+        ),
+    );
+    let content_top = top_bar_rect.bottom().min(well_rect.bottom() - 1.0);
+    let content =
+        egui::Rect::from_min_max(egui::pos2(well_rect.left(), content_top), well_rect.max);
     let page_w = content.width().max(1.0);
     let page_h = content.height().max(1.0);
     let tier = layout::tier(page_w);
@@ -405,7 +413,7 @@ pub fn draw_agents_page(
         tabs,
         popup_open: view.active_popup.is_some(),
     };
-    // 1. Multi-Agent Top Bar directly on the outer shell backdrop ABOVE the `#08090D` well.
+    // 1. Multi-Agent Top Bar inside the top edge of the `#08090D` well.
     let header_action = region(ui, top_bar_rect, 0.0, |ui| header::show(ui, t, &hm).0);
     match header_action {
         Some(header::HeaderAction::InitChat) | Some(header::HeaderAction::New) => {
@@ -2288,8 +2296,13 @@ mod tests {
             );
             let pad = layout::PAGE_PAD;
             let expected_well = egui::Rect::from_min_max(
-                egui::Pos2::new(pad, pad + layout::HEADER_H + layout::TOP_BAR_GAP),
+                egui::Pos2::new(pad, pad),
                 egui::Pos2::new(size.x - pad, size.y - pad),
+            );
+            assert_eq!(
+                palette::R_ISLAND,
+                egui::CornerRadius::same(crate::shell::ISLAND_RADIUS),
+                "the chat island shares the other islands' corners"
             );
             assert_eq!(
                 islands,

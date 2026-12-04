@@ -84,8 +84,8 @@ color slightly dimmed (alpha ~170).
 | --- | --- | --- |
 | `shell::CONTROL_HEIGHT` | 27 pt | Every single-line control: buttons, inputs, dropdowns, steppers, segmented tracks, chat header tabs, composer pills. |
 | `shell::CONTROL_RADIUS` (= `R_CTRL`) | 7 pt | Controls. Nested segments/rows inside a control use `CONTROL_RADIUS - 1`. |
-| `shell::ISLAND_RADIUS` | 8 pt | Content islands, modal shells. |
-| `palette::R_ISLAND` | 12 pt | Agents chat island. |
+| `shell::ISLAND_RADIUS` (= `R_ISLAND`) | 8 pt | Content islands (the Agents chat island too), modal shells. |
+| `shell::ISLAND_HEADER_INSET_X` / `_TOP` | 8 / 4 pt | A header row at the top of an island (chat header, side dock header). |
 | `palette::R_CARD` | 10 pt | Cards, tool-call and thought rows. |
 | `palette::R_CHIP` | 5 pt | Small badges and chips. |
 | Summary row height | 33 pt (`timeline::SUMMARY_ROW_H`) | Collapsible thought rows and the tool-call group share one height, radius and 12 pt padding. |
@@ -244,7 +244,12 @@ text), the `…` glyph is allowed instead. Copy is plain English: "Opened ir.rs:
   its own tab, which shows that agent's chat (its task, every tool call, its report) in the
   normal stream; the tab stays after the agent finishes. The agent cards in the Coordinator's
   reply have an **Open chat** ghost button that switches to that tab.
-- **Chat island:** borderless, symmetric `R_ISLAND` corners, content clipped to the island.
+- **Panel alignment:** every page island and the side dock's top island start at the same top
+  edge and end at the same bottom edge. A panel's header row sits inside its top island, never
+  above it on the shell backdrop. The chat header and the dock header use the same
+  `ISLAND_HEADER_INSET_X` / `_TOP` padding, so the two rows line up.
+- **Chat island:** borderless, symmetric `R_ISLAND` corners (the shared 8 pt island radius),
+  full page height with the header row inside its top edge, content clipped to the island.
   Matching fade scrims at both scroll edges: top (inset from the rounded corners) once scrolled
   down, bottom (just above the composer) whenever more transcript is below.
 - **Collapsible rows:** thought rounds and the tool-call group share `SUMMARY_ROW_H`.
@@ -267,8 +272,8 @@ text), the `…` glyph is allowed instead. Copy is plain English: "Opened ir.rs:
   glyph (one rounded square with `+` over `-`). A tab's only badge is an
   attention dot cut out of the icon's top-right corner: violet when changes wait for review,
   breathing while they are unseen. Clicking a tab icon opens the dock on that tab.
-  Open, a header shows only the open tab (icon + title, raised with the control border, status
-  dot) above the tab body, with Expand and Collapse on the right. The other tabs are switched
+  Open, a header row inside the tab's top island shows only the open tab (icon + title, raised
+  with the control border, status dot), with Expand and Collapse on the right. The other tabs are switched
   from the title bar, so the header doesn't repeat them.
   Tabs never draw their own expand/collapse or title chrome. `Ctrl+Alt+B` toggles the dock; the
   mode, width and active tab persist. A new tab adds a `DockTab` variant, its icon, its body and

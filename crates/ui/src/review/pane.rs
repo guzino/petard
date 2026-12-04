@@ -171,13 +171,12 @@ pub fn show_review_panel(
                 ui.allocate_ui_with_layout(avail, Layout::top_down(Align::Min), |ui| {
                     ui.set_min_size(avail);
                     ui.set_max_width(avail.x);
-                    // Exact gaps: the strip and its gap mirror the chat header row.
+                    // The header sits inside the top island, like the page headers.
                     ui.spacing_mut().item_spacing.y = 0.0;
-                    draw_dock_tab_strip(ui, t, state, projection.as_ref());
                     if state.dock.active == crate::dock::DockTab::Context {
-                        draw_open_context_body(ui, t, state, &mut actions);
+                        draw_open_context_body(ui, t, state, projection.as_ref(), &mut actions);
                     } else if state.dock.active == crate::dock::DockTab::Terminal {
-                        draw_open_terminal_body(ui, t, state);
+                        draw_open_terminal_body(ui, t, state, projection.as_ref());
                     } else {
                         draw_open_review_body(
                             ui,
@@ -261,7 +260,7 @@ fn draw_drawer_overlay(
                     let inner_h = (body_h - 12.0).max(120.0);
                     ui.set_min_size(Vec2::new(inner_w, inner_h));
                     ui.set_max_width(inner_w);
-                    draw_dock_tab_strip(ui, t, state, projection);
+                    ui.spacing_mut().item_spacing.y = 0.0;
                     draw_open_review_body(
                         ui,
                         t,
@@ -376,7 +375,8 @@ fn review_rail_badges(
     }
 }
 
-/// Dock tab strip above the open Review tab (status dot on the Review tab).
+/// Dock header row at the top of the open tab's top island (status dot on the Review tab),
+/// padded like the chat header so the two rows line up.
 fn draw_dock_tab_strip(
     ui: &mut Ui,
     t: &Tokens,
@@ -395,16 +395,28 @@ fn draw_dock_tab_strip(
         .terminal
         .attention()
         .map(crate::terminal_tab::Status::color);
-    let action = crate::dock::draw_tab_strip(ui, t, &state.dock, &|tab| match tab {
-        crate::dock::DockTab::Review => Some(review_dot),
-        crate::dock::DockTab::Context => context_dot,
-        crate::dock::DockTab::Terminal => terminal_dot,
-    });
+    let action = Frame::NONE
+        .inner_margin(crate::shell::island_header_margin())
+        .show(ui, |ui| {
+            crate::dock::draw_tab_strip(ui, t, &state.dock, &|tab| match tab {
+                crate::dock::DockTab::Review => Some(review_dot),
+                crate::dock::DockTab::Context => context_dot,
+                crate::dock::DockTab::Terminal => terminal_dot,
+            })
+        })
+        .inner;
     if let Some(a) = action {
         apply_dock_action(state, a);
     }
-    ui.add_space(crate::dock::TAB_STRIP_GAP);
 }
+
+/// Body margin under the header row inside a dock tab's single island.
+const DOCK_BODY_MARGIN: egui::Margin = egui::Margin {
+    left: 14,
+    right: 14,
+    top: 4,
+    bottom: 12,
+};
 
 /// The Context tab on the collapsed rail: an amber dot near the auto-summarize limit.
 fn context_rail_badges(context: &crate::context_tab::ContextTabState) -> crate::dock::RailBadges {
@@ -443,35 +455,46 @@ fn terminal_rail_badges(
     }
 }
 
-/// The open Terminal tab in its island (#293).
-fn draw_open_terminal_body(ui: &mut Ui, t: &Tokens, state: &mut ReviewViewState) {
+/// The open Terminal tab: header and body in one island (#293).
+fn draw_open_terminal_body(
+    ui: &mut Ui,
+    t: &Tokens,
+    state: &mut ReviewViewState,
+    projection: Option<&ProjectionViewDto>,
+) {
     let avail = ui.available_size();
-    Frame::NONE
-        .fill(t.bg_island)
-        .corner_radius(egui::CornerRadius::same(crate::shell::ISLAND_RADIUS))
-        .inner_margin(egui::Margin::symmetric(14, 12))
-        .show(ui, |ui| {
-            ui.set_min_size(Vec2::new(avail.x - 28.0, avail.y - 24.0));
-            ui.set_max_size(Vec2::new(avail.x - 28.0, avail.y - 24.0));
+    crate::shell::island_frame(t, egui::Margin::ZERO).show(ui, |ui| {
+        ui.set_min_size(avail);
+        ui.set_max_size(avail);
+        ui.spacing_mut().item_spacing.y = 0.0;
+        draw_dock_tab_strip(ui, t, state, projection);
+        Frame::NONE.inner_margin(DOCK_BODY_MARGIN).show(ui, |ui| {
+            let body = ui.available_size();
+            ui.set_min_size(body);
+            ui.set_max_size(body);
             crate::terminal_tab::show(ui, t, &mut state.terminal);
         });
+    });
 }
 
-/// The open Context tab in its island (#266).
+/// The open Context tab: header and body in one island (#266).
 fn draw_open_context_body(
     ui: &mut Ui,
     t: &Tokens,
     state: &mut ReviewViewState,
+    projection: Option<&ProjectionViewDto>,
     actions: &mut Vec<ReviewAction>,
 ) {
     let avail = ui.available_size();
-    Frame::NONE
-        .fill(t.bg_island)
-        .corner_radius(egui::CornerRadius::same(crate::shell::ISLAND_RADIUS))
-        .inner_margin(egui::Margin::symmetric(14, 12))
-        .show(ui, |ui| {
-            ui.set_min_size(Vec2::new(avail.x - 28.0, avail.y - 24.0));
-            ui.set_max_width(avail.x - 28.0);
+    crate::shell::island_frame(t, egui::Margin::ZERO).show(ui, |ui| {
+        ui.set_min_size(avail);
+        ui.set_max_width(avail.x);
+        ui.spacing_mut().item_spacing.y = 0.0;
+        draw_dock_tab_strip(ui, t, state, projection);
+        Frame::NONE.inner_margin(DOCK_BODY_MARGIN).show(ui, |ui| {
+            let body = ui.available_size();
+            ui.set_min_size(body);
+            ui.set_max_width(body.x);
             egui::ScrollArea::vertical()
                 .id_salt("dock_context")
                 .auto_shrink([false, false])
@@ -481,6 +504,7 @@ fn draw_open_context_body(
                     }
                 });
         });
+    });
 }
 
 /// Applies a dock rail / strip action; opening the Review tab also clears its unseen pulse.
@@ -524,17 +548,28 @@ fn draw_open_review_body(
     // islands is an exact `SHELL_GUTTER_Y` (6 pt) silk gutter.
     ui.spacing_mut().item_spacing.y = 0.0;
 
-    // Island 1: Top header + controls (+ provenance header when a projection is active).
+    // Island 1: the dock header row, then the Review header + controls (+ provenance header
+    // when a projection is active).
     let header_inner_w = (body_w - island_margin.sum().x).max(1.0);
-    crate::shell::island_frame(t, island_margin).show(ui, |ui| {
-        ui.set_min_width(header_inner_w);
-        ui.set_max_width(header_inner_w);
-        ui.spacing_mut().item_spacing.y = 4.0;
-        draw_header(ui, t, state, feed_slot, projection, actions);
-        if let Some(view) = active_view {
-            ui.add_space(4.0);
-            draw_provenance_header(ui, t, view, state);
-        }
+    crate::shell::island_frame(t, egui::Margin::ZERO).show(ui, |ui| {
+        ui.set_min_width(body_w);
+        ui.set_max_width(body_w);
+        ui.spacing_mut().item_spacing.y = 0.0;
+        draw_dock_tab_strip(ui, t, state, projection);
+        let below_header = egui::Margin {
+            top: 4,
+            ..island_margin
+        };
+        Frame::NONE.inner_margin(below_header).show(ui, |ui| {
+            ui.set_min_width(header_inner_w);
+            ui.set_max_width(header_inner_w);
+            ui.spacing_mut().item_spacing.y = 4.0;
+            draw_header(ui, t, state, feed_slot, projection, actions);
+            if let Some(view) = active_view {
+                ui.add_space(4.0);
+                draw_provenance_header(ui, t, view, state);
+            }
+        });
     });
 
     ui.add_space(gutter_y);

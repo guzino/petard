@@ -917,7 +917,7 @@ pub fn show(
         bg,
         Shape::rect_filled(
             rect,
-            palette::R_ISLAND,
+            palette::R_CARD,
             if has_focus {
                 palette::FOCUS_SURFACE
             } else {
