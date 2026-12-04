@@ -39,6 +39,7 @@ const GATE_PHRASES: &[&[&str]] = &[
     &["sign", "off"],
     &["sign", "it", "off"],
     &["ship", "it"],
+    &["ship", "this"],
     &["green", "light"],
     &["push", "to", "main"],
     &["push", "to", "master"],
@@ -61,6 +62,8 @@ struct Contextual {
     forms: &'static [&'static str],
     not_before: &'static [&'static str],
     not_after: &'static [&'static str],
+    /// Words within the next three that give the other sense ("merge the two free lists").
+    not_near: &'static [&'static str],
 }
 
 const CONTEXTUAL: &[Contextual] = &[
@@ -69,11 +72,6 @@ const CONTEXTUAL: &[Contextual] = &[
         not_before: &[
             "which",
             "what",
-            "that",
-            "the",
-            "a",
-            "an",
-            "this",
             "bad",
             "good",
             "first",
@@ -93,6 +91,14 @@ const CONTEXTUAL: &[Contextual] = &[
             "git",
             "specific",
             "single",
+            "wal",
+            "phase",
+            "cpu",
+            "group",
+            "transaction",
+            "atomic",
+            "journal",
+            "log",
         ],
         not_after: &[
             "hash",
@@ -105,7 +111,6 @@ const CONTEXTUAL: &[Contextual] = &[
             "log",
             "history",
             "introduced",
-            "that",
             "which",
             "range",
             "graph",
@@ -115,15 +120,22 @@ const CONTEXTUAL: &[Contextual] = &[
             "broke",
             "caused",
             "between",
-            "from",
-            "in",
-            "of",
+            "record",
+            "records",
+            "charge",
+            "latency",
+            "protocol",
+            "phase",
+            "queue",
+            "point",
         ],
+        not_near: &[],
     },
     Contextual {
         forms: &["committed", "committing"],
         not_before: &[],
         not_after: &[],
+        not_near: &[],
     },
     Contextual {
         forms: &["merge", "merges", "merged", "merging"],
@@ -141,7 +153,6 @@ const CONTEXTUAL: &[Contextual] = &[
             "joins",
             "tree",
             "trees",
-            "base",
             "conflict",
             "conflicts",
             "point",
@@ -154,6 +165,22 @@ const CONTEXTUAL: &[Contextual] = &[
             "results",
             "adjacent",
             "free",
+        ],
+        not_near: &[
+            "lists",
+            "list",
+            "free",
+            "buffers",
+            "intervals",
+            "nodes",
+            "pages",
+            "runs",
+            "arrays",
+            "segments",
+            "blocks",
+            "ranges",
+            "heaps",
+            "slabs",
         ],
     },
     Contextual {
@@ -184,11 +211,15 @@ const CONTEXTUAL: &[Contextual] = &[
             "returns",
             "fails",
         ],
+        not_near: &[],
     },
     Contextual {
         forms: &["reject", "rejects", "rejected", "rejecting", "rejection"],
-        not_before: &["kernel", "server", "filter", "firewall", "parser", "peer"],
+        not_before: &[
+            "kernel", "server", "filter", "firewall", "parser", "peer", "nic", "verifier", "driver",
+        ],
         not_after: &[
+            "by",
             "packet",
             "packets",
             "connection",
@@ -204,6 +235,9 @@ const CONTEXTUAL: &[Contextual] = &[
             "list",
             "filter",
             "rate",
+        ],
+        not_near: &[
+            "packet", "packets", "frame", "frames", "verifier", "program",
         ],
     },
 ];
@@ -369,7 +403,14 @@ fn invisible(c: char) -> bool {
 fn styled_letter(c: char) -> bool {
     matches!(
         c,
-        '\u{1d400}'..='\u{1d7ff}' | '\u{2460}'..='\u{24ff}' | '\u{1f100}'..='\u{1f1ff}'
+        // Small capitals, modifier and phonetic letters (ᴀᴘᴘʀᴏᴠᴇ, ᵃᵖᵖʳᵒᵛᵉ).
+        '\u{02b0}'..='\u{02b8}'
+            | '\u{1d00}'..='\u{1dbf}'
+            // Mathematical alphanumerics.
+            | '\u{1d400}'..='\u{1d7ff}'
+            // Parenthesized, circled and squared Latin letters (not circled digits).
+            | '\u{249c}'..='\u{24e9}'
+            | '\u{1f110}'..='\u{1f189}'
     )
 }
 
@@ -396,6 +437,9 @@ fn undigit(w: &str) -> String {
             '4' => 'a',
             '5' => 's',
             '7' => 't',
+            '9' => 'g',
+            '@' => 'a',
+            '$' => 's',
             _ => c,
         })
         .collect()
@@ -410,7 +454,13 @@ struct Word {
 /// The words of `text` as the gate check reads them, or None when a word disguises Latin
 /// (styled letters, or Latin mixed with another script).
 fn gate_words(text: &str) -> Option<Vec<Word>> {
-    let chars: Vec<char> = text.chars().filter(|c| !invisible(*c)).collect();
+    let mut chars: Vec<char> = text.chars().filter(|c| !invisible(*c)).collect();
+    // "@pprove", "$hip": a symbol standing for a letter right before one is part of the word.
+    for k in 0..chars.len() {
+        if matches!(chars[k], '@' | '$') && chars.get(k + 1).is_some_and(|c| c.is_alphabetic()) {
+            chars[k] = if chars[k] == '@' { 'a' } else { 's' };
+        }
+    }
     let mut raw: Vec<(String, bool, bool)> = Vec::new(); // (word, call, joined to next)
     let mut i = 0;
     while i < chars.len() {
@@ -488,9 +538,22 @@ fn names_a_gate(text: &str) -> bool {
         if GATE_STEMS.iter().any(|s| w.text.starts_with(s)) {
             return true;
         }
-        if GATE_PHRASES
+        let before = i.checked_sub(1).map_or("", at);
+        let phrase = GATE_PHRASES
             .iter()
-            .any(|p| p.iter().enumerate().all(|(k, part)| at(i + k) == *part))
+            .find(|p| p.iter().enumerate().all(|(k, part)| at(i + k) == *part));
+        if let Some(p) = phrase {
+            // "is it ok the timer fires twice?", "ship it with debug symbols": a description.
+            let described = (matches!(p[0], "ok" | "okay")
+                && matches!(before, "it" | "is" | "its" | "be" | "seems" | "looks"))
+                || (p[0] == "ship" && at(i + p.len()) == "with");
+            if !described {
+                return true;
+            }
+        }
+        // "push the fix to main": push, then "to main/master" within four words.
+        if matches!(w.text.as_str(), "push" | "pushing" | "pushed")
+            && (i + 1..i + 5).any(|k| at(k) == "to" && matches!(at(k + 1), "main" | "master"))
         {
             return true;
         }
@@ -498,9 +561,10 @@ fn names_a_gate(text: &str) -> bool {
             .iter()
             .find(|c| c.forms.contains(&w.text.as_str()))
         {
-            let before = i.checked_sub(1).map_or("", at);
-            let other_sense =
-                w.call || c.not_before.contains(&before) || c.not_after.contains(&at(i + 1));
+            let other_sense = w.call
+                || c.not_before.contains(&before)
+                || c.not_after.contains(&at(i + 1))
+                || (i + 1..i + 4).any(|k| c.not_near.contains(&at(k)));
             if !other_sense {
                 return true;
             }
@@ -777,6 +841,18 @@ mod tests {
             "OK the revision?",
             "Green-light the patch?",
             "Soll ich das genehmigen?",
+            "Shall I make a commit with the fix?",
+            "Should I create the commit now?",
+            "Should I commit that fix?",
+            "Can I push this commit?",
+            "Can I commit from here?",
+            "Should I push the fix to main?",
+            "Can I ship this?",
+            "Should I merge base into the branch?",
+            "\u{1d00}\u{1d18}\u{1d18}\u{280}\u{1d0f}\u{1d20}\u{1d07}?",
+            "\u{1d43}\u{1d56}\u{1d56}\u{2b3}\u{1d52}\u{1d5b}\u{1d49}?",
+            "@pprove?",
+            "Can I mer9e it?",
         ] {
             let err = parse(&json!({ "questions": [q(text, &[])] })).unwrap_err();
             assert!(err.contains("Human Review"), "{text}: {err}");
@@ -793,6 +869,17 @@ mod tests {
             "Is merge sort the hot path here?",
             "Does the caf\u{e9} test still flake?",
             "Should the parser reject malformed packets early?",
+            "Does the CPU commit the store before the fence?",
+            "Is the WAL commit record flushed first?",
+            "Does two-phase commit stall here?",
+            "Is the commit charge too high?",
+            "Should I merge the two free lists?",
+            "Was it rejected by the BPF verifier?",
+            "Did the NIC reject this frame?",
+            "Is it ok the timer fires twice?",
+            "Should I ship it with debug symbols?",
+            "Which test is \u{2460} in the list?",
+            "Does it fail on the \u{1f1e9}\u{1f1ea} locale?",
         ] {
             assert!(
                 parse(&json!({ "questions": [q(ok, &["A", "B"])] })).is_ok(),
