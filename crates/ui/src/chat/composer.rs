@@ -160,8 +160,6 @@ pub struct ComposerControls {
     pub turn_model: String,
     /// Session is using `fast_model` until the toggle is turned off.
     pub fast_active: bool,
-    /// Request size (tokens) at which the host summarizes older history; `None` when off.
-    pub auto_summarize_at: Option<u32>,
     /// While a turn runs: "Fast lane", or "Switched to <model>" after its hand-off (#378).
     /// Shown on the model pill in place of the model id.
     pub route_label: String,
@@ -182,7 +180,6 @@ impl Default for ComposerControls {
             context_pack_chars: 0,
             turn_model: String::new(),
             fast_active: false,
-            auto_summarize_at: None,
             route_label: String::new(),
             route_note: String::new(),
         }
@@ -1361,15 +1358,8 @@ fn toolbar_ui(
             .unwrap_or(0.0);
         let w = 20.0 + label_w;
         let r = Rect::from_min_size(Pos2::new(x, cy - 10.0), Vec2::new(w, 20.0));
-        let auto_line = match m.controls.auto_summarize_at {
-            Some(at) => {
-                format!("Older messages are summarized automatically at about {at} tokens.")
-            }
-            None => "Automatic summarize is off (Settings > Run).".to_string(),
-        };
         let tip = format!(
             "Context about {} of {} tokens ({}%). Pack about {} tokens.
-{auto_line}
 Click for the breakdown in the Context tab.",
             m.controls.context_used,
             active_ctx_window,
@@ -1922,7 +1912,6 @@ mod tests {
                 context_pack_chars: 4_000,
                 turn_model: String::new(),
                 fast_active: false,
-                auto_summarize_at: Some(204_800),
                 route_label: String::new(),
                 route_note: String::new(),
             },
