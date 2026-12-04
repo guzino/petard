@@ -29,4 +29,5 @@ zip = { version = "2", default-features = false, features = ["deflate"] }
 
 # Terminal tool: kill a timed-out command's whole process group, not just its shell.
 [target.'cfg(unix)'.dependencies]
-nix = { version = "0.29", default-features = false, features = ["signal"] }
+# Live sessions run in a pseudo-terminal (#293).
+nix = { version = "0.29", default-features = false, features = ["signal", "term", "fs"] }

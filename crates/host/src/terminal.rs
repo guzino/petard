@@ -87,16 +87,41 @@ pub async fn run_tool(
         }
         None => shell(command),
     };
-    let stdin = if sessions.is_some() {
-        std::process::Stdio::piped()
-    } else {
-        std::process::Stdio::null()
+    // A live session runs in a pseudo-terminal where there is one, so interactive programs
+    // behave as they do for a person: prompts, `getpass`, line editing.
+    #[cfg(unix)]
+    let pty = match sessions {
+        Some(_) => Some(pty::open()?),
+        None => None,
     };
-    cmd.current_dir(&cwd)
-        .stdin(stdin)
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::piped())
-        .kill_on_drop(true);
+    #[cfg(unix)]
+    let pty_master = match pty {
+        Some((master, slave)) => {
+            cmd.stdin(std::process::Stdio::from(slave.try_clone()?))
+                .stdout(std::process::Stdio::from(slave.try_clone()?))
+                .stderr(std::process::Stdio::from(slave));
+            pty::controlling_terminal(&mut cmd);
+            Some(master)
+        }
+        None => None,
+    };
+    #[cfg(not(unix))]
+    let pty_master: Option<std::convert::Infallible> = None;
+    if pty_master.is_none() {
+        let stdin = if sessions.is_some() {
+            std::process::Stdio::piped()
+        } else {
+            std::process::Stdio::null()
+        };
+        cmd.stdin(stdin)
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped());
+        // Its own process group, so a timeout can stop everything the command started.
+        // (A terminal session is its own session leader instead.)
+        #[cfg(unix)]
+        cmd.process_group(0);
+    }
+    cmd.current_dir(&cwd).kill_on_drop(true);
     hide_github_env(&mut cmd);
     let ask = if network.is_some() {
         match auth {
@@ -121,26 +146,37 @@ pub async fn run_tool(
         }
     }
 
-    // Its own process group, so a timeout can stop everything the command started.
-    #[cfg(unix)]
-    cmd.process_group(0);
-
     let started = Instant::now();
     let mut child = cmd
         .spawn()
         .with_context(|| format!("spawn terminal command in {}", cwd.display()))?;
+    // The command holds the terminal's other end now: the parent's copies must close, or
+    // reading the terminal never ends.
+    drop(cmd);
     let group = child.id();
     let secrets = secrets_to_scrub(auth);
     let session = sessions.map(|store| {
+        #[cfg(unix)]
+        let input: Option<crate::terminal_session::Input> = match &pty_master {
+            Some(master) => Some(Box::new(master.clone())),
+            None => child.stdin.take().map(|s| Box::new(s) as _),
+        };
+        #[cfg(not(unix))]
+        let input: Option<crate::terminal_session::Input> =
+            child.stdin.take().map(|s| Box::new(s) as _);
         let session = Arc::new(Session::new(
             store.next_id(),
             project_root,
             command.to_string(),
             cwd.display().to_string(),
             group,
-            child.stdin.take(),
+            input,
             secrets.clone(),
         ));
+        #[cfg(unix)]
+        if let Some(master) = &pty_master {
+            session.set_pty(master.clone());
+        }
         store.insert(Arc::clone(&session));
         session
     });
@@ -152,6 +188,21 @@ pub async fn run_tool(
     };
     let stdout_sink = Captured::default();
     let stderr_sink = Captured::default();
+    // A terminal has one output stream: stdout and stderr both arrive as stdout.
+    #[cfg(unix)]
+    let stdout_task = match &pty_master {
+        Some(master) => tokio::spawn(read_pipe(
+            Some(master.clone()),
+            stdout_sink.clone(),
+            tee(Stream::Out),
+        )),
+        None => tokio::spawn(read_pipe(
+            child.stdout.take(),
+            stdout_sink.clone(),
+            tee(Stream::Out),
+        )),
+    };
+    #[cfg(not(unix))]
     let stdout_task = tokio::spawn(read_pipe(
         child.stdout.take(),
         stdout_sink.clone(),
@@ -700,6 +751,140 @@ fn take_utf8(pending: &mut Vec<u8>) -> String {
     text
 }
 
+/// Pseudo-terminals for live sessions (#293).
+#[cfg(unix)]
+pub(crate) mod pty {
+    use std::os::fd::{AsRawFd, OwnedFd};
+    use std::pin::Pin;
+    use std::sync::Arc;
+    use std::task::{ready, Context, Poll};
+    use tokio::io::unix::AsyncFd;
+    use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
+
+    /// The host's end of a session's terminal: read for output, write for input.
+    #[derive(Clone)]
+    pub(crate) struct PtyMaster(Arc<AsyncFd<OwnedFd>>);
+
+    /// Opens a terminal 200 columns wide (fewer wrapped lines in the transcript). Output
+    /// keeps plain `\n` line ends. Returns the master, non-blocking, and the command's end.
+    pub(crate) fn open() -> anyhow::Result<(PtyMaster, OwnedFd)> {
+        use nix::fcntl::{fcntl, FcntlArg, FdFlag, OFlag};
+        use nix::pty::{openpty, Winsize};
+        use nix::sys::termios::{tcgetattr, tcsetattr, OutputFlags, SetArg};
+        let size = Winsize {
+            ws_row: 50,
+            ws_col: 200,
+            ws_xpixel: 0,
+            ws_ypixel: 0,
+        };
+        let pty = openpty(Some(&size), None)?;
+        // Neither end may leak into a command: another session's terminal would let it
+        // type into a prompt only a person may answer. The command gets its end as
+        // stdin/stdout/stderr, which exec keeps.
+        for fd in [&pty.master, &pty.slave] {
+            fcntl(fd.as_raw_fd(), FcntlArg::F_SETFD(FdFlag::FD_CLOEXEC))?;
+        }
+        let mut modes = tcgetattr(&pty.slave)?;
+        modes.output_flags.remove(OutputFlags::ONLCR);
+        tcsetattr(&pty.slave, SetArg::TCSANOW, &modes)?;
+        let flags = OFlag::from_bits_truncate(fcntl(pty.master.as_raw_fd(), FcntlArg::F_GETFL)?);
+        fcntl(
+            pty.master.as_raw_fd(),
+            FcntlArg::F_SETFL(flags | OFlag::O_NONBLOCK),
+        )?;
+        Ok((PtyMaster(Arc::new(AsyncFd::new(pty.master)?)), pty.slave))
+    }
+
+    /// Makes the command a session leader with the terminal (its stdin) as its controlling
+    /// terminal, so `/dev/tty` prompts reach it. Its process group is then its own pid,
+    /// which a stop or timeout kills (SIGKILL). SIGHUP is ignored: the shell's exit would
+    /// otherwise hang up the background jobs it started (`server > log 2>&1 &`), which a
+    /// pipe never did.
+    pub(crate) fn controlling_terminal(cmd: &mut tokio::process::Command) {
+        // SAFETY: only async-signal-safe calls run between fork and exec.
+        unsafe {
+            cmd.pre_exec(|| {
+                if nix::libc::setsid() == -1 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                if nix::libc::ioctl(0, nix::libc::TIOCSCTTY as _, 0) == -1 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                if nix::libc::signal(nix::libc::SIGHUP, nix::libc::SIG_IGN) == nix::libc::SIG_ERR {
+                    return Err(std::io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+    }
+
+    impl PtyMaster {
+        /// Echo is off in line mode: what `getpass`, `ssh` and `read -s` set to read a
+        /// secret. (A full-screen program turns off line mode as well.)
+        pub(crate) fn reading_secret(&self) -> bool {
+            use nix::sys::termios::{tcgetattr, LocalFlags};
+            tcgetattr(self.0.get_ref()).is_ok_and(|t| {
+                !t.local_flags.contains(LocalFlags::ECHO)
+                    && t.local_flags.contains(LocalFlags::ICANON)
+            })
+        }
+    }
+
+    impl AsyncRead for PtyMaster {
+        fn poll_read(
+            self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+            buf: &mut ReadBuf<'_>,
+        ) -> Poll<std::io::Result<()>> {
+            loop {
+                let mut guard = ready!(self.0.poll_read_ready(cx))?;
+                let unfilled = buf.initialize_unfilled();
+                match guard.try_io(|fd| {
+                    nix::unistd::read(fd.get_ref().as_raw_fd(), unfilled)
+                        .map_err(std::io::Error::from)
+                }) {
+                    Ok(Ok(n)) => {
+                        buf.advance(n);
+                        return Poll::Ready(Ok(()));
+                    }
+                    // Every process holding the command's end has exited: end of output.
+                    Ok(Err(e)) if e.raw_os_error() == Some(nix::libc::EIO) => {
+                        return Poll::Ready(Ok(()))
+                    }
+                    Ok(Err(e)) => return Poll::Ready(Err(e)),
+                    Err(_would_block) => continue,
+                }
+            }
+        }
+    }
+
+    impl AsyncWrite for PtyMaster {
+        fn poll_write(
+            self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+            buf: &[u8],
+        ) -> Poll<std::io::Result<usize>> {
+            loop {
+                let mut guard = ready!(self.0.poll_write_ready(cx))?;
+                match guard.try_io(|fd| {
+                    nix::unistd::write(fd.get_ref(), buf).map_err(std::io::Error::from)
+                }) {
+                    Ok(result) => return Poll::Ready(result),
+                    Err(_would_block) => continue,
+                }
+            }
+        }
+
+        fn poll_flush(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+
+        fn poll_shutdown(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+    }
+}
+
 async fn read_pipe<R>(pipe: Option<R>, sink: Captured, tee: Option<(Arc<Session>, Stream)>)
 where
     R: AsyncReadExt + Unpin,
@@ -812,6 +997,165 @@ mod tests {
         let detail = session.detail(0).to_string();
         assert!(!detail.contains("hunter2"), "{detail}");
         assert!(detail.contains("[input provided by user]"), "{detail}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// #293: a live session runs in a terminal. Programs see a tty, stderr arrives with
+    /// stdout, echo-off input reads as a secret whatever the prompt says, the agent's
+    /// answer shows once (the echo), and end of input is Ctrl+D.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_live_session_runs_in_a_terminal() {
+        use crate::terminal_session::run_input_tool;
+        let dir = scratch_dir("pty");
+        let store = Arc::new(Store::default());
+        let run = |command: &'static str| {
+            let (dir, store) = (dir.clone(), Arc::clone(&store));
+            async move {
+                tokio::time::timeout(
+                    Duration::from_secs(20),
+                    run_tool(&dir, &json!({ "command": command }), None, Some(&store)),
+                )
+                .await
+                .expect("terminal hung")
+                .unwrap()
+            }
+        };
+
+        let out = run("[ -t 0 ] && echo tty-in; [ -t 1 ] && echo tty-out; echo oops >&2").await;
+        assert_eq!(out["exit_code"], 0, "{out}");
+        let stdout = out["stdout"].as_str().unwrap();
+        for want in ["tty-in", "tty-out", "oops"] {
+            assert!(stdout.contains(want), "{want}: {out}");
+        }
+        assert!(!stdout.contains('\r'), "plain line ends: {out:?}");
+
+        // A neutral prompt with echo off is a secret: the agent may not answer it.
+        let out = run("printf 'Value: '; stty -echo; read x; stty echo; echo; echo got $x").await;
+        assert_eq!(out["waiting_for_input"], true, "{out}");
+        assert_eq!(out["needs_human"], "secret", "{out}");
+        let id = out["session_id"].as_str().unwrap().to_string();
+        let refused = run_input_tool(&store, &dir, &json!({ "session_id": id, "input": "x" }))
+            .await
+            .unwrap();
+        assert_eq!(refused["needs_human"], "secret", "{refused}");
+        let session = store.get(&dir, &id).unwrap();
+        assert!(session.human_input_is_secret(false));
+        session.send_input("hunter22", false, false).await.unwrap();
+        let settled = tokio::time::timeout(Duration::from_secs(20), session.settle())
+            .await
+            .expect("the answered command hung");
+        assert!(matches!(settled, Settled::Exited(e) if e.code == 0));
+        let detail = session.detail(0).to_string();
+        assert!(!detail.contains("hunter22"), "{detail}");
+
+        // An ordinary prompt: the agent's answer is echoed once, not also recorded.
+        let out = run("printf 'Name? '; read x; echo got $x").await;
+        assert_eq!(out["needs_human"], Value::Null, "{out}");
+        let id = out["session_id"].as_str().unwrap().to_string();
+        let answered = run_input_tool(
+            &store,
+            &dir,
+            &json!({ "session_id": id, "input": "petard" }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(answered["exit_code"], 0, "{answered}");
+        let shown: String = store.get(&dir, &id).unwrap().detail(0)["chunks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|c| c["text"].as_str().unwrap())
+            .collect();
+        assert_eq!(shown.matches("petard").count(), 2, "echo + got: {shown:?}");
+
+        // close_stdin ends input with Ctrl+D.
+        let out = run("printf 'Lines: '; cat; echo done").await;
+        let id = out["session_id"].as_str().unwrap().to_string();
+        let ended = run_input_tool(
+            &store,
+            &dir,
+            &json!({ "session_id": id, "input": "last", "close_stdin": true }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(ended["exit_code"], 0, "{ended}");
+        assert!(
+            ended["output"].as_str().unwrap().contains("done"),
+            "{ended}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// #408 review: a command holds only its own terminal (no other session's, so it
+    /// cannot type into a prompt left to a person), a background job outlives the shell,
+    /// and a program that leaves line mode is not taken for a secret prompt.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_terminal_session_holds_only_its_own_terminal() {
+        let dir = scratch_dir("pty-fds");
+        let store = Arc::new(Store::default());
+        let run = |command: String| {
+            let (dir, store) = (dir.clone(), Arc::clone(&store));
+            async move {
+                tokio::time::timeout(
+                    Duration::from_secs(20),
+                    run_tool(&dir, &json!({ "command": command }), None, Some(&store)),
+                )
+                .await
+                .expect("terminal hung")
+                .unwrap()
+            }
+        };
+        // Another session waits on a password prompt.
+        let waiting = run("printf 'Password: '; read x; echo got=$x".into()).await;
+        assert_eq!(waiting["needs_human"], "secret", "{waiting}");
+        let fds = run("ls -l /proc/self/fd".into()).await;
+        let listing = fds["stdout"].as_str().unwrap();
+        assert!(
+            !listing.contains("ptmx"),
+            "no terminal's host end: {listing}"
+        );
+        assert_eq!(
+            listing.matches("/dev/pts/").count(),
+            3,
+            "only stdin, stdout and stderr: {listing}"
+        );
+
+        // A background job keeps running after the shell exits.
+        let pidfile = dir.join("job.pid");
+        let out = run(format!(
+            "sleep 30 >/dev/null 2>&1 & echo $! > {}; echo started",
+            pidfile.display()
+        ))
+        .await;
+        assert_eq!(out["exit_code"], 0, "{out}");
+        assert_eq!(out["output_held_open"], false, "{out}");
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        let pid = std::fs::read_to_string(&pidfile)
+            .unwrap()
+            .trim()
+            .to_string();
+        let alive = std::process::Command::new("kill")
+            .args(["-0", &pid])
+            .status()
+            .unwrap()
+            .success();
+        let _ = std::process::Command::new("kill")
+            .args(["-9", &pid])
+            .status();
+        assert!(alive, "the background job was hung up");
+
+        // Raw mode without echo (a key press) is not a secret prompt.
+        let raw = run(
+            "printf 'Choice: '; stty -icanon -echo; dd bs=1 count=1 2>/dev/null; stty sane".into(),
+        )
+        .await;
+        assert_eq!(raw["waiting_for_input"], true, "{raw}");
+        assert_eq!(raw["needs_human"], Value::Null, "{raw}");
+        for id in [&waiting["session_id"], &raw["session_id"]] {
+            store.get(&dir, id.as_str().unwrap()).unwrap().stop();
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 
