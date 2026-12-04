@@ -1,8 +1,8 @@
 // Copyright 2026 Guzino (https://github.com/guzino)
 // SPDX-License-Identifier: Apache-2.0
 
-//! Calm empty state shown in place of the stream when the transcript is empty: title and
-//! four starter prompts (2x2, or 1x4 in the Compact tier).
+//! Calm empty state shown in place of the stream when the transcript is empty: a one-line
+//! tagline over four starter prompts (2x2, or 1x4 in the Compact tier), centered in the view.
 
 use super::layout::{self, Tier};
 use crate::theme::Tokens;
@@ -10,6 +10,9 @@ use eframe::egui::{Align2, CursorIcon, FontId, Label, Pos2, Rect, RichText, Sens
 
 const CARD_H: f32 = 74.0;
 const CARD_GAP: f32 = 10.0;
+/// Space between the tagline and the cards.
+const TAGLINE_GAP: f32 = 18.0;
+const TAGLINE: &str = "Agent-native debugging, memory inspection, and verified patching.";
 
 pub struct Starter {
     pub title: &'static str,
@@ -89,30 +92,55 @@ pub fn card_rects(origin: Pos2, col_w: f32, tier: Tier) -> Vec<Rect> {
         .collect()
 }
 
-/// Draws the welcome view in the centered column `col_w` wide inside `ui`.
-pub fn show(ui: &mut Ui, _t: &Tokens, m: &WelcomeModel, col_w: f32) -> Option<WelcomeAction> {
+/// Height of the starter grid: two rows wide, four rows Compact.
+pub fn cards_height(tier: Tier) -> f32 {
+    let cols = if tier == Tier::Compact { 1 } else { 2 };
+    let rows = STARTERS.len().div_ceil(cols);
+    rows as f32 * CARD_H + (rows.saturating_sub(1)) as f32 * CARD_GAP
+}
+
+/// Space above the tagline so the tagline and cards sit centered in a view `view_h` tall,
+/// never closer than a small margin to the top (the view scrolls when it is too short).
+pub fn top_pad(view_h: f32, group_h: f32, tier: Tier) -> f32 {
+    let min = if tier == Tier::Compact { 16.0 } else { 24.0 };
+    ((view_h - group_h) * 0.5).max(min)
+}
+
+/// Draws the welcome view in the centered column `col_w` wide inside `ui`, centered
+/// vertically in the visible height `view_h`.
+pub fn show(
+    ui: &mut Ui,
+    _t: &Tokens,
+    m: &WelcomeModel,
+    col_w: f32,
+    view_h: f32,
+) -> Option<WelcomeAction> {
     let mut action = None;
     let tier = layout::tier(ui.available_width());
-    ui.add_space(if tier == Tier::Compact { 16.0 } else { 40.0 });
+    let tagline_h = ui
+        .fonts(|f| {
+            f.layout(
+                TAGLINE.to_string(),
+                FontId::proportional(13.0),
+                super::palette::TEXT_SECONDARY,
+                ui.available_width(),
+            )
+        })
+        .size()
+        .y;
+    let group_h = tagline_h + TAGLINE_GAP + cards_height(tier);
+    ui.add_space(top_pad(view_h, group_h, tier));
     ui.vertical_centered(|ui| {
-        ui.label(
-            RichText::new("Petard")
-                .color(super::palette::VIOLET_TEXT)
-                .strong()
-                .size(20.0),
-        );
-        ui.add_space(6.0);
         ui.add(
             Label::new(
-                RichText::new("Agent-native debugging, memory inspection, and verified patching.")
+                RichText::new(TAGLINE)
                     .color(super::palette::TEXT_SECONDARY)
                     .size(13.0),
             )
             .wrap(),
         );
-        ui.add_space(14.0);
     });
-    ui.add_space(18.0);
+    ui.add_space(TAGLINE_GAP);
 
     let rects = {
         let origin = Pos2::new(ui.max_rect().center().x - col_w * 0.5, ui.cursor().top());
@@ -213,6 +241,25 @@ mod tests {
         for r in wide.iter().chain(compact.iter()) {
             assert!(r.left() >= origin.x && r.right() <= origin.x + 760.0 + 0.01);
         }
+    }
+
+    #[test]
+    fn welcome_group_is_centered_in_the_view_with_a_floor() {
+        let wide = cards_height(Tier::Wide);
+        assert_eq!(wide, 2.0 * CARD_H + CARD_GAP);
+        assert_eq!(cards_height(Tier::Compact), 4.0 * CARD_H + 3.0 * CARD_GAP);
+        let group = 16.0 + TAGLINE_GAP + wide;
+        let pad = top_pad(600.0, group, Tier::Wide);
+        assert!(
+            (pad - (600.0 - group) * 0.5).abs() < 0.01,
+            "space above equals space below"
+        );
+        assert_eq!(
+            top_pad(100.0, group, Tier::Wide),
+            24.0,
+            "short views keep a margin"
+        );
+        assert_eq!(top_pad(100.0, group, Tier::Compact), 16.0);
     }
 
     #[test]

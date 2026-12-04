@@ -29,6 +29,31 @@ pub const PULL_AND_CLEAN_PROMPT: &str =
 /// Automated prompt sent immediately when clicking `⚡ Rebuild`.
 pub const REBUILD_PROMPT: &str = "Rebuild the project now and report any build errors or warnings.";
 
+/// Which quick-action pills the composer shows for the open project.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct QuickActions {
+    /// `Pull & Clean`: the project came from a repository, so there is an origin to pull.
+    pub pull: bool,
+    /// `Rebuild`: the project has a build toolchain.
+    pub rebuild: bool,
+}
+
+impl QuickActions {
+    /// `kind` and `toolchain` as the host reports them for the open project.
+    pub fn for_project(kind: &str, toolchain: &str) -> Self {
+        let kind = kind.trim().to_ascii_lowercase();
+        let toolchain = toolchain.trim().to_ascii_lowercase();
+        Self {
+            pull: matches!(kind.as_str(), "github" | "git" | "clone"),
+            rebuild: !toolchain.is_empty() && toolchain != "none",
+        }
+    }
+
+    pub fn any(self) -> bool {
+        self.pull || self.rebuild
+    }
+}
+
 /// Supported context-window tier options filtered and capped to what the active model supports.
 pub fn context_window_options(max_tokens: u32) -> Vec<u32> {
     if max_tokens == 0 {
@@ -78,7 +103,7 @@ const DROPDOWN_PAD_R: f32 = 10.0;
 const DROPDOWN_CHROME_W: f32 =
     DROPDOWN_PAD_L + DROPDOWN_CHEVRON_GAP + DROPDOWN_CHEVRON_W + DROPDOWN_PAD_R;
 const DROPDOWN_MIN_W: f32 = 60.0;
-const SHELF_H: f32 = 24.0;
+const SHELF_H: f32 = layout::COMPOSER_SHELF_H;
 const REPLY_BAR_H: f32 = 28.0;
 const GAP: f32 = 6.0;
 const MENU_W: f32 = 280.0;
@@ -269,6 +294,9 @@ pub fn effort_label(effort: &str, provider: &str) -> &'static str {
     }
 }
 
+/// Width of the context usage ring; its percent lives in the tooltip.
+const CONTEXT_RING_W: f32 = 20.0;
+
 /// Context meter color thresholds: ok under 70%, amber under 90%, danger at 90% and above.
 pub fn context_ratio(used: u32, window: u32) -> f32 {
     if window == 0 {
@@ -294,6 +322,8 @@ pub struct ComposerModel<'a> {
     /// Local folder of the project, when it lives on this machine (drops inside it attach
     /// by project path).
     pub workspace_root: Option<&'a std::path::Path>,
+    /// Pull & Clean / Rebuild pills that apply to the open project.
+    pub quick: QuickActions,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -301,8 +331,10 @@ pub struct ComposerOutput {
     pub intent: Option<ComposerIntent>,
     /// An Attach menu action (the page runs it: picker, dialog, clipboard).
     pub attach: Option<super::attach::AttachRequest>,
-    /// The paperclip button (left of the model pill), when shown.
+    /// The Attach `+` button (left of the model pill), when shown.
     pub attach_rect: Option<Rect>,
+    /// The Commands `/` button above it.
+    pub commands_rect: Option<Rect>,
     /// Automated chat message sent immediately (e.g. `Pull & Clean`, `⚡ Rebuild`).
     pub quick_send: Option<String>,
     /// A `/` command picked from the popover (its token is already removed from the draft).
@@ -692,24 +724,28 @@ pub fn show(
         );
         s_ui.set_clip_rect(shelf_rect.intersect(ui.clip_rect()));
         s_ui.spacing_mut().item_spacing.x = 5.0;
-        state.chips.show_inline(&mut s_ui, t);
+        // Commands: the same square, ink and hover as the toolbar's Attach button, and first
+        // in the row so the two line up.
         let cmd_open = state.popover.manual_slash_open;
-        let cmd_resp = palette::flat_pill_button(
-            &mut s_ui,
-            "/ Commands",
-            FontId::monospace(11.5),
-            if cmd_open {
-                palette::VIOLET_TINT_HI
+        let (cmd_rect, _) = s_ui.allocate_exact_size(Vec2::splat(PILL_H), Sense::hover());
+        out.commands_rect = Some(cmd_rect);
+        let cmd_resp = square_button(&mut s_ui, cmd_rect, "agents_commands_btn", true)
+            .on_hover_text("Commands (type / in the message box)");
+        {
+            let lit = cmd_resp.hovered() || cmd_open;
+            let p = s_ui.painter();
+            if lit {
+                p.rect_filled(cmd_rect, palette::R_CTRL, palette::SURFACE_3);
+            }
+            let ink = if lit {
+                palette::TEXT_HEADING
             } else {
-                palette::VIOLET_TINT
-            },
-            palette::VIOLET_TINT_HI,
-            palette::VIOLET_TEXT,
-            palette::VIOLET_TEXT,
-            Vec2::new(9.0, 3.0),
-            CornerRadius::same(6),
-        )
-        .on_hover_text("Toggle fast zero-reasoning Petard slash commands");
+                palette::TEXT_SECONDARY
+            };
+            palette::paint_glyph_icon(p, cmd_rect.center(), palette::GlyphIcon::Slash, ink);
+        }
+        cmd_resp
+            .widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, "Commands"));
         if cmd_resp.clicked() {
             state.popover.manual_slash_open = !state.popover.manual_slash_open;
             if state.popover.manual_slash_open {
@@ -719,11 +755,13 @@ pub fn show(
                 state.effort_menu_open = false;
             }
         }
+        state.chips.show_inline(&mut s_ui, t);
 
-        if box_w >= 340.0 {
+        if box_w >= 340.0 && m.quick.any() {
             s_ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 ui.spacing_mut().item_spacing.x = 5.0;
-                if palette::flat_icon_pill_button(
+                if m.quick.rebuild
+                    && palette::flat_icon_pill_button(
                     ui,
                     Some(palette::GlyphIcon::Bolt),
                     "Rebuild",
@@ -735,12 +773,13 @@ pub fn show(
                     Vec2::new(9.0, 3.0),
                     CornerRadius::same(6),
                 )
-                .on_hover_text("Send a chat message instructing the agent to rebuild")
-                .clicked()
+                    .on_hover_text("Send a chat message instructing the agent to rebuild")
+                    .clicked()
                 {
                     out.quick_send = Some(REBUILD_PROMPT.to_string());
                 }
-                if palette::flat_icon_pill_button(
+                if m.quick.pull
+                    && palette::flat_icon_pill_button(
                     ui,
                     Some(palette::GlyphIcon::GitPull),
                     "Pull & Clean",
@@ -791,7 +830,7 @@ pub fn show(
                 .frame(false)
                 .font(text_font())
                 .text_color(palette::TEXT_HEADING)
-                .hint_text(egui::RichText::new(hint_text(m)).color(palette::TEXT_MUTED))
+                .hint_text(egui::RichText::new(hint_text(m)).color(palette::TEXT_PLACEHOLDER))
                 .desired_width(f32::INFINITY)
                 .desired_rows(1)
                 .min_size(Vec2::new(text_rect.width(), metrics.text_h))
@@ -947,21 +986,12 @@ fn toolbar_ui(
     let show_context = active_ctx_window > 0;
     let context_ratio = context_ratio(m.controls.context_used, active_ctx_window);
     let context_pct = (context_ratio * 100.0).round().clamp(0.0, 999.0) as u32;
-    let context_label = if compact {
-        None
-    } else {
-        Some(format!("{context_pct}%"))
-    };
     let show_stop = m.busy;
     let show_queue = m.busy && has_text;
     let show_send = !m.busy;
     let mut widths = Vec::new();
     if show_context {
-        let label_w = context_label
-            .as_ref()
-            .map(|l| 4.0 + text_w(ui, l, 11.0))
-            .unwrap_or(0.0);
-        widths.push(20.0 + label_w);
+        widths.push(CONTEXT_RING_W);
     }
     for show in [show_queue, show_stop, show_send] {
         if show {
@@ -973,7 +1003,7 @@ fn toolbar_ui(
     let left_clip = Rect::from_min_max(bar.min, Pos2::new(right_left - GAP, bar.max.y));
 
     // Left cluster: Attach -> Model selector -> Context Window selector -> Fast | Effort.
-    // A compact composer drops the paperclip while a turn runs (drop and paste still work).
+    // A compact composer drops the Attach button while a turn runs (drop and paste still work).
     let mut x = bar.left();
     if !(compact && m.busy) {
         let r = Rect::from_min_size(Pos2::new(x, cy - PILL_H * 0.5), Vec2::new(PILL_H, PILL_H));
@@ -992,7 +1022,7 @@ fn toolbar_ui(
         } else {
             palette::TEXT_SECONDARY
         };
-        icons::paint_paperclip_icon(&p, r.center(), ink);
+        icons::paint_plus(&p, r.center(), ink);
         if resp.clicked() && m.ready {
             state.attach_menu_open = !state.attach_menu_open;
             state.model_menu_open = false;
@@ -1349,15 +1379,10 @@ fn toolbar_ui(
         out.left_rects.push(r);
     }
 
-    // Right cluster: Context usage ring (%) + Stop / Queue / Send.
+    // Right cluster: Context usage ring (percent in its tooltip) + Stop / Queue / Send.
     let mut x = right_left;
     if show_context {
-        let label_w = context_label
-            .as_ref()
-            .map(|l| 4.0 + text_w(ui, l, 11.0))
-            .unwrap_or(0.0);
-        let w = 20.0 + label_w;
-        let r = Rect::from_min_size(Pos2::new(x, cy - 10.0), Vec2::new(w, 20.0));
+        let r = Rect::from_min_size(Pos2::new(x, cy - 10.0), Vec2::new(CONTEXT_RING_W, 20.0));
         let tip = format!(
             "Context about {} of {} tokens ({}%). Pack about {} tokens.
 Click for the breakdown in the Context tab.",
@@ -1378,15 +1403,6 @@ Click for the breakdown in the Context tab.",
             palette::RING_TRACK,
             context_color(t, context_ratio),
         );
-        if let Some(label) = context_label.as_ref() {
-            p.text(
-                Pos2::new(r.left() + 24.0, cy),
-                Align2::LEFT_CENTER,
-                label,
-                FontId::monospace(11.0),
-                palette::TEXT_MUTED,
-            );
-        }
         if resp.clicked() {
             out.open_context = true;
         }
@@ -1507,7 +1523,7 @@ fn attach_menu_id() -> egui::Id {
     egui::Id::new("agents_attach_menu")
 }
 
-/// Attach menu above the paperclip: Workspace file, File from disk, Paste image (greyed out
+/// Attach menu above the Attach button: Workspace file, File from disk, Paste image (greyed out
 /// when the clipboard has no picture).
 fn attach_menu(ui: &Ui, anchor: Rect) -> Option<super::attach::AttachRequest> {
     use super::attach::AttachRequest as A;
@@ -1897,6 +1913,10 @@ mod tests {
     fn model(busy: bool, tier: Tier) -> ComposerModel<'static> {
         ComposerModel {
             workspace_root: None,
+            quick: QuickActions {
+                pull: true,
+                rebuild: true,
+            },
             busy,
             ready: true,
             model_label: "grok-4-0709-very-long-model-name".into(),
@@ -2313,11 +2333,23 @@ c", 5
     }
 
     #[test]
-    fn paperclip_sits_left_of_the_model_pill_and_opens_the_attach_menu() {
+    fn commands_button_matches_the_attach_button_and_lines_up_over_it() {
         let mut h = Harness::new(900.0);
         let m = model(false, Tier::Wide);
         let out = h.frame(&m, vec![], false);
-        let clip = out.attach_rect.expect("paperclip shown");
+        let attach = out.attach_rect.expect("Attach button shown");
+        let cmd = out.commands_rect.expect("Commands button shown");
+        assert_eq!(cmd.size(), attach.size(), "same size");
+        assert!((cmd.left() - attach.left()).abs() < 0.5, "same left edge");
+        assert!(cmd.bottom() < attach.top(), "above Attach");
+    }
+
+    #[test]
+    fn attach_sits_left_of_the_model_pill_and_opens_the_attach_menu() {
+        let mut h = Harness::new(900.0);
+        let m = model(false, Tier::Wide);
+        let out = h.frame(&m, vec![], false);
+        let clip = out.attach_rect.expect("Attach button shown");
         assert!(
             clip.right() <= out.left_rects[0].left(),
             "left of the model pill"
@@ -2635,10 +2667,15 @@ c", 5
             "active context window label must render: {texts:?}"
         );
 
-        // 6. Context usage ring reflects selected 256K window (130K / 256K = 51%).
+        // 6. The context ring paints no percent beside it (it is in the tooltip), and the
+        //    Commands button is an icon with no text.
         assert!(
-            texts.contains(&"51%"),
-            "context usage ring must reflect selected 256K context window: {texts:?}"
+            !texts.iter().any(|s| s.ends_with('%')),
+            "context percent belongs in the ring's tooltip: {texts:?}"
+        );
+        assert!(
+            !texts.iter().any(|s| s.contains("Commands")),
+            "Commands is icon-only: {texts:?}"
         );
     }
 
@@ -2677,6 +2714,73 @@ c", 5
                 .iter()
                 .any(|s| s.to_ascii_lowercase().contains("custom model")),
             "Custom model id option must be removed: {texts:?}"
+        );
+    }
+
+    #[test]
+    fn quick_actions_follow_the_project_kind_and_toolchain() {
+        for kind in ["github", "git", "clone", " GitHub "] {
+            assert!(QuickActions::for_project(kind, "none").pull, "{kind}");
+        }
+        for kind in ["chat", "local", "upload", ""] {
+            assert!(!QuickActions::for_project(kind, "c-gnu").pull, "{kind}");
+        }
+        for tc in ["c-gnu", "python3", "node22", "rust-stable"] {
+            assert!(QuickActions::for_project("chat", tc).rebuild, "{tc}");
+        }
+        for tc in ["none", "None", "", "  "] {
+            assert!(!QuickActions::for_project("github", tc).rebuild, "{tc:?}");
+        }
+        assert!(!QuickActions::for_project("chat", "none").any());
+    }
+
+    #[test]
+    fn quick_action_pills_show_only_when_they_apply() {
+        let shown = |quick: QuickActions| -> Vec<String> {
+            let mut h = Harness::new(900.0);
+            let mut m = model(false, Tier::Wide);
+            m.quick = quick;
+            let t = Tokens::default();
+            let full = h.ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(900.0, 700.0))),
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        let row_h = ui.fonts(|f| f.row_height(&text_font()));
+                        let metrics = layout::composer_metrics(h.state.rows, row_h, 700.0);
+                        let w = layout::column_width(ui.available_width());
+                        let _ = show(ui, &t, &m, &mut h.state, &mut h.draft, false, metrics, w);
+                    });
+                },
+            );
+            full.shapes
+                .iter()
+                .filter_map(|c| match &c.shape {
+                    Shape::Text(ts) => Some(ts.galley.text().to_string()),
+                    _ => None,
+                })
+                .filter(|s| s == "Pull & Clean" || s == "Rebuild")
+                .collect()
+        };
+        assert!(
+            shown(QuickActions::default()).is_empty(),
+            "sandbox: neither"
+        );
+        assert_eq!(
+            shown(QuickActions {
+                pull: true,
+                rebuild: false
+            }),
+            vec!["Pull & Clean"]
+        );
+        assert_eq!(
+            shown(QuickActions {
+                pull: false,
+                rebuild: true
+            }),
+            vec!["Rebuild"]
         );
     }
 
