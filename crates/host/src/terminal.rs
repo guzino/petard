@@ -768,31 +768,48 @@ pub(crate) mod pty {
     /// Opens a terminal 200 columns wide (fewer wrapped lines in the transcript). Output
     /// keeps plain `\n` line ends. Returns the master, non-blocking, and the command's end.
     pub(crate) fn open() -> anyhow::Result<(PtyMaster, OwnedFd)> {
-        use nix::fcntl::{fcntl, FcntlArg, FdFlag, OFlag};
-        use nix::pty::{openpty, Winsize};
+        use nix::fcntl::OFlag;
+        use nix::sys::stat::Mode;
         use nix::sys::termios::{tcgetattr, tcsetattr, OutputFlags, SetArg};
-        let size = Winsize {
+        use std::os::fd::{FromRawFd, IntoRawFd};
+        // Neither end may leak into a command: another session's terminal would let it
+        // type into a prompt only a person may answer. Both ends are opened close-on-exec,
+        // so no fork in between (another project's turn, a git job) can inherit them. The
+        // command gets its end as stdin/stdout/stderr, which exec keeps.
+        let ptm = nix::pty::posix_openpt(
+            OFlag::O_RDWR | OFlag::O_NOCTTY | OFlag::O_CLOEXEC | OFlag::O_NONBLOCK,
+        )?;
+        nix::pty::grantpt(&ptm)?;
+        nix::pty::unlockpt(&ptm)?;
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        let name = nix::pty::ptsname_r(&ptm)?;
+        // SAFETY: ptsname's static buffer is copied into a String at once; the host calls
+        // ptsname nowhere else.
+        #[cfg(not(any(target_os = "linux", target_os = "android")))]
+        let name = unsafe { nix::pty::ptsname(&ptm)? };
+        // SAFETY: the PtyMaster is consumed; the fd is owned by exactly one OwnedFd.
+        let master = unsafe { OwnedFd::from_raw_fd(ptm.into_raw_fd()) };
+        let slave = nix::fcntl::open(
+            name.as_str(),
+            OFlag::O_RDWR | OFlag::O_NOCTTY | OFlag::O_CLOEXEC,
+            Mode::empty(),
+        )?;
+        // SAFETY: `open` just returned this fd and nothing else owns it.
+        let slave = unsafe { OwnedFd::from_raw_fd(slave) };
+        let size = nix::libc::winsize {
             ws_row: 50,
             ws_col: 200,
             ws_xpixel: 0,
             ws_ypixel: 0,
         };
-        let pty = openpty(Some(&size), None)?;
-        // Neither end may leak into a command: another session's terminal would let it
-        // type into a prompt only a person may answer. The command gets its end as
-        // stdin/stdout/stderr, which exec keeps.
-        for fd in [&pty.master, &pty.slave] {
-            fcntl(fd.as_raw_fd(), FcntlArg::F_SETFD(FdFlag::FD_CLOEXEC))?;
+        // SAFETY: TIOCSWINSZ reads one winsize from a valid pointer.
+        if unsafe { nix::libc::ioctl(slave.as_raw_fd(), nix::libc::TIOCSWINSZ as _, &size) } == -1 {
+            return Err(std::io::Error::last_os_error().into());
         }
-        let mut modes = tcgetattr(&pty.slave)?;
+        let mut modes = tcgetattr(&slave)?;
         modes.output_flags.remove(OutputFlags::ONLCR);
-        tcsetattr(&pty.slave, SetArg::TCSANOW, &modes)?;
-        let flags = OFlag::from_bits_truncate(fcntl(pty.master.as_raw_fd(), FcntlArg::F_GETFL)?);
-        fcntl(
-            pty.master.as_raw_fd(),
-            FcntlArg::F_SETFL(flags | OFlag::O_NONBLOCK),
-        )?;
-        Ok((PtyMaster(Arc::new(AsyncFd::new(pty.master)?)), pty.slave))
+        tcsetattr(&slave, SetArg::TCSANOW, &modes)?;
+        Ok((PtyMaster(Arc::new(AsyncFd::new(master)?)), slave))
     }
 
     /// Makes the command a session leader with the terminal (its stdin) as its controlling
