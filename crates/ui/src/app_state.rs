@@ -646,11 +646,31 @@ impl AppState {
     }
 
     fn on_open_active(&mut self, now: Instant) -> Vec<Effect> {
+        // From a workspace this is the drift banner's Follow: say why it cannot go (#302).
+        let following = self.is_workspace();
         let Some(p) = self.host.project.clone() else {
-            return Vec::new();
+            log::info!("Follow / Open it ignored: the host reports no project");
+            return if following {
+                vec![Effect::Toast(
+                    "Nothing to follow: the sandbox has no project open now.".into(),
+                )]
+            } else {
+                Vec::new()
+            };
         };
         if self.overlay != Overlay::None {
-            return Vec::new();
+            let busy = match self.overlay {
+                Overlay::Opening { .. } => "a project is still opening",
+                Overlay::Closing(_) => "the project is closing",
+                Overlay::Exiting(_) => "Petard is exiting",
+                Overlay::None => unreachable!(),
+            };
+            log::info!("Follow / Open it for {} ignored: {busy}", p.id);
+            return if following {
+                vec![Effect::Toast(format!("Cannot follow yet: {busy}."))]
+            } else {
+                Vec::new()
+            };
         }
         match &self.screen {
             Screen::Entry => self.begin_enter_workspace(p, now),
@@ -1330,6 +1350,24 @@ mod tests {
             vec![Effect::LeaveWorkspace]
         );
         assert_eq!(s.screen, Screen::Entry);
+
+        // Follow never does nothing silently (#302).
+        let (mut s, t0) = in_workspace();
+        poll(&mut s, host(Some("p2")), t0);
+        poll(&mut s, host(None), t0);
+        let fx = s.handle(Event::OpenActive, t0, &idle());
+        assert!(
+            matches!(fx.as_slice(), [Effect::Toast(m)] if m.contains("no project open")),
+            "{fx:?}"
+        );
+        poll(&mut s, host(Some("p2")), t0);
+        let fx = s.handle(Event::OpenActive, t0, &idle());
+        assert_eq!(fx, vec![Effect::EnterWorkspace(proj("p2"))]);
+        let fx = s.handle(Event::OpenActive, t0, &idle());
+        assert!(
+            matches!(fx.as_slice(), [Effect::Toast(m)] if m.contains("still opening")),
+            "a second click while it enters: {fx:?}"
+        );
     }
 
     #[test]
