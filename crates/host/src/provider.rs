@@ -1494,10 +1494,25 @@ impl ModelConfig {
 /// `view` is [`ModelConfig::test_report`]; `ok`, `message` and `http_status` are replaced.
 pub async fn live_test_report(mut view: Value, url: &str, key: &str, model: &str) -> Value {
     let (ok, message, status) = probe_models(url, key, model, MODEL_TEST_TIMEOUT).await;
+    let mut message = message.replace(key, "[REDACTED]");
+    if let Some(shown) = url_without_userinfo(url) {
+        message = message.replace(url, &shown);
+    }
     view["ok"] = json!(ok);
-    view["message"] = json!(message.replace(key, "[REDACTED]"));
+    view["message"] = json!(message);
     view["http_status"] = json!(status);
     view
+}
+
+/// `url` with any `user:password@` removed, or `None` when it has none.
+fn url_without_userinfo(url: &str) -> Option<String> {
+    let mut parsed = reqwest::Url::parse(url).ok()?;
+    if parsed.username().is_empty() && parsed.password().is_none() {
+        return None;
+    }
+    let _ = parsed.set_username("");
+    let _ = parsed.set_password(None);
+    Some(parsed.to_string())
 }
 
 async fn probe_models(
@@ -1524,7 +1539,17 @@ async fn probe_models(
     let status = resp.status().as_u16();
     let text = resp.text().await.unwrap_or_default();
     if (200..300).contains(&status) {
-        let ids = listed_model_ids(&text);
+        // A web page or other JSON at the base URL also answers 2xx: only a model list
+        // shows this is the provider's API.
+        let Some(ids) = listed_model_ids(&text) else {
+            return (
+                false,
+                format!(
+                    "{url} answered (HTTP {status}), but not with a model list. Check the base URL."
+                ),
+                Some(status),
+            );
+        };
         let message = if ids.is_empty() {
             "The provider accepted the key.".to_string()
         } else if ids
@@ -1554,22 +1579,28 @@ async fn probe_models(
 }
 
 /// Model ids from an OpenAI-style `{"data": [{"id": ...}]}` or Gemini-style
-/// `{"models": [{"name": ...}]}` list.
-fn listed_model_ids(text: &str) -> Vec<String> {
-    let Ok(v) = serde_json::from_str::<Value>(text) else {
-        return Vec::new();
-    };
-    ["data", "models"]
+/// `{"models": [{"name": ...}]}` list. `None` when the body is not such a list.
+fn listed_model_ids(text: &str) -> Option<Vec<String>> {
+    let v = serde_json::from_str::<Value>(text).ok()?;
+    let lists: Vec<&Vec<Value>> = ["data", "models"]
         .iter()
         .filter_map(|k| v.get(*k).and_then(Value::as_array))
-        .flatten()
-        .filter_map(|m| {
-            m.get("id")
-                .or_else(|| m.get("name"))
-                .and_then(Value::as_str)
-        })
-        .map(str::to_string)
-        .collect()
+        .collect();
+    if lists.is_empty() {
+        return None;
+    }
+    Some(
+        lists
+            .into_iter()
+            .flatten()
+            .filter_map(|m| {
+                m.get("id")
+                    .or_else(|| m.get("name"))
+                    .and_then(Value::as_str)
+            })
+            .map(str::to_string)
+            .collect(),
+    )
 }
 
 /// The provider's own error text: `error.message`, `error`, `message` or `detail`, else the
@@ -4245,6 +4276,12 @@ mod tests {
             "the key is sent"
         );
 
+        // Gemini lists `models/<id>`.
+        let view = super::live_test_report(json!({}), &url, SENTINEL, "grok-3-mini").await;
+        assert!(view["message"]
+            .as_str()
+            .unwrap()
+            .contains("lists grok-3-mini"));
         let view = super::live_test_report(json!({}), &url, SENTINEL, "grok-9").await;
         assert_eq!(view["ok"], true);
         assert!(
@@ -4264,6 +4301,50 @@ mod tests {
         let msg = view["message"].as_str().unwrap();
         assert!(msg.contains("billing"), "{msg}");
         assert!(msg.contains("spending-limit"), "{msg}");
+
+        // A website at the base URL answers 200, but not with a model list.
+        let (base, _) = canned_server("200 OK", "<html><h1>Welcome to nginx!</h1></html>").await;
+        let view =
+            super::live_test_report(json!({}), &super::models_url(&base), SENTINEL, "m").await;
+        assert_eq!(view["ok"], false, "{view}");
+        assert!(view["message"]
+            .as_str()
+            .unwrap()
+            .contains("not with a model list"));
+        let (base, _) = canned_server("200 OK", r#"{"status":"ok"}"#).await;
+        let view =
+            super::live_test_report(json!({}), &super::models_url(&base), SENTINEL, "m").await;
+        assert_eq!(view["ok"], false, "{view}");
+        let (base, _) = canned_server(
+            "200 OK",
+            r#"{"models":[{"name":"models/gemini-2.5-flash"}]}"#,
+        )
+        .await;
+        let view = super::live_test_report(
+            json!({}),
+            &super::models_url(&base),
+            SENTINEL,
+            "gemini-2.5-flash",
+        )
+        .await;
+        assert!(
+            view["message"]
+                .as_str()
+                .unwrap()
+                .contains("lists gemini-2.5-flash"),
+            "{view}"
+        );
+
+        // A password in the base URL never reaches the report.
+        let view = super::live_test_report(
+            json!({}),
+            "http://user:hunter2pw@127.0.0.1:9/v1/models",
+            SENTINEL,
+            "m",
+        )
+        .await;
+        assert_eq!(view["ok"], false);
+        assert!(!view.to_string().contains("hunter2pw"), "{view}");
 
         // A provider that echoes the key never gets it into the report.
         let (base, _) = canned_server(
@@ -4288,6 +4369,13 @@ mod tests {
         let mut cleared = cfg;
         let _ = apply_key_body(&mut cleared, &mut json!({"clear": true}));
         assert!(cleared.live_test_target().is_none());
+        // Stub and scripted make no call, even with a key set.
+        for kind in [super::ProviderKind::Stub, super::ProviderKind::Scripted] {
+            let mut keyed = xai_from_env_key();
+            keyed.kind = kind;
+            assert!(keyed.api_key.is_some());
+            assert!(keyed.live_test_target().is_none(), "{kind:?}");
+        }
         assert_eq!(
             super::models_url("https://generativelanguage.googleapis.com/v1beta"),
             "https://generativelanguage.googleapis.com/v1beta/openai/models"
