@@ -505,6 +505,30 @@ impl FactsLiveFeed {
         );
     }
 
+    /// Non-blocking start or stop of a project MCP server (#165); the tool catalog is
+    /// fetched again after.
+    pub fn set_mcp_server(&self, name: &str, rel_path: &str, enabled: bool) {
+        let (name, rel_path) = (name.to_string(), rel_path.to_string());
+        let api = Arc::clone(&self.api);
+        let shared = Arc::clone(&self.shared);
+        let repaint = self.repaint.clone();
+        self.spawn(
+            "mcp-server",
+            Box::new(move || {
+                let res = api::set_mcp_server(api.as_ref(), &name, &rel_path, enabled);
+                if let Ok(mut s) = shared.lock() {
+                    s.tools_fetched = false;
+                    s.pending_toast = Some(match res {
+                        Ok(n) if enabled => (format!("Started {name}: {n} tools"), false),
+                        Ok(_) => (format!("Stopped {name}"), false),
+                        Err(e) => (format!("{name}: {}", e.message()), true),
+                    });
+                }
+                Self::wake(&repaint);
+            }),
+        );
+    }
+
     /// Non-blocking `PATCH /api/facts/tools/{percent_encoded_id}` with `{ "attached": bool }`
     /// (graceful 404/405 toast until H5 merges).
     pub fn toggle_tool_attach(&self, tool_id: &str, attached: bool) {

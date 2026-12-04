@@ -10,6 +10,7 @@ use crate::shell::{
     themed_ghost_button, themed_secondary_button, themed_segmented_control, SegmentOption,
 };
 use crate::theme::Tokens;
+use crate::widgets;
 use eframe::egui::{self, Align, Color32, CornerRadius, Layout, RichText, Ui, Vec2};
 use serde_json::Value;
 
@@ -240,8 +241,50 @@ pub fn draw_tool_detail(
     }
 }
 
-/// Renders the Center Detail View for a display-only repo MCP server (`McpServerEntryDto`).
-pub fn draw_mcp_server_detail(ui: &mut Ui, t: &Tokens, mcp: &McpServerEntryDto) {
+/// Where a project MCP server stands (#165), read from the live tool catalog.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum McpServerState {
+    NotStarted,
+    Running,
+    Failing,
+}
+
+/// The server's state and the tools it lists, from its catalog entries
+/// (`tool:mcp:<name>`, then `MCP: <name>` tools).
+pub fn mcp_server_state<'a>(
+    mcp: &McpServerEntryDto,
+    tools: &'a [ToolEntryDto],
+) -> (McpServerState, Vec<&'a ToolEntryDto>) {
+    let server_id = format!("tool:mcp:{}", mcp.name);
+    let label = format!("MCP: {}", mcp.name);
+    let state = match tools.iter().find(|x| x.id == server_id) {
+        Some(e) if e.attached && e.health == ToolHealth::Offline => McpServerState::Failing,
+        Some(e) if e.attached => McpServerState::Running,
+        _ => McpServerState::NotStarted,
+    };
+    let own = tools
+        .iter()
+        .filter(|x| x.id != server_id && x.provider_label == label)
+        .collect();
+    (state, own)
+}
+
+/// Petard starts stdio servers that name a command.
+pub fn mcp_server_startable(mcp: &McpServerEntryDto) -> bool {
+    mcp.transport == "stdio" && mcp.command.is_some()
+}
+
+/// Renders the Center Detail View for a repo MCP server (`McpServerEntryDto`): its config,
+/// whether it runs, and Start / Stop (a person's action, #165).
+pub fn draw_mcp_server_detail(
+    ui: &mut Ui,
+    t: &Tokens,
+    mcp: &McpServerEntryDto,
+    tools: &[ToolEntryDto],
+    actions: &mut Vec<FactsAction>,
+) {
+    let (state, own) = mcp_server_state(mcp, tools);
+    let startable = mcp_server_startable(mcp);
     ui.horizontal_wrapped(|ui| {
         ui.spacing_mut().item_spacing = Vec2::new(8.0, 4.0);
         ui.label(
@@ -252,7 +295,13 @@ pub fn draw_mcp_server_detail(ui: &mut Ui, t: &Tokens, mcp: &McpServerEntryDto) 
                 .color(t.ink),
         );
         badge_pill(ui, t.bg_elevated, t.muted, mcp.origin.badge());
-        badge_pill(ui, t.amber.gamma_multiply(0.18), t.amber, "Display-only");
+        let (fill, fg, text) = match state {
+            McpServerState::Running => (t.ok.gamma_multiply(0.16), t.ok, "Running"),
+            McpServerState::Failing => (t.amber.gamma_multiply(0.18), t.amber, "Last call failed"),
+            McpServerState::NotStarted if startable => (t.bg_elevated, t.muted, "Not started"),
+            McpServerState::NotStarted => (t.bg_elevated, t.muted, "Listed only"),
+        };
+        badge_pill(ui, fill, fg, text);
         if !mcp.transport.is_empty() {
             badge_pill(ui, t.cyan.gamma_multiply(0.16), t.cyan, &mcp.transport);
         }
@@ -273,13 +322,56 @@ pub fn draw_mcp_server_detail(ui: &mut Ui, t: &Tokens, mcp: &McpServerEntryDto) 
         .inner_margin(egui::Margin::symmetric(10, 8))
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
-            ui.label(
-                RichText::new(
-                    "Detected from repository IDE config. Display-only in v1: never started by Petard, and secret environment values are never transmitted.",
-                )
-                .size(11.5)
-                .color(t.amber),
+            let note = match state {
+                McpServerState::Running | McpServerState::Failing => {
+                    "Running. Its tools reach the agent as mcp__<server>__<tool>, and the mutation gate holds every call. Stop ends the process; Petard never restarts it on its own."
+                }
+                McpServerState::NotStarted if startable => {
+                    "Start runs the command below in the project folder with PATH, home and temp variables and only the environment keys listed (never Petard's model or GitHub keys). Petard never starts it on its own."
+                }
+                McpServerState::NotStarted => {
+                    "Petard starts stdio servers that name a command; this one is listed for reference. Secret values are never sent."
+                }
+            };
+            ui.add(
+                egui::Label::new(RichText::new(note).size(11.5).color(t.muted)).wrap(),
             );
+            ui.add_space(6.0);
+            let running = state != McpServerState::NotStarted;
+            if running || startable {
+                let clicked = if running {
+                    widgets::themed_secondary_button(ui, t, "Stop server", true).clicked()
+                } else {
+                    widgets::themed_primary_button(ui, t, "Start server", true).clicked()
+                };
+                if clicked {
+                    actions.push(FactsAction::SetMcpServer {
+                        name: mcp.name.clone(),
+                        rel_path: mcp.rel_path.clone(),
+                        enabled: !running,
+                    });
+                }
+            }
+            if !own.is_empty() {
+                ui.add_space(8.0);
+                ui.label(
+                    RichText::new(format!("TOOLS ({})", own.len()))
+                        .size(10.0)
+                        .strong()
+                        .color(t.muted),
+                );
+                for tool in &own {
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(&tool.name)
+                                .monospace()
+                                .size(11.5)
+                                .color(if tool.attached { t.ink } else { t.muted }),
+                        )
+                        .truncate(),
+                    );
+                }
+            }
         });
 
     ui.add_space(8.0);
@@ -353,4 +445,144 @@ pub fn badge_pill(ui: &mut Ui, fill: Color32, fg: Color32, text: &str) {
         .show(ui, |ui| {
             ui.label(RichText::new(text).size(10.5).color(fg));
         });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn server() -> McpServerEntryDto {
+        serde_json::from_value(json!({
+            "id": "mcp:cursor:github", "name": "github", "rel_path": ".cursor/mcp.json",
+            "origin": "cursor", "transport": "stdio", "command": "npx",
+            "args": ["-y", "server-github", "--token", "[redacted]"],
+            "env_keys": ["GITHUB_TOKEN"], "health": "not_connected"
+        }))
+        .unwrap()
+    }
+
+    fn catalog(started: bool) -> Vec<ToolEntryDto> {
+        let mut v = vec![json!({
+            "id": "tool:mcp:github", "name": "github", "provider": "mcp",
+            "provider_label": "MCP: github", "attached": started, "toggleable": false,
+            "health": if started { "ready" } else { "external_only" },
+            "safety_class": "network", "mutation_gated": true
+        })];
+        if started {
+            v.push(json!({
+                "id": "tool:mcp:mcp__github__search_code", "name": "mcp__github__search_code",
+                "provider": "mcp", "provider_label": "MCP: github", "attached": true,
+                "toggleable": true, "health": "ready", "safety_class": "network",
+                "mutation_gated": true
+            }));
+        }
+        serde_json::from_value(json!(v)).unwrap()
+    }
+
+    #[test]
+    fn the_catalog_says_whether_a_server_runs_and_lists_its_tools() {
+        let (off, on) = (catalog(false), catalog(true));
+        let (state, own) = mcp_server_state(&server(), &off);
+        assert_eq!((state, own.len()), (McpServerState::NotStarted, 0));
+        let (state, own) = mcp_server_state(&server(), &on);
+        assert_eq!(state, McpServerState::Running);
+        assert_eq!(own[0].name, "mcp__github__search_code");
+        let mut failing = catalog(true);
+        failing[0].health = ToolHealth::Offline;
+        assert_eq!(
+            mcp_server_state(&server(), &failing).0,
+            McpServerState::Failing
+        );
+        assert!(mcp_server_startable(&server()));
+        let mut http = server();
+        http.transport = "http".into();
+        http.command = None;
+        assert!(!mcp_server_startable(&http));
+    }
+
+    /// Start and Stop are a person's clicks on the server page; the page fits a narrow
+    /// and a wide center column.
+    #[test]
+    fn start_and_stop_are_clicks_and_the_page_fits() {
+        for (started, button, enabled) in
+            [(false, "Start server", true), (true, "Stop server", false)]
+        {
+            for width in [360.0_f32, 686.0] {
+                let ctx = egui::Context::default();
+                let t = Tokens::default();
+                let tools = catalog(started);
+                let run = |events: Vec<egui::Event>| {
+                    let mut actions = Vec::new();
+                    let out = ctx.run(
+                        egui::RawInput {
+                            screen_rect: Some(egui::Rect::from_min_size(
+                                egui::Pos2::ZERO,
+                                Vec2::new(width, 900.0),
+                            )),
+                            events,
+                            ..Default::default()
+                        },
+                        |ctx| {
+                            egui::CentralPanel::default().show(ctx, |ui| {
+                                draw_mcp_server_detail(ui, &t, &server(), &tools, &mut actions);
+                            });
+                        },
+                    );
+                    let texts: Vec<(String, egui::Rect)> = out
+                        .shapes
+                        .iter()
+                        .filter_map(|c| match &c.shape {
+                            egui::Shape::Text(ts) => Some((
+                                ts.galley.text().to_string(),
+                                ts.galley.rect.translate(ts.pos.to_vec2()),
+                            )),
+                            _ => None,
+                        })
+                        .collect();
+                    (actions, texts)
+                };
+                run(vec![]);
+                let (_, texts) = run(vec![]);
+                for (s, r) in &texts {
+                    assert!(
+                        r.right() <= width + 0.5,
+                        "{width}: {s:?} clips at {}",
+                        r.right()
+                    );
+                }
+                let status = if started { "Running" } else { "Not started" };
+                assert!(texts.iter().any(|(s, _)| s == status), "{texts:?}");
+                assert_eq!(
+                    texts.iter().any(|(s, _)| s == "mcp__github__search_code"),
+                    started
+                );
+                let at = texts.iter().find(|(s, _)| s == button).unwrap().1.center();
+                let click = vec![
+                    egui::Event::PointerMoved(at),
+                    egui::Event::PointerButton {
+                        pos: at,
+                        button: egui::PointerButton::Primary,
+                        pressed: true,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                    egui::Event::PointerButton {
+                        pos: at,
+                        button: egui::PointerButton::Primary,
+                        pressed: false,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                ];
+                let (actions, _) = run(click);
+                assert!(
+                    matches!(
+                        actions.as_slice(),
+                        [FactsAction::SetMcpServer { name, rel_path, enabled: e }]
+                            if name == "github" && rel_path == ".cursor/mcp.json" && *e == enabled
+                    ),
+                    "{width}: {actions:?}"
+                );
+            }
+        }
+    }
 }

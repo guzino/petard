@@ -159,6 +159,12 @@ pub enum FactsAction {
         id: String,
         attached: bool,
     },
+    /// A person starts or stops a project MCP server (#165).
+    SetMcpServer {
+        name: String,
+        rel_path: String,
+        enabled: bool,
+    },
     OpenCompiledPreview,
     RefreshCompiledPreview,
     CloseCompiledPreview,
@@ -715,6 +721,15 @@ pub fn draw_facts_panel_live(
             FactsAction::ToggleToolAttach { id, attached } => {
                 if let Some(feed) = live {
                     feed.toggle_tool_attach(&id, attached);
+                }
+            }
+            FactsAction::SetMcpServer {
+                name,
+                rel_path,
+                enabled,
+            } => {
+                if let Some(feed) = live {
+                    feed.set_mcp_server(&name, &rel_path, enabled);
                 }
             }
             FactsAction::Rescan => {

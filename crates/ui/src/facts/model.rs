@@ -443,8 +443,8 @@ impl DetectedFileDto {
     }
 }
 
-/// Display-only external MCP server parsed from repo IDE config (`.cursor/mcp.json`, ...).
-/// Never started by Petard; only env variable names (`env_keys`) are ever transmitted.
+/// External MCP server parsed from repo IDE config (`.cursor/mcp.json`, ...). Petard starts
+/// one only when a person asks (#165); only env variable names (`env_keys`) are ever sent.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct McpServerEntryDto {
     pub id: String,
@@ -509,7 +509,7 @@ impl ToolHealth {
             Self::Ready => "Ready",
             Self::Degraded => "Degraded",
             Self::Offline => "Offline",
-            Self::ExternalOnly => "Display-only",
+            Self::ExternalOnly => "Not started",
         }
     }
 }

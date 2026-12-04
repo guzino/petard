@@ -375,6 +375,28 @@ pub fn fetch_tools(api: &dyn FactsApi) -> Result<Vec<ToolEntryDto>, FactsApiErro
     Ok(reply.tools)
 }
 
+/// `POST /api/facts/mcp/servers/{name}` with `{ "enabled", "rel_path" }` (#165): a person
+/// starts or stops a project MCP server. Returns the started server's tool count.
+pub fn set_mcp_server(
+    api: &dyn FactsApi,
+    name: &str,
+    rel_path: &str,
+    enabled: bool,
+) -> Result<usize, FactsApiError> {
+    let path = format!("/api/facts/mcp/servers/{}", percent_encode_segment(name));
+    let payload = serde_json::json!({ "enabled": enabled, "rel_path": rel_path });
+    let (status, body) = api.post(&path, &payload).map_err(FactsApiError::Offline)?;
+    if !(200..300).contains(&status) {
+        return Err(classify_error(status, &body));
+    }
+    let v: Value = serde_json::from_str(&body).unwrap_or(Value::Null);
+    Ok(v["servers"]
+        .as_array()
+        .and_then(|list| list.iter().find(|s| s["name"] == name))
+        .and_then(|s| s["tools"].as_array())
+        .map_or(0, Vec::len))
+}
+
 /// `PATCH /api/facts/tools/{percent_encoded_id}` with `{ "attached": bool }` (H5 tool attach toggle).
 pub fn patch_tool_attach(
     api: &dyn FactsApi,
