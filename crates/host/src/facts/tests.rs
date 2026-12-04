@@ -345,13 +345,47 @@ fn mcp_args_hide_url_credentials_bearer_headers_and_jwts() {
         "Bearer xyz",
         jwt,
         "https://example.com/plain",
+        "X-Api-Key: HDRVAL",
+        "token:TOKVAL",
+        "-pMYPASS",
+        "Server=db.local;User Id=sa;Password=CONNVAL;",
+        "-p8080",
+        "Data Source=postgres://u:URLPW@h/db;Password=X",
+        "Server=db;Password=P;Extra=eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.dozjgNryP4J3jVmNHl0w5N_XgL0n3I9PlFUP0THsR8U",
+        "Server=db;Password=\"QA;QB\";Port=5",
+        "keycloak.local:8443",
+        "auth.example.com:443",
+        "monkey:3",
+        "tokenizer:v2",
+        "-p8080:80",
+        "-p127.0.0.1:8080:80",
+        "-p3.12",
     ]
     .iter()
     .map(|s| s.to_string())
     .collect();
     let out = index::redact_args(&args).join(" ");
-    for secret in ["PASS", "abc.def.ghi", "xyz", "eyJhbGci", "sslkey"] {
+    for secret in [
+        "PASS", "abc.def.ghi", "xyz", "eyJhbGci", "sslkey", "HDRVAL", "TOKVAL", "MYPASS",
+        "CONNVAL", "URLPW", "QB",
+    ] {
         assert!(!out.contains(secret), "{secret}: {out}");
+    }
+    for kept in [
+        "X-Api-Key:",
+        "Server=db.local;User Id=sa;Password=",
+        "-p8080",
+        "postgres://h/db",
+        ";Port=5",
+        "keycloak.local:8443",
+        "auth.example.com:443",
+        "monkey:3",
+        "tokenizer:v2",
+        "-p8080:80",
+        "-p127.0.0.1:8080:80",
+        "-p3.12",
+    ] {
+        assert!(out.contains(kept), "{kept}: {out}");
     }
     assert!(out.contains("postgresql://db.local:5432/app"), "{out}");
     assert!(out.contains("https://example.com/plain"), "{out}");
