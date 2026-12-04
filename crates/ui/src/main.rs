@@ -2473,7 +2473,9 @@ impl PetardApp {
                     }),
             )
             .show(ctx, |ui| {
-                draw_nav(ui, t, &mut ws.nav, collapsed);
+                if let Some(page) = draw_nav(ui, t, ws.nav, collapsed) {
+                    ws.go_to(page);
+                }
             });
 
         let live_target_attached = ir_feed
@@ -3762,14 +3764,16 @@ fn toggle_review_pane(review_view: &mut ReviewViewState) {
     }
 }
 
-fn draw_nav(ui: &mut Ui, t: &Tokens, nav: &mut NavId, collapsed: bool) {
+/// The rail; returns the page clicked, for [`WorkspaceUi::go_to`] (#305).
+fn draw_nav(ui: &mut Ui, t: &Tokens, nav: NavId, collapsed: bool) -> Option<NavId> {
+    let mut clicked = None;
     let item_w = ui.available_width();
     let item_h = 48.0_f32;
 
     ui.vertical(|ui| {
         ui.spacing_mut().item_spacing.y = 10.0;
         for &(id, label) in icons::NAV {
-            let selected = *nav == id;
+            let selected = nav == id;
             let (rect, response) =
                 ui.allocate_exact_size(Vec2::new(item_w, item_h), Sense::click());
             let hovered = response.hovered();
@@ -3824,13 +3828,14 @@ fn draw_nav(ui: &mut Ui, t: &Tokens, nav: &mut NavId, collapsed: bool) {
             }
             let response = response.on_hover_cursor(egui::CursorIcon::PointingHand);
             if response.clicked() {
-                *nav = id;
+                clicked = Some(id);
             }
             if collapsed {
                 response.on_hover_text(label);
             }
         }
     });
+    clicked
 }
 
 fn lerp_rgb(a: Color32, b: Color32, t: f32) -> Color32 {
@@ -5083,7 +5088,9 @@ mod tests {
                             .inner_margin(egui::Margin::symmetric(10, 12)),
                     )
                     .show(ctx, |ui| {
-                        draw_nav(ui, &t, &mut nav, collapsed);
+                        if let Some(page) = draw_nav(ui, &t, nav, collapsed) {
+                            nav = page;
+                        }
                     });
             });
             assert!(!out.shapes.is_empty());

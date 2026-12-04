@@ -253,10 +253,14 @@ mod tests {
         let mut ws = workspace();
         let from = ws.nav;
         ws.go_to(NavId::IrGraph);
+        let at = line!() + 1;
         ws.go_to(NavId::Console);
         let line = ws.take_page_change(from).unwrap();
         assert!(line.contains("-> Console (from "), "{line}");
-        assert!(line.contains("workspace_ui.rs:"), "{line}");
+        assert!(
+            line.ends_with(&format!(":{at})")),
+            "the caller's line: {line}"
+        );
         assert_eq!(ws.take_page_change(NavId::Console), None, "the page stayed");
         ws.nav = NavId::Facts;
         let line = ws.take_page_change(NavId::Console).unwrap();
