@@ -258,6 +258,8 @@ async fn await_human_answer(
     };
     let since = session.next_seq();
     let inputs = session.inputs();
+    // How the pause ended; `resumed` when run control released it.
+    let mut ended_by = "resumed";
     loop {
         let released = notify.notified();
         {
@@ -271,6 +273,7 @@ async fn await_human_answer(
             }
             let decision = needs_you_decision(session.inputs() > inputs, session.exit_status());
             if let Some(decision) = decision {
+                ended_by = decision;
                 let gate = st.run.release_needs_you(decision);
                 publish_run(&mut st, gate);
                 break;
@@ -299,6 +302,7 @@ async fn await_human_answer(
             })
         }
     };
+    result["after_answer"]["ended_by"] = json!(ended_by);
     Ok(())
 }
 
@@ -6469,9 +6473,9 @@ mod needs_you_tests {
             Arc::clone(&st.terminal_sessions)
         };
         #[cfg(windows)]
-        let command = "set /p PETARD_NY=Password: & echo done";
+        let command = "set /p PETARD_NY=Password: & call echo done %PETARD_NY%";
         #[cfg(not(windows))]
-        let command = "printf 'Password: '; read x; echo done";
+        let command = "printf 'Password: '; read x; echo done $x";
         let result = tokio::time::timeout(
             Duration::from_secs(20),
             crate::terminal::run_tool(&dir, &json!({ "command": command }), None, Some(&store)),
@@ -6521,7 +6525,16 @@ mod needs_you_tests {
         assert!(state.lock().await.run.pause.is_some());
 
         // The person answers in the Terminal tab.
-        session.send_input("hunter2", false, false).await.unwrap();
+        // Through the HTTP route the tab uses; the program echoes the answer.
+        let (code, _) = crate::terminal_session::handle(
+            &state,
+            "POST",
+            &format!("/terminal/sessions/{id}/input"),
+            "",
+            &json!({ "input": "hunter2" }),
+        )
+        .await;
+        assert_eq!(code, 200);
         let result = tokio::time::timeout(Duration::from_secs(20), waiter)
             .await
             .expect("the answered turn stayed paused")
@@ -6534,7 +6547,13 @@ mod needs_you_tests {
             after["output"].as_str().unwrap().contains("done"),
             "{result}"
         );
+        assert_eq!(after["ended_by"], "answered", "{result}");
+        assert!(
+            after["output"].as_str().unwrap().contains("[REDACTED]"),
+            "{result}"
+        );
         assert!(!result.to_string().contains("hunter2"), "{result}");
+        assert!(!session.detail(0).to_string().contains("hunter2"));
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
