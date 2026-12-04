@@ -533,6 +533,9 @@ pub struct TerminalTabState {
     saved_out: Option<(String, PolicyView)>,
     /// The host refused the app's copy: no more restores until a person saves.
     restore_refused: bool,
+    /// Height the answer area under the output took last frame, so the output leaves it
+    /// room (0 until it is first drawn).
+    answer_h: f32,
 }
 
 fn spawn<T: Send + 'static>(
@@ -587,6 +590,11 @@ fn policy_request(body: Option<Value>) -> Result<PolicyView, String> {
     }
     serde_json::from_value(v).map_err(|e| e.to_string())
 }
+
+/// Room for the answer row's Enter and Send buttons beside the input.
+const ANSWER_BUTTONS_W: f32 = 120.0;
+/// Space kept under the answer area, so its last row never meets the panel's edge.
+const ANSWER_BOTTOM_PAD: f32 = 10.0;
 
 /// Space between the policy panel's groups and around it.
 const POLICY_GAP: f32 = 12.0;
@@ -1272,6 +1280,7 @@ pub fn show(ui: &mut Ui, t: &Tokens, state: &mut TerminalTabState) {
             }
         });
     });
+    ui.add_space(4.0);
     ui.label(
         RichText::new(format!("$ {}", session.command))
             .font(FontId::monospace(11.5))
@@ -1321,7 +1330,15 @@ pub fn show(ui: &mut Ui, t: &Tokens, state: &mut TerminalTabState) {
 
     // Output, pinned to the bottom while new output arrives. Only the rows in view are
     // laid out, so a long log costs no more per frame than a short one.
-    let input_h = if session.running { 74.0 } else { 0.0 };
+    // The answer area is measured as it is drawn (its prompt lines wrap with the dock's
+    // width); until then a generous guess keeps it on screen.
+    let input_h = if !session.running {
+        0.0
+    } else if state.answer_h > 0.0 {
+        state.answer_h + ANSWER_BOTTOM_PAD
+    } else {
+        120.0
+    };
     let empty = Transcript::default();
     let transcript = state
         .transcripts
@@ -1373,7 +1390,8 @@ pub fn show(ui: &mut Ui, t: &Tokens, state: &mut TerminalTabState) {
     if !session.running {
         return;
     }
-    ui.add_space(8.0);
+    let answer_top = ui.cursor().top();
+    ui.add_space(10.0);
     // The prompt and how to answer it.
     let secret = session.needs_human.as_deref() == Some("secret");
     match (&session.prompt, status) {
@@ -1401,11 +1419,13 @@ pub fn show(ui: &mut Ui, t: &Tokens, state: &mut TerminalTabState) {
             );
         }
     }
-    ui.add_space(4.0);
+    ui.add_space(6.0);
     let mut send: Option<Option<&'static str>> = None;
+    // One row: the answer, then Enter (an empty line) and Send.
     ui.horizontal(|ui| {
         let hide = state.hide_input || secret;
-        let w = (ui.available_width() - 70.0).max(120.0);
+        let buttons_w = ANSWER_BUTTONS_W + ui.spacing().item_spacing.x * 2.0;
+        let w = (ui.available_width() - buttons_w).max(96.0);
         let placeholder = if hide {
             "Secret (hidden, not kept)"
         } else {
@@ -1423,6 +1443,12 @@ pub fn show(ui: &mut Ui, t: &Tokens, state: &mut TerminalTabState) {
         if resp.text_response.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
             send = Some(None);
         }
+        if widgets::themed_secondary_button(ui, t, "Enter", true)
+            .on_hover_text("Send an empty line")
+            .clicked()
+        {
+            send = Some(Some(""));
+        }
         if widgets::themed_button(ui, t, "Send", ButtonVariant::Primary, true)
             .on_hover_cursor(CursorIcon::PointingHand)
             .clicked()
@@ -1430,28 +1456,30 @@ pub fn show(ui: &mut Ui, t: &Tokens, state: &mut TerminalTabState) {
             send = Some(None);
         }
     });
-    ui.add_space(4.0);
-    ui.horizontal(|ui| {
-        for (label, input) in session
-            .prompt
-            .as_deref()
-            .map(quick_choices)
-            .unwrap_or_default()
-        {
-            if widgets::themed_secondary_button(ui, t, label, true).clicked() {
-                send = Some(Some(input));
+    // Quick answers (Yes / No) and Hide input, only when there are any.
+    let choices = session
+        .prompt
+        .as_deref()
+        .map(quick_choices)
+        .unwrap_or_default();
+    if !choices.is_empty() || !secret {
+        ui.add_space(6.0);
+        ui.horizontal(|ui| {
+            for (label, input) in choices {
+                if widgets::themed_secondary_button(ui, t, label, true).clicked() {
+                    send = Some(Some(input));
+                }
             }
-        }
-        if widgets::themed_secondary_button(ui, t, "Enter", true)
-            .on_hover_text("Send an empty line")
-            .clicked()
-        {
-            send = Some(Some(""));
-        }
-        if !secret {
-            widgets::themed_checkbox(ui, t, &mut state.hide_input, "Hide input");
-        }
-    });
+            if !secret {
+                widgets::themed_checkbox(ui, t, &mut state.hide_input, "Hide input");
+            }
+        });
+    }
+    let answer_h = ui.cursor().top() - answer_top;
+    if (answer_h - state.answer_h).abs() > 0.5 {
+        state.answer_h = answer_h;
+        ctx.request_repaint();
+    }
     if let Some(text) = send {
         // A quick answer (Yes, No, Enter) is not a secret.
         let hidden = text.is_none() && (state.hide_input || secret);
@@ -1811,6 +1839,22 @@ mod tests {
                 assert!(has(want), "{width}: {want}: {texts:?}");
             }
             assert!(!has("Hide input"), "{width}: a secret is always hidden");
+            // Enter and Send sit on the answer's row, and nothing runs off the bottom.
+            let at = |want: &str| texts.iter().find(|(s, _)| s == want).unwrap().1;
+            let row = at("Secret (hidden, not kept)").center().y;
+            for button in ["Enter", "Send"] {
+                assert!(
+                    (at(button).center().y - row).abs() < 3.0,
+                    "{width}: {button} is on the answer row"
+                );
+            }
+            for (s, r) in &texts {
+                assert!(
+                    r.bottom() <= 700.0 - ANSWER_BOTTOM_PAD + 0.5,
+                    "{width}: {s:?} runs past the bottom at {}",
+                    r.bottom()
+                );
+            }
             for (s, r) in &texts {
                 assert!(
                     r.right() <= width + 0.5,
