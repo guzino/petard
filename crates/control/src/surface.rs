@@ -2352,6 +2352,7 @@ mod tests {
         assert_eq!(index_status_subpath("/api/facts"), None);
     }
 
+    #[test]
     fn facts_routes_map_to_host_paths_verbatim() {
         assert_eq!(facts_subpath("/api/facts"), Some("/facts"));
         assert_eq!(facts_subpath("/api/facts/rescan"), Some("/facts/rescan"));

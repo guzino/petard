@@ -809,6 +809,53 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// Input reaches only the prompt the command waits on: no typing ahead into a later
+    /// prompt, nothing while it runs, and a dropped call stops the command.
+    #[tokio::test]
+    async fn terminal_input_answers_one_prompt_and_stops_with_its_turn() {
+        use crate::terminal_session::run_input_tool;
+        let dir = scratch_dir("typeahead");
+        let store = Arc::new(Store::default());
+        #[cfg(windows)]
+        let command = "set /p PETARD_T293A=Name? & ping -n 30 127.0.0.1 > nul";
+        #[cfg(not(windows))]
+        let command = "printf 'Name? '; read a; sleep 30";
+        let out = tokio::time::timeout(
+            Duration::from_secs(20),
+            run_tool(&dir, &json!({ "command": command }), None, Some(&store)),
+        )
+        .await
+        .expect("hung")
+        .unwrap();
+        let id = out["session_id"].as_str().unwrap().to_string();
+        let ahead = run_input_tool(
+            &store,
+            &dir,
+            &json!({ "session_id": id, "input": "proj\ny" }),
+        )
+        .await;
+        assert!(ahead.is_err(), "a newline would type ahead: {ahead:?}");
+
+        // Answered, the command runs on; the call waiting on it is dropped (a stopped turn).
+        let args = json!({ "session_id": id, "input": "proj" });
+        let call = run_input_tool(&store, &dir, &args);
+        assert!(tokio::time::timeout(Duration::from_secs(3), call)
+            .await
+            .is_err());
+        let session = store.get(&dir, &id).unwrap();
+        let settled = tokio::time::timeout(Duration::from_secs(10), session.settle())
+            .await
+            .expect("the dropped call left its command running");
+        assert!(
+            matches!(settled, Settled::Exited(e) if e.stopped),
+            "stopped"
+        );
+        let not_waiting =
+            run_input_tool(&store, &dir, &json!({ "session_id": id, "input": "y" })).await;
+        assert!(not_waiting.is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// The sweep path: stdin closed, no session.
     async fn run_plain(
         root: &Path,

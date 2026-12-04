@@ -48,7 +48,7 @@ pub fn input_tool_schema() -> Value {
                     },
                     "input": {
                         "type": "string",
-                        "description": "Line to send; a newline is added"
+                        "description": "One line answering the current prompt; a newline is added. Omit it to keep waiting when the output only paused."
                     },
                     "close_stdin": {
                         "type": "boolean",
@@ -305,6 +305,26 @@ impl Session {
         Ok(())
     }
 
+    /// Waits until output past `since` arrives or the command exits.
+    pub async fn wait_for_more(&self, since: u64) {
+        let mut rx = self.exit.subscribe();
+        loop {
+            let more = {
+                let t = self.transcript();
+                t.chunks
+                    .iter()
+                    .any(|c| c.seq >= since && c.stream != Stream::In)
+            };
+            if more || rx.borrow_and_update().is_some() {
+                return;
+            }
+            tokio::select! {
+                _ = rx.changed() => {}
+                () = tokio::time::sleep(POLL) => {}
+            }
+        }
+    }
+
     /// Waits until the command exits or stops on a prompt.
     pub async fn settle(&self) -> Settled {
         let mut rx = self.exit.subscribe();
@@ -412,6 +432,10 @@ pub fn needs_human(context: &str) -> Option<&'static str> {
         "passphrase",
         "passcode",
         "pin:",
+        "enter pin",
+        "api key",
+        "access key",
+        "private key",
         "token",
         "secret",
         "otp",
@@ -503,7 +527,7 @@ pub(crate) fn waiting_json(session: &Session, prompt: &str, since: u64) -> Value
         "cwd": session.cwd,
         "note": match human {
             Some(_) => "This prompt needs a person: they answer it in the Terminal tab. Tell them what it asks and wait.",
-            None => "The command is still running. Answer with terminal_input {session_id, input}.",
+            None => "The command is still running. Answer with terminal_input {session_id, input} (one line per prompt), or call it with no input to keep waiting if this is not a prompt.",
         },
     })
 }
@@ -516,13 +540,20 @@ pub async fn run_input_tool(store: &Store, project: &Path, args: &Value) -> anyh
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .ok_or_else(|| anyhow::anyhow!("session_id required"))?;
-    let input = args.get("input").and_then(Value::as_str).unwrap_or("");
+    let input = args.get("input").and_then(Value::as_str);
     let close = args
         .get("close_stdin")
         .and_then(Value::as_bool)
         .unwrap_or(false);
-    if input.chars().count() > MAX_INPUT_CHARS {
-        anyhow::bail!("input is too long (max {MAX_INPUT_CHARS} characters)");
+    if let Some(input) = input {
+        if input.chars().count() > MAX_INPUT_CHARS {
+            anyhow::bail!("input is too long (max {MAX_INPUT_CHARS} characters)");
+        }
+        // One line answers one prompt: a newline would type ahead into the next one,
+        // past its policy check.
+        if input.contains(['\n', '\r']) {
+            anyhow::bail!("input must be a single line; answer each prompt with its own call");
+        }
     }
     let session = store
         .get(project, id)
@@ -533,18 +564,34 @@ pub async fn run_input_tool(store: &Store, project: &Path, args: &Value) -> anyh
             exit.code
         );
     }
-    if let Some(reason) = needs_human(&session.prompt_context()) {
-        return Ok(json!({
-            "ok": false,
-            "needs_human": reason,
-            "session_id": id,
-            "prompt": session.waiting_prompt(),
-            "error": "this prompt needs a person: they answer it in the Terminal tab. Tell them what it asks and wait.",
-        }));
-    }
     let since = session.next_seq();
-    session.send_input(input, true, close).await?;
-    Ok(match session.settle().await {
+    let mut guard = StopOnDrop::new(Arc::clone(&session));
+    if input.is_none() && !close {
+        // No input: keep waiting (a quiet progress bar read as a prompt).
+        session.wait_for_more(since).await;
+    } else {
+        // Input goes only to a prompt the command is waiting on, after its policy check.
+        let Some(prompt) = session.waiting_prompt() else {
+            guard.disarm();
+            anyhow::bail!(
+                "terminal session {id} is not waiting on a prompt; call terminal_input with no input to keep waiting"
+            );
+        };
+        if let Some(reason) = needs_human(&format!("{}\n{prompt}", session.prompt_context())) {
+            guard.disarm();
+            return Ok(json!({
+                "ok": false,
+                "needs_human": reason,
+                "session_id": id,
+                "prompt": prompt,
+                "error": "this prompt needs a person: they answer it in the Terminal tab. Tell them what it asks and wait.",
+            }));
+        }
+        session.send_input(input.unwrap_or(""), true, close).await?;
+    }
+    let settled = session.settle().await;
+    guard.disarm();
+    Ok(match settled {
         Settled::Prompt(prompt) => waiting_json(&session, &prompt, since),
         Settled::Exited(exit) => {
             let (output, truncated) = session.output_since(since);
@@ -694,6 +741,8 @@ mod tests {
         );
         assert_eq!(needs_human("Delete 14 files? [y/N]"), Some("destructive"));
         assert_eq!(needs_human("Are you sure? (y/n)"), Some("destructive"));
+        assert_eq!(needs_human("Enter API key:"), Some("secret"));
+        assert_eq!(needs_human("Enter PIN"), Some("secret"));
         assert_eq!(needs_human("Project name:"), None);
         assert_eq!(needs_human("Proceed with install? [Y/n]"), None);
     }
