@@ -9,11 +9,12 @@
 //! `terminal_input`. Password, passphrase, host-key and destructive prompts are left to a
 //! person, who answers them over HTTP. Input a person sends is never recorded.
 
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::io::AsyncWriteExt;
 use tokio::process::ChildStdin;
@@ -160,6 +161,9 @@ pub struct Session {
     exit: watch::Sender<Option<Exit>>,
     stop_requested: AtomicBool,
     readers_open: AtomicUsize,
+    /// The project's prompt policy, shared with the store so a change applies to running
+    /// sessions. Unset until the session joins a store.
+    policy: std::sync::OnceLock<Arc<RwLock<Policy>>>,
 }
 
 impl Session {
@@ -190,6 +194,18 @@ impl Session {
             exit: watch::channel(None).0,
             stop_requested: AtomicBool::new(false),
             readers_open: AtomicUsize::new(0),
+            policy: std::sync::OnceLock::new(),
+        }
+    }
+
+    /// Why this prompt must be answered by a person: the built-in rules, then the project's.
+    pub(crate) fn needs_human(&self, context: &str) -> Option<&'static str> {
+        match self.policy.get() {
+            Some(policy) => policy
+                .read()
+                .unwrap_or_else(|e| e.into_inner())
+                .check(context),
+            None => needs_human(context),
         }
     }
 
@@ -449,7 +465,7 @@ impl Session {
         let prompt = self.waiting_prompt();
         let needs_human = prompt
             .as_ref()
-            .and_then(|_| needs_human(&self.prompt_context()));
+            .and_then(|_| self.needs_human(&self.prompt_context()));
         let last_output_ms = self
             .transcript()
             .last_output
@@ -543,6 +559,79 @@ fn ends_with_counter(line: &str) -> bool {
         .is_some_and(|(a, b)| digits(a) && digits(b))
 }
 
+/// A project's own prompt rules (#293), on top of [`needs_human`]. They only add prompts
+/// that need a person: secrets, host keys and destructive confirmations always do.
+///
+/// Set by a person through `POST /terminal/policy` (never an agent tool). The host keeps it
+/// in memory only: any file in the sandbox is one the agent's shell can rewrite. The
+/// desktop app keeps the person's copy and sends it again when the host reports none set
+/// (after a restart).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Policy {
+    /// Every prompt needs a person: the agent answers none.
+    pub all_prompts: bool,
+    /// A prompt that mentions one of these (case-insensitive) needs a person.
+    pub phrases: Vec<String>,
+}
+
+/// Most project phrases kept, and their longest length in characters.
+pub const MAX_POLICY_PHRASES: usize = 50;
+pub const MAX_POLICY_PHRASE_CHARS: usize = 200;
+
+impl Policy {
+    pub fn check(&self, context: &str) -> Option<&'static str> {
+        if let Some(reason) = needs_human(context) {
+            return Some(reason);
+        }
+        if self.all_prompts {
+            return Some("project_policy");
+        }
+        let lower = context.to_lowercase();
+        self.phrases
+            .iter()
+            .any(|p| lower.contains(p.as_str()))
+            .then_some("project_rule")
+    }
+
+    /// Reads a policy from a request body: phrases trimmed, lowercased, de-duplicated, empty
+    /// ones dropped.
+    pub fn from_body(body: &Value) -> Result<Self, String> {
+        let obj = body.as_object().ok_or("JSON object required")?;
+        let all_prompts = match obj.get("all_prompts") {
+            None => false,
+            Some(Value::Bool(b)) => *b,
+            Some(_) => return Err("all_prompts must be true or false".into()),
+        };
+        let mut phrases: Vec<String> = Vec::new();
+        match obj.get("phrases") {
+            None | Some(Value::Null) => {}
+            Some(Value::Array(items)) => {
+                for item in items {
+                    let p = item.as_str().ok_or("phrases must be strings")?;
+                    let p = p.trim().to_lowercase();
+                    if p.chars().count() > MAX_POLICY_PHRASE_CHARS {
+                        return Err(format!(
+                            "a phrase is longer than {MAX_POLICY_PHRASE_CHARS} characters"
+                        ));
+                    }
+                    if !p.is_empty() && !phrases.contains(&p) {
+                        phrases.push(p);
+                    }
+                }
+            }
+            Some(_) => return Err("phrases must be a list of strings".into()),
+        }
+        if phrases.len() > MAX_POLICY_PHRASES {
+            return Err(format!("at most {MAX_POLICY_PHRASES} phrases"));
+        }
+        Ok(Self {
+            all_prompts,
+            phrases,
+        })
+    }
+}
+
 /// Why a prompt must be answered by a person, or `None` when the agent may answer it.
 pub fn needs_human(context: &str) -> Option<&'static str> {
     let lower = context.to_ascii_lowercase();
@@ -591,11 +680,16 @@ pub fn needs_human(context: &str) -> Option<&'static str> {
     }
 }
 
+/// A project's policy, shared by its sessions so a change reaches running ones.
+type SharedPolicy = Arc<RwLock<Policy>>;
+
 /// Every terminal session the host started, scoped by project.
 #[derive(Default)]
 pub struct Store {
     sessions: Mutex<Vec<Arc<Session>>>,
     next: AtomicU64,
+    /// Each project's prompt policy, and whether a person set it in this host run.
+    policies: Mutex<std::collections::HashMap<PathBuf, (SharedPolicy, bool)>>,
 }
 
 impl Store {
@@ -607,8 +701,36 @@ impl Store {
         self.sessions.lock().unwrap_or_else(|e| e.into_inner())
     }
 
+    /// The project's prompt policy, shared by its sessions.
+    pub fn policy(&self, project: &Path) -> Arc<RwLock<Policy>> {
+        let mut all = self.policies.lock().unwrap_or_else(|e| e.into_inner());
+        Arc::clone(
+            &all.entry(project.to_path_buf())
+                .or_insert_with(|| (Arc::new(RwLock::new(Policy::default())), false))
+                .0,
+        )
+    }
+
+    /// Whether a person set the project's policy in this host run. Until then only the
+    /// built-in rules apply.
+    pub fn policy_set(&self, project: &Path) -> bool {
+        let all = self.policies.lock().unwrap_or_else(|e| e.into_inner());
+        all.get(project).is_some_and(|(_, set)| *set)
+    }
+
+    /// Applies the project's policy to its sessions, running ones included.
+    pub fn set_policy(&self, project: &Path, policy: Policy) {
+        let shared = self.policy(project);
+        *shared.write().unwrap_or_else(|e| e.into_inner()) = policy;
+        let mut all = self.policies.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(entry) = all.get_mut(project) {
+            entry.1 = true;
+        }
+    }
+
     /// Adds `session`, dropping the project's oldest finished sessions past the limit.
     pub fn insert(&self, session: Arc<Session>) {
+        let _ = session.policy.set(self.policy(&session.project));
         let mut all = self.sessions();
         let project = session.project.clone();
         all.push(session);
@@ -638,10 +760,22 @@ impl Store {
     }
 }
 
+fn policy_json(store: &Store, project: &Path) -> Value {
+    let policy = store.policy(project);
+    let policy = policy.read().unwrap_or_else(|e| e.into_inner());
+    json!({
+        "ok": true,
+        "all_prompts": policy.all_prompts,
+        "phrases": policy.phrases,
+        "set": store.policy_set(project),
+        "always": ["secret", "host_key", "destructive"],
+    })
+}
+
 /// The JSON for a command that stopped on a prompt.
 pub(crate) fn waiting_json(session: &Session, prompt: &str, since: u64) -> Value {
     let (output, truncated) = session.output_since(since);
-    let human = needs_human(&session.prompt_context());
+    let human = session.needs_human(&session.prompt_context());
     json!({
         "ok": true,
         "waiting_for_input": true,
@@ -704,7 +838,9 @@ pub async fn run_input_tool(store: &Store, project: &Path, args: &Value) -> anyh
                 "terminal session {id} is not waiting on a prompt; call terminal_input with no input to keep waiting"
             );
         };
-        if let Some(reason) = needs_human(&format!("{}\n{prompt}", session.prompt_context())) {
+        if let Some(reason) =
+            session.needs_human(&format!("{}\n{prompt}", session.prompt_context()))
+        {
             guard.disarm();
             return Ok(json!({
                 "ok": false,
@@ -758,8 +894,10 @@ impl Drop for StopOnDrop {
 }
 
 pub fn is_route(path: &str) -> bool {
-    path == "/terminal/sessions" || path.starts_with("/terminal/sessions/")
+    path == "/terminal/sessions" || path.starts_with("/terminal/sessions/") || path == POLICY_ROUTE
 }
+
+const POLICY_ROUTE: &str = "/terminal/policy";
 
 /// `GET /terminal/sessions`, `GET /terminal/sessions/<id>?since=<seq>`,
 /// `POST /terminal/sessions/<id>/input` (`{"input", "close_stdin"}`, from a person: not
@@ -771,15 +909,44 @@ pub async fn handle(
     query: &str,
     body: &Value,
 ) -> (u16, Value) {
-    let (store, root) = {
+    let (store, root, project_id) = {
         let st = state.lock().await;
         let root = crate::workspace_fs::require_project_root(st.project.as_ref());
-        (Arc::clone(&st.terminal_sessions), root)
+        let id = st.project.as_ref().map(|p| p.id.clone());
+        (Arc::clone(&st.terminal_sessions), root, id)
     };
     let root = match root {
         Ok(root) => root,
         Err(e) => return (400, json!({ "ok": false, "error": e.to_string() })),
     };
+    if path == POLICY_ROUTE {
+        // A person's setting: this route is HTTP-only, never an agent tool.
+        return match method {
+            "GET" => (200, policy_json(&store, &root)),
+            "POST" => {
+                // Named by the sender, so a save from a view of another project (the app
+                // switched meanwhile) cannot land here.
+                match body.get("project_id").and_then(Value::as_str) {
+                    None => return (400, json!({ "ok": false, "error": "project_id required" })),
+                    Some(id) if Some(id) != project_id.as_deref() => {
+                        return (
+                            409,
+                            json!({ "ok": false, "error": "the sandbox has another project open" }),
+                        )
+                    }
+                    Some(_) => {}
+                }
+                match Policy::from_body(body) {
+                    Ok(policy) => {
+                        store.set_policy(&root, policy);
+                        (200, policy_json(&store, &root))
+                    }
+                    Err(e) => (400, json!({ "ok": false, "error": e })),
+                }
+            }
+            _ => (405, json!({ "ok": false, "error": "method not allowed" })),
+        };
+    }
     let rest = path
         .strip_prefix("/terminal/sessions")
         .unwrap_or("")
@@ -790,7 +957,14 @@ pub async fn handle(
     };
     if id.is_empty() {
         return match method {
-            "GET" => (200, json!({ "ok": true, "sessions": store.list(&root) })),
+            "GET" => (
+                200,
+                json!({
+                    "ok": true,
+                    "sessions": store.list(&root),
+                    "policy_set": store.policy_set(&root),
+                }),
+            ),
             _ => (405, json!({ "ok": false, "error": "method not allowed" })),
         };
     }
@@ -964,6 +1138,88 @@ mod tests {
         t.push(Stream::In, "x\n".into());
         assert_eq!(t.output_since(0), "b", "input is not output");
         assert!(!t.answered, "pushing input alone does not set answered");
+    }
+
+    /// A project's rules only add prompts that need a person; the built-in ones stay.
+    #[test]
+    fn project_policy_adds_prompts_that_need_a_person() {
+        let none = Policy::default();
+        assert_eq!(none.check("Proceed with install? [Y/n]"), None);
+        assert_eq!(none.check("Password:"), Some("secret"));
+
+        let rules = Policy::from_body(&json!({
+            "phrases": ["  Publish ", "publish", "", "migrate the DATABASE"],
+        }))
+        .unwrap();
+        assert_eq!(rules.phrases, vec!["publish", "migrate the database"]);
+        assert_eq!(rules.check("Publish to npm? [y/N]"), Some("project_rule"));
+        assert_eq!(
+            rules.check("Migrate the database now?"),
+            Some("project_rule")
+        );
+        assert_eq!(rules.check("Proceed? [Y/n]"), None);
+        assert_eq!(
+            rules.check("Delete it? [y/N]"),
+            Some("destructive"),
+            "built-in first"
+        );
+
+        let all = Policy::from_body(&json!({ "all_prompts": true })).unwrap();
+        assert_eq!(all.check("Proceed? [Y/n]"), Some("project_policy"));
+        assert_eq!(all.check("Enter passphrase:"), Some("secret"));
+
+        for bad in [
+            json!([]),
+            json!({ "all_prompts": "yes" }),
+            json!({ "phrases": "publish" }),
+            json!({ "phrases": [1] }),
+            json!({ "phrases": ["x".repeat(MAX_POLICY_PHRASE_CHARS + 1)] }),
+            json!({ "phrases": (0..=MAX_POLICY_PHRASES).map(|i| format!("p{i}")).collect::<Vec<_>>() }),
+        ] {
+            assert!(Policy::from_body(&bad).is_err(), "{bad}");
+        }
+    }
+
+    /// A policy applies to the project's running sessions at once and never reaches
+    /// another project. It lives in memory only: nothing in the project tree can set it,
+    /// and a new store (a host restart) starts unset, at the built-in rules.
+    #[test]
+    fn a_set_policy_reaches_running_sessions_and_stays_out_of_the_sandbox() {
+        let (a, b) = (Path::new("/p/a"), Path::new("/p/b"));
+        let store = Store::default();
+        let session = |project: &Path| {
+            let s = Arc::new(Session::new(
+                store.next_id(),
+                project,
+                "npm publish".into(),
+                project.display().to_string(),
+                None,
+                None,
+                vec![],
+            ));
+            store.insert(Arc::clone(&s));
+            s
+        };
+        let running = session(a);
+        let other = session(b);
+        let ask = "Publish 1.2.0 to the registry? [y/N]";
+        assert_eq!(running.needs_human(ask), None);
+        assert!(!store.policy_set(a));
+
+        let policy = Policy::from_body(&json!({ "phrases": ["publish"] })).unwrap();
+        store.set_policy(a, policy.clone());
+        assert!(store.policy_set(a));
+        assert!(!store.policy_set(b));
+        assert_eq!(
+            running.needs_human(ask),
+            Some("project_rule"),
+            "applies live"
+        );
+        assert_eq!(other.needs_human(ask), None, "per project");
+
+        let restarted = Store::default();
+        assert!(!restarted.policy_set(a), "the app sends it again");
+        assert_eq!(*restarted.policy(a).read().unwrap(), Policy::default());
     }
 
     #[test]

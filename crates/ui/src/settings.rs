@@ -383,6 +383,25 @@ pub struct ProjectsSettings {
     pub reopen_last_on_startup: bool,
     /// Keep unsent composer drafts (up to 8 KB) with Recent projects.
     pub keep_drafts_in_recents: bool,
+    /// Each project's terminal prompt policy (#293), by project id. Kept here, outside the
+    /// sandbox, so the agent cannot rewrite it; the host holds it only in memory and is
+    /// sent it again after a restart.
+    pub terminal_policies: std::collections::BTreeMap<String, TerminalPolicy>,
+}
+
+/// Which terminal prompts the agent must leave to a person, on top of the built-in ones.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct TerminalPolicy {
+    pub all_prompts: bool,
+    pub phrases: Vec<String>,
+}
+
+impl TerminalPolicy {
+    /// The phrase field's text: one phrase per comma.
+    pub fn phrases_text(&self) -> String {
+        self.phrases.join(", ")
+    }
 }
 
 impl Default for ProjectsSettings {
@@ -391,6 +410,7 @@ impl Default for ProjectsSettings {
             default_toolchain: "none".into(),
             reopen_last_on_startup: false,
             keep_drafts_in_recents: true,
+            terminal_policies: Default::default(),
         }
     }
 }
