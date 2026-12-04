@@ -334,6 +334,8 @@ pub struct TitlebarModel {
     pub dock_active: DockTab,
     /// The Context tab's near-limit dot (#266).
     pub context_near_limit: bool,
+    /// A terminal session waits for input (#293).
+    pub terminal_waiting: bool,
 }
 
 impl TitlebarModel {
@@ -584,6 +586,7 @@ impl TitlebarModel {
             review_unseen_pulse,
             dock_active: DockTab::Review,
             context_near_limit: false,
+            terminal_waiting: false,
         }
     }
 
@@ -1294,6 +1297,7 @@ fn dock_tab_badge(model: &TitlebarModel, tab: DockTab) -> bool {
     match tab {
         DockTab::Review => model.review_unseen_pulse,
         DockTab::Context => model.context_near_limit,
+        DockTab::Terminal => model.terminal_waiting,
     }
 }
 

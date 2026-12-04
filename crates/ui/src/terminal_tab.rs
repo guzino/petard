@@ -1,0 +1,1305 @@
+// Copyright 2026 Guzino (https://github.com/guzino)
+// SPDX-License-Identifier: Apache-2.0
+
+//! Terminal dock tab (#293): the agent's shell sessions, live.
+//!
+//! One sub-tab per session with its status (running, waiting for input, exited N), the
+//! streamed output with ANSI colors, find, copy and clear, and an input row for answering
+//! a prompt. Input typed here goes to the host and is never logged or kept: the host's
+//! transcript shows `[input provided by user]` in its place.
+
+use crate::chat::palette;
+use crate::shell;
+use crate::theme::Tokens;
+use crate::widgets::{self, ButtonVariant, TextInputOptions};
+use eframe::egui::{
+    self, text::LayoutJob, Align, Color32, CursorIcon, FontId, Layout, RichText, Sense, TextFormat,
+    Ui, Vec2,
+};
+use serde::Deserialize;
+use serde_json::{json, Value};
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+/// Session list refresh while the tab shows; the rail dot needs it while hidden too.
+const LIST_VISIBLE: Duration = Duration::from_millis(1000);
+const LIST_HIDDEN: Duration = Duration::from_millis(2500);
+/// Output refresh for the selected running session.
+const DETAIL: Duration = Duration::from_millis(400);
+/// Output kept per session in the view.
+const MAX_VIEW_CHARS: usize = 400_000;
+
+const SURFACE: &str = "/api/host/terminal/sessions";
+const HOST: &str = "/terminal/sessions";
+
+#[derive(Debug, Clone, Default, Deserialize, PartialEq)]
+pub struct SessionSummary {
+    pub id: String,
+    #[serde(default)]
+    pub command: String,
+    #[serde(default)]
+    pub cwd: String,
+    #[serde(default)]
+    pub running: bool,
+    #[serde(default)]
+    pub exit_code: Option<i64>,
+    #[serde(default)]
+    pub timed_out: bool,
+    #[serde(default)]
+    pub stopped: bool,
+    #[serde(default)]
+    pub waiting_for_input: bool,
+    #[serde(default)]
+    pub prompt: Option<String>,
+    /// `secret`, `host_key` or `destructive`: the agent may not answer this prompt.
+    #[serde(default)]
+    pub needs_human: Option<String>,
+}
+
+/// A session's state as its sub-tab and the rail show it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Status {
+    Running,
+    Waiting,
+    /// A prompt only a person may answer.
+    NeedsYou,
+    Exited(i64),
+    Stopped,
+    TimedOut,
+}
+
+impl SessionSummary {
+    pub fn status(&self) -> Status {
+        if self.running {
+            match (self.waiting_for_input, self.needs_human.is_some()) {
+                (true, true) => Status::NeedsYou,
+                (true, false) => Status::Waiting,
+                _ => Status::Running,
+            }
+        } else if self.stopped {
+            Status::Stopped
+        } else if self.timed_out {
+            Status::TimedOut
+        } else {
+            Status::Exited(self.exit_code.unwrap_or(-1))
+        }
+    }
+}
+
+impl Status {
+    pub fn label(self) -> String {
+        match self {
+            Self::Running => "running".into(),
+            Self::Waiting => "waiting for input".into(),
+            Self::NeedsYou => "needs you".into(),
+            Self::Exited(code) => format!("exited {code}"),
+            Self::Stopped => "stopped".into(),
+            Self::TimedOut => "timed out".into(),
+        }
+    }
+
+    pub fn color(self) -> Color32 {
+        match self {
+            Self::Running => palette::GREEN_TEXT,
+            Self::Waiting | Self::NeedsYou => palette::AMBER_TEXT,
+            Self::Exited(0) => palette::DOT_IDLE,
+            Self::Exited(_) | Self::TimedOut => palette::ROSE_TEXT,
+            Self::Stopped => palette::TEXT_MUTED,
+        }
+    }
+
+    fn waiting(self) -> bool {
+        matches!(self, Self::Waiting | Self::NeedsYou)
+    }
+}
+
+#[derive(Debug, Clone, Deserialize, PartialEq)]
+pub struct Chunk {
+    pub seq: u64,
+    /// `stdout`, `stderr` or `input`.
+    pub stream: String,
+    pub text: String,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+struct Detail {
+    #[serde(flatten)]
+    summary: SessionSummary,
+    #[serde(default)]
+    chunks: Vec<Chunk>,
+    #[serde(default)]
+    next_seq: u64,
+    #[serde(default)]
+    truncated: bool,
+}
+
+/// One line of output, styled as it arrived.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Line {
+    pub spans: Vec<Span>,
+}
+
+impl Line {
+    pub fn text(&self) -> String {
+        self.spans.iter().map(|s| s.text.as_str()).collect()
+    }
+
+    fn is_empty(&self) -> bool {
+        self.spans.iter().all(|s| s.text.is_empty())
+    }
+}
+
+/// A stream's escape-sequence state, kept across chunks: a color set in one chunk holds in
+/// the next, and a sequence split by a chunk boundary still parses.
+#[derive(Debug, Clone, Default)]
+struct AnsiState {
+    color: Option<Color32>,
+    bold: bool,
+    /// An escape sequence still being read.
+    esc: Option<String>,
+    /// A carriage return waits to see whether a newline follows.
+    cr: bool,
+}
+
+/// The output the view holds for one session, parsed once as it arrives.
+#[derive(Debug, Clone, Default)]
+pub struct Transcript {
+    /// The last line is the one still being written.
+    pub lines: Vec<Line>,
+    pub next_seq: u64,
+    /// Clear hides the lines before this index (the host keeps them).
+    pub cleared_from: usize,
+    /// Older output was dropped, by the host or the view.
+    pub truncated: bool,
+    /// Fetched after the session ended: nothing more will come.
+    pub complete: bool,
+    /// Bumped on every change, for the find-count cache.
+    pub rev: u64,
+    chars: usize,
+    /// stdout, stderr, input.
+    states: [AnsiState; 3],
+}
+
+/// The base color of a stream: stderr in rose, input muted.
+fn stream_color(stream: &str) -> (usize, Color32) {
+    match stream {
+        "stderr" => (1, palette::ROSE_TEXT),
+        "input" => (2, palette::TEXT_MUTED),
+        _ => (0, palette::CODE_TEXT),
+    }
+}
+
+/// Whether `esc` (from its ESC on) is a whole escape sequence.
+fn esc_done(esc: &str) -> bool {
+    let chars: Vec<char> = esc.chars().collect();
+    let Some(&kind) = chars.get(1) else {
+        return false;
+    };
+    let last = *chars.last().unwrap_or(&'\0');
+    match kind {
+        '[' => chars.len() > 2 && ('@'..='~').contains(&last),
+        ']' => last == '\u{7}' || (chars.len() > 3 && esc.ends_with("\u{1b}\\")),
+        // Character-set designations take one more character.
+        '(' | ')' | '*' | '+' | '-' | '.' | '/' | '#' | '%' => chars.len() >= 3,
+        _ => true,
+    }
+}
+
+/// Applies an SGR sequence's parameters. 256-color and RGB colors (`38;5;n`, `48;2;r;g;b`)
+/// and backgrounds are skipped whole.
+fn apply_sgr(st: &mut AnsiState, params: &str) {
+    let codes: Vec<u32> = params.split(';').map(|s| s.parse().unwrap_or(0)).collect();
+    let mut i = 0;
+    while i < codes.len() {
+        match codes[i] {
+            0 => (st.color, st.bold) = (None, false),
+            1 => st.bold = true,
+            22 => st.bold = false,
+            39 => st.color = None,
+            38 | 48 => {
+                i += match codes.get(i + 1) {
+                    Some(5) => 2,
+                    Some(2) => 4,
+                    _ => 0,
+                };
+            }
+            c => {
+                if let Some(col) = ansi_color(c) {
+                    st.color = Some(col);
+                }
+            }
+        }
+        i += 1;
+    }
+}
+
+impl Transcript {
+    /// Appends a chunk of `stream` output, parsing its escape sequences.
+    pub fn push(&mut self, stream: &str, text: &str) {
+        let (idx, base) = stream_color(stream);
+        if self.lines.is_empty() {
+            self.lines.push(Line::default());
+        }
+        for c in text.chars() {
+            let st = &mut self.states[idx];
+            if let Some(esc) = st.esc.as_mut() {
+                esc.push(c);
+                if esc_done(esc) {
+                    let esc = st.esc.take().unwrap_or_default();
+                    if let Some(params) = esc
+                        .strip_prefix("\u{1b}[")
+                        .and_then(|e| e.strip_suffix('m'))
+                    {
+                        apply_sgr(st, params);
+                    }
+                } else if esc.len() > 64 {
+                    st.esc = None;
+                }
+                continue;
+            }
+            if std::mem::take(&mut st.cr) && c != '\n' {
+                // A lone carriage return rewrites the line (a progress bar).
+                if let Some(line) = self.lines.last_mut() {
+                    self.chars -= line.spans.iter().map(|s| s.text.len()).sum::<usize>();
+                    line.spans.clear();
+                }
+            }
+            let st = &mut self.states[idx];
+            match c {
+                '\u{1b}' => st.esc = Some(c.to_string()),
+                '\r' => st.cr = true,
+                '\n' => self.lines.push(Line::default()),
+                c if c.is_control() && c != '\t' => {}
+                c => {
+                    let (color, bold) = (st.color.unwrap_or(base), st.bold);
+                    let line = self.lines.last_mut().expect("a line");
+                    match line.spans.last_mut() {
+                        Some(span) if span.color == color && span.bold == bold => {
+                            span.text.push(c);
+                        }
+                        _ => line.spans.push(Span {
+                            text: c.to_string(),
+                            color,
+                            bold,
+                        }),
+                    }
+                    self.chars += c.len_utf8();
+                }
+            }
+        }
+        if self.chars > MAX_VIEW_CHARS {
+            let mut drop = 0;
+            while self.chars > MAX_VIEW_CHARS && drop + 1 < self.lines.len() {
+                self.chars -= self.lines[drop]
+                    .spans
+                    .iter()
+                    .map(|s| s.text.len())
+                    .sum::<usize>();
+                drop += 1;
+            }
+            self.lines.drain(..drop);
+            self.cleared_from = self.cleared_from.saturating_sub(drop);
+            self.truncated = true;
+        }
+        self.rev += 1;
+    }
+
+    /// Adds a fetch's chunks (those from `next_seq` on).
+    fn merge(&mut self, detail: Detail) {
+        if detail.truncated {
+            self.truncated = true;
+        }
+        for chunk in detail.chunks {
+            if chunk.seq >= self.next_seq {
+                self.push(&chunk.stream, &chunk.text);
+                self.next_seq = chunk.seq + 1;
+            }
+        }
+        self.next_seq = self.next_seq.max(detail.next_seq);
+        if !detail.summary.running {
+            self.complete = true;
+        }
+    }
+
+    /// Hides what is shown so far; new output shows below.
+    pub fn clear_view(&mut self) {
+        if self.lines.last().is_some_and(|l| !l.is_empty()) {
+            self.lines.push(Line::default());
+        }
+        self.cleared_from = self.lines.len().saturating_sub(1);
+        self.rev += 1;
+    }
+
+    /// The shown lines, without the empty line a trailing newline leaves.
+    pub fn visible(&self) -> &[Line] {
+        let from = self.cleared_from.min(self.lines.len());
+        let mut to = self.lines.len();
+        if to > from && self.lines[to - 1].is_empty() {
+            to -= 1;
+        }
+        &self.lines[from..to]
+    }
+
+    /// The shown output as plain text, for copy.
+    pub fn plain_text(&self) -> String {
+        self.visible()
+            .iter()
+            .map(Line::text)
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    /// Find matches in the shown lines.
+    pub fn count_matches(&self, find: &str) -> usize {
+        self.visible()
+            .iter()
+            .map(|l| find_ranges(&l.text(), find).len())
+            .sum()
+    }
+}
+
+type Slot<T> = Arc<Mutex<Option<T>>>;
+
+#[derive(Debug, Default)]
+pub struct TerminalTabState {
+    pub sessions: Vec<SessionSummary>,
+    pub selected: Option<String>,
+    pub transcripts: HashMap<String, Transcript>,
+    /// The answer being typed. Cleared as soon as it is sent.
+    pub input: String,
+    /// Mask the input (on by itself for a password prompt).
+    pub hide_input: bool,
+    pub find: String,
+    pub find_open: bool,
+    pub error: Option<String>,
+    list_slot: Slot<Result<Vec<SessionSummary>, String>>,
+    detail_slot: Slot<(String, Result<Detail, String>)>,
+    send_slot: Slot<Result<(), String>>,
+    list_inflight: bool,
+    detail_inflight: bool,
+    listed_at: Option<Instant>,
+    detailed_at: Option<Instant>,
+    /// `((session, find, transcript rev), count)`.
+    find_count: Option<((String, String, u64), usize)>,
+}
+
+fn spawn<T: Send + 'static>(
+    ctx: &egui::Context,
+    slot: &Slot<T>,
+    work: impl FnOnce() -> T + Send + 'static,
+) {
+    let slot = Arc::clone(slot);
+    let ctx = ctx.clone();
+    std::thread::Builder::new()
+        .name("petard-terminal".into())
+        .spawn(move || {
+            let out = work();
+            if let Ok(mut g) = slot.lock() {
+                *g = Some(out);
+            }
+            ctx.request_repaint();
+        })
+        .ok();
+}
+
+fn get(path_tail: &str) -> Result<Value, String> {
+    let v = crate::transport::get_host_json(
+        &format!("{SURFACE}{path_tail}"),
+        &format!("{HOST}{path_tail}"),
+    )?;
+    if v.get("ok").and_then(Value::as_bool) == Some(false) {
+        return Err(v
+            .get("error")
+            .and_then(Value::as_str)
+            .unwrap_or("the host refused")
+            .to_string());
+    }
+    Ok(v)
+}
+
+fn post(path_tail: &str, body: Value) -> Result<(), String> {
+    let (code, v) = crate::transport::post_host_json(
+        &format!("{SURFACE}{path_tail}"),
+        &format!("{HOST}{path_tail}"),
+        body,
+    )?;
+    if (200..300).contains(&code) {
+        Ok(())
+    } else {
+        Err(v
+            .get("error")
+            .and_then(Value::as_str)
+            .unwrap_or("the host refused")
+            .to_string())
+    }
+}
+
+impl TerminalTabState {
+    /// Takes finished fetches and asks again: the list always (the rail dot), the selected
+    /// session's output while the tab shows.
+    pub fn poll(&mut self, ctx: &egui::Context, visible: bool) {
+        if let Some(res) = self.list_slot.lock().ok().and_then(|mut g| g.take()) {
+            self.list_inflight = false;
+            match res {
+                Ok(list) => {
+                    self.sessions = list;
+                    self.error = None;
+                    self.reselect();
+                }
+                Err(e) => {
+                    // Without a project there are no sessions to show.
+                    self.sessions.clear();
+                    self.error = Some(e);
+                }
+            }
+        }
+        if let Some((id, res)) = self.detail_slot.lock().ok().and_then(|mut g| g.take()) {
+            self.detail_inflight = false;
+            match res {
+                Ok(detail) => {
+                    if let Some(s) = self.sessions.iter_mut().find(|s| s.id == id) {
+                        *s = detail.summary.clone();
+                    }
+                    self.transcripts.entry(id).or_default().merge(detail);
+                }
+                Err(e) => self.error = Some(e),
+            }
+        }
+        if let Some(Err(e)) = self.send_slot.lock().ok().and_then(|mut g| g.take()) {
+            self.error = Some(e);
+        }
+
+        let list_every = if visible { LIST_VISIBLE } else { LIST_HIDDEN };
+        if !self.list_inflight && self.listed_at.is_none_or(|t| t.elapsed() >= list_every) {
+            self.list_inflight = true;
+            self.listed_at = Some(Instant::now());
+            spawn(ctx, &self.list_slot, || {
+                get("").and_then(|v| {
+                    serde_json::from_value(v.get("sessions").cloned().unwrap_or(json!([])))
+                        .map_err(|e| e.to_string())
+                })
+            });
+        }
+        ctx.request_repaint_after(list_every);
+        if visible && self.selected.is_some() {
+            ctx.request_repaint_after(DETAIL);
+        }
+
+        let Some((id, since)) = self.detail_due(visible) else {
+            return;
+        };
+        self.detail_inflight = true;
+        self.detailed_at = Some(Instant::now());
+        spawn(ctx, &self.detail_slot, move || {
+            let res = get(&format!("/{id}?since={since}"))
+                .and_then(|v| serde_json::from_value::<Detail>(v).map_err(|e| e.to_string()));
+            (id, res)
+        });
+    }
+
+    /// The selected session's output is due a fetch: the tab shows, the session can still
+    /// change, and the last fetch is [`DETAIL`] old. Returns `(id, since)`.
+    fn detail_due(&self, visible: bool) -> Option<(String, u64)> {
+        if !visible || self.detail_inflight {
+            return None;
+        }
+        let id = self.selected.clone()?;
+        let transcript = self.transcripts.get(&id);
+        if transcript.is_some_and(|t| t.complete)
+            || self.detailed_at.is_some_and(|t| t.elapsed() < DETAIL)
+        {
+            return None;
+        }
+        Some((id, transcript.map_or(0, |t| t.next_seq)))
+    }
+
+    /// Keeps the selection on a listed session: a waiting one first, else the newest.
+    fn reselect(&mut self) {
+        let listed = |id: &String| self.sessions.iter().any(|s| &s.id == id);
+        if self.selected.as_ref().is_some_and(listed) {
+            return;
+        }
+        self.selected = self
+            .sessions
+            .iter()
+            .rev()
+            .find(|s| s.status().waiting())
+            .or_else(|| self.sessions.last())
+            .map(|s| s.id.clone());
+        self.input.clear();
+    }
+
+    /// Opens a session's sub-tab (a waiting one, from the rail).
+    pub fn select(&mut self, id: &str) {
+        if self.selected.as_deref() != Some(id) {
+            self.selected = Some(id.to_string());
+            self.input.clear();
+            self.detailed_at = None;
+        }
+    }
+
+    /// The most urgent session status, for the rail and strip dot.
+    pub fn attention(&self) -> Option<Status> {
+        let statuses = self.sessions.iter().map(SessionSummary::status);
+        statuses
+            .clone()
+            .find(|s| *s == Status::NeedsYou)
+            .or_else(|| statuses.clone().find(|s| *s == Status::Waiting))
+            .or_else(|| statuses.clone().find(|s| *s == Status::Running))
+    }
+
+    /// The first session waiting on a prompt, newest first.
+    pub fn waiting_session(&self) -> Option<&SessionSummary> {
+        self.sessions.iter().rev().find(|s| s.status().waiting())
+    }
+
+    fn selected_session(&self) -> Option<&SessionSummary> {
+        let id = self.selected.as_deref()?;
+        self.sessions.iter().find(|s| s.id == id)
+    }
+
+    /// Sends `text` (or the typed input) to the selected session and clears the field.
+    fn send(&mut self, ctx: &egui::Context, text: Option<&str>) {
+        let Some(id) = self.selected.clone() else {
+            return;
+        };
+        let input = match text {
+            Some(t) => t.to_string(),
+            None => std::mem::take(&mut self.input),
+        };
+        self.input.clear();
+        self.input.shrink_to_fit();
+        self.detailed_at = None;
+        spawn(ctx, &self.send_slot, move || {
+            post(&format!("/{id}/input"), json!({ "input": input }))
+        });
+    }
+
+    fn stop(&mut self, ctx: &egui::Context) {
+        let Some(id) = self.selected.clone() else {
+            return;
+        };
+        self.detailed_at = None;
+        spawn(ctx, &self.send_slot, move || {
+            post(&format!("/{id}/stop"), json!({}))
+        });
+    }
+}
+
+/// A run of text with one style.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Span {
+    pub text: String,
+    pub color: Color32,
+    pub bold: bool,
+}
+
+fn ansi_color(code: u32) -> Option<Color32> {
+    Some(match code {
+        30 | 90 => palette::TEXT_MUTED,
+        31 | 91 => palette::ROSE_TEXT,
+        32 | 92 => palette::GREEN_TEXT,
+        33 | 93 => palette::AMBER_TEXT,
+        34 | 94 => palette::VIOLET_TEXT,
+        35 | 95 => palette::RING_VIOLET,
+        36 | 96 => palette::TEAL_TEXT,
+        37 | 97 => palette::TEXT_HEADING,
+        _ => return None,
+    })
+}
+
+/// Quick answers for a prompt's offered choices, as `(label, input)`.
+pub fn quick_choices(prompt: &str) -> Vec<(&'static str, &'static str)> {
+    let lower = prompt.to_ascii_lowercase();
+    if lower.contains("yes/no") {
+        vec![("Yes", "yes"), ("No", "no")]
+    } else if lower.contains("y/n") {
+        vec![("Yes", "y"), ("No", "n")]
+    } else {
+        Vec::new()
+    }
+}
+
+/// Case-insensitive match ranges of `needle` in `hay`, as byte offsets into `hay`. Compares
+/// one lower-case character per character, so a letter whose lower case is longer (İ)
+/// still matches.
+pub fn find_ranges(hay: &str, needle: &str) -> Vec<std::ops::Range<usize>> {
+    let fold = |c: char| c.to_lowercase().next().unwrap_or(c);
+    let needle: Vec<char> = needle.chars().map(fold).collect();
+    if needle.is_empty() {
+        return Vec::new();
+    }
+    let hay_chars: Vec<(usize, char)> = hay.char_indices().map(|(i, c)| (i, fold(c))).collect();
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i + needle.len() <= hay_chars.len() {
+        if needle
+            .iter()
+            .enumerate()
+            .all(|(k, c)| hay_chars[i + k].1 == *c)
+        {
+            let end = hay_chars
+                .get(i + needle.len())
+                .map_or(hay.len(), |(at, _)| *at);
+            out.push(hay_chars[i].0..end);
+            i += needle.len();
+        } else {
+            i += 1;
+        }
+    }
+    out
+}
+
+/// One line as a layout job, find matches highlighted.
+fn line_job(line: &Line, find: &str, ink: Color32) -> LayoutJob {
+    let font = FontId::monospace(12.0);
+    let mut job = LayoutJob::default();
+    let text = line.text();
+    let ranges = find_ranges(&text, find);
+    let mut at = 0;
+    for span in &line.spans {
+        let start = at;
+        let end = at + span.text.len();
+        at = end;
+        let color = if span.bold {
+            span.color.gamma_multiply(1.15)
+        } else {
+            span.color
+        };
+        // Cut the span where matches begin and end.
+        let mut cuts = vec![start, end];
+        for r in &ranges {
+            for x in [r.start, r.end] {
+                if x > start && x < end {
+                    cuts.push(x);
+                }
+            }
+        }
+        cuts.sort_unstable();
+        cuts.dedup();
+        for w in cuts.windows(2) {
+            let piece = &text[w[0]..w[1]];
+            let hit = ranges.iter().any(|r| r.start <= w[0] && w[1] <= r.end);
+            let mut fmt = TextFormat::simple(font.clone(), if hit { ink } else { color });
+            if hit {
+                fmt.background = palette::AMBER_TINT_HI;
+            }
+            job.append(piece, 0.0, fmt);
+        }
+    }
+    if job.text.is_empty() {
+        // An empty line keeps its row height.
+        job.append(" ", 0.0, TextFormat::simple(font, ink));
+    }
+    job
+}
+
+/// Paints a status dot.
+fn dot(ui: &mut Ui, color: Color32) {
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(8.0, 14.0), Sense::hover());
+    ui.painter().circle_filled(rect.center(), 3.2, color);
+}
+
+/// A session's sub-tab label: the command, shortened.
+fn tab_label(s: &SessionSummary) -> String {
+    let cmd = s.command.split_whitespace().collect::<Vec<_>>().join(" ");
+    let short: String = cmd.chars().take(22).collect();
+    if cmd.chars().count() > 22 {
+        format!("{short}\u{2026}")
+    } else {
+        short
+    }
+}
+
+pub fn show(ui: &mut Ui, t: &Tokens, state: &mut TerminalTabState) {
+    if state.sessions.is_empty() {
+        ui.add_space(6.0);
+        ui.label(
+            RichText::new("No terminal sessions yet.")
+                .size(13.0)
+                .color(t.ink),
+        );
+        ui.add_space(4.0);
+        ui.label(
+            RichText::new(
+                "Commands the agent runs show here live. When one waits for input, answer it here.",
+            )
+            .size(12.0)
+            .color(t.muted),
+        );
+        if let Some(e) = &state.error {
+            ui.add_space(6.0);
+            ui.label(RichText::new(e).size(11.5).color(t.muted));
+        }
+        return;
+    }
+
+    // Sub-tabs, newest first.
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing = Vec2::new(4.0, 4.0);
+        let mut pick = None;
+        for s in state.sessions.iter().rev() {
+            let selected = state.selected.as_deref() == Some(s.id.as_str());
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 0.0;
+                dot(ui, s.status().color());
+                let resp = widgets::themed_selectable(ui, t, selected, &tab_label(s), false)
+                    .on_hover_text(format!("{}\n{}", s.command, s.status().label()));
+                if resp.clicked() {
+                    pick = Some(s.id.clone());
+                }
+            });
+        }
+        if let Some(id) = pick {
+            state.select(&id);
+        }
+    });
+    ui.add_space(8.0);
+
+    let Some(session) = state.selected_session().cloned() else {
+        return;
+    };
+    let status = session.status();
+    let ctx = ui.ctx().clone();
+
+    // Header: status, command, and the session's actions.
+    ui.horizontal(|ui| {
+        dot(ui, status.color());
+        ui.label(
+            RichText::new(status.label())
+                .size(12.0)
+                .color(status.color()),
+        );
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            if session.running
+                && widgets::themed_button(ui, t, "Stop", ButtonVariant::Danger, true)
+                    .on_hover_text("Stop the command and everything it started")
+                    .clicked()
+            {
+                state.stop(&ctx);
+            }
+            if widgets::themed_ghost_button(ui, t, "Clear", true)
+                .on_hover_text("Clear this view (the session keeps its output)")
+                .clicked()
+            {
+                state
+                    .transcripts
+                    .entry(session.id.clone())
+                    .or_default()
+                    .clear_view();
+            }
+            if widgets::themed_ghost_button(ui, t, "Copy", true)
+                .on_hover_text("Copy the shown output")
+                .clicked()
+            {
+                let text = state
+                    .transcripts
+                    .get(&session.id)
+                    .map(Transcript::plain_text)
+                    .unwrap_or_default();
+                ui.ctx().copy_text(text);
+            }
+            if widgets::themed_ghost_button(ui, t, "Find", true)
+                .on_hover_text("Find in output (Ctrl+F)")
+                .clicked()
+            {
+                state.find_open = !state.find_open;
+            }
+        });
+    });
+    ui.label(
+        RichText::new(format!("$ {}", session.command))
+            .font(FontId::monospace(11.5))
+            .color(t.muted),
+    )
+    .on_hover_text(&session.cwd);
+
+    let hovered = ui.ui_contains_pointer();
+    if hovered && ui.input(|i| i.modifiers.command && i.key_pressed(egui::Key::F)) {
+        state.find_open = true;
+    }
+    let find = if state.find_open {
+        state.find.clone()
+    } else {
+        String::new()
+    };
+    // Counted only when the find text or the output changed.
+    let matches = {
+        let empty = Transcript::default();
+        let tr = state.transcripts.get(&session.id).unwrap_or(&empty);
+        let key = (session.id.clone(), find.clone(), tr.rev);
+        match &state.find_count {
+            Some((k, n)) if *k == key => *n,
+            _ => {
+                let n = tr.count_matches(&find);
+                state.find_count = Some((key, n));
+                n
+            }
+        }
+    };
+    if state.find_open {
+        ui.add_space(4.0);
+        ui.horizontal(|ui| {
+            let w = (ui.available_width() - 90.0).max(120.0);
+            shell::themed_search_input(
+                ui,
+                t,
+                "terminal_find",
+                &mut state.find,
+                "Find in output",
+                w,
+            );
+            if !state.find.is_empty() {
+                let text = match matches {
+                    1 => "1 match".to_string(),
+                    n => format!("{n} matches"),
+                };
+                ui.label(RichText::new(text).size(11.5).color(t.muted));
+            }
+        });
+    }
+    ui.add_space(6.0);
+
+    // Output, pinned to the bottom while new output arrives. Only the rows in view are
+    // laid out, so a long log costs no more per frame than a short one.
+    let input_h = if session.running { 74.0 } else { 0.0 };
+    let empty = Transcript::default();
+    let transcript = state.transcripts.get(&session.id).unwrap_or(&empty);
+    if transcript.truncated {
+        ui.label(
+            RichText::new("Older output was dropped.")
+                .size(11.0)
+                .color(t.muted),
+        );
+    }
+    let out_h = (ui.available_height() - input_h).max(80.0);
+    let lines = transcript.visible();
+    let row_h = ui.fonts(|f| f.row_height(&FontId::monospace(12.0)));
+    egui::Frame::NONE
+        .fill(palette::INSET_BG)
+        .corner_radius(palette::R_CTRL)
+        .inner_margin(egui::Margin::symmetric(8, 6))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            if lines.is_empty() {
+                ui.label(RichText::new("No output yet.").size(12.0).color(t.muted));
+                return;
+            }
+            egui::ScrollArea::both()
+                .id_salt(("terminal_output", &session.id))
+                .max_height(out_h - 12.0)
+                .auto_shrink([false, false])
+                .stick_to_bottom(true)
+                .show_rows(ui, row_h, lines.len(), |ui, rows| {
+                    ui.spacing_mut().item_spacing.y = 0.0;
+                    for line in &lines[rows] {
+                        ui.add(
+                            egui::Label::new(line_job(line, &find, t.ink))
+                                .selectable(true)
+                                .extend(),
+                        );
+                    }
+                });
+        });
+
+    if !session.running {
+        return;
+    }
+    ui.add_space(8.0);
+    // The prompt and how to answer it.
+    let secret = session.needs_human.as_deref() == Some("secret");
+    match (&session.prompt, status) {
+        (Some(prompt), Status::NeedsYou | Status::Waiting) => {
+            ui.label(
+                RichText::new(format!("Waiting for input: {prompt}"))
+                    .size(11.5)
+                    .color(palette::AMBER_TEXT),
+            );
+            let why = match session.needs_human.as_deref() {
+                Some("secret") => "Only you can answer a secret. What you type is not kept.",
+                Some("host_key") => "Only you can accept a host key.",
+                Some("destructive") => "Only you can confirm this.",
+                _ => "",
+            };
+            if !why.is_empty() {
+                ui.label(RichText::new(why).size(11.5).color(t.muted));
+            }
+        }
+        _ => {
+            ui.label(
+                RichText::new("Type a line to send to the command's input.")
+                    .size(11.5)
+                    .color(t.muted),
+            );
+        }
+    }
+    ui.add_space(4.0);
+    let mut send: Option<Option<&'static str>> = None;
+    ui.horizontal(|ui| {
+        let hide = state.hide_input || secret;
+        let w = (ui.available_width() - 70.0).max(120.0);
+        let placeholder = if hide {
+            "Secret (hidden, not kept)"
+        } else {
+            "Input"
+        };
+        let resp = widgets::themed_text_input(
+            ui,
+            t,
+            ("terminal_input", &session.id),
+            &mut state.input,
+            TextInputOptions::new(placeholder, w)
+                .password(hide)
+                .monospace(true),
+        );
+        if resp.text_response.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+            send = Some(None);
+        }
+        if widgets::themed_button(ui, t, "Send", ButtonVariant::Primary, true)
+            .on_hover_cursor(CursorIcon::PointingHand)
+            .clicked()
+        {
+            send = Some(None);
+        }
+    });
+    ui.add_space(4.0);
+    ui.horizontal(|ui| {
+        for (label, input) in session
+            .prompt
+            .as_deref()
+            .map(quick_choices)
+            .unwrap_or_default()
+        {
+            if widgets::themed_secondary_button(ui, t, label, true).clicked() {
+                send = Some(Some(input));
+            }
+        }
+        if widgets::themed_secondary_button(ui, t, "Enter", true)
+            .on_hover_text("Send an empty line")
+            .clicked()
+        {
+            send = Some(Some(""));
+        }
+        if !secret {
+            widgets::themed_checkbox(ui, t, &mut state.hide_input, "Hide input");
+        }
+    });
+    if let Some(text) = send {
+        state.send(&ctx, text);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn summary(running: bool, waiting: bool, human: Option<&str>) -> SessionSummary {
+        SessionSummary {
+            id: "t1".into(),
+            command: "npm init".into(),
+            running,
+            waiting_for_input: waiting,
+            needs_human: human.map(str::to_string),
+            exit_code: Some(0),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn status_reads_running_waiting_needs_you_and_exit() {
+        assert_eq!(summary(true, false, None).status(), Status::Running);
+        assert_eq!(summary(true, true, None).status(), Status::Waiting);
+        assert_eq!(
+            summary(true, true, Some("secret")).status(),
+            Status::NeedsYou
+        );
+        assert_eq!(summary(false, false, None).status(), Status::Exited(0));
+        let mut s = summary(false, false, None);
+        s.exit_code = Some(2);
+        assert_eq!(s.status().label(), "exited 2");
+        s.stopped = true;
+        assert_eq!(s.status(), Status::Stopped);
+    }
+
+    #[test]
+    fn attention_prefers_a_prompt_that_needs_you() {
+        let mut state = TerminalTabState::default();
+        assert_eq!(state.attention(), None);
+        state.sessions = vec![summary(false, false, None), summary(true, false, None)];
+        assert_eq!(state.attention(), Some(Status::Running));
+        state.sessions.push(summary(true, true, None));
+        assert_eq!(state.attention(), Some(Status::Waiting));
+        state
+            .sessions
+            .insert(0, summary(true, true, Some("host_key")));
+        assert_eq!(state.attention(), Some(Status::NeedsYou));
+    }
+
+    fn lines(tr: &Transcript) -> Vec<String> {
+        tr.visible().iter().map(Line::text).collect()
+    }
+
+    #[test]
+    fn ansi_colors_become_spans_and_other_escapes_vanish() {
+        let mut tr = Transcript::default();
+        tr.push("stdout", "ok \u{1b}[31merr\u{1b}[0m done\u{1b}[2K\r\n");
+        let base = palette::CODE_TEXT;
+        assert_eq!(
+            tr.lines[0].spans,
+            vec![
+                Span {
+                    text: "ok ".into(),
+                    color: base,
+                    bold: false
+                },
+                Span {
+                    text: "err".into(),
+                    color: palette::ROSE_TEXT,
+                    bold: false
+                },
+                Span {
+                    text: " done".into(),
+                    color: base,
+                    bold: false
+                },
+            ]
+        );
+        let mut tr = Transcript::default();
+        tr.push(
+            "stdout",
+            "\u{1b}]0;title\u{7}a\u{1b}[1;32mb\u{1b}[22mc\u{1b}(Bd\n",
+        );
+        assert_eq!(lines(&tr), vec!["abcd"]);
+        // stderr is rose and input muted unless a code says otherwise.
+        tr.push("stderr", "warn\n");
+        assert_eq!(tr.lines[1].spans[0].color, palette::ROSE_TEXT);
+    }
+
+    #[test]
+    fn escapes_and_colors_survive_chunk_boundaries() {
+        let mut tr = Transcript::default();
+        tr.push("stdout", "ok \u{1b}[3");
+        tr.push("stdout", "1mred");
+        tr.push("stdout", " still\u{1b}[0m\n");
+        assert_eq!(lines(&tr), vec!["ok red still"]);
+        assert_eq!(tr.lines[0].spans[1].color, palette::ROSE_TEXT);
+        assert_eq!(tr.lines[0].spans[1].text, "red still");
+        // 256-color and background parameters are skipped whole.
+        let mut tr = Transcript::default();
+        tr.push(
+            "stdout",
+            "\u{1b}[38;5;31mx\u{1b}[48;5;32my\u{1b}[38;2;1;2;3mz\n",
+        );
+        assert!(tr.lines[0]
+            .spans
+            .iter()
+            .all(|s| s.color == palette::CODE_TEXT));
+        assert_eq!(lines(&tr), vec!["xyz"]);
+    }
+
+    #[test]
+    fn a_lone_carriage_return_rewrites_the_line() {
+        let mut tr = Transcript::default();
+        tr.push("stdout", "10%\r50%\r");
+        tr.push("stdout", "100%\r");
+        tr.push("stdout", "\ndone\r\n");
+        assert_eq!(lines(&tr), vec!["100%", "done"]);
+    }
+
+    #[test]
+    fn quick_choices_follow_the_prompt() {
+        assert_eq!(
+            quick_choices("Continue? [Y/n]"),
+            vec![("Yes", "y"), ("No", "n")]
+        );
+        assert_eq!(
+            quick_choices("Are you sure (yes/no)?"),
+            vec![("Yes", "yes"), ("No", "no")]
+        );
+        assert!(quick_choices("Name:").is_empty());
+    }
+
+    fn texts_at(width: f32, state: &mut TerminalTabState) -> Vec<(String, egui::Rect)> {
+        let ctx = egui::Context::default();
+        let t = Tokens::default();
+        let mut out = None;
+        for _ in 0..2 {
+            out = Some(ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        Vec2::new(width, 700.0),
+                    )),
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        show(ui, &t, state);
+                    });
+                },
+            ));
+        }
+        out.unwrap()
+            .shapes
+            .iter()
+            .filter_map(|c| match &c.shape {
+                egui::Shape::Text(ts) => Some((
+                    ts.galley.text().to_string(),
+                    ts.galley.rect.translate(ts.pos.to_vec2()),
+                )),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// The tab at the dock's widths: sub-tabs, status, output, the prompt and its input
+    /// row, nothing past the edge (#293).
+    #[test]
+    fn terminal_tab_fits_every_dock_width() {
+        for width in [320.0_f32, 390.0, 620.0] {
+            let mut done = summary(false, false, None);
+            done.id = "t1".into();
+            done.command = "cargo build".into();
+            let mut waiting = summary(true, true, Some("secret"));
+            waiting.id = "t2".into();
+            waiting.command = "ssh-add".into();
+            waiting.prompt = Some("Enter passphrase:".into());
+            let mut state = TerminalTabState {
+                sessions: vec![done, waiting],
+                selected: Some("t2".into()),
+                ..Default::default()
+            };
+            let mut tr = Transcript::default();
+            tr.push(
+                "stdout",
+                "\u{1b}[32mloading key\u{1b}[0m\nEnter passphrase:",
+            );
+            state.transcripts.insert("t2".into(), tr);
+            let texts = texts_at(width, &mut state);
+            let has = |want: &str| texts.iter().any(|(s, _)| s.contains(want));
+            for want in [
+                "cargo build",
+                "ssh-add",
+                "needs you",
+                "loading key",
+                "Waiting for input: Enter passphrase:",
+                "Only you can answer a secret",
+                "Secret (hidden, not kept)",
+                "Send",
+                "Enter",
+                "Stop",
+            ] {
+                assert!(has(want), "{width}: {want}: {texts:?}");
+            }
+            assert!(!has("Hide input"), "{width}: a secret is always hidden");
+            for (s, r) in &texts {
+                assert!(
+                    r.right() <= width + 0.5,
+                    "{width}: {s:?} clips at {}",
+                    r.right()
+                );
+            }
+
+            // A y/n prompt the agent may answer offers Yes and No.
+            let mut ask = summary(true, true, None);
+            ask.prompt = Some("Proceed? [y/N]".into());
+            let mut state = TerminalTabState {
+                sessions: vec![ask],
+                selected: Some("t1".into()),
+                ..Default::default()
+            };
+            let texts = texts_at(width, &mut state);
+            for want in [
+                "waiting for input",
+                "Yes",
+                "No",
+                "Hide input",
+                "No output yet.",
+            ] {
+                assert!(
+                    texts.iter().any(|(s, _)| s == want),
+                    "{width}: {want}: {texts:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn find_is_case_insensitive() {
+        assert_eq!(find_ranges("Error: error", "ERROR"), vec![0..5, 7..12]);
+        // A letter whose lower case is longer still matches, at the right bytes.
+        assert_eq!(find_ranges("\u{130}stanbul ok", "istanbul"), vec![0..9]);
+        let mut tr = Transcript::default();
+        tr.push("stdout", "err\u{1b}[31mor\u{1b}[0m\nERROR\n");
+        assert_eq!(tr.count_matches("error"), 2, "a match across spans counts");
+        assert!(find_ranges("abc", "").is_empty());
+    }
+
+    #[test]
+    fn transcript_merges_new_chunks_and_clears_locally() {
+        let mut tr = Transcript::default();
+        let chunk = |seq: u64, text: &str| Chunk {
+            seq,
+            stream: "stdout".into(),
+            text: text.into(),
+        };
+        let detail = |chunks: Vec<Chunk>, next: u64, running: bool| Detail {
+            summary: summary(running, false, None),
+            chunks,
+            next_seq: next,
+            truncated: false,
+        };
+        tr.merge(detail(vec![chunk(0, "a"), chunk(1, "b\n")], 2, true));
+        // A refetch that overlaps adds only what is new.
+        tr.merge(detail(vec![chunk(1, "b\n"), chunk(2, "c\n")], 3, true));
+        assert_eq!(tr.plain_text(), "ab\nc");
+        tr.clear_view();
+        assert!(tr.visible().is_empty());
+        tr.merge(detail(vec![chunk(3, "d\n")], 4, false));
+        assert_eq!(tr.plain_text(), "d");
+        assert!(tr.complete);
+    }
+
+    #[test]
+    fn output_is_fetched_only_while_the_tab_shows_and_select_clears_the_input() {
+        let mut state = TerminalTabState {
+            sessions: vec![summary(true, false, None)],
+            selected: Some("t1".into()),
+            ..Default::default()
+        };
+        assert_eq!(state.detail_due(false), None);
+        assert_eq!(state.detail_due(true), Some(("t1".into(), 0)));
+        state.transcripts.entry("t1".into()).or_default().complete = true;
+        assert_eq!(
+            state.detail_due(true),
+            None,
+            "an ended session is not refetched"
+        );
+        state.input = "half typed".into();
+        state.select("t2");
+        assert!(state.input.is_empty());
+    }
+
+    /// A long log lays out only the rows in view.
+    #[test]
+    fn a_long_log_renders_only_its_visible_rows() {
+        let mut tr = Transcript::default();
+        for i in 0..20_000 {
+            tr.push("stdout", &format!("\u{1b}[32mline {i}\u{1b}[0m\n"));
+        }
+        let mut state = TerminalTabState {
+            sessions: vec![summary(true, false, None)],
+            selected: Some("t1".into()),
+            ..Default::default()
+        };
+        state.transcripts.insert("t1".into(), tr);
+        let texts = texts_at(390.0, &mut state);
+        let rows = texts.iter().filter(|(s, _)| s.starts_with("line ")).count();
+        assert!(rows > 0 && rows < 200, "{rows} rows laid out");
+        assert!(
+            texts.iter().any(|(s, _)| s == "line 19999"),
+            "pinned to the bottom"
+        );
+    }
+}
