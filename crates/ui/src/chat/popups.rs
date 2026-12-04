@@ -92,6 +92,8 @@ pub struct PopupOutput {
     pub close: bool,
     pub attach_chip: Option<ContextChip>,
     pub toast: Option<String>,
+    /// A failure for the bottom bar.
+    pub error: Option<String>,
 }
 
 /// Height of a popup's header row that, with the frame margin above it, drags the popup.
@@ -503,7 +505,7 @@ fn show_image_body(
             if open.clicked() {
                 if let Some(file) = &local {
                     if let Err(e) = open_with_default_app(file) {
-                        out.toast = Some(format!("Could not open {path}: {e}"));
+                        out.error = Some(format!("Could not open {path}: {e}"));
                     }
                 }
             }
@@ -948,7 +950,7 @@ fn file_actions(
     if folder.clicked() {
         if let Some(file) = &local {
             if let Err(e) = show_in_folder(file) {
-                out.toast = Some(format!("Could not show {path}: {e}"));
+                out.error = Some(format!("Could not show {path}: {e}"));
             }
         }
     }
@@ -960,7 +962,7 @@ fn file_actions(
     if open.clicked() {
         if let Some(file) = &local {
             if let Err(e) = open_with_default_app(file) {
-                out.toast = Some(format!("Could not open {path}: {e}"));
+                out.error = Some(format!("Could not open {path}: {e}"));
             }
         }
     }

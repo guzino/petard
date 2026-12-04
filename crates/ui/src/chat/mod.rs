@@ -125,6 +125,8 @@ pub struct ChatViewState {
     pub attach: attach::AttachUi,
     /// Scroll and expansion state of each spawned agent's chat tab, by agent id.
     worker_streams: std::collections::HashMap<String, stream::StreamState>,
+    /// The last chat action error already posted to the bottom bar.
+    posted_action_error: Option<String>,
 }
 
 impl ChatViewState {
@@ -230,9 +232,21 @@ pub fn draw_agents_page(
                 *draft = text;
             }
         }
-        if steer_notice.is_some() {
-            view.notice = steer_notice;
+        if let Some(notice) = steer_notice {
+            let kind = if notice.starts_with("Steer failed") {
+                ActivityKind::Error
+            } else {
+                ActivityKind::Warn
+            };
+            view.post(kind, notice);
         }
+    }
+    // A failed send or new chat goes to the bottom bar once, not above the stream.
+    if chat.action_error != view.posted_action_error {
+        if let Some(err) = chat.action_error.clone() {
+            view.post(ActivityKind::Error, capitalize_first(&err));
+        }
+        view.posted_action_error = chat.action_error.clone();
     }
     let busy = page_busy(chat, page.run);
     let ready = chat.reachable && chat.has_chat_project();
@@ -776,7 +790,10 @@ pub fn draw_agents_page(
                 Some(tid) => client::steer(Arc::clone(slot), text, tid.to_string()),
                 None => {
                     view.queue.push(&text);
-                    view.notice = Some("This host reports no running turn id to steer.".into());
+                    view.post(
+                        ActivityKind::Warn,
+                        "This host reports no running turn id to steer.",
+                    );
                 }
             },
             Some(queue::QueueCommand::Edit(text)) => {
@@ -895,6 +912,9 @@ pub fn draw_agents_page(
         if let Some(toast) = p_out.toast {
             view.post(ActivityKind::Done, toast);
         }
+        if let Some(err) = p_out.error {
+            view.post(ActivityKind::Error, err);
+        }
         if !p_out.close {
             view.active_popup = Some(popup);
         }
@@ -952,6 +972,15 @@ fn region<R>(ui: &mut Ui, rect: egui::Rect, top_gap: f32, add: impl FnOnce(&mut 
     .inner
 }
 
+/// `send failed: x` -> `Send failed: x`, so host-side wording reads as a sentence in the bar.
+fn capitalize_first(s: &str) -> String {
+    let mut c = s.chars();
+    match c.next() {
+        Some(f) => f.to_uppercase().chain(c).collect(),
+        None => String::new(),
+    }
+}
+
 /// Executes a `/` command picked in the composer popover.
 fn run_slash_command(
     cmd: popover::SlashCommand,
@@ -979,7 +1008,10 @@ fn run_slash_command(
             actions.push(ChatAction::OpenSettings);
         }
         C::New if busy => {
-            view.notice = Some("A new session can start once the turn ends.".into());
+            view.post(
+                ActivityKind::Warn,
+                "A new session can start once the turn ends.",
+            );
         }
         C::New => {
             client::start_new_chat(Arc::clone(slot));
@@ -988,16 +1020,16 @@ fn run_slash_command(
         C::Stop if busy && page.stop_enabled => {
             actions.push(ChatAction::Stop);
         }
-        C::Stop => view.notice = Some("No running turn to stop.".into()),
+        C::Stop => view.post(ActivityKind::Warn, "No running turn to stop."),
         C::Mode(mode) if page.mode_enabled => actions.push(ChatAction::SetMode(mode)),
-        C::Mode(_) => view.notice = Some(page.mode_tooltip.clone()),
+        C::Mode(_) => view.post(ActivityKind::Warn, page.mode_tooltip.clone()),
         C::Export => {
             ctx.copy_text(client::export_markdown(&page.chat.messages));
-            view.notice = Some("Conversation copied as Markdown.".into());
+            view.post(ActivityKind::Done, "Conversation copied as Markdown");
         }
         C::Clear => {
             view.queue.clear();
-            view.notice = Some("Queued follow-ups cleared.".into());
+            view.post(ActivityKind::Done, "Queued follow-ups cleared");
         }
         C::Help => view.notice = Some(chat_help_text()),
     }
@@ -1047,7 +1079,10 @@ fn submit(
     let intent = resolve_intent(intent, busy);
     if !attachments.is_empty() && intent != ComposerIntent::Send {
         // Queue and steer carry text only; files wait in the composer for the next send.
-        view.notice = Some("Attachments go with the next message, once this turn finishes.".into());
+        view.post(
+            ActivityKind::Warn,
+            "Attachments go with the next message, once this turn finishes.",
+        );
         return;
     }
     match intent {
@@ -1087,7 +1122,7 @@ fn submit(
                     client::steer(Arc::clone(slot), text, tid.to_string());
                 }
             }
-            queue::QueueOutcome::Declined { reason } => view.notice = Some(reason.into()),
+            queue::QueueOutcome::Declined { reason } => view.post(ActivityKind::Warn, reason),
         },
     }
 }
@@ -1358,7 +1393,13 @@ mod tests {
             &slot,
         );
         assert_eq!(draft, "look at rsp");
-        assert!(view.notice.is_some());
+        assert!(view.notice.is_none(), "nothing under the composer");
+        assert!(
+            view.outbox
+                .iter()
+                .any(|a| a.kind == crate::activity::ActivityKind::Warn),
+            "the reason goes to the bottom bar"
+        );
         assert!(view.queue.is_empty());
     }
 
@@ -1860,7 +1901,7 @@ mod tests {
         );
         assert!(view.queue.is_empty());
         assert!(draft.is_empty(), "the command token is removed");
-        assert_eq!(view.notice.as_deref(), Some("Queued follow-ups cleared."));
+        assert!(view.notice.is_none());
         assert!(chat_help_text().contains("Ctrl+Enter"));
     }
 

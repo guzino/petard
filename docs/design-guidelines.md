@@ -311,15 +311,23 @@ text), the `…` glyph is allowed instead. Copy is plain English: "Opened ir.rs:
 ## 8. Feedback and activity
 
 - Results of actions go to the **activity feed** (`crate::activity::post`), shown in the bottom
-  bar's right corner for ~6 s (fading over the last second) with a history list (last 12, with
-  ages). File entries reopen the file; entries with a link (a pull request) open it in the
-  browser.
+  bar's right corner for ~6 s with a history list (last 12, with ages). The newest entry slides
+  up and fades in when posted, and slides down and fades out when its time is up (0.2 s, eased;
+  it snaps under reduced motion). Hovering holds it. File entries reopen the file; entries with
+  a link (a pull request) open it in the browser.
+- **Errors live in the bottom bar.** A failed action (a send, a save, a summarize, a guard, a
+  Go-to that finds nothing) is posted with `crate::activity::error`, never painted inline in
+  the page. It shows as a rose pill (`ATTENTION_ERROR` icon and border, light rose fill, ink
+  text) with a close button, for ~12 s, and stays in the history. Inline error text is kept
+  only for state that belongs where it is: a page that is offline or empty, a field's
+  validation next to its input, per-row status, a modal's own result (Settings tests).
 - Post only what the user cannot already see: copies, attachments, opened files, queued
   messages, rebuilds, run notices, pauses, warnings, review and git results (approved, rejected,
   committed, pull request opened, revision deleted, constraints, snapshots, a new revision
   proposed for review) and Facts results. Do not post visible navigation
   (opening Settings, switching tabs, starting a new chat).
-- Kinds: `Done` (green check), `File` (teal page), `Warn` (yellow `!` ring), `Info` (violet dot).
+- Kinds: `Done` (green check), `File` (teal page), `Warn` (yellow `!` ring: needs attention,
+  nothing failed), `Error` (rose `!` ring in a rose pill), `Info` (violet dot).
 - No floating toasts or result lines inside content islands: panes keep only state that
   needs action there (the stale-approval banner, inline forms).
 

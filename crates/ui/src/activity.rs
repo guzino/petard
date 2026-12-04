@@ -14,6 +14,9 @@ use eframe::egui::{Context, Id};
 pub const HISTORY_LEN: usize = 12;
 /// How long the newest entry stays visible in the bottom bar.
 pub const FRESH_SECS: f64 = 6.0;
+/// How long an error stays in the bottom bar (hovering holds it; the close button
+/// dismisses it sooner).
+pub const ERROR_SECS: f64 = 12.0;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ActivityKind {
@@ -21,8 +24,10 @@ pub enum ActivityKind {
     Info,
     /// Something landed (copied, attached, approved, committed, PR opened).
     Done,
-    /// The action could not run or needs attention.
+    /// Needs attention, but nothing failed (paused, not available right now).
     Warn,
+    /// Something failed (a request, a save). The bar shows it as an error pill.
+    Error,
     /// A workspace file was opened; the entry can reopen it.
     File,
 }
@@ -128,6 +133,26 @@ pub fn post(ctx: &Context, mut activity: Activity) {
         feed.entries.drain(..overflow);
     });
     ctx.request_repaint();
+}
+
+/// Posts a failure to the bottom bar. Parts of the app report action errors here instead
+/// of painting them inline.
+pub fn error(ctx: &Context, text: impl Into<String>) {
+    post(ctx, Activity::new(ActivityKind::Error, text));
+}
+
+/// Posts a notice that needs attention but is not a failure.
+pub fn warn(ctx: &Context, text: impl Into<String>) {
+    post(ctx, Activity::new(ActivityKind::Warn, text));
+}
+
+/// How long `kind` stays in the bottom bar.
+pub fn visible_secs(kind: ActivityKind) -> f64 {
+    if kind == ActivityKind::Error {
+        ERROR_SECS
+    } else {
+        FRESH_SECS
+    }
 }
 
 /// Entries newest first.

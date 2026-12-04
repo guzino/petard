@@ -101,7 +101,7 @@ pub struct ContextTabState {
     /// Why Compact session can't run now (nothing to compact, a turn or a summarize is
     /// running); `None` when it can.
     compact_blocked: Option<&'static str>,
-    /// Why the last summarize failed, as the host reports it.
+    /// The last summarize error already sent to the bottom bar.
     compact_error: Option<String>,
 }
 
@@ -166,10 +166,19 @@ impl ContextTabState {
         self.live = live;
     }
 
-    /// Whether Compact session can run now, and the last summarize error, from the chat.
-    pub fn set_compact(&mut self, blocked: Option<&'static str>, error: Option<String>) {
+    /// Whether Compact session can run now, from the chat. Returns the summarize error the
+    /// first time it is seen, for the bottom bar.
+    pub fn set_compact(
+        &mut self,
+        blocked: Option<&'static str>,
+        error: Option<String>,
+    ) -> Option<String> {
         self.compact_blocked = blocked;
-        self.compact_error = error;
+        if error == self.compact_error {
+            return None;
+        }
+        self.compact_error = error.clone();
+        error
     }
 
     /// The rail's attention dot: at [`NEAR_LIMIT_PERCENT`] of the auto-summarize limit. Reads
@@ -429,13 +438,6 @@ pub fn show(ui: &mut Ui, t: &Tokens, state: &mut ContextTabState) -> Option<Cont
             }
         });
     });
-    if let Some(err) = state.compact_error.as_deref() {
-        ui.label(
-            RichText::new(err)
-                .size(11.5)
-                .color(crate::shell::ATTENTION_ERROR),
-        );
-    }
     action
 }
 
@@ -611,7 +613,7 @@ mod tests {
                 view: Some(sample()),
                 ..Default::default()
             };
-            state.set_compact(blocked, None);
+            let _ = state.set_compact(blocked, None);
             let (_, button) = frame(&ctx, &mut state, vec![]);
             let at = button.expect("Compact session is always shown").center();
             let (_, _) = frame(&ctx, &mut state, vec![]);

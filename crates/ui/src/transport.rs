@@ -30,9 +30,6 @@ const STOP_GLYPH_SIDE: f32 = 13.0;
 // Section 2 exact visual palette constants.
 const COLOR_ICON_HOVER_FILL: Color32 = Color32::from_rgb(0x1A, 0x20, 0x30);
 const COLOR_ICON_PRESSED_FILL: Color32 = Color32::from_rgb(0x24, 0x2C, 0x42);
-const COLOR_CONTROL_FILL: Color32 = Color32::from_rgb(0x11, 0x15, 0x1E);
-const COLOR_CONTROL_BORDER: Color32 = Color32::from_rgb(0x27, 0x2E, 0x3D);
-const COLOR_CONTROL_BORDER_HOVER: Color32 = Color32::from_rgb(0x3A, 0x44, 0x5A);
 const COLOR_STOP_HOVER_FILL: Color32 = Color32::from_rgb(0x1D, 0x13, 0x18);
 
 const COLOR_PLAY_ENABLED: Color32 = Color32::from_rgb(0x8B, 0x5C, 0xF6);
@@ -101,6 +98,15 @@ impl StepMode {
             StepMode::SemanticStep => "Semantic Step",
             StepMode::ToolStep => "Tool Step",
             StepMode::MutationGate => "Mutation Gate",
+        }
+    }
+
+    /// One word for the step mode switch; [`Self::label`] is in its tooltip.
+    pub fn short_label(self) -> &'static str {
+        match self {
+            StepMode::SemanticStep => "Semantic",
+            StepMode::ToolStep => "Tool",
+            StepMode::MutationGate => "Gate",
         }
     }
 
@@ -1315,13 +1321,21 @@ pub enum TransportButtonKind {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum OpenOverlay {
-    StepModeMenu,
     ResetPopover,
     StopPopover,
 }
 
 #[derive(Debug, Default)]
 pub struct BottomBarState {
+    /// The Agents page is open: Play is drawn in the accent purple there and like the
+    /// other controls everywhere else. Set by the app each frame.
+    pub agents_page: bool,
+    /// The newest activity entry on show: `(posted at, hide at)`. Hovering pushes the hide
+    /// time out; the error pill's close button pulls it in.
+    pub activity_deadline: Option<(f64, f64)>,
+    /// Step mode just picked on the switch, until the host reports it (or a few seconds
+    /// pass), so the indicator moves on the click instead of on the next status poll.
+    pub pending_mode: Option<(StepMode, Instant)>,
     /// From Settings > Run; only consulted when live targets exist.
     pub stop_behavior: StopBehavior,
     pub open_overlay: Option<OpenOverlay>,
@@ -1956,6 +1970,7 @@ fn draw_bottom_bar_inner(
                 bar.is_pressed(TransportButtonKind::Reset)
                     || bar.open_overlay == Some(OpenOverlay::ResetPopover),
                 t,
+                false,
             );
             bar.reset_anchor = Some(reset_resp.rect);
             report.control_rects.push(reset_resp.rect);
@@ -1971,6 +1986,7 @@ fn draw_bottom_bar_inner(
                 &matrix.pause,
                 bar.is_pressed(TransportButtonKind::Pause),
                 t,
+                false,
             );
             report.control_rects.push(pause_resp.rect);
             if pause_resp.clicked() {
@@ -2010,6 +2026,7 @@ fn draw_bottom_bar_inner(
                 &matrix.play,
                 bar.is_pressed(TransportButtonKind::Play),
                 t,
+                bar.agents_page,
             );
             report.control_rects.push(play_resp.rect);
             if play_resp.clicked() {
@@ -2026,6 +2043,7 @@ fn draw_bottom_bar_inner(
                 &matrix.step,
                 bar.is_pressed(TransportButtonKind::Step),
                 t,
+                false,
             );
             report.control_rects.push(step_resp.rect);
             if step_resp.clicked() {
@@ -2044,6 +2062,7 @@ fn draw_bottom_bar_inner(
                 &matrix.fast_forward,
                 bar.is_pressed(TransportButtonKind::FastForward),
                 t,
+                false,
             );
             report.control_rects.push(ff_resp.rect);
             if ff_resp.clicked() {
@@ -2062,25 +2081,27 @@ fn draw_bottom_bar_inner(
 
             ui.add_space(8.0);
 
-            // --- Zone 2: upward Step Mode dropdown. No text label; the tooltip names it. ---
-            let mode_w = if total_w < 760.0 { 134.0 } else { 148.0 };
+            // --- Zone 2: Step Mode switch, styled like the chat tabs. ---
             let active_mode = live_run.map(|r| r.mode).unwrap_or_default();
             let guard_off = live_run
                 .and_then(|r| r.guard.as_deref())
                 .is_some_and(|g| g == "off");
-            let mode_resp = step_mode_button(
-                ui,
-                t,
-                mode_w,
-                active_mode,
-                guard_off && active_mode == StepMode::MutationGate,
-                &matrix.mode_dropdown,
-                bar.open_overlay == Some(OpenOverlay::StepModeMenu),
-            );
-            bar.mode_anchor = Some(mode_resp.rect);
-            report.control_rects.push(mode_resp.rect);
-            if mode_resp.clicked() && matrix.mode_dropdown.enabled {
-                bar.toggle_overlay(OpenOverlay::StepModeMenu);
+            let shown_mode = match bar.pending_mode {
+                Some((mode, at)) if mode != active_mode && at.elapsed() < STEP_MODE_PENDING_MAX => {
+                    mode
+                }
+                _ => {
+                    bar.pending_mode = None;
+                    active_mode
+                }
+            };
+            let (mode_rect, picked) =
+                step_mode_switch(ui, t, shown_mode, guard_off, &matrix.mode_dropdown);
+            bar.mode_anchor = Some(mode_rect);
+            report.control_rects.push(mode_rect);
+            if let Some(mode) = picked {
+                bar.pending_mode = Some((mode, Instant::now()));
+                dispatch_mode_async(Arc::clone(store), mode, ui.ctx().clone());
             }
 
             // Right corner: the app's activity slot (latest result + history), plus the
@@ -2234,6 +2255,7 @@ fn transport_icon_btn(
     slot: &ControlSlot,
     pressed: bool,
     t: &Tokens,
+    accent: bool,
 ) -> Response {
     let sense = if slot.enabled {
         Sense::click()
@@ -2255,26 +2277,7 @@ fn transport_icon_btn(
             ui.painter().rect_filled(rect, CornerRadius::same(5), bg);
         }
 
-        let glyph_color = match kind {
-            TransportButtonKind::Play => {
-                if !slot.enabled {
-                    COLOR_PLAY_DISABLED
-                } else if hovered {
-                    COLOR_PLAY_HOVER
-                } else {
-                    COLOR_PLAY_ENABLED
-                }
-            }
-            _ => {
-                if !slot.enabled {
-                    t.muted.gamma_multiply(0.45)
-                } else if hovered {
-                    Color32::WHITE
-                } else {
-                    t.ink
-                }
-            }
-        };
+        let glyph_color = transport_glyph_color(t, kind, slot.enabled, hovered, accent);
 
         paint_transport_glyph(ui.painter(), rect.center(), kind, glyph_color);
     }
@@ -2285,6 +2288,37 @@ fn transport_icon_btn(
         response
     };
     response.on_hover_text(&slot.tooltip)
+}
+
+/// Play is accent purple on the Agents page (`accent`) and plain ink like the other
+/// controls everywhere else.
+fn transport_glyph_color(
+    t: &Tokens,
+    kind: TransportButtonKind,
+    enabled: bool,
+    hovered: bool,
+    accent: bool,
+) -> Color32 {
+    match kind {
+        TransportButtonKind::Play if accent => {
+            if !enabled {
+                COLOR_PLAY_DISABLED
+            } else if hovered {
+                COLOR_PLAY_HOVER
+            } else {
+                COLOR_PLAY_ENABLED
+            }
+        }
+        _ => {
+            if !enabled {
+                t.muted.gamma_multiply(0.45)
+            } else if hovered {
+                Color32::WHITE
+            } else {
+                t.ink
+            }
+        }
+    }
 }
 
 fn paint_transport_glyph(p: &Painter, c: Pos2, kind: TransportButtonKind, color: Color32) {
@@ -2357,78 +2391,166 @@ fn paint_transport_glyph(p: &Painter, c: Pos2, kind: TransportButtonKind, color:
     }
 }
 
-fn paint_chevron_down(p: &Painter, c: Pos2, color: Color32) {
-    let s = Stroke::new(1.5_f32, color);
-    p.line_segment([c + Vec2::new(-4.0, -1.8), c + Vec2::new(0.0, 2.2)], s);
-    p.line_segment([c + Vec2::new(0.0, 2.2), c + Vec2::new(4.0, -1.8)], s);
-}
+/// How long the switch shows a picked mode before the host has reported it.
+const STEP_MODE_PENDING_MAX: Duration = Duration::from_secs(3);
 
-fn step_mode_button(
+/// Step mode as a segmented switch in the chat tabs' style: a recessed track, one segment
+/// per mode and a raised indicator that glides to the chosen one (snaps under reduced
+/// motion). Each segment's tooltip has the mode's full name and what it does. Returns the
+/// switch's rect and a newly picked mode.
+fn step_mode_switch(
     ui: &mut Ui,
     t: &Tokens,
-    width: f32,
-    mode: StepMode,
-    show_guard_warn: bool,
+    active: StepMode,
+    guard_off: bool,
     slot: &ControlSlot,
-    open: bool,
-) -> Response {
-    let sense = if slot.enabled {
-        Sense::click()
-    } else {
-        Sense::hover()
-    };
-    let (rect, response) = ui.allocate_exact_size(Vec2::new(width, 30.0), sense);
-    let hovered = response.hovered();
+) -> (Rect, Option<StepMode>) {
+    use crate::chat::header as tabs;
+    use crate::chat::palette;
+    let font = FontId::proportional(12.0);
+    let widths: Vec<f32> = StepMode::ALL
+        .iter()
+        .map(|m| {
+            ui.fonts(|f| f.layout_no_wrap(m.short_label().into(), font.clone(), t.ink))
+                .size()
+                .x
+                + tabs::SEG_PAD_X * 2.0
+        })
+        .collect();
+    let track_w = widths.iter().sum::<f32>()
+        + tabs::SEG_GAP * (widths.len() as f32 - 1.0)
+        + tabs::TRACK_PAD * 2.0;
+    let (track, _) = ui.allocate_exact_size(Vec2::new(track_w, tabs::PILL_H), Sense::hover());
+    let seg_h = tabs::PILL_H - tabs::TRACK_PAD * 2.0;
+    let mut x = track.left() + tabs::TRACK_PAD;
+    let segs: Vec<(StepMode, Rect)> = StepMode::ALL
+        .iter()
+        .zip(&widths)
+        .map(|(&m, &w)| {
+            let r = Rect::from_min_size(
+                Pos2::new(x, track.top() + tabs::TRACK_PAD),
+                Vec2::new(w, seg_h),
+            );
+            x += w + tabs::SEG_GAP;
+            (m, r)
+        })
+        .collect();
 
-    if ui.is_rect_visible(rect) {
-        let border = if open || (hovered && slot.enabled) {
-            COLOR_CONTROL_BORDER_HOVER
+    let p = ui.painter().clone();
+    p.rect(
+        track,
+        tabs::R_TRACK,
+        tabs::TRACK_BG,
+        Stroke::new(1.0_f32, tabs::TRACK_BORDER),
+        StrokeKind::Inside,
+    );
+    if let Some((_, on)) = segs.iter().find(|(m, _)| *m == active) {
+        let anim_t = if crate::motion::reduce_motion() {
+            0.0
         } else {
-            COLOR_CONTROL_BORDER
+            tabs::INDICATOR_ANIM_S
         };
-        ui.painter().rect(
-            rect,
-            CornerRadius::same(6),
-            COLOR_CONTROL_FILL,
+        let base = ui.id().with("step_mode_indicator");
+        let l = ui
+            .ctx()
+            .animate_value_with_time(base.with("l"), on.left(), anim_t);
+        let r = ui
+            .ctx()
+            .animate_value_with_time(base.with("r"), on.right(), anim_t);
+        let ind = Rect::from_min_max(
+            Pos2::new(l, on.top()),
+            Pos2::new(r.max(l + 1.0), on.bottom()),
+        );
+        let (fill, border) = if slot.enabled {
+            (tabs::ACTIVE_SEG_BG, tabs::ACTIVE_SEG_BORDER)
+        } else {
+            (tabs::ACTIVE_SEG_BG.gamma_multiply(0.6), tabs::TRACK_BORDER)
+        };
+        p.rect(
+            ind,
+            tabs::R_SEG,
+            fill,
             Stroke::new(1.0_f32, border),
             StrokeKind::Inside,
         );
-        let text_color = if slot.enabled {
-            t.ink
+    }
+
+    let mut picked = None;
+    for (mode, seg) in segs {
+        let sense = if slot.enabled {
+            Sense::click()
         } else {
-            t.muted.gamma_multiply(0.55)
+            Sense::hover()
         };
-        ui.painter().text(
-            Pos2::new(rect.left() + 11.0, rect.center().y),
-            egui::Align2::LEFT_CENTER,
-            mode.label(),
-            FontId::proportional(12.5),
-            text_color,
+        let resp = ui.interact(
+            seg,
+            ui.id().with(("step_mode_seg", mode.wire_name())),
+            sense,
         );
-        if show_guard_warn {
-            ui.painter().circle_filled(
-                Pos2::new(rect.right() - 25.0, rect.center().y),
-                3.0,
+        let is_active = mode == active;
+        if slot.enabled && resp.hovered() && !is_active {
+            p.rect_filled(seg, tabs::R_SEG, tabs::SEG_HOVER_BG);
+        }
+        let ink = if !slot.enabled {
+            t.muted.gamma_multiply(0.55)
+        } else if is_active || resp.hovered() {
+            palette::TEXT_HEADING
+        } else {
+            palette::TEXT_SECONDARY
+        };
+        p.text(
+            seg.center(),
+            egui::Align2::CENTER_CENTER,
+            mode.short_label(),
+            font.clone(),
+            ink,
+        );
+        let gate_warn = guard_off && mode == StepMode::MutationGate;
+        if gate_warn {
+            p.circle_filled(
+                Pos2::new(seg.right() - 4.0, seg.top() + 4.0),
+                2.6,
                 COLOR_DOT_AMBER,
             );
         }
-        paint_chevron_down(
-            ui.painter(),
-            Pos2::new(rect.right() - 13.0, rect.center().y),
-            if slot.enabled {
-                t.muted
-            } else {
-                t.muted.gamma_multiply(0.45)
-            },
-        );
+        let tip = if slot.enabled {
+            step_mode_segment_tooltip(mode, is_active, gate_warn)
+        } else {
+            step_mode_tooltip(slot)
+        };
+        let resp = if slot.enabled {
+            resp.on_hover_cursor(CursorIcon::PointingHand)
+        } else {
+            resp
+        };
+        let resp = resp.on_hover_text(tip);
+        resp.widget_info(|| {
+            egui::WidgetInfo::selected(
+                egui::WidgetType::RadioButton,
+                slot.enabled,
+                is_active,
+                mode.label(),
+            )
+        });
+        if slot.enabled && resp.clicked() && !is_active {
+            picked = Some(mode);
+        }
     }
+    (track, picked)
+}
 
-    let response = if slot.enabled {
-        response.on_hover_cursor(CursorIcon::PointingHand)
-    } else {
-        response
-    };
-    response.on_hover_text(step_mode_tooltip(slot))
+/// A segment's tooltip: the mode's full name, what it does, and the host guard warning.
+fn step_mode_segment_tooltip(mode: StepMode, active: bool, guard_off: bool) -> String {
+    let mut tip = format!(
+        "Step Mode: {}{}\n{}",
+        mode.label(),
+        if active { " (current)" } else { "" },
+        mode.description()
+    );
+    if guard_off {
+        tip.push_str("\nThe host guard is off.");
+    }
+    tip
 }
 
 /// The bar paints no "Step Mode" label, so the selector's tooltip always names it.
@@ -2544,6 +2666,7 @@ fn activity_color(kind: ActivityKind) -> Color32 {
     match kind {
         ActivityKind::Done => COLOR_ACTIVITY_DONE,
         ActivityKind::Warn => COLOR_ACTIVITY_WARN,
+        ActivityKind::Error => crate::shell::ATTENTION_ERROR,
         ActivityKind::File => COLOR_ACTIVITY_FILE,
         ActivityKind::Info => COLOR_ACTIVITY_INFO,
     }
@@ -2568,7 +2691,7 @@ fn paint_activity_icon(p: &egui::Painter, c: Pos2, kind: ActivityKind, color: Co
                 stroke,
             ));
         }
-        ActivityKind::Warn => {
+        ActivityKind::Warn | ActivityKind::Error => {
             p.circle_stroke(c, 4.6, stroke);
             p.line_segment([c + Vec2::new(0.0, -2.4), c + Vec2::new(0.0, 0.6)], stroke);
             p.circle_filled(c + Vec2::new(0.0, 2.4), 0.8, color);
@@ -2635,7 +2758,7 @@ fn draw_activity_slot(
         if bar.last_notice_posted.as_deref() != Some(msg.as_str()) {
             bar.last_notice_posted = Some(msg.clone());
             let kind = if *is_err {
-                ActivityKind::Warn
+                ActivityKind::Error
             } else {
                 ActivityKind::Info
             };
@@ -2728,48 +2851,118 @@ fn draw_activity_slot(
         bar.activity_open = !bar.activity_open;
     }
 
-    // Newest entry, visible while fresh; fades over its final second.
+    // Newest entry: slides up and fades in when posted, slides down and fades out when its
+    // time is up. Errors get a rose pill with a close button and stay longer.
     let latest = &recent[0];
-    let age = ctx.input(|i| i.time) - latest.at;
-    if age < activity::FRESH_SECS {
-        ctx.request_repaint_after(Duration::from_millis(100));
-        let fade = ((activity::FRESH_SECS - age) as f32).clamp(0.0, 1.0);
+    let now = ctx.input(|i| i.time);
+    let deadline = match bar.activity_deadline {
+        Some((at, until)) if at == latest.at => until,
+        _ => latest.at + activity::visible_secs(latest.kind),
+    };
+    bar.activity_deadline = Some((latest.at, deadline));
+    let shown = activity_reveal(now, latest.at, deadline, crate::motion::reduce_motion());
+    if shown > 0.0 {
+        ctx.request_repaint_after(Duration::from_millis(16));
+        let is_error = latest.kind == ActivityKind::Error;
         let font = FontId::proportional(11.5);
-        let text_max = (child.available_width() - 22.0).max(0.0);
+        let close_w = if is_error { ACTIVITY_CLOSE_W } else { 0.0 };
+        let text_max = (child.available_width() - 22.0 - close_w).max(0.0);
         let label = fit_activity_text(&child, &latest.text, &font, text_max);
         if !label.is_empty() {
             let text_w = child
                 .fonts(|f| f.layout_no_wrap(label.clone(), font.clone(), Color32::WHITE))
                 .size()
                 .x;
-            let (r, resp) =
-                child.allocate_exact_size(Vec2::new(text_w + 26.0, 24.0), Sense::click());
+            let (r, resp) = child.allocate_exact_size(
+                Vec2::new(
+                    text_w + 26.0 + close_w + if is_error { 4.0 } else { 0.0 },
+                    24.0,
+                ),
+                Sense::click(),
+            );
             let hovered = resp.hovered();
             if hovered {
-                child
-                    .painter()
-                    .rect_filled(r, CornerRadius::same(6), crate::NAV_ITEM_HOVER_FILL);
+                bar.activity_deadline = Some((latest.at, deadline.max(now + ACTIVITY_HOLD_SECS)));
             }
-            let icon_col = activity_color(latest.kind).gamma_multiply(fade);
-            let text_col = if hovered { t.ink } else { t.muted }.gamma_multiply(fade);
+            // Painted offset only: the layout keeps its place while the entry moves.
+            let lift = (1.0 - shown) * ACTIVITY_SLIDE;
+            let pr = r.translate(Vec2::new(0.0, lift));
+            let p = child.painter().with_clip_rect(slot);
+            if is_error {
+                let rose = crate::shell::ATTENTION_ERROR;
+                p.rect(
+                    pr,
+                    CornerRadius::same(6),
+                    rose.gamma_multiply(0.12 * shown),
+                    Stroke::new(1.0_f32, rose.gamma_multiply(0.45 * shown)),
+                    StrokeKind::Inside,
+                );
+            } else if hovered {
+                p.rect_filled(pr, CornerRadius::same(6), crate::NAV_ITEM_HOVER_FILL);
+            }
+            let icon_col = activity_color(latest.kind).gamma_multiply(shown);
+            let text_col = if hovered || is_error { t.ink } else { t.muted }.gamma_multiply(shown);
             paint_activity_icon(
-                child.painter(),
-                Pos2::new(r.left() + 11.0, r.center().y),
+                &p,
+                Pos2::new(pr.left() + 11.0, pr.center().y),
                 latest.kind,
                 icon_col,
             );
-            child.painter().text(
-                Pos2::new(r.left() + 20.0, r.center().y),
+            p.text(
+                Pos2::new(pr.left() + 20.0, pr.center().y),
                 egui::Align2::LEFT_CENTER,
                 &label,
                 font,
                 text_col,
             );
+            let mut closed = false;
+            if is_error {
+                let close = Rect::from_center_size(
+                    Pos2::new(r.right() - 4.0 - ACTIVITY_CLOSE_W * 0.5, r.center().y),
+                    Vec2::splat(ACTIVITY_CLOSE_W),
+                );
+                let cresp = child.interact(
+                    close,
+                    child.id().with(("activity_close", latest.at.to_bits())),
+                    Sense::click(),
+                );
+                let cc = close.translate(Vec2::new(0.0, lift));
+                if cresp.hovered() {
+                    p.rect_filled(cc, CornerRadius::same(4), crate::NAV_ITEM_HOVER_FILL);
+                }
+                let ink = if cresp.hovered() { t.ink } else { t.muted }.gamma_multiply(shown);
+                let d = 3.2;
+                let s2 = Stroke::new(1.3_f32, ink);
+                p.line_segment(
+                    [
+                        cc.center() + Vec2::new(-d, -d),
+                        cc.center() + Vec2::new(d, d),
+                    ],
+                    s2,
+                );
+                p.line_segment(
+                    [
+                        cc.center() + Vec2::new(-d, d),
+                        cc.center() + Vec2::new(d, -d),
+                    ],
+                    s2,
+                );
+                if cresp
+                    .on_hover_cursor(CursorIcon::PointingHand)
+                    .on_hover_text("Dismiss")
+                    .clicked()
+                {
+                    closed = true;
+                    // Start the exit now; the entry stays in Recent activity.
+                    bar.activity_deadline = Some((latest.at, now + ACTIVITY_ANIM_SECS));
+                }
+            }
             let tip = activity_tooltip(latest);
-            if resp
-                .on_hover_cursor(CursorIcon::PointingHand)
-                .on_hover_text(tip)
-                .clicked()
+            if !closed
+                && resp
+                    .on_hover_cursor(CursorIcon::PointingHand)
+                    .on_hover_text(tip)
+                    .clicked()
                 && !open_activity(&ctx, latest)
             {
                 bar.activity_open = true;
@@ -2778,6 +2971,31 @@ fn draw_activity_slot(
     }
 
     (slot, inspect_write_clicked)
+}
+
+/// Seconds the newest entry takes to slide in or out.
+const ACTIVITY_ANIM_SECS: f64 = 0.2;
+/// Points the entry travels while it slides.
+const ACTIVITY_SLIDE: f32 = 8.0;
+/// Width of the error pill's close button.
+const ACTIVITY_CLOSE_W: f32 = 18.0;
+/// After the pointer leaves, a held entry stays this long.
+const ACTIVITY_HOLD_SECS: f64 = 1.5;
+
+/// How far the newest entry is shown, `0..=1`: eases in after `at`, out before `deadline`.
+/// Reduced motion shows it fully for its whole time instead.
+fn activity_reveal(now: f64, at: f64, deadline: f64, reduced: bool) -> f32 {
+    if now < at || now >= deadline {
+        return 0.0;
+    }
+    if reduced {
+        return 1.0;
+    }
+    let ease = |x: f64| {
+        let x = x.clamp(0.0, 1.0);
+        (1.0 - (1.0 - x).powi(3)) as f32
+    };
+    ease((now - at) / ACTIVITY_ANIM_SECS).min(ease((deadline - now) / ACTIVITY_ANIM_SECS))
 }
 
 /// Hover text for an activity entry: its detail (or text) plus what a click does.
@@ -3054,43 +3272,6 @@ fn draw_open_overlay(
 
     let just_opened = std::mem::take(&mut bar.overlay_just_opened);
     let (overlay_rect, anchor_rect) = match overlay {
-        OpenOverlay::StepModeMenu => {
-            let anchor = bar.mode_anchor;
-            let pos = bar
-                .mode_anchor
-                .map(|r| Pos2::new(r.left(), r.top() - 6.0))
-                .unwrap_or_else(|| {
-                    Pos2::new(220.0, ctx.screen_rect().bottom() - FOOTER_HEIGHT - 6.0)
-                });
-            let guard_off = run.guard.as_deref() == Some("off");
-            let resp = egui::Area::new(egui::Id::new("bottom_bar_step_mode_menu"))
-                .order(Order::Foreground)
-                .pivot(egui::Align2::LEFT_BOTTOM)
-                .fixed_pos(pos)
-                .show(ctx, |ui| {
-                    crate::shell::popover_frame(Margin::same(12)).show(ui, |ui| {
-                        ui.set_min_width(292.0);
-                        ui.set_max_width(320.0);
-                        for mode in StepMode::ALL {
-                            let selected = run.mode == mode;
-                            let item_resp = draw_mode_menu_item(
-                                ui,
-                                t,
-                                mode,
-                                selected,
-                                mode == StepMode::MutationGate && guard_off,
-                            );
-                            if item_resp.clicked() {
-                                bar.close_overlay();
-                                if !selected {
-                                    dispatch_mode_async(Arc::clone(store), mode, ctx.clone());
-                                }
-                            }
-                        }
-                    });
-                });
-            (Some(resp.response.rect), anchor)
-        }
         OpenOverlay::ResetPopover => {
             let anchor = bar.reset_anchor;
             let pos = bar
@@ -3323,64 +3504,6 @@ fn clip_label(text: &str, max: usize) -> String {
 /// Popover action button: the shared kit button (chat control language).
 fn popover_btn(ui: &mut Ui, t: &Tokens, label: &str, variant: ButtonVariant) -> Response {
     crate::shell::themed_button(ui, t, label, variant, true)
-}
-
-fn draw_mode_menu_item(
-    ui: &mut Ui,
-    t: &Tokens,
-    mode: StepMode,
-    selected: bool,
-    show_guard_off: bool,
-) -> Response {
-    let w = ui.available_width().max(260.0);
-    let h = 44.0;
-    let (rect, resp) = ui.allocate_exact_size(Vec2::new(w, h), Sense::click());
-    let hovered = resp.hovered();
-    if ui.is_rect_visible(rect) {
-        let fill = if selected {
-            t.purple.gamma_multiply(0.18)
-        } else if hovered {
-            COLOR_ICON_HOVER_FILL
-        } else {
-            Color32::TRANSPARENT
-        };
-        let stroke = if selected {
-            Stroke::new(1.0_f32, t.purple.gamma_multiply(0.7))
-        } else {
-            Stroke::NONE
-        };
-        ui.painter().rect(
-            rect,
-            CornerRadius::same(6),
-            fill,
-            stroke,
-            StrokeKind::Inside,
-        );
-        ui.painter().text(
-            Pos2::new(rect.left() + 10.0, rect.top() + 14.0),
-            egui::Align2::LEFT_CENTER,
-            mode.label(),
-            FontId::proportional(12.5),
-            if selected { Color32::WHITE } else { t.ink },
-        );
-        if show_guard_off {
-            ui.painter().text(
-                Pos2::new(rect.right() - 10.0, rect.top() + 14.0),
-                egui::Align2::RIGHT_CENTER,
-                "host guard off",
-                FontId::proportional(10.5),
-                COLOR_DOT_AMBER,
-            );
-        }
-        ui.painter().text(
-            Pos2::new(rect.left() + 10.0, rect.top() + 31.0),
-            egui::Align2::LEFT_CENTER,
-            mode.description(),
-            FontId::proportional(11.0),
-            t.muted,
-        );
-    }
-    resp.on_hover_cursor(CursorIcon::PointingHand)
 }
 
 pub fn format_live_targets_summary(live_targets: u32, labels: &[String]) -> String {
@@ -3842,6 +3965,114 @@ mod tests {
     }
 
     #[test]
+    fn step_mode_switch_picks_a_mode_and_names_it_in_the_tooltip() {
+        let t = Tokens::default();
+        let ctx = egui::Context::default();
+        ctx.enable_accesskit();
+        let on = ControlSlot::on("Step Mode");
+        let frame = |events: Vec<egui::Event>, slot: &ControlSlot| {
+            let mut got = (Rect::NOTHING, None);
+            let out = ctx.run(screen_input(events), |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    got = step_mode_switch(ui, &t, StepMode::SemanticStep, false, slot);
+                });
+            });
+            (got, out)
+        };
+        let ((track, none), out) = frame(vec![], &on);
+        assert_eq!(none, None);
+        let texts = format!("{:?}", out.shapes);
+        for m in StepMode::ALL {
+            assert!(texts.contains(m.short_label()), "{}", m.short_label());
+        }
+        assert!(
+            !texts.contains("Semantic Step"),
+            "full names live in the tooltips"
+        );
+        // The three segments split the track; click the middle one (Tool).
+        let tool = Pos2::new(track.center().x, track.center().y);
+        let click = |p: Pos2| {
+            vec![
+                egui::Event::PointerMoved(p),
+                egui::Event::PointerButton {
+                    pos: p,
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: egui::Modifiers::NONE,
+                },
+                egui::Event::PointerButton {
+                    pos: p,
+                    button: egui::PointerButton::Primary,
+                    pressed: false,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ]
+        };
+        let ((_, picked), _) = frame(click(tool), &on);
+        assert_eq!(picked, Some(StepMode::ToolStep));
+        let off = ControlSlot::off("Host offline");
+        let _ = frame(vec![], &off);
+        let ((_, picked), _) = frame(click(tool), &off);
+        assert_eq!(picked, None, "a disabled switch picks nothing");
+
+        let tip = step_mode_segment_tooltip(StepMode::MutationGate, false, true);
+        assert!(
+            tip.starts_with(
+                "Step Mode: Mutation Gate
+"
+            ),
+            "{tip}"
+        );
+        assert!(tip.contains(StepMode::MutationGate.description()));
+        assert!(tip.contains("guard is off"));
+        assert!(step_mode_segment_tooltip(StepMode::ToolStep, true, false).contains("(current)"));
+    }
+
+    #[test]
+    fn activity_entries_slide_in_and_out_and_errors_stay_longer() {
+        let at = 10.0;
+        let until = at + activity::visible_secs(ActivityKind::Error);
+        assert_eq!(activity_reveal(at, at, until, false), 0.0, "starts hidden");
+        let mid = activity_reveal(at + ACTIVITY_ANIM_SECS * 0.5, at, until, false);
+        assert!(mid > 0.0 && mid < 1.0, "eases in: {mid}");
+        assert_eq!(activity_reveal(at + 1.0, at, until, false), 1.0);
+        let leaving = activity_reveal(until - ACTIVITY_ANIM_SECS * 0.5, at, until, false);
+        assert!(leaving > 0.0 && leaving < 1.0, "eases out: {leaving}");
+        assert_eq!(activity_reveal(until, at, until, false), 0.0);
+        assert_eq!(
+            activity_reveal(at, at, until, true),
+            1.0,
+            "reduced motion snaps"
+        );
+        assert!(
+            activity::visible_secs(ActivityKind::Error)
+                > activity::visible_secs(ActivityKind::Done)
+        );
+    }
+
+    #[test]
+    fn play_is_purple_only_on_the_agents_page() {
+        let t = Tokens::default();
+        use TransportButtonKind::{Pause, Play};
+        for (enabled, hovered) in [(true, false), (true, true), (false, false)] {
+            assert_eq!(
+                transport_glyph_color(&t, Play, enabled, hovered, false),
+                transport_glyph_color(&t, Pause, enabled, hovered, false),
+                "off the Agents page Play matches the other controls"
+            );
+        }
+        assert_eq!(
+            transport_glyph_color(&t, Play, true, false, true),
+            COLOR_PLAY_ENABLED
+        );
+        assert_eq!(
+            transport_glyph_color(&t, Pause, true, false, true),
+            t.ink,
+            "only Play takes the accent"
+        );
+    }
+
+    #[test]
     fn idle_and_awaiting_review_play_focuses_composer_without_network() {
         let ctx = egui::Context::default();
         let store = Arc::new(Mutex::new(RunControlStore::default()));
@@ -3950,10 +4181,6 @@ mod tests {
         let dirty = Arc::new(AtomicBool::new(false));
 
         for (overlay, fixture) in [
-            (
-                OpenOverlay::StepModeMenu,
-                include_str!("../fixtures/bottom_bar/paused_guard_write_memory.json"),
-            ),
             (
                 OpenOverlay::ResetPopover,
                 include_str!("../fixtures/bottom_bar/running.json"),
@@ -4930,7 +5157,7 @@ mod tests {
         let store = Arc::new(Mutex::new(RunControlStore::default()));
         let dirty = Arc::new(AtomicBool::new(false));
         let mut bar = BottomBarState {
-            open_overlay: Some(OpenOverlay::StepModeMenu),
+            open_overlay: Some(OpenOverlay::ResetPopover),
             ..Default::default()
         };
         let _ = ctx.run(screen_input(vec![]), |ctx| {
@@ -4948,7 +5175,7 @@ mod tests {
             },
         );
         assert!(esc_left_for_chat, "the chat popover still sees its Esc");
-        assert_eq!(bar.open_overlay, Some(OpenOverlay::StepModeMenu));
+        assert_eq!(bar.open_overlay, Some(OpenOverlay::ResetPopover));
 
         let mut esc_consumed = false;
         let _ = ctx.run(
