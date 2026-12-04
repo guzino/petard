@@ -1427,21 +1427,72 @@ pub fn index_toggle_visible(status: Option<&IndexStatus>) -> bool {
     status.is_some_and(|s| s.phase == IndexPhase::Indexing)
 }
 
+/// The host doesn't know the total while it walks the tree: it sends `total: 0` and
+/// the running count of files looked at in `done`.
+pub fn index_total_known(status: &IndexStatus) -> bool {
+    status.total > 0
+}
+
+fn files_label(count: u64) -> String {
+    if count == 1 {
+        "1 file".to_string()
+    } else {
+        format!("{count} files")
+    }
+}
+
 pub fn index_count_label(status: &IndexStatus) -> String {
     let done = status.done;
-    let total = status.total;
-    format!("{done}/{total}")
+    if index_total_known(status) {
+        let total = status.total;
+        format!("{done}/{total}")
+    } else if done == 0 {
+        "Scanning\u{2026}".to_string()
+    } else {
+        format!("Scanning\u{2026} {}", files_label(done))
+    }
 }
 
 pub fn index_hover_text(status: &IndexStatus) -> String {
     let path = status.current_path.trim();
-    let done = status.done;
-    let total = status.total;
-    if path.is_empty() {
-        format!("Indexing {done}/{total}")
+    let head = if index_total_known(status) {
+        format!("Indexing {}/{}", status.done, status.total)
+    } else if status.done == 0 {
+        "Scanning the project".to_string()
     } else {
-        format!("Indexing {done}/{total}\n{path}")
+        format!("Scanning the project: {} so far", files_label(status.done))
+    };
+    if path.is_empty() {
+        head
+    } else {
+        format!("{head}\n{path}")
     }
+}
+
+/// Vector chevron for the index toggle, or `None` when it should not be drawn.
+pub fn index_toggle_chevron(
+    hidden: bool,
+    cluster_hovered: bool,
+) -> Option<crate::icons::ChevronDir> {
+    if hidden {
+        Some(crate::icons::ChevronDir::Right)
+    } else if cluster_hovered {
+        Some(crate::icons::ChevronDir::Left)
+    } else {
+        None
+    }
+}
+
+/// Indeterminate sweep: start and end of the moving segment as fractions of the
+/// track, for `time` in seconds. Reduced motion holds a still segment.
+pub fn index_sweep_span(time: f64, reduced: bool) -> (f32, f32) {
+    const SEGMENT: f32 = 0.35;
+    if reduced {
+        return (0.0, SEGMENT);
+    }
+    let phase = (time / INDEX_SWEEP_SECS).fract() as f32;
+    let head = phase * (1.0 + SEGMENT);
+    ((head - SEGMENT).max(0.0), head.min(1.0))
 }
 
 /// Blocking poll of the surface route. 404 and transport failures hide the strip.
@@ -1925,6 +1976,8 @@ const BAR_PILL_HEIGHT: f32 = 26.0;
 /// Minimum gap between the left controls and the right-anchored status cluster.
 const STATUS_LEFT_MIN_GAP: f32 = 12.0;
 const INDEX_TRACK_W: f32 = 64.0;
+/// One pass of the indeterminate sweep while the total is unknown.
+const INDEX_SWEEP_SECS: f64 = 1.2;
 const INDEX_TRACK_H: f32 = 4.0;
 const INDEX_TEXT_GAP: f32 = 6.0;
 const INDEX_INNER_GAP: f32 = 6.0;
@@ -2191,10 +2244,29 @@ fn draw_index_cluster(
             );
             ui.painter()
                 .rect_filled(track, CornerRadius::same(2), t.muted.gamma_multiply(0.28));
-            let frac = if status.total == 0 {
-                0.0
-            } else {
+            if !index_total_known(status) {
+                let reduced = crate::motion::reduce_motion();
+                let time = ui.input(|i| i.time);
+                let (from, to) = index_sweep_span(time, reduced);
+                if to > from {
+                    let fill = Rect::from_min_max(
+                        Pos2::new(track.left() + track.width() * from, track.top()),
+                        Pos2::new(track.left() + track.width() * to, track.bottom()),
+                    );
+                    ui.painter().rect_filled(
+                        fill,
+                        CornerRadius::same(2),
+                        t.muted.gamma_multiply(0.9),
+                    );
+                }
+                if !reduced {
+                    ui.ctx().request_repaint();
+                }
+            }
+            let frac = if index_total_known(status) {
                 (status.done as f32 / status.total as f32).clamp(0.0, 1.0)
+            } else {
+                0.0
             };
             if frac > 0.0 {
                 let fill = Rect::from_min_size(
@@ -2226,14 +2298,19 @@ fn draw_index_cluster(
                 crate::NAV_ITEM_HOVER_FILL,
             );
         }
-        let mark = if bar.index_progress_hidden { "+" } else { "-" };
-        ui.painter().text(
-            toggle_rect.center(),
-            egui::Align2::CENTER_CENTER,
-            mark,
-            FontId::proportional(13.0),
-            t.muted,
-        );
+        // Collapse shows only while the strip is hovered, so nothing sits beside the
+        // count at rest. Expand stays: it is the only way back.
+        let cluster = progress_rect.map_or(toggle_rect, |r| r.union(toggle_rect));
+        if let Some(dir) =
+            index_toggle_chevron(bar.index_progress_hidden, ui.rect_contains_pointer(cluster))
+        {
+            let color = if toggle_resp.hovered() {
+                t.ink
+            } else {
+                t.muted
+            };
+            crate::icons::paint_chevron(ui.painter(), toggle_rect.center(), dir, 9.0, color);
+        }
     }
     let tip = if bar.index_progress_hidden {
         "Show indexing progress"
@@ -5259,6 +5336,62 @@ mod tests {
         assert!(toggle.left() >= progress.right() - 0.5);
         assert!(toggle.right() <= status_rect.left() + 0.5);
         assert!((rep.footer_rect.height() - FOOTER_HEIGHT).abs() <= 0.5);
+    }
+
+    #[test]
+    fn index_scanning_reads_as_a_running_count_not_zero_of_zero() {
+        let scanning = |done: u64| IndexStatus {
+            phase: IndexPhase::Indexing,
+            done,
+            total: 0,
+            current_path: "src/a.c".into(),
+        };
+        assert_eq!(index_count_label(&scanning(0)), "Scanning\u{2026}");
+        assert_eq!(index_count_label(&scanning(1)), "Scanning\u{2026} 1 file");
+        assert_eq!(
+            index_count_label(&scanning(1234)),
+            "Scanning\u{2026} 1234 files"
+        );
+        assert_eq!(
+            index_hover_text(&scanning(40)),
+            "Scanning the project: 40 files so far\nsrc/a.c"
+        );
+        let known = IndexStatus {
+            total: 50,
+            ..scanning(20)
+        };
+        assert_eq!(index_count_label(&known), "20/50");
+        assert!(index_hover_text(&known).starts_with("Indexing 20/50"));
+    }
+
+    #[test]
+    fn index_toggle_is_a_chevron_that_stays_out_of_the_way() {
+        use crate::icons::ChevronDir;
+        assert_eq!(
+            index_toggle_chevron(false, false),
+            None,
+            "nothing beside the count at rest"
+        );
+        assert_eq!(index_toggle_chevron(false, true), Some(ChevronDir::Left));
+        assert_eq!(index_toggle_chevron(true, false), Some(ChevronDir::Right));
+        assert_eq!(index_toggle_chevron(true, true), Some(ChevronDir::Right));
+    }
+
+    #[test]
+    fn index_sweep_moves_across_the_track_and_holds_under_reduced_motion() {
+        let spans: Vec<_> = (0..12)
+            .map(|i| index_sweep_span(i as f64 * INDEX_SWEEP_SECS / 12.0, false))
+            .collect();
+        for (from, to) in &spans {
+            assert!((0.0..=1.0).contains(from) && (0.0..=1.0).contains(to) && from <= to);
+        }
+        assert!(
+            spans.windows(2).any(|w| w[1].0 > w[0].0),
+            "the segment moves"
+        );
+        assert_eq!(index_sweep_span(0.0, true), index_sweep_span(5.3, true));
+        let (from, to) = index_sweep_span(5.3, true);
+        assert!(to > from);
     }
 
     #[test]
