@@ -234,8 +234,8 @@ impl Session {
 
     /// Input was sent (by a person or the agent) at or after `since`. Output alone does
     /// not count: a background job's line is not an answer.
-    /// Lines sent to stdin so far. Output alone never moves it, and a trim of the
-    /// transcript cannot lose it.
+    /// Lines a person sent to stdin so far (the agent's do not count). Output alone never
+    /// moves it, and a trim of the transcript cannot lose it.
     pub(crate) fn inputs(&self) -> u64 {
         self.inputs.load(Ordering::SeqCst)
     }
@@ -268,6 +268,50 @@ impl Session {
         let mut out = text.to_string();
         for secret in &secrets {
             out = crate::mount::strip_secret(&out, Some(secret));
+        }
+        out
+    }
+
+    /// Every chunk's text, scrubbed. Secrets are matched in the joined transcript, so one
+    /// split between two reader chunks is still caught: the chunk where it starts shows
+    /// the marker, and the rest of it is dropped from the next.
+    fn scrubbed_chunks(&self, t: &Transcript) -> Vec<String> {
+        let secrets = self
+            .secrets
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        let joined: String = t.chunks.iter().map(|c| c.text.as_str()).collect();
+        let mut ranges: Vec<std::ops::Range<usize>> = Vec::new();
+        for secret in secrets.iter().filter(|s| !s.is_empty()) {
+            ranges.extend(
+                joined
+                    .match_indices(secret.as_str())
+                    .map(|(i, m)| i..i + m.len()),
+            );
+        }
+        ranges.sort_by_key(|r| r.start);
+        let mut out = Vec::with_capacity(t.chunks.len());
+        let mut at = 0;
+        for chunk in &t.chunks {
+            let (start, end) = (at, at + chunk.text.len());
+            at = end;
+            let mut text = String::with_capacity(chunk.text.len());
+            let mut pos = start;
+            for r in ranges.iter().filter(|r| r.start < end && r.end > start) {
+                if r.start > pos {
+                    text.push_str(&joined[pos..r.start]);
+                }
+                if r.start >= start && r.start >= pos {
+                    text.push_str("[REDACTED]");
+                }
+                pos = pos.max(r.end.min(end));
+            }
+            if pos < end {
+                text.push_str(&joined[pos..end]);
+            }
+            // URL credentials and anything else the per-text scrub covers.
+            out.push(self.scrub(&text));
         }
         out
     }
@@ -319,7 +363,10 @@ impl Session {
         let pipe = stdin
             .as_mut()
             .ok_or_else(|| anyhow::anyhow!("stdin is closed"))?;
-        self.inputs.fetch_add(1, Ordering::SeqCst);
+        // Only a person's line answers a "Needs you" prompt.
+        if !record {
+            self.inputs.fetch_add(1, Ordering::SeqCst);
+        }
         let mut line = input.to_string();
         if !line.ends_with('\n') {
             line.push('\n');
@@ -417,11 +464,13 @@ impl Session {
         let mut out = self.summary();
         let t = self.transcript();
         let first = t.chunks.front().map_or(t.next_seq, |c| c.seq);
+        let texts = self.scrubbed_chunks(&t);
         let chunks: Vec<Value> = t
             .chunks
             .iter()
-            .filter(|c| c.seq >= since)
-            .map(|c| json!({ "seq": c.seq, "stream": c.stream.as_str(), "text": self.scrub(&c.text) }))
+            .zip(texts)
+            .filter(|(c, _)| c.seq >= since)
+            .map(|(c, text)| json!({ "seq": c.seq, "stream": c.stream.as_str(), "text": text }))
             .collect();
         out["chunks"] = json!(chunks);
         out["next_seq"] = json!(t.next_seq);
@@ -866,6 +915,31 @@ mod tests {
         assert!(!out.contains("hunter2"), "{out}");
         assert!(out.contains(" y"), "short answers are kept: {out}");
         assert!(!s.detail(0).to_string().contains("hunter2"));
+
+        // Split between two reader chunks: still caught, marked once.
+        let s2 = Session::new(
+            "t2".into(),
+            Path::new("/p"),
+            "login".into(),
+            "/p".into(),
+            None,
+            None,
+            vec![],
+        );
+        s2.add_secret("hunter2");
+        s2.push(Stream::Out, "again hun".into());
+        s2.push(Stream::Out, "ter2 ok\n".into());
+        let detail = s2.detail(0);
+        let shown: String = detail["chunks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|c| c["text"].as_str().unwrap())
+            .collect();
+        assert_eq!(shown, "again [REDACTED] ok\n");
+        assert_eq!(detail["chunks"][1]["text"], " ok\n");
+        // Agent input does not count as a person's answer.
+        assert_eq!(s2.inputs(), 0);
     }
 
     #[test]
