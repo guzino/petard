@@ -168,6 +168,10 @@ pub struct MemoryViewState {
     pub deep_link_banner: Option<String>,
     pub pending_deep_link: Option<MemoryDeepLink>,
     pub goto_error: bool,
+    /// Failures waiting to go to the bottom bar (sent at the end of the frame).
+    pub bar_errors: Vec<String>,
+    /// The guard failure already sent to the bottom bar.
+    guard_error_posted: Option<String>,
     pub focus_goto: bool,
     pub hex: hex::HexState,
     pub nav: anchors::NavHistory,
@@ -216,6 +220,8 @@ impl Default for MemoryViewState {
             deep_link_banner: None,
             pending_deep_link: None,
             goto_error: false,
+            bar_errors: Vec::new(),
+            guard_error_posted: None,
             focus_goto: false,
             hex: hex::HexState::default(),
             nav: anchors::NavHistory::default(),
@@ -285,15 +291,24 @@ impl MemoryViewState {
         }
     }
 
+    /// The Go-to row's result line. A failure goes to the bottom bar instead and clears the
+    /// line, so the row never shows an error of its own.
     pub fn set_feedback(&mut self, msg: String, error: bool) {
-        self.goto_feedback = Some(msg);
-        self.goto_error = error;
+        if error {
+            self.bar_errors.push(msg);
+            self.goto_feedback = None;
+        } else {
+            self.goto_feedback = Some(msg);
+        }
+        self.goto_error = false;
     }
 
     /// Updates the Go-to location caption to describe `addr` against `regions`.
     pub fn set_location_caption(&mut self, regions: &[MemoryRegionItem], addr: u64) {
+        // Where the cursor is, mapped or not: state of the view, so it stays in the row.
         let (msg, unmapped) = anchors::location_caption(regions, addr);
-        self.set_feedback(msg, unmapped);
+        self.goto_feedback = Some(msg);
+        self.goto_error = unmapped;
     }
 
     pub fn select_region(&mut self, region: &MemoryRegionItem) {
@@ -803,6 +818,24 @@ pub fn draw_memory_panel_live(
         }
     }
     report.guard_popover_rect = state.guard.last_rect.filter(|_| state.guard.open);
+
+    // A failed guard request goes to the bottom bar once.
+    let guard_err = model
+        .live
+        .as_ref()
+        .and_then(|l| match l.guard_status.as_ref() {
+            Some(live::GuardStatus::Failed(e)) => Some(e.clone()),
+            _ => None,
+        });
+    if guard_err != state.guard_error_posted {
+        if let Some(e) = guard_err.as_ref() {
+            state.bar_errors.push(format!("Guard failed: {e}"));
+        }
+        state.guard_error_posted = guard_err;
+    }
+    for err in state.bar_errors.drain(..) {
+        crate::activity::error(ui.ctx(), err);
+    }
 
     let reduce = diag::reduce_motion();
     if model.live.as_ref().is_some_and(|l| l.pending_fetches > 0) || state.pending_eval.is_some() {
@@ -3048,7 +3081,12 @@ mod tests {
             view::follow_pointer(&model, &mut state, &lf);
         }
         assert_eq!(state.nav.depth(), depth, "self-loop records nothing");
-        assert!(state.goto_feedback.as_deref().unwrap().contains("itself"));
+        assert!(
+            state.bar_errors.iter().any(|e| e.contains("itself")),
+            "a self-loop is reported in the bottom bar: {:?}",
+            state.bar_errors
+        );
+        assert!(state.goto_feedback.is_none(), "and not in the Go-to row");
 
         state.jump_to(0x404008);
         view::follow_pointer(&model, &mut state, &lf);
@@ -3060,7 +3098,7 @@ mod tests {
         state.jump_to(0x405000);
         view::follow_pointer(&model, &mut state, &lf);
         assert_eq!(state.hex.cursor, Some(0x405000));
-        assert!(state.goto_feedback.as_deref().unwrap().contains("NULL"));
+        assert!(state.bar_errors.iter().any(|e| e.contains("NULL")));
     }
 
     #[test]

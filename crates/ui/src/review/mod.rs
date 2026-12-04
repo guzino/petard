@@ -596,7 +596,7 @@ impl ReviewViewState {
                 };
                 Activity::new(ActivityKind::Done, format!("Deleted rev {deleted}")).with_detail(now)
             }
-            ReviewMutationOutcome::ToastErr(msg) => Activity::new(ActivityKind::Warn, msg),
+            ReviewMutationOutcome::ToastErr(msg) => Activity::new(ActivityKind::Error, msg),
             ReviewMutationOutcome::StaleApprove(err) => {
                 let files = err.changed_files.join(", ");
                 self.stale_approve_error = Some(err);
@@ -960,7 +960,7 @@ mod tests {
             ReviewMutationOutcome::ToastErr("Commit failed".into()),
             None,
         );
-        assert_eq!(failed.kind, ActivityKind::Warn);
+        assert_eq!(failed.kind, ActivityKind::Error);
     }
 
     #[test]

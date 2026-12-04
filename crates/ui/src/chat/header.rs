@@ -22,30 +22,30 @@ use eframe::egui::{
     Shape, Stroke, StrokeKind, Ui, Vec2,
 };
 
-const PILL_H: f32 = 27.0;
+pub(crate) const PILL_H: f32 = 27.0;
 const GAP: f32 = 6.0;
 const ICON_SLOT: f32 = 16.0;
 /// Inner padding between the recessed track and its segments.
-const TRACK_PAD: f32 = 3.0;
-const SEG_GAP: f32 = 2.0;
-const SEG_PAD_X: f32 = 9.0;
+pub(crate) const TRACK_PAD: f32 = 3.0;
+pub(crate) const SEG_GAP: f32 = 2.0;
+pub(crate) const SEG_PAD_X: f32 = 9.0;
 const GLYPH_W: f32 = 16.0;
 const CLOSE_W: f32 = 18.0;
 const MAX_TAB_W: f32 = 248.0;
 /// Seconds for the active indicator to glide between tabs.
-const INDICATOR_ANIM_S: f32 = 0.16;
+pub(crate) const INDICATOR_ANIM_S: f32 = 0.16;
 /// Concentric radii: track `8`, inner segments `8 - TRACK_PAD`.
-const R_TRACK: CornerRadius = CornerRadius::same(8);
-const R_SEG: CornerRadius = CornerRadius::same(5);
+pub(crate) const R_TRACK: CornerRadius = CornerRadius::same(8);
+pub(crate) const R_SEG: CornerRadius = CornerRadius::same(5);
 /// Recessed track the tabs sit in (one step below the shell, same inset language as wells).
-const TRACK_BG: Color32 = palette::INSET_BG;
-const TRACK_BORDER: Color32 = Color32::from_rgb(0x1C, 0x1F, 0x2C);
+pub(crate) const TRACK_BG: Color32 = palette::INSET_BG;
+pub(crate) const TRACK_BORDER: Color32 = Color32::from_rgb(0x1C, 0x1F, 0x2C);
 /// Raised violet-tinted segment marking the active agent.
-const ACTIVE_SEG_BG: Color32 = Color32::from_rgb(0x1A, 0x18, 0x2D);
+pub(crate) const ACTIVE_SEG_BG: Color32 = Color32::from_rgb(0x1A, 0x18, 0x2D);
 /// `rgba(139, 92, 246, 0.35)` premultiplied.
-const ACTIVE_SEG_BORDER: Color32 = Color32::from_rgba_premultiplied(49, 32, 87, 90);
+pub(crate) const ACTIVE_SEG_BORDER: Color32 = Color32::from_rgba_premultiplied(49, 32, 87, 90);
 /// `rgba(255, 255, 255, 0.04)` premultiplied hover wash for inactive segments and `+`.
-const SEG_HOVER_BG: Color32 = Color32::from_rgba_premultiplied(10, 10, 10, 10);
+pub(crate) const SEG_HOVER_BG: Color32 = Color32::from_rgba_premultiplied(10, 10, 10, 10);
 const UTILITY_BORDER: Color32 = palette::DOT_SEP;
 const UTILITY_BORDER_HOVER: Color32 = Color32::from_rgb(0x3E, 0x45, 0x60);
 

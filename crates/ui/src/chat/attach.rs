@@ -295,7 +295,7 @@ pub fn paste_image_chip(n: usize) -> Result<ContextChip, String> {
 
 /// Posts an attach failure to the activity feed.
 pub fn warn(ctx: &egui::Context, message: impl Into<String>) {
-    activity::post(ctx, Activity::new(ActivityKind::Warn, message));
+    activity::post(ctx, Activity::new(ActivityKind::Error, message));
 }
 
 // ── Transcript preview ─────────────────────────────────────────────────────────────────

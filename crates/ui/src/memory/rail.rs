@@ -925,7 +925,13 @@ fn draw_guards_section(
             }
         }
     });
-    if let Some(st) = model.live.as_ref().and_then(|l| l.guard_status.as_ref()) {
+    // A failure is reported in the bottom bar (see `draw_memory_panel_live`), not here.
+    if let Some(st) = model
+        .live
+        .as_ref()
+        .and_then(|l| l.guard_status.as_ref())
+        .filter(|st| !matches!(st, super::live::GuardStatus::Failed(_)))
+    {
         let dismissible = !matches!(st, super::live::GuardStatus::Sending);
         let (txt, color) = match st {
             super::live::GuardStatus::Sending => ("Sending...".to_string(), t.muted),

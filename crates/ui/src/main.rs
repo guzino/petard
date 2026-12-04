@@ -2410,6 +2410,7 @@ impl PetardApp {
         }
 
         let index_status = self.index_status.lock().ok().and_then(|g| g.clone());
+        ws.transport_ui.agents_page = ws.nav == NavId::Agents;
         let bar_ctx = BottomBarContext {
             latest_snapshot: extract_latest_snapshot(&self.review_feed),
             live_target_labels: extract_live_target_labels(ir_feed),
@@ -2498,9 +2499,13 @@ impl PetardApp {
             } else {
                 None
             };
-            self.review_view
+            if let Some(err) = self
+                .review_view
                 .context
-                .set_compact(blocked, c.compaction_error.clone());
+                .set_compact(blocked, c.compaction_error.clone())
+            {
+                activity::error(ctx, err);
+            }
         }
 
         if let Ok(snap) = self.status.lock() {
@@ -2997,10 +3002,7 @@ impl PetardApp {
                         &self.run_store,
                         &self.review_dirty,
                     ) {
-                        self.toast = Some((
-                            "Stop is not available in the current run state".into(),
-                            Instant::now(),
-                        ));
+                        activity::warn(ctx, "Stop is not available in the current run state");
                     }
                 }
                 chat::ChatAction::SetMode(mode) => {
@@ -3044,10 +3046,10 @@ impl PetardApp {
                 chat::ChatAction::OpenMemory => ws.go_to(NavId::Memory),
                 chat::ChatAction::ApproveGate => {
                     if !transport::approve_gate_once(ctx, &mut ws.transport_ui, &self.run_store) {
-                        self.toast = Some((
-                            "Approve already sent for this pause, or Step is unavailable".into(),
-                            Instant::now(),
-                        ));
+                        activity::warn(
+                            ctx,
+                            "Approve already sent for this pause, or Step is unavailable",
+                        );
                     }
                 }
                 chat::ChatAction::RejectGate => {
@@ -3057,10 +3059,7 @@ impl PetardApp {
                         &self.run_store,
                         &self.review_dirty,
                     ) {
-                        self.toast = Some((
-                            "Stop is not available in the current run state".into(),
-                            Instant::now(),
-                        ));
+                        activity::warn(ctx, "Stop is not available in the current run state");
                     }
                 }
                 chat::ChatAction::InspectGate => inspect_pending_write(ws, &self.run_store),
@@ -3081,10 +3080,22 @@ impl PetardApp {
                         label: raw.clone(),
                         ir_node_id: String::new(),
                     });
-                    self.toast = Some((format!("{raw} queued in Memory"), Instant::now()));
+                    activity::post(
+                        ctx,
+                        activity::Activity::new(
+                            activity::ActivityKind::Info,
+                            format!("{raw} queued in Memory"),
+                        ),
+                    );
                 }
                 chat::ChatAction::QueueConsole(op_id) => {
-                    self.toast = Some((format!("{op_id} queued in Console"), Instant::now()));
+                    activity::post(
+                        ctx,
+                        activity::Activity::new(
+                            activity::ActivityKind::Info,
+                            format!("{op_id} queued in Console"),
+                        ),
+                    );
                     ws.console_flash = Some(console::ConsoleFlash::queued(op_id, String::new()));
                 }
                 chat::ChatAction::OpenContext => {
@@ -3096,13 +3107,19 @@ impl PetardApp {
                     self.settings_modal.open_to(SettingsCategory::Run, &cur);
                 }
                 chat::ChatAction::RebuildAndLaunch => {
-                    self.toast = Some((
-                        "Rebuild & Launch queued — run from agent or Console".into(),
-                        Instant::now(),
-                    ));
+                    activity::post(
+                        ctx,
+                        activity::Activity::new(
+                            activity::ActivityKind::Info,
+                            "Rebuild & Launch queued — run from agent or Console",
+                        ),
+                    );
                 }
                 chat::ChatAction::Toast(msg) => {
-                    self.toast = Some((msg, Instant::now()));
+                    activity::post(
+                        ctx,
+                        activity::Activity::new(activity::ActivityKind::Info, msg),
+                    );
                 }
             }
         }
@@ -3137,18 +3154,15 @@ impl PetardApp {
                         &self.run_store,
                         &self.review_dirty,
                     ) {
-                        self.toast = Some((
-                            "Pause is not available in the current run state".into(),
-                            Instant::now(),
-                        ));
+                        activity::warn(ctx, "Pause is not available in the current run state");
                     }
                 }
                 MemoryAction::ApproveGate => {
                     if !transport::approve_gate_once(ctx, &mut ws.transport_ui, &self.run_store) {
-                        self.toast = Some((
-                            "Approve already sent for this pause, or Step is unavailable".into(),
-                            Instant::now(),
-                        ));
+                        activity::warn(
+                            ctx,
+                            "Approve already sent for this pause, or Step is unavailable",
+                        );
                     }
                 }
                 MemoryAction::StopRun => {
@@ -3158,10 +3172,7 @@ impl PetardApp {
                         &self.run_store,
                         &self.review_dirty,
                     ) {
-                        self.toast = Some((
-                            "Stop is not available in the current run state".into(),
-                            Instant::now(),
-                        ));
+                        activity::warn(ctx, "Stop is not available in the current run state");
                     }
                 }
                 MemoryAction::AskAgent(text) => {
@@ -3204,7 +3215,7 @@ impl PetardApp {
                 facts::FactsAction::ShowToast(msg, is_err) => {
                     // Workspace results go to the bottom-bar activity feed, not a toast.
                     let kind = if is_err {
-                        activity::ActivityKind::Warn
+                        activity::ActivityKind::Error
                     } else {
                         activity::ActivityKind::Done
                     };

@@ -510,11 +510,12 @@ impl ChatState {
         self.rev = None;
     }
 
-    /// The error line the Agents page shows, if any.
+    /// The status line the Agents page shows, if any: the host is offline, or the last turn
+    /// ended in an error. Failed actions (a send, a new chat) go to the bottom bar instead.
     pub fn alert(&self) -> Option<&String> {
-        self.action_error
+        self.offline_error
             .as_ref()
-            .or(self.offline_error.as_ref().filter(|_| !self.reachable))
+            .filter(|_| !self.reachable)
             .or(self.last_error.as_ref())
     }
 
