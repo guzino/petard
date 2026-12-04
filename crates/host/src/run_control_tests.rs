@@ -5102,10 +5102,11 @@ async fn context_sections_match_the_request_a_turn_sends() {
         messages_len: 4,
         completion_tokens: 1_200,
         cached_tokens: Some(30_000),
-        since_chars: 400,
+        since_chars: 403,
     });
     let (_, body) = crate::context_view::handle_context(&state).await;
-    // What the turn appended since is on top of the measured size, as auto-summarize sees it.
+    // What the turn appended since is on top of the measured size, as auto-summarize sees it
+    // (chars / 4, floored like its projection).
     assert_eq!(body["used_tokens"].as_u64(), Some(50_100), "{body}");
     let rows = body["rows"].as_array().unwrap();
     let since = rows

@@ -222,8 +222,15 @@ pub(crate) async fn handle_context(state: &SharedState) -> (u16, Value) {
                 "chars": Value::Null,
                 "tokens": gap,
             }));
-            rows.push(row("since_last_request", "Since last request", since));
-            m + tokens(since)
+            // Floored like auto-summarize's projection, so `used` matches what it sees.
+            let since_tokens = (since / 4) as u64;
+            rows.push(json!({
+                "id": "since_last_request",
+                "label": "Since last request",
+                "chars": since,
+                "tokens": since_tokens,
+            }));
+            m + since_tokens
         }
         None => estimated,
     };

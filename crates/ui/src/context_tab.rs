@@ -43,6 +43,13 @@ pub struct Tool {
     pub tokens: u64,
 }
 
+impl Tool {
+    /// The row key: tool names can repeat across providers.
+    fn id_key(&self) -> String {
+        format!("{}:{}", self.provider, self.name)
+    }
+}
+
 /// A Facts entry in the next request: attached in full, or offered as one line.
 #[derive(Debug, Clone, Default, PartialEq, Deserialize)]
 pub struct FactEntry {
@@ -457,7 +464,17 @@ pub fn show(ui: &mut Ui, t: &Tokens, state: &mut ContextTabState) -> Option<Cont
                 }
                 ui.label(RichText::new(title).size(11.5).color(t.muted));
                 for tool in list {
-                    if list_row(ui, t, &tool.name, None, Some(tool.tokens), true).clicked() {
+                    if list_row(
+                        ui,
+                        t,
+                        &tool.id_key(),
+                        &tool.name,
+                        None,
+                        Some(tool.tokens),
+                        true,
+                    )
+                    .clicked()
+                    {
                         action = Some(ContextAction::OpenTool(tool.name.clone()));
                     }
                 }
@@ -469,8 +486,16 @@ pub fn show(ui: &mut Ui, t: &Tokens, state: &mut ContextTabState) -> Option<Cont
                         .color(t.muted),
                 );
                 for tool in &v.detached_tools {
-                    if list_row(ui, t, &tool.name, Some("not sent"), Some(tool.tokens), true)
-                        .clicked()
+                    if list_row(
+                        ui,
+                        t,
+                        &format!("detached:{}", tool.id_key()),
+                        &tool.name,
+                        Some("not sent"),
+                        Some(tool.tokens),
+                        true,
+                    )
+                    .clicked()
                     {
                         action = Some(ContextAction::OpenTool(tool.name.clone()));
                     }
@@ -489,7 +514,7 @@ pub fn show(ui: &mut Ui, t: &Tokens, state: &mut ContextTabState) -> Option<Cont
             for e in &v.facts_entries {
                 let tag = if e.attached { "attached" } else { "offered" };
                 let name = if e.title.is_empty() { &e.id } else { &e.title };
-                if list_row(ui, t, name, Some(tag), Some(e.tokens), true)
+                if list_row(ui, t, &e.id, name, Some(tag), Some(e.tokens), true)
                     .on_hover_text(&e.id)
                     .clicked()
                 {
@@ -507,7 +532,7 @@ pub fn show(ui: &mut Ui, t: &Tokens, state: &mut ContextTabState) -> Option<Cont
         }
         if state.index_open {
             for f in &v.index_files {
-                list_row(ui, t, &f.path, None, Some(f.tokens), false);
+                list_row(ui, t, &f.path, &f.path, None, Some(f.tokens), false);
             }
         }
     }
@@ -578,9 +603,13 @@ fn cache_line(last: &LastRequest) -> Option<String> {
 
 /// One row of a list under a disclosure: a name, an optional tag and a size. A clickable
 /// row highlights on hover and opens the entry.
+/// One list row: the name, truncated to what the tag and size leave, then the tag and
+/// size at the right. `key` identifies the row (entry id, not its title: titles repeat).
+#[allow(clippy::too_many_arguments)]
 fn list_row(
     ui: &mut Ui,
     t: &Tokens,
+    key: &str,
     name: &str,
     tag: Option<&str>,
     tokens: Option<u64>,
@@ -588,26 +617,54 @@ fn list_row(
 ) -> egui::Response {
     // Reserved behind the row, so a hover fill does not cover its text.
     let bg = ui.painter().add(egui::Shape::Noop);
+    let n = tokens.map_or_else(|| "-".to_string(), compact);
+    // The right side is measured first; the name gets the rest.
+    let gap = ui.spacing().item_spacing.x;
+    let right_w = {
+        let f = ui.fonts(|f| {
+            let size = f
+                .layout_no_wrap(n.clone(), FontId::monospace(11.0), t.muted)
+                .size()
+                .x;
+            let tag = tag.map_or(0.0, |tag| {
+                f.layout_no_wrap(tag.to_string(), FontId::proportional(11.0), t.muted)
+                    .size()
+                    .x
+                    + gap
+            });
+            size + tag
+        });
+        f + gap
+    };
     let inner = ui.horizontal(|ui| {
         ui.add_space(12.0);
-        ui.add(
-            egui::Label::new(
-                RichText::new(name)
-                    .font(FontId::monospace(11.5))
-                    .color(t.ink),
-            )
-            .truncate()
-            .selectable(false),
-        );
+        let name_w = (ui.available_width() - right_w).max(24.0);
+        ui.scope(|ui| {
+            ui.set_max_width(name_w);
+            ui.add(
+                egui::Label::new(
+                    RichText::new(name)
+                        .font(FontId::monospace(11.5))
+                        .color(t.ink),
+                )
+                .truncate()
+                .selectable(false),
+            );
+        });
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-            let n = tokens.map_or_else(|| "-".to_string(), compact);
-            ui.label(
-                RichText::new(n)
-                    .font(FontId::monospace(11.0))
-                    .color(t.muted),
+            ui.add(
+                egui::Label::new(
+                    RichText::new(&n)
+                        .font(FontId::monospace(11.0))
+                        .color(t.muted),
+                )
+                .selectable(false),
             );
             if let Some(tag) = tag {
-                ui.label(RichText::new(tag).size(11.0).color(t.muted));
+                ui.add(
+                    egui::Label::new(RichText::new(tag).size(11.0).color(t.muted))
+                        .selectable(false),
+                );
             }
         });
     });
@@ -615,7 +672,7 @@ fn list_row(
     if !clickable {
         return inner.response;
     }
-    let resp = ui.interact(rect, ui.id().with(("context_row", name)), Sense::click());
+    let resp = ui.interact(rect, ui.id().with(("context_row", key)), Sense::click());
     if resp.hovered() {
         ui.painter().set(
             bg,
@@ -886,6 +943,106 @@ mod tests {
 
     /// The tab at narrow, medium and wide dock widths: header, rows and footer fit and
     /// nothing paints outside the dock (#266).
+    #[test]
+    fn long_names_truncate_before_the_tag_and_repeated_titles_open_their_own_entry() {
+        let mut v = sample();
+        let long = "A very long rule title that keeps going well past the dock edge";
+        v.facts_entries = vec![
+            serde_json::from_value(serde_json::json!({ "id": "guideline:agents:AGENTS.md",
+                "title": "AGENTS.md", "kind": "guideline", "attached": true, "chars": 8_000, "tokens": 2_000 })).unwrap(),
+            serde_json::from_value(serde_json::json!({ "id": "guideline:agents:crates/ui/AGENTS.md",
+                "title": "AGENTS.md", "kind": "guideline", "attached": true, "chars": 800, "tokens": 200 })).unwrap(),
+            serde_json::from_value(serde_json::json!({ "id": "rule:long", "title": long,
+                "kind": "rule", "attached": false, "chars": 49_200, "tokens": 12_300 })).unwrap(),
+        ];
+        v.index_files = vec![serde_json::from_value(serde_json::json!({
+            "path": "crates/host/src/facts/a/really/deep/path/to/some_long_file_name.rs",
+            "kind": "source", "chars": 17_200, "tokens": 4_300 }))
+        .unwrap()];
+        let t = Tokens::default();
+        let ctx = egui::Context::default();
+        let mut state = ContextTabState {
+            view: Some(v),
+            facts_open: true,
+            index_open: true,
+            ..Default::default()
+        };
+        let mut run = |events: Vec<egui::Event>| {
+            let mut action = None;
+            let out = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        Vec2::new(320.0, 1400.0),
+                    )),
+                    events,
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        action = show(ui, &t, &mut state);
+                    });
+                },
+            );
+            let texts: Vec<(String, egui::Rect)> = out
+                .shapes
+                .iter()
+                .filter_map(|c| match &c.shape {
+                    egui::Shape::Text(ts) => Some((
+                        ts.galley.text().to_string(),
+                        ts.galley.rect.translate(ts.pos.to_vec2()),
+                    )),
+                    _ => None,
+                })
+                .collect();
+            (action, texts)
+        };
+        run(vec![]);
+        let (_, texts) = run(vec![]);
+        for (s, r) in &texts {
+            assert!(r.right() <= 320.5, "{s:?} clips at {}", r.right());
+        }
+        // Texts sharing a row never overlap: the name stops before the tag and the size.
+        for (i, (a, ra)) in texts.iter().enumerate() {
+            for (b, rb) in texts.iter().skip(i + 1) {
+                let same_row = (ra.center().y - rb.center().y).abs() < 4.0;
+                assert!(
+                    !(same_row && ra.intersects(rb.shrink(0.5))),
+                    "{a:?} {ra:?} overlaps {b:?} {rb:?}"
+                );
+            }
+        }
+        let names: Vec<egui::Pos2> = texts
+            .iter()
+            .filter(|(s, _)| s == "AGENTS.md")
+            .map(|(_, r)| r.center())
+            .collect();
+        assert_eq!(names.len(), 2);
+        for (at, want) in names.into_iter().zip([
+            "guideline:agents:AGENTS.md",
+            "guideline:agents:crates/ui/AGENTS.md",
+        ]) {
+            let click = vec![
+                egui::Event::PointerMoved(at),
+                egui::Event::PointerButton {
+                    pos: at,
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: egui::Modifiers::NONE,
+                },
+                egui::Event::PointerButton {
+                    pos: at,
+                    button: egui::PointerButton::Primary,
+                    pressed: false,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ];
+            let (action, _) = run(click);
+            assert_eq!(action, Some(ContextAction::OpenFact(want.into())));
+            run(vec![]);
+        }
+    }
+
     #[test]
     fn context_tab_fits_every_dock_width() {
         for width in [320.0_f32, 390.0, 620.0] {
