@@ -35,6 +35,49 @@ const MAX_LINE_CHARS: usize = 2_000;
 
 const SURFACE: &str = "/api/host/terminal/sessions";
 const HOST: &str = "/terminal/sessions";
+const POLICY_SURFACE: &str = "/api/host/terminal/policy";
+const POLICY_HOST: &str = "/terminal/policy";
+
+/// The project's prompt policy as the host reports it (#293).
+#[derive(Debug, Clone, Default, PartialEq, Deserialize)]
+pub struct PolicyView {
+    #[serde(default)]
+    pub all_prompts: bool,
+    #[serde(default)]
+    pub phrases: Vec<String>,
+}
+
+impl PolicyView {
+    /// The phrase field's text: one phrase per comma.
+    pub fn phrases_text(&self) -> String {
+        self.phrases.join(", ")
+    }
+}
+
+/// Phrases typed in the policy field, split at commas and new lines.
+pub fn parse_phrases(text: &str) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for p in text.split([',', '\n']) {
+        let p = p.trim().to_lowercase();
+        if !p.is_empty() && !out.contains(&p) {
+            out.push(p);
+        }
+    }
+    out
+}
+
+/// The prompt-policy panel: closed until asked for, a draft while it is edited.
+#[derive(Debug, Default)]
+pub struct PolicyPanel {
+    pub open: bool,
+    /// What the host has, once loaded.
+    pub saved: Option<PolicyView>,
+    pub draft_all: bool,
+    pub draft_phrases: String,
+    pub message: Option<(String, bool)>,
+    inflight: bool,
+    slot: Slot<(bool, Result<PolicyView, String>)>,
+}
 
 #[derive(Debug, Clone, Default, Deserialize, PartialEq)]
 pub struct SessionSummary {
@@ -482,6 +525,7 @@ pub struct TerminalTabState {
     closed: std::collections::HashSet<(String, u64)>,
     /// Middle-click autoscroll is moving the output: it must not stick to the bottom.
     autoscrolling: bool,
+    pub policy: PolicyPanel,
 }
 
 fn spawn<T: Send + 'static>(
@@ -518,6 +562,98 @@ fn get(path_tail: &str) -> Result<Value, String> {
     Ok(v)
 }
 
+/// `GET /terminal/policy`, or `POST` with `body`.
+fn policy_request(body: Option<Value>) -> Result<PolicyView, String> {
+    let (code, v) = match body {
+        Some(body) => crate::transport::post_host_json(POLICY_SURFACE, POLICY_HOST, body)?,
+        None => (
+            200,
+            crate::transport::get_host_json(POLICY_SURFACE, POLICY_HOST)?,
+        ),
+    };
+    if !(200..300).contains(&code) || v.get("ok").and_then(Value::as_bool) == Some(false) {
+        return Err(v
+            .get("error")
+            .and_then(Value::as_str)
+            .unwrap_or("the host refused")
+            .to_string());
+    }
+    serde_json::from_value(v).map_err(|e| e.to_string())
+}
+
+/// The prompt-policy panel (#293): which prompts the agent must leave to a person.
+fn policy_panel(ui: &mut Ui, t: &Tokens, state: &mut TerminalTabState) {
+    if !state.policy.open {
+        return;
+    }
+    let ctx = ui.ctx().clone();
+    ui.add_space(6.0);
+    egui::Frame::NONE
+        .fill(palette::INSET_BG)
+        .corner_radius(palette::R_CTRL)
+        .inner_margin(egui::Margin::symmetric(10, 8))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.label(RichText::new("Prompt policy").size(12.5).color(t.ink));
+            ui.label(
+                RichText::new(
+                    "Passwords, host keys and destructive confirmations always need you. \
+                     Add more for this project:",
+                )
+                .size(11.5)
+                .color(t.muted),
+            );
+            ui.add_space(6.0);
+            let loaded = state.policy.saved.is_some();
+            ui.add_enabled_ui(loaded, |ui| {
+                widgets::themed_checkbox(
+                    ui,
+                    t,
+                    &mut state.policy.draft_all,
+                    "Every prompt needs you",
+                )
+                .on_hover_text("The agent answers no prompt in this project");
+                ui.add_space(6.0);
+                ui.label(
+                    RichText::new("Also when a prompt mentions (comma-separated):")
+                        .size(11.5)
+                        .color(t.muted),
+                );
+                let w = ui.available_width();
+                widgets::themed_text_input(
+                    ui,
+                    t,
+                    "terminal_policy_phrases",
+                    &mut state.policy.draft_phrases,
+                    widgets::TextInputOptions::new("publish, migrate, deploy", w),
+                );
+            });
+            ui.add_space(6.0);
+            ui.horizontal(|ui| {
+                let changed = state.policy.saved.as_ref().is_some_and(|s| {
+                    s.all_prompts != state.policy.draft_all
+                        || s.phrases != parse_phrases(&state.policy.draft_phrases)
+                });
+                if widgets::themed_secondary_button(
+                    ui,
+                    t,
+                    "Save",
+                    changed && !state.policy.inflight,
+                )
+                .clicked()
+                {
+                    state.save_policy(&ctx);
+                }
+                if state.policy.inflight {
+                    ui.label(RichText::new("Working\u{2026}").size(11.5).color(t.muted));
+                } else if let Some((msg, err)) = &state.policy.message {
+                    let color = if *err { palette::ROSE_TEXT } else { t.muted };
+                    ui.label(RichText::new(msg).size(11.5).color(color));
+                }
+            });
+        });
+}
+
 fn post(path_tail: &str, body: Value) -> Result<(), String> {
     let (code, v) = crate::transport::post_host_json(
         &format!("{SURFACE}{path_tail}"),
@@ -539,6 +675,7 @@ impl TerminalTabState {
     /// Takes finished fetches and asks again: the list always (the rail dot), the selected
     /// session's output while the tab shows.
     pub fn poll(&mut self, ctx: &egui::Context, visible: bool) {
+        self.poll_policy();
         if let Some(res) = self.list_slot.lock().ok().and_then(|mut g| g.take()) {
             self.list_inflight = false;
             match res {
@@ -734,6 +871,50 @@ impl TerminalTabState {
         });
     }
 
+    /// Opens or closes the policy panel; opening loads what the host has.
+    fn toggle_policy(&mut self, ctx: &egui::Context) {
+        self.policy.open = !self.policy.open;
+        self.policy.message = None;
+        if self.policy.open && !self.policy.inflight {
+            self.policy.inflight = true;
+            spawn(ctx, &self.policy.slot, || (false, policy_request(None)));
+        }
+    }
+
+    fn save_policy(&mut self, ctx: &egui::Context) {
+        if self.policy.inflight {
+            return;
+        }
+        self.policy.inflight = true;
+        self.policy.message = None;
+        let body = json!({
+            "all_prompts": self.policy.draft_all,
+            "phrases": parse_phrases(&self.policy.draft_phrases),
+        });
+        spawn(ctx, &self.policy.slot, move || {
+            (true, policy_request(Some(body)))
+        });
+    }
+
+    /// Takes a finished policy load or save.
+    fn poll_policy(&mut self) {
+        let Some((saved, res)) = self.policy.slot.lock().ok().and_then(|mut g| g.take()) else {
+            return;
+        };
+        self.policy.inflight = false;
+        match res {
+            Ok(view) => {
+                self.policy.draft_all = view.all_prompts;
+                self.policy.draft_phrases = view.phrases_text();
+                self.policy.saved = Some(view);
+                if saved {
+                    self.policy.message = Some(("Saved for this project.".into(), false));
+                }
+            }
+            Err(e) => self.policy.message = Some((e, true)),
+        }
+    }
+
     fn stop(&mut self, ctx: &egui::Context) {
         let Some(id) = self.selected.clone() else {
             return;
@@ -890,6 +1071,14 @@ pub fn show(ui: &mut Ui, t: &Tokens, state: &mut TerminalTabState) {
             ui.add_space(6.0);
             ui.label(RichText::new(e).size(11.5).color(t.muted));
         }
+        ui.add_space(6.0);
+        if widgets::themed_ghost_button(ui, t, "Prompt policy", true)
+            .on_hover_text("Which prompts the agent must leave to you, for this project")
+            .clicked()
+        {
+            state.toggle_policy(&ui.ctx().clone());
+        }
+        policy_panel(ui, t, state);
         return;
     }
 
@@ -922,7 +1111,14 @@ pub fn show(ui: &mut Ui, t: &Tokens, state: &mut TerminalTabState) {
         } else if let Some(id) = pick {
             state.select(&id);
         }
+        if widgets::themed_ghost_button(ui, t, "Policy", true)
+            .on_hover_text("Which prompts the agent must leave to you, for this project")
+            .clicked()
+        {
+            state.toggle_policy(&ui.ctx().clone());
+        }
     });
+    policy_panel(ui, t, state);
     ui.add_space(8.0);
 
     let Some(session) = state.selected_session().cloned() else {
@@ -1326,6 +1522,62 @@ mod tests {
 
     /// The tab at the dock's widths: sub-tabs, status, output, the prompt and its input
     /// row, nothing past the edge (#293).
+    #[test]
+    fn policy_phrases_split_at_commas_and_lines() {
+        assert_eq!(
+            parse_phrases(" Publish, deploy\nPUBLISH,, migrate the DB "),
+            vec!["publish", "deploy", "migrate the db"]
+        );
+        assert!(parse_phrases(" , \n").is_empty());
+        let view = PolicyView {
+            all_prompts: false,
+            phrases: vec!["publish".into(), "deploy".into()],
+        };
+        assert_eq!(parse_phrases(&view.phrases_text()), view.phrases);
+    }
+
+    /// The policy panel, open with or without sessions, fits the dock and says what always
+    /// needs a person.
+    #[test]
+    fn the_policy_panel_fits_every_dock_width() {
+        for width in [320.0_f32, 390.0, 620.0] {
+            for with_session in [false, true] {
+                let saved = PolicyView {
+                    all_prompts: true,
+                    phrases: vec!["publish".into()],
+                };
+                let mut state = TerminalTabState::default();
+                if with_session {
+                    state.sessions = vec![summary(false, false, None)];
+                    state.selected = Some("t1".into());
+                }
+                state.policy.open = true;
+                state.policy.draft_all = saved.all_prompts;
+                state.policy.draft_phrases = saved.phrases_text();
+                state.policy.saved = Some(saved);
+                let texts = texts_at(width, &mut state);
+                let has = |want: &str| texts.iter().any(|(s, _)| s.contains(want));
+                for want in [
+                    "Prompt policy",
+                    "always need you",
+                    "Every prompt needs you",
+                    "Also when a prompt mentions",
+                    "publish",
+                    "Save",
+                ] {
+                    assert!(has(want), "{width} {with_session}: {want}: {texts:?}");
+                }
+                for (s, r) in &texts {
+                    assert!(
+                        r.right() <= width + 0.5,
+                        "{width} {with_session}: {s:?} clips at {}",
+                        r.right()
+                    );
+                }
+            }
+        }
+    }
+
     #[test]
     fn terminal_tab_fits_every_dock_width() {
         for width in [320.0_f32, 390.0, 620.0] {

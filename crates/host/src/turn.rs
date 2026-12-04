@@ -6459,6 +6459,64 @@ mod needs_you_tests {
         assert_eq!(needs_you_decision(false, exit(1, false)), Some("exited"));
     }
 
+    /// #293: a project's prompt policy, set by a person over HTTP, sends an ordinary prompt
+    /// to them and refuses the agent's answer.
+    #[tokio::test]
+    async fn a_project_policy_set_over_http_sends_prompts_to_a_person() {
+        let dir = std::env::temp_dir().join(format!("petard-policy-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let state = crate::tests::test_state("http://127.0.0.1:1");
+        let store = {
+            let mut st = state.lock().await;
+            st.project = Some(crate::tests::project("p", &dir));
+            Arc::clone(&st.terminal_sessions)
+        };
+        let route = |method: &'static str, body: Value| {
+            let state = Arc::clone(&state);
+            async move {
+                crate::terminal_session::handle(&state, method, "/terminal/policy", "", &body).await
+            }
+        };
+        let (code, got) = route("GET", json!({})).await;
+        assert_eq!(code, 200);
+        assert_eq!(got["all_prompts"], false, "{got}");
+        let (code, got) = route("POST", json!({ "phrases": 3 })).await;
+        assert_eq!(code, 400, "{got}");
+        let (code, got) = route(
+            "POST",
+            json!({ "all_prompts": true, "phrases": [" Deploy "] }),
+        )
+        .await;
+        assert_eq!(code, 200, "{got}");
+        assert_eq!(got["phrases"], json!(["deploy"]));
+
+        #[cfg(windows)]
+        let command = "set /p PETARD_PN=Name? & call echo got %PETARD_PN%";
+        #[cfg(not(windows))]
+        let command = "printf 'Name? '; read x; echo got $x";
+        let result = tokio::time::timeout(
+            Duration::from_secs(20),
+            crate::terminal::run_tool(&dir, &json!({ "command": command }), None, Some(&store)),
+        )
+        .await
+        .expect("terminal hung")
+        .unwrap();
+        assert_eq!(result["needs_human"], "project_policy", "{result}");
+        let id = result["session_id"].as_str().unwrap().to_string();
+        let refused = crate::terminal_session::run_input_tool(
+            &store,
+            &dir,
+            &json!({ "session_id": id, "input": "petard" }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(refused["ok"], false, "{refused}");
+        assert_eq!(refused["needs_human"], "project_policy", "{refused}");
+        store.get(&dir, &id).unwrap().stop();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// #293: a secret prompt holds the turn at a "Needs you" pause; the person's answer in
     /// the Terminal tab releases it, and the agent gets what the command did next.
     #[tokio::test]
