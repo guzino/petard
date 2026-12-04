@@ -70,7 +70,7 @@ curl -X POST http://127.0.0.1:7410/api/project -H "Content-Type: application/jso
 
 ### Real model provider
 
-Default is **stub** (no network, CI-safe). For a live OpenAI-compatible tool loop, the simplest way is the desktop app: **Settings > Run** sets the provider, models, base URL, round budget and API key, **Test** makes a real authenticated call and shows the provider's answer, and **Apply** takes effect without a restart. The key is never written to `settings.json`, logs or diagnostics. It is held in the app's memory and re-sent when the host restarts, but must be typed again after the app restarts. Settings wins over `.env` while the host runs.
+Default is **stub** (no network, CI-safe). For a live OpenAI-compatible tool loop, the simplest way is the desktop app: **Settings > Run** sets the provider, models, base URL, round budget and API key, **Test** makes a real authenticated call and shows the provider's answer, and **Apply** takes effect without a restart. The key is never written to `settings.json`, logs or diagnostics. It is held in the app's memory and sent again on the next **Apply** after a host restart, but must be typed again after the app restarts. Settings wins over `.env` while the host runs.
 
 To configure it through the environment instead (CI, compose without the app):
 

@@ -1179,6 +1179,12 @@ mod tests {
 
     #[test]
     fn settings_hold_only_reviewed_fields_and_no_secret_names() {
+        // Every field is serialized, so the walk below sees each name; a skipped empty
+        // field could otherwise hide one.
+        assert!(
+            !include_str!("settings.rs").contains(concat!("skip_serializing", "_if")),
+            "settings.json fields are always serialized"
+        );
         let mut s = UiSettings::default();
         s.projects
             .terminal_policies

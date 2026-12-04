@@ -114,25 +114,41 @@ key_configured, key_source: "none"|"env"|"settings" }`. Never an `api_key` field
 #### `POST /model`
 
 Applies non-secret fields: `provider` (`stub`, `scripted`, `openai`, `xai`, `openrouter`,
-`gemini`), `model`, `fast_model`, `base_url`, `max_rounds`. Omitted fields stay; `null` resets a
-model id or base URL to the provider default. `auto_summarize` / `auto_summarize_percent` and
-`fast_lane` ride on the same route. A body with `api_key`, `key` or `token` is refused (400) and
-nothing changes. Values set here win over the environment while the host runs; on a restart
-the host starts from the environment and the desktop app re-applies its saved values.
+`gemini`), `model`, `fast_model`, `base_url`, `max_rounds`, `reasoning_effort` and
+`context_window_tokens`. `null` resets a model id, base URL or reasoning effort to the provider
+default. Omitted fields stay, except when `provider` changes: the reasoning effort then resets
+to the new provider's default, and the key is replaced by the new provider's key from the
+environment, or none (a key set with `POST /model/key` does not follow the switch, and does not
+come back when switching back; the desktop app re-sends its saved key on Apply).
+
+`scope` (`settings`, the default; `session`; or `turn`) says where model fields apply:
+`session` overrides the composer's model until New chat (unless `pin` is true), `turn` applies
+`model` / `reasoning_effort` to the next turn only. `pin` (bool) keeps the session override
+across New chat; `fast` (bool) runs the next turns on `fast_model` (400 when none is set).
+`auto_summarize` / `auto_summarize_percent` and `fast_lane` ride on the same route.
+
+All or nothing: a body with `api_key`, `key` or `token`, or any invalid field, is refused (400)
+and changes nothing, including fields listed before the bad one. Values set here win over the
+environment while the host runs; on a restart the host starts from the environment and the
+desktop app re-applies its saved values on the next Apply.
 
 #### `POST /model/key`
 
 `{ "api_key": "…" }` sets the key, `{ "clear": true }` removes it. The key is wiped from the
 request body after reading, kept in host memory only (never on disk), and never returned:
-the response is the `GET /model` view. 400 when both or neither are sent, or the key is empty,
-longer than 512 bytes or has a control character.
+the response is the `GET /model` view. Surrounding whitespace is trimmed. 400 when both or
+neither are sent, `api_key` is not a string, or the key is empty, longer than 512 bytes or has a
+control character.
 
 #### `POST /model/test`
 
-For a live provider with a key, calls `GET {base_url}/models` with it and returns the `GET /model`
-view plus `ok`, `message` (the provider's own error on failure, with the key and any URL
-userinfo redacted) and `http_status`. A 2xx that is not a model list fails (wrong base URL). For
-`stub`, `scripted` or no key it reports the config without calling anything.
+For a live provider with a key, calls the provider's model list (the chat completions URL with
+`/chat/completions` replaced by `/models`, e.g. `{base_url}/models`, or `.../openai/models` for
+Gemini) with it and returns the `GET /model` view plus `ok`, `message` (the provider's own error
+on failure, with the key and any URL userinfo redacted) and `http_status`. A 2xx that is not a
+model list fails (wrong base URL). For `stub` or `scripted` it reports `ok: true` without calling
+anything; for a live provider with no key it reports `ok: false` ("No API key is set.") and no
+`http_status`.
 
 #### `POST /project`
 
