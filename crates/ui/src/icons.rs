@@ -383,7 +383,12 @@ const GEAR_ROOT_STEPS: usize = 4;
 /// with a three-point tip arc; the valleys follow the root circle. The 34 deg valleys
 /// leave ~1.7 px of open space at the root under a 1.6 px stroke.
 pub fn settings_gear_outline(c: Pos2) -> Vec<Pos2> {
-    let at = |a: f32, r: f32| c + Vec2::new(a.cos(), a.sin()) * r;
+    settings_gear_outline_scaled(c, 1.0)
+}
+
+/// [`settings_gear_outline`] with every radius multiplied by `scale`.
+fn settings_gear_outline_scaled(c: Pos2, scale: f32) -> Vec<Pos2> {
+    let at = |a: f32, r: f32| c + Vec2::new(a.cos(), a.sin()) * (r * scale);
     let pitch = TAU / GEAR_TEETH as f32;
     let mut pts = Vec::with_capacity(GEAR_TEETH * (7 + GEAR_ROOT_STEPS));
     for i in 0..GEAR_TEETH {
@@ -416,7 +421,25 @@ pub fn paint_settings_gear(p: &Painter, c: Pos2, color: Color32) {
     p.circle_stroke(c, GEAR_HUB_R, stroke);
 }
 
-fn snap_center(p: &Painter, c: Pos2) -> Pos2 {
+/// Stroke width shared by the right-hand title-bar icons (status, Settings, dock tabs), so
+/// they read as one family. Each of them fits a box of about 15 x 14 pt.
+pub const TITLEBAR_ICON_STROKE: f32 = 1.4;
+
+/// Scale of the title-bar Settings gear: 14.2 pt across the teeth, the size of its neighbours.
+const TITLEBAR_GEAR_SCALE: f32 = 0.9;
+
+/// The Settings gear sized and stroked for the title bar's right-hand icon row.
+pub fn paint_titlebar_settings_gear(p: &Painter, c: Pos2, color: Color32) {
+    let c = snap_center(p, c);
+    let stroke = Stroke::new(TITLEBAR_ICON_STROKE, color);
+    p.add(Shape::closed_line(
+        settings_gear_outline_scaled(c, TITLEBAR_GEAR_SCALE),
+        stroke,
+    ));
+    p.circle_stroke(c, GEAR_HUB_R * TITLEBAR_GEAR_SCALE, stroke);
+}
+
+pub(crate) fn snap_center(p: &Painter, c: Pos2) -> Pos2 {
     let ppp = p.pixels_per_point();
     Pos2::new(
         ((c.x * ppp).floor() + 0.5) / ppp,
@@ -424,19 +447,19 @@ fn snap_center(p: &Painter, c: Pos2) -> Pos2 {
     )
 }
 
-/// Sandbox: a hollow shield (12x15 pt), drawn in the title-bar icon family.
+/// Sandbox: a hollow shield (12x14 pt), drawn in the title-bar icon family.
 pub fn paint_shield(p: &Painter, c: Pos2, color: Color32) {
     let c = snap_center(p, c);
-    let stroke = Stroke::new(1.4_f32, color);
+    let stroke = Stroke::new(TITLEBAR_ICON_STROKE, color);
     // Right half from the top center down to the point, mirrored for the left half.
     let half = [
-        (0.0, -7.5),
-        (3.2, -6.3),
-        (6.0, -5.6),
-        (6.0, -0.8),
-        (5.3, 2.2),
-        (3.4, 4.9),
-        (0.0, 7.5),
+        (0.0, -7.0),
+        (3.1, -5.9),
+        (6.0, -5.2),
+        (6.0, -0.7),
+        (5.3, 2.1),
+        (3.4, 4.6),
+        (0.0, 7.0),
     ];
     let mut pts: Vec<Pos2> = half.iter().map(|&(x, y)| c + Vec2::new(x, y)).collect();
     pts.extend(
@@ -452,7 +475,7 @@ pub fn paint_shield(p: &Painter, c: Pos2, color: Color32) {
 /// Surface connection: two stacked server units with a status light each (15x13 pt).
 pub fn paint_surface_icon(p: &Painter, c: Pos2, color: Color32) {
     let c = snap_center(p, c);
-    let stroke = Stroke::new(1.3_f32, color);
+    let stroke = Stroke::new(TITLEBAR_ICON_STROKE, color);
     for dy in [-3.4_f32, 3.4] {
         let unit = Rect::from_center_size(c + Vec2::new(0.0, dy), Vec2::new(15.0, 5.6));
         p.rect_stroke(unit, CornerRadius::same(2), stroke, StrokeKind::Middle);
@@ -554,12 +577,17 @@ pub fn paint_git_branch(p: &Painter, c: Pos2, color: Color32) {
     p.add(Shape::line(pts, stroke));
 }
 
-/// Titlebar app menu: three 12 pt horizontal strokes, 4.5 pt apart.
+/// Titlebar app menu: two 13 pt bars over a shorter 8 pt one, left-aligned, 4 pt apart,
+/// with rounded ends.
 pub fn paint_menu(p: &Painter, c: Pos2, color: Color32) {
     let c = snap_center(p, c);
-    let stroke = Stroke::new(1.5_f32, color);
-    for dy in [-4.5_f32, 0.0, 4.5] {
-        p.line_segment([c + Vec2::new(-6.0, dy), c + Vec2::new(6.0, dy)], stroke);
+    let (thick, left) = (1.5_f32, c.x - 6.5);
+    for (dy, len) in [(-4.0_f32, 13.0_f32), (0.0, 13.0), (4.0, 8.0)] {
+        let bar = Rect::from_min_size(
+            Pos2::new(left, c.y + dy - thick * 0.5),
+            Vec2::new(len, thick),
+        );
+        p.rect_filled(bar, CornerRadius::same(1), color);
     }
 }
 

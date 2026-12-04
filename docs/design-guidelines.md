@@ -215,15 +215,22 @@ text), the `…` glyph is allowed instead. Copy is plain English: "Opened ir.rs:
 
 - **Shell:** `SHELL_BG` window with recessed islands separated by 8 pt gutters. Islands and
   modal chrome are borderless; no hairline dividers between panes or rows.
-- **Title bar (left):** app icon, menu, sidebar toggle, then project name (folder icon, click
+- **Title bar (left):** menu, sidebar toggle, then project name (folder icon, click
   copies the workspace path) and repository indicator (git-branch icon, `owner/repo · branch`,
   click copies the remote). Repo hides first, then the name truncates; the centered wordmark
-  and the drag gap are never crowded.
+  (app icon in front of `Petard`) and the drag gap are never crowded.
 - **Back / Forward (title bar, after the sidebar toggle):** two chevron tool buttons over page
   history (`crate::nav_history`): every page change is recorded, whatever caused it. Also
   `Alt+Left` / `Alt+Right` (not while typing, never AltGr) and the mouse side buttons. A page
   with its own history (Memory addresses) takes the step first via `nav_history::mark_handled`.
   The buttons grey out when there is nowhere to go.
+- **Title bar groups:** buttons inside a group are 4 pt apart, groups are 16 pt apart, on both
+  sides. Left: the menu; navigation (sidebar toggle, Back, Forward); project and
+  repository. Right: status (sandbox, connection); Settings; the dock tabs; then 8 pt and the
+  window caption buttons.
+- **Title bar icon size:** the right-hand icons (status, Settings, dock tabs) share one 1.4 pt
+  stroke (`icons::TITLEBAR_ICON_STROKE`) and fit a box of about 15 x 14 pt, snapped to pixel
+  centers.
 - **Sandbox and connection status (title bar, before Settings):** two tool buttons like the
   others: a vector shield (sandbox and host guard) and a vector server stack (surface link),
   muted ink, `caption_hover` on hover. Healthy draws nothing extra. Otherwise an attention dot
@@ -257,7 +264,7 @@ text), the `…` glyph is allowed instead. Copy is plain English: "Opened ir.rs:
   the first tab, a terminal and others follow. Collapsed, it is a 40 pt rail of
   28 pt icon buttons (kit icon-button look: muted vector icon, `CONTROL_BG` on hover), one
   per tab and nothing else: no chevrons, counts or text. Review's icon is the file-changes
-  glyph (a page with `+` over `-` and a second page behind it). A tab's only badge is an
+  glyph (one rounded square with `+` over `-`). A tab's only badge is an
   attention dot cut out of the icon's top-right corner: violet when changes wait for review,
   breathing while they are unseen. Clicking a tab icon opens the dock on that tab.
   Open, a tab strip (icon + title per tab, active tab raised with the control border, status
