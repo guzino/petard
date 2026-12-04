@@ -268,8 +268,14 @@ async fn await_human_answer(
             if st.run.pause.is_none() {
                 break;
             }
-            if session.exit_status().is_some() || session.next_seq() > since {
-                let gate = st.run.release_answered();
+            let decision = match session.exit_status() {
+                _ if session.input_since(since) => Some("answered"),
+                Some(exit) if exit.timed_out => Some("timed_out"),
+                Some(_) => Some("exited"),
+                None => None,
+            };
+            if let Some(decision) = decision {
+                let gate = st.run.release_needs_you(decision);
                 publish_run(&mut st, gate);
                 break;
             }
@@ -6475,14 +6481,19 @@ mod needs_you_tests {
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
         assert!(paused, "the turn holds at a Needs you pause");
-        assert!(!waiter.is_finished());
+        // A line from a background job arrives during the pause: not an answer.
+        let session = store.get(&dir, &id).unwrap();
+        session.push(
+            crate::terminal_session::Stream::Out,
+            "tick
+"
+            .into(),
+        );
+        tokio::time::sleep(Duration::from_millis(600)).await;
+        assert!(!waiter.is_finished(), "output alone is not an answer");
+        assert!(state.lock().await.run.pause.is_some());
 
         // The person answers in the Terminal tab.
-        let root = dir.canonicalize().unwrap_or(dir.clone());
-        let session = store
-            .get(&dir, &id)
-            .or_else(|| store.get(&root, &id))
-            .unwrap();
         session.send_input("hunter2", false, false).await.unwrap();
         let result = tokio::time::timeout(Duration::from_secs(20), waiter)
             .await

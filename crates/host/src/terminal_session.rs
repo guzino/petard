@@ -227,6 +227,15 @@ impl Session {
         self.transcript().next_seq
     }
 
+    /// Input was sent (by a person or the agent) at or after `since`. Output alone does
+    /// not count: a background job's line is not an answer.
+    pub(crate) fn input_since(&self, since: u64) -> bool {
+        self.transcript()
+            .chunks
+            .iter()
+            .any(|c| c.seq >= since && c.stream == Stream::In)
+    }
+
     fn scrub(&self, text: &str) -> String {
         let mut out = text.to_string();
         for secret in &self.secrets {

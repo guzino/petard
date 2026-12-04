@@ -689,14 +689,14 @@ impl RunControl {
         Some(self.release(Action::Resume))
     }
 
-    /// A "Needs you" pause ends because the person answered the prompt (or the command
-    /// exited). Returns its `run_gate answered` payload.
-    pub fn release_answered(&mut self) -> Option<Value> {
+    /// A "Needs you" pause ends without run control: `decision` is `answered` (the person
+    /// answered the prompt), `exited` or `timed_out`. Returns its `run_gate` payload.
+    pub fn release_needs_you(&mut self, decision: &str) -> Option<Value> {
         if self.pause.as_ref()?.reason != PauseReason::NeedsYou {
             return None;
         }
         let mut gate = self.release(Action::Resume);
-        gate["decision"] = json!("answered");
+        gate["decision"] = json!(decision);
         Some(gate)
     }
 
@@ -1191,6 +1191,30 @@ mod tests {
             rc.decide(Mode::SemanticStep, Boundary::RoundEnd, None),
             Some(PauseReason::Step)
         );
+    }
+
+    /// #293: a "Needs you" pause ends with the decision that ended it; another pause
+    /// is not released this way.
+    #[test]
+    fn a_needs_you_pause_records_how_it_ended() {
+        for decision in ["answered", "exited", "timed_out"] {
+            let mut rc = running();
+            rc.enter_pause(
+                PauseReason::NeedsYou,
+                Boundary::Post,
+                Some("terminal"),
+                None,
+            );
+            let gate = rc.release_needs_you(decision).unwrap();
+            assert_eq!(gate["decision"], decision);
+            assert_eq!(gate["reason"], "needs_you");
+            assert!(rc.pause.is_none());
+            assert_eq!(rc.state, RunState::Running);
+        }
+        let mut rc = running();
+        rc.enter_pause(PauseReason::User, Boundary::Post, Some("terminal"), None);
+        assert!(rc.release_needs_you("answered").is_none());
+        assert!(rc.pause.is_some());
     }
 
     #[test]
