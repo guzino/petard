@@ -120,6 +120,8 @@ pub enum PauseReason {
     Step,
     MutationGate,
     Proposal,
+    /// A terminal command waits on a prompt only a person may answer (#293).
+    NeedsYou,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

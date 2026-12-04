@@ -210,6 +210,102 @@ async fn cancellable<T>(cancel: &AtomicBool, work: impl Future<Output = Result<T
     }
 }
 
+/// How often a "Needs you" pause looks at its terminal session.
+const NEEDS_YOU_POLL: Duration = Duration::from_millis(250);
+
+/// #293: a terminal command waits on a prompt only a person may answer. Holds the turn at
+/// a "Needs you" pause until they answer it in the Terminal tab (or the command exits, or
+/// they release the pause), then adds what the command did next to `result` as
+/// `after_answer`.
+async fn await_human_answer(
+    state: &Arc<Mutex<HostState>>,
+    cancel: &AtomicBool,
+    tool: &str,
+    result: &mut Value,
+) -> Result<()> {
+    let Some(reason) = result.get("needs_human").and_then(Value::as_str) else {
+        return Ok(());
+    };
+    let Some(id) = result.get("session_id").and_then(Value::as_str) else {
+        return Ok(());
+    };
+    let (session, notify) = {
+        let mut st = state.lock().await;
+        let Ok(root) = workspace_fs::require_project_root(st.project.as_ref()) else {
+            return Ok(());
+        };
+        let Some(session) = st.terminal_sessions.get(&root, id) else {
+            return Ok(());
+        };
+        if session.exit_status().is_some() {
+            return Ok(());
+        }
+        st.gate_ack = None;
+        let held = json!({
+            "session_id": id,
+            "prompt": result.get("prompt").cloned().unwrap_or(Value::Null),
+            "needs_human": reason,
+        });
+        let pause_id = st.run.enter_pause(
+            crate::run_control::PauseReason::NeedsYou,
+            Boundary::Post,
+            Some(tool),
+            Some(&held),
+        );
+        tracing::info!(%pause_id, session = %id, %reason, "run paused: a terminal prompt needs a person");
+        publish_run(&mut st, None);
+        (session, Arc::clone(&st.run_notify))
+    };
+    let since = session.next_seq();
+    loop {
+        let released = notify.notified();
+        {
+            let mut st = state.lock().await;
+            if cancel.load(Ordering::SeqCst) {
+                return Err(anyhow!("cancelled"));
+            }
+            // Released from run control: the agent sees the session as it stands.
+            if st.run.pause.is_none() {
+                break;
+            }
+            let decision = match session.exit_status() {
+                _ if session.input_since(since) => Some("answered"),
+                Some(exit) if exit.timed_out => Some("timed_out"),
+                Some(_) => Some("exited"),
+                None => None,
+            };
+            if let Some(decision) = decision {
+                let gate = st.run.release_needs_you(decision);
+                publish_run(&mut st, gate);
+                break;
+            }
+        }
+        tokio::select! {
+            () = released => {}
+            () = tokio::time::sleep(NEEDS_YOU_POLL) => {}
+        }
+    }
+    let settled = cancellable(cancel, async { Ok(session.settle().await) }).await?;
+    result["after_answer"] = match settled {
+        crate::terminal_session::Settled::Prompt(prompt) => {
+            crate::terminal_session::waiting_json(&session, &prompt, since)
+        }
+        crate::terminal_session::Settled::Exited(exit) => {
+            let (output, truncated) = session.output_since(since);
+            json!({
+                "ok": exit.code == 0 && !exit.timed_out && !exit.stopped,
+                "session_id": session.id,
+                "exit_code": exit.code,
+                "timed_out": exit.timed_out,
+                "stopped": exit.stopped,
+                "output": output,
+                "output_truncated": truncated,
+            })
+        }
+    };
+    Ok(())
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum GatePass {
     Proceed,
@@ -4866,6 +4962,9 @@ async fn execute_one_tool(
         };
         match outcome {
             Ok(mut v) => {
+                if matches!(name.as_str(), "terminal" | "terminal_input") {
+                    await_human_answer(state, cancel, &name, &mut v).await?;
+                }
                 let ok = v.get("ok").and_then(|x| x.as_bool()).unwrap_or(true);
                 if name == "sweep" && ok {
                     if let Some(id) = record_sweep_evidence(control, cancel, client, &v).await {
@@ -6322,5 +6421,93 @@ mod resolution_tests {
         assert!(text.contains("- **Ruled out:**\n  - threads: no effect"));
         assert!(text.contains("- **Notes:** corrupt6 opens as mono"));
         assert!(resolution_closing(&json!({ "ground_truth": "g" })).is_none());
+    }
+}
+
+#[cfg(test)]
+mod needs_you_tests {
+    use super::*;
+
+    /// #293: a secret prompt holds the turn at a "Needs you" pause; the person's answer in
+    /// the Terminal tab releases it, and the agent gets what the command did next.
+    #[tokio::test]
+    async fn a_secret_prompt_holds_the_turn_until_a_person_answers() {
+        let dir = std::env::temp_dir().join(format!("petard-needs-you-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let state = crate::tests::test_state("http://127.0.0.1:1");
+        let store = {
+            let mut st = state.lock().await;
+            st.project = Some(crate::tests::project("p", &dir));
+            Arc::clone(&st.terminal_sessions)
+        };
+        #[cfg(windows)]
+        let command = "set /p PETARD_NY=Password: & echo done";
+        #[cfg(not(windows))]
+        let command = "printf 'Password: '; read x; echo done";
+        let result = tokio::time::timeout(
+            Duration::from_secs(20),
+            crate::terminal::run_tool(&dir, &json!({ "command": command }), None, Some(&store)),
+        )
+        .await
+        .expect("terminal hung")
+        .unwrap();
+        assert_eq!(result["needs_human"], "secret", "{result}");
+        let id = result["session_id"].as_str().unwrap().to_string();
+
+        let cancel = Arc::new(AtomicBool::new(false));
+        let waiter = {
+            let (state, cancel) = (Arc::clone(&state), Arc::clone(&cancel));
+            tokio::spawn(async move {
+                let mut result = result;
+                await_human_answer(&state, &cancel, "terminal", &mut result)
+                    .await
+                    .map(|()| result)
+            })
+        };
+        let mut paused = false;
+        for _ in 0..100 {
+            let st = state.lock().await;
+            if st
+                .run
+                .pause
+                .as_ref()
+                .is_some_and(|p| p.reason == crate::run_control::PauseReason::NeedsYou)
+            {
+                paused = true;
+                break;
+            }
+            drop(st);
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert!(paused, "the turn holds at a Needs you pause");
+        // A line from a background job arrives during the pause: not an answer.
+        let session = store.get(&dir, &id).unwrap();
+        session.push(
+            crate::terminal_session::Stream::Out,
+            "tick
+"
+            .into(),
+        );
+        tokio::time::sleep(Duration::from_millis(600)).await;
+        assert!(!waiter.is_finished(), "output alone is not an answer");
+        assert!(state.lock().await.run.pause.is_some());
+
+        // The person answers in the Terminal tab.
+        session.send_input("hunter2", false, false).await.unwrap();
+        let result = tokio::time::timeout(Duration::from_secs(20), waiter)
+            .await
+            .expect("the answered turn stayed paused")
+            .unwrap()
+            .unwrap();
+        assert!(state.lock().await.run.pause.is_none());
+        let after = &result["after_answer"];
+        assert_eq!(after["exit_code"], 0, "{result}");
+        assert!(
+            after["output"].as_str().unwrap().contains("done"),
+            "{result}"
+        );
+        assert!(!result.to_string().contains("hunter2"), "{result}");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

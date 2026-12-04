@@ -3031,6 +3031,9 @@ pub fn live_status_line(
             }
             (PauseReason::MutationGate, _) => format!("Waiting for your approval: {call}..."),
             (PauseReason::Proposal, _) => "Waiting for your review...".to_string(),
+            (PauseReason::NeedsYou, _) => {
+                "Needs you: answer the prompt in the Terminal tab...".to_string()
+            }
             (_, PauseBoundary::RoundEnd) => "Paused at round end...".to_string(),
             (_, b) => match p.tool.as_deref() {
                 Some(tool) => format!("Paused {} {tool}...", b.prefix()),
