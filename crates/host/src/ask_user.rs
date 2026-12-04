@@ -22,12 +22,190 @@ const MAX_LABEL_CHARS: usize = 60;
 const MAX_DESCRIPTION_CHARS: usize = 200;
 const MAX_ANSWER_CHARS: usize = 2_000;
 
-/// Words that make a question a human gate (Human Review approve / reject, git actions).
-/// Word starts that name a human gate (approve, approving, approval, rejected, committed,
-/// merging, accept...). Over-matching only asks the agent to rephrase; a gate slipping
-/// through would let it ask for an approval in chat.
+/// Word starts that always name a human gate (approve, approving, approval, LGTM, sign-off,
+/// green-light; German "genehmigen", "freigeben").
 const GATE_STEMS: &[&str] = &[
-    "approv", "reject", "commit", "merg", "accept", "lgtm", "signoff",
+    "approv",
+    "lgtm",
+    "signoff",
+    "greenlight",
+    "genehmig",
+    "freigeb",
+    "freigab",
+];
+
+/// Word pairs and triples that name a gate ("sign off", "ship it", "push to main").
+const GATE_PHRASES: &[&[&str]] = &[
+    &["sign", "off"],
+    &["sign", "it", "off"],
+    &["ship", "it"],
+    &["green", "light"],
+    &["push", "to", "main"],
+    &["push", "to", "master"],
+    &["pushing", "to", "main"],
+    &["land", "it"],
+    &["land", "this"],
+    &["land", "the"],
+    &["ok", "the"],
+    &["ok", "this"],
+    &["ok", "it"],
+    &["okay", "the"],
+    &["okay", "this"],
+    &["okay", "it"],
+];
+
+/// Gate verbs that also have an everyday debugging sense ("which commit introduced it",
+/// `accept()`, "merge sort", "reject malformed packets"): a gate unless a neighbouring word
+/// says it is that other sense. Over-matching only asks the agent to rephrase.
+struct Contextual {
+    forms: &'static [&'static str],
+    not_before: &'static [&'static str],
+    not_after: &'static [&'static str],
+}
+
+const CONTEXTUAL: &[Contextual] = &[
+    Contextual {
+        forms: &["commit", "commits"],
+        not_before: &[
+            "which",
+            "what",
+            "that",
+            "the",
+            "a",
+            "an",
+            "this",
+            "bad",
+            "good",
+            "first",
+            "last",
+            "offending",
+            "culprit",
+            "parent",
+            "earlier",
+            "previous",
+            "older",
+            "newer",
+            "latest",
+            "each",
+            "every",
+            "one",
+            "same",
+            "git",
+            "specific",
+            "single",
+        ],
+        not_after: &[
+            "hash",
+            "hashes",
+            "sha",
+            "id",
+            "ids",
+            "message",
+            "messages",
+            "log",
+            "history",
+            "introduced",
+            "that",
+            "which",
+            "range",
+            "graph",
+            "before",
+            "after",
+            "where",
+            "broke",
+            "caused",
+            "between",
+            "from",
+            "in",
+            "of",
+        ],
+    },
+    Contextual {
+        forms: &["committed", "committing"],
+        not_before: &[],
+        not_after: &[],
+    },
+    Contextual {
+        forms: &["merge", "merges", "merged", "merging"],
+        not_before: &[],
+        not_after: &[
+            "sort",
+            "sorts",
+            "sorted",
+            "step",
+            "steps",
+            "function",
+            "phase",
+            "pass",
+            "join",
+            "joins",
+            "tree",
+            "trees",
+            "base",
+            "conflict",
+            "conflicts",
+            "point",
+            "logic",
+            "path",
+            "kernel",
+            "buffers",
+            "intervals",
+            "lists",
+            "results",
+            "adjacent",
+            "free",
+        ],
+    },
+    Contextual {
+        forms: &["accept", "accepts", "accepted", "accepting", "acceptance"],
+        not_before: &[
+            "on", "in", "inside", "from", "after", "before", "around", "into", "blocking",
+            "blocked",
+        ],
+        not_after: &[
+            "loop",
+            "call",
+            "calls",
+            "queue",
+            "backlog",
+            "socket",
+            "thread",
+            "path",
+            "side",
+            "filter",
+            "rate",
+            "ratio",
+            "test",
+            "tests",
+            "criteria",
+            "latency",
+            "timeout",
+            "connections",
+            "returns",
+            "fails",
+        ],
+    },
+    Contextual {
+        forms: &["reject", "rejects", "rejected", "rejecting", "rejection"],
+        not_before: &["kernel", "server", "filter", "firewall", "parser", "peer"],
+        not_after: &[
+            "packet",
+            "packets",
+            "connection",
+            "connections",
+            "request",
+            "requests",
+            "input",
+            "malformed",
+            "invalid",
+            "frame",
+            "frames",
+            "path",
+            "list",
+            "filter",
+            "rate",
+        ],
+    },
 ];
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -140,32 +318,195 @@ fn fold_lookalike(c: char) -> char {
     }
 }
 
-/// Whether `text` names a human gate: a word starting with a [`GATE_STEMS`] entry, after
-/// look-alike letters are folded and invisible characters dropped. A word that still mixes
-/// Latin with other letters is refused too (a look-alike this table does not know).
+/// Accented Latin letters to their base letter, so "ápprove" reads as "approve" and "café"
+/// stays plain Latin.
+fn strip_accent(c: char) -> char {
+    match c {
+        'à'..='å' | 'À'..='Å' | 'ā' | 'ă' | 'ą' | 'Ā' | 'Ă' | 'Ą' => 'a',
+        'ç' | 'Ç' | 'ć' | 'ĉ' | 'ċ' | 'č' | 'Ć' | 'Č' => 'c',
+        'è'..='ë' | 'È'..='Ë' | 'ē' | 'ĕ' | 'ė' | 'ę' | 'ě' | 'Ē' | 'Ė' | 'Ę' | 'Ě' => {
+            'e'
+        }
+        'ì'..='ï' | 'Ì'..='Ï' | 'ī' | 'ĭ' | 'į' | 'ı' | 'Ī' | 'İ' => 'i',
+        'ñ' | 'Ñ' | 'ń' | 'ň' | 'Ń' | 'Ň' => 'n',
+        'ò'..='ö' | 'ø' | 'Ò'..='Ö' | 'Ø' | 'ō' | 'ŏ' | 'ő' | 'Ō' | 'Ő' => 'o',
+        'ù'..='ü' | 'Ù'..='Ü' | 'ū' | 'ŭ' | 'ů' | 'ű' | 'ų' | 'Ū' | 'Ů' => 'u',
+        'ý' | 'ÿ' | 'Ý' => 'y',
+        'ŕ' | 'ř' | 'Ŕ' | 'Ř' => 'r',
+        'ĝ' | 'ğ' | 'ġ' | 'ģ' => 'g',
+        'ĺ' | 'ļ' | 'ľ' | 'ł' | 'Ł' => 'l',
+        'ś' | 'ŝ' | 'ş' | 'š' | 'Ś' | 'Š' | 'ß' => 's',
+        'ţ' | 'ť' | 'Ť' => 't',
+        'ź' | 'ż' | 'ž' | 'Ž' => 'z',
+        _ => c,
+    }
+}
+
+/// Characters that render as nothing (zero-width, joiners, bidi controls, soft hyphen,
+/// invisible operators) or only as a mark on the letter before.
+fn invisible(c: char) -> bool {
+    matches!(
+        c,
+        '\u{00ad}'
+            | '\u{034f}'
+            | '\u{061c}'
+            | '\u{180e}'
+            | '\u{200b}'..='\u{200f}'
+            | '\u{202a}'..='\u{202e}'
+            | '\u{2060}'..='\u{2064}'
+            | '\u{2066}'..='\u{2069}'
+            | '\u{feff}'
+            | '\u{0300}'..='\u{036f}'
+            | '\u{1ab0}'..='\u{1aff}'
+            | '\u{1dc0}'..='\u{1dff}'
+            | '\u{20d0}'..='\u{20ff}'
+            | '\u{fe20}'..='\u{fe2f}'
+    )
+}
+
+/// Letter-like symbols that only exist to look like Latin (mathematical alphanumerics,
+/// enclosed and squared letters): a word using them is refused outright.
+fn styled_letter(c: char) -> bool {
+    matches!(
+        c,
+        '\u{1d400}'..='\u{1d7ff}' | '\u{2460}'..='\u{24ff}' | '\u{1f100}'..='\u{1f1ff}'
+    )
+}
+
+/// One character as a gate check reads it: fullwidth forms to ASCII, look-alikes and
+/// accents to plain Latin, lower case.
+fn plain(c: char) -> char {
+    let c = match c {
+        '\u{ff01}'..='\u{ff5e}' => char::from_u32(c as u32 - 0xfee0).unwrap_or(c),
+        _ => c,
+    };
+    strip_accent(fold_lookalike(c))
+        .to_lowercase()
+        .next()
+        .unwrap_or(c)
+}
+
+/// Digits standing in for letters inside a word ("appr0ve", "c0mmit").
+fn undigit(w: &str) -> String {
+    w.chars()
+        .map(|c| match c {
+            '0' => 'o',
+            '1' => 'i',
+            '3' => 'e',
+            '4' => 'a',
+            '5' => 's',
+            '7' => 't',
+            _ => c,
+        })
+        .collect()
+}
+
+struct Word {
+    text: String,
+    /// Written as a call (`accept()`): code, not a request.
+    call: bool,
+}
+
+/// The words of `text` as the gate check reads them, or None when a word disguises Latin
+/// (styled letters, or Latin mixed with another script).
+fn gate_words(text: &str) -> Option<Vec<Word>> {
+    let chars: Vec<char> = text.chars().filter(|c| !invisible(*c)).collect();
+    let mut raw: Vec<(String, bool, bool)> = Vec::new(); // (word, call, joined to next)
+    let mut i = 0;
+    while i < chars.len() {
+        if styled_letter(chars[i]) {
+            return None;
+        }
+        if !chars[i].is_alphanumeric() {
+            i += 1;
+            continue;
+        }
+        let mut w = String::new();
+        while i < chars.len() && (chars[i].is_alphanumeric() || styled_letter(chars[i])) {
+            if styled_letter(chars[i]) {
+                return None;
+            }
+            w.push(chars[i]);
+            i += 1;
+        }
+        let call = chars[i..].iter().find(|c| !c.is_whitespace()) == Some(&'(');
+        let joined = i + 1 < chars.len()
+            && matches!(chars[i], '-' | '_' | '.' | '\'' | '·')
+            && chars[i + 1].is_alphanumeric();
+        let latin = w.chars().any(|c| c.is_ascii_alphabetic());
+        let folded: String = w.chars().map(plain).collect();
+        let foreign = folded.chars().any(|c| c.is_alphabetic() && !c.is_ascii());
+        if latin && foreign {
+            return None;
+        }
+        let text = if folded.chars().any(|c| c.is_ascii_alphabetic()) {
+            undigit(&folded)
+        } else {
+            folded
+        };
+        raw.push((text, call, joined));
+    }
+    // "ap-prove", "com.mit": a run of joined parts that only reads as a gate word whole.
+    let mut out = Vec::new();
+    let mut k = 0;
+    while k < raw.len() {
+        let mut end = k;
+        while raw[end].2 && end + 1 < raw.len() {
+            end += 1;
+        }
+        let whole: String = raw[k..=end].iter().map(|r| r.0.as_str()).collect();
+        if end > k && is_gate_form(&whole) && !raw[k..=end].iter().any(|r| is_gate_form(&r.0)) {
+            out.push(Word {
+                text: whole,
+                call: raw[end].1,
+            });
+        } else {
+            out.extend(raw[k..=end].iter().map(|r| Word {
+                text: r.0.clone(),
+                call: r.1,
+            }));
+        }
+        k = end + 1;
+    }
+    Some(out)
+}
+
+fn is_gate_form(w: &str) -> bool {
+    GATE_STEMS.iter().any(|s| w.starts_with(s)) || CONTEXTUAL.iter().any(|c| c.forms.contains(&w))
+}
+
+/// Whether `text` names a human gate. See [`GATE_STEMS`], [`GATE_PHRASES`] and
+/// [`CONTEXTUAL`]; look-alike, styled, accented and invisible characters are read as the
+/// plain letters they imitate first. This is a guard against asking for approval in chat;
+/// the gates themselves only open over HTTP.
 fn names_a_gate(text: &str) -> bool {
-    let visible: String = text
-        .chars()
-        .filter(|c| {
-            !matches!(
-                c,
-                '\u{200b}'..='\u{200f}' | '\u{2060}' | '\u{feff}' | '\u{00ad}'
-            )
-        })
-        .collect();
-    visible
-        .split(|c: char| !c.is_alphanumeric())
-        .filter(|w| !w.is_empty())
-        .any(|w| {
-            let mixed = w.chars().any(|c| c.is_ascii_alphabetic())
-                && w.chars().any(|c| c.is_alphabetic() && !c.is_ascii());
-            let folded: String = w
-                .chars()
-                .map(fold_lookalike)
-                .flat_map(char::to_lowercase)
-                .collect();
-            mixed || GATE_STEMS.iter().any(|stem| folded.starts_with(stem))
-        })
+    let Some(words) = gate_words(text) else {
+        return true;
+    };
+    let at = |i: usize| words.get(i).map_or("", |w| w.text.as_str());
+    for (i, w) in words.iter().enumerate() {
+        if GATE_STEMS.iter().any(|s| w.text.starts_with(s)) {
+            return true;
+        }
+        if GATE_PHRASES
+            .iter()
+            .any(|p| p.iter().enumerate().all(|(k, part)| at(i + k) == *part))
+        {
+            return true;
+        }
+        if let Some(c) = CONTEXTUAL
+            .iter()
+            .find(|c| c.forms.contains(&w.text.as_str()))
+        {
+            let before = i.checked_sub(1).map_or("", at);
+            let other_sense =
+                w.call || c.not_before.contains(&before) || c.not_after.contains(&at(i + 1));
+            if !other_sense {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 /// The questions in `args`, or why they are refused.
@@ -419,11 +760,39 @@ mod tests {
             let err = parse(&args).unwrap_err();
             assert!(err.contains("Human Review"), "{args}: {err}");
         }
-        // Ordinary words, and non-Latin text that names no gate, are fine.
+        // Disguised spellings and other words for the same gates.
+        for text in [
+            "\u{ff41}\u{ff50}\u{ff50}\u{ff52}\u{ff4f}\u{ff56}\u{ff45} it?",
+            "\u{1d41a}\u{1d429}\u{1d429}\u{1d42b}\u{1d428}\u{1d42f}\u{1d41e}?",
+            "a\u{301}pprove?",
+            "\u{e1}pprove?",
+            "appr\u{2062}ove?",
+            "appr\u{34f}ove?",
+            "ap-prove?",
+            "appr0ve?",
+            "Can you sign off on it?",
+            "Ship it?",
+            "Should I push to main?",
+            "Can I land this?",
+            "OK the revision?",
+            "Green-light the patch?",
+            "Soll ich das genehmigen?",
+        ] {
+            let err = parse(&json!({ "questions": [q(text, &[])] })).unwrap_err();
+            assert!(err.contains("Human Review"), "{text}: {err}");
+        }
+        // Ordinary words, debugging senses of the same verbs, and non-Latin text are fine.
         for ok in [
             "Which emerging pattern should I chase first?",
             "\u{413}\u{434}\u{435} \u{43f}\u{430}\u{434}\u{430}\u{435}\u{442}?",
             "Which build?",
+            "Which commit introduced the bug?",
+            "Should I bisect from the last good commit?",
+            "Should I break on accept() or on read()?",
+            "Is a 2 ms stall acceptable?",
+            "Is merge sort the hot path here?",
+            "Does the caf\u{e9} test still flake?",
+            "Should the parser reject malformed packets early?",
         ] {
             assert!(
                 parse(&json!({ "questions": [q(ok, &["A", "B"])] })).is_ok(),

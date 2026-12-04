@@ -5672,7 +5672,7 @@ async fn a_steer_answers_an_open_question() {
     wait_turn_end(&state).await;
     let want = json!({ "answers": {
         "Which crash first?": "the evmap one, on Linux",
-        "Which platforms?": "the evmap one, on Linux"
+        "Which platforms?": ["the evmap one, on Linux"]
     }});
     assert_eq!(ask_result(&cfg), want);
     let st = state.lock().await;
