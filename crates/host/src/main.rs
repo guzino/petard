@@ -519,6 +519,51 @@ pub(crate) struct Publish {
     ack: Option<oneshot::Sender<()>>,
 }
 
+/// What `POST /model` may change, taken before it applies so a refused body (a secret,
+/// a bad value after valid ones) changes nothing (#168).
+struct ModelPostUndo {
+    auto_compact: compact::AutoCompact,
+    model: provider::ModelConfig,
+    model_baseline: String,
+    effort_baseline: String,
+    context_window_baseline: Option<u32>,
+    composer_pinned: bool,
+    composer_fast: bool,
+    fast_lane_enabled: bool,
+    turn_model: Option<String>,
+    turn_effort: Option<String>,
+}
+
+impl ModelPostUndo {
+    fn take(st: &HostState) -> Self {
+        Self {
+            auto_compact: st.auto_compact,
+            model: st.model.clone(),
+            model_baseline: st.model_baseline.clone(),
+            effort_baseline: st.effort_baseline.clone(),
+            context_window_baseline: st.context_window_baseline,
+            composer_pinned: st.composer_pinned,
+            composer_fast: st.composer_fast,
+            fast_lane_enabled: st.fast_lane_enabled,
+            turn_model: st.turn_model.clone(),
+            turn_effort: st.turn_effort.clone(),
+        }
+    }
+
+    fn restore(self, st: &mut HostState) {
+        st.auto_compact = self.auto_compact;
+        st.model = self.model;
+        st.model_baseline = self.model_baseline;
+        st.effort_baseline = self.effort_baseline;
+        st.context_window_baseline = self.context_window_baseline;
+        st.composer_pinned = self.composer_pinned;
+        st.composer_fast = self.composer_fast;
+        st.fast_lane_enabled = self.fast_lane_enabled;
+        st.turn_model = self.turn_model;
+        st.turn_effort = self.turn_effort;
+    }
+}
+
 impl HostState {
     fn new(control: String, workspace: PathBuf, model: ModelConfig) -> Self {
         let default_budget = model.max_rounds;
@@ -4439,6 +4484,8 @@ async fn handle_http(stream: &mut TcpStream, state: Arc<Mutex<HostState>>) -> Re
         }
         ("POST", "/model") => {
             let mut st = state.lock().await;
+            // All or nothing: a refused body leaves every field as it was.
+            let undo = ModelPostUndo::take(&st);
             // Auto-summarize settings ride on this route but are not model fields.
             let mut body = body_json.clone();
             let applied = st.auto_compact.apply(&mut body).and_then(|auto| {
@@ -4456,7 +4503,10 @@ async fn handle_http(stream: &mut TcpStream, state: Arc<Mutex<HostState>>) -> Re
                         st.auto_compact.view(st.active_context_window_tokens());
                     (200, view)
                 }
-                Err(e) => (400, json!({ "ok": false, "error": e })),
+                Err(e) => {
+                    undo.restore(&mut st);
+                    (400, json!({ "ok": false, "error": e }))
+                }
             }
         }
         ("POST", "/model/key") => {
@@ -5416,6 +5466,67 @@ y",
         let json: Value = serde_json::from_str(raw.split_once("\r\n\r\n").unwrap().1).unwrap();
         assert_eq!(json["action"], "inject_next_round");
         assert_eq!(state.lock().await.turn_inbox.len(), 1);
+    }
+
+    async fn post_model(state: &Arc<Mutex<HostState>>, body: Value) -> (u16, Value) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let st = Arc::clone(state);
+        tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            handle_http(&mut sock, st).await.unwrap();
+        });
+        let body = body.to_string();
+        let mut sock = TcpStream::connect(addr).await.unwrap();
+        let req = format!(
+            "POST /model HTTP/1.1\r\nHost: x\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+            body.len()
+        );
+        sock.write_all(req.as_bytes()).await.unwrap();
+        let mut raw = String::new();
+        sock.read_to_string(&mut raw).await.unwrap();
+        let code = raw[9..12].parse().unwrap();
+        (
+            code,
+            serde_json::from_str(raw.split_once("\r\n\r\n").unwrap().1).unwrap(),
+        )
+    }
+
+    /// A refused `POST /model` changes nothing, even fields it lists before the bad one.
+    #[tokio::test]
+    async fn a_refused_model_post_changes_nothing() {
+        let state = test_state(&closed_surface().await);
+        let before = {
+            let st = state.lock().await;
+            (
+                st.auto_compact,
+                st.fast_lane_enabled,
+                st.model.public_json(),
+            )
+        };
+        for body in [
+            json!({ "api_key": "sk-x", "auto_summarize": !before.0.enabled, "auto_summarize_percent": 60 }),
+            json!({ "fast_lane": !before.1, "provider": "bogus" }),
+            json!({ "fast_lane": !before.1, "max_rounds": 9, "scope": "nope" }),
+            json!({ "auto_summarize_percent": 60, "model": 7 }),
+        ] {
+            let (code, out) = post_model(&state, body.clone()).await;
+            assert_eq!(code, 400, "{body} -> {out}");
+            let st = state.lock().await;
+            assert_eq!(st.auto_compact, before.0, "{body}");
+            assert_eq!(st.fast_lane_enabled, before.1, "{body}");
+            assert_eq!(st.model.public_json(), before.2, "{body}");
+        }
+        // A valid body still applies.
+        let (code, _) = post_model(
+            &state,
+            json!({ "fast_lane": !before.1, "auto_summarize_percent": 60 }),
+        )
+        .await;
+        assert_eq!(code, 200);
+        let st = state.lock().await;
+        assert_eq!(st.fast_lane_enabled, !before.1);
+        assert_eq!(st.auto_compact.percent, 60);
     }
 
     #[test]
