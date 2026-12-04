@@ -1392,60 +1392,68 @@ fn draw_model_section(
 
     let hide_key = matches!(state.staged_provider.as_str(), "stub" | "scripted");
     if !hide_key {
-        setting_row(
-            ui,
-            t,
-            "API key",
-            SourceTag::Host,
-            "Masked. Save keeps it in this window for the selected provider and sends it to the host. It is not written to settings.json or an OS keystore.",
-            |ui| {
-                let key_status = key_status_line(state, live.as_ref());
-                ui.label(RichText::new(key_status).size(12.0).color(t.ink));
-                ui.add_space(6.0);
-                let w = (ui.available_width() - 2.0).clamp(120.0, 280.0);
-                shell::themed_text_input(
-                    ui,
-                    t,
-                    "settings_model_api_key",
-                    &mut state.key_draft,
-                    TextInputOptions::new("API key", w).password(true),
-                );
-                ui.add_space(6.0);
-                ui.horizontal_wrapped(|ui| {
-                    ui.spacing_mut().item_spacing = Vec2::new(6.0, 6.0);
-                    let ctx = ui.ctx().clone();
-                    let can_save = !busy && !state.key_draft.trim().is_empty();
-                    if shell::themed_primary_button(ui, t, "Save key", can_save).clicked() {
-                        let key = std::mem::take(&mut state.key_draft);
-                        let provider = state.staged_provider.clone();
-                        let remembered = state
-                            .provider_keys
-                            .lock()
-                            .map(|mut keys| keys.remember(&provider, &key))
-                            .unwrap_or(false);
-                        if remembered {
-                            spawn_model_key(state, ctx.clone(), &provider, Some(key));
-                        }
+        setting_row(ui, t, "API key", SourceTag::Host, &key_help(state), |ui| {
+            let key_status = key_status_line(state, live.as_ref());
+            ui.label(RichText::new(key_status).size(12.0).color(t.ink));
+            ui.add_space(6.0);
+            let w = (ui.available_width() - 2.0).clamp(120.0, 280.0);
+            shell::themed_text_input(
+                ui,
+                t,
+                "settings_model_api_key",
+                &mut state.key_draft,
+                TextInputOptions::new("API key", w).password(true),
+            );
+            ui.add_space(6.0);
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = Vec2::new(6.0, 6.0);
+                let ctx = ui.ctx().clone();
+                let can_save = !busy && !state.key_draft.trim().is_empty();
+                if shell::themed_primary_button(ui, t, "Save key", can_save).clicked() {
+                    let key = std::mem::take(&mut state.key_draft);
+                    let provider = state.staged_provider.clone();
+                    let remembered = state
+                        .provider_keys
+                        .lock()
+                        .map(|mut keys| keys.remember(&provider, &key))
+                        .unwrap_or(false);
+                    if remembered {
+                        spawn_model_key(state, ctx.clone(), &provider, Some(key));
                     }
-                    if shell::themed_secondary_button(ui, t, "Clear key", !busy).clicked() {
-                        state.key_draft.clear();
-                        let provider = state.staged_provider.clone();
-                        if let Ok(mut keys) = state.provider_keys.lock() {
-                            keys.forget(&provider);
-                        }
-                        spawn_model_key(state, ctx, &provider, None);
-                    }
-                });
-                if let Some(caption) = state
-                    .provider_keys
-                    .lock()
-                    .ok()
-                    .and_then(|keys| keys.held_caption())
-                {
-                    ui.label(RichText::new(caption).size(11.0).color(t.muted));
                 }
-            },
-        );
+                if shell::themed_secondary_button(ui, t, "Clear key", !busy).clicked() {
+                    state.key_draft.clear();
+                    let provider = state.staged_provider.clone();
+                    if let Ok(mut keys) = state.provider_keys.lock() {
+                        keys.forget(&provider);
+                    }
+                    spawn_model_key(state, ctx, &provider, None);
+                }
+            });
+            if let Some(caption) = state
+                .provider_keys
+                .lock()
+                .ok()
+                .and_then(|keys| keys.held_caption())
+            {
+                ui.label(RichText::new(caption).size(11.0).color(t.muted));
+            }
+        });
+    }
+}
+
+/// The API key row's help: where Save keeps the key.
+fn key_help(state: &SettingsModalState) -> String {
+    let store = state
+        .provider_keys
+        .lock()
+        .ok()
+        .and_then(|keys| keys.store_name());
+    match store {
+        Some(store) => format!(
+            "Masked. Save sends it to the host and keeps it in {store} for the selected provider, so it is sent again after a restart. It is never written to settings.json."
+        ),
+        None => "Masked. Save keeps it in this window for the selected provider and sends it to the host. It is not written to settings.json or an OS keystore.".into(),
     }
 }
 

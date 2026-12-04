@@ -258,14 +258,19 @@ impl std::fmt::Debug for KeyPost {
 
 /// Keys typed in the Settings popup, one per live provider.
 ///
-/// This is the key store until a concrete cross-platform secret store exists.
-/// It is process memory only: not `settings.json`, not an OS credential manager,
-/// and not written to logs. `Debug` lists provider names and omits the values.
+/// Held in memory and, where the OS has a per-user secret store (Windows Credential
+/// Manager), saved there too so an app restart keeps them (#168). Never `settings.json`,
+/// never logs. `Debug` lists provider names and omits the values.
 #[derive(Clone, Default)]
 pub struct PopupKeys {
     by_provider: BTreeMap<String, String>,
     /// Provider whose key this popup last successfully posted. `None` after a clear.
     posted_provider: Option<String>,
+    store: Option<std::sync::Arc<dyn crate::key_store::KeyStore>>,
+    /// The store's last failure, shown under the key field until the next success.
+    store_error: Option<String>,
+    /// Providers whose key the store refused: held for this window only.
+    unsaved: std::collections::BTreeSet<String>,
 }
 
 impl std::fmt::Debug for PopupKeys {
@@ -273,6 +278,7 @@ impl std::fmt::Debug for PopupKeys {
         f.debug_struct("PopupKeys")
             .field("providers", &self.held())
             .field("posted_provider", &self.posted_provider)
+            .field("store", &self.store.as_ref().map(|s| s.name()))
             .finish()
     }
 }
@@ -285,32 +291,84 @@ fn popup_provider_takes_a_key(provider: &str) -> bool {
     matches!(provider, "openai" | "xai" | "openrouter" | "gemini")
 }
 
+fn valid_popup_key(key: &str) -> bool {
+    !key.is_empty() && key.len() <= 512 && !key.chars().any(char::is_control)
+}
+
 impl PopupKeys {
+    /// Keys backed by `store`, starting with the ones it already holds.
+    pub fn with_store(store: std::sync::Arc<dyn crate::key_store::KeyStore>) -> Self {
+        let mut keys = Self::default();
+        for provider in MODEL_PROVIDERS
+            .iter()
+            .filter(|p| popup_provider_takes_a_key(p))
+        {
+            if let Some(key) = store.load(provider) {
+                let key = key.trim();
+                if valid_popup_key(key) {
+                    keys.by_provider
+                        .insert(provider.to_string(), key.to_string());
+                }
+            }
+        }
+        keys.store = Some(store);
+        keys
+    }
+
     /// Remember `key` for `provider`. Returns false when the provider takes no key
-    /// or the value is empty, too long, or has a control character.
+    /// or the value is empty, too long, or has a control character. A store failure
+    /// still keeps the key for this window and is shown in the caption.
     pub fn remember(&mut self, provider: &str, key: &str) -> bool {
         let provider = popup_provider(provider);
         if !popup_provider_takes_a_key(&provider) {
             return false;
         }
         let key = key.trim();
-        if key.is_empty() || key.len() > 512 || key.chars().any(char::is_control) {
+        if !valid_popup_key(key) {
             return false;
+        }
+        if let Some(store) = &self.store {
+            self.store_error = store.save(&provider, key).err();
+            if self.store_error.is_some() {
+                self.unsaved.insert(provider.clone());
+            } else {
+                self.unsaved.remove(&provider);
+            }
         }
         self.by_provider.insert(provider, key.to_string());
         true
     }
 
-    /// Drop the remembered key. The posted marker stays until `note_cleared`, so a
-    /// failed clear can be retried.
+    /// Drop the remembered key, here and in the store. The posted marker stays until
+    /// `note_cleared`, so a failed clear can be retried.
     pub fn forget(&mut self, provider: &str) {
-        self.by_provider.remove(&popup_provider(provider));
+        let provider = popup_provider(provider);
+        self.by_provider.remove(&provider);
+        self.unsaved.remove(&provider);
+        if let Some(store) = &self.store {
+            self.store_error = store.delete(&provider).err();
+        }
     }
 
-    /// Drop every remembered key. True when the host may still hold one we posted.
+    /// Drop every remembered key, trying every provider's store entry even when one
+    /// delete fails. True when the host may still hold one we posted.
     pub fn forget_all(&mut self) -> bool {
         self.by_provider.clear();
+        self.unsaved.clear();
+        if let Some(store) = &self.store {
+            let errors: Vec<String> = MODEL_PROVIDERS
+                .iter()
+                .filter(|p| popup_provider_takes_a_key(p))
+                .filter_map(|p| store.delete(p).err())
+                .collect();
+            self.store_error = (!errors.is_empty()).then(|| errors.join("; "));
+        }
         self.posted_provider.is_some()
+    }
+
+    /// The store keys are saved in, e.g. "Windows Credential Manager", if any.
+    pub fn store_name(&self) -> Option<&'static str> {
+        self.store.as_ref().map(|s| s.name())
     }
 
     pub fn has(&self, provider: &str) -> bool {
@@ -327,10 +385,21 @@ impl PopupKeys {
 
     pub fn held_caption(&self) -> Option<String> {
         let names = self.held();
-        if names.is_empty() {
-            None
-        } else {
-            Some(format!("In this window: {}", names.join(", ")))
+        let (saved, window): (Vec<&str>, Vec<&str>) = names
+            .iter()
+            .partition(|p| self.store.is_some() && !self.unsaved.contains(**p));
+        let mut parts = Vec::new();
+        if let (Some(store), false) = (self.store_name(), saved.is_empty()) {
+            parts.push(format!("Saved in {store}: {}", saved.join(", ")));
+        }
+        if !window.is_empty() {
+            parts.push(format!("In this window: {}", window.join(", ")));
+        }
+        let held = (!parts.is_empty()).then(|| parts.join(". "));
+        match (held, &self.store_error) {
+            (Some(held), Some(e)) => Some(format!("{held}. {e}.")),
+            (None, Some(e)) => Some(format!("{e}.")),
+            (held, None) => held,
         }
     }
 
@@ -976,6 +1045,91 @@ mod tests {
         save_atomic(&path, &s).unwrap();
         assert_eq!(load(&path).settings, s);
         assert!(!tmp_path(&path).exists());
+    }
+
+    #[test]
+    fn saved_keys_come_back_after_a_restart_and_leave_with_clear() {
+        use crate::key_store::{KeyStore, MemoryStore};
+        use std::sync::Arc;
+        let store = Arc::new(MemoryStore::default());
+        store.save("xai", "sk-xai-saved").unwrap();
+        store.save("stub", "not-a-provider-key").unwrap();
+        store.save("openai", "bad\u{7}key").unwrap();
+
+        // A new window starts with what the store holds, valid keys of keyed providers only.
+        let mut keys = PopupKeys::with_store(store.clone());
+        assert_eq!(keys.key("xai").as_deref(), Some("sk-xai-saved"));
+        assert_eq!(keys.key("stub"), None);
+        assert_eq!(keys.key("openai"), None);
+        assert_eq!(keys.held(), vec!["xai"]);
+        assert_eq!(
+            keys.held_caption().as_deref(),
+            Some("Saved in test store: xai")
+        );
+        // After a restart nothing has been posted yet, so Apply sends the saved key.
+        assert_eq!(
+            keys.on_apply("xai", Some("env")),
+            KeyPost::Set("sk-xai-saved".into())
+        );
+
+        // Save writes through; the next window sees it.
+        assert!(keys.remember("Gemini", " gm-key "));
+        assert_eq!(store.load("gemini").as_deref(), Some("gm-key"));
+        let again = PopupKeys::with_store(store.clone());
+        assert_eq!(again.held(), vec!["xai", "gemini"]);
+
+        // Clear removes it from the store too, and Reset removes every one.
+        keys.forget("xai");
+        assert_eq!(store.load("xai"), None);
+        assert_eq!(store.load("gemini").as_deref(), Some("gm-key"));
+        keys.forget_all();
+        assert_eq!(store.load("gemini"), None);
+        assert!(PopupKeys::with_store(store.clone()).held().is_empty());
+        let debug = format!("{keys:?}");
+        assert!(
+            !debug.contains("gm-key") && !debug.contains("sk-xai"),
+            "{debug}"
+        );
+    }
+
+    #[test]
+    fn a_store_that_refuses_keeps_the_key_for_this_window_and_says_so() {
+        use crate::key_store::MemoryStore;
+        use std::sync::Arc;
+        let store = Arc::new(MemoryStore {
+            fail_saves: true,
+            ..Default::default()
+        });
+        let mut keys = PopupKeys::with_store(store);
+        assert!(keys.remember("openai", "sk-o"));
+        assert_eq!(keys.key("openai").as_deref(), Some("sk-o"));
+        let caption = keys.held_caption().unwrap();
+        assert_eq!(caption, "In this window: openai. store refused.");
+        assert!(!caption.contains("sk-o"), "{caption}");
+    }
+
+    /// Reset tries every provider even when one delete fails, and names each failure.
+    #[test]
+    fn reset_deletes_every_saved_key_even_when_one_delete_fails() {
+        use crate::key_store::{KeyStore, MemoryStore};
+        use std::sync::Arc;
+        let store = Arc::new(MemoryStore {
+            fail_deletes: vec!["openai"],
+            ..Default::default()
+        });
+        for p in ["openai", "xai", "openrouter", "gemini"] {
+            store.save(p, &format!("sk-{p}")).unwrap();
+        }
+        let mut keys = PopupKeys::with_store(store.clone());
+        keys.forget_all();
+        assert_eq!(store.load("openai").as_deref(), Some("sk-openai"));
+        for p in ["xai", "openrouter", "gemini"] {
+            assert_eq!(store.load(p), None, "{p}");
+        }
+        assert_eq!(
+            keys.held_caption().as_deref(),
+            Some("delete of openai refused.")
+        );
     }
 
     #[test]

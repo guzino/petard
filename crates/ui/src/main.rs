@@ -23,6 +23,7 @@ mod github;
 mod github_session;
 mod icons;
 mod ir_graph;
+mod key_store;
 mod logging;
 mod markdown_doc;
 mod memory;
@@ -464,9 +465,13 @@ impl PetardApp {
         let index_status = Arc::new(Mutex::new(None));
         let host_up = Arc::new(Mutex::new(false));
         let status_wake = Arc::new(AtomicBool::new(false));
-        // Keys typed in Settings live in this window's memory only; the status poller
-        // shares them to re-send the saved provider's key when the host restarts.
-        let provider_keys = Arc::new(Mutex::new(settings::PopupKeys::default()));
+        // Keys typed in Settings, also saved in the OS secret store where there is one so
+        // an app restart keeps them (#168). The status poller shares them to re-send the
+        // saved provider's key when the host restarts.
+        let provider_keys = Arc::new(Mutex::new(match key_store::os_store() {
+            Some(store) => settings::PopupKeys::with_store(store),
+            None => settings::PopupKeys::default(),
+        }));
         spawn_status_poller(
             Arc::clone(&status),
             Arc::clone(&chat),
