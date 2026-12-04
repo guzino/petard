@@ -130,7 +130,8 @@ across New chat; `fast` (bool) runs the next turns on `fast_model` (400 when non
 All or nothing: a body with `api_key`, `key` or `token`, or any invalid field, is refused (400)
 and changes nothing, including fields listed before the bad one. Values set here win over the
 environment while the host runs; on a restart the host starts from the environment and the
-desktop app re-applies its saved values on the next Apply.
+desktop app re-sends its saved values automatically, once model settings have been applied in
+the app.
 
 #### `POST /model/key`
 
