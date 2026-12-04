@@ -638,6 +638,7 @@ pub fn tool_allowed_for_role(
                 | "snapshot_ir_delta"
                 | "list_memory_guards"
                 | "terminal"
+                | "terminal_input"
                 | "sweep"
         ),
         AgentRole::Verifier => matches!(
@@ -653,6 +654,7 @@ pub fn tool_allowed_for_role(
                 | "snapshot_ir_delta"
                 | "list_memory_guards"
                 | "terminal"
+                | "terminal_input"
                 | "sweep"
         ),
     }

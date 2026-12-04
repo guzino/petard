@@ -4852,7 +4852,13 @@ async fn execute_one_tool(
         // Builds, runs, and network reads cancel promptly on Stop/Reset; a workspace write always lands whole.
         let outcome = if matches!(
             name.as_str(),
-            "exec_build" | "exec_test" | "run_binary" | "web_fetch" | "github_read" | "terminal"
+            "exec_build"
+                | "exec_test"
+                | "run_binary"
+                | "web_fetch"
+                | "github_read"
+                | "terminal"
+                | "terminal_input"
         ) {
             cancellable(cancel, work).await
         } else {
@@ -5000,6 +5006,14 @@ fn host_local_args_summary(name: &str, args: &Value) -> String {
                     None => format!("{owner}/{repo} {kind}"),
                 }
             }
+        }
+        "terminal_input" => {
+            // The input itself stays out of the op log.
+            let id = args
+                .get("session_id")
+                .and_then(|v| v.as_str())
+                .unwrap_or("-");
+            format!("session={id}")
         }
         "terminal" | "sweep" => {
             let cmd = args.get("command").and_then(|v| v.as_str()).unwrap_or("-");
@@ -5245,6 +5259,7 @@ async fn run_host_local_tool(
             let api_base = st.github_api_base.clone();
             let project_id = st.project.as_ref().map(|p| p.id.clone());
             let source = st.project.as_ref().and_then(|p| p.source.clone());
+            let sessions = Arc::clone(&st.terminal_sessions);
             drop(st);
             let auth = if network.is_some() {
                 terminal_git_auth(
@@ -5260,7 +5275,12 @@ async fn run_host_local_tool(
             } else {
                 None
             };
-            crate::terminal::run_tool(&root, args, auth.as_ref()).await
+            crate::terminal::run_tool(&root, args, auth.as_ref(), Some(&sessions)).await
+        }
+        "terminal_input" => {
+            let sessions = Arc::clone(&st.terminal_sessions);
+            drop(st);
+            crate::terminal_session::run_input_tool(&sessions, &root, args).await
         }
         "sweep" => {
             drop(st);

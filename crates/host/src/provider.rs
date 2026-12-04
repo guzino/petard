@@ -70,7 +70,13 @@ pub const TOOL_RESULT_MAX_CHARS_WORKSPACE_READ: usize = 32_000;
 pub fn tool_result_max_chars(tool_name: &str, mechanical: bool) -> usize {
     if matches!(
         tool_name,
-        "workspace_read" | "facts_read" | "web_fetch" | "github_read" | "terminal" | "sweep"
+        "workspace_read"
+            | "facts_read"
+            | "web_fetch"
+            | "github_read"
+            | "terminal"
+            | "terminal_input"
+            | "sweep"
     ) {
         TOOL_RESULT_MAX_CHARS_WORKSPACE_READ
     } else if mechanical {
@@ -1615,6 +1621,7 @@ pub fn is_host_local_tool(name: &str) -> bool {
                 | "web_fetch"
                 | "github_read"
                 | "terminal"
+                | "terminal_input"
                 | "sweep"
         )
 }
@@ -1707,6 +1714,7 @@ pub fn host_local_tool_schemas() -> Vec<Value> {
         }),
         facts_read_tool_schema(),
         crate::terminal::tool_schema(),
+        crate::terminal_session::input_tool_schema(),
         crate::sweep::tool_schema(),
     ]);
     if crate::web_fetch::is_enabled() {
