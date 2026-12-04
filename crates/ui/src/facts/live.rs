@@ -136,6 +136,7 @@ impl FactsLiveShared {
                 idx.tools = tools.clone();
             }
         }
+        super::model::add_running_orphans(&mut idx);
         Some(idx)
     }
 
@@ -507,17 +508,26 @@ impl FactsLiveFeed {
 
     /// Non-blocking start or stop of a project MCP server (#165); the tool catalog is
     /// fetched again after.
-    pub fn set_mcp_server(&self, name: &str, rel_path: &str, enabled: bool) {
-        let (name, rel_path) = (name.to_string(), rel_path.to_string());
+    pub fn set_mcp_server(&self, name: &str, rel_path: &str, fingerprint: &str, enabled: bool) {
+        let (name, rel_path, fingerprint) = (
+            name.to_string(),
+            rel_path.to_string(),
+            fingerprint.to_string(),
+        );
         let api = Arc::clone(&self.api);
         let shared = Arc::clone(&self.shared);
         let repaint = self.repaint.clone();
         self.spawn(
             "mcp-server",
             Box::new(move || {
-                let res = api::set_mcp_server(api.as_ref(), &name, &rel_path, enabled);
+                let res =
+                    api::set_mcp_server(api.as_ref(), &name, &rel_path, &fingerprint, enabled);
                 if let Ok(mut s) = shared.lock() {
                     s.tools_fetched = false;
+                    if matches!(&res, Err(e) if e.message().contains("changed since")) {
+                        // The config changed after the person looked: show it again.
+                        s.index = None;
+                    }
                     s.pending_toast = Some(match res {
                         Ok(n) if enabled => (format!("Started {name}: {n} tools"), false),
                         Ok(_) => (format!("Stopped {name}"), false),

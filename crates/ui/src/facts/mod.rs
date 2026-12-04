@@ -163,6 +163,8 @@ pub enum FactsAction {
     SetMcpServer {
         name: String,
         rel_path: String,
+        /// The config the person was shown (`McpServerEntryDto::fingerprint`).
+        fingerprint: String,
         enabled: bool,
     },
     OpenCompiledPreview,
@@ -726,10 +728,11 @@ pub fn draw_facts_panel_live(
             FactsAction::SetMcpServer {
                 name,
                 rel_path,
+                fingerprint,
                 enabled,
             } => {
                 if let Some(feed) = live {
-                    feed.set_mcp_server(&name, &rel_path, enabled);
+                    feed.set_mcp_server(&name, &rel_path, &fingerprint, enabled);
                 }
             }
             FactsAction::Rescan => {

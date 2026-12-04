@@ -269,9 +269,9 @@ pub fn mcp_server_state<'a>(
     (state, own)
 }
 
-/// Petard starts stdio servers that name a command.
+/// Petard starts stdio servers that name a command (the host then lists a fingerprint).
 pub fn mcp_server_startable(mcp: &McpServerEntryDto) -> bool {
-    mcp.transport == "stdio" && mcp.command.is_some()
+    mcp.transport == "stdio" && mcp.command.is_some() && !mcp.fingerprint.is_empty()
 }
 
 /// Renders the Center Detail View for a repo MCP server (`McpServerEntryDto`): its config,
@@ -348,6 +348,7 @@ pub fn draw_mcp_server_detail(
                     actions.push(FactsAction::SetMcpServer {
                         name: mcp.name.clone(),
                         rel_path: mcp.rel_path.clone(),
+                        fingerprint: mcp.fingerprint.clone(),
                         enabled: !running,
                     });
                 }
@@ -457,7 +458,8 @@ mod tests {
             "id": "mcp:cursor:github", "name": "github", "rel_path": ".cursor/mcp.json",
             "origin": "cursor", "transport": "stdio", "command": "npx",
             "args": ["-y", "server-github", "--token", "[redacted]"],
-            "env_keys": ["GITHUB_TOKEN"], "health": "not_connected"
+            "env_keys": ["GITHUB_TOKEN"], "health": "not_connected",
+            "fingerprint": "00112233aabbccdd"
         }))
         .unwrap()
     }
@@ -577,8 +579,9 @@ mod tests {
                 assert!(
                     matches!(
                         actions.as_slice(),
-                        [FactsAction::SetMcpServer { name, rel_path, enabled: e }]
-                            if name == "github" && rel_path == ".cursor/mcp.json" && *e == enabled
+                        [FactsAction::SetMcpServer { name, rel_path, fingerprint, enabled: e }]
+                            if name == "github" && rel_path == ".cursor/mcp.json"
+                                && fingerprint == "00112233aabbccdd" && *e == enabled
                     ),
                     "{width}: {actions:?}"
                 );

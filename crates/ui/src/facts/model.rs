@@ -466,6 +466,32 @@ pub struct McpServerEntryDto {
     pub env_keys: Vec<String>,
     #[serde(default)]
     pub health: String,
+    /// What would run (host `Spec::fingerprint`); a start sends it back, so the host runs
+    /// only the config the person saw (#165).
+    #[serde(default)]
+    pub fingerprint: String,
+}
+
+/// A running server whose config entry was renamed or removed still has a catalog entry
+/// (`tool:mcp:<name>`, attached): list it as a server so it can be seen and stopped.
+pub fn add_running_orphans(idx: &mut FactsIndexDto) {
+    let orphans: Vec<McpServerEntryDto> = idx
+        .tools
+        .iter()
+        .filter(|t| t.provider == ToolProvider::Mcp && t.attached)
+        .filter_map(|t| t.id.strip_prefix("tool:mcp:"))
+        .filter(|name| !name.starts_with("mcp__"))
+        .filter(|name| !idx.mcp_servers.iter().any(|m| m.name == *name))
+        .map(|name| McpServerEntryDto {
+            id: format!("mcp:running:{name}"),
+            name: name.to_string(),
+            rel_path: "(no longer in the config)".into(),
+            transport: "stdio".into(),
+            health: "running".into(),
+            ..Default::default()
+        })
+        .collect();
+    idx.mcp_servers.extend(orphans);
 }
 
 impl McpServerEntryDto {

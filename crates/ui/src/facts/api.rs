@@ -381,10 +381,14 @@ pub fn set_mcp_server(
     api: &dyn FactsApi,
     name: &str,
     rel_path: &str,
+    fingerprint: &str,
     enabled: bool,
 ) -> Result<usize, FactsApiError> {
     let path = format!("/api/facts/mcp/servers/{}", percent_encode_segment(name));
-    let payload = serde_json::json!({ "enabled": enabled, "rel_path": rel_path });
+    let mut payload = serde_json::json!({ "enabled": enabled, "fingerprint": fingerprint });
+    if !rel_path.starts_with('(') {
+        payload["rel_path"] = serde_json::json!(rel_path);
+    }
     let (status, body) = api.post(&path, &payload).map_err(FactsApiError::Offline)?;
     if !(200..300).contains(&status) {
         return Err(classify_error(status, &body));
