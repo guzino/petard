@@ -46,5 +46,7 @@ zip = { version = "2", default-features = false, features = ["deflate"] }
 [target.'cfg(windows)'.dependencies]
 rfd = { version = "0.15", default-features = false }
 raw-window-handle = "0.6"
+# Model API keys saved in the user's Credential Manager (#168).
+windows-sys = { version = "0.59", features = ["Win32_Foundation", "Win32_Security_Credentials"] }
 # eframe builds wgpu without default features; enable the DX12 backend the shell renders with.
 wgpu = { version = "24", default-features = false, features = ["dx12"] }
