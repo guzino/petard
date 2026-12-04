@@ -105,6 +105,35 @@ Cancels an in-flight turn; returns snapshot.
 
 Body: `{ "mode": "semantic_step|tool_step|mutation_gate", "request_id": "uuid", "scope": "project|default" }`. `scope` is optional and defaults to `project`, which sets the active project's step mode. `default` sets the mode used by every project that has no mode of its own (it is in memory, so it resets when the host restarts). Returns `200 {"ok": true, "run": {...}}`; `run.mode` is the active project's effective mode and `run.default_mode` the default. An unknown `mode` or `scope` returns `400`.
 
+#### `GET /model`
+
+The model config, without any secret: `{ ok, provider, model, fast_model, reasoning_effort,
+context_window_tokens, context_window_max_tokens, base_url, max_rounds, provider_ready,
+key_configured, key_source: "none"|"env"|"settings" }`. Never an `api_key` field.
+
+#### `POST /model`
+
+Applies non-secret fields: `provider` (`stub`, `scripted`, `openai`, `xai`, `openrouter`,
+`gemini`), `model`, `fast_model`, `base_url`, `max_rounds`. Omitted fields stay; `null` resets a
+model id or base URL to the provider default. `auto_summarize` / `auto_summarize_percent` and
+`fast_lane` ride on the same route. A body with `api_key`, `key` or `token` is refused (400) and
+nothing changes. Values set here win over the environment while the host runs; on a restart
+the host starts from the environment and the desktop app re-applies its saved values.
+
+#### `POST /model/key`
+
+`{ "api_key": "…" }` sets the key, `{ "clear": true }` removes it. The key is wiped from the
+request body after reading, kept in host memory only (never on disk), and never returned:
+the response is the `GET /model` view. 400 when both or neither are sent, or the key is empty,
+longer than 512 bytes or has a control character.
+
+#### `POST /model/test`
+
+For a live provider with a key, calls `GET {base_url}/models` with it and returns the `GET /model`
+view plus `ok`, `message` (the provider's own error on failure, with the key and any URL
+userinfo redacted) and `http_status`. A 2xx that is not a model list fails (wrong base URL). For
+`stub`, `scripted` or no key it reports the config without calling anything.
+
 #### `POST /project`
 
 Body:

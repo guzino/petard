@@ -1155,6 +1155,109 @@ mod tests {
         assert_eq!(clamped.version, SETTINGS_VERSION);
     }
 
+    /// Every field name `settings.json` can hold, so a new field is a reviewed change and
+    /// never a place for a secret (#168).
+    fn settings_field_names(v: &serde_json::Value, path: &str, out: &mut Vec<String>) {
+        if let Some(obj) = v.as_object() {
+            for (k, child) in obj {
+                // Project ids key these maps; their entries are still walked.
+                let name = if path == "projects.terminal_policies" {
+                    "*"
+                } else {
+                    k.as_str()
+                };
+                let next = if path.is_empty() {
+                    name.to_string()
+                } else {
+                    format!("{path}.{name}")
+                };
+                out.push(next.clone());
+                settings_field_names(child, &next, out);
+            }
+        }
+    }
+
+    #[test]
+    fn settings_hold_only_reviewed_fields_and_no_secret_names() {
+        let mut s = UiSettings::default();
+        s.projects
+            .terminal_policies
+            .insert("p".into(), TerminalPolicy::default());
+        let v: serde_json::Value = serde_json::from_str(&to_json(&s)).unwrap();
+        let mut names = Vec::new();
+        settings_field_names(&v, "", &mut names);
+        names.sort();
+        names.dedup();
+        for name in &names {
+            let leaf = name.rsplit('.').next().unwrap().to_ascii_lowercase();
+            for bad in [
+                "key",
+                "token",
+                "secret",
+                "password",
+                "passphrase",
+                "credential",
+                "auth",
+                "bearer",
+                "cookie",
+            ] {
+                assert!(
+                    !leaf.contains(bad),
+                    "settings.json must never hold a secret, but has a field `{name}`"
+                );
+            }
+        }
+        let pinned: Vec<String> = PINNED_FIELDS.iter().map(|s| s.to_string()).collect();
+        assert_eq!(
+            names, pinned,
+            "a settings.json field was added or removed: check it is not a secret, then update PINNED_FIELDS"
+        );
+    }
+
+    const PINNED_FIELDS: &[&str] = &[
+        "connection",
+        "connection.direct_host_fallback",
+        "connection.host_url",
+        "connection.surface_url",
+        "display",
+        "display.auto_fit",
+        "display.code_font_size",
+        "display.show_derived_edges",
+        "display.show_past_processes",
+        "display.ui_scale",
+        "layout",
+        "layout.remember_review_layout",
+        "layout.restore_window_geometry",
+        "layout.sidebar_collapsed",
+        "layout.start_page",
+        "model",
+        "model.applied",
+        "model.auto_set",
+        "model.auto_summarize",
+        "model.auto_summarize_percent",
+        "model.base_url",
+        "model.fast_lane",
+        "model.fast_lane_set",
+        "model.fast_model",
+        "model.max_rounds",
+        "model.model",
+        "model.provider",
+        "model.rounds_set",
+        "projects",
+        "projects.default_toolchain",
+        "projects.keep_drafts_in_recents",
+        "projects.reopen_last_on_startup",
+        "projects.terminal_policies",
+        "projects.terminal_policies.*",
+        "projects.terminal_policies.*.all_prompts",
+        "projects.terminal_policies.*.phrases",
+        "run",
+        "run.default_step_mode",
+        "run.hard_break_on_fix_loop_close",
+        "run.stop_behavior",
+        "version",
+    ];
+
     #[test]
     fn auto_summarize_prefs_default_on_and_clamp() {
         let old: ModelSettings = serde_json::from_value(

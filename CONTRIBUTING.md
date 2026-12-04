@@ -19,7 +19,7 @@ python examples/smoke_phase4_runtime.py
 python examples/smoke_live_surface.py
 ```
 
-The human UI is the Petard desktop app (`cargo run -p petard-ui --release`); `:7410` is its HTTP/WS API, not a web page. Run `python examples/smoke_host_shell.py`, `smoke_i1_project.py`, `smoke_i2_mount.py`, `smoke_h2_provider.py`, `smoke_petard_mcp_drive.py`, and `smoke_workspace_fs.py` for I0–I2 / H2 / B0–B4. For live model dogfood, copy `.env.example` to `.env` with `PETARD_MODEL_PROVIDER=openai`, `xai`, `openrouter`, or `gemini` and a key — never commit secrets. Cursor MCP: [docs/cursor-mcp-petard-host.md](docs/cursor-mcp-petard-host.md).
+The human UI is the Petard desktop app (`cargo run -p petard-ui --release`); `:7410` is its HTTP/WS API, not a web page. Run `python examples/smoke_host_shell.py`, `smoke_i1_project.py`, `smoke_i2_mount.py`, `smoke_h2_provider.py`, `smoke_petard_mcp_drive.py`, and `smoke_workspace_fs.py` for I0–I2 / H2 / B0–B4. For live model dogfood, set the provider and key in the app's **Settings > Run**, or copy `.env.example` to `.env` with `PETARD_MODEL_PROVIDER=openai`, `xai`, `openrouter`, or `gemini` and a key — never commit secrets. Cursor MCP: [docs/cursor-mcp-petard-host.md](docs/cursor-mcp-petard-host.md).
 
 
 ## Commit and PR text
