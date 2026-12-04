@@ -36,6 +36,7 @@ mod settings_modal;
 mod shell;
 mod shortcuts;
 mod ssh_tunnel;
+mod terminal_tab;
 mod theme;
 mod titlebar;
 mod transport;
@@ -2505,6 +2506,9 @@ impl PetardApp {
         let context_visible = self.review_view.dock.is_open()
             && self.review_view.dock.active == dock::DockTab::Context;
         self.review_view.context.poll(ctx, context_visible);
+        let terminal_visible = self.review_view.dock.is_open()
+            && self.review_view.dock.active == dock::DockTab::Terminal;
+        self.review_view.terminal.poll(ctx, terminal_visible);
         let review_actions = review::show_review_panel(
             ctx,
             t,
@@ -3373,6 +3377,11 @@ impl eframe::App for PetardApp {
         tb_model.menu_open = self.app_menu.open;
         tb_model.dock_active = self.review_view.dock.active;
         tb_model.context_near_limit = self.review_view.context.near_limit();
+        tb_model.terminal_waiting = self
+            .review_view
+            .terminal
+            .attention()
+            .is_some_and(|s| s.color() == crate::chat::palette::AMBER_TEXT);
         if let Some(ws) = self.workspace.as_ref() {
             tb_model.nav_can_back = ws.nav_history.can_go_back();
             tb_model.nav_can_forward = ws.nav_history.can_go_forward();

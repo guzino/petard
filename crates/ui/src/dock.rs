@@ -63,16 +63,19 @@ pub enum DockTab {
     Review,
     /// What fills the model's context window, and auto-summarize (#266).
     Context,
+    /// The agent's shell sessions, live, and their input prompts (#293).
+    Terminal,
 }
 
 impl DockTab {
     /// Every tab, in strip / rail order.
-    pub const ALL: [DockTab; 2] = [DockTab::Review, DockTab::Context];
+    pub const ALL: [DockTab; 3] = [DockTab::Review, DockTab::Context, DockTab::Terminal];
 
     pub fn title(self) -> &'static str {
         match self {
             Self::Review => "Review",
             Self::Context => "Context",
+            Self::Terminal => "Terminal",
         }
     }
 
@@ -80,6 +83,7 @@ impl DockTab {
         match self {
             Self::Review => "Human Review: projected diffs, evidence, approve and git actions",
             Self::Context => "Context: what fills the model's context window, and auto-summarize",
+            Self::Terminal => "Terminal: the agent's commands, live; answer their input prompts",
         }
     }
 
@@ -87,6 +91,7 @@ impl DockTab {
         match self {
             Self::Review => "review",
             Self::Context => "context",
+            Self::Terminal => "terminal",
         }
     }
 
@@ -94,6 +99,7 @@ impl DockTab {
         match s.trim() {
             "review" => Some(Self::Review),
             "context" => Some(Self::Context),
+            "terminal" => Some(Self::Terminal),
             _ => None,
         }
     }
@@ -172,6 +178,19 @@ impl DockLayout {
 pub fn paint_tab_icon(p: &Painter, c: Pos2, tab: DockTab, color: Color32) {
     let stroke = Stroke::new(1.3_f32, color);
     match tab {
+        DockTab::Terminal => {
+            // A console: a frame with a prompt chevron and a cursor line.
+            let frame = Rect::from_center_size(c, Vec2::new(15.0, 13.0));
+            p.rect_stroke(frame, CornerRadius::same(2), stroke, StrokeKind::Middle);
+            let x = frame.left() + 3.5;
+            let y = frame.center().y;
+            p.line_segment([Pos2::new(x, y - 2.5), Pos2::new(x + 2.8, y)], stroke);
+            p.line_segment([Pos2::new(x + 2.8, y), Pos2::new(x, y + 2.5)], stroke);
+            p.line_segment(
+                [Pos2::new(x + 4.6, y + 2.5), Pos2::new(x + 8.6, y + 2.5)],
+                stroke,
+            );
+        }
         DockTab::Context => {
             // A breakdown: three rows, each a chip and a bar of its own length, in a frame.
             let frame = Rect::from_center_size(c, Vec2::new(15.0, 13.0));

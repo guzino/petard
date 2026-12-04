@@ -157,9 +157,11 @@ pub fn show_review_panel(
                 // No recessed island: the rail stays clear so the shell shows through.
                 let badges = review_rail_badges(state, projection.as_ref());
                 let context = context_rail_badges(&state.context);
+                let terminal = terminal_rail_badges(&state.terminal);
                 let action = crate::dock::draw_rail(ui, t, &state.dock, &|tab| match tab {
                     crate::dock::DockTab::Review => badges.clone(),
                     crate::dock::DockTab::Context => context.clone(),
+                    crate::dock::DockTab::Terminal => terminal.clone(),
                 });
                 if let Some(a) = action {
                     apply_dock_action(state, a);
@@ -174,6 +176,8 @@ pub fn show_review_panel(
                     draw_dock_tab_strip(ui, t, state, projection.as_ref());
                     if state.dock.active == crate::dock::DockTab::Context {
                         draw_open_context_body(ui, t, state, &mut actions);
+                    } else if state.dock.active == crate::dock::DockTab::Terminal {
+                        draw_open_terminal_body(ui, t, state);
                     } else {
                         draw_open_review_body(
                             ui,
@@ -387,9 +391,14 @@ fn draw_dock_tab_strip(
         .context
         .near_limit()
         .then_some(crate::chat::palette::AMBER_TEXT);
+    let terminal_dot = state
+        .terminal
+        .attention()
+        .map(crate::terminal_tab::Status::color);
     let action = crate::dock::draw_tab_strip(ui, t, &state.dock, &|tab| match tab {
         crate::dock::DockTab::Review => Some(review_dot),
         crate::dock::DockTab::Context => context_dot,
+        crate::dock::DockTab::Terminal => terminal_dot,
     });
     if let Some(a) = action {
         apply_dock_action(state, a);
@@ -412,6 +421,40 @@ fn context_rail_badges(context: &crate::context_tab::ContextTabState) -> crate::
             None => "Context".into(),
         },
     }
+}
+
+/// The Terminal tab on the collapsed rail: an amber dot while a command waits for input,
+/// breathing when only a person may answer it.
+fn terminal_rail_badges(
+    terminal: &crate::terminal_tab::TerminalTabState,
+) -> crate::dock::RailBadges {
+    use crate::terminal_tab::Status;
+    let status = terminal.attention();
+    let waiting = matches!(status, Some(Status::Waiting | Status::NeedsYou));
+    crate::dock::RailBadges {
+        attention: waiting.then_some(crate::chat::palette::AMBER_TEXT),
+        pulse: status == Some(Status::NeedsYou),
+        tooltip: match (status, terminal.waiting_session()) {
+            (Some(Status::NeedsYou), Some(s)) => format!("Terminal: {} needs you", s.command),
+            (Some(Status::Waiting), Some(s)) => format!("Terminal: {} waits for input", s.command),
+            (Some(Status::Running), _) => "Terminal (a command is running)".into(),
+            _ => "Terminal".into(),
+        },
+    }
+}
+
+/// The open Terminal tab in its island (#293).
+fn draw_open_terminal_body(ui: &mut Ui, t: &Tokens, state: &mut ReviewViewState) {
+    let avail = ui.available_size();
+    Frame::NONE
+        .fill(t.bg_island)
+        .corner_radius(egui::CornerRadius::same(crate::shell::ISLAND_RADIUS))
+        .inner_margin(egui::Margin::symmetric(14, 12))
+        .show(ui, |ui| {
+            ui.set_min_size(Vec2::new(avail.x - 28.0, avail.y - 24.0));
+            ui.set_max_size(Vec2::new(avail.x - 28.0, avail.y - 24.0));
+            crate::terminal_tab::show(ui, t, &mut state.terminal);
+        });
 }
 
 /// The open Context tab in its island (#266).
@@ -445,6 +488,12 @@ fn apply_dock_action(state: &mut ReviewViewState, action: crate::dock::DockActio
     crate::dock::apply(&mut state.dock, action);
     if state.dock.is_open() && state.dock.active == crate::dock::DockTab::Review {
         state.unseen_proposed_pulse = false;
+    }
+    // Opening the Terminal tab shows the session that waits for input.
+    if state.dock.is_open() && state.dock.active == crate::dock::DockTab::Terminal {
+        if let Some(id) = state.terminal.waiting_session().map(|s| s.id.clone()) {
+            state.terminal.select(&id);
+        }
     }
 }
 

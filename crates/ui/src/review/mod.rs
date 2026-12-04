@@ -238,6 +238,8 @@ pub struct ReviewViewState {
     pub scroll_to_evidence: bool,
     /// The dock's Context tab (#266).
     pub context: crate::context_tab::ContextTabState,
+    /// The dock's Terminal tab (#293).
+    pub terminal: crate::terminal_tab::TerminalTabState,
 }
 
 impl Default for ReviewViewState {
@@ -294,6 +296,7 @@ impl Default for ReviewViewState {
             focused_evidence: None,
             scroll_to_evidence: false,
             context: Default::default(),
+            terminal: Default::default(),
         }
     }
 }

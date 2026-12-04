@@ -868,7 +868,7 @@ pub fn get_context() -> Result<Value, String> {
     get_host_json("/api/host/context", "/context")
 }
 
-fn get_host_json(surface_path: &str, host_path: &str) -> Result<Value, String> {
+pub(crate) fn get_host_json(surface_path: &str, host_path: &str) -> Result<Value, String> {
     let urls = crate::endpoints::current().candidates(surface_path, host_path);
     let mut last_err = "unreachable".to_string();
     for (_, url) in urls {
@@ -972,7 +972,7 @@ fn scrub_secret(text: &str, secret: &str) -> String {
     }
 }
 
-fn post_host_json(
+pub(crate) fn post_host_json(
     surface_path: &str,
     host_path: &str,
     body: Value,
