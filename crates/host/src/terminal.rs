@@ -768,7 +768,7 @@ pub(crate) mod pty {
     /// Opens a terminal 200 columns wide (fewer wrapped lines in the transcript). Output
     /// keeps plain `\n` line ends. Returns the master, non-blocking, and the command's end.
     pub(crate) fn open() -> anyhow::Result<(PtyMaster, OwnedFd)> {
-        use nix::fcntl::{fcntl, FcntlArg, OFlag};
+        use nix::fcntl::{fcntl, FcntlArg, FdFlag, OFlag};
         use nix::pty::{openpty, Winsize};
         use nix::sys::termios::{tcgetattr, tcsetattr, OutputFlags, SetArg};
         let size = Winsize {
@@ -778,6 +778,12 @@ pub(crate) mod pty {
             ws_ypixel: 0,
         };
         let pty = openpty(Some(&size), None)?;
+        // Neither end may leak into a command: another session's terminal would let it
+        // type into a prompt only a person may answer. The command gets its end as
+        // stdin/stdout/stderr, which exec keeps.
+        for fd in [&pty.master, &pty.slave] {
+            fcntl(fd.as_raw_fd(), FcntlArg::F_SETFD(FdFlag::FD_CLOEXEC))?;
+        }
         let mut modes = tcgetattr(&pty.slave)?;
         modes.output_flags.remove(OutputFlags::ONLCR);
         tcsetattr(&pty.slave, SetArg::TCSANOW, &modes)?;
@@ -791,7 +797,9 @@ pub(crate) mod pty {
 
     /// Makes the command a session leader with the terminal (its stdin) as its controlling
     /// terminal, so `/dev/tty` prompts reach it. Its process group is then its own pid,
-    /// which a stop or timeout kills.
+    /// which a stop or timeout kills (SIGKILL). SIGHUP is ignored: the shell's exit would
+    /// otherwise hang up the background jobs it started (`server > log 2>&1 &`), which a
+    /// pipe never did.
     pub(crate) fn controlling_terminal(cmd: &mut tokio::process::Command) {
         // SAFETY: only async-signal-safe calls run between fork and exec.
         unsafe {
@@ -800,6 +808,9 @@ pub(crate) mod pty {
                     return Err(std::io::Error::last_os_error());
                 }
                 if nix::libc::ioctl(0, nix::libc::TIOCSCTTY as _, 0) == -1 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                if nix::libc::signal(nix::libc::SIGHUP, nix::libc::SIG_IGN) == nix::libc::SIG_ERR {
                     return Err(std::io::Error::last_os_error());
                 }
                 Ok(())
@@ -1073,6 +1084,78 @@ mod tests {
             ended["output"].as_str().unwrap().contains("done"),
             "{ended}"
         );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// #408 review: a command holds only its own terminal (no other session's, so it
+    /// cannot type into a prompt left to a person), a background job outlives the shell,
+    /// and a program that leaves line mode is not taken for a secret prompt.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_terminal_session_holds_only_its_own_terminal() {
+        let dir = scratch_dir("pty-fds");
+        let store = Arc::new(Store::default());
+        let run = |command: String| {
+            let (dir, store) = (dir.clone(), Arc::clone(&store));
+            async move {
+                tokio::time::timeout(
+                    Duration::from_secs(20),
+                    run_tool(&dir, &json!({ "command": command }), None, Some(&store)),
+                )
+                .await
+                .expect("terminal hung")
+                .unwrap()
+            }
+        };
+        // Another session waits on a password prompt.
+        let waiting = run("printf 'Password: '; read x; echo got=$x".into()).await;
+        assert_eq!(waiting["needs_human"], "secret", "{waiting}");
+        let fds = run("ls -l /proc/self/fd".into()).await;
+        let listing = fds["stdout"].as_str().unwrap();
+        assert!(
+            !listing.contains("ptmx"),
+            "no terminal's host end: {listing}"
+        );
+        assert_eq!(
+            listing.matches("/dev/pts/").count(),
+            3,
+            "only stdin, stdout and stderr: {listing}"
+        );
+
+        // A background job keeps running after the shell exits.
+        let pidfile = dir.join("job.pid");
+        let out = run(format!(
+            "sleep 30 >/dev/null 2>&1 & echo $! > {}; echo started",
+            pidfile.display()
+        ))
+        .await;
+        assert_eq!(out["exit_code"], 0, "{out}");
+        assert_eq!(out["output_held_open"], false, "{out}");
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        let pid = std::fs::read_to_string(&pidfile)
+            .unwrap()
+            .trim()
+            .to_string();
+        let alive = std::process::Command::new("kill")
+            .args(["-0", &pid])
+            .status()
+            .unwrap()
+            .success();
+        let _ = std::process::Command::new("kill")
+            .args(["-9", &pid])
+            .status();
+        assert!(alive, "the background job was hung up");
+
+        // Raw mode without echo (a key press) is not a secret prompt.
+        let raw = run(
+            "printf 'Choice: '; stty -icanon -echo; dd bs=1 count=1 2>/dev/null; stty sane".into(),
+        )
+        .await;
+        assert_eq!(raw["waiting_for_input"], true, "{raw}");
+        assert_eq!(raw["needs_human"], Value::Null, "{raw}");
+        for id in [&waiting["session_id"], &raw["session_id"]] {
+            store.get(&dir, id.as_str().unwrap()).unwrap().stop();
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 
