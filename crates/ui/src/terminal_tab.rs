@@ -531,6 +531,8 @@ pub struct TerminalTabState {
     stored: Option<PolicyView>,
     /// A policy a person just saved, for the app to keep: `(project id, policy)`.
     saved_out: Option<(String, PolicyView)>,
+    /// The host refused the app's copy: no more restores until a person saves.
+    restore_refused: bool,
 }
 
 fn spawn<T: Send + 'static>(
@@ -687,7 +689,7 @@ impl TerminalTabState {
                 Ok((list, policy_set)) => {
                     self.apply_list(list);
                     self.error = None;
-                    if !policy_set {
+                    if self.wants_restore(policy_set) {
                         self.restore_policy(ctx);
                     }
                 }
@@ -886,10 +888,16 @@ impl TerminalTabState {
     /// Follows the host's open project. A switch starts the tab over, so nothing from the
     /// last project (sessions, the policy panel and its draft) shows or saves in this one.
     /// `stored` is the app's copy of the project's policy.
+    ///
+    /// `None` (a status poll that failed, or no project) changes nothing: only a different
+    /// project starts over.
     pub fn set_project(&mut self, id: Option<&str>, stored: Option<PolicyView>) {
-        if self.project.as_deref() != id {
+        let Some(id) = id else {
+            return;
+        };
+        if self.project.as_deref() != Some(id) {
             *self = Self {
-                project: id.map(str::to_string),
+                project: Some(id.to_string()),
                 ..Self::default()
             };
         }
@@ -941,15 +949,24 @@ impl TerminalTabState {
         self.post_policy(ctx, PolicyOp::Save, &policy);
     }
 
-    /// The host has no policy set for this project (it restarted): sends the app's copy.
+    /// Whether the app's copy of the policy should go to the host: it reports none set
+    /// (it restarted), the app keeps one that is not the default, nothing is in flight,
+    /// and an earlier restore for this project was not refused.
+    fn wants_restore(&self, policy_set: bool) -> bool {
+        !policy_set
+            && !self.policy.inflight
+            && !self.restore_refused
+            && self
+                .stored
+                .as_ref()
+                .is_some_and(|p| *p != PolicyView::default())
+    }
+
+    /// Sends the app's copy of the policy to the host (see [`Self::wants_restore`]).
     fn restore_policy(&mut self, ctx: &egui::Context) {
-        let Some(stored) = self.stored.clone() else {
-            return;
-        };
-        if self.policy.inflight || stored == PolicyView::default() {
-            return;
+        if let Some(stored) = self.stored.clone() {
+            self.post_policy(ctx, PolicyOp::Restore, &stored);
         }
-        self.post_policy(ctx, PolicyOp::Restore, &stored);
     }
 
     /// Takes a finished policy load, save or restore.
@@ -963,6 +980,7 @@ impl TerminalTabState {
                 self.policy.draft_all = view.all_prompts;
                 self.policy.draft_phrases = view.phrases_text();
                 if op == PolicyOp::Save {
+                    self.restore_refused = false;
                     self.policy.message = Some(("Saved for this project.".into(), false));
                     if let Some(project) = &self.project {
                         self.saved_out = Some((project.clone(), view.clone()));
@@ -971,6 +989,8 @@ impl TerminalTabState {
                 self.policy.saved = Some(view);
             }
             Err(e) if op == PolicyOp::Restore => {
+                // Not again every poll: a person saves it anew from the panel.
+                self.restore_refused = true;
                 self.policy.message = Some((
                     format!("Could not restore this project's policy: {e}"),
                     true,
@@ -1606,7 +1626,6 @@ mod tests {
     /// copy back; a save goes to the app to keep, under the project it was made in.
     #[test]
     fn the_app_keeps_each_projects_policy_and_restores_it() {
-        let ctx = egui::Context::default();
         let rules = PolicyView {
             all_prompts: true,
             phrases: vec!["publish".into()],
@@ -1627,18 +1646,29 @@ mod tests {
         state.set_project(Some("b"), None);
         assert!(state.policy.open);
 
-        // The host restarted: it lists no policy set, and the app's copy goes back.
+        // A failed status poll (no project) keeps the tab as it is.
+        state.policy.draft_phrases = "deploy".into();
+        state.set_project(None, None);
+        assert!(state.policy.open);
+        assert_eq!(state.policy.draft_phrases, "deploy");
+
+        // The host restarted: it lists no policy set, and the app's copy goes back. (The
+        // decision only: a test never posts to a host.)
         let mut state = TerminalTabState::default();
         state.set_project(Some("a"), Some(rules.clone()));
-        *state.list_slot.lock().unwrap() = Some(Ok((vec![], false)));
-        state.poll(&ctx, false);
-        assert!(state.policy.inflight, "restoring");
-        // Nothing to restore when the app keeps no policy for the project.
+        assert!(state.wants_restore(false));
+        assert!(!state.wants_restore(true), "the host has it");
         let mut bare = TerminalTabState::default();
         bare.set_project(Some("c"), None);
-        *bare.list_slot.lock().unwrap() = Some(Ok((vec![], false)));
-        bare.poll(&ctx, false);
-        assert!(!bare.policy.inflight);
+        assert!(!bare.wants_restore(false), "the app keeps none");
+        bare.set_project(Some("c"), Some(PolicyView::default()));
+        assert!(!bare.wants_restore(false), "a default copy is not sent");
+        // A refused restore is not sent again until a person saves.
+        *state.policy.slot.lock().unwrap() =
+            Some((PolicyOp::Restore, Err("phrases must be strings".into())));
+        state.poll_policy();
+        assert!(!state.wants_restore(false));
+        assert!(state.policy.message.as_ref().is_some_and(|(_, err)| *err));
 
         // A save comes back to the app under its project; a restore does not.
         *state.policy.slot.lock().unwrap() = Some((PolicyOp::Restore, Ok(rules.clone())));
@@ -1649,6 +1679,7 @@ mod tests {
         state.poll_policy();
         assert_eq!(state.take_saved_policy(), Some(("a".into(), rules)));
         assert_eq!(state.take_saved_policy(), None);
+        assert!(state.wants_restore(false), "a save lifts the refusal");
     }
 
     /// The policy panel, open with or without sessions, fits the dock and says what always
