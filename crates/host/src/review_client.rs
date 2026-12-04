@@ -18,12 +18,23 @@ const SESSION_TIMEOUT: Duration = Duration::from_secs(15);
 /// Export snapshots scan the working tree and transfer up to 25 MiB of base64 files.
 const EXPORT_TIMEOUT: Duration = Duration::from_secs(30);
 
+/// Where control's surface listens: `PETARD_SURFACE_URL`, else `:7410` on loopback.
+///
+/// Tests never use either: a developer's own control usually listens on `:7410`, and test
+/// turns must not post board events or agent state to it. They get the discard port, which
+/// refuses connections; tests that want a surface set `HostState::surface_url` to a fake.
 pub fn surface_url_from_env() -> String {
+    if cfg!(test) {
+        return TEST_SURFACE_URL.to_string();
+    }
     std::env::var("PETARD_SURFACE_URL")
         .ok()
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| "http://127.0.0.1:7410".to_string())
 }
+
+/// What tests get from [`surface_url_from_env`]: nothing listens there.
+pub const TEST_SURFACE_URL: &str = "http://127.0.0.1:9";
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 pub struct ConstraintMemory {
@@ -759,6 +770,19 @@ pub(crate) mod test_support {
 mod tests {
     use super::test_support::fake_surface;
     use super::*;
+
+    /// Test turns never reach a developer's live control on :7410, whatever the
+    /// environment says: board events and agent state go to a port nothing listens on.
+    #[test]
+    fn tests_never_post_to_the_live_surface() {
+        assert_eq!(surface_url_from_env(), TEST_SURFACE_URL);
+        let st = crate::HostState::new(
+            "127.0.0.1:1".into(),
+            std::env::temp_dir(),
+            crate::provider::ModelConfig::scripted(Vec::new()),
+        );
+        assert_eq!(st.surface_url, TEST_SURFACE_URL);
+    }
 
     #[test]
     fn session_payload_matches_control_contract() {
