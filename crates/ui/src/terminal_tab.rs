@@ -134,20 +134,177 @@ struct Detail {
     truncated: bool,
 }
 
-/// The output the view holds for one session.
+/// One line of output, styled as it arrived.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Line {
+    pub spans: Vec<Span>,
+}
+
+impl Line {
+    pub fn text(&self) -> String {
+        self.spans.iter().map(|s| s.text.as_str()).collect()
+    }
+
+    fn is_empty(&self) -> bool {
+        self.spans.iter().all(|s| s.text.is_empty())
+    }
+}
+
+/// A stream's escape-sequence state, kept across chunks: a color set in one chunk holds in
+/// the next, and a sequence split by a chunk boundary still parses.
+#[derive(Debug, Clone, Default)]
+struct AnsiState {
+    color: Option<Color32>,
+    bold: bool,
+    /// An escape sequence still being read.
+    esc: Option<String>,
+    /// A carriage return waits to see whether a newline follows.
+    cr: bool,
+}
+
+/// The output the view holds for one session, parsed once as it arrives.
 #[derive(Debug, Clone, Default)]
 pub struct Transcript {
-    pub chunks: Vec<Chunk>,
+    /// The last line is the one still being written.
+    pub lines: Vec<Line>,
     pub next_seq: u64,
-    /// Clear hides the chunks before this sequence number (the host keeps them).
-    pub cleared_before: u64,
-    /// The host dropped older output past its cap.
+    /// Clear hides the lines before this index (the host keeps them).
+    pub cleared_from: usize,
+    /// Older output was dropped, by the host or the view.
     pub truncated: bool,
     /// Fetched after the session ended: nothing more will come.
     pub complete: bool,
+    /// Bumped on every change, for the find-count cache.
+    pub rev: u64,
+    chars: usize,
+    /// stdout, stderr, input.
+    states: [AnsiState; 3],
+}
+
+/// The base color of a stream: stderr in rose, input muted.
+fn stream_color(stream: &str) -> (usize, Color32) {
+    match stream {
+        "stderr" => (1, palette::ROSE_TEXT),
+        "input" => (2, palette::TEXT_MUTED),
+        _ => (0, palette::CODE_TEXT),
+    }
+}
+
+/// Whether `esc` (from its ESC on) is a whole escape sequence.
+fn esc_done(esc: &str) -> bool {
+    let chars: Vec<char> = esc.chars().collect();
+    let Some(&kind) = chars.get(1) else {
+        return false;
+    };
+    let last = *chars.last().unwrap_or(&'\0');
+    match kind {
+        '[' => chars.len() > 2 && ('@'..='~').contains(&last),
+        ']' => last == '\u{7}' || (chars.len() > 3 && esc.ends_with("\u{1b}\\")),
+        // Character-set designations take one more character.
+        '(' | ')' | '*' | '+' | '-' | '.' | '/' | '#' | '%' => chars.len() >= 3,
+        _ => true,
+    }
+}
+
+/// Applies an SGR sequence's parameters. 256-color and RGB colors (`38;5;n`, `48;2;r;g;b`)
+/// and backgrounds are skipped whole.
+fn apply_sgr(st: &mut AnsiState, params: &str) {
+    let codes: Vec<u32> = params.split(';').map(|s| s.parse().unwrap_or(0)).collect();
+    let mut i = 0;
+    while i < codes.len() {
+        match codes[i] {
+            0 => (st.color, st.bold) = (None, false),
+            1 => st.bold = true,
+            22 => st.bold = false,
+            39 => st.color = None,
+            38 | 48 => {
+                i += match codes.get(i + 1) {
+                    Some(5) => 2,
+                    Some(2) => 4,
+                    _ => 0,
+                };
+            }
+            c => {
+                if let Some(col) = ansi_color(c) {
+                    st.color = Some(col);
+                }
+            }
+        }
+        i += 1;
+    }
 }
 
 impl Transcript {
+    /// Appends a chunk of `stream` output, parsing its escape sequences.
+    pub fn push(&mut self, stream: &str, text: &str) {
+        let (idx, base) = stream_color(stream);
+        if self.lines.is_empty() {
+            self.lines.push(Line::default());
+        }
+        for c in text.chars() {
+            let st = &mut self.states[idx];
+            if let Some(esc) = st.esc.as_mut() {
+                esc.push(c);
+                if esc_done(esc) {
+                    let esc = st.esc.take().unwrap_or_default();
+                    if let Some(params) = esc
+                        .strip_prefix("\u{1b}[")
+                        .and_then(|e| e.strip_suffix('m'))
+                    {
+                        apply_sgr(st, params);
+                    }
+                } else if esc.len() > 64 {
+                    st.esc = None;
+                }
+                continue;
+            }
+            if std::mem::take(&mut st.cr) && c != '\n' {
+                // A lone carriage return rewrites the line (a progress bar).
+                if let Some(line) = self.lines.last_mut() {
+                    self.chars -= line.spans.iter().map(|s| s.text.len()).sum::<usize>();
+                    line.spans.clear();
+                }
+            }
+            let st = &mut self.states[idx];
+            match c {
+                '\u{1b}' => st.esc = Some(c.to_string()),
+                '\r' => st.cr = true,
+                '\n' => self.lines.push(Line::default()),
+                c if c.is_control() && c != '\t' => {}
+                c => {
+                    let (color, bold) = (st.color.unwrap_or(base), st.bold);
+                    let line = self.lines.last_mut().expect("a line");
+                    match line.spans.last_mut() {
+                        Some(span) if span.color == color && span.bold == bold => {
+                            span.text.push(c);
+                        }
+                        _ => line.spans.push(Span {
+                            text: c.to_string(),
+                            color,
+                            bold,
+                        }),
+                    }
+                    self.chars += c.len_utf8();
+                }
+            }
+        }
+        if self.chars > MAX_VIEW_CHARS {
+            let mut drop = 0;
+            while self.chars > MAX_VIEW_CHARS && drop + 1 < self.lines.len() {
+                self.chars -= self.lines[drop]
+                    .spans
+                    .iter()
+                    .map(|s| s.text.len())
+                    .sum::<usize>();
+                drop += 1;
+            }
+            self.lines.drain(..drop);
+            self.cleared_from = self.cleared_from.saturating_sub(drop);
+            self.truncated = true;
+        }
+        self.rev += 1;
+    }
+
     /// Adds a fetch's chunks (those from `next_seq` on).
     fn merge(&mut self, detail: Detail) {
         if detail.truncated {
@@ -155,30 +312,50 @@ impl Transcript {
         }
         for chunk in detail.chunks {
             if chunk.seq >= self.next_seq {
-                self.chunks.push(chunk);
+                self.push(&chunk.stream, &chunk.text);
+                self.next_seq = chunk.seq + 1;
             }
         }
         self.next_seq = self.next_seq.max(detail.next_seq);
-        let mut chars: usize = self.chunks.iter().map(|c| c.text.len()).sum();
-        while chars > MAX_VIEW_CHARS && self.chunks.len() > 1 {
-            chars -= self.chunks.remove(0).text.len();
-            self.truncated = true;
-        }
         if !detail.summary.running {
             self.complete = true;
         }
     }
 
-    fn visible(&self) -> impl Iterator<Item = &Chunk> {
-        self.chunks.iter().filter(|c| c.seq >= self.cleared_before)
+    /// Hides what is shown so far; new output shows below.
+    pub fn clear_view(&mut self) {
+        if self.lines.last().is_some_and(|l| !l.is_empty()) {
+            self.lines.push(Line::default());
+        }
+        self.cleared_from = self.lines.len().saturating_sub(1);
+        self.rev += 1;
     }
 
-    /// The shown output as plain text (ANSI codes removed), for copy.
+    /// The shown lines, without the empty line a trailing newline leaves.
+    pub fn visible(&self) -> &[Line] {
+        let from = self.cleared_from.min(self.lines.len());
+        let mut to = self.lines.len();
+        if to > from && self.lines[to - 1].is_empty() {
+            to -= 1;
+        }
+        &self.lines[from..to]
+    }
+
+    /// The shown output as plain text, for copy.
     pub fn plain_text(&self) -> String {
         self.visible()
-            .flat_map(|c| ansi_spans(&c.text))
-            .map(|s| s.text)
-            .collect()
+            .iter()
+            .map(Line::text)
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    /// Find matches in the shown lines.
+    pub fn count_matches(&self, find: &str) -> usize {
+        self.visible()
+            .iter()
+            .map(|l| find_ranges(&l.text(), find).len())
+            .sum()
     }
 }
 
@@ -203,6 +380,8 @@ pub struct TerminalTabState {
     detail_inflight: bool,
     listed_at: Option<Instant>,
     detailed_at: Option<Instant>,
+    /// `((session, find, transcript rev), count)`.
+    find_count: Option<((String, String, u64), usize)>,
 }
 
 fn spawn<T: Send + 'static>(
@@ -303,28 +482,36 @@ impl TerminalTabState {
             });
         }
         ctx.request_repaint_after(list_every);
-
-        if !visible {
-            return;
+        if visible && self.selected.is_some() {
+            ctx.request_repaint_after(DETAIL);
         }
-        let Some(id) = self.selected.clone() else {
+
+        let Some((id, since)) = self.detail_due(visible) else {
             return;
         };
-        let done = self.transcripts.get(&id).is_some_and(|t| t.complete);
-        if done || self.detail_inflight || self.detailed_at.is_some_and(|t| t.elapsed() < DETAIL) {
-            if !done {
-                ctx.request_repaint_after(DETAIL);
-            }
-            return;
-        }
         self.detail_inflight = true;
         self.detailed_at = Some(Instant::now());
-        let since = self.transcripts.get(&id).map_or(0, |t| t.next_seq);
         spawn(ctx, &self.detail_slot, move || {
             let res = get(&format!("/{id}?since={since}"))
                 .and_then(|v| serde_json::from_value::<Detail>(v).map_err(|e| e.to_string()));
             (id, res)
         });
+    }
+
+    /// The selected session's output is due a fetch: the tab shows, the session can still
+    /// change, and the last fetch is [`DETAIL`] old. Returns `(id, since)`.
+    fn detail_due(&self, visible: bool) -> Option<(String, u64)> {
+        if !visible || self.detail_inflight {
+            return None;
+        }
+        let id = self.selected.clone()?;
+        let transcript = self.transcripts.get(&id);
+        if transcript.is_some_and(|t| t.complete)
+            || self.detailed_at.is_some_and(|t| t.elapsed() < DETAIL)
+        {
+            return None;
+        }
+        Some((id, transcript.map_or(0, |t| t.next_seq)))
     }
 
     /// Keeps the selection on a listed session: a waiting one first, else the newest.
@@ -404,7 +591,7 @@ impl TerminalTabState {
 #[derive(Debug, Clone, PartialEq)]
 pub struct Span {
     pub text: String,
-    pub color: Option<Color32>,
+    pub color: Color32,
     pub bold: bool,
 }
 
@@ -422,85 +609,6 @@ fn ansi_color(code: u32) -> Option<Color32> {
     })
 }
 
-/// Splits `text` into styled spans from its SGR color codes, dropping every other escape
-/// sequence and carriage-return overwrites' control bytes.
-pub fn ansi_spans(text: &str) -> Vec<Span> {
-    let mut spans = Vec::new();
-    let mut cur = Span {
-        text: String::new(),
-        color: None,
-        bold: false,
-    };
-    let mut chars = text.chars().peekable();
-    while let Some(c) = chars.next() {
-        if c != '\u{1b}' {
-            if c == '\r' && chars.peek() != Some(&'\n') {
-                continue;
-            }
-            if c.is_control() && c != '\n' && c != '\t' {
-                continue;
-            }
-            cur.text.push(c);
-            continue;
-        }
-        match chars.next() {
-            Some('[') => {
-                let mut params = String::new();
-                let mut fin = None;
-                for p in chars.by_ref() {
-                    if ('@'..='~').contains(&p) {
-                        fin = Some(p);
-                        break;
-                    }
-                    params.push(p);
-                }
-                if fin != Some('m') {
-                    continue;
-                }
-                let (mut color, mut bold) = (cur.color, cur.bold);
-                let codes: Vec<u32> = params.split(';').map(|s| s.parse().unwrap_or(0)).collect();
-                for code in codes {
-                    match code {
-                        0 => (color, bold) = (None, false),
-                        1 => bold = true,
-                        22 => bold = false,
-                        39 => color = None,
-                        c => {
-                            if let Some(col) = ansi_color(c) {
-                                color = Some(col);
-                            }
-                        }
-                    }
-                }
-                if (color, bold) != (cur.color, cur.bold) {
-                    let next = Span {
-                        text: String::new(),
-                        color,
-                        bold,
-                    };
-                    let done = std::mem::replace(&mut cur, next);
-                    if !done.text.is_empty() {
-                        spans.push(done);
-                    }
-                }
-            }
-            // OSC: up to BEL or ST.
-            Some(']') => {
-                while let Some(p) = chars.next() {
-                    if p == '\u{7}' || (p == '\u{1b}' && chars.next_if_eq(&'\\').is_some()) {
-                        break;
-                    }
-                }
-            }
-            _ => {}
-        }
-    }
-    if !cur.text.is_empty() {
-        spans.push(cur);
-    }
-    spans
-}
-
 /// Quick answers for a prompt's offered choices, as `(label, input)`.
 pub fn quick_choices(prompt: &str) -> Vec<(&'static str, &'static str)> {
     let lower = prompt.to_ascii_lowercase();
@@ -513,67 +621,78 @@ pub fn quick_choices(prompt: &str) -> Vec<(&'static str, &'static str)> {
     }
 }
 
-/// Case-insensitive match ranges of `needle` in `hay` (byte offsets into `hay`).
+/// Case-insensitive match ranges of `needle` in `hay`, as byte offsets into `hay`. Compares
+/// one lower-case character per character, so a letter whose lower case is longer (İ)
+/// still matches.
 pub fn find_ranges(hay: &str, needle: &str) -> Vec<std::ops::Range<usize>> {
+    let fold = |c: char| c.to_lowercase().next().unwrap_or(c);
+    let needle: Vec<char> = needle.chars().map(fold).collect();
     if needle.is_empty() {
         return Vec::new();
     }
-    let lower_hay = hay.to_lowercase();
-    let lower_needle = needle.to_lowercase();
-    // Lower-casing can change byte lengths; only match where it did not.
-    if lower_hay.len() != hay.len() {
-        return Vec::new();
-    }
-    lower_hay
-        .match_indices(&lower_needle)
-        .map(|(i, m)| i..i + m.len())
-        .collect()
-}
-
-/// The output as one layout job: stderr in rose, input muted, ANSI colors kept, find
-/// matches highlighted. Returns the job and the match count.
-fn output_job(t: &Tokens, transcript: &Transcript, find: &str) -> (LayoutJob, usize) {
-    let font = FontId::monospace(12.0);
-    let mut job = LayoutJob::default();
-    let mut matches = 0;
-    for chunk in transcript.visible() {
-        let base = match chunk.stream.as_str() {
-            "stderr" => palette::ROSE_TEXT,
-            "input" => palette::TEXT_MUTED,
-            _ => palette::CODE_TEXT,
-        };
-        for span in ansi_spans(&chunk.text) {
-            let color = span.color.unwrap_or(base);
-            let color = if span.bold {
-                color.gamma_multiply(1.15)
-            } else {
-                color
-            };
-            let ranges = find_ranges(&span.text, find);
-            matches += ranges.len();
-            let mut at = 0;
-            for r in ranges
-                .iter()
-                .cloned()
-                .chain(std::iter::once(span.text.len()..span.text.len()))
-            {
-                if r.start > at {
-                    job.append(
-                        &span.text[at..r.start],
-                        0.0,
-                        TextFormat::simple(font.clone(), color),
-                    );
-                }
-                if r.end > r.start {
-                    let mut fmt = TextFormat::simple(font.clone(), t.ink);
-                    fmt.background = palette::AMBER_TINT_HI;
-                    job.append(&span.text[r.clone()], 0.0, fmt);
-                }
-                at = r.end;
-            }
+    let hay_chars: Vec<(usize, char)> = hay.char_indices().map(|(i, c)| (i, fold(c))).collect();
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i + needle.len() <= hay_chars.len() {
+        if needle
+            .iter()
+            .enumerate()
+            .all(|(k, c)| hay_chars[i + k].1 == *c)
+        {
+            let end = hay_chars
+                .get(i + needle.len())
+                .map_or(hay.len(), |(at, _)| *at);
+            out.push(hay_chars[i].0..end);
+            i += needle.len();
+        } else {
+            i += 1;
         }
     }
-    (job, matches)
+    out
+}
+
+/// One line as a layout job, find matches highlighted.
+fn line_job(line: &Line, find: &str, ink: Color32) -> LayoutJob {
+    let font = FontId::monospace(12.0);
+    let mut job = LayoutJob::default();
+    let text = line.text();
+    let ranges = find_ranges(&text, find);
+    let mut at = 0;
+    for span in &line.spans {
+        let start = at;
+        let end = at + span.text.len();
+        at = end;
+        let color = if span.bold {
+            span.color.gamma_multiply(1.15)
+        } else {
+            span.color
+        };
+        // Cut the span where matches begin and end.
+        let mut cuts = vec![start, end];
+        for r in &ranges {
+            for x in [r.start, r.end] {
+                if x > start && x < end {
+                    cuts.push(x);
+                }
+            }
+        }
+        cuts.sort_unstable();
+        cuts.dedup();
+        for w in cuts.windows(2) {
+            let piece = &text[w[0]..w[1]];
+            let hit = ranges.iter().any(|r| r.start <= w[0] && w[1] <= r.end);
+            let mut fmt = TextFormat::simple(font.clone(), if hit { ink } else { color });
+            if hit {
+                fmt.background = palette::AMBER_TINT_HI;
+            }
+            job.append(piece, 0.0, fmt);
+        }
+    }
+    if job.text.is_empty() {
+        // An empty line keeps its row height.
+        job.append(" ", 0.0, TextFormat::simple(font, ink));
+    }
+    job
 }
 
 /// Paints a status dot.
@@ -664,8 +783,11 @@ pub fn show(ui: &mut Ui, t: &Tokens, state: &mut TerminalTabState) {
                 .on_hover_text("Clear this view (the session keeps its output)")
                 .clicked()
             {
-                let tr = state.transcripts.entry(session.id.clone()).or_default();
-                tr.cleared_before = tr.next_seq;
+                state
+                    .transcripts
+                    .entry(session.id.clone())
+                    .or_default()
+                    .clear_view();
             }
             if widgets::themed_ghost_button(ui, t, "Copy", true)
                 .on_hover_text("Copy the shown output")
@@ -697,17 +819,25 @@ pub fn show(ui: &mut Ui, t: &Tokens, state: &mut TerminalTabState) {
     if hovered && ui.input(|i| i.modifiers.command && i.key_pressed(egui::Key::F)) {
         state.find_open = true;
     }
-    let transcript = state
-        .transcripts
-        .get(&session.id)
-        .cloned()
-        .unwrap_or_default();
     let find = if state.find_open {
-        state.find.as_str()
+        state.find.clone()
     } else {
-        ""
+        String::new()
     };
-    let (job, matches) = output_job(t, &transcript, find);
+    // Counted only when the find text or the output changed.
+    let matches = {
+        let empty = Transcript::default();
+        let tr = state.transcripts.get(&session.id).unwrap_or(&empty);
+        let key = (session.id.clone(), find.clone(), tr.rev);
+        match &state.find_count {
+            Some((k, n)) if *k == key => *n,
+            _ => {
+                let n = tr.count_matches(&find);
+                state.find_count = Some((key, n));
+                n
+            }
+        }
+    };
     if state.find_open {
         ui.add_space(4.0);
         ui.horizontal(|ui| {
@@ -731,32 +861,44 @@ pub fn show(ui: &mut Ui, t: &Tokens, state: &mut TerminalTabState) {
     }
     ui.add_space(6.0);
 
-    // Output, pinned to the bottom while new output arrives.
+    // Output, pinned to the bottom while new output arrives. Only the rows in view are
+    // laid out, so a long log costs no more per frame than a short one.
     let input_h = if session.running { 74.0 } else { 0.0 };
+    let empty = Transcript::default();
+    let transcript = state.transcripts.get(&session.id).unwrap_or(&empty);
+    if transcript.truncated {
+        ui.label(
+            RichText::new("Older output was dropped.")
+                .size(11.0)
+                .color(t.muted),
+        );
+    }
     let out_h = (ui.available_height() - input_h).max(80.0);
+    let lines = transcript.visible();
+    let row_h = ui.fonts(|f| f.row_height(&FontId::monospace(12.0)));
     egui::Frame::NONE
         .fill(palette::INSET_BG)
         .corner_radius(palette::R_CTRL)
         .inner_margin(egui::Margin::symmetric(8, 6))
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
+            if lines.is_empty() {
+                ui.label(RichText::new("No output yet.").size(12.0).color(t.muted));
+                return;
+            }
             egui::ScrollArea::both()
                 .id_salt(("terminal_output", &session.id))
                 .max_height(out_h - 12.0)
                 .auto_shrink([false, false])
                 .stick_to_bottom(true)
-                .show(ui, |ui| {
-                    if transcript.truncated {
-                        ui.label(
-                            RichText::new("Older output was dropped.")
-                                .size(11.0)
-                                .color(t.muted),
+                .show_rows(ui, row_h, lines.len(), |ui, rows| {
+                    ui.spacing_mut().item_spacing.y = 0.0;
+                    for line in &lines[rows] {
+                        ui.add(
+                            egui::Label::new(line_job(line, &find, t.ink))
+                                .selectable(true)
+                                .extend(),
                         );
-                    }
-                    if transcript.visible().next().is_none() {
-                        ui.label(RichText::new("No output yet.").size(12.0).color(t.muted));
-                    } else {
-                        ui.add(egui::Label::new(job).selectable(true).extend());
                     }
                 });
         });
@@ -894,34 +1036,75 @@ mod tests {
         assert_eq!(state.attention(), Some(Status::NeedsYou));
     }
 
+    fn lines(tr: &Transcript) -> Vec<String> {
+        tr.visible().iter().map(Line::text).collect()
+    }
+
     #[test]
     fn ansi_colors_become_spans_and_other_escapes_vanish() {
-        let spans = ansi_spans("ok \u{1b}[31merr\u{1b}[0m done\u{1b}[2K\r\n");
+        let mut tr = Transcript::default();
+        tr.push("stdout", "ok \u{1b}[31merr\u{1b}[0m done\u{1b}[2K\r\n");
+        let base = palette::CODE_TEXT;
         assert_eq!(
-            spans,
+            tr.lines[0].spans,
             vec![
                 Span {
                     text: "ok ".into(),
-                    color: None,
+                    color: base,
                     bold: false
                 },
                 Span {
                     text: "err".into(),
-                    color: Some(palette::ROSE_TEXT),
+                    color: palette::ROSE_TEXT,
                     bold: false
                 },
                 Span {
-                    text: " done\n".into(),
-                    color: None,
+                    text: " done".into(),
+                    color: base,
                     bold: false
                 },
             ]
         );
-        let plain: String = ansi_spans("\u{1b}]0;title\u{7}a\u{1b}[1;32mb\u{1b}[22mc\rd")
-            .into_iter()
-            .map(|s| s.text)
-            .collect();
-        assert_eq!(plain, "abcd");
+        let mut tr = Transcript::default();
+        tr.push(
+            "stdout",
+            "\u{1b}]0;title\u{7}a\u{1b}[1;32mb\u{1b}[22mc\u{1b}(Bd\n",
+        );
+        assert_eq!(lines(&tr), vec!["abcd"]);
+        // stderr is rose and input muted unless a code says otherwise.
+        tr.push("stderr", "warn\n");
+        assert_eq!(tr.lines[1].spans[0].color, palette::ROSE_TEXT);
+    }
+
+    #[test]
+    fn escapes_and_colors_survive_chunk_boundaries() {
+        let mut tr = Transcript::default();
+        tr.push("stdout", "ok \u{1b}[3");
+        tr.push("stdout", "1mred");
+        tr.push("stdout", " still\u{1b}[0m\n");
+        assert_eq!(lines(&tr), vec!["ok red still"]);
+        assert_eq!(tr.lines[0].spans[1].color, palette::ROSE_TEXT);
+        assert_eq!(tr.lines[0].spans[1].text, "red still");
+        // 256-color and background parameters are skipped whole.
+        let mut tr = Transcript::default();
+        tr.push(
+            "stdout",
+            "\u{1b}[38;5;31mx\u{1b}[48;5;32my\u{1b}[38;2;1;2;3mz\n",
+        );
+        assert!(tr.lines[0]
+            .spans
+            .iter()
+            .all(|s| s.color == palette::CODE_TEXT));
+        assert_eq!(lines(&tr), vec!["xyz"]);
+    }
+
+    #[test]
+    fn a_lone_carriage_return_rewrites_the_line() {
+        let mut tr = Transcript::default();
+        tr.push("stdout", "10%\r50%\r");
+        tr.push("stdout", "100%\r");
+        tr.push("stdout", "\ndone\r\n");
+        assert_eq!(lines(&tr), vec!["100%", "done"]);
     }
 
     #[test]
@@ -987,18 +1170,12 @@ mod tests {
                 selected: Some("t2".into()),
                 ..Default::default()
             };
-            state.transcripts.insert(
-                "t2".into(),
-                Transcript {
-                    chunks: vec![Chunk {
-                        seq: 0,
-                        stream: "stdout".into(),
-                        text: "\u{1b}[32mloading key\u{1b}[0m\nEnter passphrase:".into(),
-                    }],
-                    next_seq: 1,
-                    ..Default::default()
-                },
+            let mut tr = Transcript::default();
+            tr.push(
+                "stdout",
+                "\u{1b}[32mloading key\u{1b}[0m\nEnter passphrase:",
             );
+            state.transcripts.insert("t2".into(), tr);
             let texts = texts_at(width, &mut state);
             let has = |want: &str| texts.iter().any(|(s, _)| s.contains(want));
             for want in [
@@ -1051,6 +1228,11 @@ mod tests {
     #[test]
     fn find_is_case_insensitive() {
         assert_eq!(find_ranges("Error: error", "ERROR"), vec![0..5, 7..12]);
+        // A letter whose lower case is longer still matches, at the right bytes.
+        assert_eq!(find_ranges("\u{130}stanbul ok", "istanbul"), vec![0..9]);
+        let mut tr = Transcript::default();
+        tr.push("stdout", "err\u{1b}[31mor\u{1b}[0m\nERROR\n");
+        assert_eq!(tr.count_matches("error"), 2, "a match across spans counts");
         assert!(find_ranges("abc", "").is_empty());
     }
 
@@ -1068,13 +1250,56 @@ mod tests {
             next_seq: next,
             truncated: false,
         };
-        tr.merge(detail(vec![chunk(0, "a"), chunk(1, "b")], 2, true));
+        tr.merge(detail(vec![chunk(0, "a"), chunk(1, "b\n")], 2, true));
         // A refetch that overlaps adds only what is new.
-        tr.merge(detail(vec![chunk(1, "b"), chunk(2, "c")], 3, true));
-        assert_eq!(tr.plain_text(), "abc");
-        tr.cleared_before = tr.next_seq;
-        tr.merge(detail(vec![chunk(3, "d")], 4, false));
+        tr.merge(detail(vec![chunk(1, "b\n"), chunk(2, "c\n")], 3, true));
+        assert_eq!(tr.plain_text(), "ab\nc");
+        tr.clear_view();
+        assert!(tr.visible().is_empty());
+        tr.merge(detail(vec![chunk(3, "d\n")], 4, false));
         assert_eq!(tr.plain_text(), "d");
         assert!(tr.complete);
+    }
+
+    #[test]
+    fn output_is_fetched_only_while_the_tab_shows_and_select_clears_the_input() {
+        let mut state = TerminalTabState {
+            sessions: vec![summary(true, false, None)],
+            selected: Some("t1".into()),
+            ..Default::default()
+        };
+        assert_eq!(state.detail_due(false), None);
+        assert_eq!(state.detail_due(true), Some(("t1".into(), 0)));
+        state.transcripts.entry("t1".into()).or_default().complete = true;
+        assert_eq!(
+            state.detail_due(true),
+            None,
+            "an ended session is not refetched"
+        );
+        state.input = "half typed".into();
+        state.select("t2");
+        assert!(state.input.is_empty());
+    }
+
+    /// A long log lays out only the rows in view.
+    #[test]
+    fn a_long_log_renders_only_its_visible_rows() {
+        let mut tr = Transcript::default();
+        for i in 0..20_000 {
+            tr.push("stdout", &format!("\u{1b}[32mline {i}\u{1b}[0m\n"));
+        }
+        let mut state = TerminalTabState {
+            sessions: vec![summary(true, false, None)],
+            selected: Some("t1".into()),
+            ..Default::default()
+        };
+        state.transcripts.insert("t1".into(), tr);
+        let texts = texts_at(390.0, &mut state);
+        let rows = texts.iter().filter(|(s, _)| s.starts_with("line ")).count();
+        assert!(rows > 0 && rows < 200, "{rows} rows laid out");
+        assert!(
+            texts.iter().any(|(s, _)| s == "line 19999"),
+            "pinned to the bottom"
+        );
     }
 }
