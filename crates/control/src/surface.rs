@@ -293,6 +293,10 @@ async fn handle_conn(
         let sub = with_query(sub, query);
         return proxy_host(&mut stream, method_of(&req), &sub, body_of(&raw)).await;
     }
+    if let Some(sub) = terminal_subpath(path) {
+        let sub = with_query(sub, query);
+        return proxy_host(&mut stream, method_of(&req), &sub, body_of(&raw)).await;
+    }
     if path == "/api/debug/lease" && method_of(&req) == "GET" {
         let lease_arc = Arc::clone(&state.lock().await.debugger_lease);
         let body = lease_arc
@@ -463,6 +467,12 @@ fn index_status_subpath(path: &str) -> Option<&str> {
 /// containing `/` reach the host intact.
 fn facts_subpath(path: &str) -> Option<&str> {
     (path == "/api/facts" || path.starts_with("/api/facts/")).then(|| &path["/api".len()..])
+}
+
+/// Host route for a `/api/terminal/sessions*` request (#293).
+fn terminal_subpath(path: &str) -> Option<&str> {
+    (path == "/api/terminal/sessions" || path.starts_with("/api/terminal/sessions/"))
+        .then(|| &path["/api".len()..])
 }
 
 fn export_files_rev(path: &str) -> Option<u32> {
@@ -2342,6 +2352,7 @@ mod tests {
         assert_eq!(index_status_subpath("/api/facts"), None);
     }
 
+    #[test]
     fn facts_routes_map_to_host_paths_verbatim() {
         assert_eq!(facts_subpath("/api/facts"), Some("/facts"));
         assert_eq!(facts_subpath("/api/facts/rescan"), Some("/facts/rescan"));
@@ -2350,6 +2361,11 @@ mod tests {
             Some("/facts/items/rule%3Acursor%3A.cursor%2Frules%2Fa.mdc")
         );
         assert_eq!(facts_subpath("/api/factsheet"), None);
+        assert_eq!(
+            terminal_subpath("/api/terminal/sessions/t3/input"),
+            Some("/terminal/sessions/t3/input")
+        );
+        assert_eq!(terminal_subpath("/api/terminal/sessionsx"), None);
         assert_eq!(facts_subpath("/api/chat"), None);
     }
 

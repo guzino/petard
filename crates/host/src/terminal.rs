@@ -13,9 +13,11 @@
 //! and the hooks path, and ends with an empty credential helper. GitHub env
 //! tokens are removed from every child, and tool output is scrubbed.
 
+use crate::terminal_session::{Exit, Session, Settled, StopOnDrop, Store, Stream};
 use anyhow::{anyhow, bail, Context, Result};
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::io::AsyncReadExt;
 use tokio::process::Command;
@@ -32,7 +34,7 @@ pub fn tool_schema() -> Value {
         "type": "function",
         "function": {
             "name": TOOL_NAME,
-            "description": "Run a shell command in the sandbox VM and return stdout, stderr, and the exit code. Working directory defaults to the project root. Use it when you need a terminal. There is no command allowlist. A single git fetch, pull, push, clone, ls-remote, or submodule command uses the host GitHub session for that command.",
+            "description": "Run a shell command in the sandbox VM and return stdout, stderr, and the exit code. Working directory defaults to the project root. Use it when you need a terminal. There is no command allowlist. A single git fetch, pull, push, clone, ls-remote, or submodule command uses the host GitHub session for that command. Stdin stays open: a command that stops on an input prompt returns waiting_for_input with a session_id, and you answer it with terminal_input. Redirect stdin (`< /dev/null`) for a command that should read nothing.",
             "parameters": {
                 "type": "object",
                 "properties": {
@@ -55,10 +57,14 @@ pub fn tool_schema() -> Value {
     })
 }
 
+/// Runs one command. With `sessions`, it runs as a live session (#293): stdin stays open,
+/// and a command that stops on an input prompt returns `waiting_for_input` while it keeps
+/// running. Without (a sweep), stdin is closed and the call waits for the exit.
 pub async fn run_tool(
     project_root: &Path,
     args: &Value,
     auth: Option<&crate::mount::CloneAuth>,
+    sessions: Option<&Arc<Store>>,
 ) -> Result<Value> {
     let command = args
         .get("command")
@@ -81,8 +87,13 @@ pub async fn run_tool(
         }
         None => shell(command),
     };
+    let stdin = if sessions.is_some() {
+        std::process::Stdio::piped()
+    } else {
+        std::process::Stdio::null()
+    };
     cmd.current_dir(&cwd)
-        .stdin(std::process::Stdio::null())
+        .stdin(stdin)
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped())
         .kill_on_drop(true);
@@ -119,48 +130,101 @@ pub async fn run_tool(
         .spawn()
         .with_context(|| format!("spawn terminal command in {}", cwd.display()))?;
     let group = child.id();
+    let secrets = secrets_to_scrub(auth);
+    let session = sessions.map(|store| {
+        let session = Arc::new(Session::new(
+            store.next_id(),
+            project_root,
+            command.to_string(),
+            cwd.display().to_string(),
+            group,
+            child.stdin.take(),
+            secrets.clone(),
+        ));
+        store.insert(Arc::clone(&session));
+        session
+    });
+    let tee = |stream| {
+        session.as_ref().map(|s| {
+            s.reader_started();
+            (Arc::clone(s), stream)
+        })
+    };
     let stdout_sink = Captured::default();
     let stderr_sink = Captured::default();
-    let stdout_task = tokio::spawn(read_pipe(child.stdout.take(), stdout_sink.clone()));
-    let stderr_task = tokio::spawn(read_pipe(child.stderr.take(), stderr_sink.clone()));
+    let stdout_task = tokio::spawn(read_pipe(
+        child.stdout.take(),
+        stdout_sink.clone(),
+        tee(Stream::Out),
+    ));
+    let stderr_task = tokio::spawn(read_pipe(
+        child.stderr.take(),
+        stderr_sink.clone(),
+        tee(Stream::Err),
+    ));
 
-    let wait = timeout(limit, child.wait()).await;
-    let (code, timed_out) = match wait {
-        Ok(status) => {
-            let status = status.context("wait terminal command")?;
-            (status.code().unwrap_or(1), false)
+    let mut stopped = false;
+    let (code, timed_out) = match &session {
+        None => {
+            let out = wait_child(child, limit, group).await?;
+            drop(ask);
+            out
         }
-        Err(_) => {
-            kill_process_group(group);
-            child.start_kill().ok();
-            let _ = child.wait().await;
-            (-1, true)
+        Some(session) => {
+            // The process outlives this call when it stops on a prompt, so a task owns it.
+            let waiter = Arc::clone(session);
+            tokio::spawn(async move {
+                let (code, timed_out) = wait_child(child, limit, group).await.unwrap_or((1, false));
+                drop(ask);
+                waiter.finish(Exit {
+                    code,
+                    timed_out,
+                    stopped: false,
+                });
+            });
+            let mut guard = StopOnDrop::new(Arc::clone(session));
+            match session.settle().await {
+                Settled::Prompt(prompt) => {
+                    guard.disarm();
+                    return Ok(crate::terminal_session::waiting_json(session, &prompt, 0));
+                }
+                Settled::Exited(exit) => {
+                    stopped = exit.stopped;
+                    (exit.code, exit.timed_out)
+                }
+            }
         }
     };
-    drop(ask);
     // Processes the command left running inherit its stdout/stderr and keep them open, so
     // the readers can wait forever for end-of-file. Stop collecting after a short grace.
     let output_held_open = !drain_readers(stdout_task, stderr_task, OUTPUT_GRACE).await;
     let (stdout, stdout_byte_cap) = stdout_sink.take();
     let (stderr, stderr_byte_cap) = stderr_sink.take();
-    let secrets = secrets_to_scrub(auth);
     let (stdout, stdout_truncated) = finish_output(stdout, stdout_byte_cap, &secrets);
     let (stderr, stderr_truncated) = finish_output(stderr, stderr_byte_cap, &secrets);
     let command = scrub_secrets(command, &secrets);
     let mut notes = Vec::new();
     if timed_out {
         notes.push(format!(
-            "terminal command timed out after {}s; its process group was killed",
-            limit.as_secs()
+            "terminal command timed out after {}s; its process group was killed{}",
+            limit.as_secs(),
+            if session.is_some() {
+                " (if it was reading stdin without a prompt, redirect it from /dev/null)"
+            } else {
+                ""
+            }
         ));
+    }
+    if stopped {
+        notes.push("terminal command was stopped from the Terminal tab".to_owned());
     }
     if output_held_open {
         notes.push(OUTPUT_HELD_OPEN_NOTE.to_owned());
     }
     let stderr = append_notes(stderr, &notes);
 
-    Ok(json!({
-        "ok": code == 0 && !timed_out,
+    let mut out = json!({
+        "ok": code == 0 && !timed_out && !stopped,
         "command": command,
         "cwd": cwd.display().to_string(),
         "exit_code": code,
@@ -171,7 +235,32 @@ pub async fn run_tool(
         "timed_out": timed_out,
         "output_held_open": output_held_open,
         "duration_ms": started.elapsed().as_millis() as u64,
-    }))
+    });
+    if let Some(session) = &session {
+        out["session_id"] = json!(session.id);
+    }
+    Ok(out)
+}
+
+/// Waits for the command, killing its process group at `limit`. Returns the exit code and
+/// whether it timed out.
+async fn wait_child(
+    mut child: tokio::process::Child,
+    limit: Duration,
+    group: Option<u32>,
+) -> Result<(i32, bool)> {
+    match timeout(limit, child.wait()).await {
+        Ok(status) => {
+            let status = status.context("wait terminal command")?;
+            Ok((status.code().unwrap_or(1), false))
+        }
+        Err(_) => {
+            kill_process_group(group);
+            child.start_kill().ok();
+            let _ = child.wait().await;
+            Ok((-1, true))
+        }
+    }
 }
 
 /// How long to keep reading output after the command's shell has exited.
@@ -217,7 +306,7 @@ async fn drain_readers(
 /// SIGKILL to the command's process group (it was spawned as the group leader), so
 /// background jobs and build children do not outlive a timeout.
 #[cfg(unix)]
-fn kill_process_group(group: Option<u32>) {
+pub(crate) fn kill_process_group(group: Option<u32>) {
     use nix::sys::signal::{killpg, Signal};
     use nix::unistd::Pid;
     if let Some(id) = group.and_then(|id| i32::try_from(id).ok()) {
@@ -228,7 +317,7 @@ fn kill_process_group(group: Option<u32>) {
 /// Windows has no process groups: `taskkill /T /F` ends the command's whole process tree
 /// (cmd.exe and what it started), so a child such as `ping` cannot keep the pipes open.
 #[cfg(windows)]
-fn kill_process_group(group: Option<u32>) {
+pub(crate) fn kill_process_group(group: Option<u32>) {
     use std::os::windows::process::CommandExt;
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
     if let Some(pid) = group {
@@ -248,7 +337,7 @@ fn kill_process_group(group: Option<u32>) {
 }
 
 #[cfg(not(any(unix, windows)))]
-fn kill_process_group(_group: Option<u32>) {}
+pub(crate) fn kill_process_group(_group: Option<u32>) {}
 
 /// One PATH git network command. Credential helpers, includes, fsmonitor, and
 /// the hooks path are already overridden.
@@ -589,13 +678,37 @@ impl Captured {
     }
 }
 
-async fn read_pipe<R>(pipe: Option<R>, sink: Captured)
+/// Marks a session's reader finished however the reader ends, aborted included.
+struct ReaderDone(Arc<Session>);
+
+impl Drop for ReaderDone {
+    fn drop(&mut self) {
+        self.0.reader_finished();
+    }
+}
+
+/// The longest valid UTF-8 prefix of `pending`, removed from it; a split character waits
+/// for the next chunk.
+fn take_utf8(pending: &mut Vec<u8>) -> String {
+    let valid = match std::str::from_utf8(pending) {
+        Ok(_) => pending.len(),
+        Err(e) if e.error_len().is_none() => e.valid_up_to(),
+        Err(_) => pending.len(),
+    };
+    let text = String::from_utf8_lossy(&pending[..valid]).into_owned();
+    pending.drain(..valid);
+    text
+}
+
+async fn read_pipe<R>(pipe: Option<R>, sink: Captured, tee: Option<(Arc<Session>, Stream)>)
 where
     R: AsyncReadExt + Unpin,
 {
+    let _done = tee.as_ref().map(|(s, _)| ReaderDone(Arc::clone(s)));
     let Some(mut pipe) = pipe else {
         return;
     };
+    let mut pending = Vec::new();
     let mut chunk = [0u8; 8 * 1024];
     // Keep a few kilobytes past the byte cap so a token split by that cut is still whole
     // when finish_output scrubs, before the character limit is applied.
@@ -603,14 +716,154 @@ where
     loop {
         match pipe.read(&mut chunk).await {
             Ok(0) | Err(_) => break,
-            Ok(n) => sink.push(&chunk[..n], hard_cap),
+            Ok(n) => {
+                sink.push(&chunk[..n], hard_cap);
+                if let Some((session, stream)) = &tee {
+                    pending.extend_from_slice(&chunk[..n]);
+                    session.push(*stream, take_utf8(&mut pending));
+                }
+            }
         }
+    }
+    if let Some((session, stream)) = &tee {
+        session.push(*stream, String::from_utf8_lossy(&pending).into_owned());
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// #293: a command that stops on a prompt returns waiting_for_input and keeps running;
+    /// terminal_input answers it. A password prompt is left to a person, whose input is
+    /// not recorded.
+    #[tokio::test]
+    async fn a_prompt_waits_for_input_and_sensitive_ones_wait_for_a_person() {
+        use crate::terminal_session::run_input_tool;
+        let dir = scratch_dir("prompt");
+        let store = Arc::new(Store::default());
+        let run = |command: &'static str| {
+            let (dir, store) = (dir.clone(), Arc::clone(&store));
+            async move {
+                tokio::time::timeout(
+                    Duration::from_secs(20),
+                    run_tool(&dir, &json!({ "command": command }), None, Some(&store)),
+                )
+                .await
+                .expect("terminal tool hung on a prompt")
+                .unwrap()
+            }
+        };
+        #[cfg(windows)]
+        let (ask_name, ask_password) = (
+            "set /p PETARD_T293=Name? & call echo got %PETARD_T293%",
+            "set /p PETARD_T293P=Password: & call echo done",
+        );
+        #[cfg(not(windows))]
+        let (ask_name, ask_password) = (
+            r#"printf 'Name? '; read x; echo "got $x""#,
+            "printf 'Password: '; read x; echo done",
+        );
+
+        let out = run(ask_name).await;
+        assert_eq!(out["waiting_for_input"], true, "{out}");
+        assert_eq!(out["prompt"], "Name?", "{out}");
+        assert_eq!(out["needs_human"], Value::Null, "{out}");
+        let id = out["session_id"].as_str().unwrap().to_string();
+        let answered = tokio::time::timeout(
+            Duration::from_secs(20),
+            run_input_tool(
+                &store,
+                &dir,
+                &json!({ "session_id": id, "input": "petard" }),
+            ),
+        )
+        .await
+        .expect("terminal_input hung")
+        .unwrap();
+        assert_eq!(answered["exit_code"], 0, "{answered}");
+        assert!(
+            answered["output"].as_str().unwrap().contains("got petard"),
+            "{answered}"
+        );
+        assert_eq!(store.list(&dir)[0]["running"], false);
+
+        let out = run(ask_password).await;
+        assert_eq!(out["needs_human"], "secret", "{out}");
+        let id = out["session_id"].as_str().unwrap().to_string();
+        let refused = run_input_tool(&store, &dir, &json!({ "session_id": id, "input": "x" }))
+            .await
+            .unwrap();
+        assert_eq!(refused["ok"], false, "{refused}");
+        assert_eq!(refused["needs_human"], "secret", "{refused}");
+        // A person answers it; the transcript keeps a marker, never the input.
+        let session = store.get(&dir, &id).unwrap();
+        session.send_input("hunter2", false, false).await.unwrap();
+        let settled = tokio::time::timeout(Duration::from_secs(20), session.settle())
+            .await
+            .expect("the answered command hung");
+        assert!(matches!(settled, Settled::Exited(e) if e.code == 0));
+        let detail = session.detail(0).to_string();
+        assert!(!detail.contains("hunter2"), "{detail}");
+        assert!(detail.contains("[input provided by user]"), "{detail}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Input reaches only the prompt the command waits on: no typing ahead into a later
+    /// prompt, nothing while it runs, and a dropped call stops the command.
+    #[tokio::test]
+    async fn terminal_input_answers_one_prompt_and_stops_with_its_turn() {
+        use crate::terminal_session::run_input_tool;
+        let dir = scratch_dir("typeahead");
+        let store = Arc::new(Store::default());
+        #[cfg(windows)]
+        let command = "set /p PETARD_T293A=Name? & ping -n 30 127.0.0.1 > nul";
+        #[cfg(not(windows))]
+        let command = "printf 'Name? '; read a; sleep 30";
+        let out = tokio::time::timeout(
+            Duration::from_secs(20),
+            run_tool(&dir, &json!({ "command": command }), None, Some(&store)),
+        )
+        .await
+        .expect("hung")
+        .unwrap();
+        let id = out["session_id"].as_str().unwrap().to_string();
+        let ahead = run_input_tool(
+            &store,
+            &dir,
+            &json!({ "session_id": id, "input": "proj\ny" }),
+        )
+        .await;
+        assert!(ahead.is_err(), "a newline would type ahead: {ahead:?}");
+
+        // Answered, the command runs on; the call waiting on it is dropped (a stopped turn).
+        let args = json!({ "session_id": id, "input": "proj" });
+        let call = run_input_tool(&store, &dir, &args);
+        assert!(tokio::time::timeout(Duration::from_secs(3), call)
+            .await
+            .is_err());
+        let session = store.get(&dir, &id).unwrap();
+        let settled = tokio::time::timeout(Duration::from_secs(10), session.settle())
+            .await
+            .expect("the dropped call left its command running");
+        assert!(
+            matches!(settled, Settled::Exited(e) if e.stopped),
+            "stopped"
+        );
+        let not_waiting =
+            run_input_tool(&store, &dir, &json!({ "session_id": id, "input": "y" })).await;
+        assert!(not_waiting.is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The sweep path: stdin closed, no session.
+    async fn run_plain(
+        root: &Path,
+        args: &Value,
+        auth: Option<&crate::mount::CloneAuth>,
+    ) -> Result<Value> {
+        run_tool(root, args, auth, None).await
+    }
     use serde_json::{json, Value};
     use std::path::Path;
 
@@ -644,7 +897,7 @@ mod tests {
         let started = Instant::now();
         let out = tokio::time::timeout(
             Duration::from_secs(20),
-            run_tool(&dir, &json!({ "command": "echo before; sleep 30 &" }), None),
+            run_plain(&dir, &json!({ "command": "echo before; sleep 30 &" }), None),
         )
         .await
         .expect("terminal tool hung on a background job")
@@ -669,7 +922,7 @@ mod tests {
     async fn timeout_kills_the_whole_process_tree_on_windows() {
         let dir = scratch_dir("timeout-win");
         let started = Instant::now();
-        let out = run_tool(
+        let out = run_plain(
             &dir,
             &json!({ "command": "ping -n 30 127.0.0.1", "timeout_secs": 1 }),
             None,
@@ -691,7 +944,7 @@ mod tests {
         let started = Instant::now();
         let out = tokio::time::timeout(
             Duration::from_secs(20),
-            run_tool(
+            run_plain(
                 &dir,
                 &json!({ "command": command, "timeout_secs": 1 }),
                 None,
@@ -719,7 +972,7 @@ mod tests {
     async fn command_runs_and_stdout_comes_back() {
         let dir = std::env::temp_dir().join(format!("petard-terminal-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
-        let out = run_tool(&dir, &json!({ "command": "echo petard-terminal-ok" }), None)
+        let out = run_plain(&dir, &json!({ "command": "echo petard-terminal-ok" }), None)
             .await
             .unwrap();
         let _ = std::fs::remove_dir_all(&dir);
@@ -929,7 +1182,7 @@ mod tests {
         };
 
         clear_log(&log_path);
-        let fetched = run_tool(&dir, &json!({ "command": "git fetch origin" }), Some(&auth))
+        let fetched = run_plain(&dir, &json!({ "command": "git fetch origin" }), Some(&auth))
             .await
             .unwrap();
         assert_eq!(fetched["exit_code"], 0, "fake git should exit 0");
@@ -940,7 +1193,7 @@ mod tests {
         assert_result_clean(&fetched, secret, sentinel);
 
         clear_log(&log_path);
-        let stored = run_tool(
+        let stored = run_plain(
             &dir,
             &json!({ "command": "git -c credential.helper=store fetch origin" }),
             Some(&auth),
@@ -960,7 +1213,7 @@ mod tests {
             "rg \"git fetch\" .",
         ] {
             clear_log(&log_path);
-            let out = run_tool(&dir, &json!({ "command": command }), Some(&auth))
+            let out = run_plain(&dir, &json!({ "command": command }), Some(&auth))
                 .await
                 .unwrap();
             assert_pass(&log_text(&log_path), secret, false);
@@ -975,13 +1228,13 @@ mod tests {
         let echo_env = "echo %GITHUB_TOKEN%";
         #[cfg(not(windows))]
         let echo_env = "echo \"$GITHUB_TOKEN\"";
-        let echoed = run_tool(&dir, &json!({ "command": echo_env }), Some(&auth))
+        let echoed = run_plain(&dir, &json!({ "command": echo_env }), Some(&auth))
             .await
             .unwrap();
         assert_result_clean(&echoed, secret, sentinel);
 
         clear_log(&log_path);
-        let watched = run_tool(
+        let watched = run_plain(
             &dir,
             &json!({ "command": "git -c core.fsmonitor=/tmp/fsm.sh -c credential.https://github.com.helper=store -c include.path=/tmp/inc.gitconfig fetch origin" }),
             Some(&auth),
@@ -1003,7 +1256,7 @@ mod tests {
             path_git,
         ] {
             clear_log(&log_path);
-            let out = run_tool(&dir, &json!({ "command": command }), Some(&auth))
+            let out = run_plain(&dir, &json!({ "command": command }), Some(&auth))
                 .await
                 .unwrap();
             let log = log_text(&log_path);

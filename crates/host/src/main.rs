@@ -23,6 +23,7 @@ mod run_control;
 mod run_control_tests;
 mod sweep;
 mod terminal;
+mod terminal_session;
 mod toolchain;
 mod turn;
 mod web_fetch;
@@ -464,6 +465,8 @@ struct HostState {
     github_api_base: String,
     /// Multi-agent Coordinator registry (active workers, single-debugger lease, single-writer lock).
     multiagent: Arc<std::sync::Mutex<multiagent::MultiAgentRegistry>>,
+    /// Live `terminal` sessions (#293), scoped by project.
+    terminal_sessions: Arc<terminal_session::Store>,
 }
 
 const MAX_RETAINED_JOBS: usize = 32;
@@ -601,6 +604,7 @@ impl HostState {
             multiagent: Arc::new(std::sync::Mutex::new(
                 multiagent::MultiAgentRegistry::default(),
             )),
+            terminal_sessions: Arc::new(terminal_session::Store::default()),
         }
     }
 
@@ -4542,6 +4546,9 @@ async fn handle_http(stream: &mut TcpStream, state: Arc<Mutex<HostState>>) -> Re
             (200, context_index::status_for(&st))
         }
         (m, p) if facts::is_route(p) => facts::handle(&state, m, p, &query, &body_json).await,
+        (m, p) if terminal_session::is_route(p) => {
+            terminal_session::handle(&state, m, p, &query, &body_json).await
+        }
         ("GET", "/workspace/list") => {
             let rel = query_param(&query, "path").unwrap_or_else(|| ".".into());
             let st = state.lock().await;

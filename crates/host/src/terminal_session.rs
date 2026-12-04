@@ -1,0 +1,800 @@
+// Copyright 2026 Guzino (https://github.com/guzino)
+// SPDX-License-Identifier: Apache-2.0
+
+//! Live terminal sessions (#293).
+//!
+//! An agent `terminal` command runs as a session: stdin stays connected and the process
+//! outlives the tool call that started it. A command that stops on an input prompt returns
+//! `waiting_for_input` instead of blocking until its timeout. The agent answers with
+//! `terminal_input`. Password, passphrase, host-key and destructive prompts are left to a
+//! person, who answers them over HTTP. Input a person sends is never recorded.
+
+use serde_json::{json, Value};
+use std::collections::VecDeque;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use tokio::io::AsyncWriteExt;
+use tokio::process::ChildStdin;
+use tokio::sync::watch;
+
+pub const INPUT_TOOL_NAME: &str = "terminal_input";
+/// Output must be quiet this long before a trailing prompt counts as waiting for input.
+pub const PROMPT_IDLE: Duration = Duration::from_millis(1500);
+const POLL: Duration = Duration::from_millis(100);
+/// Transcript kept per session; the oldest output is dropped past it.
+const MAX_TRANSCRIPT_BYTES: usize = 256 * 1024;
+/// Output since the last input returned to the agent.
+const MAX_RESULT_CHARS: usize = 32_000;
+/// Finished sessions kept per project.
+const MAX_FINISHED: usize = 20;
+const MAX_INPUT_CHARS: usize = 4_000;
+/// How long to keep reading output after the process exits.
+const READER_GRACE: Duration = Duration::from_secs(2);
+
+pub fn input_tool_schema() -> Value {
+    json!({
+        "type": "function",
+        "function": {
+            "name": INPUT_TOOL_NAME,
+            "description": "Answer a terminal command that is waiting for input (a `terminal` result with waiting_for_input). Sends one line to the command's stdin and returns the output that follows, until the command exits or waits again. Password, passphrase, host-key and destructive confirmation prompts are refused with needs_human: a person answers those in the Terminal tab.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "session_id": {
+                        "type": "string",
+                        "description": "session_id from the waiting terminal result"
+                    },
+                    "input": {
+                        "type": "string",
+                        "description": "One line answering the current prompt; a newline is added. Omit it to keep waiting when the output only paused."
+                    },
+                    "close_stdin": {
+                        "type": "boolean",
+                        "description": "Close stdin after sending (end of input)"
+                    }
+                },
+                "required": ["session_id"]
+            }
+        }
+    })
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Stream {
+    Out,
+    Err,
+    In,
+}
+
+impl Stream {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Out => "stdout",
+            Self::Err => "stderr",
+            Self::In => "input",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Exit {
+    pub code: i32,
+    pub timed_out: bool,
+    pub stopped: bool,
+}
+
+struct Chunk {
+    seq: u64,
+    stream: Stream,
+    text: String,
+}
+
+#[derive(Default)]
+struct Transcript {
+    chunks: VecDeque<Chunk>,
+    bytes: usize,
+    next_seq: u64,
+    /// Output arrived since the session started or input was last sent.
+    last_output: Option<Instant>,
+    /// Input was sent and no output has followed it yet.
+    answered: bool,
+}
+
+impl Transcript {
+    fn push(&mut self, stream: Stream, text: String) -> u64 {
+        if stream != Stream::In {
+            self.last_output = Some(Instant::now());
+            self.answered = false;
+        }
+        let seq = self.next_seq;
+        self.next_seq += 1;
+        self.bytes += text.len();
+        self.chunks.push_back(Chunk { seq, stream, text });
+        while self.bytes > MAX_TRANSCRIPT_BYTES && self.chunks.len() > 1 {
+            if let Some(old) = self.chunks.pop_front() {
+                self.bytes -= old.text.len();
+            }
+        }
+        seq
+    }
+
+    /// Output text (input excluded) of the chunks from `since` on.
+    fn output_since(&self, since: u64) -> String {
+        self.chunks
+            .iter()
+            .filter(|c| c.seq >= since && c.stream != Stream::In)
+            .map(|c| c.text.as_str())
+            .collect()
+    }
+
+    /// The last few lines of output.
+    fn tail(&self) -> String {
+        let mut tail = String::new();
+        for chunk in self.chunks.iter().rev().filter(|c| c.stream != Stream::In) {
+            tail.insert_str(0, &chunk.text);
+            if tail.len() >= 1024 {
+                break;
+            }
+        }
+        tail
+    }
+}
+
+pub struct Session {
+    pub id: String,
+    project: PathBuf,
+    command: String,
+    cwd: String,
+    started_unix_ms: u64,
+    group: Option<u32>,
+    stdin: tokio::sync::Mutex<Option<ChildStdin>>,
+    transcript: Mutex<Transcript>,
+    secrets: Vec<String>,
+    exit: watch::Sender<Option<Exit>>,
+    stop_requested: AtomicBool,
+    readers_open: AtomicUsize,
+}
+
+impl Session {
+    pub(crate) fn new(
+        id: String,
+        project: &Path,
+        command: String,
+        cwd: String,
+        group: Option<u32>,
+        stdin: Option<ChildStdin>,
+        secrets: Vec<String>,
+    ) -> Self {
+        let started_unix_ms = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_millis() as u64)
+            .unwrap_or(0);
+        Self {
+            id,
+            project: project.to_path_buf(),
+            command,
+            cwd,
+            started_unix_ms,
+            group,
+            stdin: tokio::sync::Mutex::new(stdin),
+            transcript: Mutex::new(Transcript::default()),
+            secrets,
+            exit: watch::channel(None).0,
+            stop_requested: AtomicBool::new(false),
+            readers_open: AtomicUsize::new(0),
+        }
+    }
+
+    fn transcript(&self) -> std::sync::MutexGuard<'_, Transcript> {
+        self.transcript.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    pub(crate) fn push(&self, stream: Stream, text: String) {
+        if !text.is_empty() {
+            self.transcript().push(stream, text);
+        }
+    }
+
+    pub(crate) fn reader_started(&self) {
+        self.readers_open.fetch_add(1, Ordering::SeqCst);
+    }
+
+    pub(crate) fn reader_finished(&self) {
+        self.readers_open.fetch_sub(1, Ordering::SeqCst);
+    }
+
+    pub(crate) fn finish(&self, mut exit: Exit) {
+        exit.stopped = self.stop_requested.load(Ordering::SeqCst);
+        self.exit.send_replace(Some(exit));
+    }
+
+    pub fn exit_status(&self) -> Option<Exit> {
+        *self.exit.borrow()
+    }
+
+    /// Kills the command's process tree.
+    pub fn stop(&self) {
+        if self.exit_status().is_some() {
+            return;
+        }
+        self.stop_requested.store(true, Ordering::SeqCst);
+        crate::terminal::kill_process_group(self.group);
+    }
+
+    pub(crate) fn next_seq(&self) -> u64 {
+        self.transcript().next_seq
+    }
+
+    fn scrub(&self, text: &str) -> String {
+        let mut out = text.to_string();
+        for secret in &self.secrets {
+            out = crate::mount::strip_secret(&out, Some(secret));
+        }
+        out
+    }
+
+    /// Output from `since` on, scrubbed and capped from the front.
+    pub(crate) fn output_since(&self, since: u64) -> (String, bool) {
+        let text = self.scrub(&self.transcript().output_since(since));
+        let count = text.chars().count();
+        if count > MAX_RESULT_CHARS {
+            (text.chars().skip(count - MAX_RESULT_CHARS).collect(), true)
+        } else {
+            (text, false)
+        }
+    }
+
+    /// The prompt the command is waiting on: running, quiet for [`PROMPT_IDLE`], and the
+    /// output ends in a line that reads as a prompt.
+    pub fn waiting_prompt(&self) -> Option<String> {
+        if self.exit_status().is_some() {
+            return None;
+        }
+        let (quiet, tail) = {
+            let t = self.transcript();
+            if t.answered {
+                return None;
+            }
+            (t.last_output?.elapsed() >= PROMPT_IDLE, t.tail())
+        };
+        if !quiet {
+            return None;
+        }
+        prompt_line(&tail).map(|line| self.scrub(&line))
+    }
+
+    /// Lines before the prompt, for the policy check (a host-key question spans several).
+    fn prompt_context(&self) -> String {
+        let tail = self.transcript().tail();
+        let lines: Vec<&str> = tail.lines().collect();
+        lines[lines.len().saturating_sub(4)..].join("\n")
+    }
+
+    /// Writes `input` to stdin; a newline is added. Records the input in the transcript
+    /// only when `record` (an agent's input; a person's is never kept).
+    pub async fn send_input(&self, input: &str, record: bool, close: bool) -> anyhow::Result<()> {
+        if self.exit_status().is_some() {
+            anyhow::bail!("the command has already exited");
+        }
+        let mut stdin = self.stdin.lock().await;
+        let pipe = stdin
+            .as_mut()
+            .ok_or_else(|| anyhow::anyhow!("stdin is closed"))?;
+        let mut line = input.to_string();
+        if !line.ends_with('\n') {
+            line.push('\n');
+        }
+        if !input.is_empty() || !close {
+            pipe.write_all(line.as_bytes()).await?;
+            pipe.flush().await?;
+        }
+        {
+            let mut t = self.transcript();
+            t.answered = true;
+            if record {
+                t.push(Stream::In, line);
+            } else {
+                t.push(Stream::In, "[input provided by user]\n".into());
+            }
+        }
+        if close {
+            *stdin = None;
+        }
+        Ok(())
+    }
+
+    /// Waits until output past `since` arrives or the command exits.
+    pub async fn wait_for_more(&self, since: u64) {
+        let mut rx = self.exit.subscribe();
+        loop {
+            let more = {
+                let t = self.transcript();
+                t.chunks
+                    .iter()
+                    .any(|c| c.seq >= since && c.stream != Stream::In)
+            };
+            if more || rx.borrow_and_update().is_some() {
+                return;
+            }
+            tokio::select! {
+                _ = rx.changed() => {}
+                () = tokio::time::sleep(POLL) => {}
+            }
+        }
+    }
+
+    /// Waits until the command exits or stops on a prompt.
+    pub async fn settle(&self) -> Settled {
+        let mut rx = self.exit.subscribe();
+        loop {
+            let exited = *rx.borrow_and_update();
+            if let Some(exit) = exited {
+                // Let the readers collect what the process wrote last.
+                let deadline = Instant::now() + READER_GRACE;
+                while self.readers_open.load(Ordering::SeqCst) > 0 && Instant::now() < deadline {
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+                return Settled::Exited(exit);
+            }
+            if let Some(prompt) = self.waiting_prompt() {
+                return Settled::Prompt(prompt);
+            }
+            tokio::select! {
+                _ = rx.changed() => {}
+                () = tokio::time::sleep(POLL) => {}
+            }
+        }
+    }
+
+    fn summary(&self) -> Value {
+        let exit = self.exit_status();
+        let prompt = self.waiting_prompt();
+        let needs_human = prompt
+            .as_ref()
+            .and_then(|_| needs_human(&self.prompt_context()));
+        let last_output_ms = self
+            .transcript()
+            .last_output
+            .map(|t| t.elapsed().as_millis() as u64);
+        json!({
+            "id": self.id,
+            "command": self.scrub(&self.command),
+            "cwd": self.cwd,
+            "started_unix_ms": self.started_unix_ms,
+            "running": exit.is_none(),
+            "exit_code": exit.map(|e| e.code),
+            "timed_out": exit.is_some_and(|e| e.timed_out),
+            "stopped": exit.is_some_and(|e| e.stopped),
+            "waiting_for_input": prompt.is_some(),
+            "prompt": prompt,
+            "needs_human": needs_human,
+            "last_output_ms_ago": last_output_ms,
+        })
+    }
+
+    /// The summary plus the transcript chunks from `since` on.
+    pub(crate) fn detail(&self, since: u64) -> Value {
+        let mut out = self.summary();
+        let t = self.transcript();
+        let first = t.chunks.front().map_or(t.next_seq, |c| c.seq);
+        let chunks: Vec<Value> = t
+            .chunks
+            .iter()
+            .filter(|c| c.seq >= since)
+            .map(|c| json!({ "seq": c.seq, "stream": c.stream.as_str(), "text": self.scrub(&c.text) }))
+            .collect();
+        out["chunks"] = json!(chunks);
+        out["next_seq"] = json!(t.next_seq);
+        // Chunks from `since` were dropped to keep the transcript under its cap.
+        out["truncated"] = json!(since < first);
+        out
+    }
+}
+
+pub enum Settled {
+    Exited(Exit),
+    Prompt(String),
+}
+
+/// The last line of `tail` when it reads as an input prompt: not newline-terminated and
+/// ending like `Name: `, `Continue? `, `[y/N]` or `> `.
+pub fn prompt_line(tail: &str) -> Option<String> {
+    if tail.ends_with('\n') || tail.ends_with('\r') {
+        return None;
+    }
+    let line = tail.rsplit(['\n', '\r']).next()?.trim();
+    if line.is_empty() || line.chars().count() > 200 {
+        return None;
+    }
+    let lower = line.to_ascii_lowercase();
+    let choice = ["[y/n]", "(y/n)", "[yes/no]", "(yes/no", "[y/n/", "(y/n/"]
+        .iter()
+        .any(|m| lower.contains(m));
+    let ends = line.ends_with([':', '?', '>', '#', '$', ']', ')']);
+    (choice || ends).then(|| line.to_string())
+}
+
+/// Why a prompt must be answered by a person, or `None` when the agent may answer it.
+pub fn needs_human(context: &str) -> Option<&'static str> {
+    let lower = context.to_ascii_lowercase();
+    let has = |words: &[&str]| words.iter().any(|w| lower.contains(w));
+    if has(&[
+        "authenticity of host",
+        "fingerprint",
+        "continue connecting",
+        "host key",
+    ]) {
+        Some("host_key")
+    } else if has(&[
+        "password",
+        "passphrase",
+        "passcode",
+        "pin:",
+        "enter pin",
+        "api key",
+        "access key",
+        "private key",
+        "token",
+        "secret",
+        "otp",
+        "one-time",
+        "verification code",
+        "2fa",
+    ]) {
+        Some("secret")
+    } else if has(&[
+        "are you sure",
+        "delete",
+        "remove",
+        "overwrite",
+        "destroy",
+        "drop ",
+        "erase",
+        "wipe",
+        "force",
+        "cannot be undone",
+        "irreversible",
+        "permanently",
+    ]) {
+        Some("destructive")
+    } else {
+        None
+    }
+}
+
+/// Every terminal session the host started, scoped by project.
+#[derive(Default)]
+pub struct Store {
+    sessions: Mutex<Vec<Arc<Session>>>,
+    next: AtomicU64,
+}
+
+impl Store {
+    pub fn next_id(&self) -> String {
+        format!("t{}", self.next.fetch_add(1, Ordering::SeqCst) + 1)
+    }
+
+    fn sessions(&self) -> std::sync::MutexGuard<'_, Vec<Arc<Session>>> {
+        self.sessions.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Adds `session`, dropping the project's oldest finished sessions past the limit.
+    pub fn insert(&self, session: Arc<Session>) {
+        let mut all = self.sessions();
+        let project = session.project.clone();
+        all.push(session);
+        let finished: Vec<String> = all
+            .iter()
+            .filter(|s| s.project == project && s.exit_status().is_some())
+            .map(|s| s.id.clone())
+            .collect();
+        let excess = finished.len().saturating_sub(MAX_FINISHED);
+        let drop: Vec<&String> = finished.iter().take(excess).collect();
+        all.retain(|s| !drop.contains(&&s.id));
+    }
+
+    pub fn get(&self, project: &Path, id: &str) -> Option<Arc<Session>> {
+        self.sessions()
+            .iter()
+            .find(|s| s.id == id && s.project == project)
+            .cloned()
+    }
+
+    pub fn list(&self, project: &Path) -> Vec<Value> {
+        self.sessions()
+            .iter()
+            .filter(|s| s.project == project)
+            .map(|s| s.summary())
+            .collect()
+    }
+}
+
+/// The JSON for a command that stopped on a prompt.
+pub(crate) fn waiting_json(session: &Session, prompt: &str, since: u64) -> Value {
+    let (output, truncated) = session.output_since(since);
+    let human = needs_human(&session.prompt_context());
+    json!({
+        "ok": true,
+        "waiting_for_input": true,
+        "session_id": session.id,
+        "prompt": prompt,
+        "needs_human": human,
+        "output": output,
+        "output_truncated": truncated,
+        "command": session.scrub(&session.command),
+        "cwd": session.cwd,
+        "note": match human {
+            Some(_) => "This prompt needs a person: they answer it in the Terminal tab. Tell them what it asks and wait.",
+            None => "The command is still running. Answer with terminal_input {session_id, input} (one line per prompt), or call it with no input to keep waiting if this is not a prompt.",
+        },
+    })
+}
+
+/// The `terminal_input` tool.
+pub async fn run_input_tool(store: &Store, project: &Path, args: &Value) -> anyhow::Result<Value> {
+    let id = args
+        .get("session_id")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| anyhow::anyhow!("session_id required"))?;
+    let input = args.get("input").and_then(Value::as_str);
+    let close = args
+        .get("close_stdin")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    if let Some(input) = input {
+        if input.chars().count() > MAX_INPUT_CHARS {
+            anyhow::bail!("input is too long (max {MAX_INPUT_CHARS} characters)");
+        }
+        // One line answers one prompt: a newline would type ahead into the next one,
+        // past its policy check.
+        if input.contains(['\n', '\r']) {
+            anyhow::bail!("input must be a single line; answer each prompt with its own call");
+        }
+    }
+    let session = store
+        .get(project, id)
+        .ok_or_else(|| anyhow::anyhow!("no terminal session {id} in this project"))?;
+    if let Some(exit) = session.exit_status() {
+        anyhow::bail!(
+            "terminal session {id} has already exited (exit code {})",
+            exit.code
+        );
+    }
+    let since = session.next_seq();
+    let mut guard = StopOnDrop::new(Arc::clone(&session));
+    if input.is_none() && !close {
+        // No input: keep waiting (a quiet progress bar read as a prompt).
+        session.wait_for_more(since).await;
+    } else {
+        // Input goes only to a prompt the command is waiting on, after its policy check.
+        let Some(prompt) = session.waiting_prompt() else {
+            guard.disarm();
+            anyhow::bail!(
+                "terminal session {id} is not waiting on a prompt; call terminal_input with no input to keep waiting"
+            );
+        };
+        if let Some(reason) = needs_human(&format!("{}\n{prompt}", session.prompt_context())) {
+            guard.disarm();
+            return Ok(json!({
+                "ok": false,
+                "needs_human": reason,
+                "session_id": id,
+                "prompt": prompt,
+                "error": "this prompt needs a person: they answer it in the Terminal tab. Tell them what it asks and wait.",
+            }));
+        }
+        session.send_input(input.unwrap_or(""), true, close).await?;
+    }
+    let settled = session.settle().await;
+    guard.disarm();
+    Ok(match settled {
+        Settled::Prompt(prompt) => waiting_json(&session, &prompt, since),
+        Settled::Exited(exit) => {
+            let (output, truncated) = session.output_since(since);
+            json!({
+                "ok": exit.code == 0 && !exit.timed_out && !exit.stopped,
+                "session_id": id,
+                "exit_code": exit.code,
+                "timed_out": exit.timed_out,
+                "stopped": exit.stopped,
+                "output": output,
+                "output_truncated": truncated,
+            })
+        }
+    })
+}
+
+/// Stops the session when the tool call waiting on it is dropped (a stopped turn), unless
+/// disarmed because the call returned with the session waiting for input.
+pub(crate) struct StopOnDrop(Option<Arc<Session>>);
+
+impl StopOnDrop {
+    pub(crate) fn new(session: Arc<Session>) -> Self {
+        Self(Some(session))
+    }
+
+    pub(crate) fn disarm(&mut self) {
+        self.0 = None;
+    }
+}
+
+impl Drop for StopOnDrop {
+    fn drop(&mut self) {
+        if let Some(session) = self.0.take() {
+            session.stop();
+        }
+    }
+}
+
+pub fn is_route(path: &str) -> bool {
+    path == "/terminal/sessions" || path.starts_with("/terminal/sessions/")
+}
+
+/// `GET /terminal/sessions`, `GET /terminal/sessions/<id>?since=<seq>`,
+/// `POST /terminal/sessions/<id>/input` (`{"input", "close_stdin"}`, from a person: not
+/// policy-checked and not recorded) and `POST /terminal/sessions/<id>/stop`.
+pub async fn handle(
+    state: &Arc<tokio::sync::Mutex<crate::HostState>>,
+    method: &str,
+    path: &str,
+    query: &str,
+    body: &Value,
+) -> (u16, Value) {
+    let (store, root) = {
+        let st = state.lock().await;
+        let root = crate::workspace_fs::require_project_root(st.project.as_ref());
+        (Arc::clone(&st.terminal_sessions), root)
+    };
+    let root = match root {
+        Ok(root) => root,
+        Err(e) => return (400, json!({ "ok": false, "error": e.to_string() })),
+    };
+    let rest = path
+        .strip_prefix("/terminal/sessions")
+        .unwrap_or("")
+        .trim_start_matches('/');
+    let (id, action) = match rest.split_once('/') {
+        Some((id, action)) => (id, action),
+        None => (rest, ""),
+    };
+    if id.is_empty() {
+        return match method {
+            "GET" => (200, json!({ "ok": true, "sessions": store.list(&root) })),
+            _ => (405, json!({ "ok": false, "error": "method not allowed" })),
+        };
+    }
+    let Some(session) = store.get(&root, id) else {
+        return (
+            404,
+            json!({ "ok": false, "error": format!("no terminal session {id}") }),
+        );
+    };
+    match (method, action) {
+        ("GET", "") => {
+            let since = crate::query_param(query, "since")
+                .and_then(|s| s.parse().ok())
+                .unwrap_or(0);
+            let mut out = session.detail(since);
+            out["ok"] = json!(true);
+            (200, out)
+        }
+        ("POST", "input") => {
+            let input = body.get("input").and_then(Value::as_str).unwrap_or("");
+            let close = body
+                .get("close_stdin")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            if input.chars().count() > MAX_INPUT_CHARS {
+                return (400, json!({ "ok": false, "error": "input is too long" }));
+            }
+            match session.send_input(input, false, close).await {
+                Ok(()) => (200, json!({ "ok": true })),
+                Err(e) => (409, json!({ "ok": false, "error": e.to_string() })),
+            }
+        }
+        ("POST", "stop") => {
+            session.stop();
+            (200, json!({ "ok": true }))
+        }
+        _ => (
+            404,
+            json!({ "ok": false, "error": "unknown terminal session route" }),
+        ),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn prompts_are_trailing_lines_that_ask() {
+        assert_eq!(prompt_line("Name? ").as_deref(), Some("Name?"));
+        assert_eq!(
+            prompt_line("building\nContinue [y/N] ").as_deref(),
+            Some("Continue [y/N]")
+        );
+        assert_eq!(prompt_line("Password: ").as_deref(), Some("Password:"));
+        assert_eq!(prompt_line(">>> ").as_deref(), Some(">>>"));
+        assert_eq!(prompt_line("Name?\n"), None, "a finished line is output");
+        assert_eq!(prompt_line("compiling 3 of 9"), None);
+        assert_eq!(prompt_line(""), None);
+    }
+
+    #[test]
+    fn sensitive_prompts_need_a_person() {
+        assert_eq!(
+            needs_human("Enter passphrase for key '/root/.ssh/id':"),
+            Some("secret")
+        );
+        assert_eq!(needs_human("[sudo] password for dev:"), Some("secret"));
+        assert_eq!(
+            needs_human(
+                "The authenticity of host 'gh (1.2.3.4)' can't be established.\n\
+                 Are you sure you want to continue connecting (yes/no)?"
+            ),
+            Some("host_key")
+        );
+        assert_eq!(needs_human("Delete 14 files? [y/N]"), Some("destructive"));
+        assert_eq!(needs_human("Are you sure? (y/n)"), Some("destructive"));
+        assert_eq!(needs_human("Enter API key:"), Some("secret"));
+        assert_eq!(needs_human("Enter PIN"), Some("secret"));
+        assert_eq!(needs_human("Project name:"), None);
+        assert_eq!(needs_human("Proceed with install? [Y/n]"), None);
+    }
+
+    #[test]
+    fn the_transcript_keeps_its_cap_and_sequence() {
+        let mut t = Transcript::default();
+        t.push(Stream::Out, "a".repeat(MAX_TRANSCRIPT_BYTES));
+        let second = t.push(Stream::Err, "b".into());
+        assert_eq!(second, 1);
+        assert_eq!(t.chunks.len(), 1, "the oldest chunk went past the cap");
+        assert_eq!(t.output_since(0), "b");
+        t.push(Stream::In, "x\n".into());
+        assert_eq!(t.output_since(0), "b", "input is not output");
+        assert!(!t.answered, "pushing input alone does not set answered");
+    }
+
+    #[test]
+    fn the_store_scopes_sessions_by_project_and_prunes_finished_ones() {
+        let store = Store::default();
+        let a = Path::new("/p/a");
+        for _ in 0..(MAX_FINISHED + 3) {
+            let s = Arc::new(Session::new(
+                store.next_id(),
+                a,
+                "true".into(),
+                "/p/a".into(),
+                None,
+                None,
+                vec![],
+            ));
+            s.finish(Exit {
+                code: 0,
+                timed_out: false,
+                stopped: false,
+            });
+            store.insert(s);
+        }
+        let live = Arc::new(Session::new(
+            store.next_id(),
+            a,
+            "sleep".into(),
+            "/p/a".into(),
+            None,
+            None,
+            vec![],
+        ));
+        store.insert(Arc::clone(&live));
+        assert_eq!(store.list(a).len(), MAX_FINISHED + 1);
+        assert!(store.get(a, "t1").is_none(), "oldest finished dropped");
+        assert!(store.get(a, &live.id).is_some());
+        assert!(store.get(Path::new("/p/b"), &live.id).is_none());
+        assert!(store.list(Path::new("/p/b")).is_empty());
+    }
+}
