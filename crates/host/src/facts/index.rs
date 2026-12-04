@@ -862,61 +862,115 @@ fn redact_embedded_url(a: &str) -> Option<String> {
     (clean != url).then(|| format!("{}{clean}{}", &a[..start], &a[end..]))
 }
 
-/// `Server=db;User Id=sa;Password=V;`: each `key=value` part whose key looks secret.
+/// The `;`-separated parts of a connection string, keeping a quoted value whole
+/// (`Password="a;b"`).
+fn connection_parts(a: &str) -> Vec<&str> {
+    let mut parts = Vec::new();
+    let (mut start, mut quote) = (0, None);
+    for (i, c) in a.char_indices() {
+        match (quote, c) {
+            (None, '"' | '\'') => quote = Some(c),
+            (Some(q), c) if c == q => quote = None,
+            (None, ';') => {
+                parts.push(&a[start..i]);
+                start = i + 1;
+            }
+            _ => {}
+        }
+    }
+    parts.push(&a[start..]);
+    parts
+}
+
+/// `Server=db;User Id=sa;Password=V;`: each part whose key looks secret is hidden, and every
+/// other part still gets the URL, JWT and token checks (`Data Source=postgres://u:pw@h`).
 fn redact_connection_string(a: &str) -> Option<String> {
     if !a.contains(';') || !a.contains('=') {
         return None;
     }
-    let mut changed = false;
-    let parts: Vec<String> = a
-        .split(';')
+    let parts: Vec<String> = connection_parts(a)
+        .into_iter()
         .map(|part| match part.split_once('=') {
-            Some((k, _)) if looks_secret(k) => {
-                changed = true;
-                format!("{k}={REDACTED}")
-            }
-            _ => part.to_string(),
+            Some((k, _)) if looks_secret(k) => format!("{k}={REDACTED}"),
+            _ => redact_one(part, false),
         })
         .collect();
-    changed.then(|| parts.join(";"))
+    let joined = parts.join(";");
+    (joined != a).then_some(joined)
 }
 
-/// A short flag with its value attached, the way `mysql -pPASS` takes a password. A number
-/// (`-p8080`, `-p22`) is a port and stays.
+/// `X-Api-Key: V`, `token:V`: a header-style key whose last word names a secret. Host names
+/// (`auth.example.com:443`) and words that only contain one (`monkey:3`, `tokenizer:v2`)
+/// are not keys.
+fn secret_header(a: &str) -> Option<&str> {
+    const WORDS: &[&str] = &[
+        "key",
+        "apikey",
+        "token",
+        "secret",
+        "password",
+        "passwd",
+        "pass",
+        "pwd",
+        "auth",
+        "authorization",
+        "credential",
+        "credentials",
+        "cookie",
+    ];
+    let (k, v) = a.split_once(':')?;
+    let last = k.rsplit(['-', '_']).next()?.to_ascii_lowercase();
+    let is_key = !k.is_empty()
+        && !k.contains([' ', '.', '/', '='])
+        && !v.starts_with("//")
+        && !v.trim().is_empty()
+        && WORDS.contains(&last.as_str());
+    is_key.then_some(k)
+}
+
+/// A short flag with its value attached, the way `mysql -pPASS` takes a password. Ports,
+/// port mappings and versions (`-p8080`, `-p127.0.0.1:8080:80`, `-p3.12`) stay.
 fn attached_password(a: &str) -> bool {
     a.strip_prefix("-p").is_some_and(|v| {
-        !v.is_empty() && !v.starts_with('-') && !v.chars().all(|c| c.is_ascii_digit())
+        !v.is_empty()
+            && !v.starts_with('-')
+            && !v.contains([':', '.'])
+            && !v.chars().all(|c| c.is_ascii_digit())
     })
+}
+
+/// One argument, or one part of a connection string. `prev_secret_flag`: the argument
+/// before was a flag like `--token`, so this one is its value.
+fn redact_one(a: &str, prev_secret_flag: bool) -> String {
+    let lower = a.to_ascii_lowercase();
+    if let Some((k, _)) = a.split_once('=').filter(|(k, _)| looks_secret(k)) {
+        format!("{k}={REDACTED}")
+    } else if let Some(k) = secret_header(a) {
+        format!("{k}: {REDACTED}")
+    } else if attached_password(a) {
+        format!("-p{REDACTED}")
+    } else if lower.contains("bearer") || lower.contains("authorization") {
+        match a.split_once(':') {
+            Some((k, _)) if !k.contains(' ') => format!("{k}: {REDACTED}"),
+            _ => REDACTED.to_string(),
+        }
+    } else if prev_secret_flag || looks_like_token(a) || looks_like_jwt(a) {
+        REDACTED.to_string()
+    } else if let Some(clean) = redact_embedded_url(a) {
+        clean
+    } else {
+        a.to_string()
+    }
 }
 
 pub(crate) fn redact_args(args: &[String]) -> Vec<String> {
     let mut out = Vec::with_capacity(args.len());
     let mut prev_secret_flag = false;
     for a in args {
-        let lower = a.to_ascii_lowercase();
-        let header = a
-            .split_once(':')
-            .filter(|(k, v)| !k.contains(' ') && !v.starts_with("//") && looks_secret(k));
-        let red = if let Some(clean) = redact_connection_string(a) {
-            clean
-        } else if let Some((k, _)) = a.split_once('=').filter(|(k, _)| looks_secret(k)) {
-            format!("{k}={REDACTED}")
-        } else if let Some((k, _)) = header {
-            // `X-Api-Key: V`, `token:V`
-            format!("{k}: {REDACTED}")
-        } else if attached_password(a) {
-            format!("-p{REDACTED}")
-        } else if lower.contains("bearer") || lower.contains("authorization") {
-            match a.split_once(':') {
-                Some((k, _)) if !k.contains(' ') => format!("{k}: {REDACTED}"),
-                _ => REDACTED.to_string(),
-            }
-        } else if prev_secret_flag || looks_like_token(a) || looks_like_jwt(a) {
+        let red = if prev_secret_flag {
             REDACTED.to_string()
-        } else if let Some(clean) = redact_embedded_url(a) {
-            clean
         } else {
-            a.clone()
+            redact_connection_string(a).unwrap_or_else(|| redact_one(a, false))
         };
         prev_secret_flag = a.starts_with('-') && !a.contains('=') && looks_secret(a);
         out.push(red);
