@@ -307,8 +307,7 @@ pub struct TitlebarModel {
     pub menu_open: bool,
 
     pub sandbox_state: SandboxState,
-    pub sandbox_icon: &'static str,
-    /// Sandbox wording kept for tests. The bar paints the icon only.
+    /// Sandbox wording: the first line of the sandbox tooltip. The bar paints the icon only.
     #[allow(dead_code)]
     pub sandbox_label_full: String,
     #[allow(dead_code)]
@@ -317,7 +316,7 @@ pub struct TitlebarModel {
     pub sandbox_tooltip: String,
 
     pub connection_state: ConnectionState,
-    /// Connection wording kept for tests. The bar paints a status dot only.
+    /// Connection wording: the first line of the connection tooltip. The bar paints the icon only.
     #[allow(dead_code)]
     pub connection_label_full: String,
     #[allow(dead_code)]
@@ -416,7 +415,6 @@ impl TitlebarModel {
 
         // Sandbox & host guard (same facts as the Entry readiness pill).
         let guard = crate::readiness::guard_info(snap, ir_feed);
-        let backend_raw = guard.backend.as_deref();
         let backend_label = guard.backend_label();
         let health_guard = guard.health_guard.as_deref();
         let run_guard = guard.run_guard.as_deref();
@@ -424,30 +422,21 @@ impl TitlebarModel {
         let effective_guard = guard.effective_guard.as_deref();
         let guard_is_on = guard.guard_on;
 
-        let (sandbox_state, sandbox_icon, sandbox_label_full, sandbox_label_compact) = if !reachable
-        {
+        let (sandbox_state, sandbox_label_full, sandbox_label_compact) = if !reachable {
             (
                 SandboxState::Unreachable,
-                icons::GPP_BAD,
                 "sandbox unreachable".into(),
                 "unreachable".into(),
             )
         } else if guard_is_on {
-            let icon = if backend_raw.is_some() {
-                icons::SHIELD_LOCK
-            } else {
-                icons::SHIELD
-            };
             (
                 SandboxState::GuardOn,
-                icon,
                 format!("{backend_label} - guard on"),
                 "guard on".into(),
             )
         } else {
             (
                 SandboxState::GuardOff,
-                icons::GPP_MAYBE,
                 format!("{backend_label} - guard off"),
                 "guard off".into(),
             )
@@ -462,6 +451,7 @@ impl TitlebarModel {
             .map(|r| r.live_targets)
             .unwrap_or(0);
         let mut sb_lines = vec![
+            format!("Sandbox: {sandbox_label_full}"),
             format!("Backend: {backend_label} (PETARD_SANDBOX)"),
             format!(
                 "Host guard: {} (host-only debug routes require the stack token)",
@@ -537,6 +527,7 @@ impl TitlebarModel {
             None => format!("Provider: {provider} / {model} (fast: {fast_model})"),
         };
         let mut conn_lines = vec![
+            format!("Connection: {connection_label_full}"),
             format!(
                 "Surface: {} ({latency_str})",
                 crate::endpoints::current().surface_base()
@@ -570,7 +561,6 @@ impl TitlebarModel {
             entry: false,
             menu_open: false,
             sandbox_state,
-            sandbox_icon,
             sandbox_label_full,
             sandbox_label_compact,
             guard_mismatch,
@@ -587,6 +577,24 @@ impl TitlebarModel {
             dock_active: DockTab::Review,
             context_near_limit: false,
             terminal_waiting: false,
+        }
+    }
+
+    /// The sandbox icon's attention dot: none while the guard is on and consistent.
+    pub fn sandbox_badge(&self) -> Option<StatusBadge> {
+        match self.sandbox_state {
+            SandboxState::GuardOn if !self.guard_mismatch => None,
+            SandboxState::GuardOn | SandboxState::GuardOff => Some(StatusBadge::Warn),
+            SandboxState::Unreachable => Some(StatusBadge::Error),
+        }
+    }
+
+    /// The connection icon's attention dot: none while the surface link is live.
+    pub fn connection_badge(&self) -> Option<StatusBadge> {
+        match self.connection_state {
+            ConnectionState::Live => None,
+            ConnectionState::Reconnecting | ConnectionState::DirectHost => Some(StatusBadge::Warn),
+            ConnectionState::Offline => Some(StatusBadge::Error),
         }
     }
 
@@ -1044,34 +1052,44 @@ pub fn show(
         }
     }
 
-    let sb_color = match model.sandbox_state {
-        SandboxState::GuardOn if !model.guard_mismatch => t.cyan,
-        SandboxState::GuardOn | SandboxState::GuardOff => t.amber,
-        SandboxState::Unreachable => t.danger,
-    };
-    let cn_dot_color = match model.connection_state {
-        ConnectionState::Live => t.ok,
-        ConnectionState::Reconnecting | ConnectionState::DirectHost => t.amber,
-        ConnectionState::Offline => t.danger,
-    };
-
+    // Muted vector icons like every other title-bar button. Their state is a calm
+    // attention dot, shown only when something needs a look; the tooltip has the details.
     if sb_rect.left() > left_end_x + 4.0 {
-        let sb_resp = icon_hover_button(ui, t, sb_rect, "tb_sandbox_chip", &model.sandbox_tooltip);
-        ui.painter().text(
-            sb_rect.center(),
-            Align2::CENTER_CENTER,
-            model.sandbox_icon,
-            FontId::proportional(15.0),
-            sb_color,
-        );
-        if sb_resp.clicked() {
+        let sb_badge = model.sandbox_badge();
+        if tool_icon_button(
+            ui,
+            t,
+            sb_rect,
+            "tb_sandbox_chip",
+            &model.sandbox_tooltip,
+            false,
+            focused,
+            |p, c, col| {
+                icons::paint_shield(p, c, col);
+                paint_status_badge(p, c, sb_badge);
+            },
+        )
+        .clicked()
+        {
             actions.push(TitlebarAction::OpenConnectionSettings);
         }
 
-        let cn_resp = icon_hover_button(ui, t, cn_rect, "tb_conn_chip", &model.connection_tooltip);
-        ui.painter()
-            .circle_filled(cn_rect.center(), 4.0, cn_dot_color);
-        if cn_resp.clicked() {
+        let cn_badge = model.connection_badge();
+        if tool_icon_button(
+            ui,
+            t,
+            cn_rect,
+            "tb_conn_chip",
+            &model.connection_tooltip,
+            false,
+            focused,
+            |p, c, col| {
+                icons::paint_surface_icon(p, c, col);
+                paint_status_badge(p, c, cn_badge);
+            },
+        )
+        .clicked()
+        {
             actions.push(TitlebarAction::OpenConnectionSettings);
         }
     }
@@ -1263,28 +1281,32 @@ fn paint_identity_cluster(
     right
 }
 
-fn icon_hover_button(
-    ui: &mut Ui,
-    t: &Tokens,
-    rect: Rect,
-    id_salt: &str,
-    tooltip: &str,
-) -> egui::Response {
-    let resp = ui.interact(rect, ui.id().with(id_salt), Sense::click());
-    if ui.is_rect_visible(rect) {
-        let fill = if resp.is_pointer_button_down_on() {
-            t.caption_pressed
-        } else if resp.hovered() {
-            t.caption_hover
-        } else {
-            Color32::TRANSPARENT
-        };
-        if fill != Color32::TRANSPARENT {
-            ui.painter().rect_filled(rect, CornerRadius::same(6), fill);
+/// A title-bar status icon's attention state.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StatusBadge {
+    /// Works, but needs a look (guard off, reconnecting).
+    Warn,
+    /// Not working (unreachable, offline).
+    Error,
+}
+
+impl StatusBadge {
+    /// Calm status colors (design guidelines 2.4): yellow and muted rose, no glow.
+    pub fn color(self) -> Color32 {
+        match self {
+            StatusBadge::Warn => Color32::from_rgb(0xE3, 0xB3, 0x41),
+            StatusBadge::Error => Color32::from_rgb(0xE5, 0x6B, 0x7D),
         }
     }
-    resp.on_hover_cursor(CursorIcon::PointingHand)
-        .on_hover_text(tooltip)
+}
+
+/// The attention dot cut out of a status icon's top-right corner, as on dock tabs.
+fn paint_status_badge(p: &egui::Painter, c: Pos2, badge: Option<StatusBadge>) {
+    if let Some(b) = badge {
+        let dc = c + Vec2::new(7.0, -6.5);
+        p.circle_filled(dc, 4.0, crate::shell::SHELL_BG);
+        p.circle_filled(dc, 2.6, b.color());
+    }
 }
 
 /// Whether the dock is showing `tab`.
@@ -1600,12 +1622,16 @@ mod tests {
             false,
             false,
         );
-        assert_eq!(m_off.sandbox_icon, icons::GPP_BAD);
+        assert_eq!(m_off.sandbox_badge(), Some(StatusBadge::Error));
+        assert_eq!(m_off.connection_badge(), Some(StatusBadge::Error));
         assert_eq!(m_off.connection_state, ConnectionState::Offline);
+        assert!(m_off
+            .connection_tooltip
+            .starts_with("Connection: Offline\n"));
         assert_eq!(m_off.connection_label_full, "Offline");
         assert!(!m_off.sandbox_label_full.contains("ISOLATED"));
 
-        // Guard off -> amber GPP_MAYBE.
+        // Guard off -> yellow attention dot.
         let s_off = sample_status(Some("off"), Some("off"), "demo");
         let m_guard_off = TitlebarModel::from_state(
             &s_off,
@@ -1616,10 +1642,13 @@ mod tests {
             false,
         );
         assert_eq!(m_guard_off.sandbox_state, SandboxState::GuardOff);
-        assert_eq!(m_guard_off.sandbox_icon, icons::GPP_MAYBE);
+        assert_eq!(m_guard_off.sandbox_badge(), Some(StatusBadge::Warn));
         assert_eq!(m_guard_off.sandbox_label_full, "docker - guard off");
+        assert!(m_guard_off
+            .sandbox_tooltip
+            .starts_with("Sandbox: docker - guard off\n"));
 
-        // Guard on + docker -> SHIELD_LOCK, "docker - guard on".
+        // Guard on + docker, live -> no attention dots, "docker - guard on".
         let s_on = sample_status(Some("on"), Some("on"), "demo");
         let m_on = TitlebarModel::from_state(
             &s_on,
@@ -1630,14 +1659,15 @@ mod tests {
             false,
         );
         assert_eq!(m_on.sandbox_state, SandboxState::GuardOn);
-        assert_eq!(m_on.sandbox_icon, icons::SHIELD_LOCK);
+        assert_eq!(m_on.sandbox_badge(), None);
+        assert_eq!(m_on.connection_badge(), None);
         assert_eq!(m_on.sandbox_label_full, "docker - guard on");
         assert!(!m_on.guard_mismatch);
         assert_eq!(m_on.connection_label_full, "Live");
         assert!(!m_on.connection_label_full.contains("grok"));
         assert!(!m_on.connection_label_compact.contains("grok"));
 
-        // Backend unknown -> SHIELD, "sandbox - guard on".
+        // Backend unknown -> "sandbox - guard on", still no dot.
         let m_unk = TitlebarModel::from_state(
             &s_on,
             &IrFeedState::default(),
@@ -1646,7 +1676,7 @@ mod tests {
             false,
             false,
         );
-        assert_eq!(m_unk.sandbox_icon, icons::SHIELD);
+        assert_eq!(m_unk.sandbox_badge(), None);
         assert_eq!(m_unk.sandbox_label_full, "sandbox - guard on");
 
         // /health vs run.guard mismatch flagged.
@@ -1661,6 +1691,7 @@ mod tests {
         );
         assert!(m_mis.guard_mismatch);
         assert!(m_mis.sandbox_tooltip.contains("Warning:"));
+        assert_eq!(m_mis.sandbox_badge(), Some(StatusBadge::Warn));
     }
 
     #[test]

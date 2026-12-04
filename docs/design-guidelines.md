@@ -224,6 +224,13 @@ text), the `…` glyph is allowed instead. Copy is plain English: "Opened ir.rs:
   `Alt+Left` / `Alt+Right` (not while typing, never AltGr) and the mouse side buttons. A page
   with its own history (Memory addresses) takes the step first via `nav_history::mark_handled`.
   The buttons grey out when there is nowhere to go.
+- **Sandbox and connection status (title bar, before Settings):** two tool buttons like the
+  others: a vector shield (sandbox and host guard) and a vector server stack (surface link),
+  muted ink, `caption_hover` on hover. Healthy draws nothing extra. Otherwise an attention dot
+  is cut out of the icon's top-right corner: yellow `#E3B341` when it works but needs a look
+  (guard off or inconsistent, reconnecting, direct host), muted rose `#E56B7D` when it does
+  not (unreachable, offline). The tooltip's first line names the state (`Sandbox: ...`,
+  `Connection: ...`); click opens connection settings. No colored glyphs or bare dots.
 - **Agent tabs:** one recessed segmented track (`INSET_BG`), raised violet-tinted active segment
   that glides between tabs (snaps under reduced motion), status glyph per tab, `+` docked in
   the track, close icon (`GlyphIcon::Close`) on hover. Each agent the Coordinator spawns gets
