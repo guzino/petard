@@ -16,11 +16,13 @@ use std::f32::consts::{PI, TAU};
 
 use crate::NavId;
 
+/// Sidebar order: where you work with the agent, then live runtime state (Memory), its
+/// causality (IR Graph), what is known about it (Facts), and the raw debugger last (Console).
 pub const NAV: &[(NavId, &str)] = &[
-    (NavId::IrGraph, "IR Graph"),
-    (NavId::Memory, "Memory"),
-    (NavId::Facts, "Facts"),
     (NavId::Agents, "Agents"),
+    (NavId::Memory, "Memory"),
+    (NavId::IrGraph, "IR Graph"),
+    (NavId::Facts, "Facts"),
     (NavId::Console, "Console"),
 ];
 
@@ -222,16 +224,25 @@ pub fn paint_nav_icon(p: &Painter, c: Pos2, id: NavId, color: Color32) {
     let stroke = Stroke::new(1.65_f32, color);
     match id {
         NavId::IrGraph => {
-            // 4-node network: hollow center node + 4 diagonal spokes to 4 hollow outer nodes.
-            let r_center = 3.2_f32;
-            let r_outer = 2.45_f32;
-            p.circle_stroke(c, r_center, stroke);
-            for (dx, dy) in [(-7.2_f32, -6.8_f32), (7.2, -6.8), (-7.2, 6.8), (7.2, 6.8)] {
-                let outer = c + Vec2::new(dx, dy);
-                let dir = Vec2::new(dx, dy).normalized();
-                p.line_segment([c + dir * r_center, outer - dir * r_outer], stroke);
-                p.circle_stroke(outer, r_outer, stroke);
+            // A small flow graph: one node feeding two, joined by elbow edges.
+            let node = Vec2::new(6.4, 5.2);
+            let top = Rect::from_center_size(c + Vec2::new(0.0, -6.6), node);
+            let left = Rect::from_center_size(c + Vec2::new(-6.6, 6.6), node);
+            let right = Rect::from_center_size(c + Vec2::new(6.6, 6.6), node);
+            for r in [top, left, right] {
+                p.rect_stroke(r, CornerRadius::same(2), stroke, StrokeKind::Middle);
             }
+            let bus_y = c.y;
+            p.line_segment([top.center_bottom(), Pos2::new(c.x, bus_y)], stroke);
+            p.add(Shape::line(
+                vec![
+                    left.center_top(),
+                    Pos2::new(left.center().x, bus_y),
+                    Pos2::new(right.center().x, bus_y),
+                    right.center_top(),
+                ],
+                stroke,
+            ));
         }
         NavId::Memory => {
             // Isometric wireframe 3D cube: outer hexagon + 3 inner Y-spokes.
@@ -282,40 +293,16 @@ pub fn paint_nav_icon(p: &Painter, c: Pos2, id: NavId, color: Color32) {
             }
         }
         NavId::Agents => {
-            // Friendly hollow robot head: antenna + rounded head + ear nubs + eyes + mouth.
-            let head = Rect::from_center_size(c + Vec2::new(0.0, 2.2), Vec2::new(16.4, 12.6));
-            p.rect_stroke(head, CornerRadius::same(4), stroke, StrokeKind::Middle);
-
-            // Top antenna stem and tip dot.
-            let ant_base = Pos2::new(c.x, head.top());
-            let ant_top = Pos2::new(c.x, head.top() - 3.6);
-            p.line_segment([ant_base, ant_top], stroke);
-            p.circle_filled(ant_top - Vec2::new(0.0, 1.3), 1.65, color);
-
-            // Side ear nubs.
-            let ear_y = head.center().y;
-            p.line_segment(
-                [
-                    Pos2::new(head.left() - 2.0, ear_y - 2.3),
-                    Pos2::new(head.left() - 2.0, ear_y + 2.3),
-                ],
+            // A chat bubble with a four-point spark: talking to the agent.
+            let body = Rect::from_min_max(c + Vec2::new(-9.5, -8.5), c + Vec2::new(9.5, 5.5));
+            p.add(Shape::closed_line(
+                chat_bubble_outline(body, 4.0, c.x - 5.5, c.x - 1.0, c + Vec2::new(-6.5, 9.5)),
                 stroke,
-            );
-            p.line_segment(
-                [
-                    Pos2::new(head.right() + 2.0, ear_y - 2.3),
-                    Pos2::new(head.right() + 2.0, ear_y + 2.3),
-                ],
-                stroke,
-            );
-
-            // Eyes and mouth.
-            p.circle_filled(c + Vec2::new(-3.4, 1.2), 1.45, color);
-            p.circle_filled(c + Vec2::new(3.4, 1.2), 1.45, color);
-            p.line_segment(
-                [c + Vec2::new(-2.6, 5.1), c + Vec2::new(2.6, 5.1)],
-                Stroke::new(1.55_f32, color),
-            );
+            ));
+            p.add(Shape::closed_line(
+                spark_outline(c + Vec2::new(0.0, -1.5), 4.6, 1.2),
+                Stroke::new(1.4_f32, color),
+            ));
         }
         NavId::Console => {
             // Cohesive hollow terminal frame + `>` prompt chevron + `_` cursor line.
@@ -405,6 +392,52 @@ fn settings_gear_outline_scaled(c: Pos2, scale: f32) -> Vec<Pos2> {
         }
     }
     pts
+}
+
+/// Outline of a rounded `body` with a tail on its bottom edge between `tail_x0` and
+/// `tail_x1` (both inside the straight part) that points to `tip`.
+fn chat_bubble_outline(body: Rect, r: f32, tail_x0: f32, tail_x1: f32, tip: Pos2) -> Vec<Pos2> {
+    const STEPS: usize = 6;
+    let arc = |pts: &mut Vec<Pos2>, center: Pos2, from: f32| {
+        for i in 0..=STEPS {
+            let a = from + (PI / 2.0) * i as f32 / STEPS as f32;
+            pts.push(center + Vec2::new(a.cos(), a.sin()) * r);
+        }
+    };
+    let mut pts = Vec::with_capacity(4 * (STEPS + 1) + 3);
+    // Clockwise from the top-left corner (y grows down).
+    arc(&mut pts, Pos2::new(body.left() + r, body.top() + r), PI);
+    arc(
+        &mut pts,
+        Pos2::new(body.right() - r, body.top() + r),
+        -PI / 2.0,
+    );
+    arc(
+        &mut pts,
+        Pos2::new(body.right() - r, body.bottom() - r),
+        0.0,
+    );
+    pts.push(Pos2::new(tail_x1, body.bottom()));
+    pts.push(tip);
+    pts.push(Pos2::new(tail_x0, body.bottom()));
+    arc(
+        &mut pts,
+        Pos2::new(body.left() + r, body.bottom() - r),
+        PI / 2.0,
+    );
+    pts
+}
+
+/// Outline of a four-point spark: tips at `outer` on the axes, waist at `inner` on the
+/// diagonals.
+fn spark_outline(c: Pos2, outer: f32, inner: f32) -> Vec<Pos2> {
+    (0..8)
+        .map(|i| {
+            let a = -PI / 2.0 + PI / 4.0 * i as f32;
+            let r = if i % 2 == 0 { outer } else { inner };
+            c + Vec2::new(a.cos(), a.sin()) * r
+        })
+        .collect()
 }
 
 /// Paints the hollow-stroke Settings gear in the `panel_toggle` / nav icon family.

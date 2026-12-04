@@ -3765,13 +3765,48 @@ fn toggle_review_pane(review_view: &mut ReviewViewState) {
 }
 
 /// The rail; returns the page clicked, for [`WorkspaceUi::go_to`] (#305).
+/// How long the selected pill takes to slide to a newly chosen page, like the chat tabs.
+const NAV_PILL_ANIM_S: f32 = 0.16;
+const NAV_ITEM_H: f32 = 48.0;
+const NAV_ITEM_GAP: f32 = 10.0;
+
+/// Top of the selected pill: eases toward the selected item (snaps under reduced motion).
+fn nav_pill_top(ctx: &egui::Context, id: egui::Id, target: f32, reduced: bool) -> f32 {
+    let anim_t = if reduced { 0.0 } else { NAV_PILL_ANIM_S };
+    ctx.animate_value_with_time(id, target, anim_t)
+}
+
 fn draw_nav(ui: &mut Ui, t: &Tokens, nav: NavId, collapsed: bool) -> Option<NavId> {
     let mut clicked = None;
     let item_w = ui.available_width();
-    let item_h = 48.0_f32;
+    let item_h = NAV_ITEM_H;
 
     ui.vertical(|ui| {
-        ui.spacing_mut().item_spacing.y = 10.0;
+        ui.spacing_mut().item_spacing.y = NAV_ITEM_GAP;
+        // The selected pill slides between items, painted under them.
+        let top0 = ui.cursor().top();
+        let left = ui.cursor().left();
+        if let Some(idx) = icons::NAV.iter().position(|&(id, _)| id == nav) {
+            let target = top0 + idx as f32 * (item_h + NAV_ITEM_GAP);
+            let pill_top = nav_pill_top(
+                ui.ctx(),
+                ui.id().with("nav_selected_pill"),
+                target,
+                motion::reduce_motion(),
+            );
+            let pill =
+                egui::Rect::from_min_size(egui::pos2(left, pill_top), Vec2::new(item_w, item_h));
+            paint_gradient_rounded_pill(
+                ui.painter(),
+                pill,
+                10.0,
+                1.15,
+                NAV_ITEM_SELECTED_FILL_LEFT,
+                NAV_ITEM_SELECTED_FILL_RIGHT,
+                NAV_ITEM_SELECTED_BORDER_LEFT,
+                NAV_ITEM_SELECTED_BORDER_RIGHT,
+            );
+        }
         for &(id, label) in icons::NAV {
             let selected = nav == id;
             let (rect, response) =
@@ -3779,16 +3814,7 @@ fn draw_nav(ui: &mut Ui, t: &Tokens, nav: NavId, collapsed: bool) -> Option<NavI
             let hovered = response.hovered();
             if ui.is_rect_visible(rect) {
                 if selected {
-                    paint_gradient_rounded_pill(
-                        ui.painter(),
-                        rect,
-                        10.0,
-                        1.15,
-                        NAV_ITEM_SELECTED_FILL_LEFT,
-                        NAV_ITEM_SELECTED_FILL_RIGHT,
-                        NAV_ITEM_SELECTED_BORDER_LEFT,
-                        NAV_ITEM_SELECTED_BORDER_RIGHT,
-                    );
+                    // The sliding pill above is the selection.
                 } else if hovered {
                     ui.painter().rect(
                         rect,
@@ -5058,7 +5084,7 @@ mod tests {
         let labels: Vec<&str> = icons::NAV.iter().map(|&(_, label)| label).collect();
         assert_eq!(
             labels,
-            vec!["IR Graph", "Memory", "Facts", "Agents", "Console"]
+            vec!["Agents", "Memory", "IR Graph", "Facts", "Console"]
         );
     }
 
