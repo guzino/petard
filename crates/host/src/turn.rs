@@ -4905,7 +4905,7 @@ async fn execute_one_tool(
                 .and_then(Value::as_array)
                 .map_or(0, Vec::len)
         );
-        return Ok((call_id, name, result, ok, err, summary, true));
+        return Ok((call_id, name, result, ok, err, summary, false));
     }
 
     // A second launch or attach of the same live target is redundant.
