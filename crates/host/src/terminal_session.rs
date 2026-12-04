@@ -412,8 +412,17 @@ pub fn prompt_line(tail: &str) -> Option<String> {
     let choice = ["[y/n]", "(y/n)", "[yes/no]", "(yes/no", "[y/n/", "(y/n/"]
         .iter()
         .any(|m| lower.contains(m));
-    let ends = line.ends_with([':', '?', '>', '#', '$', ']', ')']);
-    (choice || ends).then(|| line.to_string())
+    if choice {
+        return Some(line.to_string());
+    }
+    // A stalled progress bar is not a prompt: answering it would type ahead into the
+    // next real one, past its policy check.
+    let progress = line.contains('%')
+        || ["==", "##", "[=", "[#", "\u{2588}", "\u{2593}", "\u{2592}"]
+            .iter()
+            .any(|m| line.contains(m));
+    let ends = line.ends_with([':', '?', '>', '#', '$']);
+    (ends && !progress).then(|| line.to_string())
 }
 
 /// Why a prompt must be answered by a person, or `None` when the agent may answer it.
@@ -722,6 +731,17 @@ mod tests {
         assert_eq!(prompt_line(">>> ").as_deref(), Some(">>>"));
         assert_eq!(prompt_line("Name?\n"), None, "a finished line is output");
         assert_eq!(prompt_line("compiling 3 of 9"), None);
+        // Progress output that stalls is not a prompt.
+        assert_eq!(prompt_line("Downloading [===   ]"), None);
+        assert_eq!(prompt_line("Downloading [===   ] 40%"), None);
+        assert_eq!(prompt_line("Fetching objects..."), None);
+        assert_eq!(prompt_line("progress: ####------>"), None);
+        assert_eq!(prompt_line("(3/9)"), None);
+        assert_eq!(prompt_line("Continue...?").as_deref(), Some("Continue...?"));
+        assert_eq!(
+            prompt_line("Overwrite? [y/N] ").as_deref(),
+            Some("Overwrite? [y/N]")
+        );
         assert_eq!(prompt_line(""), None);
     }
 
