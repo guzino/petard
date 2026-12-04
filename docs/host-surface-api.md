@@ -195,15 +195,15 @@ from the same pieces a turn assembles, without calling the model. `409 no_projec
 project.
 
 - `rows`: `{ id, label, chars, tokens }` for `messages`, `summary`, `system`, `host_tools`,
-  `control_tools`, `facts`, `context_pack`, `context_index`, `constraints`; once a request was
+  `control_tools`, `external_tools` (servers a person started, #165), `facts`, `context_pack`, `context_index`, `constraints`; once a request was
   measured, also `calibration` (measured minus the rows' estimates, may be negative) and
   `since_last_request` (what the turn appended after it, as auto-summarize counts it). The rows
   add up to `used_tokens`.
 - `space`: `auto_summarize_buffer` (window minus the auto-summarize limit) and `free`.
 - `window_tokens`, `used_tokens`, `estimated_tokens`, `measured`, `auto_summarize`,
   `until_auto_summarize`.
-- `tools` / `detached_tools`: `{ name, provider: "host"|"control", chars, tokens }`; detached
-  tools are not sent.
+- `tools` / `detached_tools`: `{ name, provider: "host"|"control"|"external", chars, tokens }`;
+  detached tools are not sent. External tools are named `mcp__<server>__<tool>`.
 - `facts_entries`: `{ id, title, kind, attached, chars, tokens }`, attached in full or offered
   as one "available on request" line.
 - `index_files`: `{ path, kind: "guidance"|"source", chars, tokens }` of each excerpt sent.

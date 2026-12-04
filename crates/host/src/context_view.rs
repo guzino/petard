@@ -142,8 +142,11 @@ pub(crate) async fn sections(state: &SharedState) -> Sections {
         .iter()
         .filter_map(|t| crate::facts::tools::openai_name(t).map(str::to_string))
         .collect();
+    // Tools of the project MCP servers a person started (#165), as a turn adds them.
+    let external = state.lock().await.mcp_ext.openai_tools();
     let mut all = provider::mcp_tools_to_openai(&mcp);
     all.extend(host_tools);
+    all.extend(external);
     let (mut tools, mut detached) = (Vec::new(), Vec::new());
     for t in &all {
         let Some(name) = crate::facts::tools::openai_name(t) else {
@@ -151,6 +154,8 @@ pub(crate) async fn sections(state: &SharedState) -> Sections {
         };
         let origin = if host_names.iter().any(|h| h == name) {
             "host"
+        } else if crate::mcp_ext::is_external(name) {
+            "external"
         } else {
             "control"
         };
@@ -205,6 +210,11 @@ pub(crate) async fn handle_context(state: &SharedState) -> (u16, Value) {
         row("system", "System prompt", s.system.len()),
         row("host_tools", "Host tools", tool_chars("host")),
         row("control_tools", "Control MCP tools", tool_chars("control")),
+        row(
+            "external_tools",
+            "External MCP tools",
+            tool_chars("external"),
+        ),
         row("facts", "Facts", s.facts),
         row("context_pack", "Context pack", s.context_pack),
         row("context_index", "Context index", s.index),

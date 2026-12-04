@@ -272,6 +272,31 @@ fn percent(part: i64, whole: u64) -> String {
     format!("{:.1}%", part as f64 * 100.0 / whole as f64)
 }
 
+/// The attached tools grouped for the list: Host, Control MCP, then one group per started
+/// external MCP server (`mcp__<server>__<tool>`, #165). Empty groups are left out.
+fn tool_groups(tools: &[Tool]) -> Vec<(String, Vec<&Tool>)> {
+    let mut groups: Vec<(String, Vec<&Tool>)> = Vec::new();
+    for (provider, title) in [("host", "Host"), ("control", "Control MCP")] {
+        let list: Vec<&Tool> = tools.iter().filter(|x| x.provider == provider).collect();
+        if !list.is_empty() {
+            groups.push((title.to_string(), list));
+        }
+    }
+    let mut servers: std::collections::BTreeMap<&str, Vec<&Tool>> = Default::default();
+    for tool in tools.iter().filter(|x| x.provider == "external") {
+        let server = tool
+            .name
+            .strip_prefix("mcp__")
+            .and_then(|rest| rest.split("__").next())
+            .unwrap_or("external");
+        servers.entry(server).or_default().push(tool);
+    }
+    for (server, list) in servers {
+        groups.push((format!("MCP server {server}"), list));
+    }
+    groups
+}
+
 /// The chip colour of a breakdown row.
 fn row_color(id: &str) -> Color32 {
     match id {
@@ -280,6 +305,7 @@ fn row_color(id: &str) -> Color32 {
         "system" => palette::TEAL_TEXT,
         "host_tools" => palette::AMBER_TEXT,
         "control_tools" => palette::AMBER_TEXT.gamma_multiply(0.6),
+        "external_tools" => palette::AMBER_TEXT.gamma_multiply(0.4),
         "facts" => palette::GREEN_TEXT,
         "context_pack" => palette::ROSE_TEXT,
         "context_index" => palette::ROSE_TEXT.gamma_multiply(0.6),
@@ -457,11 +483,7 @@ pub fn show(ui: &mut Ui, t: &Tokens, state: &mut ContextTabState) -> Option<Cont
             state.tools_open = !state.tools_open;
         }
         if state.tools_open {
-            for (provider, title) in [("host", "Host"), ("control", "Control MCP")] {
-                let list: Vec<&Tool> = v.tools.iter().filter(|x| x.provider == provider).collect();
-                if list.is_empty() {
-                    continue;
-                }
+            for (title, list) in tool_groups(&v.tools) {
                 ui.label(RichText::new(title).size(11.5).color(t.muted));
                 for tool in list {
                     if list_row(
@@ -1041,6 +1063,38 @@ mod tests {
             assert_eq!(action, Some(ContextAction::OpenFact(want.into())));
             run(vec![]);
         }
+    }
+
+    #[test]
+    fn external_mcp_tools_group_by_their_server_after_host_and_control() {
+        let tool = |name: &str, provider: &str| Tool {
+            name: name.into(),
+            provider: provider.into(),
+            tokens: 10,
+        };
+        let tools = [
+            tool("mcp__gh__search_code", "external"),
+            tool("workspace_read", "host"),
+            tool("mcp__db__query", "external"),
+            tool("read_memory", "control"),
+            tool("mcp__gh__get_issue", "external"),
+        ];
+        let groups: Vec<(String, Vec<&str>)> = tool_groups(&tools)
+            .into_iter()
+            .map(|(title, list)| (title, list.iter().map(|t| t.name.as_str()).collect()))
+            .collect();
+        assert_eq!(
+            groups,
+            [
+                ("Host".to_string(), vec!["workspace_read"]),
+                ("Control MCP".to_string(), vec!["read_memory"]),
+                ("MCP server db".to_string(), vec!["mcp__db__query"]),
+                (
+                    "MCP server gh".to_string(),
+                    vec!["mcp__gh__search_code", "mcp__gh__get_issue"]
+                ),
+            ]
+        );
     }
 
     #[test]
