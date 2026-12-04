@@ -156,6 +156,8 @@ pub fn classify(tool: &str) -> ToolClass {
         "web_fetch" | "github_read" => ("network", false, false),
         "terminal" | "terminal_input" | "sweep" => ("terminal", false, false),
         "project" => ("propose", true, false),
+        // A project's own MCP server (#165): outside the sandbox's knowledge, so gated.
+        t if crate::mcp_ext::is_external(t) => ("external", true, true),
         _ => ("unknown", true, true),
     };
     ToolClass {

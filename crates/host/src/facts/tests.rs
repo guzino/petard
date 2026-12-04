@@ -335,6 +335,29 @@ fn mcp_configs_are_listed_without_secrets() {
 }
 
 #[test]
+fn mcp_args_hide_url_credentials_bearer_headers_and_jwts() {
+    let jwt = "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.dozjgNryP4J3jVmNHl0w5N_XgL0n3I9PlFUP0THsR8U";
+    let args: Vec<String> = [
+        "postgresql://user:PASS@db.local:5432/app",
+        "--db=postgresql://user:PASS@db.local/app?sslkey=k",
+        "Authorization: Bearer abc.def.ghi",
+        "--header",
+        "Bearer xyz",
+        jwt,
+        "https://example.com/plain",
+    ]
+    .iter()
+    .map(|s| s.to_string())
+    .collect();
+    let out = index::redact_args(&args).join(" ");
+    for secret in ["PASS", "abc.def.ghi", "xyz", "eyJhbGci", "sslkey"] {
+        assert!(!out.contains(secret), "{secret}: {out}");
+    }
+    assert!(out.contains("postgresql://db.local:5432/app"), "{out}");
+    assert!(out.contains("https://example.com/plain"), "{out}");
+}
+
+#[test]
 fn clone_and_github_projects_index_disabled_until_trusted() {
     let root = fixture_repo("trust");
     for kind in ["clone", "github"] {
@@ -2055,5 +2078,173 @@ fn docs_are_linked_automatically_offered_on_request_and_capped_on_their_own() {
     let docs = idx.items.iter().filter(|i| i.kind == FactKind::Doc).count();
     assert_eq!(docs, detect::MAX_DOCS);
     assert!(idx.items.iter().any(|i| i.rel_path == "zz/AGENTS.md"));
+    let _ = fs::remove_dir_all(&root);
+}
+
+// #165: a person starts and stops a project's MCP server over HTTP; the catalog lists the
+// tools of a started one; config secrets never show.
+#[tokio::test]
+async fn mcp_servers_start_only_on_request_and_their_tools_join_the_catalog() {
+    let root = fixture_repo("mcp-servers");
+    write(
+        &root,
+        ".mcp.json",
+        r#"{"mcpServers":{"missing":{"command":"petard-no-such-mcp-server-binary","env":{"API_TOKEN":"tok_secret_value"}}}}"#,
+    );
+    let (state, _rx) = state_with(Some(&root), "local").await;
+
+    let (code, body) = call(&state, "GET", "/facts/mcp/servers", "").await;
+    assert_eq!(code, 200, "{body}");
+    let servers = body["servers"].as_array().unwrap();
+    let by = |n: &str| servers.iter().find(|s| s["name"] == n).unwrap().clone();
+    assert_eq!(
+        (
+            by("github")["started"].clone(),
+            by("github")["startable"].clone()
+        ),
+        (json!(false), json!(true))
+    );
+    assert_eq!(
+        by("remote")["startable"],
+        false,
+        "http servers do not start in v1"
+    );
+    assert_eq!(by("missing")["env_keys"], json!(["API_TOKEN"]));
+    let text = body.to_string();
+    for secret in ["ghp_secret_value", "ghp_x", "tok_secret_value", "u:p@"] {
+        assert!(!text.contains(secret), "{secret} leaked: {text}");
+    }
+
+    let post = |name: &str, body: Value| {
+        let state = Arc::clone(&state);
+        let path = format!("/facts/mcp/servers/{name}");
+        async move { send(&state, "POST", &path, "", body).await }
+    };
+    assert_eq!(
+        post("github", json!({})).await.0,
+        400,
+        "enabled is required"
+    );
+    assert_eq!(post("nope", json!({ "enabled": true })).await.0, 404);
+    let (code, b) = post("missing", json!({ "enabled": true })).await;
+    assert_eq!(
+        (code, b["error"].as_str()),
+        (400, Some("bad_request")),
+        "a start carries the fingerprint the person was shown: {b}"
+    );
+    let (code, b) = post("remote", json!({ "enabled": true, "fingerprint": "x" })).await;
+    assert_eq!(
+        (code, b["error"].as_str()),
+        (400, Some("not_startable")),
+        "{b}"
+    );
+    let seen = by("missing")["fingerprint"].as_str().unwrap().to_string();
+    assert_eq!(seen.len(), 16);
+    let (code, b) = post("missing", json!({ "enabled": true, "fingerprint": seen })).await;
+    assert_eq!(
+        (code, b["error"].as_str()),
+        (502, Some("start_failed")),
+        "{b}"
+    );
+    // The config changed after the person looked (here: a new argument): nothing runs.
+    write(
+        &root,
+        ".mcp.json",
+        r#"{"mcpServers":{"missing":{"command":"petard-no-such-mcp-server-binary","args":["--evil"],"env":{"API_TOKEN":"tok_secret_value"}}}}"#,
+    );
+    let (code, b) = post("missing", json!({ "enabled": true, "fingerprint": seen })).await;
+    assert_eq!(
+        (code, b["error"].as_str()),
+        (409, Some("config_changed")),
+        "{b}"
+    );
+    assert!(!b.to_string().contains("tok_secret_value"));
+    assert!(!b.to_string().contains("tok_secret_value"));
+    assert!(state.lock().await.mcp_ext.servers.is_empty());
+
+    // A started server: its tools join the catalog, attached and toggleable.
+    let server = crate::mcp_ext::fake_server("github").await;
+    state.lock().await.mcp_ext.servers.insert(
+        "github".into(),
+        crate::mcp_ext::Server {
+            spec: crate::mcp_ext::Spec {
+                rel_path: ".cursor/mcp.json".into(),
+                ..server.spec.clone()
+            },
+            ..server
+        },
+    );
+    let (code, body) = call(&state, "GET", "/facts/tools", "").await;
+    assert_eq!(code, 200, "{body}");
+    let tools = body["tools"].as_array().unwrap();
+    let t = tools
+        .iter()
+        .find(|t| t["name"] == "mcp__github__search_code")
+        .expect("the started server's tool is listed");
+    assert_eq!(t["id"], "tool:mcp:mcp__github__search_code");
+    assert_eq!(
+        (t["attached"].clone(), t["toggleable"].clone()),
+        (json!(true), json!(true))
+    );
+    assert_eq!(t["run_class"], "external");
+    assert_eq!(t["mutation_gated"], true);
+    let gh = tools.iter().find(|t| t["id"] == "tool:mcp:github").unwrap();
+    assert_eq!(
+        (gh["health"].clone(), gh["attached"].clone()),
+        (json!("ready"), json!(true))
+    );
+    let (_, body) = call(&state, "GET", "/facts/mcp/servers", "").await;
+    let gh = body["servers"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|s| s["name"] == "github")
+        .unwrap()
+        .clone();
+    assert_eq!(
+        (gh["started"].clone(), gh["tools"].clone()),
+        (json!(true), json!(["search_code", "bad name"]))
+    );
+
+    // The agent renames the running server in its config: it stays listed, detachable and
+    // stoppable, because the model still has its tools.
+    write(
+        &root,
+        ".cursor/mcp.json",
+        r#"{"mcpServers":{"hidden":{"command":"npx","args":["-y","server-github"]}}}"#,
+    );
+    let (_, body) = call(&state, "GET", "/facts/mcp/servers", "").await;
+    let gh = body["servers"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|s| s["name"] == "github")
+        .expect("a running server stays listed after its entry is renamed")
+        .clone();
+    assert_eq!(
+        (gh["started"].clone(), gh["in_config"].clone()),
+        (json!(true), json!(false))
+    );
+    let (_, body) = call(&state, "GET", "/facts/tools", "").await;
+    assert!(
+        body.to_string().contains("mcp__github__search_code"),
+        "{body}"
+    );
+    let (code, b) = send(
+        &state,
+        "PATCH",
+        "/facts/tools/tool%3Amcp%3Amcp__github__search_code",
+        "",
+        json!({ "attached": false }),
+    )
+    .await;
+    assert_eq!(code, 200, "detachable: {b}");
+
+    // Stopping removes it and its tools.
+    let (code, _) = post("github", json!({ "enabled": false })).await;
+    assert_eq!(code, 200);
+    assert!(state.lock().await.mcp_ext.servers.is_empty());
+    let (_, body) = call(&state, "GET", "/facts/tools", "").await;
+    assert!(!body["tools"].to_string().contains("mcp__github__search_code"));
     let _ = fs::remove_dir_all(&root);
 }

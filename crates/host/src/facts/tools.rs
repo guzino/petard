@@ -24,7 +24,8 @@ pub const LOCKED: [&str; 8] = [
     "facts_read",
 ];
 pub const LOCK_REASON: &str = "Required by Petard host runtime";
-pub const EXTERNAL_REASON: &str = "External MCP servers are display-only in v1";
+pub const EXTERNAL_REASON: &str =
+    "A person starts or stops this server (POST /facts/mcp/servers/{name}); its tools attach once it runs";
 /// Tool error a detached tool call gets back.
 pub const DETACHED_ERROR: &str = "detached in Facts";
 /// `GET /facts/tools` re-lists control's tools when the cached list is older than this.
@@ -54,7 +55,7 @@ pub struct ToolEntry {
     pub toggleable: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub lock_reason: Option<&'static str>,
-    /// `ready` | `offline` | `external_only`.
+    /// `ready` | `offline` | `external_only` (a configured server nobody started).
     pub health: &'static str,
     pub health_detail: String,
     /// `observe` | `mutate_live` | `mutate_source` | `exec` | `network`.
@@ -116,11 +117,31 @@ fn entry(
     }
 }
 
-/// Host-local tools, then control's tools, then external servers.
+/// An external server a person started (#165), as the catalog sees it.
+#[derive(Debug, Clone, Default)]
+pub struct Started {
+    pub server: String,
+    /// Its `tools/list` entries.
+    pub tools: Vec<Value>,
+    pub error: Option<String>,
+}
+
+/// Host-local tools, then control's tools, then external servers (none started).
+#[cfg(test)]
 pub fn catalog(
     mcp: Option<&McpSnapshot>,
     detached: &[String],
     external: &[McpServerEntry],
+) -> Vec<ToolEntry> {
+    catalog_with(mcp, detached, external, &[])
+}
+
+/// [`catalog`] with the started external servers: each server's entry, then its tools.
+pub fn catalog_with(
+    mcp: Option<&McpSnapshot>,
+    detached: &[String],
+    external: &[McpServerEntry],
+    started: &[Started],
 ) -> Vec<ToolEntry> {
     let mut out: Vec<ToolEntry> = Vec::new();
     for t in provider::host_local_tool_schemas() {
@@ -167,7 +188,37 @@ pub fn catalog(
             health.clone(),
         ));
     }
-    for s in external {
+    // A running server whose config entry is gone or renamed still lists (and can be
+    // detached): the model still sees its tools.
+    let orphans: Vec<McpServerEntry> = started
+        .iter()
+        .filter(|r| !external.iter().any(|s| s.name == r.server))
+        .map(|r| McpServerEntry {
+            id: format!("mcp:running:{}", r.server),
+            name: r.server.clone(),
+            rel_path: "(no longer in the config)".into(),
+            origin: super::model::Origin::Petard,
+            transport: "stdio".into(),
+            command: None,
+            args: Vec::new(),
+            url: None,
+            env_keys: Vec::new(),
+            health: "running",
+            fingerprint: String::new(),
+        })
+        .collect();
+    for s in external.iter().chain(&orphans) {
+        let run = started.iter().find(|r| r.server == s.name);
+        let (health, detail) = match run {
+            None => (
+                "external_only",
+                "detected in a repo config; not started".to_string(),
+            ),
+            Some(Started { error: Some(e), .. }) => {
+                ("offline", format!("started; last call failed: {e}"))
+            }
+            Some(r) => ("ready", format!("started; {} tools", r.tools.len())),
+        };
         out.push(ToolEntry {
             id: format!("tool:mcp:{}", s.name),
             name: s.name.clone(),
@@ -175,15 +226,35 @@ pub fn catalog(
             provider_label: format!("MCP: {}", s.name),
             description: format!("{} server from {}", s.transport, s.rel_path),
             input_schema: Value::Null,
-            attached: false,
+            attached: run.is_some(),
             toggleable: false,
             lock_reason: Some(EXTERNAL_REASON),
-            health: "external_only",
-            health_detail: "detected in a repo config; Petard does not start it".into(),
+            health,
+            health_detail: detail.clone(),
             safety_class: "network",
             run_class: "external",
             mutation_gated: true,
         });
+        let Some(run) = run else {
+            continue;
+        };
+        for t in &run.tools {
+            let Some(tool) = t.get("name").and_then(Value::as_str) else {
+                continue;
+            };
+            let Some(name) = crate::mcp_ext::model_name(&s.name, tool) else {
+                continue;
+            };
+            out.push(entry(
+                &name,
+                "mcp",
+                &format!("MCP: {}", s.name),
+                t.get("description").and_then(Value::as_str).unwrap_or(""),
+                t.get("inputSchema").cloned().unwrap_or(Value::Null),
+                detached,
+                (health, detail.clone()),
+            ));
+        }
     }
     out
 }
@@ -243,6 +314,7 @@ mod tests {
             url: None,
             env_keys: vec![],
             health: "not_connected",
+            fingerprint: String::new(),
         };
         let cat = catalog(Some(&snap()), &detached, &[ext]);
         let get = |n: &str| cat.iter().find(|e| e.name == n).unwrap();
