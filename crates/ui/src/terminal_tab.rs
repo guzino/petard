@@ -181,6 +181,8 @@ pub struct Transcript {
     pub rev: u64,
     /// Lines dropped from the front so far.
     pub dropped: usize,
+    /// Clears so far: a clear restarts the find count.
+    pub clears: u64,
     chars: usize,
     /// Characters in the last (open) line.
     open_chars: usize,
@@ -347,6 +349,8 @@ impl Transcript {
             self.lines.push(Line::default());
         }
         self.cleared_from = self.lines.len().saturating_sub(1);
+        self.open_chars = 0;
+        self.clears += 1;
         self.rev += 1;
     }
 
@@ -382,20 +386,12 @@ impl Transcript {
     /// Brings `count` up to date. Lines before the open one never change, so only new
     /// lines and the open line are searched; a new find, a clear or a trim starts over.
     fn update_find_count(&self, session: &str, find: &str, count: &mut FindCount) {
-        if count.session != session
-            || count.find != find
-            || count.dropped != self.dropped
-            || count.cleared_from != self.cleared_from
-        {
+        if count.session != session || count.find != find || count.clears != self.clears {
             *count = FindCount {
                 session: session.to_string(),
                 find: find.to_string(),
-                dropped: self.dropped,
-                cleared_from: self.cleared_from,
-                rev: None,
-                settled_upto: self.cleared_from,
-                settled: 0,
-                total: 0,
+                clears: self.clears,
+                ..FindCount::default()
             };
         }
         if count.rev == Some(self.rev) {
@@ -408,11 +404,34 @@ impl Transcript {
                 find_ranges(&l.text(), find).len()
             }
         };
-        let open = self.lines.len().saturating_sub(1);
-        let from = count.settled_upto.min(open);
-        count.settled += self.lines[from..open].iter().map(matches).sum::<usize>();
-        count.settled_upto = open.max(from);
-        count.total = count.settled + self.lines.get(open).map_or(0, matches);
+        // Line indices here count from the first line ever, so a trim shifts nothing.
+        let start = self.dropped + self.cleared_from;
+        let open = self.dropped + self.lines.len().saturating_sub(1);
+        if count.counts.is_empty() {
+            count.first = start;
+        }
+        // A trim (or the clear point) drops counted lines from the front.
+        while count.first < start {
+            match count.counts.pop_front() {
+                Some(n) => count.settled -= n,
+                None => {
+                    count.first = start;
+                    break;
+                }
+            }
+            count.first += 1;
+        }
+        for abs in count.first + count.counts.len()..open {
+            let n = matches(&self.lines[abs - self.dropped]);
+            count.counts.push_back(n);
+            count.settled += n;
+        }
+        let open_line = if open >= start {
+            self.lines.get(open - self.dropped).map_or(0, matches)
+        } else {
+            0
+        };
+        count.total = count.settled + open_line;
         count.rev = Some(self.rev);
     }
 }
@@ -422,11 +441,12 @@ impl Transcript {
 struct FindCount {
     session: String,
     find: String,
-    dropped: usize,
-    cleared_from: usize,
+    clears: u64,
     rev: Option<u64>,
-    /// Lines before this index (in the current `lines`) are counted in `settled`.
-    settled_upto: usize,
+    /// Matches per settled line (every line before the open one), from line `first`
+    /// (counted from the first line ever).
+    counts: std::collections::VecDeque<usize>,
+    first: usize,
     settled: usize,
     total: usize,
 }
@@ -1389,6 +1409,35 @@ mod tests {
             .unwrap()
             .push("stdout", "ok\n");
         assert_eq!(count(&mut state), 1);
+    }
+
+    /// At the cap every append trims; the count drops only the trimmed lines' matches and
+    /// stays exact.
+    #[test]
+    fn the_find_count_stays_exact_across_trims() {
+        let mut tr = Transcript::default();
+        let mut count = FindCount::default();
+        let line = format!("err {}\n", "x".repeat(1_000));
+        for i in 0..1_000 {
+            tr.push("stdout", &line);
+            if i % 3 == 0 {
+                tr.push("stdout", "ok\n");
+            }
+            tr.update_find_count("t1", "err", &mut count);
+            if i % 97 == 0 || i == 999 {
+                assert_eq!(count.total, tr.count_matches("err"), "after push {i}");
+            }
+        }
+        assert!(tr.dropped > 0, "the log reached the cap");
+        assert_eq!(
+            count.counts.len() + 1,
+            tr.lines.len() - tr.cleared_from,
+            "one count per settled line, none rebuilt"
+        );
+        tr.clear_view();
+        assert_eq!(tr.open_chars, 0);
+        tr.update_find_count("t1", "err", &mut count);
+        assert_eq!(count.total, 0);
     }
 
     /// Output with no newline still wraps into rows and is trimmed at the cap.
