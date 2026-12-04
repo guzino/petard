@@ -174,9 +174,11 @@ impl DockLayout {
     }
 }
 
-/// Paints the vector icon for `tab` centered at `c` (about 14 x 14 pt).
+/// Paints the vector icon for `tab` centered at `c`: a 15 x 13 pt frame, stroked like the
+/// other title-bar icons and snapped to a pixel center so it stays crisp.
 pub fn paint_tab_icon(p: &Painter, c: Pos2, tab: DockTab, color: Color32) {
-    let stroke = Stroke::new(1.3_f32, color);
+    let c = crate::icons::snap_center(p, c);
+    let stroke = Stroke::new(crate::icons::TITLEBAR_ICON_STROKE, color);
     match tab {
         DockTab::Terminal => {
             // A console: a frame with a prompt chevron and a cursor line.
@@ -207,44 +209,23 @@ pub fn paint_tab_icon(p: &Painter, c: Pos2, tab: DockTab, color: Color32) {
             }
         }
         DockTab::Review => {
-            // File changes: a front page (folded corner, `+` over `-`) with a second page
-            // peeking out behind it, centered as a 13.5 x 16 pt glyph.
-            let front = Rect::from_center_size(c + Vec2::new(1.5, 1.5), Vec2::new(10.5, 13.0));
-            let fold = 3.0;
-            let back_dx = 3.0;
-            // Back page: only its top-left corner shows, meeting the front page at the fold.
-            p.add(Shape::line(
-                vec![
-                    Pos2::new(front.left() - back_dx, front.bottom() - 3.5),
-                    Pos2::new(front.left() - back_dx, front.top() - back_dx),
-                    Pos2::new(front.right() - fold, front.top() - back_dx),
-                    Pos2::new(front.right() - fold, front.top()),
-                ],
-                Stroke::new(1.3_f32, color.gamma_multiply(0.6)),
-            ));
-            p.add(Shape::closed_line(
-                vec![
-                    front.left_top(),
-                    Pos2::new(front.right() - fold, front.top()),
-                    Pos2::new(front.right(), front.top() + fold),
-                    front.right_bottom(),
-                    front.left_bottom(),
-                ],
-                stroke,
-            ));
-            let cx = front.center().x;
-            let plus = Pos2::new(cx, front.top() + 5.0);
+            // Changes: one rounded square with `+` over `-`, the frame shared with the
+            // Terminal and Context icons.
+            let frame = Rect::from_center_size(c, Vec2::new(15.0, 13.0));
+            p.rect_stroke(frame, CornerRadius::same(2), stroke, StrokeKind::Middle);
+            let arm = 2.2;
+            let plus = c + Vec2::new(0.0, -1.9);
             p.line_segment(
-                [plus - Vec2::new(2.2, 0.0), plus + Vec2::new(2.2, 0.0)],
+                [plus - Vec2::new(arm, 0.0), plus + Vec2::new(arm, 0.0)],
                 stroke,
             );
             p.line_segment(
-                [plus - Vec2::new(0.0, 2.2), plus + Vec2::new(0.0, 2.2)],
+                [plus - Vec2::new(0.0, arm), plus + Vec2::new(0.0, arm)],
                 stroke,
             );
-            let minus_y = front.top() + 9.6;
+            let minus = c + Vec2::new(0.0, 3.1);
             p.line_segment(
-                [Pos2::new(cx - 2.2, minus_y), Pos2::new(cx + 2.2, minus_y)],
+                [minus - Vec2::new(arm, 0.0), minus + Vec2::new(arm, 0.0)],
                 stroke,
             );
         }

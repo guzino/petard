@@ -4,9 +4,9 @@
 //! Custom 40 pt flat dark-neon titlebar for Petard.
 //!
 //! Layout (left / center / right):
-//! - Left: app icon, menu button, sidebar toggle (Workspace only), then the project name and
+//! - Left: menu button, sidebar toggle (Workspace only), then the project name and
 //!   the current repository (`owner/repo · branch`); each copies on click.
-//! - Center: the name `Petard`. Sandbox and live status are icon and dot only, parked
+//! - Center: the app icon in front of the name `Petard`. Sandbox and live status are icon and dot only, parked
 //!   just left of the right-hand tools. Model name is not painted.
 //! - Right: Settings gear, `panel-right` Review toggle (with unseen-proposed purple dot), and
 //!   flush 46 x 40 Windows caption buttons.
@@ -621,15 +621,17 @@ impl TitlebarModel {
     }
 }
 
-/// Left padding before the app icon.
+/// Left padding before the menu button.
 const MENU_PAD: f32 = 8.0;
 
-/// Square slot for the app icon, left of the menu button.
+/// Square slot for the app icon, in front of the centered `Petard` name.
 const LOGO_SLOT: f32 = brand::TITLEBAR_LOGO_HEIGHT_PT;
+/// Space between the app icon and the `Petard` name.
+const LOGO_GAP: f32 = 6.0;
 
-/// Hit rect of the app menu trigger (28 x 28), immediately right of the app icon.
+/// Hit rect of the app menu trigger (28 x 28), the first item on the left.
 pub fn menu_trigger_rect(bar: Rect) -> Rect {
-    let menu_left = bar.left() + MENU_PAD + LOGO_SLOT + ITEM_GAP;
+    let menu_left = bar.left() + MENU_PAD;
     Rect::from_center_size(
         Pos2::new(menu_left + TOOL_BTN * 0.5, bar.center().y),
         Vec2::splat(TOOL_BTN),
@@ -653,13 +655,20 @@ pub struct TitlebarLayout {
 }
 
 const TOOL_PAIR_GAP: f32 = 4.0;
+/// Space between title-bar groups. Left: app, navigation (sidebar, Back, Forward),
+/// project. Right: status, Settings, dock tabs. Buttons inside a group are
+/// [`TOOL_PAIR_GAP`] apart.
+const GROUP_GAP: f32 = 16.0;
 
 /// One title-bar button per dock tab, in [`DockTab::ALL`] order.
 pub const DOCK_TAB_BUTTONS: usize = DockTab::ALL.len();
 
-/// Fixed right-zone width: Settings (28), then 4 + 28 per dock tab, 8, 3 caption buttons.
+/// Fixed right-zone width: Settings (28), a group gap, the dock tabs (28 each, 4 apart), 8,
+/// then 3 caption buttons.
 pub const RIGHT_ZONE_W: f32 = TOOL_BTN
-    + (TOOL_PAIR_GAP + TOOL_BTN) * DOCK_TAB_BUTTONS as f32
+    + GROUP_GAP
+    + TOOL_BTN * DOCK_TAB_BUTTONS as f32
+    + TOOL_PAIR_GAP * (DOCK_TAB_BUTTONS as f32 - 1.0)
     + ITEM_GAP
     + CAPTION_BTN_W * 3.0;
 
@@ -700,7 +709,7 @@ pub fn right_zone_rects(bar: Rect) -> RightZone {
         )
     });
     let settings = Rect::from_center_size(
-        Pos2::new(dock_tabs[0].left() - TOOL_PAIR_GAP - TOOL_BTN * 0.5, cy),
+        Pos2::new(dock_tabs[0].left() - GROUP_GAP - TOOL_BTN * 0.5, cy),
         Vec2::splat(TOOL_BTN),
     );
     RightZone {
@@ -716,15 +725,12 @@ fn approx_text_w(text: &str, font_size: f32) -> f32 {
     text.chars().count() as f32 * font_size * 0.56
 }
 
-/// Gap between the Back and Forward buttons (they read as one pair).
-const NAV_BTN_GAP: f32 = 2.0;
-
-/// Width of the icon cluster on the left: app icon, menu, optional sidebar toggle.
+/// Width of the icon cluster on the left: the menu, then (Workspace only) the navigation
+/// group: sidebar toggle, Back and Forward.
 fn left_cluster_w(entry: bool) -> f32 {
-    let mut w = MENU_PAD + LOGO_SLOT + ITEM_GAP + TOOL_BTN;
+    let mut w = MENU_PAD + TOOL_BTN;
     if !entry {
-        // Sidebar toggle, then Back and Forward.
-        w += ITEM_GAP + TOOL_BTN + ITEM_GAP + TOOL_BTN + NAV_BTN_GAP + TOOL_BTN;
+        w += GROUP_GAP + TOOL_BTN * 3.0 + TOOL_PAIR_GAP * 2.0;
     }
     w
 }
@@ -738,12 +744,12 @@ pub fn compute_layout(model: &TitlebarModel, total_w: f32) -> TitlebarLayout {
     let t = tier(total_w);
     let right_w = RIGHT_ZONE_W;
     let left_w = left_cluster_w(model.entry);
-    let center_w = approx_text_w("Petard", 14.0);
-    let chips_w = TOOL_BTN + ITEM_GAP + TOOL_BTN;
+    let center_w = LOGO_SLOT + LOGO_GAP + approx_text_w("Petard", 14.0);
+    let chips_w = TOOL_BTN + TOOL_PAIR_GAP + TOOL_BTN + GROUP_GAP;
     let free = (total_w - left_w - center_w - chips_w - right_w - 16.0).max(0.0);
     // The identity cluster only borrows what is left after the drag gap floor, and never
     // crosses into the centered wordmark.
-    let half_left = (total_w * 0.5 - center_w * 0.5 - 12.0 - left_w - ITEM_GAP).max(0.0);
+    let half_left = (total_w * 0.5 - center_w * 0.5 - 12.0 - left_w - GROUP_GAP).max(0.0);
     let project_max_w = if model.project.is_some() || model.repo.is_some() {
         (free - MIN_DRAG_GAP)
             .min(half_left)
@@ -859,34 +865,13 @@ pub fn show(
         t.muted.gamma_multiply(0.7)
     };
 
-    // 2. Left zone: app icon, menu (already hit-tested), sidebar toggle, project + repo.
+    // 2. Left zone: menu (already hit-tested), sidebar toggle, project + repo.
     let cy = bar_rect.center().y;
-    let logo_aspect = {
-        let s = logo.size_vec2();
-        if s.y > 0.0 {
-            s.x / s.y
-        } else {
-            1.0
-        }
-    };
-    let slot = Rect::from_center_size(
-        Pos2::new(bar_rect.left() + MENU_PAD + LOGO_SLOT * 0.5, cy),
-        Vec2::splat(LOGO_SLOT),
-    );
-    let drawn_w = (LOGO_SLOT * logo_aspect).clamp(1.0, LOGO_SLOT);
-    let drawn_h = (drawn_w / logo_aspect.max(0.01)).clamp(1.0, LOGO_SLOT);
-    let logo_rect = Rect::from_center_size(slot.center(), Vec2::new(drawn_w, drawn_h));
-    egui::Image::new(logo)
-        .tint(if focused {
-            Color32::WHITE
-        } else {
-            Color32::from_white_alpha(180)
-        })
-        .paint_at(ui, logo_rect);
 
+    // Groups, 16 pt apart: [menu] [sidebar, Back, Forward] [project, repo].
     let mut x = menu_rect.right();
     if !model.entry {
-        x += ITEM_GAP;
+        x += GROUP_GAP;
         let left_toggle_rect =
             Rect::from_center_size(Pos2::new(x + TOOL_BTN * 0.5, cy), Vec2::splat(TOOL_BTN));
         if tool_icon_button(
@@ -903,16 +888,12 @@ pub fn show(
         {
             actions.push(TitlebarAction::ToggleSidebar);
         }
-        x = left_toggle_rect.right() + ITEM_GAP;
-        for (step, enabled, gap) in [
-            (crate::nav_history::NavStep::Back, model.nav_can_back, 0.0),
-            (
-                crate::nav_history::NavStep::Forward,
-                model.nav_can_forward,
-                NAV_BTN_GAP,
-            ),
+        x = left_toggle_rect.right();
+        for (step, enabled) in [
+            (crate::nav_history::NavStep::Back, model.nav_can_back),
+            (crate::nav_history::NavStep::Forward, model.nav_can_forward),
         ] {
-            x += gap;
+            x += TOOL_PAIR_GAP;
             let rect =
                 Rect::from_center_size(Pos2::new(x + TOOL_BTN * 0.5, cy), Vec2::splat(TOOL_BTN));
             if nav_step_button(ui, t, rect, step, enabled, focused) {
@@ -929,7 +910,7 @@ pub fn show(
             ui,
             t,
             model,
-            x + ITEM_GAP,
+            x + GROUP_GAP,
             cy,
             layout.project_max_w,
             focused,
@@ -971,7 +952,7 @@ pub fn show(
         "Settings (Ctrl+,)",
         settings_open,
         focused,
-        icons::paint_settings_gear,
+        icons::paint_titlebar_settings_gear,
     )
     .clicked()
     {
@@ -1013,32 +994,60 @@ pub fn show(
     let right_start_x = gear_rect.left();
 
     // 4. Centered name, then icon-only sandbox and live-status controls.
+    // The status pair is its own group, a group gap before Settings.
     let cn_rect = Rect::from_center_size(
-        Pos2::new(right_start_x - ITEM_GAP - TOOL_BTN * 0.5, cy),
+        Pos2::new(right_start_x - GROUP_GAP - TOOL_BTN * 0.5, cy),
         Vec2::splat(TOOL_BTN),
     );
     let sb_rect = Rect::from_center_size(
-        Pos2::new(cn_rect.left() - ITEM_GAP - TOOL_BTN * 0.5, cy),
+        Pos2::new(cn_rect.left() - TOOL_PAIR_GAP - TOOL_BTN * 0.5, cy),
         Vec2::splat(TOOL_BTN),
     );
 
     if layout.show_wordmark {
+        // The app icon and the name are centered together as one unit.
         let galley =
             ui.painter()
                 .layout_no_wrap("Petard".into(), FontId::proportional(14.0), active_ink);
         let wm_size = galley.size();
+        let logo_aspect = {
+            let s = logo.size_vec2();
+            if s.y > 0.0 {
+                s.x / s.y
+            } else {
+                1.0
+            }
+        };
+        let logo_w = (LOGO_SLOT * logo_aspect).clamp(1.0, LOGO_SLOT);
+        let logo_h = (logo_w / logo_aspect.max(0.01)).clamp(1.0, LOGO_SLOT);
+        let unit_w = logo_w + LOGO_GAP + wm_size.x;
         let left_limit = left_end_x + 8.0;
         let right_limit = sb_rect.left() - 8.0;
         let mut cx = bar_rect.center().x;
-        let half = wm_size.x * 0.5;
+        let half = unit_w * 0.5;
         if cx - half < left_limit {
             cx = left_limit + half;
         }
         if cx + half > right_limit {
             cx = right_limit - half;
         }
-        if right_limit - left_limit >= wm_size.x {
-            let wm_rect = Rect::from_center_size(Pos2::new(cx, cy), wm_size);
+        if right_limit - left_limit >= unit_w {
+            let unit_left = cx - half;
+            let logo_rect = Rect::from_center_size(
+                Pos2::new(unit_left + logo_w * 0.5, cy),
+                Vec2::new(logo_w, logo_h),
+            );
+            egui::Image::new(logo)
+                .tint(if focused {
+                    Color32::WHITE
+                } else {
+                    Color32::from_white_alpha(180)
+                })
+                .paint_at(ui, logo_rect);
+            let wm_rect = Rect::from_min_size(
+                Pos2::new(logo_rect.right() + LOGO_GAP, cy - wm_size.y * 0.5),
+                wm_size,
+            );
             ui.painter().galley(wm_rect.left_top(), galley, active_ink);
             let galley_b = ui.painter().layout_no_wrap(
                 "Petard".into(),
@@ -1050,12 +1059,16 @@ pub fn show(
                 galley_b,
                 active_ink,
             );
-            ui.interact(wm_rect, ui.id().with("tb_wordmark"), Sense::hover())
-                .on_hover_text(format!(
-                    "Petard {} ({})",
-                    env!("CARGO_PKG_VERSION"),
-                    env!("PETARD_GIT_SHA")
-                ));
+            ui.interact(
+                logo_rect.union(wm_rect),
+                ui.id().with("tb_wordmark"),
+                Sense::hover(),
+            )
+            .on_hover_text(format!(
+                "Petard {} ({})",
+                env!("CARGO_PKG_VERSION"),
+                env!("PETARD_GIT_SHA")
+            ));
         }
     }
 
@@ -1933,7 +1946,11 @@ mod tests {
                 );
             }
             assert!((last.right() + ITEM_GAP - z.minimize.left()).abs() < 0.01);
-            assert!((z.settings.right() + TOOL_PAIR_GAP - z.dock_tabs[0].left()).abs() < 0.01);
+            // Settings and the dock tabs are separate groups; the tabs sit close together.
+            assert!((z.settings.right() + GROUP_GAP - z.dock_tabs[0].left()).abs() < 0.01);
+            for pair in z.dock_tabs.windows(2) {
+                assert!((pair[0].right() + TOOL_PAIR_GAP - pair[1].left()).abs() < 0.01);
+            }
             assert!((z.close.right() - w).abs() < 0.01);
             assert!((w - z.settings.left() - RIGHT_ZONE_W).abs() < 0.01);
 
@@ -2112,16 +2129,14 @@ mod tests {
     }
 
     #[test]
-    fn t1_logo_is_left_of_menu_and_menu_wins_click_without_drag() {
+    fn t1_menu_is_first_on_the_left_and_wins_click_without_drag() {
         let ctx = egui::Context::default();
         let logo = dummy_logo(&ctx);
         let model = demo_model();
         let bar = Rect::from_min_size(Pos2::ZERO, Vec2::new(1280.0, TITLEBAR_H));
         let trigger = menu_trigger_rect(bar);
         assert_eq!(trigger.size(), Vec2::splat(TOOL_BTN));
-        let menu_left = MENU_PAD + LOGO_SLOT + ITEM_GAP;
-        assert!((trigger.left() - menu_left).abs() < 0.01);
-        assert!(trigger.left() > MENU_PAD + LOGO_SLOT);
+        assert!((trigger.left() - MENU_PAD).abs() < 0.01);
         let _ = run_titlebar_frame(&ctx, &logo, &model, vec![], false, 0.0);
 
         let (acts, cmds) = gesture(&ctx, &logo, &model, trigger.center(), None, 1.0);
@@ -2224,7 +2239,9 @@ mod tests {
                     model.entry,
                     l.drag_gap
                 );
-                assert!(l.left_w >= MENU_PAD + TOOL_BTN + ITEM_GAP + 18.0);
+                assert!(l.left_w >= MENU_PAD + TOOL_BTN);
+                // The app icon is budgeted with the centered name, not the left cluster.
+                assert!(l.center_w >= LOGO_SLOT + LOGO_GAP);
             }
         }
         let wl = compute_layout(&workspace, 1280.0);
