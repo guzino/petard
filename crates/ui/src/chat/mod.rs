@@ -36,7 +36,7 @@ pub use client::{apply_status_json, mark_unreachable, refresh_chat, ChatState};
 use crate::activity::ActivityKind;
 use crate::theme::Tokens;
 use crate::transport::{RunSnapshot, RunState, StepMode};
-use eframe::egui::{self, Align, Layout, RichText, Sense, Ui, UiBuilder, Vec2};
+use eframe::egui::{self, Align, Layout, RichText, Ui, UiBuilder, Vec2};
 use std::sync::{Arc, Mutex};
 
 /// Local extra agent tab spawned via `+ Agent` in the Multi-Agent Top Bar.
@@ -126,8 +126,12 @@ pub struct ChatViewState {
     pub attach: attach::AttachUi,
     /// Scroll and expansion state of each spawned agent's chat tab, by agent id.
     worker_streams: std::collections::HashMap<String, stream::StreamState>,
-    /// The last chat action error already posted to the bottom bar.
-    posted_action_error: Option<String>,
+    /// The last chat action error already posted to the bottom bar, with its action's seq.
+    posted_action_error: (u64, Option<String>),
+    /// The host's last turn error already posted to the bottom bar.
+    posted_turn_error: Option<String>,
+    /// A lost connection was posted to the bottom bar; cleared once the host answers again.
+    posted_offline: bool,
 }
 
 impl ChatViewState {
@@ -242,13 +246,8 @@ pub fn draw_agents_page(
             view.post(kind, notice);
         }
     }
-    // A failed send or new chat goes to the bottom bar once, not above the stream.
-    if chat.action_error != view.posted_action_error {
-        if let Some(err) = chat.action_error.clone() {
-            view.post(ActivityKind::Error, capitalize_first(&err));
-        }
-        view.posted_action_error = chat.action_error.clone();
-    }
+    post_action_error(chat, view);
+    post_host_errors(chat, view);
     let busy = page_busy(chat, page.run);
     let ready = chat.reachable && chat.has_chat_project();
     let turn_id = page.run.and_then(|r| r.turn_id.as_deref());
@@ -309,12 +308,6 @@ pub fn draw_agents_page(
         },
     );
 
-    let alert = chat.alert();
-    let alert_h = if alert.is_some() {
-        layout::ALERT_H
-    } else {
-        0.0
-    };
     let row_h = ui.fonts(|f| f.row_height(&composer::text_font()));
     let metrics = layout::composer_metrics(view.composer.rows, row_h, page_h);
     let composer_total_h = metrics.box_h + composer::extra_chrome_height(&view.composer);
@@ -328,7 +321,12 @@ pub fn draw_agents_page(
     view.stream.live_agents = page.run.map(|r| r.agents.clone()).unwrap_or_default();
     view.stream.active_model_label = page.model_label.clone();
 
-    let dock_h = (gate_h + queue_h + composer_total_h + notice_h + layout::DOCK_GAP + layout::DOCK_BOTTOM_PAD)
+    let dock_h = (gate_h
+        + queue_h
+        + composer_total_h
+        + notice_h
+        + layout::DOCK_GAP
+        + layout::DOCK_BOTTOM_PAD)
         .min((page_h - layout::STREAM_MIN_H).max(0.0));
     let stream_h = (page_h - dock_h).max(layout::STREAM_MIN_H);
     let stream_region = egui::Rect::from_min_size(content.min, Vec2::new(page_w, stream_h));
@@ -466,25 +464,9 @@ pub fn draw_agents_page(
         // Hard-clip the stream to the island: egui's ScrollArea otherwise widens its content clip
         // by `clip_rect_margin`, letting scrolled rows bleed above the island's top edge.
         ui.set_clip_rect(stream_region.intersect(ui.clip_rect()));
-        if let Some(err) = alert {
-            ui.allocate_ui_with_layout(
-                Vec2::new(page_w, alert_h),
-                Layout::left_to_right(Align::Center),
-                |ui| {
-                    ui.add_space(side_pad);
-                    let (r, _) = ui.allocate_exact_size(Vec2::splat(10.0), Sense::hover());
-                    ui.painter()
-                        .circle_filled(r.center(), 3.5, palette::ROSE_TEXT);
-                    ui.add(
-                        egui::Label::new(RichText::new(err).color(palette::ROSE_TEXT).size(11.5))
-                            .truncate(),
-                    );
-                },
-            );
-        }
         let stream_rect = egui::Rect::from_min_size(
             ui.cursor().min,
-            Vec2::new(page_w, (stream_region.height() - alert_h).max(1.0)),
+            Vec2::new(page_w, stream_region.height().max(1.0)),
         );
         ui.allocate_new_ui(
             UiBuilder::new()
@@ -987,6 +969,43 @@ fn region<R>(ui: &mut Ui, rect: egui::Rect, top_gap: f32, add: impl FnOnce(&mut 
     .inner
 }
 
+/// A failed send or new chat goes to the bottom bar once per action, not above the stream.
+/// Keyed by the action's seq too, so a second refused send posts its reason again; the seq
+/// is bumped in the same lock that clears the error, so the previous error never re-posts.
+fn post_action_error(chat: &ChatState, view: &mut ChatViewState) {
+    let key = (chat.action_seq, chat.action_error.clone());
+    if key != view.posted_action_error {
+        if let Some(err) = chat.action_error.as_deref() {
+            view.post(ActivityKind::Error, capitalize_first(err));
+        }
+        view.posted_action_error = key;
+    }
+}
+
+/// Posts the host's errors to the bottom bar once each, never inline on the page: a lost
+/// connection (once per outage; the title bar's connection icon shows it while it lasts) and
+/// the error the last turn ended with (once per distinct error).
+fn post_host_errors(chat: &ChatState, view: &mut ChatViewState) {
+    match chat.offline_notice() {
+        Some(notice) if !view.posted_offline => {
+            view.post(ActivityKind::Error, notice);
+            view.posted_offline = true;
+        }
+        Some(_) => {}
+        None => {
+            if chat.reachable {
+                view.posted_offline = false;
+            }
+        }
+    }
+    if chat.last_error != view.posted_turn_error {
+        if let Some(err) = chat.last_error.as_deref().filter(|e| !e.trim().is_empty()) {
+            view.post(ActivityKind::Error, capitalize_first(err));
+        }
+        view.posted_turn_error = chat.last_error.clone();
+    }
+}
+
 /// `send failed: x` -> `Send failed: x`, so host-side wording reads as a sentence in the bar.
 fn capitalize_first(s: &str) -> String {
     let mut c = s.chars();
@@ -1416,6 +1435,66 @@ mod tests {
             "the reason goes to the bottom bar"
         );
         assert!(view.queue.is_empty());
+    }
+
+    #[test]
+    fn the_same_refusal_posts_again_for_each_send_but_not_every_frame() {
+        let mut view = ChatViewState::default();
+        let mut chat = ChatState::default();
+        let posts = |chat: &ChatState, view: &mut ChatViewState| {
+            post_action_error(chat, view);
+            view.outbox.drain(..).count()
+        };
+        let refuse = |chat: &mut ChatState| {
+            chat.action_error = None;
+            chat.action_seq += 1;
+            chat.action_error = Some("no API key is set".into());
+        };
+        refuse(&mut chat);
+        assert_eq!(posts(&chat, &mut view), 1);
+        assert_eq!(
+            posts(&chat, &mut view),
+            0,
+            "once per refusal, not per frame"
+        );
+        refuse(&mut chat);
+        assert_eq!(posts(&chat, &mut view), 1, "a second send posts again");
+    }
+
+    #[test]
+    fn host_errors_reach_the_bottom_bar_once_each() {
+        let mut view = ChatViewState::default();
+        let mut chat = ChatState {
+            offline_error: Some("http://127.0.0.1:7410/api/chat: Network Error".into()),
+            ..ChatState::default()
+        };
+        let texts = |view: &mut ChatViewState| -> Vec<String> {
+            view.outbox.drain(..).map(|a| a.text).collect()
+        };
+
+        post_host_errors(&chat, &mut view);
+        post_host_errors(&chat, &mut view);
+        assert_eq!(
+            texts(&mut view),
+            vec!["Lost connection to the host (127.0.0.1:7410)"],
+            "one post per outage, without the raw transport error"
+        );
+
+        chat.reachable = true;
+        chat.offline_error = None;
+        chat.last_error = Some("model returned 500".into());
+        post_host_errors(&chat, &mut view);
+        post_host_errors(&chat, &mut view);
+        assert_eq!(texts(&mut view), vec!["Model returned 500"]);
+
+        chat.reachable = false;
+        chat.offline_error = Some("down".into());
+        post_host_errors(&chat, &mut view);
+        assert_eq!(
+            texts(&mut view),
+            vec!["Lost connection to the host"],
+            "a new outage posts again"
+        );
     }
 
     #[test]

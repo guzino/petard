@@ -130,6 +130,8 @@ pub fn themed_text_input(
             .id(edit_id)
             .password(opts.password)
             .frame(false)
+            // The edit box fills the field; keep the line in its middle, not at the top.
+            .vertical_align(Align::Center)
             .font(font)
             .text_color(t.ink)
             .hint_text(
@@ -2285,6 +2287,60 @@ pub(crate) mod overlay_test {
 mod tests {
     use super::*;
     use eframe::egui::{Event, PointerButton, RawInput};
+
+    #[test]
+    fn field_text_sits_in_the_middle_of_text_and_search_fields() {
+        let t = Tokens::default();
+        for text in ["", "typed"] {
+            for search in [false, true] {
+                let ctx = egui::Context::default();
+                let mut value = text.to_string();
+                let mut field = Rect::NOTHING;
+                let out = ctx.run(
+                    RawInput {
+                        screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(400.0, 120.0))),
+                        ..Default::default()
+                    },
+                    |ctx| {
+                        egui::CentralPanel::default().show(ctx, |ui| {
+                            field = if search {
+                                crate::shell::themed_search_input(
+                                    ui, &t, "s", &mut value, "API key", 220.0,
+                                )
+                                .rect
+                            } else {
+                                themed_text_input(
+                                    ui,
+                                    &t,
+                                    "f",
+                                    &mut value,
+                                    TextInputOptions::new("API key", 220.0),
+                                )
+                                .rect
+                            };
+                        });
+                    },
+                );
+                let want = if text.is_empty() { "API key" } else { text };
+                let line = out
+                    .shapes
+                    .iter()
+                    .find_map(|cs| match &cs.shape {
+                        Shape::Text(ts) if ts.galley.text() == want => {
+                            Some(ts.galley.rect.translate(ts.pos.to_vec2()))
+                        }
+                        _ => None,
+                    })
+                    .unwrap_or_else(|| panic!("{want:?} drawn"));
+                assert!(
+                    (line.center().y - field.center().y).abs() <= 1.0,
+                    "{want:?} (search {search}) at {:.1}, field middle {:.1}",
+                    line.center().y,
+                    field.center().y
+                );
+            }
+        }
+    }
 
     #[test]
     fn menu_items_click_only_when_enabled() {

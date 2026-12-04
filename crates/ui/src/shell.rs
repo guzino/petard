@@ -437,6 +437,8 @@ pub fn themed_search_input(
         egui::TextEdit::singleline(query)
             .id(edit_id)
             .frame(false)
+            // The edit box fills the field; keep the line in its middle, not at the top.
+            .vertical_align(Align::Center)
             .font(FontId::proportional(12.5))
             .text_color(t.ink)
             .hint_text(

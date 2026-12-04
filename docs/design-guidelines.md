@@ -326,6 +326,10 @@ text), the `…` glyph is allowed instead. Copy is plain English: "Opened ir.rs:
   text) with a close button, for ~12 s, and stays in the history. Inline error text is kept
   only for state that belongs where it is: a page that is offline or empty, a field's
   validation next to its input, per-row status, a modal's own result (Settings tests).
+- **A lost host connection** is the title bar's connection icon (rose dot) while it lasts, plus
+  one bottom-bar error per outage naming the host (`Lost connection to the host (addr)`), never
+  a raw transport error or a strip above the page. A turn the host ended with an error is
+  posted once the same way.
 - Post only what the user cannot already see: copies, attachments, opened files, queued
   messages, rebuilds, run notices, pauses, warnings, review and git results (approved, rejected,
   committed, pull request opened, revision deleted, constraints, snapshots, a new revision

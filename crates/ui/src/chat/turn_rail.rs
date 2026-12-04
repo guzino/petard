@@ -60,12 +60,13 @@ pub(crate) fn user_tick_color(active: bool) -> Color32 {
     }
 }
 
-/// Viewport lens fill and its right-edge indicator.
+/// Viewport lens fill and its right-edge indicator. At rest the lens is not drawn (in a short
+/// chat it would cover the whole track); hovering the rail shows it, faintly.
 pub(crate) fn lens_colors(hovered: bool) -> (Color32, Color32) {
     if hovered {
-        (rail_ink(34), rail_ink(170))
+        (rail_ink(7), rail_ink(48))
     } else {
-        (rail_ink(20), rail_ink(110))
+        (Color32::TRANSPARENT, Color32::TRANSPARENT)
     }
 }
 
@@ -616,6 +617,13 @@ mod tests {
             assert!(is_grey(lens) && is_grey(edge), "lens stays grey");
             assert!(lens.a() < 64, "lens stays see-through");
         }
+        let (rest, rest_edge) = lens_colors(false);
+        assert_eq!((rest.a(), rest_edge.a()), (0, 0), "at rest the lens is not drawn");
+        let (hover, hover_edge) = lens_colors(true);
+        assert!(
+            hover.a() <= 8 && hover_edge.a() <= 48,
+            "hovered, the lens is faint"
+        );
         for active in [false, true] {
             assert!(is_grey(user_tick_color(active)));
             assert!(is_grey(turn_bar_color(active, false)));

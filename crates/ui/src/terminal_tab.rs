@@ -588,29 +588,33 @@ fn policy_request(body: Option<Value>) -> Result<PolicyView, String> {
     serde_json::from_value(v).map_err(|e| e.to_string())
 }
 
+/// Space between the policy panel's groups and around it.
+const POLICY_GAP: f32 = 12.0;
+
 /// The prompt-policy panel (#293): which prompts the agent must leave to a person.
 fn policy_panel(ui: &mut Ui, t: &Tokens, state: &mut TerminalTabState) {
     if !state.policy.open {
         return;
     }
     let ctx = ui.ctx().clone();
-    ui.add_space(6.0);
+    ui.add_space(POLICY_GAP);
+    // The `Prompt policy` button above names the panel, so it opens straight on its content.
     egui::Frame::NONE
         .fill(palette::INSET_BG)
         .corner_radius(palette::R_CTRL)
-        .inner_margin(egui::Margin::symmetric(10, 8))
+        .inner_margin(egui::Margin::symmetric(14, 12))
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
-            ui.label(RichText::new("Prompt policy").size(12.5).color(t.ink));
+            ui.spacing_mut().item_spacing.y = 4.0;
             ui.label(
                 RichText::new(
                     "Passwords, host keys and destructive confirmations always need you. \
-                     Add more for this project:",
+                     Add more for this project.",
                 )
                 .size(11.5)
                 .color(t.muted),
             );
-            ui.add_space(6.0);
+            ui.add_space(POLICY_GAP);
             let loaded = state.policy.saved.is_some();
             ui.add_enabled_ui(loaded, |ui| {
                 widgets::themed_checkbox(
@@ -620,12 +624,13 @@ fn policy_panel(ui: &mut Ui, t: &Tokens, state: &mut TerminalTabState) {
                     "Every prompt needs you",
                 )
                 .on_hover_text("The agent answers no prompt in this project");
-                ui.add_space(6.0);
+                ui.add_space(POLICY_GAP);
                 ui.label(
-                    RichText::new("Also when a prompt mentions (comma-separated):")
+                    RichText::new("Also when a prompt mentions (comma-separated)")
                         .size(11.5)
                         .color(t.muted),
                 );
+                ui.add_space(2.0);
                 let w = ui.available_width();
                 widgets::themed_text_input(
                     ui,
@@ -635,7 +640,7 @@ fn policy_panel(ui: &mut Ui, t: &Tokens, state: &mut TerminalTabState) {
                     widgets::TextInputOptions::new("publish, migrate, deploy", w),
                 );
             });
-            ui.add_space(6.0);
+            ui.add_space(POLICY_GAP);
             ui.horizontal(|ui| {
                 let changed = state.policy.saved.as_ref().is_some_and(|s| {
                     s.all_prompts != state.policy.draft_all
@@ -707,8 +712,10 @@ impl TerminalTabState {
                 Err(e) => self.error = Some(e),
             }
         }
+        // A failed send or stop is an action's result: the bottom bar shows it, even while a
+        // session is open (the tab's own error line only shows with no sessions).
         if let Some(Err(e)) = self.send_slot.lock().ok().and_then(|mut g| g.take()) {
-            self.error = Some(e);
+            crate::activity::error(ctx, send_failure(&e));
         }
 
         let list_every = if visible { LIST_VISIBLE } else { LIST_HIDDEN };
@@ -1011,6 +1018,16 @@ impl TerminalTabState {
     }
 }
 
+/// Bottom-bar text for a terminal send or stop the host refused or never got.
+fn send_failure(err: &str) -> String {
+    let err = err.trim();
+    if err.is_empty() {
+        "Terminal: the host did not take the input".to_string()
+    } else {
+        format!("Terminal: {err}")
+    }
+}
+
 /// A run of text with one style.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Span {
@@ -1138,13 +1155,13 @@ fn tab_label(s: &SessionSummary) -> String {
 
 pub fn show(ui: &mut Ui, t: &Tokens, state: &mut TerminalTabState) {
     if state.sessions.is_empty() {
-        ui.add_space(6.0);
+        ui.add_space(8.0);
         ui.label(
             RichText::new("No terminal sessions yet.")
                 .size(13.0)
                 .color(t.ink),
         );
-        ui.add_space(4.0);
+        ui.add_space(6.0);
         ui.label(
             RichText::new(
                 "Commands the agent runs show here live. When one waits for input, answer it here.",
@@ -1156,7 +1173,7 @@ pub fn show(ui: &mut Ui, t: &Tokens, state: &mut TerminalTabState) {
             ui.add_space(6.0);
             ui.label(RichText::new(e).size(11.5).color(t.muted));
         }
-        ui.add_space(6.0);
+        ui.add_space(16.0);
         if widgets::themed_ghost_button(ui, t, "Prompt policy", true)
             .on_hover_text("Which prompts the agent must leave to you, for this project")
             .clicked()
@@ -1446,6 +1463,24 @@ pub fn show(ui: &mut Ui, t: &Tokens, state: &mut TerminalTabState) {
 mod tests {
     use super::*;
 
+    #[test]
+    fn a_failed_send_goes_to_the_bottom_bar_not_the_tab() {
+        let ctx = egui::Context::default();
+        let mut tab = TerminalTabState::default();
+        tab.listed_at = Some(Instant::now()); // no list fetch in a unit test
+        *tab.send_slot.lock().unwrap() = Some(Err("409 session ended".into()));
+        tab.poll(&ctx, true);
+        assert_eq!(tab.error, None, "not painted in the tab");
+        assert_eq!(
+            send_failure("409 session ended"),
+            "Terminal: 409 session ended"
+        );
+        assert_eq!(
+            send_failure("  "),
+            "Terminal: the host did not take the input"
+        );
+    }
+
     fn summary(running: bool, waiting: bool, human: Option<&str>) -> SessionSummary {
         SessionSummary {
             id: "t1".into(),
@@ -1703,8 +1738,10 @@ mod tests {
                 state.policy.saved = Some(saved);
                 let texts = texts_at(width, &mut state);
                 let has = |want: &str| texts.iter().any(|(s, _)| s.contains(want));
+                // The button names the panel: `Prompt policy` alone, `Policy` beside sessions.
+                let button = if with_session { "Policy" } else { "Prompt policy" };
                 for want in [
-                    "Prompt policy",
+                    button,
                     "always need you",
                     "Every prompt needs you",
                     "Also when a prompt mentions",
@@ -1713,6 +1750,18 @@ mod tests {
                 ] {
                     assert!(has(want), "{width} {with_session}: {want}: {texts:?}");
                 }
+                assert_eq!(
+                    texts.iter().filter(|(s, _)| s.ends_with("olicy")).count(),
+                    1,
+                    "the button names the panel; no second heading"
+                );
+                let top = |want: &str| texts.iter().find(|(s, _)| s.contains(want)).unwrap().1;
+                assert!(
+                    top("Also when a prompt mentions").top()
+                        - top("Every prompt needs you").bottom()
+                        >= 10.0,
+                    "{width} {with_session}: groups have room between them"
+                );
                 for (s, r) in &texts {
                     assert!(
                         r.right() <= width + 0.5,

@@ -2365,7 +2365,7 @@ fn assistant_message(
         ui.spacing_mut().item_spacing.y = 11.0;
 
         let mut open_thought_popup = false;
-        // 1. Flat Obsidian-Neon Assistant Header: `Petard` + model pill + inline Thought button.
+        // 1. Flat Obsidian-Neon Assistant Header: `Petard` + model name + inline Thought button.
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 8.0;
             ui.label(
@@ -2375,17 +2375,12 @@ fn assistant_message(
                     .size(13.5),
             );
             if let Some(model) = model_str {
-                Frame::NONE
-                    .fill(palette::SURFACE_1)
-                    .corner_radius(palette::R_CHIP)
-                    .inner_margin(egui::Margin::symmetric(7, 2))
-                    .show(ui, |ui| {
-                        ui.label(
-                            RichText::new(model)
-                                .font(FontId::monospace(11.0))
-                                .color(palette::TEXT_MUTED),
-                        );
-                    });
+                // Plain muted text: no chip behind it.
+                ui.label(
+                    RichText::new(model)
+                        .font(FontId::monospace(11.0))
+                        .color(palette::TEXT_MUTED),
+                );
             }
             if timeline::render_thought_button(
                 ui,
