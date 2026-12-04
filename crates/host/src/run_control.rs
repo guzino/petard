@@ -113,6 +113,8 @@ pub enum PauseReason {
     Step,
     MutationGate,
     Proposal,
+    /// A terminal command waits on a prompt only a person may answer (#293).
+    NeedsYou,
 }
 
 impl PauseReason {
@@ -122,6 +124,7 @@ impl PauseReason {
             PauseReason::Step => "step",
             PauseReason::MutationGate => "mutation_gate",
             PauseReason::Proposal => "proposal",
+            PauseReason::NeedsYou => "needs_you",
         }
     }
 }
@@ -684,6 +687,17 @@ impl RunControl {
         self.pause.as_ref()?;
         self.ending = true;
         Some(self.release(Action::Resume))
+    }
+
+    /// A "Needs you" pause ends because the person answered the prompt (or the command
+    /// exited). Returns its `run_gate answered` payload.
+    pub fn release_answered(&mut self) -> Option<Value> {
+        if self.pause.as_ref()?.reason != PauseReason::NeedsYou {
+            return None;
+        }
+        let mut gate = self.release(Action::Resume);
+        gate["decision"] = json!("answered");
+        Some(gate)
     }
 
     /// Stop/Reset: discard any held pause. Returns its `run_gate stopped` payload.
