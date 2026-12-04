@@ -217,20 +217,26 @@ Tokens are estimated as chars / 4.
 External MCP servers from the project's `.cursor/mcp.json`, `.vscode/mcp.json` and `.mcp.json`
 (#165). `GET` lists each configured server as Facts detected it (`name`, `rel_path`,
 `transport`, `command`, `args` with secret-looking values redacted, `url` without userinfo or
-query, `env_keys` with names only) plus `started`, `health` (`not_started`, `running`,
-`error`), `error`, `tools` (names, once started) and `startable` (stdio servers with a
-command; `http`/`sse` servers do not start in v1).
+query, `env_keys` with names only; URL credentials, bearer headers and JWTs in args are redacted)
+plus `fingerprint` (identifies exactly what would run, without showing it), `started`,
+`health` (`not_started`, `running`, `error`), `error`, `tools` (names, once started),
+`startable` (stdio servers with a command; `http`/`sse` servers do not start in v1),
+`in_config` and `config_changed` (the running process differs from the config now). A
+running server whose config entry was renamed or removed is still listed (`in_config:
+false`), so it can always be seen and stopped.
 
-`POST { "enabled": true|false, "rel_path"? }` starts or stops one server. This is a person's
-action over HTTP; no agent tool reaches it. Starting reads the config at that moment and runs
-exactly that command in the project folder with a minimal environment: `PATH`, home and temp
-variables and the config's own `env`, never the host's model or GitHub keys. Petard then
-lists the server's tools. Nothing restarts on its own: a server that exits, or whose config
-changes, stays as it is until a person starts it again. Approvals live in host memory and end
-when the project closes or switches, or the host restarts. Errors: 400 `enabled` missing or the
-server cannot start (`not_startable`, e.g. an http server), 404 `unknown_server`, 502
-`start_failed` (the command did not start or answer `initialize` / `tools/list` within 20 s),
-409 `project_changed`. The reply is the `GET` view.
+`POST { "enabled": true|false, "fingerprint", "rel_path"? }` starts or stops one server. This
+is a person's action over HTTP; no agent tool reaches it. Starting needs the `fingerprint` the
+person was shown: if the config changed since, the start is refused (409 `config_changed`)
+until they look again. It then runs that command in the project folder with a minimal
+environment: `PATH`, home and temp variables and the config's own `env`, never the host's
+model or GitHub keys, and lists the server's tools. Stopping works on a running server
+whatever its config says now and kills the process at once, even during a call. Nothing
+restarts on its own. Approvals live in host memory and end when the project closes or
+switches, or the host restarts. Errors: 400 `enabled` or `fingerprint` missing, or the server
+cannot start (`not_startable`, e.g. an http server), 404 `unknown_server`, 409
+`config_changed` or `project_changed`, 502 `start_failed` (the command did not start or
+answer `initialize` / `tools/list` within 20 s). The reply is the `GET` view.
 
 A started server's tools reach the model as `mcp__<server>__<tool>`. Each one also appears in
 `GET /facts/tools` with id `tool:mcp:mcp__<server>__<tool>`, run class `external` and
