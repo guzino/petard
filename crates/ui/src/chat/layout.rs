@@ -13,7 +13,6 @@ pub const WIDE_MIN: f32 = 960.0;
 pub const MEDIUM_MIN: f32 = 620.0;
 
 pub const HEADER_H: f32 = 34.0;
-pub const ALERT_H: f32 = 26.0;
 /// Smallest stream height kept above the composer on short windows.
 pub const STREAM_MIN_H: f32 = 80.0;
 

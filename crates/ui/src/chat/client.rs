@@ -467,6 +467,30 @@ impl ChatMessage {
 
 const SENDING_PLACEHOLDER: &str = "Sending...";
 
+/// True for the `Sending...` line this app adds under a prompt until the host answers.
+fn is_local_sending(m: &ChatMessage) -> bool {
+    m.id == 0 && m.role == "assistant" && m.text == SENDING_PLACEHOLDER
+}
+
+/// Drops `Sending...` lines left over from earlier sends, so at most one shows: the newest.
+fn retire_local_sending(messages: &mut Vec<ChatMessage>) {
+    messages.retain(|m| !is_local_sending(m));
+}
+
+/// Takes back the prompt and `Sending...` line a refused or failed send added, so nothing
+/// spins for a turn that never started. The prompt goes back to the composer instead.
+fn drop_local_echo(messages: &mut Vec<ChatMessage>, prompt: &str) {
+    if messages.last().is_some_and(is_local_sending) {
+        messages.pop();
+    }
+    if messages
+        .last()
+        .is_some_and(|m| m.id == 0 && m.role == "user" && m.text == prompt)
+    {
+        messages.pop();
+    }
+}
+
 const CHAT_PROJECT_KINDS: [&str; 6] = ["chat", "local", "upload", "clone", "git", "github"];
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -500,6 +524,9 @@ pub struct ChatState {
     pub rev: Option<u64>,
     pub last_error: Option<String>,
     pub action_error: Option<String>,
+    /// Bumped when an action (send, resend, new chat, summarize) starts, so the same error
+    /// from a repeated action still reaches the bottom bar each time.
+    pub action_seq: u64,
     /// Why the last chat poll could not reach the sandbox; cleared by the next poll that does.
     pub offline_error: Option<String>,
     pub busy: bool,
@@ -516,6 +543,19 @@ pub struct ChatState {
     pub compaction_error: Option<String>,
 }
 
+/// `Lost connection to the host (127.0.0.1:7410)` from a poll error that starts with the URL
+/// it tried, or without the address when the error names none.
+pub fn offline_summary(err: &str) -> String {
+    let authority = err
+        .split_once("://")
+        .map(|(_, rest)| rest.split(['/', ' ', '?']).next().unwrap_or(""))
+        .filter(|a| !a.is_empty());
+    match authority {
+        Some(a) => format!("Lost connection to the host ({a})"),
+        None => "Lost connection to the host".to_string(),
+    }
+}
+
 impl ChatState {
     /// The sandbox answered after being unreachable (for example a control container restart):
     /// drop errors raised during the outage and the transcript revision so the next poll pulls a
@@ -526,13 +566,13 @@ impl ChatState {
         self.rev = None;
     }
 
-    /// The status line the Agents page shows, if any: the host is offline, or the last turn
-    /// ended in an error. Failed actions (a send, a new chat) go to the bottom bar instead.
-    pub fn alert(&self) -> Option<&String> {
+    /// One-line bottom-bar notice while the host cannot be reached, if it cannot. The raw
+    /// transport error stays out of it; the title bar's connection icon carries the state.
+    pub fn offline_notice(&self) -> Option<String> {
         self.offline_error
-            .as_ref()
+            .as_deref()
             .filter(|_| !self.reachable)
-            .or(self.last_error.as_ref())
+            .map(offline_summary)
     }
 
     /// True when the host has any project open, ready or not. `Init Chat` only shows (and only
@@ -823,6 +863,7 @@ pub fn summarize_chat(slot: Arc<Mutex<ChatState>>, keep_tail_turns: usize) {
         g.compacting = true;
         g.compaction_error = None;
         g.action_error = None;
+        g.action_seq = g.action_seq.wrapping_add(1);
     }
     std::thread::Builder::new()
         .name("petard-chat-summarize".into())
@@ -866,6 +907,7 @@ pub fn start_new_chat(slot: Arc<Mutex<ChatState>>) {
             if let Ok(mut g) = slot.lock() {
                 g.busy = true;
                 g.action_error = None;
+                g.action_seq = g.action_seq.wrapping_add(1);
             }
             let (surface, host, body) = plan.request();
             let result = post_once(surface, host, Some(body));
@@ -1421,11 +1463,13 @@ pub fn send_message_with_meta(
             if let Ok(mut g) = slot.lock() {
                 g.sending = true;
                 g.action_error = None;
+                g.action_seq = g.action_seq.wrapping_add(1);
                 g.rejected_draft = None;
                 let mut user_msg = ChatMessage::local("user", &message);
                 user_msg.reply_to = reply_to.clone();
                 user_msg.selection = selection.clone();
                 user_msg.attachments = attachments.iter().map(|a| a.local_meta()).collect();
+                retire_local_sending(&mut g.messages);
                 g.messages.push(user_msg);
                 g.messages
                     .push(ChatMessage::local("assistant", SENDING_PLACEHOLDER));
@@ -1450,11 +1494,18 @@ pub fn send_message_with_meta(
                 g.sending = false;
                 match result {
                     Ok((code, value)) => {
-                        if code >= 400 {
+                        let refused = code >= 400 || value.get("ok") == Some(&json!(false));
+                        if refused {
+                            // No turn started (no API key, project not ready, busy): the
+                            // prompt goes back to the composer, the reason to the bottom bar.
                             g.rejected_draft = Some(message.clone());
                             if !attachments.is_empty() {
                                 g.rejected_attachments = Some(attachments.clone());
                             }
+                            drop_local_echo(&mut g.messages, &message);
+                            // Pull the whole host transcript next, not a delta on top of
+                            // the local echo.
+                            g.rev = None;
                         }
                         apply_action(&mut g, code, value);
                         drop(g);
@@ -1466,11 +1517,8 @@ pub fn send_message_with_meta(
                         if !attachments.is_empty() {
                             g.rejected_attachments = Some(attachments.clone());
                         }
-                        if let Some(last) = g.messages.last_mut() {
-                            if last.role == "assistant" {
-                                last.text = format!("Send failed: {e}");
-                            }
-                        }
+                        drop_local_echo(&mut g.messages, &message);
+                        g.rev = None;
                     }
                 }
             }
@@ -1499,6 +1547,7 @@ pub fn rewind_locally(state: &mut ChatState, rewind_to: u64, message: Option<&st
         return false;
     };
     let old = state.messages.split_off(at).swap_remove(0);
+    retire_local_sending(&mut state.messages);
     let mut user_msg = ChatMessage::local("user", message.unwrap_or(&old.text));
     user_msg.reply_to = old.reply_to;
     user_msg.selection = old.selection;
@@ -1522,6 +1571,7 @@ pub fn resend(slot: Arc<Mutex<ChatState>>, rewind_to: u64, message: Option<Strin
             if let Ok(mut g) = slot.lock() {
                 g.sending = true;
                 g.action_error = None;
+                g.action_seq = g.action_seq.wrapping_add(1);
                 g.rejected_draft = None;
                 rewind_locally(&mut g, rewind_to, message.as_deref());
             }
@@ -1541,6 +1591,9 @@ pub fn resend(slot: Arc<Mutex<ChatState>>, rewind_to: u64, message: Option<Strin
                 };
                 if refused {
                     g.rejected_draft = message.clone();
+                    // The local rewind ends in `Sending...`; a full pull puts the host's
+                    // thread back.
+                    g.rev = None;
                 }
             }
             // The host's thread replaces the local one either way.
@@ -1795,6 +1848,50 @@ mod tests {
     }
 
     #[test]
+    fn a_refused_send_takes_back_its_echo_and_only_the_newest_sending_shows() {
+        let sent = |text: &str| {
+            vec![
+                ChatMessage::local("user", text),
+                ChatMessage::local("assistant", SENDING_PLACEHOLDER),
+            ]
+        };
+        let mut host = ChatMessage::local("assistant", "Project sandbox ready");
+        host.id = 1;
+        let mut msgs = vec![host.clone()];
+        msgs.extend(sent("asc"));
+        drop_local_echo(&mut msgs, "asc");
+        assert_eq!(
+            msgs.len(),
+            1,
+            "no prompt or spinner is left for a turn that never ran"
+        );
+
+        let mut msgs = vec![host.clone()];
+        msgs.extend(sent("one"));
+        msgs.extend(sent("two"));
+        retire_local_sending(&mut msgs);
+        msgs.push(ChatMessage::local("user", "three"));
+        msgs.push(ChatMessage::local("assistant", SENDING_PLACEHOLDER));
+        let spinning: Vec<usize> = msgs
+            .iter()
+            .enumerate()
+            .filter(|(_, m)| m.is_placeholder())
+            .map(|(i, _)| i)
+            .collect();
+        assert_eq!(spinning, vec![msgs.len() - 1], "only the last line spins");
+
+        // A different prompt at the end is not taken back.
+        let mut msgs = vec![host];
+        msgs.extend(sent("kept"));
+        drop_local_echo(&mut msgs, "other");
+        assert_eq!(
+            msgs.len(),
+            2,
+            "the spinner goes, the unrelated prompt stays"
+        );
+    }
+
+    #[test]
     fn chat_recovers_after_control_restart() {
         let status = || json!({"status": "idle", "project": {"id": "c1", "name": "sandbox", "kind": "chat", "mount_status": "ready"}});
         let mut s = ChatState::default();
@@ -1806,11 +1903,11 @@ mod tests {
         s.offline_error = Some("http://127.0.0.1:7410/api/chat : Connection Failed".into());
         s.action_error = Some("send failed: Connection Failed".into());
         s.rejected_draft = Some("hello".into());
-        assert!(s.alert().is_some());
+        assert!(s.offline_notice().is_some());
 
         apply_status_json(&mut s, status());
         assert!(s.reachable && s.has_chat_project());
-        assert_eq!(s.alert(), None);
+        assert_eq!(s.offline_notice(), None);
         assert_eq!(s.rev, None, "restart forces a full transcript pull");
         assert_eq!(s.rejected_draft.as_deref(), Some("hello"));
 
@@ -1822,14 +1919,22 @@ mod tests {
     }
 
     #[test]
-    fn offline_error_only_shows_while_unreachable() {
+    fn offline_notice_names_the_host_not_the_transport_error() {
         let mut s = ChatState {
-            offline_error: Some("down".into()),
+            offline_error: Some(
+                "http://127.0.0.1:7410/api/chat?since_rev=3: Network Error: Network Error: \
+                 Error encountered in the status line"
+                    .into(),
+            ),
             ..ChatState::default()
         };
-        assert_eq!(s.alert().map(String::as_str), Some("down"));
+        assert_eq!(
+            s.offline_notice().as_deref(),
+            Some("Lost connection to the host (127.0.0.1:7410)")
+        );
         s.reachable = true;
-        assert_eq!(s.alert(), None);
+        assert_eq!(s.offline_notice(), None, "only while unreachable");
+        assert_eq!(offline_summary("down"), "Lost connection to the host");
     }
 
     #[test]

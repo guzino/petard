@@ -1015,15 +1015,19 @@ impl RoundCollapseState {
                     // New round(s) arrived: auto-collapse all prior rounds unless manually pinned
                     // open by the user, and expand the newest live round so it reads cleanly.
                     let latest_idx = round_count - 1;
+                    let mut pinned = false;
                     for i in 0..latest_idx {
                         let k = round_reveal_key(msg_key, i);
                         if self.user_overrides.get(&k).copied() != Some(true) {
                             self.expanded.remove(&k);
+                        } else {
+                            pinned = true;
                         }
                     }
                     let latest_k = round_reveal_key(msg_key, latest_idx);
                     self.user_overrides.remove(&latest_k);
-                    if turn_in_progress {
+                    // Accordion: a round the user opened stays the open one.
+                    if turn_in_progress && !pinned {
                         self.expanded.insert(latest_k);
                     } else if has_final_text {
                         self.expanded.remove(&latest_k);
@@ -1053,12 +1057,18 @@ impl RoundCollapseState {
         self.expanded.contains(&k)
     }
 
+    /// Opens or closes one round. Accordion: opening a round closes the message's others.
     pub fn toggle(&mut self, msg_key: &str, idx: usize) {
         let k = round_reveal_key(msg_key, idx);
         let now_open = if self.expanded.contains(&k) {
             self.expanded.remove(&k);
             false
         } else {
+            let prefix = round_reveal_key(msg_key, 0);
+            let prefix = &prefix[..prefix.len() - 1];
+            let siblings = |key: &String| key.starts_with(prefix) && *key != k;
+            self.expanded.retain(|key| !siblings(key));
+            self.user_overrides.retain(|key, _| !siblings(key));
             self.expanded.insert(k.clone());
             true
         };
@@ -1072,6 +1082,20 @@ pub struct RoundExplainOutput {
     pub copied_toast: Option<String>,
     pub clicked_links: Vec<DeepLinkToken>,
     pub background_links: Vec<DeepLinkToken>,
+}
+
+/// Line between two rows of the round accordion: the page well showing through.
+const ACCORDION_SEAM: Color32 = palette::WELL_BG;
+
+/// Rounded corners for an accordion row: only the group's outer corners round.
+fn accordion_corners(first: bool, last: bool) -> CornerRadius {
+    let r = palette::R_CARD.nw;
+    CornerRadius {
+        nw: if first { r } else { 0 },
+        ne: if first { r } else { 0 },
+        sw: if last { r } else { 0 },
+        se: if last { r } else { 0 },
+    }
 }
 
 /// Renders per-round explanations with interactive word-chunk typing and auto-collapse of
@@ -1096,133 +1120,143 @@ pub fn render_round_explanations(
         return out;
     }
 
-    ui.vertical(|ui| {
-        ui.spacing_mut().item_spacing.y = 6.0;
-        for (idx, item) in rounds.iter().enumerate() {
-            let rkey = round_reveal_key(msg_key, idx);
-            let open = force_expand_all || collapse.is_expanded(msg_key, idx);
-            let is_latest_live = turn_in_progress && idx + 1 == rounds.len();
-            let dur_label = item
-                .duration_ms
-                .filter(|&ms| ms > 0)
-                .map(palette::format_compact_duration);
-            let words_label = format_word_count(item.word_count);
-
-            if !open {
-                // Compact collapsed summary row (`▶ <semantic title>  193 words          27.6s`).
-                let row_w = ui.available_width().max(80.0);
-                let (rect, resp) =
-                    ui.allocate_exact_size(Vec2::new(row_w, SUMMARY_ROW_H), Sense::click());
-                if resp.hovered() {
-                    ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+    // Accordion: one rounded group, rows split by hairline seams, at most one round open.
+    let count = rounds.len();
+    Frame::NONE
+        .fill(ROW_BG)
+        .corner_radius(palette::R_CARD)
+        .show(ui, |ui| {
+            ui.set_min_width(ui.available_width());
+            ui.spacing_mut().item_spacing.y = 0.0;
+            for (idx, item) in rounds.iter().enumerate() {
+                if idx > 0 {
+                    let (seam, _) = ui
+                        .allocate_exact_size(Vec2::new(ui.available_width(), 1.0), Sense::hover());
+                    ui.painter().rect_filled(seam, 0.0, ACCORDION_SEAM);
                 }
-                if ui.is_rect_visible(rect) {
-                    let p = ui.painter();
-                    let bg = if resp.hovered() {
-                        palette::SURFACE_2
-                    } else {
-                        ROW_BG
-                    };
-                    p.rect_filled(rect, palette::R_CARD, bg);
+                let corners = accordion_corners(idx == 0, idx + 1 == count);
+                let rkey = round_reveal_key(msg_key, idx);
+                let open = force_expand_all || collapse.is_expanded(msg_key, idx);
+                let is_latest_live = turn_in_progress && idx + 1 == rounds.len();
+                let dur_label = item
+                    .duration_ms
+                    .filter(|&ms| ms > 0)
+                    .map(palette::format_compact_duration);
+                let words_label = format_word_count(item.word_count);
 
-                    let cy = rect.center().y;
-                    let mut x = rect.left() + SUMMARY_PAD_X;
-                    palette::paint_glyph_icon(
-                        p,
-                        Pos2::new(x + 4.0, cy),
-                        palette::GlyphIcon::TriRight,
-                        if resp.hovered() {
-                            palette::VIOLET_TEXT
-                        } else {
-                            palette::TEXT_MUTED
-                        },
-                    );
-                    x += 15.0;
-
-                    // Right-aligned duration.
-                    let mut right_x = rect.right() - SUMMARY_PAD_X;
-                    if let Some(dur) = &dur_label {
-                        let dg = p.layout_no_wrap(
-                            dur.clone(),
-                            FontId::monospace(10.8),
-                            palette::TEXT_MUTED,
-                        );
-                        let dw = dg.size().x;
-                        p.galley(
-                            Pos2::new(right_x - dw, cy - dg.size().y * 0.5),
-                            dg,
-                            Color32::WHITE,
-                        );
-                        right_x -= dw + 10.0;
+                if !open {
+                    // Compact collapsed summary row (`▶ <semantic title>  193 words          27.6s`).
+                    let row_w = ui.available_width().max(80.0);
+                    let (rect, resp) =
+                        ui.allocate_exact_size(Vec2::new(row_w, SUMMARY_ROW_H), Sense::click());
+                    if resp.hovered() {
+                        ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
                     }
+                    if ui.is_rect_visible(rect) {
+                        let p = ui.painter();
+                        if resp.hovered() {
+                            p.rect_filled(rect, corners, palette::SURFACE_2);
+                        }
 
-                    // Subtle muted word count placed right after the title when room allows.
-                    let words_galley = words_label.as_ref().map(|w| {
-                        p.layout_no_wrap(w.clone(), FontId::proportional(10.8), palette::TEXT_MUTED)
-                    });
-                    let words_reserve = words_galley.as_ref().map_or(0.0, |g| g.size().x + 10.0);
-
-                    let avail = (right_x - x).max(0.0);
-                    if avail > 24.0 {
-                        let show_words = words_galley.is_some() && avail > words_reserve + 64.0;
-                        let title_avail = if show_words {
-                            (avail - words_reserve).max(40.0)
-                        } else {
-                            avail
-                        };
-                        let max_chars = ((title_avail / 6.3) as usize).max(8);
-                        let title_txt = truncate_chars(&item.title, max_chars);
-                        let tg = p.layout_no_wrap(
-                            title_txt,
-                            FontId::proportional(12.2),
+                        let cy = rect.center().y;
+                        let mut x = rect.left() + SUMMARY_PAD_X;
+                        palette::paint_glyph_icon(
+                            p,
+                            Pos2::new(x + 4.0, cy),
+                            palette::GlyphIcon::TriRight,
                             if resp.hovered() {
-                                palette::TEXT_HEADING
+                                palette::VIOLET_TEXT
                             } else {
-                                palette::TEXT_SECONDARY
+                                palette::TEXT_MUTED
                             },
                         );
-                        let tw = tg.size().x.min(title_avail);
-                        p.with_clip_rect(Rect::from_min_max(
-                            Pos2::new(x, rect.top()),
-                            Pos2::new((x + title_avail).min(right_x), rect.bottom()),
-                        ))
-                        .galley(
-                            Pos2::new(x, cy - tg.size().y * 0.5),
-                            tg,
-                            Color32::WHITE,
-                        );
-                        x += tw + 8.0;
+                        x += 15.0;
 
-                        if show_words {
-                            if let Some(wg) = words_galley {
-                                if x + wg.size().x <= right_x + 1.0 {
-                                    p.galley(
-                                        Pos2::new(x, cy - wg.size().y * 0.5),
-                                        wg,
-                                        Color32::WHITE,
-                                    );
+                        // Right-aligned duration.
+                        let mut right_x = rect.right() - SUMMARY_PAD_X;
+                        if let Some(dur) = &dur_label {
+                            let dg = p.layout_no_wrap(
+                                dur.clone(),
+                                FontId::monospace(10.8),
+                                palette::TEXT_MUTED,
+                            );
+                            let dw = dg.size().x;
+                            p.galley(
+                                Pos2::new(right_x - dw, cy - dg.size().y * 0.5),
+                                dg,
+                                Color32::WHITE,
+                            );
+                            right_x -= dw + 10.0;
+                        }
+
+                        // Subtle muted word count placed right after the title when room allows.
+                        let words_galley = words_label.as_ref().map(|w| {
+                            p.layout_no_wrap(
+                                w.clone(),
+                                FontId::proportional(10.8),
+                                palette::TEXT_MUTED,
+                            )
+                        });
+                        let words_reserve =
+                            words_galley.as_ref().map_or(0.0, |g| g.size().x + 10.0);
+
+                        let avail = (right_x - x).max(0.0);
+                        if avail > 24.0 {
+                            let show_words = words_galley.is_some() && avail > words_reserve + 64.0;
+                            let title_avail = if show_words {
+                                (avail - words_reserve).max(40.0)
+                            } else {
+                                avail
+                            };
+                            let max_chars = ((title_avail / 6.3) as usize).max(8);
+                            let title_txt = truncate_chars(&item.title, max_chars);
+                            let tg = p.layout_no_wrap(
+                                title_txt,
+                                FontId::proportional(12.2),
+                                if resp.hovered() {
+                                    palette::TEXT_HEADING
+                                } else {
+                                    palette::TEXT_SECONDARY
+                                },
+                            );
+                            let tw = tg.size().x.min(title_avail);
+                            p.with_clip_rect(Rect::from_min_max(
+                                Pos2::new(x, rect.top()),
+                                Pos2::new((x + title_avail).min(right_x), rect.bottom()),
+                            ))
+                            .galley(
+                                Pos2::new(x, cy - tg.size().y * 0.5),
+                                tg,
+                                Color32::WHITE,
+                            );
+                            x += tw + 8.0;
+
+                            if show_words {
+                                if let Some(wg) = words_galley {
+                                    if x + wg.size().x <= right_x + 1.0 {
+                                        p.galley(
+                                            Pos2::new(x, cy - wg.size().y * 0.5),
+                                            wg,
+                                            Color32::WHITE,
+                                        );
+                                    }
                                 }
                             }
                         }
                     }
+                    if resp.clicked() {
+                        collapse.toggle(msg_key, idx);
+                    }
+                    continue;
                 }
-                if resp.clicked() {
-                    collapse.toggle(msg_key, idx);
-                }
-                continue;
-            }
 
-            // Expanded step card: flat `SURFACE_1` container with clickable header + `INSET_BG`
-            // recessed body showing the interactive word-chunk reveal.
-            let slice = reveal.slice(&rkey, &item.text);
-            let mut skip_clicked = false;
-            let mut header_clicked = false;
+                // Expanded step card: flat `SURFACE_1` container with clickable header + `INSET_BG`
+                // recessed body showing the interactive word-chunk reveal.
+                let slice = reveal.slice(&rkey, &item.text);
+                let mut skip_clicked = false;
+                let mut header_clicked = false;
 
-            Frame::NONE
-                .fill(palette::SURFACE_1)
-                .corner_radius(palette::R_CARD)
-                .inner_margin(egui::Margin::ZERO)
-                .show(ui, |ui| {
+                Frame::NONE.inner_margin(egui::Margin::ZERO).show(ui, |ui| {
                     ui.set_min_width(ui.available_width());
                     ui.spacing_mut().item_spacing.y = 0.0;
 
@@ -1234,13 +1268,13 @@ pub fn render_round_explanations(
                         ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
                     }
                     if hdr_resp.hovered() {
+                        // The body sits under the header, so only the group's top corners round.
                         ui.painter().rect_filled(
                             hdr_rect,
                             CornerRadius {
-                                nw: 10,
-                                ne: 10,
                                 sw: 0,
                                 se: 0,
+                                ..corners
                             },
                             palette::SURFACE_2,
                         );
@@ -1481,13 +1515,13 @@ pub fn render_round_explanations(
                         });
                 });
 
-            if skip_clicked {
-                reveal.finish_key(&rkey);
-            } else if header_clicked {
-                collapse.toggle(msg_key, idx);
+                if skip_clicked {
+                    reveal.finish_key(&rkey);
+                } else if header_clicked {
+                    collapse.toggle(msg_key, idx);
+                }
             }
-        }
-    });
+        });
 
     out
 }
@@ -2694,6 +2728,31 @@ mod tests {
             (short - long).abs() < 0.5,
             "live round card must not grow or shrink with its text: {short} vs {long}"
         );
+    }
+
+    #[test]
+    fn rounds_open_like_an_accordion_one_at_a_time() {
+        let mut c = RoundCollapseState::default();
+        c.sync_message("m1", 4, false, true);
+        c.toggle("m1", 1);
+        c.toggle("m1", 3);
+        let open: Vec<usize> = (0..4).filter(|&i| c.is_expanded("m1", i)).collect();
+        assert_eq!(open, vec![3], "opening a round closes the others");
+        c.toggle("m1", 3);
+        assert!((0..4).all(|i| !c.is_expanded("m1", i)), "and it closes again");
+        c.toggle("m2", 0);
+        c.toggle("m1", 2);
+        assert!(c.is_expanded("m2", 0), "another message keeps its own open round");
+
+        // Live: a new round opens on its own unless the user is reading another one.
+        let mut live = RoundCollapseState::default();
+        live.sync_message("m", 1, true, false);
+        live.toggle("m", 0);
+        live.toggle("m", 0);
+        live.sync_message("m", 2, true, false);
+        assert!(live.is_expanded("m", 0) && !live.is_expanded("m", 1));
+        assert_eq!(accordion_corners(true, false).sw, 0);
+        assert_eq!(accordion_corners(false, true).nw, 0);
     }
 
     #[test]
