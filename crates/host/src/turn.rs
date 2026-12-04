@@ -540,6 +540,9 @@ async fn model_round_with(
                 at: std::time::Instant::now(),
                 tokens,
                 messages_len: messages.len(),
+                completion_tokens: usage.map_or(0, |u| u.completion_tokens),
+                cached_tokens: usage.and_then(|u| u.cached_tokens),
+                since_chars: 0,
             });
         }
         drop(st);

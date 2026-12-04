@@ -48,6 +48,10 @@ pub(crate) struct Sections {
     pub tools: Vec<(String, &'static str, usize)>,
     /// Tools detached in Facts: listed, not sent.
     pub detached: Vec<(String, &'static str, usize)>,
+    /// Facts entries in the section: attached in full or offered on request.
+    pub facts_entries: Vec<crate::facts::compile::CompiledEntry>,
+    /// `(path, kind, chars)` of each context index excerpt sent.
+    pub index_files: Vec<(String, &'static str, usize)>,
 }
 
 /// Assembles the next request's sections the way `model_turn_inner` does.
@@ -78,12 +82,13 @@ pub(crate) async fn sections(state: &SharedState) -> Sections {
         system.push_str(crate::multiagent::COORDINATOR_PROMPT_SECTION);
     }
 
-    let (turn_facts, facts_section) = crate::facts::turn_start(state).await;
+    let (turn_facts, compiled) = crate::facts::turn_start_compiled(state).await;
+    let facts_section = compiled.section;
     let detached_names = turn_facts.detached_tools().to_vec();
     let detached_note = crate::facts::tools::detached_note(&detached_names);
-    let index_section = workspace_path
+    let (index_section, index_files) = workspace_path
         .as_deref()
-        .map(|p| crate::context_index::render_prompt(std::path::Path::new(p), &indexed))
+        .map(|p| crate::context_index::render_prompt_files(std::path::Path::new(p), &indexed))
         .unwrap_or_default();
     let constraints_section = crate::review_client::fetch_constraints(&surface)
         .await
@@ -167,6 +172,8 @@ pub(crate) async fn sections(state: &SharedState) -> Sections {
         summary,
         tools,
         detached,
+        facts_entries: compiled.entries,
+        index_files,
     }
 }
 
@@ -179,6 +186,8 @@ pub(crate) async fn handle_context(state: &SharedState) -> (u16, Value) {
     let st = state.lock().await;
     let window = st.active_context_window_tokens();
     let limit = st.auto_compact.limit(window);
+    // What was appended inside the turn since the last request, as auto-summarize counted it.
+    let since = st.last_request.as_ref().map_or(0, |r| r.since_chars);
     // The measured size the next request starts from, as auto-summarize sees it.
     let measured = st
         .last_request
@@ -203,16 +212,35 @@ pub(crate) async fn handle_context(state: &SharedState) -> (u16, Value) {
     ];
     // The rows' own estimates, so they add up exactly.
     let estimated: u64 = rows.iter().filter_map(|r| r["tokens"].as_u64()).sum();
-    let used = measured.unwrap_or(estimated);
-    if measured.is_some() {
-        let gap = used as i64 - estimated as i64;
-        rows.push(json!({
-            "id": "calibration",
-            "label": "Calibration",
-            "chars": Value::Null,
-            "tokens": gap,
-        }));
-    }
+    let used = match measured {
+        // The measured request already holds everything but what came after it.
+        Some(m) => {
+            let gap = m as i64 - estimated as i64;
+            rows.push(json!({
+                "id": "calibration",
+                "label": "Calibration",
+                "chars": Value::Null,
+                "tokens": gap,
+            }));
+            // Floored like auto-summarize's projection, so `used` matches what it sees.
+            let since_tokens = (since / 4) as u64;
+            rows.push(json!({
+                "id": "since_last_request",
+                "label": "Since last request",
+                "chars": since,
+                "tokens": since_tokens,
+            }));
+            m + since_tokens
+        }
+        None => estimated,
+    };
+    // Room in the window: what auto-summarize keeps free, then what is left.
+    let window_u = u64::from(window);
+    let buffer = limit.map_or(0, |l| window_u.saturating_sub(u64::from(l)));
+    let space = vec![
+        json!({ "id": "auto_summarize_buffer", "label": "Auto-summarize buffer", "tokens": buffer }),
+        json!({ "id": "free", "label": "Free space", "tokens": window_u.saturating_sub(used).saturating_sub(buffer) }),
+    ];
 
     let tool_list = |list: &[(String, &'static str, usize)]| -> Vec<Value> {
         list.iter()
@@ -233,11 +261,21 @@ pub(crate) async fn handle_context(state: &SharedState) -> (u16, Value) {
             "auto_summarize": st.auto_compact.view(window),
             "until_auto_summarize": limit.map(|l| u64::from(l).saturating_sub(used)),
             "rows": rows,
+            "space": space,
             "tools": tool_list(&s.tools),
             "detached_tools": tool_list(&s.detached),
+            "facts_entries": s.facts_entries.iter().map(|e| json!({
+                "id": e.id, "title": e.title, "kind": e.kind, "attached": e.attached,
+                "chars": e.chars, "tokens": tokens(e.chars),
+            })).collect::<Vec<_>>(),
+            "index_files": s.index_files.iter().map(|(path, kind, chars)| json!({
+                "path": path, "kind": kind, "chars": chars, "tokens": tokens(*chars),
+            })).collect::<Vec<_>>(),
             "last_request": {
                 "tokens": last.map(|r| r.tokens),
                 "prompt_tokens": st.last_prompt_tokens,
+                "completion_tokens": last.map(|r| r.completion_tokens),
+                "cached_tokens": last.and_then(|r| r.cached_tokens),
             },
         }),
     )

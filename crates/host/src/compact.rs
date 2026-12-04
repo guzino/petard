@@ -95,6 +95,13 @@ pub(crate) struct RequestShape {
     pub tokens: u32,
     /// How many messages that request had (what was appended since is on top of `tokens`).
     pub messages_len: usize,
+    /// Output tokens of that round, and its prompt tokens served from the provider's cache
+    /// when it reports them (`GET /context`).
+    pub completion_tokens: u32,
+    pub cached_tokens: Option<u32>,
+    /// Characters appended inside the turn since that round, as auto-summarize last counted
+    /// them: the "Since last request" share of the next request.
+    pub since_chars: usize,
 }
 
 impl RequestShape {
@@ -663,6 +670,9 @@ pub(crate) async fn auto_mid_turn(
             .iter()
             .map(|m| m.content.as_deref().map_or(0, str::len))
             .sum();
+        if let Some(last) = st.last_request.as_mut() {
+            last.since_chars = appended;
+        }
         let (size, limit) = projected(&st, appended)?;
         if size < limit {
             return None;
@@ -760,6 +770,9 @@ mod tests {
             at: now,
             tokens: 1000,
             messages_len: 3,
+            completion_tokens: 0,
+            cached_tokens: None,
+            since_chars: 0,
         };
         let warm = plan_request(&cfg, Some(&anchor), "fresh".into(), now);
         assert!(warm.warm);

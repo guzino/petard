@@ -2607,6 +2607,23 @@ impl PetardApp {
                         );
                         self.review_view.context.refresh_soon();
                     }
+                    ReviewAction::Context(context_tab::ContextAction::OpenFact(id)) => {
+                        ws.go_to(NavId::Facts);
+                        ws.facts_view.selected = Some(facts::FactsSelection::Item(id));
+                        ws.facts_view.scroll_to_selected = true;
+                    }
+                    ReviewAction::Context(context_tab::ContextAction::OpenTool(name)) => {
+                        ws.go_to(NavId::Facts);
+                        // Facts ids tools by provider (`tool:builtin:workspace_read`); the
+                        // request knows only the function name.
+                        if let Some(tool) =
+                            ws.facts_view.index.tools.iter().find(|x| x.name == name)
+                        {
+                            ws.facts_view.selected =
+                                Some(facts::FactsSelection::Tool(tool.id.clone()));
+                            ws.facts_view.scroll_to_selected = true;
+                        }
+                    }
                     ReviewAction::JumpToIrNode(id) => {
                         ws.go_to(NavId::IrGraph);
                         ir_graph::reveal_node(&mut ws.ir_view, &id);

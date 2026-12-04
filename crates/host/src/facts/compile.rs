@@ -55,6 +55,17 @@ pub struct Demoted {
     pub chars: usize,
 }
 
+/// One Facts entry in the compiled section, for `GET /context` (#266): attached in full, or
+/// offered as one "available on request" line. `chars` is what it adds to the request.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct CompiledEntry {
+    pub id: String,
+    pub title: String,
+    pub kind: FactKind,
+    pub attached: bool,
+    pub chars: usize,
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Compiled {
     /// Text appended to the system prompt; empty when there is nothing to say.
@@ -65,6 +76,8 @@ pub struct Compiled {
     pub on_request: Vec<String>,
     pub always_chars: usize,
     pub budget_chars: usize,
+    /// Attached entries in order, then the offered lines that were sent.
+    pub entries: Vec<CompiledEntry>,
 }
 
 impl Compiled {
@@ -142,23 +155,42 @@ pub fn compile(items: &[FactItem], budget_chars: usize) -> Compiled {
             None => {
                 out.always_chars += chars;
                 out.included.push(i.id.clone());
+                out.entries.push(CompiledEntry {
+                    id: i.id.clone(),
+                    title: i.title.clone(),
+                    kind: i.kind,
+                    attached: true,
+                    chars,
+                });
                 blocks.push_str(&block);
             }
         }
     }
 
     let mut lines = Vec::new();
+    let mut offered = Vec::new();
     for d in &out.demoted {
         if let Some(i) = order.iter().find(|i| i.id == d.id) {
             lines.push(request_line(i, Some(d.reason)));
+            offered.push(*i);
             out.on_request.push(i.id.clone());
         }
     }
     for i in &order {
         if i.apply_mode == ApplyMode::AgentRequested && usable(i).is_some() {
             lines.push(request_line(i, None));
+            offered.push(*i);
             out.on_request.push(i.id.clone());
         }
+    }
+    for (i, line) in offered.iter().zip(&lines).take(ON_REQUEST_MAX_LINES) {
+        out.entries.push(CompiledEntry {
+            id: i.id.clone(),
+            title: i.title.clone(),
+            kind: i.kind,
+            attached: false,
+            chars: line.chars().count() + 1,
+        });
     }
     let scoped = order.iter().any(|i| {
         matches!(i.apply_mode, ApplyMode::AutoGlob | ApplyMode::PathScoped) && usable(i).is_some()
