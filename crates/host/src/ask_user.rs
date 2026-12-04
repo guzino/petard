@@ -23,8 +23,11 @@ const MAX_DESCRIPTION_CHARS: usize = 200;
 const MAX_ANSWER_CHARS: usize = 2_000;
 
 /// Words that make a question a human gate (Human Review approve / reject, git actions).
-const GATE_WORDS: &[&str] = &[
-    "approve", "approval", "approved", "reject", "rejected", "rejection", "commit", "merge",
+/// Word starts that name a human gate (approve, approving, approval, rejected, committed,
+/// merging, accept...). Over-matching only asks the agent to rephrase; a gate slipping
+/// through would let it ask for an approval in chat.
+const GATE_STEMS: &[&str] = &[
+    "approv", "reject", "commit", "merg", "accept", "lgtm", "signoff",
 ];
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -110,11 +113,59 @@ fn too_long(s: &str, max: usize) -> bool {
     s.chars().count() > max
 }
 
-/// Whether `text` names a human gate: a whole word from [`GATE_WORDS`].
+/// Latin look-alikes from Cyrillic and Greek, so a Cyrillic "А" in "Аpprove" reads as "a".
+fn fold_lookalike(c: char) -> char {
+    match c {
+        'а' | 'А' | 'α' | 'Α' => 'a',
+        'с' | 'С' | 'ϲ' => 'c',
+        'е' | 'Е' | 'ε' | 'Ε' => 'e',
+        'һ' | 'Н' | 'Η' => 'h',
+        'і' | 'І' | 'ι' | 'Ι' | 'ӏ' => 'i',
+        'ј' | 'Ј' => 'j',
+        'к' | 'К' | 'κ' | 'Κ' => 'k',
+        'м' | 'М' | 'Μ' => 'm',
+        'п' | 'η' => 'n',
+        'о' | 'О' | 'ο' | 'Ο' => 'o',
+        'р' | 'Р' | 'ρ' | 'Ρ' => 'p',
+        'ѕ' | 'Ѕ' => 's',
+        'т' | 'Т' | 'τ' | 'Τ' => 't',
+        'у' | 'У' | 'υ' => 'y',
+        'х' | 'Х' | 'χ' | 'Χ' => 'x',
+        'ν' | 'ѵ' => 'v',
+        'ɡ' => 'g',
+        'ԁ' => 'd',
+        'ԛ' => 'q',
+        'ԝ' => 'w',
+        _ => c,
+    }
+}
+
+/// Whether `text` names a human gate: a word starting with a [`GATE_STEMS`] entry, after
+/// look-alike letters are folded and invisible characters dropped. A word that still mixes
+/// Latin with other letters is refused too (a look-alike this table does not know).
 fn names_a_gate(text: &str) -> bool {
-    text.to_ascii_lowercase()
-        .split(|c: char| !c.is_ascii_alphanumeric())
-        .any(|w| GATE_WORDS.contains(&w))
+    let visible: String = text
+        .chars()
+        .filter(|c| {
+            !matches!(
+                c,
+                '\u{200b}'..='\u{200f}' | '\u{2060}' | '\u{feff}' | '\u{00ad}'
+            )
+        })
+        .collect();
+    visible
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|w| !w.is_empty())
+        .any(|w| {
+            let mixed = w.chars().any(|c| c.is_ascii_alphabetic())
+                && w.chars().any(|c| c.is_alphabetic() && !c.is_ascii());
+            let folded: String = w
+                .chars()
+                .map(fold_lookalike)
+                .flat_map(char::to_lowercase)
+                .collect();
+            mixed || GATE_STEMS.iter().any(|stem| folded.starts_with(stem))
+        })
 }
 
 /// The questions in `args`, or why they are refused.
@@ -173,7 +224,12 @@ pub fn parse(args: &Value) -> Result<Vec<AskQuestion>, String> {
         if labels.windows(2).any(|w| w[0] == w[1]) {
             return Err(format!("question {n} repeats an option label"));
         }
-        if names_a_gate(&q.question) || q.options.iter().any(|o| names_a_gate(&o.label)) {
+        let gate = names_a_gate(&q.question)
+            || names_a_gate(&q.header)
+            || q.options
+                .iter()
+                .any(|o| names_a_gate(&o.label) || names_a_gate(&o.description));
+        if gate {
             return Err(
                 "ask_user can't ask to approve, reject, commit or merge: those are Human Review \
                  actions the user takes in the app. Call project and let them review it."
@@ -187,7 +243,10 @@ pub fn parse(args: &Value) -> Result<Vec<AskQuestion>, String> {
 
 /// The person's answers in `body["answers"]`, checked against the questions: every question
 /// answered once, a known label or free text, several only for multi-select.
-pub fn check_answers(questions: &[AskQuestion], body: &Value) -> Result<Map<String, Value>, String> {
+pub fn check_answers(
+    questions: &[AskQuestion],
+    body: &Value,
+) -> Result<Map<String, Value>, String> {
     let given = body
         .get("answers")
         .and_then(Value::as_object)
@@ -231,6 +290,9 @@ pub fn check_answers(questions: &[AskQuestion], body: &Value) -> Result<Map<Stri
             Value::Array(_) => {
                 return Err(format!("pick one answer for: {}", q.question));
             }
+            _ if q.multi_select => {
+                return Err(format!("send a list of answers for: {}", q.question));
+            }
             // One label or free text ("Other").
             v => json!(text(v)?),
         };
@@ -243,7 +305,13 @@ pub fn check_answers(questions: &[AskQuestion], body: &Value) -> Result<Map<Stri
 pub fn free_text_answers(questions: &[AskQuestion], text: &str) -> Map<String, Value> {
     questions
         .iter()
-        .map(|q| (q.question.clone(), json!(text.trim())))
+        .map(|q| {
+            let a = json!(text.trim());
+            (
+                q.question.clone(),
+                if q.multi_select { json!([a]) } else { a },
+            )
+        })
         .collect()
 }
 
@@ -276,7 +344,10 @@ mod tests {
         .unwrap();
         assert_eq!(qs[0].question, "Which crash should I chase first?");
         assert_eq!(qs[0].header, "Crash");
-        assert_eq!(qs[0].options[0].description, "Heap corruption freeing timer events");
+        assert_eq!(
+            qs[0].options[0].description,
+            "Heap corruption freeing timer events"
+        );
         assert!(qs[1].options.is_empty(), "free text only");
         assert!(qs[2].multi_select);
     }
@@ -288,12 +359,30 @@ mod tests {
             (json!({}), "questions must be an array"),
             (json!({ "questions": [] }), "ask 1 to 4 questions"),
             (json!({ "questions": five }), "ask 1 to 4 questions"),
-            (json!({ "questions": [{ "question": "  " }] }), "needs a question text"),
-            (json!({ "questions": [q("a?", &["only one"])] }), "2 to 4 options"),
-            (json!({ "questions": [q("a?", &["1", "2", "3", "4", "5"])] }), "2 to 4 options"),
-            (json!({ "questions": [q("a?", &["x", "x"])] }), "repeats an option label"),
-            (json!({ "questions": [q("a?", &["x", " "])] }), "option label that is empty"),
-            (json!({ "questions": [q("a?", &[]), q("a?", &[])] }), "repeats an earlier question"),
+            (
+                json!({ "questions": [{ "question": "  " }] }),
+                "needs a question text",
+            ),
+            (
+                json!({ "questions": [q("a?", &["only one"])] }),
+                "2 to 4 options",
+            ),
+            (
+                json!({ "questions": [q("a?", &["1", "2", "3", "4", "5"])] }),
+                "2 to 4 options",
+            ),
+            (
+                json!({ "questions": [q("a?", &["x", "x"])] }),
+                "repeats an option label",
+            ),
+            (
+                json!({ "questions": [q("a?", &["x", " "])] }),
+                "option label that is empty",
+            ),
+            (
+                json!({ "questions": [q("a?", &[]), q("a?", &[])] }),
+                "repeats an earlier question",
+            ),
             (
                 json!({ "questions": [{ "question": "a?", "header": "x".repeat(25) }] }),
                 "header is longer",
@@ -313,12 +402,34 @@ mod tests {
             json!({ "questions": [q("Should I approve the revision?", &["Yes", "No"])] }),
             json!({ "questions": [q("Next step?", &["Commit and push", "Keep editing"])] }),
             json!({ "questions": [q("Next?", &["Merge it", "Wait"])] }),
+            // Other word forms, the header, descriptions, look-alike and invisible letters.
+            json!({ "questions": [q("Should I go ahead with merging?", &[])] }),
+            json!({ "questions": [q("How to proceed?", &["Approving it", "Wait"])] }),
+            json!({ "questions": [q("Is this ready to be committed?", &[])] }),
+            json!({ "questions": [{ "question": "Next?", "header": "Approve", "options": [] }] }),
+            json!({ "questions": [{ "question": "Next?", "options": [
+                { "label": "Finish", "description": "approve the revision and commit it" },
+                { "label": "Wait" }] }] }),
+            json!({ "questions": [q("\u{410}pprove this?", &[])] }),
+            json!({ "questions": [q("Should I accept the revision and push it?", &[])] }),
+            json!({ "questions": [q("Ap\u{200b}prove?", &[])] }),
+            json!({ "questions": [q("Next?", &["\u{3b1}pprove", "Wait"])] }),
+            json!({ "questions": [q("Next?", &["\u{4e00}pprove", "Wait"])] }),
         ] {
             let err = parse(&args).unwrap_err();
             assert!(err.contains("Human Review"), "{args}: {err}");
         }
-        // Words that only contain a gate word are fine.
-        assert!(parse(&json!({ "questions": [q("Which committee owns it?", &["A", "B"])] })).is_ok());
+        // Ordinary words, and non-Latin text that names no gate, are fine.
+        for ok in [
+            "Which emerging pattern should I chase first?",
+            "\u{413}\u{434}\u{435} \u{43f}\u{430}\u{434}\u{430}\u{435}\u{442}?",
+            "Which build?",
+        ] {
+            assert!(
+                parse(&json!({ "questions": [q(ok, &["A", "B"])] })).is_ok(),
+                "{ok}"
+            );
+        }
     }
 
     #[test]
@@ -340,12 +451,30 @@ mod tests {
 
         let bad = [
             (json!({}), "answers must be an object"),
-            (json!({ "answers": { "Which?": "A", "Where?": ["X"] } }), "no answer for: Why?"),
-            (json!({ "answers": { "Which?": "A", "Where?": ["X"], "Why?": "", } }), "empty"),
-            (json!({ "answers": { "Which?": ["A", "B"], "Where?": ["X"], "Why?": "z" } }), "pick one"),
-            (json!({ "answers": { "Which?": "A", "Where?": [], "Why?": "z" } }), "at least one"),
-            (json!({ "answers": { "Which?": "A", "Where?": ["X", "X"], "Why?": "z" } }), "repeats"),
-            (json!({ "answers": { "Which?": "A", "Where?": ["X"], "Why?": "z", "Who?": "me" } }), "no such question"),
+            (
+                json!({ "answers": { "Which?": "A", "Where?": ["X"] } }),
+                "no answer for: Why?",
+            ),
+            (
+                json!({ "answers": { "Which?": "A", "Where?": ["X"], "Why?": "", } }),
+                "empty",
+            ),
+            (
+                json!({ "answers": { "Which?": ["A", "B"], "Where?": ["X"], "Why?": "z" } }),
+                "pick one",
+            ),
+            (
+                json!({ "answers": { "Which?": "A", "Where?": [], "Why?": "z" } }),
+                "at least one",
+            ),
+            (
+                json!({ "answers": { "Which?": "A", "Where?": ["X", "X"], "Why?": "z" } }),
+                "repeats",
+            ),
+            (
+                json!({ "answers": { "Which?": "A", "Where?": ["X"], "Why?": "z", "Who?": "me" } }),
+                "no such question",
+            ),
         ];
         for (body, want) in bad {
             let err = check_answers(&qs, &body).unwrap_err();

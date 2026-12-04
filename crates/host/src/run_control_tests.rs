@@ -5621,13 +5621,23 @@ async fn ask_user_waits_for_the_answer_and_resumes_the_turn() {
         assert!(st.turn.is_some(), "the turn waits");
     }
     let answer = |call_id: &str, answers: Value| json!({ "call_id": call_id, "answers": answers });
-    let good = json!({ "Which crash first?": "evmap ring", "Which platforms?": ["Linux", "BSD too"] });
+    let good =
+        json!({ "Which crash first?": "evmap ring", "Which platforms?": ["Linux", "BSD too"] });
     let (code, body) = handle_chat_answer(&state, &answer("ask-0", good.clone())).await;
-    assert_eq!((code, body["error"].as_str()), (409, Some("stale_question")));
-    let (code, body) =
-        handle_chat_answer(&state, &answer("ask-1", json!({ "Which crash first?": "x" }))).await;
+    assert_eq!(
+        (code, body["error"].as_str()),
+        (409, Some("stale_question"))
+    );
+    let (code, body) = handle_chat_answer(
+        &state,
+        &answer("ask-1", json!({ "Which crash first?": "x" })),
+    )
+    .await;
     assert_eq!(code, 400, "{body}");
-    assert!(state.lock().await.pending_ask.is_some(), "a bad answer keeps it open");
+    assert!(
+        state.lock().await.pending_ask.is_some(),
+        "a bad answer keeps it open"
+    );
     let (code, body) = handle_chat_answer(&state, &answer("ask-1", good.clone())).await;
     assert_eq!(code, 200, "{body}");
     wait_turn_end(&state).await;
@@ -5642,7 +5652,10 @@ async fn ask_user_waits_for_the_answer_and_resumes_the_turn() {
     assert_eq!(wire["asks"][0]["questions"][0]["header"], "Crash");
     drop(st);
     let (code, body) = handle_chat_answer(&state, &answer("ask-1", json!({}))).await;
-    assert_eq!((code, body["error"].as_str()), (409, Some("no_open_question")));
+    assert_eq!(
+        (code, body["error"].as_str()),
+        (409, Some("no_open_question"))
+    );
 }
 
 /// A steer while the question is open answers it with its text instead of queueing.

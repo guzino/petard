@@ -519,8 +519,8 @@ mod tests {
             let ctx = egui::Context::default();
             let mut drafts = HashMap::new();
             let c = card(true);
-            let mut f = frame(&ctx, width, &c, &mut drafts, vec![]);
-            f = frame(&ctx, width, &c, &mut drafts, vec![]);
+            frame(&ctx, width, &c, &mut drafts, vec![]);
+            let f = frame(&ctx, width, &c, &mut drafts, vec![]);
             for want in [
                 "Target",
                 "Debug",
@@ -550,13 +550,13 @@ mod tests {
         let ctx = egui::Context::default();
         let mut drafts = HashMap::new();
         let c = card(true);
-        let mut f = frame(&ctx, 686.0, &c, &mut drafts, vec![]);
-        f = frame(&ctx, 686.0, &c, &mut drafts, vec![]);
-        f = frame(&ctx, 686.0, &c, &mut drafts, click(at(&f, "Submit")));
+        frame(&ctx, 686.0, &c, &mut drafts, vec![]);
+        let f = frame(&ctx, 686.0, &c, &mut drafts, vec![]);
+        let mut f = frame(&ctx, 686.0, &c, &mut drafts, click(at(&f, "Submit")));
         assert!(f.submit.is_none(), "nothing picked yet");
         for label in ["Release with symbols", "ASan", "UBSan"] {
             let p = at(&f, label);
-            f = frame(&ctx, 686.0, &c, &mut drafts, click(p));
+            frame(&ctx, 686.0, &c, &mut drafts, click(p));
             f = frame(&ctx, 686.0, &c, &mut drafts, vec![]);
         }
         let p = at(&f, "Submit");
