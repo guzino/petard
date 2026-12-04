@@ -2158,19 +2158,19 @@ impl PetardApp {
             }
             C::Go(nav) => {
                 if let Some(ws) = self.workspace.as_mut() {
-                    ws.nav = nav;
+                    ws.go_to(nav);
                 }
             }
             C::OpenFact(id) => {
                 if let Some(ws) = self.workspace.as_mut() {
-                    ws.nav = NavId::Facts;
+                    ws.go_to(NavId::Facts);
                     ws.facts_view.selected = Some(facts::FactsSelection::Item(id));
                     ws.facts_view.scroll_to_selected = true;
                 }
             }
             C::OpenFile(path) => {
                 if let Some(ws) = self.workspace.as_mut() {
-                    ws.nav = NavId::Agents;
+                    ws.go_to(NavId::Agents);
                     ws.chat_view.active_popup = Some(chat::popups::ChatPopup::open_file(
                         ws.chat_view.stream.workspace_root.as_deref(),
                         path,
@@ -2402,7 +2402,7 @@ impl PetardApp {
         );
         let focus_chord = !shortcuts::is_modal_open(ctx) && handle_focus_composer_shortcut(ctx);
         if shortcut_effect == TransportUiEffect::FocusComposer || focus_chord {
-            ws.nav = NavId::Agents;
+            ws.go_to(NavId::Agents);
             ws.focus_chat_composer = true;
         }
 
@@ -2422,7 +2422,7 @@ impl PetardApp {
         );
         // A file picked from the bottom-bar activity history reopens on the Agents page.
         if activity::has_pending_reopen(ctx) {
-            ws.nav = NavId::Agents;
+            ws.go_to(NavId::Agents);
         }
         if let Some(path) = activity::take_reveal(ctx) {
             if let Err(e) = chat::popups::reveal_project_file(
@@ -2437,13 +2437,13 @@ impl PetardApp {
         }
         match bar_effect {
             TransportUiEffect::FocusComposer => {
-                ws.nav = NavId::Agents;
+                ws.go_to(NavId::Agents);
                 ws.focus_chat_composer = true;
             }
             TransportUiEffect::InspectPendingWrite => {
                 ws.memory_view
                     .queue_deep_link(pending_write_link(&self.run_store));
-                ws.nav = NavId::Memory;
+                ws.go_to(NavId::Memory);
             }
             TransportUiEffect::None => {}
         }
@@ -2527,7 +2527,7 @@ impl PetardApp {
             for act in review_actions {
                 match act {
                     ReviewAction::Context(context_tab::ContextAction::Compact) => {
-                        ws.nav = NavId::Agents;
+                        ws.go_to(NavId::Agents);
                         ws.chat_view.pending_summarize = true;
                     }
                     ReviewAction::Context(context_tab::ContextAction::SetAutoSummarize {
@@ -2547,11 +2547,11 @@ impl PetardApp {
                         self.review_view.context.refresh_soon();
                     }
                     ReviewAction::JumpToIrNode(id) => {
-                        ws.nav = NavId::IrGraph;
+                        ws.go_to(NavId::IrGraph);
                         ir_graph::reveal_node(&mut ws.ir_view, &id);
                     }
                     ReviewAction::JumpToConsoleOp { op_id, tool } => {
-                        ws.nav = NavId::Console;
+                        ws.go_to(NavId::Console);
                         ws.console_flash = Some(console::ConsoleFlash::new(op_id, tool));
                     }
                     ReviewAction::JumpToMemoryOp {
@@ -2564,7 +2564,7 @@ impl PetardApp {
                             tool,
                             summary,
                         });
-                        ws.nav = NavId::Memory;
+                        ws.go_to(NavId::Memory);
                     }
                     // Change Story row menu (#276): open and attach go to the Agents page,
                     // where the file viewer and the composer live.
@@ -2574,7 +2574,7 @@ impl PetardApp {
                             path,
                             line.map(|l| l as usize),
                         ));
-                        ws.nav = NavId::Agents;
+                        ws.go_to(NavId::Agents);
                     }
                     ReviewAction::RevealFile(path) => {
                         if let Err(e) = chat::popups::reveal_project_file(
@@ -2612,7 +2612,7 @@ impl PetardApp {
                     }
                     ReviewAction::AskAgent(text) => {
                         chat::apply_ask_agent(&mut ws.chat_draft, &text);
-                        ws.nav = NavId::Agents;
+                        ws.go_to(NavId::Agents);
                         ws.focus_chat_composer = true;
                     }
                     ReviewAction::AttachFileToChat(path) => {
@@ -2841,12 +2841,12 @@ impl PetardApp {
                                             label: raw,
                                             ir_node_id: String::new(),
                                         });
-                                        ws.nav = NavId::Memory;
+                                        ws.go_to(NavId::Memory);
                                     }
                                     chat::stream::StreamDeepLink::ConsoleOp { op_id, tool } => {
                                         ws.console_flash =
                                             Some(console::ConsoleFlash::new(op_id, tool));
-                                        ws.nav = NavId::Console;
+                                        ws.go_to(NavId::Console);
                                     }
                                     chat::stream::StreamDeepLink::ReviewRev(_rev) => {
                                         if self.review_view.dock.mode == ReviewMode::Collapsed {
@@ -2897,7 +2897,7 @@ impl PetardApp {
         match ir_action {
             Some(ir_graph::IrAction::InspectInMemory(link)) => {
                 ws.memory_view.queue_deep_link(link);
-                ws.nav = NavId::Memory;
+                ws.go_to(NavId::Memory);
             }
             Some(ir_graph::IrAction::MentionInChat { node_id, label }) => {
                 if let Some(chip) =
@@ -2905,7 +2905,7 @@ impl PetardApp {
                 {
                     ws.chat_view.composer.chips.push(chip);
                 }
-                ws.nav = NavId::Agents;
+                ws.go_to(NavId::Agents);
                 ws.focus_chat_composer = true;
             }
             Some(ir_graph::IrAction::RevealInReview { revision, node_id }) => {
@@ -2920,7 +2920,7 @@ impl PetardApp {
                     &mut ws.chat_view.composer.chips,
                     &text,
                 );
-                ws.nav = NavId::Agents;
+                ws.go_to(NavId::Agents);
                 ws.focus_chat_composer = true;
             }
             Some(console::ConsoleAction::InspectMemoryOp {
@@ -2933,7 +2933,7 @@ impl PetardApp {
                     tool,
                     summary,
                 });
-                ws.nav = NavId::Memory;
+                ws.go_to(NavId::Memory);
             }
             None => {}
         }
@@ -2990,7 +2990,7 @@ impl PetardApp {
                 chat::ChatAction::SetFast(on) => {
                     dispatch_model_patch(ctx.clone(), serde_json::json!({ "fast": on }));
                 }
-                chat::ChatAction::OpenMemory => ws.nav = NavId::Memory,
+                chat::ChatAction::OpenMemory => ws.go_to(NavId::Memory),
                 chat::ChatAction::ApproveGate => {
                     if !transport::approve_gate_once(ctx, &mut ws.transport_ui, &self.run_store) {
                         self.toast = Some((
@@ -3022,7 +3022,7 @@ impl PetardApp {
                     if let Some(id) = op_id {
                         ws.console_flash = Some(console::ConsoleFlash::new(id, String::new()));
                     }
-                    ws.nav = NavId::Console;
+                    ws.go_to(NavId::Console);
                 }
                 chat::ChatAction::QueueMemory { raw, addr } => {
                     ws.memory_view.queue_deep_link(MemoryDeepLink::Address {
@@ -3058,15 +3058,15 @@ impl PetardApp {
         for act in memory_actions {
             match act {
                 MemoryAction::RevealIrNode(id) => {
-                    ws.nav = NavId::IrGraph;
+                    ws.go_to(NavId::IrGraph);
                     ir_graph::reveal_node(&mut ws.ir_view, &id);
                 }
                 MemoryAction::ShowInConsole { op_id, tool } => {
-                    ws.nav = NavId::Console;
+                    ws.go_to(NavId::Console);
                     ws.console_flash = Some(console::ConsoleFlash::new(op_id, tool));
                 }
                 MemoryAction::OpenAgents => {
-                    ws.nav = NavId::Agents;
+                    ws.go_to(NavId::Agents);
                     ws.focus_chat_composer = true;
                 }
                 MemoryAction::OpenConnectionSettings => {
@@ -3119,7 +3119,7 @@ impl PetardApp {
                         &mut ws.chat_view.composer.chips,
                         &text,
                     );
-                    ws.nav = NavId::Agents;
+                    ws.go_to(NavId::Agents);
                     ws.focus_chat_composer = true;
                 }
                 MemoryAction::OpenReviewRev { revision, op_id } => {
@@ -3131,7 +3131,7 @@ impl PetardApp {
             match act {
                 facts::FactsAction::InsertCommandInChat(cmd) => {
                     ws.chat_draft = cmd;
-                    ws.nav = NavId::Agents;
+                    ws.go_to(NavId::Agents);
                     ws.focus_chat_composer = true;
                 }
                 facts::FactsAction::RevealPath(path) => {
@@ -3484,14 +3484,14 @@ impl eframe::App for PetardApp {
             let _ = nav_history::take_handled(ctx);
             if !shortcuts::is_modal_open(ctx) {
                 if let Some(page) = handle_page_shortcut(ctx, ws.nav, self.page_tab.take()) {
-                    ws.nav = page;
+                    ws.go_to(page);
                 }
             }
             self.update_workspace(ctx, &mut ws, &snap, &bus, &chat, &ir_feed, &facts);
             let page_took_step = nav_history::take_handled(ctx);
             let step = button_step.or(input_step.filter(|_| !page_took_step));
             if let Some(target) = step.and_then(|s| ws.nav_history.step(s, ws.nav)) {
-                ws.nav = target;
+                ws.go_to(target);
                 ctx.request_repaint();
             }
             ws.nav_history.observe(ws.nav);
@@ -3503,8 +3503,8 @@ impl eframe::App for PetardApp {
             // A leave during the draw (the drift banner's Back to start) already cleared
             // `live_nav`; only a workspace that stays keeps its page for the next rebuild.
             if still_current {
-                if self.live_nav.is_some_and(|was| was != ws.nav) {
-                    log::info!("page {:?} -> {:?}", self.live_nav.unwrap_or(ws.nav), ws.nav);
+                if let Some(line) = ws.take_page_change(self.live_nav.unwrap_or(ws.nav)) {
+                    log::info!("{line}");
                 }
                 self.live_nav = Some(ws.nav);
                 self.workspace = Some(ws);
@@ -3584,7 +3584,7 @@ impl eframe::App for PetardApp {
 /// Opens Memory on the write pending at the current gate pause.
 fn inspect_pending_write(ws: &mut WorkspaceUi, store: &Arc<Mutex<RunControlStore>>) {
     ws.memory_view.queue_deep_link(pending_write_link(store));
-    ws.nav = NavId::Memory;
+    ws.go_to(NavId::Memory);
 }
 
 /// Marks a snapshot as polled once the poller has written anything into it.
