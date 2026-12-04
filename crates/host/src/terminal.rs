@@ -787,6 +787,11 @@ mod tests {
             "{answered}"
         );
         assert_eq!(store.list(&dir)[0]["running"], false);
+        assert_eq!(
+            store.get(&dir, &id).unwrap().inputs(),
+            0,
+            "the agent's input is not a person's answer"
+        );
 
         let out = run(ask_password).await;
         assert_eq!(out["needs_human"], "secret", "{out}");
@@ -799,6 +804,7 @@ mod tests {
         // A person answers it; the transcript keeps a marker, never the input.
         let session = store.get(&dir, &id).unwrap();
         session.send_input("hunter2", false, false).await.unwrap();
+        assert_eq!(session.inputs(), 1, "a person's answer counts");
         let settled = tokio::time::timeout(Duration::from_secs(20), session.settle())
             .await
             .expect("the answered command hung");
