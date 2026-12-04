@@ -185,6 +185,8 @@ pub struct Transcript {
     pub dropped: usize,
     /// Clears so far: a clear restarts the find count.
     pub clears: u64,
+    /// The `started_unix_ms` of the session this was built for: a host restart reuses ids.
+    pub started_unix_ms: u64,
     chars: usize,
     /// Characters in the last (open) line.
     open_chars: usize,
@@ -478,6 +480,8 @@ pub struct TerminalTabState {
     /// Finished sessions whose tab was closed, as `(id, started_unix_ms)`: a host restart
     /// reuses ids.
     closed: std::collections::HashSet<(String, u64)>,
+    /// Middle-click autoscroll is moving the output: it must not stick to the bottom.
+    autoscrolling: bool,
 }
 
 fn spawn<T: Send + 'static>(
@@ -539,11 +543,8 @@ impl TerminalTabState {
             self.list_inflight = false;
             match res {
                 Ok(list) => {
-                    self.sessions = list;
-                    self.sessions
-                        .retain(|s| !self.closed.contains(&(s.id.clone(), s.started_unix_ms)));
+                    self.apply_list(list);
                     self.error = None;
-                    self.reselect();
                 }
                 Err(e) => {
                     // Without a project there are no sessions to show.
@@ -555,12 +556,7 @@ impl TerminalTabState {
         if let Some((id, res)) = self.detail_slot.lock().ok().and_then(|mut g| g.take()) {
             self.detail_inflight = false;
             match res {
-                Ok(detail) => {
-                    if let Some(s) = self.sessions.iter_mut().find(|s| s.id == id) {
-                        *s = detail.summary.clone();
-                    }
-                    self.transcripts.entry(id).or_default().merge(detail);
-                }
+                Ok(detail) => self.apply_detail(&id, detail),
                 Err(e) => self.error = Some(e),
             }
         }
@@ -594,6 +590,50 @@ impl TerminalTabState {
                 .and_then(|v| serde_json::from_value::<Detail>(v).map_err(|e| e.to_string()));
             (id, res)
         });
+    }
+
+    /// Takes the host's session list: closed tabs stay closed, and a transcript built for
+    /// an earlier session with the same id (a host restart reuses ids) is dropped.
+    fn apply_list(&mut self, list: Vec<SessionSummary>) {
+        self.sessions = list;
+        self.sessions
+            .retain(|s| !self.closed.contains(&(s.id.clone(), s.started_unix_ms)));
+        let sessions = &self.sessions;
+        self.transcripts.retain(|id, t| {
+            sessions
+                .iter()
+                .any(|s| &s.id == id && s.started_unix_ms == t.started_unix_ms)
+        });
+        self.reselect();
+    }
+
+    /// Merges a fetched detail into its session's transcript. A detail for a session that
+    /// is no longer listed (closed while the fetch ran) or for an earlier session with the
+    /// same id is dropped.
+    fn apply_detail(&mut self, id: &str, detail: Detail) {
+        let Some(s) = self
+            .sessions
+            .iter_mut()
+            .find(|s| s.id == id && s.started_unix_ms == detail.summary.started_unix_ms)
+        else {
+            return;
+        };
+        *s = detail.summary.clone();
+        let started = s.started_unix_ms;
+        self.transcript_for(id, started).merge(detail);
+    }
+
+    /// The transcript for session `id` started at `started`, new if the one kept was built
+    /// for an earlier session with that id.
+    fn transcript_for(&mut self, id: &str, started: u64) -> &mut Transcript {
+        let t = self.transcripts.entry(id.to_string()).or_default();
+        if t.started_unix_ms != started {
+            *t = Transcript {
+                started_unix_ms: started,
+                ..Transcript::default()
+            };
+        }
+        t
     }
 
     /// The selected session's output is due a fetch: the tab shows, the session can still
@@ -912,9 +952,7 @@ pub fn show(ui: &mut Ui, t: &Tokens, state: &mut TerminalTabState) {
                 .clicked()
             {
                 state
-                    .transcripts
-                    .entry(session.id.clone())
-                    .or_default()
+                    .transcript_for(&session.id, session.started_unix_ms)
                     .clear_view();
             }
             if widgets::themed_ghost_button(ui, t, "Copy", true)
@@ -956,7 +994,8 @@ pub fn show(ui: &mut Ui, t: &Tokens, state: &mut TerminalTabState) {
     let matches = {
         let empty = Transcript::default();
         let tr = state.transcripts.get(&session.id).unwrap_or(&empty);
-        tr.update_find_count(&session.id, &find, &mut state.find_count);
+        let key = format!("{}@{}", session.id, session.started_unix_ms);
+        tr.update_find_count(&key, &find, &mut state.find_count);
         state.find_count.total
     };
     if state.find_open {
@@ -986,7 +1025,11 @@ pub fn show(ui: &mut Ui, t: &Tokens, state: &mut TerminalTabState) {
     // laid out, so a long log costs no more per frame than a short one.
     let input_h = if session.running { 74.0 } else { 0.0 };
     let empty = Transcript::default();
-    let transcript = state.transcripts.get(&session.id).unwrap_or(&empty);
+    let transcript = state
+        .transcripts
+        .get(&session.id)
+        .filter(|t| t.started_unix_ms == session.started_unix_ms)
+        .unwrap_or(&empty);
     if transcript.truncated {
         ui.label(
             RichText::new("Older output was dropped.")
@@ -997,6 +1040,8 @@ pub fn show(ui: &mut Ui, t: &Tokens, state: &mut TerminalTabState) {
     let out_h = (ui.available_height() - input_h).max(80.0);
     let lines = transcript.visible();
     let row_h = ui.fonts(|f| f.row_height(&FontId::monospace(12.0)));
+    let stick = !state.autoscrolling;
+    let mut autoscrolling = false;
     egui::Frame::NONE
         .fill(palette::INSET_BG)
         .corner_radius(palette::R_CTRL)
@@ -1007,11 +1052,12 @@ pub fn show(ui: &mut Ui, t: &Tokens, state: &mut TerminalTabState) {
                 ui.label(RichText::new("No output yet.").size(12.0).color(t.muted));
                 return;
             }
-            egui::ScrollArea::both()
+            let out = egui::ScrollArea::both()
                 .id_salt(("terminal_output", &session.id))
                 .max_height(out_h - 12.0)
                 .auto_shrink([false, false])
-                .stick_to_bottom(true)
+                // Middle-click autoscroll moves the offset itself: sticking would snap it back.
+                .stick_to_bottom(stick)
                 .show_rows(ui, row_h, lines.len(), |ui, rows| {
                     ui.spacing_mut().item_spacing.y = 0.0;
                     for line in &lines[rows] {
@@ -1022,7 +1068,9 @@ pub fn show(ui: &mut Ui, t: &Tokens, state: &mut TerminalTabState) {
                         );
                     }
                 });
+            autoscrolling = crate::shell::middle_autoscroll(ui, &out);
         });
+    state.autoscrolling = autoscrolling;
 
     if !session.running {
         return;
@@ -1412,12 +1460,64 @@ mod tests {
         assert!(state.closed.contains(&("t1".into(), 5)));
         let mut reborn = done.clone();
         reborn.started_unix_ms = 99;
-        let list = vec![done, reborn.clone()];
-        state.sessions = list;
-        state
-            .sessions
-            .retain(|s| !state.closed.contains(&(s.id.clone(), s.started_unix_ms)));
-        assert_eq!(state.sessions, vec![reborn]);
+        reborn.running = true;
+        state.apply_list(vec![done.clone(), reborn.clone()]);
+        assert_eq!(state.sessions, vec![reborn.clone()]);
+    }
+
+    /// A host restart reuses ids: the old session's output never shows under the new one,
+    /// and a fetch that lands after its tab closed is dropped (#295 review).
+    #[test]
+    fn a_reused_id_never_shows_the_old_output() {
+        let summary = |started: u64, running: bool| {
+            serde_json::from_value::<SessionSummary>(json!({
+                "id": "t1",
+                "command": "make",
+                "cwd": "/p",
+                "running": running,
+                "started_unix_ms": started,
+            }))
+            .unwrap()
+        };
+        let detail = |started: u64, running: bool, text: &str| Detail {
+            summary: summary(started, running),
+            chunks: vec![Chunk {
+                seq: 0,
+                stream: "stdout".into(),
+                text: text.into(),
+            }],
+            next_seq: 1,
+            truncated: false,
+        };
+        let mut state = TerminalTabState::default();
+        state.apply_list(vec![summary(5, false)]);
+        state.apply_detail("t1", detail(5, false, "OLD OUTPUT\n"));
+        assert!(state.transcripts["t1"].complete);
+
+        // The host restarted: t1 is a new, running session.
+        state.apply_list(vec![summary(99, true)]);
+        assert!(
+            !state.transcripts.contains_key("t1"),
+            "the old transcript is dropped"
+        );
+        assert_eq!(
+            state.detail_due(true),
+            Some(("t1".into(), 0)),
+            "fetched anew"
+        );
+        // A late detail for the old session does not come back.
+        state.apply_detail("t1", detail(5, false, "OLD OUTPUT\n"));
+        assert!(!state.transcripts.contains_key("t1"));
+        state.apply_detail("t1", detail(99, true, "new\n"));
+        assert_eq!(state.transcripts["t1"].plain_text(), "new");
+        assert_eq!(state.transcripts["t1"].started_unix_ms, 99);
+
+        // A fetch that lands after the tab closed does not recreate the transcript.
+        state.apply_list(vec![summary(99, false)]);
+        assert!(state.close("t1"));
+        state.apply_detail("t1", detail(99, false, "late\n"));
+        assert!(state.transcripts.is_empty());
+        assert!(state.sessions.is_empty());
     }
 
     #[test]
