@@ -5463,10 +5463,7 @@ async fn emit_host_op(
     error: Option<&str>,
     duration_ms: u64,
 ) {
-    let surface = std::env::var("PETARD_SURFACE_URL")
-        .ok()
-        .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| "http://127.0.0.1:7410".to_string());
+    let surface = crate::review_client::surface_url_from_env();
     let url = format!("{}/events/host_op", surface.trim_end_matches('/'));
     let body = json!({
         "tool": tool,
