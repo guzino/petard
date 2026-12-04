@@ -44,6 +44,8 @@ pub struct SessionSummary {
     #[serde(default)]
     pub cwd: String,
     #[serde(default)]
+    pub started_unix_ms: u64,
+    #[serde(default)]
     pub running: bool,
     #[serde(default)]
     pub exit_code: Option<i64>,
@@ -473,6 +475,9 @@ pub struct TerminalTabState {
     listed_at: Option<Instant>,
     detailed_at: Option<Instant>,
     find_count: FindCount,
+    /// Finished sessions whose tab was closed, as `(id, started_unix_ms)`: a host restart
+    /// reuses ids.
+    closed: std::collections::HashSet<(String, u64)>,
 }
 
 fn spawn<T: Send + 'static>(
@@ -535,6 +540,8 @@ impl TerminalTabState {
             match res {
                 Ok(list) => {
                     self.sessions = list;
+                    self.sessions
+                        .retain(|s| !self.closed.contains(&(s.id.clone(), s.started_unix_ms)));
                     self.error = None;
                     self.reselect();
                 }
@@ -619,6 +626,22 @@ impl TerminalTabState {
             .or_else(|| self.sessions.last())
             .map(|s| s.id.clone());
         self.input.clear();
+    }
+
+    /// Closes a finished session's tab (#295). A running one stays: closing it would stop
+    /// the agent's command. Returns whether it closed.
+    pub fn close(&mut self, id: &str) -> bool {
+        let Some(at) = self.sessions.iter().position(|s| s.id == id && !s.running) else {
+            return false;
+        };
+        let s = self.sessions.remove(at);
+        self.transcripts.remove(&s.id);
+        self.closed.insert((s.id, s.started_unix_ms));
+        if self.selected.as_deref() == Some(id) {
+            self.selected = None;
+        }
+        self.reselect();
+        true
     }
 
     /// Opens a session's sub-tab (a waiting one, from the rail).
@@ -834,19 +857,29 @@ pub fn show(ui: &mut Ui, t: &Tokens, state: &mut TerminalTabState) {
     ui.horizontal_wrapped(|ui| {
         ui.spacing_mut().item_spacing = Vec2::new(4.0, 4.0);
         let mut pick = None;
+        let mut close = None;
         for s in state.sessions.iter().rev() {
             let selected = state.selected.as_deref() == Some(s.id.as_str());
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 0.0;
                 dot(ui, s.status().color());
+                let hint = if s.running {
+                    "Stop it to close its tab"
+                } else {
+                    "Middle-click to close"
+                };
                 let resp = widgets::themed_selectable(ui, t, selected, &tab_label(s), false)
-                    .on_hover_text(format!("{}\n{}", s.command, s.status().label()));
-                if resp.clicked() {
+                    .on_hover_text(format!("{}\n{}. {hint}", s.command, s.status().label()));
+                if resp.middle_clicked() {
+                    close = Some(s.id.clone());
+                } else if resp.clicked() {
                     pick = Some(s.id.clone());
                 }
             });
         }
-        if let Some(id) = pick {
+        if let Some(id) = close {
+            state.close(&id);
+        } else if let Some(id) = pick {
             state.select(&id);
         }
     });
@@ -1313,6 +1346,78 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// #295: middle-click closes a finished session's tab, for good; a running one stays.
+    #[test]
+    fn middle_click_closes_a_finished_session_tab() {
+        let mut done = summary(false, false, None);
+        done.id = "t1".into();
+        done.command = "cargo build".into();
+        done.started_unix_ms = 5;
+        let mut live = summary(true, false, None);
+        live.id = "t2".into();
+        live.command = "npm test".into();
+        let mut state = TerminalTabState {
+            sessions: vec![done.clone(), live],
+            selected: Some("t1".into()),
+            ..Default::default()
+        };
+        state
+            .transcripts
+            .entry("t1".into())
+            .or_default()
+            .push("stdout", "ok\n");
+        // Find the finished tab on screen and middle-click it.
+        let ctx = egui::Context::default();
+        let t = Tokens::default();
+        let mut at = None;
+        for pass in 0..3 {
+            let mut input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    Vec2::new(390.0, 700.0),
+                )),
+                ..Default::default()
+            };
+            if let (1, Some(p)) = (pass, at) {
+                for pressed in [true, false] {
+                    input.events.push(egui::Event::PointerButton {
+                        pos: p,
+                        button: egui::PointerButton::Middle,
+                        pressed,
+                        modifiers: Default::default(),
+                    });
+                }
+            }
+            let out = ctx.run(input, |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| show(ui, &t, &mut state));
+            });
+            if pass == 0 {
+                at = out.shapes.iter().find_map(|c| match &c.shape {
+                    egui::Shape::Text(ts) if ts.galley.text() == "cargo build" => {
+                        Some(ts.galley.rect.translate(ts.pos.to_vec2()).center())
+                    }
+                    _ => None,
+                });
+                assert!(at.is_some(), "the finished tab is on screen");
+            }
+        }
+        assert!(state.sessions.iter().all(|s| s.id != "t1"), "closed");
+        assert!(!state.transcripts.contains_key("t1"));
+        assert_eq!(state.selected.as_deref(), Some("t2"));
+        assert!(!state.close("t2"), "a running session keeps its tab");
+        // The next list from the host does not bring it back; a new session with the
+        // same id after a host restart does show.
+        assert!(state.closed.contains(&("t1".into(), 5)));
+        let mut reborn = done.clone();
+        reborn.started_unix_ms = 99;
+        let list = vec![done, reborn.clone()];
+        state.sessions = list;
+        state
+            .sessions
+            .retain(|s| !state.closed.contains(&(s.id.clone(), s.started_unix_ms)));
+        assert_eq!(state.sessions, vec![reborn]);
     }
 
     #[test]
