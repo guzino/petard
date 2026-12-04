@@ -17,12 +17,10 @@ use eframe::egui::{
     Sense, Shape, Stroke, StrokeKind, Ui, Vec2,
 };
 
-/// Height of the tab strip above an open dock tab.
-/// The tab strip shares the chat header row's geometry so the two read as one line when the
-/// dock is open: same row height, same 27 pt controls, same gap to the island below.
+/// Height of the header row at the top of an open dock tab's island.
+/// It shares the chat header row's geometry and padding so the two read as one line when the
+/// dock is open: same row height, same 27 pt controls, same inset from the island edge.
 pub const TAB_STRIP_H: f32 = crate::chat::layout::HEADER_H;
-/// Gap between the tab strip and the tab body (the chat header's gap to its well).
-pub const TAB_STRIP_GAP: f32 = crate::chat::layout::TOP_BAR_GAP;
 
 /// Side dock viewport mode.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]

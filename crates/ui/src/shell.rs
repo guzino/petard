@@ -31,6 +31,21 @@ pub const SHELL_OUTER_RIGHT_COMPACT: f32 = 6.0;
 pub const SHELL_COMPACT_BREAKPOINT: f32 = 900.0;
 /// Crisp corner radius shared by recessed content islands.
 pub const ISLAND_RADIUS: u8 = 8;
+/// Padding around a header row at the top of an island (the chat header, the side dock
+/// header): the row's 27 pt controls then sit 8 pt from the island's top and side edges.
+pub const ISLAND_HEADER_INSET_X: f32 = 8.0;
+pub const ISLAND_HEADER_INSET_TOP: f32 = 4.0;
+
+/// [`ISLAND_HEADER_INSET_X`] / [`ISLAND_HEADER_INSET_TOP`] as a frame margin.
+pub fn island_header_margin() -> Margin {
+    Margin {
+        left: ISLAND_HEADER_INSET_X as i8,
+        right: ISLAND_HEADER_INSET_X as i8,
+        top: ISLAND_HEADER_INSET_TOP as i8,
+        bottom: 0,
+    }
+}
+
 /// Outer top/bottom gutter around workspace and review islands so the silk shell frames them.
 pub const SHELL_OUTER_Y: f32 = 6.0;
 /// Standard height for a split top sub-header island.

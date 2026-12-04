@@ -86,7 +86,8 @@ pub const RING_VIOLET: Color32 = Color32::from_rgb(0xA7, 0x8B, 0xFA);
 
 // ── Corner radii ──────────────────────────────────────────────────────────────
 
-pub const R_ISLAND: CornerRadius = CornerRadius::same(12);
+/// The chat island: the same corners as every other content island.
+pub const R_ISLAND: CornerRadius = CornerRadius::same(crate::shell::ISLAND_RADIUS);
 pub const R_CARD: CornerRadius = CornerRadius::same(10);
 pub const R_CTRL: CornerRadius = CornerRadius::same(7);
 pub const R_CHIP: CornerRadius = CornerRadius::same(5);
