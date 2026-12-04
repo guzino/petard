@@ -268,6 +268,9 @@ pub(crate) enum NavId {
     Console,
 }
 
+/// Turns Compact session keeps as they are (the host's default too).
+const CONTEXT_COMPACT_KEEP_TURNS: usize = 2;
+
 const NAV_WIDTH_EXPANDED: f32 = 180.0;
 const NAV_WIDTH_COLLAPSED: f32 = 64.0;
 const NAV_AUTO_COLLAPSE_WIDTH: f32 = 1020.0;
@@ -2484,6 +2487,22 @@ impl PetardApp {
             .and_then(|g| g.active_process_id.as_ref())
             .is_some();
 
+        // Compact session is enabled only when a summarize would do something.
+        if let Ok(c) = self.chat.lock() {
+            let blocked = if c.compacting {
+                Some("Summarizing the conversation")
+            } else if c.turn_busy() {
+                Some("Available once the turn ends")
+            } else if !c.has_conversation() {
+                Some("Nothing to compact yet")
+            } else {
+                None
+            };
+            self.review_view
+                .context
+                .set_compact(blocked, c.compaction_error.clone());
+        }
+
         if let Ok(snap) = self.status.lock() {
             // The near-limit dot follows the live request size, whether or not the tab shows.
             self.review_view
@@ -2529,14 +2548,17 @@ impl PetardApp {
             for act in review_actions {
                 match act {
                     ReviewAction::Context(context_tab::ContextAction::Compact) => {
-                        ws.go_to(NavId::Agents);
-                        ws.chat_view.pending_summarize = true;
+                        chat::client::summarize_chat(
+                            Arc::clone(&self.chat),
+                            CONTEXT_COMPACT_KEEP_TURNS,
+                        );
+                        self.review_view.context.refresh_soon();
                     }
                     ReviewAction::Context(context_tab::ContextAction::SetAutoSummarize {
                         enabled,
                         percent,
                     }) => {
-                        // The same setting as Settings > Run, saved and posted the same way.
+                        // Saved locally and posted to the host, like the other model settings.
                         self.settings.update(|s| {
                             s.model.auto_summarize = enabled;
                             s.model.auto_summarize_percent = percent;
@@ -4212,7 +4234,6 @@ fn composer_controls(host: Option<&HostStatus>) -> chat::composer::ComposerContr
         context_pack_chars: host.last_context_pack_chars,
         turn_model: host.turn_model.clone().unwrap_or_default(),
         fast_active: host.fast_active,
-        auto_summarize_at: host.auto_summarize.limit_tokens,
         route_label: route.as_ref().map(|r| r.0.clone()).unwrap_or_default(),
         route_note: route.map(|r| r.1).unwrap_or_default(),
     }
@@ -4657,7 +4678,7 @@ fn sync_saved_model(
             obj.insert("fast_lane".into(), serde_json::json!(prefs.fast_lane));
         }
     }
-    // Auto-summarize changed in Settings follows the host across restarts too.
+    // Auto-summarize changed in the Context tab follows the host across restarts too.
     if prefs.auto_set {
         if let (Some(obj), Some(auto)) = (
             body.as_object_mut(),

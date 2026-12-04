@@ -15,8 +15,7 @@ use crate::ir_graph::IrFeedState;
 use crate::settings::{
     self, ConnectionSettings, DisplaySettings, KeyPost, LayoutSettings, ModelPublicView,
     ModelSettings, PopupKeys, RunSettings, SettingsStore, StartPage, StopBehavior, UiSettings,
-    AUTO_SUMMARIZE_MAX_PERCENT, AUTO_SUMMARIZE_MIN_PERCENT, CODE_FONT_MAX, CODE_FONT_MIN,
-    MODEL_PROVIDERS, MODEL_ROUNDS_MAX, UI_SCALE_MAX, UI_SCALE_MIN,
+    CODE_FONT_MAX, CODE_FONT_MIN, MODEL_PROVIDERS, MODEL_ROUNDS_MAX, UI_SCALE_MAX, UI_SCALE_MIN,
 };
 use crate::shell::{self, DropdownOption, SegmentOption, TextInputOptions};
 use crate::shortcuts::{ShortcutScope, SHORTCUTS};
@@ -1339,74 +1338,6 @@ fn draw_model_section(
     );
 
     let saved = mctx.store.get().model;
-    setting_row(
-        ui,
-        t,
-        "Auto-summarize",
-        SourceTag::Host,
-        "When a request nears the context limit, older messages are summarized first (the last \
-         turns stay as they are). Applies right away.",
-        |ui| {
-            let mut on = saved.auto_summarize;
-            if shell::themed_toggle(ui, t, "settings_auto_summarize", &mut on, "Enabled").changed()
-            {
-                mctx.store.update(|s| {
-                    s.model.auto_summarize = on;
-                    s.model.auto_set = true;
-                });
-                effect.settings_changed = true;
-                spawn_auto_summarize_post(mctx.store.get().model, ui.ctx().clone());
-            }
-        },
-    );
-    setting_row(
-        ui,
-        t,
-        "Summarize at",
-        SourceTag::Host,
-        "Percent of the context window a request may reach before older messages are \
-         summarized. Never past the window minus room for the reply, nor past 400k tokens.",
-        |ui| {
-            // Steps of 5 between the bounds; a saved off-step value still shows.
-            let mut values: Vec<String> = (AUTO_SUMMARIZE_MIN_PERCENT..=AUTO_SUMMARIZE_MAX_PERCENT)
-                .step_by(5)
-                .map(|p| p.to_string())
-                .collect();
-            let current = saved.auto_summarize_percent.to_string();
-            if !values.contains(&current) {
-                values.push(current.clone());
-                values.sort_by_key(|v| v.parse::<u8>().unwrap_or(0));
-            }
-            let labels: Vec<String> = values.iter().map(|v| format!("{v}%")).collect();
-            let options: Vec<DropdownOption<'_>> = values
-                .iter()
-                .zip(&labels)
-                .map(|(v, l)| DropdownOption::new(v, l))
-                .collect();
-            let mut selected = current;
-            let picked = shell::themed_dropdown(
-                ui,
-                t,
-                "settings_auto_summarize_pct",
-                &mut selected,
-                &options,
-                96.0,
-            )
-            .changed;
-            let pct = selected
-                .parse::<u8>()
-                .unwrap_or(saved.auto_summarize_percent);
-            if picked && pct != saved.auto_summarize_percent {
-                mctx.store.update(|s| {
-                    s.model.auto_summarize_percent = pct;
-                    s.model.auto_set = true;
-                });
-                effect.settings_changed = true;
-                spawn_auto_summarize_post(mctx.store.get().model, ui.ctx().clone());
-            }
-        },
-    );
-
     setting_row(
         ui,
         t,

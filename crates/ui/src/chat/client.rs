@@ -163,7 +163,7 @@ pub struct CompactionInfo {
     /// Workspace-relative archive of the replaced messages.
     #[serde(default)]
     pub archive: Option<String>,
-    /// Made by auto-summarize (a request neared the context limit), not `/summarize`.
+    /// Made by auto-summarize (a request neared the context limit), not by a manual summarize.
     #[serde(default)]
     pub automatic: bool,
     /// Projected request size that triggered an automatic summary.
@@ -494,7 +494,7 @@ pub struct ChatState {
     pub rejected_attachments: Option<Vec<OutgoingAttachment>>,
     /// One-line outcome of a steer the composer should show (taken once).
     pub steer_notice: Option<String>,
-    /// The host is summarizing the chat (`POST /chat/summarize`); sending waits for it.
+    /// The host is summarizing the chat; sending waits for it.
     pub compacting: bool,
     /// Why the last summarize failed, as the host reports it.
     pub compaction_error: Option<String>,

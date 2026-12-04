@@ -79,7 +79,7 @@ type Slot = Arc<Mutex<Option<Result<ContextView, String>>>>;
 /// What the Context tab asked for.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ContextAction {
-    /// Open the Summarize dialog.
+    /// Summarize older messages now, keeping the last turns as they are.
     Compact,
     SetAutoSummarize {
         enabled: bool,
@@ -98,6 +98,11 @@ pub struct ContextTabState {
     /// `(used tokens, auto-summarize limit)` from the host status every frame, so the
     /// near-limit dot is live while the tab is hidden.
     live: Option<(u64, Option<u64>)>,
+    /// Why Compact session can't run now (nothing to compact, a turn or a summarize is
+    /// running); `None` when it can.
+    compact_blocked: Option<&'static str>,
+    /// Why the last summarize failed, as the host reports it.
+    compact_error: Option<String>,
 }
 
 impl ContextTabState {
@@ -159,6 +164,12 @@ impl ContextTabState {
     /// shows them.
     pub fn set_live(&mut self, live: Option<(u64, Option<u64>)>) {
         self.live = live;
+    }
+
+    /// Whether Compact session can run now, and the last summarize error, from the chat.
+    pub fn set_compact(&mut self, blocked: Option<&'static str>, error: Option<String>) {
+        self.compact_blocked = blocked;
+        self.compact_error = error;
     }
 
     /// The rail's attention dot: at [`NEAR_LIMIT_PERCENT`] of the auto-summarize limit. Reads
@@ -356,7 +367,7 @@ pub fn show(ui: &mut Ui, t: &Tokens, state: &mut ContextTabState) -> Option<Cont
             .size(11.5)
             .color(t.muted),
     );
-    shell::themed_menu_separator(ui);
+    ui.add_space(8.0);
 
     // 3. Breakdown.
     for r in &v.rows {
@@ -395,7 +406,7 @@ pub fn show(ui: &mut Ui, t: &Tokens, state: &mut ContextTabState) -> Option<Cont
             }
         }
     }
-    shell::themed_menu_separator(ui);
+    ui.add_space(8.0);
 
     // 6. Footer.
     ui.horizontal(|ui| {
@@ -405,11 +416,26 @@ pub fn show(ui: &mut Ui, t: &Tokens, state: &mut ContextTabState) -> Option<Cont
         };
         ui.label(RichText::new(until).size(12.0).color(t.muted));
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-            if shell::themed_secondary_button(ui, t, "Compact session", true).clicked() {
+            let ready = state.compact_blocked.is_none();
+            let resp = shell::themed_secondary_button(ui, t, "Compact session", ready);
+            let resp = match state.compact_blocked {
+                Some(why) => resp.on_disabled_hover_text(why),
+                None => resp.on_hover_text(
+                    "Summarize older messages now. The last 2 turns stay as they are.",
+                ),
+            };
+            if ready && resp.clicked() {
                 action = Some(ContextAction::Compact);
             }
         });
     });
+    if let Some(err) = state.compact_error.as_deref() {
+        ui.label(
+            RichText::new(err)
+                .size(11.5)
+                .color(crate::shell::ATTENTION_ERROR),
+        );
+    }
     action
 }
 
@@ -524,6 +550,74 @@ mod tests {
             ..Default::default()
         };
         assert!(hidden.near_limit(), "never opened, still near the limit");
+    }
+
+    /// Compact session acts only when a summarize would do something, and says why not.
+    #[test]
+    fn compact_button_is_disabled_until_there_is_something_to_compact() {
+        let t = Tokens::default();
+        let frame = |ctx: &egui::Context,
+                     state: &mut ContextTabState,
+                     events: Vec<egui::Event>|
+         -> (Option<ContextAction>, Option<egui::Rect>) {
+            let mut action = None;
+            let out = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        Vec2::new(390.0, 900.0),
+                    )),
+                    events,
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        action = show(ui, &t, state);
+                    });
+                },
+            );
+            let button = out.shapes.iter().find_map(|c| match &c.shape {
+                egui::Shape::Text(ts) if ts.galley.text() == "Compact session" => {
+                    Some(ts.galley.rect.translate(ts.pos.to_vec2()))
+                }
+                _ => None,
+            });
+            (action, button)
+        };
+        let click = |p: egui::Pos2| {
+            vec![
+                egui::Event::PointerMoved(p),
+                egui::Event::PointerButton {
+                    pos: p,
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: egui::Modifiers::NONE,
+                },
+                egui::Event::PointerButton {
+                    pos: p,
+                    button: egui::PointerButton::Primary,
+                    pressed: false,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ]
+        };
+        for (blocked, want) in [
+            (Some("Nothing to compact yet"), None),
+            (Some("Available once the turn ends"), None),
+            (None, Some(ContextAction::Compact)),
+        ] {
+            let ctx = egui::Context::default();
+            let mut state = ContextTabState {
+                view: Some(sample()),
+                ..Default::default()
+            };
+            state.set_compact(blocked, None);
+            let (_, button) = frame(&ctx, &mut state, vec![]);
+            let at = button.expect("Compact session is always shown").center();
+            let (_, _) = frame(&ctx, &mut state, vec![]);
+            let (action, _) = frame(&ctx, &mut state, click(at));
+            assert_eq!(action, want, "{blocked:?}");
+        }
     }
 
     /// The tab at narrow, medium and wide dock widths: header, rows and footer fit and
