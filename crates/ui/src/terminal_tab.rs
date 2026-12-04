@@ -560,7 +560,8 @@ impl TerminalTabState {
     }
 
     /// Sends `text` (or the typed input) to the selected session and clears the field.
-    fn send(&mut self, ctx: &egui::Context, text: Option<&str>) {
+    /// `secret`: the input was typed hidden, so the host scrubs any echo of it.
+    fn send(&mut self, ctx: &egui::Context, text: Option<&str>, secret: bool) {
         let Some(id) = self.selected.clone() else {
             return;
         };
@@ -572,7 +573,10 @@ impl TerminalTabState {
         self.input.shrink_to_fit();
         self.detailed_at = None;
         spawn(ctx, &self.send_slot, move || {
-            post(&format!("/{id}/input"), json!({ "input": input }))
+            post(
+                &format!("/{id}/input"),
+                json!({ "input": input, "secret": secret }),
+            )
         });
     }
 
@@ -986,7 +990,9 @@ pub fn show(ui: &mut Ui, t: &Tokens, state: &mut TerminalTabState) {
         }
     });
     if let Some(text) = send {
-        state.send(&ctx, text);
+        // A quick answer (Yes, No, Enter) is not a secret.
+        let hidden = text.is_none() && (state.hide_input || secret);
+        state.send(&ctx, text, hidden);
     }
 }
 
