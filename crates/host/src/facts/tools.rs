@@ -188,7 +188,26 @@ pub fn catalog_with(
             health.clone(),
         ));
     }
-    for s in external {
+    // A running server whose config entry is gone or renamed still lists (and can be
+    // detached): the model still sees its tools.
+    let orphans: Vec<McpServerEntry> = started
+        .iter()
+        .filter(|r| !external.iter().any(|s| s.name == r.server))
+        .map(|r| McpServerEntry {
+            id: format!("mcp:running:{}", r.server),
+            name: r.server.clone(),
+            rel_path: "(no longer in the config)".into(),
+            origin: super::model::Origin::Petard,
+            transport: "stdio".into(),
+            command: None,
+            args: Vec::new(),
+            url: None,
+            env_keys: Vec::new(),
+            health: "running",
+            fingerprint: String::new(),
+        })
+        .collect();
+    for s in external.iter().chain(&orphans) {
         let run = started.iter().find(|r| r.server == s.name);
         let (health, detail) = match run {
             None => (
@@ -295,6 +314,7 @@ mod tests {
             url: None,
             env_keys: vec![],
             health: "not_connected",
+            fingerprint: String::new(),
         };
         let cat = catalog(Some(&snap()), &detached, &[ext]);
         let get = |n: &str| cat.iter().find(|e| e.name == n).unwrap();

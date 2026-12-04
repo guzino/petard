@@ -5,11 +5,13 @@
 //!
 //! Facts lists the servers in `.cursor/mcp.json`, `.vscode/mcp.json` and `.mcp.json`. None
 //! starts on its own: a person enables one over HTTP (`POST /facts/mcp/servers/{name}`,
-//! never an agent tool). Enabling reads the config, starts the server (stdio), lists its
-//! tools and pins the exact command, arguments and environment it was started with; a
-//! later restart refuses a config that changed since, so an edit to the file (by anyone,
-//! the agent included) needs a fresh approval. Approvals live in host memory only and end
-//! with the project or the host.
+//! never an agent tool). The person approves what they saw: the request carries the
+//! config's [`Spec::fingerprint`] (listed with the server), and a config that changed since
+//! (by anyone, the agent included) is refused until they look again. The process runs what
+//! was approved; an edit to the file afterwards does not change it, and the server stays
+//! listed, stoppable and detachable even if its entry is renamed or removed. Nothing
+//! restarts on its own. Approvals live in host memory only and end with the project or the
+//! host.
 //!
 //! The server gets a minimal environment (path, home and temp variables plus the config's
 //! own `env`), never the host's model or GitHub keys. Its tools reach the model as
@@ -60,6 +62,17 @@ pub struct Spec {
     pub env: BTreeMap<String, String>,
 }
 
+impl Spec {
+    /// Identifies exactly what would run (path, command, every argument and env value),
+    /// without showing any of it.
+    pub fn fingerprint(&self) -> String {
+        use std::hash::{Hash, Hasher};
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        (&self.rel_path, &self.command, &self.args, &self.env).hash(&mut h);
+        format!("{:016x}", h.finish())
+    }
+}
+
 impl std::fmt::Debug for Spec {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Spec")
@@ -98,7 +111,7 @@ pub fn load_spec(root: &Path, rel_path: &str, server: &str) -> Result<Spec, Stri
     spec_from(server, rel_path, cfg)
 }
 
-fn spec_from(server: &str, rel_path: &str, cfg: &Value) -> Result<Spec, String> {
+pub(crate) fn spec_from(server: &str, rel_path: &str, cfg: &Value) -> Result<Spec, String> {
     let transport = cfg
         .get("type")
         .or_else(|| cfg.get("transport"))
@@ -176,7 +189,6 @@ pub struct Client {
     reader: Reader,
     writer: Writer,
     next_id: u64,
-    _child: Option<tokio::process::Child>,
 }
 
 impl Client {
@@ -188,12 +200,12 @@ impl Client {
             reader: BufReader::new(Box::new(reader)),
             writer: Box::new(writer),
             next_id: 0,
-            _child: None,
         }
     }
 
-    /// Starts `spec` in `cwd` with the minimal environment. The process ends with the client.
-    pub fn spawn(spec: &Spec, cwd: &Path) -> Result<Self, String> {
+    /// Starts `spec` in `cwd` with the minimal environment. The process is killed when the
+    /// returned child is dropped.
+    pub fn spawn(spec: &Spec, cwd: &Path) -> Result<(Self, tokio::process::Child), String> {
         let mut cmd = tokio::process::Command::new(&spec.command);
         cmd.args(&spec.args)
             .current_dir(cwd)
@@ -214,9 +226,7 @@ impl Client {
         let (Some(stdin), Some(stdout)) = (child.stdin.take(), child.stdout.take()) else {
             return Err("no pipes to the server".into());
         };
-        let mut c = Self::over(stdout, stdin);
-        c._child = Some(child);
-        Ok(c)
+        Ok((Self::over(stdout, stdin), child))
     }
 
     async fn send(&mut self, msg: &Value) -> Result<(), String> {
@@ -305,6 +315,10 @@ pub struct Server {
     pub tools: Vec<Value>,
     /// The last call failure, cleared by the next success.
     pub error: Option<String>,
+    /// The process (killed on drop). Held here, not by the client, so removing the server
+    /// from the pool ends it at once, even while a call holds the client.
+    #[allow(dead_code)] // never read: held so that dropping the server kills it
+    pub child: Option<tokio::process::Child>,
 }
 
 /// Started servers of the open project, by server name.
@@ -370,7 +384,7 @@ impl Pool {
 
 /// Starts and lists a server: the work behind enabling one.
 pub async fn start(spec: Spec, cwd: &Path) -> Result<Server, String> {
-    let mut client = Client::spawn(&spec, cwd)?;
+    let (mut client, child) = Client::spawn(&spec, cwd)?;
     let tools = tokio::time::timeout(START_TIMEOUT, client.handshake())
         .await
         .map_err(|_| format!("{} did not answer within 20 s", spec.server))??;
@@ -379,6 +393,7 @@ pub async fn start(spec: Spec, cwd: &Path) -> Result<Server, String> {
         client: Arc::new(Mutex::new(client)),
         tools,
         error: None,
+        child: Some(child),
     })
 }
 
@@ -471,6 +486,7 @@ pub(crate) async fn fake_server(server: &str) -> Server {
         client: Arc::new(Mutex::new(c)),
         tools,
         error: None,
+        child: None,
     }
 }
 
@@ -506,6 +522,7 @@ mod tests {
                 client: Arc::new(Mutex::new(c)),
                 tools,
                 error: None,
+                child: None,
             },
         );
         let defs = pool.openai_tools();

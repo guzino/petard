@@ -222,11 +222,12 @@ fn started_view(st: &HostState) -> Vec<tools::Started> {
         .collect()
 }
 
-/// The configured external MCP servers (#165): what the config says (secrets redacted, env
-/// names only) and whether a person started each one.
+/// The external MCP servers (#165): every configured one (secrets redacted, env names only)
+/// with whether a person started it, then every running one whose config entry is gone or
+/// renamed, so a running server can always be seen and stopped.
 async fn servers_view(state: &Arc<Mutex<HostState>>, idx: &FactsIndex) -> Value {
     let st = state.lock().await;
-    let servers: Vec<Value> = idx
+    let mut servers: Vec<Value> = idx
         .mcp_servers
         .iter()
         .map(|s| {
@@ -235,34 +236,67 @@ async fn servers_view(state: &Arc<Mutex<HostState>>, idx: &FactsIndex) -> Value 
                 .servers
                 .get(&s.name)
                 .filter(|r| r.spec.rel_path == s.rel_path);
-            let tools: Vec<&str> = run
-                .map(|r| {
-                    r.tools
-                        .iter()
-                        .filter_map(|t| t.get("name").and_then(Value::as_str))
-                        .collect()
-                })
-                .unwrap_or_default();
             let mut v = serde_json::to_value(s).unwrap_or_else(|_| json!({}));
-            v["started"] = json!(run.is_some());
-            v["health"] = json!(match run {
-                None => "not_started",
-                Some(r) if r.error.is_some() => "error",
-                Some(_) => "running",
-            });
-            v["error"] = json!(run.and_then(|r| r.error.clone()));
-            v["tools"] = json!(tools);
-            v["startable"] = json!(s.transport == "stdio" && s.command.is_some());
+            run_fields(&mut v, run);
+            v["in_config"] = json!(true);
+            v["config_changed"] = json!(run.is_some_and(|r| r.spec.fingerprint() != s.fingerprint));
+            v["startable"] = json!(!s.fingerprint.is_empty());
             v
         })
         .collect();
+    for (name, r) in &st.mcp_ext.servers {
+        let listed = idx
+            .mcp_servers
+            .iter()
+            .any(|s| &s.name == name && s.rel_path == r.spec.rel_path);
+        if listed {
+            continue;
+        }
+        let mut v = json!({
+            "id": format!("mcp:running:{name}"),
+            "name": name,
+            "rel_path": r.spec.rel_path,
+            "transport": "stdio",
+            "command": r.spec.command,
+            "args": index::redact_args(&r.spec.args),
+            "env_keys": r.spec.env.keys().collect::<Vec<_>>(),
+            "fingerprint": r.spec.fingerprint(),
+            "in_config": false,
+            "config_changed": true,
+            "startable": false,
+        });
+        run_fields(&mut v, Some(r));
+        servers.push(v);
+    }
     json!({ "ok": true, "servers": servers })
 }
 
-/// `POST /facts/mcp/servers/{name} { enabled, rel_path? }`: a person starts or stops a
-/// project's MCP server (#165). HTTP only, never an agent tool. Starting reads the config
-/// now and runs exactly that; a server that exits or whose config changes is never
-/// restarted on its own.
+fn run_fields(v: &mut Value, run: Option<&crate::mcp_ext::Server>) {
+    let tools: Vec<&str> = run
+        .map(|r| {
+            r.tools
+                .iter()
+                .filter_map(|t| t.get("name").and_then(Value::as_str))
+                .collect()
+        })
+        .unwrap_or_default();
+    v["started"] = json!(run.is_some());
+    v["health"] = json!(match run {
+        None => "not_started",
+        Some(r) if r.error.is_some() => "error",
+        Some(_) => "running",
+    });
+    v["error"] = json!(run.and_then(|r| r.error.clone()));
+    v["tools"] = json!(tools);
+}
+
+/// `POST /facts/mcp/servers/{name} { enabled, fingerprint, rel_path? }`: a person starts or
+/// stops a project's MCP server (#165). HTTP only, never an agent tool.
+///
+/// Stopping works on the running server whatever its config says now. Starting needs the
+/// `fingerprint` the person was shown: if the config changed since (409 `config_changed`),
+/// nothing runs until they look again. The process runs what was approved, and nothing
+/// restarts on its own.
 async fn server_post(state: &Arc<Mutex<HostState>>, enc: &str, body: &Value) -> Reply {
     let Some(enabled) = body.get("enabled").and_then(Value::as_bool) else {
         return err(400, "bad_request", "enabled must be a boolean");
@@ -274,6 +308,15 @@ async fn server_post(state: &Arc<Mutex<HostState>>, enc: &str, body: &Value) -> 
         Ok(idx) => idx,
         Err(reply) => return reply,
     };
+    if !enabled {
+        // Dropping the server kills its process at once, even mid-call.
+        let stopped = state.lock().await.mcp_ext.servers.remove(&name).is_some();
+        let known = stopped || idx.mcp_servers.iter().any(|s| s.name == name);
+        if !known {
+            return err(404, "unknown_server", format!("no MCP server {name}"));
+        }
+        return (200, servers_view(state, &idx).await);
+    }
     let want_path = body.get("rel_path").and_then(Value::as_str);
     let Some(entry) = idx
         .mcp_servers
@@ -286,18 +329,33 @@ async fn server_post(state: &Arc<Mutex<HostState>>, enc: &str, body: &Value) -> 
             format!("no MCP server {name} in the project's configs"),
         );
     };
-    if !enabled {
-        state.lock().await.mcp_ext.servers.remove(&name);
-        return (200, servers_view(state, &idx).await);
-    }
     if state.lock().await.mcp_ext.servers.contains_key(&name) {
         return (200, servers_view(state, &idx).await);
     }
+    let Some(seen) = body.get("fingerprint").and_then(Value::as_str) else {
+        return err(
+            400,
+            "bad_request",
+            "fingerprint is required: start the server you were shown",
+        );
+    };
     let root = std::path::PathBuf::from(&idx.project_root);
     let spec = match crate::mcp_ext::load_spec(&root, &entry.rel_path, &name) {
         Ok(s) => s,
         Err(e) => return err(400, "not_startable", e),
     };
+    if spec.fingerprint() != seen {
+        let (code, mut v) = err(
+            409,
+            "config_changed",
+            format!(
+                "{} changed since it was shown; review it again",
+                entry.rel_path
+            ),
+        );
+        v["servers"] = servers_view(state, &idx).await["servers"].clone();
+        return (code, v);
+    }
     let server = match crate::mcp_ext::start(spec, &root).await {
         Ok(s) => s,
         Err(e) => return err(502, "start_failed", e),

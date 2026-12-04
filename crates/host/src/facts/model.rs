@@ -234,8 +234,8 @@ pub struct DetectedFile {
     pub ignored: bool,
 }
 
-/// External MCP server from a repo config (`.cursor/mcp.json`, ...). Display only in v1:
-/// never started, and secret-looking values are redacted.
+/// External MCP server from a repo config (`.cursor/mcp.json`, ...). Secret-looking values
+/// are redacted; a person may start a stdio one (#165).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct McpServerEntry {
     pub id: String,
@@ -251,6 +251,9 @@ pub struct McpServerEntry {
     /// Environment variable names only; values are never sent.
     pub env_keys: Vec<String>,
     pub health: &'static str,
+    /// What would run, as `mcp_ext::Spec::fingerprint` (empty when it cannot start). A
+    /// start request must carry it, so a person approves the config they saw (#165).
+    pub fingerprint: String,
 }
 
 /// How the always-on items fit the compiled prompt budget (see `compile.rs`).

@@ -813,6 +813,9 @@ fn read_mcp(root_canon: &Path, f: &Found, origin: Origin) -> Result<Vec<McpServe
                 url,
                 env_keys,
                 health: "not_connected",
+                fingerprint: crate::mcp_ext::spec_from(name, &f.rel, cfg)
+                    .map(|s| s.fingerprint())
+                    .unwrap_or_default(),
             }
         })
         .collect();
@@ -833,14 +836,48 @@ fn looks_like_token(s: &str) -> bool {
         && s.chars().any(|c| c.is_ascii_alphabetic())
 }
 
-fn redact_args(args: &[String]) -> Vec<String> {
+/// A JSON Web Token (or any three dot-joined base64url runs of 8+ characters).
+fn looks_like_jwt(s: &str) -> bool {
+    s.split(|c: char| c.is_whitespace() || c == '=' || c == ':')
+        .any(|w| {
+            let parts: Vec<&str> = w.split('.').collect();
+            parts.len() == 3
+                && parts.iter().all(|p| {
+                    p.len() >= 8
+                        && p.chars()
+                            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-'))
+                })
+        })
+}
+
+/// `scheme://user:pass@host/...` anywhere in `a`, with userinfo, query and fragment dropped.
+fn redact_embedded_url(a: &str) -> Option<String> {
+    let i = a.find("://")?;
+    let start = a[..i]
+        .rfind(|c: char| !(c.is_ascii_alphanumeric() || matches!(c, '+' | '.' | '-')))
+        .map_or(0, |j| j + 1);
+    let end = a[i..].find(char::is_whitespace).map_or(a.len(), |j| i + j);
+    let url = &a[start..end];
+    let clean = sanitize_url(url);
+    (clean != url).then(|| format!("{}{clean}{}", &a[..start], &a[end..]))
+}
+
+pub(crate) fn redact_args(args: &[String]) -> Vec<String> {
     let mut out = Vec::with_capacity(args.len());
     let mut prev_secret_flag = false;
     for a in args {
+        let lower = a.to_ascii_lowercase();
         let red = if let Some((k, _)) = a.split_once('=').filter(|(k, _)| looks_secret(k)) {
             format!("{k}={REDACTED}")
-        } else if prev_secret_flag || looks_like_token(a) {
+        } else if lower.contains("bearer") || lower.contains("authorization") {
+            match a.split_once(':') {
+                Some((k, _)) if !k.contains(' ') => format!("{k}: {REDACTED}"),
+                _ => REDACTED.to_string(),
+            }
+        } else if prev_secret_flag || looks_like_token(a) || looks_like_jwt(a) {
             REDACTED.to_string()
+        } else if let Some(clean) = redact_embedded_url(a) {
+            clean
         } else {
             a.clone()
         };
