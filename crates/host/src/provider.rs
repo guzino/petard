@@ -1466,6 +1466,162 @@ pub fn chat_completions_url(base: &str) -> String {
     format!("{base}/chat/completions")
 }
 
+/// How long Settings > Test waits for the provider (the UI's own request gives up at 10 s).
+const MODEL_TEST_TIMEOUT: Duration = Duration::from_secs(8);
+
+/// The provider's model-list URL, next to its chat-completions URL.
+pub fn models_url(base: &str) -> String {
+    let url = chat_completions_url(base);
+    let root = url.strip_suffix("/chat/completions").unwrap_or(&url);
+    format!("{root}/models")
+}
+
+impl ModelConfig {
+    /// What Settings > Test calls (#168): the model-list URL, key and model id, for a live
+    /// provider with a key. `None` when there is nothing to call.
+    pub fn live_test_target(&self) -> Option<(String, String, String)> {
+        match (self.kind, &self.api_key) {
+            (ProviderKind::OpenaiCompatible, Some(key)) => {
+                Some((models_url(&self.base_url), key.clone(), self.model.clone()))
+            }
+            _ => None,
+        }
+    }
+}
+
+/// Settings > Test for a live provider: one authenticated model-list call, so a rejected
+/// key, a billing block or an unreachable base URL shows before the next turn (#168).
+/// `view` is [`ModelConfig::test_report`]; `ok`, `message` and `http_status` are replaced.
+pub async fn live_test_report(mut view: Value, url: &str, key: &str, model: &str) -> Value {
+    let (ok, message, status) = probe_models(url, key, model, MODEL_TEST_TIMEOUT).await;
+    let mut message = message.replace(key, "[REDACTED]");
+    if let Some(shown) = url_without_userinfo(url) {
+        message = message.replace(url, &shown);
+    }
+    view["ok"] = json!(ok);
+    view["message"] = json!(message);
+    view["http_status"] = json!(status);
+    view
+}
+
+/// `url` with any `user:password@` removed, or `None` when it has none.
+fn url_without_userinfo(url: &str) -> Option<String> {
+    let mut parsed = reqwest::Url::parse(url).ok()?;
+    if parsed.username().is_empty() && parsed.password().is_none() {
+        return None;
+    }
+    let _ = parsed.set_username("");
+    let _ = parsed.set_password(None);
+    Some(parsed.to_string())
+}
+
+async fn probe_models(
+    url: &str,
+    key: &str,
+    model: &str,
+    timeout: Duration,
+) -> (bool, String, Option<u16>) {
+    let client = match completion_client(timeout) {
+        Ok(c) => c,
+        Err(e) => return (false, format!("Could not build an HTTP client: {e}"), None),
+    };
+    let resp = match client.get(url).bearer_auth(key).send().await {
+        Ok(r) => r,
+        Err(e) if e.is_timeout() => {
+            return (
+                false,
+                format!("No answer from {url} within {} s.", timeout.as_secs()),
+                None,
+            )
+        }
+        Err(e) => return (false, format!("Could not reach {url}: {e}"), None),
+    };
+    let status = resp.status().as_u16();
+    let text = resp.text().await.unwrap_or_default();
+    if (200..300).contains(&status) {
+        // A web page or other JSON at the base URL also answers 2xx: only a model list
+        // shows this is the provider's API.
+        let Some(ids) = listed_model_ids(&text) else {
+            return (
+                false,
+                format!(
+                    "{url} answered (HTTP {status}), but not with a model list. Check the base URL."
+                ),
+                Some(status),
+            );
+        };
+        let message = if ids.is_empty() {
+            "The provider accepted the key.".to_string()
+        } else if ids
+            .iter()
+            .any(|id| id == model || id.ends_with(&format!("/{model}")))
+        {
+            format!("The provider accepted the key and lists {model}.")
+        } else {
+            format!("The provider accepted the key, but its model list has no {model}.")
+        };
+        return (true, message, Some(status));
+    }
+    let detail = provider_error_detail(&text);
+    let why = match status {
+        401 | 403 => "The provider rejected the key",
+        402 => "The provider refused for billing or credits",
+        429 => "The provider is rate limiting or out of quota",
+        404 => "No model list at this base URL",
+        _ => "The provider answered with an error",
+    };
+    let message = if detail.is_empty() {
+        format!("{why} (HTTP {status}).")
+    } else {
+        format!("{why} (HTTP {status}): {detail}")
+    };
+    (false, message, Some(status))
+}
+
+/// Model ids from an OpenAI-style `{"data": [{"id": ...}]}` or Gemini-style
+/// `{"models": [{"name": ...}]}` list. `None` when the body is not such a list.
+fn listed_model_ids(text: &str) -> Option<Vec<String>> {
+    let v = serde_json::from_str::<Value>(text).ok()?;
+    let lists: Vec<&Vec<Value>> = ["data", "models"]
+        .iter()
+        .filter_map(|k| v.get(*k).and_then(Value::as_array))
+        .collect();
+    if lists.is_empty() {
+        return None;
+    }
+    Some(
+        lists
+            .into_iter()
+            .flatten()
+            .filter_map(|m| {
+                m.get("id")
+                    .or_else(|| m.get("name"))
+                    .and_then(Value::as_str)
+            })
+            .map(str::to_string)
+            .collect(),
+    )
+}
+
+/// The provider's own error text: `error.message`, `error`, `message` or `detail`, else the
+/// start of the body. One line, at most 300 characters.
+fn provider_error_detail(text: &str) -> String {
+    let from_json = serde_json::from_str::<Value>(text).ok().and_then(|v| {
+        let pick = |v: &Value| v.as_str().map(str::to_string);
+        v.get("error")
+            .and_then(|e| e.get("message").and_then(pick).or_else(|| pick(e)))
+            .or_else(|| v.get("message").and_then(pick))
+            .or_else(|| v.get("detail").and_then(pick))
+    });
+    let raw = from_json.unwrap_or_else(|| text.to_string());
+    let line = raw.split_whitespace().collect::<Vec<_>>().join(" ");
+    if line.chars().count() > 300 {
+        format!("{}...", line.chars().take(300).collect::<String>())
+    } else {
+        line
+    }
+}
+
 fn completion_client(timeout: Duration) -> Result<reqwest::Client> {
     let connect = Duration::from_secs(20).min(timeout);
     reqwest::Client::builder()
@@ -4072,6 +4228,158 @@ mod tests {
             std::time::Duration::from_secs(600)
         );
         assert_eq!(super::CHAT_COMPLETION_ATTEMPTS, 3);
+    }
+
+    /// Answers each connection with one canned response and records the request head.
+    async fn canned_server(
+        status: &'static str,
+        body: &'static str,
+    ) -> (String, std::sync::Arc<std::sync::Mutex<String>>) {
+        use std::sync::{Arc, Mutex};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let seen = Arc::new(Mutex::new(String::new()));
+        let log = Arc::clone(&seen);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            while let Ok((mut sock, _)) = listener.accept().await {
+                let mut buf = [0u8; 4096];
+                let n = sock.read(&mut buf).await.unwrap_or(0);
+                *log.lock().unwrap() = String::from_utf8_lossy(&buf[..n]).into_owned();
+                let reply = format!(
+                    "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = sock.write_all(reply.as_bytes()).await;
+            }
+        });
+        (format!("http://{addr}/v1"), seen)
+    }
+
+    #[tokio::test]
+    async fn model_test_calls_the_provider_and_shows_its_error() {
+        let (base, seen) = canned_server(
+            "200 OK",
+            r#"{"data":[{"id":"grok-4.7"},{"id":"grok-3-mini"}]}"#,
+        )
+        .await;
+        let url = super::models_url(&base);
+        assert!(url.ends_with("/v1/models"), "{url}");
+        let view = super::live_test_report(json!({}), &url, SENTINEL, "grok-4.7").await;
+        assert_eq!(view["ok"], true, "{view}");
+        assert_eq!(view["http_status"], 200);
+        assert!(view["message"].as_str().unwrap().contains("lists grok-4.7"));
+        let head = seen.lock().unwrap().clone();
+        assert!(head.starts_with("GET /v1/models"), "{head}");
+        assert!(
+            head.contains(&format!("Bearer {SENTINEL}")),
+            "the key is sent"
+        );
+
+        // Gemini lists `models/<id>`.
+        let view = super::live_test_report(json!({}), &url, SENTINEL, "grok-3-mini").await;
+        assert!(view["message"]
+            .as_str()
+            .unwrap()
+            .contains("lists grok-3-mini"));
+        let view = super::live_test_report(json!({}), &url, SENTINEL, "grok-9").await;
+        assert_eq!(view["ok"], true);
+        assert!(
+            view["message"].as_str().unwrap().contains("has no grok-9"),
+            "{view}"
+        );
+
+        let (base, _) = canned_server(
+            "402 Payment Required",
+            r#"{"code":"x","error":"personal-team-blocked:spending-limit"}"#,
+        )
+        .await;
+        let view =
+            super::live_test_report(json!({}), &super::models_url(&base), SENTINEL, "m").await;
+        assert_eq!(view["ok"], false);
+        assert_eq!(view["http_status"], 402);
+        let msg = view["message"].as_str().unwrap();
+        assert!(msg.contains("billing"), "{msg}");
+        assert!(msg.contains("spending-limit"), "{msg}");
+
+        // A website at the base URL answers 200, but not with a model list.
+        let (base, _) = canned_server("200 OK", "<html><h1>Welcome to nginx!</h1></html>").await;
+        let view =
+            super::live_test_report(json!({}), &super::models_url(&base), SENTINEL, "m").await;
+        assert_eq!(view["ok"], false, "{view}");
+        assert!(view["message"]
+            .as_str()
+            .unwrap()
+            .contains("not with a model list"));
+        let (base, _) = canned_server("200 OK", r#"{"status":"ok"}"#).await;
+        let view =
+            super::live_test_report(json!({}), &super::models_url(&base), SENTINEL, "m").await;
+        assert_eq!(view["ok"], false, "{view}");
+        let (base, _) = canned_server(
+            "200 OK",
+            r#"{"models":[{"name":"models/gemini-2.5-flash"}]}"#,
+        )
+        .await;
+        let view = super::live_test_report(
+            json!({}),
+            &super::models_url(&base),
+            SENTINEL,
+            "gemini-2.5-flash",
+        )
+        .await;
+        assert!(
+            view["message"]
+                .as_str()
+                .unwrap()
+                .contains("lists gemini-2.5-flash"),
+            "{view}"
+        );
+
+        // A password in the base URL never reaches the report.
+        let view = super::live_test_report(
+            json!({}),
+            "http://user:hunter2pw@127.0.0.1:9/v1/models",
+            SENTINEL,
+            "m",
+        )
+        .await;
+        assert_eq!(view["ok"], false);
+        assert!(!view.to_string().contains("hunter2pw"), "{view}");
+
+        // A provider that echoes the key never gets it into the report.
+        let (base, _) = canned_server(
+            "401 Unauthorized",
+            r#"{"error":{"message":"Incorrect API key provided: sk-sentinel-do-not-leak"}}"#,
+        )
+        .await;
+        let view =
+            super::live_test_report(json!({}), &super::models_url(&base), SENTINEL, "m").await;
+        assert_eq!(view["ok"], false);
+        let msg = view["message"].as_str().unwrap();
+        assert!(msg.contains("rejected the key"), "{msg}");
+        assert!(!view.to_string().contains(SENTINEL), "{view}");
+    }
+
+    #[test]
+    fn only_a_live_provider_with_a_key_is_called() {
+        let cfg = xai_from_env_key();
+        let (url, _, model) = cfg.live_test_target().unwrap();
+        assert!(url.ends_with("/models"), "{url}");
+        assert_eq!(model, cfg.model);
+        let mut cleared = cfg;
+        let _ = apply_key_body(&mut cleared, &mut json!({"clear": true}));
+        assert!(cleared.live_test_target().is_none());
+        // Stub and scripted make no call, even with a key set.
+        for kind in [super::ProviderKind::Stub, super::ProviderKind::Scripted] {
+            let mut keyed = xai_from_env_key();
+            keyed.kind = kind;
+            assert!(keyed.api_key.is_some());
+            assert!(keyed.live_test_target().is_none(), "{kind:?}");
+        }
+        assert_eq!(
+            super::models_url("https://generativelanguage.googleapis.com/v1beta"),
+            "https://generativelanguage.googleapis.com/v1beta/openai/models"
+        );
     }
 
     #[tokio::test]

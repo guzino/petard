@@ -4455,8 +4455,18 @@ async fn handle_http(stream: &mut TcpStream, state: Arc<Mutex<HostState>>) -> Re
             provider::apply_key_body(&mut st.model, &mut body_json)
         }
         ("POST", "/model/test") => {
-            let st = state.lock().await;
-            (200, st.model.test_report())
+            // Read under the lock, call the provider without it.
+            let (view, target) = {
+                let st = state.lock().await;
+                (st.model.test_report(), st.model.live_test_target())
+            };
+            match target {
+                Some((url, key, model)) => (
+                    200,
+                    provider::live_test_report(view, &url, &key, &model).await,
+                ),
+                None => (200, view),
+            }
         }
         ("GET", "/projects") => handle_projects_list(&state).await,
         ("GET", "/project") => {
