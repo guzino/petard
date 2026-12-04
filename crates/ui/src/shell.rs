@@ -69,6 +69,10 @@ pub const ACCENT: Color32 = crate::chat::palette::VIOLET;
 pub const ACCENT_HOVER: Color32 = crate::chat::palette::VIOLET_HOVER;
 /// Focus / open border.
 pub const ACCENT_FOCUS: Color32 = Color32::from_rgb(0x8D, 0x63, 0xFF);
+/// Attention dot on an icon (dock tabs, title-bar status): works, but needs a look.
+pub const ATTENTION_WARN: Color32 = crate::chat::palette::AMBER_TEXT;
+/// Attention dot on an icon: not working (unreachable, offline).
+pub const ATTENTION_ERROR: Color32 = crate::chat::palette::ROSE_TEXT;
 
 /// Fill for themed search fields (same as text inputs).
 pub const SEARCH_INPUT_BG: Color32 = INPUT_BG;

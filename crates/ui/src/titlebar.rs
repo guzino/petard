@@ -428,6 +428,13 @@ impl TitlebarModel {
                 "sandbox unreachable".into(),
                 "unreachable".into(),
             )
+        } else if guard_is_on && guard_mismatch {
+            // The dot is yellow, so the tooltip's first line names the mismatch, not "on".
+            (
+                SandboxState::GuardOn,
+                format!("{backend_label} - guard mismatch"),
+                "guard mismatch".into(),
+            )
         } else if guard_is_on {
             (
                 SandboxState::GuardOn,
@@ -1291,11 +1298,11 @@ pub enum StatusBadge {
 }
 
 impl StatusBadge {
-    /// Calm status colors (design guidelines 2.4): yellow and muted rose, no glow.
+    /// The shared attention-dot colors, the same as the dock tabs' dots.
     pub fn color(self) -> Color32 {
         match self {
-            StatusBadge::Warn => Color32::from_rgb(0xE3, 0xB3, 0x41),
-            StatusBadge::Error => Color32::from_rgb(0xE5, 0x6B, 0x7D),
+            StatusBadge::Warn => crate::shell::ATTENTION_WARN,
+            StatusBadge::Error => crate::shell::ATTENTION_ERROR,
         }
     }
 }
@@ -1692,6 +1699,10 @@ mod tests {
         assert!(m_mis.guard_mismatch);
         assert!(m_mis.sandbox_tooltip.contains("Warning:"));
         assert_eq!(m_mis.sandbox_badge(), Some(StatusBadge::Warn));
+        assert!(m_mis.sandbox_tooltip.starts_with(
+            "Sandbox: docker - guard mismatch
+"
+        ));
     }
 
     #[test]
