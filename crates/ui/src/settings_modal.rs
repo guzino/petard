@@ -2130,9 +2130,9 @@ fn draw_layout_page(ui: &mut Ui, mctx: &mut ModalContext<'_>, effect: &mut Setti
         |ui| {
             let mut start_page = prefs.layout.start_page;
             let opts = [
-                SegmentOption::new(StartPage::IrGraph, "IR Graph").short("IR"),
-                SegmentOption::new(StartPage::Memory, "Memory").short("Mem"),
                 SegmentOption::new(StartPage::Agents, "Agents"),
+                SegmentOption::new(StartPage::Memory, "Memory").short("Mem"),
+                SegmentOption::new(StartPage::IrGraph, "IR Graph").short("IR"),
                 SegmentOption::new(StartPage::Console, "Console"),
             ];
             if shell::themed_segmented_control(

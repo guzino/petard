@@ -14,7 +14,8 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-pub const SETTINGS_VERSION: u32 = 2;
+/// 3: the start page default moved from IR Graph to Agents.
+pub const SETTINGS_VERSION: u32 = 3;
 pub const FILE_NAME: &str = "settings.json";
 pub const UI_SCALE_MIN: f32 = 0.8;
 pub const UI_SCALE_MAX: f32 = 1.5;
@@ -472,9 +473,9 @@ impl Default for DisplaySettings {
 #[serde(rename_all = "snake_case")]
 pub enum StartPage {
     #[default]
-    IrGraph,
-    Memory,
     Agents,
+    Memory,
+    IrGraph,
     Console,
 }
 
@@ -492,7 +493,7 @@ impl Default for LayoutSettings {
     fn default() -> Self {
         Self {
             sidebar_collapsed: None,
-            start_page: StartPage::IrGraph,
+            start_page: StartPage::Agents,
             remember_review_layout: true,
             restore_window_geometry: true,
         }
@@ -618,7 +619,7 @@ pub fn load(path: &Path) -> Loaded {
     };
     match serde_json::from_str::<UiSettings>(&raw) {
         Ok(s) => Loaded {
-            settings: s.clamp(),
+            settings: migrate(s).clamp(),
             notice: None,
         },
         Err(_) => {
@@ -635,6 +636,16 @@ pub fn load(path: &Path) -> Loaded {
             }
         }
     }
+}
+
+/// Brings a file written by an older version up to date. Before version 3 every file saved
+/// the old default start page, IR Graph, so it moves to the new default, Agents; a start page
+/// chosen in a version-3 file is kept.
+fn migrate(mut s: UiSettings) -> UiSettings {
+    if s.version < 3 && s.layout.start_page == StartPage::IrGraph {
+        s.layout.start_page = StartPage::Agents;
+    }
+    s
 }
 
 pub fn to_json(settings: &UiSettings) -> String {
@@ -790,7 +801,7 @@ mod tests {
         s.layout.sidebar_collapsed = Some(true);
         s.layout.start_page = StartPage::Console;
         let json = to_json(&s);
-        assert!(json.contains("\"version\": 2"));
+        assert!(json.contains("\"version\": 3"));
         s.model.provider = "xai".into();
         s.model.model = "grok-4".into();
         s.model.applied = true;
@@ -840,6 +851,33 @@ mod tests {
         assert_eq!(c.display.ui_scale, UI_SCALE_MIN);
         assert_eq!(c.display.code_font_size, CODE_FONT_MIN);
         assert_eq!(clamp_ui_scale(f32::NAN), 1.0);
+    }
+
+    #[test]
+    fn start_page_defaults_to_agents_and_old_files_move_off_ir_graph() {
+        assert_eq!(UiSettings::default().layout.start_page, StartPage::Agents);
+        let path = scratch("start-page");
+        // A version-2 file saved the old default; it moves to Agents.
+        std::fs::write(
+            &path,
+            r#"{"version": 2, "layout": {"start_page": "ir_graph"}}"#,
+        )
+        .unwrap();
+        assert_eq!(load(&path).settings.layout.start_page, StartPage::Agents);
+        // Any other page chosen in an old file is kept.
+        std::fs::write(
+            &path,
+            r#"{"version": 2, "layout": {"start_page": "memory"}}"#,
+        )
+        .unwrap();
+        assert_eq!(load(&path).settings.layout.start_page, StartPage::Memory);
+        // IR Graph chosen in a current file is kept.
+        std::fs::write(
+            &path,
+            r#"{"version": 3, "layout": {"start_page": "ir_graph"}}"#,
+        )
+        .unwrap();
+        assert_eq!(load(&path).settings.layout.start_page, StartPage::IrGraph);
     }
 
     #[test]
