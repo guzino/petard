@@ -29,6 +29,9 @@ const LIST_HIDDEN: Duration = Duration::from_millis(2500);
 const DETAIL: Duration = Duration::from_millis(400);
 /// Output kept per session in the view.
 const MAX_VIEW_CHARS: usize = 400_000;
+/// A line longer than this (output with no newline) continues on the next row, so it
+/// can be laid out and trimmed like any other.
+const MAX_LINE_CHARS: usize = 2_000;
 
 const SURFACE: &str = "/api/host/terminal/sessions";
 const HOST: &str = "/terminal/sessions";
@@ -176,7 +179,11 @@ pub struct Transcript {
     pub complete: bool,
     /// Bumped on every change, for the find-count cache.
     pub rev: u64,
+    /// Lines dropped from the front so far.
+    pub dropped: usize,
     chars: usize,
+    /// Characters in the last (open) line.
+    open_chars: usize,
     /// stdout, stderr, input.
     states: [AnsiState; 3],
 }
@@ -263,16 +270,25 @@ impl Transcript {
                 if let Some(line) = self.lines.last_mut() {
                     self.chars -= line.spans.iter().map(|s| s.text.len()).sum::<usize>();
                     line.spans.clear();
+                    self.open_chars = 0;
                 }
             }
             let st = &mut self.states[idx];
             match c {
                 '\u{1b}' => st.esc = Some(c.to_string()),
                 '\r' => st.cr = true,
-                '\n' => self.lines.push(Line::default()),
+                '\n' => {
+                    self.lines.push(Line::default());
+                    self.open_chars = 0;
+                }
                 c if c.is_control() && c != '\t' => {}
                 c => {
                     let (color, bold) = (st.color.unwrap_or(base), st.bold);
+                    if self.open_chars >= MAX_LINE_CHARS {
+                        self.lines.push(Line::default());
+                        self.open_chars = 0;
+                    }
+                    self.open_chars += 1;
                     let line = self.lines.last_mut().expect("a line");
                     match line.spans.last_mut() {
                         Some(span) if span.color == color && span.bold == bold => {
@@ -298,9 +314,12 @@ impl Transcript {
                     .sum::<usize>();
                 drop += 1;
             }
-            self.lines.drain(..drop);
-            self.cleared_from = self.cleared_from.saturating_sub(drop);
-            self.truncated = true;
+            if drop > 0 {
+                self.lines.drain(..drop);
+                self.cleared_from = self.cleared_from.saturating_sub(drop);
+                self.dropped += drop;
+                self.truncated = true;
+            }
         }
         self.rev += 1;
     }
@@ -350,13 +369,66 @@ impl Transcript {
             .join("\n")
     }
 
-    /// Find matches in the shown lines.
+    /// Find matches in the shown lines, counted from scratch (the view counts as output
+    /// arrives with `update_find_count`).
+    #[cfg(test)]
     pub fn count_matches(&self, find: &str) -> usize {
         self.visible()
             .iter()
             .map(|l| find_ranges(&l.text(), find).len())
             .sum()
     }
+
+    /// Brings `count` up to date. Lines before the open one never change, so only new
+    /// lines and the open line are searched; a new find, a clear or a trim starts over.
+    fn update_find_count(&self, session: &str, find: &str, count: &mut FindCount) {
+        if count.session != session
+            || count.find != find
+            || count.dropped != self.dropped
+            || count.cleared_from != self.cleared_from
+        {
+            *count = FindCount {
+                session: session.to_string(),
+                find: find.to_string(),
+                dropped: self.dropped,
+                cleared_from: self.cleared_from,
+                rev: None,
+                settled_upto: self.cleared_from,
+                settled: 0,
+                total: 0,
+            };
+        }
+        if count.rev == Some(self.rev) {
+            return;
+        }
+        let matches = |l: &Line| {
+            if find.is_empty() {
+                0
+            } else {
+                find_ranges(&l.text(), find).len()
+            }
+        };
+        let open = self.lines.len().saturating_sub(1);
+        let from = count.settled_upto.min(open);
+        count.settled += self.lines[from..open].iter().map(matches).sum::<usize>();
+        count.settled_upto = open.max(from);
+        count.total = count.settled + self.lines.get(open).map_or(0, matches);
+        count.rev = Some(self.rev);
+    }
+}
+
+/// The find match count of one session's output, kept up to date as output arrives.
+#[derive(Debug, Clone, Default)]
+struct FindCount {
+    session: String,
+    find: String,
+    dropped: usize,
+    cleared_from: usize,
+    rev: Option<u64>,
+    /// Lines before this index (in the current `lines`) are counted in `settled`.
+    settled_upto: usize,
+    settled: usize,
+    total: usize,
 }
 
 type Slot<T> = Arc<Mutex<Option<T>>>;
@@ -380,8 +452,7 @@ pub struct TerminalTabState {
     detail_inflight: bool,
     listed_at: Option<Instant>,
     detailed_at: Option<Instant>,
-    /// `((session, find, transcript rev), count)`.
-    find_count: Option<((String, String, u64), usize)>,
+    find_count: FindCount,
 }
 
 fn spawn<T: Send + 'static>(
@@ -824,19 +895,12 @@ pub fn show(ui: &mut Ui, t: &Tokens, state: &mut TerminalTabState) {
     } else {
         String::new()
     };
-    // Counted only when the find text or the output changed.
+    // Counted as output arrives: only new lines are searched.
     let matches = {
         let empty = Transcript::default();
         let tr = state.transcripts.get(&session.id).unwrap_or(&empty);
-        let key = (session.id.clone(), find.clone(), tr.rev);
-        match &state.find_count {
-            Some((k, n)) if *k == key => *n,
-            _ => {
-                let n = tr.count_matches(&find);
-                state.find_count = Some((key, n));
-                n
-            }
-        }
+        tr.update_find_count(&session.id, &find, &mut state.find_count);
+        state.find_count.total
     };
     if state.find_open {
         ui.add_space(4.0);
@@ -1279,6 +1343,70 @@ mod tests {
         state.input = "half typed".into();
         state.select("t2");
         assert!(state.input.is_empty());
+    }
+
+    /// The find count follows new output, the open line included, and starts over after
+    /// a clear.
+    #[test]
+    fn the_find_count_follows_new_output() {
+        let mut state = TerminalTabState {
+            sessions: vec![summary(true, false, None)],
+            selected: Some("t1".into()),
+            find_open: true,
+            find: "err".into(),
+            ..Default::default()
+        };
+        let count = |state: &mut TerminalTabState| {
+            texts_at(390.0, state);
+            state.find_count.total
+        };
+        state
+            .transcripts
+            .entry("t1".into())
+            .or_default()
+            .push("stdout", "err 1\nok\n");
+        assert_eq!(count(&mut state), 1);
+        state
+            .transcripts
+            .get_mut("t1")
+            .unwrap()
+            .push("stdout", "err 2\nerr");
+        assert_eq!(count(&mut state), 3, "new lines and the open line");
+        state
+            .transcripts
+            .get_mut("t1")
+            .unwrap()
+            .push("stdout", "\rok\n");
+        assert_eq!(count(&mut state), 2, "the open line was rewritten");
+        let tr = state.transcripts.get_mut("t1").unwrap();
+        assert_eq!(tr.count_matches("err"), 2);
+        tr.clear_view();
+        assert_eq!(count(&mut state), 0);
+        state.find = "ok".into();
+        state
+            .transcripts
+            .get_mut("t1")
+            .unwrap()
+            .push("stdout", "ok\n");
+        assert_eq!(count(&mut state), 1);
+    }
+
+    /// Output with no newline still wraps into rows and is trimmed at the cap.
+    #[test]
+    fn a_line_without_newlines_is_split_and_trimmed() {
+        let mut tr = Transcript::default();
+        for _ in 0..50 {
+            tr.push("stdout", &"x".repeat(10_000));
+        }
+        assert!(tr
+            .lines
+            .iter()
+            .all(|l| l.text().chars().count() <= MAX_LINE_CHARS));
+        assert!(tr.chars <= MAX_VIEW_CHARS, "{}", tr.chars);
+        assert!(tr.truncated && tr.dropped > 0);
+        let mut small = Transcript::default();
+        small.push("stdout", "short, no newline");
+        assert!(!small.truncated, "nothing was dropped");
     }
 
     /// A long log lays out only the rows in view.
