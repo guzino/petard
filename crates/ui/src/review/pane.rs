@@ -414,7 +414,7 @@ fn context_rail_badges(context: &crate::context_tab::ContextTabState) -> crate::
         .as_ref()
         .and_then(crate::context_tab::ContextView::limit_percent);
     crate::dock::RailBadges {
-        attention: near.then_some(crate::chat::palette::AMBER_TEXT),
+        attention: near.then_some(crate::shell::ATTENTION_WARN),
         pulse: false,
         tooltip: match pct {
             Some(p) => format!("Context ({p}% of the auto-summarize limit)"),
@@ -432,7 +432,7 @@ fn terminal_rail_badges(
     let status = terminal.attention();
     let waiting = matches!(status, Some(Status::Waiting | Status::NeedsYou));
     crate::dock::RailBadges {
-        attention: waiting.then_some(crate::chat::palette::AMBER_TEXT),
+        attention: waiting.then_some(crate::shell::ATTENTION_WARN),
         pulse: status == Some(Status::NeedsYou),
         tooltip: match (status, terminal.waiting_session()) {
             (Some(Status::NeedsYou), Some(s)) => format!("Terminal: {} needs you", s.command),

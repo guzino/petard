@@ -9,8 +9,8 @@ use eframe::egui::{
     Stroke, StrokeKind, Ui, Vec2, WidgetText,
 };
 use egui_material_icons::icons::{
-    ICON_CHECK, ICON_CLOSE, ICON_FOLDER, ICON_GPP_BAD, ICON_GPP_MAYBE, ICON_INFO, ICON_KEYBOARD,
-    ICON_LAN, ICON_PALETTE, ICON_SHIELD, ICON_SHIELD_LOCK, ICON_TUNE, ICON_VIEW_SIDEBAR,
+    ICON_CHECK, ICON_CLOSE, ICON_FOLDER, ICON_INFO, ICON_KEYBOARD, ICON_LAN, ICON_PALETTE,
+    ICON_TUNE, ICON_VIEW_SIDEBAR,
 };
 use std::f32::consts::{PI, TAU};
 
@@ -24,10 +24,6 @@ pub const NAV: &[(NavId, &str)] = &[
     (NavId::Console, "Console"),
 ];
 
-pub const SHIELD_LOCK: &str = ICON_SHIELD_LOCK;
-pub const GPP_MAYBE: &str = ICON_GPP_MAYBE;
-pub const GPP_BAD: &str = ICON_GPP_BAD;
-pub const SHIELD: &str = ICON_SHIELD;
 pub const LAN: &str = ICON_LAN;
 pub const TUNE: &str = ICON_TUNE;
 pub const PALETTE: &str = ICON_PALETTE;
@@ -426,6 +422,49 @@ fn snap_center(p: &Painter, c: Pos2) -> Pos2 {
         ((c.x * ppp).floor() + 0.5) / ppp,
         ((c.y * ppp).floor() + 0.5) / ppp,
     )
+}
+
+/// Sandbox: a hollow shield (12x15 pt), drawn in the title-bar icon family.
+pub fn paint_shield(p: &Painter, c: Pos2, color: Color32) {
+    let c = snap_center(p, c);
+    let stroke = Stroke::new(1.4_f32, color);
+    // Right half from the top center down to the point, mirrored for the left half.
+    let half = [
+        (0.0, -7.5),
+        (3.2, -6.3),
+        (6.0, -5.6),
+        (6.0, -0.8),
+        (5.3, 2.2),
+        (3.4, 4.9),
+        (0.0, 7.5),
+    ];
+    let mut pts: Vec<Pos2> = half.iter().map(|&(x, y)| c + Vec2::new(x, y)).collect();
+    pts.extend(
+        half.iter()
+            .rev()
+            .skip(1)
+            .take(half.len() - 2)
+            .map(|&(x, y)| c + Vec2::new(-x, y)),
+    );
+    p.add(Shape::closed_line(pts, stroke));
+}
+
+/// Surface connection: two stacked server units with a status light each (15x13 pt).
+pub fn paint_surface_icon(p: &Painter, c: Pos2, color: Color32) {
+    let c = snap_center(p, c);
+    let stroke = Stroke::new(1.3_f32, color);
+    for dy in [-3.4_f32, 3.4] {
+        let unit = Rect::from_center_size(c + Vec2::new(0.0, dy), Vec2::new(15.0, 5.6));
+        p.rect_stroke(unit, CornerRadius::same(2), stroke, StrokeKind::Middle);
+        p.circle_filled(Pos2::new(unit.left() + 3.4, unit.center().y), 1.0, color);
+        p.line_segment(
+            [
+                Pos2::new(unit.right() - 6.0, unit.center().y),
+                Pos2::new(unit.right() - 3.2, unit.center().y),
+            ],
+            stroke,
+        );
+    }
 }
 
 /// Chat Send: vertical shaft with a V head pointing up (14x14 box).
