@@ -1680,11 +1680,12 @@ async fn model_turn_inner(
     user_text: &str,
     assistant_msg_id: Option<u64>,
 ) -> Result<TurnStats> {
-    {
+    let mut lane = {
         let mut st = state.lock().await;
         st.status = HostStatus::Starting;
         st.last_error = None;
-    }
+        crate::fast_lane::Lane::start(std::mem::take(&mut st.next_fast_lane))
+    };
 
     // Summarize older history first when this request would pass the auto-summarize limit.
     let mut auto_guard = crate::compact::TurnGuard::default();
@@ -2005,8 +2006,13 @@ async fn model_turn_inner(
             if let Some(nudge) = crate::facts::turn_checkpoint(state, &mut turn_facts).await {
                 messages.push(ChatMsg::user(nudge));
             }
-            let use_fast =
-                provider::mechanical_phase(&turn_tools) && cfg.uses_distinct_fast_model();
+            let in_lane = lane.begin_round();
+            // A fast-lane turn that handed off stays on the primary model: the promote-phase
+            // routing (fast after write_memory) would otherwise take it straight back.
+            let use_fast = in_lane
+                || (!lane.started
+                    && provider::mechanical_phase(&turn_tools)
+                    && cfg.uses_distinct_fast_model());
             let active_cfg = if use_fast {
                 cfg.with_mechanical_model()
             } else {
@@ -2016,8 +2022,11 @@ async fn model_turn_inner(
                 round,
                 model = %active_cfg.model,
                 fast = use_fast,
+                fast_lane = in_lane,
                 "model chat completions"
             );
+            lane.round_models.push(active_cfg.model.clone());
+            sync_lane(state, &lane, assistant_msg_id, &active_cfg.model).await;
             if let Some(note) = pending_stall_note.take() {
                 messages.push(ChatMsg::user(note));
             }
@@ -2231,6 +2240,7 @@ async fn model_turn_inner(
                     if !issues.is_empty() {
                         tracing::info!(?issues, "host claim check: reply not backed by tool calls");
                         claim_checks += 1;
+                        lane.claim_check_failed();
                         messages.push(ChatMsg::assistant_text(std::mem::take(&mut final_text)));
                         messages.push(ChatMsg::user(claim_check_nudge(&issues)));
                         round += 1;
@@ -2368,6 +2378,7 @@ async fn model_turn_inner(
                         }
                     };
                     let ok = result.get("ok").and_then(Value::as_bool).unwrap_or(true);
+                    lane.after_tool(&name, ok);
                     let dur = t0_orch.elapsed().as_millis() as u64;
                     record_tool_step_update(
                         state,
@@ -2418,6 +2429,7 @@ async fn model_turn_inner(
                         stats.skipped_redundant_inspects.saturating_add(1);
                 }
                 tracing::info!(tool = %name, skipped, "model tool call");
+                lane.after_tool(&name, board_ok);
                 turn_tools.push(name.clone());
                 settle_project_tool(&name, &result, &mut turn_tools);
                 if name == "project"
@@ -5326,6 +5338,26 @@ async fn post_json_loopback(url: &str, body: &Value) -> Result<()> {
     Ok(())
 }
 
+/// Publishes the turn's route; once it handed off, the running message names the primary
+/// model (#378).
+async fn sync_lane(
+    state: &Arc<Mutex<HostState>>,
+    lane: &crate::fast_lane::Lane,
+    assistant_msg_id: Option<u64>,
+    model: &str,
+) {
+    let mut st = state.lock().await;
+    if st.lane == *lane {
+        return;
+    }
+    st.lane = lane.clone();
+    if lane.started {
+        if let Some(msg) = assistant_msg_id.and_then(|id| st.chat_msg_mut(id)) {
+            msg.model = Some(model.to_string());
+        }
+    }
+}
+
 async fn finish_turn(
     state: &Arc<Mutex<HostState>>,
     cancel: &AtomicBool,
@@ -5335,7 +5367,15 @@ async fn finish_turn(
     started_at: std::time::Instant,
 ) {
     let mut st = state.lock().await;
+    st.last_turn_end = Some(std::time::Instant::now());
     // Capture before mutating `st.status`: if `run_stop` is in flight, never spawn a follow-up.
+    if st.lane.started {
+        tracing::info!(
+            fast_rounds = st.lane.rounds,
+            handoff = ?st.lane.handoff.as_ref().map(crate::fast_lane::Handoff::reason),
+            "fast lane turn finished"
+        );
+    }
     let stopping = cancel.load(Ordering::SeqCst) || st.status == HostStatus::Stopping;
     let completed = result.is_ok();
     let elapsed_ms = started_at.elapsed().as_millis() as u64;

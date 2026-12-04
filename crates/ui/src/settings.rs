@@ -80,6 +80,16 @@ pub struct ModelSettings {
     /// The user changed auto-summarize here; until then the host's own default stands.
     #[serde(default)]
     pub auto_set: bool,
+    /// Short follow-ups to a live session start on the fast model (#378).
+    #[serde(default = "default_fast_lane")]
+    pub fast_lane: bool,
+    /// The user changed the fast lane here; until then the host's default (on) stands.
+    #[serde(default)]
+    pub fast_lane_set: bool,
+}
+
+fn default_fast_lane() -> bool {
+    true
 }
 
 fn default_auto_summarize() -> bool {
@@ -107,6 +117,8 @@ impl Default for ModelSettings {
             auto_summarize: true,
             auto_summarize_percent: AUTO_SUMMARIZE_DEFAULT_PERCENT,
             auto_set: false,
+            fast_lane: true,
+            fast_lane_set: false,
         }
     }
 }
