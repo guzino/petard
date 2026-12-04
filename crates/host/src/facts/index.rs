@@ -870,7 +870,7 @@ fn sanitize_url(url: &str) -> String {
 }
 
 /// Removes `//` and `/* */` comments outside strings, then trailing commas (VS Code JSONC).
-fn strip_jsonc(s: &str) -> String {
+pub(crate) fn strip_jsonc(s: &str) -> String {
     let no_comments = jsonc_pass(s, true);
     jsonc_pass(&no_comments, false)
 }

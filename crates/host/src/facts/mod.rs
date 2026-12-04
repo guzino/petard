@@ -91,6 +91,7 @@ pub async fn handle(
 ) -> Reply {
     const ITEMS: &str = "/facts/items/";
     const TOOLS: &str = "/facts/tools/";
+    const SERVERS: &str = "/facts/mcp/servers/";
     match (method, path) {
         ("GET", "/facts") => {
             let since = query_param(query, "since_epoch").and_then(|s| s.parse::<u64>().ok());
@@ -111,6 +112,13 @@ pub async fn handle(
         ("POST", "/facts/import") => import(state, body).await,
         ("POST", "/facts/items") => writes::create(state, body).await,
         ("GET", "/facts/tools") => tools_get(state).await,
+        ("GET", "/facts/mcp/servers") => match refresh(state, false, "scan").await {
+            Ok(idx) => (200, servers_view(state, &idx).await),
+            Err(reply) => reply,
+        },
+        ("POST", p) if p.starts_with(SERVERS) => {
+            server_post(state, &p[SERVERS.len()..], body).await
+        }
         ("PATCH", p) if p.starts_with(TOOLS) => tools_patch(state, &p[TOOLS.len()..], body).await,
         ("DELETE", p) if p.starts_with(ITEMS) => match item_id(&p[ITEMS.len()..]) {
             Some(id) => writes::delete(state, &id, query).await,
@@ -139,9 +147,9 @@ pub async fn handle(
         (
             _,
             "/facts" | "/facts/rescan" | "/facts/compiled" | "/facts/import" | "/facts/items"
-            | "/facts/tools",
+            | "/facts/tools" | "/facts/mcp/servers",
         ) => err(405, "method_not_allowed", format!("{method} {path}")),
-        (_, p) if p.starts_with(ITEMS) || p.starts_with(TOOLS) => {
+        (_, p) if p.starts_with(ITEMS) || p.starts_with(TOOLS) || p.starts_with(SERVERS) => {
             err(405, "method_not_allowed", format!("{method} {path}"))
         }
         _ => err(404, "not_found", format!("{method} {path}")),
@@ -181,8 +189,16 @@ async fn tools_now(
     state: &Arc<Mutex<HostState>>,
     idx: &FactsIndex,
 ) -> (Vec<tools::ToolEntry>, Value) {
-    let snap = state.lock().await.facts.mcp.clone();
-    let cat = tools::catalog(snap.as_ref(), &idx.detached_tools, &idx.mcp_servers);
+    let (snap, started) = {
+        let st = state.lock().await;
+        (st.facts.mcp.clone(), started_view(&st))
+    };
+    let cat = tools::catalog_with(
+        snap.as_ref(),
+        &idx.detached_tools,
+        &idx.mcp_servers,
+        &started,
+    );
     let control = match &snap {
         None => json!({ "health": "offline", "error": "control MCP not reached yet" }),
         Some(s) => json!({
@@ -192,6 +208,114 @@ async fn tools_now(
         }),
     };
     (cat, control)
+}
+
+fn started_view(st: &HostState) -> Vec<tools::Started> {
+    st.mcp_ext
+        .servers
+        .iter()
+        .map(|(name, s)| tools::Started {
+            server: name.clone(),
+            tools: s.tools.clone(),
+            error: s.error.clone(),
+        })
+        .collect()
+}
+
+/// The configured external MCP servers (#165): what the config says (secrets redacted, env
+/// names only) and whether a person started each one.
+async fn servers_view(state: &Arc<Mutex<HostState>>, idx: &FactsIndex) -> Value {
+    let st = state.lock().await;
+    let servers: Vec<Value> = idx
+        .mcp_servers
+        .iter()
+        .map(|s| {
+            let run = st
+                .mcp_ext
+                .servers
+                .get(&s.name)
+                .filter(|r| r.spec.rel_path == s.rel_path);
+            let tools: Vec<&str> = run
+                .map(|r| {
+                    r.tools
+                        .iter()
+                        .filter_map(|t| t.get("name").and_then(Value::as_str))
+                        .collect()
+                })
+                .unwrap_or_default();
+            let mut v = serde_json::to_value(s).unwrap_or_else(|_| json!({}));
+            v["started"] = json!(run.is_some());
+            v["health"] = json!(match run {
+                None => "not_started",
+                Some(r) if r.error.is_some() => "error",
+                Some(_) => "running",
+            });
+            v["error"] = json!(run.and_then(|r| r.error.clone()));
+            v["tools"] = json!(tools);
+            v["startable"] = json!(s.transport == "stdio" && s.command.is_some());
+            v
+        })
+        .collect();
+    json!({ "ok": true, "servers": servers })
+}
+
+/// `POST /facts/mcp/servers/{name} { enabled, rel_path? }`: a person starts or stops a
+/// project's MCP server (#165). HTTP only, never an agent tool. Starting reads the config
+/// now and runs exactly that; a server that exits or whose config changes is never
+/// restarted on its own.
+async fn server_post(state: &Arc<Mutex<HostState>>, enc: &str, body: &Value) -> Reply {
+    let Some(enabled) = body.get("enabled").and_then(Value::as_bool) else {
+        return err(400, "bad_request", "enabled must be a boolean");
+    };
+    let Some(name) = item_id(enc) else {
+        return bad_id();
+    };
+    let idx = match refresh(state, false, "scan").await {
+        Ok(idx) => idx,
+        Err(reply) => return reply,
+    };
+    let want_path = body.get("rel_path").and_then(Value::as_str);
+    let Some(entry) = idx
+        .mcp_servers
+        .iter()
+        .find(|s| s.name == name && want_path.is_none_or(|p| p == s.rel_path))
+    else {
+        return err(
+            404,
+            "unknown_server",
+            format!("no MCP server {name} in the project's configs"),
+        );
+    };
+    if !enabled {
+        state.lock().await.mcp_ext.servers.remove(&name);
+        return (200, servers_view(state, &idx).await);
+    }
+    if state.lock().await.mcp_ext.servers.contains_key(&name) {
+        return (200, servers_view(state, &idx).await);
+    }
+    let root = std::path::PathBuf::from(&idx.project_root);
+    let spec = match crate::mcp_ext::load_spec(&root, &entry.rel_path, &name) {
+        Ok(s) => s,
+        Err(e) => return err(400, "not_startable", e),
+    };
+    let server = match crate::mcp_ext::start(spec, &root).await {
+        Ok(s) => s,
+        Err(e) => return err(502, "start_failed", e),
+    };
+    {
+        let mut st = state.lock().await;
+        let same_project = st.project.as_ref().is_some_and(|p| p.id == idx.project_id);
+        if !same_project {
+            return err(
+                409,
+                "project_changed",
+                "the project changed while the server started",
+            );
+        }
+        st.mcp_ext.project_id = Some(idx.project_id.clone());
+        st.mcp_ext.servers.insert(name, server);
+    }
+    (200, servers_view(state, &idx).await)
 }
 
 /// Records control's tool list from a turn handshake.

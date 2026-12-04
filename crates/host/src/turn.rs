@@ -1808,6 +1808,8 @@ async fn model_turn_inner(
     crate::facts::remember_mcp_tools(state, &tools_raw).await;
     let mut openai_tools = provider::mcp_tools_to_openai(&tools_raw);
     openai_tools.extend(provider::host_local_tool_schemas());
+    // Tools of the project's MCP servers a person started (#165).
+    openai_tools.extend(state.lock().await.mcp_ext.openai_tools());
 
     let TurnInputs {
         workspace_path,
@@ -5030,6 +5032,38 @@ async fn execute_one_tool(
                     }
                 }
                 (v, ok, None, summary)
+            }
+            Err(e) => {
+                let msg = e.to_string();
+                (
+                    json!({ "ok": false, "error": msg.clone() }),
+                    false,
+                    Some(msg),
+                    summary,
+                )
+            }
+        }
+    } else if crate::mcp_ext::is_external(&name) {
+        // A project's own MCP server (#165); its output is the server's, not Petard's.
+        let summary = args
+            .as_object()
+            .map(|o| o.keys().take(4).cloned().collect::<Vec<_>>().join(","))
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "-".into());
+        match cancellable(cancel, async {
+            Ok::<Value, anyhow::Error>(crate::mcp_ext::call(state, &name, args).await)
+        })
+        .await
+        {
+            Ok(v) => {
+                let ok = v.get("ok").and_then(Value::as_bool).unwrap_or(false);
+                let e = (!ok).then(|| {
+                    v.get("error")
+                        .and_then(Value::as_str)
+                        .unwrap_or("the server reported an error")
+                        .to_string()
+                });
+                (v, ok, e, summary)
             }
             Err(e) => {
                 let msg = e.to_string();

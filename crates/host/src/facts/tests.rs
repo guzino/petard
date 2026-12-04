@@ -2057,3 +2057,116 @@ fn docs_are_linked_automatically_offered_on_request_and_capped_on_their_own() {
     assert!(idx.items.iter().any(|i| i.rel_path == "zz/AGENTS.md"));
     let _ = fs::remove_dir_all(&root);
 }
+
+// #165: a person starts and stops a project's MCP server over HTTP; the catalog lists the
+// tools of a started one; config secrets never show.
+#[tokio::test]
+async fn mcp_servers_start_only_on_request_and_their_tools_join_the_catalog() {
+    let root = fixture_repo("mcp-servers");
+    write(
+        &root,
+        ".mcp.json",
+        r#"{"mcpServers":{"missing":{"command":"petard-no-such-mcp-server-binary","env":{"API_TOKEN":"tok_secret_value"}}}}"#,
+    );
+    let (state, _rx) = state_with(Some(&root), "local").await;
+
+    let (code, body) = call(&state, "GET", "/facts/mcp/servers", "").await;
+    assert_eq!(code, 200, "{body}");
+    let servers = body["servers"].as_array().unwrap();
+    let by = |n: &str| servers.iter().find(|s| s["name"] == n).unwrap().clone();
+    assert_eq!(
+        (
+            by("github")["started"].clone(),
+            by("github")["startable"].clone()
+        ),
+        (json!(false), json!(true))
+    );
+    assert_eq!(
+        by("remote")["startable"],
+        false,
+        "http servers do not start in v1"
+    );
+    assert_eq!(by("missing")["env_keys"], json!(["API_TOKEN"]));
+    let text = body.to_string();
+    for secret in ["ghp_secret_value", "ghp_x", "tok_secret_value", "u:p@"] {
+        assert!(!text.contains(secret), "{secret} leaked: {text}");
+    }
+
+    let post = |name: &str, body: Value| {
+        let state = Arc::clone(&state);
+        let path = format!("/facts/mcp/servers/{name}");
+        async move { send(&state, "POST", &path, "", body).await }
+    };
+    assert_eq!(
+        post("github", json!({})).await.0,
+        400,
+        "enabled is required"
+    );
+    assert_eq!(post("nope", json!({ "enabled": true })).await.0, 404);
+    let (code, b) = post("remote", json!({ "enabled": true })).await;
+    assert_eq!(
+        (code, b["error"].as_str()),
+        (400, Some("not_startable")),
+        "{b}"
+    );
+    let (code, b) = post("missing", json!({ "enabled": true })).await;
+    assert_eq!(
+        (code, b["error"].as_str()),
+        (502, Some("start_failed")),
+        "{b}"
+    );
+    assert!(!b.to_string().contains("tok_secret_value"));
+    assert!(state.lock().await.mcp_ext.servers.is_empty());
+
+    // A started server: its tools join the catalog, attached and toggleable.
+    let server = crate::mcp_ext::fake_server("github").await;
+    state.lock().await.mcp_ext.servers.insert(
+        "github".into(),
+        crate::mcp_ext::Server {
+            spec: crate::mcp_ext::Spec {
+                rel_path: ".cursor/mcp.json".into(),
+                ..server.spec.clone()
+            },
+            ..server
+        },
+    );
+    let (code, body) = call(&state, "GET", "/facts/tools", "").await;
+    assert_eq!(code, 200, "{body}");
+    let tools = body["tools"].as_array().unwrap();
+    let t = tools
+        .iter()
+        .find(|t| t["name"] == "mcp__github__search_code")
+        .expect("the started server's tool is listed");
+    assert_eq!(t["id"], "tool:mcp:mcp__github__search_code");
+    assert_eq!(
+        (t["attached"].clone(), t["toggleable"].clone()),
+        (json!(true), json!(true))
+    );
+    assert_eq!(t["run_class"], "external");
+    assert_eq!(t["mutation_gated"], true);
+    let gh = tools.iter().find(|t| t["id"] == "tool:mcp:github").unwrap();
+    assert_eq!(
+        (gh["health"].clone(), gh["attached"].clone()),
+        (json!("ready"), json!(true))
+    );
+    let (_, body) = call(&state, "GET", "/facts/mcp/servers", "").await;
+    let gh = body["servers"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|s| s["name"] == "github")
+        .unwrap()
+        .clone();
+    assert_eq!(
+        (gh["started"].clone(), gh["tools"].clone()),
+        (json!(true), json!(["search_code", "bad name"]))
+    );
+
+    // Stopping removes it and its tools.
+    let (code, _) = post("github", json!({ "enabled": false })).await;
+    assert_eq!(code, 200);
+    assert!(state.lock().await.mcp_ext.servers.is_empty());
+    let (_, body) = call(&state, "GET", "/facts/tools", "").await;
+    assert!(!body.to_string().contains("mcp__github__search_code"));
+    let _ = fs::remove_dir_all(&root);
+}

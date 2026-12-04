@@ -13,6 +13,7 @@ mod fast_lane;
 mod github;
 mod github_auth;
 mod github_pr;
+mod mcp_ext;
 mod mount;
 mod multiagent;
 mod project_store;
@@ -460,6 +461,8 @@ struct HostState {
     jobs: std::collections::BTreeMap<String, ProjectJobEntry>,
     /// Last Facts index for the active project (`GET /facts`).
     facts: facts::FactsCache,
+    /// External MCP servers a person started for the active project (#165).
+    mcp_ext: mcp_ext::Pool,
     /// Background source and guidance index (`GET /index/status`).
     context_index: context_index::IndexState,
     /// Desktop GitHub session. RAM only. Dropped with this state.
@@ -602,6 +605,7 @@ impl HostState {
             gate_ack: None,
             jobs: std::collections::BTreeMap::new(),
             facts: facts::FactsCache::default(),
+            mcp_ext: mcp_ext::Pool::default(),
             context_index: context_index::IndexState::default(),
             github_session: Arc::new(github_auth::DesktopSessionStore::new()),
             github_installs: Arc::new(github_auth::InstallationStore::new(github_install_path)),
@@ -3256,6 +3260,8 @@ async fn activate_created_project(state: &Arc<Mutex<HostState>>, project: Projec
     st.bump_chat_rev();
     st.bump_project_rev();
     let ok = project.mount_status == "ready" || project.mount_status == "sandbox_ready";
+    // Servers belong to the project they were enabled for.
+    st.mcp_ext.clear();
     st.project = Some(project.clone());
     st.review_session = None;
     if st.turn.is_none() && st.run.clear_for_project() {
@@ -4109,6 +4115,8 @@ async fn handle_project_open(state: &Arc<Mutex<HostState>>, body_json: &Value) -
     }
     st.bump_chat_rev();
     st.bump_project_rev();
+    // Servers belong to the project they were enabled for.
+    st.mcp_ext.clear();
     st.project = Some(project.clone());
     st.review_session = None;
     if st.turn.is_none() && st.run.clear_for_project() {
@@ -4201,6 +4209,7 @@ async fn handle_project_close(state: &Arc<Mutex<HostState>>, body_json: &Value) 
     let (surface, token, closed_id, project_rev, run_val) = {
         let mut st = state.lock().await;
         st.persist_active_chat();
+        st.mcp_ext.clear();
         let closed_id = if let Some(proj) = st.project.take() {
             let dir = PathBuf::from(&proj.workspace_path);
             let meta = proj.to_meta(Some(project_store::now_ms()));

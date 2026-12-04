@@ -212,6 +212,33 @@ project.
 
 Tokens are estimated as chars / 4.
 
+#### `GET /facts/mcp/servers` and `POST /facts/mcp/servers/{name}` (human-only)
+
+External MCP servers from the project's `.cursor/mcp.json`, `.vscode/mcp.json` and `.mcp.json`
+(#165). `GET` lists each configured server as Facts detected it (`name`, `rel_path`,
+`transport`, `command`, `args` with secret-looking values redacted, `url` without userinfo or
+query, `env_keys` with names only) plus `started`, `health` (`not_started`, `running`,
+`error`), `error`, `tools` (names, once started) and `startable` (stdio servers with a
+command; `http`/`sse` servers do not start in v1).
+
+`POST { "enabled": true|false, "rel_path"? }` starts or stops one server. This is a person's
+action over HTTP; no agent tool reaches it. Starting reads the config at that moment and runs
+exactly that command in the project folder with a minimal environment: `PATH`, home and temp
+variables and the config's own `env`, never the host's model or GitHub keys. Petard then
+lists the server's tools. Nothing restarts on its own: a server that exits, or whose config
+changes, stays as it is until a person starts it again. Approvals live in host memory and end
+when the project closes or switches, or the host restarts. Errors: 400 `enabled` missing or the
+server cannot start (`not_startable`, e.g. an http server), 404 `unknown_server`, 502
+`start_failed` (the command did not start or answer `initialize` / `tools/list` within 20 s),
+409 `project_changed`. The reply is the `GET` view.
+
+A started server's tools reach the model as `mcp__<server>__<tool>`. Each one also appears in
+`GET /facts/tools` with id `tool:mcp:mcp__<server>__<tool>`, run class `external` and
+`mutation_gated: true`, and can be detached like any other tool. Every call passes the run gate
+as an intrusive call (the mutation gate holds it) and is answered by that server:
+`{ ok, server, tool, result }` or `{ ok: false, error }`. Workers spawned by the coordinator
+never get these tools.
+
 #### `GET /workspace/list?path=.`
 
 Lists entries under the active project root (relative `path`). Max 500 entries.

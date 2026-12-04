@@ -5433,3 +5433,83 @@ async fn a_todo_update_reaches_the_assistant_message() {
         "{refused}"
     );
 }
+
+// #165: a tool of a project MCP server a person started reaches the model, waits at the
+// mutation gate like any intrusive call, then runs on that server; with no server started
+// the same name gets a plain error and nothing runs on control.
+#[tokio::test]
+async fn an_external_mcp_tool_is_gated_then_runs_on_its_server() {
+    let r = rig(
+        script(vec![tool_reply(&[(
+            "mcp__gh__search_code",
+            json!({ "q": "evmap" }),
+        )])]),
+        false,
+        false,
+    )
+    .await;
+    let server = crate::mcp_ext::fake_server("gh").await;
+    {
+        let mut st = r.state.lock().await;
+        st.mcp_ext.project_id = Some("proj-run".into());
+        st.mcp_ext.servers.insert("gh".into(), server);
+        let defs = st.mcp_ext.openai_tools();
+        assert_eq!(defs[0]["function"]["name"], "mcp__gh__search_code");
+    }
+    assert_eq!(
+        crate::run_control::classify("mcp__gh__search_code").class,
+        "external"
+    );
+    r.mode("mutation_gate").await;
+    r.start("search").await;
+    let run = r.until("gate", |st| st.run.pause.is_some()).await;
+    assert_eq!(run["pause"]["reason"], "mutation_gate", "{run}");
+    assert_eq!(run["pause"]["tool"], "mcp__gh__search_code");
+    let (code, out) = r.act("resume", Some(pause_id(&run))).await;
+    assert_eq!(code, 200, "{out}");
+    r.finished().await;
+    assert!(r.executed().is_empty(), "nothing went to control");
+    let st = r.state.lock().await;
+    let asst = st
+        .chat
+        .iter()
+        .rev()
+        .find(|m| m.role == "assistant")
+        .unwrap();
+    let step = asst
+        .tool_steps
+        .iter()
+        .find(|t| t.name == "mcp__gh__search_code")
+        .expect("the step is recorded");
+    assert_eq!(step.status, "ok", "{step:?}");
+    assert!(
+        step.output_preview.as_deref().unwrap_or("").contains("hit"),
+        "{step:?}"
+    );
+}
+
+#[tokio::test]
+async fn an_external_tool_with_no_started_server_errors_without_reaching_control() {
+    let r = rig(
+        script(vec![tool_reply(&[("mcp__gh__search_code", json!({}))])]),
+        false,
+        false,
+    )
+    .await;
+    r.start("search").await;
+    r.finished().await;
+    assert!(r.executed().is_empty());
+    let st = r.state.lock().await;
+    let asst = st
+        .chat
+        .iter()
+        .rev()
+        .find(|m| m.role == "assistant")
+        .unwrap();
+    let step = asst
+        .tool_steps
+        .iter()
+        .find(|t| t.name == "mcp__gh__search_code")
+        .unwrap();
+    assert_eq!(step.status, "error", "{step:?}");
+}
