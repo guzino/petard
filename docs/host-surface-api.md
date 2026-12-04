@@ -249,7 +249,9 @@ project.
 - `window_tokens`, `used_tokens`, `estimated_tokens`, `measured`, `auto_summarize`,
   `until_auto_summarize`.
 - `tools` / `detached_tools`: `{ name, provider: "host"|"control"|"external", chars, tokens }`;
-  detached tools are not sent. External tools are named `mcp__<server>__<tool>`.
+  detached tools are not sent. External tools are named `mcp__<server>__<tool>`. With
+  multi-agent on, the list is the coordinator's set (role-filtered, plus `spawn_agent`,
+  `wait_agents`, `cancel_agent`, `handoff_debugger_lease` as host tools), as a new turn sends it.
 - `facts_entries`: `{ id, title, kind, attached, chars, tokens }`, attached in full or offered
   as one "available on request" line.
 - `index_files`: `{ path, kind: "guidance"|"source", chars, tokens }` of each excerpt sent.
