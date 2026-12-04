@@ -324,6 +324,11 @@ pub const SHORTCUTS: &[ShortcutEntry] = &[
     // Review
     ShortcutEntry {
         scope: ShortcutScope::Review,
+        chord: "Middle-click a session",
+        action: "Close a finished Terminal session tab",
+    },
+    ShortcutEntry {
+        scope: ShortcutScope::Review,
         chord: "J / K",
         action: "Next / previous hunk",
     },
