@@ -19,7 +19,7 @@ use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
-use std::time::{Duration, UNIX_EPOCH};
+use std::time::{Duration, Instant, UNIX_EPOCH};
 use tokio::sync::Mutex as AsyncMutex;
 
 const MAX_INDEX_BYTES: u64 = 1024 * 1024;
@@ -27,6 +27,10 @@ const MAX_VISITED: usize = 8_000;
 const MAX_INDEXED: usize = 2_000;
 const SNIFF_BYTES: usize = 4096;
 const TICK: Duration = Duration::from_secs(5);
+/// A visible walk reports its running file count at most this often, and at least
+/// every `PROGRESS_EVERY` files.
+const PROGRESS_INTERVAL: Duration = Duration::from_millis(100);
+const PROGRESS_EVERY: u64 = 64;
 
 const SOURCE_EXT: &[&str] = &[
     "rs", "c", "h", "hh", "hpp", "hxx", "cpp", "cc", "cxx", "py", "pyi", "js", "jsx", "mjs", "cjs",
@@ -196,6 +200,29 @@ impl IndexState {
         *lock(&self.inner.snap) = Snap::idle();
     }
 
+    /// Installs a catalog from a silent change check, unless a walk started since
+    /// `seen_gen`. Saves walking the tree a second time.
+    fn adopt(
+        &self,
+        seen_gen: u64,
+        project_id: &str,
+        entries: Vec<Entry>,
+        fingerprint: u64,
+    ) -> bool {
+        let gen = seen_gen + 1;
+        if self
+            .inner
+            .generation
+            .compare_exchange(seen_gen, gen, Ordering::SeqCst, Ordering::SeqCst)
+            .is_err()
+        {
+            return false;
+        }
+        *lock(&self.inner.project_id) = project_id.to_string();
+        self.complete(gen, entries, fingerprint);
+        true
+    }
+
     fn is_indexing(&self) -> bool {
         lock(&self.inner.snap).phase == "indexing"
     }
@@ -279,9 +306,17 @@ pub(crate) async fn reindex(state: &Arc<AsyncMutex<HostState>>, force: bool) {
         return;
     }
     if !force && !handle.is_indexing() {
+        // Silent: an unchanged tree must not flash the progress strip every tick.
+        let seen_gen = handle.generation();
         let probe = root.clone();
-        if let Ok(Ok(fp)) = tokio::task::spawn_blocking(move || quiet_fingerprint(&probe)).await {
+        if let Ok(Ok(entries)) =
+            tokio::task::spawn_blocking(move || collect(&probe, &mut |_, _| {})).await
+        {
+            let fp = fingerprint(&entries);
             if prev == Some(fp) && handle.project_is(&id) {
+                return;
+            }
+            if handle.adopt(seen_gen, &id, entries, fp) {
                 return;
             }
         }
@@ -321,32 +356,37 @@ pub(crate) fn spawn_ticker(state: Arc<AsyncMutex<HostState>>) {
     });
 }
 
-fn quiet_fingerprint(root: &Path) -> Result<u64, &'static str> {
-    Ok(fingerprint(&collect(root)?))
-}
-
-/// Walks `root` and reports each status change, ending at `ready`.
+/// Walks `root` and reports progress, ending at `ready`. The total is unknown until
+/// the walk ends, so `indexing` snapshots carry `total: 0` and the running count of
+/// files looked at in `done`.
 fn index_tree(
     root: &Path,
     on_status: &mut dyn FnMut(Snap),
 ) -> Result<(Vec<Entry>, u64), &'static str> {
     on_status(Snap::indexing(0, 0, String::new()));
-    let entries = collect(root)?;
+    let mut last = Instant::now();
+    let mut reported = 0u64;
+    let entries = collect(root, &mut |seen, rel| {
+        if seen == 1 || seen - reported >= PROGRESS_EVERY || last.elapsed() >= PROGRESS_INTERVAL {
+            reported = seen;
+            last = Instant::now();
+            on_status(Snap::indexing(seen, 0, short_ascii(rel)));
+        }
+    })?;
     let total = entries.len() as u64;
-    for (i, entry) in entries.iter().enumerate() {
-        on_status(Snap::indexing(i as u64, total, short_ascii(&entry.rel)));
-    }
     on_status(Snap::ready(total));
     let fp = fingerprint(&entries);
     Ok((entries, fp))
 }
 
-fn collect(root: &Path) -> Result<Vec<Entry>, &'static str> {
+/// `on_file` gets the running count of files looked at and the current path.
+fn collect(root: &Path, on_file: &mut dyn FnMut(u64, &str)) -> Result<Vec<Entry>, &'static str> {
     if !root.is_dir() {
         return Err("workspace missing");
     }
     let mut out = Vec::new();
     let mut visited = 0usize;
+    let mut seen_files = 0u64;
     let mut stop = false;
     let mut stack = vec![(root.to_path_buf(), String::new(), 0usize)];
     while let Some((dir, prefix, depth)) = stack.pop() {
@@ -401,6 +441,8 @@ fn collect(root: &Path) -> Result<Vec<Entry>, &'static str> {
             if !meta.is_file() {
                 continue;
             }
+            seen_files += 1;
+            on_file(seen_files, &rel);
             if let Some(entry) = consider(&rel, &full, meta.len(), mtime_ns(&meta)) {
                 out.push(entry);
             }
@@ -682,23 +724,21 @@ mod tests {
         let root = sample_tree("sync");
         let state = IndexState::default();
         let gen = state.begin("p1");
-        let mut saw_indexing = false;
+        let mut saw_count = false;
         let mut previous = 0u64;
-        let mut moved = false;
         let indexed = index_tree(&root, &mut |snap| {
             assert!(snap.current_path.is_ascii(), "{}", snap.current_path);
-            if snap.phase == "indexing" && snap.total > 0 && snap.done < snap.total {
-                saw_indexing = true;
-                if snap.done > previous {
-                    moved = true;
-                }
+            if snap.phase == "indexing" && snap.done > 0 {
+                assert_eq!(snap.total, 0, "the total is unknown while walking");
+                assert!(snap.done > previous, "the count only grows");
+                assert!(!snap.current_path.is_empty());
+                saw_count = true;
                 previous = snap.done;
             }
             state.publish(gen, snap);
         })
         .unwrap();
-        assert!(saw_indexing, "status should pass through indexing");
-        assert!(moved, "done should increase while indexing");
+        assert!(saw_count, "status should report a running file count");
         let (entries, fp) = indexed;
         state.complete(gen, entries.clone(), fp);
 
@@ -799,6 +839,66 @@ mod tests {
         let rels = state.lock().await.context_index.indexed_rels();
         assert!(rels.iter().any(|rel| rel == "src/extra.rs"));
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn large_walk_reports_the_running_count_more_than_once() {
+        let root = sample_tree("count");
+        for i in 0..200 {
+            put(&root, &format!("many/f{i}.c"), "int f;\n");
+        }
+        let mut counts = Vec::new();
+        let (entries, _) = index_tree(&root, &mut |snap| {
+            if snap.phase == "indexing" && snap.done > 0 {
+                counts.push(snap.done);
+            }
+        })
+        .unwrap();
+        assert!(counts.len() >= 3, "{counts:?}");
+        assert!(counts.windows(2).all(|w| w[0] < w[1]), "{counts:?}");
+        assert!(*counts.last().unwrap() >= 128, "{counts:?}");
+        assert!(entries.len() >= 200);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn change_check_adopts_its_own_walk() {
+        let root = sample_tree("adopt");
+        let state = super::super::tests::test_state("http://127.0.0.1:9");
+        state.lock().await.project = Some(super::super::tests::project("p-adopt", &root));
+        reindex(&state, true).await;
+        let handle = state.lock().await.context_index.clone();
+        let before = handle.generation();
+
+        // Unchanged: nothing happens.
+        reindex(&state, false).await;
+        assert_eq!(handle.generation(), before);
+
+        // Changed: the check's own walk becomes the catalog in one step.
+        put(&root, "src/added.rs", "fn added() {}\n");
+        reindex(&state, false).await;
+        assert_eq!(handle.generation(), before + 1);
+        assert!(handle
+            .indexed_rels()
+            .iter()
+            .any(|rel| rel == "src/added.rs"));
+        let body = status_for(&*state.lock().await);
+        assert_eq!(body["phase"], "ready");
+        assert_eq!(body["done"], body["total"]);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn adopt_yields_to_a_walk_that_started_since() {
+        let state = IndexState::default();
+        let seen = state.generation();
+        let gen = state.begin("p1");
+        assert!(!state.adopt(seen, "p1", Vec::new(), 7));
+        assert_eq!(state.generation(), gen);
+        assert_eq!(state.status_json(Some("p1"), true)["phase"], "indexing");
+        assert!(state.adopt(gen, "p1", Vec::new(), 7));
+        assert_eq!(state.fingerprint(), Some(7));
+        assert_eq!(state.status_json(Some("p1"), true)["phase"], "ready");
     }
 
     #[test]
