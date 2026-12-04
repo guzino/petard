@@ -147,9 +147,11 @@ pub async fn run_tool(
     }
 
     let started = Instant::now();
+    // The OS reason goes in the message itself: callers show only the top line, and
+    // "spawn terminal command" alone hid an `Operation not permitted` from the sandbox.
     let mut child = cmd
         .spawn()
-        .with_context(|| format!("spawn terminal command in {}", cwd.display()))?;
+        .map_err(|e| anyhow::anyhow!("spawn terminal command in {}: {e}", cwd.display()))?;
     // The command holds the terminal's other end now: the parent's copies must close, or
     // reading the terminal never ends.
     drop(cmd);
