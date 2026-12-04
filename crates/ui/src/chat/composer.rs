@@ -310,6 +310,8 @@ pub fn context_ratio(used: u32, window: u32) -> f32 {
 pub struct ComposerModel<'a> {
     /// A turn is running or paused; `Enter` queues and `Ctrl+Enter` steers.
     pub busy: bool,
+    /// The agent waits on a question (`ask_user`, #166): a typed reply answers it.
+    pub question_open: bool,
     /// Host reachable with an active chat project.
     pub ready: bool,
     pub model_label: String,
@@ -511,6 +513,8 @@ pub fn truncate_to_width(ui: &Ui, text: &str, size: f32, max_w: f32) -> String {
 fn hint_text(m: &ComposerModel<'_>) -> &'static str {
     if !m.ready {
         "Start a chat session to message the agent"
+    } else if m.busy && m.question_open {
+        "Answer the question above, or type a reply (Enter sends it)"
     } else if m.busy {
         "Type a follow-up (Enter queues, Ctrl+Enter steers), or / for commands..."
     } else {
@@ -1918,6 +1922,7 @@ mod tests {
                 rebuild: true,
             },
             busy,
+            question_open: false,
             ready: true,
             model_label: "grok-4-0709-very-long-model-name".into(),
             model_tooltip: String::new(),

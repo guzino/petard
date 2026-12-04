@@ -4913,6 +4913,90 @@ async fn execute_one_tool(
         return Ok((call_id, name, result, ok, err, summary, false));
     }
 
+    // A question for the person (#166): the card shows in chat and the turn waits for the
+    // answer (`POST /chat/answer` or a steer). Stop cancels the wait.
+    if name == crate::ask_user::TOOL_NAME {
+        let t0 = std::time::Instant::now();
+        let summary = format!(
+            "questions={}",
+            args.get("questions")
+                .and_then(Value::as_array)
+                .map_or(0, Vec::len)
+        );
+        let refuse = |e: String| {
+            let result = json!({ "ok": false, "error": e, "tool": crate::ask_user::TOOL_NAME });
+            (result, e)
+        };
+        let opened = match crate::ask_user::parse(&args) {
+            Err(e) => Err(refuse(e)),
+            Ok(questions) => {
+                let mut st = state.lock().await;
+                if st.pending_ask.is_some() {
+                    Err(refuse("a question is already open".into()))
+                } else if let Some(m) = active_assistant_mut(&mut st, assistant_msg_id) {
+                    m.asks.push(crate::ask_user::AskCard {
+                        call_id: call_id.clone(),
+                        questions: questions.clone(),
+                        answers: None,
+                        cancelled: false,
+                    });
+                    let (tx, rx) = tokio::sync::oneshot::channel();
+                    st.pending_ask = Some(crate::PendingAsk {
+                        call_id: call_id.clone(),
+                        questions,
+                        tx,
+                    });
+                    st.bump_chat_rev();
+                    publish_chat_state(&mut st);
+                    Ok(rx)
+                } else {
+                    Err(refuse("no chat message to ask in".into()))
+                }
+            }
+        };
+        let (result, ok, err) = match opened {
+            Err((result, e)) => (result, false, Some(e)),
+            Ok(rx) => {
+                let answered =
+                    cancellable(cancel, async { rx.await.map_err(|_| anyhow!("closed")) }).await;
+                match answered {
+                    Ok(answers) => (json!({ "answers": answers }), true, None),
+                    Err(_) => {
+                        let mut st = state.lock().await;
+                        if st
+                            .pending_ask
+                            .as_ref()
+                            .is_some_and(|p| p.call_id == call_id)
+                        {
+                            st.pending_ask = None;
+                        }
+                        if let Some(card) = st.ask_card_mut(&call_id) {
+                            if card.is_open() {
+                                card.cancelled = true;
+                            }
+                        }
+                        st.bump_chat_rev();
+                        publish_chat_state(&mut st);
+                        (json!({ "cancelled": true }), true, None)
+                    }
+                }
+            }
+        };
+        if assistant_msg_id.is_some() {
+            record_tool_step_update(
+                state,
+                assistant_msg_id,
+                &call_id,
+                if ok { "ok" } else { "error" },
+                Some(t0.elapsed().as_millis() as u64),
+                None,
+                err.clone(),
+            )
+            .await;
+        }
+        return Ok((call_id, name, result, ok, err, summary, false));
+    }
+
     // A second launch or attach of the same live target is redundant.
     // get_regs, maps, and runtime_info each return their own payload.
     if provider::is_inspect_tool(&name) && inspect.live && inspect.inspect_done {

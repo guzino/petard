@@ -5572,3 +5572,170 @@ async fn an_external_tool_with_no_started_server_errors_without_reaching_control
         .unwrap();
     assert_eq!(step.status, "error", "{step:?}");
 }
+
+/// A scripted turn that calls `ask_user` once, then replies. Returns the state, the turn's
+/// assistant message id and its turn id once the question is open.
+async fn ask_turn() -> (Arc<Mutex<HostState>>, u64, String, ModelConfig) {
+    let (control, _calls) = recording_mcp().await;
+    let surface_url = mock_memory_surface(|_, _| (200, json!({ "ok": true }))).await;
+    let steps = vec![
+        provider::ScriptStep {
+            tool_calls: vec![provider::ScriptToolCall {
+                id: Some("ask-1".into()),
+                name: "ask_user".into(),
+                arguments: json!({ "questions": [
+                    { "question": "Which crash first?", "header": "Crash",
+                      "options": [{ "label": "evmap ring" }, { "label": "query teardown" }] },
+                    { "question": "Which platforms?", "multi_select": true,
+                      "options": [{ "label": "Linux" }, { "label": "macOS" }] }
+                ]}),
+            }],
+            ..Default::default()
+        },
+        provider::ScriptStep {
+            text: Some("on it".into()),
+            ..Default::default()
+        },
+    ];
+    let cfg = ModelConfig::scripted(steps);
+    let mut st = HostState::new(control, std::env::temp_dir(), cfg.clone());
+    st.surface_url = surface_url;
+    let state = Arc::new(Mutex::new(st));
+    let (aid, turn_id) = {
+        let mut st = state.lock().await;
+        st.push_chat_msg("user", "fix it".into(), None, None);
+        let aid = push_turn_placeholder(&mut st, true);
+        assert!(spawn_chat_turn_locked(
+            &mut st,
+            &state,
+            "fix it".into(),
+            Some(aid)
+        ));
+        (aid, st.run.turn_id.clone().unwrap())
+    };
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while state.lock().await.pending_ask.is_none() {
+        assert!(Instant::now() < deadline, "the question never opened");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    (state, aid, turn_id, cfg)
+}
+
+async fn wait_turn_end(state: &Arc<Mutex<HostState>>) {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let done = {
+            let st = state.lock().await;
+            st.turn.is_none() && !st.run.active()
+        };
+        if done {
+            return;
+        }
+        assert!(Instant::now() < deadline, "turn did not finish");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+/// The model's tool result for `ask_user` in its last request.
+fn ask_result(cfg: &ModelConfig) -> Value {
+    let log = cfg.script_log_snapshot();
+    let last = log.last().unwrap();
+    let text = last
+        .iter()
+        .rev()
+        .find(|m| m.role == "tool")
+        .and_then(|m| m.content.clone())
+        .unwrap();
+    serde_json::from_str(&text).unwrap_or(Value::String(text))
+}
+
+/// `ask_user` (#166): the card shows, the turn waits, a person's answer resumes it.
+#[tokio::test]
+async fn ask_user_waits_for_the_answer_and_resumes_the_turn() {
+    let (state, aid, _turn, cfg) = ask_turn().await;
+    {
+        let st = state.lock().await;
+        let card = &st.chat.iter().find(|m| m.id == aid).unwrap().asks[0];
+        assert_eq!(card.call_id, "ask-1");
+        assert!(card.is_open());
+        assert!(st.turn.is_some(), "the turn waits");
+    }
+    let answer = |call_id: &str, answers: Value| json!({ "call_id": call_id, "answers": answers });
+    let good =
+        json!({ "Which crash first?": "evmap ring", "Which platforms?": ["Linux", "BSD too"] });
+    let (code, body) = handle_chat_answer(&state, &answer("ask-0", good.clone())).await;
+    assert_eq!(
+        (code, body["error"].as_str()),
+        (409, Some("stale_question"))
+    );
+    let (code, body) = handle_chat_answer(
+        &state,
+        &answer("ask-1", json!({ "Which crash first?": "x" })),
+    )
+    .await;
+    assert_eq!(code, 400, "{body}");
+    assert!(
+        state.lock().await.pending_ask.is_some(),
+        "a bad answer keeps it open"
+    );
+    let (code, body) = handle_chat_answer(&state, &answer("ask-1", good.clone())).await;
+    assert_eq!(code, 200, "{body}");
+    wait_turn_end(&state).await;
+
+    assert_eq!(ask_result(&cfg), json!({ "answers": good }));
+    let st = state.lock().await;
+    let msg = st.chat.iter().find(|m| m.id == aid).unwrap();
+    assert_eq!(msg.asks[0].answers.as_ref().map(|a| json!(a)), Some(good));
+    assert!(!msg.asks[0].is_open());
+    assert!(st.pending_ask.is_none());
+    let wire = serde_json::to_value(msg).unwrap();
+    assert_eq!(wire["asks"][0]["questions"][0]["header"], "Crash");
+    drop(st);
+    let (code, body) = handle_chat_answer(&state, &answer("ask-1", json!({}))).await;
+    assert_eq!(
+        (code, body["error"].as_str()),
+        (409, Some("no_open_question"))
+    );
+}
+
+/// A steer while the question is open answers it with its text instead of queueing.
+#[tokio::test]
+async fn a_steer_answers_an_open_question() {
+    let (state, aid, turn_id, cfg) = ask_turn().await;
+    let (code, body) = handle_chat_steer(
+        &state,
+        &json!({ "message": "the evmap one, on Linux", "turn_id": turn_id }),
+    )
+    .await;
+    assert_eq!(code, 200, "{body}");
+    assert_eq!(body["accepted"], "answer");
+    wait_turn_end(&state).await;
+    let want = json!({ "answers": {
+        "Which crash first?": "the evmap one, on Linux",
+        "Which platforms?": ["the evmap one, on Linux"]
+    }});
+    assert_eq!(ask_result(&cfg), want);
+    let st = state.lock().await;
+    assert!(
+        !st.chat.iter().any(|m| m.status.as_deref() == Some("steer")),
+        "it answered the question; no steer row"
+    );
+    assert!(!st.chat.iter().find(|m| m.id == aid).unwrap().asks[0].is_open());
+}
+
+/// Stop cancels the wait; the card closes as cancelled.
+#[tokio::test]
+async fn stop_cancels_an_open_question() {
+    let (state, aid, turn_id, _cfg) = ask_turn().await;
+    let (code, out) = handle_run_control(
+        &state,
+        &json!({ "action": "stop", "request_id": rid(), "turn_id": turn_id }),
+    )
+    .await;
+    assert_eq!(code, 200, "{out}");
+    wait_turn_end(&state).await;
+    let st = state.lock().await;
+    let card = &st.chat.iter().find(|m| m.id == aid).unwrap().asks[0];
+    assert!(card.cancelled && card.answers.is_none());
+    assert!(st.pending_ask.is_none());
+}
