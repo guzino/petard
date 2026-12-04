@@ -257,6 +257,7 @@ async fn await_human_answer(
         (session, Arc::clone(&st.run_notify))
     };
     let since = session.next_seq();
+    let inputs = session.inputs();
     loop {
         let released = notify.notified();
         {
@@ -268,12 +269,7 @@ async fn await_human_answer(
             if st.run.pause.is_none() {
                 break;
             }
-            let decision = match session.exit_status() {
-                _ if session.input_since(since) => Some("answered"),
-                Some(exit) if exit.timed_out => Some("timed_out"),
-                Some(_) => Some("exited"),
-                None => None,
-            };
+            let decision = needs_you_decision(session.inputs() > inputs, session.exit_status());
             if let Some(decision) = decision {
                 let gate = st.run.release_needs_you(decision);
                 publish_run(&mut st, gate);
@@ -304,6 +300,20 @@ async fn await_human_answer(
         }
     };
     Ok(())
+}
+
+/// How a "Needs you" pause ends: input was sent (`answered`), or the command ended
+/// (`timed_out`, `exited`); `None` while it still waits.
+fn needs_you_decision(
+    answered: bool,
+    exit: Option<crate::terminal_session::Exit>,
+) -> Option<&'static str> {
+    match exit {
+        _ if answered => Some("answered"),
+        Some(exit) if exit.timed_out => Some("timed_out"),
+        Some(_) => Some("exited"),
+        None => None,
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -6427,6 +6437,23 @@ mod resolution_tests {
 #[cfg(test)]
 mod needs_you_tests {
     use super::*;
+
+    #[test]
+    fn a_needs_you_pause_ends_with_how_the_command_moved() {
+        use crate::terminal_session::Exit;
+        let exit = |code, timed_out| {
+            Some(Exit {
+                code,
+                timed_out,
+                stopped: false,
+            })
+        };
+        assert_eq!(needs_you_decision(false, None), None);
+        assert_eq!(needs_you_decision(true, None), Some("answered"));
+        assert_eq!(needs_you_decision(true, exit(0, false)), Some("answered"));
+        assert_eq!(needs_you_decision(false, exit(-1, true)), Some("timed_out"));
+        assert_eq!(needs_you_decision(false, exit(1, false)), Some("exited"));
+    }
 
     /// #293: a secret prompt holds the turn at a "Needs you" pause; the person's answer in
     /// the Terminal tab releases it, and the agent gets what the command did next.

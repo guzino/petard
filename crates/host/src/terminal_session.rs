@@ -151,7 +151,11 @@ pub struct Session {
     group: Option<u32>,
     stdin: tokio::sync::Mutex<Option<ChildStdin>>,
     transcript: Mutex<Transcript>,
-    secrets: Vec<String>,
+    /// Scrubbed from everything served. Starts with the spawn's tokens; a person's
+    /// answer to a secret prompt joins it, so an echo of it never reaches the agent.
+    secrets: Mutex<Vec<String>>,
+    /// Lines sent to stdin, by anyone.
+    inputs: AtomicU64,
     exit: watch::Sender<Option<Exit>>,
     stop_requested: AtomicBool,
     readers_open: AtomicUsize,
@@ -180,7 +184,8 @@ impl Session {
             group,
             stdin: tokio::sync::Mutex::new(stdin),
             transcript: Mutex::new(Transcript::default()),
-            secrets,
+            secrets: Mutex::new(secrets),
+            inputs: AtomicU64::new(0),
             exit: watch::channel(None).0,
             stop_requested: AtomicBool::new(false),
             readers_open: AtomicUsize::new(0),
@@ -229,16 +234,39 @@ impl Session {
 
     /// Input was sent (by a person or the agent) at or after `since`. Output alone does
     /// not count: a background job's line is not an answer.
-    pub(crate) fn input_since(&self, since: u64) -> bool {
-        self.transcript()
-            .chunks
-            .iter()
-            .any(|c| c.seq >= since && c.stream == Stream::In)
+    /// Lines sent to stdin so far. Output alone never moves it, and a trim of the
+    /// transcript cannot lose it.
+    pub(crate) fn inputs(&self) -> u64 {
+        self.inputs.load(Ordering::SeqCst)
+    }
+
+    /// Scrubs `secret` from everything this session serves from now on. Answers shorter
+    /// than 4 characters (`y`, `no`) are left alone: they would blank ordinary words.
+    pub(crate) fn add_secret(&self, secret: &str) {
+        let secret = secret.trim();
+        if secret.chars().count() < 4 {
+            return;
+        }
+        let mut all = self.secrets.lock().unwrap_or_else(|e| e.into_inner());
+        if !all.iter().any(|s| s == secret) {
+            all.push(secret.to_string());
+            all.sort_by_key(|s| std::cmp::Reverse(s.len()));
+        }
+    }
+
+    /// A person's input is a secret when they marked it hidden or the prompt asks for one.
+    pub(crate) fn human_input_is_secret(&self, marked: bool) -> bool {
+        marked || needs_human(&self.prompt_context()) == Some("secret")
     }
 
     fn scrub(&self, text: &str) -> String {
+        let secrets = self
+            .secrets
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
         let mut out = text.to_string();
-        for secret in &self.secrets {
+        for secret in &secrets {
             out = crate::mount::strip_secret(&out, Some(secret));
         }
         out
@@ -291,6 +319,7 @@ impl Session {
         let pipe = stdin
             .as_mut()
             .ok_or_else(|| anyhow::anyhow!("stdin is closed"))?;
+        self.inputs.fetch_add(1, Ordering::SeqCst);
         let mut line = input.to_string();
         if !line.ends_with('\n') {
             line.push('\n');
@@ -729,6 +758,10 @@ pub async fn handle(
             if input.chars().count() > MAX_INPUT_CHARS {
                 return (400, json!({ "ok": false, "error": "input is too long" }));
             }
+            let marked = body.get("secret").and_then(Value::as_bool) == Some(true);
+            if session.human_input_is_secret(marked) {
+                session.add_secret(input);
+            }
             match session.send_input(input, false, close).await {
                 Ok(()) => (200, json!({ "ok": true })),
                 Err(e) => (409, json!({ "ok": false, "error": e.to_string() })),
@@ -805,6 +838,34 @@ mod tests {
         assert_eq!(needs_human("Enter PIN"), Some("secret"));
         assert_eq!(needs_human("Project name:"), None);
         assert_eq!(needs_human("Proceed with install? [Y/n]"), None);
+    }
+
+    /// A person's answer to a secret prompt is scrubbed if the program echoes it.
+    #[test]
+    fn an_echoed_secret_answer_is_scrubbed() {
+        let s = Session::new(
+            "t1".into(),
+            Path::new("/p"),
+            "login".into(),
+            "/p".into(),
+            None,
+            None,
+            vec![],
+        );
+        assert!(!s.human_input_is_secret(false));
+        assert!(s.human_input_is_secret(true));
+        s.push(Stream::Out, "Password: ".into());
+        assert!(
+            s.human_input_is_secret(false),
+            "the prompt asks for a secret"
+        );
+        s.add_secret("hunter2");
+        s.add_secret("y");
+        s.push(Stream::Out, "done hunter2 y\n".into());
+        let (out, _) = s.output_since(0);
+        assert!(!out.contains("hunter2"), "{out}");
+        assert!(out.contains(" y"), "short answers are kept: {out}");
+        assert!(!s.detail(0).to_string().contains("hunter2"));
     }
 
     #[test]
