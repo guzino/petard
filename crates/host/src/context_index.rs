@@ -554,8 +554,17 @@ const EXCERPT_CHARS: usize = 1_600;
 /// Guidance comes before sources. Secrets are skipped again. The section stays
 /// inside the context-pack char budget; files that do not fit are omitted whole.
 pub(crate) fn render_prompt(root: &Path, entries: &[(String, Kind)]) -> String {
+    render_prompt_files(root, entries).0
+}
+
+/// `render_prompt` and the files it holds: `(path, kind, chars)` of each excerpt sent.
+pub(crate) fn render_prompt_files(
+    root: &Path,
+    entries: &[(String, Kind)],
+) -> (String, Vec<(String, &'static str, usize)>) {
+    let mut files = Vec::new();
     if entries.is_empty() {
-        return String::new();
+        return (String::new(), files);
     }
     let mut ordered = entries.to_vec();
     ordered.sort_by(|a, b| (a.1 as u8, a.0.as_str()).cmp(&(b.1 as u8, b.0.as_str())));
@@ -573,9 +582,9 @@ pub(crate) fn render_prompt(root: &Path, entries: &[(String, Kind)]) -> String {
         let Some(text) = excerpt(root, rel) else {
             continue;
         };
-        let label = match kind {
-            Kind::Guidance => "Guidance",
-            Kind::Source => "Source",
+        let (label, kind) = match kind {
+            Kind::Guidance => ("Guidance", "guidance"),
+            Kind::Source => ("Source", "source"),
         };
         let chunk = format!("{label} {rel}:\n{text}\n");
         if out.len() + chunk.len() > CONTEXT_PACK_MAX_CHARS {
@@ -583,10 +592,11 @@ pub(crate) fn render_prompt(root: &Path, entries: &[(String, Kind)]) -> String {
             continue;
         }
         out.push_str(&chunk);
+        files.push((rel.clone(), kind, chunk.len()));
         included += 1;
     }
     if included == 0 {
-        return String::new();
+        return (String::new(), Vec::new());
     }
     if omitted > 0 {
         let note = format!("Index truncated; {omitted} files omitted.\n");
@@ -594,7 +604,7 @@ pub(crate) fn render_prompt(root: &Path, entries: &[(String, Kind)]) -> String {
             out.push_str(&note);
         }
     }
-    out
+    (out, files)
 }
 
 fn excerpt(root: &Path, rel: &str) -> Option<String> {
@@ -821,6 +831,20 @@ mod tests {
         assert!(!text.contains(".env"));
         assert!(!text.contains("secrets/token.rs"));
         assert_eq!(render_prompt(&root, &[]), "");
+        // GET /context (#266): the files sent, each with the excerpt it adds.
+        let (again, files) = render_prompt_files(&root, &listed);
+        assert_eq!(again, text);
+        let paths: Vec<&str> = files.iter().map(|f| f.0.as_str()).collect();
+        assert!(paths.contains(&"AGENTS.md") && paths.contains(&"src/main.rs"));
+        assert!(!paths
+            .iter()
+            .any(|p| p.contains(".env") || p.contains("secrets")));
+        let agents = files.iter().find(|f| f.0 == "AGENTS.md").unwrap();
+        assert_eq!(agents.1, "guidance");
+        let header = text.find("Guidance AGENTS.md:").unwrap();
+        assert!(text[header..].len() >= agents.2);
+        let total: usize = files.iter().map(|f| f.2).sum();
+        assert!(total < text.len());
         let _ = fs::remove_dir_all(&root);
     }
 }

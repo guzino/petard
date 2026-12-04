@@ -188,6 +188,30 @@ message (the playbook only) followed by the replayed history; the per-turn host 
 message, so a change in it no longer invalidates the cached history. Usage objects report
 `cached_tokens` when the provider does.
 
+#### `GET /context`
+
+What fills the model's context window on the **next** request (the Context tab, #266), built
+from the same pieces a turn assembles, without calling the model. `409 no_project` without a
+project.
+
+- `rows`: `{ id, label, chars, tokens }` for `messages`, `summary`, `system`, `host_tools`,
+  `control_tools`, `facts`, `context_pack`, `context_index`, `constraints`; once a request was
+  measured, also `calibration` (measured minus the rows' estimates, may be negative) and
+  `since_last_request` (what the turn appended after it, as auto-summarize counts it). The rows
+  add up to `used_tokens`.
+- `space`: `auto_summarize_buffer` (window minus the auto-summarize limit) and `free`.
+- `window_tokens`, `used_tokens`, `estimated_tokens`, `measured`, `auto_summarize`,
+  `until_auto_summarize`.
+- `tools` / `detached_tools`: `{ name, provider: "host"|"control", chars, tokens }`; detached
+  tools are not sent.
+- `facts_entries`: `{ id, title, kind, attached, chars, tokens }`, attached in full or offered
+  as one "available on request" line.
+- `index_files`: `{ path, kind: "guidance"|"source", chars, tokens }` of each excerpt sent.
+- `last_request`: `{ tokens, prompt_tokens, completion_tokens, cached_tokens }`;
+  `cached_tokens` is `null` when the provider does not report it.
+
+Tokens are estimated as chars / 4.
+
 #### `GET /workspace/list?path=.`
 
 Lists entries under the active project root (relative `path`). Max 500 entries.

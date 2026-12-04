@@ -758,6 +758,46 @@ fn compiled_section_is_golden_and_follows_the_precedence_tiers() {
             "doc:docs:README.md"
         ]
     );
+    // GET /context (#266): each entry with what it adds, attached ones first.
+    let attached: Vec<&str> = c
+        .entries
+        .iter()
+        .filter(|e| e.attached)
+        .map(|e| e.id.as_str())
+        .collect();
+    assert_eq!(attached, c.included);
+    let offered: Vec<&str> = c
+        .entries
+        .iter()
+        .filter(|e| !e.attached)
+        .map(|e| e.id.as_str())
+        .collect();
+    assert_eq!(offered, c.on_request);
+    let attached_chars: usize = c
+        .entries
+        .iter()
+        .filter(|e| e.attached)
+        .map(|e| e.chars)
+        .sum();
+    assert_eq!(attached_chars, c.always_chars);
+    for e in &c.entries {
+        let line_or_block = if e.attached {
+            format!("### {}", find(&idx, &e.id).rel_path)
+        } else {
+            format!("- {}: ", e.id)
+        };
+        assert!(c.section.contains(&line_or_block), "{}", e.id);
+    }
+    let wiki = c
+        .entries
+        .iter()
+        .find(|e| e.id.starts_with("skill:"))
+        .unwrap();
+    assert_eq!(
+        wiki.chars,
+        "- skill:cursor:.cursor/skills/wiki/SKILL.md: wiki (.cursor/skills/wiki/SKILL.md) - Update the wiki\n".len()
+    );
+    assert_eq!(wiki.kind, FactKind::Skill);
     assert!(
         !c.section.contains("Review $ARGUMENTS"),
         "commands are invoke-only"

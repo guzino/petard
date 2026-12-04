@@ -43,6 +43,37 @@ pub struct Tool {
     pub tokens: u64,
 }
 
+/// A Facts entry in the next request: attached in full, or offered as one line.
+#[derive(Debug, Clone, Default, PartialEq, Deserialize)]
+pub struct FactEntry {
+    pub id: String,
+    #[serde(default)]
+    pub title: String,
+    #[serde(default)]
+    pub attached: bool,
+    #[serde(default)]
+    pub tokens: u64,
+}
+
+/// A context index file excerpt in the next request.
+#[derive(Debug, Clone, Default, PartialEq, Deserialize)]
+pub struct IndexFile {
+    pub path: String,
+    #[serde(default)]
+    pub tokens: u64,
+}
+
+/// What the provider reported for the last request.
+#[derive(Debug, Clone, Default, PartialEq, Deserialize)]
+pub struct LastRequest {
+    #[serde(default)]
+    pub prompt_tokens: Option<u64>,
+    #[serde(default)]
+    pub completion_tokens: Option<u64>,
+    #[serde(default)]
+    pub cached_tokens: Option<u64>,
+}
+
 /// `GET /context`.
 #[derive(Debug, Clone, Default, PartialEq, Deserialize)]
 pub struct ContextView {
@@ -62,6 +93,15 @@ pub struct ContextView {
     pub tools: Vec<Tool>,
     #[serde(default)]
     pub detached_tools: Vec<Tool>,
+    /// Room left in the window: the auto-summarize buffer, then free space.
+    #[serde(default)]
+    pub space: Vec<Row>,
+    #[serde(default)]
+    pub facts_entries: Vec<FactEntry>,
+    #[serde(default)]
+    pub index_files: Vec<IndexFile>,
+    #[serde(default)]
+    pub last_request: LastRequest,
 }
 
 impl ContextView {
@@ -85,6 +125,10 @@ pub enum ContextAction {
         enabled: bool,
         percent: u8,
     },
+    /// Open a Facts entry, by id, in Facts.
+    OpenFact(String),
+    /// Open a tool, by its function name, in Facts.
+    OpenTool(String),
 }
 
 #[derive(Debug, Default)]
@@ -95,6 +139,8 @@ pub struct ContextTabState {
     inflight: bool,
     fetched_at: Option<Instant>,
     tools_open: bool,
+    facts_open: bool,
+    index_open: bool,
     /// `(used tokens, auto-summarize limit)` from the host status every frame, so the
     /// near-limit dot is live while the tab is hidden.
     live: Option<(u64, Option<u64>)>,
@@ -231,6 +277,9 @@ fn row_color(id: &str) -> Color32 {
         "context_pack" => palette::ROSE_TEXT,
         "context_index" => palette::ROSE_TEXT.gamma_multiply(0.6),
         "constraints" => palette::TEXT_SECONDARY,
+        "since_last_request" => palette::TEAL_TEXT.gamma_multiply(0.5),
+        "auto_summarize_buffer" => palette::AMBER_TEXT.gamma_multiply(0.35),
+        "free" => palette::RING_TRACK,
         _ => palette::TEXT_MUTED,
     }
 }
@@ -310,6 +359,8 @@ pub fn show(ui: &mut Ui, t: &Tokens, state: &mut ContextTabState) -> Option<Cont
                 .size(11.5)
                 .color(t.muted),
         );
+    } else if let Some(line) = cache_line(&v.last_request) {
+        ui.label(RichText::new(line).size(11.5).color(t.muted));
     }
 
     // 2. Auto-summarize threshold.
@@ -385,6 +436,12 @@ pub fn show(ui: &mut Ui, t: &Tokens, state: &mut ContextTabState) -> Option<Cont
         }
         breakdown_row(ui, t, row_color(&r.id), &r.label, r.tokens, v.window_tokens);
     }
+    if !v.space.is_empty() {
+        ui.add_space(2.0);
+        for r in v.space.iter().filter(|r| r.tokens > 0 || r.id == "free") {
+            breakdown_row(ui, t, row_color(&r.id), &r.label, r.tokens, v.window_tokens);
+        }
+    }
 
     // 4 and 5. Tools.
     if !v.tools.is_empty() || !v.detached_tools.is_empty() {
@@ -400,7 +457,9 @@ pub fn show(ui: &mut Ui, t: &Tokens, state: &mut ContextTabState) -> Option<Cont
                 }
                 ui.label(RichText::new(title).size(11.5).color(t.muted));
                 for tool in list {
-                    tool_row(ui, t, &tool.name, Some(tool.tokens));
+                    if list_row(ui, t, &tool.name, None, Some(tool.tokens), true).clicked() {
+                        action = Some(ContextAction::OpenTool(tool.name.clone()));
+                    }
                 }
             }
             if !v.detached_tools.is_empty() {
@@ -410,8 +469,45 @@ pub fn show(ui: &mut Ui, t: &Tokens, state: &mut ContextTabState) -> Option<Cont
                         .color(t.muted),
                 );
                 for tool in &v.detached_tools {
-                    tool_row(ui, t, &tool.name, None);
+                    if list_row(ui, t, &tool.name, Some("not sent"), Some(tool.tokens), true)
+                        .clicked()
+                    {
+                        action = Some(ContextAction::OpenTool(tool.name.clone()));
+                    }
                 }
+            }
+        }
+    }
+
+    // Facts entries: attached in full, or offered on request.
+    if !v.facts_entries.is_empty() {
+        let label = format!("Facts entries ({})", v.facts_entries.len());
+        if shell::themed_disclosure(ui, t, &label, state.facts_open).clicked() {
+            state.facts_open = !state.facts_open;
+        }
+        if state.facts_open {
+            for e in &v.facts_entries {
+                let tag = if e.attached { "attached" } else { "offered" };
+                let name = if e.title.is_empty() { &e.id } else { &e.title };
+                if list_row(ui, t, name, Some(tag), Some(e.tokens), true)
+                    .on_hover_text(&e.id)
+                    .clicked()
+                {
+                    action = Some(ContextAction::OpenFact(e.id.clone()));
+                }
+            }
+        }
+    }
+
+    // Context index files.
+    if !v.index_files.is_empty() {
+        let label = format!("Context index files ({})", v.index_files.len());
+        if shell::themed_disclosure(ui, t, &label, state.index_open).clicked() {
+            state.index_open = !state.index_open;
+        }
+        if state.index_open {
+            for f in &v.index_files {
+                list_row(ui, t, &f.path, None, Some(f.tokens), false);
             }
         }
     }
@@ -465,13 +561,43 @@ fn breakdown_row(ui: &mut Ui, t: &Tokens, color: Color32, label: &str, tokens: i
     });
 }
 
-fn tool_row(ui: &mut Ui, t: &Tokens, name: &str, tokens: Option<u64>) {
-    ui.horizontal(|ui| {
+/// The cache line under the header: how much of the last request's prompt the provider
+/// served from its cache.
+fn cache_line(last: &LastRequest) -> Option<String> {
+    let prompt = last.prompt_tokens.filter(|p| *p > 0)?;
+    Some(match last.cached_tokens {
+        Some(cached) => format!(
+            "Cache: {} of {} prompt tokens in the last request ({})",
+            compact(cached),
+            compact(prompt),
+            percent(cached as i64, prompt)
+        ),
+        None => "Cache: not reported by this provider".into(),
+    })
+}
+
+/// One row of a list under a disclosure: a name, an optional tag and a size. A clickable
+/// row highlights on hover and opens the entry.
+fn list_row(
+    ui: &mut Ui,
+    t: &Tokens,
+    name: &str,
+    tag: Option<&str>,
+    tokens: Option<u64>,
+    clickable: bool,
+) -> egui::Response {
+    // Reserved behind the row, so a hover fill does not cover its text.
+    let bg = ui.painter().add(egui::Shape::Noop);
+    let inner = ui.horizontal(|ui| {
         ui.add_space(12.0);
-        ui.label(
-            RichText::new(name)
-                .font(FontId::monospace(11.5))
-                .color(t.ink),
+        ui.add(
+            egui::Label::new(
+                RichText::new(name)
+                    .font(FontId::monospace(11.5))
+                    .color(t.ink),
+            )
+            .truncate()
+            .selectable(false),
         );
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
             let n = tokens.map_or_else(|| "-".to_string(), compact);
@@ -480,8 +606,24 @@ fn tool_row(ui: &mut Ui, t: &Tokens, name: &str, tokens: Option<u64>) {
                     .font(FontId::monospace(11.0))
                     .color(t.muted),
             );
+            if let Some(tag) = tag {
+                ui.label(RichText::new(tag).size(11.0).color(t.muted));
+            }
         });
     });
+    let rect = inner.response.rect;
+    if !clickable {
+        return inner.response;
+    }
+    let resp = ui.interact(rect, ui.id().with(("context_row", name)), Sense::click());
+    if resp.hovered() {
+        ui.painter().set(
+            bg,
+            egui::Shape::rect_filled(rect, CornerRadius::same(3), shell::CONTROL_HOVER_BG),
+        );
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+    resp
 }
 
 #[cfg(test)]
@@ -502,8 +644,24 @@ mod tests {
                 { "id": "system", "label": "System prompt", "chars": 6_000, "tokens": 1_500 },
                 { "id": "host_tools", "label": "Host tools", "chars": 600_000, "tokens": 148_500 },
                 { "id": "facts", "label": "Facts", "chars": 0, "tokens": 0 },
-                { "id": "calibration", "label": "Calibration", "chars": null, "tokens": 1_300 }
+                { "id": "calibration", "label": "Calibration", "chars": null, "tokens": 1_200 },
+                { "id": "since_last_request", "label": "Since last request", "chars": 400, "tokens": 100 }
             ],
+            "space": [
+                { "id": "auto_summarize_buffer", "label": "Auto-summarize buffer", "tokens": 300_000 },
+                { "id": "free", "label": "Free space", "tokens": 48_700 }
+            ],
+            "facts_entries": [
+                { "id": "guideline:agents:AGENTS.md", "title": "AGENTS.md", "kind": "guideline",
+                  "attached": true, "chars": 8_000, "tokens": 2_000 },
+                { "id": "skill:cursor:.cursor/skills/wiki/SKILL.md", "title": "wiki", "kind": "skill",
+                  "attached": false, "chars": 100, "tokens": 25 }
+            ],
+            "index_files": [
+                { "path": "src/main.rs", "kind": "source", "chars": 1_600, "tokens": 400 }
+            ],
+            "last_request": { "tokens": 651_200, "prompt_tokens": 650_000,
+                "completion_tokens": 1_200, "cached_tokens": 600_000 },
             "tools": [
                 { "name": "workspace_read", "provider": "host", "chars": 600, "tokens": 150 },
                 { "name": "read_memory", "provider": "control", "chars": 120, "tokens": 30 }
@@ -552,6 +710,110 @@ mod tests {
             ..Default::default()
         };
         assert!(hidden.near_limit(), "never opened, still near the limit");
+    }
+
+    #[test]
+    fn the_cache_line_says_when_the_provider_does_not_report_it() {
+        let mut last = LastRequest {
+            prompt_tokens: Some(10_000),
+            completion_tokens: Some(200),
+            cached_tokens: Some(2_500),
+        };
+        assert_eq!(
+            cache_line(&last).as_deref(),
+            Some("Cache: 2.5K of 10.0K prompt tokens in the last request (25.0%)")
+        );
+        last.cached_tokens = None;
+        assert_eq!(
+            cache_line(&last).as_deref(),
+            Some("Cache: not reported by this provider")
+        );
+        last.prompt_tokens = None;
+        assert_eq!(cache_line(&last), None, "nothing measured yet");
+    }
+
+    /// A Facts entry or a tool in the lists opens it in Facts.
+    #[test]
+    fn list_rows_open_their_entry_in_facts() {
+        let t = Tokens::default();
+        let run = |ctx: &egui::Context, state: &mut ContextTabState, events: Vec<egui::Event>| {
+            let mut action = None;
+            let out = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        Vec2::new(390.0, 1400.0),
+                    )),
+                    events,
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        action = show(ui, &t, state);
+                    });
+                },
+            );
+            (action, out)
+        };
+        let find = |out: &egui::FullOutput, text: &str| {
+            out.shapes.iter().find_map(|c| match &c.shape {
+                egui::Shape::Text(ts) if ts.galley.text() == text => {
+                    Some(ts.galley.rect.translate(ts.pos.to_vec2()).center())
+                }
+                _ => None,
+            })
+        };
+        let click = |p: egui::Pos2| {
+            vec![
+                egui::Event::PointerMoved(p),
+                egui::Event::PointerButton {
+                    pos: p,
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: egui::Modifiers::NONE,
+                },
+                egui::Event::PointerButton {
+                    pos: p,
+                    button: egui::PointerButton::Primary,
+                    pressed: false,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ]
+        };
+        for (text, want) in [
+            (
+                "wiki",
+                ContextAction::OpenFact("skill:cursor:.cursor/skills/wiki/SKILL.md".into()),
+            ),
+            ("read_memory", ContextAction::OpenTool("read_memory".into())),
+            ("web_fetch", ContextAction::OpenTool("web_fetch".into())),
+        ] {
+            let ctx = egui::Context::default();
+            let mut state = ContextTabState {
+                view: Some(sample()),
+                tools_open: true,
+                facts_open: true,
+                index_open: true,
+                ..Default::default()
+            };
+            let (_, out) = run(&ctx, &mut state, vec![]);
+            let at = find(&out, text).unwrap_or_else(|| panic!("{text} is listed"));
+            let _ = run(&ctx, &mut state, vec![]);
+            let (action, _) = run(&ctx, &mut state, click(at));
+            assert_eq!(action, Some(want), "{text}");
+        }
+        // An index file row is information only.
+        let ctx = egui::Context::default();
+        let mut state = ContextTabState {
+            view: Some(sample()),
+            index_open: true,
+            ..Default::default()
+        };
+        let (_, out) = run(&ctx, &mut state, vec![]);
+        let at = find(&out, "src/main.rs").unwrap();
+        let _ = run(&ctx, &mut state, vec![]);
+        let (action, _) = run(&ctx, &mut state, click(at));
+        assert_eq!(action, None);
     }
 
     /// Compact session acts only when a summarize would do something, and says why not.
@@ -632,6 +894,8 @@ mod tests {
             let mut state = ContextTabState {
                 view: Some(sample()),
                 tools_open: true,
+                facts_open: true,
+                index_open: true,
                 ..Default::default()
             };
             let mut out = None;
@@ -672,6 +936,17 @@ mod tests {
                 "Calibration",
                 "workspace_read",
                 "web_fetch",
+                "not sent",
+                "Since last request",
+                "Auto-summarize buffer",
+                "Free space",
+                "Facts entries (2)",
+                "AGENTS.md",
+                "attached",
+                "offered",
+                "Context index files (1)",
+                "src/main.rs",
+                "Cache: 600.0K of 650.0K prompt tokens in the last request (92.3%)",
                 "48.7K until auto-summarize",
                 "Compact session",
             ] {

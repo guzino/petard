@@ -707,12 +707,18 @@ fn publish_facts_changed(st: &mut HostState, idx: &FactsIndex, reason: &str) {
 /// Turn start: re-checks Facts and returns the per-turn tracker plus the compiled system
 /// prompt section (empty without a project or without applicable items).
 pub async fn turn_start(state: &Arc<Mutex<HostState>>) -> (TurnFacts, String) {
+    let (turn, compiled) = turn_start_compiled(state).await;
+    (turn, compiled.section)
+}
+
+/// `turn_start` with the whole compile result: the section and its per-entry sizes.
+pub async fn turn_start_compiled(state: &Arc<Mutex<HostState>>) -> (TurnFacts, compile::Compiled) {
     match refresh(state, false, "turn_start").await {
         Ok(idx) => {
-            let section = compile::compile(&idx.items, idx.budget.cap_chars as usize).section;
-            (TurnFacts::new(Some(idx)), section)
+            let compiled = compile::compile(&idx.items, idx.budget.cap_chars as usize);
+            (TurnFacts::new(Some(idx)), compiled)
         }
-        Err(_) => (TurnFacts::default(), String::new()),
+        Err(_) => (TurnFacts::default(), compile::Compiled::default()),
     }
 }
 

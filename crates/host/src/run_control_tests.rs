@@ -4675,6 +4675,9 @@ async fn auto_summarize_mid_turn_keeps_the_turns_own_messages() {
         at: Instant::now(),
         tokens: 9_000,
         messages_len: 6,
+        completion_tokens: 0,
+        cached_tokens: None,
+        since_chars: 0,
     });
     let state = Arc::new(Mutex::new(st));
     let mut guard = crate::compact::TurnGuard::default();
@@ -5097,9 +5100,35 @@ async fn context_sections_match_the_request_a_turn_sends() {
         at: Instant::now(),
         tokens: 50_000,
         messages_len: 4,
+        completion_tokens: 1_200,
+        cached_tokens: Some(30_000),
+        since_chars: 400,
     });
     let (_, body) = crate::context_view::handle_context(&state).await;
-    assert_eq!(body["used_tokens"].as_u64(), Some(50_000));
+    // What the turn appended since is on top of the measured size, as auto-summarize sees it.
+    assert_eq!(body["used_tokens"].as_u64(), Some(50_100), "{body}");
+    let rows = body["rows"].as_array().unwrap();
+    let since = rows
+        .iter()
+        .find(|r| r["id"] == "since_last_request")
+        .unwrap();
+    assert_eq!(since["tokens"].as_u64(), Some(100));
+    let sum: i64 = rows.iter().map(|r| r["tokens"].as_i64().unwrap()).sum();
+    assert_eq!(sum, 50_100, "{body}");
+    assert_eq!(
+        body["last_request"]["completion_tokens"].as_u64(),
+        Some(1_200)
+    );
+    assert_eq!(body["last_request"]["cached_tokens"].as_u64(), Some(30_000));
+    // Used, the auto-summarize buffer and free space fill the window.
+    let window = body["window_tokens"].as_u64().unwrap();
+    let limit = body["auto_summarize"]["limit_tokens"].as_u64().unwrap();
+    let space = body["space"].as_array().unwrap();
+    assert_eq!(space[0]["id"], "auto_summarize_buffer");
+    assert_eq!(space[0]["tokens"].as_u64(), Some(window - limit));
+    assert_eq!(space[1]["id"], "free");
+    assert_eq!(space[1]["tokens"].as_u64(), Some(limit - 50_100));
+    assert!(body["facts_entries"].is_array() && body["index_files"].is_array());
     let (code, _) = handle_chat_clear(&state).await;
     assert_eq!(code, 200);
     let (_, body) = crate::context_view::handle_context(&state).await;
