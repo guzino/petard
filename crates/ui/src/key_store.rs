@@ -136,6 +136,8 @@ mod windows {
 pub struct MemoryStore {
     pub keys: std::sync::Mutex<std::collections::BTreeMap<String, String>>,
     pub fail_saves: bool,
+    /// Providers whose delete fails.
+    pub fail_deletes: Vec<&'static str>,
 }
 
 #[cfg(test)]
@@ -154,6 +156,9 @@ impl KeyStore for MemoryStore {
         Ok(())
     }
     fn delete(&self, provider: &str) -> Result<(), String> {
+        if self.fail_deletes.contains(&provider) {
+            return Err(format!("delete of {provider} refused"));
+        }
         self.keys.lock().unwrap().remove(provider);
         Ok(())
     }

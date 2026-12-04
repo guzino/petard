@@ -269,6 +269,8 @@ pub struct PopupKeys {
     store: Option<std::sync::Arc<dyn crate::key_store::KeyStore>>,
     /// The store's last failure, shown under the key field until the next success.
     store_error: Option<String>,
+    /// Providers whose key the store refused: held for this window only.
+    unsaved: std::collections::BTreeSet<String>,
 }
 
 impl std::fmt::Debug for PopupKeys {
@@ -327,6 +329,11 @@ impl PopupKeys {
         }
         if let Some(store) = &self.store {
             self.store_error = store.save(&provider, key).err();
+            if self.store_error.is_some() {
+                self.unsaved.insert(provider.clone());
+            } else {
+                self.unsaved.remove(&provider);
+            }
         }
         self.by_provider.insert(provider, key.to_string());
         true
@@ -337,19 +344,24 @@ impl PopupKeys {
     pub fn forget(&mut self, provider: &str) {
         let provider = popup_provider(provider);
         self.by_provider.remove(&provider);
+        self.unsaved.remove(&provider);
         if let Some(store) = &self.store {
             self.store_error = store.delete(&provider).err();
         }
     }
 
-    /// Drop every remembered key. True when the host may still hold one we posted.
+    /// Drop every remembered key, trying every provider's store entry even when one
+    /// delete fails. True when the host may still hold one we posted.
     pub fn forget_all(&mut self) -> bool {
         self.by_provider.clear();
+        self.unsaved.clear();
         if let Some(store) = &self.store {
-            self.store_error = MODEL_PROVIDERS
+            let errors: Vec<String> = MODEL_PROVIDERS
                 .iter()
                 .filter(|p| popup_provider_takes_a_key(p))
-                .find_map(|p| store.delete(p).err());
+                .filter_map(|p| store.delete(p).err())
+                .collect();
+            self.store_error = (!errors.is_empty()).then(|| errors.join("; "));
         }
         self.posted_provider.is_some()
     }
@@ -373,13 +385,17 @@ impl PopupKeys {
 
     pub fn held_caption(&self) -> Option<String> {
         let names = self.held();
-        let held = if names.is_empty() {
-            None
-        } else if let Some(store) = self.store_name() {
-            Some(format!("Saved in {store}: {}", names.join(", ")))
-        } else {
-            Some(format!("In this window: {}", names.join(", ")))
-        };
+        let (saved, window): (Vec<&str>, Vec<&str>) = names
+            .iter()
+            .partition(|p| self.store.is_some() && !self.unsaved.contains(**p));
+        let mut parts = Vec::new();
+        if let (Some(store), false) = (self.store_name(), saved.is_empty()) {
+            parts.push(format!("Saved in {store}: {}", saved.join(", ")));
+        }
+        if !window.is_empty() {
+            parts.push(format!("In this window: {}", window.join(", ")));
+        }
+        let held = (!parts.is_empty()).then(|| parts.join(". "));
         match (held, &self.store_error) {
             (Some(held), Some(e)) => Some(format!("{held}. {e}.")),
             (None, Some(e)) => Some(format!("{e}.")),
@@ -1088,8 +1104,32 @@ mod tests {
         assert!(keys.remember("openai", "sk-o"));
         assert_eq!(keys.key("openai").as_deref(), Some("sk-o"));
         let caption = keys.held_caption().unwrap();
-        assert!(caption.contains("store refused"), "{caption}");
+        assert_eq!(caption, "In this window: openai. store refused.");
         assert!(!caption.contains("sk-o"), "{caption}");
+    }
+
+    /// Reset tries every provider even when one delete fails, and names each failure.
+    #[test]
+    fn reset_deletes_every_saved_key_even_when_one_delete_fails() {
+        use crate::key_store::{KeyStore, MemoryStore};
+        use std::sync::Arc;
+        let store = Arc::new(MemoryStore {
+            fail_deletes: vec!["openai"],
+            ..Default::default()
+        });
+        for p in ["openai", "xai", "openrouter", "gemini"] {
+            store.save(p, &format!("sk-{p}")).unwrap();
+        }
+        let mut keys = PopupKeys::with_store(store.clone());
+        keys.forget_all();
+        assert_eq!(store.load("openai").as_deref(), Some("sk-openai"));
+        for p in ["xai", "openrouter", "gemini"] {
+            assert_eq!(store.load(p), None, "{p}");
+        }
+        assert_eq!(
+            keys.held_caption().as_deref(),
+            Some("delete of openai refused.")
+        );
     }
 
     #[test]
