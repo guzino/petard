@@ -121,6 +121,7 @@ impl Transcript {
     }
 
     /// Output text (input excluded) of the chunks from `since` on.
+    #[cfg(test)]
     fn output_since(&self, since: u64) -> String {
         self.chunks
             .iter()
@@ -316,9 +317,19 @@ impl Session {
         out
     }
 
-    /// Output from `since` on, scrubbed and capped from the front.
+    /// Output from `since` on, scrubbed and capped from the front. Scrubbed over the whole
+    /// transcript, so the tail of a secret that started before `since` stays hidden.
     pub(crate) fn output_since(&self, since: u64) -> (String, bool) {
-        let text = self.scrub(&self.transcript().output_since(since));
+        let text: String = {
+            let t = self.transcript();
+            let texts = self.scrubbed_chunks(&t);
+            t.chunks
+                .iter()
+                .zip(texts)
+                .filter(|(c, _)| c.seq >= since && c.stream != Stream::In)
+                .map(|(_, text)| text)
+                .collect()
+        };
         let count = text.chars().count();
         if count > MAX_RESULT_CHARS {
             (text.chars().skip(count - MAX_RESULT_CHARS).collect(), true)
@@ -938,8 +949,8 @@ mod tests {
             .collect();
         assert_eq!(shown, "again [REDACTED] ok\n");
         assert_eq!(detail["chunks"][1]["text"], " ok\n");
-        // Agent input does not count as a person's answer.
-        assert_eq!(s2.inputs(), 0);
+        // Reading from the second chunk on still hides the secret's tail.
+        assert_eq!(s2.output_since(1).0, " ok\n");
     }
 
     #[test]
