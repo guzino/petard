@@ -59,6 +59,10 @@ pub struct FactsLiveShared {
     pub tools_override: Option<Vec<ToolEntryDto>>,
     pub inflight_tools: bool,
     pub tools_fetched: bool,
+    /// `GET /facts/mcp/servers`, fetched with the tool catalog (#165).
+    pub mcp_runs: Option<Vec<super::model::McpRunDto>>,
+    /// Servers with a Start or Stop on its way, by name.
+    pub mcp_pending: HashSet<String>,
     pub pending_refresh: bool,
     pub latest_ws_epoch: u64,
     pub last_endpoint_gen: u64,
@@ -86,6 +90,7 @@ impl FactsLiveShared {
             self.compiled = None;
             self.tools_override = None;
             self.tools_fetched = false;
+            self.mcp_runs = None;
             self.latest_ws_epoch = ev.scan_epoch;
             self.pending_refresh = true;
             return true;
@@ -136,6 +141,13 @@ impl FactsLiveShared {
                 idx.tools = tools.clone();
             }
         }
+        match &self.mcp_runs {
+            Some(runs) => super::model::apply_mcp_runs(&mut idx, runs),
+            None => super::model::add_running_orphans(&mut idx),
+        }
+        for m in &mut idx.mcp_servers {
+            m.pending = self.mcp_pending.contains(&m.name);
+        }
         Some(idx)
     }
 
@@ -166,6 +178,34 @@ pub fn push_ws_event(v: &serde_json::Value) -> bool {
         q.push(ev);
     }
     true
+}
+
+/// The toast after a Start or Stop, read from the servers view the host answered with.
+fn mcp_toast(
+    name: &str,
+    rel_path: &str,
+    enabled: bool,
+    runs: &[super::model::McpRunDto],
+) -> (String, bool) {
+    if !enabled {
+        return (format!("Stopped {name}"), false);
+    }
+    let orphan = rel_path.starts_with('(');
+    let this = runs
+        .iter()
+        .find(|r| r.name == name && (orphan || r.rel_path == rel_path));
+    match this {
+        Some(r) if r.started => {
+            let n = r.tools.len();
+            let noun = if n == 1 { "tool" } else { "tools" };
+            (format!("Started {name}: {n} {noun}"), false)
+        }
+        _ if runs.iter().any(|r| r.name == name && r.started) => (
+            format!("{name} from another config already runs; stop it first"),
+            true,
+        ),
+        _ => (format!("{name} did not start"), true),
+    }
 }
 
 pub struct FactsLiveFeed {
@@ -493,12 +533,55 @@ impl FactsLiveFeed {
             "tools",
             Box::new(move || {
                 let res = api::fetch_tools(api.as_ref());
+                let runs = api::fetch_mcp_servers(api.as_ref()).ok();
                 if let Ok(mut s) = shared.lock() {
                     s.inflight_tools = false;
                     s.tools_fetched = true;
                     if let Ok(tools) = res {
                         s.tools_override = Some(tools);
                     }
+                    s.mcp_runs = runs;
+                }
+                Self::wake(&repaint);
+            }),
+        );
+    }
+
+    /// Non-blocking start or stop of a project MCP server (#165); the tool catalog is
+    /// fetched again after.
+    pub fn set_mcp_server(&self, name: &str, rel_path: &str, fingerprint: &str, enabled: bool) {
+        let (name, rel_path, fingerprint) = (
+            name.to_string(),
+            rel_path.to_string(),
+            fingerprint.to_string(),
+        );
+        // One request per server at a time: a second click waits for the first reply.
+        if !self.with(|s| s.mcp_pending.insert(name.clone())) {
+            return;
+        }
+        let api = Arc::clone(&self.api);
+        let shared = Arc::clone(&self.shared);
+        let repaint = self.repaint.clone();
+        self.spawn(
+            "mcp-server",
+            Box::new(move || {
+                let res =
+                    api::set_mcp_server(api.as_ref(), &name, &rel_path, &fingerprint, enabled);
+                if let Ok(mut s) = shared.lock() {
+                    s.mcp_pending.remove(&name);
+                    s.tools_fetched = false;
+                    if matches!(&res, Err(e) if e.message().contains("changed since")) {
+                        // The config changed after the person looked: show it again.
+                        s.index = None;
+                    }
+                    s.pending_toast = Some(match res {
+                        Ok(runs) => {
+                            let toast = mcp_toast(&name, &rel_path, enabled, &runs);
+                            s.mcp_runs = Some(runs);
+                            toast
+                        }
+                        Err(e) => (format!("{name}: {}", e.message()), true),
+                    });
                 }
                 Self::wake(&repaint);
             }),

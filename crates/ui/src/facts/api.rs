@@ -7,13 +7,16 @@
 
 use super::model::{
     CompiledFactsDto, DeleteItemReply, FactItemDto, FactItemReply, FactsIndexDto, FactsIndexReply,
-    ToolEntryDto, ToolToggleReply, ToolsCatalogReply,
+    McpRunDto, McpServersReply, ToolEntryDto, ToolToggleReply, ToolsCatalogReply,
 };
 use serde::Deserialize;
 use serde_json::Value;
 use std::time::Duration;
 
 const REQUEST_TIMEOUT: Duration = Duration::from_millis(2500);
+/// Starting an MCP server may take the host up to 20 s (`npx`/`uvx` fetch packages); the UI
+/// waits a little longer so the reply, not a timeout, says how it went (#165).
+const SLOW_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 
 #[derive(Debug, Clone, Default, Deserialize)]
 struct ErrorDto {
@@ -67,6 +70,10 @@ impl FactsApiError {
 pub trait FactsApi: Send + Sync + 'static {
     fn get(&self, path: &str) -> Result<(u16, String), String>;
     fn post(&self, path: &str, body: &Value) -> Result<(u16, String), String>;
+    /// A `POST` the host may take long to answer (an MCP server start).
+    fn post_slow(&self, path: &str, body: &Value) -> Result<(u16, String), String> {
+        self.post(path, body)
+    }
     fn put(&self, path: &str, body: &Value) -> Result<(u16, String), String>;
     fn patch(&self, path: &str, body: &Value) -> Result<(u16, String), String>;
     fn delete(&self, path: &str) -> Result<(u16, String), String>;
@@ -83,6 +90,11 @@ impl FactsApi for UreqFactsApi {
 
     fn post(&self, path: &str, body: &Value) -> Result<(u16, String), String> {
         let req = ureq::post(&crate::endpoints::surface(path)).timeout(REQUEST_TIMEOUT);
+        finish(req.send_json(body.clone()))
+    }
+
+    fn post_slow(&self, path: &str, body: &Value) -> Result<(u16, String), String> {
+        let req = ureq::post(&crate::endpoints::surface(path)).timeout(SLOW_REQUEST_TIMEOUT);
         finish(req.send_json(body.clone()))
     }
 
@@ -373,6 +385,43 @@ pub fn fetch_tools(api: &dyn FactsApi) -> Result<Vec<ToolEntryDto>, FactsApiErro
     let reply: ToolsCatalogReply =
         serde_json::from_str(&body).map_err(|e| FactsApiError::Parse(e.to_string()))?;
     Ok(reply.tools)
+}
+
+/// `GET /api/facts/mcp/servers` (#165): which servers run, per config file.
+pub fn fetch_mcp_servers(api: &dyn FactsApi) -> Result<Vec<McpRunDto>, FactsApiError> {
+    let (status, body) = api
+        .get("/api/facts/mcp/servers")
+        .map_err(FactsApiError::Offline)?;
+    if status != 200 {
+        return Err(classify_error(status, &body));
+    }
+    let reply: McpServersReply =
+        serde_json::from_str(&body).map_err(|e| FactsApiError::Parse(e.to_string()))?;
+    Ok(reply.servers)
+}
+
+/// `POST /api/facts/mcp/servers/{name}` with `{ "enabled", "fingerprint", "rel_path"? }`
+/// (#165): a person starts or stops a project MCP server. Returns the servers view after.
+pub fn set_mcp_server(
+    api: &dyn FactsApi,
+    name: &str,
+    rel_path: &str,
+    fingerprint: &str,
+    enabled: bool,
+) -> Result<Vec<McpRunDto>, FactsApiError> {
+    let path = format!("/api/facts/mcp/servers/{}", percent_encode_segment(name));
+    let mut payload = serde_json::json!({ "enabled": enabled, "fingerprint": fingerprint });
+    if !rel_path.starts_with('(') {
+        payload["rel_path"] = serde_json::json!(rel_path);
+    }
+    let (status, body) = api
+        .post_slow(&path, &payload)
+        .map_err(FactsApiError::Offline)?;
+    if !(200..300).contains(&status) {
+        return Err(classify_error(status, &body));
+    }
+    let reply: McpServersReply = serde_json::from_str(&body).unwrap_or_default();
+    Ok(reply.servers)
 }
 
 /// `PATCH /api/facts/tools/{percent_encoded_id}` with `{ "attached": bool }` (H5 tool attach toggle).

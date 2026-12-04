@@ -443,8 +443,8 @@ impl DetectedFileDto {
     }
 }
 
-/// Display-only external MCP server parsed from repo IDE config (`.cursor/mcp.json`, ...).
-/// Never started by Petard; only env variable names (`env_keys`) are ever transmitted.
+/// External MCP server parsed from repo IDE config (`.cursor/mcp.json`, ...). Petard starts
+/// one only when a person asks (#165); only env variable names (`env_keys`) are ever sent.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct McpServerEntryDto {
     pub id: String,
@@ -466,6 +466,81 @@ pub struct McpServerEntryDto {
     pub env_keys: Vec<String>,
     #[serde(default)]
     pub health: String,
+    /// What would run (host `Spec::fingerprint`); a start sends it back, so the host runs
+    /// only the config the person saw (#165).
+    #[serde(default)]
+    pub fingerprint: String,
+    /// A Start or Stop is on its way (UI only): the button waits for the reply.
+    #[serde(skip)]
+    pub pending: bool,
+}
+
+/// One row of `GET /facts/mcp/servers` (#165): whether a server from one config file runs.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+pub struct McpRunDto {
+    #[serde(default)]
+    pub name: String,
+    #[serde(default)]
+    pub rel_path: String,
+    #[serde(default)]
+    pub started: bool,
+    #[serde(default)]
+    pub in_config: bool,
+    /// `not_started`, `running` or `error`.
+    #[serde(default)]
+    pub health: String,
+    #[serde(default)]
+    pub tools: Vec<String>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct McpServersReply {
+    #[serde(default)]
+    pub servers: Vec<McpRunDto>,
+}
+
+/// Applies the host's per-config run state to the listed servers, so a server name used in
+/// two configs shows Running only on the one that was started, and lists running servers
+/// whose config entry is gone.
+pub fn apply_mcp_runs(idx: &mut FactsIndexDto, runs: &[McpRunDto]) {
+    for m in &mut idx.mcp_servers {
+        let run = runs
+            .iter()
+            .find(|r| r.in_config && r.name == m.name && r.rel_path == m.rel_path);
+        m.health = run.map_or("not_started", |r| r.health.as_str()).to_string();
+    }
+    for r in runs.iter().filter(|r| r.started && !r.in_config) {
+        idx.mcp_servers.push(McpServerEntryDto {
+            id: format!("mcp:running:{}", r.name),
+            name: r.name.clone(),
+            rel_path: "(no longer in the config)".into(),
+            transport: "stdio".into(),
+            health: r.health.clone(),
+            ..Default::default()
+        });
+    }
+}
+
+/// A running server whose config entry was renamed or removed still has a catalog entry
+/// (`tool:mcp:<name>`, attached): list it as a server so it can be seen and stopped.
+pub fn add_running_orphans(idx: &mut FactsIndexDto) {
+    let orphans: Vec<McpServerEntryDto> = idx
+        .tools
+        .iter()
+        .filter(|t| t.provider == ToolProvider::Mcp && t.attached)
+        .filter_map(|t| t.id.strip_prefix("tool:mcp:"))
+        .filter(|name| !name.starts_with("mcp__"))
+        .filter(|name| !idx.mcp_servers.iter().any(|m| m.name == *name))
+        .map(|name| McpServerEntryDto {
+            id: format!("mcp:running:{name}"),
+            name: name.to_string(),
+            rel_path: "(no longer in the config)".into(),
+            transport: "stdio".into(),
+            health: "running".into(),
+            ..Default::default()
+        })
+        .collect();
+    idx.mcp_servers.extend(orphans);
 }
 
 impl McpServerEntryDto {
@@ -509,7 +584,7 @@ impl ToolHealth {
             Self::Ready => "Ready",
             Self::Degraded => "Degraded",
             Self::Offline => "Offline",
-            Self::ExternalOnly => "Display-only",
+            Self::ExternalOnly => "Not started",
         }
     }
 }

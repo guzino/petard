@@ -173,7 +173,7 @@ pub fn draw_center_detail(
                 }
                 Some(FactsSelection::McpServer(id)) => {
                     if let Some(mcp) = index.mcp_servers.iter().find(|m| m.id == id) {
-                        draw_mcp_server_detail(ui, t, mcp);
+                        draw_mcp_server_detail(ui, t, mcp, &index.tools, actions);
                         if inline_inspector {
                             ui.add_space(10.0);
                             draw_inline_inspector_card(ui, t, |ui| {
@@ -819,7 +819,7 @@ fn draw_item_inspector(ui: &mut Ui, t: &Tokens, index: &FactsIndexDto, item: &Fa
 }
 
 fn draw_mcp_inspector(ui: &mut Ui, t: &Tokens, mcp: &McpServerEntryDto) {
-    inspector_heading(ui, t, "MCP SERVER (DISPLAY-ONLY)");
+    inspector_heading(ui, t, "MCP SERVER");
     inspector_kv(ui, t, "Name", &mcp.name, true);
     inspector_kv(ui, t, "Origin", mcp.origin.badge(), false);
     inspector_kv(ui, t, "Config", &mcp.rel_path, true);

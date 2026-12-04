@@ -159,6 +159,14 @@ pub enum FactsAction {
         id: String,
         attached: bool,
     },
+    /// A person starts or stops a project MCP server (#165).
+    SetMcpServer {
+        name: String,
+        rel_path: String,
+        /// The config the person was shown (`McpServerEntryDto::fingerprint`).
+        fingerprint: String,
+        enabled: bool,
+    },
     OpenCompiledPreview,
     RefreshCompiledPreview,
     CloseCompiledPreview,
@@ -717,6 +725,16 @@ pub fn draw_facts_panel_live(
                     feed.toggle_tool_attach(&id, attached);
                 }
             }
+            FactsAction::SetMcpServer {
+                name,
+                rel_path,
+                fingerprint,
+                enabled,
+            } => {
+                if let Some(feed) = live {
+                    feed.set_mcp_server(&name, &rel_path, &fingerprint, enabled);
+                }
+            }
             FactsAction::Rescan => {
                 if let Some(feed) = live {
                     feed.rescan();
@@ -1165,6 +1183,10 @@ mod tests {
 
         fn post(&self, path: &str, body: &Value) -> Result<(u16, String), String> {
             self.answer("POST", path, Some(body.clone()))
+        }
+
+        fn post_slow(&self, path: &str, body: &Value) -> Result<(u16, String), String> {
+            self.answer("POST(slow)", path, Some(body.clone()))
         }
 
         fn put(&self, path: &str, body: &Value) -> Result<(u16, String), String> {
@@ -1897,6 +1919,97 @@ mod tests {
         );
     }
 
+    /// #165: Start waits on the slow transport, one request per server at a time, and the
+    /// host's per-config view decides which row runs when two configs share a name.
+    #[test]
+    fn mcp_start_is_one_slow_request_and_runs_show_per_config() {
+        let mock = Arc::new(MockFactsApi::default());
+        let feed = FactsLiveFeed::new(mock.clone(), Spawner::Inline, None, "proj-mcp".into());
+        let entry = |rel_path: &str| super::model::McpServerEntryDto {
+            id: format!("mcp:{rel_path}:github"),
+            name: "github".into(),
+            rel_path: rel_path.into(),
+            transport: "stdio".into(),
+            command: Some("npx".into()),
+            fingerprint: "00112233aabbccdd".into(),
+            health: "not_connected".into(),
+            ..Default::default()
+        };
+        feed.with(|s| {
+            s.index = Some(FactsIndexDto {
+                project_id: "proj-mcp".into(),
+                mcp_servers: vec![entry(".cursor/mcp.json"), entry(".mcp.json")],
+                ..Default::default()
+            })
+        });
+        let servers = |cursor_runs: bool| {
+            json!({ "ok": true, "servers": [
+                { "name": "github", "rel_path": ".cursor/mcp.json", "in_config": true,
+                  "started": cursor_runs,
+                  "health": if cursor_runs { "running" } else { "not_started" },
+                  "tools": if cursor_runs { json!(["search_code"]) } else { json!([]) } },
+                { "name": "github", "rel_path": ".mcp.json", "in_config": true,
+                  "started": false, "health": "not_started", "tools": [] }
+            ]})
+            .to_string()
+        };
+
+        // A click while a request is on its way sends nothing and the row says it waits.
+        feed.with(|s| s.mcp_pending.insert("github".into()));
+        feed.set_mcp_server("github", ".cursor/mcp.json", "00112233aabbccdd", true);
+        assert!(mock.calls.lock().unwrap().is_empty());
+        let idx = feed.with(|s| s.merged_index()).unwrap();
+        assert!(idx.mcp_servers.iter().all(|m| m.pending));
+        feed.with(|s| s.mcp_pending.clear());
+
+        mock.reply("/api/facts/mcp/servers/github", 200, &servers(true));
+        feed.set_mcp_server("github", ".cursor/mcp.json", "00112233aabbccdd", true);
+        let calls = mock.calls.lock().unwrap().clone();
+        assert_eq!(
+            calls,
+            [(
+                "POST(slow)".to_string(),
+                "/api/facts/mcp/servers/github".to_string(),
+                Some(json!({
+                    "enabled": true,
+                    "fingerprint": "00112233aabbccdd",
+                    "rel_path": ".cursor/mcp.json"
+                }))
+            )]
+        );
+        assert_eq!(
+            feed.take_toast(),
+            Some(("Started github: 1 tool".to_string(), false))
+        );
+        let idx = feed.with(|s| s.merged_index()).unwrap();
+        let states: Vec<_> = idx
+            .mcp_servers
+            .iter()
+            .map(|m| {
+                (
+                    m.rel_path.as_str(),
+                    tools::mcp_server_state(m, &idx.tools).0,
+                    m.pending,
+                )
+            })
+            .collect();
+        assert_eq!(
+            states,
+            [
+                (".cursor/mcp.json", tools::McpServerState::Running, false),
+                (".mcp.json", tools::McpServerState::NotStarted, false),
+            ],
+            "only the config that was started runs"
+        );
+
+        // Start on the other config: the host keeps the running one, and the toast says so.
+        mock.reply("/api/facts/mcp/servers/github", 200, &servers(true));
+        feed.set_mcp_server("github", ".mcp.json", "00112233aabbccdd", true);
+        let (msg, is_err) = feed.take_toast().unwrap();
+        assert!(is_err && msg.contains("another config"), "{msg}");
+        assert!(feed.with(|s| s.mcp_pending.is_empty()));
+    }
+
     #[test]
     fn tools_catalog_and_attach_toggle_contract_with_404_fallback() {
         let mock = Arc::new(MockFactsApi::default());
@@ -1975,7 +2088,14 @@ mod tests {
                 .is_some_and(|t| t.attached)
         }));
 
-        let calls = mock.calls.lock().unwrap().clone();
+        let calls: Vec<_> = mock
+            .calls
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|c| c.1 != "/api/facts/mcp/servers")
+            .cloned()
+            .collect();
         assert_eq!(calls[0], ("GET".into(), "/api/facts/tools".into(), None));
         assert_eq!(
             calls[1],

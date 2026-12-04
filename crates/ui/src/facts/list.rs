@@ -171,6 +171,13 @@ pub fn draw_index_list(
                     let tools: Vec<&ToolEntryDto> = index
                         .tools
                         .iter()
+                        // A server's own catalog entry is drawn as its server row below.
+                        .filter(|tool| {
+                            !index
+                                .mcp_servers
+                                .iter()
+                                .any(|m| tool.id == format!("tool:mcp:{}", m.name))
+                        })
                         .filter(|tool| {
                             tool_passes_filters(
                                 tool,
@@ -228,7 +235,7 @@ pub fn draw_index_list(
                                 &state.selected,
                                 Some(FactsSelection::McpServer(id)) if id == &mcp.id
                             );
-                            let resp = draw_mcp_row(ui, t, mcp, selected);
+                            let resp = draw_mcp_row(ui, t, mcp, &index.tools, selected);
                             let sel = FactsSelection::McpServer(mcp.id.clone());
                             if resp.clicked() {
                                 state.selected = Some(sel.clone());
@@ -891,8 +898,19 @@ fn draw_mcp_row(
     ui: &mut Ui,
     t: &Tokens,
     mcp: &McpServerEntryDto,
+    tools: &[ToolEntryDto],
     selected: bool,
 ) -> egui::Response {
+    use crate::facts::tools::{mcp_server_startable, mcp_server_state, McpServerState};
+    let (state, own) = mcp_server_state(mcp, tools);
+    let (dot, status) = match state {
+        McpServerState::Running => (t.ok, format!("running, {} tools", own.len())),
+        McpServerState::Failing => (t.amber, "last call failed".to_string()),
+        McpServerState::NotStarted if mcp_server_startable(mcp) => {
+            (t.muted, "not started".to_string())
+        }
+        McpServerState::NotStarted => (t.muted, "listed only".to_string()),
+    };
     let width = ui.available_width().max(120.0);
     let (rect, resp) = ui.allocate_exact_size(Vec2::new(width, ROW_H), Sense::click());
     crate::shell::paint_row_focus(ui, &resp);
@@ -902,7 +920,7 @@ fn draw_mcp_row(
         p.circle_filled(
             Pos2::new(rect.left() + 13.0, rect.center().y - 5.5),
             3.0,
-            t.amber,
+            dot,
         );
         let badge_w = paint_trailing_pill(p, t, rect, "MCP", false);
         let label_x = rect.left() + 23.0;
@@ -914,7 +932,7 @@ fn draw_mcp_row(
             FontId::monospace(11.5),
             t.ink,
         );
-        let sub = format!("{} - display-only", mcp.origin.badge());
+        let sub = format!("{} - {status}", mcp.origin.badge());
         p.text(
             Pos2::new(label_x, rect.center().y + 7.5),
             Align2::LEFT_CENTER,
