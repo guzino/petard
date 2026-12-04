@@ -4993,6 +4993,11 @@ async fn context_sections_match_the_request_a_turn_sends() {
     let mut st = HostState::new(control, std::env::temp_dir(), model_cfg.clone());
     st.surface_url = surface_url;
     st.project = Some(c0_chat_project("context-view"));
+    // A started external MCP server (#165): its tools are sent and counted on their own row.
+    st.mcp_ext.project_id = Some("context-view".into());
+    st.mcp_ext
+        .servers
+        .insert("gh".into(), crate::mcp_ext::fake_server("gh").await);
     let state = Arc::new(Mutex::new(st));
     let wait_turns = |n: u64| {
         let state = Arc::clone(&state);
@@ -5056,6 +5061,13 @@ async fn context_sections_match_the_request_a_turn_sends() {
         got.sort_unstable();
         assert_eq!(want, got, "turn {i}: tools");
     }
+    assert!(
+        seen[0]
+            .tools
+            .iter()
+            .any(|t| t.0 == "mcp__gh__search_code" && t.1 == "external"),
+        "external tools are listed under their own provider"
+    );
     assert_eq!(
         seen[0].messages, 0,
         "nothing to replay before the first turn"
@@ -5073,6 +5085,13 @@ async fn context_sections_match_the_request_a_turn_sends() {
         .sum();
     assert_eq!(sum, body["used_tokens"].as_i64().unwrap(), "{body}");
     assert_eq!(body["measured"], false);
+    let external = body["rows"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["id"] == "external_tools")
+        .expect("an External MCP tools row");
+    assert!(external["tokens"].as_i64().unwrap() > 0, "{body}");
 
     // With a measured request size, a Calibration row takes the gap.
     state.lock().await.last_prompt_tokens = Some(9_000);
