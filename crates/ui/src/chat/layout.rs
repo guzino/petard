@@ -22,7 +22,8 @@ pub const COMPOSER_MAX_ROWS: usize = 8;
 /// Composer never takes more than this share of the page height.
 pub const COMPOSER_MAX_FRAC: f32 = 0.45;
 pub const COMPOSER_PAD_TOP: f32 = 8.0;
-pub const COMPOSER_SHELF_H: f32 = 24.0;
+/// Fits the 27 pt Commands button, the same size as the toolbar's Attach button.
+pub const COMPOSER_SHELF_H: f32 = 27.0;
 pub const COMPOSER_SHELF_GAP: f32 = 8.0;
 pub const COMPOSER_WELL_PAD_V: f32 = 16.0;
 pub const COMPOSER_TEXT_GAP: f32 = 8.0;
@@ -34,6 +35,8 @@ pub const COMPOSER_PAD_BOTTOM: f32 = 8.0;
 pub const PAGE_PAD: f32 = 0.0;
 /// Space between the stream and the composer dock content.
 pub const DOCK_GAP: f32 = 8.0;
+/// Space under the composer, between it and the bottom of the page island.
+pub const DOCK_BOTTOM_PAD: f32 = 24.0;
 /// One-line notice under the composer (declined queue/steer, export copied).
 pub const NOTICE_H: f32 = 18.0;
 /// Within this many points of the end, the stream counts as pinned to the bottom.

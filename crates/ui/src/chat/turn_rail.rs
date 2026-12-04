@@ -32,6 +32,43 @@ const PREVIEW_W: f32 = 256.0;
 /// Duration of the violet turn-highlight flash after jumping to a turn.
 pub const TURN_FLASH_DURATION: Duration = Duration::from_millis(900);
 
+/// Neutral ink for the rail's structure (lens, its edge, turn bars, user ticks). Colour is
+/// kept for meaning only: error (rose), pass (green), live (amber), a proposed change (violet).
+const RAIL_INK: Color32 = palette::TEXT_SECONDARY;
+
+/// `RAIL_INK` at `alpha` (0..=255).
+fn rail_ink(alpha: u8) -> Color32 {
+    Color32::from_rgba_unmultiplied(RAIL_INK.r(), RAIL_INK.g(), RAIL_INK.b(), alpha)
+}
+
+/// Fill of an assistant turn's bar: violet only when the turn proposed a change.
+pub(crate) fn turn_bar_color(active: bool, has_diff: bool) -> Color32 {
+    match (has_diff, active) {
+        (true, true) => palette::VIOLET_TEXT,
+        (true, false) => Color32::from_rgba_unmultiplied(0x7C, 0x4D, 0xFF, 118),
+        (false, true) => rail_ink(150),
+        (false, false) => rail_ink(44),
+    }
+}
+
+/// Fill of a user turn's tick.
+pub(crate) fn user_tick_color(active: bool) -> Color32 {
+    if active {
+        palette::TEXT_PRIMARY
+    } else {
+        rail_ink(110)
+    }
+}
+
+/// Viewport lens fill and its right-edge indicator.
+pub(crate) fn lens_colors(hovered: bool) -> (Color32, Color32) {
+    if hovered {
+        (rail_ink(34), rail_ink(170))
+    } else {
+        (rail_ink(20), rail_ink(110))
+    }
+}
+
 /// One turn's semantic metadata mapped onto the rail.
 #[derive(Clone, Debug, PartialEq)]
 pub struct TurnRailEntry {
@@ -287,26 +324,18 @@ pub fn show_turn_rail(
                 ),
                 Vec2::new((track_inner.width() - 3.0).max(4.0), tick_h),
             );
-            let col = if active {
-                palette::TEAL_TEXT
-            } else {
-                Color32::from_rgba_unmultiplied(0x5E, 0xEA, 0xD4, 184)
-            };
-            painter.rect_filled(tick_rect, CornerRadius::same(2), col);
+            painter.rect_filled(tick_rect, CornerRadius::same(2), user_tick_color(active));
         } else {
             let bar_h = (y1 - y0).max(6.0).min(track_inner.bottom() - y0);
             let bar_rect = Rect::from_min_size(
                 Pos2::new(track_inner.left() + 2.0, y0),
                 Vec2::new(3.0, bar_h.max(3.0)),
             );
-            let col = if active {
-                palette::VIOLET_TEXT
-            } else if entry.has_diff {
-                Color32::from_rgba_unmultiplied(0x7C, 0x4D, 0xFF, 118)
-            } else {
-                Color32::from_rgba_unmultiplied(0x98, 0xA0, 0xB5, 44)
-            };
-            painter.rect_filled(bar_rect, CornerRadius::same(2), col);
+            painter.rect_filled(
+                bar_rect,
+                CornerRadius::same(2),
+                turn_bar_color(active, entry.has_diff),
+            );
 
             // Right-aligned semantic pips rendered independently (matching HTML Turn 3 & 4):
             // err (rose, mid-upper turn), ok (green, lower turn), live (pulsing amber, bottom).
@@ -344,13 +373,9 @@ pub fn show_turn_rail(
         }
     }
 
-    // 6. Paint translucent violet viewport lens + crisp right-edge indicator.
-    let lens_alpha = if track_hovered { 62 } else { 38 };
-    painter.rect_filled(
-        lens_rect,
-        CornerRadius::same(8),
-        Color32::from_rgba_unmultiplied(0x7C, 0x4D, 0xFF, lens_alpha),
-    );
+    // 6. Paint the translucent grey viewport lens + crisp right-edge indicator.
+    let (lens_fill, edge_col) = lens_colors(track_hovered);
+    painter.rect_filled(lens_rect, CornerRadius::same(8), lens_fill);
     let edge_bar = Rect::from_min_max(
         Pos2::new(lens_rect.right() - 3.5, lens_rect.top() + 4.0),
         Pos2::new(
@@ -358,16 +383,6 @@ pub fn show_turn_rail(
             (lens_rect.bottom() - 4.0).max(lens_rect.top() + 8.0),
         ),
     );
-    let edge_col = if track_hovered {
-        palette::VIOLET_TEXT
-    } else {
-        Color32::from_rgba_unmultiplied(
-            palette::VIOLET_TEXT.r(),
-            palette::VIOLET_TEXT.g(),
-            palette::VIOLET_TEXT.b(),
-            184,
-        )
-    };
     painter.rect_filled(edge_bar, CornerRadius::same(2), edge_col);
 
     // 7. Hover preview card (256 pt borderless floating card to the left of the rail).
@@ -404,7 +419,7 @@ fn paint_step_button(ui: &mut Ui, rect: Rect, up: bool, tip: &str) -> bool {
             palette::SURFACE_1
         };
         let fg = if hovered {
-            palette::VIOLET_TEXT
+            palette::TEXT_HEADING
         } else {
             palette::TEXT_MUTED
         };
@@ -587,6 +602,29 @@ pub fn step_user_turn(entries: &[TurnRailEntry], scroll_offset: f32, dir: i32) -
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn is_grey(c: Color32) -> bool {
+        let [r, g, b, _] = c.to_srgba_unmultiplied();
+        let (lo, hi) = (r.min(g).min(b), r.max(g).max(b));
+        hi - lo <= 0x20
+    }
+
+    #[test]
+    fn rail_structure_is_grey_and_colour_only_marks_meaning() {
+        for hovered in [false, true] {
+            let (lens, edge) = lens_colors(hovered);
+            assert!(is_grey(lens) && is_grey(edge), "lens stays grey");
+            assert!(lens.a() < 64, "lens stays see-through");
+        }
+        for active in [false, true] {
+            assert!(is_grey(user_tick_color(active)));
+            assert!(is_grey(turn_bar_color(active, false)));
+            assert!(
+                !is_grey(turn_bar_color(active, true)),
+                "a proposed change stays violet"
+            );
+        }
+    }
 
     fn sample_entries() -> Vec<TurnRailEntry> {
         vec![

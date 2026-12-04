@@ -43,6 +43,8 @@ pub const TEXT_HEADING: Color32 = Color32::from_rgb(0xF0, 0xF2, 0xF8);
 pub const TEXT_PRIMARY: Color32 = Color32::from_rgb(0xD9, 0xDD, 0xE8);
 pub const TEXT_SECONDARY: Color32 = Color32::from_rgb(0x98, 0xA0, 0xB5);
 pub const TEXT_MUTED: Color32 = Color32::from_rgb(0x5C, 0x63, 0x7A);
+/// Placeholder text in empty inputs: a step below `TEXT_MUTED`, present but quiet.
+pub const TEXT_PLACEHOLDER: Color32 = Color32::from_rgb(0x41, 0x47, 0x5A);
 pub const CODE_TEXT: Color32 = Color32::from_rgb(0xCB, 0xD5, 0xE1);
 /// Subtle circular bullet dot in editorial prose lists (`#737B92`).
 pub const BULLET_DOT: Color32 = Color32::from_rgb(0x73, 0x7B, 0x92);
@@ -140,6 +142,8 @@ pub enum GlyphIcon {
     Edit,
     /// Circular arrow (`Retry`: run the last prompt again).
     Retry,
+    /// Forward slash (`/` commands).
+    Slash,
 }
 
 /// Paint a crisp geometric `GlyphIcon` centered at `c` (roughly 10×10 pt visual bounds).
@@ -320,6 +324,9 @@ pub fn paint_glyph_icon(p: &Painter, c: Pos2, icon: GlyphIcon, color: Color32) {
                 ],
                 s,
             ));
+        }
+        GlyphIcon::Slash => {
+            p.line_segment([c + Vec2::new(2.4, -4.6), c + Vec2::new(-2.4, 4.6)], s);
         }
         GlyphIcon::Retry => {
             // Three-quarter circle, open at the top right, with its arrowhead.

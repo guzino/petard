@@ -327,7 +327,7 @@ pub fn draw_agents_page(
     view.stream.live_agents = page.run.map(|r| r.agents.clone()).unwrap_or_default();
     view.stream.active_model_label = page.model_label.clone();
 
-    let dock_h = (gate_h + queue_h + composer_total_h + notice_h + layout::DOCK_GAP + 12.0)
+    let dock_h = (gate_h + queue_h + composer_total_h + notice_h + layout::DOCK_GAP + layout::DOCK_BOTTOM_PAD)
         .min((page_h - layout::STREAM_MIN_H).max(0.0));
     let stream_h = (page_h - dock_h).max(layout::STREAM_MIN_H);
     let stream_region = egui::Rect::from_min_size(content.min, Vec2::new(page_w, stream_h));
@@ -608,10 +608,11 @@ pub fn draw_agents_page(
                         has_project: chat.has_active_project(),
                         provider_ready: chat.provider_ready,
                     };
+                    let view_h = ui.available_height();
                     let act = egui::ScrollArea::vertical()
                         .id_salt(("agents_welcome", &view.active_tab_id))
                         .auto_shrink([false, false])
-                        .show(ui, |ui| welcome::show(ui, t, &wm, col_w))
+                        .show(ui, |ui| welcome::show(ui, t, &wm, col_w, view_h))
                         .inner;
                     match act {
                         Some(welcome::WelcomeAction::Fill(text)) => {
@@ -822,6 +823,11 @@ pub fn draw_agents_page(
             tier,
             mentions: &page.mentions,
             workspace_root: ws_root.as_deref(),
+            quick: chat
+                .project
+                .as_ref()
+                .map(|p| composer::QuickActions::for_project(&p.kind, &p.toolchain))
+                .unwrap_or_default(),
         };
         let mut out = composer::ComposerOutput::default();
         centered(ui, &mut |ui| {
@@ -1640,6 +1646,7 @@ mod tests {
                     name: "petard-mem-challenge".into(),
                     kind: kind.into(),
                     mount_status: "ready".into(),
+                    toolchain: String::new(),
                 });
                 if !with_conversation {
                     chat.messages.clear();
@@ -1683,6 +1690,7 @@ mod tests {
                 name: "sandbox".into(),
                 kind: "chat".into(),
                 mount_status: "ready".into(),
+                toolchain: String::new(),
             }),
             messages: vec![
                 client::ChatMessage::local("user", "why did it stop?"),
