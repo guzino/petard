@@ -2064,6 +2064,12 @@ fn longest_backtick_run(text: &str) -> usize {
     text.split(|c| c != '`').map(str::len).max().unwrap_or(0)
 }
 
+/// A human review decision in the thread (`status: review`): Reject feedback (role user)
+/// or an Approve note (role system). A rewind never cuts one out.
+fn is_review_record(m: &ChatMessage) -> bool {
+    m.status.as_deref() == Some("review")
+}
+
 /// A prompt that Retry or edit-and-resend may rewind to: one the user wrote to the primary
 /// agent: not a steer, and not review feedback (`status: review`), which
 /// also arrives as a user message but belongs to the review loop.
@@ -2097,11 +2103,7 @@ async fn handle_chat_post(state: &Arc<Mutex<HostState>>, body: &Value) -> (u16, 
                 .filter(|&i| is_rewind_target(&st.chat[i]));
             // Review feedback after the prompt is a human gate's record: a rewind must not
             // cut it out of the thread.
-            if at.is_some_and(|at| {
-                st.chat[at + 1..]
-                    .iter()
-                    .any(|m| m.role == "user" && m.status.as_deref() == Some("review"))
-            }) {
+            if at.is_some_and(|at| st.chat[at + 1..].iter().any(is_review_record)) {
                 return (
                     409,
                     json!({ "ok": false, "error": "rewind_past_review", "rewind_to": id }),
@@ -2260,11 +2262,7 @@ async fn handle_chat_post(state: &Arc<Mutex<HostState>>, body: &Value) -> (u16, 
         None => Vec::new(),
         Some(id) => match st.chat.iter().position(|m| m.id == id) {
             // Feedback can land between the first check and here: check again under this lock.
-            Some(at)
-                if st.chat[at + 1..]
-                    .iter()
-                    .any(|m| m.role == "user" && m.status.as_deref() == Some("review")) =>
-            {
+            Some(at) if st.chat[at + 1..].iter().any(is_review_record) => {
                 return (
                     409,
                     json!({ "ok": false, "error": "rewind_past_review", "rewind_to": id }),
