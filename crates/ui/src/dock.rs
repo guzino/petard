@@ -250,7 +250,6 @@ pub struct RailBadges {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DockAction {
     Open(DockTab),
-    Select(DockTab),
     ToggleExpanded,
     Collapse,
 }
@@ -318,8 +317,9 @@ pub fn draw_rail(
     action
 }
 
-/// Tab strip above an open dock: one tab per tool (icon + title, active tab raised), then the
-/// expand / collapse controls on the right.
+/// Header above an open dock: the open tool (icon + title, raised), then the expand / collapse
+/// controls on the right. The other tools are switched from the title bar, so they are not
+/// repeated here.
 pub fn draw_tab_strip(
     ui: &mut Ui,
     t: &Tokens,
@@ -334,8 +334,8 @@ pub fn draw_tab_strip(
         |ui| {
             ui.set_min_size(Vec2::new(width, TAB_STRIP_H));
             ui.spacing_mut().item_spacing.x = 4.0;
-            for tab in DockTab::ALL {
-                let active = tab == layout.active;
+            {
+                let tab = layout.active;
                 let font = FontId::proportional(12.5);
                 let text_w = ui
                     .fonts(|f| f.layout_no_wrap(tab.title().into(), font.clone(), Color32::WHITE))
@@ -344,28 +344,18 @@ pub fn draw_tab_strip(
                 let has_dot = dot(tab).is_some();
                 let w = 10.0 + 16.0 + 6.0 + text_w + if has_dot { 12.0 } else { 0.0 } + 10.0;
                 let (rect, resp) =
-                    ui.allocate_exact_size(Vec2::new(w, shell::CONTROL_HEIGHT), Sense::click());
-                shell::paint_row_focus(ui, &resp);
-                let hovered = resp.hovered();
+                    ui.allocate_exact_size(Vec2::new(w, shell::CONTROL_HEIGHT), Sense::hover());
                 if ui.is_rect_visible(rect) {
                     let p = ui.painter();
                     let r = CornerRadius::same(shell::CONTROL_RADIUS);
-                    if active {
-                        p.rect_filled(rect, r, shell::CONTROL_BG);
-                        p.rect_stroke(
-                            rect,
-                            r,
-                            Stroke::new(1.0_f32, shell::CONTROL_BORDER),
-                            StrokeKind::Inside,
-                        );
-                    } else if hovered {
-                        p.rect_filled(rect, r, shell::CONTROL_BG);
-                    }
-                    let ink = if active || hovered {
-                        palette::TEXT_HEADING
-                    } else {
-                        palette::TEXT_SECONDARY
-                    };
+                    p.rect_filled(rect, r, shell::CONTROL_BG);
+                    p.rect_stroke(
+                        rect,
+                        r,
+                        Stroke::new(1.0_f32, shell::CONTROL_BORDER),
+                        StrokeKind::Inside,
+                    );
+                    let ink = palette::TEXT_HEADING;
                     paint_tab_icon(
                         p,
                         Pos2::new(rect.left() + 10.0 + 8.0, rect.center().y),
@@ -384,20 +374,10 @@ pub fn draw_tab_strip(
                         p.circle_filled(Pos2::new(text_x + text_w + 8.0, rect.center().y), 3.0, c);
                     }
                 }
-                let resp = resp
-                    .on_hover_cursor(CursorIcon::PointingHand)
-                    .on_hover_text(tab.tooltip());
+                let resp = resp.on_hover_text(tab.tooltip());
                 resp.widget_info(|| {
-                    egui::WidgetInfo::selected(
-                        egui::WidgetType::SelectableLabel,
-                        true,
-                        active,
-                        tab.title(),
-                    )
+                    egui::WidgetInfo::labeled(egui::WidgetType::Label, true, tab.title())
                 });
-                if resp.clicked() && !active {
-                    action = Some(DockAction::Select(tab));
-                }
             }
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 ui.spacing_mut().item_spacing.x = 4.0;
@@ -459,7 +439,6 @@ fn paint_expand_icon(p: &Painter, c: Pos2, color: Color32, expanded: bool) {
 pub fn apply(layout: &mut DockLayout, action: DockAction) {
     match action {
         DockAction::Open(tab) => layout.open_tab(tab),
-        DockAction::Select(tab) => layout.active = tab,
         DockAction::ToggleExpanded => layout.toggle_docked_expanded(),
         DockAction::Collapse => layout.collapse(),
     }
@@ -666,6 +645,12 @@ mod tests {
             })
             .collect();
         assert!(texts.iter().any(|s| s == "Review"), "{texts:?}");
+        for other in DockTab::ALL.into_iter().filter(|&t| t != layout.active) {
+            assert!(
+                !texts.iter().any(|s| s == other.title()),
+                "only the open tool is named: {texts:?}"
+            );
+        }
         let labels = crate::chat::palette::accessible_labels(&out);
         for want in ["Expand side panel", "Collapse side panel (Ctrl+Alt+B)"] {
             assert!(labels.iter().any(|l| l == want), "{want}: {labels:?}");

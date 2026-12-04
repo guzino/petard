@@ -267,8 +267,9 @@ text), the `…` glyph is allowed instead. Copy is plain English: "Opened ir.rs:
   glyph (one rounded square with `+` over `-`). A tab's only badge is an
   attention dot cut out of the icon's top-right corner: violet when changes wait for review,
   breathing while they are unseen. Clicking a tab icon opens the dock on that tab.
-  Open, a tab strip (icon + title per tab, active tab raised with the control border, status
-  dot) sits above the tab body, with Expand and Collapse on the right.
+  Open, a header shows only the open tab (icon + title, raised with the control border, status
+  dot) above the tab body, with Expand and Collapse on the right. The other tabs are switched
+  from the title bar, so the header doesn't repeat them.
   Tabs never draw their own expand/collapse or title chrome. `Ctrl+Alt+B` toggles the dock; the
   mode, width and active tab persist. A new tab adds a `DockTab` variant, its icon, its body and
   its attention rule.
