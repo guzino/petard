@@ -836,13 +836,26 @@ mod tests {
         .await;
         assert!(ahead.is_err(), "a newline would type ahead: {ahead:?}");
 
-        // Answered, the command runs on; the call waiting on it is dropped (a stopped turn).
-        let args = json!({ "session_id": id, "input": "proj" });
+        // A person answers; the command runs on, not at a prompt, so agent input is refused.
+        let session = store.get(&dir, &id).unwrap();
+        session.send_input("proj", false, false).await.unwrap();
+        let running = tokio::time::timeout(
+            Duration::from_secs(3),
+            run_input_tool(&store, &dir, &json!({ "session_id": id, "input": "y" })),
+        )
+        .await;
+        assert!(
+            matches!(running, Ok(Err(_))),
+            "input while running but not at a prompt: {running:?}"
+        );
+        assert!(session.exit_status().is_none(), "still running");
+
+        // A call waiting on it (no input: keep waiting) is dropped, as by a stopped turn.
+        let args = json!({ "session_id": id });
         let call = run_input_tool(&store, &dir, &args);
         assert!(tokio::time::timeout(Duration::from_secs(3), call)
             .await
             .is_err());
-        let session = store.get(&dir, &id).unwrap();
         let settled = tokio::time::timeout(Duration::from_secs(10), session.settle())
             .await
             .expect("the dropped call left its command running");
@@ -850,9 +863,6 @@ mod tests {
             matches!(settled, Settled::Exited(e) if e.stopped),
             "stopped"
         );
-        let not_waiting =
-            run_input_tool(&store, &dir, &json!({ "session_id": id, "input": "y" })).await;
-        assert!(not_waiting.is_err());
         let _ = std::fs::remove_dir_all(&dir);
     }
 

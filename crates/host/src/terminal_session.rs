@@ -412,8 +412,37 @@ pub fn prompt_line(tail: &str) -> Option<String> {
     let choice = ["[y/n]", "(y/n)", "[yes/no]", "(yes/no", "[y/n/", "(y/n/"]
         .iter()
         .any(|m| lower.contains(m));
+    if choice {
+        return Some(line.to_string());
+    }
+    // A stalled progress bar is not a prompt: answering it would type ahead into the
+    // next real one, past its policy check.
+    let progress = ["==", "##", "[=", "[#", "\u{2588}", "\u{2593}", "\u{2592}"]
+        .iter()
+        .any(|m| line.contains(m))
+        || ends_with_counter(line)
+        // A percentage at the end (`[ 40%]`), not one inside a question.
+        || line.chars().rev().take(6).any(|c| c == '%');
     let ends = line.ends_with([':', '?', '>', '#', '$', ']', ')']);
-    (choice || ends).then(|| line.to_string())
+    (ends && !progress).then(|| line.to_string())
+}
+
+/// `(3/9)` or `[3/9]` at the end of a line: a step counter.
+fn ends_with_counter(line: &str) -> bool {
+    let Some(inner) = line
+        .strip_suffix(')')
+        .and_then(|l| l.rsplit_once('(').map(|(_, i)| i))
+        .or_else(|| {
+            line.strip_suffix(']')
+                .and_then(|l| l.rsplit_once('[').map(|(_, i)| i))
+        })
+    else {
+        return false;
+    };
+    let digits = |s: &str| !s.trim().is_empty() && s.trim().chars().all(|c| c.is_ascii_digit());
+    inner
+        .split_once('/')
+        .is_some_and(|(a, b)| digits(a) && digits(b))
 }
 
 /// Why a prompt must be answered by a person, or `None` when the agent may answer it.
@@ -722,6 +751,28 @@ mod tests {
         assert_eq!(prompt_line(">>> ").as_deref(), Some(">>>"));
         assert_eq!(prompt_line("Name?\n"), None, "a finished line is output");
         assert_eq!(prompt_line("compiling 3 of 9"), None);
+        // Progress output that stalls is not a prompt.
+        assert_eq!(prompt_line("Downloading [===   ]"), None);
+        assert_eq!(prompt_line("Downloading [===   ] 40%"), None);
+        assert_eq!(prompt_line("Fetching objects..."), None);
+        assert_eq!(prompt_line("progress: ####------>"), None);
+        assert_eq!(prompt_line("(3/9)"), None);
+        assert_eq!(prompt_line("Building [3/9]"), None);
+        assert_eq!(prompt_line("Fetching [ 40%]"), None);
+        // Real prompts that end in ] or ), or mention a percentage.
+        for p in [
+            "package name: (foo)",
+            "Install location [/usr/local]",
+            "Select a mode (1-3)",
+            "Disk is 95% full, continue anyway?",
+        ] {
+            assert_eq!(prompt_line(&format!("{p} ")).as_deref(), Some(p));
+        }
+        assert_eq!(prompt_line("Continue...?").as_deref(), Some("Continue...?"));
+        assert_eq!(
+            prompt_line("Overwrite? [y/N] ").as_deref(),
+            Some("Overwrite? [y/N]")
+        );
         assert_eq!(prompt_line(""), None);
     }
 
