@@ -374,6 +374,9 @@ pub struct ChatMessage {
     pub usage: Option<TokenUsage>,
     #[serde(default, deserialize_with = "lenient_vec")]
     pub delegations: Vec<crate::transport::AgentRunSummary>,
+    /// The agent's todo list for this turn (`update_todos`, #166).
+    #[serde(default, deserialize_with = "lenient_vec")]
+    pub todos: Vec<TodoItem>,
     /// Optional reply quote pill rendered above a user bubble.
     #[serde(default, deserialize_with = "lenient_opt")]
     pub reply_to: Option<ChatReplyQuote>,
@@ -386,6 +389,14 @@ pub struct ChatMessage {
     /// Set on a chat summary (`role: "system"`, `status: "summary"`).
     #[serde(default)]
     pub compaction: Option<CompactionInfo>,
+}
+
+/// One step of the agent's todo list. `status`: `pending` | `in_progress` | `completed`.
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+pub struct TodoItem {
+    pub content: String,
+    #[serde(default)]
+    pub status: String,
 }
 
 impl Default for ChatMessage {
@@ -419,6 +430,7 @@ impl ChatMessage {
             gate_resolutions: Vec::new(),
             usage: None,
             delegations: Vec::new(),
+            todos: Vec::new(),
             reply_to: None,
             selection: None,
             attachments: Vec::new(),

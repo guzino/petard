@@ -5291,3 +5291,115 @@ async fn fast_lane_starts_short_follow_ups_on_the_fast_model_and_hands_off() {
     .await;
     assert_eq!(models, s(&["primary-m"]));
 }
+
+/// `update_todos` (#166): the list lands on the turn's assistant message within the turn, a
+/// bad list is refused without touching it, and nothing reaches control.
+#[tokio::test]
+async fn a_todo_update_reaches_the_assistant_message() {
+    let (control, mcp_calls) = recording_mcp().await;
+    let surface_url = mock_memory_surface(|_, _| (200, json!({ "ok": true }))).await;
+    let call = |id: &str, todos: Value| provider::ScriptStep {
+        tool_calls: vec![provider::ScriptToolCall {
+            id: Some(id.into()),
+            name: "update_todos".into(),
+            arguments: json!({ "todos": todos }),
+        }],
+        ..Default::default()
+    };
+    let steps = vec![
+        call(
+            "todo-1",
+            json!([
+                { "content": "Reproduce", "status": "completed" },
+                { "content": "Find the double free", "status": "in_progress" },
+                { "content": "Prove the fix", "status": "pending" }
+            ]),
+        ),
+        call(
+            "todo-2",
+            json!([
+                { "content": "a", "status": "in_progress" },
+                { "content": "b", "status": "in_progress" }
+            ]),
+        ),
+        provider::ScriptStep {
+            text: Some("done".into()),
+            ..Default::default()
+        },
+    ];
+    let cfg = ModelConfig::scripted(steps);
+    let mut st = HostState::new(control, std::env::temp_dir(), cfg.clone());
+    st.surface_url = surface_url;
+    let state = Arc::new(Mutex::new(st));
+    let aid = {
+        let mut st = state.lock().await;
+        st.push_chat_msg("user", "plan it".into(), None, None);
+        let aid = push_turn_placeholder(&mut st, true);
+        assert!(spawn_chat_turn_locked(
+            &mut st,
+            &state,
+            "plan it".into(),
+            Some(aid)
+        ));
+        aid
+    };
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let done = {
+            let st = state.lock().await;
+            st.turn.is_none() && !st.run.active()
+        };
+        if done {
+            break;
+        }
+        assert!(Instant::now() < deadline, "scripted turn did not finish");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let st = state.lock().await;
+    let msg = st
+        .chat
+        .iter()
+        .find(|m| m.id == aid)
+        .expect("assistant message");
+    let statuses: Vec<_> = msg
+        .todos
+        .iter()
+        .map(|t| (t.content.as_str(), t.status))
+        .collect();
+    use crate::todos::TodoStatus::*;
+    assert_eq!(
+        statuses,
+        [
+            ("Reproduce", Completed),
+            ("Find the double free", InProgress),
+            ("Prove the fix", Pending)
+        ],
+        "the refused second list left the first one"
+    );
+    let wire = serde_json::to_value(msg).unwrap();
+    assert_eq!(wire["todos"][1]["status"], "in_progress");
+    let steps: Vec<_> = msg
+        .tool_steps
+        .iter()
+        .map(|s| (s.name.as_str(), s.status.as_str()))
+        .collect();
+    assert_eq!(steps, [("update_todos", "ok"), ("update_todos", "error")]);
+    drop(st);
+    assert!(
+        mcp_calls.lock().unwrap().is_empty(),
+        "never reaches control"
+    );
+    // The model saw the refusal and why.
+    let log = cfg.script_log_snapshot();
+    let last = log.last().unwrap();
+    let refused = last
+        .iter()
+        .rev()
+        .find(|m| m.role == "tool")
+        .and_then(|m| m.content.clone())
+        .unwrap();
+    assert!(
+        refused.contains("at most one todo may be in_progress"),
+        "{refused}"
+    );
+}

@@ -24,6 +24,7 @@ mod run_control_tests;
 mod sweep;
 mod terminal;
 mod terminal_session;
+mod todos;
 mod toolchain;
 mod turn;
 mod web_fetch;
@@ -252,6 +253,9 @@ pub(crate) struct ChatMessage {
     /// Multi-agent worker runs delegated by the Coordinator during this assistant turn.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub delegations: Vec<multiagent::AgentSummary>,
+    /// The agent's todo list for this turn (`update_todos`, #166): its last call wins.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub todos: Vec<todos::Todo>,
     /// Optional reply quote attached to a user turn (`↳ Replying to ...`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reply_to: Option<ChatReplyQuote>,
@@ -295,6 +299,7 @@ impl ChatMessage {
             command: None,
             expanded_text: None,
             delegations: Vec::new(),
+            todos: Vec::new(),
             reply_to: None,
             selection: None,
             attachments: Vec::new(),
@@ -1114,6 +1119,7 @@ impl HostState {
             command: None,
             expanded_text: None,
             delegations: Vec::new(),
+            todos: Vec::new(),
             reply_to: None,
             selection: None,
             attachments: Vec::new(),
@@ -1197,6 +1203,8 @@ impl HostState {
         prev.gate_resolutions = kept_gates;
         let model = prev.model.clone();
         let usage = prev.usage.take();
+        // The turn's todo list stays pinned to its live segment: a steer does not clear it.
+        let todos = std::mem::take(&mut prev.todos);
         let finished_work = !prev.tool_steps.is_empty()
             || !prev.thinking.is_empty()
             || !prev.gate_resolutions.is_empty();
@@ -1221,6 +1229,7 @@ impl HostState {
             seg.usage = usage;
             seg.tool_steps = in_flight;
             seg.gate_resolutions = pending_gates;
+            seg.todos = todos;
         }
         let root = match self.assistant_segment {
             Some((root, current)) if current == prev_id => root,
@@ -5467,6 +5476,28 @@ y",
         assert_eq!(tail.text, STUB_TURN_PLACEHOLDER);
         assert_eq!(tail.turn_id.as_deref(), Some("t-1"));
         assert!(last_turn_placeholder(&mut st.chat).is_some_and(|m| m.id == seg2));
+    }
+
+    #[test]
+    fn a_steer_keeps_the_todo_list_on_the_live_segment() {
+        let mut st = HostState::new("127.0.0.1:1".into(), std::env::temp_dir(), model(false));
+        st.push_chat_msg("user", "go".into(), None, Some("t-1".into()));
+        let root = push_turn_placeholder(&mut st, false);
+        let list = vec![todos::Todo {
+            content: "Find the double free".into(),
+            status: todos::TodoStatus::InProgress,
+        }];
+        {
+            let m = st.chat_msg_mut(root).unwrap();
+            m.turn_id = Some("t-1".into());
+            m.tool_steps.push(done_step("a"));
+            m.todos = list.clone();
+        }
+        st.push_steer_msg("also check the timer".into(), "t-1");
+        let seg = st.assistant_segment_id(root);
+        let find = |id: u64| st.chat.iter().find(|m| m.id == id).unwrap();
+        assert_eq!(find(seg).todos, list, "pinned to the live segment");
+        assert!(find(root).todos.is_empty(), "shown once");
     }
 
     #[test]

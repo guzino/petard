@@ -2500,6 +2500,14 @@ fn assistant_message(
             );
         }
 
+        super::todos::render(
+            ui,
+            key,
+            &msg.todos,
+            is_active_assistant && in_progress,
+            &mut state.expanded_delegations,
+        );
+
         render_gate_resolutions(ui, t, &msg.gate_resolutions, &mut state.pending_links);
 
         // Placeholders and an open promise closer share the live Burning Flame pill.

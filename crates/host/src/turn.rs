@@ -4868,6 +4868,46 @@ async fn execute_one_tool(
         ));
     }
 
+    // The todo list is the agent's own plan for the turn: no gate, no host op, no target.
+    if name == crate::todos::TOOL_NAME {
+        let (result, ok, err) = match crate::todos::parse(&args) {
+            Ok(todos) => {
+                let result = crate::todos::result(&todos);
+                let mut st = state.lock().await;
+                if let Some(m) = active_assistant_mut(&mut st, assistant_msg_id) {
+                    m.todos = todos;
+                    st.bump_chat_rev();
+                    publish_chat_state(&mut st);
+                }
+                (result, true, None)
+            }
+            Err(e) => (
+                json!({ "ok": false, "error": e, "tool": name }),
+                false,
+                Some(e),
+            ),
+        };
+        if assistant_msg_id.is_some() {
+            record_tool_step_update(
+                state,
+                assistant_msg_id,
+                &call_id,
+                if ok { "ok" } else { "error" },
+                Some(0),
+                None,
+                err.clone(),
+            )
+            .await;
+        }
+        let summary = format!(
+            "todos={}",
+            args.get("todos")
+                .and_then(Value::as_array)
+                .map_or(0, Vec::len)
+        );
+        return Ok((call_id, name, result, ok, err, summary, false));
+    }
+
     // A second launch or attach of the same live target is redundant.
     // get_regs, maps, and runtime_info each return their own payload.
     if provider::is_inspect_tool(&name) && inspect.live && inspect.inspect_done {

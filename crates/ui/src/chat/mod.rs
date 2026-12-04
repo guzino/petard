@@ -26,6 +26,7 @@ pub mod queue;
 pub mod reveal;
 pub mod stream;
 pub mod timeline;
+pub mod todos;
 pub mod turn_rail;
 pub mod welcome;
 pub mod working;

@@ -1779,6 +1779,7 @@ pub fn is_host_local_tool(name: &str) -> bool {
                 | "terminal"
                 | "terminal_input"
                 | "sweep"
+                | "update_todos"
         )
 }
 
@@ -1872,6 +1873,7 @@ pub fn host_local_tool_schemas() -> Vec<Value> {
         crate::terminal::tool_schema(),
         crate::terminal_session::input_tool_schema(),
         crate::sweep::tool_schema(),
+        crate::todos::schema(),
     ]);
     if crate::web_fetch::is_enabled() {
         tools.push(crate::web_fetch::tool_schema());
@@ -1919,6 +1921,8 @@ pub fn system_prompt(
          line and thread in one continue); type_layout (struct fields by name); \
          frame_locals (a frame's parameters and locals by name)\n\
          - Evidence: snapshot_ir / project\n\
+         - Plan: update_todos (a live checklist for the user; send the whole list each \
+         time, one item in_progress, for work of three or more steps, not one-step answers)\n\
          \n\
          Required loop (do not skip steps):\n\
          1) Prefer live inspect (launch/attach, regs/memory/maps) before file-only edits \
