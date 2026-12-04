@@ -3872,7 +3872,16 @@ pub(crate) mod tests {
             .collect();
         // splice: GNU grep drains piped input with it when stdout is /dev/null, so
         // autoconf's `... | $EGREP pat >/dev/null` checks failed with EPERM.
-        for syscall in ["nanosleep", "clock_nanosleep", "wait4", "kill", "splice"] {
+        // setsid: a terminal command runs as its own session with the pty as its
+        // controlling terminal; without it every terminal command failed to spawn.
+        for syscall in [
+            "nanosleep",
+            "clock_nanosleep",
+            "wait4",
+            "kill",
+            "splice",
+            "setsid",
+        ] {
             assert!(
                 allowed.contains(&syscall),
                 "{syscall} missing from ptrace.json"

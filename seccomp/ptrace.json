@@ -158,6 +158,7 @@
         "setresgid",
         "setresuid",
         "setreuid",
+        "setsid",
         "setsockopt",
         "setuid",
         "sigaltstack",
