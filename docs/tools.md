@@ -44,6 +44,18 @@ Empty arguments. Returns language/runtime hints from the binary path and maps, p
 
 Supports register atoms (`$rip`, `rax`, ...), integer/hex literals, and `*(u8|u16|u32|u64)ADDR`.
 
+## frame_locals / type_layout
+
+```json
+{ "frame": 2, "names": ["L"] }
+```
+
+```json
+{ "type": "holder", "addr": "g_holder", "depth": 1, "fields": ["a"] }
+```
+
+Each `frame_locals` `names` entry and `type_layout` `fields` entry selects by one rule. If some variable or member is named exactly that (case-sensitive), the entry keeps only those exact names, so `L` returns `L` and not `val`, `slot` or `loop`. For `type_layout`, an exact match on the full dotted path (`hdr.a`) or on its last component (`a`) counts. Otherwise the entry keeps every name that contains it, case ignored, so `len` still finds `buf_len` when there is no `len`. The result echoes the entries as `names` / `fields`, each `{ "name", "matched": "exact" | "substring" }`, with `vars_filtered_out` / `members_filtered_out`.
+
 ## maps / snapshot_ir / snapshot_ir_delta / project
 
 `snapshot_ir` phase is `4`. `snapshot_ir_delta` returns incremental `change_log` entries. `project` freezes the working tree as a proposed Human Review revision (optional `summary`, `rationale`, `confidence`, `confidence_note`, `evidence_node_ids`) and writes `review/ir.json` + `review/DIFF.ir.patch`. Approve and reject are human-only HTTP routes, never MCP tools ([host-surface-api.md](host-surface-api.md)). Commit (`POST /projects/:id/github/commit`) publishes an approved revision through a branch ref and stops. Commit and Create PR (`POST /projects/:id/github/pr`) does that and also opens the pull request. Neither is an MCP tool.
