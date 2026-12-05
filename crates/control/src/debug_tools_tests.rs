@@ -216,6 +216,84 @@ async fn symbols_backtrace_watchpoint_and_output_on_a_pie_target() {
     assert_eq!(out["live"], false);
 }
 
+/// A 1 MiB `.bss` array runs far past the file-backed page into an anonymous mapping.
+const BSS_FIXTURE: &str = r#"static char big_bss[1 << 20];
+int g_zero;
+int g_data = 7;
+int main(void) {
+    big_bss[0x80000] = 1;
+    g_zero = g_data;
+    return big_bss[0x80000] + g_zero;
+}
+"#;
+
+/// Reverse `lookup_symbol` of `addr` must name `symbol` at `offset`.
+async fn assert_reverse_lookup(state: &Arc<Mutex<AppState>>, addr: u64, symbol: &str, offset: u64) {
+    let hex = format!("0x{addr:x}");
+    let found = tool(state, "lookup_symbol", json!({ "query": hex })).await;
+    assert_eq!(text(&found["location"]["symbol"]), symbol, "{hex}: {found}");
+    assert_eq!(found["location"]["offset"], offset, "{hex}: {found}");
+}
+
+async fn symbol_addr(state: &Arc<Mutex<AppState>>, name: &str) -> u64 {
+    let found = tool(state, "lookup_symbol", json!({ "query": name })).await;
+    found["addr"]
+        .as_u64()
+        .unwrap_or_else(|| panic!("{name}: {found}"))
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn reverse_lookup_names_bss_globals() {
+    let _serial = crate::tracer::TEST_SERIAL.lock().await;
+    for pie in [true, false] {
+        let base = scratch(if pie { "bss-pie" } else { "bss-no-pie" });
+        let workspace = base.join("workspace");
+        let root = workspace.join("projects").join("p1");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(root.join("bss.c"), BSS_FIXTURE).unwrap();
+        let mut args = vec!["-O0", "-g", "-o", "bss", "bss.c"];
+        if !pie {
+            args.push("-no-pie");
+        }
+        let status = std::process::Command::new("gcc")
+            .args(&args)
+            .current_dir(&root)
+            .status()
+            .expect("gcc available (run in the Docker test container)");
+        assert!(status.success(), "bss fixture build failed (pie={pie})");
+        let state = Arc::new(Mutex::new(AppState::new(workspace, base.join("review"))));
+        {
+            let mut app = state.lock().await;
+            let AppState {
+                session, review, ..
+            } = &mut *app;
+            review
+                .register_session("p1", &root, None, &session.ir)
+                .expect("review session");
+        }
+        tool(&state, "launch", json!({ "binary": "bss" })).await;
+
+        let big = symbol_addr(&state, "big_bss").await;
+        let deep = big + 0x80000;
+        let maps = tool(&state, "maps", json!({})).await;
+        let region = maps["maps"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|r| r["start"].as_u64() <= Some(deep) && Some(deep) < r["end"].as_u64())
+            .unwrap_or_else(|| panic!("0x{deep:x} unmapped (pie={pie}): {maps}"));
+        assert_eq!(text(&region["path"]), "", "anonymous (pie={pie}): {region}");
+
+        assert_reverse_lookup(&state, deep, "big_bss", 0x80000).await;
+        assert_reverse_lookup(&state, big, "big_bss", 0).await;
+        let zero = symbol_addr(&state, "g_zero").await;
+        assert_reverse_lookup(&state, zero, "g_zero", 0).await;
+        let data = symbol_addr(&state, "g_data").await;
+        assert_reverse_lookup(&state, data, "g_data", 0).await;
+        tool(&state, "stop", json!({})).await;
+    }
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn launch_cwd_is_relative_to_the_project_root() {
     let _serial = crate::tracer::TEST_SERIAL.lock().await;
@@ -879,6 +957,18 @@ async fn frame_locals_reads_parameters_and_locals_in_every_frame() {
         line.starts_with("param p: int * @0x") && line.ends_with(&format!("= {x_addr}")),
         "{middle}"
     );
+
+    // #470: a caller frame's label is the line of the call, as in `backtrace`, not the
+    // line of its return address (main's `middle(&x);` is followed by `counter = x;`).
+    let bt = tool(&state, "backtrace", json!({ "detail": true })).await;
+    for (frame, call_line) in [(1, 7), (2, 11)] {
+        let out = tool(&state, "frame_locals", json!({ "frame": frame })).await;
+        let label = text(&out["label"]);
+        assert_eq!(label, text(&bt["frames"][frame]["label"]), "{out} / {bt}");
+        assert!(label.ends_with(&format!("fixture.c:{call_line})")), "{out}");
+        assert_eq!(out["call_line"], true, "{out}");
+    }
+    assert!(leaf.get("call_line").is_none(), "{leaf}");
 
     // `names` narrows; a frame past the stack is an error, not a guess.
     let none = tool(
