@@ -29,8 +29,85 @@ const MAX_ELF_BYTES: u64 = 512 * 1024 * 1024;
 struct Sym {
     addr: u64,
     size: u64,
+    /// Demangled name: `ns::Widget::poke(int)`, `core::ptr::drop_in_place<T>`, `main`.
     name: String,
+    /// The raw ELF name when demangling changed it.
+    mangled: Option<String>,
+    /// A C++ name without parameters or cv/ref qualifiers (`ns::Widget::poke`), when that
+    /// differs from `name`. Clones (`.cold`, `.isra.0`) have none.
+    short: Option<String>,
+    /// `name` came from the Itanium C++ demangler.
+    cpp: bool,
     func: bool,
+}
+
+impl Sym {
+    /// Demangles `raw`. Rust legacy names (`_ZN...17h<hash>E`) also start with `_Z`, so
+    /// they go to the Rust demangler, which leaves the hash out.
+    fn new(raw: &str, addr: u64, size: u64, func: bool) -> Self {
+        let mut sym = Sym {
+            addr,
+            size,
+            name: raw.to_string(),
+            mangled: None,
+            short: None,
+            cpp: false,
+            func,
+        };
+        let parsed = (raw.starts_with("_Z") && !is_rust_legacy(raw))
+            .then(|| cpp_demangle::Symbol::new(raw.as_bytes()).ok())
+            .flatten();
+        if let Some((parsed, Ok(name))) = parsed.map(|p| {
+            let name = p.demangle();
+            (p, name)
+        }) {
+            // Mangled names hold no `.` except a clone suffix.
+            if func && !raw.contains('.') {
+                let options = cpp_demangle::DemangleOptions::new()
+                    .no_params()
+                    .no_return_type();
+                sym.short = parsed
+                    .demangle_with_options(&options)
+                    .ok()
+                    .map(|s| strip_qualifiers(&s).to_string())
+                    .filter(|s| *s != name);
+            }
+            sym.name = name;
+            sym.mangled = Some(raw.to_string());
+            sym.cpp = true;
+            return sym;
+        }
+        let name = format!("{:#}", rustc_demangle::demangle(raw));
+        if name != raw {
+            sym.name = name;
+            sym.mangled = Some(raw.to_string());
+        }
+        sym
+    }
+
+    /// The name as it is in the ELF file.
+    fn raw(&self) -> &str {
+        self.mangled.as_deref().unwrap_or(&self.name)
+    }
+}
+
+/// `ns::Widget::operator() const` -> `ns::Widget::operator()`.
+fn strip_qualifiers(mut s: &str) -> &str {
+    while let Some(rest) = [" const", " volatile", " &&", " &"]
+        .iter()
+        .find_map(|q| s.strip_suffix(q))
+    {
+        s = rest;
+    }
+    s
+}
+
+/// Ends in rustc's legacy hash segment: `17h` + 16 hex digits + `E`.
+fn is_rust_legacy(raw: &str) -> bool {
+    raw.strip_suffix('E')
+        .and_then(|s| s.get(s.len().checked_sub(19)?..))
+        .and_then(|tail| tail.strip_prefix("17h"))
+        .is_some_and(|hash| hash.bytes().all(|b| b.is_ascii_hexdigit()))
 }
 
 /// One DWARF line-table row: link-time address, interned file, line.
@@ -52,7 +129,10 @@ pub struct ElfInfo {
     /// tail past the file-backed bytes (`.bss`, Go's `.noptrbss`) still counts as ours.
     image_end: u64,
     syms: Vec<Sym>,
-    by_name: HashMap<String, usize>,
+    /// Demangled and mangled names.
+    by_name: HashMap<String, Vec<usize>>,
+    /// C++ names without parameters; overloads share a key.
+    by_short: HashMap<String, Vec<usize>>,
     files: Vec<String>,
     lines: Vec<LineRow>,
     little_endian: bool,
@@ -89,24 +169,21 @@ impl ElfInfo {
             if raw.is_empty() {
                 continue;
             }
-            let name = format!("{:#}", rustc_demangle::demangle(raw));
-            syms.push(Sym {
-                addr: sym.address(),
-                size: sym.size(),
-                name,
-                func,
-            });
+            syms.push(Sym::new(raw, sym.address(), sym.size(), func));
         }
+        syms.extend(plt_stubs(&file));
         syms.sort_by(|a, b| a.addr.cmp(&b.addr).then(b.size.cmp(&a.size)));
-        syms.dedup_by(|a, b| a.addr == b.addr && a.name == b.name);
-        let mut by_name = HashMap::new();
+        // By raw name: GCC's C1/C2 constructor and D1/D2 destructor aliases share one
+        // address and one demangled name, and each mangled name must still resolve.
+        syms.dedup_by(|a, b| a.addr == b.addr && a.raw() == b.raw());
+        let mut by_name: HashMap<String, Vec<usize>> = HashMap::new();
+        let mut by_short: HashMap<String, Vec<usize>> = HashMap::new();
         for (i, s) in syms.iter().enumerate() {
-            // Prefer the sized definition when a name appears more than once.
-            let keep = by_name
-                .get(&s.name)
-                .is_none_or(|&j: &usize| syms[j].size == 0 && s.size > 0);
-            if keep {
-                by_name.insert(s.name.clone(), i);
+            for key in std::iter::once(&s.name).chain(&s.mangled) {
+                by_name.entry(key.clone()).or_default().push(i);
+            }
+            if let Some(short) = &s.short {
+                by_short.entry(short.clone()).or_default().push(i);
             }
         }
         let little_endian = file.is_little_endian();
@@ -127,6 +204,7 @@ impl ElfInfo {
             image_end,
             syms,
             by_name,
+            by_short,
             files,
             lines,
             little_endian,
@@ -176,6 +254,64 @@ impl ElfInfo {
         Some((self.files.get(row.file as usize)?.as_str(), row.line))
     }
 
+    /// Index of the symbol named `name`: demangled, mangled, or a C++ name without
+    /// parameters when only one signature has it.
+    fn find_by_name(&self, name: &str) -> Result<Option<usize>> {
+        if let Some(ids) = self.by_name.get(name) {
+            return self.pick(name, ids).map(Some);
+        }
+        let Some(ids) = self.by_short.get(name) else {
+            return Ok(None);
+        };
+        let mut full: Vec<&str> = ids.iter().map(|&i| self.syms[i].name.as_str()).collect();
+        full.sort_unstable();
+        full.dedup();
+        match full[..] {
+            [one] => self.find_by_name(one),
+            _ => bail!(
+                "{name} is overloaded: {}; pass the full signature or the mangled name",
+                full.join(", ")
+            ),
+        }
+    }
+
+    /// One of the symbols named `name`: the one whose mangled name it is, else the sized
+    /// definition. A C++ signature at several addresses (a deleting and a complete
+    /// destructor) is ambiguous.
+    fn pick(&self, name: &str, ids: &[usize]) -> Result<usize> {
+        let exact: Vec<usize> = ids
+            .iter()
+            .copied()
+            .filter(|&i| self.syms[i].mangled.as_deref() == Some(name))
+            .collect();
+        let ids = if exact.is_empty() { ids } else { &exact[..] };
+        let mut addrs: Vec<u64> = ids.iter().map(|&i| self.syms[i].addr).collect();
+        addrs.dedup();
+        if exact.is_empty() && addrs.len() > 1 && ids.iter().all(|&i| self.syms[i].cpp) {
+            let at: Vec<String> = addrs
+                .iter()
+                .map(|&a| {
+                    let names: Vec<&str> = ids
+                        .iter()
+                        .filter(|&&i| self.syms[i].addr == a)
+                        .map(|&i| self.syms[i].raw())
+                        .collect();
+                    names.join(" = ")
+                })
+                .collect();
+            bail!(
+                "{name} is at {} addresses: {}; pass the mangled name",
+                addrs.len(),
+                at.join(", ")
+            );
+        }
+        Ok(ids
+            .iter()
+            .copied()
+            .find(|&i| self.syms[i].size > 0)
+            .unwrap_or(ids[0]))
+    }
+
     /// Lowest statement address for `file:line`, matching the file by path suffix.
     fn addr_for_line(&self, file: &str, line: u32) -> Option<u64> {
         let wanted = file.trim_start_matches("./");
@@ -210,6 +346,83 @@ impl ElfInfo {
         let (_, vaddr) = self.segments.iter().find(|(off, _)| *off == offset)?;
         Some(start.wrapping_sub(*vaddr))
     }
+}
+
+/// One `name@plt` symbol per x86-64 PLT stub (`.plt`, `.plt.sec`, `.plt.got`): each stub's
+/// `jmp [rip+GOT]` names the import whose JUMP_SLOT/GLOB_DAT relocation fills that slot.
+/// `.plt` entry 0 (the lazy resolver) jumps through an unrelocated slot and stays unnamed.
+fn plt_stubs(file: &object::File<'_>) -> Vec<Sym> {
+    use iced_x86::{Decoder, DecoderOptions, FlowControl};
+    use object::elf::{R_X86_64_GLOB_DAT, R_X86_64_JUMP_SLOT};
+    use object::read::elf::SectionHeader;
+    use object::{ObjectSymbolTable, RelocationFlags, RelocationTarget};
+    let object::File::Elf64(elf) = file else {
+        return Vec::new();
+    };
+    if file.architecture() != object::Architecture::X86_64 {
+        return Vec::new();
+    }
+    let (Some(relocs), Some(dynsyms)) = (file.dynamic_relocations(), file.dynamic_symbol_table())
+    else {
+        return Vec::new();
+    };
+    let mut slots: HashMap<u64, String> = HashMap::new();
+    for (slot, reloc) in relocs {
+        let RelocationFlags::Elf { r_type } = reloc.flags() else {
+            continue;
+        };
+        let RelocationTarget::Symbol(idx) = reloc.target() else {
+            continue;
+        };
+        if r_type != R_X86_64_JUMP_SLOT && r_type != R_X86_64_GLOB_DAT {
+            continue;
+        }
+        if let Some(name) = dynsyms
+            .symbol_by_index(idx)
+            .ok()
+            .and_then(|s| s.name().ok().map(str::to_string))
+            .filter(|n| !n.is_empty())
+        {
+            slots.insert(slot, name);
+        }
+    }
+    let mut out = Vec::new();
+    for name in [".plt", ".plt.sec", ".plt.got"] {
+        let Some(section) = elf.section_by_name(name) else {
+            continue;
+        };
+        let Ok(bytes) = section.data() else { continue };
+        let base = section.address();
+        let entsize = match section.elf_section_header().sh_entsize(elf.endian()) {
+            n if n.is_power_of_two() => n,
+            _ => 16,
+        };
+        let mut decoder = Decoder::with_ip(64, bytes, base, DecoderOptions::NONE);
+        for insn in &mut decoder {
+            if insn.flow_control() != FlowControl::IndirectBranch
+                || !insn.is_ip_rel_memory_operand()
+            {
+                continue;
+            }
+            let Some(import) = slots.get(&insn.ip_rel_memory_address()) else {
+                continue;
+            };
+            let target = Sym::new(
+                import,
+                base + ((insn.ip() - base) & !(entsize - 1)),
+                entsize,
+                true,
+            );
+            out.push(Sym {
+                name: format!("{}@plt", target.name),
+                mangled: target.mangled.map(|m| format!("{m}@plt")),
+                short: None,
+                cpp: false,
+                ..target
+            });
+        }
+    }
+    out
 }
 
 fn read_line_table(
@@ -410,6 +623,8 @@ pub struct Location {
     pub file: Option<String>,
     pub line: Option<u32>,
     pub module: String,
+    /// The raw ELF name when `symbol` is demangled.
+    pub mangled: Option<String>,
 }
 
 impl Location {
@@ -427,7 +642,7 @@ impl Location {
     }
 
     pub fn to_json(&self) -> Value {
-        json!({
+        let mut v = json!({
             "addr": self.addr,
             "addr_hex": format!("0x{:x}", self.addr),
             "label": self.label(),
@@ -436,7 +651,11 @@ impl Location {
             "file": self.file,
             "line": self.line,
             "module": self.module,
-        })
+        });
+        if let Some(mangled) = &self.mangled {
+            v["mangled"] = json!(mangled);
+        }
+        v
     }
 }
 
@@ -483,9 +702,9 @@ impl Resolver {
     pub fn locate(&self, addr: u64) -> Option<Location> {
         let m = self.module_at(addr)?;
         let rel = addr.wrapping_sub(m.bias());
-        let (symbol, offset) = match m.info.symbol_at(rel) {
-            Some((s, off)) => (Some(s.name.clone()), off),
-            None => (None, addr - m.start),
+        let (symbol, mangled, offset) = match m.info.symbol_at(rel) {
+            Some((s, off)) => (Some(s.name.clone()), s.mangled.clone(), off),
+            None => (None, None, addr - m.start),
         };
         let (file, line) = match m.info.line_at(rel) {
             Some((f, l)) => (Some(f.to_string()), Some(l)),
@@ -498,6 +717,7 @@ impl Resolver {
             file,
             line,
             module: m.info.path.clone(),
+            mangled,
         })
     }
 
@@ -540,7 +760,8 @@ impl Resolver {
     /// Address expression → runtime address.
     ///
     /// Accepts a JSON integer, or a string: decimal, `0x` hex, `symbol`, `symbol+off`,
-    /// `symbol-off`, `module!symbol`, or `file:line`.
+    /// `symbol-off`, `module!symbol`, or `file:line`. A C++ symbol is its full signature,
+    /// its mangled name, or its name without parameters when that is not overloaded.
     pub fn resolve(&self, v: &Value) -> Result<u64> {
         if let Some(n) = v.as_u64() {
             return Ok(n);
@@ -576,14 +797,15 @@ impl Resolver {
         }
         let (base, delta) = split_offset(s)?;
         let (module_filter, name) = match base.split_once('!') {
-            Some((m, n)) => (Some(m), n),
-            None => (None, base),
+            // `operator!` / `operator!=` are names, not a module prefix.
+            Some((m, n)) if !m.ends_with("operator") => (Some(m), n),
+            _ => (None, base),
         };
         for m in &self.modules {
             if module_filter.is_some_and(|f| basename(&m.info.path) != f) {
                 continue;
             }
-            if let Some(&i) = m.info.by_name.get(name) {
+            if let Some(i) = m.info.find_by_name(name)? {
                 let addr = m.info.syms[i].addr.wrapping_add(m.bias());
                 return Ok(addr.wrapping_add_signed(delta));
             }
@@ -594,7 +816,8 @@ impl Resolver {
         )
     }
 
-    /// Symbols whose name contains `needle`, main program first (at most `limit`).
+    /// Symbols whose demangled or mangled name contains `needle`, main program first (at
+    /// most `limit`).
     pub fn search(&self, needle: &str, limit: usize) -> Vec<Value> {
         let mut out = Vec::new();
         for m in &self.modules {
@@ -602,16 +825,21 @@ impl Resolver {
                 if out.len() >= limit {
                     return out;
                 }
-                if s.name.contains(needle) {
+                if s.name.contains(needle) || s.mangled.as_ref().is_some_and(|r| r.contains(needle))
+                {
                     let addr = s.addr.wrapping_add(m.bias());
-                    out.push(json!({
+                    let mut row = json!({
                         "name": s.name,
                         "addr": addr,
                         "addr_hex": format!("0x{addr:x}"),
                         "size": s.size,
                         "kind": if s.func { "function" } else { "data" },
                         "module": basename(&m.info.path),
-                    }));
+                    });
+                    if let Some(mangled) = &s.mangled {
+                        row["mangled"] = json!(mangled);
+                    }
+                    out.push(row);
                 }
             }
         }
@@ -706,17 +934,19 @@ fn split_file_line(s: &str) -> Option<(&str, u32)> {
 
 /// `name+0x10` / `name-8` / `name` → `(name, signed delta)`.
 fn split_offset(s: &str) -> Result<(&str, i64)> {
-    // A Rust path or C++ name can hold `-` in generics; only split on the last +/-.
+    // Only a number after the last +/- is an offset: `operator+`, `operator-=` and
+    // `operator->` are C++ names.
     let Some(pos) = s.rfind(['+', '-']) else {
+        return Ok((s, 0));
+    };
+    let (name, rest) = s.split_at(pos);
+    let Some(n) = parse_number(rest[1..].trim()) else {
         return Ok((s, 0));
     };
     if pos == 0 {
         bail!("address `{s}` has no symbol before the offset");
     }
-    let (name, rest) = s.split_at(pos);
     let sign = if rest.starts_with('-') { -1 } else { 1 };
-    let n = parse_number(rest[1..].trim())
-        .ok_or_else(|| anyhow!("bad offset `{}` in `{s}`", &rest[1..]))?;
     Ok((
         name.trim(),
         sign * i64::try_from(n).context("offset too large")?,
@@ -745,6 +975,153 @@ mod tests {
     }
 
     #[test]
+    fn split_offset_keeps_cpp_operator_names() {
+        assert_eq!(split_offset("operator+").unwrap(), ("operator+", 0));
+        assert_eq!(
+            split_offset("operator+(A const&, A const&)+0x8").unwrap(),
+            ("operator+(A const&, A const&)", 8)
+        );
+        assert_eq!(
+            split_offset("ns::V::operator-=(int)").unwrap(),
+            ("ns::V::operator-=(int)", 0)
+        );
+        assert_eq!(
+            split_offset("ns::V::operator->()-4").unwrap(),
+            ("ns::V::operator->()", -4)
+        );
+        assert_eq!(split_offset("operator-").unwrap(), ("operator-", 0));
+    }
+
+    #[test]
+    fn cpp_and_rust_names_demangle() {
+        let names = |raw: &str| {
+            let s = Sym::new(raw, 0x1000, 8, true);
+            (s.name, s.mangled, s.short, s.cpp)
+        };
+        let poke = "_ZN2ns6Widget4pokeEi";
+        assert_eq!(
+            names(poke),
+            (
+                "ns::Widget::poke(int)".to_string(),
+                Some(poke.to_string()),
+                Some("ns::Widget::poke".to_string()),
+                true
+            )
+        );
+        // A const lambda call operator: the short form drops the qualifier.
+        let (name, _, short, _) = names("_ZZ4mainENKUliE_clEi");
+        assert_eq!(name, "main::{lambda(int)#1}::operator()(int) const");
+        assert_eq!(short.as_deref(), Some("main::{lambda(int)#1}::operator()"));
+        // A clone keeps its full name but no short one.
+        let (name, _, short, _) = names("_ZN2ns1fEi.cold");
+        assert_eq!(name, "ns::f(int) [clone .cold]");
+        assert_eq!(short, None);
+        let (name, mangled, short, cpp) = names("_ZN4core3ptr13drop_in_place17h0123456789abcdefE");
+        assert_eq!(name, "core::ptr::drop_in_place");
+        assert!(mangled.is_some() && short.is_none() && !cpp);
+        assert_eq!(names("main"), ("main".to_string(), None, None, false));
+        // Mach-O's extra underscore is not an ELF C++ name.
+        assert_eq!(names("__Z1fv").0, "__Z1fv");
+    }
+
+    const CPP_ALIAS_FIXTURE: &str = r#"#include <cstdio>
+#include <stdexcept>
+namespace ns {
+struct Widget {
+    int n;
+    Widget();
+    explicit Widget(int);
+    virtual ~Widget();
+    int operator()(int) const;
+};
+__attribute__((noinline)) Widget::Widget() : n(0) {}
+__attribute__((noinline)) Widget::Widget(int v) : n(v) {}
+__attribute__((noinline)) Widget::~Widget() { std::puts("bye"); }
+__attribute__((noinline)) int Widget::operator()(int x) const { return n + x; }
+__attribute__((noinline)) int checked(int x) {
+    if (__builtin_expect(x < 0, 0)) {
+        std::fprintf(stderr, "negative %d\n", x);
+        throw std::runtime_error("neg");
+    }
+    return x * 2;
+}
+}
+int main(int argc, char **) {
+    ns::Widget w(argc), u;
+    ns::Widget *heap = new ns::Widget(3);
+    delete heap;
+    return w(1) + u.n + ns::checked(argc);
+}
+"#;
+
+    /// Needs g++ (run inside the Docker test container).
+    #[test]
+    fn cpp_ctor_aliases_dtor_variants_and_clones_resolve() {
+        let dir = crate::review::test_support::scratch("cpp-aliases");
+        fs::write(dir.join("a.cpp"), CPP_ALIAS_FIXTURE).unwrap();
+        for opt in ["-O0", "-O2"] {
+            let out = dir.join(format!("a{opt}"));
+            let status = std::process::Command::new("g++")
+                .args([opt, "-g", "-o"])
+                .arg(&out)
+                .arg("a.cpp")
+                .current_dir(&dir)
+                .status()
+                .expect("g++ available");
+            assert!(status.success(), "{opt}: build failed");
+            let path = out.to_string_lossy();
+            let info = Arc::new(ElfInfo::parse(&path, &fs::read(&out).unwrap()).unwrap());
+            let r = Resolver {
+                modules: vec![Module {
+                    info: info.clone(),
+                    bias: Some(0),
+                    start: 0,
+                    end: u64::MAX,
+                    is_main: true,
+                }],
+            };
+            let at = |q: &str| {
+                r.resolve_str(q)
+                    .unwrap_or_else(|e| panic!("{opt} {q}: {e:#}"))
+            };
+            // GCC emits C1 (complete) and C2 (base) as aliases: both mangled names resolve.
+            assert_eq!(at("_ZN2ns6WidgetC1Ev"), at("_ZN2ns6WidgetC2Ev"), "{opt}");
+            assert_eq!(at("_ZN2ns6WidgetC1Ei"), at("_ZN2ns6WidgetC2Ei"), "{opt}");
+            assert_eq!(at("_ZN2ns6WidgetD1Ev"), at("_ZN2ns6WidgetD2Ev"), "{opt}");
+            assert_eq!(at("ns::Widget::Widget()"), at("_ZN2ns6WidgetC1Ev"), "{opt}");
+            assert_ne!(at("_ZN2ns6WidgetD0Ev"), at("_ZN2ns6WidgetD1Ev"), "{opt}");
+            // The deleting (D0) and complete (D1) destructor share one signature.
+            let err = r.resolve_str("ns::Widget::~Widget()").unwrap_err();
+            let err = format!("{err:#}");
+            assert!(
+                err.contains("is at 2 addresses")
+                    && err.contains("_ZN2ns6WidgetD0Ev")
+                    && err.contains("_ZN2ns6WidgetD1Ev"),
+                "{opt}: {err}"
+            );
+            let err = format!("{:#}", r.resolve_str("ns::Widget::Widget").unwrap_err());
+            assert!(err.contains("is overloaded"), "{opt}: {err}");
+            assert_eq!(
+                at("ns::Widget::operator()"),
+                at("ns::Widget::operator()(int) const"),
+                "{opt}"
+            );
+            // At -O2 the throw path moves to a `.cold` clone, which must not make the
+            // short name ambiguous.
+            assert_eq!(at("ns::checked"), at("ns::checked(int)"), "{opt}");
+            if opt == "-O2" {
+                let cold = info
+                    .syms
+                    .iter()
+                    .find(|s| s.name == "ns::checked(int) [clone .cold]")
+                    .unwrap_or_else(|| panic!("no .cold clone: {:?}", info.syms));
+                assert_eq!(at(&cold.name), at("_ZN2ns7checkedEi.cold"));
+                assert_ne!(at(&cold.name), at("ns::checked"));
+            }
+        }
+    }
+
+    #[test]
     fn labels_shorten_paths_and_hide_zero_offsets() {
         let loc = Location {
             addr: 0x1000,
@@ -753,6 +1130,7 @@ mod tests {
             file: Some("/workspace/projects/p/py/objarray.c".into()),
             line: Some(130),
             module: "/x/micropython".into(),
+            mangled: None,
         };
         assert_eq!(loc.label(), "array_extend_impl+0x55 (p/py/objarray.c:130)");
         let at_start = Location {
@@ -771,6 +1149,65 @@ mod tests {
             "/usr/include/stdio.h"
         );
         assert_eq!(join_dwarf_path("/src", "", "/abs/x.c"), "/abs/x.c");
+    }
+
+    /// Needs gcc (run inside the Docker test container).
+    #[test]
+    fn plt_stubs_are_named_in_lazy_ibt_and_bind_now_layouts() {
+        let dir = crate::review::test_support::scratch("plt-stubs");
+        // `puts` is both called and address-taken, so ld routes its call through `.plt.got`.
+        let src = "#include <stdio.h>\n#include <sys/wait.h>\n#include <unistd.h>\n\
+            int (*volatile take)(const char *);\n\
+            int main(void) { pid_t p = fork(); if (!p) _exit(0); waitpid(p, 0, 0);\n\
+            take = puts; puts(\"x\"); return take(\"y\") < 0; }\n";
+        fs::write(dir.join("p.c"), src).unwrap();
+        // Debian's crt objects lack the IBT note, so `-z ibtplt` forces the `.plt.sec` layout.
+        let layouts: [(&str, &[&str], &str); 4] = [
+            ("lazy", &["-fcf-protection=none"], ".plt"),
+            ("ibt", &["-fcf-protection", "-Wl,-z,ibtplt"], ".plt.sec"),
+            ("now", &["-fcf-protection=none", "-Wl,-z,now"], ".plt"),
+            (
+                "ibt-now",
+                &["-fcf-protection", "-Wl,-z,ibtplt,-z,now"],
+                ".plt.sec",
+            ),
+        ];
+        for (out, flags, stub_section) in layouts {
+            let status = std::process::Command::new("gcc")
+                .args(["-O0", "-o", out, "p.c"])
+                .args(flags)
+                .current_dir(&dir)
+                .status()
+                .expect("gcc available");
+            assert!(status.success(), "{out}: build failed");
+            let data = fs::read(dir.join(out)).unwrap();
+            let file = object::File::parse(&*data).unwrap();
+            let range = |name: &str| {
+                let s = file
+                    .section_by_name(name)
+                    .unwrap_or_else(|| panic!("{out}: no {name}"));
+                s.address()..s.address() + s.size()
+            };
+            let (stubs, got) = (range(stub_section), range(".plt.got"));
+            let info = ElfInfo::parse(out, &data).unwrap();
+            for name in ["fork@plt", "_exit@plt", "waitpid@plt", "puts@plt"] {
+                let i = info
+                    .find_by_name(name)
+                    .unwrap()
+                    .unwrap_or_else(|| panic!("{out}: no {name}"));
+                let stub = &info.syms[i];
+                let home = if name == "puts@plt" { &got } else { &stubs };
+                assert!(home.contains(&stub.addr), "{out}: {name} {stub:?}");
+                let (hit, off) = info.symbol_at(stub.addr + 4).unwrap();
+                assert_eq!((hit.name.as_str(), off), (name, 4), "{out}");
+            }
+            assert!(!info.by_name.contains_key("fork"), "{out}");
+            // `.plt` entry 0 is the lazy resolver, not an import.
+            if let Some(plt) = file.section_by_name(".plt") {
+                let plt0 = info.symbol_at(plt.address());
+                assert!(plt0.is_none(), "{out}: {plt0:?}");
+            }
+        }
     }
 }
 

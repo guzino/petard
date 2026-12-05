@@ -223,6 +223,120 @@ async fn symbols_backtrace_watchpoint_and_output_on_a_pie_target() {
     assert_eq!(out["live"], false);
 }
 
+const CPP_FIXTURE: &str = r#"#include <cstdio>
+namespace ns {
+struct Widget {
+    int n;
+    void poke(int d);
+};
+__attribute__((noinline)) void Widget::poke(int d) { n += d; }
+__attribute__((noinline)) void f(int x) { std::printf("%d\n", x); }
+__attribute__((noinline)) void f(const char *s) { std::puts(s); }
+template <class T> __attribute__((noinline)) T twice(T v) { return v + v; }
+}
+struct A { int v; };
+__attribute__((noinline)) A operator+(const A &a, const A &b) { return A{a.v + b.v}; }
+int main() {
+    ns::Widget w{1};
+    w.poke(2);
+    ns::f(w.n);
+    ns::f("x");
+    A s = A{1} + A{2};
+    return ns::twice(s.v) == 6 ? 0 : 1;
+}
+"#;
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cpp_symbols_demangle_and_resolve_by_source_name() {
+    let _serial = crate::tracer::TEST_SERIAL.lock().await;
+    let base = scratch("debug-cpp");
+    let workspace = base.join("workspace");
+    let root = workspace.join("projects").join("p1");
+    std::fs::create_dir_all(&root).unwrap();
+    std::fs::write(root.join("fixture.cpp"), CPP_FIXTURE).unwrap();
+    let status = std::process::Command::new("g++")
+        .args([
+            "-O0",
+            "-g",
+            "-fno-omit-frame-pointer",
+            "-o",
+            "cpp",
+            "fixture.cpp",
+        ])
+        .current_dir(&root)
+        .status()
+        .expect("g++ available (run in the Docker test container)");
+    assert!(status.success(), "C++ fixture build failed");
+    let state = Arc::new(Mutex::new(AppState::new(workspace, base.join("review"))));
+    {
+        let mut app = state.lock().await;
+        let AppState {
+            session, review, ..
+        } = &mut *app;
+        review
+            .register_session("p1", &root, None, &session.ir)
+            .expect("review session");
+    }
+    tool(&state, "launch", json!({ "binary": "cpp" })).await;
+
+    let search = tool(&state, "lookup_symbol", json!({ "query": "Widget::poke" })).await;
+    let poke = search["matches"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|m| m["name"] == "ns::Widget::poke(int)")
+        .unwrap_or_else(|| panic!("{search}"));
+    assert_eq!(poke["mangled"], "_ZN2ns6Widget4pokeEi", "{search}");
+    let poke_addr = poke["addr"].as_u64().unwrap();
+
+    for (addr, want) in [
+        ("ns::Widget::poke", poke_addr),
+        ("ns::Widget::poke(int)+0x4", poke_addr + 4),
+        ("_ZN2ns6Widget4pokeEi", poke_addr),
+    ] {
+        let bp = tool(&state, "set_breakpoint", json!({ "addr": addr })).await;
+        assert_eq!(bp["addr"].as_u64(), Some(want), "{addr}: {bp}");
+        tool(&state, "remove_breakpoint", json!({ "id": bp["id"] })).await;
+    }
+
+    let err = call_tool("set_breakpoint", json!({ "addr": "ns::f" }), &state)
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(
+        err.contains("ns::f is overloaded")
+            && err.contains("ns::f(int)")
+            && err.contains("ns::f(char const*)"),
+        "{err}"
+    );
+    let f_int = tool(&state, "set_breakpoint", json!({ "addr": "ns::f(int)" })).await;
+    tool(&state, "remove_breakpoint", json!({ "id": f_int["id"] })).await;
+
+    let plus = symbol_addr(&state, "operator+").await;
+    let plus_8 = symbol_addr(&state, "operator+(A const&, A const&)+0x8").await;
+    assert_eq!(plus_8, plus + 8);
+
+    tool(
+        &state,
+        "set_breakpoint",
+        json!({ "addr": "ns::Widget::poke" }),
+    )
+    .await;
+    let stop = tool(&state, "continue", json!({})).await;
+    assert_eq!(stop["stop_reason"]["kind"], "breakpoint", "{stop}");
+    let bt = tool(&state, "backtrace", json!({ "detail": true })).await;
+    assert_eq!(bt["frames"][0]["symbol"], "ns::Widget::poke(int)", "{bt}");
+    assert_eq!(bt["frames"][1]["symbol"], "main", "{bt}");
+    let at = tool(
+        &state,
+        "lookup_symbol",
+        json!({ "query": "ns::Widget::poke" }),
+    )
+    .await;
+    assert_eq!(at["location"]["mangled"], "_ZN2ns6Widget4pokeEi", "{at}");
+    tool(&state, "stop", json!({})).await;
+}
+
 /// A 1 MiB `.bss` array runs far past the file-backed page into an anonymous mapping.
 const BSS_FIXTURE: &str = r#"static char big_bss[1 << 20];
 int g_zero;
@@ -1236,7 +1350,7 @@ async fn stop_at_exit_of_a_threaded_process_names_the_leader_once() {
     // `threads`: worker exits may stop too, but the process stop comes exactly once.
     let pid = launch_exits(&state, "threads", "threads").await;
     let mut kinds = Vec::new();
-    while !kinds.last().is_some_and(|k| k == "exited") && kinds.len() < 6 {
+    while kinds.last().is_none_or(|k| k != "exited") && kinds.len() < 6 {
         let stop = cont(&state).await;
         if stop["stop_reason"]["kind"] == "thread_exiting" {
             assert_ne!(stop["stop_reason"]["tid"].as_i64(), Some(pid), "{stop}");
@@ -1255,6 +1369,142 @@ async fn stop_at_exit_of_a_threaded_process_names_the_leader_once() {
             .iter()
             .all(|k| k == "exiting" || k == "thread_exiting"),
         "{kinds:?}"
+    );
+}
+
+const NULL_DEREF_FIXTURE: &str = r#"__attribute__((noinline)) int deref(int *p) {
+    return *p;
+}
+int main(void) { return deref(0); }
+"#;
+
+/// `NULL_DEREF_FIXTURE` in a worker thread while the main thread waits in `pthread_join`.
+const WORKER_NULL_DEREF_FIXTURE: &str = r#"#include <pthread.h>
+__attribute__((noinline)) int deref(int *p) {
+    return *p;
+}
+void *worker(void *arg) { return (void *)(long)deref(arg); }
+int main(void) {
+    pthread_t t;
+    pthread_create(&t, NULL, worker, NULL);
+    pthread_join(t, NULL);
+    return 0;
+}
+"#;
+
+/// `NULL_DEREF_FIXTURE` with handlers: exit code 7 once SIGCHLD was delivered before
+/// the SIGSEGV handler ran to its end, 8 otherwise.
+const HANDLED_NULL_DEREF_FIXTURE: &str = r#"#include <signal.h>
+#include <unistd.h>
+static volatile sig_atomic_t got_chld;
+static void on_chld(int s) { (void)s; got_chld = 1; }
+static void on_segv(int s) { (void)s; _exit(got_chld ? 7 : 8); }
+__attribute__((noinline)) int deref(int *p) {
+    return *p;
+}
+int main(void) {
+    signal(SIGCHLD, on_chld);
+    signal(SIGSEGV, on_segv);
+    return deref(0);
+}
+"#;
+
+/// Build `src` as `nullderef`, launch it with a breakpoint on the faulting
+/// `mov eax,[rax]` in `deref` and continue to that breakpoint. Returns the state, the
+/// pid, the breakpoint address and the hit.
+async fn null_deref_at_breakpoint(
+    name: &str,
+    src: &str,
+) -> (Arc<Mutex<AppState>>, i32, u64, Value) {
+    let (state, _root) = pthread_state(name, "nullderef", src).await;
+    let launched = tool(&state, "launch", json!({ "binary": "nullderef" })).await;
+    let pid = launched["pid"].as_i64().unwrap() as i32;
+    let dis = tool(
+        &state,
+        "disassemble",
+        json!({ "addr": "deref", "count": 12 }),
+    )
+    .await;
+    let load = dis["instructions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|i| i["bytes"] == "8b 00")
+        .unwrap_or_else(|| panic!("mov eax,[rax] in deref: {dis}"));
+    let addr = u64::from_str_radix(text(&load["addr_hex"]).trim_start_matches("0x"), 16).unwrap();
+    tool(&state, "set_breakpoint", json!({ "addr": addr })).await;
+    let hit = cont(&state).await;
+    assert_eq!(hit["stop_reason"]["kind"], "breakpoint", "{hit}");
+    (state, pid, addr, hit)
+}
+
+async fn assert_fault_stop_at(state: &Arc<Mutex<AppState>>, stop: &Value, addr: u64) {
+    let reason = &stop["stop_reason"];
+    assert_eq!(reason["kind"], "signal", "reported, not delivered: {stop}");
+    assert_eq!(reason["signal"], "SIGSEGV", "{stop}");
+    let regs = tool(state, "get_regs", json!({})).await;
+    assert_eq!(regs["regs"]["rip"].as_u64(), Some(addr), "{regs}");
+    assert_eq!(regs["regs"]["rax"].as_u64(), Some(0), "{regs}");
+}
+
+fn assert_killed_by_sigsegv(gone: &Value) {
+    assert_eq!(gone["stop_reason"]["kind"], "signaled", "{gone}");
+    assert_eq!(gone["stop_reason"]["signal"], "SIGSEGV", "{gone}");
+}
+
+// A fault in the instruction under a breakpoint, raised while stepping off it, is a stop
+// at that instruction; the following resume delivers it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn fault_while_stepping_off_a_breakpoint_is_reported() {
+    let _serial = crate::tracer::TEST_SERIAL.lock().await;
+    for resume in ["continue", "step"] {
+        let (state, _, addr, _) = null_deref_at_breakpoint(
+            &format!("debug-step-off-fault-{resume}"),
+            NULL_DEREF_FIXTURE,
+        )
+        .await;
+        let fault = tool(&state, resume, json!({})).await;
+        assert_fault_stop_at(&state, &fault, addr).await;
+        assert_killed_by_sigsegv(&tool(&state, resume, json!({})).await);
+    }
+}
+
+// The same fault in a worker thread: delivering it ends the whole process, which is
+// reported as such instead of failing to re-plant int3 in a dead process.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn fault_while_stepping_off_a_breakpoint_in_a_worker_ends_the_process() {
+    let _serial = crate::tracer::TEST_SERIAL.lock().await;
+    for resume in ["continue", "step"] {
+        let (state, pid, addr, hit) = null_deref_at_breakpoint(
+            &format!("debug-step-off-fault-worker-{resume}"),
+            WORKER_NULL_DEREF_FIXTURE,
+        )
+        .await;
+        let worker = hit["stop_reason"]["tid"].as_i64();
+        assert_ne!(worker, Some(pid as i64), "{hit}");
+        let fault = tool(&state, resume, json!({})).await;
+        assert_eq!(fault["stop_reason"]["tid"].as_i64(), worker, "{fault}");
+        assert_fault_stop_at(&state, &fault, addr).await;
+        assert_killed_by_sigsegv(&tool(&state, resume, json!({})).await);
+    }
+}
+
+// A pass-through signal taken by the faulting step-off is delivered after the fault,
+// not dropped.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn pass_through_signal_survives_a_fault_while_stepping_off() {
+    let _serial = crate::tracer::TEST_SERIAL.lock().await;
+    let (state, pid, addr, _) =
+        null_deref_at_breakpoint("debug-step-off-fault-sigchld", HANDLED_NULL_DEREF_FIXTURE).await;
+    let r = unsafe { libc::syscall(libc::SYS_tgkill, pid, pid, libc::SIGCHLD) };
+    assert_eq!(r, 0, "tgkill");
+    let fault = cont(&state).await;
+    assert_fault_stop_at(&state, &fault, addr).await;
+    let end = cont_to_exit(&state).await;
+    assert_eq!(end["stop_reason"]["kind"], "exited", "{end}");
+    assert_eq!(
+        end["stop_reason"]["exit_code"], 7,
+        "SIGCHLD delivered: {end}"
     );
 }
 
@@ -2125,6 +2375,32 @@ async fn disassemble_masks_breakpoints_and_annotates_symbols_and_lines() {
         .unwrap_or_else(|| panic!("a call in middle: {dis}"));
     assert!(text(&call["target"]).ends_with("<leaf>"), "{call}");
     assert!(text(&insns[1]["at"]).starts_with("middle+0x"), "{dis}");
+    // #475: a call through the PLT names the import's stub, and pcs inside it label it.
+    let in_main = tool(
+        &state,
+        "disassemble",
+        json!({ "addr": "main", "count": 40 }),
+    )
+    .await;
+    let printf_call = in_main["instructions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|i| i["flow"] == "call" && text(&i["target"]).ends_with("<printf@plt>"));
+    assert!(printf_call.is_some(), "{in_main}");
+    let stub = tool(&state, "lookup_symbol", json!({ "query": "printf@plt" })).await;
+    assert_eq!(text(&stub["location"]["symbol"]), "printf@plt", "{stub}");
+    let inside = tool(
+        &state,
+        "lookup_symbol",
+        json!({ "query": "printf@plt+0x4" }),
+    )
+    .await;
+    assert_eq!(
+        text(&inside["location"]["label"]),
+        "printf@plt+0x4",
+        "{inside}"
+    );
 
     // #476: register expressions are addresses; no addr defaults to the pc.
     let at_rip = tool(&state, "disassemble", json!({ "addr": "$rip", "count": 1 })).await;
