@@ -30,6 +30,12 @@ A signal sent to the target (`kill`, `tgkill`, SIGPIPE from a write) stops `cont
 - Multi-threaded targets: other threads that hit the same `int3` while the first hit was being reported keep that hit and report it on the next `continue`. Removing a software breakpoint rewinds those threads onto the restored instruction and drops their pending hit, so they resume cleanly instead of one byte into it; the result lists them in `rewound_threads`. `detach` rewinds them the same way, and `step` on a thread holding a hit reports that hit first. Removing a hardware breakpoint or watchpoint drops other threads' pending hits from its debug-register slot (`dropped_held_stops`).
 - `condition` is checked for grammar and register names when planted; loads are only performed at hits, so `*(u16)(rdi+16) != 128` is accepted on a function entry even while `rdi` is not a pointer. The check does not tell whether a condition can ever hold: `*(u64)rdi == *(u64)rdi + 1` is accepted and never stops.
 
+## Address forms (read_memory / write_memory / set_breakpoint / disassemble / type_layout)
+
+`addr` takes an integer, `"0x..."` hex, `symbol`, `symbol+off`, `module!symbol`, `file:line`, or a register expression in the `evaluate` grammar: `"$rip"`, `"$rsp+0x20"`, `"*(u64)$rsp"` (at a function entry, the return address). Registers are frame 0 of the current thread (`select_thread`). Symbols are tried first, so only an explicit `$` or a `*(` load is evaluated as an expression; an address that is neither fails with `unknown symbol or expression`.
+
+`disassemble` without `addr` starts a few instructions before the current pc (decoded from the start of its symbol) and flags the pc row with `"pc": true`.
+
 ## runtime_info
 
 Empty arguments. Returns language/runtime hints from the binary path and maps, plus executable anonymous (JIT-like) regions. Tags the Process node and JIT-like MemoryRegion nodes in the IR.

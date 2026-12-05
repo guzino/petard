@@ -581,7 +581,10 @@ impl Resolver {
                 return Ok(addr.wrapping_add_signed(delta));
             }
         }
-        bail!("unknown symbol `{name}`; use lookup_symbol to search, or pass an address")
+        bail!(
+            "unknown symbol `{name}`; use lookup_symbol to search, pass an address, \
+             or a register expression like $rsp+0x20"
+        )
     }
 
     /// Symbols whose name contains `needle`, main program first (at most `limit`).
