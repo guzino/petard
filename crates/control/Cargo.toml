@@ -17,6 +17,8 @@ path = "src/main.rs"
 [dependencies]
 anyhow = "1"
 clap = { version = "=4.5.37", features = ["derive"] }
+# Itanium C++ symbol names (`_ZN2ns6Widget4pokeEi` -> `ns::Widget::poke(int)`).
+cpp_demangle = "=0.6.0"
 futures-util = { version = "0.3", default-features = false, features = ["sink"] }
 # ELF symbols, DWARF line tables and .eh_frame for symbol-aware debugger tools.
 gimli = { version = "=0.34.0", default-features = false, features = ["read", "std"] }

@@ -153,12 +153,16 @@ pub fn deliverable(sig: Signal) -> Option<Signal> {
 /// as its own stop: sent to the target, not raised by the stepped instruction
 /// (retrying the step would fault again) and not one passed through silently.
 pub fn report_during_step_off(sig: Signal) -> bool {
-    deliverable(sig).is_some()
-        && !pass_silently(sig)
-        && !matches!(
-            sig,
-            Signal::SIGSEGV | Signal::SIGBUS | Signal::SIGILL | Signal::SIGFPE
-        )
+    deliverable(sig).is_some() && !pass_silently(sig) && !is_fault(sig)
+}
+
+/// A signal the CPU raises for the instruction at RIP: delivering it is part of
+/// running that instruction, so it is never held back past it.
+pub fn is_fault(sig: Signal) -> bool {
+    matches!(
+        sig,
+        Signal::SIGSEGV | Signal::SIGBUS | Signal::SIGILL | Signal::SIGFPE
+    )
 }
 
 #[cfg(test)]
