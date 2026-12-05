@@ -3079,6 +3079,7 @@ int main(int argc, char **argv) {
         printf("ticks=%d\n", ticks);
         return 0;
     }
+    usleep(300000); /* time for a test to attach before the vfork */
     saved_argv = argv;
     pthread_t t;
     pthread_create(&t, NULL, worker, NULL);
@@ -3098,10 +3099,35 @@ async fn breakpoints_arm_after_exec_kills_a_vforking_leader() {
     breakpoints_arm_after_exec("vfork-leader-exec", "vle", VFORK_LEADER_EXEC_FIXTURE).await;
 }
 
+/// Same as the leader case, attached instead of launched: attach must trace exec too.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn breakpoints_arm_after_exec_kills_a_vforking_leader_under_attach() {
+    let _serial = crate::tracer::TEST_SERIAL.lock().await;
+    let (state, root) =
+        pthread_state("vfork-leader-exec-attach", "vla", VFORK_LEADER_EXEC_FIXTURE).await;
+    // A descendant of this process, so Yama ptrace_scope=1 allows the attach.
+    let mut child = std::process::Command::new(root.join("vla"))
+        .current_dir(&root)
+        .stdout(std::process::Stdio::null())
+        .spawn()
+        .expect("spawn vla");
+    tool(&state, "attach", json!({ "pid": child.id() as i64 })).await;
+    let hits = hits_after_exec(&state).await;
+    let _ = child.kill();
+    let _ = child.wait();
+    assert_eq!(hits, 3);
+}
+
 async fn breakpoints_arm_after_exec(dir: &str, bin: &str, src: &str) {
     let _serial = crate::tracer::TEST_SERIAL.lock().await;
     let (state, _root) = pthread_state(dir, bin, src).await;
     tool(&state, "launch", json!({ "binary": bin })).await;
+    assert_eq!(hits_after_exec(&state).await, 3);
+}
+
+/// Continue to the post-exec SIGUSR1, break on `tick`, run to the exit: the hit count.
+async fn hits_after_exec(state: &Arc<Mutex<AppState>>) -> usize {
+    let state = state.clone();
     let mut seen = Vec::new();
     loop {
         let stop = cont(&state).await;
@@ -3122,6 +3148,6 @@ async fn breakpoints_arm_after_exec(dir: &str, bin: &str, src: &str) {
         }
         break stop;
     };
-    assert_eq!(hits, 3, "{exit}");
-    assert_eq!(exit["stop_reason"]["kind"], "exited", "{exit}");
+    assert_eq!(exit["stop_reason"]["kind"], "exited", "hits={hits}: {exit}");
+    hits
 }

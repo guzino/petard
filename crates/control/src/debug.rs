@@ -731,7 +731,8 @@ impl DebugSession {
         }
         ptrace::setoptions(
             child,
-            ptrace::Options::PTRACE_O_EXITKILL
+            ptrace::Options::PTRACE_O_TRACEEXEC
+                | ptrace::Options::PTRACE_O_EXITKILL
                 | ptrace::Options::PTRACE_O_TRACESYSGOOD
                 | ptrace::Options::PTRACE_O_TRACECLONE
                 | ptrace::Options::PTRACE_O_TRACEFORK
@@ -751,7 +752,8 @@ impl DebugSession {
                 let _ = waitpid(t, Some(WaitPidFlag::__WALL));
                 let _ = ptrace::setoptions(
                     t,
-                    ptrace::Options::PTRACE_O_EXITKILL
+                    ptrace::Options::PTRACE_O_TRACEEXEC
+                        | ptrace::Options::PTRACE_O_EXITKILL
                         | ptrace::Options::PTRACE_O_TRACESYSGOOD
                         | ptrace::Options::PTRACE_O_TRACECLONE
                         | ptrace::Options::PTRACE_O_TRACEFORK
