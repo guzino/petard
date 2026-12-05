@@ -744,6 +744,29 @@ impl IrGraph {
         self.record_change(IrChangeOp::Meta, "sync_threads", Some("thread"));
     }
 
+    /// Record on each Thread node what `list_threads` found it blocked in: `syscall`
+    /// (name) and, for a futex, `futex_uaddr`. A thread not blocked loses both. The
+    /// next `sync_threads` replaces the props, so they describe the latest list only.
+    pub fn note_thread_waits(&mut self, waits: &[(i32, Option<&str>, Option<u64>)]) {
+        for (tid, syscall, futex_uaddr) in waits {
+            let id = Self::stable_id(NodeKind::Thread, &tid.to_string());
+            let Some(node) = self.nodes.get_mut(&id) else {
+                continue;
+            };
+            for (key, value) in [
+                ("syscall", syscall.map(|s| json!(s))),
+                ("futex_uaddr", futex_uaddr.map(|a| json!(a))),
+            ] {
+                match value {
+                    Some(v) => node.props.insert(key.into(), v),
+                    None => node.props.remove(key),
+                };
+            }
+        }
+        self.touch();
+        self.record_change(IrChangeOp::Meta, "thread_waits", Some("thread"));
+    }
+
     pub fn note_runtime_hints(
         &mut self,
         process_id: &str,
@@ -1651,6 +1674,18 @@ mod tests {
         );
         g.record_memory_op(BP_ADDR, 32, "read_memory", Some(&pid));
         (g, pid)
+    }
+
+    #[test]
+    fn thread_nodes_carry_the_blocking_syscall_until_the_next_list() {
+        let (mut g, _pid) = live_like_graph();
+        g.note_thread_waits(&[(40, Some("futex"), Some(0x4010)), (41, Some("read"), None)]);
+        let props = &g.nodes["thread:40"].props;
+        assert_eq!(props["syscall"], "futex");
+        assert_eq!(props["futex_uaddr"], 0x4010);
+        g.note_thread_waits(&[(40, None, None)]);
+        let props = &g.nodes["thread:40"].props;
+        assert!(!props.contains_key("syscall") && !props.contains_key("futex_uaddr"));
     }
 
     fn view_node<'a>(view: &'a Value, id: &str) -> &'a Value {

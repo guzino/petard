@@ -987,6 +987,124 @@ int main(void) {
 }
 "#;
 
+/// An ABBA deadlock between two named workers, a thread blocked in `read` on an empty
+/// pipe, one in `nanosleep`, one spinning in user space, two in calls that return
+/// EINTR when interrupted (`epoll_wait`, `recv` with `SO_RCVTIMEO`; the sandbox
+/// seccomp profile denies `semop` and `rt_sigtimedwait`) and one in an i386 `read`
+/// (`int 0x80`). Once all are parked, main gives them time to enter their syscalls and
+/// calls `all_parked`; after one more resume it calls `parked_again`.
+const BLOCKED_FIXTURE: &str = r#"#define _GNU_SOURCE
+#include <pthread.h>
+#include <sys/epoll.h>
+#include <sys/socket.h>
+#include <sys/time.h>
+#include <time.h>
+#include <unistd.h>
+#define THREADS 8
+pthread_mutex_t lock_a = PTHREAD_MUTEX_INITIALIZER;
+pthread_mutex_t lock_b = PTHREAD_MUTEX_INITIALIZER;
+pthread_barrier_t both_hold;
+volatile int parked;
+volatile int spin = 1;
+int pipefd[2];
+__attribute__((noinline)) void all_parked(void) {
+    __asm__ volatile("");
+}
+__attribute__((noinline)) void parked_again(void) {
+    __asm__ volatile("");
+}
+static void park(const char *name) {
+    pthread_setname_np(pthread_self(), name);
+    __atomic_add_fetch(&parked, 1, __ATOMIC_SEQ_CST);
+}
+void *worker_ab(void *arg) {
+    (void)arg;
+    pthread_mutex_lock(&lock_a);
+    pthread_barrier_wait(&both_hold);
+    park("worker-ab");
+    pthread_mutex_lock(&lock_b);
+    return NULL;
+}
+void *worker_ba(void *arg) {
+    (void)arg;
+    pthread_mutex_lock(&lock_b);
+    pthread_barrier_wait(&both_hold);
+    park("worker-ba");
+    pthread_mutex_lock(&lock_a);
+    return NULL;
+}
+void *reader(void *arg) {
+    (void)arg;
+    char c;
+    park("reader");
+    if (read(pipefd[0], &c, 1) < 0) return NULL;
+    return NULL;
+}
+void *sleeper(void *arg) {
+    (void)arg;
+    struct timespec ts = {1000, 0};
+    park("sleeper");
+    nanosleep(&ts, NULL);
+    return NULL;
+}
+void *spinner(void *arg) {
+    (void)arg;
+    park("spinner");
+    while (spin) {
+    }
+    return NULL;
+}
+void *poller(void *arg) {
+    (void)arg;
+    struct epoll_event ev = {.events = EPOLLIN};
+    int ep = epoll_create1(0);
+    epoll_ctl(ep, EPOLL_CTL_ADD, pipefd[0], &ev);
+    park("poller");
+    for (;;) epoll_wait(ep, &ev, 1, -1);
+    return NULL;
+}
+void *receiver(void *arg) {
+    (void)arg;
+    int sv[2];
+    char c;
+    struct timeval tv = {1000, 0};
+    socketpair(AF_UNIX, SOCK_STREAM, 0, sv);
+    setsockopt(sv[0], SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof tv);
+    park("receiver");
+    for (;;) recv(sv[0], &c, 1, 0);
+    return NULL;
+}
+void *reader32(void *arg) {
+    (void)arg;
+    park("reader32");
+    for (;;) {
+        long ret;
+        /* i386 read(pipefd[0], NULL, 1): the pipe stays empty, so nothing is copied. */
+        __asm__ volatile("int $0x80"
+                         : "=a"(ret)
+                         : "a"(3L), "b"((long)pipefd[0]), "c"(0L), "d"(1L)
+                         : "memory");
+    }
+    return NULL;
+}
+int main(void) {
+    pthread_t t[THREADS];
+    void *(*fns[THREADS])(void *) = {worker_ab, worker_ba, reader, sleeper,
+                                     spinner, poller, receiver, reader32};
+    if (pipe(pipefd) != 0) return 1;
+    pthread_barrier_init(&both_hold, NULL, 2);
+    for (int i = 0; i < THREADS; i++) pthread_create(&t[i], NULL, fns[i], NULL);
+    while (parked < THREADS) {
+    }
+    struct timespec settle = {0, 200000000};
+    nanosleep(&settle, NULL);
+    all_parked();
+    nanosleep(&settle, NULL);
+    parked_again();
+    return 0;
+}
+"#;
+
 async fn threads_state(name: &str) -> (Arc<Mutex<AppState>>, std::path::PathBuf) {
     pthread_state(name, "threads", THREADS_FIXTURE).await
 }
@@ -1159,6 +1277,134 @@ async fn attach_to_a_running_descendant_then_detach_leaves_it_running() {
                 && err.contains("launch")),
         "EPERM must explain Yama and point to launch: {err}"
     );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn list_threads_reports_blocking_syscalls_in_a_deadlock() {
+    let _serial = crate::tracer::TEST_SERIAL.lock().await;
+    let (state, _root) = pthread_state("debug-threads-blocked", "blocked", BLOCKED_FIXTURE).await;
+    let launched = tool(&state, "launch", json!({ "binary": "blocked" })).await;
+    let pid = launched["pid"].as_i64().unwrap();
+    tool(&state, "set_breakpoint", json!({ "addr": "all_parked" })).await;
+    let stop = cont(&state).await;
+    assert_eq!(stop["stop_reason"]["kind"], "breakpoint", "{stop}");
+
+    let listed = tool(&state, "list_threads", json!({})).await;
+    let threads = listed["threads"].as_array().unwrap();
+    let named = |name: &str| {
+        threads
+            .iter()
+            .find(|t| t["name"] == name)
+            .unwrap_or_else(|| panic!("thread named {name}: {listed}"))
+    };
+    for t in threads {
+        for key in ["cpu", "utime_ms", "stime_ms", "voluntary_ctxt_switches"] {
+            assert!(t[key].is_u64(), "{key}: {t}");
+        }
+        assert!(text(&t["sig_blocked"]).starts_with("0x"), "{t}");
+        assert!(t.get("unavailable").is_none(), "{t}");
+    }
+
+    // Main is on the breakpoint, not in a syscall.
+    let main = threads.iter().find(|t| t["tid"] == pid).unwrap();
+    assert!(main["syscall"].is_null(), "{main}");
+
+    // Each deadlocked worker waits on the mutex the other holds.
+    for (name, waits_on) in [("worker-ab", "lock_b"), ("worker-ba", "lock_a")] {
+        let t = named(name);
+        let sc = &t["syscall"];
+        assert_eq!(sc["name"], "futex", "{t}");
+        assert_eq!(sc["interrupted"], true, "{t}");
+        assert_eq!(sc["futex"]["op_name"], "FUTEX_WAIT_PRIVATE", "{t}");
+        assert!(
+            text(&sc["futex"]["uaddr_location"]).starts_with(waits_on),
+            "{t}"
+        );
+        let wchan = &t["wchan_before_stop"];
+        assert!(wchan.is_null() || text(wchan).contains("futex"), "{t}");
+    }
+
+    let reader = named("reader");
+    assert_eq!(reader["syscall"]["name"], "read", "{reader}");
+    assert_eq!(reader["syscall"]["interrupted"], true, "{reader}");
+    assert!(
+        text(&reader["syscall"]["fd"]["target"]).starts_with("pipe:"),
+        "{reader}"
+    );
+    let sleeper = named("sleeper");
+    assert_eq!(sleeper["syscall"]["name"], "clock_nanosleep", "{sleeper}");
+    assert_eq!(
+        sleeper["syscall"]["restart"], "ERESTART_RESTARTBLOCK",
+        "{sleeper}"
+    );
+    assert_eq!(sleeper["syscall"]["restarted"], false, "{sleeper}");
+    let spinner = named("spinner");
+    assert!(spinner["syscall"].is_null(), "{spinner}");
+
+    // epoll_wait and recv with SO_RCVTIMEO return EINTR to the program instead of
+    // restarting.
+    let poller = named("poller");
+    let sc = &poller["syscall"];
+    assert!(text(&sc["name"]).starts_with("epoll_"), "{poller}");
+    assert_eq!(sc["interrupted"], true, "{poller}");
+    assert!(sc["restart"].is_null(), "{poller}");
+    assert!(
+        text(&sc["fd"]["target"]).starts_with("anon_inode:"),
+        "{poller}"
+    );
+    let wchan = &poller["wchan_before_stop"];
+    assert!(wchan.is_null() || text(wchan).contains("epoll"), "{poller}");
+    let receiver = named("receiver");
+    let sc = &receiver["syscall"];
+    assert_eq!(sc["name"], "recvfrom", "{receiver}");
+    assert_eq!(sc["interrupted"], true, "{receiver}");
+    assert!(sc["restart"].is_null(), "{receiver}");
+    assert!(
+        text(&sc["fd"]["target"]).starts_with("socket:"),
+        "{receiver}"
+    );
+
+    // int 0x80 from a 64-bit thread: i386 numbers and registers.
+    let reader32 = named("reader32");
+    let sc = &reader32["syscall"];
+    assert_eq!(sc["abi"], "i386", "{reader32}");
+    assert_eq!(sc["nr"], 3, "{reader32}");
+    assert_eq!(sc["name"], "read", "{reader32}");
+    assert_eq!(sc["args"][2], 1, "{reader32}");
+    assert!(text(&sc["fd"]["target"]).starts_with("pipe:"), "{reader32}");
+    assert_eq!(reader["syscall"]["abi"], "x86_64", "{reader}");
+
+    // After a resume the sleeper is in restart_syscall; it still reports its nanosleep.
+    let first_sleep = sleeper["syscall"].clone();
+    tool(&state, "set_breakpoint", json!({ "addr": "parked_again" })).await;
+    let stop = cont(&state).await;
+    assert_eq!(stop["stop_reason"]["kind"], "breakpoint", "{stop}");
+    let listed = tool(&state, "list_threads", json!({})).await;
+    let threads = listed["threads"].as_array().unwrap();
+    let named = |name: &str| {
+        threads
+            .iter()
+            .find(|t| t["name"] == name)
+            .unwrap_or_else(|| panic!("thread named {name}: {listed}"))
+    };
+    let sleeper = named("sleeper");
+    let sc = &sleeper["syscall"];
+    assert_eq!(sc["name"], "clock_nanosleep", "{sleeper}");
+    assert_eq!(sc["nr"], first_sleep["nr"], "{sleeper}");
+    assert_eq!(sc["args"], first_sleep["args"], "{sleeper}");
+    assert_eq!(sc["restarted"], true, "{sleeper}");
+    assert_eq!(sc["restart"], "ERESTART_RESTARTBLOCK", "{sleeper}");
+    assert_eq!(named("worker-ab")["syscall"]["name"], "futex", "{listed}");
+    assert!(named("poller")["syscall"]["restart"].is_null(), "{listed}");
+    assert_eq!(named("reader32")["syscall"]["abi"], "i386", "{listed}");
+
+    let reset = tokio::time::timeout(
+        std::time::Duration::from_secs(20),
+        tool(&state, "reset", json!({})),
+    )
+    .await
+    .expect("reset returned");
+    assert_eq!(reset["ok"], true, "{reset}");
 }
 
 /// pc of every traced thread, and the threads holding an unreported stop.
@@ -1837,6 +2083,244 @@ async fn watchpoint_fires_in_any_thread_and_reset_never_hangs() {
     tool(&state, "launch", json!({ "binary": "threads" })).await;
     let exit = cont(&state).await;
     assert_eq!(exit["stop_reason"]["kind"], "exited", "{exit}");
+}
+
+const ADDR_INFO_FIXTURE: &str = r#"#include <pthread.h>
+#include <stdlib.h>
+#include <sys/mman.h>
+const char *greeting = "addr-info-rodata";
+long g_counter;
+int *heap_ptr;
+void *shared_anon;
+__attribute__((noinline)) void park(int *local) {
+    *local += 1;
+}
+void *worker(void *arg) {
+    int local = 5;
+    park(&local);
+    return arg;
+}
+int main(void) {
+    heap_ptr = malloc(64);
+    shared_anon = mmap(NULL, 4096, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS, -1, 0);
+    pthread_t t;
+    pthread_create(&t, NULL, worker, NULL);
+    pthread_join(t, NULL);
+    heap_ptr[0] = (int)g_counter + 1;
+    return 0;
+}
+"#;
+
+/// The u64 stored at symbol `name` in the target.
+async fn read_u64_at(state: &Arc<Mutex<AppState>>, name: &str) -> u64 {
+    let read = tool(state, "read_memory", json!({ "addr": name, "len": 8 })).await;
+    let bytes = hex::decode(text(&read["data_hex"])).unwrap();
+    u64::from_le_bytes(bytes.try_into().unwrap())
+}
+
+async fn addr_info(state: &Arc<Mutex<AppState>>, addr: Value) -> Value {
+    tool(state, "addr_info", json!({ "addr": addr })).await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn addr_info_classifies_globals_heap_stacks_guards_and_null() {
+    let _serial = crate::tracer::TEST_SERIAL.lock().await;
+    let (state, _root) = pthread_state("debug-addr-info", "addrinfo", ADDR_INFO_FIXTURE).await;
+    let launched = tool(&state, "launch", json!({ "binary": "addrinfo" })).await;
+    let pid = launched["pid"].as_i64().unwrap();
+    let bp = tool(&state, "set_breakpoint", json!({ "addr": "park" })).await;
+    let stop = cont(&state).await;
+    assert_eq!(stop["stop_reason"]["kind"], "breakpoint", "{stop}");
+    let worker = stop["stop_reason"]["tid"].as_i64().unwrap();
+    assert_ne!(worker, pid, "park runs in the worker: {stop}");
+
+    let global = addr_info(&state, json!("g_counter")).await;
+    assert_eq!(global["class"], "module", "{global}");
+    assert_eq!(global["section"], ".bss", "{global}");
+    assert_eq!(global["symbol"]["symbol"], "g_counter", "{global}");
+    assert_eq!(
+        text(&global["summary"]),
+        "addrinfo .bss g_counter",
+        "{global}"
+    );
+    // B-24 defect 4: a reverse lookup at a global's exact address names it.
+    let g_addr = global["addr"].as_u64().unwrap();
+    assert_reverse_lookup(&state, g_addr, "g_counter", 0).await;
+
+    let rodata = addr_info(&state, json!(read_u64_at(&state, "greeting").await)).await;
+    assert_eq!(rodata["class"], "module", "{rodata}");
+    assert_eq!(rodata["section"], ".rodata", "{rodata}");
+
+    let heap_addr = read_u64_at(&state, "heap_ptr").await;
+    let heap = addr_info(&state, json!(heap_addr)).await;
+    assert_eq!(heap["class"], "heap", "{heap}");
+    assert!(text(&heap["summary"]).starts_with("[heap] +0x"), "{heap}");
+
+    // park(int *local): rdi points at the worker's stack local.
+    let local = addr_info(&state, json!("$rdi")).await;
+    assert_eq!(local["class"], "stack", "{local}");
+    assert_eq!(local["thread_stack_of"].as_i64(), Some(worker), "{local}");
+    assert!(
+        text(&local["summary"]).starts_with(&format!("stack of thread {worker} (sp+0x")),
+        "{local}"
+    );
+
+    let below = local["region"]["start"].as_u64().unwrap() - 8;
+    let guard = addr_info(&state, json!(below)).await;
+    assert_eq!(guard["class"], "guard", "{guard}");
+    assert_eq!(
+        text(&guard["summary"]),
+        format!("guard page below thread {worker} stack"),
+        "{guard}"
+    );
+
+    let shared = addr_info(
+        &state,
+        json!(read_u64_at(&state, "shared_anon").await + 0x10),
+    )
+    .await;
+    assert_eq!(shared["class"], "shared_anon", "{shared}");
+    assert!(
+        text(&shared["summary"]).starts_with("shared anon rw-s +0x10"),
+        "{shared}"
+    );
+
+    let null = addr_info(&state, json!(8)).await;
+    assert_eq!(null["class"], "null_page", "{null}");
+    assert_eq!(null["summary"], "null page (NULL+0x8)", "{null}");
+
+    // A watch stop on a heap address names its region instead of null.
+    tool(&state, "remove_breakpoint", json!({ "id": bp["id"] })).await;
+    tool(
+        &state,
+        "set_breakpoint",
+        json!({ "addr": heap_addr, "kind": "watch_write", "len": 4 }),
+    )
+    .await;
+    let hit = cont(&state).await;
+    assert_eq!(hit["stop_reason"]["kind"], "watchpoint", "{hit}");
+    assert!(
+        text(&hit["stop_reason"]["watch"]["addr_location"]).starts_with("[heap] +0x"),
+        "{hit}"
+    );
+    tool(&state, "stop", json!({})).await;
+}
+
+/// Two threads on 256 KiB halves of one mmap with unrelated memory above them (one VMA),
+/// a third on a 64 KiB malloc'd stack inside [heap], and a perf map the target wrote
+/// with stale entries over an unmapped address and a live heap chunk.
+const ADDR_INFO_STACKS_FIXTURE: &str = r#"#include <pthread.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <sys/mman.h>
+#include <unistd.h>
+#define SLICE (256 * 1024)
+#define HEAP_STACK 65536
+char *pair;
+char *heap_before, *heap_stack, *heap_after;
+void *locals[3];
+pthread_barrier_t bar;
+__attribute__((noinline)) void ready(void) {}
+void *parked(void *arg) {
+    volatile int local = 1;
+    locals[(long)arg] = (void *)&local;
+    pthread_barrier_wait(&bar);
+    pthread_barrier_wait(&bar);
+    return NULL;
+}
+static void start(pthread_t *t, void *stack, size_t size, long slot) {
+    pthread_attr_t a;
+    pthread_attr_init(&a);
+    pthread_attr_setstack(&a, stack, size);
+    pthread_create(t, &a, parked, (void *)slot);
+}
+int main(void) {
+    heap_before = malloc(64);
+    heap_stack = malloc(HEAP_STACK);
+    heap_after = malloc(64);
+    pair = mmap(NULL, 3 * SLICE, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    char path[64];
+    snprintf(path, sizeof path, "/tmp/perf-%d.map", getpid());
+    FILE *f = fopen(path, "w");
+    fprintf(f, "100000 1000 stale_unmapped\n%lx 40 stale_heap\n", (unsigned long)heap_before);
+    fclose(f);
+    pthread_barrier_init(&bar, NULL, 4);
+    pthread_t t[3];
+    start(&t[0], pair, SLICE, 0);
+    start(&t[1], pair + SLICE, SLICE, 1);
+    start(&t[2], heap_stack, HEAP_STACK, 2);
+    pthread_barrier_wait(&bar);
+    ready();
+    pthread_barrier_wait(&bar);
+    for (int i = 0; i < 3; i++) pthread_join(t[i], NULL);
+    unlink(path);
+    return 0;
+}
+"#;
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn addr_info_bounds_thread_stacks_by_their_tcb_and_ignores_stale_perf_maps() {
+    let _serial = crate::tracer::TEST_SERIAL.lock().await;
+    let (state, _root) =
+        pthread_state("debug-addr-info-stacks", "stacks", ADDR_INFO_STACKS_FIXTURE).await;
+    let launched = tool(&state, "launch", json!({ "binary": "stacks" })).await;
+    let pid = launched["pid"].as_i64().unwrap();
+    tool(&state, "set_breakpoint", json!({ "addr": "ready" })).await;
+    let stop = cont(&state).await;
+    assert_eq!(stop["stop_reason"]["kind"], "breakpoint", "{stop}");
+
+    // Each half of the shared mapping is its own thread's stack.
+    let mut owners = Vec::new();
+    for slot in 0..2 {
+        let local = read_u64_at(&state, &format!("locals+{}", slot * 8)).await;
+        let info = addr_info(&state, json!(local)).await;
+        assert_eq!(info["class"], "stack", "slot {slot}: {info}");
+        assert!(info.get("ambiguous").is_none(), "slot {slot}: {info}");
+        owners.push(info["thread_stack_of"].as_i64().unwrap());
+    }
+    assert_ne!(owners[0], owners[1]);
+    assert!(!owners.contains(&pid), "{owners:?}");
+
+    // The unrelated third above both stacks is plain anonymous memory.
+    let pair = read_u64_at(&state, "pair").await;
+    let extra = addr_info(&state, json!(pair + 2 * 256 * 1024 + 0x100)).await;
+    assert_eq!(extra["class"], "anon", "{extra}");
+    assert!(extra["thread_stack_of"].is_null(), "{extra}");
+
+    // A stack in a malloc'd buffer names its thread; the heap around it does not.
+    let local = read_u64_at(&state, "locals+16").await;
+    let in_heap = addr_info(&state, json!(local)).await;
+    assert_eq!(in_heap["class"], "heap", "{in_heap}");
+    let heap_thread = in_heap["thread_stack_of"].as_i64();
+    assert!(
+        heap_thread.is_some_and(|t| t != pid && !owners.contains(&t)),
+        "{in_heap}"
+    );
+    let after = addr_info(&state, json!(read_u64_at(&state, "heap_after").await)).await;
+    let last = in_heap["region"]["end"].as_u64().unwrap() - 1;
+    let last = addr_info(&state, json!(last)).await;
+    for plain in [&after, &last] {
+        assert_eq!(plain["class"], "heap", "{plain}");
+        assert!(plain["thread_stack_of"].is_null(), "{plain}");
+    }
+
+    // Stale perf map entries never override the memory map.
+    let before = addr_info(&state, json!(read_u64_at(&state, "heap_before").await)).await;
+    assert_eq!(before["class"], "heap", "{before}");
+    assert!(before["thread_stack_of"].is_null(), "{before}");
+    assert!(
+        text(&before["stale_perf_map"]).contains("stale_heap"),
+        "{before}"
+    );
+    let unmapped = addr_info(&state, json!(0x10_0010)).await;
+    assert_eq!(unmapped["class"], "unmapped", "{unmapped}");
+    assert!(unmapped["region"].is_null(), "{unmapped}");
+    assert!(
+        text(&unmapped["stale_perf_map"]).contains("stale_unmapped"),
+        "{unmapped}"
+    );
+    tool(&state, "stop", json!({})).await;
+    let _ = std::fs::remove_file(format!("/tmp/perf-{pid}.map"));
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

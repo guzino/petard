@@ -231,6 +231,7 @@ pub fn is_debugger_tool(name: &str) -> bool {
             | "restore_snapshot"
             | "backtrace"
             | "lookup_symbol"
+            | "addr_info"
             | "read_output"
     )
 }
@@ -492,6 +493,17 @@ pub fn tool_schemas() -> Value {
             }
         },
         {
+            "name": "addr_info",
+            "description": "Classify any address in the live target: module image (ELF section and symbol+off), [heap], the stack of which thread (sp-relative), the guard page below a stack, JIT code, anonymous memory, null page or unmapped. Returns class, a one-line summary, the containing region (perms, offset, inode, path), section, symbol and thread_stack_of.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "addr": { "type": ["integer", "string"], "description": "Address: integer, \"0x..\" hex, symbol, symbol+off, module!symbol, file:line, or a register expression ($rsp, *(u64)$rdi)" }
+                },
+                "required": ["addr"]
+            }
+        },
+        {
             "name": "disassemble",
             "description": "Decode x86-64 instructions in the live target (Intel syntax). addr takes an address, symbol, symbol+off, file:line or register expression ($rip); without addr it starts a few instructions before the current pc. Each instruction has addr_hex, bytes, text, symbol+offset (at), the source line where it changes, branch targets with their symbol, and the breakpoint id where one is set; breakpoint bytes are masked back to the original instruction and the current pc is flagged. Give count (default 16) or a byte range (bytes).",
             "inputSchema": {
@@ -648,7 +660,7 @@ pub fn tool_schemas() -> Value {
         },
         {
             "name": "list_threads",
-            "description": "List threads for the active process (/proc/pid/task) and sync Thread IR nodes.",
+            "description": "List threads for the active process (/proc/pid/task) and sync Thread IR nodes. Each thread has state, pc, name, cpu, utime_ms/stime_ms, context switches, sig_blocked, wchan_before_stop and syscall: the syscall it was blocked in (futex op and uaddr_location, fd target) or null. Values that cannot be read are null, with the reason in unavailable.",
             "inputSchema": { "type": "object", "properties": {} }
         },
         {
@@ -1143,6 +1155,12 @@ pub(crate) async fn call_tool_with_meta(
                     .ok_or_else(|| anyhow::anyhow!("query required"))?;
                 let limit = args.get("limit").and_then(|v| v.as_u64()).unwrap_or(20) as usize;
                 app.session.lookup_symbol(query, limit)
+            }
+            "addr_info" => {
+                let addr = app
+                    .session
+                    .resolve_addr(args.get("addr").unwrap_or(&Value::Null))?;
+                app.session.addr_info(addr)
             }
             "disassemble" => {
                 let addr = match args.get("addr") {

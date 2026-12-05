@@ -105,13 +105,42 @@ For a caller frame (`frame` >= 1) the `frame_locals` `label` and that frame's `b
 { "query": "0x5a1330" }
 ```
 
-An address returns `location` with its `symbol`, `offset` and file:line. Addresses in .data/.bss resolve to the data symbol, also past the file-backed page where `.bss` is mapped anonymously (`big_bss+0x80000`). Heap and stack addresses return `location: null`. A name, `symbol+off` or `file:line` returns its runtime address; other text searches symbol names.
+An address returns `location` with its `symbol`, `offset` and file:line. Addresses in .data/.bss resolve to the data symbol, also past the file-backed page where `.bss` is mapped anonymously (`big_bss+0x80000`). Heap and stack addresses return `location: null`; use `addr_info` for those. A name, `symbol+off` or `file:line` returns its runtime address; other text searches symbol names.
 
 C++ (Itanium) names are demangled everywhere: labels, `backtrace`, `disassemble` and `lookup_symbol` show `ns::Widget::poke(int)`, not `_ZN2ns6Widget4pokeEi`. Any address field accepts a C++ function by its full signature (`ns::Widget::poke(int)`), its mangled name, or its name without parameters (`ns::Widget::poke`). When that name is overloaded (`ns::f(int)` and `ns::f(char const*)`), `ns::f` fails and lists the signatures; pass one of them or the mangled name. A signature at two addresses (the deleting `D0` and complete `D1` destructor are both `ns::Widget::~Widget()`) fails the same way and lists the mangled names; constructor and destructor aliases at one address (`C1`/`C2`, `D1`/`D2`) resolve by either mangled name. Compiler clones (`ns::checked(int) [clone .cold]`) resolve by their full or mangled name only, so `ns::checked` still means the function. An offset is split off only when a number follows the last `+`/`-`, so `operator+`, `operator-=` and `operator->` stay names and `operator+(A const&, A const&)+0x8` is offset 8. Search matches demangled and mangled names; search rows and `location` carry `mangled` when the symbol was mangled.
 
 PLT stubs (`.plt`, `.plt.sec`, `.plt.got`) carry `name@plt` symbols, so a call through the PLT reads `target: "0x... <fork@plt>"`, `lookup_symbol fork@plt` resolves the stub, and a pc inside it is labelled `fork@plt+0x4`. A bare `fork` still means the library function, never the stub.
 
 JIT code outside every mapped file is named from the target's perf map, `/tmp/perf-<pid>.map` in the target's mount namespace (lines `START SIZE name`, hex, as written by `PYTHONPERFSUPPORT=1`, `node --perf-basic-prof`, LuaJIT with `LUAJIT_USE_PERFTOOLS` or HotSpot `jcmd <pid> Compiler.perfmap`). The file is written by the target, so its names are marked and never stand in for real symbols: labels in stop locations, `set_breakpoint`, `backtrace` and `lookup_symbol` read `jit_answer+0x1 [perf-map]`, and `location.module` is `"[perf-map]"`. Only the explicit `perf-map!jit_answer` resolves a perf map name (a bare `jit_answer` does not), the most recently added entry wins when a name repeats, and an entry that lies inside a mapped file is refused. Search rows list perf map entries as `perf-map!name`. Breakpoints in perf map code skip the instruction-boundary check (`boundary_check: "skipped: ..."`). The file is re-read when its size or mtime changes: from where the last read stopped when it only grew (appended entries are named at the next stop), from the start when it was replaced or rewritten in place. A later line replaces earlier ones it overlaps. Bounds: at most 64 MiB and 1 M entries are read (`runtime_info` then reports `perf_map.truncated: true`), malformed lines are skipped, names are cut to 256 characters with control characters shown as `?` and Unicode format characters (bidi overrides, zero-width marks) removed, and a symlink or non-regular file is ignored.
+
+## addr_info
+
+```json
+{ "addr": "$rdi" }
+```
+
+Classifies any address (same address forms as `disassemble`). The result has `class`, a one-line `summary`, the containing `region` (full `/proc/<pid>/maps` row: perms, offset, dev, inode, path), and, where they apply, `section`, `symbol` (as in `lookup_symbol`) and `thread_stack_of` (tid). Three optional fields appear only when they apply:
+
+- `ambiguous: true`: `thread_stack_of` is a guess (see below).
+- `near_thread_stack` (tid): anonymous memory in a mapping holding that thread's sp, but outside its stack.
+- `stale_perf_map`: the perf map names this address although its mapping is not executable (or there is none); the class comes from the memory map.
+
+A thread's stack runs from its sp (less the 128-byte red zone) up to its TCB (`fs_base`), which glibc puts at the top of default and user-supplied stacks alike, so custom stacks the kernel merged into one mapping stay apart and unrelated memory merged above them is `anon`. When the TCB is not in the same mapping above sp (a non-glibc target), the thread with the greatest sp at or below the address is named with `ambiguous: true`. Below every sp of a mapping, the nearest sp above is named, with `ambiguous: true` when several stacks share the mapping. Farther than the target's `RLIMIT_STACK` (8 MiB if unlimited) from that sp, the address is `anon` instead. The main thread's kernel-named `[stack]` needs no bounds.
+
+| class | summary example |
+|---|---|
+| `module` | `libcrypto.so.3 .data rand_fork_count`, `fixture .rodata +0x2004` (offset from the module start when no symbol covers it), `fixture .bss big_bss+0x80000` |
+| `heap` | `[heap] +0x3a10`; `[heap] +0x10020 (stack of thread 1236, sp+0x20)` for a stack in a malloc'd buffer |
+| `stack` | `stack of thread 1234 (sp+0x18)`; `[stack] +0x..` when no traced thread's sp is in it |
+| `guard` | `guard page below thread 1235 stack` (a `---p` anonymous mapping directly below a stack) |
+| `no_access` | other `---p` anonymous mappings |
+| `shared_anon` | `shared anon rw-s +0x10` (MAP_SHARED anonymous, `/dev/zero (deleted)` in maps) |
+| `sysv_shm` / `memfd` | `SysV shm key 0x0000162e +0x10`, `memfd:ring +0x10` |
+| `jit` | anonymous executable mappings; `jit code py::f+0x10 [perf-map]` when the perf map names code in an executable mapping |
+| `anon`, `special`, `file` | other anonymous, `[vdso]`-style and non-ELF file mappings (no file offset for `(deleted)` files) |
+| `null_page` / `unmapped` | `null page (NULL+0x8)` below 0x10000; any other address outside every mapping |
+
+A data watchpoint stop's `watch.addr_location` falls back to this summary when the address has no symbol (heap, stack).
 
 ## maps / snapshot_ir / snapshot_ir_delta / project
 
@@ -120,6 +149,40 @@ JIT code outside every mapped file is named from the target's perf map, `/tmp/pe
 ## list_targets / select_target / list_threads
 
 Multi-process session and `/proc` Thread IR nodes.
+
+Each `list_threads` entry shows where the thread is and why it is not making progress:
+
+| Field | Notes |
+|---|---|
+| `tid`, `state`, `current`, `traced`, `held_stop`, `pc`, `pc_location` | `state` is the `/proc` state letter; `held_stop` is a stop not yet reported |
+| `name` | `/proc/<tid>/comm` (`pthread_setname_np`) |
+| `cpu` | CPU it last ran on (`stat` field 39) |
+| `utime_ms`, `stime_ms` | User and system CPU time |
+| `voluntary_ctxt_switches`, `nonvoluntary_ctxt_switches` | From `/proc/<tid>/status` |
+| `sig_blocked` | `SigBlk` mask, `"0x..."` |
+| `wchan_before_stop` | Kernel wait channel sampled just before Petard stopped the thread (`futex_wait_queue`, `pipe_read`, ...). `null` when it was running, was already stopped (the thread that reported the stop) or the kernel hides it |
+| `syscall` | The syscall the thread was blocked in, or `null` (running in user space, or stopped at a syscall boundary) |
+| `unavailable` | Only when something could not be read: file (`comm`, `stat`, `status`, `regs`) to error. Its fields are `null` |
+
+`syscall` comes from the registers, because every thread is in a ptrace stop between tool calls. A thread whose sleep was interrupted by Petard's SIGSTOP has `orig_rax` = syscall number and `rax` = the call's return value, which the program has not seen yet:
+
+- a kernel restart code (`-ERESTARTSYS`, ...): the kernel restarts the call when the thread resumes (`read`, `futex`, `nanosleep`, ...);
+- `-EINTR`: the call returns EINTR to the program on resume (`epoll_wait`, `epoll_pwait`, `semop`, `sigtimedwait`, `inotify` `read`, ...), and `restart` is `null`.
+
+A thread stopped in user space (spinning, on a breakpoint) has `orig_rax` = -1, because it entered the kernel through an interrupt or exception, so a `-4` that user code left in `rax` is not reported. A syscall entry/exit stop is a boundary and is `null` too.
+
+| Field | Notes |
+|---|---|
+| `abi` | `x86_64` (`syscall`) or `i386` (`int 0x80`, also from a 64-bit process), from `PTRACE_GET_SYSCALL_INFO` or the `cd 80` bytes before the pc |
+| `nr`, `name` | Syscall number and name in that ABI. `name` is `null` if unknown: i386 names cover only the common blocking calls below 424 |
+| `args` | Six raw arguments: `rdi rsi rdx r10 r8 r9` (x86_64), `ebx ecx edx esi edi ebp` (i386) |
+| `interrupted` | `true`: the stop interrupted the call |
+| `restart` | `ERESTARTSYS`, `ERESTARTNOINTR`, `ERESTARTNOHAND`, `ERESTART_RESTARTBLOCK`, or `null`: the call returns EINTR to the program on resume |
+| `restarted` | `true`: the thread is in `restart_syscall`, the kernel's continuation of a call that an earlier stop interrupted with `ERESTART_RESTARTBLOCK` (`nanosleep`, `clock_nanosleep`, `poll` or `futex` with a timeout). `nr`, `name` and `args` are those of the original call, remembered when the thread was resumed; they are `restart_syscall`'s own when Petard did not see the first stop |
+| `futex` | `futex` only: `uaddr`, `op_name` (`FUTEX_WAIT_PRIVATE`, ...), `val`, `uaddr_location` (symbol of the futex word, such as a mutex global) |
+| `fd` | Calls whose first argument is a file descriptor (`read`, `write`, `recvfrom`, `accept4`, `epoll_wait`, ...): `{fd, target}`, target from `/proc/<pid>/fd` |
+
+`list_threads` also sets `syscall` (name) and, for a futex, `futex_uaddr` on each Thread IR node.
 
 ## apply_constraint / record_test / record_trace / snapshot_sandbox
 
