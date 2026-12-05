@@ -215,6 +215,7 @@ pub fn is_debugger_tool(name: &str) -> bool {
             | "list_threads"
             | "select_thread"
             | "hit_summary"
+            | "hit_log"
             | "type_layout"
             | "frame_locals"
             | "disassemble"
@@ -413,7 +414,8 @@ pub fn tool_schemas() -> Value {
                     "kind": { "type": "string", "enum": ["software", "hardware", "watch_write", "watch_rw"], "default": "software" },
                     "len": { "type": "integer", "enum": [1, 2, 4, 8], "description": "Watchpoint length in bytes (default 8)" },
                     "condition": { "type": "string", "description": "Only stop (or log) when true, evaluated on the hitting thread: `lhs OP rhs` with == != < <= > >= over registers, numbers and loads, e.g. \"rdi == 3\" or \"*(u32)(rsi+16) > 2\"" },
-                    "action": { "type": "string", "enum": ["stop", "log"], "default": "stop", "description": "log: record each hit (thread, source line, watch old/new) and keep running; continue returns at the next real stop with a count, hit_summary groups the hits" },
+                    "action": { "type": "string", "enum": ["stop", "log"], "default": "stop", "description": "log: record each hit (thread, source line, watch old/new) and keep running; continue returns at the next real stop with a count, hit_summary groups the hits, hit_log lists them in order with timestamps" },
+                    "capture": { "type": "array", "items": { "type": "string" }, "maxItems": 4, "description": "action=log only: up to 4 evaluate expressions read on the hitting thread at each logged hit, e.g. [\"rdi\", \"*(u64)(rdi+8)\", \"*(u32)g_state\"]; hit_log shows them per row as captures {expr: \"0x..\"}" },
                     "force": { "type": "boolean", "default": false, "description": "Plant a software breakpoint even inside an instruction (refused by default: its int3 corrupts the instruction). Without a sized function symbol (JIT code, stripped binaries) the boundary is not checked and the result says boundary_check: skipped. A raw address after data embedded in .text, with no symbol or line-table row between them, can be misreported as inside an instruction: check with disassemble and pass force" }
                 },
                 "required": ["addr"]
@@ -428,7 +430,23 @@ pub fn tool_schemas() -> Value {
                     "breakpoint_id": { "type": "integer", "description": "Only this breakpoint" },
                     "recent": { "type": "boolean", "default": false, "description": "Also list the last 10 individual hits" },
                     "clear": { "type": "boolean", "default": false, "description": "Reset the log after reading" },
-                    "previous": { "type": "boolean", "default": false, "description": "Read the run before the current launch/attach" }
+                    "previous": { "type": "boolean", "default": false, "description": "Read the run before the current launch/attach" },
+                    "ring": { "type": "integer", "minimum": 1, "maximum": 100000, "description": "Rows kept for hit_log in the current run (default 200 per launch/attach, about 256 bytes per row); older rows are evicted and counted as dropped" }
+                }
+            }
+        },
+        {
+            "name": "hit_log",
+            "description": "Logged hits one row each, in sequence order across threads: {n, t_ns, dt_us_since_prev, tid, at, breakpoint_id, captures, old_hex/new_hex (watchpoints), held}. t_ns is CLOCK_MONOTONIC when the tracer saw the stop; held=true marks a stop seen while another was being reported (it happened before its report). Order is the tracer's observation order: two hits racing in one all-stop round may be swapped. Page with since_n=next_n; dropped/missed report rows the ring (hit_summary ring) evicted.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "since_n": { "type": "integer", "minimum": 0, "description": "First sequence number to return (default: the oldest kept); pass the previous next_n to page" },
+                    "limit": { "type": "integer", "minimum": 1, "maximum": 1000, "default": 50 },
+                    "tid": { "type": "integer", "description": "Only this thread" },
+                    "breakpoint_id": { "type": "integer", "description": "Only this breakpoint" },
+                    "previous": { "type": "boolean", "default": false, "description": "Read the run before the current launch/attach" },
+                    "record": { "type": "boolean", "default": false, "description": "Store the returned rows as a Trace IR node (trace_node_id) linked to the active process" }
                 }
             }
         },
@@ -1075,16 +1093,50 @@ pub(crate) async fn call_tool_with_meta(
                     .and_then(|v| v.as_str())
                     .filter(|s| !s.trim().is_empty());
                 let log = args.get("action").and_then(|v| v.as_str()) == Some("log");
+                let capture: Vec<String> = match args.get("capture") {
+                    None | Some(Value::Null) => Vec::new(),
+                    Some(Value::String(c)) => vec![c.clone()],
+                    Some(Value::Array(a)) => a
+                        .iter()
+                        .map(|v| {
+                            v.as_str()
+                                .map(str::to_string)
+                                .ok_or_else(|| anyhow::anyhow!("capture entries must be strings"))
+                        })
+                        .collect::<Result<_>>()?,
+                    Some(_) => anyhow::bail!("capture must be an array of expressions"),
+                };
                 let force = args.get("force").and_then(|v| v.as_bool()).unwrap_or(false);
                 app.session
-                    .set_breakpoint(addr, kind, len, condition, log, force)
+                    .set_breakpoint(addr, kind, len, condition, log, &capture, force)
             }
             "hit_summary" => {
                 let bp = args.get("breakpoint_id").and_then(|v| v.as_u64());
                 let clear = args.get("clear").and_then(|v| v.as_bool()).unwrap_or(false);
                 let recent = args.get("recent").and_then(|v| v.as_bool()).unwrap_or(false);
                 let previous = args.get("previous").and_then(|v| v.as_bool()).unwrap_or(false);
-                app.session.hit_summary(bp, clear, recent, previous)
+                let ring = args
+                    .get("ring")
+                    .and_then(|v| v.as_u64())
+                    .map(|n| usize::try_from(n).unwrap_or(usize::MAX));
+                app.session.hit_summary(bp, clear, recent, previous, ring)
+            }
+            "hit_log" => {
+                let q = crate::debug::HitLogQuery {
+                    since_n: args.get("since_n").and_then(|v| v.as_u64()),
+                    limit: args
+                        .get("limit")
+                        .and_then(|v| v.as_u64())
+                        .map_or(50, |n| usize::try_from(n).unwrap_or(usize::MAX)),
+                    tid: args
+                        .get("tid")
+                        .and_then(|v| v.as_i64())
+                        .and_then(|t| i32::try_from(t).ok()),
+                    breakpoint_id: args.get("breakpoint_id").and_then(|v| v.as_u64()),
+                    previous: args.get("previous").and_then(|v| v.as_bool()).unwrap_or(false),
+                    record: args.get("record").and_then(|v| v.as_bool()).unwrap_or(false),
+                };
+                app.session.hit_log(q)
             }
             "type_layout" => {
                 let name = args

@@ -96,12 +96,115 @@ struct HitLog {
     by_site: BTreeMap<(u64, u64, i32), u64>,
     /// (breakpoint id, old hex, new hex) -> hits, for watchpoints.
     changes: BTreeMap<(u64, String, String), u64>,
-    recent: VecDeque<Value>,
+    /// The last `ring_rows()` hits in sequence order (`hit_log`, `hit_summary recent`).
+    rows: VecDeque<HitRow>,
+    /// Ring size set with `hit_summary {ring}`; 0 means `HIT_LOG_RING`.
+    ring: usize,
+    /// Rows evicted from the ring this run.
+    dropped: u64,
     /// `symbol+off (file:line)` per logged pc, resolved while the target is alive.
     labels: HashMap<u64, Option<String>>,
 }
 
-const HIT_LOG_RECENT: usize = 200;
+impl HitLog {
+    fn ring_rows(&self) -> usize {
+        if self.ring == 0 {
+            HIT_LOG_RING
+        } else {
+            self.ring
+        }
+    }
+
+    /// Shrink the ring to `ring_rows()`, counting evicted rows as dropped.
+    fn trim(&mut self) {
+        while self.rows.len() > self.ring_rows() {
+            self.rows.pop_front();
+            self.dropped += 1;
+        }
+    }
+
+    /// A fresh log for the same run, keeping its ring size.
+    fn cleared(&self) -> HitLog {
+        HitLog {
+            pid: self.pid,
+            started_by: self.started_by,
+            run: self.run,
+            ring: self.ring,
+            ..HitLog::default()
+        }
+    }
+}
+
+/// One logged hit. Compact on purpose: at most about 256 bytes with 4 captures and
+/// watch bytes, so the largest ring (`HIT_LOG_RING_MAX` rows) stays near 25 MB.
+struct HitRow {
+    n: u64,
+    /// `CLOCK_MONOTONIC` when `waitpid` returned this stop.
+    t_ns: u64,
+    /// The stop was held while another was reported: it happened before its report.
+    held: bool,
+    breakpoint_id: u64,
+    tid: i32,
+    pc: u64,
+    /// Watchpoints: bytes before and after the access, hex.
+    watch: Option<Box<(String, String)>>,
+    /// The breakpoint's capture expressions and their values (`None`: unreadable).
+    captures: Option<Captures>,
+}
+
+/// Capture expressions and the values read at one hit (`None`: unreadable).
+type Captures = (Arc<[String]>, Box<[Option<u64>]>);
+
+impl HitRow {
+    fn to_json(&self, at: String) -> Value {
+        let mut row = serde_json::json!({
+            "n": self.n,
+            "t_ns": self.t_ns,
+            "tid": self.tid,
+            "at": at,
+            "breakpoint_id": self.breakpoint_id,
+        });
+        if let Some((names, values)) = &self.captures {
+            let captures: serde_json::Map<String, Value> = names
+                .iter()
+                .zip(values.iter())
+                .map(|(name, v)| {
+                    let v = match v {
+                        Some(v) => serde_json::json!(format!("0x{v:x}")),
+                        None => serde_json::json!("unreadable"),
+                    };
+                    (name.clone(), v)
+                })
+                .collect();
+            row["captures"] = Value::Object(captures);
+        }
+        if let Some(w) = &self.watch {
+            row["old_hex"] = serde_json::json!(w.0);
+            row["new_hex"] = serde_json::json!(w.1);
+        }
+        if self.held {
+            row["held"] = serde_json::json!(true);
+        }
+        row
+    }
+}
+
+/// Arguments of `hit_log`.
+pub struct HitLogQuery {
+    pub since_n: Option<u64>,
+    pub limit: usize,
+    pub tid: Option<i32>,
+    pub breakpoint_id: Option<u64>,
+    pub previous: bool,
+    pub record: bool,
+}
+
+/// Default logged-hit ring per launch/attach, and the most `hit_summary {ring}` allows.
+const HIT_LOG_RING: usize = 200;
+const HIT_LOG_RING_MAX: usize = 100_000;
+/// Capture expressions per breakpoint, and rows per `hit_log` page.
+const MAX_CAPTURES: usize = 4;
+const HIT_LOG_PAGE_MAX: usize = 1000;
 /// A logging `continue` hands back to the agent after this many hits or this long.
 const MAX_AUTO_HITS: u64 = 100_000;
 const MAX_AUTO_TIME: Duration = Duration::from_secs(120);
@@ -134,6 +237,34 @@ fn check_condition_syntax(cond: &str, regs: &Value) -> Result<()> {
     crate::eval::eval_condition(cond, regs, |_, len| Ok(vec![0u8; len]))
         .map(|_| ())
         .map_err(|e| anyhow!("condition `{cond}`: {e:#}"))
+}
+
+/// `capture` of `set_breakpoint`: at most `MAX_CAPTURES` distinct, non-empty
+/// expressions, only on logging breakpoints (a stopping one can be read with `evaluate`).
+fn check_captures(capture: &[String], log: bool) -> Result<Option<Arc<[String]>>> {
+    let exprs: Vec<String> = capture
+        .iter()
+        .map(|c| c.trim().to_string())
+        .filter(|c| !c.is_empty())
+        .collect();
+    if exprs.is_empty() {
+        return Ok(None);
+    }
+    if !log {
+        bail!("capture needs action: \"log\"; at a stopping breakpoint read values with evaluate");
+    }
+    if exprs.len() > MAX_CAPTURES {
+        bail!(
+            "at most {MAX_CAPTURES} capture expressions, got {}",
+            exprs.len()
+        );
+    }
+    for (i, e) in exprs.iter().enumerate() {
+        if exprs[..i].contains(e) {
+            bail!("capture `{e}` is listed twice");
+        }
+    }
+    Ok(Some(exprs.into()))
 }
 
 /// Turn the last auto-resumed stop into a `log_limit` hand-back. That breakpoint only
@@ -256,6 +387,8 @@ struct Breakpoint {
     condition: Option<String>,
     /// `action: "log"`: record the hit and resume instead of stopping.
     log: bool,
+    /// `capture`: expressions evaluated on the hitting thread at each logged hit.
+    captures: Option<Arc<[String]>>,
 }
 
 struct TargetSlot {
@@ -408,6 +541,8 @@ pub struct DebugSession {
     /// Logs of other live targets while another is selected, by pid: each target keeps
     /// its own counts across `select_target`.
     parked_hit_logs: HashMap<i32, HitLog>,
+    /// `CLOCK_MONOTONIC` of the stop being reported and whether it was a held one.
+    last_stop_at: (u64, bool),
 }
 
 impl DebugSession {
@@ -423,6 +558,7 @@ impl DebugSession {
             hit_log: HitLog::default(),
             previous_hit_log: None,
             parked_hit_logs: HashMap::new(),
+            last_stop_at: (0, false),
         }
     }
 
@@ -1050,6 +1186,12 @@ impl DebugSession {
             // A second thread stopped while the first stop was being reported: report it
             // now without resuming anything.
             if let Some((tid, status)) = self.active_slot_mut()?.tasks.take_held() {
+                let seen = self
+                    .active_slot()?
+                    .tasks
+                    .get(tid)
+                    .map_or(0, |t| t.held_t_ns);
+                self.last_stop_at = (seen, true);
                 return self.report_task_stop(tid, status);
             }
             self.gate.enter(pid.as_raw());
@@ -1406,6 +1548,7 @@ impl DebugSession {
     /// Like [`Self::set_breakpoint_kind`], with the watch length and the resolved
     /// `symbol+off (file:line)` of `addr` in the result. A software breakpoint inside an
     /// instruction is refused unless `force`; a hardware one there only warns.
+    #[allow(clippy::too_many_arguments)]
     pub fn set_breakpoint(
         &mut self,
         addr: u64,
@@ -1413,13 +1556,21 @@ impl DebugSession {
         len: Option<u8>,
         condition: Option<&str>,
         log: bool,
+        capture: &[String],
         force: bool,
     ) -> Result<serde_json::Value> {
-        if let Some(cond) = condition {
-            // Reject a malformed condition now, not at the first hit.
+        let captures = check_captures(capture, log)?;
+        if condition.is_some() || captures.is_some() {
+            // Reject a malformed condition or capture now, not at the first hit.
             let tid = self.current_tid()?;
             let regs = get_user_regs(tid).map_err(|e| self.escalate_gone(e))?;
-            check_condition_syntax(cond, &regs)?;
+            if let Some(cond) = condition {
+                check_condition_syntax(cond, &regs)?;
+            }
+            for expr in captures.iter().flat_map(|c| c.iter()) {
+                crate::eval::evaluate_expr(expr, &regs, |_, len| Ok(vec![0u8; len]))
+                    .map_err(|e| anyhow!("capture `{expr}`: {e:#}"))?;
+            }
         }
         let mut out = match kind.trim().to_ascii_lowercase().as_str() {
             k @ ("watch" | "watch_write" | "watch_rw" | "watch_readwrite") => {
@@ -1468,9 +1619,13 @@ impl DebugSession {
             if let Some(bp) = self.active_slot_mut()?.breakpoints.get_mut(&id) {
                 bp.condition = condition.map(str::to_string);
                 bp.log = log;
+                bp.captures = captures.clone();
             }
             if let Some(cond) = condition {
                 out["condition"] = serde_json::json!(cond);
+            }
+            if let Some(c) = &captures {
+                out["capture"] = serde_json::json!(c.as_ref());
             }
             if log {
                 out["action"] = serde_json::json!("log");
@@ -1598,11 +1753,11 @@ impl DebugSession {
         ) {
             return Ok(AutoResume::Stop);
         }
-        let Some((condition, log)) = self
+        let Some((condition, log, captures)) = self
             .active_slot()?
             .breakpoints
             .get(&id)
-            .map(|b| (b.condition.clone(), b.log))
+            .map(|b| (b.condition.clone(), b.log, b.captures.clone()))
         else {
             return Ok(AutoResume::Stop);
         };
@@ -1640,25 +1795,43 @@ impl DebugSession {
             let label = self.resolver().ok().and_then(|r| r.label(pc));
             self.hit_log.labels.insert(pc, label);
         }
+        // One `process_vm_readv` per load, on the hitting thread's registers.
+        let captures = captures.map(|names| {
+            let values = names
+                .iter()
+                .map(|expr| {
+                    crate::eval::evaluate_expr(expr, &regs, |a, l| {
+                        let mut buf = vec![0u8; l];
+                        read_proc_mem(tid, a, &mut buf)?;
+                        Ok(buf)
+                    })
+                    .ok()
+                    .and_then(|v| v["value"].as_u64())
+                })
+                .collect();
+            (names, values)
+        });
+        let (t_ns, held) = self.last_stop_at;
         let log = &mut self.hit_log;
         log.total += 1;
         *log.by_site.entry((id, pc, tid.as_raw())).or_default() += 1;
-        if reason.watch.is_some() {
+        let watch = reason.watch.is_some().then(|| {
             *log.changes
                 .entry((id, old.clone(), new.clone()))
                 .or_default() += 1;
-        }
-        if log.recent.len() >= HIT_LOG_RECENT {
-            log.recent.pop_front();
-        }
-        log.recent.push_back(serde_json::json!({
-            "n": log.total,
-            "breakpoint_id": id,
-            "tid": tid.as_raw(),
-            "pc": pc,
-            "old_hex": (!old.is_empty()).then_some(old),
-            "new_hex": (!new.is_empty()).then_some(new),
-        }));
+            Box::new((old, new))
+        });
+        log.rows.push_back(HitRow {
+            n: log.total,
+            t_ns,
+            held,
+            breakpoint_id: id,
+            tid: tid.as_raw(),
+            pc,
+            watch,
+            captures,
+        });
+        log.trim();
         Ok(AutoResume::Logged)
     }
 
@@ -1867,7 +2040,18 @@ impl DebugSession {
         clear: bool,
         with_recent: bool,
         previous: bool,
+        ring: Option<usize>,
     ) -> Result<serde_json::Value> {
+        if let Some(rows) = ring {
+            if previous {
+                bail!("ring sets the current run's log; the previous run no longer records");
+            }
+            if !(1..=HIT_LOG_RING_MAX).contains(&rows) {
+                bail!("ring must be 1..={HIT_LOG_RING_MAX} rows, got {rows}");
+            }
+            self.hit_log.ring = rows;
+            self.hit_log.trim();
+        }
         // The previous run's addresses may not map to today's modules (ASLR): only its
         // own labels, resolved while it was alive, describe them.
         let resolver = if previous { None } else { self.resolver().ok() };
@@ -1916,17 +2100,15 @@ impl DebugSession {
             .map(|((id, old, new), n)| serde_json::json!({ "breakpoint_id": id, "old_hex": old, "new_hex": new, "hits": n }))
             .collect();
         let recent: Vec<Value> = log
-            .recent
+            .rows
             .iter()
-            .filter(|r| r["breakpoint_id"].as_u64().is_some_and(keep))
+            .filter(|r| keep(r.breakpoint_id))
             .rev()
             .take(if with_recent { 10 } else { 0 })
             .map(|r| {
-                let mut r = r.clone();
-                if let Some(pc) = r["pc"].as_u64() {
-                    r["at"] = serde_json::json!(label(pc));
-                }
-                r
+                let mut row = r.to_json(label(r.pc).unwrap_or_else(|| format!("0x{:x}", r.pc)));
+                row["pc"] = serde_json::json!(r.pc);
+                row
             })
             .collect();
         let total: u64 = sites.iter().filter_map(|s| s["hits"].as_u64()).sum();
@@ -1939,6 +2121,7 @@ impl DebugSession {
             "sites": sites,
             "watch_changes": changes,
             "recent": recent,
+            "ring": { "rows": log.rows.len(), "max_rows": log.ring_rows(), "dropped": log.dropped },
             "cleared": clear,
         });
         if let (false, Some(prev)) = (previous, self.previous_hit_log.as_ref()) {
@@ -1954,15 +2137,116 @@ impl DebugSession {
             if previous {
                 self.previous_hit_log = None;
             } else {
-                let (pid, started_by, run) =
-                    (self.hit_log.pid, self.hit_log.started_by, self.hit_log.run);
-                self.hit_log = HitLog {
-                    pid,
-                    started_by,
-                    run,
-                    ..HitLog::default()
-                };
+                self.hit_log = self.hit_log.cleared();
             }
+        }
+        Ok(out)
+    }
+
+    /// `hit_log`: logged hits one row each, in the tracer's sequence order, from `since_n`
+    /// on. `next_n` pages on (every row exactly once); `dropped`/`missed` say what the
+    /// ring evicted. `record` stores the page as a Trace IR node.
+    pub fn hit_log(&mut self, q: HitLogQuery) -> Result<serde_json::Value> {
+        let resolver = if q.previous {
+            None
+        } else {
+            self.resolver().ok()
+        };
+        let log = if q.previous {
+            self.previous_hit_log
+                .as_ref()
+                .ok_or_else(|| anyhow!("no previous run with logged hits"))?
+        } else {
+            &self.hit_log
+        };
+        let label = |pc: u64| {
+            log.labels
+                .get(&pc)
+                .cloned()
+                .flatten()
+                .or_else(|| resolver.as_ref().and_then(|r| r.label(pc)))
+                .unwrap_or_else(|| format!("0x{pc:x}"))
+        };
+        let since = q.since_n.unwrap_or(0);
+        let limit = q.limit.clamp(1, HIT_LOG_PAGE_MAX);
+        let matches = |r: &HitRow| {
+            q.tid.is_none_or(|t| t == r.tid) && q.breakpoint_id.is_none_or(|b| b == r.breakpoint_id)
+        };
+        let mut prev_t: Option<u64> = None;
+        let mut rows: Vec<Value> = Vec::new();
+        let mut more = false;
+        for r in log.rows.iter().filter(|r| matches(r)) {
+            if r.n < since {
+                prev_t = Some(r.t_ns);
+                continue;
+            }
+            if rows.len() == limit {
+                more = true;
+                break;
+            }
+            let mut row = r.to_json(label(r.pc));
+            // Signed: a held stop was seen before the row reported ahead of it.
+            row["dt_us_since_prev"] = match prev_t {
+                Some(p) => {
+                    let us = (i128::from(r.t_ns) - i128::from(p)) as f64 / 1000.0;
+                    serde_json::json!((us * 10.0).round() / 10.0)
+                }
+                None => Value::Null,
+            };
+            prev_t = Some(r.t_ns);
+            rows.push(row);
+        }
+        let next_n = match rows.last() {
+            Some(last) if more => last["n"].as_u64().unwrap_or(0) + 1,
+            _ => (log.total + 1).max(since),
+        };
+        let (pid, run, total, dropped, ring) =
+            (log.pid, log.run, log.total, log.dropped, log.ring_rows());
+        let oldest_n = log.rows.front().map(|r| r.n);
+        let mut out = serde_json::json!({
+            "run": if q.previous { "previous" } else { "current" },
+            "pid": pid,
+            "launch_number": run,
+            "total_hits": total,
+            "rows": rows,
+            "next_n": next_n,
+            "more": more,
+            "oldest_n": oldest_n,
+            "dropped": dropped,
+            "ring": ring,
+        });
+        // Rows the caller asked for that the ring no longer has.
+        let first_kept = oldest_n.unwrap_or(total + 1);
+        if dropped > 0 && since < first_kept {
+            let missed = first_kept - since.max(1);
+            out["missed"] = serde_json::json!(missed);
+            out["note"] = serde_json::json!(format!(
+                "{missed} earlier rows (before any filter) were evicted from the {ring}-row ring; raise it with hit_summary {{ring}} before the run"
+            ));
+        }
+        if q.record {
+            let (Some(first), Some(last)) = (
+                out["rows"].as_array().and_then(|r| r.first()),
+                out["rows"].as_array().and_then(|r| r.last()),
+            ) else {
+                bail!("nothing to record: no rows in this window");
+            };
+            let (a, b) = (
+                first["n"].as_u64().unwrap_or(0),
+                last["n"].as_u64().unwrap_or(0),
+            );
+            let pid = pid.unwrap_or(0);
+            let key = format!("hit_log:pid{pid}:run{run}:n{a}-{b}");
+            let summary = format!(
+                "{} logged hits n={a}..{b} (pid {pid}, launch {run})",
+                out["rows"].as_array().map_or(0, Vec::len)
+            );
+            let events = out["rows"].clone();
+            let (node, _) = self
+                .ir
+                .record_trace(&key, &summary, Some(events), None)
+                .map_err(|e| anyhow!(e))?;
+            out["trace_node_id"] = serde_json::json!(node);
         }
         Ok(out)
     }
@@ -2016,6 +2300,7 @@ impl DebugSession {
                 last_bytes: current.clone(),
                 condition: None,
                 log: false,
+                captures: None,
             },
         );
         self.sync_ir_breakpoints();
@@ -2677,6 +2962,7 @@ impl DebugSession {
                         last_bytes: None,
                         condition: None,
                         log: false,
+                        captures: None,
                     },
                 );
                 self.sync_ir_breakpoints();
@@ -2713,6 +2999,7 @@ impl DebugSession {
                         last_bytes: None,
                         condition: None,
                         log: false,
+                        captures: None,
                     },
                 );
                 self.sync_ir_breakpoints();
@@ -3291,7 +3578,7 @@ impl DebugSession {
                 break;
             };
             if threads::report_during_step_off(sig) && t.held.is_none() {
-                t.held = Some(status);
+                t.hold(status);
             } else if threads::pass_silently(sig) && later.is_none() {
                 later = Some(sig);
             } else {
@@ -3318,7 +3605,7 @@ impl DebugSession {
                 // reported, anything else is delivered on resume.
                 if let Some(t) = self.active_slot_mut()?.tasks.get_mut(tid) {
                     if threads::report_during_step_off(sig) && t.held.is_none() {
-                        t.held = Some(status);
+                        t.hold(status);
                     } else if let Some(d) = threads::deliverable(sig) {
                         if let Some(prev) = later.replace(d) {
                             tracing::warn!(
@@ -3485,6 +3772,7 @@ impl DebugSession {
                 ) {
                     Ok(WaitStatus::StillAlive) | Err(Errno::EINTR) => {}
                     Ok(status) => {
+                        self.last_stop_at = (threads::monotonic_ns(), false);
                         if !matches!(status, WaitStatus::Exited(..) | WaitStatus::Signaled(..)) {
                             if let Some(t) = self.active_slot_mut()?.tasks.get_mut(tid) {
                                 t.stopped = true;
@@ -3693,7 +3981,7 @@ impl DebugSession {
                             } else if threads::pass_silently(sig) {
                                 t.deliver = Some(sig);
                             } else if sig != Signal::SIGSTOP {
-                                t.held = Some(status);
+                                t.hold(status);
                             }
                         }
                         if new_thread {

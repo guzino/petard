@@ -42,6 +42,32 @@ A signal sent to the target (`kill`, `tgkill`, SIGPIPE from a write) stops `cont
 - `breakpoint_limits` reports soft used vs hardware limit/used/remaining/slots.
 - Multi-threaded targets: other threads that hit the same `int3` while the first hit was being reported keep that hit and report it on the next `continue`. Removing a software breakpoint rewinds those threads onto the restored instruction and drops their pending hit, so they resume cleanly instead of one byte into it; the result lists them in `rewound_threads`. `detach` rewinds them the same way, and `step` on a thread holding a hit reports that hit first. Removing a hardware breakpoint or watchpoint drops other threads' pending hits from its debug-register slot (`dropped_held_stops`).
 - `condition` is checked for grammar and register names when planted; loads are only performed at hits, so `*(u16)(rdi+16) != 128` is accepted on a function entry even while `rdi` is not a pointer. The check does not tell whether a condition can ever hold: `*(u64)rdi == *(u64)rdi + 1` is accepted and never stops.
+- `capture` (with `action: "log"` only): up to 4 expressions in the `evaluate` grammar, checked like `condition` when planted and evaluated on the hitting thread at each logged hit. Each load costs one `process_vm_readv` per hit. `hit_log` shows the values per row as `captures: {"rdi": "0x..", ...}`; a load that fails reads `"unreadable"`.
+
+```json
+{ "addr": "set_state", "action": "log", "capture": ["rdi", "*(u64)(rdi+8)", "*(u32)g_state"] }
+```
+
+## hit_summary / hit_log
+
+Both read the hits of `action: "log"` breakpoints and watchpoints for the current launch/attach. Each launch or attach starts a fresh log; the run before stays readable with `previous: true`.
+
+`hit_summary` groups the hits by breakpoint, source line and thread, with watched-value changes (`recent: true` adds the last 10 rows). Its counts cover every hit of the run.
+
+`hit_log` lists the hits one row each, in sequence order across threads:
+
+```json
+{ "since_n": 0, "limit": 50, "tid": 4242, "breakpoint_id": 2, "previous": false, "record": false }
+```
+
+All arguments are optional. Each row is `{n, t_ns, dt_us_since_prev, tid, at, breakpoint_id}`, plus `captures` when the breakpoint has them, `old_hex`/`new_hex` for watchpoints, and `held: true` for a held stop.
+
+- `n` is the run's sequence number. `t_ns` is `CLOCK_MONOTONIC` when the tracer's `waitpid` returned the stop. `dt_us_since_prev` is the gap to the previous row that matches the same filters, in microseconds; it is `null` for the first.
+- `held: true` marks a stop that another thread took while the first stop was being reported. It is reported on the next `continue`, so its `t_ns` is earlier than the row before it and its `dt_us_since_prev` can be negative.
+- Order is the tracer's observation order, not the hardware order: the tracer polls the threads with naps of up to 5 ms, so two hits racing in one all-stop round may be reported swapped. `t_ns` narrows that but cannot fix it. True ordering needs record/replay.
+- Paging: pass the result's `next_n` as `since_n` to get the next page; every row comes back exactly once. `more` says whether matching rows remain past this page.
+- The rows live in a ring of 200 rows per launch/attach. `hit_summary {ring: N}` (1 to 100,000) resizes the current run's ring; set it before the `continue` that logs. A row takes at most about 256 bytes (4 captures and watch bytes included), so the largest ring stays near 25 MB. `dropped` counts the rows evicted this run. When `since_n` asks for evicted rows, the result also has `missed` (counted before any filter) and a `note`.
+- `record: true` stores the returned rows as a Trace IR node (`trace_node_id`), linked to the active process.
 
 ## Address forms (read_memory / write_memory / set_breakpoint / disassemble / type_layout)
 
