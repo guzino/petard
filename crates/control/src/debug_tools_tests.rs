@@ -1092,6 +1092,113 @@ async fn watchpoint_fires_in_any_thread_and_reset_never_hangs() {
     assert_eq!(exit["stop_reason"]["kind"], "exited", "{exit}");
 }
 
+const ADDR_INFO_FIXTURE: &str = r#"#include <pthread.h>
+#include <stdlib.h>
+const char *greeting = "addr-info-rodata";
+long g_counter;
+int *heap_ptr;
+__attribute__((noinline)) void park(int *local) {
+    *local += 1;
+}
+void *worker(void *arg) {
+    int local = 5;
+    park(&local);
+    return arg;
+}
+int main(void) {
+    heap_ptr = malloc(64);
+    pthread_t t;
+    pthread_create(&t, NULL, worker, NULL);
+    pthread_join(t, NULL);
+    heap_ptr[0] = (int)g_counter + 1;
+    return 0;
+}
+"#;
+
+/// The u64 stored at symbol `name` in the target.
+async fn read_u64_at(state: &Arc<Mutex<AppState>>, name: &str) -> u64 {
+    let read = tool(state, "read_memory", json!({ "addr": name, "len": 8 })).await;
+    let bytes = hex::decode(text(&read["data_hex"])).unwrap();
+    u64::from_le_bytes(bytes.try_into().unwrap())
+}
+
+async fn addr_info(state: &Arc<Mutex<AppState>>, addr: Value) -> Value {
+    tool(state, "addr_info", json!({ "addr": addr })).await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn addr_info_classifies_globals_heap_stacks_guards_and_null() {
+    let _serial = crate::tracer::TEST_SERIAL.lock().await;
+    let (state, _root) = pthread_state("debug-addr-info", "addrinfo", ADDR_INFO_FIXTURE).await;
+    let launched = tool(&state, "launch", json!({ "binary": "addrinfo" })).await;
+    let pid = launched["pid"].as_i64().unwrap();
+    let bp = tool(&state, "set_breakpoint", json!({ "addr": "park" })).await;
+    let stop = cont(&state).await;
+    assert_eq!(stop["stop_reason"]["kind"], "breakpoint", "{stop}");
+    let worker = stop["stop_reason"]["tid"].as_i64().unwrap();
+    assert_ne!(worker, pid, "park runs in the worker: {stop}");
+
+    let global = addr_info(&state, json!("g_counter")).await;
+    assert_eq!(global["class"], "module", "{global}");
+    assert_eq!(global["section"], ".bss", "{global}");
+    assert_eq!(global["symbol"]["symbol"], "g_counter", "{global}");
+    assert_eq!(
+        text(&global["summary"]),
+        "addrinfo .bss g_counter",
+        "{global}"
+    );
+    // B-24 defect 4: a reverse lookup at a global's exact address names it.
+    let g_addr = global["addr"].as_u64().unwrap();
+    assert_reverse_lookup(&state, g_addr, "g_counter", 0).await;
+
+    let rodata = addr_info(&state, json!(read_u64_at(&state, "greeting").await)).await;
+    assert_eq!(rodata["class"], "module", "{rodata}");
+    assert_eq!(rodata["section"], ".rodata", "{rodata}");
+
+    let heap_addr = read_u64_at(&state, "heap_ptr").await;
+    let heap = addr_info(&state, json!(heap_addr)).await;
+    assert_eq!(heap["class"], "heap", "{heap}");
+    assert!(text(&heap["summary"]).starts_with("[heap] +0x"), "{heap}");
+
+    // park(int *local): rdi points at the worker's stack local.
+    let local = addr_info(&state, json!("$rdi")).await;
+    assert_eq!(local["class"], "stack", "{local}");
+    assert_eq!(local["thread_stack_of"].as_i64(), Some(worker), "{local}");
+    assert!(
+        text(&local["summary"]).starts_with(&format!("stack of thread {worker} (sp+0x")),
+        "{local}"
+    );
+
+    let below = local["region"]["start"].as_u64().unwrap() - 8;
+    let guard = addr_info(&state, json!(below)).await;
+    assert_eq!(guard["class"], "guard", "{guard}");
+    assert_eq!(
+        text(&guard["summary"]),
+        format!("guard page below thread {worker} stack"),
+        "{guard}"
+    );
+
+    let null = addr_info(&state, json!(8)).await;
+    assert_eq!(null["class"], "null_page", "{null}");
+    assert_eq!(null["summary"], "null page (NULL+0x8)", "{null}");
+
+    // A watch stop on a heap address names its region instead of null.
+    tool(&state, "remove_breakpoint", json!({ "id": bp["id"] })).await;
+    tool(
+        &state,
+        "set_breakpoint",
+        json!({ "addr": heap_addr, "kind": "watch_write", "len": 4 }),
+    )
+    .await;
+    let hit = cont(&state).await;
+    assert_eq!(hit["stop_reason"]["kind"], "watchpoint", "{hit}");
+    assert!(
+        text(&hit["stop_reason"]["watch"]["addr_location"]).starts_with("[heap] +0x"),
+        "{hit}"
+    );
+    tool(&state, "stop", json!({})).await;
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn frame_locals_reads_parameters_and_locals_in_every_frame() {
     let _serial = crate::tracer::TEST_SERIAL.lock().await;

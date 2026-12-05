@@ -92,7 +92,28 @@ For a caller frame (`frame` >= 1) the `frame_locals` `label` shows the line of t
 { "query": "0x5a1330" }
 ```
 
-An address returns `location` with its `symbol`, `offset` and file:line. Addresses in .data/.bss resolve to the data symbol, also past the file-backed page where `.bss` is mapped anonymously (`big_bss+0x80000`). Heap and stack addresses return `location: null`. A name, `symbol+off` or `file:line` returns its runtime address; other text searches symbol names.
+An address returns `location` with its `symbol`, `offset` and file:line. Addresses in .data/.bss resolve to the data symbol, also past the file-backed page where `.bss` is mapped anonymously (`big_bss+0x80000`). Heap and stack addresses return `location: null`; use `addr_info` for those. A name, `symbol+off` or `file:line` returns its runtime address; other text searches symbol names.
+
+## addr_info
+
+```json
+{ "addr": "$rdi" }
+```
+
+Classifies any address (same address forms as `disassemble`). The result has `class`, a one-line `summary`, the containing `region` (full `/proc/<pid>/maps` row: perms, offset, dev, inode, path), and, where they apply, `section`, `symbol` (as in `lookup_symbol`) and `thread_stack_of` (tid).
+
+| class | summary example |
+|---|---|
+| `module` | `libcrypto.so.3 .data rand_fork_count`, `fixture .rodata fixture+0x2004`, `fixture .bss big_bss+0x80000` |
+| `heap` | `[heap] +0x3a10` |
+| `stack` | `stack of thread 1234 (sp+0x18)`; `[stack] +0x..` when no traced thread's sp is in it |
+| `guard` | `guard page below thread 1235 stack` (a `---p` anonymous mapping directly below a stack) |
+| `no_access` | other `---p` anonymous mappings |
+| `jit` | anonymous executable mappings |
+| `anon`, `special`, `file` | other anonymous, `[vdso]`-style and non-ELF file mappings |
+| `null_page` / `unmapped` | `null page (NULL+0x8)` below 0x10000; any other address outside every mapping |
+
+A data watchpoint stop's `watch.addr_location` falls back to this summary when the address has no symbol (heap, stack).
 
 ## maps / snapshot_ir / snapshot_ir_delta / project
 

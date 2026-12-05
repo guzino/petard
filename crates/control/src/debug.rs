@@ -1920,6 +1920,35 @@ impl DebugSession {
         }))
     }
 
+    /// `addr_info` (#455): classify any address as module image (section and symbol),
+    /// heap, a thread's stack, a guard page, JIT, anonymous, null page or unmapped.
+    pub fn addr_info(&mut self, addr: u64) -> Result<serde_json::Value> {
+        Ok(serde_json::to_value(self.addr_class(addr)?)?)
+    }
+
+    fn addr_class(&mut self, addr: u64) -> Result<memory::classify::AddrClass> {
+        let pid = self.require_live_pid()?.as_raw();
+        let regions = memory::read_regions(pid).map_err(|e| self.escalate_gone(e))?;
+        let binary = self.active_slot()?.binary.clone();
+        let resolver = self.symbols.resolver(&regions, binary.as_deref());
+        let thread_sps: Vec<(i32, u64)> = self
+            .active_slot()?
+            .tasks
+            .tids()
+            .into_iter()
+            .filter_map(|tid| {
+                let regs = get_user_regs(Pid::from_raw(tid)).ok()?;
+                Some((tid, regs.get("rsp")?.as_u64()?))
+            })
+            .collect();
+        Ok(memory::classify::classify(
+            addr,
+            &regions,
+            Some(&resolver),
+            &thread_sps,
+        ))
+    }
+
     /// `disassemble` (#311): decode `count` instructions from `addr`, or every instruction in
     /// the next `byte_len` bytes. Software breakpoints are masked back to their original byte
     /// and flagged; each instruction carries `symbol+offset`, a source line where it changes,
@@ -2464,8 +2493,15 @@ impl DebugSession {
                         // instruction that made it, so its line is the writer's line.
                         w["writer_location"] = serde_json::json!(resolver.label(pc - 1));
                     }
-                    if let Some(addr) = w["addr"].as_u64() {
-                        w["addr_location"] = serde_json::json!(resolver.label(addr));
+                }
+                // Heap and stack addresses have no symbol: fall back to the region summary.
+                let watched = reason.watch.as_ref().and_then(|w| w["addr"].as_u64());
+                if let Some(addr) = watched {
+                    let location = resolver
+                        .label(addr)
+                        .or_else(|| Some(self.addr_class(addr).ok()?.summary));
+                    if let Some(w) = reason.watch.as_mut() {
+                        w["addr_location"] = serde_json::json!(location);
                     }
                 }
             }
