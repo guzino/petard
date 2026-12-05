@@ -391,6 +391,85 @@ async fn breakpoints_and_steps_in_worker_threads_then_clean_exit() {
     );
 }
 
+const SPAWNER_FIXTURE: &str = r#"#include <stdio.h>
+#include <stdlib.h>
+volatile int ticks;
+__attribute__((noinline)) void tick(int i) {
+    ticks += i;
+}
+int main(void) {
+    int ok = 0;
+    for (int i = 0; i < 3; i++) {
+        tick(i);
+        /* glibc runs system() through posix_spawn: a CLONE_VM|CLONE_VFORK child. */
+        if (system("exit 7") == 7 << 8) {
+            ok++;
+        }
+    }
+    printf("ok=%d\n", ok);
+    return 0;
+}
+"#;
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn breakpoints_survive_system_and_posix_spawn_vfork_children() {
+    let _serial = crate::tracer::TEST_SERIAL.lock().await;
+    let (state, _root) = pthread_state("debug-vfork", "spawner", SPAWNER_FIXTURE).await;
+    tool(&state, "launch", json!({ "binary": "spawner" })).await;
+    tool(&state, "set_breakpoint", json!({ "addr": "tick" })).await;
+
+    // Before the fix the vfork child's "restore original bytes" wrote into the shared
+    // memory, so every hit after the first system() call was lost.
+    for hit in 0..3 {
+        let stop = cont(&state).await;
+        assert_eq!(
+            stop["stop_reason"]["kind"], "breakpoint",
+            "hit {hit}: {stop}"
+        );
+        assert!(
+            text(&stop["stop_reason"]["location"]).starts_with("tick"),
+            "hit {hit}: {stop}"
+        );
+    }
+    let exit = cont(&state).await;
+    assert_eq!(exit["stop_reason"]["kind"], "exited", "{exit}");
+    assert_eq!(exit["stop_reason"]["exit_code"], 0);
+    // The children ran free of int3 and returned their status every time.
+    assert_eq!(exit["stop_reason"]["output"]["stdout"]["text"], "ok=3\n");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn attach_to_a_running_descendant_then_detach_leaves_it_running() {
+    let _serial = crate::tracer::TEST_SERIAL.lock().await;
+    let (state, root) = pthread_state("debug-attach", "spawner", SPAWNER_FIXTURE).await;
+    // A descendant of this process, so Yama ptrace_scope=1 allows the attach.
+    let mut child = std::process::Command::new("sleep")
+        .arg("30")
+        .current_dir(&root)
+        .spawn()
+        .expect("spawn sleep");
+    let pid = child.id() as i64;
+    let attached = tool(&state, "attach", json!({ "pid": pid })).await;
+    assert_eq!(attached["pid"].as_i64(), Some(pid), "{attached}");
+    let threads = tool(&state, "list_threads", json!({})).await;
+    assert_eq!(threads["current_tid"].as_i64(), Some(pid), "{threads}");
+    tool(&state, "detach", json!({})).await;
+    assert!(
+        child.try_wait().expect("try_wait").is_none(),
+        "detach must leave the process running"
+    );
+    let _ = child.kill();
+    let _ = child.wait();
+
+    // pid 1 is never a descendant: the refusal names the cause and the remedy.
+    let refused = call_tool("attach", json!({ "pid": 1 }), &state).await;
+    let err = format!("{:#}", refused.expect_err("attach to pid 1 must fail"));
+    assert!(
+        err.contains("ptrace_scope") || !err.contains("EPERM"),
+        "EPERM must explain Yama: {err}"
+    );
+}
+
 /// pc of every traced thread, and the threads holding an unreported stop.
 async fn thread_pcs(state: &Arc<Mutex<AppState>>) -> (Vec<(i64, u64)>, Vec<(i64, u64, String)>) {
     let threads = tool(state, "list_threads", json!({})).await;

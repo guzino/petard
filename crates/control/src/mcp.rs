@@ -310,7 +310,7 @@ pub fn tool_schemas() -> Value {
         },
         {
             "name": "attach",
-            "description": "Attach to an existing pid with ptrace.",
+            "description": "Attach to an existing pid with ptrace. In the default sandbox this only works for processes petard-control started (Yama ptrace_scope=1); prefer launch.",
             "inputSchema": {
                 "type": "object",
                 "properties": { "pid": { "type": "integer" } },

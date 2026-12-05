@@ -10,6 +10,10 @@ Same as prior phases. `launch` may keep prior targets (Phase 3). Soft-BP `contin
 
 `continue` resumes by itself past `action: "log"` hits and false conditions. It hands back after 100,000 such hits or 120 s with `stop_reason.kind = "log_limit"`. That stop is not a breakpoint hit: `breakpoint_id` is `null` and there is no `watch`, and `logged` carries `cap` (`"hits"` or `"time"`) and `last_resumed_breakpoint_id`. Call `continue` again to keep going.
 
+`attach` works only on processes that `petard-control` itself started: under Yama `ptrace_scope=1` (Docker Desktop's VM, Ubuntu hosts) a tracer without `CAP_SYS_PTRACE` may attach only to its descendants, and processes started from the agent's terminal are children of `petard-host`. The EPERM error says so; use `launch` instead.
+
+Forked children are released untraced with the parent's breakpoints removed from their copy. A vfork child (`vfork`, `posix_spawn`, and glibc's `system`/`popen`, which use it) shares the parent's memory until it execs, so software breakpoints are lifted from that shared memory and re-planted when the parent reports `PTRACE_EVENT_VFORK_DONE`. Other threads of the parent run without software breakpoints for that short window.
+
 A signal sent to the target (`kill`, `tgkill`, SIGPIPE from a write) stops `continue` with `kind = "signal"`, also when it lands while a thread is being stepped off a breakpoint; the next `continue` delivers it. Child, timer and window signals (SIGCHLD, SIGWINCH, SIGURG, SIGALRM, SIGPROF, SIGVTALRM, SIGIO, SIGPWR) pass through without a stop, so they cannot be used to wake a running `continue`.
 
 ## set_breakpoint / remove_breakpoint / breakpoint_limits
