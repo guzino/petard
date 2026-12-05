@@ -1820,7 +1820,8 @@ impl DebugSession {
         // is refused like an unrestorable register; an unknown return type is a warning.
         let &(top_depth, top_pc, _, _) = pop.popped.last().expect("at least one popped frame");
         let mut warnings = Vec::new();
-        match return_type_issue(&resolver, top_pc, top_depth) {
+        let gave_int = req.rax.is_some() || req.rdx.is_some();
+        match return_type_issue(&resolver, top_pc, top_depth, gave_int, req.xmm0.is_some()) {
             Some(ReturnIssue::Unsafe(why)) => pop.unsafe_reasons.push(why),
             Some(ReturnIssue::Warn(why)) => warnings.push(why),
             None => {}
@@ -6521,13 +6522,18 @@ enum ReturnIssue {
 }
 
 /// Check the DWARF return type of the function in frame `depth` at `pc`: `force_return`
-/// fills only scalar, {rax, rdx} and xmm0 returns. A struct over 16 bytes comes back
-/// through a hidden sret pointer and a `long double` (or 128-bit float) in x87 st(0) /
-/// a full xmm0, so neither would be set. Without DWARF the type is unknown.
+/// fills only scalar, {rax, rdx} and xmm0 returns. A struct over 16 bytes, or a C++ class
+/// with a non-trivial copy/move constructor or destructor at any size, comes back through
+/// a hidden sret pointer and a `long double` (or 128-bit float) in x87 st(0) / a full
+/// xmm0, so neither would be set. A value given only in the register the type does not
+/// use (`value` alone for a float, `float` alone for an integer or pointer) leaves the
+/// register the caller reads stale. Without DWARF the type is unknown.
 fn return_type_issue(
     resolver: &crate::symbols::Resolver,
     pc: u64,
     depth: usize,
+    gave_int: bool,
+    gave_float: bool,
 ) -> Option<ReturnIssue> {
     use crate::symbols::ScalarKind;
     let lookup = if depth == 0 { pc } else { pc.saturating_sub(1) };
@@ -6545,6 +6551,13 @@ fn return_type_issue(
         )));
     };
     let (name, size, kind) = scope.return_type?;
+    if scope.return_by_reference {
+        let s = size.map(|s| format!(" ({s} bytes)")).unwrap_or_default();
+        return Some(ReturnIssue::Unsafe(format!(
+            "{func} returns {name}{s}, a C++ class with a non-trivial copy constructor or \
+             destructor, through a hidden sret pointer: the caller's buffer would not be filled"
+        )));
+    }
     match (kind, size) {
         (Some(ScalarKind::Float), Some(s)) if s > 8 => Some(ReturnIssue::Unsafe(format!(
             "{func} returns {name} ({s} bytes) in x87 st(0) or a full xmm0, which force_return \
@@ -6558,6 +6571,18 @@ fn return_type_issue(
             "{func} returns the aggregate {name}: only rax, rdx and xmm0 are set, not placed \
              per the ABI classification of its fields"
         ))),
+        (Some(ScalarKind::Float), _) if gave_int && !gave_float => {
+            Some(ReturnIssue::Warn(format!(
+                "{func} returns {name} in xmm0, but only value (rax) was given: the caller \
+                 reads a stale xmm0; pass float instead"
+            )))
+        }
+        (Some(k), _) if k != ScalarKind::Float && gave_float && !gave_int => {
+            Some(ReturnIssue::Warn(format!(
+                "{func} returns {name} in rax, but only float (xmm0) was given: the caller \
+                 reads a stale rax; pass value instead"
+            )))
+        }
         _ => None,
     }
 }

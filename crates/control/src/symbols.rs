@@ -2574,6 +2574,9 @@ struct OriginInfo {
     name: Option<String>,
     /// C name, byte size and scalar kind of the type.
     ty: Option<(String, Option<u64>, Option<ScalarKind>)>,
+    /// The type is a C++ class passed and returned by invisible reference (see
+    /// [`passed_by_reference`]); filled only by [`origin_info_with`] with `by_ref`.
+    ty_by_ref: bool,
     decl_line: Option<u64>,
 }
 
@@ -2588,11 +2591,23 @@ fn origin_info<'a>(
     unit: &gimli::Unit<Reader<'a>>,
     entry: &gimli::DebuggingInformationEntry<Reader<'a>>,
 ) -> OriginInfo {
+    origin_info_with(dwarf, unit, entry, false)
+}
+
+/// [`origin_info`], also checking with `by_ref` whether the type is passed by invisible
+/// reference (only a function's return type needs it).
+fn origin_info_with<'a>(
+    dwarf: &gimli::Dwarf<Reader<'a>>,
+    unit: &gimli::Unit<Reader<'a>>,
+    entry: &gimli::DebuggingInformationEntry<Reader<'a>>,
+    by_ref: bool,
+) -> OriginInfo {
     fn fill<'a>(
         info: &mut OriginInfo,
         dwarf: &gimli::Dwarf<Reader<'a>>,
         unit: &gimli::Unit<Reader<'a>>,
         die: &gimli::DebuggingInformationEntry<Reader<'a>>,
+        by_ref: bool,
     ) {
         if info.name.is_none() {
             info.name = die_name(dwarf, unit, die);
@@ -2602,6 +2617,9 @@ fn origin_info<'a>(
                 info.ty = resolve_ref(dwarf, unit, v).map(|(other, o)| {
                     let u = other.as_ref().unwrap_or(unit);
                     let (n, s) = describe_type(dwarf, u, o, 0);
+                    if by_ref {
+                        info.ty_by_ref = passed_by_reference(dwarf, u, o, 0);
+                    }
                     (n, s, scalar_kind(u, o, 0))
                 });
             }
@@ -2619,7 +2637,7 @@ fn origin_info<'a>(
             .or_else(|| e.attr_value(gimli::DW_AT_specification))
     }
     let mut info = OriginInfo::default();
-    fill(&mut info, dwarf, unit, entry);
+    fill(&mut info, dwarf, unit, entry, by_ref);
     let mut next = origin_of(entry);
     // The unit the last hop landed in, when it left `unit`.
     let mut held: Option<gimli::Unit<Reader<'a>>> = None;
@@ -2636,10 +2654,155 @@ fn origin_info<'a>(
         }
         let cur = held.as_ref().unwrap_or(unit);
         let Ok(die) = cur.entry(o) else { break };
-        fill(&mut info, dwarf, cur, &die);
+        fill(&mut info, dwarf, cur, &die, by_ref);
         next = origin_of(&die);
     }
     info
+}
+
+/// Whether the type at `offset` is a C++ class that the Itanium ABI passes and returns by
+/// invisible reference (the caller's buffer, as for an sret struct), whatever its size:
+/// one with a non-trivial copy or move constructor or destructor. The compiler's own
+/// `DW_AT_calling_convention` decides when present; without it, a user-declared destructor
+/// or copy/move constructor that is not defaulted in the class, in the class or in a base
+/// or member, counts.
+fn passed_by_reference(
+    dwarf: &gimli::Dwarf<Reader<'_>>,
+    unit: &gimli::Unit<Reader<'_>>,
+    offset: gimli::UnitOffset,
+    depth: usize,
+) -> bool {
+    if depth > 8 {
+        return false;
+    }
+    let Ok(die) = unit.entry(offset) else {
+        return false;
+    };
+    let inner = || match die.attr_value(gimli::DW_AT_type) {
+        Some(gimli::AttributeValue::UnitRef(o)) => passed_by_reference(dwarf, unit, o, depth + 1),
+        _ => false,
+    };
+    match die.tag() {
+        gimli::DW_TAG_typedef
+        | gimli::DW_TAG_const_type
+        | gimli::DW_TAG_volatile_type
+        | gimli::DW_TAG_atomic_type
+        | gimli::DW_TAG_array_type => return inner(),
+        gimli::DW_TAG_structure_type | gimli::DW_TAG_class_type | gimli::DW_TAG_union_type => {}
+        _ => return false,
+    }
+    match die.attr_value(gimli::DW_AT_calling_convention) {
+        Some(gimli::AttributeValue::CallingConvention(cc)) => {
+            return cc == gimli::DW_CC_pass_by_reference
+        }
+        Some(v) => return v.udata_value() == Some(gimli::DW_CC_pass_by_reference.0.into()),
+        None => {}
+    }
+    let class_name = die_name(dwarf, unit, &die);
+    let base = |n: &str| n.split('<').next().unwrap_or(n).trim().to_string();
+    let Ok(mut tree) = unit.entries_tree(Some(offset)) else {
+        return false;
+    };
+    let Ok(root) = tree.root() else {
+        return false;
+    };
+    let mut children = root.children();
+    while let Ok(Some(child)) = children.next() {
+        let e = child.entry();
+        let member_type = || match e.attr_value(gimli::DW_AT_type) {
+            Some(gimli::AttributeValue::UnitRef(o)) => {
+                passed_by_reference(dwarf, unit, o, depth + 1)
+            }
+            _ => false,
+        };
+        match e.tag() {
+            gimli::DW_TAG_inheritance => {
+                if member_type() {
+                    return true;
+                }
+            }
+            // Static data members are declarations (DWARF 4) or variables (DWARF 5).
+            gimli::DW_TAG_member if e.attr_value(gimli::DW_AT_declaration).is_none() => {
+                if member_type() {
+                    return true;
+                }
+            }
+            gimli::DW_TAG_subprogram => {
+                let implicit = e.attr_value(gimli::DW_AT_artificial).is_some();
+                let defaulted = e
+                    .attr_value(gimli::DW_AT_defaulted)
+                    .and_then(|v| v.udata_value())
+                    == Some(gimli::DW_DEFAULTED_in_class.0.into());
+                if implicit || defaulted {
+                    continue;
+                }
+                let Some(name) = die_name(dwarf, unit, e) else {
+                    continue;
+                };
+                if name.starts_with('~') {
+                    return true;
+                }
+                let is_ctor = class_name
+                    .as_deref()
+                    .is_some_and(|c| base(c) == base(&name));
+                if is_ctor && copy_or_move_ctor(unit, child, offset) {
+                    return true;
+                }
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
+/// Whether constructor `node` of the class at `class` takes one (non-`this`) parameter
+/// that is a reference to that class: a copy or move constructor.
+fn copy_or_move_ctor(
+    unit: &gimli::Unit<Reader<'_>>,
+    node: gimli::EntriesTreeNode<'_, '_, Reader<'_>>,
+    class: gimli::UnitOffset,
+) -> bool {
+    let mut params = Vec::new();
+    let mut children = node.children();
+    while let Ok(Some(child)) = children.next() {
+        let e = child.entry();
+        if e.tag() == gimli::DW_TAG_formal_parameter
+            && e.attr_value(gimli::DW_AT_artificial).is_none()
+        {
+            params.push(e.attr_value(gimli::DW_AT_type));
+        }
+    }
+    let [Some(gimli::AttributeValue::UnitRef(r))] = params.as_slice() else {
+        return false;
+    };
+    let Ok(rdie) = unit.entry(*r) else {
+        return false;
+    };
+    if !matches!(
+        rdie.tag(),
+        gimli::DW_TAG_reference_type | gimli::DW_TAG_rvalue_reference_type
+    ) {
+        return false;
+    }
+    // Through const / volatile to the class itself.
+    let mut at = rdie.attr_value(gimli::DW_AT_type);
+    for _ in 0..4 {
+        let Some(gimli::AttributeValue::UnitRef(o)) = at else {
+            return false;
+        };
+        if o == class {
+            return true;
+        }
+        let Ok(d) = unit.entry(o) else { return false };
+        if !matches!(
+            d.tag(),
+            gimli::DW_TAG_const_type | gimli::DW_TAG_volatile_type
+        ) {
+            return false;
+        }
+        at = d.attr_value(gimli::DW_AT_type);
+    }
+    false
 }
 
 /// C-style name and byte size of the type at `offset` (`int32_t`, `struct x *`, `int[4]`).
@@ -2806,6 +2969,9 @@ pub struct FrameScope {
     /// Return type: name, byte size and scalar kind (`None` for aggregates). `None` for
     /// a function without `DW_AT_type` (void).
     pub return_type: Option<(String, Option<u64>, Option<ScalarKind>)>,
+    /// The return type is a C++ class with a non-trivial copy/move constructor or
+    /// destructor: whatever its size, it comes back through a hidden pointer (sret).
+    pub return_by_reference: bool,
 }
 
 /// Parameters and locals in scope at module-relative `rel_pc`, from the DWARF of `path`.
@@ -2837,9 +3003,10 @@ fn find_frame_scope(dwarf: &gimli::Dwarf<Reader<'_>>, rel_pc: u64) -> Result<Opt
         let sub = unit.entry(offset)?;
         // An out-of-line definition names itself through DW_AT_specification, a concrete
         // instance of an inlined function through DW_AT_abstract_origin.
-        let origin = origin_info(dwarf, &unit, &sub);
+        let origin = origin_info_with(dwarf, &unit, &sub, true);
         let function = origin.name.unwrap_or_else(|| "<anon>".into());
         let return_type = origin.ty;
+        let return_by_reference = origin.ty_by_ref;
         let frame_base = match sub.attr_value(gimli::DW_AT_frame_base) {
             Some(gimli::AttributeValue::Exprloc(e)) => frame_base_rule(e, unit.encoding()),
             _ => FrameBaseRule::Unknown,
@@ -2865,6 +3032,7 @@ fn find_frame_scope(dwarf: &gimli::Dwarf<Reader<'_>>, rel_pc: u64) -> Result<Opt
             vars,
             body_start,
             return_type,
+            return_by_reference,
         }));
     }
     Ok(None)
