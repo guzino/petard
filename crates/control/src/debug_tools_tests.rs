@@ -728,6 +728,78 @@ int main(void) {
 }
 "#;
 
+/// An ABBA deadlock between two named workers, a thread blocked in `read` on an empty
+/// pipe, one in `nanosleep` and one spinning in user space. Once all five are parked,
+/// main gives them time to enter their syscalls and calls `all_parked`.
+const BLOCKED_FIXTURE: &str = r#"#define _GNU_SOURCE
+#include <pthread.h>
+#include <time.h>
+#include <unistd.h>
+pthread_mutex_t lock_a = PTHREAD_MUTEX_INITIALIZER;
+pthread_mutex_t lock_b = PTHREAD_MUTEX_INITIALIZER;
+pthread_barrier_t both_hold;
+volatile int parked;
+volatile int spin = 1;
+int pipefd[2];
+__attribute__((noinline)) void all_parked(void) {
+    __asm__ volatile("");
+}
+static void park(const char *name) {
+    pthread_setname_np(pthread_self(), name);
+    __atomic_add_fetch(&parked, 1, __ATOMIC_SEQ_CST);
+}
+void *worker_ab(void *arg) {
+    (void)arg;
+    pthread_mutex_lock(&lock_a);
+    pthread_barrier_wait(&both_hold);
+    park("worker-ab");
+    pthread_mutex_lock(&lock_b);
+    return NULL;
+}
+void *worker_ba(void *arg) {
+    (void)arg;
+    pthread_mutex_lock(&lock_b);
+    pthread_barrier_wait(&both_hold);
+    park("worker-ba");
+    pthread_mutex_lock(&lock_a);
+    return NULL;
+}
+void *reader(void *arg) {
+    (void)arg;
+    char c;
+    park("reader");
+    if (read(pipefd[0], &c, 1) < 0) return NULL;
+    return NULL;
+}
+void *sleeper(void *arg) {
+    (void)arg;
+    struct timespec ts = {1000, 0};
+    park("sleeper");
+    nanosleep(&ts, NULL);
+    return NULL;
+}
+void *spinner(void *arg) {
+    (void)arg;
+    park("spinner");
+    while (spin) {
+    }
+    return NULL;
+}
+int main(void) {
+    pthread_t t[5];
+    void *(*fns[5])(void *) = {worker_ab, worker_ba, reader, sleeper, spinner};
+    if (pipe(pipefd) != 0) return 1;
+    pthread_barrier_init(&both_hold, NULL, 2);
+    for (int i = 0; i < 5; i++) pthread_create(&t[i], NULL, fns[i], NULL);
+    while (parked < 5) {
+    }
+    struct timespec settle = {0, 200000000};
+    nanosleep(&settle, NULL);
+    all_parked();
+    return 0;
+}
+"#;
+
 async fn threads_state(name: &str) -> (Arc<Mutex<AppState>>, std::path::PathBuf) {
     pthread_state(name, "threads", THREADS_FIXTURE).await
 }
@@ -818,6 +890,76 @@ async fn breakpoints_and_steps_in_worker_threads_then_clean_exit() {
         exit["stop_reason"]["output"]["stdout"]["text"],
         "shared=3\n"
     );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn list_threads_reports_blocking_syscalls_in_a_deadlock() {
+    let _serial = crate::tracer::TEST_SERIAL.lock().await;
+    let (state, _root) = pthread_state("debug-threads-blocked", "blocked", BLOCKED_FIXTURE).await;
+    let launched = tool(&state, "launch", json!({ "binary": "blocked" })).await;
+    let pid = launched["pid"].as_i64().unwrap();
+    tool(&state, "set_breakpoint", json!({ "addr": "all_parked" })).await;
+    let stop = cont(&state).await;
+    assert_eq!(stop["stop_reason"]["kind"], "breakpoint", "{stop}");
+
+    let listed = tool(&state, "list_threads", json!({})).await;
+    let threads = listed["threads"].as_array().unwrap();
+    let named = |name: &str| {
+        threads
+            .iter()
+            .find(|t| t["name"] == name)
+            .unwrap_or_else(|| panic!("thread named {name}: {listed}"))
+    };
+    for t in threads {
+        for key in ["cpu", "utime_ms", "stime_ms", "voluntary_ctxt_switches"] {
+            assert!(t[key].is_u64(), "{key}: {t}");
+        }
+        assert!(text(&t["sig_blocked"]).starts_with("0x"), "{t}");
+        assert!(t.get("unavailable").is_none(), "{t}");
+    }
+
+    // Main is on the breakpoint, not in a syscall.
+    let main = threads.iter().find(|t| t["tid"] == pid).unwrap();
+    assert!(main["syscall"].is_null(), "{main}");
+
+    // Each deadlocked worker waits on the mutex the other holds.
+    for (name, waits_on) in [("worker-ab", "lock_b"), ("worker-ba", "lock_a")] {
+        let t = named(name);
+        let sc = &t["syscall"];
+        assert_eq!(sc["name"], "futex", "{t}");
+        assert_eq!(sc["interrupted"], true, "{t}");
+        assert_eq!(sc["futex"]["op_name"], "FUTEX_WAIT_PRIVATE", "{t}");
+        assert!(
+            text(&sc["futex"]["uaddr_location"]).starts_with(waits_on),
+            "{t}"
+        );
+        let wchan = &t["wchan_before_stop"];
+        assert!(wchan.is_null() || text(wchan).contains("futex"), "{t}");
+    }
+
+    let reader = named("reader");
+    assert_eq!(reader["syscall"]["name"], "read", "{reader}");
+    assert_eq!(reader["syscall"]["interrupted"], true, "{reader}");
+    assert!(
+        text(&reader["syscall"]["fd"]["target"]).starts_with("pipe:"),
+        "{reader}"
+    );
+    let sleeper = named("sleeper");
+    assert_eq!(sleeper["syscall"]["name"], "clock_nanosleep", "{sleeper}");
+    assert_eq!(
+        sleeper["syscall"]["restart"], "ERESTART_RESTARTBLOCK",
+        "{sleeper}"
+    );
+    let spinner = named("spinner");
+    assert!(spinner["syscall"].is_null(), "{spinner}");
+
+    let reset = tokio::time::timeout(
+        std::time::Duration::from_secs(20),
+        tool(&state, "reset", json!({})),
+    )
+    .await
+    .expect("reset returned");
+    assert_eq!(reset["ok"], true, "{reset}");
 }
 
 /// pc of every traced thread, and the threads holding an unreported stop.

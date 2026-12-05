@@ -102,6 +102,31 @@ An address returns `location` with its `symbol`, `offset` and file:line. Address
 
 Multi-process session and `/proc` Thread IR nodes.
 
+Each `list_threads` entry shows where the thread is and why it is not making progress:
+
+| Field | Notes |
+|---|---|
+| `tid`, `state`, `current`, `traced`, `held_stop`, `pc`, `pc_location` | `state` is the `/proc` state letter; `held_stop` is a stop not yet reported |
+| `name` | `/proc/<tid>/comm` (`pthread_setname_np`) |
+| `cpu` | CPU it last ran on (`stat` field 39) |
+| `utime_ms`, `stime_ms` | User and system CPU time |
+| `voluntary_ctxt_switches`, `nonvoluntary_ctxt_switches` | From `/proc/<tid>/status` |
+| `sig_blocked` | `SigBlk` mask, `"0x..."` |
+| `wchan_before_stop` | Kernel wait channel sampled just before Petard stopped the thread (`futex_wait_queue`, `pipe_read`, ...). `null` when it was running, was already stopped (the thread that reported the stop) or the kernel hides it |
+| `syscall` | The syscall the thread was blocked in, or `null` (running in user space, or stopped at a syscall boundary) |
+| `unavailable` | Only when something could not be read: file (`comm`, `stat`, `status`, `regs`) to error. Its fields are `null` |
+
+`syscall` comes from the registers, because every thread is in a ptrace stop between tool calls: a thread whose sleep was interrupted by Petard's SIGSTOP has `orig_rax` = syscall number and `rax` = a kernel restart code, and the kernel restarts the call when the thread resumes.
+
+| Field | Notes |
+|---|---|
+| `nr`, `name` | x86_64 syscall number and name (`null` name if unknown) |
+| `args` | Six raw arguments (`rdi rsi rdx r10 r8 r9`) |
+| `interrupted` | `true`: the call was interrupted by the stop and will restart |
+| `restart` | `ERESTARTSYS`, `ERESTARTNOINTR`, `ERESTARTNOHAND` or `ERESTART_RESTARTBLOCK` |
+| `futex` | `futex` only: `uaddr`, `op_name` (`FUTEX_WAIT_PRIVATE`, ...), `val`, `uaddr_location` (symbol of the futex word, such as a mutex global) |
+| `fd` | Calls whose first argument is a file descriptor (`read`, `write`, `recvfrom`, `accept4`, `epoll_wait`, ...): `{fd, target}`, target from `/proc/<pid>/fd` |
+
 ## apply_constraint / record_test / record_trace / snapshot_sandbox
 
 Agent-authored constraints (`author = "agent"`) and evidence. `record_test` stamps the result with the current revision and tree hash, so Human Review can mark it stale on later revisions. Human constraints are added and retired over HTTP only.

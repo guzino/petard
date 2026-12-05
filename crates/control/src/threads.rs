@@ -26,6 +26,9 @@ pub struct Task {
     pub held: Option<WaitStatus>,
     /// A real signal to deliver when the task is resumed (SIGSEGV, SIGCHLD, ...).
     pub deliver: Option<Signal>,
+    /// `/proc/<tid>/wchan` sampled just before we sent the SIGSTOP of this stop: once
+    /// stopped, the kernel reports `ptrace_stop` instead of where the thread slept.
+    pub wchan_before_stop: Option<String>,
 }
 
 #[derive(Debug, Clone)]
