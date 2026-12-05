@@ -48,6 +48,9 @@ pub struct ElfInfo {
     path: String,
     /// (file offset, vaddr) of each PT_LOAD segment, page-aligned down.
     segments: Vec<(u64, u64)>,
+    /// Highest link-time `vaddr + memsz` over the PT_LOAD segments, so the anonymous
+    /// tail past the file-backed bytes (`.bss`, Go's `.noptrbss`) still counts as ours.
+    image_end: u64,
     syms: Vec<Sym>,
     by_name: HashMap<String, usize>,
     files: Vec<String>,
@@ -67,6 +70,11 @@ impl ElfInfo {
             .segments()
             .map(|s| (s.file_range().0 & !(PAGE - 1), s.address() & !(PAGE - 1)))
             .collect();
+        let image_end = file
+            .segments()
+            .map(|s| s.address().saturating_add(s.size()))
+            .max()
+            .unwrap_or(0);
         let mut syms = Vec::new();
         for sym in file.symbols().chain(file.dynamic_symbols()) {
             let func = match sym.kind() {
@@ -116,6 +124,7 @@ impl ElfInfo {
         Ok(Self {
             path: path.to_string(),
             segments,
+            image_end,
             syms,
             by_name,
             files,
@@ -137,6 +146,24 @@ impl ElfInfo {
             }
         }
         None
+    }
+
+    /// Highest link-time address at or below `addr` known to start an instruction: a
+    /// function symbol or a DWARF line-table row.
+    fn known_insn_start_at_or_before(&self, addr: u64) -> Option<u64> {
+        let idx = self.syms.partition_point(|s| s.addr <= addr);
+        let sym = self.syms[..idx]
+            .iter()
+            .rev()
+            .find(|s| s.func)
+            .map(|s| s.addr);
+        let idx = self.lines.partition_point(|r| r.addr <= addr);
+        let row = self.lines[..idx]
+            .iter()
+            .rev()
+            .find(|r| !r.end_sequence)
+            .map(|r| r.addr);
+        sym.max(row)
     }
 
     /// `(file, line)` for a link-time address from the DWARF line table.
@@ -336,9 +363,27 @@ impl SymbolCache {
                 is_main,
             });
         }
+        extend_to_image_end(&mut modules);
         // Main program first so bare names resolve there before libc.
         modules.sort_by_key(|m| !m.is_main);
         Resolver { modules }
+    }
+}
+
+/// Grow each module over its anonymous `.bss` tail, up to its last PT_LOAD's `memsz`
+/// and never into the next module.
+fn extend_to_image_end(modules: &mut [Module]) {
+    let mut starts: Vec<u64> = modules.iter().map(|m| m.start).collect();
+    starts.sort_unstable();
+    for m in modules.iter_mut() {
+        let Some(bias) = m.bias else { continue };
+        let next_start = starts
+            .iter()
+            .copied()
+            .find(|&s| s > m.start)
+            .unwrap_or(u64::MAX);
+        let image_end = bias.wrapping_add(m.info.image_end).min(next_start);
+        m.end = m.end.max(image_end);
     }
 }
 
@@ -454,6 +499,37 @@ impl Resolver {
             line,
             module: m.info.path.clone(),
         })
+    }
+
+    /// Runtime start and size of the sized function symbol covering `addr`.
+    pub fn function_bounds(&self, addr: u64) -> Option<(u64, u64)> {
+        let m = self.module_at(addr)?;
+        let (sym, offset) = m.info.symbol_at(addr.wrapping_sub(m.bias()))?;
+        (sym.func && sym.size > 0).then(|| (addr - offset, sym.size))
+    }
+
+    /// Highest runtime address at or below `addr` known to start an instruction (a
+    /// function symbol or a DWARF line-table row of its module).
+    pub fn known_insn_start_at_or_before(&self, addr: u64) -> Option<u64> {
+        let m = self.module_at(addr)?;
+        let rel = m
+            .info
+            .known_insn_start_at_or_before(addr.wrapping_sub(m.bias()))?;
+        Some(rel.wrapping_add(m.bias()))
+    }
+
+    /// Location of backtrace frame `depth` at `pc`. A caller frame's pc is a return
+    /// address, past the call, so its line can be the next statement: the file and line
+    /// come from the call itself (pc - 1); symbol and offset stay the return address's.
+    pub fn locate_frame(&self, pc: u64, depth: usize) -> Option<Location> {
+        let mut loc = self.locate(pc)?;
+        if depth > 0 {
+            if let Some(call) = self.locate(pc.saturating_sub(1)) {
+                loc.file = call.file;
+                loc.line = call.line;
+            }
+        }
+        Some(loc)
     }
 
     /// Label for `addr`, or `None` outside every mapped file.
@@ -1115,6 +1191,23 @@ fn describe_type(
                 false => (format!("volatile {n}"), s),
             }
         }
+        gimli::DW_TAG_atomic_type => {
+            let (n, s) = inner();
+            match n.starts_with("_Atomic ") {
+                true => (n, s),
+                false => (format!("_Atomic {n}"), s),
+            }
+        }
+        // C writes `restrict` after the `*` it qualifies: `int * restrict`.
+        gimli::DW_TAG_restrict_type => {
+            let (n, s) = inner();
+            match n.ends_with(" restrict") {
+                true => (n, s),
+                false => (format!("{n} restrict"), s),
+            }
+        }
+        // Rare qualifiers (UPC `shared`, D `immutable`): show the inner type, not `?`.
+        gimli::DW_TAG_shared_type | gimli::DW_TAG_immutable_type => inner(),
         gimli::DW_TAG_typedef => {
             let (_, s) = inner();
             (named.unwrap_or_else(|| "?".into()), s)

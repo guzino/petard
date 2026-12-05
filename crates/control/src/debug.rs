@@ -58,6 +58,10 @@ pub struct StopReason {
     /// during this continue; details via `hit_summary`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub logged: Option<Value>,
+    /// Hint linking a crash to the debugger, e.g. a software breakpoint planted inside
+    /// the faulting instruction.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
 }
 
 /// Bounded record of logging-breakpoint hits for one launch or attach (#319): a new
@@ -1160,7 +1164,8 @@ impl DebugSession {
     }
 
     /// Like [`Self::set_breakpoint_kind`], with the watch length and the resolved
-    /// `symbol+off (file:line)` of `addr` in the result.
+    /// `symbol+off (file:line)` of `addr` in the result. A software breakpoint inside an
+    /// instruction is refused unless `force`; a hardware one there only warns.
     pub fn set_breakpoint(
         &mut self,
         addr: u64,
@@ -1168,6 +1173,7 @@ impl DebugSession {
         len: Option<u8>,
         condition: Option<&str>,
         log: bool,
+        force: bool,
     ) -> Result<serde_json::Value> {
         if let Some(cond) = condition {
             // Reject a malformed condition now, not at the first hit.
@@ -1184,7 +1190,35 @@ impl DebugSession {
                 };
                 self.set_watchpoint(addr, rw, len.unwrap_or(8))?
             }
-            _ => self.set_breakpoint_kind(addr, kind)?,
+            k => {
+                let software = matches!(k, "software" | "soft" | "");
+                let boundary = self.instruction_boundary(addr);
+                if let InstructionBoundary::Inside(why) = &boundary {
+                    if software && !force {
+                        bail!(
+                            "{why}. Pass force: true to plant anyway; if this function embeds data in .text, check with disassemble and pass force."
+                        );
+                    }
+                }
+                let mut out = self.set_breakpoint_kind(addr, kind)?;
+                match boundary {
+                    InstructionBoundary::Starts => {}
+                    InstructionBoundary::Inside(why) if software => {
+                        out["warning"] = serde_json::json!(format!(
+                            "{why}; planted with force: executing it runs a corrupted instruction"
+                        ));
+                    }
+                    InstructionBoundary::Inside(why) => {
+                        out["warning"] = serde_json::json!(format!(
+                            "{why}; a hardware execute breakpoint there never fires"
+                        ));
+                    }
+                    InstructionBoundary::Unchecked(reason) => {
+                        out["boundary_check"] = serde_json::json!(format!("skipped: {reason}"));
+                    }
+                }
+                out
+            }
         };
         if let Some(label) = self.resolver().ok().and_then(|r| r.label(addr)) {
             out["location"] = serde_json::json!(label);
@@ -1203,6 +1237,113 @@ impl DebugSession {
             }
         }
         Ok(out)
+    }
+
+    /// Whether `addr` starts an instruction. Symbol starts and DWARF line-table rows are
+    /// known starts; otherwise the function is decoded linearly from the nearest known
+    /// start below `addr`, so data embedded in `.text` only misleads the sweep up to the
+    /// next line row. `force` covers what is left.
+    fn instruction_boundary(&mut self, addr: u64) -> InstructionBoundary {
+        const MAX_FUNCTION: u64 = 64 * 1024;
+        let Ok(resolver) = self.resolver() else {
+            return InstructionBoundary::Unchecked("no symbols for the target");
+        };
+        let known = resolver.known_insn_start_at_or_before(addr);
+        if known == Some(addr) {
+            return InstructionBoundary::Starts;
+        }
+        let Some((start, size)) = resolver.function_bounds(addr) else {
+            return InstructionBoundary::Unchecked("no sized symbol covers this address");
+        };
+        if size > MAX_FUNCTION {
+            return InstructionBoundary::Unchecked("the covering function is over 64 KiB");
+        }
+        let sweep_from = known.filter(|&k| k >= start).unwrap_or(start);
+        let window = (addr - sweep_from) as usize + crate::disasm::MAX_INSN_LEN;
+        let Ok(bytes) = self.read_code_unpatched(sweep_from, window) else {
+            return InstructionBoundary::Unchecked("the covering function is not readable");
+        };
+        let insns = crate::disasm::decode(&bytes, sweep_from, usize::MAX);
+        let Some(i) = insns
+            .iter()
+            .position(|i| i.addr + i.bytes.len() as u64 > addr)
+        else {
+            return InstructionBoundary::Unchecked("decoding stopped before this address");
+        };
+        let insn = &insns[i];
+        if insn.addr == addr {
+            return InstructionBoundary::Starts;
+        }
+        let at = |a: u64| match resolver.locate(a) {
+            Some(l) => match l.symbol {
+                Some(sym) if l.offset == 0 => sym,
+                Some(sym) => format!("{sym}+0x{:x}", l.offset),
+                None => format!("0x{a:x}"),
+            },
+            None => format!("0x{a:x}"),
+        };
+        let next = insn.addr + insn.bytes.len() as u64;
+        InstructionBoundary::Inside(format!(
+            "0x{addr:x} ({}) is inside the instruction at {} ({}, {} bytes); nearest boundaries: {}, {}",
+            at(addr),
+            at(insn.addr),
+            insn.text,
+            insn.bytes.len(),
+            at(insn.addr),
+            at(next),
+        ))
+    }
+
+    /// Target code at `[addr, addr + len)` up to the first unreadable byte, with planted
+    /// int3s read back as the original bytes.
+    fn read_code_unpatched(&mut self, addr: u64, len: usize) -> Result<Vec<u8>> {
+        let pid = self.require_live_pid()?;
+        let shadow: BTreeMap<u64, u8> = self
+            .active_slot()?
+            .breakpoints
+            .values()
+            .filter_map(|bp| Some((bp.addr, bp.original?)))
+            .collect();
+        let regions = memory::read_regions(pid.as_raw())?;
+        let chunk = crate::memory::source::ProcPtraceSource::read(
+            pid.as_raw(),
+            addr,
+            len,
+            &regions,
+            &shadow,
+        );
+        let readable = chunk
+            .holes
+            .iter()
+            .map(|h| h.addr.saturating_sub(addr) as usize)
+            .min()
+            .unwrap_or(chunk.bytes.len())
+            .min(chunk.bytes.len());
+        let mut bytes = chunk.bytes;
+        bytes.truncate(readable);
+        Ok(bytes)
+    }
+
+    /// For a crash: a planted software breakpoint inside (not at the start of) the
+    /// instruction at the faulting pc, whose int3 is the likely cause.
+    fn breakpoint_inside_faulting_insn(&mut self, tid: Pid) -> Option<String> {
+        let rip = get_user_regs(tid).ok()?.get("rip")?.as_u64()?;
+        let bytes = self
+            .read_code_unpatched(rip, crate::disasm::MAX_INSN_LEN)
+            .ok()?;
+        let insn = crate::disasm::decode(&bytes, rip, 1).into_iter().next()?;
+        let end = rip + insn.bytes.len() as u64;
+        let bp = self.active_slot().ok()?.breakpoints.values().find(|bp| {
+            bp.enabled
+                && matches!(bp.kind, BreakpointKind::Software)
+                && bp.addr > rip
+                && bp.addr < end
+        })?;
+        Some(format!(
+            "the faulting instruction contains software breakpoint {} at +0x{:x}; its 0xCC changed this instruction",
+            bp.id,
+            bp.addr - rip
+        ))
     }
 
     /// After a breakpoint/watchpoint stop: stop for the agent, or (false condition /
@@ -1284,8 +1425,8 @@ impl DebugSession {
     /// `type_layout`: a struct's DWARF members; with `addr`, each member's address and
     /// (for scalars up to 8 bytes) its current value.
     ///
-    /// `fields` keeps only members whose name contains one of the given substrings (case
-    /// ignored), so one field of a large struct can be read without the rest (#320).
+    /// `fields` keeps only matching members (#320), so one field of a large struct can be read
+    /// without the rest: an exact name if one matches, else names containing it (#478).
     /// Members are one line each (`+0x8 b: long [8] @0x55d0… = 2`) unless `detail`.
     /// `depth` expands nested struct/union members (`hdr.len`) that many levels (#309); a
     /// pointer value that lands on a symbol is labelled with it (`= 0x55d0… <g_pair>`).
@@ -1303,14 +1444,11 @@ impl DebugSession {
             .ok_or_else(|| anyhow!("no mapped ELF module for the target"))?;
         let (resolved, size, members) = crate::symbols::type_layout(&path, name, depth)?;
         let total = members.len();
-        let wanted: Vec<String> = fields.iter().map(|f| f.to_lowercase()).collect();
+        let wanted = NameFilter::new(fields, members.iter().map(|m| m.name.as_str()), true);
         let tid = self.current_tid().ok();
         let members: Vec<Value> = members
             .into_iter()
-            .filter(|m| {
-                let n = m.name.to_lowercase();
-                wanted.is_empty() || wanted.iter().any(|w| n.contains(w.as_str()))
-            })
+            .filter(|m| wanted.keeps(&m.name))
             .map(|m| {
                 let mut v = serde_json::json!({
                     "name": m.name,
@@ -1387,7 +1525,7 @@ impl DebugSession {
             "members": members,
         });
         if !wanted.is_empty() {
-            out["fields"] = serde_json::json!(fields);
+            out["fields"] = wanted.echo();
             out["members_filtered_out"] = serde_json::json!(total - members.len());
         }
         Ok(out)
@@ -1929,16 +2067,7 @@ impl DebugSession {
         let mut how = "registers";
         let mut end = "max_frames";
         for depth in 0..max_frames.clamp(1, 256) {
-            let mut loc = resolver.locate(pc);
-            // Caller frames: the return address is past the call, so its line can be the
-            // next statement; report the line of the call instead (pc - 1).
-            if depth > 0 {
-                if let (Some(l), Some(call)) = (loc.as_mut(), resolver.locate(pc.saturating_sub(1)))
-                {
-                    l.file = call.file;
-                    l.line = call.line;
-                }
-            }
+            let loc = resolver.locate_frame(pc, depth);
             if !detail {
                 let label = loc.as_ref().map_or_else(|| "??".to_string(), |l| l.label());
                 frames.push(serde_json::json!(format!("#{depth} 0x{pc:x} {label}")));
@@ -1989,7 +2118,8 @@ impl DebugSession {
     ///
     /// Frame-base and stack-slot variables work in every frame; a variable held in a
     /// register is read only in frame 0, since callee-saved registers are not unwound.
-    /// `names` keeps only variables whose name contains one of the substrings.
+    /// `names` keeps only these variables: the exact name if one matches, else names
+    /// containing it (case ignored) (#478).
     pub fn frame_locals(
         &mut self,
         frame: usize,
@@ -2040,14 +2170,16 @@ impl DebugSession {
             Ok(scope) => scope,
             // A frame in a library without DWARF (libc's start code): name it, list nothing.
             Err(e) => {
-                return Ok(serde_json::json!({
+                let mut out = serde_json::json!({
                     "frame": frame,
                     "pc_hex": format!("0x{pc:x}"),
-                    "label": resolver.locate(pc).map(|l| l.label()),
+                    "label": resolver.locate_frame(pc, frame).map(|l| l.label()),
                     "var_count": 0,
                     "vars": [],
                     "note": format!("no variables: {e:#}"),
-                }));
+                });
+                mark_call_line(&mut out, frame);
+                return Ok(out);
             }
         };
         // Stopped on a function's first instructions (a breakpoint on its name): the
@@ -2091,15 +2223,12 @@ impl DebugSession {
             }
             crate::symbols::FrameBaseRule::Unknown => None,
         };
-        let wanted: Vec<String> = names.iter().map(|n| n.to_lowercase()).collect();
+        let wanted = NameFilter::new(names, scope.vars.iter().map(|v| v.name.as_str()), false);
         let total = scope.vars.len();
         let vars: Vec<Value> = scope
             .vars
             .iter()
-            .filter(|v| {
-                let n = v.name.to_lowercase();
-                wanted.is_empty() || wanted.iter().any(|w| n.contains(w.as_str()))
-            })
+            .filter(|v| wanted.keeps(&v.name))
             .map(|v| {
                 use crate::symbols::VarLocation as L;
                 let reg_label = |n: u16| {
@@ -2192,7 +2321,7 @@ impl DebugSession {
                 }
             })
             .collect();
-        let loc = resolver.locate(pc);
+        let loc = resolver.locate_frame(pc, frame);
         let mut out = serde_json::json!({
             "frame": frame,
             "pc_hex": format!("0x{pc:x}"),
@@ -2202,6 +2331,7 @@ impl DebugSession {
             "var_count": total,
             "vars": vars,
         });
+        mark_call_line(&mut out, frame);
         if in_prologue {
             let body = scope.body_start.map(|b| b.wrapping_add(bias));
             out["in_prologue"] = serde_json::json!(true);
@@ -2215,7 +2345,7 @@ impl DebugSession {
             ));
         }
         if !wanted.is_empty() {
-            out["names"] = serde_json::json!(names);
+            out["names"] = wanted.echo();
             out["vars_filtered_out"] = serde_json::json!(total - vars.len());
         }
         Ok(out)
@@ -3424,6 +3554,9 @@ impl DebugSession {
                 }
             }
         }
+        let note = matches!(sig, Signal::SIGSEGV | Signal::SIGBUS | Signal::SIGILL)
+            .then(|| self.breakpoint_inside_faulting_insn(tp))
+            .flatten();
         self.sync_ir_process("stopped");
         let _ = self.refresh_threads_ir(&self.ir.process_node_id().unwrap_or_default());
         Ok(StopReason {
@@ -3434,6 +3567,7 @@ impl DebugSession {
             watch,
             tid: Some(tid),
             threads: (threads_total > 1).then_some(threads_total),
+            note,
             ..Default::default()
         })
     }
@@ -3444,6 +3578,15 @@ enum TaskStop {
     Stopped(i32, WaitStatus),
     Interrupted(i32),
     Gone(WaitStatus),
+}
+
+/// Where an execute breakpoint address falls in the decoded code of its function.
+enum InstructionBoundary {
+    Starts,
+    /// Inside an instruction: the containing instruction and the nearest boundaries.
+    Inside(String),
+    /// Not checked, and why.
+    Unchecked(&'static str),
 }
 
 fn process_alive(pid: Pid) -> bool {
@@ -4194,6 +4337,14 @@ fn unwind_step(
     }
 }
 
+/// A caller frame's `frame_locals` label shows the line of the call, not the line its
+/// pc (the return address) is about to execute.
+fn mark_call_line(out: &mut serde_json::Value, frame: usize) {
+    if frame > 0 {
+        out["call_line"] = serde_json::Value::Bool(true);
+    }
+}
+
 /// Little-endian bytes of `value` for a scalar field of `size` bytes and `kind`. Integers
 /// may be JSON numbers or strings (`-3`, `0x10`); pointers also take a symbol-free address.
 fn encode_field_value(value: &Value, kind: ScalarKind, size: u64) -> Result<Vec<u8>> {
@@ -4259,6 +4410,79 @@ fn encode_field_value(value: &Value, kind: ScalarKind, size: u64) -> Result<Vec<
 }
 
 const PROLOGUE_NOTE: &str = "in prologue: not stored yet";
+
+/// The `frame_locals` `names` / `type_layout` `fields` filter (#478), one rule per entry:
+/// an entry that equals some name exactly (case-sensitive) keeps only those exact names,
+/// so `L` does not also pick `val` and `loop`. Any other entry keeps names containing it,
+/// case ignored. With `paths` (`type_layout` member paths like `hdr.a`), the whole path or
+/// its last component counts as exact, and an exact parent also keeps its `parent.*`
+/// descendants, so `hdr` at depth 1 lists `hdr` and `hdr.a`, `hdr.b`, ...
+struct NameFilter {
+    /// Each entry with whether it matched a name exactly, and its lowercase form.
+    entries: Vec<(String, bool, String)>,
+    paths: bool,
+}
+
+impl NameFilter {
+    fn new<'a>(
+        wanted: &[String],
+        names: impl Iterator<Item = &'a str> + Clone,
+        paths: bool,
+    ) -> Self {
+        let entries = wanted
+            .iter()
+            .map(|w| {
+                let exact = names.clone().any(|n| Self::same(n, w, paths));
+                (w.clone(), exact, w.to_lowercase())
+            })
+            .collect();
+        Self { entries, paths }
+    }
+
+    /// `name` is `entry`; for a member path, also when its last component is.
+    fn same(name: &str, entry: &str, paths: bool) -> bool {
+        name == entry || (paths && name.rsplit('.').next() == Some(entry))
+    }
+
+    /// `name` or, for a member path, one of its parent paths is exactly `entry`.
+    fn exact(&self, name: &str, entry: &str) -> bool {
+        if !self.paths {
+            return name == entry;
+        }
+        let ends = name.match_indices('.').map(|(i, _)| i);
+        ends.chain([name.len()])
+            .any(|end| Self::same(&name[..end], entry, true))
+    }
+
+    fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    fn keeps(&self, name: &str) -> bool {
+        let lower = name.to_lowercase();
+        self.is_empty()
+            || self.entries.iter().any(|(w, exact, lw)| {
+                if *exact {
+                    self.exact(name, w)
+                } else {
+                    lower.contains(lw.as_str())
+                }
+            })
+    }
+
+    /// The entries echoed back with the rule each used: `{name, matched}`.
+    fn echo(&self) -> Value {
+        self.entries
+            .iter()
+            .map(|(w, exact, _)| {
+                serde_json::json!({
+                    "name": w,
+                    "matched": if *exact { "exact" } else { "substring" },
+                })
+            })
+            .collect()
+    }
+}
 
 /// One `type_layout` member as a line: `+0x8 b: long [8] @0x55d0… = 2`, with
 /// `bits a..b` for bitfields; address and value appear only when an instance was given.

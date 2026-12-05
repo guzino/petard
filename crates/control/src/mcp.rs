@@ -395,7 +395,7 @@ pub fn tool_schemas() -> Value {
         },
         {
             "name": "set_breakpoint",
-            "description": "Plant a breakpoint or data watchpoint at addr (a symbol, file:line, address or register expression; *(u64)$rsp at a function entry is the return address). kind=software (int3, default), hardware (execute, DR slot), watch_write (stop after a write of len bytes) or watch_rw (after a read or write). Watchpoints share the 4 DR slots with hardware breakpoints; addr must be aligned to len. The stop reports old/new bytes and the instruction after the access.",
+            "description": "Plant a breakpoint or data watchpoint at addr (a symbol, file:line, address or register expression; *(u64)$rsp at a function entry is the return address). kind=software (int3, default), hardware (execute, DR slot), watch_write (stop after a write of len bytes) or watch_rw (after a read or write). Watchpoints share the 4 DR slots with hardware breakpoints; addr must be aligned to len. The stop reports old/new bytes and the instruction after the access. An address inside an instruction of its function is refused for software (pass force) and warned for hardware.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -403,7 +403,8 @@ pub fn tool_schemas() -> Value {
                     "kind": { "type": "string", "enum": ["software", "hardware", "watch_write", "watch_rw"], "default": "software" },
                     "len": { "type": "integer", "enum": [1, 2, 4, 8], "description": "Watchpoint length in bytes (default 8)" },
                     "condition": { "type": "string", "description": "Only stop (or log) when true, evaluated on the hitting thread: `lhs OP rhs` with == != < <= > >= over registers, numbers and loads, e.g. \"rdi == 3\" or \"*(u32)(rsi+16) > 2\"" },
-                    "action": { "type": "string", "enum": ["stop", "log"], "default": "stop", "description": "log: record each hit (thread, source line, watch old/new) and keep running; continue returns at the next real stop with a count, hit_summary groups the hits" }
+                    "action": { "type": "string", "enum": ["stop", "log"], "default": "stop", "description": "log: record each hit (thread, source line, watch old/new) and keep running; continue returns at the next real stop with a count, hit_summary groups the hits" },
+                    "force": { "type": "boolean", "default": false, "description": "Plant a software breakpoint even inside an instruction (refused by default: its int3 corrupts the instruction). Without a sized function symbol (JIT code, stripped binaries) the boundary is not checked and the result says boundary_check: skipped. A raw address after data embedded in .text, with no symbol or line-table row between them, can be misreported as inside an instruction: check with disassemble and pass force" }
                 },
                 "required": ["addr"]
             }
@@ -429,7 +430,7 @@ pub fn tool_schemas() -> Value {
                 "properties": {
                     "type": { "type": "string", "description": "Type name, e.g. WavpackContext" },
                     "addr": { "type": ["integer", "string"], "description": "Optional base address of an instance: integer, \"0x..\" hex, symbol, symbol+off, or a register expression ($rdi, *(u64)($rsp+8))" },
-                    "fields": { "type": "array", "items": { "type": "string" }, "description": "Only members whose name contains one of these (case ignored)" },
+                    "fields": { "type": "array", "items": { "type": "string" }, "description": "Only these members: the exact name if one matches, else names containing it (case ignored)" },
                     "depth": { "type": "integer", "default": 0, "description": "Expand nested struct/union members this many levels (max 4)" },
                     "detail": { "type": "boolean", "default": false }
                 },
@@ -463,7 +464,7 @@ pub fn tool_schemas() -> Value {
                 "type": "object",
                 "properties": {
                     "frame": { "type": "integer", "default": 0, "description": "Frame number from backtrace" },
-                    "names": { "type": "array", "items": { "type": "string" }, "description": "Only variables whose name contains one of these (case ignored)" },
+                    "names": { "type": "array", "items": { "type": "string" }, "description": "Only these variables: the exact name if one matches, else names containing it (case ignored)" },
                     "detail": { "type": "boolean", "default": false }
                 }
             }
@@ -1055,7 +1056,9 @@ pub(crate) async fn call_tool_with_meta(
                     .and_then(|v| v.as_str())
                     .filter(|s| !s.trim().is_empty());
                 let log = args.get("action").and_then(|v| v.as_str()) == Some("log");
-                app.session.set_breakpoint(addr, kind, len, condition, log)
+                let force = args.get("force").and_then(|v| v.as_bool()).unwrap_or(false);
+                app.session
+                    .set_breakpoint(addr, kind, len, condition, log, force)
             }
             "hit_summary" => {
                 let bp = args.get("breakpoint_id").and_then(|v| v.as_u64());
