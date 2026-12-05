@@ -109,9 +109,13 @@ JIT code outside every mapped file is named from the target's perf map, `/tmp/pe
 { "addr": "$rdi" }
 ```
 
-Classifies any address (same address forms as `disassemble`). The result has `class`, a one-line `summary`, the containing `region` (full `/proc/<pid>/maps` row: perms, offset, dev, inode, path), and, where they apply, `section`, `symbol` (as in `lookup_symbol`) and `thread_stack_of` (tid).
+Classifies any address (same address forms as `disassemble`). The result has `class`, a one-line `summary`, the containing `region` (full `/proc/<pid>/maps` row: perms, offset, dev, inode, path), and, where they apply, `section`, `symbol` (as in `lookup_symbol`) and `thread_stack_of` (tid). Three optional fields appear only when they apply:
 
-The owning thread of a stack address is the traced thread with the greatest sp at or below it, so custom stacks the kernel merged into one mapping stay apart. Below every sp of a mapping shared by several stacks, the nearest sp above is named with `ambiguous: true`. An anonymous address farther from every sp than the target's `RLIMIT_STACK` (8 MiB if unlimited) is `anon` with `near_thread_stack` instead.
+- `ambiguous: true`: `thread_stack_of` is a guess (see below).
+- `near_thread_stack` (tid): anonymous memory in a mapping holding that thread's sp, but outside its stack.
+- `stale_perf_map`: the perf map names this address although its mapping is not executable (or there is none); the class comes from the memory map.
+
+A thread's stack runs from its sp (less the 128-byte red zone) up to its TCB (`fs_base`), which glibc puts at the top of default and user-supplied stacks alike, so custom stacks the kernel merged into one mapping stay apart and unrelated memory merged above them is `anon`. When the TCB is not in the same mapping above sp (a non-glibc target), the thread with the greatest sp at or below the address is named with `ambiguous: true`. Below every sp of a mapping, the nearest sp above is named, with `ambiguous: true` when several stacks share the mapping. Farther than the target's `RLIMIT_STACK` (8 MiB if unlimited) from that sp, the address is `anon` instead. The main thread's kernel-named `[stack]` needs no bounds.
 
 | class | summary example |
 |---|---|
@@ -122,7 +126,7 @@ The owning thread of a stack address is the traced thread with the greatest sp a
 | `no_access` | other `---p` anonymous mappings |
 | `shared_anon` | `shared anon rw-s +0x10` (MAP_SHARED anonymous, `/dev/zero (deleted)` in maps) |
 | `sysv_shm` / `memfd` | `SysV shm key 0x0000162e +0x10`, `memfd:ring +0x10` |
-| `jit` | anonymous executable mappings; `jit code py::f+0x10 [perf-map]` when the perf map names it |
+| `jit` | anonymous executable mappings; `jit code py::f+0x10 [perf-map]` when the perf map names code in an executable mapping |
 | `anon`, `special`, `file` | other anonymous, `[vdso]`-style and non-ELF file mappings (no file offset for `(deleted)` files) |
 | `null_page` / `unmapped` | `null page (NULL+0x8)` below 0x10000; any other address outside every mapping |
 

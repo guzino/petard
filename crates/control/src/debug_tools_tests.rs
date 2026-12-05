@@ -1608,6 +1608,123 @@ async fn addr_info_classifies_globals_heap_stacks_guards_and_null() {
     tool(&state, "stop", json!({})).await;
 }
 
+/// Two threads on 256 KiB halves of one mmap with unrelated memory above them (one VMA),
+/// a third on a 64 KiB malloc'd stack inside [heap], and a perf map the target wrote
+/// with stale entries over an unmapped address and a live heap chunk.
+const ADDR_INFO_STACKS_FIXTURE: &str = r#"#include <pthread.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <sys/mman.h>
+#include <unistd.h>
+#define SLICE (256 * 1024)
+#define HEAP_STACK 65536
+char *pair;
+char *heap_before, *heap_stack, *heap_after;
+void *locals[3];
+pthread_barrier_t bar;
+__attribute__((noinline)) void ready(void) {}
+void *parked(void *arg) {
+    volatile int local = 1;
+    locals[(long)arg] = (void *)&local;
+    pthread_barrier_wait(&bar);
+    pthread_barrier_wait(&bar);
+    return NULL;
+}
+static void start(pthread_t *t, void *stack, size_t size, long slot) {
+    pthread_attr_t a;
+    pthread_attr_init(&a);
+    pthread_attr_setstack(&a, stack, size);
+    pthread_create(t, &a, parked, (void *)slot);
+}
+int main(void) {
+    heap_before = malloc(64);
+    heap_stack = malloc(HEAP_STACK);
+    heap_after = malloc(64);
+    pair = mmap(NULL, 3 * SLICE, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    char path[64];
+    snprintf(path, sizeof path, "/tmp/perf-%d.map", getpid());
+    FILE *f = fopen(path, "w");
+    fprintf(f, "100000 1000 stale_unmapped\n%lx 40 stale_heap\n", (unsigned long)heap_before);
+    fclose(f);
+    pthread_barrier_init(&bar, NULL, 4);
+    pthread_t t[3];
+    start(&t[0], pair, SLICE, 0);
+    start(&t[1], pair + SLICE, SLICE, 1);
+    start(&t[2], heap_stack, HEAP_STACK, 2);
+    pthread_barrier_wait(&bar);
+    ready();
+    pthread_barrier_wait(&bar);
+    for (int i = 0; i < 3; i++) pthread_join(t[i], NULL);
+    unlink(path);
+    return 0;
+}
+"#;
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn addr_info_bounds_thread_stacks_by_their_tcb_and_ignores_stale_perf_maps() {
+    let _serial = crate::tracer::TEST_SERIAL.lock().await;
+    let (state, _root) =
+        pthread_state("debug-addr-info-stacks", "stacks", ADDR_INFO_STACKS_FIXTURE).await;
+    let launched = tool(&state, "launch", json!({ "binary": "stacks" })).await;
+    let pid = launched["pid"].as_i64().unwrap();
+    tool(&state, "set_breakpoint", json!({ "addr": "ready" })).await;
+    let stop = cont(&state).await;
+    assert_eq!(stop["stop_reason"]["kind"], "breakpoint", "{stop}");
+
+    // Each half of the shared mapping is its own thread's stack.
+    let mut owners = Vec::new();
+    for slot in 0..2 {
+        let local = read_u64_at(&state, &format!("locals+{}", slot * 8)).await;
+        let info = addr_info(&state, json!(local)).await;
+        assert_eq!(info["class"], "stack", "slot {slot}: {info}");
+        assert!(info.get("ambiguous").is_none(), "slot {slot}: {info}");
+        owners.push(info["thread_stack_of"].as_i64().unwrap());
+    }
+    assert_ne!(owners[0], owners[1]);
+    assert!(!owners.contains(&pid), "{owners:?}");
+
+    // The unrelated third above both stacks is plain anonymous memory.
+    let pair = read_u64_at(&state, "pair").await;
+    let extra = addr_info(&state, json!(pair + 2 * 256 * 1024 + 0x100)).await;
+    assert_eq!(extra["class"], "anon", "{extra}");
+    assert!(extra["thread_stack_of"].is_null(), "{extra}");
+
+    // A stack in a malloc'd buffer names its thread; the heap around it does not.
+    let local = read_u64_at(&state, "locals+16").await;
+    let in_heap = addr_info(&state, json!(local)).await;
+    assert_eq!(in_heap["class"], "heap", "{in_heap}");
+    let heap_thread = in_heap["thread_stack_of"].as_i64();
+    assert!(
+        heap_thread.is_some_and(|t| t != pid && !owners.contains(&t)),
+        "{in_heap}"
+    );
+    let after = addr_info(&state, json!(read_u64_at(&state, "heap_after").await)).await;
+    let last = in_heap["region"]["end"].as_u64().unwrap() - 1;
+    let last = addr_info(&state, json!(last)).await;
+    for plain in [&after, &last] {
+        assert_eq!(plain["class"], "heap", "{plain}");
+        assert!(plain["thread_stack_of"].is_null(), "{plain}");
+    }
+
+    // Stale perf map entries never override the memory map.
+    let before = addr_info(&state, json!(read_u64_at(&state, "heap_before").await)).await;
+    assert_eq!(before["class"], "heap", "{before}");
+    assert!(before["thread_stack_of"].is_null(), "{before}");
+    assert!(
+        text(&before["stale_perf_map"]).contains("stale_heap"),
+        "{before}"
+    );
+    let unmapped = addr_info(&state, json!(0x10_0010)).await;
+    assert_eq!(unmapped["class"], "unmapped", "{unmapped}");
+    assert!(unmapped["region"].is_null(), "{unmapped}");
+    assert!(
+        text(&unmapped["stale_perf_map"]).contains("stale_unmapped"),
+        "{unmapped}"
+    );
+    tool(&state, "stop", json!({})).await;
+    let _ = std::fs::remove_file(format!("/tmp/perf-{pid}.map"));
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn frame_locals_reads_parameters_and_locals_in_every_frame() {
     let _serial = crate::tracer::TEST_SERIAL.lock().await;

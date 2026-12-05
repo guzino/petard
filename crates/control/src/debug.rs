@@ -1958,17 +1958,21 @@ impl DebugSession {
         resolver: &Resolver,
     ) -> Result<memory::classify::AddrClass> {
         let slot = self.active_slot()?;
-        let sps: Vec<(i32, u64)> = slot
+        let stacks: Vec<memory::classify::ThreadStack> = slot
             .tasks
             .tids()
             .into_iter()
             .filter_map(|tid| {
                 let regs = get_user_regs(Pid::from_raw(tid)).ok()?;
-                Some((tid, regs.get("rsp")?.as_u64()?))
+                Some(memory::classify::ThreadStack {
+                    tid,
+                    sp: regs.get("rsp")?.as_u64()?,
+                    tcb: regs.get("fs_base").and_then(Value::as_u64).unwrap_or(0),
+                })
             })
             .collect();
         let threads = memory::classify::Threads {
-            sps: &sps,
+            stacks: &stacks,
             stack_cap: stack_rlimit(slot.pid.as_raw())
                 .unwrap_or(memory::classify::DEFAULT_STACK_CAP),
         };
