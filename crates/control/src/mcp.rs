@@ -14,6 +14,7 @@ use crate::ir::{
 use crate::memory::{MemOpKind, OpMeta, RecordOpInput};
 use crate::project::Projector;
 use crate::review::{self, ProposeArgs, ReviewError, ReviewStore};
+use crate::siginfo::SignalAction;
 use crate::snapshot::SnapshotStore;
 use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};
@@ -210,6 +211,15 @@ fn opt_u64(args: &Value, key: &str) -> Result<Option<u64>> {
     }
 }
 
+/// A resume result with what `signal` did to the pending signal (`signal_action`).
+fn with_signal_action(out: Result<Value>, applied: Option<Value>) -> Result<Value> {
+    let mut out = out?;
+    if let Some(action) = applied {
+        out["signal_action"] = action;
+    }
+    Ok(out)
+}
+
 /// True for every MCP tool that touches live ptrace state or restores process/IR snapshots.
 /// Only the single holder of `DebuggerLease` (when a lease is active) may invoke these.
 pub fn is_debugger_tool(name: &str) -> bool {
@@ -351,7 +361,7 @@ pub fn tool_schemas() -> Value {
         },
         {
             "name": "continue",
-            "description": "Continue execution until next stop. Steps past a soft-BP hit before re-arming. Returns stop_reason with the stop location (symbol+off (file:line)), watchpoint old/new bytes, and target output printed since the last stop. kind=log_limit means the auto-resume cap for log/conditional hits was reached (no breakpoint fired; breakpoint_id null, no watch): call continue again. Always pass timeout_ms: when it elapses the target is stopped (all threads) and handed back with kind=timeout, tid, timeout_ms, elapsed_ms and thread_summary [{tid, state, pc_location}]; stopped=false (whole target) or unstopped_tids (some threads) means they did not take the stop within 2 s (uninterruptible sleep) and still run; register and memory tools on them fail (ESRCH) until continue {timeout_ms} or stop collects the stop.",
+            "description": "Continue execution until next stop. Steps past a soft-BP hit before re-arming. Returns stop_reason with the stop location (symbol+off (file:line)), watchpoint old/new bytes, and target output printed since the last stop. A kind=signal stop carries siginfo {signo, name, code, code_name (SEGV_MAPERR, SEGV_ACCERR, BUS_ADRALN, SI_USER, SI_TKILL, ...), addr/addr_hex (faults), sender_pid/sender_uid (sent signals), timer_id, errno}; the next resume delivers that signal unless signal says otherwise (the result then has signal_action). kind=log_limit means the auto-resume cap for log/conditional hits was reached (no breakpoint fired; breakpoint_id null, no watch): call continue again. Always pass timeout_ms: when it elapses the target is stopped (all threads) and handed back with kind=timeout, tid, timeout_ms, elapsed_ms and thread_summary [{tid, state, pc_location}]; stopped=false (whole target) or unstopped_tids (some threads) means they did not take the stop within 2 s (uninterruptible sleep) and still run; register and memory tools on them fail (ESRCH) until continue {timeout_ms} or stop collects the stop.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -360,19 +370,30 @@ pub fn tool_schemas() -> Value {
                         "minimum": 10,
                         "maximum": 600000,
                         "description": "Stop the target and return kind=timeout after this many milliseconds. Absent: no timeout."
-                    }
+                    },
+                    "signal": { "type": "string", "description": "What to do with the signal the current thread stopped on (stop_reason kind=signal): \"deliver\" (default) passes it to the target; \"suppress\" drops it; a signal name (\"SIGTERM\") delivers that signal instead, as SI_USER from Petard's pid. Suppressing a fault without moving rip past the faulting instruction (set_regs) faults again. A dropped or replaced SIGSEGV/SIGBUS/SIGILL/SIGFPE/SIGABRT is recorded on the IR process node (signal_events). Fails when the current thread has no pending signal." }
                 }
             }
         },
         {
             "name": "step",
-            "description": "Single-step one instruction.",
-            "inputSchema": { "type": "object", "properties": {} }
+            "description": "Single-step one instruction. signal: as for continue.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "signal": { "type": "string", "description": "What to do with the signal the current thread stopped on (stop_reason kind=signal): \"deliver\" (default) passes it to the target; \"suppress\" drops it; a signal name (\"SIGTERM\") delivers that signal instead, as SI_USER from Petard's pid. Suppressing a fault without moving rip past the faulting instruction (set_regs) faults again. A dropped or replaced SIGSEGV/SIGBUS/SIGILL/SIGFPE/SIGABRT is recorded on the IR process node (signal_events). Fails when the current thread has no pending signal." }
+                }
+            }
         },
         {
             "name": "step_over",
-            "description": "Phase 0 naive step-over (currently single-step).",
-            "inputSchema": { "type": "object", "properties": {} }
+            "description": "Phase 0 naive step-over (currently single-step). signal: as for continue.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "signal": { "type": "string", "description": "What to do with the signal the current thread stopped on (stop_reason kind=signal): \"deliver\" (default) passes it to the target; \"suppress\" drops it; a signal name (\"SIGTERM\") delivers that signal instead, as SI_USER from Petard's pid. Suppressing a fault without moving rip past the faulting instruction (set_regs) faults again. A dropped or replaced SIGSEGV/SIGBUS/SIGILL/SIGFPE/SIGABRT is recorded on the IR process node (signal_events). Fails when the current thread has no pending signal." }
+                }
+            }
         },
         {
             "name": "read_memory",
@@ -982,10 +1003,20 @@ pub(crate) async fn call_tool_with_meta(
                         _ => anyhow::bail!("timeout_ms must be an integer from 10 to 600000, got {v}"),
                     },
                 };
-                app.session.cont(timeout)
+                let action = SignalAction::parse(args.get("signal"))?;
+                let applied = app.session.apply_signal_action(action)?;
+                with_signal_action(app.session.cont(timeout), applied)
             }
-            "step" => app.session.step(),
-            "step_over" => app.session.step_over(),
+            "step" | "step_over" => {
+                let action = SignalAction::parse(args.get("signal"))?;
+                let applied = app.session.apply_signal_action(action)?;
+                let out = if name == "step" {
+                    app.session.step()
+                } else {
+                    app.session.step_over()
+                };
+                with_signal_action(out, applied)
+            }
             "read_memory" => {
                 let addr = app.session.resolve_addr(args.get("addr").unwrap_or(&Value::Null))?;
                 let len = args

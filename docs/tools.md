@@ -24,6 +24,24 @@ On some kernels (seen with GCC 12 libasan on WSL2 6.6) PIE ASan binaries can cra
 
 A signal sent to the target (`kill`, `tgkill`, SIGPIPE from a write) stops `continue` with `kind = "signal"`, also when it lands while a thread is being stepped off a breakpoint; the next `continue` delivers it. Child, timer and window signals (SIGCHLD, SIGWINCH, SIGURG, SIGALRM, SIGPROF, SIGVTALRM, SIGIO, SIGPWR) pass through without a stop, so they cannot be used to wake a running `continue`.
 
+Every `kind = "signal"` stop carries `siginfo`, read with `PTRACE_GETSIGINFO` when the stop is seen (also for a stop held while another thread was reported): `signo`, `name`, `code` and `code_name` (`SI_USER`, `SI_KERNEL`, `SI_QUEUE`, `SI_TIMER`, `SI_MESGQ`, `SI_ASYNCIO`, `SI_SIGIO`, `SI_TKILL`; per signal `SEGV_MAPERR`, `SEGV_ACCERR`, `SEGV_BNDERR`, `SEGV_PKUERR`, `BUS_ADRALN`, `BUS_ADRERR`, `BUS_OBJERR`, `BUS_MCEERR_*`, `ILL_*`, `FPE_*`, `TRAP_BRKPT`, `TRAP_TRACE`, `TRAP_HWBKPT`, `CLD_*`, ...; absent for a code Linux does not define). Faults raised by the kernel (SIGSEGV, SIGBUS, SIGILL, SIGFPE, SIGTRAP with `code > 0`) add `addr` / `addr_hex` (`si_addr`: the faulting address, e.g. `0x10` for a field read through a NULL pointer). Signals sent by a process (`SI_USER`, `SI_QUEUE`, `SI_TKILL`, `SI_MESGQ`) add `sender_pid` and `sender_uid`; `SI_TIMER` adds `timer_id`; a non-zero `si_errno` adds `errno`.
+
+```json
+{ "kind": "signal", "signal": "SIGSEGV", "siginfo": { "signo": 11, "name": "SIGSEGV", "code": 1, "code_name": "SEGV_MAPERR", "addr": 16, "addr_hex": "0x10" } }
+```
+
+`continue`, `step` and `step_over` take an optional `signal` that decides what happens to the current thread's pending signal (the one its last `signal` stop reported) when it resumes:
+
+- `"deliver"` (default): the target receives it, as before.
+- `"suppress"`: it is dropped. A fault (SIGSEGV, SIGBUS, SIGILL, SIGFPE) is raised again by the same instruction unless `rip` was moved past it first (`set_regs`), so the usual crash repair is: fix the state or skip the instruction, then `continue {"signal": "suppress"}`.
+- A signal name (`"SIGTERM"`, `"TERM"`): that signal is delivered instead, with `si_code = SI_USER` and `si_pid` = Petard's pid (`PTRACE_SETSIGINFO`). SIGTRAP and SIGSTOP are refused.
+
+With `suppress` or a replacement the result carries `signal_action` (`{kind: "signal_suppressed" | "signal_replaced", tid, signo, signal, code, code_name, addr, pc, replacement?}`). A suppressed or replaced SIGSEGV, SIGBUS, SIGILL, SIGFPE or SIGABRT is also appended to `signal_events` on the IR process node, so a reviewer sees that a proof relied on dropping it. `signal` other than `deliver` is refused when the current thread has nothing pending (for example after `select_thread` to another thread, or at a breakpoint stop).
+
+```json
+{ "timeout_ms": 5000, "signal": "suppress" }
+```
+
 ## set_breakpoint / remove_breakpoint / breakpoint_limits
 
 ```json

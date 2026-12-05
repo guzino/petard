@@ -1505,6 +1505,13 @@ async fn signal_sent_during_breakpoint_step_off_is_reported() {
     );
     assert_eq!(reason["signal"], "SIGUSR1", "{stop}");
     assert_eq!(reason["tid"].as_i64(), Some(tid as i64), "{stop}");
+    // Held across the step-off retry: the siginfo is the one read when the stop was seen.
+    assert_eq!(reason["siginfo"]["code_name"], "SI_TKILL", "{stop}");
+    assert_eq!(
+        reason["siginfo"]["sender_pid"].as_i64(),
+        Some(std::process::id() as i64),
+        "{stop}"
+    );
     let rip = tool(&state, "get_regs", json!({})).await["regs"]["rip"]
         .as_u64()
         .unwrap();
@@ -1960,6 +1967,212 @@ async fn pass_through_signal_survives_a_fault_while_stepping_off() {
         end["stop_reason"]["exit_code"], 7,
         "SIGCHLD delivered: {end}"
     );
+}
+
+/// One target per signal source, picked by `argv[1]`. `replace` reports which signal
+/// its handler saw, with that signal's `si_code` and `si_pid`.
+const SIGINFO_FIXTURE: &str = r#"#include <pthread.h>
+#include <signal.h>
+#include <stdio.h>
+#include <string.h>
+#include <unistd.h>
+struct node { long pad[2]; int value; };
+const int ro_value = 5;
+static volatile sig_atomic_t seen, seen_code, seen_pid;
+static void on_sig(int s, siginfo_t *si, void *ctx) {
+    (void)ctx;
+    seen = s;
+    seen_code = si->si_code;
+    seen_pid = si->si_pid;
+}
+__attribute__((noinline)) int read_field(struct node *n) { return n->value; }
+__attribute__((noinline)) void write_ro(int *p) { *p = 1; }
+int main(int argc, char **argv) {
+    const char *mode = argc > 1 ? argv[1] : "";
+    setvbuf(stdout, NULL, _IONBF, 0);
+    if (!strcmp(mode, "null")) {
+        int v = read_field(0);
+        printf("survived %d\n", v != 12345);
+        return 0;
+    }
+    if (!strcmp(mode, "rodata")) {
+        write_ro((int *)&ro_value);
+        return 0;
+    }
+    if (!strcmp(mode, "tkill")) {
+        pthread_kill(pthread_self(), SIGUSR1);
+        return 0;
+    }
+    if (!strcmp(mode, "replace")) {
+        struct sigaction sa;
+        memset(&sa, 0, sizeof sa);
+        sa.sa_sigaction = on_sig;
+        sa.sa_flags = SA_SIGINFO;
+        sigaction(SIGUSR1, &sa, NULL);
+        sigaction(SIGTERM, &sa, NULL);
+        raise(SIGUSR1);
+        printf("handled %s code=%d pid=%d\n",
+               seen == SIGTERM ? "SIGTERM" : seen == SIGUSR1 ? "SIGUSR1" : "none",
+               (int)seen_code, (int)seen_pid);
+        return 0;
+    }
+    printf("idle\n");
+    return 0;
+}
+"#;
+
+/// Launch `sig` with `mode` in a fresh project and continue to its first stop.
+async fn siginfo_stop(name: &str, mode: &str) -> (Arc<Mutex<AppState>>, i64, Value) {
+    let (state, _root) = pthread_state(name, "sig", SIGINFO_FIXTURE).await;
+    let launched = tool(&state, "launch", json!({ "binary": "sig", "args": [mode] })).await;
+    let pid = launched["pid"].as_i64().unwrap();
+    let stop = cont(&state).await;
+    assert_eq!(stop["stop_reason"]["kind"], "signal", "{stop}");
+    (state, pid, stop)
+}
+
+/// Address of the instruction after the one at rip.
+async fn next_insn(state: &Arc<Mutex<AppState>>) -> u64 {
+    let dis = tool(state, "disassemble", json!({ "addr": "$rip", "count": 2 })).await;
+    let second = &dis["instructions"][1]["addr_hex"];
+    u64::from_str_radix(text(second).trim_start_matches("0x"), 16)
+        .unwrap_or_else(|_| panic!("second instruction: {dis}"))
+}
+
+// #488: a signal stop says who raised it and why; `continue {signal}` can drop a fault
+// after the agent repaired it in memory, or hand the target a different signal.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn signal_stops_carry_siginfo_and_can_be_suppressed() {
+    let _serial = crate::tracer::TEST_SERIAL.lock().await;
+    let me = std::process::id() as i64;
+
+    // NULL->value: an unmapped address, the field offset.
+    let (state, pid, stop) = siginfo_stop("debug-siginfo-null", "null").await;
+    let si = &stop["stop_reason"]["siginfo"];
+    assert_eq!(si["name"], "SIGSEGV", "{stop}");
+    assert_eq!(si["code_name"], "SEGV_MAPERR", "{stop}");
+    assert_eq!(si["addr"], 0x10, "{stop}");
+    assert_eq!(si["addr_hex"], "0x10", "{stop}");
+    assert!(si.get("sender_pid").is_none(), "{stop}");
+    // Delivered as before when nothing else is asked.
+    let gone = cont(&state).await;
+    assert_killed_by_sigsegv(&gone);
+
+    // Repair in memory: skip the faulting load, drop the SIGSEGV, run to a clean exit.
+    let (state, pid2, stop) = siginfo_stop("debug-siginfo-repair", "null").await;
+    assert_ne!(pid, pid2);
+    let rip = tool(&state, "get_regs", json!({})).await["regs"]["rip"]
+        .as_u64()
+        .unwrap();
+    let next = next_insn(&state).await;
+    assert!(next > rip, "{stop}");
+    tool(&state, "set_regs", json!({ "regs": { "rip": next } })).await;
+    let end = tokio::time::timeout(
+        std::time::Duration::from_secs(20),
+        tool(&state, "continue", json!({ "signal": "suppress" })),
+    )
+    .await
+    .expect("continue returned");
+    assert_eq!(end["stop_reason"]["kind"], "exited", "{end}");
+    assert_eq!(end["stop_reason"]["exit_code"], 0, "{end}");
+    assert_eq!(
+        end["stop_reason"]["output"]["stdout"]["text"], "survived 1\n",
+        "{end}"
+    );
+    let action = &end["signal_action"];
+    assert_eq!(action["kind"], "signal_suppressed", "{end}");
+    assert_eq!(action["signal"], "SIGSEGV", "{end}");
+    assert_eq!(action["code_name"], "SEGV_MAPERR", "{end}");
+    assert_eq!(action["addr"], 0x10, "{end}");
+    assert_eq!(action["pc"].as_u64(), Some(next), "{end}");
+    {
+        let app = state.lock().await;
+        let id = crate::ir::IrGraph::stable_id(crate::ir::NodeKind::Process, &pid2.to_string());
+        let node = app.session.ir.nodes.get(&id).expect("process node");
+        let events = node.props.get("signal_events").cloned().unwrap_or_default();
+        assert_eq!(events[0]["kind"], "signal_suppressed", "{events}");
+        assert_eq!(events[0]["signo"], libc::SIGSEGV, "{events}");
+    }
+
+    // A write to .rodata: mapped, but not writable.
+    let (state, _, stop) = siginfo_stop("debug-siginfo-rodata", "rodata").await;
+    let si = &stop["stop_reason"]["siginfo"];
+    assert_eq!(si["code_name"], "SEGV_ACCERR", "{stop}");
+    let ro = symbol_addr(&state, "ro_value").await;
+    assert_eq!(si["addr"].as_u64(), Some(ro), "{stop}");
+    tool(&state, "reset", json!({})).await;
+
+    // kill() from another process: SI_USER with that process as the sender.
+    let (state, _root) = pthread_state("debug-siginfo-kill", "sig", SIGINFO_FIXTURE).await;
+    let launched = tool(&state, "launch", json!({ "binary": "sig" })).await;
+    let pid = launched["pid"].as_i64().unwrap();
+    assert_eq!(unsafe { libc::kill(pid as i32, libc::SIGUSR1) }, 0, "kill");
+    let stop = cont(&state).await;
+    let si = &stop["stop_reason"]["siginfo"];
+    assert_eq!(stop["stop_reason"]["signal"], "SIGUSR1", "{stop}");
+    assert_eq!(si["code_name"], "SI_USER", "{stop}");
+    assert_eq!(si["sender_pid"].as_i64(), Some(me), "{stop}");
+    assert_eq!(
+        si["sender_uid"].as_u64(),
+        Some(unsafe { libc::getuid() } as u64),
+        "{stop}"
+    );
+    assert!(si.get("addr").is_none(), "{stop}");
+    // Dropped, SIGUSR1's default action (terminate) never runs.
+    let end = tool(&state, "continue", json!({ "signal": "suppress" })).await;
+    assert_eq!(end["stop_reason"]["kind"], "exited", "{end}");
+    assert_eq!(end["stop_reason"]["output"]["stdout"]["text"], "idle\n");
+    assert_eq!(end["signal_action"]["kind"], "signal_suppressed", "{end}");
+
+    // pthread_kill: tgkill from the target itself.
+    let (state, pid, stop) = siginfo_stop("debug-siginfo-tkill", "tkill").await;
+    let si = &stop["stop_reason"]["siginfo"];
+    assert_eq!(si["code_name"], "SI_TKILL", "{stop}");
+    assert_eq!(si["sender_pid"].as_i64(), Some(pid), "{stop}");
+    // Dropped: the target runs on to its exit.
+    let end = tool(&state, "continue", json!({ "signal": "suppress" })).await;
+    assert_eq!(end["stop_reason"]["kind"], "exited", "{end}");
+
+    // Replace: the target's handler sees SIGTERM, sent by Petard, instead of SIGUSR1.
+    let (state, _, stop) = siginfo_stop("debug-siginfo-replace", "replace").await;
+    assert_eq!(stop["stop_reason"]["signal"], "SIGUSR1", "{stop}");
+    let end = tool(&state, "continue", json!({ "signal": "SIGTERM" })).await;
+    assert_eq!(end["stop_reason"]["kind"], "exited", "{end}");
+    assert_eq!(
+        end["stop_reason"]["output"]["stdout"]["text"],
+        format!("handled SIGTERM code={} pid={me}\n", libc::SI_USER),
+        "{end}"
+    );
+    assert_eq!(end["signal_action"]["kind"], "signal_replaced", "{end}");
+    assert_eq!(end["signal_action"]["replacement"], "SIGTERM", "{end}");
+}
+
+// `signal` is checked before anything resumes: unknown names, the debugger's own
+// signals, and a thread with no pending signal are refused.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn continue_signal_argument_is_validated() {
+    let _serial = crate::tracer::TEST_SERIAL.lock().await;
+    let (state, _root) = pthread_state("debug-siginfo-args", "sig", SIGINFO_FIXTURE).await;
+    tool(&state, "launch", json!({ "binary": "sig" })).await;
+    for (args, needle) in [
+        (json!({ "signal": "SIGNOPE" }), "signal name"),
+        (json!({ "signal": "SIGSTOP" }), "debugger's own"),
+        (json!({ "signal": "suppress" }), "no pending signal"),
+        (json!({ "signal": "SIGTERM" }), "no pending signal"),
+    ] {
+        let err = call_tool("continue", args.clone(), &state)
+            .await
+            .expect_err("refused");
+        assert!(format!("{err:#}").contains(needle), "{args}: {err:#}");
+    }
+    let err = call_tool("step", json!({ "signal": "suppress" }), &state)
+        .await
+        .expect_err("refused");
+    assert!(format!("{err:#}").contains("no pending signal"), "{err:#}");
+    // Still stopped at the start: a plain continue runs it to the end.
+    let end = cont(&state).await;
+    assert_eq!(end["stop_reason"]["kind"], "exited", "{end}");
+    assert_eq!(end["stop_reason"]["output"]["stdout"]["text"], "idle\n");
 }
 
 /// Two workers deadlocked ABBA on futex-backed mutexes plus a spinner; once all three

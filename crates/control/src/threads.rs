@@ -10,6 +10,8 @@
 //! A second thread that hits a breakpoint while the others are being stopped keeps its
 //! stop in `held`, and the next `continue` reports it without resuming anything.
 
+use crate::siginfo::SigInfo;
+use nix::sys::ptrace;
 use nix::sys::signal::Signal;
 use nix::sys::wait::WaitStatus;
 use std::collections::BTreeMap;
@@ -26,8 +28,13 @@ pub struct Task {
     pub held: Option<WaitStatus>,
     /// `CLOCK_MONOTONIC` when `held` was taken from `waitpid` (its report comes later).
     pub held_t_ns: u64,
+    /// `siginfo_t` of `held`, read when the stop was seen: a step-off retry can move
+    /// the thread out of that signal-delivery-stop before the stop is reported.
+    pub held_siginfo: Option<SigInfo>,
     /// A real signal to deliver when the task is resumed (SIGSEGV, SIGCHLD, ...).
     pub deliver: Option<Signal>,
+    /// `siginfo_t` of the stop reported for this task, until it is resumed.
+    pub siginfo: Option<SigInfo>,
     /// `/proc/<tid>/wchan` sampled just before we sent the SIGSTOP of this stop: once
     /// stopped, the kernel reports `ptrace_stop` instead of where the thread slept.
     pub wchan_before_stop: Option<String>,
@@ -40,6 +47,10 @@ pub struct Task {
 impl Task {
     /// Keep `status` to report on the next resume, stamped with the time it was seen.
     pub fn hold(&mut self, status: WaitStatus) {
+        self.held_siginfo = match status {
+            WaitStatus::Stopped(tid, _) => ptrace::getsiginfo(tid).ok().map(SigInfo::from),
+            _ => None,
+        };
         self.held = Some(status);
         self.held_t_ns = monotonic_ns();
     }
@@ -151,6 +162,7 @@ impl Tasks {
             .map(|(tid, _)| *tid)
             .min_by_key(|tid| (*tid != current, *tid))?;
         let status = self.map.get_mut(&tid)?.held.take()?;
+        // `held_siginfo` stays for `report_task_stop` to pick up.
         Some((tid, status))
     }
 }
