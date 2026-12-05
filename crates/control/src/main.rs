@@ -20,6 +20,7 @@ mod mcp;
 mod memory;
 mod project;
 mod review;
+mod siginfo;
 mod snapshot;
 mod surface;
 mod symbols;

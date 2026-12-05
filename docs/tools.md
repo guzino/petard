@@ -44,6 +44,24 @@ On some kernels (seen with GCC 12 libasan on WSL2 6.6) PIE ASan binaries can cra
 
 A signal sent to the target (`kill`, `tgkill`, SIGPIPE from a write) stops `continue` with `kind = "signal"`, also when it lands while a thread is being stepped off a breakpoint; the next `continue` delivers it. Child, timer and window signals (SIGCHLD, SIGWINCH, SIGURG, SIGALRM, SIGPROF, SIGVTALRM, SIGIO, SIGPWR) pass through without a stop, so they cannot be used to wake a running `continue`.
 
+Every `kind = "signal"` stop carries `siginfo`, read with `PTRACE_GETSIGINFO` when the stop is seen (also for a stop held while another thread was reported): `signo`, `name`, `code` and `code_name` (`SI_USER`, `SI_KERNEL`, `SI_QUEUE`, `SI_TIMER`, `SI_MESGQ`, `SI_ASYNCIO`, `SI_SIGIO`, `SI_TKILL`; per signal `SEGV_MAPERR`, `SEGV_ACCERR`, `SEGV_BNDERR`, `SEGV_PKUERR`, `BUS_ADRALN`, `BUS_ADRERR`, `BUS_OBJERR`, `BUS_MCEERR_*`, `ILL_*`, `FPE_*`, `TRAP_BRKPT`, `TRAP_TRACE`, `TRAP_HWBKPT`, `CLD_*`, ...; absent for a code Linux does not define). `PTRACE_NOTIFY` is not a kernel constant: it names a SIGTRAP the kernel raised for the tracer (for example a `step` that enters a signal handler), whose `code` is the stop's exit code (`SIGTRAP`, `SIGTRAP | 0x80`, `SIGTRAP | event << 8`). SIGSEGV, SIGBUS, SIGILL and SIGFPE with a signal-specific code (`code > 0`, not `SI_KERNEL`) and SIGTRAP `TRAP_BRKPT` / `TRAP_TRACE` / `TRAP_BRANCH` / `TRAP_HWBKPT` add `addr` / `addr_hex` (`si_addr`: the faulting address, e.g. `0x10` for a field read through a NULL pointer). `SI_KERNEL` stops have no `addr`: a general-protection fault (a non-canonical pointer such as `0xdead000000000000`) or the program's own `int3` leave `si_addr` 0, which is not the address involved; use `get_regs` and `disassemble` there. Signals sent by a process (`SI_USER`, `SI_QUEUE`, `SI_TKILL`, `SI_MESGQ`) and `PTRACE_NOTIFY` traps (the tracee itself) add `sender_pid` and `sender_uid`; `SI_TIMER` adds `timer_id`; `SI_QUEUE` and `SI_TIMER` add `value` (`si_value`); a non-zero `si_errno` adds `errno`.
+
+```json
+{ "kind": "signal", "signal": "SIGSEGV", "siginfo": { "signo": 11, "name": "SIGSEGV", "code": 1, "code_name": "SEGV_MAPERR", "addr": 16, "addr_hex": "0x10" } }
+```
+
+`continue`, `step` and `step_over` take an optional `signal` that decides what happens to the current thread's pending signal (the one its last `signal` stop reported; not SIGTRAP, which is the debugger's and never delivered) when it resumes:
+
+- `"deliver"` (default): the target receives it, as before.
+- `"suppress"`: it is dropped. A fault (SIGSEGV, SIGBUS, SIGILL, SIGFPE) is raised again by the same instruction unless `rip` was moved past it first (`set_regs`), so the usual crash repair is: fix the state or skip the instruction, then `continue {"signal": "suppress"}`.
+- A signal name (`"SIGTERM"`, `"TERM"`): that signal is delivered instead, with `si_code = SI_USER` and `si_pid` = Petard's pid (`PTRACE_SETSIGINFO`). SIGTRAP and SIGSTOP are refused.
+
+With `suppress` or a replacement the result carries `signal_action` (`{kind: "signal_suppressed" | "signal_replaced", tid, signo, signal, code, code_name, addr, fault_pc, pc, replacement?}`, where `fault_pc` is RIP at the signal stop, the faulting instruction of a fault, and `pc` is RIP the thread resumes at, after any `set_regs`). If the resume fails before the thread runs, the signal stays pending and nothing is recorded. A suppressed or replaced SIGSEGV, SIGBUS, SIGILL, SIGFPE or SIGABRT is also appended to `signal_events` on the IR process node, so a reviewer sees that a proof relied on dropping it. `signal` other than `deliver` is refused when the current thread has nothing pending (for example after `select_thread` to another thread, or at a breakpoint stop).
+
+```json
+{ "timeout_ms": 5000, "signal": "suppress" }
+```
+
 ## set_breakpoint / remove_breakpoint / breakpoint_limits
 
 ```json
@@ -197,13 +215,26 @@ For a caller frame (`frame` >= 1) the `frame_locals` `label` and that frame's `b
 { "query": "0x5a1330" }
 ```
 
-An address returns `location` with its `symbol`, `offset` and file:line. Addresses in .data/.bss resolve to the data symbol, also past the file-backed page where `.bss` is mapped anonymously (`big_bss+0x80000`). Heap and stack addresses return `location: null`; use `addr_info` for those. A name, `symbol+off` or `file:line` returns its runtime address; other text searches symbol names.
+An address returns `location` with its `symbol`, `offset` and file:line. Addresses in .data/.bss resolve to the data symbol, also past the file-backed page where `.bss` is mapped anonymously (`big_bss+0x80000`). Heap and stack addresses return `location: null`; use `addr_info` for those. A name, `symbol+off` or `file:line` returns its runtime address; other text searches symbol names. A `file:line` that resolves nowhere returns `matches: []` with a `note` saying why: no code for that line, plus why line tables are missing (`/app/server: no .debug_line section (stripped or built without -g)`, a section that failed to decompress, or an unreadable main binary; see [Debug info formats](#debug-info-formats)).
 
 C++ (Itanium) names are demangled everywhere: labels, `backtrace`, `disassemble` and `lookup_symbol` show `ns::Widget::poke(int)`, not `_ZN2ns6Widget4pokeEi`. Any address field accepts a C++ function by its full signature (`ns::Widget::poke(int)`), its mangled name, or its name without parameters (`ns::Widget::poke`). When that name is overloaded (`ns::f(int)` and `ns::f(char const*)`), `ns::f` fails and lists the signatures; pass one of them or the mangled name. A signature at two addresses (the deleting `D0` and complete `D1` destructor are both `ns::Widget::~Widget()`) fails the same way and lists the mangled names; constructor and destructor aliases at one address (`C1`/`C2`, `D1`/`D2`) resolve by either mangled name. Compiler clones (`ns::checked(int) [clone .cold]`) resolve by their full or mangled name only, so `ns::checked` still means the function. An offset is split off only when a number follows the last `+`/`-`, so `operator+`, `operator-=` and `operator->` stay names and `operator+(A const&, A const&)+0x8` is offset 8. Search matches demangled and mangled names; search rows and `location` carry `mangled` when the symbol was mangled.
 
 PLT stubs (`.plt`, `.plt.sec`, `.plt.got`) carry `name@plt` symbols, so a call through the PLT reads `target: "0x... <fork@plt>"`, `lookup_symbol fork@plt` resolves the stub, and a pc inside it is labelled `fork@plt+0x4`. A bare `fork` still means the library function, never the stub.
 
 JIT code outside every mapped file is named from the target's perf map, `/tmp/perf-<pid>.map` in the target's mount namespace (lines `START SIZE name`, hex, as written by `PYTHONPERFSUPPORT=1`, `node --perf-basic-prof`, LuaJIT with `LUAJIT_USE_PERFTOOLS` or HotSpot `jcmd <pid> Compiler.perfmap`). The file is written by the target, so its names are marked and never stand in for real symbols: labels in stop locations, `set_breakpoint`, `backtrace` and `lookup_symbol` read `jit_answer+0x1 [perf-map]`, and `location.module` is `"[perf-map]"`. Only the explicit `perf-map!jit_answer` resolves a perf map name (a bare `jit_answer` does not), the most recently added entry wins when a name repeats, and an entry that lies inside a mapped file is refused. Search rows list perf map entries as `perf-map!name`. Breakpoints in perf map code skip the instruction-boundary check (`boundary_check: "skipped: ..."`). The file is re-read when its size or mtime changes: from where the last read stopped when it only grew (appended entries are named at the next stop), from the start when it was replaced or rewritten in place. A later line replaces earlier ones it overlaps. Bounds: at most 64 MiB and 1 M entries are read (`runtime_info` then reports `perf_map.truncated: true`), malformed lines are skipped, names are cut to 256 characters with control characters shown as `?` and Unicode format characters (bidi overrides, zero-width marks) removed, and a symlink or non-regular file is ignored.
+
+### Debug info formats
+
+`lookup_symbol`, `set_breakpoint` by `file:line`, `backtrace`, `frame_locals` and `type_layout` read DWARF from plain `.debug_*` sections and from compressed ones: `SHF_COMPRESSED` with zlib or zstd (`gcc -gz=zlib`, `-gz=zstd`, `objcopy --compress-debug-sections`, the Go default) and legacy GNU `.zdebug_*` sections. A compressed section must decode to exactly the size its header claims, with the zlib stream ended and its adler32 valid, or the zstd content checksum matching when the frame has one. The claimed size is limited to 256 MiB per section and 1 GiB for all DWARF sections of a file, and buffers grow only as real output arrives. A file whose DWARF failed to load is not decompressed again until it changes.
+
+When DWARF is missing or unusable the tools say why:
+- `frame_locals` gives a `note`, for example `no variables: /app/server has no DWARF: no .debug_info section (stripped or built without -g)`. `type_layout` returns the same text as an error.
+- A binary with `.gnu_debuglink` names the file that holds its debug info: ``no .debug_info section; its debug info is in `server.debug` (.gnu_debuglink), which Petard does not load``.
+- A binary built with `-gsplit-dwarf` keeps its line table, so `file:line` works, but `frame_locals` and `type_layout` report `/app/server uses split DWARF (server.dwo), which is not supported`.
+- A read failure names the section that failed and how the DWARF sections are stored, for example `DWARF of /app/server unreadable (.debug_info, .debug_line compressed with zstd): .debug_line program: ...`.
+- A `file:line` that resolves nowhere lists, in its `lookup_symbol` note, an unreadable main binary first, then the main binary if it has no DWARF, then up to 4 modules whose DWARF is unreadable, then a count of the libraries without DWARF.
+
+Not yet supported: split DWARF (`.dwo` / `.dwp` files), debug info in a separate file named by `.gnu_debuglink` or a build ID, dwz supplementary files (`.gnu_debugaltlink`, `DW_FORM_GNU_ref_alt`) and `.debug_sup`.
 
 ## addr_info
 
