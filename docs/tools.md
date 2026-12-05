@@ -112,8 +112,9 @@ Makes the current thread return from frame `frame` (default 0, the current funct
 
 Only scalar returns (integers, pointers, `float`, `double`), `{rax, rdx}` pairs and `xmm0` are filled in. The function's DWARF return type is checked:
 
-- A struct or union over 16 bytes is returned through a hidden `sret` pointer: the caller's buffer would not be filled. A `long double` (x87 `st(0)`) or other float over 8 bytes would not be set either. Both are refused as `unsafe_pop` unless `force: true`.
+- A struct or union over 16 bytes is returned through a hidden `sret` pointer: the caller's buffer would not be filled. So is a C++ class of any size that is not trivially copyable for calls: one with a user-declared destructor or copy/move constructor (not `= default` in the class), in itself, a base or a member. The compiler's `DW_AT_calling_convention` (`DW_CC_pass_by_reference`) decides when present. A `long double` (x87 `st(0)`) or other float over 8 bytes would not be set either. All of these are refused as `unsafe_pop` unless `force: true`.
 - A smaller aggregate is placed by the ABI's per-field classification, which `force_return` does not apply: the pop goes ahead with a warning and `exact: false`.
+- A `float` or `double` return given only `value` (no `float`) leaves the caller reading a stale `xmm0`; an integer or pointer return given only `float` leaves it reading a stale `rax`. Both go ahead with a warning and `exact: false`: pass the register the caller reads.
 - Without DWARF for the function the return type is unknown: the pop goes ahead with a warning and `exact: false`.
 
 `value` sets `rax`: an integer (negative values as two's complement), `"0x..."`, `"-1"`, a symbol or a register expression, or `{rax, rdx}` for a two-register return. Without `value`, `rax` is left as it is (void functions). `float` sets the low half of `xmm0` after the general registers are written (`float_size` 8 for a double, 4 for a float, only together with `float`; the rest of `xmm0` is cleared). `orig_rax` is set to -1, so a thread stopped inside an interrupted syscall does not restart it at the new pc.
