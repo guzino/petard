@@ -3520,8 +3520,14 @@ impl DebugSession {
     }
 
     /// Resume every stopped task of the active target, delivering pending real signals.
+    /// The leader goes last: once it runs it may `exit_group` straight away, and every
+    /// thread still stopped then is killed before it is resumed.
     fn resume_all_tasks(&mut self) -> Result<()> {
-        let tids = self.active_slot()?.tasks.tids();
+        let leader = self.active_slot()?.pid.as_raw();
+        let mut tids = self.active_slot()?.tasks.tids();
+        // Stable sort on a bool key: `false` (every other thread) before `true` (the
+        // leader), the others keeping their order.
+        tids.sort_by_key(|tid| *tid == leader);
         for tid in tids {
             if self
                 .active_slot()?
@@ -3551,7 +3557,6 @@ impl DebugSession {
     }
 
     fn resume_task(&mut self, tid: i32) -> Result<()> {
-        let leader = self.active_slot()?.pid.as_raw();
         self.note_restart_block(tid);
         let sig = {
             let task = self
@@ -3565,11 +3570,12 @@ impl DebugSession {
         };
         match ptrace::cont(Pid::from_raw(tid), sig) {
             Ok(()) => Ok(()),
-            // A non-leader thread can vanish between its stop and our resume.
-            Err(Errno::ESRCH) if tid != leader => {
-                self.active_slot_mut()?.tasks.remove(tid);
-                Ok(())
-            }
+            // The thread was killed (another thread ran `exit_group`, or a fatal signal)
+            // while in its ptrace stop. It is not gone: it becomes a zombie only we can
+            // reap, and the leader's exit is not reported until it is. Keep it as running
+            // so `wait_any_task` reaps it; that wait drops a non-leader on ECHILD if it
+            // really is gone (ECHILD on the leader is an error).
+            Err(Errno::ESRCH) => Ok(()),
             Err(e) => Err(anyhow!("PTRACE_CONT {tid}: {e}")),
         }
     }
@@ -3742,14 +3748,19 @@ impl DebugSession {
         for tid in to_signal {
             let wchan = read_wchan(leader, tid);
             let r = unsafe { libc::syscall(libc::SYS_tgkill, leader, tid, libc::SIGSTOP) };
+            let failed = (r != 0).then(Errno::last);
             let slot = self.active_slot_mut()?;
-            if r == 0 {
-                if let Some(t) = slot.tasks.get_mut(tid) {
-                    t.sigstop_pending = true;
-                    t.wchan_before_stop = wchan;
+            match failed {
+                None => {
+                    if let Some(t) = slot.tasks.get_mut(tid) {
+                        t.sigstop_pending = true;
+                        t.wchan_before_stop = wchan;
+                    }
                 }
-            } else {
-                slot.tasks.remove(tid);
+                // Exiting: it stays running, so the wait below reaps it (or drops it on
+                // ECHILD). Dropping it unreaped would hide the leader's exit.
+                Some(Errno::ESRCH) => {}
+                Some(_) => slot.tasks.remove(tid),
             }
         }
         let mut nap = Duration::from_micros(50);
@@ -3818,6 +3829,12 @@ impl DebugSession {
                     }
                 }
             }
+            // The thread that reported (`except`) and those already stopped are killed in
+            // their ptrace stop if another thread runs `exit_group` meanwhile: reap them,
+            // or the leader's exit is never reported.
+            if let Some(gone) = self.reap_stopped_deaths(None)? {
+                return Ok(Some(gone));
+            }
             if deadline.is_some_and(|d| Instant::now() >= d) {
                 return Ok(None);
             }
@@ -3856,12 +3873,10 @@ impl DebugSession {
         ptrace::step(t, deliver)
             .map_err(|e| self.escalate_gone(anyhow!("PTRACE_SINGLESTEP: {e}")))?;
         loop {
-            let status = loop {
-                match waitpid(t, Some(WaitPidFlag::__WALL)) {
-                    Err(Errno::EINTR) => continue,
-                    Ok(s) => break s,
-                    Err(e) => return Err(self.escalate_gone(anyhow!("waitpid {tid}: {e}"))),
-                }
+            let status = match self.wait_step(tid)? {
+                Ok(s) => s,
+                // The process went down without the stepped thread reporting.
+                Err(gone) => return Ok(gone),
             };
             match status {
                 WaitStatus::PtraceEvent(_, _, event) => {
@@ -3886,6 +3901,67 @@ impl DebugSession {
             ptrace::step(t, None)
                 .map_err(|e| self.escalate_gone(anyhow!("PTRACE_SINGLESTEP: {e}")))?;
         }
+    }
+
+    /// Wait for the stepped thread `tid` to report. Not a blocking wait on `tid` alone: if
+    /// the step runs `exit_group`, the other (stopped) threads are killed in their ptrace
+    /// stop and the leader's exit is only reported once they are reaped, so they are
+    /// polled too. `Err(status)` is the leader's exit when the leader is not `tid`.
+    fn wait_step(&mut self, tid: i32) -> Result<std::result::Result<WaitStatus, WaitStatus>> {
+        let t = Pid::from_raw(tid);
+        let mut nap = Duration::from_micros(5);
+        loop {
+            match waitpid(t, Some(WaitPidFlag::__WALL | WaitPidFlag::WNOHANG)) {
+                Ok(WaitStatus::StillAlive) | Err(Errno::EINTR) => {}
+                Ok(s) => return Ok(Ok(s)),
+                Err(e) => return Err(self.escalate_gone(anyhow!("waitpid {tid}: {e}"))),
+            }
+            if let Some(gone) = self.reap_stopped_deaths(Some(tid))? {
+                return Ok(Err(gone));
+            }
+            std::thread::sleep(nap);
+            nap = (nap * 2).min(Duration::from_millis(1));
+        }
+    }
+
+    /// Reap tasks in a (reported) ptrace stop that have since died: `exit_group` or a
+    /// fatal signal kills them in that stop, and they become zombies only we can reap.
+    /// Reaped threads leave the table; the leader's own exit is returned. A stopped task
+    /// has no further stop to report, so none is consumed here.
+    fn reap_stopped_deaths(&mut self, skip: Option<i32>) -> Result<Option<WaitStatus>> {
+        let slot = self.active_slot()?;
+        let leader = slot.pid.as_raw();
+        let stopped: Vec<i32> = slot
+            .tasks
+            .tids()
+            .into_iter()
+            .filter(|tid| Some(*tid) != skip && slot.tasks.get(*tid).is_some_and(|t| t.stopped))
+            .collect();
+        for tid in stopped {
+            match waitpid(
+                Pid::from_raw(tid),
+                Some(WaitPidFlag::__WALL | WaitPidFlag::WNOHANG),
+            ) {
+                Ok(s @ (WaitStatus::Exited(..) | WaitStatus::Signaled(..))) => {
+                    if tid == leader {
+                        return Ok(Some(s));
+                    }
+                    self.active_slot_mut()?.tasks.remove(tid);
+                }
+                Ok(WaitStatus::StillAlive) | Err(Errno::EINTR) => {}
+                Ok(s) => {
+                    // Not expected from a stopped task; keep it rather than lose it.
+                    if let Some(t) = self.active_slot_mut()?.tasks.get_mut(tid) {
+                        t.held.get_or_insert(s);
+                    }
+                }
+                Err(Errno::ECHILD) if tid != leader => {
+                    self.active_slot_mut()?.tasks.remove(tid);
+                }
+                Err(_) => {}
+            }
+        }
+        Ok(None)
     }
 
     /// Stop reason for an exited or killed process; forgets the target.

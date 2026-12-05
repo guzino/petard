@@ -1962,6 +1962,200 @@ async fn pass_through_signal_survives_a_fault_while_stepping_off() {
     );
 }
 
+/// Two workers deadlocked ABBA on futex-backed mutexes plus a spinner; once all three
+/// are running, main calls `quit` (`exit_group`) with them still live.
+const EXIT_WITH_STUCK_THREADS_FIXTURE: &str = r#"#include <pthread.h>
+#include <unistd.h>
+pthread_mutex_t a = PTHREAD_MUTEX_INITIALIZER, b = PTHREAD_MUTEX_INITIALIZER;
+pthread_barrier_t both_hold_one;
+volatile int ready;
+void *ab(void *arg) {
+    (void)arg;
+    pthread_mutex_lock(&a);
+    pthread_barrier_wait(&both_hold_one);
+    __atomic_add_fetch(&ready, 1, __ATOMIC_SEQ_CST);
+    pthread_mutex_lock(&b);
+    return NULL;
+}
+void *ba(void *arg) {
+    (void)arg;
+    pthread_mutex_lock(&b);
+    pthread_barrier_wait(&both_hold_one);
+    __atomic_add_fetch(&ready, 1, __ATOMIC_SEQ_CST);
+    pthread_mutex_lock(&a);
+    return NULL;
+}
+void *spinner(void *arg) {
+    (void)arg;
+    __atomic_add_fetch(&ready, 1, __ATOMIC_SEQ_CST);
+    for (;;) {
+    }
+}
+/* What returning from main ends in, without the libc teardown in between: the
+   breakpoint's step-off runs the `mov`, and the next resume is two instructions from
+   exit_group. */
+__attribute__((naked, noinline)) void quit(void) {
+    __asm__ volatile("mov $231, %eax\n\txor %edi, %edi\n\tsyscall\n\thlt");
+}
+int main(void) {
+    pthread_t t[3];
+    pthread_barrier_init(&both_hold_one, NULL, 2);
+    pthread_create(&t[0], NULL, ab, NULL);
+    pthread_create(&t[1], NULL, ba, NULL);
+    pthread_create(&t[2], NULL, spinner, NULL);
+    while (ready < 3) {
+    }
+    write(1, "bye\n", 4);
+    quit();
+}
+"#;
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn continue_reports_exit_when_main_returns_past_stopped_threads() {
+    // #535: main returning (exit_group) kills threads still in their ptrace stop. They
+    // become zombies only the tracer reaps, and the leader's exit waits on them: dropping
+    // them unreaped hung `continue` forever. Whether exit_group beats the resume of the
+    // other threads is a race, so loop.
+    let _serial = crate::tracer::TEST_SERIAL.lock().await;
+    let (state, _root) = pthread_state(
+        "debug-exit-stuck-threads",
+        "stuck",
+        EXIT_WITH_STUCK_THREADS_FIXTURE,
+    )
+    .await;
+    let cont_within = |secs: u64| {
+        let state = state.clone();
+        async move {
+            tokio::time::timeout(
+                std::time::Duration::from_secs(secs),
+                tool(&state, "continue", json!({})),
+            )
+            .await
+        }
+    };
+
+    // Without a breakpoint the fixture simply exits.
+    tool(&state, "launch", json!({ "binary": "stuck" })).await;
+    let exit = cont_within(10).await.expect("continue to exit returned");
+    assert_eq!(exit["stop_reason"]["kind"], "exited", "{exit}");
+    assert_eq!(exit["stop_reason"]["exit_code"], 0, "{exit}");
+
+    for run in 0..30 {
+        tool(&state, "launch", json!({ "binary": "stuck" })).await;
+        tool(&state, "set_breakpoint", json!({ "addr": "quit" })).await;
+        let stop = cont_within(10)
+            .await
+            .unwrap_or_else(|_| panic!("run {run}: continue to quit returned"));
+        assert_eq!(
+            stop["stop_reason"]["kind"], "breakpoint",
+            "run {run}: {stop}"
+        );
+        assert!(
+            stop["stop_reason"]["threads"].as_u64().unwrap_or(1) >= 4,
+            "run {run}: {stop}"
+        );
+        let exit = cont_within(5)
+            .await
+            .unwrap_or_else(|_| panic!("run {run}: continue past exit_group hung"));
+        assert_eq!(exit["stop_reason"]["kind"], "exited", "run {run}: {exit}");
+        assert_eq!(exit["stop_reason"]["exit_code"], 0, "run {run}: {exit}");
+    }
+}
+
+/// `name` (no arguments) with a deadline: a hang is the bug, not a slow test.
+async fn tool_within(state: &Arc<Mutex<AppState>>, name: &str, secs: u64, what: &str) -> Value {
+    tokio::time::timeout(
+        std::time::Duration::from_secs(secs),
+        tool(state, name, json!({})),
+    )
+    .await
+    .unwrap_or_else(|_| panic!("{what}: {name} hung"))
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn step_and_continue_over_exit_group_with_other_threads_stopped() {
+    // #535: a breakpoint on main's exit_group `syscall`, every other thread stopped. The
+    // step-off (from `continue`) or a `step` runs exit_group, which kills the stopped
+    // threads in their ptrace stop; the leader's exit is reported only once they are
+    // reaped, so a blocking wait on the stepped leader alone never returned.
+    let _serial = crate::tracer::TEST_SERIAL.lock().await;
+    let (state, _root) = pthread_state(
+        "debug-step-exit-group",
+        "stuck",
+        EXIT_WITH_STUCK_THREADS_FIXTURE,
+    )
+    .await;
+    for run in 0..20 {
+        let what = format!("run {run}");
+        let launched = tool(&state, "launch", json!({ "binary": "stuck" })).await;
+        let leader = launched["pid"].as_i64().unwrap();
+        // `mov $231, %eax` (5 bytes) and `xor %edi, %edi` (2) come first.
+        tool(&state, "set_breakpoint", json!({ "addr": "quit+7" })).await;
+        let stop = tool_within(&state, "continue", 10, &what).await;
+        assert_eq!(stop["stop_reason"]["kind"], "breakpoint", "{what}: {stop}");
+        assert_eq!(stop["stop_reason"]["tid"].as_i64(), Some(leader), "{stop}");
+        assert!(
+            stop["stop_reason"]["threads"].as_u64().unwrap_or(1) >= 4,
+            "{what}: {stop}"
+        );
+        let over = if run % 2 == 0 { "step" } else { "continue" };
+        let exit = tool_within(&state, over, 5, &what).await;
+        assert_eq!(
+            exit["stop_reason"]["kind"], "exited",
+            "{what} {over}: {exit}"
+        );
+        assert_eq!(exit["stop_reason"]["exit_code"], 0, "{what} {over}: {exit}");
+    }
+}
+
+/// Four workers keep hitting `hit` while main, once 40 hits are in, calls exit_group:
+/// sooner or later it does so while a worker sits in its breakpoint stop.
+const EXIT_DURING_HITS_FIXTURE: &str = r#"#include <pthread.h>
+#include <unistd.h>
+volatile long hits;
+__attribute__((noinline)) void hit(void) {
+    __atomic_add_fetch(&hits, 1, __ATOMIC_SEQ_CST);
+}
+void *worker(void *arg) {
+    (void)arg;
+    for (;;) hit();
+}
+int main(void) {
+    pthread_t t[4];
+    for (int i = 0; i < 4; i++) pthread_create(&t[i], NULL, worker, NULL);
+    while (hits < 40) {
+    }
+    _exit(0);
+}
+"#;
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn continue_reports_exit_when_main_exits_as_a_worker_reports_a_breakpoint() {
+    // #535: a worker reports its breakpoint stop, then main runs exit_group before its
+    // SIGSTOP lands. That kills the reporting worker in its ptrace stop; unreaped, it
+    // held back the leader's exit while all-stop waited on the leader forever.
+    let _serial = crate::tracer::TEST_SERIAL.lock().await;
+    let (state, _root) =
+        pthread_state("debug-exit-during-hits", "hits", EXIT_DURING_HITS_FIXTURE).await;
+    for run in 0..5 {
+        tool(&state, "launch", json!({ "binary": "hits" })).await;
+        tool(&state, "set_breakpoint", json!({ "addr": "hit" })).await;
+        let mut stops = 0;
+        let exit = loop {
+            let what = format!("run {run} continue {stops}");
+            let stop = tool_within(&state, "continue", 5, &what).await;
+            match stop["stop_reason"]["kind"].as_str() {
+                Some("breakpoint") => stops += 1,
+                _ => break stop,
+            }
+            assert!(stops < 1000, "run {run}: main never exited");
+        };
+        assert_eq!(exit["stop_reason"]["kind"], "exited", "run {run}: {exit}");
+        assert_eq!(exit["stop_reason"]["exit_code"], 0, "run {run}: {exit}");
+        assert!(stops >= 30, "run {run}: {stops} hits before the exit");
+    }
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn watchpoint_fires_in_any_thread_and_reset_never_hangs() {
     let _serial = crate::tracer::TEST_SERIAL.lock().await;
