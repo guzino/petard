@@ -392,6 +392,25 @@
       "name": "lookup_symbol"
     },
     {
+      "description": "Classify any address in the live target: module image (ELF section and symbol+off), [heap], the stack of which thread (sp-relative), the guard page below a stack, JIT code, anonymous memory, null page or unmapped. Returns class, a one-line summary, the containing region (perms, offset, inode, path), section, symbol and thread_stack_of.",
+      "inputSchema": {
+        "properties": {
+          "addr": {
+            "description": "Address: integer, \"0x..\" hex, symbol, symbol+off, module!symbol, file:line, or a register expression ($rsp, *(u64)$rdi)",
+            "type": [
+              "integer",
+              "string"
+            ]
+          }
+        },
+        "required": [
+          "addr"
+        ],
+        "type": "object"
+      },
+      "name": "addr_info"
+    },
+    {
       "description": "Decode x86-64 instructions in the live target (Intel syntax). addr takes an address, symbol, symbol+off, file:line or register expression ($rip); without addr it starts a few instructions before the current pc. Each instruction has addr_hex, bytes, text, symbol+offset (at), the source line where it changes, branch targets with their symbol, and the breakpoint id where one is set; breakpoint bytes are masked back to the original instruction and the current pc is flagged. Give count (default 16) or a byte range (bytes).",
       "inputSchema": {
         "properties": {

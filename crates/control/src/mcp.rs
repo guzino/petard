@@ -231,6 +231,7 @@ pub fn is_debugger_tool(name: &str) -> bool {
             | "restore_snapshot"
             | "backtrace"
             | "lookup_symbol"
+            | "addr_info"
             | "read_output"
     )
 }
@@ -489,6 +490,17 @@ pub fn tool_schemas() -> Value {
                     "limit": { "type": "integer", "default": 20 }
                 },
                 "required": ["query"]
+            }
+        },
+        {
+            "name": "addr_info",
+            "description": "Classify any address in the live target: module image (ELF section and symbol+off), [heap], the stack of which thread (sp-relative), the guard page below a stack, JIT code, anonymous memory, null page or unmapped. Returns class, a one-line summary, the containing region (perms, offset, inode, path), section, symbol and thread_stack_of.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "addr": { "type": ["integer", "string"], "description": "Address: integer, \"0x..\" hex, symbol, symbol+off, module!symbol, file:line, or a register expression ($rsp, *(u64)$rdi)" }
+                },
+                "required": ["addr"]
             }
         },
         {
@@ -1143,6 +1155,12 @@ pub(crate) async fn call_tool_with_meta(
                     .ok_or_else(|| anyhow::anyhow!("query required"))?;
                 let limit = args.get("limit").and_then(|v| v.as_u64()).unwrap_or(20) as usize;
                 app.session.lookup_symbol(query, limit)
+            }
+            "addr_info" => {
+                let addr = app
+                    .session
+                    .resolve_addr(args.get("addr").unwrap_or(&Value::Null))?;
+                app.session.addr_info(addr)
             }
             "disassemble" => {
                 let addr = match args.get("addr") {

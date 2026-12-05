@@ -145,6 +145,8 @@ pub struct ElfInfo {
     by_name: HashMap<String, Vec<usize>>,
     /// C++ names without parameters; overloads share a key.
     by_short: HashMap<String, Vec<usize>>,
+    /// Loaded sections as `(link-time start, size, name)`, sorted by start.
+    sections: Vec<(u64, u64, String)>,
     files: Vec<String>,
     lines: Vec<LineRow>,
     little_endian: bool,
@@ -198,6 +200,14 @@ impl ElfInfo {
                 by_short.entry(short.clone()).or_default().push(i);
             }
         }
+        let mut sections: Vec<(u64, u64, String)> = file
+            .sections()
+            .filter(|s| s.address() != 0 && s.size() > 0)
+            .filter_map(|s| Some((s.address(), s.size(), s.name().ok()?.to_string())))
+            // `.tbss` occupies no address space; it would shadow the section after it.
+            .filter(|(_, _, name)| name != ".tbss")
+            .collect();
+        sections.sort();
         let little_endian = file.is_little_endian();
         let (files, lines) = read_line_table(&file, little_endian).unwrap_or_else(|e| {
             tracing::debug!("{path}: no DWARF line table: {e:#}");
@@ -217,6 +227,7 @@ impl ElfInfo {
             syms,
             by_name,
             by_short,
+            sections,
             files,
             lines,
             little_endian,
@@ -236,6 +247,13 @@ impl ElfInfo {
             }
         }
         None
+    }
+
+    /// Name of the loaded section (`.text`, `.rodata`, `.bss`, ...) covering a link-time address.
+    fn section_at(&self, addr: u64) -> Option<&str> {
+        let idx = self.sections.partition_point(|s| s.0 <= addr);
+        let (start, size, name) = self.sections.get(idx.checked_sub(1)?)?;
+        (addr - start < *size).then_some(name.as_str())
     }
 
     /// Highest link-time address at or below `addr` known to start an instruction: a
@@ -994,6 +1012,14 @@ impl Resolver {
             module: m.info.path.clone(),
             mangled,
         })
+    }
+
+    /// ELF section (`.text`, `.rodata`, `.data`, `.bss`, ...) covering runtime `addr`.
+    pub fn section_at(&self, addr: u64) -> Option<String> {
+        let m = self.module_at(addr)?;
+        m.info
+            .section_at(addr.wrapping_sub(m.bias()))
+            .map(str::to_string)
     }
 
     /// Runtime start and size of the sized function symbol covering `addr`.
