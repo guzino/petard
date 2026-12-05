@@ -1,7 +1,7 @@
 {
   "tools": [
     {
-      "description": "Launch a binary under ptrace. Runs in the project root (or cwd); relative binary and argument paths resolve there. stdout/stderr are captured: stop results carry new output, read_output returns the tail. Sets ASAN_OPTIONS/LSAN_OPTIONS detect_leaks=0 unless env sets it (LeakSanitizer cannot run under ptrace); env_defaults lists what was set. Returns pid and initial memory maps.",
+      "description": "Launch a binary under ptrace. Runs in the project root (or cwd); relative binary and argument paths resolve there. stdout/stderr are captured: stop results carry new output, read_output returns the tail. Sets ASAN_OPTIONS/LSAN_OPTIONS detect_leaks=0 unless env sets it (LeakSanitizer cannot run under ptrace); env_defaults lists what was set. ASLR is off unless aslr is true (gdb's default), so addresses repeat across launches; aslr_disabled reports the effective state, aslr_error why it differs from the request. Returns pid, initial memory maps, auxv_random (AT_RANDOM bytes) and env_digest (sha256 of the sorted environment), which still vary the canary and stack position with ASLR off.",
       "inputSchema": {
         "properties": {
           "args": {
@@ -10,6 +10,11 @@
               "type": "string"
             },
             "type": "array"
+          },
+          "aslr": {
+            "default": false,
+            "description": "Randomize the stack, heap, mmap and PIE base. Default false: launched with ADDR_NO_RANDOMIZE, so addresses from an earlier run still apply",
+            "type": "boolean"
           },
           "binary": {
             "description": "Executable path inside the sandbox; relative to cwd when not absolute",
@@ -35,7 +40,7 @@
       "name": "launch"
     },
     {
-      "description": "Attach to an existing pid with ptrace.",
+      "description": "Attach to an existing pid with ptrace. In the default sandbox this only works for processes petard-control started (Yama ptrace_scope=1); prefer launch. aslr_disabled reports whether the process runs with ADDR_NO_RANDOMIZE.",
       "inputSchema": {
         "properties": {
           "pid": {
@@ -197,7 +202,7 @@
         "properties": {
           "action": {
             "default": "stop",
-            "description": "log: record each hit (thread, source line, watch old/new) and keep running; continue returns at the next real stop with a count, hit_summary groups the hits",
+            "description": "log: record each hit (thread, source line, watch old/new) and keep running; continue returns at the next real stop with a count, hit_summary groups the hits, hit_log lists them in order with timestamps",
             "enum": [
               "stop",
               "log"
@@ -210,6 +215,14 @@
               "integer",
               "string"
             ]
+          },
+          "capture": {
+            "description": "action=log only: up to 4 evaluate expressions read on the hitting thread at each logged hit, e.g. [\"rdi\", \"*(u64)(rdi+8)\", \"*(u32)(rsi+16)\"]; hit_log shows them per row as captures {expr: \"0x..\"}",
+            "items": {
+              "type": "string"
+            },
+            "maxItems": 4,
+            "type": "array"
           },
           "condition": {
             "description": "Only stop (or log) when true, evaluated on the hitting thread: `lhs OP rhs` with == != < <= > >= over registers, numbers and loads, e.g. \"rdi == 3\" or \"*(u32)(rsi+16) > 2\"",
@@ -270,11 +283,55 @@
             "default": false,
             "description": "Also list the last 10 individual hits",
             "type": "boolean"
+          },
+          "ring": {
+            "description": "Rows kept for hit_log in the current run (default 200 per launch/attach, about 256 bytes per row); older rows are evicted and counted as dropped",
+            "maximum": 100000,
+            "minimum": 1,
+            "type": "integer"
           }
         },
         "type": "object"
       },
       "name": "hit_summary"
+    },
+    {
+      "description": "Logged hits one row each, in sequence order across threads: {n, t_ns, dt_us_since_prev, tid, at, breakpoint_id, captures, old_hex/new_hex (watchpoints), held}. t_ns is CLOCK_MONOTONIC when the tracer collected the stop; held=true marks a stop collected while the threads were being stopped after another hit (its t_ns is its collection time; the hit itself happened at or before it, possibly before the previous row's). Order is the tracer's observation order: two hits racing in one all-stop round may be swapped. Page with since_n=next_n; dropped/missed report rows the ring (hit_summary ring) evicted.",
+      "inputSchema": {
+        "properties": {
+          "breakpoint_id": {
+            "description": "Only this breakpoint",
+            "type": "integer"
+          },
+          "limit": {
+            "default": 50,
+            "maximum": 1000,
+            "minimum": 1,
+            "type": "integer"
+          },
+          "previous": {
+            "default": false,
+            "description": "Read the run before the current launch/attach",
+            "type": "boolean"
+          },
+          "record": {
+            "default": false,
+            "description": "Store the returned rows as a Trace IR node (trace_node_id) linked to the active process",
+            "type": "boolean"
+          },
+          "since_n": {
+            "description": "First sequence number to return (default: the oldest kept); pass the previous next_n to page",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "tid": {
+            "description": "Only this thread",
+            "type": "integer"
+          }
+        },
+        "type": "object"
+      },
+      "name": "hit_log"
     },
     {
       "description": "DWARF layout of a struct/union/typedef in the target binary, one line per member: `+offset name: type [size]`. With addr (an address or symbol), also each member's address and current scalar value (`@0x… = v`), so a field can be read or watched by name; a pointer that lands on a symbol shows it (`= 0x… <g_pair>`). depth=N expands nested struct/union members N levels (`hdr.len`, offsets from the outer struct). For large structs pass fields to list only matching members; member_count is the full count. detail=true returns per-member objects. To change a field, use write_memory with type + field + value.",

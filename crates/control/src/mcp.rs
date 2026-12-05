@@ -198,6 +198,18 @@ impl DebuggerLeaseState {
     }
 }
 
+/// An optional non-negative integer argument; any other value present is an error, not
+/// silently ignored.
+fn opt_u64(args: &Value, key: &str) -> Result<Option<u64>> {
+    match args.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(v) => v
+            .as_u64()
+            .map(Some)
+            .ok_or_else(|| anyhow::anyhow!("{key} must be a non-negative integer, got {v}")),
+    }
+}
+
 /// True for every MCP tool that touches live ptrace state or restores process/IR snapshots.
 /// Only the single holder of `DebuggerLease` (when a lease is active) may invoke these.
 pub fn is_debugger_tool(name: &str) -> bool {
@@ -215,6 +227,7 @@ pub fn is_debugger_tool(name: &str) -> bool {
             | "list_threads"
             | "select_thread"
             | "hit_summary"
+            | "hit_log"
             | "type_layout"
             | "frame_locals"
             | "disassemble"
@@ -300,21 +313,22 @@ pub fn tool_schemas() -> Value {
     json!([
         {
             "name": "launch",
-            "description": "Launch a binary under ptrace. Runs in the project root (or cwd); relative binary and argument paths resolve there. stdout/stderr are captured: stop results carry new output, read_output returns the tail. Sets ASAN_OPTIONS/LSAN_OPTIONS detect_leaks=0 unless env sets it (LeakSanitizer cannot run under ptrace); env_defaults lists what was set. Returns pid and initial memory maps.",
+            "description": "Launch a binary under ptrace. Runs in the project root (or cwd); relative binary and argument paths resolve there. stdout/stderr are captured: stop results carry new output, read_output returns the tail. Sets ASAN_OPTIONS/LSAN_OPTIONS detect_leaks=0 unless env sets it (LeakSanitizer cannot run under ptrace); env_defaults lists what was set. ASLR is off unless aslr is true (gdb's default), so addresses repeat across launches; aslr_disabled reports the effective state, aslr_error why it differs from the request. Returns pid, initial memory maps, auxv_random (AT_RANDOM bytes) and env_digest (sha256 of the sorted environment), which still vary the canary and stack position with ASLR off.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "binary": { "type": "string", "description": "Executable path inside the sandbox; relative to cwd when not absolute" },
                     "args": { "type": "array", "items": { "type": "string" }, "default": [] },
                     "env": { "type": "object", "additionalProperties": { "type": "string" }, "default": {} },
-                    "cwd": { "type": "string", "description": "Working directory; relative to the project root. Default: the project root" }
+                    "cwd": { "type": "string", "description": "Working directory; relative to the project root. Default: the project root" },
+                    "aslr": { "type": "boolean", "default": false, "description": "Randomize the stack, heap, mmap and PIE base. Default false: launched with ADDR_NO_RANDOMIZE, so addresses from an earlier run still apply" }
                 },
                 "required": ["binary"]
             }
         },
         {
             "name": "attach",
-            "description": "Attach to an existing pid with ptrace.",
+            "description": "Attach to an existing pid with ptrace. In the default sandbox this only works for processes petard-control started (Yama ptrace_scope=1); prefer launch. aslr_disabled reports whether the process runs with ADDR_NO_RANDOMIZE.",
             "inputSchema": {
                 "type": "object",
                 "properties": { "pid": { "type": "integer" } },
@@ -414,7 +428,8 @@ pub fn tool_schemas() -> Value {
                     "kind": { "type": "string", "enum": ["software", "hardware", "watch_write", "watch_rw"], "default": "software" },
                     "len": { "type": "integer", "enum": [1, 2, 4, 8], "description": "Watchpoint length in bytes (default 8)" },
                     "condition": { "type": "string", "description": "Only stop (or log) when true, evaluated on the hitting thread: `lhs OP rhs` with == != < <= > >= over registers, numbers and loads, e.g. \"rdi == 3\" or \"*(u32)(rsi+16) > 2\"" },
-                    "action": { "type": "string", "enum": ["stop", "log"], "default": "stop", "description": "log: record each hit (thread, source line, watch old/new) and keep running; continue returns at the next real stop with a count, hit_summary groups the hits" },
+                    "action": { "type": "string", "enum": ["stop", "log"], "default": "stop", "description": "log: record each hit (thread, source line, watch old/new) and keep running; continue returns at the next real stop with a count, hit_summary groups the hits, hit_log lists them in order with timestamps" },
+                    "capture": { "type": "array", "items": { "type": "string" }, "maxItems": 4, "description": "action=log only: up to 4 evaluate expressions read on the hitting thread at each logged hit, e.g. [\"rdi\", \"*(u64)(rdi+8)\", \"*(u32)(rsi+16)\"]; hit_log shows them per row as captures {expr: \"0x..\"}" },
                     "force": { "type": "boolean", "default": false, "description": "Plant a software breakpoint even inside an instruction (refused by default: its int3 corrupts the instruction). Without a sized function symbol (JIT code, stripped binaries) the boundary is not checked and the result says boundary_check: skipped. A raw address after data embedded in .text, with no symbol or line-table row between them, can be misreported as inside an instruction: check with disassemble and pass force" }
                 },
                 "required": ["addr"]
@@ -429,7 +444,23 @@ pub fn tool_schemas() -> Value {
                     "breakpoint_id": { "type": "integer", "description": "Only this breakpoint" },
                     "recent": { "type": "boolean", "default": false, "description": "Also list the last 10 individual hits" },
                     "clear": { "type": "boolean", "default": false, "description": "Reset the log after reading" },
-                    "previous": { "type": "boolean", "default": false, "description": "Read the run before the current launch/attach" }
+                    "previous": { "type": "boolean", "default": false, "description": "Read the run before the current launch/attach" },
+                    "ring": { "type": "integer", "minimum": 1, "maximum": 100000, "description": "Rows kept for hit_log in the current run (default 200 per launch/attach, about 256 bytes per row); older rows are evicted and counted as dropped" }
+                }
+            }
+        },
+        {
+            "name": "hit_log",
+            "description": "Logged hits one row each, in sequence order across threads: {n, t_ns, dt_us_since_prev, tid, at, breakpoint_id, captures, old_hex/new_hex (watchpoints), held}. t_ns is CLOCK_MONOTONIC when the tracer collected the stop; held=true marks a stop collected while the threads were being stopped after another hit (its t_ns is its collection time; the hit itself happened at or before it, possibly before the previous row's). Order is the tracer's observation order: two hits racing in one all-stop round may be swapped. Page with since_n=next_n; dropped/missed report rows the ring (hit_summary ring) evicted.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "since_n": { "type": "integer", "minimum": 0, "description": "First sequence number to return (default: the oldest kept); pass the previous next_n to page" },
+                    "limit": { "type": "integer", "minimum": 1, "maximum": 1000, "default": 50 },
+                    "tid": { "type": "integer", "description": "Only this thread" },
+                    "breakpoint_id": { "type": "integer", "description": "Only this breakpoint" },
+                    "previous": { "type": "boolean", "default": false, "description": "Read the run before the current launch/attach" },
+                    "record": { "type": "boolean", "default": false, "description": "Store the returned rows as a Trace IR node (trace_node_id) linked to the active process" }
                 }
             }
         },
@@ -931,8 +962,13 @@ pub(crate) async fn call_tool_with_meta(
                 if let Some(dir) = cwd.as_deref().filter(|d| !d.is_dir()) {
                     anyhow::bail!("cwd is not a directory: {}", dir.display());
                 }
+                let aslr = match args.get("aslr") {
+                    None | Some(Value::Null) => false,
+                    Some(Value::Bool(b)) => *b,
+                    Some(v) => anyhow::bail!("aslr must be a boolean, got {v}"),
+                };
                 app.session
-                    .launch(binary, &arg_list, &env_map, cwd.as_deref())
+                    .launch(binary, &arg_list, &env_map, cwd.as_deref(), aslr)
             }
             "attach" => {
                 let pid =
@@ -1087,16 +1123,55 @@ pub(crate) async fn call_tool_with_meta(
                     .and_then(|v| v.as_str())
                     .filter(|s| !s.trim().is_empty());
                 let log = args.get("action").and_then(|v| v.as_str()) == Some("log");
+                let capture: Vec<String> = match args.get("capture") {
+                    None | Some(Value::Null) => Vec::new(),
+                    Some(Value::String(c)) => vec![c.clone()],
+                    Some(Value::Array(a)) => a
+                        .iter()
+                        .map(|v| {
+                            v.as_str()
+                                .map(str::to_string)
+                                .ok_or_else(|| anyhow::anyhow!("capture entries must be strings"))
+                        })
+                        .collect::<Result<_>>()?,
+                    Some(_) => anyhow::bail!("capture must be an array of expressions"),
+                };
                 let force = args.get("force").and_then(|v| v.as_bool()).unwrap_or(false);
                 app.session
-                    .set_breakpoint(addr, kind, len, condition, log, force)
+                    .set_breakpoint(addr, kind, len, condition, log, &capture, force)
             }
             "hit_summary" => {
                 let bp = args.get("breakpoint_id").and_then(|v| v.as_u64());
                 let clear = args.get("clear").and_then(|v| v.as_bool()).unwrap_or(false);
                 let recent = args.get("recent").and_then(|v| v.as_bool()).unwrap_or(false);
                 let previous = args.get("previous").and_then(|v| v.as_bool()).unwrap_or(false);
-                app.session.hit_summary(bp, clear, recent, previous)
+                let ring =
+                    opt_u64(&args, "ring")?.map(|n| usize::try_from(n).unwrap_or(usize::MAX));
+                app.session.hit_summary(bp, clear, recent, previous, ring)
+            }
+            "hit_log" => {
+                let limit = opt_u64(&args, "limit")?.unwrap_or(50);
+                if !(1..=1000).contains(&limit) {
+                    bail!("limit must be 1..=1000, got {limit}");
+                }
+                let tid = match opt_u64(&args, "tid")? {
+                    Some(t) => Some(
+                        i32::try_from(t)
+                            .ok()
+                            .filter(|t| *t > 0)
+                            .ok_or_else(|| anyhow::anyhow!("tid {t} is not a thread id"))?,
+                    ),
+                    None => None,
+                };
+                let q = crate::debug::HitLogQuery {
+                    since_n: opt_u64(&args, "since_n")?,
+                    limit: limit as usize,
+                    tid,
+                    breakpoint_id: opt_u64(&args, "breakpoint_id")?,
+                    previous: args.get("previous").and_then(|v| v.as_bool()).unwrap_or(false),
+                    record: args.get("record").and_then(|v| v.as_bool()).unwrap_or(false),
+                };
+                app.session.hit_log(q)
             }
             "type_layout" => {
                 let name = args

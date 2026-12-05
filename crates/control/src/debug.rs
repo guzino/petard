@@ -4,6 +4,7 @@
 //! Linux ptrace + /proc session for the target process.
 
 use crate::ir::IrGraph;
+use crate::launch_env;
 use crate::memory::{self, MemoryView};
 use crate::symbols::{CfaReg, Location, Resolver, ScalarKind, SymbolCache};
 use crate::syscalls::{self, Abi, SysRegs, SyscallCall};
@@ -97,12 +98,116 @@ struct HitLog {
     by_site: BTreeMap<(u64, u64, i32), u64>,
     /// (breakpoint id, old hex, new hex) -> hits, for watchpoints.
     changes: BTreeMap<(u64, String, String), u64>,
-    recent: VecDeque<Value>,
+    /// The last `ring_rows()` hits in sequence order (`hit_log`, `hit_summary recent`).
+    rows: VecDeque<HitRow>,
+    /// Ring size set with `hit_summary {ring}`; 0 means `HIT_LOG_RING`.
+    ring: usize,
+    /// Rows evicted from the ring this run.
+    dropped: u64,
     /// `symbol+off (file:line)` per logged pc, resolved while the target is alive.
     labels: HashMap<u64, Option<String>>,
 }
 
-const HIT_LOG_RECENT: usize = 200;
+impl HitLog {
+    fn ring_rows(&self) -> usize {
+        if self.ring == 0 {
+            HIT_LOG_RING
+        } else {
+            self.ring
+        }
+    }
+
+    /// Shrink the ring to `ring_rows()`, counting evicted rows as dropped.
+    fn trim(&mut self) {
+        while self.rows.len() > self.ring_rows() {
+            self.rows.pop_front();
+            self.dropped += 1;
+        }
+    }
+
+    /// A fresh log for the same run, keeping its ring size.
+    fn cleared(&self) -> HitLog {
+        HitLog {
+            pid: self.pid,
+            started_by: self.started_by,
+            run: self.run,
+            ring: self.ring,
+            ..HitLog::default()
+        }
+    }
+}
+
+/// One logged hit. Compact on purpose: at most about 256 bytes with 4 captures and
+/// watch bytes, so the largest ring (`HIT_LOG_RING_MAX` rows) stays near 25 MB.
+struct HitRow {
+    n: u64,
+    /// `CLOCK_MONOTONIC` when `waitpid` returned this stop.
+    t_ns: u64,
+    /// The stop was collected while the other threads were being stopped after another
+    /// hit: `t_ns` is when it was collected, its hit happened at or before that.
+    held: bool,
+    breakpoint_id: u64,
+    tid: i32,
+    pc: u64,
+    /// Watchpoints: bytes before and after the access, hex.
+    watch: Option<Box<(String, String)>>,
+    /// The breakpoint's capture expressions and their values (`None`: unreadable).
+    captures: Option<Captures>,
+}
+
+/// Capture expressions and the values read at one hit (`None`: unreadable).
+type Captures = (Arc<[String]>, Box<[Option<u64>]>);
+
+impl HitRow {
+    fn to_json(&self, at: String) -> Value {
+        let mut row = serde_json::json!({
+            "n": self.n,
+            "t_ns": self.t_ns,
+            "tid": self.tid,
+            "at": at,
+            "breakpoint_id": self.breakpoint_id,
+        });
+        if let Some((names, values)) = &self.captures {
+            let captures: serde_json::Map<String, Value> = names
+                .iter()
+                .zip(values.iter())
+                .map(|(name, v)| {
+                    let v = match v {
+                        Some(v) => serde_json::json!(format!("0x{v:x}")),
+                        None => serde_json::json!("unreadable"),
+                    };
+                    (name.clone(), v)
+                })
+                .collect();
+            row["captures"] = Value::Object(captures);
+        }
+        if let Some(w) = &self.watch {
+            row["old_hex"] = serde_json::json!(w.0);
+            row["new_hex"] = serde_json::json!(w.1);
+        }
+        if self.held {
+            row["held"] = serde_json::json!(true);
+        }
+        row
+    }
+}
+
+/// Arguments of `hit_log`.
+pub struct HitLogQuery {
+    pub since_n: Option<u64>,
+    pub limit: usize,
+    pub tid: Option<i32>,
+    pub breakpoint_id: Option<u64>,
+    pub previous: bool,
+    pub record: bool,
+}
+
+/// Default logged-hit ring per launch/attach, and the most `hit_summary {ring}` allows.
+const HIT_LOG_RING: usize = 200;
+const HIT_LOG_RING_MAX: usize = 100_000;
+/// Capture expressions per breakpoint, and rows per `hit_log` page.
+const MAX_CAPTURES: usize = 4;
+const HIT_LOG_PAGE_MAX: usize = 1000;
 /// A logging `continue` hands back to the agent after this many hits or this long.
 const MAX_AUTO_HITS: u64 = 100_000;
 const MAX_AUTO_TIME: Duration = Duration::from_secs(120);
@@ -135,6 +240,34 @@ fn check_condition_syntax(cond: &str, regs: &Value) -> Result<()> {
     crate::eval::eval_condition(cond, regs, |_, len| Ok(vec![0u8; len]))
         .map(|_| ())
         .map_err(|e| anyhow!("condition `{cond}`: {e:#}"))
+}
+
+/// `capture` of `set_breakpoint`: at most `MAX_CAPTURES` distinct, non-empty
+/// expressions, only on logging breakpoints (a stopping one can be read with `evaluate`).
+fn check_captures(capture: &[String], log: bool) -> Result<Option<Arc<[String]>>> {
+    let exprs: Vec<String> = capture
+        .iter()
+        .map(|c| c.trim().to_string())
+        .filter(|c| !c.is_empty())
+        .collect();
+    if exprs.is_empty() {
+        return Ok(None);
+    }
+    if !log {
+        bail!("capture needs action: \"log\"; at a stopping breakpoint read values with evaluate");
+    }
+    if exprs.len() > MAX_CAPTURES {
+        bail!(
+            "at most {MAX_CAPTURES} capture expressions, got {}",
+            exprs.len()
+        );
+    }
+    for (i, e) in exprs.iter().enumerate() {
+        if exprs[..i].contains(e) {
+            bail!("capture `{e}` is listed twice");
+        }
+    }
+    Ok(Some(exprs.into()))
 }
 
 /// Turn the last auto-resumed stop into a `log_limit` hand-back. That breakpoint only
@@ -257,6 +390,8 @@ struct Breakpoint {
     condition: Option<String>,
     /// `action: "log"`: record the hit and resume instead of stopping.
     log: bool,
+    /// `capture`: expressions evaluated on the hitting thread at each logged hit.
+    captures: Option<Arc<[String]>>,
 }
 
 struct TargetSlot {
@@ -269,6 +404,11 @@ struct TargetSlot {
     next_bp_id: u64,
     /// Soft-BP id (and the thread sitting on it) whose original byte is restored.
     pending_rearm: Option<(u64, i32)>,
+    /// Threads suspended in vfork whose child still shares this target's memory:
+    /// software breakpoints stay lifted until each reports `PTRACE_EVENT_VFORK_DONE`.
+    /// A thread that dies first (another thread's execve kills it without VFORK_DONE)
+    /// stops counting once it leaves `tasks`, and the next resume re-plants.
+    vforking: Vec<i32>,
     /// Every thread of the target and its ptrace state (all-stop).
     tasks: Tasks,
     /// A `continue` timed out before the target took its SIGSTOP: the target still runs
@@ -278,6 +418,15 @@ struct TargetSlot {
     output: Option<Arc<OutputCapture>>,
     /// Environment variables `launch` set or changed (sanitizer defaults, #473).
     env_defaults: BTreeMap<String, String>,
+    /// `ADDR_NO_RANDOMIZE` in the target's persona at launch/attach (#496).
+    aslr_disabled: Option<bool>,
+}
+
+impl TargetSlot {
+    /// True while a live thread waits on a vfork child that shares the memory.
+    fn int3_lifted(&self) -> bool {
+        self.vforking.iter().any(|&t| self.tasks.contains(t))
+    }
 }
 
 /// Human interrupt for a target that is inside `PTRACE_CONT`.
@@ -409,6 +558,8 @@ pub struct DebugSession {
     /// Logs of other live targets while another is selected, by pid: each target keeps
     /// its own counts across `select_target`.
     parked_hit_logs: HashMap<i32, HitLog>,
+    /// `CLOCK_MONOTONIC` of the stop being reported and whether it was a held one.
+    last_stop_at: (u64, bool),
 }
 
 impl DebugSession {
@@ -424,6 +575,7 @@ impl DebugSession {
             hit_log: HitLog::default(),
             previous_hit_log: None,
             parked_hit_logs: HashMap::new(),
+            last_stop_at: (0, false),
         }
     }
 
@@ -618,13 +770,15 @@ impl DebugSession {
     }
 
     /// Launch `binary` under ptrace in `cwd` (the project root when the caller has one).
-    /// A relative `binary` resolves against `cwd`; stdout/stderr are captured.
+    /// A relative `binary` resolves against `cwd`; stdout/stderr are captured. With
+    /// `aslr` false the target runs with `ADDR_NO_RANDOMIZE` (gdb's default).
     pub fn launch(
         &mut self,
         binary: &str,
         args: &[String],
         env: &HashMap<String, String>,
         cwd: Option<&Path>,
+        aslr: bool,
     ) -> Result<serde_json::Value> {
         // Phase 3: allow multiple live targets; new launch becomes active.
         self.sweep_dead_targets();
@@ -655,13 +809,18 @@ impl DebugSession {
         if let Some(dir) = cwd {
             cmd.current_dir(dir);
         }
+        let mut persona_pipe = launch_env::PersonaPipe::new().context("persona pipe")?;
+        let report_fd = persona_pipe.child_fd();
         unsafe {
-            cmd.pre_exec(|| {
+            cmd.pre_exec(move || {
                 ptrace::traceme().map_err(|e| std::io::Error::other(e))?;
+                launch_env::apply_in_child(aslr, report_fd);
                 Ok(())
             });
         }
-        let mut child_proc = cmd.spawn().context("spawn target under ptrace")?;
+        let spawned = cmd.spawn();
+        persona_pipe.close_write();
+        let mut child_proc = spawned.context("spawn target under ptrace")?;
         let child = Pid::from_raw(child_proc.id() as i32);
         let output = OutputCapture::spawn(child_proc.stdout.take(), child_proc.stderr.take());
         // Drop Child without waiting; we own the process via ptrace.
@@ -686,11 +845,15 @@ impl DebugSession {
                 | ptrace::Options::PTRACE_O_TRACESYSGOOD
                 | ptrace::Options::PTRACE_O_TRACECLONE
                 | ptrace::Options::PTRACE_O_TRACEFORK
-                | ptrace::Options::PTRACE_O_TRACEVFORK,
+                | ptrace::Options::PTRACE_O_TRACEVFORK
+                | ptrace::Options::PTRACE_O_TRACEVFORKDONE,
         )
         .context("setoptions")?;
 
         let raw = child.as_raw();
+        let persona = launch_env::read_personality(raw);
+        let aslr_fields = launch_env::aslr_report(aslr, persona, persona_pipe.failure());
+        let aslr_disabled = aslr_fields.get("aslr_disabled").and_then(Value::as_bool);
         self.symbols.forget_process(raw);
         self.targets.insert(
             raw,
@@ -702,10 +865,12 @@ impl DebugSession {
                 hw_slots: [None; HW_BREAKPOINT_SLOTS],
                 next_bp_id: 1,
                 pending_rearm: None,
+                vforking: Vec::new(),
                 tasks: Tasks::new(raw),
                 timeout_stop_unanswered: false,
                 output: Some(Arc::clone(&output)),
                 env_defaults: env_defaults.clone(),
+                aslr_disabled,
             },
         );
         self.last_output = Some((raw, output));
@@ -724,7 +889,16 @@ impl DebugSession {
             "active_pid": raw,
             "target_count": self.targets.len(),
             "env_defaults": env_defaults,
+            "auxv_random": self.auxv_random(child),
+            "env_digest": launch_env::env_digest(raw),
         });
+        let mut warnings = warnings;
+        if let Some(err) = aslr_fields.get("aslr_error").and_then(Value::as_str) {
+            warnings.push(err.to_string());
+        }
+        if let Some(obj) = result.as_object_mut() {
+            obj.extend(aslr_fields);
+        }
         if !warnings.is_empty() {
             result["warnings"] = serde_json::json!(warnings);
         }
@@ -737,7 +911,7 @@ impl DebugSession {
             bail!("pid {pid} already in session; call select_target");
         }
         let child = Pid::from_raw(pid);
-        ptrace::attach(child).context("ptrace attach")?;
+        ptrace::attach(child).map_err(|e| attach_error(pid, e))?;
         let status = wait_for_stop(child).map_err(|e| {
             let _ = ptrace::detach(child, None);
             e
@@ -750,11 +924,13 @@ impl DebugSession {
         }
         ptrace::setoptions(
             child,
-            ptrace::Options::PTRACE_O_EXITKILL
+            ptrace::Options::PTRACE_O_TRACEEXEC
+                | ptrace::Options::PTRACE_O_EXITKILL
                 | ptrace::Options::PTRACE_O_TRACESYSGOOD
                 | ptrace::Options::PTRACE_O_TRACECLONE
                 | ptrace::Options::PTRACE_O_TRACEFORK
-                | ptrace::Options::PTRACE_O_TRACEVFORK,
+                | ptrace::Options::PTRACE_O_TRACEVFORK
+                | ptrace::Options::PTRACE_O_TRACEVFORKDONE,
         )
         .ok();
         // Attach the process's other threads too, or they would run untraced and die
@@ -769,15 +945,18 @@ impl DebugSession {
                 let _ = waitpid(t, Some(WaitPidFlag::__WALL));
                 let _ = ptrace::setoptions(
                     t,
-                    ptrace::Options::PTRACE_O_EXITKILL
+                    ptrace::Options::PTRACE_O_TRACEEXEC
+                        | ptrace::Options::PTRACE_O_EXITKILL
                         | ptrace::Options::PTRACE_O_TRACESYSGOOD
                         | ptrace::Options::PTRACE_O_TRACECLONE
                         | ptrace::Options::PTRACE_O_TRACEFORK
-                        | ptrace::Options::PTRACE_O_TRACEVFORK,
+                        | ptrace::Options::PTRACE_O_TRACEVFORK
+                        | ptrace::Options::PTRACE_O_TRACEVFORKDONE,
                 );
                 tasks.add_stopped(tid);
             }
         }
+        let aslr_disabled = launch_env::read_personality(pid).map(launch_env::is_aslr_disabled);
         let exe = fs::read_link(format!("/proc/{pid}/exe"))
             .ok()
             .map(|p| p.to_string_lossy().to_string())
@@ -793,10 +972,12 @@ impl DebugSession {
                 hw_slots: [None; HW_BREAKPOINT_SLOTS],
                 next_bp_id: 1,
                 pending_rearm: None,
+                vforking: Vec::new(),
                 tasks,
                 timeout_stop_unanswered: false,
                 output: None,
                 env_defaults: BTreeMap::new(),
+                aslr_disabled,
             },
         );
         self.active_pid = Some(pid);
@@ -807,7 +988,20 @@ impl DebugSession {
             self.sync_ir_maps(&maps, &process_id);
         }
         let _ = self.refresh_threads_ir(&process_id);
-        Ok(serde_json::json!({ "ok": true, "pid": pid, "active_pid": pid }))
+        Ok(serde_json::json!({
+            "ok": true,
+            "pid": pid,
+            "active_pid": pid,
+            "aslr_disabled": aslr_disabled,
+        }))
+    }
+
+    /// The target's `AT_RANDOM` bytes as hex, read at the exec stop.
+    fn auxv_random(&self, pid: Pid) -> Option<String> {
+        let addr = launch_env::auxv_random_addr(pid.as_raw())?;
+        let mut bytes = [0u8; 16];
+        read_proc_mem(pid, addr, &mut bytes).ok()?;
+        Some(bytes.iter().map(|b| format!("{b:02x}")).collect())
     }
 
     /// Detach from the active target (restores soft-BP bytes).
@@ -1083,6 +1277,12 @@ impl DebugSession {
             // A second thread stopped while the first stop was being reported: report it
             // now without resuming anything.
             if let Some((tid, status)) = self.active_slot_mut()?.tasks.take_held() {
+                let seen = self
+                    .active_slot()?
+                    .tasks
+                    .get(tid)
+                    .map_or(0, |t| t.held_t_ns);
+                self.last_stop_at = (seen, true);
                 return self.report_task_stop(tid, status);
             }
             self.gate.enter(pid.as_raw());
@@ -1406,8 +1606,10 @@ impl DebugSession {
             }
             kept.push(bp.id);
         }
-        for at in rewrite {
-            write_proc_mem(pid, at, &[0xCC]).map_err(|e| self.escalate_gone(e))?;
+        if !self.int3_lifted() {
+            for at in rewrite {
+                write_proc_mem(pid, at, &[0xCC]).map_err(|e| self.escalate_gone(e))?;
+            }
         }
         if !kept.is_empty() {
             self.sync_ir_breakpoints();
@@ -1439,6 +1641,7 @@ impl DebugSession {
     /// Like [`Self::set_breakpoint_kind`], with the watch length and the resolved
     /// `symbol+off (file:line)` of `addr` in the result. A software breakpoint inside an
     /// instruction is refused unless `force`; a hardware one there only warns.
+    #[allow(clippy::too_many_arguments)]
     pub fn set_breakpoint(
         &mut self,
         addr: u64,
@@ -1446,13 +1649,21 @@ impl DebugSession {
         len: Option<u8>,
         condition: Option<&str>,
         log: bool,
+        capture: &[String],
         force: bool,
     ) -> Result<serde_json::Value> {
-        if let Some(cond) = condition {
-            // Reject a malformed condition now, not at the first hit.
+        let captures = check_captures(capture, log)?;
+        if condition.is_some() || captures.is_some() {
+            // Reject a malformed condition or capture now, not at the first hit.
             let tid = self.current_tid()?;
             let regs = get_user_regs(tid).map_err(|e| self.escalate_gone(e))?;
-            check_condition_syntax(cond, &regs)?;
+            if let Some(cond) = condition {
+                check_condition_syntax(cond, &regs)?;
+            }
+            for expr in captures.iter().flat_map(|c| c.iter()) {
+                crate::eval::evaluate_expr(expr, &regs, |_, len| Ok(vec![0u8; len]))
+                    .map_err(|e| anyhow!("capture `{expr}`: {e:#}"))?;
+            }
         }
         let mut out = match kind.trim().to_ascii_lowercase().as_str() {
             k @ ("watch" | "watch_write" | "watch_rw" | "watch_readwrite") => {
@@ -1501,9 +1712,13 @@ impl DebugSession {
             if let Some(bp) = self.active_slot_mut()?.breakpoints.get_mut(&id) {
                 bp.condition = condition.map(str::to_string);
                 bp.log = log;
+                bp.captures = captures.clone();
             }
             if let Some(cond) = condition {
                 out["condition"] = serde_json::json!(cond);
+            }
+            if let Some(c) = &captures {
+                out["capture"] = serde_json::json!(c.as_ref());
             }
             if log {
                 out["action"] = serde_json::json!("log");
@@ -1631,11 +1846,11 @@ impl DebugSession {
         ) {
             return Ok(AutoResume::Stop);
         }
-        let Some((condition, log)) = self
+        let Some((condition, log, captures)) = self
             .active_slot()?
             .breakpoints
             .get(&id)
-            .map(|b| (b.condition.clone(), b.log))
+            .map(|b| (b.condition.clone(), b.log, b.captures.clone()))
         else {
             return Ok(AutoResume::Stop);
         };
@@ -1673,25 +1888,43 @@ impl DebugSession {
             let label = self.resolver().ok().and_then(|r| r.label(pc));
             self.hit_log.labels.insert(pc, label);
         }
+        // One `process_vm_readv` per load, on the hitting thread's registers.
+        let captures = captures.map(|names| {
+            let values = names
+                .iter()
+                .map(|expr| {
+                    crate::eval::evaluate_expr(expr, &regs, |a, l| {
+                        let mut buf = vec![0u8; l];
+                        read_proc_mem(tid, a, &mut buf)?;
+                        Ok(buf)
+                    })
+                    .ok()
+                    .and_then(|v| v["value"].as_u64())
+                })
+                .collect();
+            (names, values)
+        });
+        let (t_ns, held) = self.last_stop_at;
         let log = &mut self.hit_log;
         log.total += 1;
         *log.by_site.entry((id, pc, tid.as_raw())).or_default() += 1;
-        if reason.watch.is_some() {
+        let watch = reason.watch.is_some().then(|| {
             *log.changes
                 .entry((id, old.clone(), new.clone()))
                 .or_default() += 1;
-        }
-        if log.recent.len() >= HIT_LOG_RECENT {
-            log.recent.pop_front();
-        }
-        log.recent.push_back(serde_json::json!({
-            "n": log.total,
-            "breakpoint_id": id,
-            "tid": tid.as_raw(),
-            "pc": pc,
-            "old_hex": (!old.is_empty()).then_some(old),
-            "new_hex": (!new.is_empty()).then_some(new),
-        }));
+            Box::new((old, new))
+        });
+        log.rows.push_back(HitRow {
+            n: log.total,
+            t_ns,
+            held,
+            breakpoint_id: id,
+            tid: tid.as_raw(),
+            pc,
+            watch,
+            captures,
+        });
+        log.trim();
         Ok(AutoResume::Logged)
     }
 
@@ -1900,7 +2133,18 @@ impl DebugSession {
         clear: bool,
         with_recent: bool,
         previous: bool,
+        ring: Option<usize>,
     ) -> Result<serde_json::Value> {
+        if let Some(rows) = ring {
+            if previous {
+                bail!("ring sets the current run's log; the previous run no longer records");
+            }
+            if !(1..=HIT_LOG_RING_MAX).contains(&rows) {
+                bail!("ring must be 1..={HIT_LOG_RING_MAX} rows, got {rows}");
+            }
+            self.hit_log.ring = rows;
+            self.hit_log.trim();
+        }
         // The previous run's addresses may not map to today's modules (ASLR): only its
         // own labels, resolved while it was alive, describe them.
         let resolver = if previous { None } else { self.resolver().ok() };
@@ -1949,17 +2193,15 @@ impl DebugSession {
             .map(|((id, old, new), n)| serde_json::json!({ "breakpoint_id": id, "old_hex": old, "new_hex": new, "hits": n }))
             .collect();
         let recent: Vec<Value> = log
-            .recent
+            .rows
             .iter()
-            .filter(|r| r["breakpoint_id"].as_u64().is_some_and(keep))
+            .filter(|r| keep(r.breakpoint_id))
             .rev()
             .take(if with_recent { 10 } else { 0 })
             .map(|r| {
-                let mut r = r.clone();
-                if let Some(pc) = r["pc"].as_u64() {
-                    r["at"] = serde_json::json!(label(pc));
-                }
-                r
+                let mut row = r.to_json(label(r.pc).unwrap_or_else(|| format!("0x{:x}", r.pc)));
+                row["pc"] = serde_json::json!(r.pc);
+                row
             })
             .collect();
         let total: u64 = sites.iter().filter_map(|s| s["hits"].as_u64()).sum();
@@ -1972,6 +2214,7 @@ impl DebugSession {
             "sites": sites,
             "watch_changes": changes,
             "recent": recent,
+            "ring": { "rows": log.rows.len(), "max_rows": log.ring_rows(), "dropped": log.dropped },
             "cleared": clear,
         });
         if let (false, Some(prev)) = (previous, self.previous_hit_log.as_ref()) {
@@ -1987,15 +2230,132 @@ impl DebugSession {
             if previous {
                 self.previous_hit_log = None;
             } else {
-                let (pid, started_by, run) =
-                    (self.hit_log.pid, self.hit_log.started_by, self.hit_log.run);
-                self.hit_log = HitLog {
-                    pid,
-                    started_by,
-                    run,
-                    ..HitLog::default()
-                };
+                self.hit_log = self.hit_log.cleared();
             }
+        }
+        Ok(out)
+    }
+
+    /// `hit_log`: logged hits one row each, in the tracer's sequence order, from `since_n`
+    /// on. `next_n` pages on (every row exactly once); `dropped`/`missed` say what the
+    /// ring evicted. `record` stores the page as a Trace IR node.
+    pub fn hit_log(&mut self, q: HitLogQuery) -> Result<serde_json::Value> {
+        let resolver = if q.previous {
+            None
+        } else {
+            self.resolver().ok()
+        };
+        let log = if q.previous {
+            self.previous_hit_log
+                .as_ref()
+                .ok_or_else(|| anyhow!("no previous run with logged hits"))?
+        } else {
+            &self.hit_log
+        };
+        let label = |pc: u64| {
+            log.labels
+                .get(&pc)
+                .cloned()
+                .flatten()
+                .or_else(|| resolver.as_ref().and_then(|r| r.label(pc)))
+                .unwrap_or_else(|| format!("0x{pc:x}"))
+        };
+        let since = q.since_n.unwrap_or(0);
+        let limit = q.limit.clamp(1, HIT_LOG_PAGE_MAX);
+        let matches = |r: &HitRow| {
+            q.tid.is_none_or(|t| t == r.tid) && q.breakpoint_id.is_none_or(|b| b == r.breakpoint_id)
+        };
+        // Rows hold consecutive `n` from the oldest kept one: start at `since` directly,
+        // and take the gap of the first row from the matching row before it.
+        let start = log
+            .rows
+            .front()
+            .map_or(0, |r| since.saturating_sub(r.n))
+            .min(log.rows.len() as u64) as usize;
+        let mut prev_t: Option<u64> = log
+            .rows
+            .range(..start)
+            .rev()
+            .find(|r| matches(r))
+            .map(|r| r.t_ns);
+        let mut rows: Vec<Value> = Vec::new();
+        let mut more = false;
+        for r in log.rows.range(start..).filter(|r| matches(r)) {
+            if rows.len() == limit {
+                more = true;
+                break;
+            }
+            let mut row = r.to_json(label(r.pc));
+            // Signed, in case clocks of rows ever disagree with their order.
+            row["dt_us_since_prev"] = match prev_t {
+                Some(p) => {
+                    let us = (i128::from(r.t_ns) - i128::from(p)) as f64 / 1000.0;
+                    serde_json::json!((us * 10.0).round() / 10.0)
+                }
+                None => Value::Null,
+            };
+            prev_t = Some(r.t_ns);
+            rows.push(row);
+        }
+        let next_n = match rows.last() {
+            Some(last) if more => last["n"].as_u64().unwrap_or(0) + 1,
+            _ => log.total + 1,
+        };
+        let (pid, run, total, dropped, ring) =
+            (log.pid, log.run, log.total, log.dropped, log.ring_rows());
+        let oldest_n = log.rows.front().map(|r| r.n);
+        let mut out = serde_json::json!({
+            "run": if q.previous { "previous" } else { "current" },
+            "pid": pid,
+            "launch_number": run,
+            "total_hits": total,
+            "rows": rows,
+            "next_n": next_n,
+            "more": more,
+            "oldest_n": oldest_n,
+            "dropped": dropped,
+            "ring": ring,
+        });
+        // `n` never skips, so a `since_n` past the next row comes from another run (a
+        // relaunch or attach restarted the log) or a cleared log. Not clamped: say so.
+        if since > total + 1 {
+            out["note"] = serde_json::json!(format!(
+                "since_n {since} is past this run's last row (n={total}, launch_number {run}): the log restarted (new launch/attach, or hit_summary clear) or no hits are that new; page this run from since_n=0, or continue from next_n={}",
+                total + 1
+            ));
+        }
+        // Rows the caller asked for that the ring no longer has.
+        let first_kept = oldest_n.unwrap_or(total + 1);
+        if dropped > 0 && since < first_kept {
+            let missed = first_kept - since.max(1);
+            out["missed"] = serde_json::json!(missed);
+            out["note"] = serde_json::json!(format!(
+                "{missed} earlier rows (before any filter) were evicted from the {ring}-row ring; raise it with hit_summary {{ring}} before the run"
+            ));
+        }
+        if q.record {
+            let (Some(first), Some(last)) = (
+                out["rows"].as_array().and_then(|r| r.first()),
+                out["rows"].as_array().and_then(|r| r.last()),
+            ) else {
+                bail!("nothing to record: no rows in this window");
+            };
+            let (a, b) = (
+                first["n"].as_u64().unwrap_or(0),
+                last["n"].as_u64().unwrap_or(0),
+            );
+            let pid = pid.unwrap_or(0);
+            let key = format!("hit_log:pid{pid}:run{run}:n{a}-{b}");
+            let summary = format!(
+                "{} logged hits n={a}..{b} (pid {pid}, launch {run})",
+                out["rows"].as_array().map_or(0, Vec::len)
+            );
+            let events = out["rows"].clone();
+            let (node, _) = self
+                .ir
+                .record_trace(&key, &summary, Some(events), None)
+                .map_err(|e| anyhow!(e))?;
+            out["trace_node_id"] = serde_json::json!(node);
         }
         Ok(out)
     }
@@ -2049,6 +2409,7 @@ impl DebugSession {
                 last_bytes: current.clone(),
                 condition: None,
                 log: false,
+                captures: None,
             },
         );
         self.sync_ir_breakpoints();
@@ -2764,7 +3125,10 @@ impl DebugSession {
             "software" | "soft" | "" => {
                 let mut original = [0u8; 1];
                 read_proc_mem(pid, addr, &mut original).map_err(|e| self.escalate_gone(e))?;
-                write_proc_mem(pid, addr, &[0xCCu8]).map_err(|e| self.escalate_gone(e))?;
+                // While a vfork child shares the memory, `end_vfork` plants it.
+                if !self.int3_lifted() {
+                    write_proc_mem(pid, addr, &[0xCCu8]).map_err(|e| self.escalate_gone(e))?;
+                }
                 let slot = self.active_slot_mut()?;
                 let id = slot.next_bp_id;
                 slot.next_bp_id += 1;
@@ -2781,6 +3145,7 @@ impl DebugSession {
                         last_bytes: None,
                         condition: None,
                         log: false,
+                        captures: None,
                     },
                 );
                 self.sync_ir_breakpoints();
@@ -2817,6 +3182,7 @@ impl DebugSession {
                         last_bytes: None,
                         condition: None,
                         log: false,
+                        captures: None,
                     },
                 );
                 self.sync_ir_breakpoints();
@@ -3199,21 +3565,30 @@ impl DebugSession {
     }
 
     /// Upsert the IR process node for `pid`, keeping what `launch` recorded on it
-    /// (`env_defaults`) so the evidence survives later state changes.
+    /// (`env_defaults`, `aslr_disabled`) so the evidence survives later state changes.
     fn ir_set_process(&mut self, pid: i32, state: &str, source: &str) -> String {
-        let (binary, args, env_defaults) = self
+        let (binary, args, env_defaults, aslr_disabled) = self
             .targets
             .get(&pid)
             .map(|t| {
                 let binary = t.binary.clone().unwrap_or_default();
-                (binary, t.args.clone(), t.env_defaults.clone())
+                (
+                    binary,
+                    t.args.clone(),
+                    t.env_defaults.clone(),
+                    t.aslr_disabled,
+                )
             })
             .unwrap_or_default();
         let process_id = self.ir.set_process(pid, &binary, &args, state, source);
-        if !env_defaults.is_empty() {
-            if let Some(node) = self.ir.nodes.get_mut(&process_id) {
+        if let Some(node) = self.ir.nodes.get_mut(&process_id) {
+            if !env_defaults.is_empty() {
                 node.props
                     .insert("env_defaults".into(), serde_json::json!(env_defaults));
+            }
+            if let Some(disabled) = aslr_disabled {
+                node.props
+                    .insert("aslr_disabled".into(), serde_json::json!(disabled));
             }
         }
         process_id
@@ -3291,11 +3666,20 @@ impl DebugSession {
         }
     }
 
+    /// True while a vfork child shares the target's memory: software breakpoints are
+    /// lifted and must not be planted until `end_vfork`, or the child runs into them.
+    fn int3_lifted(&self) -> bool {
+        self.active_slot()
+            .map(TargetSlot::int3_lifted)
+            .unwrap_or(false)
+    }
+
     fn apply_all_breakpoints(&self) -> Result<()> {
         let slot = self.active_slot()?;
         let pid = slot.pid;
+        let lifted = slot.int3_lifted();
         for bp in slot.breakpoints.values() {
-            if bp.enabled && matches!(bp.kind, BreakpointKind::Software) {
+            if bp.enabled && !lifted && matches!(bp.kind, BreakpointKind::Software) {
                 write_proc_mem(pid, bp.addr, &[0xCCu8])?;
             }
         }
@@ -3321,7 +3705,7 @@ impl DebugSession {
             let original = bp.original.unwrap_or(0x90);
             if bp.addr == rip {
                 write_proc_mem(pid, bp.addr, &[original])?;
-            } else {
+            } else if !slot.int3_lifted() {
                 write_proc_mem(pid, bp.addr, &[0xCCu8])?;
             }
         }
@@ -3355,7 +3739,9 @@ impl DebugSession {
         write_proc_mem(pid, addr, &[original]).map_err(|e| self.escalate_gone(e))?;
         if !self.active_slot()?.tasks.contains(tid) {
             // The thread that hit it is gone; just re-plant.
-            write_proc_mem(pid, addr, &[0xCCu8]).map_err(|e| self.escalate_gone(e))?;
+            if !self.int3_lifted() {
+                write_proc_mem(pid, addr, &[0xCCu8]).map_err(|e| self.escalate_gone(e))?;
+            }
             return Ok(None);
         }
         // A signal queued for the thread is taken on this step, before the instruction
@@ -3395,7 +3781,7 @@ impl DebugSession {
                 break;
             };
             if threads::report_during_step_off(sig) && t.held.is_none() {
-                t.held = Some(status);
+                t.hold(status);
             } else if threads::pass_silently(sig) && later.is_none() {
                 later = Some(sig);
             } else {
@@ -3422,7 +3808,7 @@ impl DebugSession {
                 // reported, anything else is delivered on resume.
                 if let Some(t) = self.active_slot_mut()?.tasks.get_mut(tid) {
                     if threads::report_during_step_off(sig) && t.held.is_none() {
-                        t.held = Some(status);
+                        t.hold(status);
                     } else if let Some(d) = threads::deliverable(sig) {
                         if let Some(prev) = later.replace(d) {
                             tracing::warn!(
@@ -3443,14 +3829,17 @@ impl DebugSession {
             }
         }
         if let Ok(slot) = self.active_slot_mut() {
+            let lifted = slot.int3_lifted();
             if let Some(bp) = slot.breakpoints.get_mut(&bp_id) {
                 bp.enabled = true;
                 // A thread that ran `exit_group` took the whole process with it.
-                if let Err(e) = write_proc_mem(pid, bp.addr, &[0xCCu8]) {
-                    if is_esrch_anyhow(&e) {
-                        return Ok(Some(self.reap_dying_group(pid, status)));
+                if !lifted {
+                    if let Err(e) = write_proc_mem(pid, bp.addr, &[0xCCu8]) {
+                        if is_esrch_anyhow(&e) {
+                            return Ok(Some(self.reap_dying_group(pid, status)));
+                        }
+                        return Err(self.escalate_gone(e));
                     }
-                    return Err(self.escalate_gone(e));
                 }
             }
         }
@@ -3518,7 +3907,8 @@ impl DebugSession {
                 .get_mut(&bp_id)
                 .map(|bp| bp.enabled = true)
                 .is_some();
-        if rearm {
+        // While a vfork child shares the memory, `end_vfork` plants it.
+        if rearm && !slot.int3_lifted() {
             write_proc_mem(pid, addr, &[0xCCu8]).map_err(|e| self.escalate_gone(e))?;
         }
         self.sync_ir_breakpoints();
@@ -3532,8 +3922,14 @@ impl DebugSession {
     }
 
     /// Resume every stopped task of the active target, delivering pending real signals.
+    /// The leader goes last: once it runs it may `exit_group` straight away, and every
+    /// thread still stopped then is killed before it is resumed.
     fn resume_all_tasks(&mut self) -> Result<()> {
-        let tids = self.active_slot()?.tasks.tids();
+        let leader = self.active_slot()?.pid.as_raw();
+        let mut tids = self.active_slot()?.tasks.tids();
+        // Stable sort on a bool key: `false` (every other thread) before `true` (the
+        // leader), the others keeping their order.
+        tids.sort_by_key(|tid| *tid == leader);
         for tid in tids {
             if self
                 .active_slot()?
@@ -3563,7 +3959,6 @@ impl DebugSession {
     }
 
     fn resume_task(&mut self, tid: i32) -> Result<()> {
-        let leader = self.active_slot()?.pid.as_raw();
         self.note_restart_block(tid);
         let sig = {
             let task = self
@@ -3577,11 +3972,12 @@ impl DebugSession {
         };
         match ptrace::cont(Pid::from_raw(tid), sig) {
             Ok(()) => Ok(()),
-            // A non-leader thread can vanish between its stop and our resume.
-            Err(Errno::ESRCH) if tid != leader => {
-                self.active_slot_mut()?.tasks.remove(tid);
-                Ok(())
-            }
+            // The thread was killed (another thread ran `exit_group`, or a fatal signal)
+            // while in its ptrace stop. It is not gone: it becomes a zombie only we can
+            // reap, and the leader's exit is not reported until it is. Keep it as running
+            // so `wait_any_task` reaps it; that wait drops a non-leader on ECHILD if it
+            // really is gone (ECHILD on the leader is an error).
+            Err(Errno::ESRCH) => Ok(()),
             Err(e) => Err(anyhow!("PTRACE_CONT {tid}: {e}")),
         }
     }
@@ -3606,6 +4002,7 @@ impl DebugSession {
                 ) {
                     Ok(WaitStatus::StillAlive) | Err(Errno::EINTR) => {}
                     Ok(status) => {
+                        self.last_stop_at = (threads::monotonic_ns(), false);
                         if !matches!(status, WaitStatus::Exited(..) | WaitStatus::Signaled(..)) {
                             if let Some(t) = self.active_slot_mut()?.tasks.get_mut(tid) {
                                 t.stopped = true;
@@ -3702,15 +4099,91 @@ impl DebugSession {
             if let (Some(child), Ok(slot)) = (new_task(), self.active_slot_mut()) {
                 slot.tasks.add_new_thread(child);
             }
-        } else if event == libc::PTRACE_EVENT_FORK || event == libc::PTRACE_EVENT_VFORK {
+        } else if event == libc::PTRACE_EVENT_FORK {
             if let Some(child) = new_task() {
                 self.release_fork_child(child);
+            }
+        } else if event == libc::PTRACE_EVENT_VFORK {
+            if let Some(child) = new_task() {
+                self.release_vfork_child(tid, child);
+            }
+        } else if event == libc::PTRACE_EVENT_VFORK_DONE {
+            self.end_vfork(tid);
+        } else if event == libc::PTRACE_EVENT_EXEC {
+            // execve killed every other thread, including any waiting on a vfork
+            // child (they never report VFORK_DONE), and the exec'ing thread took the
+            // leader's tid, so a bare tid in `vforking` can look alive. No vfork child
+            // shares the new image: nothing is lifted any more.
+            if let Ok(slot) = self.active_slot_mut() {
+                slot.vforking.clear();
             }
         }
     }
 
-    /// A forked child starts traced (PTRACE_O_TRACEFORK) with a copy of our int3 bytes
-    /// and debug registers. Put the original bytes back and detach so it runs normally.
+    /// A vfork child (`vfork`, and `posix_spawn`, which glibc's `system` and `popen`
+    /// use) runs in the parent's memory until it execs or exits, so its int3 bytes are
+    /// the parent's. Lift every software breakpoint so the child cannot trap on one,
+    /// let the child go, and re-plant at `PTRACE_EVENT_VFORK_DONE` (`end_vfork`). The
+    /// kernel keeps the vforking thread suspended meanwhile; other threads of the
+    /// parent run without software breakpoints for that short window, as under gdb,
+    /// and nothing plants int3 until then (`int3_lifted`).
+    ///
+    /// Writes go through the stopped child: the leader may be running when another
+    /// thread vforks, and `PTRACE_POKEDATA` (needed for read-only text) only works on a
+    /// task in a ptrace stop.
+    fn release_vfork_child(&mut self, tid: i32, child: i32) {
+        let c = Pid::from_raw(child);
+        let _ = waitpid(c, Some(WaitPidFlag::__WALL));
+        if let Ok(slot) = self.active_slot_mut() {
+            for bp in slot.breakpoints.values() {
+                if let Some(original) = bp.original {
+                    if let Err(e) = write_proc_mem(c, bp.addr, &[original]) {
+                        tracing::warn!(addr = bp.addr, "lift for vfork child: {e:#}");
+                    }
+                }
+                if let Some(hw) = bp.hw_slot {
+                    let _ = clear_hw_breakpoint(c, hw);
+                }
+            }
+            let tasks = &slot.tasks;
+            slot.vforking.retain(|&t| tasks.contains(t));
+            slot.vforking.push(tid);
+        }
+        let _ = ptrace::detach(c, None);
+    }
+
+    /// The vfork child exec'd or exited: once no vfork child shares the memory any
+    /// more, put int3 back on every enabled software breakpoint. The one being stepped
+    /// off (`pending_rearm`) keeps its original byte; the step-off re-plants it. Writes
+    /// go through `tid`, the vforking thread, which is in its VFORK_DONE ptrace stop.
+    fn end_vfork(&mut self, tid: i32) {
+        let Ok(slot) = self.active_slot_mut() else {
+            return;
+        };
+        let Some(at) = slot.vforking.iter().position(|&t| t == tid) else {
+            return;
+        };
+        slot.vforking.remove(at);
+        if slot.int3_lifted() {
+            return;
+        }
+        let t = Pid::from_raw(tid);
+        let stepping_off = slot.pending_rearm.map(|(id, _)| id);
+        for bp in slot.breakpoints.values() {
+            if bp.enabled
+                && matches!(bp.kind, BreakpointKind::Software)
+                && Some(bp.id) != stepping_off
+            {
+                if let Err(e) = write_proc_mem(t, bp.addr, &[0xCCu8]) {
+                    tracing::warn!(addr = bp.addr, "re-plant after vfork: {e:#}");
+                }
+            }
+        }
+    }
+
+    /// A forked child starts traced (PTRACE_O_TRACEFORK) with its own copy of our int3
+    /// bytes and debug registers. Put the original bytes back and detach so it runs
+    /// normally. Not for vfork children, which share the parent's memory.
     fn release_fork_child(&mut self, child: i32) {
         let c = Pid::from_raw(child);
         let _ = waitpid(c, Some(WaitPidFlag::__WALL));
@@ -3754,14 +4227,19 @@ impl DebugSession {
         for tid in to_signal {
             let wchan = read_wchan(leader, tid);
             let r = unsafe { libc::syscall(libc::SYS_tgkill, leader, tid, libc::SIGSTOP) };
+            let failed = (r != 0).then(Errno::last);
             let slot = self.active_slot_mut()?;
-            if r == 0 {
-                if let Some(t) = slot.tasks.get_mut(tid) {
-                    t.sigstop_pending = true;
-                    t.wchan_before_stop = wchan;
+            match failed {
+                None => {
+                    if let Some(t) = slot.tasks.get_mut(tid) {
+                        t.sigstop_pending = true;
+                        t.wchan_before_stop = wchan;
+                    }
                 }
-            } else {
-                slot.tasks.remove(tid);
+                // Exiting: it stays running, so the wait below reaps it (or drops it on
+                // ECHILD). Dropping it unreaped would hide the leader's exit.
+                Some(Errno::ESRCH) => {}
+                Some(_) => slot.tasks.remove(tid),
             }
         }
         let mut nap = Duration::from_micros(50);
@@ -3816,7 +4294,7 @@ impl DebugSession {
                             } else if threads::pass_silently(sig) {
                                 t.deliver = Some(sig);
                             } else if sig != Signal::SIGSTOP {
-                                t.held = Some(status);
+                                t.hold(status);
                             }
                         }
                         if new_thread {
@@ -3829,6 +4307,12 @@ impl DebugSession {
                         }
                     }
                 }
+            }
+            // The thread that reported (`except`) and those already stopped are killed in
+            // their ptrace stop if another thread runs `exit_group` meanwhile: reap them,
+            // or the leader's exit is never reported.
+            if let Some(gone) = self.reap_stopped_deaths(None)? {
+                return Ok(Some(gone));
             }
             if deadline.is_some_and(|d| Instant::now() >= d) {
                 return Ok(None);
@@ -3868,12 +4352,10 @@ impl DebugSession {
         ptrace::step(t, deliver)
             .map_err(|e| self.escalate_gone(anyhow!("PTRACE_SINGLESTEP: {e}")))?;
         loop {
-            let status = loop {
-                match waitpid(t, Some(WaitPidFlag::__WALL)) {
-                    Err(Errno::EINTR) => continue,
-                    Ok(s) => break s,
-                    Err(e) => return Err(self.escalate_gone(anyhow!("waitpid {tid}: {e}"))),
-                }
+            let status = match self.wait_step(tid)? {
+                Ok(s) => s,
+                // The process went down without the stepped thread reporting.
+                Err(gone) => return Ok(gone),
             };
             match status {
                 WaitStatus::PtraceEvent(_, _, event) => {
@@ -3898,6 +4380,67 @@ impl DebugSession {
             ptrace::step(t, None)
                 .map_err(|e| self.escalate_gone(anyhow!("PTRACE_SINGLESTEP: {e}")))?;
         }
+    }
+
+    /// Wait for the stepped thread `tid` to report. Not a blocking wait on `tid` alone: if
+    /// the step runs `exit_group`, the other (stopped) threads are killed in their ptrace
+    /// stop and the leader's exit is only reported once they are reaped, so they are
+    /// polled too. `Err(status)` is the leader's exit when the leader is not `tid`.
+    fn wait_step(&mut self, tid: i32) -> Result<std::result::Result<WaitStatus, WaitStatus>> {
+        let t = Pid::from_raw(tid);
+        let mut nap = Duration::from_micros(5);
+        loop {
+            match waitpid(t, Some(WaitPidFlag::__WALL | WaitPidFlag::WNOHANG)) {
+                Ok(WaitStatus::StillAlive) | Err(Errno::EINTR) => {}
+                Ok(s) => return Ok(Ok(s)),
+                Err(e) => return Err(self.escalate_gone(anyhow!("waitpid {tid}: {e}"))),
+            }
+            if let Some(gone) = self.reap_stopped_deaths(Some(tid))? {
+                return Ok(Err(gone));
+            }
+            std::thread::sleep(nap);
+            nap = (nap * 2).min(Duration::from_millis(1));
+        }
+    }
+
+    /// Reap tasks in a (reported) ptrace stop that have since died: `exit_group` or a
+    /// fatal signal kills them in that stop, and they become zombies only we can reap.
+    /// Reaped threads leave the table; the leader's own exit is returned. A stopped task
+    /// has no further stop to report, so none is consumed here.
+    fn reap_stopped_deaths(&mut self, skip: Option<i32>) -> Result<Option<WaitStatus>> {
+        let slot = self.active_slot()?;
+        let leader = slot.pid.as_raw();
+        let stopped: Vec<i32> = slot
+            .tasks
+            .tids()
+            .into_iter()
+            .filter(|tid| Some(*tid) != skip && slot.tasks.get(*tid).is_some_and(|t| t.stopped))
+            .collect();
+        for tid in stopped {
+            match waitpid(
+                Pid::from_raw(tid),
+                Some(WaitPidFlag::__WALL | WaitPidFlag::WNOHANG),
+            ) {
+                Ok(s @ (WaitStatus::Exited(..) | WaitStatus::Signaled(..))) => {
+                    if tid == leader {
+                        return Ok(Some(s));
+                    }
+                    self.active_slot_mut()?.tasks.remove(tid);
+                }
+                Ok(WaitStatus::StillAlive) | Err(Errno::EINTR) => {}
+                Ok(s) => {
+                    // Not expected from a stopped task; keep it rather than lose it.
+                    if let Some(t) = self.active_slot_mut()?.tasks.get_mut(tid) {
+                        t.held.get_or_insert(s);
+                    }
+                }
+                Err(Errno::ECHILD) if tid != leader => {
+                    self.active_slot_mut()?.tasks.remove(tid);
+                }
+                Err(_) => {}
+            }
+        }
+        Ok(None)
     }
 
     /// Stop reason for an exited or killed process; forgets the target.
@@ -4712,6 +5255,29 @@ fn read_proc_mem(pid: Pid, addr: u64, buf: &mut [u8]) -> Result<()> {
     Ok(())
 }
 
+/// Explain a refused `PTRACE_ATTACH`. Under Yama `ptrace_scope=1` (Docker Desktop's
+/// VM, Ubuntu) a tracer without `CAP_SYS_PTRACE` may only attach to its own
+/// descendants, and the sandbox runs `petard-control` with no effective capabilities.
+/// Processes the agent starts from its terminal are children of `petard-host`.
+fn attach_error(pid: i32, e: Errno) -> anyhow::Error {
+    if e != Errno::EPERM {
+        return anyhow!("ptrace attach {pid}: {e}");
+    }
+    let scope = fs::read_to_string("/proc/sys/kernel/yama/ptrace_scope")
+        .map(|s| s.trim().to_string())
+        .unwrap_or_else(|_| "unknown".into());
+    anyhow!(
+        concat!(
+            "ptrace attach {pid}: EPERM. Yama ptrace_scope={scope}: petard-control may only ",
+            "attach to processes it started, and processes started from the terminal are ",
+            "not its descendants. Start the program with `launch` instead (it is traced ",
+            "from its first instruction)."
+        ),
+        pid = pid,
+        scope = scope
+    )
+}
+
 fn write_proc_mem(pid: Pid, addr: u64, data: &[u8]) -> Result<()> {
     let local = IoSlice::new(data);
     let remote = nix::sys::uio::RemoteIoVec {
@@ -5048,6 +5614,134 @@ pub(crate) mod tests {
         }
     }
 
+    /// Targets are ordinary programs: POSIX timers, sigwait, SysV/POSIX IPC, thread
+    /// pinning, memfd, inotify, signalfd and their own seccomp filters must not fail
+    /// with an EPERM the sandbox caused. Namespaces stay closed: `clone` is allowed
+    /// only without namespace flags (Docker's mask) and `clone3`, whose flags seccomp
+    /// cannot read, returns ENOSYS so glibc falls back to `clone`.
+    #[test]
+    fn ptrace_seccomp_profile_runs_ordinary_targets_and_blocks_namespaces() {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../seccomp/ptrace.json");
+        let profile: Value = serde_json::from_str(&fs::read_to_string(path).unwrap()).unwrap();
+        let rules = profile["syscalls"].as_array().unwrap();
+        let unconditional: Vec<&str> = rules
+            .iter()
+            .filter(|r| r["action"] == "SCMP_ACT_ALLOW" && r.get("args").is_none())
+            .flat_map(|r| r["names"].as_array().unwrap().iter())
+            .filter_map(Value::as_str)
+            .collect();
+        for syscall in [
+            "timer_create",
+            "setitimer",
+            "rt_sigtimedwait",
+            "getrusage",
+            "times",
+            "msync",
+            "shmget",
+            "semget",
+            "mq_open",
+            "sched_setaffinity",
+            "memfd_create",
+            "membarrier",
+            "seccomp",
+            "pidfd_open",
+            "signalfd4",
+            "inotify_init1",
+            "close_range",
+            "shutdown",
+            "readv",
+            "preadv2",
+            "fsetxattr",
+            "mbind",
+            "pkey_mprotect",
+        ] {
+            assert!(
+                unconditional.contains(&syscall),
+                "{syscall} missing from ptrace.json"
+            );
+        }
+        for blocked in [
+            "clone",
+            "clone3",
+            "unshare",
+            "setns",
+            "mount",
+            "personality",
+        ] {
+            assert!(
+                !unconditional.contains(&blocked),
+                "{blocked} must not be allowed unconditionally"
+            );
+        }
+        let rule = |name: &'static str| -> Vec<&Value> {
+            rules
+                .iter()
+                .filter(|r| r["names"].as_array().unwrap().iter().any(|n| n == name))
+                .collect()
+        };
+        let clone = rule("clone");
+        assert_eq!(clone.len(), 1);
+        assert_eq!(clone[0]["args"][0]["op"], "SCMP_CMP_MASKED_EQ");
+        let ns_flags = libc::CLONE_NEWNS
+            | libc::CLONE_NEWCGROUP
+            | libc::CLONE_NEWUTS
+            | libc::CLONE_NEWIPC
+            | libc::CLONE_NEWUSER
+            | libc::CLONE_NEWPID
+            | libc::CLONE_NEWNET;
+        assert_eq!(clone[0]["args"][0]["value"], ns_flags as u64);
+        assert_eq!(clone[0]["args"][0]["valueTwo"], 0);
+        let clone3 = rule("clone3");
+        assert_eq!(clone3.len(), 1);
+        assert_eq!(clone3[0]["action"], "SCMP_ACT_ERRNO");
+        assert_eq!(clone3[0]["errnoRet"], libc::ENOSYS);
+        // ASLR off for reproducible launches (`setarch -R`, gdb's disable-randomization).
+        let personality: Vec<u64> = rule("personality")
+            .iter()
+            .map(|r| r["args"][0]["value"].as_u64().unwrap())
+            .collect();
+        assert!(personality.contains(&(libc::ADDR_NO_RANDOMIZE as u64)));
+        assert!(personality.contains(&0xffff_ffff), "query form");
+    }
+
+    /// The profile allows only exact personas, so a tracer thread with `PER_LINUX32`
+    /// (0x8) cannot add `ADDR_NO_RANDOMIZE`: the launch still runs and says why.
+    #[test]
+    fn refused_personality_is_reported_and_the_launch_goes_on() {
+        let _serial = crate::tracer::TEST_SERIAL.blocking_lock();
+        let seccomp_filtered = fs::read_to_string("/proc/self/status")
+            .unwrap()
+            .lines()
+            .any(|l| l.split_whitespace().collect::<Vec<_>>() == ["Seccomp:", "2"]);
+        // Persona is per thread: only this thread's children inherit it.
+        let result = std::thread::spawn(|| {
+            const PER_LINUX32: libc::c_ulong = 0x8;
+            // SAFETY: changes this short-lived thread's own persona.
+            assert_ne!(unsafe { libc::personality(PER_LINUX32) }, -1);
+            let mut s = DebugSession::new();
+            let out = s
+                .launch("/bin/true", &[], &HashMap::new(), None, false)
+                .expect("launch goes on");
+            let _ = s.reset();
+            out
+        })
+        .join()
+        .unwrap();
+        if seccomp_filtered {
+            assert_eq!(result["aslr_disabled"], false, "{result}");
+            assert_eq!(result["personality"], "0x8", "{result}");
+            let err = result["aslr_error"].as_str().unwrap_or_default();
+            assert!(
+                err.contains("personality(0x40008) refused for inherited persona 0x8: EPERM"),
+                "{result}"
+            );
+            assert_eq!(result["warnings"][0], err, "{result}");
+        } else {
+            assert_eq!(result["aslr_disabled"], true, "{result}");
+            assert_eq!(result["personality"], "0x40008", "{result}");
+        }
+    }
+
     /// Owns a `DebugSession` on one thread: Linux only accepts ptrace requests
     /// from the tracer thread, while interrupts may come from anywhere.
     pub(crate) struct Owner {
@@ -5066,7 +5760,7 @@ pub(crate) mod tests {
                 let mut s = DebugSession::new();
                 let args = ["-c".to_string(), "while :; do :; done".to_string()];
                 let pid = s
-                    .launch("/bin/sh", &args, &HashMap::new(), None)
+                    .launch("/bin/sh", &args, &HashMap::new(), None, false)
                     .expect("launch")["pid"]
                     .as_i64()
                     .unwrap() as i32;
