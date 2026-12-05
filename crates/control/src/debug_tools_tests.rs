@@ -1603,6 +1603,67 @@ async fn frame_locals_reads_parameters_and_locals_in_every_frame() {
     assert!(text(&libc["note"]).starts_with("no variables"), "{libc}");
 }
 
+/// `calls_bye` ends in a call to the noreturn `bye`, so its return address is past its end.
+const NORETURN_FIXTURE: &str = "#include <stdlib.h>\n\
+__attribute__((noreturn, noinline)) void bye(int v) { exit(v); }\n\
+__attribute__((noinline)) void calls_bye(int v) {\n\
+    bye(v);\n\
+}\n\
+int next_fn(int v) { return v + 1; }\n\
+int main(int argc, char **argv) {\n\
+    (void)argv;\n\
+    calls_bye(argc + 2);\n\
+    return next_fn(argc);\n\
+}\n";
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn caller_frame_after_a_noreturn_call_names_the_caller() {
+    // #519: the caller frame's symbol comes from the call (pc - 1), not from the return
+    // address, which is the next function at -O0 and no symbol at -O2.
+    let _serial = crate::tracer::TEST_SERIAL.lock().await;
+    for opt in ["-O0", "-O2"] {
+        let base = scratch(&format!("debug-noreturn{opt}"));
+        let workspace = base.join("workspace");
+        let root = workspace.join("projects").join("p1");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(root.join("noreturn.c"), NORETURN_FIXTURE).unwrap();
+        let status = std::process::Command::new("gcc")
+            .args([opt, "-g", "-o", "noreturn", "noreturn.c"])
+            .current_dir(&root)
+            .status()
+            .expect("gcc available (run in the Docker test container)");
+        assert!(status.success());
+        let state = Arc::new(Mutex::new(AppState::new(workspace, base.join("review"))));
+        tool(
+            &state,
+            "launch",
+            json!({ "binary": "noreturn", "cwd": root.display().to_string() }),
+        )
+        .await;
+        tool(&state, "set_breakpoint", json!({ "addr": "bye" })).await;
+        let stop = cont(&state).await;
+        assert_eq!(stop["stop_reason"]["kind"], "breakpoint", "{opt}: {stop}");
+
+        let bt = tool(&state, "backtrace", json!({ "detail": true })).await;
+        let caller = &bt["frames"][1];
+        let ret = caller["pc"].as_u64().unwrap();
+        let offset = ret - symbol_addr(&state, "calls_bye").await;
+        let label = text(&caller["label"]);
+        assert!(
+            label.starts_with(&format!("calls_bye+0x{offset:x} ("))
+                && label.ends_with("noreturn.c:4)"),
+            "{opt}: {bt}"
+        );
+        assert_eq!(caller["symbol"], "calls_bye", "{opt}: {bt}");
+
+        let locals = tool(&state, "frame_locals", json!({ "frame": 1 })).await;
+        assert_eq!(locals["function"], "calls_bye", "{opt}: {locals}");
+        assert_eq!(text(&locals["label"]), label, "{opt}: {locals}");
+        assert_eq!(locals["call_line"], true, "{opt}: {locals}");
+        tool(&state, "stop", json!({})).await;
+    }
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn frame_locals_names_an_optimized_out_of_line_instance() {
     // At -O2 gcc inlines `twice` into main and keeps an out-of-line copy for the call
