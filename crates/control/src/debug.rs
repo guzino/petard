@@ -58,6 +58,10 @@ pub struct StopReason {
     /// during this continue; details via `hit_summary`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub logged: Option<Value>,
+    /// Hint linking a crash to the debugger, e.g. a software breakpoint planted inside
+    /// the faulting instruction.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
 }
 
 /// Bounded record of logging-breakpoint hits for one launch or attach (#319): a new
@@ -119,6 +123,63 @@ fn hand_back_at_cap(mut reason: StopReason) -> (StopReason, Option<u64>) {
     reason.watch = None;
     let resumed = reason.breakpoint_id.take();
     (reason, resumed)
+}
+
+/// Sanitizer option variables whose `detect_leaks` `launch` defaults to 0 (#473).
+const LEAK_OPTION_VARS: [&str; 2] = ["ASAN_OPTIONS", "LSAN_OPTIONS"];
+
+/// LeakSanitizer stops the world with its own ptrace, which fails while Petard is the
+/// tracer, so an ASan target would end in a fatal LSan error instead of its real exit.
+/// For each of `LEAK_OPTION_VARS` (the caller's `env`, else `inherited`): unset gets
+/// `detect_leaks=0`, set without `detect_leaks` gets `:detect_leaks=0` appended, and an
+/// explicit `detect_leaks` is kept. An explicit `detect_leaks=1` adds a warning and leaves
+/// the other variable alone, since a default there would override the caller's choice.
+/// Returns only the variables Petard set or changed, with their full new values.
+fn sanitizer_env_defaults(
+    env: &HashMap<String, String>,
+    inherited: impl Fn(&str) -> Option<String>,
+) -> (BTreeMap<String, String>, Vec<String>) {
+    let effective: Vec<(&str, Option<String>)> = LEAK_OPTION_VARS
+        .iter()
+        .map(|key| (*key, env.get(*key).cloned().or_else(|| inherited(key))))
+        .collect();
+    let enabled: Vec<&str> = effective
+        .iter()
+        .filter(|(_, v)| v.as_deref().and_then(detect_leaks_flag) == Some(true))
+        .map(|(key, _)| *key)
+        .collect();
+    if !enabled.is_empty() {
+        let warning = format!(
+            "{} sets detect_leaks=1: LeakSanitizer fails under ptrace; expect a fatal LSan error at exit",
+            enabled.join(" and ")
+        );
+        return (BTreeMap::new(), vec![warning]);
+    }
+    let mut defaults = BTreeMap::new();
+    for (key, value) in effective {
+        let merged = match value.as_deref() {
+            None | Some("") => "detect_leaks=0".to_string(),
+            Some(v) if detect_leaks_flag(v).is_some() => continue,
+            Some(v) => format!("{v}:detect_leaks=0"),
+        };
+        defaults.insert(key.to_string(), merged);
+    }
+    (defaults, Vec::new())
+}
+
+/// The last `detect_leaks` value in a sanitizer options string, if any. Sanitizers split
+/// options on `:`, `,` and whitespace and read 1/true/yes as on.
+fn detect_leaks_flag(options: &str) -> Option<bool> {
+    options
+        .split(|c: char| c == ':' || c == ',' || c.is_whitespace())
+        .filter_map(|o| o.strip_prefix("detect_leaks="))
+        .next_back()
+        .map(|v| {
+            matches!(
+                v.trim_matches(|c| c == '"' || c == '\''),
+                "1" | "true" | "yes"
+            )
+        })
 }
 
 /// x86_64 debug-register hardware breakpoint capacity (DR0..DR3).
@@ -189,6 +250,8 @@ struct TargetSlot {
     tasks: Tasks,
     /// stdout/stderr of a launched target (attach has none).
     output: Option<Arc<OutputCapture>>,
+    /// Environment variables `launch` set or changed (sanitizer defaults, #473).
+    env_defaults: BTreeMap<String, String>,
 }
 
 /// Human interrupt for a target that is inside `PTRACE_CONT`.
@@ -520,6 +583,7 @@ impl DebugSession {
             );
         }
         let binary = resolved.to_string_lossy().into_owned();
+        let (env_defaults, warnings) = sanitizer_env_defaults(env, |k| std::env::var(k).ok());
 
         // Use Command::pre_exec (runs in the child after fork) so we never
         // call fork() directly from the multithreaded tokio runtime.
@@ -528,7 +592,8 @@ impl DebugSession {
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
-            .envs(env.iter().map(|(k, v)| (k.as_str(), v.as_str())));
+            .envs(env.iter().map(|(k, v)| (k.as_str(), v.as_str())))
+            .envs(env_defaults.iter().map(|(k, v)| (k.as_str(), v.as_str())));
         if let Some(dir) = cwd {
             cmd.current_dir(dir);
         }
@@ -580,6 +645,7 @@ impl DebugSession {
                 pending_rearm: None,
                 tasks: Tasks::new(raw),
                 output: Some(Arc::clone(&output)),
+                env_defaults: env_defaults.clone(),
             },
         );
         self.last_output = Some((raw, output));
@@ -590,14 +656,19 @@ impl DebugSession {
         let maps = self.maps().map_err(|e| self.escalate_gone(e))?;
         self.sync_ir_maps(&maps, &process_id);
         let _ = self.refresh_threads_ir(&process_id);
-        Ok(serde_json::json!({
+        let mut result = serde_json::json!({
             "pid": raw,
             "binary": binary,
             "cwd": cwd.map(|d| d.display().to_string()),
             "maps": maps,
             "active_pid": raw,
             "target_count": self.targets.len(),
-        }))
+            "env_defaults": env_defaults,
+        });
+        if !warnings.is_empty() {
+            result["warnings"] = serde_json::json!(warnings);
+        }
+        Ok(result)
     }
 
     pub fn attach(&mut self, pid: i32) -> Result<serde_json::Value> {
@@ -663,6 +734,7 @@ impl DebugSession {
                 pending_rearm: None,
                 tasks,
                 output: None,
+                env_defaults: BTreeMap::new(),
             },
         );
         self.active_pid = Some(pid);
@@ -1160,7 +1232,8 @@ impl DebugSession {
     }
 
     /// Like [`Self::set_breakpoint_kind`], with the watch length and the resolved
-    /// `symbol+off (file:line)` of `addr` in the result.
+    /// `symbol+off (file:line)` of `addr` in the result. A software breakpoint inside an
+    /// instruction is refused unless `force`; a hardware one there only warns.
     pub fn set_breakpoint(
         &mut self,
         addr: u64,
@@ -1168,6 +1241,7 @@ impl DebugSession {
         len: Option<u8>,
         condition: Option<&str>,
         log: bool,
+        force: bool,
     ) -> Result<serde_json::Value> {
         if let Some(cond) = condition {
             // Reject a malformed condition now, not at the first hit.
@@ -1184,7 +1258,35 @@ impl DebugSession {
                 };
                 self.set_watchpoint(addr, rw, len.unwrap_or(8))?
             }
-            _ => self.set_breakpoint_kind(addr, kind)?,
+            k => {
+                let software = matches!(k, "software" | "soft" | "");
+                let boundary = self.instruction_boundary(addr);
+                if let InstructionBoundary::Inside(why) = &boundary {
+                    if software && !force {
+                        bail!(
+                            "{why}. Pass force: true to plant anyway; if this function embeds data in .text, check with disassemble and pass force."
+                        );
+                    }
+                }
+                let mut out = self.set_breakpoint_kind(addr, kind)?;
+                match boundary {
+                    InstructionBoundary::Starts => {}
+                    InstructionBoundary::Inside(why) if software => {
+                        out["warning"] = serde_json::json!(format!(
+                            "{why}; planted with force: executing it runs a corrupted instruction"
+                        ));
+                    }
+                    InstructionBoundary::Inside(why) => {
+                        out["warning"] = serde_json::json!(format!(
+                            "{why}; a hardware execute breakpoint there never fires"
+                        ));
+                    }
+                    InstructionBoundary::Unchecked(reason) => {
+                        out["boundary_check"] = serde_json::json!(format!("skipped: {reason}"));
+                    }
+                }
+                out
+            }
         };
         if let Some(label) = self.resolver().ok().and_then(|r| r.label(addr)) {
             out["location"] = serde_json::json!(label);
@@ -1203,6 +1305,113 @@ impl DebugSession {
             }
         }
         Ok(out)
+    }
+
+    /// Whether `addr` starts an instruction. Symbol starts and DWARF line-table rows are
+    /// known starts; otherwise the function is decoded linearly from the nearest known
+    /// start below `addr`, so data embedded in `.text` only misleads the sweep up to the
+    /// next line row. `force` covers what is left.
+    fn instruction_boundary(&mut self, addr: u64) -> InstructionBoundary {
+        const MAX_FUNCTION: u64 = 64 * 1024;
+        let Ok(resolver) = self.resolver() else {
+            return InstructionBoundary::Unchecked("no symbols for the target");
+        };
+        let known = resolver.known_insn_start_at_or_before(addr);
+        if known == Some(addr) {
+            return InstructionBoundary::Starts;
+        }
+        let Some((start, size)) = resolver.function_bounds(addr) else {
+            return InstructionBoundary::Unchecked("no sized symbol covers this address");
+        };
+        if size > MAX_FUNCTION {
+            return InstructionBoundary::Unchecked("the covering function is over 64 KiB");
+        }
+        let sweep_from = known.filter(|&k| k >= start).unwrap_or(start);
+        let window = (addr - sweep_from) as usize + crate::disasm::MAX_INSN_LEN;
+        let Ok(bytes) = self.read_code_unpatched(sweep_from, window) else {
+            return InstructionBoundary::Unchecked("the covering function is not readable");
+        };
+        let insns = crate::disasm::decode(&bytes, sweep_from, usize::MAX);
+        let Some(i) = insns
+            .iter()
+            .position(|i| i.addr + i.bytes.len() as u64 > addr)
+        else {
+            return InstructionBoundary::Unchecked("decoding stopped before this address");
+        };
+        let insn = &insns[i];
+        if insn.addr == addr {
+            return InstructionBoundary::Starts;
+        }
+        let at = |a: u64| match resolver.locate(a) {
+            Some(l) => match l.symbol {
+                Some(sym) if l.offset == 0 => sym,
+                Some(sym) => format!("{sym}+0x{:x}", l.offset),
+                None => format!("0x{a:x}"),
+            },
+            None => format!("0x{a:x}"),
+        };
+        let next = insn.addr + insn.bytes.len() as u64;
+        InstructionBoundary::Inside(format!(
+            "0x{addr:x} ({}) is inside the instruction at {} ({}, {} bytes); nearest boundaries: {}, {}",
+            at(addr),
+            at(insn.addr),
+            insn.text,
+            insn.bytes.len(),
+            at(insn.addr),
+            at(next),
+        ))
+    }
+
+    /// Target code at `[addr, addr + len)` up to the first unreadable byte, with planted
+    /// int3s read back as the original bytes.
+    fn read_code_unpatched(&mut self, addr: u64, len: usize) -> Result<Vec<u8>> {
+        let pid = self.require_live_pid()?;
+        let shadow: BTreeMap<u64, u8> = self
+            .active_slot()?
+            .breakpoints
+            .values()
+            .filter_map(|bp| Some((bp.addr, bp.original?)))
+            .collect();
+        let regions = memory::read_regions(pid.as_raw())?;
+        let chunk = crate::memory::source::ProcPtraceSource::read(
+            pid.as_raw(),
+            addr,
+            len,
+            &regions,
+            &shadow,
+        );
+        let readable = chunk
+            .holes
+            .iter()
+            .map(|h| h.addr.saturating_sub(addr) as usize)
+            .min()
+            .unwrap_or(chunk.bytes.len())
+            .min(chunk.bytes.len());
+        let mut bytes = chunk.bytes;
+        bytes.truncate(readable);
+        Ok(bytes)
+    }
+
+    /// For a crash: a planted software breakpoint inside (not at the start of) the
+    /// instruction at the faulting pc, whose int3 is the likely cause.
+    fn breakpoint_inside_faulting_insn(&mut self, tid: Pid) -> Option<String> {
+        let rip = get_user_regs(tid).ok()?.get("rip")?.as_u64()?;
+        let bytes = self
+            .read_code_unpatched(rip, crate::disasm::MAX_INSN_LEN)
+            .ok()?;
+        let insn = crate::disasm::decode(&bytes, rip, 1).into_iter().next()?;
+        let end = rip + insn.bytes.len() as u64;
+        let bp = self.active_slot().ok()?.breakpoints.values().find(|bp| {
+            bp.enabled
+                && matches!(bp.kind, BreakpointKind::Software)
+                && bp.addr > rip
+                && bp.addr < end
+        })?;
+        Some(format!(
+            "the faulting instruction contains software breakpoint {} at +0x{:x}; its 0xCC changed this instruction",
+            bp.id,
+            bp.addr - rip
+        ))
     }
 
     /// After a breakpoint/watchpoint stop: stop for the agent, or (false condition /
@@ -1659,7 +1868,8 @@ impl DebugSession {
     }
 
     /// Address argument → runtime address: an integer, or a string holding a number,
-    /// `symbol`, `symbol+off`, `module!symbol` or `file:line`.
+    /// `symbol`, `symbol+off`, `module!symbol`, `file:line`, or a register expression
+    /// (`$rip`, `$rsp+0x20`, `*(u64)$rsp`) over frame 0 of the current thread.
     pub fn resolve_addr(&mut self, v: &Value) -> Result<u64> {
         if let Some(n) = v.as_u64() {
             return Ok(n);
@@ -1670,7 +1880,22 @@ impl DebugSession {
         let resolver = self
             .resolver()
             .context("resolving a symbolic address needs a live target")?;
-        resolver.resolve(v)
+        let symbolic = resolver.resolve(v);
+        // Symbols win, so a symbol named like a register (`rip`) still resolves; only an
+        // explicit `$` or a load switches to the expression evaluator.
+        let expr = match v.as_str() {
+            Some(s) if symbolic.is_err() && (s.contains('$') || s.contains("*(")) => s.trim(),
+            _ => return symbolic,
+        };
+        let evaluated = self.evaluate(expr).map_err(|e| {
+            anyhow!(
+                "unknown symbol or expression `{expr}` ({e}): use a symbol, symbol+off, \
+                 file:line, 0x.., or a register expression like $rsp+0x20"
+            )
+        })?;
+        evaluated["value"]
+            .as_u64()
+            .ok_or_else(|| anyhow!("expression `{expr}` has no integer value"))
     }
 
     /// `lookup_symbol`: an address → its symbol and line; a name, `symbol+off` or
@@ -1698,10 +1923,11 @@ impl DebugSession {
     /// `disassemble` (#311): decode `count` instructions from `addr`, or every instruction in
     /// the next `byte_len` bytes. Software breakpoints are masked back to their original byte
     /// and flagged; each instruction carries `symbol+offset`, a source line where it changes,
-    /// and its branch target's symbol.
+    /// and its branch target's symbol. Without `addr` (#476) it starts a few instructions
+    /// before the current pc, so the flagged pc row has context.
     pub fn disassemble(
         &mut self,
-        addr: u64,
+        addr: Option<u64>,
         count: usize,
         byte_len: Option<usize>,
     ) -> Result<serde_json::Value> {
@@ -1720,6 +1946,17 @@ impl DebugSession {
                 bp_ids.insert(bp.addr, bp.id);
             }
         }
+        let regions = memory::read_regions(pid.as_raw())?;
+        let pc = self
+            .current_tid()
+            .ok()
+            .and_then(|tid| get_user_regs(tid).ok())
+            .and_then(|r| r.get("rip").and_then(Value::as_u64));
+        let addr = match (addr, pc) {
+            (Some(a), _) => a,
+            (None, Some(pc)) => self.lead_in_before_pc(pid, pc, &regions, &shadow)?,
+            (None, None) => bail!("no current pc to disassemble at; pass addr"),
+        };
         let (max, window) = match byte_len {
             Some(n) => (MAX_INSNS, n.clamp(1, MAX_BYTES)),
             None => {
@@ -1729,7 +1966,6 @@ impl DebugSession {
         };
         // Never past the top of the address space.
         let window = window.min((u64::MAX - addr).max(1) as usize);
-        let regions = memory::read_regions(pid.as_raw())?;
         let chunk = crate::memory::source::ProcPtraceSource::read(
             pid.as_raw(),
             addr,
@@ -1749,11 +1985,6 @@ impl DebugSession {
             bail!("0x{addr:x} is not readable in pid {}", pid.as_raw());
         }
         let insns = crate::disasm::decode(&chunk.bytes[..readable], addr, max);
-        let pc = self
-            .current_tid()
-            .ok()
-            .and_then(|tid| get_user_regs(tid).ok())
-            .and_then(|r| r.get("rip").and_then(Value::as_u64));
         let resolver = self.resolver()?;
         let mut last_line: Option<(Option<String>, Option<u32>)> = None;
         let mut out = Vec::with_capacity(insns.len());
@@ -1840,6 +2071,48 @@ impl DebugSession {
         }))
     }
 
+    /// Start of the default `disassemble` window: a few instructions before `pc`, found by
+    /// decoding from the containing symbol's start so the boundaries are real. Falls back to
+    /// `pc` itself without a symbol, past a long function prefix, or when decoding from the
+    /// symbol does not land on `pc`.
+    fn lead_in_before_pc(
+        &mut self,
+        pid: Pid,
+        pc: u64,
+        regions: &[memory::MemRegion],
+        shadow: &std::collections::BTreeMap<u64, u8>,
+    ) -> Result<u64> {
+        const LEAD_INSNS: usize = 4;
+        const MAX_SCAN: u64 = 4096;
+        let Some(offset) = self
+            .resolver()?
+            .locate(pc)
+            .filter(|l| l.symbol.is_some() && l.offset > 0 && l.offset <= MAX_SCAN)
+            .map(|l| l.offset)
+        else {
+            return Ok(pc);
+        };
+        let start = pc - offset;
+        let chunk = crate::memory::source::ProcPtraceSource::read(
+            pid.as_raw(),
+            start,
+            offset as usize,
+            regions,
+            shadow,
+        );
+        if !chunk.holes.is_empty() {
+            return Ok(pc);
+        }
+        let insns = crate::disasm::decode(&chunk.bytes, start, usize::MAX);
+        let lands_on_pc = insns
+            .last()
+            .is_some_and(|i| i.addr + i.bytes.len() as u64 == pc);
+        if !lands_on_pc {
+            return Ok(pc);
+        }
+        Ok(insns[insns.len().saturating_sub(LEAD_INSNS)].addr)
+    }
+
     /// Unwind the active thread's stack: `.eh_frame` rules where the module has them,
     /// frame pointers otherwise.
     ///
@@ -1862,16 +2135,7 @@ impl DebugSession {
         let mut how = "registers";
         let mut end = "max_frames";
         for depth in 0..max_frames.clamp(1, 256) {
-            let mut loc = resolver.locate(pc);
-            // Caller frames: the return address is past the call, so its line can be the
-            // next statement; report the line of the call instead (pc - 1).
-            if depth > 0 {
-                if let (Some(l), Some(call)) = (loc.as_mut(), resolver.locate(pc.saturating_sub(1)))
-                {
-                    l.file = call.file;
-                    l.line = call.line;
-                }
-            }
+            let loc = resolver.locate_frame(pc, depth);
             if !detail {
                 let label = loc.as_ref().map_or_else(|| "??".to_string(), |l| l.label());
                 frames.push(serde_json::json!(format!("#{depth} 0x{pc:x} {label}")));
@@ -1974,14 +2238,16 @@ impl DebugSession {
             Ok(scope) => scope,
             // A frame in a library without DWARF (libc's start code): name it, list nothing.
             Err(e) => {
-                return Ok(serde_json::json!({
+                let mut out = serde_json::json!({
                     "frame": frame,
                     "pc_hex": format!("0x{pc:x}"),
-                    "label": resolver.locate(pc).map(|l| l.label()),
+                    "label": resolver.locate_frame(pc, frame).map(|l| l.label()),
                     "var_count": 0,
                     "vars": [],
                     "note": format!("no variables: {e:#}"),
-                }));
+                });
+                mark_call_line(&mut out, frame);
+                return Ok(out);
             }
         };
         // Stopped on a function's first instructions (a breakpoint on its name): the
@@ -2123,7 +2389,7 @@ impl DebugSession {
                 }
             })
             .collect();
-        let loc = resolver.locate(pc);
+        let loc = resolver.locate_frame(pc, frame);
         let mut out = serde_json::json!({
             "frame": frame,
             "pc_hex": format!("0x{pc:x}"),
@@ -2133,6 +2399,7 @@ impl DebugSession {
             "var_count": total,
             "vars": vars,
         });
+        mark_call_line(&mut out, frame);
         if in_prologue {
             let body = scope.body_start.map(|b| b.wrapping_add(bias));
             out["in_prologue"] = serde_json::json!(true);
@@ -2466,30 +2733,45 @@ impl DebugSession {
         self.ir.delta_since(since_version)
     }
 
-    /// JIT / dynamic-language hints from maps + binary path.
+    /// JIT / dynamic-language hints from the binary path, maps and loaded symbols.
     pub fn runtime_info(&mut self) -> Result<serde_json::Value> {
         let pid = self.require_live_pid()?;
         let maps = parse_maps(pid.as_raw()).map_err(|e| self.escalate_gone(e))?;
+        let binary = self
+            .active_slot()
+            .ok()
+            .and_then(|s| s.binary.clone())
+            .unwrap_or_default();
+        let resolver = self.resolver().ok();
+        let has_symbol = |name: &str| resolver.as_ref().is_some_and(|r| r.has_symbol(name));
+        let (hints, evidence) = runtime_language_hints(&binary, &maps, &has_symbol);
+        let go_version = if hints.iter().any(|h| h == "go") {
+            resolver
+                .as_ref()
+                .and_then(|r| r.resolve_str("runtime.buildVersion").ok())
+                .and_then(|addr| read_go_version(pid, addr))
+        } else {
+            None
+        };
+        let luajit = hints.iter().any(|h| h == "luajit");
         let jit_regions: Vec<_> = maps
             .iter()
             .filter(|m| m.perms.contains('x') && (m.path.is_empty() || m.path == "[anon]"))
             .map(|m| {
-                serde_json::json!({
+                let mut region = serde_json::json!({
                     "start": m.start,
                     "end": m.end,
                     "start_hex": format!("0x{:x}", m.start),
                     "end_hex": format!("0x{:x}", m.end),
                     "perms": m.perms,
                     "path": m.path,
-                })
+                });
+                if luajit && m.perms.starts_with("r-x") {
+                    region["tag"] = "luajit_mcode_candidate".into();
+                }
+                region
             })
             .collect();
-        let binary = self
-            .active_slot()
-            .ok()
-            .and_then(|s| s.binary.clone())
-            .unwrap_or_default();
-        let hints = runtime_language_hints(&binary, &maps);
         let process_id = self.ir.process_node_id();
         if let Some(ref pid_node) = process_id {
             self.ir
@@ -2502,17 +2784,22 @@ impl DebugSession {
                 .collect();
             self.ir.tag_jit_regions(pid_node, &view);
         }
-        Ok(serde_json::json!({
+        let mut out = serde_json::json!({
             "pid": pid.as_raw(),
             "binary": binary,
             "hints": hints,
+            "evidence": evidence,
             "jit_like_executable_anon": jit_regions.len(),
             "jit_regions": jit_regions,
             "notes": [
                 "Executable anonymous maps often hold JIT/dynamic code",
                 "Software breakpoints in JIT regions can be invalidated on recompile; prefer hardware breakpoints or re-plant after codegen",
             ],
-        }))
+        });
+        if let Some(v) = go_version {
+            out["go_version"] = v.into();
+        }
+        Ok(out)
     }
 
     pub fn evaluate(&mut self, expr: &str) -> Result<serde_json::Value> {
@@ -2569,13 +2856,7 @@ impl DebugSession {
     }
 
     fn forget_pid(&mut self, pid: i32, state: &str) {
-        let (binary, args) = self
-            .targets
-            .get(&pid)
-            .map(|t| (t.binary.clone().unwrap_or_default(), t.args.clone()))
-            .unwrap_or_default();
-        self.ir
-            .set_process(pid, &binary, &args, state, "session_clear");
+        self.ir_set_process(pid, state, "session_clear");
         self.memory.gone(pid, state, None);
         self.gate.forget(pid);
         self.targets.remove(&pid);
@@ -2595,14 +2876,7 @@ impl DebugSession {
             WaitStatus::Signaled(_, _, _) => "signaled",
             _ => "gone",
         };
-        let (binary, args) = self
-            .targets
-            .get(&pid.as_raw())
-            .map(|t| (t.binary.clone().unwrap_or_default(), t.args.clone()))
-            .unwrap_or_default();
-        let process_id = self
-            .ir
-            .set_process(pid.as_raw(), &binary, &args, state, "process_gone");
+        let process_id = self.ir_set_process(pid.as_raw(), state, "process_gone");
         let exit_code = match status {
             WaitStatus::Exited(_, code) => Some(*code),
             _ => None,
@@ -2628,13 +2902,31 @@ impl DebugSession {
         let Some(raw) = self.active_pid else {
             return String::new();
         };
-        let Some(slot) = self.targets.get(&raw) else {
+        if !self.targets.contains_key(&raw) {
             return String::new();
-        };
-        let binary = slot.binary.clone().unwrap_or_default();
-        let args = slot.args.clone();
-        self.ir
-            .set_process(raw, &binary, &args, state, "sync_process")
+        }
+        self.ir_set_process(raw, state, "sync_process")
+    }
+
+    /// Upsert the IR process node for `pid`, keeping what `launch` recorded on it
+    /// (`env_defaults`) so the evidence survives later state changes.
+    fn ir_set_process(&mut self, pid: i32, state: &str, source: &str) -> String {
+        let (binary, args, env_defaults) = self
+            .targets
+            .get(&pid)
+            .map(|t| {
+                let binary = t.binary.clone().unwrap_or_default();
+                (binary, t.args.clone(), t.env_defaults.clone())
+            })
+            .unwrap_or_default();
+        let process_id = self.ir.set_process(pid, &binary, &args, state, source);
+        if !env_defaults.is_empty() {
+            if let Some(node) = self.ir.nodes.get_mut(&process_id) {
+                node.props
+                    .insert("env_defaults".into(), serde_json::json!(env_defaults));
+            }
+        }
+        process_id
     }
 
     fn sync_ir_breakpoints(&mut self) {
@@ -3355,6 +3647,9 @@ impl DebugSession {
                 }
             }
         }
+        let note = matches!(sig, Signal::SIGSEGV | Signal::SIGBUS | Signal::SIGILL)
+            .then(|| self.breakpoint_inside_faulting_insn(tp))
+            .flatten();
         self.sync_ir_process("stopped");
         let _ = self.refresh_threads_ir(&self.ir.process_node_id().unwrap_or_default());
         Ok(StopReason {
@@ -3365,6 +3660,7 @@ impl DebugSession {
             watch,
             tid: Some(tid),
             threads: (threads_total > 1).then_some(threads_total),
+            note,
             ..Default::default()
         })
     }
@@ -3375,6 +3671,15 @@ enum TaskStop {
     Stopped(i32, WaitStatus),
     Interrupted(i32),
     Gone(WaitStatus),
+}
+
+/// Where an execute breakpoint address falls in the decoded code of its function.
+enum InstructionBoundary {
+    Starts,
+    /// Inside an instruction: the containing instruction and the nearest boundaries.
+    Inside(String),
+    /// Not checked, and why.
+    Unchecked(&'static str),
 }
 
 fn process_alive(pid: Pid) -> bool {
@@ -3409,32 +3714,80 @@ fn install_hw_all(tid: Pid, slot: &TargetSlot) -> Result<()> {
     Ok(())
 }
 
-fn runtime_language_hints(binary: &str, maps: &[MapEntry]) -> Vec<String> {
-    let mut hints = Vec::new();
+/// Language/runtime hints from the binary path, the maps and the loaded symbols
+/// (`has_symbol` asks whether any loaded module defines a name), with the evidence
+/// behind each hint.
+fn runtime_language_hints(
+    binary: &str,
+    maps: &[MapEntry],
+    has_symbol: &dyn Fn(&str) -> bool,
+) -> (Vec<String>, serde_json::Map<String, serde_json::Value>) {
+    let mut found: Vec<(&str, String)> = Vec::new();
+    let mut add = |hint: &'static str, why: String| found.push((hint, why));
+    let mapped = |needle: &str| maps.iter().find(|m| m.path.contains(needle));
     let lower = binary.to_ascii_lowercase();
-    if lower.contains("python") || maps.iter().any(|m| m.path.contains("libpython")) {
-        hints.push("python".into());
+    if lower.contains("python") {
+        add("python", "binary path".into());
+    } else if let Some(m) = mapped("libpython") {
+        add("python", format!("mapped {}", m.path));
     }
-    if lower.contains("node")
-        || maps
-            .iter()
-            .any(|m| m.path.contains("libnode") || m.path.contains("v8"))
+    if lower.contains("node") {
+        add("javascript/node", "binary path".into());
+    } else if let Some(m) = maps
+        .iter()
+        .find(|m| m.path.contains("libnode") || m.path.contains("v8"))
     {
-        hints.push("javascript/node".into());
+        add("javascript/node", format!("mapped {}", m.path));
     }
-    if maps.iter().any(|m| m.path.contains("liblua")) {
-        hints.push("lua".into());
+    if has_symbol("runtime.main") && has_symbol("runtime.goexit") {
+        add("go", "symbols runtime.main and runtime.goexit".into());
+    }
+    // LuaJIT also exports the Lua C API (`lua_newstate`), so it is checked first.
+    if let Some(sym) = ["luaJIT_setmode", "lj_vm_exit_handler"]
+        .into_iter()
+        .find(|s| has_symbol(s))
+    {
+        add("luajit", format!("symbol {sym}"));
+    } else if let Some(m) = mapped("libluajit") {
+        add("luajit", format!("mapped {}", m.path));
+    } else if has_symbol("lua_newstate") {
+        add("lua", "symbol lua_newstate".into());
+    } else if let Some(m) = mapped("liblua") {
+        add("lua", format!("mapped {}", m.path));
     }
     if maps
         .iter()
         .any(|m| m.perms.contains('x') && (m.path.is_empty() || m.path.starts_with("[anon")))
     {
-        hints.push("jit_or_anon_executable".into());
+        add(
+            "jit_or_anon_executable",
+            "executable anonymous mapping".into(),
+        );
     }
-    if hints.is_empty() {
-        hints.push("native_or_unknown".into());
+    if found.is_empty() {
+        found.push(("native_or_unknown", "no runtime marker matched".into()));
     }
-    hints
+    let hints = found.iter().map(|(h, _)| h.to_string()).collect();
+    let evidence = found
+        .into_iter()
+        .map(|(h, why)| (h.to_string(), why.into()))
+        .collect();
+    (hints, evidence)
+}
+
+/// Go's `runtime.buildVersion` string header (ptr, len) at `addr`, read from the live
+/// target; at most 32 bytes of the string.
+fn read_go_version(pid: Pid, addr: u64) -> Option<String> {
+    let mut header = [0u8; 16];
+    read_proc_mem(pid, addr, &mut header).ok()?;
+    let ptr = u64::from_le_bytes(header[..8].try_into().ok()?);
+    let len = u64::from_le_bytes(header[8..].try_into().ok()?);
+    if ptr == 0 || len == 0 {
+        return None;
+    }
+    let mut buf = vec![0u8; len.min(32) as usize];
+    read_proc_mem(pid, ptr, &mut buf).ok()?;
+    Some(String::from_utf8_lossy(&buf).into_owned())
 }
 
 fn debugreg_user_offset(index: usize) -> Result<usize> {
@@ -3815,6 +4168,52 @@ pub(crate) mod tests {
     use std::time::{Duration, Instant};
 
     #[test]
+    fn runtime_hints_come_from_symbols_maps_and_path_with_evidence() {
+        let map = |perms: &str, path: &str| MapEntry {
+            start: 0x1000,
+            end: 0x2000,
+            perms: perms.into(),
+            path: path.into(),
+        };
+        let syms = |names: &'static str| move |n: &str| names.split_whitespace().any(|s| s == n);
+
+        let (h, ev) = runtime_language_hints("/srv/app", &[], &syms(""));
+        assert_eq!(h, ["native_or_unknown"]);
+        assert_eq!(ev["native_or_unknown"], "no runtime marker matched");
+
+        let (h, ev) = runtime_language_hints("/srv/app", &[], &syms("runtime.main runtime.goexit"));
+        assert_eq!(h, ["go"]);
+        assert_eq!(ev["go"], "symbols runtime.main and runtime.goexit");
+        let (h, _) = runtime_language_hints("/srv/app", &[], &syms("runtime.main"));
+        assert_eq!(h, ["native_or_unknown"], "both Go markers are required");
+
+        // LuaJIT exports the Lua C API too; it is reported as luajit only.
+        let luajit_maps = [map("r-xp", "/usr/lib/libluajit-5.1.so.2"), map("r-xp", "")];
+        let (h, ev) = runtime_language_hints(
+            "/usr/bin/app",
+            &luajit_maps,
+            &syms("lua_newstate lj_vm_exit_handler"),
+        );
+        assert_eq!(h, ["luajit", "jit_or_anon_executable"]);
+        assert_eq!(ev["luajit"], "symbol lj_vm_exit_handler");
+        let (h, ev) = runtime_language_hints("/usr/bin/app", &luajit_maps[..1], &syms(""));
+        assert_eq!(h, ["luajit"]);
+        assert_eq!(ev["luajit"], "mapped /usr/lib/libluajit-5.1.so.2");
+
+        let (h, ev) = runtime_language_hints("/opt/lua/lua", &[], &syms("lua_newstate"));
+        assert_eq!(h, ["lua"]);
+        assert_eq!(ev["lua"], "symbol lua_newstate");
+        let (h, ev) = runtime_language_hints(
+            "/usr/bin/python3",
+            &[map("r-xp", "/usr/lib/liblua5.4.so.0")],
+            &syms(""),
+        );
+        assert_eq!(h, ["python", "lua"]);
+        assert_eq!(ev["python"], "binary path");
+        assert_eq!(ev["lua"], "mapped /usr/lib/liblua5.4.so.0");
+    }
+
+    #[test]
     fn condition_check_ignores_live_memory_but_rejects_bad_syntax() {
         // rdi = 0 at plant time: the load must not be attempted against the target.
         let regs = serde_json::json!({ "rdi": 0, "rax": 5, "rdx": 5 });
@@ -3827,6 +4226,46 @@ pub(crate) mod tests {
             unknown.to_string().contains("unknown register"),
             "{unknown}"
         );
+    }
+
+    #[test]
+    fn sanitizer_defaults_merge_with_caller_and_inherited_options() {
+        let env = |pairs: &[(&str, &str)]| -> HashMap<String, String> {
+            pairs
+                .iter()
+                .map(|(k, v)| (k.to_string(), v.to_string()))
+                .collect()
+        };
+        let none = |_: &str| None;
+        let (set, warn) = sanitizer_env_defaults(&env(&[]), none);
+        assert_eq!(set["ASAN_OPTIONS"], "detect_leaks=0");
+        assert_eq!(set["LSAN_OPTIONS"], "detect_leaks=0");
+        assert!(warn.is_empty());
+
+        let (set, _) = sanitizer_env_defaults(&env(&[("ASAN_OPTIONS", "abort_on_error=1")]), none);
+        assert_eq!(set["ASAN_OPTIONS"], "abort_on_error=1:detect_leaks=0");
+
+        // The caller's env wins over the inherited value; an explicit 0 is left alone.
+        let inherited = |k: &str| (k == "ASAN_OPTIONS").then(|| "halt_on_error=0".to_string());
+        let (set, _) = sanitizer_env_defaults(&env(&[]), inherited);
+        assert_eq!(set["ASAN_OPTIONS"], "halt_on_error=0:detect_leaks=0");
+        let (set, _) = sanitizer_env_defaults(
+            &env(&[("ASAN_OPTIONS", "detect_leaks=0,verbosity=1")]),
+            inherited,
+        );
+        assert!(!set.contains_key("ASAN_OPTIONS"), "{set:?}");
+
+        // detect_leaks=1 is kept, warned about, and not undone through LSAN_OPTIONS.
+        let (set, warn) = sanitizer_env_defaults(&env(&[("ASAN_OPTIONS", "detect_leaks=1")]), none);
+        assert!(set.is_empty(), "{set:?}");
+        assert_eq!(warn.len(), 1);
+        assert!(
+            warn[0].contains("LeakSanitizer fails under ptrace"),
+            "{warn:?}"
+        );
+        let (_, warn) =
+            sanitizer_env_defaults(&env(&[("LSAN_OPTIONS", "detect_leaks=true")]), none);
+        assert!(warn[0].starts_with("LSAN_OPTIONS"), "{warn:?}");
     }
 
     #[test]
@@ -4122,6 +4561,14 @@ fn unwind_step(
             }
         }
         None => Err("no_unwind_info"),
+    }
+}
+
+/// A caller frame's `frame_locals` label shows the line of the call, not the line its
+/// pc (the return address) is about to execute.
+fn mark_call_line(out: &mut serde_json::Value, frame: usize) {
+    if frame > 0 {
+        out["call_line"] = serde_json::Value::Bool(true);
     }
 }
 

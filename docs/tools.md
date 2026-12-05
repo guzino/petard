@@ -10,6 +10,12 @@ Same as prior phases. `launch` may keep prior targets (Phase 3). Soft-BP `contin
 
 `continue` resumes by itself past `action: "log"` hits and false conditions. It hands back after 100,000 such hits or 120 s with `stop_reason.kind = "log_limit"`. That stop is not a breakpoint hit: `breakpoint_id` is `null` and there is no `watch`, and `logged` carries `cap` (`"hits"` or `"time"`) and `last_resumed_breakpoint_id`. Call `continue` again to keep going.
 
+### Sanitizers
+
+LeakSanitizer stops the world with its own ptrace, which fails while Petard is the tracer: an ASan target would end in a fatal LSan error at exit instead of its normal exit. So `launch` defaults `detect_leaks=0` in `ASAN_OPTIONS` and `LSAN_OPTIONS` (the `env` value, else the inherited one). An unset variable becomes `detect_leaks=0`; a value without `detect_leaks` gets `:detect_leaks=0` appended (`abort_on_error=1` becomes `abort_on_error=1:detect_leaks=0`); an explicit `detect_leaks` is kept. The result lists what Petard set or changed in `env_defaults` (also recorded on the IR process node). An explicit `detect_leaks=1` is kept and returns a `warnings` entry, since LSan will fail at exit. The variables are inherited, so ASan children of a harness are covered too. Add `abort_on_error=1` to `ASAN_OPTIONS` to turn an ASan report into a SIGABRT stop (`kind = "signal"`) with the process still live, instead of an exit.
+
+On some kernels (seen with GCC 12 libasan on WSL2 6.6) PIE ASan binaries can crash or hang at startup, with or without Petard; rebuild with `-no-pie` if that happens.
+
 A signal sent to the target (`kill`, `tgkill`, SIGPIPE from a write) stops `continue` with `kind = "signal"`, also when it lands while a thread is being stepped off a breakpoint; the next `continue` delivers it. Child, timer and window signals (SIGCHLD, SIGWINCH, SIGURG, SIGALRM, SIGPROF, SIGVTALRM, SIGIO, SIGPWR) pass through without a stop, so they cannot be used to wake a running `continue`.
 
 ## set_breakpoint / remove_breakpoint / breakpoint_limits
@@ -24,13 +30,33 @@ A signal sent to the target (`kill`, `tgkill`, SIGPIPE from a write) stops `cont
 
 - `software` (default): plant `int3`.
 - `hardware`: use an x86_64 DR0..DR3 slot (max **4**). Fails with a clear limit error when full.
+- Instruction boundaries: when a sized function symbol covers `addr` (functions up to 64 KiB), symbol starts and DWARF line-table rows count as instruction starts (so `symbol` and `file:line` addresses are never refused); other addresses are decoded from the nearest such start below them, with planted breakpoints masked. A raw address after data embedded in `.text`, with no symbol or line-table row between them, can still be reported as inside an instruction; check it with `disassemble` and pass `force: true`. A `software` breakpoint inside an instruction is refused, naming the containing instruction and the nearest boundaries, because its `int3` would corrupt that instruction; `force: true` plants it anyway (the result carries a `warning`). A `hardware` breakpoint there is planted with a `warning`, since a DR execute breakpoint inside an instruction never fires. Without a sized symbol (JIT code, stripped binaries) the check is skipped and the result says `boundary_check: "skipped: ..."`.
+- A `SIGSEGV`, `SIGBUS` or `SIGILL` stop whose faulting instruction contains a planted software breakpoint (not at its first byte) carries `note` naming that breakpoint id.
 - `breakpoint_limits` reports soft used vs hardware limit/used/remaining/slots.
 - Multi-threaded targets: other threads that hit the same `int3` while the first hit was being reported keep that hit and report it on the next `continue`. Removing a software breakpoint rewinds those threads onto the restored instruction and drops their pending hit, so they resume cleanly instead of one byte into it; the result lists them in `rewound_threads`. `detach` rewinds them the same way, and `step` on a thread holding a hit reports that hit first. Removing a hardware breakpoint or watchpoint drops other threads' pending hits from its debug-register slot (`dropped_held_stops`).
 - `condition` is checked for grammar and register names when planted; loads are only performed at hits, so `*(u16)(rdi+16) != 128` is accepted on a function entry even while `rdi` is not a pointer. The check does not tell whether a condition can ever hold: `*(u64)rdi == *(u64)rdi + 1` is accepted and never stops.
 
+## Address forms (read_memory / write_memory / set_breakpoint / disassemble / type_layout)
+
+`addr` takes an integer, `"0x..."` hex, `symbol`, `symbol+off`, `module!symbol`, `file:line`, or a register expression in the `evaluate` grammar: `"$rip"`, `"$rsp+0x20"`, `"*(u64)$rsp"` (at a function entry, the return address). Registers are frame 0 of the current thread (`select_thread`). Symbols are tried first, so only an explicit `$` or a `*(` load is evaluated as an expression; an address that is neither fails with `unknown symbol or expression`.
+
+`disassemble` without `addr` starts a few instructions before the current pc (decoded from the start of its symbol) and flags the pc row with `"pc": true`.
+
 ## runtime_info
 
-Empty arguments. Returns language/runtime hints from the binary path and maps, plus executable anonymous (JIT-like) regions. Tags the Process node and JIT-like MemoryRegion nodes in the IR.
+Empty arguments. Returns language/runtime hints from the binary path, maps and loaded symbols, plus executable anonymous (JIT-like) regions. Tags the Process node and JIT-like MemoryRegion nodes in the IR.
+
+`hints` holds any of:
+
+- `python`: binary path contains `python`, or `libpython` is mapped.
+- `javascript/node`: binary path contains `node`, or `libnode` / `v8` is mapped.
+- `go`: symbols `runtime.main` and `runtime.goexit` are both defined. `go_version` is added when `runtime.buildVersion` resolves (at most 32 bytes of its string). Stripped Go binaries are not detected yet.
+- `luajit`: symbol `luaJIT_setmode` or `lj_vm_exit_handler` in any module (static `luajit` or `libluajit-5.1.so`), or `libluajit` is mapped. Executable `r-xp` anonymous regions in `jit_regions` then carry `"tag": "luajit_mcode_candidate"`.
+- `lua`: symbol `lua_newstate` (static interpreters included), or `liblua` is mapped, and not LuaJIT.
+- `jit_or_anon_executable`: an executable anonymous mapping exists.
+- `native_or_unknown`: only when nothing above matched.
+
+`evidence` maps each hint to what matched, e.g. `{"go": "symbols runtime.main and runtime.goexit", "lua": "symbol lua_newstate"}`.
 
 ## evaluate
 
@@ -56,7 +82,17 @@ Supports register atoms (`$rip`, `rax`, ...), integer/hex literals, and `*(u8|u1
 
 Each `frame_locals` `names` entry and `type_layout` `fields` entry selects by one rule. If some variable or member is named exactly that (case-sensitive), the entry keeps only those exact names, so `L` returns `L` and not `val`, `slot` or `loop`. For `type_layout`, an exact match on the full dotted path (`hdr.a`) or on its last component (`a`) counts. Otherwise the entry keeps every name that contains it, case ignored, so `len` still finds `buf_len` when there is no `len`. The result echoes the entries as `names` / `fields`, each `{ "name", "matched": "exact" | "substring" }`, with `vars_filtered_out` / `members_filtered_out`.
 
-## disassemble / lookup_symbol / backtrace
+In `type_layout` with `depth` >= 1, an exact match on a parent path (`hdr`) also lists its members (`hdr.a`, `hdr.b`, ...); the last-component rule (`a` matches `hdr.a`) applies to `type_layout` only, and `frame_locals` compares whole names.
+
+For a caller frame (`frame` >= 1) the `frame_locals` `label` shows the line of the call, the same line as that frame's `backtrace` row, and the result carries `call_line: true`; `pc_hex` stays the return address.
+
+## lookup_symbol
+
+```json
+{ "query": "0x5a1330" }
+```
+
+An address returns `location` with its `symbol`, `offset` and file:line. Addresses in .data/.bss resolve to the data symbol, also past the file-backed page where `.bss` is mapped anonymously (`big_bss+0x80000`). Heap and stack addresses return `location: null`. A name, `symbol+off` or `file:line` returns its runtime address; other text searches symbol names.
 
 PLT stubs (`.plt`, `.plt.sec`, `.plt.got`) carry `name@plt` symbols, so a call through the PLT reads `target: "0x... <fork@plt>"`, `lookup_symbol fork@plt` resolves the stub, and a pc inside it is labelled `fork@plt+0x4`. A bare `fork` still means the library function, never the stub.
 
