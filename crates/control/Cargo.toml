@@ -19,6 +19,10 @@ anyhow = "1"
 clap = { version = "=4.5.37", features = ["derive"] }
 # Itanium C++ symbol names (`_ZN2ns6Widget4pokeEi` -> `ns::Widget::poke(int)`).
 cpp_demangle = "=0.6.0"
+# Compressed DWARF (zlib, zstd) is decompressed here, not by `object`, to grow buffers only
+# as real output arrives and to check stream end, checksums and the claimed size. Both are
+# already pulled in by `object`'s `compression` feature (which also finds `.zdebug_*`).
+flate2 = "=1.1.11"
 futures-util = { version = "0.3", default-features = false, features = ["sink"] }
 # ELF symbols, DWARF line tables and .eh_frame for symbol-aware debugger tools.
 gimli = { version = "=0.34.0", default-features = false, features = ["read", "std"] }
@@ -27,8 +31,9 @@ hex = "0.4"
 iced-x86 = { version = "=1.21.0", default-features = false, features = ["std", "decoder", "intel", "instr_info"] }
 libc = "0.2"
 nix = { version = "0.29", features = ["process", "ptrace", "signal", "uio"] }
-object = { version = "=0.40.0", default-features = false, features = ["read_core", "elf", "std"] }
+object = { version = "=0.40.0", default-features = false, features = ["read_core", "elf", "std", "compression"] }
 rustc-demangle = "=0.1.28"
+ruzstd = "=0.9.1"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 similar = { version = "=3.2.1", default-features = false, features = ["std"] }

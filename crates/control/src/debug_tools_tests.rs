@@ -1607,6 +1607,13 @@ async fn signal_sent_during_breakpoint_step_off_is_reported() {
     );
     assert_eq!(reason["signal"], "SIGUSR1", "{stop}");
     assert_eq!(reason["tid"].as_i64(), Some(tid as i64), "{stop}");
+    // Held across the step-off retry: the siginfo is the one read when the stop was seen.
+    assert_eq!(reason["siginfo"]["code_name"], "SI_TKILL", "{stop}");
+    assert_eq!(
+        reason["siginfo"]["sender_pid"].as_i64(),
+        Some(std::process::id() as i64),
+        "{stop}"
+    );
     let rip = tool(&state, "get_regs", json!({})).await["regs"]["rip"]
         .as_u64()
         .unwrap();
@@ -2582,6 +2589,298 @@ async fn pass_through_signal_survives_a_fault_while_stepping_off() {
         end["stop_reason"]["exit_code"], 7,
         "SIGCHLD delivered: {end}"
     );
+}
+
+/// One target per signal source, picked by `argv[1]`. `replace` reports which signal
+/// its handler saw, with that signal's `si_code` and `si_pid`.
+const SIGINFO_FIXTURE: &str = r#"#include <pthread.h>
+#include <signal.h>
+#include <stdio.h>
+#include <string.h>
+#include <unistd.h>
+struct node { long pad[2]; int value; };
+const int ro_value = 5;
+static volatile sig_atomic_t seen, seen_code, seen_pid;
+static void on_sig(int s, siginfo_t *si, void *ctx) {
+    (void)ctx;
+    seen = s;
+    seen_code = si->si_code;
+    seen_pid = si->si_pid;
+}
+__attribute__((noinline)) int read_field(struct node *n) { return n->value; }
+__attribute__((noinline)) void write_ro(int *p) { *p = 1; }
+int main(int argc, char **argv) {
+    const char *mode = argc > 1 ? argv[1] : "";
+    setvbuf(stdout, NULL, _IONBF, 0);
+    if (!strcmp(mode, "null")) {
+        int v = read_field(0);
+        printf("survived %d\n", v != 12345);
+        return 0;
+    }
+    if (!strcmp(mode, "rodata")) {
+        write_ro((int *)&ro_value);
+        return 0;
+    }
+    if (!strcmp(mode, "noncanon")) {
+        *(volatile long *)0xdead000000000000UL = 1;
+        return 0;
+    }
+    if (!strcmp(mode, "int3")) {
+        __asm__ volatile("int3");
+        printf("after int3\n");
+        return 0;
+    }
+    if (!strcmp(mode, "handler")) {
+        struct sigaction sa;
+        memset(&sa, 0, sizeof sa);
+        sa.sa_sigaction = on_sig;
+        sa.sa_flags = SA_SIGINFO;
+        sigaction(SIGUSR1, &sa, NULL);
+        raise(SIGUSR1);
+        return 0;
+    }
+    if (!strcmp(mode, "tkill")) {
+        pthread_kill(pthread_self(), SIGUSR1);
+        return 0;
+    }
+    if (!strcmp(mode, "replace")) {
+        struct sigaction sa;
+        memset(&sa, 0, sizeof sa);
+        sa.sa_sigaction = on_sig;
+        sa.sa_flags = SA_SIGINFO;
+        sigaction(SIGUSR1, &sa, NULL);
+        sigaction(SIGTERM, &sa, NULL);
+        raise(SIGUSR1);
+        printf("handled %s code=%d pid=%d\n",
+               seen == SIGTERM ? "SIGTERM" : seen == SIGUSR1 ? "SIGUSR1" : "none",
+               (int)seen_code, (int)seen_pid);
+        return 0;
+    }
+    printf("idle\n");
+    return 0;
+}
+"#;
+
+/// Launch `sig` with `mode` in a fresh project and continue to its first stop.
+async fn siginfo_stop(name: &str, mode: &str) -> (Arc<Mutex<AppState>>, i64, Value) {
+    let (state, _root) = pthread_state(name, "sig", SIGINFO_FIXTURE).await;
+    let launched = tool(&state, "launch", json!({ "binary": "sig", "args": [mode] })).await;
+    let pid = launched["pid"].as_i64().unwrap();
+    let stop = cont(&state).await;
+    assert_eq!(stop["stop_reason"]["kind"], "signal", "{stop}");
+    (state, pid, stop)
+}
+
+/// Address of the instruction after the one at rip.
+async fn next_insn(state: &Arc<Mutex<AppState>>) -> u64 {
+    let dis = tool(state, "disassemble", json!({ "addr": "$rip", "count": 2 })).await;
+    let second = &dis["instructions"][1]["addr_hex"];
+    u64::from_str_radix(text(second).trim_start_matches("0x"), 16)
+        .unwrap_or_else(|_| panic!("second instruction: {dis}"))
+}
+
+// #488: a signal stop says who raised it and why; `continue {signal}` can drop a fault
+// after the agent repaired it in memory, or hand the target a different signal.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn signal_stops_carry_siginfo_and_can_be_suppressed() {
+    let _serial = crate::tracer::TEST_SERIAL.lock().await;
+    let me = std::process::id() as i64;
+
+    // NULL->value: an unmapped address, the field offset.
+    let (state, pid, stop) = siginfo_stop("debug-siginfo-null", "null").await;
+    let si = &stop["stop_reason"]["siginfo"];
+    assert_eq!(si["name"], "SIGSEGV", "{stop}");
+    assert_eq!(si["code_name"], "SEGV_MAPERR", "{stop}");
+    assert_eq!(si["addr"], 0x10, "{stop}");
+    assert_eq!(si["addr_hex"], "0x10", "{stop}");
+    assert!(si.get("sender_pid").is_none(), "{stop}");
+    // Delivered as before when nothing else is asked.
+    assert_killed_by_sigsegv(&state, "continue").await;
+
+    // Repair in memory: skip the faulting load, drop the SIGSEGV, run to a clean exit.
+    let (state, pid2, stop) = siginfo_stop("debug-siginfo-repair", "null").await;
+    assert_ne!(pid, pid2);
+    let rip = tool(&state, "get_regs", json!({})).await["regs"]["rip"]
+        .as_u64()
+        .unwrap();
+    let next = next_insn(&state).await;
+    assert!(next > rip, "{stop}");
+    tool(&state, "set_regs", json!({ "regs": { "rip": next } })).await;
+    let end = tokio::time::timeout(
+        std::time::Duration::from_secs(20),
+        tool(&state, "continue", json!({ "signal": "suppress" })),
+    )
+    .await
+    .expect("continue returned");
+    // The repaired run ends: its exit stop (#490) carries the signal_action.
+    assert_eq!(end["stop_reason"]["kind"], "exiting", "{end}");
+    assert_eq!(end["stop_reason"]["exit_code"], 0, "{end}");
+    assert_eq!(
+        end["stop_reason"]["output"]["stdout"]["text"], "survived 1\n",
+        "{end}"
+    );
+    let action = &end["signal_action"];
+    assert_eq!(action["kind"], "signal_suppressed", "{end}");
+    assert_eq!(action["signal"], "SIGSEGV", "{end}");
+    assert_eq!(action["code_name"], "SEGV_MAPERR", "{end}");
+    assert_eq!(action["addr"], 0x10, "{end}");
+    assert_eq!(action["fault_pc"].as_u64(), Some(rip), "{end}");
+    assert_eq!(action["pc"].as_u64(), Some(next), "{end}");
+    {
+        let app = state.lock().await;
+        let id = crate::ir::IrGraph::stable_id(crate::ir::NodeKind::Process, &pid2.to_string());
+        let node = app.session.ir.nodes.get(&id).expect("process node");
+        let events = node.props.get("signal_events").cloned().unwrap_or_default();
+        assert_eq!(events[0]["kind"], "signal_suppressed", "{events}");
+        assert_eq!(events[0]["signo"], libc::SIGSEGV, "{events}");
+    }
+    let exit = cont(&state).await;
+    assert_eq!(exit["stop_reason"]["kind"], "exited", "{exit}");
+    assert_eq!(exit["stop_reason"]["exit_code"], 0, "{exit}");
+
+    // A write to .rodata: mapped, but not writable.
+    let (state, _, stop) = siginfo_stop("debug-siginfo-rodata", "rodata").await;
+    let si = &stop["stop_reason"]["siginfo"];
+    assert_eq!(si["code_name"], "SEGV_ACCERR", "{stop}");
+    let ro = symbol_addr(&state, "ro_value").await;
+    assert_eq!(si["addr"].as_u64(), Some(ro), "{stop}");
+    tool(&state, "reset", json!({})).await;
+
+    // kill() from another process: SI_USER with that process as the sender.
+    let (state, _root) = pthread_state("debug-siginfo-kill", "sig", SIGINFO_FIXTURE).await;
+    let launched = tool(&state, "launch", json!({ "binary": "sig" })).await;
+    let pid = launched["pid"].as_i64().unwrap();
+    assert_eq!(unsafe { libc::kill(pid as i32, libc::SIGUSR1) }, 0, "kill");
+    let stop = cont(&state).await;
+    let si = &stop["stop_reason"]["siginfo"];
+    assert_eq!(stop["stop_reason"]["signal"], "SIGUSR1", "{stop}");
+    assert_eq!(si["code_name"], "SI_USER", "{stop}");
+    assert_eq!(si["sender_pid"].as_i64(), Some(me), "{stop}");
+    assert_eq!(
+        si["sender_uid"].as_u64(),
+        Some(unsafe { libc::getuid() } as u64),
+        "{stop}"
+    );
+    assert!(si.get("addr").is_none(), "{stop}");
+    // Dropped, SIGUSR1's default action (terminate) never runs.
+    let end = tool(&state, "continue", json!({ "signal": "suppress" })).await;
+    assert_eq!(end["stop_reason"]["kind"], "exiting", "{end}");
+    assert_eq!(end["stop_reason"]["output"]["stdout"]["text"], "idle\n");
+    assert_eq!(end["signal_action"]["kind"], "signal_suppressed", "{end}");
+    let exit = cont(&state).await;
+    assert_eq!(exit["stop_reason"]["kind"], "exited", "{exit}");
+
+    // pthread_kill: tgkill from the target itself.
+    let (state, pid, stop) = siginfo_stop("debug-siginfo-tkill", "tkill").await;
+    let si = &stop["stop_reason"]["siginfo"];
+    assert_eq!(si["code_name"], "SI_TKILL", "{stop}");
+    assert_eq!(si["sender_pid"].as_i64(), Some(pid), "{stop}");
+    // Dropped: the target runs on to its exit.
+    let end = tool(&state, "continue", json!({ "signal": "suppress" })).await;
+    assert_eq!(end["stop_reason"]["kind"], "exiting", "{end}");
+    let exit = cont(&state).await;
+    assert_eq!(exit["stop_reason"]["kind"], "exited", "{exit}");
+
+    // Replace: the target's handler sees SIGTERM, sent by Petard, instead of SIGUSR1.
+    let (state, _, stop) = siginfo_stop("debug-siginfo-replace", "replace").await;
+    assert_eq!(stop["stop_reason"]["signal"], "SIGUSR1", "{stop}");
+    let end = tool(&state, "continue", json!({ "signal": "SIGTERM" })).await;
+    assert_eq!(end["stop_reason"]["kind"], "exiting", "{end}");
+    assert_eq!(
+        end["stop_reason"]["output"]["stdout"]["text"],
+        format!("handled SIGTERM code={} pid={me}\n", libc::SI_USER),
+        "{end}"
+    );
+    assert_eq!(end["signal_action"]["kind"], "signal_replaced", "{end}");
+    assert_eq!(end["signal_action"]["replacement"], "SIGTERM", "{end}");
+    let exit = cont(&state).await;
+    assert_eq!(exit["stop_reason"]["kind"], "exited", "{exit}");
+}
+
+// SI_KERNEL faults and traps leave si_addr 0, and a ptrace notification holds a pid
+// there: none of them report an `addr` that would read as a NULL dereference.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn siginfo_reports_no_addr_for_si_kernel_and_ptrace_notifications() {
+    let _serial = crate::tracer::TEST_SERIAL.lock().await;
+
+    // #GP from a non-canonical pointer: SIGSEGV SI_KERNEL.
+    let (state, _, stop) = siginfo_stop("debug-siginfo-noncanon", "noncanon").await;
+    let si = &stop["stop_reason"]["siginfo"];
+    assert_eq!(si["name"], "SIGSEGV", "{stop}");
+    assert_eq!(si["code_name"], "SI_KERNEL", "{stop}");
+    assert!(si.get("addr").is_none(), "{stop}");
+    let rip = tool(&state, "get_regs", json!({})).await["regs"]["rip"]
+        .as_u64()
+        .unwrap();
+    let next = next_insn(&state).await;
+    tool(&state, "set_regs", json!({ "regs": { "rip": next } })).await;
+    let end = tool(&state, "continue", json!({ "signal": "suppress" })).await;
+    assert_eq!(end["stop_reason"]["kind"], "exiting", "{end}");
+    let action = &end["signal_action"];
+    assert_eq!(action["code_name"], "SI_KERNEL", "{end}");
+    assert!(action["addr"].is_null(), "{end}");
+    assert_eq!(action["fault_pc"].as_u64(), Some(rip), "{end}");
+    let exit = cont(&state).await;
+    assert_eq!(exit["stop_reason"]["kind"], "exited", "{exit}");
+
+    // The program's own int3: SIGTRAP SI_KERNEL, never pending, so `signal` is refused.
+    let (state, _, stop) = siginfo_stop("debug-siginfo-int3", "int3").await;
+    let si = &stop["stop_reason"]["siginfo"];
+    assert_eq!(stop["stop_reason"]["signal"], "SIGTRAP", "{stop}");
+    assert_eq!(si["code_name"], "SI_KERNEL", "{stop}");
+    assert!(si.get("addr").is_none(), "{stop}");
+    let err = call_tool("continue", json!({ "signal": "suppress" }), &state)
+        .await
+        .expect_err("nothing pending at a SIGTRAP stop");
+    assert!(format!("{err:#}").contains("SIGTRAP"), "{err:#}");
+    let end = cont(&state).await;
+    assert_eq!(end["stop_reason"]["kind"], "exiting", "{end}");
+    assert_eq!(
+        end["stop_reason"]["output"]["stdout"]["text"],
+        "after int3\n"
+    );
+    let exit = cont(&state).await;
+    assert_eq!(exit["stop_reason"]["kind"], "exited", "{exit}");
+
+    // `step` from a signal stop into its handler: the kernel's ptrace notification.
+    let (state, pid, stop) = siginfo_stop("debug-siginfo-handler", "handler").await;
+    assert_eq!(stop["stop_reason"]["signal"], "SIGUSR1", "{stop}");
+    let step = tool(&state, "step", json!({})).await;
+    let si = &step["stop_reason"]["siginfo"];
+    assert_eq!(step["stop_reason"]["signal"], "SIGTRAP", "{step}");
+    assert_eq!(si["code_name"], "PTRACE_NOTIFY", "{step}");
+    assert_eq!(si["sender_pid"].as_i64(), Some(pid), "{step}");
+    assert!(si.get("addr").is_none(), "{step}");
+    tool(&state, "reset", json!({})).await;
+}
+
+// `signal` is checked before anything resumes: unknown names, the debugger's own
+// signals, and a thread with no pending signal are refused.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn continue_signal_argument_is_validated() {
+    let _serial = crate::tracer::TEST_SERIAL.lock().await;
+    let (state, _root) = pthread_state("debug-siginfo-args", "sig", SIGINFO_FIXTURE).await;
+    tool(&state, "launch", json!({ "binary": "sig" })).await;
+    for (args, needle) in [
+        (json!({ "signal": "SIGNOPE" }), "signal name"),
+        (json!({ "signal": "SIGSTOP" }), "debugger's own"),
+        (json!({ "signal": "suppress" }), "no pending signal"),
+        (json!({ "signal": "SIGTERM" }), "no pending signal"),
+    ] {
+        let err = call_tool("continue", args.clone(), &state)
+            .await
+            .expect_err("refused");
+        assert!(format!("{err:#}").contains(needle), "{args}: {err:#}");
+    }
+    let err = call_tool("step", json!({ "signal": "suppress" }), &state)
+        .await
+        .expect_err("refused");
+    assert!(format!("{err:#}").contains("no pending signal"), "{err:#}");
+    // Still stopped at the start: a plain continue runs it to the end.
+    let end = cont_to_exit(&state).await;
+    assert_eq!(end["stop_reason"]["kind"], "exited", "{end}");
+    let out = tool(&state, "read_output", json!({})).await;
+    assert_eq!(out["stdout"]["text"], "idle\n", "{out}");
 }
 
 /// Two workers deadlocked ABBA on futex-backed mutexes plus a spinner; once all three
@@ -4367,6 +4666,7 @@ async fn disassemble_masks_breakpoints_and_annotates_symbols_and_lines() {
     assert_eq!(rows[2]["pc"], true, "two instructions in: {lead_in}");
     assert!(crate::mcp::is_debugger_tool("disassemble"), "lease-gated");
 }
+
 /// vfork from a non-leader thread: the child runs `tick` (a breakpointed function)
 /// while the parent thread is suspended; the child must not trap.
 const VFORK_THREAD_FIXTURE: &str = r#"#include <stdio.h>
@@ -4774,6 +5074,248 @@ async fn launch_without_aslr_gives_stable_addresses() {
     }
 }
 
+/// Runs `cmd args` in `dir`; false when it fails (a toolchain without that option).
+fn try_run(dir: &Path, cmd: &str, args: &[&str]) -> bool {
+    std::process::Command::new(cmd)
+        .args(args)
+        .current_dir(dir)
+        .status()
+        .unwrap_or_else(|e| panic!("{cmd}: {e}"))
+        .success()
+}
+
+/// How `bin`'s `.debug_info` is stored: (section name, compression format).
+fn debug_info_storage(bin: &Path) -> (String, object::CompressionFormat) {
+    use object::{Object, ObjectSection};
+    let data = std::fs::read(bin).unwrap();
+    let file = object::File::parse(&*data).unwrap();
+    let section = file.section_by_name(".debug_info").expect(".debug_info");
+    let format = section.compressed_file_range().unwrap().format;
+    (section.name().unwrap().to_string(), format)
+}
+
+/// A session over `base/workspace` with its own review store, so no breakpoint or target
+/// carries over from an earlier launch.
+fn fresh_state(base: &Path, name: &str) -> Arc<Mutex<AppState>> {
+    let review = base.join(format!("review-{name}"));
+    Arc::new(Mutex::new(AppState::new(base.join("workspace"), review)))
+}
+
+/// Launches `bin`, stops in `leaf` and returns what the DWARF tools say there: the
+/// `lookup_symbol fixture.c:N` result, the `frame_locals` note and the `type_layout` error.
+async fn dwarf_report(base: &Path, root: &Path, bin: &str) -> (Value, String, String) {
+    let state = &fresh_state(base, bin);
+    let cwd = root.display().to_string();
+    tool(state, "launch", json!({ "binary": bin, "cwd": cwd })).await;
+    let at = format!("fixture.c:{LEAF_LINE}");
+    let lookup = tool(state, "lookup_symbol", json!({ "query": at })).await;
+    tool(state, "set_breakpoint", json!({ "addr": "leaf" })).await;
+    let stop = cont(state).await;
+    assert_eq!(stop["stop_reason"]["kind"], "breakpoint", "{bin}: {stop}");
+    let locals = tool(state, "frame_locals", json!({})).await;
+    assert_eq!(locals["vars"], json!([]), "{bin}: {locals}");
+    let layout = call_tool("type_layout", json!({ "type": "pair" }), state).await;
+    let layout = format!("{:#}", layout.expect_err("no type_layout without DWARF"));
+    tool(state, "stop", json!({})).await;
+    (lookup, text(&locals["note"]).to_string(), layout)
+}
+
+/// What the agent sees of the fixture's DWARF, without runtime addresses: `fixture.c:N`,
+/// the backtrace at that line, the locals of leaf and main, and `struct pair`.
+async fn dwarf_view(base: &Path, root: &Path, bin: &str) -> Value {
+    let state = &fresh_state(base, bin);
+    let cwd = root.display().to_string();
+    tool(state, "launch", json!({ "binary": bin, "cwd": cwd })).await;
+    let at = format!("fixture.c:{LEAF_LINE}");
+    let found = tool(state, "lookup_symbol", json!({ "query": at })).await;
+    let loc = &found["location"];
+    tool(state, "set_breakpoint", json!({ "addr": at })).await;
+    let stop = cont(state).await;
+    assert_eq!(stop["stop_reason"]["kind"], "breakpoint", "{bin}: {stop}");
+    let bt = tool(state, "backtrace", json!({ "detail": true })).await;
+    let frames: Vec<&Value> = bt["frames"].as_array().unwrap()[..3]
+        .iter()
+        .map(|f| &f["label"])
+        .collect();
+    let rows = |out: &Value, keys: &[&str]| -> Vec<Value> {
+        let rows = out["vars"].as_array().or(out["members"].as_array());
+        let rows = rows.unwrap_or_else(|| panic!("{bin}: {out}"));
+        let row = |r: &Value| keys.iter().map(|k| r[*k].clone()).collect::<Value>();
+        rows.iter().map(row).collect()
+    };
+    let leaf = tool(state, "frame_locals", json!({ "detail": true })).await;
+    let main = tool(state, "frame_locals", json!({ "frame": 2, "detail": true })).await;
+    let pair = tool(
+        state,
+        "type_layout",
+        json!({ "type": "pair", "addr": "g_pair", "detail": true }),
+    )
+    .await;
+    tool(state, "stop", json!({})).await;
+    json!({
+        "lookup": [loc["symbol"], loc["offset"], loc["line"]],
+        "frames": frames,
+        // leaf's `p` points into the stack, which moves between runs: no values.
+        "leaf": [leaf["function"], rows(&leaf, &["name", "type", "role"])],
+        "main": [main["function"], rows(&main, &["name", "type", "role", "value"])],
+        "pair": [pair["size"], rows(&pair, &["name", "offset", "type", "value"])],
+    })
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn compressed_dwarf_reads_like_plain_dwarf() {
+    // #432: SHF_COMPRESSED (zlib, zstd) and GNU .zdebug_* DWARF give the same lines,
+    // locals and types as plain DWARF; a binary without DWARF says so.
+    use object::CompressionFormat::{None as Plain, Zlib, Zstandard};
+    let _serial = crate::tracer::TEST_SERIAL.lock().await;
+    let base = scratch("debug-compressed-dwarf");
+    let workspace = base.join("workspace");
+    let root = workspace.join("projects").join("p1");
+    std::fs::create_dir_all(&root).unwrap();
+    build_fixture(&root);
+    let gcc = |out: &str, gz: &str| {
+        let args = [
+            "-O0",
+            "-g",
+            gz,
+            "-fno-omit-frame-pointer",
+            "-o",
+            out,
+            "fixture.c",
+        ];
+        try_run(&root, "gcc", &args)
+    };
+    let objcopy = |mode: &str, out: &str| try_run(&root, "objcopy", &[mode, "fixture", out]);
+    let mut variants = vec![("fixture", ".debug_info", Plain)];
+    assert!(gcc("gz_zlib", "-gz=zlib"), "gcc -gz=zlib");
+    variants.push(("gz_zlib", ".debug_info", Zlib));
+    assert!(objcopy("--compress-debug-sections", "objcopy_zlib"));
+    variants.push(("objcopy_zlib", ".debug_info", Zlib));
+    if gcc("gz_zstd", "-gz=zstd") {
+        variants.push(("gz_zstd", ".debug_info", Zstandard));
+    } else {
+        eprintln!("skipping gcc -gz=zstd: this gcc cannot write zstd DWARF");
+    }
+    if objcopy("--compress-debug-sections=zstd", "objcopy_zstd") {
+        variants.push(("objcopy_zstd", ".debug_info", Zstandard));
+    } else {
+        eprintln!("skipping objcopy zstd: this objcopy cannot write zstd DWARF");
+    }
+    if objcopy("--compress-debug-sections=zlib-gnu", "zdebug") {
+        variants.push(("zdebug", ".zdebug_info", Zlib));
+    } else {
+        eprintln!("skipping .zdebug_*: this objcopy cannot write zlib-gnu");
+    }
+
+    let plain = dwarf_view(&base, &root, "fixture").await;
+    assert_eq!(plain["lookup"][0], "leaf", "{plain}");
+    assert_eq!(plain["lookup"][2], LEAF_LINE, "{plain}");
+    assert_eq!(
+        plain["main"][1][0],
+        json!(["x", "int", "local", "41"]),
+        "{plain}"
+    );
+    assert_eq!(plain["pair"][0], 24, "{plain}");
+    for (bin, section, format) in &variants {
+        assert_eq!(
+            debug_info_storage(&root.join(bin)),
+            (section.to_string(), *format),
+            "{bin}"
+        );
+        let view = dwarf_view(&base, &root, bin).await;
+        assert_eq!(view, plain, "{bin} reads like plain DWARF");
+    }
+
+    // A file:line that resolves nowhere says why instead of returning a bare empty search.
+    let cwd = root.display().to_string();
+    let state = fresh_state(&base, "missing-line");
+    tool(&state, "launch", json!({ "binary": "gz_zlib", "cwd": cwd })).await;
+    let missing = tool(
+        &state,
+        "lookup_symbol",
+        json!({ "query": "nosuchfile.c:3" }),
+    )
+    .await;
+    assert_eq!(missing["matches"], json!([]), "{missing}");
+    let note = text(&missing["note"]);
+    assert!(note.starts_with("no code for nosuchfile.c:3"), "{missing}");
+    tool(&state, "stop", json!({})).await;
+
+    // Without usable DWARF every DWARF tool names the cause.
+    assert!(objcopy("--strip-debug", "stripped"));
+    let (lookup, locals, layout) = dwarf_report(&base, &root, "stripped").await;
+    let why = "no .debug_line section (stripped or built without -g)";
+    let note = text(&lookup["note"]);
+    assert!(note.contains(&format!("/p1/stripped: {why}")), "{lookup}");
+    // Libraries without DWARF are counted, not listed.
+    assert!(note.ends_with("libraries without DWARF"), "{lookup}");
+    assert!(!note.contains("libc"), "{lookup}");
+    let why = "has no DWARF: no .debug_info section (stripped or built without -g)";
+    assert!(locals.contains(&format!("/p1/stripped {why}")), "{locals}");
+    assert!(layout.contains(why), "{layout}");
+
+    // .gnu_debuglink: the debug info is in another file, which is named.
+    assert!(objcopy("--only-keep-debug", "fixture.debug"));
+    let args = [
+        "--strip-debug",
+        "--add-gnu-debuglink=fixture.debug",
+        "fixture",
+        "linked",
+    ];
+    assert!(try_run(&root, "objcopy", &args));
+    let (lookup, locals, layout) = dwarf_report(&base, &root, "linked").await;
+    let why = "its debug info is in `fixture.debug` (.gnu_debuglink), which Petard does not load";
+    assert!(text(&lookup["note"]).contains(why), "{lookup}");
+    assert!(locals.contains(why), "{locals}");
+    assert!(layout.contains(why), "{layout}");
+
+    // Split DWARF: lines stay in the binary, types and variables are in a .dwo.
+    for (bin, version) in [("split5", "-gdwarf-5"), ("split4", "-gdwarf-4")] {
+        let args = [
+            "-O0",
+            "-g",
+            version,
+            "-gsplit-dwarf",
+            "-o",
+            bin,
+            "fixture.c",
+        ];
+        assert!(try_run(&root, "gcc", &args), "{bin}");
+        let (lookup, locals, layout) = dwarf_report(&base, &root, bin).await;
+        assert_eq!(lookup["location"]["line"], LEAF_LINE, "{bin}: {lookup}");
+        for out in [&locals, &layout] {
+            assert!(
+                out.contains(&format!("/p1/{bin} uses split DWARF ("))
+                    && out.contains(".dwo), which is not supported"),
+                "{bin}: {out}"
+            );
+        }
+    }
+
+    // A main binary that cannot be parsed (section headers cut off; it still runs) is
+    // named as unreadable rather than silently missing from the note.
+    let mut elf = std::fs::read(root.join("fixture")).unwrap();
+    let shoff = u64::from_le_bytes(elf[0x28..0x30].try_into().unwrap());
+    elf.truncate(shoff as usize);
+    std::fs::write(root.join("truncated"), elf).unwrap();
+    let perms = std::fs::metadata(root.join("fixture"))
+        .unwrap()
+        .permissions();
+    std::fs::set_permissions(root.join("truncated"), perms).unwrap();
+    let state = fresh_state(&base, "truncated");
+    tool(
+        &state,
+        "launch",
+        json!({ "binary": "truncated", "cwd": cwd }),
+    )
+    .await;
+    let at = format!("fixture.c:{LEAF_LINE}");
+    let lookup = tool(&state, "lookup_symbol", json!({ "query": at })).await;
+    let note = text(&lookup["note"]);
+    assert!(note.contains("/p1/truncated: unreadable ELF"), "{lookup}");
+    tool(&state, "stop", json!({})).await;
+}
+
 /// `force_return` targets (#481): `keep` and `k2` live in callee-saved registers across
 /// every call at -O2, and `clobber` saves its own values in them, so a pop that did not
 /// restore them would print the wrong `keep` / `k2`.
@@ -4828,18 +5370,34 @@ int main(int argc, char **argv) {
 
 /// Build `src` as `bin` with `flags` in a fresh project root registered as `p1`.
 async fn gcc_state(name: &str, bin: &str, src: &str, flags: &[&str]) -> Arc<Mutex<AppState>> {
+    cc_state("gcc", "c", name, bin, src, flags).await
+}
+
+/// [`gcc_state`] for a C++ source, built with g++.
+async fn gxx_state(name: &str, bin: &str, src: &str, flags: &[&str]) -> Arc<Mutex<AppState>> {
+    cc_state("g++", "cpp", name, bin, src, flags).await
+}
+
+async fn cc_state(
+    cc: &str,
+    ext: &str,
+    name: &str,
+    bin: &str,
+    src: &str,
+    flags: &[&str],
+) -> Arc<Mutex<AppState>> {
     let base = scratch(name);
     let workspace = base.join("workspace");
     let root = workspace.join("projects").join("p1");
     std::fs::create_dir_all(&root).unwrap();
-    let file = format!("{bin}.c");
+    let file = format!("{bin}.{ext}");
     std::fs::write(root.join(&file), src).unwrap();
-    let status = std::process::Command::new("gcc")
+    let status = std::process::Command::new(cc)
         .args(flags)
         .args(["-g", "-o", bin, &file])
         .current_dir(&root)
         .status()
-        .expect("gcc available (run in the Docker test container)");
+        .unwrap_or_else(|e| panic!("{cc} available (run in the Docker test container): {e}"));
     assert!(status.success(), "{bin} fixture build failed");
     let state = Arc::new(Mutex::new(AppState::new(workspace, base.join("review"))));
     {
@@ -4945,6 +5503,7 @@ async fn force_return_pops_frame_with_value() {
         stop_at(&state, json!("ratio"), false).await;
         let f = tool(&state, "force_return", json!({ "float": 2.5 })).await;
         assert_eq!(f["value"]["xmm0"], 2.5, "{opt}: {f}");
+        assert_eq!(f["exact"], true, "{opt}: {f}");
         assert!(f["value"].get("rax").is_none(), "{opt}: {f}");
 
         // Mid-function, past the prologue: stop in clobber right after its first call,
@@ -5090,7 +5649,8 @@ async fn force_return_refuses_a_thread_holding_an_unreported_stop() {
 }
 
 /// Returns `force_return` cannot fill in: a struct over 16 bytes (sret), a `long double`
-/// (x87), and a 16-byte struct placed by the ABI's field classification.
+/// (x87), and a 16-byte struct placed by the ABI's field classification. `half` and
+/// `twice` are forced with the value in the wrong register class (#548).
 const FORCE_RETURN_TYPES_FIXTURE: &str = r#"#include <stdio.h>
 struct big { long a[4]; };
 struct pair { long a, b; };
@@ -5103,11 +5663,18 @@ __attribute__((noipa)) struct pair mkpair(long x) {
     struct pair p = {x, x * 2};
     return p;
 }
+__attribute__((noipa)) double half(int n) { return n / 2.0; }
+__attribute__((noipa)) long twice(long n) { return n * 2; }
 int main(void) {
     struct big b = mkbig(5);
     long double v = ld(3);
     struct pair p = mkpair(4);
-    printf("big=%ld ld=%.1Lf pair=%ld,%ld\n", b.a[0], v, p.a, p.b);
+    double h1 = half(3);
+    double h2 = half(5);
+    long t = twice(4);
+    (void)h1;
+    (void)t;
+    printf("big=%ld ld=%.1Lf pair=%ld,%ld half=%.2f\n", b.a[0], v, p.a, p.b, h2);
     return 0;
 }
 "#;
@@ -5180,9 +5747,354 @@ async fn force_return_refuses_sret_and_long_double_returns() {
     assert!(text(&pair["warnings"][0]).contains("aggregate"), "{pair}");
     assert_eq!(pair["value"]["rdx"], 8, "{pair}");
 
+    // A double forced with only value: rax is set, but the caller reads xmm0 (#548).
+    stop_at(&state, json!("half"), false).await;
+    let int_only = tool(&state, "force_return", json!({ "value": 7 })).await;
+    assert_eq!(int_only["exact"], false, "{int_only}");
+    let why = text(&int_only["warnings"][0]);
+    assert!(why.contains("xmm0") && why.contains("float"), "{int_only}");
+    // Forced with float, it is exact and the caller prints the value.
+    stop_at(&state, json!("half"), false).await;
+    let fl = tool(&state, "force_return", json!({ "float": 9.25 })).await;
+    assert_eq!(fl["exact"], true, "{fl}");
+    assert!(fl.get("warnings").is_none(), "{fl}");
+    // An integer forced with only float: the caller reads a stale rax.
+    stop_at(&state, json!("twice"), false).await;
+    let fl_only = tool(&state, "force_return", json!({ "float": 1.0 })).await;
+    assert_eq!(fl_only["exact"], false, "{fl_only}");
+    let why = text(&fl_only["warnings"][0]);
+    assert!(why.contains("rax") && why.contains("value"), "{fl_only}");
+
     let exit = cont_to_exit(&state).await;
     assert_eq!(exit["stop_reason"]["kind"], "exited", "{exit}");
     let out = tool(&state, "read_output", json!({})).await;
     let stdout = text(&out["stdout"]["text"]);
-    assert!(stdout.ends_with(" ld=1.0 pair=7,8\n"), "{stdout}");
+    assert!(stdout.ends_with(" ld=1.0 pair=7,8 half=9.25\n"), "{stdout}");
+}
+
+/// An 8-byte C++ class with a user destructor is returned through a hidden pointer like
+/// an sret struct; an 8-byte trivial one comes back in rax (#548).
+const FORCE_RETURN_CPP_FIXTURE: &str = r#"#include <cstdio>
+volatile long sink;
+struct Handle {
+    long fd;
+    explicit Handle(long f) : fd(f) {}
+    ~Handle() { sink = fd; }
+};
+struct Plain { long a; };
+extern "C" __attribute__((noipa)) Handle open_handle(long f) {
+    sink = f;
+    return Handle(f);
+}
+extern "C" __attribute__((noipa)) Plain mkplain(long x) {
+    sink = x;
+    Plain p = {x};
+    return p;
+}
+int main() {
+    Handle h1 = open_handle(3);
+    Handle h2 = open_handle(4);
+    Plain p = mkplain(5);
+    std::printf("fd=%ld plain=%ld\n", h2.fd, p.a);
+    return 0;
+}
+"#;
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn force_return_treats_nontrivial_cpp_class_as_sret() {
+    let _serial = crate::tracer::TEST_SERIAL.lock().await;
+    let state = gxx_state(
+        "debug-force-return-cpp",
+        "rcpp",
+        FORCE_RETURN_CPP_FIXTURE,
+        &["-O0"],
+    )
+    .await;
+    tool(&state, "launch", json!({ "binary": "rcpp" })).await;
+
+    // Refused unless force, and nothing is written.
+    stop_at(&state, json!("open_handle"), false).await;
+    let before = tool(&state, "get_regs", json!({})).await["regs"].clone();
+    let err = call_tool("force_return", json!({ "value": "$rdi" }), &state)
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(err.starts_with("unsafe_pop: "), "{err}");
+    assert!(err.contains("sret") && err.contains("non-trivial"), "{err}");
+    assert!(err.contains("(8 bytes)"), "{err}");
+    let after = tool(&state, "get_regs", json!({})).await["regs"].clone();
+    assert_eq!(before, after, "a refused pop writes nothing");
+    let forced = tool(
+        &state,
+        "force_return",
+        json!({ "value": "$rdi", "force": true }),
+    )
+    .await;
+    assert_eq!(forced["exact"], false, "{forced}");
+    assert!(text(&forced["warnings"][0]).contains("sret"), "{forced}");
+
+    // A trivial 8-byte class is a small aggregate in rax, not sret.
+    stop_at(&state, json!("mkplain"), false).await;
+    let plain = tool(&state, "force_return", json!({ "value": 9 })).await;
+    assert_eq!(plain["exact"], false, "{plain}");
+    assert!(text(&plain["warnings"][0]).contains("aggregate"), "{plain}");
+
+    let exit = cont_to_exit(&state).await;
+    assert_eq!(exit["stop_reason"]["kind"], "exited", "{exit}");
+    let out = tool(&state, "read_output", json!({})).await;
+    let stdout = text(&out["stdout"]["text"]);
+    assert_eq!(stdout, "fd=4 plain=9\n", "{out}");
+}
+
+/// One process event per mode, then `tick(child pid or status)` (#485).
+const PROC_EVENTS_FIXTURE: &str = r#"#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <unistd.h>
+#include <pthread.h>
+#include <sys/wait.h>
+#include <spawn.h>
+extern char **environ;
+volatile long ticks;
+__attribute__((noinline)) void tick(long v) { ticks += v; }
+static void *worker(void *arg) { return arg; }
+static pid_t fork_and_reap(void) {
+    pid_t p = fork();
+    if (p == 0) _exit(0);
+    waitpid(p, NULL, 0);
+    return p;
+}
+int main(int argc, char **argv) {
+    const char *mode = argc > 1 ? argv[1] : "";
+    if (!strcmp(mode, "fork")) {
+        tick(fork_and_reap());
+    } else if (!strcmp(mode, "attach")) {
+        usleep(500000); /* time for a test to attach before the fork */
+        tick(fork_and_reap());
+    } else if (!strcmp(mode, "system")) {
+        tick(system("true"));
+    } else if (!strcmp(mode, "exec")) {
+        char *args[] = {argv[0], "after", NULL};
+        execv("/proc/self/exe", args);
+        return 1;
+    } else if (!strcmp(mode, "thread")) {
+        pthread_t t;
+        pthread_create(&t, NULL, worker, NULL);
+        pthread_join(t, NULL);
+        tick(0);
+    } else if (!strcmp(mode, "many")) {
+        for (int i = 0; i < 40; i++) fork_and_reap();
+        tick(0);
+    } else if (!strcmp(mode, "threads_then_fork")) {
+        for (int i = 0; i < 40; i++) {
+            pthread_t t;
+            pthread_create(&t, NULL, worker, NULL);
+            pthread_join(t, NULL);
+        }
+        tick(fork_and_reap());
+    } else if (!strcmp(mode, "spawn")) {
+        /* String constants on the stack: an unwind that falls off glibc's clone
+           must not report one of these .rodata pointers as the caller. */
+        char *args[] = {"true", "a", "b", "c", NULL};
+        pid_t p;
+        int status = -1;
+        if (posix_spawn(&p, "/bin/true", NULL, NULL, args, environ) == 0)
+            waitpid(p, &status, 0);
+        tick(status);
+    }
+    printf("mode=%s\n", mode);
+    return 0;
+}
+"#;
+
+fn events_of<'a>(stop: &'a Value, kind: &str) -> Vec<&'a Value> {
+    stop["stop_reason"]["events"]
+        .as_array()
+        .map(|a| a.iter().filter(|e| e["kind"] == kind).collect())
+        .unwrap_or_default()
+}
+
+/// Launch `pe <mode>` with a breakpoint on `tick` and continue to it.
+async fn proc_events_to_tick(dir: &str, mode: &str) -> (Arc<Mutex<AppState>>, Value, Value) {
+    let (state, _root) = pthread_state(dir, "pe", PROC_EVENTS_FIXTURE).await;
+    let launched = tool(&state, "launch", json!({ "binary": "pe", "args": [mode] })).await;
+    tool(&state, "set_breakpoint", json!({ "addr": "tick" })).await;
+    let stop = cont(&state).await;
+    assert_eq!(stop["stop_reason"]["kind"], "breakpoint", "{stop}");
+    (state, launched, stop)
+}
+
+/// The fork event names the child `tick` got, and the exit stop does not repeat it.
+async fn assert_fork_reported(state: &Arc<Mutex<AppState>>, pid: i64, stop: &Value) {
+    let forks = events_of(stop, "fork");
+    assert_eq!(forks.len(), 1, "{stop}");
+    assert_eq!(forks[0]["tid"].as_i64(), Some(pid), "{stop}");
+    assert!(
+        text(&forks[0]["at"]).to_ascii_lowercase().contains("fork"),
+        "{stop}"
+    );
+    assert!(
+        text(&forks[0]["caller"]).starts_with("fork_and_reap+"),
+        "{stop}"
+    );
+    let child = tool(state, "get_regs", json!({})).await["regs"]["rdi"].clone();
+    assert_eq!(forks[0]["child_pid"], child, "{stop}");
+    // Launched: through the exiting stop (#490); attached: straight to the exit.
+    let mut exit = cont(state).await;
+    if exit["stop_reason"]["kind"] == "exiting" {
+        assert!(exit["stop_reason"].get("events").is_none(), "{exit}");
+        exit = cont(state).await;
+    }
+    assert_eq!(exit["stop_reason"]["kind"], "exited", "{exit}");
+    assert!(exit["stop_reason"].get("events").is_none(), "{exit}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn fork_events_are_reported_and_listed() {
+    let _serial = crate::tracer::TEST_SERIAL.lock().await;
+    let (state, launched, stop) = proc_events_to_tick("proc-events-fork", "fork").await;
+    let pid = launched["pid"].as_i64().unwrap();
+    let listed = tool(&state, "list_targets", json!({})).await;
+    assert_eq!(listed["targets"][0]["pid"].as_i64(), Some(pid), "{listed}");
+    assert_eq!(
+        listed["targets"][0]["parent_pid"].as_u64(),
+        Some(u64::from(std::process::id())),
+        "a launched target is a child of petard-control: {listed}"
+    );
+    assert_fork_reported(&state, pid, &stop).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn system_reports_the_vfork_but_not_the_released_childs_exec() {
+    let _serial = crate::tracer::TEST_SERIAL.lock().await;
+    let (state, launched, stop) = proc_events_to_tick("proc-events-system", "system").await;
+    let vforks = events_of(&stop, "vfork");
+    assert_eq!(vforks.len(), 1, "{stop}");
+    assert_eq!(vforks[0]["tid"], launched["pid"], "{stop}");
+    assert!(vforks[0]["child_pid"].as_i64().unwrap() > 0, "{stop}");
+    assert!(vforks[0].get("caller").is_none(), "{stop}");
+    assert!(events_of(&stop, "exec").is_empty(), "{stop}");
+    assert!(events_of(&stop, "fork").is_empty(), "{stop}");
+    let regs = tool(&state, "get_regs", json!({})).await;
+    assert_eq!(
+        regs["regs"]["rdi"], 0,
+        "system(\"true\") returned 0: {regs}"
+    );
+    let exit = cont_to_exit(&state).await;
+    assert_eq!(exit["stop_reason"]["kind"], "exited", "{exit}");
+}
+
+/// The vfork of `posix_spawn` stops in glibc's `clone`, which ends the unwind: no
+/// caller, rather than a data pointer read off the stack.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn posix_spawn_vfork_has_no_caller() {
+    let _serial = crate::tracer::TEST_SERIAL.lock().await;
+    let (state, _launched, stop) = proc_events_to_tick("proc-events-spawn", "spawn").await;
+    let vforks = events_of(&stop, "vfork");
+    assert_eq!(vforks.len(), 1, "{stop}");
+    assert!(vforks[0]["at"].is_string(), "{stop}");
+    assert!(vforks[0].get("caller").is_none(), "{stop}");
+    let regs = tool(&state, "get_regs", json!({})).await;
+    assert_eq!(regs["regs"]["rdi"], 0, "posix_spawn of true: {regs}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn exec_of_self_is_reported_on_the_exit_stop() {
+    let _serial = crate::tracer::TEST_SERIAL.lock().await;
+    let (state, root) = pthread_state("proc-events-exec", "pe", PROC_EVENTS_FIXTURE).await;
+    let launched = tool(
+        &state,
+        "launch",
+        json!({ "binary": "pe", "args": ["exec"] }),
+    )
+    .await;
+    // The exec is reported on the next stop: the exiting stop (#490).
+    let exit = cont(&state).await;
+    assert_eq!(exit["stop_reason"]["kind"], "exiting", "{exit}");
+    assert_eq!(exit["stop_reason"]["exit_code"], 0, "{exit}");
+    let gone = cont(&state).await;
+    assert_eq!(gone["stop_reason"]["kind"], "exited", "{gone}");
+    assert!(gone["stop_reason"].get("events").is_none(), "{gone}");
+    let out = tool(&state, "read_output", json!({})).await;
+    assert_eq!(out["stdout"]["text"], "mode=after\n", "{out}");
+    let execs = events_of(&exit, "exec");
+    assert_eq!(execs.len(), 1, "{exit}");
+    assert_eq!(execs[0]["tid"], launched["pid"], "{exit}");
+    let binary = std::fs::canonicalize(root.join("pe")).unwrap();
+    assert_eq!(
+        text(&execs[0]["path"]),
+        binary.display().to_string(),
+        "{exit}"
+    );
+    assert!(execs[0].get("former_tid").is_none(), "{exit}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn pthread_create_is_counted_not_listed() {
+    let _serial = crate::tracer::TEST_SERIAL.lock().await;
+    let (_state, _launched, stop) = proc_events_to_tick("proc-events-thread", "thread").await;
+    assert_eq!(stop["stop_reason"]["threads_created"], 1, "{stop}");
+    assert!(stop["stop_reason"].get("events").is_none(), "{stop}");
+}
+
+/// A thread pool must not push the fork out of the bounded event list.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn fork_after_many_threads_keeps_its_row() {
+    let _serial = crate::tracer::TEST_SERIAL.lock().await;
+    let (state, launched, stop) =
+        proc_events_to_tick("proc-events-threads-fork", "threads_then_fork").await;
+    assert_eq!(stop["stop_reason"]["threads_created"], 40, "{stop}");
+    assert!(
+        stop["stop_reason"].get("events_dropped").is_none(),
+        "{stop}"
+    );
+    assert_eq!(
+        stop["stop_reason"]["events"].as_array().map(Vec::len),
+        Some(1)
+    );
+    assert_fork_reported(&state, launched["pid"].as_i64().unwrap(), &stop).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn events_beyond_the_per_stop_cap_are_counted_as_dropped() {
+    let _serial = crate::tracer::TEST_SERIAL.lock().await;
+    let (_state, _launched, stop) = proc_events_to_tick("proc-events-many", "many").await;
+    let forks = events_of(&stop, "fork");
+    assert_eq!(forks.len(), 32, "{stop}");
+    assert_eq!(
+        stop["stop_reason"]["events_dropped"],
+        json!({ "fork": 8 }),
+        "{stop}"
+    );
+    let children: std::collections::HashSet<i64> = forks
+        .iter()
+        .map(|e| e["child_pid"].as_i64().unwrap())
+        .collect();
+    assert_eq!(children.len(), 32, "one row per child: {stop}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn fork_events_are_reported_under_attach() {
+    let _serial = crate::tracer::TEST_SERIAL.lock().await;
+    let (state, root) = pthread_state("proc-events-attach", "pe", PROC_EVENTS_FIXTURE).await;
+    // A descendant of this process, so Yama ptrace_scope=1 allows the attach.
+    let mut child = std::process::Command::new(root.join("pe"))
+        .arg("attach")
+        .current_dir(&root)
+        .stdout(std::process::Stdio::null())
+        .spawn()
+        .expect("spawn pe");
+    let pid = child.id() as i64;
+    tool(&state, "attach", json!({ "pid": pid })).await;
+    let listed = tool(&state, "list_targets", json!({})).await;
+    assert_eq!(
+        listed["targets"][0]["parent_pid"].as_u64(),
+        Some(u64::from(std::process::id())),
+        "{listed}"
+    );
+    tool(&state, "set_breakpoint", json!({ "addr": "tick" })).await;
+    let stop = cont(&state).await;
+    assert_eq!(stop["stop_reason"]["kind"], "breakpoint", "{stop}");
+    assert_fork_reported(&state, pid, &stop).await;
+    let _ = child.wait();
 }

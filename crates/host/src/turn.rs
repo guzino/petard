@@ -5356,6 +5356,7 @@ async fn terminal_git_auth(
         session,
         installs,
         api_base: api_base.to_string(),
+        env: crate::env_source::EnvSource::process(),
     };
     let scope = crate::github_auth::git_http_scope(push);
     let token = match provider.resolve(project_id, &owner, &repo, scope).await {
@@ -5363,7 +5364,7 @@ async fn terminal_git_auth(
         Ok(None) => return None,
         Err(_) => {
             tracing::warn!("git installation token was not minted; trying the host env");
-            match EnvFallbackProvider
+            match EnvFallbackProvider::default()
                 .resolve(project_id, &owner, &repo, scope)
                 .await
             {

@@ -8,6 +8,7 @@ mod attachments;
 mod compact;
 mod context_index;
 mod context_view;
+mod env_source;
 mod exec_test;
 mod facts;
 mod fast_lane;
@@ -4990,6 +4991,7 @@ async fn handle_http(stream: &mut TcpStream, state: Arc<Mutex<HostState>>) -> Re
                 &mut body_bytes,
                 &api_base,
                 install.as_ref(),
+                &crate::env_source::EnvSource::process(),
             )
             .await
         }

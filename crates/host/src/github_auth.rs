@@ -10,14 +10,14 @@
 //! not store a token. A single terminal `git fetch`, `pull`, `push`, `clone`, `ls-remote`,
 //! or `submodule` invocation receives a fresh ephemeral askpass, and the tool result is scrubbed.
 
+use crate::env_source::EnvSource;
 use anyhow::Result;
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
-use std::env;
 use std::fmt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{compiler_fence, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -117,8 +117,11 @@ pub trait GitHubTokenProvider: Send + Sync {
 /// Headless CI and dev fallback. Not an end-user setup step.
 ///
 /// Used only when the desktop session slot is empty. Resolution is `GITHUB_TOKEN`,
-/// then `GH_TOKEN`, then `PETARD_GITHUB_TOKEN`.
-pub struct EnvFallbackProvider;
+/// then `GH_TOKEN`, then `PETARD_GITHUB_TOKEN`, read from `env`.
+#[derive(Default)]
+pub struct EnvFallbackProvider {
+    pub(crate) env: EnvSource,
+}
 
 #[async_trait::async_trait]
 impl GitHubTokenProvider for EnvFallbackProvider {
@@ -129,30 +132,19 @@ impl GitHubTokenProvider for EnvFallbackProvider {
         _repo: &str,
         _scope: TokenScope,
     ) -> Result<Option<ResolvedToken>> {
-        let _guard = lock_env();
-        Ok(read_env_fallback())
+        Ok(read_env_fallback(&self.env))
     }
 }
 
 const ENV_KEYS: [&str; 3] = ["GITHUB_TOKEN", "GH_TOKEN", "PETARD_GITHUB_TOKEN"];
 
-fn read_env_fallback() -> Option<ResolvedToken> {
+fn read_env_fallback(env: &EnvSource) -> Option<ResolvedToken> {
     let secret = ENV_KEYS.into_iter().find_map(|key| {
-        env::var(key)
-            .ok()
+        env.var(key)
             .map(|value| value.trim().to_string())
             .filter(|value| !value.is_empty())
     })?;
     Some(ResolvedToken::new(secret, TokenSource::EnvFallback, None))
-}
-
-fn env_mutex() -> &'static Mutex<()> {
-    static LOCK: Mutex<()> = Mutex::new(());
-    &LOCK
-}
-
-fn lock_env() -> MutexGuard<'static, ()> {
-    env_mutex().lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 struct SessionSecret {
@@ -239,6 +231,8 @@ pub(crate) struct SessionThenEnv {
     pub session: Arc<DesktopSessionStore>,
     pub installs: Arc<InstallationStore>,
     pub api_base: String,
+    /// App credentials and the CI fallback token. `EnvSource::process()` in production.
+    pub env: EnvSource,
 }
 
 impl SessionThenEnv {
@@ -248,6 +242,7 @@ impl SessionThenEnv {
             session,
             installs: Arc::new(InstallationStore::ephemeral()),
             api_base: "https://api.github.com".into(),
+            env: EnvSource::process(),
         }
     }
 }
@@ -267,14 +262,16 @@ impl GitHubTokenProvider for SessionThenEnv {
         let now = unix_now();
         if let Some(token) = self
             .installs
-            .mint_for(owner, repo, scope, &self.api_base, now)
+            .mint_for(owner, repo, scope, &self.api_base, now, &self.env)
             .await?
         {
             return Ok(Some(token));
         }
-        EnvFallbackProvider
-            .resolve(project_id, owner, repo, scope)
-            .await
+        EnvFallbackProvider {
+            env: self.env.clone(),
+        }
+        .resolve(project_id, owner, repo, scope)
+        .await
     }
 }
 
@@ -431,6 +428,7 @@ impl InstallationStore {
         scope: TokenScope,
         api_base: &str,
         now: u64,
+        env: &EnvSource,
     ) -> Result<Option<ResolvedToken>> {
         let Some(record) = self.record() else {
             return Ok(None);
@@ -442,7 +440,7 @@ impl InstallationStore {
         if let Some(hit) = self.cached(&key, now) {
             return Ok(Some(hit));
         }
-        let Some((app_id, pem)) = read_app_credentials()? else {
+        let Some((app_id, pem)) = read_app_credentials(env)? else {
             anyhow::bail!("github app credentials are not configured");
         };
         let jwt = sign_app_jwt(&app_id, pem.as_str(), now).map_err(|err| anyhow::anyhow!(err))?;
@@ -483,14 +481,13 @@ impl Drop for SecretText {
     }
 }
 
-fn read_app_credentials() -> Result<Option<(String, SecretText)>> {
-    let _guard = lock_env();
-    let app_id = env::var(APP_ID_ENV)
-        .ok()
+fn read_app_credentials(env: &EnvSource) -> Result<Option<(String, SecretText)>> {
+    let app_id = env
+        .var(APP_ID_ENV)
         .map(|value| value.trim().to_string())
         .filter(|value| !value.is_empty());
-    let pem = env::var(APP_KEY_ENV)
-        .ok()
+    let pem = env
+        .var(APP_KEY_ENV)
         .map(|value| value.trim().to_string())
         .filter(|value| !value.is_empty());
     match (app_id, pem) {
@@ -984,7 +981,11 @@ fn take_token(body: &mut Value) -> String {
     }
 }
 
-fn session_status(store: &DesktopSessionStore, install: Option<&InstallationRecord>) -> Value {
+fn session_status(
+    store: &DesktopSessionStore,
+    install: Option<&InstallationRecord>,
+    env: &EnvSource,
+) -> Value {
     if let Some(login) = store.login() {
         return json!({
             "ok": true,
@@ -1002,8 +1003,7 @@ fn session_status(store: &DesktopSessionStore, install: Option<&InstallationReco
             "installation_id": record.installation_id,
         });
     }
-    let _guard = lock_env();
-    if read_env_fallback().is_some() {
+    if read_env_fallback(env).is_some() {
         return json!({
             "ok": true,
             "connected": true,
@@ -1037,6 +1037,7 @@ pub(crate) async fn ingest_github_session(
     raw: &mut Vec<u8>,
     api_base: &str,
     install: Option<&InstallationRecord>,
+    env: &EnvSource,
 ) -> (u16, Value) {
     let _ = std::fs::metadata(workspace);
     match (method, route) {
@@ -1044,7 +1045,7 @@ pub(crate) async fn ingest_github_session(
             zeroize_bytes(raw);
             let mut token = take_token(body);
             zeroize_string(&mut token);
-            (200, session_status(store, install))
+            (200, session_status(store, install, env))
         }
         ("DELETE", SessionRoute::Session) => {
             zeroize_bytes(raw);
@@ -1053,7 +1054,9 @@ pub(crate) async fn ingest_github_session(
             store.clear();
             (200, cleared_body())
         }
-        ("POST", SessionRoute::Session) => post_session(store, body, raw, api_base, install).await,
+        ("POST", SessionRoute::Session) => {
+            post_session(store, body, raw, api_base, install, env).await
+        }
         _ => {
             zeroize_bytes(raw);
             let mut token = take_token(body);
@@ -1069,6 +1072,7 @@ async fn post_session(
     raw: &mut Vec<u8>,
     api_base: &str,
     install: Option<&InstallationRecord>,
+    env: &EnvSource,
 ) -> (u16, Value) {
     let mut token = take_token(body);
     zeroize_bytes(raw);
@@ -1092,7 +1096,7 @@ async fn post_session(
             store.set(&owned, &login);
             let mut owned = owned;
             zeroize_string(&mut owned);
-            let mut reply = session_status(store, install);
+            let mut reply = session_status(store, install, env);
             if let Some(obj) = reply.as_object_mut() {
                 obj.remove("token");
             }
@@ -1129,23 +1133,15 @@ mod tests {
 
     #[tokio::test]
     async fn env_fallback_order_when_session_and_installation_are_absent() {
-        let saved: Vec<(&str, Option<String>)> = ENV_KEYS
-            .iter()
-            .map(|key| (*key, env::var(key).ok()))
-            .collect();
-        let _restore = EnvRestore { saved };
-        for key in ENV_KEYS {
-            env::remove_var(key);
-        }
-
-        let provider = EnvFallbackProvider;
+        let env = isolated_env();
+        let provider = EnvFallbackProvider { env: env.clone() };
         let none = provider
             .resolve(None, "guzino", "petard", TokenScope::ReadIssues)
             .await
             .unwrap();
         assert!(none.is_none());
 
-        env::set_var("PETARD_GITHUB_TOKEN", "from-petard");
+        env.set("PETARD_GITHUB_TOKEN", "from-petard");
         let petard = provider
             .resolve(None, "guzino", "petard", TokenScope::ReadIssues)
             .await
@@ -1154,7 +1150,7 @@ mod tests {
         assert_eq!(petard.source, TokenSource::EnvFallback);
         assert_eq!(petard.as_str(), "from-petard");
 
-        env::set_var("GH_TOKEN", "from-gh");
+        env.set("GH_TOKEN", "from-gh");
         let gh = provider
             .resolve(None, "guzino", "petard", TokenScope::ReadIssues)
             .await
@@ -1162,7 +1158,7 @@ mod tests {
             .unwrap();
         assert_eq!(gh.as_str(), "from-gh");
 
-        env::set_var("GITHUB_TOKEN", "   ");
+        env.set("GITHUB_TOKEN", "   ");
         let skipped_blank = provider
             .resolve(None, "guzino", "petard", TokenScope::ReadIssues)
             .await
@@ -1170,7 +1166,7 @@ mod tests {
             .unwrap();
         assert_eq!(skipped_blank.as_str(), "from-gh");
 
-        env::set_var("GITHUB_TOKEN", "from-github");
+        env.set("GITHUB_TOKEN", "from-github");
         let first = provider
             .resolve(None, "guzino", "petard", TokenScope::ReadIssues)
             .await
@@ -1179,19 +1175,15 @@ mod tests {
         assert_eq!(first.as_str(), "from-github");
     }
 
-    struct EnvRestore {
-        saved: Vec<(&'static str, Option<String>)>,
-    }
-
-    impl Drop for EnvRestore {
-        fn drop(&mut self) {
-            for (key, value) in self.saved.drain(..) {
-                match value {
-                    Some(previous) => env::set_var(key, previous),
-                    None => env::remove_var(key),
-                }
-            }
-        }
+    /// Every GitHub variable hidden, whatever the real environment holds. Tests set
+    /// values on this overlay and never touch the process environment (#536).
+    fn isolated_env() -> EnvSource {
+        let hidden: Vec<(&str, Option<&str>)> = ENV_KEYS
+            .iter()
+            .chain([APP_ID_ENV, APP_KEY_ENV].iter())
+            .map(|key| (*key, None))
+            .collect();
+        EnvSource::overlay(&hidden)
     }
 
     #[test]
@@ -1246,19 +1238,15 @@ mod tests {
 
     #[tokio::test]
     async fn session_token_wins_over_env_and_an_empty_post_clears_it() {
-        let saved: Vec<(&str, Option<String>)> = ENV_KEYS
-            .iter()
-            .map(|key| (*key, env::var(key).ok()))
-            .collect();
-        let _restore = EnvRestore { saved };
-        for key in ENV_KEYS {
-            env::remove_var(key);
-        }
-        env::set_var("GITHUB_TOKEN", "from-env-should-lose");
+        let env = isolated_env();
+        env.set("GITHUB_TOKEN", "from-env-should-lose");
 
         let store = Arc::new(DesktopSessionStore::new());
         store.set("from-session", "guzino");
-        let provider = SessionThenEnv::from_session(Arc::clone(&store));
+        let provider = SessionThenEnv {
+            env: env.clone(),
+            ..SessionThenEnv::from_session(Arc::clone(&store))
+        };
         let resolved = provider
             .resolve(None, "guzino", "petard", TokenScope::ReadIssues)
             .await
@@ -1282,6 +1270,7 @@ mod tests {
             &mut raw,
             "http://127.0.0.1:1",
             None,
+            &env,
         )
         .await;
         assert_eq!(status, 200);
@@ -1294,14 +1283,7 @@ mod tests {
     #[tokio::test]
     async fn session_post_stays_in_ram_and_the_response_has_no_token() {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
-        let saved: Vec<(&str, Option<String>)> = ENV_KEYS
-            .iter()
-            .map(|key| (*key, env::var(key).ok()))
-            .collect();
-        let _restore = EnvRestore { saved };
-        for key in ENV_KEYS {
-            env::remove_var(key);
-        }
+        let env = isolated_env();
 
         let secret = "ghp_session_sentinel_zz";
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -1356,6 +1338,7 @@ mod tests {
             &mut raw,
             &api_base,
             None,
+            &env,
         )
         .await;
         assert_eq!(status, 200, "{reply}");
@@ -1389,6 +1372,7 @@ mod tests {
             &mut raw,
             &api_base,
             None,
+            &env,
         )
         .await;
         assert_eq!(status, 401);
@@ -1408,6 +1392,7 @@ mod tests {
             &mut raw,
             &api_base,
             None,
+            &env,
         )
         .await;
         assert_eq!(status, 200);
@@ -1427,6 +1412,7 @@ mod tests {
             &mut raw,
             &api_base,
             None,
+            &env,
         )
         .await;
         assert_eq!(status, 200);
@@ -1558,38 +1544,10 @@ mod tests {
     #[tokio::test]
     async fn installation_token_beats_env_and_a_session_beats_both() {
         const PKCS8: &[u8] = include_bytes!("../testdata/rsa_test_private_key_2048.p8");
-        let saved_app_id = env::var(APP_ID_ENV).ok();
-        let saved_key = env::var(APP_KEY_ENV).ok();
-        let saved_github = env::var("GITHUB_TOKEN").ok();
-        struct AppEnvRestore {
-            app_id: Option<String>,
-            key: Option<String>,
-            github: Option<String>,
-        }
-        impl Drop for AppEnvRestore {
-            fn drop(&mut self) {
-                match self.app_id.take() {
-                    Some(value) => env::set_var(APP_ID_ENV, value),
-                    None => env::remove_var(APP_ID_ENV),
-                }
-                match self.key.take() {
-                    Some(value) => env::set_var(APP_KEY_ENV, value),
-                    None => env::remove_var(APP_KEY_ENV),
-                }
-                match self.github.take() {
-                    Some(value) => env::set_var("GITHUB_TOKEN", value),
-                    None => env::remove_var("GITHUB_TOKEN"),
-                }
-            }
-        }
-        let _restore = AppEnvRestore {
-            app_id: saved_app_id,
-            key: saved_key,
-            github: saved_github,
-        };
-        env::set_var(APP_ID_ENV, "4242");
-        env::set_var(APP_KEY_ENV, pem_encode_pkcs8(PKCS8));
-        env::set_var("GITHUB_TOKEN", "from-env-should-lose");
+        let env = isolated_env();
+        env.set(APP_ID_ENV, "4242");
+        env.set(APP_KEY_ENV, &pem_encode_pkcs8(PKCS8));
+        env.set("GITHUB_TOKEN", "from-env-should-lose");
 
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
@@ -1643,24 +1601,26 @@ mod tests {
         assert!(!on_disk.contains("ghs_"));
         assert!(!on_disk.contains("BEGIN PRIVATE KEY"));
 
-        env::remove_var(APP_ID_ENV);
-        env::remove_var(APP_KEY_ENV);
+        env.remove(APP_ID_ENV);
+        env.remove(APP_KEY_ENV);
         let blocked = SessionThenEnv {
             session: Arc::new(DesktopSessionStore::new()),
             installs: Arc::clone(&installs),
             api_base: api_base.clone(),
+            env: env.clone(),
         }
         .resolve(None, "guzino", "petard", TokenScope::ReadIssues)
         .await;
         assert!(blocked.is_err());
-        env::set_var(APP_ID_ENV, "4242");
-        env::set_var(APP_KEY_ENV, pem_encode_pkcs8(PKCS8));
+        env.set(APP_ID_ENV, "4242");
+        env.set(APP_KEY_ENV, &pem_encode_pkcs8(PKCS8));
 
         let session = Arc::new(DesktopSessionStore::new());
         let provider = SessionThenEnv {
             session: Arc::clone(&session),
             installs: Arc::clone(&installs),
             api_base: api_base.clone(),
+            env: env.clone(),
         };
         let minted = provider
             .resolve(None, "guzino", "petard", TokenScope::ReadIssues)
