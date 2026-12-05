@@ -1642,8 +1642,9 @@ impl Resolver {
     }
 
     /// Like [`Self::frame_rule`], and when there is none, why: `Some` when `.eh_frame`
-    /// covers `pc` with a CFA this unwinder cannot use (a DWARF expression, as in PLT
-    /// stubs and sigreturn trampolines, or another base register), `None` without CFI.
+    /// covers `pc` with a CFA this unwinder cannot use (a DWARF expression that is not
+    /// `rsp`/`rbp` plus a constant at `pc`, as in sigreturn trampolines, or another base
+    /// register), `None` without CFI.
     pub fn frame_rule_or_why(
         &self,
         pc: u64,
@@ -1681,7 +1682,10 @@ impl Resolver {
                 };
                 (reg, *offset)
             }
-            gimli::CfaRule::Expression(_) => return Err(Some("CFA is a DWARF expression")),
+            gimli::CfaRule::Expression(expr) => {
+                let expr = expr.get(&eh).map_err(|_| None)?;
+                register_plus_offset_cfa(expr, pc).ok_or(Some("CFA is a DWARF expression"))?
+            }
         };
         let offset_of = |reg: gimli::Register| match row.register(reg) {
             Some(gimli::RegisterRule::Offset(n)) => Some(n),
@@ -1722,6 +1726,91 @@ impl Resolver {
     /// Number of modules with symbols (for diagnostics).
     pub fn module_count(&self) -> usize {
         self.modules.len()
+    }
+}
+
+/// A CFA expression that comes down to `rsp` or `rbp` plus a constant once `rip` is `pc`.
+/// That covers ld's lazy `.plt` rule, `rsp + 8 + ((rip & 15) >= 11 ? 8 : 0)`: the stub's
+/// `push` has run from offset 11 on.
+fn register_plus_offset_cfa<R: gimli::Reader>(
+    expr: gimli::Expression<R>,
+    pc: u64,
+) -> Option<(CfaReg, i64)> {
+    use gimli::Operation as Op;
+    #[derive(Clone, Copy)]
+    enum Val {
+        Const(u64),
+        Reg(CfaReg, i64),
+    }
+    let encoding = gimli::Encoding {
+        format: gimli::Format::Dwarf32,
+        version: 4,
+        address_size: 8,
+    };
+    let mut ops = expr.operations(encoding);
+    let mut stack: Vec<Val> = Vec::new();
+    while let Some(op) = ops.next().ok()? {
+        let pushed = match op {
+            Op::UnsignedConstant { value } => Val::Const(value),
+            Op::SignedConstant { value } => Val::Const(value as u64),
+            Op::RegisterOffset {
+                register, offset, ..
+            } => match register {
+                gimli::X86_64::RSP => Val::Reg(CfaReg::Rsp, offset),
+                gimli::X86_64::RBP => Val::Reg(CfaReg::Rbp, offset),
+                gimli::X86_64::RA => Val::Const(pc.wrapping_add_signed(offset)),
+                _ => return None,
+            },
+            Op::PlusConstant { value } => match stack.pop()? {
+                Val::Const(a) => Val::Const(a.wrapping_add(value)),
+                Val::Reg(r, o) => Val::Reg(r, o.wrapping_add(value as i64)),
+            },
+            Op::Plus => match (stack.pop()?, stack.pop()?) {
+                (Val::Const(a), Val::Const(b)) => Val::Const(a.wrapping_add(b)),
+                (Val::Const(c), Val::Reg(r, o)) | (Val::Reg(r, o), Val::Const(c)) => {
+                    Val::Reg(r, o.wrapping_add(c as i64))
+                }
+                _ => return None,
+            },
+            Op::Minus => match (stack.pop()?, stack.pop()?) {
+                (Val::Const(b), Val::Const(a)) => Val::Const(a.wrapping_sub(b)),
+                (Val::Const(c), Val::Reg(r, o)) => Val::Reg(r, o.wrapping_sub(c as i64)),
+                _ => return None,
+            },
+            Op::And
+            | Op::Or
+            | Op::Shl
+            | Op::Shr
+            | Op::Ge
+            | Op::Gt
+            | Op::Le
+            | Op::Lt
+            | Op::Eq
+            | Op::Ne => {
+                let (Val::Const(b), Val::Const(a)) = (stack.pop()?, stack.pop()?) else {
+                    return None;
+                };
+                let (sa, sb) = (a as i64, b as i64);
+                Val::Const(match op {
+                    Op::And => a & b,
+                    Op::Or => a | b,
+                    Op::Shl => a.checked_shl(b.try_into().ok()?).unwrap_or(0),
+                    Op::Shr => a.checked_shr(b.try_into().ok()?).unwrap_or(0),
+                    Op::Ge => u64::from(sa >= sb),
+                    Op::Gt => u64::from(sa > sb),
+                    Op::Le => u64::from(sa <= sb),
+                    Op::Lt => u64::from(sa < sb),
+                    Op::Eq => u64::from(a == b),
+                    _ => u64::from(a != b),
+                })
+            }
+            _ => return None,
+        };
+        stack.push(pushed);
+    }
+    match stack.as_slice() {
+        [Val::Reg(r, o)] => Some((*r, *o)),
+        _ => None,
     }
 }
 

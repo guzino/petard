@@ -5521,3 +5521,128 @@ async fn fork_events_are_reported_under_attach() {
     assert_fork_reported(&state, pid, &stop).await;
     let _ = child.wait();
 }
+
+const PLT_LIB: &str = r#"#include <unistd.h>
+__attribute__((noinline)) int foo(void) {
+    return getppid() > 0 ? 0 : 1;
+}
+"#;
+const PLT_MAIN: &str = r#"#include <sys/wait.h>
+#include <unistd.h>
+int foo(void);
+int main(void) {
+    int r = foo();
+    pid_t child = fork();
+    if (child == 0)
+        _exit(0);
+    waitpid(child, 0, 0);
+    return r;
+}
+"#;
+
+async fn frame_symbols(state: &Arc<Mutex<AppState>>) -> (Vec<String>, Value) {
+    let bt = tool(state, "backtrace", json!({ "detail": true })).await;
+    let symbols = bt["frames"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|f| text(&f["symbol"]).to_string())
+        .collect();
+    (symbols, bt)
+}
+
+/// #524: ld describes `.plt` with a CFA expression; stopped in a stub of the program or
+/// of a shared library, the caller is still frame 1 (not skipped by the rbp chain).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn backtrace_from_plt_stubs_keeps_the_caller() {
+    let _serial = crate::tracer::TEST_SERIAL.lock().await;
+    for (layout, link) in [("lazy", "-Wl,-z,lazy"), ("now", "-Wl,-z,now")] {
+        let base = scratch(&format!("plt-unwind-{layout}"));
+        let workspace = base.join("workspace");
+        let root = workspace.join("projects").join("p1");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(root.join("foo.c"), PLT_LIB).unwrap();
+        std::fs::write(root.join("main.c"), PLT_MAIN).unwrap();
+        let common = [
+            "-O0",
+            "-g",
+            "-fno-omit-frame-pointer",
+            "-fcf-protection=none",
+        ];
+        for args in [
+            &["-shared", "-fPIC", link, "-o", "libfoo.so", "foo.c"][..],
+            &[
+                link,
+                "-o",
+                "plt",
+                "main.c",
+                "-L.",
+                "-lfoo",
+                "-Wl,-rpath,$ORIGIN",
+            ][..],
+        ] {
+            let status = std::process::Command::new("gcc")
+                .args(common)
+                .args(args)
+                .current_dir(&root)
+                .status()
+                .expect("gcc available (run in the Docker test container)");
+            assert!(status.success(), "{layout}: build {args:?} failed");
+        }
+        let state = Arc::new(Mutex::new(AppState::new(workspace, base.join("review"))));
+        {
+            let mut app = state.lock().await;
+            let AppState {
+                session, review, ..
+            } = &mut *app;
+            review
+                .register_session("p1", &root, None, &session.ir)
+                .expect("review session");
+        }
+        tool(&state, "launch", json!({ "binary": "plt" })).await;
+        tool(&state, "set_breakpoint", json!({ "addr": "main" })).await;
+        let stop = cont(&state).await;
+        assert_eq!(
+            stop["stop_reason"]["kind"], "breakpoint",
+            "{layout}: {stop}"
+        );
+        tool(&state, "set_breakpoint", json!({ "addr": "getppid@plt" })).await;
+        tool(&state, "set_breakpoint", json!({ "addr": "fork@plt" })).await;
+
+        let stop = cont(&state).await;
+        assert_eq!(
+            stop["stop_reason"]["kind"], "breakpoint",
+            "{layout}: {stop}"
+        );
+        let (symbols, bt) = frame_symbols(&state).await;
+        assert!(
+            symbols.starts_with(&["getppid@plt".into(), "foo".into(), "main".into()]),
+            "{layout}: {symbols:?} / {bt}"
+        );
+
+        let stop = cont(&state).await;
+        assert_eq!(
+            stop["stop_reason"]["kind"], "breakpoint",
+            "{layout}: {stop}"
+        );
+        let (symbols, bt) = frame_symbols(&state).await;
+        assert!(
+            symbols.starts_with(&["fork@plt".into(), "main".into()]),
+            "{layout}: {symbols:?} / {bt}"
+        );
+        if layout == "lazy" {
+            // First call: `jmp *GOT` lands on the stub's `push`, then its `jmp .plt[0]` at
+            // +0xb, where the pushed index moves the CFA up by 8.
+            tool(&state, "step", json!({})).await;
+            let step = tool(&state, "step", json!({})).await;
+            let at = text(&step["stop_reason"]["location"]);
+            assert!(at.starts_with("fork@plt+0xb"), "{step}");
+            let (symbols, bt) = frame_symbols(&state).await;
+            assert!(
+                symbols.starts_with(&["fork@plt".into(), "main".into()]),
+                "{layout}: {symbols:?} / {bt}"
+            );
+        }
+        tool(&state, "reset", json!({})).await;
+    }
+}
