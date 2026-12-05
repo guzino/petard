@@ -1808,18 +1808,18 @@ pub fn host_local_tool_schemas() -> Vec<Value> {
             "type": "function",
             "function": {
                 "name": "exec_build",
-                "description": "Allowlisted build for the project toolchain (c-gnu: gcc single or multi-TU via sources[]; python3: py_compile; node22: node --check; rust-stable: rustc/cargo). No raw shell.",
+                "description": "Allowlisted build for the project toolchain (c-gnu: gcc single or multi-TU via sources[]; python3: py_compile; node22: node --check; rust-stable: rustc/cargo; go-stable: go build -gcflags='all=-N -l'). No raw shell.",
                 "parameters": {
                     "type": "object",
                     "properties": {
-                        "source": { "type": "string", "description": "Relative source path (default bugsum.c / main.py / main.js / main.rs)" },
+                        "source": { "type": "string", "description": "Relative source path (default bugsum.c / main.py / main.js / main.rs / main.go without go.mod)" },
                         "sources": {
                             "type": "array",
                             "items": { "type": "string" },
                             "description": "c-gnu only: multiple relative .c files to link together (preferred over source when >1 TU)"
                         },
-                        "output": { "type": "string", "description": "Relative output binary name for c-gnu/rustc" },
-                        "package": { "type": "string", "description": "rust-stable with Cargo.toml: cargo -p <package>" },
+                        "output": { "type": "string", "description": "Relative output binary name for c-gnu/rustc/go-stable" },
+                        "package": { "type": "string", "description": "rust-stable with Cargo.toml: cargo -p <package>; go-stable with go.mod: the package to build, . (default) or ./path" },
                         "lib": { "type": "boolean", "description": "rust-stable with Cargo.toml: build only the library (--lib)" },
                         "locked": { "type": "boolean", "description": "cargo --locked" },
                         "release": { "type": "boolean", "description": "cargo --release" },

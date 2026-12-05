@@ -809,6 +809,121 @@ async fn runtime_info_detects_go_lua_and_luajit_from_symbols() {
     assert_eq!(hints(&plain), ["native_or_unknown"], "{plain}");
 }
 
+/// Goroutines, timers and an `os/exec` child: the Go runtime paths the sandbox seccomp
+/// profile has to allow under ptrace.
+const GO_FIXTURE_MAIN: &str = r#"package main
+
+import (
+	"fmt"
+	"os"
+	"os/exec"
+	"sync"
+	"time"
+)
+
+func main() {
+	var wg sync.WaitGroup
+	squares := make([]int, 4)
+	for i := range squares {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			time.Sleep(time.Duration(i) * time.Millisecond)
+			squares[i] = i * i
+		}()
+	}
+	wg.Wait()
+	<-time.After(5 * time.Millisecond)
+	if err := exec.Command("/bin/true").Run(); err != nil {
+		fmt.Fprintln(os.Stderr, "exec:", err)
+		os.Exit(1)
+	}
+	fmt.Println("squares", squares)
+}
+"#;
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn go_binary_launches_and_is_detected() {
+    let has_go = std::process::Command::new("go")
+        .arg("version")
+        .output()
+        .is_ok_and(|o| o.status.success());
+    if !has_go {
+        eprintln!("skip: go not on PATH (image built with PETARD_GO=0)");
+        return;
+    }
+    let _serial = crate::tracer::TEST_SERIAL.lock().await;
+    let base = scratch("debug-go-binary");
+    let workspace = base.join("workspace");
+    let root = workspace.join("projects").join("p1");
+    std::fs::create_dir_all(&root).unwrap();
+    std::fs::write(
+        root.join("go.mod"),
+        "module example.com/gofixture\n\ngo 1.22\n",
+    )
+    .unwrap();
+    std::fs::write(root.join("main.go"), GO_FIXTURE_MAIN).unwrap();
+    // The `go-stable` profile's flags; `-s -w` strips the symbol table and DWARF.
+    let go_build = |out: &str, ldflags: &str| {
+        let built = std::process::Command::new("go")
+            .args(["build", "-gcflags=all=-N -l", ldflags, "-o", out, "."])
+            .current_dir(&root)
+            .env("GOCACHE", workspace.join(".gocache"))
+            .env("GOPATH", workspace.join(".go"))
+            .env("GOTOOLCHAIN", "local")
+            .env("GOPROXY", "off")
+            .output()
+            .unwrap();
+        assert!(
+            built.status.success(),
+            "go build: {}",
+            String::from_utf8_lossy(&built.stderr)
+        );
+    };
+    go_build("gofixture", "-ldflags=");
+    go_build("gofixture-stripped", "-ldflags=-s -w");
+    let go_version = String::from_utf8(
+        std::process::Command::new("go")
+            .args(["env", "GOVERSION"])
+            .output()
+            .unwrap()
+            .stdout,
+    )
+    .unwrap();
+    let state = registered_state(&base, &root).await;
+
+    tool(&state, "launch", json!({ "binary": "gofixture" })).await;
+    tool(&state, "set_breakpoint", json!({ "addr": "main.main" })).await;
+    let stop = tool(&state, "continue", json!({ "timeout_ms": 20000 })).await;
+    assert_eq!(stop["stop_reason"]["kind"], "breakpoint", "{stop}");
+
+    let info = tool(&state, "runtime_info", json!({})).await;
+    assert_eq!(hints(&info), ["go"], "{info}");
+    assert_eq!(
+        info["evidence"]["go"], "symbols runtime.main and runtime.goexit.abi0",
+        "{info}"
+    );
+    assert_eq!(info["go_version"], go_version.trim(), "{info}");
+
+    // Goroutines, timers and the os/exec child all run under ptrace and seccomp.
+    let exit = tool(&state, "continue", json!({ "timeout_ms": 20000 })).await;
+    assert_eq!(exit["stop_reason"]["kind"], "exited", "{exit}");
+    assert_eq!(exit["stop_reason"]["exit_code"], 0, "{exit}");
+    assert_eq!(
+        exit["stop_reason"]["output"]["stdout"]["text"], "squares [0 1 4 9]\n",
+        "{exit}"
+    );
+
+    tool(&state, "launch", json!({ "binary": "gofixture-stripped" })).await;
+    let info = tool(&state, "runtime_info", json!({})).await;
+    assert_eq!(hints(&info), ["go"], "{info}");
+    assert_eq!(info["evidence"]["go"], "section .go.buildinfo", "{info}");
+    assert_eq!(info["go_version"], go_version.trim(), "{info}");
+    let exit = tool(&state, "continue", json!({ "timeout_ms": 20000 })).await;
+    assert_eq!(exit["stop_reason"]["exit_code"], 0, "{exit}");
+    let _ = std::fs::remove_dir_all(&base);
+}
+
 /// `mov rax,[rsp-0x8]` (48 8b 44 24 f8): an int3 over its SIB byte makes it
 /// `mov rax,[rsp+rcx*8-0x8]`, and rcx holds a value that makes that non-canonical.
 const WIDE_FIXTURE: &str = r#"__attribute__((noinline)) long wide(void) {
@@ -1140,17 +1255,25 @@ async fn pthread_state(
         .status()
         .expect("gcc available (run in the Docker test container)");
     assert!(status.success(), "{bin} fixture build failed");
-    let state = Arc::new(Mutex::new(AppState::new(workspace, base.join("review"))));
+    (registered_state(&base, &root).await, root)
+}
+
+/// App state over `base/workspace` with project `p1` at `root` registered for review.
+async fn registered_state(base: &Path, root: &Path) -> Arc<Mutex<AppState>> {
+    let state = Arc::new(Mutex::new(AppState::new(
+        base.join("workspace"),
+        base.join("review"),
+    )));
     {
         let mut app = state.lock().await;
         let AppState {
             session, review, ..
         } = &mut *app;
         review
-            .register_session("p1", &root, None, &session.ir)
+            .register_session("p1", root, None, &session.ir)
             .expect("review session");
     }
-    (state, root)
+    state
 }
 
 /// `continue` with a deadline: a hang here is the bug (#312), not a slow test.

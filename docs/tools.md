@@ -181,7 +181,7 @@ Empty arguments. Returns language/runtime hints from the binary path, maps and l
 
 - `python`: binary path contains `python`, or `libpython` is mapped.
 - `javascript/node`: binary path contains `node`, or `libnode` / `v8` is mapped.
-- `go`: symbols `runtime.main` and `runtime.goexit` are both defined. `go_version` is added when `runtime.buildVersion` resolves (at most 32 bytes of its string). Stripped Go binaries are not detected yet.
+- `go`: symbols `runtime.main` and `runtime.goexit` (or `runtime.goexit.abi0`, as the Go linker names it) are both defined, else the main executable has a `.go.buildinfo` or `.note.go.buildid` section, so stripped Go binaries are detected too (evidence `section .go.buildinfo`). `go_version` comes from `runtime.buildVersion` when that resolves to a Go string header (at most 32 bytes of its string), else from the version string in `.go.buildinfo` (Go 1.18+), e.g. `go1.27.4` for a binary built by the `go-stable` toolchain profile.
 - `luajit`: symbol `luaJIT_setmode` or `lj_vm_exit_handler` in any module (static `luajit` or `libluajit-5.1.so`), or `libluajit` is mapped. Executable `r-xp` anonymous regions in `jit_regions` then carry `"tag": "luajit_mcode_candidate"`.
 - `lua`: symbol `lua_newstate` (static interpreters included), or `liblua` is mapped, and not LuaJIT.
 - `jit_or_anon_executable`: an executable anonymous mapping exists.

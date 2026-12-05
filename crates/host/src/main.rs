@@ -87,7 +87,7 @@ struct Project {
     id: String,
     name: String,
     kind: String,
-    /// Toolchain profile id: none | c-gnu | python3 | node22 | rust-stable
+    /// Toolchain profile id: none | c-gnu | python3 | node22 | rust-stable | go-stable
     toolchain: String,
     /// Sanitized source display string (never contains embedded credentials).
     source: Option<String>,

@@ -30,6 +30,7 @@ pub enum ToolchainProfile {
     Python3,
     Node22,
     RustStable,
+    GoStable,
 }
 
 impl ToolchainProfile {
@@ -40,8 +41,11 @@ impl ToolchainProfile {
             "python" | "python3" | "py" => Ok(Self::Python3),
             "node" | "node22" | "nodejs" => Ok(Self::Node22),
             "rust" | "rust-stable" | "cargo" => Ok(Self::RustStable),
+            "go" | "go-stable" | "golang" => Ok(Self::GoStable),
             other => {
-                bail!("unknown toolchain '{other}' (use c-gnu|python3|node22|rust-stable|none)")
+                bail!(
+                    "unknown toolchain '{other}' (use c-gnu|python3|node22|rust-stable|go-stable|none)"
+                )
             }
         }
     }
@@ -53,7 +57,60 @@ impl ToolchainProfile {
             Self::Python3 => "python3",
             Self::Node22 => "node22",
             Self::RustStable => "rust-stable",
+            Self::GoStable => "go-stable",
         }
+    }
+
+    /// The program whose presence on `PATH` means the profile is installed in this image.
+    fn program(self) -> Option<&'static str> {
+        match self {
+            Self::None => None,
+            Self::CGnu => Some("gcc"),
+            Self::Python3 => Some("python3"),
+            Self::Node22 => Some("node"),
+            Self::RustStable => Some("rustc"),
+            Self::GoStable => Some("go"),
+        }
+    }
+
+    pub fn installed(self) -> bool {
+        self.program()
+            .is_none_or(|program| program_on_path(program, std::env::var_os("PATH").as_deref()))
+    }
+}
+
+const ALL_PROFILES: [ToolchainProfile; 6] = [
+    ToolchainProfile::None,
+    ToolchainProfile::CGnu,
+    ToolchainProfile::Python3,
+    ToolchainProfile::Node22,
+    ToolchainProfile::RustStable,
+    ToolchainProfile::GoStable,
+];
+
+/// Go is optional in the image (`--build-arg PETARD_GO=0` leaves it out).
+const GO_NOT_INSTALLED: &str =
+    "go-stable toolchain is not installed: no `go` on PATH (image built with PETARD_GO=0)";
+
+fn program_on_path(program: &str, path: Option<&std::ffi::OsStr>) -> bool {
+    let Some(path) = path else {
+        return false;
+    };
+    std::env::split_paths(path).any(|dir| is_executable_file(&dir.join(program)))
+}
+
+fn is_executable_file(path: &Path) -> bool {
+    let Ok(meta) = std::fs::metadata(path) else {
+        return false;
+    };
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        meta.is_file() && meta.permissions().mode() & 0o111 != 0
+    }
+    #[cfg(not(unix))]
+    {
+        meta.is_file()
     }
 }
 
@@ -320,12 +377,13 @@ pub async fn exec_build(
 ) -> Result<Value> {
     match profile {
         ToolchainProfile::None => {
-            bail!("project toolchain is none; pick c-gnu|python3|node22|rust-stable")
+            bail!("project toolchain is none; pick c-gnu|python3|node22|rust-stable|go-stable")
         }
         ToolchainProfile::CGnu => build_c(project_root, args).await,
         ToolchainProfile::Python3 => build_python(project_root, args).await,
         ToolchainProfile::Node22 => build_node(project_root, args).await,
         ToolchainProfile::RustStable => build_rust(project_root, args).await,
+        ToolchainProfile::GoStable => build_go(project_root, args).await,
     }
 }
 
@@ -774,12 +832,100 @@ async fn build_rust(project_root: &Path, args: &Value) -> Result<Value> {
     }))
 }
 
-fn workspace_cargo_home(project_root: &Path) -> PathBuf {
+/// Debug-friendly Go build: no optimisation, no inlining (the `-O0 -g` of `c-gnu`).
+const GO_GCFLAGS: &str = "-gcflags=all=-N -l";
+
+/// The Go package to build: `.` by default, else a `./`-relative path inside the project.
+fn go_package_arg(args: &Value) -> Result<String> {
+    let raw = match args.get("package") {
+        None | Some(Value::Null) => return Ok(".".to_string()),
+        Some(Value::String(s)) => s.trim(),
+        Some(_) => bail!("package must be a string"),
+    };
+    if raw == "." || raw == "./..." {
+        return Ok(raw.to_string());
+    }
+    let rel = raw
+        .strip_prefix("./")
+        .ok_or_else(|| anyhow!("package must be \".\" or start with \"./\" (got {raw:?})"))?;
+    let rel = rel.strip_suffix("/...").unwrap_or(rel);
+    safe_rel(rel)?;
+    Ok(raw.to_string())
+}
+
+fn go_build_argv(output: &str, target: &str) -> Vec<String> {
+    ["go", "build", GO_GCFLAGS, "-o", output, target]
+        .into_iter()
+        .map(str::to_string)
+        .collect()
+}
+
+/// `go build` of the module's `package` (default `.`) when the project has `go.mod`, else of
+/// the single file `source` (default `main.go`). Caches stay under the workspace volume.
+async fn build_go(project_root: &Path, args: &Value) -> Result<Value> {
+    if !ToolchainProfile::GoStable.installed() {
+        bail!("{GO_NOT_INSTALLED}");
+    }
+    let t0 = Instant::now();
+    let limit = timeout_for(TimeoutKind::Build, args)?;
+    let output = args
+        .get("output")
+        .and_then(|v| v.as_str())
+        .unwrap_or("main");
+    let out = resolve_in_project(project_root, output)?;
+    let target = if project_root.join("go.mod").is_file() {
+        go_package_arg(args)?
+    } else {
+        let source = args
+            .get("source")
+            .and_then(|v| v.as_str())
+            .unwrap_or("main.go");
+        if !resolve_in_project(project_root, source)?.is_file() {
+            bail!("source not found: {source} (and no go.mod in the project)");
+        }
+        // `./` keeps a file named like a flag from being read as one.
+        format!("./{}", safe_rel(source)?.display())
+    };
+    let argv = go_build_argv(output, &target);
+    let mut cmd = Command::new(&argv[0]);
+    cmd.current_dir(project_root).args(&argv[1..]);
+    apply_go_env(&mut cmd, project_root);
+    apply_tool_env(&mut cmd, project_root);
+    let (code, stdout, stderr) = run_cmd(cmd, limit).await?;
+    let ms = t0.elapsed().as_millis() as u64;
+    Ok(json!({
+        "ok": code == 0,
+        "toolchain": "go-stable",
+        "cache": "miss",
+        "build_ms": ms,
+        "command": argv,
+        "exit_code": code,
+        "stdout": stdout,
+        "stderr": stderr,
+        "binary": if code == 0 { json!(out.display().to_string()) } else { Value::Null },
+        "binary_rel": if code == 0 { json!(output) } else { Value::Null },
+    }))
+}
+
+/// Build and module caches on the workspace volume; never download another toolchain.
+fn apply_go_env(cmd: &mut Command, project_root: &Path) {
+    let workspace = workspace_dir(project_root);
+    cmd.env("GOCACHE", workspace.join(".gocache"))
+        .env("GOPATH", workspace.join(".go"))
+        .env("GOTOOLCHAIN", "local");
+}
+
+/// `/workspace` for a project at `/workspace/projects/<id>`.
+fn workspace_dir(project_root: &Path) -> PathBuf {
     project_root
         .parent()
         .and_then(|p| p.parent())
-        .map(|ws| ws.join(".cargo"))
-        .unwrap_or_else(|| project_root.join(".cargo"))
+        .map(Path::to_path_buf)
+        .unwrap_or_else(|| project_root.to_path_buf())
+}
+
+fn workspace_cargo_home(project_root: &Path) -> PathBuf {
+    workspace_dir(project_root).join(".cargo")
 }
 
 pub async fn run_binary(
@@ -878,7 +1024,7 @@ pub async fn exec_test(
     let req = exec_test::parse_request(args)?;
     let limit = timeout_for(TimeoutKind::Test, args)?;
     match profile {
-        ToolchainProfile::None | ToolchainProfile::CGnu => bail!(
+        ToolchainProfile::None | ToolchainProfile::CGnu | ToolchainProfile::GoStable => bail!(
             "exec_test is not available for the {} toolchain; build with exec_build and verify with run_binary",
             profile.as_str()
         ),
@@ -1074,14 +1220,23 @@ async fn rust_single_file_test(
     }
 }
 
+fn profile_label(profile: ToolchainProfile) -> &'static str {
+    match profile {
+        ToolchainProfile::None => "None (debugger only)",
+        ToolchainProfile::CGnu => "C (gcc)",
+        ToolchainProfile::Python3 => "Python 3",
+        ToolchainProfile::Node22 => "Node.js",
+        ToolchainProfile::RustStable => "Rust",
+        ToolchainProfile::GoStable => "Go",
+    }
+}
+
+/// Every profile with `installed`: whether its compiler/runtime is on `PATH` in this image.
 pub fn profiles_json() -> Value {
-    json!([
-        {"id": "none", "label": "None (debugger only)"},
-        {"id": "c-gnu", "label": "C (gcc)"},
-        {"id": "python3", "label": "Python 3"},
-        {"id": "node22", "label": "Node.js"},
-        {"id": "rust-stable", "label": "Rust"},
-    ])
+    ALL_PROFILES
+        .iter()
+        .map(|p| json!({"id": p.as_str(), "label": profile_label(*p), "installed": p.installed()}))
+        .collect()
 }
 
 #[cfg(test)]
@@ -1387,6 +1542,108 @@ mod tests {
         .unwrap();
         assert_eq!(v["ok"], json!(true), "{v}");
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn go_stable_profile_parses_and_reports_installation() {
+        for alias in ["go", "go-stable", "golang", " Go "] {
+            assert_eq!(
+                ToolchainProfile::parse(alias).unwrap(),
+                ToolchainProfile::GoStable
+            );
+        }
+        assert_eq!(ToolchainProfile::GoStable.as_str(), "go-stable");
+        let profiles = profiles_json();
+        let go = profiles
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|p| p["id"] == "go-stable")
+            .expect("go-stable listed");
+        assert_eq!(go["label"], "Go");
+        assert_eq!(go["installed"], json!(has_tool("go", "version")), "{go}");
+
+        let dir = temp_project();
+        let empty = std::ffi::OsString::from(dir.as_os_str());
+        assert!(!program_on_path("go", Some(&empty)));
+        assert!(!program_on_path("go", None));
+        fs::write(dir.join("go"), "#!/bin/sh\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert!(!program_on_path("go", Some(&empty)), "not executable");
+            fs::set_permissions(dir.join("go"), fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        assert!(program_on_path("go", Some(&empty)));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn go_build_is_debug_friendly_and_takes_only_project_packages() {
+        assert_eq!(
+            go_build_argv("bin/app", "."),
+            ["go", "build", "-gcflags=all=-N -l", "-o", "bin/app", "."]
+        );
+        let pkg = |v: Value| go_package_arg(&json!({ "package": v }));
+        assert_eq!(go_package_arg(&json!({})).unwrap(), ".");
+        assert_eq!(pkg(json!("./cmd/server")).unwrap(), "./cmd/server");
+        assert_eq!(pkg(json!("./...")).unwrap(), "./...");
+        assert_eq!(pkg(json!("./internal/...")).unwrap(), "./internal/...");
+        for bad in ["../x", "./../x", "github.com/x/y", "-toolexec=sh", "/abs"] {
+            assert!(pkg(json!(bad)).is_err(), "{bad}");
+        }
+        assert!(pkg(json!(1)).is_err());
+    }
+
+    #[tokio::test]
+    async fn go_stable_builds_a_module_offline_and_runs_it() {
+        if !ToolchainProfile::GoStable.installed() {
+            let e = build_go(&temp_project(), &json!({})).await.unwrap_err();
+            assert!(e.to_string().contains("not installed"), "{e}");
+            eprintln!("skip: go not on PATH");
+            return;
+        }
+        let base = temp_project();
+        let root = base.join("projects").join("p1");
+        fs::create_dir_all(&root).unwrap();
+        fs::write(root.join("go.mod"), "module example.com/hello\n\ngo 1.22\n").unwrap();
+        fs::write(
+            root.join("main.go"),
+            "package main\n\nimport \"fmt\"\n\nfunc main() { fmt.Println(\"hello go\") }\n",
+        )
+        .unwrap();
+        let built = build_go(&root, &json!({ "output": "hello" }))
+            .await
+            .unwrap();
+        assert_eq!(built["ok"], true, "{built}");
+        assert_eq!(built["binary_rel"], "hello", "{built}");
+        assert!(
+            base.join(".gocache").is_dir(),
+            "GOCACHE under the workspace"
+        );
+
+        let ran = run_binary(
+            &root,
+            ToolchainProfile::GoStable,
+            &json!({ "path": "hello" }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(ran["exit_code"], 0, "{ran}");
+        assert_eq!(ran["stdout"], "hello go\n", "{ran}");
+
+        fs::remove_file(root.join("go.mod")).unwrap();
+        let single = build_go(&root, &json!({ "output": "single" }))
+            .await
+            .unwrap();
+        assert_eq!(single["ok"], true, "{single}");
+        assert_eq!(single["command"][5], "./main.go", "{single}");
+
+        let e = exec_test(&root, ToolchainProfile::GoStable, &json!({}))
+            .await
+            .unwrap_err();
+        assert!(e.to_string().contains("go-stable"), "{e}");
+        let _ = fs::remove_dir_all(&base);
     }
 
     #[test]

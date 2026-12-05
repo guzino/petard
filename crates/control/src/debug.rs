@@ -3818,12 +3818,19 @@ impl DebugSession {
             .unwrap_or_default();
         let resolver = self.resolver().ok();
         let has_symbol = |name: &str| resolver.as_ref().is_some_and(|r| r.has_symbol(name));
-        let (hints, evidence) = runtime_language_hints(&binary, &maps, &has_symbol);
+        let go_build = go_build_info(&format!("/proc/{}/exe", pid.as_raw()));
+        let (hints, evidence) = runtime_language_hints(
+            &binary,
+            &maps,
+            &has_symbol,
+            go_build.as_ref().map(|g| g.section),
+        );
         let go_version = if hints.iter().any(|h| h == "go") {
             resolver
                 .as_ref()
                 .and_then(|r| r.resolve_str("runtime.buildVersion").ok())
                 .and_then(|addr| read_go_version(pid, addr))
+                .or_else(|| go_build.and_then(|g| g.version))
         } else {
             None
         };
@@ -5193,6 +5200,7 @@ fn runtime_language_hints(
     binary: &str,
     maps: &[MapEntry],
     has_symbol: &dyn Fn(&str) -> bool,
+    go_section: Option<&str>,
 ) -> (Vec<String>, serde_json::Map<String, serde_json::Value>) {
     let mut found: Vec<(&str, String)> = Vec::new();
     let mut add = |hint: &'static str, why: String| found.push((hint, why));
@@ -5211,8 +5219,14 @@ fn runtime_language_hints(
     {
         add("javascript/node", format!("mapped {}", m.path));
     }
-    if has_symbol("runtime.main") && has_symbol("runtime.goexit") {
-        add("go", "symbols runtime.main and runtime.goexit".into());
+    // The Go linker names assembly functions with their ABI: `runtime.goexit.abi0`.
+    let go_exit = ["runtime.goexit", "runtime.goexit.abi0"]
+        .into_iter()
+        .find(|s| has_symbol(s));
+    if let (true, Some(exit)) = (has_symbol("runtime.main"), go_exit) {
+        add("go", format!("symbols runtime.main and {exit}"));
+    } else if let Some(section) = go_section {
+        add("go", format!("section {section}"));
     }
     // LuaJIT also exports the Lua C API (`lua_newstate`), so it is checked first.
     if let Some(sym) = ["luaJIT_setmode", "lj_vm_exit_handler"]
@@ -5245,6 +5259,56 @@ fn runtime_language_hints(
         .map(|(h, why)| (h.to_string(), why.into()))
         .collect();
     (hints, evidence)
+}
+
+/// What the main executable's Go-only sections say: which one marks it as Go, and the
+/// toolchain version from `.go.buildinfo` (both survive `strip`).
+struct GoBuildInfo {
+    section: &'static str,
+    version: Option<String>,
+}
+
+fn go_build_info(exe: &str) -> Option<GoBuildInfo> {
+    use object::{Object, ObjectSection};
+    let file = std::fs::File::open(exe).ok()?;
+    let cache = object::read::ReadCache::new(file);
+    let elf = object::File::parse(&cache).ok()?;
+    if let Some(section) = elf.section_by_name(".go.buildinfo") {
+        let version = section.data().ok().and_then(go_buildinfo_version);
+        return Some(GoBuildInfo {
+            section: ".go.buildinfo",
+            version,
+        });
+    }
+    elf.section_by_name(".note.go.buildid")
+        .map(|_| GoBuildInfo {
+            section: ".note.go.buildid",
+            version: None,
+        })
+}
+
+/// The version string of a Go 1.18+ `.go.buildinfo` header (`"\xff Go buildinf:"`, pointer
+/// size, flags with bit 2 = strings inline, padding to 32 bytes, then a uvarint length and
+/// the bytes). Older layouts store pointers instead and give `None`.
+fn go_buildinfo_version(data: &[u8]) -> Option<String> {
+    const MAGIC: &[u8] = b"\xff Go buildinf:";
+    const FLAGS_VERSION_INLINE: u8 = 2;
+    if !data.starts_with(MAGIC) || data.get(MAGIC.len() + 1)? & FLAGS_VERSION_INLINE == 0 {
+        return None;
+    }
+    let rest = data.get(32..)?;
+    let (mut len, mut shift, mut used) = (0usize, 0u32, 0usize);
+    for &b in rest.iter().take(4) {
+        len |= usize::from(b & 0x7f) << shift;
+        used += 1;
+        if b & 0x80 == 0 {
+            let version = rest.get(used..used + len)?;
+            let version = std::str::from_utf8(version).ok()?;
+            return (!version.is_empty()).then(|| version.to_string());
+        }
+        shift += 7;
+    }
+    None
 }
 
 /// Go's `runtime.buildVersion` string header (ptr, len) at `addr`, read from the live
@@ -6053,15 +6117,23 @@ pub(crate) mod tests {
         };
         let syms = |names: &'static str| move |n: &str| names.split_whitespace().any(|s| s == n);
 
-        let (h, ev) = runtime_language_hints("/srv/app", &[], &syms(""));
+        let (h, ev) = runtime_language_hints("/srv/app", &[], &syms(""), None);
         assert_eq!(h, ["native_or_unknown"]);
         assert_eq!(ev["native_or_unknown"], "no runtime marker matched");
 
-        let (h, ev) = runtime_language_hints("/srv/app", &[], &syms("runtime.main runtime.goexit"));
+        let (h, ev) =
+            runtime_language_hints("/srv/app", &[], &syms("runtime.main runtime.goexit"), None);
         assert_eq!(h, ["go"]);
         assert_eq!(ev["go"], "symbols runtime.main and runtime.goexit");
-        let (h, _) = runtime_language_hints("/srv/app", &[], &syms("runtime.main"));
+        let (h, _) = runtime_language_hints("/srv/app", &[], &syms("runtime.main"), None);
         assert_eq!(h, ["native_or_unknown"], "both Go markers are required");
+        let real_go = syms("runtime.main runtime.goexit.abi0");
+        let (h, ev) = runtime_language_hints("/srv/app", &[], &real_go, None);
+        assert_eq!(h, ["go"]);
+        assert_eq!(ev["go"], "symbols runtime.main and runtime.goexit.abi0");
+        let (h, ev) = runtime_language_hints("/srv/app", &[], &syms(""), Some(".go.buildinfo"));
+        assert_eq!(h, ["go"], "a stripped Go binary keeps its sections");
+        assert_eq!(ev["go"], "section .go.buildinfo");
 
         // LuaJIT exports the Lua C API too; it is reported as luajit only.
         let luajit_maps = [map("r-xp", "/usr/lib/libluajit-5.1.so.2"), map("r-xp", "")];
@@ -6069,24 +6141,55 @@ pub(crate) mod tests {
             "/usr/bin/app",
             &luajit_maps,
             &syms("lua_newstate lj_vm_exit_handler"),
+            None,
         );
         assert_eq!(h, ["luajit", "jit_or_anon_executable"]);
         assert_eq!(ev["luajit"], "symbol lj_vm_exit_handler");
-        let (h, ev) = runtime_language_hints("/usr/bin/app", &luajit_maps[..1], &syms(""));
+        let (h, ev) = runtime_language_hints("/usr/bin/app", &luajit_maps[..1], &syms(""), None);
         assert_eq!(h, ["luajit"]);
         assert_eq!(ev["luajit"], "mapped /usr/lib/libluajit-5.1.so.2");
 
-        let (h, ev) = runtime_language_hints("/opt/lua/lua", &[], &syms("lua_newstate"));
+        let (h, ev) = runtime_language_hints("/opt/lua/lua", &[], &syms("lua_newstate"), None);
         assert_eq!(h, ["lua"]);
         assert_eq!(ev["lua"], "symbol lua_newstate");
         let (h, ev) = runtime_language_hints(
             "/usr/bin/python3",
             &[map("r-xp", "/usr/lib/liblua5.4.so.0")],
             &syms(""),
+            None,
         );
         assert_eq!(h, ["python", "lua"]);
         assert_eq!(ev["python"], "binary path");
         assert_eq!(ev["lua"], "mapped /usr/lib/liblua5.4.so.0");
+    }
+
+    #[test]
+    fn go_buildinfo_version_reads_the_inline_string_header() {
+        let header = |flags: u8, version: &[u8]| {
+            let mut data = b"\xff Go buildinf:".to_vec();
+            data.extend([8, flags]);
+            data.resize(32, 0);
+            data.push(version.len() as u8);
+            data.extend(version);
+            data.extend(b"\x00path\tx");
+            data
+        };
+        assert_eq!(
+            go_buildinfo_version(&header(2, b"go1.27.4")).as_deref(),
+            Some("go1.27.4")
+        );
+        assert_eq!(
+            go_buildinfo_version(&header(0, b"go1.27.4")),
+            None,
+            "pre-1.18 pointers"
+        );
+        assert_eq!(go_buildinfo_version(&header(2, b"")), None);
+        assert_eq!(
+            go_buildinfo_version(b"\xff Go buildinf:"),
+            None,
+            "truncated"
+        );
+        assert_eq!(go_buildinfo_version(&[0u8; 64]), None);
     }
 
     #[test]

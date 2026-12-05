@@ -9,12 +9,17 @@
 | `python3` | `python3` | `python3 -m py_compile` | `.py` via python3 |
 | `node22` | `node`, `npm` | `node --check` | `.js` via node |
 | `rust-stable` | `rustc` 1.91.1, `cargo`, `rustfmt`, `clippy` (read-only `rustup` in `/usr/local/rustup`) | `rustc` or `cargo build` | ELF under project |
+| `go-stable` (aliases `go`, `golang`) | `go` 1.27.4 in `/usr/local/go` | `go build -gcflags='all=-N -l' -o <output>` of `package` (`.` or `./path`, default `.`) when `go.mod` exists, else of the single file `source` (default `main.go`); `output` defaults to `main` | ELF under project |
+
+`GET /api/host/toolchains` lists every profile with `installed`: whether its compiler or runtime is on `PATH`. `exec_build` on a profile that is not installed fails with the reason.
+
+Go (default-on `ARG PETARD_GO=1`, about 250 MB): the official `go1.27.4.linux-amd64.tar.gz`, checked against its pinned sha256 (`GO_VERSION` and `GO_SHA256` build args, values from https://go.dev/dl/) in a separate build stage and copied into the read-only root. `--build-arg PETARD_GO=0` leaves `/usr/local/go` empty and `go-stable` reports `installed: false`. Go builds keep the default compressed DWARF, which the debugger reads. `exec_test` is not offered for `go-stable` yet.
 
 Native build dependencies (default-on `ARG PETARD_RUST_NATIVE_DEPS=1` in `Dockerfile`, ~85 MB): `pkg-config`, `libdbus-1-dev`, `protobuf-compiler`, `cmake`, and `perl`. Pass `--build-arg PETARD_RUST_NATIVE_DEPS=0` for a slim image without native crate build tools.
 
 Caches and temporary files:
 
-- Language: `CARGO_HOME=/workspace/.cargo`, `NPM_CONFIG_CACHE=/workspace/.npm`, `PIP_CACHE_DIR=/workspace/.pip`
+- Language: `CARGO_HOME=/workspace/.cargo`, `NPM_CONFIG_CACHE=/workspace/.npm`, `PIP_CACHE_DIR=/workspace/.pip`, `GOCACHE=/workspace/.gocache`, `GOPATH=/workspace/.go` (module cache in `/workspace/.go/pkg/mod`), `GOTOOLCHAIN=local` (never download another Go). `docker-compose.strong.yml` adds `GOPROXY=off`, so Go builds there use only vendored or already-cached modules.
 - Build scratch: `TMPDIR=/workspace/.petard/tmp` (created on startup inside the writable `/workspace` volume so heavy proc-macro, linker, and vendored OpenSSL builds do not exhaust the 128 MB `/tmp` tmpfs under `read_only: true`)
 - **P3 c-gnu:** content fingerprint in `.petard/build-cache.json`; per-TU objects in `.petard/obj/`. Unchanged sources return `cache=hit` without recompile; one edited TU returns `cache=partial` and rebuilds only that object before relink.
 - Response fields: `cache` (`hit`|`partial`|`link`|`miss`), `build_ms`, `objects_rebuilt`, `fingerprint`
@@ -28,7 +33,7 @@ Timeouts and host sizing (configurable via `.env` / `docker-compose.yml`):
 - `CARGO_BUILD_JOBS` (optional): cap parallel Cargo compile jobs on low-RAM hosts
 - Host resources for large Cargo repos (for example vendored OpenSSL, BDK, Tokio, UniFFI): allocate at least **8 GB RAM** to Docker and **10 GB free disk** under `./workspace` (`target/` stays inside `/workspace/projects/<id>/target`, ignored by Human Review)
 
-Seccomp (`seccomp/ptrace.json`) allows `vfork` so gcc/rustc can spawn their helper compilers.
+Seccomp (`seccomp/ptrace.json`) allows `vfork` so gcc/rustc can spawn their helper compilers. A Go program with goroutines, timers and an `os/exec` child runs under `launch` with this profile unchanged (`go_binary_launches_and_is_detected`).
 
 ## API
 
