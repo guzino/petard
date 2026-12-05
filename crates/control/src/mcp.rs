@@ -3,7 +3,7 @@
 
 //! Minimal MCP (JSON-RPC 2.0) server over TCP or stdio.
 
-use crate::debug::DebugSession;
+use crate::debug::{AppliedSignal, DebugSession};
 use crate::events::{
     now_ms, press_on_end, press_on_start, summarize_args, EventBus, OpEnded, OpStarted,
 };
@@ -212,12 +212,23 @@ fn opt_u64(args: &Value, key: &str) -> Result<Option<u64>> {
 }
 
 /// A resume result with what `signal` did to the pending signal (`signal_action`).
-fn with_signal_action(out: Result<Value>, applied: Option<Value>) -> Result<Value> {
-    let mut out = out?;
-    if let Some(action) = applied {
-        out["signal_action"] = action;
+/// A resume that failed undoes it, so the signal stays pending.
+fn with_signal_action(
+    session: &mut DebugSession,
+    out: Result<Value>,
+    applied: Option<AppliedSignal>,
+) -> Result<Value> {
+    match (out, applied) {
+        (Ok(mut out), Some(applied)) => {
+            out["signal_action"] = applied.event;
+            Ok(out)
+        }
+        (Err(e), Some(applied)) => {
+            session.undo_signal_action(applied);
+            Err(e)
+        }
+        (out, None) => out,
     }
-    Ok(out)
 }
 
 /// True for every MCP tool that touches live ptrace state or restores process/IR snapshots.
@@ -248,6 +259,7 @@ pub fn is_debugger_tool(name: &str) -> bool {
             | "write_memory"
             | "get_regs"
             | "set_regs"
+            | "force_return"
             | "maps"
             | "evaluate"
             | "runtime_info"
@@ -315,6 +327,39 @@ impl AppState {
     }
 }
 
+/// A `force_return` value: an integer (negative ones as two's complement), `"0x.."`,
+/// `"-1"`, `true`/`false`, or a symbol / register expression.
+fn return_value_arg(session: &mut DebugSession, v: &Value) -> Result<u64> {
+    match v {
+        Value::Bool(b) => Ok(u64::from(*b)),
+        Value::Number(n) => n
+            .as_i64()
+            .map(|i| i as u64)
+            .or_else(|| n.as_u64())
+            .ok_or_else(|| anyhow::anyhow!("value {n} is not an integer; pass float for xmm0")),
+        Value::String(s) => {
+            let t = s.trim();
+            let (neg, digits) = match t.strip_prefix('-') {
+                Some(rest) => (true, rest.trim()),
+                None => (false, t),
+            };
+            let parsed = match digits
+                .strip_prefix("0x")
+                .or_else(|| digits.strip_prefix("0X"))
+            {
+                Some(h) => u64::from_str_radix(h, 16).ok(),
+                None => digits.parse::<u64>().ok(),
+            };
+            match parsed {
+                Some(m) if neg => Ok(m.wrapping_neg()),
+                Some(m) => Ok(m),
+                None => session.resolve_addr(v),
+            }
+        }
+        _ => bail!("value must be an integer, a string or {{rax, rdx}}"),
+    }
+}
+
 fn review_err(e: ReviewError) -> anyhow::Error {
     anyhow::anyhow!("{}", e.body)
 }
@@ -323,21 +368,22 @@ pub fn tool_schemas() -> Value {
     json!([
         {
             "name": "launch",
-            "description": "Launch a binary under ptrace. Runs in the project root (or cwd); relative binary and argument paths resolve there. stdout/stderr are captured: stop results carry new output, read_output returns the tail. Sets ASAN_OPTIONS/LSAN_OPTIONS detect_leaks=0 unless env sets it (LeakSanitizer cannot run under ptrace); env_defaults lists what was set. Returns pid and initial memory maps.",
+            "description": "Launch a binary under ptrace. Runs in the project root (or cwd); relative binary and argument paths resolve there. stdout/stderr are captured: stop results carry new output, read_output returns the tail. Sets ASAN_OPTIONS/LSAN_OPTIONS detect_leaks=0 unless env sets it (LeakSanitizer cannot run under ptrace); env_defaults lists what was set. ASLR is off unless aslr is true (gdb's default), so addresses repeat across launches; aslr_disabled reports the effective state, aslr_error why it differs from the request. Returns pid, initial memory maps, auxv_random (AT_RANDOM bytes) and env_digest (sha256 of the sorted environment), which still vary the canary and stack position with ASLR off.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "binary": { "type": "string", "description": "Executable path inside the sandbox; relative to cwd when not absolute" },
                     "args": { "type": "array", "items": { "type": "string" }, "default": [] },
                     "env": { "type": "object", "additionalProperties": { "type": "string" }, "default": {} },
-                    "cwd": { "type": "string", "description": "Working directory; relative to the project root. Default: the project root" }
+                    "cwd": { "type": "string", "description": "Working directory; relative to the project root. Default: the project root" },
+                    "aslr": { "type": "boolean", "default": false, "description": "Randomize the stack, heap, mmap and PIE base. Default false: launched with ADDR_NO_RANDOMIZE, so addresses from an earlier run still apply" }
                 },
                 "required": ["binary"]
             }
         },
         {
             "name": "attach",
-            "description": "Attach to an existing pid with ptrace.",
+            "description": "Attach to an existing pid with ptrace. In the default sandbox this only works for processes petard-control started (Yama ptrace_scope=1); prefer launch. aslr_disabled reports whether the process runs with ADDR_NO_RANDOMIZE.",
             "inputSchema": {
                 "type": "object",
                 "properties": { "pid": { "type": "integer" } },
@@ -361,7 +407,7 @@ pub fn tool_schemas() -> Value {
         },
         {
             "name": "continue",
-            "description": "Continue execution until next stop. Steps past a soft-BP hit before re-arming. Returns stop_reason with the stop location (symbol+off (file:line)), watchpoint old/new bytes, and target output printed since the last stop. A kind=signal stop carries siginfo {signo, name, code, code_name (SEGV_MAPERR, SEGV_ACCERR, BUS_ADRALN, SI_USER, SI_TKILL, ...), addr/addr_hex (faults), sender_pid/sender_uid (sent signals), timer_id, errno}; the next resume delivers that signal unless signal says otherwise (the result then has signal_action). kind=log_limit means the auto-resume cap for log/conditional hits was reached (no breakpoint fired; breakpoint_id null, no watch): call continue again. Always pass timeout_ms: when it elapses the target is stopped (all threads) and handed back with kind=timeout, tid, timeout_ms, elapsed_ms and thread_summary [{tid, state, pc_location}]; stopped=false (whole target) or unstopped_tids (some threads) means they did not take the stop within 2 s (uninterruptible sleep) and still run; register and memory tools on them fail (ESRCH) until continue {timeout_ms} or stop collects the stop.",
+            "description": "Continue execution until next stop. Steps past a soft-BP hit before re-arming. Returns stop_reason with the stop location (symbol+off (file:line)), watchpoint old/new bytes, and target output printed since the last stop. A kind=signal stop carries siginfo {signo, name, code, code_name (SEGV_MAPERR, SEGV_ACCERR, BUS_ADRALN, SI_USER, SI_TKILL, ...), addr/addr_hex (faults other than SI_KERNEL, hardware traps), sender_pid/sender_uid (sent signals, PTRACE_NOTIFY traps), timer_id, value (sigqueue, timers), errno}; the next resume delivers that signal unless signal says otherwise (the result then has signal_action). kind=log_limit means the auto-resume cap for log/conditional hits was reached (no breakpoint fired; breakpoint_id null, no watch): call continue again. Always pass timeout_ms: when it elapses the target is stopped (all threads) and handed back with kind=timeout, tid, timeout_ms, elapsed_ms and thread_summary [{tid, state, pc_location}]; stopped=false (whole target) or unstopped_tids (some threads) means they did not take the stop within 2 s (uninterruptible sleep) and still run; register and memory tools on them fail (ESRCH) until continue {timeout_ms} or stop collects the stop.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -371,7 +417,7 @@ pub fn tool_schemas() -> Value {
                         "maximum": 600000,
                         "description": "Stop the target and return kind=timeout after this many milliseconds. Absent: no timeout."
                     },
-                    "signal": { "type": "string", "description": "What to do with the signal the current thread stopped on (stop_reason kind=signal): \"deliver\" (default) passes it to the target; \"suppress\" drops it; a signal name (\"SIGTERM\") delivers that signal instead, as SI_USER from Petard's pid. Suppressing a fault without moving rip past the faulting instruction (set_regs) faults again. A dropped or replaced SIGSEGV/SIGBUS/SIGILL/SIGFPE/SIGABRT is recorded on the IR process node (signal_events). Fails when the current thread has no pending signal." }
+                    "signal": { "type": "string", "description": "What to do with the signal the current thread stopped on (stop_reason kind=signal, except SIGTRAP, which is the debugger's and never delivered):\"deliver\" (default) passes it to the target; \"suppress\" drops it; a signal name (\"SIGTERM\") delivers that signal instead, as SI_USER from Petard's pid. Suppressing a fault without moving rip past the faulting instruction (set_regs) faults again. A dropped or replaced SIGSEGV/SIGBUS/SIGILL/SIGFPE/SIGABRT is recorded on the IR process node (signal_events). Fails when the current thread has no pending signal." }
                 }
             }
         },
@@ -381,7 +427,7 @@ pub fn tool_schemas() -> Value {
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "signal": { "type": "string", "description": "What to do with the signal the current thread stopped on (stop_reason kind=signal): \"deliver\" (default) passes it to the target; \"suppress\" drops it; a signal name (\"SIGTERM\") delivers that signal instead, as SI_USER from Petard's pid. Suppressing a fault without moving rip past the faulting instruction (set_regs) faults again. A dropped or replaced SIGSEGV/SIGBUS/SIGILL/SIGFPE/SIGABRT is recorded on the IR process node (signal_events). Fails when the current thread has no pending signal." }
+                    "signal": { "type": "string", "description": "What to do with the signal the current thread stopped on (stop_reason kind=signal, except SIGTRAP, which is the debugger's and never delivered):\"deliver\" (default) passes it to the target; \"suppress\" drops it; a signal name (\"SIGTERM\") delivers that signal instead, as SI_USER from Petard's pid. Suppressing a fault without moving rip past the faulting instruction (set_regs) faults again. A dropped or replaced SIGSEGV/SIGBUS/SIGILL/SIGFPE/SIGABRT is recorded on the IR process node (signal_events). Fails when the current thread has no pending signal." }
                 }
             }
         },
@@ -391,7 +437,7 @@ pub fn tool_schemas() -> Value {
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "signal": { "type": "string", "description": "What to do with the signal the current thread stopped on (stop_reason kind=signal): \"deliver\" (default) passes it to the target; \"suppress\" drops it; a signal name (\"SIGTERM\") delivers that signal instead, as SI_USER from Petard's pid. Suppressing a fault without moving rip past the faulting instruction (set_regs) faults again. A dropped or replaced SIGSEGV/SIGBUS/SIGILL/SIGFPE/SIGABRT is recorded on the IR process node (signal_events). Fails when the current thread has no pending signal." }
+                    "signal": { "type": "string", "description": "What to do with the signal the current thread stopped on (stop_reason kind=signal, except SIGTRAP, which is the debugger's and never delivered):\"deliver\" (default) passes it to the target; \"suppress\" drops it; a signal name (\"SIGTERM\") delivers that signal instead, as SI_USER from Petard's pid. Suppressing a fault without moving rip past the faulting instruction (set_regs) faults again. A dropped or replaced SIGSEGV/SIGBUS/SIGILL/SIGFPE/SIGABRT is recorded on the IR process node (signal_events). Fails when the current thread has no pending signal." }
                 }
             }
         },
@@ -436,6 +482,20 @@ pub fn tool_schemas() -> Value {
                     "regs": { "type": "object" }
                 },
                 "required": ["regs"]
+            }
+        },
+        {
+            "name": "force_return",
+            "description": "Make the current function return now with a chosen value, without running the rest of its body: the fastest in-memory proof of an error path (allocator returns NULL, parser returns -1). Pops frames 0..frame of the current thread using .eh_frame (no frame pointer assumed): sets rip to the return address, rsp to the CFA, restores the callee-saved registers the popped code saved, and sets rax (and rdx, xmm0). Only scalar, {rax, rdx} and xmm0 returns are filled in. Refused when the thread is not stopped or the frame cannot be unwound, and (unsafe_pop) when a callee-saved register cannot be restored (e.g. no CFI past the first instruction) or the function returns a struct over 16 bytes (sret) or a long double; force: true pops anyway. Skipped code does not run: its frees, unlocks and cleanups do not happen. The result reports returned_from, to, old/new pc and sp, value, popped frames and the registers changed.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "value": { "type": ["integer", "string", "object"], "description": "Return value for rax: integer (-1, 0), \"0x..\", a symbol or register expression, or {rax, rdx} for a 128-bit or two-register return. Omit to leave rax as it is (void functions)" },
+                    "float": { "type": "number", "description": "Floating-point return value for xmm0 (float/double functions)" },
+                    "float_size": { "type": "integer", "enum": [4, 8], "default": 8, "description": "4 for a float return, 8 for a double; only with float" },
+                    "frame": { "type": "integer", "minimum": 0, "default": 0, "description": "Return from this backtrace frame (physical frames, numbered as backtrace does; inlined calls are not frames): frames 0..frame are popped and its caller resumes" },
+                    "force": { "type": "boolean", "default": false, "description": "Pop despite an unsafe_pop (registers the unwinder cannot restore keep their current values; an sret or long double return is not filled in)" }
+                }
             }
         },
         {
@@ -982,8 +1042,13 @@ pub(crate) async fn call_tool_with_meta(
                 if let Some(dir) = cwd.as_deref().filter(|d| !d.is_dir()) {
                     anyhow::bail!("cwd is not a directory: {}", dir.display());
                 }
+                let aslr = match args.get("aslr") {
+                    None | Some(Value::Null) => false,
+                    Some(Value::Bool(b)) => *b,
+                    Some(v) => anyhow::bail!("aslr must be a boolean, got {v}"),
+                };
                 app.session
-                    .launch(binary, &arg_list, &env_map, cwd.as_deref())
+                    .launch(binary, &arg_list, &env_map, cwd.as_deref(), aslr)
             }
             "attach" => {
                 let pid =
@@ -1005,7 +1070,8 @@ pub(crate) async fn call_tool_with_meta(
                 };
                 let action = SignalAction::parse(args.get("signal"))?;
                 let applied = app.session.apply_signal_action(action)?;
-                with_signal_action(app.session.cont(timeout), applied)
+                let out = app.session.cont(timeout);
+                with_signal_action(&mut app.session, out, applied)
             }
             "step" | "step_over" => {
                 let action = SignalAction::parse(args.get("signal"))?;
@@ -1015,7 +1081,7 @@ pub(crate) async fn call_tool_with_meta(
                 } else {
                     app.session.step_over()
                 };
-                with_signal_action(out, applied)
+                with_signal_action(&mut app.session, out, applied)
             }
             "read_memory" => {
                 let addr = app.session.resolve_addr(args.get("addr").unwrap_or(&Value::Null))?;
@@ -1132,6 +1198,55 @@ pub(crate) async fn call_tool_with_meta(
                     .cloned()
                     .ok_or_else(|| anyhow::anyhow!("regs required"))?;
                 app.session.set_regs(&regs)
+            }
+            "force_return" => {
+                let frame = match args.get("frame") {
+                    None | Some(Value::Null) => 0,
+                    Some(v) => v.as_u64().ok_or_else(|| {
+                        anyhow::anyhow!("frame must be a non-negative integer, got {v}")
+                    })?,
+                };
+                let float_size = match args.get("float_size") {
+                    None | Some(Value::Null) => None,
+                    Some(v) => match v.as_u64() {
+                        Some(n @ (4 | 8)) => Some(n),
+                        _ => anyhow::bail!("float_size must be 4 or 8, got {v}"),
+                    },
+                };
+                let float = args.get("float").filter(|v| !v.is_null());
+                if float_size.is_some() && float.is_none() {
+                    anyhow::bail!("float_size needs float");
+                }
+                let mut req = crate::debug::ForceReturn {
+                    frame: usize::try_from(frame).unwrap_or(usize::MAX),
+                    force: args.get("force").and_then(|v| v.as_bool()).unwrap_or(false),
+                    ..Default::default()
+                };
+                match args.get("value") {
+                    None | Some(Value::Null) => {}
+                    Some(Value::Object(o)) => {
+                        if o.keys().any(|k| k != "rax" && k != "rdx") {
+                            anyhow::bail!("value object takes only rax and rdx");
+                        }
+                        for (key, slot) in [("rax", &mut req.rax), ("rdx", &mut req.rdx)] {
+                            if let Some(v) = o.get(key) {
+                                *slot = Some(return_value_arg(&mut app.session, v)?);
+                            }
+                        }
+                    }
+                    Some(v) => req.rax = Some(return_value_arg(&mut app.session, v)?),
+                }
+                if let Some(f) = float {
+                    let x = f
+                        .as_f64()
+                        .ok_or_else(|| anyhow::anyhow!("float must be a number"))?;
+                    let bits = match float_size {
+                        Some(4) => u64::from((x as f32).to_bits()),
+                        _ => x.to_bits(),
+                    };
+                    req.xmm0 = Some((bits, f.clone()));
+                }
+                app.session.force_return(&req)
             }
             "set_breakpoint" => {
                 let addr = app.session.resolve_addr(args.get("addr").unwrap_or(&Value::Null))?;

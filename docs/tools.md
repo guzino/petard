@@ -10,11 +10,31 @@ Same as prior phases. `launch` may keep prior targets (Phase 3). Soft-BP `contin
 
 `continue` resumes by itself past `action: "log"` hits and false conditions. It hands back after 100,000 such hits or 120 s with `stop_reason.kind = "log_limit"`. That stop is not a breakpoint hit: `breakpoint_id` is `null` and there is no `watch`, and `logged` carries `cap` (`"hits"` or `"time"`) and `last_resumed_breakpoint_id`. Call `continue` again to keep going.
 
+`attach` works only on processes that `petard-control` itself started: under Yama `ptrace_scope=1` (Docker Desktop's VM, Ubuntu hosts) a tracer without `CAP_SYS_PTRACE` may attach only to its descendants, and processes started from the agent's terminal are children of `petard-host`. The EPERM error says so; use `launch` instead.
+
+Forked children are released untraced with the parent's breakpoints removed from their copy. A vfork child (`vfork`, `posix_spawn`, and glibc's `system`/`popen`, which use it) shares the parent's memory until it execs, so software breakpoints are lifted from that shared memory and re-planted when the parent reports `PTRACE_EVENT_VFORK_DONE`. Other threads of the parent run without software breakpoints for that short window, and a software breakpoint set (or stepped off) while a vfork child is live is planted only when the last vfork child execs or exits. Hardware breakpoints and watchpoints are per thread and stay armed in the parent. An `execve` by any thread ends every in-flight vfork (the kernel kills a thread still waiting on its vfork child), so breakpoints set after the exec are planted at once. Launched and attached targets both trace exec (`PTRACE_O_TRACEEXEC`): the exec is absorbed by `continue`, not reported as a SIGTRAP stop.
+
 `continue` takes an optional `timeout_ms` (10 to 600000). Agents should always pass it: without it `continue` waits as long as the target runs, and every other debugger call queues behind it. When the time is up the target gets one SIGSTOP, every thread is stopped (all-stop, breakpoints stay armed) and the call returns `stop_reason.kind = "timeout"` with `tid`, `location`, `timeout_ms`, `elapsed_ms`, `threads` and `thread_summary` (`[{tid, state, pc_location}]` for every thread). A breakpoint or signal that lands at the same moment is reported instead, and the extra SIGSTOP is swallowed on the next resume. If the target does not take the SIGSTOP within 2 s (a task in uninterruptible sleep, e.g. a `vfork` parent), the call returns `kind = "timeout"` with `stopped: false`: the target is still running. If the first stop lands but some threads do not stop within another 2 s, the result lists them in `unstopped_tids` (their `thread_summary` state is the `/proc` state, e.g. `D`). Until those stops are collected, register, step and ptrace tools on the running threads fail with ESRCH. Collect them with `continue {timeout_ms}`, which waits for the outstanding stops (up to `timeout_ms`) and reports `kind = "timeout"` again without resuming, or with `stop`, which waits up to 2 s. `detach` waits up to 2 s too; threads still running then are listed in `detach_pending_tids` and detached at their next stop, with the pending SIGSTOP dropped. When logged or false-condition hits were auto-resumed before the timeout, `logged.cap` is `"timeout"`; whichever of `timeout_ms` and the 120 s logging cap is smaller ends the call.
 
 ```json
 { "timeout_ms": 5000 }
 ```
+
+### ASLR
+
+`launch` runs the target with address randomization off by default, like gdb and lldb: the child sets `ADDR_NO_RANDOMIZE` in its persona (`personality(2)`) before `execve`. The binary, heap, libc and stack bases then repeat from one launch to the next, so an address from an earlier run, a hit log or a review revision still applies (a numeric breakpoint address from run 1 hits in run 2). Pass `aslr: true` to keep randomization on (it clears an inherited `ADDR_NO_RANDOMIZE`).
+
+```json
+{ "binary": "build/app", "aslr": true }
+```
+
+The result reports the effective state, read from `/proc/<pid>/personality` at the exec stop:
+
+- `aslr_disabled`: `true` or `false`. Also recorded on the IR process node. `attach` reports it too, from the attached process's persona.
+- `personality`: the target's persona in hex (`0x40000` with ASLR off).
+- `aslr_error`: present only when the effective state is not the requested one, with the refused persona and errno; the same text is added to `warnings`. The launch is not failed. The sandbox seccomp profile allows `personality` only for the exact values 0, 0x8, 0x20000, 0x20008, 0x40000 and the query 0xffffffff, so a tracer that inherited another persona (for example `PER_LINUX32`, 0x8, giving 0x40008) gets EPERM and the target runs with ASLR on.
+- `auxv_random`: the 16 `AT_RANDOM` bytes (hex) from the auxiliary vector. They seed the stack canary and glibc's pointer guard and change on every run, with ASLR off too.
+- `env_digest`: sha256 of the target's environment (`/proc/<pid>/environ`, entries sorted and NUL-joined). With ASLR off, the initial stack still moves when the environment or arguments change size; equal digests and arguments mean the stack is where it was.
 
 ### Sanitizers
 
@@ -24,19 +44,19 @@ On some kernels (seen with GCC 12 libasan on WSL2 6.6) PIE ASan binaries can cra
 
 A signal sent to the target (`kill`, `tgkill`, SIGPIPE from a write) stops `continue` with `kind = "signal"`, also when it lands while a thread is being stepped off a breakpoint; the next `continue` delivers it. Child, timer and window signals (SIGCHLD, SIGWINCH, SIGURG, SIGALRM, SIGPROF, SIGVTALRM, SIGIO, SIGPWR) pass through without a stop, so they cannot be used to wake a running `continue`.
 
-Every `kind = "signal"` stop carries `siginfo`, read with `PTRACE_GETSIGINFO` when the stop is seen (also for a stop held while another thread was reported): `signo`, `name`, `code` and `code_name` (`SI_USER`, `SI_KERNEL`, `SI_QUEUE`, `SI_TIMER`, `SI_MESGQ`, `SI_ASYNCIO`, `SI_SIGIO`, `SI_TKILL`; per signal `SEGV_MAPERR`, `SEGV_ACCERR`, `SEGV_BNDERR`, `SEGV_PKUERR`, `BUS_ADRALN`, `BUS_ADRERR`, `BUS_OBJERR`, `BUS_MCEERR_*`, `ILL_*`, `FPE_*`, `TRAP_BRKPT`, `TRAP_TRACE`, `TRAP_HWBKPT`, `CLD_*`, ...; absent for a code Linux does not define). Faults raised by the kernel (SIGSEGV, SIGBUS, SIGILL, SIGFPE, SIGTRAP with `code > 0`) add `addr` / `addr_hex` (`si_addr`: the faulting address, e.g. `0x10` for a field read through a NULL pointer). Signals sent by a process (`SI_USER`, `SI_QUEUE`, `SI_TKILL`, `SI_MESGQ`) add `sender_pid` and `sender_uid`; `SI_TIMER` adds `timer_id`; a non-zero `si_errno` adds `errno`.
+Every `kind = "signal"` stop carries `siginfo`, read with `PTRACE_GETSIGINFO` when the stop is seen (also for a stop held while another thread was reported): `signo`, `name`, `code` and `code_name` (`SI_USER`, `SI_KERNEL`, `SI_QUEUE`, `SI_TIMER`, `SI_MESGQ`, `SI_ASYNCIO`, `SI_SIGIO`, `SI_TKILL`; per signal `SEGV_MAPERR`, `SEGV_ACCERR`, `SEGV_BNDERR`, `SEGV_PKUERR`, `BUS_ADRALN`, `BUS_ADRERR`, `BUS_OBJERR`, `BUS_MCEERR_*`, `ILL_*`, `FPE_*`, `TRAP_BRKPT`, `TRAP_TRACE`, `TRAP_HWBKPT`, `CLD_*`, ...; absent for a code Linux does not define). `PTRACE_NOTIFY` is not a kernel constant: it names a SIGTRAP the kernel raised for the tracer (for example a `step` that enters a signal handler), whose `code` is the stop's exit code (`SIGTRAP`, `SIGTRAP | 0x80`, `SIGTRAP | event << 8`). SIGSEGV, SIGBUS, SIGILL and SIGFPE with a signal-specific code (`code > 0`, not `SI_KERNEL`) and SIGTRAP `TRAP_BRKPT` / `TRAP_TRACE` / `TRAP_BRANCH` / `TRAP_HWBKPT` add `addr` / `addr_hex` (`si_addr`: the faulting address, e.g. `0x10` for a field read through a NULL pointer). `SI_KERNEL` stops have no `addr`: a general-protection fault (a non-canonical pointer such as `0xdead000000000000`) or the program's own `int3` leave `si_addr` 0, which is not the address involved; use `get_regs` and `disassemble` there. Signals sent by a process (`SI_USER`, `SI_QUEUE`, `SI_TKILL`, `SI_MESGQ`) and `PTRACE_NOTIFY` traps (the tracee itself) add `sender_pid` and `sender_uid`; `SI_TIMER` adds `timer_id`; `SI_QUEUE` and `SI_TIMER` add `value` (`si_value`); a non-zero `si_errno` adds `errno`.
 
 ```json
 { "kind": "signal", "signal": "SIGSEGV", "siginfo": { "signo": 11, "name": "SIGSEGV", "code": 1, "code_name": "SEGV_MAPERR", "addr": 16, "addr_hex": "0x10" } }
 ```
 
-`continue`, `step` and `step_over` take an optional `signal` that decides what happens to the current thread's pending signal (the one its last `signal` stop reported) when it resumes:
+`continue`, `step` and `step_over` take an optional `signal` that decides what happens to the current thread's pending signal (the one its last `signal` stop reported; not SIGTRAP, which is the debugger's and never delivered) when it resumes:
 
 - `"deliver"` (default): the target receives it, as before.
 - `"suppress"`: it is dropped. A fault (SIGSEGV, SIGBUS, SIGILL, SIGFPE) is raised again by the same instruction unless `rip` was moved past it first (`set_regs`), so the usual crash repair is: fix the state or skip the instruction, then `continue {"signal": "suppress"}`.
 - A signal name (`"SIGTERM"`, `"TERM"`): that signal is delivered instead, with `si_code = SI_USER` and `si_pid` = Petard's pid (`PTRACE_SETSIGINFO`). SIGTRAP and SIGSTOP are refused.
 
-With `suppress` or a replacement the result carries `signal_action` (`{kind: "signal_suppressed" | "signal_replaced", tid, signo, signal, code, code_name, addr, pc, replacement?}`). A suppressed or replaced SIGSEGV, SIGBUS, SIGILL, SIGFPE or SIGABRT is also appended to `signal_events` on the IR process node, so a reviewer sees that a proof relied on dropping it. `signal` other than `deliver` is refused when the current thread has nothing pending (for example after `select_thread` to another thread, or at a breakpoint stop).
+With `suppress` or a replacement the result carries `signal_action` (`{kind: "signal_suppressed" | "signal_replaced", tid, signo, signal, code, code_name, addr, fault_pc, pc, replacement?}`, where `fault_pc` is RIP at the signal stop, the faulting instruction of a fault, and `pc` is RIP the thread resumes at, after any `set_regs`). If the resume fails before the thread runs, the signal stays pending and nothing is recorded. A suppressed or replaced SIGSEGV, SIGBUS, SIGILL, SIGFPE or SIGABRT is also appended to `signal_events` on the IR process node, so a reviewer sees that a proof relied on dropping it. `signal` other than `deliver` is refused when the current thread has nothing pending (for example after `select_thread` to another thread, or at a breakpoint stop).
 
 ```json
 { "timeout_ms": 5000, "signal": "suppress" }
@@ -87,6 +107,54 @@ All arguments are optional. Each row is `{n, t_ns, dt_us_since_prev, tid, at, br
 - Arguments are checked: `since_n`, `breakpoint_id` and `ring` must be non-negative integers, `tid` a valid thread id, `limit` 1 to 1000.
 - The rows live in a ring of 200 rows per launch/attach. `hit_summary {ring: N}` (1 to 100,000) resizes the current run's ring; set it before the `continue` that logs. A row takes at most about 256 bytes (4 captures and watch bytes included), so the largest ring stays near 25 MB. `dropped` counts the rows evicted this run. When `since_n` asks for evicted rows, the result also has `missed` (counted before any filter) and a `note`.
 - `record: true` stores the returned rows as a Trace IR node (`trace_node_id`), linked to the active process.
+
+## force_return
+
+```json
+{ "value": -1 }
+```
+
+```json
+{ "value": { "rax": 1, "rdx": 0 }, "frame": 1 }
+```
+
+```json
+{ "float": 2.5, "float_size": 8 }
+```
+
+Makes the current thread return from frame `frame` (default 0, the current function) right now, without running the rest of the popped code. This is the in-memory proof of an error path: an allocator returns NULL, a parser returns -1. Frames `0..frame` are popped with the same unwinder as `backtrace`, never assuming a frame pointer. `frame` counts physical frames, numbered as `backtrace` numbers them: a call inlined into its caller is not a frame of its own, so `frame: 1` returns from the out-of-line caller. `frame` must be a non-negative integer.
+
+- With `.eh_frame` CFI: `rip` becomes the return address, `rsp` the CFA, and every callee-saved register (`rbx`, `rbp`, `r12`-`r15`) the popped code saved is restored from its CFI rule. This is exact anywhere in the function, also past the prologue at `-O2`.
+- Without CFI, at the function's first instruction: `rip = [rsp]`, `rsp += 8`, which is exact.
+- Elsewhere without usable CFI: refused with `unsafe_pop: ...`, naming the frame and the reason. That covers no CFI past the first instruction; a CFA this unwinder cannot evaluate (`CFA is a DWARF expression`, as in PLT stubs and sigreturn trampolines, or a CFA based on a register other than `rsp`/`rbp`); and a callee-saved register with no evaluable rule (undefined, a DWARF expression). `force: true` pops anyway through the frame-pointer chain (`rbp`); the result then has `exact: false` and `warnings`, and registers that could not be restored keep their current values. When `rbp` is not a frame pointer above `sp` (zero or below the stack pointer), there is nothing to pop through: that refusal stands even with `force: true`.
+
+Only scalar returns (integers, pointers, `float`, `double`), `{rax, rdx}` pairs and `xmm0` are filled in. The function's DWARF return type is checked:
+
+- A struct or union over 16 bytes is returned through a hidden `sret` pointer: the caller's buffer would not be filled. A `long double` (x87 `st(0)`) or other float over 8 bytes would not be set either. Both are refused as `unsafe_pop` unless `force: true`.
+- A smaller aggregate is placed by the ABI's per-field classification, which `force_return` does not apply: the pop goes ahead with a warning and `exact: false`.
+- Without DWARF for the function the return type is unknown: the pop goes ahead with a warning and `exact: false`.
+
+`value` sets `rax`: an integer (negative values as two's complement), `"0x..."`, `"-1"`, a symbol or a register expression, or `{rax, rdx}` for a two-register return. Without `value`, `rax` is left as it is (void functions). `float` sets the low half of `xmm0` after the general registers are written (`float_size` 8 for a double, 4 for a float, only together with `float`; the rest of `xmm0` is cleared). `orig_rax` is set to -1, so a thread stopped inside an interrupted syscall does not restart it at the new pc.
+
+Refused, with nothing written, when: the current thread is not stopped or holds a stop not yet reported (`continue` or `step` reports it first), a `continue` timed out before the target stopped, the thread runs with a user shadow stack (`shstk` in `x86_Thread_features`, where a pop without `ret` would fault), the frame is the outermost one, or its return address or saved registers are unreadable. These refusals cannot be overridden with `force`.
+
+A thread stopped on a software breakpoint has that breakpoint's original byte restored for its step-off; `force_return` moves the thread off it and plants the `int3` again (`breakpoint_rearmed`), so the next call of the function still stops. A fault signal pending for the thread (it stopped on a `SIGSEGV` in the popped code) is dropped and reported as `dropped_signal`. A software breakpoint on the return address fires on the next `continue`.
+
+Result:
+
+| Field | Notes |
+|---|---|
+| `returned_from` | Function of the outermost popped frame, e.g. `l_alloc` |
+| `to` | Where the caller resumes, labelled like a `backtrace` caller frame: `luaM_realloc_+0x3a (lmem.c:181)` |
+| `value` | `rax`, `rax_hex`, `rax_i64`, and `rdx`, `xmm0` when set; `null` without a value |
+| `old`, `new` | `pc`, `pc_hex`, `sp_hex` before and after |
+| `popped_frames`, `popped` | Count, and per frame `frame`, `pc_hex`, `sp_hex`, `label`, `unwound_by` (`cfi`, `entry` or `frame_pointer`) |
+| `restored` | Callee-saved registers recovered from the popped frames |
+| `registers` | Every general register whose value changed (`rip`, `rsp`, `rax`, `rdx`, `orig_rax` and the callee-saved ones): `{ "rbx": { "old": "0x..", "new": "0x.." } }` |
+| `exact` | `false` for a `force: true` pop past an `unsafe_pop`, and for a return type that is unknown or a small aggregate |
+| `warnings` | Why the result is not `exact` |
+
+The popped code does not run: its stores, `free`s, unlocks, destructors and cleanups do not happen, so a forced return can leak or leave a lock held. Each call is recorded on the IR Process node as a `forced_returns` entry (`function`, `to`, `value`, `pc`, `tid`, `popped_frames`, `exact`), so the proof shows which function was forced, and Review lists the call as evidence like `set_regs`.
 
 ## Address forms (read_memory / write_memory / set_breakpoint / disassemble / type_layout)
 

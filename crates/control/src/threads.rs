@@ -35,6 +35,12 @@ pub struct Task {
     pub deliver: Option<Signal>,
     /// `siginfo_t` of the stop reported for this task, until it is resumed.
     pub siginfo: Option<SigInfo>,
+    /// RIP when that stop was reported: the faulting instruction of a fault, kept
+    /// because `set_regs` may move RIP before the resume.
+    pub signal_pc: Option<u64>,
+    /// Times this task was resumed (`PTRACE_CONT` / `PTRACE_SINGLESTEP`): tells a failed
+    /// `continue` whether it got as far as resuming it.
+    pub resumes: u64,
     /// `/proc/<tid>/wchan` sampled just before we sent the SIGSTOP of this stop: once
     /// stopped, the kernel reports `ptrace_stop` instead of where the thread slept.
     pub wchan_before_stop: Option<String>,

@@ -83,26 +83,33 @@ impl SigInfo {
         self.0[off..off + 4].copy_from_slice(&v.to_ne_bytes());
     }
 
-    /// Sent by a process (`kill`, `tgkill`, `sigqueue`, message queue): the union
-    /// holds the sender's pid and uid.
-    fn user_sent(&self) -> bool {
+    /// Sent by a process (`kill`, `tgkill`, `sigqueue`, message queue) or a ptrace
+    /// notification: the union holds the sender's pid and uid.
+    fn has_sender(&self) -> bool {
         matches!(
             self.code(),
             libc::SI_USER | libc::SI_QUEUE | libc::SI_TKILL | libc::SI_MESGQ
-        )
+        ) || is_ptrace_notify(self.signo(), self.code())
     }
 
-    /// `si_addr`: raised by the kernel for an instruction or address (fault, trap).
+    /// `si_addr`: the faulting address of a fault, or the pc of a hardware trap.
+    /// Not for `SI_KERNEL` (a #GP from a non-canonical pointer, an `int3`), where the
+    /// kernel leaves it 0, and not for a ptrace notification, whose union holds a pid.
     pub fn addr(&self) -> Option<u64> {
-        let fault = matches!(
-            self.signo(),
-            libc::SIGSEGV | libc::SIGBUS | libc::SIGILL | libc::SIGFPE | libc::SIGTRAP
-        );
-        (fault && self.code() > 0).then(|| self.read_u64(UNION))
+        let code = self.code();
+        let has_addr = match self.signo() {
+            libc::SIGSEGV | libc::SIGBUS | libc::SIGILL | libc::SIGFPE => {
+                code > 0 && code != libc::SI_KERNEL
+            }
+            // TRAP_BRKPT, TRAP_TRACE, TRAP_BRANCH, TRAP_HWBKPT.
+            libc::SIGTRAP => (1..=4).contains(&code),
+            _ => false,
+        };
+        has_addr.then(|| self.read_u64(UNION))
     }
 
     pub fn sender(&self) -> Option<(i32, u32)> {
-        self.user_sent()
+        self.has_sender()
             .then(|| (self.read_i32(UNION), self.read_i32(UNION + 4) as u32))
     }
 
@@ -110,8 +117,13 @@ impl SigInfo {
         (self.code() == libc::SI_TIMER).then(|| self.read_i32(UNION))
     }
 
+    /// `si_value` of `sigqueue` and POSIX timers (after pid/uid or timer id/overrun).
+    fn value(&self) -> Option<u64> {
+        matches!(self.code(), libc::SI_QUEUE | libc::SI_TIMER).then(|| self.read_u64(UNION + 8))
+    }
+
     /// `{signo, name, code, code_name, addr?, addr_hex?, sender_pid?, sender_uid?,
-    /// timer_id?, errno?}`.
+    /// timer_id?, value?, errno?}`.
     pub fn to_json(self) -> Value {
         let mut out = json!({
             "signo": self.signo(),
@@ -130,6 +142,9 @@ impl SigInfo {
         if let Some(id) = self.timer_id() {
             out["timer_id"] = json!(id);
         }
+        if let Some(v) = self.value() {
+            out["value"] = json!(v);
+        }
         let errno = self.read_i32(ERRNO);
         if errno != 0 {
             out["errno"] = json!(errno);
@@ -144,9 +159,21 @@ pub fn signal_name(signo: i32) -> String {
         .unwrap_or_else(|_| format!("SIG{signo}"))
 }
 
+/// A SIGTRAP the kernel raised for the tracer (`ptrace_notify`: a signal handler
+/// entered while single-stepping, a ptrace event): `si_code` is the stop's exit code
+/// (`SIGTRAP`, `SIGTRAP | 0x80`, `SIGTRAP | event << 8`) and the union holds the
+/// tracee's pid and uid, not an address.
+fn is_ptrace_notify(signo: i32, code: i32) -> bool {
+    signo == libc::SIGTRAP && code > 0 && code & 0x7f == libc::SIGTRAP
+}
+
 /// Symbolic `si_code`: the sender kinds shared by every signal, else the signal's own
-/// codes (`<asm-generic/siginfo.h>`). `None` for a code Linux does not define.
+/// codes (`<asm-generic/siginfo.h>`). `PTRACE_NOTIFY` (not a kernel constant) names
+/// a ptrace notification SIGTRAP. `None` for a code Linux does not define.
 pub fn code_name(signo: i32, code: i32) -> Option<&'static str> {
+    if is_ptrace_notify(signo, code) {
+        return Some("PTRACE_NOTIFY");
+    }
     let generic = match code {
         libc::SI_USER => Some("SI_USER"),
         libc::SI_KERNEL => Some("SI_KERNEL"),
@@ -216,7 +243,8 @@ pub fn code_name(signo: i32, code: i32) -> Option<&'static str> {
             "TRAP_TRACE",
             "TRAP_BRANCH",
             "TRAP_HWBKPT",
-            "TRAP_UNK",
+            // 5 would be TRAP_UNK, which x86 never raises: it is a ptrace notification.
+            "",
             "TRAP_PERF",
         ],
         libc::SIGCHLD => &[
@@ -300,6 +328,9 @@ mod tests {
         assert_eq!(code_name(libc::SIGFPE, 14), Some("FPE_FLTUNK"));
         assert_eq!(code_name(libc::SIGFPE, 9), None);
         assert_eq!(code_name(libc::SIGTRAP, 4), Some("TRAP_HWBKPT"));
+        assert_eq!(code_name(libc::SIGTRAP, 5), Some("PTRACE_NOTIFY"));
+        assert_eq!(code_name(libc::SIGTRAP, 0x85), Some("PTRACE_NOTIFY"));
+        assert_eq!(code_name(libc::SIGTRAP, 0x405), Some("PTRACE_NOTIFY"));
         assert_eq!(code_name(libc::SIGSEGV, 0), Some("SI_USER"));
         assert_eq!(code_name(libc::SIGUSR1, libc::SI_TKILL), Some("SI_TKILL"));
         assert_eq!(code_name(libc::SIGTRAP, libc::SI_KERNEL), Some("SI_KERNEL"));
@@ -329,6 +360,29 @@ mod tests {
         assert_eq!(j["addr"], 0x10);
         assert_eq!(j["addr_hex"], "0x10");
         assert!(j.get("sender_pid").is_none(), "{j}");
+
+        // A #GP (non-canonical pointer) or an int3: SI_KERNEL, si_addr is not meaningful.
+        let mut gp = fault;
+        gp.write_i32(CODE, libc::SI_KERNEL);
+        let j = gp.to_json();
+        assert_eq!(j["code_name"], "SI_KERNEL");
+        assert!(j.get("addr").is_none(), "{j}");
+
+        // ptrace notification: pid and uid in the union, no address.
+        let mut notify = SigInfo::sent_by(libc::SIGTRAP, 77, 1000);
+        notify.write_i32(CODE, libc::SIGTRAP);
+        let j = notify.to_json();
+        assert_eq!(j["code_name"], "PTRACE_NOTIFY");
+        assert_eq!(j["sender_pid"], 77);
+        assert!(j.get("addr").is_none(), "{j}");
+
+        // sigqueue: sender and value.
+        let mut queued = SigInfo::sent_by(libc::SIGUSR1, 5, 6);
+        queued.write_i32(CODE, libc::SI_QUEUE);
+        queued.write_i32(UNION + 8, 42);
+        let j = queued.to_json();
+        assert_eq!(j["sender_pid"], 5);
+        assert_eq!(j["value"], 42);
     }
 
     #[test]

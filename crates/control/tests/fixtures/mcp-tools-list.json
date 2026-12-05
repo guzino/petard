@@ -1,7 +1,7 @@
 {
   "tools": [
     {
-      "description": "Launch a binary under ptrace. Runs in the project root (or cwd); relative binary and argument paths resolve there. stdout/stderr are captured: stop results carry new output, read_output returns the tail. Sets ASAN_OPTIONS/LSAN_OPTIONS detect_leaks=0 unless env sets it (LeakSanitizer cannot run under ptrace); env_defaults lists what was set. Returns pid and initial memory maps.",
+      "description": "Launch a binary under ptrace. Runs in the project root (or cwd); relative binary and argument paths resolve there. stdout/stderr are captured: stop results carry new output, read_output returns the tail. Sets ASAN_OPTIONS/LSAN_OPTIONS detect_leaks=0 unless env sets it (LeakSanitizer cannot run under ptrace); env_defaults lists what was set. ASLR is off unless aslr is true (gdb's default), so addresses repeat across launches; aslr_disabled reports the effective state, aslr_error why it differs from the request. Returns pid, initial memory maps, auxv_random (AT_RANDOM bytes) and env_digest (sha256 of the sorted environment), which still vary the canary and stack position with ASLR off.",
       "inputSchema": {
         "properties": {
           "args": {
@@ -10,6 +10,11 @@
               "type": "string"
             },
             "type": "array"
+          },
+          "aslr": {
+            "default": false,
+            "description": "Randomize the stack, heap, mmap and PIE base. Default false: launched with ADDR_NO_RANDOMIZE, so addresses from an earlier run still apply",
+            "type": "boolean"
           },
           "binary": {
             "description": "Executable path inside the sandbox; relative to cwd when not absolute",
@@ -35,7 +40,7 @@
       "name": "launch"
     },
     {
-      "description": "Attach to an existing pid with ptrace.",
+      "description": "Attach to an existing pid with ptrace. In the default sandbox this only works for processes petard-control started (Yama ptrace_scope=1); prefer launch. aslr_disabled reports whether the process runs with ADDR_NO_RANDOMIZE.",
       "inputSchema": {
         "properties": {
           "pid": {
@@ -74,11 +79,11 @@
       "name": "reset"
     },
     {
-      "description": "Continue execution until next stop. Steps past a soft-BP hit before re-arming. Returns stop_reason with the stop location (symbol+off (file:line)), watchpoint old/new bytes, and target output printed since the last stop. A kind=signal stop carries siginfo {signo, name, code, code_name (SEGV_MAPERR, SEGV_ACCERR, BUS_ADRALN, SI_USER, SI_TKILL, ...), addr/addr_hex (faults), sender_pid/sender_uid (sent signals), timer_id, errno}; the next resume delivers that signal unless signal says otherwise (the result then has signal_action). kind=log_limit means the auto-resume cap for log/conditional hits was reached (no breakpoint fired; breakpoint_id null, no watch): call continue again. Always pass timeout_ms: when it elapses the target is stopped (all threads) and handed back with kind=timeout, tid, timeout_ms, elapsed_ms and thread_summary [{tid, state, pc_location}]; stopped=false (whole target) or unstopped_tids (some threads) means they did not take the stop within 2 s (uninterruptible sleep) and still run; register and memory tools on them fail (ESRCH) until continue {timeout_ms} or stop collects the stop.",
+      "description": "Continue execution until next stop. Steps past a soft-BP hit before re-arming. Returns stop_reason with the stop location (symbol+off (file:line)), watchpoint old/new bytes, and target output printed since the last stop. A kind=signal stop carries siginfo {signo, name, code, code_name (SEGV_MAPERR, SEGV_ACCERR, BUS_ADRALN, SI_USER, SI_TKILL, ...), addr/addr_hex (faults other than SI_KERNEL, hardware traps), sender_pid/sender_uid (sent signals, PTRACE_NOTIFY traps), timer_id, value (sigqueue, timers), errno}; the next resume delivers that signal unless signal says otherwise (the result then has signal_action). kind=log_limit means the auto-resume cap for log/conditional hits was reached (no breakpoint fired; breakpoint_id null, no watch): call continue again. Always pass timeout_ms: when it elapses the target is stopped (all threads) and handed back with kind=timeout, tid, timeout_ms, elapsed_ms and thread_summary [{tid, state, pc_location}]; stopped=false (whole target) or unstopped_tids (some threads) means they did not take the stop within 2 s (uninterruptible sleep) and still run; register and memory tools on them fail (ESRCH) until continue {timeout_ms} or stop collects the stop.",
       "inputSchema": {
         "properties": {
           "signal": {
-            "description": "What to do with the signal the current thread stopped on (stop_reason kind=signal): \"deliver\" (default) passes it to the target; \"suppress\" drops it; a signal name (\"SIGTERM\") delivers that signal instead, as SI_USER from Petard's pid. Suppressing a fault without moving rip past the faulting instruction (set_regs) faults again. A dropped or replaced SIGSEGV/SIGBUS/SIGILL/SIGFPE/SIGABRT is recorded on the IR process node (signal_events). Fails when the current thread has no pending signal.",
+            "description": "What to do with the signal the current thread stopped on (stop_reason kind=signal, except SIGTRAP, which is the debugger's and never delivered):\"deliver\" (default) passes it to the target; \"suppress\" drops it; a signal name (\"SIGTERM\") delivers that signal instead, as SI_USER from Petard's pid. Suppressing a fault without moving rip past the faulting instruction (set_regs) faults again. A dropped or replaced SIGSEGV/SIGBUS/SIGILL/SIGFPE/SIGABRT is recorded on the IR process node (signal_events). Fails when the current thread has no pending signal.",
             "type": "string"
           },
           "timeout_ms": {
@@ -97,7 +102,7 @@
       "inputSchema": {
         "properties": {
           "signal": {
-            "description": "What to do with the signal the current thread stopped on (stop_reason kind=signal): \"deliver\" (default) passes it to the target; \"suppress\" drops it; a signal name (\"SIGTERM\") delivers that signal instead, as SI_USER from Petard's pid. Suppressing a fault without moving rip past the faulting instruction (set_regs) faults again. A dropped or replaced SIGSEGV/SIGBUS/SIGILL/SIGFPE/SIGABRT is recorded on the IR process node (signal_events). Fails when the current thread has no pending signal.",
+            "description": "What to do with the signal the current thread stopped on (stop_reason kind=signal, except SIGTRAP, which is the debugger's and never delivered):\"deliver\" (default) passes it to the target; \"suppress\" drops it; a signal name (\"SIGTERM\") delivers that signal instead, as SI_USER from Petard's pid. Suppressing a fault without moving rip past the faulting instruction (set_regs) faults again. A dropped or replaced SIGSEGV/SIGBUS/SIGILL/SIGFPE/SIGABRT is recorded on the IR process node (signal_events). Fails when the current thread has no pending signal.",
             "type": "string"
           }
         },
@@ -110,7 +115,7 @@
       "inputSchema": {
         "properties": {
           "signal": {
-            "description": "What to do with the signal the current thread stopped on (stop_reason kind=signal): \"deliver\" (default) passes it to the target; \"suppress\" drops it; a signal name (\"SIGTERM\") delivers that signal instead, as SI_USER from Petard's pid. Suppressing a fault without moving rip past the faulting instruction (set_regs) faults again. A dropped or replaced SIGSEGV/SIGBUS/SIGILL/SIGFPE/SIGABRT is recorded on the IR process node (signal_events). Fails when the current thread has no pending signal.",
+            "description": "What to do with the signal the current thread stopped on (stop_reason kind=signal, except SIGTRAP, which is the debugger's and never delivered):\"deliver\" (default) passes it to the target; \"suppress\" drops it; a signal name (\"SIGTERM\") delivers that signal instead, as SI_USER from Petard's pid. Suppressing a fault without moving rip past the faulting instruction (set_regs) faults again. A dropped or replaced SIGSEGV/SIGBUS/SIGILL/SIGFPE/SIGABRT is recorded on the IR process node (signal_events). Fails when the current thread has no pending signal.",
             "type": "string"
           }
         },
@@ -204,6 +209,47 @@
         "type": "object"
       },
       "name": "set_regs"
+    },
+    {
+      "description": "Make the current function return now with a chosen value, without running the rest of its body: the fastest in-memory proof of an error path (allocator returns NULL, parser returns -1). Pops frames 0..frame of the current thread using .eh_frame (no frame pointer assumed): sets rip to the return address, rsp to the CFA, restores the callee-saved registers the popped code saved, and sets rax (and rdx, xmm0). Only scalar, {rax, rdx} and xmm0 returns are filled in. Refused when the thread is not stopped or the frame cannot be unwound, and (unsafe_pop) when a callee-saved register cannot be restored (e.g. no CFI past the first instruction) or the function returns a struct over 16 bytes (sret) or a long double; force: true pops anyway. Skipped code does not run: its frees, unlocks and cleanups do not happen. The result reports returned_from, to, old/new pc and sp, value, popped frames and the registers changed.",
+      "inputSchema": {
+        "properties": {
+          "float": {
+            "description": "Floating-point return value for xmm0 (float/double functions)",
+            "type": "number"
+          },
+          "float_size": {
+            "default": 8,
+            "description": "4 for a float return, 8 for a double; only with float",
+            "enum": [
+              4,
+              8
+            ],
+            "type": "integer"
+          },
+          "force": {
+            "default": false,
+            "description": "Pop despite an unsafe_pop (registers the unwinder cannot restore keep their current values; an sret or long double return is not filled in)",
+            "type": "boolean"
+          },
+          "frame": {
+            "default": 0,
+            "description": "Return from this backtrace frame (physical frames, numbered as backtrace does; inlined calls are not frames): frames 0..frame are popped and its caller resumes",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "value": {
+            "description": "Return value for rax: integer (-1, 0), \"0x..\", a symbol or register expression, or {rax, rdx} for a 128-bit or two-register return. Omit to leave rax as it is (void functions)",
+            "type": [
+              "integer",
+              "string",
+              "object"
+            ]
+          }
+        },
+        "type": "object"
+      },
+      "name": "force_return"
     },
     {
       "description": "Plant a breakpoint or data watchpoint at addr (a symbol, file:line, address or register expression; *(u64)$rsp at a function entry is the return address). kind=software (int3, default), hardware (execute, DR slot), watch_write (stop after a write of len bytes) or watch_rw (after a read or write). Watchpoints share the 4 DR slots with hardware breakpoints; addr must be aligned to len. The stop reports old/new bytes and the instruction after the access. An address inside an instruction of its function is refused for software (pass force) and warned for hardware.",

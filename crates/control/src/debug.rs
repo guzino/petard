@@ -4,6 +4,7 @@
 //! Linux ptrace + /proc session for the target process.
 
 use crate::ir::IrGraph;
+use crate::launch_env;
 use crate::memory::{self, MemoryView};
 use crate::siginfo::{self, SigInfo, SignalAction};
 use crate::symbols::{CfaReg, Location, Resolver, ScalarKind, SymbolCache};
@@ -87,6 +88,22 @@ pub struct StopReason {
     /// addr_hex?, sender_pid?, sender_uid?, timer_id?, errno?}`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub siginfo: Option<Value>,
+}
+
+/// What `apply_signal_action` did, kept until the resume returns so a failed resume
+/// can undo it.
+pub struct AppliedSignal {
+    pid: i32,
+    tid: i32,
+    /// The signal that was pending, and its siginfo when it was replaced.
+    pending: Signal,
+    original: Option<SigInfo>,
+    /// `Task::resumes` when it was applied.
+    resumes: u64,
+    /// Pushed to `signal_events`.
+    recorded: bool,
+    /// `signal_action` of the tool result.
+    pub event: Value,
 }
 
 /// Bounded record of logging-breakpoint hits for one launch or attach (#319): a new
@@ -408,6 +425,11 @@ struct TargetSlot {
     next_bp_id: u64,
     /// Soft-BP id (and the thread sitting on it) whose original byte is restored.
     pending_rearm: Option<(u64, i32)>,
+    /// Threads suspended in vfork whose child still shares this target's memory:
+    /// software breakpoints stay lifted until each reports `PTRACE_EVENT_VFORK_DONE`.
+    /// A thread that dies first (another thread's execve kills it without VFORK_DONE)
+    /// stops counting once it leaves `tasks`, and the next resume re-plants.
+    vforking: Vec<i32>,
     /// Every thread of the target and its ptrace state (all-stop).
     tasks: Tasks,
     /// A `continue` timed out before the target took its SIGSTOP: the target still runs
@@ -417,9 +439,20 @@ struct TargetSlot {
     output: Option<Arc<OutputCapture>>,
     /// Environment variables `launch` set or changed (sanitizer defaults, #473).
     env_defaults: BTreeMap<String, String>,
+    /// `ADDR_NO_RANDOMIZE` in the target's persona at launch/attach (#496).
+    aslr_disabled: Option<bool>,
+    /// `force_return` calls on this target (#481), kept on the IR process node as evidence.
+    forced_returns: Vec<Value>,
     /// Fatal signals the agent suppressed or replaced (`continue {signal}`), kept as
     /// evidence on the IR process node.
     signal_events: Vec<Value>,
+}
+
+impl TargetSlot {
+    /// True while a live thread waits on a vfork child that shares the memory.
+    fn int3_lifted(&self) -> bool {
+        self.vforking.iter().any(|&t| self.tasks.contains(t))
+    }
 }
 
 /// Human interrupt for a target that is inside `PTRACE_CONT`.
@@ -763,13 +796,15 @@ impl DebugSession {
     }
 
     /// Launch `binary` under ptrace in `cwd` (the project root when the caller has one).
-    /// A relative `binary` resolves against `cwd`; stdout/stderr are captured.
+    /// A relative `binary` resolves against `cwd`; stdout/stderr are captured. With
+    /// `aslr` false the target runs with `ADDR_NO_RANDOMIZE` (gdb's default).
     pub fn launch(
         &mut self,
         binary: &str,
         args: &[String],
         env: &HashMap<String, String>,
         cwd: Option<&Path>,
+        aslr: bool,
     ) -> Result<serde_json::Value> {
         // Phase 3: allow multiple live targets; new launch becomes active.
         self.sweep_dead_targets();
@@ -800,13 +835,18 @@ impl DebugSession {
         if let Some(dir) = cwd {
             cmd.current_dir(dir);
         }
+        let mut persona_pipe = launch_env::PersonaPipe::new().context("persona pipe")?;
+        let report_fd = persona_pipe.child_fd();
         unsafe {
-            cmd.pre_exec(|| {
+            cmd.pre_exec(move || {
                 ptrace::traceme().map_err(|e| std::io::Error::other(e))?;
+                launch_env::apply_in_child(aslr, report_fd);
                 Ok(())
             });
         }
-        let mut child_proc = cmd.spawn().context("spawn target under ptrace")?;
+        let spawned = cmd.spawn();
+        persona_pipe.close_write();
+        let mut child_proc = spawned.context("spawn target under ptrace")?;
         let child = Pid::from_raw(child_proc.id() as i32);
         let output = OutputCapture::spawn(child_proc.stdout.take(), child_proc.stderr.take());
         // Drop Child without waiting; we own the process via ptrace.
@@ -831,11 +871,15 @@ impl DebugSession {
                 | ptrace::Options::PTRACE_O_TRACESYSGOOD
                 | ptrace::Options::PTRACE_O_TRACECLONE
                 | ptrace::Options::PTRACE_O_TRACEFORK
-                | ptrace::Options::PTRACE_O_TRACEVFORK,
+                | ptrace::Options::PTRACE_O_TRACEVFORK
+                | ptrace::Options::PTRACE_O_TRACEVFORKDONE,
         )
         .context("setoptions")?;
 
         let raw = child.as_raw();
+        let persona = launch_env::read_personality(raw);
+        let aslr_fields = launch_env::aslr_report(aslr, persona, persona_pipe.failure());
+        let aslr_disabled = aslr_fields.get("aslr_disabled").and_then(Value::as_bool);
         self.symbols.forget_process(raw);
         self.targets.insert(
             raw,
@@ -847,10 +891,13 @@ impl DebugSession {
                 hw_slots: [None; HW_BREAKPOINT_SLOTS],
                 next_bp_id: 1,
                 pending_rearm: None,
+                vforking: Vec::new(),
                 tasks: Tasks::new(raw),
                 timeout_stop_unanswered: false,
                 output: Some(Arc::clone(&output)),
                 env_defaults: env_defaults.clone(),
+                aslr_disabled,
+                forced_returns: Vec::new(),
                 signal_events: Vec::new(),
             },
         );
@@ -870,7 +917,16 @@ impl DebugSession {
             "active_pid": raw,
             "target_count": self.targets.len(),
             "env_defaults": env_defaults,
+            "auxv_random": self.auxv_random(child),
+            "env_digest": launch_env::env_digest(raw),
         });
+        let mut warnings = warnings;
+        if let Some(err) = aslr_fields.get("aslr_error").and_then(Value::as_str) {
+            warnings.push(err.to_string());
+        }
+        if let Some(obj) = result.as_object_mut() {
+            obj.extend(aslr_fields);
+        }
         if !warnings.is_empty() {
             result["warnings"] = serde_json::json!(warnings);
         }
@@ -883,7 +939,7 @@ impl DebugSession {
             bail!("pid {pid} already in session; call select_target");
         }
         let child = Pid::from_raw(pid);
-        ptrace::attach(child).context("ptrace attach")?;
+        ptrace::attach(child).map_err(|e| attach_error(pid, e))?;
         let status = wait_for_stop(child).map_err(|e| {
             let _ = ptrace::detach(child, None);
             e
@@ -896,11 +952,13 @@ impl DebugSession {
         }
         ptrace::setoptions(
             child,
-            ptrace::Options::PTRACE_O_EXITKILL
+            ptrace::Options::PTRACE_O_TRACEEXEC
+                | ptrace::Options::PTRACE_O_EXITKILL
                 | ptrace::Options::PTRACE_O_TRACESYSGOOD
                 | ptrace::Options::PTRACE_O_TRACECLONE
                 | ptrace::Options::PTRACE_O_TRACEFORK
-                | ptrace::Options::PTRACE_O_TRACEVFORK,
+                | ptrace::Options::PTRACE_O_TRACEVFORK
+                | ptrace::Options::PTRACE_O_TRACEVFORKDONE,
         )
         .ok();
         // Attach the process's other threads too, or they would run untraced and die
@@ -915,15 +973,18 @@ impl DebugSession {
                 let _ = waitpid(t, Some(WaitPidFlag::__WALL));
                 let _ = ptrace::setoptions(
                     t,
-                    ptrace::Options::PTRACE_O_EXITKILL
+                    ptrace::Options::PTRACE_O_TRACEEXEC
+                        | ptrace::Options::PTRACE_O_EXITKILL
                         | ptrace::Options::PTRACE_O_TRACESYSGOOD
                         | ptrace::Options::PTRACE_O_TRACECLONE
                         | ptrace::Options::PTRACE_O_TRACEFORK
-                        | ptrace::Options::PTRACE_O_TRACEVFORK,
+                        | ptrace::Options::PTRACE_O_TRACEVFORK
+                        | ptrace::Options::PTRACE_O_TRACEVFORKDONE,
                 );
                 tasks.add_stopped(tid);
             }
         }
+        let aslr_disabled = launch_env::read_personality(pid).map(launch_env::is_aslr_disabled);
         let exe = fs::read_link(format!("/proc/{pid}/exe"))
             .ok()
             .map(|p| p.to_string_lossy().to_string())
@@ -939,10 +1000,13 @@ impl DebugSession {
                 hw_slots: [None; HW_BREAKPOINT_SLOTS],
                 next_bp_id: 1,
                 pending_rearm: None,
+                vforking: Vec::new(),
                 tasks,
                 timeout_stop_unanswered: false,
                 output: None,
                 env_defaults: BTreeMap::new(),
+                aslr_disabled,
+                forced_returns: Vec::new(),
                 signal_events: Vec::new(),
             },
         );
@@ -954,7 +1018,20 @@ impl DebugSession {
             self.sync_ir_maps(&maps, &process_id);
         }
         let _ = self.refresh_threads_ir(&process_id);
-        Ok(serde_json::json!({ "ok": true, "pid": pid, "active_pid": pid }))
+        Ok(serde_json::json!({
+            "ok": true,
+            "pid": pid,
+            "active_pid": pid,
+            "aslr_disabled": aslr_disabled,
+        }))
+    }
+
+    /// The target's `AT_RANDOM` bytes as hex, read at the exec stop.
+    fn auxv_random(&self, pid: Pid) -> Option<String> {
+        let addr = launch_env::auxv_random_addr(pid.as_raw())?;
+        let mut bytes = [0u8; 16];
+        read_proc_mem(pid, addr, &mut bytes).ok()?;
+        Some(bytes.iter().map(|b| format!("{b:02x}")).collect())
     }
 
     /// Detach from the active target (restores soft-BP bytes).
@@ -1386,9 +1463,11 @@ impl DebugSession {
     }
 
     /// `continue` / `step` with `signal`: before the resume, drop the current thread's
-    /// pending signal or replace it with `SI_USER` `new` from Petard's pid. A dropped or
-    /// replaced fatal signal is recorded on the IR process node. Returns what was done.
-    pub fn apply_signal_action(&mut self, action: SignalAction) -> Result<Option<Value>> {
+    /// pending signal or replace it with `SI_USER` `new` from Petard's pid. Applies to
+    /// any signal stop except SIGTRAP, which is the debugger's and never pending. A
+    /// dropped or replaced fatal signal is recorded on the IR process node. Returns what
+    /// was done, for `settle_signal_action` once the resume returns.
+    pub fn apply_signal_action(&mut self, action: SignalAction) -> Result<Option<AppliedSignal>> {
         let replacement = match action {
             SignalAction::Deliver => return Ok(None),
             SignalAction::Suppress => None,
@@ -1404,10 +1483,11 @@ impl DebugSession {
         let Some(pending) = task.deliver else {
             bail!(
                 "thread {tid} has no pending signal: `signal` applies to the signal stop \
-                 just reported on the current thread"
+                 just reported on the current thread (not SIGTRAP, which is never delivered)"
             );
         };
         let si = task.siginfo.filter(|si| si.signo() == pending as i32);
+        let (fault_pc, resumes) = (task.signal_pc, task.resumes);
         let tp = Pid::from_raw(tid);
         if let Some(new) = replacement {
             // SAFETY: getuid cannot fail.
@@ -1434,16 +1514,51 @@ impl DebugSession {
             "code": si.map(|si| si.code()),
             "code_name": si.and_then(|si| siginfo::code_name(si.signo(), si.code())),
             "addr": si.and_then(|si| si.addr()),
+            "fault_pc": fault_pc,
             "pc": pc,
         });
         if let Some(new) = replacement {
             event["replacement"] = serde_json::json!(new.as_str());
         }
-        if siginfo::is_fatal_fault(pending as i32) {
+        // Recorded before the resume: a target that exits on it loses its slot.
+        let recorded = siginfo::is_fatal_fault(pending as i32);
+        if recorded {
             self.active_slot_mut()?.signal_events.push(event.clone());
             self.sync_ir_process("stopped");
         }
-        Ok(Some(event))
+        Ok(Some(AppliedSignal {
+            pid: self.require_live_pid()?.as_raw(),
+            tid,
+            pending,
+            original: si.filter(|_| replacement.is_some()),
+            resumes,
+            recorded,
+            event,
+        }))
+    }
+
+    /// After the resume `applied` prepared returned an error: if it failed before that
+    /// thread was resumed, its signal is pending again (with its original siginfo) and
+    /// the IR event is withdrawn, as if `signal` had not been passed.
+    pub fn undo_signal_action(&mut self, applied: AppliedSignal) {
+        let Some(slot) = self.targets.get_mut(&applied.pid) else {
+            return;
+        };
+        let Some(task) = slot
+            .tasks
+            .get_mut(applied.tid)
+            .filter(|t| t.resumes == applied.resumes && t.stopped)
+        else {
+            return;
+        };
+        task.deliver = Some(applied.pending);
+        if let Some(original) = applied.original {
+            let _ = ptrace::setsiginfo(Pid::from_raw(applied.tid), &original.raw());
+        }
+        if applied.recorded {
+            slot.signal_events.pop();
+            self.ir_set_process(applied.pid, "stopped", "sync_process");
+        }
     }
 
     /// Phase 0 naive step_over: single-step (no call-skip yet).
@@ -1620,8 +1735,10 @@ impl DebugSession {
             }
             kept.push(bp.id);
         }
-        for at in rewrite {
-            write_proc_mem(pid, at, &[0xCC]).map_err(|e| self.escalate_gone(e))?;
+        if !self.int3_lifted() {
+            for at in rewrite {
+                write_proc_mem(pid, at, &[0xCC]).map_err(|e| self.escalate_gone(e))?;
+            }
         }
         if !kept.is_empty() {
             self.sync_ir_breakpoints();
@@ -1648,6 +1765,241 @@ impl DebugSession {
         let now = get_user_regs(tid).ok().map(|r| (pid.as_raw(), r));
         self.memory.wrote(pid.as_raw(), now);
         Ok(serde_json::json!({ "ok": true }))
+    }
+
+    /// `force_return` (#481): pop frames `0..=frame` of the current thread as if the
+    /// function in `frame` returned now, with `rax` (and `rdx`, `xmm0`) set to the chosen
+    /// value. The caller's pc, sp and callee-saved registers come from `.eh_frame` (at a
+    /// function's first instruction without CFI, from `[rsp]`); no frame pointer is
+    /// assumed. A pop that cannot restore every callee-saved register is refused as
+    /// `unsafe_pop` unless `force`. The skipped code does not run.
+    pub fn force_return(&mut self, req: &ForceReturn) -> Result<serde_json::Value> {
+        let pid = self.require_live_pid()?;
+        let tid = self.current_tid()?;
+        let raw_tid = tid.as_raw();
+        if req.frame >= 256 {
+            bail!(
+                "frame {} is past the 256 frames backtrace numbers",
+                req.frame
+            );
+        }
+        {
+            let slot = self.active_slot()?;
+            if slot.timeout_stop_unanswered {
+                bail!("the target is still running (a continue timed out before it stopped): collect the stop with stop or continue {{timeout_ms}} first");
+            }
+            match slot.tasks.get(raw_tid) {
+                None => bail!("thread {raw_tid} is not traced"),
+                Some(t) if !t.stopped => bail!(
+                    "thread {raw_tid} is not stopped: stop the target (stop or continue {{timeout_ms}}) first"
+                ),
+                Some(t) if t.held.is_some() => bail!(
+                    "thread {raw_tid} has a stop that was not reported yet: continue or step reports it first"
+                ),
+                Some(_) => {}
+            }
+        }
+        if let Some(features) = shadow_stack_features(pid, raw_tid) {
+            bail!(
+                "thread {raw_tid} runs with a user shadow stack (x86_Thread_features: {features}): \
+                 popping a frame without ret would fault at the caller's next ret"
+            );
+        }
+        let regs = get_user_regs(tid).map_err(|e| self.escalate_gone(e))?;
+        let reg = |k: &str| regs.get(k).and_then(Value::as_u64).unwrap_or(0);
+        let (old_pc, old_sp) = (reg("rip"), reg("rsp"));
+        let resolver = self.resolver()?;
+        let read_u64 = |addr: u64| -> Option<u64> {
+            let mut b = [0u8; 8];
+            read_proc_mem(pid, addr, &mut b).ok()?;
+            Some(u64::from_le_bytes(b))
+        };
+        let mut pop = plan_frame_pop(&resolver, &read_u64, &regs, req.frame)
+            .map_err(|why| anyhow!("cannot pop frame {}: {why}", req.frame))?;
+        // Only scalar, {rax, rdx} and xmm0 returns are filled in: an sret or x87 return
+        // is refused like an unrestorable register; an unknown return type is a warning.
+        let &(top_depth, top_pc, _, _) = pop.popped.last().expect("at least one popped frame");
+        let mut warnings = Vec::new();
+        match return_type_issue(&resolver, top_pc, top_depth) {
+            Some(ReturnIssue::Unsafe(why)) => pop.unsafe_reasons.push(why),
+            Some(ReturnIssue::Warn(why)) => warnings.push(why),
+            None => {}
+        }
+        if !pop.unsafe_reasons.is_empty() && !req.force {
+            bail!(
+                "unsafe_pop: {}. Pass force: true to pop anyway; registers the unwinder cannot \
+                 restore keep their current values",
+                pop.unsafe_reasons.join("; ")
+            );
+        }
+
+        // Write the caller's registers and the return value, then xmm0. orig_rax = -1 so
+        // a thread stopped inside an interrupted syscall does not restart it at the new pc.
+        let mut new_regs = serde_json::json!({
+            "rip": pop.rip,
+            "rsp": pop.rsp,
+            "orig_rax": u64::MAX,
+        });
+        for (name, v) in crate::symbols::CALLEE_SAVED.iter().zip(pop.callee) {
+            new_regs[*name] = serde_json::json!(v);
+        }
+        if let Some(rax) = req.rax {
+            new_regs["rax"] = serde_json::json!(rax);
+        }
+        if let Some(rdx) = req.rdx {
+            new_regs["rdx"] = serde_json::json!(rdx);
+        }
+        set_user_regs(tid, &new_regs).map_err(|e| self.escalate_gone(e))?;
+        if let Some((bits, _)) = &req.xmm0 {
+            if let Err(e) = set_xmm0(tid, *bits) {
+                // Put the frame back so a failed call changes nothing.
+                let _ = set_user_regs(tid, &regs);
+                return Err(self.escalate_gone(e));
+            }
+        }
+
+        // The thread sat on a breakpoint whose original byte is restored for its step-off.
+        // It leaves that address now, so the int3 goes back without a step.
+        let mut rearmed = None;
+        let replant = {
+            let slot = self.active_slot_mut()?;
+            match slot.pending_rearm {
+                Some((bp_id, t)) if t == raw_tid => {
+                    let bp = slot.breakpoints.get(&bp_id);
+                    match bp.map(|b| (b.addr, b.enabled && b.original.is_some())) {
+                        // Returning onto the breakpoint itself: it stays stepped over.
+                        Some((addr, _)) if addr == pop.rip => None,
+                        Some((addr, armed)) => {
+                            slot.pending_rearm = None;
+                            armed.then_some((bp_id, addr))
+                        }
+                        None => {
+                            slot.pending_rearm = None;
+                            None
+                        }
+                    }
+                }
+                _ => None,
+            }
+        };
+        if let Some((bp_id, addr)) = replant {
+            // While a vfork child shares the memory, `end_vfork` plants it.
+            if !self.int3_lifted() {
+                write_proc_mem(pid, addr, &[0xCCu8]).map_err(|e| self.escalate_gone(e))?;
+            }
+            self.sync_ir_breakpoints();
+            rearmed = Some(bp_id);
+        }
+        // A fault raised inside the popped code belongs to it: do not deliver it at the
+        // caller.
+        let dropped_signal = self
+            .active_slot_mut()?
+            .tasks
+            .get_mut(raw_tid)
+            .and_then(|t| match t.deliver {
+                Some(sig) if threads::is_fault(sig) => t.deliver.take(),
+                _ => None,
+            });
+        let now = get_user_regs(tid).ok();
+        self.memory
+            .wrote(pid.as_raw(), now.clone().map(|r| (pid.as_raw(), r)));
+
+        let hex = |v: u64| format!("0x{v:x}");
+        let popped: Vec<Value> = pop
+            .popped
+            .iter()
+            .map(|&(depth, pc, sp, how)| {
+                let loc = resolver.locate_frame(pc, depth);
+                serde_json::json!({
+                    "frame": depth,
+                    "pc_hex": hex(pc),
+                    "sp_hex": hex(sp),
+                    "label": loc.as_ref().map(|l| l.label()),
+                    "unwound_by": how,
+                })
+            })
+            .collect();
+        let returned_from = resolver
+            .locate_frame(top_pc, top_depth)
+            .and_then(|l| l.symbol)
+            .unwrap_or_else(|| hex(top_pc));
+        let to = resolver
+            .locate_frame(pop.rip, top_depth + 1)
+            .map(|l| l.label())
+            .unwrap_or_else(|| hex(pop.rip));
+        let mut changed = serde_json::Map::new();
+        let after = now.as_ref().unwrap_or(&new_regs);
+        for name in ["rip", "rsp", "rax", "rdx", "orig_rax"]
+            .into_iter()
+            .chain(crate::symbols::CALLEE_SAVED)
+        {
+            let (old, new) = (reg(name), after.get(name).and_then(Value::as_u64));
+            if let Some(new) = new.filter(|&n| n != old) {
+                changed.insert(
+                    name.to_string(),
+                    serde_json::json!({ "old": hex(old), "new": hex(new) }),
+                );
+            }
+        }
+        let mut value = serde_json::Map::new();
+        if let Some(rax) = req.rax {
+            value.insert("rax".into(), serde_json::json!(rax));
+            value.insert("rax_hex".into(), serde_json::json!(hex(rax)));
+            value.insert("rax_i64".into(), serde_json::json!(rax as i64));
+        }
+        if let Some(rdx) = req.rdx {
+            value.insert("rdx".into(), serde_json::json!(rdx));
+            value.insert("rdx_hex".into(), serde_json::json!(hex(rdx)));
+        }
+        if let Some((_, f)) = &req.xmm0 {
+            value.insert("xmm0".into(), f.clone());
+        }
+        let exact = pop.unsafe_reasons.is_empty() && warnings.is_empty();
+        let mut out = serde_json::json!({
+            "ok": true,
+            "tid": raw_tid,
+            "returned_from": returned_from,
+            "to": to,
+            "value": if value.is_empty() { Value::Null } else { Value::Object(value) },
+            "popped_frames": pop.popped.len(),
+            "popped": popped,
+            "old": { "pc": old_pc, "pc_hex": hex(old_pc), "sp_hex": hex(old_sp) },
+            "new": { "pc": pop.rip, "pc_hex": hex(pop.rip), "sp_hex": hex(pop.rsp) },
+            "restored": pop.restored,
+            "registers": changed,
+            "exact": exact,
+            "note": "The popped code did not run: its stores, frees, unlocks and cleanups did not happen.",
+        });
+        if !exact {
+            let all: Vec<&String> = pop.unsafe_reasons.iter().chain(&warnings).collect();
+            out["warnings"] = serde_json::json!(all);
+        }
+        if let Some(id) = rearmed {
+            out["breakpoint_rearmed"] = serde_json::json!(id);
+        }
+        if let Some(sig) = dropped_signal {
+            out["dropped_signal"] = serde_json::json!(sig.as_str());
+        }
+
+        // Evidence on the IR process node: the proof shows which function was forced.
+        let event = serde_json::json!({
+            "function": returned_from,
+            "to": to,
+            "value": out["value"].clone(),
+            "pc": hex(old_pc),
+            "tid": raw_tid,
+            "popped_frames": pop.popped.len(),
+            "exact": exact,
+        });
+        {
+            let forced = &mut self.active_slot_mut()?.forced_returns;
+            if forced.len() >= 64 {
+                forced.remove(0);
+            }
+            forced.push(event);
+        }
+        self.sync_ir_process("stopped");
+        Ok(out)
     }
 
     /// Like [`Self::set_breakpoint_kind`], with the watch length and the resolved
@@ -3125,7 +3477,10 @@ impl DebugSession {
             "software" | "soft" | "" => {
                 let mut original = [0u8; 1];
                 read_proc_mem(pid, addr, &mut original).map_err(|e| self.escalate_gone(e))?;
-                write_proc_mem(pid, addr, &[0xCCu8]).map_err(|e| self.escalate_gone(e))?;
+                // While a vfork child shares the memory, `end_vfork` plants it.
+                if !self.int3_lifted() {
+                    write_proc_mem(pid, addr, &[0xCCu8]).map_err(|e| self.escalate_gone(e))?;
+                }
                 let slot = self.active_slot_mut()?;
                 let id = slot.next_bp_id;
                 slot.next_bp_id += 1;
@@ -3564,15 +3919,22 @@ impl DebugSession {
     }
 
     /// Upsert the IR process node for `pid`, keeping what `launch` recorded on it
-    /// (`env_defaults`) so the evidence survives later state changes.
+    /// (`env_defaults`, `aslr_disabled`) and the `forced_returns` events, so the evidence
+    /// survives later state changes.
     fn ir_set_process(&mut self, pid: i32, state: &str, source: &str) -> String {
-        let (binary, args, env_defaults, signal_events) = self
+        let (binary, args, env_defaults, aslr_disabled, forced_returns, signal_events) = self
             .targets
             .get(&pid)
             .map(|t| {
                 let binary = t.binary.clone().unwrap_or_default();
-                let events = t.signal_events.clone();
-                (binary, t.args.clone(), t.env_defaults.clone(), events)
+                (
+                    binary,
+                    t.args.clone(),
+                    t.env_defaults.clone(),
+                    t.aslr_disabled,
+                    t.forced_returns.clone(),
+                    t.signal_events.clone(),
+                )
             })
             .unwrap_or_default();
         let process_id = self.ir.set_process(pid, &binary, &args, state, source);
@@ -3580,6 +3942,14 @@ impl DebugSession {
             if !env_defaults.is_empty() {
                 node.props
                     .insert("env_defaults".into(), serde_json::json!(env_defaults));
+            }
+            if let Some(disabled) = aslr_disabled {
+                node.props
+                    .insert("aslr_disabled".into(), serde_json::json!(disabled));
+            }
+            if !forced_returns.is_empty() {
+                node.props
+                    .insert("forced_returns".into(), Value::Array(forced_returns));
             }
             if !signal_events.is_empty() {
                 node.props
@@ -3661,11 +4031,20 @@ impl DebugSession {
         }
     }
 
+    /// True while a vfork child shares the target's memory: software breakpoints are
+    /// lifted and must not be planted until `end_vfork`, or the child runs into them.
+    fn int3_lifted(&self) -> bool {
+        self.active_slot()
+            .map(TargetSlot::int3_lifted)
+            .unwrap_or(false)
+    }
+
     fn apply_all_breakpoints(&self) -> Result<()> {
         let slot = self.active_slot()?;
         let pid = slot.pid;
+        let lifted = slot.int3_lifted();
         for bp in slot.breakpoints.values() {
-            if bp.enabled && matches!(bp.kind, BreakpointKind::Software) {
+            if bp.enabled && !lifted && matches!(bp.kind, BreakpointKind::Software) {
                 write_proc_mem(pid, bp.addr, &[0xCCu8])?;
             }
         }
@@ -3691,7 +4070,7 @@ impl DebugSession {
             let original = bp.original.unwrap_or(0x90);
             if bp.addr == rip {
                 write_proc_mem(pid, bp.addr, &[original])?;
-            } else {
+            } else if !slot.int3_lifted() {
                 write_proc_mem(pid, bp.addr, &[0xCCu8])?;
             }
         }
@@ -3725,7 +4104,9 @@ impl DebugSession {
         write_proc_mem(pid, addr, &[original]).map_err(|e| self.escalate_gone(e))?;
         if !self.active_slot()?.tasks.contains(tid) {
             // The thread that hit it is gone; just re-plant.
-            write_proc_mem(pid, addr, &[0xCCu8]).map_err(|e| self.escalate_gone(e))?;
+            if !self.int3_lifted() {
+                write_proc_mem(pid, addr, &[0xCCu8]).map_err(|e| self.escalate_gone(e))?;
+            }
             return Ok(None);
         }
         // A signal queued for the thread is taken on this step, before the instruction
@@ -3813,14 +4194,17 @@ impl DebugSession {
             }
         }
         if let Ok(slot) = self.active_slot_mut() {
+            let lifted = slot.int3_lifted();
             if let Some(bp) = slot.breakpoints.get_mut(&bp_id) {
                 bp.enabled = true;
                 // A thread that ran `exit_group` took the whole process with it.
-                if let Err(e) = write_proc_mem(pid, bp.addr, &[0xCCu8]) {
-                    if is_esrch_anyhow(&e) {
-                        return Ok(Some(self.reap_dying_group(pid, status)));
+                if !lifted {
+                    if let Err(e) = write_proc_mem(pid, bp.addr, &[0xCCu8]) {
+                        if is_esrch_anyhow(&e) {
+                            return Ok(Some(self.reap_dying_group(pid, status)));
+                        }
+                        return Err(self.escalate_gone(e));
                     }
-                    return Err(self.escalate_gone(e));
                 }
             }
         }
@@ -3888,7 +4272,8 @@ impl DebugSession {
                 .get_mut(&bp_id)
                 .map(|bp| bp.enabled = true)
                 .is_some();
-        if rearm {
+        // While a vfork child shares the memory, `end_vfork` plants it.
+        if rearm && !slot.int3_lifted() {
             write_proc_mem(pid, addr, &[0xCCu8]).map_err(|e| self.escalate_gone(e))?;
         }
         self.sync_ir_breakpoints();
@@ -3949,6 +4334,8 @@ impl DebugSession {
             task.stopped = false;
             task.wchan_before_stop = None;
             task.siginfo = None;
+            task.signal_pc = None;
+            task.resumes += 1;
             task.deliver.take()
         };
         match ptrace::cont(Pid::from_raw(tid), sig) {
@@ -4080,15 +4467,91 @@ impl DebugSession {
             if let (Some(child), Ok(slot)) = (new_task(), self.active_slot_mut()) {
                 slot.tasks.add_new_thread(child);
             }
-        } else if event == libc::PTRACE_EVENT_FORK || event == libc::PTRACE_EVENT_VFORK {
+        } else if event == libc::PTRACE_EVENT_FORK {
             if let Some(child) = new_task() {
                 self.release_fork_child(child);
+            }
+        } else if event == libc::PTRACE_EVENT_VFORK {
+            if let Some(child) = new_task() {
+                self.release_vfork_child(tid, child);
+            }
+        } else if event == libc::PTRACE_EVENT_VFORK_DONE {
+            self.end_vfork(tid);
+        } else if event == libc::PTRACE_EVENT_EXEC {
+            // execve killed every other thread, including any waiting on a vfork
+            // child (they never report VFORK_DONE), and the exec'ing thread took the
+            // leader's tid, so a bare tid in `vforking` can look alive. No vfork child
+            // shares the new image: nothing is lifted any more.
+            if let Ok(slot) = self.active_slot_mut() {
+                slot.vforking.clear();
             }
         }
     }
 
-    /// A forked child starts traced (PTRACE_O_TRACEFORK) with a copy of our int3 bytes
-    /// and debug registers. Put the original bytes back and detach so it runs normally.
+    /// A vfork child (`vfork`, and `posix_spawn`, which glibc's `system` and `popen`
+    /// use) runs in the parent's memory until it execs or exits, so its int3 bytes are
+    /// the parent's. Lift every software breakpoint so the child cannot trap on one,
+    /// let the child go, and re-plant at `PTRACE_EVENT_VFORK_DONE` (`end_vfork`). The
+    /// kernel keeps the vforking thread suspended meanwhile; other threads of the
+    /// parent run without software breakpoints for that short window, as under gdb,
+    /// and nothing plants int3 until then (`int3_lifted`).
+    ///
+    /// Writes go through the stopped child: the leader may be running when another
+    /// thread vforks, and `PTRACE_POKEDATA` (needed for read-only text) only works on a
+    /// task in a ptrace stop.
+    fn release_vfork_child(&mut self, tid: i32, child: i32) {
+        let c = Pid::from_raw(child);
+        let _ = waitpid(c, Some(WaitPidFlag::__WALL));
+        if let Ok(slot) = self.active_slot_mut() {
+            for bp in slot.breakpoints.values() {
+                if let Some(original) = bp.original {
+                    if let Err(e) = write_proc_mem(c, bp.addr, &[original]) {
+                        tracing::warn!(addr = bp.addr, "lift for vfork child: {e:#}");
+                    }
+                }
+                if let Some(hw) = bp.hw_slot {
+                    let _ = clear_hw_breakpoint(c, hw);
+                }
+            }
+            let tasks = &slot.tasks;
+            slot.vforking.retain(|&t| tasks.contains(t));
+            slot.vforking.push(tid);
+        }
+        let _ = ptrace::detach(c, None);
+    }
+
+    /// The vfork child exec'd or exited: once no vfork child shares the memory any
+    /// more, put int3 back on every enabled software breakpoint. The one being stepped
+    /// off (`pending_rearm`) keeps its original byte; the step-off re-plants it. Writes
+    /// go through `tid`, the vforking thread, which is in its VFORK_DONE ptrace stop.
+    fn end_vfork(&mut self, tid: i32) {
+        let Ok(slot) = self.active_slot_mut() else {
+            return;
+        };
+        let Some(at) = slot.vforking.iter().position(|&t| t == tid) else {
+            return;
+        };
+        slot.vforking.remove(at);
+        if slot.int3_lifted() {
+            return;
+        }
+        let t = Pid::from_raw(tid);
+        let stepping_off = slot.pending_rearm.map(|(id, _)| id);
+        for bp in slot.breakpoints.values() {
+            if bp.enabled
+                && matches!(bp.kind, BreakpointKind::Software)
+                && Some(bp.id) != stepping_off
+            {
+                if let Err(e) = write_proc_mem(t, bp.addr, &[0xCCu8]) {
+                    tracing::warn!(addr = bp.addr, "re-plant after vfork: {e:#}");
+                }
+            }
+        }
+    }
+
+    /// A forked child starts traced (PTRACE_O_TRACEFORK) with its own copy of our int3
+    /// bytes and debug registers. Put the original bytes back and detach so it runs
+    /// normally. Not for vfork children, which share the parent's memory.
     fn release_fork_child(&mut self, child: i32) {
         let c = Pid::from_raw(child);
         let _ = waitpid(c, Some(WaitPidFlag::__WALL));
@@ -4253,6 +4716,8 @@ impl DebugSession {
         let deliver = self.active_slot_mut()?.tasks.get_mut(tid).and_then(|task| {
             task.wchan_before_stop = None;
             task.siginfo = None;
+            task.signal_pc = None;
+            task.resumes += 1;
             task.deliver.take()
         });
         ptrace::step(t, deliver)
@@ -4404,11 +4869,15 @@ impl DebugSession {
         let si = held_siginfo
             .or_else(|| ptrace::getsiginfo(tp).ok().map(SigInfo::from))
             .filter(|si| si.signo() == sig as i32);
+        let stop_pc = get_user_regs(tp)
+            .ok()
+            .and_then(|r| r.get("rip").and_then(Value::as_u64));
         if let Some(t) = self.active_slot_mut()?.tasks.get_mut(tid) {
             if let Some(d) = threads::deliverable(sig) {
                 t.deliver = Some(d);
             }
             t.siginfo = si;
+            t.signal_pc = stop_pc;
         }
         let mut breakpoint_id = None;
         let mut kind = "signal".to_string();
@@ -5176,6 +5645,29 @@ fn read_proc_mem(pid: Pid, addr: u64, buf: &mut [u8]) -> Result<()> {
     Ok(())
 }
 
+/// Explain a refused `PTRACE_ATTACH`. Under Yama `ptrace_scope=1` (Docker Desktop's
+/// VM, Ubuntu) a tracer without `CAP_SYS_PTRACE` may only attach to its own
+/// descendants, and the sandbox runs `petard-control` with no effective capabilities.
+/// Processes the agent starts from its terminal are children of `petard-host`.
+fn attach_error(pid: i32, e: Errno) -> anyhow::Error {
+    if e != Errno::EPERM {
+        return anyhow!("ptrace attach {pid}: {e}");
+    }
+    let scope = fs::read_to_string("/proc/sys/kernel/yama/ptrace_scope")
+        .map(|s| s.trim().to_string())
+        .unwrap_or_else(|_| "unknown".into());
+    anyhow!(
+        concat!(
+            "ptrace attach {pid}: EPERM. Yama ptrace_scope={scope}: petard-control may only ",
+            "attach to processes it started, and processes started from the terminal are ",
+            "not its descendants. Start the program with `launch` instead (it is traced ",
+            "from its first instruction)."
+        ),
+        pid = pid,
+        scope = scope
+    )
+}
+
 fn write_proc_mem(pid: Pid, addr: u64, data: &[u8]) -> Result<()> {
     let local = IoSlice::new(data);
     let remote = nix::sys::uio::RemoteIoVec {
@@ -5512,6 +6004,134 @@ pub(crate) mod tests {
         }
     }
 
+    /// Targets are ordinary programs: POSIX timers, sigwait, SysV/POSIX IPC, thread
+    /// pinning, memfd, inotify, signalfd and their own seccomp filters must not fail
+    /// with an EPERM the sandbox caused. Namespaces stay closed: `clone` is allowed
+    /// only without namespace flags (Docker's mask) and `clone3`, whose flags seccomp
+    /// cannot read, returns ENOSYS so glibc falls back to `clone`.
+    #[test]
+    fn ptrace_seccomp_profile_runs_ordinary_targets_and_blocks_namespaces() {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../seccomp/ptrace.json");
+        let profile: Value = serde_json::from_str(&fs::read_to_string(path).unwrap()).unwrap();
+        let rules = profile["syscalls"].as_array().unwrap();
+        let unconditional: Vec<&str> = rules
+            .iter()
+            .filter(|r| r["action"] == "SCMP_ACT_ALLOW" && r.get("args").is_none())
+            .flat_map(|r| r["names"].as_array().unwrap().iter())
+            .filter_map(Value::as_str)
+            .collect();
+        for syscall in [
+            "timer_create",
+            "setitimer",
+            "rt_sigtimedwait",
+            "getrusage",
+            "times",
+            "msync",
+            "shmget",
+            "semget",
+            "mq_open",
+            "sched_setaffinity",
+            "memfd_create",
+            "membarrier",
+            "seccomp",
+            "pidfd_open",
+            "signalfd4",
+            "inotify_init1",
+            "close_range",
+            "shutdown",
+            "readv",
+            "preadv2",
+            "fsetxattr",
+            "mbind",
+            "pkey_mprotect",
+        ] {
+            assert!(
+                unconditional.contains(&syscall),
+                "{syscall} missing from ptrace.json"
+            );
+        }
+        for blocked in [
+            "clone",
+            "clone3",
+            "unshare",
+            "setns",
+            "mount",
+            "personality",
+        ] {
+            assert!(
+                !unconditional.contains(&blocked),
+                "{blocked} must not be allowed unconditionally"
+            );
+        }
+        let rule = |name: &'static str| -> Vec<&Value> {
+            rules
+                .iter()
+                .filter(|r| r["names"].as_array().unwrap().iter().any(|n| n == name))
+                .collect()
+        };
+        let clone = rule("clone");
+        assert_eq!(clone.len(), 1);
+        assert_eq!(clone[0]["args"][0]["op"], "SCMP_CMP_MASKED_EQ");
+        let ns_flags = libc::CLONE_NEWNS
+            | libc::CLONE_NEWCGROUP
+            | libc::CLONE_NEWUTS
+            | libc::CLONE_NEWIPC
+            | libc::CLONE_NEWUSER
+            | libc::CLONE_NEWPID
+            | libc::CLONE_NEWNET;
+        assert_eq!(clone[0]["args"][0]["value"], ns_flags as u64);
+        assert_eq!(clone[0]["args"][0]["valueTwo"], 0);
+        let clone3 = rule("clone3");
+        assert_eq!(clone3.len(), 1);
+        assert_eq!(clone3[0]["action"], "SCMP_ACT_ERRNO");
+        assert_eq!(clone3[0]["errnoRet"], libc::ENOSYS);
+        // ASLR off for reproducible launches (`setarch -R`, gdb's disable-randomization).
+        let personality: Vec<u64> = rule("personality")
+            .iter()
+            .map(|r| r["args"][0]["value"].as_u64().unwrap())
+            .collect();
+        assert!(personality.contains(&(libc::ADDR_NO_RANDOMIZE as u64)));
+        assert!(personality.contains(&0xffff_ffff), "query form");
+    }
+
+    /// The profile allows only exact personas, so a tracer thread with `PER_LINUX32`
+    /// (0x8) cannot add `ADDR_NO_RANDOMIZE`: the launch still runs and says why.
+    #[test]
+    fn refused_personality_is_reported_and_the_launch_goes_on() {
+        let _serial = crate::tracer::TEST_SERIAL.blocking_lock();
+        let seccomp_filtered = fs::read_to_string("/proc/self/status")
+            .unwrap()
+            .lines()
+            .any(|l| l.split_whitespace().collect::<Vec<_>>() == ["Seccomp:", "2"]);
+        // Persona is per thread: only this thread's children inherit it.
+        let result = std::thread::spawn(|| {
+            const PER_LINUX32: libc::c_ulong = 0x8;
+            // SAFETY: changes this short-lived thread's own persona.
+            assert_ne!(unsafe { libc::personality(PER_LINUX32) }, -1);
+            let mut s = DebugSession::new();
+            let out = s
+                .launch("/bin/true", &[], &HashMap::new(), None, false)
+                .expect("launch goes on");
+            let _ = s.reset();
+            out
+        })
+        .join()
+        .unwrap();
+        if seccomp_filtered {
+            assert_eq!(result["aslr_disabled"], false, "{result}");
+            assert_eq!(result["personality"], "0x8", "{result}");
+            let err = result["aslr_error"].as_str().unwrap_or_default();
+            assert!(
+                err.contains("personality(0x40008) refused for inherited persona 0x8: EPERM"),
+                "{result}"
+            );
+            assert_eq!(result["warnings"][0], err, "{result}");
+        } else {
+            assert_eq!(result["aslr_disabled"], true, "{result}");
+            assert_eq!(result["personality"], "0x40008", "{result}");
+        }
+    }
+
     /// Owns a `DebugSession` on one thread: Linux only accepts ptrace requests
     /// from the tracer thread, while interrupts may come from anywhere.
     pub(crate) struct Owner {
@@ -5530,7 +6150,7 @@ pub(crate) mod tests {
                 let mut s = DebugSession::new();
                 let args = ["-c".to_string(), "while :; do :; done".to_string()];
                 let pid = s
-                    .launch("/bin/sh", &args, &HashMap::new(), None)
+                    .launch("/bin/sh", &args, &HashMap::new(), None, false)
                     .expect("launch")["pid"]
                     .as_i64()
                     .unwrap() as i32;
@@ -5712,6 +6332,268 @@ pub(crate) mod tests {
         g.forget(7);
         assert!(g.lock().stale.is_empty());
     }
+}
+
+/// A `force_return` request (#481).
+#[derive(Debug, Default)]
+pub struct ForceReturn {
+    /// Innermost frame to keep popping through (0 = the current function).
+    pub frame: usize,
+    pub rax: Option<u64>,
+    pub rdx: Option<u64>,
+    /// Low 64 bits of xmm0 (a double, or a float in the low 32) and the value as given.
+    pub xmm0: Option<(u64, Value)>,
+    /// Pop even when some callee-saved register cannot be restored.
+    pub force: bool,
+}
+
+/// The caller state after popping frames `0..=frame`.
+#[derive(Debug)]
+struct FramePop {
+    rip: u64,
+    rsp: u64,
+    /// Callee-saved registers as the caller sees them, in `CALLEE_SAVED` order.
+    callee: [u64; 6],
+    /// Callee-saved registers recovered from the popped frames (not left as they were).
+    restored: Vec<&'static str>,
+    /// Each popped frame: depth, pc, sp and how its caller was found.
+    popped: Vec<(usize, u64, u64, &'static str)>,
+    /// Why the pop may leave the caller with wrong registers; empty when it is exact.
+    unsafe_reasons: Vec<String>,
+}
+
+/// Unwind frames `0..=frame` from the registers `regs`, tracking the callee-saved
+/// registers each frame restores. `.eh_frame` rules first; without CFI, a pc at its
+/// function's first instruction pops exactly (`rip = [rsp]`, `rsp += 8`), and anything
+/// else falls back to the frame-pointer chain and is marked unsafe. Errors are frames
+/// that cannot be popped at all.
+fn plan_frame_pop(
+    resolver: &crate::symbols::Resolver,
+    read_u64: &dyn Fn(u64) -> Option<u64>,
+    regs: &Value,
+    frame: usize,
+) -> std::result::Result<FramePop, String> {
+    use crate::symbols::{dwarf_reg_name, SavedRule, CALLEE_SAVED};
+    let reg = |k: &str| regs.get(k).and_then(Value::as_u64).unwrap_or(0);
+    let mut callee = CALLEE_SAVED.map(reg);
+    let (mut pc, mut sp) = (reg("rip"), reg("rsp"));
+    let mut out = FramePop {
+        rip: 0,
+        rsp: 0,
+        callee,
+        restored: Vec::new(),
+        popped: Vec::new(),
+        unsafe_reasons: Vec::new(),
+    };
+    for depth in 0..=frame {
+        let name = resolver
+            .locate_frame(pc, depth)
+            .map(|l| l.label())
+            .unwrap_or_else(|| format!("0x{pc:x}"));
+        let lookup = if depth == 0 { pc } else { pc.saturating_sub(1) };
+        let mut restore = |i: usize, v: u64, callee: &mut [u64; 6]| {
+            callee[i] = v;
+            if !out.restored.contains(&CALLEE_SAVED[i]) {
+                out.restored.push(CALLEE_SAVED[i]);
+            }
+        };
+        let (ra, cfa, how) = match resolver.frame_rule_or_why(lookup) {
+            Ok(rule) => {
+                let base = match rule.cfa_reg {
+                    CfaReg::Rsp => sp,
+                    CfaReg::Rbp => callee[1],
+                };
+                let cfa = base.wrapping_add_signed(rule.cfa_offset);
+                let off = rule.ra_offset.ok_or_else(|| {
+                    format!("frame {depth} ({name}) is the outermost frame: no caller to return to")
+                })?;
+                let ra = read_u64(cfa.wrapping_add_signed(off)).ok_or_else(|| {
+                    format!("return address of frame {depth} ({name}) is unreadable")
+                })?;
+                let before = callee;
+                for (i, rule) in rule.saved.iter().enumerate() {
+                    let reg_name = CALLEE_SAVED[i];
+                    let value = match *rule {
+                        SavedRule::Unchanged => continue,
+                        SavedRule::At(o) => {
+                            let at = cfa.wrapping_add_signed(o);
+                            read_u64(at).ok_or_else(|| {
+                                format!("{reg_name} saved by frame {depth} ({name}) at 0x{at:x} is unreadable")
+                            })?
+                        }
+                        SavedRule::CfaPlus(o) => cfa.wrapping_add_signed(o),
+                        SavedRule::InRegister(n) => {
+                            let src = dwarf_reg_name(n);
+                            let slot = src.and_then(|s| CALLEE_SAVED.iter().position(|c| *c == s));
+                            match (slot, src) {
+                                (Some(j), _) => before[j],
+                                // Caller-saved registers are only known in the innermost frame.
+                                (None, Some(s)) if depth == 0 => reg(s),
+                                _ => {
+                                    out.unsafe_reasons.push(format!(
+                                        "callee-saved {reg_name} of frame {depth} ({name}) is held in a register that is not recovered"
+                                    ));
+                                    continue;
+                                }
+                            }
+                        }
+                        SavedRule::Unknown(why) => {
+                            out.unsafe_reasons.push(format!(
+                                "callee-saved {reg_name} not described by CFI in frame {depth} ({name}): {why}"
+                            ));
+                            continue;
+                        }
+                    };
+                    restore(i, value, &mut callee);
+                }
+                (ra, cfa, "cfi")
+            }
+            Err(_)
+                if depth == 0
+                    && resolver
+                        .function_bounds(pc)
+                        .is_some_and(|(start, _)| start == pc) =>
+            {
+                // First instruction: nothing pushed yet, the return address is at [rsp].
+                let ra = read_u64(sp)
+                    .ok_or_else(|| format!("return address at [rsp] 0x{sp:x} is unreadable"))?;
+                (ra, sp.wrapping_add(8), "entry")
+            }
+            Err(why) => {
+                let bp = callee[1];
+                // `no CFI`, or CFI whose CFA this unwinder cannot evaluate.
+                let why = why.unwrap_or("no CFI");
+                out.unsafe_reasons.push(format!(
+                    "{why} for frame {depth} ({name}) and it is past its first instruction: callee-saved registers it saved (rbx, r12-r15) cannot be restored"
+                ));
+                if bp == 0 || bp < sp {
+                    return Err(format!(
+                        "{why} for frame {depth} ({name}) and rbp 0x{bp:x} is not a frame pointer above sp 0x{sp:x} (force cannot override this)"
+                    ));
+                }
+                let (Some(ra), Some(saved)) = (read_u64(bp.wrapping_add(8)), read_u64(bp)) else {
+                    return Err(format!(
+                        "frame pointer chain of frame {depth} ({name}) is unreadable"
+                    ));
+                };
+                restore(1, saved, &mut callee);
+                (ra, bp.wrapping_add(16), "frame_pointer")
+            }
+        };
+        if ra < 0x1000 {
+            return Err(format!(
+                "frame {depth} ({name}) is the outermost frame: no caller to return to"
+            ));
+        }
+        if cfa <= sp {
+            return Err(format!(
+                "the stack does not advance past frame {depth} ({name})"
+            ));
+        }
+        out.popped.push((depth, pc, sp, how));
+        pc = ra;
+        sp = cfa;
+    }
+    out.rip = pc;
+    out.rsp = sp;
+    out.callee = callee;
+    Ok(out)
+}
+
+/// Why a forced return value may not reach the caller: `Unsafe` is refused unless
+/// `force`, `Warn` only marks the result inexact.
+#[derive(Debug, PartialEq, Eq)]
+enum ReturnIssue {
+    Unsafe(String),
+    Warn(String),
+}
+
+/// Check the DWARF return type of the function in frame `depth` at `pc`: `force_return`
+/// fills only scalar, {rax, rdx} and xmm0 returns. A struct over 16 bytes comes back
+/// through a hidden sret pointer and a `long double` (or 128-bit float) in x87 st(0) /
+/// a full xmm0, so neither would be set. Without DWARF the type is unknown.
+fn return_type_issue(
+    resolver: &crate::symbols::Resolver,
+    pc: u64,
+    depth: usize,
+) -> Option<ReturnIssue> {
+    use crate::symbols::ScalarKind;
+    let lookup = if depth == 0 { pc } else { pc.saturating_sub(1) };
+    let func = resolver
+        .locate_frame(pc, depth)
+        .and_then(|l| l.symbol)
+        .unwrap_or_else(|| format!("0x{pc:x}"));
+    let scope = resolver
+        .module_of(lookup)
+        .and_then(|(path, rel, _)| crate::symbols::frame_variables(&path, rel).ok());
+    let Some(scope) = scope else {
+        return Some(ReturnIssue::Warn(format!(
+            "return type of {func} unknown (no DWARF): an sret struct or long double return \
+             would not be detected; only rax, rdx and xmm0 are set"
+        )));
+    };
+    let (name, size, kind) = scope.return_type?;
+    match (kind, size) {
+        (Some(ScalarKind::Float), Some(s)) if s > 8 => Some(ReturnIssue::Unsafe(format!(
+            "{func} returns {name} ({s} bytes) in x87 st(0) or a full xmm0, which force_return \
+             does not set"
+        ))),
+        (None, Some(s)) if s > 16 => Some(ReturnIssue::Unsafe(format!(
+            "{func} returns {name} ({s} bytes) through a hidden sret pointer: the caller's \
+             buffer would not be filled"
+        ))),
+        (None, _) => Some(ReturnIssue::Warn(format!(
+            "{func} returns the aggregate {name}: only rax, rdx and xmm0 are set, not placed \
+             per the ABI classification of its fields"
+        ))),
+        _ => None,
+    }
+}
+
+/// The thread's `x86_Thread_features` when they include a user shadow stack (CET `shstk`).
+fn shadow_stack_features(pid: Pid, tid: i32) -> Option<String> {
+    let status = fs::read_to_string(format!("/proc/{}/task/{tid}/status", pid.as_raw())).ok()?;
+    let features = status
+        .lines()
+        .find_map(|l| l.strip_prefix("x86_Thread_features:"))?
+        .trim();
+    features
+        .split_whitespace()
+        .any(|f| f == "shstk")
+        .then(|| features.to_string())
+}
+
+/// Set the low 64 bits of xmm0 to `low` and clear its high half.
+fn set_xmm0(tid: Pid, low: u64) -> Result<()> {
+    let mut fp: libc::user_fpregs_struct = unsafe { std::mem::zeroed() };
+    let fp_ptr = &mut fp as *mut libc::user_fpregs_struct as *mut libc::c_void;
+    let ret = unsafe {
+        libc::ptrace(
+            libc::PTRACE_GETFPREGS,
+            tid.as_raw(),
+            std::ptr::null_mut::<libc::c_void>(),
+            fp_ptr,
+        )
+    };
+    if ret == -1 {
+        bail!("get fp regs failed: {}", Errno::last());
+    }
+    fp.xmm_space[0] = low as u32;
+    fp.xmm_space[1] = (low >> 32) as u32;
+    fp.xmm_space[2] = 0;
+    fp.xmm_space[3] = 0;
+    let ret = unsafe {
+        libc::ptrace(
+            libc::PTRACE_SETFPREGS,
+            tid.as_raw(),
+            std::ptr::null_mut::<libc::c_void>(),
+            fp_ptr,
+        )
+    };
+    if ret == -1 {
+        bail!("set fp regs failed: {}", Errno::last());
+    }
+    Ok(())
 }
 
 /// One unwind step from frame `depth` at (pc, sp, bp): the caller's pc, sp and bp (that sp
