@@ -217,6 +217,47 @@
       "name": "set_regs"
     },
     {
+      "description": "Make the current function return now with a chosen value, without running the rest of its body: the fastest in-memory proof of an error path (allocator returns NULL, parser returns -1). Pops frames 0..frame of the current thread using .eh_frame (no frame pointer assumed): sets rip to the return address, rsp to the CFA, restores the callee-saved registers the popped code saved, and sets rax (and rdx, xmm0). Only scalar, {rax, rdx} and xmm0 returns are filled in. Refused when the thread is not stopped or the frame cannot be unwound, and (unsafe_pop) when a callee-saved register cannot be restored (e.g. no CFI past the first instruction) or the function returns a struct over 16 bytes (sret) or a long double; force: true pops anyway. Skipped code does not run: its frees, unlocks and cleanups do not happen. The result reports returned_from, to, old/new pc and sp, value, popped frames and the registers changed.",
+      "inputSchema": {
+        "properties": {
+          "float": {
+            "description": "Floating-point return value for xmm0 (float/double functions)",
+            "type": "number"
+          },
+          "float_size": {
+            "default": 8,
+            "description": "4 for a float return, 8 for a double; only with float",
+            "enum": [
+              4,
+              8
+            ],
+            "type": "integer"
+          },
+          "force": {
+            "default": false,
+            "description": "Pop despite an unsafe_pop (registers the unwinder cannot restore keep their current values; an sret or long double return is not filled in)",
+            "type": "boolean"
+          },
+          "frame": {
+            "default": 0,
+            "description": "Return from this backtrace frame (physical frames, numbered as backtrace does; inlined calls are not frames): frames 0..frame are popped and its caller resumes",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "value": {
+            "description": "Return value for rax: integer (-1, 0), \"0x..\", a symbol or register expression, or {rax, rdx} for a 128-bit or two-register return. Omit to leave rax as it is (void functions)",
+            "type": [
+              "integer",
+              "string",
+              "object"
+            ]
+          }
+        },
+        "type": "object"
+      },
+      "name": "force_return"
+    },
+    {
       "description": "Plant a breakpoint or data watchpoint at addr (a symbol, file:line, address or register expression; *(u64)$rsp at a function entry is the return address). kind=software (int3, default), hardware (execute, DR slot), watch_write (stop after a write of len bytes) or watch_rw (after a read or write). Watchpoints share the 4 DR slots with hardware breakpoints; addr must be aligned to len. The stop reports old/new bytes and the instruction after the access. An address inside an instruction of its function is refused for software (pass force) and warned for hardware.",
       "inputSchema": {
         "properties": {

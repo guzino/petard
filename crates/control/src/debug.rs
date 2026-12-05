@@ -427,6 +427,8 @@ struct TargetSlot {
     process_exit_claimed: bool,
     /// `ADDR_NO_RANDOMIZE` in the target's persona at launch/attach (#496).
     aslr_disabled: Option<bool>,
+    /// `force_return` calls on this target (#481), kept on the IR process node as evidence.
+    forced_returns: Vec<Value>,
 }
 
 impl TargetSlot {
@@ -925,6 +927,7 @@ impl DebugSession {
                 final_state: None,
                 process_exit_claimed: false,
                 aslr_disabled,
+                forced_returns: Vec::new(),
             },
         );
         self.last_output = Some((raw, output));
@@ -1026,6 +1029,7 @@ impl DebugSession {
                 final_state: None,
                 process_exit_claimed: false,
                 aslr_disabled,
+                forced_returns: Vec::new(),
             },
         );
         self.active_pid = Some(pid);
@@ -1704,6 +1708,241 @@ impl DebugSession {
         let now = get_user_regs(tid).ok().map(|r| (pid.as_raw(), r));
         self.memory.wrote(pid.as_raw(), now);
         Ok(serde_json::json!({ "ok": true }))
+    }
+
+    /// `force_return` (#481): pop frames `0..=frame` of the current thread as if the
+    /// function in `frame` returned now, with `rax` (and `rdx`, `xmm0`) set to the chosen
+    /// value. The caller's pc, sp and callee-saved registers come from `.eh_frame` (at a
+    /// function's first instruction without CFI, from `[rsp]`); no frame pointer is
+    /// assumed. A pop that cannot restore every callee-saved register is refused as
+    /// `unsafe_pop` unless `force`. The skipped code does not run.
+    pub fn force_return(&mut self, req: &ForceReturn) -> Result<serde_json::Value> {
+        let pid = self.require_live_pid()?;
+        let tid = self.current_tid()?;
+        let raw_tid = tid.as_raw();
+        if req.frame >= 256 {
+            bail!(
+                "frame {} is past the 256 frames backtrace numbers",
+                req.frame
+            );
+        }
+        {
+            let slot = self.active_slot()?;
+            if slot.timeout_stop_unanswered {
+                bail!("the target is still running (a continue timed out before it stopped): collect the stop with stop or continue {{timeout_ms}} first");
+            }
+            match slot.tasks.get(raw_tid) {
+                None => bail!("thread {raw_tid} is not traced"),
+                Some(t) if !t.stopped => bail!(
+                    "thread {raw_tid} is not stopped: stop the target (stop or continue {{timeout_ms}}) first"
+                ),
+                Some(t) if t.held.is_some() => bail!(
+                    "thread {raw_tid} has a stop that was not reported yet: continue or step reports it first"
+                ),
+                Some(_) => {}
+            }
+        }
+        if let Some(features) = shadow_stack_features(pid, raw_tid) {
+            bail!(
+                "thread {raw_tid} runs with a user shadow stack (x86_Thread_features: {features}): \
+                 popping a frame without ret would fault at the caller's next ret"
+            );
+        }
+        let regs = get_user_regs(tid).map_err(|e| self.escalate_gone(e))?;
+        let reg = |k: &str| regs.get(k).and_then(Value::as_u64).unwrap_or(0);
+        let (old_pc, old_sp) = (reg("rip"), reg("rsp"));
+        let resolver = self.resolver()?;
+        let read_u64 = |addr: u64| -> Option<u64> {
+            let mut b = [0u8; 8];
+            read_proc_mem(pid, addr, &mut b).ok()?;
+            Some(u64::from_le_bytes(b))
+        };
+        let mut pop = plan_frame_pop(&resolver, &read_u64, &regs, req.frame)
+            .map_err(|why| anyhow!("cannot pop frame {}: {why}", req.frame))?;
+        // Only scalar, {rax, rdx} and xmm0 returns are filled in: an sret or x87 return
+        // is refused like an unrestorable register; an unknown return type is a warning.
+        let &(top_depth, top_pc, _, _) = pop.popped.last().expect("at least one popped frame");
+        let mut warnings = Vec::new();
+        match return_type_issue(&resolver, top_pc, top_depth) {
+            Some(ReturnIssue::Unsafe(why)) => pop.unsafe_reasons.push(why),
+            Some(ReturnIssue::Warn(why)) => warnings.push(why),
+            None => {}
+        }
+        if !pop.unsafe_reasons.is_empty() && !req.force {
+            bail!(
+                "unsafe_pop: {}. Pass force: true to pop anyway; registers the unwinder cannot \
+                 restore keep their current values",
+                pop.unsafe_reasons.join("; ")
+            );
+        }
+
+        // Write the caller's registers and the return value, then xmm0. orig_rax = -1 so
+        // a thread stopped inside an interrupted syscall does not restart it at the new pc.
+        let mut new_regs = serde_json::json!({
+            "rip": pop.rip,
+            "rsp": pop.rsp,
+            "orig_rax": u64::MAX,
+        });
+        for (name, v) in crate::symbols::CALLEE_SAVED.iter().zip(pop.callee) {
+            new_regs[*name] = serde_json::json!(v);
+        }
+        if let Some(rax) = req.rax {
+            new_regs["rax"] = serde_json::json!(rax);
+        }
+        if let Some(rdx) = req.rdx {
+            new_regs["rdx"] = serde_json::json!(rdx);
+        }
+        set_user_regs(tid, &new_regs).map_err(|e| self.escalate_gone(e))?;
+        if let Some((bits, _)) = &req.xmm0 {
+            if let Err(e) = set_xmm0(tid, *bits) {
+                // Put the frame back so a failed call changes nothing.
+                let _ = set_user_regs(tid, &regs);
+                return Err(self.escalate_gone(e));
+            }
+        }
+
+        // The thread sat on a breakpoint whose original byte is restored for its step-off.
+        // It leaves that address now, so the int3 goes back without a step.
+        let mut rearmed = None;
+        let replant = {
+            let slot = self.active_slot_mut()?;
+            match slot.pending_rearm {
+                Some((bp_id, t)) if t == raw_tid => {
+                    let bp = slot.breakpoints.get(&bp_id);
+                    match bp.map(|b| (b.addr, b.enabled && b.original.is_some())) {
+                        // Returning onto the breakpoint itself: it stays stepped over.
+                        Some((addr, _)) if addr == pop.rip => None,
+                        Some((addr, armed)) => {
+                            slot.pending_rearm = None;
+                            armed.then_some((bp_id, addr))
+                        }
+                        None => {
+                            slot.pending_rearm = None;
+                            None
+                        }
+                    }
+                }
+                _ => None,
+            }
+        };
+        if let Some((bp_id, addr)) = replant {
+            // While a vfork child shares the memory, `end_vfork` plants it.
+            if !self.int3_lifted() {
+                write_proc_mem(pid, addr, &[0xCCu8]).map_err(|e| self.escalate_gone(e))?;
+            }
+            self.sync_ir_breakpoints();
+            rearmed = Some(bp_id);
+        }
+        // A fault raised inside the popped code belongs to it: do not deliver it at the
+        // caller.
+        let dropped_signal = self
+            .active_slot_mut()?
+            .tasks
+            .get_mut(raw_tid)
+            .and_then(|t| match t.deliver {
+                Some(sig) if threads::is_fault(sig) => t.deliver.take(),
+                _ => None,
+            });
+        let now = get_user_regs(tid).ok();
+        self.memory
+            .wrote(pid.as_raw(), now.clone().map(|r| (pid.as_raw(), r)));
+
+        let hex = |v: u64| format!("0x{v:x}");
+        let popped: Vec<Value> = pop
+            .popped
+            .iter()
+            .map(|&(depth, pc, sp, how)| {
+                let loc = resolver.locate_frame(pc, depth);
+                serde_json::json!({
+                    "frame": depth,
+                    "pc_hex": hex(pc),
+                    "sp_hex": hex(sp),
+                    "label": loc.as_ref().map(|l| l.label()),
+                    "unwound_by": how,
+                })
+            })
+            .collect();
+        let returned_from = resolver
+            .locate_frame(top_pc, top_depth)
+            .and_then(|l| l.symbol)
+            .unwrap_or_else(|| hex(top_pc));
+        let to = resolver
+            .locate_frame(pop.rip, top_depth + 1)
+            .map(|l| l.label())
+            .unwrap_or_else(|| hex(pop.rip));
+        let mut changed = serde_json::Map::new();
+        let after = now.as_ref().unwrap_or(&new_regs);
+        for name in ["rip", "rsp", "rax", "rdx", "orig_rax"]
+            .into_iter()
+            .chain(crate::symbols::CALLEE_SAVED)
+        {
+            let (old, new) = (reg(name), after.get(name).and_then(Value::as_u64));
+            if let Some(new) = new.filter(|&n| n != old) {
+                changed.insert(
+                    name.to_string(),
+                    serde_json::json!({ "old": hex(old), "new": hex(new) }),
+                );
+            }
+        }
+        let mut value = serde_json::Map::new();
+        if let Some(rax) = req.rax {
+            value.insert("rax".into(), serde_json::json!(rax));
+            value.insert("rax_hex".into(), serde_json::json!(hex(rax)));
+            value.insert("rax_i64".into(), serde_json::json!(rax as i64));
+        }
+        if let Some(rdx) = req.rdx {
+            value.insert("rdx".into(), serde_json::json!(rdx));
+            value.insert("rdx_hex".into(), serde_json::json!(hex(rdx)));
+        }
+        if let Some((_, f)) = &req.xmm0 {
+            value.insert("xmm0".into(), f.clone());
+        }
+        let exact = pop.unsafe_reasons.is_empty() && warnings.is_empty();
+        let mut out = serde_json::json!({
+            "ok": true,
+            "tid": raw_tid,
+            "returned_from": returned_from,
+            "to": to,
+            "value": if value.is_empty() { Value::Null } else { Value::Object(value) },
+            "popped_frames": pop.popped.len(),
+            "popped": popped,
+            "old": { "pc": old_pc, "pc_hex": hex(old_pc), "sp_hex": hex(old_sp) },
+            "new": { "pc": pop.rip, "pc_hex": hex(pop.rip), "sp_hex": hex(pop.rsp) },
+            "restored": pop.restored,
+            "registers": changed,
+            "exact": exact,
+            "note": "The popped code did not run: its stores, frees, unlocks and cleanups did not happen.",
+        });
+        if !exact {
+            let all: Vec<&String> = pop.unsafe_reasons.iter().chain(&warnings).collect();
+            out["warnings"] = serde_json::json!(all);
+        }
+        if let Some(id) = rearmed {
+            out["breakpoint_rearmed"] = serde_json::json!(id);
+        }
+        if let Some(sig) = dropped_signal {
+            out["dropped_signal"] = serde_json::json!(sig.as_str());
+        }
+
+        // Evidence on the IR process node: the proof shows which function was forced.
+        let event = serde_json::json!({
+            "function": returned_from,
+            "to": to,
+            "value": out["value"].clone(),
+            "pc": hex(old_pc),
+            "tid": raw_tid,
+            "popped_frames": pop.popped.len(),
+            "exact": exact,
+        });
+        {
+            let forced = &mut self.active_slot_mut()?.forced_returns;
+            if forced.len() >= 64 {
+                forced.remove(0);
+            }
+            forced.push(event);
+        }
+        self.sync_ir_process("stopped");
+        Ok(out)
     }
 
     /// Like [`Self::set_breakpoint_kind`], with the watch length and the resolved
@@ -3621,9 +3860,10 @@ impl DebugSession {
     }
 
     /// Upsert the IR process node for `pid`, keeping what `launch` recorded on it
-    /// (`env_defaults`, `aslr_disabled`) so the evidence survives later state changes.
+    /// (`env_defaults`, `aslr_disabled`), the exiting stop's `final_state` and the
+    /// `forced_returns` events, so the evidence survives later state changes.
     fn ir_set_process(&mut self, pid: i32, state: &str, source: &str) -> String {
-        let (binary, args, env_defaults, aslr_disabled, final_state) = self
+        let (binary, args, env_defaults, aslr_disabled, final_state, forced_returns) = self
             .targets
             .get(&pid)
             .map(|t| {
@@ -3634,6 +3874,7 @@ impl DebugSession {
                     t.env_defaults.clone(),
                     t.aslr_disabled,
                     t.final_state.clone(),
+                    t.forced_returns.clone(),
                 )
             })
             .unwrap_or_default();
@@ -3649,6 +3890,10 @@ impl DebugSession {
             }
             if let Some(final_state) = final_state {
                 node.props.insert("final_state".into(), final_state);
+            }
+            if !forced_returns.is_empty() {
+                node.props
+                    .insert("forced_returns".into(), Value::Array(forced_returns));
             }
         }
         process_id
@@ -3888,28 +4133,35 @@ impl DebugSession {
                 t.deliver = Some(d);
             }
         }
+        // The step ended in an exit stop to report (#490): `exit_group`, the delivered
+        // fatal fault, or the thread's own exit. The other threads may be on their way
+        // out of their stops, so re-plant through the stepped thread, the one task
+        // known to be stopped, and report the exit stop instead of resuming past it.
+        let exit_stop = matches!(
+            status,
+            WaitStatus::PtraceEvent(_, _, libc::PTRACE_EVENT_EXIT)
+        );
+        let via = if exit_stop { Pid::from_raw(tid) } else { pid };
         if let Ok(slot) = self.active_slot_mut() {
             let lifted = slot.int3_lifted();
             if let Some(bp) = slot.breakpoints.get_mut(&bp_id) {
                 bp.enabled = true;
                 // A thread that ran `exit_group` took the whole process with it.
                 if !lifted {
-                    if let Err(e) = write_proc_mem(pid, bp.addr, &[0xCCu8]) {
-                        if is_esrch_anyhow(&e) {
+                    if let Err(e) = write_proc_mem(via, bp.addr, &[0xCCu8]) {
+                        if exit_stop {
+                            tracing::warn!(addr = bp.addr, "re-plant at an exit stop: {e:#}");
+                        } else if is_esrch_anyhow(&e) {
                             return Ok(Some(self.reap_dying_group(pid, status)));
+                        } else {
+                            return Err(self.escalate_gone(e));
                         }
-                        return Err(self.escalate_gone(e));
                     }
                 }
             }
         }
         self.sync_ir_breakpoints();
-        // The stepped instruction was `exit_group` (or ended the last thread): report
-        // the exit stop instead of resuming past it (#490).
-        if matches!(
-            status,
-            WaitStatus::PtraceEvent(_, _, libc::PTRACE_EVENT_EXIT)
-        ) {
+        if exit_stop {
             return self.report_task_stop(tid, status).map(Some);
         }
         Ok(None)
@@ -3920,6 +4172,11 @@ impl DebugSession {
     /// the leader last (its end is only reported once the others are reaped), and
     /// report how the process ended.
     fn reap_dying_group(&mut self, pid: Pid, status: WaitStatus) -> StopReason {
+        // Another thread already made the process's exit stop (#490) while this one
+        // was being stepped: report that stop; the next resume finishes the exit.
+        if let Some(reason) = self.report_held_process_exit(status) {
+            return reason;
+        }
         let others: Vec<i32> = self
             .active_slot()
             .map(|s| s.tasks.tids())
@@ -3936,6 +4193,29 @@ impl DebugSession {
             _ => WaitStatus::Signaled(pid, Signal::SIGKILL, false),
         });
         self.process_gone_reason(leader_status)
+    }
+
+    /// The held exit stop that ends the process, if a thread made it: reported now, with
+    /// the thread whose death `status` is (not the leader) dropped from the table.
+    fn report_held_process_exit(&mut self, status: WaitStatus) -> Option<StopReason> {
+        let slot = self.active_slot_mut().ok()?;
+        let leader = slot.pid.as_raw();
+        let tid = slot.tasks.tids().into_iter().find(|t| {
+            slot.tasks.get(*t).is_some_and(|x| {
+                x.group_exit
+                    && matches!(
+                        x.held,
+                        Some(WaitStatus::PtraceEvent(_, _, libc::PTRACE_EVENT_EXIT))
+                    )
+            })
+        })?;
+        if let WaitStatus::Exited(dead, _) | WaitStatus::Signaled(dead, _, _) = status {
+            if dead.as_raw() != leader && dead.as_raw() != tid {
+                slot.tasks.remove(dead.as_raw());
+            }
+        }
+        let held = slot.tasks.get_mut(tid)?.held.take()?;
+        self.report_task_stop(tid, held).ok()
     }
 
     /// The step-off of breakpoint `bp_id` stopped thread `tid` with a fault: report it
@@ -4223,8 +4503,7 @@ impl DebugSession {
             .filter(|t| *t != tid)
             .all(|t| slot.tasks.get(t).is_some_and(|x| x.exit_seen));
         let signaled = libc::WIFSIGNALED(status);
-        let ends_process =
-            signaled || syscall == Some(libc::SYS_exit_group) || last_thread;
+        let ends_process = signaled || syscall == Some(libc::SYS_exit_group) || last_thread;
         let own_exit = syscall == Some(libc::SYS_exit);
         let group_exit = ends_process && !slot.process_exit_claimed;
         let report = match slot.stop_at_exit {
@@ -5932,7 +6211,14 @@ pub(crate) mod tests {
             assert_ne!(unsafe { libc::personality(PER_LINUX32) }, -1);
             let mut s = DebugSession::new();
             let out = s
-                .launch("/bin/true", &[], &HashMap::new(), None, false, StopAtExit::Process)
+                .launch(
+                    "/bin/true",
+                    &[],
+                    &HashMap::new(),
+                    None,
+                    false,
+                    StopAtExit::Process,
+                )
                 .expect("launch goes on");
             let _ = s.reset();
             out
@@ -5972,7 +6258,14 @@ pub(crate) mod tests {
                 let mut s = DebugSession::new();
                 let args = ["-c".to_string(), "while :; do :; done".to_string()];
                 let pid = s
-                    .launch("/bin/sh", &args, &HashMap::new(), None, false, StopAtExit::Process)
+                    .launch(
+                        "/bin/sh",
+                        &args,
+                        &HashMap::new(),
+                        None,
+                        false,
+                        StopAtExit::Process,
+                    )
                     .expect("launch")["pid"]
                     .as_i64()
                     .unwrap() as i32;
@@ -6154,6 +6447,268 @@ pub(crate) mod tests {
         g.forget(7);
         assert!(g.lock().stale.is_empty());
     }
+}
+
+/// A `force_return` request (#481).
+#[derive(Debug, Default)]
+pub struct ForceReturn {
+    /// Innermost frame to keep popping through (0 = the current function).
+    pub frame: usize,
+    pub rax: Option<u64>,
+    pub rdx: Option<u64>,
+    /// Low 64 bits of xmm0 (a double, or a float in the low 32) and the value as given.
+    pub xmm0: Option<(u64, Value)>,
+    /// Pop even when some callee-saved register cannot be restored.
+    pub force: bool,
+}
+
+/// The caller state after popping frames `0..=frame`.
+#[derive(Debug)]
+struct FramePop {
+    rip: u64,
+    rsp: u64,
+    /// Callee-saved registers as the caller sees them, in `CALLEE_SAVED` order.
+    callee: [u64; 6],
+    /// Callee-saved registers recovered from the popped frames (not left as they were).
+    restored: Vec<&'static str>,
+    /// Each popped frame: depth, pc, sp and how its caller was found.
+    popped: Vec<(usize, u64, u64, &'static str)>,
+    /// Why the pop may leave the caller with wrong registers; empty when it is exact.
+    unsafe_reasons: Vec<String>,
+}
+
+/// Unwind frames `0..=frame` from the registers `regs`, tracking the callee-saved
+/// registers each frame restores. `.eh_frame` rules first; without CFI, a pc at its
+/// function's first instruction pops exactly (`rip = [rsp]`, `rsp += 8`), and anything
+/// else falls back to the frame-pointer chain and is marked unsafe. Errors are frames
+/// that cannot be popped at all.
+fn plan_frame_pop(
+    resolver: &crate::symbols::Resolver,
+    read_u64: &dyn Fn(u64) -> Option<u64>,
+    regs: &Value,
+    frame: usize,
+) -> std::result::Result<FramePop, String> {
+    use crate::symbols::{dwarf_reg_name, SavedRule, CALLEE_SAVED};
+    let reg = |k: &str| regs.get(k).and_then(Value::as_u64).unwrap_or(0);
+    let mut callee = CALLEE_SAVED.map(reg);
+    let (mut pc, mut sp) = (reg("rip"), reg("rsp"));
+    let mut out = FramePop {
+        rip: 0,
+        rsp: 0,
+        callee,
+        restored: Vec::new(),
+        popped: Vec::new(),
+        unsafe_reasons: Vec::new(),
+    };
+    for depth in 0..=frame {
+        let name = resolver
+            .locate_frame(pc, depth)
+            .map(|l| l.label())
+            .unwrap_or_else(|| format!("0x{pc:x}"));
+        let lookup = if depth == 0 { pc } else { pc.saturating_sub(1) };
+        let mut restore = |i: usize, v: u64, callee: &mut [u64; 6]| {
+            callee[i] = v;
+            if !out.restored.contains(&CALLEE_SAVED[i]) {
+                out.restored.push(CALLEE_SAVED[i]);
+            }
+        };
+        let (ra, cfa, how) = match resolver.frame_rule_or_why(lookup) {
+            Ok(rule) => {
+                let base = match rule.cfa_reg {
+                    CfaReg::Rsp => sp,
+                    CfaReg::Rbp => callee[1],
+                };
+                let cfa = base.wrapping_add_signed(rule.cfa_offset);
+                let off = rule.ra_offset.ok_or_else(|| {
+                    format!("frame {depth} ({name}) is the outermost frame: no caller to return to")
+                })?;
+                let ra = read_u64(cfa.wrapping_add_signed(off)).ok_or_else(|| {
+                    format!("return address of frame {depth} ({name}) is unreadable")
+                })?;
+                let before = callee;
+                for (i, rule) in rule.saved.iter().enumerate() {
+                    let reg_name = CALLEE_SAVED[i];
+                    let value = match *rule {
+                        SavedRule::Unchanged => continue,
+                        SavedRule::At(o) => {
+                            let at = cfa.wrapping_add_signed(o);
+                            read_u64(at).ok_or_else(|| {
+                                format!("{reg_name} saved by frame {depth} ({name}) at 0x{at:x} is unreadable")
+                            })?
+                        }
+                        SavedRule::CfaPlus(o) => cfa.wrapping_add_signed(o),
+                        SavedRule::InRegister(n) => {
+                            let src = dwarf_reg_name(n);
+                            let slot = src.and_then(|s| CALLEE_SAVED.iter().position(|c| *c == s));
+                            match (slot, src) {
+                                (Some(j), _) => before[j],
+                                // Caller-saved registers are only known in the innermost frame.
+                                (None, Some(s)) if depth == 0 => reg(s),
+                                _ => {
+                                    out.unsafe_reasons.push(format!(
+                                        "callee-saved {reg_name} of frame {depth} ({name}) is held in a register that is not recovered"
+                                    ));
+                                    continue;
+                                }
+                            }
+                        }
+                        SavedRule::Unknown(why) => {
+                            out.unsafe_reasons.push(format!(
+                                "callee-saved {reg_name} not described by CFI in frame {depth} ({name}): {why}"
+                            ));
+                            continue;
+                        }
+                    };
+                    restore(i, value, &mut callee);
+                }
+                (ra, cfa, "cfi")
+            }
+            Err(_)
+                if depth == 0
+                    && resolver
+                        .function_bounds(pc)
+                        .is_some_and(|(start, _)| start == pc) =>
+            {
+                // First instruction: nothing pushed yet, the return address is at [rsp].
+                let ra = read_u64(sp)
+                    .ok_or_else(|| format!("return address at [rsp] 0x{sp:x} is unreadable"))?;
+                (ra, sp.wrapping_add(8), "entry")
+            }
+            Err(why) => {
+                let bp = callee[1];
+                // `no CFI`, or CFI whose CFA this unwinder cannot evaluate.
+                let why = why.unwrap_or("no CFI");
+                out.unsafe_reasons.push(format!(
+                    "{why} for frame {depth} ({name}) and it is past its first instruction: callee-saved registers it saved (rbx, r12-r15) cannot be restored"
+                ));
+                if bp == 0 || bp < sp {
+                    return Err(format!(
+                        "{why} for frame {depth} ({name}) and rbp 0x{bp:x} is not a frame pointer above sp 0x{sp:x} (force cannot override this)"
+                    ));
+                }
+                let (Some(ra), Some(saved)) = (read_u64(bp.wrapping_add(8)), read_u64(bp)) else {
+                    return Err(format!(
+                        "frame pointer chain of frame {depth} ({name}) is unreadable"
+                    ));
+                };
+                restore(1, saved, &mut callee);
+                (ra, bp.wrapping_add(16), "frame_pointer")
+            }
+        };
+        if ra < 0x1000 {
+            return Err(format!(
+                "frame {depth} ({name}) is the outermost frame: no caller to return to"
+            ));
+        }
+        if cfa <= sp {
+            return Err(format!(
+                "the stack does not advance past frame {depth} ({name})"
+            ));
+        }
+        out.popped.push((depth, pc, sp, how));
+        pc = ra;
+        sp = cfa;
+    }
+    out.rip = pc;
+    out.rsp = sp;
+    out.callee = callee;
+    Ok(out)
+}
+
+/// Why a forced return value may not reach the caller: `Unsafe` is refused unless
+/// `force`, `Warn` only marks the result inexact.
+#[derive(Debug, PartialEq, Eq)]
+enum ReturnIssue {
+    Unsafe(String),
+    Warn(String),
+}
+
+/// Check the DWARF return type of the function in frame `depth` at `pc`: `force_return`
+/// fills only scalar, {rax, rdx} and xmm0 returns. A struct over 16 bytes comes back
+/// through a hidden sret pointer and a `long double` (or 128-bit float) in x87 st(0) /
+/// a full xmm0, so neither would be set. Without DWARF the type is unknown.
+fn return_type_issue(
+    resolver: &crate::symbols::Resolver,
+    pc: u64,
+    depth: usize,
+) -> Option<ReturnIssue> {
+    use crate::symbols::ScalarKind;
+    let lookup = if depth == 0 { pc } else { pc.saturating_sub(1) };
+    let func = resolver
+        .locate_frame(pc, depth)
+        .and_then(|l| l.symbol)
+        .unwrap_or_else(|| format!("0x{pc:x}"));
+    let scope = resolver
+        .module_of(lookup)
+        .and_then(|(path, rel, _)| crate::symbols::frame_variables(&path, rel).ok());
+    let Some(scope) = scope else {
+        return Some(ReturnIssue::Warn(format!(
+            "return type of {func} unknown (no DWARF): an sret struct or long double return \
+             would not be detected; only rax, rdx and xmm0 are set"
+        )));
+    };
+    let (name, size, kind) = scope.return_type?;
+    match (kind, size) {
+        (Some(ScalarKind::Float), Some(s)) if s > 8 => Some(ReturnIssue::Unsafe(format!(
+            "{func} returns {name} ({s} bytes) in x87 st(0) or a full xmm0, which force_return \
+             does not set"
+        ))),
+        (None, Some(s)) if s > 16 => Some(ReturnIssue::Unsafe(format!(
+            "{func} returns {name} ({s} bytes) through a hidden sret pointer: the caller's \
+             buffer would not be filled"
+        ))),
+        (None, _) => Some(ReturnIssue::Warn(format!(
+            "{func} returns the aggregate {name}: only rax, rdx and xmm0 are set, not placed \
+             per the ABI classification of its fields"
+        ))),
+        _ => None,
+    }
+}
+
+/// The thread's `x86_Thread_features` when they include a user shadow stack (CET `shstk`).
+fn shadow_stack_features(pid: Pid, tid: i32) -> Option<String> {
+    let status = fs::read_to_string(format!("/proc/{}/task/{tid}/status", pid.as_raw())).ok()?;
+    let features = status
+        .lines()
+        .find_map(|l| l.strip_prefix("x86_Thread_features:"))?
+        .trim();
+    features
+        .split_whitespace()
+        .any(|f| f == "shstk")
+        .then(|| features.to_string())
+}
+
+/// Set the low 64 bits of xmm0 to `low` and clear its high half.
+fn set_xmm0(tid: Pid, low: u64) -> Result<()> {
+    let mut fp: libc::user_fpregs_struct = unsafe { std::mem::zeroed() };
+    let fp_ptr = &mut fp as *mut libc::user_fpregs_struct as *mut libc::c_void;
+    let ret = unsafe {
+        libc::ptrace(
+            libc::PTRACE_GETFPREGS,
+            tid.as_raw(),
+            std::ptr::null_mut::<libc::c_void>(),
+            fp_ptr,
+        )
+    };
+    if ret == -1 {
+        bail!("get fp regs failed: {}", Errno::last());
+    }
+    fp.xmm_space[0] = low as u32;
+    fp.xmm_space[1] = (low >> 32) as u32;
+    fp.xmm_space[2] = 0;
+    fp.xmm_space[3] = 0;
+    let ret = unsafe {
+        libc::ptrace(
+            libc::PTRACE_SETFPREGS,
+            tid.as_raw(),
+            std::ptr::null_mut::<libc::c_void>(),
+            fp_ptr,
+        )
+    };
+    if ret == -1 {
+        bail!("set fp regs failed: {}", Errno::last());
+    }
+    Ok(())
 }
 
 /// One unwind step from frame `depth` at (pc, sp, bp): the caller's pc, sp and bp (that sp

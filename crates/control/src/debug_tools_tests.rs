@@ -2063,7 +2063,11 @@ async fn stop_at_exit_through_exec_fork_vfork_and_odd_statuses() {
         let stops = kinds_to_exit(&state, 4).await;
         let kinds: Vec<&str> = stops.iter().map(|s| s.0.as_str()).collect();
         assert_eq!(kinds, ["exiting", "exited"], "{how}: {stops:?}");
-        assert_eq!((stops[0].1, &stops[0].2), (pid, &json!(3)), "{how}: {stops:?}");
+        assert_eq!(
+            (stops[0].1, &stops[0].2),
+            (pid, &json!(3)),
+            "{how}: {stops:?}"
+        );
         assert_eq!(stops[1].2, 3, "{how}: {stops:?}");
     }
 
@@ -2106,7 +2110,10 @@ async fn step_detach_and_attach_around_the_exiting_stop() {
         )
         .await
         .expect("returned");
-        assert_eq!(exit["stop_reason"]["kind"], "exited", "{how} {tool_name}: {exit}");
+        assert_eq!(
+            exit["stop_reason"]["kind"], "exited",
+            "{how} {tool_name}: {exit}"
+        );
         assert_eq!(exit["stop_reason"]["exit_code"], code, "{exit}");
     }
 
@@ -2129,14 +2136,17 @@ async fn step_detach_and_attach_around_the_exiting_stop() {
         );
         tokio::time::sleep(std::time::Duration::from_millis(10)).await;
     }
-    assert!(libc::WIFEXITED(status) && libc::WEXITSTATUS(status) == 3, "{status:#x}");
+    assert!(
+        libc::WIFEXITED(status) && libc::WEXITSTATUS(status) == 3,
+        "{status:#x}"
+    );
 
     // attach defaults to never; asked, it stops at the exit as launch does.
     for (asked, kinds) in [
         (None, vec!["exited"]),
         (Some("process"), vec!["exiting", "exited"]),
     ] {
-        let child = std::process::Command::new(root.join("exits"))
+        let mut child = std::process::Command::new(root.join("exits"))
             .arg("sleep")
             .current_dir(&root)
             .spawn()
@@ -2155,6 +2165,8 @@ async fn step_detach_and_attach_around_the_exiting_stop() {
         let got: Vec<&str> = stops.iter().map(|s| s.0.as_str()).collect();
         assert_eq!(got, kinds, "{asked:?}: {stops:?}");
         assert_eq!(stops.last().unwrap().2, 3, "{stops:?}");
+        // Already reaped by the tracer: this only settles the handle.
+        let _ = child.wait();
     }
 }
 
@@ -2506,7 +2518,10 @@ async fn assert_fault_stop_at(state: &Arc<Mutex<AppState>>, stop: &Value, addr: 
 /// The delivered fault ends the process: its exit stop (#490), then `signaled`.
 async fn assert_killed_by_sigsegv(state: &Arc<Mutex<AppState>>, resume: &str) {
     let exiting = tool(state, resume, json!({})).await;
-    assert_eq!(exiting["stop_reason"]["kind"], "exiting", "{exiting}");
+    assert_eq!(
+        exiting["stop_reason"]["kind"], "exiting",
+        "{resume}: {exiting}"
+    );
     assert_eq!(exiting["stop_reason"]["signal"], "SIGSEGV", "{exiting}");
     let gone = tool(state, resume, json!({})).await;
     assert_eq!(gone["stop_reason"]["kind"], "signaled", "{gone}");
@@ -4646,8 +4661,11 @@ async fn hits_after_exec(state: &Arc<Mutex<AppState>>) -> usize {
             hits += 1;
             continue;
         }
-        assert_eq!(stop["stop_reason"]["kind"], "exiting", "hits={hits}: {stop}");
-        break cont(&state).await;
+        // Launched targets stop at their exit first; attached ones do not (#490).
+        if stop["stop_reason"]["kind"] == "exiting" {
+            break cont(&state).await;
+        }
+        break stop;
     };
     assert_eq!(exit["stop_reason"]["kind"], "exited", "hits={hits}: {exit}");
     hits
@@ -4754,4 +4772,417 @@ async fn launch_without_aslr_gives_stable_addresses() {
             );
         }
     }
+}
+
+/// `force_return` targets (#481): `keep` and `k2` live in callee-saved registers across
+/// every call at -O2, and `clobber` saves its own values in them, so a pop that did not
+/// restore them would print the wrong `keep` / `k2`.
+const FORCE_RETURN_FIXTURE: &str = r#"#include <stdio.h>
+#include <stdlib.h>
+int parse_calls, alloc_calls;
+volatile long sink;
+__attribute__((noipa)) int parse(const char *s) {
+    parse_calls++;
+    return atoi(s) + 1;
+}
+__attribute__((noipa)) void *xalloc(size_t n) {
+    alloc_calls++;
+    return malloc(n);
+}
+__attribute__((noipa)) char *make_buf(size_t n) {
+    char *p = xalloc(n);
+    if (!p) return NULL;
+    p[0] = 'x';
+    p[1] = 0;
+    return p;
+}
+__attribute__((noipa)) double ratio(int n) {
+    sink = n;
+    return n / 4.0;
+}
+__attribute__((noipa)) long leafwork(long x) {
+    sink = x;
+    return x * 3;
+}
+__attribute__((noipa)) long clobber(long a, long b) {
+    long x = leafwork(a);
+    long y = leafwork(b + x);
+    return x + y + a + b;
+}
+int main(int argc, char **argv) {
+    (void)argv;
+    long keep = argc * 1000 + 7;
+    long k2 = keep * 3 + argc;
+    int r1 = parse("41");
+    int r2 = parse("1");
+    printf("parse=%d,%d calls=%d\n", r1, r2, parse_calls);
+    char *b = make_buf(16);
+    printf("buf=%s allocs=%d\n", b ? b : "NULL path", alloc_calls);
+    printf("ratio=%.2f\n", ratio(3));
+    long c1 = clobber(keep + 1, k2);
+    long c2 = clobber(k2, keep);
+    printf("clobber=%ld,%ld keep=%ld k2=%ld\n", c1, c2, keep, k2);
+    return 0;
+}
+"#;
+
+/// Build `src` as `bin` with `flags` in a fresh project root registered as `p1`.
+async fn gcc_state(name: &str, bin: &str, src: &str, flags: &[&str]) -> Arc<Mutex<AppState>> {
+    let base = scratch(name);
+    let workspace = base.join("workspace");
+    let root = workspace.join("projects").join("p1");
+    std::fs::create_dir_all(&root).unwrap();
+    let file = format!("{bin}.c");
+    std::fs::write(root.join(&file), src).unwrap();
+    let status = std::process::Command::new("gcc")
+        .args(flags)
+        .args(["-g", "-o", bin, &file])
+        .current_dir(&root)
+        .status()
+        .expect("gcc available (run in the Docker test container)");
+    assert!(status.success(), "{bin} fixture build failed");
+    let state = Arc::new(Mutex::new(AppState::new(workspace, base.join("review"))));
+    {
+        let mut app = state.lock().await;
+        let AppState {
+            session, review, ..
+        } = &mut *app;
+        review
+            .register_session("p1", &root, None, &session.ir)
+            .expect("review session");
+    }
+    state
+}
+
+/// Plant a breakpoint at `addr` and run to it; removed after the hit unless `keep`.
+async fn stop_at(state: &Arc<Mutex<AppState>>, addr: Value, keep: bool) -> Value {
+    let bp = tool(state, "set_breakpoint", json!({ "addr": addr })).await;
+    let stop = cont(state).await;
+    assert_eq!(stop["stop_reason"]["kind"], "breakpoint", "{addr}: {stop}");
+    assert_eq!(stop["stop_reason"]["breakpoint_id"], bp["id"], "{stop}");
+    if !keep {
+        tool(state, "remove_breakpoint", json!({ "id": bp["id"] })).await;
+    }
+    bp
+}
+
+fn hex_u64(v: &Value) -> u64 {
+    u64::from_str_radix(text(v).trim_start_matches("0x"), 16).unwrap()
+}
+
+/// `function` of every `forced_returns` event on the IR process nodes.
+async fn forced_functions(state: &Arc<Mutex<AppState>>) -> Vec<String> {
+    let app = state.lock().await;
+    app.session
+        .ir
+        .nodes
+        .values()
+        .filter_map(|n| n.props.get("forced_returns").and_then(Value::as_array))
+        .flatten()
+        .filter_map(|e| e["function"].as_str().map(str::to_string))
+        .collect()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn force_return_pops_frame_with_value() {
+    let _serial = crate::tracer::TEST_SERIAL.lock().await;
+    for opt in ["-O0", "-O2"] {
+        let state = gcc_state(
+            &format!("debug-force-return{opt}"),
+            "forced",
+            FORCE_RETURN_FIXTURE,
+            &[opt],
+        )
+        .await;
+        tool(&state, "launch", json!({ "binary": "forced" })).await;
+        let parse = symbol_addr(&state, "parse").await;
+
+        // int return at the entry: parse's body never runs (parse_calls stays 0 for it).
+        let bp = stop_at(&state, json!("parse"), true).await;
+        let regs = tool(&state, "get_regs", json!({})).await["regs"].clone();
+        let sp = regs["rsp"].as_u64().unwrap();
+        let ret = tool(&state, "force_return", json!({ "value": -1 })).await;
+        assert_eq!(ret["ok"], true, "{opt}: {ret}");
+        assert_eq!(ret["returned_from"], "parse", "{opt}: {ret}");
+        assert!(text(&ret["to"]).starts_with("main+"), "{opt}: {ret}");
+        assert_eq!(ret["popped_frames"], 1, "{opt}: {ret}");
+        assert_eq!(ret["exact"], true, "{opt}: {ret}");
+        assert_eq!(ret["old"]["pc"].as_u64(), Some(parse), "{opt}: {ret}");
+        assert_eq!(hex_u64(&ret["old"]["sp_hex"]), sp, "{opt}: {ret}");
+        assert_eq!(hex_u64(&ret["new"]["sp_hex"]), sp + 8, "{opt}: {ret}");
+        assert_eq!(ret["value"]["rax_i64"], -1, "{opt}: {ret}");
+        assert_eq!(
+            ret["value"]["rax_hex"], "0xffffffffffffffff",
+            "{opt}: {ret}"
+        );
+        assert_eq!(
+            ret["registers"]["rip"]["old"],
+            format!("0x{parse:x}"),
+            "{opt}: {ret}"
+        );
+        // The thread sat on the breakpoint mid step-off: its int3 is back in place.
+        assert_eq!(ret["breakpoint_rearmed"], bp["id"], "{opt}: {ret}");
+        let now = tool(&state, "get_regs", json!({})).await["regs"].clone();
+        assert_eq!(now["rax"].as_u64(), Some(u64::MAX), "{opt}: {now}");
+        assert_eq!(now["rip"].as_u64(), ret["new"]["pc"].as_u64(), "{opt}");
+        assert_eq!(now["rsp"].as_u64(), Some(sp + 8), "{opt}");
+        // The re-planted breakpoint catches the second call; that one runs normally.
+        let again = cont(&state).await;
+        assert_eq!(
+            again["stop_reason"]["breakpoint_id"], bp["id"],
+            "{opt}: {again}"
+        );
+        tool(&state, "remove_breakpoint", json!({ "id": bp["id"] })).await;
+
+        // Pointer return (B-13 step 3): the allocator wrapper returns NULL and the
+        // caller's NULL path runs.
+        stop_at(&state, json!("xalloc"), false).await;
+        let null = tool(&state, "force_return", json!({ "value": 0 })).await;
+        assert_eq!(null["returned_from"], "xalloc", "{opt}: {null}");
+        assert!(text(&null["to"]).starts_with("make_buf+"), "{opt}: {null}");
+
+        // double return in xmm0; rax is left alone.
+        stop_at(&state, json!("ratio"), false).await;
+        let f = tool(&state, "force_return", json!({ "float": 2.5 })).await;
+        assert_eq!(f["value"]["xmm0"], 2.5, "{opt}: {f}");
+        assert!(f["value"].get("rax").is_none(), "{opt}: {f}");
+
+        // Mid-function, past the prologue: stop in clobber right after its first call,
+        // then return from it. CFI restores what clobber saved (rbx at -O2, where there
+        // is no frame pointer).
+        stop_at(&state, json!("leafwork"), false).await;
+        stop_at(&state, json!("*(u64)$rsp"), false).await;
+        let mid = tool(&state, "force_return", json!({ "value": 5 })).await;
+        assert_eq!(mid["returned_from"], "clobber", "{opt}: {mid}");
+        assert_eq!(mid["exact"], true, "{opt}: {mid}");
+        assert_eq!(mid["popped"][0]["unwound_by"], "cfi", "{opt}: {mid}");
+        let restored: Vec<&str> = mid["restored"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(Value::as_str)
+            .collect();
+        let want = if opt == "-O2" { "rbx" } else { "rbp" };
+        assert!(restored.contains(&want), "{opt}: {mid}");
+        // clobber left at least one of them different from main's value; the printed
+        // keep / k2 below prove they were put back.
+        assert!(
+            restored.iter().any(|r| mid["registers"].get(*r).is_some()),
+            "{opt}: {mid}"
+        );
+
+        // Nested: from leafwork, pop leafwork and clobber (frame 1) in one call.
+        stop_at(&state, json!("leafwork"), false).await;
+        let nested = tool(&state, "force_return", json!({ "value": 6, "frame": 1 })).await;
+        assert_eq!(nested["popped_frames"], 2, "{opt}: {nested}");
+        assert_eq!(nested["returned_from"], "clobber", "{opt}: {nested}");
+        assert!(
+            text(&nested["popped"][0]["label"]).starts_with("leafwork"),
+            "{opt}: {nested}"
+        );
+        assert!(text(&nested["to"]).starts_with("main+"), "{opt}: {nested}");
+
+        assert_eq!(
+            forced_functions(&state).await,
+            ["parse", "xalloc", "ratio", "clobber", "clobber"],
+            "{opt}: IR process node evidence"
+        );
+
+        let exit = cont_to_exit(&state).await;
+        assert_eq!(exit["stop_reason"]["kind"], "exited", "{opt}: {exit}");
+        let out = tool(&state, "read_output", json!({})).await;
+        assert_eq!(
+            out["stdout"]["text"],
+            "parse=-1,2 calls=1\nbuf=NULL path allocs=0\nratio=2.50\n\
+             clobber=5,6 keep=1007 k2=3022\n",
+            "{opt}: {out}"
+        );
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn force_return_without_cfi_is_exact_only_at_the_entry() {
+    let _serial = crate::tracer::TEST_SERIAL.lock().await;
+    // No .eh_frame for the fixture's own functions; rbp is a frame pointer.
+    let state = gcc_state(
+        "debug-force-return-nocfi",
+        "nocfi",
+        FORCE_RETURN_FIXTURE,
+        &[
+            "-O0",
+            "-fno-asynchronous-unwind-tables",
+            "-fno-unwind-tables",
+            "-fno-omit-frame-pointer",
+        ],
+    )
+    .await;
+    tool(&state, "launch", json!({ "binary": "nocfi" })).await;
+
+    // At the first instruction nothing is pushed yet: rip = [rsp], rsp += 8 is exact.
+    stop_at(&state, json!("parse"), false).await;
+    let entry = tool(&state, "force_return", json!({ "value": "-1" })).await;
+    assert_eq!(entry["exact"], true, "{entry}");
+    assert_eq!(entry["popped"][0]["unwound_by"], "entry", "{entry}");
+    assert_eq!(entry["value"]["rax_i64"], -1, "{entry}");
+
+    // Past the prologue (the `parse_calls++` line): refused, and nothing changes.
+    stop_at(&state, json!("nocfi.c:6"), false).await;
+    let before = tool(&state, "get_regs", json!({})).await["regs"].clone();
+    let refused = call_tool("force_return", json!({ "value": 7 }), &state)
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(refused.starts_with("unsafe_pop: "), "{refused}");
+    assert!(refused.contains("no CFI"), "{refused}");
+    assert!(refused.contains("force: true"), "{refused}");
+    let after = tool(&state, "get_regs", json!({})).await["regs"].clone();
+    assert_eq!(before, after, "a refused pop writes nothing");
+
+    // force: true pops through the frame pointer and says it may be inexact.
+    let forced = tool(&state, "force_return", json!({ "value": 7, "force": true })).await;
+    assert_eq!(forced["exact"], false, "{forced}");
+    assert_eq!(
+        forced["popped"][0]["unwound_by"], "frame_pointer",
+        "{forced}"
+    );
+    assert!(
+        forced["warnings"][0].as_str().unwrap().contains("no CFI"),
+        "{forced}"
+    );
+    assert!(text(&forced["to"]).starts_with("main+"), "{forced}");
+
+    // Other refusals: past the outermost frame, and a non-integer value.
+    stop_at(&state, json!("xalloc"), false).await;
+    let deep = call_tool("force_return", json!({ "frame": 200 }), &state)
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(deep.starts_with("cannot pop frame 200"), "{deep}");
+    let bad = call_tool("force_return", json!({ "value": 1.5 }), &state)
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(bad.contains("not an integer"), "{bad}");
+
+    let exit = cont_to_exit(&state).await;
+    assert_eq!(exit["stop_reason"]["kind"], "exited", "{exit}");
+    let out = tool(&state, "read_output", json!({})).await;
+    let stdout = text(&out["stdout"]["text"]);
+    // Neither parse body reached `parse_calls++`.
+    assert!(stdout.starts_with("parse=-1,7 calls=0\n"), "{stdout}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn force_return_refuses_a_thread_holding_an_unreported_stop() {
+    let _serial = crate::tracer::TEST_SERIAL.lock().await;
+    let (state, _, h, tick, bp) = hold_a_tick_trap("debug-force-return-held").await;
+    tool(&state, "select_thread", json!({ "tid": h })).await;
+    let err = call_tool("force_return", json!({ "value": 0 }), &state)
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("not reported"), "{err}");
+    let (pcs, held) = thread_pcs(&state).await;
+    assert_eq!(held.len(), 1, "the held stop is untouched: {held:?}");
+    assert!(pcs.contains(&(h, tick + 1)), "{pcs:?}");
+    tool(&state, "remove_breakpoint", json!({ "id": bp })).await;
+    release_and_exit(&state).await;
+}
+
+/// Returns `force_return` cannot fill in: a struct over 16 bytes (sret), a `long double`
+/// (x87), and a 16-byte struct placed by the ABI's field classification.
+const FORCE_RETURN_TYPES_FIXTURE: &str = r#"#include <stdio.h>
+struct big { long a[4]; };
+struct pair { long a, b; };
+__attribute__((noipa)) struct big mkbig(long x) {
+    struct big b = {{x, x + 1, x + 2, x + 3}};
+    return b;
+}
+__attribute__((noipa)) long double ld(int n) { return n / 3.0L; }
+__attribute__((noipa)) struct pair mkpair(long x) {
+    struct pair p = {x, x * 2};
+    return p;
+}
+int main(void) {
+    struct big b = mkbig(5);
+    long double v = ld(3);
+    struct pair p = mkpair(4);
+    printf("big=%ld ld=%.1Lf pair=%ld,%ld\n", b.a[0], v, p.a, p.b);
+    return 0;
+}
+"#;
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn force_return_refuses_sret_and_long_double_returns() {
+    let _serial = crate::tracer::TEST_SERIAL.lock().await;
+    let state = gcc_state(
+        "debug-force-return-types",
+        "rtypes",
+        FORCE_RETURN_TYPES_FIXTURE,
+        &["-O0"],
+    )
+    .await;
+    tool(&state, "launch", json!({ "binary": "rtypes" })).await;
+    let err = |args: Value| {
+        let state = Arc::clone(&state);
+        async move {
+            call_tool("force_return", args, &state)
+                .await
+                .unwrap_err()
+                .to_string()
+        }
+    };
+
+    // Argument checks come first.
+    let bad_frame = err(json!({ "frame": -1 })).await;
+    assert!(bad_frame.contains("non-negative integer"), "{bad_frame}");
+    let lone_size = err(json!({ "float_size": 4 })).await;
+    assert!(lone_size.contains("float_size needs float"), "{lone_size}");
+
+    // sret: refused unless force; forced, it is not exact.
+    stop_at(&state, json!("mkbig"), false).await;
+    let sret = err(json!({ "value": 0 })).await;
+    assert!(sret.starts_with("unsafe_pop: "), "{sret}");
+    assert!(sret.contains("sret"), "{sret}");
+    // rax must still hold the sret pointer (rdi at entry), which the caller may use.
+    let forced = tool(
+        &state,
+        "force_return",
+        json!({ "value": "$rdi", "force": true }),
+    )
+    .await;
+    assert_eq!(forced["exact"], false, "{forced}");
+    assert!(text(&forced["warnings"][0]).contains("sret"), "{forced}");
+    assert_eq!(
+        forced["registers"]["orig_rax"],
+        Value::Null,
+        "unchanged at a breakpoint"
+    );
+
+    // long double: refused, and nothing was written.
+    stop_at(&state, json!("ld"), false).await;
+    let before = tool(&state, "get_regs", json!({})).await["regs"].clone();
+    let x87 = err(json!({ "float": 1.0 })).await;
+    assert!(x87.contains("long double"), "{x87}");
+    assert!(x87.contains("x87"), "{x87}");
+    let after = tool(&state, "get_regs", json!({})).await["regs"].clone();
+    assert_eq!(before, after, "a refused pop writes nothing");
+
+    // A 16-byte struct goes ahead with {rax, rdx}, flagged as not exact.
+    stop_at(&state, json!("mkpair"), false).await;
+    let pair = tool(
+        &state,
+        "force_return",
+        json!({ "value": { "rax": 7, "rdx": 8 } }),
+    )
+    .await;
+    assert_eq!(pair["exact"], false, "{pair}");
+    assert!(text(&pair["warnings"][0]).contains("aggregate"), "{pair}");
+    assert_eq!(pair["value"]["rdx"], 8, "{pair}");
+
+    let exit = cont_to_exit(&state).await;
+    assert_eq!(exit["stop_reason"]["kind"], "exited", "{exit}");
+    let out = tool(&state, "read_output", json!({})).await;
+    let stdout = text(&out["stdout"]["text"]);
+    assert!(stdout.ends_with(" ld=1.0 pair=7,8\n"), "{stdout}");
 }
