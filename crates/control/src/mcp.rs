@@ -198,6 +198,18 @@ impl DebuggerLeaseState {
     }
 }
 
+/// An optional non-negative integer argument; any other value present is an error, not
+/// silently ignored.
+fn opt_u64(args: &Value, key: &str) -> Result<Option<u64>> {
+    match args.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(v) => v
+            .as_u64()
+            .map(Some)
+            .ok_or_else(|| anyhow::anyhow!("{key} must be a non-negative integer, got {v}")),
+    }
+}
+
 /// True for every MCP tool that touches live ptrace state or restores process/IR snapshots.
 /// Only the single holder of `DebuggerLease` (when a lease is active) may invoke these.
 pub fn is_debugger_tool(name: &str) -> bool {
@@ -415,7 +427,7 @@ pub fn tool_schemas() -> Value {
                     "len": { "type": "integer", "enum": [1, 2, 4, 8], "description": "Watchpoint length in bytes (default 8)" },
                     "condition": { "type": "string", "description": "Only stop (or log) when true, evaluated on the hitting thread: `lhs OP rhs` with == != < <= > >= over registers, numbers and loads, e.g. \"rdi == 3\" or \"*(u32)(rsi+16) > 2\"" },
                     "action": { "type": "string", "enum": ["stop", "log"], "default": "stop", "description": "log: record each hit (thread, source line, watch old/new) and keep running; continue returns at the next real stop with a count, hit_summary groups the hits, hit_log lists them in order with timestamps" },
-                    "capture": { "type": "array", "items": { "type": "string" }, "maxItems": 4, "description": "action=log only: up to 4 evaluate expressions read on the hitting thread at each logged hit, e.g. [\"rdi\", \"*(u64)(rdi+8)\", \"*(u32)g_state\"]; hit_log shows them per row as captures {expr: \"0x..\"}" },
+                    "capture": { "type": "array", "items": { "type": "string" }, "maxItems": 4, "description": "action=log only: up to 4 evaluate expressions read on the hitting thread at each logged hit, e.g. [\"rdi\", \"*(u64)(rdi+8)\", \"*(u32)(rsi+16)\"]; hit_log shows them per row as captures {expr: \"0x..\"}" },
                     "force": { "type": "boolean", "default": false, "description": "Plant a software breakpoint even inside an instruction (refused by default: its int3 corrupts the instruction). Without a sized function symbol (JIT code, stripped binaries) the boundary is not checked and the result says boundary_check: skipped. A raw address after data embedded in .text, with no symbol or line-table row between them, can be misreported as inside an instruction: check with disassemble and pass force" }
                 },
                 "required": ["addr"]
@@ -437,7 +449,7 @@ pub fn tool_schemas() -> Value {
         },
         {
             "name": "hit_log",
-            "description": "Logged hits one row each, in sequence order across threads: {n, t_ns, dt_us_since_prev, tid, at, breakpoint_id, captures, old_hex/new_hex (watchpoints), held}. t_ns is CLOCK_MONOTONIC when the tracer saw the stop; held=true marks a stop seen while another was being reported (it happened before its report). Order is the tracer's observation order: two hits racing in one all-stop round may be swapped. Page with since_n=next_n; dropped/missed report rows the ring (hit_summary ring) evicted.",
+            "description": "Logged hits one row each, in sequence order across threads: {n, t_ns, dt_us_since_prev, tid, at, breakpoint_id, captures, old_hex/new_hex (watchpoints), held}. t_ns is CLOCK_MONOTONIC when the tracer collected the stop; held=true marks a stop collected while the threads were being stopped after another hit (its t_ns is its collection time; the hit itself happened at or before it, possibly before the previous row's). Order is the tracer's observation order: two hits racing in one all-stop round may be swapped. Page with since_n=next_n; dropped/missed report rows the ring (hit_summary ring) evicted.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -1115,24 +1127,29 @@ pub(crate) async fn call_tool_with_meta(
                 let clear = args.get("clear").and_then(|v| v.as_bool()).unwrap_or(false);
                 let recent = args.get("recent").and_then(|v| v.as_bool()).unwrap_or(false);
                 let previous = args.get("previous").and_then(|v| v.as_bool()).unwrap_or(false);
-                let ring = args
-                    .get("ring")
-                    .and_then(|v| v.as_u64())
-                    .map(|n| usize::try_from(n).unwrap_or(usize::MAX));
+                let ring =
+                    opt_u64(&args, "ring")?.map(|n| usize::try_from(n).unwrap_or(usize::MAX));
                 app.session.hit_summary(bp, clear, recent, previous, ring)
             }
             "hit_log" => {
+                let limit = opt_u64(&args, "limit")?.unwrap_or(50);
+                if !(1..=1000).contains(&limit) {
+                    bail!("limit must be 1..=1000, got {limit}");
+                }
+                let tid = match opt_u64(&args, "tid")? {
+                    Some(t) => Some(
+                        i32::try_from(t)
+                            .ok()
+                            .filter(|t| *t > 0)
+                            .ok_or_else(|| anyhow::anyhow!("tid {t} is not a thread id"))?,
+                    ),
+                    None => None,
+                };
                 let q = crate::debug::HitLogQuery {
-                    since_n: args.get("since_n").and_then(|v| v.as_u64()),
-                    limit: args
-                        .get("limit")
-                        .and_then(|v| v.as_u64())
-                        .map_or(50, |n| usize::try_from(n).unwrap_or(usize::MAX)),
-                    tid: args
-                        .get("tid")
-                        .and_then(|v| v.as_i64())
-                        .and_then(|t| i32::try_from(t).ok()),
-                    breakpoint_id: args.get("breakpoint_id").and_then(|v| v.as_u64()),
+                    since_n: opt_u64(&args, "since_n")?,
+                    limit: limit as usize,
+                    tid,
+                    breakpoint_id: opt_u64(&args, "breakpoint_id")?,
                     previous: args.get("previous").and_then(|v| v.as_bool()).unwrap_or(false),
                     record: args.get("record").and_then(|v| v.as_bool()).unwrap_or(false),
                 };

@@ -45,7 +45,7 @@ A signal sent to the target (`kill`, `tgkill`, SIGPIPE from a write) stops `cont
 - `capture` (with `action: "log"` only): up to 4 expressions in the `evaluate` grammar, checked like `condition` when planted and evaluated on the hitting thread at each logged hit. Each load costs one `process_vm_readv` per hit. `hit_log` shows the values per row as `captures: {"rdi": "0x..", ...}`; a load that fails reads `"unreadable"`.
 
 ```json
-{ "addr": "set_state", "action": "log", "capture": ["rdi", "*(u64)(rdi+8)", "*(u32)g_state"] }
+{ "addr": "set_state", "action": "log", "capture": ["rdi", "*(u64)(rdi+8)", "*(u32)(rsi+16)"] }
 ```
 
 ## hit_summary / hit_log
@@ -63,9 +63,10 @@ Both read the hits of `action: "log"` breakpoints and watchpoints for the curren
 All arguments are optional. Each row is `{n, t_ns, dt_us_since_prev, tid, at, breakpoint_id}`, plus `captures` when the breakpoint has them, `old_hex`/`new_hex` for watchpoints, and `held: true` for a held stop.
 
 - `n` is the run's sequence number. `t_ns` is `CLOCK_MONOTONIC` when the tracer's `waitpid` returned the stop. `dt_us_since_prev` is the gap to the previous row that matches the same filters, in microseconds; it is `null` for the first.
-- `held: true` marks a stop that another thread took while the first stop was being reported. It is reported on the next `continue`, so its `t_ns` is earlier than the row before it and its `dt_us_since_prev` can be negative.
+- `held: true` marks a hit that another thread took before the tracer stopped it, collected while the threads were being stopped after the previous hit and reported on the next `continue`. Its `t_ns` is when it was collected, after the row before it, so `t_ns` still rises; the hit itself happened at or before that time, possibly before the previous row's hit.
 - Order is the tracer's observation order, not the hardware order: the tracer polls the threads with naps of up to 5 ms, so two hits racing in one all-stop round may be reported swapped. `t_ns` narrows that but cannot fix it. True ordering needs record/replay.
-- Paging: pass the result's `next_n` as `since_n` to get the next page; every row comes back exactly once. `more` says whether matching rows remain past this page.
+- Paging: pass the result's `next_n` as `since_n` to get the next page; every row comes back exactly once. `more` says whether matching rows remain past this page. A `since_n` past the run's next row is not clamped: it returns no rows and a `note` naming the run's `launch_number`, since it comes from an earlier run (each launch/attach restarts `n` at 1) or a log cleared with `hit_summary {clear}`; `next_n` is then the run's next row.
+- Arguments are checked: `since_n`, `breakpoint_id` and `ring` must be non-negative integers, `tid` a valid thread id, `limit` 1 to 1000.
 - The rows live in a ring of 200 rows per launch/attach. `hit_summary {ring: N}` (1 to 100,000) resizes the current run's ring; set it before the `continue` that logs. A row takes at most about 256 bytes (4 captures and watch bytes included), so the largest ring stays near 25 MB. `dropped` counts the rows evicted this run. When `since_n` asks for evicted rows, the result also has `missed` (counted before any filter) and a `note`.
 - `record: true` stores the returned rows as a Trace IR node (`trace_node_id`), linked to the active process.
 

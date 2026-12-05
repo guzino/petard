@@ -141,7 +141,8 @@ struct HitRow {
     n: u64,
     /// `CLOCK_MONOTONIC` when `waitpid` returned this stop.
     t_ns: u64,
-    /// The stop was held while another was reported: it happened before its report.
+    /// The stop was collected while the other threads were being stopped after another
+    /// hit: `t_ns` is when it was collected, its hit happened at or before that.
     held: bool,
     breakpoint_id: u64,
     tid: i32,
@@ -2172,20 +2173,28 @@ impl DebugSession {
         let matches = |r: &HitRow| {
             q.tid.is_none_or(|t| t == r.tid) && q.breakpoint_id.is_none_or(|b| b == r.breakpoint_id)
         };
-        let mut prev_t: Option<u64> = None;
+        // Rows hold consecutive `n` from the oldest kept one: start at `since` directly,
+        // and take the gap of the first row from the matching row before it.
+        let start = log
+            .rows
+            .front()
+            .map_or(0, |r| since.saturating_sub(r.n))
+            .min(log.rows.len() as u64) as usize;
+        let mut prev_t: Option<u64> = log
+            .rows
+            .range(..start)
+            .rev()
+            .find(|r| matches(r))
+            .map(|r| r.t_ns);
         let mut rows: Vec<Value> = Vec::new();
         let mut more = false;
-        for r in log.rows.iter().filter(|r| matches(r)) {
-            if r.n < since {
-                prev_t = Some(r.t_ns);
-                continue;
-            }
+        for r in log.rows.range(start..).filter(|r| matches(r)) {
             if rows.len() == limit {
                 more = true;
                 break;
             }
             let mut row = r.to_json(label(r.pc));
-            // Signed: a held stop was seen before the row reported ahead of it.
+            // Signed, in case clocks of rows ever disagree with their order.
             row["dt_us_since_prev"] = match prev_t {
                 Some(p) => {
                     let us = (i128::from(r.t_ns) - i128::from(p)) as f64 / 1000.0;
@@ -2198,7 +2207,7 @@ impl DebugSession {
         }
         let next_n = match rows.last() {
             Some(last) if more => last["n"].as_u64().unwrap_or(0) + 1,
-            _ => (log.total + 1).max(since),
+            _ => log.total + 1,
         };
         let (pid, run, total, dropped, ring) =
             (log.pid, log.run, log.total, log.dropped, log.ring_rows());
@@ -2215,6 +2224,14 @@ impl DebugSession {
             "dropped": dropped,
             "ring": ring,
         });
+        // `n` never skips, so a `since_n` past the next row comes from another run (a
+        // relaunch or attach restarted the log) or a cleared log. Not clamped: say so.
+        if since > total + 1 {
+            out["note"] = serde_json::json!(format!(
+                "since_n {since} is past this run's last row (n={total}, launch_number {run}): the log restarted (new launch/attach, or hit_summary clear) or no hits are that new; page this run from since_n=0, or continue from next_n={}",
+                total + 1
+            ));
+        }
         // Rows the caller asked for that the ring no longer has.
         let first_kept = oldest_n.unwrap_or(total + 1);
         if dropped > 0 && since < first_kept {

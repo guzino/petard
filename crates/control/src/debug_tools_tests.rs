@@ -2533,6 +2533,30 @@ async fn hit_log_orders_cross_thread_hits_with_captures() {
     );
     assert_eq!(summary["ring"]["dropped"], 2, "{summary}");
 
+    // A since_n from an earlier run is not clamped: no rows, and a note naming the run.
+    let stale = tool(&state, "hit_log", json!({ "since_n": 50 })).await;
+    assert!(stale["rows"].as_array().unwrap().is_empty(), "{stale}");
+    assert_eq!(stale["next_n"], 7, "{stale}");
+    let note = text(&stale["note"]);
+    assert!(
+        note.contains("launch_number") && note.contains(&stale["launch_number"].to_string()),
+        "{stale}"
+    );
+
+    // Out-of-range arguments are refused, not ignored.
+    for (name, args) in [
+        ("hit_log", json!({ "tid": 1u64 << 40 })),
+        ("hit_log", json!({ "tid": -1 })),
+        ("hit_log", json!({ "limit": 0 })),
+        ("hit_log", json!({ "since_n": "3" })),
+        ("hit_summary", json!({ "ring": -3 })),
+        ("hit_summary", json!({ "ring": "7" })),
+        ("hit_summary", json!({ "ring": 100_001 })),
+    ] {
+        let r = call_tool(name, args.clone(), &state).await;
+        assert!(r.is_err(), "{name} {args} accepted: {r:?}");
+    }
+
     // The run before keeps its full log; record stores a window as a Trace node.
     let prev = tool(
         &state,
