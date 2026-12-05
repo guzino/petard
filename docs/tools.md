@@ -217,7 +217,7 @@ Each `frame_locals` `names` entry and `type_layout` `fields` entry selects by on
 
 In `type_layout` with `depth` >= 1, an exact match on a parent path (`hdr`) also lists its members (`hdr.a`, `hdr.b`, ...); the last-component rule (`a` matches `hdr.a`) applies to `type_layout` only, and `frame_locals` compares whole names.
 
-For a caller frame (`frame` >= 1) the `frame_locals` `label` and that frame's `backtrace` row describe the call itself: function and line come from the byte before the return address, so a call to a noreturn function at the end of its caller still names the caller, and the offset is the return address's (`calls_bye+0x1b`). The `frame_locals` result carries `call_line: true` when that label has a line; `pc_hex` stays the return address.
+For a caller frame (`frame` >= 1) the `frame_locals` `label` and that frame's `backtrace` row describe the call itself: function and line come from the byte before the return address, so a call to a noreturn function at the end of its caller still names the caller, and the offset is the return address's (`calls_bye+0x1b`). The `frame_locals` result carries `call_line: true` when that label has a line; `pc_hex` stays the return address. A pc has a line only inside one of its module's DWARF line-table sequences, so code without DWARF next to the program's own (crt's `_start`, placed right after an -O2 `main`) has no file:line and no `call_line`.
 
 ## lookup_symbol
 

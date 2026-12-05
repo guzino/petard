@@ -131,6 +131,9 @@ struct LineRow {
     line: u32,
     is_stmt: bool,
     end_sequence: bool,
+    /// Address of the end_sequence row closing this row's sequence: the row covers no pc
+    /// at or past it.
+    sequence_end: u64,
 }
 
 /// Parsed, position-independent view of one ELF file.
@@ -303,11 +306,7 @@ impl ElfInfo {
 
     /// `(file, line)` for a link-time address from the DWARF line table.
     fn line_at(&self, addr: u64) -> Option<(&str, u32)> {
-        let idx = self.lines.partition_point(|r| r.addr <= addr);
-        let row = self.lines.get(idx.checked_sub(1)?)?;
-        if row.end_sequence || row.line == 0 {
-            return None;
-        }
+        let row = line_row_at(&self.lines, addr)?;
         Some((self.files.get(row.file as usize)?.as_str(), row.line))
     }
 
@@ -519,12 +518,25 @@ fn read_line_rows(dwarf: &gimli::Dwarf<Reader<'_>>) -> Result<(Vec<String>, Vec<
             .map(|d| d.to_string_lossy().into_owned())
             .unwrap_or_default();
         let mut file_cache: HashMap<u64, u32> = HashMap::new();
+        let mut sequence = Vec::new();
         let mut rows = program.rows();
         while let Some((header, row)) = rows.next_row().context(".debug_line program")? {
             let file_id = match file_cache.get(&row.file_index()) {
                 Some(id) => *id,
                 None => {
                     let Some(entry) = row.file(header) else {
+                        // The end row still closes its sequence; its file is never read.
+                        if row.end_sequence() {
+                            sequence.push(LineRow {
+                                addr: row.address(),
+                                file: 0,
+                                line: 0,
+                                is_stmt: false,
+                                end_sequence: true,
+                                sequence_end: u64::MAX,
+                            });
+                            push_sequence(&mut rows_out, &mut sequence);
+                        }
                         continue;
                     };
                     let name = dwarf
@@ -550,17 +562,51 @@ fn read_line_rows(dwarf: &gimli::Dwarf<Reader<'_>>) -> Result<(Vec<String>, Vec<
                     id
                 }
             };
-            rows_out.push(LineRow {
+            sequence.push(LineRow {
                 addr: row.address(),
                 file: file_id,
                 line: row.line().map(|l| l.get() as u32).unwrap_or(0),
                 is_stmt: row.is_stmt(),
                 end_sequence: row.end_sequence(),
+                sequence_end: u64::MAX,
             });
+            if row.end_sequence() {
+                push_sequence(&mut rows_out, &mut sequence);
+            }
         }
+        push_sequence(&mut rows_out, &mut sequence);
     }
     rows_out.sort_by_key(|r| (r.addr, !r.end_sequence));
     Ok((files, rows_out))
+}
+
+/// Moves one line-table sequence into `out`, each row tagged with the sequence's end.
+/// Rows at the end address cover no instruction: gcc -O2 leaves one at the end of
+/// `main`'s `.text.startup` sequence, which would otherwise lend its line to the crt
+/// `_start` placed right after it. A sequence cut off before its end_sequence row keeps
+/// an open end.
+fn push_sequence(out: &mut Vec<LineRow>, sequence: &mut Vec<LineRow>) {
+    let end = match sequence.last() {
+        Some(last) if last.end_sequence => last.addr,
+        _ => u64::MAX,
+    };
+    out.extend(
+        sequence
+            .drain(..)
+            .filter(|r| r.end_sequence || r.addr < end)
+            .map(|r| LineRow {
+                sequence_end: end,
+                ..r
+            }),
+    );
+}
+
+/// Line-table row covering link-time `addr`: the closest row at or before it, when that
+/// row has a line and `addr` is still inside the row's sequence.
+fn line_row_at(lines: &[LineRow], addr: u64) -> Option<&LineRow> {
+    let idx = lines.partition_point(|r| r.addr <= addr);
+    let row = lines.get(idx.checked_sub(1)?)?;
+    (!row.end_sequence && row.line != 0 && addr < row.sequence_end).then_some(row)
 }
 
 /// Decompressed size above which one DWARF section is refused. The size comes from the
@@ -1866,6 +1912,57 @@ mod tests {
         assert!(err.to_string().contains("decodes past"), "{err}");
         decode_zstd(&packed, plain.len() + 1).unwrap_err();
         decode_zstd(&packed[..packed.len() / 2], plain.len()).unwrap_err();
+    }
+
+    /// Rows of one sequence: `(addr, line)`, the last one the end_sequence row.
+    fn sequence(rows: &[(u64, u32)]) -> Vec<LineRow> {
+        rows.iter()
+            .enumerate()
+            .map(|(i, &(addr, line))| LineRow {
+                addr,
+                file: 0,
+                line,
+                is_stmt: true,
+                end_sequence: i + 1 == rows.len(),
+                sequence_end: u64::MAX,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_pc_past_an_end_sequence_row_has_no_line() {
+        // gcc -O2: main's .text.startup sequence ends at 0x105c with a line-9 row at that
+        // same address, and crt's `_start` follows at 0x1060. The other functions' sequence
+        // starts at 0x1150.
+        let mut lines = Vec::new();
+        push_sequence(
+            &mut lines,
+            &mut sequence(&[(0x1150, 2), (0x1160, 4), (0x1174, 0)]),
+        );
+        push_sequence(
+            &mut lines,
+            &mut sequence(&[(0x1050, 7), (0x1057, 9), (0x105c, 9), (0x105c, 0)]),
+        );
+        lines.sort_by_key(|r| (r.addr, !r.end_sequence));
+        let line = |addr| line_row_at(&lines, addr).map(|r| r.line);
+
+        assert_eq!(line(0x105b), Some(9), "main's last byte keeps its line");
+        assert_eq!(line(0x105c), None, "just past the end_sequence row");
+        assert_eq!(line(0x1081), None, "_start+0x21");
+        assert_eq!(line(0x1150), Some(2));
+        assert_eq!(line(0x1173), Some(4));
+        assert_eq!(line(0x1174), None);
+
+        // A sequence that starts where another ends gets its own line there.
+        let mut lines = Vec::new();
+        push_sequence(
+            &mut lines,
+            &mut sequence(&[(0x100, 1), (0x110, 2), (0x110, 0)]),
+        );
+        push_sequence(&mut lines, &mut sequence(&[(0x110, 5), (0x120, 0)]));
+        lines.sort_by_key(|r| (r.addr, !r.end_sequence));
+        assert_eq!(line_row_at(&lines, 0x110).map(|r| r.line), Some(5));
+        assert_eq!(line_row_at(&lines, 0x10f).map(|r| r.line), Some(1));
     }
 
     #[test]
