@@ -2837,7 +2837,7 @@ fn qualify(
 }
 
 /// Whether the qualifier DIE `die` applies to a pointer, looking through any qualifiers
-/// stacked between them (`int *const restrict` is restrict(const(pointer(int)))).
+/// stacked between them and through arrays, whose qualifiers qualify their elements.
 fn qualifies_pointer(
     unit: &gimli::Unit<Reader<'_>>,
     die: &gimli::DebuggingInformationEntry<Reader<'_>>,
@@ -2855,7 +2855,8 @@ fn qualifies_pointer(
             gimli::DW_TAG_const_type
             | gimli::DW_TAG_volatile_type
             | gimli::DW_TAG_atomic_type
-            | gimli::DW_TAG_restrict_type => next = target.attr_value(gimli::DW_AT_type),
+            | gimli::DW_TAG_restrict_type
+            | gimli::DW_TAG_array_type => next = target.attr_value(gimli::DW_AT_type),
             _ => return false,
         }
     }
