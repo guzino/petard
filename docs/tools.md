@@ -18,6 +18,10 @@ On some kernels (seen with GCC 12 libasan on WSL2 6.6) PIE ASan binaries can cra
 
 A signal sent to the target (`kill`, `tgkill`, SIGPIPE from a write) stops `continue` with `kind = "signal"`, also when it lands while a thread is being stepped off a breakpoint; the next `continue` delivers it. Child, timer and window signals (SIGCHLD, SIGWINCH, SIGURG, SIGALRM, SIGPROF, SIGVTALRM, SIGIO, SIGPWR) pass through without a stop, so they cannot be used to wake a running `continue`.
 
+### Stop at exit
+
+`launch` and `attach` take `stop_at_exit` (`"process"`, `"threads"` or `"never"`; default `"process"` for `launch`, `"never"` for `attach`), echoed in the result. With `"process"`, when the target ends (`exit`, a raw `exit_group`, `return` from `main`, or a fatal signal) `continue` stops once more with `kind = "exiting"`, the leader's `tid`, and `exit_code` or `signal` (`"SIGABRT"`). The process is still there: `get_regs`, `backtrace`, `read_memory`, `frame_locals`, `list_threads` and `hit_summary` work, and the stop pc is inside the exit path (`_exit` <- `exit` <- caller). The exit cannot be cancelled, and `atexit` handlers and destructors have already run: set a breakpoint on `exit` to stop before them. The next `continue` (or `step`) lets the exit finish and reports `exited` / `signaled` as before. Other threads ending with the process do not add stops. `"threads"` also stops whenever a single thread ends, as `kind = "thread_exiting"` with that `tid`; `step` from there reports `thread_exited`. The exiting stop records `final_state` (`tid`, `pc`, `exit_code`, `signal`) on the IR process node, kept after the exit. A fatal signal is first reported as `kind = "signal"`, then as `exiting`, then as `signaled`.
+
 ## set_breakpoint / remove_breakpoint / breakpoint_limits
 
 ```json

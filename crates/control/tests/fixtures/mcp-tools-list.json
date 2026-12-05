@@ -1,7 +1,7 @@
 {
   "tools": [
     {
-      "description": "Launch a binary under ptrace. Runs in the project root (or cwd); relative binary and argument paths resolve there. stdout/stderr are captured: stop results carry new output, read_output returns the tail. Sets ASAN_OPTIONS/LSAN_OPTIONS detect_leaks=0 unless env sets it (LeakSanitizer cannot run under ptrace); env_defaults lists what was set. Returns pid and initial memory maps.",
+      "description": "Launch a binary under ptrace. Runs in the project root (or cwd); relative binary and argument paths resolve there. stdout/stderr are captured: stop results carry new output, read_output returns the tail. Sets ASAN_OPTIONS/LSAN_OPTIONS detect_leaks=0 unless env sets it (LeakSanitizer cannot run under ptrace); env_defaults lists what was set. By default continue stops once more when the process ends (kind=exiting, exit_code or signal) with memory, registers and threads still readable; the next continue reports exited/signaled. Returns pid, stop_at_exit and initial memory maps.",
       "inputSchema": {
         "properties": {
           "args": {
@@ -25,6 +25,16 @@
             },
             "default": {},
             "type": "object"
+          },
+          "stop_at_exit": {
+            "default": "process",
+            "description": "Stop at the process exit (kind=exiting, after atexit handlers ran; cannot be cancelled), also at each thread exit (threads: kind=thread_exiting), or never",
+            "enum": [
+              "process",
+              "threads",
+              "never"
+            ],
+            "type": "string"
           }
         },
         "required": [
@@ -35,11 +45,21 @@
       "name": "launch"
     },
     {
-      "description": "Attach to an existing pid with ptrace.",
+      "description": "Attach to an existing pid with ptrace. Returns pid and stop_at_exit.",
       "inputSchema": {
         "properties": {
           "pid": {
             "type": "integer"
+          },
+          "stop_at_exit": {
+            "default": "never",
+            "description": "As for launch: stop at the process exit (kind=exiting), also at each thread exit (threads), or never",
+            "enum": [
+              "process",
+              "threads",
+              "never"
+            ],
+            "type": "string"
           }
         },
         "required": [

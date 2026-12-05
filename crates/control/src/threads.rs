@@ -26,6 +26,8 @@ pub struct Task {
     pub held: Option<WaitStatus>,
     /// A real signal to deliver when the task is resumed (SIGSEGV, SIGCHLD, ...).
     pub deliver: Option<Signal>,
+    /// Reported in its PTRACE_EVENT_EXIT stop: the next resume ends it.
+    pub exiting: bool,
 }
 
 #[derive(Debug, Clone)]

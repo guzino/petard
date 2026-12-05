@@ -3,7 +3,7 @@
 
 //! Minimal MCP (JSON-RPC 2.0) server over TCP or stdio.
 
-use crate::debug::DebugSession;
+use crate::debug::{DebugSession, StopAtExit};
 use crate::events::{
     now_ms, press_on_end, press_on_start, summarize_args, EventBus, OpEnded, OpStarted,
 };
@@ -299,24 +299,28 @@ pub fn tool_schemas() -> Value {
     json!([
         {
             "name": "launch",
-            "description": "Launch a binary under ptrace. Runs in the project root (or cwd); relative binary and argument paths resolve there. stdout/stderr are captured: stop results carry new output, read_output returns the tail. Sets ASAN_OPTIONS/LSAN_OPTIONS detect_leaks=0 unless env sets it (LeakSanitizer cannot run under ptrace); env_defaults lists what was set. Returns pid and initial memory maps.",
+            "description": "Launch a binary under ptrace. Runs in the project root (or cwd); relative binary and argument paths resolve there. stdout/stderr are captured: stop results carry new output, read_output returns the tail. Sets ASAN_OPTIONS/LSAN_OPTIONS detect_leaks=0 unless env sets it (LeakSanitizer cannot run under ptrace); env_defaults lists what was set. By default continue stops once more when the process ends (kind=exiting, exit_code or signal) with memory, registers and threads still readable; the next continue reports exited/signaled. Returns pid, stop_at_exit and initial memory maps.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "binary": { "type": "string", "description": "Executable path inside the sandbox; relative to cwd when not absolute" },
                     "args": { "type": "array", "items": { "type": "string" }, "default": [] },
                     "env": { "type": "object", "additionalProperties": { "type": "string" }, "default": {} },
-                    "cwd": { "type": "string", "description": "Working directory; relative to the project root. Default: the project root" }
+                    "cwd": { "type": "string", "description": "Working directory; relative to the project root. Default: the project root" },
+                    "stop_at_exit": { "type": "string", "enum": ["process", "threads", "never"], "default": "process", "description": "Stop at the process exit (kind=exiting, after atexit handlers ran; cannot be cancelled), also at each thread exit (threads: kind=thread_exiting), or never" }
                 },
                 "required": ["binary"]
             }
         },
         {
             "name": "attach",
-            "description": "Attach to an existing pid with ptrace.",
+            "description": "Attach to an existing pid with ptrace. Returns pid and stop_at_exit.",
             "inputSchema": {
                 "type": "object",
-                "properties": { "pid": { "type": "integer" } },
+                "properties": {
+                    "pid": { "type": "integer" },
+                    "stop_at_exit": { "type": "string", "enum": ["process", "threads", "never"], "default": "never", "description": "As for launch: stop at the process exit (kind=exiting), also at each thread exit (threads), or never" }
+                },
                 "required": ["pid"]
             }
         },
@@ -909,15 +913,23 @@ pub(crate) async fn call_tool_with_meta(
                 if let Some(dir) = cwd.as_deref().filter(|d| !d.is_dir()) {
                     anyhow::bail!("cwd is not a directory: {}", dir.display());
                 }
+                let stop_at_exit = StopAtExit::parse(
+                    args.get("stop_at_exit").and_then(|v| v.as_str()),
+                    StopAtExit::Process,
+                )?;
                 app.session
-                    .launch(binary, &arg_list, &env_map, cwd.as_deref())
+                    .launch(binary, &arg_list, &env_map, cwd.as_deref(), stop_at_exit)
             }
             "attach" => {
                 let pid =
                     args.get("pid")
                         .and_then(|v| v.as_i64())
                         .ok_or_else(|| anyhow::anyhow!("pid required"))? as i32;
-                app.session.attach(pid)
+                let stop_at_exit = StopAtExit::parse(
+                    args.get("stop_at_exit").and_then(|v| v.as_str()),
+                    StopAtExit::Never,
+                )?;
+                app.session.attach(pid, stop_at_exit)
             }
             "stop" => app.session.stop(),
             "detach" => app.session.detach(),

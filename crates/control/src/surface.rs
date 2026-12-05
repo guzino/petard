@@ -1781,7 +1781,13 @@ mod tests {
             let args = ["-c".to_string(), "while :; do :; done".to_string()];
             let pid = app
                 .session
-                .launch("/bin/sh", &args, &std::collections::HashMap::new(), None)
+                .launch(
+                    "/bin/sh",
+                    &args,
+                    &std::collections::HashMap::new(),
+                    None,
+                    crate::debug::StopAtExit::Process,
+                )
                 .unwrap()["pid"]
                 .as_i64()
                 .unwrap() as i32;

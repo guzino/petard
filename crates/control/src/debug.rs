@@ -252,6 +252,55 @@ struct TargetSlot {
     output: Option<Arc<OutputCapture>>,
     /// Environment variables `launch` set or changed (sanitizer defaults, #473).
     env_defaults: BTreeMap<String, String>,
+    stop_at_exit: StopAtExit,
+    /// Exit status, tid and pc recorded at the `exiting` stop (#490), kept on the IR
+    /// process node through `exited`.
+    final_state: Option<Value>,
+}
+
+/// Which PTRACE_EVENT_EXIT stops `continue` reports (#490).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StopAtExit {
+    /// The leader's exit stop: the whole process is ending.
+    Process,
+    /// The process stop plus one `thread_exiting` stop per ending thread.
+    Threads,
+    Never,
+}
+
+impl StopAtExit {
+    pub fn parse(value: Option<&str>, default: StopAtExit) -> Result<StopAtExit> {
+        match value {
+            None => Ok(default),
+            Some("process") => Ok(StopAtExit::Process),
+            Some("threads") => Ok(StopAtExit::Threads),
+            Some("never") => Ok(StopAtExit::Never),
+            Some(other) => bail!("stop_at_exit must be process, threads or never, not {other:?}"),
+        }
+    }
+
+    pub fn name(self) -> &'static str {
+        match self {
+            StopAtExit::Process => "process",
+            StopAtExit::Threads => "threads",
+            StopAtExit::Never => "never",
+        }
+    }
+
+    fn ptrace_options(self, base: ptrace::Options) -> ptrace::Options {
+        match self {
+            StopAtExit::Never => base,
+            _ => base | ptrace::Options::PTRACE_O_TRACEEXIT,
+        }
+    }
+
+    fn stops_at(self, tid: i32, leader: i32) -> bool {
+        match self {
+            StopAtExit::Process => tid == leader,
+            StopAtExit::Threads => true,
+            StopAtExit::Never => false,
+        }
+    }
 }
 
 /// Human interrupt for a target that is inside `PTRACE_CONT`.
@@ -567,6 +616,7 @@ impl DebugSession {
         args: &[String],
         env: &HashMap<String, String>,
         cwd: Option<&Path>,
+        stop_at_exit: StopAtExit,
     ) -> Result<serde_json::Value> {
         // Phase 3: allow multiple live targets; new launch becomes active.
         self.sweep_dead_targets();
@@ -623,12 +673,14 @@ impl DebugSession {
         }
         ptrace::setoptions(
             child,
-            ptrace::Options::PTRACE_O_TRACEEXEC
-                | ptrace::Options::PTRACE_O_EXITKILL
-                | ptrace::Options::PTRACE_O_TRACESYSGOOD
-                | ptrace::Options::PTRACE_O_TRACECLONE
-                | ptrace::Options::PTRACE_O_TRACEFORK
-                | ptrace::Options::PTRACE_O_TRACEVFORK,
+            stop_at_exit.ptrace_options(
+                ptrace::Options::PTRACE_O_TRACEEXEC
+                    | ptrace::Options::PTRACE_O_EXITKILL
+                    | ptrace::Options::PTRACE_O_TRACESYSGOOD
+                    | ptrace::Options::PTRACE_O_TRACECLONE
+                    | ptrace::Options::PTRACE_O_TRACEFORK
+                    | ptrace::Options::PTRACE_O_TRACEVFORK,
+            ),
         )
         .context("setoptions")?;
 
@@ -646,6 +698,8 @@ impl DebugSession {
                 tasks: Tasks::new(raw),
                 output: Some(Arc::clone(&output)),
                 env_defaults: env_defaults.clone(),
+                stop_at_exit,
+                final_state: None,
             },
         );
         self.last_output = Some((raw, output));
@@ -664,6 +718,7 @@ impl DebugSession {
             "active_pid": raw,
             "target_count": self.targets.len(),
             "env_defaults": env_defaults,
+            "stop_at_exit": stop_at_exit.name(),
         });
         if !warnings.is_empty() {
             result["warnings"] = serde_json::json!(warnings);
@@ -671,7 +726,7 @@ impl DebugSession {
         Ok(result)
     }
 
-    pub fn attach(&mut self, pid: i32) -> Result<serde_json::Value> {
+    pub fn attach(&mut self, pid: i32, stop_at_exit: StopAtExit) -> Result<serde_json::Value> {
         self.sweep_dead_targets();
         if self.targets.contains_key(&pid) {
             bail!("pid {pid} already in session; call select_target");
@@ -688,15 +743,14 @@ impl DebugSession {
         ) {
             bail!("target exited during attach: {status:?}");
         }
-        ptrace::setoptions(
-            child,
+        let options = stop_at_exit.ptrace_options(
             ptrace::Options::PTRACE_O_EXITKILL
                 | ptrace::Options::PTRACE_O_TRACESYSGOOD
                 | ptrace::Options::PTRACE_O_TRACECLONE
                 | ptrace::Options::PTRACE_O_TRACEFORK
                 | ptrace::Options::PTRACE_O_TRACEVFORK,
-        )
-        .ok();
+        );
+        ptrace::setoptions(child, options).ok();
         // Attach the process's other threads too, or they would run untraced and die
         // on the first int3 they meet.
         let mut tasks = Tasks::new(pid);
@@ -707,14 +761,7 @@ impl DebugSession {
             let t = Pid::from_raw(tid);
             if ptrace::attach(t).is_ok() {
                 let _ = waitpid(t, Some(WaitPidFlag::__WALL));
-                let _ = ptrace::setoptions(
-                    t,
-                    ptrace::Options::PTRACE_O_EXITKILL
-                        | ptrace::Options::PTRACE_O_TRACESYSGOOD
-                        | ptrace::Options::PTRACE_O_TRACECLONE
-                        | ptrace::Options::PTRACE_O_TRACEFORK
-                        | ptrace::Options::PTRACE_O_TRACEVFORK,
-                );
+                let _ = ptrace::setoptions(t, options);
                 tasks.add_stopped(tid);
             }
         }
@@ -735,6 +782,8 @@ impl DebugSession {
                 tasks,
                 output: None,
                 env_defaults: BTreeMap::new(),
+                stop_at_exit,
+                final_state: None,
             },
         );
         self.active_pid = Some(pid);
@@ -745,7 +794,12 @@ impl DebugSession {
             self.sync_ir_maps(&maps, &process_id);
         }
         let _ = self.refresh_threads_ir(&process_id);
-        Ok(serde_json::json!({ "ok": true, "pid": pid, "active_pid": pid }))
+        Ok(serde_json::json!({
+            "ok": true,
+            "pid": pid,
+            "active_pid": pid,
+            "stop_at_exit": stop_at_exit.name(),
+        }))
     }
 
     /// Detach from the active target (restores soft-BP bytes).
@@ -941,6 +995,7 @@ impl DebugSession {
             let (tid, status, interrupted) = match stop {
                 TaskStop::Gone(status) => break self.process_gone_reason(status),
                 TaskStop::Interrupted(tid) => (tid, None, true),
+                TaskStop::Exiting(tid) => (tid, None, false),
                 TaskStop::Stopped(tid, status) => (tid, Some(status), false),
             };
             if let Some(gone) = self.stop_other_tasks(tid)? {
@@ -958,7 +1013,10 @@ impl DebugSession {
                     ..Default::default()
                 };
             }
-            break self.report_task_stop(tid, status.expect("stopped status"))?;
+            break match status {
+                Some(status) => self.report_task_stop(tid, status)?,
+                None => self.report_exiting(tid)?,
+            };
         };
         Ok(reason)
     }
@@ -986,6 +1044,18 @@ impl DebugSession {
             if self.active_pid.is_some() {
                 self.sync_ir_process("stopped");
             }
+            let reason = self.annotate_stop(reason, pid.as_raw());
+            return Ok(serde_json::json!({ "stop_reason": reason }));
+        }
+        // Stepping the leader out of its exit stop would wait on it forever: the kernel
+        // reports its exit only after every other (stopped) thread is reaped.
+        let exiting = self
+            .active_slot()?
+            .tasks
+            .get(tid)
+            .is_some_and(|t| t.exiting);
+        if exiting && tid == pid.as_raw() {
+            let reason = self.cont_inner()?;
             let reason = self.annotate_stop(reason, pid.as_raw());
             return Ok(serde_json::json!({ "stop_reason": reason }));
         }
@@ -2911,19 +2981,27 @@ impl DebugSession {
     /// Upsert the IR process node for `pid`, keeping what `launch` recorded on it
     /// (`env_defaults`) so the evidence survives later state changes.
     fn ir_set_process(&mut self, pid: i32, state: &str, source: &str) -> String {
-        let (binary, args, env_defaults) = self
+        let (binary, args, env_defaults, final_state) = self
             .targets
             .get(&pid)
             .map(|t| {
                 let binary = t.binary.clone().unwrap_or_default();
-                (binary, t.args.clone(), t.env_defaults.clone())
+                (
+                    binary,
+                    t.args.clone(),
+                    t.env_defaults.clone(),
+                    t.final_state.clone(),
+                )
             })
             .unwrap_or_default();
         let process_id = self.ir.set_process(pid, &binary, &args, state, source);
-        if !env_defaults.is_empty() {
-            if let Some(node) = self.ir.nodes.get_mut(&process_id) {
+        if let Some(node) = self.ir.nodes.get_mut(&process_id) {
+            if !env_defaults.is_empty() {
                 node.props
                     .insert("env_defaults".into(), serde_json::json!(env_defaults));
+            }
+            if let Some(final_state) = final_state {
+                node.props.insert("final_state".into(), final_state);
             }
         }
         process_id
@@ -3248,6 +3326,11 @@ impl DebugSession {
             }
             WaitStatus::PtraceEvent(_, _, event) => {
                 self.track_ptrace_event(tid, event);
+                if event == libc::PTRACE_EVENT_EXIT
+                    && self.active_slot()?.stop_at_exit.stops_at(tid, leader)
+                {
+                    return Ok(Some(TaskStop::Exiting(tid)));
+                }
                 self.resume_task(tid)?;
                 Ok(None)
             }
@@ -3301,10 +3384,19 @@ impl DebugSession {
         }
     }
 
-    /// New threads join the task table; forked children are let go.
+    /// New threads join the task table; forked children are let go. An exiting task
+    /// never takes a SIGSTOP we queued, so it no longer counts as pending.
     fn track_ptrace_event(&mut self, tid: i32, event: i32) {
         let new_task = || ptrace::getevent(Pid::from_raw(tid)).ok().map(|v| v as i32);
-        if event == libc::PTRACE_EVENT_CLONE {
+        if event == libc::PTRACE_EVENT_EXIT {
+            if let Some(t) = self
+                .active_slot_mut()
+                .ok()
+                .and_then(|s| s.tasks.get_mut(tid))
+            {
+                t.sigstop_pending = false;
+            }
+        } else if event == libc::PTRACE_EVENT_CLONE {
             if let (Some(child), Ok(slot)) = (new_task(), self.active_slot_mut()) {
                 slot.tasks.add_new_thread(child);
             }
@@ -3517,6 +3609,54 @@ impl DebugSession {
         }
     }
 
+    /// `tid` is in its PTRACE_EVENT_EXIT stop (all other threads already stopped):
+    /// `exiting` for the leader, `thread_exiting` for another thread. Memory and
+    /// registers stay readable; the exit cannot be cancelled and the next resume
+    /// completes it.
+    fn report_exiting(&mut self, tid: i32) -> Result<StopReason> {
+        let tp = Pid::from_raw(tid);
+        let status = ptrace::getevent(tp).map(|v| v as i32).unwrap_or(0);
+        let (exit_code, signal) = if libc::WIFSIGNALED(status) {
+            let sig = Signal::try_from(libc::WTERMSIG(status))
+                .map(|s| format!("{s:?}"))
+                .unwrap_or_else(|_| format!("signal {}", libc::WTERMSIG(status)));
+            (None, Some(sig))
+        } else {
+            (Some(libc::WEXITSTATUS(status)), None)
+        };
+        let slot = self.active_slot_mut()?;
+        let leader = slot.pid.as_raw();
+        slot.tasks.current = tid;
+        if let Some(t) = slot.tasks.get_mut(tid) {
+            t.exiting = true;
+        }
+        let threads_total = slot.tasks.len();
+        let kind = if tid == leader {
+            let pc = get_user_regs(tp)
+                .ok()
+                .and_then(|r| r.get("rip").and_then(Value::as_u64));
+            slot.final_state = Some(serde_json::json!({
+                "tid": tid,
+                "pc": pc,
+                "exit_code": exit_code,
+                "signal": signal,
+            }));
+            "exiting"
+        } else {
+            "thread_exiting"
+        };
+        self.sync_ir_process("stopped");
+        let _ = self.refresh_threads_ir(&self.ir.process_node_id().unwrap_or_default());
+        Ok(StopReason {
+            kind: kind.into(),
+            signal,
+            exit_code,
+            tid: Some(tid),
+            threads: (threads_total > 1).then_some(threads_total),
+            ..Default::default()
+        })
+    }
+
     /// Classify a stop of thread `tid` (all other threads already stopped): software
     /// breakpoint (RIP rewound, rearm pending), hardware breakpoint, data watchpoint,
     /// single-step or signal. Makes `tid` the current thread.
@@ -3670,6 +3810,8 @@ impl DebugSession {
 enum TaskStop {
     Stopped(i32, WaitStatus),
     Interrupted(i32),
+    /// PTRACE_EVENT_EXIT stop that `stop_at_exit` asks for.
+    Exiting(i32),
     Gone(WaitStatus),
 }
 
@@ -3934,7 +4076,10 @@ fn reap_killed(pid: Pid) {
             Ok(WaitStatus::Exited(_, _)) | Ok(WaitStatus::Signaled(_, _, _)) => return,
             Err(Errno::EINTR) => continue,
             Err(_) => return,
-            Ok(_) => continue,
+            // PTRACE_EVENT_EXIT (#490) holds even a killed task until it is resumed.
+            Ok(_) => {
+                let _ = ptrace::cont(pid, None);
+            }
         }
     }
 }
@@ -4341,7 +4486,7 @@ pub(crate) mod tests {
                 let mut s = DebugSession::new();
                 let args = ["-c".to_string(), "while :; do :; done".to_string()];
                 let pid = s
-                    .launch("/bin/sh", &args, &HashMap::new(), None)
+                    .launch("/bin/sh", &args, &HashMap::new(), None, StopAtExit::Process)
                     .expect("launch")["pid"]
                     .as_i64()
                     .unwrap() as i32;
