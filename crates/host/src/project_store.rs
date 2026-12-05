@@ -377,6 +377,9 @@ pub fn detect_toolchain(dir: &Path) -> &'static str {
     if dir.join("Cargo.toml").is_file() {
         return "rust-stable";
     }
+    if dir.join("go.mod").is_file() {
+        return "go-stable";
+    }
     if dir.join("package.json").is_file() {
         return "node22";
     }
@@ -499,5 +502,8 @@ mod tests {
         assert_eq!(detect_toolchain(&d), "c-gnu");
         fs::write(d.join("Cargo.toml"), "[package]\nname=\"x\"").unwrap();
         assert_eq!(detect_toolchain(&d), "rust-stable");
+        let g = scratch("tc-go");
+        fs::write(g.join("go.mod"), "module example.com/x\n").unwrap();
+        assert_eq!(detect_toolchain(&g), "go-stable");
     }
 }

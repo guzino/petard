@@ -59,6 +59,26 @@ COPY targets/memfixture/memfixture.c .
 RUN gcc -O0 -g -fno-omit-frame-pointer -o hello hello.c \
     && gcc -O0 -g -fno-omit-frame-pointer -no-pie -o memfixture memfixture.c
 
+# --- Go toolchain (go-stable profile) ---
+# Official tarball, pinned version and sha256 from https://go.dev/dl/. PETARD_GO=0 leaves
+# /usr/local/go empty (about 250 MB smaller) and the go-stable profile reports not installed.
+FROM debian:bookworm-slim AS go-toolchain
+ARG PETARD_GO=1
+ARG GO_VERSION=1.27.4
+ARG GO_SHA256=7226736c2339719cda28fbf3a54d71aa63bcefe376e98cef00034268dab24840
+RUN mkdir -p /usr/local/go \
+    && if [ "${PETARD_GO}" = "1" ]; then \
+        apt-get update \
+        && apt-get install -y --no-install-recommends ca-certificates curl \
+        && rm -rf /var/lib/apt/lists/* \
+        && curl --proto '=https' --tlsv1.2 -fsSL -o /tmp/go.tar.gz \
+            "https://go.dev/dl/go${GO_VERSION}.linux-amd64.tar.gz" \
+        && echo "${GO_SHA256}  /tmp/go.tar.gz" | sha256sum -c - \
+        && tar -C /usr/local -xzf /tmp/go.tar.gz \
+        && rm /tmp/go.tar.gz \
+        && /usr/local/go/bin/go version; \
+    fi
+
 # --- runtime sandbox ---
 # Root stays read-only at compose time; compilers live in the image.
 # Build artifacts + cargo/npm/pip caches + build tmp go under writable /workspace (T0).
@@ -94,6 +114,7 @@ RUN apt-get update \
 
 COPY --from=build /usr/local/rustup /usr/local/rustup
 COPY --from=build /usr/local/cargo/bin /usr/local/cargo/bin
+COPY --from=go-toolchain /usr/local/go /usr/local/go
 COPY --from=build /usr/local/bin/petard-control /usr/local/bin/petard-control
 COPY --from=build /usr/local/bin/petard-host /usr/local/bin/petard-host
 COPY --from=hello-build /build/hello /usr/local/bin/hello
@@ -103,7 +124,7 @@ COPY targets/memfixture/memfixture.c /opt/petard/memfixture.c
 COPY targets/bugsum/bugsum.c /opt/petard/bugsum.c
 COPY scripts/entrypoint.sh /usr/local/bin/petard-entrypoint.sh
 RUN chmod +x /usr/local/bin/petard-entrypoint.sh \
-    && chmod -R a+rX /usr/local/rustup /usr/local/cargo/bin \
+    && chmod -R a+rX /usr/local/rustup /usr/local/cargo/bin /usr/local/go \
     && mkdir -p /workspace/.cargo /workspace/.petard/tmp /review \
     && chown -R petard:petard /workspace /review
 
@@ -119,7 +140,10 @@ ENV PETARD_CONTROL=127.0.0.1:7400
 ENV RUSTUP_HOME=/usr/local/rustup
 ENV CARGO_HOME=/workspace/.cargo
 ENV TMPDIR=/workspace/.petard/tmp
-ENV PATH=/usr/local/cargo/bin:$PATH
+ENV PATH=/usr/local/cargo/bin:/usr/local/go/bin:$PATH
+ENV GOCACHE=/workspace/.gocache
+ENV GOPATH=/workspace/.go
+ENV GOTOOLCHAIN=local
 ENV NPM_CONFIG_CACHE=/workspace/.npm
 ENV PIP_CACHE_DIR=/workspace/.pip
 ENV PETARD_BUILD_TIMEOUT_SECS=600
