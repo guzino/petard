@@ -431,6 +431,9 @@ const PERF_MAP_FIXTURE: &str = r#"#include <stdio.h>
 typedef int (*jit_fn)(void);
 static const unsigned char answer[] = {0xb8, 0x2a, 0, 0, 0, 0xc3};
 static const unsigned char second[] = {0xb8, 0x07, 0, 0, 0, 0xc3};
+/* At page+16, never run: jmp page; lea rax, [rip - 28] (= page). */
+static const unsigned char to_answer[] = {0xe9, 0xeb, 0xff, 0xff, 0xff,
+                                          0x48, 0x8d, 0x05, 0xe4, 0xff, 0xff, 0xff};
 __attribute__((noinline)) void page_ready(void) {}
 __attribute__((noinline)) void map_written(void) {}
 static void name_code(const char *mode, unsigned char *code, size_t size, const char *name) {
@@ -445,6 +448,7 @@ int main(void) {
                                MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
     memcpy(page, answer, sizeof answer);
     memcpy(page + 64, second, sizeof second);
+    memcpy(page + 16, to_answer, sizeof to_answer);
     page_ready();
     name_code("w", page, sizeof answer, "jit_answer");
     name_code("a", (unsigned char *)map_written, 1, "inside_module");
@@ -514,7 +518,11 @@ async fn perf_map_names_anonymous_jit_code() {
     )
     .await;
     let err = format!("{:#}", inside.expect_err("perf-map name inside a module"));
-    assert!(err.contains("lies inside"), "{err}");
+    assert!(
+        err.contains("lies inside") && err.contains("; perf map names only cover code outside"),
+        "{err}"
+    );
+    assert!(!err.contains("  "), "run of spaces: {err:?}");
     let real = symbol_addr(&state, "map_written").await;
     assert_reverse_lookup(&state, real, "map_written", 0).await;
     let stop = cont(&state).await;
@@ -545,7 +553,23 @@ async fn perf_map_names_anonymous_jit_code() {
         .iter()
         .map(|i| text(&i["at"]))
         .collect();
-    assert_eq!(at, ["jit_answer", "jit_answer+0x5"], "{dis}");
+    assert_eq!(
+        at,
+        ["jit_answer [perf-map]", "jit_answer+0x5 [perf-map]"],
+        "{dis}"
+    );
+    let dis = tool(
+        &state,
+        "disassemble",
+        json!({ "addr": page + 16, "count": 2 }),
+    )
+    .await;
+    let insns = dis["instructions"]
+        .as_array()
+        .unwrap_or_else(|| panic!("{dis}"));
+    let answer = format!("0x{page:x} <jit_answer> [perf-map]");
+    assert_eq!(text(&insns[0]["target"]), answer, "{dis}");
+    assert_eq!(text(&insns[1]["rip_target"]), answer, "{dis}");
 
     tool(&state, "set_breakpoint", json!({ "addr": page + 64 })).await;
     let stop = cont(&state).await;
