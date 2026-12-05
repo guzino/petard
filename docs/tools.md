@@ -44,6 +44,24 @@ On some kernels (seen with GCC 12 libasan on WSL2 6.6) PIE ASan binaries can cra
 
 A signal sent to the target (`kill`, `tgkill`, SIGPIPE from a write) stops `continue` with `kind = "signal"`, also when it lands while a thread is being stepped off a breakpoint; the next `continue` delivers it. Child, timer and window signals (SIGCHLD, SIGWINCH, SIGURG, SIGALRM, SIGPROF, SIGVTALRM, SIGIO, SIGPWR) pass through without a stop, so they cannot be used to wake a running `continue`.
 
+Every `kind = "signal"` stop carries `siginfo`, read with `PTRACE_GETSIGINFO` when the stop is seen (also for a stop held while another thread was reported): `signo`, `name`, `code` and `code_name` (`SI_USER`, `SI_KERNEL`, `SI_QUEUE`, `SI_TIMER`, `SI_MESGQ`, `SI_ASYNCIO`, `SI_SIGIO`, `SI_TKILL`; per signal `SEGV_MAPERR`, `SEGV_ACCERR`, `SEGV_BNDERR`, `SEGV_PKUERR`, `BUS_ADRALN`, `BUS_ADRERR`, `BUS_OBJERR`, `BUS_MCEERR_*`, `ILL_*`, `FPE_*`, `TRAP_BRKPT`, `TRAP_TRACE`, `TRAP_HWBKPT`, `CLD_*`, ...; absent for a code Linux does not define). `PTRACE_NOTIFY` is not a kernel constant: it names a SIGTRAP the kernel raised for the tracer (for example a `step` that enters a signal handler), whose `code` is the stop's exit code (`SIGTRAP`, `SIGTRAP | 0x80`, `SIGTRAP | event << 8`). SIGSEGV, SIGBUS, SIGILL and SIGFPE with a signal-specific code (`code > 0`, not `SI_KERNEL`) and SIGTRAP `TRAP_BRKPT` / `TRAP_TRACE` / `TRAP_BRANCH` / `TRAP_HWBKPT` add `addr` / `addr_hex` (`si_addr`: the faulting address, e.g. `0x10` for a field read through a NULL pointer). `SI_KERNEL` stops have no `addr`: a general-protection fault (a non-canonical pointer such as `0xdead000000000000`) or the program's own `int3` leave `si_addr` 0, which is not the address involved; use `get_regs` and `disassemble` there. Signals sent by a process (`SI_USER`, `SI_QUEUE`, `SI_TKILL`, `SI_MESGQ`) and `PTRACE_NOTIFY` traps (the tracee itself) add `sender_pid` and `sender_uid`; `SI_TIMER` adds `timer_id`; `SI_QUEUE` and `SI_TIMER` add `value` (`si_value`); a non-zero `si_errno` adds `errno`.
+
+```json
+{ "kind": "signal", "signal": "SIGSEGV", "siginfo": { "signo": 11, "name": "SIGSEGV", "code": 1, "code_name": "SEGV_MAPERR", "addr": 16, "addr_hex": "0x10" } }
+```
+
+`continue`, `step` and `step_over` take an optional `signal` that decides what happens to the current thread's pending signal (the one its last `signal` stop reported; not SIGTRAP, which is the debugger's and never delivered) when it resumes:
+
+- `"deliver"` (default): the target receives it, as before.
+- `"suppress"`: it is dropped. A fault (SIGSEGV, SIGBUS, SIGILL, SIGFPE) is raised again by the same instruction unless `rip` was moved past it first (`set_regs`), so the usual crash repair is: fix the state or skip the instruction, then `continue {"signal": "suppress"}`.
+- A signal name (`"SIGTERM"`, `"TERM"`): that signal is delivered instead, with `si_code = SI_USER` and `si_pid` = Petard's pid (`PTRACE_SETSIGINFO`). SIGTRAP and SIGSTOP are refused.
+
+With `suppress` or a replacement the result carries `signal_action` (`{kind: "signal_suppressed" | "signal_replaced", tid, signo, signal, code, code_name, addr, fault_pc, pc, replacement?}`, where `fault_pc` is RIP at the signal stop, the faulting instruction of a fault, and `pc` is RIP the thread resumes at, after any `set_regs`). If the resume fails before the thread runs, the signal stays pending and nothing is recorded. A suppressed or replaced SIGSEGV, SIGBUS, SIGILL, SIGFPE or SIGABRT is also appended to `signal_events` on the IR process node, so a reviewer sees that a proof relied on dropping it. `signal` other than `deliver` is refused when the current thread has nothing pending (for example after `select_thread` to another thread, or at a breakpoint stop).
+
+```json
+{ "timeout_ms": 5000, "signal": "suppress" }
+```
+
 ## set_breakpoint / remove_breakpoint / breakpoint_limits
 
 ```json
