@@ -1237,29 +1237,36 @@ impl DebugSession {
         Ok(out)
     }
 
-    /// Whether `addr` starts an instruction, by a linear decode of its function from the
-    /// function start. Data embedded in `.text` can mislead the sweep; `force` covers that.
+    /// Whether `addr` starts an instruction. Symbol starts and DWARF line-table rows are
+    /// known starts; otherwise the function is decoded linearly from the nearest known
+    /// start below `addr`, so data embedded in `.text` only misleads the sweep up to the
+    /// next line row. `force` covers what is left.
     fn instruction_boundary(&mut self, addr: u64) -> InstructionBoundary {
         const MAX_FUNCTION: u64 = 64 * 1024;
         let Ok(resolver) = self.resolver() else {
             return InstructionBoundary::Unchecked("no symbols for the target");
         };
+        let known = resolver.known_insn_start_at_or_before(addr);
+        if known == Some(addr) {
+            return InstructionBoundary::Starts;
+        }
         let Some((start, size)) = resolver.function_bounds(addr) else {
             return InstructionBoundary::Unchecked("no sized symbol covers this address");
         };
         if size > MAX_FUNCTION {
             return InstructionBoundary::Unchecked("the covering function is over 64 KiB");
         }
-        let window = (addr - start) as usize + crate::disasm::MAX_INSN_LEN;
-        let Ok(bytes) = self.read_code_unpatched(start, window) else {
+        let sweep_from = known.filter(|&k| k >= start).unwrap_or(start);
+        let window = (addr - sweep_from) as usize + crate::disasm::MAX_INSN_LEN;
+        let Ok(bytes) = self.read_code_unpatched(sweep_from, window) else {
             return InstructionBoundary::Unchecked("the covering function is not readable");
         };
-        let insns = crate::disasm::decode(&bytes, start, usize::MAX);
+        let insns = crate::disasm::decode(&bytes, sweep_from, usize::MAX);
         let Some(i) = insns
             .iter()
             .position(|i| i.addr + i.bytes.len() as u64 > addr)
         else {
-            return InstructionBoundary::Unchecked("the covering function is not readable");
+            return InstructionBoundary::Unchecked("decoding stopped before this address");
         };
         let insn = &insns[i];
         if insn.addr == addr {

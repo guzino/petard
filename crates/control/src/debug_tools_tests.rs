@@ -268,8 +268,17 @@ const WIDE_FIXTURE: &str = r#"__attribute__((noinline)) long wide(void) {
         : "=r"(r) : : "rax", "rcx");
     return r;
 }
-int main(void) { return (int)(wide() & 1); }
+int g_after;
+__attribute__((noinline)) void skewed(void) {
+    __asm__ volatile("jmp 3f\n\t.byte 0x48, 0xb8\n\t3:");
+    g_after = 1;
+    g_after += 2;
+}
+int main(void) { skewed(); return (int)(wide() & 1); }
 "#;
+/// Line of `g_after = 1;` in `WIDE_FIXTURE`, right after the bytes that desync a sweep
+/// of `skewed` from its start (`48 b8` reads as a 10-byte `movabs`).
+const SKEWED_LINE: u32 = 13;
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn software_breakpoint_inside_an_instruction_is_refused() {
@@ -332,6 +341,30 @@ async fn software_breakpoint_inside_an_instruction_is_refused() {
         );
         tool(&state, "remove_breakpoint", json!({ "id": bp["id"] })).await;
     }
+    // Data embedded in .text desyncs a sweep from the function start; line-table rows
+    // resync it, so file:line breakpoints after the data plant as before.
+    for line in [SKEWED_LINE, SKEWED_LINE + 1] {
+        let bp = tool(
+            &state,
+            "set_breakpoint",
+            json!({ "addr": format!("wide.c:{line}") }),
+        )
+        .await;
+        assert!(bp.get("warning").is_none(), "{bp}");
+        tool(&state, "remove_breakpoint", json!({ "id": bp["id"] })).await;
+        if line == SKEWED_LINE {
+            let inside = bp["addr"].as_u64().unwrap() + 1;
+            let refused = call_tool("set_breakpoint", json!({ "addr": inside }), &state).await;
+            assert!(
+                refused
+                    .unwrap_err()
+                    .to_string()
+                    .contains("is inside the instruction at skewed+0x"),
+                "{bp}"
+            );
+        }
+    }
+
     // A hardware breakpoint there corrupts nothing: planted, with a warning.
     let hw = tool(
         &state,
