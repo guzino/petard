@@ -553,7 +553,7 @@
       "name": "project"
     },
     {
-      "description": "Record an agent-authored constraint in the IR as a Contract or IntentNote with a ConstrainedBy edge.",
+      "description": "Record an agent-authored constraint in the IR as a Contract or IntentNote with a ConstrainedBy edge, optionally with a memory guard (advisory, see list_memory_guards).",
       "inputSchema": {
         "properties": {
           "expression": {
@@ -571,6 +571,51 @@
               "intent"
             ],
             "type": "string"
+          },
+          "memory": {
+            "description": "Optional memory guard on a live target's address range. Advisory: recorded in the IR, listed by list_memory_guards and shown to the human; not enforced on write_memory or at stops yet.",
+            "properties": {
+              "addr": {
+                "description": "Start address, integer or \"0x..\" hex",
+                "type": [
+                  "integer",
+                  "string"
+                ]
+              },
+              "expr": {
+                "description": "Required for value_eq, value_in and invariant",
+                "type": "string"
+              },
+              "len": {
+                "maximum": 67108864,
+                "minimum": 1,
+                "type": "integer"
+              },
+              "region": {
+                "description": "Optional label, e.g. a symbol or struct field",
+                "type": "string"
+              },
+              "rule": {
+                "enum": [
+                  "no_agent_write",
+                  "value_eq",
+                  "value_in",
+                  "invariant"
+                ],
+                "type": "string"
+              },
+              "target_id": {
+                "description": "pid:<n> of the target",
+                "type": "string"
+              }
+            },
+            "required": [
+              "target_id",
+              "addr",
+              "len",
+              "rule"
+            ],
+            "type": "object"
           },
           "target": {
             "description": "Optional node id to constrain; defaults to active process",
