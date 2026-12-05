@@ -5,7 +5,7 @@
 
 use crate::ir::IrGraph;
 use crate::memory::{self, MemoryView};
-use crate::symbols::{CfaReg, Resolver, ScalarKind, SymbolCache};
+use crate::symbols::{CfaReg, Location, Resolver, ScalarKind, SymbolCache};
 use crate::target_output::OutputCapture;
 use crate::threads::{self, Tasks};
 use anyhow::{anyhow, bail, Context, Result};
@@ -2248,15 +2248,16 @@ impl DebugSession {
             Ok(scope) => scope,
             // A frame in a library without DWARF (libc's start code): name it, list nothing.
             Err(e) => {
+                let loc = resolver.locate_frame(pc, frame);
                 let mut out = serde_json::json!({
                     "frame": frame,
                     "pc_hex": format!("0x{pc:x}"),
-                    "label": resolver.locate_frame(pc, frame).map(|l| l.label()),
+                    "label": loc.as_ref().map(|l| l.label()),
                     "var_count": 0,
                     "vars": [],
                     "note": format!("no variables: {e:#}"),
                 });
-                mark_call_line(&mut out, frame);
+                mark_call_line(&mut out, frame, loc.as_ref());
                 return Ok(out);
             }
         };
@@ -2409,7 +2410,7 @@ impl DebugSession {
             "var_count": total,
             "vars": vars,
         });
-        mark_call_line(&mut out, frame);
+        mark_call_line(&mut out, frame, loc.as_ref());
         if in_prologue {
             let body = scope.body_start.map(|b| b.wrapping_add(bias));
             out["in_prologue"] = serde_json::json!(true);
@@ -4659,9 +4660,9 @@ fn unwind_step(
 }
 
 /// A caller frame's `frame_locals` label shows the line of the call, not the line its
-/// pc (the return address) is about to execute.
-fn mark_call_line(out: &mut serde_json::Value, frame: usize) {
-    if frame > 0 {
+/// pc (the return address) is about to execute; a label without a line has nothing to mark.
+fn mark_call_line(out: &mut serde_json::Value, frame: usize, loc: Option<&Location>) {
+    if frame > 0 && loc.is_some_and(|l| l.line.is_some()) {
         out["call_line"] = serde_json::Value::Bool(true);
     }
 }

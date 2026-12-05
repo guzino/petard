@@ -739,17 +739,23 @@ impl Resolver {
     }
 
     /// Location of backtrace frame `depth` at `pc`. A caller frame's pc is a return
-    /// address, past the call, so its line can be the next statement: the file and line
-    /// come from the call itself (pc - 1); symbol and offset stay the return address's.
+    /// address, past the call: after a call to a noreturn function it is already the next
+    /// function (or no symbol), and its line can be the next statement. So symbol, file and
+    /// line come from the call itself (pc - 1), and the offset is that of pc.
+    ///
+    /// A frame interrupted by a signal holds the faulting pc, not a return address, and
+    /// must not get pc - 1 if the unwinder ever produces one.
     pub fn locate_frame(&self, pc: u64, depth: usize) -> Option<Location> {
-        let mut loc = self.locate(pc)?;
         if depth > 0 {
             if let Some(call) = self.locate(pc.saturating_sub(1)) {
-                loc.file = call.file;
-                loc.line = call.line;
+                return Some(Location {
+                    addr: pc,
+                    offset: call.offset + 1,
+                    ..call
+                });
             }
         }
-        Some(loc)
+        self.locate(pc)
     }
 
     /// Label for `addr`, or `None` outside every mapped file.
