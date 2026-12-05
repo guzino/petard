@@ -45,7 +45,7 @@ Petard is designed specifically for engineers working on systems/low-level softw
    - **Approve**. Refused with `409` if the revision is not the latest or the files changed since it was frozen.
    - **Commit** the approved revision through a branch ref, or **Commit and Create PR** to also open the pull request (GitHub projects). These git actions are the only way an approved revision leaves Petard.
 
-Approve, reject, commit / create PR, constraint retirement, and snapshot restore are HTTP-only. The agent has no MCP tool for any of them. API: [docs/host-surface-api.md](docs/host-surface-api.md).
+Approve, reject, commit / create PR, constraint retirement, and workspace snapshot restore are HTTP-only. The agent has no MCP tool for any of them; MCP `restore_snapshot` rolls back the IR only and never touches files on disk. API: [docs/host-surface-api.md](docs/host-surface-api.md).
 
 ---
 
