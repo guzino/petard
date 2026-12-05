@@ -20,6 +20,7 @@ mod review;
 mod snapshot;
 mod surface;
 mod symbols;
+mod syscalls;
 mod target_output;
 #[cfg(test)]
 mod debug_tools_tests;
