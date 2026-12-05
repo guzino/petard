@@ -1,7 +1,7 @@
 {
   "tools": [
     {
-      "description": "Launch a binary under ptrace. Runs in the project root (or cwd); relative binary and argument paths resolve there. stdout/stderr are captured: stop results carry new output, read_output returns the tail. Sets ASAN_OPTIONS/LSAN_OPTIONS detect_leaks=0 unless env sets it (LeakSanitizer cannot run under ptrace); env_defaults lists what was set. By default continue stops once more when the process ends (kind=exiting, exit_code or signal) with memory, registers and threads still readable; the next continue reports exited/signaled. Returns pid, stop_at_exit and initial memory maps.",
+      "description": "Launch a binary under ptrace. Runs in the project root (or cwd); relative binary and argument paths resolve there. stdout/stderr are captured: stop results carry new output, read_output returns the tail. Sets ASAN_OPTIONS/LSAN_OPTIONS detect_leaks=0 unless env sets it (LeakSanitizer cannot run under ptrace); env_defaults lists what was set. ASLR is off unless aslr is true (gdb's default), so addresses repeat across launches; aslr_disabled reports the effective state, aslr_error why it differs from the request. By default continue stops once more when the process ends (kind=exiting, exit_code or signal) with memory, registers and threads still readable; the next continue reports exited/signaled. Returns pid, stop_at_exit, initial memory maps, auxv_random (AT_RANDOM bytes) and env_digest (sha256 of the sorted environment), which still vary the canary and stack position with ASLR off.",
       "inputSchema": {
         "properties": {
           "args": {
@@ -10,6 +10,11 @@
               "type": "string"
             },
             "type": "array"
+          },
+          "aslr": {
+            "default": false,
+            "description": "Randomize the stack, heap, mmap and PIE base. Default false: launched with ADDR_NO_RANDOMIZE, so addresses from an earlier run still apply",
+            "type": "boolean"
           },
           "binary": {
             "description": "Executable path inside the sandbox; relative to cwd when not absolute",
@@ -45,7 +50,7 @@
       "name": "launch"
     },
     {
-      "description": "Attach to an existing pid with ptrace. Returns pid and stop_at_exit.",
+      "description": "Attach to an existing pid with ptrace. In the default sandbox this only works for processes petard-control started (Yama ptrace_scope=1); prefer launch. Returns pid and stop_at_exit; aslr_disabled reports whether the process runs with ADDR_NO_RANDOMIZE.",
       "inputSchema": {
         "properties": {
           "pid": {
@@ -94,9 +99,16 @@
       "name": "reset"
     },
     {
-      "description": "Continue execution until next stop. Steps past a soft-BP hit before re-arming. Returns stop_reason with the stop location (symbol+off (file:line)), watchpoint old/new bytes, and target output printed since the last stop. kind=log_limit means the auto-resume cap for log/conditional hits was reached (no breakpoint fired; breakpoint_id null, no watch): call continue again.",
+      "description": "Continue execution until next stop. Steps past a soft-BP hit before re-arming. Returns stop_reason with the stop location (symbol+off (file:line)), watchpoint old/new bytes, and target output printed since the last stop. kind=log_limit means the auto-resume cap for log/conditional hits was reached (no breakpoint fired; breakpoint_id null, no watch): call continue again. Always pass timeout_ms: when it elapses the target is stopped (all threads) and handed back with kind=timeout, tid, timeout_ms, elapsed_ms and thread_summary [{tid, state, pc_location}]; stopped=false (whole target) or unstopped_tids (some threads) means they did not take the stop within 2 s (uninterruptible sleep) and still run; register and memory tools on them fail (ESRCH) until continue {timeout_ms} or stop collects the stop.",
       "inputSchema": {
-        "properties": {},
+        "properties": {
+          "timeout_ms": {
+            "description": "Stop the target and return kind=timeout after this many milliseconds. Absent: no timeout.",
+            "maximum": 600000,
+            "minimum": 10,
+            "type": "integer"
+          }
+        },
         "type": "object"
       },
       "name": "continue"
@@ -210,7 +222,7 @@
         "properties": {
           "action": {
             "default": "stop",
-            "description": "log: record each hit (thread, source line, watch old/new) and keep running; continue returns at the next real stop with a count, hit_summary groups the hits",
+            "description": "log: record each hit (thread, source line, watch old/new) and keep running; continue returns at the next real stop with a count, hit_summary groups the hits, hit_log lists them in order with timestamps",
             "enum": [
               "stop",
               "log"
@@ -223,6 +235,14 @@
               "integer",
               "string"
             ]
+          },
+          "capture": {
+            "description": "action=log only: up to 4 evaluate expressions read on the hitting thread at each logged hit, e.g. [\"rdi\", \"*(u64)(rdi+8)\", \"*(u32)(rsi+16)\"]; hit_log shows them per row as captures {expr: \"0x..\"}",
+            "items": {
+              "type": "string"
+            },
+            "maxItems": 4,
+            "type": "array"
           },
           "condition": {
             "description": "Only stop (or log) when true, evaluated on the hitting thread: `lhs OP rhs` with == != < <= > >= over registers, numbers and loads, e.g. \"rdi == 3\" or \"*(u32)(rsi+16) > 2\"",
@@ -283,11 +303,55 @@
             "default": false,
             "description": "Also list the last 10 individual hits",
             "type": "boolean"
+          },
+          "ring": {
+            "description": "Rows kept for hit_log in the current run (default 200 per launch/attach, about 256 bytes per row); older rows are evicted and counted as dropped",
+            "maximum": 100000,
+            "minimum": 1,
+            "type": "integer"
           }
         },
         "type": "object"
       },
       "name": "hit_summary"
+    },
+    {
+      "description": "Logged hits one row each, in sequence order across threads: {n, t_ns, dt_us_since_prev, tid, at, breakpoint_id, captures, old_hex/new_hex (watchpoints), held}. t_ns is CLOCK_MONOTONIC when the tracer collected the stop; held=true marks a stop collected while the threads were being stopped after another hit (its t_ns is its collection time; the hit itself happened at or before it, possibly before the previous row's). Order is the tracer's observation order: two hits racing in one all-stop round may be swapped. Page with since_n=next_n; dropped/missed report rows the ring (hit_summary ring) evicted.",
+      "inputSchema": {
+        "properties": {
+          "breakpoint_id": {
+            "description": "Only this breakpoint",
+            "type": "integer"
+          },
+          "limit": {
+            "default": 50,
+            "maximum": 1000,
+            "minimum": 1,
+            "type": "integer"
+          },
+          "previous": {
+            "default": false,
+            "description": "Read the run before the current launch/attach",
+            "type": "boolean"
+          },
+          "record": {
+            "default": false,
+            "description": "Store the returned rows as a Trace IR node (trace_node_id) linked to the active process",
+            "type": "boolean"
+          },
+          "since_n": {
+            "description": "First sequence number to return (default: the oldest kept); pass the previous next_n to page",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "tid": {
+            "description": "Only this thread",
+            "type": "integer"
+          }
+        },
+        "type": "object"
+      },
+      "name": "hit_log"
     },
     {
       "description": "DWARF layout of a struct/union/typedef in the target binary, one line per member: `+offset name: type [size]`. With addr (an address or symbol), also each member's address and current scalar value (`@0x… = v`), so a field can be read or watched by name; a pointer that lands on a symbol shows it (`= 0x… <g_pair>`). depth=N expands nested struct/union members N levels (`hdr.len`, offsets from the outer struct). For large structs pass fields to list only matching members; member_count is the full count. detail=true returns per-member objects. To change a field, use write_memory with type + field + value.",
@@ -405,6 +469,25 @@
       "name": "lookup_symbol"
     },
     {
+      "description": "Classify any address in the live target: module image (ELF section and symbol+off), [heap], the stack of which thread (sp-relative), the guard page below a stack, JIT code, anonymous memory, null page or unmapped. Returns class, a one-line summary, the containing region (perms, offset, inode, path), section, symbol and thread_stack_of.",
+      "inputSchema": {
+        "properties": {
+          "addr": {
+            "description": "Address: integer, \"0x..\" hex, symbol, symbol+off, module!symbol, file:line, or a register expression ($rsp, *(u64)$rdi)",
+            "type": [
+              "integer",
+              "string"
+            ]
+          }
+        },
+        "required": [
+          "addr"
+        ],
+        "type": "object"
+      },
+      "name": "addr_info"
+    },
+    {
       "description": "Decode x86-64 instructions in the live target (Intel syntax). addr takes an address, symbol, symbol+off, file:line or register expression ($rip); without addr it starts a few instructions before the current pc. Each instruction has addr_hex, bytes, text, symbol+offset (at), the source line where it changes, branch targets with their symbol, and the breakpoint id where one is set; breakpoint bytes are masked back to the original instruction and the current pc is flagged. Give count (default 16) or a byte range (bytes).",
       "inputSchema": {
         "properties": {
@@ -465,7 +548,7 @@
       "name": "breakpoint_limits"
     },
     {
-      "description": "Language/runtime hints (python, javascript/node, go, luajit, lua, jit_or_anon_executable, native_or_unknown) from the binary path, maps and loaded symbols, with evidence per hint and go_version for Go; lists executable anon (JIT-like) regions.",
+      "description": "Language/runtime hints (python, javascript/node, go, luajit, lua, jit_or_anon_executable, native_or_unknown) from the binary path, maps and loaded symbols, with evidence per hint and go_version for Go; lists executable anon (JIT-like) regions with how many /tmp/perf-<pid>.map entries name each, and perf_map {path, entries, bytes, truncated} or null.",
       "inputSchema": {
         "properties": {},
         "type": "object"
@@ -720,7 +803,7 @@
       "name": "select_target"
     },
     {
-      "description": "List threads for the active process (/proc/pid/task) and sync Thread IR nodes.",
+      "description": "List threads for the active process (/proc/pid/task) and sync Thread IR nodes. Each thread has state, pc, name, cpu, utime_ms/stime_ms, context switches, sig_blocked, wchan_before_stop and syscall: the syscall it was blocked in (futex op and uaddr_location, fd target) or null. Values that cannot be read are null, with the reason in unavailable.",
       "inputSchema": {
         "properties": {},
         "type": "object"

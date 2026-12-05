@@ -1771,7 +1771,9 @@ mod tests {
         ));
 
         // Same shape as MCP `continue`: the AppState lock is held across waitpid.
-        // The owner thread is the tracer and must outlive the reset (EXITKILL).
+        // The owner thread is the tracer and must outlive the reset (EXITKILL). The
+        // reset runs on another thread, which cannot resume the killed task from an exit
+        // stop, so this target has none (in the server one tracer thread does both).
         let (pid_tx, pid_rx) = tokio::sync::oneshot::channel();
         let (done_tx, done_rx) = tokio::sync::oneshot::channel();
         let (finish_tx, finish_rx) = std::sync::mpsc::channel::<()>();
@@ -1786,13 +1788,14 @@ mod tests {
                     &args,
                     &std::collections::HashMap::new(),
                     None,
-                    crate::debug::StopAtExit::Process,
+                    false,
+                    crate::debug::StopAtExit::Never,
                 )
                 .unwrap()["pid"]
                 .as_i64()
                 .unwrap() as i32;
             pid_tx.send(pid).unwrap();
-            let out = app.session.cont().map_err(|e| e.to_string());
+            let out = app.session.cont(None).map_err(|e| e.to_string());
             drop(app);
             let _ = done_tx.send(out);
             let _ = finish_rx.recv_timeout(Duration::from_secs(10));

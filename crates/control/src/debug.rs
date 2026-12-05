@@ -4,8 +4,10 @@
 //! Linux ptrace + /proc session for the target process.
 
 use crate::ir::IrGraph;
+use crate::launch_env;
 use crate::memory::{self, MemoryView};
-use crate::symbols::{CfaReg, Resolver, ScalarKind, SymbolCache};
+use crate::symbols::{CfaReg, Location, Resolver, ScalarKind, SymbolCache};
+use crate::syscalls::{self, Abi, SysRegs, SyscallCall};
 use crate::target_output::OutputCapture;
 use crate::threads::{self, Tasks};
 use anyhow::{anyhow, bail, Context, Result};
@@ -23,7 +25,7 @@ use std::os::unix::process::CommandExt;
 use std::path::Path;
 use std::process::{Command, Stdio};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct MapEntry {
@@ -58,6 +60,25 @@ pub struct StopReason {
     /// during this continue; details via `hit_summary`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub logged: Option<Value>,
+    /// `kind: "timeout"`: the `timeout_ms` the caller passed and how long the call ran.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timeout_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub elapsed_ms: Option<u64>,
+    /// `kind: "timeout"`: false when the target did not take the SIGSTOP within the
+    /// grace period (uninterruptible sleep); it is still running and the next
+    /// `continue` or `stop` waits for that stop.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stopped: Option<bool>,
+    /// `kind: "timeout"`: threads that did not take their SIGSTOP within the grace
+    /// period (uninterruptible sleep). They still run; the next `continue` or `stop`
+    /// collects them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unstopped_tids: Option<Vec<i32>>,
+    /// `kind: "timeout"`: `[{tid, state, pc_location}]` for every thread, to classify
+    /// the hang without a `select_thread` + `backtrace` per thread.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thread_summary: Option<Value>,
     /// Hint linking a crash to the debugger, e.g. a software breakpoint planted inside
     /// the faulting instruction.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -77,15 +98,122 @@ struct HitLog {
     by_site: BTreeMap<(u64, u64, i32), u64>,
     /// (breakpoint id, old hex, new hex) -> hits, for watchpoints.
     changes: BTreeMap<(u64, String, String), u64>,
-    recent: VecDeque<Value>,
+    /// The last `ring_rows()` hits in sequence order (`hit_log`, `hit_summary recent`).
+    rows: VecDeque<HitRow>,
+    /// Ring size set with `hit_summary {ring}`; 0 means `HIT_LOG_RING`.
+    ring: usize,
+    /// Rows evicted from the ring this run.
+    dropped: u64,
     /// `symbol+off (file:line)` per logged pc, resolved while the target is alive.
     labels: HashMap<u64, Option<String>>,
 }
 
-const HIT_LOG_RECENT: usize = 200;
+impl HitLog {
+    fn ring_rows(&self) -> usize {
+        if self.ring == 0 {
+            HIT_LOG_RING
+        } else {
+            self.ring
+        }
+    }
+
+    /// Shrink the ring to `ring_rows()`, counting evicted rows as dropped.
+    fn trim(&mut self) {
+        while self.rows.len() > self.ring_rows() {
+            self.rows.pop_front();
+            self.dropped += 1;
+        }
+    }
+
+    /// A fresh log for the same run, keeping its ring size.
+    fn cleared(&self) -> HitLog {
+        HitLog {
+            pid: self.pid,
+            started_by: self.started_by,
+            run: self.run,
+            ring: self.ring,
+            ..HitLog::default()
+        }
+    }
+}
+
+/// One logged hit. Compact on purpose: at most about 256 bytes with 4 captures and
+/// watch bytes, so the largest ring (`HIT_LOG_RING_MAX` rows) stays near 25 MB.
+struct HitRow {
+    n: u64,
+    /// `CLOCK_MONOTONIC` when `waitpid` returned this stop.
+    t_ns: u64,
+    /// The stop was collected while the other threads were being stopped after another
+    /// hit: `t_ns` is when it was collected, its hit happened at or before that.
+    held: bool,
+    breakpoint_id: u64,
+    tid: i32,
+    pc: u64,
+    /// Watchpoints: bytes before and after the access, hex.
+    watch: Option<Box<(String, String)>>,
+    /// The breakpoint's capture expressions and their values (`None`: unreadable).
+    captures: Option<Captures>,
+}
+
+/// Capture expressions and the values read at one hit (`None`: unreadable).
+type Captures = (Arc<[String]>, Box<[Option<u64>]>);
+
+impl HitRow {
+    fn to_json(&self, at: String) -> Value {
+        let mut row = serde_json::json!({
+            "n": self.n,
+            "t_ns": self.t_ns,
+            "tid": self.tid,
+            "at": at,
+            "breakpoint_id": self.breakpoint_id,
+        });
+        if let Some((names, values)) = &self.captures {
+            let captures: serde_json::Map<String, Value> = names
+                .iter()
+                .zip(values.iter())
+                .map(|(name, v)| {
+                    let v = match v {
+                        Some(v) => serde_json::json!(format!("0x{v:x}")),
+                        None => serde_json::json!("unreadable"),
+                    };
+                    (name.clone(), v)
+                })
+                .collect();
+            row["captures"] = Value::Object(captures);
+        }
+        if let Some(w) = &self.watch {
+            row["old_hex"] = serde_json::json!(w.0);
+            row["new_hex"] = serde_json::json!(w.1);
+        }
+        if self.held {
+            row["held"] = serde_json::json!(true);
+        }
+        row
+    }
+}
+
+/// Arguments of `hit_log`.
+pub struct HitLogQuery {
+    pub since_n: Option<u64>,
+    pub limit: usize,
+    pub tid: Option<i32>,
+    pub breakpoint_id: Option<u64>,
+    pub previous: bool,
+    pub record: bool,
+}
+
+/// Default logged-hit ring per launch/attach, and the most `hit_summary {ring}` allows.
+const HIT_LOG_RING: usize = 200;
+const HIT_LOG_RING_MAX: usize = 100_000;
+/// Capture expressions per breakpoint, and rows per `hit_log` page.
+const MAX_CAPTURES: usize = 4;
+const HIT_LOG_PAGE_MAX: usize = 1000;
 /// A logging `continue` hands back to the agent after this many hits or this long.
 const MAX_AUTO_HITS: u64 = 100_000;
 const MAX_AUTO_TIME: Duration = Duration::from_secs(120);
+/// After a `continue` deadline SIGSTOPs the target, how long to wait for that stop. A
+/// task in uninterruptible sleep only takes it when the sleep ends.
+const TIMEOUT_STOP_GRACE: Duration = Duration::from_secs(2);
 
 enum AutoResume {
     Stop,
@@ -112,6 +240,34 @@ fn check_condition_syntax(cond: &str, regs: &Value) -> Result<()> {
     crate::eval::eval_condition(cond, regs, |_, len| Ok(vec![0u8; len]))
         .map(|_| ())
         .map_err(|e| anyhow!("condition `{cond}`: {e:#}"))
+}
+
+/// `capture` of `set_breakpoint`: at most `MAX_CAPTURES` distinct, non-empty
+/// expressions, only on logging breakpoints (a stopping one can be read with `evaluate`).
+fn check_captures(capture: &[String], log: bool) -> Result<Option<Arc<[String]>>> {
+    let exprs: Vec<String> = capture
+        .iter()
+        .map(|c| c.trim().to_string())
+        .filter(|c| !c.is_empty())
+        .collect();
+    if exprs.is_empty() {
+        return Ok(None);
+    }
+    if !log {
+        bail!("capture needs action: \"log\"; at a stopping breakpoint read values with evaluate");
+    }
+    if exprs.len() > MAX_CAPTURES {
+        bail!(
+            "at most {MAX_CAPTURES} capture expressions, got {}",
+            exprs.len()
+        );
+    }
+    for (i, e) in exprs.iter().enumerate() {
+        if exprs[..i].contains(e) {
+            bail!("capture `{e}` is listed twice");
+        }
+    }
+    Ok(Some(exprs.into()))
 }
 
 /// Turn the last auto-resumed stop into a `log_limit` hand-back. That breakpoint only
@@ -234,6 +390,8 @@ struct Breakpoint {
     condition: Option<String>,
     /// `action: "log"`: record the hit and resume instead of stopping.
     log: bool,
+    /// `capture`: expressions evaluated on the hitting thread at each logged hit.
+    captures: Option<Arc<[String]>>,
 }
 
 struct TargetSlot {
@@ -246,8 +404,16 @@ struct TargetSlot {
     next_bp_id: u64,
     /// Soft-BP id (and the thread sitting on it) whose original byte is restored.
     pending_rearm: Option<(u64, i32)>,
+    /// Threads suspended in vfork whose child still shares this target's memory:
+    /// software breakpoints stay lifted until each reports `PTRACE_EVENT_VFORK_DONE`.
+    /// A thread that dies first (another thread's execve kills it without VFORK_DONE)
+    /// stops counting once it leaves `tasks`, and the next resume re-plants.
+    vforking: Vec<i32>,
     /// Every thread of the target and its ptrace state (all-stop).
     tasks: Tasks,
+    /// A `continue` timed out before the target took its SIGSTOP: the target still runs
+    /// and the next `continue` or `stop` waits for that stop instead of resuming.
+    timeout_stop_unanswered: bool,
     /// stdout/stderr of a launched target (attach has none).
     output: Option<Arc<OutputCapture>>,
     /// Environment variables `launch` set or changed (sanitizer defaults, #473).
@@ -256,14 +422,30 @@ struct TargetSlot {
     /// Exit status, tid and pc recorded at the `exiting` stop (#490), kept on the IR
     /// process node through `exited`.
     final_state: Option<Value>,
+    /// The exit stop that ends the process has been picked (reported or held): any
+    /// later exit stop is one thread's (#490).
+    process_exit_claimed: bool,
+    /// `ADDR_NO_RANDOMIZE` in the target's persona at launch/attach (#496).
+    aslr_disabled: Option<bool>,
+}
+
+impl TargetSlot {
+    /// True while a live thread waits on a vfork child that shares the memory.
+    fn int3_lifted(&self) -> bool {
+        self.vforking.iter().any(|&t| self.tasks.contains(t))
+    }
 }
 
 /// Which PTRACE_EVENT_EXIT stops `continue` reports (#490).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum StopAtExit {
-    /// The leader's exit stop: the whole process is ending.
+    /// One stop when the whole process ends: `exit_group` (and so `exit()`), a fatal
+    /// signal, or the last thread leaving. A thread that ends alone (`pthread_exit`,
+    /// the leader's too) or is killed by another thread's `exit_group` or `execve` does
+    /// not stop.
     Process,
-    /// The process stop plus one `thread_exiting` stop per ending thread.
+    /// The process stop plus one `thread_exiting` stop per thread that ends by itself
+    /// (`pthread_exit`) or by the fatal signal that ends the process.
     Threads,
     Never,
 }
@@ -291,14 +473,6 @@ impl StopAtExit {
         match self {
             StopAtExit::Never => base,
             _ => base | ptrace::Options::PTRACE_O_TRACEEXIT,
-        }
-    }
-
-    fn stops_at(self, tid: i32, leader: i32) -> bool {
-        match self {
-            StopAtExit::Process => tid == leader,
-            StopAtExit::Threads => true,
-            StopAtExit::Never => false,
         }
     }
 }
@@ -432,6 +606,8 @@ pub struct DebugSession {
     /// Logs of other live targets while another is selected, by pid: each target keeps
     /// its own counts across `select_target`.
     parked_hit_logs: HashMap<i32, HitLog>,
+    /// `CLOCK_MONOTONIC` of the stop being reported and whether it was a held one.
+    last_stop_at: (u64, bool),
 }
 
 impl DebugSession {
@@ -447,6 +623,7 @@ impl DebugSession {
             hit_log: HitLog::default(),
             previous_hit_log: None,
             parked_hit_logs: HashMap::new(),
+            last_stop_at: (0, false),
         }
     }
 
@@ -546,27 +723,59 @@ impl DebugSession {
         let resolver = self.symbols_for_threads();
         let slot = self.active_slot()?;
         let current = slot.tasks.current;
+        let entries = threads
+            .iter()
+            .map(|(tid, state)| {
+                let task = slot.tasks.get(*tid);
+                let regs = read_user_regs(Pid::from_raw(*tid));
+                let pc = regs.as_ref().ok().map(|r| r.rip);
+                let mut entry = serde_json::json!({
+                    "tid": tid,
+                    "state": state,
+                    "current": *tid == current,
+                    "traced": task.is_some(),
+                    "held_stop": task.and_then(|t| t.held.map(|h| format!("{h:?}"))),
+                    "pc": pc,
+                    "pc_location": pc.and_then(|pc| resolver.as_ref()?.label(pc)),
+                    "syscall": regs.as_ref().ok().and_then(|r| {
+                        blocked_syscall(
+                            pid.as_raw(),
+                            *tid,
+                            r,
+                            resolver.as_ref(),
+                            task.and_then(|t| t.restart_block.as_ref()),
+                        )
+                    }),
+                    "wchan_before_stop": task.and_then(|t| t.wchan_before_stop.clone()),
+                });
+                let (stats, mut unavailable) = thread_run_stats(pid.as_raw(), *tid);
+                if let Err(e) = &regs {
+                    unavailable.insert("regs".into(), Value::String(format!("{e:#}")));
+                }
+                if let Some(obj) = entry.as_object_mut() {
+                    obj.extend(stats);
+                    if !unavailable.is_empty() {
+                        obj.insert("unavailable".into(), Value::Object(unavailable));
+                    }
+                }
+                entry
+            })
+            .collect::<Vec<_>>();
+        if !process_id.is_empty() {
+            let waits: Vec<(i32, Option<&str>, Option<u64>)> = threads
+                .iter()
+                .zip(&entries)
+                .map(|((tid, _), e)| {
+                    let sc = &e["syscall"];
+                    (*tid, sc["name"].as_str(), sc["futex"]["uaddr"].as_u64())
+                })
+                .collect();
+            self.ir.note_thread_waits(&waits);
+        }
         Ok(serde_json::json!({
             "pid": pid.as_raw(),
             "current_tid": current,
-            "threads": threads
-                .iter()
-                .map(|(tid, state)| {
-                    let task = slot.tasks.get(*tid);
-                    let pc = get_user_regs(Pid::from_raw(*tid))
-                        .ok()
-                        .and_then(|r| r.get("rip").and_then(Value::as_u64));
-                    serde_json::json!({
-                        "tid": tid,
-                        "state": state,
-                        "current": *tid == current,
-                        "traced": task.is_some(),
-                        "held_stop": task.and_then(|t| t.held.map(|h| format!("{h:?}"))),
-                        "pc": pc,
-                        "pc_location": pc.and_then(|pc| resolver.as_ref()?.label(pc)),
-                    })
-                })
-                .collect::<Vec<_>>(),
+            "threads": entries,
         }))
     }
 
@@ -609,13 +818,15 @@ impl DebugSession {
     }
 
     /// Launch `binary` under ptrace in `cwd` (the project root when the caller has one).
-    /// A relative `binary` resolves against `cwd`; stdout/stderr are captured.
+    /// A relative `binary` resolves against `cwd`; stdout/stderr are captured. With
+    /// `aslr` false the target runs with `ADDR_NO_RANDOMIZE` (gdb's default).
     pub fn launch(
         &mut self,
         binary: &str,
         args: &[String],
         env: &HashMap<String, String>,
         cwd: Option<&Path>,
+        aslr: bool,
         stop_at_exit: StopAtExit,
     ) -> Result<serde_json::Value> {
         // Phase 3: allow multiple live targets; new launch becomes active.
@@ -647,13 +858,18 @@ impl DebugSession {
         if let Some(dir) = cwd {
             cmd.current_dir(dir);
         }
+        let mut persona_pipe = launch_env::PersonaPipe::new().context("persona pipe")?;
+        let report_fd = persona_pipe.child_fd();
         unsafe {
-            cmd.pre_exec(|| {
+            cmd.pre_exec(move || {
                 ptrace::traceme().map_err(|e| std::io::Error::other(e))?;
+                launch_env::apply_in_child(aslr, report_fd);
                 Ok(())
             });
         }
-        let mut child_proc = cmd.spawn().context("spawn target under ptrace")?;
+        let spawned = cmd.spawn();
+        persona_pipe.close_write();
+        let mut child_proc = spawned.context("spawn target under ptrace")?;
         let child = Pid::from_raw(child_proc.id() as i32);
         let output = OutputCapture::spawn(child_proc.stdout.take(), child_proc.stderr.take());
         // Drop Child without waiting; we own the process via ptrace.
@@ -679,12 +895,17 @@ impl DebugSession {
                     | ptrace::Options::PTRACE_O_TRACESYSGOOD
                     | ptrace::Options::PTRACE_O_TRACECLONE
                     | ptrace::Options::PTRACE_O_TRACEFORK
-                    | ptrace::Options::PTRACE_O_TRACEVFORK,
+                    | ptrace::Options::PTRACE_O_TRACEVFORK
+                    | ptrace::Options::PTRACE_O_TRACEVFORKDONE,
             ),
         )
         .context("setoptions")?;
 
         let raw = child.as_raw();
+        let persona = launch_env::read_personality(raw);
+        let aslr_fields = launch_env::aslr_report(aslr, persona, persona_pipe.failure());
+        let aslr_disabled = aslr_fields.get("aslr_disabled").and_then(Value::as_bool);
+        self.symbols.forget_process(raw);
         self.targets.insert(
             raw,
             TargetSlot {
@@ -695,11 +916,15 @@ impl DebugSession {
                 hw_slots: [None; HW_BREAKPOINT_SLOTS],
                 next_bp_id: 1,
                 pending_rearm: None,
+                vforking: Vec::new(),
                 tasks: Tasks::new(raw),
+                timeout_stop_unanswered: false,
                 output: Some(Arc::clone(&output)),
                 env_defaults: env_defaults.clone(),
                 stop_at_exit,
                 final_state: None,
+                process_exit_claimed: false,
+                aslr_disabled,
             },
         );
         self.last_output = Some((raw, output));
@@ -719,7 +944,16 @@ impl DebugSession {
             "target_count": self.targets.len(),
             "env_defaults": env_defaults,
             "stop_at_exit": stop_at_exit.name(),
+            "auxv_random": self.auxv_random(child),
+            "env_digest": launch_env::env_digest(raw),
         });
+        let mut warnings = warnings;
+        if let Some(err) = aslr_fields.get("aslr_error").and_then(Value::as_str) {
+            warnings.push(err.to_string());
+        }
+        if let Some(obj) = result.as_object_mut() {
+            obj.extend(aslr_fields);
+        }
         if !warnings.is_empty() {
             result["warnings"] = serde_json::json!(warnings);
         }
@@ -732,7 +966,7 @@ impl DebugSession {
             bail!("pid {pid} already in session; call select_target");
         }
         let child = Pid::from_raw(pid);
-        ptrace::attach(child).context("ptrace attach")?;
+        ptrace::attach(child).map_err(|e| attach_error(pid, e))?;
         let status = wait_for_stop(child).map_err(|e| {
             let _ = ptrace::detach(child, None);
             e
@@ -744,11 +978,13 @@ impl DebugSession {
             bail!("target exited during attach: {status:?}");
         }
         let options = stop_at_exit.ptrace_options(
-            ptrace::Options::PTRACE_O_EXITKILL
+            ptrace::Options::PTRACE_O_TRACEEXEC
+                | ptrace::Options::PTRACE_O_EXITKILL
                 | ptrace::Options::PTRACE_O_TRACESYSGOOD
                 | ptrace::Options::PTRACE_O_TRACECLONE
                 | ptrace::Options::PTRACE_O_TRACEFORK
-                | ptrace::Options::PTRACE_O_TRACEVFORK,
+                | ptrace::Options::PTRACE_O_TRACEVFORK
+                | ptrace::Options::PTRACE_O_TRACEVFORKDONE,
         );
         ptrace::setoptions(child, options).ok();
         // Attach the process's other threads too, or they would run untraced and die
@@ -765,10 +1001,12 @@ impl DebugSession {
                 tasks.add_stopped(tid);
             }
         }
+        let aslr_disabled = launch_env::read_personality(pid).map(launch_env::is_aslr_disabled);
         let exe = fs::read_link(format!("/proc/{pid}/exe"))
             .ok()
             .map(|p| p.to_string_lossy().to_string())
             .unwrap_or_else(|| format!("pid:{pid}"));
+        self.symbols.forget_process(pid);
         self.targets.insert(
             pid,
             TargetSlot {
@@ -779,11 +1017,15 @@ impl DebugSession {
                 hw_slots: [None; HW_BREAKPOINT_SLOTS],
                 next_bp_id: 1,
                 pending_rearm: None,
+                vforking: Vec::new(),
                 tasks,
+                timeout_stop_unanswered: false,
                 output: None,
                 env_defaults: BTreeMap::new(),
                 stop_at_exit,
                 final_state: None,
+                process_exit_claimed: false,
+                aslr_disabled,
             },
         );
         self.active_pid = Some(pid);
@@ -799,12 +1041,34 @@ impl DebugSession {
             "pid": pid,
             "active_pid": pid,
             "stop_at_exit": stop_at_exit.name(),
+            "aslr_disabled": aslr_disabled,
         }))
+    }
+
+    /// The target's `AT_RANDOM` bytes as hex, read at the exec stop.
+    fn auxv_random(&self, pid: Pid) -> Option<String> {
+        let addr = launch_env::auxv_random_addr(pid.as_raw())?;
+        let mut bytes = [0u8; 16];
+        read_proc_mem(pid, addr, &mut bytes).ok()?;
+        Some(bytes.iter().map(|b| format!("{b:02x}")).collect())
     }
 
     /// Detach from the active target (restores soft-BP bytes).
     pub fn detach(&mut self) -> Result<serde_json::Value> {
+        let mut still_running = Vec::new();
         if let Some(pid) = self.active_pid {
+            // A running thread cannot be detached: give a timed-out `continue`'s SIGSTOP a
+            // bounded chance to land first.
+            if self.timeout_stop_outstanding() {
+                let _ = self.cont_inner(Some(Instant::now() + TIMEOUT_STOP_GRACE));
+                if !self.targets.contains_key(&pid) {
+                    return Ok(serde_json::json!({ "ok": true, "active_pid": self.active_pid }));
+                }
+                if let Some(slot) = self.targets.get_mut(&pid) {
+                    still_running = slot.tasks.stoppable();
+                    slot.timeout_stop_unanswered = false;
+                }
+            }
             // Threads holding an int3 hit sit one byte into the restored instruction.
             let soft: Vec<u64> = self
                 .targets
@@ -834,15 +1098,22 @@ impl DebugSession {
                     let _ = nix::sys::signal::kill(Pid::from_raw(pid), Signal::SIGCONT);
                 }
                 for tid in slot.tasks.tids() {
-                    if tid != pid {
+                    if tid != pid && !still_running.contains(&tid) {
                         let _ = ptrace::detach(Pid::from_raw(tid), None);
                     }
                 }
             }
-            let _ = ptrace::detach(Pid::from_raw(pid), None);
+            if !still_running.contains(&pid) {
+                let _ = ptrace::detach(Pid::from_raw(pid), None);
+            }
+            detach_when_stopped(&still_running);
             self.forget_pid(pid, "detached");
         }
-        Ok(serde_json::json!({ "ok": true, "active_pid": self.active_pid }))
+        let mut out = serde_json::json!({ "ok": true, "active_pid": self.active_pid });
+        if !still_running.is_empty() {
+            out["detach_pending_tids"] = serde_json::json!(still_running);
+        }
+        Ok(out)
     }
 
     /// Kill all live targets and clear the session.
@@ -858,8 +1129,10 @@ impl DebugSession {
                 .get(&pid)
                 .map(|s| s.tasks.tids().into_iter().filter(|t| *t != pid).collect())
                 .unwrap_or_default();
+            // A process already exiting (parked at its `exiting` stop, #490) drops this
+            // SIGKILL: its tasks only end once resumed, which `reap_killed` does. The
+            // leader's death is only reported once every traced thread is reaped.
             let _ = nix::sys::signal::kill(p, Signal::SIGKILL);
-            // The leader's death is only reported once every traced thread is reaped.
             for tid in others {
                 reap_killed(Pid::from_raw(tid));
             }
@@ -874,6 +1147,12 @@ impl DebugSession {
 
     pub fn stop(&mut self) -> Result<serde_json::Value> {
         let pid = self.require_pid()?;
+        // The SIGSTOP of a timed-out `continue` is still on its way: wait (bounded) for
+        // that one instead of sending another.
+        if self.timeout_stop_outstanding() {
+            let out = self.cont(Some(TIMEOUT_STOP_GRACE))?;
+            return Ok(serde_json::json!({ "ok": true, "stop_reason": out["stop_reason"] }));
+        }
         // Between tool calls the target is always all-stopped: a SIGSTOP would stay queued
         // and a wait for it would block forever.
         if self.active_slot()?.tasks.all_stopped() {
@@ -913,21 +1192,24 @@ impl DebugSession {
         }
     }
 
-    pub fn cont(&mut self) -> Result<serde_json::Value> {
+    /// `continue`. With `timeout`, the target is stopped (all-stop) and handed back as
+    /// `kind: "timeout"` when it has not stopped by itself in time.
+    pub fn cont(&mut self, timeout: Option<Duration>) -> Result<serde_json::Value> {
         let pid = self.require_live_pid()?.as_raw();
         self.memory.resumed(pid);
-        let out = self.cont_auto(pid);
+        let out = self.cont_auto(pid, timeout);
         self.mem_settle(pid, &out);
         out
     }
 
     /// `continue`, resuming by itself past false conditions and logging breakpoints.
-    fn cont_auto(&mut self, pid: i32) -> Result<serde_json::Value> {
-        let started = std::time::Instant::now();
+    fn cont_auto(&mut self, pid: i32, timeout: Option<Duration>) -> Result<serde_json::Value> {
+        let started = Instant::now();
+        let deadline = timeout.map(|t| started + t);
         let (mut logged, mut skipped) = (0u64, 0u64);
         let mut capped: Option<(&'static str, Option<u64>)> = None;
         let mut reason = loop {
-            let reason = self.cont_inner()?;
+            let reason = self.cont_inner(deadline)?;
             match self.auto_resume(&reason)? {
                 AutoResume::Stop => break reason,
                 AutoResume::Logged => logged += 1,
@@ -952,34 +1234,138 @@ impl DebugSession {
             if let Some((cap, resumed_bp)) = capped {
                 info["cap"] = serde_json::json!(cap);
                 info["last_resumed_breakpoint_id"] = serde_json::json!(resumed_bp);
+            } else if reason.kind == "timeout" {
+                info["cap"] = serde_json::json!("timeout");
             }
             reason.logged = Some(info);
+        }
+        if reason.kind == "timeout" {
+            reason.timeout_ms = timeout.map(|t| t.as_millis() as u64);
+            reason.elapsed_ms = Some(started.elapsed().as_millis() as u64);
+            if reason.stopped.is_none() {
+                reason.thread_summary = self.thread_summary();
+            }
         }
         let reason = self.annotate_stop(reason, pid);
         Ok(serde_json::json!({ "stop_reason": reason }))
     }
 
-    fn cont_inner(&mut self) -> Result<StopReason> {
-        // Classic soft-BP: step off the restored site before re-planting int3.
-        if let Some(reason) = self.step_past_pending_rearm()? {
-            return Ok(reason);
+    /// `kind: "timeout"` for a target stopped at `tid`. Threads that did not take their
+    /// SIGSTOP in time are listed in `unstopped_tids`; the next `continue` or `stop`
+    /// collects them.
+    fn timeout_reason(&mut self, tid: i32) -> StopReason {
+        let (threads, unstopped) = match self.active_slot_mut() {
+            Ok(slot) => {
+                slot.tasks.current = tid;
+                (slot.tasks.len(), slot.tasks.stoppable())
+            }
+            Err(_) => (1, Vec::new()),
+        };
+        self.sync_ir_process("stopped");
+        StopReason {
+            kind: "timeout".into(),
+            signal: Some("SIGSTOP".into()),
+            tid: Some(tid),
+            threads: (threads > 1).then_some(threads),
+            unstopped_tids: (!unstopped.is_empty()).then_some(unstopped),
+            ..Default::default()
         }
-        let pid = self.require_live_pid()?;
-        self.apply_all_breakpoints()
-            .map_err(|e| self.escalate_gone(e))?;
-        // A second thread stopped while the first stop was being reported: report it now
-        // without resuming anything.
-        if let Some((tid, status)) = self.active_slot_mut()?.tasks.take_held() {
-            return self.report_task_stop(tid, status);
+    }
+
+    /// A timed-out `continue` left threads that had not taken their SIGSTOP: wait for
+    /// them (until `deadline`) and report the target as a timeout stop again, without
+    /// resuming anything.
+    fn finish_timeout_all_stop(&mut self, deadline: Option<Instant>) -> Result<StopReason> {
+        let tid = self.active_slot()?.tasks.current;
+        if let Some(gone) = self.stop_other_tasks(tid, deadline)? {
+            return Ok(self.process_gone_reason(gone));
         }
-        self.gate.enter(pid.as_raw());
-        if let Err(e) = self.resume_all_tasks() {
-            self.gate.leave(pid.as_raw());
-            return Err(self.escalate_gone(e));
+        Ok(self.timeout_reason(tid))
+    }
+
+    /// True when a timed-out `continue` left the target (or some of its threads) running
+    /// with a SIGSTOP still on its way.
+    fn timeout_stop_outstanding(&self) -> bool {
+        self.active_slot()
+            .is_ok_and(|s| s.timeout_stop_unanswered || !s.tasks.all_stopped())
+    }
+
+    /// `[{tid, state, pc_location}]` of every thread of the active target.
+    fn thread_summary(&mut self) -> Option<Value> {
+        let listed = self.list_threads().ok()?;
+        let summary = listed["threads"]
+            .as_array()?
+            .iter()
+            .map(|t| {
+                serde_json::json!({
+                    "tid": t["tid"],
+                    "state": t["state"],
+                    "pc_location": t["pc_location"],
+                })
+            })
+            .collect();
+        Some(Value::Array(summary))
+    }
+
+    /// Resume every thread and wait for the next stop. At `deadline` the target is sent
+    /// one SIGSTOP through the interrupt gate (stale-SIGSTOP accounting included) and
+    /// that stop is reported as `kind: "timeout"`.
+    fn cont_inner(&mut self, deadline: Option<Instant>) -> Result<StopReason> {
+        let still_running = std::mem::take(&mut self.active_slot_mut()?.timeout_stop_unanswered);
+        if !still_running && !self.active_slot()?.tasks.all_stopped() {
+            return self.finish_timeout_all_stop(deadline);
         }
+        let pid = if still_running {
+            self.require_live_pid()?
+        } else {
+            // Classic soft-BP: step off the restored site before re-planting int3.
+            if let Some(reason) = self.step_past_pending_rearm()? {
+                return Ok(reason);
+            }
+            let pid = self.require_live_pid()?;
+            self.apply_all_breakpoints()
+                .map_err(|e| self.escalate_gone(e))?;
+            // A second thread stopped while the first stop was being reported: report it
+            // now without resuming anything.
+            if let Some((tid, status)) = self.active_slot_mut()?.tasks.take_held() {
+                let seen = self
+                    .active_slot()?
+                    .tasks
+                    .get(tid)
+                    .map_or(0, |t| t.held_t_ns);
+                self.last_stop_at = (seen, true);
+                return self.report_task_stop(tid, status);
+            }
+            self.gate.enter(pid.as_raw());
+            if let Err(e) = self.resume_all_tasks() {
+                self.gate.leave(pid.as_raw());
+                return Err(self.escalate_gone(e));
+            }
+            pid
+        };
+        let mut timeout_sigstop_sent = still_running;
+        let mut deadline = deadline;
         let reason = loop {
-            let (tid, status) = match self.wait_any_task() {
-                Ok(x) => x,
+            let (tid, status) = match self.wait_any_task(deadline) {
+                Ok(Some(x)) => x,
+                Ok(None) if !timeout_sigstop_sent => {
+                    timeout_sigstop_sent = true;
+                    if let Err(e) = self.gate.interrupt() {
+                        self.gate.leave(pid.as_raw());
+                        return Err(e);
+                    }
+                    deadline = Some(Instant::now() + TIMEOUT_STOP_GRACE);
+                    continue;
+                }
+                Ok(None) => {
+                    // The gate stays armed: the stop is collected by the next call.
+                    self.active_slot_mut()?.timeout_stop_unanswered = true;
+                    break StopReason {
+                        kind: "timeout".into(),
+                        stopped: Some(false),
+                        ..Default::default()
+                    };
+                }
                 Err(e) => {
                     self.gate.leave(pid.as_raw());
                     return Err(self.escalate_gone(e));
@@ -1000,8 +1386,14 @@ impl DebugSession {
                 TaskStop::Exiting(tid) => (tid, None, false),
                 TaskStop::Stopped(tid, status) => (tid, Some(status), false),
             };
-            if let Some(gone) = self.stop_other_tasks(tid)? {
+            let timed_out = interrupted && timeout_sigstop_sent;
+            // A thread in uninterruptible sleep must not stretch a timeout without bound.
+            let all_stop_deadline = timed_out.then(|| Instant::now() + TIMEOUT_STOP_GRACE);
+            if let Some(gone) = self.stop_other_tasks(tid, all_stop_deadline)? {
                 break self.process_gone_reason(gone);
+            }
+            if timed_out {
+                break self.timeout_reason(tid);
             }
             if interrupted {
                 if let Ok(slot) = self.active_slot_mut() {
@@ -1051,15 +1443,16 @@ impl DebugSession {
             let reason = self.annotate_stop(reason, pid.as_raw());
             return Ok(serde_json::json!({ "stop_reason": reason }));
         }
-        // Stepping the leader out of its exit stop would wait on it forever: the kernel
-        // reports its exit only after every other (stopped) thread is reaped.
+        // At the process's exit stop, or the leader's own: stepping would wait forever,
+        // because the leader's end is only reported once every other (stopped) thread
+        // is reaped. Finish the exit as `continue` does instead.
         let exiting = self
             .active_slot()?
             .tasks
             .get(tid)
-            .is_some_and(|t| t.exiting);
-        if exiting && tid == pid.as_raw() {
-            let reason = self.cont_inner()?;
+            .is_some_and(|t| t.exiting && (t.group_exit || tid == pid.as_raw()));
+        if exiting {
+            let reason = self.cont_inner(None)?;
             let reason = self.annotate_stop(reason, pid.as_raw());
             return Ok(serde_json::json!({ "stop_reason": reason }));
         }
@@ -1281,8 +1674,10 @@ impl DebugSession {
             }
             kept.push(bp.id);
         }
-        for at in rewrite {
-            write_proc_mem(pid, at, &[0xCC]).map_err(|e| self.escalate_gone(e))?;
+        if !self.int3_lifted() {
+            for at in rewrite {
+                write_proc_mem(pid, at, &[0xCC]).map_err(|e| self.escalate_gone(e))?;
+            }
         }
         if !kept.is_empty() {
             self.sync_ir_breakpoints();
@@ -1314,6 +1709,7 @@ impl DebugSession {
     /// Like [`Self::set_breakpoint_kind`], with the watch length and the resolved
     /// `symbol+off (file:line)` of `addr` in the result. A software breakpoint inside an
     /// instruction is refused unless `force`; a hardware one there only warns.
+    #[allow(clippy::too_many_arguments)]
     pub fn set_breakpoint(
         &mut self,
         addr: u64,
@@ -1321,13 +1717,21 @@ impl DebugSession {
         len: Option<u8>,
         condition: Option<&str>,
         log: bool,
+        capture: &[String],
         force: bool,
     ) -> Result<serde_json::Value> {
-        if let Some(cond) = condition {
-            // Reject a malformed condition now, not at the first hit.
+        let captures = check_captures(capture, log)?;
+        if condition.is_some() || captures.is_some() {
+            // Reject a malformed condition or capture now, not at the first hit.
             let tid = self.current_tid()?;
             let regs = get_user_regs(tid).map_err(|e| self.escalate_gone(e))?;
-            check_condition_syntax(cond, &regs)?;
+            if let Some(cond) = condition {
+                check_condition_syntax(cond, &regs)?;
+            }
+            for expr in captures.iter().flat_map(|c| c.iter()) {
+                crate::eval::evaluate_expr(expr, &regs, |_, len| Ok(vec![0u8; len]))
+                    .map_err(|e| anyhow!("capture `{expr}`: {e:#}"))?;
+            }
         }
         let mut out = match kind.trim().to_ascii_lowercase().as_str() {
             k @ ("watch" | "watch_write" | "watch_rw" | "watch_readwrite") => {
@@ -1376,9 +1780,13 @@ impl DebugSession {
             if let Some(bp) = self.active_slot_mut()?.breakpoints.get_mut(&id) {
                 bp.condition = condition.map(str::to_string);
                 bp.log = log;
+                bp.captures = captures.clone();
             }
             if let Some(cond) = condition {
                 out["condition"] = serde_json::json!(cond);
+            }
+            if let Some(c) = &captures {
+                out["capture"] = serde_json::json!(c.as_ref());
             }
             if log {
                 out["action"] = serde_json::json!("log");
@@ -1506,11 +1914,11 @@ impl DebugSession {
         ) {
             return Ok(AutoResume::Stop);
         }
-        let Some((condition, log)) = self
+        let Some((condition, log, captures)) = self
             .active_slot()?
             .breakpoints
             .get(&id)
-            .map(|b| (b.condition.clone(), b.log))
+            .map(|b| (b.condition.clone(), b.log, b.captures.clone()))
         else {
             return Ok(AutoResume::Stop);
         };
@@ -1548,25 +1956,43 @@ impl DebugSession {
             let label = self.resolver().ok().and_then(|r| r.label(pc));
             self.hit_log.labels.insert(pc, label);
         }
+        // One `process_vm_readv` per load, on the hitting thread's registers.
+        let captures = captures.map(|names| {
+            let values = names
+                .iter()
+                .map(|expr| {
+                    crate::eval::evaluate_expr(expr, &regs, |a, l| {
+                        let mut buf = vec![0u8; l];
+                        read_proc_mem(tid, a, &mut buf)?;
+                        Ok(buf)
+                    })
+                    .ok()
+                    .and_then(|v| v["value"].as_u64())
+                })
+                .collect();
+            (names, values)
+        });
+        let (t_ns, held) = self.last_stop_at;
         let log = &mut self.hit_log;
         log.total += 1;
         *log.by_site.entry((id, pc, tid.as_raw())).or_default() += 1;
-        if reason.watch.is_some() {
+        let watch = reason.watch.is_some().then(|| {
             *log.changes
                 .entry((id, old.clone(), new.clone()))
                 .or_default() += 1;
-        }
-        if log.recent.len() >= HIT_LOG_RECENT {
-            log.recent.pop_front();
-        }
-        log.recent.push_back(serde_json::json!({
-            "n": log.total,
-            "breakpoint_id": id,
-            "tid": tid.as_raw(),
-            "pc": pc,
-            "old_hex": (!old.is_empty()).then_some(old),
-            "new_hex": (!new.is_empty()).then_some(new),
-        }));
+            Box::new((old, new))
+        });
+        log.rows.push_back(HitRow {
+            n: log.total,
+            t_ns,
+            held,
+            breakpoint_id: id,
+            tid: tid.as_raw(),
+            pc,
+            watch,
+            captures,
+        });
+        log.trim();
         Ok(AutoResume::Logged)
     }
 
@@ -1775,7 +2201,18 @@ impl DebugSession {
         clear: bool,
         with_recent: bool,
         previous: bool,
+        ring: Option<usize>,
     ) -> Result<serde_json::Value> {
+        if let Some(rows) = ring {
+            if previous {
+                bail!("ring sets the current run's log; the previous run no longer records");
+            }
+            if !(1..=HIT_LOG_RING_MAX).contains(&rows) {
+                bail!("ring must be 1..={HIT_LOG_RING_MAX} rows, got {rows}");
+            }
+            self.hit_log.ring = rows;
+            self.hit_log.trim();
+        }
         // The previous run's addresses may not map to today's modules (ASLR): only its
         // own labels, resolved while it was alive, describe them.
         let resolver = if previous { None } else { self.resolver().ok() };
@@ -1824,17 +2261,15 @@ impl DebugSession {
             .map(|((id, old, new), n)| serde_json::json!({ "breakpoint_id": id, "old_hex": old, "new_hex": new, "hits": n }))
             .collect();
         let recent: Vec<Value> = log
-            .recent
+            .rows
             .iter()
-            .filter(|r| r["breakpoint_id"].as_u64().is_some_and(keep))
+            .filter(|r| keep(r.breakpoint_id))
             .rev()
             .take(if with_recent { 10 } else { 0 })
             .map(|r| {
-                let mut r = r.clone();
-                if let Some(pc) = r["pc"].as_u64() {
-                    r["at"] = serde_json::json!(label(pc));
-                }
-                r
+                let mut row = r.to_json(label(r.pc).unwrap_or_else(|| format!("0x{:x}", r.pc)));
+                row["pc"] = serde_json::json!(r.pc);
+                row
             })
             .collect();
         let total: u64 = sites.iter().filter_map(|s| s["hits"].as_u64()).sum();
@@ -1847,6 +2282,7 @@ impl DebugSession {
             "sites": sites,
             "watch_changes": changes,
             "recent": recent,
+            "ring": { "rows": log.rows.len(), "max_rows": log.ring_rows(), "dropped": log.dropped },
             "cleared": clear,
         });
         if let (false, Some(prev)) = (previous, self.previous_hit_log.as_ref()) {
@@ -1862,15 +2298,132 @@ impl DebugSession {
             if previous {
                 self.previous_hit_log = None;
             } else {
-                let (pid, started_by, run) =
-                    (self.hit_log.pid, self.hit_log.started_by, self.hit_log.run);
-                self.hit_log = HitLog {
-                    pid,
-                    started_by,
-                    run,
-                    ..HitLog::default()
-                };
+                self.hit_log = self.hit_log.cleared();
             }
+        }
+        Ok(out)
+    }
+
+    /// `hit_log`: logged hits one row each, in the tracer's sequence order, from `since_n`
+    /// on. `next_n` pages on (every row exactly once); `dropped`/`missed` say what the
+    /// ring evicted. `record` stores the page as a Trace IR node.
+    pub fn hit_log(&mut self, q: HitLogQuery) -> Result<serde_json::Value> {
+        let resolver = if q.previous {
+            None
+        } else {
+            self.resolver().ok()
+        };
+        let log = if q.previous {
+            self.previous_hit_log
+                .as_ref()
+                .ok_or_else(|| anyhow!("no previous run with logged hits"))?
+        } else {
+            &self.hit_log
+        };
+        let label = |pc: u64| {
+            log.labels
+                .get(&pc)
+                .cloned()
+                .flatten()
+                .or_else(|| resolver.as_ref().and_then(|r| r.label(pc)))
+                .unwrap_or_else(|| format!("0x{pc:x}"))
+        };
+        let since = q.since_n.unwrap_or(0);
+        let limit = q.limit.clamp(1, HIT_LOG_PAGE_MAX);
+        let matches = |r: &HitRow| {
+            q.tid.is_none_or(|t| t == r.tid) && q.breakpoint_id.is_none_or(|b| b == r.breakpoint_id)
+        };
+        // Rows hold consecutive `n` from the oldest kept one: start at `since` directly,
+        // and take the gap of the first row from the matching row before it.
+        let start = log
+            .rows
+            .front()
+            .map_or(0, |r| since.saturating_sub(r.n))
+            .min(log.rows.len() as u64) as usize;
+        let mut prev_t: Option<u64> = log
+            .rows
+            .range(..start)
+            .rev()
+            .find(|r| matches(r))
+            .map(|r| r.t_ns);
+        let mut rows: Vec<Value> = Vec::new();
+        let mut more = false;
+        for r in log.rows.range(start..).filter(|r| matches(r)) {
+            if rows.len() == limit {
+                more = true;
+                break;
+            }
+            let mut row = r.to_json(label(r.pc));
+            // Signed, in case clocks of rows ever disagree with their order.
+            row["dt_us_since_prev"] = match prev_t {
+                Some(p) => {
+                    let us = (i128::from(r.t_ns) - i128::from(p)) as f64 / 1000.0;
+                    serde_json::json!((us * 10.0).round() / 10.0)
+                }
+                None => Value::Null,
+            };
+            prev_t = Some(r.t_ns);
+            rows.push(row);
+        }
+        let next_n = match rows.last() {
+            Some(last) if more => last["n"].as_u64().unwrap_or(0) + 1,
+            _ => log.total + 1,
+        };
+        let (pid, run, total, dropped, ring) =
+            (log.pid, log.run, log.total, log.dropped, log.ring_rows());
+        let oldest_n = log.rows.front().map(|r| r.n);
+        let mut out = serde_json::json!({
+            "run": if q.previous { "previous" } else { "current" },
+            "pid": pid,
+            "launch_number": run,
+            "total_hits": total,
+            "rows": rows,
+            "next_n": next_n,
+            "more": more,
+            "oldest_n": oldest_n,
+            "dropped": dropped,
+            "ring": ring,
+        });
+        // `n` never skips, so a `since_n` past the next row comes from another run (a
+        // relaunch or attach restarted the log) or a cleared log. Not clamped: say so.
+        if since > total + 1 {
+            out["note"] = serde_json::json!(format!(
+                "since_n {since} is past this run's last row (n={total}, launch_number {run}): the log restarted (new launch/attach, or hit_summary clear) or no hits are that new; page this run from since_n=0, or continue from next_n={}",
+                total + 1
+            ));
+        }
+        // Rows the caller asked for that the ring no longer has.
+        let first_kept = oldest_n.unwrap_or(total + 1);
+        if dropped > 0 && since < first_kept {
+            let missed = first_kept - since.max(1);
+            out["missed"] = serde_json::json!(missed);
+            out["note"] = serde_json::json!(format!(
+                "{missed} earlier rows (before any filter) were evicted from the {ring}-row ring; raise it with hit_summary {{ring}} before the run"
+            ));
+        }
+        if q.record {
+            let (Some(first), Some(last)) = (
+                out["rows"].as_array().and_then(|r| r.first()),
+                out["rows"].as_array().and_then(|r| r.last()),
+            ) else {
+                bail!("nothing to record: no rows in this window");
+            };
+            let (a, b) = (
+                first["n"].as_u64().unwrap_or(0),
+                last["n"].as_u64().unwrap_or(0),
+            );
+            let pid = pid.unwrap_or(0);
+            let key = format!("hit_log:pid{pid}:run{run}:n{a}-{b}");
+            let summary = format!(
+                "{} logged hits n={a}..{b} (pid {pid}, launch {run})",
+                out["rows"].as_array().map_or(0, Vec::len)
+            );
+            let events = out["rows"].clone();
+            let (node, _) = self
+                .ir
+                .record_trace(&key, &summary, Some(events), None)
+                .map_err(|e| anyhow!(e))?;
+            out["trace_node_id"] = serde_json::json!(node);
         }
         Ok(out)
     }
@@ -1924,6 +2477,7 @@ impl DebugSession {
                 last_bytes: current.clone(),
                 condition: None,
                 log: false,
+                captures: None,
             },
         );
         self.sync_ir_breakpoints();
@@ -1940,11 +2494,16 @@ impl DebugSession {
 
     /// Symbols and line tables for the active target's mapped files.
     fn resolver(&mut self) -> Result<Resolver> {
+        Ok(self.regions_and_resolver()?.1)
+    }
+
+    fn regions_and_resolver(&mut self) -> Result<(Vec<memory::MemRegion>, Resolver)> {
         let slot = self.active_slot()?;
         let pid = slot.pid.as_raw();
         let binary = slot.binary.clone();
         let regions = memory::read_regions(pid)?;
-        Ok(self.symbols.resolver(&regions, binary.as_deref()))
+        let resolver = self.symbols.resolver(pid, &regions, binary.as_deref());
+        Ok((regions, resolver))
     }
 
     /// Address argument → runtime address: an integer, or a string holding a number,
@@ -1998,6 +2557,53 @@ impl DebugSession {
             "matches": matches,
             "modules": resolver.module_count(),
         }))
+    }
+
+    /// `addr_info` (#455): classify any address as module image (section and symbol),
+    /// heap, a thread's stack, a guard page, JIT, anonymous, null page or unmapped.
+    pub fn addr_info(&mut self, addr: u64) -> Result<serde_json::Value> {
+        Ok(serde_json::to_value(self.addr_class(addr)?)?)
+    }
+
+    fn addr_class(&mut self, addr: u64) -> Result<memory::classify::AddrClass> {
+        self.require_live_pid()?;
+        let (regions, resolver) = self
+            .regions_and_resolver()
+            .map_err(|e| self.escalate_gone(e))?;
+        self.classify_with(addr, &regions, &resolver)
+    }
+
+    fn classify_with(
+        &self,
+        addr: u64,
+        regions: &[memory::MemRegion],
+        resolver: &Resolver,
+    ) -> Result<memory::classify::AddrClass> {
+        let slot = self.active_slot()?;
+        let stacks: Vec<memory::classify::ThreadStack> = slot
+            .tasks
+            .tids()
+            .into_iter()
+            .filter_map(|tid| {
+                let regs = get_user_regs(Pid::from_raw(tid)).ok()?;
+                Some(memory::classify::ThreadStack {
+                    tid,
+                    sp: regs.get("rsp")?.as_u64()?,
+                    tcb: regs.get("fs_base").and_then(Value::as_u64).unwrap_or(0),
+                })
+            })
+            .collect();
+        let threads = memory::classify::Threads {
+            stacks: &stacks,
+            stack_cap: stack_rlimit(slot.pid.as_raw())
+                .unwrap_or(memory::classify::DEFAULT_STACK_CAP),
+        };
+        Ok(memory::classify::classify(
+            addr,
+            regions,
+            Some(resolver),
+            &threads,
+        ))
     }
 
     /// `disassemble` (#311): decode `count` instructions from `addr`, or every instruction in
@@ -2318,15 +2924,16 @@ impl DebugSession {
             Ok(scope) => scope,
             // A frame in a library without DWARF (libc's start code): name it, list nothing.
             Err(e) => {
+                let loc = resolver.locate_frame(pc, frame);
                 let mut out = serde_json::json!({
                     "frame": frame,
                     "pc_hex": format!("0x{pc:x}"),
-                    "label": resolver.locate_frame(pc, frame).map(|l| l.label()),
+                    "label": loc.as_ref().map(|l| l.label()),
                     "var_count": 0,
                     "vars": [],
                     "note": format!("no variables: {e:#}"),
                 });
-                mark_call_line(&mut out, frame);
+                mark_call_line(&mut out, frame, loc.as_ref());
                 return Ok(out);
             }
         };
@@ -2479,7 +3086,7 @@ impl DebugSession {
             "var_count": total,
             "vars": vars,
         });
-        mark_call_line(&mut out, frame);
+        mark_call_line(&mut out, frame, loc.as_ref());
         if in_prologue {
             let body = scope.body_start.map(|b| b.wrapping_add(bias));
             out["in_prologue"] = serde_json::json!(true);
@@ -2531,7 +3138,7 @@ impl DebugSession {
     fn annotate_stop(&mut self, mut reason: StopReason, pid: i32) -> StopReason {
         let gone = matches!(reason.kind.as_str(), "exited" | "signaled");
         if !gone && self.targets.contains_key(&pid) {
-            if let Ok(resolver) = self.resolver() {
+            if let Ok((regions, resolver)) = self.regions_and_resolver() {
                 let tid = self.current_tid().unwrap_or(Pid::from_raw(pid));
                 let rip = get_user_regs(tid)
                     .ok()
@@ -2544,8 +3151,15 @@ impl DebugSession {
                         // instruction that made it, so its line is the writer's line.
                         w["writer_location"] = serde_json::json!(resolver.label(pc - 1));
                     }
-                    if let Some(addr) = w["addr"].as_u64() {
-                        w["addr_location"] = serde_json::json!(resolver.label(addr));
+                }
+                // Heap and stack addresses have no symbol: fall back to the region summary.
+                let watched = reason.watch.as_ref().and_then(|w| w["addr"].as_u64());
+                if let Some(addr) = watched {
+                    let location = resolver.label(addr).or_else(|| {
+                        Some(self.classify_with(addr, &regions, &resolver).ok()?.summary)
+                    });
+                    if let Some(w) = reason.watch.as_mut() {
+                        w["addr_location"] = serde_json::json!(location);
                     }
                 }
             }
@@ -2567,7 +3181,10 @@ impl DebugSession {
             "software" | "soft" | "" => {
                 let mut original = [0u8; 1];
                 read_proc_mem(pid, addr, &mut original).map_err(|e| self.escalate_gone(e))?;
-                write_proc_mem(pid, addr, &[0xCCu8]).map_err(|e| self.escalate_gone(e))?;
+                // While a vfork child shares the memory, `end_vfork` plants it.
+                if !self.int3_lifted() {
+                    write_proc_mem(pid, addr, &[0xCCu8]).map_err(|e| self.escalate_gone(e))?;
+                }
                 let slot = self.active_slot_mut()?;
                 let id = slot.next_bp_id;
                 slot.next_bp_id += 1;
@@ -2584,6 +3201,7 @@ impl DebugSession {
                         last_bytes: None,
                         condition: None,
                         log: false,
+                        captures: None,
                     },
                 );
                 self.sync_ir_breakpoints();
@@ -2620,6 +3238,7 @@ impl DebugSession {
                         last_bytes: None,
                         condition: None,
                         log: false,
+                        captures: None,
                     },
                 );
                 self.sync_ir_breakpoints();
@@ -2845,6 +3464,9 @@ impl DebugSession {
                     "end_hex": format!("0x{:x}", m.end),
                     "perms": m.perms,
                     "path": m.path,
+                    "perf_map_entries": resolver
+                        .as_ref()
+                        .map_or(0, |r| r.perf_map_entries_in(m.start, m.end)),
                 });
                 if luajit && m.perms.starts_with("r-x") {
                     region["tag"] = "luajit_mcode_candidate".into();
@@ -2852,6 +3474,16 @@ impl DebugSession {
                 region
             })
             .collect();
+        let perf_map = resolver.as_ref().and_then(|r| r.perf_map_summary());
+        let mut notes = vec![
+            "Executable anonymous maps often hold JIT/dynamic code",
+            "Software breakpoints in JIT regions can be invalidated on recompile; prefer hardware breakpoints or re-plant after codegen",
+        ];
+        if perf_map.is_none() && !jit_regions.is_empty() {
+            notes.push(
+                "No /tmp/perf-<pid>.map names this JIT code; enable one with PYTHONPERFSUPPORT=1 or python -X perf, node --perf-basic-prof, LuaJIT built with XCFLAGS=-DLUAJIT_USE_PERFTOOLS, or HotSpot jcmd <pid> Compiler.perfmap",
+            );
+        }
         let process_id = self.ir.process_node_id();
         if let Some(ref pid_node) = process_id {
             self.ir
@@ -2871,10 +3503,8 @@ impl DebugSession {
             "evidence": evidence,
             "jit_like_executable_anon": jit_regions.len(),
             "jit_regions": jit_regions,
-            "notes": [
-                "Executable anonymous maps often hold JIT/dynamic code",
-                "Software breakpoints in JIT regions can be invalidated on recompile; prefer hardware breakpoints or re-plant after codegen",
-            ],
+            "perf_map": perf_map,
+            "notes": notes,
         });
         if let Some(v) = go_version {
             out["go_version"] = v.into();
@@ -2939,6 +3569,7 @@ impl DebugSession {
         self.ir_set_process(pid, state, "session_clear");
         self.memory.gone(pid, state, None);
         self.gate.forget(pid);
+        self.symbols.forget_process(pid);
         self.targets.remove(&pid);
         if self.active_pid == Some(pid) {
             self.active_pid = self.targets.keys().next().copied();
@@ -2969,6 +3600,7 @@ impl DebugSession {
         }
         self.memory.gone(pid.as_raw(), state, exit_code);
         self.gate.forget(pid.as_raw());
+        self.symbols.forget_process(pid.as_raw());
         self.targets.remove(&pid.as_raw());
         if self.active_pid == Some(pid.as_raw()) {
             self.active_pid = self.targets.keys().next().copied();
@@ -2989,9 +3621,9 @@ impl DebugSession {
     }
 
     /// Upsert the IR process node for `pid`, keeping what `launch` recorded on it
-    /// (`env_defaults`) so the evidence survives later state changes.
+    /// (`env_defaults`, `aslr_disabled`) so the evidence survives later state changes.
     fn ir_set_process(&mut self, pid: i32, state: &str, source: &str) -> String {
-        let (binary, args, env_defaults, final_state) = self
+        let (binary, args, env_defaults, aslr_disabled, final_state) = self
             .targets
             .get(&pid)
             .map(|t| {
@@ -3000,6 +3632,7 @@ impl DebugSession {
                     binary,
                     t.args.clone(),
                     t.env_defaults.clone(),
+                    t.aslr_disabled,
                     t.final_state.clone(),
                 )
             })
@@ -3009,6 +3642,10 @@ impl DebugSession {
             if !env_defaults.is_empty() {
                 node.props
                     .insert("env_defaults".into(), serde_json::json!(env_defaults));
+            }
+            if let Some(disabled) = aslr_disabled {
+                node.props
+                    .insert("aslr_disabled".into(), serde_json::json!(disabled));
             }
             if let Some(final_state) = final_state {
                 node.props.insert("final_state".into(), final_state);
@@ -3063,11 +3700,11 @@ impl DebugSession {
         if !self.targets.contains_key(&pid) {
             return;
         }
-        let reason = out
-            .as_ref()
-            .ok()
-            .and_then(|v| v["stop_reason"]["kind"].as_str())
-            .unwrap_or("error");
+        let stop = out.as_ref().ok().map(|v| &v["stop_reason"]);
+        if stop.is_some_and(|r| r["stopped"] == false) {
+            return;
+        }
+        let reason = stop.and_then(|r| r["kind"].as_str()).unwrap_or("error");
         self.mem_stopped(pid, reason);
     }
 
@@ -3089,11 +3726,20 @@ impl DebugSession {
         }
     }
 
+    /// True while a vfork child shares the target's memory: software breakpoints are
+    /// lifted and must not be planted until `end_vfork`, or the child runs into them.
+    fn int3_lifted(&self) -> bool {
+        self.active_slot()
+            .map(TargetSlot::int3_lifted)
+            .unwrap_or(false)
+    }
+
     fn apply_all_breakpoints(&self) -> Result<()> {
         let slot = self.active_slot()?;
         let pid = slot.pid;
+        let lifted = slot.int3_lifted();
         for bp in slot.breakpoints.values() {
-            if bp.enabled && matches!(bp.kind, BreakpointKind::Software) {
+            if bp.enabled && !lifted && matches!(bp.kind, BreakpointKind::Software) {
                 write_proc_mem(pid, bp.addr, &[0xCCu8])?;
             }
         }
@@ -3119,7 +3765,7 @@ impl DebugSession {
             let original = bp.original.unwrap_or(0x90);
             if bp.addr == rip {
                 write_proc_mem(pid, bp.addr, &[original])?;
-            } else {
+            } else if !slot.int3_lifted() {
                 write_proc_mem(pid, bp.addr, &[0xCCu8])?;
             }
         }
@@ -3153,7 +3799,9 @@ impl DebugSession {
         write_proc_mem(pid, addr, &[original]).map_err(|e| self.escalate_gone(e))?;
         if !self.active_slot()?.tasks.contains(tid) {
             // The thread that hit it is gone; just re-plant.
-            write_proc_mem(pid, addr, &[0xCCu8]).map_err(|e| self.escalate_gone(e))?;
+            if !self.int3_lifted() {
+                write_proc_mem(pid, addr, &[0xCCu8]).map_err(|e| self.escalate_gone(e))?;
+            }
             return Ok(None);
         }
         // A signal queued for the thread is taken on this step, before the instruction
@@ -3193,7 +3841,7 @@ impl DebugSession {
                 break;
             };
             if threads::report_during_step_off(sig) && t.held.is_none() {
-                t.held = Some(status);
+                t.hold(status);
             } else if threads::pass_silently(sig) && later.is_none() {
                 later = Some(sig);
             } else {
@@ -3220,7 +3868,7 @@ impl DebugSession {
                 // reported, anything else is delivered on resume.
                 if let Some(t) = self.active_slot_mut()?.tasks.get_mut(tid) {
                     if threads::report_during_step_off(sig) && t.held.is_none() {
-                        t.held = Some(status);
+                        t.hold(status);
                     } else if let Some(d) = threads::deliverable(sig) {
                         if let Some(prev) = later.replace(d) {
                             tracing::warn!(
@@ -3241,18 +3889,29 @@ impl DebugSession {
             }
         }
         if let Ok(slot) = self.active_slot_mut() {
+            let lifted = slot.int3_lifted();
             if let Some(bp) = slot.breakpoints.get_mut(&bp_id) {
                 bp.enabled = true;
                 // A thread that ran `exit_group` took the whole process with it.
-                if let Err(e) = write_proc_mem(pid, bp.addr, &[0xCCu8]) {
-                    if is_esrch_anyhow(&e) {
-                        return Ok(Some(self.reap_dying_group(pid, status)));
+                if !lifted {
+                    if let Err(e) = write_proc_mem(pid, bp.addr, &[0xCCu8]) {
+                        if is_esrch_anyhow(&e) {
+                            return Ok(Some(self.reap_dying_group(pid, status)));
+                        }
+                        return Err(self.escalate_gone(e));
                     }
-                    return Err(self.escalate_gone(e));
                 }
             }
         }
         self.sync_ir_breakpoints();
+        // The stepped instruction was `exit_group` (or ended the last thread): report
+        // the exit stop instead of resuming past it (#490).
+        if matches!(
+            status,
+            WaitStatus::PtraceEvent(_, _, libc::PTRACE_EVENT_EXIT)
+        ) {
+            return self.report_task_stop(tid, status).map(Some);
+        }
         Ok(None)
     }
 
@@ -3316,7 +3975,8 @@ impl DebugSession {
                 .get_mut(&bp_id)
                 .map(|bp| bp.enabled = true)
                 .is_some();
-        if rearm {
+        // While a vfork child shares the memory, `end_vfork` plants it.
+        if rearm && !slot.int3_lifted() {
             write_proc_mem(pid, addr, &[0xCCu8]).map_err(|e| self.escalate_gone(e))?;
         }
         self.sync_ir_breakpoints();
@@ -3330,8 +3990,14 @@ impl DebugSession {
     }
 
     /// Resume every stopped task of the active target, delivering pending real signals.
+    /// The leader goes last: once it runs it may `exit_group` straight away, and every
+    /// thread still stopped then is killed before it is resumed.
     fn resume_all_tasks(&mut self) -> Result<()> {
-        let tids = self.active_slot()?.tasks.tids();
+        let leader = self.active_slot()?.pid.as_raw();
+        let mut tids = self.active_slot()?.tasks.tids();
+        // Stable sort on a bool key: `false` (every other thread) before `true` (the
+        // leader), the others keeping their order.
+        tids.sort_by_key(|tid| *tid == leader);
         for tid in tids {
             if self
                 .active_slot()?
@@ -3345,8 +4011,23 @@ impl DebugSession {
         Ok(())
     }
 
+    /// Before `tid` resumes: remember the call its stop interrupted with
+    /// `-ERESTART_RESTARTBLOCK`, so a later stop inside `restart_syscall` can name it.
+    fn note_restart_block(&mut self, tid: i32) {
+        let Ok(slot) = self.active_slot_mut() else {
+            return;
+        };
+        let Some(task) = slot.tasks.get_mut(tid) else {
+            return;
+        };
+        task.restart_block = read_user_regs(Pid::from_raw(tid)).ok().and_then(|regs| {
+            let interrupted = interrupted_syscall_of(tid, &regs, task.restart_block.as_ref());
+            syscalls::restart_block_after_resume(interrupted.as_ref())
+        });
+    }
+
     fn resume_task(&mut self, tid: i32) -> Result<()> {
-        let leader = self.active_slot()?.pid.as_raw();
+        self.note_restart_block(tid);
         let sig = {
             let task = self
                 .active_slot_mut()?
@@ -3354,15 +4035,17 @@ impl DebugSession {
                 .get_mut(tid)
                 .ok_or_else(|| anyhow!("unknown thread {tid}"))?;
             task.stopped = false;
+            task.wchan_before_stop = None;
             task.deliver.take()
         };
         match ptrace::cont(Pid::from_raw(tid), sig) {
             Ok(()) => Ok(()),
-            // A non-leader thread can vanish between its stop and our resume.
-            Err(Errno::ESRCH) if tid != leader => {
-                self.active_slot_mut()?.tasks.remove(tid);
-                Ok(())
-            }
+            // The thread was killed (another thread ran `exit_group`, or a fatal signal)
+            // while in its ptrace stop. It is not gone: it becomes a zombie only we can
+            // reap, and the leader's exit is not reported until it is. Keep it as running
+            // so `wait_any_task` reaps it; that wait drops a non-leader on ECHILD if it
+            // really is gone (ECHILD on the leader is an error).
+            Err(Errno::ESRCH) => Ok(()),
             Err(e) => Err(anyhow!("PTRACE_CONT {tid}: {e}")),
         }
     }
@@ -3370,7 +4053,8 @@ impl DebugSession {
     /// Wait until any running task of the active target reports. Each task is polled
     /// with a non-blocking `__WALL` wait: a blocking wait on one task would never see
     /// the others (and would deadlock on a leader whose threads are unreaped zombies).
-    fn wait_any_task(&mut self) -> Result<(i32, WaitStatus)> {
+    /// Returns `None` once `deadline` has passed with no report.
+    fn wait_any_task(&mut self, deadline: Option<Instant>) -> Result<Option<(i32, WaitStatus)>> {
         let mut nap = Duration::from_micros(100);
         loop {
             let slot = self.active_slot()?;
@@ -3386,18 +4070,22 @@ impl DebugSession {
                 ) {
                     Ok(WaitStatus::StillAlive) | Err(Errno::EINTR) => {}
                     Ok(status) => {
+                        self.last_stop_at = (threads::monotonic_ns(), false);
                         if !matches!(status, WaitStatus::Exited(..) | WaitStatus::Signaled(..)) {
                             if let Some(t) = self.active_slot_mut()?.tasks.get_mut(tid) {
                                 t.stopped = true;
                             }
                         }
-                        return Ok((tid, status));
+                        return Ok(Some((tid, status)));
                     }
                     Err(Errno::ECHILD) if tid != leader => {
                         self.active_slot_mut()?.tasks.remove(tid);
                     }
                     Err(e) => return Err(anyhow!("waitpid {tid}: {e} (ESRCH)")),
                 }
+            }
+            if deadline.is_some_and(|d| Instant::now() >= d) {
+                return Ok(None);
             }
             std::thread::sleep(nap);
             nap = (nap * 2).min(Duration::from_millis(5));
@@ -3418,10 +4106,7 @@ impl DebugSession {
                 Ok(None)
             }
             WaitStatus::PtraceEvent(_, _, event) => {
-                self.track_ptrace_event(tid, event);
-                if event == libc::PTRACE_EVENT_EXIT
-                    && self.active_slot()?.stop_at_exit.stops_at(tid, leader)
-                {
+                if self.track_ptrace_event(tid, event) {
                     return Ok(Some(TaskStop::Exiting(tid)));
                 }
                 self.resume_task(tid)?;
@@ -3477,31 +4162,152 @@ impl DebugSession {
         }
     }
 
-    /// New threads join the task table; forked children are let go. An exiting task
-    /// never takes a SIGSTOP we queued, so it no longer counts as pending.
-    fn track_ptrace_event(&mut self, tid: i32, event: i32) {
+    /// New threads join the task table; forked children are let go. Returns true for
+    /// an exit stop `stop_at_exit` asks to report (`note_exit_stop`).
+    fn track_ptrace_event(&mut self, tid: i32, event: i32) -> bool {
         let new_task = || ptrace::getevent(Pid::from_raw(tid)).ok().map(|v| v as i32);
         if event == libc::PTRACE_EVENT_EXIT {
-            if let Some(t) = self
-                .active_slot_mut()
-                .ok()
-                .and_then(|s| s.tasks.get_mut(tid))
-            {
-                t.sigstop_pending = false;
-            }
+            return self.note_exit_stop(tid);
         } else if event == libc::PTRACE_EVENT_CLONE {
             if let (Some(child), Ok(slot)) = (new_task(), self.active_slot_mut()) {
                 slot.tasks.add_new_thread(child);
             }
-        } else if event == libc::PTRACE_EVENT_FORK || event == libc::PTRACE_EVENT_VFORK {
+        } else if event == libc::PTRACE_EVENT_FORK {
             if let Some(child) = new_task() {
                 self.release_fork_child(child);
+            }
+        } else if event == libc::PTRACE_EVENT_VFORK {
+            if let Some(child) = new_task() {
+                self.release_vfork_child(tid, child);
+            }
+        } else if event == libc::PTRACE_EVENT_VFORK_DONE {
+            self.end_vfork(tid);
+        } else if event == libc::PTRACE_EVENT_EXEC {
+            // execve killed every other thread, including any waiting on a vfork
+            // child (they never report VFORK_DONE), and the exec'ing thread took the
+            // leader's tid, so a bare tid in `vforking` can look alive. No vfork child
+            // shares the new image: nothing is lifted any more. The leader's tid now
+            // names the exec'ing thread, alive whatever exit stop the old leader made.
+            if let Ok(slot) = self.active_slot_mut() {
+                slot.vforking.clear();
+                let leader = slot.pid.as_raw();
+                if let Some(t) = slot.tasks.get_mut(leader) {
+                    t.exit_seen = false;
+                    t.exiting = false;
+                    t.group_exit = false;
+                }
+            }
+        }
+        false
+    }
+
+    /// `tid` is in its PTRACE_EVENT_EXIT stop. Works out whether this exit ends the
+    /// whole process: a fatal signal (the exit status says so), `exit_group` (the
+    /// syscall the task is in), or the last live thread leaving. A thread in plain
+    /// `exit` ends alone (`pthread_exit`, the leader's included: it stays a zombie);
+    /// any other exit is a thread killed by another's `exit_group` (that thread makes
+    /// the process stop) or by an `execve` in another thread (no process exit at all).
+    /// Only the first exit that ends the process is the `exiting` stop. Returns true
+    /// when `stop_at_exit` asks to report this one.
+    fn note_exit_stop(&mut self, tid: i32) -> bool {
+        let tp = Pid::from_raw(tid);
+        let status = ptrace::getevent(tp).map(|v| v as i32).unwrap_or(0);
+        let syscall = read_user_regs(tp).ok().map(|r| r.orig_rax as i64);
+        let Ok(slot) = self.active_slot_mut() else {
+            return false;
+        };
+        let last_thread = slot
+            .tasks
+            .tids()
+            .into_iter()
+            .filter(|t| *t != tid)
+            .all(|t| slot.tasks.get(t).is_some_and(|x| x.exit_seen));
+        let signaled = libc::WIFSIGNALED(status);
+        let ends_process =
+            signaled || syscall == Some(libc::SYS_exit_group) || last_thread;
+        let own_exit = syscall == Some(libc::SYS_exit);
+        let group_exit = ends_process && !slot.process_exit_claimed;
+        let report = match slot.stop_at_exit {
+            StopAtExit::Process => group_exit,
+            StopAtExit::Threads => ends_process || own_exit,
+            StopAtExit::Never => false,
+        };
+        if report && group_exit {
+            slot.process_exit_claimed = true;
+        }
+        if let Some(t) = slot.tasks.get_mut(tid) {
+            // An exiting task never takes a SIGSTOP we queued.
+            t.sigstop_pending = false;
+            t.exit_seen = true;
+            t.group_exit = report && group_exit;
+        }
+        report
+    }
+
+    /// A vfork child (`vfork`, and `posix_spawn`, which glibc's `system` and `popen`
+    /// use) runs in the parent's memory until it execs or exits, so its int3 bytes are
+    /// the parent's. Lift every software breakpoint so the child cannot trap on one,
+    /// let the child go, and re-plant at `PTRACE_EVENT_VFORK_DONE` (`end_vfork`). The
+    /// kernel keeps the vforking thread suspended meanwhile; other threads of the
+    /// parent run without software breakpoints for that short window, as under gdb,
+    /// and nothing plants int3 until then (`int3_lifted`).
+    ///
+    /// Writes go through the stopped child: the leader may be running when another
+    /// thread vforks, and `PTRACE_POKEDATA` (needed for read-only text) only works on a
+    /// task in a ptrace stop.
+    fn release_vfork_child(&mut self, tid: i32, child: i32) {
+        let c = Pid::from_raw(child);
+        let _ = waitpid(c, Some(WaitPidFlag::__WALL));
+        if let Ok(slot) = self.active_slot_mut() {
+            for bp in slot.breakpoints.values() {
+                if let Some(original) = bp.original {
+                    if let Err(e) = write_proc_mem(c, bp.addr, &[original]) {
+                        tracing::warn!(addr = bp.addr, "lift for vfork child: {e:#}");
+                    }
+                }
+                if let Some(hw) = bp.hw_slot {
+                    let _ = clear_hw_breakpoint(c, hw);
+                }
+            }
+            let tasks = &slot.tasks;
+            slot.vforking.retain(|&t| tasks.contains(t));
+            slot.vforking.push(tid);
+        }
+        let _ = ptrace::detach(c, None);
+    }
+
+    /// The vfork child exec'd or exited: once no vfork child shares the memory any
+    /// more, put int3 back on every enabled software breakpoint. The one being stepped
+    /// off (`pending_rearm`) keeps its original byte; the step-off re-plants it. Writes
+    /// go through `tid`, the vforking thread, which is in its VFORK_DONE ptrace stop.
+    fn end_vfork(&mut self, tid: i32) {
+        let Ok(slot) = self.active_slot_mut() else {
+            return;
+        };
+        let Some(at) = slot.vforking.iter().position(|&t| t == tid) else {
+            return;
+        };
+        slot.vforking.remove(at);
+        if slot.int3_lifted() {
+            return;
+        }
+        let t = Pid::from_raw(tid);
+        let stepping_off = slot.pending_rearm.map(|(id, _)| id);
+        for bp in slot.breakpoints.values() {
+            if bp.enabled
+                && matches!(bp.kind, BreakpointKind::Software)
+                && Some(bp.id) != stepping_off
+            {
+                if let Err(e) = write_proc_mem(t, bp.addr, &[0xCCu8]) {
+                    tracing::warn!(addr = bp.addr, "re-plant after vfork: {e:#}");
+                }
             }
         }
     }
 
-    /// A forked child starts traced (PTRACE_O_TRACEFORK) with a copy of our int3 bytes
-    /// and debug registers. Put the original bytes back and detach so it runs normally.
+    /// A forked child starts traced (PTRACE_O_TRACEFORK) with its own copy of our int3
+    /// bytes and debug registers. Put the original bytes back and detach so it runs
+    /// normally. Not for vfork children, which share the parent's memory.
     fn release_fork_child(&mut self, child: i32) {
         let c = Pid::from_raw(child);
         let _ = waitpid(c, Some(WaitPidFlag::__WALL));
@@ -3521,12 +4327,20 @@ impl DebugSession {
     /// SIGSTOP every other running task and wait until each is in a ptrace stop. A task
     /// that stops for another reason first (a breakpoint in a second thread) keeps that
     /// stop in `held`. Returns the leader's exit status if the process died meanwhile.
-    fn stop_other_tasks(&mut self, except: i32) -> Result<Option<WaitStatus>> {
+    /// With `deadline`, gives up then and leaves the threads that have not stopped
+    /// running (with their SIGSTOP pending); the caller checks `tasks.all_stopped()`.
+    fn stop_other_tasks(
+        &mut self,
+        except: i32,
+        deadline: Option<Instant>,
+    ) -> Result<Option<WaitStatus>> {
         let leader = self.active_slot()?.pid.as_raw();
+        // A task dying past its exit stop takes no SIGSTOP: it is neither signalled
+        // nor waited for here, and `wait_any_task` reaps it later.
         let to_signal: Vec<i32> = {
             let tasks = &self.active_slot()?.tasks;
             tasks
-                .running()
+                .stoppable()
                 .into_iter()
                 .filter(|tid| {
                     *tid != except
@@ -3537,14 +4351,21 @@ impl DebugSession {
                 .collect()
         };
         for tid in to_signal {
+            let wchan = read_wchan(leader, tid);
             let r = unsafe { libc::syscall(libc::SYS_tgkill, leader, tid, libc::SIGSTOP) };
+            let failed = (r != 0).then(Errno::last);
             let slot = self.active_slot_mut()?;
-            if r == 0 {
-                if let Some(t) = slot.tasks.get_mut(tid) {
-                    t.sigstop_pending = true;
+            match failed {
+                None => {
+                    if let Some(t) = slot.tasks.get_mut(tid) {
+                        t.sigstop_pending = true;
+                        t.wchan_before_stop = wchan;
+                    }
                 }
-            } else {
-                slot.tasks.remove(tid);
+                // Exiting: it stays running, so the wait below reaps it (or drops it on
+                // ECHILD). Dropping it unreaped would hide the leader's exit.
+                Some(Errno::ESRCH) => {}
+                Some(_) => slot.tasks.remove(tid),
             }
         }
         let mut nap = Duration::from_micros(50);
@@ -3552,7 +4373,7 @@ impl DebugSession {
             let waiting: Vec<i32> = self
                 .active_slot()?
                 .tasks
-                .running()
+                .stoppable()
                 .into_iter()
                 .filter(|tid| *tid != except)
                 .collect();
@@ -3582,9 +4403,14 @@ impl DebugSession {
                         self.active_slot_mut()?.tasks.remove(tid);
                     }
                     WaitStatus::PtraceEvent(_, _, event) => {
-                        self.track_ptrace_event(tid, event);
+                        // An exit stop to report (a thread ending, or the process
+                        // ending under us) is held like any other stop seen here.
+                        let report = self.track_ptrace_event(tid, event);
                         if let Some(t) = self.active_slot_mut()?.tasks.get_mut(tid) {
                             t.stopped = true;
+                            if report {
+                                t.hold(status);
+                            }
                         }
                     }
                     WaitStatus::Stopped(_, sig) => {
@@ -3599,7 +4425,7 @@ impl DebugSession {
                             } else if threads::pass_silently(sig) {
                                 t.deliver = Some(sig);
                             } else if sig != Signal::SIGSTOP {
-                                t.held = Some(status);
+                                t.hold(status);
                             }
                         }
                         if new_thread {
@@ -3612,6 +4438,15 @@ impl DebugSession {
                         }
                     }
                 }
+            }
+            // The thread that reported (`except`) and those already stopped are killed in
+            // their ptrace stop if another thread runs `exit_group` meanwhile: reap them,
+            // or the leader's exit is never reported.
+            if let Some(gone) = self.reap_stopped_deaths(None)? {
+                return Ok(Some(gone));
+            }
+            if deadline.is_some_and(|d| Instant::now() >= d) {
+                return Ok(None);
             }
             std::thread::sleep(nap);
             nap = (nap * 2).min(Duration::from_millis(2));
@@ -3640,24 +4475,25 @@ impl DebugSession {
     fn single_step_task(&mut self, tid: i32) -> Result<WaitStatus> {
         let t = Pid::from_raw(tid);
         let leader = self.active_slot()?.pid.as_raw();
-        let deliver = self
-            .active_slot_mut()?
-            .tasks
-            .get_mut(tid)
-            .and_then(|task| task.deliver.take());
+        self.note_restart_block(tid);
+        let deliver = self.active_slot_mut()?.tasks.get_mut(tid).and_then(|task| {
+            task.wchan_before_stop = None;
+            task.deliver.take()
+        });
         ptrace::step(t, deliver)
             .map_err(|e| self.escalate_gone(anyhow!("PTRACE_SINGLESTEP: {e}")))?;
         loop {
-            let status = loop {
-                match waitpid(t, Some(WaitPidFlag::__WALL)) {
-                    Err(Errno::EINTR) => continue,
-                    Ok(s) => break s,
-                    Err(e) => return Err(self.escalate_gone(anyhow!("waitpid {tid}: {e}"))),
-                }
+            let status = match self.wait_step(tid)? {
+                Ok(s) => s,
+                // The process went down without the stepped thread reporting.
+                Err(gone) => return Ok(gone),
             };
             match status {
+                // The step ran `exit_group` (or the thread's own exit): its exit stop.
                 WaitStatus::PtraceEvent(_, _, event) => {
-                    self.track_ptrace_event(tid, event);
+                    if self.track_ptrace_event(tid, event) {
+                        return Ok(status);
+                    }
                 }
                 WaitStatus::PtraceSyscall(_) => {}
                 WaitStatus::Stopped(_, Signal::SIGSTOP)
@@ -3678,6 +4514,77 @@ impl DebugSession {
             ptrace::step(t, None)
                 .map_err(|e| self.escalate_gone(anyhow!("PTRACE_SINGLESTEP: {e}")))?;
         }
+    }
+
+    /// Wait for the stepped thread `tid` to report. Not a blocking wait on `tid` alone: if
+    /// the step runs `exit_group`, the other (stopped) threads are killed in their ptrace
+    /// stop and the leader's exit is only reported once they are reaped, so they are
+    /// polled too. `Err(status)` is the leader's exit when the leader is not `tid`.
+    fn wait_step(&mut self, tid: i32) -> Result<std::result::Result<WaitStatus, WaitStatus>> {
+        let t = Pid::from_raw(tid);
+        let mut nap = Duration::from_micros(5);
+        loop {
+            match waitpid(t, Some(WaitPidFlag::__WALL | WaitPidFlag::WNOHANG)) {
+                Ok(WaitStatus::StillAlive) | Err(Errno::EINTR) => {}
+                Ok(s) => return Ok(Ok(s)),
+                Err(e) => return Err(self.escalate_gone(anyhow!("waitpid {tid}: {e}"))),
+            }
+            if let Some(gone) = self.reap_stopped_deaths(Some(tid))? {
+                return Ok(Err(gone));
+            }
+            std::thread::sleep(nap);
+            nap = (nap * 2).min(Duration::from_millis(1));
+        }
+    }
+
+    /// Reap tasks in a (reported) ptrace stop that have since died: `exit_group` or a
+    /// fatal signal kills them in that stop, and they become zombies only we can reap.
+    /// Reaped threads leave the table; the leader's own exit is returned. A stopped task
+    /// has no further stop to report, so none is consumed here.
+    fn reap_stopped_deaths(&mut self, skip: Option<i32>) -> Result<Option<WaitStatus>> {
+        let slot = self.active_slot()?;
+        let leader = slot.pid.as_raw();
+        let stopped: Vec<i32> = slot
+            .tasks
+            .tids()
+            .into_iter()
+            .filter(|tid| Some(*tid) != skip && slot.tasks.get(*tid).is_some_and(|t| t.stopped))
+            .collect();
+        for tid in stopped {
+            match waitpid(
+                Pid::from_raw(tid),
+                Some(WaitPidFlag::__WALL | WaitPidFlag::WNOHANG),
+            ) {
+                Ok(s @ (WaitStatus::Exited(..) | WaitStatus::Signaled(..))) => {
+                    if tid == leader {
+                        return Ok(Some(s));
+                    }
+                    self.active_slot_mut()?.tasks.remove(tid);
+                }
+                Ok(WaitStatus::StillAlive) | Err(Errno::EINTR) => {}
+                // Killed in its stop with PTRACE_O_TRACEEXIT set: it left that stop and
+                // stopped again at its exit (#490). Held only if it is to be reported;
+                // otherwise the next resume completes the exit.
+                Ok(s @ WaitStatus::PtraceEvent(_, _, libc::PTRACE_EVENT_EXIT)) => {
+                    if self.track_ptrace_event(tid, libc::PTRACE_EVENT_EXIT) {
+                        if let Some(t) = self.active_slot_mut()?.tasks.get_mut(tid) {
+                            t.held.get_or_insert(s);
+                        }
+                    }
+                }
+                Ok(s) => {
+                    // Not expected from a stopped task; keep it rather than lose it.
+                    if let Some(t) = self.active_slot_mut()?.tasks.get_mut(tid) {
+                        t.held.get_or_insert(s);
+                    }
+                }
+                Err(Errno::ECHILD) if tid != leader => {
+                    self.active_slot_mut()?.tasks.remove(tid);
+                }
+                Err(_) => {}
+            }
+        }
+        Ok(None)
     }
 
     /// Stop reason for an exited or killed process; forgets the target.
@@ -3703,9 +4610,9 @@ impl DebugSession {
     }
 
     /// `tid` is in its PTRACE_EVENT_EXIT stop (all other threads already stopped):
-    /// `exiting` for the leader, `thread_exiting` for another thread. Memory and
-    /// registers stay readable; the exit cannot be cancelled and the next resume
-    /// completes it.
+    /// `exiting` when this exit ends the process (`note_exit_stop`), `thread_exiting`
+    /// for one thread ending. Memory and registers stay readable; the exit cannot be
+    /// cancelled and the next resume completes it.
     fn report_exiting(&mut self, tid: i32) -> Result<StopReason> {
         let tp = Pid::from_raw(tid);
         let status = ptrace::getevent(tp).map(|v| v as i32).unwrap_or(0);
@@ -3718,13 +4625,14 @@ impl DebugSession {
             (Some(libc::WEXITSTATUS(status)), None)
         };
         let slot = self.active_slot_mut()?;
-        let leader = slot.pid.as_raw();
         slot.tasks.current = tid;
+        let mut group_exit = false;
         if let Some(t) = slot.tasks.get_mut(tid) {
             t.exiting = true;
+            group_exit = t.group_exit;
         }
         let threads_total = slot.tasks.len();
-        let kind = if tid == leader {
+        let kind = if group_exit {
             let pc = get_user_regs(tp)
                 .ok()
                 .and_then(|r| r.get("rip").and_then(Value::as_u64));
@@ -3763,6 +4671,10 @@ impl DebugSession {
             WaitStatus::Stopped(_, sig) => sig,
             WaitStatus::Exited(..) | WaitStatus::Signaled(..) => {
                 return Ok(self.process_gone_reason(status));
+            }
+            // A held exit stop, or the one a step ran into.
+            WaitStatus::PtraceEvent(_, _, libc::PTRACE_EVENT_EXIT) => {
+                return self.report_exiting(tid);
             }
             other => {
                 self.sync_ir_process("stopped");
@@ -4153,30 +5065,343 @@ fn read_task_threads(pid: i32) -> Result<Vec<(i32, String)>> {
     Ok(out)
 }
 
+/// Kernel wait channel of a sleeping thread; `None` while it runs ("0") or when hidden.
+fn read_wchan(pid: i32, tid: i32) -> Option<String> {
+    let wchan = fs::read_to_string(format!("/proc/{pid}/task/{tid}/wchan")).ok()?;
+    let wchan = wchan.trim();
+    (!wchan.is_empty() && wchan != "0").then(|| wchan.to_string())
+}
+
+const PTRACE_GET_SYSCALL_INFO: libc::c_uint = 0x420e;
+const AUDIT_ARCH_I386: u32 = 0x4000_0003;
+
+/// ABI of the syscall a stopped thread entered the kernel with, and whether the stop is
+/// a syscall entry/exit/seccomp stop. PTRACE_GET_SYSCALL_INFO (Linux 5.3+) gives the
+/// arch at any stop; the bytes before the pc (`cd 80`, `int 0x80`) confirm or replace it.
+fn syscall_stop_abi(tid: i32, rip: u64) -> (Abi, bool) {
+    let mut info = [0u8; 88];
+    let n = unsafe {
+        libc::ptrace(
+            PTRACE_GET_SYSCALL_INFO,
+            tid,
+            info.len() as libc::c_ulong,
+            info.as_mut_ptr() as *mut libc::c_void,
+        )
+    };
+    let (arch_i386, at_syscall_stop) = if n >= 8 {
+        let arch = u32::from_ne_bytes([info[4], info[5], info[6], info[7]]);
+        (arch == AUDIT_ARCH_I386, matches!(info[0], 1..=3))
+    } else {
+        (false, false)
+    };
+    // A syscall instruction (`0f 05` or `cd 80`) ends at the pc of a thread stopped
+    // inside the call: the kernel moves the pc back only when it restarts the call.
+    let int80 = || {
+        ptrace::read(
+            Pid::from_raw(tid),
+            rip.wrapping_sub(2) as ptrace::AddressType,
+        )
+        .is_ok_and(|w| (w as u64) & 0xffff == 0x80cd)
+    };
+    let abi = if arch_i386 || int80() {
+        Abi::I386
+    } else {
+        Abi::X86_64
+    };
+    (abi, at_syscall_stop)
+}
+
+fn sys_regs(r: &libc::user_regs_struct) -> SysRegs {
+    SysRegs {
+        rax: r.rax,
+        orig_rax: r.orig_rax,
+        args64: [r.rdi, r.rsi, r.rdx, r.r10, r.r8, r.r9],
+        args32: [r.rbx, r.rcx, r.rdx, r.rsi, r.rdi, r.rbp],
+    }
+}
+
+/// The syscall a stopped thread was blocked in, if its stop interrupted one.
+fn interrupted_syscall_of(
+    tid: i32,
+    regs: &libc::user_regs_struct,
+    restart_block: Option<&SyscallCall>,
+) -> Option<syscalls::Interrupted> {
+    let sys = sys_regs(regs);
+    if !syscalls::may_be_interrupted(&sys) {
+        return None;
+    }
+    let (abi, at_syscall_stop) = syscall_stop_abi(tid, regs.rip);
+    syscalls::interrupted_syscall(&sys, abi, at_syscall_stop, restart_block)
+}
+
+/// The syscall a stopped thread was blocked in. A signal (our SIGSTOP) that interrupts
+/// a sleeping syscall leaves `orig_rax` at the syscall number and `rax` at the call's
+/// return value until the thread resumes: a kernel restart code for a call the kernel
+/// restarts, `-EINTR` for one that returns EINTR to the program (epoll_wait, semop,
+/// sigtimedwait, ...). Any other stop (user space, breakpoint, syscall boundary) is
+/// `None`.
+fn blocked_syscall(
+    pid: i32,
+    tid: i32,
+    regs: &libc::user_regs_struct,
+    resolver: Option<&Resolver>,
+    restart_block: Option<&SyscallCall>,
+) -> Option<Value> {
+    let interrupted = interrupted_syscall_of(tid, regs, restart_block)?;
+    let call = &interrupted.call;
+    let args = call.args;
+    let name = call.name();
+    let mut out = serde_json::json!({
+        "abi": call.abi.as_str(),
+        "nr": call.nr,
+        "name": name,
+        "args": args,
+        "interrupted": true,
+        "restart": interrupted.restart,
+        "restarted": interrupted.restarted,
+    });
+    match name {
+        Some("futex" | "futex_time64") => {
+            out["futex"] = serde_json::json!({
+                "uaddr": args[0],
+                "op_name": futex_op_name(args[1]),
+                "val": args[2] as u32,
+                "uaddr_location": resolver.and_then(|r| r.label(args[0])),
+            });
+        }
+        Some(
+            "read" | "write" | "readv" | "writev" | "pread64" | "pwrite64" | "preadv" | "pwritev"
+            | "preadv2" | "pwritev2" | "recvfrom" | "recvmsg" | "recvmmsg" | "sendto" | "sendmsg"
+            | "sendmmsg" | "accept" | "accept4" | "connect" | "epoll_wait" | "epoll_pwait"
+            | "epoll_pwait2" | "flock" | "fcntl" | "ioctl",
+        ) => {
+            let fd = args[0] as i32;
+            let target = fs::read_link(format!("/proc/{pid}/fd/{fd}"))
+                .ok()
+                .map(|p| p.display().to_string());
+            out["fd"] = serde_json::json!({ "fd": fd, "target": target });
+        }
+        _ => {}
+    }
+    Some(out)
+}
+
+/// `FUTEX_WAIT_PRIVATE`, `FUTEX_WAIT_BITSET_PRIVATE|FUTEX_CLOCK_REALTIME`, ...
+fn futex_op_name(op: u64) -> String {
+    const CMDS: [&str; 14] = [
+        "WAIT",
+        "WAKE",
+        "FD",
+        "REQUEUE",
+        "CMP_REQUEUE",
+        "WAKE_OP",
+        "LOCK_PI",
+        "UNLOCK_PI",
+        "TRYLOCK_PI",
+        "WAIT_BITSET",
+        "WAKE_BITSET",
+        "WAIT_REQUEUE_PI",
+        "CMP_REQUEUE_PI",
+        "LOCK_PI2",
+    ];
+    const PRIVATE: u64 = 128;
+    const CLOCK_REALTIME: u64 = 256;
+    let cmd = op & !(PRIVATE | CLOCK_REALTIME);
+    let mut name = match CMDS.get(cmd as usize) {
+        Some(c) => format!("FUTEX_{c}"),
+        None => format!("FUTEX_OP_{cmd}"),
+    };
+    if op & PRIVATE != 0 {
+        name.push_str("_PRIVATE");
+    }
+    if op & CLOCK_REALTIME != 0 {
+        name.push_str("|FUTEX_CLOCK_REALTIME");
+    }
+    name
+}
+
+/// Name, cpu, cpu time, context switches and blocked signals of one thread from
+/// `/proc/<pid>/task/<tid>/{comm,stat,status}`. Every key is present; a value that
+/// could not be read is `null` and its file is named in the second map with the error.
+fn thread_run_stats(
+    pid: i32,
+    tid: i32,
+) -> (
+    serde_json::Map<String, Value>,
+    serde_json::Map<String, Value>,
+) {
+    let dir = format!("/proc/{pid}/task/{tid}");
+    let mut unavailable = serde_json::Map::new();
+    let mut read = |file: &str| match fs::read_to_string(format!("{dir}/{file}")) {
+        Ok(s) => Some(s),
+        Err(e) => {
+            unavailable.insert(file.into(), Value::String(e.to_string()));
+            None
+        }
+    };
+    let comm = read("comm");
+    let stat = read("stat");
+    let status = read("status");
+
+    // Fields after the parenthesised comm, starting at field 3 (state).
+    let stat_fields: Vec<u64> = stat
+        .as_deref()
+        .and_then(|s| s.rsplit_once(')'))
+        .map(|(_, rest)| {
+            rest.split_whitespace()
+                .map(|f| f.parse().unwrap_or(0))
+                .collect()
+        })
+        .unwrap_or_default();
+    let stat_field = |n: usize| stat_fields.get(n - 3).copied();
+    let ticks_per_sec = match unsafe { libc::sysconf(libc::_SC_CLK_TCK) } {
+        t if t > 0 => t as u64,
+        _ => 100,
+    };
+    let ticks_ms = |ticks: u64| ticks * 1000 / ticks_per_sec;
+    let status_field = |key: &str| {
+        status.as_deref()?.lines().find_map(|line| {
+            let (k, v) = line.split_once(':')?;
+            (k == key).then(|| v.trim().to_string())
+        })
+    };
+
+    let mut stats = serde_json::Map::new();
+    stats.insert(
+        "name".into(),
+        serde_json::json!(comm.map(|c| c.trim_end_matches('\n').to_string())),
+    );
+    stats.insert("cpu".into(), serde_json::json!(stat_field(39)));
+    stats.insert(
+        "utime_ms".into(),
+        serde_json::json!(stat_field(14).map(ticks_ms)),
+    );
+    stats.insert(
+        "stime_ms".into(),
+        serde_json::json!(stat_field(15).map(ticks_ms)),
+    );
+    for key in ["voluntary_ctxt_switches", "nonvoluntary_ctxt_switches"] {
+        let count = status_field(key).and_then(|v| v.parse::<u64>().ok());
+        stats.insert(key.into(), serde_json::json!(count));
+    }
+    stats.insert(
+        "sig_blocked".into(),
+        serde_json::json!(status_field("SigBlk").map(|m| format!("0x{m}"))),
+    );
+    (stats, unavailable)
+}
+
 fn is_esrch_anyhow(err: &anyhow::Error) -> bool {
     let s = format!("{err:#}");
     s.contains("ESRCH") || s.contains("No such process") || s.contains("os error 3")
 }
 
-/// Reap a SIGKILLed tracee so it does not linger as a zombie in `ps`.
-///
-/// Blocking `waitpid`: SIGKILL cannot be caught or stopped, so the wait ends promptly,
-/// and nothing here sleeps (the ptrace seccomp profile used to reject `clock_nanosleep`).
-/// Stops already queued before the kill are drained until the death report arrives.
-/// Wait out a killed task; its final status, unless it was already reaped.
-fn reap_killed(pid: Pid) -> Option<WaitStatus> {
-    loop {
-        match waitpid(pid, Some(WaitPidFlag::__WALL)) {
-            Ok(s @ (WaitStatus::Exited(..) | WaitStatus::Signaled(..))) => return Some(s),
-            Err(Errno::EINTR) => continue,
-            Err(_) => return None,
-            // PTRACE_EVENT_EXIT (#490) holds even a killed task until it is resumed.
-            Ok(_) => {
-                let _ = ptrace::cont(pid, None);
-            }
-        }
+/// Threads detached while still running (a timed-out `continue` whose SIGSTOP they had
+/// not taken). PTRACE_DETACH needs a stopped tracee, so the tracer thread detaches each
+/// one at its next stop; until then it would sit in a traced stop forever.
+static DETACH_WHEN_STOPPED: Mutex<Vec<i32>> = Mutex::new(Vec::new());
+
+fn detach_when_stopped(tids: &[i32]) {
+    if !tids.is_empty() {
+        let mut list = DETACH_WHEN_STOPPED
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        list.extend_from_slice(tids);
     }
 }
+
+/// Detach every thread queued by `detach_when_stopped` that has stopped since. Runs on
+/// the tracer thread between jobs. A thread stopping for something else first (SIGCHLD
+/// from the vfork child, a ptrace event) while our SIGSTOP is still pending is resumed
+/// and kept: detached then, it would take that SIGSTOP as a real stop. Our SIGSTOP is
+/// dropped; any other signal is delivered. Children it forked or cloned meanwhile start
+/// traced and are detached too.
+pub fn detach_stopped_leftovers() {
+    let mut list = DETACH_WHEN_STOPPED
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    if list.is_empty() {
+        return;
+    }
+    let mut born = Vec::new();
+    list.retain(|&tid| {
+        let p = Pid::from_raw(tid);
+        let deliver = match waitpid(p, Some(WaitPidFlag::__WALL | WaitPidFlag::WNOHANG)) {
+            Ok(WaitStatus::StillAlive) | Err(Errno::EINTR) => return true,
+            Ok(WaitStatus::Exited(..) | WaitStatus::Signaled(..)) | Err(_) => return false,
+            Ok(WaitStatus::Stopped(_, Signal::SIGSTOP)) => {
+                let _ = poke_debug_reg(p, 7, 0);
+                let _ = ptrace::detach(p, None);
+                return false;
+            }
+            Ok(WaitStatus::Stopped(_, sig)) => Some(sig),
+            Ok(WaitStatus::PtraceEvent(_, _, event)) => {
+                if matches!(
+                    event,
+                    libc::PTRACE_EVENT_CLONE | libc::PTRACE_EVENT_FORK | libc::PTRACE_EVENT_VFORK
+                ) {
+                    if let Ok(child) = ptrace::getevent(p) {
+                        born.push(child as i32);
+                    }
+                }
+                None
+            }
+            Ok(_) => None,
+        };
+        if sigstop_pending(tid) {
+            return ptrace::cont(p, deliver).is_ok();
+        }
+        let _ = poke_debug_reg(p, 7, 0);
+        let _ = ptrace::detach(p, deliver);
+        false
+    });
+    list.extend(born);
+}
+
+/// SIGSTOP queued for `tid` or its thread group (`SigPnd` / `ShdPnd` in /proc).
+fn sigstop_pending(tid: i32) -> bool {
+    let bit = 1u64 << (libc::SIGSTOP - 1);
+    fs::read_to_string(format!("/proc/{tid}/status"))
+        .unwrap_or_default()
+        .lines()
+        .filter_map(|l| {
+            let mask = l
+                .strip_prefix("SigPnd:")
+                .or_else(|| l.strip_prefix("ShdPnd:"))?;
+            u64::from_str_radix(mask.trim(), 16).ok()
+        })
+        .any(|mask| mask & bit != 0)
+}
+
+/// Reap a SIGKILLed tracee so it does not linger as a zombie in `ps`: its final
+/// status, unless it was already reaped.
+///
+/// Never a blocking wait: a task in a ptrace stop we already collected (its exit stop,
+/// #490, most of all) reports nothing more until it is resumed, and a process already
+/// exiting drops the SIGKILL that would wake it. So every pass resumes the task
+/// (PTRACE_CONT fails harmlessly on one that is not stopped) and polls. Gives up after
+/// `REAP_KILLED_LIMIT` rather than wedge the session.
+fn reap_killed(pid: Pid) -> Option<WaitStatus> {
+    let deadline = Instant::now() + REAP_KILLED_LIMIT;
+    let mut nap = Duration::from_micros(50);
+    loop {
+        let _ = ptrace::cont(pid, None);
+        match waitpid(pid, Some(WaitPidFlag::__WALL | WaitPidFlag::WNOHANG)) {
+            Ok(s @ (WaitStatus::Exited(..) | WaitStatus::Signaled(..))) => return Some(s),
+            Ok(_) | Err(Errno::EINTR) => {}
+            Err(_) => return None,
+        }
+        if Instant::now() >= deadline {
+            tracing::warn!(pid = pid.as_raw(), "killed task not reaped in time");
+            return None;
+        }
+        std::thread::sleep(nap);
+        nap = (nap * 2).min(Duration::from_millis(5));
+    }
+}
+
+/// How long `reap_killed` waits for one killed task to die.
+const REAP_KILLED_LIMIT: Duration = Duration::from_secs(5);
 
 fn wait_for_stop(pid: Pid) -> Result<WaitStatus> {
     loop {
@@ -4186,6 +5411,17 @@ fn wait_for_stop(pid: Pid) -> Result<WaitStatus> {
             s => return Ok(s),
         }
     }
+}
+
+/// Soft `RLIMIT_STACK` of `pid` in bytes, from `/proc/<pid>/limits`; `None` if unlimited.
+fn stack_rlimit(pid: i32) -> Option<u64> {
+    let limits = fs::read_to_string(format!("/proc/{pid}/limits")).ok()?;
+    let line = limits.lines().find(|l| l.starts_with("Max stack size"))?;
+    line["Max stack size".len()..]
+        .split_whitespace()
+        .next()?
+        .parse()
+        .ok()
 }
 
 fn parse_maps(pid: i32) -> Result<Vec<MapEntry>> {
@@ -4229,6 +5465,29 @@ fn read_proc_mem(pid: Pid, addr: u64, buf: &mut [u8]) -> Result<()> {
         offset += take;
     }
     Ok(())
+}
+
+/// Explain a refused `PTRACE_ATTACH`. Under Yama `ptrace_scope=1` (Docker Desktop's
+/// VM, Ubuntu) a tracer without `CAP_SYS_PTRACE` may only attach to its own
+/// descendants, and the sandbox runs `petard-control` with no effective capabilities.
+/// Processes the agent starts from its terminal are children of `petard-host`.
+fn attach_error(pid: i32, e: Errno) -> anyhow::Error {
+    if e != Errno::EPERM {
+        return anyhow!("ptrace attach {pid}: {e}");
+    }
+    let scope = fs::read_to_string("/proc/sys/kernel/yama/ptrace_scope")
+        .map(|s| s.trim().to_string())
+        .unwrap_or_else(|_| "unknown".into());
+    anyhow!(
+        concat!(
+            "ptrace attach {pid}: EPERM. Yama ptrace_scope={scope}: petard-control may only ",
+            "attach to processes it started, and processes started from the terminal are ",
+            "not its descendants. Start the program with `launch` instead (it is traced ",
+            "from its first instruction)."
+        ),
+        pid = pid,
+        scope = scope
+    )
 }
 
 fn write_proc_mem(pid: Pid, addr: u64, data: &[u8]) -> Result<()> {
@@ -4275,32 +5534,7 @@ fn write_proc_mem(pid: Pid, addr: u64, data: &[u8]) -> Result<()> {
 }
 
 fn get_user_regs(pid: Pid) -> Result<serde_json::Value> {
-    let mut regs: libc::user_regs_struct = unsafe { std::mem::zeroed() };
-    let iov = libc::iovec {
-        iov_base: &mut regs as *mut _ as *mut libc::c_void,
-        iov_len: std::mem::size_of_val(&regs),
-    };
-    let ret = unsafe {
-        libc::ptrace(
-            libc::PTRACE_GETREGSET,
-            pid.as_raw(),
-            libc::NT_PRSTATUS as *const libc::c_void,
-            &iov as *const _ as *const libc::c_void,
-        )
-    };
-    if ret == -1 {
-        let ret2 = unsafe {
-            libc::ptrace(
-                libc::PTRACE_GETREGS,
-                pid.as_raw(),
-                std::ptr::null::<libc::c_void>(),
-                &mut regs as *mut _ as *mut libc::c_void,
-            )
-        };
-        if ret2 == -1 {
-            return Err(anyhow!("get regs failed: {}", Errno::last()));
-        }
-    }
+    let regs = read_user_regs(pid)?;
     Ok(serde_json::json!({
         "r15": regs.r15,
         "r14": regs.r14,
@@ -4330,6 +5564,36 @@ fn get_user_regs(pid: Pid) -> Result<serde_json::Value> {
         "fs": regs.fs,
         "gs": regs.gs,
     }))
+}
+
+fn read_user_regs(pid: Pid) -> Result<libc::user_regs_struct> {
+    let mut regs: libc::user_regs_struct = unsafe { std::mem::zeroed() };
+    let iov = libc::iovec {
+        iov_base: &mut regs as *mut _ as *mut libc::c_void,
+        iov_len: std::mem::size_of_val(&regs),
+    };
+    let ret = unsafe {
+        libc::ptrace(
+            libc::PTRACE_GETREGSET,
+            pid.as_raw(),
+            libc::NT_PRSTATUS as *const libc::c_void,
+            &iov as *const _ as *const libc::c_void,
+        )
+    };
+    if ret == -1 {
+        let ret2 = unsafe {
+            libc::ptrace(
+                libc::PTRACE_GETREGS,
+                pid.as_raw(),
+                std::ptr::null::<libc::c_void>(),
+                &mut regs as *mut _ as *mut libc::c_void,
+            )
+        };
+        if ret2 == -1 {
+            return Err(anyhow!("get regs failed: {}", Errno::last()));
+        }
+    }
+    Ok(regs)
 }
 
 fn set_user_regs(pid: Pid, regs_json: &serde_json::Value) -> Result<()> {
@@ -4562,6 +5826,134 @@ pub(crate) mod tests {
         }
     }
 
+    /// Targets are ordinary programs: POSIX timers, sigwait, SysV/POSIX IPC, thread
+    /// pinning, memfd, inotify, signalfd and their own seccomp filters must not fail
+    /// with an EPERM the sandbox caused. Namespaces stay closed: `clone` is allowed
+    /// only without namespace flags (Docker's mask) and `clone3`, whose flags seccomp
+    /// cannot read, returns ENOSYS so glibc falls back to `clone`.
+    #[test]
+    fn ptrace_seccomp_profile_runs_ordinary_targets_and_blocks_namespaces() {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../seccomp/ptrace.json");
+        let profile: Value = serde_json::from_str(&fs::read_to_string(path).unwrap()).unwrap();
+        let rules = profile["syscalls"].as_array().unwrap();
+        let unconditional: Vec<&str> = rules
+            .iter()
+            .filter(|r| r["action"] == "SCMP_ACT_ALLOW" && r.get("args").is_none())
+            .flat_map(|r| r["names"].as_array().unwrap().iter())
+            .filter_map(Value::as_str)
+            .collect();
+        for syscall in [
+            "timer_create",
+            "setitimer",
+            "rt_sigtimedwait",
+            "getrusage",
+            "times",
+            "msync",
+            "shmget",
+            "semget",
+            "mq_open",
+            "sched_setaffinity",
+            "memfd_create",
+            "membarrier",
+            "seccomp",
+            "pidfd_open",
+            "signalfd4",
+            "inotify_init1",
+            "close_range",
+            "shutdown",
+            "readv",
+            "preadv2",
+            "fsetxattr",
+            "mbind",
+            "pkey_mprotect",
+        ] {
+            assert!(
+                unconditional.contains(&syscall),
+                "{syscall} missing from ptrace.json"
+            );
+        }
+        for blocked in [
+            "clone",
+            "clone3",
+            "unshare",
+            "setns",
+            "mount",
+            "personality",
+        ] {
+            assert!(
+                !unconditional.contains(&blocked),
+                "{blocked} must not be allowed unconditionally"
+            );
+        }
+        let rule = |name: &'static str| -> Vec<&Value> {
+            rules
+                .iter()
+                .filter(|r| r["names"].as_array().unwrap().iter().any(|n| n == name))
+                .collect()
+        };
+        let clone = rule("clone");
+        assert_eq!(clone.len(), 1);
+        assert_eq!(clone[0]["args"][0]["op"], "SCMP_CMP_MASKED_EQ");
+        let ns_flags = libc::CLONE_NEWNS
+            | libc::CLONE_NEWCGROUP
+            | libc::CLONE_NEWUTS
+            | libc::CLONE_NEWIPC
+            | libc::CLONE_NEWUSER
+            | libc::CLONE_NEWPID
+            | libc::CLONE_NEWNET;
+        assert_eq!(clone[0]["args"][0]["value"], ns_flags as u64);
+        assert_eq!(clone[0]["args"][0]["valueTwo"], 0);
+        let clone3 = rule("clone3");
+        assert_eq!(clone3.len(), 1);
+        assert_eq!(clone3[0]["action"], "SCMP_ACT_ERRNO");
+        assert_eq!(clone3[0]["errnoRet"], libc::ENOSYS);
+        // ASLR off for reproducible launches (`setarch -R`, gdb's disable-randomization).
+        let personality: Vec<u64> = rule("personality")
+            .iter()
+            .map(|r| r["args"][0]["value"].as_u64().unwrap())
+            .collect();
+        assert!(personality.contains(&(libc::ADDR_NO_RANDOMIZE as u64)));
+        assert!(personality.contains(&0xffff_ffff), "query form");
+    }
+
+    /// The profile allows only exact personas, so a tracer thread with `PER_LINUX32`
+    /// (0x8) cannot add `ADDR_NO_RANDOMIZE`: the launch still runs and says why.
+    #[test]
+    fn refused_personality_is_reported_and_the_launch_goes_on() {
+        let _serial = crate::tracer::TEST_SERIAL.blocking_lock();
+        let seccomp_filtered = fs::read_to_string("/proc/self/status")
+            .unwrap()
+            .lines()
+            .any(|l| l.split_whitespace().collect::<Vec<_>>() == ["Seccomp:", "2"]);
+        // Persona is per thread: only this thread's children inherit it.
+        let result = std::thread::spawn(|| {
+            const PER_LINUX32: libc::c_ulong = 0x8;
+            // SAFETY: changes this short-lived thread's own persona.
+            assert_ne!(unsafe { libc::personality(PER_LINUX32) }, -1);
+            let mut s = DebugSession::new();
+            let out = s
+                .launch("/bin/true", &[], &HashMap::new(), None, false, StopAtExit::Process)
+                .expect("launch goes on");
+            let _ = s.reset();
+            out
+        })
+        .join()
+        .unwrap();
+        if seccomp_filtered {
+            assert_eq!(result["aslr_disabled"], false, "{result}");
+            assert_eq!(result["personality"], "0x8", "{result}");
+            let err = result["aslr_error"].as_str().unwrap_or_default();
+            assert!(
+                err.contains("personality(0x40008) refused for inherited persona 0x8: EPERM"),
+                "{result}"
+            );
+            assert_eq!(result["warnings"][0], err, "{result}");
+        } else {
+            assert_eq!(result["aslr_disabled"], true, "{result}");
+            assert_eq!(result["personality"], "0x40008", "{result}");
+        }
+    }
+
     /// Owns a `DebugSession` on one thread: Linux only accepts ptrace requests
     /// from the tracer thread, while interrupts may come from anywhere.
     pub(crate) struct Owner {
@@ -4580,14 +5972,14 @@ pub(crate) mod tests {
                 let mut s = DebugSession::new();
                 let args = ["-c".to_string(), "while :; do :; done".to_string()];
                 let pid = s
-                    .launch("/bin/sh", &args, &HashMap::new(), None, StopAtExit::Process)
+                    .launch("/bin/sh", &args, &HashMap::new(), None, false, StopAtExit::Process)
                     .expect("launch")["pid"]
                     .as_i64()
                     .unwrap() as i32;
                 ready_tx.send((pid, s.interrupt_gate())).unwrap();
                 for cmd in cmd_rx {
                     let out = match cmd {
-                        "cont" => s.cont(),
+                        "cont" => s.cont(None),
                         "step" => s.step(),
                         "reset" => s.reset(),
                         _ => unreachable!(),
@@ -4804,9 +6196,9 @@ fn unwind_step(
 }
 
 /// A caller frame's `frame_locals` label shows the line of the call, not the line its
-/// pc (the return address) is about to execute.
-fn mark_call_line(out: &mut serde_json::Value, frame: usize) {
-    if frame > 0 {
+/// pc (the return address) is about to execute; a label without a line has nothing to mark.
+fn mark_call_line(out: &mut serde_json::Value, frame: usize, loc: Option<&Location>) {
+    if frame > 0 && loc.is_some_and(|l| l.line.is_some()) {
         out["call_line"] = serde_json::Value::Bool(true);
     }
 }

@@ -7,12 +7,15 @@
 #![recursion_limit = "256"]
 
 mod debug;
+#[cfg(test)]
+mod debug_tools_tests;
 mod diff_engine;
 mod disasm;
 mod eval;
 mod events;
 mod host_routes;
 mod ir;
+mod launch_env;
 mod mcp;
 mod memory;
 mod project;
@@ -20,9 +23,8 @@ mod review;
 mod snapshot;
 mod surface;
 mod symbols;
+mod syscalls;
 mod target_output;
-#[cfg(test)]
-mod debug_tools_tests;
 mod threads;
 mod tracer;
 

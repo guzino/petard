@@ -1910,7 +1910,8 @@ pub fn system_prompt(
          - Control: set_breakpoint (an address, symbol, symbol+off or file:line; \
          kind=watch_write/watch_rw for data watchpoints), continue, step/step_over, stop\n\
          - State: get_regs/set_regs, read_memory/write_memory, maps, evaluate, \
-         backtrace, lookup_symbol (symbol <-> address, PIE base applied), disassemble \
+         backtrace, lookup_symbol (symbol <-> address, PIE base applied), addr_info \
+         (what an address is: section+symbol, heap, which thread's stack, guard page), disassemble \
          (instructions with bytes, symbol+off and source lines), read_output \
          (the launched target's stdout/stderr)\n\
          - Workspace: workspace_list/read/write (paths relative to project root)\n\
@@ -1920,7 +1921,8 @@ pub fn system_prompt(
          - Experiments: sweep (run one command over a parameter grid; reports which \
          parameter alone changes the result, and nondeterminism)\n\
          - Counting: set_breakpoint action=log / condition, then hit_summary (hits by \
-         line and thread in one continue); type_layout (struct fields by name); \
+         line and thread in one continue) or hit_log (each hit in order across threads, \
+         with timestamps and set_breakpoint capture values); type_layout (struct fields by name); \
          frame_locals (a frame's parameters and locals by name)\n\
          - Evidence: snapshot_ir / project\n\
          - Plan: update_todos (a live checklist for the user; send the whole list each \
@@ -2154,10 +2156,12 @@ pub fn is_debugger_tool(name: &str) -> bool {
             | "runtime_info"
             | "backtrace"
             | "lookup_symbol"
+            | "addr_info"
             | "disassemble"
             | "read_output"
             | "select_thread"
             | "hit_summary"
+            | "hit_log"
             | "type_layout"
             | "frame_locals"
     )
@@ -2179,11 +2183,13 @@ pub fn is_parallel_safe_tool(name: &str) -> bool {
             | "runtime_info"
             | "backtrace"
             | "lookup_symbol"
+            | "addr_info"
             | "disassemble"
             | "read_output"
             | "type_layout"
             | "frame_locals"
             | "hit_summary"
+            | "hit_log"
             | "snapshot_ir"
             | "list_processes"
             | "list_threads"
@@ -2240,7 +2246,7 @@ pub fn empty_reply_error(finish_reason: &str, reasoning_tokens: Option<u32>) -> 
 /// (#315). A plain `exec_test` run is not one: it routinely follows a wrong-constant fix
 /// too, which should still be proven live.
 fn verifies_logic(tool: &str) -> bool {
-    matches!(tool, "sweep" | "record_test" | "hit_summary")
+    matches!(tool, "sweep" | "record_test" | "hit_summary" | "hit_log")
 }
 
 /// Whether to remind the model to prove a fix with `write_memory` before promoting it:

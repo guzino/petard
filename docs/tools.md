@@ -10,6 +10,32 @@ Same as prior phases. `launch` may keep prior targets (Phase 3). Soft-BP `contin
 
 `continue` resumes by itself past `action: "log"` hits and false conditions. It hands back after 100,000 such hits or 120 s with `stop_reason.kind = "log_limit"`. That stop is not a breakpoint hit: `breakpoint_id` is `null` and there is no `watch`, and `logged` carries `cap` (`"hits"` or `"time"`) and `last_resumed_breakpoint_id`. Call `continue` again to keep going.
 
+`attach` works only on processes that `petard-control` itself started: under Yama `ptrace_scope=1` (Docker Desktop's VM, Ubuntu hosts) a tracer without `CAP_SYS_PTRACE` may attach only to its descendants, and processes started from the agent's terminal are children of `petard-host`. The EPERM error says so; use `launch` instead.
+
+Forked children are released untraced with the parent's breakpoints removed from their copy. A vfork child (`vfork`, `posix_spawn`, and glibc's `system`/`popen`, which use it) shares the parent's memory until it execs, so software breakpoints are lifted from that shared memory and re-planted when the parent reports `PTRACE_EVENT_VFORK_DONE`. Other threads of the parent run without software breakpoints for that short window, and a software breakpoint set (or stepped off) while a vfork child is live is planted only when the last vfork child execs or exits. Hardware breakpoints and watchpoints are per thread and stay armed in the parent. An `execve` by any thread ends every in-flight vfork (the kernel kills a thread still waiting on its vfork child), so breakpoints set after the exec are planted at once. Launched and attached targets both trace exec (`PTRACE_O_TRACEEXEC`): the exec is absorbed by `continue`, not reported as a SIGTRAP stop.
+
+`continue` takes an optional `timeout_ms` (10 to 600000). Agents should always pass it: without it `continue` waits as long as the target runs, and every other debugger call queues behind it. When the time is up the target gets one SIGSTOP, every thread is stopped (all-stop, breakpoints stay armed) and the call returns `stop_reason.kind = "timeout"` with `tid`, `location`, `timeout_ms`, `elapsed_ms`, `threads` and `thread_summary` (`[{tid, state, pc_location}]` for every thread). A breakpoint or signal that lands at the same moment is reported instead, and the extra SIGSTOP is swallowed on the next resume. If the target does not take the SIGSTOP within 2 s (a task in uninterruptible sleep, e.g. a `vfork` parent), the call returns `kind = "timeout"` with `stopped: false`: the target is still running. If the first stop lands but some threads do not stop within another 2 s, the result lists them in `unstopped_tids` (their `thread_summary` state is the `/proc` state, e.g. `D`). Until those stops are collected, register, step and ptrace tools on the running threads fail with ESRCH. Collect them with `continue {timeout_ms}`, which waits for the outstanding stops (up to `timeout_ms`) and reports `kind = "timeout"` again without resuming, or with `stop`, which waits up to 2 s. `detach` waits up to 2 s too; threads still running then are listed in `detach_pending_tids` and detached at their next stop, with the pending SIGSTOP dropped. When logged or false-condition hits were auto-resumed before the timeout, `logged.cap` is `"timeout"`; whichever of `timeout_ms` and the 120 s logging cap is smaller ends the call.
+
+```json
+{ "timeout_ms": 5000 }
+```
+
+### ASLR
+
+`launch` runs the target with address randomization off by default, like gdb and lldb: the child sets `ADDR_NO_RANDOMIZE` in its persona (`personality(2)`) before `execve`. The binary, heap, libc and stack bases then repeat from one launch to the next, so an address from an earlier run, a hit log or a review revision still applies (a numeric breakpoint address from run 1 hits in run 2). Pass `aslr: true` to keep randomization on (it clears an inherited `ADDR_NO_RANDOMIZE`).
+
+```json
+{ "binary": "build/app", "aslr": true }
+```
+
+The result reports the effective state, read from `/proc/<pid>/personality` at the exec stop:
+
+- `aslr_disabled`: `true` or `false`. Also recorded on the IR process node. `attach` reports it too, from the attached process's persona.
+- `personality`: the target's persona in hex (`0x40000` with ASLR off).
+- `aslr_error`: present only when the effective state is not the requested one, with the refused persona and errno; the same text is added to `warnings`. The launch is not failed. The sandbox seccomp profile allows `personality` only for the exact values 0, 0x8, 0x20000, 0x20008, 0x40000 and the query 0xffffffff, so a tracer that inherited another persona (for example `PER_LINUX32`, 0x8, giving 0x40008) gets EPERM and the target runs with ASLR on.
+- `auxv_random`: the 16 `AT_RANDOM` bytes (hex) from the auxiliary vector. They seed the stack canary and glibc's pointer guard and change on every run, with ASLR off too.
+- `env_digest`: sha256 of the target's environment (`/proc/<pid>/environ`, entries sorted and NUL-joined). With ASLR off, the initial stack still moves when the environment or arguments change size; equal digests and arguments mean the stack is where it was.
+
 ### Sanitizers
 
 LeakSanitizer stops the world with its own ptrace, which fails while Petard is the tracer: an ASan target would end in a fatal LSan error at exit instead of its normal exit. So `launch` defaults `detect_leaks=0` in `ASAN_OPTIONS` and `LSAN_OPTIONS` (the `env` value, else the inherited one). An unset variable becomes `detect_leaks=0`; a value without `detect_leaks` gets `:detect_leaks=0` appended (`abort_on_error=1` becomes `abort_on_error=1:detect_leaks=0`); an explicit `detect_leaks` is kept. The result lists what Petard set or changed in `env_defaults` (also recorded on the IR process node). An explicit `detect_leaks=1` is kept and returns a `warnings` entry, since LSan will fail at exit. The variables are inherited, so ASan children of a harness are covered too. Add `abort_on_error=1` to `ASAN_OPTIONS` to turn an ASan report into a SIGABRT stop (`kind = "signal"`) with the process still live, instead of an exit.
@@ -20,7 +46,7 @@ A signal sent to the target (`kill`, `tgkill`, SIGPIPE from a write) stops `cont
 
 ### Stop at exit
 
-`launch` and `attach` take `stop_at_exit` (`"process"`, `"threads"` or `"never"`; default `"process"` for `launch`, `"never"` for `attach`), echoed in the result. With `"process"`, when the target ends (`exit`, a raw `exit_group`, `return` from `main`, or a fatal signal) `continue` stops once more with `kind = "exiting"`, the leader's `tid`, and `exit_code` or `signal` (`"SIGABRT"`). The process is still there: `get_regs`, `backtrace`, `read_memory`, `frame_locals`, `list_threads` and `hit_summary` work, and the stop pc is inside the exit path (`_exit` <- `exit` <- caller). The exit cannot be cancelled, and `atexit` handlers and destructors have already run: set a breakpoint on `exit` to stop before them. The next `continue` (or `step`) lets the exit finish and reports `exited` / `signaled` as before. Other threads ending with the process do not add stops. `"threads"` also stops whenever a single thread ends, as `kind = "thread_exiting"` with that `tid`; `step` from there reports `thread_exited`. The exiting stop records `final_state` (`tid`, `pc`, `exit_code`, `signal`) on the IR process node, kept after the exit. A fatal signal is first reported as `kind = "signal"`, then as `exiting`, then as `signaled`.
+`launch` and `attach` take `stop_at_exit` (`"process"`, `"threads"` or `"never"`; default `"process"` for `launch`, `"never"` for `attach`), echoed in the result. With `"process"`, when the target ends (`exit`, a raw `exit_group`, `return` from `main`, a fatal signal, or the last thread ending) `continue` stops once more with `kind = "exiting"`, the `tid` of the thread that ended it, and `exit_code` (masked to 8 bits, as the parent sees it) or `signal` (`"SIGABRT"`). A thread that ends alone (`pthread_exit`, the main thread's too), threads killed by another thread's `exit_group`, and threads an `execve` replaces never make this stop. A `step` that runs `exit_group` reports it too. The process is still there: `get_regs`, `backtrace`, `read_memory`, `frame_locals`, `list_threads` and `hit_summary` work, and the stop pc is inside the exit path (`_exit` <- `exit` <- caller). The exit cannot be cancelled, and `atexit` handlers and destructors have already run: set a breakpoint on `exit` to stop before them. The next `continue` (or `step`) lets the exit finish and reports `exited` / `signaled` as before. Other threads ending with the process do not add stops. `"threads"` also stops whenever a single thread ends by itself (`pthread_exit`) or by the fatal signal that ends the process, as `kind = "thread_exiting"` with that `tid` (one seen while the other threads are being stopped is held and reported next); `step` from there reports `thread_exited`, except on the main thread, where it continues. `reset` and `detach` work at either stop; a detached process finishes its exit with its own status. The exiting stop records `final_state` (`tid`, `pc`, `exit_code`, `signal`) on the IR process node, kept after the exit. A fatal signal is first reported as `kind = "signal"`, then as `exiting`, then as `signaled`.
 
 ## set_breakpoint / remove_breakpoint / breakpoint_limits
 
@@ -40,6 +66,33 @@ A signal sent to the target (`kill`, `tgkill`, SIGPIPE from a write) stops `cont
 - `breakpoint_limits` reports soft used vs hardware limit/used/remaining/slots.
 - Multi-threaded targets: other threads that hit the same `int3` while the first hit was being reported keep that hit and report it on the next `continue`. Removing a software breakpoint rewinds those threads onto the restored instruction and drops their pending hit, so they resume cleanly instead of one byte into it; the result lists them in `rewound_threads`. `detach` rewinds them the same way, and `step` on a thread holding a hit reports that hit first. Removing a hardware breakpoint or watchpoint drops other threads' pending hits from its debug-register slot (`dropped_held_stops`).
 - `condition` is checked for grammar and register names when planted; loads are only performed at hits, so `*(u16)(rdi+16) != 128` is accepted on a function entry even while `rdi` is not a pointer. The check does not tell whether a condition can ever hold: `*(u64)rdi == *(u64)rdi + 1` is accepted and never stops.
+- `capture` (with `action: "log"` only): up to 4 expressions in the `evaluate` grammar, checked like `condition` when planted and evaluated on the hitting thread at each logged hit. Each load costs one `process_vm_readv` per hit. `hit_log` shows the values per row as `captures: {"rdi": "0x..", ...}`; a load that fails reads `"unreadable"`.
+
+```json
+{ "addr": "set_state", "action": "log", "capture": ["rdi", "*(u64)(rdi+8)", "*(u32)(rsi+16)"] }
+```
+
+## hit_summary / hit_log
+
+Both read the hits of `action: "log"` breakpoints and watchpoints for the current launch/attach. Each launch or attach starts a fresh log; the run before stays readable with `previous: true`.
+
+`hit_summary` groups the hits by breakpoint, source line and thread, with watched-value changes (`recent: true` adds the last 10 rows). Its counts cover every hit of the run.
+
+`hit_log` lists the hits one row each, in sequence order across threads:
+
+```json
+{ "since_n": 0, "limit": 50, "tid": 4242, "breakpoint_id": 2, "previous": false, "record": false }
+```
+
+All arguments are optional. Each row is `{n, t_ns, dt_us_since_prev, tid, at, breakpoint_id}`, plus `captures` when the breakpoint has them, `old_hex`/`new_hex` for watchpoints, and `held: true` for a held stop.
+
+- `n` is the run's sequence number. `t_ns` is `CLOCK_MONOTONIC` when the tracer's `waitpid` returned the stop. `dt_us_since_prev` is the gap to the previous row that matches the same filters, in microseconds; it is `null` for the first.
+- `held: true` marks a hit that another thread took before the tracer stopped it, collected while the threads were being stopped after the previous hit and reported on the next `continue`. Its `t_ns` is when it was collected, after the row before it, so `t_ns` still rises; the hit itself happened at or before that time, possibly before the previous row's hit.
+- Order is the tracer's observation order, not the hardware order: the tracer polls the threads with naps of up to 5 ms, so two hits racing in one all-stop round may be reported swapped. `t_ns` narrows that but cannot fix it. True ordering needs record/replay.
+- Paging: pass the result's `next_n` as `since_n` to get the next page; every row comes back exactly once. `more` says whether matching rows remain past this page. A `since_n` past the run's next row is not clamped: it returns no rows and a `note` naming the run's `launch_number`, since it comes from an earlier run (each launch/attach restarts `n` at 1) or a log cleared with `hit_summary {clear}`; `next_n` is then the run's next row.
+- Arguments are checked: `since_n`, `breakpoint_id` and `ring` must be non-negative integers, `tid` a valid thread id, `limit` 1 to 1000.
+- The rows live in a ring of 200 rows per launch/attach. `hit_summary {ring: N}` (1 to 100,000) resizes the current run's ring; set it before the `continue` that logs. A row takes at most about 256 bytes (4 captures and watch bytes included), so the largest ring stays near 25 MB. `dropped` counts the rows evicted this run. When `since_n` asks for evicted rows, the result also has `missed` (counted before any filter) and a `note`.
+- `record: true` stores the returned rows as a Trace IR node (`trace_node_id`), linked to the active process.
 
 ## Address forms (read_memory / write_memory / set_breakpoint / disassemble / type_layout)
 
@@ -62,6 +115,8 @@ Empty arguments. Returns language/runtime hints from the binary path, maps and l
 - `native_or_unknown`: only when nothing above matched.
 
 `evidence` maps each hint to what matched, e.g. `{"go": "symbols runtime.main and runtime.goexit", "lua": "symbol lua_newstate"}`.
+
+`perf_map` is `{path, entries, bytes, truncated}` when the target has a perf map (see [lookup_symbol](#lookup_symbol)), else `null`; each `jit_regions` row carries `perf_map_entries`, the entries starting in it. Without a perf map, executable anonymous regions add a note naming the switches that make each runtime write one.
 
 ## evaluate
 
@@ -89,7 +144,7 @@ Each `frame_locals` `names` entry and `type_layout` `fields` entry selects by on
 
 In `type_layout` with `depth` >= 1, an exact match on a parent path (`hdr`) also lists its members (`hdr.a`, `hdr.b`, ...); the last-component rule (`a` matches `hdr.a`) applies to `type_layout` only, and `frame_locals` compares whole names.
 
-For a caller frame (`frame` >= 1) the `frame_locals` `label` shows the line of the call, the same line as that frame's `backtrace` row, and the result carries `call_line: true`; `pc_hex` stays the return address.
+For a caller frame (`frame` >= 1) the `frame_locals` `label` and that frame's `backtrace` row describe the call itself: function and line come from the byte before the return address, so a call to a noreturn function at the end of its caller still names the caller, and the offset is the return address's (`calls_bye+0x1b`). The `frame_locals` result carries `call_line: true` when that label has a line; `pc_hex` stays the return address.
 
 ## lookup_symbol
 
@@ -97,11 +152,42 @@ For a caller frame (`frame` >= 1) the `frame_locals` `label` shows the line of t
 { "query": "0x5a1330" }
 ```
 
-An address returns `location` with its `symbol`, `offset` and file:line. Addresses in .data/.bss resolve to the data symbol, also past the file-backed page where `.bss` is mapped anonymously (`big_bss+0x80000`). Heap and stack addresses return `location: null`. A name, `symbol+off` or `file:line` returns its runtime address; other text searches symbol names.
+An address returns `location` with its `symbol`, `offset` and file:line. Addresses in .data/.bss resolve to the data symbol, also past the file-backed page where `.bss` is mapped anonymously (`big_bss+0x80000`). Heap and stack addresses return `location: null`; use `addr_info` for those. A name, `symbol+off` or `file:line` returns its runtime address; other text searches symbol names.
 
 C++ (Itanium) names are demangled everywhere: labels, `backtrace`, `disassemble` and `lookup_symbol` show `ns::Widget::poke(int)`, not `_ZN2ns6Widget4pokeEi`. Any address field accepts a C++ function by its full signature (`ns::Widget::poke(int)`), its mangled name, or its name without parameters (`ns::Widget::poke`). When that name is overloaded (`ns::f(int)` and `ns::f(char const*)`), `ns::f` fails and lists the signatures; pass one of them or the mangled name. A signature at two addresses (the deleting `D0` and complete `D1` destructor are both `ns::Widget::~Widget()`) fails the same way and lists the mangled names; constructor and destructor aliases at one address (`C1`/`C2`, `D1`/`D2`) resolve by either mangled name. Compiler clones (`ns::checked(int) [clone .cold]`) resolve by their full or mangled name only, so `ns::checked` still means the function. An offset is split off only when a number follows the last `+`/`-`, so `operator+`, `operator-=` and `operator->` stay names and `operator+(A const&, A const&)+0x8` is offset 8. Search matches demangled and mangled names; search rows and `location` carry `mangled` when the symbol was mangled.
 
 PLT stubs (`.plt`, `.plt.sec`, `.plt.got`) carry `name@plt` symbols, so a call through the PLT reads `target: "0x... <fork@plt>"`, `lookup_symbol fork@plt` resolves the stub, and a pc inside it is labelled `fork@plt+0x4`. A bare `fork` still means the library function, never the stub.
+
+JIT code outside every mapped file is named from the target's perf map, `/tmp/perf-<pid>.map` in the target's mount namespace (lines `START SIZE name`, hex, as written by `PYTHONPERFSUPPORT=1`, `node --perf-basic-prof`, LuaJIT with `LUAJIT_USE_PERFTOOLS` or HotSpot `jcmd <pid> Compiler.perfmap`). The file is written by the target, so its names are marked and never stand in for real symbols: labels in stop locations, `set_breakpoint`, `backtrace` and `lookup_symbol` read `jit_answer+0x1 [perf-map]`, and `location.module` is `"[perf-map]"`. Only the explicit `perf-map!jit_answer` resolves a perf map name (a bare `jit_answer` does not), the most recently added entry wins when a name repeats, and an entry that lies inside a mapped file is refused. Search rows list perf map entries as `perf-map!name`. Breakpoints in perf map code skip the instruction-boundary check (`boundary_check: "skipped: ..."`). The file is re-read when its size or mtime changes: from where the last read stopped when it only grew (appended entries are named at the next stop), from the start when it was replaced or rewritten in place. A later line replaces earlier ones it overlaps. Bounds: at most 64 MiB and 1 M entries are read (`runtime_info` then reports `perf_map.truncated: true`), malformed lines are skipped, names are cut to 256 characters with control characters shown as `?` and Unicode format characters (bidi overrides, zero-width marks) removed, and a symlink or non-regular file is ignored.
+
+## addr_info
+
+```json
+{ "addr": "$rdi" }
+```
+
+Classifies any address (same address forms as `disassemble`). The result has `class`, a one-line `summary`, the containing `region` (full `/proc/<pid>/maps` row: perms, offset, dev, inode, path), and, where they apply, `section`, `symbol` (as in `lookup_symbol`) and `thread_stack_of` (tid). Three optional fields appear only when they apply:
+
+- `ambiguous: true`: `thread_stack_of` is a guess (see below).
+- `near_thread_stack` (tid): anonymous memory in a mapping holding that thread's sp, but outside its stack.
+- `stale_perf_map`: the perf map names this address although its mapping is not executable (or there is none); the class comes from the memory map.
+
+A thread's stack runs from its sp (less the 128-byte red zone) up to its TCB (`fs_base`), which glibc puts at the top of default and user-supplied stacks alike, so custom stacks the kernel merged into one mapping stay apart and unrelated memory merged above them is `anon`. When the TCB is not in the same mapping above sp (a non-glibc target), the thread with the greatest sp at or below the address is named with `ambiguous: true`. Below every sp of a mapping, the nearest sp above is named, with `ambiguous: true` when several stacks share the mapping. Farther than the target's `RLIMIT_STACK` (8 MiB if unlimited) from that sp, the address is `anon` instead. The main thread's kernel-named `[stack]` needs no bounds.
+
+| class | summary example |
+|---|---|
+| `module` | `libcrypto.so.3 .data rand_fork_count`, `fixture .rodata +0x2004` (offset from the module start when no symbol covers it), `fixture .bss big_bss+0x80000` |
+| `heap` | `[heap] +0x3a10`; `[heap] +0x10020 (stack of thread 1236, sp+0x20)` for a stack in a malloc'd buffer |
+| `stack` | `stack of thread 1234 (sp+0x18)`; `[stack] +0x..` when no traced thread's sp is in it |
+| `guard` | `guard page below thread 1235 stack` (a `---p` anonymous mapping directly below a stack) |
+| `no_access` | other `---p` anonymous mappings |
+| `shared_anon` | `shared anon rw-s +0x10` (MAP_SHARED anonymous, `/dev/zero (deleted)` in maps) |
+| `sysv_shm` / `memfd` | `SysV shm key 0x0000162e +0x10`, `memfd:ring +0x10` |
+| `jit` | anonymous executable mappings; `jit code py::f+0x10 [perf-map]` when the perf map names code in an executable mapping |
+| `anon`, `special`, `file` | other anonymous, `[vdso]`-style and non-ELF file mappings (no file offset for `(deleted)` files) |
+| `null_page` / `unmapped` | `null page (NULL+0x8)` below 0x10000; any other address outside every mapping |
+
+A data watchpoint stop's `watch.addr_location` falls back to this summary when the address has no symbol (heap, stack).
 
 ## maps / snapshot_ir / snapshot_ir_delta / project
 
@@ -110,6 +196,40 @@ PLT stubs (`.plt`, `.plt.sec`, `.plt.got`) carry `name@plt` symbols, so a call t
 ## list_targets / select_target / list_threads
 
 Multi-process session and `/proc` Thread IR nodes.
+
+Each `list_threads` entry shows where the thread is and why it is not making progress:
+
+| Field | Notes |
+|---|---|
+| `tid`, `state`, `current`, `traced`, `held_stop`, `pc`, `pc_location` | `state` is the `/proc` state letter; `held_stop` is a stop not yet reported |
+| `name` | `/proc/<tid>/comm` (`pthread_setname_np`) |
+| `cpu` | CPU it last ran on (`stat` field 39) |
+| `utime_ms`, `stime_ms` | User and system CPU time |
+| `voluntary_ctxt_switches`, `nonvoluntary_ctxt_switches` | From `/proc/<tid>/status` |
+| `sig_blocked` | `SigBlk` mask, `"0x..."` |
+| `wchan_before_stop` | Kernel wait channel sampled just before Petard stopped the thread (`futex_wait_queue`, `pipe_read`, ...). `null` when it was running, was already stopped (the thread that reported the stop) or the kernel hides it |
+| `syscall` | The syscall the thread was blocked in, or `null` (running in user space, or stopped at a syscall boundary) |
+| `unavailable` | Only when something could not be read: file (`comm`, `stat`, `status`, `regs`) to error. Its fields are `null` |
+
+`syscall` comes from the registers, because every thread is in a ptrace stop between tool calls. A thread whose sleep was interrupted by Petard's SIGSTOP has `orig_rax` = syscall number and `rax` = the call's return value, which the program has not seen yet:
+
+- a kernel restart code (`-ERESTARTSYS`, ...): the kernel restarts the call when the thread resumes (`read`, `futex`, `nanosleep`, ...);
+- `-EINTR`: the call returns EINTR to the program on resume (`epoll_wait`, `epoll_pwait`, `semop`, `sigtimedwait`, `inotify` `read`, ...), and `restart` is `null`.
+
+A thread stopped in user space (spinning, on a breakpoint) has `orig_rax` = -1, because it entered the kernel through an interrupt or exception, so a `-4` that user code left in `rax` is not reported. A syscall entry/exit stop is a boundary and is `null` too.
+
+| Field | Notes |
+|---|---|
+| `abi` | `x86_64` (`syscall`) or `i386` (`int 0x80`, also from a 64-bit process), from `PTRACE_GET_SYSCALL_INFO` or the `cd 80` bytes before the pc |
+| `nr`, `name` | Syscall number and name in that ABI. `name` is `null` if unknown: i386 names cover only the common blocking calls below 424 |
+| `args` | Six raw arguments: `rdi rsi rdx r10 r8 r9` (x86_64), `ebx ecx edx esi edi ebp` (i386) |
+| `interrupted` | `true`: the stop interrupted the call |
+| `restart` | `ERESTARTSYS`, `ERESTARTNOINTR`, `ERESTARTNOHAND`, `ERESTART_RESTARTBLOCK`, or `null`: the call returns EINTR to the program on resume |
+| `restarted` | `true`: the thread is in `restart_syscall`, the kernel's continuation of a call that an earlier stop interrupted with `ERESTART_RESTARTBLOCK` (`nanosleep`, `clock_nanosleep`, `poll` or `futex` with a timeout). `nr`, `name` and `args` are those of the original call, remembered when the thread was resumed; they are `restart_syscall`'s own when Petard did not see the first stop |
+| `futex` | `futex` only: `uaddr`, `op_name` (`FUTEX_WAIT_PRIVATE`, ...), `val`, `uaddr_location` (symbol of the futex word, such as a mutex global) |
+| `fd` | Calls whose first argument is a file descriptor (`read`, `write`, `recvfrom`, `accept4`, `epoll_wait`, ...): `{fd, target}`, target from `/proc/<pid>/fd` |
+
+`list_threads` also sets `syscall` (name) and, for a futex, `futex_uaddr` on each Thread IR node.
 
 ## apply_constraint / record_test / record_trace / snapshot_sandbox
 

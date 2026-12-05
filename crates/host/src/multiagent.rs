@@ -553,10 +553,12 @@ pub fn is_debugger_tool(name: &str) -> bool {
             | "restore_snapshot"
             | "backtrace"
             | "lookup_symbol"
+            | "addr_info"
             | "disassemble"
             | "read_output"
             | "select_thread"
             | "hit_summary"
+            | "hit_log"
             | "type_layout"
             | "frame_locals"
     )
