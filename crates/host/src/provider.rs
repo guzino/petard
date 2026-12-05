@@ -1921,7 +1921,8 @@ pub fn system_prompt(
          - Experiments: sweep (run one command over a parameter grid; reports which \
          parameter alone changes the result, and nondeterminism)\n\
          - Counting: set_breakpoint action=log / condition, then hit_summary (hits by \
-         line and thread in one continue); type_layout (struct fields by name); \
+         line and thread in one continue) or hit_log (each hit in order across threads, \
+         with timestamps and set_breakpoint capture values); type_layout (struct fields by name); \
          frame_locals (a frame's parameters and locals by name)\n\
          - Evidence: snapshot_ir / project\n\
          - Plan: update_todos (a live checklist for the user; send the whole list each \
@@ -2160,6 +2161,7 @@ pub fn is_debugger_tool(name: &str) -> bool {
             | "read_output"
             | "select_thread"
             | "hit_summary"
+            | "hit_log"
             | "type_layout"
             | "frame_locals"
     )
@@ -2187,6 +2189,7 @@ pub fn is_parallel_safe_tool(name: &str) -> bool {
             | "type_layout"
             | "frame_locals"
             | "hit_summary"
+            | "hit_log"
             | "snapshot_ir"
             | "list_processes"
             | "list_threads"
@@ -2243,7 +2246,7 @@ pub fn empty_reply_error(finish_reason: &str, reasoning_tokens: Option<u32>) -> 
 /// (#315). A plain `exec_test` run is not one: it routinely follows a wrong-constant fix
 /// too, which should still be proven live.
 fn verifies_logic(tool: &str) -> bool {
-    matches!(tool, "sweep" | "record_test" | "hit_summary")
+    matches!(tool, "sweep" | "record_test" | "hit_summary" | "hit_log")
 }
 
 /// Whether to remind the model to prove a fix with `write_memory` before promoting it:

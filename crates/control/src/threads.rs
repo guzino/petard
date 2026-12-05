@@ -24,6 +24,8 @@ pub struct Task {
     pub awaiting_initial_stop: bool,
     /// A stop seen while the other tasks were being stopped; reported on the next resume.
     pub held: Option<WaitStatus>,
+    /// `CLOCK_MONOTONIC` when `held` was taken from `waitpid` (its report comes later).
+    pub held_t_ns: u64,
     /// A real signal to deliver when the task is resumed (SIGSEGV, SIGCHLD, ...).
     pub deliver: Option<Signal>,
     /// `/proc/<tid>/wchan` sampled just before we sent the SIGSTOP of this stop: once
@@ -33,6 +35,25 @@ pub struct Task {
     /// interrupted it with `-ERESTART_RESTARTBLOCK`. The kernel continues it as
     /// `restart_syscall`, whose own registers no longer say what it waits for.
     pub restart_block: Option<crate::syscalls::SyscallCall>,
+}
+
+impl Task {
+    /// Keep `status` to report on the next resume, stamped with the time it was seen.
+    pub fn hold(&mut self, status: WaitStatus) {
+        self.held = Some(status);
+        self.held_t_ns = monotonic_ns();
+    }
+}
+
+/// `CLOCK_MONOTONIC` in nanoseconds: the time base of logged hits (`hit_log`).
+pub fn monotonic_ns() -> u64 {
+    let mut ts = libc::timespec {
+        tv_sec: 0,
+        tv_nsec: 0,
+    };
+    // SAFETY: `ts` is a valid, writable timespec; CLOCK_MONOTONIC always exists on Linux.
+    unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut ts) };
+    (ts.tv_sec as u64) * 1_000_000_000 + ts.tv_nsec as u64
 }
 
 #[derive(Debug, Clone)]
