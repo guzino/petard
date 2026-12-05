@@ -337,8 +337,18 @@ pub fn tool_schemas() -> Value {
         },
         {
             "name": "continue",
-            "description": "Continue execution until next stop. Steps past a soft-BP hit before re-arming. Returns stop_reason with the stop location (symbol+off (file:line)), watchpoint old/new bytes, and target output printed since the last stop. kind=log_limit means the auto-resume cap for log/conditional hits was reached (no breakpoint fired; breakpoint_id null, no watch): call continue again.",
-            "inputSchema": { "type": "object", "properties": {} }
+            "description": "Continue execution until next stop. Steps past a soft-BP hit before re-arming. Returns stop_reason with the stop location (symbol+off (file:line)), watchpoint old/new bytes, and target output printed since the last stop. kind=log_limit means the auto-resume cap for log/conditional hits was reached (no breakpoint fired; breakpoint_id null, no watch): call continue again. Always pass timeout_ms: when it elapses the target is stopped (all threads) and handed back with kind=timeout, tid, timeout_ms, elapsed_ms and thread_summary [{tid, state, pc_location}]; stopped=false means the target did not take the stop within 2 s (uninterruptible sleep) and is still running: call continue or stop to collect it.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "timeout_ms": {
+                        "type": "integer",
+                        "minimum": 10,
+                        "maximum": 600000,
+                        "description": "Stop the target and return kind=timeout after this many milliseconds. Absent: no timeout."
+                    }
+                }
+            }
         },
         {
             "name": "step",
@@ -923,7 +933,16 @@ pub(crate) async fn call_tool_with_meta(
             "stop" => app.session.stop(),
             "detach" => app.session.detach(),
             "reset" => app.session.reset(),
-            "continue" => app.session.cont(),
+            "continue" => {
+                let timeout = match args.get("timeout_ms") {
+                    None | Some(Value::Null) => None,
+                    Some(v) => match v.as_u64() {
+                        Some(ms @ 10..=600_000) => Some(std::time::Duration::from_millis(ms)),
+                        _ => anyhow::bail!("timeout_ms must be an integer from 10 to 600000, got {v}"),
+                    },
+                };
+                app.session.cont(timeout)
+            }
             "step" => app.session.step(),
             "step_over" => app.session.step_over(),
             "read_memory" => {

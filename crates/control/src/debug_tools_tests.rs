@@ -849,6 +849,161 @@ async fn pass_through_signal_during_step_off_does_not_repeat_the_hit() {
     assert_eq!(stop["stop_reason"]["kind"], "exited", "{stop}");
 }
 
+/// Targets that never stop by themselves: `spin` busy-loops, `deadlock` parks two
+/// threads in an ABBA mutex deadlock, `waitpid` blocks the parent on a child that
+/// stopped itself (printing the child pid first).
+const HANG_FIXTURE: &str = r#"#include <pthread.h>
+#include <signal.h>
+#include <stdio.h>
+#include <string.h>
+#include <sys/wait.h>
+#include <unistd.h>
+volatile unsigned long spins;
+pthread_mutex_t a = PTHREAD_MUTEX_INITIALIZER, b = PTHREAD_MUTEX_INITIALIZER;
+pthread_barrier_t both_hold_one;
+__attribute__((noinline)) void spin(void) {
+    for (;;) spins++;
+}
+void *lock_ab(void *arg) {
+    (void)arg;
+    pthread_mutex_lock(&a);
+    pthread_barrier_wait(&both_hold_one);
+    pthread_mutex_lock(&b);
+    return NULL;
+}
+void *lock_ba(void *arg) {
+    (void)arg;
+    pthread_mutex_lock(&b);
+    pthread_barrier_wait(&both_hold_one);
+    pthread_mutex_lock(&a);
+    return NULL;
+}
+int main(int argc, char **argv) {
+    const char *mode = argc > 1 ? argv[1] : "spin";
+    if (!strcmp(mode, "deadlock")) {
+        pthread_t t[2];
+        pthread_barrier_init(&both_hold_one, NULL, 2);
+        pthread_create(&t[0], NULL, lock_ab, NULL);
+        pthread_create(&t[1], NULL, lock_ba, NULL);
+        pthread_join(t[0], NULL);
+    } else if (!strcmp(mode, "waitpid")) {
+        pid_t child = fork();
+        if (child == 0) {
+            raise(SIGSTOP);
+            _exit(0);
+        }
+        printf("child=%d\n", (int)child);
+        fflush(stdout);
+        waitpid(child, NULL, 0);
+    } else {
+        spin();
+    }
+    return 0;
+}
+"#;
+
+/// `continue {timeout_ms}` on a target that never stops by itself.
+async fn cont_timeout(state: &Arc<Mutex<AppState>>, timeout_ms: u64) -> Value {
+    let started = std::time::Instant::now();
+    let stop = tokio::time::timeout(
+        std::time::Duration::from_secs(10),
+        tool(state, "continue", json!({ "timeout_ms": timeout_ms })),
+    )
+    .await
+    .expect("continue with timeout_ms returned");
+    let elapsed = started.elapsed().as_millis() as u64;
+    let reason = &stop["stop_reason"];
+    assert_eq!(reason["kind"], "timeout", "{stop}");
+    assert_ne!(reason["stopped"], false, "{stop}");
+    assert_eq!(reason["timeout_ms"].as_u64(), Some(timeout_ms), "{stop}");
+    assert!(
+        elapsed >= timeout_ms && elapsed < timeout_ms + 3000,
+        "{elapsed} ms: {stop}"
+    );
+    stop
+}
+
+/// Every thread is in the timeout's `thread_summary`, and every thread is stopped.
+async fn assert_all_threads_summarized(state: &Arc<Mutex<AppState>>, stop: &Value) {
+    let listed = tool(state, "list_threads", json!({})).await;
+    let tids = |v: &Value| -> Vec<i64> {
+        v.as_array()
+            .unwrap()
+            .iter()
+            .map(|t| t["tid"].as_i64().unwrap())
+            .collect()
+    };
+    let summary = &stop["stop_reason"]["thread_summary"];
+    assert_eq!(tids(summary), tids(&listed["threads"]), "{stop}\n{listed}");
+    for t in listed["threads"].as_array().unwrap() {
+        assert_eq!(t["state"], "t", "traced stop: {listed}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn continue_timeout_stops_a_spinning_and_a_deadlocked_target() {
+    let _serial = crate::tracer::TEST_SERIAL.lock().await;
+    let (state, _root) = pthread_state("debug-continue-timeout", "hang", HANG_FIXTURE).await;
+
+    tool(
+        &state,
+        "launch",
+        json!({ "binary": "hang", "args": ["spin"] }),
+    )
+    .await;
+    let refused = call_tool("continue", json!({ "timeout_ms": 5 }), &state).await;
+    assert!(refused.is_err(), "timeout_ms below 10 is refused");
+    let stop = cont_timeout(&state, 500).await;
+    assert!(
+        text(&stop["stop_reason"]["location"]).starts_with("spin+"),
+        "{stop}"
+    );
+    assert_all_threads_summarized(&state, &stop).await;
+    // The timeout's SIGSTOP was consumed: the next run is not cut short by it.
+    let again = cont_timeout(&state, 300).await;
+    assert!(
+        text(&again["stop_reason"]["location"]).starts_with("spin+"),
+        "{again}"
+    );
+    tool(&state, "reset", json!({})).await;
+
+    tool(
+        &state,
+        "launch",
+        json!({ "binary": "hang", "args": ["deadlock"] }),
+    )
+    .await;
+    let stop = cont_timeout(&state, 500).await;
+    assert_eq!(stop["stop_reason"]["threads"].as_u64(), Some(3), "{stop}");
+    assert_all_threads_summarized(&state, &stop).await;
+    let again = cont_timeout(&state, 200).await;
+    assert_all_threads_summarized(&state, &again).await;
+    tool(&state, "reset", json!({})).await;
+}
+
+// B-27 D2: the parent blocks in `waitpid` on a child that stopped itself.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn continue_timeout_returns_while_the_parent_waits_on_a_stopped_child() {
+    let _serial = crate::tracer::TEST_SERIAL.lock().await;
+    let (state, _root) = pthread_state("debug-continue-timeout-fork", "hang", HANG_FIXTURE).await;
+    tool(
+        &state,
+        "launch",
+        json!({ "binary": "hang", "args": ["waitpid"] }),
+    )
+    .await;
+    let stop = cont_timeout(&state, 500).await;
+    assert_all_threads_summarized(&state, &stop).await;
+    let printed = text(&stop["stop_reason"]["output"]["stdout"]["text"]).to_string();
+    let child: i32 = printed
+        .trim()
+        .strip_prefix("child=")
+        .and_then(|p| p.parse().ok())
+        .unwrap_or_else(|| panic!("child pid printed: {stop}"));
+    tool(&state, "reset", json!({})).await;
+    unsafe { libc::kill(child, libc::SIGKILL) };
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn watchpoint_fires_in_any_thread_and_reset_never_hangs() {
     let _serial = crate::tracer::TEST_SERIAL.lock().await;

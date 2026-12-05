@@ -74,9 +74,16 @@
       "name": "reset"
     },
     {
-      "description": "Continue execution until next stop. Steps past a soft-BP hit before re-arming. Returns stop_reason with the stop location (symbol+off (file:line)), watchpoint old/new bytes, and target output printed since the last stop. kind=log_limit means the auto-resume cap for log/conditional hits was reached (no breakpoint fired; breakpoint_id null, no watch): call continue again.",
+      "description": "Continue execution until next stop. Steps past a soft-BP hit before re-arming. Returns stop_reason with the stop location (symbol+off (file:line)), watchpoint old/new bytes, and target output printed since the last stop. kind=log_limit means the auto-resume cap for log/conditional hits was reached (no breakpoint fired; breakpoint_id null, no watch): call continue again. Always pass timeout_ms: when it elapses the target is stopped (all threads) and handed back with kind=timeout, tid, timeout_ms, elapsed_ms and thread_summary [{tid, state, pc_location}]; stopped=false means the target did not take the stop within 2 s (uninterruptible sleep) and is still running: call continue or stop to collect it.",
       "inputSchema": {
-        "properties": {},
+        "properties": {
+          "timeout_ms": {
+            "description": "Stop the target and return kind=timeout after this many milliseconds. Absent: no timeout.",
+            "maximum": 600000,
+            "minimum": 10,
+            "type": "integer"
+          }
+        },
         "type": "object"
       },
       "name": "continue"

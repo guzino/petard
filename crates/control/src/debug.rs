@@ -23,7 +23,7 @@ use std::os::unix::process::CommandExt;
 use std::path::Path;
 use std::process::{Command, Stdio};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct MapEntry {
@@ -58,6 +58,20 @@ pub struct StopReason {
     /// during this continue; details via `hit_summary`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub logged: Option<Value>,
+    /// `kind: "timeout"`: the `timeout_ms` the caller passed and how long the call ran.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timeout_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub elapsed_ms: Option<u64>,
+    /// `kind: "timeout"`: false when the target did not take the SIGSTOP within the
+    /// grace period (uninterruptible sleep); it is still running and the next
+    /// `continue` or `stop` waits for that stop.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stopped: Option<bool>,
+    /// `kind: "timeout"`: `[{tid, state, pc_location}]` for every thread, to classify
+    /// the hang without a `select_thread` + `backtrace` per thread.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thread_summary: Option<Value>,
     /// Hint linking a crash to the debugger, e.g. a software breakpoint planted inside
     /// the faulting instruction.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -86,6 +100,9 @@ const HIT_LOG_RECENT: usize = 200;
 /// A logging `continue` hands back to the agent after this many hits or this long.
 const MAX_AUTO_HITS: u64 = 100_000;
 const MAX_AUTO_TIME: Duration = Duration::from_secs(120);
+/// After a `continue` deadline SIGSTOPs the target, how long to wait for that stop. A
+/// task in uninterruptible sleep only takes it when the sleep ends.
+const TIMEOUT_STOP_GRACE: Duration = Duration::from_secs(2);
 
 enum AutoResume {
     Stop,
@@ -191,6 +208,9 @@ struct TargetSlot {
     pending_rearm: Option<(u64, i32)>,
     /// Every thread of the target and its ptrace state (all-stop).
     tasks: Tasks,
+    /// A `continue` timed out before the target took its SIGSTOP: the target still runs
+    /// and the next `continue` or `stop` waits for that stop instead of resuming.
+    timeout_stop_unanswered: bool,
     /// stdout/stderr of a launched target (attach has none).
     output: Option<Arc<OutputCapture>>,
 }
@@ -583,6 +603,7 @@ impl DebugSession {
                 next_bp_id: 1,
                 pending_rearm: None,
                 tasks: Tasks::new(raw),
+                timeout_stop_unanswered: false,
                 output: Some(Arc::clone(&output)),
             },
         );
@@ -666,6 +687,7 @@ impl DebugSession {
                 next_bp_id: 1,
                 pending_rearm: None,
                 tasks,
+                timeout_stop_unanswered: false,
                 output: None,
             },
         );
@@ -752,6 +774,11 @@ impl DebugSession {
 
     pub fn stop(&mut self) -> Result<serde_json::Value> {
         let pid = self.require_pid()?;
+        // The SIGSTOP of a timed-out `continue` is still on its way: wait for that one.
+        if self.active_slot()?.timeout_stop_unanswered {
+            let out = self.cont(None)?;
+            return Ok(serde_json::json!({ "ok": true, "stop_reason": out["stop_reason"] }));
+        }
         // Between tool calls the target is always all-stopped: a SIGSTOP would stay queued
         // and a wait for it would block forever.
         if self.active_slot()?.tasks.all_stopped() {
@@ -791,21 +818,24 @@ impl DebugSession {
         }
     }
 
-    pub fn cont(&mut self) -> Result<serde_json::Value> {
+    /// `continue`. With `timeout`, the target is stopped (all-stop) and handed back as
+    /// `kind: "timeout"` when it has not stopped by itself in time.
+    pub fn cont(&mut self, timeout: Option<Duration>) -> Result<serde_json::Value> {
         let pid = self.require_live_pid()?.as_raw();
         self.memory.resumed(pid);
-        let out = self.cont_auto(pid);
+        let out = self.cont_auto(pid, timeout);
         self.mem_settle(pid, &out);
         out
     }
 
     /// `continue`, resuming by itself past false conditions and logging breakpoints.
-    fn cont_auto(&mut self, pid: i32) -> Result<serde_json::Value> {
-        let started = std::time::Instant::now();
+    fn cont_auto(&mut self, pid: i32, timeout: Option<Duration>) -> Result<serde_json::Value> {
+        let started = Instant::now();
+        let deadline = timeout.map(|t| started + t);
         let (mut logged, mut skipped) = (0u64, 0u64);
         let mut capped: Option<(&'static str, Option<u64>)> = None;
         let mut reason = loop {
-            let reason = self.cont_inner()?;
+            let reason = self.cont_inner(deadline)?;
             match self.auto_resume(&reason)? {
                 AutoResume::Stop => break reason,
                 AutoResume::Logged => logged += 1,
@@ -830,32 +860,87 @@ impl DebugSession {
             if let Some((cap, resumed_bp)) = capped {
                 info["cap"] = serde_json::json!(cap);
                 info["last_resumed_breakpoint_id"] = serde_json::json!(resumed_bp);
+            } else if reason.kind == "timeout" {
+                info["cap"] = serde_json::json!("timeout");
             }
             reason.logged = Some(info);
+        }
+        if reason.kind == "timeout" {
+            reason.timeout_ms = timeout.map(|t| t.as_millis() as u64);
+            reason.elapsed_ms = Some(started.elapsed().as_millis() as u64);
+            if reason.stopped.is_none() {
+                reason.thread_summary = self.thread_summary();
+            }
         }
         let reason = self.annotate_stop(reason, pid);
         Ok(serde_json::json!({ "stop_reason": reason }))
     }
 
-    fn cont_inner(&mut self) -> Result<StopReason> {
-        // Classic soft-BP: step off the restored site before re-planting int3.
-        self.step_past_pending_rearm()?;
-        let pid = self.require_live_pid()?;
-        self.apply_all_breakpoints()
-            .map_err(|e| self.escalate_gone(e))?;
-        // A second thread stopped while the first stop was being reported: report it now
-        // without resuming anything.
-        if let Some((tid, status)) = self.active_slot_mut()?.tasks.take_held() {
-            return self.report_task_stop(tid, status);
-        }
-        self.gate.enter(pid.as_raw());
-        if let Err(e) = self.resume_all_tasks() {
-            self.gate.leave(pid.as_raw());
-            return Err(self.escalate_gone(e));
-        }
+    /// `[{tid, state, pc_location}]` of every thread of the active target.
+    fn thread_summary(&mut self) -> Option<Value> {
+        let listed = self.list_threads().ok()?;
+        let summary = listed["threads"]
+            .as_array()?
+            .iter()
+            .map(|t| {
+                serde_json::json!({
+                    "tid": t["tid"],
+                    "state": t["state"],
+                    "pc_location": t["pc_location"],
+                })
+            })
+            .collect();
+        Some(Value::Array(summary))
+    }
+
+    /// Resume every thread and wait for the next stop. At `deadline` the target is sent
+    /// one SIGSTOP through the interrupt gate (stale-SIGSTOP accounting included) and
+    /// that stop is reported as `kind: "timeout"`.
+    fn cont_inner(&mut self, deadline: Option<Instant>) -> Result<StopReason> {
+        let still_running = std::mem::take(&mut self.active_slot_mut()?.timeout_stop_unanswered);
+        let pid = if still_running {
+            self.require_live_pid()?
+        } else {
+            // Classic soft-BP: step off the restored site before re-planting int3.
+            self.step_past_pending_rearm()?;
+            let pid = self.require_live_pid()?;
+            self.apply_all_breakpoints()
+                .map_err(|e| self.escalate_gone(e))?;
+            // A second thread stopped while the first stop was being reported: report it
+            // now without resuming anything.
+            if let Some((tid, status)) = self.active_slot_mut()?.tasks.take_held() {
+                return self.report_task_stop(tid, status);
+            }
+            self.gate.enter(pid.as_raw());
+            if let Err(e) = self.resume_all_tasks() {
+                self.gate.leave(pid.as_raw());
+                return Err(self.escalate_gone(e));
+            }
+            pid
+        };
+        let mut timeout_sigstop_sent = still_running;
+        let mut deadline = deadline;
         let reason = loop {
-            let (tid, status) = match self.wait_any_task() {
-                Ok(x) => x,
+            let (tid, status) = match self.wait_any_task(deadline) {
+                Ok(Some(x)) => x,
+                Ok(None) if !timeout_sigstop_sent => {
+                    timeout_sigstop_sent = true;
+                    if let Err(e) = self.gate.interrupt() {
+                        self.gate.leave(pid.as_raw());
+                        return Err(e);
+                    }
+                    deadline = Some(Instant::now() + TIMEOUT_STOP_GRACE);
+                    continue;
+                }
+                Ok(None) => {
+                    // The gate stays armed: the stop is collected by the next call.
+                    self.active_slot_mut()?.timeout_stop_unanswered = true;
+                    break StopReason {
+                        kind: "timeout".into(),
+                        stopped: Some(false),
+                        ..Default::default()
+                    };
+                }
                 Err(e) => {
                     self.gate.leave(pid.as_raw());
                     return Err(self.escalate_gone(e));
@@ -879,14 +964,22 @@ impl DebugSession {
                 break self.process_gone_reason(gone);
             }
             if interrupted {
+                let mut threads = 1;
                 if let Ok(slot) = self.active_slot_mut() {
                     slot.tasks.current = tid;
+                    threads = slot.tasks.len();
                 }
                 self.sync_ir_process("stopped");
+                let kind = if timeout_sigstop_sent {
+                    "timeout"
+                } else {
+                    "interrupted"
+                };
                 break StopReason {
-                    kind: "interrupted".into(),
+                    kind: kind.into(),
                     signal: Some("SIGSTOP".into()),
                     tid: Some(tid),
+                    threads: (threads > 1).then_some(threads),
                     ..Default::default()
                 };
             }
@@ -2818,11 +2911,11 @@ impl DebugSession {
         if !self.targets.contains_key(&pid) {
             return;
         }
-        let reason = out
-            .as_ref()
-            .ok()
-            .and_then(|v| v["stop_reason"]["kind"].as_str())
-            .unwrap_or("error");
+        let stop = out.as_ref().ok().map(|v| &v["stop_reason"]);
+        if stop.is_some_and(|r| r["stopped"] == false) {
+            return;
+        }
+        let reason = stop.and_then(|r| r["kind"].as_str()).unwrap_or("error");
         self.mem_stopped(pid, reason);
     }
 
@@ -3042,7 +3135,8 @@ impl DebugSession {
     /// Wait until any running task of the active target reports. Each task is polled
     /// with a non-blocking `__WALL` wait: a blocking wait on one task would never see
     /// the others (and would deadlock on a leader whose threads are unreaped zombies).
-    fn wait_any_task(&mut self) -> Result<(i32, WaitStatus)> {
+    /// Returns `None` once `deadline` has passed with no report.
+    fn wait_any_task(&mut self, deadline: Option<Instant>) -> Result<Option<(i32, WaitStatus)>> {
         let mut nap = Duration::from_micros(100);
         loop {
             let slot = self.active_slot()?;
@@ -3063,13 +3157,16 @@ impl DebugSession {
                                 t.stopped = true;
                             }
                         }
-                        return Ok((tid, status));
+                        return Ok(Some((tid, status)));
                     }
                     Err(Errno::ECHILD) if tid != leader => {
                         self.active_slot_mut()?.tasks.remove(tid);
                     }
                     Err(e) => return Err(anyhow!("waitpid {tid}: {e} (ESRCH)")),
                 }
+            }
+            if deadline.is_some_and(|d| Instant::now() >= d) {
+                return Ok(None);
             }
             std::thread::sleep(nap);
             nap = (nap * 2).min(Duration::from_millis(5));
@@ -4057,7 +4154,7 @@ pub(crate) mod tests {
                 ready_tx.send((pid, s.interrupt_gate())).unwrap();
                 for cmd in cmd_rx {
                     let out = match cmd {
-                        "cont" => s.cont(),
+                        "cont" => s.cont(None),
                         "step" => s.step(),
                         "reset" => s.reset(),
                         _ => unreachable!(),
