@@ -1269,13 +1269,33 @@ pub(crate) fn short_path(path: &str) -> String {
 }
 
 /// `.eh_frame` rule for one pc: CFA = `cfa_reg` + `cfa_offset`, return address and
-/// saved rbp at CFA-relative offsets.
+/// saved rbp at CFA-relative offsets, and how each callee-saved register
+/// ([`CALLEE_SAVED`] order) is recovered.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct FrameRule {
     pub cfa_reg: CfaReg,
     pub cfa_offset: i64,
     pub ra_offset: Option<i64>,
     pub rbp_offset: Option<i64>,
+    pub saved: [SavedRule; 6],
+}
+
+/// Registers the x86-64 SysV ABI makes a callee preserve, in [`FrameRule::saved`] order.
+pub const CALLEE_SAVED: [&str; 6] = ["rbx", "rbp", "r12", "r13", "r14", "r15"];
+
+/// How the caller's value of one callee-saved register is recovered at a pc.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SavedRule {
+    /// No rule or `same_value`: the function has not changed it yet.
+    Unchanged,
+    /// Saved in memory at CFA + offset.
+    At(i64),
+    /// The caller's value is CFA + offset.
+    CfaPlus(i64),
+    /// Held in another register (DWARF number).
+    InRegister(u16),
+    /// `undefined`, a DWARF expression or another rule this unwinder does not evaluate.
+    Unknown(&'static str),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1572,9 +1592,19 @@ impl Resolver {
 
     /// Call-frame rule for `pc` from the owning module's `.eh_frame`.
     pub fn frame_rule(&self, pc: u64) -> Option<FrameRule> {
+        self.frame_rule_or_why(pc).ok()
+    }
+
+    /// Like [`Self::frame_rule`], and when there is none, why: `Some` when `.eh_frame`
+    /// covers `pc` with a CFA this unwinder cannot use (a DWARF expression, as in PLT
+    /// stubs and sigreturn trampolines, or another base register), `None` without CFI.
+    pub fn frame_rule_or_why(
+        &self,
+        pc: u64,
+    ) -> std::result::Result<FrameRule, Option<&'static str>> {
         use gimli::{EndianSlice, RunTimeEndian, UnwindSection};
-        let m = self.module_at(pc)?;
-        let (data, eh_addr) = m.info.eh_frame.as_ref()?;
+        let m = self.module_at(pc).ok_or(None)?;
+        let (data, eh_addr) = m.info.eh_frame.as_ref().ok_or(None)?;
         let endian = if m.info.little_endian {
             RunTimeEndian::Little
         } else {
@@ -1593,7 +1623,7 @@ impl Resolver {
                 rel,
                 gimli::EhFrame::<EndianSlice<'_, RunTimeEndian>>::cie_from_offset,
             )
-            .ok()?;
+            .map_err(|_| None)?;
         let (cfa_reg, cfa_offset) = match row.cfa() {
             gimli::CfaRule::RegisterAndOffset { register, offset } => {
                 let reg = if *register == gimli::X86_64::RSP {
@@ -1601,21 +1631,34 @@ impl Resolver {
                 } else if *register == gimli::X86_64::RBP {
                     CfaReg::Rbp
                 } else {
-                    return None;
+                    return Err(Some("CFA is relative to a register other than rsp or rbp"));
                 };
                 (reg, *offset)
             }
-            _ => return None,
+            gimli::CfaRule::Expression(_) => return Err(Some("CFA is a DWARF expression")),
         };
         let offset_of = |reg: gimli::Register| match row.register(reg) {
             Some(gimli::RegisterRule::Offset(n)) => Some(n),
             _ => None,
         };
-        Some(FrameRule {
+        let saved_rule = |reg: gimli::Register| match row.register(reg) {
+            None | Some(gimli::RegisterRule::SameValue) => SavedRule::Unchanged,
+            Some(gimli::RegisterRule::Offset(n)) => SavedRule::At(n),
+            Some(gimli::RegisterRule::ValOffset(n)) => SavedRule::CfaPlus(n),
+            Some(gimli::RegisterRule::Register(r)) => SavedRule::InRegister(r.0),
+            Some(gimli::RegisterRule::Undefined) => SavedRule::Unknown("undefined"),
+            Some(gimli::RegisterRule::Expression(_) | gimli::RegisterRule::ValExpression(_)) => {
+                SavedRule::Unknown("a DWARF expression")
+            }
+            Some(_) => SavedRule::Unknown("an unsupported rule"),
+        };
+        use gimli::X86_64 as R;
+        Ok(FrameRule {
             cfa_reg,
             cfa_offset,
-            ra_offset: offset_of(gimli::X86_64::RA),
-            rbp_offset: offset_of(gimli::X86_64::RBP),
+            ra_offset: offset_of(R::RA),
+            rbp_offset: offset_of(R::RBP),
+            saved: [R::RBX, R::RBP, R::R12, R::R13, R::R14, R::R15].map(saved_rule),
         })
     }
 
@@ -2760,6 +2803,9 @@ pub struct FrameScope {
     /// parameters and locals are not written yet and the frame base may still be the
     /// caller's.
     pub body_start: Option<u64>,
+    /// Return type: name, byte size and scalar kind (`None` for aggregates). `None` for
+    /// a function without `DW_AT_type` (void).
+    pub return_type: Option<(String, Option<u64>, Option<ScalarKind>)>,
 }
 
 /// Parameters and locals in scope at module-relative `rel_pc`, from the DWARF of `path`.
@@ -2791,9 +2837,9 @@ fn find_frame_scope(dwarf: &gimli::Dwarf<Reader<'_>>, rel_pc: u64) -> Result<Opt
         let sub = unit.entry(offset)?;
         // An out-of-line definition names itself through DW_AT_specification, a concrete
         // instance of an inlined function through DW_AT_abstract_origin.
-        let function = origin_info(dwarf, &unit, &sub)
-            .name
-            .unwrap_or_else(|| "<anon>".into());
+        let origin = origin_info(dwarf, &unit, &sub);
+        let function = origin.name.unwrap_or_else(|| "<anon>".into());
+        let return_type = origin.ty;
         let frame_base = match sub.attr_value(gimli::DW_AT_frame_base) {
             Some(gimli::AttributeValue::Exprloc(e)) => frame_base_rule(e, unit.encoding()),
             _ => FrameBaseRule::Unknown,
@@ -2818,6 +2864,7 @@ fn find_frame_scope(dwarf: &gimli::Dwarf<Reader<'_>>, rel_pc: u64) -> Result<Opt
             frame_base,
             vars,
             body_start,
+            return_type,
         }));
     }
     Ok(None)

@@ -147,7 +147,7 @@ pub fn classify(tool: &str) -> ToolClass {
         "launch" | "attach" | "detach" | "reset" => ("lifecycle", true, true),
         "select_target" => ("lifecycle", true, false),
         "set_breakpoint" | "remove_breakpoint" => ("breakpoints", true, true),
-        "write_memory" | "set_regs" => ("mutate-live", true, true),
+        "write_memory" | "set_regs" | "force_return" => ("mutate-live", true, true),
         "workspace_write" | "workspace_patch" => ("mutate-source", true, true),
         "exec_build" | "exec_test" | "run_binary" | "record_test" | "record_trace" => {
             ("verify", true, false)
@@ -916,6 +916,7 @@ mod tests {
         "write_memory",
         "get_regs",
         "set_regs",
+        "force_return",
         "set_breakpoint",
         "remove_breakpoint",
         "breakpoint_limits",

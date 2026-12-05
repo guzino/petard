@@ -2010,7 +2010,14 @@ async fn model_turn_inner(
             }
         } else if matches!(
             name,
-            "write_memory" | "continue" | "step" | "step_over" | "set_regs" | "reset" | "detach"
+            "write_memory"
+                | "continue"
+                | "step"
+                | "step_over"
+                | "set_regs"
+                | "force_return"
+                | "reset"
+                | "detach"
         ) {
             if name == "reset" || name == "detach" {
                 inspect.live = false;

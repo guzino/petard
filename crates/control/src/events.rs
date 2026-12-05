@@ -553,6 +553,27 @@ pub fn summarize_args(tool: &str, args: &Value) -> String {
             None => format!("addr={}", addr_arg(args)),
         },
         "evaluate" => truncate(args.get("expr").and_then(|v| v.as_str()).unwrap_or(""), 48),
+        "force_return" => {
+            let mut s = match args.get("value") {
+                Some(Value::String(v)) => format!("value={v}"),
+                Some(v) if !v.is_null() => format!("value={v}"),
+                _ => "value=(rax kept)".into(),
+            };
+            if let Some(f) = args.get("float").filter(|v| !v.is_null()) {
+                s.push_str(&format!(" float={f}"));
+            }
+            if let Some(n) = args
+                .get("frame")
+                .and_then(|v| v.as_u64())
+                .filter(|n| *n > 0)
+            {
+                s.push_str(&format!(" frame={n}"));
+            }
+            if args.get("force").and_then(|v| v.as_bool()) == Some(true) {
+                s.push_str(" force");
+            }
+            truncate(&s, 64)
+        }
         "apply_constraint" | "record_test" | "record_trace" => truncate(
             args.get("key")
                 .or_else(|| args.get("text"))
