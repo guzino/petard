@@ -2937,6 +2937,7 @@ impl DebugSession {
             stacks: &stacks,
             stack_cap: stack_rlimit(slot.pid.as_raw())
                 .unwrap_or(memory::classify::DEFAULT_STACK_CAP),
+            tcb_size: tcb_size(slot.pid, resolver),
         };
         Ok(memory::classify::classify(
             addr,
@@ -5795,6 +5796,18 @@ fn stack_rlimit(pid: i32) -> Option<u64> {
         .next()?
         .parse()
         .ok()
+}
+
+/// `sizeof(struct pthread)` from the target's glibc, which exports it for libthread_db.
+fn tcb_size(pid: Pid, resolver: &Resolver) -> u64 {
+    let read = || {
+        let at = resolver.resolve_str("_thread_db_sizeof_pthread").ok()?;
+        let mut buf = [0u8; 4];
+        read_proc_mem(pid, at, &mut buf).ok()?;
+        let size = u64::from(u32::from_le_bytes(buf));
+        (0x100..=0x10000).contains(&size).then_some(size)
+    };
+    read().unwrap_or(memory::classify::DEFAULT_TCB_SIZE)
 }
 
 fn parse_maps(pid: i32) -> Result<Vec<MapEntry>> {

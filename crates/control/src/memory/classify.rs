@@ -16,6 +16,9 @@ const NULL_PAGE_END: u64 = 0x10000;
 pub const DEFAULT_STACK_CAP: u64 = 8 << 20;
 /// x86-64 SysV red zone: a leaf function's locals may sit this far below sp.
 const RED_ZONE: u64 = 128;
+/// `sizeof(struct pthread)` on x86-64 glibc 2.36, for a target whose libc does not export
+/// `_thread_db_sizeof_pthread`.
+pub const DEFAULT_TCB_SIZE: u64 = 0x940;
 const DELETED: &str = " (deleted)";
 
 #[derive(Debug, Clone, Serialize)]
@@ -23,7 +26,7 @@ pub struct AddrClass {
     pub addr: u64,
     pub addr_hex: String,
     /// `module`, `heap`, `stack`, `guard`, `no_access`, `shared_anon`, `sysv_shm`,
-    /// `memfd`, `jit`, `anon`, `special`, `file`, `null_page` or `unmapped`.
+    /// `memfd`, `jit`, `anon`, `special`, `file`, `null_page`, `unmapped` or `tcb`.
     pub class: &'static str,
     pub summary: String,
     pub region: Option<MemRegion>,
@@ -31,6 +34,9 @@ pub struct AddrClass {
     /// `Location::to_json` of the covering symbol, for module addresses.
     pub symbol: Option<Value>,
     pub thread_stack_of: Option<i32>,
+    /// The thread whose TCB (glibc `struct pthread`, from its `fs_base` up) holds `addr`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tcb_of: Option<i32>,
     /// `thread_stack_of` is a guess: the thread's stack top is unknown, or several
     /// stacks share the mapping and `addr` is below the nearest sp.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
@@ -59,10 +65,18 @@ impl ThreadStack {
     }
 }
 
-/// The traced threads and the largest stack one can have.
+/// The traced threads, the largest stack one can have, and the size of a TCB.
 pub struct Threads<'a> {
     pub stacks: &'a [ThreadStack],
     pub stack_cap: u64,
+    pub tcb_size: u64,
+}
+
+/// What `addr` is to the threads whose sp lies in its mapping.
+enum ThreadHit {
+    Stack(StackHit),
+    /// The thread's TCB, at this offset from its `fs_base`.
+    Tcb(i32, u64),
 }
 
 /// The thread whose stack holds `addr` inside `r`.
@@ -91,11 +105,12 @@ impl Threads<'_> {
             .collect()
     }
 
-    /// Thread whose stack holds `addr` in an unnamed or heap mapping `r`, in order:
-    /// between its sp (less the red zone) and its TCB; above the greatest sp at or below
-    /// `addr` when that thread's TCB is unknown (a guess); else, below every such sp,
-    /// the unused part of the nearest stack above.
-    fn stack_hit(&self, addr: u64, r: &MemRegion) -> Option<StackHit> {
+    /// Thread whose stack or TCB holds `addr` in an unnamed or heap mapping `r`, in
+    /// order: between its sp (less the red zone) and its TCB; inside its TCB; above the
+    /// greatest sp at or below `addr` when that thread's TCB is unknown (a guess); else
+    /// the unused part of the nearest stack above, down to its [`Self::floor`].
+    /// `guarded`: `r` starts right above a no-access mapping.
+    fn stack_hit(&self, addr: u64, r: &MemRegion, guarded: bool) -> Option<ThreadHit> {
         let stacks = self.in_region(r);
         let bounded = stacks
             .iter()
@@ -103,17 +118,58 @@ impl Threads<'_> {
             .filter(|t| addr.saturating_add(RED_ZONE) >= t.sp)
             .max_by_key(|t| t.sp);
         if let Some(t) = bounded {
-            return Some(StackHit::of(t, false));
+            return Some(ThreadHit::Stack(StackHit::of(t, false)));
+        }
+        let in_tcb = stacks.iter().find(|t| {
+            t.top_in(r)
+                .is_some_and(|top| addr >= top && addr - top < self.tcb_size)
+        });
+        if let Some(t) = in_tcb {
+            return Some(ThreadHit::Tcb(t.tid, addr - t.tcb));
         }
         let below = stacks.iter().filter(|t| t.sp <= addr).max_by_key(|t| t.sp);
         if let Some(t) = below.filter(|t| t.top_in(r).is_none()) {
-            return Some(StackHit::of(t, true));
+            return Some(ThreadHit::Stack(StackHit::of(t, true)));
         }
         let above = stacks.iter().filter(|t| t.sp > addr).min_by_key(|t| t.sp)?;
-        Some(StackHit::of(
+        if addr < self.floor(above, below, &stacks, r, guarded) {
+            return None;
+        }
+        Some(ThreadHit::Stack(StackHit::of(
             above,
             stacks.len() > 1 || above.top_in(r).is_none(),
-        ))
+        )))
+    }
+
+    /// Lowest address of `t`'s stack in `r`, never inside the TCB of `below` (the thread
+    /// with the next lower sp, whose TCB is known). The bottom itself: the start of `r`
+    /// when `t` is the lowest stack and a guard sits below `r` (glibc allocates the stack
+    /// block right above it); else, when another TCB sits above `t`'s in `r` (slices of
+    /// one buffer), one slice of that size below `t`'s TCB; else unknown, and only
+    /// `stack_cap` bounds it.
+    fn floor(
+        &self,
+        t: &ThreadStack,
+        below: Option<&ThreadStack>,
+        stacks: &[ThreadStack],
+        r: &MemRegion,
+        guarded: bool,
+    ) -> u64 {
+        let past_lower_tcb = below.map_or(0, |b| b.tcb.saturating_add(self.tcb_size));
+        let slice_below = t.top_in(r).and_then(|top| {
+            let next = stacks
+                .iter()
+                .filter_map(|o| o.top_in(r))
+                .filter(|&o| o > top)
+                .min()?;
+            Some(top.saturating_sub(next - top))
+        });
+        let bottom = match slice_below {
+            _ if guarded && below.is_none() => r.start,
+            Some(b) => b,
+            None => 0,
+        };
+        past_lower_tcb.max(bottom)
     }
 
     /// In the kernel-named `[stack]`: the greatest sp at or below `addr`, else the
@@ -171,6 +227,7 @@ pub fn classify(
         section: None,
         symbol: None,
         thread_stack_of: None,
+        tcb_of: None,
         ambiguous: false,
         near_thread_stack: None,
         stale_perf_map: None,
@@ -209,17 +266,27 @@ pub fn classify(
     let r = &regions[i];
     let off = addr - r.start;
     let anon = r.path.is_empty();
+    let guarded = i
+        .checked_sub(1)
+        .map(|j| &regions[j])
+        .is_some_and(|g| g.end == r.start && g.perms.starts_with("---"));
     let (class, summary) = if r.path == "[heap]" {
         // Not below an sp: heap data under a stack buffer is not that stack.
-        let hit = threads
-            .stack_hit(addr, r)
-            .filter(|h| addr.saturating_add(RED_ZONE) >= h.sp);
+        let hit = threads.stack_hit(addr, r, guarded).filter(|h| match h {
+            ThreadHit::Stack(h) => addr.saturating_add(RED_ZONE) >= h.sp,
+            ThreadHit::Tcb(..) => true,
+        });
         match hit {
-            Some(h) => {
+            Some(ThreadHit::Stack(h)) => {
                 out.thread_stack_of = Some(h.tid);
                 out.ambiguous = h.ambiguous;
                 let at = sp_relative(addr, h.sp);
                 let s = format!("[heap] +0x{off:x} (stack of thread {}, {at})", h.tid);
+                ("heap", s)
+            }
+            Some(ThreadHit::Tcb(tid, at)) => {
+                out.tcb_of = Some(tid);
+                let s = format!("[heap] +0x{off:x} (TCB of thread {tid}, fs_base+0x{at:x})");
                 ("heap", s)
             }
             None => ("heap", format!("[heap] +0x{off:x}")),
@@ -235,14 +302,24 @@ pub fn classify(
             }
             None => ("stack", format!("[stack] +0x{off:x}")),
         }
-    } else if let Some(h) = threads
-        .stack_hit(addr, r)
-        .filter(|h| anon && h.sp.abs_diff(addr) <= threads.stack_cap)
-    {
-        out.thread_stack_of = Some(h.tid);
-        out.ambiguous = h.ambiguous;
-        let at = sp_relative(addr, h.sp);
-        ("stack", format!("stack of thread {} ({at})", h.tid))
+    } else if let Some(hit) = threads.stack_hit(addr, r, guarded).filter(|h| {
+        anon && match h {
+            ThreadHit::Stack(h) => h.sp.abs_diff(addr) <= threads.stack_cap,
+            ThreadHit::Tcb(..) => true,
+        }
+    }) {
+        match hit {
+            ThreadHit::Stack(h) => {
+                out.thread_stack_of = Some(h.tid);
+                out.ambiguous = h.ambiguous;
+                let at = sp_relative(addr, h.sp);
+                ("stack", format!("stack of thread {} ({at})", h.tid))
+            }
+            ThreadHit::Tcb(tid, at) => {
+                out.tcb_of = Some(tid);
+                ("tcb", format!("TCB of thread {tid} (fs_base+0x{at:x})"))
+            }
+        }
     } else if anon && r.perms.starts_with("---") {
         let above = regions.get(i + 1).filter(|n| n.start == r.end);
         match above.filter(|n| n.path == "[stack]" || threads.bottom_stack(n).is_some()) {
@@ -318,6 +395,9 @@ mod tests {
 7f0000c20000-7f0000c21000 rw-s 00003000 00:01 8 /memfd:ring (deleted)
 7f0000c30000-7f0000c31000 r--p 00004000 08:01 9 /tmp/gone.dat (deleted)
 7f0001000000-7f0003000000 rw-p 00000000 00:00 0
+7f0004000000-7f0004100000 rw-p 00000000 00:00 0
+7f0005000000-7f0005001000 ---p 00000000 00:00 0
+7f0005001000-7f0005200000 rw-p 00000000 00:00 0
 7ffc00000000-7ffc00021000 rw-p 00000000 00:00 0 [stack]
 7ffc00100000-7ffc00102000 r-xp 00000000 00:00 0 [vdso]
 ";
@@ -330,6 +410,10 @@ mod tests {
     /// on custom stacks carved from one 32 MiB mmap (one VMA): 102 and 103 in adjacent
     /// 1 MiB slices at the bottom with their TCBs at each slice's top, then unrelated
     /// memory up to 104, whose TCB is unknown. 105 runs on a stack malloc'd in [heap].
+    /// 106 and 107 run on the middle two 256 KiB slices of a 1 MiB mmap, unrelated memory
+    /// merged below and above, each TCB (0x940 bytes) at the top of its slice. 108 runs
+    /// on a glibc stack above a guard; 109 and 110 on 256 KiB slices of an mmap the
+    /// kernel merged on top of it, one unrelated slice above 108's TCB.
     const STACKS: &[ThreadStack] = &[
         t(100, 0x7ffc_0002_0000, 0x7f00_00d0_0000),
         t(101, 0x7f00_0080_0000, 0x7f00_0080_0f00),
@@ -337,6 +421,11 @@ mod tests {
         t(103, 0x7f00_011f_0000, 0x7f00_011f_f000),
         t(104, 0x7f00_02ff_0000, 0),
         t(105, 0x55d0_c001_0000, 0x55d0_c001_1000),
+        t(106, 0x7f00_0407_0000, 0x7f00_0407_f6c0),
+        t(107, 0x7f00_040b_0000, 0x7f00_040b_f6c0),
+        t(108, 0x7f00_0508_0000, 0x7f00_050f_f6c0),
+        t(109, 0x7f00_0517_0000, 0x7f00_0517_f6c0),
+        t(110, 0x7f00_051b_0000, 0x7f00_051b_f6c0),
     ];
 
     fn class_of(addr: u64) -> AddrClass {
@@ -344,6 +433,7 @@ mod tests {
         let threads = Threads {
             stacks: STACKS,
             stack_cap: 1 << 20,
+            tcb_size: DEFAULT_TCB_SIZE,
         };
         classify(addr, &regions, None, &threads)
     }
@@ -409,6 +499,45 @@ mod tests {
     }
 
     #[test]
+    fn tcbs_are_named_and_stacks_without_a_guard_are_bounded_from_below() {
+        // #538: struct pthread above fs_base at the top of a default stack mapping.
+        let top = class_of(0x7f00_0080_0f80);
+        assert_eq!((top.class, top.tcb_of), ("tcb", Some(101)), "{top:?}");
+        assert_eq!(top.summary, "TCB of thread 101 (fs_base+0x80)");
+        assert_eq!(top.thread_stack_of, None);
+
+        // Unrelated memory merged below the pair is one slice below 106's TCB.
+        let under = class_of(0x7f00_0400_0100);
+        assert_eq!(
+            (under.class, under.thread_stack_of),
+            ("anon", None),
+            "{under:?}"
+        );
+        assert_eq!(under.near_thread_stack, Some(106));
+        let bottom = class_of(0x7f00_0404_0100);
+        assert_eq!((bottom.class, bottom.thread_stack_of), ("stack", Some(106)));
+        assert!(bottom.ambiguous, "{bottom:?}");
+
+        // 106's TCB is its own, not the unused bottom of 107's slice above it.
+        let tcb = class_of(0x7f00_0407_fff0);
+        assert_eq!((tcb.class, tcb.tcb_of), ("tcb", Some(106)), "{tcb:?}");
+        assert_eq!(tcb.summary, "TCB of thread 106 (fs_base+0x930)");
+        assert_eq!(tcb.thread_stack_of, None);
+        let next = class_of(0x7f00_0408_0100);
+        assert_eq!((next.class, next.thread_stack_of), ("stack", Some(107)));
+        assert_eq!(next.tcb_of, None);
+
+        // Slices merged on top of a guarded glibc stack: the slice between 108's TCB and
+        // 109's is nobody's; the guard still bounds 108 from below.
+        let gap = class_of(0x7f00_0510_0100);
+        assert_eq!((gap.class, gap.thread_stack_of), ("anon", None), "{gap:?}");
+        let slice = class_of(0x7f00_0514_0100);
+        assert_eq!(slice.thread_stack_of, Some(109), "{slice:?}");
+        let deep = class_of(0x7f00_0500_2000);
+        assert_eq!(deep.thread_stack_of, Some(108), "{deep:?}");
+    }
+
+    #[test]
     fn stack_inside_heap_stays_heap_and_names_the_thread() {
         let local = class_of(0x55d0_c001_0020);
         assert_eq!(local.class, "heap");
@@ -418,8 +547,15 @@ mod tests {
             "[heap] +0x10020 (stack of thread 105, sp+0x20)"
         );
         assert!(!local.ambiguous);
+        let tcb = class_of(0x55d0_c001_1100);
+        assert_eq!((tcb.class, tcb.tcb_of), ("heap", Some(105)), "{tcb:?}");
+        assert_eq!(
+            tcb.summary,
+            "[heap] +0x11100 (TCB of thread 105, fs_base+0x100)"
+        );
+        assert_eq!(tcb.thread_stack_of, None);
         // Above its TCB, below its sp, and the last heap byte: plain heap.
-        for addr in [0x55d0_c001_1100, 0x55d0_c000_f000, 0x55d0_c002_0fff] {
+        for addr in [0x55d0_c001_1a00, 0x55d0_c000_f000, 0x55d0_c002_0fff] {
             let c = class_of(addr);
             assert_eq!((c.class, c.thread_stack_of), ("heap", None), "{c:?}");
         }
