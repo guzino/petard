@@ -1284,8 +1284,8 @@ impl DebugSession {
     /// `type_layout`: a struct's DWARF members; with `addr`, each member's address and
     /// (for scalars up to 8 bytes) its current value.
     ///
-    /// `fields` keeps only members whose name contains one of the given substrings (case
-    /// ignored), so one field of a large struct can be read without the rest (#320).
+    /// `fields` keeps only matching members (#320), so one field of a large struct can be read
+    /// without the rest: an exact name if one matches, else names containing it (#478).
     /// Members are one line each (`+0x8 b: long [8] @0x55d0… = 2`) unless `detail`.
     /// `depth` expands nested struct/union members (`hdr.len`) that many levels (#309); a
     /// pointer value that lands on a symbol is labelled with it (`= 0x55d0… <g_pair>`).
@@ -1303,14 +1303,11 @@ impl DebugSession {
             .ok_or_else(|| anyhow!("no mapped ELF module for the target"))?;
         let (resolved, size, members) = crate::symbols::type_layout(&path, name, depth)?;
         let total = members.len();
-        let wanted: Vec<String> = fields.iter().map(|f| f.to_lowercase()).collect();
+        let wanted = NameFilter::new(fields, members.iter().map(|m| m.name.as_str()));
         let tid = self.current_tid().ok();
         let members: Vec<Value> = members
             .into_iter()
-            .filter(|m| {
-                let n = m.name.to_lowercase();
-                wanted.is_empty() || wanted.iter().any(|w| n.contains(w.as_str()))
-            })
+            .filter(|m| wanted.keeps(&m.name))
             .map(|m| {
                 let mut v = serde_json::json!({
                     "name": m.name,
@@ -1387,7 +1384,7 @@ impl DebugSession {
             "members": members,
         });
         if !wanted.is_empty() {
-            out["fields"] = serde_json::json!(fields);
+            out["fields"] = wanted.echo();
             out["members_filtered_out"] = serde_json::json!(total - members.len());
         }
         Ok(out)
@@ -1925,7 +1922,8 @@ impl DebugSession {
     ///
     /// Frame-base and stack-slot variables work in every frame; a variable held in a
     /// register is read only in frame 0, since callee-saved registers are not unwound.
-    /// `names` keeps only variables whose name contains one of the substrings.
+    /// `names` keeps only matching variables: an exact name if one matches, else names
+    /// containing it, case ignored (#478).
     pub fn frame_locals(
         &mut self,
         frame: usize,
@@ -2027,15 +2025,12 @@ impl DebugSession {
             }
             crate::symbols::FrameBaseRule::Unknown => None,
         };
-        let wanted: Vec<String> = names.iter().map(|n| n.to_lowercase()).collect();
+        let wanted = NameFilter::new(names, scope.vars.iter().map(|v| v.name.as_str()));
         let total = scope.vars.len();
         let vars: Vec<Value> = scope
             .vars
             .iter()
-            .filter(|v| {
-                let n = v.name.to_lowercase();
-                wanted.is_empty() || wanted.iter().any(|w| n.contains(w.as_str()))
-            })
+            .filter(|v| wanted.keeps(&v.name))
             .map(|v| {
                 use crate::symbols::VarLocation as L;
                 let reg_label = |n: u16| {
@@ -2151,7 +2146,7 @@ impl DebugSession {
             ));
         }
         if !wanted.is_empty() {
-            out["names"] = serde_json::json!(names);
+            out["names"] = wanted.echo();
             out["vars_filtered_out"] = serde_json::json!(total - vars.len());
         }
         Ok(out)
@@ -4195,6 +4190,61 @@ fn encode_field_value(value: &Value, kind: ScalarKind, size: u64) -> Result<Vec<
 }
 
 const PROLOGUE_NOTE: &str = "in prologue: not stored yet";
+
+/// The `frame_locals` `names` / `type_layout` `fields` filter (#478), one rule per entry:
+/// an entry that equals some name exactly (case-sensitive; for a dotted member path, the
+/// whole path or its last component) keeps only those exact names, so `L` does not also
+/// pick `val` and `loop`. Any other entry keeps names containing it, case ignored.
+struct NameFilter {
+    /// Each entry with whether it matched a name exactly, and its lowercase form.
+    entries: Vec<(String, bool, String)>,
+}
+
+impl NameFilter {
+    fn new<'a>(wanted: &[String], names: impl Iterator<Item = &'a str> + Clone) -> Self {
+        let entries = wanted
+            .iter()
+            .map(|w| {
+                let exact = names.clone().any(|n| Self::exact(n, w));
+                (w.clone(), exact, w.to_lowercase())
+            })
+            .collect();
+        Self { entries }
+    }
+
+    fn exact(name: &str, entry: &str) -> bool {
+        name == entry || name.rsplit('.').next() == Some(entry)
+    }
+
+    fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    fn keeps(&self, name: &str) -> bool {
+        let lower = name.to_lowercase();
+        self.is_empty()
+            || self.entries.iter().any(|(w, exact, lw)| {
+                if *exact {
+                    Self::exact(name, w)
+                } else {
+                    lower.contains(lw.as_str())
+                }
+            })
+    }
+
+    /// The entries echoed back with the rule each used: `{name, matched}`.
+    fn echo(&self) -> Value {
+        self.entries
+            .iter()
+            .map(|(w, exact, _)| {
+                serde_json::json!({
+                    "name": w,
+                    "matched": if *exact { "exact" } else { "substring" },
+                })
+            })
+            .collect()
+    }
+}
 
 /// One `type_layout` member as a line: `+0x8 b: long [8] @0x55d0… = 2`, with
 /// `bits a..b` for bitfields; address and value appear only when an instance was given.

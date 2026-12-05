@@ -285,7 +285,7 @@
             "type": "boolean"
           },
           "fields": {
-            "description": "Only members whose name contains one of these (case ignored)",
+            "description": "Only these members: the exact name if one matches, else names containing it (case ignored)",
             "items": {
               "type": "string"
             },
@@ -349,7 +349,7 @@
             "type": "integer"
           },
           "names": {
-            "description": "Only variables whose name contains one of these (case ignored)",
+            "description": "Only these variables: the exact name if one matches, else names containing it (case ignored)",
             "items": {
               "type": "string"
             },
