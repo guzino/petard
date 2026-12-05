@@ -84,10 +84,32 @@ pub struct StopReason {
     /// the faulting instruction.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub note: Option<String>,
+    /// Fork, vfork and exec events the target went through since the previous stop,
+    /// oldest first, at most `PROC_EVENTS_PER_STOP` (#485).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub events: Option<Vec<Value>>,
+    /// Events after the first `PROC_EVENTS_PER_STOP`, counted by kind, not kept.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub events_dropped: Option<BTreeMap<String, u64>>,
+    /// Threads the target created (clone events) since the previous stop; they are in
+    /// `list_threads`, so they get no `events` row.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub threads_created: Option<u64>,
     /// `kind: "signal"`: the stop's `siginfo_t`, `{signo, name, code, code_name, addr?,
     /// addr_hex?, sender_pid?, sender_uid?, timer_id?, errno?}`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub siginfo: Option<Value>,
+}
+
+/// Most process events one stop result carries; later ones only count as dropped.
+const PROC_EVENTS_PER_STOP: usize = 32;
+
+/// Process events absorbed while a target ran, held for its next stop result.
+#[derive(Default)]
+struct ProcEvents {
+    rows: Vec<Value>,
+    dropped: BTreeMap<&'static str, u64>,
+    threads_created: u64,
 }
 
 /// What `apply_signal_action` did, kept until the resume returns so a failed resume
@@ -586,6 +608,9 @@ pub struct DebugSession {
     parked_hit_logs: HashMap<i32, HitLog>,
     /// `CLOCK_MONOTONIC` of the stop being reported and whether it was a held one.
     last_stop_at: (u64, bool),
+    /// Fork/vfork/exec/clone events per target pid, drained into the next stop result.
+    /// Kept outside `TargetSlot` so the exit stop still carries them.
+    proc_events: HashMap<i32, ProcEvents>,
 }
 
 impl DebugSession {
@@ -602,6 +627,7 @@ impl DebugSession {
             previous_hit_log: None,
             parked_hit_logs: HashMap::new(),
             last_stop_at: (0, false),
+            proc_events: HashMap::new(),
         }
     }
 
@@ -658,6 +684,7 @@ impl DebugSession {
             .map(|t| {
                 serde_json::json!({
                     "pid": t.pid.as_raw(),
+                    "parent_pid": parent_pid(t.pid.as_raw()),
                     "binary": t.binary,
                     "args": t.args,
                     "active": Some(t.pid.as_raw()) == self.active_pid,
@@ -881,6 +908,7 @@ impl DebugSession {
         let aslr_fields = launch_env::aslr_report(aslr, persona, persona_pipe.failure());
         let aslr_disabled = aslr_fields.get("aslr_disabled").and_then(Value::as_bool);
         self.symbols.forget_process(raw);
+        self.proc_events.remove(&raw);
         self.targets.insert(
             raw,
             TargetSlot {
@@ -990,6 +1018,7 @@ impl DebugSession {
             .map(|p| p.to_string_lossy().to_string())
             .unwrap_or_else(|| format!("pid:{pid}"));
         self.symbols.forget_process(pid);
+        self.proc_events.remove(&pid);
         self.targets.insert(
             pid,
             TargetSlot {
@@ -1135,7 +1164,9 @@ impl DebugSession {
         // Between tool calls the target is always all-stopped: a SIGSTOP would stay queued
         // and a wait for it would block forever.
         if self.active_slot()?.tasks.all_stopped() {
-            return Ok(serde_json::json!({ "ok": true, "already_stopped": true }));
+            let mut out = serde_json::json!({ "ok": true, "already_stopped": true });
+            self.add_pending_proc_events(&mut out, pid.as_raw());
+            return Ok(out);
         }
         match nix::sys::signal::kill(pid, Signal::SIGSTOP) {
             Ok(()) => {}
@@ -1158,7 +1189,9 @@ impl DebugSession {
                 }
                 self.sync_ir_process("stopped");
                 self.mem_stopped(pid.as_raw(), "signal");
-                Ok(serde_json::json!({ "ok": true }))
+                let mut out = serde_json::json!({ "ok": true });
+                self.add_pending_proc_events(&mut out, pid.as_raw());
+                Ok(out)
             }
             Err(e) => {
                 if is_esrch_anyhow(&e) || !process_alive(pid) {
@@ -3479,7 +3512,40 @@ impl DebugSession {
             }
             reason.output = cap.take_new();
         }
+        self.drain_proc_events(&mut reason, pid);
         reason
+    }
+
+    /// `stop` without a stop reason: put the queued process events (`events`,
+    /// `events_dropped`, `threads_created`) on its result so the next stop does not
+    /// report them as new.
+    fn add_pending_proc_events(&mut self, out: &mut Value, pid: i32) {
+        let mut reason = StopReason::default();
+        self.drain_proc_events(&mut reason, pid);
+        if let (Ok(Value::Object(fields)), Some(obj)) =
+            (serde_json::to_value(&reason), out.as_object_mut())
+        {
+            for key in ["events", "events_dropped", "threads_created"] {
+                if let Some(v) = fields.get(key) {
+                    obj.insert(key.into(), v.clone());
+                }
+            }
+        }
+    }
+
+    /// Move the process events queued for `pid` into `reason`.
+    fn drain_proc_events(&mut self, reason: &mut StopReason, pid: i32) {
+        let Some(q) = self.proc_events.remove(&pid) else {
+            return;
+        };
+        reason.events = (!q.rows.is_empty()).then_some(q.rows);
+        reason.events_dropped = (!q.dropped.is_empty()).then(|| {
+            q.dropped
+                .into_iter()
+                .map(|(k, n)| (k.to_string(), n))
+                .collect()
+        });
+        reason.threads_created = (q.threads_created > 0).then_some(q.threads_created);
     }
 
     /// `kind` is `software` (int3) or `hardware` (DR0..DR3, max 4).
@@ -3881,6 +3947,7 @@ impl DebugSession {
         self.memory.gone(pid, state, None);
         self.gate.forget(pid);
         self.symbols.forget_process(pid);
+        self.proc_events.remove(&pid);
         self.targets.remove(&pid);
         if self.active_pid == Some(pid) {
             self.active_pid = self.targets.keys().next().copied();
@@ -4473,20 +4540,29 @@ impl DebugSession {
         }
     }
 
-    /// New threads join the task table; forked children are let go.
+    /// New threads join the task table (and count in `threads_created`); forked children
+    /// are let go. Fork, vfork and exec are recorded for the next stop result
+    /// (`record_proc_event`).
     fn track_ptrace_event(&mut self, tid: i32, event: i32) {
         let new_task = || ptrace::getevent(Pid::from_raw(tid)).ok().map(|v| v as i32);
         if event == libc::PTRACE_EVENT_CLONE {
-            if let (Some(child), Ok(slot)) = (new_task(), self.active_slot_mut()) {
-                slot.tasks.add_new_thread(child);
+            if let Some(child) = new_task() {
+                if let Ok(slot) = self.active_slot_mut() {
+                    slot.tasks.add_new_thread(child);
+                }
+                if let Some(pid) = self.active_pid {
+                    self.proc_events.entry(pid).or_default().threads_created += 1;
+                }
             }
         } else if event == libc::PTRACE_EVENT_FORK {
             if let Some(child) = new_task() {
                 self.release_fork_child(child);
+                self.record_proc_event(tid, "fork", |e| e["child_pid"] = child.into());
             }
         } else if event == libc::PTRACE_EVENT_VFORK {
             if let Some(child) = new_task() {
                 self.release_vfork_child(tid, child);
+                self.record_proc_event(tid, "vfork", |e| e["child_pid"] = child.into());
             }
         } else if event == libc::PTRACE_EVENT_VFORK_DONE {
             self.end_vfork(tid);
@@ -4498,7 +4574,54 @@ impl DebugSession {
             if let Ok(slot) = self.active_slot_mut() {
                 slot.vforking.clear();
             }
+            let former_tid = new_task().filter(|&t| t != tid);
+            let path = fs::read_link(format!("/proc/{tid}/exe"))
+                .ok()
+                .map(|p| p.to_string_lossy().into_owned());
+            self.record_proc_event(tid, "exec", |e| {
+                e["path"] = path.into();
+                if let Some(t) = former_tid {
+                    e["former_tid"] = t.into();
+                }
+            });
         }
+    }
+
+    /// Queue `{kind, tid, at, caller, ...}` for the active target's next stop result.
+    /// `at` labels the reporting thread's pc (in libc, just after the syscall) and
+    /// `caller` the return address of the first frame outside libc. An exec has neither:
+    /// its pc is in the new image, which the cached symbols do not describe yet.
+    fn record_proc_event(&mut self, tid: i32, kind: &'static str, fill: impl FnOnce(&mut Value)) {
+        let Some(pid) = self.active_pid else {
+            return;
+        };
+        let queue = self.proc_events.entry(pid).or_default();
+        if queue.rows.len() >= PROC_EVENTS_PER_STOP {
+            *queue.dropped.entry(kind).or_default() += 1;
+            return;
+        }
+        let mut row = serde_json::json!({ "kind": kind, "tid": tid });
+        if kind != "exec" {
+            if let Ok(regs) = read_user_regs(Pid::from_raw(tid)) {
+                let symbols = self.regions_and_resolver().ok();
+                let label = |pc: u64| {
+                    symbols
+                        .as_ref()
+                        .and_then(|(_, r)| r.label(pc))
+                        .unwrap_or_else(|| format!("0x{pc:x}"))
+                };
+                row["at"] = label(regs.rip).into();
+                let caller = symbols
+                    .as_ref()
+                    .and_then(|(regions, r)| first_pc_outside_libc(tid, &regs, regions, r));
+                // A static binary has no separate libc: the caller would be `at` again.
+                if let Some(pc) = caller.filter(|&pc| pc != regs.rip) {
+                    row["caller"] = label(pc).into();
+                }
+            }
+        }
+        fill(&mut row);
+        self.proc_events.entry(pid).or_default().rows.push(row);
     }
 
     /// A vfork child (`vfork`, and `posix_spawn`, which glibc's `system` and `popen`
@@ -5274,6 +5397,67 @@ fn read_wchan(pid: i32, tid: i32) -> Option<String> {
     let wchan = fs::read_to_string(format!("/proc/{pid}/task/{tid}/wchan")).ok()?;
     let wchan = wchan.trim();
     (!wchan.is_empty() && wchan != "0").then(|| wchan.to_string())
+}
+
+/// Frames to unwind through libc before giving up on an event's caller.
+const EVENT_CALLER_MAX_FRAMES: usize = 8;
+
+/// The pc of the first frame of stopped thread `tid` that is not in libc: the return
+/// address into the program's call of `fork`, say. `None` when unwinding fails first, or
+/// when that pc is not code a symbol covers: glibc's `clone` (the vfork of `system` and
+/// `posix_spawn`) is marked outermost, so the frame-pointer fallback reads stack data,
+/// and glibc's `vfork` pops its return address before the syscall.
+fn first_pc_outside_libc(
+    tid: i32,
+    regs: &libc::user_regs_struct,
+    regions: &[memory::MemRegion],
+    resolver: &Resolver,
+) -> Option<u64> {
+    let in_libc = |pc: u64| {
+        regions.iter().any(|r| {
+            pc >= r.start
+                && pc < r.end
+                && Path::new(&r.path)
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(|n| n.starts_with("libc.so") || n.starts_with("libc-"))
+        })
+    };
+    let t = Pid::from_raw(tid);
+    let read_u64 = |addr: u64| -> Option<u64> {
+        let mut b = [0u8; 8];
+        read_proc_mem(t, addr, &mut b).ok()?;
+        Some(u64::from_le_bytes(b))
+    };
+    let is_code = |pc: u64| {
+        regions
+            .iter()
+            .any(|r| pc >= r.start && pc < r.end && r.perms.contains('x'))
+            && resolver.locate(pc).is_some_and(|l| l.symbol.is_some())
+    };
+    let (mut pc, mut sp, mut bp) = (regs.rip, regs.rsp, regs.rbp);
+    for depth in 0..EVENT_CALLER_MAX_FRAMES {
+        if !in_libc(pc) {
+            return is_code(pc).then_some(pc);
+        }
+        let (ra, new_sp, new_bp, _) = unwind_step(resolver, &read_u64, depth, pc, sp, bp).ok()?;
+        if ra < 0x1000 || new_sp <= sp {
+            return None;
+        }
+        (pc, sp, bp) = (ra, new_sp, new_bp);
+    }
+    None
+}
+
+/// `/proc/<pid>/stat` field 4 (ppid).
+fn parent_pid(pid: i32) -> Option<i32> {
+    let stat = fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    stat.rsplit_once(')')?
+        .1
+        .split_whitespace()
+        .nth(1)?
+        .parse()
+        .ok()
 }
 
 const PTRACE_GET_SYSCALL_INFO: libc::c_uint = 0x420e;
