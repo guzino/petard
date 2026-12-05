@@ -4630,6 +4630,13 @@ int main(int argc, char **argv) {
     } else if (!strcmp(mode, "many")) {
         for (int i = 0; i < 40; i++) fork_and_reap();
         tick(0);
+    } else if (!strcmp(mode, "threads_then_fork")) {
+        for (int i = 0; i < 40; i++) {
+            pthread_t t;
+            pthread_create(&t, NULL, worker, NULL);
+            pthread_join(t, NULL);
+        }
+        tick(fork_and_reap());
     }
     printf("mode=%s\n", mode);
     return 0;
@@ -4660,6 +4667,10 @@ async fn assert_fork_reported(state: &Arc<Mutex<AppState>>, pid: i64, stop: &Val
     assert_eq!(forks[0]["tid"].as_i64(), Some(pid), "{stop}");
     assert!(
         text(&forks[0]["at"]).to_ascii_lowercase().contains("fork"),
+        "{stop}"
+    );
+    assert!(
+        text(&forks[0]["caller"]).starts_with("fork_and_reap+"),
         "{stop}"
     );
     let child = tool(state, "get_regs", json!({})).await["regs"]["rdi"].clone();
@@ -4733,18 +4744,29 @@ async fn exec_of_self_is_reported_on_the_exit_stop() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn pthread_create_is_reported_as_a_clone() {
+async fn pthread_create_is_counted_not_listed() {
     let _serial = crate::tracer::TEST_SERIAL.lock().await;
-    let (_state, launched, stop) = proc_events_to_tick("proc-events-thread", "thread").await;
-    let clones = events_of(&stop, "clone");
-    assert_eq!(clones.len(), 1, "{stop}");
-    assert_eq!(clones[0]["tid"], launched["pid"], "{stop}");
-    let new_tid = clones[0]["new_tid"].as_i64().unwrap();
+    let (_state, _launched, stop) = proc_events_to_tick("proc-events-thread", "thread").await;
+    assert_eq!(stop["stop_reason"]["threads_created"], 1, "{stop}");
+    assert!(stop["stop_reason"].get("events").is_none(), "{stop}");
+}
+
+/// A thread pool must not push the fork out of the bounded event list.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn fork_after_many_threads_keeps_its_row() {
+    let _serial = crate::tracer::TEST_SERIAL.lock().await;
+    let (state, launched, stop) =
+        proc_events_to_tick("proc-events-threads-fork", "threads_then_fork").await;
+    assert_eq!(stop["stop_reason"]["threads_created"], 40, "{stop}");
     assert!(
-        new_tid > 0 && Some(new_tid) != launched["pid"].as_i64(),
+        stop["stop_reason"].get("events_dropped").is_none(),
         "{stop}"
     );
-    assert!(events_of(&stop, "fork").is_empty(), "{stop}");
+    assert_eq!(
+        stop["stop_reason"]["events"].as_array().map(Vec::len),
+        Some(1)
+    );
+    assert_fork_reported(&state, launched["pid"].as_i64().unwrap(), &stop).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -4753,7 +4775,11 @@ async fn events_beyond_the_per_stop_cap_are_counted_as_dropped() {
     let (_state, _launched, stop) = proc_events_to_tick("proc-events-many", "many").await;
     let forks = events_of(&stop, "fork");
     assert_eq!(forks.len(), 32, "{stop}");
-    assert_eq!(stop["stop_reason"]["events_dropped"], 8, "{stop}");
+    assert_eq!(
+        stop["stop_reason"]["events_dropped"],
+        json!({ "fork": 8 }),
+        "{stop}"
+    );
     let children: std::collections::HashSet<i64> = forks
         .iter()
         .map(|e| e["child_pid"].as_i64().unwrap())
