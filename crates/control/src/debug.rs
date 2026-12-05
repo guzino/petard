@@ -3520,8 +3520,12 @@ impl DebugSession {
     }
 
     /// Resume every stopped task of the active target, delivering pending real signals.
+    /// The leader goes last: once it runs it may `exit_group` straight away, and every
+    /// thread still stopped then is killed before it is resumed.
     fn resume_all_tasks(&mut self) -> Result<()> {
-        let tids = self.active_slot()?.tasks.tids();
+        let leader = self.active_slot()?.pid.as_raw();
+        let mut tids = self.active_slot()?.tasks.tids();
+        tids.sort_by_key(|tid| *tid == leader);
         for tid in tids {
             if self
                 .active_slot()?
@@ -3551,7 +3555,6 @@ impl DebugSession {
     }
 
     fn resume_task(&mut self, tid: i32) -> Result<()> {
-        let leader = self.active_slot()?.pid.as_raw();
         self.note_restart_block(tid);
         let sig = {
             let task = self
@@ -3565,11 +3568,12 @@ impl DebugSession {
         };
         match ptrace::cont(Pid::from_raw(tid), sig) {
             Ok(()) => Ok(()),
-            // A non-leader thread can vanish between its stop and our resume.
-            Err(Errno::ESRCH) if tid != leader => {
-                self.active_slot_mut()?.tasks.remove(tid);
-                Ok(())
-            }
+            // The thread was killed (another thread ran `exit_group`, or a fatal signal)
+            // while in its ptrace stop. It is not gone: it becomes a zombie only we can
+            // reap, and the leader's exit is not reported until it is. Keep it as running
+            // so `wait_any_task` reaps it; that wait drops it on ECHILD if it really is
+            // gone.
+            Err(Errno::ESRCH) => Ok(()),
             Err(e) => Err(anyhow!("PTRACE_CONT {tid}: {e}")),
         }
     }
@@ -3742,14 +3746,19 @@ impl DebugSession {
         for tid in to_signal {
             let wchan = read_wchan(leader, tid);
             let r = unsafe { libc::syscall(libc::SYS_tgkill, leader, tid, libc::SIGSTOP) };
+            let failed = (r != 0).then(Errno::last);
             let slot = self.active_slot_mut()?;
-            if r == 0 {
-                if let Some(t) = slot.tasks.get_mut(tid) {
-                    t.sigstop_pending = true;
-                    t.wchan_before_stop = wchan;
+            match failed {
+                None => {
+                    if let Some(t) = slot.tasks.get_mut(tid) {
+                        t.sigstop_pending = true;
+                        t.wchan_before_stop = wchan;
+                    }
                 }
-            } else {
-                slot.tasks.remove(tid);
+                // Exiting: it stays running, so the wait below reaps it (or drops it on
+                // ECHILD). Dropping it unreaped would hide the leader's exit.
+                Some(Errno::ESRCH) => {}
+                Some(_) => slot.tasks.remove(tid),
             }
         }
         let mut nap = Duration::from_micros(50);

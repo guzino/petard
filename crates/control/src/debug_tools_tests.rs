@@ -1962,6 +1962,106 @@ async fn pass_through_signal_survives_a_fault_while_stepping_off() {
     );
 }
 
+/// Two workers deadlocked ABBA on futex-backed mutexes plus a spinner; once all three
+/// are running, main calls `quit` (`exit_group`) with them still live.
+const EXIT_WITH_STUCK_THREADS_FIXTURE: &str = r#"#include <pthread.h>
+#include <unistd.h>
+pthread_mutex_t a = PTHREAD_MUTEX_INITIALIZER, b = PTHREAD_MUTEX_INITIALIZER;
+pthread_barrier_t both_hold_one;
+volatile int ready;
+void *ab(void *arg) {
+    (void)arg;
+    pthread_mutex_lock(&a);
+    pthread_barrier_wait(&both_hold_one);
+    __atomic_add_fetch(&ready, 1, __ATOMIC_SEQ_CST);
+    pthread_mutex_lock(&b);
+    return NULL;
+}
+void *ba(void *arg) {
+    (void)arg;
+    pthread_mutex_lock(&b);
+    pthread_barrier_wait(&both_hold_one);
+    __atomic_add_fetch(&ready, 1, __ATOMIC_SEQ_CST);
+    pthread_mutex_lock(&a);
+    return NULL;
+}
+void *spinner(void *arg) {
+    (void)arg;
+    __atomic_add_fetch(&ready, 1, __ATOMIC_SEQ_CST);
+    for (;;) {
+    }
+}
+/* What returning from main ends in, without the libc teardown in between: the
+   breakpoint's step-off runs the `mov`, and the next resume is two instructions from
+   exit_group. */
+__attribute__((naked, noinline)) void quit(void) {
+    __asm__ volatile("mov $231, %eax\n\txor %edi, %edi\n\tsyscall\n\thlt");
+}
+int main(void) {
+    pthread_t t[3];
+    pthread_barrier_init(&both_hold_one, NULL, 2);
+    pthread_create(&t[0], NULL, ab, NULL);
+    pthread_create(&t[1], NULL, ba, NULL);
+    pthread_create(&t[2], NULL, spinner, NULL);
+    while (ready < 3) {
+    }
+    write(1, "bye\n", 4);
+    quit();
+}
+"#;
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn continue_reports_exit_when_main_returns_past_stopped_threads() {
+    // #535: main returning (exit_group) kills threads still in their ptrace stop. They
+    // become zombies only the tracer reaps, and the leader's exit waits on them: dropping
+    // them unreaped hung `continue` forever. Whether exit_group beats the resume of the
+    // other threads is a race, so loop.
+    let _serial = crate::tracer::TEST_SERIAL.lock().await;
+    let (state, _root) = pthread_state(
+        "debug-exit-stuck-threads",
+        "stuck",
+        EXIT_WITH_STUCK_THREADS_FIXTURE,
+    )
+    .await;
+    let cont_within = |secs: u64| {
+        let state = state.clone();
+        async move {
+            tokio::time::timeout(
+                std::time::Duration::from_secs(secs),
+                tool(&state, "continue", json!({})),
+            )
+            .await
+        }
+    };
+
+    // Without a breakpoint the fixture simply exits.
+    tool(&state, "launch", json!({ "binary": "stuck" })).await;
+    let exit = cont_within(10).await.expect("continue to exit returned");
+    assert_eq!(exit["stop_reason"]["kind"], "exited", "{exit}");
+    assert_eq!(exit["stop_reason"]["exit_code"], 0, "{exit}");
+
+    for run in 0..30 {
+        tool(&state, "launch", json!({ "binary": "stuck" })).await;
+        tool(&state, "set_breakpoint", json!({ "addr": "quit" })).await;
+        let stop = cont_within(10)
+            .await
+            .unwrap_or_else(|_| panic!("run {run}: continue to quit returned"));
+        assert_eq!(
+            stop["stop_reason"]["kind"], "breakpoint",
+            "run {run}: {stop}"
+        );
+        assert!(
+            stop["stop_reason"]["threads"].as_u64().unwrap_or(1) >= 4,
+            "run {run}: {stop}"
+        );
+        let exit = cont_within(5)
+            .await
+            .unwrap_or_else(|_| panic!("run {run}: continue past exit_group hung"));
+        assert_eq!(exit["stop_reason"]["kind"], "exited", "run {run}: {exit}");
+        assert_eq!(exit["stop_reason"]["exit_code"], 0, "run {run}: {exit}");
+    }
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn watchpoint_fires_in_any_thread_and_reset_never_hangs() {
     let _serial = crate::tracer::TEST_SERIAL.lock().await;
