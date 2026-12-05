@@ -4,6 +4,7 @@
 //! Linux ptrace + /proc session for the target process.
 
 use crate::ir::IrGraph;
+use crate::launch_env;
 use crate::memory::{self, MemoryView};
 use crate::symbols::{CfaReg, Location, Resolver, ScalarKind, SymbolCache};
 use crate::syscalls::{self, Abi, SysRegs, SyscallCall};
@@ -417,6 +418,8 @@ struct TargetSlot {
     output: Option<Arc<OutputCapture>>,
     /// Environment variables `launch` set or changed (sanitizer defaults, #473).
     env_defaults: BTreeMap<String, String>,
+    /// `ADDR_NO_RANDOMIZE` in the target's persona at launch/attach (#496).
+    aslr_disabled: Option<bool>,
 }
 
 impl TargetSlot {
@@ -767,13 +770,15 @@ impl DebugSession {
     }
 
     /// Launch `binary` under ptrace in `cwd` (the project root when the caller has one).
-    /// A relative `binary` resolves against `cwd`; stdout/stderr are captured.
+    /// A relative `binary` resolves against `cwd`; stdout/stderr are captured. With
+    /// `aslr` false the target runs with `ADDR_NO_RANDOMIZE` (gdb's default).
     pub fn launch(
         &mut self,
         binary: &str,
         args: &[String],
         env: &HashMap<String, String>,
         cwd: Option<&Path>,
+        aslr: bool,
     ) -> Result<serde_json::Value> {
         // Phase 3: allow multiple live targets; new launch becomes active.
         self.sweep_dead_targets();
@@ -804,13 +809,18 @@ impl DebugSession {
         if let Some(dir) = cwd {
             cmd.current_dir(dir);
         }
+        let mut persona_pipe = launch_env::PersonaPipe::new().context("persona pipe")?;
+        let report_fd = persona_pipe.child_fd();
         unsafe {
-            cmd.pre_exec(|| {
+            cmd.pre_exec(move || {
                 ptrace::traceme().map_err(|e| std::io::Error::other(e))?;
+                launch_env::apply_in_child(aslr, report_fd);
                 Ok(())
             });
         }
-        let mut child_proc = cmd.spawn().context("spawn target under ptrace")?;
+        let spawned = cmd.spawn();
+        persona_pipe.close_write();
+        let mut child_proc = spawned.context("spawn target under ptrace")?;
         let child = Pid::from_raw(child_proc.id() as i32);
         let output = OutputCapture::spawn(child_proc.stdout.take(), child_proc.stderr.take());
         // Drop Child without waiting; we own the process via ptrace.
@@ -841,6 +851,9 @@ impl DebugSession {
         .context("setoptions")?;
 
         let raw = child.as_raw();
+        let persona = launch_env::read_personality(raw);
+        let aslr_fields = launch_env::aslr_report(aslr, persona, persona_pipe.failure());
+        let aslr_disabled = aslr_fields.get("aslr_disabled").and_then(Value::as_bool);
         self.symbols.forget_process(raw);
         self.targets.insert(
             raw,
@@ -857,6 +870,7 @@ impl DebugSession {
                 timeout_stop_unanswered: false,
                 output: Some(Arc::clone(&output)),
                 env_defaults: env_defaults.clone(),
+                aslr_disabled,
             },
         );
         self.last_output = Some((raw, output));
@@ -875,7 +889,16 @@ impl DebugSession {
             "active_pid": raw,
             "target_count": self.targets.len(),
             "env_defaults": env_defaults,
+            "auxv_random": self.auxv_random(child),
+            "env_digest": launch_env::env_digest(raw),
         });
+        let mut warnings = warnings;
+        if let Some(err) = aslr_fields.get("aslr_error").and_then(Value::as_str) {
+            warnings.push(err.to_string());
+        }
+        if let Some(obj) = result.as_object_mut() {
+            obj.extend(aslr_fields);
+        }
         if !warnings.is_empty() {
             result["warnings"] = serde_json::json!(warnings);
         }
@@ -933,6 +956,7 @@ impl DebugSession {
                 tasks.add_stopped(tid);
             }
         }
+        let aslr_disabled = launch_env::read_personality(pid).map(launch_env::is_aslr_disabled);
         let exe = fs::read_link(format!("/proc/{pid}/exe"))
             .ok()
             .map(|p| p.to_string_lossy().to_string())
@@ -953,6 +977,7 @@ impl DebugSession {
                 timeout_stop_unanswered: false,
                 output: None,
                 env_defaults: BTreeMap::new(),
+                aslr_disabled,
             },
         );
         self.active_pid = Some(pid);
@@ -963,7 +988,20 @@ impl DebugSession {
             self.sync_ir_maps(&maps, &process_id);
         }
         let _ = self.refresh_threads_ir(&process_id);
-        Ok(serde_json::json!({ "ok": true, "pid": pid, "active_pid": pid }))
+        Ok(serde_json::json!({
+            "ok": true,
+            "pid": pid,
+            "active_pid": pid,
+            "aslr_disabled": aslr_disabled,
+        }))
+    }
+
+    /// The target's `AT_RANDOM` bytes as hex, read at the exec stop.
+    fn auxv_random(&self, pid: Pid) -> Option<String> {
+        let addr = launch_env::auxv_random_addr(pid.as_raw())?;
+        let mut bytes = [0u8; 16];
+        read_proc_mem(pid, addr, &mut bytes).ok()?;
+        Some(bytes.iter().map(|b| format!("{b:02x}")).collect())
     }
 
     /// Detach from the active target (restores soft-BP bytes).
@@ -3515,21 +3553,30 @@ impl DebugSession {
     }
 
     /// Upsert the IR process node for `pid`, keeping what `launch` recorded on it
-    /// (`env_defaults`) so the evidence survives later state changes.
+    /// (`env_defaults`, `aslr_disabled`) so the evidence survives later state changes.
     fn ir_set_process(&mut self, pid: i32, state: &str, source: &str) -> String {
-        let (binary, args, env_defaults) = self
+        let (binary, args, env_defaults, aslr_disabled) = self
             .targets
             .get(&pid)
             .map(|t| {
                 let binary = t.binary.clone().unwrap_or_default();
-                (binary, t.args.clone(), t.env_defaults.clone())
+                (
+                    binary,
+                    t.args.clone(),
+                    t.env_defaults.clone(),
+                    t.aslr_disabled,
+                )
             })
             .unwrap_or_default();
         let process_id = self.ir.set_process(pid, &binary, &args, state, source);
-        if !env_defaults.is_empty() {
-            if let Some(node) = self.ir.nodes.get_mut(&process_id) {
+        if let Some(node) = self.ir.nodes.get_mut(&process_id) {
+            if !env_defaults.is_empty() {
                 node.props
                     .insert("env_defaults".into(), serde_json::json!(env_defaults));
+            }
+            if let Some(disabled) = aslr_disabled {
+                node.props
+                    .insert("aslr_disabled".into(), serde_json::json!(disabled));
             }
         }
         process_id
@@ -5645,6 +5692,44 @@ pub(crate) mod tests {
         assert!(personality.contains(&0xffff_ffff), "query form");
     }
 
+    /// The profile allows only exact personas, so a tracer thread with `PER_LINUX32`
+    /// (0x8) cannot add `ADDR_NO_RANDOMIZE`: the launch still runs and says why.
+    #[test]
+    fn refused_personality_is_reported_and_the_launch_goes_on() {
+        let _serial = crate::tracer::TEST_SERIAL.blocking_lock();
+        let seccomp_filtered = fs::read_to_string("/proc/self/status")
+            .unwrap()
+            .lines()
+            .any(|l| l.split_whitespace().collect::<Vec<_>>() == ["Seccomp:", "2"]);
+        // Persona is per thread: only this thread's children inherit it.
+        let result = std::thread::spawn(|| {
+            const PER_LINUX32: libc::c_ulong = 0x8;
+            // SAFETY: changes this short-lived thread's own persona.
+            assert_ne!(unsafe { libc::personality(PER_LINUX32) }, -1);
+            let mut s = DebugSession::new();
+            let out = s
+                .launch("/bin/true", &[], &HashMap::new(), None, false)
+                .expect("launch goes on");
+            let _ = s.reset();
+            out
+        })
+        .join()
+        .unwrap();
+        if seccomp_filtered {
+            assert_eq!(result["aslr_disabled"], false, "{result}");
+            assert_eq!(result["personality"], "0x8", "{result}");
+            let err = result["aslr_error"].as_str().unwrap_or_default();
+            assert!(
+                err.contains("personality(0x40008) refused for inherited persona 0x8: EPERM"),
+                "{result}"
+            );
+            assert_eq!(result["warnings"][0], err, "{result}");
+        } else {
+            assert_eq!(result["aslr_disabled"], true, "{result}");
+            assert_eq!(result["personality"], "0x40008", "{result}");
+        }
+    }
+
     /// Owns a `DebugSession` on one thread: Linux only accepts ptrace requests
     /// from the tracer thread, while interrupts may come from anywhere.
     pub(crate) struct Owner {
@@ -5663,7 +5748,7 @@ pub(crate) mod tests {
                 let mut s = DebugSession::new();
                 let args = ["-c".to_string(), "while :; do :; done".to_string()];
                 let pid = s
-                    .launch("/bin/sh", &args, &HashMap::new(), None)
+                    .launch("/bin/sh", &args, &HashMap::new(), None, false)
                     .expect("launch")["pid"]
                     .as_i64()
                     .unwrap() as i32;

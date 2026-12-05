@@ -313,21 +313,22 @@ pub fn tool_schemas() -> Value {
     json!([
         {
             "name": "launch",
-            "description": "Launch a binary under ptrace. Runs in the project root (or cwd); relative binary and argument paths resolve there. stdout/stderr are captured: stop results carry new output, read_output returns the tail. Sets ASAN_OPTIONS/LSAN_OPTIONS detect_leaks=0 unless env sets it (LeakSanitizer cannot run under ptrace); env_defaults lists what was set. Returns pid and initial memory maps.",
+            "description": "Launch a binary under ptrace. Runs in the project root (or cwd); relative binary and argument paths resolve there. stdout/stderr are captured: stop results carry new output, read_output returns the tail. Sets ASAN_OPTIONS/LSAN_OPTIONS detect_leaks=0 unless env sets it (LeakSanitizer cannot run under ptrace); env_defaults lists what was set. ASLR is off unless aslr is true (gdb's default), so addresses repeat across launches; aslr_disabled reports the effective state, aslr_error why it differs from the request. Returns pid, initial memory maps, auxv_random (AT_RANDOM bytes) and env_digest (sha256 of the sorted environment), which still vary the canary and stack position with ASLR off.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "binary": { "type": "string", "description": "Executable path inside the sandbox; relative to cwd when not absolute" },
                     "args": { "type": "array", "items": { "type": "string" }, "default": [] },
                     "env": { "type": "object", "additionalProperties": { "type": "string" }, "default": {} },
-                    "cwd": { "type": "string", "description": "Working directory; relative to the project root. Default: the project root" }
+                    "cwd": { "type": "string", "description": "Working directory; relative to the project root. Default: the project root" },
+                    "aslr": { "type": "boolean", "default": false, "description": "Randomize the stack, heap, mmap and PIE base. Default false: launched with ADDR_NO_RANDOMIZE, so addresses from an earlier run still apply" }
                 },
                 "required": ["binary"]
             }
         },
         {
             "name": "attach",
-            "description": "Attach to an existing pid with ptrace. In the default sandbox this only works for processes petard-control started (Yama ptrace_scope=1); prefer launch.",
+            "description": "Attach to an existing pid with ptrace. In the default sandbox this only works for processes petard-control started (Yama ptrace_scope=1); prefer launch. aslr_disabled reports whether the process runs with ADDR_NO_RANDOMIZE.",
             "inputSchema": {
                 "type": "object",
                 "properties": { "pid": { "type": "integer" } },
@@ -961,8 +962,13 @@ pub(crate) async fn call_tool_with_meta(
                 if let Some(dir) = cwd.as_deref().filter(|d| !d.is_dir()) {
                     anyhow::bail!("cwd is not a directory: {}", dir.display());
                 }
+                let aslr = match args.get("aslr") {
+                    None | Some(Value::Null) => false,
+                    Some(Value::Bool(b)) => *b,
+                    Some(v) => anyhow::bail!("aslr must be a boolean, got {v}"),
+                };
                 app.session
-                    .launch(binary, &arg_list, &env_map, cwd.as_deref())
+                    .launch(binary, &arg_list, &env_map, cwd.as_deref(), aslr)
             }
             "attach" => {
                 let pid =
