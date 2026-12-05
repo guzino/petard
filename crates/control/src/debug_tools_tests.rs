@@ -1051,6 +1051,142 @@ async fn pass_through_signal_during_step_off_does_not_repeat_the_hit() {
     assert_eq!(stop["stop_reason"]["kind"], "exited", "{stop}");
 }
 
+const NULL_DEREF_FIXTURE: &str = r#"__attribute__((noinline)) int deref(int *p) {
+    return *p;
+}
+int main(void) { return deref(0); }
+"#;
+
+/// `NULL_DEREF_FIXTURE` in a worker thread while the main thread waits in `pthread_join`.
+const WORKER_NULL_DEREF_FIXTURE: &str = r#"#include <pthread.h>
+__attribute__((noinline)) int deref(int *p) {
+    return *p;
+}
+void *worker(void *arg) { return (void *)(long)deref(arg); }
+int main(void) {
+    pthread_t t;
+    pthread_create(&t, NULL, worker, NULL);
+    pthread_join(t, NULL);
+    return 0;
+}
+"#;
+
+/// `NULL_DEREF_FIXTURE` with handlers: exit code 7 once SIGCHLD was delivered before
+/// the SIGSEGV handler ran to its end, 8 otherwise.
+const HANDLED_NULL_DEREF_FIXTURE: &str = r#"#include <signal.h>
+#include <unistd.h>
+static volatile sig_atomic_t got_chld;
+static void on_chld(int s) { (void)s; got_chld = 1; }
+static void on_segv(int s) { (void)s; _exit(got_chld ? 7 : 8); }
+__attribute__((noinline)) int deref(int *p) {
+    return *p;
+}
+int main(void) {
+    signal(SIGCHLD, on_chld);
+    signal(SIGSEGV, on_segv);
+    return deref(0);
+}
+"#;
+
+/// Build `src` as `nullderef`, launch it with a breakpoint on the faulting
+/// `mov eax,[rax]` in `deref` and continue to that breakpoint. Returns the state, the
+/// pid, the breakpoint address and the hit.
+async fn null_deref_at_breakpoint(
+    name: &str,
+    src: &str,
+) -> (Arc<Mutex<AppState>>, i32, u64, Value) {
+    let (state, _root) = pthread_state(name, "nullderef", src).await;
+    let launched = tool(&state, "launch", json!({ "binary": "nullderef" })).await;
+    let pid = launched["pid"].as_i64().unwrap() as i32;
+    let dis = tool(
+        &state,
+        "disassemble",
+        json!({ "addr": "deref", "count": 12 }),
+    )
+    .await;
+    let load = dis["instructions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|i| i["bytes"] == "8b 00")
+        .unwrap_or_else(|| panic!("mov eax,[rax] in deref: {dis}"));
+    let addr = u64::from_str_radix(text(&load["addr_hex"]).trim_start_matches("0x"), 16).unwrap();
+    tool(&state, "set_breakpoint", json!({ "addr": addr })).await;
+    let hit = cont(&state).await;
+    assert_eq!(hit["stop_reason"]["kind"], "breakpoint", "{hit}");
+    (state, pid, addr, hit)
+}
+
+async fn assert_fault_stop_at(state: &Arc<Mutex<AppState>>, stop: &Value, addr: u64) {
+    let reason = &stop["stop_reason"];
+    assert_eq!(reason["kind"], "signal", "reported, not delivered: {stop}");
+    assert_eq!(reason["signal"], "SIGSEGV", "{stop}");
+    let regs = tool(state, "get_regs", json!({})).await;
+    assert_eq!(regs["regs"]["rip"].as_u64(), Some(addr), "{regs}");
+    assert_eq!(regs["regs"]["rax"].as_u64(), Some(0), "{regs}");
+}
+
+fn assert_killed_by_sigsegv(gone: &Value) {
+    assert_eq!(gone["stop_reason"]["kind"], "signaled", "{gone}");
+    assert_eq!(gone["stop_reason"]["signal"], "SIGSEGV", "{gone}");
+}
+
+// A fault in the instruction under a breakpoint, raised while stepping off it, is a stop
+// at that instruction; the following resume delivers it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn fault_while_stepping_off_a_breakpoint_is_reported() {
+    let _serial = crate::tracer::TEST_SERIAL.lock().await;
+    for resume in ["continue", "step"] {
+        let (state, _, addr, _) = null_deref_at_breakpoint(
+            &format!("debug-step-off-fault-{resume}"),
+            NULL_DEREF_FIXTURE,
+        )
+        .await;
+        let fault = tool(&state, resume, json!({})).await;
+        assert_fault_stop_at(&state, &fault, addr).await;
+        assert_killed_by_sigsegv(&tool(&state, resume, json!({})).await);
+    }
+}
+
+// The same fault in a worker thread: delivering it ends the whole process, which is
+// reported as such instead of failing to re-plant int3 in a dead process.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn fault_while_stepping_off_a_breakpoint_in_a_worker_ends_the_process() {
+    let _serial = crate::tracer::TEST_SERIAL.lock().await;
+    for resume in ["continue", "step"] {
+        let (state, pid, addr, hit) = null_deref_at_breakpoint(
+            &format!("debug-step-off-fault-worker-{resume}"),
+            WORKER_NULL_DEREF_FIXTURE,
+        )
+        .await;
+        let worker = hit["stop_reason"]["tid"].as_i64();
+        assert_ne!(worker, Some(pid as i64), "{hit}");
+        let fault = tool(&state, resume, json!({})).await;
+        assert_eq!(fault["stop_reason"]["tid"].as_i64(), worker, "{fault}");
+        assert_fault_stop_at(&state, &fault, addr).await;
+        assert_killed_by_sigsegv(&tool(&state, resume, json!({})).await);
+    }
+}
+
+// A pass-through signal taken by the faulting step-off is delivered after the fault,
+// not dropped.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn pass_through_signal_survives_a_fault_while_stepping_off() {
+    let _serial = crate::tracer::TEST_SERIAL.lock().await;
+    let (state, pid, addr, _) =
+        null_deref_at_breakpoint("debug-step-off-fault-sigchld", HANDLED_NULL_DEREF_FIXTURE).await;
+    let r = unsafe { libc::syscall(libc::SYS_tgkill, pid, pid, libc::SIGCHLD) };
+    assert_eq!(r, 0, "tgkill");
+    let fault = cont(&state).await;
+    assert_fault_stop_at(&state, &fault, addr).await;
+    let end = cont(&state).await;
+    assert_eq!(end["stop_reason"]["kind"], "exited", "{end}");
+    assert_eq!(
+        end["stop_reason"]["exit_code"], 7,
+        "SIGCHLD delivered: {end}"
+    );
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn watchpoint_fires_in_any_thread_and_reset_never_hangs() {
     let _serial = crate::tracer::TEST_SERIAL.lock().await;
