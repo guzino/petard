@@ -1018,7 +1018,9 @@ impl DebugSession {
             WaitStatus::Exited(..) | WaitStatus::Signaled(..) if tid == pid.as_raw() => {
                 self.process_gone_reason(status)
             }
-            WaitStatus::Exited(..) | WaitStatus::Signaled(..) => {
+            // A fatal signal ends the whole thread group.
+            WaitStatus::Signaled(..) => self.reap_dying_group(pid, status),
+            WaitStatus::Exited(..) => {
                 // The stepped thread ended (pthread_exit); the others stay stopped.
                 if let Ok(slot) = self.active_slot_mut() {
                     slot.tasks.remove(tid);
@@ -3126,7 +3128,8 @@ impl DebugSession {
             WaitStatus::Exited(..) | WaitStatus::Signaled(..) if tid == pid.as_raw() => {
                 return Ok(Some(self.process_gone_reason(status)));
             }
-            WaitStatus::Exited(..) | WaitStatus::Signaled(..) => {
+            WaitStatus::Signaled(..) => return Ok(Some(self.reap_dying_group(pid, status))),
+            WaitStatus::Exited(..) => {
                 if let Ok(slot) = self.active_slot_mut() {
                     slot.tasks.remove(tid);
                 }
@@ -3162,11 +3165,40 @@ impl DebugSession {
         if let Ok(slot) = self.active_slot_mut() {
             if let Some(bp) = slot.breakpoints.get_mut(&bp_id) {
                 bp.enabled = true;
-                write_proc_mem(pid, bp.addr, &[0xCCu8]).map_err(|e| self.escalate_gone(e))?;
+                // A thread that ran `exit_group` took the whole process with it.
+                if let Err(e) = write_proc_mem(pid, bp.addr, &[0xCCu8]) {
+                    if is_esrch_anyhow(&e) {
+                        return Ok(Some(self.reap_dying_group(pid, status)));
+                    }
+                    return Err(self.escalate_gone(e));
+                }
             }
         }
         self.sync_ir_breakpoints();
         Ok(None)
+    }
+
+    /// A thread of `pid` ended with `status` while the others were stopped, and the
+    /// process is going down with it (fatal signal, `exit_group`): reap every thread,
+    /// the leader last (its end is only reported once the others are reaped), and
+    /// report how the process ended.
+    fn reap_dying_group(&mut self, pid: Pid, status: WaitStatus) -> StopReason {
+        let others: Vec<i32> = self
+            .active_slot()
+            .map(|s| s.tasks.tids())
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|t| *t != pid.as_raw())
+            .collect();
+        for tid in others {
+            reap_killed(Pid::from_raw(tid));
+        }
+        let leader_status = reap_killed(pid).unwrap_or(match status {
+            WaitStatus::Signaled(_, sig, core) => WaitStatus::Signaled(pid, sig, core),
+            WaitStatus::Exited(_, code) => WaitStatus::Exited(pid, code),
+            _ => WaitStatus::Signaled(pid, Signal::SIGKILL, false),
+        });
+        self.process_gone_reason(leader_status)
     }
 
     /// The step-off of breakpoint `bp_id` stopped thread `tid` with a fault: report it
@@ -3178,22 +3210,24 @@ impl DebugSession {
         bp_id: u64,
         tid: i32,
         addr: u64,
-        dropped: Option<Signal>,
+        later: Option<Signal>,
         status: WaitStatus,
     ) -> Result<Option<StopReason>> {
-        if let Some(dropped) = dropped {
-            tracing::warn!(
-                ?dropped,
-                ?status,
-                tid,
-                "step-off: fault replaces a pending signal"
-            );
-        }
         let pid = self.require_live_pid()?;
         let rip = get_user_regs(Pid::from_raw(tid))
             .ok()
             .and_then(|r| r.get("rip").and_then(|v| v.as_u64()));
         let instruction_ran = rip != Some(addr);
+        // `deliver` holds the fault now. Queue the pass-through signal the step-off took
+        // again: the thread takes it after the fault (a resume from the stop at a
+        // handler's entry cannot inject it).
+        if let Some(sig) = later {
+            let queued =
+                unsafe { libc::syscall(libc::SYS_tgkill, pid.as_raw(), tid, sig as libc::c_int) };
+            if queued != 0 {
+                tracing::warn!(?sig, ?status, tid, "step-off: could not re-queue a signal");
+            }
+        }
         let slot = self.active_slot_mut()?;
         if !instruction_ran {
             slot.pending_rearm = Some((bp_id, tid));
@@ -3987,12 +4021,13 @@ fn is_esrch_anyhow(err: &anyhow::Error) -> bool {
 /// Blocking `waitpid`: SIGKILL cannot be caught or stopped, so the wait ends promptly,
 /// and nothing here sleeps (the ptrace seccomp profile used to reject `clock_nanosleep`).
 /// Stops already queued before the kill are drained until the death report arrives.
-fn reap_killed(pid: Pid) {
+/// Wait out a killed task; its final status, unless it was already reaped.
+fn reap_killed(pid: Pid) -> Option<WaitStatus> {
     loop {
         match waitpid(pid, Some(WaitPidFlag::__WALL)) {
-            Ok(WaitStatus::Exited(_, _)) | Ok(WaitStatus::Signaled(_, _, _)) => return,
+            Ok(s @ (WaitStatus::Exited(..) | WaitStatus::Signaled(..))) => return Some(s),
             Err(Errno::EINTR) => continue,
-            Err(_) => return,
+            Err(_) => return None,
             Ok(_) => continue,
         }
     }
