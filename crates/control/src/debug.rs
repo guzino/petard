@@ -185,13 +185,22 @@ struct TargetSlot {
     next_bp_id: u64,
     /// Soft-BP id (and the thread sitting on it) whose original byte is restored.
     pending_rearm: Option<(u64, i32)>,
-    /// vfork children still sharing this target's memory: software breakpoints are
-    /// lifted until each parent thread reports `PTRACE_EVENT_VFORK_DONE`.
-    vforks_in_flight: u32,
+    /// Threads suspended in vfork whose child still shares this target's memory:
+    /// software breakpoints stay lifted until each reports `PTRACE_EVENT_VFORK_DONE`.
+    /// A thread that dies first (another thread's execve kills it without VFORK_DONE)
+    /// stops counting once it leaves `tasks`, and the next resume re-plants.
+    vforking: Vec<i32>,
     /// Every thread of the target and its ptrace state (all-stop).
     tasks: Tasks,
     /// stdout/stderr of a launched target (attach has none).
     output: Option<Arc<OutputCapture>>,
+}
+
+impl TargetSlot {
+    /// True while a live thread waits on a vfork child that shares the memory.
+    fn int3_lifted(&self) -> bool {
+        self.vforking.iter().any(|&t| self.tasks.contains(t))
+    }
 }
 
 /// Human interrupt for a target that is inside `PTRACE_CONT`.
@@ -582,7 +591,7 @@ impl DebugSession {
                 hw_slots: [None; HW_BREAKPOINT_SLOTS],
                 next_bp_id: 1,
                 pending_rearm: None,
-                vforks_in_flight: 0,
+                vforking: Vec::new(),
                 tasks: Tasks::new(raw),
                 output: Some(Arc::clone(&output)),
             },
@@ -668,7 +677,7 @@ impl DebugSession {
                 hw_slots: [None; HW_BREAKPOINT_SLOTS],
                 next_bp_id: 1,
                 pending_rearm: None,
-                vforks_in_flight: 0,
+                vforking: Vec::new(),
                 tasks,
                 output: None,
             },
@@ -2731,14 +2740,14 @@ impl DebugSession {
     /// lifted and must not be planted until `end_vfork`, or the child runs into them.
     fn int3_lifted(&self) -> bool {
         self.active_slot()
-            .map(|s| s.vforks_in_flight > 0)
+            .map(TargetSlot::int3_lifted)
             .unwrap_or(false)
     }
 
     fn apply_all_breakpoints(&self) -> Result<()> {
         let slot = self.active_slot()?;
         let pid = slot.pid;
-        let lifted = slot.vforks_in_flight > 0;
+        let lifted = slot.int3_lifted();
         for bp in slot.breakpoints.values() {
             if bp.enabled && !lifted && matches!(bp.kind, BreakpointKind::Software) {
                 write_proc_mem(pid, bp.addr, &[0xCCu8])?;
@@ -2766,7 +2775,7 @@ impl DebugSession {
             let original = bp.original.unwrap_or(0x90);
             if bp.addr == rip {
                 write_proc_mem(pid, bp.addr, &[original])?;
-            } else if slot.vforks_in_flight == 0 {
+            } else if !slot.int3_lifted() {
                 write_proc_mem(pid, bp.addr, &[0xCCu8])?;
             }
         }
@@ -2880,7 +2889,7 @@ impl DebugSession {
             }
         }
         if let Ok(slot) = self.active_slot_mut() {
-            let lifted = slot.vforks_in_flight > 0;
+            let lifted = slot.int3_lifted();
             if let Some(bp) = slot.breakpoints.get_mut(&bp_id) {
                 bp.enabled = true;
                 if !lifted {
@@ -3054,7 +3063,7 @@ impl DebugSession {
             }
         } else if event == libc::PTRACE_EVENT_VFORK {
             if let Some(child) = new_task() {
-                self.release_vfork_child(child);
+                self.release_vfork_child(tid, child);
             }
         } else if event == libc::PTRACE_EVENT_VFORK_DONE {
             self.end_vfork(tid);
@@ -3072,7 +3081,7 @@ impl DebugSession {
     /// Writes go through the stopped child: the leader may be running when another
     /// thread vforks, and `PTRACE_POKEDATA` (needed for read-only text) only works on a
     /// task in a ptrace stop.
-    fn release_vfork_child(&mut self, child: i32) {
+    fn release_vfork_child(&mut self, tid: i32, child: i32) {
         let c = Pid::from_raw(child);
         let _ = waitpid(c, Some(WaitPidFlag::__WALL));
         if let Ok(slot) = self.active_slot_mut() {
@@ -3086,7 +3095,9 @@ impl DebugSession {
                     let _ = clear_hw_breakpoint(c, hw);
                 }
             }
-            slot.vforks_in_flight += 1;
+            let tasks = &slot.tasks;
+            slot.vforking.retain(|&t| tasks.contains(t));
+            slot.vforking.push(tid);
         }
         let _ = ptrace::detach(c, None);
     }
@@ -3099,11 +3110,11 @@ impl DebugSession {
         let Ok(slot) = self.active_slot_mut() else {
             return;
         };
-        if slot.vforks_in_flight == 0 {
+        let Some(at) = slot.vforking.iter().position(|&t| t == tid) else {
             return;
-        }
-        slot.vforks_in_flight -= 1;
-        if slot.vforks_in_flight > 0 {
+        };
+        slot.vforking.remove(at);
+        if slot.int3_lifted() {
             return;
         }
         let t = Pid::from_raw(tid);
@@ -3748,12 +3759,16 @@ fn attach_error(pid: i32, e: Errno) -> anyhow::Error {
     let scope = fs::read_to_string("/proc/sys/kernel/yama/ptrace_scope")
         .map(|s| s.trim().to_string())
         .unwrap_or_else(|_| "unknown".into());
-    anyhow!(concat!(
-        "ptrace attach {pid}: EPERM. Yama ptrace_scope={scope}: petard-control may only ",
-        "attach to processes it started, and processes started from the terminal are ",
-        "not its descendants. Start the program with `launch` instead (it is traced ",
-        "from its first instruction)."
-    ))
+    anyhow!(
+        concat!(
+            "ptrace attach {pid}: EPERM. Yama ptrace_scope={scope}: petard-control may only ",
+            "attach to processes it started, and processes started from the terminal are ",
+            "not its descendants. Start the program with `launch` instead (it is traced ",
+            "from its first instruction)."
+        ),
+        pid = pid,
+        scope = scope
+    )
 }
 
 fn write_proc_mem(pid: Pid, addr: u64, data: &[u8]) -> Result<()> {

@@ -465,7 +465,10 @@ async fn attach_to_a_running_descendant_then_detach_leaves_it_running() {
     let refused = call_tool("attach", json!({ "pid": 1 }), &state).await;
     let err = format!("{:#}", refused.expect_err("attach to pid 1 must fail"));
     assert!(
-        !err.contains("EPERM") || (err.contains("ptrace_scope") && err.contains("launch")),
+        !err.contains("EPERM")
+            || (err.contains("ptrace attach 1:")
+                && err.contains("ptrace_scope=")
+                && err.contains("launch")),
         "EPERM must explain Yama and point to launch: {err}"
     );
 }
@@ -1626,6 +1629,7 @@ async fn vfork_child_never_sees_int3_when_another_thread_stops() {
         }
         break stop;
     };
+    assert!(hits > 0, "tick must stay armed across vforks: {exit}");
     assert_eq!(exit["stop_reason"]["kind"], "exited", "{exit}");
     let out = text(&exit["stop_reason"]["output"]["stdout"]["text"]).to_string();
     assert!(out.contains("trapped=0 other=0"), "{out}");
@@ -1673,4 +1677,65 @@ async fn vfork_single_thread_child_calls_bp_fn() {
         exit["stop_reason"]["output"]["stdout"]["text"], "ok=3\n",
         "{exit}"
     );
+}
+
+/// A thread waiting on a vfork child is killed by another thread's execve, so it
+/// never reports VFORK_DONE. Breakpoints set after the exec must still fire.
+const VFORK_EXEC_FIXTURE: &str = r#"#include <stdio.h>
+#include <string.h>
+#include <signal.h>
+#include <unistd.h>
+#include <pthread.h>
+volatile int ticks;
+__attribute__((noinline)) void tick(int i) { ticks += i; }
+static void on_usr1(int sig) { (void)sig; }
+static void *worker(void *arg) {
+    (void)arg;
+    if (vfork() == 0) { usleep(400000); _exit(0); }
+    return NULL;
+}
+int main(int argc, char **argv) {
+    if (argc > 1 && strcmp(argv[1], "after") == 0) {
+        signal(SIGUSR1, on_usr1);
+        raise(SIGUSR1);
+        for (int i = 0; i < 3; i++) tick(i);
+        printf("ticks=%d\n", ticks);
+        return 0;
+    }
+    pthread_t t;
+    pthread_create(&t, NULL, worker, NULL);
+    usleep(100000);
+    char *args[] = {argv[0], "after", NULL};
+    execv("/proc/self/exe", args);
+    return 1;
+}
+"#;
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn breakpoints_arm_after_exec_kills_a_vforking_thread() {
+    let _serial = crate::tracer::TEST_SERIAL.lock().await;
+    let (state, _root) = pthread_state("vfork-exec", "ve", VFORK_EXEC_FIXTURE).await;
+    tool(&state, "launch", json!({ "binary": "ve" })).await;
+    let mut seen = Vec::new();
+    loop {
+        let stop = cont(&state).await;
+        seen.push(stop.to_string());
+        assert_ne!(stop["stop_reason"]["kind"], "exited", "{seen:?}");
+        if stop.to_string().contains("SIGUSR1") {
+            break;
+        }
+        assert!(seen.len() < 6, "no SIGUSR1 stop: {seen:?}");
+    }
+    tool(&state, "set_breakpoint", json!({ "addr": "tick" })).await;
+    let mut hits = 0;
+    let exit = loop {
+        let stop = cont(&state).await;
+        if stop["stop_reason"]["kind"] == "breakpoint" {
+            hits += 1;
+            continue;
+        }
+        break stop;
+    };
+    assert_eq!(hits, 3, "{exit}");
+    assert_eq!(exit["stop_reason"]["kind"], "exited", "{exit}");
 }
