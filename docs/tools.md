@@ -38,7 +38,19 @@ A signal sent to the target (`kill`, `tgkill`, SIGPIPE from a write) stops `cont
 
 ## runtime_info
 
-Empty arguments. Returns language/runtime hints from the binary path and maps, plus executable anonymous (JIT-like) regions. Tags the Process node and JIT-like MemoryRegion nodes in the IR.
+Empty arguments. Returns language/runtime hints from the binary path, maps and loaded symbols, plus executable anonymous (JIT-like) regions. Tags the Process node and JIT-like MemoryRegion nodes in the IR.
+
+`hints` holds any of:
+
+- `python`: binary path contains `python`, or `libpython` is mapped.
+- `javascript/node`: binary path contains `node`, or `libnode` / `v8` is mapped.
+- `go`: symbols `runtime.main` and `runtime.goexit` are both defined. `go_version` is added when `runtime.buildVersion` resolves (at most 32 bytes of its string). Stripped Go binaries are not detected yet.
+- `luajit`: symbol `luaJIT_setmode` or `lj_vm_exit_handler` in any module (static `luajit` or `libluajit-5.1.so`), or `libluajit` is mapped. Executable `r-xp` anonymous regions in `jit_regions` then carry `"tag": "luajit_mcode_candidate"`.
+- `lua`: symbol `lua_newstate` (static interpreters included), or `liblua` is mapped, and not LuaJIT.
+- `jit_or_anon_executable`: an executable anonymous mapping exists.
+- `native_or_unknown`: only when nothing above matched.
+
+`evidence` maps each hint to what matched, e.g. `{"go": "symbols runtime.main and runtime.goexit", "lua": "symbol lua_newstate"}`.
 
 ## evaluate
 
