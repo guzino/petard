@@ -43,7 +43,11 @@ struct quals {
     my_pid pid;
     enum mood m;
     union { int u_i; float u_f; } u;
-} g_quals = {-6, -11, -12, 1.5, -7, SAD, {5}};
+    _Atomic unsigned int au;
+    volatile unsigned int vu;
+    int *restrict rp;
+    _Atomic long al[2];
+} g_quals = {-6, -11, -12, 1.5, -7, SAD, {5}, 13, 14, 0, {15, 16}};
 struct holder {
     signed char tc;
     struct pair hdr;
@@ -1154,6 +1158,20 @@ async fn type_layout_values_follow_typedefs_qualifiers_and_enums() {
     assert_eq!(field("ll")["raw_hex"], "0xfffffffffffffffa");
     assert_eq!(field("cd")["value"], 1.5, "{detail}");
     assert!(field("u").get("value").is_none(), "{detail}");
+    // #471: _Atomic and restrict members keep their type name, size and value.
+    for (name, ty, size, value) in [
+        ("au", "_Atomic unsigned int", 4, Some(json!(13))),
+        ("vu", "volatile unsigned int", 4, Some(json!(14))),
+        ("ci", "const int", 4, Some(json!(-11))),
+        ("rp", "int * restrict", 8, Some(json!("0x0"))),
+        ("al", "_Atomic long int[2]", 16, None),
+    ] {
+        let f = field(name);
+        assert_eq!(f["type"], ty, "{name}: {f}");
+        assert_eq!(f["size"], size, "{name}: {f}");
+        assert_eq!(f.get("value").cloned(), value, "{name}: {f}");
+    }
+    assert_eq!(field("rp")["kind"], "pointer", "{detail}");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
