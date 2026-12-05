@@ -787,7 +787,7 @@ fn draw_reject_form(
                 ui.spacing_mut().item_spacing.x = FORM_BUTTON_GAP;
                 let submit_clicked =
                     shell::themed_danger_button(ui, t, "Submit Reject", can_submit).clicked();
-                if (submit_clicked || (ctrl_enter && can_submit)) && can_submit {
+                if (submit_clicked || ctrl_enter) && can_submit {
                     let hunk_ids = if state.reject_attach_hunk {
                         state
                             .active_unit_id

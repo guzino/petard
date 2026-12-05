@@ -338,6 +338,7 @@ pub async fn touch(base: &str, payload: &Value) -> Result<Value> {
 }
 
 /// Approved file snapshot from control. The VM reply has no GitHub token.
+#[cfg(test)]
 pub async fn fetch_export_files(
     base: &str,
     project_id: &str,

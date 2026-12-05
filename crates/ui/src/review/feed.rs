@@ -716,6 +716,7 @@ pub fn post_approve_async(
         .ok();
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn post_commit_async(
     project_id: String,
     revision: u32,
@@ -744,6 +745,7 @@ pub fn post_commit_async(
         .ok();
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn post_create_pr_async(
     project_id: String,
     revision: u32,
@@ -837,6 +839,7 @@ fn commit_outcome(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn create_pr_outcome(
     project_id: &str,
     revision: u32,

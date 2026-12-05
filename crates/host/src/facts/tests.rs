@@ -366,8 +366,17 @@ fn mcp_args_hide_url_credentials_bearer_headers_and_jwts() {
     .collect();
     let out = index::redact_args(&args).join(" ");
     for secret in [
-        "PASS", "abc.def.ghi", "xyz", "eyJhbGci", "sslkey", "HDRVAL", "TOKVAL", "MYPASS",
-        "CONNVAL", "URLPW", "QB",
+        "PASS",
+        "abc.def.ghi",
+        "xyz",
+        "eyJhbGci",
+        "sslkey",
+        "HDRVAL",
+        "TOKVAL",
+        "MYPASS",
+        "CONNVAL",
+        "URLPW",
+        "QB",
     ] {
         assert!(!out.contains(secret), "{secret}: {out}");
     }
@@ -2279,6 +2288,8 @@ async fn mcp_servers_start_only_on_request_and_their_tools_join_the_catalog() {
     assert_eq!(code, 200);
     assert!(state.lock().await.mcp_ext.servers.is_empty());
     let (_, body) = call(&state, "GET", "/facts/tools", "").await;
-    assert!(!body["tools"].to_string().contains("mcp__github__search_code"));
+    assert!(!body["tools"]
+        .to_string()
+        .contains("mcp__github__search_code"));
     let _ = fs::remove_dir_all(&root);
 }

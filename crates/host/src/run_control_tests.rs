@@ -5453,7 +5453,6 @@ async fn a_todo_update_reaches_the_assistant_message() {
     );
 }
 
-
 // #266: with multi-agent on, /context lists the coordinator's tools (role-filtered, plus
 // spawn_agent, wait_agents, ...) exactly as the turn sends them.
 #[tokio::test]
@@ -5489,7 +5488,11 @@ async fn context_lists_the_tools_a_multi_agent_turn_sends() {
     assert_eq!(listed, sent, "/context lists what the turn sends");
     if crate::multiagent::multiagent_enabled() {
         let spawn = s.tools.iter().find(|t| t.0 == "spawn_agent");
-        assert_eq!(spawn.map(|t| t.1), Some("host"), "orchestration tools count as host");
+        assert_eq!(
+            spawn.map(|t| t.1),
+            Some("host"),
+            "orchestration tools count as host"
+        );
     }
 }
 

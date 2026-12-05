@@ -947,6 +947,7 @@ async fn dispatch(method: &str, params: Value, state: &Arc<Mutex<AppState>>) -> 
     }
 }
 
+#[cfg(test)]
 pub(crate) async fn call_tool(
     name: &str,
     args: Value,

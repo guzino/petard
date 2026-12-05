@@ -159,6 +159,7 @@ pub struct Resolution {
 
 impl Resolution {
     /// Cause and ground truth are the minimum a reviewer needs.
+    #[cfg(test)]
     pub fn is_complete(&self) -> bool {
         !self.cause.trim().is_empty() && !self.ground_truth.trim().is_empty()
     }
@@ -806,6 +807,7 @@ impl ReviewStore {
     ///
     /// Refuses when the working-tree diff is empty, `evidence_node_ids` is empty,
     /// or a Test node on the current revision failed.
+    #[cfg(test)]
     pub fn propose(
         &mut self,
         ir: &IrGraph,
@@ -2197,7 +2199,7 @@ fn safe_symlinks(root: &Path) -> Vec<ExportLink> {
                 continue;
             };
             if meta.file_type().is_symlink() {
-                if let Ok(target) = fs::read_link(&entry.path()) {
+                if let Ok(target) = fs::read_link(entry.path()) {
                     if !link_escapes(root, &entry.path()) {
                         out.push(ExportLink {
                             rel,

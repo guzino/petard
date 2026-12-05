@@ -134,12 +134,10 @@ pub fn draw_center_detail(
                                 ui.add_space(4.0);
                                 draw_item_editor(ui, t, item, draft, ctx.item_saving, actions);
                             }
-                        } else {
-                            if let Some(link) =
-                                draw_item_readonly_body(ui, t, item, ctx.item_body_loading)
-                            {
-                                follow_doc_link(ui.ctx(), state, &index, item, &link);
-                            }
+                        } else if let Some(link) =
+                            draw_item_readonly_body(ui, t, item, ctx.item_body_loading)
+                        {
+                            follow_doc_link(ui.ctx(), state, &index, item, &link);
                         }
                         if inline_inspector {
                             ui.add_space(10.0);

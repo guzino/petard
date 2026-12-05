@@ -2773,7 +2773,7 @@ fn shrink_largest_list(v: &Value, max: usize) -> Option<String> {
         return None;
     }
     while lo < hi {
-        let mid = (lo + hi + 1) / 2;
+        let mid = (lo + hi).div_ceil(2);
         if render(mid).len() <= max {
             lo = mid;
         } else {

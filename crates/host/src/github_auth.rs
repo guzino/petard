@@ -1028,6 +1028,7 @@ fn reject_token(status: u16, error: &str) -> (u16, Value) {
 }
 
 /// Human session route. Stores the token only in `store`. `workspace` is never written.
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn ingest_github_session(
     store: &DesktopSessionStore,
     workspace: &Path,

@@ -1180,7 +1180,7 @@ mod tests {
         let acts = pick(toggle, &mut state);
         assert!(
             matches!(&acts[..], [FactsAction::ToggleItemEnabled { id, enabled }]
-                if *id == item.id && *enabled == !item.enabled),
+                if *id == item.id && *enabled != item.enabled),
             "{acts:?}"
         );
         let acts = pick("Show in Explorer", &mut state);
