@@ -395,7 +395,7 @@ pub fn tool_schemas() -> Value {
         },
         {
             "name": "set_breakpoint",
-            "description": "Plant a breakpoint or data watchpoint at addr (a symbol, file:line or address). kind=software (int3, default), hardware (execute, DR slot), watch_write (stop after a write of len bytes) or watch_rw (after a read or write). Watchpoints share the 4 DR slots with hardware breakpoints; addr must be aligned to len. The stop reports old/new bytes and the instruction after the access.",
+            "description": "Plant a breakpoint or data watchpoint at addr (a symbol, file:line or address). kind=software (int3, default), hardware (execute, DR slot), watch_write (stop after a write of len bytes) or watch_rw (after a read or write). Watchpoints share the 4 DR slots with hardware breakpoints; addr must be aligned to len. The stop reports old/new bytes and the instruction after the access. An address inside an instruction of its function is refused for software (pass force) and warned for hardware.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -403,7 +403,8 @@ pub fn tool_schemas() -> Value {
                     "kind": { "type": "string", "enum": ["software", "hardware", "watch_write", "watch_rw"], "default": "software" },
                     "len": { "type": "integer", "enum": [1, 2, 4, 8], "description": "Watchpoint length in bytes (default 8)" },
                     "condition": { "type": "string", "description": "Only stop (or log) when true, evaluated on the hitting thread: `lhs OP rhs` with == != < <= > >= over registers, numbers and loads, e.g. \"rdi == 3\" or \"*(u32)(rsi+16) > 2\"" },
-                    "action": { "type": "string", "enum": ["stop", "log"], "default": "stop", "description": "log: record each hit (thread, source line, watch old/new) and keep running; continue returns at the next real stop with a count, hit_summary groups the hits" }
+                    "action": { "type": "string", "enum": ["stop", "log"], "default": "stop", "description": "log: record each hit (thread, source line, watch old/new) and keep running; continue returns at the next real stop with a count, hit_summary groups the hits" },
+                    "force": { "type": "boolean", "default": false, "description": "Plant a software breakpoint even inside an instruction (refused by default: its int3 corrupts the instruction). Without a sized function symbol (JIT code, stripped binaries) the boundary is not checked and the result says boundary_check: skipped" }
                 },
                 "required": ["addr"]
             }
@@ -1056,7 +1057,9 @@ pub(crate) async fn call_tool_with_meta(
                     .and_then(|v| v.as_str())
                     .filter(|s| !s.trim().is_empty());
                 let log = args.get("action").and_then(|v| v.as_str()) == Some("log");
-                app.session.set_breakpoint(addr, kind, len, condition, log)
+                let force = args.get("force").and_then(|v| v.as_bool()).unwrap_or(false);
+                app.session
+                    .set_breakpoint(addr, kind, len, condition, log, force)
             }
             "hit_summary" => {
                 let bp = args.get("breakpoint_id").and_then(|v| v.as_u64());

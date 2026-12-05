@@ -456,6 +456,13 @@ impl Resolver {
         })
     }
 
+    /// Runtime start and size of the sized function symbol covering `addr`.
+    pub fn function_bounds(&self, addr: u64) -> Option<(u64, u64)> {
+        let m = self.module_at(addr)?;
+        let (sym, offset) = m.info.symbol_at(addr.wrapping_sub(m.bias()))?;
+        (sym.func && sym.size > 0).then(|| (addr - offset, sym.size))
+    }
+
     /// Label for `addr`, or `None` outside every mapped file.
     pub fn label(&self, addr: u64) -> Option<String> {
         self.locate(addr).map(|l| l.label())

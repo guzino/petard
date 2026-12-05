@@ -185,7 +185,7 @@
       "name": "set_regs"
     },
     {
-      "description": "Plant a breakpoint or data watchpoint at addr (a symbol, file:line or address). kind=software (int3, default), hardware (execute, DR slot), watch_write (stop after a write of len bytes) or watch_rw (after a read or write). Watchpoints share the 4 DR slots with hardware breakpoints; addr must be aligned to len. The stop reports old/new bytes and the instruction after the access.",
+      "description": "Plant a breakpoint or data watchpoint at addr (a symbol, file:line or address). kind=software (int3, default), hardware (execute, DR slot), watch_write (stop after a write of len bytes) or watch_rw (after a read or write). Watchpoints share the 4 DR slots with hardware breakpoints; addr must be aligned to len. The stop reports old/new bytes and the instruction after the access. An address inside an instruction of its function is refused for software (pass force) and warned for hardware.",
       "inputSchema": {
         "properties": {
           "action": {
@@ -207,6 +207,11 @@
           "condition": {
             "description": "Only stop (or log) when true, evaluated on the hitting thread: `lhs OP rhs` with == != < <= > >= over registers, numbers and loads, e.g. \"rdi == 3\" or \"*(u32)(rsi+16) > 2\"",
             "type": "string"
+          },
+          "force": {
+            "default": false,
+            "description": "Plant a software breakpoint even inside an instruction (refused by default: its int3 corrupts the instruction). Without a sized function symbol (JIT code, stripped binaries) the boundary is not checked and the result says boundary_check: skipped",
+            "type": "boolean"
           },
           "kind": {
             "default": "software",

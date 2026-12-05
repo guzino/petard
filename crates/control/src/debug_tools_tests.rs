@@ -257,6 +257,118 @@ async fn launch_cwd_is_relative_to_the_project_root() {
         .contains("relative paths resolve against"));
 }
 
+/// `mov rax,[rsp-0x8]` (48 8b 44 24 f8): an int3 over its SIB byte makes it
+/// `mov rax,[rsp+rcx*8-0x8]`, and rcx holds a value that makes that non-canonical.
+const WIDE_FIXTURE: &str = r#"__attribute__((noinline)) long wide(void) {
+    long r;
+    __asm__ volatile(
+        "movabs $0x0100000000000000, %%rcx\n\t"
+        "mov -8(%%rsp), %%rax\n\t"
+        "mov %%rax, %0"
+        : "=r"(r) : : "rax", "rcx");
+    return r;
+}
+int main(void) { return (int)(wide() & 1); }
+"#;
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn software_breakpoint_inside_an_instruction_is_refused() {
+    let _serial = crate::tracer::TEST_SERIAL.lock().await;
+    let base = scratch("debug-bp-boundary");
+    let workspace = base.join("workspace");
+    let root = workspace.join("projects").join("p1");
+    std::fs::create_dir_all(&root).unwrap();
+    std::fs::write(root.join("wide.c"), WIDE_FIXTURE).unwrap();
+    let status = std::process::Command::new("gcc")
+        .args(["-O0", "-g", "-o", "wide", "wide.c"])
+        .current_dir(&root)
+        .status()
+        .expect("gcc available (run in the Docker test container)");
+    assert!(status.success(), "fixture build failed");
+    let state = Arc::new(Mutex::new(AppState::new(workspace, base.join("review"))));
+    tool(
+        &state,
+        "launch",
+        json!({ "binary": "wide", "cwd": root.display().to_string() }),
+    )
+    .await;
+    let dis = tool(
+        &state,
+        "disassemble",
+        json!({ "addr": "wide", "count": 16 }),
+    )
+    .await;
+    let mov = dis["instructions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|i| i["bytes"] == "48 8b 44 24 f8")
+        .unwrap_or_else(|| panic!("mov rax,[rsp-0x8] in wide: {dis}"));
+    let mov_at = text(&mov["at"]).to_string();
+    let mov_addr =
+        u64::from_str_radix(text(&mov["addr_hex"]).trim_start_matches("0x"), 16).unwrap();
+    let sib = mov_addr + 3;
+
+    let refused = call_tool("set_breakpoint", json!({ "addr": sib }), &state)
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(
+        refused.contains(&format!("is inside the instruction at {mov_at} (mov rax,")),
+        "{refused}"
+    );
+    assert!(
+        refused.contains(&format!("5 bytes); nearest boundaries: {mov_at}, wide+0x")),
+        "{refused}"
+    );
+    assert!(refused.contains("force: true"), "{refused}");
+
+    // On the boundary, and at the function start: planted as before, no warning.
+    for addr in [json!(mov_addr), json!("wide")] {
+        let bp = tool(&state, "set_breakpoint", json!({ "addr": addr })).await;
+        assert!(
+            bp.get("warning").is_none() && bp.get("boundary_check").is_none(),
+            "{bp}"
+        );
+        tool(&state, "remove_breakpoint", json!({ "id": bp["id"] })).await;
+    }
+    // A hardware breakpoint there corrupts nothing: planted, with a warning.
+    let hw = tool(
+        &state,
+        "set_breakpoint",
+        json!({ "addr": sib, "kind": "hardware" }),
+    )
+    .await;
+    assert!(text(&hw["warning"]).contains("never fires"), "{hw}");
+    tool(&state, "remove_breakpoint", json!({ "id": hw["id"] })).await;
+
+    let forced = tool(
+        &state,
+        "set_breakpoint",
+        json!({ "addr": sib, "force": true }),
+    )
+    .await;
+    let id = forced["id"].as_u64().unwrap();
+    assert!(
+        text(&forced["warning"]).contains("planted with force"),
+        "{forced}"
+    );
+    let crash = tool(&state, "continue", json!({})).await;
+    let reason = &crash["stop_reason"];
+    assert_eq!(reason["kind"], "signal", "{crash}");
+    assert!(
+        matches!(text(&reason["signal"]), "SIGSEGV" | "SIGBUS"),
+        "{crash}"
+    );
+    assert_eq!(
+        text(&reason["note"]),
+        format!(
+            "the faulting instruction contains software breakpoint {id} at +0x3; its 0xCC changed this instruction"
+        ),
+        "{crash}"
+    );
+}
+
 const THREADS_FIXTURE: &str = r#"#include <pthread.h>
 #include <stdio.h>
 int shared;
