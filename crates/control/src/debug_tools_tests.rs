@@ -1344,9 +1344,11 @@ async fn watchpoint_fires_in_any_thread_and_reset_never_hangs() {
 
 const ADDR_INFO_FIXTURE: &str = r#"#include <pthread.h>
 #include <stdlib.h>
+#include <sys/mman.h>
 const char *greeting = "addr-info-rodata";
 long g_counter;
 int *heap_ptr;
+void *shared_anon;
 __attribute__((noinline)) void park(int *local) {
     *local += 1;
 }
@@ -1357,6 +1359,7 @@ void *worker(void *arg) {
 }
 int main(void) {
     heap_ptr = malloc(64);
+    shared_anon = mmap(NULL, 4096, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS, -1, 0);
     pthread_t t;
     pthread_create(&t, NULL, worker, NULL);
     pthread_join(t, NULL);
@@ -1426,6 +1429,17 @@ async fn addr_info_classifies_globals_heap_stacks_guards_and_null() {
         text(&guard["summary"]),
         format!("guard page below thread {worker} stack"),
         "{guard}"
+    );
+
+    let shared = addr_info(
+        &state,
+        json!(read_u64_at(&state, "shared_anon").await + 0x10),
+    )
+    .await;
+    assert_eq!(shared["class"], "shared_anon", "{shared}");
+    assert!(
+        text(&shared["summary"]).starts_with("shared anon rw-s +0x10"),
+        "{shared}"
     );
 
     let null = addr_info(&state, json!(8)).await;

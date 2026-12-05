@@ -95,6 +95,10 @@ For a caller frame (`frame` >= 1) the `frame_locals` `label` and that frame's `b
 
 An address returns `location` with its `symbol`, `offset` and file:line. Addresses in .data/.bss resolve to the data symbol, also past the file-backed page where `.bss` is mapped anonymously (`big_bss+0x80000`). Heap and stack addresses return `location: null`; use `addr_info` for those. A name, `symbol+off` or `file:line` returns its runtime address; other text searches symbol names.
 
+C++ (Itanium) names are demangled everywhere: labels, `backtrace`, `disassemble` and `lookup_symbol` show `ns::Widget::poke(int)`, not `_ZN2ns6Widget4pokeEi`. Any address field accepts a C++ function by its full signature (`ns::Widget::poke(int)`), its mangled name, or its name without parameters (`ns::Widget::poke`). When that name is overloaded (`ns::f(int)` and `ns::f(char const*)`), `ns::f` fails and lists the signatures; pass one of them or the mangled name. A signature at two addresses (the deleting `D0` and complete `D1` destructor are both `ns::Widget::~Widget()`) fails the same way and lists the mangled names; constructor and destructor aliases at one address (`C1`/`C2`, `D1`/`D2`) resolve by either mangled name. Compiler clones (`ns::checked(int) [clone .cold]`) resolve by their full or mangled name only, so `ns::checked` still means the function. An offset is split off only when a number follows the last `+`/`-`, so `operator+`, `operator-=` and `operator->` stay names and `operator+(A const&, A const&)+0x8` is offset 8. Search matches demangled and mangled names; search rows and `location` carry `mangled` when the symbol was mangled.
+
+PLT stubs (`.plt`, `.plt.sec`, `.plt.got`) carry `name@plt` symbols, so a call through the PLT reads `target: "0x... <fork@plt>"`, `lookup_symbol fork@plt` resolves the stub, and a pc inside it is labelled `fork@plt+0x4`. A bare `fork` still means the library function, never the stub.
+
 ## addr_info
 
 ```json
@@ -103,22 +107,22 @@ An address returns `location` with its `symbol`, `offset` and file:line. Address
 
 Classifies any address (same address forms as `disassemble`). The result has `class`, a one-line `summary`, the containing `region` (full `/proc/<pid>/maps` row: perms, offset, dev, inode, path), and, where they apply, `section`, `symbol` (as in `lookup_symbol`) and `thread_stack_of` (tid).
 
+The owning thread of a stack address is the traced thread with the greatest sp at or below it, so custom stacks the kernel merged into one mapping stay apart. Below every sp of a mapping shared by several stacks, the nearest sp above is named with `ambiguous: true`. An anonymous address farther from every sp than the target's `RLIMIT_STACK` (8 MiB if unlimited) is `anon` with `near_thread_stack` instead.
+
 | class | summary example |
 |---|---|
-| `module` | `libcrypto.so.3 .data rand_fork_count`, `fixture .rodata fixture+0x2004`, `fixture .bss big_bss+0x80000` |
-| `heap` | `[heap] +0x3a10` |
+| `module` | `libcrypto.so.3 .data rand_fork_count`, `fixture .rodata +0x2004` (offset from the module start when no symbol covers it), `fixture .bss big_bss+0x80000` |
+| `heap` | `[heap] +0x3a10`; `[heap] +0x10020 (stack of thread 1236, sp+0x20)` for a stack in a malloc'd buffer |
 | `stack` | `stack of thread 1234 (sp+0x18)`; `[stack] +0x..` when no traced thread's sp is in it |
 | `guard` | `guard page below thread 1235 stack` (a `---p` anonymous mapping directly below a stack) |
 | `no_access` | other `---p` anonymous mappings |
+| `shared_anon` | `shared anon rw-s +0x10` (MAP_SHARED anonymous, `/dev/zero (deleted)` in maps) |
+| `sysv_shm` / `memfd` | `SysV shm key 0x0000162e +0x10`, `memfd:ring +0x10` |
 | `jit` | anonymous executable mappings |
-| `anon`, `special`, `file` | other anonymous, `[vdso]`-style and non-ELF file mappings |
+| `anon`, `special`, `file` | other anonymous, `[vdso]`-style and non-ELF file mappings (no file offset for `(deleted)` files) |
 | `null_page` / `unmapped` | `null page (NULL+0x8)` below 0x10000; any other address outside every mapping |
 
 A data watchpoint stop's `watch.addr_location` falls back to this summary when the address has no symbol (heap, stack).
-
-C++ (Itanium) names are demangled everywhere: labels, `backtrace`, `disassemble` and `lookup_symbol` show `ns::Widget::poke(int)`, not `_ZN2ns6Widget4pokeEi`. Any address field accepts a C++ function by its full signature (`ns::Widget::poke(int)`), its mangled name, or its name without parameters (`ns::Widget::poke`). When that name is overloaded (`ns::f(int)` and `ns::f(char const*)`), `ns::f` fails and lists the signatures; pass one of them or the mangled name. A signature at two addresses (the deleting `D0` and complete `D1` destructor are both `ns::Widget::~Widget()`) fails the same way and lists the mangled names; constructor and destructor aliases at one address (`C1`/`C2`, `D1`/`D2`) resolve by either mangled name. Compiler clones (`ns::checked(int) [clone .cold]`) resolve by their full or mangled name only, so `ns::checked` still means the function. An offset is split off only when a number follows the last `+`/`-`, so `operator+`, `operator-=` and `operator->` stay names and `operator+(A const&, A const&)+0x8` is offset 8. Search matches demangled and mangled names; search rows and `location` carry `mangled` when the symbol was mangled.
-
-PLT stubs (`.plt`, `.plt.sec`, `.plt.got`) carry `name@plt` symbols, so a call through the PLT reads `target: "0x... <fork@plt>"`, `lookup_symbol fork@plt` resolves the stub, and a pc inside it is labelled `fork@plt+0x4`. A bare `fork` still means the library function, never the stub.
 
 ## maps / snapshot_ir / snapshot_ir_delta / project
 

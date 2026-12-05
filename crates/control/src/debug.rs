@@ -1870,11 +1870,16 @@ impl DebugSession {
 
     /// Symbols and line tables for the active target's mapped files.
     fn resolver(&mut self) -> Result<Resolver> {
+        Ok(self.regions_and_resolver()?.1)
+    }
+
+    fn regions_and_resolver(&mut self) -> Result<(Vec<memory::MemRegion>, Resolver)> {
         let slot = self.active_slot()?;
         let pid = slot.pid.as_raw();
         let binary = slot.binary.clone();
         let regions = memory::read_regions(pid)?;
-        Ok(self.symbols.resolver(&regions, binary.as_deref()))
+        let resolver = self.symbols.resolver(&regions, binary.as_deref());
+        Ok((regions, resolver))
     }
 
     /// Address argument → runtime address: an integer, or a string holding a number,
@@ -1937,12 +1942,21 @@ impl DebugSession {
     }
 
     fn addr_class(&mut self, addr: u64) -> Result<memory::classify::AddrClass> {
-        let pid = self.require_live_pid()?.as_raw();
-        let regions = memory::read_regions(pid).map_err(|e| self.escalate_gone(e))?;
-        let binary = self.active_slot()?.binary.clone();
-        let resolver = self.symbols.resolver(&regions, binary.as_deref());
-        let thread_sps: Vec<(i32, u64)> = self
-            .active_slot()?
+        self.require_live_pid()?;
+        let (regions, resolver) = self
+            .regions_and_resolver()
+            .map_err(|e| self.escalate_gone(e))?;
+        self.classify_with(addr, &regions, &resolver)
+    }
+
+    fn classify_with(
+        &self,
+        addr: u64,
+        regions: &[memory::MemRegion],
+        resolver: &Resolver,
+    ) -> Result<memory::classify::AddrClass> {
+        let slot = self.active_slot()?;
+        let sps: Vec<(i32, u64)> = slot
             .tasks
             .tids()
             .into_iter()
@@ -1951,11 +1965,16 @@ impl DebugSession {
                 Some((tid, regs.get("rsp")?.as_u64()?))
             })
             .collect();
+        let threads = memory::classify::Threads {
+            sps: &sps,
+            stack_cap: stack_rlimit(slot.pid.as_raw())
+                .unwrap_or(memory::classify::DEFAULT_STACK_CAP),
+        };
         Ok(memory::classify::classify(
             addr,
-            &regions,
-            Some(&resolver),
-            &thread_sps,
+            regions,
+            Some(resolver),
+            &threads,
         ))
     }
 
@@ -2491,7 +2510,7 @@ impl DebugSession {
     fn annotate_stop(&mut self, mut reason: StopReason, pid: i32) -> StopReason {
         let gone = matches!(reason.kind.as_str(), "exited" | "signaled");
         if !gone && self.targets.contains_key(&pid) {
-            if let Ok(resolver) = self.resolver() {
+            if let Ok((regions, resolver)) = self.regions_and_resolver() {
                 let tid = self.current_tid().unwrap_or(Pid::from_raw(pid));
                 let rip = get_user_regs(tid)
                     .ok()
@@ -2508,9 +2527,9 @@ impl DebugSession {
                 // Heap and stack addresses have no symbol: fall back to the region summary.
                 let watched = reason.watch.as_ref().and_then(|w| w["addr"].as_u64());
                 if let Some(addr) = watched {
-                    let location = resolver
-                        .label(addr)
-                        .or_else(|| Some(self.addr_class(addr).ok()?.summary));
+                    let location = resolver.label(addr).or_else(|| {
+                        Some(self.classify_with(addr, &regions, &resolver).ok()?.summary)
+                    });
                     if let Some(w) = reason.watch.as_mut() {
                         w["addr_location"] = serde_json::json!(location);
                     }
@@ -4078,6 +4097,17 @@ fn wait_for_stop(pid: Pid) -> Result<WaitStatus> {
             s => return Ok(s),
         }
     }
+}
+
+/// Soft `RLIMIT_STACK` of `pid` in bytes, from `/proc/<pid>/limits`; `None` if unlimited.
+fn stack_rlimit(pid: i32) -> Option<u64> {
+    let limits = fs::read_to_string(format!("/proc/{pid}/limits")).ok()?;
+    let line = limits.lines().find(|l| l.starts_with("Max stack size"))?;
+    line["Max stack size".len()..]
+        .split_whitespace()
+        .next()?
+        .parse()
+        .ok()
 }
 
 fn parse_maps(pid: i32) -> Result<Vec<MapEntry>> {
