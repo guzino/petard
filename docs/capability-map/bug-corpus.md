@@ -87,7 +87,7 @@ Eight bugs covering the most classes with the cheapest repros. All build in a fe
 | 4 | B-30 Redis replica fd leak | fd leak, replication state | Two local Redis processes, `REPLICAOF`. Tests `/proc/<pid>/fd` and syscall tracing. |
 | 5 | B-28 curl EINTR on fflush | error path (EINTR) | Practically impossible to hit naturally; trivial if the debugger can make one `write` return `EINTR`. A direct probe of C-EXE-02. |
 | 6 | B-24 grpc-go keepalive deadlock (GoKer kernel) | Go goroutines, channel + mutex deadlock | 80-line standalone kernel. Tests whether Petard can say anything about goroutines. Needs Go in the image (see sandbox notes). |
-| 7 | B-27 OpenSSL DRBG after fork | fork / multi-process | Deterministic: parent and child print the same random bytes. Tests follow-fork. |
+| 7 | B-27 OpenSSL DRBG after fork | fork / multi-process | Parent and child DRBG states are identical; outputs only match with no additional input (`RAND_DRBG_generate(..., NULL, 0)`) or a pinned timer, since `RAND_bytes` mixes in a timer value (found in [investigation](investigations/B-27-openssl.md)). Tests follow-fork. |
 | 8 | B-36 LuaJIT unsigned division miscompile | JIT code, no symbols | Lua script repro; tests disassembly and breakpoints in anonymous executable memory. |
 
 Next batch candidates: B-19 (data race, forced interleaving), B-26 (signal injection at a chosen point), B-33 (perf regression by hit counting), B-01 (heap overflow behind a state machine).

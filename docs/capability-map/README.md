@@ -69,12 +69,58 @@ These are bugs in what Petard already claims to do, not missing capabilities. Fi
 | - | `restore_snapshot` (IR only) is an agent MCP tool, while AGENTS.md says snapshot restore is never an MCP tool. History shows it was kept on purpose (PRs #66, #226). | `mcp.rs:599` | docs aligned in PR #429 (IR-only restore stays an MCP tool; workspace restore stays human-only HTTP) |
 | - | Review approve / force-approve routes have no token check, and the agent's `terminal` runs in the same container as the same user. | `surface.rs:426-437`; tracked in issue #426 | tracked |
 
+## Corpus batch 1 results (2026-12-05)
+
+Four of eight planned bugs were investigated with Petard (write-ups in [investigations/](investigations/README.md)). B-04, B-16 (and with them B-30, B-28) were not: the agents were stopped by a model safety filter before starting. All four completed investigations found the root cause and proved it by changing live memory.
+
+| Bug | Outcome | Cost |
+|---|---|---|
+| [B-13 Lua emergency-GC UAF](investigations/B-13-lua.md) | Root cause found, allocation failure forced from the debugger, upstream fix applied live | ~18 calls scripted |
+| [B-36 LuaJIT unsigned division](investigations/B-36-luajit.md) | Root cause found and proven three ways; JIT code breakpoints/disassembly/patching work | ~45 calls only to locate the trace |
+| [B-27 OpenSSL DRBG after fork](investigations/B-27-openssl.md) | Root cause found, proven in parent and child; child caught only via a manual `jmp .` patch | ~160 calls, 75 min |
+| [B-24 grpc-go deadlock](investigations/B-24-grpc-go.md) | Cycle found and proven, only via hand-built goroutine walking on uncompressed DWARF | ~70 manual + ~300 scripted calls, 1.5 h |
+
+### Measured U (stalls per capability across the four bugs)
+
+| Capability | Bugs that stalled on it | Measured U |
+|---|---|---|
+| Agent-bounded `continue`: timeout, agent-side stop, repro loop (C-CON-12, C-CON-02) | B-27, B-24, B-36 | 2 |
+| Signals and fault decoding (C-EXE-05, C-MEM-12) | B-13, B-24 | 2 |
+| Typed expression evaluator: globals by name, `&&`, caller conditions (C-BIN-10, C-CON-04) | B-27, B-36, B-13 | 2 |
+| Aggregate values / pretty-printers, cross-unit DWARF types (C-BIN-11) | B-36, B-24 | 2 |
+| Follow-fork and fork events (C-EXE-07, C-EXE-21) | B-27 | 1 |
+| Forced function return / fault injection (C-EXE-02) | B-13 | 1 |
+| Freed-chunk attribution, allocation history (C-MEM-03, C-MEM-01, C-MEM-18) | B-13 | 1 |
+| JIT symbolization, runtime IR views, unwinding through JIT frames (C-BIN-20, C-BIN-21, C-BIN-19, C-BIN-06) | B-36 | 1 |
+| Go runtime: goroutines, compressed DWARF, location expressions (C-BIN-18, C-BIN-02, C-BIN-08) | B-24 | 1 |
+| Thread census and per-thread hold (C-CON-01, C-CON-03, C-CON-05) | B-24 | 1 |
+| Cross-process memory compare (C-MEM-10 variant) | B-27 | 1 |
+
+**Biggest change to the ranking:** an agent cannot bound or interrupt its own `continue`. It was not in the top of any area file; it stalled three of four investigations and two of them needed `kill -STOP` from the shell. It now ranks first with signals/fault decoding.
+
+**What worked better than expected:** breakpoints, hardware breakpoints, conditions, disassembly and patching inside anonymous JIT memory (B-36); one-call `type_layout` of a 360-byte nested struct (B-27); breakpoints by `file:line` in static libraries; two targets with separate breakpoint tables.
+
+### Defects found in batch 1
+
+| Defect | Bug | Evidence |
+|---|---|---|
+| `continue` on a parent blocked in `waitpid` on a stopped traced child never returns; MCP `stop` waits behind it (142 s), new connections cannot `initialize`; only shell `kill -STOP` recovers | B-27, B-24 | investigation logs |
+| A software breakpoint inside an instruction is accepted silently; the target dies with SIGBUS/SIGSEGV with no hint | B-36 | `set_breakpoint fold_simplify_nummuldiv_negneg+0x8` |
+| `type_layout` / `frame_locals` follow only same-unit type refs (`UnitRef`); Go's `DW_FORM_ref_addr` gives `?` types and `void *` | B-24 | `crates/control/src/symbols.rs:870-873`; `resolve_ref` at `:984` already handles it |
+| Compressed DWARF fails with "unexpected end of input"; `lookup_symbol file:line` returns empty with no reason | B-24 | C-BIN-02 |
+| `backtrace` and `frame_locals` disagree on a caller frame's line | B-13, B-24 | lvm.c:342 vs 343; main.go:25 vs 26 |
+| `type_layout` shows a `volatile unsigned int` member as `?` | B-27 | `RAND_DRBG.reseed_prop_counter` |
+| Minor: `disassemble` does not name PLT calls, refuses `$rip`; reverse `lookup_symbol` gives `location: null` for data; `frame_locals names` matches substrings; `runtime_info` does not recognise Go or LuaJIT | B-27, B-36, B-24 | investigation logs |
+
 ## Ranked summary
 
 Merged from the four area files on 2026-12-05. Every U is still an estimate (no corpus bug has been run). Overlapping entries are merged; the row lists all IDs.
 
+Ranks below are from the research estimates; batch 1 moves agent-bounded `continue` (C-CON-12, C-CON-02) to the top next to rank 1, and confirms ranks 1, 6 (for Go via goroutines), 16 and 23.
+
 | Rank | IDs | Capability | Petard today | P | Why |
 |---|---|---|---|---|---|
+| 0 | C-CON-12, C-CON-02 | Agent-bounded `continue`: timeout, agent-side stop that does not wait behind `continue`, run-until-failure loop | Missing | measured U=2 | Stalled 3 of 4 batch-1 investigations |
 | 1 | C-EXE-05, C-MEM-12 | Signal control and memory-fault decoding: full siginfo (`si_addr`, `si_code`) classified against maps/heap; suppress, change, inject signals | Partial | 10.0 | Every crash investigation starts here; enables patch-in-memory-then-continue |
 | 2 | C-MEM-05, C-MEM-06, C-MEM-19 | Sanitizer integration: stop before ASan dies, structured report, shadow lookup by memory read, one-switch sanitizer/allocator launch profiles | Missing | 10.0 / 8.0 | Turns ASan from "process died" into live evidence |
 | 3 | C-EXE-16, C-EXE-23, C-CON-13 | Sandbox profile fix plus determinism: allow ordinary syscalls and `personality` (ASLR off), CPU pinning, filter `clone` namespace flags | Partial (defect) | 9.0 | Targets currently fail for sandbox reasons, not bugs |
@@ -116,4 +162,5 @@ Intel PT (no PT PMU), PEBS, CPUID faulting; rr needs `perf_event_paranoid <= 1` 
 ### Open items
 
 - Bug corpus: summary and first batch of 8 exist; detailed entries are missing (the researcher was stopped by a safety filter).
-- Re-score U values after the first corpus batch is investigated.
+- Batch 1 ran 4 of 8 bugs. Not run: B-04, B-16 (memory-safety CVEs stopped by the safety filter), B-30, B-28 (in the same stopped agents; candidates for a re-run).
+- Fold the measured U values into the area files' score fields.
