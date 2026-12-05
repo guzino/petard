@@ -1662,7 +1662,8 @@ impl DebugSession {
     }
 
     /// Address argument → runtime address: an integer, or a string holding a number,
-    /// `symbol`, `symbol+off`, `module!symbol` or `file:line`.
+    /// `symbol`, `symbol+off`, `module!symbol`, `file:line`, or a register expression
+    /// (`$rip`, `$rsp+0x20`, `*(u64)$rsp`) over frame 0 of the current thread.
     pub fn resolve_addr(&mut self, v: &Value) -> Result<u64> {
         if let Some(n) = v.as_u64() {
             return Ok(n);
@@ -1673,7 +1674,22 @@ impl DebugSession {
         let resolver = self
             .resolver()
             .context("resolving a symbolic address needs a live target")?;
-        resolver.resolve(v)
+        let symbolic = resolver.resolve(v);
+        // Symbols win, so a symbol named like a register (`rip`) still resolves; only an
+        // explicit `$` or a load switches to the expression evaluator.
+        let expr = match v.as_str() {
+            Some(s) if symbolic.is_err() && (s.contains('$') || s.contains("*(")) => s.trim(),
+            _ => return symbolic,
+        };
+        let evaluated = self.evaluate(expr).map_err(|e| {
+            anyhow!(
+                "unknown symbol or expression `{expr}` ({e}): use a symbol, symbol+off, \
+                 file:line, 0x.., or a register expression like $rsp+0x20"
+            )
+        })?;
+        evaluated["value"]
+            .as_u64()
+            .ok_or_else(|| anyhow!("expression `{expr}` has no integer value"))
     }
 
     /// `lookup_symbol`: an address → its symbol and line; a name, `symbol+off` or
@@ -1701,10 +1717,11 @@ impl DebugSession {
     /// `disassemble` (#311): decode `count` instructions from `addr`, or every instruction in
     /// the next `byte_len` bytes. Software breakpoints are masked back to their original byte
     /// and flagged; each instruction carries `symbol+offset`, a source line where it changes,
-    /// and its branch target's symbol.
+    /// and its branch target's symbol. Without `addr` (#476) it starts a few instructions
+    /// before the current pc, so the flagged pc row has context.
     pub fn disassemble(
         &mut self,
-        addr: u64,
+        addr: Option<u64>,
         count: usize,
         byte_len: Option<usize>,
     ) -> Result<serde_json::Value> {
@@ -1723,6 +1740,17 @@ impl DebugSession {
                 bp_ids.insert(bp.addr, bp.id);
             }
         }
+        let regions = memory::read_regions(pid.as_raw())?;
+        let pc = self
+            .current_tid()
+            .ok()
+            .and_then(|tid| get_user_regs(tid).ok())
+            .and_then(|r| r.get("rip").and_then(Value::as_u64));
+        let addr = match (addr, pc) {
+            (Some(a), _) => a,
+            (None, Some(pc)) => self.lead_in_before_pc(pid, pc, &regions, &shadow)?,
+            (None, None) => bail!("no current pc to disassemble at; pass addr"),
+        };
         let (max, window) = match byte_len {
             Some(n) => (MAX_INSNS, n.clamp(1, MAX_BYTES)),
             None => {
@@ -1732,7 +1760,6 @@ impl DebugSession {
         };
         // Never past the top of the address space.
         let window = window.min((u64::MAX - addr).max(1) as usize);
-        let regions = memory::read_regions(pid.as_raw())?;
         let chunk = crate::memory::source::ProcPtraceSource::read(
             pid.as_raw(),
             addr,
@@ -1752,11 +1779,6 @@ impl DebugSession {
             bail!("0x{addr:x} is not readable in pid {}", pid.as_raw());
         }
         let insns = crate::disasm::decode(&chunk.bytes[..readable], addr, max);
-        let pc = self
-            .current_tid()
-            .ok()
-            .and_then(|tid| get_user_regs(tid).ok())
-            .and_then(|r| r.get("rip").and_then(Value::as_u64));
         let resolver = self.resolver()?;
         let mut last_line: Option<(Option<String>, Option<u32>)> = None;
         let mut out = Vec::with_capacity(insns.len());
@@ -1841,6 +1863,48 @@ impl DebugSession {
             "truncated_at_unreadable": readable < chunk.bytes.len(),
             "note": "Breakpoint bytes are shown as the original instruction. To patch, write the new encoding with write_memory at addr_hex (breakpoints there stay armed over it) and disassemble again to check it. Starting mid-instruction decodes misaligned bytes: start at a symbol or a previous row's addr_hex.",
         }))
+    }
+
+    /// Start of the default `disassemble` window: a few instructions before `pc`, found by
+    /// decoding from the containing symbol's start so the boundaries are real. Falls back to
+    /// `pc` itself without a symbol, past a long function prefix, or when decoding from the
+    /// symbol does not land on `pc`.
+    fn lead_in_before_pc(
+        &mut self,
+        pid: Pid,
+        pc: u64,
+        regions: &[memory::MemRegion],
+        shadow: &std::collections::BTreeMap<u64, u8>,
+    ) -> Result<u64> {
+        const LEAD_INSNS: usize = 4;
+        const MAX_SCAN: u64 = 4096;
+        let Some(offset) = self
+            .resolver()?
+            .locate(pc)
+            .filter(|l| l.symbol.is_some() && l.offset > 0 && l.offset <= MAX_SCAN)
+            .map(|l| l.offset)
+        else {
+            return Ok(pc);
+        };
+        let start = pc - offset;
+        let chunk = crate::memory::source::ProcPtraceSource::read(
+            pid.as_raw(),
+            start,
+            offset as usize,
+            regions,
+            shadow,
+        );
+        if !chunk.holes.is_empty() {
+            return Ok(pc);
+        }
+        let insns = crate::disasm::decode(&chunk.bytes, start, usize::MAX);
+        let lands_on_pc = insns
+            .last()
+            .is_some_and(|i| i.addr + i.bytes.len() as u64 == pc);
+        if !lands_on_pc {
+            return Ok(pc);
+        }
+        Ok(insns[insns.len().saturating_sub(LEAD_INSNS)].addr)
     }
 
     /// Unwind the active thread's stack: `.eh_frame` rules where the module has them,

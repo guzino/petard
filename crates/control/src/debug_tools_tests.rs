@@ -1374,6 +1374,45 @@ async fn disassemble_masks_breakpoints_and_annotates_symbols_and_lines() {
     assert!(text(&call["target"]).ends_with("<leaf>"), "{call}");
     assert!(text(&insns[1]["at"]).starts_with("middle+0x"), "{dis}");
 
+    // #476: register expressions are addresses; no addr defaults to the pc.
+    let at_rip = tool(&state, "disassemble", json!({ "addr": "$rip", "count": 1 })).await;
+    assert_eq!(at_rip["addr_hex"], dis["addr_hex"], "{at_rip}");
+    assert_eq!(at_rip["instructions"][0]["pc"], true, "{at_rip}");
+    let default = tool(&state, "disassemble", json!({})).await;
+    assert_eq!(
+        default["addr_hex"], dis["addr_hex"],
+        "pc at symbol start: {default}"
+    );
+    assert_eq!(default["instructions"][0]["pc"], true, "{default}");
+    let stack = tool(&state, "read_memory", json!({ "addr": "$rsp+8", "len": 8 })).await;
+    let slot = tool(&state, "evaluate", json!({ "expr": "*(u64)($rsp+8)" })).await;
+    let slot_le = slot["value"].as_u64().unwrap().to_le_bytes();
+    let slot_hex: String = slot_le.iter().map(|b| format!("{b:02x}")).collect();
+    assert_eq!(text(&stack["data_hex"]), slot_hex, "{stack}");
+    let ret_bp = tool(&state, "set_breakpoint", json!({ "addr": "*(u64)$rsp" })).await;
+    let ret = tool(&state, "evaluate", json!({ "expr": "*(u64)$rsp" })).await;
+    assert_eq!(ret_bp["addr_hex"], ret["value_hex"], "{ret_bp}");
+    let caller = tool(
+        &state,
+        "lookup_symbol",
+        json!({ "query": ret["value_hex"] }),
+    )
+    .await;
+    assert_eq!(caller["location"]["symbol"], "main", "{caller}");
+    tool(&state, "remove_breakpoint", json!({ "id": ret_bp["id"] })).await;
+    let unknown = call_tool("disassemble", json!({ "addr": "no_such_sym" }), &state).await;
+    let unknown = unknown.unwrap_err().to_string();
+    assert!(
+        unknown.contains("unknown symbol `no_such_sym`"),
+        "{unknown}"
+    );
+    let bad_reg = call_tool("disassemble", json!({ "addr": "$nope+1" }), &state).await;
+    let bad_reg = bad_reg.unwrap_err().to_string();
+    assert!(
+        bad_reg.contains("unknown symbol or expression"),
+        "{bad_reg}"
+    );
+
     // A breakpoint not yet hit still holds its int3 in memory; it reads back masked.
     let leaf_bp = tool(&state, "set_breakpoint", json!({ "addr": "leaf" })).await;
     let at_leaf = tool(&state, "disassemble", json!({ "addr": "leaf", "count": 2 })).await;
@@ -1426,5 +1465,13 @@ async fn disassemble_masks_breakpoints_and_annotates_symbols_and_lines() {
         after["instructions"][0]["text"], "nop",
         "patch survives removal: {after}"
     );
+
+    // #476: off the symbol start, the default window leads in from earlier instructions.
+    tool(&state, "step", json!({})).await;
+    tool(&state, "step", json!({})).await;
+    let lead_in = tool(&state, "disassemble", json!({ "count": 4 })).await;
+    let rows = lead_in["instructions"].as_array().unwrap();
+    assert_eq!(lead_in["addr_hex"], dis["addr_hex"], "{lead_in}");
+    assert_eq!(rows[2]["pc"], true, "two instructions in: {lead_in}");
     assert!(crate::mcp::is_debugger_tool("disassemble"), "lease-gated");
 }
