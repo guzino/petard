@@ -4211,6 +4211,25 @@ fn fresh_state(base: &Path, name: &str) -> Arc<Mutex<AppState>> {
     Arc::new(Mutex::new(AppState::new(base.join("workspace"), review)))
 }
 
+/// Launches `bin`, stops in `leaf` and returns what the DWARF tools say there: the
+/// `lookup_symbol fixture.c:N` result, the `frame_locals` note and the `type_layout` error.
+async fn dwarf_report(base: &Path, root: &Path, bin: &str) -> (Value, String, String) {
+    let state = &fresh_state(base, bin);
+    let cwd = root.display().to_string();
+    tool(state, "launch", json!({ "binary": bin, "cwd": cwd })).await;
+    let at = format!("fixture.c:{LEAF_LINE}");
+    let lookup = tool(state, "lookup_symbol", json!({ "query": at })).await;
+    tool(state, "set_breakpoint", json!({ "addr": "leaf" })).await;
+    let stop = cont(state).await;
+    assert_eq!(stop["stop_reason"]["kind"], "breakpoint", "{bin}: {stop}");
+    let locals = tool(state, "frame_locals", json!({})).await;
+    assert_eq!(locals["vars"], json!([]), "{bin}: {locals}");
+    let layout = call_tool("type_layout", json!({ "type": "pair" }), state).await;
+    let layout = format!("{:#}", layout.expect_err("no type_layout without DWARF"));
+    tool(state, "stop", json!({})).await;
+    (lookup, text(&locals["note"]).to_string(), layout)
+}
+
 /// What the agent sees of the fixture's DWARF, without runtime addresses: `fixture.c:N`,
 /// the backtrace at that line, the locals of leaf and main, and `struct pair`.
 async fn dwarf_view(base: &Path, root: &Path, bin: &str) -> Value {
@@ -4332,39 +4351,77 @@ async fn compressed_dwarf_reads_like_plain_dwarf() {
     assert!(note.starts_with("no code for nosuchfile.c:3"), "{missing}");
     tool(&state, "stop", json!({})).await;
 
-    // Without DWARF every DWARF tool names the cause.
+    // Without usable DWARF every DWARF tool names the cause.
     assert!(objcopy("--strip-debug", "stripped"));
-    let state = fresh_state(&base, "stripped");
+    let (lookup, locals, layout) = dwarf_report(&base, &root, "stripped").await;
+    let why = "no .debug_line section (stripped or built without -g)";
+    let note = text(&lookup["note"]);
+    assert!(note.contains(&format!("/p1/stripped: {why}")), "{lookup}");
+    // Libraries without DWARF are counted, not listed.
+    assert!(note.ends_with("libraries without DWARF"), "{lookup}");
+    assert!(!note.contains("libc"), "{lookup}");
+    let why = "has no DWARF: no .debug_info section (stripped or built without -g)";
+    assert!(locals.contains(&format!("/p1/stripped {why}")), "{locals}");
+    assert!(layout.contains(why), "{layout}");
+
+    // .gnu_debuglink: the debug info is in another file, which is named.
+    assert!(objcopy("--only-keep-debug", "fixture.debug"));
+    let args = [
+        "--strip-debug",
+        "--add-gnu-debuglink=fixture.debug",
+        "fixture",
+        "linked",
+    ];
+    assert!(try_run(&root, "objcopy", &args));
+    let (lookup, locals, layout) = dwarf_report(&base, &root, "linked").await;
+    let why = "its debug info is in `fixture.debug` (.gnu_debuglink), which Petard does not load";
+    assert!(text(&lookup["note"]).contains(why), "{lookup}");
+    assert!(locals.contains(why), "{locals}");
+    assert!(layout.contains(why), "{layout}");
+
+    // Split DWARF: lines stay in the binary, types and variables are in a .dwo.
+    for (bin, version) in [("split5", "-gdwarf-5"), ("split4", "-gdwarf-4")] {
+        let args = [
+            "-O0",
+            "-g",
+            version,
+            "-gsplit-dwarf",
+            "-o",
+            bin,
+            "fixture.c",
+        ];
+        assert!(try_run(&root, "gcc", &args), "{bin}");
+        let (lookup, locals, layout) = dwarf_report(&base, &root, bin).await;
+        assert_eq!(lookup["location"]["line"], LEAF_LINE, "{bin}: {lookup}");
+        for out in [&locals, &layout] {
+            assert!(
+                out.contains(&format!("/p1/{bin} uses split DWARF ("))
+                    && out.contains(".dwo), which is not supported"),
+                "{bin}: {out}"
+            );
+        }
+    }
+
+    // A main binary that cannot be parsed (section headers cut off; it still runs) is
+    // named as unreadable rather than silently missing from the note.
+    let mut elf = std::fs::read(root.join("fixture")).unwrap();
+    let shoff = u64::from_le_bytes(elf[0x28..0x30].try_into().unwrap());
+    elf.truncate(shoff as usize);
+    std::fs::write(root.join("truncated"), elf).unwrap();
+    let perms = std::fs::metadata(root.join("fixture"))
+        .unwrap()
+        .permissions();
+    std::fs::set_permissions(root.join("truncated"), perms).unwrap();
+    let state = fresh_state(&base, "truncated");
     tool(
         &state,
         "launch",
-        json!({ "binary": "stripped", "cwd": cwd }),
+        json!({ "binary": "truncated", "cwd": cwd }),
     )
     .await;
-    let by_line = tool(
-        &state,
-        "lookup_symbol",
-        json!({ "query": format!("fixture.c:{LEAF_LINE}") }),
-    )
-    .await;
-    let note = text(&by_line["note"]);
-    assert!(
-        note.contains("/p1/stripped: no .debug_line section (stripped or built without -g)"),
-        "{by_line}"
-    );
-    tool(&state, "set_breakpoint", json!({ "addr": "leaf" })).await;
-    let stop = cont(&state).await;
-    assert_eq!(stop["stop_reason"]["kind"], "breakpoint", "{stop}");
-    let locals = tool(&state, "frame_locals", json!({})).await;
-    assert!(
-        text(&locals["note"]).contains("/p1/stripped has no DWARF (no .debug_info section"),
-        "{locals}"
-    );
-    let layout = call_tool("type_layout", json!({ "type": "pair" }), &state).await;
-    let err = format!("{:#}", layout.unwrap_err());
-    assert!(
-        err.contains("has no DWARF (no .debug_info section"),
-        "{err}"
-    );
+    let at = format!("fixture.c:{LEAF_LINE}");
+    let lookup = tool(&state, "lookup_symbol", json!({ "query": at })).await;
+    let note = text(&lookup["note"]);
+    assert!(note.contains("/p1/truncated: unreadable ELF"), "{lookup}");
     tool(&state, "stop", json!({})).await;
 }

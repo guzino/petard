@@ -151,10 +151,18 @@ pub struct ElfInfo {
     files: Vec<String>,
     lines: Vec<LineRow>,
     /// Why `lines` is empty: no `.debug_line`, or DWARF that failed to decompress or parse.
-    dwarf_error: Option<String>,
+    dwarf_error: Option<DwarfProblem>,
     little_endian: bool,
     eh_frame: Option<(Vec<u8>, u64)>,
     text_addr: u64,
+}
+
+/// Why a module has no line table.
+#[derive(Debug, Clone)]
+struct DwarfProblem {
+    /// No DWARF at all (stripped, built without -g), as opposed to DWARF Petard cannot read.
+    missing: bool,
+    text: String,
 }
 
 impl ElfInfo {
@@ -212,11 +220,23 @@ impl ElfInfo {
             .collect();
         sections.sort();
         let little_endian = file.is_little_endian();
-        let (files, lines, dwarf_error) = match read_line_table(&file, little_endian) {
-            Ok((files, lines)) => (files, lines, None),
-            Err(e) => {
-                tracing::debug!("{path}: no DWARF line table: {e:#}");
-                (Vec::new(), Vec::new(), Some(format!("{e:#}")))
+        let (files, lines, dwarf_error) = if file.section_by_name(".debug_line").is_none() {
+            let missing = DwarfProblem {
+                missing: true,
+                text: no_dwarf_reason(&file, ".debug_line"),
+            };
+            (Vec::new(), Vec::new(), Some(missing))
+        } else {
+            match read_line_table(&file, little_endian) {
+                Ok((files, lines)) => (files, lines, None),
+                Err(e) => {
+                    tracing::debug!("{path}: no DWARF line table: {e:#}");
+                    let unreadable = DwarfProblem {
+                        missing: false,
+                        text: format!("{e:#}"),
+                    };
+                    (Vec::new(), Vec::new(), Some(unreadable))
+                }
             }
         };
         let eh_frame = file
@@ -462,16 +482,25 @@ fn plt_stubs(file: &object::File<'_>) -> Vec<Sym> {
     out
 }
 
+/// Sections the line table reads: unit headers (for `comp_dir` and string bases), the line
+/// programs and the strings they name. Location lists, ranges and type units are skipped.
+const LINE_TABLE_SECTIONS: &[gimli::SectionId] = &[
+    gimli::SectionId::DebugInfo,
+    gimli::SectionId::DebugAbbrev,
+    gimli::SectionId::DebugLine,
+    gimli::SectionId::DebugLineStr,
+    gimli::SectionId::DebugStr,
+    gimli::SectionId::DebugStrOffsets,
+    gimli::SectionId::DebugAddr,
+];
+
 fn read_line_table(
     file: &object::File<'_>,
     little_endian: bool,
 ) -> Result<(Vec<String>, Vec<LineRow>)> {
-    if file.section_by_name(".debug_line").is_none() {
-        bail!("no .debug_line section (stripped or built without -g)");
-    }
-    let sections = dwarf_sections(file)?;
+    let sections = dwarf_sections(file, Some(LINE_TABLE_SECTIONS))?;
     let dwarf = borrow_dwarf(&sections, little_endian);
-    read_line_rows(&dwarf).with_context(|| format!("DWARF unreadable ({})", debug_info_state(file)))
+    read_line_rows(&dwarf).with_context(|| format!("DWARF unreadable ({})", dwarf_storage(file)))
 }
 
 /// `.debug_line` rows of every unit, with file names interned.
@@ -480,8 +509,8 @@ fn read_line_rows(dwarf: &gimli::Dwarf<Reader<'_>>) -> Result<(Vec<String>, Vec<
     let mut interned: HashMap<String, u32> = HashMap::new();
     let mut rows_out = Vec::new();
     let mut units = dwarf.units();
-    while let Some(header) = units.next()? {
-        let unit = dwarf.unit(header)?;
+    while let Some(header) = units.next().context(".debug_info unit header")? {
+        let unit = dwarf.unit(header).context(".debug_info unit")?;
         let Some(program) = unit.line_program.clone() else {
             continue;
         };
@@ -491,7 +520,7 @@ fn read_line_rows(dwarf: &gimli::Dwarf<Reader<'_>>) -> Result<(Vec<String>, Vec<
             .unwrap_or_default();
         let mut file_cache: HashMap<u64, u32> = HashMap::new();
         let mut rows = program.rows();
-        while let Some((header, row)) = rows.next_row()? {
+        while let Some((header, row)) = rows.next_row().context(".debug_line program")? {
             let file_id = match file_cache.get(&row.file_index()) {
                 Some(id) => *id,
                 None => {
@@ -499,11 +528,16 @@ fn read_line_rows(dwarf: &gimli::Dwarf<Reader<'_>>) -> Result<(Vec<String>, Vec<
                         continue;
                     };
                     let name = dwarf
-                        .attr_string(&unit, entry.path_name())?
+                        .attr_string(&unit, entry.path_name())
+                        .context(".debug_line file name")?
                         .to_string_lossy()
                         .into_owned();
                     let dir = match entry.directory(header) {
-                        Some(d) => dwarf.attr_string(&unit, d)?.to_string_lossy().into_owned(),
+                        Some(d) => dwarf
+                            .attr_string(&unit, d)
+                            .context(".debug_line directory")?
+                            .to_string_lossy()
+                            .into_owned(),
                         None => String::new(),
                     };
                     let path = join_dwarf_path(&comp_dir, &dir, &name);
@@ -529,16 +563,40 @@ fn read_line_rows(dwarf: &gimli::Dwarf<Reader<'_>>) -> Result<(Vec<String>, Vec<
     Ok((files, rows_out))
 }
 
-/// Decompressed size above which a DWARF section is refused. The size comes from the
-/// section's compression header, which nothing validates, and is allocated up front.
-const MAX_DWARF_SECTION_BYTES: u64 = 1 << 30;
+/// Decompressed size above which one DWARF section is refused. The size comes from the
+/// section's compression header, which nothing validates.
+const MAX_DWARF_SECTION_BYTES: u64 = 256 << 20;
+/// Decompressed bytes allowed across all DWARF sections of one file.
+const MAX_DWARF_TOTAL_BYTES: u64 = 1 << 30;
 
-/// Every DWARF section of `file`, decompressed when it is `SHF_COMPRESSED` (zlib or zstd)
-/// or a GNU `.zdebug_*` section. A missing section is empty.
-fn dwarf_sections<'d>(file: &object::File<'d>) -> Result<gimli::DwarfSections<Cow<'d, [u8]>>> {
-    gimli::DwarfSections::load(|id| match file.section_by_name(id.name()) {
-        Some(section) => dwarf_section_bytes(&section),
-        None => Ok(Cow::Borrowed(&[][..])),
+/// Why a DWARF tool has nothing to read in `file`: `no .debug_info section (stripped or built
+/// without -g)`, or where `.gnu_debuglink` says the debug info went.
+fn no_dwarf_reason(file: &object::File<'_>, section: &str) -> String {
+    match file.gnu_debuglink() {
+        Ok(Some((name, _crc))) => format!(
+            "no {section} section; its debug info is in `{}` (.gnu_debuglink), which Petard \
+             does not load",
+            String::from_utf8_lossy(name)
+        ),
+        _ => format!("no {section} section (stripped or built without -g)"),
+    }
+}
+
+/// The DWARF sections of `file` (all, or only `wanted`), decompressed when they are
+/// `SHF_COMPRESSED` (zlib or zstd) or GNU `.zdebug_*`. A missing section is empty.
+fn dwarf_sections<'d>(
+    file: &object::File<'d>,
+    wanted: Option<&[gimli::SectionId]>,
+) -> Result<gimli::DwarfSections<Cow<'d, [u8]>>> {
+    let mut budget = MAX_DWARF_TOTAL_BYTES;
+    gimli::DwarfSections::load(|id| {
+        if wanted.is_some_and(|w| !w.contains(&id)) {
+            return Ok(Cow::Borrowed(&[][..]));
+        }
+        match file.section_by_name(id.name()) {
+            Some(section) => dwarf_section_bytes(&section, &mut budget),
+            None => Ok(Cow::Borrowed(&[][..])),
+        }
     })
 }
 
@@ -554,32 +612,116 @@ fn borrow_dwarf<'a>(
     sections.borrow(|s| gimli::EndianSlice::new(s, endian))
 }
 
-fn dwarf_section_bytes<'d>(section: &object::Section<'d, '_>) -> Result<Cow<'d, [u8]>> {
+/// One section's bytes, decompressed within `budget` (reduced by what it takes).
+fn dwarf_section_bytes<'d>(
+    section: &object::Section<'d, '_>,
+    budget: &mut u64,
+) -> Result<Cow<'d, [u8]>> {
     let name = section.name().unwrap_or("<unnamed>");
-    let range = section
-        .compressed_file_range()
+    let compressed = section
+        .compressed_data()
         .map_err(|e| anyhow!("{name}: bad compression header: {e}"))?;
-    if range.format == object::CompressionFormat::None {
-        return section
-            .data()
-            .map(Cow::Borrowed)
-            .map_err(|e| anyhow!("read {name}: {e}"));
+    if compressed.format == object::CompressionFormat::None {
+        return Ok(Cow::Borrowed(compressed.data));
     }
-    check_uncompressed_size(name, range.uncompressed_size)?;
-    let format = compression_name(range.format);
-    section
-        .uncompressed_data()
-        .map_err(|e| anyhow!("{name} is compressed with {format} and failed to decompress: {e}"))
+    let size = check_uncompressed_size(name, compressed.uncompressed_size, *budget)?;
+    let format = compression_name(compressed.format);
+    let out = match compressed.format {
+        object::CompressionFormat::Zlib => inflate_zlib(compressed.data, size),
+        object::CompressionFormat::Zstandard => decode_zstd(compressed.data, size),
+        _ => Err(anyhow!("unsupported compression")),
+    }
+    .map_err(|e| anyhow!("{name} is compressed with {format} and failed to decompress: {e:#}"))?;
+    *budget -= size as u64;
+    Ok(Cow::Owned(out))
 }
 
-fn check_uncompressed_size(name: &str, size: u64) -> Result<()> {
+/// The claimed decompressed size, if it is within the per-section cap and `budget`.
+fn check_uncompressed_size(name: &str, size: u64, budget: u64) -> Result<usize> {
     if size > MAX_DWARF_SECTION_BYTES {
         bail!(
             "{name} claims {size} bytes uncompressed, over the {MAX_DWARF_SECTION_BYTES}-byte \
              limit per DWARF section"
         );
     }
-    Ok(())
+    if size > budget {
+        bail!(
+            "{name} claims {size} bytes uncompressed, past the {MAX_DWARF_TOTAL_BYTES}-byte \
+             limit for all DWARF sections of one file"
+        );
+    }
+    Ok(size as usize)
+}
+
+/// First allocation for a decompressed section: the claimed size is not trusted, so the
+/// buffer grows only as real output arrives.
+const FIRST_CHUNK: usize = 1 << 20;
+
+/// zlib data that must end (with a valid adler32) at exactly `size` bytes. `object` accepts
+/// a stream that stops early or fails its checksum once it has produced the claimed size.
+fn inflate_zlib(data: &[u8], size: usize) -> Result<Vec<u8>> {
+    use flate2::{Decompress, FlushDecompress, Status};
+    let mut z = Decompress::new(true);
+    let mut out = Vec::with_capacity(size.min(FIRST_CHUNK));
+    loop {
+        if out.len() == out.capacity() {
+            // One byte past `size` is room to notice a stream that inflates too far.
+            let room = (size + 1 - out.len()).min(out.capacity().max(FIRST_CHUNK));
+            out.reserve_exact(room);
+        }
+        let before = (z.total_in(), z.total_out());
+        let input = &data[z.total_in() as usize..];
+        let status = z.decompress_vec(input, &mut out, FlushDecompress::None)?;
+        if out.len() > size {
+            bail!("inflates past the {size} bytes its header claims");
+        }
+        match status {
+            Status::StreamEnd => break,
+            _ if (z.total_in(), z.total_out()) == before => {
+                bail!("the zlib stream ends early, after {} bytes", out.len())
+            }
+            _ => {}
+        }
+    }
+    if out.len() != size {
+        bail!(
+            "inflates to {} bytes, not the {size} its header claims",
+            out.len()
+        );
+    }
+    Ok(out)
+}
+
+/// zstd frames that must decode to exactly `size` bytes, each matching its content
+/// checksum when it carries one.
+fn decode_zstd(mut data: &[u8], size: usize) -> Result<Vec<u8>> {
+    use std::io::Read as _;
+    let mut out = Vec::with_capacity(size.min(FIRST_CHUNK));
+    while !data.is_empty() {
+        let mut decoder = ruzstd::decoding::StreamingDecoder::new(&mut data)
+            .map_err(|e| anyhow!("bad zstd frame: {e}"))?;
+        let left = (size + 1 - out.len()) as u64;
+        (&mut decoder).take(left).read_to_end(&mut out)?;
+        if out.len() > size {
+            bail!("decodes past the {size} bytes its header claims");
+        }
+        let frame = decoder.into_frame_decoder();
+        if !frame.is_finished() {
+            bail!("the zstd frame ends early, after {} bytes", out.len());
+        }
+        if let Some(stored) = frame.get_checksum_from_data() {
+            if frame.get_calculated_checksum() != Some(stored) {
+                bail!("zstd content checksum mismatch");
+            }
+        }
+    }
+    if out.len() != size {
+        bail!(
+            "decodes to {} bytes, not the {size} its header claims",
+            out.len()
+        );
+    }
+    Ok(out)
 }
 
 fn compression_name(format: object::CompressionFormat) -> &'static str {
@@ -591,18 +733,74 @@ fn compression_name(format: object::CompressionFormat) -> &'static str {
     }
 }
 
-/// How `.debug_info` is stored, for error messages: `.debug_info compressed with zlib`,
-/// `.zdebug_info compressed with zlib`, `.debug_info uncompressed`, `no .debug_info section`.
-fn debug_info_state(file: &object::File<'_>) -> String {
-    let Some(section) = file.section_by_name(".debug_info") else {
-        return "no .debug_info section".into();
-    };
-    let name = section.name().unwrap_or(".debug_info");
-    match section.compressed_file_range() {
-        Ok(r) if r.format == object::CompressionFormat::None => format!("{name} uncompressed"),
-        Ok(r) => format!("{name} compressed with {}", compression_name(r.format)),
-        Err(e) => format!("{name} with a bad compression header: {e}"),
+/// How the DWARF sections of `file` are stored, for error messages: `uncompressed`, or
+/// `.debug_info, .debug_line compressed with zlib`.
+fn dwarf_storage(file: &object::File<'_>) -> String {
+    let mut by_format: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
+    for section in file.sections() {
+        let Ok(name) = section.name() else { continue };
+        if !(name.starts_with(".debug_") || name.starts_with(".zdebug_")) {
+            continue;
+        }
+        let format = match section.compressed_file_range() {
+            Ok(r) if r.format == object::CompressionFormat::None => continue,
+            Ok(r) => compression_name(r.format),
+            Err(_) => "a bad compression header",
+        };
+        by_format.entry(format).or_default().push(name);
     }
+    if by_format.is_empty() {
+        return "uncompressed".into();
+    }
+    let parts: Vec<String> = by_format
+        .iter()
+        .map(|(format, names)| format!("{} compressed with {format}", names.join(", ")))
+        .collect();
+    parts.join("; ")
+}
+
+/// Files whose DWARF failed to load, by path and stamp, so a broken file is not
+/// decompressed again on every `frame_locals` or `type_layout` call.
+type FailedDwarf = HashMap<(String, Stamp), String>;
+static DWARF_FAILURES: std::sync::LazyLock<std::sync::Mutex<FailedDwarf>> =
+    std::sync::LazyLock::new(Default::default);
+const MAX_REMEMBERED_FAILURES: usize = 256;
+
+/// Runs `find` over the decompressed DWARF of `path`. `Ok(None)` is "not there"; when the
+/// file uses split DWARF that becomes an error naming the `.dwo` file.
+fn with_dwarf<T>(
+    path: &str,
+    find: impl FnOnce(&gimli::Dwarf<Reader<'_>>) -> Result<Option<T>>,
+) -> Result<Option<T>> {
+    let meta = fs::metadata(path).with_context(|| format!("read {path}"))?;
+    let key = (path.to_string(), (meta.len(), meta.modified().ok()));
+    if let Some(e) = DWARF_FAILURES.lock().unwrap().get(&key) {
+        bail!("{e}");
+    }
+    let data = fs::read(path).with_context(|| format!("read {path}"))?;
+    let file = object::File::parse(&*data).context("parse ELF")?;
+    let sections = match open_dwarf(path, &file) {
+        Ok(sections) => sections,
+        Err(e) => {
+            let mut failures = DWARF_FAILURES.lock().unwrap();
+            if failures.len() >= MAX_REMEMBERED_FAILURES {
+                failures.clear();
+            }
+            failures.insert(key, format!("{e:#}"));
+            return Err(e);
+        }
+    };
+    let dwarf = borrow_dwarf(&sections, file.is_little_endian());
+    let found = find(&dwarf);
+    if !matches!(found, Ok(Some(_))) {
+        if let Some(dwo) = split_dwarf_name(&dwarf) {
+            bail!(
+                "{path} uses split DWARF ({dwo}), which is not supported: its types and \
+                 variables are in .dwo files Petard does not load"
+            );
+        }
+    }
+    found.with_context(|| format!("DWARF of {path} unreadable ({})", dwarf_storage(&file)))
 }
 
 /// The decompressed DWARF of `path`, or why there is none to read.
@@ -611,9 +809,34 @@ fn open_dwarf<'d>(
     file: &object::File<'d>,
 ) -> Result<gimli::DwarfSections<Cow<'d, [u8]>>> {
     if file.section_by_name(".debug_info").is_none() {
-        bail!("{path} has no DWARF (no .debug_info section: stripped or built without -g)");
+        bail!(
+            "{path} has no DWARF: {}",
+            no_dwarf_reason(file, ".debug_info")
+        );
     }
-    dwarf_sections(file).with_context(|| format!("DWARF of {path} unreadable"))
+    dwarf_sections(file, None).with_context(|| format!("DWARF of {path} unreadable"))
+}
+
+/// The `.dwo` file named by the first split-DWARF skeleton unit (`DW_TAG_skeleton_unit`,
+/// or a DWARF 4 unit with `DW_AT_GNU_dwo_name`), if any.
+fn split_dwarf_name(dwarf: &gimli::Dwarf<Reader<'_>>) -> Option<String> {
+    let mut units = dwarf.units();
+    while let Ok(Some(header)) = units.next() {
+        let skeleton = matches!(header.type_(), gimli::UnitType::Skeleton(_));
+        let Ok(unit) = dwarf.unit(header) else {
+            continue;
+        };
+        let name = unit
+            .dwo_name()
+            .ok()
+            .flatten()
+            .and_then(|v| dwarf.attr_string(&unit, v).ok())
+            .map(|s| s.to_string_lossy().into_owned());
+        if name.is_some() || skeleton || unit.dwo_id.is_some() {
+            return Some(name.unwrap_or_else(|| "an unnamed .dwo".into()));
+        }
+    }
+    None
 }
 
 fn join_dwarf_path(comp_dir: &str, dir: &str, name: &str) -> String {
@@ -640,15 +863,19 @@ type Stamp = (u64, Option<SystemTime>);
 /// Parsed ELF files keyed by path, reused across stops and relaunches.
 #[derive(Default)]
 pub struct SymbolCache {
-    files: HashMap<String, (Stamp, Option<Arc<ElfInfo>>)>,
+    /// A file that failed to parse keeps the error, so the main binary can report it.
+    files: HashMap<String, (Stamp, std::result::Result<Arc<ElfInfo>, String>)>,
     perf_maps: HashMap<i32, PerfMapFile>,
 }
 
 impl SymbolCache {
-    fn load(&mut self, path: &str) -> Option<Arc<ElfInfo>> {
-        let meta = fs::metadata(path).ok()?;
-        if !meta.is_file() || meta.len() > MAX_ELF_BYTES {
-            return None;
+    fn load(&mut self, path: &str) -> std::result::Result<Arc<ElfInfo>, String> {
+        let meta = fs::metadata(path).map_err(|e| e.to_string())?;
+        if !meta.is_file() {
+            return Err("not a regular file".into());
+        }
+        if meta.len() > MAX_ELF_BYTES {
+            return Err(format!("over the {MAX_ELF_BYTES}-byte limit for ELF files"));
         }
         let stamp: Stamp = (meta.len(), meta.modified().ok());
         if let Some((seen, info)) = self.files.get(path) {
@@ -657,13 +884,12 @@ impl SymbolCache {
             }
         }
         let info = fs::read(path)
-            .ok()
-            .and_then(|data| match ElfInfo::parse(path, &data) {
-                Ok(info) => Some(Arc::new(info)),
-                Err(e) => {
-                    tracing::debug!("symbols: {path}: {e:#}");
-                    None
-                }
+            .map_err(anyhow::Error::from)
+            .and_then(|data| ElfInfo::parse(path, &data))
+            .map(Arc::new)
+            .map_err(|e| {
+                tracing::debug!("symbols: {path}: {e:#}");
+                format!("{e:#}")
             });
         self.files.insert(path.to_string(), (stamp, info.clone()));
         info
@@ -742,6 +968,7 @@ impl SymbolCache {
     ) -> Resolver {
         let main = main_binary.and_then(|b| fs::canonicalize(b).ok());
         let mut modules: Vec<Module> = Vec::new();
+        let mut main_unreadable = None;
         for r in regions {
             if !r.path.starts_with('/') {
                 continue;
@@ -754,10 +981,16 @@ impl SymbolCache {
                 }
                 continue;
             }
-            let Some(info) = self.load(&r.path) else {
-                continue;
-            };
             let is_main = main.as_deref().is_some_and(|p| Path::new(&r.path) == p);
+            let info = match self.load(&r.path) {
+                Ok(info) => info,
+                Err(e) => {
+                    if is_main {
+                        main_unreadable = Some((r.path.clone(), e));
+                    }
+                    continue;
+                }
+            };
             modules.push(Module {
                 bias: info.bias_for(r.start, r.offset),
                 info,
@@ -771,6 +1004,7 @@ impl SymbolCache {
         modules.sort_by_key(|m| !m.is_main);
         Resolver {
             modules,
+            main_unreadable,
             perf_map: self.perf_map(pid),
         }
     }
@@ -1052,6 +1286,8 @@ pub enum CfaReg {
 
 pub struct Resolver {
     modules: Vec<Module>,
+    /// The main binary is mapped but its ELF could not be parsed: (path, why).
+    main_unreadable: Option<(String, String)>,
     perf_map: Option<PerfMap>,
 }
 
@@ -1176,6 +1412,38 @@ impl Resolver {
             .any(|m| m.info.by_name.contains_key(name))
     }
 
+    /// Why line tables are missing, for a `file:line` that resolves nowhere: an unreadable
+    /// main binary, then the modules whose DWARF is missing (main only) or unreadable, at
+    /// most `MAX_DWARF_NOTES`, then a count of the libraries without DWARF.
+    fn dwarf_problems(&self) -> String {
+        const MAX_DWARF_NOTES: usize = 4;
+        let mut notes = Vec::new();
+        if let Some((path, e)) = &self.main_unreadable {
+            notes.push(format!(
+                "{path}: unreadable ELF, so it has no symbols or lines: {e}"
+            ));
+        }
+        let mut without_dwarf = 0;
+        for m in &self.modules {
+            match &m.info.dwarf_error {
+                Some(p) if m.is_main || !p.missing => {
+                    notes.push(format!("{}: {}", m.info.path, p.text))
+                }
+                Some(_) => without_dwarf += 1,
+                None => {}
+            }
+        }
+        let more = notes.len().saturating_sub(MAX_DWARF_NOTES);
+        notes.truncate(MAX_DWARF_NOTES);
+        if more > 0 {
+            notes.push(format!("{more} more modules with unreadable DWARF"));
+        }
+        if without_dwarf > 0 {
+            notes.push(format!("{without_dwarf} libraries without DWARF"));
+        }
+        notes.iter().map(|n| format!("; {n}")).collect()
+    }
+
     pub fn resolve_str(&self, raw: &str) -> Result<u64> {
         let s = raw.trim();
         if s.is_empty() {
@@ -1190,15 +1458,11 @@ impl Resolver {
                     return Ok(rel.wrapping_add(m.bias()));
                 }
             }
-            let mut msg = format!(
-                "no code for {file}:{line} in the DWARF line tables of the loaded modules (built with -g?)"
+            bail!(
+                "no code for {file}:{line} in the DWARF line tables of the loaded modules \
+                 (built with -g?){}",
+                self.dwarf_problems()
             );
-            for m in &self.modules {
-                if let Some(e) = &m.info.dwarf_error {
-                    msg.push_str(&format!("; {}: {e}", m.info.path));
-                }
-            }
-            bail!(msg);
         }
         let (base, delta) = split_offset(s)?;
         let (module_filter, name) = match base.split_once('!') {
@@ -1417,16 +1681,24 @@ fn split_offset(s: &str) -> Result<(&str, i64)> {
 mod tests {
     use super::*;
 
-    /// A relocatable ELF64 whose only section, `name`, is `SHF_COMPRESSED` with an
-    /// `Elf64_Chdr` (zlib) claiming `claimed_size` bytes, followed by bytes that are not zlib.
-    fn elf_with_compressed_section(name: &str, claimed_size: u64) -> Vec<u8> {
+    const ELFCOMPRESS_ZLIB: u32 = 1;
+    const ELFCOMPRESS_ZSTD: u32 = 2;
+
+    /// A relocatable ELF64 whose only section, `name`, is `SHF_COMPRESSED`: an `Elf64_Chdr`
+    /// of type `ch_type` claiming `claimed_size` bytes, then `payload`.
+    fn elf_with_compressed_section(
+        name: &str,
+        ch_type: u32,
+        claimed_size: u64,
+        payload: &[u8],
+    ) -> Vec<u8> {
         const SHF_COMPRESSED: u64 = 0x800;
         let mut chdr = Vec::new();
-        chdr.extend(1u32.to_le_bytes()); // ch_type: ELFCOMPRESS_ZLIB
+        chdr.extend(ch_type.to_le_bytes());
         chdr.extend(0u32.to_le_bytes()); // ch_reserved
         chdr.extend(claimed_size.to_le_bytes());
         chdr.extend(1u64.to_le_bytes()); // ch_addralign
-        chdr.extend(*b"junk");
+        chdr.extend(payload);
         let shstrtab = format!("\0{name}\0.shstrtab\0").into_bytes();
         let chdr_off = 64u64;
         let strtab_off = chdr_off + chdr.len() as u64;
@@ -1467,35 +1739,113 @@ mod tests {
     }
 
     #[test]
-    fn compressed_dwarf_section_over_the_size_cap_is_refused() {
-        let data = elf_with_compressed_section(".debug_info", 1 << 40);
+    fn compressed_dwarf_section_over_the_size_caps_is_refused() {
+        let data = elf_with_compressed_section(".debug_info", ELFCOMPRESS_ZLIB, 1 << 40, b"junk");
         let file = object::File::parse(&*data).unwrap();
-        assert_eq!(debug_info_state(&file), ".debug_info compressed with zlib");
-        let err = format!("{:#}", dwarf_sections(&file).unwrap_err());
+        assert_eq!(dwarf_storage(&file), ".debug_info compressed with zlib");
+        let err = format!("{:#}", dwarf_sections(&file, None).unwrap_err());
         assert!(
             err.contains(".debug_info claims 1099511627776 bytes uncompressed")
-                && err.contains("1073741824-byte limit"),
+                && err.contains("268435456-byte limit per DWARF section"),
             "{err}"
         );
-        check_uncompressed_size(".debug_info", MAX_DWARF_SECTION_BYTES + 1).unwrap_err();
-        check_uncompressed_size(".debug_info", MAX_DWARF_SECTION_BYTES).unwrap();
+        let max = MAX_DWARF_SECTION_BYTES;
+        check_uncompressed_size("s", max + 1, MAX_DWARF_TOTAL_BYTES).unwrap_err();
+        assert_eq!(
+            check_uncompressed_size("s", max, MAX_DWARF_TOTAL_BYTES).unwrap(),
+            max as usize
+        );
+        let over_total = check_uncompressed_size(".debug_str", max, max - 1).unwrap_err();
+        assert!(
+            over_total
+                .to_string()
+                .contains("limit for all DWARF sections"),
+            "{over_total}"
+        );
+    }
+
+    #[test]
+    fn a_large_claimed_size_is_not_allocated_before_the_data_proves_it() {
+        // A header claiming the per-section maximum over a few junk bytes fails at once,
+        // without first filling a 256 MiB buffer.
+        let size = MAX_DWARF_SECTION_BYTES;
+        for ch_type in [ELFCOMPRESS_ZLIB, ELFCOMPRESS_ZSTD] {
+            let data = elf_with_compressed_section(".debug_info", ch_type, size, b"junk");
+            let file = object::File::parse(&*data).unwrap();
+            let started = std::time::Instant::now();
+            let err = format!("{:#}", dwarf_sections(&file, None).unwrap_err());
+            assert!(err.contains("failed to decompress"), "{err}");
+            assert!(
+                started.elapsed() < std::time::Duration::from_secs(1),
+                "{err}"
+            );
+        }
+    }
+
+    #[test]
+    fn zlib_sections_must_end_with_a_valid_checksum_at_the_claimed_size() {
+        use std::io::Write as _;
+        let plain: Vec<u8> = (0..50_000u32)
+            .flat_map(|i| (i % 251).to_le_bytes())
+            .collect();
+        let mut enc = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::fast());
+        enc.write_all(&plain).unwrap();
+        let packed = enc.finish().unwrap();
+        assert_eq!(inflate_zlib(&packed, plain.len()).unwrap(), plain);
+
+        let mut bad_adler = packed.clone();
+        *bad_adler.last_mut().unwrap() ^= 0xff;
+        inflate_zlib(&bad_adler, plain.len()).unwrap_err();
+        let truncated = &packed[..packed.len() - 8];
+        let err = inflate_zlib(truncated, plain.len()).unwrap_err();
+        assert!(err.to_string().contains("ends early"), "{err}");
+        let err = inflate_zlib(&packed, plain.len() - 1).unwrap_err();
+        assert!(err.to_string().contains("inflates past"), "{err}");
+        let err = inflate_zlib(&packed, plain.len() + 1).unwrap_err();
+        assert!(err.to_string().contains("not the"), "{err}");
+    }
+
+    #[test]
+    fn zstd_sections_must_match_their_checksum_and_claimed_size() {
+        let plain: Vec<u8> = (0..50_000u32)
+            .flat_map(|i| (i % 251).to_le_bytes())
+            .collect();
+        let packed = ruzstd::encoding::compress_to_vec(
+            &plain[..],
+            ruzstd::encoding::CompressionLevel::Fastest,
+        );
+        assert_eq!(decode_zstd(&packed, plain.len()).unwrap(), plain);
+        let mut bad_sum = packed.clone();
+        *bad_sum.last_mut().unwrap() ^= 0xff;
+        let err = decode_zstd(&bad_sum, plain.len()).unwrap_err();
+        assert!(err.to_string().contains("checksum"), "{err}");
+        let err = decode_zstd(&packed, plain.len() - 1).unwrap_err();
+        assert!(err.to_string().contains("decodes past"), "{err}");
+        decode_zstd(&packed, plain.len() + 1).unwrap_err();
+        decode_zstd(&packed[..packed.len() / 2], plain.len()).unwrap_err();
     }
 
     #[test]
     fn undecompressable_line_table_is_kept_as_the_dwarf_error() {
-        let data = elf_with_compressed_section(".debug_line", 64);
+        let data = elf_with_compressed_section(".debug_line", ELFCOMPRESS_ZLIB, 64, b"junk");
         let info = ElfInfo::parse("/t/bad", &data).unwrap();
         assert!(info.lines.is_empty());
-        let err = info.dwarf_error.as_deref().unwrap();
+        let problem = info.dwarf_error.unwrap();
+        assert!(!problem.missing);
         assert!(
-            err.contains(".debug_line is compressed with zlib and failed to decompress"),
-            "{err}"
+            problem
+                .text
+                .contains(".debug_line is compressed with zlib and failed to decompress"),
+            "{}",
+            problem.text
         );
-        let plain = elf_with_compressed_section(".comment", 64);
+        let plain = elf_with_compressed_section(".comment", ELFCOMPRESS_ZLIB, 64, b"junk");
         let info = ElfInfo::parse("/t/stripped", &plain).unwrap();
+        let problem = info.dwarf_error.unwrap();
+        assert!(problem.missing);
         assert_eq!(
-            info.dwarf_error.as_deref(),
-            Some("no .debug_line section (stripped or built without -g)")
+            problem.text,
+            "no .debug_line section (stripped or built without -g)"
         );
     }
 
@@ -1621,6 +1971,7 @@ int main(int argc, char **) {
                     end: u64::MAX,
                     is_main: true,
                 }],
+                main_unreadable: None,
                 perf_map: None,
             };
             let at = |q: &str| {
@@ -1950,12 +2301,7 @@ pub type TypeLayout = (String, Option<u64>, Vec<Member>);
 /// members, `depth` levels deep, named `outer.inner` with offsets from the outer struct.
 /// Anonymous struct/union members add their fields under the outer name, as C reads them.
 pub fn type_layout(path: &str, name: &str, depth: usize) -> Result<TypeLayout> {
-    let data = fs::read(path).with_context(|| format!("read {path}"))?;
-    let file = object::File::parse(&*data).context("parse ELF")?;
-    let sections = open_dwarf(path, &file)?;
-    let dwarf = borrow_dwarf(&sections, file.is_little_endian());
-    find_type_layout(&dwarf, name, depth)
-        .with_context(|| format!("DWARF of {path} unreadable ({})", debug_info_state(&file)))?
+    with_dwarf(path, |dwarf| find_type_layout(dwarf, name, depth))?
         .ok_or_else(|| {
             anyhow!(
                 "no struct, union or typedef `{name}` with members in the DWARF of {path} (built with -g?)"
@@ -2419,15 +2765,9 @@ pub struct FrameScope {
 /// Parameters and locals in scope at module-relative `rel_pc`, from the DWARF of `path`.
 /// Lexical blocks count only when they cover the pc; inlined callees are left out.
 pub fn frame_variables(path: &str, rel_pc: u64) -> Result<FrameScope> {
-    let data = fs::read(path).with_context(|| format!("read {path}"))?;
-    let file = object::File::parse(&*data).context("parse ELF")?;
-    let sections = open_dwarf(path, &file)?;
-    let dwarf = borrow_dwarf(&sections, file.is_little_endian());
-    find_frame_scope(&dwarf, rel_pc)
-        .with_context(|| format!("DWARF of {path} unreadable ({})", debug_info_state(&file)))?
-        .ok_or_else(|| {
-            anyhow!("no DWARF function covers pc 0x{rel_pc:x} in {path} (built with -g?)")
-        })
+    with_dwarf(path, |dwarf| find_frame_scope(dwarf, rel_pc))?.ok_or_else(|| {
+        anyhow!("no DWARF function covers pc 0x{rel_pc:x} in {path} (built with -g?)")
+    })
 }
 
 fn find_frame_scope(dwarf: &gimli::Dwarf<Reader<'_>>, rel_pc: u64) -> Result<Option<FrameScope>> {
