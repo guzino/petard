@@ -1494,8 +1494,10 @@ mod tests {
     #[test]
     fn a_failed_send_goes_to_the_bottom_bar_not_the_tab() {
         let ctx = egui::Context::default();
-        let mut tab = TerminalTabState::default();
-        tab.listed_at = Some(Instant::now()); // no list fetch in a unit test
+        let mut tab = TerminalTabState {
+            listed_at: Some(Instant::now()), // no list fetch in a unit test
+            ..TerminalTabState::default()
+        };
         *tab.send_slot.lock().unwrap() = Some(Err("409 session ended".into()));
         tab.poll(&ctx, true);
         assert_eq!(tab.error, None, "not painted in the tab");
@@ -1767,7 +1769,11 @@ mod tests {
                 let texts = texts_at(width, &mut state);
                 let has = |want: &str| texts.iter().any(|(s, _)| s.contains(want));
                 // The button names the panel: `Prompt policy` alone, `Policy` beside sessions.
-                let button = if with_session { "Policy" } else { "Prompt policy" };
+                let button = if with_session {
+                    "Policy"
+                } else {
+                    "Prompt policy"
+                };
                 for want in [
                     button,
                     "always need you",

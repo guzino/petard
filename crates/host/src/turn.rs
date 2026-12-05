@@ -4824,6 +4824,7 @@ fn resolution_closing(res: &Value) -> Option<String> {
     Some(out)
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn execute_one_tool(
     control: &str,
     state: &Arc<Mutex<HostState>>,

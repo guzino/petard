@@ -392,7 +392,7 @@ pub fn tool_schemas() -> Value {
         },
         {
             "name": "stop",
-            "description": "Stop the target (SIGSTOP). Clears the session if the target is already gone.",
+            "description": "Stop the target (SIGSTOP). Clears the session if the target is already gone. Carries events, events_dropped and threads_created like continue when any are pending.",
             "inputSchema": { "type": "object", "properties": {} }
         },
         {
@@ -407,7 +407,7 @@ pub fn tool_schemas() -> Value {
         },
         {
             "name": "continue",
-            "description": "Continue execution until next stop. Steps past a soft-BP hit before re-arming. Returns stop_reason with the stop location (symbol+off (file:line)), watchpoint old/new bytes, and target output printed since the last stop. A kind=signal stop carries siginfo {signo, name, code, code_name (SEGV_MAPERR, SEGV_ACCERR, BUS_ADRALN, SI_USER, SI_TKILL, ...), addr/addr_hex (faults other than SI_KERNEL, hardware traps), sender_pid/sender_uid (sent signals, PTRACE_NOTIFY traps), timer_id, value (sigqueue, timers), errno}; the next resume delivers that signal unless signal says otherwise (the result then has signal_action). kind=log_limit means the auto-resume cap for log/conditional hits was reached (no breakpoint fired; breakpoint_id null, no watch): call continue again. Always pass timeout_ms: when it elapses the target is stopped (all threads) and handed back with kind=timeout, tid, timeout_ms, elapsed_ms and thread_summary [{tid, state, pc_location}]; stopped=false (whole target) or unstopped_tids (some threads) means they did not take the stop within 2 s (uninterruptible sleep) and still run; register and memory tools on them fail (ESRCH) until continue {timeout_ms} or stop collects the stop.",
+            "description": "Continue execution until next stop. Steps past a soft-BP hit before re-arming. Returns stop_reason with the stop location (symbol+off (file:line)), watchpoint old/new bytes, and target output printed since the last stop. A kind=signal stop carries siginfo {signo, name, code, code_name (SEGV_MAPERR, SEGV_ACCERR, BUS_ADRALN, SI_USER, SI_TKILL, ...), addr/addr_hex (faults other than SI_KERNEL, hardware traps), sender_pid/sender_uid (sent signals, PTRACE_NOTIFY traps), timer_id, value (sigqueue, timers), errno}; the next resume delivers that signal unless signal says otherwise (the result then has signal_action). kind=log_limit means the auto-resume cap for log/conditional hits was reached (no breakpoint fired; breakpoint_id null, no watch): call continue again. Always pass timeout_ms: when it elapses the target is stopped (all threads) and handed back with kind=timeout, tid, timeout_ms, elapsed_ms and thread_summary [{tid, state, pc_location}]; stopped=false (whole target) or unstopped_tids (some threads) means they did not take the stop within 2 s (uninterruptible sleep) and still run; register and memory tools on them fail (ESRCH) until continue {timeout_ms} or stop collects the stop. events lists the fork/vfork/exec events absorbed since the last stop, oldest first: [{kind, tid, at (pc in libc), caller (first frame outside libc), child_pid (fork, vfork), path and former_tid (exec)}]; fork and vfork children were released untraced. At most 32 per stop; events_dropped counts the rest by kind ({fork: n, ...}). threads_created counts new threads (see list_threads).",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -423,7 +423,7 @@ pub fn tool_schemas() -> Value {
         },
         {
             "name": "step",
-            "description": "Single-step one instruction. signal: as for continue.",
+            "description": "Single-step one instruction. signal: as for continue. stop_reason carries events like continue.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -486,7 +486,7 @@ pub fn tool_schemas() -> Value {
         },
         {
             "name": "force_return",
-            "description": "Make the current function return now with a chosen value, without running the rest of its body: the fastest in-memory proof of an error path (allocator returns NULL, parser returns -1). Pops frames 0..frame of the current thread using .eh_frame (no frame pointer assumed): sets rip to the return address, rsp to the CFA, restores the callee-saved registers the popped code saved, and sets rax (and rdx, xmm0). Only scalar, {rax, rdx} and xmm0 returns are filled in. Refused when the thread is not stopped or the frame cannot be unwound, and (unsafe_pop) when a callee-saved register cannot be restored (e.g. no CFI past the first instruction) or the function returns a struct over 16 bytes (sret) or a long double; force: true pops anyway. Skipped code does not run: its frees, unlocks and cleanups do not happen. The result reports returned_from, to, old/new pc and sp, value, popped frames and the registers changed.",
+            "description": "Make the current function return now with a chosen value, without running the rest of its body: the fastest in-memory proof of an error path (allocator returns NULL, parser returns -1). Pops frames 0..frame of the current thread using .eh_frame (no frame pointer assumed): sets rip to the return address, rsp to the CFA, restores the callee-saved registers the popped code saved, and sets rax (and rdx, xmm0). Only scalar, {rax, rdx} and xmm0 returns are filled in. Refused when the thread is not stopped or the frame cannot be unwound, and (unsafe_pop) when a callee-saved register cannot be restored (e.g. no CFI past the first instruction) or the function returns through a hidden sret pointer (a struct over 16 bytes, or a C++ class with a non-trivial copy constructor or destructor) or a long double; force: true pops anyway. A float/double return given only value, or an integer return given only float, gives exact: false and a warning (pass the register the caller reads). Skipped code does not run: its frees, unlocks and cleanups do not happen. The result reports returned_from, to, old/new pc and sp, value, popped frames and the registers changed.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -757,7 +757,7 @@ pub fn tool_schemas() -> Value {
         },
         {
             "name": "list_targets",
-            "description": "List live debuggee processes in the multi-target session.",
+            "description": "List live debuggee processes in the multi-target session: pid, parent_pid (from /proc/<pid>/stat), binary, args, active, breakpoints.",
             "inputSchema": { "type": "object", "properties": {} }
         },
         {
@@ -947,6 +947,7 @@ async fn dispatch(method: &str, params: Value, state: &Arc<Mutex<AppState>>) -> 
     }
 }
 
+#[cfg(test)]
 pub(crate) async fn call_tool(
     name: &str,
     args: Value,

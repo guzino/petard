@@ -181,6 +181,7 @@ pub(crate) async fn run_with_session(
     .await
 }
 
+#[cfg(test)]
 async fn run_with_provider(
     args: &Value,
     provider: &(impl GitHubTokenProvider + ?Sized),

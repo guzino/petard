@@ -14,6 +14,16 @@ Same as prior phases. `launch` may keep prior targets (Phase 3). Soft-BP `contin
 
 Forked children are released untraced with the parent's breakpoints removed from their copy. A vfork child (`vfork`, `posix_spawn`, and glibc's `system`/`popen`, which use it) shares the parent's memory until it execs, so software breakpoints are lifted from that shared memory and re-planted when the parent reports `PTRACE_EVENT_VFORK_DONE`. Other threads of the parent run without software breakpoints for that short window, and a software breakpoint set (or stepped off) while a vfork child is live is planted only when the last vfork child execs or exits. Hardware breakpoints and watchpoints are per thread and stay armed in the parent. An `execve` by any thread ends every in-flight vfork (the kernel kills a thread still waiting on its vfork child), so breakpoints set after the exec are planted at once. Launched and attached targets both trace exec (`PTRACE_O_TRACEEXEC`): the exec is absorbed by `continue`, not reported as a SIGTRAP stop.
 
+These events are not silent: the next `continue` or `step` result lists fork, vfork and exec in `stop_reason.events`, oldest first, also when that stop is the exit (`stop` without a `stop_reason` puts `events`, `events_dropped` and `threads_created` at the top level of its result). Each row has `kind`, `tid` (the thread that reported it), `at` (`symbol+off` of that thread's pc, just after the syscall in libc; a hex pc when no symbol covers it) and `caller` (the return address of the first frame outside libc, i.e. e.g. the program's call of `fork`. It is given only when that frame's pc is in an executable mapping and a symbol covers it (so a stripped binary gets no `caller`), and is left out when it would equal `at` (a static binary has no separate libc). It is absent for the `vfork` of `system`/`posix_spawn`, which stops inside glibc's `clone`, whose unwind info marks it outermost, and for a plain `vfork()`, since glibc's `vfork` pops its return address before the syscall):
+
+| `kind` | Extra fields |
+|---|---|
+| `fork` | `child_pid`, released untraced |
+| `vfork` | `child_pid`, released untraced (so its own exec is not reported) |
+| `exec` | `path` (`/proc/<pid>/exe` after the exec), `former_tid` when a non-leader thread exec'd; no `at` or `caller` |
+
+New threads (clone events) get no row, so a thread pool cannot push fork and exec rows out: `threads_created` counts them and `list_threads` lists them. A stop carries at most 32 rows; later ones are counted by kind in `events_dropped` (`{"fork": 8}`). Breakpoints and symbols are not re-resolved on exec (#543).
+
 `continue` takes an optional `timeout_ms` (10 to 600000). Agents should always pass it: without it `continue` waits as long as the target runs, and every other debugger call queues behind it. When the time is up the target gets one SIGSTOP, every thread is stopped (all-stop, breakpoints stay armed) and the call returns `stop_reason.kind = "timeout"` with `tid`, `location`, `timeout_ms`, `elapsed_ms`, `threads` and `thread_summary` (`[{tid, state, pc_location}]` for every thread). A breakpoint or signal that lands at the same moment is reported instead, and the extra SIGSTOP is swallowed on the next resume. If the target does not take the SIGSTOP within 2 s (a task in uninterruptible sleep, e.g. a `vfork` parent), the call returns `kind = "timeout"` with `stopped: false`: the target is still running. If the first stop lands but some threads do not stop within another 2 s, the result lists them in `unstopped_tids` (their `thread_summary` state is the `/proc` state, e.g. `D`). Until those stops are collected, register, step and ptrace tools on the running threads fail with ESRCH. Collect them with `continue {timeout_ms}`, which waits for the outstanding stops (up to `timeout_ms`) and reports `kind = "timeout"` again without resuming, or with `stop`, which waits up to 2 s. `detach` waits up to 2 s too; threads still running then are listed in `detach_pending_tids` and detached at their next stop, with the pending SIGSTOP dropped. When logged or false-condition hits were auto-resumed before the timeout, `logged.cap` is `"timeout"`; whichever of `timeout_ms` and the 120 s logging cap is smaller ends the call.
 
 ```json
@@ -130,8 +140,9 @@ Makes the current thread return from frame `frame` (default 0, the current funct
 
 Only scalar returns (integers, pointers, `float`, `double`), `{rax, rdx}` pairs and `xmm0` are filled in. The function's DWARF return type is checked:
 
-- A struct or union over 16 bytes is returned through a hidden `sret` pointer: the caller's buffer would not be filled. A `long double` (x87 `st(0)`) or other float over 8 bytes would not be set either. Both are refused as `unsafe_pop` unless `force: true`.
+- A struct or union over 16 bytes is returned through a hidden `sret` pointer: the caller's buffer would not be filled. So is a C++ class of any size that is not trivially copyable for calls: one with a user-declared destructor or copy/move constructor (not `= default` in the class), in itself, a base or a member. The compiler's `DW_AT_calling_convention` (`DW_CC_pass_by_reference`) decides when present. A `long double` (x87 `st(0)`) or other float over 8 bytes would not be set either. All of these are refused as `unsafe_pop` unless `force: true`.
 - A smaller aggregate is placed by the ABI's per-field classification, which `force_return` does not apply: the pop goes ahead with a warning and `exact: false`.
+- A `float` or `double` return given only `value` (no `float`) leaves the caller reading a stale `xmm0`; an integer or pointer return given only `float` leaves it reading a stale `rax`. Both go ahead with a warning and `exact: false`: pass the register the caller reads.
 - Without DWARF for the function the return type is unknown: the pop goes ahead with a warning and `exact: false`.
 
 `value` sets `rax`: an integer (negative values as two's complement), `"0x..."`, `"-1"`, a symbol or a register expression, or `{rax, rdx}` for a two-register return. Without `value`, `rax` is left as it is (void functions). `float` sets the low half of `xmm0` after the general registers are written (`float_size` 8 for a double, 4 for a float, only together with `float`; the rest of `xmm0` is cleared). `orig_rax` is set to -1, so a thread stopped inside an interrupted syscall does not restart it at the new pc.
@@ -271,6 +282,8 @@ A data watchpoint stop's `watch.addr_location` falls back to this summary when t
 ## list_targets / select_target / list_threads
 
 Multi-process session and `/proc` Thread IR nodes.
+
+`list_targets` rows are `{pid, parent_pid, binary, args, active, breakpoints}`. `parent_pid` is field 4 of `/proc/<pid>/stat` (`null` once it cannot be read): `petard-control` for a launched target, the real parent for an attached one.
 
 Each `list_threads` entry shows where the thread is and why it is not making progress:
 

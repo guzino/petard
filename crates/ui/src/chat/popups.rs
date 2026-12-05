@@ -610,20 +610,20 @@ fn open_with_default_app(file: &Path) -> std::io::Result<()> {
         ));
     }
     #[cfg(windows)]
-    let mut cmd = {
+    let cmd = {
         // `explorer <file>` opens it with its associated app, with no console window.
         let mut c = std::process::Command::new("explorer");
         c.arg(file);
         c
     };
     #[cfg(target_os = "macos")]
-    let mut cmd = {
+    let cmd = {
         let mut c = std::process::Command::new("open");
         c.arg(file);
         c
     };
     #[cfg(all(unix, not(target_os = "macos")))]
-    let mut cmd = {
+    let cmd = {
         let mut c = std::process::Command::new("xdg-open");
         c.arg(file);
         c

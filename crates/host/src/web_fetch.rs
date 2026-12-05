@@ -213,7 +213,10 @@ async fn fetch_with_policy(raw_url: &str, max_chars: usize, policy: &FetchPolicy
     Ok(out)
 }
 
-async fn read_bounded_body(mut resp: reqwest::Response, max_bytes: usize) -> Result<(Vec<u8>, bool)> {
+async fn read_bounded_body(
+    mut resp: reqwest::Response,
+    max_bytes: usize,
+) -> Result<(Vec<u8>, bool)> {
     let mut buf = Vec::new();
     let mut truncated = false;
     while let Some(chunk) = resp.chunk().await.context("read response body")? {
@@ -246,7 +249,8 @@ fn host_matches_allowlist(host: &str, allowed: &[String]) -> bool {
         if e.is_empty() {
             return false;
         }
-        h == e || (h.len() > e.len() && h.ends_with(e) && h.as_bytes()[h.len() - e.len() - 1] == b'.')
+        h == e
+            || (h.len() > e.len() && h.ends_with(e) && h.as_bytes()[h.len() - e.len() - 1] == b'.')
     })
 }
 
@@ -296,9 +300,7 @@ fn validate_url(raw: &str, policy: &FetchPolicy) -> Result<Url> {
 }
 
 async fn resolve_and_validate_addrs(url: &Url, policy: &FetchPolicy) -> Result<Vec<SocketAddr>> {
-    let host = url
-        .host_str()
-        .ok_or_else(|| anyhow!("URL missing host"))?;
+    let host = url.host_str().ok_or_else(|| anyhow!("URL missing host"))?;
     let port = url
         .port_or_known_default()
         .ok_or_else(|| anyhow!("URL missing port"))?;
@@ -317,10 +319,7 @@ async fn resolve_and_validate_addrs(url: &Url, policy: &FetchPolicy) -> Result<V
     if !policy.allow_private_ips {
         for addr in &addrs {
             if !is_public_ip(addr.ip()) {
-                bail!(
-                    "host `{host}` resolved to non-public IP `{}`",
-                    addr.ip()
-                );
+                bail!("host `{host}` resolved to non-public IP `{}`", addr.ip());
             }
         }
     }
@@ -754,7 +753,10 @@ mod tests {
   <div>Second   paragraph</div>
 </body>
 </html>"#;
-        assert_eq!(extract_html_title(html).as_deref(), Some("Issue #160 & Plan"));
+        assert_eq!(
+            extract_html_title(html).as_deref(),
+            Some("Issue #160 & Plan")
+        );
         let text = html_to_text(html);
         assert!(text.contains("Issue #160"));
         assert!(text.contains("Hello <world> 'ok' !"));
@@ -868,7 +870,10 @@ mod tests {
             .any(|s| s["function"]["name"].as_str() == Some(TOOL_NAME)));
 
         let cls = crate::run_control::classify(TOOL_NAME);
-        assert_eq!((cls.class, cls.checkpoint, cls.intrusive), ("network", false, false));
+        assert_eq!(
+            (cls.class, cls.checkpoint, cls.intrusive),
+            ("network", false, false)
+        );
 
         let cat = crate::facts::tools::catalog(None, &[], &[]);
         let entry = cat.iter().find(|e| e.name == TOOL_NAME).unwrap();

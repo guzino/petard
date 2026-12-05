@@ -578,6 +578,7 @@ impl IrGraph {
         self.record_change(IrChangeOp::Meta, "sync_breakpoints", Some("breakpoint"));
     }
 
+    #[cfg(test)]
     pub fn record_memory_op(
         &mut self,
         addr: u64,
@@ -935,17 +936,15 @@ impl IrGraph {
             }
             _ => self.active_process_id.clone(),
         };
-        let edge_id = if let Some(t) = target_id {
-            Some(self.upsert_edge(
+        let edge_id = target_id.map(|t| {
+            self.upsert_edge(
                 EdgeKind::EvidencedBy,
                 &t,
                 &node_id,
                 BTreeMap::new(),
                 Provenance::agent("record_trace"),
-            ))
-        } else {
-            None
-        };
+            )
+        });
         Ok((node_id, edge_id))
     }
 
@@ -960,6 +959,7 @@ impl IrGraph {
     /// is a node id to constrain; defaults to active process when live. `source`
     /// records whether a human (HTTP) or the agent (MCP) authored it; re-applying
     /// a retired key reactivates it.
+    #[cfg(test)]
     #[allow(clippy::too_many_arguments)]
     pub fn apply_constraint(
         &mut self,

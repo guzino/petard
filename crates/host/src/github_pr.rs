@@ -66,7 +66,7 @@ pub fn route_publish(method: &str, path: &str) -> Option<(String, PublishKind)> 
     Some((id.to_string(), kind))
 }
 
-pub async fn handle(env: PrEnv, body: &mut Value, raw: &mut Vec<u8>) -> (u16, Value) {
+pub async fn handle(env: PrEnv, body: &mut Value, raw: &mut [u8]) -> (u16, Value) {
     let one_shot = extract_token(body, raw);
     let result = handle_inner(env, body, one_shot).await;
     match result {
@@ -81,10 +81,8 @@ pub async fn handle(env: PrEnv, body: &mut Value, raw: &mut Vec<u8>) -> (u16, Va
     }
 }
 
-fn extract_token(body: &mut Value, raw: &mut Vec<u8>) -> Option<String> {
-    let Some(slot) = body.get_mut("token") else {
-        return None;
-    };
+fn extract_token(body: &mut Value, raw: &mut [u8]) -> Option<String> {
+    let slot = body.get_mut("token")?;
     let secret = match slot {
         Value::String(text) if !text.trim().is_empty() => std::mem::take(text),
         _ => String::new(),
@@ -102,14 +100,13 @@ async fn handle_inner(
     body: &Value,
     mut one_shot: Option<String>,
 ) -> std::result::Result<Value, (u16, Value)> {
-    let fields = parse_fields(body, env.git_branch.as_deref(), env.kind).map_err(|err| {
+    let fields = parse_fields(body, env.git_branch.as_deref(), env.kind).inspect_err(|_| {
         drop_secret(&mut one_shot);
-        err
     })?;
-    let (owner, repo) = parse_github_repo(env.source.as_deref().unwrap_or("")).map_err(|err| {
-        drop_secret(&mut one_shot);
-        err
-    })?;
+    let (owner, repo) =
+        parse_github_repo(env.source.as_deref().unwrap_or("")).inspect_err(|_| {
+            drop_secret(&mut one_shot);
+        })?;
     if app_bound(&env.installs, &owner, &repo) && one_shot.is_some() {
         drop_secret(&mut one_shot);
         return Err(fail(
@@ -119,10 +116,7 @@ async fn handle_inner(
         ));
     }
     let view = review_json(review_client::fetch_review_view(&env.surface, fields.revision).await)
-        .map_err(|err| {
-        drop_secret(&mut one_shot);
-        err
-    })?;
+        .inspect_err(|_| drop_secret(&mut one_shot))?;
     revision_gate(
         &view,
         &env.project_id,
@@ -130,10 +124,7 @@ async fn handle_inner(
         &fields.worktree_hash,
         env.kind,
     )
-    .map_err(|err| {
-        drop_secret(&mut one_shot);
-        err
-    })?;
+    .inspect_err(|_| drop_secret(&mut one_shot))?;
     let snapshot = review_json(
         review_client::fetch_export_files_response(
             &env.surface,
@@ -143,10 +134,7 @@ async fn handle_inner(
         )
         .await,
     )
-    .map_err(|err| {
-        drop_secret(&mut one_shot);
-        err
-    })?;
+    .inspect_err(|_| drop_secret(&mut one_shot))?;
     if snapshot.get("worktree_hash").and_then(Value::as_str) != Some(fields.worktree_hash.as_str())
     {
         drop_secret(&mut one_shot);
@@ -157,10 +145,7 @@ async fn handle_inner(
         ));
     }
     let token = match one_shot.take() {
-        Some(secret) => {
-            let token = ResolvedToken::new(secret, TokenSource::OneShotRequest, None);
-            token
-        }
+        Some(secret) => ResolvedToken::new(secret, TokenSource::OneShotRequest, None),
         None => {
             let provider = SessionThenEnv {
                 session: Arc::clone(&env.session),
@@ -1333,7 +1318,7 @@ fn scrub_token(value: &mut Value, _secret: &str) {
     scrub_secrets(value);
 }
 
-fn wipe_bytes(raw: &mut Vec<u8>, secret: &[u8]) {
+fn wipe_bytes(raw: &mut [u8], secret: &[u8]) {
     if secret.len() < 8 {
         return;
     }
@@ -1611,7 +1596,7 @@ mod tests {
             if path.ends_with("/git/commits") && req.contains("Petard-Revision: 4") {
                 saw_commit = true;
                 assert!(req.contains("Co-authored-by: Ada <ada@example.com>"));
-                assert!(req.contains("Human title") == false || path.ends_with("/pulls"));
+                assert!(!req.contains("Human title") || path.ends_with("/pulls"));
             }
             if path.ends_with("/git/trees") {
                 assert!(req.contains("\"sha\":null") || req.contains("\"sha\": null"));

@@ -2739,10 +2739,16 @@ mod tests {
         let open: Vec<usize> = (0..4).filter(|&i| c.is_expanded("m1", i)).collect();
         assert_eq!(open, vec![3], "opening a round closes the others");
         c.toggle("m1", 3);
-        assert!((0..4).all(|i| !c.is_expanded("m1", i)), "and it closes again");
+        assert!(
+            (0..4).all(|i| !c.is_expanded("m1", i)),
+            "and it closes again"
+        );
         c.toggle("m2", 0);
         c.toggle("m1", 2);
-        assert!(c.is_expanded("m2", 0), "another message keeps its own open round");
+        assert!(
+            c.is_expanded("m2", 0),
+            "another message keeps its own open round"
+        );
 
         // Live: a new round opens on its own unless the user is reading another one.
         let mut live = RoundCollapseState::default();

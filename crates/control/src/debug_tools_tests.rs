@@ -4776,18 +4776,34 @@ int main(int argc, char **argv) {
 
 /// Build `src` as `bin` with `flags` in a fresh project root registered as `p1`.
 async fn gcc_state(name: &str, bin: &str, src: &str, flags: &[&str]) -> Arc<Mutex<AppState>> {
+    cc_state("gcc", "c", name, bin, src, flags).await
+}
+
+/// [`gcc_state`] for a C++ source, built with g++.
+async fn gxx_state(name: &str, bin: &str, src: &str, flags: &[&str]) -> Arc<Mutex<AppState>> {
+    cc_state("g++", "cpp", name, bin, src, flags).await
+}
+
+async fn cc_state(
+    cc: &str,
+    ext: &str,
+    name: &str,
+    bin: &str,
+    src: &str,
+    flags: &[&str],
+) -> Arc<Mutex<AppState>> {
     let base = scratch(name);
     let workspace = base.join("workspace");
     let root = workspace.join("projects").join("p1");
     std::fs::create_dir_all(&root).unwrap();
-    let file = format!("{bin}.c");
+    let file = format!("{bin}.{ext}");
     std::fs::write(root.join(&file), src).unwrap();
-    let status = std::process::Command::new("gcc")
+    let status = std::process::Command::new(cc)
         .args(flags)
         .args(["-g", "-o", bin, &file])
         .current_dir(&root)
         .status()
-        .expect("gcc available (run in the Docker test container)");
+        .unwrap_or_else(|e| panic!("{cc} available (run in the Docker test container): {e}"));
     assert!(status.success(), "{bin} fixture build failed");
     let state = Arc::new(Mutex::new(AppState::new(workspace, base.join("review"))));
     {
@@ -4893,6 +4909,7 @@ async fn force_return_pops_frame_with_value() {
         stop_at(&state, json!("ratio"), false).await;
         let f = tool(&state, "force_return", json!({ "float": 2.5 })).await;
         assert_eq!(f["value"]["xmm0"], 2.5, "{opt}: {f}");
+        assert_eq!(f["exact"], true, "{opt}: {f}");
         assert!(f["value"].get("rax").is_none(), "{opt}: {f}");
 
         // Mid-function, past the prologue: stop in clobber right after its first call,
@@ -5036,7 +5053,8 @@ async fn force_return_refuses_a_thread_holding_an_unreported_stop() {
 }
 
 /// Returns `force_return` cannot fill in: a struct over 16 bytes (sret), a `long double`
-/// (x87), and a 16-byte struct placed by the ABI's field classification.
+/// (x87), and a 16-byte struct placed by the ABI's field classification. `half` and
+/// `twice` are forced with the value in the wrong register class (#548).
 const FORCE_RETURN_TYPES_FIXTURE: &str = r#"#include <stdio.h>
 struct big { long a[4]; };
 struct pair { long a, b; };
@@ -5049,11 +5067,18 @@ __attribute__((noipa)) struct pair mkpair(long x) {
     struct pair p = {x, x * 2};
     return p;
 }
+__attribute__((noipa)) double half(int n) { return n / 2.0; }
+__attribute__((noipa)) long twice(long n) { return n * 2; }
 int main(void) {
     struct big b = mkbig(5);
     long double v = ld(3);
     struct pair p = mkpair(4);
-    printf("big=%ld ld=%.1Lf pair=%ld,%ld\n", b.a[0], v, p.a, p.b);
+    double h1 = half(3);
+    double h2 = half(5);
+    long t = twice(4);
+    (void)h1;
+    (void)t;
+    printf("big=%ld ld=%.1Lf pair=%ld,%ld half=%.2f\n", b.a[0], v, p.a, p.b, h2);
     return 0;
 }
 "#;
@@ -5126,8 +5151,345 @@ async fn force_return_refuses_sret_and_long_double_returns() {
     assert!(text(&pair["warnings"][0]).contains("aggregate"), "{pair}");
     assert_eq!(pair["value"]["rdx"], 8, "{pair}");
 
+    // A double forced with only value: rax is set, but the caller reads xmm0 (#548).
+    stop_at(&state, json!("half"), false).await;
+    let int_only = tool(&state, "force_return", json!({ "value": 7 })).await;
+    assert_eq!(int_only["exact"], false, "{int_only}");
+    let why = text(&int_only["warnings"][0]);
+    assert!(why.contains("xmm0") && why.contains("float"), "{int_only}");
+    // Forced with float, it is exact and the caller prints the value.
+    stop_at(&state, json!("half"), false).await;
+    let fl = tool(&state, "force_return", json!({ "float": 9.25 })).await;
+    assert_eq!(fl["exact"], true, "{fl}");
+    assert!(fl.get("warnings").is_none(), "{fl}");
+    // An integer forced with only float: the caller reads a stale rax.
+    stop_at(&state, json!("twice"), false).await;
+    let fl_only = tool(&state, "force_return", json!({ "float": 1.0 })).await;
+    assert_eq!(fl_only["exact"], false, "{fl_only}");
+    let why = text(&fl_only["warnings"][0]);
+    assert!(why.contains("rax") && why.contains("value"), "{fl_only}");
+
     let exit = cont(&state).await;
     assert_eq!(exit["stop_reason"]["kind"], "exited", "{exit}");
     let stdout = text(&exit["stop_reason"]["output"]["stdout"]["text"]);
-    assert!(stdout.ends_with(" ld=1.0 pair=7,8\n"), "{stdout}");
+    assert!(stdout.ends_with(" ld=1.0 pair=7,8 half=9.25\n"), "{stdout}");
+}
+
+/// An 8-byte C++ class with a user destructor is returned through a hidden pointer like
+/// an sret struct; an 8-byte trivial one comes back in rax (#548).
+const FORCE_RETURN_CPP_FIXTURE: &str = r#"#include <cstdio>
+volatile long sink;
+struct Handle {
+    long fd;
+    explicit Handle(long f) : fd(f) {}
+    ~Handle() { sink = fd; }
+};
+struct Plain { long a; };
+extern "C" __attribute__((noipa)) Handle open_handle(long f) {
+    sink = f;
+    return Handle(f);
+}
+extern "C" __attribute__((noipa)) Plain mkplain(long x) {
+    sink = x;
+    Plain p = {x};
+    return p;
+}
+int main() {
+    Handle h1 = open_handle(3);
+    Handle h2 = open_handle(4);
+    Plain p = mkplain(5);
+    std::printf("fd=%ld plain=%ld\n", h2.fd, p.a);
+    return 0;
+}
+"#;
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn force_return_treats_nontrivial_cpp_class_as_sret() {
+    let _serial = crate::tracer::TEST_SERIAL.lock().await;
+    let state = gxx_state(
+        "debug-force-return-cpp",
+        "rcpp",
+        FORCE_RETURN_CPP_FIXTURE,
+        &["-O0"],
+    )
+    .await;
+    tool(&state, "launch", json!({ "binary": "rcpp" })).await;
+
+    // Refused unless force, and nothing is written.
+    stop_at(&state, json!("open_handle"), false).await;
+    let before = tool(&state, "get_regs", json!({})).await["regs"].clone();
+    let err = call_tool("force_return", json!({ "value": "$rdi" }), &state)
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(err.starts_with("unsafe_pop: "), "{err}");
+    assert!(err.contains("sret") && err.contains("non-trivial"), "{err}");
+    assert!(err.contains("(8 bytes)"), "{err}");
+    let after = tool(&state, "get_regs", json!({})).await["regs"].clone();
+    assert_eq!(before, after, "a refused pop writes nothing");
+    let forced = tool(
+        &state,
+        "force_return",
+        json!({ "value": "$rdi", "force": true }),
+    )
+    .await;
+    assert_eq!(forced["exact"], false, "{forced}");
+    assert!(text(&forced["warnings"][0]).contains("sret"), "{forced}");
+
+    // A trivial 8-byte class is a small aggregate in rax, not sret.
+    stop_at(&state, json!("mkplain"), false).await;
+    let plain = tool(&state, "force_return", json!({ "value": 9 })).await;
+    assert_eq!(plain["exact"], false, "{plain}");
+    assert!(text(&plain["warnings"][0]).contains("aggregate"), "{plain}");
+
+    let exit = cont(&state).await;
+    assert_eq!(exit["stop_reason"]["kind"], "exited", "{exit}");
+    let stdout = text(&exit["stop_reason"]["output"]["stdout"]["text"]);
+    assert_eq!(stdout, "fd=4 plain=9\n", "{exit}");
+}
+
+/// One process event per mode, then `tick(child pid or status)` (#485).
+const PROC_EVENTS_FIXTURE: &str = r#"#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <unistd.h>
+#include <pthread.h>
+#include <sys/wait.h>
+#include <spawn.h>
+extern char **environ;
+volatile long ticks;
+__attribute__((noinline)) void tick(long v) { ticks += v; }
+static void *worker(void *arg) { return arg; }
+static pid_t fork_and_reap(void) {
+    pid_t p = fork();
+    if (p == 0) _exit(0);
+    waitpid(p, NULL, 0);
+    return p;
+}
+int main(int argc, char **argv) {
+    const char *mode = argc > 1 ? argv[1] : "";
+    if (!strcmp(mode, "fork")) {
+        tick(fork_and_reap());
+    } else if (!strcmp(mode, "attach")) {
+        usleep(500000); /* time for a test to attach before the fork */
+        tick(fork_and_reap());
+    } else if (!strcmp(mode, "system")) {
+        tick(system("true"));
+    } else if (!strcmp(mode, "exec")) {
+        char *args[] = {argv[0], "after", NULL};
+        execv("/proc/self/exe", args);
+        return 1;
+    } else if (!strcmp(mode, "thread")) {
+        pthread_t t;
+        pthread_create(&t, NULL, worker, NULL);
+        pthread_join(t, NULL);
+        tick(0);
+    } else if (!strcmp(mode, "many")) {
+        for (int i = 0; i < 40; i++) fork_and_reap();
+        tick(0);
+    } else if (!strcmp(mode, "threads_then_fork")) {
+        for (int i = 0; i < 40; i++) {
+            pthread_t t;
+            pthread_create(&t, NULL, worker, NULL);
+            pthread_join(t, NULL);
+        }
+        tick(fork_and_reap());
+    } else if (!strcmp(mode, "spawn")) {
+        /* String constants on the stack: an unwind that falls off glibc's clone
+           must not report one of these .rodata pointers as the caller. */
+        char *args[] = {"true", "a", "b", "c", NULL};
+        pid_t p;
+        int status = -1;
+        if (posix_spawn(&p, "/bin/true", NULL, NULL, args, environ) == 0)
+            waitpid(p, &status, 0);
+        tick(status);
+    }
+    printf("mode=%s\n", mode);
+    return 0;
+}
+"#;
+
+fn events_of<'a>(stop: &'a Value, kind: &str) -> Vec<&'a Value> {
+    stop["stop_reason"]["events"]
+        .as_array()
+        .map(|a| a.iter().filter(|e| e["kind"] == kind).collect())
+        .unwrap_or_default()
+}
+
+/// Launch `pe <mode>` with a breakpoint on `tick` and continue to it.
+async fn proc_events_to_tick(dir: &str, mode: &str) -> (Arc<Mutex<AppState>>, Value, Value) {
+    let (state, _root) = pthread_state(dir, "pe", PROC_EVENTS_FIXTURE).await;
+    let launched = tool(&state, "launch", json!({ "binary": "pe", "args": [mode] })).await;
+    tool(&state, "set_breakpoint", json!({ "addr": "tick" })).await;
+    let stop = cont(&state).await;
+    assert_eq!(stop["stop_reason"]["kind"], "breakpoint", "{stop}");
+    (state, launched, stop)
+}
+
+/// The fork event names the child `tick` got, and the exit stop does not repeat it.
+async fn assert_fork_reported(state: &Arc<Mutex<AppState>>, pid: i64, stop: &Value) {
+    let forks = events_of(stop, "fork");
+    assert_eq!(forks.len(), 1, "{stop}");
+    assert_eq!(forks[0]["tid"].as_i64(), Some(pid), "{stop}");
+    assert!(
+        text(&forks[0]["at"]).to_ascii_lowercase().contains("fork"),
+        "{stop}"
+    );
+    assert!(
+        text(&forks[0]["caller"]).starts_with("fork_and_reap+"),
+        "{stop}"
+    );
+    let child = tool(state, "get_regs", json!({})).await["regs"]["rdi"].clone();
+    assert_eq!(forks[0]["child_pid"], child, "{stop}");
+    let exit = cont(state).await;
+    assert_eq!(exit["stop_reason"]["kind"], "exited", "{exit}");
+    assert!(exit["stop_reason"].get("events").is_none(), "{exit}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn fork_events_are_reported_and_listed() {
+    let _serial = crate::tracer::TEST_SERIAL.lock().await;
+    let (state, launched, stop) = proc_events_to_tick("proc-events-fork", "fork").await;
+    let pid = launched["pid"].as_i64().unwrap();
+    let listed = tool(&state, "list_targets", json!({})).await;
+    assert_eq!(listed["targets"][0]["pid"].as_i64(), Some(pid), "{listed}");
+    assert_eq!(
+        listed["targets"][0]["parent_pid"].as_u64(),
+        Some(u64::from(std::process::id())),
+        "a launched target is a child of petard-control: {listed}"
+    );
+    assert_fork_reported(&state, pid, &stop).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn system_reports_the_vfork_but_not_the_released_childs_exec() {
+    let _serial = crate::tracer::TEST_SERIAL.lock().await;
+    let (state, launched, stop) = proc_events_to_tick("proc-events-system", "system").await;
+    let vforks = events_of(&stop, "vfork");
+    assert_eq!(vforks.len(), 1, "{stop}");
+    assert_eq!(vforks[0]["tid"], launched["pid"], "{stop}");
+    assert!(vforks[0]["child_pid"].as_i64().unwrap() > 0, "{stop}");
+    assert!(vforks[0].get("caller").is_none(), "{stop}");
+    assert!(events_of(&stop, "exec").is_empty(), "{stop}");
+    assert!(events_of(&stop, "fork").is_empty(), "{stop}");
+    let regs = tool(&state, "get_regs", json!({})).await;
+    assert_eq!(
+        regs["regs"]["rdi"], 0,
+        "system(\"true\") returned 0: {regs}"
+    );
+    let exit = cont(&state).await;
+    assert_eq!(exit["stop_reason"]["kind"], "exited", "{exit}");
+}
+
+/// The vfork of `posix_spawn` stops in glibc's `clone`, which ends the unwind: no
+/// caller, rather than a data pointer read off the stack.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn posix_spawn_vfork_has_no_caller() {
+    let _serial = crate::tracer::TEST_SERIAL.lock().await;
+    let (state, _launched, stop) = proc_events_to_tick("proc-events-spawn", "spawn").await;
+    let vforks = events_of(&stop, "vfork");
+    assert_eq!(vforks.len(), 1, "{stop}");
+    assert!(vforks[0]["at"].is_string(), "{stop}");
+    assert!(vforks[0].get("caller").is_none(), "{stop}");
+    let regs = tool(&state, "get_regs", json!({})).await;
+    assert_eq!(regs["regs"]["rdi"], 0, "posix_spawn of true: {regs}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn exec_of_self_is_reported_on_the_exit_stop() {
+    let _serial = crate::tracer::TEST_SERIAL.lock().await;
+    let (state, root) = pthread_state("proc-events-exec", "pe", PROC_EVENTS_FIXTURE).await;
+    let launched = tool(
+        &state,
+        "launch",
+        json!({ "binary": "pe", "args": ["exec"] }),
+    )
+    .await;
+    let exit = cont(&state).await;
+    assert_eq!(exit["stop_reason"]["kind"], "exited", "{exit}");
+    assert_eq!(exit["stop_reason"]["exit_code"], 0, "{exit}");
+    assert_eq!(
+        exit["stop_reason"]["output"]["stdout"]["text"],
+        "mode=after\n"
+    );
+    let execs = events_of(&exit, "exec");
+    assert_eq!(execs.len(), 1, "{exit}");
+    assert_eq!(execs[0]["tid"], launched["pid"], "{exit}");
+    let binary = std::fs::canonicalize(root.join("pe")).unwrap();
+    assert_eq!(
+        text(&execs[0]["path"]),
+        binary.display().to_string(),
+        "{exit}"
+    );
+    assert!(execs[0].get("former_tid").is_none(), "{exit}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn pthread_create_is_counted_not_listed() {
+    let _serial = crate::tracer::TEST_SERIAL.lock().await;
+    let (_state, _launched, stop) = proc_events_to_tick("proc-events-thread", "thread").await;
+    assert_eq!(stop["stop_reason"]["threads_created"], 1, "{stop}");
+    assert!(stop["stop_reason"].get("events").is_none(), "{stop}");
+}
+
+/// A thread pool must not push the fork out of the bounded event list.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn fork_after_many_threads_keeps_its_row() {
+    let _serial = crate::tracer::TEST_SERIAL.lock().await;
+    let (state, launched, stop) =
+        proc_events_to_tick("proc-events-threads-fork", "threads_then_fork").await;
+    assert_eq!(stop["stop_reason"]["threads_created"], 40, "{stop}");
+    assert!(
+        stop["stop_reason"].get("events_dropped").is_none(),
+        "{stop}"
+    );
+    assert_eq!(
+        stop["stop_reason"]["events"].as_array().map(Vec::len),
+        Some(1)
+    );
+    assert_fork_reported(&state, launched["pid"].as_i64().unwrap(), &stop).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn events_beyond_the_per_stop_cap_are_counted_as_dropped() {
+    let _serial = crate::tracer::TEST_SERIAL.lock().await;
+    let (_state, _launched, stop) = proc_events_to_tick("proc-events-many", "many").await;
+    let forks = events_of(&stop, "fork");
+    assert_eq!(forks.len(), 32, "{stop}");
+    assert_eq!(
+        stop["stop_reason"]["events_dropped"],
+        json!({ "fork": 8 }),
+        "{stop}"
+    );
+    let children: std::collections::HashSet<i64> = forks
+        .iter()
+        .map(|e| e["child_pid"].as_i64().unwrap())
+        .collect();
+    assert_eq!(children.len(), 32, "one row per child: {stop}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn fork_events_are_reported_under_attach() {
+    let _serial = crate::tracer::TEST_SERIAL.lock().await;
+    let (state, root) = pthread_state("proc-events-attach", "pe", PROC_EVENTS_FIXTURE).await;
+    // A descendant of this process, so Yama ptrace_scope=1 allows the attach.
+    let mut child = std::process::Command::new(root.join("pe"))
+        .arg("attach")
+        .current_dir(&root)
+        .stdout(std::process::Stdio::null())
+        .spawn()
+        .expect("spawn pe");
+    let pid = child.id() as i64;
+    tool(&state, "attach", json!({ "pid": pid })).await;
+    let listed = tool(&state, "list_targets", json!({})).await;
+    assert_eq!(
+        listed["targets"][0]["parent_pid"].as_u64(),
+        Some(u64::from(std::process::id())),
+        "{listed}"
+    );
+    tool(&state, "set_breakpoint", json!({ "addr": "tick" })).await;
+    let stop = cont(&state).await;
+    assert_eq!(stop["stop_reason"]["kind"], "breakpoint", "{stop}");
+    assert_fork_reported(&state, pid, &stop).await;
+    let _ = child.wait();
 }
