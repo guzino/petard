@@ -43,6 +43,47 @@ A signal sent to the target (`kill`, `tgkill`, SIGPIPE from a write) stops `cont
 - Multi-threaded targets: other threads that hit the same `int3` while the first hit was being reported keep that hit and report it on the next `continue`. Removing a software breakpoint rewinds those threads onto the restored instruction and drops their pending hit, so they resume cleanly instead of one byte into it; the result lists them in `rewound_threads`. `detach` rewinds them the same way, and `step` on a thread holding a hit reports that hit first. Removing a hardware breakpoint or watchpoint drops other threads' pending hits from its debug-register slot (`dropped_held_stops`).
 - `condition` is checked for grammar and register names when planted; loads are only performed at hits, so `*(u16)(rdi+16) != 128` is accepted on a function entry even while `rdi` is not a pointer. The check does not tell whether a condition can ever hold: `*(u64)rdi == *(u64)rdi + 1` is accepted and never stops.
 
+## force_return
+
+```json
+{ "value": -1 }
+```
+
+```json
+{ "value": { "rax": 1, "rdx": 0 }, "frame": 1 }
+```
+
+```json
+{ "float": 2.5, "float_size": 8 }
+```
+
+Makes the current thread return from frame `frame` (default 0, the current function) right now, without running the rest of the popped code. This is the in-memory proof of an error path: an allocator returns NULL, a parser returns -1. Frames `0..frame` are popped with the same unwinder as `backtrace`, never assuming a frame pointer:
+
+- With `.eh_frame` CFI: `rip` becomes the return address, `rsp` the CFA, and every callee-saved register (`rbx`, `rbp`, `r12`-`r15`) the popped code saved is restored from its CFI rule. This is exact anywhere in the function, also past the prologue at `-O2`.
+- Without CFI, at the function's first instruction: `rip = [rsp]`, `rsp += 8`, which is exact.
+- Without CFI past the first instruction, or when a callee-saved register has no rule this unwinder can evaluate (undefined, a DWARF expression): refused with `unsafe_pop: ...`, naming the frame and register. `force: true` pops anyway through the frame-pointer chain (`rbp`); the result then has `exact: false` and `warnings`, and registers that could not be restored keep their current values.
+
+`value` sets `rax`: an integer (negative values as two's complement), `"0x..."`, `"-1"`, a symbol or a register expression, or `{rax, rdx}` for a two-register return. Without `value`, `rax` is left as it is (void functions). `float` sets the low half of `xmm0` (`float_size` 8 for a double, 4 for a float; the rest of `xmm0` is cleared). `orig_rax` is set to -1, so a thread stopped inside an interrupted syscall does not restart it at the new pc.
+
+Refused, with nothing written, when: the current thread is not stopped or holds a stop not yet reported (`continue` or `step` reports it first), a `continue` timed out before the target stopped, the thread runs with a user shadow stack (`shstk` in `x86_Thread_features`, where a pop without `ret` would fault), the frame is the outermost one, or its return address or saved registers are unreadable.
+
+A thread stopped on a software breakpoint has that breakpoint's original byte restored for its step-off; `force_return` moves the thread off it and plants the `int3` again (`breakpoint_rearmed`), so the next call of the function still stops. A fault signal pending for the thread (it stopped on a `SIGSEGV` in the popped code) is dropped and reported as `dropped_signal`. A software breakpoint on the return address fires on the next `continue`.
+
+Result:
+
+| Field | Notes |
+|---|---|
+| `returned_from` | Function of the outermost popped frame, e.g. `l_alloc` |
+| `to` | Where the caller resumes, labelled like a `backtrace` caller frame: `luaM_realloc_+0x3a (lmem.c:181)` |
+| `value` | `rax`, `rax_hex`, `rax_i64`, and `rdx`, `xmm0` when set; `null` without a value |
+| `old`, `new` | `pc`, `pc_hex`, `sp_hex` before and after |
+| `popped_frames`, `popped` | Count, and per frame `frame`, `pc_hex`, `sp_hex`, `label`, `unwound_by` (`cfi`, `entry` or `frame_pointer`) |
+| `restored` | Callee-saved registers recovered from the popped frames |
+| `registers` | Every register whose value changed: `{ "rbx": { "old": "0x..", "new": "0x.." } }` |
+| `exact` | `false` only for a `force: true` pop |
+
+The popped code does not run: its stores, `free`s, unlocks, destructors and cleanups do not happen, so a forced return can leak or leave a lock held. Each call is recorded on the IR Process node as a `forced_returns` entry (`function`, `to`, `value`, `pc`, `tid`, `popped_frames`, `exact`), so the proof shows which function was forced, and Review lists the call as evidence like `set_regs`.
+
 ## Address forms (read_memory / write_memory / set_breakpoint / disassemble / type_layout)
 
 `addr` takes an integer, `"0x..."` hex, `symbol`, `symbol+off`, `module!symbol`, `file:line`, or a register expression in the `evaluate` grammar: `"$rip"`, `"$rsp+0x20"`, `"*(u64)$rsp"` (at a function entry, the return address). Registers are frame 0 of the current thread (`select_thread`). Symbols are tried first, so only an explicit `$` or a `*(` load is evaluated as an expression; an address that is neither fails with `unknown symbol or expression`.

@@ -225,6 +225,7 @@ pub fn is_debugger_tool(name: &str) -> bool {
             | "write_memory"
             | "get_regs"
             | "set_regs"
+            | "force_return"
             | "maps"
             | "evaluate"
             | "runtime_info"
@@ -289,6 +290,39 @@ impl AppState {
         let items = review::constraint_items(&self.session.ir, self.review.active_project_id());
         self.events
             .emit_constraint_changed(items.len(), &review::constraints_hash(&items));
+    }
+}
+
+/// A `force_return` value: an integer (negative ones as two's complement), `"0x.."`,
+/// `"-1"`, `true`/`false`, or a symbol / register expression.
+fn return_value_arg(session: &mut DebugSession, v: &Value) -> Result<u64> {
+    match v {
+        Value::Bool(b) => Ok(u64::from(*b)),
+        Value::Number(n) => n
+            .as_i64()
+            .map(|i| i as u64)
+            .or_else(|| n.as_u64())
+            .ok_or_else(|| anyhow::anyhow!("value {n} is not an integer; pass float for xmm0")),
+        Value::String(s) => {
+            let t = s.trim();
+            let (neg, digits) = match t.strip_prefix('-') {
+                Some(rest) => (true, rest.trim()),
+                None => (false, t),
+            };
+            let parsed = match digits
+                .strip_prefix("0x")
+                .or_else(|| digits.strip_prefix("0X"))
+            {
+                Some(h) => u64::from_str_radix(h, 16).ok(),
+                None => digits.parse::<u64>().ok(),
+            };
+            match parsed {
+                Some(m) if neg => Ok(m.wrapping_neg()),
+                Some(m) => Ok(m),
+                None => session.resolve_addr(v),
+            }
+        }
+        _ => bail!("value must be an integer, a string or {{rax, rdx}}"),
     }
 }
 
@@ -402,6 +436,20 @@ pub fn tool_schemas() -> Value {
                     "regs": { "type": "object" }
                 },
                 "required": ["regs"]
+            }
+        },
+        {
+            "name": "force_return",
+            "description": "Make the current function return now with a chosen value, without running the rest of its body: the fastest in-memory proof of an error path (allocator returns NULL, parser returns -1). Pops frames 0..frame of the current thread using .eh_frame (no frame pointer assumed): sets rip to the return address, rsp to the CFA, restores the callee-saved registers the popped code saved, and sets rax (and rdx, xmm0). Refused when the thread is not stopped, the frame cannot be unwound, or (unsafe_pop) a callee-saved register cannot be restored, e.g. a function without CFI past its first instruction; force: true pops anyway. Skipped code does not run: its frees, unlocks and cleanups do not happen. The result reports returned_from, to, old/new pc and sp, value, popped frames and the registers changed.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "value": { "type": ["integer", "string", "object"], "description": "Return value for rax: integer (-1, 0), \"0x..\", a symbol or register expression, or {rax, rdx} for a 128-bit or two-register return. Omit to leave rax as it is (void functions)" },
+                    "float": { "type": "number", "description": "Floating-point return value for xmm0 (float/double functions)" },
+                    "float_size": { "type": "integer", "enum": [4, 8], "default": 8, "description": "4 for a float return, 8 for a double" },
+                    "frame": { "type": "integer", "default": 0, "description": "Return from this backtrace frame: frames 0..frame are popped and its caller resumes" },
+                    "force": { "type": "boolean", "default": false, "description": "Pop even when some callee-saved register cannot be restored (unsafe_pop); those registers keep their current values" }
+                }
             }
         },
         {
@@ -1071,6 +1119,39 @@ pub(crate) async fn call_tool_with_meta(
                     .cloned()
                     .ok_or_else(|| anyhow::anyhow!("regs required"))?;
                 app.session.set_regs(&regs)
+            }
+            "force_return" => {
+                let mut req = crate::debug::ForceReturn {
+                    frame: args.get("frame").and_then(|v| v.as_u64()).unwrap_or(0) as usize,
+                    force: args.get("force").and_then(|v| v.as_bool()).unwrap_or(false),
+                    ..Default::default()
+                };
+                match args.get("value") {
+                    None | Some(Value::Null) => {}
+                    Some(Value::Object(o)) => {
+                        if o.keys().any(|k| k != "rax" && k != "rdx") {
+                            anyhow::bail!("value object takes only rax and rdx");
+                        }
+                        for (key, slot) in [("rax", &mut req.rax), ("rdx", &mut req.rdx)] {
+                            if let Some(v) = o.get(key) {
+                                *slot = Some(return_value_arg(&mut app.session, v)?);
+                            }
+                        }
+                    }
+                    Some(v) => req.rax = Some(return_value_arg(&mut app.session, v)?),
+                }
+                if let Some(f) = args.get("float").filter(|v| !v.is_null()) {
+                    let x = f
+                        .as_f64()
+                        .ok_or_else(|| anyhow::anyhow!("float must be a number"))?;
+                    let bits = match args.get("float_size").and_then(|v| v.as_u64()) {
+                        None | Some(8) => x.to_bits(),
+                        Some(4) => u64::from((x as f32).to_bits()),
+                        Some(n) => anyhow::bail!("float_size must be 4 or 8, not {n}"),
+                    };
+                    req.xmm0 = Some((bits, f.clone()));
+                }
+                app.session.force_return(&req)
             }
             "set_breakpoint" => {
                 let addr = app.session.resolve_addr(args.get("addr").unwrap_or(&Value::Null))?;

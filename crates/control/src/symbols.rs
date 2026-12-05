@@ -945,13 +945,33 @@ pub(crate) fn short_path(path: &str) -> String {
 }
 
 /// `.eh_frame` rule for one pc: CFA = `cfa_reg` + `cfa_offset`, return address and
-/// saved rbp at CFA-relative offsets.
+/// saved rbp at CFA-relative offsets, and how each callee-saved register
+/// ([`CALLEE_SAVED`] order) is recovered.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct FrameRule {
     pub cfa_reg: CfaReg,
     pub cfa_offset: i64,
     pub ra_offset: Option<i64>,
     pub rbp_offset: Option<i64>,
+    pub saved: [SavedRule; 6],
+}
+
+/// Registers the x86-64 SysV ABI makes a callee preserve, in [`FrameRule::saved`] order.
+pub const CALLEE_SAVED: [&str; 6] = ["rbx", "rbp", "r12", "r13", "r14", "r15"];
+
+/// How the caller's value of one callee-saved register is recovered at a pc.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SavedRule {
+    /// No rule or `same_value`: the function has not changed it yet.
+    Unchanged,
+    /// Saved in memory at CFA + offset.
+    At(i64),
+    /// The caller's value is CFA + offset.
+    CfaPlus(i64),
+    /// Held in another register (DWARF number).
+    InRegister(u16),
+    /// `undefined`, a DWARF expression or another rule this unwinder does not evaluate.
+    Unknown(&'static str),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1249,11 +1269,24 @@ impl Resolver {
             Some(gimli::RegisterRule::Offset(n)) => Some(n),
             _ => None,
         };
+        let saved_rule = |reg: gimli::Register| match row.register(reg) {
+            None | Some(gimli::RegisterRule::SameValue) => SavedRule::Unchanged,
+            Some(gimli::RegisterRule::Offset(n)) => SavedRule::At(n),
+            Some(gimli::RegisterRule::ValOffset(n)) => SavedRule::CfaPlus(n),
+            Some(gimli::RegisterRule::Register(r)) => SavedRule::InRegister(r.0),
+            Some(gimli::RegisterRule::Undefined) => SavedRule::Unknown("undefined"),
+            Some(gimli::RegisterRule::Expression(_) | gimli::RegisterRule::ValExpression(_)) => {
+                SavedRule::Unknown("a DWARF expression")
+            }
+            Some(_) => SavedRule::Unknown("an unsupported rule"),
+        };
+        use gimli::X86_64 as R;
         Some(FrameRule {
             cfa_reg,
             cfa_offset,
-            ra_offset: offset_of(gimli::X86_64::RA),
-            rbp_offset: offset_of(gimli::X86_64::RBP),
+            ra_offset: offset_of(R::RA),
+            rbp_offset: offset_of(R::RBP),
+            saved: [R::RBX, R::RBP, R::R12, R::R13, R::R14, R::R15].map(saved_rule),
         })
     }
 

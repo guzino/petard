@@ -1909,7 +1909,9 @@ pub fn system_prompt(
          launch/attach/reset a target\n\
          - Control: set_breakpoint (an address, symbol, symbol+off or file:line; \
          kind=watch_write/watch_rw for data watchpoints), continue, step/step_over, stop\n\
-         - State: get_regs/set_regs, read_memory/write_memory, maps, evaluate, \
+         - State: get_regs/set_regs, read_memory/write_memory, force_return (make the \
+         current function return now with a chosen value, e.g. an allocator returning NULL), \
+         maps, evaluate, \
          backtrace, lookup_symbol (symbol <-> address, PIE base applied), addr_info \
          (what an address is: section+symbol, heap, which thread's stack, guard page), disassemble \
          (instructions with bytes, symbol+off and source lines), read_output \
@@ -2145,6 +2147,7 @@ pub fn is_debugger_tool(name: &str) -> bool {
             | "step_over"
             | "get_regs"
             | "set_regs"
+            | "force_return"
             | "read_memory"
             | "write_memory"
             | "set_breakpoint"
