@@ -551,6 +551,13 @@ impl Resolver {
         self.resolve_str(s)
     }
 
+    /// Whether any loaded module defines the symbol `name` (exact match).
+    pub fn has_symbol(&self, name: &str) -> bool {
+        self.modules
+            .iter()
+            .any(|m| m.info.by_name.contains_key(name))
+    }
+
     pub fn resolve_str(&self, raw: &str) -> Result<u64> {
         let s = raw.trim();
         if s.is_empty() {
@@ -581,7 +588,10 @@ impl Resolver {
                 return Ok(addr.wrapping_add_signed(delta));
             }
         }
-        bail!("unknown symbol `{name}`; use lookup_symbol to search, or pass an address")
+        bail!(
+            "unknown symbol `{name}`; use lookup_symbol to search, pass an address, \
+             or a register expression like $rsp+0x20"
+        )
     }
 
     /// Symbols whose name contains `needle`, main program first (at most `limit`).

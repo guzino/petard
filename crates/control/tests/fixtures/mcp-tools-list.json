@@ -1,7 +1,7 @@
 {
   "tools": [
     {
-      "description": "Launch a binary under ptrace. Runs in the project root (or cwd); relative binary and argument paths resolve there. stdout/stderr are captured: stop results carry new output, read_output returns the tail. Returns pid and initial memory maps.",
+      "description": "Launch a binary under ptrace. Runs in the project root (or cwd); relative binary and argument paths resolve there. stdout/stderr are captured: stop results carry new output, read_output returns the tail. Sets ASAN_OPTIONS/LSAN_OPTIONS detect_leaks=0 unless env sets it (LeakSanitizer cannot run under ptrace); env_defaults lists what was set. Returns pid and initial memory maps.",
       "inputSchema": {
         "properties": {
           "args": {
@@ -102,7 +102,7 @@
       "inputSchema": {
         "properties": {
           "addr": {
-            "description": "Address: integer, \"0x..\" hex, symbol, symbol+off, module!symbol, or file:line",
+            "description": "Address: integer, \"0x..\" hex, symbol, symbol+off, module!symbol, file:line, or a register expression ($rip, $rsp+0x20, *(u64)$rsp)",
             "type": [
               "integer",
               "string"
@@ -126,7 +126,7 @@
       "inputSchema": {
         "properties": {
           "addr": {
-            "description": "Address: integer, \"0x..\" hex, symbol, symbol+off, module!symbol, or file:line",
+            "description": "Address: integer, \"0x..\" hex, symbol, symbol+off, module!symbol, file:line, or a register expression ($rip, $rsp+0x20, *(u64)$rsp)",
             "type": [
               "integer",
               "string"
@@ -185,7 +185,7 @@
       "name": "set_regs"
     },
     {
-      "description": "Plant a breakpoint or data watchpoint at addr (a symbol, file:line or address). kind=software (int3, default), hardware (execute, DR slot), watch_write (stop after a write of len bytes) or watch_rw (after a read or write). Watchpoints share the 4 DR slots with hardware breakpoints; addr must be aligned to len. The stop reports old/new bytes and the instruction after the access. An address inside an instruction of its function is refused for software (pass force) and warned for hardware.",
+      "description": "Plant a breakpoint or data watchpoint at addr (a symbol, file:line, address or register expression; *(u64)$rsp at a function entry is the return address). kind=software (int3, default), hardware (execute, DR slot), watch_write (stop after a write of len bytes) or watch_rw (after a read or write). Watchpoints share the 4 DR slots with hardware breakpoints; addr must be aligned to len. The stop reports old/new bytes and the instruction after the access. An address inside an instruction of its function is refused for software (pass force) and warned for hardware.",
       "inputSchema": {
         "properties": {
           "action": {
@@ -198,7 +198,7 @@
             "type": "string"
           },
           "addr": {
-            "description": "Address: integer, \"0x..\" hex, symbol, symbol+off, module!symbol, or file:line",
+            "description": "Address: integer, \"0x..\" hex, symbol, symbol+off, module!symbol, file:line, or a register expression ($rip, $rsp+0x20, *(u64)$rsp)",
             "type": [
               "integer",
               "string"
@@ -274,7 +274,7 @@
       "inputSchema": {
         "properties": {
           "addr": {
-            "description": "Optional base address of an instance",
+            "description": "Optional base address of an instance: integer, \"0x..\" hex, symbol, symbol+off, or a register expression ($rdi, *(u64)($rsp+8))",
             "type": [
               "integer",
               "string"
@@ -385,11 +385,11 @@
       "name": "lookup_symbol"
     },
     {
-      "description": "Decode x86-64 instructions in the live target (Intel syntax). addr takes an address, symbol, symbol+off or file:line. Each instruction has addr_hex, bytes, text, symbol+offset (at), the source line where it changes, branch targets with their symbol, and the breakpoint id where one is set; breakpoint bytes are masked back to the original instruction and the current pc is flagged. Give count (default 16) or a byte range (bytes).",
+      "description": "Decode x86-64 instructions in the live target (Intel syntax). addr takes an address, symbol, symbol+off, file:line or register expression ($rip); without addr it starts a few instructions before the current pc. Each instruction has addr_hex, bytes, text, symbol+offset (at), the source line where it changes, branch targets with their symbol, and the breakpoint id where one is set; breakpoint bytes are masked back to the original instruction and the current pc is flagged. Give count (default 16) or a byte range (bytes).",
       "inputSchema": {
         "properties": {
           "addr": {
-            "description": "Address: integer, \"0x..\" hex, symbol, symbol+off, module!symbol, or file:line",
+            "description": "Address: integer, \"0x..\" hex, symbol, symbol+off, module!symbol, file:line, or a register expression ($rip, $rsp+0x20, *(u64)$rsp). Default: a few instructions before the current pc",
             "type": [
               "integer",
               "string"
@@ -404,9 +404,6 @@
             "type": "integer"
           }
         },
-        "required": [
-          "addr"
-        ],
         "type": "object"
       },
       "name": "disassemble"
@@ -448,7 +445,7 @@
       "name": "breakpoint_limits"
     },
     {
-      "description": "JIT/dynamic-language hints from maps (executable anon regions) and binary path.",
+      "description": "Language/runtime hints (python, javascript/node, go, luajit, lua, jit_or_anon_executable, native_or_unknown) from the binary path, maps and loaded symbols, with evidence per hint and go_version for Go; lists executable anon (JIT-like) regions.",
       "inputSchema": {
         "properties": {},
         "type": "object"
