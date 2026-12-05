@@ -404,7 +404,7 @@ pub fn tool_schemas() -> Value {
                     "len": { "type": "integer", "enum": [1, 2, 4, 8], "description": "Watchpoint length in bytes (default 8)" },
                     "condition": { "type": "string", "description": "Only stop (or log) when true, evaluated on the hitting thread: `lhs OP rhs` with == != < <= > >= over registers, numbers and loads, e.g. \"rdi == 3\" or \"*(u32)(rsi+16) > 2\"" },
                     "action": { "type": "string", "enum": ["stop", "log"], "default": "stop", "description": "log: record each hit (thread, source line, watch old/new) and keep running; continue returns at the next real stop with a count, hit_summary groups the hits" },
-                    "force": { "type": "boolean", "default": false, "description": "Plant a software breakpoint even inside an instruction (refused by default: its int3 corrupts the instruction). Without a sized function symbol (JIT code, stripped binaries) the boundary is not checked and the result says boundary_check: skipped" }
+                    "force": { "type": "boolean", "default": false, "description": "Plant a software breakpoint even inside an instruction (refused by default: its int3 corrupts the instruction). Without a sized function symbol (JIT code, stripped binaries) the boundary is not checked and the result says boundary_check: skipped. A raw address after data embedded in .text, with no symbol or line-table row between them, can be misreported as inside an instruction: check with disassemble and pass force" }
                 },
                 "required": ["addr"]
             }

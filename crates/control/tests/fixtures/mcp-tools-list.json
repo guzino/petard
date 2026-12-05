@@ -210,7 +210,7 @@
           },
           "force": {
             "default": false,
-            "description": "Plant a software breakpoint even inside an instruction (refused by default: its int3 corrupts the instruction). Without a sized function symbol (JIT code, stripped binaries) the boundary is not checked and the result says boundary_check: skipped",
+            "description": "Plant a software breakpoint even inside an instruction (refused by default: its int3 corrupts the instruction). Without a sized function symbol (JIT code, stripped binaries) the boundary is not checked and the result says boundary_check: skipped. A raw address after data embedded in .text, with no symbol or line-table row between them, can be misreported as inside an instruction: check with disassemble and pass force",
             "type": "boolean"
           },
           "kind": {

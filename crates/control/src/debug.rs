@@ -1195,7 +1195,9 @@ impl DebugSession {
                 let boundary = self.instruction_boundary(addr);
                 if let InstructionBoundary::Inside(why) = &boundary {
                     if software && !force {
-                        bail!("{why}. Pass force: true to plant anyway.");
+                        bail!(
+                            "{why}. Pass force: true to plant anyway; if this function embeds data in .text, check with disassemble and pass force."
+                        );
                     }
                 }
                 let mut out = self.set_breakpoint_kind(addr, kind)?;
