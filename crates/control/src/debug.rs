@@ -839,7 +839,9 @@ impl DebugSession {
 
     fn cont_inner(&mut self) -> Result<StopReason> {
         // Classic soft-BP: step off the restored site before re-planting int3.
-        self.step_past_pending_rearm()?;
+        if let Some(reason) = self.step_past_pending_rearm()? {
+            return Ok(reason);
+        }
         let pid = self.require_live_pid()?;
         self.apply_all_breakpoints()
             .map_err(|e| self.escalate_gone(e))?;
@@ -908,12 +910,14 @@ impl DebugSession {
         let tid = self.active_slot()?.tasks.current;
         let pending = self.active_slot().map(|s| s.pending_rearm).unwrap_or(None);
         if pending.is_some_and(|(_, t)| t == tid) {
-            self.step_past_pending_rearm()?;
-            let reason = StopReason {
-                kind: "step".into(),
-                signal: Some("SIGTRAP".into()),
-                tid: Some(tid),
-                ..Default::default()
+            let reason = match self.step_past_pending_rearm()? {
+                Some(reason) => reason,
+                None => StopReason {
+                    kind: "step".into(),
+                    signal: Some("SIGTRAP".into()),
+                    tid: Some(tid),
+                    ..Default::default()
+                },
             };
             if self.active_pid.is_some() {
                 self.sync_ir_process("stopped");
@@ -921,8 +925,12 @@ impl DebugSession {
             let reason = self.annotate_stop(reason, pid.as_raw());
             return Ok(serde_json::json!({ "stop_reason": reason }));
         }
-        // Another thread sits on a restored breakpoint site: re-plant it first.
-        self.step_past_pending_rearm()?;
+        // Another thread sits on a restored breakpoint site: re-plant it first. A fault
+        // there is reported in place of this step.
+        if let Some(reason) = self.step_past_pending_rearm()? {
+            let reason = self.annotate_stop(reason, pid.as_raw());
+            return Ok(serde_json::json!({ "stop_reason": reason }));
+        }
         // The selected thread already stopped while another stop was being reported:
         // report that stop instead of stepping from it, as `continue` does.
         let held = self
@@ -2883,12 +2891,14 @@ impl DebugSession {
 
     /// If a soft-BP was just hit (original restored, RIP on site), single-step
     /// one instruction then re-plant 0xCC so a following CONT does not re-trap.
-    fn step_past_pending_rearm(&mut self) -> Result<()> {
+    /// Returns a stop to report instead of resuming: the instruction faulted, or the
+    /// process ended during the step.
+    fn step_past_pending_rearm(&mut self) -> Result<Option<StopReason>> {
         let (bp_id, tid) = {
             let slot = self.active_slot_mut()?;
             match slot.pending_rearm.take() {
                 Some(p) => p,
-                None => return Ok(()),
+                None => return Ok(None),
             }
         };
         let pid = self.require_live_pid()?;
@@ -2907,7 +2917,7 @@ impl DebugSession {
         if !self.active_slot()?.tasks.contains(tid) {
             // The thread that hit it is gone; just re-plant.
             write_proc_mem(pid, addr, &[0xCCu8]).map_err(|e| self.escalate_gone(e))?;
-            return Ok(());
+            return Ok(None);
         }
         // A signal queued for the thread is taken on this step, before the instruction
         // runs. The step-off must still run that instruction before int3 goes back in:
@@ -2916,11 +2926,16 @@ impl DebugSession {
         // a signal that stops it before the instruction ran is held (sent signals: this
         // `continue` reports it, the way `stop_other_tasks` holds one) or kept for the
         // next resume (pass-through signals), and the step is retried.
+        // The exception is a fault this step-off already reported: it belongs to the
+        // instruction, so it is delivered on this step.
         let mut later = self
             .active_slot_mut()?
             .tasks
             .get_mut(tid)
-            .and_then(|t| t.deliver.take());
+            .and_then(|t| match t.deliver {
+                Some(d) if threads::is_fault(d) => None,
+                _ => t.deliver.take(),
+            });
         let mut status = self.single_step_task(tid)?;
         for _ in 0..8 {
             let WaitStatus::Stopped(_, sig) = status else {
@@ -2952,17 +2967,19 @@ impl DebugSession {
         }
         match status {
             WaitStatus::Exited(..) | WaitStatus::Signaled(..) if tid == pid.as_raw() => {
-                self.note_process_gone(pid, &status);
-                return Ok(());
+                return Ok(Some(self.process_gone_reason(status)));
             }
             WaitStatus::Exited(..) | WaitStatus::Signaled(..) => {
                 if let Ok(slot) = self.active_slot_mut() {
                     slot.tasks.remove(tid);
                 }
             }
+            WaitStatus::Stopped(_, sig) if threads::is_fault(sig) => {
+                return self.report_step_off_fault(bp_id, tid, addr, later, status);
+            }
             WaitStatus::Stopped(_, sig) => {
                 // A signal raised by the stepped instruction itself: a sent one is
-                // reported, a fault (SIGSEGV) or anything else is delivered on resume.
+                // reported, anything else is delivered on resume.
                 if let Some(t) = self.active_slot_mut()?.tasks.get_mut(tid) {
                     if threads::report_during_step_off(sig) && t.held.is_none() {
                         t.held = Some(status);
@@ -2992,7 +3009,49 @@ impl DebugSession {
             }
         }
         self.sync_ir_breakpoints();
-        Ok(())
+        Ok(None)
+    }
+
+    /// The step-off of breakpoint `bp_id` stopped thread `tid` with a fault: report it
+    /// as a signal stop, delivered on the next resume. A fault before the instruction
+    /// ran (RIP still on `addr`) keeps the original byte in place and the re-arm
+    /// pending, so the instruction re-executes intact; otherwise int3 goes back now.
+    fn report_step_off_fault(
+        &mut self,
+        bp_id: u64,
+        tid: i32,
+        addr: u64,
+        dropped: Option<Signal>,
+        status: WaitStatus,
+    ) -> Result<Option<StopReason>> {
+        if let Some(dropped) = dropped {
+            tracing::warn!(
+                ?dropped,
+                ?status,
+                tid,
+                "step-off: fault replaces a pending signal"
+            );
+        }
+        let pid = self.require_live_pid()?;
+        let rip = get_user_regs(Pid::from_raw(tid))
+            .ok()
+            .and_then(|r| r.get("rip").and_then(|v| v.as_u64()));
+        let instruction_ran = rip != Some(addr);
+        let slot = self.active_slot_mut()?;
+        if !instruction_ran {
+            slot.pending_rearm = Some((bp_id, tid));
+        }
+        let rearm = instruction_ran
+            && slot
+                .breakpoints
+                .get_mut(&bp_id)
+                .map(|bp| bp.enabled = true)
+                .is_some();
+        if rearm {
+            write_proc_mem(pid, addr, &[0xCCu8]).map_err(|e| self.escalate_gone(e))?;
+        }
+        self.sync_ir_breakpoints();
+        self.report_task_stop(tid, status).map(Some)
     }
 
     /// Thread the agent inspects (registers, backtrace, step): the one that caused the

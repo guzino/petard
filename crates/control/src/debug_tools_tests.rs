@@ -849,6 +849,67 @@ async fn pass_through_signal_during_step_off_does_not_repeat_the_hit() {
     assert_eq!(stop["stop_reason"]["kind"], "exited", "{stop}");
 }
 
+const NULL_DEREF_FIXTURE: &str = r#"__attribute__((noinline)) int deref(int *p) {
+    return *p;
+}
+int main(void) { return deref(0); }
+"#;
+
+/// Launch `NULL_DEREF_FIXTURE` with a breakpoint on the faulting `mov eax,[rax]`;
+/// returns that address.
+async fn launch_null_deref(state: &Arc<Mutex<AppState>>) -> u64 {
+    tool(state, "launch", json!({ "binary": "nullderef" })).await;
+    let dis = tool(
+        state,
+        "disassemble",
+        json!({ "addr": "deref", "count": 12 }),
+    )
+    .await;
+    let load = dis["instructions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|i| i["bytes"] == "8b 00")
+        .unwrap_or_else(|| panic!("mov eax,[rax] in deref: {dis}"));
+    let addr = u64::from_str_radix(text(&load["addr_hex"]).trim_start_matches("0x"), 16).unwrap();
+    tool(state, "set_breakpoint", json!({ "addr": addr })).await;
+    let hit = cont(state).await;
+    assert_eq!(hit["stop_reason"]["kind"], "breakpoint", "{hit}");
+    addr
+}
+
+async fn assert_fault_stop_at(state: &Arc<Mutex<AppState>>, stop: &Value, addr: u64) {
+    let reason = &stop["stop_reason"];
+    assert_eq!(reason["kind"], "signal", "reported, not delivered: {stop}");
+    assert_eq!(reason["signal"], "SIGSEGV", "{stop}");
+    let regs = tool(state, "get_regs", json!({})).await;
+    assert_eq!(regs["regs"]["rip"].as_u64(), Some(addr), "{regs}");
+    assert_eq!(regs["regs"]["rax"].as_u64(), Some(0), "{regs}");
+}
+
+// A fault in the instruction under a breakpoint, raised while stepping off it, is a stop
+// at that instruction; the following resume delivers it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn fault_while_stepping_off_a_breakpoint_is_reported() {
+    let _serial = crate::tracer::TEST_SERIAL.lock().await;
+    let (state, _root) =
+        pthread_state("debug-step-off-fault", "nullderef", NULL_DEREF_FIXTURE).await;
+
+    let addr = launch_null_deref(&state).await;
+    let fault = cont(&state).await;
+    assert_fault_stop_at(&state, &fault, addr).await;
+    let gone = cont(&state).await;
+    assert_eq!(gone["stop_reason"]["kind"], "signaled", "{gone}");
+    assert_eq!(gone["stop_reason"]["signal"], "SIGSEGV", "{gone}");
+
+    let addr = launch_null_deref(&state).await;
+    let fault = tool(&state, "step", json!({})).await;
+    assert_fault_stop_at(&state, &fault, addr).await;
+    let gone = tool(&state, "step", json!({})).await;
+    assert_eq!(gone["stop_reason"]["kind"], "signaled", "{gone}");
+    assert_eq!(gone["stop_reason"]["signal"], "SIGSEGV", "{gone}");
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn watchpoint_fires_in_any_thread_and_reset_never_hangs() {
     let _serial = crate::tracer::TEST_SERIAL.lock().await;
