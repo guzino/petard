@@ -2642,6 +2642,62 @@ fn origin_info<'a>(
     info
 }
 
+/// Adds a C qualifier to a described type. A qualifier on a pointer goes after the `*`
+/// (`int * const`), in C's usual order whatever order the DWARF nests them in (gcc emits
+/// `int *const restrict` as const(restrict(pointer))). Otherwise it goes before the type
+/// (`const int`). gcc qualifies both an array and its element (`volatile long[4]` comes
+/// out as volatile(array(volatile long))), so a qualifier repeated on the same level is
+/// said once.
+fn qualify(
+    (name, size): (String, Option<u64>),
+    qualifier: &str,
+    on_pointer: bool,
+) -> (String, Option<u64>) {
+    const ORDER: [&str; 4] = ["const", "volatile", "restrict", "_Atomic"];
+    let name = match (on_pointer, name.rfind('*')) {
+        (true, Some(star)) => {
+            let (pointer, tail) = name.split_at(star + 1);
+            let mut quals: Vec<&str> = tail.split_whitespace().collect();
+            if !quals.contains(&qualifier) {
+                quals.push(qualifier);
+            }
+            quals.sort_by_key(|q| ORDER.iter().position(|o| o == q));
+            format!("{pointer} {}", quals.join(" "))
+        }
+        (true, None) => format!("{name} {qualifier}"),
+        (false, _) if name.starts_with(&format!("{qualifier} ")) => name,
+        (false, _) => format!("{qualifier} {name}"),
+    };
+    (name, size)
+}
+
+/// Whether the qualifier DIE `die` applies to a pointer, looking through any qualifiers
+/// stacked between them (`int *const volatile` is volatile(const(pointer(int))) or the
+/// other way round).
+fn qualifies_pointer(
+    unit: &gimli::Unit<Reader<'_>>,
+    die: &gimli::DebuggingInformationEntry<Reader<'_>>,
+) -> bool {
+    let mut next = die.attr_value(gimli::DW_AT_type);
+    for _ in 0..8 {
+        let Some(gimli::AttributeValue::UnitRef(o)) = next else {
+            return false;
+        };
+        let Ok(target) = unit.entry(o) else {
+            return false;
+        };
+        match target.tag() {
+            gimli::DW_TAG_pointer_type | gimli::DW_TAG_ptr_to_member_type => return true,
+            gimli::DW_TAG_const_type
+            | gimli::DW_TAG_volatile_type
+            | gimli::DW_TAG_atomic_type
+            | gimli::DW_TAG_restrict_type => next = target.attr_value(gimli::DW_AT_type),
+            _ => return false,
+        }
+    }
+    false
+}
+
 /// C-style name and byte size of the type at `offset` (`int32_t`, `struct x *`, `int[4]`).
 fn describe_type(
     dwarf: &gimli::Dwarf<Reader<'_>>,
@@ -2664,37 +2720,11 @@ fn describe_type(
     let named = die_name(dwarf, unit, &die);
     match die.tag() {
         gimli::DW_TAG_pointer_type => (format!("{} *", inner().0), size.or(Some(8))),
-        // gcc qualifies both an array and its element (`volatile long[4]` comes out as
-        // volatile(array(volatile long))): say each qualifier once.
-        gimli::DW_TAG_const_type => {
-            let (n, s) = inner();
-            match n.starts_with("const ") {
-                true => (n, s),
-                false => (format!("const {n}"), s),
-            }
-        }
-        gimli::DW_TAG_volatile_type => {
-            let (n, s) = inner();
-            match n.starts_with("volatile ") {
-                true => (n, s),
-                false => (format!("volatile {n}"), s),
-            }
-        }
-        gimli::DW_TAG_atomic_type => {
-            let (n, s) = inner();
-            match n.starts_with("_Atomic ") {
-                true => (n, s),
-                false => (format!("_Atomic {n}"), s),
-            }
-        }
-        // C writes `restrict` after the `*` it qualifies: `int * restrict`.
-        gimli::DW_TAG_restrict_type => {
-            let (n, s) = inner();
-            match n.ends_with(" restrict") {
-                true => (n, s),
-                false => (format!("{n} restrict"), s),
-            }
-        }
+        gimli::DW_TAG_const_type => qualify(inner(), "const", qualifies_pointer(unit, &die)),
+        gimli::DW_TAG_volatile_type => qualify(inner(), "volatile", qualifies_pointer(unit, &die)),
+        gimli::DW_TAG_atomic_type => qualify(inner(), "_Atomic", qualifies_pointer(unit, &die)),
+        // `restrict` only qualifies pointers.
+        gimli::DW_TAG_restrict_type => qualify(inner(), "restrict", true),
         // Rare qualifiers (UPC `shared`, D `immutable`): show the inner type, not `?`.
         gimli::DW_TAG_shared_type | gimli::DW_TAG_immutable_type => inner(),
         gimli::DW_TAG_typedef => {

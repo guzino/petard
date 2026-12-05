@@ -47,6 +47,11 @@ struct quals {
     volatile unsigned int vu;
     int *restrict rp;
     _Atomic long al[2];
+    int *_Atomic api;
+    _Atomic int *pai;
+    _Atomic int *_Atomic apai;
+    const int *const cpc;
+    int *const restrict cpr;
 } g_quals = {-6, -11, -12, 1.5, -7, SAD, {5}, 13, 14, 0, {15, 16}};
 struct holder {
     signed char tc;
@@ -3711,6 +3716,12 @@ async fn type_layout_values_follow_typedefs_qualifiers_and_enums() {
         ("ci", "const int", 4, Some(json!(-11))),
         ("rp", "int * restrict", 8, Some(json!("0x0"))),
         ("al", "_Atomic long int[2]", 16, None),
+        // #511: a qualifier on the pointer itself goes after the `*`.
+        ("api", "int * _Atomic", 8, Some(json!("0x0"))),
+        ("pai", "_Atomic int *", 8, Some(json!("0x0"))),
+        ("apai", "_Atomic int * _Atomic", 8, Some(json!("0x0"))),
+        ("cpc", "const int * const", 8, Some(json!("0x0"))),
+        ("cpr", "int * const restrict", 8, Some(json!("0x0"))),
     ] {
         let f = field(name);
         assert_eq!(f["type"], ty, "{name}: {f}");
