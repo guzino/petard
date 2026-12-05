@@ -1,7 +1,7 @@
 {
   "tools": [
     {
-      "description": "Launch a binary under ptrace. Runs in the project root (or cwd); relative binary and argument paths resolve there. stdout/stderr are captured: stop results carry new output, read_output returns the tail. Sets ASAN_OPTIONS/LSAN_OPTIONS detect_leaks=0 unless env sets it (LeakSanitizer cannot run under ptrace); env_defaults lists what was set. Returns pid and initial memory maps.",
+      "description": "Launch a binary under ptrace. Runs in the project root (or cwd); relative binary and argument paths resolve there. stdout/stderr are captured: stop results carry new output, read_output returns the tail. Sets ASAN_OPTIONS/LSAN_OPTIONS detect_leaks=0 unless env sets it (LeakSanitizer cannot run under ptrace); env_defaults lists what was set. ASLR is off unless aslr is true (gdb's default), so addresses repeat across launches; aslr_disabled reports the effective state, aslr_error why it differs from the request. Returns pid, initial memory maps, auxv_random (AT_RANDOM bytes) and env_digest (sha256 of the sorted environment), which still vary the canary and stack position with ASLR off.",
       "inputSchema": {
         "properties": {
           "args": {
@@ -10,6 +10,11 @@
               "type": "string"
             },
             "type": "array"
+          },
+          "aslr": {
+            "default": false,
+            "description": "Randomize the stack, heap, mmap and PIE base. Default false: launched with ADDR_NO_RANDOMIZE, so addresses from an earlier run still apply",
+            "type": "boolean"
           },
           "binary": {
             "description": "Executable path inside the sandbox; relative to cwd when not absolute",
@@ -35,7 +40,7 @@
       "name": "launch"
     },
     {
-      "description": "Attach to an existing pid with ptrace. In the default sandbox this only works for processes petard-control started (Yama ptrace_scope=1); prefer launch.",
+      "description": "Attach to an existing pid with ptrace. In the default sandbox this only works for processes petard-control started (Yama ptrace_scope=1); prefer launch. aslr_disabled reports whether the process runs with ADDR_NO_RANDOMIZE.",
       "inputSchema": {
         "properties": {
           "pid": {

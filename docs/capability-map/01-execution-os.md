@@ -18,7 +18,7 @@ P = (2U + D + X) / C. Rows marked **defect** are bugs in what Petard already cla
 | 6 | C-EXE-12 | Denied-syscall audit as revision provenance | Missing | 1? | 3 | 2 | 1 | **7.0** |
 | 7 | C-EXE-15 | vfork-safe fork handling (`posix_spawn` / `system` strip parent breakpoints) | Partial (**defect**, reproduced mechanism) | 2? | 3 | 0 | 1 | **7.0** |
 | 8 | C-EXE-17 | Follow exec: reset breakpoints, symbols, maps; catch exec | Missing (**defect**) | 2? | 3 | 0 | 1 | **7.0** |
-| 9 | C-EXE-23 | ASLR off and reproducible launch environment | Missing (`personality` denied) | 2? | 3 | 0 | 1 | **7.0** |
+| 9 | C-EXE-23 | ASLR off and reproducible launch environment | Partial (`launch {aslr}`, #496; no rlimits/umask record) | 2? | 3 | 0 | 1 | **7.0** |
 | 10 | C-EXE-08 | FP / SSE / AVX registers (`NT_PRFPREG`, `NT_X86_XSTATE`) | Missing | 2? | 2 | 0 | 1 | **6.0** |
 | 11 | C-EXE-10 | Target confinement via seccomp at launch | Missing | 1? | 2 | 2 | 1 | **6.0** |
 | 12 | C-EXE-22 | Target stdin / pty control | Missing (stdin is `/dev/null`) | 2? | 2 | 0 | 1 | **6.0** |
@@ -394,12 +394,12 @@ Verified by code read on 2026-12-05 (line numbers in this worktree) and by probe
 
 - **What:** the same launch gives the same addresses every time (gdb's default), and the environment that matters (env vars, cwd, auxv, rlimits, umask) is recorded, so an address from a previous run, a crash report or a review revision still means something.
 - **Mechanism:** `personality(ADDR_NO_RANDOMIZE)` in the child before `execve` (gdb `set disable-randomization on`, the default). Docker's default profile allows `personality` only with arguments 0, 8, 0x20000, 0x20008, 0xffffffff, so ADDR_NO_RANDOMIZE (0x0040000) fails there too (gdb then warns that it could not disable randomization). Other sources of drift: stack position depends on env size and argv (gdb's own `LINES`/`COLUMNS` handling is a known source of gdb-vs-shell stack differences, *unverified*), `AT_RANDOM` (stack canary, glibc pointer guard), vDSO base. A per-process alternative that needs no syscall: none; system-wide `randomize_va_space` affects the whole VM.
-- **Petard today:** Missing. **Probed:** `personality` returns EPERM in the sandbox; `randomize_va_space = 2`. Launch output reports maps but not the environment or auxv.
+- **Petard today:** Partial (#496). `launch` sets `ADDR_NO_RANDOMIZE` by default (`aslr: true` keeps randomization) and reports `aslr_disabled`, `personality`, `auxv_random` and `env_digest`; `attach` reports `aslr_disabled`. The sandbox profile allows `personality(0x40000)` and the query since #430; a refused call (an inherited persona other than 0) is reported as `aslr_error`, not a failed launch. Not recorded yet: rlimits, umask. `randomize_va_space = 2`.
 - **Domains:** 1, 2, 3, 4, 6.
 - **Who has it:** gdb (default on), lldb (`disable-aslr` default true), rr (records addresses, randomization irrelevant on replay), Undo.
 - **Unblocks bugs:** heap layout-dependent bugs (domain 2), bugs that reproduce only with certain addresses (hash ordering by pointer), comparing runs.
 - **Agent angle:** `launch {aslr: false}` default false (deterministic) with `aslr_disabled: true|false` echoed and stored on the Process IR node; `launch` result includes `env_digest`, `auxv` (`/proc/<pid>/auxv`).
-- **Sandbox constraints:** add `personality` to `seccomp/ptrace.json`, ideally with an argument filter allowing `ADDR_NO_RANDOMIZE` and the query value `0xffffffff`.
+- **Sandbox constraints:** `seccomp/ptrace.json` allows `personality` for Docker's values plus `ADDR_NO_RANDOMIZE` (0x40000) and the query `0xffffffff`; any other persona combination is EPERM.
 - **Scores:** U=2? D=3 X=0 C=1 -> **P=7.0**
 - **Sources:** [personality(2)](https://man7.org/linux/man-pages/man2/personality.2.html); [gdb Starting](https://sourceware.org/gdb/current/onlinedocs/gdb.html/Starting.html) (`disable-randomization`); [moby default seccomp profile](https://github.com/moby/profiles/blob/main/seccomp/default.json) (personality argument values); [getauxval(3)](https://man7.org/linux/man-pages/man3/getauxval.3.html) (`AT_RANDOM`).
 

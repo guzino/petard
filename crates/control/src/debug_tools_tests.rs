@@ -396,7 +396,12 @@ async fn reverse_lookup_names_bss_globals() {
             .iter()
             .find(|r| r["start"].as_u64() <= Some(deep) && Some(deep) < r["end"].as_u64())
             .unwrap_or_else(|| panic!("0x{deep:x} unmapped (pie={pie}): {maps}"));
-        assert_eq!(text(&region["path"]), "", "anonymous (pie={pie}): {region}");
+        // With ASLR off (the launch default) brk starts right at the end of .bss, so
+        // the kernel merges the tail into the mapping it labels `[heap]`.
+        assert!(
+            matches!(text(&region["path"]), "" | "[heap]"),
+            "anonymous (pie={pie}): {region}"
+        );
 
         assert_reverse_lookup(&state, deep, "big_bss", 0x80000).await;
         assert_reverse_lookup(&state, big, "big_bss", 0).await;
@@ -4073,4 +4078,107 @@ async fn hits_after_exec(state: &Arc<Mutex<AppState>>) -> usize {
     };
     assert_eq!(exit["stop_reason"]["kind"], "exited", "hits={hits}: {exit}");
     hits
+}
+
+const ASLR_FIXTURE: &str = r#"#include <stdlib.h>
+#include <stdio.h>
+__attribute__((noinline)) void ready(void *p) { printf("%p\n", p); }
+int main(void) {
+    void *p = malloc(64);
+    ready(p);
+    free(p);
+    return 0;
+}
+"#;
+
+/// Start address of the first mapping whose path satisfies `pick`.
+fn map_base(maps: &Value, pick: impl Fn(&str) -> bool) -> Option<u64> {
+    maps["maps"]
+        .as_array()?
+        .iter()
+        .find(|m| pick(text(&m["path"])))
+        .and_then(|m| m["start"].as_u64())
+}
+
+/// Launch the ASLR fixture, stop at `ready` (or at `ready_addr` when given) and
+/// return the launch result, the bases of binary/heap/libc/stack and `ready`'s address.
+async fn aslr_run(
+    state: &Arc<Mutex<AppState>>,
+    aslr: bool,
+    ready_addr: Option<u64>,
+) -> (Value, [Option<u64>; 4], u64) {
+    let launched = tool(state, "launch", json!({ "binary": "aslr", "aslr": aslr })).await;
+    let pid = launched["pid"].as_i64().unwrap();
+    let persona = std::fs::read_to_string(format!("/proc/{pid}/personality")).unwrap();
+    let want = if aslr { "00000000" } else { "00040000" };
+    assert_eq!(persona.trim(), want, "{launched}");
+    let addr = match ready_addr {
+        Some(a) => json!(a),
+        None => json!("ready"),
+    };
+    let bp = tool(state, "set_breakpoint", json!({ "addr": addr })).await;
+    let stop = cont(state).await;
+    assert_eq!(stop["stop_reason"]["kind"], "breakpoint", "{stop}");
+    assert_eq!(stop["stop_reason"]["breakpoint_id"], bp["id"], "{stop}");
+    let maps = tool(state, "maps", json!({})).await;
+    let bases = [
+        map_base(&maps, |p| p.ends_with("/aslr")),
+        map_base(&maps, |p| p == "[heap]"),
+        map_base(&maps, |p| p.contains("/libc.so") || p.contains("/libc-")),
+        map_base(&maps, |p| p == "[stack]"),
+    ];
+    assert!(bases.iter().all(Option::is_some), "{maps}");
+    tool(state, "reset", json!({})).await;
+    (launched, bases, bp["addr"].as_u64().unwrap())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn launch_without_aslr_gives_stable_addresses() {
+    let _serial = crate::tracer::TEST_SERIAL.lock().await;
+    let (state, _root) = pthread_state("aslr", "aslr", ASLR_FIXTURE).await;
+
+    let (first, bases, ready) = aslr_run(&state, false, None).await;
+    assert_eq!(first["aslr_disabled"], true, "{first}");
+    assert_eq!(first["personality"], "0x40000", "{first}");
+    assert!(first.get("aslr_error").is_none(), "{first}");
+    assert_eq!(text(&first["auxv_random"]).len(), 32, "{first}");
+    assert_eq!(text(&first["env_digest"]).len(), 64, "{first}");
+    // Run 2 takes run 1's numeric breakpoint address without re-resolving `ready`.
+    let (second, again, _) = aslr_run(&state, false, Some(ready)).await;
+    assert_eq!(
+        bases, again,
+        "binary, heap, libc, stack bases with ASLR off"
+    );
+    assert_eq!(first["env_digest"], second["env_digest"]);
+    {
+        let app = state.lock().await;
+        let pid = second["pid"].to_string();
+        let node = app
+            .session
+            .ir
+            .nodes
+            .values()
+            .find(|n| n.props.get("pid").map(|p| p.to_string()) == Some(pid.clone()))
+            .expect("process node");
+        assert_eq!(node.props["aslr_disabled"], true, "{:?}", node.props);
+    }
+
+    let mut on = Vec::new();
+    for _ in 0..3 {
+        let (launched, bases, _) = aslr_run(&state, true, None).await;
+        assert_eq!(launched["aslr_disabled"], false, "{launched}");
+        assert!(launched.get("aslr_error").is_none(), "{launched}");
+        on.push(bases);
+    }
+    let full_randomization = std::fs::read_to_string("/proc/sys/kernel/randomize_va_space")
+        .is_ok_and(|v| v.trim() == "2");
+    if full_randomization {
+        for (i, name) in ["binary", "heap", "libc", "stack"].iter().enumerate() {
+            let distinct: std::collections::HashSet<_> = on.iter().map(|b| b[i]).collect();
+            assert!(
+                distinct.len() > 1,
+                "{name} base did not move with ASLR on: {on:?}"
+            );
+        }
+    }
 }

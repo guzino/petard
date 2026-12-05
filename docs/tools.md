@@ -20,6 +20,22 @@ Forked children are released untraced with the parent's breakpoints removed from
 { "timeout_ms": 5000 }
 ```
 
+### ASLR
+
+`launch` runs the target with address randomization off by default, like gdb and lldb: the child sets `ADDR_NO_RANDOMIZE` in its persona (`personality(2)`) before `execve`. The binary, heap, libc and stack bases then repeat from one launch to the next, so an address from an earlier run, a hit log or a review revision still applies (a numeric breakpoint address from run 1 hits in run 2). Pass `aslr: true` to keep randomization on (it clears an inherited `ADDR_NO_RANDOMIZE`).
+
+```json
+{ "binary": "build/app", "aslr": true }
+```
+
+The result reports the effective state, read from `/proc/<pid>/personality` at the exec stop:
+
+- `aslr_disabled`: `true` or `false`. Also recorded on the IR process node. `attach` reports it too, from the attached process's persona.
+- `personality`: the target's persona in hex (`0x40000` with ASLR off).
+- `aslr_error`: present only when the effective state is not the requested one, with the refused persona and errno; the same text is added to `warnings`. The launch is not failed. The sandbox seccomp profile allows `personality` only for the exact values 0, 0x8, 0x20000, 0x20008, 0x40000 and the query 0xffffffff, so a tracer that inherited another persona (for example `PER_LINUX32`, 0x8, giving 0x40008) gets EPERM and the target runs with ASLR on.
+- `auxv_random`: the 16 `AT_RANDOM` bytes (hex) from the auxiliary vector. They seed the stack canary and glibc's pointer guard and change on every run, with ASLR off too.
+- `env_digest`: sha256 of the target's environment (`/proc/<pid>/environ`, entries sorted and NUL-joined). With ASLR off, the initial stack still moves when the environment or arguments change size; equal digests and arguments mean the stack is where it was.
+
 ### Sanitizers
 
 LeakSanitizer stops the world with its own ptrace, which fails while Petard is the tracer: an ASan target would end in a fatal LSan error at exit instead of its normal exit. So `launch` defaults `detect_leaks=0` in `ASAN_OPTIONS` and `LSAN_OPTIONS` (the `env` value, else the inherited one). An unset variable becomes `detect_leaks=0`; a value without `detect_leaks` gets `:detect_leaks=0` appended (`abort_on_error=1` becomes `abort_on_error=1:detect_leaks=0`); an explicit `detect_leaks` is kept. The result lists what Petard set or changed in `env_defaults` (also recorded on the IR process node). An explicit `detect_leaks=1` is kept and returns a `warnings` entry, since LSan will fail at exit. The variables are inherited, so ASan children of a harness are covered too. Add `abort_on_error=1` to `ASAN_OPTIONS` to turn an ASan report into a SIGABRT stop (`kind = "signal"`) with the process still live, instead of an exit.
