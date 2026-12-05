@@ -212,7 +212,7 @@
             ]
           },
           "capture": {
-            "description": "action=log only: up to 4 evaluate expressions read on the hitting thread at each logged hit, e.g. [\"rdi\", \"*(u64)(rdi+8)\", \"*(u32)g_state\"]; hit_log shows them per row as captures {expr: \"0x..\"}",
+            "description": "action=log only: up to 4 evaluate expressions read on the hitting thread at each logged hit, e.g. [\"rdi\", \"*(u64)(rdi+8)\", \"*(u32)(rsi+16)\"]; hit_log shows them per row as captures {expr: \"0x..\"}",
             "items": {
               "type": "string"
             },
@@ -291,7 +291,7 @@
       "name": "hit_summary"
     },
     {
-      "description": "Logged hits one row each, in sequence order across threads: {n, t_ns, dt_us_since_prev, tid, at, breakpoint_id, captures, old_hex/new_hex (watchpoints), held}. t_ns is CLOCK_MONOTONIC when the tracer saw the stop; held=true marks a stop seen while another was being reported (it happened before its report). Order is the tracer's observation order: two hits racing in one all-stop round may be swapped. Page with since_n=next_n; dropped/missed report rows the ring (hit_summary ring) evicted.",
+      "description": "Logged hits one row each, in sequence order across threads: {n, t_ns, dt_us_since_prev, tid, at, breakpoint_id, captures, old_hex/new_hex (watchpoints), held}. t_ns is CLOCK_MONOTONIC when the tracer collected the stop; held=true marks a stop collected while the threads were being stopped after another hit (its t_ns is its collection time; the hit itself happened at or before it, possibly before the previous row's). Order is the tracer's observation order: two hits racing in one all-stop round may be swapped. Page with since_n=next_n; dropped/missed report rows the ring (hit_summary ring) evicted.",
       "inputSchema": {
         "properties": {
           "breakpoint_id": {
