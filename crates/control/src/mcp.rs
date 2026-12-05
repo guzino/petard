@@ -7,7 +7,10 @@ use crate::debug::DebugSession;
 use crate::events::{
     now_ms, press_on_end, press_on_start, summarize_args, EventBus, OpEnded, OpStarted,
 };
-use crate::ir::{ConstraintSource, MemoryConstraintSpec, TestStamp};
+use crate::ir::{
+    ConstraintSource, MemoryConstraintSpec, TestStamp, MAX_MEMORY_CONSTRAINT_LEN,
+    MEMORY_GUARD_RULES,
+};
 use crate::memory::{MemOpKind, OpMeta, RecordOpInput};
 use crate::project::Projector;
 use crate::review::{self, ProposeArgs, ReviewError, ReviewStore};
@@ -296,7 +299,7 @@ pub fn tool_schemas() -> Value {
     json!([
         {
             "name": "launch",
-            "description": "Launch a binary under ptrace. Runs in the project root (or cwd); relative binary and argument paths resolve there. stdout/stderr are captured: stop results carry new output, read_output returns the tail. Returns pid and initial memory maps.",
+            "description": "Launch a binary under ptrace. Runs in the project root (or cwd); relative binary and argument paths resolve there. stdout/stderr are captured: stop results carry new output, read_output returns the tail. Sets ASAN_OPTIONS/LSAN_OPTIONS detect_leaks=0 unless env sets it (LeakSanitizer cannot run under ptrace); env_defaults lists what was set. Returns pid and initial memory maps.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -334,8 +337,18 @@ pub fn tool_schemas() -> Value {
         },
         {
             "name": "continue",
-            "description": "Continue execution until next stop. Steps past a soft-BP hit before re-arming. Returns stop_reason with the stop location (symbol+off (file:line)), watchpoint old/new bytes, and target output printed since the last stop. kind=log_limit means the auto-resume cap for log/conditional hits was reached (no breakpoint fired; breakpoint_id null, no watch): call continue again.",
-            "inputSchema": { "type": "object", "properties": {} }
+            "description": "Continue execution until next stop. Steps past a soft-BP hit before re-arming. Returns stop_reason with the stop location (symbol+off (file:line)), watchpoint old/new bytes, and target output printed since the last stop. kind=log_limit means the auto-resume cap for log/conditional hits was reached (no breakpoint fired; breakpoint_id null, no watch): call continue again. Always pass timeout_ms: when it elapses the target is stopped (all threads) and handed back with kind=timeout, tid, timeout_ms, elapsed_ms and thread_summary [{tid, state, pc_location}]; stopped=false (whole target) or unstopped_tids (some threads) means they did not take the stop within 2 s (uninterruptible sleep) and still run; register and memory tools on them fail (ESRCH) until continue {timeout_ms} or stop collects the stop.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "timeout_ms": {
+                        "type": "integer",
+                        "minimum": 10,
+                        "maximum": 600000,
+                        "description": "Stop the target and return kind=timeout after this many milliseconds. Absent: no timeout."
+                    }
+                }
+            }
         },
         {
             "name": "step",
@@ -353,7 +366,7 @@ pub fn tool_schemas() -> Value {
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "addr": { "type": ["integer", "string"], "description": "Address: integer, \"0x..\" hex, symbol, symbol+off, module!symbol, or file:line" },
+                    "addr": { "type": ["integer", "string"], "description": "Address: integer, \"0x..\" hex, symbol, symbol+off, module!symbol, file:line, or a register expression ($rip, $rsp+0x20, *(u64)$rsp)" },
                     "len": { "type": "integer", "description": "Byte length" }
                 },
                 "required": ["addr", "len"]
@@ -365,7 +378,7 @@ pub fn tool_schemas() -> Value {
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "addr": { "type": ["integer", "string"], "description": "Address: integer, \"0x..\" hex, symbol, symbol+off, module!symbol, or file:line" },
+                    "addr": { "type": ["integer", "string"], "description": "Address: integer, \"0x..\" hex, symbol, symbol+off, module!symbol, file:line, or a register expression ($rip, $rsp+0x20, *(u64)$rsp)" },
                     "data": { "type": "string", "description": "Hex-encoded bytes" },
                     "type": { "type": "string", "description": "With field: struct/union/typedef name of the instance at addr" },
                     "field": { "type": "string", "description": "Member to write instead of data, e.g. len or hdr.len" },
@@ -392,15 +405,16 @@ pub fn tool_schemas() -> Value {
         },
         {
             "name": "set_breakpoint",
-            "description": "Plant a breakpoint or data watchpoint at addr (a symbol, file:line or address). kind=software (int3, default), hardware (execute, DR slot), watch_write (stop after a write of len bytes) or watch_rw (after a read or write). Watchpoints share the 4 DR slots with hardware breakpoints; addr must be aligned to len. The stop reports old/new bytes and the instruction after the access.",
+            "description": "Plant a breakpoint or data watchpoint at addr (a symbol, file:line, address or register expression; *(u64)$rsp at a function entry is the return address). kind=software (int3, default), hardware (execute, DR slot), watch_write (stop after a write of len bytes) or watch_rw (after a read or write). Watchpoints share the 4 DR slots with hardware breakpoints; addr must be aligned to len. The stop reports old/new bytes and the instruction after the access. An address inside an instruction of its function is refused for software (pass force) and warned for hardware.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "addr": { "type": ["integer", "string"], "description": "Address: integer, \"0x..\" hex, symbol, symbol+off, module!symbol, or file:line" },
+                    "addr": { "type": ["integer", "string"], "description": "Address: integer, \"0x..\" hex, symbol, symbol+off, module!symbol, file:line, or a register expression ($rip, $rsp+0x20, *(u64)$rsp)" },
                     "kind": { "type": "string", "enum": ["software", "hardware", "watch_write", "watch_rw"], "default": "software" },
                     "len": { "type": "integer", "enum": [1, 2, 4, 8], "description": "Watchpoint length in bytes (default 8)" },
                     "condition": { "type": "string", "description": "Only stop (or log) when true, evaluated on the hitting thread: `lhs OP rhs` with == != < <= > >= over registers, numbers and loads, e.g. \"rdi == 3\" or \"*(u32)(rsi+16) > 2\"" },
-                    "action": { "type": "string", "enum": ["stop", "log"], "default": "stop", "description": "log: record each hit (thread, source line, watch old/new) and keep running; continue returns at the next real stop with a count, hit_summary groups the hits" }
+                    "action": { "type": "string", "enum": ["stop", "log"], "default": "stop", "description": "log: record each hit (thread, source line, watch old/new) and keep running; continue returns at the next real stop with a count, hit_summary groups the hits" },
+                    "force": { "type": "boolean", "default": false, "description": "Plant a software breakpoint even inside an instruction (refused by default: its int3 corrupts the instruction). Without a sized function symbol (JIT code, stripped binaries) the boundary is not checked and the result says boundary_check: skipped. A raw address after data embedded in .text, with no symbol or line-table row between them, can be misreported as inside an instruction: check with disassemble and pass force" }
                 },
                 "required": ["addr"]
             }
@@ -425,8 +439,8 @@ pub fn tool_schemas() -> Value {
                 "type": "object",
                 "properties": {
                     "type": { "type": "string", "description": "Type name, e.g. WavpackContext" },
-                    "addr": { "type": ["integer", "string"], "description": "Optional base address of an instance" },
-                    "fields": { "type": "array", "items": { "type": "string" }, "description": "Only members whose name contains one of these (case ignored)" },
+                    "addr": { "type": ["integer", "string"], "description": "Optional base address of an instance: integer, \"0x..\" hex, symbol, symbol+off, or a register expression ($rdi, *(u64)($rsp+8))" },
+                    "fields": { "type": "array", "items": { "type": "string" }, "description": "Only these members: the exact name if one matches, else names containing it (case ignored)" },
                     "depth": { "type": "integer", "default": 0, "description": "Expand nested struct/union members this many levels (max 4)" },
                     "detail": { "type": "boolean", "default": false }
                 },
@@ -460,14 +474,14 @@ pub fn tool_schemas() -> Value {
                 "type": "object",
                 "properties": {
                     "frame": { "type": "integer", "default": 0, "description": "Frame number from backtrace" },
-                    "names": { "type": "array", "items": { "type": "string" }, "description": "Only variables whose name contains one of these (case ignored)" },
+                    "names": { "type": "array", "items": { "type": "string" }, "description": "Only these variables: the exact name if one matches, else names containing it (case ignored)" },
                     "detail": { "type": "boolean", "default": false }
                 }
             }
         },
         {
             "name": "lookup_symbol",
-            "description": "Resolve symbols in the live target. An address returns its symbol+off and file:line; a name, symbol+off or file:line returns its runtime address (PIE base applied); any other text searches symbol names.",
+            "description": "Resolve symbols in the live target. An address returns its symbol+off and file:line; a name, symbol+off or file:line returns its runtime address (PIE base applied); any other text searches symbol names, demangled and mangled. C++ names are demangled (ns::Widget::poke(int)) and resolve by full signature, mangled name, or the name without parameters unless it is overloaded; search rows and location carry mangled.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -479,15 +493,14 @@ pub fn tool_schemas() -> Value {
         },
         {
             "name": "disassemble",
-            "description": "Decode x86-64 instructions in the live target (Intel syntax). addr takes an address, symbol, symbol+off or file:line. Each instruction has addr_hex, bytes, text, symbol+offset (at), the source line where it changes, branch targets with their symbol, and the breakpoint id where one is set; breakpoint bytes are masked back to the original instruction and the current pc is flagged. Give count (default 16) or a byte range (bytes).",
+            "description": "Decode x86-64 instructions in the live target (Intel syntax). addr takes an address, symbol, symbol+off, file:line or register expression ($rip); without addr it starts a few instructions before the current pc. Each instruction has addr_hex, bytes, text, symbol+offset (at), the source line where it changes, branch targets with their symbol, and the breakpoint id where one is set; breakpoint bytes are masked back to the original instruction and the current pc is flagged. Give count (default 16) or a byte range (bytes).",
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "addr": { "type": ["integer", "string"], "description": "Address: integer, \"0x..\" hex, symbol, symbol+off, module!symbol, or file:line" },
+                    "addr": { "type": ["integer", "string"], "description": "Address: integer, \"0x..\" hex, symbol, symbol+off, module!symbol, file:line, or a register expression ($rip, $rsp+0x20, *(u64)$rsp). Default: a few instructions before the current pc" },
                     "count": { "type": "integer", "default": 16 },
                     "bytes": { "type": "integer", "description": "Decode every instruction in this many bytes instead of count (max 8192)." }
-                },
-                "required": ["addr"]
+                }
             }
         },
         {
@@ -514,7 +527,7 @@ pub fn tool_schemas() -> Value {
         },
         {
             "name": "runtime_info",
-            "description": "JIT/dynamic-language hints from maps (executable anon regions) and binary path.",
+            "description": "Language/runtime hints (python, javascript/node, go, luajit, lua, jit_or_anon_executable, native_or_unknown) from the binary path, maps and loaded symbols, with evidence per hint and go_version for Go; lists executable anon (JIT-like) regions with how many /tmp/perf-<pid>.map entries name each, and perf_map {path, entries, bytes, truncated} or null.",
             "inputSchema": { "type": "object", "properties": {} }
         },
         {
@@ -566,7 +579,7 @@ pub fn tool_schemas() -> Value {
         },
         {
             "name": "apply_constraint",
-            "description": "Record an agent-authored constraint in the IR as a Contract or IntentNote with a ConstrainedBy edge.",
+            "description": "Record an agent-authored constraint in the IR as a Contract or IntentNote with a ConstrainedBy edge, optionally with a memory guard (advisory, see list_memory_guards).",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -574,7 +587,20 @@ pub fn tool_schemas() -> Value {
                     "kind": { "type": "string", "enum": ["contract", "intent"], "default": "contract" },
                     "text": { "type": "string", "description": "Human-readable constraint text" },
                     "target": { "type": "string", "description": "Optional node id to constrain; defaults to active process" },
-                    "expression": { "type": "string", "description": "Optional machine-oriented expression" }
+                    "expression": { "type": "string", "description": "Optional machine-oriented expression" },
+                    "memory": {
+                        "type": "object",
+                        "description": "Optional memory guard on a live target's address range. Advisory: recorded in the IR, listed by list_memory_guards and shown to the human; not enforced on write_memory or at stops yet.",
+                        "properties": {
+                            "target_id": { "type": "string", "description": "pid:<n> of the target" },
+                            "addr": { "type": ["integer", "string"], "description": "Start address, integer or \"0x..\" hex" },
+                            "len": { "type": "integer", "minimum": 1, "maximum": MAX_MEMORY_CONSTRAINT_LEN },
+                            "rule": { "type": "string", "enum": MEMORY_GUARD_RULES },
+                            "expr": { "type": "string", "description": "Required for value_eq, value_in and invariant" },
+                            "region": { "type": "string", "description": "Optional label, e.g. a symbol or struct field" }
+                        },
+                        "required": ["target_id", "addr", "len", "rule"]
+                    }
                 },
                 "required": ["key", "text"]
             }
@@ -906,7 +932,16 @@ pub(crate) async fn call_tool_with_meta(
             "stop" => app.session.stop(),
             "detach" => app.session.detach(),
             "reset" => app.session.reset(),
-            "continue" => app.session.cont(),
+            "continue" => {
+                let timeout = match args.get("timeout_ms") {
+                    None | Some(Value::Null) => None,
+                    Some(v) => match v.as_u64() {
+                        Some(ms @ 10..=600_000) => Some(std::time::Duration::from_millis(ms)),
+                        _ => anyhow::bail!("timeout_ms must be an integer from 10 to 600000, got {v}"),
+                    },
+                };
+                app.session.cont(timeout)
+            }
             "step" => app.session.step(),
             "step_over" => app.session.step_over(),
             "read_memory" => {
@@ -1040,7 +1075,9 @@ pub(crate) async fn call_tool_with_meta(
                     .and_then(|v| v.as_str())
                     .filter(|s| !s.trim().is_empty());
                 let log = args.get("action").and_then(|v| v.as_str()) == Some("log");
-                app.session.set_breakpoint(addr, kind, len, condition, log)
+                let force = args.get("force").and_then(|v| v.as_bool()).unwrap_or(false);
+                app.session
+                    .set_breakpoint(addr, kind, len, condition, log, force)
             }
             "hit_summary" => {
                 let bp = args.get("breakpoint_id").and_then(|v| v.as_u64());
@@ -1108,7 +1145,10 @@ pub(crate) async fn call_tool_with_meta(
                 app.session.lookup_symbol(query, limit)
             }
             "disassemble" => {
-                let addr = app.session.resolve_addr(args.get("addr").unwrap_or(&Value::Null))?;
+                let addr = match args.get("addr") {
+                    None | Some(Value::Null) => None,
+                    Some(v) => Some(app.session.resolve_addr(v)?),
+                };
                 let count = args.get("count").and_then(|v| v.as_u64()).unwrap_or(16) as usize;
                 let bytes = args.get("bytes").and_then(|v| v.as_u64()).map(|n| n as usize);
                 app.session.disassemble(addr, count, bytes)
@@ -1485,6 +1525,48 @@ mod tests {
         );
     }
 
+    /// The schema's `memory.rule` enum is exactly the set `MemoryConstraintSpec::validate` accepts.
+    #[test]
+    fn apply_constraint_memory_rule_enum_matches_validate() {
+        let schemas = tool_schemas();
+        let tool = schemas
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|t| t["name"] == "apply_constraint")
+            .unwrap();
+        let memory = &tool["inputSchema"]["properties"]["memory"];
+        let rules: Vec<&str> = memory["properties"]["rule"]["enum"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v.as_str().unwrap())
+            .collect();
+        assert_eq!(rules, MEMORY_GUARD_RULES);
+        let spec = |rule: &str| MemoryConstraintSpec {
+            target_id: "pid:1".into(),
+            addr: 0x1000,
+            len: 8,
+            rule: rule.into(),
+            expr: Some("x == 0".into()),
+            region: None,
+        };
+        for rule in &rules {
+            assert!(spec(rule).validate().is_ok(), "validate rejects {rule}");
+        }
+        for rule in ["no_write", "value_ne", "", "NO_AGENT_WRITE"] {
+            assert!(spec(rule).validate().is_err(), "validate accepts {rule}");
+        }
+        assert_eq!(
+            memory["required"],
+            json!(["target_id", "addr", "len", "rule"])
+        );
+        assert_eq!(
+            memory["properties"]["len"]["maximum"],
+            json!(MAX_MEMORY_CONSTRAINT_LEN)
+        );
+    }
+
     #[test]
     fn project_args_parse_with_and_without_fields() {
         let none: ProposeArgs = serde_json::from_value(json!({})).unwrap();
@@ -1561,6 +1643,61 @@ mod tests {
             !holder_err.to_string().contains("debugger_lease_denied"),
             "holder should pass lease check, got: {holder_err:#}"
         );
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn apply_constraint_memory_guard_is_listed_by_list_memory_guards() {
+        let tmp = std::env::temp_dir().join(format!("petard-memguard-test-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&tmp);
+        let state = Arc::new(Mutex::new(AppState::new(tmp.clone(), tmp.join("review"))));
+
+        let applied = call_tool_with_meta(
+            "apply_constraint",
+            json!({
+                "key": "ring-head",
+                "text": "agent must not write the ring head",
+                "memory": {
+                    "target_id": "pid:4242",
+                    "addr": "0x7f001000",
+                    "len": 16,
+                    "rule": "no_agent_write",
+                    "region": "evmap.head"
+                }
+            }),
+            OpMeta::default(),
+            &state,
+        )
+        .await
+        .unwrap();
+        assert_eq!(applied["ok"], true);
+
+        let listed = call_tool_with_meta(
+            "list_memory_guards",
+            json!({ "target": "pid:4242" }),
+            OpMeta::default(),
+            &state,
+        )
+        .await
+        .unwrap();
+        assert_eq!(listed["count"], 1);
+        let guard = &listed["guards"][0];
+        assert_eq!(guard["key"], "ring-head");
+        assert_eq!(guard["target_id"], "pid:4242");
+        assert_eq!(guard["addr"], 0x7f00_1000u64);
+        assert_eq!(guard["len"], 16);
+        assert_eq!(guard["rule"], "no_agent_write");
+
+        let other = call_tool_with_meta(
+            "list_memory_guards",
+            json!({ "target": "pid:1" }),
+            OpMeta::default(),
+            &state,
+        )
+        .await
+        .unwrap();
+        assert_eq!(other["count"], 0);
 
         let _ = std::fs::remove_dir_all(&tmp);
     }

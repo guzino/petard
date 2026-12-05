@@ -9,13 +9,18 @@
 //! `file.c:123` or a hex/decimal string into a runtime address, and turn a runtime
 //! address back into `symbol+0xoff (file.c:123)`. The same files give the call-frame
 //! rules used by the `backtrace` tool.
+//!
+//! Code outside every mapped file (JIT output) is named from the target's perf map,
+//! `/tmp/perf-<pid>.map`, when the runtime writes one.
 
 use crate::memory::MemRegion;
 use anyhow::{anyhow, bail, Context, Result};
 use object::{Object, ObjectSection, ObjectSegment, ObjectSymbol, SymbolKind};
 use serde_json::{json, Value};
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fs;
+use std::io::{Read, Seek, SeekFrom};
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::Path;
 use std::sync::Arc;
 use std::time::SystemTime;
@@ -23,14 +28,98 @@ use std::time::SystemTime;
 const PAGE: u64 = 0x1000;
 /// Files bigger than this are not parsed (symbols only matter for code we can load).
 const MAX_ELF_BYTES: u64 = 512 * 1024 * 1024;
+/// Module name of locations named by the perf map; `perf-map!name` resolves there only.
+pub const PERF_MAP_MODULE: &str = "[perf-map]";
+/// The perf map is written by the target, so everything taken from it is bounded.
+const MAX_PERF_MAP_BYTES: u64 = 64 * 1024 * 1024;
+const MAX_PERF_MAP_READ: u64 = 8 * 1024 * 1024;
+const MAX_PERF_MAP_ENTRIES: usize = 1 << 20;
+const MAX_PERF_NAME_CHARS: usize = 256;
 
 /// One function or data symbol, at its link-time (unbiased) address.
 #[derive(Debug, Clone)]
 struct Sym {
     addr: u64,
     size: u64,
+    /// Demangled name: `ns::Widget::poke(int)`, `core::ptr::drop_in_place<T>`, `main`.
     name: String,
+    /// The raw ELF name when demangling changed it.
+    mangled: Option<String>,
+    /// A C++ name without parameters or cv/ref qualifiers (`ns::Widget::poke`), when that
+    /// differs from `name`. Clones (`.cold`, `.isra.0`) have none.
+    short: Option<String>,
+    /// `name` came from the Itanium C++ demangler.
+    cpp: bool,
     func: bool,
+}
+
+impl Sym {
+    /// Demangles `raw`. Rust legacy names (`_ZN...17h<hash>E`) also start with `_Z`, so
+    /// they go to the Rust demangler, which leaves the hash out.
+    fn new(raw: &str, addr: u64, size: u64, func: bool) -> Self {
+        let mut sym = Sym {
+            addr,
+            size,
+            name: raw.to_string(),
+            mangled: None,
+            short: None,
+            cpp: false,
+            func,
+        };
+        let parsed = (raw.starts_with("_Z") && !is_rust_legacy(raw))
+            .then(|| cpp_demangle::Symbol::new(raw.as_bytes()).ok())
+            .flatten();
+        if let Some((parsed, Ok(name))) = parsed.map(|p| {
+            let name = p.demangle();
+            (p, name)
+        }) {
+            // Mangled names hold no `.` except a clone suffix.
+            if func && !raw.contains('.') {
+                let options = cpp_demangle::DemangleOptions::new()
+                    .no_params()
+                    .no_return_type();
+                sym.short = parsed
+                    .demangle_with_options(&options)
+                    .ok()
+                    .map(|s| strip_qualifiers(&s).to_string())
+                    .filter(|s| *s != name);
+            }
+            sym.name = name;
+            sym.mangled = Some(raw.to_string());
+            sym.cpp = true;
+            return sym;
+        }
+        let name = format!("{:#}", rustc_demangle::demangle(raw));
+        if name != raw {
+            sym.name = name;
+            sym.mangled = Some(raw.to_string());
+        }
+        sym
+    }
+
+    /// The name as it is in the ELF file.
+    fn raw(&self) -> &str {
+        self.mangled.as_deref().unwrap_or(&self.name)
+    }
+}
+
+/// `ns::Widget::operator() const` -> `ns::Widget::operator()`.
+fn strip_qualifiers(mut s: &str) -> &str {
+    while let Some(rest) = [" const", " volatile", " &&", " &"]
+        .iter()
+        .find_map(|q| s.strip_suffix(q))
+    {
+        s = rest;
+    }
+    s
+}
+
+/// Ends in rustc's legacy hash segment: `17h` + 16 hex digits + `E`.
+fn is_rust_legacy(raw: &str) -> bool {
+    raw.strip_suffix('E')
+        .and_then(|s| s.get(s.len().checked_sub(19)?..))
+        .and_then(|tail| tail.strip_prefix("17h"))
+        .is_some_and(|hash| hash.bytes().all(|b| b.is_ascii_hexdigit()))
 }
 
 /// One DWARF line-table row: link-time address, interned file, line.
@@ -48,8 +137,14 @@ pub struct ElfInfo {
     path: String,
     /// (file offset, vaddr) of each PT_LOAD segment, page-aligned down.
     segments: Vec<(u64, u64)>,
+    /// Highest link-time `vaddr + memsz` over the PT_LOAD segments, so the anonymous
+    /// tail past the file-backed bytes (`.bss`, Go's `.noptrbss`) still counts as ours.
+    image_end: u64,
     syms: Vec<Sym>,
-    by_name: HashMap<String, usize>,
+    /// Demangled and mangled names.
+    by_name: HashMap<String, Vec<usize>>,
+    /// C++ names without parameters; overloads share a key.
+    by_short: HashMap<String, Vec<usize>>,
     files: Vec<String>,
     lines: Vec<LineRow>,
     little_endian: bool,
@@ -67,6 +162,11 @@ impl ElfInfo {
             .segments()
             .map(|s| (s.file_range().0 & !(PAGE - 1), s.address() & !(PAGE - 1)))
             .collect();
+        let image_end = file
+            .segments()
+            .map(|s| s.address().saturating_add(s.size()))
+            .max()
+            .unwrap_or(0);
         let mut syms = Vec::new();
         for sym in file.symbols().chain(file.dynamic_symbols()) {
             let func = match sym.kind() {
@@ -81,24 +181,21 @@ impl ElfInfo {
             if raw.is_empty() {
                 continue;
             }
-            let name = format!("{:#}", rustc_demangle::demangle(raw));
-            syms.push(Sym {
-                addr: sym.address(),
-                size: sym.size(),
-                name,
-                func,
-            });
+            syms.push(Sym::new(raw, sym.address(), sym.size(), func));
         }
+        syms.extend(plt_stubs(&file));
         syms.sort_by(|a, b| a.addr.cmp(&b.addr).then(b.size.cmp(&a.size)));
-        syms.dedup_by(|a, b| a.addr == b.addr && a.name == b.name);
-        let mut by_name = HashMap::new();
+        // By raw name: GCC's C1/C2 constructor and D1/D2 destructor aliases share one
+        // address and one demangled name, and each mangled name must still resolve.
+        syms.dedup_by(|a, b| a.addr == b.addr && a.raw() == b.raw());
+        let mut by_name: HashMap<String, Vec<usize>> = HashMap::new();
+        let mut by_short: HashMap<String, Vec<usize>> = HashMap::new();
         for (i, s) in syms.iter().enumerate() {
-            // Prefer the sized definition when a name appears more than once.
-            let keep = by_name
-                .get(&s.name)
-                .is_none_or(|&j: &usize| syms[j].size == 0 && s.size > 0);
-            if keep {
-                by_name.insert(s.name.clone(), i);
+            for key in std::iter::once(&s.name).chain(&s.mangled) {
+                by_name.entry(key.clone()).or_default().push(i);
+            }
+            if let Some(short) = &s.short {
+                by_short.entry(short.clone()).or_default().push(i);
             }
         }
         let little_endian = file.is_little_endian();
@@ -116,8 +213,10 @@ impl ElfInfo {
         Ok(Self {
             path: path.to_string(),
             segments,
+            image_end,
             syms,
             by_name,
+            by_short,
             files,
             lines,
             little_endian,
@@ -139,6 +238,24 @@ impl ElfInfo {
         None
     }
 
+    /// Highest link-time address at or below `addr` known to start an instruction: a
+    /// function symbol or a DWARF line-table row.
+    fn known_insn_start_at_or_before(&self, addr: u64) -> Option<u64> {
+        let idx = self.syms.partition_point(|s| s.addr <= addr);
+        let sym = self.syms[..idx]
+            .iter()
+            .rev()
+            .find(|s| s.func)
+            .map(|s| s.addr);
+        let idx = self.lines.partition_point(|r| r.addr <= addr);
+        let row = self.lines[..idx]
+            .iter()
+            .rev()
+            .find(|r| !r.end_sequence)
+            .map(|r| r.addr);
+        sym.max(row)
+    }
+
     /// `(file, line)` for a link-time address from the DWARF line table.
     fn line_at(&self, addr: u64) -> Option<(&str, u32)> {
         let idx = self.lines.partition_point(|r| r.addr <= addr);
@@ -147,6 +264,64 @@ impl ElfInfo {
             return None;
         }
         Some((self.files.get(row.file as usize)?.as_str(), row.line))
+    }
+
+    /// Index of the symbol named `name`: demangled, mangled, or a C++ name without
+    /// parameters when only one signature has it.
+    fn find_by_name(&self, name: &str) -> Result<Option<usize>> {
+        if let Some(ids) = self.by_name.get(name) {
+            return self.pick(name, ids).map(Some);
+        }
+        let Some(ids) = self.by_short.get(name) else {
+            return Ok(None);
+        };
+        let mut full: Vec<&str> = ids.iter().map(|&i| self.syms[i].name.as_str()).collect();
+        full.sort_unstable();
+        full.dedup();
+        match full[..] {
+            [one] => self.find_by_name(one),
+            _ => bail!(
+                "{name} is overloaded: {}; pass the full signature or the mangled name",
+                full.join(", ")
+            ),
+        }
+    }
+
+    /// One of the symbols named `name`: the one whose mangled name it is, else the sized
+    /// definition. A C++ signature at several addresses (a deleting and a complete
+    /// destructor) is ambiguous.
+    fn pick(&self, name: &str, ids: &[usize]) -> Result<usize> {
+        let exact: Vec<usize> = ids
+            .iter()
+            .copied()
+            .filter(|&i| self.syms[i].mangled.as_deref() == Some(name))
+            .collect();
+        let ids = if exact.is_empty() { ids } else { &exact[..] };
+        let mut addrs: Vec<u64> = ids.iter().map(|&i| self.syms[i].addr).collect();
+        addrs.dedup();
+        if exact.is_empty() && addrs.len() > 1 && ids.iter().all(|&i| self.syms[i].cpp) {
+            let at: Vec<String> = addrs
+                .iter()
+                .map(|&a| {
+                    let names: Vec<&str> = ids
+                        .iter()
+                        .filter(|&&i| self.syms[i].addr == a)
+                        .map(|&i| self.syms[i].raw())
+                        .collect();
+                    names.join(" = ")
+                })
+                .collect();
+            bail!(
+                "{name} is at {} addresses: {}; pass the mangled name",
+                addrs.len(),
+                at.join(", ")
+            );
+        }
+        Ok(ids
+            .iter()
+            .copied()
+            .find(|&i| self.syms[i].size > 0)
+            .unwrap_or(ids[0]))
     }
 
     /// Lowest statement address for `file:line`, matching the file by path suffix.
@@ -183,6 +358,83 @@ impl ElfInfo {
         let (_, vaddr) = self.segments.iter().find(|(off, _)| *off == offset)?;
         Some(start.wrapping_sub(*vaddr))
     }
+}
+
+/// One `name@plt` symbol per x86-64 PLT stub (`.plt`, `.plt.sec`, `.plt.got`): each stub's
+/// `jmp [rip+GOT]` names the import whose JUMP_SLOT/GLOB_DAT relocation fills that slot.
+/// `.plt` entry 0 (the lazy resolver) jumps through an unrelocated slot and stays unnamed.
+fn plt_stubs(file: &object::File<'_>) -> Vec<Sym> {
+    use iced_x86::{Decoder, DecoderOptions, FlowControl};
+    use object::elf::{R_X86_64_GLOB_DAT, R_X86_64_JUMP_SLOT};
+    use object::read::elf::SectionHeader;
+    use object::{ObjectSymbolTable, RelocationFlags, RelocationTarget};
+    let object::File::Elf64(elf) = file else {
+        return Vec::new();
+    };
+    if file.architecture() != object::Architecture::X86_64 {
+        return Vec::new();
+    }
+    let (Some(relocs), Some(dynsyms)) = (file.dynamic_relocations(), file.dynamic_symbol_table())
+    else {
+        return Vec::new();
+    };
+    let mut slots: HashMap<u64, String> = HashMap::new();
+    for (slot, reloc) in relocs {
+        let RelocationFlags::Elf { r_type } = reloc.flags() else {
+            continue;
+        };
+        let RelocationTarget::Symbol(idx) = reloc.target() else {
+            continue;
+        };
+        if r_type != R_X86_64_JUMP_SLOT && r_type != R_X86_64_GLOB_DAT {
+            continue;
+        }
+        if let Some(name) = dynsyms
+            .symbol_by_index(idx)
+            .ok()
+            .and_then(|s| s.name().ok().map(str::to_string))
+            .filter(|n| !n.is_empty())
+        {
+            slots.insert(slot, name);
+        }
+    }
+    let mut out = Vec::new();
+    for name in [".plt", ".plt.sec", ".plt.got"] {
+        let Some(section) = elf.section_by_name(name) else {
+            continue;
+        };
+        let Ok(bytes) = section.data() else { continue };
+        let base = section.address();
+        let entsize = match section.elf_section_header().sh_entsize(elf.endian()) {
+            n if n.is_power_of_two() => n,
+            _ => 16,
+        };
+        let mut decoder = Decoder::with_ip(64, bytes, base, DecoderOptions::NONE);
+        for insn in &mut decoder {
+            if insn.flow_control() != FlowControl::IndirectBranch
+                || !insn.is_ip_rel_memory_operand()
+            {
+                continue;
+            }
+            let Some(import) = slots.get(&insn.ip_rel_memory_address()) else {
+                continue;
+            };
+            let target = Sym::new(
+                import,
+                base + ((insn.ip() - base) & !(entsize - 1)),
+                entsize,
+                true,
+            );
+            out.push(Sym {
+                name: format!("{}@plt", target.name),
+                mangled: target.mangled.map(|m| format!("{m}@plt")),
+                short: None,
+                cpp: false,
+                ..target
+            });
+        }
+    }
+    out
 }
 
 fn read_line_table(
@@ -281,6 +533,7 @@ type Stamp = (u64, Option<SystemTime>);
 #[derive(Default)]
 pub struct SymbolCache {
     files: HashMap<String, (Stamp, Option<Arc<ElfInfo>>)>,
+    perf_maps: HashMap<i32, PerfMapFile>,
 }
 
 impl SymbolCache {
@@ -308,8 +561,77 @@ impl SymbolCache {
         info
     }
 
-    /// Resolver for one process from its current memory regions.
-    pub fn resolver(&mut self, regions: &[MemRegion], main_binary: Option<&str>) -> Resolver {
+    /// Forgets what was read of `pid`'s perf map: the process is gone or the pid is new.
+    pub fn forget_process(&mut self, pid: i32) {
+        self.perf_maps.remove(&pid);
+    }
+
+    /// The perf map of `pid`, re-read when its size or mtime changed: from where the last
+    /// read stopped when the file only grew, else from the start. The path is opened
+    /// through `/proc/<pid>/root` so it is the target's `/tmp`, without following a final
+    /// symlink and only as a regular file.
+    fn perf_map(&mut self, pid: i32) -> Option<PerfMap> {
+        let path = format!("/tmp/perf-{pid}.map");
+        let opened = fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+            .open(format!("/proc/{pid}/root{path}"))
+            .and_then(|f| Ok((f.metadata()?, f)));
+        let (meta, mut file) = match opened {
+            Ok((meta, file)) if meta.is_file() => (meta, file),
+            _ => {
+                self.perf_maps.remove(&pid);
+                return None;
+            }
+        };
+        let state = self.perf_maps.entry(pid).or_default();
+        let stamp: Stamp = (meta.len(), meta.modified().ok());
+        if state.stamp != Some(stamp) {
+            if !state.only_grew(&mut file, &meta) {
+                *state = PerfMapFile {
+                    ino: meta.ino(),
+                    ..PerfMapFile::default()
+                };
+            }
+            state.stamp = Some(stamp);
+            let want = meta
+                .len()
+                .min(MAX_PERF_MAP_BYTES)
+                .saturating_sub(state.read_to)
+                .min(MAX_PERF_MAP_READ);
+            let tail = read_at(&mut file, state.read_to, want).unwrap_or_default();
+            // A partial last line waits for its newline, unless a full read has none.
+            let complete = match tail.iter().rposition(|&b| b == b'\n') {
+                Some(i) => i + 1,
+                None if tail.len() as u64 == MAX_PERF_MAP_READ => tail.len(),
+                None => 0,
+            };
+            Arc::make_mut(&mut state.entries).add_lines(&tail[..complete]);
+            state.read_to += complete as u64;
+            if state.prefix.len() < PERF_MAP_PREFIX && state.read_to > state.prefix.len() as u64 {
+                let len = state.read_to.min(PERF_MAP_PREFIX as u64);
+                state.prefix = read_at(&mut file, 0, len).unwrap_or_default();
+            }
+            if want == MAX_PERF_MAP_READ {
+                // More may follow this read; a partial line waits for the next change.
+                state.stamp = None;
+            }
+        }
+        Some(PerfMap {
+            path,
+            bytes: state.read_to,
+            truncated: state.entries.truncated || meta.len() > MAX_PERF_MAP_BYTES,
+            entries: state.entries.clone(),
+        })
+    }
+
+    /// Resolver for process `pid` from its current memory regions.
+    pub fn resolver(
+        &mut self,
+        pid: i32,
+        regions: &[MemRegion],
+        main_binary: Option<&str>,
+    ) -> Resolver {
         let main = main_binary.and_then(|b| fs::canonicalize(b).ok());
         let mut modules: Vec<Module> = Vec::new();
         for r in regions {
@@ -336,9 +658,196 @@ impl SymbolCache {
                 is_main,
             });
         }
+        extend_to_image_end(&mut modules);
         // Main program first so bare names resolve there before libc.
         modules.sort_by_key(|m| !m.is_main);
-        Resolver { modules }
+        Resolver {
+            modules,
+            perf_map: self.perf_map(pid),
+        }
+    }
+}
+
+/// Bytes from the start of a perf map kept to tell an append from a rewrite.
+const PERF_MAP_PREFIX: usize = 256;
+
+/// Read position in one target's perf map file.
+#[derive(Default)]
+struct PerfMapFile {
+    ino: u64,
+    stamp: Option<Stamp>,
+    read_to: u64,
+    prefix: Vec<u8>,
+    entries: Arc<PerfMapEntries>,
+}
+
+impl PerfMapFile {
+    /// Whether the file is the one read so far with bytes appended: same inode, still
+    /// as long, a newline where the last read stopped and the same first bytes. A
+    /// rewrite in place (`O_TRUNC`, then write) fails one of these.
+    fn only_grew(&self, file: &mut fs::File, meta: &fs::Metadata) -> bool {
+        if meta.ino() != self.ino || meta.len() < self.read_to {
+            return false;
+        }
+        if self.read_to == 0 {
+            return true;
+        }
+        read_at(file, self.read_to - 1, 1).as_deref() == Some(b"\n")
+            && read_at(file, 0, self.prefix.len() as u64).as_deref() == Some(&self.prefix[..])
+    }
+}
+
+/// Up to `len` bytes of `file` from `offset`.
+fn read_at(file: &mut fs::File, offset: u64, len: u64) -> Option<Vec<u8>> {
+    file.seek(SeekFrom::Start(offset)).ok()?;
+    let mut buf = Vec::new();
+    file.take(len).read_to_end(&mut buf).ok()?;
+    Some(buf)
+}
+
+/// A perf map as of one resolver.
+struct PerfMap {
+    path: String,
+    bytes: u64,
+    truncated: bool,
+    entries: Arc<PerfMapEntries>,
+}
+
+/// One perf map range; `seq` orders entries by when they were added.
+#[derive(Debug, Clone)]
+struct PerfEntry {
+    end: u64,
+    name: String,
+    seq: u64,
+}
+
+/// JIT code ranges from perf map lines `START SIZE name` (hex, perf's `jit-interface.txt`).
+/// Ranges never overlap: a later line replaces every earlier one it overlaps, as JITs
+/// reuse addresses.
+#[derive(Debug, Default, Clone)]
+struct PerfMapEntries {
+    by_start: BTreeMap<u64, PerfEntry>,
+    added: u64,
+    /// An entry was dropped at `MAX_PERF_MAP_ENTRIES`.
+    truncated: bool,
+}
+
+impl PerfMapEntries {
+    fn add_lines(&mut self, text: &[u8]) {
+        for line in text.split(|&b| b == b'\n') {
+            if let Some((start, end, name)) = parse_perf_map_line(line) {
+                self.insert(start, end, name);
+            }
+        }
+    }
+
+    fn insert(&mut self, start: u64, end: u64, name: String) {
+        let overlapped: Vec<u64> = self
+            .by_start
+            .range(..end)
+            .rev()
+            .take_while(|(_, e)| e.end > start)
+            .map(|(&s, _)| s)
+            .collect();
+        for s in overlapped {
+            self.by_start.remove(&s);
+        }
+        if self.by_start.len() >= MAX_PERF_MAP_ENTRIES {
+            self.truncated = true;
+            return;
+        }
+        self.added += 1;
+        let seq = self.added;
+        self.by_start.insert(start, PerfEntry { end, name, seq });
+    }
+
+    /// Start, end and name of the range covering `addr`.
+    fn at(&self, addr: u64) -> Option<(u64, u64, &str)> {
+        let (&start, e) = self.by_start.range(..=addr).next_back()?;
+        (addr < e.end).then_some((start, e.end, e.name.as_str()))
+    }
+
+    /// Start of the most recently added entry named `name`.
+    fn start_of(&self, name: &str) -> Option<u64> {
+        self.by_start
+            .iter()
+            .filter(|(_, e)| e.name == name)
+            .max_by_key(|(_, e)| e.seq)
+            .map(|(&s, _)| s)
+    }
+}
+
+/// Unicode format characters (category Cf: bidi overrides, zero-width marks) that would
+/// let a target-written name display as something else.
+fn is_format_char(c: char) -> bool {
+    matches!(
+        c as u32,
+        0xad | 0x600..=0x605
+            | 0x61c
+            | 0x6dd
+            | 0x70f
+            | 0x890..=0x891
+            | 0x8e2
+            | 0x180e
+            | 0x200b..=0x200f
+            | 0x202a..=0x202e
+            | 0x2060..=0x2064
+            | 0x2066..=0x206f
+            | 0xfeff
+            | 0xfff9..=0xfffb
+            | 0x110bd
+            | 0x110cd
+            | 0x13430..=0x1343f
+            | 0x1bca0..=0x1bca3
+            | 0x1d173..=0x1d17a
+            | 0xe0001
+            | 0xe0020..=0xe007f
+    )
+}
+
+/// `7f00a000 2a jit_answer` -> `(start, end, name)`; `None` for a malformed line. In the
+/// name, control characters become `?`, format characters are dropped, and it is cut to
+/// `MAX_PERF_NAME_CHARS`.
+fn parse_perf_map_line(line: &[u8]) -> Option<(u64, u64, String)> {
+    let line = String::from_utf8_lossy(line);
+    let (start, rest) = line.trim().split_once(' ')?;
+    let (size, name) = rest.trim_start().split_once(' ')?;
+    let hex = |s: &str| {
+        let digits = s.strip_prefix("0x").unwrap_or(s);
+        if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return None;
+        }
+        u64::from_str_radix(digits, 16).ok()
+    };
+    let start = hex(start)?;
+    let end = start.checked_add(hex(size)?)?;
+    if end == start {
+        return None;
+    }
+    let name: String = name
+        .chars()
+        .filter(|&c| !is_format_char(c))
+        .take(MAX_PERF_NAME_CHARS)
+        .map(|c| if c.is_control() { '?' } else { c })
+        .collect();
+    let name = name.trim();
+    (!name.is_empty()).then(|| (start, end, name.to_string()))
+}
+
+/// Grow each module over its anonymous `.bss` tail, up to its last PT_LOAD's `memsz`
+/// and never into the next module.
+fn extend_to_image_end(modules: &mut [Module]) {
+    let mut starts: Vec<u64> = modules.iter().map(|m| m.start).collect();
+    starts.sort_unstable();
+    for m in modules.iter_mut() {
+        let Some(bias) = m.bias else { continue };
+        let next_start = starts
+            .iter()
+            .copied()
+            .find(|&s| s > m.start)
+            .unwrap_or(u64::MAX);
+        let image_end = bias.wrapping_add(m.info.image_end).min(next_start);
+        m.end = m.end.max(image_end);
     }
 }
 
@@ -365,10 +874,13 @@ pub struct Location {
     pub file: Option<String>,
     pub line: Option<u32>,
     pub module: String,
+    /// The raw ELF name when `symbol` is demangled.
+    pub mangled: Option<String>,
 }
 
 impl Location {
-    /// `array_extend_impl+0x55 (py/objarray.c:130)`, or the module and offset.
+    /// `array_extend_impl+0x55 (py/objarray.c:130)`, or the module and offset. Names from
+    /// the target-written perf map end in ` [perf-map]`.
     pub fn label(&self) -> String {
         let mut s = match &self.symbol {
             Some(sym) if self.offset == 0 => sym.clone(),
@@ -378,11 +890,14 @@ impl Location {
         if let (Some(file), Some(line)) = (&self.file, self.line) {
             s.push_str(&format!(" ({}:{line})", short_path(file)));
         }
+        if self.module == PERF_MAP_MODULE {
+            s.push_str(" [perf-map]");
+        }
         s
     }
 
     pub fn to_json(&self) -> Value {
-        json!({
+        let mut v = json!({
             "addr": self.addr,
             "addr_hex": format!("0x{:x}", self.addr),
             "label": self.label(),
@@ -391,7 +906,11 @@ impl Location {
             "file": self.file,
             "line": self.line,
             "module": self.module,
-        })
+        });
+        if let Some(mangled) = &self.mangled {
+            v["mangled"] = json!(mangled);
+        }
+        v
     }
 }
 
@@ -425,6 +944,7 @@ pub enum CfaReg {
 
 pub struct Resolver {
     modules: Vec<Module>,
+    perf_map: Option<PerfMap>,
 }
 
 impl Resolver {
@@ -434,13 +954,32 @@ impl Resolver {
             .find(|m| addr >= m.start && addr < m.end)
     }
 
+    /// Perf map range covering `addr` outside every module: start, end and name.
+    fn perf_map_at(&self, addr: u64) -> Option<(u64, u64, &str)> {
+        if self.module_at(addr).is_some() {
+            return None;
+        }
+        self.perf_map.as_ref()?.entries.at(addr)
+    }
+
     /// Runtime address → symbol, offset and source line.
     pub fn locate(&self, addr: u64) -> Option<Location> {
-        let m = self.module_at(addr)?;
+        let Some(m) = self.module_at(addr) else {
+            let (start, _, name) = self.perf_map_at(addr)?;
+            return Some(Location {
+                addr,
+                symbol: Some(name.to_string()),
+                offset: addr - start,
+                file: None,
+                line: None,
+                module: PERF_MAP_MODULE.to_string(),
+                mangled: None,
+            });
+        };
         let rel = addr.wrapping_sub(m.bias());
-        let (symbol, offset) = match m.info.symbol_at(rel) {
-            Some((s, off)) => (Some(s.name.clone()), off),
-            None => (None, addr - m.start),
+        let (symbol, mangled, offset) = match m.info.symbol_at(rel) {
+            Some((s, off)) => (Some(s.name.clone()), s.mangled.clone(), off),
+            None => (None, None, addr - m.start),
         };
         let (file, line) = match m.info.line_at(rel) {
             Some((f, l)) => (Some(f.to_string()), Some(l)),
@@ -453,7 +992,45 @@ impl Resolver {
             file,
             line,
             module: m.info.path.clone(),
+            mangled,
         })
+    }
+
+    /// Runtime start and size of the sized function symbol covering `addr`.
+    pub fn function_bounds(&self, addr: u64) -> Option<(u64, u64)> {
+        let m = self.module_at(addr)?;
+        let (sym, offset) = m.info.symbol_at(addr.wrapping_sub(m.bias()))?;
+        (sym.func && sym.size > 0).then(|| (addr - offset, sym.size))
+    }
+
+    /// Highest runtime address at or below `addr` known to start an instruction (a
+    /// function symbol or a DWARF line-table row of its module).
+    pub fn known_insn_start_at_or_before(&self, addr: u64) -> Option<u64> {
+        let m = self.module_at(addr)?;
+        let rel = m
+            .info
+            .known_insn_start_at_or_before(addr.wrapping_sub(m.bias()))?;
+        Some(rel.wrapping_add(m.bias()))
+    }
+
+    /// Location of backtrace frame `depth` at `pc`. A caller frame's pc is a return
+    /// address, past the call: after a call to a noreturn function it is already the next
+    /// function (or no symbol), and its line can be the next statement. So symbol, file and
+    /// line come from the call itself (pc - 1), and the offset is that of pc.
+    ///
+    /// A frame interrupted by a signal holds the faulting pc, not a return address, and
+    /// must not get pc - 1 if the unwinder ever produces one.
+    pub fn locate_frame(&self, pc: u64, depth: usize) -> Option<Location> {
+        if depth > 0 {
+            if let Some(call) = self.locate(pc.saturating_sub(1)) {
+                return Some(Location {
+                    addr: pc,
+                    offset: call.offset + 1,
+                    ..call
+                });
+            }
+        }
+        self.locate(pc)
     }
 
     /// Label for `addr`, or `None` outside every mapped file.
@@ -464,7 +1041,8 @@ impl Resolver {
     /// Address expression → runtime address.
     ///
     /// Accepts a JSON integer, or a string: decimal, `0x` hex, `symbol`, `symbol+off`,
-    /// `symbol-off`, `module!symbol`, or `file:line`.
+    /// `symbol-off`, `module!symbol`, or `file:line`. A C++ symbol is its full signature,
+    /// its mangled name, or its name without parameters when that is not overloaded.
     pub fn resolve(&self, v: &Value) -> Result<u64> {
         if let Some(n) = v.as_u64() {
             return Ok(n);
@@ -473,6 +1051,13 @@ impl Resolver {
             .as_str()
             .ok_or_else(|| anyhow!("address must be an integer or a string"))?;
         self.resolve_str(s)
+    }
+
+    /// Whether any loaded module defines the symbol `name` (exact match).
+    pub fn has_symbol(&self, name: &str) -> bool {
+        self.modules
+            .iter()
+            .any(|m| m.info.by_name.contains_key(name))
     }
 
     pub fn resolve_str(&self, raw: &str) -> Result<u64> {
@@ -493,22 +1078,47 @@ impl Resolver {
         }
         let (base, delta) = split_offset(s)?;
         let (module_filter, name) = match base.split_once('!') {
-            Some((m, n)) => (Some(m), n),
-            None => (None, base),
+            // `operator!` / `operator!=` are names, not a module prefix.
+            Some((m, n)) if !m.ends_with("operator") => (Some(m), n),
+            _ => (None, base),
         };
+        if module_filter == Some("perf-map") {
+            return Ok(self.perf_map_start(name)?.wrapping_add_signed(delta));
+        }
         for m in &self.modules {
             if module_filter.is_some_and(|f| basename(&m.info.path) != f) {
                 continue;
             }
-            if let Some(&i) = m.info.by_name.get(name) {
+            if let Some(i) = m.info.find_by_name(name)? {
                 let addr = m.info.syms[i].addr.wrapping_add(m.bias());
                 return Ok(addr.wrapping_add_signed(delta));
             }
         }
-        bail!("unknown symbol `{name}`; use lookup_symbol to search, or pass an address")
+        bail!(
+            "unknown symbol `{name}`; use lookup_symbol to search, pass an address, \
+             or a register expression like $rsp+0x20"
+        )
     }
 
-    /// Symbols whose name contains `needle`, main program first (at most `limit`).
+    /// Start of the perf map entry `name`, only outside every module: the target writes
+    /// the perf map, so it never names code a module already covers.
+    fn perf_map_start(&self, name: &str) -> Result<u64> {
+        let start = self
+            .perf_map
+            .as_ref()
+            .and_then(|p| p.entries.start_of(name))
+            .ok_or_else(|| anyhow!("no perf map entry `{name}` in /tmp/perf-<pid>.map"))?;
+        if let Some(m) = self.module_at(start) {
+            bail!(
+                "perf map entry `{name}` at 0x{start:x} lies inside {}; perf map names                  only cover code outside mapped files",
+                m.info.path
+            );
+        }
+        Ok(start)
+    }
+
+    /// Symbols whose demangled or mangled name contains `needle`, main program first (at
+    /// most `limit`).
     pub fn search(&self, needle: &str, limit: usize) -> Vec<Value> {
         let mut out = Vec::new();
         for m in &self.modules {
@@ -516,20 +1126,60 @@ impl Resolver {
                 if out.len() >= limit {
                     return out;
                 }
-                if s.name.contains(needle) {
+                if s.name.contains(needle) || s.mangled.as_ref().is_some_and(|r| r.contains(needle))
+                {
                     let addr = s.addr.wrapping_add(m.bias());
-                    out.push(json!({
+                    let mut row = json!({
                         "name": s.name,
                         "addr": addr,
                         "addr_hex": format!("0x{addr:x}"),
                         "size": s.size,
                         "kind": if s.func { "function" } else { "data" },
                         "module": basename(&m.info.path),
-                    }));
+                    });
+                    if let Some(mangled) = &s.mangled {
+                        row["mangled"] = json!(mangled);
+                    }
+                    out.push(row);
                 }
             }
         }
+        let jit = self.perf_map.iter().flat_map(|p| p.entries.by_start.iter());
+        for (&start, e) in jit {
+            if out.len() >= limit {
+                break;
+            }
+            if e.name.contains(needle) {
+                out.push(json!({
+                    "name": format!("perf-map!{}", e.name),
+                    "addr": start,
+                    "addr_hex": format!("0x{start:x}"),
+                    "size": e.end - start,
+                    "kind": "function",
+                    "module": PERF_MAP_MODULE,
+                }));
+            }
+        }
         out
+    }
+
+    /// `{path, entries, bytes, truncated}` of the target's perf map, `None` when it has
+    /// none.
+    pub fn perf_map_summary(&self) -> Option<Value> {
+        let p = self.perf_map.as_ref()?;
+        Some(json!({
+            "path": p.path,
+            "entries": p.entries.by_start.len(),
+            "bytes": p.bytes,
+            "truncated": p.truncated,
+        }))
+    }
+
+    /// Number of perf map entries starting in `[start, end)`.
+    pub fn perf_map_entries_in(&self, start: u64, end: u64) -> usize {
+        self.perf_map
+            .as_ref()
+            .map_or(0, |p| p.entries.by_start.range(start..end).count())
     }
 
     /// Call-frame rule for `pc` from the owning module's `.eh_frame`.
@@ -620,17 +1270,19 @@ fn split_file_line(s: &str) -> Option<(&str, u32)> {
 
 /// `name+0x10` / `name-8` / `name` → `(name, signed delta)`.
 fn split_offset(s: &str) -> Result<(&str, i64)> {
-    // A Rust path or C++ name can hold `-` in generics; only split on the last +/-.
+    // Only a number after the last +/- is an offset: `operator+`, `operator-=` and
+    // `operator->` are C++ names.
     let Some(pos) = s.rfind(['+', '-']) else {
+        return Ok((s, 0));
+    };
+    let (name, rest) = s.split_at(pos);
+    let Some(n) = parse_number(rest[1..].trim()) else {
         return Ok((s, 0));
     };
     if pos == 0 {
         bail!("address `{s}` has no symbol before the offset");
     }
-    let (name, rest) = s.split_at(pos);
     let sign = if rest.starts_with('-') { -1 } else { 1 };
-    let n = parse_number(rest[1..].trim())
-        .ok_or_else(|| anyhow!("bad offset `{}` in `{s}`", &rest[1..]))?;
     Ok((
         name.trim(),
         sign * i64::try_from(n).context("offset too large")?,
@@ -659,6 +1311,154 @@ mod tests {
     }
 
     #[test]
+    fn split_offset_keeps_cpp_operator_names() {
+        assert_eq!(split_offset("operator+").unwrap(), ("operator+", 0));
+        assert_eq!(
+            split_offset("operator+(A const&, A const&)+0x8").unwrap(),
+            ("operator+(A const&, A const&)", 8)
+        );
+        assert_eq!(
+            split_offset("ns::V::operator-=(int)").unwrap(),
+            ("ns::V::operator-=(int)", 0)
+        );
+        assert_eq!(
+            split_offset("ns::V::operator->()-4").unwrap(),
+            ("ns::V::operator->()", -4)
+        );
+        assert_eq!(split_offset("operator-").unwrap(), ("operator-", 0));
+    }
+
+    #[test]
+    fn cpp_and_rust_names_demangle() {
+        let names = |raw: &str| {
+            let s = Sym::new(raw, 0x1000, 8, true);
+            (s.name, s.mangled, s.short, s.cpp)
+        };
+        let poke = "_ZN2ns6Widget4pokeEi";
+        assert_eq!(
+            names(poke),
+            (
+                "ns::Widget::poke(int)".to_string(),
+                Some(poke.to_string()),
+                Some("ns::Widget::poke".to_string()),
+                true
+            )
+        );
+        // A const lambda call operator: the short form drops the qualifier.
+        let (name, _, short, _) = names("_ZZ4mainENKUliE_clEi");
+        assert_eq!(name, "main::{lambda(int)#1}::operator()(int) const");
+        assert_eq!(short.as_deref(), Some("main::{lambda(int)#1}::operator()"));
+        // A clone keeps its full name but no short one.
+        let (name, _, short, _) = names("_ZN2ns1fEi.cold");
+        assert_eq!(name, "ns::f(int) [clone .cold]");
+        assert_eq!(short, None);
+        let (name, mangled, short, cpp) = names("_ZN4core3ptr13drop_in_place17h0123456789abcdefE");
+        assert_eq!(name, "core::ptr::drop_in_place");
+        assert!(mangled.is_some() && short.is_none() && !cpp);
+        assert_eq!(names("main"), ("main".to_string(), None, None, false));
+        // Mach-O's extra underscore is not an ELF C++ name.
+        assert_eq!(names("__Z1fv").0, "__Z1fv");
+    }
+
+    const CPP_ALIAS_FIXTURE: &str = r#"#include <cstdio>
+#include <stdexcept>
+namespace ns {
+struct Widget {
+    int n;
+    Widget();
+    explicit Widget(int);
+    virtual ~Widget();
+    int operator()(int) const;
+};
+__attribute__((noinline)) Widget::Widget() : n(0) {}
+__attribute__((noinline)) Widget::Widget(int v) : n(v) {}
+__attribute__((noinline)) Widget::~Widget() { std::puts("bye"); }
+__attribute__((noinline)) int Widget::operator()(int x) const { return n + x; }
+__attribute__((noinline)) int checked(int x) {
+    if (__builtin_expect(x < 0, 0)) {
+        std::fprintf(stderr, "negative %d\n", x);
+        throw std::runtime_error("neg");
+    }
+    return x * 2;
+}
+}
+int main(int argc, char **) {
+    ns::Widget w(argc), u;
+    ns::Widget *heap = new ns::Widget(3);
+    delete heap;
+    return w(1) + u.n + ns::checked(argc);
+}
+"#;
+
+    /// Needs g++ (run inside the Docker test container).
+    #[test]
+    fn cpp_ctor_aliases_dtor_variants_and_clones_resolve() {
+        let dir = crate::review::test_support::scratch("cpp-aliases");
+        fs::write(dir.join("a.cpp"), CPP_ALIAS_FIXTURE).unwrap();
+        for opt in ["-O0", "-O2"] {
+            let out = dir.join(format!("a{opt}"));
+            let status = std::process::Command::new("g++")
+                .args([opt, "-g", "-o"])
+                .arg(&out)
+                .arg("a.cpp")
+                .current_dir(&dir)
+                .status()
+                .expect("g++ available");
+            assert!(status.success(), "{opt}: build failed");
+            let path = out.to_string_lossy();
+            let info = Arc::new(ElfInfo::parse(&path, &fs::read(&out).unwrap()).unwrap());
+            let r = Resolver {
+                modules: vec![Module {
+                    info: info.clone(),
+                    bias: Some(0),
+                    start: 0,
+                    end: u64::MAX,
+                    is_main: true,
+                }],
+                perf_map: None,
+            };
+            let at = |q: &str| {
+                r.resolve_str(q)
+                    .unwrap_or_else(|e| panic!("{opt} {q}: {e:#}"))
+            };
+            // GCC emits C1 (complete) and C2 (base) as aliases: both mangled names resolve.
+            assert_eq!(at("_ZN2ns6WidgetC1Ev"), at("_ZN2ns6WidgetC2Ev"), "{opt}");
+            assert_eq!(at("_ZN2ns6WidgetC1Ei"), at("_ZN2ns6WidgetC2Ei"), "{opt}");
+            assert_eq!(at("_ZN2ns6WidgetD1Ev"), at("_ZN2ns6WidgetD2Ev"), "{opt}");
+            assert_eq!(at("ns::Widget::Widget()"), at("_ZN2ns6WidgetC1Ev"), "{opt}");
+            assert_ne!(at("_ZN2ns6WidgetD0Ev"), at("_ZN2ns6WidgetD1Ev"), "{opt}");
+            // The deleting (D0) and complete (D1) destructor share one signature.
+            let err = r.resolve_str("ns::Widget::~Widget()").unwrap_err();
+            let err = format!("{err:#}");
+            assert!(
+                err.contains("is at 2 addresses")
+                    && err.contains("_ZN2ns6WidgetD0Ev")
+                    && err.contains("_ZN2ns6WidgetD1Ev"),
+                "{opt}: {err}"
+            );
+            let err = format!("{:#}", r.resolve_str("ns::Widget::Widget").unwrap_err());
+            assert!(err.contains("is overloaded"), "{opt}: {err}");
+            assert_eq!(
+                at("ns::Widget::operator()"),
+                at("ns::Widget::operator()(int) const"),
+                "{opt}"
+            );
+            // At -O2 the throw path moves to a `.cold` clone, which must not make the
+            // short name ambiguous.
+            assert_eq!(at("ns::checked"), at("ns::checked(int)"), "{opt}");
+            if opt == "-O2" {
+                let cold = info
+                    .syms
+                    .iter()
+                    .find(|s| s.name == "ns::checked(int) [clone .cold]")
+                    .unwrap_or_else(|| panic!("no .cold clone: {:?}", info.syms));
+                assert_eq!(at(&cold.name), at("_ZN2ns7checkedEi.cold"));
+                assert_ne!(at(&cold.name), at("ns::checked"));
+            }
+        }
+    }
+
+    #[test]
     fn labels_shorten_paths_and_hide_zero_offsets() {
         let loc = Location {
             addr: 0x1000,
@@ -667,6 +1467,7 @@ mod tests {
             file: Some("/workspace/projects/p/py/objarray.c".into()),
             line: Some(130),
             module: "/x/micropython".into(),
+            mangled: None,
         };
         assert_eq!(loc.label(), "array_extend_impl+0x55 (p/py/objarray.c:130)");
         let at_start = Location {
@@ -685,6 +1486,179 @@ mod tests {
             "/usr/include/stdio.h"
         );
         assert_eq!(join_dwarf_path("/src", "", "/abs/x.c"), "/abs/x.c");
+    }
+
+    /// Needs gcc (run inside the Docker test container).
+    #[test]
+    fn plt_stubs_are_named_in_lazy_ibt_and_bind_now_layouts() {
+        let dir = crate::review::test_support::scratch("plt-stubs");
+        // `puts` is both called and address-taken, so ld routes its call through `.plt.got`.
+        let src = "#include <stdio.h>\n#include <sys/wait.h>\n#include <unistd.h>\n\
+            int (*volatile take)(const char *);\n\
+            int main(void) { pid_t p = fork(); if (!p) _exit(0); waitpid(p, 0, 0);\n\
+            take = puts; puts(\"x\"); return take(\"y\") < 0; }\n";
+        fs::write(dir.join("p.c"), src).unwrap();
+        // Debian's crt objects lack the IBT note, so `-z ibtplt` forces the `.plt.sec` layout.
+        let layouts: [(&str, &[&str], &str); 4] = [
+            ("lazy", &["-fcf-protection=none"], ".plt"),
+            ("ibt", &["-fcf-protection", "-Wl,-z,ibtplt"], ".plt.sec"),
+            ("now", &["-fcf-protection=none", "-Wl,-z,now"], ".plt"),
+            (
+                "ibt-now",
+                &["-fcf-protection", "-Wl,-z,ibtplt,-z,now"],
+                ".plt.sec",
+            ),
+        ];
+        for (out, flags, stub_section) in layouts {
+            let status = std::process::Command::new("gcc")
+                .args(["-O0", "-o", out, "p.c"])
+                .args(flags)
+                .current_dir(&dir)
+                .status()
+                .expect("gcc available");
+            assert!(status.success(), "{out}: build failed");
+            let data = fs::read(dir.join(out)).unwrap();
+            let file = object::File::parse(&*data).unwrap();
+            let range = |name: &str| {
+                let s = file
+                    .section_by_name(name)
+                    .unwrap_or_else(|| panic!("{out}: no {name}"));
+                s.address()..s.address() + s.size()
+            };
+            let (stubs, got) = (range(stub_section), range(".plt.got"));
+            let info = ElfInfo::parse(out, &data).unwrap();
+            for name in ["fork@plt", "_exit@plt", "waitpid@plt", "puts@plt"] {
+                let i = info
+                    .find_by_name(name)
+                    .unwrap()
+                    .unwrap_or_else(|| panic!("{out}: no {name}"));
+                let stub = &info.syms[i];
+                let home = if name == "puts@plt" { &got } else { &stubs };
+                assert!(home.contains(&stub.addr), "{out}: {name} {stub:?}");
+                let (hit, off) = info.symbol_at(stub.addr + 4).unwrap();
+                assert_eq!((hit.name.as_str(), off), (name, 4), "{out}");
+            }
+            assert!(!info.by_name.contains_key("fork"), "{out}");
+            // `.plt` entry 0 is the lazy resolver, not an import.
+            if let Some(plt) = file.section_by_name(".plt") {
+                let plt0 = info.symbol_at(plt.address());
+                assert!(plt0.is_none(), "{out}: {plt0:?}");
+            }
+        }
+    }
+
+    fn perf_entries(text: &str) -> PerfMapEntries {
+        let mut entries = PerfMapEntries::default();
+        entries.add_lines(text.as_bytes());
+        entries
+    }
+
+    #[test]
+    fn perf_map_lines_parse_and_skip_malformed_ones() {
+        let e = perf_entries(
+            "1000 10 jit_answer\n\
+             0x2000 0x8 py::f:/app/x.py\n\
+             3000 20 LuaJIT trace 15\n\
+             zz 10 bad_start\n\
+             4000 0 empty\n\
+             5000 10\n\
+             6000 -1 negative\n\
+             ffffffffffffffff 2 wraps\n\
+             7000 10 a\u{7}bell\n\
+             8000 10 ad\u{202e}min\u{200b}_x\n\
+             9000 10 \u{feff}\n",
+        );
+        assert_eq!(e.at(0x1000), Some((0x1000, 0x1010, "jit_answer")));
+        assert_eq!(e.at(0x100f).map(|r| r.2), Some("jit_answer"));
+        assert_eq!(e.at(0x1010), None);
+        assert_eq!(e.at(0x2004).map(|r| r.2), Some("py::f:/app/x.py"));
+        assert_eq!(e.at(0x3001).map(|r| r.2), Some("LuaJIT trace 15"));
+        assert_eq!(e.at(0x7000).map(|r| r.2), Some("a?bell"));
+        assert_eq!(e.at(0x8000).map(|r| r.2), Some("admin_x"));
+        assert_eq!(
+            e.at(0x9000),
+            None,
+            "a name of format characters only is empty"
+        );
+        assert_eq!(e.by_start.len(), 5, "{e:?}");
+        let long = perf_entries(&format!("1000 1 {}\n", "n".repeat(5000)));
+        assert_eq!(long.at(0x1000).unwrap().2.len(), MAX_PERF_NAME_CHARS);
+    }
+
+    #[test]
+    fn later_perf_map_entries_replace_the_ranges_they_overlap() {
+        let e = perf_entries(
+            "1000 100 old_a\n1100 100 old_b\n1300 10 keep\n10f0 20 new\n1000 8 newest\n",
+        );
+        assert_eq!(e.at(0x1000).map(|r| r.2), Some("newest"));
+        assert_eq!(e.at(0x1010), None, "old_a was replaced: {e:?}");
+        assert_eq!(e.at(0x1100).map(|r| r.2), Some("new"));
+        assert_eq!(e.at(0x1150), None, "old_b was replaced: {e:?}");
+        assert_eq!(e.at(0x1305).map(|r| r.2), Some("keep"));
+        assert_eq!(e.start_of("new"), Some(0x10f0));
+    }
+
+    #[test]
+    fn a_repeated_perf_map_name_resolves_to_its_latest_entry() {
+        let e = perf_entries("5000 10 trace\n1000 10 trace\n9000 10 other\n");
+        assert_eq!(e.start_of("trace"), Some(0x1000));
+        let e = perf_entries("1000 10 trace\n5000 10 trace\n");
+        assert_eq!(e.start_of("trace"), Some(0x5000));
+    }
+
+    /// Writes `text` over `path` in place (same inode), as `jcmd Compiler.perfmap` does.
+    fn rewrite_in_place(path: &str, text: &str) {
+        let mut f = fs::OpenOptions::new()
+            .write(true)
+            .truncate(true)
+            .open(path)
+            .unwrap();
+        std::io::Write::write_all(&mut f, text.as_bytes()).unwrap();
+    }
+
+    fn perf_names(map: &PerfMap) -> Vec<&str> {
+        map.entries
+            .by_start
+            .values()
+            .map(|e| e.name.as_str())
+            .collect()
+    }
+
+    #[test]
+    fn perf_map_file_is_read_incrementally_and_waits_for_a_partial_line() {
+        let pid = std::process::id() as i32;
+        let path = format!("/tmp/perf-{pid}.map");
+        fs::write(&path, "1000 10 first\n2000 10 sec").unwrap();
+        let mut cache = SymbolCache::default();
+        let map = cache.perf_map(pid).expect("perf map read");
+        assert_eq!(map.path, path);
+        assert_eq!(map.entries.by_start.len(), 1);
+        assert_eq!(map.bytes, "1000 10 first\n".len() as u64);
+        let mut f = fs::OpenOptions::new().append(true).open(&path).unwrap();
+        std::io::Write::write_all(&mut f, b"ond\n").unwrap();
+        drop(f);
+        let map = cache.perf_map(pid).unwrap();
+        assert_eq!(map.entries.at(0x2000).map(|r| r.2), Some("second"));
+        fs::remove_file(&path).unwrap();
+        fs::write(&path, "3000 10 rewritten\n").unwrap();
+        let map = cache.perf_map(pid).unwrap();
+        assert_eq!(map.entries.by_start.len(), 1, "{:?}", map.entries);
+        assert_eq!(map.entries.at(0x3000).map(|r| r.2), Some("rewritten"));
+
+        // Rewritten in place and longer than what was read: a new first line...
+        rewrite_in_place(&path, "4000 10 fresh_a\n5000 10 fresh_b_long_name\n");
+        let map = cache.perf_map(pid).unwrap();
+        assert_eq!(perf_names(&map), ["fresh_a", "fresh_b_long_name"]);
+        // ...and the same first line with a different second one.
+        rewrite_in_place(&path, "4000 10 fresh_a\n6000 10 other_one_xx\n7000 1 x\n");
+        let map = cache.perf_map(pid).unwrap();
+        assert_eq!(perf_names(&map), ["fresh_a", "other_one_xx", "x"]);
+        assert!(!map.truncated);
+        cache.forget_process(pid);
+        assert!(cache.perf_maps.is_empty());
+
+        fs::remove_file(&path).unwrap();
+        assert!(cache.perf_map(pid).is_none());
     }
 }
 
@@ -1112,6 +2086,23 @@ fn describe_type(
                 false => (format!("volatile {n}"), s),
             }
         }
+        gimli::DW_TAG_atomic_type => {
+            let (n, s) = inner();
+            match n.starts_with("_Atomic ") {
+                true => (n, s),
+                false => (format!("_Atomic {n}"), s),
+            }
+        }
+        // C writes `restrict` after the `*` it qualifies: `int * restrict`.
+        gimli::DW_TAG_restrict_type => {
+            let (n, s) = inner();
+            match n.ends_with(" restrict") {
+                true => (n, s),
+                false => (format!("{n} restrict"), s),
+            }
+        }
+        // Rare qualifiers (UPC `shared`, D `immutable`): show the inner type, not `?`.
+        gimli::DW_TAG_shared_type | gimli::DW_TAG_immutable_type => inner(),
         gimli::DW_TAG_typedef => {
             let (_, s) = inner();
             (named.unwrap_or_else(|| "?".into()), s)

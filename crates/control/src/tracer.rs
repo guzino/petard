@@ -20,6 +20,7 @@ use std::sync::OnceLock;
 type Job = Box<dyn FnOnce() + Send + 'static>;
 
 static TRACER: OnceLock<mpsc::Sender<Job>> = OnceLock::new();
+const LEFTOVER_POLL: std::time::Duration = std::time::Duration::from_millis(100);
 
 fn sender() -> &'static mpsc::Sender<Job> {
     TRACER.get_or_init(|| {
@@ -27,8 +28,14 @@ fn sender() -> &'static mpsc::Sender<Job> {
         std::thread::Builder::new()
             .name("petard-tracer".into())
             .spawn(move || {
-                for job in rx {
-                    job();
+                // Between jobs, detach threads a timed-out `continue` left running.
+                loop {
+                    match rx.recv_timeout(LEFTOVER_POLL) {
+                        Ok(job) => job(),
+                        Err(mpsc::RecvTimeoutError::Timeout) => {}
+                        Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                    }
+                    crate::debug::detach_stopped_leftovers();
                 }
             })
             .expect("spawn tracer thread");
