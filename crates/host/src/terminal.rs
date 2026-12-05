@@ -13,6 +13,7 @@
 //! and the hooks path, and ends with an empty credential helper. GitHub env
 //! tokens are removed from every child, and tool output is scrubbed.
 
+use crate::env_source::EnvSource;
 use crate::terminal_session::{Exit, Session, Settled, StopOnDrop, Store, Stream};
 use anyhow::{anyhow, bail, Context, Result};
 use serde_json::{json, Value};
@@ -65,6 +66,17 @@ pub async fn run_tool(
     args: &Value,
     auth: Option<&crate::mount::CloneAuth>,
     sessions: Option<&Arc<Store>>,
+) -> Result<Value> {
+    run_tool_with_env(project_root, args, auth, sessions, &EnvSource::process()).await
+}
+
+/// `run_tool` with the environment it reads and the child inherits taken from `env`.
+async fn run_tool_with_env(
+    project_root: &Path,
+    args: &Value,
+    auth: Option<&crate::mount::CloneAuth>,
+    sessions: Option<&Arc<Store>>,
+    env: &EnvSource,
 ) -> Result<Value> {
     let command = args
         .get("command")
@@ -122,6 +134,7 @@ pub async fn run_tool(
         cmd.process_group(0);
     }
     cmd.current_dir(&cwd).kill_on_drop(true);
+    env.apply_to(&mut cmd);
     hide_github_env(&mut cmd);
     let ask = if network.is_some() {
         match auth {
@@ -156,7 +169,7 @@ pub async fn run_tool(
     // reading the terminal never ends.
     drop(cmd);
     let group = child.id();
-    let secrets = secrets_to_scrub(auth);
+    let secrets = secrets_to_scrub(auth, env);
     let session = sessions.map(|store| {
         #[cfg(unix)]
         let input: Option<crate::terminal_session::Input> = match &pty_master {
@@ -617,7 +630,7 @@ fn hide_github_env(cmd: &mut Command) {
     }
 }
 
-fn secrets_to_scrub(auth: Option<&crate::mount::CloneAuth>) -> Vec<String> {
+fn secrets_to_scrub(auth: Option<&crate::mount::CloneAuth>, env: &EnvSource) -> Vec<String> {
     let mut secrets = Vec::new();
     if let Some(auth) = auth {
         let token = auth.token.trim();
@@ -626,7 +639,7 @@ fn secrets_to_scrub(auth: Option<&crate::mount::CloneAuth>) -> Vec<String> {
         }
     }
     for key in ["GITHUB_TOKEN", "GH_TOKEN", "PETARD_GITHUB_TOKEN"] {
-        if let Ok(value) = std::env::var(key) {
+        if let Some(value) = env.var(key) {
             let value = value.trim().to_string();
             if !value.is_empty() && !secrets.iter().any(|existing| existing == &value) {
                 secrets.push(value);
@@ -1243,6 +1256,16 @@ mod tests {
     ) -> Result<Value> {
         run_tool(root, args, auth, None).await
     }
+
+    /// The sweep path with the env the command reads and inherits taken from `env`.
+    async fn run_env(
+        env: &EnvSource,
+        root: &Path,
+        args: &Value,
+        auth: Option<&crate::mount::CloneAuth>,
+    ) -> Result<Value> {
+        run_tool_with_env(root, args, auth, None, env).await
+    }
     use serde_json::{json, Value};
     use std::path::Path;
 
@@ -1541,29 +1564,36 @@ mod tests {
 
     #[tokio::test]
     async fn git_auth_reaches_only_a_real_git_process_and_is_scrubbed() {
-        let _guard = env_lock();
         let dir = std::env::temp_dir().join(format!("petard-terminal-auth-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let log_path = dir.join("git-invocation.log");
         install_fake_git(&dir, &log_path);
-        let restore = EnvRestore::capture();
-        restore.prepend_path(&dir);
-
+        // The fake git goes first on the PATH, and a GitHub token sits in the env the
+        // command would inherit. Both live in an overlay: the process env is shared with
+        // every other test thread and must not change (#536).
         let secret = "ghp_terminal_must_not_leak";
         let sentinel = "ghp_env_must_not_inherit";
-        std::env::set_var("GITHUB_TOKEN", sentinel);
-        std::env::remove_var("GH_TOKEN");
-        std::env::remove_var("PETARD_GITHUB_TOKEN");
+        let env = EnvSource::overlay(&[
+            ("PATH", Some(&path_with_first(&dir))),
+            ("GITHUB_TOKEN", Some(sentinel)),
+            ("GH_TOKEN", None),
+            ("PETARD_GITHUB_TOKEN", None),
+        ]);
         let auth = crate::mount::CloneAuth {
             username: "x-access-token".into(),
             token: secret.into(),
         };
 
         clear_log(&log_path);
-        let fetched = run_plain(&dir, &json!({ "command": "git fetch origin" }), Some(&auth))
-            .await
-            .unwrap();
+        let fetched = run_env(
+            &env,
+            &dir,
+            &json!({ "command": "git fetch origin" }),
+            Some(&auth),
+        )
+        .await
+        .unwrap();
         assert_eq!(fetched["exit_code"], 0, "fake git should exit 0");
         assert_pass(&log_text(&log_path), secret, true);
         assert_github_env_absent(&log_text(&log_path));
@@ -1572,7 +1602,8 @@ mod tests {
         assert_result_clean(&fetched, secret, sentinel);
 
         clear_log(&log_path);
-        let stored = run_plain(
+        let stored = run_env(
+            &env,
             &dir,
             &json!({ "command": "git -c credential.helper=store fetch origin" }),
             Some(&auth),
@@ -1592,7 +1623,7 @@ mod tests {
             "rg \"git fetch\" .",
         ] {
             clear_log(&log_path);
-            let out = run_plain(&dir, &json!({ "command": command }), Some(&auth))
+            let out = run_env(&env, &dir, &json!({ "command": command }), Some(&auth))
                 .await
                 .unwrap();
             assert_pass(&log_text(&log_path), secret, false);
@@ -1607,13 +1638,14 @@ mod tests {
         let echo_env = "echo %GITHUB_TOKEN%";
         #[cfg(not(windows))]
         let echo_env = "echo \"$GITHUB_TOKEN\"";
-        let echoed = run_plain(&dir, &json!({ "command": echo_env }), Some(&auth))
+        let echoed = run_env(&env, &dir, &json!({ "command": echo_env }), Some(&auth))
             .await
             .unwrap();
         assert_result_clean(&echoed, secret, sentinel);
 
         clear_log(&log_path);
-        let watched = run_plain(
+        let watched = run_env(
+            &env,
             &dir,
             &json!({ "command": "git -c core.fsmonitor=/tmp/fsm.sh -c credential.https://github.com.helper=store -c include.path=/tmp/inc.gitconfig fetch origin" }),
             Some(&auth),
@@ -1635,7 +1667,7 @@ mod tests {
             path_git,
         ] {
             clear_log(&log_path);
-            let out = run_plain(&dir, &json!({ "command": command }), Some(&auth))
+            let out = run_env(&env, &dir, &json!({ "command": command }), Some(&auth))
                 .await
                 .unwrap();
             let log = log_text(&log_path);
@@ -1648,56 +1680,15 @@ mod tests {
             assert_result_clean(&out, secret, sentinel);
         }
 
-        drop(restore);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    fn env_lock() -> std::sync::MutexGuard<'static, ()> {
-        static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-        LOCK.lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-    }
-
-    struct EnvRestore {
-        path: Option<String>,
-        github: Option<String>,
-        gh: Option<String>,
-        petard: Option<String>,
-    }
-
-    impl EnvRestore {
-        fn capture() -> Self {
-            Self {
-                path: std::env::var("PATH").ok(),
-                github: std::env::var("GITHUB_TOKEN").ok(),
-                gh: std::env::var("GH_TOKEN").ok(),
-                petard: std::env::var("PETARD_GITHUB_TOKEN").ok(),
-            }
-        }
-
-        fn prepend_path(&self, dir: &Path) {
-            let prefix = dir.display().to_string();
-            let joined = match self.path.as_deref() {
-                Some(old) if !old.is_empty() => format!("{prefix}{PATH_SEP}{old}"),
-                _ => prefix,
-            };
-            std::env::set_var("PATH", joined);
-        }
-    }
-
-    impl Drop for EnvRestore {
-        fn drop(&mut self) {
-            restore_var("PATH", self.path.as_deref());
-            restore_var("GITHUB_TOKEN", self.github.as_deref());
-            restore_var("GH_TOKEN", self.gh.as_deref());
-            restore_var("PETARD_GITHUB_TOKEN", self.petard.as_deref());
-        }
-    }
-
-    fn restore_var(key: &str, value: Option<&str>) {
-        match value {
-            Some(value) => std::env::set_var(key, value),
-            None => std::env::remove_var(key),
+    /// The process PATH with `dir` in front, for a child's environment only.
+    fn path_with_first(dir: &Path) -> String {
+        let prefix = dir.display().to_string();
+        match std::env::var("PATH") {
+            Ok(old) if !old.is_empty() => format!("{prefix}{PATH_SEP}{old}"),
+            _ => prefix,
         }
     }
 

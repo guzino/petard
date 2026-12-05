@@ -174,6 +174,7 @@ pub(crate) async fn run_with_session(
             session,
             installs,
             api_base: api_base.to_string(),
+            env: crate::env_source::EnvSource::process(),
         },
         api_base,
     )

@@ -166,6 +166,7 @@ async fn handle_inner(
                 session: Arc::clone(&env.session),
                 installs: Arc::clone(&env.installs),
                 api_base: env.api_base.clone(),
+                env: crate::env_source::EnvSource::process(),
             };
             match provider
                 .resolve(
