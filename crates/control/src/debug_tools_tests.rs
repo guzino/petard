@@ -988,12 +988,19 @@ int main(void) {
 "#;
 
 /// An ABBA deadlock between two named workers, a thread blocked in `read` on an empty
-/// pipe, one in `nanosleep` and one spinning in user space. Once all five are parked,
-/// main gives them time to enter their syscalls and calls `all_parked`.
+/// pipe, one in `nanosleep`, one spinning in user space, two in calls that return
+/// EINTR when interrupted (`epoll_wait`, `recv` with `SO_RCVTIMEO`; the sandbox
+/// seccomp profile denies `semop` and `rt_sigtimedwait`) and one in an i386 `read`
+/// (`int 0x80`). Once all are parked, main gives them time to enter their syscalls and
+/// calls `all_parked`; after one more resume it calls `parked_again`.
 const BLOCKED_FIXTURE: &str = r#"#define _GNU_SOURCE
 #include <pthread.h>
+#include <sys/epoll.h>
+#include <sys/socket.h>
+#include <sys/time.h>
 #include <time.h>
 #include <unistd.h>
+#define THREADS 8
 pthread_mutex_t lock_a = PTHREAD_MUTEX_INITIALIZER;
 pthread_mutex_t lock_b = PTHREAD_MUTEX_INITIALIZER;
 pthread_barrier_t both_hold;
@@ -1001,6 +1008,9 @@ volatile int parked;
 volatile int spin = 1;
 int pipefd[2];
 __attribute__((noinline)) void all_parked(void) {
+    __asm__ volatile("");
+}
+__attribute__((noinline)) void parked_again(void) {
     __asm__ volatile("");
 }
 static void park(const char *name) {
@@ -1044,17 +1054,53 @@ void *spinner(void *arg) {
     }
     return NULL;
 }
+void *poller(void *arg) {
+    (void)arg;
+    struct epoll_event ev = {.events = EPOLLIN};
+    int ep = epoll_create1(0);
+    epoll_ctl(ep, EPOLL_CTL_ADD, pipefd[0], &ev);
+    park("poller");
+    for (;;) epoll_wait(ep, &ev, 1, -1);
+    return NULL;
+}
+void *receiver(void *arg) {
+    (void)arg;
+    int sv[2];
+    char c;
+    struct timeval tv = {1000, 0};
+    socketpair(AF_UNIX, SOCK_STREAM, 0, sv);
+    setsockopt(sv[0], SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof tv);
+    park("receiver");
+    for (;;) recv(sv[0], &c, 1, 0);
+    return NULL;
+}
+void *reader32(void *arg) {
+    (void)arg;
+    park("reader32");
+    for (;;) {
+        long ret;
+        /* i386 read(pipefd[0], NULL, 1): the pipe stays empty, so nothing is copied. */
+        __asm__ volatile("int $0x80"
+                         : "=a"(ret)
+                         : "a"(3L), "b"((long)pipefd[0]), "c"(0L), "d"(1L)
+                         : "memory");
+    }
+    return NULL;
+}
 int main(void) {
-    pthread_t t[5];
-    void *(*fns[5])(void *) = {worker_ab, worker_ba, reader, sleeper, spinner};
+    pthread_t t[THREADS];
+    void *(*fns[THREADS])(void *) = {worker_ab, worker_ba, reader, sleeper,
+                                     spinner, poller, receiver, reader32};
     if (pipe(pipefd) != 0) return 1;
     pthread_barrier_init(&both_hold, NULL, 2);
-    for (int i = 0; i < 5; i++) pthread_create(&t[i], NULL, fns[i], NULL);
-    while (parked < 5) {
+    for (int i = 0; i < THREADS; i++) pthread_create(&t[i], NULL, fns[i], NULL);
+    while (parked < THREADS) {
     }
     struct timespec settle = {0, 200000000};
     nanosleep(&settle, NULL);
     all_parked();
+    nanosleep(&settle, NULL);
+    parked_again();
     return 0;
 }
 "#;
@@ -1209,8 +1255,66 @@ async fn list_threads_reports_blocking_syscalls_in_a_deadlock() {
         sleeper["syscall"]["restart"], "ERESTART_RESTARTBLOCK",
         "{sleeper}"
     );
+    assert_eq!(sleeper["syscall"]["restarted"], false, "{sleeper}");
     let spinner = named("spinner");
     assert!(spinner["syscall"].is_null(), "{spinner}");
+
+    // epoll_wait and recv with SO_RCVTIMEO return EINTR to the program instead of
+    // restarting.
+    let poller = named("poller");
+    let sc = &poller["syscall"];
+    assert!(text(&sc["name"]).starts_with("epoll_"), "{poller}");
+    assert_eq!(sc["interrupted"], true, "{poller}");
+    assert!(sc["restart"].is_null(), "{poller}");
+    assert!(
+        text(&sc["fd"]["target"]).starts_with("anon_inode:"),
+        "{poller}"
+    );
+    let wchan = &poller["wchan_before_stop"];
+    assert!(wchan.is_null() || text(wchan).contains("epoll"), "{poller}");
+    let receiver = named("receiver");
+    let sc = &receiver["syscall"];
+    assert_eq!(sc["name"], "recvfrom", "{receiver}");
+    assert_eq!(sc["interrupted"], true, "{receiver}");
+    assert!(sc["restart"].is_null(), "{receiver}");
+    assert!(
+        text(&sc["fd"]["target"]).starts_with("socket:"),
+        "{receiver}"
+    );
+
+    // int 0x80 from a 64-bit thread: i386 numbers and registers.
+    let reader32 = named("reader32");
+    let sc = &reader32["syscall"];
+    assert_eq!(sc["abi"], "i386", "{reader32}");
+    assert_eq!(sc["nr"], 3, "{reader32}");
+    assert_eq!(sc["name"], "read", "{reader32}");
+    assert_eq!(sc["args"][2], 1, "{reader32}");
+    assert!(text(&sc["fd"]["target"]).starts_with("pipe:"), "{reader32}");
+    assert_eq!(reader["syscall"]["abi"], "x86_64", "{reader}");
+
+    // After a resume the sleeper is in restart_syscall; it still reports its nanosleep.
+    let first_sleep = sleeper["syscall"].clone();
+    tool(&state, "set_breakpoint", json!({ "addr": "parked_again" })).await;
+    let stop = cont(&state).await;
+    assert_eq!(stop["stop_reason"]["kind"], "breakpoint", "{stop}");
+    let listed = tool(&state, "list_threads", json!({})).await;
+    let threads = listed["threads"].as_array().unwrap();
+    let named = |name: &str| {
+        threads
+            .iter()
+            .find(|t| t["name"] == name)
+            .unwrap_or_else(|| panic!("thread named {name}: {listed}"))
+    };
+    let sleeper = named("sleeper");
+    let sc = &sleeper["syscall"];
+    assert_eq!(sc["name"], "clock_nanosleep", "{sleeper}");
+    assert_eq!(sc["nr"], first_sleep["nr"], "{sleeper}");
+    assert_eq!(sc["args"], first_sleep["args"], "{sleeper}");
+    assert_eq!(sc["restarted"], true, "{sleeper}");
+    assert_eq!(sc["restart"], "ERESTART_RESTARTBLOCK", "{sleeper}");
+    assert_eq!(named("worker-ab")["syscall"]["name"], "futex", "{listed}");
+    assert!(named("poller")["syscall"]["restart"].is_null(), "{listed}");
+    assert_eq!(named("reader32")["syscall"]["abi"], "i386", "{listed}");
 
     let reset = tokio::time::timeout(
         std::time::Duration::from_secs(20),
