@@ -216,6 +216,120 @@ async fn symbols_backtrace_watchpoint_and_output_on_a_pie_target() {
     assert_eq!(out["live"], false);
 }
 
+const CPP_FIXTURE: &str = r#"#include <cstdio>
+namespace ns {
+struct Widget {
+    int n;
+    void poke(int d);
+};
+__attribute__((noinline)) void Widget::poke(int d) { n += d; }
+__attribute__((noinline)) void f(int x) { std::printf("%d\n", x); }
+__attribute__((noinline)) void f(const char *s) { std::puts(s); }
+template <class T> __attribute__((noinline)) T twice(T v) { return v + v; }
+}
+struct A { int v; };
+__attribute__((noinline)) A operator+(const A &a, const A &b) { return A{a.v + b.v}; }
+int main() {
+    ns::Widget w{1};
+    w.poke(2);
+    ns::f(w.n);
+    ns::f("x");
+    A s = A{1} + A{2};
+    return ns::twice(s.v) == 6 ? 0 : 1;
+}
+"#;
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cpp_symbols_demangle_and_resolve_by_source_name() {
+    let _serial = crate::tracer::TEST_SERIAL.lock().await;
+    let base = scratch("debug-cpp");
+    let workspace = base.join("workspace");
+    let root = workspace.join("projects").join("p1");
+    std::fs::create_dir_all(&root).unwrap();
+    std::fs::write(root.join("fixture.cpp"), CPP_FIXTURE).unwrap();
+    let status = std::process::Command::new("g++")
+        .args([
+            "-O0",
+            "-g",
+            "-fno-omit-frame-pointer",
+            "-o",
+            "cpp",
+            "fixture.cpp",
+        ])
+        .current_dir(&root)
+        .status()
+        .expect("g++ available (run in the Docker test container)");
+    assert!(status.success(), "C++ fixture build failed");
+    let state = Arc::new(Mutex::new(AppState::new(workspace, base.join("review"))));
+    {
+        let mut app = state.lock().await;
+        let AppState {
+            session, review, ..
+        } = &mut *app;
+        review
+            .register_session("p1", &root, None, &session.ir)
+            .expect("review session");
+    }
+    tool(&state, "launch", json!({ "binary": "cpp" })).await;
+
+    let search = tool(&state, "lookup_symbol", json!({ "query": "Widget::poke" })).await;
+    let poke = search["matches"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|m| m["name"] == "ns::Widget::poke(int)")
+        .unwrap_or_else(|| panic!("{search}"));
+    assert_eq!(poke["mangled"], "_ZN2ns6Widget4pokeEi", "{search}");
+    let poke_addr = poke["addr"].as_u64().unwrap();
+
+    for (addr, want) in [
+        ("ns::Widget::poke", poke_addr),
+        ("ns::Widget::poke(int)+0x4", poke_addr + 4),
+        ("_ZN2ns6Widget4pokeEi", poke_addr),
+    ] {
+        let bp = tool(&state, "set_breakpoint", json!({ "addr": addr })).await;
+        assert_eq!(bp["addr"].as_u64(), Some(want), "{addr}: {bp}");
+        tool(&state, "remove_breakpoint", json!({ "id": bp["id"] })).await;
+    }
+
+    let err = call_tool("set_breakpoint", json!({ "addr": "ns::f" }), &state)
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(
+        err.contains("ns::f is overloaded")
+            && err.contains("ns::f(int)")
+            && err.contains("ns::f(char const*)"),
+        "{err}"
+    );
+    let f_int = tool(&state, "set_breakpoint", json!({ "addr": "ns::f(int)" })).await;
+    tool(&state, "remove_breakpoint", json!({ "id": f_int["id"] })).await;
+
+    let plus = symbol_addr(&state, "operator+").await;
+    let plus_8 = symbol_addr(&state, "operator+(A const&, A const&)+0x8").await;
+    assert_eq!(plus_8, plus + 8);
+
+    tool(
+        &state,
+        "set_breakpoint",
+        json!({ "addr": "ns::Widget::poke" }),
+    )
+    .await;
+    let stop = tool(&state, "continue", json!({})).await;
+    assert_eq!(stop["stop_reason"]["kind"], "breakpoint", "{stop}");
+    let bt = tool(&state, "backtrace", json!({ "detail": true })).await;
+    assert_eq!(bt["frames"][0]["symbol"], "ns::Widget::poke(int)", "{bt}");
+    assert_eq!(bt["frames"][1]["symbol"], "main", "{bt}");
+    let at = tool(
+        &state,
+        "lookup_symbol",
+        json!({ "query": "ns::Widget::poke" }),
+    )
+    .await;
+    assert_eq!(at["location"]["mangled"], "_ZN2ns6Widget4pokeEi", "{at}");
+    tool(&state, "stop", json!({})).await;
+}
+
 /// A 1 MiB `.bss` array runs far past the file-backed page into an anonymous mapping.
 const BSS_FIXTURE: &str = r#"static char big_bss[1 << 20];
 int g_zero;

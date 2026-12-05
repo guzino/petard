@@ -471,7 +471,7 @@ pub fn tool_schemas() -> Value {
         },
         {
             "name": "lookup_symbol",
-            "description": "Resolve symbols in the live target. An address returns its symbol+off and file:line; a name, symbol+off or file:line returns its runtime address (PIE base applied); any other text searches symbol names.",
+            "description": "Resolve symbols in the live target. An address returns its symbol+off and file:line; a name, symbol+off or file:line returns its runtime address (PIE base applied); any other text searches symbol names, demangled and mangled. C++ names are demangled (ns::Widget::poke(int)) and resolve by full signature, mangled name, or the name without parameters unless it is overloaded; search rows and location carry mangled.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
