@@ -449,6 +449,208 @@ async fn launch_cwd_is_relative_to_the_project_root() {
         .contains("relative paths resolve against"));
 }
 
+const ASAN_LEAK_FIXTURE: &str = r#"#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+void *keep;
+int main(void) {
+    keep = malloc(64);
+    memset(keep, 1, 64);
+    keep = 0; /* leaked */
+    printf("done\n");
+    return 0;
+}
+"#;
+
+/// Launch `/bin/sh` printing the sanitizer variables the target sees, run it to exit.
+async fn sanitizer_env_seen(state: &Arc<Mutex<AppState>>, env: Value) -> (Value, String) {
+    let launched = tool(
+        state,
+        "launch",
+        json!({
+            "binary": "/bin/sh",
+            "args": ["-c", "echo \"$ASAN_OPTIONS|$LSAN_OPTIONS\""],
+            "env": env,
+        }),
+    )
+    .await;
+    let exit = tool(state, "continue", json!({})).await;
+    assert_eq!(exit["stop_reason"]["kind"], "exited", "{exit}");
+    let seen = text(&exit["stop_reason"]["output"]["stdout"]["text"]).trim_end();
+    (launched, seen.to_string())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn asan_target_runs_to_exit_under_launch() {
+    let _serial = crate::tracer::TEST_SERIAL.lock().await;
+    let base = scratch("debug-asan");
+    let workspace = base.join("workspace");
+    let root = workspace.join("projects").join("p1");
+    std::fs::create_dir_all(&root).unwrap();
+    let state = Arc::new(Mutex::new(AppState::new(workspace, base.join("review"))));
+    {
+        let mut app = state.lock().await;
+        let AppState {
+            session, review, ..
+        } = &mut *app;
+        review
+            .register_session("p1", &root, None, &session.ir)
+            .expect("review session");
+    }
+    // Clear what the test process inherited so the defaults are deterministic.
+    let clear = json!({ "ASAN_OPTIONS": "", "LSAN_OPTIONS": "" });
+
+    // #473: the target sees detect_leaks=0, merged with the caller's options.
+    let (launched, seen) = sanitizer_env_seen(&state, clear.clone()).await;
+    assert_eq!(seen, "detect_leaks=0|detect_leaks=0");
+    assert_eq!(launched["env_defaults"]["ASAN_OPTIONS"], "detect_leaks=0");
+    assert!(launched.get("warnings").is_none(), "{launched}");
+    let (_, seen) = sanitizer_env_seen(
+        &state,
+        json!({ "ASAN_OPTIONS": "abort_on_error=1", "LSAN_OPTIONS": "" }),
+    )
+    .await;
+    assert_eq!(seen, "abort_on_error=1:detect_leaks=0|detect_leaks=0");
+    let (launched, seen) = sanitizer_env_seen(
+        &state,
+        json!({ "ASAN_OPTIONS": "detect_leaks=1", "LSAN_OPTIONS": "" }),
+    )
+    .await;
+    assert_eq!(seen, "detect_leaks=1|");
+    assert_eq!(launched["env_defaults"], json!({}));
+    assert!(
+        text(&launched["warnings"][0]).contains("LeakSanitizer fails under ptrace"),
+        "{launched}"
+    );
+
+    std::fs::write(root.join("leak.c"), ASAN_LEAK_FIXTURE).unwrap();
+    // -no-pie: GCC 12's libasan crashes or spins at startup in about 1 of 10 PIE runs on
+    // kernels with 32-bit mmap ASLR (WSL2 6.6), with or without a tracer. A fixed
+    // executable base avoids that, so the test checks the LSan trap and nothing else.
+    let built = std::process::Command::new("gcc")
+        .args([
+            "-fsanitize=address",
+            "-g",
+            "-no-pie",
+            "-o",
+            "leak",
+            "leak.c",
+        ])
+        .current_dir(&root)
+        .output()
+        .expect("gcc available (run in the Docker test container)");
+    if !built.status.success() {
+        eprintln!(
+            "skipping ASan part: -fsanitize=address does not link here: {}",
+            String::from_utf8_lossy(&built.stderr)
+        );
+        return;
+    }
+    let launched = tool(&state, "launch", json!({ "binary": "leak", "env": clear })).await;
+    assert_eq!(launched["env_defaults"]["ASAN_OPTIONS"], "detect_leaks=0");
+    let exit = tool(&state, "continue", json!({})).await;
+    let reason = &exit["stop_reason"];
+    assert_eq!(reason["kind"], "exited", "{exit}");
+    assert_eq!(reason["exit_code"], 0, "{exit}");
+    let out = tool(&state, "read_output", json!({})).await;
+    assert_eq!(out["stdout"]["text"], "done\n", "{out}");
+    assert!(!out.to_string().contains("LeakSanitizer"), "{out}");
+    // The defaults stay on the IR process node as evidence.
+    let app = state.lock().await;
+    let pid = launched["pid"].as_i64().unwrap().to_string();
+    let node = app
+        .session
+        .ir
+        .nodes
+        .values()
+        .find(|n| n.props.get("pid").map(|p| p.to_string()) == Some(pid.clone()))
+        .expect("process node");
+    assert_eq!(
+        node.props["env_defaults"]["ASAN_OPTIONS"], "detect_leaks=0",
+        "{:?}",
+        node.props
+    );
+}
+
+/// Go runtime markers defined through `__asm__` labels, with a Go string header for
+/// `runtime.buildVersion`.
+const GO_FIXTURE: &str = r#"#include <stdio.h>
+void go_main(void) __asm__("runtime.main");
+void go_main(void) {}
+void go_exit(void) __asm__("runtime.goexit");
+void go_exit(void) {}
+struct gostring { const char *p; long n; };
+struct gostring build_version __asm__("runtime.buildVersion") = {"go1.22.4", 8};
+int main(void) {
+    go_main();
+    go_exit();
+    printf("%s\n", build_version.p);
+    return 0;
+}
+"#;
+
+const LUA_FIXTURE: &str = r#"void lua_newstate(void) {}
+int main(void) {
+    lua_newstate();
+    return 0;
+}
+"#;
+
+const LUAJIT_FIXTURE: &str = r#"void lua_newstate(void) {}
+void luaJIT_setmode(void) {}
+int main(void) {
+    lua_newstate();
+    luaJIT_setmode();
+    return 0;
+}
+"#;
+
+/// Build `src`, stop at `main` (relocations applied) and return `runtime_info`.
+async fn runtime_info_of(name: &str, src: &str) -> Value {
+    let (state, _root) = pthread_state(name, "rt", src).await;
+    tool(&state, "launch", json!({ "binary": "rt" })).await;
+    tool(&state, "set_breakpoint", json!({ "addr": "main" })).await;
+    let stop = tool(&state, "continue", json!({})).await;
+    assert_eq!(stop["stop_reason"]["kind"], "breakpoint", "{stop}");
+    tool(&state, "runtime_info", json!({})).await
+}
+
+fn hints(info: &Value) -> Vec<&str> {
+    info["hints"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|h| h.as_str())
+        .collect()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn runtime_info_detects_go_lua_and_luajit_from_symbols() {
+    let _serial = crate::tracer::TEST_SERIAL.lock().await;
+    let go = runtime_info_of("rt-go", GO_FIXTURE).await;
+    assert!(hints(&go).contains(&"go"), "{go}");
+    assert!(!hints(&go).contains(&"native_or_unknown"), "{go}");
+    assert_eq!(
+        go["evidence"]["go"],
+        "symbols runtime.main and runtime.goexit"
+    );
+    assert_eq!(go["go_version"], "go1.22.4", "{go}");
+
+    let lua = runtime_info_of("rt-lua", LUA_FIXTURE).await;
+    assert!(hints(&lua).contains(&"lua"), "{lua}");
+    assert!(!hints(&lua).contains(&"luajit"), "{lua}");
+    assert_eq!(lua["evidence"]["lua"], "symbol lua_newstate");
+    assert!(lua.get("go_version").is_none(), "{lua}");
+
+    let luajit = runtime_info_of("rt-luajit", LUAJIT_FIXTURE).await;
+    assert!(hints(&luajit).contains(&"luajit"), "{luajit}");
+    assert!(!hints(&luajit).contains(&"lua"), "{luajit}");
+    assert_eq!(luajit["evidence"]["luajit"], "symbol luaJIT_setmode");
+
+    let plain = runtime_info_of("rt-plain", FIXTURE).await;
+    assert_eq!(hints(&plain), ["native_or_unknown"], "{plain}");
+}
+
 /// `mov rax,[rsp-0x8]` (48 8b 44 24 f8): an int3 over its SIB byte makes it
 /// `mov rax,[rsp+rcx*8-0x8]`, and rcx holds a value that makes that non-canonical.
 const WIDE_FIXTURE: &str = r#"__attribute__((noinline)) long wide(void) {
@@ -1828,6 +2030,71 @@ async fn disassemble_masks_breakpoints_and_annotates_symbols_and_lines() {
         .unwrap_or_else(|| panic!("a call in middle: {dis}"));
     assert!(text(&call["target"]).ends_with("<leaf>"), "{call}");
     assert!(text(&insns[1]["at"]).starts_with("middle+0x"), "{dis}");
+    // #475: a call through the PLT names the import's stub, and pcs inside it label it.
+    let in_main = tool(
+        &state,
+        "disassemble",
+        json!({ "addr": "main", "count": 40 }),
+    )
+    .await;
+    let printf_call = in_main["instructions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|i| i["flow"] == "call" && text(&i["target"]).ends_with("<printf@plt>"));
+    assert!(printf_call.is_some(), "{in_main}");
+    let stub = tool(&state, "lookup_symbol", json!({ "query": "printf@plt" })).await;
+    assert_eq!(text(&stub["location"]["symbol"]), "printf@plt", "{stub}");
+    let inside = tool(
+        &state,
+        "lookup_symbol",
+        json!({ "query": "printf@plt+0x4" }),
+    )
+    .await;
+    assert_eq!(
+        text(&inside["location"]["label"]),
+        "printf@plt+0x4",
+        "{inside}"
+    );
+
+    // #476: register expressions are addresses; no addr defaults to the pc.
+    let at_rip = tool(&state, "disassemble", json!({ "addr": "$rip", "count": 1 })).await;
+    assert_eq!(at_rip["addr_hex"], dis["addr_hex"], "{at_rip}");
+    assert_eq!(at_rip["instructions"][0]["pc"], true, "{at_rip}");
+    let default = tool(&state, "disassemble", json!({})).await;
+    assert_eq!(
+        default["addr_hex"], dis["addr_hex"],
+        "pc at symbol start: {default}"
+    );
+    assert_eq!(default["instructions"][0]["pc"], true, "{default}");
+    let stack = tool(&state, "read_memory", json!({ "addr": "$rsp+8", "len": 8 })).await;
+    let slot = tool(&state, "evaluate", json!({ "expr": "*(u64)($rsp+8)" })).await;
+    let slot_le = slot["value"].as_u64().unwrap().to_le_bytes();
+    let slot_hex: String = slot_le.iter().map(|b| format!("{b:02x}")).collect();
+    assert_eq!(text(&stack["data_hex"]), slot_hex, "{stack}");
+    let ret_bp = tool(&state, "set_breakpoint", json!({ "addr": "*(u64)$rsp" })).await;
+    let ret = tool(&state, "evaluate", json!({ "expr": "*(u64)$rsp" })).await;
+    assert_eq!(ret_bp["addr_hex"], ret["value_hex"], "{ret_bp}");
+    let caller = tool(
+        &state,
+        "lookup_symbol",
+        json!({ "query": ret["value_hex"] }),
+    )
+    .await;
+    assert_eq!(caller["location"]["symbol"], "main", "{caller}");
+    tool(&state, "remove_breakpoint", json!({ "id": ret_bp["id"] })).await;
+    let unknown = call_tool("disassemble", json!({ "addr": "no_such_sym" }), &state).await;
+    let unknown = unknown.unwrap_err().to_string();
+    assert!(
+        unknown.contains("unknown symbol `no_such_sym`"),
+        "{unknown}"
+    );
+    let bad_reg = call_tool("disassemble", json!({ "addr": "$nope+1" }), &state).await;
+    let bad_reg = bad_reg.unwrap_err().to_string();
+    assert!(
+        bad_reg.contains("unknown symbol or expression"),
+        "{bad_reg}"
+    );
 
     // A breakpoint not yet hit still holds its int3 in memory; it reads back masked.
     let leaf_bp = tool(&state, "set_breakpoint", json!({ "addr": "leaf" })).await;
@@ -1881,5 +2148,13 @@ async fn disassemble_masks_breakpoints_and_annotates_symbols_and_lines() {
         after["instructions"][0]["text"], "nop",
         "patch survives removal: {after}"
     );
+
+    // #476: off the symbol start, the default window leads in from earlier instructions.
+    tool(&state, "step", json!({})).await;
+    tool(&state, "step", json!({})).await;
+    let lead_in = tool(&state, "disassemble", json!({ "count": 4 })).await;
+    let rows = lead_in["instructions"].as_array().unwrap();
+    assert_eq!(lead_in["addr_hex"], dis["addr_hex"], "{lead_in}");
+    assert_eq!(rows[2]["pc"], true, "two instructions in: {lead_in}");
     assert!(crate::mcp::is_debugger_tool("disassemble"), "lease-gated");
 }
