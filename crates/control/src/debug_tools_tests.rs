@@ -21,7 +21,7 @@ __attribute__((noinline)) void middle(int *p) {
     leaf(p);
 }
 int main(void) {
-    int x = 41;
+    int x = 41; long L = 1, val = 2, slot = 3, loop = 4;
     middle(&x);
     counter = x;
     printf("counter=%d\n", counter);
@@ -43,7 +43,11 @@ struct quals {
     my_pid pid;
     enum mood m;
     union { int u_i; float u_f; } u;
-} g_quals = {-6, -11, -12, 1.5, -7, SAD, {5}};
+    _Atomic unsigned int au;
+    volatile unsigned int vu;
+    int *restrict rp;
+    _Atomic long al[2];
+} g_quals = {-6, -11, -12, 1.5, -7, SAD, {5}, 13, 14, 0, {15, 16}};
 struct holder {
     signed char tc;
     struct pair hdr;
@@ -212,6 +216,84 @@ async fn symbols_backtrace_watchpoint_and_output_on_a_pie_target() {
     assert_eq!(out["live"], false);
 }
 
+/// A 1 MiB `.bss` array runs far past the file-backed page into an anonymous mapping.
+const BSS_FIXTURE: &str = r#"static char big_bss[1 << 20];
+int g_zero;
+int g_data = 7;
+int main(void) {
+    big_bss[0x80000] = 1;
+    g_zero = g_data;
+    return big_bss[0x80000] + g_zero;
+}
+"#;
+
+/// Reverse `lookup_symbol` of `addr` must name `symbol` at `offset`.
+async fn assert_reverse_lookup(state: &Arc<Mutex<AppState>>, addr: u64, symbol: &str, offset: u64) {
+    let hex = format!("0x{addr:x}");
+    let found = tool(state, "lookup_symbol", json!({ "query": hex })).await;
+    assert_eq!(text(&found["location"]["symbol"]), symbol, "{hex}: {found}");
+    assert_eq!(found["location"]["offset"], offset, "{hex}: {found}");
+}
+
+async fn symbol_addr(state: &Arc<Mutex<AppState>>, name: &str) -> u64 {
+    let found = tool(state, "lookup_symbol", json!({ "query": name })).await;
+    found["addr"]
+        .as_u64()
+        .unwrap_or_else(|| panic!("{name}: {found}"))
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn reverse_lookup_names_bss_globals() {
+    let _serial = crate::tracer::TEST_SERIAL.lock().await;
+    for pie in [true, false] {
+        let base = scratch(if pie { "bss-pie" } else { "bss-no-pie" });
+        let workspace = base.join("workspace");
+        let root = workspace.join("projects").join("p1");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(root.join("bss.c"), BSS_FIXTURE).unwrap();
+        let mut args = vec!["-O0", "-g", "-o", "bss", "bss.c"];
+        if !pie {
+            args.push("-no-pie");
+        }
+        let status = std::process::Command::new("gcc")
+            .args(&args)
+            .current_dir(&root)
+            .status()
+            .expect("gcc available (run in the Docker test container)");
+        assert!(status.success(), "bss fixture build failed (pie={pie})");
+        let state = Arc::new(Mutex::new(AppState::new(workspace, base.join("review"))));
+        {
+            let mut app = state.lock().await;
+            let AppState {
+                session, review, ..
+            } = &mut *app;
+            review
+                .register_session("p1", &root, None, &session.ir)
+                .expect("review session");
+        }
+        tool(&state, "launch", json!({ "binary": "bss" })).await;
+
+        let big = symbol_addr(&state, "big_bss").await;
+        let deep = big + 0x80000;
+        let maps = tool(&state, "maps", json!({})).await;
+        let region = maps["maps"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|r| r["start"].as_u64() <= Some(deep) && Some(deep) < r["end"].as_u64())
+            .unwrap_or_else(|| panic!("0x{deep:x} unmapped (pie={pie}): {maps}"));
+        assert_eq!(text(&region["path"]), "", "anonymous (pie={pie}): {region}");
+
+        assert_reverse_lookup(&state, deep, "big_bss", 0x80000).await;
+        assert_reverse_lookup(&state, big, "big_bss", 0).await;
+        let zero = symbol_addr(&state, "g_zero").await;
+        assert_reverse_lookup(&state, zero, "g_zero", 0).await;
+        let data = symbol_addr(&state, "g_data").await;
+        assert_reverse_lookup(&state, data, "g_data", 0).await;
+        tool(&state, "stop", json!({})).await;
+    }
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn launch_cwd_is_relative_to_the_project_root() {
     let _serial = crate::tracer::TEST_SERIAL.lock().await;
@@ -373,6 +455,151 @@ async fn asan_target_runs_to_exit_under_launch() {
         node.props["env_defaults"]["ASAN_OPTIONS"], "detect_leaks=0",
         "{:?}",
         node.props
+    );
+}
+
+/// `mov rax,[rsp-0x8]` (48 8b 44 24 f8): an int3 over its SIB byte makes it
+/// `mov rax,[rsp+rcx*8-0x8]`, and rcx holds a value that makes that non-canonical.
+const WIDE_FIXTURE: &str = r#"__attribute__((noinline)) long wide(void) {
+    long r;
+    __asm__ volatile(
+        "movabs $0x0100000000000000, %%rcx\n\t"
+        "mov -8(%%rsp), %%rax\n\t"
+        "mov %%rax, %0"
+        : "=r"(r) : : "rax", "rcx");
+    return r;
+}
+int g_after;
+__attribute__((noinline)) void skewed(void) {
+    __asm__ volatile("jmp 3f\n\t.byte 0x48, 0xb8\n\t3:");
+    g_after = 1;
+    g_after += 2;
+}
+int main(void) { skewed(); return (int)(wide() & 1); }
+"#;
+/// Line of `g_after = 1;` in `WIDE_FIXTURE`, right after the bytes that desync a sweep
+/// of `skewed` from its start (`48 b8` reads as a 10-byte `movabs`).
+const SKEWED_LINE: u32 = 13;
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn software_breakpoint_inside_an_instruction_is_refused() {
+    let _serial = crate::tracer::TEST_SERIAL.lock().await;
+    let base = scratch("debug-bp-boundary");
+    let workspace = base.join("workspace");
+    let root = workspace.join("projects").join("p1");
+    std::fs::create_dir_all(&root).unwrap();
+    std::fs::write(root.join("wide.c"), WIDE_FIXTURE).unwrap();
+    let status = std::process::Command::new("gcc")
+        .args(["-O0", "-g", "-o", "wide", "wide.c"])
+        .current_dir(&root)
+        .status()
+        .expect("gcc available (run in the Docker test container)");
+    assert!(status.success(), "fixture build failed");
+    let state = Arc::new(Mutex::new(AppState::new(workspace, base.join("review"))));
+    tool(
+        &state,
+        "launch",
+        json!({ "binary": "wide", "cwd": root.display().to_string() }),
+    )
+    .await;
+    let dis = tool(
+        &state,
+        "disassemble",
+        json!({ "addr": "wide", "count": 16 }),
+    )
+    .await;
+    let mov = dis["instructions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|i| i["bytes"] == "48 8b 44 24 f8")
+        .unwrap_or_else(|| panic!("mov rax,[rsp-0x8] in wide: {dis}"));
+    let mov_at = text(&mov["at"]).to_string();
+    let mov_addr =
+        u64::from_str_radix(text(&mov["addr_hex"]).trim_start_matches("0x"), 16).unwrap();
+    let sib = mov_addr + 3;
+
+    let refused = call_tool("set_breakpoint", json!({ "addr": sib }), &state)
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(
+        refused.contains(&format!("is inside the instruction at {mov_at} (mov rax,")),
+        "{refused}"
+    );
+    assert!(
+        refused.contains(&format!("5 bytes); nearest boundaries: {mov_at}, wide+0x")),
+        "{refused}"
+    );
+    assert!(refused.contains("force: true"), "{refused}");
+
+    // On the boundary, and at the function start: planted as before, no warning.
+    for addr in [json!(mov_addr), json!("wide")] {
+        let bp = tool(&state, "set_breakpoint", json!({ "addr": addr })).await;
+        assert!(
+            bp.get("warning").is_none() && bp.get("boundary_check").is_none(),
+            "{bp}"
+        );
+        tool(&state, "remove_breakpoint", json!({ "id": bp["id"] })).await;
+    }
+    // Data embedded in .text desyncs a sweep from the function start; line-table rows
+    // resync it, so file:line breakpoints after the data plant as before.
+    for line in [SKEWED_LINE, SKEWED_LINE + 1] {
+        let bp = tool(
+            &state,
+            "set_breakpoint",
+            json!({ "addr": format!("wide.c:{line}") }),
+        )
+        .await;
+        assert!(bp.get("warning").is_none(), "{bp}");
+        tool(&state, "remove_breakpoint", json!({ "id": bp["id"] })).await;
+        if line == SKEWED_LINE {
+            let inside = bp["addr"].as_u64().unwrap() + 1;
+            let refused = call_tool("set_breakpoint", json!({ "addr": inside }), &state).await;
+            assert!(
+                refused
+                    .unwrap_err()
+                    .to_string()
+                    .contains("is inside the instruction at skewed+0x"),
+                "{bp}"
+            );
+        }
+    }
+
+    // A hardware breakpoint there corrupts nothing: planted, with a warning.
+    let hw = tool(
+        &state,
+        "set_breakpoint",
+        json!({ "addr": sib, "kind": "hardware" }),
+    )
+    .await;
+    assert!(text(&hw["warning"]).contains("never fires"), "{hw}");
+    tool(&state, "remove_breakpoint", json!({ "id": hw["id"] })).await;
+
+    let forced = tool(
+        &state,
+        "set_breakpoint",
+        json!({ "addr": sib, "force": true }),
+    )
+    .await;
+    let id = forced["id"].as_u64().unwrap();
+    assert!(
+        text(&forced["warning"]).contains("planted with force"),
+        "{forced}"
+    );
+    let crash = tool(&state, "continue", json!({})).await;
+    let reason = &crash["stop_reason"];
+    assert_eq!(reason["kind"], "signal", "{crash}");
+    assert!(
+        matches!(text(&reason["signal"]), "SIGSEGV" | "SIGBUS"),
+        "{crash}"
+    );
+    assert_eq!(
+        text(&reason["note"]),
+        format!(
+            "the faulting instruction contains software breakpoint {id} at +0x3; its 0xCC changed this instruction"
+        ),
+        "{crash}"
     );
 }
 
@@ -854,6 +1081,18 @@ async fn frame_locals_reads_parameters_and_locals_in_every_frame() {
         "{middle}"
     );
 
+    // #470: a caller frame's label is the line of the call, as in `backtrace`, not the
+    // line of its return address (main's `middle(&x);` is followed by `counter = x;`).
+    let bt = tool(&state, "backtrace", json!({ "detail": true })).await;
+    for (frame, call_line) in [(1, 7), (2, 11)] {
+        let out = tool(&state, "frame_locals", json!({ "frame": frame })).await;
+        let label = text(&out["label"]);
+        assert_eq!(label, text(&bt["frames"][frame]["label"]), "{out} / {bt}");
+        assert!(label.ends_with(&format!("fixture.c:{call_line})")), "{out}");
+        assert_eq!(out["call_line"], true, "{out}");
+    }
+    assert!(leaf.get("call_line").is_none(), "{leaf}");
+
     // `names` narrows; a frame past the stack is an error, not a guess.
     let none = tool(
         &state,
@@ -862,7 +1101,41 @@ async fn frame_locals_reads_parameters_and_locals_in_every_frame() {
     )
     .await;
     assert_eq!(none["vars"].as_array().unwrap().len(), 0, "{none}");
-    assert_eq!(none["vars_filtered_out"], 1);
+    assert_eq!(none["vars_filtered_out"], 5);
+    // #478: a name that exists is matched exactly, so `L` is not also `val`, `slot`, `loop`;
+    // a name that does not exist still finds every name containing it.
+    let names = |out: &Value| -> Vec<String> {
+        let vars = out["vars"].as_array().unwrap();
+        let names = vars.iter().map(|v| text(&v["name"]).to_string());
+        names.collect()
+    };
+    let exact = tool(
+        &state,
+        "frame_locals",
+        json!({ "frame": 2, "names": ["L"], "detail": true }),
+    )
+    .await;
+    assert_eq!(names(&exact), ["L"], "{exact}");
+    assert_eq!(exact["names"], json!([{ "name": "L", "matched": "exact" }]));
+    let sub = tool(
+        &state,
+        "frame_locals",
+        json!({ "frame": 2, "names": ["oo"], "detail": true }),
+    )
+    .await;
+    assert_eq!(names(&sub), ["loop"], "{sub}");
+    assert_eq!(sub["names"][0]["matched"], "substring", "{sub}");
+    let lower = tool(
+        &state,
+        "frame_locals",
+        json!({ "frame": 2, "names": ["l"], "detail": true }),
+    )
+    .await;
+    assert_eq!(
+        names(&lower).len(),
+        4,
+        "no `l`: L, val, slot, loop: {lower}"
+    );
     let deep = call_tool("frame_locals", json!({ "frame": 200 }), &state).await;
     assert!(
         deep.unwrap_err().to_string().contains("past the stack"),
@@ -1108,6 +1381,60 @@ async fn type_layout_reads_struct_fields_by_name() {
     assert!(line.contains(" @0x"), "{compact}");
     assert_eq!(compact["member_count"], 3);
     assert_eq!(compact["members_filtered_out"], 2);
+    // #478: `a` names member `a` exactly, also as the last component of `hdr.a`, so it no
+    // longer picks every member containing an `a` (as_int, as_float, ratio).
+    let one = tool(
+        &state,
+        "type_layout",
+        json!({ "type": "pair", "fields": ["a"], "detail": true }),
+    )
+    .await;
+    assert_eq!(one["members"].as_array().unwrap().len(), 1, "{one}");
+    assert_eq!(one["members"][0]["name"], "a", "{one}");
+    assert_eq!(one["fields"], json!([{ "name": "a", "matched": "exact" }]));
+    let nested = tool(
+        &state,
+        "type_layout",
+        json!({ "type": "holder", "depth": 1, "fields": ["a"], "detail": true }),
+    )
+    .await;
+    let names: Vec<&str> = nested["members"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|m| text(&m["name"]))
+        .collect();
+    assert_eq!(names, ["hdr.a"], "{nested}");
+    // An exact parent path also lists its members, as the substring match did.
+    let parent = tool(
+        &state,
+        "type_layout",
+        json!({ "type": "holder", "depth": 1, "fields": ["hdr"], "detail": true }),
+    )
+    .await;
+    let names: Vec<&str> = parent["members"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|m| text(&m["name"]))
+        .collect();
+    assert_eq!(names, ["hdr", "hdr.a", "hdr.b", "hdr.c"], "{parent}");
+    assert_eq!(parent["fields"][0]["matched"], "exact", "{parent}");
+    let flat = tool(
+        &state,
+        "type_layout",
+        json!({ "type": "holder", "fields": ["a"], "detail": true }),
+    )
+    .await;
+    assert_eq!(flat["fields"][0]["matched"], "substring", "{flat}");
+    assert!(
+        flat["members"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|m| m["name"] == "ratio"),
+        "no member `a` without depth: substring match: {flat}"
+    );
     let missing = call_tool("type_layout", json!({ "type": "nope" }), &state).await;
     assert!(missing.unwrap_err().to_string().contains("no struct"));
 }
@@ -1277,6 +1604,20 @@ async fn type_layout_values_follow_typedefs_qualifiers_and_enums() {
     assert_eq!(field("ll")["raw_hex"], "0xfffffffffffffffa");
     assert_eq!(field("cd")["value"], 1.5, "{detail}");
     assert!(field("u").get("value").is_none(), "{detail}");
+    // #471: _Atomic and restrict members keep their type name, size and value.
+    for (name, ty, size, value) in [
+        ("au", "_Atomic unsigned int", 4, Some(json!(13))),
+        ("vu", "volatile unsigned int", 4, Some(json!(14))),
+        ("ci", "const int", 4, Some(json!(-11))),
+        ("rp", "int * restrict", 8, Some(json!("0x0"))),
+        ("al", "_Atomic long int[2]", 16, None),
+    ] {
+        let f = field(name);
+        assert_eq!(f["type"], ty, "{name}: {f}");
+        assert_eq!(f["size"], size, "{name}: {f}");
+        assert_eq!(f.get("value").cloned(), value, "{name}: {f}");
+    }
+    assert_eq!(field("rp")["kind"], "pointer", "{detail}");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -1497,6 +1838,45 @@ async fn disassemble_masks_breakpoints_and_annotates_symbols_and_lines() {
     assert!(text(&call["target"]).ends_with("<leaf>"), "{call}");
     assert!(text(&insns[1]["at"]).starts_with("middle+0x"), "{dis}");
 
+    // #476: register expressions are addresses; no addr defaults to the pc.
+    let at_rip = tool(&state, "disassemble", json!({ "addr": "$rip", "count": 1 })).await;
+    assert_eq!(at_rip["addr_hex"], dis["addr_hex"], "{at_rip}");
+    assert_eq!(at_rip["instructions"][0]["pc"], true, "{at_rip}");
+    let default = tool(&state, "disassemble", json!({})).await;
+    assert_eq!(
+        default["addr_hex"], dis["addr_hex"],
+        "pc at symbol start: {default}"
+    );
+    assert_eq!(default["instructions"][0]["pc"], true, "{default}");
+    let stack = tool(&state, "read_memory", json!({ "addr": "$rsp+8", "len": 8 })).await;
+    let slot = tool(&state, "evaluate", json!({ "expr": "*(u64)($rsp+8)" })).await;
+    let slot_le = slot["value"].as_u64().unwrap().to_le_bytes();
+    let slot_hex: String = slot_le.iter().map(|b| format!("{b:02x}")).collect();
+    assert_eq!(text(&stack["data_hex"]), slot_hex, "{stack}");
+    let ret_bp = tool(&state, "set_breakpoint", json!({ "addr": "*(u64)$rsp" })).await;
+    let ret = tool(&state, "evaluate", json!({ "expr": "*(u64)$rsp" })).await;
+    assert_eq!(ret_bp["addr_hex"], ret["value_hex"], "{ret_bp}");
+    let caller = tool(
+        &state,
+        "lookup_symbol",
+        json!({ "query": ret["value_hex"] }),
+    )
+    .await;
+    assert_eq!(caller["location"]["symbol"], "main", "{caller}");
+    tool(&state, "remove_breakpoint", json!({ "id": ret_bp["id"] })).await;
+    let unknown = call_tool("disassemble", json!({ "addr": "no_such_sym" }), &state).await;
+    let unknown = unknown.unwrap_err().to_string();
+    assert!(
+        unknown.contains("unknown symbol `no_such_sym`"),
+        "{unknown}"
+    );
+    let bad_reg = call_tool("disassemble", json!({ "addr": "$nope+1" }), &state).await;
+    let bad_reg = bad_reg.unwrap_err().to_string();
+    assert!(
+        bad_reg.contains("unknown symbol or expression"),
+        "{bad_reg}"
+    );
+
     // A breakpoint not yet hit still holds its int3 in memory; it reads back masked.
     let leaf_bp = tool(&state, "set_breakpoint", json!({ "addr": "leaf" })).await;
     let at_leaf = tool(&state, "disassemble", json!({ "addr": "leaf", "count": 2 })).await;
@@ -1549,5 +1929,13 @@ async fn disassemble_masks_breakpoints_and_annotates_symbols_and_lines() {
         after["instructions"][0]["text"], "nop",
         "patch survives removal: {after}"
     );
+
+    // #476: off the symbol start, the default window leads in from earlier instructions.
+    tool(&state, "step", json!({})).await;
+    tool(&state, "step", json!({})).await;
+    let lead_in = tool(&state, "disassemble", json!({ "count": 4 })).await;
+    let rows = lead_in["instructions"].as_array().unwrap();
+    assert_eq!(lead_in["addr_hex"], dis["addr_hex"], "{lead_in}");
+    assert_eq!(rows[2]["pc"], true, "two instructions in: {lead_in}");
     assert!(crate::mcp::is_debugger_tool("disassemble"), "lease-gated");
 }

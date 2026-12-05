@@ -102,7 +102,7 @@
       "inputSchema": {
         "properties": {
           "addr": {
-            "description": "Address: integer, \"0x..\" hex, symbol, symbol+off, module!symbol, or file:line",
+            "description": "Address: integer, \"0x..\" hex, symbol, symbol+off, module!symbol, file:line, or a register expression ($rip, $rsp+0x20, *(u64)$rsp)",
             "type": [
               "integer",
               "string"
@@ -126,7 +126,7 @@
       "inputSchema": {
         "properties": {
           "addr": {
-            "description": "Address: integer, \"0x..\" hex, symbol, symbol+off, module!symbol, or file:line",
+            "description": "Address: integer, \"0x..\" hex, symbol, symbol+off, module!symbol, file:line, or a register expression ($rip, $rsp+0x20, *(u64)$rsp)",
             "type": [
               "integer",
               "string"
@@ -185,7 +185,7 @@
       "name": "set_regs"
     },
     {
-      "description": "Plant a breakpoint or data watchpoint at addr (a symbol, file:line or address). kind=software (int3, default), hardware (execute, DR slot), watch_write (stop after a write of len bytes) or watch_rw (after a read or write). Watchpoints share the 4 DR slots with hardware breakpoints; addr must be aligned to len. The stop reports old/new bytes and the instruction after the access.",
+      "description": "Plant a breakpoint or data watchpoint at addr (a symbol, file:line, address or register expression; *(u64)$rsp at a function entry is the return address). kind=software (int3, default), hardware (execute, DR slot), watch_write (stop after a write of len bytes) or watch_rw (after a read or write). Watchpoints share the 4 DR slots with hardware breakpoints; addr must be aligned to len. The stop reports old/new bytes and the instruction after the access. An address inside an instruction of its function is refused for software (pass force) and warned for hardware.",
       "inputSchema": {
         "properties": {
           "action": {
@@ -198,7 +198,7 @@
             "type": "string"
           },
           "addr": {
-            "description": "Address: integer, \"0x..\" hex, symbol, symbol+off, module!symbol, or file:line",
+            "description": "Address: integer, \"0x..\" hex, symbol, symbol+off, module!symbol, file:line, or a register expression ($rip, $rsp+0x20, *(u64)$rsp)",
             "type": [
               "integer",
               "string"
@@ -207,6 +207,11 @@
           "condition": {
             "description": "Only stop (or log) when true, evaluated on the hitting thread: `lhs OP rhs` with == != < <= > >= over registers, numbers and loads, e.g. \"rdi == 3\" or \"*(u32)(rsi+16) > 2\"",
             "type": "string"
+          },
+          "force": {
+            "default": false,
+            "description": "Plant a software breakpoint even inside an instruction (refused by default: its int3 corrupts the instruction). Without a sized function symbol (JIT code, stripped binaries) the boundary is not checked and the result says boundary_check: skipped. A raw address after data embedded in .text, with no symbol or line-table row between them, can be misreported as inside an instruction: check with disassemble and pass force",
+            "type": "boolean"
           },
           "kind": {
             "default": "software",
@@ -269,7 +274,7 @@
       "inputSchema": {
         "properties": {
           "addr": {
-            "description": "Optional base address of an instance",
+            "description": "Optional base address of an instance: integer, \"0x..\" hex, symbol, symbol+off, or a register expression ($rdi, *(u64)($rsp+8))",
             "type": [
               "integer",
               "string"
@@ -285,7 +290,7 @@
             "type": "boolean"
           },
           "fields": {
-            "description": "Only members whose name contains one of these (case ignored)",
+            "description": "Only these members: the exact name if one matches, else names containing it (case ignored)",
             "items": {
               "type": "string"
             },
@@ -349,7 +354,7 @@
             "type": "integer"
           },
           "names": {
-            "description": "Only variables whose name contains one of these (case ignored)",
+            "description": "Only these variables: the exact name if one matches, else names containing it (case ignored)",
             "items": {
               "type": "string"
             },
@@ -380,11 +385,11 @@
       "name": "lookup_symbol"
     },
     {
-      "description": "Decode x86-64 instructions in the live target (Intel syntax). addr takes an address, symbol, symbol+off or file:line. Each instruction has addr_hex, bytes, text, symbol+offset (at), the source line where it changes, branch targets with their symbol, and the breakpoint id where one is set; breakpoint bytes are masked back to the original instruction and the current pc is flagged. Give count (default 16) or a byte range (bytes).",
+      "description": "Decode x86-64 instructions in the live target (Intel syntax). addr takes an address, symbol, symbol+off, file:line or register expression ($rip); without addr it starts a few instructions before the current pc. Each instruction has addr_hex, bytes, text, symbol+offset (at), the source line where it changes, branch targets with their symbol, and the breakpoint id where one is set; breakpoint bytes are masked back to the original instruction and the current pc is flagged. Give count (default 16) or a byte range (bytes).",
       "inputSchema": {
         "properties": {
           "addr": {
-            "description": "Address: integer, \"0x..\" hex, symbol, symbol+off, module!symbol, or file:line",
+            "description": "Address: integer, \"0x..\" hex, symbol, symbol+off, module!symbol, file:line, or a register expression ($rip, $rsp+0x20, *(u64)$rsp). Default: a few instructions before the current pc",
             "type": [
               "integer",
               "string"
@@ -399,9 +404,6 @@
             "type": "integer"
           }
         },
-        "required": [
-          "addr"
-        ],
         "type": "object"
       },
       "name": "disassemble"
@@ -553,7 +555,7 @@
       "name": "project"
     },
     {
-      "description": "Record an agent-authored constraint in the IR as a Contract or IntentNote with a ConstrainedBy edge.",
+      "description": "Record an agent-authored constraint in the IR as a Contract or IntentNote with a ConstrainedBy edge, optionally with a memory guard (advisory, see list_memory_guards).",
       "inputSchema": {
         "properties": {
           "expression": {
@@ -571,6 +573,51 @@
               "intent"
             ],
             "type": "string"
+          },
+          "memory": {
+            "description": "Optional memory guard on a live target's address range. Advisory: recorded in the IR, listed by list_memory_guards and shown to the human; not enforced on write_memory or at stops yet.",
+            "properties": {
+              "addr": {
+                "description": "Start address, integer or \"0x..\" hex",
+                "type": [
+                  "integer",
+                  "string"
+                ]
+              },
+              "expr": {
+                "description": "Required for value_eq, value_in and invariant",
+                "type": "string"
+              },
+              "len": {
+                "maximum": 67108864,
+                "minimum": 1,
+                "type": "integer"
+              },
+              "region": {
+                "description": "Optional label, e.g. a symbol or struct field",
+                "type": "string"
+              },
+              "rule": {
+                "enum": [
+                  "no_agent_write",
+                  "value_eq",
+                  "value_in",
+                  "invariant"
+                ],
+                "type": "string"
+              },
+              "target_id": {
+                "description": "pid:<n> of the target",
+                "type": "string"
+              }
+            },
+            "required": [
+              "target_id",
+              "addr",
+              "len",
+              "rule"
+            ],
+            "type": "object"
           },
           "target": {
             "description": "Optional node id to constrain; defaults to active process",
