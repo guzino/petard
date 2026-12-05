@@ -2713,14 +2713,26 @@ impl DebugSession {
     pub fn lookup_symbol(&mut self, query: &str, limit: usize) -> Result<serde_json::Value> {
         let resolver = self.resolver()?;
         let q = query.trim();
-        if let Ok(addr) = resolver.resolve_str(q) {
-            let loc = resolver.locate(addr);
-            return Ok(serde_json::json!({
-                "query": q,
-                "addr": addr,
-                "addr_hex": format!("0x{addr:x}"),
-                "location": loc.map(|l| l.to_json()),
-            }));
+        match resolver.resolve_str(q) {
+            Ok(addr) => {
+                let loc = resolver.locate(addr);
+                return Ok(serde_json::json!({
+                    "query": q,
+                    "addr": addr,
+                    "addr_hex": format!("0x{addr:x}"),
+                    "location": loc.map(|l| l.to_json()),
+                }));
+            }
+            // A `file:line` that does not resolve is not a name to search for: say why.
+            Err(e) if crate::symbols::split_file_line(q).is_some() => {
+                return Ok(serde_json::json!({
+                    "query": q,
+                    "matches": [],
+                    "modules": resolver.module_count(),
+                    "note": format!("{e:#}"),
+                }));
+            }
+            Err(_) => {}
         }
         let matches = resolver.search(q, limit.clamp(1, 200));
         Ok(serde_json::json!({
