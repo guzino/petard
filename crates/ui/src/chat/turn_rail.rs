@@ -618,7 +618,11 @@ mod tests {
             assert!(lens.a() < 64, "lens stays see-through");
         }
         let (rest, rest_edge) = lens_colors(false);
-        assert_eq!((rest.a(), rest_edge.a()), (0, 0), "at rest the lens is not drawn");
+        assert_eq!(
+            (rest.a(), rest_edge.a()),
+            (0, 0),
+            "at rest the lens is not drawn"
+        );
         let (hover, hover_edge) = lens_colors(true);
         assert!(
             hover.a() <= 8 && hover_edge.a() <= 48,

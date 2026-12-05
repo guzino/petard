@@ -5218,7 +5218,7 @@ mod tests {
             }],
             ..Default::default()
         };
-        let mut run = |mut input: egui::RawInput, current: NavId| {
+        let run = |mut input: egui::RawInput, current: NavId| {
             // As in the app: Ctrl+Tab leaves the raw input before the pass.
             let tab = take_page_tab(&mut input.events);
             let mut out = None;

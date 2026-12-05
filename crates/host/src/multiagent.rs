@@ -434,6 +434,7 @@ impl MultiAgentRegistry {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn finish_worker(
         &mut self,
         agent_id: &str,

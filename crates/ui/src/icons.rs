@@ -506,6 +506,7 @@ pub fn paint_send_arrow(p: &Painter, c: Pos2, color: Color32) {
 }
 
 /// Chat Stop: filled 9x9 rounded square.
+#[cfg(test)]
 pub fn paint_stop_square(p: &Painter, c: Pos2, color: Color32) {
     paint_stop_square_sized(p, c, 9.0, color);
 }

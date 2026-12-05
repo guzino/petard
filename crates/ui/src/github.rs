@@ -453,6 +453,7 @@ pub fn build_clone_request_body(
 }
 
 /// Body for `POST /github/installation`. The installation id and the OAuth identity only.
+#[cfg(test)]
 pub fn installation_connect_body(
     installation_id: u64,
     login: &str,

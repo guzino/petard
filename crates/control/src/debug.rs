@@ -866,7 +866,7 @@ impl DebugSession {
         let report_fd = persona_pipe.child_fd();
         unsafe {
             cmd.pre_exec(move || {
-                ptrace::traceme().map_err(|e| std::io::Error::other(e))?;
+                ptrace::traceme().map_err(std::io::Error::other)?;
                 launch_env::apply_in_child(aslr, report_fd);
                 Ok(())
             });
@@ -880,9 +880,8 @@ impl DebugSession {
         std::mem::forget(child_proc);
         let binary = binary.as_str();
 
-        let status = wait_for_stop(child).map_err(|e| {
+        let status = wait_for_stop(child).inspect_err(|_| {
             self.forget_pid(child.as_raw(), "launch_wait_failed");
-            e
         })?;
         if matches!(
             status,
@@ -968,9 +967,8 @@ impl DebugSession {
         }
         let child = Pid::from_raw(pid);
         ptrace::attach(child).map_err(|e| attach_error(pid, e))?;
-        let status = wait_for_stop(child).map_err(|e| {
+        let status = wait_for_stop(child).inspect_err(|_| {
             let _ = ptrace::detach(child, None);
-            e
         })?;
         if matches!(
             status,

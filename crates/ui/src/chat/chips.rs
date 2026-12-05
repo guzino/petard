@@ -118,6 +118,7 @@ pub fn human_bytes(n: usize) -> String {
 }
 
 impl ContextChip {
+    #[cfg(test)]
     pub fn new(kind: ChipKind, label: impl Into<String>, payload: impl Into<String>) -> Self {
         let label = label.into();
         let payload = payload.into();

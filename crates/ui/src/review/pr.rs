@@ -228,9 +228,11 @@ mod tests {
 
     #[test]
     fn sheet_starts_from_the_revision_and_posts_the_human_text() {
-        let mut view = ProjectionViewDto::default();
-        view.revision = 4;
-        view.tree_hash = "5fbd6dc6aa6b".into();
+        let mut view = ProjectionViewDto {
+            revision: 4,
+            tree_hash: "5fbd6dc6aa6b".into(),
+            ..ProjectionViewDto::default()
+        };
         view.provenance.summary = "Fix issue 160".into();
         view.provenance.rationale = "The gate was wrong. See #160.".into();
         view.tests.push(TestResultItemDto {
@@ -284,9 +286,11 @@ mod tests {
 
     #[test]
     fn defaults_with_branch_reuses_last_published_branch_and_enables_update_existing() {
-        let mut view = ProjectionViewDto::default();
-        view.revision = 2;
-        view.tree_hash = "abc123def456".into();
+        let mut view = ProjectionViewDto {
+            revision: 2,
+            tree_hash: "abc123def456".into(),
+            ..ProjectionViewDto::default()
+        };
         view.provenance.summary = "Follow up fix".into();
 
         let fresh = pr_defaults_with_branch(&view, "main", None);
