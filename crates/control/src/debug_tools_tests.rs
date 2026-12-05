@@ -2713,6 +2713,7 @@ char *under, *pair;
 char *heap_before, *heap_stack, *heap_after;
 void *locals[4];
 void *selfs[4];
+void *main_self;
 pthread_barrier_t bar;
 __attribute__((noinline)) void ready(void) {}
 void *parked(void *arg) {
@@ -2730,6 +2731,7 @@ static void start(pthread_t *t, void *stack, size_t size, long slot) {
     pthread_create(t, &a, parked, (void *)slot);
 }
 int main(void) {
+    main_self = (void *)pthread_self();
     heap_before = malloc(64);
     heap_stack = malloc(HEAP_STACK);
     heap_after = malloc(64);
@@ -2801,18 +2803,42 @@ async fn addr_info_bounds_thread_stacks_by_their_tcb_and_ignores_stale_perf_maps
         Some(owners[1]),
         "{upper}"
     );
-    // Above fs_base at the top of a default stack mapping: that thread's TCB.
+    // From fs_base up, at the top of a default stack mapping: that thread's TCB, from
+    // its first to its last byte.
+    let tcb_size = read_u64_at(&state, "libc.so.6!_thread_db_sizeof_pthread").await & 0xffff_ffff;
     let local = read_u64_at(&state, "locals+24").await;
     let default_owner = addr_info(&state, json!(local)).await["thread_stack_of"].as_i64();
     let tcb3 = read_u64_at(&state, "selfs+24").await;
-    let tcb = addr_info(&state, json!(tcb3 + 0x10)).await;
-    assert_eq!(tcb["class"], "tcb", "{tcb}");
-    assert_eq!(tcb["tcb_of"].as_i64(), default_owner, "{tcb}");
+    for at in [0, 0x10, tcb_size - 1] {
+        let tcb = addr_info(&state, json!(tcb3 + at)).await;
+        assert_eq!(tcb["class"], "tcb", "{tcb}");
+        assert_eq!(tcb["tcb_of"].as_i64(), default_owner, "{tcb}");
+        assert_eq!(
+            text(&tcb["summary"]),
+            format!(
+                "TCB of thread {} (fs_base+0x{at:x})",
+                default_owner.unwrap()
+            ),
+            "{tcb}"
+        );
+    }
+    let at_fs_base = addr_info(&state, json!(tcb0)).await;
     assert_eq!(
-        text(&tcb["summary"]),
-        format!("TCB of thread {} (fs_base+0x10)", default_owner.unwrap()),
-        "{tcb}"
+        at_fs_base["tcb_of"].as_i64(),
+        Some(owners[0]),
+        "{at_fs_base}"
     );
+    // The main thread's sp is in [stack]; its TCB is elsewhere and still named.
+    let main_tcb = read_u64_at(&state, "main_self").await;
+    for at in [0, 0x10] {
+        let tcb = addr_info(&state, json!(main_tcb + at)).await;
+        assert_eq!(tcb["tcb_of"].as_i64(), Some(pid), "{tcb}");
+        assert!(
+            text(&tcb["summary"]).contains(&format!("TCB of thread {pid} (fs_base+0x{at:x})")),
+            "{tcb}"
+        );
+        assert!(tcb["near_thread_stack"].is_null(), "{tcb}");
+    }
 
     // A stack in a malloc'd buffer names its thread; the heap around it does not.
     let local = read_u64_at(&state, "locals+16").await;

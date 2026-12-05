@@ -5798,10 +5798,15 @@ fn stack_rlimit(pid: i32) -> Option<u64> {
         .ok()
 }
 
-/// `sizeof(struct pthread)` from the target's glibc, which exports it for libthread_db.
+/// `sizeof(struct pthread)` from the target's glibc, which exports it for libthread_db:
+/// libc.so.6's definition, else (a static program) the program's own.
 fn tcb_size(pid: Pid, resolver: &Resolver) -> u64 {
+    const NAME: &str = "_thread_db_sizeof_pthread";
     let read = || {
-        let at = resolver.resolve_str("_thread_db_sizeof_pthread").ok()?;
+        let at = resolver
+            .resolve_str(&format!("libc.so.6!{NAME}"))
+            .or_else(|_| resolver.resolve_str(NAME))
+            .ok()?;
         let mut buf = [0u8; 4];
         read_proc_mem(pid, at, &mut buf).ok()?;
         let size = u64::from(u32::from_le_bytes(buf));
