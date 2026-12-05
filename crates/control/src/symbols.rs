@@ -561,9 +561,15 @@ impl SymbolCache {
         info
     }
 
-    /// The perf map of `pid`, re-read from where the last read stopped when its size or
-    /// mtime changed. The path is opened through `/proc/<pid>/root` so it is the target's
-    /// `/tmp`, without following a final symlink and only as a regular file.
+    /// Forgets what was read of `pid`'s perf map: the process is gone or the pid is new.
+    pub fn forget_process(&mut self, pid: i32) {
+        self.perf_maps.remove(&pid);
+    }
+
+    /// The perf map of `pid`, re-read when its size or mtime changed: from where the last
+    /// read stopped when the file only grew, else from the start. The path is opened
+    /// through `/proc/<pid>/root` so it is the target's `/tmp`, without following a final
+    /// symlink and only as a regular file.
     fn perf_map(&mut self, pid: i32) -> Option<PerfMap> {
         let path = format!("/tmp/perf-{pid}.map");
         let opened = fs::OpenOptions::new()
@@ -580,23 +586,20 @@ impl SymbolCache {
         };
         let state = self.perf_maps.entry(pid).or_default();
         let stamp: Stamp = (meta.len(), meta.modified().ok());
-        if meta.ino() != state.ino || meta.len() < state.read_to {
-            *state = PerfMapFile {
-                ino: meta.ino(),
-                ..PerfMapFile::default()
-            };
-        }
         if state.stamp != Some(stamp) {
+            if !state.only_grew(&mut file, &meta) {
+                *state = PerfMapFile {
+                    ino: meta.ino(),
+                    ..PerfMapFile::default()
+                };
+            }
             state.stamp = Some(stamp);
             let want = meta
                 .len()
                 .min(MAX_PERF_MAP_BYTES)
                 .saturating_sub(state.read_to)
                 .min(MAX_PERF_MAP_READ);
-            let mut tail = Vec::new();
-            if want > 0 && file.seek(SeekFrom::Start(state.read_to)).is_ok() {
-                let _ = (&mut file).take(want).read_to_end(&mut tail);
-            }
+            let tail = read_at(&mut file, state.read_to, want).unwrap_or_default();
             // A partial last line waits for its newline, unless a full read has none.
             let complete = match tail.iter().rposition(|&b| b == b'\n') {
                 Some(i) => i + 1,
@@ -605,6 +608,10 @@ impl SymbolCache {
             };
             Arc::make_mut(&mut state.entries).add_lines(&tail[..complete]);
             state.read_to += complete as u64;
+            if state.prefix.len() < PERF_MAP_PREFIX && state.read_to > state.prefix.len() as u64 {
+                let len = state.read_to.min(PERF_MAP_PREFIX as u64);
+                state.prefix = read_at(&mut file, 0, len).unwrap_or_default();
+            }
             if want == MAX_PERF_MAP_READ {
                 // More may follow this read; a partial line waits for the next change.
                 state.stamp = None;
@@ -613,6 +620,7 @@ impl SymbolCache {
         Some(PerfMap {
             path,
             bytes: state.read_to,
+            truncated: state.entries.truncated || meta.len() > MAX_PERF_MAP_BYTES,
             entries: state.entries.clone(),
         })
     }
@@ -660,20 +668,57 @@ impl SymbolCache {
     }
 }
 
+/// Bytes from the start of a perf map kept to tell an append from a rewrite.
+const PERF_MAP_PREFIX: usize = 256;
+
 /// Read position in one target's perf map file.
 #[derive(Default)]
 struct PerfMapFile {
     ino: u64,
     stamp: Option<Stamp>,
     read_to: u64,
+    prefix: Vec<u8>,
     entries: Arc<PerfMapEntries>,
+}
+
+impl PerfMapFile {
+    /// Whether the file is the one read so far with bytes appended: same inode, still
+    /// as long, a newline where the last read stopped and the same first bytes. A
+    /// rewrite in place (`O_TRUNC`, then write) fails one of these.
+    fn only_grew(&self, file: &mut fs::File, meta: &fs::Metadata) -> bool {
+        if meta.ino() != self.ino || meta.len() < self.read_to {
+            return false;
+        }
+        if self.read_to == 0 {
+            return true;
+        }
+        read_at(file, self.read_to - 1, 1).as_deref() == Some(b"\n")
+            && read_at(file, 0, self.prefix.len() as u64).as_deref() == Some(&self.prefix[..])
+    }
+}
+
+/// Up to `len` bytes of `file` from `offset`.
+fn read_at(file: &mut fs::File, offset: u64, len: u64) -> Option<Vec<u8>> {
+    file.seek(SeekFrom::Start(offset)).ok()?;
+    let mut buf = Vec::new();
+    file.take(len).read_to_end(&mut buf).ok()?;
+    Some(buf)
 }
 
 /// A perf map as of one resolver.
 struct PerfMap {
     path: String,
     bytes: u64,
+    truncated: bool,
     entries: Arc<PerfMapEntries>,
+}
+
+/// One perf map range; `seq` orders entries by when they were added.
+#[derive(Debug, Clone)]
+struct PerfEntry {
+    end: u64,
+    name: String,
+    seq: u64,
 }
 
 /// JIT code ranges from perf map lines `START SIZE name` (hex, perf's `jit-interface.txt`).
@@ -681,7 +726,10 @@ struct PerfMap {
 /// reuse addresses.
 #[derive(Debug, Default, Clone)]
 struct PerfMapEntries {
-    by_start: BTreeMap<u64, (u64, String)>,
+    by_start: BTreeMap<u64, PerfEntry>,
+    added: u64,
+    /// An entry was dropped at `MAX_PERF_MAP_ENTRIES`.
+    truncated: bool,
 }
 
 impl PerfMapEntries {
@@ -698,33 +746,68 @@ impl PerfMapEntries {
             .by_start
             .range(..end)
             .rev()
-            .take_while(|(_, (e, _))| *e > start)
+            .take_while(|(_, e)| e.end > start)
             .map(|(&s, _)| s)
             .collect();
         for s in overlapped {
             self.by_start.remove(&s);
         }
-        if self.by_start.len() < MAX_PERF_MAP_ENTRIES {
-            self.by_start.insert(start, (end, name));
+        if self.by_start.len() >= MAX_PERF_MAP_ENTRIES {
+            self.truncated = true;
+            return;
         }
+        self.added += 1;
+        let seq = self.added;
+        self.by_start.insert(start, PerfEntry { end, name, seq });
     }
 
-    /// Start and name of the range covering `addr`.
+    /// Start, end and name of the range covering `addr`.
     fn at(&self, addr: u64) -> Option<(u64, u64, &str)> {
-        let (&start, (end, name)) = self.by_start.range(..=addr).next_back()?;
-        (addr < *end).then_some((start, *end, name.as_str()))
+        let (&start, e) = self.by_start.range(..=addr).next_back()?;
+        (addr < e.end).then_some((start, e.end, e.name.as_str()))
     }
 
+    /// Start of the most recently added entry named `name`.
     fn start_of(&self, name: &str) -> Option<u64> {
         self.by_start
             .iter()
-            .find(|(_, (_, n))| n == name)
+            .filter(|(_, e)| e.name == name)
+            .max_by_key(|(_, e)| e.seq)
             .map(|(&s, _)| s)
     }
 }
 
-/// `7f00a000 2a jit_answer` -> `(start, end, name)`; `None` for a malformed line. Control
-/// characters in the name become `?` and it is cut to `MAX_PERF_NAME_CHARS`.
+/// Unicode format characters (category Cf: bidi overrides, zero-width marks) that would
+/// let a target-written name display as something else.
+fn is_format_char(c: char) -> bool {
+    matches!(
+        c as u32,
+        0xad | 0x600..=0x605
+            | 0x61c
+            | 0x6dd
+            | 0x70f
+            | 0x890..=0x891
+            | 0x8e2
+            | 0x180e
+            | 0x200b..=0x200f
+            | 0x202a..=0x202e
+            | 0x2060..=0x2064
+            | 0x2066..=0x206f
+            | 0xfeff
+            | 0xfff9..=0xfffb
+            | 0x110bd
+            | 0x110cd
+            | 0x13430..=0x1343f
+            | 0x1bca0..=0x1bca3
+            | 0x1d173..=0x1d17a
+            | 0xe0001
+            | 0xe0020..=0xe007f
+    )
+}
+
+/// `7f00a000 2a jit_answer` -> `(start, end, name)`; `None` for a malformed line. In the
+/// name, control characters become `?`, format characters are dropped, and it is cut to
+/// `MAX_PERF_NAME_CHARS`.
 fn parse_perf_map_line(line: &[u8]) -> Option<(u64, u64, String)> {
     let line = String::from_utf8_lossy(line);
     let (start, rest) = line.trim().split_once(' ')?;
@@ -738,16 +821,17 @@ fn parse_perf_map_line(line: &[u8]) -> Option<(u64, u64, String)> {
     };
     let start = hex(start)?;
     let end = start.checked_add(hex(size)?)?;
-    let name = name.trim();
-    if name.is_empty() || end == start {
+    if end == start {
         return None;
     }
-    let name = name
+    let name: String = name
         .chars()
+        .filter(|&c| !is_format_char(c))
         .take(MAX_PERF_NAME_CHARS)
         .map(|c| if c.is_control() { '?' } else { c })
         .collect();
-    Some((start, end, name))
+    let name = name.trim();
+    (!name.is_empty()).then(|| (start, end, name.to_string()))
 }
 
 /// Grow each module over its anonymous `.bss` tail, up to its last PT_LOAD's `memsz`
@@ -795,7 +879,8 @@ pub struct Location {
 }
 
 impl Location {
-    /// `array_extend_impl+0x55 (py/objarray.c:130)`, or the module and offset.
+    /// `array_extend_impl+0x55 (py/objarray.c:130)`, or the module and offset. Names from
+    /// the target-written perf map end in ` [perf-map]`.
     pub fn label(&self) -> String {
         let mut s = match &self.symbol {
             Some(sym) if self.offset == 0 => sym.clone(),
@@ -804,6 +889,9 @@ impl Location {
         };
         if let (Some(file), Some(line)) = (&self.file, self.line) {
             s.push_str(&format!(" ({}:{line})", short_path(file)));
+        }
+        if self.module == PERF_MAP_MODULE {
+            s.push_str(" [perf-map]");
         }
         s
     }
@@ -910,9 +998,6 @@ impl Resolver {
 
     /// Runtime start and size of the sized function symbol covering `addr`.
     pub fn function_bounds(&self, addr: u64) -> Option<(u64, u64)> {
-        if let Some((start, end, _)) = self.perf_map_at(addr) {
-            return Some((start, end - start));
-        }
         let m = self.module_at(addr)?;
         let (sym, offset) = m.info.symbol_at(addr.wrapping_sub(m.bias()))?;
         (sym.func && sym.size > 0).then(|| (addr - offset, sym.size))
@@ -997,6 +1082,9 @@ impl Resolver {
             Some((m, n)) if !m.ends_with("operator") => (Some(m), n),
             _ => (None, base),
         };
+        if module_filter == Some("perf-map") {
+            return Ok(self.perf_map_start(name)?.wrapping_add_signed(delta));
+        }
         for m in &self.modules {
             if module_filter.is_some_and(|f| basename(&m.info.path) != f) {
                 continue;
@@ -1006,19 +1094,27 @@ impl Resolver {
                 return Ok(addr.wrapping_add_signed(delta));
             }
         }
-        if module_filter.is_none_or(|f| f == "perf-map") {
-            if let Some(start) = self
-                .perf_map
-                .as_ref()
-                .and_then(|p| p.entries.start_of(name))
-            {
-                return Ok(start.wrapping_add_signed(delta));
-            }
-        }
         bail!(
             "unknown symbol `{name}`; use lookup_symbol to search, pass an address, \
              or a register expression like $rsp+0x20"
         )
+    }
+
+    /// Start of the perf map entry `name`, only outside every module: the target writes
+    /// the perf map, so it never names code a module already covers.
+    fn perf_map_start(&self, name: &str) -> Result<u64> {
+        let start = self
+            .perf_map
+            .as_ref()
+            .and_then(|p| p.entries.start_of(name))
+            .ok_or_else(|| anyhow!("no perf map entry `{name}` in /tmp/perf-<pid>.map"))?;
+        if let Some(m) = self.module_at(start) {
+            bail!(
+                "perf map entry `{name}` at 0x{start:x} lies inside {}; perf map names                  only cover code outside mapped files",
+                m.info.path
+            );
+        }
+        Ok(start)
     }
 
     /// Symbols whose demangled or mangled name contains `needle`, main program first (at
@@ -1049,16 +1145,16 @@ impl Resolver {
             }
         }
         let jit = self.perf_map.iter().flat_map(|p| p.entries.by_start.iter());
-        for (&start, (end, name)) in jit {
+        for (&start, e) in jit {
             if out.len() >= limit {
                 break;
             }
-            if name.contains(needle) {
+            if e.name.contains(needle) {
                 out.push(json!({
-                    "name": name,
+                    "name": format!("perf-map!{}", e.name),
                     "addr": start,
                     "addr_hex": format!("0x{start:x}"),
-                    "size": end - start,
+                    "size": e.end - start,
                     "kind": "function",
                     "module": PERF_MAP_MODULE,
                 }));
@@ -1067,13 +1163,15 @@ impl Resolver {
         out
     }
 
-    /// `{path, entries, bytes}` of the target's perf map, `None` when it has none.
+    /// `{path, entries, bytes, truncated}` of the target's perf map, `None` when it has
+    /// none.
     pub fn perf_map_summary(&self) -> Option<Value> {
         let p = self.perf_map.as_ref()?;
         Some(json!({
             "path": p.path,
             "entries": p.entries.by_start.len(),
             "bytes": p.bytes,
+            "truncated": p.truncated,
         }))
     }
 
@@ -1466,7 +1564,9 @@ int main(int argc, char **) {
              5000 10\n\
              6000 -1 negative\n\
              ffffffffffffffff 2 wraps\n\
-             7000 10 a\u{7}bell\n",
+             7000 10 a\u{7}bell\n\
+             8000 10 ad\u{202e}min\u{200b}_x\n\
+             9000 10 \u{feff}\n",
         );
         assert_eq!(e.at(0x1000), Some((0x1000, 0x1010, "jit_answer")));
         assert_eq!(e.at(0x100f).map(|r| r.2), Some("jit_answer"));
@@ -1474,7 +1574,13 @@ int main(int argc, char **) {
         assert_eq!(e.at(0x2004).map(|r| r.2), Some("py::f:/app/x.py"));
         assert_eq!(e.at(0x3001).map(|r| r.2), Some("LuaJIT trace 15"));
         assert_eq!(e.at(0x7000).map(|r| r.2), Some("a?bell"));
-        assert_eq!(e.by_start.len(), 4, "{e:?}");
+        assert_eq!(e.at(0x8000).map(|r| r.2), Some("admin_x"));
+        assert_eq!(
+            e.at(0x9000),
+            None,
+            "a name of format characters only is empty"
+        );
+        assert_eq!(e.by_start.len(), 5, "{e:?}");
         let long = perf_entries(&format!("1000 1 {}\n", "n".repeat(5000)));
         assert_eq!(long.at(0x1000).unwrap().2.len(), MAX_PERF_NAME_CHARS);
     }
@@ -1490,6 +1596,32 @@ int main(int argc, char **) {
         assert_eq!(e.at(0x1150), None, "old_b was replaced: {e:?}");
         assert_eq!(e.at(0x1305).map(|r| r.2), Some("keep"));
         assert_eq!(e.start_of("new"), Some(0x10f0));
+    }
+
+    #[test]
+    fn a_repeated_perf_map_name_resolves_to_its_latest_entry() {
+        let e = perf_entries("5000 10 trace\n1000 10 trace\n9000 10 other\n");
+        assert_eq!(e.start_of("trace"), Some(0x1000));
+        let e = perf_entries("1000 10 trace\n5000 10 trace\n");
+        assert_eq!(e.start_of("trace"), Some(0x5000));
+    }
+
+    /// Writes `text` over `path` in place (same inode), as `jcmd Compiler.perfmap` does.
+    fn rewrite_in_place(path: &str, text: &str) {
+        let mut f = fs::OpenOptions::new()
+            .write(true)
+            .truncate(true)
+            .open(path)
+            .unwrap();
+        std::io::Write::write_all(&mut f, text.as_bytes()).unwrap();
+    }
+
+    fn perf_names(map: &PerfMap) -> Vec<&str> {
+        map.entries
+            .by_start
+            .values()
+            .map(|e| e.name.as_str())
+            .collect()
     }
 
     #[test]
@@ -1512,6 +1644,19 @@ int main(int argc, char **) {
         let map = cache.perf_map(pid).unwrap();
         assert_eq!(map.entries.by_start.len(), 1, "{:?}", map.entries);
         assert_eq!(map.entries.at(0x3000).map(|r| r.2), Some("rewritten"));
+
+        // Rewritten in place and longer than what was read: a new first line...
+        rewrite_in_place(&path, "4000 10 fresh_a\n5000 10 fresh_b_long_name\n");
+        let map = cache.perf_map(pid).unwrap();
+        assert_eq!(perf_names(&map), ["fresh_a", "fresh_b_long_name"]);
+        // ...and the same first line with a different second one.
+        rewrite_in_place(&path, "4000 10 fresh_a\n6000 10 other_one_xx\n7000 1 x\n");
+        let map = cache.perf_map(pid).unwrap();
+        assert_eq!(perf_names(&map), ["fresh_a", "other_one_xx", "x"]);
+        assert!(!map.truncated);
+        cache.forget_process(pid);
+        assert!(cache.perf_maps.is_empty());
+
         fs::remove_file(&path).unwrap();
         assert!(cache.perf_map(pid).is_none());
     }

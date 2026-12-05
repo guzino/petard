@@ -633,6 +633,7 @@ impl DebugSession {
         .context("setoptions")?;
 
         let raw = child.as_raw();
+        self.symbols.forget_process(raw);
         self.targets.insert(
             raw,
             TargetSlot {
@@ -722,6 +723,7 @@ impl DebugSession {
             .ok()
             .map(|p| p.to_string_lossy().to_string())
             .unwrap_or_else(|| format!("pid:{pid}"));
+        self.symbols.forget_process(pid);
         self.targets.insert(
             pid,
             TargetSlot {
@@ -2881,6 +2883,7 @@ impl DebugSession {
         self.ir_set_process(pid, state, "session_clear");
         self.memory.gone(pid, state, None);
         self.gate.forget(pid);
+        self.symbols.forget_process(pid);
         self.targets.remove(&pid);
         if self.active_pid == Some(pid) {
             self.active_pid = self.targets.keys().next().copied();
@@ -2911,6 +2914,7 @@ impl DebugSession {
         }
         self.memory.gone(pid.as_raw(), state, exit_code);
         self.gate.forget(pid.as_raw());
+        self.symbols.forget_process(pid.as_raw());
         self.targets.remove(&pid.as_raw());
         if self.active_pid == Some(pid.as_raw()) {
             self.active_pid = self.targets.keys().next().copied();

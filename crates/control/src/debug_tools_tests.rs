@@ -409,7 +409,8 @@ async fn reverse_lookup_names_bss_globals() {
 }
 
 /// Copies `mov eax, imm; ret` into an anonymous RWX page and names it in its perf map;
-/// a second entry is appended after the first JIT call.
+/// a second entry is appended after the first JIT call. A hostile entry names code inside
+/// the program itself.
 const PERF_MAP_FIXTURE: &str = r#"#include <stdio.h>
 #include <string.h>
 #include <sys/mman.h>
@@ -433,6 +434,7 @@ int main(void) {
     memcpy(page + 64, second, sizeof second);
     page_ready();
     name_code("w", page, sizeof answer, "jit_answer");
+    name_code("a", (unsigned char *)map_written, 1, "inside_module");
     map_written();
     int a = ((jit_fn)page)();
     name_code("a", page + 64, sizeof second, "jit_second");
@@ -470,7 +472,8 @@ async fn perf_map_names_anonymous_jit_code() {
         "{stop}"
     );
     let info = tool(&state, "runtime_info", json!({})).await;
-    assert_eq!(info["perf_map"]["entries"], 1, "{info}");
+    assert_eq!(info["perf_map"]["entries"], 2, "{info}");
+    assert_eq!(info["perf_map"]["truncated"], false, "{info}");
     assert!(
         info["jit_regions"]
             .as_array()
@@ -486,24 +489,41 @@ async fn perf_map_names_anonymous_jit_code() {
         json!({ "addr": "perf-map!jit_answer" }),
     )
     .await;
-    assert_eq!(text(&bp["location"]), "jit_answer", "{bp}");
+    assert_eq!(text(&bp["location"]), "jit_answer [perf-map]", "{bp}");
     let page = bp["addr"].as_u64().unwrap_or_else(|| panic!("{bp}"));
+    // Target-written names resolve only with the explicit prefix, never over a module.
+    let bare = call_tool("set_breakpoint", json!({ "addr": "jit_answer" }), &state).await;
+    assert!(bare.is_err(), "{bare:?}");
+    let inside = call_tool(
+        "set_breakpoint",
+        json!({ "addr": "perf-map!inside_module" }),
+        &state,
+    )
+    .await;
+    let err = format!("{:#}", inside.expect_err("perf-map name inside a module"));
+    assert!(err.contains("lies inside"), "{err}");
+    let real = symbol_addr(&state, "map_written").await;
+    assert_reverse_lookup(&state, real, "map_written", 0).await;
     let stop = cont(&state).await;
     assert_eq!(stop["stop_reason"]["kind"], "breakpoint", "{stop}");
     assert_eq!(
         text(&stop["stop_reason"]["location"]),
-        "jit_answer",
+        "jit_answer [perf-map]",
         "{stop}"
     );
     let bt = tool(&state, "backtrace", json!({ "detail": true })).await;
     assert_eq!(bt["frames"][0]["symbol"], "jit_answer", "{bt}");
+    assert_eq!(bt["frames"][0]["label"], "jit_answer [perf-map]", "{bt}");
     let found = tool(
         &state,
         "lookup_symbol",
         json!({ "query": format!("0x{:x}", page + 1) }),
     )
     .await;
-    assert_eq!(found["location"]["label"], "jit_answer+0x1", "{found}");
+    assert_eq!(
+        found["location"]["label"], "jit_answer+0x1 [perf-map]",
+        "{found}"
+    );
     assert_eq!(found["location"]["module"], "[perf-map]", "{found}");
     let dis = tool(&state, "disassemble", json!({ "addr": page, "count": 2 })).await;
     let at: Vec<&str> = dis["instructions"]
@@ -518,7 +538,7 @@ async fn perf_map_names_anonymous_jit_code() {
     let stop = cont(&state).await;
     assert_eq!(
         text(&stop["stop_reason"]["location"]),
-        "jit_second",
+        "jit_second [perf-map]",
         "{stop}"
     );
     let found = tool(
