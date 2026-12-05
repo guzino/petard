@@ -3067,6 +3067,14 @@ impl DebugSession {
             }
         } else if event == libc::PTRACE_EVENT_VFORK_DONE {
             self.end_vfork(tid);
+        } else if event == libc::PTRACE_EVENT_EXEC {
+            // execve killed every other thread, including any waiting on a vfork
+            // child (they never report VFORK_DONE), and the exec'ing thread took the
+            // leader's tid, so a bare tid in `vforking` can look alive. No vfork child
+            // shares the new image: nothing is lifted any more.
+            if let Ok(slot) = self.active_slot_mut() {
+                slot.vforking.clear();
+            }
         }
     }
 

@@ -1711,11 +1711,55 @@ int main(int argc, char **argv) {
 }
 "#;
 
+/// The mirror case: the leader waits on its vfork child while a worker execs. The
+/// exec'ing thread takes over the leader's tid, so the vforking tid still looks alive.
+const VFORK_LEADER_EXEC_FIXTURE: &str = r#"#include <stdio.h>
+#include <string.h>
+#include <signal.h>
+#include <unistd.h>
+#include <pthread.h>
+volatile int ticks;
+char **saved_argv;
+__attribute__((noinline)) void tick(int i) { ticks += i; }
+static void on_usr1(int sig) { (void)sig; }
+static void *worker(void *arg) {
+    (void)arg;
+    usleep(100000);
+    char *args[] = {saved_argv[0], "after", NULL};
+    execv("/proc/self/exe", args);
+    return NULL;
+}
+int main(int argc, char **argv) {
+    if (argc > 1 && strcmp(argv[1], "after") == 0) {
+        signal(SIGUSR1, on_usr1);
+        raise(SIGUSR1);
+        for (int i = 0; i < 3; i++) tick(i);
+        printf("ticks=%d\n", ticks);
+        return 0;
+    }
+    saved_argv = argv;
+    pthread_t t;
+    pthread_create(&t, NULL, worker, NULL);
+    if (vfork() == 0) { usleep(400000); _exit(0); }
+    pthread_join(t, NULL);
+    return 1;
+}
+"#;
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn breakpoints_arm_after_exec_kills_a_vforking_thread() {
+    breakpoints_arm_after_exec("vfork-exec", "ve", VFORK_EXEC_FIXTURE).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn breakpoints_arm_after_exec_kills_a_vforking_leader() {
+    breakpoints_arm_after_exec("vfork-leader-exec", "vle", VFORK_LEADER_EXEC_FIXTURE).await;
+}
+
+async fn breakpoints_arm_after_exec(dir: &str, bin: &str, src: &str) {
     let _serial = crate::tracer::TEST_SERIAL.lock().await;
-    let (state, _root) = pthread_state("vfork-exec", "ve", VFORK_EXEC_FIXTURE).await;
-    tool(&state, "launch", json!({ "binary": "ve" })).await;
+    let (state, _root) = pthread_state(dir, bin, src).await;
+    tool(&state, "launch", json!({ "binary": bin })).await;
     let mut seen = Vec::new();
     loop {
         let stop = cont(&state).await;
