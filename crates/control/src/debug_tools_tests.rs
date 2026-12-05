@@ -1047,6 +1047,21 @@ async fn type_layout_reads_struct_fields_by_name() {
         .map(|m| text(&m["name"]))
         .collect();
     assert_eq!(names, ["hdr.a"], "{nested}");
+    // An exact parent path also lists its members, as the substring match did.
+    let parent = tool(
+        &state,
+        "type_layout",
+        json!({ "type": "holder", "depth": 1, "fields": ["hdr"], "detail": true }),
+    )
+    .await;
+    let names: Vec<&str> = parent["members"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|m| text(&m["name"]))
+        .collect();
+    assert_eq!(names, ["hdr", "hdr.a", "hdr.b", "hdr.c"], "{parent}");
+    assert_eq!(parent["fields"][0]["matched"], "exact", "{parent}");
     let flat = tool(
         &state,
         "type_layout",
