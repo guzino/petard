@@ -483,6 +483,20 @@ impl Resolver {
         })
     }
 
+    /// Location of backtrace frame `depth` at `pc`. A caller frame's pc is a return
+    /// address, past the call, so its line can be the next statement: the file and line
+    /// come from the call itself (pc - 1); symbol and offset stay the return address's.
+    pub fn locate_frame(&self, pc: u64, depth: usize) -> Option<Location> {
+        let mut loc = self.locate(pc)?;
+        if depth > 0 {
+            if let Some(call) = self.locate(pc.saturating_sub(1)) {
+                loc.file = call.file;
+                loc.line = call.line;
+            }
+        }
+        Some(loc)
+    }
+
     /// Label for `addr`, or `None` outside every mapped file.
     pub fn label(&self, addr: u64) -> Option<String> {
         self.locate(addr).map(|l| l.label())
