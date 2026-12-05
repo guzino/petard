@@ -33,34 +33,73 @@ struct Sym {
     name: String,
     /// The raw ELF name when demangling changed it.
     mangled: Option<String>,
-    /// A C++ name without parameters (`ns::Widget::poke`), when that differs from `name`.
+    /// A C++ name without parameters or cv/ref qualifiers (`ns::Widget::poke`), when that
+    /// differs from `name`. Clones (`.cold`, `.isra.0`) have none.
     short: Option<String>,
+    /// `name` came from the Itanium C++ demangler.
+    cpp: bool,
     func: bool,
 }
 
-/// `(name, mangled, short)` for [`Sym`]. Rust legacy names (`_ZN...17h<hash>E`) also
-/// start with `_Z`, so they go to the Rust demangler, which leaves the hash out.
-fn demangle(raw: &str) -> (String, Option<String>, Option<String>) {
-    let cpp = (raw.starts_with("_Z") || raw.starts_with("__Z")) && !is_rust_legacy(raw);
-    if let Some(sym) = cpp
-        .then(|| cpp_demangle::Symbol::new(raw.as_bytes()).ok())
-        .flatten()
-    {
-        if let Ok(name) = sym.demangle() {
-            let short = sym
-                .demangle_with_options(
-                    &cpp_demangle::DemangleOptions::new()
-                        .no_params()
-                        .no_return_type(),
-                )
-                .ok()
-                .filter(|s| *s != name);
-            return (name, Some(raw.to_string()), short);
+impl Sym {
+    /// Demangles `raw`. Rust legacy names (`_ZN...17h<hash>E`) also start with `_Z`, so
+    /// they go to the Rust demangler, which leaves the hash out.
+    fn new(raw: &str, addr: u64, size: u64, func: bool) -> Self {
+        let mut sym = Sym {
+            addr,
+            size,
+            name: raw.to_string(),
+            mangled: None,
+            short: None,
+            cpp: false,
+            func,
+        };
+        let parsed = (raw.starts_with("_Z") && !is_rust_legacy(raw))
+            .then(|| cpp_demangle::Symbol::new(raw.as_bytes()).ok())
+            .flatten();
+        if let Some((parsed, Ok(name))) = parsed.map(|p| {
+            let name = p.demangle();
+            (p, name)
+        }) {
+            // Mangled names hold no `.` except a clone suffix.
+            if func && !raw.contains('.') {
+                let options = cpp_demangle::DemangleOptions::new()
+                    .no_params()
+                    .no_return_type();
+                sym.short = parsed
+                    .demangle_with_options(&options)
+                    .ok()
+                    .map(|s| strip_qualifiers(&s).to_string())
+                    .filter(|s| *s != name);
+            }
+            sym.name = name;
+            sym.mangled = Some(raw.to_string());
+            sym.cpp = true;
+            return sym;
         }
+        let name = format!("{:#}", rustc_demangle::demangle(raw));
+        if name != raw {
+            sym.name = name;
+            sym.mangled = Some(raw.to_string());
+        }
+        sym
     }
-    let name = format!("{:#}", rustc_demangle::demangle(raw));
-    let mangled = (name != raw).then(|| raw.to_string());
-    (name, mangled, None)
+
+    /// The name as it is in the ELF file.
+    fn raw(&self) -> &str {
+        self.mangled.as_deref().unwrap_or(&self.name)
+    }
+}
+
+/// `ns::Widget::operator() const` -> `ns::Widget::operator()`.
+fn strip_qualifiers(mut s: &str) -> &str {
+    while let Some(rest) = [" const", " volatile", " &&", " &"]
+        .iter()
+        .find_map(|q| s.strip_suffix(q))
+    {
+        s = rest;
+    }
+    s
 }
 
 /// Ends in rustc's legacy hash segment: `17h` + 16 hex digits + `E`.
@@ -91,7 +130,7 @@ pub struct ElfInfo {
     image_end: u64,
     syms: Vec<Sym>,
     /// Demangled and mangled names.
-    by_name: HashMap<String, usize>,
+    by_name: HashMap<String, Vec<usize>>,
     /// C++ names without parameters; overloads share a key.
     by_short: HashMap<String, Vec<usize>>,
     files: Vec<String>,
@@ -130,30 +169,18 @@ impl ElfInfo {
             if raw.is_empty() {
                 continue;
             }
-            let (name, mangled, short) = demangle(raw);
-            syms.push(Sym {
-                addr: sym.address(),
-                size: sym.size(),
-                name,
-                mangled,
-                short,
-                func,
-            });
+            syms.push(Sym::new(raw, sym.address(), sym.size(), func));
         }
         syms.extend(plt_stubs(&file));
         syms.sort_by(|a, b| a.addr.cmp(&b.addr).then(b.size.cmp(&a.size)));
-        syms.dedup_by(|a, b| a.addr == b.addr && a.name == b.name);
-        let mut by_name = HashMap::new();
+        // By raw name: GCC's C1/C2 constructor and D1/D2 destructor aliases share one
+        // address and one demangled name, and each mangled name must still resolve.
+        syms.dedup_by(|a, b| a.addr == b.addr && a.raw() == b.raw());
+        let mut by_name: HashMap<String, Vec<usize>> = HashMap::new();
         let mut by_short: HashMap<String, Vec<usize>> = HashMap::new();
         for (i, s) in syms.iter().enumerate() {
             for key in std::iter::once(&s.name).chain(&s.mangled) {
-                // Prefer the sized definition when a name appears more than once.
-                let keep = by_name
-                    .get(key)
-                    .is_none_or(|&j: &usize| syms[j].size == 0 && s.size > 0);
-                if keep {
-                    by_name.insert(key.clone(), i);
-                }
+                by_name.entry(key.clone()).or_default().push(i);
             }
             if let Some(short) = &s.short {
                 by_short.entry(short.clone()).or_default().push(i);
@@ -230,8 +257,8 @@ impl ElfInfo {
     /// Index of the symbol named `name`: demangled, mangled, or a C++ name without
     /// parameters when only one signature has it.
     fn find_by_name(&self, name: &str) -> Result<Option<usize>> {
-        if let Some(&i) = self.by_name.get(name) {
-            return Ok(Some(i));
+        if let Some(ids) = self.by_name.get(name) {
+            return self.pick(name, ids).map(Some);
         }
         let Some(ids) = self.by_short.get(name) else {
             return Ok(None);
@@ -240,12 +267,49 @@ impl ElfInfo {
         full.sort_unstable();
         full.dedup();
         match full[..] {
-            [one] => Ok(self.by_name.get(one).copied()),
+            [one] => self.find_by_name(one),
             _ => bail!(
                 "{name} is overloaded: {}; pass the full signature or the mangled name",
                 full.join(", ")
             ),
         }
+    }
+
+    /// One of the symbols named `name`: the one whose mangled name it is, else the sized
+    /// definition. A C++ signature at several addresses (a deleting and a complete
+    /// destructor) is ambiguous.
+    fn pick(&self, name: &str, ids: &[usize]) -> Result<usize> {
+        let exact: Vec<usize> = ids
+            .iter()
+            .copied()
+            .filter(|&i| self.syms[i].mangled.as_deref() == Some(name))
+            .collect();
+        let ids = if exact.is_empty() { ids } else { &exact[..] };
+        let mut addrs: Vec<u64> = ids.iter().map(|&i| self.syms[i].addr).collect();
+        addrs.dedup();
+        if exact.is_empty() && addrs.len() > 1 && ids.iter().all(|&i| self.syms[i].cpp) {
+            let at: Vec<String> = addrs
+                .iter()
+                .map(|&a| {
+                    let names: Vec<&str> = ids
+                        .iter()
+                        .filter(|&&i| self.syms[i].addr == a)
+                        .map(|&i| self.syms[i].raw())
+                        .collect();
+                    names.join(" = ")
+                })
+                .collect();
+            bail!(
+                "{name} is at {} addresses: {}; pass the mangled name",
+                addrs.len(),
+                at.join(", ")
+            );
+        }
+        Ok(ids
+            .iter()
+            .copied()
+            .find(|&i| self.syms[i].size > 0)
+            .unwrap_or(ids[0]))
     }
 
     /// Lowest statement address for `file:line`, matching the file by path suffix.
@@ -343,13 +407,18 @@ fn plt_stubs(file: &object::File<'_>) -> Vec<Sym> {
             let Some(import) = slots.get(&insn.ip_rel_memory_address()) else {
                 continue;
             };
+            let target = Sym::new(
+                import,
+                base + ((insn.ip() - base) & !(entsize - 1)),
+                entsize,
+                true,
+            );
             out.push(Sym {
-                addr: base + ((insn.ip() - base) & !(entsize - 1)),
-                size: entsize,
-                name: format!("{import}@plt"),
-                mangled: None,
+                name: format!("{}@plt", target.name),
+                mangled: target.mangled.map(|m| format!("{m}@plt")),
                 short: None,
-                func: true,
+                cpp: false,
+                ..target
             });
         }
     }
@@ -925,19 +994,131 @@ mod tests {
 
     #[test]
     fn cpp_and_rust_names_demangle() {
+        let names = |raw: &str| {
+            let s = Sym::new(raw, 0x1000, 8, true);
+            (s.name, s.mangled, s.short, s.cpp)
+        };
+        let poke = "_ZN2ns6Widget4pokeEi";
         assert_eq!(
-            demangle("_ZN2ns6Widget4pokeEi"),
+            names(poke),
             (
                 "ns::Widget::poke(int)".to_string(),
-                Some("_ZN2ns6Widget4pokeEi".to_string()),
-                Some("ns::Widget::poke".to_string())
+                Some(poke.to_string()),
+                Some("ns::Widget::poke".to_string()),
+                true
             )
         );
-        let (name, mangled, short) = demangle("_ZN4core3ptr13drop_in_place17h0123456789abcdefE");
-        assert_eq!(name, "core::ptr::drop_in_place");
-        assert!(mangled.is_some());
+        // A const lambda call operator: the short form drops the qualifier.
+        let (name, _, short, _) = names("_ZZ4mainENKUliE_clEi");
+        assert_eq!(name, "main::{lambda(int)#1}::operator()(int) const");
+        assert_eq!(short.as_deref(), Some("main::{lambda(int)#1}::operator()"));
+        // A clone keeps its full name but no short one.
+        let (name, _, short, _) = names("_ZN2ns1fEi.cold");
+        assert_eq!(name, "ns::f(int) [clone .cold]");
         assert_eq!(short, None);
-        assert_eq!(demangle("main"), ("main".to_string(), None, None));
+        let (name, mangled, short, cpp) = names("_ZN4core3ptr13drop_in_place17h0123456789abcdefE");
+        assert_eq!(name, "core::ptr::drop_in_place");
+        assert!(mangled.is_some() && short.is_none() && !cpp);
+        assert_eq!(names("main"), ("main".to_string(), None, None, false));
+        // Mach-O's extra underscore is not an ELF C++ name.
+        assert_eq!(names("__Z1fv").0, "__Z1fv");
+    }
+
+    const CPP_ALIAS_FIXTURE: &str = r#"#include <cstdio>
+#include <stdexcept>
+namespace ns {
+struct Widget {
+    int n;
+    Widget();
+    explicit Widget(int);
+    virtual ~Widget();
+    int operator()(int) const;
+};
+__attribute__((noinline)) Widget::Widget() : n(0) {}
+__attribute__((noinline)) Widget::Widget(int v) : n(v) {}
+__attribute__((noinline)) Widget::~Widget() { std::puts("bye"); }
+__attribute__((noinline)) int Widget::operator()(int x) const { return n + x; }
+__attribute__((noinline)) int checked(int x) {
+    if (__builtin_expect(x < 0, 0)) {
+        std::fprintf(stderr, "negative %d\n", x);
+        throw std::runtime_error("neg");
+    }
+    return x * 2;
+}
+}
+int main(int argc, char **) {
+    ns::Widget w(argc), u;
+    ns::Widget *heap = new ns::Widget(3);
+    delete heap;
+    return w(1) + u.n + ns::checked(argc);
+}
+"#;
+
+    /// Needs g++ (run inside the Docker test container).
+    #[test]
+    fn cpp_ctor_aliases_dtor_variants_and_clones_resolve() {
+        let dir = crate::review::test_support::scratch("cpp-aliases");
+        fs::write(dir.join("a.cpp"), CPP_ALIAS_FIXTURE).unwrap();
+        for opt in ["-O0", "-O2"] {
+            let out = dir.join(format!("a{opt}"));
+            let status = std::process::Command::new("g++")
+                .args([opt, "-g", "-o"])
+                .arg(&out)
+                .arg("a.cpp")
+                .current_dir(&dir)
+                .status()
+                .expect("g++ available");
+            assert!(status.success(), "{opt}: build failed");
+            let path = out.to_string_lossy();
+            let info = Arc::new(ElfInfo::parse(&path, &fs::read(&out).unwrap()).unwrap());
+            let r = Resolver {
+                modules: vec![Module {
+                    info: info.clone(),
+                    bias: Some(0),
+                    start: 0,
+                    end: u64::MAX,
+                    is_main: true,
+                }],
+            };
+            let at = |q: &str| {
+                r.resolve_str(q)
+                    .unwrap_or_else(|e| panic!("{opt} {q}: {e:#}"))
+            };
+            // GCC emits C1 (complete) and C2 (base) as aliases: both mangled names resolve.
+            assert_eq!(at("_ZN2ns6WidgetC1Ev"), at("_ZN2ns6WidgetC2Ev"), "{opt}");
+            assert_eq!(at("_ZN2ns6WidgetC1Ei"), at("_ZN2ns6WidgetC2Ei"), "{opt}");
+            assert_eq!(at("_ZN2ns6WidgetD1Ev"), at("_ZN2ns6WidgetD2Ev"), "{opt}");
+            assert_eq!(at("ns::Widget::Widget()"), at("_ZN2ns6WidgetC1Ev"), "{opt}");
+            assert_ne!(at("_ZN2ns6WidgetD0Ev"), at("_ZN2ns6WidgetD1Ev"), "{opt}");
+            // The deleting (D0) and complete (D1) destructor share one signature.
+            let err = r.resolve_str("ns::Widget::~Widget()").unwrap_err();
+            let err = format!("{err:#}");
+            assert!(
+                err.contains("is at 2 addresses")
+                    && err.contains("_ZN2ns6WidgetD0Ev")
+                    && err.contains("_ZN2ns6WidgetD1Ev"),
+                "{opt}: {err}"
+            );
+            let err = format!("{:#}", r.resolve_str("ns::Widget::Widget").unwrap_err());
+            assert!(err.contains("is overloaded"), "{opt}: {err}");
+            assert_eq!(
+                at("ns::Widget::operator()"),
+                at("ns::Widget::operator()(int) const"),
+                "{opt}"
+            );
+            // At -O2 the throw path moves to a `.cold` clone, which must not make the
+            // short name ambiguous.
+            assert_eq!(at("ns::checked"), at("ns::checked(int)"), "{opt}");
+            if opt == "-O2" {
+                let cold = info
+                    .syms
+                    .iter()
+                    .find(|s| s.name == "ns::checked(int) [clone .cold]")
+                    .unwrap_or_else(|| panic!("no .cold clone: {:?}", info.syms));
+                assert_eq!(at(&cold.name), at("_ZN2ns7checkedEi.cold"));
+                assert_ne!(at(&cold.name), at("ns::checked"));
+            }
+        }
     }
 
     #[test]
@@ -1010,9 +1191,9 @@ mod tests {
             let (stubs, got) = (range(stub_section), range(".plt.got"));
             let info = ElfInfo::parse(out, &data).unwrap();
             for name in ["fork@plt", "_exit@plt", "waitpid@plt", "puts@plt"] {
-                let &i = info
-                    .by_name
-                    .get(name)
+                let i = info
+                    .find_by_name(name)
+                    .unwrap()
                     .unwrap_or_else(|| panic!("{out}: no {name}"));
                 let stub = &info.syms[i];
                 let home = if name == "puts@plt" { &got } else { &stubs };

@@ -11,3 +11,8 @@ edition = "2021"
 license = "Apache-2.0"
 authors = ["Guzino <https://github.com/guzino>"]
 repository = "https://github.com/guzino/petard"
+
+# Unoptimized, parsing libstdc++'s ~7k C++ names takes ~0.6 s of every symbol load; with
+# the demangler optimized the whole libstdc++ load in a debug build drops to ~0.2 s.
+[profile.dev.package.cpp_demangle]
+opt-level = 3
