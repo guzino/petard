@@ -169,7 +169,7 @@ fn detect_leaks_flag(options: &str) -> Option<bool> {
     options
         .split(|c: char| c == ':' || c == ',' || c.is_whitespace())
         .filter_map(|o| o.strip_prefix("detect_leaks="))
-        .last()
+        .next_back()
         .map(|v| {
             matches!(
                 v.trim_matches(|c| c == '"' || c == '\''),
