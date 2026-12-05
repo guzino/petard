@@ -10,6 +10,10 @@ Same as prior phases. `launch` may keep prior targets (Phase 3). Soft-BP `contin
 
 `continue` resumes by itself past `action: "log"` hits and false conditions. It hands back after 100,000 such hits or 120 s with `stop_reason.kind = "log_limit"`. That stop is not a breakpoint hit: `breakpoint_id` is `null` and there is no `watch`, and `logged` carries `cap` (`"hits"` or `"time"`) and `last_resumed_breakpoint_id`. Call `continue` again to keep going.
 
+### Sanitizers
+
+LeakSanitizer stops the world with its own ptrace, which fails while Petard is the tracer: an ASan target would end in a fatal LSan error at exit instead of its normal exit. So `launch` defaults `detect_leaks=0` in `ASAN_OPTIONS` and `LSAN_OPTIONS` (the `env` value, else the inherited one). An unset variable becomes `detect_leaks=0`; a value without `detect_leaks` gets `:detect_leaks=0` appended (`abort_on_error=1` becomes `abort_on_error=1:detect_leaks=0`); an explicit `detect_leaks` is kept. The result lists what Petard set or changed in `env_defaults` (also recorded on the IR process node). An explicit `detect_leaks=1` is kept and returns a `warnings` entry, since LSan will fail at exit. The variables are inherited, so ASan children of a harness are covered too. Add `abort_on_error=1` to `ASAN_OPTIONS` to turn an ASan report into a SIGABRT stop (`kind = "signal"`) with the process still live, instead of an exit.
+
 A signal sent to the target (`kill`, `tgkill`, SIGPIPE from a write) stops `continue` with `kind = "signal"`, also when it lands while a thread is being stepped off a breakpoint; the next `continue` delivers it. Child, timer and window signals (SIGCHLD, SIGWINCH, SIGURG, SIGALRM, SIGPROF, SIGVTALRM, SIGIO, SIGPWR) pass through without a stop, so they cannot be used to wake a running `continue`.
 
 ## set_breakpoint / remove_breakpoint / breakpoint_limits

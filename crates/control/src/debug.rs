@@ -121,6 +121,63 @@ fn hand_back_at_cap(mut reason: StopReason) -> (StopReason, Option<u64>) {
     (reason, resumed)
 }
 
+/// Sanitizer option variables whose `detect_leaks` `launch` defaults to 0 (#473).
+const LEAK_OPTION_VARS: [&str; 2] = ["ASAN_OPTIONS", "LSAN_OPTIONS"];
+
+/// LeakSanitizer stops the world with its own ptrace, which fails while Petard is the
+/// tracer, so an ASan target would end in a fatal LSan error instead of its real exit.
+/// For each of `LEAK_OPTION_VARS` (the caller's `env`, else `inherited`): unset gets
+/// `detect_leaks=0`, set without `detect_leaks` gets `:detect_leaks=0` appended, and an
+/// explicit `detect_leaks` is kept. An explicit `detect_leaks=1` adds a warning and leaves
+/// the other variable alone, since a default there would override the caller's choice.
+/// Returns only the variables Petard set or changed, with their full new values.
+fn sanitizer_env_defaults(
+    env: &HashMap<String, String>,
+    inherited: impl Fn(&str) -> Option<String>,
+) -> (BTreeMap<String, String>, Vec<String>) {
+    let effective: Vec<(&str, Option<String>)> = LEAK_OPTION_VARS
+        .iter()
+        .map(|key| (*key, env.get(*key).cloned().or_else(|| inherited(key))))
+        .collect();
+    let enabled: Vec<&str> = effective
+        .iter()
+        .filter(|(_, v)| v.as_deref().and_then(detect_leaks_flag) == Some(true))
+        .map(|(key, _)| *key)
+        .collect();
+    if !enabled.is_empty() {
+        let warning = format!(
+            "{} sets detect_leaks=1: LeakSanitizer fails under ptrace; expect a fatal LSan error at exit",
+            enabled.join(" and ")
+        );
+        return (BTreeMap::new(), vec![warning]);
+    }
+    let mut defaults = BTreeMap::new();
+    for (key, value) in effective {
+        let merged = match value.as_deref() {
+            None | Some("") => "detect_leaks=0".to_string(),
+            Some(v) if detect_leaks_flag(v).is_some() => continue,
+            Some(v) => format!("{v}:detect_leaks=0"),
+        };
+        defaults.insert(key.to_string(), merged);
+    }
+    (defaults, Vec::new())
+}
+
+/// The last `detect_leaks` value in a sanitizer options string, if any. Sanitizers split
+/// options on `:`, `,` and whitespace and read 1/true/yes as on.
+fn detect_leaks_flag(options: &str) -> Option<bool> {
+    options
+        .split(|c: char| c == ':' || c == ',' || c.is_whitespace())
+        .filter_map(|o| o.strip_prefix("detect_leaks="))
+        .last()
+        .map(|v| {
+            matches!(
+                v.trim_matches(|c| c == '"' || c == '\''),
+                "1" | "true" | "yes"
+            )
+        })
+}
+
 /// x86_64 debug-register hardware breakpoint capacity (DR0..DR3).
 pub const HW_BREAKPOINT_SLOTS: usize = 4;
 
@@ -189,6 +246,8 @@ struct TargetSlot {
     tasks: Tasks,
     /// stdout/stderr of a launched target (attach has none).
     output: Option<Arc<OutputCapture>>,
+    /// Environment variables `launch` set or changed (sanitizer defaults, #473).
+    env_defaults: BTreeMap<String, String>,
 }
 
 /// Human interrupt for a target that is inside `PTRACE_CONT`.
@@ -520,6 +579,7 @@ impl DebugSession {
             );
         }
         let binary = resolved.to_string_lossy().into_owned();
+        let (env_defaults, warnings) = sanitizer_env_defaults(env, |k| std::env::var(k).ok());
 
         // Use Command::pre_exec (runs in the child after fork) so we never
         // call fork() directly from the multithreaded tokio runtime.
@@ -528,7 +588,8 @@ impl DebugSession {
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
-            .envs(env.iter().map(|(k, v)| (k.as_str(), v.as_str())));
+            .envs(env.iter().map(|(k, v)| (k.as_str(), v.as_str())))
+            .envs(env_defaults.iter().map(|(k, v)| (k.as_str(), v.as_str())));
         if let Some(dir) = cwd {
             cmd.current_dir(dir);
         }
@@ -580,6 +641,7 @@ impl DebugSession {
                 pending_rearm: None,
                 tasks: Tasks::new(raw),
                 output: Some(Arc::clone(&output)),
+                env_defaults: env_defaults.clone(),
             },
         );
         self.last_output = Some((raw, output));
@@ -590,14 +652,19 @@ impl DebugSession {
         let maps = self.maps().map_err(|e| self.escalate_gone(e))?;
         self.sync_ir_maps(&maps, &process_id);
         let _ = self.refresh_threads_ir(&process_id);
-        Ok(serde_json::json!({
+        let mut result = serde_json::json!({
             "pid": raw,
             "binary": binary,
             "cwd": cwd.map(|d| d.display().to_string()),
             "maps": maps,
             "active_pid": raw,
             "target_count": self.targets.len(),
-        }))
+            "env_defaults": env_defaults,
+        });
+        if !warnings.is_empty() {
+            result["warnings"] = serde_json::json!(warnings);
+        }
+        Ok(result)
     }
 
     pub fn attach(&mut self, pid: i32) -> Result<serde_json::Value> {
@@ -663,6 +730,7 @@ impl DebugSession {
                 pending_rearm: None,
                 tasks,
                 output: None,
+                env_defaults: BTreeMap::new(),
             },
         );
         self.active_pid = Some(pid);
@@ -2574,13 +2642,7 @@ impl DebugSession {
     }
 
     fn forget_pid(&mut self, pid: i32, state: &str) {
-        let (binary, args) = self
-            .targets
-            .get(&pid)
-            .map(|t| (t.binary.clone().unwrap_or_default(), t.args.clone()))
-            .unwrap_or_default();
-        self.ir
-            .set_process(pid, &binary, &args, state, "session_clear");
+        self.ir_set_process(pid, state, "session_clear");
         self.memory.gone(pid, state, None);
         self.gate.forget(pid);
         self.targets.remove(&pid);
@@ -2600,14 +2662,7 @@ impl DebugSession {
             WaitStatus::Signaled(_, _, _) => "signaled",
             _ => "gone",
         };
-        let (binary, args) = self
-            .targets
-            .get(&pid.as_raw())
-            .map(|t| (t.binary.clone().unwrap_or_default(), t.args.clone()))
-            .unwrap_or_default();
-        let process_id = self
-            .ir
-            .set_process(pid.as_raw(), &binary, &args, state, "process_gone");
+        let process_id = self.ir_set_process(pid.as_raw(), state, "process_gone");
         let exit_code = match status {
             WaitStatus::Exited(_, code) => Some(*code),
             _ => None,
@@ -2633,13 +2688,31 @@ impl DebugSession {
         let Some(raw) = self.active_pid else {
             return String::new();
         };
-        let Some(slot) = self.targets.get(&raw) else {
+        if !self.targets.contains_key(&raw) {
             return String::new();
-        };
-        let binary = slot.binary.clone().unwrap_or_default();
-        let args = slot.args.clone();
-        self.ir
-            .set_process(raw, &binary, &args, state, "sync_process")
+        }
+        self.ir_set_process(raw, state, "sync_process")
+    }
+
+    /// Upsert the IR process node for `pid`, keeping what `launch` recorded on it
+    /// (`env_defaults`) so the evidence survives later state changes.
+    fn ir_set_process(&mut self, pid: i32, state: &str, source: &str) -> String {
+        let (binary, args, env_defaults) = self
+            .targets
+            .get(&pid)
+            .map(|t| {
+                let binary = t.binary.clone().unwrap_or_default();
+                (binary, t.args.clone(), t.env_defaults.clone())
+            })
+            .unwrap_or_default();
+        let process_id = self.ir.set_process(pid, &binary, &args, state, source);
+        if !env_defaults.is_empty() {
+            if let Some(node) = self.ir.nodes.get_mut(&process_id) {
+                node.props
+                    .insert("env_defaults".into(), serde_json::json!(env_defaults));
+            }
+        }
+        process_id
     }
 
     fn sync_ir_breakpoints(&mut self) {
@@ -3832,6 +3905,46 @@ pub(crate) mod tests {
             unknown.to_string().contains("unknown register"),
             "{unknown}"
         );
+    }
+
+    #[test]
+    fn sanitizer_defaults_merge_with_caller_and_inherited_options() {
+        let env = |pairs: &[(&str, &str)]| -> HashMap<String, String> {
+            pairs
+                .iter()
+                .map(|(k, v)| (k.to_string(), v.to_string()))
+                .collect()
+        };
+        let none = |_: &str| None;
+        let (set, warn) = sanitizer_env_defaults(&env(&[]), none);
+        assert_eq!(set["ASAN_OPTIONS"], "detect_leaks=0");
+        assert_eq!(set["LSAN_OPTIONS"], "detect_leaks=0");
+        assert!(warn.is_empty());
+
+        let (set, _) = sanitizer_env_defaults(&env(&[("ASAN_OPTIONS", "abort_on_error=1")]), none);
+        assert_eq!(set["ASAN_OPTIONS"], "abort_on_error=1:detect_leaks=0");
+
+        // The caller's env wins over the inherited value; an explicit 0 is left alone.
+        let inherited = |k: &str| (k == "ASAN_OPTIONS").then(|| "halt_on_error=0".to_string());
+        let (set, _) = sanitizer_env_defaults(&env(&[]), inherited);
+        assert_eq!(set["ASAN_OPTIONS"], "halt_on_error=0:detect_leaks=0");
+        let (set, _) = sanitizer_env_defaults(
+            &env(&[("ASAN_OPTIONS", "detect_leaks=0,verbosity=1")]),
+            inherited,
+        );
+        assert!(!set.contains_key("ASAN_OPTIONS"), "{set:?}");
+
+        // detect_leaks=1 is kept, warned about, and not undone through LSAN_OPTIONS.
+        let (set, warn) = sanitizer_env_defaults(&env(&[("ASAN_OPTIONS", "detect_leaks=1")]), none);
+        assert!(set.is_empty(), "{set:?}");
+        assert_eq!(warn.len(), 1);
+        assert!(
+            warn[0].contains("LeakSanitizer fails under ptrace"),
+            "{warn:?}"
+        );
+        let (_, warn) =
+            sanitizer_env_defaults(&env(&[("LSAN_OPTIONS", "detect_leaks=true")]), none);
+        assert!(warn[0].starts_with("LSAN_OPTIONS"), "{warn:?}");
     }
 
     #[test]

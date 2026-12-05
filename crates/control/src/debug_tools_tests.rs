@@ -253,6 +253,129 @@ async fn launch_cwd_is_relative_to_the_project_root() {
         .contains("relative paths resolve against"));
 }
 
+const ASAN_LEAK_FIXTURE: &str = r#"#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+void *keep;
+int main(void) {
+    keep = malloc(64);
+    memset(keep, 1, 64);
+    keep = 0; /* leaked */
+    printf("done\n");
+    return 0;
+}
+"#;
+
+/// Launch `/bin/sh` printing the sanitizer variables the target sees, run it to exit.
+async fn sanitizer_env_seen(state: &Arc<Mutex<AppState>>, env: Value) -> (Value, String) {
+    let launched = tool(
+        state,
+        "launch",
+        json!({
+            "binary": "/bin/sh",
+            "args": ["-c", "echo \"$ASAN_OPTIONS|$LSAN_OPTIONS\""],
+            "env": env,
+        }),
+    )
+    .await;
+    let exit = tool(state, "continue", json!({})).await;
+    assert_eq!(exit["stop_reason"]["kind"], "exited", "{exit}");
+    let seen = text(&exit["stop_reason"]["output"]["stdout"]["text"]).trim_end();
+    (launched, seen.to_string())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn asan_target_runs_to_exit_under_launch() {
+    let _serial = crate::tracer::TEST_SERIAL.lock().await;
+    let base = scratch("debug-asan");
+    let workspace = base.join("workspace");
+    let root = workspace.join("projects").join("p1");
+    std::fs::create_dir_all(&root).unwrap();
+    let state = Arc::new(Mutex::new(AppState::new(workspace, base.join("review"))));
+    {
+        let mut app = state.lock().await;
+        let AppState {
+            session, review, ..
+        } = &mut *app;
+        review
+            .register_session("p1", &root, None, &session.ir)
+            .expect("review session");
+    }
+    // Clear what the test process inherited so the defaults are deterministic.
+    let clear = json!({ "ASAN_OPTIONS": "", "LSAN_OPTIONS": "" });
+
+    // #473: the target sees detect_leaks=0, merged with the caller's options.
+    let (launched, seen) = sanitizer_env_seen(&state, clear.clone()).await;
+    assert_eq!(seen, "detect_leaks=0|detect_leaks=0");
+    assert_eq!(launched["env_defaults"]["ASAN_OPTIONS"], "detect_leaks=0");
+    assert!(launched.get("warnings").is_none(), "{launched}");
+    let (_, seen) = sanitizer_env_seen(
+        &state,
+        json!({ "ASAN_OPTIONS": "abort_on_error=1", "LSAN_OPTIONS": "" }),
+    )
+    .await;
+    assert_eq!(seen, "abort_on_error=1:detect_leaks=0|detect_leaks=0");
+    let (launched, seen) = sanitizer_env_seen(
+        &state,
+        json!({ "ASAN_OPTIONS": "detect_leaks=1", "LSAN_OPTIONS": "" }),
+    )
+    .await;
+    assert_eq!(seen, "detect_leaks=1|");
+    assert_eq!(launched["env_defaults"], json!({}));
+    assert!(
+        text(&launched["warnings"][0]).contains("LeakSanitizer fails under ptrace"),
+        "{launched}"
+    );
+
+    std::fs::write(root.join("leak.c"), ASAN_LEAK_FIXTURE).unwrap();
+    // -no-pie: GCC 12's libasan crashes or spins at startup in about 1 of 10 PIE runs on
+    // kernels with 32-bit mmap ASLR (WSL2 6.6), with or without a tracer. A fixed
+    // executable base avoids that, so the test checks the LSan trap and nothing else.
+    let built = std::process::Command::new("gcc")
+        .args([
+            "-fsanitize=address",
+            "-g",
+            "-no-pie",
+            "-o",
+            "leak",
+            "leak.c",
+        ])
+        .current_dir(&root)
+        .output()
+        .expect("gcc available (run in the Docker test container)");
+    if !built.status.success() {
+        eprintln!(
+            "skipping ASan part: -fsanitize=address does not link here: {}",
+            String::from_utf8_lossy(&built.stderr)
+        );
+        return;
+    }
+    let launched = tool(&state, "launch", json!({ "binary": "leak", "env": clear })).await;
+    assert_eq!(launched["env_defaults"]["ASAN_OPTIONS"], "detect_leaks=0");
+    let exit = tool(&state, "continue", json!({})).await;
+    let reason = &exit["stop_reason"];
+    assert_eq!(reason["kind"], "exited", "{exit}");
+    assert_eq!(reason["exit_code"], 0, "{exit}");
+    let out = tool(&state, "read_output", json!({})).await;
+    assert_eq!(out["stdout"]["text"], "done\n", "{out}");
+    assert!(!out.to_string().contains("LeakSanitizer"), "{out}");
+    // The defaults stay on the IR process node as evidence.
+    let app = state.lock().await;
+    let pid = launched["pid"].as_i64().unwrap().to_string();
+    let node = app
+        .session
+        .ir
+        .nodes
+        .values()
+        .find(|n| n.props.get("pid").map(|p| p.to_string()) == Some(pid.clone()))
+        .expect("process node");
+    assert_eq!(
+        node.props["env_defaults"]["ASAN_OPTIONS"], "detect_leaks=0",
+        "{:?}",
+        node.props
+    );
+}
+
 const THREADS_FIXTURE: &str = r#"#include <pthread.h>
 #include <stdio.h>
 int shared;
