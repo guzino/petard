@@ -90,6 +90,54 @@ All arguments are optional. Each row is `{n, t_ns, dt_us_since_prev, tid, at, br
 - The rows live in a ring of 200 rows per launch/attach. `hit_summary {ring: N}` (1 to 100,000) resizes the current run's ring; set it before the `continue` that logs. A row takes at most about 256 bytes (4 captures and watch bytes included), so the largest ring stays near 25 MB. `dropped` counts the rows evicted this run. When `since_n` asks for evicted rows, the result also has `missed` (counted before any filter) and a `note`.
 - `record: true` stores the returned rows as a Trace IR node (`trace_node_id`), linked to the active process.
 
+## force_return
+
+```json
+{ "value": -1 }
+```
+
+```json
+{ "value": { "rax": 1, "rdx": 0 }, "frame": 1 }
+```
+
+```json
+{ "float": 2.5, "float_size": 8 }
+```
+
+Makes the current thread return from frame `frame` (default 0, the current function) right now, without running the rest of the popped code. This is the in-memory proof of an error path: an allocator returns NULL, a parser returns -1. Frames `0..frame` are popped with the same unwinder as `backtrace`, never assuming a frame pointer. `frame` counts physical frames, numbered as `backtrace` numbers them: a call inlined into its caller is not a frame of its own, so `frame: 1` returns from the out-of-line caller. `frame` must be a non-negative integer.
+
+- With `.eh_frame` CFI: `rip` becomes the return address, `rsp` the CFA, and every callee-saved register (`rbx`, `rbp`, `r12`-`r15`) the popped code saved is restored from its CFI rule. This is exact anywhere in the function, also past the prologue at `-O2`.
+- Without CFI, at the function's first instruction: `rip = [rsp]`, `rsp += 8`, which is exact.
+- Elsewhere without usable CFI: refused with `unsafe_pop: ...`, naming the frame and the reason. That covers no CFI past the first instruction; a CFA this unwinder cannot evaluate (`CFA is a DWARF expression`, as in PLT stubs and sigreturn trampolines, or a CFA based on a register other than `rsp`/`rbp`); and a callee-saved register with no evaluable rule (undefined, a DWARF expression). `force: true` pops anyway through the frame-pointer chain (`rbp`); the result then has `exact: false` and `warnings`, and registers that could not be restored keep their current values. When `rbp` is not a frame pointer above `sp` (zero or below the stack pointer), there is nothing to pop through: that refusal stands even with `force: true`.
+
+Only scalar returns (integers, pointers, `float`, `double`), `{rax, rdx}` pairs and `xmm0` are filled in. The function's DWARF return type is checked:
+
+- A struct or union over 16 bytes is returned through a hidden `sret` pointer: the caller's buffer would not be filled. A `long double` (x87 `st(0)`) or other float over 8 bytes would not be set either. Both are refused as `unsafe_pop` unless `force: true`.
+- A smaller aggregate is placed by the ABI's per-field classification, which `force_return` does not apply: the pop goes ahead with a warning and `exact: false`.
+- Without DWARF for the function the return type is unknown: the pop goes ahead with a warning and `exact: false`.
+
+`value` sets `rax`: an integer (negative values as two's complement), `"0x..."`, `"-1"`, a symbol or a register expression, or `{rax, rdx}` for a two-register return. Without `value`, `rax` is left as it is (void functions). `float` sets the low half of `xmm0` after the general registers are written (`float_size` 8 for a double, 4 for a float, only together with `float`; the rest of `xmm0` is cleared). `orig_rax` is set to -1, so a thread stopped inside an interrupted syscall does not restart it at the new pc.
+
+Refused, with nothing written, when: the current thread is not stopped or holds a stop not yet reported (`continue` or `step` reports it first), a `continue` timed out before the target stopped, the thread runs with a user shadow stack (`shstk` in `x86_Thread_features`, where a pop without `ret` would fault), the frame is the outermost one, or its return address or saved registers are unreadable. These refusals cannot be overridden with `force`.
+
+A thread stopped on a software breakpoint has that breakpoint's original byte restored for its step-off; `force_return` moves the thread off it and plants the `int3` again (`breakpoint_rearmed`), so the next call of the function still stops. A fault signal pending for the thread (it stopped on a `SIGSEGV` in the popped code) is dropped and reported as `dropped_signal`. A software breakpoint on the return address fires on the next `continue`.
+
+Result:
+
+| Field | Notes |
+|---|---|
+| `returned_from` | Function of the outermost popped frame, e.g. `l_alloc` |
+| `to` | Where the caller resumes, labelled like a `backtrace` caller frame: `luaM_realloc_+0x3a (lmem.c:181)` |
+| `value` | `rax`, `rax_hex`, `rax_i64`, and `rdx`, `xmm0` when set; `null` without a value |
+| `old`, `new` | `pc`, `pc_hex`, `sp_hex` before and after |
+| `popped_frames`, `popped` | Count, and per frame `frame`, `pc_hex`, `sp_hex`, `label`, `unwound_by` (`cfi`, `entry` or `frame_pointer`) |
+| `restored` | Callee-saved registers recovered from the popped frames |
+| `registers` | Every general register whose value changed (`rip`, `rsp`, `rax`, `rdx`, `orig_rax` and the callee-saved ones): `{ "rbx": { "old": "0x..", "new": "0x.." } }` |
+| `exact` | `false` for a `force: true` pop past an `unsafe_pop`, and for a return type that is unknown or a small aggregate |
+| `warnings` | Why the result is not `exact` |
+
+The popped code does not run: its stores, `free`s, unlocks, destructors and cleanups do not happen, so a forced return can leak or leave a lock held. Each call is recorded on the IR Process node as a `forced_returns` entry (`function`, `to`, `value`, `pc`, `tid`, `popped_frames`, `exact`), so the proof shows which function was forced, and Review lists the call as evidence like `set_regs`.
+
 ## Address forms (read_memory / write_memory / set_breakpoint / disassemble / type_layout)
 
 `addr` takes an integer, `"0x..."` hex, `symbol`, `symbol+off`, `module!symbol`, `file:line`, or a register expression in the `evaluate` grammar: `"$rip"`, `"$rsp+0x20"`, `"*(u64)$rsp"` (at a function entry, the return address). Registers are frame 0 of the current thread (`select_thread`). Symbols are tried first, so only an explicit `$` or a `*(` load is evaluated as an expression; an address that is neither fails with `unknown symbol or expression`.
