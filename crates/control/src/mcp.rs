@@ -7,7 +7,10 @@ use crate::debug::DebugSession;
 use crate::events::{
     now_ms, press_on_end, press_on_start, summarize_args, EventBus, OpEnded, OpStarted,
 };
-use crate::ir::{ConstraintSource, MemoryConstraintSpec, TestStamp};
+use crate::ir::{
+    ConstraintSource, MemoryConstraintSpec, TestStamp, MAX_MEMORY_CONSTRAINT_LEN,
+    MEMORY_GUARD_RULES,
+};
 use crate::memory::{MemOpKind, OpMeta, RecordOpInput};
 use crate::project::Projector;
 use crate::review::{self, ProposeArgs, ReviewError, ReviewStore};
@@ -566,7 +569,7 @@ pub fn tool_schemas() -> Value {
         },
         {
             "name": "apply_constraint",
-            "description": "Record an agent-authored constraint in the IR as a Contract or IntentNote with a ConstrainedBy edge.",
+            "description": "Record an agent-authored constraint in the IR as a Contract or IntentNote with a ConstrainedBy edge, optionally with a memory guard (advisory, see list_memory_guards).",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -574,7 +577,20 @@ pub fn tool_schemas() -> Value {
                     "kind": { "type": "string", "enum": ["contract", "intent"], "default": "contract" },
                     "text": { "type": "string", "description": "Human-readable constraint text" },
                     "target": { "type": "string", "description": "Optional node id to constrain; defaults to active process" },
-                    "expression": { "type": "string", "description": "Optional machine-oriented expression" }
+                    "expression": { "type": "string", "description": "Optional machine-oriented expression" },
+                    "memory": {
+                        "type": "object",
+                        "description": "Optional memory guard on a live target's address range. Advisory: recorded in the IR, listed by list_memory_guards and shown to the human; not enforced on write_memory or at stops yet.",
+                        "properties": {
+                            "target_id": { "type": "string", "description": "pid:<n> of the target" },
+                            "addr": { "type": ["integer", "string"], "description": "Start address, integer or \"0x..\" hex" },
+                            "len": { "type": "integer", "minimum": 1, "maximum": MAX_MEMORY_CONSTRAINT_LEN },
+                            "rule": { "type": "string", "enum": MEMORY_GUARD_RULES },
+                            "expr": { "type": "string", "description": "Required for value_eq, value_in and invariant" },
+                            "region": { "type": "string", "description": "Optional label, e.g. a symbol or struct field" }
+                        },
+                        "required": ["target_id", "addr", "len", "rule"]
+                    }
                 },
                 "required": ["key", "text"]
             }
@@ -1485,6 +1501,48 @@ mod tests {
         );
     }
 
+    /// The schema's `memory.rule` enum is exactly the set `MemoryConstraintSpec::validate` accepts.
+    #[test]
+    fn apply_constraint_memory_rule_enum_matches_validate() {
+        let schemas = tool_schemas();
+        let tool = schemas
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|t| t["name"] == "apply_constraint")
+            .unwrap();
+        let memory = &tool["inputSchema"]["properties"]["memory"];
+        let rules: Vec<&str> = memory["properties"]["rule"]["enum"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v.as_str().unwrap())
+            .collect();
+        assert_eq!(rules, MEMORY_GUARD_RULES);
+        let spec = |rule: &str| MemoryConstraintSpec {
+            target_id: "pid:1".into(),
+            addr: 0x1000,
+            len: 8,
+            rule: rule.into(),
+            expr: Some("x == 0".into()),
+            region: None,
+        };
+        for rule in &rules {
+            assert!(spec(rule).validate().is_ok(), "validate rejects {rule}");
+        }
+        for rule in ["no_write", "value_ne", "", "NO_AGENT_WRITE"] {
+            assert!(spec(rule).validate().is_err(), "validate accepts {rule}");
+        }
+        assert_eq!(
+            memory["required"],
+            json!(["target_id", "addr", "len", "rule"])
+        );
+        assert_eq!(
+            memory["properties"]["len"]["maximum"],
+            json!(MAX_MEMORY_CONSTRAINT_LEN)
+        );
+    }
+
     #[test]
     fn project_args_parse_with_and_without_fields() {
         let none: ProposeArgs = serde_json::from_value(json!({})).unwrap();
@@ -1561,6 +1619,61 @@ mod tests {
             !holder_err.to_string().contains("debugger_lease_denied"),
             "holder should pass lease check, got: {holder_err:#}"
         );
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn apply_constraint_memory_guard_is_listed_by_list_memory_guards() {
+        let tmp = std::env::temp_dir().join(format!("petard-memguard-test-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&tmp);
+        let state = Arc::new(Mutex::new(AppState::new(tmp.clone(), tmp.join("review"))));
+
+        let applied = call_tool_with_meta(
+            "apply_constraint",
+            json!({
+                "key": "ring-head",
+                "text": "agent must not write the ring head",
+                "memory": {
+                    "target_id": "pid:4242",
+                    "addr": "0x7f001000",
+                    "len": 16,
+                    "rule": "no_agent_write",
+                    "region": "evmap.head"
+                }
+            }),
+            OpMeta::default(),
+            &state,
+        )
+        .await
+        .unwrap();
+        assert_eq!(applied["ok"], true);
+
+        let listed = call_tool_with_meta(
+            "list_memory_guards",
+            json!({ "target": "pid:4242" }),
+            OpMeta::default(),
+            &state,
+        )
+        .await
+        .unwrap();
+        assert_eq!(listed["count"], 1);
+        let guard = &listed["guards"][0];
+        assert_eq!(guard["key"], "ring-head");
+        assert_eq!(guard["target_id"], "pid:4242");
+        assert_eq!(guard["addr"], 0x7f00_1000u64);
+        assert_eq!(guard["len"], 16);
+        assert_eq!(guard["rule"], "no_agent_write");
+
+        let other = call_tool_with_meta(
+            "list_memory_guards",
+            json!({ "target": "pid:1" }),
+            OpMeta::default(),
+            &state,
+        )
+        .await
+        .unwrap();
+        assert_eq!(other["count"], 0);
 
         let _ = std::fs::remove_dir_all(&tmp);
     }

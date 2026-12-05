@@ -55,3 +55,16 @@ Multi-process session and `/proc` Thread IR nodes.
 ## apply_constraint / record_test / record_trace / snapshot_sandbox
 
 Agent-authored constraints (`author = "agent"`) and evidence. `record_test` stamps the result with the current revision and tree hash, so Human Review can mark it stale on later revisions. Human constraints are added and retired over HTTP only.
+
+`apply_constraint` also takes an optional `memory` block that guards an address range in a live target:
+
+| Field | Type | Notes |
+|---|---|---|
+| `target_id` | string, required | `pid:<n>` of the target |
+| `addr` | integer or string, required | Start address, decimal or `"0x..."` hex |
+| `len` | integer, required | 1 to 67108864 (64 MiB) |
+| `rule` | string, required | `no_agent_write`, `value_eq`, `value_in` or `invariant` |
+| `expr` | string | Required for every rule except `no_agent_write` |
+| `region` | string | Optional label, such as a symbol or struct field |
+
+Memory guards are **advisory**: they are recorded in the IR, listed by `list_memory_guards` and shown to the human, but nothing enforces them yet (`write_memory` does not refuse writes into a `no_agent_write` range, and value rules are not checked at stops).

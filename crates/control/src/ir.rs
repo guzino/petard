@@ -12,7 +12,10 @@ const CHANGE_LOG_CAP: usize = 512;
 
 pub type NodeId = String;
 
-const MAX_MEMORY_CONSTRAINT_LEN: u64 = 64 * 1024 * 1024;
+pub const MAX_MEMORY_CONSTRAINT_LEN: u64 = 64 * 1024 * 1024;
+
+/// Rules a `memory` guard may carry. The `apply_constraint` MCP schema enum is built from this.
+pub const MEMORY_GUARD_RULES: [&str; 4] = ["no_agent_write", "value_eq", "value_in", "invariant"];
 
 /// Validated `memory` block attached to a human or agent constraint (advisory in v1, C3).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -48,10 +51,7 @@ impl MemoryConstraintSpec {
             return Err("memory.addr + memory.len overflows u64".into());
         }
         let rule = self.rule.trim();
-        if !matches!(
-            rule,
-            "no_agent_write" | "value_eq" | "value_in" | "invariant"
-        ) {
+        if !MEMORY_GUARD_RULES.contains(&rule) {
             return Err(format!(
                 "memory.rule must be no_agent_write, value_eq, value_in, or invariant; got {rule}"
             ));
