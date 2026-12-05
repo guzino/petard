@@ -79,9 +79,13 @@
       "name": "reset"
     },
     {
-      "description": "Continue execution until next stop. Steps past a soft-BP hit before re-arming. Returns stop_reason with the stop location (symbol+off (file:line)), watchpoint old/new bytes, and target output printed since the last stop. kind=log_limit means the auto-resume cap for log/conditional hits was reached (no breakpoint fired; breakpoint_id null, no watch): call continue again. Always pass timeout_ms: when it elapses the target is stopped (all threads) and handed back with kind=timeout, tid, timeout_ms, elapsed_ms and thread_summary [{tid, state, pc_location}]; stopped=false (whole target) or unstopped_tids (some threads) means they did not take the stop within 2 s (uninterruptible sleep) and still run; register and memory tools on them fail (ESRCH) until continue {timeout_ms} or stop collects the stop. events lists the fork/vfork/exec events absorbed since the last stop, oldest first: [{kind, tid, at (pc in libc), caller (first frame outside libc), child_pid (fork, vfork), path and former_tid (exec)}]; fork and vfork children were released untraced. At most 32 per stop; events_dropped counts the rest by kind ({fork: n, ...}). threads_created counts new threads (see list_threads).",
+      "description": "Continue execution until next stop. Steps past a soft-BP hit before re-arming. Returns stop_reason with the stop location (symbol+off (file:line)), watchpoint old/new bytes, and target output printed since the last stop. A kind=signal stop carries siginfo {signo, name, code, code_name (SEGV_MAPERR, SEGV_ACCERR, BUS_ADRALN, SI_USER, SI_TKILL, ...), addr/addr_hex (faults other than SI_KERNEL, hardware traps), sender_pid/sender_uid (sent signals, PTRACE_NOTIFY traps), timer_id, value (sigqueue, timers), errno}; the next resume delivers that signal unless signal says otherwise (the result then has signal_action). kind=log_limit means the auto-resume cap for log/conditional hits was reached (no breakpoint fired; breakpoint_id null, no watch): call continue again. Always pass timeout_ms: when it elapses the target is stopped (all threads) and handed back with kind=timeout, tid, timeout_ms, elapsed_ms and thread_summary [{tid, state, pc_location}]; stopped=false (whole target) or unstopped_tids (some threads) means they did not take the stop within 2 s (uninterruptible sleep) and still run; register and memory tools on them fail (ESRCH) until continue {timeout_ms} or stop collects the stop. events lists the fork/vfork/exec events absorbed since the last stop, oldest first: [{kind, tid, at (pc in libc), caller (first frame outside libc), child_pid (fork, vfork), path and former_tid (exec)}]; fork and vfork children were released untraced. At most 32 per stop; events_dropped counts the rest by kind ({fork: n, ...}). threads_created counts new threads (see list_threads).",
       "inputSchema": {
         "properties": {
+          "signal": {
+            "description": "What to do with the signal the current thread stopped on (stop_reason kind=signal, except SIGTRAP, which is the debugger's and never delivered):\"deliver\" (default) passes it to the target; \"suppress\" drops it; a signal name (\"SIGTERM\") delivers that signal instead, as SI_USER from Petard's pid. Suppressing a fault without moving rip past the faulting instruction (set_regs) faults again. A dropped or replaced SIGSEGV/SIGBUS/SIGILL/SIGFPE/SIGABRT is recorded on the IR process node (signal_events). Fails when the current thread has no pending signal.",
+            "type": "string"
+          },
           "timeout_ms": {
             "description": "Stop the target and return kind=timeout after this many milliseconds. Absent: no timeout.",
             "maximum": 600000,
@@ -94,17 +98,27 @@
       "name": "continue"
     },
     {
-      "description": "Single-step one instruction. stop_reason carries events like continue.",
+      "description": "Single-step one instruction. signal: as for continue. stop_reason carries events like continue.",
       "inputSchema": {
-        "properties": {},
+        "properties": {
+          "signal": {
+            "description": "What to do with the signal the current thread stopped on (stop_reason kind=signal, except SIGTRAP, which is the debugger's and never delivered):\"deliver\" (default) passes it to the target; \"suppress\" drops it; a signal name (\"SIGTERM\") delivers that signal instead, as SI_USER from Petard's pid. Suppressing a fault without moving rip past the faulting instruction (set_regs) faults again. A dropped or replaced SIGSEGV/SIGBUS/SIGILL/SIGFPE/SIGABRT is recorded on the IR process node (signal_events). Fails when the current thread has no pending signal.",
+            "type": "string"
+          }
+        },
         "type": "object"
       },
       "name": "step"
     },
     {
-      "description": "Phase 0 naive step-over (currently single-step).",
+      "description": "Phase 0 naive step-over (currently single-step). signal: as for continue.",
       "inputSchema": {
-        "properties": {},
+        "properties": {
+          "signal": {
+            "description": "What to do with the signal the current thread stopped on (stop_reason kind=signal, except SIGTRAP, which is the debugger's and never delivered):\"deliver\" (default) passes it to the target; \"suppress\" drops it; a signal name (\"SIGTERM\") delivers that signal instead, as SI_USER from Petard's pid. Suppressing a fault without moving rip past the faulting instruction (set_regs) faults again. A dropped or replaced SIGSEGV/SIGBUS/SIGILL/SIGFPE/SIGABRT is recorded on the IR process node (signal_events). Fails when the current thread has no pending signal.",
+            "type": "string"
+          }
+        },
         "type": "object"
       },
       "name": "step_over"

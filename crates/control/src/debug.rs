@@ -6,6 +6,7 @@
 use crate::ir::IrGraph;
 use crate::launch_env;
 use crate::memory::{self, MemoryView};
+use crate::siginfo::{self, SigInfo, SignalAction};
 use crate::symbols::{CfaReg, Location, Resolver, ScalarKind, SymbolCache};
 use crate::syscalls::{self, Abi, SysRegs, SyscallCall};
 use crate::target_output::OutputCapture;
@@ -94,6 +95,10 @@ pub struct StopReason {
     /// `list_threads`, so they get no `events` row.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub threads_created: Option<u64>,
+    /// `kind: "signal"`: the stop's `siginfo_t`, `{signo, name, code, code_name, addr?,
+    /// addr_hex?, sender_pid?, sender_uid?, timer_id?, errno?}`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub siginfo: Option<Value>,
 }
 
 /// Most process events one stop result carries; later ones only count as dropped.
@@ -105,6 +110,22 @@ struct ProcEvents {
     rows: Vec<Value>,
     dropped: BTreeMap<&'static str, u64>,
     threads_created: u64,
+}
+
+/// What `apply_signal_action` did, kept until the resume returns so a failed resume
+/// can undo it.
+pub struct AppliedSignal {
+    pid: i32,
+    tid: i32,
+    /// The signal that was pending, and its siginfo when it was replaced.
+    pending: Signal,
+    original: Option<SigInfo>,
+    /// `Task::resumes` when it was applied.
+    resumes: u64,
+    /// Pushed to `signal_events`.
+    recorded: bool,
+    /// `signal_action` of the tool result.
+    pub event: Value,
 }
 
 /// Bounded record of logging-breakpoint hits for one launch or attach (#319): a new
@@ -444,6 +465,9 @@ struct TargetSlot {
     aslr_disabled: Option<bool>,
     /// `force_return` calls on this target (#481), kept on the IR process node as evidence.
     forced_returns: Vec<Value>,
+    /// Fatal signals the agent suppressed or replaced (`continue {signal}`), kept as
+    /// evidence on the IR process node.
+    signal_events: Vec<Value>,
 }
 
 impl TargetSlot {
@@ -902,6 +926,7 @@ impl DebugSession {
                 env_defaults: env_defaults.clone(),
                 aslr_disabled,
                 forced_returns: Vec::new(),
+                signal_events: Vec::new(),
             },
         );
         self.last_output = Some((raw, output));
@@ -1011,6 +1036,7 @@ impl DebugSession {
                 env_defaults: BTreeMap::new(),
                 aslr_disabled,
                 forced_returns: Vec::new(),
+                signal_events: Vec::new(),
             },
         );
         self.active_pid = Some(pid);
@@ -1467,6 +1493,105 @@ impl DebugSession {
         };
         let reason = self.annotate_stop(reason, pid.as_raw());
         Ok(serde_json::json!({ "stop_reason": reason }))
+    }
+
+    /// `continue` / `step` with `signal`: before the resume, drop the current thread's
+    /// pending signal or replace it with `SI_USER` `new` from Petard's pid. Applies to
+    /// any signal stop except SIGTRAP, which is the debugger's and never pending. A
+    /// dropped or replaced fatal signal is recorded on the IR process node. Returns what
+    /// was done, for `settle_signal_action` once the resume returns.
+    pub fn apply_signal_action(&mut self, action: SignalAction) -> Result<Option<AppliedSignal>> {
+        let replacement = match action {
+            SignalAction::Deliver => return Ok(None),
+            SignalAction::Suppress => None,
+            SignalAction::Replace(new) => Some(new),
+        };
+        self.require_live_pid()?;
+        let tid = self.active_slot()?.tasks.current;
+        let task = self
+            .active_slot()?
+            .tasks
+            .get(tid)
+            .ok_or_else(|| anyhow!("unknown thread {tid}"))?;
+        let Some(pending) = task.deliver else {
+            bail!(
+                "thread {tid} has no pending signal: `signal` applies to the signal stop \
+                 just reported on the current thread (not SIGTRAP, which is never delivered)"
+            );
+        };
+        let si = task.siginfo.filter(|si| si.signo() == pending as i32);
+        let (fault_pc, resumes) = (task.signal_pc, task.resumes);
+        let tp = Pid::from_raw(tid);
+        if let Some(new) = replacement {
+            // SAFETY: getuid cannot fail.
+            let uid = unsafe { libc::getuid() };
+            let info = SigInfo::sent_by(new as i32, std::process::id() as i32, uid);
+            // The restart signal must match si_signo (ptrace(2)). Outside a
+            // signal-delivery-stop this fails, and the kernel builds the same SI_USER
+            // siginfo from the tracer itself.
+            if let Err(e) = ptrace::setsiginfo(tp, &info.raw()) {
+                tracing::debug!(tid, %e, "PTRACE_SETSIGINFO for a replacement signal");
+            }
+        }
+        if let Some(t) = self.active_slot_mut()?.tasks.get_mut(tid) {
+            t.deliver = replacement;
+        }
+        let pc = get_user_regs(tp)
+            .ok()
+            .and_then(|r| r.get("rip").and_then(Value::as_u64));
+        let mut event = serde_json::json!({
+            "kind": if replacement.is_some() { "signal_replaced" } else { "signal_suppressed" },
+            "tid": tid,
+            "signo": pending as i32,
+            "signal": pending.as_str(),
+            "code": si.map(|si| si.code()),
+            "code_name": si.and_then(|si| siginfo::code_name(si.signo(), si.code())),
+            "addr": si.and_then(|si| si.addr()),
+            "fault_pc": fault_pc,
+            "pc": pc,
+        });
+        if let Some(new) = replacement {
+            event["replacement"] = serde_json::json!(new.as_str());
+        }
+        // Recorded before the resume: a target that exits on it loses its slot.
+        let recorded = siginfo::is_fatal_fault(pending as i32);
+        if recorded {
+            self.active_slot_mut()?.signal_events.push(event.clone());
+            self.sync_ir_process("stopped");
+        }
+        Ok(Some(AppliedSignal {
+            pid: self.require_live_pid()?.as_raw(),
+            tid,
+            pending,
+            original: si.filter(|_| replacement.is_some()),
+            resumes,
+            recorded,
+            event,
+        }))
+    }
+
+    /// After the resume `applied` prepared returned an error: if it failed before that
+    /// thread was resumed, its signal is pending again (with its original siginfo) and
+    /// the IR event is withdrawn, as if `signal` had not been passed.
+    pub fn undo_signal_action(&mut self, applied: AppliedSignal) {
+        let Some(slot) = self.targets.get_mut(&applied.pid) else {
+            return;
+        };
+        let Some(task) = slot
+            .tasks
+            .get_mut(applied.tid)
+            .filter(|t| t.resumes == applied.resumes && t.stopped)
+        else {
+            return;
+        };
+        task.deliver = Some(applied.pending);
+        if let Some(original) = applied.original {
+            let _ = ptrace::setsiginfo(Pid::from_raw(applied.tid), &original.raw());
+        }
+        if applied.recorded {
+            slot.signal_events.pop();
+            self.ir_set_process(applied.pid, "stopped", "sync_process");
+        }
     }
 
     /// Phase 0 naive step_over: single-step (no call-skip yet).
@@ -2746,14 +2871,26 @@ impl DebugSession {
     pub fn lookup_symbol(&mut self, query: &str, limit: usize) -> Result<serde_json::Value> {
         let resolver = self.resolver()?;
         let q = query.trim();
-        if let Ok(addr) = resolver.resolve_str(q) {
-            let loc = resolver.locate(addr);
-            return Ok(serde_json::json!({
-                "query": q,
-                "addr": addr,
-                "addr_hex": format!("0x{addr:x}"),
-                "location": loc.map(|l| l.to_json()),
-            }));
+        match resolver.resolve_str(q) {
+            Ok(addr) => {
+                let loc = resolver.locate(addr);
+                return Ok(serde_json::json!({
+                    "query": q,
+                    "addr": addr,
+                    "addr_hex": format!("0x{addr:x}"),
+                    "location": loc.map(|l| l.to_json()),
+                }));
+            }
+            // A `file:line` that does not resolve is not a name to search for: say why.
+            Err(e) if crate::symbols::split_file_line(q).is_some() => {
+                return Ok(serde_json::json!({
+                    "query": q,
+                    "matches": [],
+                    "modules": resolver.module_count(),
+                    "note": format!("{e:#}"),
+                }));
+            }
+            Err(_) => {}
         }
         let matches = resolver.search(q, limit.clamp(1, 200));
         Ok(serde_json::json!({
@@ -3608,6 +3745,7 @@ impl DebugSession {
             }
             if (dr6 & !bit) & 0xF == 0 && !is_int3_trap(tp) {
                 task.held = None;
+                task.held_siginfo = None;
                 dropped.push(tid);
             }
         }
@@ -3647,6 +3785,7 @@ impl DebugSession {
             regs["rip"] = serde_json::json!(addr);
             if set_user_regs(tp, &regs).is_ok() {
                 task.held = None;
+                task.held_siginfo = None;
                 rewound.push(tid);
             }
         }
@@ -3862,7 +4001,7 @@ impl DebugSession {
     /// (`env_defaults`, `aslr_disabled`) and the `forced_returns` events, so the evidence
     /// survives later state changes.
     fn ir_set_process(&mut self, pid: i32, state: &str, source: &str) -> String {
-        let (binary, args, env_defaults, aslr_disabled, forced_returns) = self
+        let (binary, args, env_defaults, aslr_disabled, forced_returns, signal_events) = self
             .targets
             .get(&pid)
             .map(|t| {
@@ -3873,6 +4012,7 @@ impl DebugSession {
                     t.env_defaults.clone(),
                     t.aslr_disabled,
                     t.forced_returns.clone(),
+                    t.signal_events.clone(),
                 )
             })
             .unwrap_or_default();
@@ -3889,6 +4029,10 @@ impl DebugSession {
             if !forced_returns.is_empty() {
                 node.props
                     .insert("forced_returns".into(), Value::Array(forced_returns));
+            }
+            if !signal_events.is_empty() {
+                node.props
+                    .insert("signal_events".into(), Value::Array(signal_events));
             }
         }
         process_id
@@ -4268,6 +4412,9 @@ impl DebugSession {
                 .ok_or_else(|| anyhow!("unknown thread {tid}"))?;
             task.stopped = false;
             task.wchan_before_stop = None;
+            task.siginfo = None;
+            task.signal_pc = None;
+            task.resumes += 1;
             task.deliver.take()
         };
         match ptrace::cont(Pid::from_raw(tid), sig) {
@@ -4703,6 +4850,9 @@ impl DebugSession {
         self.note_restart_block(tid);
         let deliver = self.active_slot_mut()?.tasks.get_mut(tid).and_then(|task| {
             task.wchan_before_stop = None;
+            task.siginfo = None;
+            task.signal_pc = None;
+            task.resumes += 1;
             task.deliver.take()
         });
         ptrace::step(t, deliver)
@@ -4844,10 +4994,25 @@ impl DebugSession {
                 });
             }
         };
-        if let Some(d) = threads::deliverable(sig) {
-            if let Some(t) = self.active_slot_mut()?.tasks.get_mut(tid) {
+        // A held stop's siginfo was read when it was seen; the thread may have left that
+        // signal-delivery-stop since (step-off retry).
+        let held_siginfo = self
+            .active_slot_mut()?
+            .tasks
+            .get_mut(tid)
+            .and_then(|t| t.held_siginfo.take());
+        let si = held_siginfo
+            .or_else(|| ptrace::getsiginfo(tp).ok().map(SigInfo::from))
+            .filter(|si| si.signo() == sig as i32);
+        let stop_pc = get_user_regs(tp)
+            .ok()
+            .and_then(|r| r.get("rip").and_then(Value::as_u64));
+        if let Some(t) = self.active_slot_mut()?.tasks.get_mut(tid) {
+            if let Some(d) = threads::deliverable(sig) {
                 t.deliver = Some(d);
             }
+            t.siginfo = si;
+            t.signal_pc = stop_pc;
         }
         let mut breakpoint_id = None;
         let mut kind = "signal".to_string();
@@ -4956,9 +5121,13 @@ impl DebugSession {
             .flatten();
         self.sync_ir_process("stopped");
         let _ = self.refresh_threads_ir(&self.ir.process_node_id().unwrap_or_default());
+        let siginfo = (kind == "signal")
+            .then(|| si.map(|si| si.to_json()))
+            .flatten();
         Ok(StopReason {
             kind,
             signal: Some(format!("{sig:?}")),
+            siginfo,
             exit_code: None,
             breakpoint_id,
             watch,

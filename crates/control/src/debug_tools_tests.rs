@@ -1592,6 +1592,13 @@ async fn signal_sent_during_breakpoint_step_off_is_reported() {
     );
     assert_eq!(reason["signal"], "SIGUSR1", "{stop}");
     assert_eq!(reason["tid"].as_i64(), Some(tid as i64), "{stop}");
+    // Held across the step-off retry: the siginfo is the one read when the stop was seen.
+    assert_eq!(reason["siginfo"]["code_name"], "SI_TKILL", "{stop}");
+    assert_eq!(
+        reason["siginfo"]["sender_pid"].as_i64(),
+        Some(std::process::id() as i64),
+        "{stop}"
+    );
     let rip = tool(&state, "get_regs", json!({})).await["regs"]["rip"]
         .as_u64()
         .unwrap();
@@ -2047,6 +2054,284 @@ async fn pass_through_signal_survives_a_fault_while_stepping_off() {
         end["stop_reason"]["exit_code"], 7,
         "SIGCHLD delivered: {end}"
     );
+}
+
+/// One target per signal source, picked by `argv[1]`. `replace` reports which signal
+/// its handler saw, with that signal's `si_code` and `si_pid`.
+const SIGINFO_FIXTURE: &str = r#"#include <pthread.h>
+#include <signal.h>
+#include <stdio.h>
+#include <string.h>
+#include <unistd.h>
+struct node { long pad[2]; int value; };
+const int ro_value = 5;
+static volatile sig_atomic_t seen, seen_code, seen_pid;
+static void on_sig(int s, siginfo_t *si, void *ctx) {
+    (void)ctx;
+    seen = s;
+    seen_code = si->si_code;
+    seen_pid = si->si_pid;
+}
+__attribute__((noinline)) int read_field(struct node *n) { return n->value; }
+__attribute__((noinline)) void write_ro(int *p) { *p = 1; }
+int main(int argc, char **argv) {
+    const char *mode = argc > 1 ? argv[1] : "";
+    setvbuf(stdout, NULL, _IONBF, 0);
+    if (!strcmp(mode, "null")) {
+        int v = read_field(0);
+        printf("survived %d\n", v != 12345);
+        return 0;
+    }
+    if (!strcmp(mode, "rodata")) {
+        write_ro((int *)&ro_value);
+        return 0;
+    }
+    if (!strcmp(mode, "noncanon")) {
+        *(volatile long *)0xdead000000000000UL = 1;
+        return 0;
+    }
+    if (!strcmp(mode, "int3")) {
+        __asm__ volatile("int3");
+        printf("after int3\n");
+        return 0;
+    }
+    if (!strcmp(mode, "handler")) {
+        struct sigaction sa;
+        memset(&sa, 0, sizeof sa);
+        sa.sa_sigaction = on_sig;
+        sa.sa_flags = SA_SIGINFO;
+        sigaction(SIGUSR1, &sa, NULL);
+        raise(SIGUSR1);
+        return 0;
+    }
+    if (!strcmp(mode, "tkill")) {
+        pthread_kill(pthread_self(), SIGUSR1);
+        return 0;
+    }
+    if (!strcmp(mode, "replace")) {
+        struct sigaction sa;
+        memset(&sa, 0, sizeof sa);
+        sa.sa_sigaction = on_sig;
+        sa.sa_flags = SA_SIGINFO;
+        sigaction(SIGUSR1, &sa, NULL);
+        sigaction(SIGTERM, &sa, NULL);
+        raise(SIGUSR1);
+        printf("handled %s code=%d pid=%d\n",
+               seen == SIGTERM ? "SIGTERM" : seen == SIGUSR1 ? "SIGUSR1" : "none",
+               (int)seen_code, (int)seen_pid);
+        return 0;
+    }
+    printf("idle\n");
+    return 0;
+}
+"#;
+
+/// Launch `sig` with `mode` in a fresh project and continue to its first stop.
+async fn siginfo_stop(name: &str, mode: &str) -> (Arc<Mutex<AppState>>, i64, Value) {
+    let (state, _root) = pthread_state(name, "sig", SIGINFO_FIXTURE).await;
+    let launched = tool(&state, "launch", json!({ "binary": "sig", "args": [mode] })).await;
+    let pid = launched["pid"].as_i64().unwrap();
+    let stop = cont(&state).await;
+    assert_eq!(stop["stop_reason"]["kind"], "signal", "{stop}");
+    (state, pid, stop)
+}
+
+/// Address of the instruction after the one at rip.
+async fn next_insn(state: &Arc<Mutex<AppState>>) -> u64 {
+    let dis = tool(state, "disassemble", json!({ "addr": "$rip", "count": 2 })).await;
+    let second = &dis["instructions"][1]["addr_hex"];
+    u64::from_str_radix(text(second).trim_start_matches("0x"), 16)
+        .unwrap_or_else(|_| panic!("second instruction: {dis}"))
+}
+
+// #488: a signal stop says who raised it and why; `continue {signal}` can drop a fault
+// after the agent repaired it in memory, or hand the target a different signal.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn signal_stops_carry_siginfo_and_can_be_suppressed() {
+    let _serial = crate::tracer::TEST_SERIAL.lock().await;
+    let me = std::process::id() as i64;
+
+    // NULL->value: an unmapped address, the field offset.
+    let (state, pid, stop) = siginfo_stop("debug-siginfo-null", "null").await;
+    let si = &stop["stop_reason"]["siginfo"];
+    assert_eq!(si["name"], "SIGSEGV", "{stop}");
+    assert_eq!(si["code_name"], "SEGV_MAPERR", "{stop}");
+    assert_eq!(si["addr"], 0x10, "{stop}");
+    assert_eq!(si["addr_hex"], "0x10", "{stop}");
+    assert!(si.get("sender_pid").is_none(), "{stop}");
+    // Delivered as before when nothing else is asked.
+    let gone = cont(&state).await;
+    assert_killed_by_sigsegv(&gone);
+
+    // Repair in memory: skip the faulting load, drop the SIGSEGV, run to a clean exit.
+    let (state, pid2, stop) = siginfo_stop("debug-siginfo-repair", "null").await;
+    assert_ne!(pid, pid2);
+    let rip = tool(&state, "get_regs", json!({})).await["regs"]["rip"]
+        .as_u64()
+        .unwrap();
+    let next = next_insn(&state).await;
+    assert!(next > rip, "{stop}");
+    tool(&state, "set_regs", json!({ "regs": { "rip": next } })).await;
+    let end = tokio::time::timeout(
+        std::time::Duration::from_secs(20),
+        tool(&state, "continue", json!({ "signal": "suppress" })),
+    )
+    .await
+    .expect("continue returned");
+    assert_eq!(end["stop_reason"]["kind"], "exited", "{end}");
+    assert_eq!(end["stop_reason"]["exit_code"], 0, "{end}");
+    assert_eq!(
+        end["stop_reason"]["output"]["stdout"]["text"], "survived 1\n",
+        "{end}"
+    );
+    let action = &end["signal_action"];
+    assert_eq!(action["kind"], "signal_suppressed", "{end}");
+    assert_eq!(action["signal"], "SIGSEGV", "{end}");
+    assert_eq!(action["code_name"], "SEGV_MAPERR", "{end}");
+    assert_eq!(action["addr"], 0x10, "{end}");
+    assert_eq!(action["fault_pc"].as_u64(), Some(rip), "{end}");
+    assert_eq!(action["pc"].as_u64(), Some(next), "{end}");
+    {
+        let app = state.lock().await;
+        let id = crate::ir::IrGraph::stable_id(crate::ir::NodeKind::Process, &pid2.to_string());
+        let node = app.session.ir.nodes.get(&id).expect("process node");
+        let events = node.props.get("signal_events").cloned().unwrap_or_default();
+        assert_eq!(events[0]["kind"], "signal_suppressed", "{events}");
+        assert_eq!(events[0]["signo"], libc::SIGSEGV, "{events}");
+    }
+
+    // A write to .rodata: mapped, but not writable.
+    let (state, _, stop) = siginfo_stop("debug-siginfo-rodata", "rodata").await;
+    let si = &stop["stop_reason"]["siginfo"];
+    assert_eq!(si["code_name"], "SEGV_ACCERR", "{stop}");
+    let ro = symbol_addr(&state, "ro_value").await;
+    assert_eq!(si["addr"].as_u64(), Some(ro), "{stop}");
+    tool(&state, "reset", json!({})).await;
+
+    // kill() from another process: SI_USER with that process as the sender.
+    let (state, _root) = pthread_state("debug-siginfo-kill", "sig", SIGINFO_FIXTURE).await;
+    let launched = tool(&state, "launch", json!({ "binary": "sig" })).await;
+    let pid = launched["pid"].as_i64().unwrap();
+    assert_eq!(unsafe { libc::kill(pid as i32, libc::SIGUSR1) }, 0, "kill");
+    let stop = cont(&state).await;
+    let si = &stop["stop_reason"]["siginfo"];
+    assert_eq!(stop["stop_reason"]["signal"], "SIGUSR1", "{stop}");
+    assert_eq!(si["code_name"], "SI_USER", "{stop}");
+    assert_eq!(si["sender_pid"].as_i64(), Some(me), "{stop}");
+    assert_eq!(
+        si["sender_uid"].as_u64(),
+        Some(unsafe { libc::getuid() } as u64),
+        "{stop}"
+    );
+    assert!(si.get("addr").is_none(), "{stop}");
+    // Dropped, SIGUSR1's default action (terminate) never runs.
+    let end = tool(&state, "continue", json!({ "signal": "suppress" })).await;
+    assert_eq!(end["stop_reason"]["kind"], "exited", "{end}");
+    assert_eq!(end["stop_reason"]["output"]["stdout"]["text"], "idle\n");
+    assert_eq!(end["signal_action"]["kind"], "signal_suppressed", "{end}");
+
+    // pthread_kill: tgkill from the target itself.
+    let (state, pid, stop) = siginfo_stop("debug-siginfo-tkill", "tkill").await;
+    let si = &stop["stop_reason"]["siginfo"];
+    assert_eq!(si["code_name"], "SI_TKILL", "{stop}");
+    assert_eq!(si["sender_pid"].as_i64(), Some(pid), "{stop}");
+    // Dropped: the target runs on to its exit.
+    let end = tool(&state, "continue", json!({ "signal": "suppress" })).await;
+    assert_eq!(end["stop_reason"]["kind"], "exited", "{end}");
+
+    // Replace: the target's handler sees SIGTERM, sent by Petard, instead of SIGUSR1.
+    let (state, _, stop) = siginfo_stop("debug-siginfo-replace", "replace").await;
+    assert_eq!(stop["stop_reason"]["signal"], "SIGUSR1", "{stop}");
+    let end = tool(&state, "continue", json!({ "signal": "SIGTERM" })).await;
+    assert_eq!(end["stop_reason"]["kind"], "exited", "{end}");
+    assert_eq!(
+        end["stop_reason"]["output"]["stdout"]["text"],
+        format!("handled SIGTERM code={} pid={me}\n", libc::SI_USER),
+        "{end}"
+    );
+    assert_eq!(end["signal_action"]["kind"], "signal_replaced", "{end}");
+    assert_eq!(end["signal_action"]["replacement"], "SIGTERM", "{end}");
+}
+
+// SI_KERNEL faults and traps leave si_addr 0, and a ptrace notification holds a pid
+// there: none of them report an `addr` that would read as a NULL dereference.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn siginfo_reports_no_addr_for_si_kernel_and_ptrace_notifications() {
+    let _serial = crate::tracer::TEST_SERIAL.lock().await;
+
+    // #GP from a non-canonical pointer: SIGSEGV SI_KERNEL.
+    let (state, _, stop) = siginfo_stop("debug-siginfo-noncanon", "noncanon").await;
+    let si = &stop["stop_reason"]["siginfo"];
+    assert_eq!(si["name"], "SIGSEGV", "{stop}");
+    assert_eq!(si["code_name"], "SI_KERNEL", "{stop}");
+    assert!(si.get("addr").is_none(), "{stop}");
+    let rip = tool(&state, "get_regs", json!({})).await["regs"]["rip"]
+        .as_u64()
+        .unwrap();
+    let next = next_insn(&state).await;
+    tool(&state, "set_regs", json!({ "regs": { "rip": next } })).await;
+    let end = tool(&state, "continue", json!({ "signal": "suppress" })).await;
+    assert_eq!(end["stop_reason"]["kind"], "exited", "{end}");
+    let action = &end["signal_action"];
+    assert_eq!(action["code_name"], "SI_KERNEL", "{end}");
+    assert!(action["addr"].is_null(), "{end}");
+    assert_eq!(action["fault_pc"].as_u64(), Some(rip), "{end}");
+
+    // The program's own int3: SIGTRAP SI_KERNEL, never pending, so `signal` is refused.
+    let (state, _, stop) = siginfo_stop("debug-siginfo-int3", "int3").await;
+    let si = &stop["stop_reason"]["siginfo"];
+    assert_eq!(stop["stop_reason"]["signal"], "SIGTRAP", "{stop}");
+    assert_eq!(si["code_name"], "SI_KERNEL", "{stop}");
+    assert!(si.get("addr").is_none(), "{stop}");
+    let err = call_tool("continue", json!({ "signal": "suppress" }), &state)
+        .await
+        .expect_err("nothing pending at a SIGTRAP stop");
+    assert!(format!("{err:#}").contains("SIGTRAP"), "{err:#}");
+    let end = cont(&state).await;
+    assert_eq!(end["stop_reason"]["kind"], "exited", "{end}");
+    assert_eq!(
+        end["stop_reason"]["output"]["stdout"]["text"],
+        "after int3\n"
+    );
+
+    // `step` from a signal stop into its handler: the kernel's ptrace notification.
+    let (state, pid, stop) = siginfo_stop("debug-siginfo-handler", "handler").await;
+    assert_eq!(stop["stop_reason"]["signal"], "SIGUSR1", "{stop}");
+    let step = tool(&state, "step", json!({})).await;
+    let si = &step["stop_reason"]["siginfo"];
+    assert_eq!(step["stop_reason"]["signal"], "SIGTRAP", "{step}");
+    assert_eq!(si["code_name"], "PTRACE_NOTIFY", "{step}");
+    assert_eq!(si["sender_pid"].as_i64(), Some(pid), "{step}");
+    assert!(si.get("addr").is_none(), "{step}");
+    tool(&state, "reset", json!({})).await;
+}
+
+// `signal` is checked before anything resumes: unknown names, the debugger's own
+// signals, and a thread with no pending signal are refused.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn continue_signal_argument_is_validated() {
+    let _serial = crate::tracer::TEST_SERIAL.lock().await;
+    let (state, _root) = pthread_state("debug-siginfo-args", "sig", SIGINFO_FIXTURE).await;
+    tool(&state, "launch", json!({ "binary": "sig" })).await;
+    for (args, needle) in [
+        (json!({ "signal": "SIGNOPE" }), "signal name"),
+        (json!({ "signal": "SIGSTOP" }), "debugger's own"),
+        (json!({ "signal": "suppress" }), "no pending signal"),
+        (json!({ "signal": "SIGTERM" }), "no pending signal"),
+    ] {
+        let err = call_tool("continue", args.clone(), &state)
+            .await
+            .expect_err("refused");
+        assert!(format!("{err:#}").contains(needle), "{args}: {err:#}");
+    }
+    let err = call_tool("step", json!({ "signal": "suppress" }), &state)
+        .await
+        .expect_err("refused");
+    assert!(format!("{err:#}").contains("no pending signal"), "{err:#}");
+    // Still stopped at the start: a plain continue runs it to the end.
+    let end = cont(&state).await;
+    assert_eq!(end["stop_reason"]["kind"], "exited", "{end}");
+    assert_eq!(end["stop_reason"]["output"]["stdout"]["text"], "idle\n");
 }
 
 /// Two workers deadlocked ABBA on futex-backed mutexes plus a spinner; once all three
@@ -3780,6 +4065,7 @@ async fn disassemble_masks_breakpoints_and_annotates_symbols_and_lines() {
     assert_eq!(rows[2]["pc"], true, "two instructions in: {lead_in}");
     assert!(crate::mcp::is_debugger_tool("disassemble"), "lease-gated");
 }
+
 /// vfork from a non-leader thread: the child runs `tick` (a breakpointed function)
 /// while the parent thread is suspended; the child must not trap.
 const VFORK_THREAD_FIXTURE: &str = r#"#include <stdio.h>
@@ -4181,6 +4467,248 @@ async fn launch_without_aslr_gives_stable_addresses() {
             );
         }
     }
+}
+
+/// Runs `cmd args` in `dir`; false when it fails (a toolchain without that option).
+fn try_run(dir: &Path, cmd: &str, args: &[&str]) -> bool {
+    std::process::Command::new(cmd)
+        .args(args)
+        .current_dir(dir)
+        .status()
+        .unwrap_or_else(|e| panic!("{cmd}: {e}"))
+        .success()
+}
+
+/// How `bin`'s `.debug_info` is stored: (section name, compression format).
+fn debug_info_storage(bin: &Path) -> (String, object::CompressionFormat) {
+    use object::{Object, ObjectSection};
+    let data = std::fs::read(bin).unwrap();
+    let file = object::File::parse(&*data).unwrap();
+    let section = file.section_by_name(".debug_info").expect(".debug_info");
+    let format = section.compressed_file_range().unwrap().format;
+    (section.name().unwrap().to_string(), format)
+}
+
+/// A session over `base/workspace` with its own review store, so no breakpoint or target
+/// carries over from an earlier launch.
+fn fresh_state(base: &Path, name: &str) -> Arc<Mutex<AppState>> {
+    let review = base.join(format!("review-{name}"));
+    Arc::new(Mutex::new(AppState::new(base.join("workspace"), review)))
+}
+
+/// Launches `bin`, stops in `leaf` and returns what the DWARF tools say there: the
+/// `lookup_symbol fixture.c:N` result, the `frame_locals` note and the `type_layout` error.
+async fn dwarf_report(base: &Path, root: &Path, bin: &str) -> (Value, String, String) {
+    let state = &fresh_state(base, bin);
+    let cwd = root.display().to_string();
+    tool(state, "launch", json!({ "binary": bin, "cwd": cwd })).await;
+    let at = format!("fixture.c:{LEAF_LINE}");
+    let lookup = tool(state, "lookup_symbol", json!({ "query": at })).await;
+    tool(state, "set_breakpoint", json!({ "addr": "leaf" })).await;
+    let stop = cont(state).await;
+    assert_eq!(stop["stop_reason"]["kind"], "breakpoint", "{bin}: {stop}");
+    let locals = tool(state, "frame_locals", json!({})).await;
+    assert_eq!(locals["vars"], json!([]), "{bin}: {locals}");
+    let layout = call_tool("type_layout", json!({ "type": "pair" }), state).await;
+    let layout = format!("{:#}", layout.expect_err("no type_layout without DWARF"));
+    tool(state, "stop", json!({})).await;
+    (lookup, text(&locals["note"]).to_string(), layout)
+}
+
+/// What the agent sees of the fixture's DWARF, without runtime addresses: `fixture.c:N`,
+/// the backtrace at that line, the locals of leaf and main, and `struct pair`.
+async fn dwarf_view(base: &Path, root: &Path, bin: &str) -> Value {
+    let state = &fresh_state(base, bin);
+    let cwd = root.display().to_string();
+    tool(state, "launch", json!({ "binary": bin, "cwd": cwd })).await;
+    let at = format!("fixture.c:{LEAF_LINE}");
+    let found = tool(state, "lookup_symbol", json!({ "query": at })).await;
+    let loc = &found["location"];
+    tool(state, "set_breakpoint", json!({ "addr": at })).await;
+    let stop = cont(state).await;
+    assert_eq!(stop["stop_reason"]["kind"], "breakpoint", "{bin}: {stop}");
+    let bt = tool(state, "backtrace", json!({ "detail": true })).await;
+    let frames: Vec<&Value> = bt["frames"].as_array().unwrap()[..3]
+        .iter()
+        .map(|f| &f["label"])
+        .collect();
+    let rows = |out: &Value, keys: &[&str]| -> Vec<Value> {
+        let rows = out["vars"].as_array().or(out["members"].as_array());
+        let rows = rows.unwrap_or_else(|| panic!("{bin}: {out}"));
+        let row = |r: &Value| keys.iter().map(|k| r[*k].clone()).collect::<Value>();
+        rows.iter().map(row).collect()
+    };
+    let leaf = tool(state, "frame_locals", json!({ "detail": true })).await;
+    let main = tool(state, "frame_locals", json!({ "frame": 2, "detail": true })).await;
+    let pair = tool(
+        state,
+        "type_layout",
+        json!({ "type": "pair", "addr": "g_pair", "detail": true }),
+    )
+    .await;
+    tool(state, "stop", json!({})).await;
+    json!({
+        "lookup": [loc["symbol"], loc["offset"], loc["line"]],
+        "frames": frames,
+        // leaf's `p` points into the stack, which moves between runs: no values.
+        "leaf": [leaf["function"], rows(&leaf, &["name", "type", "role"])],
+        "main": [main["function"], rows(&main, &["name", "type", "role", "value"])],
+        "pair": [pair["size"], rows(&pair, &["name", "offset", "type", "value"])],
+    })
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn compressed_dwarf_reads_like_plain_dwarf() {
+    // #432: SHF_COMPRESSED (zlib, zstd) and GNU .zdebug_* DWARF give the same lines,
+    // locals and types as plain DWARF; a binary without DWARF says so.
+    use object::CompressionFormat::{None as Plain, Zlib, Zstandard};
+    let _serial = crate::tracer::TEST_SERIAL.lock().await;
+    let base = scratch("debug-compressed-dwarf");
+    let workspace = base.join("workspace");
+    let root = workspace.join("projects").join("p1");
+    std::fs::create_dir_all(&root).unwrap();
+    build_fixture(&root);
+    let gcc = |out: &str, gz: &str| {
+        let args = [
+            "-O0",
+            "-g",
+            gz,
+            "-fno-omit-frame-pointer",
+            "-o",
+            out,
+            "fixture.c",
+        ];
+        try_run(&root, "gcc", &args)
+    };
+    let objcopy = |mode: &str, out: &str| try_run(&root, "objcopy", &[mode, "fixture", out]);
+    let mut variants = vec![("fixture", ".debug_info", Plain)];
+    assert!(gcc("gz_zlib", "-gz=zlib"), "gcc -gz=zlib");
+    variants.push(("gz_zlib", ".debug_info", Zlib));
+    assert!(objcopy("--compress-debug-sections", "objcopy_zlib"));
+    variants.push(("objcopy_zlib", ".debug_info", Zlib));
+    if gcc("gz_zstd", "-gz=zstd") {
+        variants.push(("gz_zstd", ".debug_info", Zstandard));
+    } else {
+        eprintln!("skipping gcc -gz=zstd: this gcc cannot write zstd DWARF");
+    }
+    if objcopy("--compress-debug-sections=zstd", "objcopy_zstd") {
+        variants.push(("objcopy_zstd", ".debug_info", Zstandard));
+    } else {
+        eprintln!("skipping objcopy zstd: this objcopy cannot write zstd DWARF");
+    }
+    if objcopy("--compress-debug-sections=zlib-gnu", "zdebug") {
+        variants.push(("zdebug", ".zdebug_info", Zlib));
+    } else {
+        eprintln!("skipping .zdebug_*: this objcopy cannot write zlib-gnu");
+    }
+
+    let plain = dwarf_view(&base, &root, "fixture").await;
+    assert_eq!(plain["lookup"][0], "leaf", "{plain}");
+    assert_eq!(plain["lookup"][2], LEAF_LINE, "{plain}");
+    assert_eq!(
+        plain["main"][1][0],
+        json!(["x", "int", "local", "41"]),
+        "{plain}"
+    );
+    assert_eq!(plain["pair"][0], 24, "{plain}");
+    for (bin, section, format) in &variants {
+        assert_eq!(
+            debug_info_storage(&root.join(bin)),
+            (section.to_string(), *format),
+            "{bin}"
+        );
+        let view = dwarf_view(&base, &root, bin).await;
+        assert_eq!(view, plain, "{bin} reads like plain DWARF");
+    }
+
+    // A file:line that resolves nowhere says why instead of returning a bare empty search.
+    let cwd = root.display().to_string();
+    let state = fresh_state(&base, "missing-line");
+    tool(&state, "launch", json!({ "binary": "gz_zlib", "cwd": cwd })).await;
+    let missing = tool(
+        &state,
+        "lookup_symbol",
+        json!({ "query": "nosuchfile.c:3" }),
+    )
+    .await;
+    assert_eq!(missing["matches"], json!([]), "{missing}");
+    let note = text(&missing["note"]);
+    assert!(note.starts_with("no code for nosuchfile.c:3"), "{missing}");
+    tool(&state, "stop", json!({})).await;
+
+    // Without usable DWARF every DWARF tool names the cause.
+    assert!(objcopy("--strip-debug", "stripped"));
+    let (lookup, locals, layout) = dwarf_report(&base, &root, "stripped").await;
+    let why = "no .debug_line section (stripped or built without -g)";
+    let note = text(&lookup["note"]);
+    assert!(note.contains(&format!("/p1/stripped: {why}")), "{lookup}");
+    // Libraries without DWARF are counted, not listed.
+    assert!(note.ends_with("libraries without DWARF"), "{lookup}");
+    assert!(!note.contains("libc"), "{lookup}");
+    let why = "has no DWARF: no .debug_info section (stripped or built without -g)";
+    assert!(locals.contains(&format!("/p1/stripped {why}")), "{locals}");
+    assert!(layout.contains(why), "{layout}");
+
+    // .gnu_debuglink: the debug info is in another file, which is named.
+    assert!(objcopy("--only-keep-debug", "fixture.debug"));
+    let args = [
+        "--strip-debug",
+        "--add-gnu-debuglink=fixture.debug",
+        "fixture",
+        "linked",
+    ];
+    assert!(try_run(&root, "objcopy", &args));
+    let (lookup, locals, layout) = dwarf_report(&base, &root, "linked").await;
+    let why = "its debug info is in `fixture.debug` (.gnu_debuglink), which Petard does not load";
+    assert!(text(&lookup["note"]).contains(why), "{lookup}");
+    assert!(locals.contains(why), "{locals}");
+    assert!(layout.contains(why), "{layout}");
+
+    // Split DWARF: lines stay in the binary, types and variables are in a .dwo.
+    for (bin, version) in [("split5", "-gdwarf-5"), ("split4", "-gdwarf-4")] {
+        let args = [
+            "-O0",
+            "-g",
+            version,
+            "-gsplit-dwarf",
+            "-o",
+            bin,
+            "fixture.c",
+        ];
+        assert!(try_run(&root, "gcc", &args), "{bin}");
+        let (lookup, locals, layout) = dwarf_report(&base, &root, bin).await;
+        assert_eq!(lookup["location"]["line"], LEAF_LINE, "{bin}: {lookup}");
+        for out in [&locals, &layout] {
+            assert!(
+                out.contains(&format!("/p1/{bin} uses split DWARF ("))
+                    && out.contains(".dwo), which is not supported"),
+                "{bin}: {out}"
+            );
+        }
+    }
+
+    // A main binary that cannot be parsed (section headers cut off; it still runs) is
+    // named as unreadable rather than silently missing from the note.
+    let mut elf = std::fs::read(root.join("fixture")).unwrap();
+    let shoff = u64::from_le_bytes(elf[0x28..0x30].try_into().unwrap());
+    elf.truncate(shoff as usize);
+    std::fs::write(root.join("truncated"), elf).unwrap();
+    let perms = std::fs::metadata(root.join("fixture"))
+        .unwrap()
+        .permissions();
+    std::fs::set_permissions(root.join("truncated"), perms).unwrap();
+    let state = fresh_state(&base, "truncated");
+    tool(
+        &state,
+        "launch",
+        json!({ "binary": "truncated", "cwd": cwd }),
+    )
+    .await;
+    let at = format!("fixture.c:{LEAF_LINE}");
+    let lookup = tool(&state, "lookup_symbol", json!({ "query": at })).await;
+    let note = text(&lookup["note"]);
+    assert!(note.contains("/p1/truncated: unreadable ELF"), "{lookup}");
+    tool(&state, "stop", json!({})).await;
 }
 
 /// `force_return` targets (#481): `keep` and `k2` live in callee-saved registers across
