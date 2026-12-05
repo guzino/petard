@@ -408,6 +408,151 @@ async fn reverse_lookup_names_bss_globals() {
     }
 }
 
+/// Copies `mov eax, imm; ret` into an anonymous RWX page and names it in its perf map;
+/// a second entry is appended after the first JIT call. A hostile entry names code inside
+/// the program itself.
+const PERF_MAP_FIXTURE: &str = r#"#include <stdio.h>
+#include <string.h>
+#include <sys/mman.h>
+#include <unistd.h>
+typedef int (*jit_fn)(void);
+static const unsigned char answer[] = {0xb8, 0x2a, 0, 0, 0, 0xc3};
+static const unsigned char second[] = {0xb8, 0x07, 0, 0, 0, 0xc3};
+__attribute__((noinline)) void page_ready(void) {}
+__attribute__((noinline)) void map_written(void) {}
+static void name_code(const char *mode, unsigned char *code, size_t size, const char *name) {
+    char path[64];
+    snprintf(path, sizeof path, "/tmp/perf-%d.map", getpid());
+    FILE *f = fopen(path, mode);
+    fprintf(f, "%lx %zx %s\n", (unsigned long)code, size, name);
+    fclose(f);
+}
+int main(void) {
+    unsigned char *page = mmap(0, 4096, PROT_READ | PROT_WRITE | PROT_EXEC,
+                               MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    memcpy(page, answer, sizeof answer);
+    memcpy(page + 64, second, sizeof second);
+    page_ready();
+    name_code("w", page, sizeof answer, "jit_answer");
+    name_code("a", (unsigned char *)map_written, 1, "inside_module");
+    map_written();
+    int a = ((jit_fn)page)();
+    name_code("a", page + 64, sizeof second, "jit_second");
+    int b = ((jit_fn)(page + 64))();
+    char path[64];
+    snprintf(path, sizeof path, "/tmp/perf-%d.map", getpid());
+    unlink(path);
+    return a + b == 49 ? 0 : 1;
+}
+"#;
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn perf_map_names_anonymous_jit_code() {
+    let _serial = crate::tracer::TEST_SERIAL.lock().await;
+    let (state, _root) = pthread_state("perf-map", "jit", PERF_MAP_FIXTURE).await;
+    tool(&state, "launch", json!({ "binary": "jit" })).await;
+    tool(&state, "set_breakpoint", json!({ "addr": "page_ready" })).await;
+    tool(&state, "set_breakpoint", json!({ "addr": "map_written" })).await;
+    let stop = cont(&state).await;
+    assert!(
+        text(&stop["stop_reason"]["location"]).starts_with("page_ready"),
+        "{stop}"
+    );
+    let before = tool(&state, "runtime_info", json!({})).await;
+    assert!(before["perf_map"].is_null(), "{before}");
+    let notes = before["notes"].to_string();
+    assert!(
+        notes.contains("perf-<pid>.map") && notes.contains("PYTHONPERFSUPPORT"),
+        "{before}"
+    );
+
+    let stop = cont(&state).await;
+    assert!(
+        text(&stop["stop_reason"]["location"]).starts_with("map_written"),
+        "{stop}"
+    );
+    let info = tool(&state, "runtime_info", json!({})).await;
+    assert_eq!(info["perf_map"]["entries"], 2, "{info}");
+    assert_eq!(info["perf_map"]["truncated"], false, "{info}");
+    assert!(
+        info["jit_regions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|r| r["perf_map_entries"] == 1),
+        "{info}"
+    );
+
+    let bp = tool(
+        &state,
+        "set_breakpoint",
+        json!({ "addr": "perf-map!jit_answer" }),
+    )
+    .await;
+    assert_eq!(text(&bp["location"]), "jit_answer [perf-map]", "{bp}");
+    let page = bp["addr"].as_u64().unwrap_or_else(|| panic!("{bp}"));
+    // Target-written names resolve only with the explicit prefix, never over a module.
+    let bare = call_tool("set_breakpoint", json!({ "addr": "jit_answer" }), &state).await;
+    assert!(bare.is_err(), "{bare:?}");
+    let inside = call_tool(
+        "set_breakpoint",
+        json!({ "addr": "perf-map!inside_module" }),
+        &state,
+    )
+    .await;
+    let err = format!("{:#}", inside.expect_err("perf-map name inside a module"));
+    assert!(err.contains("lies inside"), "{err}");
+    let real = symbol_addr(&state, "map_written").await;
+    assert_reverse_lookup(&state, real, "map_written", 0).await;
+    let stop = cont(&state).await;
+    assert_eq!(stop["stop_reason"]["kind"], "breakpoint", "{stop}");
+    assert_eq!(
+        text(&stop["stop_reason"]["location"]),
+        "jit_answer [perf-map]",
+        "{stop}"
+    );
+    let bt = tool(&state, "backtrace", json!({ "detail": true })).await;
+    assert_eq!(bt["frames"][0]["symbol"], "jit_answer", "{bt}");
+    assert_eq!(bt["frames"][0]["label"], "jit_answer [perf-map]", "{bt}");
+    let found = tool(
+        &state,
+        "lookup_symbol",
+        json!({ "query": format!("0x{:x}", page + 1) }),
+    )
+    .await;
+    assert_eq!(
+        found["location"]["label"], "jit_answer+0x1 [perf-map]",
+        "{found}"
+    );
+    assert_eq!(found["location"]["module"], "[perf-map]", "{found}");
+    let dis = tool(&state, "disassemble", json!({ "addr": page, "count": 2 })).await;
+    let at: Vec<&str> = dis["instructions"]
+        .as_array()
+        .unwrap_or_else(|| panic!("{dis}"))
+        .iter()
+        .map(|i| text(&i["at"]))
+        .collect();
+    assert_eq!(at, ["jit_answer", "jit_answer+0x5"], "{dis}");
+
+    tool(&state, "set_breakpoint", json!({ "addr": page + 64 })).await;
+    let stop = cont(&state).await;
+    assert_eq!(
+        text(&stop["stop_reason"]["location"]),
+        "jit_second [perf-map]",
+        "{stop}"
+    );
+    let found = tool(
+        &state,
+        "lookup_symbol",
+        json!({ "query": "perf-map!jit_second" }),
+    )
+    .await;
+    assert_eq!(found["addr"], page + 64, "{found}");
+    let exit = cont(&state).await;
+    assert_eq!(exit["stop_reason"]["kind"], "exited", "{exit}");
+    assert_eq!(exit["stop_reason"]["exit_code"], 0, "{exit}");
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn launch_cwd_is_relative_to_the_project_root() {
     let _serial = crate::tracer::TEST_SERIAL.lock().await;
