@@ -660,7 +660,7 @@ pub fn tool_schemas() -> Value {
         },
         {
             "name": "list_threads",
-            "description": "List threads for the active process (/proc/pid/task) and sync Thread IR nodes.",
+            "description": "List threads for the active process (/proc/pid/task) and sync Thread IR nodes. Each thread has state, pc, name, cpu, utime_ms/stime_ms, context switches, sig_blocked, wchan_before_stop and syscall: the syscall it was blocked in (futex op and uaddr_location, fd target) or null. Values that cannot be read are null, with the reason in unavailable.",
             "inputSchema": { "type": "object", "properties": {} }
         },
         {

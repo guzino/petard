@@ -146,6 +146,40 @@ A data watchpoint stop's `watch.addr_location` falls back to this summary when t
 
 Multi-process session and `/proc` Thread IR nodes.
 
+Each `list_threads` entry shows where the thread is and why it is not making progress:
+
+| Field | Notes |
+|---|---|
+| `tid`, `state`, `current`, `traced`, `held_stop`, `pc`, `pc_location` | `state` is the `/proc` state letter; `held_stop` is a stop not yet reported |
+| `name` | `/proc/<tid>/comm` (`pthread_setname_np`) |
+| `cpu` | CPU it last ran on (`stat` field 39) |
+| `utime_ms`, `stime_ms` | User and system CPU time |
+| `voluntary_ctxt_switches`, `nonvoluntary_ctxt_switches` | From `/proc/<tid>/status` |
+| `sig_blocked` | `SigBlk` mask, `"0x..."` |
+| `wchan_before_stop` | Kernel wait channel sampled just before Petard stopped the thread (`futex_wait_queue`, `pipe_read`, ...). `null` when it was running, was already stopped (the thread that reported the stop) or the kernel hides it |
+| `syscall` | The syscall the thread was blocked in, or `null` (running in user space, or stopped at a syscall boundary) |
+| `unavailable` | Only when something could not be read: file (`comm`, `stat`, `status`, `regs`) to error. Its fields are `null` |
+
+`syscall` comes from the registers, because every thread is in a ptrace stop between tool calls. A thread whose sleep was interrupted by Petard's SIGSTOP has `orig_rax` = syscall number and `rax` = the call's return value, which the program has not seen yet:
+
+- a kernel restart code (`-ERESTARTSYS`, ...): the kernel restarts the call when the thread resumes (`read`, `futex`, `nanosleep`, ...);
+- `-EINTR`: the call returns EINTR to the program on resume (`epoll_wait`, `epoll_pwait`, `semop`, `sigtimedwait`, `inotify` `read`, ...), and `restart` is `null`.
+
+A thread stopped in user space (spinning, on a breakpoint) has `orig_rax` = -1, because it entered the kernel through an interrupt or exception, so a `-4` that user code left in `rax` is not reported. A syscall entry/exit stop is a boundary and is `null` too.
+
+| Field | Notes |
+|---|---|
+| `abi` | `x86_64` (`syscall`) or `i386` (`int 0x80`, also from a 64-bit process), from `PTRACE_GET_SYSCALL_INFO` or the `cd 80` bytes before the pc |
+| `nr`, `name` | Syscall number and name in that ABI. `name` is `null` if unknown: i386 names cover only the common blocking calls below 424 |
+| `args` | Six raw arguments: `rdi rsi rdx r10 r8 r9` (x86_64), `ebx ecx edx esi edi ebp` (i386) |
+| `interrupted` | `true`: the stop interrupted the call |
+| `restart` | `ERESTARTSYS`, `ERESTARTNOINTR`, `ERESTARTNOHAND`, `ERESTART_RESTARTBLOCK`, or `null`: the call returns EINTR to the program on resume |
+| `restarted` | `true`: the thread is in `restart_syscall`, the kernel's continuation of a call that an earlier stop interrupted with `ERESTART_RESTARTBLOCK` (`nanosleep`, `clock_nanosleep`, `poll` or `futex` with a timeout). `nr`, `name` and `args` are those of the original call, remembered when the thread was resumed; they are `restart_syscall`'s own when Petard did not see the first stop |
+| `futex` | `futex` only: `uaddr`, `op_name` (`FUTEX_WAIT_PRIVATE`, ...), `val`, `uaddr_location` (symbol of the futex word, such as a mutex global) |
+| `fd` | Calls whose first argument is a file descriptor (`read`, `write`, `recvfrom`, `accept4`, `epoll_wait`, ...): `{fd, target}`, target from `/proc/<pid>/fd` |
+
+`list_threads` also sets `syscall` (name) and, for a futex, `futex_uaddr` on each Thread IR node.
+
 ## apply_constraint / record_test / record_trace / snapshot_sandbox
 
 Agent-authored constraints (`author = "agent"`) and evidence. `record_test` stamps the result with the current revision and tree hash, so Human Review can mark it stale on later revisions. Human constraints are added and retired over HTTP only.

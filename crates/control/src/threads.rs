@@ -26,6 +26,13 @@ pub struct Task {
     pub held: Option<WaitStatus>,
     /// A real signal to deliver when the task is resumed (SIGSEGV, SIGCHLD, ...).
     pub deliver: Option<Signal>,
+    /// `/proc/<tid>/wchan` sampled just before we sent the SIGSTOP of this stop: once
+    /// stopped, the kernel reports `ptrace_stop` instead of where the thread slept.
+    pub wchan_before_stop: Option<String>,
+    /// The syscall this task was in when it was last resumed from a stop that
+    /// interrupted it with `-ERESTART_RESTARTBLOCK`. The kernel continues it as
+    /// `restart_syscall`, whose own registers no longer say what it waits for.
+    pub restart_block: Option<crate::syscalls::SyscallCall>,
 }
 
 #[derive(Debug, Clone)]
