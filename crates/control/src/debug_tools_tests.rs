@@ -216,6 +216,120 @@ async fn symbols_backtrace_watchpoint_and_output_on_a_pie_target() {
     assert_eq!(out["live"], false);
 }
 
+const CPP_FIXTURE: &str = r#"#include <cstdio>
+namespace ns {
+struct Widget {
+    int n;
+    void poke(int d);
+};
+__attribute__((noinline)) void Widget::poke(int d) { n += d; }
+__attribute__((noinline)) void f(int x) { std::printf("%d\n", x); }
+__attribute__((noinline)) void f(const char *s) { std::puts(s); }
+template <class T> __attribute__((noinline)) T twice(T v) { return v + v; }
+}
+struct A { int v; };
+__attribute__((noinline)) A operator+(const A &a, const A &b) { return A{a.v + b.v}; }
+int main() {
+    ns::Widget w{1};
+    w.poke(2);
+    ns::f(w.n);
+    ns::f("x");
+    A s = A{1} + A{2};
+    return ns::twice(s.v) == 6 ? 0 : 1;
+}
+"#;
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cpp_symbols_demangle_and_resolve_by_source_name() {
+    let _serial = crate::tracer::TEST_SERIAL.lock().await;
+    let base = scratch("debug-cpp");
+    let workspace = base.join("workspace");
+    let root = workspace.join("projects").join("p1");
+    std::fs::create_dir_all(&root).unwrap();
+    std::fs::write(root.join("fixture.cpp"), CPP_FIXTURE).unwrap();
+    let status = std::process::Command::new("g++")
+        .args([
+            "-O0",
+            "-g",
+            "-fno-omit-frame-pointer",
+            "-o",
+            "cpp",
+            "fixture.cpp",
+        ])
+        .current_dir(&root)
+        .status()
+        .expect("g++ available (run in the Docker test container)");
+    assert!(status.success(), "C++ fixture build failed");
+    let state = Arc::new(Mutex::new(AppState::new(workspace, base.join("review"))));
+    {
+        let mut app = state.lock().await;
+        let AppState {
+            session, review, ..
+        } = &mut *app;
+        review
+            .register_session("p1", &root, None, &session.ir)
+            .expect("review session");
+    }
+    tool(&state, "launch", json!({ "binary": "cpp" })).await;
+
+    let search = tool(&state, "lookup_symbol", json!({ "query": "Widget::poke" })).await;
+    let poke = search["matches"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|m| m["name"] == "ns::Widget::poke(int)")
+        .unwrap_or_else(|| panic!("{search}"));
+    assert_eq!(poke["mangled"], "_ZN2ns6Widget4pokeEi", "{search}");
+    let poke_addr = poke["addr"].as_u64().unwrap();
+
+    for (addr, want) in [
+        ("ns::Widget::poke", poke_addr),
+        ("ns::Widget::poke(int)+0x4", poke_addr + 4),
+        ("_ZN2ns6Widget4pokeEi", poke_addr),
+    ] {
+        let bp = tool(&state, "set_breakpoint", json!({ "addr": addr })).await;
+        assert_eq!(bp["addr"].as_u64(), Some(want), "{addr}: {bp}");
+        tool(&state, "remove_breakpoint", json!({ "id": bp["id"] })).await;
+    }
+
+    let err = call_tool("set_breakpoint", json!({ "addr": "ns::f" }), &state)
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(
+        err.contains("ns::f is overloaded")
+            && err.contains("ns::f(int)")
+            && err.contains("ns::f(char const*)"),
+        "{err}"
+    );
+    let f_int = tool(&state, "set_breakpoint", json!({ "addr": "ns::f(int)" })).await;
+    tool(&state, "remove_breakpoint", json!({ "id": f_int["id"] })).await;
+
+    let plus = symbol_addr(&state, "operator+").await;
+    let plus_8 = symbol_addr(&state, "operator+(A const&, A const&)+0x8").await;
+    assert_eq!(plus_8, plus + 8);
+
+    tool(
+        &state,
+        "set_breakpoint",
+        json!({ "addr": "ns::Widget::poke" }),
+    )
+    .await;
+    let stop = tool(&state, "continue", json!({})).await;
+    assert_eq!(stop["stop_reason"]["kind"], "breakpoint", "{stop}");
+    let bt = tool(&state, "backtrace", json!({ "detail": true })).await;
+    assert_eq!(bt["frames"][0]["symbol"], "ns::Widget::poke(int)", "{bt}");
+    assert_eq!(bt["frames"][1]["symbol"], "main", "{bt}");
+    let at = tool(
+        &state,
+        "lookup_symbol",
+        json!({ "query": "ns::Widget::poke" }),
+    )
+    .await;
+    assert_eq!(at["location"]["mangled"], "_ZN2ns6Widget4pokeEi", "{at}");
+    tool(&state, "stop", json!({})).await;
+}
+
 /// A 1 MiB `.bss` array runs far past the file-backed page into an anonymous mapping.
 const BSS_FIXTURE: &str = r#"static char big_bss[1 << 20];
 int g_zero;
@@ -333,6 +447,208 @@ async fn launch_cwd_is_relative_to_the_project_root() {
         .unwrap_err()
         .to_string()
         .contains("relative paths resolve against"));
+}
+
+const ASAN_LEAK_FIXTURE: &str = r#"#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+void *keep;
+int main(void) {
+    keep = malloc(64);
+    memset(keep, 1, 64);
+    keep = 0; /* leaked */
+    printf("done\n");
+    return 0;
+}
+"#;
+
+/// Launch `/bin/sh` printing the sanitizer variables the target sees, run it to exit.
+async fn sanitizer_env_seen(state: &Arc<Mutex<AppState>>, env: Value) -> (Value, String) {
+    let launched = tool(
+        state,
+        "launch",
+        json!({
+            "binary": "/bin/sh",
+            "args": ["-c", "echo \"$ASAN_OPTIONS|$LSAN_OPTIONS\""],
+            "env": env,
+        }),
+    )
+    .await;
+    let exit = tool(state, "continue", json!({})).await;
+    assert_eq!(exit["stop_reason"]["kind"], "exited", "{exit}");
+    let seen = text(&exit["stop_reason"]["output"]["stdout"]["text"]).trim_end();
+    (launched, seen.to_string())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn asan_target_runs_to_exit_under_launch() {
+    let _serial = crate::tracer::TEST_SERIAL.lock().await;
+    let base = scratch("debug-asan");
+    let workspace = base.join("workspace");
+    let root = workspace.join("projects").join("p1");
+    std::fs::create_dir_all(&root).unwrap();
+    let state = Arc::new(Mutex::new(AppState::new(workspace, base.join("review"))));
+    {
+        let mut app = state.lock().await;
+        let AppState {
+            session, review, ..
+        } = &mut *app;
+        review
+            .register_session("p1", &root, None, &session.ir)
+            .expect("review session");
+    }
+    // Clear what the test process inherited so the defaults are deterministic.
+    let clear = json!({ "ASAN_OPTIONS": "", "LSAN_OPTIONS": "" });
+
+    // #473: the target sees detect_leaks=0, merged with the caller's options.
+    let (launched, seen) = sanitizer_env_seen(&state, clear.clone()).await;
+    assert_eq!(seen, "detect_leaks=0|detect_leaks=0");
+    assert_eq!(launched["env_defaults"]["ASAN_OPTIONS"], "detect_leaks=0");
+    assert!(launched.get("warnings").is_none(), "{launched}");
+    let (_, seen) = sanitizer_env_seen(
+        &state,
+        json!({ "ASAN_OPTIONS": "abort_on_error=1", "LSAN_OPTIONS": "" }),
+    )
+    .await;
+    assert_eq!(seen, "abort_on_error=1:detect_leaks=0|detect_leaks=0");
+    let (launched, seen) = sanitizer_env_seen(
+        &state,
+        json!({ "ASAN_OPTIONS": "detect_leaks=1", "LSAN_OPTIONS": "" }),
+    )
+    .await;
+    assert_eq!(seen, "detect_leaks=1|");
+    assert_eq!(launched["env_defaults"], json!({}));
+    assert!(
+        text(&launched["warnings"][0]).contains("LeakSanitizer fails under ptrace"),
+        "{launched}"
+    );
+
+    std::fs::write(root.join("leak.c"), ASAN_LEAK_FIXTURE).unwrap();
+    // -no-pie: GCC 12's libasan crashes or spins at startup in about 1 of 10 PIE runs on
+    // kernels with 32-bit mmap ASLR (WSL2 6.6), with or without a tracer. A fixed
+    // executable base avoids that, so the test checks the LSan trap and nothing else.
+    let built = std::process::Command::new("gcc")
+        .args([
+            "-fsanitize=address",
+            "-g",
+            "-no-pie",
+            "-o",
+            "leak",
+            "leak.c",
+        ])
+        .current_dir(&root)
+        .output()
+        .expect("gcc available (run in the Docker test container)");
+    if !built.status.success() {
+        eprintln!(
+            "skipping ASan part: -fsanitize=address does not link here: {}",
+            String::from_utf8_lossy(&built.stderr)
+        );
+        return;
+    }
+    let launched = tool(&state, "launch", json!({ "binary": "leak", "env": clear })).await;
+    assert_eq!(launched["env_defaults"]["ASAN_OPTIONS"], "detect_leaks=0");
+    let exit = tool(&state, "continue", json!({})).await;
+    let reason = &exit["stop_reason"];
+    assert_eq!(reason["kind"], "exited", "{exit}");
+    assert_eq!(reason["exit_code"], 0, "{exit}");
+    let out = tool(&state, "read_output", json!({})).await;
+    assert_eq!(out["stdout"]["text"], "done\n", "{out}");
+    assert!(!out.to_string().contains("LeakSanitizer"), "{out}");
+    // The defaults stay on the IR process node as evidence.
+    let app = state.lock().await;
+    let pid = launched["pid"].as_i64().unwrap().to_string();
+    let node = app
+        .session
+        .ir
+        .nodes
+        .values()
+        .find(|n| n.props.get("pid").map(|p| p.to_string()) == Some(pid.clone()))
+        .expect("process node");
+    assert_eq!(
+        node.props["env_defaults"]["ASAN_OPTIONS"], "detect_leaks=0",
+        "{:?}",
+        node.props
+    );
+}
+
+/// Go runtime markers defined through `__asm__` labels, with a Go string header for
+/// `runtime.buildVersion`.
+const GO_FIXTURE: &str = r#"#include <stdio.h>
+void go_main(void) __asm__("runtime.main");
+void go_main(void) {}
+void go_exit(void) __asm__("runtime.goexit");
+void go_exit(void) {}
+struct gostring { const char *p; long n; };
+struct gostring build_version __asm__("runtime.buildVersion") = {"go1.22.4", 8};
+int main(void) {
+    go_main();
+    go_exit();
+    printf("%s\n", build_version.p);
+    return 0;
+}
+"#;
+
+const LUA_FIXTURE: &str = r#"void lua_newstate(void) {}
+int main(void) {
+    lua_newstate();
+    return 0;
+}
+"#;
+
+const LUAJIT_FIXTURE: &str = r#"void lua_newstate(void) {}
+void luaJIT_setmode(void) {}
+int main(void) {
+    lua_newstate();
+    luaJIT_setmode();
+    return 0;
+}
+"#;
+
+/// Build `src`, stop at `main` (relocations applied) and return `runtime_info`.
+async fn runtime_info_of(name: &str, src: &str) -> Value {
+    let (state, _root) = pthread_state(name, "rt", src).await;
+    tool(&state, "launch", json!({ "binary": "rt" })).await;
+    tool(&state, "set_breakpoint", json!({ "addr": "main" })).await;
+    let stop = tool(&state, "continue", json!({})).await;
+    assert_eq!(stop["stop_reason"]["kind"], "breakpoint", "{stop}");
+    tool(&state, "runtime_info", json!({})).await
+}
+
+fn hints(info: &Value) -> Vec<&str> {
+    info["hints"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|h| h.as_str())
+        .collect()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn runtime_info_detects_go_lua_and_luajit_from_symbols() {
+    let _serial = crate::tracer::TEST_SERIAL.lock().await;
+    let go = runtime_info_of("rt-go", GO_FIXTURE).await;
+    assert!(hints(&go).contains(&"go"), "{go}");
+    assert!(!hints(&go).contains(&"native_or_unknown"), "{go}");
+    assert_eq!(
+        go["evidence"]["go"],
+        "symbols runtime.main and runtime.goexit"
+    );
+    assert_eq!(go["go_version"], "go1.22.4", "{go}");
+
+    let lua = runtime_info_of("rt-lua", LUA_FIXTURE).await;
+    assert!(hints(&lua).contains(&"lua"), "{lua}");
+    assert!(!hints(&lua).contains(&"luajit"), "{lua}");
+    assert_eq!(lua["evidence"]["lua"], "symbol lua_newstate");
+    assert!(lua.get("go_version").is_none(), "{lua}");
+
+    let luajit = runtime_info_of("rt-luajit", LUAJIT_FIXTURE).await;
+    assert!(hints(&luajit).contains(&"luajit"), "{luajit}");
+    assert!(!hints(&luajit).contains(&"lua"), "{luajit}");
+    assert_eq!(luajit["evidence"]["luajit"], "symbol luaJIT_setmode");
+
+    let plain = runtime_info_of("rt-plain", FIXTURE).await;
+    assert_eq!(hints(&plain), ["native_or_unknown"], "{plain}");
 }
 
 /// `mov rax,[rsp-0x8]` (48 8b 44 24 f8): an int3 over its SIB byte makes it
@@ -851,10 +1167,13 @@ async fn pass_through_signal_during_step_off_does_not_repeat_the_hit() {
 
 /// Targets that never stop by themselves: `spin` busy-loops, `deadlock` parks two
 /// threads in an ABBA mutex deadlock, `waitpid` blocks the parent on a child that
-/// stopped itself (printing the child pid first).
+/// stopped itself (printing the child pid first). In uninterruptible sleep (`D`) for
+/// `argv[2]` seconds, while a `vfork` child sleeps: the single-threaded `vfork` parent,
+/// which then sleeps, and the worker of `vfork_worker`, whose leader spins.
 const HANG_FIXTURE: &str = r#"#include <pthread.h>
 #include <signal.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <sys/wait.h>
 #include <unistd.h>
@@ -869,6 +1188,18 @@ void *lock_ab(void *arg) {
     pthread_mutex_lock(&a);
     pthread_barrier_wait(&both_hold_one);
     pthread_mutex_lock(&b);
+    return NULL;
+}
+void vfork_and_wait(int secs) {
+    pid_t child = vfork();
+    if (child == 0) {
+        sleep(secs);
+        _exit(0);
+    }
+    waitpid(child, NULL, 0);
+}
+void *vforker(void *arg) {
+    vfork_and_wait((int)(long)arg);
     return NULL;
 }
 void *lock_ba(void *arg) {
@@ -895,6 +1226,13 @@ int main(int argc, char **argv) {
         printf("child=%d\n", (int)child);
         fflush(stdout);
         waitpid(child, NULL, 0);
+    } else if (!strcmp(mode, "vfork")) {
+        vfork_and_wait(atoi(argv[2]));
+        for (;;) sleep(1);
+    } else if (!strcmp(mode, "vfork_worker")) {
+        pthread_t t;
+        pthread_create(&t, NULL, vforker, (void *)(long)atoi(argv[2]));
+        spin();
     } else {
         spin();
     }
@@ -902,16 +1240,18 @@ int main(int argc, char **argv) {
 }
 "#;
 
+/// Run `name` and return its result and how long it took, in ms.
+async fn timed(state: &Arc<Mutex<AppState>>, name: &str, args: Value) -> (Value, u64) {
+    let started = std::time::Instant::now();
+    let out = tokio::time::timeout(std::time::Duration::from_secs(20), tool(state, name, args))
+        .await
+        .unwrap_or_else(|_| panic!("{name} returned"));
+    (out, started.elapsed().as_millis() as u64)
+}
+
 /// `continue {timeout_ms}` on a target that never stops by itself.
 async fn cont_timeout(state: &Arc<Mutex<AppState>>, timeout_ms: u64) -> Value {
-    let started = std::time::Instant::now();
-    let stop = tokio::time::timeout(
-        std::time::Duration::from_secs(10),
-        tool(state, "continue", json!({ "timeout_ms": timeout_ms })),
-    )
-    .await
-    .expect("continue with timeout_ms returned");
-    let elapsed = started.elapsed().as_millis() as u64;
+    let (stop, elapsed) = timed(state, "continue", json!({ "timeout_ms": timeout_ms })).await;
     let reason = &stop["stop_reason"];
     assert_eq!(reason["kind"], "timeout", "{stop}");
     assert_ne!(reason["stopped"], false, "{stop}");
@@ -1002,6 +1342,233 @@ async fn continue_timeout_returns_while_the_parent_waits_on_a_stopped_child() {
         .unwrap_or_else(|| panic!("child pid printed: {stop}"));
     tool(&state, "reset", json!({})).await;
     unsafe { libc::kill(child, libc::SIGKILL) };
+}
+
+fn proc_status(pid: i64, field: &str) -> Option<String> {
+    std::fs::read_to_string(format!("/proc/{pid}/status"))
+        .ok()?
+        .lines()
+        .find_map(|l| Some(l.strip_prefix(field)?.trim().to_string()))
+}
+
+// All-stop after the timeout SIGSTOP is bounded too: a worker in `D` (vfork parent) is
+// reported in `unstopped_tids`, and the next `continue` collects its stop.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn continue_timeout_is_bounded_by_a_thread_in_uninterruptible_sleep() {
+    let _serial = crate::tracer::TEST_SERIAL.lock().await;
+    let (state, _root) = pthread_state("debug-continue-timeout-d", "hang", HANG_FIXTURE).await;
+    let launched = tool(
+        &state,
+        "launch",
+        json!({ "binary": "hang", "args": ["vfork_worker", "6"] }),
+    )
+    .await;
+    let leader = launched["pid"].as_i64().unwrap();
+    let (stop, elapsed) = timed(&state, "continue", json!({ "timeout_ms": 500 })).await;
+    let reason = &stop["stop_reason"];
+    assert_eq!(reason["kind"], "timeout", "{stop}");
+    assert!(elapsed < 4000, "{elapsed} ms: {stop}");
+    let unstopped = reason["unstopped_tids"].as_array().expect("unstopped_tids");
+    assert_eq!(unstopped.len(), 1, "{stop}");
+    assert_ne!(unstopped[0].as_i64(), Some(leader), "{stop}");
+    let worker = reason["thread_summary"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|t| t["tid"] == unstopped[0])
+        .unwrap_or_else(|| panic!("worker summarized: {stop}"));
+    assert_eq!(worker["state"], "D", "{stop}");
+
+    let (stop, elapsed) = timed(&state, "continue", json!({ "timeout_ms": 15000 })).await;
+    assert_eq!(stop["stop_reason"]["kind"], "timeout", "{stop}");
+    assert!(
+        stop["stop_reason"].get("unstopped_tids").is_none(),
+        "{stop}"
+    );
+    assert!(
+        elapsed < 10000,
+        "collected once the vfork child exits: {elapsed} ms"
+    );
+    assert_all_threads_summarized(&state, &stop).await;
+    tool(&state, "reset", json!({})).await;
+}
+
+// A target that never took the timeout SIGSTOP (`stopped: false`): `stop` gives up after
+// the grace period, and `detach` leaves it running untraced once it leaves `D`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn detach_after_an_unanswered_timeout_leaves_the_target_running_untraced() {
+    let _serial = crate::tracer::TEST_SERIAL.lock().await;
+    let (state, _root) = pthread_state("debug-continue-timeout-detach", "hang", HANG_FIXTURE).await;
+    let launched = tool(
+        &state,
+        "launch",
+        json!({ "binary": "hang", "args": ["vfork", "9"] }),
+    )
+    .await;
+    let pid = launched["pid"].as_i64().unwrap();
+    let (stop, _) = timed(&state, "continue", json!({ "timeout_ms": 100 })).await;
+    assert_eq!(stop["stop_reason"]["kind"], "timeout", "{stop}");
+    assert_eq!(stop["stop_reason"]["stopped"], false, "{stop}");
+
+    let (stopped, elapsed) = timed(&state, "stop", json!({})).await;
+    assert!(elapsed < 4000, "stop is bounded: {elapsed} ms");
+    assert_eq!(stopped["stop_reason"]["stopped"], false, "{stopped}");
+
+    let detached = tool(&state, "detach", json!({})).await;
+    assert_eq!(detached["detach_pending_tids"], json!([pid]), "{detached}");
+    let started = std::time::Instant::now();
+    loop {
+        let tracer = proc_status(pid, "TracerPid:");
+        let run_state = proc_status(pid, "State:").unwrap_or_default();
+        if tracer.as_deref() == Some("0") && run_state.starts_with('S') {
+            break;
+        }
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(15),
+            "target still traced or stopped: TracerPid {tracer:?}, State {run_state}"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+    unsafe {
+        libc::kill(pid as i32, libc::SIGKILL);
+        libc::waitpid(pid as i32, std::ptr::null_mut(), 0);
+    }
+}
+
+const NULL_DEREF_FIXTURE: &str = r#"__attribute__((noinline)) int deref(int *p) {
+    return *p;
+}
+int main(void) { return deref(0); }
+"#;
+
+/// `NULL_DEREF_FIXTURE` in a worker thread while the main thread waits in `pthread_join`.
+const WORKER_NULL_DEREF_FIXTURE: &str = r#"#include <pthread.h>
+__attribute__((noinline)) int deref(int *p) {
+    return *p;
+}
+void *worker(void *arg) { return (void *)(long)deref(arg); }
+int main(void) {
+    pthread_t t;
+    pthread_create(&t, NULL, worker, NULL);
+    pthread_join(t, NULL);
+    return 0;
+}
+"#;
+
+/// `NULL_DEREF_FIXTURE` with handlers: exit code 7 once SIGCHLD was delivered before
+/// the SIGSEGV handler ran to its end, 8 otherwise.
+const HANDLED_NULL_DEREF_FIXTURE: &str = r#"#include <signal.h>
+#include <unistd.h>
+static volatile sig_atomic_t got_chld;
+static void on_chld(int s) { (void)s; got_chld = 1; }
+static void on_segv(int s) { (void)s; _exit(got_chld ? 7 : 8); }
+__attribute__((noinline)) int deref(int *p) {
+    return *p;
+}
+int main(void) {
+    signal(SIGCHLD, on_chld);
+    signal(SIGSEGV, on_segv);
+    return deref(0);
+}
+"#;
+
+/// Build `src` as `nullderef`, launch it with a breakpoint on the faulting
+/// `mov eax,[rax]` in `deref` and continue to that breakpoint. Returns the state, the
+/// pid, the breakpoint address and the hit.
+async fn null_deref_at_breakpoint(
+    name: &str,
+    src: &str,
+) -> (Arc<Mutex<AppState>>, i32, u64, Value) {
+    let (state, _root) = pthread_state(name, "nullderef", src).await;
+    let launched = tool(&state, "launch", json!({ "binary": "nullderef" })).await;
+    let pid = launched["pid"].as_i64().unwrap() as i32;
+    let dis = tool(
+        &state,
+        "disassemble",
+        json!({ "addr": "deref", "count": 12 }),
+    )
+    .await;
+    let load = dis["instructions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|i| i["bytes"] == "8b 00")
+        .unwrap_or_else(|| panic!("mov eax,[rax] in deref: {dis}"));
+    let addr = u64::from_str_radix(text(&load["addr_hex"]).trim_start_matches("0x"), 16).unwrap();
+    tool(&state, "set_breakpoint", json!({ "addr": addr })).await;
+    let hit = cont(&state).await;
+    assert_eq!(hit["stop_reason"]["kind"], "breakpoint", "{hit}");
+    (state, pid, addr, hit)
+}
+
+async fn assert_fault_stop_at(state: &Arc<Mutex<AppState>>, stop: &Value, addr: u64) {
+    let reason = &stop["stop_reason"];
+    assert_eq!(reason["kind"], "signal", "reported, not delivered: {stop}");
+    assert_eq!(reason["signal"], "SIGSEGV", "{stop}");
+    let regs = tool(state, "get_regs", json!({})).await;
+    assert_eq!(regs["regs"]["rip"].as_u64(), Some(addr), "{regs}");
+    assert_eq!(regs["regs"]["rax"].as_u64(), Some(0), "{regs}");
+}
+
+fn assert_killed_by_sigsegv(gone: &Value) {
+    assert_eq!(gone["stop_reason"]["kind"], "signaled", "{gone}");
+    assert_eq!(gone["stop_reason"]["signal"], "SIGSEGV", "{gone}");
+}
+
+// A fault in the instruction under a breakpoint, raised while stepping off it, is a stop
+// at that instruction; the following resume delivers it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn fault_while_stepping_off_a_breakpoint_is_reported() {
+    let _serial = crate::tracer::TEST_SERIAL.lock().await;
+    for resume in ["continue", "step"] {
+        let (state, _, addr, _) = null_deref_at_breakpoint(
+            &format!("debug-step-off-fault-{resume}"),
+            NULL_DEREF_FIXTURE,
+        )
+        .await;
+        let fault = tool(&state, resume, json!({})).await;
+        assert_fault_stop_at(&state, &fault, addr).await;
+        assert_killed_by_sigsegv(&tool(&state, resume, json!({})).await);
+    }
+}
+
+// The same fault in a worker thread: delivering it ends the whole process, which is
+// reported as such instead of failing to re-plant int3 in a dead process.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn fault_while_stepping_off_a_breakpoint_in_a_worker_ends_the_process() {
+    let _serial = crate::tracer::TEST_SERIAL.lock().await;
+    for resume in ["continue", "step"] {
+        let (state, pid, addr, hit) = null_deref_at_breakpoint(
+            &format!("debug-step-off-fault-worker-{resume}"),
+            WORKER_NULL_DEREF_FIXTURE,
+        )
+        .await;
+        let worker = hit["stop_reason"]["tid"].as_i64();
+        assert_ne!(worker, Some(pid as i64), "{hit}");
+        let fault = tool(&state, resume, json!({})).await;
+        assert_eq!(fault["stop_reason"]["tid"].as_i64(), worker, "{fault}");
+        assert_fault_stop_at(&state, &fault, addr).await;
+        assert_killed_by_sigsegv(&tool(&state, resume, json!({})).await);
+    }
+}
+
+// A pass-through signal taken by the faulting step-off is delivered after the fault,
+// not dropped.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn pass_through_signal_survives_a_fault_while_stepping_off() {
+    let _serial = crate::tracer::TEST_SERIAL.lock().await;
+    let (state, pid, addr, _) =
+        null_deref_at_breakpoint("debug-step-off-fault-sigchld", HANDLED_NULL_DEREF_FIXTURE).await;
+    let r = unsafe { libc::syscall(libc::SYS_tgkill, pid, pid, libc::SIGCHLD) };
+    assert_eq!(r, 0, "tgkill");
+    let fault = cont(&state).await;
+    assert_fault_stop_at(&state, &fault, addr).await;
+    let end = cont(&state).await;
+    assert_eq!(end["stop_reason"]["kind"], "exited", "{end}");
+    assert_eq!(
+        end["stop_reason"]["exit_code"], 7,
+        "SIGCHLD delivered: {end}"
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -1179,6 +1746,67 @@ async fn frame_locals_reads_parameters_and_locals_in_every_frame() {
     let libc = tool(&state, "frame_locals", json!({ "frame": 3 })).await;
     assert_eq!(libc["vars"].as_array().unwrap().len(), 0, "{libc}");
     assert!(text(&libc["note"]).starts_with("no variables"), "{libc}");
+}
+
+/// `calls_bye` ends in a call to the noreturn `bye`, so its return address is past its end.
+const NORETURN_FIXTURE: &str = "#include <stdlib.h>\n\
+__attribute__((noreturn, noinline)) void bye(int v) { exit(v); }\n\
+__attribute__((noinline)) void calls_bye(int v) {\n\
+    bye(v);\n\
+}\n\
+int next_fn(int v) { return v + 1; }\n\
+int main(int argc, char **argv) {\n\
+    (void)argv;\n\
+    calls_bye(argc + 2);\n\
+    return next_fn(argc);\n\
+}\n";
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn caller_frame_after_a_noreturn_call_names_the_caller() {
+    // #519: the caller frame's symbol comes from the call (pc - 1), not from the return
+    // address, which is the next function at -O0 and no symbol at -O2.
+    let _serial = crate::tracer::TEST_SERIAL.lock().await;
+    for opt in ["-O0", "-O2"] {
+        let base = scratch(&format!("debug-noreturn{opt}"));
+        let workspace = base.join("workspace");
+        let root = workspace.join("projects").join("p1");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(root.join("noreturn.c"), NORETURN_FIXTURE).unwrap();
+        let status = std::process::Command::new("gcc")
+            .args([opt, "-g", "-o", "noreturn", "noreturn.c"])
+            .current_dir(&root)
+            .status()
+            .expect("gcc available (run in the Docker test container)");
+        assert!(status.success());
+        let state = Arc::new(Mutex::new(AppState::new(workspace, base.join("review"))));
+        tool(
+            &state,
+            "launch",
+            json!({ "binary": "noreturn", "cwd": root.display().to_string() }),
+        )
+        .await;
+        tool(&state, "set_breakpoint", json!({ "addr": "bye" })).await;
+        let stop = cont(&state).await;
+        assert_eq!(stop["stop_reason"]["kind"], "breakpoint", "{opt}: {stop}");
+
+        let bt = tool(&state, "backtrace", json!({ "detail": true })).await;
+        let caller = &bt["frames"][1];
+        let ret = caller["pc"].as_u64().unwrap();
+        let offset = ret - symbol_addr(&state, "calls_bye").await;
+        let label = text(&caller["label"]);
+        assert!(
+            label.starts_with(&format!("calls_bye+0x{offset:x} ("))
+                && label.ends_with("noreturn.c:4)"),
+            "{opt}: {bt}"
+        );
+        assert_eq!(caller["symbol"], "calls_bye", "{opt}: {bt}");
+
+        let locals = tool(&state, "frame_locals", json!({ "frame": 1 })).await;
+        assert_eq!(locals["function"], "calls_bye", "{opt}: {locals}");
+        assert_eq!(text(&locals["label"]), label, "{opt}: {locals}");
+        assert_eq!(locals["call_line"], true, "{opt}: {locals}");
+        tool(&state, "stop", json!({})).await;
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -1869,6 +2497,71 @@ async fn disassemble_masks_breakpoints_and_annotates_symbols_and_lines() {
         .unwrap_or_else(|| panic!("a call in middle: {dis}"));
     assert!(text(&call["target"]).ends_with("<leaf>"), "{call}");
     assert!(text(&insns[1]["at"]).starts_with("middle+0x"), "{dis}");
+    // #475: a call through the PLT names the import's stub, and pcs inside it label it.
+    let in_main = tool(
+        &state,
+        "disassemble",
+        json!({ "addr": "main", "count": 40 }),
+    )
+    .await;
+    let printf_call = in_main["instructions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|i| i["flow"] == "call" && text(&i["target"]).ends_with("<printf@plt>"));
+    assert!(printf_call.is_some(), "{in_main}");
+    let stub = tool(&state, "lookup_symbol", json!({ "query": "printf@plt" })).await;
+    assert_eq!(text(&stub["location"]["symbol"]), "printf@plt", "{stub}");
+    let inside = tool(
+        &state,
+        "lookup_symbol",
+        json!({ "query": "printf@plt+0x4" }),
+    )
+    .await;
+    assert_eq!(
+        text(&inside["location"]["label"]),
+        "printf@plt+0x4",
+        "{inside}"
+    );
+
+    // #476: register expressions are addresses; no addr defaults to the pc.
+    let at_rip = tool(&state, "disassemble", json!({ "addr": "$rip", "count": 1 })).await;
+    assert_eq!(at_rip["addr_hex"], dis["addr_hex"], "{at_rip}");
+    assert_eq!(at_rip["instructions"][0]["pc"], true, "{at_rip}");
+    let default = tool(&state, "disassemble", json!({})).await;
+    assert_eq!(
+        default["addr_hex"], dis["addr_hex"],
+        "pc at symbol start: {default}"
+    );
+    assert_eq!(default["instructions"][0]["pc"], true, "{default}");
+    let stack = tool(&state, "read_memory", json!({ "addr": "$rsp+8", "len": 8 })).await;
+    let slot = tool(&state, "evaluate", json!({ "expr": "*(u64)($rsp+8)" })).await;
+    let slot_le = slot["value"].as_u64().unwrap().to_le_bytes();
+    let slot_hex: String = slot_le.iter().map(|b| format!("{b:02x}")).collect();
+    assert_eq!(text(&stack["data_hex"]), slot_hex, "{stack}");
+    let ret_bp = tool(&state, "set_breakpoint", json!({ "addr": "*(u64)$rsp" })).await;
+    let ret = tool(&state, "evaluate", json!({ "expr": "*(u64)$rsp" })).await;
+    assert_eq!(ret_bp["addr_hex"], ret["value_hex"], "{ret_bp}");
+    let caller = tool(
+        &state,
+        "lookup_symbol",
+        json!({ "query": ret["value_hex"] }),
+    )
+    .await;
+    assert_eq!(caller["location"]["symbol"], "main", "{caller}");
+    tool(&state, "remove_breakpoint", json!({ "id": ret_bp["id"] })).await;
+    let unknown = call_tool("disassemble", json!({ "addr": "no_such_sym" }), &state).await;
+    let unknown = unknown.unwrap_err().to_string();
+    assert!(
+        unknown.contains("unknown symbol `no_such_sym`"),
+        "{unknown}"
+    );
+    let bad_reg = call_tool("disassemble", json!({ "addr": "$nope+1" }), &state).await;
+    let bad_reg = bad_reg.unwrap_err().to_string();
+    assert!(
+        bad_reg.contains("unknown symbol or expression"),
+        "{bad_reg}"
+    );
 
     // A breakpoint not yet hit still holds its int3 in memory; it reads back masked.
     let leaf_bp = tool(&state, "set_breakpoint", json!({ "addr": "leaf" })).await;
@@ -1922,5 +2615,13 @@ async fn disassemble_masks_breakpoints_and_annotates_symbols_and_lines() {
         after["instructions"][0]["text"], "nop",
         "patch survives removal: {after}"
     );
+
+    // #476: off the symbol start, the default window leads in from earlier instructions.
+    tool(&state, "step", json!({})).await;
+    tool(&state, "step", json!({})).await;
+    let lead_in = tool(&state, "disassemble", json!({ "count": 4 })).await;
+    let rows = lead_in["instructions"].as_array().unwrap();
+    assert_eq!(lead_in["addr_hex"], dis["addr_hex"], "{lead_in}");
+    assert_eq!(rows[2]["pc"], true, "two instructions in: {lead_in}");
     assert!(crate::mcp::is_debugger_tool("disassemble"), "lease-gated");
 }

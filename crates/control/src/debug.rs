@@ -5,7 +5,7 @@
 
 use crate::ir::IrGraph;
 use crate::memory::{self, MemoryView};
-use crate::symbols::{CfaReg, Resolver, ScalarKind, SymbolCache};
+use crate::symbols::{CfaReg, Location, Resolver, ScalarKind, SymbolCache};
 use crate::target_output::OutputCapture;
 use crate::threads::{self, Tasks};
 use anyhow::{anyhow, bail, Context, Result};
@@ -68,6 +68,11 @@ pub struct StopReason {
     /// `continue` or `stop` waits for that stop.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub stopped: Option<bool>,
+    /// `kind: "timeout"`: threads that did not take their SIGSTOP within the grace
+    /// period (uninterruptible sleep). They still run; the next `continue` or `stop`
+    /// collects them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unstopped_tids: Option<Vec<i32>>,
     /// `kind: "timeout"`: `[{tid, state, pc_location}]` for every thread, to classify
     /// the hang without a `select_thread` + `backtrace` per thread.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -142,6 +147,63 @@ fn hand_back_at_cap(mut reason: StopReason) -> (StopReason, Option<u64>) {
     (reason, resumed)
 }
 
+/// Sanitizer option variables whose `detect_leaks` `launch` defaults to 0 (#473).
+const LEAK_OPTION_VARS: [&str; 2] = ["ASAN_OPTIONS", "LSAN_OPTIONS"];
+
+/// LeakSanitizer stops the world with its own ptrace, which fails while Petard is the
+/// tracer, so an ASan target would end in a fatal LSan error instead of its real exit.
+/// For each of `LEAK_OPTION_VARS` (the caller's `env`, else `inherited`): unset gets
+/// `detect_leaks=0`, set without `detect_leaks` gets `:detect_leaks=0` appended, and an
+/// explicit `detect_leaks` is kept. An explicit `detect_leaks=1` adds a warning and leaves
+/// the other variable alone, since a default there would override the caller's choice.
+/// Returns only the variables Petard set or changed, with their full new values.
+fn sanitizer_env_defaults(
+    env: &HashMap<String, String>,
+    inherited: impl Fn(&str) -> Option<String>,
+) -> (BTreeMap<String, String>, Vec<String>) {
+    let effective: Vec<(&str, Option<String>)> = LEAK_OPTION_VARS
+        .iter()
+        .map(|key| (*key, env.get(*key).cloned().or_else(|| inherited(key))))
+        .collect();
+    let enabled: Vec<&str> = effective
+        .iter()
+        .filter(|(_, v)| v.as_deref().and_then(detect_leaks_flag) == Some(true))
+        .map(|(key, _)| *key)
+        .collect();
+    if !enabled.is_empty() {
+        let warning = format!(
+            "{} sets detect_leaks=1: LeakSanitizer fails under ptrace; expect a fatal LSan error at exit",
+            enabled.join(" and ")
+        );
+        return (BTreeMap::new(), vec![warning]);
+    }
+    let mut defaults = BTreeMap::new();
+    for (key, value) in effective {
+        let merged = match value.as_deref() {
+            None | Some("") => "detect_leaks=0".to_string(),
+            Some(v) if detect_leaks_flag(v).is_some() => continue,
+            Some(v) => format!("{v}:detect_leaks=0"),
+        };
+        defaults.insert(key.to_string(), merged);
+    }
+    (defaults, Vec::new())
+}
+
+/// The last `detect_leaks` value in a sanitizer options string, if any. Sanitizers split
+/// options on `:`, `,` and whitespace and read 1/true/yes as on.
+fn detect_leaks_flag(options: &str) -> Option<bool> {
+    options
+        .split(|c: char| c == ':' || c == ',' || c.is_whitespace())
+        .filter_map(|o| o.strip_prefix("detect_leaks="))
+        .next_back()
+        .map(|v| {
+            matches!(
+                v.trim_matches(|c| c == '"' || c == '\''),
+                "1" | "true" | "yes"
+            )
+        })
+}
+
 /// x86_64 debug-register hardware breakpoint capacity (DR0..DR3).
 pub const HW_BREAKPOINT_SLOTS: usize = 4;
 
@@ -213,6 +275,8 @@ struct TargetSlot {
     timeout_stop_unanswered: bool,
     /// stdout/stderr of a launched target (attach has none).
     output: Option<Arc<OutputCapture>>,
+    /// Environment variables `launch` set or changed (sanitizer defaults, #473).
+    env_defaults: BTreeMap<String, String>,
 }
 
 /// Human interrupt for a target that is inside `PTRACE_CONT`.
@@ -544,6 +608,7 @@ impl DebugSession {
             );
         }
         let binary = resolved.to_string_lossy().into_owned();
+        let (env_defaults, warnings) = sanitizer_env_defaults(env, |k| std::env::var(k).ok());
 
         // Use Command::pre_exec (runs in the child after fork) so we never
         // call fork() directly from the multithreaded tokio runtime.
@@ -552,7 +617,8 @@ impl DebugSession {
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
-            .envs(env.iter().map(|(k, v)| (k.as_str(), v.as_str())));
+            .envs(env.iter().map(|(k, v)| (k.as_str(), v.as_str())))
+            .envs(env_defaults.iter().map(|(k, v)| (k.as_str(), v.as_str())));
         if let Some(dir) = cwd {
             cmd.current_dir(dir);
         }
@@ -605,6 +671,7 @@ impl DebugSession {
                 tasks: Tasks::new(raw),
                 timeout_stop_unanswered: false,
                 output: Some(Arc::clone(&output)),
+                env_defaults: env_defaults.clone(),
             },
         );
         self.last_output = Some((raw, output));
@@ -615,14 +682,19 @@ impl DebugSession {
         let maps = self.maps().map_err(|e| self.escalate_gone(e))?;
         self.sync_ir_maps(&maps, &process_id);
         let _ = self.refresh_threads_ir(&process_id);
-        Ok(serde_json::json!({
+        let mut result = serde_json::json!({
             "pid": raw,
             "binary": binary,
             "cwd": cwd.map(|d| d.display().to_string()),
             "maps": maps,
             "active_pid": raw,
             "target_count": self.targets.len(),
-        }))
+            "env_defaults": env_defaults,
+        });
+        if !warnings.is_empty() {
+            result["warnings"] = serde_json::json!(warnings);
+        }
+        Ok(result)
     }
 
     pub fn attach(&mut self, pid: i32) -> Result<serde_json::Value> {
@@ -689,6 +761,7 @@ impl DebugSession {
                 tasks,
                 timeout_stop_unanswered: false,
                 output: None,
+                env_defaults: BTreeMap::new(),
             },
         );
         self.active_pid = Some(pid);
@@ -704,7 +777,20 @@ impl DebugSession {
 
     /// Detach from the active target (restores soft-BP bytes).
     pub fn detach(&mut self) -> Result<serde_json::Value> {
+        let mut still_running = Vec::new();
         if let Some(pid) = self.active_pid {
+            // A running thread cannot be detached: give a timed-out `continue`'s SIGSTOP a
+            // bounded chance to land first.
+            if self.timeout_stop_outstanding() {
+                let _ = self.cont_inner(Some(Instant::now() + TIMEOUT_STOP_GRACE));
+                if !self.targets.contains_key(&pid) {
+                    return Ok(serde_json::json!({ "ok": true, "active_pid": self.active_pid }));
+                }
+                if let Some(slot) = self.targets.get_mut(&pid) {
+                    still_running = slot.tasks.running();
+                    slot.timeout_stop_unanswered = false;
+                }
+            }
             // Threads holding an int3 hit sit one byte into the restored instruction.
             let soft: Vec<u64> = self
                 .targets
@@ -734,15 +820,22 @@ impl DebugSession {
                     let _ = nix::sys::signal::kill(Pid::from_raw(pid), Signal::SIGCONT);
                 }
                 for tid in slot.tasks.tids() {
-                    if tid != pid {
+                    if tid != pid && !still_running.contains(&tid) {
                         let _ = ptrace::detach(Pid::from_raw(tid), None);
                     }
                 }
             }
-            let _ = ptrace::detach(Pid::from_raw(pid), None);
+            if !still_running.contains(&pid) {
+                let _ = ptrace::detach(Pid::from_raw(pid), None);
+            }
+            detach_when_stopped(&still_running);
             self.forget_pid(pid, "detached");
         }
-        Ok(serde_json::json!({ "ok": true, "active_pid": self.active_pid }))
+        let mut out = serde_json::json!({ "ok": true, "active_pid": self.active_pid });
+        if !still_running.is_empty() {
+            out["detach_pending_tids"] = serde_json::json!(still_running);
+        }
+        Ok(out)
     }
 
     /// Kill all live targets and clear the session.
@@ -774,9 +867,10 @@ impl DebugSession {
 
     pub fn stop(&mut self) -> Result<serde_json::Value> {
         let pid = self.require_pid()?;
-        // The SIGSTOP of a timed-out `continue` is still on its way: wait for that one.
-        if self.active_slot()?.timeout_stop_unanswered {
-            let out = self.cont(None)?;
+        // The SIGSTOP of a timed-out `continue` is still on its way: wait (bounded) for
+        // that one instead of sending another.
+        if self.timeout_stop_outstanding() {
+            let out = self.cont(Some(TIMEOUT_STOP_GRACE))?;
             return Ok(serde_json::json!({ "ok": true, "stop_reason": out["stop_reason"] }));
         }
         // Between tool calls the target is always all-stopped: a SIGSTOP would stay queued
@@ -876,6 +970,46 @@ impl DebugSession {
         Ok(serde_json::json!({ "stop_reason": reason }))
     }
 
+    /// `kind: "timeout"` for a target stopped at `tid`. Threads that did not take their
+    /// SIGSTOP in time are listed in `unstopped_tids`; the next `continue` or `stop`
+    /// collects them.
+    fn timeout_reason(&mut self, tid: i32) -> StopReason {
+        let (threads, unstopped) = match self.active_slot_mut() {
+            Ok(slot) => {
+                slot.tasks.current = tid;
+                (slot.tasks.len(), slot.tasks.running())
+            }
+            Err(_) => (1, Vec::new()),
+        };
+        self.sync_ir_process("stopped");
+        StopReason {
+            kind: "timeout".into(),
+            signal: Some("SIGSTOP".into()),
+            tid: Some(tid),
+            threads: (threads > 1).then_some(threads),
+            unstopped_tids: (!unstopped.is_empty()).then_some(unstopped),
+            ..Default::default()
+        }
+    }
+
+    /// A timed-out `continue` left threads that had not taken their SIGSTOP: wait for
+    /// them (until `deadline`) and report the target as a timeout stop again, without
+    /// resuming anything.
+    fn finish_timeout_all_stop(&mut self, deadline: Option<Instant>) -> Result<StopReason> {
+        let tid = self.active_slot()?.tasks.current;
+        if let Some(gone) = self.stop_other_tasks(tid, deadline)? {
+            return Ok(self.process_gone_reason(gone));
+        }
+        Ok(self.timeout_reason(tid))
+    }
+
+    /// True when a timed-out `continue` left the target (or some of its threads) running
+    /// with a SIGSTOP still on its way.
+    fn timeout_stop_outstanding(&self) -> bool {
+        self.active_slot()
+            .is_ok_and(|s| s.timeout_stop_unanswered || !s.tasks.all_stopped())
+    }
+
     /// `[{tid, state, pc_location}]` of every thread of the active target.
     fn thread_summary(&mut self) -> Option<Value> {
         let listed = self.list_threads().ok()?;
@@ -898,11 +1032,16 @@ impl DebugSession {
     /// that stop is reported as `kind: "timeout"`.
     fn cont_inner(&mut self, deadline: Option<Instant>) -> Result<StopReason> {
         let still_running = std::mem::take(&mut self.active_slot_mut()?.timeout_stop_unanswered);
+        if !still_running && !self.active_slot()?.tasks.all_stopped() {
+            return self.finish_timeout_all_stop(deadline);
+        }
         let pid = if still_running {
             self.require_live_pid()?
         } else {
             // Classic soft-BP: step off the restored site before re-planting int3.
-            self.step_past_pending_rearm()?;
+            if let Some(reason) = self.step_past_pending_rearm()? {
+                return Ok(reason);
+            }
             let pid = self.require_live_pid()?;
             self.apply_all_breakpoints()
                 .map_err(|e| self.escalate_gone(e))?;
@@ -960,26 +1099,24 @@ impl DebugSession {
                 TaskStop::Interrupted(tid) => (tid, None, true),
                 TaskStop::Stopped(tid, status) => (tid, Some(status), false),
             };
-            if let Some(gone) = self.stop_other_tasks(tid)? {
+            let timed_out = interrupted && timeout_sigstop_sent;
+            // A thread in uninterruptible sleep must not stretch a timeout without bound.
+            let all_stop_deadline = timed_out.then(|| Instant::now() + TIMEOUT_STOP_GRACE);
+            if let Some(gone) = self.stop_other_tasks(tid, all_stop_deadline)? {
                 break self.process_gone_reason(gone);
             }
+            if timed_out {
+                break self.timeout_reason(tid);
+            }
             if interrupted {
-                let mut threads = 1;
                 if let Ok(slot) = self.active_slot_mut() {
                     slot.tasks.current = tid;
-                    threads = slot.tasks.len();
                 }
                 self.sync_ir_process("stopped");
-                let kind = if timeout_sigstop_sent {
-                    "timeout"
-                } else {
-                    "interrupted"
-                };
                 break StopReason {
-                    kind: kind.into(),
+                    kind: "interrupted".into(),
                     signal: Some("SIGSTOP".into()),
                     tid: Some(tid),
-                    threads: (threads > 1).then_some(threads),
                     ..Default::default()
                 };
             }
@@ -1001,12 +1138,14 @@ impl DebugSession {
         let tid = self.active_slot()?.tasks.current;
         let pending = self.active_slot().map(|s| s.pending_rearm).unwrap_or(None);
         if pending.is_some_and(|(_, t)| t == tid) {
-            self.step_past_pending_rearm()?;
-            let reason = StopReason {
-                kind: "step".into(),
-                signal: Some("SIGTRAP".into()),
-                tid: Some(tid),
-                ..Default::default()
+            let reason = match self.step_past_pending_rearm()? {
+                Some(reason) => reason,
+                None => StopReason {
+                    kind: "step".into(),
+                    signal: Some("SIGTRAP".into()),
+                    tid: Some(tid),
+                    ..Default::default()
+                },
             };
             if self.active_pid.is_some() {
                 self.sync_ir_process("stopped");
@@ -1014,8 +1153,12 @@ impl DebugSession {
             let reason = self.annotate_stop(reason, pid.as_raw());
             return Ok(serde_json::json!({ "stop_reason": reason }));
         }
-        // Another thread sits on a restored breakpoint site: re-plant it first.
-        self.step_past_pending_rearm()?;
+        // Another thread sits on a restored breakpoint site: re-plant it first. A fault
+        // there is reported in place of this step.
+        if let Some(reason) = self.step_past_pending_rearm()? {
+            let reason = self.annotate_stop(reason, pid.as_raw());
+            return Ok(serde_json::json!({ "stop_reason": reason }));
+        }
         // The selected thread already stopped while another stop was being reported:
         // report that stop instead of stepping from it, as `continue` does.
         let held = self
@@ -1035,7 +1178,9 @@ impl DebugSession {
             WaitStatus::Exited(..) | WaitStatus::Signaled(..) if tid == pid.as_raw() => {
                 self.process_gone_reason(status)
             }
-            WaitStatus::Exited(..) | WaitStatus::Signaled(..) => {
+            // A fatal signal ends the whole thread group.
+            WaitStatus::Signaled(..) => self.reap_dying_group(pid, status),
+            WaitStatus::Exited(..) => {
                 // The stepped thread ended (pthread_exit); the others stay stopped.
                 if let Ok(slot) = self.active_slot_mut() {
                     slot.tasks.remove(tid);
@@ -1893,7 +2038,8 @@ impl DebugSession {
     }
 
     /// Address argument → runtime address: an integer, or a string holding a number,
-    /// `symbol`, `symbol+off`, `module!symbol` or `file:line`.
+    /// `symbol`, `symbol+off`, `module!symbol`, `file:line`, or a register expression
+    /// (`$rip`, `$rsp+0x20`, `*(u64)$rsp`) over frame 0 of the current thread.
     pub fn resolve_addr(&mut self, v: &Value) -> Result<u64> {
         if let Some(n) = v.as_u64() {
             return Ok(n);
@@ -1904,7 +2050,22 @@ impl DebugSession {
         let resolver = self
             .resolver()
             .context("resolving a symbolic address needs a live target")?;
-        resolver.resolve(v)
+        let symbolic = resolver.resolve(v);
+        // Symbols win, so a symbol named like a register (`rip`) still resolves; only an
+        // explicit `$` or a load switches to the expression evaluator.
+        let expr = match v.as_str() {
+            Some(s) if symbolic.is_err() && (s.contains('$') || s.contains("*(")) => s.trim(),
+            _ => return symbolic,
+        };
+        let evaluated = self.evaluate(expr).map_err(|e| {
+            anyhow!(
+                "unknown symbol or expression `{expr}` ({e}): use a symbol, symbol+off, \
+                 file:line, 0x.., or a register expression like $rsp+0x20"
+            )
+        })?;
+        evaluated["value"]
+            .as_u64()
+            .ok_or_else(|| anyhow!("expression `{expr}` has no integer value"))
     }
 
     /// `lookup_symbol`: an address → its symbol and line; a name, `symbol+off` or
@@ -1932,10 +2093,11 @@ impl DebugSession {
     /// `disassemble` (#311): decode `count` instructions from `addr`, or every instruction in
     /// the next `byte_len` bytes. Software breakpoints are masked back to their original byte
     /// and flagged; each instruction carries `symbol+offset`, a source line where it changes,
-    /// and its branch target's symbol.
+    /// and its branch target's symbol. Without `addr` (#476) it starts a few instructions
+    /// before the current pc, so the flagged pc row has context.
     pub fn disassemble(
         &mut self,
-        addr: u64,
+        addr: Option<u64>,
         count: usize,
         byte_len: Option<usize>,
     ) -> Result<serde_json::Value> {
@@ -1954,6 +2116,17 @@ impl DebugSession {
                 bp_ids.insert(bp.addr, bp.id);
             }
         }
+        let regions = memory::read_regions(pid.as_raw())?;
+        let pc = self
+            .current_tid()
+            .ok()
+            .and_then(|tid| get_user_regs(tid).ok())
+            .and_then(|r| r.get("rip").and_then(Value::as_u64));
+        let addr = match (addr, pc) {
+            (Some(a), _) => a,
+            (None, Some(pc)) => self.lead_in_before_pc(pid, pc, &regions, &shadow)?,
+            (None, None) => bail!("no current pc to disassemble at; pass addr"),
+        };
         let (max, window) = match byte_len {
             Some(n) => (MAX_INSNS, n.clamp(1, MAX_BYTES)),
             None => {
@@ -1963,7 +2136,6 @@ impl DebugSession {
         };
         // Never past the top of the address space.
         let window = window.min((u64::MAX - addr).max(1) as usize);
-        let regions = memory::read_regions(pid.as_raw())?;
         let chunk = crate::memory::source::ProcPtraceSource::read(
             pid.as_raw(),
             addr,
@@ -1983,11 +2155,6 @@ impl DebugSession {
             bail!("0x{addr:x} is not readable in pid {}", pid.as_raw());
         }
         let insns = crate::disasm::decode(&chunk.bytes[..readable], addr, max);
-        let pc = self
-            .current_tid()
-            .ok()
-            .and_then(|tid| get_user_regs(tid).ok())
-            .and_then(|r| r.get("rip").and_then(Value::as_u64));
         let resolver = self.resolver()?;
         let mut last_line: Option<(Option<String>, Option<u32>)> = None;
         let mut out = Vec::with_capacity(insns.len());
@@ -2072,6 +2239,48 @@ impl DebugSession {
             "truncated_at_unreadable": readable < chunk.bytes.len(),
             "note": "Breakpoint bytes are shown as the original instruction. To patch, write the new encoding with write_memory at addr_hex (breakpoints there stay armed over it) and disassemble again to check it. Starting mid-instruction decodes misaligned bytes: start at a symbol or a previous row's addr_hex.",
         }))
+    }
+
+    /// Start of the default `disassemble` window: a few instructions before `pc`, found by
+    /// decoding from the containing symbol's start so the boundaries are real. Falls back to
+    /// `pc` itself without a symbol, past a long function prefix, or when decoding from the
+    /// symbol does not land on `pc`.
+    fn lead_in_before_pc(
+        &mut self,
+        pid: Pid,
+        pc: u64,
+        regions: &[memory::MemRegion],
+        shadow: &std::collections::BTreeMap<u64, u8>,
+    ) -> Result<u64> {
+        const LEAD_INSNS: usize = 4;
+        const MAX_SCAN: u64 = 4096;
+        let Some(offset) = self
+            .resolver()?
+            .locate(pc)
+            .filter(|l| l.symbol.is_some() && l.offset > 0 && l.offset <= MAX_SCAN)
+            .map(|l| l.offset)
+        else {
+            return Ok(pc);
+        };
+        let start = pc - offset;
+        let chunk = crate::memory::source::ProcPtraceSource::read(
+            pid.as_raw(),
+            start,
+            offset as usize,
+            regions,
+            shadow,
+        );
+        if !chunk.holes.is_empty() {
+            return Ok(pc);
+        }
+        let insns = crate::disasm::decode(&chunk.bytes, start, usize::MAX);
+        let lands_on_pc = insns
+            .last()
+            .is_some_and(|i| i.addr + i.bytes.len() as u64 == pc);
+        if !lands_on_pc {
+            return Ok(pc);
+        }
+        Ok(insns[insns.len().saturating_sub(LEAD_INSNS)].addr)
     }
 
     /// Unwind the active thread's stack: `.eh_frame` rules where the module has them,
@@ -2199,15 +2408,16 @@ impl DebugSession {
             Ok(scope) => scope,
             // A frame in a library without DWARF (libc's start code): name it, list nothing.
             Err(e) => {
+                let loc = resolver.locate_frame(pc, frame);
                 let mut out = serde_json::json!({
                     "frame": frame,
                     "pc_hex": format!("0x{pc:x}"),
-                    "label": resolver.locate_frame(pc, frame).map(|l| l.label()),
+                    "label": loc.as_ref().map(|l| l.label()),
                     "var_count": 0,
                     "vars": [],
                     "note": format!("no variables: {e:#}"),
                 });
-                mark_call_line(&mut out, frame);
+                mark_call_line(&mut out, frame, loc.as_ref());
                 return Ok(out);
             }
         };
@@ -2360,7 +2570,7 @@ impl DebugSession {
             "var_count": total,
             "vars": vars,
         });
-        mark_call_line(&mut out, frame);
+        mark_call_line(&mut out, frame, loc.as_ref());
         if in_prologue {
             let body = scope.body_start.map(|b| b.wrapping_add(bias));
             out["in_prologue"] = serde_json::json!(true);
@@ -2694,30 +2904,45 @@ impl DebugSession {
         self.ir.delta_since(since_version)
     }
 
-    /// JIT / dynamic-language hints from maps + binary path.
+    /// JIT / dynamic-language hints from the binary path, maps and loaded symbols.
     pub fn runtime_info(&mut self) -> Result<serde_json::Value> {
         let pid = self.require_live_pid()?;
         let maps = parse_maps(pid.as_raw()).map_err(|e| self.escalate_gone(e))?;
+        let binary = self
+            .active_slot()
+            .ok()
+            .and_then(|s| s.binary.clone())
+            .unwrap_or_default();
+        let resolver = self.resolver().ok();
+        let has_symbol = |name: &str| resolver.as_ref().is_some_and(|r| r.has_symbol(name));
+        let (hints, evidence) = runtime_language_hints(&binary, &maps, &has_symbol);
+        let go_version = if hints.iter().any(|h| h == "go") {
+            resolver
+                .as_ref()
+                .and_then(|r| r.resolve_str("runtime.buildVersion").ok())
+                .and_then(|addr| read_go_version(pid, addr))
+        } else {
+            None
+        };
+        let luajit = hints.iter().any(|h| h == "luajit");
         let jit_regions: Vec<_> = maps
             .iter()
             .filter(|m| m.perms.contains('x') && (m.path.is_empty() || m.path == "[anon]"))
             .map(|m| {
-                serde_json::json!({
+                let mut region = serde_json::json!({
                     "start": m.start,
                     "end": m.end,
                     "start_hex": format!("0x{:x}", m.start),
                     "end_hex": format!("0x{:x}", m.end),
                     "perms": m.perms,
                     "path": m.path,
-                })
+                });
+                if luajit && m.perms.starts_with("r-x") {
+                    region["tag"] = "luajit_mcode_candidate".into();
+                }
+                region
             })
             .collect();
-        let binary = self
-            .active_slot()
-            .ok()
-            .and_then(|s| s.binary.clone())
-            .unwrap_or_default();
-        let hints = runtime_language_hints(&binary, &maps);
         let process_id = self.ir.process_node_id();
         if let Some(ref pid_node) = process_id {
             self.ir
@@ -2730,17 +2955,22 @@ impl DebugSession {
                 .collect();
             self.ir.tag_jit_regions(pid_node, &view);
         }
-        Ok(serde_json::json!({
+        let mut out = serde_json::json!({
             "pid": pid.as_raw(),
             "binary": binary,
             "hints": hints,
+            "evidence": evidence,
             "jit_like_executable_anon": jit_regions.len(),
             "jit_regions": jit_regions,
             "notes": [
                 "Executable anonymous maps often hold JIT/dynamic code",
                 "Software breakpoints in JIT regions can be invalidated on recompile; prefer hardware breakpoints or re-plant after codegen",
             ],
-        }))
+        });
+        if let Some(v) = go_version {
+            out["go_version"] = v.into();
+        }
+        Ok(out)
     }
 
     pub fn evaluate(&mut self, expr: &str) -> Result<serde_json::Value> {
@@ -2797,13 +3027,7 @@ impl DebugSession {
     }
 
     fn forget_pid(&mut self, pid: i32, state: &str) {
-        let (binary, args) = self
-            .targets
-            .get(&pid)
-            .map(|t| (t.binary.clone().unwrap_or_default(), t.args.clone()))
-            .unwrap_or_default();
-        self.ir
-            .set_process(pid, &binary, &args, state, "session_clear");
+        self.ir_set_process(pid, state, "session_clear");
         self.memory.gone(pid, state, None);
         self.gate.forget(pid);
         self.targets.remove(&pid);
@@ -2823,14 +3047,7 @@ impl DebugSession {
             WaitStatus::Signaled(_, _, _) => "signaled",
             _ => "gone",
         };
-        let (binary, args) = self
-            .targets
-            .get(&pid.as_raw())
-            .map(|t| (t.binary.clone().unwrap_or_default(), t.args.clone()))
-            .unwrap_or_default();
-        let process_id = self
-            .ir
-            .set_process(pid.as_raw(), &binary, &args, state, "process_gone");
+        let process_id = self.ir_set_process(pid.as_raw(), state, "process_gone");
         let exit_code = match status {
             WaitStatus::Exited(_, code) => Some(*code),
             _ => None,
@@ -2856,13 +3073,31 @@ impl DebugSession {
         let Some(raw) = self.active_pid else {
             return String::new();
         };
-        let Some(slot) = self.targets.get(&raw) else {
+        if !self.targets.contains_key(&raw) {
             return String::new();
-        };
-        let binary = slot.binary.clone().unwrap_or_default();
-        let args = slot.args.clone();
-        self.ir
-            .set_process(raw, &binary, &args, state, "sync_process")
+        }
+        self.ir_set_process(raw, state, "sync_process")
+    }
+
+    /// Upsert the IR process node for `pid`, keeping what `launch` recorded on it
+    /// (`env_defaults`) so the evidence survives later state changes.
+    fn ir_set_process(&mut self, pid: i32, state: &str, source: &str) -> String {
+        let (binary, args, env_defaults) = self
+            .targets
+            .get(&pid)
+            .map(|t| {
+                let binary = t.binary.clone().unwrap_or_default();
+                (binary, t.args.clone(), t.env_defaults.clone())
+            })
+            .unwrap_or_default();
+        let process_id = self.ir.set_process(pid, &binary, &args, state, source);
+        if !env_defaults.is_empty() {
+            if let Some(node) = self.ir.nodes.get_mut(&process_id) {
+                node.props
+                    .insert("env_defaults".into(), serde_json::json!(env_defaults));
+            }
+        }
+        process_id
     }
 
     fn sync_ir_breakpoints(&mut self) {
@@ -2976,12 +3211,14 @@ impl DebugSession {
 
     /// If a soft-BP was just hit (original restored, RIP on site), single-step
     /// one instruction then re-plant 0xCC so a following CONT does not re-trap.
-    fn step_past_pending_rearm(&mut self) -> Result<()> {
+    /// Returns a stop to report instead of resuming: the instruction faulted, or the
+    /// process ended during the step.
+    fn step_past_pending_rearm(&mut self) -> Result<Option<StopReason>> {
         let (bp_id, tid) = {
             let slot = self.active_slot_mut()?;
             match slot.pending_rearm.take() {
                 Some(p) => p,
-                None => return Ok(()),
+                None => return Ok(None),
             }
         };
         let pid = self.require_live_pid()?;
@@ -3000,7 +3237,7 @@ impl DebugSession {
         if !self.active_slot()?.tasks.contains(tid) {
             // The thread that hit it is gone; just re-plant.
             write_proc_mem(pid, addr, &[0xCCu8]).map_err(|e| self.escalate_gone(e))?;
-            return Ok(());
+            return Ok(None);
         }
         // A signal queued for the thread is taken on this step, before the instruction
         // runs. The step-off must still run that instruction before int3 goes back in:
@@ -3009,11 +3246,16 @@ impl DebugSession {
         // a signal that stops it before the instruction ran is held (sent signals: this
         // `continue` reports it, the way `stop_other_tasks` holds one) or kept for the
         // next resume (pass-through signals), and the step is retried.
+        // The exception is a fault this step-off already reported: it belongs to the
+        // instruction, so it is delivered on this step.
         let mut later = self
             .active_slot_mut()?
             .tasks
             .get_mut(tid)
-            .and_then(|t| t.deliver.take());
+            .and_then(|t| match t.deliver {
+                Some(d) if threads::is_fault(d) => None,
+                _ => t.deliver.take(),
+            });
         let mut status = self.single_step_task(tid)?;
         for _ in 0..8 {
             let WaitStatus::Stopped(_, sig) = status else {
@@ -3045,17 +3287,20 @@ impl DebugSession {
         }
         match status {
             WaitStatus::Exited(..) | WaitStatus::Signaled(..) if tid == pid.as_raw() => {
-                self.note_process_gone(pid, &status);
-                return Ok(());
+                return Ok(Some(self.process_gone_reason(status)));
             }
-            WaitStatus::Exited(..) | WaitStatus::Signaled(..) => {
+            WaitStatus::Signaled(..) => return Ok(Some(self.reap_dying_group(pid, status))),
+            WaitStatus::Exited(..) => {
                 if let Ok(slot) = self.active_slot_mut() {
                     slot.tasks.remove(tid);
                 }
             }
+            WaitStatus::Stopped(_, sig) if threads::is_fault(sig) => {
+                return self.report_step_off_fault(bp_id, tid, addr, later, status);
+            }
             WaitStatus::Stopped(_, sig) => {
                 // A signal raised by the stepped instruction itself: a sent one is
-                // reported, a fault (SIGSEGV) or anything else is delivered on resume.
+                // reported, anything else is delivered on resume.
                 if let Some(t) = self.active_slot_mut()?.tasks.get_mut(tid) {
                     if threads::report_during_step_off(sig) && t.held.is_none() {
                         t.held = Some(status);
@@ -3081,11 +3326,84 @@ impl DebugSession {
         if let Ok(slot) = self.active_slot_mut() {
             if let Some(bp) = slot.breakpoints.get_mut(&bp_id) {
                 bp.enabled = true;
-                write_proc_mem(pid, bp.addr, &[0xCCu8]).map_err(|e| self.escalate_gone(e))?;
+                // A thread that ran `exit_group` took the whole process with it.
+                if let Err(e) = write_proc_mem(pid, bp.addr, &[0xCCu8]) {
+                    if is_esrch_anyhow(&e) {
+                        return Ok(Some(self.reap_dying_group(pid, status)));
+                    }
+                    return Err(self.escalate_gone(e));
+                }
             }
         }
         self.sync_ir_breakpoints();
-        Ok(())
+        Ok(None)
+    }
+
+    /// A thread of `pid` ended with `status` while the others were stopped, and the
+    /// process is going down with it (fatal signal, `exit_group`): reap every thread,
+    /// the leader last (its end is only reported once the others are reaped), and
+    /// report how the process ended.
+    fn reap_dying_group(&mut self, pid: Pid, status: WaitStatus) -> StopReason {
+        let others: Vec<i32> = self
+            .active_slot()
+            .map(|s| s.tasks.tids())
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|t| *t != pid.as_raw())
+            .collect();
+        for tid in others {
+            reap_killed(Pid::from_raw(tid));
+        }
+        let leader_status = reap_killed(pid).unwrap_or(match status {
+            WaitStatus::Signaled(_, sig, core) => WaitStatus::Signaled(pid, sig, core),
+            WaitStatus::Exited(_, code) => WaitStatus::Exited(pid, code),
+            _ => WaitStatus::Signaled(pid, Signal::SIGKILL, false),
+        });
+        self.process_gone_reason(leader_status)
+    }
+
+    /// The step-off of breakpoint `bp_id` stopped thread `tid` with a fault: report it
+    /// as a signal stop, delivered on the next resume. A fault before the instruction
+    /// ran (RIP still on `addr`) keeps the original byte in place and the re-arm
+    /// pending, so the instruction re-executes intact; otherwise int3 goes back now.
+    fn report_step_off_fault(
+        &mut self,
+        bp_id: u64,
+        tid: i32,
+        addr: u64,
+        later: Option<Signal>,
+        status: WaitStatus,
+    ) -> Result<Option<StopReason>> {
+        let pid = self.require_live_pid()?;
+        let rip = get_user_regs(Pid::from_raw(tid))
+            .ok()
+            .and_then(|r| r.get("rip").and_then(|v| v.as_u64()));
+        let instruction_ran = rip != Some(addr);
+        // `deliver` holds the fault now. Queue the pass-through signal the step-off took
+        // again: the thread takes it after the fault (a resume from the stop at a
+        // handler's entry cannot inject it).
+        if let Some(sig) = later {
+            let queued =
+                unsafe { libc::syscall(libc::SYS_tgkill, pid.as_raw(), tid, sig as libc::c_int) };
+            if queued != 0 {
+                tracing::warn!(?sig, ?status, tid, "step-off: could not re-queue a signal");
+            }
+        }
+        let slot = self.active_slot_mut()?;
+        if !instruction_ran {
+            slot.pending_rearm = Some((bp_id, tid));
+        }
+        let rearm = instruction_ran
+            && slot
+                .breakpoints
+                .get_mut(&bp_id)
+                .map(|bp| bp.enabled = true)
+                .is_some();
+        if rearm {
+            write_proc_mem(pid, addr, &[0xCCu8]).map_err(|e| self.escalate_gone(e))?;
+        }
+        self.sync_ir_breakpoints();
+        self.report_task_stop(tid, status).map(Some)
     }
 
     /// Thread the agent inspects (registers, backtrace, step): the one that caused the
@@ -3276,7 +3594,13 @@ impl DebugSession {
     /// SIGSTOP every other running task and wait until each is in a ptrace stop. A task
     /// that stops for another reason first (a breakpoint in a second thread) keeps that
     /// stop in `held`. Returns the leader's exit status if the process died meanwhile.
-    fn stop_other_tasks(&mut self, except: i32) -> Result<Option<WaitStatus>> {
+    /// With `deadline`, gives up then and leaves the threads that have not stopped
+    /// running (with their SIGSTOP pending); the caller checks `tasks.all_stopped()`.
+    fn stop_other_tasks(
+        &mut self,
+        except: i32,
+        deadline: Option<Instant>,
+    ) -> Result<Option<WaitStatus>> {
         let leader = self.active_slot()?.pid.as_raw();
         let to_signal: Vec<i32> = {
             let tasks = &self.active_slot()?.tasks;
@@ -3367,6 +3691,9 @@ impl DebugSession {
                         }
                     }
                 }
+            }
+            if deadline.is_some_and(|d| Instant::now() >= d) {
+                return Ok(None);
             }
             std::thread::sleep(nap);
             nap = (nap * 2).min(Duration::from_millis(2));
@@ -3654,32 +3981,80 @@ fn install_hw_all(tid: Pid, slot: &TargetSlot) -> Result<()> {
     Ok(())
 }
 
-fn runtime_language_hints(binary: &str, maps: &[MapEntry]) -> Vec<String> {
-    let mut hints = Vec::new();
+/// Language/runtime hints from the binary path, the maps and the loaded symbols
+/// (`has_symbol` asks whether any loaded module defines a name), with the evidence
+/// behind each hint.
+fn runtime_language_hints(
+    binary: &str,
+    maps: &[MapEntry],
+    has_symbol: &dyn Fn(&str) -> bool,
+) -> (Vec<String>, serde_json::Map<String, serde_json::Value>) {
+    let mut found: Vec<(&str, String)> = Vec::new();
+    let mut add = |hint: &'static str, why: String| found.push((hint, why));
+    let mapped = |needle: &str| maps.iter().find(|m| m.path.contains(needle));
     let lower = binary.to_ascii_lowercase();
-    if lower.contains("python") || maps.iter().any(|m| m.path.contains("libpython")) {
-        hints.push("python".into());
+    if lower.contains("python") {
+        add("python", "binary path".into());
+    } else if let Some(m) = mapped("libpython") {
+        add("python", format!("mapped {}", m.path));
     }
-    if lower.contains("node")
-        || maps
-            .iter()
-            .any(|m| m.path.contains("libnode") || m.path.contains("v8"))
+    if lower.contains("node") {
+        add("javascript/node", "binary path".into());
+    } else if let Some(m) = maps
+        .iter()
+        .find(|m| m.path.contains("libnode") || m.path.contains("v8"))
     {
-        hints.push("javascript/node".into());
+        add("javascript/node", format!("mapped {}", m.path));
     }
-    if maps.iter().any(|m| m.path.contains("liblua")) {
-        hints.push("lua".into());
+    if has_symbol("runtime.main") && has_symbol("runtime.goexit") {
+        add("go", "symbols runtime.main and runtime.goexit".into());
+    }
+    // LuaJIT also exports the Lua C API (`lua_newstate`), so it is checked first.
+    if let Some(sym) = ["luaJIT_setmode", "lj_vm_exit_handler"]
+        .into_iter()
+        .find(|s| has_symbol(s))
+    {
+        add("luajit", format!("symbol {sym}"));
+    } else if let Some(m) = mapped("libluajit") {
+        add("luajit", format!("mapped {}", m.path));
+    } else if has_symbol("lua_newstate") {
+        add("lua", "symbol lua_newstate".into());
+    } else if let Some(m) = mapped("liblua") {
+        add("lua", format!("mapped {}", m.path));
     }
     if maps
         .iter()
         .any(|m| m.perms.contains('x') && (m.path.is_empty() || m.path.starts_with("[anon")))
     {
-        hints.push("jit_or_anon_executable".into());
+        add(
+            "jit_or_anon_executable",
+            "executable anonymous mapping".into(),
+        );
     }
-    if hints.is_empty() {
-        hints.push("native_or_unknown".into());
+    if found.is_empty() {
+        found.push(("native_or_unknown", "no runtime marker matched".into()));
     }
-    hints
+    let hints = found.iter().map(|(h, _)| h.to_string()).collect();
+    let evidence = found
+        .into_iter()
+        .map(|(h, why)| (h.to_string(), why.into()))
+        .collect();
+    (hints, evidence)
+}
+
+/// Go's `runtime.buildVersion` string header (ptr, len) at `addr`, read from the live
+/// target; at most 32 bytes of the string.
+fn read_go_version(pid: Pid, addr: u64) -> Option<String> {
+    let mut header = [0u8; 16];
+    read_proc_mem(pid, addr, &mut header).ok()?;
+    let ptr = u64::from_le_bytes(header[..8].try_into().ok()?);
+    let len = u64::from_le_bytes(header[8..].try_into().ok()?);
+    if ptr == 0 || len == 0 {
+        return None;
+    }
+    let mut buf = vec![0u8; len.min(32) as usize];
+    read_proc_mem(pid, ptr, &mut buf).ok()?;
+    Some(String::from_utf8_lossy(&buf).into_owned())
 }
 
 fn debugreg_user_offset(index: usize) -> Result<usize> {
@@ -3820,12 +4195,90 @@ fn is_esrch_anyhow(err: &anyhow::Error) -> bool {
 /// Blocking `waitpid`: SIGKILL cannot be caught or stopped, so the wait ends promptly,
 /// and nothing here sleeps (the ptrace seccomp profile used to reject `clock_nanosleep`).
 /// Stops already queued before the kill are drained until the death report arrives.
-fn reap_killed(pid: Pid) {
+/// Wait out a killed task; its final status, unless it was already reaped.
+/// Threads detached while still running (a timed-out `continue` whose SIGSTOP they had
+/// not taken). PTRACE_DETACH needs a stopped tracee, so the tracer thread detaches each
+/// one at its next stop; until then it would sit in a traced stop forever.
+static DETACH_WHEN_STOPPED: Mutex<Vec<i32>> = Mutex::new(Vec::new());
+
+fn detach_when_stopped(tids: &[i32]) {
+    if !tids.is_empty() {
+        let mut list = DETACH_WHEN_STOPPED
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        list.extend_from_slice(tids);
+    }
+}
+
+/// Detach every thread queued by `detach_when_stopped` that has stopped since. Runs on
+/// the tracer thread between jobs. A thread stopping for something else first (SIGCHLD
+/// from the vfork child, a ptrace event) while our SIGSTOP is still pending is resumed
+/// and kept: detached then, it would take that SIGSTOP as a real stop. Our SIGSTOP is
+/// dropped; any other signal is delivered. Children it forked or cloned meanwhile start
+/// traced and are detached too.
+pub fn detach_stopped_leftovers() {
+    let mut list = DETACH_WHEN_STOPPED
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    if list.is_empty() {
+        return;
+    }
+    let mut born = Vec::new();
+    list.retain(|&tid| {
+        let p = Pid::from_raw(tid);
+        let deliver = match waitpid(p, Some(WaitPidFlag::__WALL | WaitPidFlag::WNOHANG)) {
+            Ok(WaitStatus::StillAlive) | Err(Errno::EINTR) => return true,
+            Ok(WaitStatus::Exited(..) | WaitStatus::Signaled(..)) | Err(_) => return false,
+            Ok(WaitStatus::Stopped(_, Signal::SIGSTOP)) => {
+                let _ = poke_debug_reg(p, 7, 0);
+                let _ = ptrace::detach(p, None);
+                return false;
+            }
+            Ok(WaitStatus::Stopped(_, sig)) => Some(sig),
+            Ok(WaitStatus::PtraceEvent(_, _, event)) => {
+                if matches!(
+                    event,
+                    libc::PTRACE_EVENT_CLONE | libc::PTRACE_EVENT_FORK | libc::PTRACE_EVENT_VFORK
+                ) {
+                    if let Ok(child) = ptrace::getevent(p) {
+                        born.push(child as i32);
+                    }
+                }
+                None
+            }
+            Ok(_) => None,
+        };
+        if sigstop_pending(tid) {
+            return ptrace::cont(p, deliver).is_ok();
+        }
+        let _ = poke_debug_reg(p, 7, 0);
+        let _ = ptrace::detach(p, deliver);
+        false
+    });
+    list.extend(born);
+}
+
+/// SIGSTOP queued for `tid` or its thread group (`SigPnd` / `ShdPnd` in /proc).
+fn sigstop_pending(tid: i32) -> bool {
+    let bit = 1u64 << (libc::SIGSTOP - 1);
+    fs::read_to_string(format!("/proc/{tid}/status"))
+        .unwrap_or_default()
+        .lines()
+        .filter_map(|l| {
+            let mask = l
+                .strip_prefix("SigPnd:")
+                .or_else(|| l.strip_prefix("ShdPnd:"))?;
+            u64::from_str_radix(mask.trim(), 16).ok()
+        })
+        .any(|mask| mask & bit != 0)
+}
+
+fn reap_killed(pid: Pid) -> Option<WaitStatus> {
     loop {
         match waitpid(pid, Some(WaitPidFlag::__WALL)) {
-            Ok(WaitStatus::Exited(_, _)) | Ok(WaitStatus::Signaled(_, _, _)) => return,
+            Ok(s @ (WaitStatus::Exited(..) | WaitStatus::Signaled(..))) => return Some(s),
             Err(Errno::EINTR) => continue,
-            Err(_) => return,
+            Err(_) => return None,
             Ok(_) => continue,
         }
     }
@@ -4060,6 +4513,52 @@ pub(crate) mod tests {
     use std::time::{Duration, Instant};
 
     #[test]
+    fn runtime_hints_come_from_symbols_maps_and_path_with_evidence() {
+        let map = |perms: &str, path: &str| MapEntry {
+            start: 0x1000,
+            end: 0x2000,
+            perms: perms.into(),
+            path: path.into(),
+        };
+        let syms = |names: &'static str| move |n: &str| names.split_whitespace().any(|s| s == n);
+
+        let (h, ev) = runtime_language_hints("/srv/app", &[], &syms(""));
+        assert_eq!(h, ["native_or_unknown"]);
+        assert_eq!(ev["native_or_unknown"], "no runtime marker matched");
+
+        let (h, ev) = runtime_language_hints("/srv/app", &[], &syms("runtime.main runtime.goexit"));
+        assert_eq!(h, ["go"]);
+        assert_eq!(ev["go"], "symbols runtime.main and runtime.goexit");
+        let (h, _) = runtime_language_hints("/srv/app", &[], &syms("runtime.main"));
+        assert_eq!(h, ["native_or_unknown"], "both Go markers are required");
+
+        // LuaJIT exports the Lua C API too; it is reported as luajit only.
+        let luajit_maps = [map("r-xp", "/usr/lib/libluajit-5.1.so.2"), map("r-xp", "")];
+        let (h, ev) = runtime_language_hints(
+            "/usr/bin/app",
+            &luajit_maps,
+            &syms("lua_newstate lj_vm_exit_handler"),
+        );
+        assert_eq!(h, ["luajit", "jit_or_anon_executable"]);
+        assert_eq!(ev["luajit"], "symbol lj_vm_exit_handler");
+        let (h, ev) = runtime_language_hints("/usr/bin/app", &luajit_maps[..1], &syms(""));
+        assert_eq!(h, ["luajit"]);
+        assert_eq!(ev["luajit"], "mapped /usr/lib/libluajit-5.1.so.2");
+
+        let (h, ev) = runtime_language_hints("/opt/lua/lua", &[], &syms("lua_newstate"));
+        assert_eq!(h, ["lua"]);
+        assert_eq!(ev["lua"], "symbol lua_newstate");
+        let (h, ev) = runtime_language_hints(
+            "/usr/bin/python3",
+            &[map("r-xp", "/usr/lib/liblua5.4.so.0")],
+            &syms(""),
+        );
+        assert_eq!(h, ["python", "lua"]);
+        assert_eq!(ev["python"], "binary path");
+        assert_eq!(ev["lua"], "mapped /usr/lib/liblua5.4.so.0");
+    }
+
+    #[test]
     fn condition_check_ignores_live_memory_but_rejects_bad_syntax() {
         // rdi = 0 at plant time: the load must not be attempted against the target.
         let regs = serde_json::json!({ "rdi": 0, "rax": 5, "rdx": 5 });
@@ -4072,6 +4571,46 @@ pub(crate) mod tests {
             unknown.to_string().contains("unknown register"),
             "{unknown}"
         );
+    }
+
+    #[test]
+    fn sanitizer_defaults_merge_with_caller_and_inherited_options() {
+        let env = |pairs: &[(&str, &str)]| -> HashMap<String, String> {
+            pairs
+                .iter()
+                .map(|(k, v)| (k.to_string(), v.to_string()))
+                .collect()
+        };
+        let none = |_: &str| None;
+        let (set, warn) = sanitizer_env_defaults(&env(&[]), none);
+        assert_eq!(set["ASAN_OPTIONS"], "detect_leaks=0");
+        assert_eq!(set["LSAN_OPTIONS"], "detect_leaks=0");
+        assert!(warn.is_empty());
+
+        let (set, _) = sanitizer_env_defaults(&env(&[("ASAN_OPTIONS", "abort_on_error=1")]), none);
+        assert_eq!(set["ASAN_OPTIONS"], "abort_on_error=1:detect_leaks=0");
+
+        // The caller's env wins over the inherited value; an explicit 0 is left alone.
+        let inherited = |k: &str| (k == "ASAN_OPTIONS").then(|| "halt_on_error=0".to_string());
+        let (set, _) = sanitizer_env_defaults(&env(&[]), inherited);
+        assert_eq!(set["ASAN_OPTIONS"], "halt_on_error=0:detect_leaks=0");
+        let (set, _) = sanitizer_env_defaults(
+            &env(&[("ASAN_OPTIONS", "detect_leaks=0,verbosity=1")]),
+            inherited,
+        );
+        assert!(!set.contains_key("ASAN_OPTIONS"), "{set:?}");
+
+        // detect_leaks=1 is kept, warned about, and not undone through LSAN_OPTIONS.
+        let (set, warn) = sanitizer_env_defaults(&env(&[("ASAN_OPTIONS", "detect_leaks=1")]), none);
+        assert!(set.is_empty(), "{set:?}");
+        assert_eq!(warn.len(), 1);
+        assert!(
+            warn[0].contains("LeakSanitizer fails under ptrace"),
+            "{warn:?}"
+        );
+        let (_, warn) =
+            sanitizer_env_defaults(&env(&[("LSAN_OPTIONS", "detect_leaks=true")]), none);
+        assert!(warn[0].starts_with("LSAN_OPTIONS"), "{warn:?}");
     }
 
     #[test]
@@ -4371,9 +4910,9 @@ fn unwind_step(
 }
 
 /// A caller frame's `frame_locals` label shows the line of the call, not the line its
-/// pc (the return address) is about to execute.
-fn mark_call_line(out: &mut serde_json::Value, frame: usize) {
-    if frame > 0 {
+/// pc (the return address) is about to execute; a label without a line has nothing to mark.
+fn mark_call_line(out: &mut serde_json::Value, frame: usize, loc: Option<&Location>) {
+    if frame > 0 && loc.is_some_and(|l| l.line.is_some()) {
         out["call_line"] = serde_json::Value::Bool(true);
     }
 }
