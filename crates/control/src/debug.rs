@@ -1862,16 +1862,7 @@ impl DebugSession {
         let mut how = "registers";
         let mut end = "max_frames";
         for depth in 0..max_frames.clamp(1, 256) {
-            let mut loc = resolver.locate(pc);
-            // Caller frames: the return address is past the call, so its line can be the
-            // next statement; report the line of the call instead (pc - 1).
-            if depth > 0 {
-                if let (Some(l), Some(call)) = (loc.as_mut(), resolver.locate(pc.saturating_sub(1)))
-                {
-                    l.file = call.file;
-                    l.line = call.line;
-                }
-            }
+            let loc = resolver.locate_frame(pc, depth);
             if !detail {
                 let label = loc.as_ref().map_or_else(|| "??".to_string(), |l| l.label());
                 frames.push(serde_json::json!(format!("#{depth} 0x{pc:x} {label}")));
@@ -1974,14 +1965,16 @@ impl DebugSession {
             Ok(scope) => scope,
             // A frame in a library without DWARF (libc's start code): name it, list nothing.
             Err(e) => {
-                return Ok(serde_json::json!({
+                let mut out = serde_json::json!({
                     "frame": frame,
                     "pc_hex": format!("0x{pc:x}"),
-                    "label": resolver.locate(pc).map(|l| l.label()),
+                    "label": resolver.locate_frame(pc, frame).map(|l| l.label()),
                     "var_count": 0,
                     "vars": [],
                     "note": format!("no variables: {e:#}"),
-                }));
+                });
+                mark_call_line(&mut out, frame);
+                return Ok(out);
             }
         };
         // Stopped on a function's first instructions (a breakpoint on its name): the
@@ -2123,7 +2116,7 @@ impl DebugSession {
                 }
             })
             .collect();
-        let loc = resolver.locate(pc);
+        let loc = resolver.locate_frame(pc, frame);
         let mut out = serde_json::json!({
             "frame": frame,
             "pc_hex": format!("0x{pc:x}"),
@@ -2133,6 +2126,7 @@ impl DebugSession {
             "var_count": total,
             "vars": vars,
         });
+        mark_call_line(&mut out, frame);
         if in_prologue {
             let body = scope.body_start.map(|b| b.wrapping_add(bias));
             out["in_prologue"] = serde_json::json!(true);
@@ -4122,6 +4116,14 @@ fn unwind_step(
             }
         }
         None => Err("no_unwind_info"),
+    }
+}
+
+/// A caller frame's `frame_locals` label shows the line of the call, not the line its
+/// pc (the return address) is about to execute.
+fn mark_call_line(out: &mut serde_json::Value, frame: usize) {
+    if frame > 0 {
+        out["call_line"] = serde_json::Value::Bool(true);
     }
 }
 

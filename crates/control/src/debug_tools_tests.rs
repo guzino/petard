@@ -735,6 +735,18 @@ async fn frame_locals_reads_parameters_and_locals_in_every_frame() {
         "{middle}"
     );
 
+    // #470: a caller frame's label is the line of the call, as in `backtrace`, not the
+    // line of its return address (main's `middle(&x);` is followed by `counter = x;`).
+    let bt = tool(&state, "backtrace", json!({ "detail": true })).await;
+    for (frame, call_line) in [(1, 7), (2, 11)] {
+        let out = tool(&state, "frame_locals", json!({ "frame": frame })).await;
+        let label = text(&out["label"]);
+        assert_eq!(label, text(&bt["frames"][frame]["label"]), "{out} / {bt}");
+        assert!(label.ends_with(&format!("fixture.c:{call_line})")), "{out}");
+        assert_eq!(out["call_line"], true, "{out}");
+    }
+    assert!(leaf.get("call_line").is_none(), "{leaf}");
+
     // `names` narrows; a frame past the stack is an error, not a guess.
     let none = tool(
         &state,
