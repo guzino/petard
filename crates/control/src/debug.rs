@@ -2471,30 +2471,45 @@ impl DebugSession {
         self.ir.delta_since(since_version)
     }
 
-    /// JIT / dynamic-language hints from maps + binary path.
+    /// JIT / dynamic-language hints from the binary path, maps and loaded symbols.
     pub fn runtime_info(&mut self) -> Result<serde_json::Value> {
         let pid = self.require_live_pid()?;
         let maps = parse_maps(pid.as_raw()).map_err(|e| self.escalate_gone(e))?;
+        let binary = self
+            .active_slot()
+            .ok()
+            .and_then(|s| s.binary.clone())
+            .unwrap_or_default();
+        let resolver = self.resolver().ok();
+        let has_symbol = |name: &str| resolver.as_ref().is_some_and(|r| r.has_symbol(name));
+        let (hints, evidence) = runtime_language_hints(&binary, &maps, &has_symbol);
+        let go_version = if hints.iter().any(|h| h == "go") {
+            resolver
+                .as_ref()
+                .and_then(|r| r.resolve_str("runtime.buildVersion").ok())
+                .and_then(|addr| read_go_version(pid, addr))
+        } else {
+            None
+        };
+        let luajit = hints.iter().any(|h| h == "luajit");
         let jit_regions: Vec<_> = maps
             .iter()
             .filter(|m| m.perms.contains('x') && (m.path.is_empty() || m.path == "[anon]"))
             .map(|m| {
-                serde_json::json!({
+                let mut region = serde_json::json!({
                     "start": m.start,
                     "end": m.end,
                     "start_hex": format!("0x{:x}", m.start),
                     "end_hex": format!("0x{:x}", m.end),
                     "perms": m.perms,
                     "path": m.path,
-                })
+                });
+                if luajit && m.perms.starts_with("r-x") {
+                    region["tag"] = "luajit_mcode_candidate".into();
+                }
+                region
             })
             .collect();
-        let binary = self
-            .active_slot()
-            .ok()
-            .and_then(|s| s.binary.clone())
-            .unwrap_or_default();
-        let hints = runtime_language_hints(&binary, &maps);
         let process_id = self.ir.process_node_id();
         if let Some(ref pid_node) = process_id {
             self.ir
@@ -2507,17 +2522,22 @@ impl DebugSession {
                 .collect();
             self.ir.tag_jit_regions(pid_node, &view);
         }
-        Ok(serde_json::json!({
+        let mut out = serde_json::json!({
             "pid": pid.as_raw(),
             "binary": binary,
             "hints": hints,
+            "evidence": evidence,
             "jit_like_executable_anon": jit_regions.len(),
             "jit_regions": jit_regions,
             "notes": [
                 "Executable anonymous maps often hold JIT/dynamic code",
                 "Software breakpoints in JIT regions can be invalidated on recompile; prefer hardware breakpoints or re-plant after codegen",
             ],
-        }))
+        });
+        if let Some(v) = go_version {
+            out["go_version"] = v.into();
+        }
+        Ok(out)
     }
 
     pub fn evaluate(&mut self, expr: &str) -> Result<serde_json::Value> {
@@ -3414,32 +3434,80 @@ fn install_hw_all(tid: Pid, slot: &TargetSlot) -> Result<()> {
     Ok(())
 }
 
-fn runtime_language_hints(binary: &str, maps: &[MapEntry]) -> Vec<String> {
-    let mut hints = Vec::new();
+/// Language/runtime hints from the binary path, the maps and the loaded symbols
+/// (`has_symbol` asks whether any loaded module defines a name), with the evidence
+/// behind each hint.
+fn runtime_language_hints(
+    binary: &str,
+    maps: &[MapEntry],
+    has_symbol: &dyn Fn(&str) -> bool,
+) -> (Vec<String>, serde_json::Map<String, serde_json::Value>) {
+    let mut found: Vec<(&str, String)> = Vec::new();
+    let mut add = |hint: &'static str, why: String| found.push((hint, why));
+    let mapped = |needle: &str| maps.iter().find(|m| m.path.contains(needle));
     let lower = binary.to_ascii_lowercase();
-    if lower.contains("python") || maps.iter().any(|m| m.path.contains("libpython")) {
-        hints.push("python".into());
+    if lower.contains("python") {
+        add("python", "binary path".into());
+    } else if let Some(m) = mapped("libpython") {
+        add("python", format!("mapped {}", m.path));
     }
-    if lower.contains("node")
-        || maps
-            .iter()
-            .any(|m| m.path.contains("libnode") || m.path.contains("v8"))
+    if lower.contains("node") {
+        add("javascript/node", "binary path".into());
+    } else if let Some(m) = maps
+        .iter()
+        .find(|m| m.path.contains("libnode") || m.path.contains("v8"))
     {
-        hints.push("javascript/node".into());
+        add("javascript/node", format!("mapped {}", m.path));
     }
-    if maps.iter().any(|m| m.path.contains("liblua")) {
-        hints.push("lua".into());
+    if has_symbol("runtime.main") && has_symbol("runtime.goexit") {
+        add("go", "symbols runtime.main and runtime.goexit".into());
+    }
+    // LuaJIT also exports the Lua C API (`lua_newstate`), so it is checked first.
+    if let Some(sym) = ["luaJIT_setmode", "lj_vm_exit_handler"]
+        .into_iter()
+        .find(|s| has_symbol(s))
+    {
+        add("luajit", format!("symbol {sym}"));
+    } else if let Some(m) = mapped("libluajit") {
+        add("luajit", format!("mapped {}", m.path));
+    } else if has_symbol("lua_newstate") {
+        add("lua", "symbol lua_newstate".into());
+    } else if let Some(m) = mapped("liblua") {
+        add("lua", format!("mapped {}", m.path));
     }
     if maps
         .iter()
         .any(|m| m.perms.contains('x') && (m.path.is_empty() || m.path.starts_with("[anon")))
     {
-        hints.push("jit_or_anon_executable".into());
+        add(
+            "jit_or_anon_executable",
+            "executable anonymous mapping".into(),
+        );
     }
-    if hints.is_empty() {
-        hints.push("native_or_unknown".into());
+    if found.is_empty() {
+        found.push(("native_or_unknown", "no runtime marker matched".into()));
     }
-    hints
+    let hints = found.iter().map(|(h, _)| h.to_string()).collect();
+    let evidence = found
+        .into_iter()
+        .map(|(h, why)| (h.to_string(), why.into()))
+        .collect();
+    (hints, evidence)
+}
+
+/// Go's `runtime.buildVersion` string header (ptr, len) at `addr`, read from the live
+/// target; at most 32 bytes of the string.
+fn read_go_version(pid: Pid, addr: u64) -> Option<String> {
+    let mut header = [0u8; 16];
+    read_proc_mem(pid, addr, &mut header).ok()?;
+    let ptr = u64::from_le_bytes(header[..8].try_into().ok()?);
+    let len = u64::from_le_bytes(header[8..].try_into().ok()?);
+    if ptr == 0 || len == 0 {
+        return None;
+    }
+    let mut buf = vec![0u8; len.min(32) as usize];
+    read_proc_mem(pid, ptr, &mut buf).ok()?;
+    Some(String::from_utf8_lossy(&buf).into_owned())
 }
 
 fn debugreg_user_offset(index: usize) -> Result<usize> {
@@ -3818,6 +3886,52 @@ pub(crate) mod tests {
     use super::*;
     use std::sync::mpsc;
     use std::time::{Duration, Instant};
+
+    #[test]
+    fn runtime_hints_come_from_symbols_maps_and_path_with_evidence() {
+        let map = |perms: &str, path: &str| MapEntry {
+            start: 0x1000,
+            end: 0x2000,
+            perms: perms.into(),
+            path: path.into(),
+        };
+        let syms = |names: &'static str| move |n: &str| names.split_whitespace().any(|s| s == n);
+
+        let (h, ev) = runtime_language_hints("/srv/app", &[], &syms(""));
+        assert_eq!(h, ["native_or_unknown"]);
+        assert_eq!(ev["native_or_unknown"], "no runtime marker matched");
+
+        let (h, ev) = runtime_language_hints("/srv/app", &[], &syms("runtime.main runtime.goexit"));
+        assert_eq!(h, ["go"]);
+        assert_eq!(ev["go"], "symbols runtime.main and runtime.goexit");
+        let (h, _) = runtime_language_hints("/srv/app", &[], &syms("runtime.main"));
+        assert_eq!(h, ["native_or_unknown"], "both Go markers are required");
+
+        // LuaJIT exports the Lua C API too; it is reported as luajit only.
+        let luajit_maps = [map("r-xp", "/usr/lib/libluajit-5.1.so.2"), map("r-xp", "")];
+        let (h, ev) = runtime_language_hints(
+            "/usr/bin/app",
+            &luajit_maps,
+            &syms("lua_newstate lj_vm_exit_handler"),
+        );
+        assert_eq!(h, ["luajit", "jit_or_anon_executable"]);
+        assert_eq!(ev["luajit"], "symbol lj_vm_exit_handler");
+        let (h, ev) = runtime_language_hints("/usr/bin/app", &luajit_maps[..1], &syms(""));
+        assert_eq!(h, ["luajit"]);
+        assert_eq!(ev["luajit"], "mapped /usr/lib/libluajit-5.1.so.2");
+
+        let (h, ev) = runtime_language_hints("/opt/lua/lua", &[], &syms("lua_newstate"));
+        assert_eq!(h, ["lua"]);
+        assert_eq!(ev["lua"], "symbol lua_newstate");
+        let (h, ev) = runtime_language_hints(
+            "/usr/bin/python3",
+            &[map("r-xp", "/usr/lib/liblua5.4.so.0")],
+            &syms(""),
+        );
+        assert_eq!(h, ["python", "lua"]);
+        assert_eq!(ev["python"], "binary path");
+        assert_eq!(ev["lua"], "mapped /usr/lib/liblua5.4.so.0");
+    }
 
     #[test]
     fn condition_check_ignores_live_memory_but_rejects_bad_syntax() {
