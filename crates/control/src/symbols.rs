@@ -1230,9 +1230,19 @@ impl Resolver {
 
     /// Call-frame rule for `pc` from the owning module's `.eh_frame`.
     pub fn frame_rule(&self, pc: u64) -> Option<FrameRule> {
+        self.frame_rule_or_why(pc).ok()
+    }
+
+    /// Like [`Self::frame_rule`], and when there is none, why: `Some` when `.eh_frame`
+    /// covers `pc` with a CFA this unwinder cannot use (a DWARF expression, as in PLT
+    /// stubs and sigreturn trampolines, or another base register), `None` without CFI.
+    pub fn frame_rule_or_why(
+        &self,
+        pc: u64,
+    ) -> std::result::Result<FrameRule, Option<&'static str>> {
         use gimli::{EndianSlice, RunTimeEndian, UnwindSection};
-        let m = self.module_at(pc)?;
-        let (data, eh_addr) = m.info.eh_frame.as_ref()?;
+        let m = self.module_at(pc).ok_or(None)?;
+        let (data, eh_addr) = m.info.eh_frame.as_ref().ok_or(None)?;
         let endian = if m.info.little_endian {
             RunTimeEndian::Little
         } else {
@@ -1251,7 +1261,7 @@ impl Resolver {
                 rel,
                 gimli::EhFrame::<EndianSlice<'_, RunTimeEndian>>::cie_from_offset,
             )
-            .ok()?;
+            .map_err(|_| None)?;
         let (cfa_reg, cfa_offset) = match row.cfa() {
             gimli::CfaRule::RegisterAndOffset { register, offset } => {
                 let reg = if *register == gimli::X86_64::RSP {
@@ -1259,11 +1269,11 @@ impl Resolver {
                 } else if *register == gimli::X86_64::RBP {
                     CfaReg::Rbp
                 } else {
-                    return None;
+                    return Err(Some("CFA is relative to a register other than rsp or rbp"));
                 };
                 (reg, *offset)
             }
-            _ => return None,
+            gimli::CfaRule::Expression(_) => return Err(Some("CFA is a DWARF expression")),
         };
         let offset_of = |reg: gimli::Register| match row.register(reg) {
             Some(gimli::RegisterRule::Offset(n)) => Some(n),
@@ -1281,7 +1291,7 @@ impl Resolver {
             Some(_) => SavedRule::Unknown("an unsupported rule"),
         };
         use gimli::X86_64 as R;
-        Some(FrameRule {
+        Ok(FrameRule {
             cfa_reg,
             cfa_offset,
             ra_offset: offset_of(R::RA),
@@ -2268,6 +2278,9 @@ pub struct FrameScope {
     /// parameters and locals are not written yet and the frame base may still be the
     /// caller's.
     pub body_start: Option<u64>,
+    /// Return type: name, byte size and scalar kind (`None` for aggregates). `None` for
+    /// a function without `DW_AT_type` (void).
+    pub return_type: Option<(String, Option<u64>, Option<ScalarKind>)>,
 }
 
 /// Parameters and locals in scope at module-relative `rel_pc`, from the DWARF of `path`.
@@ -2309,9 +2322,9 @@ pub fn frame_variables(path: &str, rel_pc: u64) -> Result<FrameScope> {
         let sub = unit.entry(offset)?;
         // An out-of-line definition names itself through DW_AT_specification, a concrete
         // instance of an inlined function through DW_AT_abstract_origin.
-        let function = origin_info(&dwarf, &unit, &sub)
-            .name
-            .unwrap_or_else(|| "<anon>".into());
+        let origin = origin_info(&dwarf, &unit, &sub);
+        let function = origin.name.unwrap_or_else(|| "<anon>".into());
+        let return_type = origin.ty;
         let frame_base = match sub.attr_value(gimli::DW_AT_frame_base) {
             Some(gimli::AttributeValue::Exprloc(e)) => frame_base_rule(e, unit.encoding()),
             _ => FrameBaseRule::Unknown,
@@ -2336,6 +2349,7 @@ pub fn frame_variables(path: &str, rel_pc: u64) -> Result<FrameScope> {
             frame_base,
             vars,
             body_start,
+            return_type,
         });
     }
     bail!("no DWARF function covers pc 0x{rel_pc:x} in {path} (built with -g?)")
