@@ -4600,6 +4600,8 @@ const PROC_EVENTS_FIXTURE: &str = r#"#include <stdio.h>
 #include <unistd.h>
 #include <pthread.h>
 #include <sys/wait.h>
+#include <spawn.h>
+extern char **environ;
 volatile long ticks;
 __attribute__((noinline)) void tick(long v) { ticks += v; }
 static void *worker(void *arg) { return arg; }
@@ -4637,6 +4639,15 @@ int main(int argc, char **argv) {
             pthread_join(t, NULL);
         }
         tick(fork_and_reap());
+    } else if (!strcmp(mode, "spawn")) {
+        /* String constants on the stack: an unwind that falls off glibc's clone
+           must not report one of these .rodata pointers as the caller. */
+        char *args[] = {"true", "a", "b", "c", NULL};
+        pid_t p;
+        int status = -1;
+        if (posix_spawn(&p, "/bin/true", NULL, NULL, args, environ) == 0)
+            waitpid(p, &status, 0);
+        tick(status);
     }
     printf("mode=%s\n", mode);
     return 0;
@@ -4703,6 +4714,7 @@ async fn system_reports_the_vfork_but_not_the_released_childs_exec() {
     assert_eq!(vforks.len(), 1, "{stop}");
     assert_eq!(vforks[0]["tid"], launched["pid"], "{stop}");
     assert!(vforks[0]["child_pid"].as_i64().unwrap() > 0, "{stop}");
+    assert!(vforks[0].get("caller").is_none(), "{stop}");
     assert!(events_of(&stop, "exec").is_empty(), "{stop}");
     assert!(events_of(&stop, "fork").is_empty(), "{stop}");
     let regs = tool(&state, "get_regs", json!({})).await;
@@ -4712,6 +4724,20 @@ async fn system_reports_the_vfork_but_not_the_released_childs_exec() {
     );
     let exit = cont(&state).await;
     assert_eq!(exit["stop_reason"]["kind"], "exited", "{exit}");
+}
+
+/// The vfork of `posix_spawn` stops in glibc's `clone`, which ends the unwind: no
+/// caller, rather than a data pointer read off the stack.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn posix_spawn_vfork_has_no_caller() {
+    let _serial = crate::tracer::TEST_SERIAL.lock().await;
+    let (state, _launched, stop) = proc_events_to_tick("proc-events-spawn", "spawn").await;
+    let vforks = events_of(&stop, "vfork");
+    assert_eq!(vforks.len(), 1, "{stop}");
+    assert!(vforks[0]["at"].is_string(), "{stop}");
+    assert!(vforks[0].get("caller").is_none(), "{stop}");
+    let regs = tool(&state, "get_regs", json!({})).await;
+    assert_eq!(regs["regs"]["rdi"], 0, "posix_spawn of true: {regs}");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

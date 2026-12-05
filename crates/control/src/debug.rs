@@ -4466,7 +4466,8 @@ impl DebugSession {
                 let caller = symbols
                     .as_ref()
                     .and_then(|(regions, r)| first_pc_outside_libc(tid, &regs, regions, r));
-                if let Some(pc) = caller {
+                // A static binary has no separate libc: the caller would be `at` again.
+                if let Some(pc) = caller.filter(|&pc| pc != regs.rip) {
                     row["caller"] = label(pc).into();
                 }
             }
@@ -5232,8 +5233,10 @@ fn read_wchan(pid: i32, tid: i32) -> Option<String> {
 const EVENT_CALLER_MAX_FRAMES: usize = 8;
 
 /// The pc of the first frame of stopped thread `tid` that is not in libc: the return
-/// address into the program's call of `fork`, say. `None` when unwinding fails first:
-/// glibc's `clone` (the vfork of `system` and `posix_spawn`) is marked outermost.
+/// address into the program's call of `fork`, say. `None` when unwinding fails first, or
+/// when that pc is not code a symbol covers: glibc's `clone` (the vfork of `system` and
+/// `posix_spawn`) is marked outermost, so the frame-pointer fallback reads stack data,
+/// and glibc's `vfork` pops its return address before the syscall.
 fn first_pc_outside_libc(
     tid: i32,
     regs: &libc::user_regs_struct,
@@ -5256,10 +5259,16 @@ fn first_pc_outside_libc(
         read_proc_mem(t, addr, &mut b).ok()?;
         Some(u64::from_le_bytes(b))
     };
+    let is_code = |pc: u64| {
+        regions
+            .iter()
+            .any(|r| pc >= r.start && pc < r.end && r.perms.contains('x'))
+            && resolver.locate(pc).is_some_and(|l| l.symbol.is_some())
+    };
     let (mut pc, mut sp, mut bp) = (regs.rip, regs.rsp, regs.rbp);
     for depth in 0..EVENT_CALLER_MAX_FRAMES {
         if !in_libc(pc) {
-            return Some(pc);
+            return is_code(pc).then_some(pc);
         }
         let (ra, new_sp, new_bp, _) = unwind_step(resolver, &read_u64, depth, pc, sp, bp).ok()?;
         if ra < 0x1000 || new_sp <= sp {
