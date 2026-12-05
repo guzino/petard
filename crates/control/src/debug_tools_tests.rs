@@ -21,7 +21,7 @@ __attribute__((noinline)) void middle(int *p) {
     leaf(p);
 }
 int main(void) {
-    int x = 41;
+    int x = 41; long L = 1, val = 2, slot = 3, loop = 4;
     middle(&x);
     counter = x;
     printf("counter=%d\n", counter);
@@ -43,7 +43,11 @@ struct quals {
     my_pid pid;
     enum mood m;
     union { int u_i; float u_f; } u;
-} g_quals = {-6, -11, -12, 1.5, -7, SAD, {5}};
+    _Atomic unsigned int au;
+    volatile unsigned int vu;
+    int *restrict rp;
+    _Atomic long al[2];
+} g_quals = {-6, -11, -12, 1.5, -7, SAD, {5}, 13, 14, 0, {15, 16}};
 struct holder {
     signed char tc;
     struct pair hdr;
@@ -817,7 +821,41 @@ async fn frame_locals_reads_parameters_and_locals_in_every_frame() {
     )
     .await;
     assert_eq!(none["vars"].as_array().unwrap().len(), 0, "{none}");
-    assert_eq!(none["vars_filtered_out"], 1);
+    assert_eq!(none["vars_filtered_out"], 5);
+    // #478: a name that exists is matched exactly, so `L` is not also `val`, `slot`, `loop`;
+    // a name that does not exist still finds every name containing it.
+    let names = |out: &Value| -> Vec<String> {
+        let vars = out["vars"].as_array().unwrap();
+        let names = vars.iter().map(|v| text(&v["name"]).to_string());
+        names.collect()
+    };
+    let exact = tool(
+        &state,
+        "frame_locals",
+        json!({ "frame": 2, "names": ["L"], "detail": true }),
+    )
+    .await;
+    assert_eq!(names(&exact), ["L"], "{exact}");
+    assert_eq!(exact["names"], json!([{ "name": "L", "matched": "exact" }]));
+    let sub = tool(
+        &state,
+        "frame_locals",
+        json!({ "frame": 2, "names": ["oo"], "detail": true }),
+    )
+    .await;
+    assert_eq!(names(&sub), ["loop"], "{sub}");
+    assert_eq!(sub["names"][0]["matched"], "substring", "{sub}");
+    let lower = tool(
+        &state,
+        "frame_locals",
+        json!({ "frame": 2, "names": ["l"], "detail": true }),
+    )
+    .await;
+    assert_eq!(
+        names(&lower).len(),
+        4,
+        "no `l`: L, val, slot, loop: {lower}"
+    );
     let deep = call_tool("frame_locals", json!({ "frame": 200 }), &state).await;
     assert!(
         deep.unwrap_err().to_string().contains("past the stack"),
@@ -1063,6 +1101,60 @@ async fn type_layout_reads_struct_fields_by_name() {
     assert!(line.contains(" @0x"), "{compact}");
     assert_eq!(compact["member_count"], 3);
     assert_eq!(compact["members_filtered_out"], 2);
+    // #478: `a` names member `a` exactly, also as the last component of `hdr.a`, so it no
+    // longer picks every member containing an `a` (as_int, as_float, ratio).
+    let one = tool(
+        &state,
+        "type_layout",
+        json!({ "type": "pair", "fields": ["a"], "detail": true }),
+    )
+    .await;
+    assert_eq!(one["members"].as_array().unwrap().len(), 1, "{one}");
+    assert_eq!(one["members"][0]["name"], "a", "{one}");
+    assert_eq!(one["fields"], json!([{ "name": "a", "matched": "exact" }]));
+    let nested = tool(
+        &state,
+        "type_layout",
+        json!({ "type": "holder", "depth": 1, "fields": ["a"], "detail": true }),
+    )
+    .await;
+    let names: Vec<&str> = nested["members"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|m| text(&m["name"]))
+        .collect();
+    assert_eq!(names, ["hdr.a"], "{nested}");
+    // An exact parent path also lists its members, as the substring match did.
+    let parent = tool(
+        &state,
+        "type_layout",
+        json!({ "type": "holder", "depth": 1, "fields": ["hdr"], "detail": true }),
+    )
+    .await;
+    let names: Vec<&str> = parent["members"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|m| text(&m["name"]))
+        .collect();
+    assert_eq!(names, ["hdr", "hdr.a", "hdr.b", "hdr.c"], "{parent}");
+    assert_eq!(parent["fields"][0]["matched"], "exact", "{parent}");
+    let flat = tool(
+        &state,
+        "type_layout",
+        json!({ "type": "holder", "fields": ["a"], "detail": true }),
+    )
+    .await;
+    assert_eq!(flat["fields"][0]["matched"], "substring", "{flat}");
+    assert!(
+        flat["members"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|m| m["name"] == "ratio"),
+        "no member `a` without depth: substring match: {flat}"
+    );
     let missing = call_tool("type_layout", json!({ "type": "nope" }), &state).await;
     assert!(missing.unwrap_err().to_string().contains("no struct"));
 }
@@ -1232,6 +1324,20 @@ async fn type_layout_values_follow_typedefs_qualifiers_and_enums() {
     assert_eq!(field("ll")["raw_hex"], "0xfffffffffffffffa");
     assert_eq!(field("cd")["value"], 1.5, "{detail}");
     assert!(field("u").get("value").is_none(), "{detail}");
+    // #471: _Atomic and restrict members keep their type name, size and value.
+    for (name, ty, size, value) in [
+        ("au", "_Atomic unsigned int", 4, Some(json!(13))),
+        ("vu", "volatile unsigned int", 4, Some(json!(14))),
+        ("ci", "const int", 4, Some(json!(-11))),
+        ("rp", "int * restrict", 8, Some(json!("0x0"))),
+        ("al", "_Atomic long int[2]", 16, None),
+    ] {
+        let f = field(name);
+        assert_eq!(f["type"], ty, "{name}: {f}");
+        assert_eq!(f["size"], size, "{name}: {f}");
+        assert_eq!(f.get("value").cloned(), value, "{name}: {f}");
+    }
+    assert_eq!(field("rp")["kind"], "pointer", "{detail}");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

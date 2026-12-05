@@ -1139,6 +1139,23 @@ fn describe_type(
                 false => (format!("volatile {n}"), s),
             }
         }
+        gimli::DW_TAG_atomic_type => {
+            let (n, s) = inner();
+            match n.starts_with("_Atomic ") {
+                true => (n, s),
+                false => (format!("_Atomic {n}"), s),
+            }
+        }
+        // C writes `restrict` after the `*` it qualifies: `int * restrict`.
+        gimli::DW_TAG_restrict_type => {
+            let (n, s) = inner();
+            match n.ends_with(" restrict") {
+                true => (n, s),
+                false => (format!("{n} restrict"), s),
+            }
+        }
+        // Rare qualifiers (UPC `shared`, D `immutable`): show the inner type, not `?`.
+        gimli::DW_TAG_shared_type | gimli::DW_TAG_immutable_type => inner(),
         gimli::DW_TAG_typedef => {
             let (_, s) = inner();
             (named.unwrap_or_else(|| "?".into()), s)

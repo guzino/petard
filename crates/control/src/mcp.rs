@@ -429,7 +429,7 @@ pub fn tool_schemas() -> Value {
                 "properties": {
                     "type": { "type": "string", "description": "Type name, e.g. WavpackContext" },
                     "addr": { "type": ["integer", "string"], "description": "Optional base address of an instance" },
-                    "fields": { "type": "array", "items": { "type": "string" }, "description": "Only members whose name contains one of these (case ignored)" },
+                    "fields": { "type": "array", "items": { "type": "string" }, "description": "Only these members: the exact name if one matches, else names containing it (case ignored)" },
                     "depth": { "type": "integer", "default": 0, "description": "Expand nested struct/union members this many levels (max 4)" },
                     "detail": { "type": "boolean", "default": false }
                 },
@@ -463,7 +463,7 @@ pub fn tool_schemas() -> Value {
                 "type": "object",
                 "properties": {
                     "frame": { "type": "integer", "default": 0, "description": "Frame number from backtrace" },
-                    "names": { "type": "array", "items": { "type": "string" }, "description": "Only variables whose name contains one of these (case ignored)" },
+                    "names": { "type": "array", "items": { "type": "string" }, "description": "Only these variables: the exact name if one matches, else names containing it (case ignored)" },
                     "detail": { "type": "boolean", "default": false }
                 }
             }
