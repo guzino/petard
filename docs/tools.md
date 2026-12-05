@@ -56,7 +56,17 @@ Supports register atoms (`$rip`, `rax`, ...), integer/hex literals, and `*(u8|u1
 
 Each `frame_locals` `names` entry and `type_layout` `fields` entry selects by one rule. If some variable or member is named exactly that (case-sensitive), the entry keeps only those exact names, so `L` returns `L` and not `val`, `slot` or `loop`. For `type_layout`, an exact match on the full dotted path (`hdr.a`) or on its last component (`a`) counts. Otherwise the entry keeps every name that contains it, case ignored, so `len` still finds `buf_len` when there is no `len`. The result echoes the entries as `names` / `fields`, each `{ "name", "matched": "exact" | "substring" }`, with `vars_filtered_out` / `members_filtered_out`.
 
+In `type_layout` with `depth` >= 1, an exact match on a parent path (`hdr`) also lists its members (`hdr.a`, `hdr.b`, ...); the last-component rule (`a` matches `hdr.a`) applies to `type_layout` only, and `frame_locals` compares whole names.
+
 For a caller frame (`frame` >= 1) the `frame_locals` `label` shows the line of the call, the same line as that frame's `backtrace` row, and the result carries `call_line: true`; `pc_hex` stays the return address.
+
+## lookup_symbol
+
+```json
+{ "query": "0x5a1330" }
+```
+
+An address returns `location` with its `symbol`, `offset` and file:line. Addresses in .data/.bss resolve to the data symbol, also past the file-backed page where `.bss` is mapped anonymously (`big_bss+0x80000`). Heap and stack addresses return `location: null`. A name, `symbol+off` or `file:line` returns its runtime address; other text searches symbol names.
 
 ## maps / snapshot_ir / snapshot_ir_delta / project
 

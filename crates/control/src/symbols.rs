@@ -48,6 +48,9 @@ pub struct ElfInfo {
     path: String,
     /// (file offset, vaddr) of each PT_LOAD segment, page-aligned down.
     segments: Vec<(u64, u64)>,
+    /// Highest link-time `vaddr + memsz` over the PT_LOAD segments, so the anonymous
+    /// tail past the file-backed bytes (`.bss`, Go's `.noptrbss`) still counts as ours.
+    image_end: u64,
     syms: Vec<Sym>,
     by_name: HashMap<String, usize>,
     files: Vec<String>,
@@ -67,6 +70,11 @@ impl ElfInfo {
             .segments()
             .map(|s| (s.file_range().0 & !(PAGE - 1), s.address() & !(PAGE - 1)))
             .collect();
+        let image_end = file
+            .segments()
+            .map(|s| s.address().saturating_add(s.size()))
+            .max()
+            .unwrap_or(0);
         let mut syms = Vec::new();
         for sym in file.symbols().chain(file.dynamic_symbols()) {
             let func = match sym.kind() {
@@ -116,6 +124,7 @@ impl ElfInfo {
         Ok(Self {
             path: path.to_string(),
             segments,
+            image_end,
             syms,
             by_name,
             files,
@@ -336,9 +345,27 @@ impl SymbolCache {
                 is_main,
             });
         }
+        extend_to_image_end(&mut modules);
         // Main program first so bare names resolve there before libc.
         modules.sort_by_key(|m| !m.is_main);
         Resolver { modules }
+    }
+}
+
+/// Grow each module over its anonymous `.bss` tail, up to its last PT_LOAD's `memsz`
+/// and never into the next module.
+fn extend_to_image_end(modules: &mut [Module]) {
+    let mut starts: Vec<u64> = modules.iter().map(|m| m.start).collect();
+    starts.sort_unstable();
+    for m in modules.iter_mut() {
+        let Some(bias) = m.bias else { continue };
+        let next_start = starts
+            .iter()
+            .copied()
+            .find(|&s| s > m.start)
+            .unwrap_or(u64::MAX);
+        let image_end = bias.wrapping_add(m.info.image_end).min(next_start);
+        m.end = m.end.max(image_end);
     }
 }
 
