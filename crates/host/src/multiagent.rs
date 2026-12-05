@@ -558,6 +558,7 @@ pub fn is_debugger_tool(name: &str) -> bool {
             | "read_output"
             | "select_thread"
             | "hit_summary"
+            | "hit_log"
             | "type_layout"
             | "frame_locals"
     )
