@@ -1137,8 +1137,10 @@ impl DebugSession {
             }
             kept.push(bp.id);
         }
-        for at in rewrite {
-            write_proc_mem(pid, at, &[0xCC]).map_err(|e| self.escalate_gone(e))?;
+        if !self.int3_lifted() {
+            for at in rewrite {
+                write_proc_mem(pid, at, &[0xCC]).map_err(|e| self.escalate_gone(e))?;
+            }
         }
         if !kept.is_empty() {
             self.sync_ir_breakpoints();
@@ -2233,7 +2235,10 @@ impl DebugSession {
             "software" | "soft" | "" => {
                 let mut original = [0u8; 1];
                 read_proc_mem(pid, addr, &mut original).map_err(|e| self.escalate_gone(e))?;
-                write_proc_mem(pid, addr, &[0xCCu8]).map_err(|e| self.escalate_gone(e))?;
+                // While a vfork child shares the memory, `end_vfork` plants it.
+                if !self.int3_lifted() {
+                    write_proc_mem(pid, addr, &[0xCCu8]).map_err(|e| self.escalate_gone(e))?;
+                }
                 let slot = self.active_slot_mut()?;
                 let id = slot.next_bp_id;
                 slot.next_bp_id += 1;
@@ -2722,11 +2727,20 @@ impl DebugSession {
         }
     }
 
+    /// True while a vfork child shares the target's memory: software breakpoints are
+    /// lifted and must not be planted until `end_vfork`, or the child runs into them.
+    fn int3_lifted(&self) -> bool {
+        self.active_slot()
+            .map(|s| s.vforks_in_flight > 0)
+            .unwrap_or(false)
+    }
+
     fn apply_all_breakpoints(&self) -> Result<()> {
         let slot = self.active_slot()?;
         let pid = slot.pid;
+        let lifted = slot.vforks_in_flight > 0;
         for bp in slot.breakpoints.values() {
-            if bp.enabled && matches!(bp.kind, BreakpointKind::Software) {
+            if bp.enabled && !lifted && matches!(bp.kind, BreakpointKind::Software) {
                 write_proc_mem(pid, bp.addr, &[0xCCu8])?;
             }
         }
@@ -2752,7 +2766,7 @@ impl DebugSession {
             let original = bp.original.unwrap_or(0x90);
             if bp.addr == rip {
                 write_proc_mem(pid, bp.addr, &[original])?;
-            } else {
+            } else if slot.vforks_in_flight == 0 {
                 write_proc_mem(pid, bp.addr, &[0xCCu8])?;
             }
         }
@@ -2784,7 +2798,9 @@ impl DebugSession {
         write_proc_mem(pid, addr, &[original]).map_err(|e| self.escalate_gone(e))?;
         if !self.active_slot()?.tasks.contains(tid) {
             // The thread that hit it is gone; just re-plant.
-            write_proc_mem(pid, addr, &[0xCCu8]).map_err(|e| self.escalate_gone(e))?;
+            if !self.int3_lifted() {
+                write_proc_mem(pid, addr, &[0xCCu8]).map_err(|e| self.escalate_gone(e))?;
+            }
             return Ok(());
         }
         // A signal queued for the thread is taken on this step, before the instruction
@@ -2864,9 +2880,12 @@ impl DebugSession {
             }
         }
         if let Ok(slot) = self.active_slot_mut() {
+            let lifted = slot.vforks_in_flight > 0;
             if let Some(bp) = slot.breakpoints.get_mut(&bp_id) {
                 bp.enabled = true;
-                write_proc_mem(pid, bp.addr, &[0xCCu8]).map_err(|e| self.escalate_gone(e))?;
+                if !lifted {
+                    write_proc_mem(pid, bp.addr, &[0xCCu8]).map_err(|e| self.escalate_gone(e))?;
+                }
             }
         }
         self.sync_ir_breakpoints();
@@ -3038,7 +3057,7 @@ impl DebugSession {
                 self.release_vfork_child(child);
             }
         } else if event == libc::PTRACE_EVENT_VFORK_DONE {
-            self.end_vfork();
+            self.end_vfork(tid);
         }
     }
 
@@ -3047,15 +3066,21 @@ impl DebugSession {
     /// the parent's. Lift every software breakpoint so the child cannot trap on one,
     /// let the child go, and re-plant at `PTRACE_EVENT_VFORK_DONE` (`end_vfork`). The
     /// kernel keeps the vforking thread suspended meanwhile; other threads of the
-    /// parent run without software breakpoints for that short window, as under gdb.
+    /// parent run without software breakpoints for that short window, as under gdb,
+    /// and nothing plants int3 until then (`int3_lifted`).
+    ///
+    /// Writes go through the stopped child: the leader may be running when another
+    /// thread vforks, and `PTRACE_POKEDATA` (needed for read-only text) only works on a
+    /// task in a ptrace stop.
     fn release_vfork_child(&mut self, child: i32) {
         let c = Pid::from_raw(child);
         let _ = waitpid(c, Some(WaitPidFlag::__WALL));
         if let Ok(slot) = self.active_slot_mut() {
-            let pid = slot.pid;
             for bp in slot.breakpoints.values() {
                 if let Some(original) = bp.original {
-                    let _ = write_proc_mem(pid, bp.addr, &[original]);
+                    if let Err(e) = write_proc_mem(c, bp.addr, &[original]) {
+                        tracing::warn!(addr = bp.addr, "lift for vfork child: {e:#}");
+                    }
                 }
                 if let Some(hw) = bp.hw_slot {
                     let _ = clear_hw_breakpoint(c, hw);
@@ -3068,8 +3093,9 @@ impl DebugSession {
 
     /// The vfork child exec'd or exited: once no vfork child shares the memory any
     /// more, put int3 back on every enabled software breakpoint. The one being stepped
-    /// off (`pending_rearm`) keeps its original byte; the step-off re-plants it.
-    fn end_vfork(&mut self) {
+    /// off (`pending_rearm`) keeps its original byte; the step-off re-plants it. Writes
+    /// go through `tid`, the vforking thread, which is in its VFORK_DONE ptrace stop.
+    fn end_vfork(&mut self, tid: i32) {
         let Ok(slot) = self.active_slot_mut() else {
             return;
         };
@@ -3080,14 +3106,14 @@ impl DebugSession {
         if slot.vforks_in_flight > 0 {
             return;
         }
-        let pid = slot.pid;
+        let t = Pid::from_raw(tid);
         let stepping_off = slot.pending_rearm.map(|(id, _)| id);
         for bp in slot.breakpoints.values() {
             if bp.enabled
                 && matches!(bp.kind, BreakpointKind::Software)
                 && Some(bp.id) != stepping_off
             {
-                if let Err(e) = write_proc_mem(pid, bp.addr, &[0xCCu8]) {
+                if let Err(e) = write_proc_mem(t, bp.addr, &[0xCCu8]) {
                     tracing::warn!(addr = bp.addr, "re-plant after vfork: {e:#}");
                 }
             }
@@ -3722,9 +3748,12 @@ fn attach_error(pid: i32, e: Errno) -> anyhow::Error {
     let scope = fs::read_to_string("/proc/sys/kernel/yama/ptrace_scope")
         .map(|s| s.trim().to_string())
         .unwrap_or_else(|_| "unknown".into());
-    anyhow!(
-        "ptrace attach {pid}: EPERM. Yama ptrace_scope={scope}: petard-control may only          attach to processes it started, and processes started from the terminal are          not its descendants. Start the program with `launch` instead (it is traced from          its first instruction)."
-    )
+    anyhow!(concat!(
+        "ptrace attach {pid}: EPERM. Yama ptrace_scope={scope}: petard-control may only ",
+        "attach to processes it started, and processes started from the terminal are ",
+        "not its descendants. Start the program with `launch` instead (it is traced ",
+        "from its first instruction)."
+    ))
 }
 
 fn write_proc_mem(pid: Pid, addr: u64, data: &[u8]) -> Result<()> {
@@ -4006,6 +4035,12 @@ pub(crate) mod tests {
             "signalfd4",
             "inotify_init1",
             "close_range",
+            "shutdown",
+            "readv",
+            "preadv2",
+            "fsetxattr",
+            "mbind",
+            "pkey_mprotect",
         ] {
             assert!(
                 unconditional.contains(&syscall),
