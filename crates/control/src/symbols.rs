@@ -148,6 +148,24 @@ impl ElfInfo {
         None
     }
 
+    /// Highest link-time address at or below `addr` known to start an instruction: a
+    /// function symbol or a DWARF line-table row.
+    fn known_insn_start_at_or_before(&self, addr: u64) -> Option<u64> {
+        let idx = self.syms.partition_point(|s| s.addr <= addr);
+        let sym = self.syms[..idx]
+            .iter()
+            .rev()
+            .find(|s| s.func)
+            .map(|s| s.addr);
+        let idx = self.lines.partition_point(|r| r.addr <= addr);
+        let row = self.lines[..idx]
+            .iter()
+            .rev()
+            .find(|r| !r.end_sequence)
+            .map(|r| r.addr);
+        sym.max(row)
+    }
+
     /// `(file, line)` for a link-time address from the DWARF line table.
     fn line_at(&self, addr: u64) -> Option<(&str, u32)> {
         let idx = self.lines.partition_point(|r| r.addr <= addr);
@@ -481,6 +499,23 @@ impl Resolver {
             line,
             module: m.info.path.clone(),
         })
+    }
+
+    /// Runtime start and size of the sized function symbol covering `addr`.
+    pub fn function_bounds(&self, addr: u64) -> Option<(u64, u64)> {
+        let m = self.module_at(addr)?;
+        let (sym, offset) = m.info.symbol_at(addr.wrapping_sub(m.bias()))?;
+        (sym.func && sym.size > 0).then(|| (addr - offset, sym.size))
+    }
+
+    /// Highest runtime address at or below `addr` known to start an instruction (a
+    /// function symbol or a DWARF line-table row of its module).
+    pub fn known_insn_start_at_or_before(&self, addr: u64) -> Option<u64> {
+        let m = self.module_at(addr)?;
+        let rel = m
+            .info
+            .known_insn_start_at_or_before(addr.wrapping_sub(m.bias()))?;
+        Some(rel.wrapping_add(m.bias()))
     }
 
     /// Location of backtrace frame `depth` at `pc`. A caller frame's pc is a return
