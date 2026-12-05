@@ -1479,6 +1479,32 @@ async fn disassemble_masks_breakpoints_and_annotates_symbols_and_lines() {
         .unwrap_or_else(|| panic!("a call in middle: {dis}"));
     assert!(text(&call["target"]).ends_with("<leaf>"), "{call}");
     assert!(text(&insns[1]["at"]).starts_with("middle+0x"), "{dis}");
+    // #475: a call through the PLT names the import's stub, and pcs inside it label it.
+    let in_main = tool(
+        &state,
+        "disassemble",
+        json!({ "addr": "main", "count": 40 }),
+    )
+    .await;
+    let printf_call = in_main["instructions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|i| i["flow"] == "call" && text(&i["target"]).ends_with("<printf@plt>"));
+    assert!(printf_call.is_some(), "{in_main}");
+    let stub = tool(&state, "lookup_symbol", json!({ "query": "printf@plt" })).await;
+    assert_eq!(text(&stub["location"]["symbol"]), "printf@plt", "{stub}");
+    let inside = tool(
+        &state,
+        "lookup_symbol",
+        json!({ "query": "printf@plt+0x4" }),
+    )
+    .await;
+    assert_eq!(
+        text(&inside["location"]["label"]),
+        "printf@plt+0x4",
+        "{inside}"
+    );
 
     // A breakpoint not yet hit still holds its int3 in memory; it reads back masked.
     let leaf_bp = tool(&state, "set_breakpoint", json!({ "addr": "leaf" })).await;

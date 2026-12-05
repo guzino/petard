@@ -89,6 +89,7 @@ impl ElfInfo {
                 func,
             });
         }
+        syms.extend(plt_stubs(&file));
         syms.sort_by(|a, b| a.addr.cmp(&b.addr).then(b.size.cmp(&a.size)));
         syms.dedup_by(|a, b| a.addr == b.addr && a.name == b.name);
         let mut by_name = HashMap::new();
@@ -183,6 +184,76 @@ impl ElfInfo {
         let (_, vaddr) = self.segments.iter().find(|(off, _)| *off == offset)?;
         Some(start.wrapping_sub(*vaddr))
     }
+}
+
+/// One `name@plt` symbol per x86-64 PLT stub (`.plt`, `.plt.sec`, `.plt.got`): each stub's
+/// `jmp [rip+GOT]` names the import whose JUMP_SLOT/GLOB_DAT relocation fills that slot.
+/// `.plt` entry 0 (the lazy resolver) jumps through an unrelocated slot and stays unnamed.
+fn plt_stubs(file: &object::File<'_>) -> Vec<Sym> {
+    use iced_x86::{Decoder, DecoderOptions, FlowControl};
+    use object::elf::{R_X86_64_GLOB_DAT, R_X86_64_JUMP_SLOT};
+    use object::read::elf::SectionHeader;
+    use object::{ObjectSymbolTable, RelocationFlags, RelocationTarget};
+    let object::File::Elf64(elf) = file else {
+        return Vec::new();
+    };
+    if file.architecture() != object::Architecture::X86_64 {
+        return Vec::new();
+    }
+    let (Some(relocs), Some(dynsyms)) = (file.dynamic_relocations(), file.dynamic_symbol_table())
+    else {
+        return Vec::new();
+    };
+    let mut slots: HashMap<u64, String> = HashMap::new();
+    for (slot, reloc) in relocs {
+        let RelocationFlags::Elf { r_type } = reloc.flags() else {
+            continue;
+        };
+        let RelocationTarget::Symbol(idx) = reloc.target() else {
+            continue;
+        };
+        if r_type != R_X86_64_JUMP_SLOT && r_type != R_X86_64_GLOB_DAT {
+            continue;
+        }
+        if let Some(name) = dynsyms
+            .symbol_by_index(idx)
+            .ok()
+            .and_then(|s| s.name().ok().map(str::to_string))
+            .filter(|n| !n.is_empty())
+        {
+            slots.insert(slot, name);
+        }
+    }
+    let mut out = Vec::new();
+    for name in [".plt", ".plt.sec", ".plt.got"] {
+        let Some(section) = elf.section_by_name(name) else {
+            continue;
+        };
+        let Ok(bytes) = section.data() else { continue };
+        let base = section.address();
+        let entsize = match section.elf_section_header().sh_entsize(elf.endian()) {
+            n if n.is_power_of_two() => n,
+            _ => 16,
+        };
+        let mut decoder = Decoder::with_ip(64, bytes, base, DecoderOptions::NONE);
+        for insn in &mut decoder {
+            if insn.flow_control() != FlowControl::IndirectBranch
+                || !insn.is_ip_rel_memory_operand()
+            {
+                continue;
+            }
+            let Some(import) = slots.get(&insn.ip_rel_memory_address()) else {
+                continue;
+            };
+            out.push(Sym {
+                addr: base + ((insn.ip() - base) & !(entsize - 1)),
+                size: entsize,
+                name: format!("{import}@plt"),
+                func: true,
+            });
+        }
+    }
+    out
 }
 
 fn read_line_table(
@@ -685,6 +756,65 @@ mod tests {
             "/usr/include/stdio.h"
         );
         assert_eq!(join_dwarf_path("/src", "", "/abs/x.c"), "/abs/x.c");
+    }
+
+    /// Needs gcc (run inside the Docker test container).
+    #[test]
+    fn plt_stubs_are_named_in_lazy_ibt_and_bind_now_layouts() {
+        let dir = crate::review::test_support::scratch("plt-stubs");
+        // `puts` is both called and address-taken, so ld routes its call through `.plt.got`.
+        let src = "#include <stdio.h>\n#include <sys/wait.h>\n#include <unistd.h>\n\
+            int (*volatile take)(const char *);\n\
+            int main(void) { pid_t p = fork(); if (!p) _exit(0); waitpid(p, 0, 0);\n\
+            take = puts; puts(\"x\"); return take(\"y\") < 0; }\n";
+        fs::write(dir.join("p.c"), src).unwrap();
+        // Debian's crt objects lack the IBT note, so `-z ibtplt` forces the `.plt.sec` layout.
+        let layouts: [(&str, &[&str], &str); 4] = [
+            ("lazy", &["-fcf-protection=none"], ".plt"),
+            ("ibt", &["-fcf-protection", "-Wl,-z,ibtplt"], ".plt.sec"),
+            ("now", &["-fcf-protection=none", "-Wl,-z,now"], ".plt"),
+            (
+                "ibt-now",
+                &["-fcf-protection", "-Wl,-z,ibtplt,-z,now"],
+                ".plt.sec",
+            ),
+        ];
+        for (out, flags, stub_section) in layouts {
+            let status = std::process::Command::new("gcc")
+                .args(["-O0", "-o", out, "p.c"])
+                .args(flags)
+                .current_dir(&dir)
+                .status()
+                .expect("gcc available");
+            assert!(status.success(), "{out}: build failed");
+            let data = fs::read(dir.join(out)).unwrap();
+            let file = object::File::parse(&*data).unwrap();
+            let range = |name: &str| {
+                let s = file
+                    .section_by_name(name)
+                    .unwrap_or_else(|| panic!("{out}: no {name}"));
+                s.address()..s.address() + s.size()
+            };
+            let (stubs, got) = (range(stub_section), range(".plt.got"));
+            let info = ElfInfo::parse(out, &data).unwrap();
+            for name in ["fork@plt", "_exit@plt", "waitpid@plt", "puts@plt"] {
+                let &i = info
+                    .by_name
+                    .get(name)
+                    .unwrap_or_else(|| panic!("{out}: no {name}"));
+                let stub = &info.syms[i];
+                let home = if name == "puts@plt" { &got } else { &stubs };
+                assert!(home.contains(&stub.addr), "{out}: {name} {stub:?}");
+                let (hit, off) = info.symbol_at(stub.addr + 4).unwrap();
+                assert_eq!((hit.name.as_str(), off), (name, 4), "{out}");
+            }
+            assert!(!info.by_name.contains_key("fork"), "{out}");
+            // `.plt` entry 0 is the lazy resolver, not an import.
+            if let Some(plt) = file.section_by_name(".plt") {
+                let plt0 = info.symbol_at(plt.address());
+                assert!(plt0.is_none(), "{out}: {plt0:?}");
+            }
+        }
     }
 }
 
