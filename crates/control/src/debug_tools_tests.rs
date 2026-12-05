@@ -458,6 +458,85 @@ async fn asan_target_runs_to_exit_under_launch() {
     );
 }
 
+/// Go runtime markers defined through `__asm__` labels, with a Go string header for
+/// `runtime.buildVersion`.
+const GO_FIXTURE: &str = r#"#include <stdio.h>
+void go_main(void) __asm__("runtime.main");
+void go_main(void) {}
+void go_exit(void) __asm__("runtime.goexit");
+void go_exit(void) {}
+struct gostring { const char *p; long n; };
+struct gostring build_version __asm__("runtime.buildVersion") = {"go1.22.4", 8};
+int main(void) {
+    go_main();
+    go_exit();
+    printf("%s\n", build_version.p);
+    return 0;
+}
+"#;
+
+const LUA_FIXTURE: &str = r#"void lua_newstate(void) {}
+int main(void) {
+    lua_newstate();
+    return 0;
+}
+"#;
+
+const LUAJIT_FIXTURE: &str = r#"void lua_newstate(void) {}
+void luaJIT_setmode(void) {}
+int main(void) {
+    lua_newstate();
+    luaJIT_setmode();
+    return 0;
+}
+"#;
+
+/// Build `src`, stop at `main` (relocations applied) and return `runtime_info`.
+async fn runtime_info_of(name: &str, src: &str) -> Value {
+    let (state, _root) = pthread_state(name, "rt", src).await;
+    tool(&state, "launch", json!({ "binary": "rt" })).await;
+    tool(&state, "set_breakpoint", json!({ "addr": "main" })).await;
+    let stop = tool(&state, "continue", json!({})).await;
+    assert_eq!(stop["stop_reason"]["kind"], "breakpoint", "{stop}");
+    tool(&state, "runtime_info", json!({})).await
+}
+
+fn hints(info: &Value) -> Vec<&str> {
+    info["hints"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|h| h.as_str())
+        .collect()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn runtime_info_detects_go_lua_and_luajit_from_symbols() {
+    let _serial = crate::tracer::TEST_SERIAL.lock().await;
+    let go = runtime_info_of("rt-go", GO_FIXTURE).await;
+    assert!(hints(&go).contains(&"go"), "{go}");
+    assert!(!hints(&go).contains(&"native_or_unknown"), "{go}");
+    assert_eq!(
+        go["evidence"]["go"],
+        "symbols runtime.main and runtime.goexit"
+    );
+    assert_eq!(go["go_version"], "go1.22.4", "{go}");
+
+    let lua = runtime_info_of("rt-lua", LUA_FIXTURE).await;
+    assert!(hints(&lua).contains(&"lua"), "{lua}");
+    assert!(!hints(&lua).contains(&"luajit"), "{lua}");
+    assert_eq!(lua["evidence"]["lua"], "symbol lua_newstate");
+    assert!(lua.get("go_version").is_none(), "{lua}");
+
+    let luajit = runtime_info_of("rt-luajit", LUAJIT_FIXTURE).await;
+    assert!(hints(&luajit).contains(&"luajit"), "{luajit}");
+    assert!(!hints(&luajit).contains(&"lua"), "{luajit}");
+    assert_eq!(luajit["evidence"]["luajit"], "symbol luaJIT_setmode");
+
+    let plain = runtime_info_of("rt-plain", FIXTURE).await;
+    assert_eq!(hints(&plain), ["native_or_unknown"], "{plain}");
+}
+
 /// `mov rax,[rsp-0x8]` (48 8b 44 24 f8): an int3 over its SIB byte makes it
 /// `mov rax,[rsp+rcx*8-0x8]`, and rcx holds a value that makes that non-canonical.
 const WIDE_FIXTURE: &str = r#"__attribute__((noinline)) long wide(void) {

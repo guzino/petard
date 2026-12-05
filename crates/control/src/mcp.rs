@@ -517,7 +517,7 @@ pub fn tool_schemas() -> Value {
         },
         {
             "name": "runtime_info",
-            "description": "JIT/dynamic-language hints from maps (executable anon regions) and binary path.",
+            "description": "Language/runtime hints (python, javascript/node, go, luajit, lua, jit_or_anon_executable, native_or_unknown) from the binary path, maps and loaded symbols, with evidence per hint and go_version for Go; lists executable anon (JIT-like) regions.",
             "inputSchema": { "type": "object", "properties": {} }
         },
         {

@@ -551,6 +551,13 @@ impl Resolver {
         self.resolve_str(s)
     }
 
+    /// Whether any loaded module defines the symbol `name` (exact match).
+    pub fn has_symbol(&self, name: &str) -> bool {
+        self.modules
+            .iter()
+            .any(|m| m.info.by_name.contains_key(name))
+    }
+
     pub fn resolve_str(&self, raw: &str) -> Result<u64> {
         let s = raw.trim();
         if s.is_empty() {
