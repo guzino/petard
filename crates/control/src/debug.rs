@@ -83,6 +83,23 @@ pub struct StopReason {
     /// the faulting instruction.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub note: Option<String>,
+    /// Fork, vfork, exec and clone events the target went through since the previous
+    /// stop, oldest first, at most `PROC_EVENTS_PER_STOP` (#485).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub events: Option<Vec<Value>>,
+    /// Events after the first `PROC_EVENTS_PER_STOP` that were counted, not kept.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub events_dropped: Option<u64>,
+}
+
+/// Most process events one stop result carries; later ones only count as dropped.
+const PROC_EVENTS_PER_STOP: usize = 32;
+
+/// Process events absorbed while a target ran, held for its next stop result.
+#[derive(Default)]
+struct ProcEvents {
+    rows: Vec<Value>,
+    dropped: u64,
 }
 
 /// Bounded record of logging-breakpoint hits for one launch or attach (#319): a new
@@ -562,6 +579,9 @@ pub struct DebugSession {
     parked_hit_logs: HashMap<i32, HitLog>,
     /// `CLOCK_MONOTONIC` of the stop being reported and whether it was a held one.
     last_stop_at: (u64, bool),
+    /// Fork/vfork/exec/clone events per target pid, drained into the next stop result.
+    /// Kept outside `TargetSlot` so the exit stop still carries them.
+    proc_events: HashMap<i32, ProcEvents>,
 }
 
 impl DebugSession {
@@ -578,6 +598,7 @@ impl DebugSession {
             previous_hit_log: None,
             parked_hit_logs: HashMap::new(),
             last_stop_at: (0, false),
+            proc_events: HashMap::new(),
         }
     }
 
@@ -634,6 +655,7 @@ impl DebugSession {
             .map(|t| {
                 serde_json::json!({
                     "pid": t.pid.as_raw(),
+                    "parent_pid": parent_pid(t.pid.as_raw()),
                     "binary": t.binary,
                     "args": t.args,
                     "active": Some(t.pid.as_raw()) == self.active_pid,
@@ -857,6 +879,7 @@ impl DebugSession {
         let aslr_fields = launch_env::aslr_report(aslr, persona, persona_pipe.failure());
         let aslr_disabled = aslr_fields.get("aslr_disabled").and_then(Value::as_bool);
         self.symbols.forget_process(raw);
+        self.proc_events.remove(&raw);
         self.targets.insert(
             raw,
             TargetSlot {
@@ -965,6 +988,7 @@ impl DebugSession {
             .map(|p| p.to_string_lossy().to_string())
             .unwrap_or_else(|| format!("pid:{pid}"));
         self.symbols.forget_process(pid);
+        self.proc_events.remove(&pid);
         self.targets.insert(
             pid,
             TargetSlot {
@@ -3341,6 +3365,10 @@ impl DebugSession {
             }
             reason.output = cap.take_new();
         }
+        if let Some(q) = self.proc_events.remove(&pid) {
+            reason.events = (!q.rows.is_empty()).then_some(q.rows);
+            reason.events_dropped = (q.dropped > 0).then_some(q.dropped);
+        }
         reason
     }
 
@@ -3741,6 +3769,7 @@ impl DebugSession {
         self.memory.gone(pid, state, None);
         self.gate.forget(pid);
         self.symbols.forget_process(pid);
+        self.proc_events.remove(&pid);
         self.targets.remove(&pid);
         if self.active_pid == Some(pid) {
             self.active_pid = self.targets.keys().next().copied();
@@ -4325,20 +4354,26 @@ impl DebugSession {
         }
     }
 
-    /// New threads join the task table; forked children are let go.
+    /// New threads join the task table; forked children are let go. Each event except
+    /// VFORK_DONE is recorded for the next stop result (`record_proc_event`).
     fn track_ptrace_event(&mut self, tid: i32, event: i32) {
         let new_task = || ptrace::getevent(Pid::from_raw(tid)).ok().map(|v| v as i32);
         if event == libc::PTRACE_EVENT_CLONE {
-            if let (Some(child), Ok(slot)) = (new_task(), self.active_slot_mut()) {
-                slot.tasks.add_new_thread(child);
+            if let Some(child) = new_task() {
+                if let Ok(slot) = self.active_slot_mut() {
+                    slot.tasks.add_new_thread(child);
+                }
+                self.record_proc_event(tid, "clone", |e| e["new_tid"] = child.into());
             }
         } else if event == libc::PTRACE_EVENT_FORK {
             if let Some(child) = new_task() {
                 self.release_fork_child(child);
+                self.record_proc_event(tid, "fork", |e| e["child_pid"] = child.into());
             }
         } else if event == libc::PTRACE_EVENT_VFORK {
             if let Some(child) = new_task() {
                 self.release_vfork_child(tid, child);
+                self.record_proc_event(tid, "vfork", |e| e["child_pid"] = child.into());
             }
         } else if event == libc::PTRACE_EVENT_VFORK_DONE {
             self.end_vfork(tid);
@@ -4350,7 +4385,48 @@ impl DebugSession {
             if let Ok(slot) = self.active_slot_mut() {
                 slot.vforking.clear();
             }
+            let former_tid = new_task().filter(|&t| t != tid);
+            let path = fs::read_link(format!("/proc/{tid}/exe"))
+                .ok()
+                .map(|p| p.to_string_lossy().into_owned());
+            self.record_proc_event(tid, "exec", |e| {
+                e["path"] = path.into();
+                if let Some(t) = former_tid {
+                    e["former_tid"] = t.into();
+                }
+            });
         }
+    }
+
+    /// Queue `{kind, tid, at, ...}` for the active target's next stop result. `at` labels
+    /// the reporting thread's pc (in libc, just after the syscall); an exec has none,
+    /// since its pc is in the new image the cached symbols do not describe yet.
+    fn record_proc_event(&mut self, tid: i32, kind: &str, fill: impl FnOnce(&mut Value)) {
+        let Some(pid) = self.active_pid else {
+            return;
+        };
+        if self
+            .proc_events
+            .get(&pid)
+            .is_some_and(|q| q.rows.len() >= PROC_EVENTS_PER_STOP)
+        {
+            if let Some(q) = self.proc_events.get_mut(&pid) {
+                q.dropped += 1;
+            }
+            return;
+        }
+        let mut row = serde_json::json!({ "kind": kind, "tid": tid });
+        if kind != "exec" {
+            if let Ok(regs) = read_user_regs(Pid::from_raw(tid)) {
+                let label = self
+                    .regions_and_resolver()
+                    .ok()
+                    .and_then(|(_, resolver)| resolver.label(regs.rip));
+                row["at"] = label.unwrap_or_else(|| format!("0x{:x}", regs.rip)).into();
+            }
+        }
+        fill(&mut row);
+        self.proc_events.entry(pid).or_default().rows.push(row);
     }
 
     /// A vfork child (`vfork`, and `posix_spawn`, which glibc's `system` and `popen`
@@ -5104,6 +5180,17 @@ fn read_wchan(pid: i32, tid: i32) -> Option<String> {
     let wchan = fs::read_to_string(format!("/proc/{pid}/task/{tid}/wchan")).ok()?;
     let wchan = wchan.trim();
     (!wchan.is_empty() && wchan != "0").then(|| wchan.to_string())
+}
+
+/// `/proc/<pid>/stat` field 4 (ppid).
+fn parent_pid(pid: i32) -> Option<i32> {
+    let stat = fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    stat.rsplit_once(')')?
+        .1
+        .split_whitespace()
+        .nth(1)?
+        .parse()
+        .ok()
 }
 
 const PTRACE_GET_SYSCALL_INFO: libc::c_uint = 0x420e;

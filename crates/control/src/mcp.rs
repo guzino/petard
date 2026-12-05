@@ -386,7 +386,7 @@ pub fn tool_schemas() -> Value {
         },
         {
             "name": "continue",
-            "description": "Continue execution until next stop. Steps past a soft-BP hit before re-arming. Returns stop_reason with the stop location (symbol+off (file:line)), watchpoint old/new bytes, and target output printed since the last stop. kind=log_limit means the auto-resume cap for log/conditional hits was reached (no breakpoint fired; breakpoint_id null, no watch): call continue again. Always pass timeout_ms: when it elapses the target is stopped (all threads) and handed back with kind=timeout, tid, timeout_ms, elapsed_ms and thread_summary [{tid, state, pc_location}]; stopped=false (whole target) or unstopped_tids (some threads) means they did not take the stop within 2 s (uninterruptible sleep) and still run; register and memory tools on them fail (ESRCH) until continue {timeout_ms} or stop collects the stop.",
+            "description": "Continue execution until next stop. Steps past a soft-BP hit before re-arming. Returns stop_reason with the stop location (symbol+off (file:line)), watchpoint old/new bytes, and target output printed since the last stop. kind=log_limit means the auto-resume cap for log/conditional hits was reached (no breakpoint fired; breakpoint_id null, no watch): call continue again. Always pass timeout_ms: when it elapses the target is stopped (all threads) and handed back with kind=timeout, tid, timeout_ms, elapsed_ms and thread_summary [{tid, state, pc_location}]; stopped=false (whole target) or unstopped_tids (some threads) means they did not take the stop within 2 s (uninterruptible sleep) and still run; register and memory tools on them fail (ESRCH) until continue {timeout_ms} or stop collects the stop. events lists the fork/vfork/exec/clone events absorbed since the last stop, oldest first: [{kind, tid, at, child_pid (fork, vfork), new_tid (clone), path and former_tid (exec)}]; fork and vfork children were released untraced. At most 32 per stop; events_dropped counts the rest.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -401,7 +401,7 @@ pub fn tool_schemas() -> Value {
         },
         {
             "name": "step",
-            "description": "Single-step one instruction.",
+            "description": "Single-step one instruction. stop_reason carries events like continue.",
             "inputSchema": { "type": "object", "properties": {} }
         },
         {
@@ -725,7 +725,7 @@ pub fn tool_schemas() -> Value {
         },
         {
             "name": "list_targets",
-            "description": "List live debuggee processes in the multi-target session.",
+            "description": "List live debuggee processes in the multi-target session: pid, parent_pid (from /proc/<pid>/stat), binary, args, active, breakpoints.",
             "inputSchema": { "type": "object", "properties": {} }
         },
         {

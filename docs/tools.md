@@ -14,6 +14,17 @@ Same as prior phases. `launch` may keep prior targets (Phase 3). Soft-BP `contin
 
 Forked children are released untraced with the parent's breakpoints removed from their copy. A vfork child (`vfork`, `posix_spawn`, and glibc's `system`/`popen`, which use it) shares the parent's memory until it execs, so software breakpoints are lifted from that shared memory and re-planted when the parent reports `PTRACE_EVENT_VFORK_DONE`. Other threads of the parent run without software breakpoints for that short window, and a software breakpoint set (or stepped off) while a vfork child is live is planted only when the last vfork child execs or exits. Hardware breakpoints and watchpoints are per thread and stay armed in the parent. An `execve` by any thread ends every in-flight vfork (the kernel kills a thread still waiting on its vfork child), so breakpoints set after the exec are planted at once. Launched and attached targets both trace exec (`PTRACE_O_TRACEEXEC`): the exec is absorbed by `continue`, not reported as a SIGTRAP stop.
 
+These events are not silent: the next `continue` or `step` result lists them in `stop_reason.events`, oldest first, also when that stop is the exit. Each row has `kind`, `tid` (the thread that reported it) and `at` (`symbol+off` of that thread's pc, just after the syscall in libc; a hex pc when no symbol covers it):
+
+| `kind` | Extra fields |
+|---|---|
+| `fork` | `child_pid`, released untraced |
+| `vfork` | `child_pid`, released untraced (so its own exec is not reported) |
+| `clone` | `new_tid`, the new thread, which joins the target |
+| `exec` | `path` (`/proc/<pid>/exe` after the exec), `former_tid` when a non-leader thread exec'd; no `at` |
+
+A stop carries at most 32 events; later ones are counted in `events_dropped`. Breakpoints and symbols are not re-resolved on exec (#543).
+
 `continue` takes an optional `timeout_ms` (10 to 600000). Agents should always pass it: without it `continue` waits as long as the target runs, and every other debugger call queues behind it. When the time is up the target gets one SIGSTOP, every thread is stopped (all-stop, breakpoints stay armed) and the call returns `stop_reason.kind = "timeout"` with `tid`, `location`, `timeout_ms`, `elapsed_ms`, `threads` and `thread_summary` (`[{tid, state, pc_location}]` for every thread). A breakpoint or signal that lands at the same moment is reported instead, and the extra SIGSTOP is swallowed on the next resume. If the target does not take the SIGSTOP within 2 s (a task in uninterruptible sleep, e.g. a `vfork` parent), the call returns `kind = "timeout"` with `stopped: false`: the target is still running. If the first stop lands but some threads do not stop within another 2 s, the result lists them in `unstopped_tids` (their `thread_summary` state is the `/proc` state, e.g. `D`). Until those stops are collected, register, step and ptrace tools on the running threads fail with ESRCH. Collect them with `continue {timeout_ms}`, which waits for the outstanding stops (up to `timeout_ms`) and reports `kind = "timeout"` again without resuming, or with `stop`, which waits up to 2 s. `detach` waits up to 2 s too; threads still running then are listed in `detach_pending_tids` and detached at their next stop, with the pending SIGSTOP dropped. When logged or false-condition hits were auto-resumed before the timeout, `logged.cap` is `"timeout"`; whichever of `timeout_ms` and the 120 s logging cap is smaller ends the call.
 
 ```json
@@ -240,6 +251,8 @@ A data watchpoint stop's `watch.addr_location` falls back to this summary when t
 ## list_targets / select_target / list_threads
 
 Multi-process session and `/proc` Thread IR nodes.
+
+`list_targets` rows are `{pid, parent_pid, binary, args, active, breakpoints}`. `parent_pid` is field 4 of `/proc/<pid>/stat` (`null` once it cannot be read): `petard-control` for a launched target, the real parent for an attached one.
 
 Each `list_threads` entry shows where the thread is and why it is not making progress:
 
