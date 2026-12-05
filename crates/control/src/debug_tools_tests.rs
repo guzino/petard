@@ -3254,3 +3254,188 @@ async fn disassemble_masks_breakpoints_and_annotates_symbols_and_lines() {
     assert_eq!(rows[2]["pc"], true, "two instructions in: {lead_in}");
     assert!(crate::mcp::is_debugger_tool("disassemble"), "lease-gated");
 }
+
+/// Runs `cmd args` in `dir`; false when it fails (a toolchain without that option).
+fn try_run(dir: &Path, cmd: &str, args: &[&str]) -> bool {
+    std::process::Command::new(cmd)
+        .args(args)
+        .current_dir(dir)
+        .status()
+        .unwrap_or_else(|e| panic!("{cmd}: {e}"))
+        .success()
+}
+
+/// How `bin`'s `.debug_info` is stored: (section name, compression format).
+fn debug_info_storage(bin: &Path) -> (String, object::CompressionFormat) {
+    use object::{Object, ObjectSection};
+    let data = std::fs::read(bin).unwrap();
+    let file = object::File::parse(&*data).unwrap();
+    let section = file.section_by_name(".debug_info").expect(".debug_info");
+    let format = section.compressed_file_range().unwrap().format;
+    (section.name().unwrap().to_string(), format)
+}
+
+/// A session over `base/workspace` with its own review store, so no breakpoint or target
+/// carries over from an earlier launch.
+fn fresh_state(base: &Path, name: &str) -> Arc<Mutex<AppState>> {
+    let review = base.join(format!("review-{name}"));
+    Arc::new(Mutex::new(AppState::new(base.join("workspace"), review)))
+}
+
+/// What the agent sees of the fixture's DWARF, without runtime addresses: `fixture.c:N`,
+/// the backtrace at that line, the locals of leaf and main, and `struct pair`.
+async fn dwarf_view(base: &Path, root: &Path, bin: &str) -> Value {
+    let state = &fresh_state(base, bin);
+    let cwd = root.display().to_string();
+    tool(state, "launch", json!({ "binary": bin, "cwd": cwd })).await;
+    let at = format!("fixture.c:{LEAF_LINE}");
+    let found = tool(state, "lookup_symbol", json!({ "query": at })).await;
+    let loc = &found["location"];
+    tool(state, "set_breakpoint", json!({ "addr": at })).await;
+    let stop = cont(state).await;
+    assert_eq!(stop["stop_reason"]["kind"], "breakpoint", "{bin}: {stop}");
+    let bt = tool(state, "backtrace", json!({ "detail": true })).await;
+    let frames: Vec<&Value> = bt["frames"].as_array().unwrap()[..3]
+        .iter()
+        .map(|f| &f["label"])
+        .collect();
+    let rows = |out: &Value, keys: &[&str]| -> Vec<Value> {
+        let rows = out["vars"].as_array().or(out["members"].as_array());
+        let rows = rows.unwrap_or_else(|| panic!("{bin}: {out}"));
+        let row = |r: &Value| keys.iter().map(|k| r[*k].clone()).collect::<Value>();
+        rows.iter().map(row).collect()
+    };
+    let leaf = tool(state, "frame_locals", json!({ "detail": true })).await;
+    let main = tool(state, "frame_locals", json!({ "frame": 2, "detail": true })).await;
+    let pair = tool(
+        state,
+        "type_layout",
+        json!({ "type": "pair", "addr": "g_pair", "detail": true }),
+    )
+    .await;
+    tool(state, "stop", json!({})).await;
+    json!({
+        "lookup": [loc["symbol"], loc["offset"], loc["line"]],
+        "frames": frames,
+        // leaf's `p` points into the stack, which moves between runs: no values.
+        "leaf": [leaf["function"], rows(&leaf, &["name", "type", "role"])],
+        "main": [main["function"], rows(&main, &["name", "type", "role", "value"])],
+        "pair": [pair["size"], rows(&pair, &["name", "offset", "type", "value"])],
+    })
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn compressed_dwarf_reads_like_plain_dwarf() {
+    // #432: SHF_COMPRESSED (zlib, zstd) and GNU .zdebug_* DWARF give the same lines,
+    // locals and types as plain DWARF; a binary without DWARF says so.
+    use object::CompressionFormat::{None as Plain, Zlib, Zstandard};
+    let _serial = crate::tracer::TEST_SERIAL.lock().await;
+    let base = scratch("debug-compressed-dwarf");
+    let workspace = base.join("workspace");
+    let root = workspace.join("projects").join("p1");
+    std::fs::create_dir_all(&root).unwrap();
+    build_fixture(&root);
+    let gcc = |out: &str, gz: &str| {
+        let args = [
+            "-O0",
+            "-g",
+            gz,
+            "-fno-omit-frame-pointer",
+            "-o",
+            out,
+            "fixture.c",
+        ];
+        try_run(&root, "gcc", &args)
+    };
+    let objcopy = |mode: &str, out: &str| try_run(&root, "objcopy", &[mode, "fixture", out]);
+    let mut variants = vec![("fixture", ".debug_info", Plain)];
+    assert!(gcc("gz_zlib", "-gz=zlib"), "gcc -gz=zlib");
+    variants.push(("gz_zlib", ".debug_info", Zlib));
+    assert!(objcopy("--compress-debug-sections", "objcopy_zlib"));
+    variants.push(("objcopy_zlib", ".debug_info", Zlib));
+    if gcc("gz_zstd", "-gz=zstd") {
+        variants.push(("gz_zstd", ".debug_info", Zstandard));
+    } else {
+        eprintln!("skipping gcc -gz=zstd: this gcc cannot write zstd DWARF");
+    }
+    if objcopy("--compress-debug-sections=zstd", "objcopy_zstd") {
+        variants.push(("objcopy_zstd", ".debug_info", Zstandard));
+    } else {
+        eprintln!("skipping objcopy zstd: this objcopy cannot write zstd DWARF");
+    }
+    if objcopy("--compress-debug-sections=zlib-gnu", "zdebug") {
+        variants.push(("zdebug", ".zdebug_info", Zlib));
+    } else {
+        eprintln!("skipping .zdebug_*: this objcopy cannot write zlib-gnu");
+    }
+
+    let plain = dwarf_view(&base, &root, "fixture").await;
+    assert_eq!(plain["lookup"][0], "leaf", "{plain}");
+    assert_eq!(plain["lookup"][2], LEAF_LINE, "{plain}");
+    assert_eq!(
+        plain["main"][1][0],
+        json!(["x", "int", "local", "41"]),
+        "{plain}"
+    );
+    assert_eq!(plain["pair"][0], 24, "{plain}");
+    for (bin, section, format) in &variants {
+        assert_eq!(
+            debug_info_storage(&root.join(bin)),
+            (section.to_string(), *format),
+            "{bin}"
+        );
+        let view = dwarf_view(&base, &root, bin).await;
+        assert_eq!(view, plain, "{bin} reads like plain DWARF");
+    }
+
+    // A file:line that resolves nowhere says why instead of returning a bare empty search.
+    let cwd = root.display().to_string();
+    let state = fresh_state(&base, "missing-line");
+    tool(&state, "launch", json!({ "binary": "gz_zlib", "cwd": cwd })).await;
+    let missing = tool(
+        &state,
+        "lookup_symbol",
+        json!({ "query": "nosuchfile.c:3" }),
+    )
+    .await;
+    assert_eq!(missing["matches"], json!([]), "{missing}");
+    let note = text(&missing["note"]);
+    assert!(note.starts_with("no code for nosuchfile.c:3"), "{missing}");
+    tool(&state, "stop", json!({})).await;
+
+    // Without DWARF every DWARF tool names the cause.
+    assert!(objcopy("--strip-debug", "stripped"));
+    let state = fresh_state(&base, "stripped");
+    tool(
+        &state,
+        "launch",
+        json!({ "binary": "stripped", "cwd": cwd }),
+    )
+    .await;
+    let by_line = tool(
+        &state,
+        "lookup_symbol",
+        json!({ "query": format!("fixture.c:{LEAF_LINE}") }),
+    )
+    .await;
+    let note = text(&by_line["note"]);
+    assert!(
+        note.contains("/p1/stripped: no .debug_line section (stripped or built without -g)"),
+        "{by_line}"
+    );
+    tool(&state, "set_breakpoint", json!({ "addr": "leaf" })).await;
+    let stop = cont(&state).await;
+    assert_eq!(stop["stop_reason"]["kind"], "breakpoint", "{stop}");
+    let locals = tool(&state, "frame_locals", json!({})).await;
+    assert!(
+        text(&locals["note"]).contains("/p1/stripped has no DWARF (no .debug_info section"),
+        "{locals}"
+    );
+    let layout = call_tool("type_layout", json!({ "type": "pair" }), &state).await;
+    let err = format!("{:#}", layout.unwrap_err());
+    assert!(
+        err.contains("has no DWARF (no .debug_info section"),
+        "{err}"
+    );
+    tool(&state, "stop", json!({})).await;
+}
