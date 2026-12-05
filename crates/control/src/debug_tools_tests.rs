@@ -2821,9 +2821,10 @@ async fn addr_info_classifies_globals_heap_stacks_guards_and_null() {
     tool(&state, "stop", json!({})).await;
 }
 
-/// Two threads on 256 KiB halves of one mmap with unrelated memory above them (one VMA),
-/// a third on a 64 KiB malloc'd stack inside [heap], and a perf map the target wrote
-/// with stale entries over an unmapped address and a live heap chunk.
+/// Two threads on the middle 256 KiB slices of one mmap with unrelated memory below and
+/// above them (one VMA), a third on a 64 KiB malloc'd stack inside [heap], a fourth on a
+/// default glibc stack, and a perf map the target wrote with stale entries over an
+/// unmapped address and a live heap chunk.
 const ADDR_INFO_STACKS_FIXTURE: &str = r#"#include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -2831,14 +2832,17 @@ const ADDR_INFO_STACKS_FIXTURE: &str = r#"#include <pthread.h>
 #include <unistd.h>
 #define SLICE (256 * 1024)
 #define HEAP_STACK 65536
-char *pair;
+char *under, *pair;
 char *heap_before, *heap_stack, *heap_after;
-void *locals[3];
+void *locals[4];
+void *selfs[4];
+void *main_self;
 pthread_barrier_t bar;
 __attribute__((noinline)) void ready(void) {}
 void *parked(void *arg) {
     volatile int local = 1;
     locals[(long)arg] = (void *)&local;
+    selfs[(long)arg] = (void *)pthread_self();
     pthread_barrier_wait(&bar);
     pthread_barrier_wait(&bar);
     return NULL;
@@ -2850,24 +2854,27 @@ static void start(pthread_t *t, void *stack, size_t size, long slot) {
     pthread_create(t, &a, parked, (void *)slot);
 }
 int main(void) {
+    main_self = (void *)pthread_self();
     heap_before = malloc(64);
     heap_stack = malloc(HEAP_STACK);
     heap_after = malloc(64);
-    pair = mmap(NULL, 3 * SLICE, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    under = mmap(NULL, 4 * SLICE, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    pair = under + SLICE;
     char path[64];
     snprintf(path, sizeof path, "/tmp/perf-%d.map", getpid());
     FILE *f = fopen(path, "w");
     fprintf(f, "100000 1000 stale_unmapped\n%lx 40 stale_heap\n", (unsigned long)heap_before);
     fclose(f);
-    pthread_barrier_init(&bar, NULL, 4);
-    pthread_t t[3];
+    pthread_barrier_init(&bar, NULL, 5);
+    pthread_t t[4];
     start(&t[0], pair, SLICE, 0);
     start(&t[1], pair + SLICE, SLICE, 1);
     start(&t[2], heap_stack, HEAP_STACK, 2);
+    pthread_create(&t[3], NULL, parked, (void *)3);
     pthread_barrier_wait(&bar);
     ready();
     pthread_barrier_wait(&bar);
-    for (int i = 0; i < 3; i++) pthread_join(t[i], NULL);
+    for (int i = 0; i < 4; i++) pthread_join(t[i], NULL);
     unlink(path);
     return 0;
 }
@@ -2901,6 +2908,60 @@ async fn addr_info_bounds_thread_stacks_by_their_tcb_and_ignores_stale_perf_maps
     let extra = addr_info(&state, json!(pair + 2 * 256 * 1024 + 0x100)).await;
     assert_eq!(extra["class"], "anon", "{extra}");
     assert!(extra["thread_stack_of"].is_null(), "{extra}");
+
+    // #538: so is the unrelated slice merged below them (one slice below the lower TCB).
+    let under = addr_info(&state, json!(pair - 256 * 1024 + 0x100)).await;
+    assert_eq!(under["class"], "anon", "{under}");
+    assert!(under["thread_stack_of"].is_null(), "{under}");
+    // The top of the lower slice is that thread's TCB, not the stack of the one above.
+    let tcb0 = read_u64_at(&state, "selfs").await;
+    assert!(tcb0 > pair && tcb0 < pair + 256 * 1024, "{tcb0:#x}");
+    let top = addr_info(&state, json!(pair + 256 * 1024 - 0x10)).await;
+    assert_eq!(top["class"], "tcb", "{top}");
+    assert_eq!(top["tcb_of"].as_i64(), Some(owners[0]), "{top}");
+    assert!(top["thread_stack_of"].is_null(), "{top}");
+    let upper = addr_info(&state, json!(pair + 256 * 1024 + 0x100)).await;
+    assert_eq!(
+        upper["thread_stack_of"].as_i64(),
+        Some(owners[1]),
+        "{upper}"
+    );
+    // From fs_base up, at the top of a default stack mapping: that thread's TCB, from
+    // its first to its last byte.
+    let tcb_size = read_u64_at(&state, "libc.so.6!_thread_db_sizeof_pthread").await & 0xffff_ffff;
+    let local = read_u64_at(&state, "locals+24").await;
+    let default_owner = addr_info(&state, json!(local)).await["thread_stack_of"].as_i64();
+    let tcb3 = read_u64_at(&state, "selfs+24").await;
+    for at in [0, 0x10, tcb_size - 1] {
+        let tcb = addr_info(&state, json!(tcb3 + at)).await;
+        assert_eq!(tcb["class"], "tcb", "{tcb}");
+        assert_eq!(tcb["tcb_of"].as_i64(), default_owner, "{tcb}");
+        assert_eq!(
+            text(&tcb["summary"]),
+            format!(
+                "TCB of thread {} (fs_base+0x{at:x})",
+                default_owner.unwrap()
+            ),
+            "{tcb}"
+        );
+    }
+    let at_fs_base = addr_info(&state, json!(tcb0)).await;
+    assert_eq!(
+        at_fs_base["tcb_of"].as_i64(),
+        Some(owners[0]),
+        "{at_fs_base}"
+    );
+    // The main thread's sp is in [stack]; its TCB is elsewhere and still named.
+    let main_tcb = read_u64_at(&state, "main_self").await;
+    for at in [0, 0x10] {
+        let tcb = addr_info(&state, json!(main_tcb + at)).await;
+        assert_eq!(tcb["tcb_of"].as_i64(), Some(pid), "{tcb}");
+        assert!(
+            text(&tcb["summary"]).contains(&format!("TCB of thread {pid} (fs_base+0x{at:x})")),
+            "{tcb}"
+        );
+        assert!(tcb["near_thread_stack"].is_null(), "{tcb}");
+    }
 
     // A stack in a malloc'd buffer names its thread; the heap around it does not.
     let local = read_u64_at(&state, "locals+16").await;
