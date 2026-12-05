@@ -59,6 +59,8 @@ Empty arguments. Returns language/runtime hints from the binary path, maps and l
 
 `evidence` maps each hint to what matched, e.g. `{"go": "symbols runtime.main and runtime.goexit", "lua": "symbol lua_newstate"}`.
 
+`perf_map` is `{path, entries, bytes}` when the target has a perf map (see [lookup_symbol](#lookup_symbol)), else `null`; each `jit_regions` row carries `perf_map_entries`, the entries starting in it. Without a perf map, executable anonymous regions add a note naming the switches that make each runtime write one.
+
 ## evaluate
 
 ```json
@@ -98,6 +100,8 @@ An address returns `location` with its `symbol`, `offset` and file:line. Address
 C++ (Itanium) names are demangled everywhere: labels, `backtrace`, `disassemble` and `lookup_symbol` show `ns::Widget::poke(int)`, not `_ZN2ns6Widget4pokeEi`. Any address field accepts a C++ function by its full signature (`ns::Widget::poke(int)`), its mangled name, or its name without parameters (`ns::Widget::poke`). When that name is overloaded (`ns::f(int)` and `ns::f(char const*)`), `ns::f` fails and lists the signatures; pass one of them or the mangled name. A signature at two addresses (the deleting `D0` and complete `D1` destructor are both `ns::Widget::~Widget()`) fails the same way and lists the mangled names; constructor and destructor aliases at one address (`C1`/`C2`, `D1`/`D2`) resolve by either mangled name. Compiler clones (`ns::checked(int) [clone .cold]`) resolve by their full or mangled name only, so `ns::checked` still means the function. An offset is split off only when a number follows the last `+`/`-`, so `operator+`, `operator-=` and `operator->` stay names and `operator+(A const&, A const&)+0x8` is offset 8. Search matches demangled and mangled names; search rows and `location` carry `mangled` when the symbol was mangled.
 
 PLT stubs (`.plt`, `.plt.sec`, `.plt.got`) carry `name@plt` symbols, so a call through the PLT reads `target: "0x... <fork@plt>"`, `lookup_symbol fork@plt` resolves the stub, and a pc inside it is labelled `fork@plt+0x4`. A bare `fork` still means the library function, never the stub.
+
+JIT code outside every mapped file is named from the target's perf map, `/tmp/perf-<pid>.map` in the target's mount namespace (lines `START SIZE name`, hex, as written by `PYTHONPERFSUPPORT=1`, `node --perf-basic-prof`, LuaJIT with `LUAJIT_USE_PERFTOOLS` or HotSpot `jcmd <pid> Compiler.perfmap`). Labels, stop locations, `backtrace`, `disassemble` and `lookup_symbol` then show `jit_answer+0x1` with `module: "[perf-map]"`, and any address field accepts `perf-map!jit_answer` (a bare `jit_answer` also resolves when no module defines it). The file is re-read only when its size or mtime changes, from where the last read stopped, so entries appended while the target runs are named at the next stop. A later line replaces earlier ones it overlaps. The file is written by the target, so it is used for names only: at most 64 MiB and 1 M entries are read, malformed lines are skipped, names are cut to 256 characters with control characters shown as `?`, and a symlink or non-regular file is ignored.
 
 ## maps / snapshot_ir / snapshot_ir_delta / project
 

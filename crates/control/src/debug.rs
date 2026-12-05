@@ -1874,7 +1874,7 @@ impl DebugSession {
         let pid = slot.pid.as_raw();
         let binary = slot.binary.clone();
         let regions = memory::read_regions(pid)?;
-        Ok(self.symbols.resolver(&regions, binary.as_deref()))
+        Ok(self.symbols.resolver(pid, &regions, binary.as_deref()))
     }
 
     /// Address argument → runtime address: an integer, or a string holding a number,
@@ -2775,6 +2775,9 @@ impl DebugSession {
                     "end_hex": format!("0x{:x}", m.end),
                     "perms": m.perms,
                     "path": m.path,
+                    "perf_map_entries": resolver
+                        .as_ref()
+                        .map_or(0, |r| r.perf_map_entries_in(m.start, m.end)),
                 });
                 if luajit && m.perms.starts_with("r-x") {
                     region["tag"] = "luajit_mcode_candidate".into();
@@ -2782,6 +2785,16 @@ impl DebugSession {
                 region
             })
             .collect();
+        let perf_map = resolver.as_ref().and_then(|r| r.perf_map_summary());
+        let mut notes = vec![
+            "Executable anonymous maps often hold JIT/dynamic code",
+            "Software breakpoints in JIT regions can be invalidated on recompile; prefer hardware breakpoints or re-plant after codegen",
+        ];
+        if perf_map.is_none() && !jit_regions.is_empty() {
+            notes.push(
+                "No /tmp/perf-<pid>.map names this JIT code; enable one with PYTHONPERFSUPPORT=1 or python -X perf, node --perf-basic-prof, LuaJIT built with XCFLAGS=-DLUAJIT_USE_PERFTOOLS, or HotSpot jcmd <pid> Compiler.perfmap",
+            );
+        }
         let process_id = self.ir.process_node_id();
         if let Some(ref pid_node) = process_id {
             self.ir
@@ -2801,10 +2814,8 @@ impl DebugSession {
             "evidence": evidence,
             "jit_like_executable_anon": jit_regions.len(),
             "jit_regions": jit_regions,
-            "notes": [
-                "Executable anonymous maps often hold JIT/dynamic code",
-                "Software breakpoints in JIT regions can be invalidated on recompile; prefer hardware breakpoints or re-plant after codegen",
-            ],
+            "perf_map": perf_map,
+            "notes": notes,
         });
         if let Some(v) = go_version {
             out["go_version"] = v.into();
