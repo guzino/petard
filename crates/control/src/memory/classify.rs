@@ -120,6 +120,10 @@ pub fn classify(
         let module = loc.module.rsplit('/').next().unwrap_or(&loc.module);
         out.class = "module";
         out.summary = match (&section, &loc.symbol) {
+            _ if loc.module == crate::symbols::PERF_MAP_MODULE => {
+                out.class = "jit";
+                format!("jit code {}", loc.label())
+            }
             (Some(s), Some(_)) => format!("{module} {s} {}", loc.label()),
             (Some(s), None) => format!("{module} {s} +0x{:x}", loc.offset),
             (None, _) => loc.label(),

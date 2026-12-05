@@ -59,6 +59,8 @@ Empty arguments. Returns language/runtime hints from the binary path, maps and l
 
 `evidence` maps each hint to what matched, e.g. `{"go": "symbols runtime.main and runtime.goexit", "lua": "symbol lua_newstate"}`.
 
+`perf_map` is `{path, entries, bytes, truncated}` when the target has a perf map (see [lookup_symbol](#lookup_symbol)), else `null`; each `jit_regions` row carries `perf_map_entries`, the entries starting in it. Without a perf map, executable anonymous regions add a note naming the switches that make each runtime write one.
+
 ## evaluate
 
 ```json
@@ -99,6 +101,8 @@ C++ (Itanium) names are demangled everywhere: labels, `backtrace`, `disassemble`
 
 PLT stubs (`.plt`, `.plt.sec`, `.plt.got`) carry `name@plt` symbols, so a call through the PLT reads `target: "0x... <fork@plt>"`, `lookup_symbol fork@plt` resolves the stub, and a pc inside it is labelled `fork@plt+0x4`. A bare `fork` still means the library function, never the stub.
 
+JIT code outside every mapped file is named from the target's perf map, `/tmp/perf-<pid>.map` in the target's mount namespace (lines `START SIZE name`, hex, as written by `PYTHONPERFSUPPORT=1`, `node --perf-basic-prof`, LuaJIT with `LUAJIT_USE_PERFTOOLS` or HotSpot `jcmd <pid> Compiler.perfmap`). The file is written by the target, so its names are marked and never stand in for real symbols: labels in stop locations, `set_breakpoint`, `backtrace` and `lookup_symbol` read `jit_answer+0x1 [perf-map]`, and `location.module` is `"[perf-map]"`. Only the explicit `perf-map!jit_answer` resolves a perf map name (a bare `jit_answer` does not), the most recently added entry wins when a name repeats, and an entry that lies inside a mapped file is refused. Search rows list perf map entries as `perf-map!name`. Breakpoints in perf map code skip the instruction-boundary check (`boundary_check: "skipped: ..."`). The file is re-read when its size or mtime changes: from where the last read stopped when it only grew (appended entries are named at the next stop), from the start when it was replaced or rewritten in place. A later line replaces earlier ones it overlaps. Bounds: at most 64 MiB and 1 M entries are read (`runtime_info` then reports `perf_map.truncated: true`), malformed lines are skipped, names are cut to 256 characters with control characters shown as `?` and Unicode format characters (bidi overrides, zero-width marks) removed, and a symlink or non-regular file is ignored.
+
 ## addr_info
 
 ```json
@@ -118,7 +122,7 @@ The owning thread of a stack address is the traced thread with the greatest sp a
 | `no_access` | other `---p` anonymous mappings |
 | `shared_anon` | `shared anon rw-s +0x10` (MAP_SHARED anonymous, `/dev/zero (deleted)` in maps) |
 | `sysv_shm` / `memfd` | `SysV shm key 0x0000162e +0x10`, `memfd:ring +0x10` |
-| `jit` | anonymous executable mappings |
+| `jit` | anonymous executable mappings; `jit code py::f+0x10 [perf-map]` when the perf map names it |
 | `anon`, `special`, `file` | other anonymous, `[vdso]`-style and non-ELF file mappings (no file offset for `(deleted)` files) |
 | `null_page` / `unmapped` | `null page (NULL+0x8)` below 0x10000; any other address outside every mapping |
 
