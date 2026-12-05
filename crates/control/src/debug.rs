@@ -1303,7 +1303,7 @@ impl DebugSession {
             .ok_or_else(|| anyhow!("no mapped ELF module for the target"))?;
         let (resolved, size, members) = crate::symbols::type_layout(&path, name, depth)?;
         let total = members.len();
-        let wanted = NameFilter::new(fields, members.iter().map(|m| m.name.as_str()));
+        let wanted = NameFilter::new(fields, members.iter().map(|m| m.name.as_str()), true);
         let tid = self.current_tid().ok();
         let members: Vec<Value> = members
             .into_iter()
@@ -1922,8 +1922,8 @@ impl DebugSession {
     ///
     /// Frame-base and stack-slot variables work in every frame; a variable held in a
     /// register is read only in frame 0, since callee-saved registers are not unwound.
-    /// `names` keeps only matching variables: an exact name if one matches, else names
-    /// containing it, case ignored (#478).
+    /// `names` keeps only these variables: the exact name if one matches, else names
+    /// containing it (case ignored) (#478).
     pub fn frame_locals(
         &mut self,
         frame: usize,
@@ -2025,7 +2025,7 @@ impl DebugSession {
             }
             crate::symbols::FrameBaseRule::Unknown => None,
         };
-        let wanted = NameFilter::new(names, scope.vars.iter().map(|v| v.name.as_str()));
+        let wanted = NameFilter::new(names, scope.vars.iter().map(|v| v.name.as_str()), false);
         let total = scope.vars.len();
         let vars: Vec<Value> = scope
             .vars
@@ -4192,28 +4192,46 @@ fn encode_field_value(value: &Value, kind: ScalarKind, size: u64) -> Result<Vec<
 const PROLOGUE_NOTE: &str = "in prologue: not stored yet";
 
 /// The `frame_locals` `names` / `type_layout` `fields` filter (#478), one rule per entry:
-/// an entry that equals some name exactly (case-sensitive; for a dotted member path, the
-/// whole path or its last component) keeps only those exact names, so `L` does not also
-/// pick `val` and `loop`. Any other entry keeps names containing it, case ignored.
+/// an entry that equals some name exactly (case-sensitive) keeps only those exact names,
+/// so `L` does not also pick `val` and `loop`. Any other entry keeps names containing it,
+/// case ignored. With `paths` (`type_layout` member paths like `hdr.a`), the whole path or
+/// its last component counts as exact, and an exact parent also keeps its `parent.*`
+/// descendants, so `hdr` at depth 1 lists `hdr` and `hdr.a`, `hdr.b`, ...
 struct NameFilter {
     /// Each entry with whether it matched a name exactly, and its lowercase form.
     entries: Vec<(String, bool, String)>,
+    paths: bool,
 }
 
 impl NameFilter {
-    fn new<'a>(wanted: &[String], names: impl Iterator<Item = &'a str> + Clone) -> Self {
+    fn new<'a>(
+        wanted: &[String],
+        names: impl Iterator<Item = &'a str> + Clone,
+        paths: bool,
+    ) -> Self {
         let entries = wanted
             .iter()
             .map(|w| {
-                let exact = names.clone().any(|n| Self::exact(n, w));
+                let exact = names.clone().any(|n| Self::same(n, w, paths));
                 (w.clone(), exact, w.to_lowercase())
             })
             .collect();
-        Self { entries }
+        Self { entries, paths }
     }
 
-    fn exact(name: &str, entry: &str) -> bool {
-        name == entry || name.rsplit('.').next() == Some(entry)
+    /// `name` is `entry`; for a member path, also when its last component is.
+    fn same(name: &str, entry: &str, paths: bool) -> bool {
+        name == entry || (paths && name.rsplit('.').next() == Some(entry))
+    }
+
+    /// `name` or, for a member path, one of its parent paths is exactly `entry`.
+    fn exact(&self, name: &str, entry: &str) -> bool {
+        if !self.paths {
+            return name == entry;
+        }
+        let ends = name.match_indices('.').map(|(i, _)| i);
+        ends.chain([name.len()])
+            .any(|end| Self::same(&name[..end], entry, true))
     }
 
     fn is_empty(&self) -> bool {
@@ -4225,7 +4243,7 @@ impl NameFilter {
         self.is_empty()
             || self.entries.iter().any(|(w, exact, lw)| {
                 if *exact {
-                    Self::exact(name, w)
+                    self.exact(name, w)
                 } else {
                     lower.contains(lw.as_str())
                 }
