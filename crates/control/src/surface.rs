@@ -1786,7 +1786,7 @@ mod tests {
                 .as_i64()
                 .unwrap() as i32;
             pid_tx.send(pid).unwrap();
-            let out = app.session.cont().map_err(|e| e.to_string());
+            let out = app.session.cont(None).map_err(|e| e.to_string());
             drop(app);
             let _ = done_tx.send(out);
             let _ = finish_rx.recv_timeout(Duration::from_secs(10));
