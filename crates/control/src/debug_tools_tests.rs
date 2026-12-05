@@ -1197,6 +1197,88 @@ async fn breakpoints_and_steps_in_worker_threads_then_clean_exit() {
     );
 }
 
+const SPAWNER_FIXTURE: &str = r#"#include <stdio.h>
+#include <stdlib.h>
+volatile int ticks;
+__attribute__((noinline)) void tick(int i) {
+    ticks += i;
+}
+int main(void) {
+    int ok = 0;
+    for (int i = 0; i < 3; i++) {
+        tick(i);
+        /* glibc runs system() through posix_spawn: a CLONE_VM|CLONE_VFORK child. */
+        if (system("exit 7") == 7 << 8) {
+            ok++;
+        }
+    }
+    printf("ok=%d\n", ok);
+    return 0;
+}
+"#;
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn breakpoints_survive_system_and_posix_spawn_vfork_children() {
+    let _serial = crate::tracer::TEST_SERIAL.lock().await;
+    let (state, _root) = pthread_state("debug-vfork", "spawner", SPAWNER_FIXTURE).await;
+    tool(&state, "launch", json!({ "binary": "spawner" })).await;
+    tool(&state, "set_breakpoint", json!({ "addr": "tick" })).await;
+
+    // Before the fix the vfork child's "restore original bytes" wrote into the shared
+    // memory, so every hit after the first system() call was lost.
+    for hit in 0..3 {
+        let stop = cont(&state).await;
+        assert_eq!(
+            stop["stop_reason"]["kind"], "breakpoint",
+            "hit {hit}: {stop}"
+        );
+        assert!(
+            text(&stop["stop_reason"]["location"]).starts_with("tick"),
+            "hit {hit}: {stop}"
+        );
+    }
+    let exit = cont(&state).await;
+    assert_eq!(exit["stop_reason"]["kind"], "exited", "{exit}");
+    assert_eq!(exit["stop_reason"]["exit_code"], 0);
+    // The children ran free of int3 and returned their status every time.
+    assert_eq!(exit["stop_reason"]["output"]["stdout"]["text"], "ok=3\n");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn attach_to_a_running_descendant_then_detach_leaves_it_running() {
+    let _serial = crate::tracer::TEST_SERIAL.lock().await;
+    let (state, root) = pthread_state("debug-attach", "spawner", SPAWNER_FIXTURE).await;
+    // A descendant of this process, so Yama ptrace_scope=1 allows the attach.
+    let mut child = std::process::Command::new("sleep")
+        .arg("30")
+        .current_dir(&root)
+        .spawn()
+        .expect("spawn sleep");
+    let pid = child.id() as i64;
+    let attached = tool(&state, "attach", json!({ "pid": pid })).await;
+    assert_eq!(attached["pid"].as_i64(), Some(pid), "{attached}");
+    let threads = tool(&state, "list_threads", json!({})).await;
+    assert_eq!(threads["current_tid"].as_i64(), Some(pid), "{threads}");
+    tool(&state, "detach", json!({})).await;
+    assert!(
+        child.try_wait().expect("try_wait").is_none(),
+        "detach must leave the process running"
+    );
+    let _ = child.kill();
+    let _ = child.wait();
+
+    // pid 1 is never a descendant: the refusal names the cause and the remedy.
+    let refused = call_tool("attach", json!({ "pid": 1 }), &state).await;
+    let err = format!("{:#}", refused.expect_err("attach to pid 1 must fail"));
+    assert!(
+        !err.contains("EPERM")
+            || (err.contains("ptrace attach 1:")
+                && err.contains("ptrace_scope=")
+                && err.contains("launch")),
+        "EPERM must explain Yama and point to launch: {err}"
+    );
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn list_threads_reports_blocking_syscalls_in_a_deadlock() {
     let _serial = crate::tracer::TEST_SERIAL.lock().await;
@@ -3692,4 +3774,303 @@ async fn disassemble_masks_breakpoints_and_annotates_symbols_and_lines() {
     assert_eq!(lead_in["addr_hex"], dis["addr_hex"], "{lead_in}");
     assert_eq!(rows[2]["pc"], true, "two instructions in: {lead_in}");
     assert!(crate::mcp::is_debugger_tool("disassemble"), "lease-gated");
+}
+/// vfork from a non-leader thread: the child runs `tick` (a breakpointed function)
+/// while the parent thread is suspended; the child must not trap.
+const VFORK_THREAD_FIXTURE: &str = r#"#include <stdio.h>
+#include <stdlib.h>
+#include <unistd.h>
+#include <pthread.h>
+#include <sys/wait.h>
+volatile int ticks;
+__attribute__((noinline)) void tick(int i) { ticks += i; }
+static int ok;
+static void *worker(void *arg) {
+    (void)arg;
+    for (int i = 0; i < 5; i++) {
+        pid_t p = vfork();
+        if (p == 0) { tick(100); _exit(3); }
+        int st = 0;
+        waitpid(p, &st, 0);
+        if (WIFEXITED(st) && WEXITSTATUS(st) == 3) ok++; else printf("child st=%x sig=%d\n", st, WIFSIGNALED(st) ? WTERMSIG(st) : -1);
+    }
+    for (int i = 0; i < 3; i++) {
+        if (system("exit 7") == 7 << 8) ok++;
+    }
+    return NULL;
+}
+int main(void) {
+    pthread_t t;
+    pthread_create(&t, NULL, worker, NULL);
+    pthread_join(t, NULL);
+    for (int i = 0; i < 3; i++) tick(i);
+    printf("ok=%d\n", ok);
+    return 0;
+}
+"#;
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn vfork_from_second_thread_child_runs_bp_code() {
+    let _serial = crate::tracer::TEST_SERIAL.lock().await;
+    let (state, _root) = pthread_state("vfork-thr", "vt", VFORK_THREAD_FIXTURE).await;
+    tool(&state, "launch", json!({ "binary": "vt" })).await;
+    tool(&state, "set_breakpoint", json!({ "addr": "tick" })).await;
+    for hit in 0..3 {
+        let stop = cont(&state).await;
+        assert_eq!(
+            stop["stop_reason"]["kind"], "breakpoint",
+            "hit {hit}: {stop}"
+        );
+    }
+    let exit = cont(&state).await;
+    assert_eq!(exit["stop_reason"]["kind"], "exited", "{exit}");
+    assert_eq!(
+        exit["stop_reason"]["output"]["stdout"]["text"], "ok=8\n",
+        "{exit}"
+    );
+}
+
+/// Another thread keeps stopping at `tick` while vfork children spin in `child_fn`:
+/// re-arming must never plant int3 into memory a vfork child shares.
+const VFORK_RACE_FIXTURE: &str = r#"#include <stdio.h>
+#include <stdlib.h>
+#include <unistd.h>
+#include <time.h>
+#include <pthread.h>
+#include <signal.h>
+#include <sys/wait.h>
+volatile int ticks, cf;
+volatile int done;
+__attribute__((noinline)) void tick(int i) { ticks += i; }
+__attribute__((noinline)) void child_fn(void) { cf++; }
+static int ok, trapped, other;
+static double now(void) { struct timespec ts; clock_gettime(CLOCK_MONOTONIC, &ts); return ts.tv_sec + ts.tv_nsec / 1e9; }
+static void *worker(void *arg) {
+    (void)arg;
+    for (int i = 0; i < 150; i++) {
+        pid_t p = vfork();
+        if (p == 0) {
+            double end = now() + 0.02;
+            while (now() < end) child_fn();
+            _exit(3);
+        }
+        int st = 0;
+        waitpid(p, &st, 0);
+        if (WIFEXITED(st) && WEXITSTATUS(st) == 3) ok++;
+        else if (WIFSIGNALED(st) && WTERMSIG(st) == SIGTRAP) trapped++;
+        else other++;
+    }
+    done = 1;
+    return NULL;
+}
+int main(void) {
+    pthread_t t;
+    pthread_create(&t, NULL, worker, NULL);
+    struct timespec d = {0, 200000};
+    while (!done) { tick(1); nanosleep(&d, NULL); }
+    pthread_join(t, NULL);
+    printf("ok=%d trapped=%d other=%d\n", ok, trapped, other);
+    return 0;
+}
+"#;
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn vfork_child_never_sees_int3_when_another_thread_stops() {
+    let _serial = crate::tracer::TEST_SERIAL.lock().await;
+    let (state, _root) = pthread_state("vfork-race", "vr", VFORK_RACE_FIXTURE).await;
+    tool(&state, "launch", json!({ "binary": "vr" })).await;
+    tool(&state, "set_breakpoint", json!({ "addr": "tick" })).await;
+    tool(&state, "set_breakpoint", json!({ "addr": "child_fn" })).await;
+    let mut hits = 0;
+    let exit = loop {
+        let stop = cont(&state).await;
+        if stop["stop_reason"]["kind"] == "breakpoint" {
+            hits += 1;
+            assert!(
+                text(&stop["stop_reason"]["location"]).starts_with("tick"),
+                "{stop}"
+            );
+            continue;
+        }
+        break stop;
+    };
+    assert!(hits > 0, "tick must stay armed across vforks: {exit}");
+    assert_eq!(exit["stop_reason"]["kind"], "exited", "{exit}");
+    let out = text(&exit["stop_reason"]["output"]["stdout"]["text"]).to_string();
+    assert!(out.contains("trapped=0 other=0"), "{out}");
+}
+
+/// Single-threaded vfork whose child calls the breakpointed function.
+const VFORK_SINGLE_FIXTURE: &str = r#"#include <stdio.h>
+#include <stdlib.h>
+#include <unistd.h>
+#include <sys/wait.h>
+volatile int ticks;
+__attribute__((noinline)) void tick(int i) { ticks += i; }
+int main(void) {
+    int ok = 0;
+    for (int i = 0; i < 3; i++) {
+        pid_t p = vfork();
+        if (p == 0) { tick(100); _exit(3); }
+        int st = 0;
+        waitpid(p, &st, 0);
+        if (WIFEXITED(st) && WEXITSTATUS(st) == 3) ok++; else printf("child st=%x sig=%d\n", st, WIFSIGNALED(st) ? WTERMSIG(st) : -1);
+        tick(i);
+    }
+    printf("ok=%d\n", ok);
+    return 0;
+}
+"#;
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn vfork_single_thread_child_calls_bp_fn() {
+    let _serial = crate::tracer::TEST_SERIAL.lock().await;
+    let (state, _root) = pthread_state("vfork-single", "vs", VFORK_SINGLE_FIXTURE).await;
+    tool(&state, "launch", json!({ "binary": "vs" })).await;
+    tool(&state, "set_breakpoint", json!({ "addr": "tick" })).await;
+    let mut hits = 0;
+    let exit = loop {
+        let stop = cont(&state).await;
+        if stop["stop_reason"]["kind"] == "breakpoint" {
+            hits += 1;
+            continue;
+        }
+        break stop;
+    };
+    assert_eq!(hits, 3);
+    assert_eq!(
+        exit["stop_reason"]["output"]["stdout"]["text"], "ok=3\n",
+        "{exit}"
+    );
+}
+
+/// A thread waiting on a vfork child is killed by another thread's execve, so it
+/// never reports VFORK_DONE. Breakpoints set after the exec must still fire.
+const VFORK_EXEC_FIXTURE: &str = r#"#include <stdio.h>
+#include <string.h>
+#include <signal.h>
+#include <unistd.h>
+#include <pthread.h>
+volatile int ticks;
+__attribute__((noinline)) void tick(int i) { ticks += i; }
+static void on_usr1(int sig) { (void)sig; }
+static void *worker(void *arg) {
+    (void)arg;
+    if (vfork() == 0) { usleep(400000); _exit(0); }
+    return NULL;
+}
+int main(int argc, char **argv) {
+    if (argc > 1 && strcmp(argv[1], "after") == 0) {
+        signal(SIGUSR1, on_usr1);
+        raise(SIGUSR1);
+        for (int i = 0; i < 3; i++) tick(i);
+        printf("ticks=%d\n", ticks);
+        return 0;
+    }
+    pthread_t t;
+    pthread_create(&t, NULL, worker, NULL);
+    usleep(100000);
+    char *args[] = {argv[0], "after", NULL};
+    execv("/proc/self/exe", args);
+    return 1;
+}
+"#;
+
+/// The mirror case: the leader waits on its vfork child while a worker execs. The
+/// exec'ing thread takes over the leader's tid, so the vforking tid still looks alive.
+const VFORK_LEADER_EXEC_FIXTURE: &str = r#"#include <stdio.h>
+#include <string.h>
+#include <signal.h>
+#include <unistd.h>
+#include <pthread.h>
+volatile int ticks;
+char **saved_argv;
+__attribute__((noinline)) void tick(int i) { ticks += i; }
+static void on_usr1(int sig) { (void)sig; }
+static void *worker(void *arg) {
+    (void)arg;
+    usleep(100000);
+    char *args[] = {saved_argv[0], "after", NULL};
+    execv("/proc/self/exe", args);
+    return NULL;
+}
+int main(int argc, char **argv) {
+    if (argc > 1 && strcmp(argv[1], "after") == 0) {
+        signal(SIGUSR1, on_usr1);
+        raise(SIGUSR1);
+        for (int i = 0; i < 3; i++) tick(i);
+        printf("ticks=%d\n", ticks);
+        return 0;
+    }
+    usleep(300000); /* time for a test to attach before the vfork */
+    saved_argv = argv;
+    pthread_t t;
+    pthread_create(&t, NULL, worker, NULL);
+    if (vfork() == 0) { usleep(400000); _exit(0); }
+    pthread_join(t, NULL);
+    return 1;
+}
+"#;
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn breakpoints_arm_after_exec_kills_a_vforking_thread() {
+    breakpoints_arm_after_exec("vfork-exec", "ve", VFORK_EXEC_FIXTURE).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn breakpoints_arm_after_exec_kills_a_vforking_leader() {
+    breakpoints_arm_after_exec("vfork-leader-exec", "vle", VFORK_LEADER_EXEC_FIXTURE).await;
+}
+
+/// Same as the leader case, attached instead of launched: attach must trace exec too.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn breakpoints_arm_after_exec_kills_a_vforking_leader_under_attach() {
+    let _serial = crate::tracer::TEST_SERIAL.lock().await;
+    let (state, root) =
+        pthread_state("vfork-leader-exec-attach", "vla", VFORK_LEADER_EXEC_FIXTURE).await;
+    // A descendant of this process, so Yama ptrace_scope=1 allows the attach.
+    let mut child = std::process::Command::new(root.join("vla"))
+        .current_dir(&root)
+        .stdout(std::process::Stdio::null())
+        .spawn()
+        .expect("spawn vla");
+    tool(&state, "attach", json!({ "pid": child.id() as i64 })).await;
+    let hits = hits_after_exec(&state).await;
+    let _ = child.kill();
+    let _ = child.wait();
+    assert_eq!(hits, 3);
+}
+
+async fn breakpoints_arm_after_exec(dir: &str, bin: &str, src: &str) {
+    let _serial = crate::tracer::TEST_SERIAL.lock().await;
+    let (state, _root) = pthread_state(dir, bin, src).await;
+    tool(&state, "launch", json!({ "binary": bin })).await;
+    assert_eq!(hits_after_exec(&state).await, 3);
+}
+
+/// Continue to the post-exec SIGUSR1, break on `tick`, run to the exit: the hit count.
+async fn hits_after_exec(state: &Arc<Mutex<AppState>>) -> usize {
+    let state = state.clone();
+    let mut seen = Vec::new();
+    loop {
+        let stop = cont(&state).await;
+        seen.push(stop.to_string());
+        assert_ne!(stop["stop_reason"]["kind"], "exited", "{seen:?}");
+        if stop.to_string().contains("SIGUSR1") {
+            break;
+        }
+        assert!(seen.len() < 6, "no SIGUSR1 stop: {seen:?}");
+    }
+    tool(&state, "set_breakpoint", json!({ "addr": "tick" })).await;
+    let mut hits = 0;
+    let exit = loop {
+        let stop = cont(&state).await;
+        if stop["stop_reason"]["kind"] == "breakpoint" {
+            hits += 1;
+            continue;
+        }
+        break stop;
+    };
+    assert_eq!(exit["stop_reason"]["kind"], "exited", "hits={hits}: {exit}");
+    hits
 }

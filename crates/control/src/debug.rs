@@ -403,6 +403,11 @@ struct TargetSlot {
     next_bp_id: u64,
     /// Soft-BP id (and the thread sitting on it) whose original byte is restored.
     pending_rearm: Option<(u64, i32)>,
+    /// Threads suspended in vfork whose child still shares this target's memory:
+    /// software breakpoints stay lifted until each reports `PTRACE_EVENT_VFORK_DONE`.
+    /// A thread that dies first (another thread's execve kills it without VFORK_DONE)
+    /// stops counting once it leaves `tasks`, and the next resume re-plants.
+    vforking: Vec<i32>,
     /// Every thread of the target and its ptrace state (all-stop).
     tasks: Tasks,
     /// A `continue` timed out before the target took its SIGSTOP: the target still runs
@@ -412,6 +417,13 @@ struct TargetSlot {
     output: Option<Arc<OutputCapture>>,
     /// Environment variables `launch` set or changed (sanitizer defaults, #473).
     env_defaults: BTreeMap<String, String>,
+}
+
+impl TargetSlot {
+    /// True while a live thread waits on a vfork child that shares the memory.
+    fn int3_lifted(&self) -> bool {
+        self.vforking.iter().any(|&t| self.tasks.contains(t))
+    }
 }
 
 /// Human interrupt for a target that is inside `PTRACE_CONT`.
@@ -823,7 +835,8 @@ impl DebugSession {
                 | ptrace::Options::PTRACE_O_TRACESYSGOOD
                 | ptrace::Options::PTRACE_O_TRACECLONE
                 | ptrace::Options::PTRACE_O_TRACEFORK
-                | ptrace::Options::PTRACE_O_TRACEVFORK,
+                | ptrace::Options::PTRACE_O_TRACEVFORK
+                | ptrace::Options::PTRACE_O_TRACEVFORKDONE,
         )
         .context("setoptions")?;
 
@@ -839,6 +852,7 @@ impl DebugSession {
                 hw_slots: [None; HW_BREAKPOINT_SLOTS],
                 next_bp_id: 1,
                 pending_rearm: None,
+                vforking: Vec::new(),
                 tasks: Tasks::new(raw),
                 timeout_stop_unanswered: false,
                 output: Some(Arc::clone(&output)),
@@ -874,7 +888,7 @@ impl DebugSession {
             bail!("pid {pid} already in session; call select_target");
         }
         let child = Pid::from_raw(pid);
-        ptrace::attach(child).context("ptrace attach")?;
+        ptrace::attach(child).map_err(|e| attach_error(pid, e))?;
         let status = wait_for_stop(child).map_err(|e| {
             let _ = ptrace::detach(child, None);
             e
@@ -887,11 +901,13 @@ impl DebugSession {
         }
         ptrace::setoptions(
             child,
-            ptrace::Options::PTRACE_O_EXITKILL
+            ptrace::Options::PTRACE_O_TRACEEXEC
+                | ptrace::Options::PTRACE_O_EXITKILL
                 | ptrace::Options::PTRACE_O_TRACESYSGOOD
                 | ptrace::Options::PTRACE_O_TRACECLONE
                 | ptrace::Options::PTRACE_O_TRACEFORK
-                | ptrace::Options::PTRACE_O_TRACEVFORK,
+                | ptrace::Options::PTRACE_O_TRACEVFORK
+                | ptrace::Options::PTRACE_O_TRACEVFORKDONE,
         )
         .ok();
         // Attach the process's other threads too, or they would run untraced and die
@@ -906,11 +922,13 @@ impl DebugSession {
                 let _ = waitpid(t, Some(WaitPidFlag::__WALL));
                 let _ = ptrace::setoptions(
                     t,
-                    ptrace::Options::PTRACE_O_EXITKILL
+                    ptrace::Options::PTRACE_O_TRACEEXEC
+                        | ptrace::Options::PTRACE_O_EXITKILL
                         | ptrace::Options::PTRACE_O_TRACESYSGOOD
                         | ptrace::Options::PTRACE_O_TRACECLONE
                         | ptrace::Options::PTRACE_O_TRACEFORK
-                        | ptrace::Options::PTRACE_O_TRACEVFORK,
+                        | ptrace::Options::PTRACE_O_TRACEVFORK
+                        | ptrace::Options::PTRACE_O_TRACEVFORKDONE,
                 );
                 tasks.add_stopped(tid);
             }
@@ -930,6 +948,7 @@ impl DebugSession {
                 hw_slots: [None; HW_BREAKPOINT_SLOTS],
                 next_bp_id: 1,
                 pending_rearm: None,
+                vforking: Vec::new(),
                 tasks,
                 timeout_stop_unanswered: false,
                 output: None,
@@ -1549,8 +1568,10 @@ impl DebugSession {
             }
             kept.push(bp.id);
         }
-        for at in rewrite {
-            write_proc_mem(pid, at, &[0xCC]).map_err(|e| self.escalate_gone(e))?;
+        if !self.int3_lifted() {
+            for at in rewrite {
+                write_proc_mem(pid, at, &[0xCC]).map_err(|e| self.escalate_gone(e))?;
+            }
         }
         if !kept.is_empty() {
             self.sync_ir_breakpoints();
@@ -3054,7 +3075,10 @@ impl DebugSession {
             "software" | "soft" | "" => {
                 let mut original = [0u8; 1];
                 read_proc_mem(pid, addr, &mut original).map_err(|e| self.escalate_gone(e))?;
-                write_proc_mem(pid, addr, &[0xCCu8]).map_err(|e| self.escalate_gone(e))?;
+                // While a vfork child shares the memory, `end_vfork` plants it.
+                if !self.int3_lifted() {
+                    write_proc_mem(pid, addr, &[0xCCu8]).map_err(|e| self.escalate_gone(e))?;
+                }
                 let slot = self.active_slot_mut()?;
                 let id = slot.next_bp_id;
                 slot.next_bp_id += 1;
@@ -3583,11 +3607,20 @@ impl DebugSession {
         }
     }
 
+    /// True while a vfork child shares the target's memory: software breakpoints are
+    /// lifted and must not be planted until `end_vfork`, or the child runs into them.
+    fn int3_lifted(&self) -> bool {
+        self.active_slot()
+            .map(TargetSlot::int3_lifted)
+            .unwrap_or(false)
+    }
+
     fn apply_all_breakpoints(&self) -> Result<()> {
         let slot = self.active_slot()?;
         let pid = slot.pid;
+        let lifted = slot.int3_lifted();
         for bp in slot.breakpoints.values() {
-            if bp.enabled && matches!(bp.kind, BreakpointKind::Software) {
+            if bp.enabled && !lifted && matches!(bp.kind, BreakpointKind::Software) {
                 write_proc_mem(pid, bp.addr, &[0xCCu8])?;
             }
         }
@@ -3613,7 +3646,7 @@ impl DebugSession {
             let original = bp.original.unwrap_or(0x90);
             if bp.addr == rip {
                 write_proc_mem(pid, bp.addr, &[original])?;
-            } else {
+            } else if !slot.int3_lifted() {
                 write_proc_mem(pid, bp.addr, &[0xCCu8])?;
             }
         }
@@ -3647,7 +3680,9 @@ impl DebugSession {
         write_proc_mem(pid, addr, &[original]).map_err(|e| self.escalate_gone(e))?;
         if !self.active_slot()?.tasks.contains(tid) {
             // The thread that hit it is gone; just re-plant.
-            write_proc_mem(pid, addr, &[0xCCu8]).map_err(|e| self.escalate_gone(e))?;
+            if !self.int3_lifted() {
+                write_proc_mem(pid, addr, &[0xCCu8]).map_err(|e| self.escalate_gone(e))?;
+            }
             return Ok(None);
         }
         // A signal queued for the thread is taken on this step, before the instruction
@@ -3735,14 +3770,17 @@ impl DebugSession {
             }
         }
         if let Ok(slot) = self.active_slot_mut() {
+            let lifted = slot.int3_lifted();
             if let Some(bp) = slot.breakpoints.get_mut(&bp_id) {
                 bp.enabled = true;
                 // A thread that ran `exit_group` took the whole process with it.
-                if let Err(e) = write_proc_mem(pid, bp.addr, &[0xCCu8]) {
-                    if is_esrch_anyhow(&e) {
-                        return Ok(Some(self.reap_dying_group(pid, status)));
+                if !lifted {
+                    if let Err(e) = write_proc_mem(pid, bp.addr, &[0xCCu8]) {
+                        if is_esrch_anyhow(&e) {
+                            return Ok(Some(self.reap_dying_group(pid, status)));
+                        }
+                        return Err(self.escalate_gone(e));
                     }
-                    return Err(self.escalate_gone(e));
                 }
             }
         }
@@ -3810,7 +3848,8 @@ impl DebugSession {
                 .get_mut(&bp_id)
                 .map(|bp| bp.enabled = true)
                 .is_some();
-        if rearm {
+        // While a vfork child shares the memory, `end_vfork` plants it.
+        if rearm && !slot.int3_lifted() {
             write_proc_mem(pid, addr, &[0xCCu8]).map_err(|e| self.escalate_gone(e))?;
         }
         self.sync_ir_breakpoints();
@@ -4001,15 +4040,91 @@ impl DebugSession {
             if let (Some(child), Ok(slot)) = (new_task(), self.active_slot_mut()) {
                 slot.tasks.add_new_thread(child);
             }
-        } else if event == libc::PTRACE_EVENT_FORK || event == libc::PTRACE_EVENT_VFORK {
+        } else if event == libc::PTRACE_EVENT_FORK {
             if let Some(child) = new_task() {
                 self.release_fork_child(child);
+            }
+        } else if event == libc::PTRACE_EVENT_VFORK {
+            if let Some(child) = new_task() {
+                self.release_vfork_child(tid, child);
+            }
+        } else if event == libc::PTRACE_EVENT_VFORK_DONE {
+            self.end_vfork(tid);
+        } else if event == libc::PTRACE_EVENT_EXEC {
+            // execve killed every other thread, including any waiting on a vfork
+            // child (they never report VFORK_DONE), and the exec'ing thread took the
+            // leader's tid, so a bare tid in `vforking` can look alive. No vfork child
+            // shares the new image: nothing is lifted any more.
+            if let Ok(slot) = self.active_slot_mut() {
+                slot.vforking.clear();
             }
         }
     }
 
-    /// A forked child starts traced (PTRACE_O_TRACEFORK) with a copy of our int3 bytes
-    /// and debug registers. Put the original bytes back and detach so it runs normally.
+    /// A vfork child (`vfork`, and `posix_spawn`, which glibc's `system` and `popen`
+    /// use) runs in the parent's memory until it execs or exits, so its int3 bytes are
+    /// the parent's. Lift every software breakpoint so the child cannot trap on one,
+    /// let the child go, and re-plant at `PTRACE_EVENT_VFORK_DONE` (`end_vfork`). The
+    /// kernel keeps the vforking thread suspended meanwhile; other threads of the
+    /// parent run without software breakpoints for that short window, as under gdb,
+    /// and nothing plants int3 until then (`int3_lifted`).
+    ///
+    /// Writes go through the stopped child: the leader may be running when another
+    /// thread vforks, and `PTRACE_POKEDATA` (needed for read-only text) only works on a
+    /// task in a ptrace stop.
+    fn release_vfork_child(&mut self, tid: i32, child: i32) {
+        let c = Pid::from_raw(child);
+        let _ = waitpid(c, Some(WaitPidFlag::__WALL));
+        if let Ok(slot) = self.active_slot_mut() {
+            for bp in slot.breakpoints.values() {
+                if let Some(original) = bp.original {
+                    if let Err(e) = write_proc_mem(c, bp.addr, &[original]) {
+                        tracing::warn!(addr = bp.addr, "lift for vfork child: {e:#}");
+                    }
+                }
+                if let Some(hw) = bp.hw_slot {
+                    let _ = clear_hw_breakpoint(c, hw);
+                }
+            }
+            let tasks = &slot.tasks;
+            slot.vforking.retain(|&t| tasks.contains(t));
+            slot.vforking.push(tid);
+        }
+        let _ = ptrace::detach(c, None);
+    }
+
+    /// The vfork child exec'd or exited: once no vfork child shares the memory any
+    /// more, put int3 back on every enabled software breakpoint. The one being stepped
+    /// off (`pending_rearm`) keeps its original byte; the step-off re-plants it. Writes
+    /// go through `tid`, the vforking thread, which is in its VFORK_DONE ptrace stop.
+    fn end_vfork(&mut self, tid: i32) {
+        let Ok(slot) = self.active_slot_mut() else {
+            return;
+        };
+        let Some(at) = slot.vforking.iter().position(|&t| t == tid) else {
+            return;
+        };
+        slot.vforking.remove(at);
+        if slot.int3_lifted() {
+            return;
+        }
+        let t = Pid::from_raw(tid);
+        let stepping_off = slot.pending_rearm.map(|(id, _)| id);
+        for bp in slot.breakpoints.values() {
+            if bp.enabled
+                && matches!(bp.kind, BreakpointKind::Software)
+                && Some(bp.id) != stepping_off
+            {
+                if let Err(e) = write_proc_mem(t, bp.addr, &[0xCCu8]) {
+                    tracing::warn!(addr = bp.addr, "re-plant after vfork: {e:#}");
+                }
+            }
+        }
+    }
+
+    /// A forked child starts traced (PTRACE_O_TRACEFORK) with its own copy of our int3
+    /// bytes and debug registers. Put the original bytes back and detach so it runs
+    /// normally. Not for vfork children, which share the parent's memory.
     fn release_fork_child(&mut self, child: i32) {
         let c = Pid::from_raw(child);
         let _ = waitpid(c, Some(WaitPidFlag::__WALL));
@@ -5081,6 +5196,29 @@ fn read_proc_mem(pid: Pid, addr: u64, buf: &mut [u8]) -> Result<()> {
     Ok(())
 }
 
+/// Explain a refused `PTRACE_ATTACH`. Under Yama `ptrace_scope=1` (Docker Desktop's
+/// VM, Ubuntu) a tracer without `CAP_SYS_PTRACE` may only attach to its own
+/// descendants, and the sandbox runs `petard-control` with no effective capabilities.
+/// Processes the agent starts from its terminal are children of `petard-host`.
+fn attach_error(pid: i32, e: Errno) -> anyhow::Error {
+    if e != Errno::EPERM {
+        return anyhow!("ptrace attach {pid}: {e}");
+    }
+    let scope = fs::read_to_string("/proc/sys/kernel/yama/ptrace_scope")
+        .map(|s| s.trim().to_string())
+        .unwrap_or_else(|_| "unknown".into());
+    anyhow!(
+        concat!(
+            "ptrace attach {pid}: EPERM. Yama ptrace_scope={scope}: petard-control may only ",
+            "attach to processes it started, and processes started from the terminal are ",
+            "not its descendants. Start the program with `launch` instead (it is traced ",
+            "from its first instruction)."
+        ),
+        pid = pid,
+        scope = scope
+    )
+}
+
 fn write_proc_mem(pid: Pid, addr: u64, data: &[u8]) -> Result<()> {
     let local = IoSlice::new(data);
     let remote = nix::sys::uio::RemoteIoVec {
@@ -5415,6 +5553,96 @@ pub(crate) mod tests {
                 "{syscall} missing from ptrace.json"
             );
         }
+    }
+
+    /// Targets are ordinary programs: POSIX timers, sigwait, SysV/POSIX IPC, thread
+    /// pinning, memfd, inotify, signalfd and their own seccomp filters must not fail
+    /// with an EPERM the sandbox caused. Namespaces stay closed: `clone` is allowed
+    /// only without namespace flags (Docker's mask) and `clone3`, whose flags seccomp
+    /// cannot read, returns ENOSYS so glibc falls back to `clone`.
+    #[test]
+    fn ptrace_seccomp_profile_runs_ordinary_targets_and_blocks_namespaces() {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../seccomp/ptrace.json");
+        let profile: Value = serde_json::from_str(&fs::read_to_string(path).unwrap()).unwrap();
+        let rules = profile["syscalls"].as_array().unwrap();
+        let unconditional: Vec<&str> = rules
+            .iter()
+            .filter(|r| r["action"] == "SCMP_ACT_ALLOW" && r.get("args").is_none())
+            .flat_map(|r| r["names"].as_array().unwrap().iter())
+            .filter_map(Value::as_str)
+            .collect();
+        for syscall in [
+            "timer_create",
+            "setitimer",
+            "rt_sigtimedwait",
+            "getrusage",
+            "times",
+            "msync",
+            "shmget",
+            "semget",
+            "mq_open",
+            "sched_setaffinity",
+            "memfd_create",
+            "membarrier",
+            "seccomp",
+            "pidfd_open",
+            "signalfd4",
+            "inotify_init1",
+            "close_range",
+            "shutdown",
+            "readv",
+            "preadv2",
+            "fsetxattr",
+            "mbind",
+            "pkey_mprotect",
+        ] {
+            assert!(
+                unconditional.contains(&syscall),
+                "{syscall} missing from ptrace.json"
+            );
+        }
+        for blocked in [
+            "clone",
+            "clone3",
+            "unshare",
+            "setns",
+            "mount",
+            "personality",
+        ] {
+            assert!(
+                !unconditional.contains(&blocked),
+                "{blocked} must not be allowed unconditionally"
+            );
+        }
+        let rule = |name: &'static str| -> Vec<&Value> {
+            rules
+                .iter()
+                .filter(|r| r["names"].as_array().unwrap().iter().any(|n| n == name))
+                .collect()
+        };
+        let clone = rule("clone");
+        assert_eq!(clone.len(), 1);
+        assert_eq!(clone[0]["args"][0]["op"], "SCMP_CMP_MASKED_EQ");
+        let ns_flags = libc::CLONE_NEWNS
+            | libc::CLONE_NEWCGROUP
+            | libc::CLONE_NEWUTS
+            | libc::CLONE_NEWIPC
+            | libc::CLONE_NEWUSER
+            | libc::CLONE_NEWPID
+            | libc::CLONE_NEWNET;
+        assert_eq!(clone[0]["args"][0]["value"], ns_flags as u64);
+        assert_eq!(clone[0]["args"][0]["valueTwo"], 0);
+        let clone3 = rule("clone3");
+        assert_eq!(clone3.len(), 1);
+        assert_eq!(clone3[0]["action"], "SCMP_ACT_ERRNO");
+        assert_eq!(clone3[0]["errnoRet"], libc::ENOSYS);
+        // ASLR off for reproducible launches (`setarch -R`, gdb's disable-randomization).
+        let personality: Vec<u64> = rule("personality")
+            .iter()
+            .map(|r| r["args"][0]["value"].as_u64().unwrap())
+            .collect();
+        assert!(personality.contains(&(libc::ADDR_NO_RANDOMIZE as u64)));
+        assert!(personality.contains(&0xffff_ffff), "query form");
     }
 
     /// Owns a `DebugSession` on one thread: Linux only accepts ptrace requests
