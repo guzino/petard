@@ -3000,6 +3000,27 @@ async fn caller_frame_after_a_noreturn_call_names_the_caller() {
         assert_eq!(locals["function"], "calls_bye", "{opt}: {locals}");
         assert_eq!(text(&locals["label"]), label, "{opt}: {locals}");
         assert_eq!(locals["call_line"], true, "{opt}: {locals}");
+
+        // #531: at -O2 main sits in .text.startup right before crt's `_start`, and its
+        // line-table sequence ends with a row at main's end. `_start` has no DWARF, so no
+        // line; the user frames keep theirs.
+        let frames = bt["frames"].as_array().unwrap();
+        for (frame, line) in [(0, 2), (1, 4), (2, 9)] {
+            assert_eq!(frames[frame]["line"], line, "{opt} frame {frame}: {bt}");
+        }
+        let start = frames
+            .iter()
+            .position(|f| f["symbol"] == "_start")
+            .unwrap_or_else(|| panic!("{opt}: no _start frame: {bt}"));
+        let start_frame = &frames[start];
+        assert!(start_frame["file"].is_null(), "{opt}: {bt}");
+        assert!(start_frame["line"].is_null(), "{opt}: {bt}");
+        assert!(!text(&start_frame["label"]).contains('('), "{opt}: {bt}");
+        let start_locals = tool(&state, "frame_locals", json!({ "frame": start })).await;
+        assert!(
+            start_locals.get("call_line").is_none(),
+            "{opt}: {start_locals}"
+        );
         tool(&state, "stop", json!({})).await;
     }
 }
