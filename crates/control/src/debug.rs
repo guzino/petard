@@ -1134,15 +1134,14 @@ impl DebugSession {
         }
         let child = Pid::from_raw(pid);
         ptrace::attach(child).map_err(|e| attach_error(pid, e))?;
-        let status = wait_for_stop(child).inspect_err(|_| {
-            let _ = ptrace::detach(child, None);
-        })?;
-        if matches!(
-            status,
-            WaitStatus::Exited(_, _) | WaitStatus::Signaled(_, _, _)
-        ) {
-            bail!("target exited during attach: {status:?}");
-        }
+        let found = match wait_attach_stop(child) {
+            Ok(Ok(found)) => found,
+            Ok(Err(status)) => bail!("target exited during attach: {status:?}"),
+            Err(e) => {
+                let _ = ptrace::detach(child, None);
+                return Err(e);
+            }
+        };
         let options = stop_at_exit.ptrace_options(
             ptrace::Options::PTRACE_O_TRACEEXEC
                 | ptrace::Options::PTRACE_O_EXITKILL
@@ -1161,13 +1160,21 @@ impl DebugSession {
                 continue;
             }
             let t = Pid::from_raw(tid);
-            if ptrace::attach(t).is_ok() {
-                let _ = waitpid(t, Some(WaitPidFlag::__WALL));
+            if ptrace::attach(t).is_err() {
+                continue;
+            }
+            // A thread that died on the way (an exec of another thread kills it) is
+            // left out.
+            if let Ok(Ok(thread_found)) = wait_attach_stop(t) {
                 let _ = ptrace::setoptions(t, options);
                 tasks.add_stopped(tid);
+                thread_found.apply(&mut tasks, tid);
             }
         }
+        found.apply(&mut tasks, pid);
         let aslr_disabled = launch_env::read_personality(pid).map(launch_env::is_aslr_disabled);
+        // Read after the attach stop: an exec passed on the way (#588) already replaced
+        // the image, so the binary, symbols and maps are the new one's.
         let exe = fs::read_link(format!("/proc/{pid}/exe"))
             .ok()
             .map(|p| p.to_string_lossy().to_string())
@@ -1178,7 +1185,7 @@ impl DebugSession {
             pid,
             TargetSlot {
                 pid: child,
-                binary: Some(exe),
+                binary: Some(exe.clone()),
                 args: Vec::new(),
                 breakpoints: HashMap::new(),
                 hw_slots: [None; HW_BREAKPOINT_SLOTS],
@@ -1205,13 +1212,22 @@ impl DebugSession {
             self.sync_ir_maps(&maps, &process_id);
         }
         let _ = self.refresh_threads_ir(&process_id);
-        Ok(serde_json::json!({
+        let mut out = serde_json::json!({
             "ok": true,
             "pid": pid,
             "active_pid": pid,
+            "binary": exe,
             "stop_at_exit": stop_at_exit.name(),
             "aslr_disabled": aslr_disabled,
-        }))
+        });
+        if found.exec {
+            out["exec_during_attach"] = true.into();
+        }
+        if !found.signals.is_empty() {
+            let names: Vec<&str> = found.signals.iter().map(|s| s.as_str()).collect();
+            out["signals_on_resume"] = names.into();
+        }
+        Ok(out)
     }
 
     /// The target's `AT_RANDOM` bytes as hex, read at the exec stop.
@@ -6846,6 +6862,95 @@ const REAP_KILLED_LIMIT: Duration = Duration::from_secs(5);
 
 /// How long `settle_reports` waits for killed tasks to reach their exit stop or die.
 const SETTLE_LIMIT: Duration = Duration::from_secs(2);
+
+/// What `wait_attach_stop` saw before a task's attach SIGSTOP (#588).
+#[derive(Debug, Default)]
+struct AttachStop {
+    /// The legacy exec SIGTRAP came first: the task was attached in the middle of
+    /// `execve` and is in the new image now.
+    exec: bool,
+    /// Signals the task took before the SIGSTOP, held back for its first resume.
+    signals: Vec<Signal>,
+    /// The task is kept in another stop than the SIGSTOP one, which is still queued.
+    sigstop_pending: bool,
+}
+
+impl AttachStop {
+    /// Record on `tid`'s task what its attach found: the first held-back signal is
+    /// delivered on its first resume, any others are queued to it again (once resumed
+    /// it stops for them, as for any signal), and a still-queued SIGSTOP is absorbed
+    /// when it arrives.
+    fn apply(&self, tasks: &mut Tasks, tid: i32) {
+        let tgid = tasks.leader;
+        let Some(task) = tasks.get_mut(tid) else {
+            return;
+        };
+        task.sigstop_pending = self.sigstop_pending;
+        let mut signals = self.signals.iter();
+        task.deliver = signals.next().copied();
+        for &sig in signals {
+            // SAFETY: tgkill takes plain integers.
+            unsafe { libc::syscall(libc::SYS_tgkill, tgid, tid, sig as i32) };
+        }
+    }
+}
+
+/// Wait for the attach SIGSTOP of `tid`, just `PTRACE_ATTACH`ed (#588). Its first stop
+/// need not be that one: a task attached in the middle of `execve` (PTRACE_O_TRACEEXEC
+/// is not set yet) takes the legacy exec SIGTRAP first, and a synchronous signal, or a
+/// lower-numbered one queued to the task, is dequeued before the SIGSTOP too. Taking
+/// such a stop as the attach stop left the SIGSTOP queued, for the first `continue` to
+/// report. So the task is resumed past them until the SIGSTOP arrives: the exec
+/// SIGTRAP is only noted (a SIGTRAP is the debugger's and never delivered), any other
+/// signal is suppressed now and kept for the first resume. A fault cannot be passed
+/// without delivering it (the instruction would fault again): that stop is kept as the
+/// attach stop, its signal kept for the first resume, and the SIGSTOP left queued for
+/// the wait loop to absorb (`Task::sigstop_pending`). `Ok(Err(_))`: the task died.
+fn wait_attach_stop(tid: Pid) -> Result<Result<AttachStop, WaitStatus>> {
+    /// Stops passed before the one at hand is kept instead.
+    const MAX_PASSED: usize = 64;
+    let mut found = AttachStop::default();
+    let mut passed = 0;
+    loop {
+        let status = match waitpid(tid, Some(WaitPidFlag::__WALL)) {
+            Err(Errno::EINTR) | Ok(WaitStatus::StillAlive) => continue,
+            other => other.context("waitpid")?,
+        };
+        match status {
+            WaitStatus::Stopped(_, Signal::SIGSTOP) => return Ok(Ok(found)),
+            WaitStatus::Exited(..) | WaitStatus::Signaled(..) => return Ok(Err(status)),
+            WaitStatus::Stopped(_, Signal::SIGTRAP) => {
+                // The legacy exec SIGTRAP is `send_sig(SIGTRAP, current, 0)`: SI_USER
+                // from the task's own pid.
+                let si = ptrace::getsiginfo(tid).ok().map(SigInfo::from);
+                if si.is_some_and(|si| {
+                    si.code() == libc::SI_USER && si.sender().map(|s| s.0) == Some(tid.as_raw())
+                }) {
+                    found.exec = true;
+                }
+            }
+            WaitStatus::Stopped(_, sig) if threads::is_fault(sig) => {
+                found.signals.push(sig);
+                found.sigstop_pending = true;
+                return Ok(Ok(found));
+            }
+            WaitStatus::Stopped(_, sig) => {
+                if !found.signals.contains(&sig) {
+                    found.signals.push(sig);
+                }
+            }
+            // No ptrace options are set yet: no event or syscall stops.
+            _ => {}
+        }
+        passed += 1;
+        if passed >= MAX_PASSED {
+            found.sigstop_pending = true;
+            return Ok(Ok(found));
+        }
+        // ESRCH: killed in the stop. The next wait sees its death.
+        let _ = ptrace::cont(tid, None);
+    }
+}
 
 fn wait_for_stop(pid: Pid) -> Result<WaitStatus> {
     loop {

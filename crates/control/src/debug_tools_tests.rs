@@ -8668,3 +8668,193 @@ fn task_states(pid: i64) -> Vec<String> {
         })
         .collect()
 }
+
+/// Parks in `vfork` (a killable sleep, so signals wait for its return) while the vfork
+/// child reads one byte from stdin, then returns 7 from `after` if its SIGUSR1 handler
+/// ran, else 3.
+const VFORK_SIGNAL_FIXTURE: &str = r#"#include <signal.h>
+#include <unistd.h>
+static volatile sig_atomic_t got;
+static void on_usr1(int sig) { (void)sig; got = 1; }
+__attribute__((noinline)) int after(void) { return got ? 7 : 3; }
+int main(void) {
+    char c;
+    signal(SIGUSR1, on_usr1);
+    if (vfork() == 0) {
+        if (read(0, &c, 1) != 1) _exit(1);
+        _exit(0);
+    }
+    return after();
+}
+"#;
+
+/// A signal queued to the target before the attach SIGSTOP comes out first (#588):
+/// attach passes it and delivers it on the first resume, and that resume does not
+/// report the SIGSTOP. Deterministic: the target sleeps in `vfork` while the attach
+/// queues its SIGSTOP and the test a SIGUSR1 (lower-numbered, so dequeued first), and
+/// both wait for the vfork child to let it go.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn attach_passes_a_signal_queued_before_its_sigstop_and_delivers_it() {
+    use std::io::Write;
+    let _serial = crate::tracer::TEST_SERIAL.lock().await;
+    let (state, root) =
+        pthread_state("debug-attach-queued-signal", "vsig", VFORK_SIGNAL_FIXTURE).await;
+    let mut child = std::process::Command::new(root.join("vsig"))
+        .current_dir(&root)
+        .stdin(std::process::Stdio::piped())
+        .spawn()
+        .expect("spawn vsig");
+    let pid = child.id() as i32;
+    let vfork_nr = libc::SYS_vfork.to_string();
+    let started = std::time::Instant::now();
+    while std::fs::read_to_string(format!("/proc/{pid}/syscall"))
+        .unwrap_or_default()
+        .split_whitespace()
+        .next()
+        != Some(vfork_nr.as_str())
+    {
+        assert!(
+            started.elapsed().as_secs() < 10,
+            "pid {pid} never reached vfork"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(2)).await;
+    }
+    // attach waits for the SIGSTOP, which comes only once the vfork child is gone.
+    let attach = tokio::spawn({
+        let state = state.clone();
+        async move { call_tool("attach", json!({ "pid": pid }), &state).await }
+    });
+    while proc_status(pid.into(), "TracerPid:").as_deref() == Some("0") {
+        assert!(started.elapsed().as_secs() < 10, "pid {pid} never traced");
+        tokio::time::sleep(std::time::Duration::from_millis(2)).await;
+    }
+    // To the thread itself (private queue, like the attach SIGSTOP): dequeued first.
+    unsafe { libc::syscall(libc::SYS_tgkill, pid, pid, libc::SIGUSR1) };
+    child.stdin.take().unwrap().write_all(b"g").unwrap();
+    let attached = tokio::time::timeout(std::time::Duration::from_secs(20), attach)
+        .await
+        .expect("attach returned once the vfork child exited")
+        .unwrap()
+        .expect("attach");
+
+    tool(&state, "set_breakpoint", json!({ "addr": "after" })).await;
+    let stop = cont(&state).await;
+    assert_eq!(
+        stop["stop_reason"]["kind"], "breakpoint",
+        "{attached} then {stop}"
+    );
+    assert!(
+        text(&stop["stop_reason"]["location"]).starts_with("after"),
+        "{stop}"
+    );
+    let exit = cont(&state).await;
+    assert_eq!(exit["stop_reason"]["kind"], "exited", "{exit}");
+    // The handler ran: SIGUSR1 was delivered, not dropped.
+    assert_eq!(exit["stop_reason"]["exit_code"], 7, "{exit}");
+    assert_eq!(
+        attached["signals_on_resume"],
+        json!(["SIGUSR1"]),
+        "{attached}"
+    );
+    let _ = child.wait();
+}
+
+/// Built as `xl` (the launcher) and `xn` (`-DNEW`, the image it execs). `xl <MiB>
+/// <path>` dirties that much memory, writes one byte to stdout and execs `path`: the
+/// old image's teardown in `execve` holds `cred_guard_mutex` long enough that an
+/// attach sent on that byte waits on the mutex and lands once the new image is mapped,
+/// before the exec is reported.
+const EXEC_ATTACH_FIXTURE: &str = r#"#include <stdlib.h>
+#include <string.h>
+#include <sys/mman.h>
+#include <unistd.h>
+__attribute__((noinline)) int after_exec(void) { return 5; }
+int main(int argc, char **argv) {
+#ifdef NEW
+    (void)argc; (void)argv;
+    /* An attach that comes late, under load, still stops it before after_exec. */
+    usleep(300000);
+    return after_exec();
+#else
+    if (argc < 3) return 1;
+    size_t len = (size_t)atoi(argv[1]) << 20;
+    char *p = mmap(0, len, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (p == MAP_FAILED) return 1;
+    madvise(p, len, MADV_NOHUGEPAGE);
+    memset(p, 1, len);
+    if (write(1, "r", 1) != 1) return 1;
+    execv(argv[2], argv + 2);
+    return 1;
+#endif
+}
+"#;
+
+/// Attach in the middle of `execve` (#588): the legacy exec SIGTRAP comes before the
+/// attach SIGSTOP. attach must report the new image and absorb both, so the first
+/// `continue` runs to the next breakpoint with no SIGSTOP stop. Every attempt that
+/// attached once the exec had begun checks that; attempts that attached before it are
+/// dropped. At least one must have attached mid-exec (`exec_during_attach`).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn attach_mid_exec_absorbs_the_exec_sigtrap_and_its_own_sigstop() {
+    use std::io::Read;
+    const ATTEMPTS: usize = 16;
+    let _serial = crate::tracer::TEST_SERIAL.lock().await;
+    let (state, root) = pthread_state("debug-attach-mid-exec", "xl", EXEC_ATTACH_FIXTURE).await;
+    let status = std::process::Command::new("gcc")
+        .args(["-O0", "-g", "-DNEW", "-o", "xn", "xl.c"])
+        .current_dir(&root)
+        .status()
+        .expect("gcc available (run in the Docker test container)");
+    assert!(status.success(), "xn fixture build failed");
+    let new_image = root.join("xn");
+    let (mut mid_exec, mut after_exec) = (0, 0);
+    for attempt in 0..ATTEMPTS {
+        let mut child = std::process::Command::new(root.join("xl"))
+            .arg("384")
+            .arg(&new_image)
+            .current_dir(&root)
+            .stdout(std::process::Stdio::piped())
+            .spawn()
+            .expect("spawn xl");
+        let mut ready = [0u8; 1];
+        child.stdout.take().unwrap().read_exact(&mut ready).unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(1));
+        let attached = tool(&state, "attach", json!({ "pid": child.id() as i64 })).await;
+        let exe = std::fs::read_link(format!("/proc/{}/exe", child.id())).unwrap_or_default();
+        if !exe.ends_with("xn") {
+            // Attached before the exec began: not this case.
+            tool(&state, "reset", json!({})).await;
+            let _ = child.wait();
+            continue;
+        }
+        after_exec += 1;
+        if attached["exec_during_attach"] == true {
+            mid_exec += 1;
+        }
+        tool(&state, "set_breakpoint", json!({ "addr": "after_exec" })).await;
+        let stop = cont(&state).await;
+        assert_eq!(
+            stop["stop_reason"]["kind"], "breakpoint",
+            "attempt {attempt}: {attached} then {stop}"
+        );
+        let exit = cont(&state).await;
+        assert_eq!(
+            exit["stop_reason"]["exit_code"], 5,
+            "attempt {attempt}: {exit}"
+        );
+        // Reported in the new image.
+        assert!(
+            Path::new(text(&attached["binary"])).ends_with("xn"),
+            "attempt {attempt}: {attached}"
+        );
+        let _ = child.wait();
+        if mid_exec > 0 {
+            break;
+        }
+    }
+    eprintln!("attach mid-exec: {mid_exec} of {after_exec} attaches after the exec began");
+    assert!(
+        mid_exec > 0,
+        "no attach landed mid-exec in {ATTEMPTS} attempts ({after_exec} after the exec)"
+    );
+}
