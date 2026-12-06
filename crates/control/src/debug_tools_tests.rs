@@ -2138,6 +2138,85 @@ async fn attach_while_the_leader_exits_never_wedges_the_tracer() {
     }
 }
 
+/// A worker sits in `vfork` (uninterruptible) for 12 s while the leader ticks; once
+/// its child exits, the worker ticks `tick2`.
+const WORKER_VFORK_FIXTURE: &str = r#"#include <pthread.h>
+#include <unistd.h>
+
+volatile unsigned long ticks, ticks2;
+__attribute__((noinline)) void tick(void) { ticks++; }
+__attribute__((noinline)) void tick2(void) { ticks2++; }
+
+static void *worker(void *arg) {
+    (void)arg;
+    if (vfork() == 0) {
+        sleep(12);
+        _exit(0);
+    }
+    for (;;) {
+        tick2();
+        usleep(2000);
+    }
+}
+
+int main(void) {
+    pthread_t t;
+    pthread_create(&t, 0, worker, 0);
+    for (;;) {
+        tick();
+        usleep(2000);
+    }
+}
+"#;
+
+/// #612: a worker in uninterruptible sleep takes its attach SIGSTOP only when the sleep
+/// ends. Attach waits for it rather than leave it untraced: an untraced thread would
+/// die of the first int3 it meets, and the target with it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn attach_waits_for_a_worker_in_a_long_vfork() {
+    let _serial = crate::tracer::TEST_SERIAL.lock().await;
+    let (state, root) = pthread_state("attach-worker-vfork", "wv", WORKER_VFORK_FIXTURE).await;
+    let mut child = KilledOnDrop(
+        std::process::Command::new(root.join("wv"))
+            .current_dir(&root)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .spawn()
+            .expect("spawn wv"),
+    );
+    let pid = child.0.id() as i32;
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while !thread_rows(pid)
+        .iter()
+        .any(|r| r.0 != i64::from(pid) && r.1 == 'D')
+    {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "worker never in vfork"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    let attached = bounded(&state, "attach", json!({ "pid": pid }), pid).await;
+    let rows = thread_rows(pid);
+    assert_eq!(rows.len(), 2, "{rows:?}");
+    assert!(
+        rows.iter().all(|r| r.2 != 0),
+        "every thread traced: {rows:?} after {attached}"
+    );
+    bounded(&state, "set_breakpoint", json!({ "addr": "tick2" }), pid).await;
+    for _ in 0..3 {
+        let hit = bounded(&state, "continue", json!({}), pid).await;
+        let reason = &hit["stop_reason"];
+        assert_eq!(reason["kind"], "breakpoint", "{hit}");
+        assert_ne!(reason["tid"].as_i64(), Some(i64::from(pid)), "{hit}");
+    }
+    assert!(
+        child.0.try_wait().expect("try_wait").is_none(),
+        "target alive"
+    );
+    bounded(&state, "detach", json!({}), pid).await;
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn list_threads_reports_blocking_syscalls_in_a_deadlock() {
     let _serial = crate::tracer::TEST_SERIAL.lock().await;
