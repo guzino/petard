@@ -526,6 +526,37 @@ impl IrGraph {
         process_id
     }
 
+    /// IR node key of one breakpoint id: `<runtime_id>@0x<addr>`. One node per id, so a
+    /// hardware and a software breakpoint (or two software ids) at one address keep their own
+    /// `kind`, `hit_count` and `hw_slot`. An id's address never changes, so the node id is
+    /// stable across syncs while the breakpoint exists.
+    pub fn breakpoint_key(runtime_id: u64, addr: u64) -> String {
+        format!("{runtime_id}@0x{addr:x}")
+    }
+
+    /// Node ids a cited evidence id stands for. A live id maps to itself. A pre-#597
+    /// address-keyed breakpoint id (`breakpoint:0x<addr>`, still stored in older review
+    /// revisions) maps to every live breakpoint node at that address.
+    pub fn resolve_evidence_id(&self, id: &str) -> Vec<NodeId> {
+        if self.nodes.contains_key(id) {
+            return vec![id.to_string()];
+        }
+        let Some(addr_hex) = id
+            .strip_prefix("breakpoint:")
+            .filter(|k| k.starts_with("0x"))
+        else {
+            return Vec::new();
+        };
+        self.nodes
+            .values()
+            .filter(|n| {
+                n.kind == NodeKind::Breakpoint
+                    && n.props.get("addr_hex").and_then(Value::as_str) == Some(addr_hex)
+            })
+            .map(|n| n.id.clone())
+            .collect()
+    }
+
     pub fn sync_breakpoints(
         &mut self,
         bps: impl Iterator<Item = (u64, u64, bool, u64, String, Option<u8>)>,
@@ -534,8 +565,12 @@ impl IrGraph {
         // Incremental: drop only stale breakpoint nodes, upsert current set.
         let mut keep = BTreeMap::<String, ()>::new();
         let entries: Vec<_> = bps.collect();
+        let mut by_addr = BTreeMap::<u64, Vec<u64>>::new();
+        for (id, addr, ..) in &entries {
+            by_addr.entry(*addr).or_default().push(*id);
+        }
         for (id, addr, enabled, hit_count, kind, hw_slot) in &entries {
-            let key = format!("0x{addr:x}");
+            let key = Self::breakpoint_key(*id, *addr);
             let node_id = Self::stable_id(NodeKind::Breakpoint, &key);
             keep.insert(node_id.clone(), ());
             let mut props = BTreeMap::new();
@@ -547,6 +582,12 @@ impl IrGraph {
             props.insert("kind".into(), json!(kind));
             if let Some(slot) = hw_slot {
                 props.insert("hw_slot".into(), json!(*slot));
+            }
+            // Other ids at the same address (hardware + software, shared software site).
+            let mut site: Vec<u64> = by_addr[addr].iter().copied().filter(|o| o != id).collect();
+            if !site.is_empty() {
+                site.sort_unstable();
+                props.insert("shares_site_with".into(), json!(site));
             }
             self.upsert_node_silent(
                 NodeKind::Breakpoint,
@@ -1642,6 +1683,119 @@ mod tests {
         assert_eq!(edges[0]["derived"], false);
     }
 
+    type BpRow = (u64, u64, bool, u64, String, Option<u8>);
+
+    fn bp_nodes(g: &IrGraph) -> Vec<&Node> {
+        g.nodes
+            .values()
+            .filter(|n| n.kind == NodeKind::Breakpoint)
+            .collect()
+    }
+
+    fn bp_node(g: &IrGraph, runtime_id: u64) -> &Node {
+        let found: Vec<_> = bp_nodes(g)
+            .into_iter()
+            .filter(|n| n.props["runtime_id"] == runtime_id)
+            .collect();
+        assert_eq!(found.len(), 1, "one node for runtime id {runtime_id}");
+        found[0]
+    }
+
+    const TICK: u64 = 0x5555_5555_5139;
+
+    /// #597: ids at one address used to collapse into one node keyed by the address.
+    fn assert_two_nodes_at_one_site(rows: Vec<BpRow>) {
+        let mut g = IrGraph::new();
+        let pid = g.set_process(40, "/usr/local/bin/tick", &[], "stopped", "t");
+        g.sync_breakpoints(rows.clone().into_iter(), Some(&pid));
+        assert_eq!(bp_nodes(&g).len(), 2, "one node per breakpoint id");
+        for (id, addr, _, hits, kind, slot) in &rows {
+            let n = bp_node(&g, *id);
+            assert_eq!(n.props["addr"], *addr);
+            assert_eq!(n.props["hit_count"], *hits);
+            assert_eq!(n.props["kind"], kind.as_str());
+            assert_eq!(n.props.get("hw_slot"), slot.map(|s| json!(s)).as_ref());
+            let other: Vec<u64> = rows.iter().map(|r| r.0).filter(|o| o != id).collect();
+            assert_eq!(n.props["shares_site_with"], json!(other));
+            let edge = IrGraph::edge_id(EdgeKind::MapsTo, &n.id, &pid);
+            assert!(g.edges.contains_key(&edge), "{edge}");
+        }
+        // Node ids stay put across a re-sync with new hit counts.
+        let before: Vec<_> = bp_nodes(&g).iter().map(|n| n.id.clone()).collect();
+        let bumped = rows.iter().cloned().map(|mut r| {
+            r.3 += 1;
+            r
+        });
+        g.sync_breakpoints(bumped, Some(&pid));
+        let after: Vec<_> = bp_nodes(&g).iter().map(|n| n.id.clone()).collect();
+        assert_eq!(before, after);
+        assert_eq!(bp_node(&g, rows[0].0).props["hit_count"], rows[0].3 + 1);
+    }
+
+    #[test]
+    fn hardware_and_software_at_one_address_are_two_breakpoint_nodes() {
+        assert_two_nodes_at_one_site(vec![
+            (1, TICK, true, 2, "hardware".into(), Some(0)),
+            (2, TICK, true, 1, "software".into(), None),
+        ]);
+    }
+
+    #[test]
+    fn two_software_ids_at_one_address_are_two_breakpoint_nodes() {
+        assert_two_nodes_at_one_site(vec![
+            (1, TICK, true, 3, "software".into(), None),
+            (2, TICK, false, 0, "software".into(), None),
+        ]);
+    }
+
+    #[test]
+    fn removing_one_id_at_a_shared_address_removes_only_its_node() {
+        let mut g = IrGraph::new();
+        let pid = g.set_process(40, "/usr/local/bin/tick", &[], "stopped", "t");
+        let hw: BpRow = (1, TICK, true, 2, "hardware".into(), Some(0));
+        let sw: BpRow = (2, TICK, true, 1, "software".into(), None);
+        g.sync_breakpoints(vec![hw, sw.clone()].into_iter(), Some(&pid));
+        assert_eq!(bp_nodes(&g).len(), 2);
+        let sw_id = bp_node(&g, 2).id.clone();
+        g.sync_breakpoints(std::iter::once(sw), Some(&pid));
+        let left = bp_nodes(&g);
+        assert_eq!(left.len(), 1);
+        assert_eq!(left[0].id, sw_id, "the surviving id keeps its node id");
+        assert_eq!(left[0].props["kind"], "software");
+        assert_eq!(left[0].props["hit_count"], 1);
+        assert!(!left[0].props.contains_key("shares_site_with"));
+        assert!(g
+            .edges
+            .values()
+            .all(|e| e.from != "breakpoint:1@0x555555555139"));
+    }
+
+    #[test]
+    fn legacy_address_keyed_evidence_id_resolves_to_every_id_at_that_address() {
+        let mut g = IrGraph::new();
+        g.sync_breakpoints(
+            vec![
+                (1, TICK, true, 0, "hardware".to_string(), Some(0)),
+                (2, TICK, true, 0, "software".to_string(), None),
+                (3, TICK + 4, true, 0, "software".to_string(), None),
+            ]
+            .into_iter(),
+            None,
+        );
+        let mut legacy = g.resolve_evidence_id("breakpoint:0x555555555139");
+        legacy.sort();
+        assert_eq!(
+            legacy,
+            vec!["breakpoint:1@0x555555555139", "breakpoint:2@0x555555555139"]
+        );
+        assert_eq!(
+            g.resolve_evidence_id("breakpoint:3@0x55555555513d"),
+            vec!["breakpoint:3@0x55555555513d"]
+        );
+        assert!(g.resolve_evidence_id("breakpoint:0x1").is_empty());
+        assert!(g.resolve_evidence_id("thread:9").is_empty());
+    }
+
     const LD_START: u64 = 0x7a4a_738f_3000;
     const LD_END: u64 = 0x7a4a_7391_9000;
     const BP_ADDR: u64 = 0x7a4a_7390_cb70;
@@ -1753,7 +1907,7 @@ mod tests {
         assert_eq!(stack["group"], "[stack]");
         assert_eq!(rows(stack)[0], row("size", "132 KiB"));
 
-        let bp = &view_node(&view, "breakpoint:0x7a4a7390cb70")["display"];
+        let bp = &view_node(&view, "breakpoint:1@0x7a4a7390cb70")["display"];
         assert_eq!(bp["title"], "BREAKPOINT");
         assert_eq!(bp["badge"], "bp");
         assert_eq!(bp["primary"], "0x7a4a7390cb70");
@@ -1793,7 +1947,7 @@ mod tests {
         let read_id = "address_range:0x7a4a7390cb70:32:read_memory";
         assert_eq!(view_node(&view, read_id)["class"], "memory");
         assert_eq!(
-            view_node(&view, "breakpoint:0x7a4a7390cb70")["class"],
+            view_node(&view, "breakpoint:1@0x7a4a7390cb70")["class"],
             "logic"
         );
 
@@ -1805,7 +1959,7 @@ mod tests {
                 .map(|e| e["flow"].clone())
                 .unwrap_or_else(|| panic!("edge {from} -> {to}"))
         };
-        assert_eq!(flow_of("breakpoint:0x7a4a7390cb70", &pid), "data");
+        assert_eq!(flow_of("breakpoint:1@0x7a4a7390cb70", &pid), "data");
         assert_eq!(flow_of(read_id, &pid), "memory");
         assert_eq!(flow_of(&pid, "thread:40"), "data");
     }
@@ -1840,7 +1994,7 @@ mod tests {
                     "address_range:0x7a4a7390cb70:32:read_memory",
                     ld_id.as_str()
                 ),
-                ("breakpoint:0x7a4a7390cb70", ld_id.as_str()),
+                ("breakpoint:1@0x7a4a7390cb70", ld_id.as_str()),
             ]
         );
         for e in &within {
