@@ -23,7 +23,7 @@ use std::fs;
 use std::io::{Read, Seek, SeekFrom};
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::SystemTime;
 
@@ -1075,13 +1075,18 @@ impl SymbolCache {
                 return None;
             }
         };
+        let mut replaced = None;
         let mut state = match self.perf_maps.remove(&pid) {
-            Some(PerfMapState::Reading(reader)) => match reader.finish(meta.ino()) {
-                Ok(state) => state,
-                Err(reader) => {
+            Some(PerfMapState::Reading(reader)) => match reader.at_stop(&mut file, &meta) {
+                ReaderAtStop::Reading(reader) => {
                     let map = reader.snapshot(path, meta.len());
                     self.perf_maps.insert(pid, PerfMapState::Reading(reader));
                     return Some(map);
+                }
+                ReaderAtStop::Done(state) => state,
+                ReaderAtStop::Rewritten(discarded) => {
+                    replaced = discarded;
+                    PerfMapFile::default()
                 }
             },
             Some(PerfMapState::Read(state)) => state,
@@ -1089,13 +1094,15 @@ impl SymbolCache {
         };
         let stamp: Stamp = (meta.len(), meta.modified().ok());
         if state.stamp != Some(stamp) {
-            let mut replaced = None;
             if !state.only_grew(&mut file, &meta, stamp) {
                 let fresh = PerfMapFile {
                     ino: meta.ino(),
                     ..PerfMapFile::default()
                 };
-                replaced = Some(std::mem::replace(&mut state, fresh));
+                let old = std::mem::replace(&mut state, fresh);
+                replaced.get_or_insert(old);
+                // Taken now, so a rewrite that lands while the file is read shows.
+                state.still_holds_what_was_read(&mut file);
             }
             state.seen = Some(stamp);
             let goal = meta.len().min(MAX_PERF_MAP_BYTES);
@@ -1105,7 +1112,16 @@ impl SymbolCache {
                 self.perf_maps.insert(pid, PerfMapState::Reading(reader));
                 return Some(map);
             }
-            state.read_up_to(&mut file, goal, stamp, |_| true);
+            let progress = PerfMapProgress::default();
+            if !state.read_up_to(&mut file, goal, stamp, &progress) {
+                // Rewritten while it was read: read it again at the next stop.
+                state = PerfMapFile::default();
+            }
+            // Freeing a large earlier parse takes a while; do it off the stop path.
+            if let Some(old) = replaced.filter(|old| old.read_to > PERF_MAP_INLINE_BYTES) {
+                let free = std::thread::Builder::new().name("perf-map-free".into());
+                let _ = free.spawn(move || drop(old));
+            }
         }
         let map = PerfMap::new(path, state.read_to, &state.entries, meta.len(), None);
         self.perf_maps.insert(pid, PerfMapState::Read(state));
@@ -1124,6 +1140,7 @@ impl SymbolCache {
         let main = main_binary.and_then(|b| fs::canonicalize(b).ok());
         let mut modules: Vec<Module> = Vec::new();
         let mut main_unreadable = None;
+        let mut unloadable: Vec<(String, String)> = Vec::new();
         for r in regions {
             if !r.path.starts_with('/') {
                 continue;
@@ -1141,7 +1158,10 @@ impl SymbolCache {
                 Ok(info) => info,
                 Err(e) => {
                     if is_main {
-                        main_unreadable = Some((r.path.clone(), e));
+                        main_unreadable = Some((r.path.clone(), e.clone()));
+                    }
+                    if !unloadable.iter().any(|(path, _)| *path == r.path) {
+                        unloadable.push((r.path.clone(), e));
                     }
                     continue;
                 }
@@ -1160,6 +1180,7 @@ impl SymbolCache {
         Resolver {
             modules,
             main_unreadable,
+            unloadable,
             perf_map: self.perf_map(pid, via),
         }
     }
@@ -1180,6 +1201,7 @@ struct PerfMapFile {
     /// Size and mtime at the last read, kept while `stamp` is cleared.
     seen: Option<Stamp>,
     read_to: u64,
+    /// The first `PERF_MAP_PREFIX` bytes, taken before the first of them is parsed.
     prefix: Vec<u8>,
     /// The last `PERF_MAP_TAIL` bytes before `read_to`.
     tail: Vec<u8>,
@@ -1194,7 +1216,7 @@ impl PerfMapFile {
     /// rewrote both ends byte for byte. Comparing the last bytes rather than looking for a
     /// newline also accepts a read that stopped at the size cap inside a line.
     /// A new mtime at the same or a smaller size is a rewrite too, whatever bytes it kept.
-    fn only_grew(&self, file: &mut fs::File, meta: &fs::Metadata, stamp: Stamp) -> bool {
+    fn only_grew(&mut self, file: &mut fs::File, meta: &fs::Metadata, stamp: Stamp) -> bool {
         if meta.ino() != self.ino || meta.len() < self.read_to {
             return false;
         }
@@ -1203,12 +1225,27 @@ impl PerfMapFile {
                 return false;
             }
         }
-        if self.read_to == 0 {
-            return true;
-        }
+        self.still_holds_what_was_read(file)
+    }
+
+    /// Whether `file` still starts with `prefix` and holds `tail` just before `read_to`,
+    /// so the bytes parsed so far are still its bytes. A `prefix` shorter than
+    /// `PERF_MAP_PREFIX` is extended from the file once it matches.
+    fn still_holds_what_was_read(&mut self, file: &mut fs::File) -> bool {
         let tail_at = self.read_to - self.tail.len() as u64;
-        read_at(file, tail_at, self.tail.len() as u64).as_deref() == Some(&self.tail[..])
-            && read_at(file, 0, self.prefix.len() as u64).as_deref() == Some(&self.prefix[..])
+        if read_at(file, tail_at, self.tail.len() as u64).as_deref() != Some(&self.tail[..]) {
+            return false;
+        }
+        if self.prefix.len() == PERF_MAP_PREFIX {
+            return read_at(file, 0, PERF_MAP_PREFIX as u64).as_deref() == Some(&self.prefix[..]);
+        }
+        match read_at(file, 0, PERF_MAP_PREFIX as u64) {
+            Some(head) if head.starts_with(&self.prefix) => {
+                self.prefix = head;
+                true
+            }
+            _ => false,
+        }
     }
 
     /// Records `consumed`, the bytes just parsed from `read_to` on.
@@ -1220,33 +1257,55 @@ impl PerfMapFile {
     }
 
     /// Parses `file` (as of `stamp`) from `read_to` up to `goal`, `MAX_PERF_MAP_READ` at a
-    /// time, calling `after_read` after each read; it returns false to stop early. The
-    /// stamp is kept only when the read caught up, so a stop resumes an unfinished one.
+    /// time, until `progress` says stop. Before and after each read the bytes parsed so
+    /// far are checked against the file; `false` when they no longer match (the file was
+    /// rewritten while it was read), and what was parsed must be dropped. The stamp is
+    /// kept only when the read caught up, so a stop resumes an unfinished one.
     fn read_up_to(
         &mut self,
         file: &mut fs::File,
         goal: u64,
         stamp: Stamp,
-        mut after_read: impl FnMut(&Self) -> bool,
-    ) {
+        progress: &PerfMapProgress,
+    ) -> bool {
         self.stamp = None;
         loop {
+            if progress.stop.load(Ordering::Relaxed) {
+                return true;
+            }
+            if !self.still_holds_what_was_read(file) {
+                return false;
+            }
             let from = self.read_to;
             let want = goal.saturating_sub(from).min(MAX_PERF_MAP_READ);
-            self.read_once(file, want);
+            match self.read_once(file, want, progress) {
+                Some(true) => {}
+                Some(false) => return true,
+                None => return false,
+            }
             if want < MAX_PERF_MAP_READ {
                 // Caught up; a partial last line waits for the next change.
+                if !self.still_holds_what_was_read(file) {
+                    return false;
+                }
                 self.stamp = Some(stamp);
-                return;
+                return true;
             }
-            if !after_read(self) || self.read_to == from {
-                return;
+            if self.read_to == from {
+                return true;
             }
         }
     }
 
-    /// Reads and parses up to `want` bytes from `read_to`, through the last complete line.
-    fn read_once(&mut self, file: &mut fs::File, want: u64) {
+    /// Reads and parses up to `want` bytes from `read_to`, through the last complete line:
+    /// `Some(true)` when done, `Some(false)` when `progress` said stop part way, `None`
+    /// when the first bytes read changed meanwhile (a rewrite, never an append).
+    fn read_once(
+        &mut self,
+        file: &mut fs::File,
+        want: u64,
+        progress: &PerfMapProgress,
+    ) -> Option<bool> {
         let tail = read_at(file, self.read_to, want).unwrap_or_default();
         // A partial last line waits for its newline, unless a full read has none.
         let complete = match tail.iter().rposition(|&b| b == b'\n') {
@@ -1254,22 +1313,29 @@ impl PerfMapFile {
             None if tail.len() as u64 == MAX_PERF_MAP_READ => tail.len(),
             None => 0,
         };
-        if complete > 0 {
-            self.entries.add_lines(&tail[..complete]);
-            self.advance(&tail[..complete]);
+        if complete == 0 {
+            return Some(true);
         }
-        if self.prefix.len() < PERF_MAP_PREFIX && self.read_to > self.prefix.len() as u64 {
-            let len = self.read_to.min(PERF_MAP_PREFIX as u64);
-            self.prefix = read_at(file, 0, len).unwrap_or_default();
+        let head = &tail[..complete.min(PERF_MAP_TAIL)];
+        if read_at(file, self.read_to, head.len() as u64).as_deref() != Some(head) {
+            return None;
         }
+        if !self
+            .entries
+            .add_lines(&tail[..complete], self.read_to, progress)
+        {
+            return Some(false);
+        }
+        self.advance(&tail[..complete]);
+        Some(true)
     }
 }
 
 /// Unread perf map bytes a stop parses itself. A larger backlog (a big map read for the
 /// first time or after a rewrite) goes to a [`PerfMapReader`], off the stop path.
 const PERF_MAP_INLINE_BYTES: u64 = 256 * 1024;
-/// Parsed perf map lines added per lock of the entries, so a lookup waits for one batch
-/// at most while a background read adds the rest.
+/// Perf map lines parsed and added per lock of the entries: a lookup waits for one batch
+/// at most, and a stopped read ends within one.
 const PERF_MAP_INSERT_BATCH: usize = 1024;
 
 /// One target's perf map: read up to some point, or being read in the background.
@@ -1278,17 +1344,37 @@ enum PerfMapState {
     Reading(PerfMapReader),
 }
 
+/// How far a read has got, and whether it should stop.
+#[derive(Default)]
+struct PerfMapProgress {
+    /// File offset parsed up to, batch by batch.
+    read_to: AtomicU64,
+    stop: AtomicBool,
+}
+
 /// A thread parsing a perf map backlog into the shared entries, which lookups use as
 /// they fill; when done it returns the read position to [`SymbolCache::perf_map`].
 struct PerfMapReader {
     ino: u64,
+    /// Size and mtime when the read started.
+    started: Stamp,
+    /// The file's first bytes when the read started.
+    prefix: Vec<u8>,
     /// File offset the reader stops at.
     goal: u64,
     entries: Arc<SharedPerfEntries>,
-    /// File offset parsed up to, as of the last full read.
-    read_to: Arc<AtomicU64>,
-    stop: Arc<AtomicBool>,
-    thread: Option<std::thread::JoinHandle<PerfMapFile>>,
+    progress: Arc<PerfMapProgress>,
+    /// The read state, or `None` when the file was rewritten while it was read.
+    thread: Option<std::thread::JoinHandle<Option<PerfMapFile>>>,
+}
+
+/// What became of a [`PerfMapReader`] at a stop.
+enum ReaderAtStop {
+    Reading(PerfMapReader),
+    Done(PerfMapFile),
+    /// The file was replaced or rewritten: read it again from the start. Holds the
+    /// discarded parse when the reader had finished, to drop off the stop path.
+    Rewritten(Option<PerfMapFile>),
 }
 
 impl PerfMapReader {
@@ -1302,56 +1388,68 @@ impl PerfMapReader {
         goal: u64,
         replaced: Option<PerfMapFile>,
     ) -> Self {
-        let read_to = Arc::new(AtomicU64::new(state.read_to));
-        let stop = Arc::new(AtomicBool::new(false));
-        let (ino, entries) = (state.ino, state.entries.clone());
-        let (parsed, stopped) = (read_to.clone(), stop.clone());
+        let progress = Arc::new(PerfMapProgress {
+            read_to: AtomicU64::new(state.read_to),
+            stop: AtomicBool::new(false),
+        });
+        let (ino, prefix, entries) = (state.ino, state.prefix.clone(), state.entries.clone());
+        let shared = progress.clone();
         let thread = std::thread::Builder::new()
             .name("perf-map-reader".into())
             .spawn(move || {
                 drop(replaced);
-                state.read_up_to(&mut file, goal, stamp, |state| {
-                    parsed.store(state.read_to, Ordering::Relaxed);
-                    !stopped.load(Ordering::Relaxed)
-                });
-                state
+                let intact = state.read_up_to(&mut file, goal, stamp, &shared);
+                intact.then_some(state)
             })
             .inspect_err(|e| tracing::warn!("symbols: perf map reader: {e}"))
             .ok();
         Self {
             ino,
+            started: stamp,
+            prefix,
             goal,
             entries,
-            read_to,
-            stop,
+            progress,
             thread,
         }
     }
 
-    /// The read state once the reader is done, else the reader back while it is still
-    /// reading file `ino`. A reader of a replaced file, or one that failed, is dropped
-    /// (which stops it) and the map is read again from the start.
-    fn finish(mut self, ino: u64) -> std::result::Result<PerfMapFile, Self> {
-        let running = self.thread.as_ref().is_some_and(|t| !t.is_finished());
-        if running && ino == self.ino {
-            return Err(self);
+    /// The reader at a stop that found `file` (`meta`): still reading, done, or reading
+    /// a file that was since replaced or rewritten (another inode, shorter, a new mtime at
+    /// the same size, or other first bytes). A dropped reader stops within one batch.
+    fn at_stop(mut self, file: &mut fs::File, meta: &fs::Metadata) -> ReaderAtStop {
+        let (len, mtime) = self.started;
+        let rewritten = meta.ino() != self.ino
+            || meta.len() < len
+            || (meta.len() == len && meta.modified().ok() != mtime)
+            || read_at(file, 0, self.prefix.len() as u64).as_deref() != Some(&self.prefix[..]);
+        let finished = match self.thread.take() {
+            Some(thread) if !thread.is_finished() => {
+                if !rewritten {
+                    self.thread = Some(thread);
+                    return ReaderAtStop::Reading(self);
+                }
+                return ReaderAtStop::Rewritten(None);
+            }
+            Some(thread) => thread.join().ok().flatten(),
+            None => None,
+        };
+        match finished {
+            Some(state) if !rewritten => ReaderAtStop::Done(state),
+            discarded => ReaderAtStop::Rewritten(discarded),
         }
-        Ok(match self.thread.take() {
-            Some(thread) if thread.is_finished() => thread.join().unwrap_or_default(),
-            _ => PerfMapFile::default(),
-        })
     }
 
     /// The map as parsed so far.
     fn snapshot(&self, path: String, len: u64) -> PerfMap {
-        let read_to = self.read_to.load(Ordering::Relaxed);
+        let read_to = self.progress.read_to.load(Ordering::Relaxed);
         PerfMap::new(path, read_to, &self.entries, len, Some(self.goal))
     }
 }
 
 impl Drop for PerfMapReader {
     fn drop(&mut self) {
-        self.stop.store(true, Ordering::Relaxed);
+        self.progress.stop.store(true, Ordering::Relaxed);
     }
 }
 
@@ -1360,42 +1458,101 @@ fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     m.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
-/// Perf map entries shared by lookups and a background read. The read adds parsed lines
-/// `PERF_MAP_INSERT_BATCH` per lock and lets a waiting lookup in before its next batch,
-/// so a lookup never waits for more than one batch.
+/// No read is adding perf map lines.
+const ADDING_NONE: u8 = 0;
+/// A read is adding lines.
+const ADDING: u8 = 1;
+/// A read is adding lines and a lookup just held the lock: the read's batch goes next.
+const ADDING_DUE: u8 = 2;
+
+/// Perf map entries shared by lookups and a background read. The read parses and adds
+/// lines `PERF_MAP_INSERT_BATCH` per lock; lookups and batches take turns when both
+/// want the lock, so neither waits long for the other.
 #[derive(Default)]
 struct SharedPerfEntries {
     entries: Mutex<PerfMapEntries>,
     /// Lookups waiting for `entries`.
     waiting: AtomicUsize,
+    /// `ADDING_NONE`, `ADDING` or `ADDING_DUE`.
+    adding: AtomicU8,
+}
+
+/// A lookup's hold on [`SharedPerfEntries`]; releasing it gives a running read its turn.
+struct PerfEntriesGuard<'a> {
+    entries: std::sync::MutexGuard<'a, PerfMapEntries>,
+    shared: &'a SharedPerfEntries,
+}
+
+impl std::ops::Deref for PerfEntriesGuard<'_> {
+    type Target = PerfMapEntries;
+
+    fn deref(&self) -> &PerfMapEntries {
+        &self.entries
+    }
+}
+
+impl Drop for PerfEntriesGuard<'_> {
+    fn drop(&mut self) {
+        let _ = self.shared.adding.compare_exchange(
+            ADDING,
+            ADDING_DUE,
+            Ordering::SeqCst,
+            Ordering::SeqCst,
+        );
+    }
 }
 
 impl SharedPerfEntries {
-    fn lock(&self) -> std::sync::MutexGuard<'_, PerfMapEntries> {
+    fn lock(&self) -> PerfEntriesGuard<'_> {
+        while self.adding.load(Ordering::SeqCst) == ADDING_DUE {
+            std::thread::yield_now();
+        }
         self.waiting.fetch_add(1, Ordering::SeqCst);
         let entries = lock(&self.entries);
         self.waiting.fetch_sub(1, Ordering::SeqCst);
-        entries
+        PerfEntriesGuard {
+            entries,
+            shared: self,
+        }
     }
 
-    /// Parses perf map `text` and adds its lines; the parsing, the costly part, holds no
-    /// lock.
-    fn add_lines(&self, text: &[u8]) {
-        let mut parsed = text
-            .split(|&b| b == b'\n')
-            .filter_map(parse_perf_map_line)
-            .collect::<Vec<_>>()
-            .into_iter()
-            .peekable();
-        while parsed.peek().is_some() {
-            while self.waiting.load(Ordering::SeqCst) > 0 {
+    /// Parses perf map `text` (from file offset `from`) and adds its lines, a batch at a
+    /// time, recording each batch in `progress`; parsing holds no lock. `false` when
+    /// `progress` said stop before the end.
+    fn add_lines(&self, text: &[u8], from: u64, progress: &PerfMapProgress) -> bool {
+        self.adding.store(ADDING, Ordering::SeqCst);
+        let mut lines = text.split(|&b| b == b'\n');
+        let mut parsed_to = 0;
+        let finished = loop {
+            let mut batch = Vec::with_capacity(PERF_MAP_INSERT_BATCH);
+            while batch.len() < PERF_MAP_INSERT_BATCH {
+                let Some(line) = lines.next() else { break };
+                parsed_to = (parsed_to + line.len() + 1).min(text.len());
+                batch.extend(parse_perf_map_line(line));
+            }
+            if batch.is_empty() {
+                break true;
+            }
+            if progress.stop.load(Ordering::Relaxed) {
+                break false;
+            }
+            while self.waiting.load(Ordering::SeqCst) > 0
+                && self.adding.load(Ordering::SeqCst) != ADDING_DUE
+            {
                 std::thread::yield_now();
             }
             let mut entries = lock(&self.entries);
-            for (start, end, name) in parsed.by_ref().take(PERF_MAP_INSERT_BATCH) {
+            for (start, end, name) in batch {
                 entries.insert(start, end, name);
             }
-        }
+            drop(entries);
+            self.adding.store(ADDING, Ordering::SeqCst);
+            progress
+                .read_to
+                .store(from + parsed_to as u64, Ordering::Relaxed);
+        };
+        self.adding.store(ADDING_NONE, Ordering::SeqCst);
+        finished
     }
 }
 
@@ -1435,7 +1592,7 @@ impl PerfMap {
         }
     }
 
-    fn entries(&self) -> std::sync::MutexGuard<'_, PerfMapEntries> {
+    fn entries(&self) -> PerfEntriesGuard<'_> {
         self.entries.lock()
     }
 
@@ -1658,7 +1815,6 @@ impl Location {
     }
 }
 
-/// Whether source path `path` is `wanted` or ends with `/wanted`.
 /// Most items an error lists before summing up the rest as `and N more`.
 const MAX_LISTED: usize = 8;
 
@@ -1673,6 +1829,7 @@ fn capped_list<S: AsRef<str>>(items: &[S], sep: &str) -> String {
     out.join(sep)
 }
 
+/// Whether source path `path` is `wanted` or ends with `/wanted`.
 fn path_matches(path: &str, wanted: &str) -> bool {
     let wanted = wanted.trim_start_matches("./");
     path == wanted || path.ends_with(&format!("/{wanted}"))
@@ -1730,6 +1887,8 @@ pub struct Resolver {
     modules: Vec<Module>,
     /// The main binary is mapped but its ELF could not be parsed: (path, why).
     main_unreadable: Option<(String, String)>,
+    /// Mapped files whose ELF could not be loaded: (path, why).
+    unloadable: Vec<(String, String)>,
     perf_map: Option<PerfMap>,
 }
 
@@ -1924,6 +2083,15 @@ impl Resolver {
             .filter(|m| module_filter.is_none_or(|f| basename(&m.info.path) == f))
             .collect();
         if let (Some(module), []) = (module_filter, &modules[..]) {
+            let failed = self
+                .unloadable
+                .iter()
+                .find(|(path, _)| basename(path) == module);
+            if let Some((path, why)) = failed {
+                bail!(
+                    "module {module} is mapped ({path}) but its symbols could not be loaded: {why}"
+                );
+            }
             bail!(
                 "module {module} is not loaded (`{s}`); pass a loaded module's file name, \
                  as `lookup_symbol` lists it"
@@ -2718,6 +2886,7 @@ int main(int argc, char **) {
                     is_main: true,
                 }],
                 main_unreadable: None,
+                unloadable: Vec::new(),
                 perf_map: None,
             };
             let at = |q: &str| {
@@ -2805,6 +2974,7 @@ int main(int argc, char **) {
                     is_main: true,
                 }],
                 main_unreadable: None,
+                unloadable: Vec::new(),
                 perf_map: None,
             }
         };
@@ -2902,6 +3072,7 @@ int main(int argc, char **) {
         Resolver {
             modules,
             main_unreadable: None,
+            unloadable: Vec::new(),
             perf_map: None,
         }
     }
@@ -3000,6 +3171,18 @@ int main(int argc, char **) {
             assert!(e.contains("module nolib.so is not loaded"), "{q}: {e}");
             assert!(!e.contains("source file"), "{q}: {e}");
         }
+        // A module that is mapped but whose ELF failed to load is no "not loaded" module.
+        let mut r = r;
+        r.unloadable
+            .push(("/x/libbad.so".into(), "not an ELF file".into()));
+        let e = format!("{:#}", r.resolve_str("libbad.so!main").unwrap_err());
+        assert!(
+            e.contains(
+                "module libbad.so is mapped (/x/libbad.so) but its symbols could not be \
+                 loaded: not an ELF file"
+            ),
+            "{e}"
+        );
     }
 
     #[test]
@@ -3270,7 +3453,7 @@ int main(int argc, char **) {
 
     fn perf_entries(text: &str) -> PerfMapEntries {
         let entries = SharedPerfEntries::default();
-        entries.add_lines(text.as_bytes());
+        entries.add_lines(text.as_bytes(), 0, &PerfMapProgress::default());
         entries.entries.into_inner().unwrap()
     }
 
@@ -3370,6 +3553,7 @@ int main(int argc, char **) {
         Resolver {
             modules: Vec::new(),
             main_unreadable: None,
+            unloadable: Vec::new(),
             perf_map: Some(map),
         }
     }
@@ -3385,17 +3569,16 @@ int main(int argc, char **) {
         fs::write(&path, &text).unwrap();
         let mut cache = SymbolCache::default();
 
-        // The stop that finds the backlog leaves it to a background read. The byte count
-        // moves after each full 8 MiB read, so for this map it stays 0 until the end.
+        // The stop that finds the backlog leaves it to a background read.
         let first = cache.perf_map(pid, pid).unwrap();
         assert_eq!(first.reading_to, Some(text.len() as u64));
-        assert_eq!(first.bytes, 0);
         let r = perf_map_resolver(first);
         let err = format!("{:#}", r.resolve_str("perf-map!absent").unwrap_err());
         assert!(
             err.contains(&format!(
-                "no perf map entry `absent` in /tmp/perf-<pid>.map ({path} is still being \
-                 read: 0 of {} bytes parsed, so names may be missing; retry shortly)",
+                "no perf map entry `absent` in /tmp/perf-<pid>.map ({path} is still being read: "
+            )) && err.contains(&format!(
+                " of {} bytes parsed, so names may be missing; retry shortly)",
                 text.len()
             )),
             "{err}"
@@ -3454,41 +3637,117 @@ int main(int argc, char **) {
     }
 
     #[test]
-    fn perf_map_reads_publish_each_chunk_and_resume_after_stopping_early() {
+    fn perf_map_reads_stop_resume_and_notice_rewrites_between_reads() {
         let _file = PERF_MAP_FILE.lock().unwrap_or_else(|e| e.into_inner());
         let pid = std::process::id() as i32;
         let path = format!("/tmp/perf-{pid}.map");
-        let line_len = perf_lines(0x7f00_0000_0000, 1, "chunked_entry").len() as u64;
-        let n = MAX_PERF_MAP_READ / line_len + 1000;
-        fs::write(&path, perf_lines(0x7f00_0000_0000, n, "chunked_entry")).unwrap();
-        let meta = fs::metadata(&path).unwrap();
-        let stamp: Stamp = (meta.len(), meta.modified().ok());
+        let base = 0x7f00_0000_0000;
+        fs::write(&path, perf_lines(base, 5000, "first")).unwrap();
+        let stamp_of = |path: &str| -> (Stamp, u64) {
+            let meta = fs::metadata(path).unwrap();
+            ((meta.len(), meta.modified().ok()), meta.ino())
+        };
+        let (stamp, ino) = stamp_of(&path);
         let mut file = fs::File::open(&path).unwrap();
-
         let mut state = PerfMapFile {
-            ino: meta.ino(),
+            ino,
             ..PerfMapFile::default()
         };
-        let mut published = Vec::new();
-        state.read_up_to(&mut file, meta.len(), stamp, |s| {
-            published.push((s.read_to, s.entries.lock().by_start.len()));
-            false
-        });
-        // The first read ends at the last full line of 8 MiB; stopping there leaves the
-        // stamp unset, so the next stop carries on.
-        let first_read = MAX_PERF_MAP_READ / line_len * line_len;
-        assert_eq!(published, [(first_read, (first_read / line_len) as usize)]);
-        assert_eq!((state.read_to, state.stamp), (first_read, None));
+        assert!(state.still_holds_what_was_read(&mut file));
+        assert_eq!(state.prefix.len(), PERF_MAP_PREFIX);
 
-        let mut later = Vec::new();
-        state.read_up_to(&mut file, meta.len(), stamp, |s| {
-            later.push(s.read_to);
-            true
-        });
-        assert!(later.is_empty(), "{later:?}");
-        assert_eq!((state.read_to, state.stamp), (meta.len(), Some(stamp)));
-        assert_eq!(state.entries.lock().by_start.len() as u64, n);
+        // Told to stop, a read parses nothing and leaves the stamp unset to resume.
+        let stopped = PerfMapProgress::default();
+        stopped.stop.store(true, Ordering::Relaxed);
+        assert!(state.read_up_to(&mut file, stamp.0, stamp, &stopped));
+        assert_eq!((state.read_to, state.stamp), (0, None));
+        let progress = PerfMapProgress::default();
+        assert!(state.read_up_to(&mut file, stamp.0, stamp, &progress));
+        assert_eq!((state.read_to, state.stamp), (stamp.0, Some(stamp)));
+        assert_eq!(progress.read_to.load(Ordering::Relaxed), stamp.0);
+        assert_eq!(state.entries.lock().by_start.len(), 5000);
+
+        // An append continues the read.
+        let mut f = fs::OpenOptions::new().append(true).open(&path).unwrap();
+        std::io::Write::write_all(&mut f, perf_lines(base + 0x100_0000, 10, "more").as_bytes())
+            .unwrap();
+        drop(f);
+        let (stamp, _) = stamp_of(&path);
+        assert!(state.read_up_to(&mut file, stamp.0, stamp, &progress));
+        assert_eq!(state.entries.lock().by_start.len(), 5010);
+
+        // A longer rewrite in place that keeps the first lines is no append.
+        let rewritten = perf_lines(base, 20, "first") + &perf_lines(base + 20 * 0x40, 6000, "new");
+        rewrite_in_place(&path, &rewritten);
+        let (stamp, _) = stamp_of(&path);
+        assert!(!state.read_up_to(&mut file, stamp.0, stamp, &progress));
         fs::remove_file(&path).unwrap();
+    }
+
+    /// `n` lines named `old`, read in the background until `bytes` passes `at`, then
+    /// rewritten in place (same inode, longer) as `text`; returns the settled map.
+    fn rewrite_during_background_read(n: u64, at: u64, text: impl Fn() -> String) -> PerfMap {
+        let pid = std::process::id() as i32;
+        let path = format!("/tmp/perf-{pid}.map");
+        fs::write(&path, perf_lines(0x7f00_0000_0000, n, "old")).unwrap();
+        let mut cache = SymbolCache::default();
+        loop {
+            let map = cache.perf_map(pid, pid).unwrap();
+            if map.bytes >= at || map.reading_to.is_none() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        std::thread::sleep(std::time::Duration::from_millis(40));
+        rewrite_in_place(&path, &text());
+        let map = settled_perf_map(&mut cache, pid);
+        cache.forget_process(pid);
+        fs::remove_file(&path).unwrap();
+        map
+    }
+
+    fn names_starting(map: &PerfMap, prefix: &str, from: u64) -> usize {
+        let entries = map.entries();
+        entries
+            .by_start
+            .range(from..)
+            .filter(|(_, e)| e.name.starts_with(prefix))
+            .count()
+    }
+
+    #[test]
+    fn perf_map_rewritten_in_place_during_its_first_background_read_is_read_again() {
+        let _file = PERF_MAP_FILE.lock().unwrap_or_else(|e| e.into_inner());
+        let base = 0x7f00_0000_0000;
+        let map = rewrite_during_background_read(750_000, 0, || perf_lines(base, 751_000, "new"));
+        assert_eq!(names_starting(&map, "old_", 0), 0);
+        assert_eq!(map.entries().at(base).map(|r| r.2), Some("new_0000000"));
+        assert_eq!(map.entries().by_start.len(), 751_000);
+    }
+
+    #[test]
+    fn perf_map_rewritten_in_place_late_in_a_background_read_is_read_again() {
+        let _file = PERF_MAP_FILE.lock().unwrap_or_else(|e| e.into_inner());
+        let base = 0x7f00_0000_0000;
+        let map = rewrite_during_background_read(750_000, MAX_PERF_MAP_READ - 64, || {
+            perf_lines(base, 751_000, "new")
+        });
+        assert_eq!(names_starting(&map, "old_", 0), 0);
+        assert_eq!(map.entries().at(base).map(|r| r.2), Some("new_0000000"));
+    }
+
+    #[test]
+    fn perf_map_rewritten_keeping_its_first_lines_late_in_a_read_is_read_again() {
+        let _file = PERF_MAP_FILE.lock().unwrap_or_else(|e| e.into_inner());
+        let base = 0x7f00_0000_0000;
+        let map = rewrite_during_background_read(750_000, MAX_PERF_MAP_READ - 64, || {
+            perf_lines(base, 20, "old") + &perf_lines(base + 20 * 0x40, 751_000, "new")
+        });
+        assert_eq!(names_starting(&map, "old_", base + 20 * 0x40), 0);
+        assert_eq!(
+            map.entries().at(base + 20 * 0x40).map(|r| r.2),
+            Some("new_0000000")
+        );
     }
 
     #[test]
