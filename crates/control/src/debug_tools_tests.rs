@@ -2284,6 +2284,28 @@ async fn stop_at_exit_through_exec_fork_vfork_and_odd_statuses() {
     assert_eq!(gone["stop_reason"]["signal"], "SIGSEGV", "{gone}");
 }
 
+/// Wait until `pid` (just spawned) sits in its `sleep`. `Command::spawn` returns once
+/// the child's execve is past the point of no return, not once it is done. An attach
+/// that lands mid-exec gets the legacy post-exec SIGTRAP (PTRACE_O_TRACEEXEC is not
+/// set yet) as its first stop, so the attach's own SIGSTOP stays pending and is
+/// reported later as an extra `signal` stop in the loader.
+async fn wait_until_sleeping(pid: i32) {
+    let sleeping = [libc::SYS_clock_nanosleep, libc::SYS_nanosleep].map(|n| n.to_string());
+    let started = std::time::Instant::now();
+    loop {
+        let syscall = std::fs::read_to_string(format!("/proc/{pid}/syscall")).unwrap_or_default();
+        let nr = syscall.split_whitespace().next().unwrap_or_default();
+        if sleeping.iter().any(|s| s == nr) {
+            return;
+        }
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(10),
+            "pid {pid} never reached its sleep: {syscall:?}"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(2)).await;
+    }
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn step_detach_and_attach_around_the_exiting_stop() {
     let _serial = crate::tracer::TEST_SERIAL.lock().await;
@@ -2345,6 +2367,7 @@ async fn step_detach_and_attach_around_the_exiting_stop() {
             .current_dir(&root)
             .spawn()
             .expect("spawn exits");
+        wait_until_sleeping(child.id() as i32).await;
         let mut args = json!({ "pid": child.id() as i64 });
         if let Some(mode) = asked {
             args["stop_at_exit"] = json!(mode);

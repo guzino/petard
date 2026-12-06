@@ -1662,9 +1662,13 @@ mod tests {
 
     #[tokio::test]
     async fn feedback_forward_tolerates_connection_refused() {
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let base = format!("http://{}", listener.local_addr().unwrap());
-        drop(listener);
+        // Bound but never listening: the kernel refuses every connect to this
+        // port, and holding it (without SO_REUSEADDR) for the whole test keeps
+        // a parallel test from claiming it. Dropping a listener would leave a
+        // window where another test could bind the port and accept.
+        let reserved = tokio::net::TcpSocket::new_v4().unwrap();
+        reserved.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+        let base = format!("http://{}", reserved.local_addr().unwrap());
         let out = forward_feedback(&base, &feedback()).await;
         assert_eq!(out["delivered"], false);
         assert!(out["error"]
