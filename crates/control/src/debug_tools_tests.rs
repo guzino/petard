@@ -9286,6 +9286,351 @@ async fn force_return_treats_nontrivial_cpp_class_as_sret() {
     assert_eq!(stdout, "fd=4 plain=9\n", "{out}");
 }
 
+/// `float` and `double` returns forced with and without a matching `float_size` (#552).
+const FORCE_RETURN_WIDTH_FIXTURE: &str = r#"#include <stdio.h>
+volatile long sink;
+__attribute__((noinline)) float fhalf(int n) {
+    sink = n;
+    return n / 2.0f;
+}
+__attribute__((noinline)) double dhalf(int n) {
+    sink = n;
+    return n / 2.0;
+}
+int main(void) {
+    float a = fhalf(1);
+    float b = fhalf(2);
+    double c = dhalf(3);
+    printf("a=%.3f b=%.3f c=%.3f\n", a, b, c);
+    return 0;
+}
+"#;
+
+/// #552: `float` is written at the DWARF return type's width; a `float_size` that
+/// disagrees is converted and reported with `exact: false`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn force_return_converts_float_width_to_the_return_type() {
+    let _serial = crate::tracer::TEST_SERIAL.lock().await;
+    for cc in compilers("gcc", "clang") {
+        let state = cc_state(
+            cc,
+            "c",
+            &format!("debug-552-width-{cc}"),
+            "fw",
+            FORCE_RETURN_WIDTH_FIXTURE,
+            &["-O0"],
+        )
+        .await;
+        tool(&state, "launch", json!({ "binary": "fw" })).await;
+
+        // No float_size: a float return gets a 4-byte float, exactly.
+        stop_at(&state, json!("fhalf"), false).await;
+        let exact = tool(&state, "force_return", json!({ "float": 2.5 })).await;
+        assert_eq!(exact["exact"], true, "{cc}: {exact}");
+        assert_eq!(exact["value"]["float_size"], 4, "{cc}: {exact}");
+
+        // float_size 8 for a float return: converted, not exact.
+        stop_at(&state, json!("fhalf"), false).await;
+        let wide = tool(
+            &state,
+            "force_return",
+            json!({ "float": 1.5, "float_size": 8 }),
+        )
+        .await;
+        assert_eq!(wide["exact"], false, "{cc}: {wide}");
+        let why = text(&wide["warnings"][0]);
+        assert!(
+            why.contains("float_size 8") && why.contains("4-byte"),
+            "{cc}: {wide}"
+        );
+        assert_eq!(wide["value"]["float_size"], 4, "{cc}: {wide}");
+
+        // float_size 4 for a double return: converted, not exact.
+        stop_at(&state, json!("dhalf"), false).await;
+        let narrow = tool(
+            &state,
+            "force_return",
+            json!({ "float": 0.75, "float_size": 4 }),
+        )
+        .await;
+        assert_eq!(narrow["exact"], false, "{cc}: {narrow}");
+        let why = text(&narrow["warnings"][0]);
+        assert!(
+            why.contains("float_size 4") && why.contains("8-byte"),
+            "{cc}: {narrow}"
+        );
+
+        let exit = cont_to_exit(&state).await;
+        assert_eq!(exit["stop_reason"]["kind"], "exited", "{cc}: {exit}");
+        let out = tool(&state, "read_output", json!({})).await;
+        let stdout = text(&out["stdout"]["text"]);
+        assert_eq!(stdout, "a=2.500 b=1.500 c=0.750\n", "{cc}: {out}");
+    }
+}
+
+/// Classes that are or are not trivial for the purposes of calls (#552): dynamic ones
+/// (a virtual function, an inherited vptr, a virtual base) and one whose copy and move
+/// constructors are all deleted go through a hidden pointer; one with a deleted copy and
+/// a defaulted move constructor comes back in rax.
+const FORCE_RETURN_ITANIUM_FIXTURE: &str = r#"#include <cstdio>
+volatile long sink;
+struct Dyn {
+    long a;
+    virtual long get() const { return a; }
+};
+struct DynKid : Dyn {};
+struct VBase { long a; };
+struct VKid : virtual VBase {};
+struct MoveOnly {
+    long a;
+    explicit MoveOnly(long x) : a(x) {}
+    MoveOnly(const MoveOnly &) = delete;
+    MoveOnly(MoveOnly &&) = default;
+};
+struct NoCopy {
+    long a;
+    explicit NoCopy(long x) : a(x) {}
+    NoCopy(const NoCopy &) = delete;
+};
+extern "C" __attribute__((noinline)) Dyn mkdyn(long x) {
+    sink = x;
+    Dyn d;
+    d.a = x;
+    return d;
+}
+extern "C" __attribute__((noinline)) DynKid mkkid(long x) {
+    sink = x;
+    DynKid d;
+    d.a = x;
+    return d;
+}
+extern "C" __attribute__((noinline)) VKid mkvkid(long x) {
+    sink = x;
+    VKid v;
+    v.a = x;
+    return v;
+}
+extern "C" __attribute__((noinline)) MoveOnly mkmove(long x) {
+    sink = x;
+    return MoveOnly(x);
+}
+extern "C" __attribute__((noinline)) NoCopy mknocopy(long x) {
+    sink = x;
+    return NoCopy(x);
+}
+int main() {
+    Dyn d = mkdyn(1);
+    DynKid k = mkkid(2);
+    VKid v = mkvkid(3);
+    MoveOnly m = mkmove(4);
+    NoCopy n = mknocopy(5);
+    std::printf("%ld %ld %ld %ld %ld\n", d.get(), k.get(), v.a, m.a, n.a);
+    return 0;
+}
+"#;
+
+/// #552: the Itanium "non-trivial for the purposes of calls" rule for dynamic classes and
+/// deleted copy constructors, with g++ (no DW_AT_calling_convention) and clang++.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn force_return_applies_itanium_trivial_for_calls_rule() {
+    let _serial = crate::tracer::TEST_SERIAL.lock().await;
+    for cc in compilers("g++", "clang++") {
+        let state = cc_state(
+            cc,
+            "cpp",
+            &format!("debug-552-itanium-{cc}"),
+            "ita",
+            FORCE_RETURN_ITANIUM_FIXTURE,
+            &["-O0", "-std=c++17"],
+        )
+        .await;
+        tool(&state, "launch", json!({ "binary": "ita" })).await;
+        // sret: refused, naming why; the function then runs to its real return.
+        // gcc writes no DW_AT_calling_convention, so the reason is Petard's own reading
+        // of the class (the vptr of DynKid is Dyn's); clang's attribute decides.
+        for (func, class, dynamic) in [
+            ("mkdyn", "Dyn", "Dyn is dynamic"),
+            ("mkkid", "DynKid", "Dyn is dynamic"),
+            ("mkvkid", "VKid", "VKid is dynamic (a virtual base)"),
+        ] {
+            let why = if cc == "g++" {
+                dynamic.to_string()
+            } else {
+                format!("{class} DW_CC_pass_by_reference")
+            };
+            stop_at(&state, json!(func), false).await;
+            let err = call_tool("force_return", json!({ "value": "$rdi" }), &state)
+                .await
+                .unwrap_err()
+                .to_string();
+            assert!(err.starts_with("unsafe_pop: "), "{cc} {func}: {err}");
+            assert!(
+                err.contains(&format!("returns struct {class} (")) && err.contains("sret"),
+                "{cc} {func}: {err}"
+            );
+            assert!(err.contains(&why), "{cc} {func}: {err}");
+        }
+        // A deleted copy and a defaulted move constructor: trivial for calls, in rax.
+        stop_at(&state, json!("mkmove"), false).await;
+        let moved = tool(&state, "force_return", json!({ "value": 40 })).await;
+        assert_eq!(moved["exact"], false, "{cc}: {moved}");
+        let why = text(&moved["warnings"][0]);
+        assert!(
+            why.contains("aggregate") && !why.contains("sret"),
+            "{cc}: {moved}"
+        );
+        // Only a deleted copy constructor (no move constructor is declared): sret.
+        stop_at(&state, json!("mknocopy"), false).await;
+        let err = call_tool("force_return", json!({ "value": "$rdi" }), &state)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(err.starts_with("unsafe_pop: "), "{cc}: {err}");
+        assert!(
+            err.contains("returns struct NoCopy (8 bytes)"),
+            "{cc}: {err}"
+        );
+        if cc == "g++" {
+            // gcc writes no DW_AT_calling_convention: Petard's own reading of the class.
+            assert!(err.contains("all deleted"), "{cc}: {err}");
+        }
+
+        let exit = cont_to_exit(&state).await;
+        assert_eq!(exit["stop_reason"]["kind"], "exited", "{cc}: {exit}");
+        let out = tool(&state, "read_output", json!({})).await;
+        let stdout = text(&out["stdout"]["text"]);
+        assert_eq!(stdout, "1 2 3 40 5\n", "{cc}: {out}");
+    }
+}
+
+/// A defaulted copy constructor, a user-provided one with a compiled body, and a class
+/// with none (#552).
+const FORCE_RETURN_DWARF4_FIXTURE: &str = r#"#include <cstdio>
+volatile long sink;
+struct Defaulted {
+    long a;
+    explicit Defaulted(long x) : a(x) {}
+    Defaulted(const Defaulted &) = default;
+};
+struct Provided {
+    long a;
+    explicit Provided(long x) : a(x) {}
+    Provided(const Provided &o) : a(o.a) { sink = o.a; }
+};
+struct Plain { long a; };
+extern "C" __attribute__((noinline)) Defaulted mkdefaulted(long x) {
+    sink = x;
+    return Defaulted(x);
+}
+extern "C" __attribute__((noinline)) Provided mkprovided(long x) {
+    sink = x;
+    return Provided(x);
+}
+extern "C" __attribute__((noinline)) Plain mkplain(long x) {
+    sink = x;
+    Plain p = {x};
+    return p;
+}
+int main() {
+    Defaulted d = mkdefaulted(1);
+    Provided p = mkprovided(2);
+    Provided q = p;
+    Plain l = mkplain(3);
+    std::printf("%ld %ld %ld\n", d.a, q.a, l.a);
+    return 0;
+}
+"#;
+
+/// #552: without DW_AT_calling_convention (gcc) and DW_AT_defaulted (strict DWARF 4), a
+/// declared `= default` copy constructor cannot be told from a user-provided one: the
+/// class is refused as possibly sret and forced only with `exact: false`. A compiled body
+/// still proves a user-provided one. With gcc's DWARF 5 the same class is trivial. clang
+/// in strict DWARF 4 also drops DW_AT_calling_convention and is read the same way.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn force_return_is_inexact_when_strict_dwarf4_cannot_classify_a_class() {
+    let _serial = crate::tracer::TEST_SERIAL.lock().await;
+    let mut runs = vec![("g++", true), ("g++", false)];
+    if compilers("g++", "clang++").contains(&"clang++") {
+        runs.push(("clang++", true));
+    }
+    for (cc, strict) in runs {
+        let flags: &[&str] = if strict {
+            &["-O0", "-gdwarf-4", "-gstrict-dwarf"]
+        } else {
+            &["-O0", "-gdwarf-5"]
+        };
+        let state = cc_state(
+            cc,
+            "cpp",
+            &format!("debug-552-dwarf4-{cc}-{strict}"),
+            "d4",
+            FORCE_RETURN_DWARF4_FIXTURE,
+            flags,
+        )
+        .await;
+        tool(&state, "launch", json!({ "binary": "d4" })).await;
+
+        stop_at(&state, json!("mkdefaulted"), false).await;
+        let forced = if strict {
+            let err = call_tool("force_return", json!({ "value": 11 }), &state)
+                .await
+                .unwrap_err()
+                .to_string();
+            assert!(err.starts_with("unsafe_pop: "), "{err}");
+            assert!(
+                err.contains("may return struct Defaulted (8 bytes)")
+                    && err.contains("does not mark = default"),
+                "{cc}: {err}"
+            );
+            let forced = tool(
+                &state,
+                "force_return",
+                json!({ "value": 11, "force": true }),
+            )
+            .await;
+            assert!(
+                text(&forced["warnings"][0]).contains("may return"),
+                "{cc}: {forced}"
+            );
+            forced
+        } else {
+            let forced = tool(&state, "force_return", json!({ "value": 11 })).await;
+            assert!(
+                text(&forced["warnings"][0]).contains("aggregate"),
+                "{cc}: {forced}"
+            );
+            forced
+        };
+        assert_eq!(forced["exact"], false, "{cc}: {forced}");
+
+        // A body for the copy constructor in the unit: certainly user-provided.
+        stop_at(&state, json!("mkprovided"), false).await;
+        let err = call_tool("force_return", json!({ "value": "$rdi" }), &state)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("returns struct Provided (8 bytes)")
+                && err.contains("user-provided copy or move constructor"),
+            "{cc} strict={strict}: {err}"
+        );
+
+        // No user-declared special members: a small aggregate either way.
+        stop_at(&state, json!("mkplain"), false).await;
+        let plain = tool(&state, "force_return", json!({ "value": 13 })).await;
+        assert!(
+            text(&plain["warnings"][0]).contains("aggregate"),
+            "{cc}: {plain}"
+        );
+
+        let exit = cont_to_exit(&state).await;
+        assert_eq!(exit["stop_reason"]["kind"], "exited", "{cc}: {exit}");
+        let out = tool(&state, "read_output", json!({})).await;
+        let stdout = text(&out["stdout"]["text"]);
+        assert_eq!(stdout, "11 2 13\n", "{cc} strict={strict}: {out}");
+    }
+}
+
 /// One process event per mode, then `tick(child pid or status)` (#485).
 const PROC_EVENTS_FIXTURE: &str = r#"#include <stdio.h>
 #include <stdlib.h>
