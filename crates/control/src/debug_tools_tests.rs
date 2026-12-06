@@ -3402,6 +3402,107 @@ async fn continue_reports_exit_when_main_exits_as_a_worker_reports_a_breakpoint(
     }
 }
 
+/// The leader and one worker keep hitting `hit`; the other worker spins until five hits
+/// are in, then writes through NULL. It is stopped with the others at each breakpoint
+/// stop, so it faults right as the threads are resumed from one.
+const SEGV_DURING_RESUME_FIXTURE: &str = r#"#include <pthread.h>
+volatile long hits;
+__attribute__((noinline)) void hit(void) {
+    __atomic_add_fetch(&hits, 1, __ATOMIC_SEQ_CST);
+}
+void *hitter(void *arg) {
+    (void)arg;
+    for (;;) hit();
+}
+void *faulter(void *arg) {
+    (void)arg;
+    while (hits < 5) {
+    }
+    *(volatile int *)0 = 1;
+    return NULL;
+}
+int main(void) {
+    pthread_t t[2];
+    pthread_create(&t[0], NULL, hitter, NULL);
+    pthread_create(&t[1], NULL, faulter, NULL);
+    for (;;) hit();
+}
+"#;
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn segv_in_a_worker_as_threads_resume_is_delivered_and_ends_the_process() {
+    // #540: a worker faults while the threads are resumed from a breakpoint stop. After
+    // the SIGSEGV stop, the next `continue` reported a phantom SIGTRAP on the leader and
+    // the one after failed with `PTRACE_POKEDATA failed: ESRCH` instead of reporting the
+    // process killed. The fault racing the other threads' breakpoint hits is the point,
+    // so loop.
+    let _serial = crate::tracer::TEST_SERIAL.lock().await;
+    let (state, _root) = pthread_state(
+        "debug-segv-during-resume",
+        "segv",
+        SEGV_DURING_RESUME_FIXTURE,
+    )
+    .await;
+    for run in 0..20 {
+        // Every other run without the exit stop (#490), the way the issue was found.
+        let stop_at_exit = if run % 2 == 0 { "process" } else { "never" };
+        let launched = tool(
+            &state,
+            "launch",
+            json!({ "binary": "segv", "stop_at_exit": stop_at_exit }),
+        )
+        .await;
+        let leader = launched["pid"].as_i64().unwrap();
+        tool(&state, "set_breakpoint", json!({ "addr": "hit" })).await;
+        // `kind:signal`, with `@L` for a stop of the leader.
+        let mut seen: Vec<String> = Vec::new();
+        let gone = loop {
+            let what = format!("run {run} ({stop_at_exit}) after {seen:?}");
+            let stop = tokio::time::timeout(
+                std::time::Duration::from_secs(5),
+                call_tool("continue", json!({}), &state),
+            )
+            .await
+            .unwrap_or_else(|_| panic!("{what}: continue hung"))
+            .unwrap_or_else(|e| panic!("{what}: continue failed: {e:#}"));
+            let r = &stop["stop_reason"];
+            let kind = text(&r["kind"]);
+            let on_leader = if r["tid"].as_i64() == Some(leader) {
+                "@L"
+            } else {
+                ""
+            };
+            seen.push(format!("{kind}:{}{on_leader}", text(&r["signal"])));
+            if !matches!(kind, "breakpoint" | "signal" | "exiting") {
+                break stop;
+            }
+            assert!(seen.len() < 200, "{what}: the worker never faulted");
+        };
+        let what = format!("run {run} ({stop_at_exit}): {seen:?}");
+        assert_eq!(gone["stop_reason"]["kind"], "signaled", "{what}: {gone}");
+        assert_eq!(gone["stop_reason"]["signal"], "SIGSEGV", "{what}: {gone}");
+        // Breakpoint stops, the worker's fault, then nothing but breakpoint stops taken
+        // before the fault was delivered, the exit stop (`process`) and the end. No
+        // SIGTRAP signal stop.
+        let fault = seen
+            .iter()
+            .position(|s| s == "signal:SIGSEGV")
+            .unwrap_or_else(|| panic!("{what}: no SIGSEGV stop of the worker"));
+        let bp = |s: &String| s.starts_with("breakpoint:SIGTRAP");
+        assert!(seen[..fault].iter().all(bp), "{what}");
+        let mut tail = seen.len() - 1;
+        if stop_at_exit == "process" {
+            tail -= 1;
+            assert_eq!(
+                seen[tail].trim_end_matches("@L"),
+                "exiting:SIGSEGV",
+                "{what}"
+            );
+        }
+        assert!(seen[fault + 1..tail].iter().all(bp), "{what}");
+    }
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn watchpoint_fires_in_any_thread_and_reset_never_hangs() {
     let _serial = crate::tracer::TEST_SERIAL.lock().await;
