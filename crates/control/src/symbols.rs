@@ -471,7 +471,7 @@ impl ElfInfo {
         format!(
             "{name} is at {} addresses: {}; pass {}, or {last}",
             addrs.len(),
-            rows.join(", "),
+            capped_list(&rows, ", "),
             ways.join(", ")
         )
     }
@@ -1453,6 +1453,20 @@ impl Location {
 }
 
 /// Whether source path `path` is `wanted` or ends with `/wanted`.
+/// Most items an error lists before summing up the rest as `and N more`.
+const MAX_LISTED: usize = 8;
+
+/// `items` joined by `sep`, the first `MAX_LISTED` of them, then `and N more`.
+fn capped_list<S: AsRef<str>>(items: &[S], sep: &str) -> String {
+    let mut out: Vec<&str> = items.iter().take(MAX_LISTED).map(AsRef::as_ref).collect();
+    let more = items.len().saturating_sub(MAX_LISTED);
+    let more_text = format!("and {more} more");
+    if more > 0 {
+        out.push(&more_text);
+    }
+    out.join(sep)
+}
+
 fn path_matches(path: &str, wanted: &str) -> bool {
     let wanted = wanted.trim_start_matches("./");
     path == wanted || path.ends_with(&format!("/{wanted}"))
@@ -1700,7 +1714,17 @@ impl Resolver {
             .iter()
             .filter(|m| module_filter.is_none_or(|f| basename(&m.info.path) == f))
             .collect();
-        let (source_file, name) = self.split_source_file(name, &modules)?;
+        if let (Some(module), []) = (module_filter, &modules[..]) {
+            bail!(
+                "module {module} is not loaded (`{s}`); pass a loaded module's file name, \
+                 as `lookup_symbol` lists it"
+            );
+        }
+        let scope = match module_filter {
+            Some(module) => module.to_string(),
+            None => "the loaded modules".to_string(),
+        };
+        let (source_file, name) = self.split_source_file(name, &modules, &scope)?;
         // The main program first, then libraries in load order: the first module defining
         // the name wins, as the dynamic linker's lookup does for a global name.
         for m in modules {
@@ -1718,23 +1742,28 @@ impl Resolver {
         }
         if let Some(file) = source_file {
             bail!(
-                "no symbol `{name}` starts in {file} (by the DWARF line tables of the loaded \
-                 modules); use lookup_symbol to search, or pass a file:line or an address"
+                "no symbol `{name}` starts in {file} (by the DWARF line tables of {scope}); \
+                 use lookup_symbol to search, or pass a file:line or an address"
             );
         }
+        let within = match module_filter {
+            Some(module) => format!(" in {module}"),
+            None => String::new(),
+        };
         bail!(
-            "unknown symbol `{name}`; use lookup_symbol to search, pass an address, \
+            "unknown symbol `{name}`{within}; use lookup_symbol to search, pass an address, \
              or a register expression like $rsp+0x20"
         )
     }
 
     /// `file:name` → `(Some(file), name)` when `file` is a source file in the line tables
-    /// of `modules`. A file name may hold `:` itself (`./we:ird.cpp:weird`), so every
-    /// split is tried and the longest known file wins.
+    /// of `modules` (`scope` names them in the error). A file name may hold `:` itself
+    /// (`./we:ird.cpp:weird`), so every split is tried and the longest known file wins.
     fn split_source_file<'a>(
         &self,
         s: &'a str,
         modules: &[&Module],
+        scope: &str,
     ) -> Result<(Option<&'a str>, &'a str)> {
         let splits = file_qualifier_splits(s);
         if splits.is_empty() {
@@ -1747,9 +1776,23 @@ impl Resolver {
             return Ok((Some(file), name));
         }
         let files: Vec<&str> = splits.iter().map(|(file, _)| *file).collect();
+        let elsewhere: Vec<&str> = self
+            .modules
+            .iter()
+            .filter(|m| !modules.iter().any(|f| std::ptr::eq(*f, *m)))
+            .filter(|m| files.iter().any(|file| m.info.has_source_file(file)))
+            .map(|m| basename(&m.info.path))
+            .collect();
+        let hint = match elsewhere[..] {
+            [] => String::new(),
+            _ => format!(
+                " (other modules have it: {})",
+                capped_list(&elsewhere, ", ")
+            ),
+        };
         bail!(
-            "unknown symbol `{s}`: no source file {} in the DWARF line tables of the loaded \
-             modules; use lookup_symbol to search, or pass a file:line or an address{}",
+            "unknown symbol `{s}`: no source file {} in the DWARF line tables of {scope}{hint}; \
+             use lookup_symbol to search, or pass a file:line or an address{}",
             files.join(" or "),
             self.dwarf_problems()
         )
@@ -1775,7 +1818,8 @@ impl Resolver {
             .filter_map(|m| {
                 let rows = m.info.copies(name, file, m.bias());
                 let module = basename(&m.info.path);
-                (!rows.is_empty()).then(|| format!("{module}!{qualified} at {}", rows.join(", ")))
+                (!rows.is_empty())
+                    .then(|| format!("{module}!{qualified} at {}", capped_list(&rows, ", ")))
             })
             .collect();
         if elsewhere.is_empty() {
@@ -1783,7 +1827,7 @@ impl Resolver {
         }
         anyhow!(
             "{e:#}; other modules define it too: {}",
-            elsewhere.join("; ")
+            capped_list(&elsewhere, "; ")
         )
     }
 
@@ -2682,6 +2726,135 @@ int main(int argc, char **) {
             ),
             "{err}"
         );
+    }
+
+    #[test]
+    fn a_module_filter_is_named_in_unknown_file_and_symbol_errors() {
+        let dir = crate::review::test_support::scratch("module-filter");
+        fs::write(
+            dir.join("we:ird.cpp"),
+            "static int weird(int x) { return x + 1; }\nint w_entry(int x) { return weird(x); }\n",
+        )
+        .unwrap();
+        fs::write(
+            dir.join("main.cpp"),
+            "int main(int c, char **) { return c - 1; }\n",
+        )
+        .unwrap();
+        compile(&dir, "g++", &["-O0", "-g", "-o", "main", "main.cpp"]);
+        compile(
+            &dir,
+            "g++",
+            &[
+                "-O0",
+                "-g",
+                "-shared",
+                "-fPIC",
+                "-o",
+                "libwe.so",
+                "we:ird.cpp",
+            ],
+        );
+        let r = resolver_over(&dir, &[("main", 0x1000_0000), ("libwe.so", 0x7000_0000)]);
+        assert!(r.resolve_str("libwe.so!we:ird.cpp:weird").is_ok());
+        let err = |q: &str| format!("{:#}", r.resolve_str(q).unwrap_err());
+
+        let e = err("libwe.so!main.cpp:weird");
+        assert!(
+            e.contains("no source file main.cpp in the DWARF line tables of libwe.so")
+                && e.contains("other modules have it: main"),
+            "{e}"
+        );
+        assert!(!e.contains("of the loaded modules"), "{e}");
+        let e = err("libwe.so!we:ird.cpp:nothing");
+        assert!(
+            e.contains(
+                "no symbol `nothing` starts in we:ird.cpp (by the DWARF line tables of libwe.so)"
+            ),
+            "{e}"
+        );
+        let e = err("libwe.so!nothing");
+        assert!(e.contains("unknown symbol `nothing` in libwe.so"), "{e}");
+        for q in ["nolib.so!we:ird.cpp:weird", "nolib.so!main"] {
+            let e = err(q);
+            assert!(e.contains("module nolib.so is not loaded"), "{q}: {e}");
+            assert!(!e.contains("source file"), "{q}: {e}");
+        }
+    }
+
+    #[test]
+    fn capped_lists_name_the_first_items_and_count_the_rest() {
+        let items: Vec<String> = (0..11).map(|i| format!("m{i}")).collect();
+        assert_eq!(capped_list(&items[..2], ", "), "m0, m1");
+        assert_eq!(
+            capped_list(&items[..MAX_LISTED], "; "),
+            "m0; m1; m2; m3; m4; m5; m6; m7"
+        );
+        assert_eq!(
+            capped_list(&items, ", "),
+            "m0, m1, m2, m3, m4, m5, m6, m7, and 3 more"
+        );
+    }
+
+    /// Needs gcc. The program and `libmany.so` each hold ten `static twin`, and ten more
+    /// libraries one each.
+    #[test]
+    fn ambiguity_errors_cap_the_copies_and_modules_they_list() {
+        let dir = crate::review::test_support::scratch("many-twins");
+        let mut units = Vec::new();
+        for k in 0..10 {
+            let unit = format!("u{k}.c");
+            fs::write(
+                dir.join(&unit),
+                format!(
+                    "static int twin(int x) {{ return x + {k}; }}\n\
+                     int e{k}(int x) {{ return twin(x); }}\n"
+                ),
+            )
+            .unwrap();
+            units.push(unit);
+        }
+        let calls: String = (0..10).map(|k| format!(" + e{k}(c)")).collect();
+        let decls: String = (0..10).map(|k| format!("int e{k}(int);\n")).collect();
+        fs::write(
+            dir.join("main.c"),
+            format!("{decls}int main(int c, char **v) {{ return 0{calls}; }}\n"),
+        )
+        .unwrap();
+        fs::write(
+            dir.join("t.c"),
+            "static int twin(int x) { return x - 3; }\nint t_entry(int x) { return twin(x); }\n",
+        )
+        .unwrap();
+        let units: Vec<&str> = units.iter().map(String::as_str).collect();
+        let main_args = [&["-O0", "-g", "-o", "many", "main.c"][..], &units].concat();
+        compile(&dir, "gcc", &main_args);
+        let shared = ["-O0", "-g", "-shared", "-fPIC", "-o"];
+        compile(
+            &dir,
+            "gcc",
+            &[&shared[..], &["libmany.so"], &units].concat(),
+        );
+        let libs: Vec<String> = (0..10).map(|k| format!("libt{k}.so")).collect();
+        let mut files = vec![("many", 0x1000_0000), ("libmany.so", 0x2000_0000)];
+        for (k, lib) in libs.iter().enumerate() {
+            compile(&dir, "gcc", &[&shared[..], &[lib.as_str(), "t.c"]].concat());
+            files.push((lib.as_str(), 0x3000_0000 + k as u64 * 0x1000_0000));
+        }
+        let r = resolver_over(&dir, &files);
+        let err = format!("{:#}", r.resolve_str("twin").unwrap_err());
+        let (own, others) = err.split_once("; other modules define it too: ").unwrap();
+        assert!(own.starts_with("twin is at 10 addresses: "), "{err}");
+        assert_eq!(own.matches(" twin (").count(), MAX_LISTED, "{err}");
+        assert!(own.contains(", and 2 more; pass"), "{err}");
+        let modules: Vec<&str> = others.split("; ").collect();
+        assert_eq!(modules.len(), MAX_LISTED + 1, "{err}");
+        assert_eq!(modules[MAX_LISTED], "and 3 more", "{err}");
+        assert!(modules[0].starts_with("libmany.so!twin at "), "{err}");
+        assert_eq!(modules[0].matches(" twin (").count(), MAX_LISTED, "{err}");
+        assert!(modules[0].ends_with(", and 2 more"), "{err}");
+        assert!(modules[1].starts_with("libt0.so!twin at "), "{err}");
+        assert!(err.len() < 2000, "{} bytes: {err}", err.len());
     }
 
     /// Needs g++ with GNU gold, whose `--icf=all` folds the two identical `same`.
