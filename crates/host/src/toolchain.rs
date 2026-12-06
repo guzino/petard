@@ -836,8 +836,9 @@ async fn build_rust(project_root: &Path, args: &Value) -> Result<Value> {
 const GO_GCFLAGS: &str = "-gcflags=all=-N -l";
 
 /// The Go package to build: `.` by default, else a `./`-relative path inside the project.
-/// Neither the package directory nor any file `go build` would read from it (from every
-/// directory below it for `/...`) may be a symlink that leads outside.
+/// Neither the package directory, its module's `go.mod`, nor any file `go build` would read
+/// from the package directory (from every directory below it for `/...`) may be a symlink
+/// that leads outside.
 fn go_package_arg(project_root: &Path, args: &Value) -> Result<String> {
     let raw = match args.get("package") {
         None | Some(Value::Null) => ".",
@@ -861,13 +862,40 @@ fn go_package_arg(project_root: &Path, args: &Value) -> Result<String> {
     let root = project_root
         .canonicalize()
         .unwrap_or_else(|_| project_root.to_path_buf());
+    go_mod_stays_in_project(project_root, &root, &dir)?;
     go_inputs_stay_in_project(&root, &dir, recursive, 0)?;
     Ok(raw.to_string())
 }
 
+/// Refuses a module whose `go.mod` (the nearest one from `dir` up to the project root, as
+/// `go` finds it) is a symlink resolving outside `root` (canonical).
+fn go_mod_stays_in_project(project_root: &Path, root: &Path, dir: &Path) -> Result<()> {
+    let mut at = dir.to_path_buf();
+    loop {
+        let go_mod = at.join("go.mod");
+        if go_mod.symlink_metadata().is_ok() {
+            if let Ok(target) = go_mod.canonicalize() {
+                if !target.starts_with(root) {
+                    let shown = go_mod.strip_prefix(project_root).unwrap_or(&go_mod);
+                    bail!(
+                        "{} is a symlink to {}, outside the project; Go builds read only project files",
+                        shown.display(),
+                        target.display()
+                    );
+                }
+            }
+            return Ok(());
+        }
+        if at == project_root || !at.pop() {
+            return Ok(());
+        }
+    }
+}
+
 /// Refuses a file in `dir` that is a symlink resolving outside `root` (canonical). With
 /// `recursive`, walks the subdirectories `go` would match with `/...` (not `.`/`_`-prefixed
-/// or `testdata`); symlinked directories are skipped, as `go` does not follow them.
+/// or `testdata`); symlinked directories are skipped, as `/...` does not match through them.
+/// A symlinked directory reached by an import is not checked (documented, like `replace`).
 fn go_inputs_stay_in_project(root: &Path, dir: &Path, recursive: bool, depth: u32) -> Result<()> {
     let Ok(entries) = std::fs::read_dir(dir) else {
         // Missing or unreadable: `go build` reports it.
@@ -1681,7 +1709,8 @@ mod tests {
             e.contains("evil.go") && e.contains("outside the project"),
             "{e}"
         );
-        // `go` does not descend into a symlinked directory, so deep/a/sub is never read.
+        // `/...` does not match through a symlinked directory, so deep/a/sub is not built
+        // by pattern (an import of it is not restricted; see docs/sandbox-toolchains.md).
         for good in [
             ".",
             "./pkg",
@@ -1691,6 +1720,38 @@ mod tests {
             "./deep/...",
             "./missing",
         ] {
+            assert_eq!(pkg(good).unwrap(), good);
+        }
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    /// #562: a module whose go.mod is a symlink out of the project is refused for every
+    /// package in it, not only for `.` and `./...`.
+    #[cfg(unix)]
+    #[test]
+    fn go_mod_symlinked_outside_the_project_is_refused_for_every_package() {
+        use std::os::unix::fs::symlink;
+        let base = temp_project();
+        let root = base.join("project");
+        let outside = base.join("outside");
+        fs::create_dir_all(root.join("pkg/deep")).unwrap();
+        fs::create_dir_all(root.join("cmd")).unwrap();
+        fs::create_dir_all(root.join("sub/inner")).unwrap();
+        fs::create_dir_all(&outside).unwrap();
+        fs::write(outside.join("go.mod"), "module example.com/evil\n").unwrap();
+        fs::write(root.join("sub/go.mod"), "module example.com/sub\n").unwrap();
+        symlink(outside.join("go.mod"), root.join("go.mod")).unwrap();
+        let pkg = |p: &str| go_package_arg(&root, &json!({ "package": p }));
+
+        for bad in [".", "./...", "./pkg", "./pkg/...", "./pkg/deep", "./cmd"] {
+            let e = pkg(bad).expect_err(bad).to_string();
+            assert!(
+                e.contains("go.mod") && e.contains("outside the project"),
+                "{bad}: {e}"
+            );
+        }
+        // A nested module with its own go.mod inside the project is its own module root.
+        for good in ["./sub", "./sub/inner", "./sub/..."] {
             assert_eq!(pkg(good).unwrap(), good);
         }
         let _ = fs::remove_dir_all(&base);

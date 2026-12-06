@@ -61,7 +61,8 @@ RUN gcc -O0 -g -fno-omit-frame-pointer -o hello hello.c \
 
 # --- Go toolchain (go-stable profile) ---
 # Official tarball, pinned version and sha256 from https://go.dev/dl/. PETARD_GO=0 leaves
-# /usr/local/go empty (about 296 MB smaller uncompressed, 71 MB compressed) and the go-stable profile reports not installed.
+# /usr/local/go empty (296 MB smaller uncompressed, 71 MB compressed) and the go-stable
+# profile reports not installed.
 FROM debian:bookworm-slim AS go-toolchain
 ARG PETARD_GO=1
 ARG GO_VERSION=1.27.4
