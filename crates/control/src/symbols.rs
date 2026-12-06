@@ -352,9 +352,67 @@ impl ElfInfo {
     }
 
     /// Whether symbol `i` starts at a line of source file `file` (matched by path suffix).
+    /// Every line-table sequence starting at its address counts: identical code folding
+    /// (`-Wl,--icf=all`) keeps one copy, and each folded unit's sequence points at it.
     fn defined_in(&self, i: usize, file: &str) -> bool {
-        self.line_at(self.syms[i].addr)
-            .is_some_and(|(path, _)| path_matches(path, file))
+        let addr = self.syms[i].addr;
+        let in_file = |row: &LineRow| {
+            !row.end_sequence
+                && row.line != 0
+                && self
+                    .files
+                    .get(row.file as usize)
+                    .is_some_and(|path| path_matches(path, file))
+        };
+        let first = self.lines.partition_point(|r| r.addr < addr);
+        self.lines[first..]
+            .iter()
+            .take_while(|r| r.addr == addr)
+            .any(in_file)
+            || line_row_at(&self.lines, addr).is_some_and(in_file)
+    }
+
+    /// Whether the line table names source file `file` (matched by path suffix).
+    fn has_source_file(&self, file: &str) -> bool {
+        self.files.iter().any(|path| path_matches(path, file))
+    }
+
+    /// One row per address of the symbols named `name`, as [`Self::find_by_name`] matches
+    /// them (overloads included), in [`Self::copy_row`] form.
+    fn copies(&self, name: &str, file: Option<&str>, bias: u64) -> Vec<String> {
+        let ids = self
+            .by_name
+            .get(name)
+            .or_else(|| self.by_short.get(name))
+            .map(Vec::as_slice)
+            .unwrap_or_default();
+        let ids: Vec<usize> = ids
+            .iter()
+            .copied()
+            .filter(|&i| file.is_none_or(|f| self.defined_in(i, f)))
+            .collect();
+        let mut addrs: Vec<u64> = ids.iter().map(|&i| self.syms[i].addr).collect();
+        addrs.sort_unstable();
+        addrs.dedup();
+        addrs
+            .iter()
+            .map(|&a| self.copy_row(&ids, a, bias))
+            .collect()
+    }
+
+    /// `0x.. raw = raw (a.cpp:3)`: the symbols of `ids` at link-time address `a`, placed
+    /// by `bias`.
+    fn copy_row(&self, ids: &[usize], a: u64, bias: u64) -> String {
+        let raws: Vec<&str> = ids
+            .iter()
+            .filter(|&&i| self.syms[i].addr == a)
+            .map(|&i| self.syms[i].raw())
+            .collect();
+        let mut row = format!("0x{:x} {}", a.wrapping_add(bias), raws.join(" = "));
+        if let Some((file, line)) = self.line_at(a) {
+            row.push_str(&format!(" ({}:{line})", short_path(file)));
+        }
+        row
     }
 
     /// One of the symbols named `name`: the one whose mangled name it is, else the sized
@@ -391,16 +449,7 @@ impl ElfInfo {
                 .map(|&i| self.syms[i].raw())
                 .collect()
         };
-        let rows: Vec<String> = addrs
-            .iter()
-            .map(|&a| {
-                let mut row = format!("0x{:x} {}", a.wrapping_add(bias), raws_at(a).join(" = "));
-                if let Some((file, line)) = self.line_at(a) {
-                    row.push_str(&format!(" ({}:{line})", short_path(file)));
-                }
-                row
-            })
-            .collect();
+        let rows: Vec<String> = addrs.iter().map(|&a| self.copy_row(ids, a, bias)).collect();
         let mangled_differs = addrs.iter().all(|&a| {
             raws_at(a)
                 .iter()
@@ -1024,13 +1073,14 @@ impl SymbolCache {
         let state = self.perf_maps.entry(pid).or_default();
         let stamp: Stamp = (meta.len(), meta.modified().ok());
         if state.stamp != Some(stamp) {
-            if !state.only_grew(&mut file, &meta) {
+            if !state.only_grew(&mut file, &meta, stamp) {
                 *state = PerfMapFile {
                     ino: meta.ino(),
                     ..PerfMapFile::default()
                 };
             }
             state.stamp = Some(stamp);
+            state.seen = Some(stamp);
             let want = meta
                 .len()
                 .min(MAX_PERF_MAP_BYTES)
@@ -1127,7 +1177,10 @@ const PERF_MAP_TAIL: usize = 4096;
 #[derive(Default)]
 struct PerfMapFile {
     ino: u64,
+    /// Size and mtime when the file was last read in full; `None` while more is to read.
     stamp: Option<Stamp>,
+    /// Size and mtime at the last read, kept while `stamp` is cleared.
+    seen: Option<Stamp>,
     read_to: u64,
     prefix: Vec<u8>,
     /// The last `PERF_MAP_TAIL` bytes before `read_to`.
@@ -1141,9 +1194,15 @@ impl PerfMapFile {
     /// stopped. A rewrite in place (`O_TRUNC`, then write) fails one of these unless it
     /// rewrote both ends byte for byte. Comparing the last bytes rather than looking for a
     /// newline also accepts a read that stopped at the size cap inside a line.
-    fn only_grew(&self, file: &mut fs::File, meta: &fs::Metadata) -> bool {
+    /// A new mtime at the same or a smaller size is a rewrite too, whatever bytes it kept.
+    fn only_grew(&self, file: &mut fs::File, meta: &fs::Metadata, stamp: Stamp) -> bool {
         if meta.ino() != self.ino || meta.len() < self.read_to {
             return false;
+        }
+        if let Some((len, mtime)) = self.seen {
+            if stamp.0 < len || (stamp.0 == len && stamp.1 != mtime) {
+                return false;
+            }
         }
         if self.read_to == 0 {
             return true;
@@ -1636,15 +1695,23 @@ impl Resolver {
         if module_filter == Some("perf-map") {
             return Ok(self.perf_map_start(name)?.wrapping_add_signed(delta));
         }
-        let (source_file, name) = match split_file_qualifier(name) {
-            Some((file, name)) => (Some(file), name),
-            None => (None, name),
-        };
-        for m in &self.modules {
-            if module_filter.is_some_and(|f| basename(&m.info.path) != f) {
-                continue;
-            }
-            if let Some(i) = m.info.find_by_name(name, source_file, m.bias())? {
+        let modules: Vec<&Module> = self
+            .modules
+            .iter()
+            .filter(|m| module_filter.is_none_or(|f| basename(&m.info.path) == f))
+            .collect();
+        let (source_file, name) = self.split_source_file(name, &modules)?;
+        // The main program first, then libraries in load order: the first module defining
+        // the name wins, as the dynamic linker's lookup does for a global name.
+        for m in modules {
+            let found = m
+                .info
+                .find_by_name(name, source_file, m.bias())
+                .map_err(|e| match module_filter {
+                    Some(_) => e,
+                    None => self.with_copies_elsewhere(e, m, name, source_file),
+                })?;
+            if let Some(i) = found {
                 let addr = m.info.syms[i].addr.wrapping_add(m.bias());
                 return Ok(addr.wrapping_add_signed(delta));
             }
@@ -1658,6 +1725,65 @@ impl Resolver {
         bail!(
             "unknown symbol `{name}`; use lookup_symbol to search, pass an address, \
              or a register expression like $rsp+0x20"
+        )
+    }
+
+    /// `file:name` → `(Some(file), name)` when `file` is a source file in the line tables
+    /// of `modules`. A file name may hold `:` itself (`./we:ird.cpp:weird`), so every
+    /// split is tried and the longest known file wins.
+    fn split_source_file<'a>(
+        &self,
+        s: &'a str,
+        modules: &[&Module],
+    ) -> Result<(Option<&'a str>, &'a str)> {
+        let splits = file_qualifier_splits(s);
+        if splits.is_empty() {
+            return Ok((None, s));
+        }
+        let known = splits
+            .iter()
+            .find(|(file, _)| modules.iter().any(|m| m.info.has_source_file(file)));
+        if let Some(&(file, name)) = known {
+            return Ok((Some(file), name));
+        }
+        let files: Vec<&str> = splits.iter().map(|(file, _)| *file).collect();
+        bail!(
+            "unknown symbol `{s}`: no source file {} in the DWARF line tables of the loaded \
+             modules; use lookup_symbol to search, or pass a file:line or an address{}",
+            files.join(" or "),
+            self.dwarf_problems()
+        )
+    }
+
+    /// `e` (module `found_in` failed to pick one copy of `name`) followed by the copies
+    /// other modules define, which a bare name never reaches while `found_in` has one.
+    fn with_copies_elsewhere(
+        &self,
+        e: anyhow::Error,
+        found_in: &Module,
+        name: &str,
+        file: Option<&str>,
+    ) -> anyhow::Error {
+        let qualified = match file {
+            Some(file) => format!("{file}:{name}"),
+            None => name.to_string(),
+        };
+        let elsewhere: Vec<String> = self
+            .modules
+            .iter()
+            .filter(|m| !std::ptr::eq(*m, found_in))
+            .filter_map(|m| {
+                let rows = m.info.copies(name, file, m.bias());
+                let module = basename(&m.info.path);
+                (!rows.is_empty()).then(|| format!("{module}!{qualified} at {}", rows.join(", ")))
+            })
+            .collect();
+        if elsewhere.is_empty() {
+            return e;
+        }
+        anyhow!(
+            "{e:#}; other modules define it too: {}",
+            elsewhere.join("; ")
         )
     }
 
@@ -1942,18 +2068,23 @@ pub(crate) fn split_file_line(s: &str) -> Option<(&str, u32)> {
     Some((file, line.trim().parse().ok()?))
 }
 
-/// `a.cpp:helper` → `("a.cpp", "helper")`: a symbol defined in that source file. The
-/// file needs a `.` and no `(`, `<` or space, so C++ names (`ns::f`, `(anonymous
-/// namespace)::f`) are never split.
-fn split_file_qualifier(s: &str) -> Option<(&str, &str)> {
-    let (file, name) = s.split_once(':')?;
-    if name.is_empty() || name.starts_with(':') || !file.contains('.') {
-        return None;
-    }
-    if file.contains(['(', '<', ' ']) {
-        return None;
-    }
-    Some((file, name))
+/// Every way to read `s` as `file:name`, a symbol defined in that source file, longest
+/// file first: `./we:ird.cpp:weird` → `("./we:ird.cpp", "weird")`, `("./we",
+/// "ird.cpp:weird")`. The file needs a `.` and no `(`, `<` or space, and neither side of
+/// the split may touch another `:`, so C++ names (`ns::f`, `(anonymous namespace)::f`)
+/// are never split.
+fn file_qualifier_splits(s: &str) -> Vec<(&str, &str)> {
+    s.match_indices(':')
+        .rev()
+        .map(|(i, _)| (&s[..i], &s[i + 1..]))
+        .filter(|(file, name)| {
+            !name.is_empty()
+                && !name.starts_with(':')
+                && !file.ends_with(':')
+                && file.contains('.')
+                && !file.contains(['(', '<', ' '])
+        })
+        .collect()
 }
 
 /// `name+0x10` / `name-8` / `name` → `(name, signed delta)`.
@@ -2462,13 +2593,197 @@ int main(int argc, char **) {
         let main_addr = cpp.resolve_str("main").unwrap();
         assert_eq!(cpp.resolve_str("b.cpp:main").unwrap(), main_addr);
         let err = format!("{:#}", cpp.resolve_str("e.cpp:helper2").unwrap_err());
-        assert!(err.contains("no symbol `helper2` starts in e.cpp"), "{err}");
+        assert!(
+            err.contains("unknown symbol `e.cpp:helper2`: no source file e.cpp"),
+            "{err}"
+        );
+        let err = format!("{:#}", cpp.resolve_str("a.cpp:b_entry").unwrap_err());
+        assert!(err.contains("no symbol `b_entry` starts in a.cpp"), "{err}");
 
         let c = build("gcc", "ctwins", &["c.c", "d.c"]);
         let err = ambiguous(&c, "twin");
         assert!(err.contains("/c.c:1)") && err.contains("/d.c:1)"), "{err}");
         assert_eq!(file_of(&c, c.resolve_str("c.c:twin").unwrap()), "c.c");
         assert_eq!(file_of(&c, c.resolve_str("d.c:twin").unwrap()), "d.c");
+    }
+
+    /// Runs `cc args` in `dir` (the compilers are in the Docker test container).
+    fn compile(dir: &Path, cc: &str, args: &[&str]) {
+        let status = std::process::Command::new(cc)
+            .args(args)
+            .current_dir(dir)
+            .status()
+            .unwrap_or_else(|e| panic!("{cc}: {e}"));
+        assert!(status.success(), "{cc} {args:?}: build failed");
+    }
+
+    /// A resolver over `files` (path in `dir`, bias), the first the main program. Each
+    /// module spans 256 MiB from its bias.
+    fn resolver_over(dir: &Path, files: &[(&str, u64)]) -> Resolver {
+        let modules = files
+            .iter()
+            .enumerate()
+            .map(|(k, &(file, bias))| {
+                let path = dir.join(file);
+                let info = ElfInfo::parse(&path.to_string_lossy(), &fs::read(&path).unwrap());
+                Module {
+                    info: Arc::new(info.unwrap()),
+                    bias: Some(bias),
+                    start: bias,
+                    end: bias + 0x1000_0000,
+                    is_main: k == 0,
+                }
+            })
+            .collect();
+        Resolver {
+            modules,
+            main_unreadable: None,
+            perf_map: None,
+        }
+    }
+
+    fn source_of(r: &Resolver, addr: u64) -> String {
+        let loc = r.locate(addr).unwrap();
+        basename(loc.file.as_deref().unwrap()).to_string()
+    }
+
+    #[test]
+    fn a_source_file_named_with_a_colon_qualifies_its_symbols() {
+        let dir = crate::review::test_support::scratch("colon-file");
+        fs::write(
+            dir.join("we:ird.cpp"),
+            "static int weird(int x) { return x + 1; }\nint w_entry(int x) { return weird(x); }\n",
+        )
+        .unwrap();
+        fs::write(
+            dir.join("main.cpp"),
+            "static int weird(int x) { return x * 2; }\nint w_entry(int);\n\
+             int main(int c, char **) { return w_entry(c) + weird(c); }\n",
+        )
+        .unwrap();
+        compile(
+            &dir,
+            "g++",
+            &["-O0", "-g", "-o", "weird", "we:ird.cpp", "main.cpp"],
+        );
+        let r = resolver_over(&dir, &[("weird", 0x1000_0000)]);
+        let weird = r
+            .resolve_str("./we:ird.cpp:weird")
+            .unwrap_or_else(|e| panic!("{e:#}"));
+        assert_eq!(source_of(&r, weird), "we:ird.cpp");
+        assert_eq!(r.resolve_str("we:ird.cpp:weird+0x1").unwrap(), weird + 1);
+        let other = r.resolve_str("main.cpp:weird").unwrap();
+        assert_ne!(other, weird);
+        assert_eq!(source_of(&r, other), "main.cpp");
+        let err = format!("{:#}", r.resolve_str("./no:such.cpp:weird").unwrap_err());
+        assert!(
+            err.contains(
+                "unknown symbol `./no:such.cpp:weird`: no source file ./no:such.cpp or ./no "
+            ),
+            "{err}"
+        );
+    }
+
+    /// Needs g++ with GNU gold, whose `--icf=all` folds the two identical `same`.
+    #[test]
+    fn icf_folded_copies_match_every_file_that_defines_them() {
+        let dir = crate::review::test_support::scratch("icf-folded");
+        let same = "static int same(int x) { return x * 3 + 1; }\n";
+        fs::write(
+            dir.join("a.cpp"),
+            format!("{same}int a_entry(int x) {{ return same(x) + 1; }}\n"),
+        )
+        .unwrap();
+        fs::write(
+            dir.join("b.cpp"),
+            format!(
+                "{same}int a_entry(int);\nint b_entry(int x) {{ return same(x) * 2; }}\n\
+                 int main(int c, char **) {{ return a_entry(c) + b_entry(c); }}\n"
+            ),
+        )
+        .unwrap();
+        compile(
+            &dir,
+            "g++",
+            &[
+                "-O0",
+                "-g",
+                "-ffunction-sections",
+                "-fuse-ld=gold",
+                "-Wl,--icf=all",
+                "-o",
+                "icf",
+                "a.cpp",
+                "b.cpp",
+            ],
+        );
+        let r = resolver_over(&dir, &[("icf", 0x1000_0000)]);
+        let folded = r.resolve_str("same").unwrap_or_else(|e| panic!("{e:#}"));
+        for q in ["a.cpp:same", "b.cpp:same", "a.cpp:_ZL4samei"] {
+            let at = r.resolve_str(q).unwrap_or_else(|e| panic!("{q}: {e:#}"));
+            assert_eq!(at, folded, "{q}");
+        }
+        assert_ne!(r.resolve_str("a.cpp:a_entry").unwrap(), folded);
+        let err = format!("{:#}", r.resolve_str("a.cpp:b_entry").unwrap_err());
+        assert!(err.contains("no symbol `b_entry` starts in a.cpp"), "{err}");
+    }
+
+    /// Needs gcc. The program has two `static twin` and one global `solo`; the library has
+    /// one of each.
+    #[test]
+    fn an_ambiguous_name_lists_the_copies_of_other_modules() {
+        let dir = crate::review::test_support::scratch("cross-module-twins");
+        fs::write(
+            dir.join("c.c"),
+            "static int twin(int x) { return x + 7; }\nint c_entry(int x) { return twin(x); }\n",
+        )
+        .unwrap();
+        fs::write(
+            dir.join("d.c"),
+            "static int twin(int x) { return x * 9; }\nint c_entry(int);\n\
+             int solo(int x) { return x - 1; }\n\
+             int main(int c, char **v) { return c_entry(c) + twin(c) + solo(c); }\n",
+        )
+        .unwrap();
+        fs::write(
+            dir.join("tw.c"),
+            "static int twin(int x) { return x - 3; }\nint solo(int x) { return x + 4; }\n\
+             int tw_entry(int x) { return twin(x) + solo(x); }\n",
+        )
+        .unwrap();
+        compile(&dir, "gcc", &["-O0", "-g", "-o", "ctw", "c.c", "d.c"]);
+        compile(
+            &dir,
+            "gcc",
+            &["-O0", "-g", "-shared", "-fPIC", "-o", "libtw.so", "tw.c"],
+        );
+        let r = resolver_over(&dir, &[("ctw", 0x1000_0000), ("libtw.so", 0x7000_0000)]);
+        let in_lib = r.resolve_str("libtw.so!twin").unwrap();
+        assert_eq!(source_of(&r, in_lib), "tw.c");
+        let err = format!("{:#}", r.resolve_str("twin").unwrap_err());
+        assert!(
+            err.contains("twin is at 2 addresses")
+                && err.contains("/c.c:1)")
+                && err.contains("/d.c:1)"),
+            "{err}"
+        );
+        assert!(
+            err.contains(&format!(
+                "other modules define it too: libtw.so!twin at 0x{in_lib:x} twin ("
+            )) && err.contains("/tw.c:1)"),
+            "{err}"
+        );
+        let err = format!("{:#}", r.resolve_str("ctw!twin").unwrap_err());
+        assert!(!err.contains("other modules"), "{err}");
+        // A name the program defines once is the program's, as the dynamic linker binds it.
+        let solo = r.resolve_str("solo").unwrap();
+        assert_eq!(source_of(&r, solo), "d.c");
+        assert_eq!(
+            source_of(&r, r.resolve_str("libtw.so!solo").unwrap()),
+            "tw.c"
+        );
+        assert_eq!(r.resolve_str("libtw.so!tw.c:twin").unwrap(), in_lib);
+        assert_eq!(source_of(&r, r.resolve_str("c.c:twin").unwrap()), "c.c");
     }
 
     #[test]
@@ -2700,6 +3015,38 @@ int main(int argc, char **) {
         assert_eq!(map.entries.at(0x9000).map(|r| r.2), Some("new_name_two"));
         assert_eq!(map.entries.at(0xa000).map(|r| r.2), Some("appended"));
         assert_eq!(map.entries.by_start.len(), 22, "{:?}", map.entries);
+        fs::remove_file(&path).unwrap();
+    }
+
+    #[test]
+    fn perf_map_rewrite_of_the_middle_at_the_same_length_is_reread() {
+        let _file = PERF_MAP_FILE.lock().unwrap_or_else(|e| e.into_inner());
+        let pid = std::process::id() as i32;
+        let path = format!("/tmp/perf-{pid}.map");
+        let lines = |base: u64, n: u64| -> String {
+            (0..n)
+                .map(|i| format!("{:x} 4 entry_number_{i:03}\n", base + i * 0x10))
+                .collect()
+        };
+        let lead = lines(0x10000, 20);
+        let trail = lines(0x20000, 200);
+        assert!(lead.len() > PERF_MAP_PREFIX && trail.len() > PERF_MAP_TAIL);
+        let text = |middle: &str| format!("{lead}9000 10 {middle}\n{trail}");
+        fs::write(&path, text("old_name_one")).unwrap();
+        let mut cache = SymbolCache::default();
+        let map = cache.perf_map(pid, pid).unwrap();
+        assert_eq!(map.entries.at(0x9000).map(|r| r.2), Some("old_name_one"));
+        let written = fs::metadata(&path).unwrap().modified().unwrap();
+        // Same length, same first and last bytes; only the mtime tells.
+        rewrite_in_place(&path, &text("new_name_two"));
+        fs::File::options()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_modified(written + std::time::Duration::from_secs(1))
+            .unwrap();
+        let map = cache.perf_map(pid, pid).unwrap();
+        assert_eq!(map.entries.at(0x9000).map(|r| r.2), Some("new_name_two"));
         fs::remove_file(&path).unwrap();
     }
 
