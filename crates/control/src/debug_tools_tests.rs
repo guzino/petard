@@ -8859,3 +8859,179 @@ async fn hardware_and_software_breakpoint_share_an_address_across_threads() {
         assert_eq!(per_tid, [6, 6], "{mode}: {stops:?}");
     }
 }
+
+/// What `push_watch_to_exit` saw: breakpoint stops per tid, and each watchpoint stop as
+/// `(tid, old_hex, new_hex)`.
+#[derive(Debug, Default)]
+struct PushWatch {
+    breakpoint_stops: std::collections::BTreeMap<i64, usize>,
+    watch_hits: Vec<(i64, Value, Value)>,
+}
+
+/// `continue` to a clean exit through breakpoint stops on `tick` (#598). At the first
+/// one, a write watchpoint goes on `[rsp-8]`: the slot the stopped thread's `push rbp`
+/// at `tick` writes, which is the instruction the breakpoint's step-off runs. From then
+/// on, the stop after each of that thread's breakpoint stops must be the watch hit, with
+/// `pc_after` one byte into `tick` and the thread's `rbp` as the new value. After six
+/// hits the watchpoint is removed (the exit path writes that stack slot as well).
+async fn push_watch_to_exit(
+    state: &Arc<Mutex<AppState>>,
+    tick: u64,
+    stop_kind: &str,
+    also_hit: Value,
+    stdout: &str,
+) -> PushWatch {
+    let mut seen = PushWatch::default();
+    // (watch id, watched tid, the bytes the next hit must report as old).
+    let mut watch: Option<(u64, i64, Value)> = None;
+    // The watched thread's `rbp` at its last breakpoint stop, while its hit is due.
+    let mut due: Option<u64> = None;
+    loop {
+        let stop = cont(state).await;
+        let reason = &stop["stop_reason"];
+        let kind = text(&reason["kind"]);
+        let tid = reason["tid"].as_i64().unwrap_or_default();
+        if let Some(rbp) = due.take() {
+            let (id, watched, old) = watch.as_mut().expect("a hit is due on a watch");
+            assert_eq!(kind, "watchpoint", "after {seen:?}: {stop}");
+            assert_eq!(tid, *watched, "{stop}");
+            let w = &reason["watch"];
+            assert_eq!(reason["breakpoint_id"], *id, "{stop}");
+            assert_eq!(w["pc_after"].as_u64(), Some(tick + 1), "{stop}");
+            assert_eq!(w["old_hex"], *old, "{stop}");
+            let n = seen.watch_hits.len() as u64 + 1;
+            assert_eq!(w["hit_count"].as_u64(), Some(n), "{stop}");
+            let new = json!(hex::encode(rbp.to_le_bytes()));
+            assert_eq!(w["new_hex"], new, "{stop}");
+            let regs = tool(state, "get_regs", json!({})).await;
+            assert_eq!(regs["regs"]["rip"].as_u64(), Some(tick + 1), "{regs}");
+            seen.watch_hits
+                .push((tid, w["old_hex"].clone(), w["new_hex"].clone()));
+            *old = new;
+            if seen.watch_hits.len() == 6 {
+                let id = *id;
+                tool(state, "remove_breakpoint", json!({ "id": id })).await;
+            }
+            continue;
+        }
+        match kind {
+            k if k == stop_kind => {
+                assert_eq!(reason["also_hit"], also_hit, "{stop}");
+                let regs = tool(state, "get_regs", json!({})).await;
+                assert_eq!(regs["regs"]["rip"].as_u64(), Some(tick), "{regs}");
+                *seen.breakpoint_stops.entry(tid).or_default() += 1;
+                if watch.is_none() {
+                    let rsp = regs["regs"]["rsp"].as_u64().expect("rsp");
+                    let w = tool(
+                        state,
+                        "set_breakpoint",
+                        json!({ "addr": rsp - 8, "kind": "watch_write", "len": 8 }),
+                    )
+                    .await;
+                    assert_eq!(w["kind"], "watch_write", "{w}");
+                    let id = w["id"].as_u64().expect("watch id");
+                    watch = Some((id, tid, w["current_hex"].clone()));
+                }
+                let watched = watch.as_ref().map(|w| w.1);
+                if watched == Some(tid) && seen.watch_hits.len() < 6 {
+                    due = regs["regs"]["rbp"].as_u64();
+                    assert!(due.is_some(), "{regs}");
+                }
+            }
+            "exiting" | "thread_exiting" => {}
+            "exited" => {
+                assert_eq!(reason["exit_code"], 0, "{stop}");
+                break;
+            }
+            _ => panic!("unexpected stop after {seen:?}: {stop}"),
+        }
+        let total: usize = seen.breakpoint_stops.values().sum();
+        assert!(total <= 12, "{seen:?}");
+    }
+    let out = tool(state, "read_output", json!({})).await;
+    assert_eq!(out["stdout"]["text"], stdout, "{out}");
+    seen
+}
+
+/// Launch `bin` built from `src` with `stop_at_exit` and a software breakpoint on
+/// `tick`. Returns state and `tick`.
+async fn sw_on_tick(
+    name: &str,
+    (bin, src): (&str, &str),
+    stop_at_exit: &str,
+) -> (Arc<Mutex<AppState>>, u64) {
+    let (state, _root) = pthread_state(name, bin, src).await;
+    tool(
+        &state,
+        "launch",
+        json!({ "binary": bin, "stop_at_exit": stop_at_exit }),
+    )
+    .await;
+    let tick = symbol_addr(&state, "tick").await;
+    let bp = tool(&state, "set_breakpoint", json!({ "addr": tick })).await;
+    assert_eq!(bp["kind"], "software", "{bp}");
+    (state, tick)
+}
+
+/// The six hits of the watchpoint, all on one thread: the first old value is what the
+/// slot held when the watchpoint was set, every later one the previous hit's new value.
+fn assert_six_push_hits(seen: &PushWatch, ctx: &str) {
+    assert_eq!(seen.watch_hits.len(), 6, "{ctx}: {seen:?}");
+    for pair in seen.watch_hits.windows(2) {
+        assert_eq!(pair[0].0, pair[1].0, "{ctx}: {seen:?}");
+        assert_eq!(pair[1].1, pair[0].2, "{ctx}: {seen:?}");
+    }
+}
+
+/// A software breakpoint's step-off that writes a watched address (#598): `push rbp` at
+/// `tick` under the int3, `watch_write` on `[rsp-8]`. Each pass reports the breakpoint
+/// and then the watch hit, with `pc_after` past the `push` and the right old and new
+/// bytes; int3 is back after it, so the next pass stops on it again, and the target
+/// runs all six ticks to a clean exit.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn software_breakpoint_step_off_reports_its_watchpoint_hit() {
+    let _serial = crate::tracer::TEST_SERIAL.lock().await;
+    for mode in ["process", "threads"] {
+        let name = format!("debug-sw-watch-{mode}");
+        let fixture = ("ticker", TICKER_FIXTURE);
+        let (state, tick) = sw_on_tick(&name, fixture, mode).await;
+        let seen = push_watch_to_exit(&state, tick, "breakpoint", Value::Null, "ticks=21\n").await;
+        let per_tid: Vec<usize> = seen.breakpoint_stops.values().copied().collect();
+        assert_eq!(per_tid, [6], "{mode}: {seen:?}");
+        assert_six_push_hits(&seen, mode);
+    }
+}
+
+/// The same with a hardware execute breakpoint on `tick` too (#578's path): its stop
+/// takes the int3 hit, and the step-off, run with that DR slot masked, reports the
+/// watch hit instead of losing it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn hardware_and_software_breakpoint_step_off_reports_its_watchpoint_hit() {
+    let _serial = crate::tracer::TEST_SERIAL.lock().await;
+    for mode in ["process", "threads"] {
+        let name = format!("debug-hw-sw-watch-{mode}");
+        let fixture = ("ticker", TICKER_FIXTURE);
+        let (state, tick, (_, sw)) = hw_and_sw_on_tick(&name, fixture, mode, true, None).await;
+        let kind = "hardware_breakpoint";
+        let seen = push_watch_to_exit(&state, tick, kind, json!([sw]), "ticks=21\n").await;
+        let per_tid: Vec<usize> = seen.breakpoint_stops.values().copied().collect();
+        assert_eq!(per_tid, [6], "{mode}: {seen:?}");
+        assert_six_push_hits(&seen, mode);
+    }
+}
+
+/// Two workers through a software breakpoint, one worker's `push` slot watched (#598):
+/// six watch hits on that worker, six breakpoint stops on each, and a clean exit.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn software_breakpoint_step_off_reports_its_watchpoint_hit_across_threads() {
+    let _serial = crate::tracer::TEST_SERIAL.lock().await;
+    for mode in ["process", "threads"] {
+        let name = format!("debug-sw-watch-mt-{mode}");
+        let fixture = ("tickers", TWO_TICKERS_FIXTURE);
+        let (state, tick) = sw_on_tick(&name, fixture, mode).await;
+        let seen = push_watch_to_exit(&state, tick, "breakpoint", Value::Null, "ticks=42\n").await;
+        let per_tid: Vec<usize> = seen.breakpoint_stops.values().copied().collect();
+        assert_eq!(per_tid, [6, 6], "{mode}: {seen:?}");
+        assert_six_push_hits(&seen, mode);
+    }
+}
