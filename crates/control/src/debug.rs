@@ -99,6 +99,14 @@ pub struct StopReason {
     /// addr_hex?, sender_pid?, sender_uid?, timer_id?, errno?}`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub siginfo: Option<Value>,
+    /// Breakpoints an exec in the target looked up again and planted in the new image
+    /// (same id): `[{id, kind, spec, old_addr_hex, addr, addr_hex, location}]` (#543).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub breakpoints_reresolved: Option<Vec<Value>>,
+    /// Breakpoints and watchpoints an exec removed: `[{id, kind, addr_hex, spec?,
+    /// reason}]`. Nothing was planted for them in the new image (#543).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub breakpoints_dropped: Option<Vec<Value>>,
 }
 
 /// Most process events one stop result carries; later ones only count as dropped.
@@ -110,6 +118,10 @@ struct ProcEvents {
     rows: Vec<Value>,
     dropped: BTreeMap<&'static str, u64>,
     threads_created: u64,
+    /// What execs did to the breakpoints (`rebind_breakpoints_at_exec`); not capped
+    /// like `rows`, so a burst of forks never hides a dropped breakpoint.
+    breakpoints_reresolved: Vec<Value>,
+    breakpoints_dropped: Vec<Value>,
 }
 
 /// What `apply_signal_action` did, kept until the resume returns so a failed resume
@@ -435,6 +447,27 @@ struct Breakpoint {
     log: bool,
     /// `capture`: expressions evaluated on the hitting thread at each logged hit.
     captures: Option<Arc<[String]>>,
+    /// Set by symbol or file:line: looked up again when the target execs.
+    origin: Option<SymbolicOrigin>,
+}
+
+/// The symbolic address a breakpoint was set with (#543).
+struct SymbolicOrigin {
+    /// `symbol`, `symbol+off`, `module!symbol` or `file:line`, as the agent passed it.
+    spec: String,
+    /// It resolved inside the main executable. Shared libraries are not mapped yet at
+    /// the exec stop, so only these can be planted in the new image there.
+    in_main: bool,
+}
+
+/// `addr` of `set_breakpoint` when it names a symbol or source line rather than a number
+/// or a register expression: the form an exec can look up again in the new image.
+pub fn symbolic_spec(addr: &Value) -> Option<String> {
+    let s = addr.as_str()?.trim();
+    let numeric = crate::symbols::parse_number(s).is_some();
+    let expression = s.contains('$') || s.contains("*(");
+    let jit = s.starts_with("perf-map!");
+    (!s.is_empty() && !numeric && !expression && !jit).then(|| s.to_string())
 }
 
 struct TargetSlot {
@@ -2115,6 +2148,7 @@ impl DebugSession {
         log: bool,
         capture: &[String],
         force: bool,
+        spec: Option<&str>,
     ) -> Result<serde_json::Value> {
         let captures = check_captures(capture, log)?;
         if condition.is_some() || captures.is_some() {
@@ -2173,10 +2207,19 @@ impl DebugSession {
         }
         out["addr_hex"] = serde_json::json!(format!("0x{addr:x}"));
         if let Some(id) = out["id"].as_u64() {
+            let origin = spec.and_then(|spec| {
+                let resolver = self.resolver().ok()?;
+                let in_main = resolver.module_of(addr).map(|m| m.0) == resolver.main_module_path();
+                Some(SymbolicOrigin {
+                    spec: spec.to_string(),
+                    in_main,
+                })
+            });
             if let Some(bp) = self.active_slot_mut()?.breakpoints.get_mut(&id) {
                 bp.condition = condition.map(str::to_string);
                 bp.log = log;
                 bp.captures = captures.clone();
+                bp.origin = origin;
             }
             if let Some(cond) = condition {
                 out["condition"] = serde_json::json!(cond);
@@ -2874,6 +2917,7 @@ impl DebugSession {
                 condition: None,
                 log: false,
                 captures: None,
+                origin: None,
             },
         );
         self.sync_ir_breakpoints();
@@ -3592,7 +3636,13 @@ impl DebugSession {
         if let (Ok(Value::Object(fields)), Some(obj)) =
             (serde_json::to_value(&reason), out.as_object_mut())
         {
-            for key in ["events", "events_dropped", "threads_created"] {
+            for key in [
+                "events",
+                "events_dropped",
+                "threads_created",
+                "breakpoints_reresolved",
+                "breakpoints_dropped",
+            ] {
                 if let Some(v) = fields.get(key) {
                     obj.insert(key.into(), v.clone());
                 }
@@ -3613,6 +3663,10 @@ impl DebugSession {
                 .collect()
         });
         reason.threads_created = (q.threads_created > 0).then_some(q.threads_created);
+        reason.breakpoints_reresolved =
+            (!q.breakpoints_reresolved.is_empty()).then_some(q.breakpoints_reresolved);
+        reason.breakpoints_dropped =
+            (!q.breakpoints_dropped.is_empty()).then_some(q.breakpoints_dropped);
     }
 
     /// `kind` is `software` (int3) or `hardware` (DR0..DR3, max 4).
@@ -3644,6 +3698,7 @@ impl DebugSession {
                         condition: None,
                         log: false,
                         captures: None,
+                        origin: None,
                     },
                 );
                 self.sync_ir_breakpoints();
@@ -3681,6 +3736,7 @@ impl DebugSession {
                         condition: None,
                         log: false,
                         captures: None,
+                        origin: None,
                     },
                 );
                 self.sync_ir_breakpoints();
@@ -4713,13 +4769,154 @@ impl DebugSession {
                 .ok()
                 .map(|p| p.to_string_lossy().into_owned());
             self.record_proc_event(tid, "exec", |e| {
-                e["path"] = path.into();
+                e["path"] = path.clone().into();
                 if let Some(t) = former_tid {
                     e["former_tid"] = t.into();
                 }
             });
+            self.rebind_breakpoints_at_exec(tid, path);
         }
         false
+    }
+
+    /// `tid` is in its PTRACE_EVENT_EXEC stop. The old image is gone with every int3
+    /// planted in it, so nothing is restored, and the kernel cleared the debug registers.
+    /// Breakpoints set by symbol or file:line in the main executable are looked up in the
+    /// new one and planted there under the same id; the rest are dropped (raw addresses
+    /// and register expressions name nothing in the new image, watchpoints watch the old
+    /// image's data, shared libraries are not mapped yet). The hit log starts over, since
+    /// its pcs and labels describe the old image. Both lists go on the next stop result.
+    fn rebind_breakpoints_at_exec(&mut self, tid: i32, path: Option<String>) {
+        let Some(pid) = self.active_pid else {
+            return;
+        };
+        let Ok(slot) = self.active_slot_mut() else {
+            return;
+        };
+        if path.is_some() {
+            slot.binary = path;
+        }
+        slot.pending_rearm = None;
+        slot.hw_slots = [None; HW_BREAKPOINT_SLOTS];
+        let mut old: Vec<Breakpoint> = slot.breakpoints.drain().map(|(_, bp)| bp).collect();
+        old.sort_by_key(|bp| bp.id);
+        self.symbols.forget_process(pid);
+        self.start_hit_log(pid, "exec");
+        let t = Pid::from_raw(tid);
+        let mut reresolved = Vec::new();
+        let mut dropped = Vec::new();
+        for bp in old {
+            let (id, kind, old_addr) = (bp.id, bp.kind.name(), bp.addr);
+            let spec = bp.origin.as_ref().map(|o| o.spec.clone());
+            let planted = self
+                .exec_address_of(&bp)
+                .and_then(|addr| self.plant_after_exec(t, bp, addr));
+            match planted {
+                Ok(addr) => {
+                    let location = self.resolver().ok().and_then(|r| r.label(addr));
+                    reresolved.push(serde_json::json!({
+                        "id": id,
+                        "kind": kind,
+                        "spec": spec,
+                        "old_addr_hex": format!("0x{old_addr:x}"),
+                        "addr": addr,
+                        "addr_hex": format!("0x{addr:x}"),
+                        "location": location,
+                    }));
+                }
+                Err(reason) => {
+                    let mut row = serde_json::json!({
+                        "id": id,
+                        "kind": kind,
+                        "addr_hex": format!("0x{old_addr:x}"),
+                        "reason": reason,
+                    });
+                    if let Some(spec) = spec {
+                        row["spec"] = spec.into();
+                    }
+                    dropped.push(row);
+                }
+            }
+        }
+        self.sync_ir_breakpoints();
+        let queue = self.proc_events.entry(pid).or_default();
+        queue.breakpoints_reresolved.extend(reresolved);
+        queue.breakpoints_dropped.extend(dropped);
+    }
+
+    /// Where `bp` goes in the image just exec'd, or why it has no place there.
+    fn exec_address_of(&mut self, bp: &Breakpoint) -> Result<u64, String> {
+        if matches!(bp.kind, BreakpointKind::Watch { .. }) {
+            return Err("watchpoint: the data it watched belonged to the old image".into());
+        }
+        let Some(origin) = &bp.origin else {
+            return Err(
+                "set by address or register expression, which names nothing in the new image"
+                    .into(),
+            );
+        };
+        let spec = &origin.spec;
+        if !origin.in_main {
+            return Err(format!(
+                "`{spec}` was in a shared library, not loaded yet when the new image starts; set it again once it is"
+            ));
+        }
+        let resolver = self.resolver().map_err(|e| format!("{e:#}"))?;
+        let addr = resolver
+            .resolve_str(spec)
+            .map_err(|e| format!("`{spec}` does not resolve in the new image: {e:#}"))?;
+        if resolver.module_of(addr).map(|m| m.0) != resolver.main_module_path() {
+            return Err(format!(
+                "`{spec}` resolves outside the new main executable (0x{addr:x})"
+            ));
+        }
+        if matches!(bp.kind, BreakpointKind::Software) {
+            if let InstructionBoundary::Inside(why) = self.instruction_boundary(addr) {
+                return Err(format!("{why}; set it again with force"));
+            }
+        }
+        Ok(addr)
+    }
+
+    /// Plant `bp` at `addr` in the new image through the exec'ing thread `t`, keeping
+    /// its id, DR slot, condition, action and hit count. Returns `addr`.
+    fn plant_after_exec(&mut self, t: Pid, bp: Breakpoint, addr: u64) -> Result<u64, String> {
+        let slot = self.active_slot_mut().map_err(|e| format!("{e:#}"))?;
+        let original = match bp.kind {
+            BreakpointKind::Software => {
+                // A second breakpoint on one address: the first one's int3 is no program text.
+                let shared = slot
+                    .breakpoints
+                    .values()
+                    .find(|b| b.addr == addr)
+                    .and_then(|b| b.original);
+                let original = match shared {
+                    Some(o) => o,
+                    None => {
+                        let mut byte = [0u8; 1];
+                        read_proc_mem(t, addr, &mut byte).map_err(|e| format!("{e:#}"))?;
+                        byte[0]
+                    }
+                };
+                write_proc_mem(t, addr, &[0xCCu8]).map_err(|e| format!("{e:#}"))?;
+                Some(original)
+            }
+            _ => {
+                let hw = bp.hw_slot.ok_or("hardware breakpoint without a DR slot")?;
+                install_hw_breakpoint(t, hw, addr).map_err(|e| format!("{e:#}"))?;
+                slot.hw_slots[hw as usize] = Some(bp.id);
+                None
+            }
+        };
+        slot.breakpoints.insert(
+            bp.id,
+            Breakpoint {
+                addr,
+                original,
+                ..bp
+            },
+        );
+        Ok(addr)
     }
 
     /// `tid` is in its PTRACE_EVENT_EXIT stop. Works out whether this exit ends the
