@@ -8670,36 +8670,51 @@ fn task_states(pid: i64) -> Vec<String> {
 }
 
 /// Parks in `vfork` (a killable sleep, so signals wait for its return) while the vfork
-/// child reads one byte from stdin, then returns 7 from `after` if its SIGUSR1 handler
-/// ran, else 3.
+/// child reads one byte from stdin, then runs on for `argv[1]` ms and returns 7 from
+/// `after` if its SIGUSR1 or SIGCONT handler ran, else 3.
 const VFORK_SIGNAL_FIXTURE: &str = r#"#include <signal.h>
+#include <stdlib.h>
+#include <time.h>
 #include <unistd.h>
 static volatile sig_atomic_t got;
-static void on_usr1(int sig) { (void)sig; got = 1; }
+static void on_signal(int sig) { (void)sig; got = 1; }
 __attribute__((noinline)) int after(void) { return got ? 7 : 3; }
-int main(void) {
+int main(int argc, char **argv) {
     char c;
-    signal(SIGUSR1, on_usr1);
+    long ms = argc > 1 ? atol(argv[1]) : 0;
+    struct timespec t0, t1;
+    signal(SIGUSR1, on_signal);
+    signal(SIGCONT, on_signal);
     if (vfork() == 0) {
         if (read(0, &c, 1) != 1) _exit(1);
         _exit(0);
     }
+    clock_gettime(CLOCK_MONOTONIC, &t0);
+    do {
+        usleep(1000);
+        clock_gettime(CLOCK_MONOTONIC, &t1);
+    } while ((t1.tv_sec - t0.tv_sec) * 1000 + (t1.tv_nsec - t0.tv_nsec) / 1000000 < ms);
     return after();
 }
 "#;
 
-/// A signal queued to the target before the attach SIGSTOP comes out first (#588):
-/// attach passes it and delivers it on the first resume, and that resume does not
-/// report the SIGSTOP. Deterministic: the target sleeps in `vfork` while the attach
-/// queues its SIGSTOP and the test a SIGUSR1 (lower-numbered, so dequeued first), and
-/// both wait for the vfork child to let it go.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn attach_passes_a_signal_queued_before_its_sigstop_and_delivers_it() {
+/// `VFORK_SIGNAL_FIXTURE` run for `ms` after its vfork, attached while it sleeps in
+/// `vfork`: `send(pid)` runs once it is traced, then the vfork child is let go. Returns
+/// the state, the child, `attach`'s result and how long attach took after the release.
+async fn attach_around_vfork(
+    name: &str,
+    ms: u32,
+    send: impl FnOnce(i32),
+) -> (
+    Arc<Mutex<AppState>>,
+    std::process::Child,
+    Value,
+    std::time::Duration,
+) {
     use std::io::Write;
-    let _serial = crate::tracer::TEST_SERIAL.lock().await;
-    let (state, root) =
-        pthread_state("debug-attach-queued-signal", "vsig", VFORK_SIGNAL_FIXTURE).await;
+    let (state, root) = pthread_state(name, "vsig", VFORK_SIGNAL_FIXTURE).await;
     let mut child = std::process::Command::new(root.join("vsig"))
+        .arg(ms.to_string())
         .current_dir(&root)
         .stdin(std::process::Stdio::piped())
         .spawn()
@@ -8728,17 +8743,22 @@ async fn attach_passes_a_signal_queued_before_its_sigstop_and_delivers_it() {
         assert!(started.elapsed().as_secs() < 10, "pid {pid} never traced");
         tokio::time::sleep(std::time::Duration::from_millis(2)).await;
     }
-    // To the thread itself (private queue, like the attach SIGSTOP): dequeued first.
-    unsafe { libc::syscall(libc::SYS_tgkill, pid, pid, libc::SIGUSR1) };
+    send(pid);
+    let released = std::time::Instant::now();
     child.stdin.take().unwrap().write_all(b"g").unwrap();
     let attached = tokio::time::timeout(std::time::Duration::from_secs(20), attach)
         .await
         .expect("attach returned once the vfork child exited")
         .unwrap()
         .expect("attach");
+    (state, child, attached, released.elapsed())
+}
 
-    tool(&state, "set_breakpoint", json!({ "addr": "after" })).await;
-    let stop = cont(&state).await;
+/// Continue to the breakpoint on `after` (no SIGSTOP stop on the way), then to the
+/// exit: 7 if a handler ran.
+async fn after_then_exit_code(state: &Arc<Mutex<AppState>>, attached: &Value) -> Value {
+    tool(state, "set_breakpoint", json!({ "addr": "after" })).await;
+    let stop = cont(state).await;
     assert_eq!(
         stop["stop_reason"]["kind"], "breakpoint",
         "{attached} then {stop}"
@@ -8747,16 +8767,92 @@ async fn attach_passes_a_signal_queued_before_its_sigstop_and_delivers_it() {
         text(&stop["stop_reason"]["location"]).starts_with("after"),
         "{stop}"
     );
-    let exit = cont(&state).await;
+    let exit = cont(state).await;
     assert_eq!(exit["stop_reason"]["kind"], "exited", "{exit}");
+    exit["stop_reason"]["exit_code"].clone()
+}
+
+/// To the thread itself (private queue, like the attach SIGSTOP): dequeued first.
+fn tgkill_usr1(pid: i32) {
+    unsafe { libc::syscall(libc::SYS_tgkill, pid, pid, libc::SIGUSR1) };
+}
+
+/// A signal queued to the target before the attach SIGSTOP comes out first (#588):
+/// attach passes it and delivers it on the first resume, and that resume does not
+/// report the SIGSTOP. Deterministic: the target sleeps in `vfork` while the attach
+/// queues its SIGSTOP and the test a SIGUSR1 (lower-numbered, so dequeued first), and
+/// both wait for the vfork child to let it go.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn attach_passes_a_signal_queued_before_its_sigstop_and_delivers_it() {
+    let _serial = crate::tracer::TEST_SERIAL.lock().await;
+    let (state, mut child, attached, _) =
+        attach_around_vfork("debug-attach-queued-signal", 0, tgkill_usr1).await;
     // The handler ran: SIGUSR1 was delivered, not dropped.
-    assert_eq!(exit["stop_reason"]["exit_code"], 7, "{exit}");
+    assert_eq!(after_then_exit_code(&state, &attached).await, 7);
     assert_eq!(
         attached["signals_on_resume"],
         json!(["SIGUSR1"]),
         "{attached}"
     );
     let _ = child.wait();
+}
+
+/// A SIGCONT sent around the attach discards the queued attach SIGSTOP: attach keeps
+/// the signal stop at hand as its own instead of waiting for a SIGSTOP that never comes
+/// while the target runs on. The vfork child's SIGCHLD (shared queue, like the
+/// SIGCONT, and lower-numbered) comes first; the SIGCONT stop follows on the first
+/// `continue`, and it reaches the handler. No SIGSTOP stop at all.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn attach_does_not_wait_for_a_sigstop_a_sigcont_discarded() {
+    let _serial = crate::tracer::TEST_SERIAL.lock().await;
+    let (state, mut child, attached, took) =
+        attach_around_vfork("debug-attach-sigcont", 3000, |pid| unsafe {
+            libc::kill(pid, libc::SIGCONT);
+        })
+        .await;
+    assert!(
+        took < std::time::Duration::from_secs(1),
+        "attach took {took:?}: {attached}"
+    );
+    tool(&state, "set_breakpoint", json!({ "addr": "after" })).await;
+    let mut stops = Vec::new();
+    let exit = loop {
+        let stop = cont(&state).await;
+        let reason = &stop["stop_reason"];
+        assert_ne!(
+            reason["signal"], "SIGSTOP",
+            "{attached} then {stops:?} {stop}"
+        );
+        stops.push(stop.to_string());
+        match text(&reason["kind"]) {
+            "signal" | "breakpoint" if stops.len() < 6 => {}
+            _ => break stop,
+        }
+    };
+    assert_eq!(exit["stop_reason"]["kind"], "exited", "{stops:?}");
+    // The SIGCONT handler ran: delivered, not dropped.
+    assert_eq!(exit["stop_reason"]["exit_code"], 7, "{stops:?}");
+    let _ = child.wait();
+}
+
+/// A signal held at attach goes with a detach before any resume: not lost.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn detach_right_after_attach_delivers_the_held_signal() {
+    let _serial = crate::tracer::TEST_SERIAL.lock().await;
+    let (state, mut child, attached, _) =
+        attach_around_vfork("debug-attach-detach-signal", 0, tgkill_usr1).await;
+    assert_eq!(
+        attached["signals_on_resume"],
+        json!(["SIGUSR1"]),
+        "{attached}"
+    );
+    tool(&state, "detach", json!({})).await;
+    let status = child.wait().expect("wait vsig");
+    assert_eq!(
+        status.code(),
+        Some(7),
+        "the SIGUSR1 handler ran: {status:?}"
+    );
 }
 
 /// Built as `xl` (the launcher) and `xn` (`-DNEW`, the image it execs). `xl <MiB>

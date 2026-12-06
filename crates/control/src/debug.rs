@@ -1294,13 +1294,20 @@ impl DebugSession {
                 {
                     let _ = nix::sys::signal::kill(Pid::from_raw(pid), Signal::SIGCONT);
                 }
+                // A signal held for a thread's next resume (one it stopped for, or one
+                // taken before its attach SIGSTOP, #588) goes with the detach, as it
+                // would have with that resume: a detach must not lose the target's
+                // signals.
+                let held = |tid: i32| slot.tasks.get(tid).and_then(|t| t.deliver);
                 for tid in slot.tasks.tids() {
                     if tid != pid && !still_running.contains(&tid) {
-                        let _ = ptrace::detach(Pid::from_raw(tid), None);
+                        let _ = ptrace::detach(Pid::from_raw(tid), held(tid));
                     }
                 }
-            }
-            if !still_running.contains(&pid) {
+                if !still_running.contains(&pid) {
+                    let _ = ptrace::detach(Pid::from_raw(pid), held(pid));
+                }
+            } else if !still_running.contains(&pid) {
                 let _ = ptrace::detach(Pid::from_raw(pid), None);
             }
             detach_when_stopped(&still_running);
@@ -7008,27 +7015,30 @@ impl AttachStop {
 /// signal is suppressed now and kept for the first resume. A fault cannot be passed
 /// without delivering it (the instruction would fault again): that stop is kept as the
 /// attach stop, its signal kept for the first resume, and the SIGSTOP left queued for
-/// the wait loop to absorb (`Task::sigstop_pending`). `Ok(Err(_))`: the task died.
+/// the wait loop to absorb (`Task::sigstop_pending`).
+///
+/// A SIGCONT sent around the attach discards the queued SIGSTOP, so before each pass
+/// the SIGSTOP must still be pending: if it is not, the stop at hand is kept as the
+/// attach stop (its signal, the SIGCONT among them, kept for the first resume). The
+/// first wait blocks, as any attach does on a task in uninterruptible sleep; the waits
+/// after a pass are bounded. `Ok(Err(_))`: the task died.
 fn wait_attach_stop(tid: Pid) -> Result<Result<AttachStop, WaitStatus>> {
     /// Stops passed before the one at hand is kept instead.
     const MAX_PASSED: usize = 64;
     let mut found = AttachStop::default();
     let mut passed = 0;
-    loop {
-        let status = match waitpid(tid, Some(WaitPidFlag::__WALL)) {
+    let mut status = loop {
+        match waitpid(tid, Some(WaitPidFlag::__WALL)) {
             Err(Errno::EINTR) | Ok(WaitStatus::StillAlive) => continue,
-            other => other.context("waitpid")?,
-        };
+            other => break other.context("waitpid")?,
+        }
+    };
+    loop {
         match status {
             WaitStatus::Stopped(_, Signal::SIGSTOP) => return Ok(Ok(found)),
             WaitStatus::Exited(..) | WaitStatus::Signaled(..) => return Ok(Err(status)),
             WaitStatus::Stopped(_, Signal::SIGTRAP) => {
-                // The legacy exec SIGTRAP is `send_sig(SIGTRAP, current, 0)`: SI_USER
-                // from the task's own pid.
-                let si = ptrace::getsiginfo(tid).ok().map(SigInfo::from);
-                if si.is_some_and(|si| {
-                    si.code() == libc::SI_USER && si.sender().map(|s| s.0) == Some(tid.as_raw())
-                }) {
+                if is_legacy_exec_trap(tid) {
                     found.exec = true;
                 }
             }
@@ -7046,13 +7056,96 @@ fn wait_attach_stop(tid: Pid) -> Result<Result<AttachStop, WaitStatus>> {
             _ => {}
         }
         passed += 1;
+        if !sigstop_pending(tid.as_raw()) {
+            // Discarded by a SIGCONT: no SIGSTOP is coming, this stop is the one.
+            return Ok(Ok(found));
+        }
         if passed >= MAX_PASSED {
             found.sigstop_pending = true;
             return Ok(Ok(found));
         }
         // ESRCH: killed in the stop. The next wait sees its death.
         let _ = ptrace::cont(tid, None);
+        status = match wait_passed_stop(tid)? {
+            Some(s) => s,
+            // Still running (its SIGSTOP went between the check and the resume): stop it
+            // with another, once.
+            None if passed < MAX_PASSED => {
+                // SAFETY: tgkill takes plain integers.
+                unsafe {
+                    libc::syscall(
+                        libc::SYS_tgkill,
+                        tgid_of(tid.as_raw()),
+                        tid.as_raw(),
+                        libc::SIGSTOP,
+                    )
+                };
+                passed = MAX_PASSED;
+                match wait_passed_stop(tid)? {
+                    Some(s) => s,
+                    None => bail!("attach: thread {} did not stop", tid.as_raw()),
+                }
+            }
+            None => bail!("attach: thread {} did not stop", tid.as_raw()),
+        };
     }
+}
+
+/// How long `wait_attach_stop` waits for the next stop after passing one. It comes at
+/// once: the queued SIGSTOP is dequeued before the task returns to user space.
+const ATTACH_PASS_LIMIT: Duration = Duration::from_secs(2);
+
+/// The next status of `tid`, resumed past a stop by `wait_attach_stop`; `None` if it
+/// took longer than `ATTACH_PASS_LIMIT`.
+fn wait_passed_stop(tid: Pid) -> Result<Option<WaitStatus>> {
+    let deadline = Instant::now() + ATTACH_PASS_LIMIT;
+    let mut nap = Duration::from_micros(20);
+    loop {
+        match waitpid(tid, Some(WaitPidFlag::__WALL | WaitPidFlag::WNOHANG)) {
+            Ok(WaitStatus::StillAlive) | Err(Errno::EINTR) => {}
+            other => return Ok(Some(other.context("waitpid")?)),
+        }
+        wait_abandoned()?;
+        if Instant::now() >= deadline {
+            return Ok(None);
+        }
+        std::thread::sleep(nap);
+        nap = (nap * 2).min(Duration::from_millis(5));
+    }
+}
+
+/// Thread group of `tid`, from `/proc/<tid>/status` (`tid` itself if unreadable).
+fn tgid_of(tid: i32) -> i32 {
+    fs::read_to_string(format!("/proc/{tid}/status"))
+        .ok()
+        .and_then(|s| {
+            s.lines()
+                .find_map(|l| l.strip_prefix("Tgid:")?.trim().parse().ok())
+        })
+        .unwrap_or(tid)
+}
+
+/// `tid`, in a SIGTRAP stop before its attach SIGSTOP, took the legacy exec SIGTRAP:
+/// `send_sig(SIGTRAP, current, 0)` from the exec, so SI_USER from its own pid, with the
+/// task still on the new image's first instruction, its stack pointer at the
+/// `start_stack` the exec set up (`/proc/<tid>/stat` field 28). A `kill(getpid(),
+/// SIGTRAP)` from the program has the same siginfo but runs on a deeper stack.
+fn is_legacy_exec_trap(tid: Pid) -> bool {
+    let Ok(si) = ptrace::getsiginfo(tid).map(SigInfo::from) else {
+        return false;
+    };
+    if si.code() != libc::SI_USER || si.sender().map(|s| s.0) != Some(tgid_of(tid.as_raw())) {
+        return false;
+    }
+    let start_stack = fs::read_to_string(format!("/proc/{}/stat", tid.as_raw()))
+        .ok()
+        .and_then(|s| {
+            let (_, rest) = s.rsplit_once(')')?;
+            // Fields after `comm` start at 3 (state).
+            rest.split_whitespace().nth(28 - 3)?.parse::<u64>().ok()
+        });
+    let rsp = ptrace::getregs(tid).ok().map(|r| r.rsp);
+    start_stack.is_some_and(|s| s != 0 && Some(s) == rsp)
 }
 
 fn wait_for_stop(pid: Pid) -> Result<WaitStatus> {
@@ -7662,6 +7755,50 @@ pub(crate) mod tests {
             .collect();
         assert!(personality.contains(&(libc::ADDR_NO_RANDOMIZE as u64)));
         assert!(personality.contains(&0xffff_ffff), "query form");
+    }
+
+    /// The legacy exec SIGTRAP is told apart from a program's own `kill(getpid(),
+    /// SIGTRAP)`, whose siginfo is the same (#588): only the exec trap sits on the new
+    /// image's first instruction.
+    #[test]
+    fn a_self_sent_sigtrap_is_not_taken_for_the_exec_trap() {
+        let _serial = crate::tracer::TEST_SERIAL.blocking_lock();
+        // The tracer is the thread that forks: wait and inspect from that thread.
+        std::thread::spawn(|| {
+            let mut cmd = Command::new("/bin/sh");
+            cmd.args(["-c", "kill -TRAP $$; exit 0"]);
+            // SAFETY: only async-signal-safe ptrace(PTRACE_TRACEME) in the child.
+            unsafe {
+                cmd.pre_exec(|| ptrace::traceme().map_err(std::io::Error::other));
+            }
+            let mut child = cmd.spawn().expect("spawn sh");
+            let pid = Pid::from_raw(child.id() as i32);
+            // No options set: the exec reports the legacy SIGTRAP.
+            let first = waitpid(pid, Some(WaitPidFlag::__WALL)).unwrap();
+            assert_eq!(first, WaitStatus::Stopped(pid, Signal::SIGTRAP));
+            let exec_trap = is_legacy_exec_trap(pid);
+            ptrace::cont(pid, None).unwrap();
+            let second = waitpid(pid, Some(WaitPidFlag::__WALL)).unwrap();
+            let self_sent = matches!(second, WaitStatus::Stopped(_, Signal::SIGTRAP)).then(|| {
+                let si = ptrace::getsiginfo(pid).map(SigInfo::from).unwrap();
+                (
+                    si.code(),
+                    si.sender().map(|s| s.0),
+                    is_legacy_exec_trap(pid),
+                )
+            });
+            let _ = child.kill();
+            let _ = child.wait();
+            assert!(exec_trap, "the exec SIGTRAP");
+            // Same siginfo as the exec trap, but not one.
+            assert_eq!(
+                self_sent,
+                Some((libc::SI_USER, Some(pid.as_raw()), false)),
+                "{second:?}"
+            );
+        })
+        .join()
+        .unwrap();
     }
 
     /// The profile allows only exact personas, so a tracer thread with `PER_LINUX32`
