@@ -1582,13 +1582,17 @@ int main(int argc, char **argv) {
 "#;
 
 /// A spawned child, killed and reaped when dropped, a failed assertion included: one
-/// left running would outlive the test run.
+/// left running would outlive the test run. The reap is bounded: a child whose threads
+/// a failed test left traced cannot be reaped until the session lets them go.
 struct KilledOnDrop(std::process::Child);
 
 impl Drop for KilledOnDrop {
     fn drop(&mut self) {
         let _ = self.0.kill();
-        let _ = self.0.wait();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while matches!(self.0.try_wait(), Ok(None)) && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
     }
 }
 
