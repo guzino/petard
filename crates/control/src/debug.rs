@@ -2960,13 +2960,16 @@ impl DebugSession {
     ) {
         // Source pc: the breakpoint site, or for a watchpoint the writing instruction
         // (the trap fires after it, so pc_after - 1 lies inside it).
+        // Only `id`'s own detail: a hardware breakpoint evaluated with a watch stop
+        // (#607) has none.
         let rip = regs.get("rip").and_then(Value::as_u64).unwrap_or(0);
         let watch = reason
             .watches
             .iter()
             .flatten()
-            .find(|w| w["breakpoint_id"].as_u64() == Some(id))
-            .or(reason.watch.as_ref());
+            .chain(reason.watch.as_ref())
+            .find(|w| w["breakpoint_id"].as_u64() == Some(id));
+        let is_watch = watch.is_some();
         let (pc, old, new) = match watch {
             Some(w) => (
                 w["pc_after"].as_u64().unwrap_or(rip).saturating_sub(1),
@@ -2999,7 +3002,7 @@ impl DebugSession {
         let log = &mut self.hit_log;
         log.total += 1;
         *log.by_site.entry((id, pc, tid.as_raw())).or_default() += 1;
-        let watch = reason.watch.is_some().then(|| {
+        let watch = is_watch.then(|| {
             *log.changes
                 .entry((id, old.clone(), new.clone()))
                 .or_default() += 1;

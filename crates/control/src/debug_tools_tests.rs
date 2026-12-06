@@ -10181,3 +10181,72 @@ async fn step_off_a_watched_store_onto_a_hw_breakpoint_is_one_stop() {
         assert!(rest.is_empty(), "{mode}: {rest:?}");
     }
 }
+
+/// A logging hardware breakpoint on the `ret` after a watched store (#607) logs its own
+/// hits: at `store16+0x7`, without the watch's bytes or a `watch_changes` entry. The
+/// watch's rows (when it logs too) keep the store's pc and their own bytes.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn hw_breakpoint_after_a_watched_store_logs_its_own_rows() {
+    let _serial = crate::tracer::TEST_SERIAL.lock().await;
+    for watch_logs in [false, true] {
+        let ctx = format!("watch_logs={watch_logs}");
+        let log = json!({ "action": "log" });
+        let (state, store16, (w, hw)) = watch_and_hw_on_ret(
+            &format!("debug-wide-hw-log-{watch_logs}"),
+            "process",
+            false,
+            log.clone(),
+        )
+        .await;
+        if watch_logs {
+            tool(&state, "remove_breakpoint", json!({ "id": w })).await;
+        }
+        let w = if watch_logs {
+            let watch = json!({ "addr": "gh", "kind": "watch_write", "len": 8, "action": "log" });
+            set_breakpoint_id(&state, watch).await
+        } else {
+            w
+        };
+        let stops = wide_stops_to_exit(&state, (w, hw), 6).await;
+        assert_eq!(
+            stops.len(),
+            if watch_logs { 0 } else { 6 },
+            "{ctx}: {stops:?}"
+        );
+        for (s, n) in stops.iter().zip(1u64..) {
+            let r = &s.reason;
+            assert_eq!(r["kind"], "watchpoint", "{ctx}: {s:?}");
+            assert_eq!(r["breakpoint_id"], w, "{ctx}: {s:?}");
+            assert_eq!(r["also_hit"], Value::Null, "{ctx}: {s:?}");
+            assert_eq!(r["logged"]["logged_hits"], 1, "{ctx}: {s:?}");
+            assert_wide_detail(&r["watch"], (w, 0), n, store16, &ctx);
+        }
+        let rows = tool(&state, "hit_log", json!({ "breakpoint_id": hw })).await;
+        let rows = rows["rows"].as_array().expect("rows").clone();
+        assert_eq!(rows.len(), 6, "{ctx}: {rows:?}");
+        for row in &rows {
+            assert!(text(&row["at"]).starts_with("store16+0x7"), "{ctx}: {row}");
+            assert_eq!(row["old_hex"], Value::Null, "{ctx}: {row}");
+            assert_eq!(row["new_hex"], Value::Null, "{ctx}: {row}");
+        }
+        let summary = tool(&state, "hit_summary", json!({})).await;
+        let changes = summary["watch_changes"].as_array().expect("watch_changes");
+        let ids: Vec<&Value> = changes.iter().map(|c| &c["breakpoint_id"]).collect();
+        assert!(ids.iter().all(|id| **id == w), "{ctx}: {summary}");
+        assert_eq!(
+            changes.len(),
+            if watch_logs { 6 } else { 0 },
+            "{ctx}: {summary}"
+        );
+        if watch_logs {
+            let log = tool(&state, "hit_log", json!({ "breakpoint_id": w })).await;
+            let rows = log["rows"].as_array().expect("rows");
+            assert_eq!(rows.len(), 6, "{ctx}: {log}");
+            for (row, n) in rows.iter().zip(1u64..) {
+                assert!(text(&row["at"]).starts_with("store16+0x6"), "{ctx}: {row}");
+                assert_eq!(row["old_hex"], wide_field(0, n - 1), "{ctx}: {row}");
+                assert_eq!(row["new_hex"], wide_field(0, n), "{ctx}: {row}");
+            }
+        }
+    }
+}
