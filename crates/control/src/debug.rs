@@ -9862,9 +9862,9 @@ fn return_type_issue(
         CallPassing::Uncertain(why) => {
             return (
                 Some(ReturnIssue::Unsafe(format!(
-                    "{func} may return {name}{s} through a hidden sret pointer: {why} (no \
-                     DW_AT_calling_convention), so whether it is trivial for the purposes of \
-                     calls is unknown; if it is not, the caller's buffer would not be filled"
+                    "{func} may return {name}{s} through a hidden sret pointer: {why}, so \
+                     whether it is trivial for the purposes of calls is unknown; if it is not, \
+                     the caller's buffer would not be filled"
                 ))),
                 given_width,
             )
@@ -9875,6 +9875,16 @@ fn return_type_issue(
             "{func} returns {name} ({s} bytes) in x87 st(0) or a full xmm0, which force_return \
              does not set"
         ))),
+        // _Float16 and the like: not a width force_return writes.
+        (Some(ScalarKind::Float), s) if !matches!(s, Some(4 | 8)) => {
+            let s = s
+                .map(|s| format!("{s} bytes"))
+                .unwrap_or("unknown size".into());
+            Some(ReturnIssue::Unsafe(format!(
+                "{func} returns {name} ({s}): force_return writes only a 4-byte float or an \
+                 8-byte double to xmm0"
+            )))
+        }
         (None, Some(s)) if s > 16 => Some(ReturnIssue::Unsafe(format!(
             "{func} returns {name} ({s} bytes) through a hidden sret pointer: the caller's \
              buffer would not be filled"
@@ -9901,6 +9911,19 @@ fn return_type_issue(
                     Some(ReturnIssue::Warn(format!(
                         "{func} returns {name} (4 bytes): {x} is out of float range and \
                          became infinity"
+                    )))
+                }
+                // Underflow: to zero, or to a denormal that keeps fewer bits.
+                Some((_, x))
+                    if w == 4
+                        && x.is_finite()
+                        && x != 0.0
+                        && ((x as f32) == 0.0 || (x as f32).is_subnormal()) =>
+                {
+                    Some(ReturnIssue::Warn(format!(
+                        "{func} returns {name} (4 bytes): {x} is below the normal float range \
+                         and became {}",
+                        x as f32
                     )))
                 }
                 _ => None,

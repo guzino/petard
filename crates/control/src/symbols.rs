@@ -4173,8 +4173,45 @@ fn resolve_ref<'a>(
                 Some((Some(other), local))
             }
         },
+        // DW_FORM_ref_sig8: the type unit with that signature (-fdebug-types-section).
+        gimli::AttributeValue::DebugTypesRef(sig) => {
+            let (other, local) = type_unit(dwarf, sig)?;
+            Some((Some(other), local))
+        }
         _ => None,
     }
+}
+
+/// The type unit with signature `sig` (in `.debug_types` for DWARF 4, `.debug_info` for
+/// DWARF 5) and the offset of its type DIE.
+fn type_unit<'a>(
+    dwarf: &gimli::Dwarf<Reader<'a>>,
+    sig: gimli::DebugTypeSignature,
+) -> Option<(gimli::Unit<Reader<'a>>, gimli::UnitOffset)> {
+    let found = |h: &gimli::UnitHeader<Reader<'a>>| match h.type_() {
+        gimli::UnitType::Type {
+            type_signature,
+            type_offset,
+        }
+        | gimli::UnitType::SplitType {
+            type_signature,
+            type_offset,
+        } if type_signature == sig => Some(type_offset),
+        _ => None,
+    };
+    let mut types = dwarf.type_units();
+    while let Ok(Some(h)) = types.next() {
+        if let Some(o) = found(&h) {
+            return Some((dwarf.unit(h).ok()?, o));
+        }
+    }
+    let mut units = dwarf.units();
+    while let Ok(Some(h)) = units.next() {
+        if let Some(o) = found(&h) {
+            return Some((dwarf.unit(h).ok()?, o));
+        }
+    }
+    None
 }
 
 /// Name, type and declaration line of a variable, parameter or function DIE.
@@ -4231,6 +4268,11 @@ fn origin_info_with<'a>(
                     }
                     (n, s, scalar_kind(u, o, 0))
                 });
+                // A return type that does not resolve is not void: it may be anything.
+                if info.ty.is_none() && by_ref {
+                    info.ty = Some(("<unresolved type>".into(), None, None));
+                    info.ty_passing = unresolved();
+                }
             }
         }
         if info.decl_line.is_none() {
@@ -4369,6 +4411,13 @@ fn special_member(
     }
 }
 
+/// Most base / member levels [`call_passing`] follows before it gives up as uncertain.
+const PASSING_DEPTH: usize = 32;
+/// Most typedef, qualifier and array hops it follows to reach one class.
+const PASSING_HOPS: usize = 64;
+/// Most definitions of a declared-only class it classifies.
+const PASSING_DEFINITIONS: usize = 8;
+
 /// [`CallPassing`] of the type at `offset` (Itanium C++ ABI "non-trivial for the purposes
 /// of calls"): a class whose copy constructor, move constructor or destructor is
 /// non-trivial, or whose copy and move constructors are all deleted, goes through a hidden
@@ -4376,47 +4425,125 @@ fn special_member(
 /// the class has no virtual functions and no virtual bases, and the bases and members
 /// have trivial ones too. The compiler's `DW_AT_calling_convention` decides when present;
 /// otherwise the class's members, bases and special members are read from the DWARF.
-fn call_passing(
-    dwarf: &gimli::Dwarf<Reader<'_>>,
-    unit: &gimli::Unit<Reader<'_>>,
+/// Anything that cannot be read or resolved makes the answer [`CallPassing::Uncertain`],
+/// never `Value`.
+fn call_passing<'a>(
+    dwarf: &gimli::Dwarf<Reader<'a>>,
+    unit: &gimli::Unit<Reader<'a>>,
     offset: gimli::UnitOffset,
 ) -> CallPassing {
     call_passing_in(dwarf, unit, offset, 0, &mut PassingFacts::default())
 }
 
-fn call_passing_in(
-    dwarf: &gimli::Dwarf<Reader<'_>>,
-    unit: &gimli::Unit<Reader<'_>>,
+/// What a typedef / qualifier / array hop leads to.
+enum PassingStep<'a> {
+    Done(CallPassing),
+    Class,
+    Next(Option<gimli::Unit<Reader<'a>>>, gimli::UnitOffset),
+}
+
+fn unresolved() -> CallPassing {
+    CallPassing::Uncertain(
+        "a type reference could not be resolved (a type unit or another unit Petard could \
+         not read)"
+            .into(),
+    )
+}
+
+fn call_passing_in<'a>(
+    dwarf: &gimli::Dwarf<Reader<'a>>,
+    unit: &gimli::Unit<Reader<'a>>,
+    offset: gimli::UnitOffset,
+    depth: usize,
+    facts: &mut PassingFacts,
+) -> CallPassing {
+    use CallPassing::{Uncertain, Value};
+    if depth > PASSING_DEPTH {
+        return Uncertain(format!(
+            "its bases and members nest more than {PASSING_DEPTH} levels deep"
+        ));
+    }
+    // Typedefs, qualifiers and arrays do not count as levels; they may leave the unit.
+    let mut held: Option<gimli::Unit<Reader<'a>>> = None;
+    let mut at = offset;
+    let mut hops = 0;
+    loop {
+        let step = {
+            let cur = held.as_ref().unwrap_or(unit);
+            match cur.entry(at) {
+                Err(_) => PassingStep::Done(Uncertain("a type DIE is unreadable".into())),
+                Ok(die) => match die.tag() {
+                    gimli::DW_TAG_typedef
+                    | gimli::DW_TAG_const_type
+                    | gimli::DW_TAG_volatile_type
+                    | gimli::DW_TAG_restrict_type
+                    | gimli::DW_TAG_atomic_type
+                    | gimli::DW_TAG_array_type => match die.attr_value(gimli::DW_AT_type) {
+                        // `const void` and the like.
+                        None => PassingStep::Done(Value),
+                        Some(v) => match resolve_ref(dwarf, cur, v) {
+                            None => PassingStep::Done(unresolved()),
+                            Some((other, o)) => PassingStep::Next(other, o),
+                        },
+                    },
+                    gimli::DW_TAG_structure_type
+                    | gimli::DW_TAG_class_type
+                    | gimli::DW_TAG_union_type => PassingStep::Class,
+                    _ => PassingStep::Done(Value),
+                },
+            }
+        };
+        match step {
+            PassingStep::Done(p) => return p,
+            PassingStep::Class => break,
+            PassingStep::Next(other, o) => {
+                hops += 1;
+                if hops > PASSING_HOPS {
+                    return Uncertain(format!("more than {PASSING_HOPS} typedef hops"));
+                }
+                if other.is_some() {
+                    held = other;
+                }
+                at = o;
+            }
+        }
+    }
+    match &held {
+        Some(other) => class_passing(dwarf, other, at, depth, &mut PassingFacts::default()),
+        None => class_passing(dwarf, unit, at, depth, facts),
+    }
+}
+
+/// [`call_passing_in`] of the struct, class or union DIE at `offset`.
+fn class_passing<'a>(
+    dwarf: &gimli::Dwarf<Reader<'a>>,
+    unit: &gimli::Unit<Reader<'a>>,
     offset: gimli::UnitOffset,
     depth: usize,
     facts: &mut PassingFacts,
 ) -> CallPassing {
     use CallPassing::{Reference, Uncertain, Value};
-    if depth > 8 {
-        return Value;
-    }
     let Ok(die) = unit.entry(offset) else {
-        return Value;
+        return Uncertain("a type DIE is unreadable".into());
     };
-    let typed = |e: &gimli::DebuggingInformationEntry<Reader<'_>>, facts: &mut PassingFacts| match e
-        .attr_value(gimli::DW_AT_type)
-    {
-        Some(gimli::AttributeValue::UnitRef(o)) => {
-            call_passing_in(dwarf, unit, o, depth + 1, facts)
-        }
-        _ => Value,
-    };
-    match die.tag() {
-        gimli::DW_TAG_typedef
-        | gimli::DW_TAG_const_type
-        | gimli::DW_TAG_volatile_type
-        | gimli::DW_TAG_atomic_type
-        | gimli::DW_TAG_array_type => return typed(&die, facts),
-        gimli::DW_TAG_structure_type | gimli::DW_TAG_class_type | gimli::DW_TAG_union_type => {}
-        _ => return Value,
-    }
     let class_name = die_name(dwarf, unit, &die);
     let class = class_name.clone().unwrap_or_else(|| "<anon>".into());
+    // A stub standing for a type unit (DW_AT_signature; gcc writes it with or without
+    // DW_AT_declaration).
+    if let Some(v) = die.attr_value(gimli::DW_AT_signature) {
+        return match resolve_ref(dwarf, unit, v) {
+            None => unresolved(),
+            Some((Some(other), o)) => {
+                call_passing_in(dwarf, &other, o, depth + 1, &mut PassingFacts::default())
+            }
+            Some((None, o)) if o != offset => call_passing_in(dwarf, unit, o, depth + 1, facts),
+            Some((None, _)) => unresolved(),
+        };
+    }
+    // Only declared here: the definition is in another unit (clang's limited debug info).
+    if die.attr_value(gimli::DW_AT_declaration).is_some() {
+        return declared_class_passing(dwarf, unit, offset, &class, depth);
+    }
     if let Some(v) = die.attr_value(gimli::DW_AT_calling_convention) {
         let cc = match v {
             gimli::AttributeValue::CallingConvention(cc) => Some(cc.0),
@@ -4433,10 +4560,22 @@ fn call_passing_in(
     }
     let base = |n: &str| n.split('<').next().unwrap_or(n).trim().to_string();
     let Ok(mut tree) = unit.entries_tree(Some(offset)) else {
-        return Value;
+        return Uncertain(format!("the DWARF of {class} is unreadable"));
     };
     let Ok(root) = tree.root() else {
-        return Value;
+        return Uncertain(format!("the DWARF of {class} is unreadable"));
+    };
+    let typed = |e: &gimli::DebuggingInformationEntry<Reader<'a>>, facts: &mut PassingFacts| match e
+        .attr_value(gimli::DW_AT_type)
+    {
+        None => Uncertain(format!("a base or member of {class} has no type")),
+        Some(v) => match resolve_ref(dwarf, unit, v) {
+            None => unresolved(),
+            Some((None, o)) => call_passing_in(dwarf, unit, o, depth + 1, facts),
+            Some((Some(other), o)) => {
+                call_passing_in(dwarf, &other, o, depth + 1, &mut PassingFacts::default())
+            }
+        },
     };
     let virtual_attr = |e: &gimli::DebuggingInformationEntry<Reader<'_>>| match e
         .attr_value(gimli::DW_AT_virtuality)
@@ -4511,8 +4650,21 @@ fn call_passing_in(
                 let is_ctor = class_name
                     .as_deref()
                     .is_some_and(|c| base(c) == base(&name));
+                let is_assign = name == "operator=";
+                if !is_ctor && !is_assign {
+                    continue;
+                }
                 match ref_param(unit, child, offset) {
-                    Some(_) if is_ctor => {
+                    RefParam::No => {}
+                    RefParam::Unsure if is_ctor => {
+                        unsure.get_or_insert(format!(
+                            "{class} declares a constructor taking a {class} reference whose \
+                             other parameters may have no default: it may be a copy or move \
+                             constructor"
+                        ));
+                    }
+                    RefParam::Unsure => {}
+                    RefParam::Yes(_) if is_ctor => {
                         let m = special_member(unit, e, facts);
                         if m == SpecialMember::Provided {
                             return Reference(format!(
@@ -4521,8 +4673,7 @@ fn call_passing_in(
                         }
                         ctors.push(m);
                     }
-                    Some(true) if name == "operator=" => move_assign = true,
-                    _ => {}
+                    RefParam::Yes(rvalue) => move_assign |= rvalue,
                 }
             }
             _ => {}
@@ -4555,52 +4706,242 @@ fn call_passing_in(
     }
 }
 
-/// When function `node` takes exactly one (non-`this`) parameter that is a reference to
-/// the class at `class` (a copy or move constructor or assignment): whether it is an
-/// rvalue reference (move).
+/// [`CallPassing`] of a class only declared at `offset` (clang's limited debug info emits
+/// the definition only in the unit that defines its key function or constructors): the
+/// definitions elsewhere in the DWARF with the same scoped name, when they all agree.
+fn declared_class_passing<'a>(
+    dwarf: &gimli::Dwarf<Reader<'a>>,
+    unit: &gimli::Unit<Reader<'a>>,
+    offset: gimli::UnitOffset,
+    class: &str,
+    depth: usize,
+) -> CallPassing {
+    let only_declared = || {
+        CallPassing::Uncertain(format!(
+            "{class} is only declared here and no single definition of it was found"
+        ))
+    };
+    let Some(path) = scoped_path(dwarf, unit, offset) else {
+        return only_declared();
+    };
+    let mut verdicts: Vec<CallPassing> = Vec::new();
+    let mut headers = dwarf.units();
+    let mut type_headers = dwarf.type_units();
+    loop {
+        let header = match headers.next() {
+            Ok(Some(h)) => h,
+            _ => match type_headers.next() {
+                Ok(Some(h)) => h,
+                _ => break,
+            },
+        };
+        let Ok(other) = dwarf.unit(header) else {
+            continue;
+        };
+        for o in definitions_at(dwarf, &other, &path) {
+            if verdicts.len() >= PASSING_DEFINITIONS {
+                return only_declared();
+            }
+            verdicts.push(class_passing(
+                dwarf,
+                &other,
+                o,
+                depth + 1,
+                &mut PassingFacts::default(),
+            ));
+        }
+    }
+    let Some(first) = verdicts.first() else {
+        return only_declared();
+    };
+    let same = verdicts
+        .iter()
+        .all(|v| std::mem::discriminant(v) == std::mem::discriminant(first));
+    if same {
+        first.clone()
+    } else {
+        CallPassing::Uncertain(format!("the definitions of {class} disagree"))
+    }
+}
+
+/// One scope step of a type's name: the DIE tag and its name (empty when anonymous).
+type ScopeStep = (gimli::DwTag, String);
+
+/// Walk `unit` depth first with the scope path of each DIE (the tags and names of its
+/// ancestors and itself), calling `visit` until it returns `false`.
+fn walk_scopes<'a>(
+    dwarf: &gimli::Dwarf<Reader<'a>>,
+    unit: &gimli::Unit<Reader<'a>>,
+    mut visit: impl FnMut(&gimli::DebuggingInformationEntry<Reader<'a>>, &[ScopeStep]) -> bool,
+) {
+    let mut stack: Vec<ScopeStep> = Vec::new();
+    let mut entries = unit.entries();
+    while let Ok(Some(e)) = entries.next_dfs() {
+        let Ok(d) = usize::try_from(e.depth()) else {
+            continue;
+        };
+        stack.truncate(d);
+        // The unit DIE itself is not part of a type's scope.
+        let step = if e.tag() == gimli::DW_TAG_compile_unit
+            || e.tag() == gimli::DW_TAG_type_unit
+            || e.tag() == gimli::DW_TAG_partial_unit
+        {
+            (gimli::DW_TAG_compile_unit, String::new())
+        } else {
+            (e.tag(), die_name(dwarf, unit, e).unwrap_or_default())
+        };
+        stack.push(step);
+        if !visit(e, &stack) {
+            return;
+        }
+    }
+}
+
+/// Whether two scope paths name the same type: the same names, and namespaces against
+/// namespaces (struct / class / union count as one kind; the unit step is skipped).
+fn same_scope(a: &[ScopeStep], b: &[ScopeStep]) -> bool {
+    let kind = |t: gimli::DwTag| match t {
+        gimli::DW_TAG_structure_type | gimli::DW_TAG_class_type | gimli::DW_TAG_union_type => {
+            gimli::DW_TAG_structure_type
+        }
+        t => t,
+    };
+    let strip = |p: &[ScopeStep]| -> Vec<(gimli::DwTag, String)> {
+        p.iter()
+            .filter(|(t, _)| *t != gimli::DW_TAG_compile_unit)
+            .map(|(t, n)| (kind(*t), n.clone()))
+            .collect()
+    };
+    let (a, b) = (strip(a), strip(b));
+    // An anonymous class has no name to match by.
+    a == b && a.last().is_some_and(|(_, n)| !n.is_empty())
+}
+
+/// The scope path of the DIE at `target`.
+fn scoped_path<'a>(
+    dwarf: &gimli::Dwarf<Reader<'a>>,
+    unit: &gimli::Unit<Reader<'a>>,
+    target: gimli::UnitOffset,
+) -> Option<Vec<ScopeStep>> {
+    let mut found = None;
+    walk_scopes(dwarf, unit, |e, path| {
+        if e.offset() == target {
+            found = Some(path.to_vec());
+            return false;
+        }
+        true
+    });
+    found
+}
+
+/// Struct, class and union definitions (not declarations) in `unit` with scope path
+/// `path`.
+fn definitions_at<'a>(
+    dwarf: &gimli::Dwarf<Reader<'a>>,
+    unit: &gimli::Unit<Reader<'a>>,
+    path: &[ScopeStep],
+) -> Vec<gimli::UnitOffset> {
+    let mut out = Vec::new();
+    walk_scopes(dwarf, unit, |e, p| {
+        if matches!(
+            e.tag(),
+            gimli::DW_TAG_structure_type | gimli::DW_TAG_class_type | gimli::DW_TAG_union_type
+        ) && e.attr_value(gimli::DW_AT_declaration).is_none()
+            && same_scope(p, path)
+        {
+            out.push(e.offset());
+        }
+        out.len() <= PASSING_DEFINITIONS
+    });
+    out
+}
+
+/// Whether a constructor or assignment's parameters make it a copy or move one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RefParam {
+    No,
+    /// First parameter a reference to the class, any others defaulted; `true` for `&&`.
+    Yes(bool),
+    /// First parameter a reference to the class, but other parameters without a recorded
+    /// default (DW_AT_default_value is rarely written), or a type that does not resolve.
+    Unsure,
+}
+
+/// [`RefParam`] of function `node` of the class at `class`. A template instantiation is
+/// never a copy or move constructor.
 fn ref_param(
     unit: &gimli::Unit<Reader<'_>>,
     node: gimli::EntriesTreeNode<'_, '_, Reader<'_>>,
     class: gimli::UnitOffset,
-) -> Option<bool> {
+) -> RefParam {
+    // (type, has a default) of each non-`this` parameter.
     let mut params = Vec::new();
     let mut children = node.children();
     while let Ok(Some(child)) = children.next() {
         let e = child.entry();
-        if e.tag() == gimli::DW_TAG_formal_parameter
-            && e.attr_value(gimli::DW_AT_artificial).is_none()
-        {
-            params.push(e.attr_value(gimli::DW_AT_type));
+        match e.tag() {
+            gimli::DW_TAG_template_type_parameter | gimli::DW_TAG_template_value_parameter => {
+                return RefParam::No
+            }
+            gimli::DW_TAG_formal_parameter if e.attr_value(gimli::DW_AT_artificial).is_none() => {
+                params.push((
+                    e.attr_value(gimli::DW_AT_type),
+                    e.attr_value(gimli::DW_AT_default_value).is_some(),
+                ));
+            }
+            _ => {}
         }
     }
-    let [Some(gimli::AttributeValue::UnitRef(r))] = params.as_slice() else {
-        return None;
+    let Some(((first, _), rest)) = params.split_first() else {
+        return RefParam::No;
     };
-    let rdie = unit.entry(*r).ok()?;
+    let rvalue = match first {
+        Some(gimli::AttributeValue::UnitRef(r)) => match refers_to_class(unit, *r, class) {
+            Some(Some(rvalue)) => rvalue,
+            Some(None) => return RefParam::No,
+            None => return RefParam::Unsure,
+        },
+        Some(_) => return RefParam::Unsure,
+        None => return RefParam::No,
+    };
+    if rest.iter().all(|&(_, defaulted)| defaulted) {
+        RefParam::Yes(rvalue)
+    } else {
+        RefParam::Unsure
+    }
+}
+
+/// Whether the type at `r` is a reference to the class at `class` (through const /
+/// volatile): `Some(Some(rvalue))` if so, `Some(None)` if not, `None` if unreadable.
+fn refers_to_class(
+    unit: &gimli::Unit<Reader<'_>>,
+    r: gimli::UnitOffset,
+    class: gimli::UnitOffset,
+) -> Option<Option<bool>> {
+    let rdie = unit.entry(r).ok()?;
     let rvalue = match rdie.tag() {
         gimli::DW_TAG_reference_type => false,
         gimli::DW_TAG_rvalue_reference_type => true,
-        _ => return None,
+        _ => return Some(None),
     };
-    // Through const / volatile to the class itself.
     let mut at = rdie.attr_value(gimli::DW_AT_type);
     for _ in 0..4 {
         let Some(gimli::AttributeValue::UnitRef(o)) = at else {
-            return None;
+            return if at.is_some() { None } else { Some(None) };
         };
         if o == class {
-            return Some(rvalue);
+            return Some(Some(rvalue));
         }
         let d = unit.entry(o).ok()?;
         if !matches!(
             d.tag(),
             gimli::DW_TAG_const_type | gimli::DW_TAG_volatile_type
         ) {
-            return None;
+            return Some(None);
         }
         at = d.attr_value(gimli::DW_AT_type);
     }
-    None
+    Some(None)
 }
 
 /// Adds a C qualifier to a described type. A qualifier on a pointer goes after the `*`

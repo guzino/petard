@@ -9631,6 +9631,164 @@ async fn force_return_is_inexact_when_strict_dwarf4_cannot_classify_a_class() {
     }
 }
 
+/// Classes defined out of line in a second unit (#619): clang's limited debug info leaves
+/// only a declaration of them in the unit that returns them.
+const FORCE_RETURN_KEY_UNIT: &str = r#"struct Poly { long a; virtual ~Poly(); virtual long get() const; };
+Poly::~Poly() {}
+long Poly::get() const { return a; }
+struct ExtCopy { long a; explicit ExtCopy(long x); ExtCopy(const ExtCopy &o); };
+ExtCopy::ExtCopy(long x) : a(x) {}
+ExtCopy::ExtCopy(const ExtCopy &o) : a(o.a) {}
+"#;
+
+/// Every one of these is returned through a hidden pointer; each hides it behind
+/// something the class reader must not give up on as "trivial" (#619): deep nesting,
+/// typedef and array hops, a copy constructor with a default argument, a type unit, a
+/// class only declared in this unit.
+const FORCE_RETURN_HIDDEN_SRET_FIXTURE: &str = r#"#include <cstdio>
+volatile long sink;
+struct R { long a; ~R() { sink = 1; } };
+struct MemDtor { long a; R r; };
+struct L9 { R r; }; struct L8 { L9 x; }; struct L7 { L8 x; }; struct L6 { L7 x; };
+struct L5 { L6 x; }; struct L4 { L5 x; }; struct L3 { L4 x; }; struct L2 { L3 x; };
+struct L1 { L2 x; }; struct Deep { L1 x; };
+typedef struct { R r; } TA; typedef const TA TB[1]; typedef struct { TB b; } TC_;
+typedef TC_ TD[1]; typedef struct { TD d; } TE; typedef TE TF[1];
+typedef struct { TF f; } TypedefNest;
+template <class T> struct W { T t; };
+using WDeep = W<W<W<W<W<W<W<W<W<R>>>>>>>>>;
+struct CopyDefArg {
+    long a;
+    CopyDefArg(long x) : a(x) {}
+    CopyDefArg(const CopyDefArg &o, int = 0) : a(o.a) { sink = 4; }
+};
+struct Poly { long a; virtual ~Poly(); virtual long get() const; };
+struct HoldPoly { Poly p; };
+struct ExtCopy { long a; explicit ExtCopy(long x); ExtCopy(const ExtCopy &o); };
+#define MK(T, name, init) \
+    extern "C" __attribute__((noinline)) T name(long x) { sink = x; return init; }
+MK(MemDtor, mk_memdtor, (MemDtor{x, {}}))
+MK(Deep, mk_deep, Deep{})
+MK(TypedefNest, mk_tdnest, TypedefNest{})
+MK(WDeep, mk_wdeep, WDeep{})
+MK(CopyDefArg, mk_copydefarg, CopyDefArg(x))
+MK(HoldPoly, mk_holdpoly, HoldPoly{})
+MK(ExtCopy, mk_extcopy, ExtCopy(x))
+int main() {
+    mk_memdtor(1); mk_deep(2); mk_tdnest(3); mk_wdeep(4);
+    mk_copydefarg(5); mk_holdpoly(6); mk_extcopy(7);
+    std::puts("done");
+    return 0;
+}
+"#;
+
+/// #619: whatever the class reader cannot follow (nesting deeper than its limit, a type
+/// unit, a class only declared here, a copy constructor whose extra parameters may have no
+/// default) refuses the pop instead of calling the class trivial. g++ with and without
+/// -fdebug-types-section, clang++ with its default limited debug info.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn force_return_never_pops_a_hidden_sret_return() {
+    let _serial = crate::tracer::TEST_SERIAL.lock().await;
+    let key = std::env::temp_dir().join(format!("petard-619-key-{}.cpp", std::process::id()));
+    std::fs::write(&key, FORCE_RETURN_KEY_UNIT).unwrap();
+    let key = key.to_str().unwrap().to_string();
+    let mut runs = vec![("g++", false), ("g++", true)];
+    if compilers("g++", "clang++").contains(&"clang++") {
+        runs.push(("clang++", false));
+    }
+    for (cc, types) in runs {
+        let mut flags = vec!["-O0", "-std=c++17", "-w"];
+        if types {
+            flags.push("-fdebug-types-section");
+        }
+        flags.push(&key);
+        let state = cc_state(
+            cc,
+            "cpp",
+            &format!("debug-619-{cc}-{types}"),
+            "hs",
+            FORCE_RETURN_HIDDEN_SRET_FIXTURE,
+            &flags,
+        )
+        .await;
+        tool(&state, "launch", json!({ "binary": "hs" })).await;
+        for func in [
+            "mk_memdtor",
+            "mk_deep",
+            "mk_tdnest",
+            "mk_wdeep",
+            "mk_copydefarg",
+            "mk_holdpoly",
+            "mk_extcopy",
+        ] {
+            stop_at(&state, json!(func), false).await;
+            let err = call_tool("force_return", json!({ "value": 0 }), &state)
+                .await
+                .map(|v| v.to_string())
+                .expect_err(&format!("{cc} types={types} {func}: popped an sret return"))
+                .to_string();
+            assert!(
+                err.starts_with("unsafe_pop: ") && err.contains("sret"),
+                "{cc} types={types} {func}: {err}"
+            );
+        }
+        let exit = cont_to_exit(&state).await;
+        assert_eq!(exit["stop_reason"]["kind"], "exited", "{cc}: {exit}");
+        let out = tool(&state, "read_output", json!({})).await;
+        assert_eq!(text(&out["stdout"]["text"]), "done\n", "{cc}: {out}");
+    }
+}
+
+/// A `_Float16` return and float values that underflow (#619).
+const FORCE_RETURN_HALF_FIXTURE: &str = r#"#include <stdio.h>
+volatile long sink;
+__attribute__((noinline)) _Float16 h(int n) { sink = n; return (_Float16)(n / 2.0f); }
+__attribute__((noinline)) float f(int n) { sink = n; return n / 2.0f; }
+int main(void) {
+    _Float16 a = h(1);
+    float b = f(2);
+    float c = f(3);
+    printf("a=%.4f b=%g c=%g\n", (double)a, b, c);
+    return 0;
+}
+"#;
+
+/// #619: a float width force_return does not write is refused; a value that underflows a
+/// float is inexact.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn force_return_refuses_half_floats_and_flags_float_underflow() {
+    let _serial = crate::tracer::TEST_SERIAL.lock().await;
+    let state = gcc_state("debug-619-half", "hf", FORCE_RETURN_HALF_FIXTURE, &["-O0"]).await;
+    tool(&state, "launch", json!({ "binary": "hf" })).await;
+    stop_at(&state, json!("h"), false).await;
+    let err = call_tool("force_return", json!({ "float": 1.5 }), &state)
+        .await
+        .map(|v| v.to_string())
+        .expect_err("a _Float16 return was popped")
+        .to_string();
+    assert!(
+        err.starts_with("unsafe_pop: ") && err.contains("_Float16 (2 bytes)"),
+        "{err}"
+    );
+    // Underflow to zero, then to a denormal.
+    stop_at(&state, json!("f"), false).await;
+    let zero = tool(&state, "force_return", json!({ "float": 1e-50 })).await;
+    assert_eq!(zero["exact"], false, "{zero}");
+    assert!(
+        text(&zero["warnings"][0]).contains("below the normal float range"),
+        "{zero}"
+    );
+    stop_at(&state, json!("f"), false).await;
+    let denormal = tool(&state, "force_return", json!({ "float": 1e-40 })).await;
+    assert_eq!(denormal["exact"], false, "{denormal}");
+    let exit = cont_to_exit(&state).await;
+    assert_eq!(exit["stop_reason"]["kind"], "exited", "{exit}");
+    let out = tool(&state, "read_output", json!({})).await;
+    let stdout = text(&out["stdout"]["text"]);
+    // The denormal keeps fewer bits: 1e-40 comes back as 9.99995e-41.
+    assert_eq!(stdout, "a=0.5000 b=0 c=9.99995e-41\n", "{out}");
+}
+
 /// One process event per mode, then `tick(child pid or status)` (#485).
 const PROC_EVENTS_FIXTURE: &str = r#"#include <stdio.h>
 #include <stdlib.h>
