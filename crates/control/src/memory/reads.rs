@@ -143,7 +143,7 @@ fn head(view: &MemoryView, t: &TargetSnapshot, c: Consistency) -> serde_json::Ma
 }
 
 fn read_one(src: Source, t: &TargetSnapshot, addr: u64, len: u64) -> ReadChunk {
-    src(t.pid, addr, len as usize, &t.regions, &t.bp_shadow)
+    src(t.via, addr, len as usize, &t.regions, &t.bp_shadow)
 }
 
 pub fn read_body(
@@ -281,7 +281,7 @@ pub fn eval(view: &MemoryView, src: Source, body: &[u8]) -> Reply {
             Ok(c) => c,
             Err(r) => return r,
         };
-        let Some(regs) = t.regs.as_ref().filter(|r| r.tid == t.pid) else {
+        let Some(regs) = t.regs.as_ref() else {
             return (
                 409,
                 json!({ "reason": "no_regs", "target_id": target_id(t.pid) }),

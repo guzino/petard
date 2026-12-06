@@ -249,7 +249,7 @@ fn memory_routes_and_events_match_shared_fixtures() {
 
     let mut all = parse_maps_text(MAPS);
     all.extend(parse_maps_text(GROWN));
-    v.stopped(40, "interrupted", Some(all), Some((40, regs())));
+    v.stopped(40, 40, "interrupted", Some(all), Some((40, regs())));
 
     let events: Vec<Value> = std::iter::from_fn(|| rx.try_recv().ok())
         .map(|l| serde_json::from_str(&l).unwrap())

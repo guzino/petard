@@ -2677,6 +2677,69 @@ async fn worker_stop_after_the_leader_pthread_exit_is_usable() {
     assert_eq!(exit["stop_reason"]["exit_code"], 9, "{exit}");
 }
 
+/// The human `/api/memory` view reads through the same live thread as the agent tools
+/// once the leader is a zombie (#592): bytes come back without a hole, and the
+/// registers are the stopped worker's.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn memory_view_reads_through_the_worker_after_the_leader_pthread_exit() {
+    let _serial = crate::tracer::TEST_SERIAL.lock().await;
+    let (state, _root) = pthread_state("debug-leader-gone-view", "exits", EXIT_FIXTURE).await;
+    let pid = launch_exits(&state, "leader_gone_bump", "process").await;
+    let bump = tool(&state, "set_breakpoint", json!({ "addr": "bump" })).await;
+    let stop = cont(&state).await;
+    let reason = &stop["stop_reason"];
+    assert_eq!(reason["kind"], "breakpoint", "{stop}");
+    let worker = reason["tid"].as_i64().expect("stop tid");
+    assert_ne!(worker, pid, "{stop}");
+    let leader = std::fs::read_to_string(format!("/proc/{pid}/stat")).unwrap();
+    assert!(leader.contains(") Z "), "the leader is a zombie: {leader}");
+
+    let found = tool(&state, "lookup_symbol", json!({ "query": "last_words" })).await;
+    let addr = found["addr"].as_u64().expect("last_words addr");
+    let wrote = tool(
+        &state,
+        "write_memory",
+        json!({ "addr": "last_words", "data": "5a5aa5a5" }),
+    )
+    .await;
+    assert_eq!(wrote["ok"], true, "{wrote}");
+    let regs = tool(&state, "get_regs", json!({})).await;
+    assert_eq!(regs["tid"].as_i64(), Some(worker), "{regs}");
+
+    let view = state.lock().await.session.memory_view();
+    let get = |path: &str, pairs: &[(&str, String)]| {
+        let params = pairs
+            .iter()
+            .map(|(k, v)| (k.to_string(), v.clone()))
+            .collect();
+        crate::memory::handle_with_body(&view, "GET", path, &params, &[])
+    };
+    let target = ("target", format!("pid:{pid}"));
+    let (status, read) = get(
+        "/api/memory/read",
+        &[
+            target.clone(),
+            ("addr", format!("0x{addr:x}")),
+            ("len", "4".into()),
+        ],
+    );
+    assert_eq!(status, 200, "{read}");
+    assert_eq!(read["holes"], json!([]), "{read}");
+    assert_eq!(read["bytes_hex"], "5a5aa5a5", "{read}");
+
+    let (status, view_regs) = get("/api/memory/regs", &[target]);
+    assert_eq!(status, 200, "{view_regs}");
+    assert_eq!(view_regs["tid"].as_i64(), Some(worker), "{view_regs}");
+    assert_eq!(view_regs["regs"]["rip"], regs["regs"]["rip"], "{view_regs}");
+    assert_eq!(view_regs["regs"]["rsp"], regs["regs"]["rsp"], "{view_regs}");
+
+    tool(&state, "remove_breakpoint", json!({ "id": bump["id"] })).await;
+    let exiting = cont(&state).await;
+    assert_eq!(exiting["stop_reason"]["kind"], "exiting", "{exiting}");
+    let exit = cont(&state).await;
+    assert_eq!(exit["stop_reason"]["exit_code"], 9, "{exit}");
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn threads_mode_gives_no_stop_to_threads_killed_by_exit_group() {
     let _serial = crate::tracer::TEST_SERIAL.lock().await;

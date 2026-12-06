@@ -526,7 +526,9 @@ impl TargetSlot {
     /// and `maps`, PTRACE_PEEK/POKE): one in a ptrace stop, the current thread first,
     /// else a live running one. A leader that ended before the others (`pthread_exit`,
     /// or killed first by a worker's `exit_group`) stays a zombie without memory until
-    /// the last thread ends (#570), so it cannot be assumed.
+    /// the last thread ends (#570), so it cannot be assumed. PTRACE_POKEDATA needs a
+    /// ptrace-stopped tracee: the running-thread fallback serves reads only, and a write
+    /// through it fails with ESRCH.
     fn mem_task(&self) -> Pid {
         let leader = self.pid.as_raw();
         let mut order = vec![self.tasks.current, leader];
@@ -848,7 +850,7 @@ impl DebugSession {
         self.switch_hit_log(pid);
         let via = self.targets[&pid].mem_task().as_raw();
         if let Ok(regions) = memory::read_regions(via) {
-            self.memory.refresh_regions(pid, regions);
+            self.memory.refresh_regions(pid, via, regions);
         }
         let process_id = self.sync_ir_process("stopped");
         self.refresh_threads_ir(&process_id)?;
@@ -2097,7 +2099,7 @@ impl DebugSession {
         self.refuse_at_exit_stop("set_regs", true)?;
         let tid = self.current_tid()?;
         set_user_regs(tid, regs).map_err(|e| self.escalate_gone(e))?;
-        let now = get_user_regs(tid).ok().map(|r| (pid.as_raw(), r));
+        let now = get_user_regs(tid).ok().map(|r| (tid.as_raw(), r));
         self.memory.wrote(pid.as_raw(), now);
         Ok(serde_json::json!({ "ok": true }))
     }
@@ -2240,7 +2242,7 @@ impl DebugSession {
             });
         let now = get_user_regs(tid).ok();
         self.memory
-            .wrote(pid.as_raw(), now.clone().map(|r| (pid.as_raw(), r)));
+            .wrote(pid.as_raw(), now.clone().map(|r| (tid.as_raw(), r)));
 
         let hex = |v: u64| format!("0x{v:x}");
         let popped: Vec<Value> = pop
@@ -4200,7 +4202,7 @@ impl DebugSession {
         let pid = self.require_pid()?.as_raw();
         let regions = memory::read_regions(via).map_err(|e| self.escalate_gone(e))?;
         let maps = regions.iter().map(MapEntry::from).collect();
-        self.memory.refresh_regions(pid, regions);
+        self.memory.refresh_regions(pid, via, regions);
         Ok(maps)
     }
 
@@ -4503,8 +4505,8 @@ impl DebugSession {
             .get(&pid)
             .map_or(pid, |s| s.mem_task().as_raw());
         let regions = memory::read_regions(via).ok();
-        let regs = get_user_regs(Pid::from_raw(pid)).ok().map(|r| (pid, r));
-        self.memory.stopped(pid, reason, regions, regs);
+        let regs = get_user_regs(Pid::from_raw(via)).ok().map(|r| (via, r));
+        self.memory.stopped(pid, via, reason, regions, regs);
     }
 
     /// After a resume returns: record the stop, unless the target is already gone.
