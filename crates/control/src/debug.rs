@@ -1575,6 +1575,15 @@ impl DebugSession {
             if let Some(gone) = self.stop_other_tasks(tid, all_stop_deadline)? {
                 break self.process_gone_reason(gone);
             }
+            // Only SIGKILL wakes a thread out of a ptrace stop: one that left the stop
+            // being taken was killed in it, with the group (#589). The other threads'
+            // deaths then need not have been reaped yet (a zombie leader no longer holds
+            // `stop_other_tasks` back): take its exit stop or death, and theirs, first.
+            if status.is_some() && task_state(tid) != Some('t') {
+                if let Some(reason) = self.settle_reports()? {
+                    break reason;
+                }
+            }
             // A thread's fatal signal or `exit_group` killed the group while this stop
             // was being taken (#540): it is a stop the thread was killed in (or never
             // left, reaped), not one to report. Report a held exit stop, or the end.
