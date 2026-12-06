@@ -5442,8 +5442,13 @@ impl DebugSession {
                 .ok()
                 .map(SigInfo::from)
         };
+        // Further signals the retries took, queued to the thread again once the
+        // instruction has run: one resume injects only `later` (#561).
+        let mut requeue: Vec<Signal> = Vec::new();
         let (mut end, mut watch_hit) = self.step_off_once(tid, addr)?;
-        for _ in 0..8 {
+        // Each retry takes one pending signal off the thread, and every thread but this
+        // one is stopped, so the pending set only shrinks; the bound is a safety net.
+        for _ in 0..64 {
             let StepEnd::Stopped(stepped, status @ WaitStatus::Stopped(_, sig)) = end else {
                 break;
             };
@@ -5467,17 +5472,31 @@ impl DebugSession {
             let Some(t) = self.active_slot_mut()?.tasks.get_mut(tid) else {
                 break;
             };
-            if threads::report_during_step_off(sig, si, &policy) && t.held.is_none() {
+            let report = threads::report_during_step_off(sig, si, &policy);
+            if report && t.held.is_none() {
                 t.hold(status);
             } else if !policy.stops(sig) && !policy.passes(sig) && !threads::is_fault(sig) {
                 // Dropped (`pass: false`), as a `continue` drops it.
-            } else if !policy.stops(sig) && later.is_none() {
-                later = Some(sig);
+            } else if report || (!policy.stops(sig) && !threads::is_fault(sig)) {
+                // A pass-through signal, or a second one to report while the first is
+                // held. Stopping the retries here would re-arm int3 under the thread,
+                // still on `addr`: the next resume would report this hit again (#561).
+                // The first pass-through one is delivered on the next resume; the rest
+                // go back to the thread. Each was sent anew after the one before was
+                // taken, so a repeat is a send of its own.
+                if !policy.stops(sig) && later.is_none() {
+                    later = Some(sig);
+                } else {
+                    requeue.push(sig);
+                }
             } else {
                 // A fault from the instruction itself would recur on every retry.
                 break;
             }
             (end, watch_hit) = self.step_off_once(tid, addr)?;
+        }
+        for sig in requeue {
+            requeue_signal(pid.as_raw(), tid, sig);
         }
         let status = match end {
             // A worker's exec (#541): the old image went with the breakpoint, which
