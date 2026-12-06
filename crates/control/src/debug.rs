@@ -1465,26 +1465,36 @@ impl DebugSession {
     /// that stop is reported as `kind: "timeout"`.
     fn cont_inner(&mut self, deadline: Option<Instant>) -> Result<StopReason> {
         let still_running = std::mem::take(&mut self.active_slot_mut()?.timeout_stop_unanswered);
-        if !still_running && !self.active_slot()?.tasks.all_stopped() {
-            return self.finish_timeout_all_stop(deadline);
+        if !still_running {
+            // A kill since the last stop (#582): its exit stops and deaths come first.
+            if let Some(reason) = self.settle_reports()? {
+                return Ok(reason);
+            }
+            // Threads a timed-out `continue` left running are collected first; not when
+            // the stop being resumed from is an exit stop, which ends them anyway (#541).
+            let slot = self.active_slot()?;
+            let at_exit_stop = slot
+                .tasks
+                .get(slot.tasks.current)
+                .is_some_and(|t| t.exiting);
+            if !slot.tasks.all_stopped() && !at_exit_stop {
+                return self.finish_timeout_all_stop(deadline);
+            }
         }
         let pid = if still_running {
             self.require_live_pid()?
         } else {
             // Classic soft-BP: step off the restored site before re-planting int3. Once
-            // every thread is killed (#540), none runs target code again and the dying
-            // ones take no ptrace writes: no step-off, no re-plant.
-            let killed = |s: &Self| {
-                s.active_slot()
-                    .is_ok_and(|s| s.tasks.group_killed.is_some())
-            };
-            if killed(self) {
+            // every thread is killed (#540) or a thread made the process's exit stop,
+            // none runs target code again and the dying ones take no ptrace writes: no
+            // step-off, no re-plant.
+            if self.group_ending() {
                 self.active_slot_mut()?.pending_rearm = None;
             } else if let Some(reason) = self.step_past_pending_rearm()? {
                 return Ok(reason);
             }
             let pid = self.require_live_pid()?;
-            if !killed(self) {
+            if !self.group_ending() {
                 self.apply_all_breakpoints()
                     .map_err(|e| self.escalate_gone(e))?;
             }
@@ -1559,6 +1569,20 @@ impl DebugSession {
                 }
                 break self.reap_dying_group(pid, kill);
             }
+            // The thread that stopped died meanwhile, killed in its stop by another
+            // thread's `execve` (#575): its stop went with it. Report one held meanwhile,
+            // or resume and wait on.
+            if !self.active_slot()?.tasks.contains(tid) {
+                if let Some(reason) = self.report_held_stop() {
+                    break reason?;
+                }
+                self.gate.enter(pid.as_raw());
+                if let Err(e) = self.resume_all_tasks() {
+                    self.gate.leave(pid.as_raw());
+                    return Err(self.escalate_gone(e));
+                }
+                continue;
+            }
             if timed_out {
                 break self.timeout_reason(tid);
             }
@@ -1592,15 +1616,28 @@ impl DebugSession {
 
     fn step_inner(&mut self) -> Result<serde_json::Value> {
         let pid = self.require_live_pid()?;
+        // A kill since the last stop (#582): its exit stops and deaths come first.
+        if let Some(reason) = self.settle_reports()? {
+            let reason = self.annotate_stop(reason, pid.as_raw());
+            return Ok(serde_json::json!({ "stop_reason": reason }));
+        }
+        if self.group_ending() {
+            self.active_slot_mut()?.pending_rearm = None;
+            if let Some(reason) = self.report_held_stop() {
+                let reason = self.annotate_stop(reason?, pid.as_raw());
+                return Ok(serde_json::json!({ "stop_reason": reason }));
+            }
+        }
         let tid = self.active_slot()?.tasks.current;
         let pending = self.active_slot().map(|s| s.pending_rearm).unwrap_or(None);
         if pending.is_some_and(|(_, t)| t == tid) {
             let reason = match self.step_past_pending_rearm()? {
                 Some(reason) => reason,
+                // On the current thread: the leader once a worker exec'd during the step.
                 None => StopReason {
                     kind: "step".into(),
                     signal: Some("SIGTRAP".into()),
-                    tid: Some(tid),
+                    tid: Some(self.active_slot().map_or(tid, |s| s.tasks.current)),
                     ..Default::default()
                 },
             };
@@ -1612,13 +1649,14 @@ impl DebugSession {
         }
         // At the process's exit stop, or the leader's own: stepping would wait forever,
         // because the leader's end is only reported once every other (stopped) thread
-        // is reaped. Finish the exit as `continue` does instead.
+        // is reaped. The same goes for a thread already past its exit stop, and for any
+        // thread once the process is ending. Finish the exit as `continue` does instead.
         let exiting = self
             .active_slot()?
             .tasks
             .get(tid)
-            .is_some_and(|t| t.exiting && (t.group_exit || tid == pid.as_raw()));
-        if exiting {
+            .is_some_and(|t| t.exiting && (t.group_exit || tid == pid.as_raw()) || t.dying());
+        if exiting || self.group_ending() {
             let reason = self.cont_inner(None)?;
             let reason = self.annotate_stop(reason, pid.as_raw());
             return Ok(serde_json::json!({ "stop_reason": reason }));
@@ -1643,28 +1681,64 @@ impl DebugSession {
         }
         self.apply_breakpoints_except_rip(Pid::from_raw(tid))
             .map_err(|e| self.escalate_gone(e))?;
-        let status = self.single_step_task(tid)?;
-        let reason = match status {
-            WaitStatus::Exited(..) | WaitStatus::Signaled(..) if tid == pid.as_raw() => {
-                self.process_gone_reason(status)
-            }
-            // A fatal signal ends the whole thread group.
-            WaitStatus::Signaled(..) => self.reap_dying_group(pid, status),
-            WaitStatus::Exited(..) => {
-                // The stepped thread ended (pthread_exit); the others stay stopped.
-                if let Ok(slot) = self.active_slot_mut() {
-                    slot.tasks.remove(tid);
-                }
+        let end = self.single_step_task(tid)?;
+        let reason = match self.step_end_reason(pid, end)? {
+            Some(reason) => reason,
+            None => {
+                // The stepped thread ended alone (pthread_exit); the others stay stopped.
+                self.note_lone_exit(tid);
                 StopReason {
                     kind: "thread_exited".into(),
                     tid: Some(tid),
                     ..Default::default()
                 }
             }
-            other => self.report_task_stop(tid, other)?,
         };
         let reason = self.annotate_stop(reason, pid.as_raw());
         Ok(serde_json::json!({ "stop_reason": reason }))
+    }
+
+    /// Thread `tid` ended by itself during a step. A worker leaves the table; the leader
+    /// stays, dying, as a zombie whose end is reaped with the process's.
+    fn note_lone_exit(&mut self, tid: i32) {
+        let Ok(slot) = self.active_slot_mut() else {
+            return;
+        };
+        if tid != slot.pid.as_raw() {
+            slot.tasks.remove(tid);
+        } else if let Some(t) = slot.tasks.get_mut(tid) {
+            t.exit_seen = true;
+            t.stopped = false;
+        }
+    }
+
+    /// The stop to report for how a step ended: the process's end (the leader's, or a
+    /// worker's death that took the group with it, #541), a held exit stop that ends the
+    /// process (#582), or the stepped thread's stop. `None`: the stepped thread ended on
+    /// its own and the rest of the process lives on (`note_lone_exit`).
+    fn step_end_reason(&mut self, pid: Pid, end: StepEnd) -> Result<Option<StopReason>> {
+        let (tid, status) = match end {
+            StepEnd::Gone(status) => return Ok(Some(self.process_gone_reason(status))),
+            StepEnd::HeldExit => {
+                return self
+                    .report_held_process_exit(WaitStatus::StillAlive)
+                    .map(Some)
+                    .ok_or_else(|| anyhow!("internal: the held exit stop could not be reported"));
+            }
+            StepEnd::Exec(_) => bail!("internal: exec not absorbed by the step"),
+            StepEnd::LeaderExited => return Ok(None),
+            StepEnd::Stopped(tid, status) => (tid, status),
+        };
+        Ok(match status {
+            WaitStatus::Exited(..) | WaitStatus::Signaled(..) => {
+                if self.group_dying_after(tid, status) {
+                    Some(self.reap_dying_group(pid, status))
+                } else {
+                    None
+                }
+            }
+            other => Some(self.report_task_stop(tid, other)?),
+        })
     }
 
     /// `continue` / `step` with `signal`: before the resume, drop the current thread's
@@ -4519,12 +4593,12 @@ impl DebugSession {
                 Some(d) if threads::is_fault(d) => None,
                 _ => t.deliver.take(),
             });
-        let mut status = self.single_step_task(tid)?;
+        let mut end = self.single_step_task(tid)?;
         for _ in 0..8 {
-            let WaitStatus::Stopped(_, sig) = status else {
+            let StepEnd::Stopped(stepped, status @ WaitStatus::Stopped(_, sig)) = end else {
                 break;
             };
-            if sig == Signal::SIGTRAP {
+            if sig == Signal::SIGTRAP || stepped != tid {
                 break;
             }
             // Retry only while the instruction has not run. A signal the instruction
@@ -4546,17 +4620,26 @@ impl DebugSession {
                 // A fault from the instruction itself would recur on every retry.
                 break;
             }
-            status = self.single_step_task(tid)?;
+            end = self.single_step_task(tid)?;
         }
-        match status {
-            WaitStatus::Exited(..) | WaitStatus::Signaled(..) if tid == pid.as_raw() => {
-                return Ok(Some(self.process_gone_reason(status)));
+        let status = match end {
+            // A worker's exec (#541): the old image went with the breakpoint, which
+            // `rebind_breakpoints_at_exec` planted again in the new one if it could. The
+            // leader, current now, stopped one instruction into the new image.
+            StepEnd::Stopped(stepped, _) if stepped != tid => return Ok(None),
+            StepEnd::Stopped(_, status) => status,
+            StepEnd::LeaderExited => {
+                self.note_lone_exit(tid);
+                WaitStatus::StillAlive
             }
-            WaitStatus::Signaled(..) => return Ok(Some(self.reap_dying_group(pid, status))),
-            WaitStatus::Exited(..) => {
-                if let Ok(slot) = self.active_slot_mut() {
-                    slot.tasks.remove(tid);
+            other => return self.step_end_reason(pid, other),
+        };
+        match status {
+            WaitStatus::Exited(..) | WaitStatus::Signaled(..) => {
+                if self.group_dying_after(tid, status) {
+                    return Ok(Some(self.reap_dying_group(pid, status)));
                 }
+                self.note_lone_exit(tid);
             }
             WaitStatus::Stopped(_, sig) if threads::is_fault(sig) => {
                 return self.report_step_off_fault(bp_id, tid, addr, later, status);
@@ -4594,7 +4677,20 @@ impl DebugSession {
             status,
             WaitStatus::PtraceEvent(_, _, libc::PTRACE_EVENT_EXIT)
         );
-        let via = if exit_stop { Pid::from_raw(tid) } else { pid };
+        // A leader the step-off saw end alone is a zombie without memory: write through
+        // a thread that is still stopped.
+        let via = match self.active_slot()?.tasks.get(pid.as_raw()) {
+            _ if exit_stop => Pid::from_raw(tid),
+            Some(leader) if leader.dying() => {
+                let tasks = &self.active_slot()?.tasks;
+                let stopped = tasks
+                    .tids()
+                    .into_iter()
+                    .find(|t| tasks.get(*t).is_some_and(|x| x.stopped));
+                stopped.map_or(pid, Pid::from_raw)
+            }
+            _ => pid,
+        };
         if let Ok(slot) = self.active_slot_mut() {
             let lifted = slot.int3_lifted();
             if let Some(bp) = slot.breakpoints.get_mut(&bp_id) {
@@ -4653,15 +4749,7 @@ impl DebugSession {
     fn report_held_process_exit(&mut self, status: WaitStatus) -> Option<StopReason> {
         let slot = self.active_slot_mut().ok()?;
         let leader = slot.pid.as_raw();
-        let tid = slot.tasks.tids().into_iter().find(|t| {
-            slot.tasks.get(*t).is_some_and(|x| {
-                x.group_exit
-                    && matches!(
-                        x.held,
-                        Some(WaitStatus::PtraceEvent(_, _, libc::PTRACE_EVENT_EXIT))
-                    )
-            })
-        })?;
+        let tid = slot.tasks.held_process_exit()?;
         if let WaitStatus::Exited(dead, _) | WaitStatus::Signaled(dead, _, _) = status {
             if dead.as_raw() != leader && dead.as_raw() != tid {
                 slot.tasks.remove(dead.as_raw());
@@ -4933,16 +5021,28 @@ impl DebugSession {
             // leader's tid, so a bare tid in `vforking` can look alive. No vfork child
             // shares the new image: nothing is lifted any more. The leader's tid now
             // names the exec'ing thread, alive whatever exit stop the old leader made.
+            let former_tid = new_task().filter(|&t| t != tid);
             if let Ok(slot) = self.active_slot_mut() {
                 slot.vforking.clear();
+                slot.process_exit_claimed = false;
                 let leader = slot.pid.as_raw();
+                // A worker that exec'd is the leader now (#541): its own tid is gone, and
+                // the leader's entry takes over a SIGSTOP of ours it has not taken yet.
+                let former = former_tid.and_then(|t| slot.tasks.get(t).cloned());
+                if let Some(t) = former_tid {
+                    slot.tasks.remove(t);
+                }
                 if let Some(t) = slot.tasks.get_mut(leader) {
                     t.exit_seen = false;
                     t.exiting = false;
                     t.group_exit = false;
+                    if let Some(former) = former {
+                        t.sigstop_pending = former.sigstop_pending;
+                        t.held = None;
+                        t.deliver = None;
+                    }
                 }
             }
-            let former_tid = new_task().filter(|&t| t != tid);
             let path = fs::read_link(format!("/proc/{tid}/exe"))
                 .ok()
                 .map(|p| p.to_string_lossy().into_owned());
@@ -5328,80 +5428,20 @@ impl DebugSession {
         }
         let mut nap = Duration::from_micros(50);
         loop {
-            let waiting: Vec<i32> = self
+            // Every task is polled, `except` and those already stopped included: a thread
+            // killed in its ptrace stop by another's `exit_group` or `execve` stops again
+            // at its exit or dies, and the leader's end (or the exec) waits for it.
+            if let Some(Collected::Gone(gone)) = self.collect_reports(None)? {
+                return Ok(Some(gone));
+            }
+            let waiting = self
                 .active_slot()?
                 .tasks
                 .stoppable()
                 .into_iter()
-                .filter(|tid| *tid != except)
-                .collect();
-            if waiting.is_empty() {
+                .any(|tid| tid != except);
+            if !waiting {
                 return Ok(None);
-            }
-            for tid in waiting {
-                let status = match waitpid(
-                    Pid::from_raw(tid),
-                    Some(WaitPidFlag::__WALL | WaitPidFlag::WNOHANG),
-                ) {
-                    Ok(WaitStatus::StillAlive) | Err(Errno::EINTR) => continue,
-                    Ok(s) => s,
-                    Err(_) => {
-                        if tid == leader {
-                            bail!("waitpid leader {tid} while stopping threads (ESRCH)");
-                        }
-                        self.active_slot_mut()?.tasks.remove(tid);
-                        continue;
-                    }
-                };
-                match status {
-                    WaitStatus::Exited(..) | WaitStatus::Signaled(..) => {
-                        if tid == leader {
-                            return Ok(Some(status));
-                        }
-                        self.note_thread_death(tid, status)?;
-                    }
-                    WaitStatus::PtraceEvent(_, _, event) => {
-                        // An exit stop to report (a thread ending, or the process
-                        // ending under us) is held like any other stop seen here.
-                        let report = self.track_ptrace_event(tid, event);
-                        if let Some(t) = self.active_slot_mut()?.tasks.get_mut(tid) {
-                            t.stopped = true;
-                            if report {
-                                t.hold(status);
-                            }
-                        }
-                    }
-                    WaitStatus::Stopped(_, sig) => {
-                        let mut new_thread = false;
-                        if let Some(t) = self.active_slot_mut()?.tasks.get_mut(tid) {
-                            t.stopped = true;
-                            if sig == Signal::SIGSTOP && t.sigstop_pending {
-                                t.sigstop_pending = false;
-                            } else if sig == Signal::SIGSTOP && t.awaiting_initial_stop {
-                                t.awaiting_initial_stop = false;
-                                new_thread = true;
-                            } else if threads::pass_silently(sig) {
-                                t.deliver = Some(sig);
-                            } else if sig != Signal::SIGSTOP {
-                                t.hold(status);
-                            }
-                        }
-                        if new_thread {
-                            self.install_hw_on(tid);
-                        }
-                    }
-                    _ => {
-                        if let Some(t) = self.active_slot_mut()?.tasks.get_mut(tid) {
-                            t.stopped = true;
-                        }
-                    }
-                }
-            }
-            // The thread that reported (`except`) and those already stopped are killed in
-            // their ptrace stop if another thread runs `exit_group` meanwhile: reap them,
-            // or the leader's exit is never reported.
-            if let Some(gone) = self.reap_stopped_deaths(None)? {
-                return Ok(Some(gone));
             }
             if deadline.is_some_and(|d| Instant::now() >= d) {
                 return Ok(None);
@@ -5429,9 +5469,9 @@ impl DebugSession {
     }
 
     /// Single-step one task while the others stay stopped. Bookkeeping stops (a clone
-    /// during the step, our own stale SIGSTOP) re-issue the step.
-    fn single_step_task(&mut self, tid: i32) -> Result<WaitStatus> {
-        let t = Pid::from_raw(tid);
+    /// during the step, an exec, our own stale SIGSTOP) re-issue the step. Once a worker
+    /// execs, the leader's pid names it (`StepEnd::Stopped` says which tid stopped).
+    fn single_step_task(&mut self, tid: i32) -> Result<StepEnd> {
         let leader = self.active_slot()?.pid.as_raw();
         self.note_restart_block(tid);
         let deliver = self.active_slot_mut()?.tasks.get_mut(tid).and_then(|task| {
@@ -5441,20 +5481,35 @@ impl DebugSession {
             task.resumes += 1;
             task.deliver.take()
         });
-        ptrace::step(t, deliver)
-            .map_err(|e| self.escalate_gone(anyhow!("PTRACE_SINGLESTEP: {e}")))?;
+        let mut tid = tid;
+        self.ptrace_step(tid, deliver)?;
         loop {
             let status = match self.wait_step(tid)? {
-                Ok(s) => s,
-                // The process went down without the stepped thread reporting.
-                Err(gone) => return Ok(gone),
+                StepEnd::Stopped(_, status) => status,
+                // The worker's exec is absorbed as `continue` absorbs one; the leader's
+                // tid now names it, and it steps on in the new image as the leader would.
+                StepEnd::Exec(new_tid) => {
+                    tid = new_tid;
+                    self.ptrace_step(tid, None)?;
+                    continue;
+                }
+                end => return Ok(end),
             };
             match status {
                 // The step ran `exit_group` (or the thread's own exit): its exit stop.
-                WaitStatus::PtraceEvent(_, _, event) => {
-                    if self.track_ptrace_event(tid, event) {
-                        return Ok(status);
+                WaitStatus::PtraceEvent(_, _, libc::PTRACE_EVENT_EXIT) => {
+                    if self.track_ptrace_event(tid, libc::PTRACE_EVENT_EXIT) {
+                        return Ok(StepEnd::Stopped(tid, status));
                     }
+                    // Another thread's exit stop already ends the process (#582). Stepped
+                    // on, this one becomes a zombie that is only reaped after that thread:
+                    // it stays in its exit stop and the held one is reported.
+                    if self.active_slot()?.tasks.held_process_exit().is_some() {
+                        return Ok(StepEnd::HeldExit);
+                    }
+                }
+                WaitStatus::PtraceEvent(_, _, event) => {
+                    self.track_ptrace_event(tid, event);
                 }
                 WaitStatus::PtraceSyscall(_) => {}
                 WaitStatus::Stopped(_, Signal::SIGSTOP)
@@ -5470,85 +5525,240 @@ impl DebugSession {
                 }
                 WaitStatus::Stopped(_, Signal::SIGSTOP)
                     if self.gate.on_stop(leader, true) == StopDisposition::Stale => {}
-                other => return Ok(other),
+                other => return Ok(StepEnd::Stopped(tid, other)),
             }
-            ptrace::step(t, None)
-                .map_err(|e| self.escalate_gone(anyhow!("PTRACE_SINGLESTEP: {e}")))?;
+            self.ptrace_step(tid, None)?;
         }
     }
 
-    /// Wait for the stepped thread `tid` to report. Not a blocking wait on `tid` alone: if
-    /// the step runs `exit_group`, the other (stopped) threads are killed in their ptrace
-    /// stop and the leader's exit is only reported once they are reaped, so they are
-    /// polled too. `Err(status)` is the leader's exit when the leader is not `tid`.
-    fn wait_step(&mut self, tid: i32) -> Result<std::result::Result<WaitStatus, WaitStatus>> {
-        let t = Pid::from_raw(tid);
+    /// PTRACE_SINGLESTEP. A task killed in its stop (SIGKILL: an external one, or another
+    /// thread's `exit_group` or `execve`) refuses it with ESRCH; its exit stop or death is
+    /// then what the wait sees.
+    fn ptrace_step(&mut self, tid: i32, sig: Option<Signal>) -> Result<()> {
+        match ptrace::step(Pid::from_raw(tid), sig) {
+            Ok(()) | Err(Errno::ESRCH) => Ok(()),
+            Err(e) => Err(self.escalate_gone(anyhow!("PTRACE_SINGLESTEP: {e}"))),
+        }
+    }
+
+    /// Wait for the stepped thread `tid` to report. Not a blocking wait on `tid` alone:
+    /// every other task is polled too (`collect_reports`), stopped or not. A step that
+    /// runs `exit_group` kills them, and the leader's end is only reported once they are
+    /// reaped; one that runs `execve` waits in `de_thread` until they are; a thread a
+    /// timed-out `continue` left running (#541) dies with them.
+    ///
+    /// A worker's `execve` takes over the leader's pid (its own tid is gone, ECHILD): the
+    /// leader's PTRACE_EVENT_EXEC is the step's stop, under the leader's tid.
+    fn wait_step(&mut self, tid: i32) -> Result<StepEnd> {
+        let leader = self.active_slot()?.pid.as_raw();
         let mut nap = Duration::from_micros(5);
         loop {
-            match waitpid(t, Some(WaitPidFlag::__WALL | WaitPidFlag::WNOHANG)) {
+            // Sampled before the polls below, so a thread that stops again meanwhile is
+            // seen by them rather than taken for one that never left its stop.
+            let zombie_leader = tid == leader && self.leader_zombie_beside_stopped_threads();
+            match waitpid(
+                Pid::from_raw(tid),
+                Some(WaitPidFlag::__WALL | WaitPidFlag::WNOHANG),
+            ) {
                 Ok(WaitStatus::StillAlive) | Err(Errno::EINTR) => {}
-                Ok(s) => return Ok(Ok(s)),
+                Ok(s @ (WaitStatus::Exited(..) | WaitStatus::Signaled(..))) if tid == leader => {
+                    return Ok(StepEnd::Gone(s));
+                }
+                Ok(s) => return Ok(StepEnd::Stopped(tid, s)),
+                Err(Errno::ECHILD) if tid != leader => {}
                 Err(e) => return Err(self.escalate_gone(anyhow!("waitpid {tid}: {e}"))),
             }
-            if let Some(gone) = self.reap_stopped_deaths(Some(tid))? {
-                return Ok(Err(gone));
+            match self.collect_reports(Some(tid))? {
+                Some(Collected::Gone(status)) => return Ok(StepEnd::Gone(status)),
+                Some(Collected::Exec) if tid != leader => return Ok(StepEnd::Exec(leader)),
+                _ => {}
+            }
+            // A zombie leader is only reaped once every other thread is: while those sit
+            // in their stops nothing more comes from it until the next resume. Another
+            // thread holds the process's exit stop (#582), or the leader ended alone.
+            if zombie_leader {
+                if self.active_slot()?.tasks.held_process_exit().is_some() {
+                    return Ok(StepEnd::HeldExit);
+                }
+                if self.leader_zombie_beside_stopped_threads() {
+                    return Ok(StepEnd::LeaderExited);
+                }
             }
             std::thread::sleep(nap);
             nap = (nap * 2).min(Duration::from_millis(1));
         }
     }
 
-    /// Reap tasks in a (reported) ptrace stop that have since died: `exit_group` or a
-    /// fatal signal kills them in that stop, and they become zombies only we can reap.
-    /// Reaped threads leave the table; the leader's own exit is returned. A stopped task
-    /// has no further stop to report, so none is consumed here.
-    fn reap_stopped_deaths(&mut self, skip: Option<i32>) -> Result<Option<WaitStatus>> {
+    /// Poll every task but `skip` once and take what it reported while the target is
+    /// meant to be all-stopped (`absorb_bystander`). Reaped threads leave the table.
+    /// Returns the leader's end, or the leader's PTRACE_EVENT_EXEC (its stop is kept).
+    fn collect_reports(&mut self, skip: Option<i32>) -> Result<Option<Collected>> {
         let slot = self.active_slot()?;
         let leader = slot.pid.as_raw();
-        let stopped: Vec<i32> = slot
+        let tids: Vec<i32> = slot
             .tasks
             .tids()
             .into_iter()
-            .filter(|tid| Some(*tid) != skip && slot.tasks.get(*tid).is_some_and(|t| t.stopped))
+            .filter(|tid| Some(*tid) != skip)
             .collect();
-        for tid in stopped {
-            match waitpid(
+        for tid in tids {
+            let status = match waitpid(
                 Pid::from_raw(tid),
                 Some(WaitPidFlag::__WALL | WaitPidFlag::WNOHANG),
             ) {
-                Ok(s @ (WaitStatus::Exited(..) | WaitStatus::Signaled(..))) => {
-                    if tid == leader {
-                        return Ok(Some(s));
-                    }
-                    self.note_thread_death(tid, s)?;
-                }
-                Ok(WaitStatus::StillAlive) | Err(Errno::EINTR) => {}
-                // Killed in its stop with PTRACE_O_TRACEEXIT set: it left that stop and
-                // stopped again at its exit (#490). A signal stop held from it is stale
-                // (#540). The exit stop is held only if it is to be reported; otherwise
-                // the next resume completes the exit.
-                Ok(s @ WaitStatus::PtraceEvent(_, _, libc::PTRACE_EVENT_EXIT)) => {
-                    let report = self.track_ptrace_event(tid, libc::PTRACE_EVENT_EXIT);
-                    if let Some(t) = self.active_slot_mut()?.tasks.get_mut(tid) {
-                        t.drop_held_signal_stop();
-                        if report {
-                            t.held.get_or_insert(s);
-                        }
-                    }
-                }
-                Ok(s) => {
-                    // Not expected from a stopped task; keep it rather than lose it.
-                    if let Some(t) = self.active_slot_mut()?.tasks.get_mut(tid) {
-                        t.held.get_or_insert(s);
-                    }
-                }
+                Ok(WaitStatus::StillAlive) | Err(Errno::EINTR) => continue,
+                Ok(s) => s,
                 Err(Errno::ECHILD) if tid != leader => {
                     self.active_slot_mut()?.tasks.remove(tid);
+                    continue;
                 }
-                Err(_) => {}
+                Err(e) => bail!("waitpid leader {tid}: {e}"),
+            };
+            if let Some(collected) = self.absorb_bystander(tid, status)? {
+                return Ok(Some(collected));
             }
         }
         Ok(None)
+    }
+
+    /// `tid` reported `status` while another thread's stop is being taken or stepped.
+    /// Deaths are reaped. An exit stop (a thread killed in its stop by `exit_group`, a
+    /// fatal signal or another thread's `execve`) is held if `stop_at_exit` asks for it
+    /// and any held signal stop is dropped as stale (#540); otherwise the thread is let
+    /// go at once: `de_thread` and the leader's end both wait for it (#575). Any other
+    /// stop leaves the task stopped, a real signal held for the next `continue`.
+    fn absorb_bystander(&mut self, tid: i32, status: WaitStatus) -> Result<Option<Collected>> {
+        let leader = self.active_slot()?.pid.as_raw();
+        match status {
+            WaitStatus::Exited(..) | WaitStatus::Signaled(..) => {
+                if tid == leader {
+                    return Ok(Some(Collected::Gone(status)));
+                }
+                self.note_thread_death(tid, status)?;
+                return Ok(None);
+            }
+            WaitStatus::PtraceEvent(_, _, libc::PTRACE_EVENT_EXIT) => {
+                let report = self.track_ptrace_event(tid, libc::PTRACE_EVENT_EXIT);
+                if let Some(t) = self.active_slot_mut()?.tasks.get_mut(tid) {
+                    t.stopped = true;
+                    t.drop_held_signal_stop();
+                    if report && t.held.is_none() {
+                        t.hold(status);
+                    }
+                }
+                if !report {
+                    self.let_exit(tid);
+                }
+                return Ok(None);
+            }
+            WaitStatus::PtraceEvent(_, _, event) => {
+                self.track_ptrace_event(tid, event);
+                if let Some(t) = self.active_slot_mut()?.tasks.get_mut(tid) {
+                    t.stopped = true;
+                }
+                if event == libc::PTRACE_EVENT_EXEC && tid == leader {
+                    return Ok(Some(Collected::Exec));
+                }
+                return Ok(None);
+            }
+            _ => {}
+        }
+        let mut new_thread = false;
+        if let Some(t) = self.active_slot_mut()?.tasks.get_mut(tid) {
+            t.stopped = true;
+            if let WaitStatus::Stopped(_, sig) = status {
+                if sig == Signal::SIGSTOP && t.sigstop_pending {
+                    t.sigstop_pending = false;
+                } else if sig == Signal::SIGSTOP && t.awaiting_initial_stop {
+                    t.awaiting_initial_stop = false;
+                    new_thread = true;
+                } else if threads::pass_silently(sig) {
+                    t.deliver = Some(sig);
+                } else if sig != Signal::SIGSTOP && t.held.is_none() {
+                    t.hold(status);
+                }
+            }
+        }
+        if new_thread {
+            self.install_hw_on(tid);
+        }
+        Ok(None)
+    }
+
+    /// Resume `tid` from an exit stop nobody is shown: it dies, and its death is reaped
+    /// by the next poll.
+    fn let_exit(&mut self, tid: i32) {
+        if let Ok(slot) = self.active_slot_mut() {
+            if let Some(t) = slot.tasks.get_mut(tid) {
+                t.stopped = false;
+            }
+        }
+        let _ = ptrace::cont(Pid::from_raw(tid), None);
+    }
+
+    /// Before a resume: take what the tasks reported since the last stop. A SIGKILL
+    /// (from outside, or with `exit_group` or `execve` of another thread) wakes a task
+    /// out of its ptrace stop; it stops again at its exit or dies. Tasks seen stopped
+    /// that are no longer in a tracing stop are waited for (up to `SETTLE_LIMIT`), so
+    /// their exit stop or death is known before anything is written or stepped (#582).
+    /// Returns the process's end if it is over.
+    fn settle_reports(&mut self) -> Result<Option<StopReason>> {
+        let deadline = Instant::now() + SETTLE_LIMIT;
+        let mut nap = Duration::from_micros(50);
+        loop {
+            let woken: Vec<i32> = {
+                let tasks = &self.active_slot()?.tasks;
+                tasks
+                    .tids()
+                    .into_iter()
+                    .filter(|t| tasks.get(*t).is_some_and(|x| x.stopped))
+                    .filter(|t| task_state(*t) != Some('t'))
+                    .collect()
+            };
+            if let Some(Collected::Gone(status)) = self.collect_reports(None)? {
+                return Ok(Some(self.process_gone_reason(status)));
+            }
+            if woken.is_empty() || Instant::now() >= deadline {
+                return Ok(None);
+            }
+            std::thread::sleep(nap);
+            nap = (nap * 2).min(Duration::from_millis(2));
+        }
+    }
+
+    /// True once nothing of the target runs its own code again: every thread was killed
+    /// (#540), or a thread made the exit stop that ends the process.
+    fn group_ending(&self) -> bool {
+        self.active_slot()
+            .is_ok_and(|s| s.tasks.group_killed.is_some() || s.process_exit_claimed)
+    }
+
+    /// The leader is a zombie (or gone) while every other thread sits in a tracing stop:
+    /// its end cannot be reported before theirs.
+    fn leader_zombie_beside_stopped_threads(&self) -> bool {
+        let Ok(slot) = self.active_slot() else {
+            return false;
+        };
+        let leader = slot.pid.as_raw();
+        matches!(task_state(leader), None | Some('Z' | 'X'))
+            && slot.tasks.tids().into_iter().all(|t| {
+                t == leader
+                    || slot.tasks.get(t).is_some_and(|x| x.stopped) && task_state(t) == Some('t')
+            })
+    }
+
+    /// The stepped thread `tid` (not the leader) died. Alone (`pthread_exit`), the other
+    /// threads still sit in their ptrace stops; killed with the process (`exit_group`,
+    /// a fatal signal), they were woken out of them by the kill.
+    fn group_dying_after(&self, tid: i32, status: WaitStatus) -> bool {
+        if matches!(status, WaitStatus::Signaled(..)) {
+            return true;
+        }
+        self.active_slot().is_ok_and(|s| {
+            s.tasks.tids().into_iter().any(|t| {
+                t != tid && s.tasks.get(t).is_some_and(|x| x.stopped) && task_state(t) != Some('t')
+            })
+        })
     }
 
     /// Thread `tid` (not the leader) was reaped with `status`: it leaves the table. A
@@ -5816,6 +6026,30 @@ enum TaskStop {
     Gone(WaitStatus),
 }
 
+/// How a single-step of one thread ended.
+enum StepEnd {
+    /// The stepped thread (under the leader's tid after its `execve`) reported this:
+    /// a stop, its exit stop, or its own death when it is not the leader.
+    Stopped(i32, WaitStatus),
+    /// The process ended; the leader's status.
+    Gone(WaitStatus),
+    /// The stepped worker exec'd and took over the leader's tid (`wait_step` only).
+    Exec(i32),
+    /// The stepped thread sits at an exit stop nobody is shown, or is a zombie leader,
+    /// while another thread holds the exit stop that ends the process: report that one.
+    HeldExit,
+    /// The stepped leader ended alone (`pthread_exit`): a zombie until the others end.
+    LeaderExited,
+}
+
+/// What `collect_reports` hands back instead of absorbing.
+enum Collected {
+    /// The leader's end.
+    Gone(WaitStatus),
+    /// The leader's PTRACE_EVENT_EXEC (tracked; the leader stays in that stop).
+    Exec,
+}
+
 /// Where an execute breakpoint address falls in the decoded code of its function.
 enum InstructionBoundary {
     Starts,
@@ -5827,6 +6061,13 @@ enum InstructionBoundary {
 
 fn process_alive(pid: Pid) -> bool {
     Path::new(&format!("/proc/{}/stat", pid.as_raw())).exists()
+}
+
+/// State letter of task `tid` in /proc (`t`: tracing stop, `Z`: zombie), `None` once it
+/// is gone.
+fn task_state(tid: i32) -> Option<char> {
+    let stat = fs::read_to_string(format!("/proc/{tid}/stat")).ok()?;
+    stat.rsplit_once(')')?.1.trim_start().chars().next()
 }
 
 fn restore_slot_originals(slot: &TargetSlot) {
@@ -6516,6 +6757,9 @@ fn reap_killed(pid: Pid) -> Option<WaitStatus> {
 
 /// How long `reap_killed` waits for one killed task to die.
 const REAP_KILLED_LIMIT: Duration = Duration::from_secs(5);
+
+/// How long `settle_reports` waits for killed tasks to reach their exit stop or die.
+const SETTLE_LIMIT: Duration = Duration::from_secs(2);
 
 fn wait_for_stop(pid: Pid) -> Result<WaitStatus> {
     loop {
