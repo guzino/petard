@@ -13006,3 +13006,27 @@ async fn hw_breakpoint_after_a_watched_store_logs_its_own_rows() {
         }
     }
 }
+
+// #618: `signal_events` on the IR process node keeps the last 64 events, as
+// `forced_returns` does, however often the agent changes the policy.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn signal_events_keep_the_last_64() {
+    let _serial = crate::tracer::TEST_SERIAL.lock().await;
+    let (state, pid) = signal_policy_target("debug-sigpol-cap", "usr1").await;
+    for i in 0..70 {
+        tool(
+            &state,
+            "signal_policy",
+            json!({ "signals": ["SIGUSR1"], "stop": i % 2 == 0 }),
+        )
+        .await;
+    }
+    let (events, _) = process_signal_props(&state, pid).await;
+    let events = events.as_array().expect("signal_events");
+    assert_eq!(events.len(), 64, "{events:?}");
+    // The oldest six went: the last kept is the 70th change (i = 69, stop=false), the
+    // first kept the 7th (i = 6, stop=true).
+    assert_eq!(events[63]["stop"], false, "{events:?}");
+    assert_eq!(events[0]["stop"], true, "{events:?}");
+    tool(&state, "reset", json!({})).await;
+}

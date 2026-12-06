@@ -46,6 +46,8 @@ pub enum TokenSource {
 /// and zeroized on `Drop`.
 pub struct ResolvedToken {
     secret: Vec<u8>,
+    // Read only by the tests; the binary never does.
+    #[allow(dead_code)]
     pub source: TokenSource,
     #[allow(dead_code)]
     pub expires_at_unix_ms: Option<u64>,

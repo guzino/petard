@@ -116,7 +116,12 @@ The result has `table` (`[{signal, signo, stop, pass, default, fixed?, note?}]`,
 - SIGSTOP is refused (use `stop`; a SIGSTOP of Petard's would confuse its own interrupt accounting), and so is SIGKILL: it ends the target at once with no stop to report and nothing for `continue` to deliver; use `reset`. The target must be stopped (after a timed-out `continue`, collect the stop first).
 - The result: `{queued: true, status, next, signal, signo, tid, directed: "thread" | "process", code_name, sender_pid, value, blocked, policy: {stop, pass}}`. `status` is `"queued; delivered on next continue"`, or says the policy drops it or the target's signal mask (`blocked`) holds it pending.
 
-Each sent signal is appended to `signal_events` on the IR process node (`{kind: "signal_sent", signal, signo, tid, code_name, sender_pid, value?}`).
+Each sent signal is appended to `signal_events` on the IR process node (`{kind: "signal_sent", signal, signo, tid, code_name, sender_pid, value?}`). `signal_events` keeps the last 64 events (policy changes, sent signals, dropped or replaced faults), the oldest going first, as `forced_returns` does.
+
+A resume hands a thread one signal. When a thread holds two to deliver (a pass-through signal it took while being stepped off a breakpoint, then another one, or the signal its stop reports), the earlier one is queued to that thread again (`tgkill`) rather than lost, and the thread takes it as soon as it resumes. A thread an `attach` gives up on gets the signals it had taken queued again the same way. Limitations of a signal queued again:
+
+- Its siginfo is Petard's (`SI_TKILL`, `sender_pid` = Petard's pid), not the original: a SIGCHLD loses `si_pid`, `si_status` and its `CLD_*` code, and an `SI_QUEUE` signal its `si_value`. The kernel refuses a positive `si_code` (`CLD_*`) from another process, so `rt_tgsigqueueinfo` cannot rebuild them.
+- It goes to that thread even when it was sent to the process. The thread is stopped when it is queued and takes it on resume unless it blocks it by then, so it is lost only if the thread exits while still blocking it, where another thread could have taken a process-directed signal.
 
 ### Stop at exit
 
