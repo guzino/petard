@@ -74,6 +74,31 @@ impl Task {
         self.held_t_ns = monotonic_ns();
     }
 
+    /// The signal this task takes when it is let go (`detach`): that of a signal stop
+    /// it is in but has not reported yet (`held`), else the one held for its next
+    /// resume. Never a SIGTRAP stop's, which is the debugger's, nor a SIGSTOP's unless
+    /// another process sent it (a user's job-control stop, kept).
+    pub fn signal_on_release(&self) -> Option<Signal> {
+        match self.held {
+            Some(WaitStatus::Stopped(_, Signal::SIGSTOP)) if self.held_stop_is_foreign() => {
+                Some(Signal::SIGSTOP)
+            }
+            Some(WaitStatus::Stopped(_, sig))
+                if !matches!(sig, Signal::SIGSTOP | Signal::SIGTRAP) =>
+            {
+                Some(sig)
+            }
+            _ if self.deliver.is_none() && is_foreign_sigstop(self.siginfo) => {
+                Some(Signal::SIGSTOP)
+            }
+            _ => self.deliver,
+        }
+    }
+
+    fn held_stop_is_foreign(&self) -> bool {
+        is_foreign_sigstop(self.held_siginfo)
+    }
+
     /// Forget a held signal stop the task has left (killed in it, #540). Held exit
     /// and other event stops stay.
     pub fn drop_held_signal_stop(&mut self) {
@@ -82,6 +107,16 @@ impl Task {
             self.held_siginfo = None;
         }
     }
+}
+
+/// A SIGSTOP another process sent (`kill`, `tgkill` with a sender pid): a user's
+/// job-control stop. Petard's own SIGSTOPs come from its pid, the attach one from the
+/// kernel, and a new thread's start-up one with no sender.
+fn is_foreign_sigstop(si: Option<SigInfo>) -> bool {
+    let own = std::process::id() as i32;
+    si.filter(|si| si.signo() == libc::SIGSTOP)
+        .and_then(|si| si.sender())
+        .is_some_and(|(pid, _)| pid != 0 && pid != own)
 }
 
 /// `CLOCK_MONOTONIC` in nanoseconds: the time base of logged hits (`hit_log`).

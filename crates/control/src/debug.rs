@@ -1200,14 +1200,31 @@ impl DebugSession {
         // it is kept as a dying task, its death reported with the process's (#609).
         let mut leader_traced_exited = false;
         // One an earlier session traced that way and detached from is still traced by
-        // this thread: this session takes it over (`reclaim_exited_leader`).
+        // this thread: this session takes it over (`reclaim_traced`).
         let found = if leader_exited_with_live_threads(pid) {
-            leader_traced_exited = reclaim_exited_leader(pid);
+            leader_traced_exited = reclaim_traced(pid);
             None
         } else {
-            match ptrace::attach(child) {
+            // A live leader still traced by this thread (let go of by an attach that gave
+            // up on it, not detached yet) is taken over the same way.
+            let mut adopted = false;
+            let attached = match ptrace::attach(child) {
+                Err(Errno::EPERM)
+                    if !leader_exited_with_live_threads(pid) && reclaim_traced(pid) =>
+                {
+                    adopted = true;
+                    Ok(())
+                }
+                other => other,
+            };
+            match attached {
                 Ok(()) => match wait_attach_stop(child) {
-                    Ok(AttachWait::Stopped(found)) => Some(found),
+                    Ok(AttachWait::Stopped(found)) => {
+                        if adopted {
+                            disarm_debug_regs(child);
+                        }
+                        Some(found)
+                    }
                     Ok(AttachWait::Died(status)) => {
                         bail!("target exited during attach: {status:?}")
                     }
@@ -1218,7 +1235,7 @@ impl DebugSession {
                     Err(e) => return Err(e),
                 },
                 Err(Errno::EPERM) if leader_exited_with_live_threads(pid) => {
-                    leader_traced_exited = reclaim_exited_leader(pid);
+                    leader_traced_exited = reclaim_traced(pid);
                     None
                 }
                 Err(e) => return Err(attach_error(pid, e)),
@@ -1240,8 +1257,13 @@ impl DebugSession {
             }
             None => Tasks::without_leader(pid),
         };
-        // What the threads' attach stops found: reported when the leader has exited.
+        // What the other threads' attach stops found, reported with the leader's.
         let mut threads_found = AttachStop::default();
+        // Per thread, the signals held for its first resume.
+        let mut held_by_thread: Vec<(i32, Vec<Signal>)> = Vec::new();
+        if let Some(found) = found.as_ref().filter(|f| !f.signals.is_empty()) {
+            held_by_thread.push((pid, found.signals.clone()));
+        }
         let mut first_refusal = None;
         // Attach the process's other threads too, or they would run untraced and die
         // on the first int3 they meet.
@@ -1250,15 +1272,44 @@ impl DebugSession {
                 continue;
             }
             let t = Pid::from_raw(tid);
-            if let Err(e) = ptrace::attach(t) {
-                first_refusal.get_or_insert((tid, e));
-                continue;
-            }
+            let adopted = match ptrace::attach(t) {
+                Ok(()) => false,
+                // Still traced by this thread: let go of by an attach that gave up on
+                // it, or left running by a timed-out `continue`, and not detached yet
+                // (`detach_when_stopped`). This session takes it over (#613).
+                Err(Errno::EPERM) if reclaim_traced(tid) => true,
+                // Gone, or exiting, meanwhile.
+                Err(e) if thread_ends_soon(tid) => {
+                    first_refusal.get_or_insert((tid, e));
+                    continue;
+                }
+                // Never a session with a live thread untraced (#613).
+                Err(e) => {
+                    if let Some(found) = &found {
+                        found.apply(&mut tasks, pid);
+                    }
+                    release_attached(&tasks, leader_traced_exited);
+                    let what = if found.is_none() {
+                        format!("the thread-group leader of {pid} has exited; attaching thread {tid} failed")
+                    } else {
+                        format!("attach {pid}: thread {tid} cannot be traced")
+                    };
+                    return Err(
+                        attach_error(tid, e).context(format!("{what}; every thread was let go"))
+                    );
+                }
+            };
             match wait_attach_stop(t) {
                 Ok(AttachWait::Stopped(thread_found)) => {
+                    if adopted {
+                        disarm_debug_regs(t);
+                    }
                     let _ = ptrace::setoptions(t, options);
                     tasks.add_stopped(tid);
                     thread_found.apply(&mut tasks, tid);
+                    if !thread_found.signals.is_empty() {
+                        held_by_thread.push((tid, thread_found.signals.clone()));
+                    }
                     threads_found.merge(thread_found);
                 }
                 // A thread that died on the way (an exec of another thread kills it) is
@@ -1271,6 +1322,9 @@ impl DebugSession {
                         found.apply(&mut tasks, pid);
                     }
                     release_attached(&tasks, leader_traced_exited);
+                    // The SIGCONT of `release_attached` discards the SIGSTOP that makes
+                    // this thread stop to be detached.
+                    keep_stop_queued(tid);
                     return Err(e.context(format!(
                         "attach {pid}: thread {tid} did not take its attach stop; every thread was let go"
                     )));
@@ -1300,7 +1354,8 @@ impl DebugSession {
                 }
             }
         }
-        let found = found.unwrap_or(threads_found);
+        let mut found = found.unwrap_or_default();
+        found.merge(threads_found);
         // Read through a live thread: a zombie leader has no `exe` or memory (#570).
         let via = tasks.current;
         let aslr_disabled = launch_env::read_personality(via).map(launch_env::is_aslr_disabled);
@@ -1361,6 +1416,13 @@ impl DebugSession {
         if !found.signals.is_empty() {
             let names: Vec<&str> = found.signals.iter().map(|s| s.as_str()).collect();
             out["signals_on_resume"] = names.into();
+            out["signals_on_resume_by_thread"] = held_by_thread
+                .iter()
+                .map(|(tid, signals)| {
+                    let names: Vec<&str> = signals.iter().map(|s| s.as_str()).collect();
+                    serde_json::json!({ "tid": tid, "signals": names })
+                })
+                .collect();
         }
         Ok(out)
     }
@@ -1418,10 +1480,10 @@ impl DebugSession {
                     let _ = nix::sys::signal::kill(Pid::from_raw(pid), Signal::SIGCONT);
                 }
                 // A signal held for a thread's next resume (one it stopped for, or one
-                // taken before its attach SIGSTOP, #588) goes with the detach, as it
-                // would have with that resume: a detach must not lose the target's
-                // signals.
-                let held = |tid: i32| slot.tasks.get(tid).and_then(|t| t.deliver);
+                // taken before its attach SIGSTOP, #588), or that of a signal stop it is
+                // in but has not reported (#613), goes with the detach, as it would
+                // have with that resume: a detach must not lose the target's signals.
+                let held = |tid: i32| slot.tasks.get(tid).and_then(|t| t.signal_on_release());
                 for tid in slot.tasks.tids() {
                     if tid != pid && !still_running.contains(&tid) {
                         let _ = ptrace::detach(Pid::from_raw(tid), held(tid));
@@ -7440,11 +7502,13 @@ fn is_esrch_anyhow(err: &anyhow::Error) -> bool {
 /// it is reaped once its process ends, which hands its exit to its parent.
 static DETACH_WHEN_STOPPED: Mutex<Vec<i32>> = Mutex::new(Vec::new());
 
-/// `pid`, an exited leader, is still traced by this thread: a session detached from it
-/// (#609) and left it to the leftover poller to reap. It is taken off that list for the
-/// attaching session to own, reap and report; `false` if it is not ours.
-fn reclaim_exited_leader(pid: i32) -> bool {
-    let tracer: Option<i32> = fs::read_to_string(format!("/proc/{pid}/status"))
+/// `tid` is still traced by this thread, queued for the leftover poller: an exited
+/// leader a session detached from (#609), left to be reaped, or a thread an attach gave
+/// up on or a timed-out `continue` left running, to be detached at its next stop
+/// (#613). It is taken off that list for the attaching session to own; `false` if it is
+/// not ours.
+fn reclaim_traced(tid: i32) -> bool {
+    let tracer: Option<i32> = fs::read_to_string(format!("/proc/{tid}/status"))
         .ok()
         .and_then(|s| {
             s.lines()
@@ -7453,8 +7517,36 @@ fn reclaim_exited_leader(pid: i32) -> bool {
     if tracer != Some(nix::unistd::gettid().as_raw()) {
         return false;
     }
-    stop_detaching(pid);
+    stop_detaching(tid);
     true
+}
+
+/// `tid`, refused by PTRACE_ATTACH, is gone or exiting, now or within a moment: a
+/// thread that cannot be traced while it lives fails the attach instead.
+fn thread_ends_soon(tid: i32) -> bool {
+    let deadline = Instant::now() + Duration::from_millis(100);
+    loop {
+        if !matches!(task_state(tid), Some(s) if s != 'Z' && s != 'X') {
+            return true;
+        }
+        if Instant::now() >= deadline {
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+/// `tid`, queued to be detached at its next stop, gets a SIGSTOP again if the one that
+/// was to make that stop was discarded (a SIGCONT). Only while it is still queued: an
+/// untraced thread would group-stop its process.
+fn keep_stop_queued(tid: i32) {
+    let list = DETACH_WHEN_STOPPED
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    if list.contains(&tid) && !sigstop_pending(tid) {
+        // SAFETY: tgkill takes plain integers.
+        unsafe { libc::syscall(libc::SYS_tgkill, tgid_of(tid), tid, libc::SIGSTOP) };
+    }
 }
 
 /// `pid` is owned by a session again: its leftover entry goes, or the poller would take
@@ -7509,38 +7601,62 @@ pub fn detach_stopped_leftovers() {
         return;
     }
     let mut born = Vec::new();
-    list.retain(|&tid| {
-        let p = Pid::from_raw(tid);
-        let deliver = match waitpid(p, Some(WaitPidFlag::__WALL | WaitPidFlag::WNOHANG)) {
-            Ok(WaitStatus::StillAlive) | Err(Errno::EINTR) => return true,
-            Ok(WaitStatus::Exited(..) | WaitStatus::Signaled(..)) | Err(_) => return false,
-            Ok(WaitStatus::Stopped(_, Signal::SIGSTOP)) => {
-                let _ = poke_debug_reg(p, 7, 0);
-                let _ = ptrace::detach(p, None);
-                return false;
-            }
-            Ok(WaitStatus::Stopped(_, sig)) => Some(sig),
-            Ok(WaitStatus::PtraceEvent(_, _, event)) => {
-                if matches!(
-                    event,
-                    libc::PTRACE_EVENT_CLONE | libc::PTRACE_EVENT_FORK | libc::PTRACE_EVENT_VFORK
-                ) {
-                    if let Ok(child) = ptrace::getevent(p) {
-                        born.push(child as i32);
-                    }
-                }
-                None
-            }
-            Ok(_) => None,
-        };
-        if sigstop_pending(tid) {
-            return ptrace::cont(p, deliver).is_ok();
-        }
-        let _ = poke_debug_reg(p, 7, 0);
-        let _ = ptrace::detach(p, deliver);
-        false
-    });
+    list.retain(|&tid| detach_if_stopped(tid, &mut born));
     list.extend(born);
+}
+
+/// One pass of `detach_stopped_leftovers` over `tid`: `true` while it must stay queued.
+/// Children it reported forking or cloning go to `born`.
+fn detach_if_stopped(tid: i32, born: &mut Vec<i32>) -> bool {
+    let p = Pid::from_raw(tid);
+    let status = match waitpid(p, Some(WaitPidFlag::__WALL | WaitPidFlag::WNOHANG)) {
+        Ok(WaitStatus::StillAlive) | Err(Errno::EINTR) => return true,
+        Ok(WaitStatus::Exited(..) | WaitStatus::Signaled(..)) | Err(_) => return false,
+        Ok(status) => status,
+    };
+    // Its session's watchpoints and hardware breakpoints would trap it again, with no
+    // tracer then: SIGTRAP's default action kills the process.
+    disarm_debug_regs(p);
+    let deliver = match status {
+        WaitStatus::Stopped(_, Signal::SIGSTOP) => {
+            let _ = ptrace::detach(p, None);
+            return false;
+        }
+        WaitStatus::Stopped(_, Signal::SIGTRAP) if is_debugger_trap(p) => None,
+        WaitStatus::Stopped(_, sig) => Some(sig),
+        WaitStatus::PtraceEvent(_, _, event) => {
+            if matches!(
+                event,
+                libc::PTRACE_EVENT_CLONE | libc::PTRACE_EVENT_FORK | libc::PTRACE_EVENT_VFORK
+            ) {
+                if let Ok(child) = ptrace::getevent(p) {
+                    born.push(child as i32);
+                }
+            }
+            None
+        }
+        _ => None,
+    };
+    if sigstop_pending(tid) {
+        return ptrace::cont(p, deliver).is_ok();
+    }
+    let _ = ptrace::detach(p, deliver);
+    false
+}
+
+/// Turn off the hardware breakpoints and watchpoints a session armed in `tid`'s debug
+/// registers, and clear its debug status: a thread let go of, or taken over by a new
+/// session (#613), must not trap on the old ones.
+fn disarm_debug_regs(tid: Pid) {
+    let _ = poke_debug_reg(tid, 7, 0);
+    let _ = poke_debug_reg(tid, 6, 0);
+}
+
+/// The SIGTRAP `tid` stopped for came from the debugger's own means: a hardware
+/// breakpoint or watchpoint, or a single step (`TRAP_HWBKPT`, `TRAP_TRACE`,
+/// `TRAP_BRKPT`). One sent by a process is the target's own and is delivered.
+fn is_debugger_trap(tid: Pid) -> bool {
+    ptrace::getsiginfo(tid).is_ok_and(|si| matches!(si.si_code, 1 | 2 | 4))
 }
 
 /// SIGSTOP queued for `tid` or its thread group (`SigPnd` / `ShdPnd` in /proc).
@@ -7650,13 +7766,38 @@ impl AttachStop {
 /// attach stop (its signal, the SIGCONT among them, kept for the first resume).
 ///
 /// Every wait is bounded, the first one included (#609). On an error the task is let
-/// go: detached if it is stopped, else at its next stop (`detach_when_stopped`).
+/// go (`let_go_unstopped`), never left traced with no tracer acting on it (#604).
 fn wait_attach_stop(tid: Pid) -> Result<AttachWait> {
-    let out = pass_to_attach_stop(tid);
-    if out.is_err() && ptrace::detach(tid, None).is_err() {
-        detach_when_stopped(&[tid.as_raw()]);
+    let mut found = AttachStop::default();
+    let out = pass_to_attach_stop(tid, &mut found);
+    if out.is_err() {
+        let_go_unstopped(tid.as_raw(), &found.signals);
     }
     out
+}
+
+/// Let go of `tid`, attached but given up on before its attach stop: it may be running
+/// (a SIGCONT discarded its SIGSTOP and it went into a long killable sleep) or in a
+/// stop not collected yet. The signals passed on the way (`held`) are queued to it
+/// again, so they still reach it; then it is detached at once if it is stopped, else at
+/// its next stop (`detach_when_stopped`), which those signals, or a SIGSTOP of ours
+/// when there are none, make sure comes.
+fn let_go_unstopped(tid: i32, held: &[Signal]) {
+    let tgid = tgid_of(tid);
+    let requeue: Vec<i32> = if held.is_empty() && !sigstop_pending(tid) {
+        vec![libc::SIGSTOP]
+    } else {
+        held.iter().map(|&s| s as i32).collect()
+    };
+    for sig in requeue {
+        // SAFETY: tgkill takes plain integers.
+        unsafe { libc::syscall(libc::SYS_tgkill, tgid, tid, sig) };
+    }
+    let mut born = Vec::new();
+    if detach_if_stopped(tid, &mut born) {
+        detach_when_stopped(&[tid]);
+    }
+    detach_when_stopped(&born);
 }
 
 /// How `wait_attach_stop` found a task it just attached.
@@ -7672,18 +7813,20 @@ enum AttachWait {
     LeaderExited,
 }
 
-/// `wait_attach_stop`'s passes, until the attach stop.
-fn pass_to_attach_stop(tid: Pid) -> Result<AttachWait> {
+/// `wait_attach_stop`'s passes, until the attach stop. `found` collects what they
+/// passed, also when they fail.
+fn pass_to_attach_stop(tid: Pid, found: &mut AttachStop) -> Result<AttachWait> {
     /// Stops passed before the one at hand is kept instead.
     const MAX_PASSED: usize = 64;
-    let mut found = AttachStop::default();
     let mut passed = 0;
     let Some(mut status) = wait_first_attach_stop(tid)? else {
         return Ok(AttachWait::LeaderExited);
     };
     loop {
         match status {
-            WaitStatus::Stopped(_, Signal::SIGSTOP) => return Ok(AttachWait::Stopped(found)),
+            WaitStatus::Stopped(_, Signal::SIGSTOP) => {
+                return Ok(AttachWait::Stopped(std::mem::take(found)))
+            }
             WaitStatus::Exited(..) | WaitStatus::Signaled(..) => {
                 return Ok(AttachWait::Died(status))
             }
@@ -7695,7 +7838,7 @@ fn pass_to_attach_stop(tid: Pid) -> Result<AttachWait> {
             WaitStatus::Stopped(_, sig) if threads::is_fault(sig) => {
                 found.signals.push(sig);
                 found.sigstop_pending = true;
-                return Ok(AttachWait::Stopped(found));
+                return Ok(AttachWait::Stopped(std::mem::take(found)));
             }
             WaitStatus::Stopped(_, sig) => {
                 if !found.signals.contains(&sig) {
@@ -7708,11 +7851,11 @@ fn pass_to_attach_stop(tid: Pid) -> Result<AttachWait> {
         passed += 1;
         if !sigstop_pending(tid.as_raw()) {
             // Discarded by a SIGCONT: no SIGSTOP is coming, this stop is the one.
-            return Ok(AttachWait::Stopped(found));
+            return Ok(AttachWait::Stopped(std::mem::take(found)));
         }
         if passed >= MAX_PASSED {
             found.sigstop_pending = true;
-            return Ok(AttachWait::Stopped(found));
+            return Ok(AttachWait::Stopped(std::mem::take(found)));
         }
         // ESRCH: killed in the stop. The next wait sees its death.
         let _ = ptrace::cont(tid, None);
@@ -7751,6 +7894,11 @@ const ATTACH_STOP_LIMIT: Duration = Duration::from_secs(10);
 /// (`release_attached`, #612), so a worker in a long vfork is waited for, not given up.
 const ATTACH_THREAD_STOP_LIMIT: Duration = Duration::from_secs(60);
 
+/// Tests only: `(tgid, limit)` replaces both limits above for that process's threads,
+/// so a test can make an attach give up without waiting a minute.
+#[cfg(test)]
+pub(crate) static ATTACH_STOP_LIMIT_FOR: Mutex<Option<(i32, Duration)>> = Mutex::new(None);
+
 /// The first status of `tid`, just attached; `None` if it is a thread-group leader that
 /// has exited (#609). Polled: once the leader has exited, a blocking wait on it would
 /// not return while any other thread of its process lives.
@@ -7761,6 +7909,14 @@ fn wait_first_attach_stop(tid: Pid) -> Result<Option<WaitStatus>> {
         ATTACH_STOP_LIMIT
     } else {
         ATTACH_THREAD_STOP_LIMIT
+    };
+    #[cfg(test)]
+    let limit = match *ATTACH_STOP_LIMIT_FOR
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+    {
+        Some((tgid, short)) if tgid == tgid_of(raw) => short,
+        _ => limit,
     };
     let deadline = Instant::now() + limit;
     let mut nap = Duration::from_micros(20);
@@ -7775,8 +7931,7 @@ fn wait_first_attach_stop(tid: Pid) -> Result<Option<WaitStatus>> {
         wait_abandoned()?;
         if Instant::now() >= deadline {
             bail!(
-                "attach: thread {raw} did not take its attach stop within {}s (state {}); it is detached when it does",
-                limit.as_secs(),
+                "attach: thread {raw} did not take its attach stop within {limit:?} (state {}); it is detached when it does",
                 task_state(raw).map_or("gone".to_string(), |s| s.to_string())
             );
         }
