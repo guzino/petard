@@ -139,6 +139,18 @@ impl Tasks {
         }
     }
 
+    /// The leader, traced but exited before its attach stop (#609): dying, as a leader
+    /// resumed from its exit stop, its death reaped with the process's.
+    pub fn add_exited_leader(&mut self) {
+        self.map.insert(
+            self.leader,
+            Task {
+                exit_seen: true,
+                ..Task::default()
+            },
+        );
+    }
+
     /// The thread-group leader is one of the traced tasks (it is not when it had
     /// exited before the attach).
     pub fn leader_traced(&self) -> bool {
@@ -326,6 +338,20 @@ mod tests {
         assert_eq!(t.current, 11);
         assert_eq!(t.tids(), vec![11]);
         assert!(t.all_stopped());
+    }
+
+    #[test]
+    fn an_exited_traced_leader_is_waited_for_but_never_stopped() {
+        let mut t = Tasks::without_leader(10);
+        t.add_stopped(11);
+        t.current = 11;
+        t.add_exited_leader();
+        assert!(t.leader_traced());
+        assert!(t.get(10).unwrap().dying());
+        assert!(t.all_stopped());
+        assert_eq!(t.running(), vec![10]);
+        assert!(t.stoppable().is_empty());
+        assert_eq!(t.current, 11);
     }
 
     #[test]
