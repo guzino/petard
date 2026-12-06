@@ -42,6 +42,9 @@ pub struct CapturedRegs {
 #[derive(Debug, Clone)]
 pub struct TargetSnapshot {
     pub pid: i32,
+    /// The live task memory is read through, as of the last stop or region refresh: the
+    /// leader may be a zombie without memory (#592).
+    pub via: i32,
     pub program: String,
     pub state: TargetState,
     pub epoch: u64,
@@ -151,6 +154,7 @@ impl MemoryView {
             let total = regions.len();
             let t = TargetSnapshot {
                 pid,
+                via: pid,
                 program: program.to_string(),
                 state: TargetState::Stopped,
                 epoch: 0,
@@ -197,12 +201,14 @@ impl MemoryView {
     pub fn stopped(
         &self,
         pid: i32,
+        via: i32,
         reason: &str,
         regions: Option<Vec<MemRegion>>,
         regs: Option<(i32, Value)>,
     ) {
         self.update(|inner| match inner.targets.get_mut(&pid) {
             Some(t) => {
+                t.via = via;
                 t.state = TargetState::Stopped;
                 t.stop_reason = Some(reason.to_string());
                 t.regs = regs.map(|(tid, regs)| CapturedRegs { tid, regs });
@@ -217,9 +223,12 @@ impl MemoryView {
     }
 
     /// Re-read maps without a state change (`maps` tool, `select_target`).
-    pub fn refresh_regions(&self, pid: i32, regions: Vec<MemRegion>) {
+    pub fn refresh_regions(&self, pid: i32, via: i32, regions: Vec<MemRegion>) {
         self.update(|inner| match inner.targets.get_mut(&pid) {
-            Some(t) => replace_regions(t, regions),
+            Some(t) => {
+                t.via = via;
+                replace_regions(t, regions)
+            }
             None => Vec::new(),
         });
     }
@@ -383,12 +392,13 @@ mod tests {
         v.resumed(7);
         v.stopped(
             7,
+            7,
             "breakpoint",
             Some(parse_maps_text(TWO)),
             Some((7, json!({ "rip": 1 }))),
         );
         v.wrote(7, None);
-        v.stopped(7, "step", Some(parse_maps_text(TWO)), None);
+        v.stopped(7, 7, "step", Some(parse_maps_text(TWO)), None);
 
         let t = v.get(7).unwrap();
         assert_eq!(
@@ -455,7 +465,7 @@ mod tests {
     fn updates_for_unknown_targets_are_ignored() {
         let v = MemoryView::default();
         v.resumed(3);
-        v.stopped(3, "x", None, None);
+        v.stopped(3, 3, "x", None, None);
         v.wrote(3, None);
         v.gone(3, "exited", None);
         v.set_breakpoints(3, BTreeMap::new());

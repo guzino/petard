@@ -1956,6 +1956,19 @@ void *bump_then_exit(void *arg) {
     bump();
     exit(9);
 }
+void *bump_then_return(void *arg) {
+    (void)arg;
+    usleep(100000);
+    bump();
+    return NULL;
+}
+void *bump_then_exec(void *arg) {
+    (void)arg;
+    usleep(100000);
+    bump();
+    execl("/proc/thread-self/exe", "exits", "exit", (char *)NULL);
+    return NULL;
+}
 void *end_quietly(void *arg) {
     (void)arg;
     usleep(100000);
@@ -2005,6 +2018,15 @@ int main(int argc, char **argv) {
     }
     if (!strcmp(how, "leader_gone_bump")) {
         pthread_create(&t[0], NULL, bump_then_exit, NULL);
+        pthread_exit(NULL);
+    }
+    if (!strcmp(how, "join_bump")) {
+        pthread_create(&t[0], NULL, bump_then_return, NULL);
+        pthread_join(t[0], NULL);
+        usleep(1500000);
+    }
+    if (!strcmp(how, "leader_gone_bump_exec")) {
+        pthread_create(&t[0], NULL, bump_then_exec, NULL);
         pthread_exit(NULL);
     }
     if (!strcmp(how, "last_thread")) {
@@ -2705,6 +2727,63 @@ async fn worker_stop_after_the_leader_pthread_exit_is_usable() {
     assert_eq!(read["data_hex"], "41000000", "bump was popped: {read}");
     let exit = cont(&state).await;
     assert_eq!(exit["stop_reason"]["kind"], "exited", "{exit}");
+    assert_eq!(exit["stop_reason"]["exit_code"], 9, "{exit}");
+}
+
+/// The human `/api/memory` view reads through the same live thread as the agent tools
+/// once the leader is a zombie (#592): bytes come back without a hole, and the
+/// registers are the stopped worker's.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn memory_view_reads_through_the_worker_after_the_leader_pthread_exit() {
+    let _serial = crate::tracer::TEST_SERIAL.lock().await;
+    let (state, _root) = pthread_state("debug-leader-gone-view", "exits", EXIT_FIXTURE).await;
+    let pid = launch_exits(&state, "leader_gone_bump", "process").await;
+    let bump = tool(&state, "set_breakpoint", json!({ "addr": "bump" })).await;
+    let stop = cont(&state).await;
+    let reason = &stop["stop_reason"];
+    assert_eq!(reason["kind"], "breakpoint", "{stop}");
+    let worker = reason["tid"].as_i64().expect("stop tid");
+    assert_ne!(worker, pid, "{stop}");
+    let leader = std::fs::read_to_string(format!("/proc/{pid}/stat")).unwrap();
+    assert!(leader.contains(") Z "), "the leader is a zombie: {leader}");
+
+    let found = tool(&state, "lookup_symbol", json!({ "query": "last_words" })).await;
+    let addr = found["addr"].as_u64().expect("last_words addr");
+    let wrote = tool(
+        &state,
+        "write_memory",
+        json!({ "addr": "last_words", "data": "5a5aa5a5" }),
+    )
+    .await;
+    assert_eq!(wrote["ok"], true, "{wrote}");
+    let regs = tool(&state, "get_regs", json!({})).await;
+    assert_eq!(regs["tid"].as_i64(), Some(worker), "{regs}");
+
+    let view = state.lock().await.session.memory_view();
+    let target = ("target", format!("pid:{pid}"));
+    let (status, read) = view_get(
+        &view,
+        "/api/memory/read",
+        &[
+            target.clone(),
+            ("addr", format!("0x{addr:x}")),
+            ("len", "4".into()),
+        ],
+    );
+    assert_eq!(status, 200, "{read}");
+    assert_eq!(read["holes"], json!([]), "{read}");
+    assert_eq!(read["bytes_hex"], "5a5aa5a5", "{read}");
+
+    let (status, view_regs) = view_get(&view, "/api/memory/regs", &[target]);
+    assert_eq!(status, 200, "{view_regs}");
+    assert_eq!(view_regs["tid"].as_i64(), Some(worker), "{view_regs}");
+    assert_eq!(view_regs["regs"]["rip"], regs["regs"]["rip"], "{view_regs}");
+    assert_eq!(view_regs["regs"]["rsp"], regs["regs"]["rsp"], "{view_regs}");
+
+    tool(&state, "remove_breakpoint", json!({ "id": bump["id"] })).await;
+    let exiting = cont(&state).await;
+    assert_eq!(exiting["stop_reason"]["kind"], "exiting", "{exiting}");
+    let exit = cont(&state).await;
     assert_eq!(exit["stop_reason"]["exit_code"], 9, "{exit}");
 }
 
@@ -8147,6 +8226,382 @@ async fn external_sigkill_at_breakpoints_ends_the_process_in_every_mode() {
         "signaled:SIGKILL",
     )
     .await;
+}
+
+fn view_get(
+    view: &crate::memory::MemoryView,
+    path: &str,
+    pairs: &[(&str, String)],
+) -> (u16, Value) {
+    let params = pairs
+        .iter()
+        .map(|(k, v)| (k.to_string(), v.clone()))
+        .collect();
+    crate::memory::handle_with_body(view, "GET", path, &params, &[])
+}
+
+fn view_eval(view: &crate::memory::MemoryView, pid: i64, expr: &str) -> (u16, Value) {
+    let body = json!({ "target": format!("pid:{pid}"), "expr": expr }).to_string();
+    crate::memory::handle_with_body(
+        view,
+        "POST",
+        "/api/memory/eval",
+        &std::collections::BTreeMap::new(),
+        body.as_bytes(),
+    )
+}
+
+fn view_read(view: &crate::memory::MemoryView, pid: i64, addr: u64, live: bool) -> (u16, Value) {
+    let mut p = vec![
+        ("target", format!("pid:{pid}")),
+        ("addr", format!("0x{addr:x}")),
+        ("len", "4".to_string()),
+    ];
+    if live {
+        p.push(("live", "1".to_string()));
+    }
+    view_get(view, "/api/memory/read", &p)
+}
+
+async fn last_words_addr(state: &Arc<Mutex<AppState>>) -> u64 {
+    let found = tool(state, "lookup_symbol", json!({ "query": "last_words" })).await;
+    found["addr"].as_u64().expect("last_words addr")
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn memory_view_on_a_leader_stop_and_after_the_exit() {
+    let _serial = crate::tracer::TEST_SERIAL.lock().await;
+    let (state, _root) = pthread_state("memory-view-live", "exits", EXIT_FIXTURE).await;
+    let pid = launch_exits(&state, "exit", "process").await;
+    tool(&state, "set_breakpoint", json!({ "addr": "finish" })).await;
+    let stop = cont(&state).await;
+    assert_eq!(stop["stop_reason"]["kind"], "breakpoint", "{stop}");
+    assert_eq!(stop["stop_reason"]["tid"].as_i64(), Some(pid), "{stop}");
+    let addr = last_words_addr(&state).await;
+    tool(
+        &state,
+        "write_memory",
+        json!({ "addr": "last_words", "data": "11223344" }),
+    )
+    .await;
+    let view = state.lock().await.session.memory_view();
+    let (s, r) = view_read(&view, pid, addr, false);
+    assert_eq!(
+        (s, r["bytes_hex"].clone(), r["holes"].clone()),
+        (200, json!("11223344"), json!([])),
+        "{r}"
+    );
+    let regs = tool(&state, "get_regs", json!({})).await;
+    let tgt = ("target", format!("pid:{pid}"));
+    let (s, vr) = view_get(&view, "/api/memory/regs", std::slice::from_ref(&tgt));
+    assert_eq!(s, 200, "{vr}");
+    assert_eq!(vr["tid"].as_i64(), Some(pid), "{vr}");
+    assert_eq!(vr["regs"]["rip"], regs["regs"]["rip"], "{vr}");
+    let (s, vr) = view_get(
+        &view,
+        "/api/memory/regs",
+        &[tgt.clone(), ("tid", pid.to_string())],
+    );
+    assert_eq!((s, vr["tid"].as_i64()), (200, Some(pid)), "{vr}");
+    let (s, vr) = view_get(
+        &view,
+        "/api/memory/regs",
+        &[tgt.clone(), ("tid", "999999".into())],
+    );
+    assert_eq!(
+        (s, vr["reason"].clone()),
+        (404, json!("tid_not_captured")),
+        "{vr}"
+    );
+    let (s, vr) = view_get(
+        &view,
+        "/api/memory/regs",
+        &[tgt.clone(), ("tid", "abc".into())],
+    );
+    assert_eq!((s, vr["error"].clone()), (400, json!("bad_tid")), "{vr}");
+    let (s, e) = view_eval(&view, pid, &format!("*(u32)0x{addr:x}"));
+    assert_eq!(
+        (s, e["result"]["value"].as_u64()),
+        (200, Some(0x44332211)),
+        "{e}"
+    );
+    let (s, e) = view_eval(&view, pid, "*(u64)$rsp");
+    assert_eq!(s, 200, "{e}");
+    tool(&state, "set_regs", json!({ "regs": { "r12": 0x594 } })).await;
+    let (s, vr) = view_get(&view, "/api/memory/regs", std::slice::from_ref(&tgt));
+    assert_eq!(
+        (s, vr["tid"].as_i64(), vr["regs"]["r12"].as_u64()),
+        (200, Some(pid), Some(0x594)),
+        "{vr}"
+    );
+
+    let exit = cont_to_exit(&state).await;
+    assert_eq!(exit["stop_reason"]["kind"], "exited", "{exit}");
+    let (s, r) = view_read(&view, pid, addr, false);
+    assert_eq!(s, 409, "{r}");
+    let (s, r) = view_read(&view, pid, addr, true);
+    assert_eq!(s, 409, "{r}");
+    let (s, r) = view_get(&view, "/api/memory/regs", std::slice::from_ref(&tgt));
+    assert_eq!(s, 409, "{r}");
+    let (s, r) = view_eval(&view, pid, "$rip");
+    assert_eq!(s, 409, "{r}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn memory_view_follows_a_worker_stop_with_a_live_leader() {
+    let _serial = crate::tracer::TEST_SERIAL.lock().await;
+    let (state, _root) = pthread_state("memory-view-worker", "exits", EXIT_FIXTURE).await;
+    let pid = launch_exits(&state, "join_bump", "process").await;
+    let bump = tool(&state, "set_breakpoint", json!({ "addr": "bump" })).await;
+    let stop = cont(&state).await;
+    assert_eq!(stop["stop_reason"]["kind"], "breakpoint", "{stop}");
+    let w = stop["stop_reason"]["tid"].as_i64().unwrap();
+    assert_ne!(w, pid);
+    let leader = std::fs::read_to_string(format!("/proc/{pid}/stat")).unwrap();
+    assert!(!leader.contains(") Z "), "{leader}");
+    let addr = last_words_addr(&state).await;
+    let view = state.lock().await.session.memory_view();
+    let tgt = ("target", format!("pid:{pid}"));
+    let regs = tool(&state, "get_regs", json!({})).await;
+    assert_eq!(regs["tid"].as_i64(), Some(w), "{regs}");
+    let (s, vr) = view_get(&view, "/api/memory/regs", std::slice::from_ref(&tgt));
+    assert_eq!((s, vr["tid"].as_i64()), (200, Some(w)), "{vr}");
+    assert_eq!(vr["regs"]["rip"], regs["regs"]["rip"], "{vr}");
+    let (s, r) = view_read(&view, pid, addr, false);
+    assert_eq!((s, r["holes"].clone()), (200, json!([])), "{r}");
+
+    // set_regs on the worker: recorded under the worker, leader's real regs untouched.
+    tool(&state, "select_thread", json!({ "tid": pid })).await;
+    let lregs = tool(&state, "get_regs", json!({})).await;
+    tool(&state, "select_thread", json!({ "tid": w })).await;
+    tool(&state, "set_regs", json!({ "regs": { "r12": 0x5940 } })).await;
+    let (s, vr) = view_get(&view, "/api/memory/regs", std::slice::from_ref(&tgt));
+    assert_eq!(
+        (s, vr["tid"].as_i64(), vr["regs"]["r12"].as_u64()),
+        (200, Some(w), Some(0x5940)),
+        "{vr}"
+    );
+    tool(&state, "select_thread", json!({ "tid": pid })).await;
+    let lregs2 = tool(&state, "get_regs", json!({})).await;
+    assert_eq!(lregs["regs"], lregs2["regs"], "leader regs untouched");
+    let (s, vr) = view_get(
+        &view,
+        "/api/memory/regs",
+        &[tgt.clone(), ("tid", pid.to_string())],
+    );
+    assert_eq!(
+        (s, vr["reason"].as_str()),
+        (404, Some("tid_not_captured")),
+        "{vr}"
+    );
+    // set_regs on the leader while the worker is the stop thread.
+    let r13 = lregs["regs"]["r13"].as_u64().unwrap();
+    tool(&state, "set_regs", json!({ "regs": { "r13": r13 } })).await;
+    let (s, vr) = view_get(&view, "/api/memory/regs", std::slice::from_ref(&tgt));
+    assert_eq!(
+        (s, vr["tid"].as_i64(), vr["regs"]["r13"].as_u64()),
+        (200, Some(pid), Some(r13)),
+        "{vr}"
+    );
+    let (s, vr) = view_get(
+        &view,
+        "/api/memory/regs",
+        &[tgt.clone(), ("tid", w.to_string())],
+    );
+    assert_eq!(
+        (s, vr["reason"].as_str()),
+        (404, Some("tid_not_captured")),
+        "{vr}"
+    );
+    tool(&state, "select_thread", json!({ "tid": w })).await;
+    let popped = tool(&state, "force_return", json!({ "value": 0 })).await;
+    assert_eq!(popped["ok"], true, "{popped}");
+    let wregs = tool(&state, "get_regs", json!({})).await;
+    let (s, vr) = view_get(&view, "/api/memory/regs", std::slice::from_ref(&tgt));
+    assert_eq!((s, vr["tid"].as_i64()), (200, Some(w)), "{vr}");
+    assert_eq!(vr["regs"]["rip"], wregs["regs"]["rip"], "{vr}");
+    assert_eq!(vr["regs"]["rsp"], wregs["regs"]["rsp"], "{vr}");
+
+    // Torn read while running after the stop worker has exited, leader still alive.
+    tool(&state, "remove_breakpoint", json!({ "id": bump["id"] })).await;
+    let st = Arc::clone(&state);
+    let h = tokio::spawn(async move { cont(&st).await });
+    tokio::time::sleep(std::time::Duration::from_millis(700)).await;
+    let wgone = !std::path::Path::new(&format!("/proc/{pid}/task/{w}")).exists();
+    let (s, r) = view_read(&view, pid, addr, true);
+    let exiting = h.await.unwrap();
+    assert_eq!(exiting["stop_reason"]["kind"], "exiting", "{exiting}");
+    let exit = cont(&state).await;
+    assert_eq!(exit["stop_reason"]["exit_code"], 3, "{exit}");
+    assert!(wgone, "worker had exited");
+    assert_eq!(
+        (s, r["holes"].clone()),
+        (200, json!([])),
+        "torn read with a live leader: {r}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn memory_view_follows_a_worker_exec_after_the_leader_exit() {
+    let _serial = crate::tracer::TEST_SERIAL.lock().await;
+    let (state, _root) = pthread_state("memory-view-exec", "exits", EXIT_FIXTURE).await;
+    let pid = launch_exits(&state, "leader_gone_bump_exec", "process").await;
+    let bump = tool(&state, "set_breakpoint", json!({ "addr": "bump" })).await;
+    tool(&state, "set_breakpoint", json!({ "addr": "finish" })).await;
+    let stop = cont(&state).await;
+    assert_eq!(stop["stop_reason"]["kind"], "breakpoint", "{stop}");
+    let w = stop["stop_reason"]["tid"].as_i64().unwrap();
+    assert_ne!(w, pid);
+    let leader = std::fs::read_to_string(format!("/proc/{pid}/stat")).unwrap();
+    assert!(leader.contains(") Z "), "{leader}");
+    let addr = last_words_addr(&state).await;
+    let view = state.lock().await.session.memory_view();
+    let tgt = ("target", format!("pid:{pid}"));
+    tool(
+        &state,
+        "write_memory",
+        json!({ "addr": "last_words", "data": "a1a2a3a4" }),
+    )
+    .await;
+    let (s, r) = view_read(&view, pid, addr, false);
+    assert_eq!((s, r["bytes_hex"].clone()), (200, json!("a1a2a3a4")), "{r}");
+    tool(&state, "remove_breakpoint", json!({ "id": bump["id"] })).await;
+    let stop = cont(&state).await;
+    assert_eq!(stop["stop_reason"]["kind"], "breakpoint", "{stop}");
+    assert_eq!(stop["stop_reason"]["tid"].as_i64(), Some(pid), "{stop}");
+    let addr2 = last_words_addr(&state).await;
+    tool(
+        &state,
+        "write_memory",
+        json!({ "addr": "last_words", "data": "77665544" }),
+    )
+    .await;
+    let (s, r) = view_read(&view, pid, addr2, false);
+    assert_eq!(
+        (s, r["bytes_hex"].clone(), r["holes"].clone()),
+        (200, json!("77665544"), json!([])),
+        "{r}"
+    );
+    let regs = tool(&state, "get_regs", json!({})).await;
+    let (s, vr) = view_get(&view, "/api/memory/regs", std::slice::from_ref(&tgt));
+    assert_eq!((s, vr["tid"].as_i64()), (200, Some(pid)), "{vr}");
+    assert_eq!(vr["regs"]["rip"], regs["regs"]["rip"], "{vr}");
+    let (s, e) = view_eval(&view, pid, &format!("*(u32)0x{addr2:x}"));
+    assert_eq!(
+        (s, e["result"]["value"].as_u64()),
+        (200, Some(0x44556677)),
+        "{e}"
+    );
+    let exit = cont_to_exit(&state).await;
+    assert_eq!(exit["stop_reason"]["exit_code"], 3, "{exit}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn memory_view_keeps_two_targets_apart() {
+    let _serial = crate::tracer::TEST_SERIAL.lock().await;
+    let (state, _root) = pthread_state("memory-view-two", "exits", EXIT_FIXTURE).await;
+    let a = launch_exits(&state, "leader_gone_bump", "process").await;
+    tool(&state, "set_breakpoint", json!({ "addr": "bump" })).await;
+    let stop = cont(&state).await;
+    assert_eq!(stop["stop_reason"]["kind"], "breakpoint", "{stop}");
+    let w = stop["stop_reason"]["tid"].as_i64().unwrap();
+    let a_addr = last_words_addr(&state).await;
+    tool(
+        &state,
+        "write_memory",
+        json!({ "addr": "last_words", "data": "a1a1a1a1" }),
+    )
+    .await;
+    let a_regs = tool(&state, "get_regs", json!({})).await;
+
+    let b = launch_exits(&state, "exit", "process").await;
+    assert_ne!(a, b);
+    tool(&state, "set_breakpoint", json!({ "addr": "finish" })).await;
+    let stop = cont(&state).await;
+    assert_eq!(stop["stop_reason"]["kind"], "breakpoint", "{stop}");
+    let b_addr = last_words_addr(&state).await;
+    tool(
+        &state,
+        "write_memory",
+        json!({ "addr": "last_words", "data": "b2b2b2b2" }),
+    )
+    .await;
+    let view = state.lock().await.session.memory_view();
+    let (s, r) = view_read(&view, a, a_addr, false);
+    assert_eq!((s, r["bytes_hex"].clone()), (200, json!("a1a1a1a1")), "{r}");
+    let (s, r) = view_read(&view, b, b_addr, false);
+    assert_eq!((s, r["bytes_hex"].clone()), (200, json!("b2b2b2b2")), "{r}");
+    let (s, vr) = view_get(&view, "/api/memory/regs", &[("target", format!("pid:{a}"))]);
+    assert_eq!((s, vr["tid"].as_i64()), (200, Some(w)), "{vr}");
+    let (s, vr) = view_get(&view, "/api/memory/regs", &[("target", format!("pid:{b}"))]);
+    assert_eq!((s, vr["tid"].as_i64()), (200, Some(b)), "{vr}");
+    // eval on the zombie-leader target: registers are the worker's, memory via the worker.
+    let (s, e) = view_eval(&view, a, "$rsp");
+    assert_eq!(
+        (s, e["result"]["value"].as_u64()),
+        (200, a_regs["regs"]["rsp"].as_u64()),
+        "{e}"
+    );
+    let (s, e) = view_eval(&view, a, "*(u64)$rsp");
+    assert_eq!(s, 200, "{e}");
+    let (s, e) = view_eval(&view, a, &format!("*(u32)0x{a_addr:x}"));
+    assert_eq!(
+        (s, e["result"]["value"].as_u64()),
+        (200, Some(0xa1a1a1a1)),
+        "{e}"
+    );
+    tool(&state, "select_target", json!({ "pid": a })).await;
+    let (s, r) = view_read(&view, a, a_addr, false);
+    assert_eq!((s, r["bytes_hex"].clone()), (200, json!("a1a1a1a1")), "{r}");
+    tool(&state, "select_target", json!({ "pid": b })).await;
+    let (s, r) = view_read(&view, b, b_addr, false);
+    assert_eq!((s, r["bytes_hex"].clone()), (200, json!("b2b2b2b2")), "{r}");
+    let exit = cont_to_exit(&state).await;
+    assert_eq!(exit["stop_reason"]["exit_code"], 3, "{exit}");
+    tool(&state, "select_target", json!({ "pid": a })).await;
+    let exit = cont_to_exit(&state).await;
+    assert_eq!(exit["stop_reason"]["exit_code"], 9, "{exit}");
+    let (s, r) = view_read(&view, a, a_addr, true);
+    assert_eq!(s, 409, "{r}");
+}
+
+/// Live (`live=1`) read while running, after the worker that took the last stop has
+/// exited; the leader is alive throughout.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn memory_view_torn_read_after_the_stop_worker_exits() {
+    let _serial = crate::tracer::TEST_SERIAL.lock().await;
+    let (state, _root) = pthread_state("memory-view-torn", "exits", EXIT_FIXTURE).await;
+    let pid = launch_exits(&state, "join_bump", "process").await;
+    let bump = tool(&state, "set_breakpoint", json!({ "addr": "bump" })).await;
+    let stop = cont(&state).await;
+    assert_eq!(stop["stop_reason"]["kind"], "breakpoint", "{stop}");
+    let w = stop["stop_reason"]["tid"].as_i64().unwrap();
+    assert_ne!(w, pid);
+    let found = tool(&state, "lookup_symbol", json!({ "query": "last_words" })).await;
+    let addr = found["addr"].as_u64().unwrap();
+    let view = state.lock().await.session.memory_view();
+    tool(&state, "remove_breakpoint", json!({ "id": bump["id"] })).await;
+    let st = Arc::clone(&state);
+    let h = tokio::spawn(async move { cont(&st).await });
+    tokio::time::sleep(std::time::Duration::from_millis(700)).await;
+    let wgone = !std::path::Path::new(&format!("/proc/{pid}/task/{w}")).exists();
+    let params = [
+        ("target".to_string(), format!("pid:{pid}")),
+        ("addr".to_string(), format!("0x{addr:x}")),
+        ("len".to_string(), "4".to_string()),
+        ("live".to_string(), "1".to_string()),
+    ]
+    .into_iter()
+    .collect();
+    let (s, r) = crate::memory::handle_with_body(&view, "GET", "/api/memory/read", &params, &[]);
+    let exiting = h.await.unwrap();
+    assert_eq!(exiting["stop_reason"]["kind"], "exiting", "{exiting}");
+    let exit = cont(&state).await;
+    assert_eq!(exit["stop_reason"]["exit_code"], 3, "{exit}");
+    assert!(wgone);
+    assert_eq!(r["state"], "running", "{r}");
+    assert_eq!((s, r["holes"].clone()), (200, json!([])), "{r}");
+    assert_eq!(r["bytes_hex"], "01000000", "{r}");
 }
 
 // #589: a fatal signal with no handler, sent from outside while the threads sit at a

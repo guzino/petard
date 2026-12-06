@@ -394,7 +394,7 @@ fn regs_body(
         }
     }
     let tid = match params.get("tid").filter(|s| !s.is_empty()) {
-        None => t.pid,
+        None => t.regs.as_ref().map_or(t.pid, |r| r.tid),
         Some(s) => match s.parse::<i32>() {
             Ok(n) => n,
             Err(_) => return (400, json!({ "error": "bad_tid" })),

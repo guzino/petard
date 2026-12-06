@@ -143,7 +143,33 @@ fn head(view: &MemoryView, t: &TargetSnapshot, c: Consistency) -> serde_json::Ma
 }
 
 fn read_one(src: Source, t: &TargetSnapshot, addr: u64, len: u64) -> ReadChunk {
-    src(t.pid, addr, len as usize, &t.regions, &t.bp_shadow)
+    let task = read_task(t.pid, t.via);
+    src(task, addr, len as usize, &t.regions, &t.bp_shadow)
+}
+
+/// The task to read through, chosen at read time: `via` while it is still a live thread
+/// of the target, else another live thread of it, else the pid. `via` dates from the last
+/// stop, so a torn read can come after that thread ended, or after its tid went to an
+/// unrelated process (#594).
+fn read_task(pid: i32, via: i32) -> i32 {
+    let live = |tid: i32| {
+        let stat = std::fs::read_to_string(format!("/proc/{pid}/task/{tid}/stat"));
+        let state = stat.ok().and_then(|s| {
+            let (_, rest) = s.rsplit_once(')')?;
+            rest.trim_start().chars().next()
+        });
+        state.is_some_and(|c| !matches!(c, 'Z' | 'X'))
+    };
+    if live(via) {
+        return via;
+    }
+    let mut tids: Vec<i32> = std::fs::read_dir(format!("/proc/{pid}/task"))
+        .into_iter()
+        .flatten()
+        .filter_map(|e| e.ok()?.file_name().to_str()?.parse().ok())
+        .collect();
+    tids.sort_unstable();
+    tids.into_iter().find(|&t| live(t)).unwrap_or(pid)
 }
 
 pub fn read_body(
@@ -281,7 +307,7 @@ pub fn eval(view: &MemoryView, src: Source, body: &[u8]) -> Reply {
             Ok(c) => c,
             Err(r) => return r,
         };
-        let Some(regs) = t.regs.as_ref().filter(|r| r.tid == t.pid) else {
+        let Some(regs) = t.regs.as_ref() else {
             return (
                 409,
                 json!({ "reason": "no_regs", "target_id": target_id(t.pid) }),
