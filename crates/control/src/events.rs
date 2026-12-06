@@ -574,6 +574,31 @@ pub fn summarize_args(tool: &str, args: &Value) -> String {
             }
             truncate(&s, 64)
         }
+        "send_signal" => {
+            let mut s = format!(
+                "signal={}",
+                args.get("signal").and_then(|v| v.as_str()).unwrap_or("?")
+            );
+            for key in ["tid", "value"] {
+                if let Some(v) = args.get(key).filter(|v| !v.is_null()) {
+                    s.push_str(&format!(" {key}={v}"));
+                }
+            }
+            truncate(&s, 64)
+        }
+        "signal_policy" => match args.get("signals").and_then(|v| v.as_array()) {
+            Some(sigs) => {
+                let names: Vec<&str> = sigs.iter().filter_map(|v| v.as_str()).collect();
+                let mut s = names.join(",");
+                for key in ["stop", "pass"] {
+                    if let Some(v) = args.get(key).and_then(|v| v.as_bool()) {
+                        s.push_str(&format!(" {key}={v}"));
+                    }
+                }
+                truncate(&s, 64)
+            }
+            None => "read".into(),
+        },
         "apply_constraint" | "record_test" | "record_trace" => truncate(
             args.get("key")
                 .or_else(|| args.get("text"))

@@ -260,6 +260,8 @@ pub fn is_debugger_tool(name: &str) -> bool {
             | "get_regs"
             | "set_regs"
             | "force_return"
+            | "signal_policy"
+            | "send_signal"
             | "maps"
             | "evaluate"
             | "runtime_info"
@@ -401,11 +403,11 @@ pub fn tool_schemas() -> Value {
         },
         {
             "name": "detach",
-            "description": "Detach from the live target (restores soft-BP bytes) and clear the session so launch can run again. Every thread takes the signal held for its next resume with it, as continue would deliver it: at a kind=signal stop (a SIGSEGV too) the target receives that signal unless signal says otherwise: a SIGSEGV kills it even with rip moved past the fault. signal acts on the current thread only; other threads keep their own held signals.",
+            "description": "Detach from the live target (restores soft-BP bytes) and clear the session so launch can run again. Every thread takes the signal held for its next resume with it, as continue would deliver it (signal_policy pass=false signals are dropped, a SIGTRAP the program sent is delivered): at a kind=signal stop (a SIGSEGV too) the target receives that signal unless signal says otherwise: a SIGSEGV kills it even with rip moved past the fault. signal acts on the current thread only; other threads keep their own held signals.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "signal": { "type": "string", "description": "As for continue, for the current thread's pending signal: \"deliver\" (default) passes it to the target as it detaches; \"suppress\" drops it (move rip past a faulting instruction first, set_regs, or it faults again untraced and the process dies); a signal name (\"SIGTERM\") delivers that signal instead, as SI_USER from Petard's pid. The result then has signal_action. Fails when the current thread has no pending signal." }
+                    "signal": { "type": "string", "description": "As for continue, for the current thread's pending signal. Absent: signal_policy decides; \"deliver\" passes it to the target as it detaches, a pass=false one too; \"suppress\" drops it (move rip past a faulting instruction first, set_regs, or it faults again untraced and the process dies); a signal name (\"SIGTERM\") delivers that signal instead, as SI_USER from Petard's pid. The result then has signal_action. Fails when the current thread has no pending signal." }
                 }
             }
         },
@@ -426,7 +428,7 @@ pub fn tool_schemas() -> Value {
                         "maximum": 600000,
                         "description": "Stop the target and return kind=timeout after this many milliseconds. Absent: no timeout."
                     },
-                    "signal": { "type": "string", "description": "What to do with the signal the current thread stopped on (stop_reason kind=signal, except SIGTRAP, which is the debugger's and never delivered):\"deliver\" (default) passes it to the target; \"suppress\" drops it; a signal name (\"SIGTERM\") delivers that signal instead, as SI_USER from Petard's pid. Suppressing a fault without moving rip past the faulting instruction (set_regs) faults again. A dropped or replaced SIGSEGV/SIGBUS/SIGILL/SIGFPE/SIGABRT is recorded on the IR process node (signal_events). Fails when the current thread has no pending signal." }
+                    "signal": { "type": "string", "description": "What to do with the signal the current thread stopped on (stop_reason kind=signal; a SIGTRAP only when the program sent it, SI_USER/SI_TKILL/SI_QUEUE, never a breakpoint's or step's). Absent: signal_policy decides (delivered, or dropped for a pass=false signal). \"deliver\" passes it to the target, a pass=false one too; \"suppress\" drops it; a signal name (\"SIGTERM\") delivers that signal instead, as SI_USER from Petard's pid. Suppressing a fault without moving rip past the faulting instruction (set_regs) faults again. A dropped or replaced SIGSEGV/SIGBUS/SIGILL/SIGFPE/SIGABRT is recorded on the IR process node (signal_events). Fails when the current thread has no pending signal." }
                 }
             }
         },
@@ -436,7 +438,7 @@ pub fn tool_schemas() -> Value {
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "signal": { "type": "string", "description": "What to do with the signal the current thread stopped on (stop_reason kind=signal, except SIGTRAP, which is the debugger's and never delivered):\"deliver\" (default) passes it to the target; \"suppress\" drops it; a signal name (\"SIGTERM\") delivers that signal instead, as SI_USER from Petard's pid. Suppressing a fault without moving rip past the faulting instruction (set_regs) faults again. A dropped or replaced SIGSEGV/SIGBUS/SIGILL/SIGFPE/SIGABRT is recorded on the IR process node (signal_events). Fails when the current thread has no pending signal." }
+                    "signal": { "type": "string", "description": "What to do with the signal the current thread stopped on (stop_reason kind=signal; a SIGTRAP only when the program sent it, SI_USER/SI_TKILL/SI_QUEUE, never a breakpoint's or step's). Absent: signal_policy decides (delivered, or dropped for a pass=false signal). \"deliver\" passes it to the target, a pass=false one too; \"suppress\" drops it; a signal name (\"SIGTERM\") delivers that signal instead, as SI_USER from Petard's pid. Suppressing a fault without moving rip past the faulting instruction (set_regs) faults again. A dropped or replaced SIGSEGV/SIGBUS/SIGILL/SIGFPE/SIGABRT is recorded on the IR process node (signal_events). Fails when the current thread has no pending signal." }
                 }
             }
         },
@@ -446,8 +448,33 @@ pub fn tool_schemas() -> Value {
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "signal": { "type": "string", "description": "What to do with the signal the current thread stopped on (stop_reason kind=signal, except SIGTRAP, which is the debugger's and never delivered):\"deliver\" (default) passes it to the target; \"suppress\" drops it; a signal name (\"SIGTERM\") delivers that signal instead, as SI_USER from Petard's pid. Suppressing a fault without moving rip past the faulting instruction (set_regs) faults again. A dropped or replaced SIGSEGV/SIGBUS/SIGILL/SIGFPE/SIGABRT is recorded on the IR process node (signal_events). Fails when the current thread has no pending signal." }
+                    "signal": { "type": "string", "description": "What to do with the signal the current thread stopped on (stop_reason kind=signal; a SIGTRAP only when the program sent it, SI_USER/SI_TKILL/SI_QUEUE, never a breakpoint's or step's). Absent: signal_policy decides (delivered, or dropped for a pass=false signal). \"deliver\" passes it to the target, a pass=false one too; \"suppress\" drops it; a signal name (\"SIGTERM\") delivers that signal instead, as SI_USER from Petard's pid. Suppressing a fault without moving rip past the faulting instruction (set_regs) faults again. A dropped or replaced SIGSEGV/SIGBUS/SIGILL/SIGFPE/SIGABRT is recorded on the IR process node (signal_events). Fails when the current thread has no pending signal." }
                 }
+            }
+        },
+        {
+            "name": "signal_policy",
+            "description": "Read or change which signals stop continue and which reach the target, for the active target (gdb handle). No arguments: read only. Returns table [{signal, signo, stop, pass, default, fixed?, note?}] for every signal and changes {SIG: {stop, pass}} (the differences from the defaults, also kept on the IR process node as signal_policy; each change is appended to signal_events). Defaults: every signal stops and is delivered, except SIGCHLD, SIGWINCH, SIGURG, SIGALRM, SIGPROF, SIGVTALRM, SIGIO and SIGPWR, which pass through without a stop. stop=false: passed through (pass=true) or dropped (pass=false) without a stop. stop=true: reported as kind=signal; the next resume delivers it (pass=true) or drops it (pass=false); continue/detach {signal} overrides that for the reported stop (\"deliver\" delivers a pass=false one). SIGKILL, SIGSTOP and SIGTRAP cannot be changed (SIGTRAP is the debugger's own; a SIGTRAP the program sends itself is always reported and delivered). A fault (SIGSEGV, SIGBUS, SIGILL, SIGFPE) cannot be both stop=false and pass=false. A new launch or attach starts from the defaults.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "signals": { "type": "array", "items": { "type": "string" }, "description": "Signal names (\"SIGALRM\", \"PIPE\") to change; all are checked before any is changed." },
+                    "stop": { "type": "boolean", "description": "Stop continue and report the signal (kind=signal)." },
+                    "pass": { "type": "boolean", "description": "Deliver the signal to the target on resume; false drops it." }
+                }
+            }
+        },
+        {
+            "name": "send_signal",
+            "description": "Queue a signal for the stopped target, sent from Petard's pid (SIGUSR1 to dump state, SIGTERM to exercise shutdown, SIGINT to a REPL). Nothing runs: the next continue sees it as signal_policy says; a stop signal is reported first as kind=signal with siginfo.sender_pid = Petard's pid, then continue delivers it (or continue {signal: \"suppress\"} drops it). Without tid it is process-directed (kill, SI_USER): any thread not blocking it takes it, and the stop names that thread. With tid it goes to that thread (tgkill, SI_TKILL). With value it is queued with SI_QUEUE and that si_value (rt_tgsigqueueinfo / rt_sigqueueinfo). SIGSTOP is refused (use stop) and SIGKILL too (it ends the target at once with nothing to report: use reset). Returns {queued, status (\"queued; delivered on next continue\", or why not), next, signal, tid, directed (thread|process), code_name, sender_pid, value, blocked (the target's signal mask holds it pending), policy {stop, pass}}. Recorded in signal_events on the IR process node.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "signal": { "type": "string", "description": "Signal name (\"SIGUSR1\", \"TERM\")." },
+                    "tid": { "type": "integer", "description": "A thread of the target (list_threads). Absent: the process." },
+                    "value": { "type": "integer", "description": "si_value (sigqueue): the signal is sent with SI_QUEUE. A negative value is sent as its 64-bit two's complement." }
+                },
+                "required": ["signal"]
             }
         },
         {
@@ -1111,6 +1138,52 @@ pub(crate) async fn call_tool_with_meta(
                     app.session.step_over()
                 };
                 with_signal_action(&mut app.session, out, applied)
+            }
+            "signal_policy" => {
+                let sigs = match args.get("signals") {
+                    None | Some(Value::Null) => Vec::new(),
+                    Some(Value::Array(names)) => names
+                        .iter()
+                        .map(|n| match n.as_str() {
+                            Some(s) => crate::siginfo::parse_signal_name(s),
+                            None => Err(anyhow::anyhow!("signals must be signal names, got {n}")),
+                        })
+                        .collect::<Result<Vec<_>>>()?,
+                    Some(Value::String(s)) => vec![crate::siginfo::parse_signal_name(s)?],
+                    Some(v) => anyhow::bail!("signals must be an array of signal names, got {v}"),
+                };
+                let flag = |key: &str| match args.get(key) {
+                    None | Some(Value::Null) => Ok(None),
+                    Some(Value::Bool(b)) => Ok(Some(*b)),
+                    Some(v) => Err(anyhow::anyhow!("{key} must be true or false, got {v}")),
+                };
+                let (stop, pass) = (flag("stop")?, flag("pass")?);
+                app.session.signal_policy(&sigs, stop, pass)
+            }
+            "send_signal" => {
+                let sig = match args.get("signal") {
+                    Some(Value::String(s)) => crate::siginfo::parse_signal_name(s)?,
+                    _ => anyhow::bail!("signal required: a signal name (\"SIGUSR1\")"),
+                };
+                let tid = match args.get("tid") {
+                    None | Some(Value::Null) => None,
+                    Some(v) => Some(
+                        v.as_i64()
+                            .and_then(|t| i32::try_from(t).ok())
+                            .filter(|t| *t > 0)
+                            .ok_or_else(|| anyhow::anyhow!("tid must be a thread id, got {v}"))?,
+                    ),
+                };
+                let value = match args.get("value") {
+                    None | Some(Value::Null) => None,
+                    Some(v) => Some(
+                        v.as_i64()
+                            .map(|n| n as u64)
+                            .or_else(|| v.as_u64())
+                            .ok_or_else(|| anyhow::anyhow!("value must be an integer, got {v}"))?,
+                    ),
+                };
+                app.session.send_signal(sig, tid, value)
             }
             "read_memory" => {
                 let addr = app.session.resolve_addr(args.get("addr").unwrap_or(&Value::Null))?;

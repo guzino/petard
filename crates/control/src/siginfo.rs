@@ -58,6 +58,15 @@ impl SigInfo {
         si
     }
 
+    /// `signo` queued by `sigqueue` from `pid`/`uid` with `value` (`si_code = SI_QUEUE`),
+    /// the form `send_signal {value}` sends with `rt_tgsigqueueinfo`.
+    pub fn queued(signo: i32, pid: i32, uid: u32, value: u64) -> Self {
+        let mut si = Self::sent_by(signo, pid, uid);
+        si.write_i32(CODE, libc::SI_QUEUE);
+        si.0[UNION + 8..UNION + 16].copy_from_slice(&value.to_ne_bytes());
+        si
+    }
+
     pub fn raw(&self) -> libc::siginfo_t {
         // SAFETY: SIZE bytes of a siginfo_t; any bit pattern is a valid siginfo_t.
         unsafe { std::ptr::read_unaligned(self.0.as_ptr().cast::<libc::siginfo_t>()) }
@@ -276,20 +285,49 @@ pub fn is_fatal_fault(signo: i32) -> bool {
     )
 }
 
-/// What `continue` / `step` do with the current thread's pending signal.
+/// A SIGTRAP a process sent (`raise`, `kill`, `tgkill`, `sigqueue`: `SI_USER`,
+/// `SI_TKILL`, `SI_QUEUE`), the target's own signal (#489). Every other SIGTRAP is the
+/// debugger's: an `int3` (`SI_KERNEL`), a hardware breakpoint or watchpoint, a
+/// single-step, a ptrace notification. Without a siginfo it is not a sent one.
+pub fn is_sent_trap(si: Option<SigInfo>) -> bool {
+    si.is_some_and(|si| {
+        si.signo() == libc::SIGTRAP
+            && matches!(si.code(), libc::SI_USER | libc::SI_TKILL | libc::SI_QUEUE)
+    })
+}
+
+/// A signal by name, with or without the `SIG` prefix, in any case (`"SIGUSR1"`,
+/// `"usr1"`). Real-time signals have no name here.
+pub fn parse_signal_name(s: &str) -> Result<Signal> {
+    let upper = s.trim().to_ascii_uppercase();
+    let name = if upper.starts_with("SIG") {
+        upper
+    } else {
+        format!("SIG{upper}")
+    };
+    name.parse()
+        .map_err(|_| anyhow!("unknown signal name {s:?} (SIGUSR1, SIGALRM, ...)"))
+}
+
+/// What `continue` / `step` / `detach` do with the current thread's pending signal.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum SignalAction {
+    /// No `signal` given: the target's `signal_policy` decides (delivered unless the
+    /// signal is `pass: false` there).
     #[default]
+    Policy,
+    /// `"deliver"`: delivered, also when the policy says `pass: false`.
     Deliver,
     Suppress,
     Replace(Signal),
 }
 
 impl SignalAction {
-    /// `"deliver"` (default), `"suppress"`, or a signal name (`"SIGTERM"`, `"TERM"`).
+    /// `"deliver"`, `"suppress"`, or a signal name (`"SIGTERM"`, `"TERM"`); absent is
+    /// `Policy`.
     pub fn parse(v: Option<&Value>) -> Result<Self> {
         let s = match v {
-            None | Some(Value::Null) => return Ok(Self::Deliver),
+            None | Some(Value::Null) => return Ok(Self::Policy),
             Some(Value::String(s)) => s.trim(),
             Some(other) => {
                 bail!("signal must be \"deliver\", \"suppress\" or a signal name, got {other}")
@@ -383,11 +421,40 @@ mod tests {
         let j = queued.to_json();
         assert_eq!(j["sender_pid"], 5);
         assert_eq!(j["value"], 42);
+        let j = SigInfo::queued(libc::SIGUSR1, 5, 6, 0x1_0000_0007).to_json();
+        assert_eq!(j["code_name"], "SI_QUEUE");
+        assert_eq!(j["sender_pid"], 5);
+        assert_eq!(j["value"], 0x1_0000_0007u64);
+    }
+
+    #[test]
+    fn only_traps_a_process_sent_are_the_targets() {
+        let sent = |code| {
+            let mut si = SigInfo::sent_by(libc::SIGTRAP, 1, 0);
+            si.write_i32(CODE, code);
+            Some(si)
+        };
+        for code in [libc::SI_USER, libc::SI_TKILL, libc::SI_QUEUE] {
+            assert!(is_sent_trap(sent(code)), "{code}");
+        }
+        // int3, TRAP_BRKPT, TRAP_TRACE, TRAP_HWBKPT, a ptrace notification.
+        for code in [libc::SI_KERNEL, 1, 2, 4, libc::SIGTRAP | 0x80] {
+            assert!(!is_sent_trap(sent(code)), "{code}");
+        }
+        assert!(!is_sent_trap(None));
+        assert!(!is_sent_trap(Some(SigInfo::sent_by(libc::SIGUSR1, 1, 0))));
+        assert_eq!(parse_signal_name("alrm").unwrap(), Signal::SIGALRM);
+        assert_eq!(parse_signal_name(" SIGPIPE ").unwrap(), Signal::SIGPIPE);
+        assert!(parse_signal_name("SIGNOPE").is_err());
     }
 
     #[test]
     fn signal_argument_parses_actions_and_names() {
-        assert_eq!(SignalAction::parse(None).unwrap(), SignalAction::Deliver);
+        assert_eq!(SignalAction::parse(None).unwrap(), SignalAction::Policy);
+        assert_eq!(
+            SignalAction::parse(Some(&json!("deliver"))).unwrap(),
+            SignalAction::Deliver
+        );
         assert_eq!(
             SignalAction::parse(Some(&json!("suppress"))).unwrap(),
             SignalAction::Suppress

@@ -10,7 +10,7 @@ use crate::siginfo::{self, SigInfo, SignalAction};
 use crate::symbols::{CfaReg, Location, Resolver, ScalarKind, SymbolCache};
 use crate::syscalls::{self, Abi, SysRegs, SyscallCall};
 use crate::target_output::OutputCapture;
-use crate::threads::{self, Tasks};
+use crate::threads::{self, SignalPolicy, Tasks};
 use anyhow::{anyhow, bail, Context, Result};
 use nix::errno::Errno;
 use nix::sys::ptrace;
@@ -148,6 +148,8 @@ pub struct AppliedSignal {
     tid: i32,
     /// The signal that was pending, and its siginfo when it was replaced.
     pending: Signal,
+    /// It was withheld by the signal policy (`pass: false`), not set to be delivered.
+    withheld: bool,
     original: Option<SigInfo>,
     /// `Task::resumes` when it was applied.
     resumes: u64,
@@ -543,9 +545,13 @@ struct TargetSlot {
     aslr_disabled: Option<bool>,
     /// `force_return` calls on this target (#481), kept on the IR process node as evidence.
     forced_returns: Vec<Value>,
-    /// Fatal signals the agent suppressed or replaced (`continue {signal}`), kept as
-    /// evidence on the IR process node.
+    /// Fatal signals the agent suppressed or replaced (`continue {signal}`), changes of
+    /// `signal_policy` and signals sent with `send_signal` (#489), kept as evidence on
+    /// the IR process node.
     signal_events: Vec<Value>,
+    /// Which signals stop `continue` and which are delivered (`signal_policy`, #489).
+    /// Every launch or attach starts from the defaults.
+    signal_policy: SignalPolicy,
 }
 
 impl TargetSlot {
@@ -1152,6 +1158,7 @@ impl DebugSession {
                 aslr_disabled,
                 forced_returns: Vec::new(),
                 signal_events: Vec::new(),
+                signal_policy: SignalPolicy::default(),
             },
         );
         self.last_output = Some((raw, output));
@@ -1388,6 +1395,7 @@ impl DebugSession {
                 aslr_disabled,
                 forced_returns: Vec::new(),
                 signal_events: Vec::new(),
+                signal_policy: SignalPolicy::default(),
             },
         );
         self.active_pid = Some(pid);
@@ -1483,7 +1491,19 @@ impl DebugSession {
                 // taken before its attach SIGSTOP, #588), or that of a signal stop it is
                 // in but has not reported (#613), goes with the detach, as it would
                 // have with that resume: a detach must not lose the target's signals.
-                let held = |tid: i32| slot.tasks.get(tid).and_then(|t| t.signal_on_release());
+                // The signal policy applies as on a resume: `pass: false` drops one, and
+                // a SIGTRAP the program sent is delivered (#489).
+                let policy = &slot.signal_policy;
+                let held = |tid: i32| {
+                    let t = slot.tasks.get(tid)?;
+                    let sig = t.signal_on_release(policy)?;
+                    let si = [t.held_siginfo, t.siginfo]
+                        .into_iter()
+                        .flatten()
+                        .find(|si| si.signo() == sig as i32);
+                    restore_siginfo(tid, sig, si);
+                    Some(sig)
+                };
                 for tid in slot.tasks.tids() {
                     if tid != pid && !still_running.contains(&tid) {
                         let _ = ptrace::detach(Pid::from_raw(tid), held(tid));
@@ -2190,14 +2210,17 @@ impl DebugSession {
         })
     }
 
-    /// `continue` / `step` with `signal`: before the resume, drop the current thread's
-    /// pending signal or replace it with `SI_USER` `new` from Petard's pid. Applies to
-    /// any signal stop except SIGTRAP, which is the debugger's and never pending. A
+    /// `continue` / `step` / `detach` with `signal`: before the resume, drop the current
+    /// thread's pending signal or replace it with `SI_USER` `new` from Petard's pid, or
+    /// (`"deliver"`) deliver one the signal policy withholds (`pass: false`): an explicit
+    /// action wins over the policy. Applies to any signal stop except a SIGTRAP of the
+    /// debugger's own (a SIGTRAP the program sent is pending like any signal, #489). A
     /// dropped or replaced fatal signal is recorded on the IR process node. Returns what
-    /// was done, for `settle_signal_action` once the resume returns.
+    /// was done, for `undo_signal_action` should the resume fail.
     pub fn apply_signal_action(&mut self, action: SignalAction) -> Result<Option<AppliedSignal>> {
         let replacement = match action {
-            SignalAction::Deliver => return Ok(None),
+            SignalAction::Policy => return Ok(None),
+            SignalAction::Deliver => None,
             SignalAction::Suppress => None,
             SignalAction::Replace(new) => Some(new),
         };
@@ -2208,14 +2231,45 @@ impl DebugSession {
             .tasks
             .get(tid)
             .ok_or_else(|| anyhow!("unknown thread {tid}"))?;
-        let Some(pending) = task.deliver else {
+        let withheld = task.deliver.is_none() && task.withheld.is_some();
+        if action == SignalAction::Deliver && !withheld {
+            // Delivered anyway, as without `signal`.
+            return Ok(None);
+        }
+        let Some(pending) = task.deliver.or(task.withheld) else {
             bail!(
                 "thread {tid} has no pending signal: `signal` applies to the signal stop \
-                 just reported on the current thread (not SIGTRAP, which is never delivered)"
+                 just reported on the current thread (not a SIGTRAP of the debugger's own, \
+                 which is never delivered)"
             );
         };
         let si = task.siginfo.filter(|si| si.signo() == pending as i32);
         let (fault_pc, resumes) = (task.signal_pc, task.resumes);
+        if action == SignalAction::Deliver {
+            if let Some(t) = self.active_slot_mut()?.tasks.get_mut(tid) {
+                t.withheld = None;
+                t.deliver = Some(pending);
+            }
+            let event = serde_json::json!({
+                "kind": "signal_delivered",
+                "tid": tid,
+                "signo": pending as i32,
+                "signal": pending.as_str(),
+                "code": si.map(|si| si.code()),
+                "code_name": si.and_then(|si| siginfo::code_name(si.signo(), si.code())),
+                "policy_pass": false,
+            });
+            return Ok(Some(AppliedSignal {
+                pid: self.require_live_pid()?.as_raw(),
+                tid,
+                pending,
+                withheld,
+                original: None,
+                resumes,
+                recorded: false,
+                event,
+            }));
+        }
         let tp = Pid::from_raw(tid);
         if let Some(new) = replacement {
             // SAFETY: getuid cannot fail.
@@ -2230,6 +2284,7 @@ impl DebugSession {
         }
         if let Some(t) = self.active_slot_mut()?.tasks.get_mut(tid) {
             t.deliver = replacement;
+            t.withheld = None;
         }
         let pc = get_user_regs(tp)
             .ok()
@@ -2258,6 +2313,7 @@ impl DebugSession {
             pid: self.require_live_pid()?.as_raw(),
             tid,
             pending,
+            withheld,
             original: si.filter(|_| replacement.is_some()),
             resumes,
             recorded,
@@ -2279,7 +2335,12 @@ impl DebugSession {
         else {
             return;
         };
-        task.deliver = Some(applied.pending);
+        if applied.withheld {
+            task.deliver = None;
+            task.withheld = Some(applied.pending);
+        } else {
+            task.deliver = Some(applied.pending);
+        }
         if let Some(original) = applied.original {
             let _ = ptrace::setsiginfo(Pid::from_raw(applied.tid), &original.raw());
         }
@@ -2287,6 +2348,217 @@ impl DebugSession {
             slot.signal_events.pop();
             self.ir_set_process(applied.pid, "stopped", "sync_process");
         }
+    }
+
+    /// `signal_policy` (#489): read the active target's stop/pass table, or change
+    /// `stop` and/or `pass` for `sigs` (all or nothing). A change is appended to
+    /// `signal_events` and the table's differences from the defaults are kept as
+    /// `signal_policy` on the IR process node. Returns the full table.
+    pub fn signal_policy(
+        &mut self,
+        sigs: &[Signal],
+        stop: Option<bool>,
+        pass: Option<bool>,
+    ) -> Result<Value> {
+        let pid = self.require_live_pid()?.as_raw();
+        let read_only = sigs.is_empty() && stop.is_none() && pass.is_none();
+        let mut changed = Vec::new();
+        if !read_only {
+            if sigs.is_empty() {
+                bail!("signals is required to change stop or pass (no arguments reads the table)");
+            }
+            let slot = self.active_slot_mut()?;
+            for (sig, d) in slot.signal_policy.set(sigs, stop, pass)? {
+                changed.push(serde_json::json!({
+                    "signal": sig.as_str(),
+                    "signo": sig as i32,
+                    "stop": d.stop,
+                    "pass": d.pass,
+                }));
+            }
+            let mut event = serde_json::json!({
+                "kind": "signal_policy",
+                "signals": sigs.iter().map(|s| s.as_str()).collect::<Vec<_>>(),
+            });
+            if let Some(stop) = stop {
+                event["stop"] = serde_json::json!(stop);
+            }
+            if let Some(pass) = pass {
+                event["pass"] = serde_json::json!(pass);
+            }
+            slot.signal_events.push(event);
+            self.sync_ir_process("stopped");
+        }
+        let slot = self.active_slot()?;
+        let mut out = serde_json::json!({
+            "ok": true,
+            "pid": pid,
+            "changes": slot.signal_policy.changes(),
+            "table": slot.signal_policy.table(),
+        });
+        if !read_only {
+            out["changed"] = Value::Array(changed);
+        }
+        Ok(out)
+    }
+
+    /// `send_signal` (#489): queue `sig` for the stopped target, from Petard's pid: to
+    /// thread `tid` (`tgkill`), else to the process (`kill`, any thread not blocking it
+    /// takes it). With `value` it is queued with `SI_QUEUE` and that `si_value`
+    /// (`rt_tgsigqueueinfo` / `rt_sigqueueinfo`). Nothing runs: the next `continue`
+    /// sees it, as the signal policy says (a `stop` signal is reported first). SIGSTOP
+    /// is refused (it would confuse the interrupt gate's stale-SIGSTOP accounting), and
+    /// so is SIGKILL (it ends the target at once, with no stop to report: that is
+    /// `reset`). Recorded in `signal_events` on the IR process node.
+    pub fn send_signal(
+        &mut self,
+        sig: Signal,
+        tid: Option<i32>,
+        value: Option<u64>,
+    ) -> Result<Value> {
+        match sig {
+            Signal::SIGSTOP => bail!(
+                "SIGSTOP is refused: it is Petard's own stop signal (use stop to interrupt a \
+                 running target)"
+            ),
+            Signal::SIGKILL => bail!(
+                "SIGKILL is refused: it ends the target at once, with no stop to report or \
+                 continue to deliver it. Use reset to kill the target and clear the session"
+            ),
+            _ => {}
+        }
+        let pid = self.require_live_pid()?.as_raw();
+        let slot = self.active_slot()?;
+        if slot.timeout_stop_unanswered || !slot.tasks.all_stopped() {
+            bail!(
+                "the target is still running (a continue timed out before it stopped): collect \
+                 the stop with stop or continue {{timeout_ms}} first"
+            );
+        }
+        if let Some(t) = tid {
+            match slot.tasks.get(t) {
+                None => bail!(
+                    "thread {t} is not a thread of target {pid}: pass a tid from list_threads"
+                ),
+                Some(task) if task.exit_seen => {
+                    bail!("thread {t} is exiting and can take no signal")
+                }
+                Some(_) => {}
+            }
+        }
+        let policy = slot.signal_policy.get(sig);
+        let me = std::process::id() as i32;
+        // SAFETY: getuid cannot fail.
+        let uid = unsafe { libc::getuid() };
+        let signo = sig as i32;
+        let info = value.map(|v| SigInfo::queued(signo, me, uid, v).raw());
+        // SAFETY: plain integers, and `info` outlives the call.
+        let rc = unsafe {
+            match (tid, &info) {
+                (Some(t), None) => libc::syscall(libc::SYS_tgkill, pid, t, signo),
+                (None, None) => libc::kill(pid, signo) as libc::c_long,
+                (Some(t), Some(info)) => libc::syscall(
+                    libc::SYS_rt_tgsigqueueinfo,
+                    pid,
+                    t,
+                    signo,
+                    info as *const libc::siginfo_t,
+                ),
+                (None, Some(info)) => libc::syscall(
+                    libc::SYS_rt_sigqueueinfo,
+                    pid,
+                    signo,
+                    info as *const libc::siginfo_t,
+                ),
+            }
+        };
+        if rc != 0 {
+            let e = Errno::last();
+            bail!("sending {} to {}: {e}", sig.as_str(), tid.unwrap_or(pid));
+        }
+        if sig == Signal::SIGCONT {
+            // Generating SIGCONT discards every pending stop signal, our own SIGSTOPs
+            // among them: no task waits for one that will never come.
+            let slot = self.active_slot_mut()?;
+            for t in slot.tasks.tids() {
+                if let Some(task) = slot.tasks.get_mut(t) {
+                    if task.sigstop_pending && !sigstop_pending(t) {
+                        task.sigstop_pending = false;
+                    }
+                }
+            }
+        }
+        let code_name = match (tid, value) {
+            (_, Some(_)) => "SI_QUEUE",
+            (Some(_), None) => "SI_TKILL",
+            (None, None) => "SI_USER",
+        };
+        let blocked = match tid {
+            Some(t) => signal_blocked(t, signo),
+            None => {
+                let tasks = &self.active_slot()?.tasks;
+                tasks
+                    .tids()
+                    .into_iter()
+                    .filter(|t| tasks.get(*t).is_some_and(|x| !x.exit_seen))
+                    .all(|t| signal_blocked(t, signo))
+            }
+        };
+        let (status, next) = match (policy.stop, policy.pass) {
+            _ if blocked => (
+                "queued; blocked by the target's signal mask",
+                "it stays pending until the target unblocks it (sigprocmask), then a continue \
+                 sees it",
+            ),
+            (true, true) => (
+                "queued; delivered on next continue",
+                "the next continue stops with kind=signal (siginfo.sender_pid = Petard's pid); \
+                 continue again to deliver it to the target, or continue {signal: \"suppress\"} \
+                 to drop it",
+            ),
+            (false, true) => (
+                "queued; delivered on next continue",
+                "signal_policy stop=false: the next continue delivers it without a stop",
+            ),
+            (true, false) => (
+                "queued; dropped on next continue (signal_policy pass=false)",
+                "the next continue stops with kind=signal; the resume after drops it unless \
+                 continue {signal: \"deliver\"}",
+            ),
+            (false, false) => (
+                "queued; dropped on next continue (signal_policy pass=false)",
+                "signal_policy stop=false pass=false: the target never sees it",
+            ),
+        };
+        let mut event = serde_json::json!({
+            "kind": "signal_sent",
+            "signal": sig.as_str(),
+            "signo": signo,
+            "tid": tid,
+            "code_name": code_name,
+            "sender_pid": me,
+        });
+        if let Some(v) = value {
+            event["value"] = serde_json::json!(v);
+        }
+        self.active_slot_mut()?.signal_events.push(event);
+        self.sync_ir_process("stopped");
+        Ok(serde_json::json!({
+            "ok": true,
+            "queued": true,
+            "status": status,
+            "next": next,
+            "pid": pid,
+            "signal": sig.as_str(),
+            "signo": signo,
+            "tid": tid,
+            "directed": if tid.is_some() { "thread" } else { "process" },
+            "code_name": code_name,
+            "sender_pid": me,
+            "value": value,
+            "blocked": blocked,
+            "policy": { "stop": policy.stop, "pass": policy.pass },
+        }))
     }
 
     /// Phase 0 naive step_over: single-step (no call-skip yet).
@@ -4648,7 +4920,9 @@ impl DebugSession {
             if dr6 & bit == 0 || poke_debug_reg(tp, 6, dr6 & !bit).is_err() {
                 continue;
             }
-            if (dr6 & !bit) & 0xF == 0 && !is_int3_trap(tp) {
+            // A SIGTRAP the program sent is its own (#489): its stop stays.
+            let sent = siginfo::is_sent_trap(task.held_siginfo);
+            if (dr6 & !bit) & 0xF == 0 && !is_int3_trap(tp) && !sent {
                 task.held = None;
                 task.held_siginfo = None;
                 dropped.push(tid);
@@ -4920,8 +5194,8 @@ impl DebugSession {
 
     /// Upsert the IR process node for `pid`, keeping what `launch` recorded on it
     /// (`env_defaults`, `aslr_disabled`), the exiting stop's `final_state` and the
-    /// `forced_returns` and `signal_events` events, so the evidence survives later state
-    /// changes.
+    /// `forced_returns` and `signal_events` events and the `signal_policy` changes, so
+    /// the evidence survives later state changes.
     fn ir_set_process(&mut self, pid: i32, state: &str, source: &str) -> String {
         let (binary, args, env_defaults, aslr_disabled, final_state, forced_returns, signal_events) =
             self.targets
@@ -4939,8 +5213,16 @@ impl DebugSession {
                     )
                 })
                 .unwrap_or_default();
+        let policy_changes = self
+            .targets
+            .get(&pid)
+            .map(|t| t.signal_policy.changes())
+            .filter(|c| c.as_object().is_some_and(|o| !o.is_empty()));
         let process_id = self.ir.set_process(pid, &binary, &args, state, source);
         if let Some(node) = self.ir.nodes.get_mut(&process_id) {
+            if let Some(changes) = policy_changes {
+                node.props.insert("signal_policy".into(), changes);
+            }
             if !env_defaults.is_empty() {
                 node.props
                     .insert("env_defaults".into(), serde_json::json!(env_defaults));
@@ -5142,12 +5424,24 @@ impl DebugSession {
                 Some(d) if threads::is_fault(d) => None,
                 _ => t.deliver.take(),
             });
+        let policy = self.active_slot()?.signal_policy.clone();
+        let siginfo_of = |tid: i32| {
+            ptrace::getsiginfo(Pid::from_raw(tid))
+                .ok()
+                .map(SigInfo::from)
+        };
         let (mut end, mut watch_hit) = self.step_off_once(tid, addr)?;
         for _ in 0..8 {
             let StepEnd::Stopped(stepped, status @ WaitStatus::Stopped(_, sig)) = end else {
                 break;
             };
-            if sig == Signal::SIGTRAP || stepped != tid {
+            if stepped != tid {
+                break;
+            }
+            // The step's own trap ends it; a SIGTRAP the program sent (#489) is a sent
+            // signal like any other.
+            let si = siginfo_of(tid);
+            if sig == Signal::SIGTRAP && !siginfo::is_sent_trap(si) {
                 break;
             }
             // Retry only while the instruction has not run. A signal the instruction
@@ -5161,9 +5455,11 @@ impl DebugSession {
             let Some(t) = self.active_slot_mut()?.tasks.get_mut(tid) else {
                 break;
             };
-            if threads::report_during_step_off(sig) && t.held.is_none() {
+            if threads::report_during_step_off(sig, si, &policy) && t.held.is_none() {
                 t.hold(status);
-            } else if threads::pass_silently(sig) && later.is_none() {
+            } else if !policy.stops(sig) && !policy.passes(sig) && !threads::is_fault(sig) {
+                // Dropped (`pass: false`), as a `continue` drops it.
+            } else if !policy.stops(sig) && later.is_none() {
                 later = Some(sig);
             } else {
                 // A fault from the instruction itself would recur on every retry.
@@ -5196,10 +5492,13 @@ impl DebugSession {
             WaitStatus::Stopped(_, sig) => {
                 // A signal raised by the stepped instruction itself: a sent one is
                 // reported, anything else is delivered on resume.
+                let si = siginfo_of(tid);
                 if let Some(t) = self.active_slot_mut()?.tasks.get_mut(tid) {
-                    if threads::report_during_step_off(sig) && t.held.is_none() {
+                    if threads::report_during_step_off(sig, si, &policy) && t.held.is_none() {
                         t.hold(status);
-                    } else if let Some(d) = threads::deliverable(sig) {
+                    } else if let Some(d) =
+                        threads::deliverable(sig, si).filter(|&d| policy.passes(d))
+                    {
                         if let Some(prev) = later.replace(d) {
                             tracing::warn!(
                                 ?prev,
@@ -5482,10 +5781,14 @@ impl DebugSession {
                 .ok_or_else(|| anyhow!("unknown thread {tid}"))?;
             task.stopped = false;
             task.wchan_before_stop = None;
-            task.siginfo = None;
+            let si = task.siginfo.take();
             task.signal_pc = None;
             task.resumes += 1;
-            task.deliver.take()
+            let sig = task.take_resume_signal();
+            if let Some(sig) = sig {
+                restore_siginfo(tid, sig, si);
+            }
+            sig
         };
         match ptrace::cont(Pid::from_raw(tid), sig) {
             Ok(()) => Ok(()),
@@ -5609,9 +5912,14 @@ impl DebugSession {
                         StopDisposition::Normal => Ok(Some(TaskStop::Stopped(tid, status))),
                     };
                 }
-                if threads::pass_silently(sig) {
+                // `signal_policy` stop=false: passed through (or dropped, pass=false)
+                // without a stop. SIGTRAP always stops.
+                let policy = self.active_slot()?.signal_policy.get(sig);
+                if !policy.stop {
                     if let Some(t) = self.active_slot_mut()?.tasks.get_mut(tid) {
-                        t.deliver = Some(sig);
+                        if policy.pass {
+                            t.deliver = Some(sig);
+                        }
                     }
                     self.resume_task(tid)?;
                     return Ok(None);
@@ -5677,6 +5985,7 @@ impl DebugSession {
                         t.sigstop_pending = former.sigstop_pending;
                         t.held = None;
                         t.deliver = None;
+                        t.withheld = None;
                     }
                 }
             }
@@ -6114,10 +6423,12 @@ impl DebugSession {
         self.note_restart_block(tid);
         let deliver = self.active_slot_mut()?.tasks.get_mut(tid).and_then(|task| {
             task.wchan_before_stop = None;
-            task.siginfo = None;
+            let si = task.siginfo.take();
             task.signal_pc = None;
             task.resumes += 1;
-            task.deliver.take()
+            let sig = task.take_resume_signal()?;
+            restore_siginfo(tid, sig, si);
+            Some(sig)
         });
         let mut tid = tid;
         self.ptrace_step(tid, deliver)?;
@@ -6332,7 +6643,9 @@ impl DebugSession {
             _ => {}
         }
         let mut new_thread = false;
-        if let Some(t) = self.active_slot_mut()?.tasks.get_mut(tid) {
+        let slot = self.active_slot_mut()?;
+        let policy = &slot.signal_policy;
+        if let Some(t) = slot.tasks.get_mut(tid) {
             t.stopped = true;
             if let WaitStatus::Stopped(_, sig) = status {
                 if sig == Signal::SIGSTOP && t.sigstop_pending {
@@ -6340,8 +6653,11 @@ impl DebugSession {
                 } else if sig == Signal::SIGSTOP && t.awaiting_initial_stop {
                     t.awaiting_initial_stop = false;
                     new_thread = true;
-                } else if threads::pass_silently(sig) {
-                    t.deliver = Some(sig);
+                } else if !policy.stops(sig) {
+                    // Passed through on the next resume, or dropped (`pass: false`).
+                    if policy.passes(sig) {
+                        t.deliver = Some(sig);
+                    }
                 } else if sig != Signal::SIGSTOP && t.held.is_none() {
                     t.hold(status);
                 }
@@ -6597,9 +6913,12 @@ impl DebugSession {
         let stop_pc = get_user_regs(tp)
             .ok()
             .and_then(|r| r.get("rip").and_then(Value::as_u64));
-        if let Some(t) = self.active_slot_mut()?.tasks.get_mut(tid) {
-            if let Some(d) = threads::deliverable(sig) {
-                t.deliver = Some(d);
+        let slot = self.active_slot_mut()?;
+        let pass = slot.signal_policy.passes(sig);
+        if let Some(t) = slot.tasks.get_mut(tid) {
+            // A SIGTRAP is pending only once no breakpoint claims it (below).
+            if let Some(d) = threads::deliverable(sig, si).filter(|_| sig != Signal::SIGTRAP) {
+                t.set_pending(d, pass);
             }
             t.siginfo = si;
             t.signal_pc = stop_pc;
@@ -6699,6 +7018,14 @@ impl DebugSession {
                             self.sync_ir_breakpoints();
                         }
                     }
+                }
+            }
+            // A SIGTRAP the program sent itself (`raise`, `kill`, `sigqueue`: #489) that
+            // no breakpoint or watchpoint claimed is the target's own signal: reported as
+            // `kind: "signal"` and delivered on the next resume, to its handler.
+            if kind == "signal" && siginfo::is_sent_trap(si) {
+                if let Some(t) = self.active_slot_mut()?.tasks.get_mut(tid) {
+                    t.set_pending(sig, true);
                 }
             }
         }
@@ -7660,11 +7987,20 @@ fn disarm_debug_regs(tid: Pid) {
     let _ = poke_debug_reg(tid, 6, 0);
 }
 
-/// The SIGTRAP `tid` stopped for came from the debugger's own means: a hardware
-/// breakpoint or watchpoint, or a single step (`TRAP_HWBKPT`, `TRAP_TRACE`,
-/// `TRAP_BRKPT`). One sent by a process is the target's own and is delivered.
+/// The SIGTRAP `tid` stopped for is the debugger's, dropped when the leftover poller
+/// detaches it: anything but one a process sent, which is the target's own and is
+/// delivered as a session delivers it (`report_task_stop`, #489). The debugger's are
+/// a hardware breakpoint or watchpoint, a single step (`TRAP_HWBKPT`, `TRAP_TRACE`,
+/// `TRAP_BRKPT`), an `int3` (`SI_KERNEL`, an int3 hit before the session restored the
+/// byte), a ptrace notification, and the legacy exec SIGTRAP of a task attached in the
+/// middle of `execve` (`SI_USER` from the task itself).
 fn is_debugger_trap(tid: Pid) -> bool {
-    ptrace::getsiginfo(tid).is_ok_and(|si| matches!(si.si_code, 1 | 2 | 4))
+    !is_program_trap(tid) || is_legacy_exec_trap(tid)
+}
+
+/// `tid` is in a SIGTRAP stop that a process sent (`siginfo::is_sent_trap`).
+fn is_program_trap(tid: Pid) -> bool {
+    siginfo::is_sent_trap(ptrace::getsiginfo(tid).ok().map(SigInfo::from))
 }
 
 /// SIGSTOP queued for `tid` or its thread group (`SigPnd` / `ShdPnd` in /proc).
@@ -7680,6 +8016,34 @@ fn sigstop_pending(tid: i32) -> bool {
             u64::from_str_radix(mask.trim(), 16).ok()
         })
         .any(|mask| mask & bit != 0)
+}
+
+/// Before `tid` resumes or is detached with `sig`, whose stop had siginfo `si`: a
+/// thread no longer in that signal's delivery-stop (a step-off stepped on past it and
+/// held the stop, #489) is in the step's SIGTRAP stop, and the kernel would hand the
+/// target a made-up SI_USER siginfo from the tracer thread. Put back the one the
+/// signal was sent with (sender, code, value). In the signal's own stop, or one a
+/// replacement already set, nothing changes.
+fn restore_siginfo(tid: i32, sig: Signal, si: Option<SigInfo>) {
+    let Some(si) = si.filter(|si| si.signo() == sig as i32) else {
+        return;
+    };
+    let tp = Pid::from_raw(tid);
+    if ptrace::getsiginfo(tp).is_ok_and(|now| now.si_signo != sig as i32) {
+        if let Err(e) = ptrace::setsiginfo(tp, &si.raw()) {
+            tracing::debug!(tid, %e, "PTRACE_SETSIGINFO for a held signal");
+        }
+    }
+}
+
+/// `signo` is in `tid`'s blocked mask (`SigBlk` in /proc): sent to it, it stays pending.
+fn signal_blocked(tid: i32, signo: i32) -> bool {
+    let bit = 1u64 << (signo - 1);
+    fs::read_to_string(format!("/proc/{tid}/status"))
+        .unwrap_or_default()
+        .lines()
+        .find_map(|l| u64::from_str_radix(l.strip_prefix("SigBlk:")?.trim(), 16).ok())
+        .is_some_and(|mask| mask & bit != 0)
 }
 
 /// Reap a SIGKILLed tracee so it does not linger as a zombie in `ps`: its final
@@ -7841,6 +8205,9 @@ fn pass_to_attach_stop(tid: Pid, found: &mut AttachStop) -> Result<AttachWait> {
             WaitStatus::Stopped(_, Signal::SIGTRAP) => {
                 if is_legacy_exec_trap(tid) {
                     found.exec = true;
+                } else if is_program_trap(tid) && !found.signals.contains(&Signal::SIGTRAP) {
+                    // The program's own SIGTRAP (#489): kept, as any signal it was sent.
+                    found.signals.push(Signal::SIGTRAP);
                 }
             }
             WaitStatus::Stopped(_, sig) if threads::is_fault(sig) => {

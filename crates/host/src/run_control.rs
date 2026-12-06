@@ -146,8 +146,9 @@ pub fn classify(tool: &str) -> ToolClass {
         "continue" | "step" | "step_over" | "stop" => ("execute", true, false),
         "launch" | "attach" | "detach" | "reset" => ("lifecycle", true, true),
         "select_target" => ("lifecycle", true, false),
-        "set_breakpoint" | "remove_breakpoint" => ("breakpoints", true, true),
-        "write_memory" | "set_regs" | "force_return" => ("mutate-live", true, true),
+        // Changes which signals stop `continue` and reach the target (#489).
+        "set_breakpoint" | "remove_breakpoint" | "signal_policy" => ("breakpoints", true, true),
+        "write_memory" | "set_regs" | "force_return" | "send_signal" => ("mutate-live", true, true),
         "workspace_write" | "workspace_patch" => ("mutate-source", true, true),
         "exec_build" | "exec_test" | "run_binary" | "record_test" | "record_trace" => {
             ("verify", true, false)
@@ -917,6 +918,8 @@ mod tests {
         "get_regs",
         "set_regs",
         "force_return",
+        "signal_policy",
+        "send_signal",
         "set_breakpoint",
         "remove_breakpoint",
         "breakpoint_limits",
@@ -980,6 +983,23 @@ mod tests {
             ("verify", true, false)
         );
         assert!(!classify("select_target").intrusive && classify("select_target").checkpoint);
+        // #489: the signal table is breakpoints-like, sending a signal mutates live state.
+        assert_eq!(
+            classify("signal_policy"),
+            ToolClass {
+                class: "breakpoints",
+                checkpoint: true,
+                intrusive: true
+            }
+        );
+        assert_eq!(
+            classify("send_signal"),
+            ToolClass {
+                class: "mutate-live",
+                checkpoint: true,
+                intrusive: true
+            }
+        );
     }
 
     #[test]

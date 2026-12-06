@@ -67,7 +67,9 @@ LeakSanitizer stops the world with its own ptrace, which fails while Petard is t
 
 On some kernels (seen with GCC 12 libasan on WSL2 6.6) PIE ASan binaries can crash or hang at startup, with or without Petard; rebuild with `-no-pie` if that happens.
 
-A signal sent to the target (`kill`, `tgkill`, SIGPIPE from a write) stops `continue` with `kind = "signal"`, also when it lands while a thread is being stepped off a breakpoint; the next `continue` delivers it. Child, timer and window signals (SIGCHLD, SIGWINCH, SIGURG, SIGALRM, SIGPROF, SIGVTALRM, SIGIO, SIGPWR) pass through without a stop, so they cannot be used to wake a running `continue`.
+A signal sent to the target (`kill`, `tgkill`, SIGPIPE from a write) stops `continue` with `kind = "signal"`, also when it lands while a thread is being stepped off a breakpoint; the next `continue` delivers it. By default child, timer and window signals (SIGCHLD, SIGWINCH, SIGURG, SIGALRM, SIGPROF, SIGVTALRM, SIGIO, SIGPWR) pass through without a stop, so they cannot be used to wake a running `continue`; `signal_policy` (below) changes which signals stop and which are delivered.
+
+A SIGTRAP the program sends itself (`raise(SIGTRAP)`, `kill`, `pthread_kill`, `sigqueue`: `si_code` `SI_USER`, `SI_TKILL` or `SI_QUEUE`), as JITs and sanitizer or debug hooks do, is the target's own signal: when no breakpoint or watchpoint claims the trap it stops `continue` as `kind = "signal"` with its `siginfo`, and the next resume delivers it to the program's handler (or its default action). Breakpoints (`int3`, `SI_KERNEL`), hardware breakpoints and watchpoints, single-steps and ptrace notifications stay the debugger's and are never delivered.
 
 Every `kind = "signal"` stop carries `siginfo`, read with `PTRACE_GETSIGINFO` when the stop is seen (also for a stop held while another thread was reported): `signo`, `name`, `code` and `code_name` (`SI_USER`, `SI_KERNEL`, `SI_QUEUE`, `SI_TIMER`, `SI_MESGQ`, `SI_ASYNCIO`, `SI_SIGIO`, `SI_TKILL`; per signal `SEGV_MAPERR`, `SEGV_ACCERR`, `SEGV_BNDERR`, `SEGV_PKUERR`, `BUS_ADRALN`, `BUS_ADRERR`, `BUS_OBJERR`, `BUS_MCEERR_*`, `ILL_*`, `FPE_*`, `TRAP_BRKPT`, `TRAP_TRACE`, `TRAP_HWBKPT`, `CLD_*`, ...; absent for a code Linux does not define). `PTRACE_NOTIFY` is not a kernel constant: it names a SIGTRAP the kernel raised for the tracer (for example a `step` that enters a signal handler), whose `code` is the stop's exit code (`SIGTRAP`, `SIGTRAP | 0x80`, `SIGTRAP | event << 8`). SIGSEGV, SIGBUS, SIGILL and SIGFPE with a signal-specific code (`code > 0`, not `SI_KERNEL`) and SIGTRAP `TRAP_BRKPT` / `TRAP_TRACE` / `TRAP_BRANCH` / `TRAP_HWBKPT` add `addr` / `addr_hex` (`si_addr`: the faulting address, e.g. `0x10` for a field read through a NULL pointer). `SI_KERNEL` stops have no `addr`: a general-protection fault (a non-canonical pointer such as `0xdead000000000000`) or the program's own `int3` leave `si_addr` 0, which is not the address involved; use `get_regs` and `disassemble` there. Signals sent by a process (`SI_USER`, `SI_QUEUE`, `SI_TKILL`, `SI_MESGQ`) and `PTRACE_NOTIFY` traps (the tracee itself) add `sender_pid` and `sender_uid`; `SI_TIMER` adds `timer_id`; `SI_QUEUE` and `SI_TIMER` add `value` (`si_value`); a non-zero `si_errno` adds `errno`.
 
@@ -75,19 +77,46 @@ Every `kind = "signal"` stop carries `siginfo`, read with `PTRACE_GETSIGINFO` wh
 { "kind": "signal", "signal": "SIGSEGV", "siginfo": { "signo": 11, "name": "SIGSEGV", "code": 1, "code_name": "SEGV_MAPERR", "addr": 16, "addr_hex": "0x10" } }
 ```
 
-`continue`, `step` and `step_over` take an optional `signal` that decides what happens to the current thread's pending signal (the one its last `signal` stop reported; not SIGTRAP, which is the debugger's and never delivered) when it resumes:
+`continue`, `step` and `step_over` take an optional `signal` that decides what happens to the current thread's pending signal (the one its last `signal` stop reported; a SIGTRAP only when the program sent it, see above) when it resumes:
 
-- `"deliver"` (default): the target receives it, as before.
+- Absent: `signal_policy` decides: delivered, or dropped for a `pass: false` signal.
+- `"deliver"`: the target receives it, a `pass: false` one too (the result then has `signal_action` `{kind: "signal_delivered", policy_pass: false, ...}`).
 - `"suppress"`: it is dropped. A fault (SIGSEGV, SIGBUS, SIGILL, SIGFPE) is raised again by the same instruction unless `rip` was moved past it first (`set_regs`), so the usual crash repair is: fix the state or skip the instruction, then `continue {"signal": "suppress"}`.
 - A signal name (`"SIGTERM"`, `"TERM"`): that signal is delivered instead, with `si_code = SI_USER` and `si_pid` = Petard's pid (`PTRACE_SETSIGINFO`). SIGTRAP and SIGSTOP are refused.
 
-With `suppress` or a replacement the result carries `signal_action` (`{kind: "signal_suppressed" | "signal_replaced", tid, signo, signal, code, code_name, addr, fault_pc, pc, replacement?}`, where `fault_pc` is RIP at the signal stop, the faulting instruction of a fault, and `pc` is RIP the thread resumes at, after any `set_regs`). If the resume fails before the thread runs, the signal stays pending and nothing is recorded. A suppressed or replaced SIGSEGV, SIGBUS, SIGILL, SIGFPE or SIGABRT is also appended to `signal_events` on the IR process node, so a reviewer sees that a proof relied on dropping it. `signal` other than `deliver` is refused when the current thread has nothing pending (for example after `select_thread` to another thread, or at a breakpoint stop).
+With `suppress` or a replacement the result carries `signal_action` (`{kind: "signal_suppressed" | "signal_replaced", tid, signo, signal, code, code_name, addr, fault_pc, pc, replacement?}`, where `fault_pc` is RIP at the signal stop, the faulting instruction of a fault, and `pc` is RIP the thread resumes at, after any `set_regs`). If the resume fails before the thread runs, the signal stays pending and nothing is recorded. A suppressed or replaced SIGSEGV, SIGBUS, SIGILL, SIGFPE or SIGABRT is also appended to `signal_events` on the IR process node, so a reviewer sees that a proof relied on dropping it. `suppress` and a replacement are refused when the current thread has nothing pending (for example after `select_thread` to another thread, or at a breakpoint stop).
 
 ```json
 { "timeout_ms": 5000, "signal": "suppress" }
 ```
 
-`detach` takes the same `signal`. Without it, every thread is detached with the signal it holds for its next resume (`PTRACE_DETACH` delivers it), just as `continue` would deliver it, so nothing the target was sent is lost. That includes a fault: at a `kind = "signal"` SIGSEGV stop a plain `detach` delivers the SIGSEGV and the process dies of it, even if `rip` was moved past the faulting instruction. `detach {"signal": "suppress"}` drops the current thread's signal (move `rip` past a fault first, or it faults again with no tracer and the process dies); a signal name delivers that signal instead, as for `continue`. `signal` acts on the current thread only; every other thread still takes its own held signal, including one whose signal stop was seen but not reported yet (it would have been reported by the next `continue`). SIGTRAP stops and Petard's own SIGSTOPs deliver nothing; a SIGSTOP another process sent (`siginfo.sender_pid` not Petard's), reported or held, is delivered, so a user's job-control stop is kept. The result carries `signal_action` as for `continue`.
+`detach` takes the same `signal`. Without it, every thread is detached with the signal it holds for its next resume (`PTRACE_DETACH` delivers it), just as `continue` would deliver it, so nothing the target was sent is lost; a `pass: false` signal is dropped, as a resume drops it, unless `signal` is `"deliver"`. That includes a fault: at a `kind = "signal"` SIGSEGV stop a plain `detach` delivers the SIGSEGV and the process dies of it, even if `rip` was moved past the faulting instruction. `detach {"signal": "suppress"}` drops the current thread's signal (move `rip` past a fault first, or it faults again with no tracer and the process dies); a signal name delivers that signal instead, as for `continue`. `signal` acts on the current thread only; every other thread still takes its own held signal, including one whose signal stop was seen but not reported yet (it would have been reported by the next `continue`). The debugger's SIGTRAP stops and Petard's own SIGSTOPs deliver nothing (a SIGTRAP the program sent is delivered, reported or held); a SIGSTOP another process sent (`siginfo.sender_pid` not Petard's), reported or held, is delivered, so a user's job-control stop is kept. The result carries `signal_action` as for `continue`.
+
+### signal_policy / send_signal
+
+`signal_policy` reads or changes the active target's stop/pass table (gdb `handle`). With no arguments it only reads. With `signals` (names, with or without `SIG`) and `stop` and/or `pass` it changes those signals, all or none:
+
+```json
+{ "signals": ["SIGALRM"], "stop": true }
+```
+
+- `stop: true`: `continue` stops with `kind = "signal"`; the next resume delivers the signal (`pass: true`) or drops it (`pass: false`); `continue` / `step` / `detach` `{signal}` decides instead for that stop (`"deliver"` delivers a `pass: false` one).
+- `stop: false`: no stop; the signal is passed to the target (`pass: true`) or dropped (`pass: false`). This also holds while a thread is stepped off a breakpoint.
+
+The result has `table` (`[{signal, signo, stop, pass, default, fixed?, note?}]`, every signal), `changes` (`{SIGALRM: {stop, pass}}`, the signals that differ from the defaults) and, after a change, `changed`. SIGKILL (never seen by a tracer), SIGSTOP (Petard's own stop signal) and SIGTRAP (the debugger's own; a program-sent SIGTRAP is always reported and delivered) cannot be changed, and a fault (SIGSEGV, SIGBUS, SIGILL, SIGFPE) cannot be `stop: false, pass: false`, which would make the same instruction fault forever. The table belongs to the target: a new `launch` or `attach` starts from the defaults. The differences from the defaults are kept as `signal_policy` on the IR process node, and each change is appended to its `signal_events` (`{kind: "signal_policy", signals, stop?, pass?}`), so Review sees which signals a proof hid or dropped.
+
+`send_signal` queues a signal for the stopped target, sent from Petard's pid: SIGUSR1 to make it dump state, SIGTERM to exercise shutdown, SIGINT to a REPL. Nothing runs until the next `continue`, which sees it as the policy says: a `stop` signal is reported first (`kind = "signal"`, `siginfo.sender_pid` = Petard's pid), then the following `continue` delivers it (or `continue {"signal": "suppress"}` drops it).
+
+```json
+{ "signal": "SIGUSR1", "tid": 4242, "value": 7 }
+```
+
+- Without `tid` it is process-directed (`kill`, `SI_USER`): any thread that does not block it takes it, and the stop names that thread. With `tid` (one of the target's threads, see `list_threads`) it goes to that thread (`tgkill`, `SI_TKILL`).
+- With `value` it is queued with `SI_QUEUE` and that `si_value` (`rt_tgsigqueueinfo`, or `rt_sigqueueinfo` without `tid`); the stop's `siginfo.value` and the handler's `si_value` show it.
+- SIGSTOP is refused (use `stop`; a SIGSTOP of Petard's would confuse its own interrupt accounting), and so is SIGKILL: it ends the target at once with no stop to report and nothing for `continue` to deliver; use `reset`. The target must be stopped (after a timed-out `continue`, collect the stop first).
+- The result: `{queued: true, status, next, signal, signo, tid, directed: "thread" | "process", code_name, sender_pid, value, blocked, policy: {stop, pass}}`. `status` is `"queued; delivered on next continue"`, or says the policy drops it or the target's signal mask (`blocked`) holds it pending.
+
+Each sent signal is appended to `signal_events` on the IR process node (`{kind: "signal_sent", signal, signo, tid, code_name, sender_pid, value?}`).
 
 ### Stop at exit
 

@@ -10,10 +10,12 @@
 //! A second thread that hits a breakpoint while the others are being stopped keeps its
 //! stop in `held`, and the next `continue` reports it without resuming anything.
 
-use crate::siginfo::SigInfo;
+use crate::siginfo::{self, SigInfo};
+use anyhow::{bail, Result};
 use nix::sys::ptrace;
 use nix::sys::signal::Signal;
 use nix::sys::wait::WaitStatus;
+use serde_json::{json, Value};
 use std::collections::BTreeMap;
 
 #[derive(Debug, Clone, Default)]
@@ -33,6 +35,10 @@ pub struct Task {
     pub held_siginfo: Option<SigInfo>,
     /// A real signal to deliver when the task is resumed (SIGSEGV, SIGCHLD, ...).
     pub deliver: Option<Signal>,
+    /// The signal of the reported stop when `signal_policy` says `pass: false` for it
+    /// (#489): pending, but dropped on the next resume unless `continue` / `detach`
+    /// `{signal}` says otherwise (`"deliver"` delivers it).
+    pub withheld: Option<Signal>,
     /// `siginfo_t` of the stop reported for this task, until it is resumed.
     pub siginfo: Option<SigInfo>,
     /// RIP when that stop was reported: the faulting instruction of a fault, kept
@@ -75,24 +81,44 @@ impl Task {
     }
 
     /// The signal this task takes when it is let go (`detach`): that of a signal stop
-    /// it is in but has not reported yet (`held`), else the one held for its next
-    /// resume. Never a SIGTRAP stop's, which is the debugger's, nor a SIGSTOP's unless
-    /// another process sent it (a user's job-control stop, kept).
-    pub fn signal_on_release(&self) -> Option<Signal> {
+    /// it is in but has not reported yet (`held`), unless `policy` drops that signal
+    /// (`pass: false`), else the one held for its next resume, as a resume would
+    /// deliver them. Never a SIGTRAP stop's that is the debugger's (a program-sent one is
+    /// the target's, #489), nor a SIGSTOP's unless another process sent it (a user's
+    /// job-control stop, kept). A signal `withheld` by the policy is not delivered.
+    pub fn signal_on_release(&self, policy: &SignalPolicy) -> Option<Signal> {
         match self.held {
             Some(WaitStatus::Stopped(_, Signal::SIGSTOP)) if self.held_stop_is_foreign() => {
-                Some(Signal::SIGSTOP)
+                return Some(Signal::SIGSTOP);
             }
-            Some(WaitStatus::Stopped(_, sig))
-                if !matches!(sig, Signal::SIGSTOP | Signal::SIGTRAP) =>
-            {
-                Some(sig)
+            Some(WaitStatus::Stopped(_, sig)) if deliverable(sig, self.held_siginfo).is_some() => {
+                if policy.passes(sig) {
+                    return Some(sig);
+                }
             }
-            _ if self.deliver.is_none() && is_foreign_sigstop(self.siginfo) => {
-                Some(Signal::SIGSTOP)
-            }
-            _ => self.deliver,
+            _ => {}
         }
+        if self.deliver.is_none() && self.withheld.is_none() && is_foreign_sigstop(self.siginfo) {
+            return Some(Signal::SIGSTOP);
+        }
+        self.deliver
+    }
+
+    /// The signal of the stop just reported is pending for the next resume: delivered
+    /// then, or `withheld` (dropped) when `pass` is false.
+    pub fn set_pending(&mut self, sig: Signal, pass: bool) {
+        if pass {
+            self.deliver = Some(sig);
+            self.withheld = None;
+        } else {
+            self.withheld = Some(sig);
+        }
+    }
+
+    /// Resumed: the pending signal is taken (delivered), a withheld one dropped.
+    pub fn take_resume_signal(&mut self) -> Option<Signal> {
+        self.withheld = None;
+        self.deliver.take()
     }
 
     fn held_stop_is_foreign(&self) -> bool {
@@ -306,9 +332,9 @@ impl Tasks {
     }
 }
 
-/// Signals passed straight through without reporting a stop (gdb's `nostop` defaults):
-/// child, timer and window noise a target expects to receive.
-pub fn pass_silently(sig: Signal) -> bool {
+/// Signals passed straight through without reporting a stop by default (gdb's
+/// `nostop` defaults): child, timer and window noise a target expects to receive.
+fn quiet_by_default(sig: Signal) -> bool {
     matches!(
         sig,
         Signal::SIGCHLD
@@ -322,17 +348,185 @@ pub fn pass_silently(sig: Signal) -> bool {
     )
 }
 
-/// A stop signal that belongs to the target and must be delivered when it resumes.
-/// SIGTRAP and SIGSTOP are the debugger's own and are never delivered.
-pub fn deliverable(sig: Signal) -> Option<Signal> {
-    (!matches!(sig, Signal::SIGTRAP | Signal::SIGSTOP)).then_some(sig)
+/// What a signal does to a traced target (gdb `handle SIG stop|nostop pass|nopass`):
+/// `stop` reports it as a `kind: "signal"` stop; `pass` delivers it on the next resume
+/// (else it is dropped).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Disposition {
+    pub stop: bool,
+    pub pass: bool,
+}
+
+impl Disposition {
+    fn default_for(sig: Signal) -> Self {
+        match sig {
+            // Petard's own stop signal: a foreign one is reported, never delivered by a
+            // resume (`detach` keeps a user's job-control stop).
+            Signal::SIGSTOP => Self {
+                stop: true,
+                pass: false,
+            },
+            // Never seen by a tracer: it ends the process at once.
+            Signal::SIGKILL => Self {
+                stop: false,
+                pass: true,
+            },
+            _ => Self {
+                stop: !quiet_by_default(sig),
+                pass: true,
+            },
+        }
+    }
+}
+
+/// Why `signal_policy` cannot change a signal: the debugger's own or not catchable.
+fn fixed_reason(sig: Signal) -> Option<&'static str> {
+    match sig {
+        Signal::SIGKILL => Some("cannot be caught or reported; use reset to kill the target"),
+        Signal::SIGSTOP => Some(
+            "Petard's own stop signal; one another process sends is reported, and kept by detach",
+        ),
+        Signal::SIGTRAP => Some(
+            "the debugger's own signal: breakpoints, watchpoints and steps are never delivered; \
+             a SIGTRAP the program sent (SI_USER, SI_TKILL, SI_QUEUE) that no breakpoint claims \
+             is reported as kind=signal and delivered on resume",
+        ),
+        _ => None,
+    }
+}
+
+/// Per-target stop/pass table (`signal_policy`, #489), seeded with the defaults: every
+/// signal stops and is delivered, except the child, timer and window signals above,
+/// which pass through without a stop. A new launch or attach starts from the defaults.
+#[derive(Debug, Clone, Default)]
+pub struct SignalPolicy {
+    changed: BTreeMap<i32, Disposition>,
+}
+
+impl SignalPolicy {
+    pub fn get(&self, sig: Signal) -> Disposition {
+        self.changed
+            .get(&(sig as i32))
+            .copied()
+            .unwrap_or_else(|| Disposition::default_for(sig))
+    }
+
+    /// A `continue` that meets `sig` stops and reports it.
+    pub fn stops(&self, sig: Signal) -> bool {
+        self.get(sig).stop
+    }
+
+    /// The next resume delivers `sig` (else it is dropped).
+    pub fn passes(&self, sig: Signal) -> bool {
+        self.get(sig).pass
+    }
+
+    /// Check a change of `stop` and/or `pass` for every signal in `sigs` without
+    /// applying it: SIGKILL, SIGSTOP and SIGTRAP are refused, and so is a fault that
+    /// would neither stop nor be delivered (it would be raised again forever, with
+    /// `continue` never returning).
+    pub fn check(sigs: &[Signal], stop: Option<bool>, pass: Option<bool>) -> Result<()> {
+        if stop.is_none() && pass.is_none() {
+            bail!("give stop and/or pass to change the signals, or no arguments to read the table");
+        }
+        for &sig in sigs {
+            if let Some(why) = fixed_reason(sig) {
+                bail!("{} cannot be changed: {why}", sig.as_str());
+            }
+        }
+        Ok(())
+    }
+
+    /// Apply a change `check` accepted. Returns the new disposition of each signal.
+    pub fn set(
+        &mut self,
+        sigs: &[Signal],
+        stop: Option<bool>,
+        pass: Option<bool>,
+    ) -> Result<Vec<(Signal, Disposition)>> {
+        Self::check(sigs, stop, pass)?;
+        let mut next = self.clone();
+        let mut out = Vec::new();
+        for &sig in sigs {
+            let mut d = next.get(sig);
+            d.stop = stop.unwrap_or(d.stop);
+            d.pass = pass.unwrap_or(d.pass);
+            if is_fault(sig) && !d.stop && !d.pass {
+                bail!(
+                    "{} with stop=false and pass=false would be dropped and raised again by the \
+                     same instruction forever; keep stop=true (and continue {{signal: \"suppress\"}} \
+                     after moving rip) or pass=true",
+                    sig.as_str()
+                );
+            }
+            if d == Disposition::default_for(sig) {
+                next.changed.remove(&(sig as i32));
+            } else {
+                next.changed.insert(sig as i32, d);
+            }
+            out.push((sig, d));
+        }
+        *self = next;
+        Ok(out)
+    }
+
+    /// The signals whose disposition differs from the default, `{name: {stop, pass}}`
+    /// (the IR process node's `signal_policy`).
+    pub fn changes(&self) -> Value {
+        let map: serde_json::Map<String, Value> = self
+            .changed
+            .iter()
+            .filter_map(|(&signo, d)| {
+                let sig = Signal::try_from(signo).ok()?;
+                Some((
+                    sig.as_str().to_string(),
+                    json!({ "stop": d.stop, "pass": d.pass }),
+                ))
+            })
+            .collect();
+        Value::Object(map)
+    }
+
+    /// Every signal: `[{signal, signo, stop, pass, default, fixed?, note?}]` in signal
+    /// number order. `default` is false for a signal changed from its default.
+    pub fn table(&self) -> Vec<Value> {
+        Signal::iterator()
+            .map(|sig| {
+                let d = self.get(sig);
+                let mut row = json!({
+                    "signal": sig.as_str(),
+                    "signo": sig as i32,
+                    "stop": d.stop,
+                    "pass": d.pass,
+                    "default": d == Disposition::default_for(sig),
+                });
+                if let Some(why) = fixed_reason(sig) {
+                    row["fixed"] = json!(true);
+                    row["note"] = json!(why);
+                }
+                row
+            })
+            .collect()
+    }
+}
+
+/// A stop signal that belongs to the target and is delivered when it resumes, unless
+/// the signal policy drops it. SIGSTOP is the debugger's own and never delivered, and
+/// so is a SIGTRAP, except one a process sent (`si` with `SI_USER`, `SI_TKILL` or
+/// `SI_QUEUE`, #489): `raise(SIGTRAP)` and JIT or sanitizer debug hooks.
+pub fn deliverable(sig: Signal, si: Option<SigInfo>) -> Option<Signal> {
+    match sig {
+        Signal::SIGSTOP => None,
+        Signal::SIGTRAP => siginfo::is_sent_trap(si).then_some(sig),
+        _ => Some(sig),
+    }
 }
 
 /// A signal that stopped the step-off of a re-armed breakpoint and must be reported
 /// as its own stop: sent to the target, not raised by the stepped instruction
-/// (retrying the step would fault again) and not one passed through silently.
-pub fn report_during_step_off(sig: Signal) -> bool {
-    deliverable(sig).is_some() && !pass_silently(sig) && !is_fault(sig)
+/// (retrying the step would fault again) and one `policy` stops on.
+pub fn report_during_step_off(sig: Signal, si: Option<SigInfo>, policy: &SignalPolicy) -> bool {
+    deliverable(sig, si).is_some() && policy.stops(sig) && !is_fault(sig)
 }
 
 /// A signal the CPU raises for the instruction at RIP: delivering it is part of
@@ -423,25 +617,49 @@ mod tests {
         assert!(t.take_held().is_none());
     }
 
+    fn trap(code: i32) -> Option<SigInfo> {
+        // SAFETY: plain old data.
+        let mut raw: libc::siginfo_t = unsafe { std::mem::zeroed() };
+        raw.si_signo = libc::SIGTRAP;
+        raw.si_code = code;
+        Some(SigInfo::from(raw))
+    }
+
     #[test]
-    fn debugger_signals_are_never_delivered() {
-        assert_eq!(deliverable(Signal::SIGTRAP), None);
-        assert_eq!(deliverable(Signal::SIGSTOP), None);
-        assert_eq!(deliverable(Signal::SIGSEGV), Some(Signal::SIGSEGV));
-        assert!(pass_silently(Signal::SIGCHLD));
-        assert!(!pass_silently(Signal::SIGSEGV));
+    fn debugger_signals_are_never_delivered_but_a_sent_sigtrap_is() {
+        assert_eq!(deliverable(Signal::SIGTRAP, None), None);
+        assert_eq!(deliverable(Signal::SIGTRAP, trap(libc::SI_KERNEL)), None);
+        assert_eq!(deliverable(Signal::SIGTRAP, trap(4)), None);
+        for code in [libc::SI_USER, libc::SI_TKILL, libc::SI_QUEUE] {
+            assert_eq!(
+                deliverable(Signal::SIGTRAP, trap(code)),
+                Some(Signal::SIGTRAP)
+            );
+        }
+        assert_eq!(deliverable(Signal::SIGSTOP, None), None);
+        assert_eq!(deliverable(Signal::SIGSEGV, None), Some(Signal::SIGSEGV));
+        let policy = SignalPolicy::default();
+        assert!(!policy.stops(Signal::SIGCHLD) && policy.passes(Signal::SIGCHLD));
+        assert!(policy.stops(Signal::SIGSEGV) && policy.passes(Signal::SIGSEGV));
+        assert!(policy.stops(Signal::SIGTRAP));
     }
 
     #[test]
     fn only_sent_signals_are_reported_from_a_step_off() {
+        let policy = SignalPolicy::default();
         for sig in [
             Signal::SIGPIPE,
             Signal::SIGUSR1,
             Signal::SIGHUP,
             Signal::SIGTERM,
         ] {
-            assert!(report_during_step_off(sig), "{sig:?}");
+            assert!(report_during_step_off(sig, None, &policy), "{sig:?}");
         }
+        assert!(report_during_step_off(
+            Signal::SIGTRAP,
+            trap(libc::SI_TKILL),
+            &policy
+        ));
         for sig in [
             Signal::SIGTRAP,
             Signal::SIGSTOP,
@@ -450,7 +668,91 @@ mod tests {
             Signal::SIGSEGV,
             Signal::SIGBUS,
         ] {
-            assert!(!report_during_step_off(sig), "{sig:?}");
+            assert!(!report_during_step_off(sig, trap(2), &policy), "{sig:?}");
         }
+        // Not stopping on it: kept for the resume instead.
+        let mut quiet = SignalPolicy::default();
+        quiet.set(&[Signal::SIGPIPE], Some(false), None).unwrap();
+        assert!(!report_during_step_off(Signal::SIGPIPE, None, &quiet));
+    }
+
+    #[test]
+    fn signal_policy_changes_refuses_fixed_signals_and_resets_to_defaults() {
+        let mut p = SignalPolicy::default();
+        assert_eq!(p.changes(), json!({}));
+        let out = p
+            .set(&[Signal::SIGALRM, Signal::SIGUSR1], Some(true), None)
+            .unwrap();
+        assert_eq!(out.len(), 2);
+        assert!(p.stops(Signal::SIGALRM) && p.passes(Signal::SIGALRM));
+        // SIGUSR1 already stopped: unchanged from its default, not listed.
+        assert_eq!(
+            p.changes(),
+            json!({ "SIGALRM": { "stop": true, "pass": true } })
+        );
+        p.set(&[Signal::SIGPIPE], Some(false), Some(false)).unwrap();
+        assert!(!p.stops(Signal::SIGPIPE) && !p.passes(Signal::SIGPIPE));
+        for fixed in [Signal::SIGKILL, Signal::SIGSTOP, Signal::SIGTRAP] {
+            let err = p.set(&[Signal::SIGPIPE, fixed], Some(true), None);
+            assert!(format!("{:#}", err.unwrap_err()).contains(fixed.as_str()));
+        }
+        // A refused change changes nothing, the signals before it included.
+        let err = p.set(
+            &[Signal::SIGALRM, Signal::SIGSEGV],
+            Some(false),
+            Some(false),
+        );
+        assert!(format!("{:#}", err.unwrap_err()).contains("forever"));
+        assert!(p.stops(Signal::SIGALRM));
+        assert!(p.set(&[Signal::SIGALRM], None, None).is_err());
+        // Back to the default: no longer a change.
+        p.set(&[Signal::SIGALRM], Some(false), None).unwrap();
+        assert_eq!(
+            p.changes(),
+            json!({ "SIGPIPE": { "stop": false, "pass": false } })
+        );
+        let table = p.table();
+        let row = |name: &str| table.iter().find(|r| r["signal"] == name).unwrap().clone();
+        assert_eq!(row("SIGPIPE")["default"], false);
+        assert_eq!(row("SIGCHLD")["stop"], false);
+        assert_eq!(row("SIGTRAP")["fixed"], true);
+        assert_eq!(row("SIGKILL")["fixed"], true);
+        assert_eq!(row("SIGUSR1")["stop"], true);
+        assert!(row("SIGUSR1").get("fixed").is_none());
+    }
+
+    #[test]
+    fn release_takes_a_held_sent_trap_and_honours_pass_false() {
+        let policy = SignalPolicy::default();
+        let p = Pid::from_raw(10);
+        let held = |sig, si| Task {
+            held: Some(WaitStatus::Stopped(p, sig)),
+            held_siginfo: si,
+            ..Task::default()
+        };
+        assert_eq!(
+            held(Signal::SIGTRAP, trap(libc::SI_TKILL)).signal_on_release(&policy),
+            Some(Signal::SIGTRAP)
+        );
+        assert_eq!(
+            held(Signal::SIGTRAP, trap(libc::SI_KERNEL)).signal_on_release(&policy),
+            None
+        );
+        let mut nopass = SignalPolicy::default();
+        nopass.set(&[Signal::SIGUSR1], None, Some(false)).unwrap();
+        assert_eq!(
+            held(Signal::SIGUSR1, None).signal_on_release(&policy),
+            Some(Signal::SIGUSR1)
+        );
+        assert_eq!(held(Signal::SIGUSR1, None).signal_on_release(&nopass), None);
+        // A reported stop's signal withheld by the policy is not delivered either.
+        let mut t = Task::default();
+        t.set_pending(Signal::SIGUSR1, false);
+        assert_eq!(t.signal_on_release(&nopass), None);
+        assert_eq!(t.take_resume_signal(), None);
+        assert!(t.withheld.is_none());
+        t.set_pending(Signal::SIGUSR2, true);
+        assert_eq!(t.signal_on_release(&nopass), Some(Signal::SIGUSR2));
+        assert_eq!(t.take_resume_signal(), Some(Signal::SIGUSR2));
     }
 }
