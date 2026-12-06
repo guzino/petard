@@ -609,7 +609,7 @@ pub fn tool_schemas() -> Value {
         },
         {
             "name": "addr_info",
-            "description": "Classify any address in the live target: module image (ELF section and symbol+off), [heap], the stack of which thread (sp-relative), a thread's TCB (fs_base-relative), the guard page below a stack, JIT code, anonymous memory, null page or unmapped. Returns class, a one-line summary, the containing region (perms, offset, inode, path), section, symbol, thread_stack_of and tcb_of.",
+            "description": "Classify any address in the live target: module image (ELF section and symbol+off), [heap], the stack of which thread (sp-relative), a thread's TCB or static TLS (fs_base-relative), the guard page below a stack, JIT code, anonymous memory, null page or unmapped. Returns class, a one-line summary, the containing region (perms, offset, inode, path), section, symbol, thread_stack_of, tcb_of and tls_of.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
