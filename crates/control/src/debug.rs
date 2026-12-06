@@ -1411,12 +1411,19 @@ impl DebugSession {
             // A process already exiting (parked at its `exiting` stop, #490) drops this
             // SIGKILL: its tasks only end once resumed, which `reap_killed` does. The
             // leader's death is only reported once every traced thread is reaped.
+            let leader_traced = self
+                .targets
+                .get(&pid)
+                .is_some_and(|s| s.tasks.leader_traced());
             let _ = nix::sys::signal::kill(p, Signal::SIGKILL);
             for tid in others {
                 reap_killed(Pid::from_raw(tid));
             }
-            reap_killed(p);
-            let _ = ptrace::detach(p, None);
+            // A leader that had exited before the attach is not ours to reap (#593).
+            if leader_traced {
+                reap_killed(p);
+                let _ = ptrace::detach(p, None);
+            }
             self.forget_pid(pid, "reset");
         }
         self.active_pid = None;
@@ -4821,8 +4828,14 @@ impl DebugSession {
         let program = self
             .active_program()
             .unwrap_or_else(|| format!("pid:{pid}"));
-        let regions = memory::read_regions(pid).unwrap_or_default();
-        let regs = get_user_regs(Pid::from_raw(pid)).ok().map(|r| (pid, r));
+        // Through a live thread, as `mem_stopped`: an attached leader may be a zombie
+        // with neither memory nor registers (#593).
+        let via = self
+            .targets
+            .get(&pid)
+            .map_or(pid, |s| s.mem_task().as_raw());
+        let regions = memory::read_regions(via).unwrap_or_default();
+        let regs = get_user_regs(Pid::from_raw(via)).ok().map(|r| (via, r));
         self.memory.launched(pid, &program, reason, regions, regs);
     }
 
@@ -5168,7 +5181,9 @@ impl DebugSession {
         for tid in others {
             reap_killed(Pid::from_raw(tid));
         }
-        let leader_status = reap_killed(pid).unwrap_or(match status {
+        let leader_traced = self.active_slot().is_ok_and(|s| s.tasks.leader_traced());
+        let leader_status = leader_traced.then(|| reap_killed(pid)).flatten();
+        let leader_status = leader_status.unwrap_or(match status {
             WaitStatus::Signaled(_, sig, core) => WaitStatus::Signaled(pid, sig, core),
             WaitStatus::Exited(_, code) => WaitStatus::Exited(pid, code),
             _ => WaitStatus::Signaled(pid, Signal::SIGKILL, false),
@@ -5316,8 +5331,12 @@ impl DebugSession {
             let slot = self.active_slot()?;
             let leader = slot.pid.as_raw();
             let running = slot.tasks.running();
-            if running.is_empty() {
+            if running.is_empty() && slot.tasks.leader_traced() {
                 bail!("internal: no running thread to wait for");
+            }
+            if let Some(status) = self.poll_untraced_leader()? {
+                self.last_stop_at = (threads::monotonic_ns(), false);
+                return Ok(Some((leader, status)));
             }
             for tid in running {
                 match waitpid(
@@ -6028,6 +6047,12 @@ impl DebugSession {
     /// meant to be all-stopped (`absorb_bystander`). Reaped threads leave the table.
     /// Returns the leader's end, or the leader's PTRACE_EVENT_EXEC (its stop is kept).
     fn collect_reports(&mut self, skip: Option<i32>) -> Result<Option<Collected>> {
+        if let Some(status) = self.poll_untraced_leader()? {
+            let leader = self.active_slot()?.pid.as_raw();
+            if let Some(collected) = self.absorb_bystander(leader, status)? {
+                return Ok(Some(collected));
+            }
+        }
         let slot = self.active_slot()?;
         let leader = slot.pid.as_raw();
         let tids: Vec<i32> = slot
@@ -6197,7 +6222,11 @@ impl DebugSession {
     fn process_end(&self, tid: i32, status: WaitStatus) -> Option<WaitStatus> {
         let slot = self.active_slot().ok()?;
         let leader = slot.pid;
-        let last_traced = !slot.tasks.leader_traced() && slot.tasks.tids() == [tid];
+        // A worker's `execve` kills the other threads and hands its pid over: the leader's
+        // pid then names that live thread, about to report its exec (`poll_untraced_leader`).
+        let last_traced = !slot.tasks.leader_traced()
+            && slot.tasks.tids() == [tid]
+            && matches!(task_state(leader.as_raw()), None | Some('Z' | 'X'));
         if tid != leader.as_raw() && !last_traced {
             return None;
         }
@@ -6205,6 +6234,29 @@ impl DebugSession {
             WaitStatus::Exited(_, code) => Some(WaitStatus::Exited(leader, code)),
             WaitStatus::Signaled(_, sig, core) => Some(WaitStatus::Signaled(leader, sig, core)),
             _ => None,
+        }
+    }
+
+    /// A leader that had exited before the attach is not traced (#593), but a worker's
+    /// `execve` gives the exec'ing thread, still traced, the leader's pid: its
+    /// PTRACE_EVENT_EXEC comes from that pid. Polls it while it is untraced; a report
+    /// takes the thread into the table as the (traced, stopped) leader, and the exec is
+    /// then handled as any worker's exec (#541). Until the exec, the zombie leader is not
+    /// ours to wait for (ECHILD), or, while its threads live, still alive.
+    fn poll_untraced_leader(&mut self) -> Result<Option<WaitStatus>> {
+        let slot = self.active_slot_mut()?;
+        if slot.tasks.leader_traced() {
+            return Ok(None);
+        }
+        let leader = slot.pid;
+        match waitpid(leader, Some(WaitPidFlag::__WALL | WaitPidFlag::WNOHANG)) {
+            Ok(WaitStatus::StillAlive) | Err(_) => Ok(None),
+            Ok(status) => {
+                if !matches!(status, WaitStatus::Exited(..) | WaitStatus::Signaled(..)) {
+                    slot.tasks.add_stopped(leader.as_raw());
+                }
+                Ok(Some(status))
+            }
         }
     }
 

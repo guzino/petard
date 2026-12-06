@@ -1530,13 +1530,16 @@ async fn attach_to_a_running_descendant_then_detach_leaves_it_running() {
 }
 
 /// The main thread `pthread_exit`s and stays a zombie while a ticking worker and a
-/// sleeping one run on (#593). `go_exit` set non-zero makes the worker `exit(go_exit)`.
+/// sleeping one run on (#593). `go_exit` set non-zero makes the worker `exit(go_exit)`;
+/// `go_exec` makes it exec the program again as `zl execd`, a single thread ticking.
 const ZOMBIE_LEADER_FIXTURE: &str = r#"#include <pthread.h>
 #include <stdlib.h>
+#include <string.h>
 #include <unistd.h>
 
 volatile int marker = 0x5a17;
 volatile int go_exit;
+volatile int go_exec;
 volatile unsigned long ticks;
 
 __attribute__((noinline)) void tick(void) {
@@ -1546,6 +1549,11 @@ __attribute__((noinline)) void tick(void) {
 static void *ticker(void *arg) {
     (void)arg;
     for (;;) {
+        if (go_exec) {
+            char *argv[] = {"zl", "execd", 0};
+            execv("/proc/thread-self/exe", argv);
+            _exit(99);
+        }
         tick();
         if (go_exit)
             exit(go_exit);
@@ -1559,8 +1567,14 @@ static void *sleeper(void *arg) {
         pause();
 }
 
-int main(void) {
+int main(int argc, char **argv) {
     pthread_t t;
+    if (argc > 1 && !strcmp(argv[1], "execd")) {
+        for (;;) {
+            tick();
+            usleep(2000);
+        }
+    }
     pthread_create(&t, 0, ticker, 0);
     pthread_create(&t, 0, sleeper, 0);
     pthread_exit(NULL);
@@ -1622,6 +1636,15 @@ async fn attach_by_pid_after_the_leader_pthread_exit_works_through_the_workers()
     let current = attached["current_tid"].as_i64().expect("current_tid");
     assert_ne!(current, pid, "{attached}");
     assert!(text(&attached["binary"]).ends_with("/zl"), "{attached}");
+    // The human memory view has the worker's registers from the attach on.
+    let view = state.lock().await.session.memory_view();
+    let (status, view_regs) = view_get(
+        &view,
+        "/api/memory/regs",
+        &[("target", format!("pid:{pid}"))],
+    );
+    assert_eq!(status, 200, "{view_regs}");
+    assert_eq!(view_regs["tid"].as_i64(), Some(current), "{view_regs}");
 
     let threads = tool(&state, "list_threads", json!({})).await;
     assert_eq!(threads["current_tid"].as_i64(), Some(current), "{threads}");
@@ -1672,6 +1695,60 @@ async fn attach_by_pid_after_the_leader_pthread_exit_works_through_the_workers()
     let reattached = tool(&state, "attach", json!({ "pid": pid })).await;
     assert_eq!(reattached["leader_exited"], true, "{reattached}");
     tool(&state, "detach", json!({})).await;
+}
+
+/// TracerPid of `pid` (`None` once it is gone).
+fn tracer_of(pid: u32) -> Option<i64> {
+    let status = std::fs::read_to_string(format!("/proc/{pid}/status")).ok()?;
+    status
+        .lines()
+        .find_map(|l| l.strip_prefix("TracerPid:"))
+        .and_then(|v| v.trim().parse().ok())
+}
+
+/// A worker's `execve` under a zombie leader (#593) hands it the leader's pid. The
+/// session takes it in as the traced leader, as for any worker's exec: the breakpoint
+/// is planted again in the new image and hit there, and `detach` lets it run untraced.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn attach_by_pid_after_the_leader_pthread_exit_follows_a_worker_exec() {
+    let _serial = crate::tracer::TEST_SERIAL.lock().await;
+    let (state, root) = pthread_state("attach-zombie-exec", "zl", ZOMBIE_LEADER_FIXTURE).await;
+    let child = spawn_with_zombie_leader(&root, "zl");
+    let pid = child.0.id() as i64;
+    let attached = tool(&state, "attach", json!({ "pid": pid })).await;
+    assert_eq!(attached["leader_exited"], true, "{attached}");
+    tool(&state, "set_breakpoint", json!({ "addr": "tick" })).await;
+    let wrote = tool(
+        &state,
+        "write_memory",
+        json!({ "addr": "go_exec", "data": "01000000" }),
+    )
+    .await;
+    assert_eq!(wrote["ok"], true, "{wrote}");
+
+    let hit = cont(&state).await;
+    let reason = &hit["stop_reason"];
+    assert_eq!(reason["kind"], "breakpoint", "{hit}");
+    assert_eq!(
+        reason["tid"].as_i64(),
+        Some(pid),
+        "the exec'd thread has the pid: {hit}"
+    );
+    assert!(text(&reason["location"]).starts_with("tick"), "{hit}");
+    assert!(hit.to_string().contains("breakpoints_reresolved"), "{hit}");
+    let threads = tool(&state, "list_threads", json!({})).await;
+    let rows = threads["threads"].as_array().unwrap();
+    assert_eq!(rows.len(), 1, "{threads}");
+    assert_eq!(rows[0]["traced"], true, "{threads}");
+    let again = cont(&state).await;
+    assert_eq!(again["stop_reason"]["kind"], "breakpoint", "{again}");
+
+    let detached = tool(&state, "detach", json!({})).await;
+    assert_eq!(detached["ok"], true, "{detached}");
+    std::thread::sleep(std::time::Duration::from_millis(200));
+    let s = thread_state(child.0.id(), pid);
+    assert!(matches!(s, Some('S' | 'R')), "runs after detach: {s:?}");
+    assert_eq!(tracer_of(child.0.id()), Some(0), "untraced after detach");
 }
 
 /// Attached through the workers of a zombie leader (#593), the process's own end is
