@@ -3194,10 +3194,12 @@ impl DebugSession {
             .into_iter()
             .filter_map(|tid| {
                 let regs = get_user_regs(Pid::from_raw(tid)).ok()?;
+                let tcb = regs.get("fs_base").and_then(Value::as_u64).unwrap_or(0);
                 Some(memory::classify::ThreadStack {
                     tid,
                     sp: regs.get("rsp")?.as_u64()?,
-                    tcb: regs.get("fs_base").and_then(Value::as_u64).unwrap_or(0),
+                    tcb,
+                    tls: static_tls_start(slot.pid, tcb).unwrap_or(0),
                 })
             })
             .collect();
@@ -3206,6 +3208,7 @@ impl DebugSession {
             stack_cap: stack_rlimit(slot.pid.as_raw())
                 .unwrap_or(memory::classify::DEFAULT_STACK_CAP),
             tcb_size: tcb_size(slot.pid, resolver),
+            main: slot.pid.as_raw(),
         };
         Ok(memory::classify::classify(
             addr,
@@ -6547,6 +6550,40 @@ fn tcb_size(pid: Pid, resolver: &Resolver) -> u64 {
         (0x100..=0x10000).contains(&size).then_some(size)
     };
     read().unwrap_or(memory::classify::DEFAULT_TCB_SIZE)
+}
+
+/// Lowest address of the static TLS below the glibc TCB at `tcb` (x86-64: TLS blocks
+/// sit below the thread pointer), from its DTV: `tcbhead_t` holds `{tcb, dtv, self}`
+/// with `tcb` and `self` pointing at itself, `dtv[-1]` counts the module slots, and
+/// each 16-byte slot is `{block, to_free}`. Static blocks have no `to_free`; blocks
+/// `__tls_get_addr` allocated later do, and unallocated slots hold -1 or 0.
+fn static_tls_start(pid: Pid, tcb: u64) -> Option<u64> {
+    /// Larger static TLS than this is not believed.
+    const CAP: u64 = 16 << 20;
+    const MAX_SLOTS: u64 = 4096;
+    let word = |at: u64| {
+        let mut buf = [0u8; 8];
+        read_proc_mem(pid, at, &mut buf).ok()?;
+        Some(u64::from_le_bytes(buf))
+    };
+    if tcb == 0 || word(tcb)? != tcb || word(tcb.checked_add(16)?)? != tcb {
+        return None;
+    }
+    let dtv = word(tcb + 8)?;
+    let slots = word(dtv.checked_sub(16)?)?;
+    if slots == 0 || slots > MAX_SLOTS {
+        return None;
+    }
+    let mut buf = vec![0u8; slots as usize * 16];
+    read_proc_mem(pid, dtv.checked_add(16)?, &mut buf).ok()?;
+    buf.chunks_exact(16)
+        .map(|s| {
+            let half = |i: usize| u64::from_le_bytes(s[i..i + 8].try_into().unwrap());
+            (half(0), half(8))
+        })
+        .filter(|&(block, to_free)| to_free == 0 && block < tcb && tcb - block <= CAP)
+        .map(|(block, _)| block)
+        .min()
 }
 
 fn parse_maps(pid: i32) -> Result<Vec<MapEntry>> {

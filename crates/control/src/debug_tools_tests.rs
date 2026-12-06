@@ -3843,6 +3843,139 @@ async fn addr_info_bounds_thread_stacks_by_their_tcb_and_ignores_stale_perf_maps
     let _ = std::fs::remove_file(format!("/tmp/perf-{pid}.map"));
 }
 
+/// #564: the main thread stores where its `__thread` variable is, then a worker on a
+/// default glibc stack installs a sigaltstack and sends itself SIGUSR1, whose handler
+/// runs there.
+const ADDR_INFO_ALTSTACK_FIXTURE: &str = r#"#include <pthread.h>
+#include <signal.h>
+#include <string.h>
+#include <sys/mman.h>
+#define ALT_SIZE (64 * 1024)
+__thread int tls_x = 7;
+void *main_tls, *worker_tls, *body_local;
+char *alt_base;
+__attribute__((noinline)) void ready(void) {}
+__attribute__((noinline)) void in_handler(void) {}
+static void on_usr1(int sig) {
+    (void)sig;
+    in_handler();
+}
+void *worker(void *arg) {
+    stack_t ss;
+    memset(&ss, 0, sizeof ss);
+    alt_base = mmap(NULL, ALT_SIZE, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    ss.ss_sp = alt_base;
+    ss.ss_size = ALT_SIZE;
+    sigaltstack(&ss, NULL);
+    volatile int local = 1;
+    body_local = (void *)&local;
+    worker_tls = (void *)&tls_x;
+    pthread_kill(pthread_self(), SIGUSR1);
+    return arg;
+}
+int main(void) {
+    struct sigaction sa;
+    memset(&sa, 0, sizeof sa);
+    sa.sa_handler = on_usr1;
+    sa.sa_flags = SA_ONSTACK;
+    sigaction(SIGUSR1, &sa, NULL);
+    main_tls = (void *)&tls_x;
+    ready();
+    pthread_t t;
+    pthread_create(&t, NULL, worker, NULL);
+    pthread_join(t, NULL);
+    return 0;
+}
+"#;
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn addr_info_keeps_a_threads_stack_while_it_runs_on_a_sigaltstack() {
+    let _serial = crate::tracer::TEST_SERIAL.lock().await;
+    let (state, _root) = pthread_state(
+        "debug-addr-info-altstack",
+        "altstack",
+        ADDR_INFO_ALTSTACK_FIXTURE,
+    )
+    .await;
+    let launched = tool(&state, "launch", json!({ "binary": "altstack" })).await;
+    let pid = launched["pid"].as_i64().unwrap();
+    tool(&state, "set_breakpoint", json!({ "addr": "in_handler" })).await;
+    let signal = cont(&state).await;
+    assert_eq!(signal["stop_reason"]["signal"], "SIGUSR1", "{signal}");
+    let stop = cont(&state).await;
+    assert_eq!(stop["stop_reason"]["kind"], "breakpoint", "{stop}");
+    let worker = stop["stop_reason"]["tid"].as_i64().unwrap();
+    assert_ne!(worker, pid, "{stop}");
+
+    // The handler runs on the sigaltstack: that is the worker's stack for now.
+    let alt_base = read_u64_at(&state, "alt_base").await;
+    let sp = addr_info(&state, json!("$rsp")).await;
+    let region = &sp["region"];
+    assert!(
+        region["start"].as_u64().unwrap() <= alt_base && alt_base < region["end"].as_u64().unwrap(),
+        "{sp}"
+    );
+    assert_eq!(sp["class"], "stack", "{sp}");
+    assert_eq!(sp["thread_stack_of"].as_i64(), Some(worker), "{sp}");
+    assert!(
+        text(&sp["summary"]).starts_with(&format!("stack of thread {worker} (sp+0x0")),
+        "{sp}"
+    );
+
+    // The interrupted body's local is still on the worker's regular stack, a guess
+    // since its sp is elsewhere.
+    let local = addr_info(&state, json!(read_u64_at(&state, "body_local").await)).await;
+    assert_eq!(local["class"], "stack", "{local}");
+    assert_eq!(local["thread_stack_of"].as_i64(), Some(worker), "{local}");
+    assert_eq!(local["ambiguous"], true, "{local}");
+    assert!(
+        text(&local["summary"]).ends_with("below fs_base, sp off this stack)"),
+        "{local}"
+    );
+    // So is its static TLS, right below its TCB.
+    let tls = addr_info(&state, json!(read_u64_at(&state, "worker_tls").await)).await;
+    assert_eq!(tls["class"], "tls", "{tls}");
+    assert_eq!(tls["tls_of"].as_i64(), Some(worker), "{tls}");
+    assert!(tls["thread_stack_of"].is_null(), "{tls}");
+    tool(&state, "stop", json!({})).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn addr_info_names_the_main_threads_static_tls() {
+    let _serial = crate::tracer::TEST_SERIAL.lock().await;
+    let (state, _root) = pthread_state(
+        "debug-addr-info-main-tls",
+        "maintls",
+        ADDR_INFO_ALTSTACK_FIXTURE,
+    )
+    .await;
+    let launched = tool(&state, "launch", json!({ "binary": "maintls" })).await;
+    let pid = launched["pid"].as_i64().unwrap();
+    tool(&state, "set_breakpoint", json!({ "addr": "ready" })).await;
+    let stop = cont(&state).await;
+    assert_eq!(stop["stop_reason"]["kind"], "breakpoint", "{stop}");
+
+    let at = read_u64_at(&state, "main_tls").await;
+    let fs_base = tool(&state, "get_regs", json!({})).await["regs"]["fs_base"]
+        .as_u64()
+        .unwrap();
+    assert!(at < fs_base, "{at:#x} {fs_base:#x}");
+    let tls = addr_info(&state, json!(at)).await;
+    assert_eq!(tls["class"], "tls", "{tls}");
+    assert_eq!(tls["tls_of"].as_i64(), Some(pid), "{tls}");
+    assert_eq!(
+        text(&tls["summary"]),
+        format!("static TLS of thread {pid} (fs_base-0x{:x})", fs_base - at),
+        "{tls}"
+    );
+    assert!(tls["near_thread_stack"].is_null(), "{tls}");
+    assert!(tls["thread_stack_of"].is_null(), "{tls}");
+    // Its TCB is still named from fs_base up.
+    let tcb = addr_info(&state, json!(fs_base)).await;
+    assert_eq!(tcb["tcb_of"].as_i64(), Some(pid), "{tcb}");
+    tool(&state, "stop", json!({})).await;
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn frame_locals_reads_parameters_and_locals_in_every_frame() {
     let _serial = crate::tracer::TEST_SERIAL.lock().await;

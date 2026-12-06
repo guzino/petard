@@ -2,8 +2,8 @@
 // SPDX-License-Identifier: Apache-2.0
 
 //! `addr_info`: what a raw address is. Module image (section and symbol), heap, the
-//! stack of which thread, the guard page below a stack, shared memory, JIT code,
-//! anonymous memory, the null page, or unmapped.
+//! stack, TCB or static TLS of which thread, the guard page below a stack, shared
+//! memory, JIT code, anonymous memory, the null page, or unmapped.
 
 use super::MemRegion;
 use crate::symbols::{Resolver, PERF_MAP_MODULE};
@@ -26,7 +26,8 @@ pub struct AddrClass {
     pub addr: u64,
     pub addr_hex: String,
     /// `module`, `heap`, `stack`, `guard`, `no_access`, `shared_anon`, `sysv_shm`,
-    /// `memfd`, `jit`, `anon`, `special`, `file`, `null_page`, `unmapped` or `tcb`.
+    /// `memfd`, `jit`, `anon`, `special`, `file`, `null_page`, `unmapped`, `tcb` or
+    /// `tls`.
     pub class: &'static str,
     pub summary: String,
     pub region: Option<MemRegion>,
@@ -37,6 +38,9 @@ pub struct AddrClass {
     /// The thread whose TCB (glibc `struct pthread`, from its `fs_base` up) holds `addr`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub tcb_of: Option<i32>,
+    /// The thread whose static TLS (right below its `fs_base`) holds `addr`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tls_of: Option<i32>,
     /// `thread_stack_of` is a guess: the thread's stack top is unknown, or several
     /// stacks share the mapping and `addr` is below the nearest sp.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
@@ -49,13 +53,16 @@ pub struct AddrClass {
     pub stale_perf_map: Option<String>,
 }
 
-/// One traced thread: its sp and its TCB (`fs_base`). glibc puts the TCB
-/// (`struct pthread`) at the top of every thread stack, default or user-supplied.
+/// One traced thread: its sp, its TCB (`fs_base`) and the start of its static TLS.
+/// glibc puts the TCB (`struct pthread`) at the top of every thread stack, default or
+/// user-supplied, with the static TLS blocks right below it.
 #[derive(Debug, Clone, Copy)]
 pub struct ThreadStack {
     pub tid: i32,
     pub sp: u64,
     pub tcb: u64,
+    /// Lowest address of the static TLS, `[tls, tcb)`; 0 when unknown.
+    pub tls: u64,
 }
 
 impl ThreadStack {
@@ -65,11 +72,13 @@ impl ThreadStack {
     }
 }
 
-/// The traced threads, the largest stack one can have, and the size of a TCB.
+/// The traced threads, the largest stack one can have, the size of a TCB, and the main
+/// thread, whose TCB is not at the top of its stack.
 pub struct Threads<'a> {
     pub stacks: &'a [ThreadStack],
     pub stack_cap: u64,
     pub tcb_size: u64,
+    pub main: i32,
 }
 
 /// The thread whose stack holds `addr` inside `r`.
@@ -77,6 +86,9 @@ struct StackHit {
     tid: i32,
     sp: u64,
     ambiguous: bool,
+    /// The thread's sp is off this stack (a handler on its sigaltstack): the hit is
+    /// below its TCB at this `fs_base`.
+    off_stack_tcb: Option<u64>,
 }
 
 impl StackHit {
@@ -85,7 +97,21 @@ impl StackHit {
             tid: t.tid,
             sp: t.sp,
             ambiguous,
+            off_stack_tcb: None,
         }
+    }
+
+    /// Where `addr` sits on the stack: sp-relative, or below `fs_base` when sp is off it.
+    fn position(&self, addr: u64) -> String {
+        match self.off_stack_tcb {
+            Some(tcb) => format!("0x{:x} below fs_base, sp off this stack", tcb - addr),
+            None => sp_relative(addr, self.sp),
+        }
+    }
+
+    /// The point `stack_cap` is measured from.
+    fn anchor(&self) -> u64 {
+        self.off_stack_tcb.unwrap_or(self.sp)
     }
 }
 
@@ -108,11 +134,49 @@ impl Threads<'_> {
             .map(|t| (t.tid, addr - t.tcb))
     }
 
+    /// Thread whose static TLS (`[tls, fs_base)`) holds `addr`, and the distance below
+    /// that `fs_base`.
+    fn tls_hit(&self, addr: u64) -> Option<(i32, u64)> {
+        self.stacks
+            .iter()
+            .find(|t| t.tls != 0 && addr >= t.tls && addr < t.tcb)
+            .map(|t| (t.tid, t.tcb - addr))
+    }
+
+    /// Known TCBs in `r` that top a stack: all but the main thread's.
+    fn stack_tcbs<'s>(&'s self, r: &'s MemRegion) -> impl Iterator<Item = &'s ThreadStack> {
+        self.stacks
+            .iter()
+            .filter(move |t| t.tid != self.main && t.tcb != 0 && r.contains(t.tcb))
+    }
+
+    /// End of the highest stack-topping TCB in `r` below `at`, other than `tid`'s.
+    fn tcb_end_below(&self, at: u64, r: &MemRegion, tid: i32) -> Option<u64> {
+        self.stack_tcbs(r)
+            .filter(|o| o.tid != tid && o.tcb < at)
+            .map(|o| o.tcb.saturating_add(self.tcb_size))
+            .max()
+    }
+
+    /// Bottom of the slice the TCB at `top` ends when another TCB sits above it in `r`
+    /// (slices of one buffer): one slice of that size below the end of the TCB, assuming
+    /// equal slices.
+    fn slice_bottom(&self, top: u64, r: &MemRegion) -> Option<u64> {
+        let next = self
+            .stack_tcbs(r)
+            .map(|o| o.tcb)
+            .filter(|&o| o > top)
+            .min()?;
+        Some(top.saturating_add(self.tcb_size).saturating_sub(next - top))
+    }
+
     /// Thread whose stack holds `addr` in an unnamed or heap mapping `r` outside every
-    /// TCB ([`Self::tcb_hit`] goes first), in order: from its sp (less the red zone) up
-    /// to its TCB; above the greatest sp at or below `addr` when that thread's TCB is
-    /// unknown (a guess); else the unused part of the nearest stack above, down to its
-    /// [`Self::floor`]. `guarded`: `r` starts right above a no-access mapping.
+    /// TCB and static TLS ([`Self::tcb_hit`] and [`Self::tls_hit`] go first), in order:
+    /// from its sp (less the red zone) up to its TCB; below the TCB of a thread whose sp
+    /// is off its stack ([`Self::off_stack_hit`], a guess); above the greatest sp at or
+    /// below `addr` when that thread's TCB is unknown (a guess); else the unused part of
+    /// the nearest stack above, down to its [`Self::floor`]. `guarded`: `r` starts right
+    /// above a no-access mapping.
     fn stack_hit(&self, addr: u64, r: &MemRegion, guarded: bool) -> Option<StackHit> {
         let stacks = self.in_region(r);
         let bounded = stacks
@@ -123,12 +187,15 @@ impl Threads<'_> {
         if let Some(t) = bounded {
             return Some(StackHit::of(t, false));
         }
+        if let Some(hit) = self.off_stack_hit(addr, r, guarded) {
+            return Some(hit);
+        }
         let below = stacks.iter().filter(|t| t.sp <= addr).max_by_key(|t| t.sp);
         if let Some(t) = below.filter(|t| t.top_in(r).is_none()) {
             return Some(StackHit::of(t, true));
         }
         let above = stacks.iter().filter(|t| t.sp > addr).min_by_key(|t| t.sp)?;
-        if addr < self.floor(above, below, &stacks, r, guarded) {
+        if addr < self.floor(above, below, r, guarded) {
             return None;
         }
         Some(StackHit::of(
@@ -137,29 +204,60 @@ impl Threads<'_> {
         ))
     }
 
+    /// A thread whose sp is off its stack (a handler on its sigaltstack) keeps the stack
+    /// below its TCB in an unnamed mapping `r`, where its interrupted frames are: below
+    /// the nearest such TCB above `addr`, down to the end of any other TCB or the
+    /// greatest other sp below it, one slice below the end of its TCB
+    /// ([`Self::slice_bottom`]), or the start of a guarded `r` when nothing else is
+    /// below. How deep the frames go is unknown, so the hit is a guess.
+    fn off_stack_hit(&self, addr: u64, r: &MemRegion, guarded: bool) -> Option<StackHit> {
+        if !r.path.is_empty() {
+            return None;
+        }
+        let t = self
+            .stack_tcbs(r)
+            .filter(|t| !(r.contains(t.sp) && t.sp <= t.tcb) && addr < t.tcb)
+            .min_by_key(|t| t.tcb)?;
+        let sp_below = self
+            .in_region(r)
+            .into_iter()
+            .filter(|o| o.tid != t.tid && o.sp < t.tcb)
+            .map(|o| o.sp)
+            .max();
+        let lower = self.tcb_end_below(t.tcb, r, t.tid).max(sp_below);
+        let bottom = match self.slice_bottom(t.tcb, r) {
+            Some(b) => b,
+            None if guarded && lower.is_none() => r.start,
+            None => 0,
+        };
+        if addr < lower.unwrap_or(0).max(bottom) {
+            return None;
+        }
+        Some(StackHit {
+            tid: t.tid,
+            sp: t.sp,
+            ambiguous: true,
+            off_stack_tcb: Some(t.tcb),
+        })
+    }
+
     /// Lowest address of `t`'s stack in `r`, never inside the TCB of `below` (the thread
-    /// with the next lower sp, whose TCB is known). The bottom itself: when another TCB
-    /// sits above `t`'s in `r` (slices of one buffer), one slice of that size below the
-    /// end of `t`'s TCB, assuming equal slices; else the start of `r` when `t` is the
-    /// lowest stack and a guard sits below `r` (glibc allocates the stack block right
-    /// above it); else unknown, and only `stack_cap` bounds it.
+    /// with the next lower sp, whose TCB is known) or of any other thread below `t`'s
+    /// sp. The bottom itself: when another TCB sits above `t`'s in `r`, one slice below
+    /// the end of `t`'s TCB ([`Self::slice_bottom`]); else the start of `r` when `t` is
+    /// the lowest stack and a guard sits below `r` (glibc allocates the stack block
+    /// right above it); else unknown, and only `stack_cap` bounds it.
     fn floor(
         &self,
         t: &ThreadStack,
         below: Option<&ThreadStack>,
-        stacks: &[ThreadStack],
         r: &MemRegion,
         guarded: bool,
     ) -> u64 {
-        let past_lower_tcb = below.map_or(0, |b| b.tcb.saturating_add(self.tcb_size));
-        let slice_below = t.top_in(r).and_then(|top| {
-            let next = stacks
-                .iter()
-                .filter_map(|o| o.top_in(r))
-                .filter(|&o| o > top)
-                .min()?;
-            Some(top.saturating_add(self.tcb_size).saturating_sub(next - top))
-        });
+        let past_lower_tcb = below
+            .map_or(0, |b| b.tcb.saturating_add(self.tcb_size))
+            .max(self.tcb_end_below(t.sp, r, t.tid).unwrap_or(0));
+        let slice_below = t.top_in(r).and_then(|top| self.slice_bottom(top, r));
         let bottom = match slice_below {
             Some(b) => b,
             None if guarded && below.is_none() => r.start,
@@ -224,6 +322,7 @@ pub fn classify(
         symbol: None,
         thread_stack_of: None,
         tcb_of: None,
+        tls_of: None,
         ambiguous: false,
         near_thread_stack: None,
         stale_perf_map: None,
@@ -266,9 +365,10 @@ pub fn classify(
         .checked_sub(1)
         .map(|j| &regions[j])
         .is_some_and(|g| g.end == r.start && g.perms.starts_with("---"));
-    let tcb = threads.tcb_hit(addr).filter(|_| {
-        (anon || r.path == "[heap]" || r.path == "[stack]") && r.perms.starts_with('r')
-    });
+    let thread_area =
+        (anon || r.path == "[heap]" || r.path == "[stack]") && r.perms.starts_with('r');
+    let tcb = threads.tcb_hit(addr).filter(|_| thread_area);
+    let tls = threads.tls_hit(addr).filter(|_| thread_area);
     let (class, summary) = if let Some((tid, at)) = tcb {
         out.tcb_of = Some(tid);
         if r.path == "[heap]" {
@@ -276,6 +376,17 @@ pub fn classify(
             ("heap", s)
         } else {
             ("tcb", format!("TCB of thread {tid} (fs_base+0x{at:x})"))
+        }
+    } else if let Some((tid, below)) = tls {
+        out.tls_of = Some(tid);
+        if r.path == "[heap]" {
+            let s = format!("[heap] +0x{off:x} (static TLS of thread {tid}, fs_base-0x{below:x})");
+            ("heap", s)
+        } else {
+            (
+                "tls",
+                format!("static TLS of thread {tid} (fs_base-0x{below:x})"),
+            )
         }
     } else if r.path == "[heap]" {
         // Not below an sp: heap data under a stack buffer is not that stack.
@@ -305,11 +416,11 @@ pub fn classify(
         }
     } else if let Some(h) = threads
         .stack_hit(addr, r, guarded)
-        .filter(|h| anon && h.sp.abs_diff(addr) <= threads.stack_cap)
+        .filter(|h| anon && h.anchor().abs_diff(addr) <= threads.stack_cap)
     {
         out.thread_stack_of = Some(h.tid);
         out.ambiguous = h.ambiguous;
-        let at = sp_relative(addr, h.sp);
+        let at = h.position(addr);
         ("stack", format!("stack of thread {} ({at})", h.tid))
     } else if anon && r.perms.starts_with("---") {
         let above = regions.get(i + 1).filter(|n| n.start == r.end);
@@ -392,15 +503,27 @@ mod tests {
 7f0005001000-7f0005200000 rw-p 00000000 00:00 0
 7f0006000000-7f0006001000 ---p 00000000 00:00 0
 7f0006001000-7f0006101000 rw-p 00000000 00:00 0
+7f0006f00000-7f0006f08000 rw-p 00000000 00:00 0
+7f0007000000-7f0007001000 ---p 00000000 00:00 0
+7f0007001000-7f0007101000 rw-p 00000000 00:00 0
 7ffc00000000-7ffc00021000 rw-p 00000000 00:00 0 [stack]
 7ffc00100000-7ffc00102000 r-xp 00000000 00:00 0 [vdso]
 ";
 
     const fn t(tid: i32, sp: u64, tcb: u64) -> ThreadStack {
-        ThreadStack { tid, sp, tcb }
+        ThreadStack {
+            tid,
+            sp,
+            tcb,
+            tls: 0,
+        }
     }
 
-    /// 100 is the main thread (TCB outside `[stack]`), 101 a glibc thread. 102-104 run
+    const fn with_tls(t: ThreadStack, tls: u64) -> ThreadStack {
+        ThreadStack { tls, ..t }
+    }
+
+    /// 100 is the main thread (TCB and static TLS outside `[stack]`), 101 a glibc thread. 102-104 run
     /// on custom stacks carved from one 32 MiB mmap (one VMA): 102 and 103 in adjacent
     /// 1 MiB slices at the bottom with their TCBs at each slice's top, then unrelated
     /// memory up to 104, whose TCB is unknown. 105 runs on a stack malloc'd in [heap].
@@ -408,9 +531,11 @@ mod tests {
     /// merged below and above, each TCB (0x940 bytes) at the top of its slice. 108 runs
     /// on a glibc stack above a guard; 109 and 110 on 256 KiB slices of an mmap the
     /// kernel merged on top of it, one unrelated slice above 108's TCB. 111 and 112 run
-    /// on the top two of four 256 KiB slices of an mmap with a guard page below it.
+    /// on the top two of four 256 KiB slices of an mmap with a guard page below it. 113
+    /// runs a handler on a sigaltstack mmap'd apart from its glibc stack, whose top holds
+    /// its static TLS and TCB.
     const STACKS: &[ThreadStack] = &[
-        t(100, 0x7ffc_0002_0000, 0x7f00_00d0_0000),
+        with_tls(t(100, 0x7ffc_0002_0000, 0x7f00_00d0_0800), 0x7f00_00d0_0700),
         t(101, 0x7f00_0080_0000, 0x7f00_0080_0f00),
         t(102, 0x7f00_010f_0000, 0x7f00_010f_f000),
         t(103, 0x7f00_011f_0000, 0x7f00_011f_f000),
@@ -423,6 +548,7 @@ mod tests {
         t(110, 0x7f00_051b_0000, 0x7f00_051b_f6c0),
         t(111, 0x7f00_060b_0000, 0x7f00_060c_06c0),
         t(112, 0x7f00_060f_0000, 0x7f00_0610_06c0),
+        with_tls(t(113, 0x7f00_06f0_7000, 0x7f00_0710_06c0), 0x7f00_0710_0600),
     ];
 
     fn class_of(addr: u64) -> AddrClass {
@@ -431,6 +557,7 @@ mod tests {
             stacks: STACKS,
             stack_cap: 1 << 20,
             tcb_size: DEFAULT_TCB_SIZE,
+            main: 100,
         };
         classify(addr, &regions, None, &threads)
     }
@@ -510,7 +637,7 @@ mod tests {
         }
         assert_eq!(class_of(0x7f00_0407_f6bf).thread_stack_of, Some(106));
         // The main thread's sp is in [stack], its TCB in an anonymous mapping elsewhere.
-        let main = class_of(0x7f00_00d0_0010);
+        let main = class_of(0x7f00_00d0_0810);
         assert_eq!((main.class, main.tcb_of), ("tcb", Some(100)), "{main:?}");
         assert_eq!(main.near_thread_stack, None);
 
@@ -552,6 +679,44 @@ mod tests {
         }
         let low = class_of(0x7f00_0608_2000);
         assert_eq!(low.thread_stack_of, Some(111), "{low:?}");
+    }
+
+    #[test]
+    fn static_tls_is_named_and_a_stack_stays_its_threads_while_sp_is_elsewhere() {
+        // #564: the main thread's static TLS, right below its fs_base; below that, its
+        // TCB tops no stack, so plain anon.
+        let tls = class_of(0x7f00_00d0_07f0);
+        assert_eq!((tls.class, tls.tls_of), ("tls", Some(100)), "{tls:?}");
+        assert_eq!(tls.summary, "static TLS of thread 100 (fs_base-0x10)");
+        assert_eq!((tls.thread_stack_of, tls.tcb_of), (None, None));
+        let lowest = class_of(0x7f00_00d0_0700);
+        assert_eq!(lowest.tls_of, Some(100), "{lowest:?}");
+        let under = class_of(0x7f00_00d0_06f8);
+        assert_eq!(
+            (under.class, under.tls_of, under.thread_stack_of),
+            ("anon", None, None),
+            "{under:?}"
+        );
+
+        // 113 runs on its sigaltstack: its regular stack still holds its interrupted
+        // frames, a guess down to the guard.
+        for addr in [0x7f00_0710_05f8, 0x7f00_0700_1000] {
+            let c = class_of(addr);
+            assert_eq!((c.class, c.thread_stack_of), ("stack", Some(113)), "{c:?}");
+            assert!(c.ambiguous, "{c:?}");
+        }
+        assert_eq!(
+            class_of(0x7f00_0710_0500).summary,
+            "stack of thread 113 (0x1c0 below fs_base, sp off this stack)"
+        );
+        let tls = class_of(0x7f00_0710_0680);
+        assert_eq!((tls.class, tls.tls_of), ("tls", Some(113)), "{tls:?}");
+        assert_eq!(tls.summary, "static TLS of thread 113 (fs_base-0x40)");
+        assert_eq!(class_of(0x7f00_0710_06c0).tcb_of, Some(113));
+        // The sigaltstack it runs on is the stack it is on now.
+        let alt = class_of(0x7f00_06f0_7010);
+        assert_eq!((alt.class, alt.thread_stack_of), ("stack", Some(113)));
+        assert_eq!(alt.summary, "stack of thread 113 (sp+0x10)");
     }
 
     #[test]
