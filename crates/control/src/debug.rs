@@ -51,6 +51,11 @@ pub struct StopReason {
     /// Data watchpoint hit: address, length, old and new bytes, writing instruction.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub watch: Option<Value>,
+    /// One trap hit several data watchpoints that stop here (a 16-byte store over two
+    /// watched fields, #602): each one's `watch` detail, lowest id first. `watch` is the
+    /// reported id's entry, the others' ids are in `also_hit`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub watches: Option<Vec<Value>>,
     /// Target stdout/stderr printed since the previous stop.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub output: Option<Value>,
@@ -358,6 +363,7 @@ fn check_captures(capture: &[String], log: bool) -> Result<Option<Arc<[String]>>
 fn hand_back_at_cap(mut reason: StopReason) -> (StopReason, Option<u64>) {
     reason.kind = "log_limit".into();
     reason.watch = None;
+    reason.watches = None;
     reason.also_hit = None;
     let resumed = reason.breakpoint_id.take();
     (reason, resumed)
@@ -1902,6 +1908,8 @@ impl DebugSession {
             let mut stops = vec![id];
             stops.extend(hit.also_hit.into_iter().flatten());
             stops.extend(reason.also_hit.take().into_iter().flatten());
+            stops.sort_unstable();
+            stops.dedup();
             reason.also_hit = Some(stops);
         }
         if hit.logged.is_some() {
@@ -2801,7 +2809,13 @@ impl DebugSession {
                     ids.sort_unstable();
                     ids
                 }
-                _ => Vec::new(),
+                // Every watchpoint the trap hit (#602).
+                _ => reason
+                    .watches
+                    .iter()
+                    .flatten()
+                    .filter_map(|w| w["breakpoint_id"].as_u64())
+                    .collect(),
             };
             let ids = if ids.is_empty() { vec![id] } else { ids };
             ids.iter()
@@ -2850,11 +2864,26 @@ impl DebugSession {
 
     /// Report the lowest of the stopping ids `stops` (ascending, non-empty), the rest
     /// in `also_hit`. At a site with a hardware and a software breakpoint the kind is
-    /// the reported id's (#578).
+    /// the reported id's (#578). Of several watchpoints one trap hit (#602), `watch` is
+    /// the reported id's detail and `watches` keeps only the stopping ones.
     fn report_stops(&self, reason: &mut StopReason, stops: Vec<u64>) -> AutoResume {
         if let Some((&first, rest)) = stops.split_first() {
             reason.breakpoint_id = Some(first);
             reason.also_hit = (!rest.is_empty()).then(|| rest.to_vec());
+            if let Some(all) = reason.watches.take() {
+                let kept: Vec<Value> = all
+                    .into_iter()
+                    .filter(|w| {
+                        w["breakpoint_id"]
+                            .as_u64()
+                            .is_some_and(|id| stops.contains(&id))
+                    })
+                    .collect();
+                if let Some(w) = kept.first() {
+                    reason.watch = Some(w.clone());
+                }
+                reason.watches = (kept.len() > 1).then_some(kept);
+            }
             let kind = self
                 .active_slot()
                 .ok()
@@ -2880,7 +2909,13 @@ impl DebugSession {
         // Source pc: the breakpoint site, or for a watchpoint the writing instruction
         // (the trap fires after it, so pc_after - 1 lies inside it).
         let rip = regs.get("rip").and_then(Value::as_u64).unwrap_or(0);
-        let (pc, old, new) = match &reason.watch {
+        let watch = reason
+            .watches
+            .iter()
+            .flatten()
+            .find(|w| w["breakpoint_id"].as_u64() == Some(id))
+            .or(reason.watch.as_ref());
+        let (pc, old, new) = match watch {
             Some(w) => (
                 w["pc_after"].as_u64().unwrap_or(rip).saturating_sub(1),
                 w["old_hex"].as_str().unwrap_or("").to_string(),
@@ -4091,21 +4126,23 @@ impl DebugSession {
                     .ok()
                     .and_then(|r| r.get("rip").and_then(Value::as_u64));
                 reason.location = rip.and_then(|rip| resolver.label(rip));
-                if let Some(w) = reason.watch.as_mut() {
+                let details = reason
+                    .watch
+                    .iter_mut()
+                    .chain(reason.watches.iter_mut().flatten());
+                for w in details {
                     if let Some(pc) = w["pc_after"].as_u64() {
                         w["pc_after_location"] = serde_json::json!(resolver.label(pc));
                         // The trap fires after the access: pc_after - 1 is inside the
                         // instruction that made it, so its line is the writer's line.
                         w["writer_location"] = serde_json::json!(resolver.label(pc - 1));
                     }
-                }
-                // Heap and stack addresses have no symbol: fall back to the region summary.
-                let watched = reason.watch.as_ref().and_then(|w| w["addr"].as_u64());
-                if let Some(addr) = watched {
-                    let location = resolver.label(addr).or_else(|| {
-                        Some(self.classify_with(addr, &regions, &resolver).ok()?.summary)
-                    });
-                    if let Some(w) = reason.watch.as_mut() {
+                    // Heap and stack addresses have no symbol: fall back to the region
+                    // summary.
+                    if let Some(addr) = w["addr"].as_u64() {
+                        let location = resolver.label(addr).or_else(|| {
+                            Some(self.classify_with(addr, &regions, &resolver).ok()?.summary)
+                        });
                         w["addr_location"] = serde_json::json!(location);
                     }
                 }
@@ -6272,6 +6309,7 @@ impl DebugSession {
         let mut breakpoint_id = None;
         let mut kind = "signal".to_string();
         let mut watch = None;
+        let mut watches = None;
         let mut also_hit = None;
         let mut landed = false;
         if sig == Signal::SIGTRAP {
@@ -6290,70 +6328,33 @@ impl DebugSession {
                 // an earlier trap nobody classified, never this stop's (#598).
                 let int3 = si.is_some_and(|si| si.code() == libc::SI_KERNEL);
                 let dr6 = if int3 { 0 } else { dr6 };
-                for slot_i in 0..HW_BREAKPOINT_SLOTS {
-                    if dr6 & (1u64 << slot_i) == 0 {
-                        continue;
-                    }
-                    let hit = self.active_slot_mut().ok().and_then(|slot| {
-                        let id = slot.hw_slots[slot_i]?;
-                        let bp = slot.breakpoints.get_mut(&id)?;
-                        if !bp.enabled {
-                            return None;
-                        }
-                        bp.hit_count += 1;
-                        Some((id, bp.kind, bp.addr, bp.last_bytes.clone(), bp.hit_count))
-                    });
-                    let Some((id, bp_kind, addr, before, hits)) = hit else {
-                        continue;
-                    };
+                let hits = self.take_watch_hits(tp, dr6, stop_pc);
+                if let Some((first, rest)) = hits.split_first() {
+                    kind = "watchpoint".into();
+                    breakpoint_id = first["breakpoint_id"].as_u64();
+                    watch = Some(first.clone());
+                    let rest: Vec<u64> = rest
+                        .iter()
+                        .filter_map(|w| w["breakpoint_id"].as_u64())
+                        .collect();
+                    also_hit = (!rest.is_empty()).then_some(rest);
+                    watches = (hits.len() > 1).then_some(hits);
+                    self.sync_ir_breakpoints();
+                } else if let Some((id, addr)) = self.take_hw_exec_hit(dr6) {
                     breakpoint_id = Some(id);
-                    if let BreakpointKind::Watch { len, .. } = bp_kind {
-                        kind = "watchpoint".into();
-                        let mut now = vec![0u8; len as usize];
-                        let read_ok = read_proc_mem(tp, addr, &mut now).is_ok();
-                        if read_ok {
-                            if let Some(bp) = self
-                                .active_slot_mut()
-                                .ok()
-                                .and_then(|s| s.breakpoints.get_mut(&id))
-                            {
-                                bp.last_bytes = Some(now.clone());
-                            }
-                        }
-                        let pc_after = get_user_regs(tp)
-                            .ok()
-                            .and_then(|r| r.get("rip").and_then(Value::as_u64));
-                        let changed = before
-                            .as_ref()
-                            .filter(|_| read_ok)
-                            .map(|b| b.as_slice() != now.as_slice());
-                        watch = Some(serde_json::json!({
-                            "breakpoint_id": id,
-                            "watch": bp_kind.name(),
-                            "addr": addr,
-                            "addr_hex": format!("0x{addr:x}"),
-                            "len": len,
-                            "hit_count": hits,
-                            "old_hex": before.map(hex::encode),
-                            "new_hex": read_ok.then(|| hex::encode(&now)),
-                            "changed": changed,
-                            "pc_after": pc_after,
-                            "tid": tid,
-                        }));
-                    } else {
-                        kind = "hardware_breakpoint".into();
-                        if stop_pc == Some(addr) {
-                            also_hit = self.merge_software_site(tp, addr)?;
-                        }
+                    kind = "hardware_breakpoint".into();
+                    if stop_pc == Some(addr) {
+                        also_hit = self.merge_software_site(tp, addr)?;
+                        // A step whose trap also names the hardware execute breakpoint
+                        // of a site it landed on: that stop merged the int3 hit, a
+                        // landing (#596).
+                        landed = also_hit.is_some();
                     }
                     self.sync_ir_breakpoints();
-                    break;
                 }
             }
             let trap = sigtrap_cause(si.map(|si| si.code()), dr6_bs);
-            // A step whose trap also names the hardware execute breakpoint of a site
-            // it landed on: that stop merged the int3 hit above, a landing (#596).
-            landed = trap == TrapCause::Step && also_hit.is_some();
+            landed &= trap == TrapCause::Step;
             // Only an int3 trap leaves RIP one byte past a site and needs the rewind. A
             // single-step that ran the original instruction restored under RIP ends
             // there too, one byte into `push rbp` for example: rewinding it would run
@@ -6407,6 +6408,7 @@ impl DebugSession {
             exit_code: None,
             breakpoint_id,
             watch,
+            watches,
             also_hit,
             tid: Some(tid),
             threads: (threads_total > 1).then_some(threads_total),
@@ -6443,6 +6445,76 @@ impl DebugSession {
         slot.pending_rearm = Some((ids[0], tp.as_raw()));
         write_proc_mem(tp, addr, &[original])?;
         Ok(Some(ids))
+    }
+
+    /// Every enabled data watchpoint whose DR6 bit is set in `dr6` (one instruction can
+    /// touch several, #602): count the hit, read the bytes now and return each one's
+    /// `watch` detail, lowest id first. `pc_after` is the trap's RIP.
+    fn take_watch_hits(&mut self, tp: Pid, dr6: u64, pc_after: Option<u64>) -> Vec<Value> {
+        let Ok(slot) = self.active_slot_mut() else {
+            return Vec::new();
+        };
+        let mut ids: Vec<u64> = (0..HW_BREAKPOINT_SLOTS)
+            .filter(|i| dr6 & (1u64 << i) != 0)
+            .filter_map(|i| slot.hw_slots[i])
+            .collect();
+        ids.sort_unstable();
+        ids.dedup();
+        let mut hits = Vec::new();
+        for id in ids {
+            let Some(bp) = slot.breakpoints.get_mut(&id) else {
+                continue;
+            };
+            let BreakpointKind::Watch { len, .. } = bp.kind else {
+                continue;
+            };
+            if !bp.enabled {
+                continue;
+            }
+            bp.hit_count += 1;
+            let mut now = vec![0u8; len as usize];
+            let read_ok = read_proc_mem(tp, bp.addr, &mut now).is_ok();
+            let before = if read_ok {
+                bp.last_bytes.replace(now.clone())
+            } else {
+                bp.last_bytes.clone()
+            };
+            let changed = before
+                .as_ref()
+                .filter(|_| read_ok)
+                .map(|b| b.as_slice() != now.as_slice());
+            let addr = bp.addr;
+            hits.push(serde_json::json!({
+                "breakpoint_id": id,
+                "watch": bp.kind.name(),
+                "addr": addr,
+                "addr_hex": format!("0x{addr:x}"),
+                "len": len,
+                "hit_count": bp.hit_count,
+                "old_hex": before.map(hex::encode),
+                "new_hex": read_ok.then(|| hex::encode(&now)),
+                "changed": changed,
+                "pc_after": pc_after,
+                "tid": tp.as_raw(),
+            }));
+        }
+        hits
+    }
+
+    /// The enabled hardware execute breakpoint in the lowest DR6-flagged slot of `dr6`,
+    /// its hit counted: `(id, addr)`.
+    fn take_hw_exec_hit(&mut self, dr6: u64) -> Option<(u64, u64)> {
+        let slot = self.active_slot_mut().ok()?;
+        let bp = (0..HW_BREAKPOINT_SLOTS)
+            .filter(|i| dr6 & (1u64 << i) != 0)
+            .filter_map(|i| slot.hw_slots[i])
+            .find_map(|id| {
+                let bp = slot.breakpoints.get(&id)?;
+                (bp.enabled && matches!(bp.kind, BreakpointKind::Hardware)).then_some(id)
+            })?;
+        let bp = slot.breakpoints.get_mut(&bp)?;
+        bp.hit_count += 1;
+        Some((bp.id, bp.addr))
     }
 }
 
