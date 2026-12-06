@@ -925,7 +925,7 @@ async fn go_binary_launches_and_is_detected() {
     let state = registered_state(&base, &root).await;
 
     tool(&state, "launch", json!({ "binary": "gofixture" })).await;
-    tool(&state, "set_breakpoint", json!({ "addr": "main.main" })).await;
+    let bp = tool(&state, "set_breakpoint", json!({ "addr": "main.main" })).await;
     let stop = tool(&state, "continue", json!({ "timeout_ms": 20000 })).await;
     assert_eq!(stop["stop_reason"]["kind"], "breakpoint", "{stop}");
 
@@ -937,21 +937,26 @@ async fn go_binary_launches_and_is_detected() {
     );
     assert_eq!(info["go_version"], go_version.trim(), "{info}");
 
-    // Goroutines, timers and the os/exec child all run under ptrace and seccomp.
-    let exit = tool(&state, "continue", json!({ "timeout_ms": 20000 })).await;
+    // Goroutines, timers and the os/exec child all run under ptrace and seccomp, up to
+    // the stop at process exit (#529) and on to the reaped exit. Go may exit_group from
+    // any thread, and a `continue` from an `exiting` stop of a thread other than the
+    // leader fails (PTRACE_POKEDATA: ESRCH) while a software breakpoint is still armed:
+    // remove it first so the target is always reaped (#581).
+    tool(&state, "remove_breakpoint", json!({ "id": bp["id"] })).await;
+    let (hits, exit) = breakpoints_to_exit(&state).await;
+    assert!(hits.is_empty(), "{hits:?}");
     assert_eq!(exit["stop_reason"]["kind"], "exited", "{exit}");
     assert_eq!(exit["stop_reason"]["exit_code"], 0, "{exit}");
-    assert_eq!(
-        exit["stop_reason"]["output"]["stdout"]["text"], "squares [0 1 4 9]\n",
-        "{exit}"
-    );
+    let out = tool(&state, "read_output", json!({})).await;
+    assert_eq!(out["stdout"]["text"], "squares [0 1 4 9]\n", "{out}");
 
     tool(&state, "launch", json!({ "binary": "gofixture-stripped" })).await;
     let info = tool(&state, "runtime_info", json!({})).await;
     assert_eq!(hints(&info), ["go"], "{info}");
     assert_eq!(info["evidence"]["go"], "section .go.buildinfo", "{info}");
     assert_eq!(info["go_version"], go_version.trim(), "{info}");
-    let exit = tool(&state, "continue", json!({ "timeout_ms": 20000 })).await;
+    let (_, exit) = breakpoints_to_exit(&state).await;
+    assert_eq!(exit["stop_reason"]["kind"], "exited", "{exit}");
     assert_eq!(exit["stop_reason"]["exit_code"], 0, "{exit}");
     let _ = std::fs::remove_dir_all(&base);
 }
@@ -1323,6 +1328,25 @@ async fn cont_to_exit(state: &Arc<Mutex<AppState>>) -> Value {
     let exiting = cont(state).await;
     assert_eq!(exiting["stop_reason"]["kind"], "exiting", "{exiting}");
     cont(state).await
+}
+
+/// `continue` until the target is gone (`exited` or `signaled`), passing at most one
+/// stop at process exit (#490), so it works with any `stop_at_exit` except `threads`.
+/// Returns the breakpoint stops on the way and the final stop; any other stop fails.
+/// Check output with `read_output`: each stop carries only what the capture threads
+/// drained so far, so the last write can land on `exiting` or on the final stop.
+async fn breakpoints_to_exit(state: &Arc<Mutex<AppState>>) -> (Vec<Value>, Value) {
+    let mut hits = Vec::new();
+    let mut exiting = false;
+    loop {
+        let stop = cont(state).await;
+        match text(&stop["stop_reason"]["kind"]) {
+            "breakpoint" if !exiting => hits.push(stop),
+            "exiting" if !exiting => exiting = true,
+            "exited" | "signaled" => return (hits, stop),
+            _ => panic!("unexpected stop after {} hits: {stop}", hits.len()),
+        }
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -5366,20 +5390,13 @@ async fn vfork_single_thread_child_calls_bp_fn() {
     let (state, _root) = pthread_state("vfork-single", "vs", VFORK_SINGLE_FIXTURE).await;
     tool(&state, "launch", json!({ "binary": "vs" })).await;
     tool(&state, "set_breakpoint", json!({ "addr": "tick" })).await;
-    let mut hits = 0;
-    let exit = loop {
-        let stop = cont(&state).await;
-        if stop["stop_reason"]["kind"] == "breakpoint" {
-            hits += 1;
-            continue;
-        }
-        break stop;
-    };
-    assert_eq!(hits, 3);
-    assert_eq!(
-        exit["stop_reason"]["output"]["stdout"]["text"], "ok=3\n",
-        "{exit}"
-    );
+    // The children run free of int3: only the parent's three `tick(i)` calls stop.
+    let (hits, exit) = breakpoints_to_exit(&state).await;
+    assert_eq!(hits.len(), 3, "{hits:?}");
+    assert_eq!(exit["stop_reason"]["kind"], "exited", "{exit}");
+    assert_eq!(exit["stop_reason"]["exit_code"], 0, "{exit}");
+    let out = tool(&state, "read_output", json!({})).await;
+    assert_eq!(out["stdout"]["text"], "ok=3\n", "{out}");
 }
 
 /// A thread waiting on a vfork child is killed by another thread's execve, so it
