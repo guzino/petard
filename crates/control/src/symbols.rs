@@ -1005,14 +1005,14 @@ impl SymbolCache {
 
     /// The perf map of `pid`, re-read when its size or mtime changed: from where the last
     /// read stopped when the file only grew, else from the start. The path is opened
-    /// through `/proc/<pid>/root` so it is the target's `/tmp`, without following a final
-    /// symlink and only as a regular file.
-    fn perf_map(&mut self, pid: i32) -> Option<PerfMap> {
+    /// through `/proc/<via>/root` (`via`: a live thread of `pid`) so it is the target's
+    /// `/tmp`, without following a final symlink and only as a regular file.
+    fn perf_map(&mut self, pid: i32, via: i32) -> Option<PerfMap> {
         let path = format!("/tmp/perf-{pid}.map");
         let opened = fs::OpenOptions::new()
             .read(true)
             .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-            .open(format!("/proc/{pid}/root{path}"))
+            .open(format!("/proc/{via}/root{path}"))
             .and_then(|f| Ok((f.metadata()?, f)));
         let (meta, mut file) = match opened {
             Ok((meta, file)) if meta.is_file() => (meta, file),
@@ -1064,10 +1064,12 @@ impl SymbolCache {
         })
     }
 
-    /// Resolver for process `pid` from its current memory regions.
+    /// Resolver for process `pid` from its current memory regions, its `/proc` files read
+    /// through `via`, a live thread of it.
     pub fn resolver(
         &mut self,
         pid: i32,
+        via: i32,
         regions: &[MemRegion],
         main_binary: Option<&str>,
     ) -> Resolver {
@@ -1110,7 +1112,7 @@ impl SymbolCache {
         Resolver {
             modules,
             main_unreadable,
-            perf_map: self.perf_map(pid),
+            perf_map: self.perf_map(pid, via),
         }
     }
 }
@@ -2645,35 +2647,35 @@ int main(int argc, char **) {
         let path = format!("/tmp/perf-{pid}.map");
         fs::write(&path, "1000 10 first\n2000 10 sec").unwrap();
         let mut cache = SymbolCache::default();
-        let map = cache.perf_map(pid).expect("perf map read");
+        let map = cache.perf_map(pid, pid).expect("perf map read");
         assert_eq!(map.path, path);
         assert_eq!(map.entries.by_start.len(), 1);
         assert_eq!(map.bytes, "1000 10 first\n".len() as u64);
         let mut f = fs::OpenOptions::new().append(true).open(&path).unwrap();
         std::io::Write::write_all(&mut f, b"ond\n").unwrap();
         drop(f);
-        let map = cache.perf_map(pid).unwrap();
+        let map = cache.perf_map(pid, pid).unwrap();
         assert_eq!(map.entries.at(0x2000).map(|r| r.2), Some("second"));
         fs::remove_file(&path).unwrap();
         fs::write(&path, "3000 10 rewritten\n").unwrap();
-        let map = cache.perf_map(pid).unwrap();
+        let map = cache.perf_map(pid, pid).unwrap();
         assert_eq!(map.entries.by_start.len(), 1, "{:?}", map.entries);
         assert_eq!(map.entries.at(0x3000).map(|r| r.2), Some("rewritten"));
 
         // Rewritten in place and longer than what was read: a new first line...
         rewrite_in_place(&path, "4000 10 fresh_a\n5000 10 fresh_b_long_name\n");
-        let map = cache.perf_map(pid).unwrap();
+        let map = cache.perf_map(pid, pid).unwrap();
         assert_eq!(perf_names(&map), ["fresh_a", "fresh_b_long_name"]);
         // ...and the same first line with a different second one.
         rewrite_in_place(&path, "4000 10 fresh_a\n6000 10 other_one_xx\n7000 1 x\n");
-        let map = cache.perf_map(pid).unwrap();
+        let map = cache.perf_map(pid, pid).unwrap();
         assert_eq!(perf_names(&map), ["fresh_a", "other_one_xx", "x"]);
         assert!(!map.truncated);
         cache.forget_process(pid);
         assert!(cache.perf_maps.is_empty());
 
         fs::remove_file(&path).unwrap();
-        assert!(cache.perf_map(pid).is_none());
+        assert!(cache.perf_map(pid, pid).is_none());
     }
 
     #[test]
@@ -2687,14 +2689,14 @@ int main(int argc, char **) {
         assert!(lead.len() > PERF_MAP_PREFIX);
         fs::write(&path, format!("{lead}9000 10 old_name_one\n")).unwrap();
         let mut cache = SymbolCache::default();
-        let map = cache.perf_map(pid).unwrap();
+        let map = cache.perf_map(pid, pid).unwrap();
         assert_eq!(map.entries.at(0x9000).map(|r| r.2), Some("old_name_one"));
         // Same first 256 bytes, and a newline where the last read stopped.
         rewrite_in_place(
             &path,
             &format!("{lead}9000 10 new_name_two\na000 10 appended\n"),
         );
-        let map = cache.perf_map(pid).unwrap();
+        let map = cache.perf_map(pid, pid).unwrap();
         assert_eq!(map.entries.at(0x9000).map(|r| r.2), Some("new_name_two"));
         assert_eq!(map.entries.at(0xa000).map(|r| r.2), Some("appended"));
         assert_eq!(map.entries.by_start.len(), 22, "{:?}", map.entries);
@@ -2708,11 +2710,11 @@ int main(int argc, char **) {
         let path = format!("/tmp/perf-{pid}.map");
         fs::write(&path, vec![b'x'; MAX_PERF_MAP_READ as usize]).unwrap();
         let mut cache = SymbolCache::default();
-        let first = cache.perf_map(pid).unwrap();
+        let first = cache.perf_map(pid, pid).unwrap();
         assert_eq!(first.bytes, MAX_PERF_MAP_READ);
         assert!(first.entries.by_start.is_empty());
         // The capped read is remembered: nothing is read or parsed again.
-        let second = cache.perf_map(pid).unwrap();
+        let second = cache.perf_map(pid, pid).unwrap();
         assert_eq!(second.bytes, MAX_PERF_MAP_READ);
         assert!(
             Arc::ptr_eq(&first.entries, &second.entries),
@@ -2721,7 +2723,7 @@ int main(int argc, char **) {
         let mut f = fs::OpenOptions::new().append(true).open(&path).unwrap();
         std::io::Write::write_all(&mut f, b"\n1000 10 after_cap\n").unwrap();
         drop(f);
-        let third = cache.perf_map(pid).unwrap();
+        let third = cache.perf_map(pid, pid).unwrap();
         assert_eq!(perf_names(&third), ["after_cap"]);
         fs::remove_file(&path).unwrap();
     }

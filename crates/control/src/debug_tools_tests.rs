@@ -925,7 +925,7 @@ async fn go_binary_launches_and_is_detected() {
     let state = registered_state(&base, &root).await;
 
     tool(&state, "launch", json!({ "binary": "gofixture" })).await;
-    let bp = tool(&state, "set_breakpoint", json!({ "addr": "main.main" })).await;
+    tool(&state, "set_breakpoint", json!({ "addr": "main.main" })).await;
     let stop = tool(&state, "continue", json!({ "timeout_ms": 20000 })).await;
     assert_eq!(stop["stop_reason"]["kind"], "breakpoint", "{stop}");
 
@@ -938,17 +938,39 @@ async fn go_binary_launches_and_is_detected() {
     assert_eq!(info["go_version"], go_version.trim(), "{info}");
 
     // Goroutines, timers and the os/exec child all run under ptrace and seccomp, up to
-    // the stop at process exit (#529) and on to the reaped exit. Go may exit_group from
-    // any thread, and a `continue` from an `exiting` stop of a thread other than the
-    // leader fails (PTRACE_POKEDATA: ESRCH) while a software breakpoint is still armed:
-    // remove it first so the target is always reaped (#581).
-    tool(&state, "remove_breakpoint", json!({ "id": bp["id"] })).await;
+    // the stop at process exit (#529) and on to the reaped exit, with the breakpoint
+    // still armed (#581).
     let (hits, exit) = breakpoints_to_exit(&state).await;
     assert!(hits.is_empty(), "{hits:?}");
     assert_eq!(exit["stop_reason"]["kind"], "exited", "{exit}");
     assert_eq!(exit["stop_reason"]["exit_code"], 0, "{exit}");
     let out = tool(&state, "read_output", json!({})).await;
     assert_eq!(out["stdout"]["text"], "squares [0 1 4 9]\n", "{out}");
+
+    // Go calls exit_group from any thread, often not the leader, which then ends first
+    // (#570): the exit stop is located from the exiting thread, and the armed int3 is
+    // rewritten through a thread that still has the memory.
+    for run in 0..20 {
+        tool(&state, "launch", json!({ "binary": "gofixture" })).await;
+        tool(&state, "set_breakpoint", json!({ "addr": "main.main" })).await;
+        let stop = tool(&state, "continue", json!({ "timeout_ms": 20000 })).await;
+        assert_eq!(
+            stop["stop_reason"]["kind"], "breakpoint",
+            "run {run}: {stop}"
+        );
+        let exiting = cont(&state).await;
+        assert_eq!(
+            exiting["stop_reason"]["kind"], "exiting",
+            "run {run}: {exiting}"
+        );
+        assert!(
+            exiting["stop_reason"]["location"].is_string(),
+            "run {run}: {exiting}"
+        );
+        let exit = cont(&state).await;
+        assert_eq!(exit["stop_reason"]["kind"], "exited", "run {run}: {exit}");
+        assert_eq!(exit["stop_reason"]["exit_code"], 0, "run {run}: {exit}");
+    }
 
     tool(&state, "launch", json!({ "binary": "gofixture-stripped" })).await;
     let info = tool(&state, "runtime_info", json!({})).await;
@@ -1854,7 +1876,8 @@ async fn pass_through_signal_during_step_off_does_not_repeat_the_hit() {
 /// says: `abort`, `segv`, a raw `exit_group(5)`, `exit(300)`, `exit(3)` with two
 /// parked workers (`threads`) or two workers blocked in `read` and `nanosleep`
 /// (`mid_syscall`), a leader `pthread_exit` before a worker's `exit(9)`
-/// (`leader_pthread_exit`) or the worker's own `pthread_exit` (`last_thread`), an
+/// (`leader_pthread_exit`, or `leader_gone_bump`: the worker calls `bump` first) or
+/// the worker's own `pthread_exit` (`last_thread`), an
 /// `execve` of `exit_group` from a worker (`exec_worker`), a forked child's `_exit(7)`
 /// (`fork`), a vfork child that execs `sleep` (`vfork`, still running at the exit),
 /// two workers ending together (`threads_exit_together`), the leader's `exit_group(5)`
@@ -1894,6 +1917,13 @@ void *block_sleep(void *arg) {
 void *exit_later(void *arg) {
     (void)arg;
     usleep(100000);
+    exit(9);
+}
+__attribute__((noinline)) void bump(void) { last_words += 1; }
+void *bump_then_exit(void *arg) {
+    (void)arg;
+    usleep(100000);
+    bump();
     exit(9);
 }
 void *end_quietly(void *arg) {
@@ -1941,6 +1971,10 @@ int main(int argc, char **argv) {
     }
     if (!strcmp(how, "leader_pthread_exit")) {
         pthread_create(&t[0], NULL, exit_later, NULL);
+        pthread_exit(NULL);
+    }
+    if (!strcmp(how, "leader_gone_bump")) {
+        pthread_create(&t[0], NULL, bump_then_exit, NULL);
         pthread_exit(NULL);
     }
     if (!strcmp(how, "last_thread")) {
@@ -2576,6 +2610,71 @@ async fn writes_are_refused_at_the_exit_stop() {
     let kinds: Vec<&str> = stops.iter().map(|s| s.0.as_str()).collect();
     assert_eq!(kinds, ["exiting", "exited"], "{stops:?}");
     assert_eq!(stops[1].2, 9, "{stops:?}");
+}
+
+/// The leader's `pthread_exit` leaves it a zombie without memory while the worker runs
+/// on (#570): every memory access, symbol lookup and int3 write goes through a thread
+/// that still has it, up to the worker's `exit(9)`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn worker_stop_after_the_leader_pthread_exit_is_usable() {
+    let _serial = crate::tracer::TEST_SERIAL.lock().await;
+    let (state, _root) = pthread_state("debug-leader-gone", "exits", EXIT_FIXTURE).await;
+    let pid = launch_exits(&state, "leader_gone_bump", "process").await;
+    tool(&state, "set_breakpoint", json!({ "addr": "bump" })).await;
+    let stop = cont(&state).await;
+    let reason = &stop["stop_reason"];
+    assert_eq!(reason["kind"], "breakpoint", "{stop}");
+    assert_ne!(reason["tid"].as_i64(), Some(pid), "{stop}");
+    assert!(text(&reason["location"]).starts_with("bump"), "{stop}");
+    let leader = std::fs::read_to_string(format!("/proc/{pid}/stat")).unwrap();
+    assert!(leader.contains(") Z "), "the leader is a zombie: {leader}");
+
+    let found = tool(&state, "lookup_symbol", json!({ "query": "last_words" })).await;
+    assert!(found["addr"].is_u64(), "{found}");
+    let wrote = tool(
+        &state,
+        "write_memory",
+        json!({ "addr": "last_words", "data": "41000000" }),
+    )
+    .await;
+    assert_eq!(wrote["ok"], true, "{wrote}");
+    let read = tool(
+        &state,
+        "read_memory",
+        json!({ "addr": "last_words", "len": 4 }),
+    )
+    .await;
+    assert_eq!(read["data_hex"], "41000000", "{read}");
+    let bt = tool(&state, "backtrace", json!({ "detail": true })).await;
+    assert_eq!(bt["frames"][0]["symbol"], "bump", "{bt}");
+    assert_eq!(bt["frames"][1]["symbol"], "bump_then_exit", "{bt}");
+    let info = tool(&state, "addr_info", json!({ "addr": "last_words" })).await;
+    assert!(info.to_string().contains("last_words"), "{info}");
+
+    // Popping `bump` reads the frame through the worker; it never increments.
+    let popped = tool(&state, "force_return", json!({ "value": 0 })).await;
+    assert_eq!(popped["ok"], true, "{popped}");
+
+    let parked = tool(&state, "set_breakpoint", json!({ "addr": "park" })).await;
+    let removed = tool(&state, "remove_breakpoint", json!({ "id": parked["id"] })).await;
+    assert_eq!(removed["ok"], true, "{removed}");
+
+    // `bump` stays armed: its int3 goes back in through the worker on the way out.
+    let exiting = cont(&state).await;
+    let reason = &exiting["stop_reason"];
+    assert_eq!(reason["kind"], "exiting", "{exiting}");
+    assert_ne!(reason["tid"].as_i64(), Some(pid), "{exiting}");
+    assert!(reason["location"].is_string(), "{exiting}");
+    let read = tool(
+        &state,
+        "read_memory",
+        json!({ "addr": "last_words", "len": 4 }),
+    )
+    .await;
+    assert_eq!(read["data_hex"], "41000000", "bump was popped: {read}");
+    let exit = cont(&state).await;
+    assert_eq!(exit["stop_reason"]["kind"], "exited", "{exit}");
+    assert_eq!(exit["stop_reason"]["exit_code"], 9, "{exit}");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
