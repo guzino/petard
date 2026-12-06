@@ -2867,7 +2867,9 @@ impl DebugSession {
         let &(top_depth, top_pc, _, _) = pop.popped.last().expect("at least one popped frame");
         let mut warnings = Vec::new();
         let gave_int = req.rax.is_some() || req.rdx.is_some();
-        match return_type_issue(&resolver, top_pc, top_depth, gave_int, req.xmm0.is_some()) {
+        let (issue, float_width) =
+            return_type_issue(&resolver, top_pc, top_depth, gave_int, req.float.as_ref());
+        match issue {
             Some(ReturnIssue::Unsafe(why)) => pop.unsafe_reasons.push(why),
             Some(ReturnIssue::Warn(why)) => warnings.push(why),
             None => {}
@@ -2897,8 +2899,8 @@ impl DebugSession {
             new_regs["rdx"] = serde_json::json!(rdx);
         }
         set_user_regs(tid, &new_regs).map_err(|e| self.escalate_gone(e))?;
-        if let Some((bits, _)) = &req.xmm0 {
-            if let Err(e) = set_xmm0(tid, *bits) {
+        if let Some(f) = &req.float {
+            if let Err(e) = set_xmm0(tid, f.bits(float_width)) {
                 // Put the frame back so a failed call changes nothing.
                 let _ = set_user_regs(tid, &regs);
                 return Err(self.escalate_gone(e));
@@ -2998,8 +3000,9 @@ impl DebugSession {
             value.insert("rdx".into(), serde_json::json!(rdx));
             value.insert("rdx_hex".into(), serde_json::json!(hex(rdx)));
         }
-        if let Some((_, f)) = &req.xmm0 {
-            value.insert("xmm0".into(), f.clone());
+        if let Some(f) = &req.float {
+            value.insert("xmm0".into(), f.given.clone());
+            value.insert("float_size".into(), serde_json::json!(float_width));
         }
         let exact = pop.unsafe_reasons.is_empty() && warnings.is_empty();
         let mut out = serde_json::json!({
@@ -9615,10 +9618,32 @@ pub struct ForceReturn {
     pub frame: usize,
     pub rax: Option<u64>,
     pub rdx: Option<u64>,
-    /// Low 64 bits of xmm0 (a double, or a float in the low 32) and the value as given.
-    pub xmm0: Option<(u64, Value)>,
+    /// The value for xmm0 as given.
+    pub float: Option<ForceFloat>,
     /// Pop even when some callee-saved register cannot be restored.
     pub force: bool,
+}
+
+/// A floating-point `force_return` value for xmm0 (#552).
+#[derive(Debug)]
+pub struct ForceFloat {
+    pub value: f64,
+    /// `float_size` as given (4 or 8); `None` takes the DWARF return type's width.
+    pub size: Option<u64>,
+    /// The value as the caller wrote it, echoed in the result.
+    pub given: Value,
+}
+
+impl ForceFloat {
+    /// Low 64 bits of xmm0 holding the value as a `width`-byte float (4: a float in the
+    /// low 32 bits, else a double).
+    fn bits(&self, width: u64) -> u64 {
+        if width == 4 {
+            u64::from((self.value as f32).to_bits())
+        } else {
+            self.value.to_bits()
+        }
+    }
 }
 
 /// The caller state after popping frames `0..=frame`.
@@ -9784,46 +9809,84 @@ enum ReturnIssue {
 
 /// Check the DWARF return type of the function in frame `depth` at `pc`: `force_return`
 /// fills only scalar, {rax, rdx} and xmm0 returns. A struct over 16 bytes, or a C++ class
-/// with a non-trivial copy/move constructor or destructor at any size, comes back through
-/// a hidden sret pointer and a `long double` (or 128-bit float) in x87 st(0) / a full
-/// xmm0, so neither would be set. A value given only in the register the type does not
-/// use (`value` alone for a float, `float` alone for an integer or pointer) leaves the
-/// register the caller reads stale. Without DWARF the type is unknown.
+/// that is non-trivial for the purposes of calls at any size, comes back through a hidden
+/// sret pointer and a `long double` (or 128-bit float) in x87 st(0) / a full xmm0, so
+/// neither would be set; a class the DWARF cannot classify may be sret. A value given only
+/// in the register the type does not use (`value` alone for a float, `float` alone for an
+/// integer or pointer) leaves the register the caller reads stale. Without DWARF the type
+/// is unknown. Also returns the width `float` is written at: the DWARF `float` / `double`
+/// width when known (a `float_size` that disagrees is converted with a warning), else
+/// `float_size` or 8.
 fn return_type_issue(
     resolver: &crate::symbols::Resolver,
     pc: u64,
     depth: usize,
     gave_int: bool,
-    gave_float: bool,
-) -> Option<ReturnIssue> {
-    use crate::symbols::ScalarKind;
+    float: Option<&ForceFloat>,
+) -> (Option<ReturnIssue>, u64) {
+    use crate::symbols::{CallPassing, ScalarKind};
+    let given_width = float.and_then(|f| f.size).unwrap_or(8);
     let lookup = if depth == 0 { pc } else { pc.saturating_sub(1) };
     let func = resolver
         .locate_frame(pc, depth)
         .and_then(|l| l.symbol)
         .unwrap_or_else(|| format!("0x{pc:x}"));
-    let scope = resolver
+    // Only an aggregate return is classified (it may read the whole DWARF), and only here,
+    // not for every frame_variables call.
+    let found = resolver
         .module_of(lookup)
-        .and_then(|(path, rel, _)| crate::symbols::frame_variables(&path, rel).ok());
-    let Some(scope) = scope else {
-        return Some(ReturnIssue::Warn(format!(
-            "return type of {func} unknown (no DWARF): an sret struct or long double return \
-             would not be detected; only rax, rdx and xmm0 are set"
-        )));
+        .and_then(|(path, rel, _)| crate::symbols::return_passing(&path, rel).ok());
+    let Some((return_type, passing)) = found else {
+        return (
+            Some(ReturnIssue::Warn(format!(
+                "return type of {func} unknown (no DWARF): an sret struct or long double \
+                 return would not be detected; only rax, rdx and xmm0 are set"
+            ))),
+            given_width,
+        );
     };
-    let (name, size, kind) = scope.return_type?;
-    if scope.return_by_reference {
-        let s = size.map(|s| format!(" ({s} bytes)")).unwrap_or_default();
-        return Some(ReturnIssue::Unsafe(format!(
-            "{func} returns {name}{s}, a C++ class with a non-trivial copy constructor or \
-             destructor, through a hidden sret pointer: the caller's buffer would not be filled"
-        )));
+    let Some((name, size, kind)) = return_type else {
+        return (None, given_width);
+    };
+    let s = size.map(|s| format!(" ({s} bytes)")).unwrap_or_default();
+    match passing {
+        CallPassing::Value => {}
+        CallPassing::Reference(why) => {
+            return (
+                Some(ReturnIssue::Unsafe(format!(
+                    "{func} returns {name}{s} through a hidden sret pointer: {why}, so it is \
+                     non-trivial for the purposes of calls (Itanium C++ ABI); the caller's \
+                     buffer would not be filled"
+                ))),
+                given_width,
+            )
+        }
+        CallPassing::Uncertain(why) => {
+            return (
+                Some(ReturnIssue::Unsafe(format!(
+                    "{func} may return {name}{s} through a hidden sret pointer: {why}, so \
+                     whether it is trivial for the purposes of calls is unknown; if it is not, \
+                     the caller's buffer would not be filled"
+                ))),
+                given_width,
+            )
+        }
     }
-    match (kind, size) {
+    let issue = match (kind, size) {
         (Some(ScalarKind::Float), Some(s)) if s > 8 => Some(ReturnIssue::Unsafe(format!(
             "{func} returns {name} ({s} bytes) in x87 st(0) or a full xmm0, which force_return \
              does not set"
         ))),
+        // _Float16 and the like: not a width force_return writes.
+        (Some(ScalarKind::Float), s) if !matches!(s, Some(4 | 8)) => {
+            let s = s
+                .map(|s| format!("{s} bytes"))
+                .unwrap_or("unknown size".into());
+            Some(ReturnIssue::Unsafe(format!(
+                "{func} returns {name} ({s}): force_return writes only a 4-byte float or an \
+                 8-byte double to xmm0"
+            )))
+        }
         (None, Some(s)) if s > 16 => Some(ReturnIssue::Unsafe(format!(
             "{func} returns {name} ({s} bytes) through a hidden sret pointer: the caller's \
              buffer would not be filled"
@@ -9832,20 +9895,52 @@ fn return_type_issue(
             "{func} returns the aggregate {name}: only rax, rdx and xmm0 are set, not placed \
              per the ABI classification of its fields"
         ))),
-        (Some(ScalarKind::Float), _) if gave_int && !gave_float => {
+        (Some(ScalarKind::Float), _) if gave_int && float.is_none() => {
             Some(ReturnIssue::Warn(format!(
                 "{func} returns {name} in xmm0, but only value (rax) was given: the caller \
                  reads a stale xmm0; pass float instead"
             )))
         }
-        (Some(k), _) if k != ScalarKind::Float && gave_float && !gave_int => {
+        (Some(ScalarKind::Float), Some(w @ (4 | 8))) => {
+            let f = float.map(|f| (f.size, f.value));
+            let kind = if w == 4 { "float" } else { "double" };
+            let issue = match f {
+                Some((Some(g), _)) if g != w => Some(ReturnIssue::Warn(format!(
+                    "{func} returns {name} ({w} bytes) but float_size {g} was given: the \
+                     value was converted to a {w}-byte {kind}, which may round it"
+                ))),
+                Some((_, x)) if w == 4 && x.is_finite() && !(x as f32).is_finite() => {
+                    Some(ReturnIssue::Warn(format!(
+                        "{func} returns {name} (4 bytes): {x} is out of float range and \
+                         became infinity"
+                    )))
+                }
+                // Underflow: to zero, or to a denormal that keeps fewer bits.
+                Some((_, x))
+                    if w == 4
+                        && x.is_finite()
+                        && x != 0.0
+                        && ((x as f32) == 0.0 || (x as f32).is_subnormal()) =>
+                {
+                    Some(ReturnIssue::Warn(format!(
+                        "{func} returns {name} (4 bytes): {x} is below the normal float range \
+                         and became {}",
+                        x as f32
+                    )))
+                }
+                _ => None,
+            };
+            return (issue, w);
+        }
+        (Some(k), _) if k != ScalarKind::Float && float.is_some() && !gave_int => {
             Some(ReturnIssue::Warn(format!(
                 "{func} returns {name} in rax, but only float (xmm0) was given: the caller \
                  reads a stale rax; pass value instead"
             )))
         }
         _ => None,
-    }
+    };
+    (issue, given_width)
 }
 
 /// The thread's `x86_Thread_features` when they include a user shadow stack (CET `shstk`).

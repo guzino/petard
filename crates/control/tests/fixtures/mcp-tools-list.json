@@ -284,7 +284,7 @@
       "name": "set_regs"
     },
     {
-      "description": "Make the current function return now with a chosen value, without running the rest of its body: the fastest in-memory proof of an error path (allocator returns NULL, parser returns -1). Pops frames 0..frame of the current thread using .eh_frame (no frame pointer assumed): sets rip to the return address, rsp to the CFA, restores the callee-saved registers the popped code saved, and sets rax (and rdx, xmm0). Only scalar, {rax, rdx} and xmm0 returns are filled in. Refused when the thread is not stopped, is at an exit stop (kind=exiting or its thread_exiting; the exit cannot be cancelled) or the frame cannot be unwound, and (unsafe_pop) when a callee-saved register cannot be restored (e.g. no CFI past the first instruction) or the function returns through a hidden sret pointer (a struct over 16 bytes, or a C++ class with a non-trivial copy constructor or destructor) or a long double; force: true pops anyway. A float/double return given only value, or an integer return given only float, gives exact: false and a warning (pass the register the caller reads). Skipped code does not run: its frees, unlocks and cleanups do not happen. The result reports returned_from, to, old/new pc and sp, value, popped frames and the registers changed.",
+      "description": "Make the current function return now with a chosen value, without running the rest of its body: the fastest in-memory proof of an error path (allocator returns NULL, parser returns -1). Pops frames 0..frame of the current thread using .eh_frame (no frame pointer assumed): sets rip to the return address, rsp to the CFA, restores the callee-saved registers the popped code saved, and sets rax (and rdx, xmm0). Only scalar, {rax, rdx} and xmm0 returns are filled in. Refused when the thread is not stopped, is at an exit stop (kind=exiting or its thread_exiting; the exit cannot be cancelled) or the frame cannot be unwound, and (unsafe_pop) when a callee-saved register cannot be restored (e.g. no CFI past the first instruction) or the function returns through a hidden sret pointer (a struct over 16 bytes, or a C++ class non-trivial for the purposes of calls: a non-trivial copy/move constructor or destructor, a virtual function or base, or only deleted copy/move constructors; also a class the DWARF cannot classify) or a long double; force: true pops anyway. A float/double return given only value, or an integer return given only float, gives exact: false and a warning (pass the register the caller reads). float is written at the DWARF return type's width; a float_size that disagrees is converted, with exact: false. Skipped code does not run: its frees, unlocks and cleanups do not happen. The result reports returned_from, to, old/new pc and sp, value, popped frames and the registers changed.",
       "inputSchema": {
         "properties": {
           "float": {
@@ -292,8 +292,7 @@
             "type": "number"
           },
           "float_size": {
-            "default": 8,
-            "description": "4 for a float return, 8 for a double; only with float",
+            "description": "4 for a float return, 8 for a double; only with float. Defaults to the DWARF return type's width (8 without DWARF); a float_size that disagrees with it is converted, with exact: false",
             "enum": [
               4,
               8

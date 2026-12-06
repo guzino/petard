@@ -522,13 +522,13 @@ pub fn tool_schemas() -> Value {
         },
         {
             "name": "force_return",
-            "description": "Make the current function return now with a chosen value, without running the rest of its body: the fastest in-memory proof of an error path (allocator returns NULL, parser returns -1). Pops frames 0..frame of the current thread using .eh_frame (no frame pointer assumed): sets rip to the return address, rsp to the CFA, restores the callee-saved registers the popped code saved, and sets rax (and rdx, xmm0). Only scalar, {rax, rdx} and xmm0 returns are filled in. Refused when the thread is not stopped, is at an exit stop (kind=exiting or its thread_exiting; the exit cannot be cancelled) or the frame cannot be unwound, and (unsafe_pop) when a callee-saved register cannot be restored (e.g. no CFI past the first instruction) or the function returns through a hidden sret pointer (a struct over 16 bytes, or a C++ class with a non-trivial copy constructor or destructor) or a long double; force: true pops anyway. A float/double return given only value, or an integer return given only float, gives exact: false and a warning (pass the register the caller reads). Skipped code does not run: its frees, unlocks and cleanups do not happen. The result reports returned_from, to, old/new pc and sp, value, popped frames and the registers changed.",
+            "description": "Make the current function return now with a chosen value, without running the rest of its body: the fastest in-memory proof of an error path (allocator returns NULL, parser returns -1). Pops frames 0..frame of the current thread using .eh_frame (no frame pointer assumed): sets rip to the return address, rsp to the CFA, restores the callee-saved registers the popped code saved, and sets rax (and rdx, xmm0). Only scalar, {rax, rdx} and xmm0 returns are filled in. Refused when the thread is not stopped, is at an exit stop (kind=exiting or its thread_exiting; the exit cannot be cancelled) or the frame cannot be unwound, and (unsafe_pop) when a callee-saved register cannot be restored (e.g. no CFI past the first instruction) or the function returns through a hidden sret pointer (a struct over 16 bytes, or a C++ class non-trivial for the purposes of calls: a non-trivial copy/move constructor or destructor, a virtual function or base, or only deleted copy/move constructors; also a class the DWARF cannot classify) or a long double; force: true pops anyway. A float/double return given only value, or an integer return given only float, gives exact: false and a warning (pass the register the caller reads). float is written at the DWARF return type's width; a float_size that disagrees is converted, with exact: false. Skipped code does not run: its frees, unlocks and cleanups do not happen. The result reports returned_from, to, old/new pc and sp, value, popped frames and the registers changed.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "value": { "type": ["integer", "string", "object"], "description": "Return value for rax: integer (-1, 0), \"0x..\", a symbol or register expression, or {rax, rdx} for a 128-bit or two-register return. Omit to leave rax as it is (void functions)" },
                     "float": { "type": "number", "description": "Floating-point return value for xmm0 (float/double functions)" },
-                    "float_size": { "type": "integer", "enum": [4, 8], "default": 8, "description": "4 for a float return, 8 for a double; only with float" },
+                    "float_size": { "type": "integer", "enum": [4, 8], "description": "4 for a float return, 8 for a double; only with float. Defaults to the DWARF return type's width (8 without DWARF); a float_size that disagrees with it is converted, with exact: false" },
                     "frame": { "type": "integer", "minimum": 0, "default": 0, "description": "Return from this backtrace frame (physical frames, numbered as backtrace does; inlined calls are not frames): frames 0..frame are popped and its caller resumes" },
                     "force": { "type": "boolean", "default": false, "description": "Pop despite an unsafe_pop (registers the unwinder cannot restore keep their current values; an sret or long double return is not filled in)" }
                 }
@@ -1342,11 +1342,11 @@ pub(crate) async fn call_tool_with_meta(
                     let x = f
                         .as_f64()
                         .ok_or_else(|| anyhow::anyhow!("float must be a number"))?;
-                    let bits = match float_size {
-                        Some(4) => u64::from((x as f32).to_bits()),
-                        _ => x.to_bits(),
-                    };
-                    req.xmm0 = Some((bits, f.clone()));
+                    req.float = Some(crate::debug::ForceFloat {
+                        value: x,
+                        size: float_size,
+                        given: f.clone(),
+                    });
                 }
                 app.session.force_return(&req)
             }
