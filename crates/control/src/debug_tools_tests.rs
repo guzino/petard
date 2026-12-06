@@ -5470,6 +5470,88 @@ async fn detach_delivers_a_program_raised_sigtrap() {
     target.runs_untraced();
 }
 
+/// #617 (tester): handlers count SIGUSR1 and SIGCHLD; `ready` is the breakpoint site.
+const ADV617B: &str = r#"#include <signal.h>
+#include <stdio.h>
+#include <string.h>
+#include <unistd.h>
+static volatile sig_atomic_t usr1s, chlds;
+static void on_usr1(int s) { (void)s; usr1s++; }
+static void on_chld(int s) { (void)s; chlds++; }
+__attribute__((noinline)) void ready(void) { __asm__ volatile("" ::: "memory"); }
+int main(void) {
+    setvbuf(stdout, NULL, _IONBF, 0);
+    signal(SIGUSR1, on_usr1);
+    signal(SIGCHLD, on_chld);
+    ready();
+    for (int i = 0; i < 300 && !usr1s; i++) usleep(1000);
+    printf("usr1=%d chld=%d\n", (int)usr1s, (int)chlds);
+    return 0;
+}
+"#;
+
+// #617: a stop signal held by a breakpoint step-off while a pass-through signal
+// (SIGCHLD) taken by the same step-off waits for the resume. `continue {signal}` acts on
+// the reported signal (and `"deliver"` overrides its pass=false), and the pass-through
+// signal is never lost: it is queued again. Also with pass=true and no `signal`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn t617_deliver_after_step_off_with_quiet_signal_pending() {
+    let _serial = crate::tracer::TEST_SERIAL.lock().await;
+    for (action, pass, want, acted_on) in [
+        ("deliver", false, "usr1=1 chld=1", Some("signal_delivered")),
+        (
+            "suppress",
+            false,
+            "usr1=0 chld=1",
+            Some("signal_suppressed"),
+        ),
+        ("", true, "usr1=1 chld=1", None),
+    ] {
+        let name = format!("t617-wh-{action}-{pass}");
+        let (state, _root) = pthread_state(&name, "advb", ADV617B).await;
+        tool(&state, "launch", json!({ "binary": "advb" })).await;
+        tool(
+            &state,
+            "signal_policy",
+            json!({ "signals": ["SIGUSR1"], "pass": pass }),
+        )
+        .await;
+        tool(&state, "set_breakpoint", json!({ "addr": "ready" })).await;
+        let hit = cont(&state).await;
+        assert_eq!(hit["stop_reason"]["kind"], "breakpoint", "{hit}");
+        tool(&state, "send_signal", json!({ "signal": "SIGCHLD" })).await;
+        tool(&state, "send_signal", json!({ "signal": "SIGUSR1" })).await;
+        let r = cont(&state).await;
+        assert_eq!(r["stop_reason"]["signal"], "SIGUSR1", "{r}");
+        let mut args = json!({ "timeout_ms": 5000 });
+        if !action.is_empty() {
+            args["signal"] = json!(action);
+        }
+        let r = within(
+            &state,
+            std::time::Duration::from_secs(20),
+            call_tool("continue", args, &state),
+        )
+        .await
+        .expect("returned")
+        .expect("continue");
+        match acted_on {
+            Some(kind) => {
+                assert_eq!(r["signal_action"]["kind"], kind, "{r}");
+                assert_eq!(r["signal_action"]["signal"], "SIGUSR1", "{r}");
+            }
+            None => assert!(r.get("signal_action").is_none(), "{r}"),
+        }
+        let o = tool(&state, "read_output", json!({})).await;
+        let out = text(&o["stdout"]["text"]).to_string();
+        tool(&state, "reset", json!({})).await;
+        assert!(
+            out.contains(want),
+            "{action} pass={pass}: want {want}, got {out:?}"
+        );
+    }
+}
+
 /// Two workers deadlocked ABBA on futex-backed mutexes plus a spinner; once all three
 /// are running, main calls `quit` (`exit_group`) with them still live.
 const EXIT_WITH_STUCK_THREADS_FIXTURE: &str = r#"#include <pthread.h>

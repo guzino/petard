@@ -105,14 +105,20 @@ impl Task {
     }
 
     /// The signal of the stop just reported is pending for the next resume: delivered
-    /// then, or `withheld` (dropped) when `pass` is false.
-    pub fn set_pending(&mut self, sig: Signal, pass: bool) {
+    /// then, or `withheld` (dropped) when `pass` is false. One resume injects one
+    /// signal, and `continue {signal}` acts on the reported one: another signal already
+    /// waiting in `deliver` (a pass-through one a step-off took, #617) is taken out and
+    /// returned, for the caller to queue to the thread again so it is not lost.
+    #[must_use = "a displaced signal must be queued again"]
+    pub fn set_pending(&mut self, sig: Signal, pass: bool) -> Option<Signal> {
+        let displaced = self.deliver.take().filter(|&d| d != sig);
         if pass {
             self.deliver = Some(sig);
             self.withheld = None;
         } else {
             self.withheld = Some(sig);
         }
+        displaced
     }
 
     /// Resumed: the pending signal is taken (delivered), a withheld one dropped.
@@ -747,12 +753,29 @@ mod tests {
         assert_eq!(held(Signal::SIGUSR1, None).signal_on_release(&nopass), None);
         // A reported stop's signal withheld by the policy is not delivered either.
         let mut t = Task::default();
-        t.set_pending(Signal::SIGUSR1, false);
+        assert_eq!(t.set_pending(Signal::SIGUSR1, false), None);
         assert_eq!(t.signal_on_release(&nopass), None);
         assert_eq!(t.take_resume_signal(), None);
         assert!(t.withheld.is_none());
-        t.set_pending(Signal::SIGUSR2, true);
+        assert_eq!(t.set_pending(Signal::SIGUSR2, true), None);
         assert_eq!(t.signal_on_release(&nopass), Some(Signal::SIGUSR2));
         assert_eq!(t.take_resume_signal(), Some(Signal::SIGUSR2));
+        // #617: a pass-through signal a step-off left in `deliver` is handed back, so
+        // the reported signal is the pending one, withheld or not.
+        for pass in [false, true] {
+            let mut t = Task {
+                deliver: Some(Signal::SIGCHLD),
+                ..Task::default()
+            };
+            assert_eq!(t.set_pending(Signal::SIGUSR1, pass), Some(Signal::SIGCHLD));
+            assert_eq!(t.deliver, pass.then_some(Signal::SIGUSR1));
+            assert_eq!(t.withheld, (!pass).then_some(Signal::SIGUSR1));
+        }
+        // The same signal pending again is not displaced.
+        let mut t = Task {
+            deliver: Some(Signal::SIGSEGV),
+            ..Task::default()
+        };
+        assert_eq!(t.set_pending(Signal::SIGSEGV, true), None);
     }
 }

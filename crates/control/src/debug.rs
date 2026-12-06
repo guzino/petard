@@ -806,6 +806,12 @@ impl InterruptGate {
         StopDisposition::Normal
     }
 
+    /// A SIGCONT was generated for `pid`: it discarded every pending SIGSTOP, the
+    /// interrupt ones still owed as stale among them, so none is waited for any more.
+    fn sigstops_discarded(&self, pid: i32) {
+        self.lock().stale.remove(&pid);
+    }
+
     fn forget(&self, pid: i32) {
         let mut g = self.lock();
         g.stale.remove(&pid);
@@ -2428,6 +2434,7 @@ impl DebugSession {
             _ => {}
         }
         let pid = self.require_live_pid()?.as_raw();
+        self.refuse_at_exit_stop("send_signal", false)?;
         let slot = self.active_slot()?;
         if slot.timeout_stop_unanswered || !slot.tasks.all_stopped() {
             bail!(
@@ -2478,7 +2485,9 @@ impl DebugSession {
         }
         if sig == Signal::SIGCONT {
             // Generating SIGCONT discards every pending stop signal, our own SIGSTOPs
-            // among them: no task waits for one that will never come.
+            // among them: no task, and not the interrupt gate's stale count, waits for
+            // one that will never come.
+            self.gate.sigstops_discarded(pid);
             let slot = self.active_slot_mut()?;
             for t in slot.tasks.tids() {
                 if let Some(task) = slot.tasks.get_mut(t) {
@@ -5499,13 +5508,10 @@ impl DebugSession {
                     } else if let Some(d) =
                         threads::deliverable(sig, si).filter(|&d| policy.passes(d))
                     {
-                        if let Some(prev) = later.replace(d) {
-                            tracing::warn!(
-                                ?prev,
-                                ?d,
-                                tid,
-                                "step-off: two signals to deliver; keeping the later"
-                            );
+                        // One resume injects one signal: an earlier pass-through one
+                        // is queued to the thread again rather than lost (#617).
+                        if let Some(prev) = later.replace(d).filter(|&p| p != d) {
+                            requeue_signal(pid.as_raw(), tid, prev);
                         }
                     }
                 }
@@ -6915,10 +6921,13 @@ impl DebugSession {
             .and_then(|r| r.get("rip").and_then(Value::as_u64));
         let slot = self.active_slot_mut()?;
         let pass = slot.signal_policy.passes(sig);
+        let tgid = slot.pid.as_raw();
         if let Some(t) = slot.tasks.get_mut(tid) {
             // A SIGTRAP is pending only once no breakpoint claims it (below).
             if let Some(d) = threads::deliverable(sig, si).filter(|_| sig != Signal::SIGTRAP) {
-                t.set_pending(d, pass);
+                if let Some(other) = t.set_pending(d, pass) {
+                    requeue_signal(tgid, tid, other);
+                }
             }
             t.siginfo = si;
             t.signal_pc = stop_pc;
@@ -7024,8 +7033,14 @@ impl DebugSession {
             // no breakpoint or watchpoint claimed is the target's own signal: reported as
             // `kind: "signal"` and delivered on the next resume, to its handler.
             if kind == "signal" && siginfo::is_sent_trap(si) {
-                if let Some(t) = self.active_slot_mut()?.tasks.get_mut(tid) {
-                    t.set_pending(sig, true);
+                let slot = self.active_slot_mut()?;
+                let tgid = slot.pid.as_raw();
+                if let Some(other) = slot
+                    .tasks
+                    .get_mut(tid)
+                    .and_then(|t| t.set_pending(sig, true))
+                {
+                    requeue_signal(tgid, tid, other);
                 }
             }
         }
@@ -7957,7 +7972,7 @@ fn detach_if_stopped(tid: i32, born: &mut Vec<i32>) -> bool {
             let _ = ptrace::detach(p, None);
             return false;
         }
-        WaitStatus::Stopped(_, Signal::SIGTRAP) if is_debugger_trap(p) => None,
+        WaitStatus::Stopped(_, Signal::SIGTRAP) => leftover_trap_signal(p),
         WaitStatus::Stopped(_, sig) => Some(sig),
         WaitStatus::PtraceEvent(_, _, event) => {
             if matches!(
@@ -7987,15 +8002,38 @@ fn disarm_debug_regs(tid: Pid) {
     let _ = poke_debug_reg(tid, 6, 0);
 }
 
-/// The SIGTRAP `tid` stopped for is the debugger's, dropped when the leftover poller
-/// detaches it: anything but one a process sent, which is the target's own and is
-/// delivered as a session delivers it (`report_task_stop`, #489). The debugger's are
-/// a hardware breakpoint or watchpoint, a single step (`TRAP_HWBKPT`, `TRAP_TRACE`,
-/// `TRAP_BRKPT`), an `int3` (`SI_KERNEL`, an int3 hit before the session restored the
-/// byte), a ptrace notification, and the legacy exec SIGTRAP of a task attached in the
-/// middle of `execve` (`SI_USER` from the task itself).
-fn is_debugger_trap(tid: Pid) -> bool {
-    !is_program_trap(tid) || is_legacy_exec_trap(tid)
+/// The signal the leftover poller detaches `tid` with from a SIGTRAP stop. A SIGTRAP a
+/// process sent is the target's own and is delivered, as a session delivers it
+/// (`report_task_stop`, #489). An `int3` (`SI_KERNEL`) is the program's own when the
+/// byte before RIP is still `0xCC`, and delivered too; otherwise it hit one of the
+/// session's breakpoints before the byte was restored, and RIP goes back onto the
+/// restored instruction. Everything else is the debugger's and dropped: a hardware
+/// breakpoint or watchpoint, a single step (`TRAP_HWBKPT`, `TRAP_TRACE`,
+/// `TRAP_BRKPT`), a ptrace notification, and the legacy exec SIGTRAP of a task
+/// attached in the middle of `execve` (`SI_USER` from the task itself).
+fn leftover_trap_signal(tid: Pid) -> Option<Signal> {
+    let si = ptrace::getsiginfo(tid).ok().map(SigInfo::from)?;
+    if siginfo::is_sent_trap(Some(si)) {
+        return (!is_legacy_exec_trap(tid)).then_some(Signal::SIGTRAP);
+    }
+    if si.code() != libc::SI_KERNEL {
+        return None;
+    }
+    let mut regs = get_user_regs(tid).ok()?;
+    let site = regs.get("rip").and_then(Value::as_u64)?.checked_sub(1)?;
+    let mut byte = [0u8; 1];
+    read_proc_mem(tid, site, &mut byte).ok()?;
+    if byte[0] == 0xCC {
+        return Some(Signal::SIGTRAP);
+    }
+    regs["rip"] = serde_json::json!(site);
+    if let Err(e) = set_user_regs(tid, &regs) {
+        tracing::warn!(
+            tid = tid.as_raw(),
+            "leftover int3 hit: could not rewind: {e:#}"
+        );
+    }
+    None
 }
 
 /// `tid` is in a SIGTRAP stop that a process sent (`siginfo::is_sent_trap`).
@@ -8016,6 +8054,18 @@ fn sigstop_pending(tid: i32) -> bool {
             u64::from_str_radix(mask.trim(), 16).ok()
         })
         .any(|mask| mask & bit != 0)
+}
+
+/// Queue `sig` to thread `tid` of `tgid` again (`tgkill`): a signal it already took
+/// that cannot ride on its next resume, which injects only one (#617). The thread
+/// dequeues it once resumed, and `continue` treats it as the signal policy says. Its
+/// siginfo is now Petard's `SI_TKILL`.
+fn requeue_signal(tgid: i32, tid: i32, sig: Signal) {
+    // SAFETY: tgkill takes plain integers.
+    let rc = unsafe { libc::syscall(libc::SYS_tgkill, tgid, tid, sig as libc::c_int) };
+    if rc != 0 {
+        tracing::warn!(?sig, tid, "could not queue a displaced signal again");
+    }
 }
 
 /// Before `tid` resumes or is detached with `sig`, whose stop had siginfo `si`: a
