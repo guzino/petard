@@ -1378,6 +1378,19 @@ impl DebugSession {
         Some(Value::Array(summary))
     }
 
+    /// Report a stop held while the last one was taken, without resuming anything.
+    fn report_held_stop(&mut self) -> Option<Result<StopReason>> {
+        let (tid, status) = self.active_slot_mut().ok()?.tasks.take_held()?;
+        let seen = self
+            .active_slot()
+            .ok()?
+            .tasks
+            .get(tid)
+            .map_or(0, |t| t.held_t_ns);
+        self.last_stop_at = (seen, true);
+        Some(self.report_task_stop(tid, status))
+    }
+
     /// Resume every thread and wait for the next stop. At `deadline` the target is sent
     /// one SIGSTOP through the interrupt gate (stale-SIGSTOP accounting included) and
     /// that stop is reported as `kind: "timeout"`.
@@ -1389,23 +1402,27 @@ impl DebugSession {
         let pid = if still_running {
             self.require_live_pid()?
         } else {
-            // Classic soft-BP: step off the restored site before re-planting int3.
-            if let Some(reason) = self.step_past_pending_rearm()? {
+            // Classic soft-BP: step off the restored site before re-planting int3. Once
+            // every thread is killed (#540), none runs target code again and the dying
+            // ones take no ptrace writes: no step-off, no re-plant.
+            let killed = |s: &Self| {
+                s.active_slot()
+                    .is_ok_and(|s| s.tasks.group_killed.is_some())
+            };
+            if killed(self) {
+                self.active_slot_mut()?.pending_rearm = None;
+            } else if let Some(reason) = self.step_past_pending_rearm()? {
                 return Ok(reason);
             }
             let pid = self.require_live_pid()?;
-            self.apply_all_breakpoints()
-                .map_err(|e| self.escalate_gone(e))?;
+            if !killed(self) {
+                self.apply_all_breakpoints()
+                    .map_err(|e| self.escalate_gone(e))?;
+            }
             // A second thread stopped while the first stop was being reported: report it
             // now without resuming anything.
-            if let Some((tid, status)) = self.active_slot_mut()?.tasks.take_held() {
-                let seen = self
-                    .active_slot()?
-                    .tasks
-                    .get(tid)
-                    .map_or(0, |t| t.held_t_ns);
-                self.last_stop_at = (seen, true);
-                return self.report_task_stop(tid, status);
+            if let Some(reason) = self.report_held_stop() {
+                return reason;
             }
             self.gate.enter(pid.as_raw());
             if let Err(e) = self.resume_all_tasks() {
@@ -1462,6 +1479,16 @@ impl DebugSession {
             let all_stop_deadline = timed_out.then(|| Instant::now() + TIMEOUT_STOP_GRACE);
             if let Some(gone) = self.stop_other_tasks(tid, all_stop_deadline)? {
                 break self.process_gone_reason(gone);
+            }
+            // A thread's fatal signal or `exit_group` killed the group while this stop
+            // was being taken (#540): it is a stop the thread was killed in (or never
+            // left, reaped), not one to report. Report a held exit stop, or the end.
+            let killed = self.active_slot()?.tasks.group_killed;
+            if let (Some(kill), Some(WaitStatus::Stopped(..))) = (killed, status) {
+                if let Some(reason) = self.report_held_stop() {
+                    break reason?;
+                }
+                break self.reap_dying_group(pid, kill);
             }
             if timed_out {
                 break self.timeout_reason(tid);
@@ -4634,7 +4661,7 @@ impl DebugSession {
                 if tid == leader {
                     return Ok(Some(TaskStop::Gone(status)));
                 }
-                self.active_slot_mut()?.tasks.remove(tid);
+                self.note_thread_death(tid, status)?;
                 Ok(None)
             }
             WaitStatus::PtraceEvent(_, _, event) => {
@@ -4800,6 +4827,21 @@ impl DebugSession {
         };
         if report && group_exit {
             slot.process_exit_claimed = true;
+        }
+        // A fatal signal or `exit_group` killed every other thread before this exit
+        // stop (#540). SIGKILL is left out: on older kernels an `execve` in another
+        // thread kills with it, and that process goes on.
+        let kill = if signaled && libc::WTERMSIG(status) != libc::SIGKILL {
+            Signal::try_from(libc::WTERMSIG(status))
+                .ok()
+                .map(|sig| WaitStatus::Signaled(tp, sig, false))
+        } else if syscall == Some(ExitSyscall::Group) {
+            Some(WaitStatus::Exited(tp, libc::WEXITSTATUS(status)))
+        } else {
+            None
+        };
+        if let Some(kill) = kill {
+            slot.tasks.note_group_killed(kill);
         }
         if let Some(t) = slot.tasks.get_mut(tid) {
             // An exiting task never takes a SIGSTOP we queued.
@@ -5003,7 +5045,7 @@ impl DebugSession {
                         if tid == leader {
                             return Ok(Some(status));
                         }
-                        self.active_slot_mut()?.tasks.remove(tid);
+                        self.note_thread_death(tid, status)?;
                     }
                     WaitStatus::PtraceEvent(_, _, event) => {
                         // An exit stop to report (a thread ending, or the process
@@ -5165,15 +5207,18 @@ impl DebugSession {
                     if tid == leader {
                         return Ok(Some(s));
                     }
-                    self.active_slot_mut()?.tasks.remove(tid);
+                    self.note_thread_death(tid, s)?;
                 }
                 Ok(WaitStatus::StillAlive) | Err(Errno::EINTR) => {}
                 // Killed in its stop with PTRACE_O_TRACEEXIT set: it left that stop and
-                // stopped again at its exit (#490). Held only if it is to be reported;
-                // otherwise the next resume completes the exit.
+                // stopped again at its exit (#490). A signal stop held from it is stale
+                // (#540). The exit stop is held only if it is to be reported; otherwise
+                // the next resume completes the exit.
                 Ok(s @ WaitStatus::PtraceEvent(_, _, libc::PTRACE_EVENT_EXIT)) => {
-                    if self.track_ptrace_event(tid, libc::PTRACE_EVENT_EXIT) {
-                        if let Some(t) = self.active_slot_mut()?.tasks.get_mut(tid) {
+                    let report = self.track_ptrace_event(tid, libc::PTRACE_EVENT_EXIT);
+                    if let Some(t) = self.active_slot_mut()?.tasks.get_mut(tid) {
+                        t.drop_held_signal_stop();
+                        if report {
                             t.held.get_or_insert(s);
                         }
                     }
@@ -5191,6 +5236,18 @@ impl DebugSession {
             }
         }
         Ok(None)
+    }
+
+    /// Thread `tid` (not the leader) was reaped with `status`: it leaves the table. A
+    /// thread killed by a signal took the whole group with it (#540); SIGKILL is left
+    /// out, as an `execve` in another thread also kills with it on older kernels.
+    fn note_thread_death(&mut self, tid: i32, status: WaitStatus) -> Result<()> {
+        let tasks = &mut self.active_slot_mut()?.tasks;
+        tasks.remove(tid);
+        if matches!(status, WaitStatus::Signaled(_, sig, _) if sig != Signal::SIGKILL) {
+            tasks.note_group_killed(status);
+        }
+        Ok(())
     }
 
     /// Stop reason for an exited or killed process; forgets the target.

@@ -73,6 +73,15 @@ impl Task {
         self.held = Some(status);
         self.held_t_ns = monotonic_ns();
     }
+
+    /// Forget a held signal stop the task has left (killed in it, #540). Held exit
+    /// and other event stops stay.
+    pub fn drop_held_signal_stop(&mut self) {
+        if matches!(self.held, Some(WaitStatus::Stopped(..))) {
+            self.held = None;
+            self.held_siginfo = None;
+        }
+    }
 }
 
 /// `CLOCK_MONOTONIC` in nanoseconds: the time base of logged hits (`hit_log`).
@@ -91,6 +100,11 @@ pub struct Tasks {
     pub leader: i32,
     /// The thread the agent inspects: the one that caused the last stop, or `select_thread`.
     pub current: i32,
+    /// How the process is ending, once a fatal signal or `exit_group` killed every
+    /// thread (#540). From then on no thread takes a signal stop again, so any signal
+    /// stop seen before it is stale: that thread was killed in the stop, or is on its
+    /// way out. Exit stops still come, and are still reported.
+    pub group_killed: Option<WaitStatus>,
     map: BTreeMap<i32, Task>,
 }
 
@@ -108,7 +122,17 @@ impl Tasks {
         Self {
             leader,
             current: leader,
+            group_killed: None,
             map,
+        }
+    }
+
+    /// The process is going down with `status` (the first one noted is kept): drop
+    /// every held signal stop, which the kill made stale.
+    pub fn note_group_killed(&mut self, status: WaitStatus) {
+        self.group_killed.get_or_insert(status);
+        for t in self.map.values_mut() {
+            t.drop_held_signal_stop();
         }
     }
 
@@ -181,8 +205,12 @@ impl Tasks {
             .collect()
     }
 
-    /// The oldest held stop, current thread first, removed from its task.
+    /// The oldest held stop, current thread first, removed from its task. Once the
+    /// group is killed, held signal stops are stale and dropped instead.
     pub fn take_held(&mut self) -> Option<(i32, WaitStatus)> {
+        if let Some(status) = self.group_killed {
+            self.note_group_killed(status);
+        }
         let current = self.current;
         let tid = self
             .map
@@ -263,6 +291,26 @@ mod tests {
         t.current = 12;
         assert_eq!(t.take_held().map(|(tid, _)| tid), Some(12));
         assert_eq!(t.take_held().map(|(tid, _)| tid), Some(11));
+        assert!(t.take_held().is_none());
+    }
+
+    #[test]
+    fn a_killed_group_keeps_held_exit_stops_but_not_signal_stops() {
+        let mut t = Tasks::new(10);
+        t.add_stopped(11);
+        t.add_stopped(12);
+        let trap = WaitStatus::Stopped(Pid::from_raw(10), Signal::SIGTRAP);
+        let exit = WaitStatus::PtraceEvent(Pid::from_raw(12), Signal::SIGTRAP, 6);
+        t.get_mut(10).unwrap().held = Some(trap);
+        t.get_mut(12).unwrap().held = Some(exit);
+        t.group_killed = Some(WaitStatus::Signaled(
+            Pid::from_raw(11),
+            Signal::SIGSEGV,
+            true,
+        ));
+        // A signal stop held after the kill was noted is dropped too.
+        t.get_mut(11).unwrap().held = Some(trap);
+        assert_eq!(t.take_held(), Some((12, exit)));
         assert!(t.take_held().is_none());
     }
 
