@@ -42,6 +42,9 @@ pub struct StopReason {
     pub signal: Option<String>,
     pub exit_code: Option<i32>,
     pub breakpoint_id: Option<u64>,
+    /// Further breakpoint ids at the same address that would also stop here (#576).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub also_hit: Option<Vec<u64>>,
     /// `symbol+0xoff (file:line)` of the stop pc, when symbols are available.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub location: Option<String>,
@@ -514,6 +517,30 @@ impl TargetSlot {
     /// True while a live thread waits on a vfork child that shares the memory.
     fn int3_lifted(&self) -> bool {
         self.vforking.iter().any(|&t| self.tasks.contains(t))
+    }
+
+    /// Enabled software breakpoint ids at `addr`, lowest first. They share one int3
+    /// site (#576): a hit there counts for each, every id's condition and action is
+    /// evaluated, the lowest stopping id is reported, and the int3 stays while any id
+    /// does.
+    fn software_ids_at(&self, addr: u64) -> Vec<u64> {
+        let mut ids: Vec<u64> = self
+            .breakpoints
+            .values()
+            .filter(|b| b.addr == addr && b.enabled && b.original.is_some())
+            .map(|b| b.id)
+            .collect();
+        ids.sort_unstable();
+        ids
+    }
+
+    /// The program byte under the int3 a software breakpoint already planted at `addr`.
+    /// A second breakpoint there must not read that int3 as program text (#576).
+    fn planted_original(&self, addr: u64) -> Option<u8> {
+        self.breakpoints
+            .values()
+            .filter(|b| b.addr == addr)
+            .find_map(|b| b.original)
     }
 }
 
@@ -1313,8 +1340,8 @@ impl DebugSession {
         let (mut logged, mut skipped) = (0u64, 0u64);
         let mut capped: Option<(&'static str, Option<u64>)> = None;
         let mut reason = loop {
-            let reason = self.cont_inner(deadline)?;
-            match self.auto_resume(&reason)? {
+            let mut reason = self.cont_inner(deadline)?;
+            match self.auto_resume(&mut reason)? {
                 AutoResume::Stop => break reason,
                 AutoResume::Logged => logged += 1,
                 AutoResume::Skipped => skipped += 1,
@@ -2384,8 +2411,11 @@ impl DebugSession {
     }
 
     /// After a breakpoint/watchpoint stop: stop for the agent, or (false condition /
-    /// logging breakpoint) resume automatically.
-    fn auto_resume(&mut self, reason: &StopReason) -> Result<AutoResume> {
+    /// logging breakpoint) resume automatically. Every enabled software id sharing the
+    /// hit's address is evaluated (#576): each logging id whose condition holds logs the
+    /// hit, and the lowest stopping id becomes `breakpoint_id` with the rest in
+    /// `also_hit`. The process stops if any id would stop.
+    fn auto_resume(&mut self, reason: &mut StopReason) -> Result<AutoResume> {
         let Some(id) = reason.breakpoint_id else {
             return Ok(AutoResume::Stop);
         };
@@ -2395,33 +2425,80 @@ impl DebugSession {
         ) {
             return Ok(AutoResume::Stop);
         }
-        let Some((condition, log, captures)) = self
-            .active_slot()?
-            .breakpoints
-            .get(&id)
-            .map(|b| (b.condition.clone(), b.log, b.captures.clone()))
-        else {
-            return Ok(AutoResume::Stop);
+        type Plan = (u64, Option<String>, bool, Option<Arc<[String]>>);
+        let plans: Vec<Plan> = {
+            let slot = self.active_slot()?;
+            let Some(bp) = slot.breakpoints.get(&id) else {
+                return Ok(AutoResume::Stop);
+            };
+            let ids = if reason.kind == "breakpoint" {
+                slot.software_ids_at(bp.addr)
+            } else {
+                Vec::new()
+            };
+            let ids = if ids.is_empty() { vec![id] } else { ids };
+            ids.iter()
+                .filter_map(|i| slot.breakpoints.get(i))
+                .map(|b| (b.id, b.condition.clone(), b.log, b.captures.clone()))
+                .collect()
         };
-        if condition.is_none() && !log {
+        if plans.is_empty() {
             return Ok(AutoResume::Stop);
+        }
+        if plans.iter().all(|(_, c, log, _)| c.is_none() && !log) {
+            return Ok(self.report_stops(reason, plans.iter().map(|p| p.0).collect()));
         }
         let tid = self.current_tid()?;
         let regs = get_user_regs(tid).map_err(|e| self.escalate_gone(e))?;
-        if let Some(cond) = &condition {
-            let holds = crate::eval::eval_condition(cond, &regs, |a, l| {
-                let mut buf = vec![0u8; l];
-                read_proc_mem(tid, a, &mut buf)?;
-                Ok(buf)
-            })
-            .unwrap_or(true);
-            if !holds {
-                return Ok(AutoResume::Skipped);
+        let mut stops = Vec::new();
+        let mut logged = false;
+        for (bp_id, condition, log, captures) in plans {
+            if let Some(cond) = &condition {
+                let holds = crate::eval::eval_condition(cond, &regs, |a, l| {
+                    let mut buf = vec![0u8; l];
+                    read_proc_mem(tid, a, &mut buf)?;
+                    Ok(buf)
+                })
+                .unwrap_or(true);
+                if !holds {
+                    continue;
+                }
+            }
+            if log {
+                self.log_hit(reason, bp_id, tid, &regs, captures);
+                logged = true;
+            } else {
+                stops.push(bp_id);
             }
         }
-        if !log {
-            return Ok(AutoResume::Stop);
+        if !stops.is_empty() {
+            Ok(self.report_stops(reason, stops))
+        } else if logged {
+            Ok(AutoResume::Logged)
+        } else {
+            Ok(AutoResume::Skipped)
         }
+    }
+
+    /// Report the lowest of the stopping ids `stops` (ascending, non-empty), the rest
+    /// in `also_hit`.
+    fn report_stops(&self, reason: &mut StopReason, stops: Vec<u64>) -> AutoResume {
+        if let Some((&first, rest)) = stops.split_first() {
+            reason.breakpoint_id = Some(first);
+            reason.also_hit = (!rest.is_empty()).then(|| rest.to_vec());
+        }
+        AutoResume::Stop
+    }
+
+    /// One `hit_log` row for logging breakpoint `id`, hit by `tid` with `regs`.
+    fn log_hit(
+        &mut self,
+        reason: &StopReason,
+        id: u64,
+        tid: Pid,
+        regs: &Value,
+        captures: Option<Arc<[String]>>,
+    ) {
         // Source pc: the breakpoint site, or for a watchpoint the writing instruction
         // (the trap fires after it, so pc_after - 1 lies inside it).
         let rip = regs.get("rip").and_then(Value::as_u64).unwrap_or(0);
@@ -2442,7 +2519,7 @@ impl DebugSession {
             let values = names
                 .iter()
                 .map(|expr| {
-                    crate::eval::evaluate_expr(expr, &regs, |a, l| {
+                    crate::eval::evaluate_expr(expr, regs, |a, l| {
                         let mut buf = vec![0u8; l];
                         read_proc_mem(tid, a, &mut buf)?;
                         Ok(buf)
@@ -2474,7 +2551,6 @@ impl DebugSession {
             captures,
         });
         log.trim();
-        Ok(AutoResume::Logged)
     }
 
     /// `type_layout`: a struct's DWARF members; with `addr`, each member's address and
@@ -3124,7 +3200,8 @@ impl DebugSession {
             }
             // Execution breakpoints only: a watchpoint's address is data, not this code.
             if !matches!(bp.kind, BreakpointKind::Watch { .. }) {
-                bp_ids.insert(bp.addr, bp.id);
+                let id = bp_ids.entry(bp.addr).or_insert(bp.id);
+                *id = (*id).min(bp.id);
             }
         }
         let regions = memory::read_regions(pid.as_raw())?;
@@ -3705,8 +3782,17 @@ impl DebugSession {
         let kind = kind.trim().to_ascii_lowercase();
         match kind.as_str() {
             "software" | "soft" | "" => {
-                let mut original = [0u8; 1];
-                read_proc_mem(pid, addr, &mut original).map_err(|e| self.escalate_gone(e))?;
+                // A second breakpoint on one address shares the first one's site: its
+                // int3 is no program text (#576).
+                let sharing = self.active_slot()?.software_ids_at(addr);
+                let original = match self.active_slot()?.planted_original(addr) {
+                    Some(o) => o,
+                    None => {
+                        let mut byte = [0u8; 1];
+                        read_proc_mem(pid, addr, &mut byte).map_err(|e| self.escalate_gone(e))?;
+                        byte[0]
+                    }
+                };
                 // While a vfork child shares the memory, `end_vfork` plants it.
                 if !self.int3_lifted() {
                     write_proc_mem(pid, addr, &[0xCCu8]).map_err(|e| self.escalate_gone(e))?;
@@ -3719,7 +3805,7 @@ impl DebugSession {
                     Breakpoint {
                         id,
                         addr,
-                        original: Some(original[0]),
+                        original: Some(original),
                         hw_slot: None,
                         kind: BreakpointKind::Software,
                         enabled: true,
@@ -3732,12 +3818,21 @@ impl DebugSession {
                     },
                 );
                 self.sync_ir_breakpoints();
-                Ok(serde_json::json!({
+                let mut out = serde_json::json!({
                     "id": id,
                     "addr": addr,
                     "kind": "software",
                     "hw_slot": Value::Null,
-                }))
+                });
+                if !sharing.is_empty() {
+                    out["shares_site_with"] = serde_json::json!(sharing);
+                    out["note"] = format!(
+                        "same address as breakpoint {}: one int3 serves both; each hit counts for every id there, each id's condition and action is evaluated, and the lowest stopping id is reported (others in also_hit)",
+                        sharing[0]
+                    )
+                    .into();
+                }
+                Ok(out)
             }
             "hardware" | "hw" => {
                 let slot_idx = self.free_hw_slot()?;
@@ -3838,8 +3933,17 @@ impl DebugSession {
             .breakpoints
             .remove(&id)
             .ok_or_else(|| anyhow!("unknown breakpoint id {id}"))?;
-        if slot.pending_rearm.is_some_and(|(bp_id, _)| bp_id == id) {
-            slot.pending_rearm = None;
+        // Another software breakpoint at this address keeps the int3, and the step-off
+        // and any held traps there pass to it (#576).
+        let heir = if bp.original.is_some() {
+            slot.software_ids_at(bp.addr).first().copied()
+        } else {
+            None
+        };
+        if let Some((bp_id, tid)) = slot.pending_rearm {
+            if bp_id == id {
+                slot.pending_rearm = heir.map(|h| (h, tid));
+            }
         }
         if let Some(hw) = bp.hw_slot {
             if (hw as usize) < HW_BREAKPOINT_SLOTS {
@@ -3851,10 +3955,10 @@ impl DebugSession {
                 }
             }
             clear_hw_breakpoint(pid, hw).map_err(|e| self.escalate_gone(e))?;
-        } else if let Some(original) = bp.original {
+        } else if let (Some(original), None) = (bp.original, heir) {
             write_proc_mem(pid, bp.addr, &[original]).map_err(|e| self.escalate_gone(e))?;
         }
-        let rewound = if bp.original.is_some() {
+        let rewound = if bp.original.is_some() && heir.is_none() {
             self.rewind_held_traps(bp.addr)
         } else {
             Vec::new()
@@ -4915,12 +5019,7 @@ impl DebugSession {
         let original = match bp.kind {
             BreakpointKind::Software => {
                 // A second breakpoint on one address: the first one's int3 is no program text.
-                let shared = slot
-                    .breakpoints
-                    .values()
-                    .find(|b| b.addr == addr)
-                    .and_then(|b| b.original);
-                let original = match shared {
+                let original = match slot.planted_original(addr) {
                     Some(o) => o,
                     None => {
                         let mut byte = [0u8; 1];
@@ -5582,17 +5681,18 @@ impl DebugSession {
                     if let Some(rip) = regs.get("rip").and_then(|v| v.as_u64()) {
                         let hit_addr = rip.saturating_sub(1);
                         let hit = self.active_slot_mut().ok().and_then(|slot| {
-                            slot.breakpoints
-                                .iter_mut()
-                                .find(|(_, b)| {
-                                    b.enabled
-                                        && matches!(b.kind, BreakpointKind::Software)
-                                        && b.addr == hit_addr
-                                })
-                                .map(|(id, b)| {
+                            // Several ids on one site: the hit counts for each; the
+                            // lowest carries the step-off, `auto_resume` picks the
+                            // reported id (#576).
+                            let ids = slot.software_ids_at(hit_addr);
+                            let first = *ids.first()?;
+                            for id in &ids {
+                                if let Some(b) = slot.breakpoints.get_mut(id) {
                                     b.hit_count += 1;
-                                    (*id, b.addr, b.original.unwrap_or(0x90))
-                                })
+                                }
+                            }
+                            let b = slot.breakpoints.get(&first)?;
+                            Some((first, b.addr, b.original.unwrap_or(0x90)))
                         });
                         if let Some((id, addr, original)) = hit {
                             write_proc_mem(tp, addr, &[original])?;
