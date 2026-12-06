@@ -5343,6 +5343,233 @@ async fn hits_after_exec(state: &Arc<Mutex<AppState>>) -> usize {
     hits
 }
 
+/// `xa exec <path>` execs `<path> after`, which stops on SIGUSR1, then calls `tick`,
+/// `tock`, `tick`. `xb` is the same program built with `-DSHIFT`: `shift` comes first
+/// and moves `tick` and `tock`, so `xa`'s `tick` address lands on other code in `xb`.
+const EXEC_BP_FIXTURE: &str = r#"#include <signal.h>
+#include <stdio.h>
+#include <string.h>
+#include <unistd.h>
+volatile long ticks;
+#ifdef SHIFT
+__attribute__((noinline)) long shift(long v) { return v * 3 + ticks * 5 - 7; }
+#endif
+__attribute__((noinline)) void tick(long v) { ticks += v; }
+__attribute__((noinline)) void tock(long v) { ticks -= v; }
+static void on_usr1(int sig) { (void)sig; }
+int main(int argc, char **argv) {
+    if (argc > 2 && !strcmp(argv[1], "exec")) {
+        char *args[] = {argv[2], "after", NULL};
+        execv(argv[2], args);
+        return 1;
+    }
+    signal(SIGUSR1, on_usr1);
+    raise(SIGUSR1);
+#ifdef SHIFT
+    ticks += shift(1);
+#endif
+    tick(1);
+    tock(2);
+    tick(3);
+    printf("ticks=%ld\n", ticks);
+    return 0;
+}
+"#;
+
+/// `xa` and `xb` (`-DSHIFT`) from `EXEC_BP_FIXTURE` in a fresh project root.
+async fn exec_bp_state(name: &str) -> (Arc<Mutex<AppState>>, std::path::PathBuf) {
+    let (state, root) = pthread_state(name, "xa", EXEC_BP_FIXTURE).await;
+    let status = std::process::Command::new("gcc")
+        .args(["-O0", "-g", "-DSHIFT", "-o", "xb", "xa.c"])
+        .current_dir(&root)
+        .status()
+        .expect("gcc available (run in the Docker test container)");
+    assert!(status.success(), "xb fixture build failed");
+    (state, root)
+}
+
+/// Target bytes as they are, int3s included (`read_memory` shows planted ones as the
+/// original byte). The test process is the tracer, so it may read the tracee's memory.
+fn raw_target_bytes(pid: i64, addr: u64, len: usize) -> Option<Vec<u8>> {
+    use std::os::unix::fs::FileExt;
+    let mem = std::fs::File::open(format!("/proc/{pid}/mem")).ok()?;
+    let mut buf = vec![0u8; len];
+    mem.read_exact_at(&mut buf, addr).ok()?;
+    Some(buf)
+}
+
+fn row_of<'a>(stop: &'a Value, list: &str, id: &Value) -> &'a Value {
+    stop["stop_reason"][list]
+        .as_array()
+        .and_then(|rows| rows.iter().find(|r| &r["id"] == id))
+        .unwrap_or_else(|| panic!("no {list} row for id {id}: {stop}"))
+}
+
+fn hex_addr(v: &Value) -> u64 {
+    u64::from_str_radix(text(v).trim_start_matches("0x"), 16).expect("hex address")
+}
+
+/// #543: a same-binary re-exec with ASLR on loads the image at a new base. Breakpoints
+/// set by symbol move there under their ids; the raw address and the watchpoint are
+/// dropped and leave no int3 behind.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn exec_of_the_same_binary_replants_symbol_breakpoints_and_drops_the_rest() {
+    let _serial = crate::tracer::TEST_SERIAL.lock().await;
+    let (state, _root) = exec_bp_state("exec-bp-same").await;
+    let launched = tool(
+        &state,
+        "launch",
+        json!({ "binary": "xa", "args": ["exec", "/proc/self/exe"], "aslr": true }),
+    )
+    .await;
+    let pid = launched["pid"].as_i64().unwrap();
+    let soft = tool(&state, "set_breakpoint", json!({ "addr": "tick" })).await;
+    let hard = tool(
+        &state,
+        "set_breakpoint",
+        json!({ "addr": "tock", "kind": "hardware" }),
+    )
+    .await;
+    let watch = tool(
+        &state,
+        "set_breakpoint",
+        json!({ "addr": "ticks", "kind": "watch_write" }),
+    )
+    .await;
+    let handler = tool(&state, "lookup_symbol", json!({ "query": "on_usr1" })).await;
+    let old_handler = handler["addr"].as_u64().unwrap();
+    let raw = tool(&state, "set_breakpoint", json!({ "addr": old_handler })).await;
+    let old_tick = soft["addr"].as_u64().unwrap();
+    let original = tool(&state, "read_memory", json!({ "addr": "tick", "len": 1 })).await;
+    let original = hex::decode(text(&original["data_hex"])).unwrap();
+
+    let stop = cont(&state).await;
+    assert_eq!(stop["stop_reason"]["signal"], "SIGUSR1", "{stop}");
+    assert_eq!(events_of(&stop, "exec").len(), 1, "{stop}");
+    let moved = row_of(&stop, "breakpoints_reresolved", &soft["id"]);
+    assert_eq!(moved["spec"], "tick", "{stop}");
+    assert_eq!(hex_addr(&moved["old_addr_hex"]), old_tick, "{stop}");
+    let new_tick = moved["addr"].as_u64().unwrap();
+    assert_ne!(new_tick, old_tick, "ASLR on: a new base: {stop}");
+    let looked_up = tool(&state, "lookup_symbol", json!({ "query": "tick" })).await;
+    assert_eq!(looked_up["addr"].as_u64(), Some(new_tick), "{looked_up}");
+    let hw_row = row_of(&stop, "breakpoints_reresolved", &hard["id"]);
+    assert_eq!(hw_row["kind"], "hardware", "{stop}");
+    let dropped_watch = row_of(&stop, "breakpoints_dropped", &watch["id"]);
+    assert!(
+        text(&dropped_watch["reason"]).contains("watchpoint"),
+        "{stop}"
+    );
+    let dropped_raw = row_of(&stop, "breakpoints_dropped", &raw["id"]);
+    assert!(text(&dropped_raw["reason"]).contains("address"), "{stop}");
+    assert!(dropped_raw.get("spec").is_none(), "{stop}");
+
+    // The only int3 in the new image is the re-planted one.
+    assert_eq!(raw_target_bytes(pid, new_tick, 1), Some(vec![0xCC]));
+    for old in [old_tick, old_handler] {
+        if let Some(byte) = raw_target_bytes(pid, old, 1) {
+            assert_ne!(byte, vec![0xCC], "stale int3 at 0x{old:x}");
+        }
+    }
+    let summary = tool(&state, "hit_summary", json!({})).await;
+    assert_eq!(summary["started_by"], "exec", "{summary}");
+
+    let mut hit = Vec::new();
+    for _ in 0..3 {
+        let stop = cont(&state).await;
+        let r = &stop["stop_reason"];
+        hit.push((text(&r["kind"]).to_string(), r["breakpoint_id"].clone()));
+    }
+    let want = [
+        ("breakpoint".to_string(), soft["id"].clone()),
+        ("hardware_breakpoint".to_string(), hard["id"].clone()),
+        ("breakpoint".to_string(), soft["id"].clone()),
+    ];
+    assert_eq!(hit, want, "{hit:?}");
+    tool(&state, "remove_breakpoint", json!({ "id": soft["id"] })).await;
+    assert_eq!(raw_target_bytes(pid, new_tick, 1), Some(original));
+    tool(&state, "remove_breakpoint", json!({ "id": hard["id"] })).await;
+    let exit = cont_to_exit(&state).await;
+    assert_eq!(exit["stop_reason"]["kind"], "exited", "{exit}");
+    let out = tool(&state, "read_output", json!({})).await;
+    assert_eq!(out["stdout"]["text"], "ticks=2\n", "{out}");
+}
+
+/// #543: a raw-address breakpoint before an exec of another binary, at an address both
+/// images map: it is dropped, the new image's bytes there are its own, and a breakpoint
+/// set after the exec hits.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn exec_of_another_binary_drops_raw_breakpoints_without_touching_its_bytes() {
+    let _serial = crate::tracer::TEST_SERIAL.lock().await;
+    let (state, root) = exec_bp_state("exec-bp-other").await;
+    let xb = std::fs::canonicalize(root.join("xb"))
+        .unwrap()
+        .display()
+        .to_string();
+
+    // ASLR is off under launch: xb alone shows what its image holds at xa's `tick`.
+    let launched = tool(&state, "launch", json!({ "binary": "xa" })).await;
+    let xa_tick = tool(&state, "lookup_symbol", json!({ "query": "tick" })).await["addr"]
+        .as_u64()
+        .unwrap();
+    let xa_bytes = raw_target_bytes(launched["pid"].as_i64().unwrap(), xa_tick, 16).unwrap();
+    let launched = tool(
+        &state,
+        "launch",
+        json!({ "binary": "xb", "args": ["after"] }),
+    )
+    .await;
+    let stop = cont(&state).await;
+    assert_eq!(stop["stop_reason"]["signal"], "SIGUSR1", "{stop}");
+    let xb_bytes = raw_target_bytes(launched["pid"].as_i64().unwrap(), xa_tick, 16).unwrap();
+    assert_ne!(xa_bytes, xb_bytes, "xb must hold other code at xa's tick");
+    tool(&state, "reset", json!({})).await;
+
+    let launched = tool(
+        &state,
+        "launch",
+        json!({ "binary": "xa", "args": ["exec", xb] }),
+    )
+    .await;
+    let pid = launched["pid"].as_i64().unwrap();
+    let raw = tool(&state, "set_breakpoint", json!({ "addr": xa_tick })).await;
+    assert_eq!(raw["addr"].as_u64(), Some(xa_tick), "{raw}");
+    let stop = cont(&state).await;
+    assert_eq!(stop["stop_reason"]["signal"], "SIGUSR1", "{stop}");
+    let exec = events_of(&stop, "exec");
+    assert_eq!(text(&exec[0]["path"]), xb, "{stop}");
+    let dropped = row_of(&stop, "breakpoints_dropped", &raw["id"]);
+    assert_eq!(hex_addr(&dropped["addr_hex"]), xa_tick, "{stop}");
+    assert!(
+        stop["stop_reason"].get("breakpoints_reresolved").is_none(),
+        "{stop}"
+    );
+    assert_eq!(raw_target_bytes(pid, xa_tick, 16), Some(xb_bytes.clone()));
+    let read = tool(&state, "read_memory", json!({ "addr": xa_tick, "len": 16 })).await;
+    assert_eq!(text(&read["data_hex"]), hex::encode(&xb_bytes), "{read}");
+    let listed = tool(&state, "list_targets", json!({})).await;
+    assert_eq!(listed["targets"][0]["breakpoints"], 0, "{listed}");
+    assert_eq!(text(&listed["targets"][0]["binary"]), xb, "{listed}");
+
+    // Symbols now come from xb: `tick` moved, and a breakpoint set there hits.
+    let tick = tool(&state, "set_breakpoint", json!({ "addr": "tick" })).await;
+    assert_ne!(tick["addr"].as_u64(), Some(xa_tick), "{tick}");
+    let mut hits = 0;
+    let exit = loop {
+        let stop = cont(&state).await;
+        match text(&stop["stop_reason"]["kind"]) {
+            "breakpoint" => {
+                assert_eq!(stop["stop_reason"]["breakpoint_id"], tick["id"], "{stop}");
+                hits += 1;
+            }
+            "exiting" => break cont(&state).await,
+            _ => break stop,
+        }
+    };
+    assert_eq!(exit["stop_reason"]["kind"], "exited", "{exit}");
+    assert_eq!(hits, 2, "{exit}");
+}
+
 const ASLR_FIXTURE: &str = r#"#include <stdlib.h>
 #include <stdio.h>
 __attribute__((noinline)) void ready(void *p) { printf("%p\n", p); }

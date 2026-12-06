@@ -1920,7 +1920,7 @@ fn register_plus_offset_cfa<R: gimli::Reader>(
     }
 }
 
-fn parse_number(s: &str) -> Option<u64> {
+pub(crate) fn parse_number(s: &str) -> Option<u64> {
     if let Some(h) = s.strip_prefix("0x").or_else(|| s.strip_prefix("0X")) {
         return u64::from_str_radix(&h.replace('_', ""), 16).ok();
     }

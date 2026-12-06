@@ -22,7 +22,14 @@ These events are not silent: the next `continue` or `step` result lists fork, vf
 | `vfork` | `child_pid`, released untraced (so its own exec is not reported) |
 | `exec` | `path` (`/proc/<pid>/exe` after the exec), `former_tid` when a non-leader thread exec'd; no `at` or `caller` |
 
-New threads (clone events) get no row, so a thread pool cannot push fork and exec rows out: `threads_created` counts them and `list_threads` lists them. A stop carries at most 32 rows; later ones are counted by kind in `events_dropped` (`{"fork": 8}`). Breakpoints and symbols are not re-resolved on exec (#543).
+New threads (clone events) get no row, so a thread pool cannot push fork and exec rows out: `threads_created` counts them and `list_threads` lists them. A stop carries at most 32 rows; later ones are counted by kind in `events_dropped` (`{"fork": 8}`).
+
+An exec replaces the image, and every int3 planted in the old one goes with it, so nothing is restored; the kernel also clears the debug registers. At the exec stop each breakpoint is looked up again or removed (#543):
+
+- A software or hardware breakpoint set by `symbol`, `symbol+off`, `module!symbol` or `file:line` that resolved in the main executable is resolved again in the new main executable (the same binary re-exec'd, or another binary defining that name or line) and planted there under the same id, keeping its condition, action, captures and hit count.
+- Everything else is removed: a raw address or register expression (it names nothing in the new image, and the same number may be unrelated code or data there), a watchpoint (the watched data was the old image's), a symbol in a shared library (not mapped yet at the exec stop), a name the new image lacks, and a `symbol+off` that now falls inside an instruction. Set them again after the exec.
+
+The next stop lists both in `stop_reason.breakpoints_reresolved` (`[{id, kind, spec, old_addr_hex, addr, addr_hex, location}]`) and `stop_reason.breakpoints_dropped` (`[{id, kind, addr_hex, spec, reason}]`; `spec` only for symbolic ones). These lists are not capped like `events`. Symbols are read from the new image's mappings, and the hit log starts over (`hit_summary` `started_by: "exec"`; the old image's hits stay readable with `previous: true`).
 
 `continue` takes an optional `timeout_ms` (10 to 600000). Agents should always pass it: without it `continue` waits as long as the target runs, and every other debugger call queues behind it. When the time is up the target gets one SIGSTOP, every thread is stopped (all-stop, breakpoints stay armed) and the call returns `stop_reason.kind = "timeout"` with `tid`, `location`, `timeout_ms`, `elapsed_ms`, `threads` and `thread_summary` (`[{tid, state, pc_location}]` for every thread). A breakpoint or signal that lands at the same moment is reported instead, and the extra SIGSTOP is swallowed on the next resume. If the target does not take the SIGSTOP within 2 s (a task in uninterruptible sleep, e.g. a `vfork` parent), the call returns `kind = "timeout"` with `stopped: false`: the target is still running. If the first stop lands but some threads do not stop within another 2 s, the result lists them in `unstopped_tids` (their `thread_summary` state is the `/proc` state, e.g. `D`). Until those stops are collected, register, step and ptrace tools on the running threads fail with ESRCH. Collect them with `continue {timeout_ms}`, which waits for the outstanding stops (up to `timeout_ms`) and reports `kind = "timeout"` again without resuming, or with `stop`, which waits up to 2 s. `detach` waits up to 2 s too; threads still running then are listed in `detach_pending_tids` and detached at their next stop, with the pending SIGSTOP dropped. When logged or false-condition hits were auto-resumed before the timeout, `logged.cap` is `"timeout"`; whichever of `timeout_ms` and the 120 s logging cap is smaller ends the call.
 
@@ -102,7 +109,7 @@ With `suppress` or a replacement the result carries `signal_action` (`{kind: "si
 
 ## hit_summary / hit_log
 
-Both read the hits of `action: "log"` breakpoints and watchpoints for the current launch/attach. Each launch or attach starts a fresh log; the run before stays readable with `previous: true`.
+Both read the hits of `action: "log"` breakpoints and watchpoints for the current launch/attach. Each launch or attach, and each exec of the target, starts a fresh log; the run before stays readable with `previous: true`.
 
 `hit_summary` groups the hits by breakpoint, source line and thread, with watched-value changes (`recent: true` adds the last 10 rows). Its counts cover every hit of the run.
 

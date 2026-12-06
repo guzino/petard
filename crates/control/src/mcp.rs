@@ -396,7 +396,7 @@ pub fn tool_schemas() -> Value {
         },
         {
             "name": "stop",
-            "description": "Stop the target (SIGSTOP). Clears the session if the target is already gone. Carries events, events_dropped and threads_created like continue when any are pending.",
+            "description": "Stop the target (SIGSTOP). Clears the session if the target is already gone. Carries events, events_dropped, threads_created, breakpoints_reresolved and breakpoints_dropped like continue when any are pending.",
             "inputSchema": { "type": "object", "properties": {} }
         },
         {
@@ -411,7 +411,7 @@ pub fn tool_schemas() -> Value {
         },
         {
             "name": "continue",
-            "description": "Continue execution until next stop. Steps past a soft-BP hit before re-arming. Returns stop_reason with the stop location (symbol+off (file:line)), watchpoint old/new bytes, and target output printed since the last stop. A kind=signal stop carries siginfo {signo, name, code, code_name (SEGV_MAPERR, SEGV_ACCERR, BUS_ADRALN, SI_USER, SI_TKILL, ...), addr/addr_hex (faults other than SI_KERNEL, hardware traps), sender_pid/sender_uid (sent signals, PTRACE_NOTIFY traps), timer_id, value (sigqueue, timers), errno}; the next resume delivers that signal unless signal says otherwise (the result then has signal_action). kind=log_limit means the auto-resume cap for log/conditional hits was reached (no breakpoint fired; breakpoint_id null, no watch): call continue again. Always pass timeout_ms: when it elapses the target is stopped (all threads) and handed back with kind=timeout, tid, timeout_ms, elapsed_ms and thread_summary [{tid, state, pc_location}]; stopped=false (whole target) or unstopped_tids (some threads) means they did not take the stop within 2 s (uninterruptible sleep) and still run; register and memory tools on them fail (ESRCH) until continue {timeout_ms} or stop collects the stop. events lists the fork/vfork/exec events absorbed since the last stop, oldest first: [{kind, tid, at (pc in libc), caller (first frame outside libc), child_pid (fork, vfork), path and former_tid (exec)}]; fork and vfork children were released untraced. At most 32 per stop; events_dropped counts the rest by kind ({fork: n, ...}). threads_created counts new threads (see list_threads).",
+            "description": "Continue execution until next stop. Steps past a soft-BP hit before re-arming. Returns stop_reason with the stop location (symbol+off (file:line)), watchpoint old/new bytes, and target output printed since the last stop. A kind=signal stop carries siginfo {signo, name, code, code_name (SEGV_MAPERR, SEGV_ACCERR, BUS_ADRALN, SI_USER, SI_TKILL, ...), addr/addr_hex (faults other than SI_KERNEL, hardware traps), sender_pid/sender_uid (sent signals, PTRACE_NOTIFY traps), timer_id, value (sigqueue, timers), errno}; the next resume delivers that signal unless signal says otherwise (the result then has signal_action). kind=log_limit means the auto-resume cap for log/conditional hits was reached (no breakpoint fired; breakpoint_id null, no watch): call continue again. Always pass timeout_ms: when it elapses the target is stopped (all threads) and handed back with kind=timeout, tid, timeout_ms, elapsed_ms and thread_summary [{tid, state, pc_location}]; stopped=false (whole target) or unstopped_tids (some threads) means they did not take the stop within 2 s (uninterruptible sleep) and still run; register and memory tools on them fail (ESRCH) until continue {timeout_ms} or stop collects the stop. events lists the fork/vfork/exec events absorbed since the last stop, oldest first: [{kind, tid, at (pc in libc), caller (first frame outside libc), child_pid (fork, vfork), path and former_tid (exec)}]; fork and vfork children were released untraced. At most 32 per stop; events_dropped counts the rest by kind ({fork: n, ...}). threads_created counts new threads (see list_threads). After an exec, breakpoints_reresolved [{id, kind, spec, old_addr_hex, addr, addr_hex, location}] lists the breakpoints set by symbol or file:line in the main executable that were planted in the new image under the same id, and breakpoints_dropped [{id, kind, addr_hex, spec, reason}] the ones removed (raw addresses, register expressions, watchpoints, shared-library symbols, names the new image lacks).",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -504,7 +504,7 @@ pub fn tool_schemas() -> Value {
         },
         {
             "name": "set_breakpoint",
-            "description": "Plant a breakpoint or data watchpoint at addr (a symbol, file:line, address or register expression; *(u64)$rsp at a function entry is the return address). kind=software (int3, default), hardware (execute, DR slot), watch_write (stop after a write of len bytes) or watch_rw (after a read or write). Watchpoints share the 4 DR slots with hardware breakpoints; addr must be aligned to len. The stop reports old/new bytes and the instruction after the access. An address inside an instruction of its function is refused for software (pass force) and warned for hardware.",
+            "description": "Plant a breakpoint or data watchpoint at addr (a symbol, file:line, address or register expression; *(u64)$rsp at a function entry is the return address). kind=software (int3, default), hardware (execute, DR slot), watch_write (stop after a write of len bytes) or watch_rw (after a read or write). Watchpoints share the 4 DR slots with hardware breakpoints; addr must be aligned to len. The stop reports old/new bytes and the instruction after the access. An address inside an instruction of its function is refused for software (pass force) and warned for hardware. When the target execs, a breakpoint set by symbol or file:line in the main executable is looked up in the new image and planted there; any other breakpoint or watchpoint is removed (the next stop lists both).",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -521,7 +521,7 @@ pub fn tool_schemas() -> Value {
         },
         {
             "name": "hit_summary",
-            "description": "Hits recorded by action=log breakpoints/watchpoints, grouped by breakpoint and source line (watchpoints: the writing instruction's line) with per-thread counts and watched-value changes. Counts cover the current launch/attach only (pid in the result); each launch starts a fresh log and the run before it stays readable with previous=true.",
+            "description": "Hits recorded by action=log breakpoints/watchpoints, grouped by breakpoint and source line (watchpoints: the writing instruction's line) with per-thread counts and watched-value changes. Counts cover the current launch/attach only (pid in the result); each launch, attach or exec of the target starts a fresh log and the run before it stays readable with previous=true.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -1296,8 +1296,17 @@ pub(crate) async fn call_tool_with_meta(
                     Some(_) => anyhow::bail!("capture must be an array of expressions"),
                 };
                 let force = args.get("force").and_then(|v| v.as_bool()).unwrap_or(false);
-                app.session
-                    .set_breakpoint(addr, kind, len, condition, log, &capture, force)
+                let spec = args.get("addr").and_then(crate::debug::symbolic_spec);
+                app.session.set_breakpoint(
+                    addr,
+                    kind,
+                    len,
+                    condition,
+                    log,
+                    &capture,
+                    force,
+                    spec.as_deref(),
+                )
             }
             "hit_summary" => {
                 let bp = args.get("breakpoint_id").and_then(|v| v.as_u64());
