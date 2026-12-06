@@ -4439,7 +4439,7 @@ fn call_passing<'a>(
 enum PassingStep<'a> {
     Done(CallPassing),
     Class,
-    Next(Option<gimli::Unit<Reader<'a>>>, gimli::UnitOffset),
+    Next(Option<Box<gimli::Unit<Reader<'a>>>>, gimli::UnitOffset),
 }
 
 fn unresolved() -> CallPassing {
@@ -4483,7 +4483,7 @@ fn call_passing_in<'a>(
                         None => PassingStep::Done(Value),
                         Some(v) => match resolve_ref(dwarf, cur, v) {
                             None => PassingStep::Done(unresolved()),
-                            Some((other, o)) => PassingStep::Next(other, o),
+                            Some((other, o)) => PassingStep::Next(other.map(Box::new), o),
                         },
                     },
                     gimli::DW_TAG_structure_type
@@ -4502,7 +4502,7 @@ fn call_passing_in<'a>(
                     return Uncertain(format!("more than {PASSING_HOPS} typedef hops"));
                 }
                 if other.is_some() {
-                    held = other;
+                    held = other.map(|u| *u);
                 }
                 at = o;
             }
