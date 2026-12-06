@@ -6932,6 +6932,58 @@ async fn shared_breakpoint_site_logs_and_stops() {
     }
 }
 
+/// `logged_hits` counts hit_log rows (#579): two logging ids at one site write two rows
+/// per hit, and the rows written on the hit that stops count too.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn logged_hits_counts_rows_at_a_shared_site() {
+    let _serial = crate::tracer::TEST_SERIAL.lock().await;
+    let (state, _, tick, _) = ticker_launched("debug-dup-bp-logged").await;
+    let log_a = tool(
+        &state,
+        "set_breakpoint",
+        json!({ "addr": "tick", "action": "log" }),
+    )
+    .await;
+    let log_b = tool(
+        &state,
+        "set_breakpoint",
+        json!({ "addr": tick, "action": "log" }),
+    )
+    .await;
+    let stop = tool(
+        &state,
+        "set_breakpoint",
+        json!({ "addr": tick, "condition": "rdi == 4" }),
+    )
+    .await;
+    assert_eq!(
+        stop["shares_site_with"],
+        json!([log_a["id"], log_b["id"]]),
+        "{stop}"
+    );
+    let total = |s: Value| s["total_hits"].as_u64().unwrap();
+
+    // tick(1..=3) auto-resume with 2 rows each; tick(4) stops after logging 2 more.
+    let first = cont(&state).await;
+    let reason = &first["stop_reason"];
+    assert_eq!(reason["kind"], "breakpoint", "{first}");
+    assert_eq!(reason["breakpoint_id"], stop["id"], "{first}");
+    assert_eq!(reason["logged"]["logged_hits"], 8, "{first}");
+    assert_eq!(reason["logged"]["condition_false_hits"], 0, "{first}");
+    let rows = total(tool(&state, "hit_summary", json!({})).await);
+    assert_eq!(rows, 8);
+
+    // tick(5..=6): 4 more rows, then the exit stop.
+    let second = cont(&state).await;
+    let reason = &second["stop_reason"];
+    assert_eq!(reason["kind"], "exiting", "{second}");
+    assert_eq!(reason["logged"]["logged_hits"], 4, "{second}");
+    let after = total(tool(&state, "hit_summary", json!({})).await);
+    assert_eq!(after - rows, 4);
+    let log = tool(&state, "hit_log", json!({})).await;
+    assert_eq!(log["rows"].as_array().map(Vec::len), Some(12), "{log}");
+}
+
 /// A thread holding the trap of a shared site keeps it while another id remains there:
 /// removing the lower id neither rewinds it nor lifts the int3, and its hit is then
 /// reported for the remaining id (#576).

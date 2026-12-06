@@ -273,9 +273,12 @@ const MAX_AUTO_TIME: Duration = Duration::from_secs(120);
 /// task in uninterruptible sleep only takes it when the sleep ends.
 const TIMEOUT_STOP_GRACE: Duration = Duration::from_secs(2);
 
+/// What `auto_resume` decided for one hit.
 enum AutoResume {
     Stop,
+    /// Resume: a logging id logged the hit.
     Logged,
+    /// Resume: every id's condition was false.
     Skipped,
 }
 
@@ -1337,16 +1340,22 @@ impl DebugSession {
     fn cont_auto(&mut self, pid: i32, timeout: Option<Duration>) -> Result<serde_json::Value> {
         let started = Instant::now();
         let deadline = timeout.map(|t| started + t);
-        let (mut logged, mut skipped) = (0u64, 0u64);
+        // `logged`: hit_log rows written, those of the hit that stops included (#579).
+        // `resumed`: hits resumed past (the cap counts these); `skipped`: the ones of
+        // them where no id's condition held.
+        let (mut logged, mut skipped, mut resumed) = (0u64, 0u64, 0u64);
         let mut capped: Option<(&'static str, Option<u64>)> = None;
         let mut reason = loop {
             let mut reason = self.cont_inner(deadline)?;
-            match self.auto_resume(&mut reason)? {
+            match self.auto_resume(&mut reason, &mut logged)? {
                 AutoResume::Stop => break reason,
-                AutoResume::Logged => logged += 1,
-                AutoResume::Skipped => skipped += 1,
+                AutoResume::Logged => resumed += 1,
+                AutoResume::Skipped => {
+                    resumed += 1;
+                    skipped += 1;
+                }
             }
-            if let Some(cap) = auto_resume_cap(logged + skipped, started.elapsed()) {
+            if let Some(cap) = auto_resume_cap(resumed, started.elapsed()) {
                 let (r, resumed_bp) = hand_back_at_cap(reason);
                 capped = Some((cap, resumed_bp));
                 break r;
@@ -2414,8 +2423,9 @@ impl DebugSession {
     /// logging breakpoint) resume automatically. Every enabled software id sharing the
     /// hit's address is evaluated (#576): each logging id whose condition holds logs the
     /// hit, and the lowest stopping id becomes `breakpoint_id` with the rest in
-    /// `also_hit`. The process stops if any id would stop.
-    fn auto_resume(&mut self, reason: &mut StopReason) -> Result<AutoResume> {
+    /// `also_hit`. The process stops if any id would stop. Adds the hit_log rows it
+    /// writes to `rows`, also on a hit that stops (#579).
+    fn auto_resume(&mut self, reason: &mut StopReason, rows: &mut u64) -> Result<AutoResume> {
         let Some(id) = reason.breakpoint_id else {
             return Ok(AutoResume::Stop);
         };
@@ -2466,6 +2476,7 @@ impl DebugSession {
             }
             if log {
                 self.log_hit(reason, bp_id, tid, &regs, captures);
+                *rows += 1;
                 logged = true;
             } else {
                 stops.push(bp_id);
