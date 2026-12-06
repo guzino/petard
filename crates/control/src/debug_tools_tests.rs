@@ -3976,6 +3976,59 @@ async fn addr_info_names_the_main_threads_static_tls() {
     tool(&state, "stop", json!({})).await;
 }
 
+// #564: in a non-PIE static program the main thread's TCB and static TLS sit in the
+// brk [heap], below 16 MiB, so unused DTV slots ({0, 0}) are not its lowest block.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn addr_info_names_static_tls_in_a_static_program() {
+    let _serial = crate::tracer::TEST_SERIAL.lock().await;
+    let base = scratch("debug-addr-info-static-tls");
+    let root = base.join("workspace").join("projects").join("p1");
+    std::fs::create_dir_all(&root).unwrap();
+    std::fs::write(
+        root.join("statictls.c"),
+        "__thread int tls_x = 7;\nvoid *main_tls;\n\
+         __attribute__((noinline)) void ready(void) {}\n\
+         int main(void) { main_tls = (void *)&tls_x; ready(); return 0; }\n",
+    )
+    .unwrap();
+    let built = std::process::Command::new("gcc")
+        .args(["-O0", "-g", "-static", "-no-pie", "-pthread"])
+        .args(["-o", "statictls", "statictls.c"])
+        .current_dir(&root)
+        .output()
+        .expect("gcc available (run in the Docker test container)");
+    if !built.status.success() {
+        eprintln!(
+            "skipping: static glibc does not link here: {}",
+            String::from_utf8_lossy(&built.stderr)
+        );
+        return;
+    }
+    let state = registered_state(&base, &root).await;
+    let launched = tool(&state, "launch", json!({ "binary": "statictls" })).await;
+    let pid = launched["pid"].as_i64().unwrap();
+    tool(&state, "set_breakpoint", json!({ "addr": "ready" })).await;
+    let stop = cont(&state).await;
+    assert_eq!(stop["stop_reason"]["kind"], "breakpoint", "{stop}");
+
+    let at = read_u64_at(&state, "main_tls").await;
+    let fs_base = tool(&state, "get_regs", json!({})).await["regs"]["fs_base"]
+        .as_u64()
+        .unwrap();
+    assert!(at < fs_base, "{at:#x} {fs_base:#x}");
+    let tls = addr_info(&state, json!(at)).await;
+    assert_eq!(tls["class"], "heap", "{tls}");
+    assert_eq!(tls["tls_of"].as_i64(), Some(pid), "{tls}");
+    assert!(
+        text(&tls["summary"]).ends_with(&format!(
+            " (static TLS of thread {pid}, fs_base-0x{:x})",
+            fs_base - at
+        )),
+        "{tls}"
+    );
+    tool(&state, "stop", json!({})).await;
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn frame_locals_reads_parameters_and_locals_in_every_frame() {
     let _serial = crate::tracer::TEST_SERIAL.lock().await;

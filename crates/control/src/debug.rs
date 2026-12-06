@@ -3195,11 +3195,14 @@ impl DebugSession {
             .filter_map(|tid| {
                 let regs = get_user_regs(Pid::from_raw(tid)).ok()?;
                 let tcb = regs.get("fs_base").and_then(Value::as_u64).unwrap_or(0);
+                let glibc = glibc_tcb(slot.pid, tcb);
+                let tls = glibc.then(|| static_tls_start(slot.pid, tcb)).flatten();
                 Some(memory::classify::ThreadStack {
                     tid,
                     sp: regs.get("rsp")?.as_u64()?,
                     tcb,
-                    tls: static_tls_start(slot.pid, tcb).unwrap_or(0),
+                    tls: tls.unwrap_or(0),
+                    glibc,
                 })
             })
             .collect();
@@ -6552,25 +6555,30 @@ fn tcb_size(pid: Pid, resolver: &Resolver) -> u64 {
     read().unwrap_or(memory::classify::DEFAULT_TCB_SIZE)
 }
 
-/// Lowest address of the static TLS below the glibc TCB at `tcb` (x86-64: TLS blocks
-/// sit below the thread pointer), from its DTV: `tcbhead_t` holds `{tcb, dtv, self}`
-/// with `tcb` and `self` pointing at itself, `dtv[-1]` counts the module slots, and
-/// each 16-byte slot is `{block, to_free}`. Static blocks have no `to_free`; blocks
-/// `__tls_get_addr` allocated later do, and unallocated slots hold -1 or 0.
+fn read_word(pid: Pid, at: u64) -> Option<u64> {
+    let mut buf = [0u8; 8];
+    read_proc_mem(pid, at, &mut buf).ok()?;
+    Some(u64::from_le_bytes(buf))
+}
+
+/// `fs_base` points at a glibc TCB: its `tcbhead_t` (`{tcb, dtv, self, ...}`) has
+/// `tcb` and `self` pointing at itself.
+fn glibc_tcb(pid: Pid, tcb: u64) -> bool {
+    let at = |off: u64| tcb.checked_add(off).and_then(|a| read_word(pid, a));
+    tcb != 0 && at(0) == Some(tcb) && at(16) == Some(tcb)
+}
+
+/// Lowest address of the static TLS below the glibc TCB at `tcb` ([`glibc_tcb`];
+/// x86-64: TLS blocks sit below the thread pointer), from its DTV at `tcb + 8`:
+/// `dtv[-1]` counts the module slots, and each 16-byte slot is `{block, to_free}`.
+/// Static blocks have no `to_free`; blocks `__tls_get_addr` allocated later do, and
+/// unused or unallocated slots hold 0 or -1.
 fn static_tls_start(pid: Pid, tcb: u64) -> Option<u64> {
     /// Larger static TLS than this is not believed.
     const CAP: u64 = 16 << 20;
     const MAX_SLOTS: u64 = 4096;
-    let word = |at: u64| {
-        let mut buf = [0u8; 8];
-        read_proc_mem(pid, at, &mut buf).ok()?;
-        Some(u64::from_le_bytes(buf))
-    };
-    if tcb == 0 || word(tcb)? != tcb || word(tcb.checked_add(16)?)? != tcb {
-        return None;
-    }
-    let dtv = word(tcb + 8)?;
-    let slots = word(dtv.checked_sub(16)?)?;
+    let dtv = read_word(pid, tcb.checked_add(8)?)?;
+    let slots = read_word(pid, dtv.checked_sub(16)?)?;
     if slots == 0 || slots > MAX_SLOTS {
         return None;
     }
@@ -6581,7 +6589,8 @@ fn static_tls_start(pid: Pid, tcb: u64) -> Option<u64> {
             let half = |i: usize| u64::from_le_bytes(s[i..i + 8].try_into().unwrap());
             (half(0), half(8))
         })
-        .filter(|&(block, to_free)| to_free == 0 && block < tcb && tcb - block <= CAP)
+        // fs_base itself may sit below CAP (a non-PIE static program's brk heap).
+        .filter(|&(block, to_free)| to_free == 0 && block != 0 && block < tcb && tcb - block <= CAP)
         .map(|(block, _)| block)
         .min()
 }

@@ -63,6 +63,9 @@ pub struct ThreadStack {
     pub tcb: u64,
     /// Lowest address of the static TLS, `[tls, tcb)`; 0 when unknown.
     pub tls: u64,
+    /// `tcb` points at a glibc `tcbhead_t` (its `tcb` and `self` point at itself), so
+    /// it tops a stack even while sp is elsewhere.
+    pub glibc: bool,
 }
 
 impl ThreadStack {
@@ -204,7 +207,7 @@ impl Threads<'_> {
         ))
     }
 
-    /// A thread whose sp is off its stack (a handler on its sigaltstack) keeps the stack
+    /// A glibc thread whose sp is off its stack (a handler on its sigaltstack) keeps the stack
     /// below its TCB in an unnamed mapping `r`, where its interrupted frames are: below
     /// the nearest such TCB above `addr`, down to the end of any other TCB or the
     /// greatest other sp below it, one slice below the end of its TCB
@@ -216,7 +219,7 @@ impl Threads<'_> {
         }
         let t = self
             .stack_tcbs(r)
-            .filter(|t| !(r.contains(t.sp) && t.sp <= t.tcb) && addr < t.tcb)
+            .filter(|t| t.glibc && !(r.contains(t.sp) && t.sp <= t.tcb) && addr < t.tcb)
             .min_by_key(|t| t.tcb)?;
         let sp_below = self
             .in_region(r)
@@ -516,6 +519,7 @@ mod tests {
             sp,
             tcb,
             tls: 0,
+            glibc: true,
         }
     }
 
@@ -552,9 +556,13 @@ mod tests {
     ];
 
     fn class_of(addr: u64) -> AddrClass {
+        class_among(addr, STACKS)
+    }
+
+    fn class_among(addr: u64, stacks: &[ThreadStack]) -> AddrClass {
         let regions = parse_maps_text(MAPS);
         let threads = Threads {
-            stacks: STACKS,
+            stacks,
             stack_cap: 1 << 20,
             tcb_size: DEFAULT_TCB_SIZE,
             main: 100,
@@ -717,6 +725,19 @@ mod tests {
         let alt = class_of(0x7f00_06f0_7010);
         assert_eq!((alt.class, alt.thread_stack_of), ("stack", Some(113)));
         assert_eq!(alt.summary, "stack of thread 113 (sp+0x10)");
+
+        // fs_base that is no glibc TCB (musl, a coroutine runtime): no stack below it
+        // while sp is elsewhere.
+        let foreign: Vec<_> = STACKS
+            .iter()
+            .map(|&s| ThreadStack {
+                glibc: s.tid != 113,
+                tls: 0,
+                ..s
+            })
+            .collect();
+        let c = class_among(0x7f00_0710_0500, &foreign);
+        assert_eq!((c.class, c.thread_stack_of), ("anon", None), "{c:?}");
     }
 
     #[test]
