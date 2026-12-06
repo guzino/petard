@@ -2716,6 +2716,251 @@ async fn detach_at_a_fault_delivers_the_held_signal_or_its_replacement() {
     assert_eq!(status.signal(), Some(libc::SIGTERM), "{status:?}");
 }
 
+/// Three workers sleep; main prints `count N` whenever the SIGUSR1 handler count moves.
+/// Any process may trace it (`PR_SET_PTRACER_ANY`), so a test can give a worker another
+/// tracer.
+const MULTI_WORKER_FIXTURE: &str = r#"#include <pthread.h>
+#include <signal.h>
+#include <stdatomic.h>
+#include <stdio.h>
+#include <sys/prctl.h>
+#include <unistd.h>
+
+static atomic_int count;
+static void on_usr1(int sig) { (void)sig; atomic_fetch_add(&count, 1); }
+static void *worker(void *arg) { (void)arg; for (;;) usleep(1000); }
+
+int main(void) {
+    pthread_t t;
+    struct sigaction sa = {0};
+    prctl(PR_SET_PTRACER, PR_SET_PTRACER_ANY, 0, 0, 0);
+    sa.sa_handler = on_usr1;
+    sigaction(SIGUSR1, &sa, 0);
+    for (int i = 0; i < 3; i++)
+        pthread_create(&t, 0, worker, 0);
+    setvbuf(stdout, 0, _IOLBF, 0);
+    printf("ready\n");
+    int last = 0;
+    for (;;) {
+        int c = atomic_load(&count);
+        if (c != last) {
+            last = c;
+            printf("count %d\n", c);
+        }
+        usleep(1000);
+    }
+}
+"#;
+
+/// #613: each worker gets a SIGUSR1 while stopped; a `continue` reports one of those
+/// signal stops and holds the others unreported (a second `continue` reports another
+/// without resuming). `detach` delivers every one of them exactly once: the reported
+/// ones held for the next resume and the unreported held stops alike. With `suppress`
+/// only the current thread's is dropped.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn detach_delivers_every_threads_held_signal_stop() {
+    let _serial = crate::tracer::TEST_SERIAL.lock().await;
+    let (state, root) = pthread_state("detach-held-stops", "mw", MULTI_WORKER_FIXTURE).await;
+    let mut target = PipedTarget::spawn(&root, "mw");
+    let pid = target.pid();
+    target.expect_lines(&["ready"]);
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    let workers = loop {
+        let workers: Vec<i64> = thread_rows(pid)
+            .into_iter()
+            .map(|r| r.0)
+            .filter(|t| *t != i64::from(pid))
+            .collect();
+        if workers.len() == 3 {
+            break workers;
+        }
+        assert!(std::time::Instant::now() < deadline, "{workers:?}");
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    };
+    let mut expected = 0;
+    for cycle in 0..6 {
+        bounded(&state, "attach", json!({ "pid": pid }), pid).await;
+        for w in &workers {
+            unsafe { libc::syscall(libc::SYS_tgkill, pid, *w as i32, libc::SIGUSR1) };
+        }
+        for _ in 0..(1 + cycle % 2) {
+            let stop = bounded(&state, "continue", json!({ "timeout_ms": 3000 }), pid).await;
+            assert_eq!(
+                stop["stop_reason"]["signal"], "SIGUSR1",
+                "cycle {cycle}: {stop}"
+            );
+        }
+        let args = if cycle == 5 {
+            json!({ "signal": "suppress" })
+        } else {
+            json!({})
+        };
+        bounded(&state, "detach", args, pid).await;
+        expected += if cycle == 5 { 2 } else { 3 };
+        let want = format!("count {expected}");
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        let mut seen = Vec::new();
+        while seen.last() != Some(&want) {
+            let left = deadline.saturating_duration_since(std::time::Instant::now());
+            let line = target
+                .lines
+                .recv_timeout(left)
+                .unwrap_or_else(|_| panic!("cycle {cycle}: no `{want}`; saw {seen:?}"));
+            seen.push(line);
+        }
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        if let Ok(line) = target.lines.try_recv() {
+            panic!("cycle {cycle}: a signal delivered twice: {line} after {want}");
+        }
+        let rows = thread_rows(pid);
+        assert!(
+            rows.iter().all(|r| r.2 == 0 && !matches!(r.1, 't' | 'T')),
+            "cycle {cycle}: {rows:?}"
+        );
+    }
+    target.runs_untraced();
+}
+
+/// #613: an attach gives up on a worker in `vfork`, which stays queued to be detached
+/// at its next stop. A second attach takes it over instead of leaving it untraced
+/// (it would die of the session's first int3): every thread is traced, and the
+/// worker's breakpoint hits.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn reattach_takes_over_a_thread_an_attach_gave_up_on() {
+    let _serial = crate::tracer::TEST_SERIAL.lock().await;
+    let (state, root) =
+        pthread_state("reattach-late-thread", "wvs", WORKER_VFORK_STDIN_FIXTURE).await;
+    let mut target = PipedTarget::spawn(&root, "wvs");
+    let pid = target.pid();
+    let worker = worker_in_vfork(pid);
+    *crate::debug::ATTACH_STOP_LIMIT_FOR
+        .lock()
+        .unwrap_or_else(|e| e.into_inner()) = Some((pid, std::time::Duration::from_millis(300)));
+    let first = within(
+        &state,
+        std::time::Duration::from_secs(20),
+        call_tool("attach", json!({ "pid": pid }), &state),
+    )
+    .await;
+    *crate::debug::ATTACH_STOP_LIMIT_FOR
+        .lock()
+        .unwrap_or_else(|e| e.into_inner()) = None;
+    let err = first
+        .expect("attach returned")
+        .expect_err("first attach gives up");
+    assert!(format!("{err:#}").contains("within 300ms"), "{err:#}");
+    assert!(
+        thread_rows(pid).iter().any(|r| r.0 == worker && r.2 != 0),
+        "worker queued, still traced: {:?}",
+        thread_rows(pid)
+    );
+    // The second attach waits for the worker's stop, which comes once its vfork ends.
+    let attach = tokio::spawn({
+        let state = state.clone();
+        async move { call_tool("attach", json!({ "pid": pid }), &state).await }
+    });
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    target.release();
+    let attached = tokio::time::timeout(std::time::Duration::from_secs(20), attach)
+        .await
+        .expect("attach returned once the vfork child exited")
+        .unwrap()
+        .expect("second attach");
+    let rows = thread_rows(pid);
+    assert_eq!(rows.len(), 2, "{rows:?}");
+    assert!(
+        rows.iter().all(|r| r.2 != 0),
+        "every thread traced: {rows:?} after {attached}"
+    );
+    let listed = bounded(&state, "list_threads", json!({}), pid).await;
+    for t in listed["threads"].as_array().expect("threads") {
+        assert_ne!(t["traced"], false, "{listed}");
+    }
+    bounded(&state, "set_breakpoint", json!({ "addr": "on_usr1" }), pid).await;
+    unsafe { libc::syscall(libc::SYS_tgkill, pid, worker as i32, libc::SIGUSR1) };
+    let mut stops = Vec::new();
+    loop {
+        let stop = bounded(&state, "continue", json!({ "timeout_ms": 5000 }), pid).await;
+        let reason = stop["stop_reason"].clone();
+        stops.push(reason.to_string());
+        match text(&reason["kind"]) {
+            "breakpoint" => {
+                assert_eq!(reason["tid"], worker, "{stops:?}");
+                break;
+            }
+            "signal" | "timeout" if stops.len() < 4 => {}
+            _ => panic!("worker's breakpoint never hit: {stops:?}"),
+        }
+    }
+    bounded(&state, "detach", json!({}), pid).await;
+    target.expect_lines(&["back", "usr1"]);
+    target.runs_untraced();
+}
+
+/// #613: a worker another tracer holds cannot be traced: attach fails as a whole and
+/// lets go of the threads it did trace, rather than return a session with that worker
+/// untraced.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn attach_fails_when_a_worker_cannot_be_traced() {
+    let _serial = crate::tracer::TEST_SERIAL.lock().await;
+    let (state, root) = pthread_state("attach-worker-refused", "mw", MULTI_WORKER_FIXTURE).await;
+    let mut target = PipedTarget::spawn(&root, "mw");
+    let pid = target.pid();
+    target.expect_lines(&["ready"]);
+    let worker = thread_rows(pid)
+        .into_iter()
+        .map(|r| r.0)
+        .find(|t| *t != i64::from(pid))
+        .expect("a worker");
+    // Another tracer: a child that seizes the worker (no stop) and waits to be killed.
+    let other = unsafe { libc::fork() };
+    assert!(other >= 0, "fork");
+    if other == 0 {
+        unsafe {
+            if libc::ptrace(libc::PTRACE_SEIZE, worker as libc::pid_t, 0, 0) != 0 {
+                libc::_exit(1);
+            }
+            loop {
+                libc::pause();
+            }
+        }
+    }
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while !thread_rows(pid)
+        .iter()
+        .any(|r| r.0 == worker && r.2 == i64::from(other))
+    {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "worker never seized: {:?}",
+            thread_rows(pid)
+        );
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    let out = within(
+        &state,
+        std::time::Duration::from_secs(20),
+        call_tool("attach", json!({ "pid": pid }), &state),
+    )
+    .await
+    .expect("attach returned");
+    let rows = thread_rows(pid);
+    unsafe {
+        libc::kill(other, libc::SIGKILL);
+        libc::waitpid(other, std::ptr::null_mut(), 0);
+    }
+    let err = out.expect_err("attach must fail with a worker it cannot trace");
+    assert!(
+        format!("{err:#}").contains(&format!("thread {worker} cannot be traced")),
+        "{err:#}"
+    );
+    assert!(
+        rows.iter().all(|r| r.0 == worker || r.2 == 0),
+        "every other thread let go: {rows:?}"
+    );
+    target.runs_untraced();
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn list_threads_reports_blocking_syscalls_in_a_deadlock() {
     let _serial = crate::tracer::TEST_SERIAL.lock().await;

@@ -74,6 +74,20 @@ impl Task {
         self.held_t_ns = monotonic_ns();
     }
 
+    /// The signal this task takes when it is let go (`detach`): that of a signal stop
+    /// it is in but has not reported yet (`held`), else the one held for its next
+    /// resume. Never a SIGSTOP or SIGTRAP stop's, which are the debugger's.
+    pub fn signal_on_release(&self) -> Option<Signal> {
+        match self.held {
+            Some(WaitStatus::Stopped(_, sig))
+                if !matches!(sig, Signal::SIGSTOP | Signal::SIGTRAP) =>
+            {
+                Some(sig)
+            }
+            _ => self.deliver,
+        }
+    }
+
     /// Forget a held signal stop the task has left (killed in it, #540). Held exit
     /// and other event stops stay.
     pub fn drop_held_signal_stop(&mut self) {
