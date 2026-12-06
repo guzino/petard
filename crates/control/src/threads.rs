@@ -127,6 +127,24 @@ impl Tasks {
         }
     }
 
+    /// A process whose leader had already exited when it was attached (#593): the
+    /// kernel refuses to trace a zombie leader, so only its live threads are tasks,
+    /// added with `add_stopped`. `current` is set to one of them.
+    pub fn without_leader(leader: i32) -> Self {
+        Self {
+            leader,
+            current: leader,
+            group_killed: None,
+            map: BTreeMap::new(),
+        }
+    }
+
+    /// The thread-group leader is one of the traced tasks (it is not when it had
+    /// exited before the attach).
+    pub fn leader_traced(&self) -> bool {
+        self.map.contains_key(&self.leader)
+    }
+
     /// The process is going down with `status` (the first one noted is kept): drop
     /// every held signal stop, which the kill made stale.
     pub fn note_group_killed(&mut self, status: WaitStatus) {
@@ -178,7 +196,10 @@ impl Tasks {
     pub fn remove(&mut self, tid: i32) {
         self.map.remove(&tid);
         if self.current == tid {
-            self.current = self.leader;
+            self.current = match self.map.keys().next() {
+                Some(&first) if !self.leader_traced() => first,
+                _ => self.leader,
+            };
         }
     }
 
@@ -292,6 +313,19 @@ mod tests {
         t.remove(11);
         assert_eq!(t.current, 10);
         assert_eq!(t.tids(), vec![10]);
+    }
+
+    #[test]
+    fn without_a_traced_leader_removal_moves_current_to_a_traced_thread() {
+        let mut t = Tasks::without_leader(10);
+        assert!(!t.leader_traced());
+        t.add_stopped(12);
+        t.add_stopped(11);
+        t.current = 12;
+        t.remove(12);
+        assert_eq!(t.current, 11);
+        assert_eq!(t.tids(), vec![11]);
+        assert!(t.all_stopped());
     }
 
     #[test]
