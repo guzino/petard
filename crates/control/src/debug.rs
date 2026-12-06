@@ -1199,10 +1199,10 @@ impl DebugSession {
         // A leader that exits after the attach but before its attach stop stays traced:
         // it is kept as a dying task, its death reported with the process's (#609).
         let mut leader_traced_exited = false;
+        // One an earlier session traced that way and detached from is still traced by
+        // this thread: this session takes it over (`reclaim_exited_leader`).
         let found = if leader_exited_with_live_threads(pid) {
-            // Still ours if an earlier session traced it (#609): this one's leader poll
-            // takes its reports now, its end or a worker's exec under its pid.
-            stop_detaching(pid);
+            leader_traced_exited = reclaim_exited_leader(pid);
             None
         } else {
             match ptrace::attach(child) {
@@ -1218,7 +1218,7 @@ impl DebugSession {
                     Err(e) => return Err(e),
                 },
                 Err(Errno::EPERM) if leader_exited_with_live_threads(pid) => {
-                    stop_detaching(pid);
+                    leader_traced_exited = reclaim_exited_leader(pid);
                     None
                 }
                 Err(e) => return Err(attach_error(pid, e)),
@@ -7440,8 +7440,25 @@ fn is_esrch_anyhow(err: &anyhow::Error) -> bool {
 /// it is reaped once its process ends, which hands its exit to its parent.
 static DETACH_WHEN_STOPPED: Mutex<Vec<i32>> = Mutex::new(Vec::new());
 
-/// `pid` is traced by a session again: its leftover entry (a traced leader that had
-/// exited, #609) goes, or the poller would take reports the session waits for.
+/// `pid`, an exited leader, is still traced by this thread: a session detached from it
+/// (#609) and left it to the leftover poller to reap. It is taken off that list for the
+/// attaching session to own, reap and report; `false` if it is not ours.
+fn reclaim_exited_leader(pid: i32) -> bool {
+    let tracer: Option<i32> = fs::read_to_string(format!("/proc/{pid}/status"))
+        .ok()
+        .and_then(|s| {
+            s.lines()
+                .find_map(|l| l.strip_prefix("TracerPid:")?.trim().parse().ok())
+        });
+    if tracer != Some(nix::unistd::gettid().as_raw()) {
+        return false;
+    }
+    stop_detaching(pid);
+    true
+}
+
+/// `pid` is owned by a session again: its leftover entry goes, or the poller would take
+/// reports the session waits for.
 fn stop_detaching(pid: i32) {
     DETACH_WHEN_STOPPED
         .lock()
@@ -7727,10 +7744,12 @@ fn pass_to_attach_stop(tid: Pid) -> Result<AttachWait> {
 /// How long `wait_attach_stop` waits for a leader's first stop. A running or sleeping
 /// task takes its SIGSTOP at once; one in uninterruptible sleep (a vfork parent, a hung
 /// filesystem) only when the sleep ends, and attach gives up on a leader that takes
-/// longer rather than hold the tracer thread. Another thread's wait has no limit (but
-/// `ABANDON_WAIT`): attach either traces every thread or fails, and a thread left
-/// untraced would die of the first int3 it meets (#612).
+/// longer rather than hold the tracer thread.
 const ATTACH_STOP_LIMIT: Duration = Duration::from_secs(10);
+
+/// The same for another thread, longer: attach traces every thread or fails as a whole
+/// (`release_attached`, #612), so a worker in a long vfork is waited for, not given up.
+const ATTACH_THREAD_STOP_LIMIT: Duration = Duration::from_secs(60);
 
 /// The first status of `tid`, just attached; `None` if it is a thread-group leader that
 /// has exited (#609). Polled: once the leader has exited, a blocking wait on it would
@@ -7738,7 +7757,12 @@ const ATTACH_STOP_LIMIT: Duration = Duration::from_secs(10);
 fn wait_first_attach_stop(tid: Pid) -> Result<Option<WaitStatus>> {
     let raw = tid.as_raw();
     let leader = tgid_of(raw) == raw;
-    let deadline = leader.then(|| Instant::now() + ATTACH_STOP_LIMIT);
+    let limit = if leader {
+        ATTACH_STOP_LIMIT
+    } else {
+        ATTACH_THREAD_STOP_LIMIT
+    };
+    let deadline = Instant::now() + limit;
     let mut nap = Duration::from_micros(20);
     loop {
         match waitpid(tid, Some(WaitPidFlag::__WALL | WaitPidFlag::WNOHANG)) {
@@ -7749,10 +7773,10 @@ fn wait_first_attach_stop(tid: Pid) -> Result<Option<WaitStatus>> {
             return Ok(None);
         }
         wait_abandoned()?;
-        if deadline.is_some_and(|d| Instant::now() >= d) {
+        if Instant::now() >= deadline {
             bail!(
                 "attach: thread {raw} did not take its attach stop within {}s (state {}); it is detached when it does",
-                ATTACH_STOP_LIMIT.as_secs(),
+                limit.as_secs(),
                 task_state(raw).map_or("gone".to_string(), |s| s.to_string())
             );
         }

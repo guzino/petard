@@ -2138,7 +2138,95 @@ async fn attach_while_the_leader_exits_never_wedges_the_tracer() {
     }
 }
 
-/// A worker sits in `vfork` (uninterruptible) for 12 s while the leader ticks; once
+/// A `LEADER_EXIT_RACE_FIXTURE` target attached while its leader was inside its exit,
+/// so the leader stays traced as a zombie (#609), then detached: the leftover poller
+/// holds the leader for reaping. Retried until an attach lands in that window.
+async fn detached_traced_zombie_leader(state: &Arc<Mutex<AppState>>, root: &Path) -> RaceTarget {
+    for _ in 0..10 {
+        let target = RaceTarget::spawn(root, 0, 1_000_000);
+        let pid = target.pid;
+        target.line("ready");
+        let attached = bounded(state, "attach", json!({ "pid": pid }), pid).await;
+        let traced = leader_tracer(pid).is_some_and(|t| t != 0);
+        bounded(state, "detach", json!({}), pid).await;
+        if attached["leader_exited"] == true && traced {
+            return target;
+        }
+    }
+    panic!("no attach landed inside a leader's exit in 10 tries");
+}
+
+/// TracerPid of the thread-group leader `pid` (the tracing thread's tid).
+fn leader_tracer(pid: i32) -> Option<i64> {
+    thread_rows(pid)
+        .into_iter()
+        .find(|r| r.0 == i64::from(pid))
+        .map(|r| r.2)
+}
+
+/// The parent's one report of its target's end, and nothing after it.
+fn reported_once(target: &RaceTarget, want: &str) {
+    assert_eq!(target.line(want.split(' ').next().unwrap()), want);
+    let more = target
+        .lines
+        .recv_timeout(std::time::Duration::from_millis(300));
+    assert!(more.is_err(), "a second report: {more:?}");
+}
+
+/// A session attaching again to a process whose exited leader an earlier session
+/// traced and detached from (#609, #612) owns that leader again: the process's end,
+/// in the session, by `reset`, or after another detach, reaches the real parent once,
+/// with its status.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn reattach_owns_a_traced_exited_leader_and_reaps_it() {
+    let _serial = crate::tracer::TEST_SERIAL.lock().await;
+    let (state, root) =
+        pthread_state("reattach-zombie-leader", "race", LEADER_EXIT_RACE_FIXTURE).await;
+    for end in ["exit", "reset", "detach"] {
+        let target = detached_traced_zombie_leader(&state, &root).await;
+        let pid = target.pid;
+        let attached = bounded(&state, "attach", json!({ "pid": pid }), pid).await;
+        assert_eq!(attached["leader_exited"], true, "{end}: {attached}");
+        assert!(
+            leader_tracer(pid).is_some_and(|t| t != 0),
+            "{end}: {:?}",
+            thread_rows(pid)
+        );
+        let bp = bounded(&state, "set_breakpoint", json!({ "addr": "tick" }), pid).await;
+        let hit = bounded(&state, "continue", json!({}), pid).await;
+        assert_eq!(hit["stop_reason"]["kind"], "breakpoint", "{end}: {hit}");
+        bounded(&state, "remove_breakpoint", json!({ "id": bp["id"] }), pid).await;
+        match end {
+            "exit" => {
+                bounded(
+                    &state,
+                    "write_memory",
+                    json!({ "addr": "go_exit", "data": "07000000" }),
+                    pid,
+                )
+                .await;
+                let mut stop = bounded(&state, "continue", json!({}), pid).await;
+                if stop["stop_reason"]["kind"] == "exiting" {
+                    stop = bounded(&state, "continue", json!({}), pid).await;
+                }
+                assert_eq!(stop["stop_reason"]["kind"], "exited", "{stop}");
+                assert_eq!(stop["stop_reason"]["exit_code"], 7, "{stop}");
+                reported_once(&target, "exit 7");
+            }
+            "reset" => {
+                bounded(&state, "reset", json!({}), pid).await;
+                reported_once(&target, "signal 9");
+            }
+            _ => {
+                bounded(&state, "detach", json!({}), pid).await;
+                unsafe { libc::kill(pid, libc::SIGTERM) };
+                reported_once(&target, "signal 15");
+            }
+        }
+    }
+}
+
+/// A worker sits in `vfork` (uninterruptible) for 14 s while the leader ticks; once
 /// its child exits, the worker ticks `tick2`.
 const WORKER_VFORK_FIXTURE: &str = r#"#include <pthread.h>
 #include <unistd.h>
@@ -2150,7 +2238,7 @@ __attribute__((noinline)) void tick2(void) { ticks2++; }
 static void *worker(void *arg) {
     (void)arg;
     if (vfork() == 0) {
-        sleep(12);
+        sleep(14);
         _exit(0);
     }
     for (;;) {
