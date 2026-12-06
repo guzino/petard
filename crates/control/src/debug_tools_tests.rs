@@ -4740,6 +4740,8 @@ fn compilers(gcc: &'static str, clang: &'static str) -> Vec<&'static str> {
         .is_ok_and(|o| o.status.success())
     {
         found.push(clang);
+    } else {
+        eprintln!("skip {clang}: not installed, checking {gcc} only");
     }
     found
 }
@@ -4814,7 +4816,6 @@ async fn type_names_show_every_array_bound_and_canonical_qualifier_order() {
                 ("lcv", "const volatile int", 4),
             ],
         );
-        tool(&state, "detach", json!({})).await;
     }
 }
 
@@ -4863,7 +4864,6 @@ async fn type_names_show_cpp_member_pointers_and_references() {
                 ("lcv", "const volatile int", 4),
             ],
         );
-        tool(&state, "detach", json!({})).await;
     }
 }
 
