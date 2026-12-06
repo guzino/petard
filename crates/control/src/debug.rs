@@ -587,6 +587,15 @@ impl TargetSlot {
             .fold(0, |mask, hw| mask | (0b11u64 << (2 * hw)))
     }
 
+    /// The DR6 B0..B3 bits of the slots holding an enabled data watchpoint.
+    fn watch_dr6_bits(&self) -> u64 {
+        self.breakpoints
+            .values()
+            .filter(|b| b.enabled && matches!(b.kind, BreakpointKind::Watch { .. }))
+            .filter_map(|b| b.hw_slot)
+            .fold(0, |mask, hw| mask | (1u64 << hw))
+    }
+
     /// The program byte under the int3 a software breakpoint already planted at `addr`.
     /// A second breakpoint there must not read that int3 as program text (#576).
     fn planted_original(&self, addr: u64) -> Option<u8> {
@@ -4696,7 +4705,7 @@ impl DebugSession {
                 Some(d) if threads::is_fault(d) => None,
                 _ => t.deliver.take(),
             });
-        let mut end = self.step_off_once(tid, addr)?;
+        let (mut end, mut watch_hit) = self.step_off_once(tid, addr)?;
         for _ in 0..8 {
             let StepEnd::Stopped(stepped, status @ WaitStatus::Stopped(_, sig)) = end else {
                 break;
@@ -4723,7 +4732,7 @@ impl DebugSession {
                 // A fault from the instruction itself would recur on every retry.
                 break;
             }
-            end = self.step_off_once(tid, addr)?;
+            (end, watch_hit) = self.step_off_once(tid, addr)?;
         }
         let status = match end {
             // A worker's exec (#541): the old image went with the breakpoint, which
@@ -4804,7 +4813,10 @@ impl DebugSession {
             }
         }
         self.sync_ir_breakpoints();
-        if exit_stop {
+        // The stepped instruction met a data watchpoint's condition (#598): that is the
+        // stop to report, in place of the resume. The step-off is complete and int3 is
+        // back, so the next resume runs on normally.
+        if exit_stop || watch_hit {
             return self.report_task_stop(tid, status).map(Some);
         }
         Ok(None)
@@ -4815,7 +4827,41 @@ impl DebugSession {
     /// step would end in its SIGTRAP (DR6 B<n> without BS) with RIP still on `addr`, and
     /// int3 would go back under the thread (#578). Its DR7 enable bits are masked on
     /// `tid` for the step; that trip was already reported (or merged into this stop).
-    fn step_off_once(&mut self, tid: i32, addr: u64) -> Result<StepEnd> {
+    ///
+    /// The step's own trap is consumed here, so its DR6 is too (#598): left set, a B<n>
+    /// bit would classify the next int3 trap (which does not touch DR6) as that slot's
+    /// stop. DR6 is cleared, except when the stepped instruction tripped an enabled data
+    /// watchpoint: then only that slot's bits are kept, and the second value is true,
+    /// for `report_task_stop` to report that hit.
+    fn step_off_once(&mut self, tid: i32, addr: u64) -> Result<(StepEnd, bool)> {
+        let end = self.step_off_masked(tid, addr)?;
+        let watch_hit = match &end {
+            StepEnd::Stopped(stepped, WaitStatus::Stopped(_, sig)) if *stepped == tid => {
+                let tp = Pid::from_raw(tid);
+                let watch = self.active_slot().map_or(0, TargetSlot::watch_dr6_bits);
+                match peek_debug_reg(tp, 6) {
+                    Ok(dr6) => {
+                        let keep = if *sig == Signal::SIGTRAP {
+                            dr6 & watch
+                        } else {
+                            0
+                        };
+                        if dr6 & (DR6_B0_B3 | DR6_BS) != keep {
+                            let _ = poke_debug_reg(tp, 6, keep);
+                        }
+                        keep != 0
+                    }
+                    Err(_) => false,
+                }
+            }
+            _ => false,
+        };
+        Ok((end, watch_hit))
+    }
+
+    /// `step_off_once` without the DR6 bookkeeping: the step with the hardware execute
+    /// breakpoints on `addr` masked.
+    fn step_off_masked(&mut self, tid: i32, addr: u64) -> Result<StepEnd> {
         let mask = self.active_slot()?.hw_exec_enables_at(addr);
         if mask == 0 {
             return self.single_step_task(tid);
@@ -6058,6 +6104,10 @@ impl DebugSession {
                 if dr6 != 0 {
                     let _ = poke_debug_reg(tp, 6, 0);
                 }
+                // An int3 trap does not touch DR6: any B<n> bit there is left over from
+                // an earlier trap nobody classified, never this stop's (#598).
+                let int3 = si.is_some_and(|si| si.code() == libc::SI_KERNEL);
+                let dr6 = if int3 { 0 } else { dr6 };
                 for slot_i in 0..HW_BREAKPOINT_SLOTS {
                     if dr6 & (1u64 << slot_i) == 0 {
                         continue;
@@ -6432,6 +6482,11 @@ fn debugreg_user_offset(index: usize) -> Result<usize> {
 fn is_int3_trap(tid: Pid) -> bool {
     ptrace::getsiginfo(tid).is_ok_and(|si| si.si_code == libc::SI_KERNEL)
 }
+
+/// DR6 B0..B3: the debug-register slots whose condition was met.
+const DR6_B0_B3: u64 = 0xF;
+/// DR6 BS: the trap came from single-stepping.
+const DR6_BS: u64 = 1 << 14;
 
 fn peek_debug_reg(pid: Pid, index: usize) -> Result<u64> {
     let off = debugreg_user_offset(index)?;
