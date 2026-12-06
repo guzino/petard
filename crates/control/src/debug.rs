@@ -119,6 +119,11 @@ pub struct StopReason {
     /// taken without a rewind, and `step` still evaluates conditions and log actions.
     #[serde(skip)]
     pub(crate) landed: bool,
+    /// A watchpoint trap whose DR6 also names the hardware execute breakpoint on the
+    /// instruction after the store (#607): that id first, then the software ids of a
+    /// site there it merged. Counted already; still to be evaluated for the stop.
+    #[serde(skip)]
+    pub(crate) exec_hits: Vec<u64>,
 }
 
 /// Most process events one stop result carries; later ones only count as dropped.
@@ -615,6 +620,17 @@ impl TargetSlot {
         self.breakpoints
             .values()
             .filter(|b| b.enabled && matches!(b.kind, BreakpointKind::Watch { .. }))
+            .filter_map(|b| b.hw_slot)
+            .fold(0, |mask, hw| mask | (1u64 << hw))
+    }
+
+    /// The DR6 B0..B3 bits of the slots holding an enabled hardware execute breakpoint
+    /// at `addr`.
+    fn hw_exec_dr6_bits_at(&self, addr: u64) -> u64 {
+        self.breakpoints
+            .values()
+            .filter(|b| b.addr == addr && b.enabled)
+            .filter(|b| matches!(b.kind, BreakpointKind::Hardware))
             .filter_map(|b| b.hw_slot)
             .fold(0, |mask, hw| mask | (1u64 << hw))
     }
@@ -1850,6 +1866,21 @@ impl DebugSession {
         if reason.landed || reason.signal.as_deref() != Some("SIGTRAP") {
             return Ok(());
         }
+        // The watch trap named the hardware execute breakpoint there and took the hit
+        // already, the int3 site's too (#607). A single-step trap names only the watch
+        // on the CPUs tested, leaving that breakpoint to fire on the next resume.
+        if let Some((&hw, sw)) = reason.exec_hits.split_first() {
+            let hit = StopReason {
+                kind: "hardware_breakpoint".into(),
+                signal: reason.signal.clone(),
+                breakpoint_id: Some(hw),
+                also_hit: (!sw.is_empty()).then(|| sw.to_vec()),
+                tid: Some(tid),
+                landed: true,
+                ..Default::default()
+            };
+            return self.join_landing_to_watch(reason, hit);
+        }
         if !self
             .active_slot()?
             .tasks
@@ -1894,7 +1925,7 @@ impl DebugSession {
             reason.landed = true;
             return Ok(());
         }
-        let mut hit = StopReason {
+        let hit = StopReason {
             kind: kind.into(),
             signal: reason.signal.clone(),
             breakpoint_id: Some(first),
@@ -1903,6 +1934,16 @@ impl DebugSession {
             landed: true,
             ..Default::default()
         };
+        self.join_landing_to_watch(reason, hit)
+    }
+
+    /// A step's watchpoint stop `reason` also took landing hit `hit` (#596, #607):
+    /// evaluate its ids; the stopping ones join the watch stop's `also_hit`.
+    fn join_landing_to_watch(
+        &mut self,
+        reason: &mut StopReason,
+        mut hit: StopReason,
+    ) -> Result<()> {
         self.settle_step_landing(&mut hit)?;
         if let Some(id) = hit.breakpoint_id {
             let mut stops = vec![id];
@@ -2809,13 +2850,20 @@ impl DebugSession {
                     ids.sort_unstable();
                     ids
                 }
-                // Every watchpoint the trap hit (#602).
-                _ => reason
-                    .watches
-                    .iter()
-                    .flatten()
-                    .filter_map(|w| w["breakpoint_id"].as_u64())
-                    .collect(),
+                // Every watchpoint the trap hit (#602), and the execute breakpoints on
+                // the next instruction it took with them (#607).
+                _ => {
+                    let mut ids: Vec<u64> = match &reason.watches {
+                        Some(all) => all
+                            .iter()
+                            .filter_map(|w| w["breakpoint_id"].as_u64())
+                            .collect(),
+                        None => vec![id],
+                    };
+                    ids.extend(&reason.exec_hits);
+                    ids.sort_unstable();
+                    ids
+                }
             };
             let ids = if ids.is_empty() { vec![id] } else { ids };
             ids.iter()
@@ -2865,12 +2913,17 @@ impl DebugSession {
     /// Report the lowest of the stopping ids `stops` (ascending, non-empty), the rest
     /// in `also_hit`. At a site with a hardware and a software breakpoint the kind is
     /// the reported id's (#578). Of several watchpoints one trap hit (#602), `watch` is
-    /// the reported id's detail and `watches` keeps only the stopping ones.
+    /// the reported id's detail and `watches` keeps only the stopping ones; `watch` is
+    /// dropped when none stops (an execute breakpoint after the store did, #607).
     fn report_stops(&self, reason: &mut StopReason, stops: Vec<u64>) -> AutoResume {
         if let Some((&first, rest)) = stops.split_first() {
             reason.breakpoint_id = Some(first);
             reason.also_hit = (!rest.is_empty()).then(|| rest.to_vec());
-            if let Some(all) = reason.watches.take() {
+            let all = reason
+                .watches
+                .take()
+                .or_else(|| reason.watch.take().map(|w| vec![w]));
+            if let Some(all) = all {
                 let kept: Vec<Value> = all
                     .into_iter()
                     .filter(|w| {
@@ -2879,9 +2932,7 @@ impl DebugSession {
                             .is_some_and(|id| stops.contains(&id))
                     })
                     .collect();
-                if let Some(w) = kept.first() {
-                    reason.watch = Some(w.clone());
-                }
+                reason.watch = kept.first().cloned();
                 reason.watches = (kept.len() > 1).then_some(kept);
             }
             let kind = self
@@ -2891,7 +2942,8 @@ impl DebugSession {
             match kind.map(|b| b.kind) {
                 Some(BreakpointKind::Software) => reason.kind = "breakpoint".into(),
                 Some(BreakpointKind::Hardware) => reason.kind = "hardware_breakpoint".into(),
-                _ => {}
+                Some(BreakpointKind::Watch { .. }) => reason.kind = "watchpoint".into(),
+                None => {}
             }
         }
         AutoResume::Stop
@@ -2908,13 +2960,16 @@ impl DebugSession {
     ) {
         // Source pc: the breakpoint site, or for a watchpoint the writing instruction
         // (the trap fires after it, so pc_after - 1 lies inside it).
+        // Only `id`'s own detail: a hardware breakpoint evaluated with a watch stop
+        // (#607) has none.
         let rip = regs.get("rip").and_then(Value::as_u64).unwrap_or(0);
         let watch = reason
             .watches
             .iter()
             .flatten()
-            .find(|w| w["breakpoint_id"].as_u64() == Some(id))
-            .or(reason.watch.as_ref());
+            .chain(reason.watch.as_ref())
+            .find(|w| w["breakpoint_id"].as_u64() == Some(id));
+        let is_watch = watch.is_some();
         let (pc, old, new) = match watch {
             Some(w) => (
                 w["pc_after"].as_u64().unwrap_or(rip).saturating_sub(1),
@@ -2947,7 +3002,7 @@ impl DebugSession {
         let log = &mut self.hit_log;
         log.total += 1;
         *log.by_site.entry((id, pc, tid.as_raw())).or_default() += 1;
-        let watch = reason.watch.is_some().then(|| {
+        let watch = is_watch.then(|| {
             *log.changes
                 .entry((id, old.clone(), new.clone()))
                 .or_default() += 1;
@@ -5056,11 +5111,23 @@ impl DebugSession {
                 let watch = self.active_slot().map_or(0, TargetSlot::watch_dr6_bits);
                 match peek_debug_reg(tp, 6) {
                     Ok(dr6) => {
-                        let keep = if *sig == Signal::SIGTRAP {
+                        let mut keep = if *sig == Signal::SIGTRAP {
                             dr6 & watch
                         } else {
                             0
                         };
+                        // With the watch hit, an execute breakpoint where the step
+                        // ended, should the trap name it too: the kernel then set RF,
+                        // so this is its only trip (#607).
+                        if keep != 0 {
+                            let rip = get_user_regs(tp)
+                                .ok()
+                                .and_then(|r| r.get("rip").and_then(Value::as_u64));
+                            let exec = rip.map_or(0, |rip| {
+                                self.active_slot().map_or(0, |s| s.hw_exec_dr6_bits_at(rip))
+                            });
+                            keep |= dr6 & exec;
+                        }
                         if dr6 & (DR6_B0_B3 | DR6_BS) != keep {
                             let _ = poke_debug_reg(tp, 6, keep);
                         }
@@ -6312,6 +6379,7 @@ impl DebugSession {
         let mut watches = None;
         let mut also_hit = None;
         let mut landed = false;
+        let mut exec_hits = Vec::new();
         if sig == Signal::SIGTRAP {
             // DR6.BS of this stop: the trap came from a single-step.
             let mut dr6_bs = None;
@@ -6339,8 +6407,18 @@ impl DebugSession {
                         .collect();
                     also_hit = (!rest.is_empty()).then_some(rest);
                     watches = (hits.len() > 1).then_some(hits);
+                    // The same trap names the hardware execute breakpoint on the next
+                    // instruction (#607): the kernel set RF, so it never traps there by
+                    // itself. Take its hit (and an int3 site's there) with this stop.
+                    if let Some(at) = stop_pc {
+                        if let Some((id, _)) = self.take_hw_exec_hit(dr6, Some(at)) {
+                            exec_hits.push(id);
+                            exec_hits
+                                .extend(self.merge_software_site(tp, at)?.into_iter().flatten());
+                        }
+                    }
                     self.sync_ir_breakpoints();
-                } else if let Some((id, addr)) = self.take_hw_exec_hit(dr6) {
+                } else if let Some((id, addr)) = self.take_hw_exec_hit(dr6, None) {
                     breakpoint_id = Some(id);
                     kind = "hardware_breakpoint".into();
                     if stop_pc == Some(addr) {
@@ -6414,6 +6492,7 @@ impl DebugSession {
             threads: (threads_total > 1).then_some(threads_total),
             note,
             landed,
+            exec_hits,
             ..Default::default()
         })
     }
@@ -6501,16 +6580,17 @@ impl DebugSession {
         hits
     }
 
-    /// The enabled hardware execute breakpoint in the lowest DR6-flagged slot of `dr6`,
-    /// its hit counted: `(id, addr)`.
-    fn take_hw_exec_hit(&mut self, dr6: u64) -> Option<(u64, u64)> {
+    /// The enabled hardware execute breakpoint in the lowest DR6-flagged slot of `dr6`
+    /// (at `at` only, when given), its hit counted: `(id, addr)`.
+    fn take_hw_exec_hit(&mut self, dr6: u64, at: Option<u64>) -> Option<(u64, u64)> {
         let slot = self.active_slot_mut().ok()?;
         let bp = (0..HW_BREAKPOINT_SLOTS)
             .filter(|i| dr6 & (1u64 << i) != 0)
             .filter_map(|i| slot.hw_slots[i])
             .find_map(|id| {
                 let bp = slot.breakpoints.get(&id)?;
-                (bp.enabled && matches!(bp.kind, BreakpointKind::Hardware)).then_some(id)
+                let here = at.is_none_or(|a| a == bp.addr);
+                (bp.enabled && here && matches!(bp.kind, BreakpointKind::Hardware)).then_some(id)
             })?;
         let bp = slot.breakpoints.get_mut(&bp)?;
         bp.hit_count += 1;
