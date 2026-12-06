@@ -1,7 +1,7 @@
 {
   "tools": [
     {
-      "description": "Launch a binary under ptrace. Runs in the project root (or cwd); relative binary and argument paths resolve there. stdout/stderr are captured: stop results carry new output, read_output returns the tail. Sets ASAN_OPTIONS/LSAN_OPTIONS detect_leaks=0 unless env sets it (LeakSanitizer cannot run under ptrace); env_defaults lists what was set. ASLR is off unless aslr is true (gdb's default), so addresses repeat across launches; aslr_disabled reports the effective state, aslr_error why it differs from the request. By default continue stops once more when the process ends (kind=exiting, exit_code or signal) with memory, registers and threads still readable; the next continue reports exited/signaled. Returns pid, stop_at_exit, initial memory maps, auxv_random (AT_RANDOM bytes) and env_digest (sha256 of the sorted environment), which still vary the canary and stack position with ASLR off.",
+      "description": "Launch a binary under ptrace. Runs in the project root (or cwd); relative binary and argument paths resolve there. stdout/stderr are captured: stop results carry new output, read_output returns the tail. Sets ASAN_OPTIONS/LSAN_OPTIONS detect_leaks=0 unless env sets it (LeakSanitizer cannot run under ptrace); env_defaults lists what was set. ASLR is off unless aslr is true (gdb's default), so addresses repeat across launches; aslr_disabled reports the effective state, aslr_error why it differs from the request. By default continue stops once more when the process ends (kind=exiting, exit_code or signal) with memory, registers and threads still readable (write_memory, set_regs and force_return are refused there: the exit cannot be cancelled); the next continue reports exited/signaled. Returns pid, stop_at_exit, initial memory maps, auxv_random (AT_RANDOM bytes) and env_digest (sha256 of the sorted environment), which still vary the canary and stack position with ASLR off.",
       "inputSchema": {
         "properties": {
           "args": {
@@ -216,7 +216,7 @@
       "name": "get_regs"
     },
     {
-      "description": "Set registers from a partial or full regs object.",
+      "description": "Set registers from a partial or full regs object. Refused at an exit stop (kind=exiting, or the thread's own thread_exiting): the exit cannot be cancelled.",
       "inputSchema": {
         "properties": {
           "regs": {
@@ -231,7 +231,7 @@
       "name": "set_regs"
     },
     {
-      "description": "Make the current function return now with a chosen value, without running the rest of its body: the fastest in-memory proof of an error path (allocator returns NULL, parser returns -1). Pops frames 0..frame of the current thread using .eh_frame (no frame pointer assumed): sets rip to the return address, rsp to the CFA, restores the callee-saved registers the popped code saved, and sets rax (and rdx, xmm0). Only scalar, {rax, rdx} and xmm0 returns are filled in. Refused when the thread is not stopped or the frame cannot be unwound, and (unsafe_pop) when a callee-saved register cannot be restored (e.g. no CFI past the first instruction) or the function returns through a hidden sret pointer (a struct over 16 bytes, or a C++ class with a non-trivial copy constructor or destructor) or a long double; force: true pops anyway. A float/double return given only value, or an integer return given only float, gives exact: false and a warning (pass the register the caller reads). Skipped code does not run: its frees, unlocks and cleanups do not happen. The result reports returned_from, to, old/new pc and sp, value, popped frames and the registers changed.",
+      "description": "Make the current function return now with a chosen value, without running the rest of its body: the fastest in-memory proof of an error path (allocator returns NULL, parser returns -1). Pops frames 0..frame of the current thread using .eh_frame (no frame pointer assumed): sets rip to the return address, rsp to the CFA, restores the callee-saved registers the popped code saved, and sets rax (and rdx, xmm0). Only scalar, {rax, rdx} and xmm0 returns are filled in. Refused when the thread is not stopped, is at an exit stop (kind=exiting or its thread_exiting; the exit cannot be cancelled) or the frame cannot be unwound, and (unsafe_pop) when a callee-saved register cannot be restored (e.g. no CFI past the first instruction) or the function returns through a hidden sret pointer (a struct over 16 bytes, or a C++ class with a non-trivial copy constructor or destructor) or a long double; force: true pops anyway. A float/double return given only value, or an integer return given only float, gives exact: false and a warning (pass the register the caller reads). Skipped code does not run: its frees, unlocks and cleanups do not happen. The result reports returned_from, to, old/new pc and sp, value, popped frames and the registers changed.",
       "inputSchema": {
         "properties": {
           "float": {

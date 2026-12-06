@@ -1809,7 +1809,9 @@ async fn pass_through_signal_during_step_off_does_not_repeat_the_hit() {
 /// (`leader_pthread_exit`) or the worker's own `pthread_exit` (`last_thread`), an
 /// `execve` of `exit_group` from a worker (`exec_worker`), a forked child's `_exit(7)`
 /// (`fork`), a vfork child that execs `sleep` (`vfork`, still running at the exit),
-/// two workers ending together (`threads_exit_together`), or `sleep` (1 s, then 3).
+/// two workers ending together (`threads_exit_together`), the leader's `exit_group(5)`
+/// through the ia32 `int 0x80` ABI (252) with a parked worker (`int80_exit_group`), or
+/// `sleep` (1 s, then 3).
 const EXIT_FIXTURE: &str = r#"#include <pthread.h>
 #include <stdlib.h>
 #include <string.h>
@@ -1914,6 +1916,12 @@ int main(int argc, char **argv) {
             execl("/proc/self/exe", "exits", "sleep", (char *)NULL);
             _exit(127);
         }
+    }
+    if (!strcmp(how, "int80_exit_group")) {
+        pthread_create(&t[0], NULL, park, NULL);
+        while (parked < 1) {
+        }
+        __asm__ volatile("int $0x80" : : "a"(252), "b"(5) : "memory");
     }
     if (!strcmp(how, "threads_exit_together")) {
         pthread_barrier_init(&together, NULL, 2);
@@ -2420,6 +2428,123 @@ async fn assert_all_threads_summarized(state: &Arc<Mutex<AppState>>, stop: &Valu
     assert_eq!(tids(summary), tids(&listed["threads"]), "{stop}\n{listed}");
     for t in listed["threads"].as_array().unwrap() {
         assert_eq!(t["state"], "t", "traced stop: {listed}");
+    }
+}
+
+/// The error a state-changing tool gives at an exit stop (#556).
+async fn refused(state: &Arc<Mutex<AppState>>, name: &str, args: Value) -> String {
+    let err = call_tool(name, args, state)
+        .await
+        .expect_err(&format!("{name} refused at the exit stop"));
+    format!("{err:#}")
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn writes_are_refused_at_the_exit_stop() {
+    let _serial = crate::tracer::TEST_SERIAL.lock().await;
+    let (state, _root) = pthread_state("debug-stop-at-exit-writes", "exits", EXIT_FIXTURE).await;
+
+    // The process stop: no write can cancel the exit, so every one is refused and the
+    // exit status stays 3. Reads still work.
+    launch_exits(&state, "exit", "process").await;
+    let stop = cont(&state).await;
+    assert_eq!(stop["stop_reason"]["kind"], "exiting", "{stop}");
+    let regs = tool(&state, "get_regs", json!({})).await;
+    let rip = regs["regs"]["rip"].as_u64().expect("rip");
+    for (name, args) in [
+        ("force_return", json!({ "value": 0 })),
+        ("set_regs", json!({ "regs": { "rax": 7 } })),
+        (
+            "write_memory",
+            json!({ "addr": "last_words", "data": "00000000" }),
+        ),
+    ] {
+        let err = refused(&state, name, args).await;
+        assert!(
+            err.contains("exiting stop") && err.contains("cannot be cancelled"),
+            "{name}: {err}"
+        );
+    }
+    let after = tool(&state, "get_regs", json!({})).await;
+    assert_eq!(after["regs"]["rip"].as_u64(), Some(rip), "{after}");
+    let global = tool(
+        &state,
+        "read_memory",
+        json!({ "addr": "last_words", "len": 4 }),
+    )
+    .await;
+    assert_eq!(global["data_hex"], "0d600000", "{global}");
+    let exit = cont(&state).await;
+    assert_eq!(exit["stop_reason"]["kind"], "exited", "{exit}");
+    assert_eq!(exit["stop_reason"]["exit_code"], 3, "{exit}");
+
+    // One thread's stop (`threads`): its registers are refused, but memory is shared
+    // with the worker that lives on, so write_memory still works.
+    let pid = launch_exits(&state, "leader_pthread_exit", "threads").await;
+    let stop = cont(&state).await;
+    assert_eq!(stop["stop_reason"]["kind"], "thread_exiting", "{stop}");
+    assert_eq!(stop["stop_reason"]["tid"].as_i64(), Some(pid), "{stop}");
+    for (name, args) in [
+        ("force_return", json!({ "value": 0 })),
+        ("set_regs", json!({ "regs": { "rax": 7 } })),
+    ] {
+        let err = refused(&state, name, args).await;
+        assert!(
+            err.contains(&format!("thread {pid} is at its exit stop")),
+            "{name}: {err}"
+        );
+    }
+    let wrote = tool(
+        &state,
+        "write_memory",
+        json!({ "addr": "last_words", "data": "01000000" }),
+    )
+    .await;
+    assert_eq!(wrote["ok"], true, "{wrote}");
+    let stops = kinds_to_exit(&state, 4).await;
+    let kinds: Vec<&str> = stops.iter().map(|s| s.0.as_str()).collect();
+    assert_eq!(kinds, ["exiting", "exited"], "{stops:?}");
+    assert_eq!(stops[1].2, 9, "{stops:?}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn threads_mode_gives_no_stop_to_threads_killed_by_exit_group() {
+    let _serial = crate::tracer::TEST_SERIAL.lock().await;
+    let (state, _root) = pthread_state("debug-stop-at-exit-killed", "exits", EXIT_FIXTURE).await;
+    // The leader's exit_group kills two workers (blocked in a syscall, or parked): the
+    // last of them to go is not a thread ending by itself and makes no stop (#556).
+    for how in ["mid_syscall", "threads"] {
+        let pid = launch_exits(&state, how, "threads").await;
+        let stops = kinds_to_exit(&state, 5).await;
+        let kinds: Vec<&str> = stops.iter().map(|s| s.0.as_str()).collect();
+        assert_eq!(kinds, ["exiting", "exited"], "{how}: {stops:?}");
+        assert_eq!(
+            (stops[0].1, &stops[0].2),
+            (pid, &json!(3)),
+            "{how}: {stops:?}"
+        );
+        assert_eq!(stops[1].2, 3, "{how}: {stops:?}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn stop_at_exit_sees_the_ia32_exit_group() {
+    let _serial = crate::tracer::TEST_SERIAL.lock().await;
+    let (state, _root) = pthread_state("debug-stop-at-exit-ia32", "exits", EXIT_FIXTURE).await;
+    // exit_group through `int 0x80` is syscall 252, not 231. The image has no -m32
+    // multilib, so a 64-bit leader takes the compat ABI itself; the parked worker keeps
+    // it from being the last thread, which would end the process on its own (#556).
+    for mode in ["process", "threads"] {
+        let pid = launch_exits(&state, "int80_exit_group", mode).await;
+        let stops = kinds_to_exit(&state, 4).await;
+        let kinds: Vec<&str> = stops.iter().map(|s| s.0.as_str()).collect();
+        assert_eq!(kinds, ["exiting", "exited"], "{mode}: {stops:?}");
+        assert_eq!(
+            (stops[0].1, &stops[0].2),
+            (pid, &json!(5)),
+            "the leader ends the process: {mode}: {stops:?}"
+        );
+        assert_eq!(stops[1].2, 5, "{mode}: {stops:?}");
     }
 }
 

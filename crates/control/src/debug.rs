@@ -525,6 +525,16 @@ impl StopAtExit {
     }
 }
 
+/// The syscall a thread at its PTRACE_EVENT_EXIT stop was in, in its own ABI.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ExitSyscall {
+    /// `exit_group`: this thread ends the process.
+    Group,
+    /// `exit`: this thread ends alone (`pthread_exit`).
+    Thread,
+    Other,
+}
+
 /// Human interrupt for a target that is inside `PTRACE_CONT`.
 ///
 /// `cont` holds the `AppState` lock while it blocks in `waitpid`, so the surface
@@ -1775,6 +1785,7 @@ impl DebugSession {
         before_bytes: Option<&[u8]>,
     ) -> Result<(serde_json::Value, Vec<u8>, String)> {
         let pid = self.require_live_pid()?;
+        self.refuse_at_exit_stop("write_memory", false)?;
         let data = hex::decode(data_hex).context("data must be hex")?;
         if data.is_empty() || data.len() > 1024 * 1024 {
             bail!("data length must be 1..=1048576");
@@ -1857,8 +1868,40 @@ impl DebugSession {
         Ok(serde_json::json!({ "regs": regs, "pc_location": pc_location, "tid": tid.as_raw() }))
     }
 
+    /// Refuse a state-changing `tool` at an exit stop (#556): the exit cannot be
+    /// cancelled, so a write there would only be lost. At the process's `exiting` stop
+    /// every write is refused; at one thread's exit stop (`thread_exiting`, or a thread
+    /// killed by another's `exit_group`) only writes to that thread's registers
+    /// (`thread_regs`), since memory stays shared with the threads that live on.
+    fn refuse_at_exit_stop(&self, tool: &str, thread_regs: bool) -> Result<()> {
+        let slot = self.active_slot()?;
+        let exiting = slot
+            .tasks
+            .tids()
+            .into_iter()
+            .find(|&t| slot.tasks.get(t).is_some_and(|x| x.exiting && x.group_exit));
+        if let Some(tid) = exiting {
+            bail!(
+                "the process is at its exiting stop (thread {tid}): the exit cannot be cancelled, so {tool} would change nothing. Reads still work; continue to let the exit finish, or launch again to rerun"
+            );
+        }
+        let current = slot.tasks.current;
+        if thread_regs
+            && slot
+                .tasks
+                .get(current)
+                .is_some_and(|t| t.exiting || t.exit_seen)
+        {
+            bail!(
+                "thread {current} is at its exit stop: its exit cannot be cancelled, so {tool} would change nothing. Reads still work; select_thread another thread, or continue"
+            );
+        }
+        Ok(())
+    }
+
     pub fn set_regs(&mut self, regs: &serde_json::Value) -> Result<serde_json::Value> {
         let pid = self.require_live_pid()?;
+        self.refuse_at_exit_stop("set_regs", true)?;
         let tid = self.current_tid()?;
         set_user_regs(tid, regs).map_err(|e| self.escalate_gone(e))?;
         let now = get_user_regs(tid).ok().map(|r| (pid.as_raw(), r));
@@ -1874,6 +1917,7 @@ impl DebugSession {
     /// `unsafe_pop` unless `force`. The skipped code does not run.
     pub fn force_return(&mut self, req: &ForceReturn) -> Result<serde_json::Value> {
         let pid = self.require_live_pid()?;
+        self.refuse_at_exit_stop("force_return", true)?;
         let tid = self.current_tid()?;
         let raw_tid = tid.as_raw();
         if req.frame >= 256 {
@@ -4730,10 +4774,24 @@ impl DebugSession {
     /// the process stop) or by an `execve` in another thread (no process exit at all).
     /// Only the first exit that ends the process is the `exiting` stop. Returns true
     /// when `stop_at_exit` asks to report this one.
+    ///
+    /// The syscall numbers follow the ABI the thread entered the kernel with (#556): an
+    /// ia32 task, or a 64-bit one using `int 0x80`, ends with `exit_group` 252 / `exit` 1.
     fn note_exit_stop(&mut self, tid: i32) -> bool {
         let tp = Pid::from_raw(tid);
         let status = ptrace::getevent(tp).map(|v| v as i32).unwrap_or(0);
-        let syscall = read_user_regs(tp).ok().map(|r| r.orig_rax as i64);
+        let syscall = read_user_regs(tp).ok().map(|r| {
+            let (abi, _) = syscall_stop_abi(tid, r.rip);
+            let (exit, exit_group) = match abi {
+                Abi::X86_64 => (libc::SYS_exit, libc::SYS_exit_group),
+                Abi::I386 => (1, 252),
+            };
+            match r.orig_rax as i64 {
+                nr if nr == exit_group => ExitSyscall::Group,
+                nr if nr == exit => ExitSyscall::Thread,
+                _ => ExitSyscall::Other,
+            }
+        });
         let Ok(slot) = self.active_slot_mut() else {
             return false;
         };
@@ -4744,12 +4802,14 @@ impl DebugSession {
             .filter(|t| *t != tid)
             .all(|t| slot.tasks.get(t).is_some_and(|x| x.exit_seen));
         let signaled = libc::WIFSIGNALED(status);
-        let ends_process = signaled || syscall == Some(libc::SYS_exit_group) || last_thread;
-        let own_exit = syscall == Some(libc::SYS_exit);
+        let ends_process = signaled || syscall == Some(ExitSyscall::Group) || last_thread;
+        let own_exit = syscall == Some(ExitSyscall::Thread);
         let group_exit = ends_process && !slot.process_exit_claimed;
+        // A thread that is last only because another's exit_group already ended the
+        // process (claimed) was killed by it: no stop of its own (#556).
         let report = match slot.stop_at_exit {
             StopAtExit::Process => group_exit,
-            StopAtExit::Threads => ends_process || own_exit,
+            StopAtExit::Threads => group_exit || own_exit || signaled,
             StopAtExit::Never => false,
         };
         if report && group_exit {
