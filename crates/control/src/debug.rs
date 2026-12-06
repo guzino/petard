@@ -1207,17 +1207,24 @@ impl DebugSession {
         } else {
             // A live leader still traced by this thread (let go of by an attach that gave
             // up on it, not detached yet) is taken over the same way.
+            let mut adopted = false;
             let attached = match ptrace::attach(child) {
                 Err(Errno::EPERM)
                     if !leader_exited_with_live_threads(pid) && reclaim_traced(pid) =>
                 {
+                    adopted = true;
                     Ok(())
                 }
                 other => other,
             };
             match attached {
                 Ok(()) => match wait_attach_stop(child) {
-                    Ok(AttachWait::Stopped(found)) => Some(found),
+                    Ok(AttachWait::Stopped(found)) => {
+                        if adopted {
+                            disarm_debug_regs(child);
+                        }
+                        Some(found)
+                    }
                     Ok(AttachWait::Died(status)) => {
                         bail!("target exited during attach: {status:?}")
                     }
@@ -1295,8 +1302,7 @@ impl DebugSession {
             match wait_attach_stop(t) {
                 Ok(AttachWait::Stopped(thread_found)) => {
                     if adopted {
-                        // Debug registers the earlier session armed.
-                        let _ = poke_debug_reg(t, 7, 0);
+                        disarm_debug_regs(t);
                     }
                     let _ = ptrace::setoptions(t, options);
                     tasks.add_stopped(tid);
@@ -7603,16 +7609,22 @@ pub fn detach_stopped_leftovers() {
 /// Children it reported forking or cloning go to `born`.
 fn detach_if_stopped(tid: i32, born: &mut Vec<i32>) -> bool {
     let p = Pid::from_raw(tid);
-    let deliver = match waitpid(p, Some(WaitPidFlag::__WALL | WaitPidFlag::WNOHANG)) {
+    let status = match waitpid(p, Some(WaitPidFlag::__WALL | WaitPidFlag::WNOHANG)) {
         Ok(WaitStatus::StillAlive) | Err(Errno::EINTR) => return true,
         Ok(WaitStatus::Exited(..) | WaitStatus::Signaled(..)) | Err(_) => return false,
-        Ok(WaitStatus::Stopped(_, Signal::SIGSTOP)) => {
-            let _ = poke_debug_reg(p, 7, 0);
+        Ok(status) => status,
+    };
+    // Its session's watchpoints and hardware breakpoints would trap it again, with no
+    // tracer then: SIGTRAP's default action kills the process.
+    disarm_debug_regs(p);
+    let deliver = match status {
+        WaitStatus::Stopped(_, Signal::SIGSTOP) => {
             let _ = ptrace::detach(p, None);
             return false;
         }
-        Ok(WaitStatus::Stopped(_, sig)) => Some(sig),
-        Ok(WaitStatus::PtraceEvent(_, _, event)) => {
+        WaitStatus::Stopped(_, Signal::SIGTRAP) if is_debugger_trap(p) => None,
+        WaitStatus::Stopped(_, sig) => Some(sig),
+        WaitStatus::PtraceEvent(_, _, event) => {
             if matches!(
                 event,
                 libc::PTRACE_EVENT_CLONE | libc::PTRACE_EVENT_FORK | libc::PTRACE_EVENT_VFORK
@@ -7623,14 +7635,28 @@ fn detach_if_stopped(tid: i32, born: &mut Vec<i32>) -> bool {
             }
             None
         }
-        Ok(_) => None,
+        _ => None,
     };
     if sigstop_pending(tid) {
         return ptrace::cont(p, deliver).is_ok();
     }
-    let _ = poke_debug_reg(p, 7, 0);
     let _ = ptrace::detach(p, deliver);
     false
+}
+
+/// Turn off the hardware breakpoints and watchpoints a session armed in `tid`'s debug
+/// registers, and clear its debug status: a thread let go of, or taken over by a new
+/// session (#613), must not trap on the old ones.
+fn disarm_debug_regs(tid: Pid) {
+    let _ = poke_debug_reg(tid, 7, 0);
+    let _ = poke_debug_reg(tid, 6, 0);
+}
+
+/// The SIGTRAP `tid` stopped for came from the debugger's own means: a hardware
+/// breakpoint or watchpoint, or a single step (`TRAP_HWBKPT`, `TRAP_TRACE`,
+/// `TRAP_BRKPT`). One sent by a process is the target's own and is delivered.
+fn is_debugger_trap(tid: Pid) -> bool {
+    ptrace::getsiginfo(tid).is_ok_and(|si| matches!(si.si_code, 1 | 2 | 4))
 }
 
 /// SIGSTOP queued for `tid` or its thread group (`SigPnd` / `ShdPnd` in /proc).

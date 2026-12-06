@@ -2897,6 +2897,19 @@ async fn reattach_takes_over_a_thread_an_attach_gave_up_on() {
     target.runs_untraced();
 }
 
+/// A forked helper process, SIGKILLed and reaped when dropped (a failed assertion
+/// included).
+struct KilledPid(libc::pid_t);
+
+impl Drop for KilledPid {
+    fn drop(&mut self) {
+        unsafe {
+            libc::kill(self.0, libc::SIGKILL);
+            libc::waitpid(self.0, std::ptr::null_mut(), 0);
+        }
+    }
+}
+
 /// #613: a worker another tracer holds cannot be traced: attach fails as a whole and
 /// lets go of the threads it did trace, rather than return a session with that worker
 /// untraced.
@@ -2925,10 +2938,11 @@ async fn attach_fails_when_a_worker_cannot_be_traced() {
             }
         }
     }
+    let other = KilledPid(other);
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
     while !thread_rows(pid)
         .iter()
-        .any(|r| r.0 == worker && r.2 == i64::from(other))
+        .any(|r| r.0 == worker && r.2 == i64::from(other.0))
     {
         assert!(
             std::time::Instant::now() < deadline,
@@ -2945,10 +2959,7 @@ async fn attach_fails_when_a_worker_cannot_be_traced() {
     .await
     .expect("attach returned");
     let rows = thread_rows(pid);
-    unsafe {
-        libc::kill(other, libc::SIGKILL);
-        libc::waitpid(other, std::ptr::null_mut(), 0);
-    }
+    drop(other);
     let err = out.expect_err("attach must fail with a worker it cannot trace");
     assert!(
         format!("{err:#}").contains(&format!("thread {worker} cannot be traced")),
@@ -2958,6 +2969,157 @@ async fn attach_fails_when_a_worker_cannot_be_traced() {
         rows.iter().all(|r| r.0 == worker || r.2 == 0),
         "every other thread let go: {rows:?}"
     );
+    target.runs_untraced();
+}
+
+/// Main waits for `go`, parks in `vfork` until its child reads a byte from stdin, then
+/// prints `back` and bumps `counter` every 2 ms.
+const LEADER_VFORK_COUNTER_FIXTURE: &str = r#"#include <stdio.h>
+#include <unistd.h>
+
+volatile int go;
+volatile int counter;
+
+int main(void) {
+    char c;
+    setvbuf(stdout, 0, _IOLBF, 0);
+    printf("ready\n");
+    while (!go)
+        usleep(1000);
+    if (vfork() == 0) {
+        if (read(0, &c, 1) != 1) _exit(1);
+        _exit(0);
+    }
+    printf("back\n");
+    for (;;) {
+        counter++;
+        usleep(2000);
+    }
+}
+"#;
+
+/// A `LEADER_VFORK_COUNTER_FIXTURE` target attached with a write watchpoint on
+/// `counter`, then detached while a timed-out `continue` left the leader in `vfork`:
+/// the leader is still traced, its DR7 armed, queued to be detached at its next stop.
+async fn detached_in_vfork_with_a_watchpoint(
+    name: &str,
+) -> (Arc<Mutex<AppState>>, PipedTarget, i32) {
+    let (state, root) = pthread_state(name, "lvc", LEADER_VFORK_COUNTER_FIXTURE).await;
+    let target = PipedTarget::spawn(&root, "lvc");
+    let pid = target.pid();
+    target.expect_lines(&["ready"]);
+    bounded(&state, "attach", json!({ "pid": pid }), pid).await;
+    bounded(
+        &state,
+        "set_breakpoint",
+        json!({ "addr": "counter", "kind": "watch_write", "len": 4 }),
+        pid,
+    )
+    .await;
+    bounded(
+        &state,
+        "write_memory",
+        json!({ "addr": "go", "data": "01000000" }),
+        pid,
+    )
+    .await;
+    let stop = bounded(&state, "continue", json!({ "timeout_ms": 500 }), pid).await;
+    assert_eq!(stop["stop_reason"]["kind"], "timeout", "{stop}");
+    let detached = bounded(&state, "detach", json!({}), pid).await;
+    assert_eq!(detached["detach_pending_tids"], json!([pid]), "{detached}");
+    (state, target, pid)
+}
+
+/// #613: a thread left traced by a detach (its `continue` timed out in `vfork`) is
+/// detached at its next stop with its session's watchpoint disarmed: once the vfork
+/// returns it runs on untraced, writing the watched word, and no SIGTRAP kills it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn detach_pending_thread_is_let_go_with_its_watchpoints_disarmed() {
+    let _serial = crate::tracer::TEST_SERIAL.lock().await;
+    let (_state, mut target, _) = detached_in_vfork_with_a_watchpoint("detach-pending-dr7").await;
+    target.release();
+    target.expect_lines(&["back"]);
+    target.runs_untraced();
+    std::thread::sleep(std::time::Duration::from_millis(300));
+    target.runs_untraced();
+}
+
+/// #613: a re-attach takes over the leader still queued from that detach. The old
+/// session's watchpoint must not fire in the new one, nor kill the target after the
+/// next detach.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn adopted_leader_keeps_no_stale_watchpoint() {
+    let _serial = crate::tracer::TEST_SERIAL.lock().await;
+    let (state, mut target, pid) = detached_in_vfork_with_a_watchpoint("adopted-leader-dr7").await;
+    let attach = tokio::spawn({
+        let state = state.clone();
+        async move { call_tool("attach", json!({ "pid": pid }), &state).await }
+    });
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    target.release();
+    tokio::time::timeout(std::time::Duration::from_secs(20), attach)
+        .await
+        .expect("attach returned once the vfork child exited")
+        .unwrap()
+        .expect("re-attach");
+    assert!(
+        thread_rows(pid).iter().all(|r| r.2 != 0),
+        "{:?}",
+        thread_rows(pid)
+    );
+    for _ in 0..3 {
+        let stop = bounded(&state, "continue", json!({ "timeout_ms": 300 }), pid).await;
+        assert_eq!(
+            stop["stop_reason"]["kind"], "timeout",
+            "the old watchpoint fired: {stop}"
+        );
+    }
+    bounded(&state, "detach", json!({}), pid).await;
+    target.expect_lines(&["back"]);
+    target.runs_untraced();
+}
+
+/// #613: a user's SIGSTOP (sent by another process) that a `continue` stops on is the
+/// target's, not Petard's: `detach` delivers it, and the process stays stopped until
+/// the user's SIGCONT.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn detach_keeps_a_users_sigstop() {
+    let _serial = crate::tracer::TEST_SERIAL.lock().await;
+    let (state, root) = pthread_state("detach-user-sigstop", "mw", MULTI_WORKER_FIXTURE).await;
+    let mut target = PipedTarget::spawn(&root, "mw");
+    let pid = target.pid();
+    target.expect_lines(&["ready"]);
+    bounded(&state, "attach", json!({ "pid": pid }), pid).await;
+    let cont = tokio::spawn({
+        let state = state.clone();
+        async move { call_tool("continue", json!({ "timeout_ms": 5000 }), &state).await }
+    });
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    // From another process: SIGSTOPs from this one are Petard's own.
+    let sender = unsafe { libc::fork() };
+    assert!(sender >= 0, "fork");
+    if sender == 0 {
+        unsafe { libc::_exit(libc::kill(pid, libc::SIGSTOP)) };
+    }
+    let mut sent = -1;
+    unsafe { libc::waitpid(sender, &mut sent, 0) };
+    assert_eq!(sent, 0, "kill -STOP from the helper");
+    let stop = cont.await.unwrap().expect("continue");
+    assert_eq!(stop["stop_reason"]["signal"], "SIGSTOP", "{stop}");
+    bounded(&state, "detach", json!({}), pid).await;
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    loop {
+        let rows = thread_rows(pid);
+        if rows.iter().all(|r| r.1 == 'T' && r.2 == 0) {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the user's stop was lost: {rows:?}"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    unsafe { libc::kill(pid, libc::SIGCONT) };
     target.runs_untraced();
 }
 
