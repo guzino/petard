@@ -2226,13 +2226,11 @@ impl DebugSession {
         if insn.addr == addr {
             return InstructionBoundary::Starts;
         }
-        let at = |a: u64| match resolver.locate(a) {
-            Some(l) => match l.symbol {
-                Some(sym) if l.offset == 0 => sym,
-                Some(sym) => format!("{sym}+0x{:x}", l.offset),
-                None => format!("0x{a:x}"),
-            },
-            None => format!("0x{a:x}"),
+        let at = |a: u64| {
+            resolver
+                .locate(a)
+                .and_then(|l| Some(format!("{}{}", l.symbol_offset()?, l.origin_marker())))
+                .unwrap_or_else(|| format!("0x{a:x}"))
         };
         let next = insn.addr + insn.bytes.len() as u64;
         InstructionBoundary::Inside(format!(
@@ -3091,9 +3089,8 @@ impl DebugSession {
                 "text": i.text,
             });
             if let Some(l) = &loc {
-                row["at"] = Value::from(match &l.symbol {
-                    Some(sym) if l.offset == 0 => sym.clone(),
-                    Some(sym) => format!("{sym}+0x{:x}", l.offset),
+                row["at"] = Value::from(match l.symbol_offset() {
+                    Some(sym) => format!("{sym}{}", l.origin_marker()),
                     None => format!("+0x{:x}", l.offset),
                 });
                 let line = (l.file.clone(), l.line);
@@ -3109,32 +3106,21 @@ impl DebugSession {
                 }
                 last_line = Some(line);
             }
+            // `0x.. <symbol+0x10>`, then ` [perf-map]` for a target-written name.
+            let pointee = |a: u64| {
+                resolver
+                    .locate(a)
+                    .and_then(|t| {
+                        let sym = t.symbol_offset()?;
+                        Some(format!("0x{a:x} <{sym}>{}", t.origin_marker()))
+                    })
+                    .unwrap_or_else(|| format!("0x{a:x}"))
+            };
             if let Some(mem) = i.rip_target {
-                row["rip_target"] = Value::from(
-                    resolver
-                        .locate(mem)
-                        .and_then(|t| {
-                            let sym = t.symbol?;
-                            Some(if t.offset == 0 {
-                                format!("0x{mem:x} <{sym}>")
-                            } else {
-                                format!("0x{mem:x} <{sym}+0x{:x}>", t.offset)
-                            })
-                        })
-                        .unwrap_or_else(|| format!("0x{mem:x}")),
-                );
+                row["rip_target"] = Value::from(pointee(mem));
             }
             if let Some(target) = i.target {
-                row["target"] = Value::from(
-                    resolver
-                        .locate(target)
-                        .map(|t| match &t.symbol {
-                            Some(sym) if t.offset == 0 => format!("0x{target:x} <{sym}>"),
-                            Some(sym) => format!("0x{target:x} <{sym}+0x{:x}>", t.offset),
-                            None => format!("0x{target:x}"),
-                        })
-                        .unwrap_or_else(|| format!("0x{target:x}")),
-                );
+                row["target"] = Value::from(pointee(target));
             }
             if let Some(flow) = i.flow {
                 row["flow"] = Value::from(flow);
