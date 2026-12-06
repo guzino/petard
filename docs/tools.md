@@ -217,6 +217,8 @@ Supports register atoms (`$rip`, `rax`, ...), integer/hex literals, and `*(u8|u1
 { "type": "holder", "addr": "g_holder", "depth": 1, "fields": ["a"] }
 ```
 
+Type names are C-style. Qualifiers on a non-pointer type come first in `const volatile restrict _Atomic` order, whichever way the compiler nested them (`const volatile int`); qualifiers on a pointer follow its `*` (`int * const`). Arrays show every bound, outermost first, and their size is the product of all of them (`int * const[2][3]`, 48 bytes). C++ references read `const int &` and `int &&`, pointers to members `int A::* const` (8 bytes) and `function A::*` for member functions (16 bytes).
+
 Each `frame_locals` `names` entry and `type_layout` `fields` entry selects by one rule. If some variable or member is named exactly that (case-sensitive), the entry keeps only those exact names, so `L` returns `L` and not `val`, `slot` or `loop`. For `type_layout`, an exact match on the full dotted path (`hdr.a`) or on its last component (`a`) counts. Otherwise the entry keeps every name that contains it, case ignored, so `len` still finds `buf_len` when there is no `len`. The result echoes the entries as `names` / `fields`, each `{ "name", "matched": "exact" | "substring" }`, with `vars_filtered_out` / `members_filtered_out`.
 
 In `type_layout` with `depth` >= 1, an exact match on a parent path (`hdr`) also lists its members (`hdr.a`, `hdr.b`, ...); the last-component rule (`a` matches `hdr.a`) applies to `type_layout` only, and `frame_locals` compares whole names.

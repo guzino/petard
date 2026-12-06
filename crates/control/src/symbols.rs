@@ -3277,6 +3277,8 @@ fn copy_or_move_ctor(
 /// type (`const int`). gcc qualifies both an array and its element (`int *const a[2]` is
 /// const(array(const(pointer(int))))), so a qualifier repeated on the same level is said
 /// once.
+/// Leading qualifiers of a non-pointer type are kept in the same canonical order (gcc
+/// nests `const volatile int` as volatile(const(int)), clang the other way round).
 fn qualify(
     (name, size): (String, Option<u64>),
     qualifier: &str,
@@ -3295,8 +3297,22 @@ fn qualify(
             format!("{pointer} {}{bounds}", quals.join(" "))
         }
         (true, None) => format!("{name} {qualifier}"),
-        (false, _) if name.starts_with(&format!("{qualifier} ")) => name,
-        (false, _) => format!("{qualifier} {name}"),
+        (false, _) => {
+            let mut quals: Vec<&str> = Vec::new();
+            let mut rest = name.as_str();
+            while let Some((word, tail)) = rest.split_once(' ') {
+                if !ORDER.contains(&word) {
+                    break;
+                }
+                quals.push(word);
+                rest = tail;
+            }
+            if !quals.contains(&qualifier) {
+                quals.push(qualifier);
+            }
+            quals.sort_by_key(|q| ORDER.iter().position(|o| o == q));
+            format!("{} {rest}", quals.join(" "))
+        }
     };
     (name, size)
 }
@@ -3328,6 +3344,25 @@ fn qualifies_pointer(
     false
 }
 
+/// Byte index where the trailing `[n]` groups of an array type name start (`int[2][3]` -> 3),
+/// or the name's length when it does not end in bounds.
+fn trailing_bounds_start(name: &str) -> usize {
+    let mut start = name.len();
+    while name[..start].ends_with(']') {
+        let Some(open) = name[..start].rfind('[') else {
+            break;
+        };
+        if !name[open + 1..start - 1]
+            .bytes()
+            .all(|b| b.is_ascii_digit())
+        {
+            break;
+        }
+        start = open;
+    }
+    start
+}
+
 /// C-style name and byte size of the type at `offset` (`int32_t`, `struct x *`, `int[4]`).
 fn describe_type(
     dwarf: &gimli::Dwarf<Reader<'_>>,
@@ -3350,6 +3385,27 @@ fn describe_type(
     let named = die_name(dwarf, unit, &die);
     match die.tag() {
         gimli::DW_TAG_pointer_type => (format!("{} *", inner().0), size.or(Some(8))),
+        gimli::DW_TAG_reference_type => (format!("{} &", inner().0), size.or(Some(8))),
+        gimli::DW_TAG_rvalue_reference_type => (format!("{} &&", inner().0), size.or(Some(8))),
+        gimli::DW_TAG_ptr_to_member_type => {
+            let class = match die.attr_value(gimli::DW_AT_containing_type) {
+                Some(gimli::AttributeValue::UnitRef(o)) => {
+                    unit.entry(o).ok().and_then(|c| die_name(dwarf, unit, &c))
+                }
+                _ => None,
+            };
+            // Itanium ABI: a data member pointer is an offset, a member function pointer
+            // is a (function, this-adjustment) pair.
+            let member_fn = matches!(
+                die.attr_value(gimli::DW_AT_type),
+                Some(gimli::AttributeValue::UnitRef(o))
+                    if unit.entry(o).is_ok_and(|t| t.tag() == gimli::DW_TAG_subroutine_type)
+            );
+            (
+                format!("{} {}::*", inner().0, class.as_deref().unwrap_or("?")),
+                size.or(Some(if member_fn { 16 } else { 8 })),
+            )
+        }
         gimli::DW_TAG_const_type => qualify(inner(), "const", qualifies_pointer(unit, &die)),
         gimli::DW_TAG_volatile_type => qualify(inner(), "volatile", qualifies_pointer(unit, &die)),
         gimli::DW_TAG_atomic_type => qualify(inner(), "_Atomic", qualifies_pointer(unit, &die)),
@@ -3363,33 +3419,42 @@ fn describe_type(
         }
         gimli::DW_TAG_array_type => {
             let (elem, esize) = inner();
-            let mut count = None;
+            // C emits one subrange per dimension, outermost first: `int m[2][3]` has [2], [3].
+            let mut counts: Vec<Option<u64>> = Vec::new();
             if let Ok(mut tree) = unit.entries_tree(Some(offset)) {
                 if let Ok(root) = tree.root() {
                     let mut kids = root.children();
                     while let Ok(Some(k)) = kids.next() {
                         let e = k.entry();
                         if e.tag() == gimli::DW_TAG_subrange_type {
-                            count = e
-                                .attr_value(gimli::DW_AT_count)
-                                .and_then(|v| v.udata_value())
-                                .or_else(|| {
-                                    e.attr_value(gimli::DW_AT_upper_bound)
-                                        .and_then(|v| v.udata_value())
-                                        .map(|u| u + 1)
-                                });
+                            counts.push(
+                                e.attr_value(gimli::DW_AT_count)
+                                    .and_then(|v| v.udata_value())
+                                    .or_else(|| {
+                                        e.attr_value(gimli::DW_AT_upper_bound)
+                                            .and_then(|v| v.udata_value())
+                                            .map(|u| u + 1)
+                                    }),
+                            );
                         }
                     }
                 }
             }
-            let total = size.or_else(|| Some(esize? * count?));
-            (
-                format!(
-                    "{elem}[{}]",
-                    count.map(|c| c.to_string()).unwrap_or_default()
-                ),
-                total,
-            )
+            if counts.is_empty() {
+                counts.push(None);
+            }
+            let bounds: String = counts
+                .iter()
+                .map(|c| format!("[{}]", c.map(|c| c.to_string()).unwrap_or_default()))
+                .collect();
+            let total = size.or_else(|| {
+                counts
+                    .iter()
+                    .try_fold(esize?, |acc, c| acc.checked_mul((*c)?))
+            });
+            // An element that is itself an array keeps its bounds innermost.
+            let (base, elem_bounds) = elem.split_at(trailing_bounds_start(&elem));
+            (format!("{base}{bounds}{elem_bounds}"), total)
         }
         gimli::DW_TAG_structure_type => (
             format!("struct {}", named.as_deref().unwrap_or("<anon>")),
