@@ -7682,3 +7682,37 @@ async fn worker_execve_during_a_step_is_reported_on_the_leader() {
         }
     }
 }
+
+// #575: a worker keeps hitting a breakpoint while main execs. `de_thread` waits for the
+// worker to die, so a worker held in its exit stop (or never collected) wedged
+// `continue` for good.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn continue_never_wedges_when_main_execs_under_breakpoint_hits() {
+    let _serial = crate::tracer::TEST_SERIAL.lock().await;
+    let (state, _root) = pthread_state("wait-loop-spin-exec", "wl", WAIT_LOOP_FIXTURE).await;
+    let mut failures = Vec::new();
+    for run in 0..50 {
+        let mode = ["process", "threads", "never"][run % 3];
+        let what = format!("run {run}/{mode}");
+        let launched = tool(
+            &state,
+            "launch",
+            json!({ "binary": "wl", "args": ["spin_exec"], "stop_at_exit": mode }),
+        )
+        .await;
+        let pid = launched["pid"].as_i64().unwrap();
+        tool(&state, "set_breakpoint", json!({ "addr": "hit" })).await;
+        match wait_loop_run_out(&state, pid, None, &what).await {
+            Ok(seen) if seen.last().map(String::as_str) == Some("exited:0") => {
+                assert_reaped(pid, &what)
+            }
+            Ok(seen) => failures.push(format!("{what}: {seen:?}")),
+            Err(e) => {
+                failures.push(e);
+                wait_loop_abandon(&state, pid).await;
+                break;
+            }
+        }
+    }
+    assert!(failures.is_empty(), "{failures:#?}");
+}

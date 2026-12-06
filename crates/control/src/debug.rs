@@ -1564,6 +1564,20 @@ impl DebugSession {
                 }
                 break self.reap_dying_group(pid, kill);
             }
+            // The thread that stopped died meanwhile, killed in its stop by another
+            // thread's `execve` (#575): its stop went with it. Report one held meanwhile,
+            // or resume and wait on.
+            if !self.active_slot()?.tasks.contains(tid) {
+                if let Some(reason) = self.report_held_stop() {
+                    break reason?;
+                }
+                self.gate.enter(pid.as_raw());
+                if let Err(e) = self.resume_all_tasks() {
+                    self.gate.leave(pid.as_raw());
+                    return Err(self.escalate_gone(e));
+                }
+                continue;
+            }
             if timed_out {
                 break self.timeout_reason(tid);
             }
@@ -4979,6 +4993,7 @@ impl DebugSession {
             let former_tid = new_task().filter(|&t| t != tid);
             if let Ok(slot) = self.active_slot_mut() {
                 slot.vforking.clear();
+                slot.process_exit_claimed = false;
                 let leader = slot.pid.as_raw();
                 // A worker that exec'd is the leader now (#541): its own tid is gone, and
                 // the leader's entry takes over a SIGSTOP of ours it has not taken yet.
@@ -5382,80 +5397,20 @@ impl DebugSession {
         }
         let mut nap = Duration::from_micros(50);
         loop {
-            let waiting: Vec<i32> = self
+            // Every task is polled, `except` and those already stopped included: a thread
+            // killed in its ptrace stop by another's `exit_group` or `execve` stops again
+            // at its exit or dies, and the leader's end (or the exec) waits for it.
+            if let Some(Collected::Gone(gone)) = self.collect_reports(None)? {
+                return Ok(Some(gone));
+            }
+            let waiting = self
                 .active_slot()?
                 .tasks
                 .stoppable()
                 .into_iter()
-                .filter(|tid| *tid != except)
-                .collect();
-            if waiting.is_empty() {
+                .any(|tid| tid != except);
+            if !waiting {
                 return Ok(None);
-            }
-            for tid in waiting {
-                let status = match waitpid(
-                    Pid::from_raw(tid),
-                    Some(WaitPidFlag::__WALL | WaitPidFlag::WNOHANG),
-                ) {
-                    Ok(WaitStatus::StillAlive) | Err(Errno::EINTR) => continue,
-                    Ok(s) => s,
-                    Err(_) => {
-                        if tid == leader {
-                            bail!("waitpid leader {tid} while stopping threads (ESRCH)");
-                        }
-                        self.active_slot_mut()?.tasks.remove(tid);
-                        continue;
-                    }
-                };
-                match status {
-                    WaitStatus::Exited(..) | WaitStatus::Signaled(..) => {
-                        if tid == leader {
-                            return Ok(Some(status));
-                        }
-                        self.note_thread_death(tid, status)?;
-                    }
-                    WaitStatus::PtraceEvent(_, _, event) => {
-                        // An exit stop to report (a thread ending, or the process
-                        // ending under us) is held like any other stop seen here.
-                        let report = self.track_ptrace_event(tid, event);
-                        if let Some(t) = self.active_slot_mut()?.tasks.get_mut(tid) {
-                            t.stopped = true;
-                            if report {
-                                t.hold(status);
-                            }
-                        }
-                    }
-                    WaitStatus::Stopped(_, sig) => {
-                        let mut new_thread = false;
-                        if let Some(t) = self.active_slot_mut()?.tasks.get_mut(tid) {
-                            t.stopped = true;
-                            if sig == Signal::SIGSTOP && t.sigstop_pending {
-                                t.sigstop_pending = false;
-                            } else if sig == Signal::SIGSTOP && t.awaiting_initial_stop {
-                                t.awaiting_initial_stop = false;
-                                new_thread = true;
-                            } else if threads::pass_silently(sig) {
-                                t.deliver = Some(sig);
-                            } else if sig != Signal::SIGSTOP {
-                                t.hold(status);
-                            }
-                        }
-                        if new_thread {
-                            self.install_hw_on(tid);
-                        }
-                    }
-                    _ => {
-                        if let Some(t) = self.active_slot_mut()?.tasks.get_mut(tid) {
-                            t.stopped = true;
-                        }
-                    }
-                }
-            }
-            // The thread that reported (`except`) and those already stopped are killed in
-            // their ptrace stop if another thread runs `exit_group` meanwhile: reap them,
-            // or the leader's exit is never reported.
-            if let Some(Collected::Gone(gone)) = self.collect_reports(None)? {
-                return Ok(Some(gone));
             }
             if deadline.is_some_and(|d| Instant::now() >= d) {
                 return Ok(None);
