@@ -2617,8 +2617,19 @@ fn build_provenance(
             resolution: None,
         };
     };
-    let chips = rec
+    // Old revisions may cite address-keyed breakpoint ids (pre-#597): resolve them to the
+    // per-id nodes at that address, once each.
+    let mut cited = Vec::<String>::new();
+    for id in rec
         .evidence_node_ids
+        .iter()
+        .flat_map(|id| ir.resolve_evidence_id(id))
+    {
+        if !cited.contains(&id) {
+            cited.push(id);
+        }
+    }
+    let chips = cited
         .iter()
         .filter_map(|id| ir.nodes.get(id))
         .map(|n| EvidenceChip {
@@ -3295,6 +3306,47 @@ mod tests {
         assert_eq!(
             view.provenance.resolution.map(|r| r.ground_truth),
             Some("5 elements, sum 10".to_string())
+        );
+    }
+
+    /// #597: a revision stored before breakpoint nodes were keyed per id cites the old
+    /// address-keyed id; its evidence chips resolve to every per-id node at that address.
+    #[test]
+    fn legacy_address_keyed_breakpoint_evidence_resolves_to_per_id_nodes() {
+        let env = Env::new("review-legacy-bp-evidence");
+        env.write("src/a.c", &c_source("<="));
+        let mut ir = IrGraph::new();
+        let mut store = env.store();
+        store.register_session("p1", &env.root, None, &ir).unwrap();
+        ir.sync_breakpoints(
+            vec![
+                (1, 0x1139, true, 2, "hardware".to_string(), Some(0)),
+                (2, 0x1139, true, 2, "software".to_string(), None),
+            ]
+            .into_iter(),
+            None,
+        );
+        env.write("src/a.c", &c_source("<"));
+        store
+            .propose(
+                &ir,
+                &[],
+                &cited("fix bound", &["breakpoint:0x1139", "breakpoint:1@0x1139"]),
+            )
+            .unwrap();
+        let view = store.view(&ir, vec![], ViewQuery::default()).unwrap();
+        let chips: Vec<_> = view
+            .provenance
+            .ir_node_ids
+            .iter()
+            .map(|c| (c.id.as_str(), c.kind.as_str()))
+            .collect();
+        assert_eq!(
+            chips,
+            vec![
+                ("breakpoint:1@0x1139", "breakpoint"),
+                ("breakpoint:2@0x1139", "breakpoint"),
+            ]
         );
     }
 

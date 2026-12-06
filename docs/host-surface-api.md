@@ -341,7 +341,7 @@ Live in-memory IR for the native Semantic IR Graph panel. Query: optional `limit
   "truncated": false,
   "nodes": [
     {
-      "id": "breakpoint:0x7a4a7390cb70",
+      "id": "breakpoint:1@0x7a4a7390cb70",
       "kind": "breakpoint",
       "label": "bp@software@0x7a4a7390cb70",
       "class": "logic",
@@ -359,8 +359,8 @@ Live in-memory IR for the native Semantic IR Graph panel. Query: optional `limit
   ],
   "edges": [
     { "id": "…", "kind": "contains", "from": "…", "to": "…", "flow": "data|memory", "derived": false },
-    { "id": "within:breakpoint:0x7a4a7390cb70->memory_region:0x7a4a738f3000-0x7a4a73919000",
-      "kind": "within", "from": "breakpoint:0x7a4a7390cb70",
+    { "id": "within:breakpoint:1@0x7a4a7390cb70->memory_region:0x7a4a738f3000-0x7a4a73919000",
+      "kind": "within", "from": "breakpoint:1@0x7a4a7390cb70",
       "to": "memory_region:0x7a4a738f3000-0x7a4a73919000", "flow": "memory", "derived": true }
   ]
 }
@@ -368,6 +368,7 @@ Live in-memory IR for the native Semantic IR Graph panel. Query: optional `limit
 
 - `class=memory` for `memory_region`, `address_range` (reads) and `patch` (writes), painted cyan; every other kind is `logic` (purple).
 - `flow=memory` when either endpoint is memory-class, else `data`. So `breakpoint -maps_to-> process` is `data`.
+- Breakpoint nodes are one per breakpoint id: `breakpoint:<runtime_id>@0x<addr>`, with `runtime_id`, `addr`, `kind`, `hit_count` and `hw_slot` in `props`. Ids that share an address (a hardware and a software breakpoint, or two software ids) are separate nodes; each lists the others in `shares_site_with`. Revisions proposed before this keying cite `breakpoint:0x<addr>`; Review resolves such an evidence id to every breakpoint node at that address.
 - `display` is a view-only card hint per node:
 
   | Field | Meaning |
