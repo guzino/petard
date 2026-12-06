@@ -1240,8 +1240,13 @@ impl DebugSession {
             }
             None => Tasks::without_leader(pid),
         };
-        // What the threads' attach stops found: reported when the leader has exited.
+        // What the other threads' attach stops found, reported with the leader's.
         let mut threads_found = AttachStop::default();
+        // Per thread, the signals held for its first resume.
+        let mut held_by_thread: Vec<(i32, Vec<Signal>)> = Vec::new();
+        if let Some(found) = found.as_ref().filter(|f| !f.signals.is_empty()) {
+            held_by_thread.push((pid, found.signals.clone()));
+        }
         let mut first_refusal = None;
         // Attach the process's other threads too, or they would run untraced and die
         // on the first int3 they meet.
@@ -1259,6 +1264,9 @@ impl DebugSession {
                     let _ = ptrace::setoptions(t, options);
                     tasks.add_stopped(tid);
                     thread_found.apply(&mut tasks, tid);
+                    if !thread_found.signals.is_empty() {
+                        held_by_thread.push((tid, thread_found.signals.clone()));
+                    }
                     threads_found.merge(thread_found);
                 }
                 // A thread that died on the way (an exec of another thread kills it) is
@@ -1300,7 +1308,8 @@ impl DebugSession {
                 }
             }
         }
-        let found = found.unwrap_or(threads_found);
+        let mut found = found.unwrap_or_default();
+        found.merge(threads_found);
         // Read through a live thread: a zombie leader has no `exe` or memory (#570).
         let via = tasks.current;
         let aslr_disabled = launch_env::read_personality(via).map(launch_env::is_aslr_disabled);
@@ -1361,6 +1370,13 @@ impl DebugSession {
         if !found.signals.is_empty() {
             let names: Vec<&str> = found.signals.iter().map(|s| s.as_str()).collect();
             out["signals_on_resume"] = names.into();
+            out["signals_on_resume_by_thread"] = held_by_thread
+                .iter()
+                .map(|(tid, signals)| {
+                    let names: Vec<&str> = signals.iter().map(|s| s.as_str()).collect();
+                    serde_json::json!({ "tid": tid, "signals": names })
+                })
+                .collect();
         }
         Ok(out)
     }
@@ -7509,38 +7525,42 @@ pub fn detach_stopped_leftovers() {
         return;
     }
     let mut born = Vec::new();
-    list.retain(|&tid| {
-        let p = Pid::from_raw(tid);
-        let deliver = match waitpid(p, Some(WaitPidFlag::__WALL | WaitPidFlag::WNOHANG)) {
-            Ok(WaitStatus::StillAlive) | Err(Errno::EINTR) => return true,
-            Ok(WaitStatus::Exited(..) | WaitStatus::Signaled(..)) | Err(_) => return false,
-            Ok(WaitStatus::Stopped(_, Signal::SIGSTOP)) => {
-                let _ = poke_debug_reg(p, 7, 0);
-                let _ = ptrace::detach(p, None);
-                return false;
-            }
-            Ok(WaitStatus::Stopped(_, sig)) => Some(sig),
-            Ok(WaitStatus::PtraceEvent(_, _, event)) => {
-                if matches!(
-                    event,
-                    libc::PTRACE_EVENT_CLONE | libc::PTRACE_EVENT_FORK | libc::PTRACE_EVENT_VFORK
-                ) {
-                    if let Ok(child) = ptrace::getevent(p) {
-                        born.push(child as i32);
-                    }
-                }
-                None
-            }
-            Ok(_) => None,
-        };
-        if sigstop_pending(tid) {
-            return ptrace::cont(p, deliver).is_ok();
-        }
-        let _ = poke_debug_reg(p, 7, 0);
-        let _ = ptrace::detach(p, deliver);
-        false
-    });
+    list.retain(|&tid| detach_if_stopped(tid, &mut born));
     list.extend(born);
+}
+
+/// One pass of `detach_stopped_leftovers` over `tid`: `true` while it must stay queued.
+/// Children it reported forking or cloning go to `born`.
+fn detach_if_stopped(tid: i32, born: &mut Vec<i32>) -> bool {
+    let p = Pid::from_raw(tid);
+    let deliver = match waitpid(p, Some(WaitPidFlag::__WALL | WaitPidFlag::WNOHANG)) {
+        Ok(WaitStatus::StillAlive) | Err(Errno::EINTR) => return true,
+        Ok(WaitStatus::Exited(..) | WaitStatus::Signaled(..)) | Err(_) => return false,
+        Ok(WaitStatus::Stopped(_, Signal::SIGSTOP)) => {
+            let _ = poke_debug_reg(p, 7, 0);
+            let _ = ptrace::detach(p, None);
+            return false;
+        }
+        Ok(WaitStatus::Stopped(_, sig)) => Some(sig),
+        Ok(WaitStatus::PtraceEvent(_, _, event)) => {
+            if matches!(
+                event,
+                libc::PTRACE_EVENT_CLONE | libc::PTRACE_EVENT_FORK | libc::PTRACE_EVENT_VFORK
+            ) {
+                if let Ok(child) = ptrace::getevent(p) {
+                    born.push(child as i32);
+                }
+            }
+            None
+        }
+        Ok(_) => None,
+    };
+    if sigstop_pending(tid) {
+        return ptrace::cont(p, deliver).is_ok();
+    }
+    let _ = poke_debug_reg(p, 7, 0);
+    let _ = ptrace::detach(p, deliver);
+    false
 }
 
 /// SIGSTOP queued for `tid` or its thread group (`SigPnd` / `ShdPnd` in /proc).
@@ -7650,13 +7670,38 @@ impl AttachStop {
 /// attach stop (its signal, the SIGCONT among them, kept for the first resume).
 ///
 /// Every wait is bounded, the first one included (#609). On an error the task is let
-/// go: detached if it is stopped, else at its next stop (`detach_when_stopped`).
+/// go (`let_go_unstopped`), never left traced with no tracer acting on it (#604).
 fn wait_attach_stop(tid: Pid) -> Result<AttachWait> {
-    let out = pass_to_attach_stop(tid);
-    if out.is_err() && ptrace::detach(tid, None).is_err() {
-        detach_when_stopped(&[tid.as_raw()]);
+    let mut found = AttachStop::default();
+    let out = pass_to_attach_stop(tid, &mut found);
+    if out.is_err() {
+        let_go_unstopped(tid.as_raw(), &found.signals);
     }
     out
+}
+
+/// Let go of `tid`, attached but given up on before its attach stop: it may be running
+/// (a SIGCONT discarded its SIGSTOP and it went into a long killable sleep) or in a
+/// stop not collected yet. The signals passed on the way (`held`) are queued to it
+/// again, so they still reach it; then it is detached at once if it is stopped, else at
+/// its next stop (`detach_when_stopped`), which those signals, or a SIGSTOP of ours
+/// when there are none, make sure comes.
+fn let_go_unstopped(tid: i32, held: &[Signal]) {
+    let tgid = tgid_of(tid);
+    let requeue: Vec<i32> = if held.is_empty() && !sigstop_pending(tid) {
+        vec![libc::SIGSTOP]
+    } else {
+        held.iter().map(|&s| s as i32).collect()
+    };
+    for sig in requeue {
+        // SAFETY: tgkill takes plain integers.
+        unsafe { libc::syscall(libc::SYS_tgkill, tgid, tid, sig) };
+    }
+    let mut born = Vec::new();
+    if detach_if_stopped(tid, &mut born) {
+        detach_when_stopped(&[tid]);
+    }
+    detach_when_stopped(&born);
 }
 
 /// How `wait_attach_stop` found a task it just attached.
@@ -7672,18 +7717,20 @@ enum AttachWait {
     LeaderExited,
 }
 
-/// `wait_attach_stop`'s passes, until the attach stop.
-fn pass_to_attach_stop(tid: Pid) -> Result<AttachWait> {
+/// `wait_attach_stop`'s passes, until the attach stop. `found` collects what they
+/// passed, also when they fail.
+fn pass_to_attach_stop(tid: Pid, found: &mut AttachStop) -> Result<AttachWait> {
     /// Stops passed before the one at hand is kept instead.
     const MAX_PASSED: usize = 64;
-    let mut found = AttachStop::default();
     let mut passed = 0;
     let Some(mut status) = wait_first_attach_stop(tid)? else {
         return Ok(AttachWait::LeaderExited);
     };
     loop {
         match status {
-            WaitStatus::Stopped(_, Signal::SIGSTOP) => return Ok(AttachWait::Stopped(found)),
+            WaitStatus::Stopped(_, Signal::SIGSTOP) => {
+                return Ok(AttachWait::Stopped(std::mem::take(found)))
+            }
             WaitStatus::Exited(..) | WaitStatus::Signaled(..) => {
                 return Ok(AttachWait::Died(status))
             }
@@ -7695,7 +7742,7 @@ fn pass_to_attach_stop(tid: Pid) -> Result<AttachWait> {
             WaitStatus::Stopped(_, sig) if threads::is_fault(sig) => {
                 found.signals.push(sig);
                 found.sigstop_pending = true;
-                return Ok(AttachWait::Stopped(found));
+                return Ok(AttachWait::Stopped(std::mem::take(found)));
             }
             WaitStatus::Stopped(_, sig) => {
                 if !found.signals.contains(&sig) {
@@ -7708,11 +7755,11 @@ fn pass_to_attach_stop(tid: Pid) -> Result<AttachWait> {
         passed += 1;
         if !sigstop_pending(tid.as_raw()) {
             // Discarded by a SIGCONT: no SIGSTOP is coming, this stop is the one.
-            return Ok(AttachWait::Stopped(found));
+            return Ok(AttachWait::Stopped(std::mem::take(found)));
         }
         if passed >= MAX_PASSED {
             found.sigstop_pending = true;
-            return Ok(AttachWait::Stopped(found));
+            return Ok(AttachWait::Stopped(std::mem::take(found)));
         }
         // ESRCH: killed in the stop. The next wait sees its death.
         let _ = ptrace::cont(tid, None);
@@ -7751,6 +7798,11 @@ const ATTACH_STOP_LIMIT: Duration = Duration::from_secs(10);
 /// (`release_attached`, #612), so a worker in a long vfork is waited for, not given up.
 const ATTACH_THREAD_STOP_LIMIT: Duration = Duration::from_secs(60);
 
+/// Tests only: `(tgid, limit)` replaces both limits above for that process's threads,
+/// so a test can make an attach give up without waiting a minute.
+#[cfg(test)]
+pub(crate) static ATTACH_STOP_LIMIT_FOR: Mutex<Option<(i32, Duration)>> = Mutex::new(None);
+
 /// The first status of `tid`, just attached; `None` if it is a thread-group leader that
 /// has exited (#609). Polled: once the leader has exited, a blocking wait on it would
 /// not return while any other thread of its process lives.
@@ -7761,6 +7813,14 @@ fn wait_first_attach_stop(tid: Pid) -> Result<Option<WaitStatus>> {
         ATTACH_STOP_LIMIT
     } else {
         ATTACH_THREAD_STOP_LIMIT
+    };
+    #[cfg(test)]
+    let limit = match *ATTACH_STOP_LIMIT_FOR
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+    {
+        Some((tgid, short)) if tgid == tgid_of(raw) => short,
+        _ => limit,
     };
     let deadline = Instant::now() + limit;
     let mut nap = Duration::from_micros(20);

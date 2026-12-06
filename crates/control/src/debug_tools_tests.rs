@@ -2305,6 +2305,417 @@ async fn attach_waits_for_a_worker_in_a_long_vfork() {
     bounded(&state, "detach", json!({}), pid).await;
 }
 
+/// A worker parks in `vfork` (a killable sleep) until its child reads one byte from
+/// stdin; then it prints `back`, and `usr1` whenever its SIGUSR1 handler has run. The
+/// leader ticks.
+const WORKER_VFORK_STDIN_FIXTURE: &str = r#"#include <pthread.h>
+#include <signal.h>
+#include <unistd.h>
+
+static volatile sig_atomic_t got;
+static void on_usr1(int sig) { (void)sig; got = 1; }
+
+static void *worker(void *arg) {
+    char c;
+    (void)arg;
+    if (vfork() == 0) {
+        if (read(0, &c, 1) != 1) _exit(1);
+        _exit(0);
+    }
+    if (write(1, "back\n", 5) != 5) return 0;
+    for (;;) {
+        if (got) {
+            got = 0;
+            if (write(1, "usr1\n", 5) != 5) return 0;
+        }
+        usleep(2000);
+    }
+}
+
+int main(void) {
+    pthread_t t;
+    signal(SIGUSR1, on_usr1);
+    pthread_create(&t, 0, worker, 0);
+    for (;;)
+        usleep(2000);
+}
+"#;
+
+/// `bin` in `root`, a child of this process (so Yama allows the attach and the test is
+/// its real parent), with its stdout lines on a channel and its stdin kept open.
+struct PipedTarget {
+    child: KilledOnDrop,
+    stdin: Option<std::process::ChildStdin>,
+    lines: std::sync::mpsc::Receiver<String>,
+}
+
+impl PipedTarget {
+    fn spawn(root: &Path, bin: &str) -> PipedTarget {
+        use std::io::BufRead;
+        let mut child = std::process::Command::new(root.join(bin))
+            .current_dir(root)
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .unwrap_or_else(|e| panic!("spawn {bin}: {e}"));
+        let stdin = child.stdin.take();
+        let out = std::io::BufReader::new(child.stdout.take().unwrap());
+        let (tx, lines) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            for line in out.lines().map_while(Result::ok) {
+                let _ = tx.send(line);
+            }
+        });
+        PipedTarget {
+            child: KilledOnDrop(child),
+            stdin,
+            lines,
+        }
+    }
+
+    fn pid(&self) -> i32 {
+        self.child.0.id() as i32
+    }
+
+    /// Every line of `want`, in any order, within 10 s.
+    fn expect_lines(&self, want: &[&str]) {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        let mut missing: Vec<&str> = want.to_vec();
+        let mut seen = Vec::new();
+        while !missing.is_empty() {
+            let left = deadline.saturating_duration_since(std::time::Instant::now());
+            let line = self.lines.recv_timeout(left).unwrap_or_else(|e| {
+                panic!(
+                    "no {missing:?} from {} ({e}); saw {seen:?}, threads {:?}",
+                    self.pid(),
+                    thread_rows(self.pid())
+                )
+            });
+            missing.retain(|w| *w != line);
+            seen.push(line);
+        }
+    }
+
+    /// Let a `WORKER_VFORK_STDIN_FIXTURE` vfork child exit.
+    fn release(&mut self) {
+        use std::io::Write;
+        self.stdin
+            .take()
+            .expect("released once")
+            .write_all(b"g")
+            .expect("write stdin");
+    }
+
+    /// The status the real parent sees once the target ends, within 10 s.
+    fn ended(&mut self) -> std::process::ExitStatus {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        loop {
+            if let Some(status) = self.child.0.try_wait().expect("try_wait") {
+                return status;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "{} still running: {:?}",
+                self.pid(),
+                thread_rows(self.pid())
+            );
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+    }
+
+    /// Every thread untraced and out of any stop, the process alive, and its threads
+    /// still running a moment later.
+    fn runs_untraced(&mut self) {
+        let pid = self.pid();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        loop {
+            let rows = thread_rows(pid);
+            if !rows.is_empty() && rows.iter().all(|r| r.2 == 0 && !matches!(r.1, 't' | 'T')) {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "a thread still traced or stopped: {rows:?}"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        let switches = |pid: i32| -> Vec<u64> {
+            thread_rows(pid)
+                .iter()
+                .map(|r| {
+                    std::fs::read_to_string(format!("/proc/{pid}/task/{}/status", r.0))
+                        .unwrap_or_default()
+                        .lines()
+                        .find_map(|l| l.strip_prefix("voluntary_ctxt_switches:"))
+                        .and_then(|v| v.trim().parse().ok())
+                        .unwrap_or(0)
+                })
+                .collect()
+        };
+        let before = switches(pid);
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        let after = switches(pid);
+        assert_eq!(before.len(), after.len(), "{before:?} {after:?}");
+        assert!(
+            before.iter().zip(&after).all(|(b, a)| a > b),
+            "every thread runs on: {before:?} then {after:?}"
+        );
+        assert!(
+            self.child.0.try_wait().expect("try_wait").is_none(),
+            "target alive"
+        );
+    }
+}
+
+/// The non-leader thread of `pid` once it sleeps in `vfork` (state `D`).
+fn worker_in_vfork(pid: i32) -> i64 {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    loop {
+        if let Some(r) = thread_rows(pid)
+            .into_iter()
+            .find(|r| r.0 != i64::from(pid) && r.1 == 'D')
+        {
+            return r.0;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "worker never in vfork"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+}
+
+/// #604: a thread whose attach stop does not come in time makes attach fail. A killable
+/// sleep holds its SIGSTOP, so it is still traced then; it must not stay that way with
+/// nobody acting on it: it is detached at its next stop and runs on, and a signal sent
+/// to it meanwhile still reaches its handler. The limit is lowered for this target.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn attach_timeout_detaches_the_late_thread_at_its_next_stop() {
+    let _serial = crate::tracer::TEST_SERIAL.lock().await;
+    let (state, root) = pthread_state(
+        "attach-timeout-late-thread",
+        "wvs",
+        WORKER_VFORK_STDIN_FIXTURE,
+    )
+    .await;
+    let mut target = PipedTarget::spawn(&root, "wvs");
+    let pid = target.pid();
+    let worker = worker_in_vfork(pid);
+    *crate::debug::ATTACH_STOP_LIMIT_FOR
+        .lock()
+        .unwrap_or_else(|e| e.into_inner()) = Some((pid, std::time::Duration::from_millis(300)));
+    let attached = within(
+        &state,
+        std::time::Duration::from_secs(20),
+        call_tool("attach", json!({ "pid": pid }), &state),
+    )
+    .await;
+    *crate::debug::ATTACH_STOP_LIMIT_FOR
+        .lock()
+        .unwrap_or_else(|e| e.into_inner()) = None;
+    let err = attached
+        .expect("attach returned")
+        .expect_err("attach gives up on the worker in vfork");
+    assert!(
+        format!("{err:#}").contains(&format!("thread {worker} did not take its attach stop")),
+        "{err:#}"
+    );
+    let rows = thread_rows(pid);
+    assert!(
+        rows.iter().any(|r| r.0 == i64::from(pid) && r.2 == 0),
+        "leader let go at once: {rows:?}"
+    );
+    assert!(
+        rows.iter().any(|r| r.0 == worker && r.2 != 0),
+        "worker still traced in vfork: {rows:?}"
+    );
+    unsafe { libc::syscall(libc::SYS_tgkill, pid, worker as i32, libc::SIGUSR1) };
+    target.release();
+    target.expect_lines(&["back", "usr1"]);
+    target.runs_untraced();
+}
+
+/// #604: a signal a worker takes before its attach SIGSTOP is reported with its tid,
+/// not only the leader's, and goes with the detach.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn attach_reports_a_workers_held_signal_with_its_tid() {
+    let _serial = crate::tracer::TEST_SERIAL.lock().await;
+    let (state, root) = pthread_state(
+        "attach-worker-held-signal",
+        "wvs",
+        WORKER_VFORK_STDIN_FIXTURE,
+    )
+    .await;
+    let mut target = PipedTarget::spawn(&root, "wvs");
+    let pid = target.pid();
+    let worker = worker_in_vfork(pid);
+    // attach waits for the worker's SIGSTOP, which comes once the vfork child is gone.
+    let attach = tokio::spawn({
+        let state = state.clone();
+        async move { call_tool("attach", json!({ "pid": pid }), &state).await }
+    });
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while !thread_rows(pid).iter().any(|r| r.0 == worker && r.2 != 0) {
+        assert!(std::time::Instant::now() < deadline, "worker never traced");
+        tokio::time::sleep(std::time::Duration::from_millis(2)).await;
+    }
+    // Lower-numbered than SIGSTOP: dequeued first, once the vfork returns.
+    unsafe { libc::syscall(libc::SYS_tgkill, pid, worker as i32, libc::SIGUSR1) };
+    target.release();
+    let attached = tokio::time::timeout(std::time::Duration::from_secs(20), attach)
+        .await
+        .expect("attach returned once the vfork child exited")
+        .unwrap()
+        .expect("attach");
+    assert_eq!(
+        attached["signals_on_resume"],
+        json!(["SIGUSR1"]),
+        "{attached}"
+    );
+    assert_eq!(
+        attached["signals_on_resume_by_thread"],
+        json!([{ "tid": worker, "signals": ["SIGUSR1"] }]),
+        "{attached}"
+    );
+    bounded(&state, "detach", json!({}), pid).await;
+    target.expect_lines(&["back", "usr1"]);
+    target.runs_untraced();
+}
+
+/// Main spins until `go`, then stores through NULL (SIGSEGV) and, if it survives,
+/// prints `survived` and runs on. A worker prints `usr1` once its SIGUSR1 handler ran.
+const DETACH_SIGNAL_FIXTURE: &str = r#"#include <pthread.h>
+#include <signal.h>
+#include <unistd.h>
+
+volatile int go;
+static volatile sig_atomic_t got;
+static void on_usr1(int sig) { (void)sig; got = 1; }
+
+static void *worker(void *arg) {
+    (void)arg;
+    for (;;) {
+        if (got) {
+            got = 0;
+            if (write(1, "usr1\n", 5) != 5) return 0;
+        }
+        usleep(2000);
+    }
+}
+
+int main(void) {
+    pthread_t t;
+    signal(SIGUSR1, on_usr1);
+    pthread_create(&t, 0, worker, 0);
+    if (write(1, "ready\n", 6) != 6) return 1;
+    while (!go)
+        ;
+    *(volatile int *)16 = 0;
+    if (write(1, "survived\n", 9) != 9) return 1;
+    for (;;)
+        usleep(2000);
+}
+"#;
+
+/// A `DETACH_SIGNAL_FIXTURE` target attached and stopped with two held signals: its
+/// worker's SIGUSR1 (a reported stop) and main's SIGSEGV, the current thread's. Then
+/// `detach` with `args`; `skip_fault` first moves rip past the faulting store.
+async fn detach_at_a_fault(name: &str, args: Value, skip_fault: bool) -> (PipedTarget, Value, i32) {
+    let (state, root) = pthread_state(name, "dsig", DETACH_SIGNAL_FIXTURE).await;
+    let target = PipedTarget::spawn(&root, "dsig");
+    let pid = target.pid();
+    target.expect_lines(&["ready"]);
+    let worker = thread_rows(pid)
+        .into_iter()
+        .find(|r| r.0 != i64::from(pid))
+        .expect("worker thread")
+        .0;
+    bounded(&state, "attach", json!({ "pid": pid }), pid).await;
+    unsafe { libc::syscall(libc::SYS_tgkill, pid, worker as i32, libc::SIGUSR1) };
+    let stop = bounded(&state, "continue", json!({ "timeout_ms": 10000 }), pid).await;
+    let reason = &stop["stop_reason"];
+    assert_eq!(reason["kind"], "signal", "{stop}");
+    assert_eq!(reason["signal"], "SIGUSR1", "{stop}");
+    assert_eq!(reason["tid"], worker, "{stop}");
+    bounded(
+        &state,
+        "write_memory",
+        json!({ "addr": "go", "data": "01000000" }),
+        pid,
+    )
+    .await;
+    bounded(&state, "select_thread", json!({ "tid": pid }), pid).await;
+    let mut steps = 0;
+    let fault = loop {
+        let step = bounded(&state, "step", json!({}), pid).await;
+        let reason = &step["stop_reason"];
+        if reason["kind"] == "signal" && reason["signal"] != "SIGTRAP" {
+            break step;
+        }
+        steps += 1;
+        assert!(steps < 500, "main never reached the fault: {step}");
+    };
+    assert_eq!(fault["stop_reason"]["signal"], "SIGSEGV", "{fault}");
+    assert_eq!(fault["stop_reason"]["tid"], pid, "{fault}");
+    if skip_fault {
+        let next = next_insn(&state).await;
+        bounded(&state, "set_regs", json!({ "regs": { "rip": next } }), pid).await;
+    }
+    let detached = bounded(&state, "detach", args, pid).await;
+    (target, detached, pid)
+}
+
+/// #604: `detach {signal: "suppress"}` at a SIGSEGV stop, with rip moved past the
+/// fault, drops the SIGSEGV: the process lives on, untraced. Only the current thread's
+/// signal is dropped: the worker still gets its held SIGUSR1.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn detach_with_suppress_at_a_fault_keeps_the_process_alive() {
+    let _serial = crate::tracer::TEST_SERIAL.lock().await;
+    let (mut target, detached, pid) = detach_at_a_fault(
+        "detach-suppress-fault",
+        json!({ "signal": "suppress" }),
+        true,
+    )
+    .await;
+    let action = &detached["signal_action"];
+    assert_eq!(action["kind"], "signal_suppressed", "{detached}");
+    assert_eq!(action["signal"], "SIGSEGV", "{detached}");
+    assert_eq!(action["tid"], pid, "{detached}");
+    target.expect_lines(&["survived", "usr1"]);
+    target.runs_untraced();
+}
+
+/// #604: a plain `detach` at a SIGSEGV stop delivers the SIGSEGV, as `continue` would:
+/// the real parent sees signal 11. A named signal replaces it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn detach_at_a_fault_delivers_the_held_signal_or_its_replacement() {
+    use std::os::unix::process::ExitStatusExt;
+    let _serial = crate::tracer::TEST_SERIAL.lock().await;
+    let (mut target, detached, _) =
+        detach_at_a_fault("detach-deliver-fault", json!({}), true).await;
+    assert!(detached.get("signal_action").is_none(), "{detached}");
+    let status = target.ended();
+    assert_eq!(status.signal(), Some(libc::SIGSEGV), "{status:?}");
+
+    let (mut target, detached, _) = detach_at_a_fault(
+        "detach-replace-fault",
+        json!({ "signal": "SIGTERM" }),
+        false,
+    )
+    .await;
+    assert_eq!(
+        detached["signal_action"]["kind"], "signal_replaced",
+        "{detached}"
+    );
+    assert_eq!(
+        detached["signal_action"]["replacement"], "SIGTERM",
+        "{detached}"
+    );
+    let status = target.ended();
+    assert_eq!(status.signal(), Some(libc::SIGTERM), "{status:?}");
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn list_threads_reports_blocking_syscalls_in_a_deadlock() {
     let _serial = crate::tracer::TEST_SERIAL.lock().await;

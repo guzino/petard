@@ -384,7 +384,7 @@ pub fn tool_schemas() -> Value {
         },
         {
             "name": "attach",
-            "description": "Attach to an existing pid with ptrace. In the default sandbox this only works for processes petard-control started (Yama ptrace_scope=1); prefer launch. Returns pid, binary and stop_at_exit; aslr_disabled reports whether the process runs with ADDR_NO_RANDOMIZE. exec_during_attach: the process was attached mid-execve and is in the new image. signals_on_resume: signals it received around the attach, delivered when it next resumes. leader_exited: the main thread had exited (pthread_exit) while others run, so the live threads are traced and current_tid names the selected one.",
+            "description": "Attach to an existing pid with ptrace. In the default sandbox this only works for processes petard-control started (Yama ptrace_scope=1); prefer launch. Returns pid, binary and stop_at_exit; aslr_disabled reports whether the process runs with ADDR_NO_RANDOMIZE. exec_during_attach: the process was attached mid-execve and is in the new image. signals_on_resume: signals it received around the attach, delivered when it next resumes (or detaches); signals_on_resume_by_thread [{tid, signals}] says which thread holds each. A SIGCONT that discards the attach SIGSTOP is handled (the stop at hand becomes the attach stop), but an outside SIGSTOP sent in the same window after it is taken for the attach stop and swallowed: the target then runs on when resumed. leader_exited: the main thread had exited (pthread_exit) while others run, so the live threads are traced and current_tid names the selected one.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -401,8 +401,13 @@ pub fn tool_schemas() -> Value {
         },
         {
             "name": "detach",
-            "description": "Detach from the live target (restores soft-BP bytes) and clear the session so launch can run again.",
-            "inputSchema": { "type": "object", "properties": {} }
+            "description": "Detach from the live target (restores soft-BP bytes) and clear the session so launch can run again. Every thread takes the signal held for its next resume with it, as continue would deliver it: at a kind=signal stop (a SIGSEGV too) the target receives that signal unless signal says otherwise: a SIGSEGV kills it even with rip moved past the fault. signal acts on the current thread only; other threads keep their own held signals.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "signal": { "type": "string", "description": "As for continue, for the current thread's pending signal: \"deliver\" (default) passes it to the target as it detaches; \"suppress\" drops it (move rip past a faulting instruction first, set_regs, or it faults again untraced and the process dies); a signal name (\"SIGTERM\") delivers that signal instead, as SI_USER from Petard's pid. The result then has signal_action. Fails when the current thread has no pending signal." }
+                }
+            }
         },
         {
             "name": "reset",
@@ -1077,7 +1082,12 @@ pub(crate) async fn call_tool_with_meta(
                 app.session.attach(pid, stop_at_exit)
             }
             "stop" => app.session.stop(),
-            "detach" => app.session.detach(),
+            "detach" => {
+                let action = SignalAction::parse(args.get("signal"))?;
+                let applied = app.session.apply_signal_action(action)?;
+                let out = app.session.detach();
+                with_signal_action(&mut app.session, out, applied)
+            }
             "reset" => app.session.reset(),
             "continue" => {
                 let timeout = match args.get("timeout_ms") {
