@@ -10031,3 +10031,153 @@ async fn step_off_onto_a_breakpoint_over_two_watchpoints_is_one_stop() {
         assert!(rest.is_empty(), "{mode}: {rest:?}");
     }
 }
+
+/// Launch the wide-store fixture with `stop_at_exit` `mode`, a `watch_write` on `gh.a`
+/// and a hardware execute breakpoint (with `hw_extra`) on the `ret` after the store,
+/// in that order or (`hw_first`) the other. Returns state, `store16` and the (watch,
+/// hardware) ids.
+async fn watch_and_hw_on_ret(
+    name: &str,
+    mode: &str,
+    hw_first: bool,
+    hw_extra: Value,
+) -> (Arc<Mutex<AppState>>, u64, (u64, u64)) {
+    let (state, _root) = pthread_state(name, "wide", WIDE_STORE_FIXTURE).await;
+    let launch = json!({ "binary": "wide", "stop_at_exit": mode });
+    tool(&state, "launch", launch).await;
+    let store16 = symbol_addr(&state, "store16").await;
+    let watch = json!({ "addr": "gh", "kind": "watch_write", "len": 8 });
+    let mut hw = json!({ "addr": store16 + MOVAPS_LEN, "kind": "hardware" });
+    for (k, v) in hw_extra.as_object().into_iter().flatten() {
+        hw[k] = v.clone();
+    }
+    let ids = if hw_first {
+        let h = set_breakpoint_id(&state, hw).await;
+        (set_breakpoint_id(&state, watch).await, h)
+    } else {
+        let w = set_breakpoint_id(&state, watch).await;
+        (w, set_breakpoint_id(&state, hw).await)
+    };
+    (state, store16, ids)
+}
+
+/// A hardware execute breakpoint on the instruction after a watched store (#607) trips
+/// in the watch's own trap (DR6 names both; the kernel sets RF): one stop per pass that
+/// reports both ids, the lower as `breakpoint_id`, each counting every pass, in either
+/// set order and both stop modes.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn hw_breakpoint_after_a_watched_store_is_one_stop_with_the_watch() {
+    let _serial = crate::tracer::TEST_SERIAL.lock().await;
+    for mode in ["process", "threads"] {
+        for hw_first in [false, true] {
+            let ctx = format!("{mode} hw_first={hw_first}");
+            let name = format!("debug-wide-hw-ret-{mode}-{hw_first}");
+            let (state, store16, (w, hw)) =
+                watch_and_hw_on_ret(&name, mode, hw_first, json!({})).await;
+            let (kind, first, other) = if hw_first {
+                ("hardware_breakpoint", hw, w)
+            } else {
+                ("watchpoint", w, hw)
+            };
+            let stops = wide_stops_to_exit(&state, (w, hw), 6).await;
+            assert_eq!(stops.len(), 6, "{ctx}: {stops:?}");
+            for (s, n) in stops.iter().zip(1u64..) {
+                let r = &s.reason;
+                assert_eq!(r["kind"], kind, "{ctx}: {s:?}");
+                assert_eq!(r["breakpoint_id"], first, "{ctx}: {s:?}");
+                assert_eq!(r["also_hit"], json!([other]), "{ctx}: {s:?}");
+                assert_eq!(r["watches"], Value::Null, "{ctx}: {s:?}");
+                assert_eq!(s.rip, store16 + MOVAPS_LEN, "{ctx}: {s:?}");
+                assert_eq!(s.hits, (n, n), "{ctx}: {s:?}");
+                assert_wide_detail(&r["watch"], (w, 0), n, store16, &ctx);
+            }
+        }
+    }
+}
+
+/// The hardware breakpoint after the store with a false condition (#607): every pass
+/// still stops on the watch alone, and the breakpoint's hit is counted each time.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn hw_breakpoint_after_a_watched_store_with_a_false_condition_still_counts() {
+    let _serial = crate::tracer::TEST_SERIAL.lock().await;
+    for hw_first in [false, true] {
+        let ctx = format!("hw_first={hw_first}");
+        let name = format!("debug-wide-hw-ret-cond-{hw_first}");
+        let cond = json!({ "condition": "rdi == 100" });
+        let (state, store16, (w, hw)) = watch_and_hw_on_ret(&name, "process", hw_first, cond).await;
+        let stops = wide_stops_to_exit(&state, (w, hw), 6).await;
+        assert_eq!(stops.len(), 6, "{ctx}: {stops:?}");
+        for (s, n) in stops.iter().zip(1u64..) {
+            let r = &s.reason;
+            assert_eq!(r["kind"], "watchpoint", "{ctx}: {s:?}");
+            assert_eq!(r["breakpoint_id"], w, "{ctx}: {s:?}");
+            assert_eq!(r["also_hit"], Value::Null, "{ctx}: {s:?}");
+            assert_eq!(s.rip, store16 + MOVAPS_LEN, "{ctx}: {s:?}");
+            assert_eq!(s.hits, (n, n), "{ctx}: {s:?}");
+            assert_wide_detail(&r["watch"], (w, 0), n, store16, &ctx);
+        }
+    }
+}
+
+/// A hardware and a software breakpoint on the `ret` after a watched store (#607): the
+/// watch trap takes both hits, so each pass is one stop naming all three ids, and the
+/// next resume steps off the `ret` without a second stop or count.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn hw_and_sw_breakpoint_after_a_watched_store_count_once_each() {
+    let _serial = crate::tracer::TEST_SERIAL.lock().await;
+    for mode in ["process", "threads"] {
+        let name = format!("debug-wide-hwsw-ret-{mode}");
+        let (state, store16, (w, hw)) = watch_and_hw_on_ret(&name, mode, false, json!({})).await;
+        let sw = json!({ "addr": store16 + MOVAPS_LEN });
+        let sw = set_breakpoint_id(&state, sw).await;
+        // `hits`: the breakpoints'; the watch's own is in its detail.
+        let stops = wide_stops_to_exit(&state, (hw, sw), 6).await;
+        assert_eq!(stops.len(), 6, "{mode}: {stops:?}");
+        for (s, n) in stops.iter().zip(1u64..) {
+            let r = &s.reason;
+            assert_eq!(r["kind"], "watchpoint", "{mode}: {s:?}");
+            assert_eq!(r["breakpoint_id"], w, "{mode}: {s:?}");
+            assert_eq!(r["also_hit"], json!([hw, sw]), "{mode}: {s:?}");
+            assert_eq!(s.rip, store16 + MOVAPS_LEN, "{mode}: {s:?}");
+            assert_eq!(s.hits, (n, n), "{mode}: {s:?}");
+            assert_wide_detail(&r["watch"], (w, 0), n, store16, mode);
+        }
+    }
+}
+
+/// A `step` off a breakpoint on the store onto a hardware breakpoint on the `ret`
+/// (#607 with #596 and #598): the single-step trap names the watch alone (DR6.BS and
+/// its B<n>, no RF), so the step reports the watchpoint and the hardware breakpoint
+/// fires once on the next `continue`; each counts once per pass.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn step_off_a_watched_store_onto_a_hw_breakpoint_is_one_stop() {
+    let _serial = crate::tracer::TEST_SERIAL.lock().await;
+    for mode in ["process", "threads"] {
+        let name = format!("debug-wide-hw-step-{mode}");
+        let (state, store16, (w, hw)) = watch_and_hw_on_ret(&name, mode, false, json!({})).await;
+        let entry = set_breakpoint_id(&state, json!({ "addr": store16 })).await;
+        for n in 1..=6u64 {
+            let stop = cont(&state).await;
+            let r = &stop["stop_reason"];
+            assert_eq!(r["breakpoint_id"], entry, "{mode} pass {n}: {stop}");
+            let step = tool(&state, "step", json!({})).await;
+            let r = &step["stop_reason"];
+            assert_eq!(r["kind"], "watchpoint", "{mode} pass {n}: {step}");
+            assert_eq!(r["breakpoint_id"], w, "{mode} pass {n}: {step}");
+            assert_eq!(r["also_hit"], Value::Null, "{mode} pass {n}: {step}");
+            assert_wide_detail(&r["watch"], (w, 0), n, store16, mode);
+            assert_eq!(
+                hits_of(&state, (w, hw)).await,
+                (n, n - 1),
+                "{mode} pass {n}"
+            );
+            let stop = cont(&state).await;
+            let r = &stop["stop_reason"];
+            assert_eq!(r["kind"], "hardware_breakpoint", "{mode} pass {n}: {stop}");
+            assert_eq!(r["breakpoint_id"], hw, "{mode} pass {n}: {stop}");
+            assert_eq!(hits_of(&state, (w, hw)).await, (n, n), "{mode} pass {n}");
+        }
+        let rest = wide_stops_to_exit(&state, (w, hw), 0).await;
+        assert!(rest.is_empty(), "{mode}: {rest:?}");
+    }
+}
