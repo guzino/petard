@@ -3725,12 +3725,16 @@ impl DebugSession {
         match resolver.resolve_str(q) {
             Ok(addr) => {
                 let loc = resolver.locate(addr);
-                return Ok(serde_json::json!({
+                let mut out = serde_json::json!({
                     "query": q,
                     "addr": addr,
                     "addr_hex": format!("0x{addr:x}"),
-                    "location": loc.map(|l| l.to_json()),
-                }));
+                    "location": loc.as_ref().map(|l| l.to_json()),
+                });
+                if let (None, Some(note)) = (loc, resolver.perf_map_reading()) {
+                    out["note"] = note.into();
+                }
+                return Ok(out);
             }
             // A `file:line` that does not resolve is not a name to search for: say why.
             Err(e) if crate::symbols::split_file_line(q).is_some() => {
@@ -3744,11 +3748,15 @@ impl DebugSession {
             Err(_) => {}
         }
         let matches = resolver.search(q, limit.clamp(1, 200));
-        Ok(serde_json::json!({
+        let mut out = serde_json::json!({
             "query": q,
             "matches": matches,
             "modules": resolver.module_count(),
-        }))
+        });
+        if let Some(note) = resolver.perf_map_reading() {
+            out["note"] = note.into();
+        }
+        Ok(out)
     }
 
     /// `addr_info` (#455): classify any address as module image (section and symbol),
