@@ -6822,3 +6822,74 @@ async fn backtrace_from_plt_stubs_keeps_the_caller() {
         tool(&state, "reset", json!({})).await;
     }
 }
+
+const TICKER_FIXTURE: &str = r#"#include <stdio.h>
+volatile int ticks;
+__attribute__((noinline)) void tick(int i) {
+    ticks += i;
+}
+int main(void) {
+    for (int i = 1; i <= 6; i++) {
+        tick(i);
+    }
+    printf("ticks=%d\n", ticks);
+    return 0;
+}
+"#;
+
+/// Two software breakpoints at one address share one int3 site (#576): the second
+/// must not record the first one's 0xCC as its original byte, removing either keeps
+/// the int3 for the other, and removing both restores the program text.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn two_breakpoints_at_one_address_share_the_original_byte() {
+    let _serial = crate::tracer::TEST_SERIAL.lock().await;
+    let (state, _root) = pthread_state("debug-dup-bp", "ticker", TICKER_FIXTURE).await;
+    let launched = tool(&state, "launch", json!({ "binary": "ticker" })).await;
+    let pid = launched["pid"].as_i64().unwrap();
+    let tick = symbol_addr(&state, "tick").await;
+    let before = raw_target_bytes(pid, tick, 16).expect("read tick");
+    assert_ne!(before[0], 0xCC, "{before:02x?}");
+
+    let a = tool(&state, "set_breakpoint", json!({ "addr": "tick" })).await;
+    let b = tool(&state, "set_breakpoint", json!({ "addr": tick })).await;
+    assert!(a["id"].is_u64() && b["id"].is_u64(), "{a} / {b}");
+    assert_ne!(a["id"], b["id"], "{a} / {b}");
+    assert_eq!(b["shares_site_with"], json!([a["id"]]), "{b}");
+    assert_eq!(
+        raw_target_bytes(pid, tick, 1).expect("read tick"),
+        [0xCC],
+        "one int3 planted"
+    );
+    // `read_memory` shows the program text under the shared int3.
+    let mem = tool(&state, "read_memory", json!({ "addr": tick, "len": 16 })).await;
+    assert_eq!(text(&mem["data_hex"]), hex::encode(&before), "{mem}");
+
+    // The shared site's hits go to the lowest id, and every step-off runs `tick`'s real
+    // first instruction.
+    for hit in 0..3 {
+        let stop = cont(&state).await;
+        let reason = &stop["stop_reason"];
+        assert_eq!(reason["kind"], "breakpoint", "hit {hit}: {stop}");
+        assert_eq!(reason["breakpoint_id"], a["id"], "hit {hit}: {stop}");
+    }
+
+    // Removing one keeps the int3 for the other, which takes the next hit.
+    tool(&state, "remove_breakpoint", json!({ "id": a["id"] })).await;
+    let stop = cont(&state).await;
+    assert_eq!(stop["stop_reason"]["kind"], "breakpoint", "{stop}");
+    assert_eq!(stop["stop_reason"]["breakpoint_id"], b["id"], "{stop}");
+
+    // Removing the last one restores the true program text, not 0xCC.
+    tool(&state, "remove_breakpoint", json!({ "id": b["id"] })).await;
+    assert_eq!(
+        raw_target_bytes(pid, tick, 16).expect("read tick"),
+        before,
+        "original bytes are back"
+    );
+
+    let exit = cont_to_exit(&state).await;
+    assert_eq!(exit["stop_reason"]["kind"], "exited", "{exit}");
+    assert_eq!(exit["stop_reason"]["exit_code"], 0, "{exit}");
+    let out = tool(&state, "read_output", json!({})).await;
+    assert_eq!(out["stdout"]["text"], "ticks=21\n", "{out}");
+}

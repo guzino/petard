@@ -515,6 +515,28 @@ impl TargetSlot {
     fn int3_lifted(&self) -> bool {
         self.vforking.iter().any(|&t| self.tasks.contains(t))
     }
+
+    /// Software breakpoint ids at `addr`, lowest first. They share one int3 site: the
+    /// lowest id takes the hits there, and the int3 stays while any of them does (#576).
+    fn software_ids_at(&self, addr: u64) -> Vec<u64> {
+        let mut ids: Vec<u64> = self
+            .breakpoints
+            .values()
+            .filter(|b| b.addr == addr && b.original.is_some())
+            .map(|b| b.id)
+            .collect();
+        ids.sort_unstable();
+        ids
+    }
+
+    /// The program byte under the int3 a software breakpoint already planted at `addr`.
+    /// A second breakpoint there must not read that int3 as program text (#576).
+    fn planted_original(&self, addr: u64) -> Option<u8> {
+        self.breakpoints
+            .values()
+            .filter(|b| b.addr == addr)
+            .find_map(|b| b.original)
+    }
 }
 
 /// Which PTRACE_EVENT_EXIT stops `continue` reports (#490).
@@ -3124,7 +3146,8 @@ impl DebugSession {
             }
             // Execution breakpoints only: a watchpoint's address is data, not this code.
             if !matches!(bp.kind, BreakpointKind::Watch { .. }) {
-                bp_ids.insert(bp.addr, bp.id);
+                let id = bp_ids.entry(bp.addr).or_insert(bp.id);
+                *id = (*id).min(bp.id);
             }
         }
         let regions = memory::read_regions(pid.as_raw())?;
@@ -3705,8 +3728,17 @@ impl DebugSession {
         let kind = kind.trim().to_ascii_lowercase();
         match kind.as_str() {
             "software" | "soft" | "" => {
-                let mut original = [0u8; 1];
-                read_proc_mem(pid, addr, &mut original).map_err(|e| self.escalate_gone(e))?;
+                // A second breakpoint on one address shares the first one's site: its
+                // int3 is no program text (#576).
+                let sharing = self.active_slot()?.software_ids_at(addr);
+                let original = match self.active_slot()?.planted_original(addr) {
+                    Some(o) => o,
+                    None => {
+                        let mut byte = [0u8; 1];
+                        read_proc_mem(pid, addr, &mut byte).map_err(|e| self.escalate_gone(e))?;
+                        byte[0]
+                    }
+                };
                 // While a vfork child shares the memory, `end_vfork` plants it.
                 if !self.int3_lifted() {
                     write_proc_mem(pid, addr, &[0xCCu8]).map_err(|e| self.escalate_gone(e))?;
@@ -3719,7 +3751,7 @@ impl DebugSession {
                     Breakpoint {
                         id,
                         addr,
-                        original: Some(original[0]),
+                        original: Some(original),
                         hw_slot: None,
                         kind: BreakpointKind::Software,
                         enabled: true,
@@ -3732,12 +3764,21 @@ impl DebugSession {
                     },
                 );
                 self.sync_ir_breakpoints();
-                Ok(serde_json::json!({
+                let mut out = serde_json::json!({
                     "id": id,
                     "addr": addr,
                     "kind": "software",
                     "hw_slot": Value::Null,
-                }))
+                });
+                if !sharing.is_empty() {
+                    out["shares_site_with"] = serde_json::json!(sharing);
+                    out["note"] = format!(
+                        "same address as breakpoint {}: hits there are attributed to the lowest id",
+                        sharing[0]
+                    )
+                    .into();
+                }
+                Ok(out)
             }
             "hardware" | "hw" => {
                 let slot_idx = self.free_hw_slot()?;
@@ -3838,8 +3879,17 @@ impl DebugSession {
             .breakpoints
             .remove(&id)
             .ok_or_else(|| anyhow!("unknown breakpoint id {id}"))?;
-        if slot.pending_rearm.is_some_and(|(bp_id, _)| bp_id == id) {
-            slot.pending_rearm = None;
+        // Another software breakpoint at this address keeps the int3, and the step-off
+        // and any held traps there pass to it (#576).
+        let heir = if bp.original.is_some() {
+            slot.software_ids_at(bp.addr).first().copied()
+        } else {
+            None
+        };
+        if let Some((bp_id, tid)) = slot.pending_rearm {
+            if bp_id == id {
+                slot.pending_rearm = heir.map(|h| (h, tid));
+            }
         }
         if let Some(hw) = bp.hw_slot {
             if (hw as usize) < HW_BREAKPOINT_SLOTS {
@@ -3851,10 +3901,10 @@ impl DebugSession {
                 }
             }
             clear_hw_breakpoint(pid, hw).map_err(|e| self.escalate_gone(e))?;
-        } else if let Some(original) = bp.original {
+        } else if let (Some(original), None) = (bp.original, heir) {
             write_proc_mem(pid, bp.addr, &[original]).map_err(|e| self.escalate_gone(e))?;
         }
-        let rewound = if bp.original.is_some() {
+        let rewound = if bp.original.is_some() && heir.is_none() {
             self.rewind_held_traps(bp.addr)
         } else {
             Vec::new()
@@ -4915,12 +4965,7 @@ impl DebugSession {
         let original = match bp.kind {
             BreakpointKind::Software => {
                 // A second breakpoint on one address: the first one's int3 is no program text.
-                let shared = slot
-                    .breakpoints
-                    .values()
-                    .find(|b| b.addr == addr)
-                    .and_then(|b| b.original);
-                let original = match shared {
+                let original = match slot.planted_original(addr) {
                     Some(o) => o,
                     None => {
                         let mut byte = [0u8; 1];
@@ -5582,13 +5627,15 @@ impl DebugSession {
                     if let Some(rip) = regs.get("rip").and_then(|v| v.as_u64()) {
                         let hit_addr = rip.saturating_sub(1);
                         let hit = self.active_slot_mut().ok().and_then(|slot| {
+                            // Several ids on one site: the lowest takes the hit (#576).
                             slot.breakpoints
                                 .iter_mut()
-                                .find(|(_, b)| {
+                                .filter(|(_, b)| {
                                     b.enabled
                                         && matches!(b.kind, BreakpointKind::Software)
                                         && b.addr == hit_addr
                                 })
+                                .min_by_key(|(id, _)| **id)
                                 .map(|(id, b)| {
                                     b.hit_count += 1;
                                     (*id, b.addr, b.original.unwrap_or(0x90))
