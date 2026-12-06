@@ -522,6 +522,26 @@ impl TargetSlot {
         self.vforking.iter().any(|&t| self.tasks.contains(t))
     }
 
+    /// The task to reach the process's memory through (`process_vm_*`, `/proc/<tid>/mem`
+    /// and `maps`, PTRACE_PEEK/POKE): one in a ptrace stop, the current thread first,
+    /// else a live running one. A leader that ended before the others (`pthread_exit`,
+    /// or killed first by a worker's `exit_group`) stays a zombie without memory until
+    /// the last thread ends (#570), so it cannot be assumed.
+    fn mem_task(&self) -> Pid {
+        let leader = self.pid.as_raw();
+        let mut order = vec![self.tasks.current, leader];
+        order.extend(self.tasks.tids());
+        let in_ptrace_stop = |t: &&i32| {
+            self.tasks.get(**t).is_some_and(|x| x.stopped) && task_state(**t) == Some('t')
+        };
+        let live = |t: &&i32| {
+            self.tasks.get(**t).is_some_and(|x| !x.dying())
+                && !matches!(task_state(**t), None | Some('Z' | 'X'))
+        };
+        let via = order.iter().find(in_ptrace_stop);
+        Pid::from_raw(*via.or_else(|| order.iter().find(live)).unwrap_or(&leader))
+    }
+
     /// Enabled software breakpoint ids at `addr`, lowest first. They share one int3
     /// site (#576): a hit there counts for each, every id's condition and action is
     /// evaluated, the lowest stopping id is reported, and the int3 stays while any id
@@ -826,7 +846,8 @@ impl DebugSession {
         }
         self.active_pid = Some(pid);
         self.switch_hit_log(pid);
-        if let Ok(regions) = memory::read_regions(pid) {
+        let via = self.targets[&pid].mem_task().as_raw();
+        if let Ok(regions) = memory::read_regions(via) {
             self.memory.refresh_regions(pid, regions);
         }
         let process_id = self.sync_ir_process("stopped");
@@ -1858,7 +1879,8 @@ impl DebugSession {
         len: usize,
         op_id: Option<&str>,
     ) -> Result<(serde_json::Value, Vec<u8>, String)> {
-        let pid = self.require_live_pid()?;
+        let via = self.mem_pid()?;
+        let pid = self.require_pid()?;
         if len == 0 || len > 1024 * 1024 {
             bail!("len must be 1..=1048576");
         }
@@ -1868,7 +1890,7 @@ impl DebugSession {
             .map(|t| t.bp_shadow.clone())
             .unwrap_or_default();
         let mut buf = vec![0u8; len];
-        let (holes, masked) = match read_proc_mem(pid, addr, &mut buf) {
+        let (holes, masked) = match read_proc_mem(via, addr, &mut buf) {
             Ok(()) => (
                 Vec::new(),
                 crate::memory::source::mask_breakpoints(addr, &mut buf, &shadow),
@@ -1876,7 +1898,7 @@ impl DebugSession {
             Err(e) => {
                 let regions = snap.map(|t| t.regions).unwrap_or_default();
                 let chunk = crate::memory::source::ProcPtraceSource::read(
-                    pid.as_raw(),
+                    via.as_raw(),
                     addr,
                     len,
                     &regions,
@@ -1919,9 +1941,9 @@ impl DebugSession {
         if len == 0 || len > 1024 * 1024 {
             return None;
         }
-        let pid = self.require_live_pid().ok()?;
+        let via = self.mem_pid().ok()?;
         let mut buf = vec![0u8; len];
-        read_proc_mem(pid, addr, &mut buf).ok()?;
+        read_proc_mem(via, addr, &mut buf).ok()?;
         // Armed int3s are ours, not the target's: record the original bytes, so reverting a
         // patch from this "before" image never writes 0xCC back as program text.
         if let Ok(slot) = self.active_slot() {
@@ -1954,14 +1976,15 @@ impl DebugSession {
         op_id: Option<&str>,
         before_bytes: Option<&[u8]>,
     ) -> Result<(serde_json::Value, Vec<u8>, String)> {
-        let pid = self.require_live_pid()?;
+        let via = self.mem_pid()?;
+        let pid = self.require_pid()?;
         self.refuse_at_exit_stop("write_memory", false)?;
         let data = hex::decode(data_hex).context("data must be hex")?;
         if data.is_empty() || data.len() > 1024 * 1024 {
             bail!("data length must be 1..=1048576");
         }
-        write_proc_mem(pid, addr, &data).map_err(|e| self.escalate_gone(e))?;
-        let rearmed = self.keep_breakpoints_armed(pid, addr, &data)?;
+        write_proc_mem(via, addr, &data).map_err(|e| self.escalate_gone(e))?;
+        let rearmed = self.keep_breakpoints_armed(via, addr, &data)?;
         self.memory.wrote(pid.as_raw(), None);
         let before_digest = before_bytes.map(crate::memory::ledger::sha256_hex);
         let after_digest = crate::memory::ledger::sha256_hex(&data);
@@ -1995,7 +2018,7 @@ impl DebugSession {
     /// each one's original (so removing it restores the patch, not the stale byte) and put
     /// the int3 back unless that breakpoint is the one currently stepped over. Returns the
     /// ids kept armed.
-    fn keep_breakpoints_armed(&mut self, pid: Pid, addr: u64, data: &[u8]) -> Result<Vec<u64>> {
+    fn keep_breakpoints_armed(&mut self, via: Pid, addr: u64, data: &[u8]) -> Result<Vec<u64>> {
         let end = addr.saturating_add(data.len() as u64);
         let slot = self.active_slot_mut()?;
         let stepping = slot.pending_rearm.map(|(id, _)| id);
@@ -2017,7 +2040,7 @@ impl DebugSession {
         }
         if !self.int3_lifted() {
             for at in rewrite {
-                write_proc_mem(pid, at, &[0xCC]).map_err(|e| self.escalate_gone(e))?;
+                write_proc_mem(via, at, &[0xCC]).map_err(|e| self.escalate_gone(e))?;
             }
         }
         if !kept.is_empty() {
@@ -2086,7 +2109,8 @@ impl DebugSession {
     /// assumed. A pop that cannot restore every callee-saved register is refused as
     /// `unsafe_pop` unless `force`. The skipped code does not run.
     pub fn force_return(&mut self, req: &ForceReturn) -> Result<serde_json::Value> {
-        let pid = self.require_live_pid()?;
+        let via = self.mem_pid()?;
+        let pid = self.require_pid()?;
         self.refuse_at_exit_stop("force_return", true)?;
         let tid = self.current_tid()?;
         let raw_tid = tid.as_raw();
@@ -2112,7 +2136,7 @@ impl DebugSession {
                 Some(_) => {}
             }
         }
-        if let Some(features) = shadow_stack_features(pid, raw_tid) {
+        if let Some(features) = shadow_stack_features(raw_tid) {
             bail!(
                 "thread {raw_tid} runs with a user shadow stack (x86_Thread_features: {features}): \
                  popping a frame without ret would fault at the caller's next ret"
@@ -2124,7 +2148,7 @@ impl DebugSession {
         let resolver = self.resolver()?;
         let read_u64 = |addr: u64| -> Option<u64> {
             let mut b = [0u8; 8];
-            read_proc_mem(pid, addr, &mut b).ok()?;
+            read_proc_mem(via, addr, &mut b).ok()?;
             Some(u64::from_le_bytes(b))
         };
         let mut pop = plan_frame_pop(&resolver, &read_u64, &regs, req.frame)
@@ -2199,7 +2223,7 @@ impl DebugSession {
         if let Some((bp_id, addr)) = replant {
             // While a vfork child shares the memory, `end_vfork` plants it.
             if !self.int3_lifted() {
-                write_proc_mem(pid, addr, &[0xCCu8]).map_err(|e| self.escalate_gone(e))?;
+                write_proc_mem(via, addr, &[0xCCu8]).map_err(|e| self.escalate_gone(e))?;
             }
             self.sync_ir_breakpoints();
             rearmed = Some(bp_id);
@@ -2471,16 +2495,16 @@ impl DebugSession {
     /// Target code at `[addr, addr + len)` up to the first unreadable byte, with planted
     /// int3s read back as the original bytes.
     fn read_code_unpatched(&mut self, addr: u64, len: usize) -> Result<Vec<u8>> {
-        let pid = self.require_live_pid()?;
+        let via = self.mem_pid()?;
         let shadow: BTreeMap<u64, u8> = self
             .active_slot()?
             .breakpoints
             .values()
             .filter_map(|bp| Some((bp.addr, bp.original?)))
             .collect();
-        let regions = memory::read_regions(pid.as_raw())?;
+        let regions = memory::read_regions(via.as_raw())?;
         let chunk = crate::memory::source::ProcPtraceSource::read(
-            pid.as_raw(),
+            via.as_raw(),
             addr,
             len,
             &regions,
@@ -3109,7 +3133,7 @@ impl DebugSession {
     /// Data watchpoint in a free DR slot. x86 traps after the access, so the stop's
     /// pc is the instruction after the one that touched the address.
     fn set_watchpoint(&mut self, addr: u64, rw: WatchRw, len: u8) -> Result<serde_json::Value> {
-        let pid = self.require_live_pid()?;
+        let via = self.mem_pid()?;
         let rw_len = dr7_rw_len(Some((rw, len)))?;
         if !addr.is_multiple_of(u64::from(len)) {
             bail!(
@@ -3118,14 +3142,14 @@ impl DebugSession {
             );
         }
         let slot_idx = self.free_hw_slot()?;
-        install_hw_slot(pid, slot_idx as u8, addr, rw_len).map_err(|e| self.escalate_gone(e))?;
+        install_hw_slot(via, slot_idx as u8, addr, rw_len).map_err(|e| self.escalate_gone(e))?;
         for tid in self.active_slot()?.tasks.tids() {
-            if tid != pid.as_raw() {
+            if tid != via.as_raw() {
                 let _ = install_hw_slot(Pid::from_raw(tid), slot_idx as u8, addr, rw_len);
             }
         }
         let mut current = vec![0u8; len as usize];
-        let current = read_proc_mem(pid, addr, &mut current)
+        let current = read_proc_mem(via, addr, &mut current)
             .ok()
             .map(|()| current);
         let kind = BreakpointKind::Watch { rw, len };
@@ -3170,9 +3194,10 @@ impl DebugSession {
     fn regions_and_resolver(&mut self) -> Result<(Vec<memory::MemRegion>, Resolver)> {
         let slot = self.active_slot()?;
         let pid = slot.pid.as_raw();
+        let via = slot.mem_task().as_raw();
         let binary = slot.binary.clone();
-        let regions = memory::read_regions(pid)?;
-        let resolver = self.symbols.resolver(pid, &regions, binary.as_deref());
+        let regions = memory::read_regions(via)?;
+        let resolver = self.symbols.resolver(pid, via, &regions, binary.as_deref());
         Ok((regions, resolver))
     }
 
@@ -3262,6 +3287,7 @@ impl DebugSession {
         resolver: &Resolver,
     ) -> Result<memory::classify::AddrClass> {
         let slot = self.active_slot()?;
+        let via = slot.mem_task();
         let stacks: Vec<memory::classify::ThreadStack> = slot
             .tasks
             .tids()
@@ -3269,8 +3295,8 @@ impl DebugSession {
             .filter_map(|tid| {
                 let regs = get_user_regs(Pid::from_raw(tid)).ok()?;
                 let tcb = regs.get("fs_base").and_then(Value::as_u64).unwrap_or(0);
-                let glibc = glibc_tcb(slot.pid, tcb);
-                let tls = glibc.then(|| static_tls_start(slot.pid, tcb)).flatten();
+                let glibc = glibc_tcb(via, tcb);
+                let tls = glibc.then(|| static_tls_start(via, tcb)).flatten();
                 Some(memory::classify::ThreadStack {
                     tid,
                     sp: regs.get("rsp")?.as_u64()?,
@@ -3282,9 +3308,8 @@ impl DebugSession {
             .collect();
         let threads = memory::classify::Threads {
             stacks: &stacks,
-            stack_cap: stack_rlimit(slot.pid.as_raw())
-                .unwrap_or(memory::classify::DEFAULT_STACK_CAP),
-            tcb_size: tcb_size(slot.pid, resolver),
+            stack_cap: stack_rlimit(via.as_raw()).unwrap_or(memory::classify::DEFAULT_STACK_CAP),
+            tcb_size: tcb_size(via, resolver),
             main: slot.pid.as_raw(),
         };
         Ok(memory::classify::classify(
@@ -3308,7 +3333,8 @@ impl DebugSession {
     ) -> Result<serde_json::Value> {
         const MAX_INSNS: usize = 512;
         const MAX_BYTES: usize = 8192;
-        let pid = self.require_live_pid()?;
+        let via = self.mem_pid()?;
+        let pid = self.require_pid()?;
         let slot = self.active_slot()?;
         let mut shadow = std::collections::BTreeMap::new();
         let mut bp_ids = HashMap::new();
@@ -3322,7 +3348,7 @@ impl DebugSession {
                 *id = (*id).min(bp.id);
             }
         }
-        let regions = memory::read_regions(pid.as_raw())?;
+        let regions = memory::read_regions(via.as_raw())?;
         let pc = self
             .current_tid()
             .ok()
@@ -3330,7 +3356,7 @@ impl DebugSession {
             .and_then(|r| r.get("rip").and_then(Value::as_u64));
         let addr = match (addr, pc) {
             (Some(a), _) => a,
-            (None, Some(pc)) => self.lead_in_before_pc(pid, pc, &regions, &shadow)?,
+            (None, Some(pc)) => self.lead_in_before_pc(via, pc, &regions, &shadow)?,
             (None, None) => bail!("no current pc to disassemble at; pass addr"),
         };
         let (max, window) = match byte_len {
@@ -3343,7 +3369,7 @@ impl DebugSession {
         // Never past the top of the address space.
         let window = window.min((u64::MAX - addr).max(1) as usize);
         let chunk = crate::memory::source::ProcPtraceSource::read(
-            pid.as_raw(),
+            via.as_raw(),
             addr,
             window,
             &regions,
@@ -3441,7 +3467,7 @@ impl DebugSession {
     /// symbol does not land on `pc`.
     fn lead_in_before_pc(
         &mut self,
-        pid: Pid,
+        via: Pid,
         pc: u64,
         regions: &[memory::MemRegion],
         shadow: &std::collections::BTreeMap<u64, u8>,
@@ -3458,7 +3484,7 @@ impl DebugSession {
         };
         let start = pc - offset;
         let chunk = crate::memory::source::ProcPtraceSource::read(
-            pid.as_raw(),
+            via.as_raw(),
             start,
             offset as usize,
             regions,
@@ -3484,7 +3510,8 @@ impl DebugSession {
     /// so a deep stack fits the model's tool-result cap (#310); `detail` returns the full
     /// per-frame fields (pc, sp, symbol, file, line, unwind method) instead.
     pub fn backtrace(&mut self, max_frames: usize, detail: bool) -> Result<serde_json::Value> {
-        let pid = self.require_live_pid()?;
+        let via = self.mem_pid()?;
+        let pid = self.require_pid()?;
         let tid = self.current_tid()?;
         let regs = get_user_regs(tid).map_err(|e| self.escalate_gone(e))?;
         let reg = |k: &str| regs.get(k).and_then(Value::as_u64).unwrap_or(0);
@@ -3492,7 +3519,7 @@ impl DebugSession {
         let resolver = self.resolver()?;
         let read_u64 = |addr: u64| -> Option<u64> {
             let mut b = [0u8; 8];
-            read_proc_mem(pid, addr, &mut b).ok()?;
+            read_proc_mem(via, addr, &mut b).ok()?;
             Some(u64::from_le_bytes(b))
         };
         let mut frames = Vec::new();
@@ -3558,7 +3585,7 @@ impl DebugSession {
         names: &[String],
         detail: bool,
     ) -> Result<serde_json::Value> {
-        let pid = self.require_live_pid()?;
+        let via = self.mem_pid()?;
         let tid = self.current_tid()?;
         let regs = get_user_regs(tid).map_err(|e| self.escalate_gone(e))?;
         let reg = |k: &str| regs.get(k).and_then(Value::as_u64);
@@ -3570,7 +3597,7 @@ impl DebugSession {
         let resolver = self.resolver()?;
         let read_u64 = |addr: u64| -> Option<u64> {
             let mut b = [0u8; 8];
-            read_proc_mem(pid, addr, &mut b).ok()?;
+            read_proc_mem(via, addr, &mut b).ok()?;
             Some(u64::from_le_bytes(b))
         };
         // Same numbering limit as `backtrace`.
@@ -3713,7 +3740,7 @@ impl DebugSession {
                     };
                     v.kind?;
                     let mut buf = vec![0u8; n as usize];
-                    read_proc_mem(pid, at, &mut buf).ok()?;
+                    read_proc_mem(via, at, &mut buf).ok()?;
                     let mut word = [0u8; 8];
                     word[..buf.len()].copy_from_slice(&buf);
                     Some(u64::from_le_bytes(word))
@@ -3896,7 +3923,7 @@ impl DebugSession {
 
     /// `kind` is `software` (int3) or `hardware` (DR0..DR3, max 4).
     pub fn set_breakpoint_kind(&mut self, addr: u64, kind: &str) -> Result<serde_json::Value> {
-        let pid = self.require_live_pid()?;
+        let via = self.mem_pid()?;
         let kind = kind.trim().to_ascii_lowercase();
         match kind.as_str() {
             "software" | "soft" | "" => {
@@ -3907,13 +3934,13 @@ impl DebugSession {
                     Some(o) => o,
                     None => {
                         let mut byte = [0u8; 1];
-                        read_proc_mem(pid, addr, &mut byte).map_err(|e| self.escalate_gone(e))?;
+                        read_proc_mem(via, addr, &mut byte).map_err(|e| self.escalate_gone(e))?;
                         byte[0]
                     }
                 };
                 // While a vfork child shares the memory, `end_vfork` plants it.
                 if !self.int3_lifted() {
-                    write_proc_mem(pid, addr, &[0xCCu8]).map_err(|e| self.escalate_gone(e))?;
+                    write_proc_mem(via, addr, &[0xCCu8]).map_err(|e| self.escalate_gone(e))?;
                 }
                 let slot = self.active_slot_mut()?;
                 let id = slot.next_bp_id;
@@ -3954,10 +3981,10 @@ impl DebugSession {
             }
             "hardware" | "hw" => {
                 let slot_idx = self.free_hw_slot()?;
-                install_hw_breakpoint(pid, slot_idx as u8, addr)
+                install_hw_breakpoint(via, slot_idx as u8, addr)
                     .map_err(|e| self.escalate_gone(e))?;
                 for tid in self.active_slot()?.tasks.tids() {
-                    if tid != pid.as_raw() {
+                    if tid != via.as_raw() {
                         let _ = install_hw_breakpoint(Pid::from_raw(tid), slot_idx as u8, addr);
                     }
                 }
@@ -4045,7 +4072,7 @@ impl DebugSession {
     }
 
     pub fn remove_breakpoint(&mut self, id: u64) -> Result<serde_json::Value> {
-        let pid = self.require_live_pid()?;
+        let via = self.mem_pid()?;
         let slot = self.active_slot_mut()?;
         let bp = slot
             .breakpoints
@@ -4068,13 +4095,13 @@ impl DebugSession {
                 slot.hw_slots[hw as usize] = None;
             }
             for tid in slot.tasks.tids() {
-                if tid != pid.as_raw() {
+                if tid != via.as_raw() {
                     let _ = clear_hw_breakpoint(Pid::from_raw(tid), hw);
                 }
             }
-            clear_hw_breakpoint(pid, hw).map_err(|e| self.escalate_gone(e))?;
+            clear_hw_breakpoint(via, hw).map_err(|e| self.escalate_gone(e))?;
         } else if let (Some(original), None) = (bp.original, heir) {
-            write_proc_mem(pid, bp.addr, &[original]).map_err(|e| self.escalate_gone(e))?;
+            write_proc_mem(via, bp.addr, &[original]).map_err(|e| self.escalate_gone(e))?;
         }
         let rewound = if bp.original.is_some() && heir.is_none() {
             self.rewind_held_traps(bp.addr)
@@ -4169,8 +4196,9 @@ impl DebugSession {
     }
 
     pub fn maps(&mut self) -> Result<Vec<MapEntry>> {
-        let pid = self.require_live_pid()?.as_raw();
-        let regions = memory::read_regions(pid).map_err(|e| self.escalate_gone(e))?;
+        let via = self.mem_pid()?.as_raw();
+        let pid = self.require_pid()?.as_raw();
+        let regions = memory::read_regions(via).map_err(|e| self.escalate_gone(e))?;
         let maps = regions.iter().map(MapEntry::from).collect();
         self.memory.refresh_regions(pid, regions);
         Ok(maps)
@@ -4186,8 +4214,9 @@ impl DebugSession {
 
     /// JIT / dynamic-language hints from the binary path, maps and loaded symbols.
     pub fn runtime_info(&mut self) -> Result<serde_json::Value> {
-        let pid = self.require_live_pid()?;
-        let maps = parse_maps(pid.as_raw()).map_err(|e| self.escalate_gone(e))?;
+        let via = self.mem_pid()?;
+        let pid = self.require_pid()?;
+        let maps = parse_maps(via.as_raw()).map_err(|e| self.escalate_gone(e))?;
         let binary = self
             .active_slot()
             .ok()
@@ -4195,7 +4224,7 @@ impl DebugSession {
             .unwrap_or_default();
         let resolver = self.resolver().ok();
         let has_symbol = |name: &str| resolver.as_ref().is_some_and(|r| r.has_symbol(name));
-        let go_build = go_build_info(&format!("/proc/{}/exe", pid.as_raw()));
+        let go_build = go_build_info(&format!("/proc/{}/exe", via.as_raw()));
         let (hints, evidence) = runtime_language_hints(
             &binary,
             &maps,
@@ -4206,7 +4235,7 @@ impl DebugSession {
             resolver
                 .as_ref()
                 .and_then(|r| r.resolve_str("runtime.buildVersion").ok())
-                .and_then(|addr| read_go_version(pid, addr))
+                .and_then(|addr| read_go_version(via, addr))
                 .or_else(|| go_build.and_then(|g| g.version))
         } else {
             None
@@ -4272,12 +4301,12 @@ impl DebugSession {
     }
 
     pub fn evaluate(&mut self, expr: &str) -> Result<serde_json::Value> {
-        self.require_live_pid()?;
-        let pid = self.current_tid()?;
-        let regs = get_user_regs(pid).map_err(|e| self.escalate_gone(e))?;
+        let via = self.mem_pid()?;
+        let tid = self.current_tid()?;
+        let regs = get_user_regs(tid).map_err(|e| self.escalate_gone(e))?;
         crate::eval::evaluate_expr(expr, &regs, |addr, len| {
             let mut buf = vec![0u8; len];
-            read_proc_mem(pid, addr, &mut buf)?;
+            read_proc_mem(via, addr, &mut buf)?;
             Ok(buf)
         })
     }
@@ -4301,6 +4330,13 @@ impl DebugSession {
 
     fn require_pid(&self) -> Result<Pid> {
         Ok(self.active_slot()?.pid)
+    }
+
+    /// The live target's task to read and write its memory through
+    /// (`TargetSlot::mem_task`).
+    fn mem_pid(&mut self) -> Result<Pid> {
+        self.require_live_pid()?;
+        Ok(self.active_slot()?.mem_task())
     }
 
     fn require_live_pid(&mut self) -> Result<Pid> {
@@ -4462,7 +4498,11 @@ impl DebugSession {
     }
 
     fn mem_stopped(&self, pid: i32, reason: &str) {
-        let regions = memory::read_regions(pid).ok();
+        let via = self
+            .targets
+            .get(&pid)
+            .map_or(pid, |s| s.mem_task().as_raw());
+        let regions = memory::read_regions(via).ok();
         let regs = get_user_regs(Pid::from_raw(pid)).ok().map(|r| (pid, r));
         self.memory.stopped(pid, reason, regions, regs);
     }
@@ -4508,17 +4548,17 @@ impl DebugSession {
 
     fn apply_all_breakpoints(&self) -> Result<()> {
         let slot = self.active_slot()?;
-        let pid = slot.pid;
+        let via = slot.mem_task();
         let lifted = slot.int3_lifted();
         for bp in slot.breakpoints.values() {
             if bp.enabled && !lifted && matches!(bp.kind, BreakpointKind::Software) {
-                write_proc_mem(pid, bp.addr, &[0xCCu8])?;
+                write_proc_mem(via, bp.addr, &[0xCCu8])?;
             }
         }
         // DR slots are per thread.
-        install_hw_all(pid, slot)?;
+        install_hw_all(via, slot)?;
         for tid in slot.tasks.tids() {
-            if tid != pid.as_raw() {
+            if tid != via.as_raw() {
                 let _ = install_hw_all(Pid::from_raw(tid), slot);
             }
         }
@@ -4529,16 +4569,16 @@ impl DebugSession {
         let regs = get_user_regs(tid)?;
         let rip = regs.get("rip").and_then(|v| v.as_u64()).unwrap_or(u64::MAX);
         let slot = self.active_slot()?;
-        let pid = slot.pid;
+        let via = slot.mem_task();
         for bp in slot.breakpoints.values() {
             if !bp.enabled || !matches!(bp.kind, BreakpointKind::Software) {
                 continue;
             }
             let original = bp.original.unwrap_or(0x90);
             if bp.addr == rip {
-                write_proc_mem(pid, bp.addr, &[original])?;
+                write_proc_mem(via, bp.addr, &[original])?;
             } else if !slot.int3_lifted() {
-                write_proc_mem(pid, bp.addr, &[0xCCu8])?;
+                write_proc_mem(via, bp.addr, &[0xCCu8])?;
             }
         }
         Ok(())
@@ -4568,11 +4608,12 @@ impl DebugSession {
                 .ok_or_else(|| anyhow!("pending_rearm id {bp_id} is not a software breakpoint"))?;
             (bp.addr, original)
         };
-        write_proc_mem(pid, addr, &[original]).map_err(|e| self.escalate_gone(e))?;
+        let via = self.active_slot()?.mem_task();
+        write_proc_mem(via, addr, &[original]).map_err(|e| self.escalate_gone(e))?;
         if !self.active_slot()?.tasks.contains(tid) {
             // The thread that hit it is gone; just re-plant.
             if !self.int3_lifted() {
-                write_proc_mem(pid, addr, &[0xCCu8]).map_err(|e| self.escalate_gone(e))?;
+                write_proc_mem(via, addr, &[0xCCu8]).map_err(|e| self.escalate_gone(e))?;
             }
             return Ok(None);
         }
@@ -4677,19 +4718,10 @@ impl DebugSession {
             status,
             WaitStatus::PtraceEvent(_, _, libc::PTRACE_EVENT_EXIT)
         );
-        // A leader the step-off saw end alone is a zombie without memory: write through
-        // a thread that is still stopped.
-        let via = match self.active_slot()?.tasks.get(pid.as_raw()) {
-            _ if exit_stop => Pid::from_raw(tid),
-            Some(leader) if leader.dying() => {
-                let tasks = &self.active_slot()?.tasks;
-                let stopped = tasks
-                    .tids()
-                    .into_iter()
-                    .find(|t| tasks.get(*t).is_some_and(|x| x.stopped));
-                stopped.map_or(pid, Pid::from_raw)
-            }
-            _ => pid,
+        let via = if exit_stop {
+            Pid::from_raw(tid)
+        } else {
+            self.active_slot()?.mem_task()
         };
         if let Ok(slot) = self.active_slot_mut() {
             let lifted = slot.int3_lifted();
@@ -4798,7 +4830,7 @@ impl DebugSession {
                 .is_some();
         // While a vfork child shares the memory, `end_vfork` plants it.
         if rearm && !slot.int3_lifted() {
-            write_proc_mem(pid, addr, &[0xCCu8]).map_err(|e| self.escalate_gone(e))?;
+            write_proc_mem(slot.mem_task(), addr, &[0xCCu8]).map_err(|e| self.escalate_gone(e))?;
         }
         self.sync_ir_breakpoints();
         self.report_task_stop(tid, status).map(Some)
@@ -6071,9 +6103,10 @@ fn task_state(tid: i32) -> Option<char> {
 }
 
 fn restore_slot_originals(slot: &TargetSlot) {
+    let via = slot.mem_task();
     for bp in slot.breakpoints.values() {
         if let Some(original) = bp.original {
-            let _ = write_proc_mem(slot.pid, bp.addr, &[original]);
+            let _ = write_proc_mem(via, bp.addr, &[original]);
         }
         if let Some(hw) = bp.hw_slot {
             for tid in slot.tasks.tids() {
@@ -7865,8 +7898,8 @@ fn return_type_issue(
 }
 
 /// The thread's `x86_Thread_features` when they include a user shadow stack (CET `shstk`).
-fn shadow_stack_features(pid: Pid, tid: i32) -> Option<String> {
-    let status = fs::read_to_string(format!("/proc/{}/task/{tid}/status", pid.as_raw())).ok()?;
+fn shadow_stack_features(tid: i32) -> Option<String> {
+    let status = fs::read_to_string(format!("/proc/{tid}/status")).ok()?;
     let features = status
         .lines()
         .find_map(|l| l.strip_prefix("x86_Thread_features:"))?
