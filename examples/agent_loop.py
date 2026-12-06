@@ -125,8 +125,8 @@ def main() -> int:
         ) == bp.get("id"):
             # Same BP immediately again == re-trap bug.
             raise SystemExit("soft-BP continue re-trapped at same breakpoint")
-        if kind not in ("exited", "signaled", "signal", "step"):
-            print(f"note: stop_reason.kind={kind!r} (expected exited for hello)")
+        if kind not in ("exiting", "exited", "signaled", "signal", "step"):
+            print(f"note: stop_reason.kind={kind!r} (expected exiting for hello)")
 
         # Relaunch without container restart (session cleared on exit).
         relaunched = client.tool(

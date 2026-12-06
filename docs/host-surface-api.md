@@ -657,7 +657,7 @@ Contract fixtures for every body and event below live in `crates/ui/fixtures/mem
 
 `200 {"schema": 1, "sandbox_backend": "docker", "targets": [{"target_id": "pid:40", "pid": 40, "program": "memfixture", "state": "stopped", "epoch": 0, "write_seq": 0, "stop_reason": "launch", "exit_code": null, "regions_total": 15, "regions_hash": "f96d5d2361cfd2ab", "breakpoints": 1}]}`
 
-`stop_reason` is the kind of the last stop (`launch`, `attach`, `breakpoint`, `hardware_breakpoint`, `step`, `signal`, `interrupted`) or why the target is gone (`exited`, `signaled`, `reset`, `detached`, `gone`).
+`stop_reason` is the kind of the last stop (`launch`, `attach`, `breakpoint`, `hardware_breakpoint`, `step`, `signal`, `interrupted`, `exiting`, `thread_exiting`) or why the target is gone (`exited`, `signaled`, `reset`, `detached`, `gone`).
 
 ### `GET /api/memory/maps?target=pid:N&cursor=&limit=&q=&group=&since_hash=`
 

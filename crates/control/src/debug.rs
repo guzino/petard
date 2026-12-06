@@ -461,6 +461,13 @@ struct TargetSlot {
     output: Option<Arc<OutputCapture>>,
     /// Environment variables `launch` set or changed (sanitizer defaults, #473).
     env_defaults: BTreeMap<String, String>,
+    stop_at_exit: StopAtExit,
+    /// Exit status, tid and pc recorded at the `exiting` stop (#490), kept on the IR
+    /// process node through `exited`.
+    final_state: Option<Value>,
+    /// The exit stop that ends the process has been picked (reported or held): any
+    /// later exit stop is one thread's (#490).
+    process_exit_claimed: bool,
     /// `ADDR_NO_RANDOMIZE` in the target's persona at launch/attach (#496).
     aslr_disabled: Option<bool>,
     /// `force_return` calls on this target (#481), kept on the IR process node as evidence.
@@ -474,6 +481,47 @@ impl TargetSlot {
     /// True while a live thread waits on a vfork child that shares the memory.
     fn int3_lifted(&self) -> bool {
         self.vforking.iter().any(|&t| self.tasks.contains(t))
+    }
+}
+
+/// Which PTRACE_EVENT_EXIT stops `continue` reports (#490).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StopAtExit {
+    /// One stop when the whole process ends: `exit_group` (and so `exit()`), a fatal
+    /// signal, or the last thread leaving. A thread that ends alone (`pthread_exit`,
+    /// the leader's too) or is killed by another thread's `exit_group` or `execve` does
+    /// not stop.
+    Process,
+    /// The process stop plus one `thread_exiting` stop per thread that ends by itself
+    /// (`pthread_exit`) or by the fatal signal that ends the process.
+    Threads,
+    Never,
+}
+
+impl StopAtExit {
+    pub fn parse(value: Option<&str>, default: StopAtExit) -> Result<StopAtExit> {
+        match value {
+            None => Ok(default),
+            Some("process") => Ok(StopAtExit::Process),
+            Some("threads") => Ok(StopAtExit::Threads),
+            Some("never") => Ok(StopAtExit::Never),
+            Some(other) => bail!("stop_at_exit must be process, threads or never, not {other:?}"),
+        }
+    }
+
+    pub fn name(self) -> &'static str {
+        match self {
+            StopAtExit::Process => "process",
+            StopAtExit::Threads => "threads",
+            StopAtExit::Never => "never",
+        }
+    }
+
+    fn ptrace_options(self, base: ptrace::Options) -> ptrace::Options {
+        match self {
+            StopAtExit::Never => base,
+            _ => base | ptrace::Options::PTRACE_O_TRACEEXIT,
+        }
     }
 }
 
@@ -832,6 +880,7 @@ impl DebugSession {
         env: &HashMap<String, String>,
         cwd: Option<&Path>,
         aslr: bool,
+        stop_at_exit: StopAtExit,
     ) -> Result<serde_json::Value> {
         // Phase 3: allow multiple live targets; new launch becomes active.
         self.sweep_dead_targets();
@@ -892,13 +941,15 @@ impl DebugSession {
         }
         ptrace::setoptions(
             child,
-            ptrace::Options::PTRACE_O_TRACEEXEC
-                | ptrace::Options::PTRACE_O_EXITKILL
-                | ptrace::Options::PTRACE_O_TRACESYSGOOD
-                | ptrace::Options::PTRACE_O_TRACECLONE
-                | ptrace::Options::PTRACE_O_TRACEFORK
-                | ptrace::Options::PTRACE_O_TRACEVFORK
-                | ptrace::Options::PTRACE_O_TRACEVFORKDONE,
+            stop_at_exit.ptrace_options(
+                ptrace::Options::PTRACE_O_TRACEEXEC
+                    | ptrace::Options::PTRACE_O_EXITKILL
+                    | ptrace::Options::PTRACE_O_TRACESYSGOOD
+                    | ptrace::Options::PTRACE_O_TRACECLONE
+                    | ptrace::Options::PTRACE_O_TRACEFORK
+                    | ptrace::Options::PTRACE_O_TRACEVFORK
+                    | ptrace::Options::PTRACE_O_TRACEVFORKDONE,
+            ),
         )
         .context("setoptions")?;
 
@@ -923,6 +974,9 @@ impl DebugSession {
                 timeout_stop_unanswered: false,
                 output: Some(Arc::clone(&output)),
                 env_defaults: env_defaults.clone(),
+                stop_at_exit,
+                final_state: None,
+                process_exit_claimed: false,
                 aslr_disabled,
                 forced_returns: Vec::new(),
                 signal_events: Vec::new(),
@@ -944,6 +998,7 @@ impl DebugSession {
             "active_pid": raw,
             "target_count": self.targets.len(),
             "env_defaults": env_defaults,
+            "stop_at_exit": stop_at_exit.name(),
             "auxv_random": self.auxv_random(child),
             "env_digest": launch_env::env_digest(raw),
         });
@@ -960,7 +1015,7 @@ impl DebugSession {
         Ok(result)
     }
 
-    pub fn attach(&mut self, pid: i32) -> Result<serde_json::Value> {
+    pub fn attach(&mut self, pid: i32, stop_at_exit: StopAtExit) -> Result<serde_json::Value> {
         self.sweep_dead_targets();
         if self.targets.contains_key(&pid) {
             bail!("pid {pid} already in session; call select_target");
@@ -976,8 +1031,7 @@ impl DebugSession {
         ) {
             bail!("target exited during attach: {status:?}");
         }
-        ptrace::setoptions(
-            child,
+        let options = stop_at_exit.ptrace_options(
             ptrace::Options::PTRACE_O_TRACEEXEC
                 | ptrace::Options::PTRACE_O_EXITKILL
                 | ptrace::Options::PTRACE_O_TRACESYSGOOD
@@ -985,8 +1039,8 @@ impl DebugSession {
                 | ptrace::Options::PTRACE_O_TRACEFORK
                 | ptrace::Options::PTRACE_O_TRACEVFORK
                 | ptrace::Options::PTRACE_O_TRACEVFORKDONE,
-        )
-        .ok();
+        );
+        ptrace::setoptions(child, options).ok();
         // Attach the process's other threads too, or they would run untraced and die
         // on the first int3 they meet.
         let mut tasks = Tasks::new(pid);
@@ -997,16 +1051,7 @@ impl DebugSession {
             let t = Pid::from_raw(tid);
             if ptrace::attach(t).is_ok() {
                 let _ = waitpid(t, Some(WaitPidFlag::__WALL));
-                let _ = ptrace::setoptions(
-                    t,
-                    ptrace::Options::PTRACE_O_TRACEEXEC
-                        | ptrace::Options::PTRACE_O_EXITKILL
-                        | ptrace::Options::PTRACE_O_TRACESYSGOOD
-                        | ptrace::Options::PTRACE_O_TRACECLONE
-                        | ptrace::Options::PTRACE_O_TRACEFORK
-                        | ptrace::Options::PTRACE_O_TRACEVFORK
-                        | ptrace::Options::PTRACE_O_TRACEVFORKDONE,
-                );
+                let _ = ptrace::setoptions(t, options);
                 tasks.add_stopped(tid);
             }
         }
@@ -1032,6 +1077,9 @@ impl DebugSession {
                 timeout_stop_unanswered: false,
                 output: None,
                 env_defaults: BTreeMap::new(),
+                stop_at_exit,
+                final_state: None,
+                process_exit_claimed: false,
                 aslr_disabled,
                 forced_returns: Vec::new(),
                 signal_events: Vec::new(),
@@ -1049,6 +1097,7 @@ impl DebugSession {
             "ok": true,
             "pid": pid,
             "active_pid": pid,
+            "stop_at_exit": stop_at_exit.name(),
             "aslr_disabled": aslr_disabled,
         }))
     }
@@ -1073,7 +1122,7 @@ impl DebugSession {
                     return Ok(serde_json::json!({ "ok": true, "active_pid": self.active_pid }));
                 }
                 if let Some(slot) = self.targets.get_mut(&pid) {
-                    still_running = slot.tasks.running();
+                    still_running = slot.tasks.stoppable();
                     slot.timeout_stop_unanswered = false;
                 }
             }
@@ -1137,8 +1186,10 @@ impl DebugSession {
                 .get(&pid)
                 .map(|s| s.tasks.tids().into_iter().filter(|t| *t != pid).collect())
                 .unwrap_or_default();
+            // A process already exiting (parked at its `exiting` stop, #490) drops this
+            // SIGKILL: its tasks only end once resumed, which `reap_killed` does. The
+            // leader's death is only reported once every traced thread is reaped.
             let _ = nix::sys::signal::kill(p, Signal::SIGKILL);
-            // The leader's death is only reported once every traced thread is reaped.
             for tid in others {
                 reap_killed(Pid::from_raw(tid));
             }
@@ -1267,7 +1318,7 @@ impl DebugSession {
         let (threads, unstopped) = match self.active_slot_mut() {
             Ok(slot) => {
                 slot.tasks.current = tid;
-                (slot.tasks.len(), slot.tasks.running())
+                (slot.tasks.len(), slot.tasks.stoppable())
             }
             Err(_) => (1, Vec::new()),
         };
@@ -1393,6 +1444,7 @@ impl DebugSession {
             let (tid, status, interrupted) = match stop {
                 TaskStop::Gone(status) => break self.process_gone_reason(status),
                 TaskStop::Interrupted(tid) => (tid, None, true),
+                TaskStop::Exiting(tid) => (tid, None, false),
                 TaskStop::Stopped(tid, status) => (tid, Some(status), false),
             };
             let timed_out = interrupted && timeout_sigstop_sent;
@@ -1416,7 +1468,10 @@ impl DebugSession {
                     ..Default::default()
                 };
             }
-            break self.report_task_stop(tid, status.expect("stopped status"))?;
+            break match status {
+                Some(status) => self.report_task_stop(tid, status)?,
+                None => self.report_exiting(tid)?,
+            };
         };
         Ok(reason)
     }
@@ -1446,6 +1501,19 @@ impl DebugSession {
             if self.active_pid.is_some() {
                 self.sync_ir_process("stopped");
             }
+            let reason = self.annotate_stop(reason, pid.as_raw());
+            return Ok(serde_json::json!({ "stop_reason": reason }));
+        }
+        // At the process's exit stop, or the leader's own: stepping would wait forever,
+        // because the leader's end is only reported once every other (stopped) thread
+        // is reaped. Finish the exit as `continue` does instead.
+        let exiting = self
+            .active_slot()?
+            .tasks
+            .get(tid)
+            .is_some_and(|t| t.exiting && (t.group_exit || tid == pid.as_raw()));
+        if exiting {
+            let reason = self.cont_inner(None)?;
             let reason = self.annotate_stop(reason, pid.as_raw());
             return Ok(serde_json::json!({ "stop_reason": reason }));
         }
@@ -4005,24 +4073,26 @@ impl DebugSession {
     }
 
     /// Upsert the IR process node for `pid`, keeping what `launch` recorded on it
-    /// (`env_defaults`, `aslr_disabled`) and the `forced_returns` events, so the evidence
-    /// survives later state changes.
+    /// (`env_defaults`, `aslr_disabled`), the exiting stop's `final_state` and the
+    /// `forced_returns` and `signal_events` events, so the evidence survives later state
+    /// changes.
     fn ir_set_process(&mut self, pid: i32, state: &str, source: &str) -> String {
-        let (binary, args, env_defaults, aslr_disabled, forced_returns, signal_events) = self
-            .targets
-            .get(&pid)
-            .map(|t| {
-                let binary = t.binary.clone().unwrap_or_default();
-                (
-                    binary,
-                    t.args.clone(),
-                    t.env_defaults.clone(),
-                    t.aslr_disabled,
-                    t.forced_returns.clone(),
-                    t.signal_events.clone(),
-                )
-            })
-            .unwrap_or_default();
+        let (binary, args, env_defaults, aslr_disabled, final_state, forced_returns, signal_events) =
+            self.targets
+                .get(&pid)
+                .map(|t| {
+                    let binary = t.binary.clone().unwrap_or_default();
+                    (
+                        binary,
+                        t.args.clone(),
+                        t.env_defaults.clone(),
+                        t.aslr_disabled,
+                        t.final_state.clone(),
+                        t.forced_returns.clone(),
+                        t.signal_events.clone(),
+                    )
+                })
+                .unwrap_or_default();
         let process_id = self.ir.set_process(pid, &binary, &args, state, source);
         if let Some(node) = self.ir.nodes.get_mut(&process_id) {
             if !env_defaults.is_empty() {
@@ -4032,6 +4102,9 @@ impl DebugSession {
             if let Some(disabled) = aslr_disabled {
                 node.props
                     .insert("aslr_disabled".into(), serde_json::json!(disabled));
+            }
+            if let Some(final_state) = final_state {
+                node.props.insert("final_state".into(), final_state);
             }
             if !forced_returns.is_empty() {
                 node.props
@@ -4279,22 +4352,37 @@ impl DebugSession {
                 t.deliver = Some(d);
             }
         }
+        // The step ended in an exit stop to report (#490): `exit_group`, the delivered
+        // fatal fault, or the thread's own exit. The other threads may be on their way
+        // out of their stops, so re-plant through the stepped thread, the one task
+        // known to be stopped, and report the exit stop instead of resuming past it.
+        let exit_stop = matches!(
+            status,
+            WaitStatus::PtraceEvent(_, _, libc::PTRACE_EVENT_EXIT)
+        );
+        let via = if exit_stop { Pid::from_raw(tid) } else { pid };
         if let Ok(slot) = self.active_slot_mut() {
             let lifted = slot.int3_lifted();
             if let Some(bp) = slot.breakpoints.get_mut(&bp_id) {
                 bp.enabled = true;
                 // A thread that ran `exit_group` took the whole process with it.
                 if !lifted {
-                    if let Err(e) = write_proc_mem(pid, bp.addr, &[0xCCu8]) {
-                        if is_esrch_anyhow(&e) {
+                    if let Err(e) = write_proc_mem(via, bp.addr, &[0xCCu8]) {
+                        if exit_stop {
+                            tracing::warn!(addr = bp.addr, "re-plant at an exit stop: {e:#}");
+                        } else if is_esrch_anyhow(&e) {
                             return Ok(Some(self.reap_dying_group(pid, status)));
+                        } else {
+                            return Err(self.escalate_gone(e));
                         }
-                        return Err(self.escalate_gone(e));
                     }
                 }
             }
         }
         self.sync_ir_breakpoints();
+        if exit_stop {
+            return self.report_task_stop(tid, status).map(Some);
+        }
         Ok(None)
     }
 
@@ -4303,6 +4391,11 @@ impl DebugSession {
     /// the leader last (its end is only reported once the others are reaped), and
     /// report how the process ended.
     fn reap_dying_group(&mut self, pid: Pid, status: WaitStatus) -> StopReason {
+        // Another thread already made the process's exit stop (#490) while this one
+        // was being stepped: report that stop; the next resume finishes the exit.
+        if let Some(reason) = self.report_held_process_exit(status) {
+            return reason;
+        }
         let others: Vec<i32> = self
             .active_slot()
             .map(|s| s.tasks.tids())
@@ -4319,6 +4412,29 @@ impl DebugSession {
             _ => WaitStatus::Signaled(pid, Signal::SIGKILL, false),
         });
         self.process_gone_reason(leader_status)
+    }
+
+    /// The held exit stop that ends the process, if a thread made it: reported now, with
+    /// the thread whose death `status` is (not the leader) dropped from the table.
+    fn report_held_process_exit(&mut self, status: WaitStatus) -> Option<StopReason> {
+        let slot = self.active_slot_mut().ok()?;
+        let leader = slot.pid.as_raw();
+        let tid = slot.tasks.tids().into_iter().find(|t| {
+            slot.tasks.get(*t).is_some_and(|x| {
+                x.group_exit
+                    && matches!(
+                        x.held,
+                        Some(WaitStatus::PtraceEvent(_, _, libc::PTRACE_EVENT_EXIT))
+                    )
+            })
+        })?;
+        if let WaitStatus::Exited(dead, _) | WaitStatus::Signaled(dead, _, _) = status {
+            if dead.as_raw() != leader && dead.as_raw() != tid {
+                slot.tasks.remove(dead.as_raw());
+            }
+        }
+        let held = slot.tasks.get_mut(tid)?.held.take()?;
+        self.report_task_stop(tid, held).ok()
     }
 
     /// The step-off of breakpoint `bp_id` stopped thread `tid` with a fault: report it
@@ -4492,7 +4608,9 @@ impl DebugSession {
                 Ok(None)
             }
             WaitStatus::PtraceEvent(_, _, event) => {
-                self.track_ptrace_event(tid, event);
+                if self.track_ptrace_event(tid, event) {
+                    return Ok(Some(TaskStop::Exiting(tid)));
+                }
                 self.resume_task(tid)?;
                 Ok(None)
             }
@@ -4548,10 +4666,13 @@ impl DebugSession {
 
     /// New threads join the task table (and count in `threads_created`); forked children
     /// are let go. Fork, vfork and exec are recorded for the next stop result
-    /// (`record_proc_event`).
-    fn track_ptrace_event(&mut self, tid: i32, event: i32) {
+    /// (`record_proc_event`). Returns true for an exit stop `stop_at_exit` asks to
+    /// report (`note_exit_stop`).
+    fn track_ptrace_event(&mut self, tid: i32, event: i32) -> bool {
         let new_task = || ptrace::getevent(Pid::from_raw(tid)).ok().map(|v| v as i32);
-        if event == libc::PTRACE_EVENT_CLONE {
+        if event == libc::PTRACE_EVENT_EXIT {
+            return self.note_exit_stop(tid);
+        } else if event == libc::PTRACE_EVENT_CLONE {
             if let Some(child) = new_task() {
                 if let Ok(slot) = self.active_slot_mut() {
                     slot.tasks.add_new_thread(child);
@@ -4576,9 +4697,16 @@ impl DebugSession {
             // execve killed every other thread, including any waiting on a vfork
             // child (they never report VFORK_DONE), and the exec'ing thread took the
             // leader's tid, so a bare tid in `vforking` can look alive. No vfork child
-            // shares the new image: nothing is lifted any more.
+            // shares the new image: nothing is lifted any more. The leader's tid now
+            // names the exec'ing thread, alive whatever exit stop the old leader made.
             if let Ok(slot) = self.active_slot_mut() {
                 slot.vforking.clear();
+                let leader = slot.pid.as_raw();
+                if let Some(t) = slot.tasks.get_mut(leader) {
+                    t.exit_seen = false;
+                    t.exiting = false;
+                    t.group_exit = false;
+                }
             }
             let former_tid = new_task().filter(|&t| t != tid);
             let path = fs::read_link(format!("/proc/{tid}/exe"))
@@ -4591,6 +4719,49 @@ impl DebugSession {
                 }
             });
         }
+        false
+    }
+
+    /// `tid` is in its PTRACE_EVENT_EXIT stop. Works out whether this exit ends the
+    /// whole process: a fatal signal (the exit status says so), `exit_group` (the
+    /// syscall the task is in), or the last live thread leaving. A thread in plain
+    /// `exit` ends alone (`pthread_exit`, the leader's included: it stays a zombie);
+    /// any other exit is a thread killed by another's `exit_group` (that thread makes
+    /// the process stop) or by an `execve` in another thread (no process exit at all).
+    /// Only the first exit that ends the process is the `exiting` stop. Returns true
+    /// when `stop_at_exit` asks to report this one.
+    fn note_exit_stop(&mut self, tid: i32) -> bool {
+        let tp = Pid::from_raw(tid);
+        let status = ptrace::getevent(tp).map(|v| v as i32).unwrap_or(0);
+        let syscall = read_user_regs(tp).ok().map(|r| r.orig_rax as i64);
+        let Ok(slot) = self.active_slot_mut() else {
+            return false;
+        };
+        let last_thread = slot
+            .tasks
+            .tids()
+            .into_iter()
+            .filter(|t| *t != tid)
+            .all(|t| slot.tasks.get(t).is_some_and(|x| x.exit_seen));
+        let signaled = libc::WIFSIGNALED(status);
+        let ends_process = signaled || syscall == Some(libc::SYS_exit_group) || last_thread;
+        let own_exit = syscall == Some(libc::SYS_exit);
+        let group_exit = ends_process && !slot.process_exit_claimed;
+        let report = match slot.stop_at_exit {
+            StopAtExit::Process => group_exit,
+            StopAtExit::Threads => ends_process || own_exit,
+            StopAtExit::Never => false,
+        };
+        if report && group_exit {
+            slot.process_exit_claimed = true;
+        }
+        if let Some(t) = slot.tasks.get_mut(tid) {
+            // An exiting task never takes a SIGSTOP we queued.
+            t.sigstop_pending = false;
+            t.exit_seen = true;
+            t.group_exit = report && group_exit;
+        }
+        report
     }
 
     /// Queue `{kind, tid, at, caller, ...}` for the active target's next stop result.
@@ -4721,10 +4892,12 @@ impl DebugSession {
         deadline: Option<Instant>,
     ) -> Result<Option<WaitStatus>> {
         let leader = self.active_slot()?.pid.as_raw();
+        // A task dying past its exit stop takes no SIGSTOP: it is neither signalled
+        // nor waited for here, and `wait_any_task` reaps it later.
         let to_signal: Vec<i32> = {
             let tasks = &self.active_slot()?.tasks;
             tasks
-                .running()
+                .stoppable()
                 .into_iter()
                 .filter(|tid| {
                     *tid != except
@@ -4757,7 +4930,7 @@ impl DebugSession {
             let waiting: Vec<i32> = self
                 .active_slot()?
                 .tasks
-                .running()
+                .stoppable()
                 .into_iter()
                 .filter(|tid| *tid != except)
                 .collect();
@@ -4787,9 +4960,14 @@ impl DebugSession {
                         self.active_slot_mut()?.tasks.remove(tid);
                     }
                     WaitStatus::PtraceEvent(_, _, event) => {
-                        self.track_ptrace_event(tid, event);
+                        // An exit stop to report (a thread ending, or the process
+                        // ending under us) is held like any other stop seen here.
+                        let report = self.track_ptrace_event(tid, event);
                         if let Some(t) = self.active_slot_mut()?.tasks.get_mut(tid) {
                             t.stopped = true;
+                            if report {
+                                t.hold(status);
+                            }
                         }
                     }
                     WaitStatus::Stopped(_, sig) => {
@@ -4871,8 +5049,11 @@ impl DebugSession {
                 Err(gone) => return Ok(gone),
             };
             match status {
+                // The step ran `exit_group` (or the thread's own exit): its exit stop.
                 WaitStatus::PtraceEvent(_, _, event) => {
-                    self.track_ptrace_event(tid, event);
+                    if self.track_ptrace_event(tid, event) {
+                        return Ok(status);
+                    }
                 }
                 WaitStatus::PtraceSyscall(_) => {}
                 WaitStatus::Stopped(_, Signal::SIGSTOP)
@@ -4941,6 +5122,16 @@ impl DebugSession {
                     self.active_slot_mut()?.tasks.remove(tid);
                 }
                 Ok(WaitStatus::StillAlive) | Err(Errno::EINTR) => {}
+                // Killed in its stop with PTRACE_O_TRACEEXIT set: it left that stop and
+                // stopped again at its exit (#490). Held only if it is to be reported;
+                // otherwise the next resume completes the exit.
+                Ok(s @ WaitStatus::PtraceEvent(_, _, libc::PTRACE_EVENT_EXIT)) => {
+                    if self.track_ptrace_event(tid, libc::PTRACE_EVENT_EXIT) {
+                        if let Some(t) = self.active_slot_mut()?.tasks.get_mut(tid) {
+                            t.held.get_or_insert(s);
+                        }
+                    }
+                }
                 Ok(s) => {
                     // Not expected from a stopped task; keep it rather than lose it.
                     if let Some(t) = self.active_slot_mut()?.tasks.get_mut(tid) {
@@ -4978,6 +5169,55 @@ impl DebugSession {
         }
     }
 
+    /// `tid` is in its PTRACE_EVENT_EXIT stop (all other threads already stopped):
+    /// `exiting` when this exit ends the process (`note_exit_stop`), `thread_exiting`
+    /// for one thread ending. Memory and registers stay readable; the exit cannot be
+    /// cancelled and the next resume completes it.
+    fn report_exiting(&mut self, tid: i32) -> Result<StopReason> {
+        let tp = Pid::from_raw(tid);
+        let status = ptrace::getevent(tp).map(|v| v as i32).unwrap_or(0);
+        let (exit_code, signal) = if libc::WIFSIGNALED(status) {
+            let sig = Signal::try_from(libc::WTERMSIG(status))
+                .map(|s| format!("{s:?}"))
+                .unwrap_or_else(|_| format!("signal {}", libc::WTERMSIG(status)));
+            (None, Some(sig))
+        } else {
+            (Some(libc::WEXITSTATUS(status)), None)
+        };
+        let slot = self.active_slot_mut()?;
+        slot.tasks.current = tid;
+        let mut group_exit = false;
+        if let Some(t) = slot.tasks.get_mut(tid) {
+            t.exiting = true;
+            group_exit = t.group_exit;
+        }
+        let threads_total = slot.tasks.len();
+        let kind = if group_exit {
+            let pc = get_user_regs(tp)
+                .ok()
+                .and_then(|r| r.get("rip").and_then(Value::as_u64));
+            slot.final_state = Some(serde_json::json!({
+                "tid": tid,
+                "pc": pc,
+                "exit_code": exit_code,
+                "signal": signal,
+            }));
+            "exiting"
+        } else {
+            "thread_exiting"
+        };
+        self.sync_ir_process("stopped");
+        let _ = self.refresh_threads_ir(&self.ir.process_node_id().unwrap_or_default());
+        Ok(StopReason {
+            kind: kind.into(),
+            signal,
+            exit_code,
+            tid: Some(tid),
+            threads: (threads_total > 1).then_some(threads_total),
+            ..Default::default()
+        })
+    }
+
     /// Classify a stop of thread `tid` (all other threads already stopped): software
     /// breakpoint (RIP rewound, rearm pending), hardware breakpoint, data watchpoint,
     /// single-step or signal. Makes `tid` the current thread.
@@ -4991,6 +5231,10 @@ impl DebugSession {
             WaitStatus::Stopped(_, sig) => sig,
             WaitStatus::Exited(..) | WaitStatus::Signaled(..) => {
                 return Ok(self.process_gone_reason(status));
+            }
+            // A held exit stop, or the one a step ran into.
+            WaitStatus::PtraceEvent(_, _, libc::PTRACE_EVENT_EXIT) => {
+                return self.report_exiting(tid);
             }
             other => {
                 self.sync_ir_process("stopped");
@@ -5150,6 +5394,8 @@ impl DebugSession {
 enum TaskStop {
     Stopped(i32, WaitStatus),
     Interrupted(i32),
+    /// PTRACE_EVENT_EXIT stop that `stop_at_exit` asks for.
+    Exiting(i32),
     Gone(WaitStatus),
 }
 
@@ -5747,12 +5993,6 @@ fn is_esrch_anyhow(err: &anyhow::Error) -> bool {
     s.contains("ESRCH") || s.contains("No such process") || s.contains("os error 3")
 }
 
-/// Reap a SIGKILLed tracee so it does not linger as a zombie in `ps`.
-///
-/// Blocking `waitpid`: SIGKILL cannot be caught or stopped, so the wait ends promptly,
-/// and nothing here sleeps (the ptrace seccomp profile used to reject `clock_nanosleep`).
-/// Stops already queued before the kill are drained until the death report arrives.
-/// Wait out a killed task; its final status, unless it was already reaped.
 /// Threads detached while still running (a timed-out `continue` whose SIGSTOP they had
 /// not taken). PTRACE_DETACH needs a stopped tracee, so the tracer thread detaches each
 /// one at its next stop; until then it would sit in a traced stop forever.
@@ -5830,16 +6070,35 @@ fn sigstop_pending(tid: i32) -> bool {
         .any(|mask| mask & bit != 0)
 }
 
+/// Reap a SIGKILLed tracee so it does not linger as a zombie in `ps`: its final
+/// status, unless it was already reaped.
+///
+/// Never a blocking wait: a task in a ptrace stop we already collected (its exit stop,
+/// #490, most of all) reports nothing more until it is resumed, and a process already
+/// exiting drops the SIGKILL that would wake it. So every pass resumes the task
+/// (PTRACE_CONT fails harmlessly on one that is not stopped) and polls. Gives up after
+/// `REAP_KILLED_LIMIT` rather than wedge the session.
 fn reap_killed(pid: Pid) -> Option<WaitStatus> {
+    let deadline = Instant::now() + REAP_KILLED_LIMIT;
+    let mut nap = Duration::from_micros(50);
     loop {
-        match waitpid(pid, Some(WaitPidFlag::__WALL)) {
+        let _ = ptrace::cont(pid, None);
+        match waitpid(pid, Some(WaitPidFlag::__WALL | WaitPidFlag::WNOHANG)) {
             Ok(s @ (WaitStatus::Exited(..) | WaitStatus::Signaled(..))) => return Some(s),
-            Err(Errno::EINTR) => continue,
+            Ok(_) | Err(Errno::EINTR) => {}
             Err(_) => return None,
-            Ok(_) => continue,
         }
+        if Instant::now() >= deadline {
+            tracing::warn!(pid = pid.as_raw(), "killed task not reaped in time");
+            return None;
+        }
+        std::thread::sleep(nap);
+        nap = (nap * 2).min(Duration::from_millis(5));
     }
 }
+
+/// How long `reap_killed` waits for one killed task to die.
+const REAP_KILLED_LIMIT: Duration = Duration::from_secs(5);
 
 fn wait_for_stop(pid: Pid) -> Result<WaitStatus> {
     loop {
@@ -6426,7 +6685,14 @@ pub(crate) mod tests {
             assert_ne!(unsafe { libc::personality(PER_LINUX32) }, -1);
             let mut s = DebugSession::new();
             let out = s
-                .launch("/bin/true", &[], &HashMap::new(), None, false)
+                .launch(
+                    "/bin/true",
+                    &[],
+                    &HashMap::new(),
+                    None,
+                    false,
+                    StopAtExit::Process,
+                )
                 .expect("launch goes on");
             let _ = s.reset();
             out
@@ -6466,7 +6732,14 @@ pub(crate) mod tests {
                 let mut s = DebugSession::new();
                 let args = ["-c".to_string(), "while :; do :; done".to_string()];
                 let pid = s
-                    .launch("/bin/sh", &args, &HashMap::new(), None, false)
+                    .launch(
+                        "/bin/sh",
+                        &args,
+                        &HashMap::new(),
+                        None,
+                        false,
+                        StopAtExit::Process,
+                    )
                     .expect("launch")["pid"]
                     .as_i64()
                     .unwrap() as i32;

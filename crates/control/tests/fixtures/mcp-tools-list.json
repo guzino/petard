@@ -1,7 +1,7 @@
 {
   "tools": [
     {
-      "description": "Launch a binary under ptrace. Runs in the project root (or cwd); relative binary and argument paths resolve there. stdout/stderr are captured: stop results carry new output, read_output returns the tail. Sets ASAN_OPTIONS/LSAN_OPTIONS detect_leaks=0 unless env sets it (LeakSanitizer cannot run under ptrace); env_defaults lists what was set. ASLR is off unless aslr is true (gdb's default), so addresses repeat across launches; aslr_disabled reports the effective state, aslr_error why it differs from the request. Returns pid, initial memory maps, auxv_random (AT_RANDOM bytes) and env_digest (sha256 of the sorted environment), which still vary the canary and stack position with ASLR off.",
+      "description": "Launch a binary under ptrace. Runs in the project root (or cwd); relative binary and argument paths resolve there. stdout/stderr are captured: stop results carry new output, read_output returns the tail. Sets ASAN_OPTIONS/LSAN_OPTIONS detect_leaks=0 unless env sets it (LeakSanitizer cannot run under ptrace); env_defaults lists what was set. ASLR is off unless aslr is true (gdb's default), so addresses repeat across launches; aslr_disabled reports the effective state, aslr_error why it differs from the request. By default continue stops once more when the process ends (kind=exiting, exit_code or signal) with memory, registers and threads still readable; the next continue reports exited/signaled. Returns pid, stop_at_exit, initial memory maps, auxv_random (AT_RANDOM bytes) and env_digest (sha256 of the sorted environment), which still vary the canary and stack position with ASLR off.",
       "inputSchema": {
         "properties": {
           "args": {
@@ -30,6 +30,16 @@
             },
             "default": {},
             "type": "object"
+          },
+          "stop_at_exit": {
+            "default": "process",
+            "description": "Stop at the process exit (kind=exiting, after atexit handlers ran; cannot be cancelled), also at each thread exit (threads: kind=thread_exiting), or never",
+            "enum": [
+              "process",
+              "threads",
+              "never"
+            ],
+            "type": "string"
           }
         },
         "required": [
@@ -40,11 +50,21 @@
       "name": "launch"
     },
     {
-      "description": "Attach to an existing pid with ptrace. In the default sandbox this only works for processes petard-control started (Yama ptrace_scope=1); prefer launch. aslr_disabled reports whether the process runs with ADDR_NO_RANDOMIZE.",
+      "description": "Attach to an existing pid with ptrace. In the default sandbox this only works for processes petard-control started (Yama ptrace_scope=1); prefer launch. Returns pid and stop_at_exit; aslr_disabled reports whether the process runs with ADDR_NO_RANDOMIZE.",
       "inputSchema": {
         "properties": {
           "pid": {
             "type": "integer"
+          },
+          "stop_at_exit": {
+            "default": "never",
+            "description": "As for launch: stop at the process exit (kind=exiting), also at each thread exit (threads), or never",
+            "enum": [
+              "process",
+              "threads",
+              "never"
+            ],
+            "type": "string"
           }
         },
         "required": [

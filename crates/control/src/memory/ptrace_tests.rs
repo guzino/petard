@@ -325,6 +325,8 @@ async fn memory_routes_stay_live_during_continue_and_track_maps_across_stops() {
     .await
     .unwrap();
     let out = call_tool("continue", json!({}), &state).await.unwrap();
+    assert_eq!(out["stop_reason"]["kind"], "exiting", "{out}");
+    let out = call_tool("continue", json!({}), &state).await.unwrap();
     assert_eq!(
         (
             out["stop_reason"]["kind"].as_str(),
@@ -370,7 +372,9 @@ async fn memory_routes_stay_live_during_continue_and_track_maps_across_stops() {
         ("running", 2),
         ("stopped", 2),
         ("running", 3),
-        ("exited", 3),
+        ("stopped", 3),
+        ("running", 4),
+        ("exited", 4),
     ] {
         assert!(
             epochs.contains(&(want.0.to_string(), want.1)),

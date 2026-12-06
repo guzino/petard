@@ -3,7 +3,7 @@
 
 //! Minimal MCP (JSON-RPC 2.0) server over TCP or stdio.
 
-use crate::debug::{AppliedSignal, DebugSession};
+use crate::debug::{AppliedSignal, DebugSession, StopAtExit};
 use crate::events::{
     now_ms, press_on_end, press_on_start, summarize_args, EventBus, OpEnded, OpStarted,
 };
@@ -368,7 +368,7 @@ pub fn tool_schemas() -> Value {
     json!([
         {
             "name": "launch",
-            "description": "Launch a binary under ptrace. Runs in the project root (or cwd); relative binary and argument paths resolve there. stdout/stderr are captured: stop results carry new output, read_output returns the tail. Sets ASAN_OPTIONS/LSAN_OPTIONS detect_leaks=0 unless env sets it (LeakSanitizer cannot run under ptrace); env_defaults lists what was set. ASLR is off unless aslr is true (gdb's default), so addresses repeat across launches; aslr_disabled reports the effective state, aslr_error why it differs from the request. Returns pid, initial memory maps, auxv_random (AT_RANDOM bytes) and env_digest (sha256 of the sorted environment), which still vary the canary and stack position with ASLR off.",
+            "description": "Launch a binary under ptrace. Runs in the project root (or cwd); relative binary and argument paths resolve there. stdout/stderr are captured: stop results carry new output, read_output returns the tail. Sets ASAN_OPTIONS/LSAN_OPTIONS detect_leaks=0 unless env sets it (LeakSanitizer cannot run under ptrace); env_defaults lists what was set. ASLR is off unless aslr is true (gdb's default), so addresses repeat across launches; aslr_disabled reports the effective state, aslr_error why it differs from the request. By default continue stops once more when the process ends (kind=exiting, exit_code or signal) with memory, registers and threads still readable; the next continue reports exited/signaled. Returns pid, stop_at_exit, initial memory maps, auxv_random (AT_RANDOM bytes) and env_digest (sha256 of the sorted environment), which still vary the canary and stack position with ASLR off.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -376,17 +376,21 @@ pub fn tool_schemas() -> Value {
                     "args": { "type": "array", "items": { "type": "string" }, "default": [] },
                     "env": { "type": "object", "additionalProperties": { "type": "string" }, "default": {} },
                     "cwd": { "type": "string", "description": "Working directory; relative to the project root. Default: the project root" },
-                    "aslr": { "type": "boolean", "default": false, "description": "Randomize the stack, heap, mmap and PIE base. Default false: launched with ADDR_NO_RANDOMIZE, so addresses from an earlier run still apply" }
+                    "aslr": { "type": "boolean", "default": false, "description": "Randomize the stack, heap, mmap and PIE base. Default false: launched with ADDR_NO_RANDOMIZE, so addresses from an earlier run still apply" },
+                    "stop_at_exit": { "type": "string", "enum": ["process", "threads", "never"], "default": "process", "description": "Stop at the process exit (kind=exiting, after atexit handlers ran; cannot be cancelled), also at each thread exit (threads: kind=thread_exiting), or never" }
                 },
                 "required": ["binary"]
             }
         },
         {
             "name": "attach",
-            "description": "Attach to an existing pid with ptrace. In the default sandbox this only works for processes petard-control started (Yama ptrace_scope=1); prefer launch. aslr_disabled reports whether the process runs with ADDR_NO_RANDOMIZE.",
+            "description": "Attach to an existing pid with ptrace. In the default sandbox this only works for processes petard-control started (Yama ptrace_scope=1); prefer launch. Returns pid and stop_at_exit; aslr_disabled reports whether the process runs with ADDR_NO_RANDOMIZE.",
             "inputSchema": {
                 "type": "object",
-                "properties": { "pid": { "type": "integer" } },
+                "properties": {
+                    "pid": { "type": "integer" },
+                    "stop_at_exit": { "type": "string", "enum": ["process", "threads", "never"], "default": "never", "description": "As for launch: stop at the process exit (kind=exiting), also at each thread exit (threads), or never" }
+                },
                 "required": ["pid"]
             }
         },
@@ -1048,15 +1052,29 @@ pub(crate) async fn call_tool_with_meta(
                     Some(Value::Bool(b)) => *b,
                     Some(v) => anyhow::bail!("aslr must be a boolean, got {v}"),
                 };
-                app.session
-                    .launch(binary, &arg_list, &env_map, cwd.as_deref(), aslr)
+                let stop_at_exit = StopAtExit::parse(
+                    args.get("stop_at_exit").and_then(|v| v.as_str()),
+                    StopAtExit::Process,
+                )?;
+                app.session.launch(
+                    binary,
+                    &arg_list,
+                    &env_map,
+                    cwd.as_deref(),
+                    aslr,
+                    stop_at_exit,
+                )
             }
             "attach" => {
                 let pid =
                     args.get("pid")
                         .and_then(|v| v.as_i64())
                         .ok_or_else(|| anyhow::anyhow!("pid required"))? as i32;
-                app.session.attach(pid)
+                let stop_at_exit = StopAtExit::parse(
+                    args.get("stop_at_exit").and_then(|v| v.as_str()),
+                    StopAtExit::Never,
+                )?;
+                app.session.attach(pid, stop_at_exit)
             }
             "stop" => app.session.stop(),
             "detach" => app.session.detach(),

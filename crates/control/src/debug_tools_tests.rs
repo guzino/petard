@@ -116,9 +116,16 @@ async fn symbols_backtrace_watchpoint_and_output_on_a_pie_target() {
     }
 
     // #300: a relative binary resolves against the project root, which is the cwd.
-    let launched = tool(&state, "launch", json!({ "binary": "fixture" })).await;
+    // `never`: the last continue reports `exited` directly, as before #490.
+    let launched = tool(
+        &state,
+        "launch",
+        json!({ "binary": "fixture", "stop_at_exit": "never" }),
+    )
+    .await;
     assert_eq!(text(&launched["cwd"]), root.display().to_string());
     assert!(text(&launched["binary"]).ends_with("/p1/fixture"));
+    assert_eq!(launched["stop_at_exit"], "never", "{launched}");
 
     // #297: names, file:line and symbol+off resolve with the PIE base applied.
     let leaf = tool(&state, "lookup_symbol", json!({ "query": "leaf" })).await;
@@ -561,7 +568,7 @@ async fn perf_map_names_anonymous_jit_code() {
     )
     .await;
     assert_eq!(found["addr"], page + 64, "{found}");
-    let exit = cont(&state).await;
+    let exit = cont_to_exit(&state).await;
     assert_eq!(exit["stop_reason"]["kind"], "exited", "{exit}");
     assert_eq!(exit["stop_reason"]["exit_code"], 0, "{exit}");
 }
@@ -632,9 +639,10 @@ async fn sanitizer_env_seen(state: &Arc<Mutex<AppState>>, env: Value) -> (Value,
         }),
     )
     .await;
-    let exit = tool(state, "continue", json!({})).await;
+    let exit = cont_to_exit(state).await;
     assert_eq!(exit["stop_reason"]["kind"], "exited", "{exit}");
-    let seen = text(&exit["stop_reason"]["output"]["stdout"]["text"]).trim_end();
+    let out = tool(state, "read_output", json!({})).await;
+    let seen = text(&out["stdout"]["text"]).trim_end();
     (launched, seen.to_string())
 }
 
@@ -706,7 +714,7 @@ async fn asan_target_runs_to_exit_under_launch() {
     }
     let launched = tool(&state, "launch", json!({ "binary": "leak", "env": clear })).await;
     assert_eq!(launched["env_defaults"]["ASAN_OPTIONS"], "detect_leaks=0");
-    let exit = tool(&state, "continue", json!({})).await;
+    let exit = cont_to_exit(&state).await;
     let reason = &exit["stop_reason"];
     assert_eq!(reason["kind"], "exited", "{exit}");
     assert_eq!(reason["exit_code"], 0, "{exit}");
@@ -1286,6 +1294,13 @@ async fn cont(state: &Arc<Mutex<AppState>>) -> Value {
     .expect("continue returned (multi-threaded target must not wedge control)")
 }
 
+/// `continue` through the stop at process exit (#490) to `exited` or `signaled`.
+async fn cont_to_exit(state: &Arc<Mutex<AppState>>) -> Value {
+    let exiting = cont(state).await;
+    assert_eq!(exiting["stop_reason"]["kind"], "exiting", "{exiting}");
+    cont(state).await
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn breakpoints_and_steps_in_worker_threads_then_clean_exit() {
     let _serial = crate::tracer::TEST_SERIAL.lock().await;
@@ -1324,13 +1339,11 @@ async fn breakpoints_and_steps_in_worker_threads_then_clean_exit() {
     }
     assert_ne!(tids[0], tids[1], "each worker hit the breakpoint once");
 
-    let exit = cont(&state).await;
+    let exit = cont_to_exit(&state).await;
     assert_eq!(exit["stop_reason"]["kind"], "exited", "{exit}");
     assert_eq!(exit["stop_reason"]["exit_code"], 0);
-    assert_eq!(
-        exit["stop_reason"]["output"]["stdout"]["text"],
-        "shared=3\n"
-    );
+    let out = tool(&state, "read_output", json!({})).await;
+    assert_eq!(out["stdout"]["text"], "shared=3\n", "{out}");
 }
 
 const SPAWNER_FIXTURE: &str = r#"#include <stdio.h>
@@ -1373,11 +1386,12 @@ async fn breakpoints_survive_system_and_posix_spawn_vfork_children() {
             "hit {hit}: {stop}"
         );
     }
-    let exit = cont(&state).await;
+    let exit = cont_to_exit(&state).await;
     assert_eq!(exit["stop_reason"]["kind"], "exited", "{exit}");
     assert_eq!(exit["stop_reason"]["exit_code"], 0);
     // The children ran free of int3 and returned their status every time.
-    assert_eq!(exit["stop_reason"]["output"]["stdout"]["text"], "ok=3\n");
+    let out = tool(&state, "read_output", json!({})).await;
+    assert_eq!(out["stdout"]["text"], "ok=3\n", "{out}");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -1632,10 +1646,11 @@ async fn release_and_exit(state: &Arc<Mutex<AppState>>) {
         json!({ "addr": "go", "data": "01000000" }),
     )
     .await;
-    let exit = cont(state).await;
+    let exit = cont_to_exit(state).await;
     assert_eq!(exit["stop_reason"]["kind"], "exited", "{exit}");
     assert_eq!(exit["stop_reason"]["exit_code"], 0, "{exit}");
-    assert_eq!(exit["stop_reason"]["output"]["stdout"]["text"], "done\n");
+    let out = tool(state, "read_output", json!({})).await;
+    assert_eq!(out["stdout"]["text"], "done\n", "{out}");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -1750,6 +1765,9 @@ async fn signal_sent_during_breakpoint_step_off_is_reported() {
         );
         gone = cont(&state).await;
     }
+    assert_eq!(gone["stop_reason"]["kind"], "exiting", "{gone}");
+    assert_eq!(gone["stop_reason"]["signal"], "SIGUSR1", "{gone}");
+    let gone = cont(&state).await;
     assert_eq!(gone["stop_reason"]["kind"], "signaled", "{gone}");
     assert_eq!(gone["stop_reason"]["signal"], "SIGUSR1", "{gone}");
 }
@@ -1778,7 +1796,516 @@ async fn pass_through_signal_during_step_off_does_not_repeat_the_hit() {
         stop = cont(&state).await;
     }
     assert_eq!(hits_by_tid, 0, "the same hit was reported twice");
+    assert_eq!(stop["stop_reason"]["kind"], "exiting", "{stop}");
+    let stop = cont(&state).await;
     assert_eq!(stop["stop_reason"]["kind"], "exited", "{stop}");
+}
+
+/// Ends by `exit(3)` from `finish` (through a pointer, so the call is not the last
+/// instruction of `finish` and its return address stays inside it), or as `argv[1]`
+/// says: `abort`, `segv`, a raw `exit_group(5)`, `exit(300)`, `exit(3)` with two
+/// parked workers (`threads`) or two workers blocked in `read` and `nanosleep`
+/// (`mid_syscall`), a leader `pthread_exit` before a worker's `exit(9)`
+/// (`leader_pthread_exit`) or the worker's own `pthread_exit` (`last_thread`), an
+/// `execve` of `exit_group` from a worker (`exec_worker`), a forked child's `_exit(7)`
+/// (`fork`), a vfork child that execs `sleep` (`vfork`, still running at the exit),
+/// two workers ending together (`threads_exit_together`), or `sleep` (1 s, then 3).
+const EXIT_FIXTURE: &str = r#"#include <pthread.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/syscall.h>
+#include <sys/wait.h>
+#include <time.h>
+#include <unistd.h>
+int last_words;
+volatile int parked;
+int fds[2];
+pthread_barrier_t together;
+void *park(void *arg) {
+    (void)arg;
+    __atomic_add_fetch(&parked, 1, __ATOMIC_SEQ_CST);
+    for (;;) pause();
+    return NULL;
+}
+void *block_read(void *arg) {
+    char c;
+    (void)arg;
+    __atomic_add_fetch(&parked, 1, __ATOMIC_SEQ_CST);
+    read(fds[0], &c, 1);
+    return NULL;
+}
+void *block_sleep(void *arg) {
+    struct timespec ts = {60, 0};
+    (void)arg;
+    __atomic_add_fetch(&parked, 1, __ATOMIC_SEQ_CST);
+    nanosleep(&ts, NULL);
+    return NULL;
+}
+void *exit_later(void *arg) {
+    (void)arg;
+    usleep(100000);
+    exit(9);
+}
+void *end_quietly(void *arg) {
+    (void)arg;
+    usleep(100000);
+    pthread_exit(NULL);
+}
+void *exec_self(void *arg) {
+    (void)arg;
+    usleep(50000);
+    execl("/proc/self/exe", "exits", "exit_group", (char *)NULL);
+    return NULL;
+}
+void *exit_together(void *arg) {
+    (void)arg;
+    pthread_barrier_wait(&together);
+    pthread_exit(NULL);
+}
+void (*volatile quit)(int) = exit;
+__attribute__((noinline)) void finish(int code) {
+    last_words = 0x600d;
+    quit(code);
+    last_words = 0;
+}
+int main(int argc, char **argv) {
+    const char *how = argc > 1 ? argv[1] : "exit";
+    pthread_t t[2];
+    if (!strcmp(how, "abort")) abort();
+    if (!strcmp(how, "segv")) *(volatile int *)0 = 0;
+    if (!strcmp(how, "exit_group")) syscall(SYS_exit_group, 5);
+    if (!strcmp(how, "exit300")) finish(300);
+    if (!strcmp(how, "sleep")) sleep(1);
+    if (!strcmp(how, "threads")) {
+        for (int i = 0; i < 2; i++) pthread_create(&t[i], NULL, park, NULL);
+        while (parked < 2) {
+        }
+    }
+    if (!strcmp(how, "mid_syscall")) {
+        pipe(fds);
+        pthread_create(&t[0], NULL, block_read, NULL);
+        pthread_create(&t[1], NULL, block_sleep, NULL);
+        while (parked < 2) {
+        }
+        usleep(50000);
+    }
+    if (!strcmp(how, "leader_pthread_exit")) {
+        pthread_create(&t[0], NULL, exit_later, NULL);
+        pthread_exit(NULL);
+    }
+    if (!strcmp(how, "last_thread")) {
+        pthread_create(&t[0], NULL, end_quietly, NULL);
+        pthread_exit(NULL);
+    }
+    if (!strcmp(how, "exec_worker")) {
+        pthread_create(&t[0], NULL, exec_self, NULL);
+        pthread_join(t[0], NULL);
+    }
+    if (!strcmp(how, "fork")) {
+        int st = 0;
+        pid_t c = fork();
+        if (c == 0) _exit(7);
+        waitpid(c, &st, 0);
+        finish(WIFEXITED(st) && WEXITSTATUS(st) == 7 ? 3 : 1);
+    }
+    if (!strcmp(how, "vfork")) {
+        pid_t c = vfork();
+        if (c == 0) {
+            execl("/proc/self/exe", "exits", "sleep", (char *)NULL);
+            _exit(127);
+        }
+    }
+    if (!strcmp(how, "threads_exit_together")) {
+        pthread_barrier_init(&together, NULL, 2);
+        for (int i = 0; i < 2; i++) pthread_create(&t[i], NULL, exit_together, NULL);
+        for (int i = 0; i < 2; i++) pthread_join(t[i], NULL);
+    }
+    finish(3);
+}
+"#;
+
+async fn launch_exits(state: &Arc<Mutex<AppState>>, how: &str, stop_at_exit: &str) -> i64 {
+    let launched = tool(
+        state,
+        "launch",
+        json!({ "binary": "exits", "args": [how], "stop_at_exit": stop_at_exit }),
+    )
+    .await;
+    assert_eq!(launched["stop_at_exit"], stop_at_exit, "{launched}");
+    launched["pid"].as_i64().unwrap()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn stop_at_exit_keeps_state_readable() {
+    let _serial = crate::tracer::TEST_SERIAL.lock().await;
+    let (state, _root) = pthread_state("debug-stop-at-exit", "exits", EXIT_FIXTURE).await;
+    let launched = tool(&state, "launch", json!({ "binary": "exits" })).await;
+    assert_eq!(
+        launched["stop_at_exit"], "process",
+        "launch default: {launched}"
+    );
+    let pid = launched["pid"].as_i64().unwrap();
+
+    let stop = cont(&state).await;
+    let reason = &stop["stop_reason"];
+    assert_eq!(reason["kind"], "exiting", "{stop}");
+    assert_eq!(reason["exit_code"], 3, "{stop}");
+    assert_eq!(reason["tid"].as_i64(), Some(pid), "{stop}");
+    let bt = tool(&state, "backtrace", json!({ "detail": true })).await;
+    let syms: Vec<&str> = bt["frames"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|f| f["symbol"].as_str())
+        .collect();
+    let finish = syms
+        .iter()
+        .position(|s| *s == "finish")
+        .unwrap_or_else(|| panic!("finish frame: {bt}"));
+    assert_eq!(syms.get(finish + 1), Some(&"main"), "{syms:?}");
+    assert!(
+        syms[..finish]
+            .iter()
+            .any(|s| s.to_ascii_lowercase().contains("exit")),
+        "exit above finish: {syms:?}"
+    );
+    let global = tool(
+        &state,
+        "read_memory",
+        json!({ "addr": "last_words", "len": 4 }),
+    )
+    .await;
+    assert_eq!(global["data_hex"], "0d600000", "{global}");
+    {
+        let app = state.lock().await;
+        let node = app
+            .session
+            .ir
+            .nodes
+            .values()
+            .find(|n| n.props.get("pid").and_then(Value::as_i64) == Some(pid))
+            .expect("process node");
+        let final_state = &node.props["final_state"];
+        assert_eq!(final_state["exit_code"], 3, "{final_state}");
+        assert_eq!(final_state["tid"].as_i64(), Some(pid), "{final_state}");
+        assert!(final_state["pc"].is_u64(), "{final_state}");
+    }
+
+    let exit = cont(&state).await;
+    assert_eq!(exit["stop_reason"]["kind"], "exited", "{exit}");
+    assert_eq!(exit["stop_reason"]["exit_code"], 3, "{exit}");
+
+    // A fatal signal: first the signal stop, then the exit stop naming it.
+    launch_exits(&state, "abort", "process").await;
+    let stop = cont(&state).await;
+    assert_eq!(stop["stop_reason"]["kind"], "signal", "{stop}");
+    assert_eq!(stop["stop_reason"]["signal"], "SIGABRT", "{stop}");
+    let stop = cont(&state).await;
+    assert_eq!(stop["stop_reason"]["kind"], "exiting", "{stop}");
+    assert_eq!(stop["stop_reason"]["signal"], "SIGABRT", "{stop}");
+    assert!(stop["stop_reason"]["exit_code"].is_null(), "{stop}");
+    let gone = cont(&state).await;
+    assert_eq!(gone["stop_reason"]["kind"], "signaled", "{gone}");
+    assert_eq!(gone["stop_reason"]["signal"], "SIGABRT", "{gone}");
+
+    // A raw exit_group never passes through libc's exit.
+    launch_exits(&state, "exit_group", "process").await;
+    let stop = cont(&state).await;
+    assert_eq!(stop["stop_reason"]["kind"], "exiting", "{stop}");
+    assert_eq!(stop["stop_reason"]["exit_code"], 5, "{stop}");
+    let exit = cont(&state).await;
+    assert_eq!(exit["stop_reason"]["exit_code"], 5, "{exit}");
+
+    let bad = call_tool(
+        "launch",
+        json!({ "binary": "exits", "stop_at_exit": "sometimes" }),
+        &state,
+    )
+    .await;
+    assert!(bad.unwrap_err().to_string().contains("stop_at_exit"));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn stop_at_exit_of_a_threaded_process_names_the_leader_once() {
+    let _serial = crate::tracer::TEST_SERIAL.lock().await;
+    let (state, _root) = pthread_state("debug-stop-at-exit-threads", "exits", EXIT_FIXTURE).await;
+
+    // The workers' own exit events never stop `continue`, and stepping the exiting
+    // leader (reported only after every thread is reaped) does not hang.
+    for finish_with in ["continue", "step"] {
+        let pid = launch_exits(&state, "threads", "process").await;
+        let stop = cont(&state).await;
+        let reason = &stop["stop_reason"];
+        assert_eq!(reason["kind"], "exiting", "{stop}");
+        assert_eq!(reason["tid"].as_i64(), Some(pid), "{stop}");
+        let exit = tokio::time::timeout(
+            std::time::Duration::from_secs(20),
+            tool(&state, finish_with, json!({})),
+        )
+        .await
+        .expect("returned");
+        assert_eq!(
+            exit["stop_reason"]["kind"], "exited",
+            "{finish_with}: {exit}"
+        );
+        assert_eq!(exit["stop_reason"]["exit_code"], 3, "{exit}");
+    }
+
+    // `threads`: worker exits may stop too, but the process stop comes exactly once.
+    let pid = launch_exits(&state, "threads", "threads").await;
+    let mut kinds = Vec::new();
+    while kinds.last().is_none_or(|k| k != "exited") && kinds.len() < 6 {
+        let stop = cont(&state).await;
+        if stop["stop_reason"]["kind"] == "thread_exiting" {
+            assert_ne!(stop["stop_reason"]["tid"].as_i64(), Some(pid), "{stop}");
+        }
+        kinds.push(stop["stop_reason"]["kind"].as_str().unwrap().to_string());
+    }
+    let (last, before) = kinds.split_last().unwrap();
+    assert_eq!(last, "exited", "{kinds:?}");
+    assert_eq!(
+        before.iter().filter(|k| *k == "exiting").count(),
+        1,
+        "{kinds:?}"
+    );
+    assert!(
+        before
+            .iter()
+            .all(|k| k == "exiting" || k == "thread_exiting"),
+        "{kinds:?}"
+    );
+}
+
+/// The `kind`s `continue` reports until the process is gone (at most `max` stops),
+/// with the tid and exit code of each.
+async fn kinds_to_exit(state: &Arc<Mutex<AppState>>, max: usize) -> Vec<(String, i64, Value)> {
+    let mut stops = Vec::new();
+    while stops.len() < max {
+        let stop = cont(state).await;
+        let reason = &stop["stop_reason"];
+        let kind = reason["kind"].as_str().unwrap_or_default().to_string();
+        let done = kind == "exited" || kind == "signaled";
+        stops.push((
+            kind,
+            reason["tid"].as_i64().unwrap_or(0),
+            reason["exit_code"].clone(),
+        ));
+        if done {
+            break;
+        }
+    }
+    stops
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn reset_at_the_exiting_stop_returns_and_launch_still_works() {
+    let _serial = crate::tracer::TEST_SERIAL.lock().await;
+    let (state, _root) = pthread_state("debug-stop-at-exit-reset", "exits", EXIT_FIXTURE).await;
+    // The process is already exiting, so the kernel drops reset's SIGKILL: every task
+    // parked at its exit stop must be resumed, not waited on.
+    for (mode, how) in [
+        ("process", "mid_syscall"),
+        ("threads", "mid_syscall"),
+        ("process", "exit"),
+    ] {
+        let pid = launch_exits(&state, how, mode).await;
+        let stop = cont(&state).await;
+        assert_eq!(stop["stop_reason"]["kind"], "exiting", "{mode}: {stop}");
+        assert_eq!(stop["stop_reason"]["tid"].as_i64(), Some(pid), "{stop}");
+        let started = std::time::Instant::now();
+        let reset = tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            tool(&state, "reset", json!({})),
+        )
+        .await
+        .expect("reset at the exiting stop returned");
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(4),
+            "{mode}: reset took {:?}",
+            started.elapsed()
+        );
+        assert_eq!(reset["killed"], json!([pid]), "{reset}");
+        assert!(
+            !std::path::Path::new(&format!("/proc/{pid}")).exists(),
+            "{mode}: {pid} reaped"
+        );
+    }
+    launch_exits(&state, "exit", "process").await;
+    let exit = cont_to_exit(&state).await;
+    assert_eq!(exit["stop_reason"]["exit_code"], 3, "{exit}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn stop_at_exit_names_the_thread_that_ends_the_process() {
+    let _serial = crate::tracer::TEST_SERIAL.lock().await;
+    let (state, _root) = pthread_state("debug-stop-at-exit-who", "exits", EXIT_FIXTURE).await;
+
+    // The leader's pthread_exit ends one thread, not the process: the only exit stop
+    // is the worker's exit(9).
+    let pid = launch_exits(&state, "leader_pthread_exit", "process").await;
+    let stops = kinds_to_exit(&state, 4).await;
+    assert_eq!(stops.len(), 2, "{stops:?}");
+    assert_eq!(stops[0].0, "exiting", "{stops:?}");
+    assert_ne!(stops[0].1, pid, "the worker ends the process: {stops:?}");
+    assert_eq!(stops[0].2, 9, "{stops:?}");
+    assert_eq!((stops[1].0.as_str(), &stops[1].2), ("exited", &json!(9)));
+
+    // `threads`: the leader's own end is a thread_exiting stop, then the worker's.
+    let pid = launch_exits(&state, "leader_pthread_exit", "threads").await;
+    let stops = kinds_to_exit(&state, 5).await;
+    let kinds: Vec<&str> = stops.iter().map(|s| s.0.as_str()).collect();
+    assert_eq!(kinds, ["thread_exiting", "exiting", "exited"], "{stops:?}");
+    assert_eq!((stops[0].1, &stops[0].2), (pid, &json!(0)), "{stops:?}");
+    assert_ne!(stops[1].1, pid, "{stops:?}");
+    assert_eq!(stops[1].2, 9, "{stops:?}");
+
+    // The last thread leaving ends the process too.
+    let pid = launch_exits(&state, "last_thread", "process").await;
+    let stops = kinds_to_exit(&state, 4).await;
+    let kinds: Vec<&str> = stops.iter().map(|s| s.0.as_str()).collect();
+    assert_eq!(kinds, ["exiting", "exited"], "{stops:?}");
+    assert_ne!(stops[0].1, pid, "{stops:?}");
+    assert_eq!(stops[0].2, 0, "{stops:?}");
+
+    // Two workers ending at the same moment: an exit stop seen while the other thread
+    // is being stopped is held and reported, never lost.
+    let pid = launch_exits(&state, "threads_exit_together", "threads").await;
+    let stops = kinds_to_exit(&state, 6).await;
+    let kinds: Vec<&str> = stops.iter().map(|s| s.0.as_str()).collect();
+    assert_eq!(
+        kinds,
+        ["thread_exiting", "thread_exiting", "exiting", "exited"],
+        "{stops:?}"
+    );
+    assert!(stops[0].1 != pid && stops[1].1 != pid && stops[0].1 != stops[1].1);
+    assert_eq!((stops[2].1, &stops[2].2), (pid, &json!(3)), "{stops:?}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn stop_at_exit_through_exec_fork_vfork_and_odd_statuses() {
+    let _serial = crate::tracer::TEST_SERIAL.lock().await;
+    let (state, _root) = pthread_state("debug-stop-at-exit-cases", "exits", EXIT_FIXTURE).await;
+
+    // A worker execs: the threads execve kills are no process exit; the new image's
+    // exit_group(5) is.
+    let pid = launch_exits(&state, "exec_worker", "process").await;
+    let stops = kinds_to_exit(&state, 4).await;
+    let kinds: Vec<&str> = stops.iter().map(|s| s.0.as_str()).collect();
+    assert_eq!(kinds, ["exiting", "exited"], "{stops:?}");
+    assert_eq!((stops[0].1, &stops[0].2), (pid, &json!(5)), "{stops:?}");
+    assert_eq!(stops[1].2, 5, "{stops:?}");
+
+    // A forked child's exit and a still-running vfork child are not this process.
+    for how in ["fork", "vfork"] {
+        let pid = launch_exits(&state, how, "process").await;
+        let stops = kinds_to_exit(&state, 4).await;
+        let kinds: Vec<&str> = stops.iter().map(|s| s.0.as_str()).collect();
+        assert_eq!(kinds, ["exiting", "exited"], "{how}: {stops:?}");
+        assert_eq!(
+            (stops[0].1, &stops[0].2),
+            (pid, &json!(3)),
+            "{how}: {stops:?}"
+        );
+        assert_eq!(stops[1].2, 3, "{how}: {stops:?}");
+    }
+
+    // exit(300) is reported as the kernel keeps it: 300 & 0xff.
+    launch_exits(&state, "exit300", "process").await;
+    let stops = kinds_to_exit(&state, 4).await;
+    assert_eq!(stops[0].0, "exiting", "{stops:?}");
+    assert_eq!(stops[0].2, 44, "{stops:?}");
+    assert_eq!((stops[1].0.as_str(), &stops[1].2), ("exited", &json!(44)));
+
+    // A core-dumping signal.
+    launch_exits(&state, "segv", "process").await;
+    let stop = cont(&state).await;
+    assert_eq!(stop["stop_reason"]["signal"], "SIGSEGV", "{stop}");
+    let stop = cont(&state).await;
+    assert_eq!(stop["stop_reason"]["kind"], "exiting", "{stop}");
+    assert_eq!(stop["stop_reason"]["signal"], "SIGSEGV", "{stop}");
+    let gone = cont(&state).await;
+    assert_eq!(gone["stop_reason"]["kind"], "signaled", "{gone}");
+    assert_eq!(gone["stop_reason"]["signal"], "SIGSEGV", "{gone}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn step_detach_and_attach_around_the_exiting_stop() {
+    let _serial = crate::tracer::TEST_SERIAL.lock().await;
+    let (state, root) = pthread_state("debug-stop-at-exit-step", "exits", EXIT_FIXTURE).await;
+
+    // step / step_over at the exit stop finish the exit, from the leader or a worker.
+    for (how, tool_name, code) in [
+        ("exit", "step", 3),
+        ("exit", "step_over", 3),
+        ("leader_pthread_exit", "step", 9),
+    ] {
+        launch_exits(&state, how, "process").await;
+        let stop = cont(&state).await;
+        assert_eq!(stop["stop_reason"]["kind"], "exiting", "{how}: {stop}");
+        let exit = tokio::time::timeout(
+            std::time::Duration::from_secs(20),
+            tool(&state, tool_name, json!({})),
+        )
+        .await
+        .expect("returned");
+        assert_eq!(
+            exit["stop_reason"]["kind"], "exited",
+            "{how} {tool_name}: {exit}"
+        );
+        assert_eq!(exit["stop_reason"]["exit_code"], code, "{exit}");
+    }
+
+    // Detached at the exit stop, the process ends with its own status for its parent.
+    let pid = launch_exits(&state, "exit", "process").await;
+    let stop = cont(&state).await;
+    assert_eq!(stop["stop_reason"]["kind"], "exiting", "{stop}");
+    tool(&state, "detach", json!({})).await;
+    let started = std::time::Instant::now();
+    let mut status = 0;
+    loop {
+        let r = unsafe { libc::waitpid(pid as i32, &mut status, libc::WNOHANG) };
+        if r == pid as i32 {
+            break;
+        }
+        assert!(r == 0, "waitpid {pid}: {r}");
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(5),
+            "detached process never ended"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    assert!(
+        libc::WIFEXITED(status) && libc::WEXITSTATUS(status) == 3,
+        "{status:#x}"
+    );
+
+    // attach defaults to never; asked, it stops at the exit as launch does.
+    for (asked, kinds) in [
+        (None, vec!["exited"]),
+        (Some("process"), vec!["exiting", "exited"]),
+    ] {
+        let mut child = std::process::Command::new(root.join("exits"))
+            .arg("sleep")
+            .current_dir(&root)
+            .spawn()
+            .expect("spawn exits");
+        let mut args = json!({ "pid": child.id() as i64 });
+        if let Some(mode) = asked {
+            args["stop_at_exit"] = json!(mode);
+        }
+        let attached = tool(&state, "attach", args).await;
+        assert_eq!(
+            attached["stop_at_exit"],
+            asked.unwrap_or("never"),
+            "{attached}"
+        );
+        let stops = kinds_to_exit(&state, 4).await;
+        let got: Vec<&str> = stops.iter().map(|s| s.0.as_str()).collect();
+        assert_eq!(got, kinds, "{asked:?}: {stops:?}");
+        assert_eq!(stops.last().unwrap().2, 3, "{stops:?}");
+        // Already reaped by the tracer: this only settles the handle.
+        let _ = child.wait();
+    }
 }
 
 /// Targets that never stop by themselves: `spin` busy-loops, `deadlock` parks two
@@ -2126,7 +2653,15 @@ async fn assert_fault_stop_at(state: &Arc<Mutex<AppState>>, stop: &Value, addr: 
     assert_eq!(regs["regs"]["rax"].as_u64(), Some(0), "{regs}");
 }
 
-fn assert_killed_by_sigsegv(gone: &Value) {
+/// The delivered fault ends the process: its exit stop (#490), then `signaled`.
+async fn assert_killed_by_sigsegv(state: &Arc<Mutex<AppState>>, resume: &str) {
+    let exiting = tool(state, resume, json!({})).await;
+    assert_eq!(
+        exiting["stop_reason"]["kind"], "exiting",
+        "{resume}: {exiting}"
+    );
+    assert_eq!(exiting["stop_reason"]["signal"], "SIGSEGV", "{exiting}");
+    let gone = tool(state, resume, json!({})).await;
     assert_eq!(gone["stop_reason"]["kind"], "signaled", "{gone}");
     assert_eq!(gone["stop_reason"]["signal"], "SIGSEGV", "{gone}");
 }
@@ -2144,7 +2679,7 @@ async fn fault_while_stepping_off_a_breakpoint_is_reported() {
         .await;
         let fault = tool(&state, resume, json!({})).await;
         assert_fault_stop_at(&state, &fault, addr).await;
-        assert_killed_by_sigsegv(&tool(&state, resume, json!({})).await);
+        assert_killed_by_sigsegv(&state, resume).await;
     }
 }
 
@@ -2164,7 +2699,7 @@ async fn fault_while_stepping_off_a_breakpoint_in_a_worker_ends_the_process() {
         let fault = tool(&state, resume, json!({})).await;
         assert_eq!(fault["stop_reason"]["tid"].as_i64(), worker, "{fault}");
         assert_fault_stop_at(&state, &fault, addr).await;
-        assert_killed_by_sigsegv(&tool(&state, resume, json!({})).await);
+        assert_killed_by_sigsegv(&state, resume).await;
     }
 }
 
@@ -2179,7 +2714,7 @@ async fn pass_through_signal_survives_a_fault_while_stepping_off() {
     assert_eq!(r, 0, "tgkill");
     let fault = cont(&state).await;
     assert_fault_stop_at(&state, &fault, addr).await;
-    let end = cont(&state).await;
+    let end = cont_to_exit(&state).await;
     assert_eq!(end["stop_reason"]["kind"], "exited", "{end}");
     assert_eq!(
         end["stop_reason"]["exit_code"], 7,
@@ -2291,8 +2826,7 @@ async fn signal_stops_carry_siginfo_and_can_be_suppressed() {
     assert_eq!(si["addr_hex"], "0x10", "{stop}");
     assert!(si.get("sender_pid").is_none(), "{stop}");
     // Delivered as before when nothing else is asked.
-    let gone = cont(&state).await;
-    assert_killed_by_sigsegv(&gone);
+    assert_killed_by_sigsegv(&state, "continue").await;
 
     // Repair in memory: skip the faulting load, drop the SIGSEGV, run to a clean exit.
     let (state, pid2, stop) = siginfo_stop("debug-siginfo-repair", "null").await;
@@ -2309,7 +2843,8 @@ async fn signal_stops_carry_siginfo_and_can_be_suppressed() {
     )
     .await
     .expect("continue returned");
-    assert_eq!(end["stop_reason"]["kind"], "exited", "{end}");
+    // The repaired run ends: its exit stop (#490) carries the signal_action.
+    assert_eq!(end["stop_reason"]["kind"], "exiting", "{end}");
     assert_eq!(end["stop_reason"]["exit_code"], 0, "{end}");
     assert_eq!(
         end["stop_reason"]["output"]["stdout"]["text"], "survived 1\n",
@@ -2330,6 +2865,9 @@ async fn signal_stops_carry_siginfo_and_can_be_suppressed() {
         assert_eq!(events[0]["kind"], "signal_suppressed", "{events}");
         assert_eq!(events[0]["signo"], libc::SIGSEGV, "{events}");
     }
+    let exit = cont(&state).await;
+    assert_eq!(exit["stop_reason"]["kind"], "exited", "{exit}");
+    assert_eq!(exit["stop_reason"]["exit_code"], 0, "{exit}");
 
     // A write to .rodata: mapped, but not writable.
     let (state, _, stop) = siginfo_stop("debug-siginfo-rodata", "rodata").await;
@@ -2357,9 +2895,11 @@ async fn signal_stops_carry_siginfo_and_can_be_suppressed() {
     assert!(si.get("addr").is_none(), "{stop}");
     // Dropped, SIGUSR1's default action (terminate) never runs.
     let end = tool(&state, "continue", json!({ "signal": "suppress" })).await;
-    assert_eq!(end["stop_reason"]["kind"], "exited", "{end}");
+    assert_eq!(end["stop_reason"]["kind"], "exiting", "{end}");
     assert_eq!(end["stop_reason"]["output"]["stdout"]["text"], "idle\n");
     assert_eq!(end["signal_action"]["kind"], "signal_suppressed", "{end}");
+    let exit = cont(&state).await;
+    assert_eq!(exit["stop_reason"]["kind"], "exited", "{exit}");
 
     // pthread_kill: tgkill from the target itself.
     let (state, pid, stop) = siginfo_stop("debug-siginfo-tkill", "tkill").await;
@@ -2368,13 +2908,15 @@ async fn signal_stops_carry_siginfo_and_can_be_suppressed() {
     assert_eq!(si["sender_pid"].as_i64(), Some(pid), "{stop}");
     // Dropped: the target runs on to its exit.
     let end = tool(&state, "continue", json!({ "signal": "suppress" })).await;
-    assert_eq!(end["stop_reason"]["kind"], "exited", "{end}");
+    assert_eq!(end["stop_reason"]["kind"], "exiting", "{end}");
+    let exit = cont(&state).await;
+    assert_eq!(exit["stop_reason"]["kind"], "exited", "{exit}");
 
     // Replace: the target's handler sees SIGTERM, sent by Petard, instead of SIGUSR1.
     let (state, _, stop) = siginfo_stop("debug-siginfo-replace", "replace").await;
     assert_eq!(stop["stop_reason"]["signal"], "SIGUSR1", "{stop}");
     let end = tool(&state, "continue", json!({ "signal": "SIGTERM" })).await;
-    assert_eq!(end["stop_reason"]["kind"], "exited", "{end}");
+    assert_eq!(end["stop_reason"]["kind"], "exiting", "{end}");
     assert_eq!(
         end["stop_reason"]["output"]["stdout"]["text"],
         format!("handled SIGTERM code={} pid={me}\n", libc::SI_USER),
@@ -2382,6 +2924,8 @@ async fn signal_stops_carry_siginfo_and_can_be_suppressed() {
     );
     assert_eq!(end["signal_action"]["kind"], "signal_replaced", "{end}");
     assert_eq!(end["signal_action"]["replacement"], "SIGTERM", "{end}");
+    let exit = cont(&state).await;
+    assert_eq!(exit["stop_reason"]["kind"], "exited", "{exit}");
 }
 
 // SI_KERNEL faults and traps leave si_addr 0, and a ptrace notification holds a pid
@@ -2402,11 +2946,13 @@ async fn siginfo_reports_no_addr_for_si_kernel_and_ptrace_notifications() {
     let next = next_insn(&state).await;
     tool(&state, "set_regs", json!({ "regs": { "rip": next } })).await;
     let end = tool(&state, "continue", json!({ "signal": "suppress" })).await;
-    assert_eq!(end["stop_reason"]["kind"], "exited", "{end}");
+    assert_eq!(end["stop_reason"]["kind"], "exiting", "{end}");
     let action = &end["signal_action"];
     assert_eq!(action["code_name"], "SI_KERNEL", "{end}");
     assert!(action["addr"].is_null(), "{end}");
     assert_eq!(action["fault_pc"].as_u64(), Some(rip), "{end}");
+    let exit = cont(&state).await;
+    assert_eq!(exit["stop_reason"]["kind"], "exited", "{exit}");
 
     // The program's own int3: SIGTRAP SI_KERNEL, never pending, so `signal` is refused.
     let (state, _, stop) = siginfo_stop("debug-siginfo-int3", "int3").await;
@@ -2419,11 +2965,13 @@ async fn siginfo_reports_no_addr_for_si_kernel_and_ptrace_notifications() {
         .expect_err("nothing pending at a SIGTRAP stop");
     assert!(format!("{err:#}").contains("SIGTRAP"), "{err:#}");
     let end = cont(&state).await;
-    assert_eq!(end["stop_reason"]["kind"], "exited", "{end}");
+    assert_eq!(end["stop_reason"]["kind"], "exiting", "{end}");
     assert_eq!(
         end["stop_reason"]["output"]["stdout"]["text"],
         "after int3\n"
     );
+    let exit = cont(&state).await;
+    assert_eq!(exit["stop_reason"]["kind"], "exited", "{exit}");
 
     // `step` from a signal stop into its handler: the kernel's ptrace notification.
     let (state, pid, stop) = siginfo_stop("debug-siginfo-handler", "handler").await;
@@ -2460,9 +3008,10 @@ async fn continue_signal_argument_is_validated() {
         .expect_err("refused");
     assert!(format!("{err:#}").contains("no pending signal"), "{err:#}");
     // Still stopped at the start: a plain continue runs it to the end.
-    let end = cont(&state).await;
+    let end = cont_to_exit(&state).await;
     assert_eq!(end["stop_reason"]["kind"], "exited", "{end}");
-    assert_eq!(end["stop_reason"]["output"]["stdout"]["text"], "idle\n");
+    let out = tool(&state, "read_output", json!({})).await;
+    assert_eq!(out["stdout"]["text"], "idle\n", "{out}");
 }
 
 /// Two workers deadlocked ABBA on futex-backed mutexes plus a spinner; once all three
@@ -2540,11 +3089,20 @@ async fn continue_reports_exit_when_main_returns_past_stopped_threads() {
     // Without a breakpoint the fixture simply exits.
     tool(&state, "launch", json!({ "binary": "stuck" })).await;
     let exit = cont_within(10).await.expect("continue to exit returned");
+    assert_eq!(exit["stop_reason"]["kind"], "exiting", "{exit}");
+    let exit = cont_within(10).await.expect("continue to exit returned");
     assert_eq!(exit["stop_reason"]["kind"], "exited", "{exit}");
     assert_eq!(exit["stop_reason"]["exit_code"], 0, "{exit}");
 
+    // Every other run without the exit stop (#490), the way it ran before it.
     for run in 0..30 {
-        tool(&state, "launch", json!({ "binary": "stuck" })).await;
+        let stop_at_exit = if run % 2 == 0 { "process" } else { "never" };
+        tool(
+            &state,
+            "launch",
+            json!({ "binary": "stuck", "stop_at_exit": stop_at_exit }),
+        )
+        .await;
         tool(&state, "set_breakpoint", json!({ "addr": "quit" })).await;
         let stop = cont_within(10)
             .await
@@ -2557,9 +3115,16 @@ async fn continue_reports_exit_when_main_returns_past_stopped_threads() {
             stop["stop_reason"]["threads"].as_u64().unwrap_or(1) >= 4,
             "run {run}: {stop}"
         );
-        let exit = cont_within(5)
+        let mut exit = cont_within(5)
             .await
             .unwrap_or_else(|_| panic!("run {run}: continue past exit_group hung"));
+        if stop_at_exit == "process" {
+            assert_eq!(exit["stop_reason"]["kind"], "exiting", "run {run}: {exit}");
+            assert_eq!(exit["stop_reason"]["exit_code"], 0, "run {run}: {exit}");
+            exit = cont_within(5)
+                .await
+                .unwrap_or_else(|_| panic!("run {run}: continue past exiting hung"));
+        }
         assert_eq!(exit["stop_reason"]["kind"], "exited", "run {run}: {exit}");
         assert_eq!(exit["stop_reason"]["exit_code"], 0, "run {run}: {exit}");
     }
@@ -2590,7 +3155,14 @@ async fn step_and_continue_over_exit_group_with_other_threads_stopped() {
     .await;
     for run in 0..20 {
         let what = format!("run {run}");
-        let launched = tool(&state, "launch", json!({ "binary": "stuck" })).await;
+        // Step and continue, each with and without the exit stop (#490).
+        let stop_at_exit = if run % 4 < 2 { "process" } else { "never" };
+        let launched = tool(
+            &state,
+            "launch",
+            json!({ "binary": "stuck", "stop_at_exit": stop_at_exit }),
+        )
+        .await;
         let leader = launched["pid"].as_i64().unwrap();
         // `mov $231, %eax` (5 bytes) and `xor %edi, %edi` (2) come first.
         tool(&state, "set_breakpoint", json!({ "addr": "quit+7" })).await;
@@ -2602,7 +3174,15 @@ async fn step_and_continue_over_exit_group_with_other_threads_stopped() {
             "{what}: {stop}"
         );
         let over = if run % 2 == 0 { "step" } else { "continue" };
-        let exit = tool_within(&state, over, 5, &what).await;
+        let mut exit = tool_within(&state, over, 5, &what).await;
+        if stop_at_exit == "process" {
+            // The step-off ran exit_group: the leader's exit stop.
+            let reason = &exit["stop_reason"];
+            assert_eq!(reason["kind"], "exiting", "{what} {over}: {exit}");
+            assert_eq!(reason["tid"].as_i64(), Some(leader), "{exit}");
+            assert_eq!(reason["exit_code"], 0, "{what} {over}: {exit}");
+            exit = tool_within(&state, over, 5, &what).await;
+        }
         assert_eq!(
             exit["stop_reason"]["kind"], "exited",
             "{what} {over}: {exit}"
@@ -2640,19 +3220,33 @@ async fn continue_reports_exit_when_main_exits_as_a_worker_reports_a_breakpoint(
     let _serial = crate::tracer::TEST_SERIAL.lock().await;
     let (state, _root) =
         pthread_state("debug-exit-during-hits", "hits", EXIT_DURING_HITS_FIXTURE).await;
-    for run in 0..5 {
-        tool(&state, "launch", json!({ "binary": "hits" })).await;
+    for run in 0..6 {
+        // Every other run without the exit stop (#490), the way it ran before it.
+        let stop_at_exit = if run % 2 == 0 { "process" } else { "never" };
+        tool(
+            &state,
+            "launch",
+            json!({ "binary": "hits", "stop_at_exit": stop_at_exit }),
+        )
+        .await;
         tool(&state, "set_breakpoint", json!({ "addr": "hit" })).await;
         let mut stops = 0;
+        let mut exiting = 0;
         let exit = loop {
             let what = format!("run {run} continue {stops}");
             let stop = tool_within(&state, "continue", 5, &what).await;
             match stop["stop_reason"]["kind"].as_str() {
                 Some("breakpoint") => stops += 1,
+                Some("exiting") => {
+                    assert_eq!(stop["stop_reason"]["exit_code"], 0, "{what}: {stop}");
+                    exiting += 1;
+                }
                 _ => break stop,
             }
             assert!(stops < 1000, "run {run}: main never exited");
         };
+        let want = if stop_at_exit == "process" { 1 } else { 0 };
+        assert_eq!(exiting, want, "run {run}: exit stops");
         assert_eq!(exit["stop_reason"]["kind"], "exited", "run {run}: {exit}");
         assert_eq!(exit["stop_reason"]["exit_code"], 0, "run {run}: {exit}");
         assert!(stops >= 30, "run {run}: {stops} hits before the exit");
@@ -2696,7 +3290,7 @@ async fn watchpoint_fires_in_any_thread_and_reset_never_hangs() {
 
     // Control is still usable afterwards.
     tool(&state, "launch", json!({ "binary": "threads" })).await;
-    let exit = cont(&state).await;
+    let exit = cont_to_exit(&state).await;
     assert_eq!(exit["stop_reason"]["kind"], "exited", "{exit}");
 }
 
@@ -3529,7 +4123,7 @@ async fn log_and_conditional_breakpoints_count_hits_without_stopping() {
     .await;
     let exit = cont(&state).await;
     let reason = &exit["stop_reason"];
-    assert_eq!(reason["kind"], "exited", "{exit}");
+    assert_eq!(reason["kind"], "exiting", "{exit}");
     assert_eq!(reason["logged"]["logged_hits"], 4, "{exit}");
     let summary = tool(&state, "hit_summary", json!({})).await;
     assert_eq!(summary["total_hits"], 4, "{summary}");
@@ -3556,6 +4150,8 @@ async fn log_and_conditional_breakpoints_count_hits_without_stopping() {
     assert_eq!(summary["started_by"], "launch", "{summary}");
     let first_pid = summary["pid"].clone();
     assert!(first_pid.is_i64(), "{summary}");
+    let exit = cont(&state).await;
+    assert_eq!(exit["stop_reason"]["kind"], "exited", "{exit}");
 
     // #319: a relaunch starts a fresh log; the first run stays readable.
     tool(&state, "launch", json!({ "binary": "threads" })).await;
@@ -3570,7 +4166,7 @@ async fn log_and_conditional_breakpoints_count_hits_without_stopping() {
     let prev = tool(&state, "hit_summary", json!({ "previous": true })).await;
     assert_eq!(prev["total_hits"], 4, "{prev}");
     assert_eq!(prev["pid"], first_pid, "{prev}");
-    let exit = cont(&state).await;
+    let exit = cont_to_exit(&state).await;
     assert_eq!(exit["stop_reason"]["kind"], "exited", "{exit}");
 
     // Conditional breakpoint: stops only when bump's argument (rdi) is 2.
@@ -3602,7 +4198,7 @@ async fn log_and_conditional_breakpoints_count_hits_without_stopping() {
     .await;
     assert!(later["id"].is_u64(), "{later}");
     tool(&state, "remove_breakpoint", json!({ "id": later["id"] })).await;
-    let exit = cont(&state).await;
+    let exit = cont_to_exit(&state).await;
     assert_eq!(exit["stop_reason"]["kind"], "exited", "{exit}");
 }
 
@@ -3667,9 +4263,14 @@ async fn log_order_run(state: &Arc<Mutex<AppState>>, ring: Option<u64>) -> (Valu
         let s = tool(state, "hit_summary", json!({ "ring": rows })).await;
         assert_eq!(s["ring"]["max_rows"], rows, "{s}");
     }
+    let exiting = cont(state).await;
+    assert_eq!(exiting["stop_reason"]["kind"], "exiting", "{exiting}");
+    assert_eq!(
+        exiting["stop_reason"]["logged"]["logged_hits"], 6,
+        "{exiting}"
+    );
     let exit = cont(state).await;
     assert_eq!(exit["stop_reason"]["kind"], "exited", "{exit}");
-    assert_eq!(exit["stop_reason"]["logged"]["logged_hits"], 6, "{exit}");
     (set["id"].clone(), read["id"].clone())
 }
 
@@ -4107,7 +4708,7 @@ async fn hit_logs_stay_with_their_target_across_select_target() {
     let b_pid = b["pid"].as_i64().expect("pid");
     assert_ne!(a_pid, b_pid);
     tool(&state, "select_target", json!({ "pid": a_pid })).await;
-    let exit = cont(&state).await;
+    let exit = cont_to_exit(&state).await;
     assert_eq!(exit["stop_reason"]["kind"], "exited", "{exit}");
     let a_log = tool(&state, "hit_summary", json!({})).await;
     assert_eq!(a_log["pid"], a_pid, "{a_log}");
@@ -4336,12 +4937,10 @@ async fn vfork_from_second_thread_child_runs_bp_code() {
             "hit {hit}: {stop}"
         );
     }
-    let exit = cont(&state).await;
+    let exit = cont_to_exit(&state).await;
     assert_eq!(exit["stop_reason"]["kind"], "exited", "{exit}");
-    assert_eq!(
-        exit["stop_reason"]["output"]["stdout"]["text"], "ok=8\n",
-        "{exit}"
-    );
+    let out = tool(&state, "read_output", json!({})).await;
+    assert_eq!(out["stdout"]["text"], "ok=8\n", "{out}");
 }
 
 /// Another thread keeps stopping at `tick` while vfork children spin in `child_fn`:
@@ -4406,11 +5005,13 @@ async fn vfork_child_never_sees_int3_when_another_thread_stops() {
             );
             continue;
         }
-        break stop;
+        assert_eq!(stop["stop_reason"]["kind"], "exiting", "{stop}");
+        break cont(&state).await;
     };
     assert!(hits > 0, "tick must stay armed across vforks: {exit}");
     assert_eq!(exit["stop_reason"]["kind"], "exited", "{exit}");
-    let out = text(&exit["stop_reason"]["output"]["stdout"]["text"]).to_string();
+    let out = tool(&state, "read_output", json!({})).await;
+    let out = text(&out["stdout"]["text"]).to_string();
     assert!(out.contains("trapped=0 other=0"), "{out}");
 }
 
@@ -4582,6 +5183,10 @@ async fn hits_after_exec(state: &Arc<Mutex<AppState>>) -> usize {
         if stop["stop_reason"]["kind"] == "breakpoint" {
             hits += 1;
             continue;
+        }
+        // Launched targets stop at their exit first; attached ones do not (#490).
+        if stop["stop_reason"]["kind"] == "exiting" {
+            break cont(&state).await;
         }
         break stop;
     };
@@ -5165,13 +5770,14 @@ async fn force_return_pops_frame_with_value() {
             "{opt}: IR process node evidence"
         );
 
-        let exit = cont(&state).await;
+        let exit = cont_to_exit(&state).await;
         assert_eq!(exit["stop_reason"]["kind"], "exited", "{opt}: {exit}");
+        let out = tool(&state, "read_output", json!({})).await;
         assert_eq!(
-            exit["stop_reason"]["output"]["stdout"]["text"],
+            out["stdout"]["text"],
             "parse=-1,2 calls=1\nbuf=NULL path allocs=0\nratio=2.50\n\
              clobber=5,6 keep=1007 k2=3022\n",
-            "{opt}: {exit}"
+            "{opt}: {out}"
         );
     }
 }
@@ -5240,9 +5846,10 @@ async fn force_return_without_cfi_is_exact_only_at_the_entry() {
         .to_string();
     assert!(bad.contains("not an integer"), "{bad}");
 
-    let exit = cont(&state).await;
+    let exit = cont_to_exit(&state).await;
     assert_eq!(exit["stop_reason"]["kind"], "exited", "{exit}");
-    let stdout = text(&exit["stop_reason"]["output"]["stdout"]["text"]);
+    let out = tool(&state, "read_output", json!({})).await;
+    let stdout = text(&out["stdout"]["text"]);
     // Neither parse body reached `parse_calls++`.
     assert!(stdout.starts_with("parse=-1,7 calls=0\n"), "{stdout}");
 }
@@ -5381,9 +5988,10 @@ async fn force_return_refuses_sret_and_long_double_returns() {
     let why = text(&fl_only["warnings"][0]);
     assert!(why.contains("rax") && why.contains("value"), "{fl_only}");
 
-    let exit = cont(&state).await;
+    let exit = cont_to_exit(&state).await;
     assert_eq!(exit["stop_reason"]["kind"], "exited", "{exit}");
-    let stdout = text(&exit["stop_reason"]["output"]["stdout"]["text"]);
+    let out = tool(&state, "read_output", json!({})).await;
+    let stdout = text(&out["stdout"]["text"]);
     assert!(stdout.ends_with(" ld=1.0 pair=7,8 half=9.25\n"), "{stdout}");
 }
 
@@ -5454,10 +6062,11 @@ async fn force_return_treats_nontrivial_cpp_class_as_sret() {
     assert_eq!(plain["exact"], false, "{plain}");
     assert!(text(&plain["warnings"][0]).contains("aggregate"), "{plain}");
 
-    let exit = cont(&state).await;
+    let exit = cont_to_exit(&state).await;
     assert_eq!(exit["stop_reason"]["kind"], "exited", "{exit}");
-    let stdout = text(&exit["stop_reason"]["output"]["stdout"]["text"]);
-    assert_eq!(stdout, "fd=4 plain=9\n", "{exit}");
+    let out = tool(&state, "read_output", json!({})).await;
+    let stdout = text(&out["stdout"]["text"]);
+    assert_eq!(stdout, "fd=4 plain=9\n", "{out}");
 }
 
 /// One process event per mode, then `tick(child pid or status)` (#485).
@@ -5553,7 +6162,12 @@ async fn assert_fork_reported(state: &Arc<Mutex<AppState>>, pid: i64, stop: &Val
     );
     let child = tool(state, "get_regs", json!({})).await["regs"]["rdi"].clone();
     assert_eq!(forks[0]["child_pid"], child, "{stop}");
-    let exit = cont(state).await;
+    // Launched: through the exiting stop (#490); attached: straight to the exit.
+    let mut exit = cont(state).await;
+    if exit["stop_reason"]["kind"] == "exiting" {
+        assert!(exit["stop_reason"].get("events").is_none(), "{exit}");
+        exit = cont(state).await;
+    }
     assert_eq!(exit["stop_reason"]["kind"], "exited", "{exit}");
     assert!(exit["stop_reason"].get("events").is_none(), "{exit}");
 }
@@ -5589,7 +6203,7 @@ async fn system_reports_the_vfork_but_not_the_released_childs_exec() {
         regs["regs"]["rdi"], 0,
         "system(\"true\") returned 0: {regs}"
     );
-    let exit = cont(&state).await;
+    let exit = cont_to_exit(&state).await;
     assert_eq!(exit["stop_reason"]["kind"], "exited", "{exit}");
 }
 
@@ -5617,13 +6231,15 @@ async fn exec_of_self_is_reported_on_the_exit_stop() {
         json!({ "binary": "pe", "args": ["exec"] }),
     )
     .await;
+    // The exec is reported on the next stop: the exiting stop (#490).
     let exit = cont(&state).await;
-    assert_eq!(exit["stop_reason"]["kind"], "exited", "{exit}");
+    assert_eq!(exit["stop_reason"]["kind"], "exiting", "{exit}");
     assert_eq!(exit["stop_reason"]["exit_code"], 0, "{exit}");
-    assert_eq!(
-        exit["stop_reason"]["output"]["stdout"]["text"],
-        "mode=after\n"
-    );
+    let gone = cont(&state).await;
+    assert_eq!(gone["stop_reason"]["kind"], "exited", "{gone}");
+    assert!(gone["stop_reason"].get("events").is_none(), "{gone}");
+    let out = tool(&state, "read_output", json!({})).await;
+    assert_eq!(out["stdout"]["text"], "mode=after\n", "{out}");
     let execs = events_of(&exit, "exec");
     assert_eq!(execs.len(), 1, "{exit}");
     assert_eq!(execs[0]["tid"], launched["pid"], "{exit}");

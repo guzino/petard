@@ -72,6 +72,10 @@ With `suppress` or a replacement the result carries `signal_action` (`{kind: "si
 { "timeout_ms": 5000, "signal": "suppress" }
 ```
 
+### Stop at exit
+
+`launch` and `attach` take `stop_at_exit` (`"process"`, `"threads"` or `"never"`; default `"process"` for `launch`, `"never"` for `attach`), echoed in the result. With `"process"`, when the target ends (`exit`, a raw `exit_group`, `return` from `main`, a fatal signal, or the last thread ending) `continue` stops once more with `kind = "exiting"`, the `tid` of the thread that ended it, and `exit_code` (masked to 8 bits, as the parent sees it) or `signal` (`"SIGABRT"`). A thread that ends alone (`pthread_exit`, the main thread's too), threads killed by another thread's `exit_group`, and threads an `execve` replaces never make this stop. A `step` that runs `exit_group` reports it too. The process is still there: `get_regs`, `backtrace`, `read_memory`, `frame_locals`, `list_threads` and `hit_summary` work, and the stop pc is inside the exit path (`_exit` <- `exit` <- caller). The exit cannot be cancelled, and `atexit` handlers and destructors have already run: set a breakpoint on `exit` to stop before them. The next `continue` (or `step`) lets the exit finish and reports `exited` / `signaled` as before. Other threads ending with the process do not add stops. `"threads"` also stops whenever a single thread ends by itself (`pthread_exit`) or by the fatal signal that ends the process, as `kind = "thread_exiting"` with that `tid` (one seen while the other threads are being stopped is held and reported next); `step` from there reports `thread_exited`, except on the main thread, where it continues. `reset` and `detach` work at either stop; a detached process finishes its exit with its own status. The exiting stop records `final_state` (`tid`, `pc`, `exit_code`, `signal`) on the IR process node, kept after the exit. A fatal signal is first reported as `kind = "signal"`, then as `exiting`, then as `signaled`.
+
 ## set_breakpoint / remove_breakpoint / breakpoint_limits
 
 ```json

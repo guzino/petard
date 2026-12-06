@@ -48,9 +48,22 @@ pub struct Task {
     /// interrupted it with `-ERESTART_RESTARTBLOCK`. The kernel continues it as
     /// `restart_syscall`, whose own registers no longer say what it waits for.
     pub restart_block: Option<crate::syscalls::SyscallCall>,
+    /// Reported in its PTRACE_EVENT_EXIT stop: the next resume ends it.
+    pub exiting: bool,
+    /// Seen in its PTRACE_EVENT_EXIT stop (#490). Once resumed from it the task is
+    /// dying: it never takes a SIGSTOP again and only its death is left to reap (a
+    /// leader that called `pthread_exit` stays a zombie until the last thread ends).
+    pub exit_seen: bool,
+    /// Its exit stop is the one that ends the whole process (`kind: "exiting"`).
+    pub group_exit: bool,
 }
 
 impl Task {
+    /// Resumed from its PTRACE_EVENT_EXIT stop: nothing but its death is left to see.
+    pub fn dying(&self) -> bool {
+        self.exit_seen && !self.stopped
+    }
+
     /// Keep `status` to report on the next resume, stamped with the time it was seen.
     pub fn hold(&mut self, status: WaitStatus) {
         self.held_siginfo = match status {
@@ -154,8 +167,18 @@ impl Tasks {
             .collect()
     }
 
+    /// Every task is in a ptrace stop or dying past its exit stop.
     pub fn all_stopped(&self) -> bool {
-        self.map.values().all(|t| t.stopped)
+        self.map.values().all(|t| t.stopped || t.dying())
+    }
+
+    /// Running tasks that can still take a SIGSTOP (not dying past their exit stop).
+    pub fn stoppable(&self) -> Vec<i32> {
+        self.map
+            .iter()
+            .filter(|(_, t)| !t.stopped && !t.dying())
+            .map(|(tid, _)| *tid)
+            .collect()
     }
 
     /// The oldest held stop, current thread first, removed from its task.
