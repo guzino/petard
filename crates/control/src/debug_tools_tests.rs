@@ -9351,6 +9351,366 @@ async fn hardware_and_software_breakpoint_share_an_address_across_threads() {
     }
 }
 
+/// `step` until the current thread's RIP is back on `tick` (#596), at most 200 times;
+/// every step before that must be a plain one. Returns the step that landed there.
+async fn step_back_onto(state: &Arc<Mutex<AppState>>, tick: u64) -> Value {
+    for _ in 0..200 {
+        let step = tool(state, "step", json!({})).await;
+        let regs = tool(state, "get_regs", json!({})).await;
+        if regs["regs"]["rip"].as_u64() == Some(tick) {
+            return step;
+        }
+        let reason = &step["stop_reason"];
+        let plain = match text(&reason["kind"]) {
+            "step" => true,
+            "signal" => reason["signal"] == "SIGTRAP",
+            _ => false,
+        };
+        assert!(plain, "{step}");
+    }
+    panic!("200 steps never came back to tick");
+}
+
+/// The hit counts of breakpoints `a` and `b` on the active target.
+async fn hits_of(state: &Arc<Mutex<AppState>>, (a, b): (u64, u64)) -> (u64, u64) {
+    let app = state.lock().await;
+    let count = |id| app.session.hit_count(id).expect("breakpoint exists");
+    (count(a), count(b))
+}
+
+/// Leave the stop a step made on `tick`. `step` runs the instruction there (`push
+/// rbp`) once, without a hit: RIP one byte on. `continue` stops on the next call's pass
+/// (`rdi` 3), never on the same one again.
+async fn leave_landing(state: &Arc<Mutex<AppState>>, tick: u64, by_step: bool) -> Value {
+    if by_step {
+        let step = tool(state, "step", json!({})).await;
+        assert_eq!(step["stop_reason"]["kind"], "step", "{step}");
+        let regs = tool(state, "get_regs", json!({})).await;
+        assert_eq!(regs["regs"]["rip"].as_u64(), Some(tick + 1), "{regs}");
+        step
+    } else {
+        let stop = cont(state).await;
+        let regs = tool(state, "get_regs", json!({})).await;
+        assert_eq!(regs["regs"]["rip"].as_u64(), Some(tick), "{stop} {regs}");
+        assert_eq!(regs["regs"]["rdi"].as_u64(), Some(3), "{stop} {regs}");
+        stop
+    }
+}
+
+/// A `step` that lands on an armed software breakpoint (#596): from the hit on `tick`,
+/// step until RIP is back on `tick` (the `call` of the next tick). That step is a hit
+/// of the breakpoint, counted once, with RIP on `tick` (no rewind). The next `step`
+/// runs `push rbp` once without counting again; or `continue` stops on the third call.
+/// The target then runs to a clean exit with `ticks=21`: before the fix the `push` ran
+/// twice and `tick`'s `ret` jumped into libc (SIGSEGV).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn step_onto_software_breakpoint_is_one_hit() {
+    let _serial = crate::tracer::TEST_SERIAL.lock().await;
+    for mode in ["process", "threads"] {
+        for by_step in [true, false] {
+            let ctx = format!("{mode} by_step={by_step}");
+            let name = format!("debug-step-onto-sw-{mode}-{by_step}");
+            let (state, tick) = sw_on_tick(&name, ("ticker", TICKER_FIXTURE), mode).await;
+            let first = cont(&state).await;
+            assert_eq!(first["stop_reason"]["kind"], "breakpoint", "{ctx}: {first}");
+            let id = first["stop_reason"]["breakpoint_id"].as_u64().expect("id");
+            assert_eq!(hits_of(&state, (id, id)).await, (1, 1), "{ctx}");
+            let landed = step_back_onto(&state, tick).await;
+            let reason = &landed["stop_reason"];
+            assert_eq!(reason["kind"], "breakpoint", "{ctx}: {landed}");
+            assert_eq!(reason["breakpoint_id"], id, "{ctx}: {landed}");
+            assert_eq!(reason["also_hit"], Value::Null, "{ctx}: {landed}");
+            assert_eq!(hits_of(&state, (id, id)).await, (2, 2), "{ctx}");
+            let left = leave_landing(&state, tick, by_step).await;
+            let (from, most) = if by_step {
+                assert_eq!(hits_of(&state, (id, id)).await, (2, 2), "{ctx}: {left}");
+                (3, 4)
+            } else {
+                assert_eq!(left["stop_reason"]["kind"], "breakpoint", "{ctx}: {left}");
+                assert_eq!(hits_of(&state, (id, id)).await, (3, 3), "{ctx}: {left}");
+                (4, 3)
+            };
+            let stops = site_stops_to_exit(&state, tick, (id, id), "ticks=21\n", most).await;
+            let want: Vec<_> = (from..=6u64)
+                .map(|n| ("breakpoint", json!(id), Value::Null, (n, n)))
+                .collect();
+            assert_eq!(site_rows(&stops), want, "{ctx}");
+        }
+    }
+}
+
+/// The same with a hardware execute breakpoint on `tick` too (#596 on #578's site): the
+/// landing step is one hit of both ids, reported as a stop on that site under
+/// `continue` is (the lower id, the other in `also_hit`). The next `step` runs `push
+/// rbp` once with the DR slot masked, and the target runs to a clean exit.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn step_onto_hardware_and_software_breakpoint_is_one_hit() {
+    let _serial = crate::tracer::TEST_SERIAL.lock().await;
+    for mode in ["process", "threads"] {
+        for hw_first in [true, false] {
+            let ctx = format!("{mode} hw_first={hw_first}");
+            let name = format!("debug-step-onto-hw-sw-{mode}-{hw_first}");
+            let fixture = ("ticker", TICKER_FIXTURE);
+            let (state, tick, (hw, sw)) =
+                hw_and_sw_on_tick(&name, fixture, mode, hw_first, None).await;
+            let (kind, id, other) = if hw_first {
+                ("hardware_breakpoint", hw, sw)
+            } else {
+                ("breakpoint", sw, hw)
+            };
+            let first = cont(&state).await;
+            assert_eq!(first["stop_reason"]["kind"], kind, "{ctx}: {first}");
+            assert_eq!(hits_of(&state, (hw, sw)).await, (1, 1), "{ctx}");
+            let landed = step_back_onto(&state, tick).await;
+            let reason = &landed["stop_reason"];
+            assert_eq!(reason["kind"], kind, "{ctx}: {landed}");
+            assert_eq!(reason["breakpoint_id"], id, "{ctx}: {landed}");
+            assert_eq!(reason["also_hit"], json!([other]), "{ctx}: {landed}");
+            assert_eq!(hits_of(&state, (hw, sw)).await, (2, 2), "{ctx}");
+            leave_landing(&state, tick, true).await;
+            assert_eq!(hits_of(&state, (hw, sw)).await, (2, 2), "{ctx}");
+            let stops = site_stops_to_exit(&state, tick, (hw, sw), "ticks=21\n", 4).await;
+            let want: Vec<_> = (3..=6u64)
+                .map(|n| (kind, json!(id), json!([other]), (n, n)))
+                .collect();
+            assert_eq!(site_rows(&stops), want, "{ctx}");
+        }
+    }
+}
+
+/// A step that lands on a site whose ids would not stop there (#596): a false
+/// condition and a `log` action. The hit is counted and logged, the step is reported
+/// as a plain step (with `logged`), and the next `step` runs `push rbp` once.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn step_onto_conditional_breakpoint_counts_without_stopping() {
+    let _serial = crate::tracer::TEST_SERIAL.lock().await;
+    let (state, _root) = pthread_state("debug-step-onto-cond", "ticker", TICKER_FIXTURE).await;
+    tool(&state, "launch", json!({ "binary": "ticker" })).await;
+    let tick = symbol_addr(&state, "tick").await;
+    let cond = json!({ "addr": tick, "condition": "rdi != 2" });
+    let id = tool(&state, "set_breakpoint", cond).await["id"]
+        .as_u64()
+        .expect("id");
+    let log = json!({ "addr": tick, "action": "log" });
+    let log = tool(&state, "set_breakpoint", log).await["id"]
+        .as_u64()
+        .expect("log id");
+    let first = cont(&state).await;
+    assert_eq!(first["stop_reason"]["breakpoint_id"], id, "{first}");
+    assert_eq!(hits_of(&state, (id, log)).await, (1, 1));
+    let landed = step_back_onto(&state, tick).await;
+    let reason = &landed["stop_reason"];
+    assert_eq!(reason["kind"], "signal", "{landed}");
+    assert_eq!(reason["signal"], "SIGTRAP", "{landed}");
+    assert_eq!(reason["breakpoint_id"], Value::Null, "{landed}");
+    assert_eq!(reason["logged"]["logged_hits"], 1, "{landed}");
+    assert_eq!(hits_of(&state, (id, log)).await, (2, 2));
+    leave_landing(&state, tick, true).await;
+    assert_eq!(hits_of(&state, (id, log)).await, (2, 2));
+    let stops = site_stops_to_exit(&state, tick, (id, log), "ticks=21\n", 4).await;
+    let want: Vec<_> = (3..=6u64)
+        .map(|n| ("breakpoint", json!(id), Value::Null, (n, n)))
+        .collect();
+    assert_eq!(site_rows(&stops), want);
+}
+
+/// `continue` to a clean exit printing `stdout`, at most `most` stops; returns the hit
+/// counts of `ids` at the last stop before the exit.
+async fn hits_at_exit(
+    state: &Arc<Mutex<AppState>>,
+    ids: &[u64],
+    stdout: &str,
+    most: usize,
+) -> Vec<u64> {
+    let mut last = Vec::new();
+    for _ in 0..most {
+        let stop = cont(state).await;
+        let reason = &stop["stop_reason"];
+        match text(&reason["kind"]) {
+            "exited" => {
+                assert_eq!(reason["exit_code"], 0, "{stop}");
+                let out = tool(state, "read_output", json!({})).await;
+                assert_eq!(out["stdout"]["text"], stdout, "{out}");
+                return last;
+            }
+            "breakpoint" | "hardware_breakpoint" | "watchpoint" | "exiting" => {}
+            _ => panic!("unexpected stop: {stop}"),
+        }
+        let app = state.lock().await;
+        last = ids
+            .iter()
+            .map(|id| app.session.hit_count(*id).expect("breakpoint exists"))
+            .collect();
+    }
+    panic!("no exit within {most} stops");
+}
+
+/// A hardware and a software breakpoint on `tick`, a step lands on it (#596), then
+/// one of them is removed. The landing counted the hardware hit and left RF set, as
+/// the CPU does after that breakpoint's own trap: with the software id (and its
+/// step-off) gone, the next `step` or `continue` runs `push rbp` without tripping the
+/// hardware slot again on the same pass. Either way the kept id counts six hits.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn step_onto_hardware_and_software_breakpoint_then_remove_one() {
+    let _serial = crate::tracer::TEST_SERIAL.lock().await;
+    for remove_sw in [true, false] {
+        for by_step in [true, false] {
+            let ctx = format!("remove_sw={remove_sw} by_step={by_step}");
+            let name = format!("debug-step-onto-hw-sw-rm-{remove_sw}-{by_step}");
+            let fixture = ("ticker", TICKER_FIXTURE);
+            let (state, tick, (hw, sw)) =
+                hw_and_sw_on_tick(&name, fixture, "process", true, None).await;
+            cont(&state).await;
+            step_back_onto(&state, tick).await;
+            assert_eq!(hits_of(&state, (hw, sw)).await, (2, 2), "{ctx}");
+            let (gone, kept) = if remove_sw { (sw, hw) } else { (hw, sw) };
+            tool(&state, "remove_breakpoint", json!({ "id": gone })).await;
+            // With the software ids gone there is no step-off: a plain step.
+            let left = if by_step && remove_sw {
+                let step = tool(&state, "step", json!({})).await;
+                assert_eq!(step["stop_reason"]["signal"], "SIGTRAP", "{ctx}: {step}");
+                assert_eq!(step["stop_reason"]["breakpoint_id"], Value::Null, "{step}");
+                let regs = tool(&state, "get_regs", json!({})).await;
+                assert_eq!(regs["regs"]["rip"].as_u64(), Some(tick + 1), "{regs}");
+                step
+            } else {
+                leave_landing(&state, tick, by_step).await
+            };
+            let want = if by_step { 2 } else { 3 };
+            assert_eq!(hits_of(&state, (kept, kept)).await.0, want, "{ctx}: {left}");
+            let last = hits_at_exit(&state, &[kept], "ticks=21\n", 8).await;
+            assert_eq!(last, [6], "{ctx}");
+        }
+    }
+}
+
+/// A breakpoint's step-off that lands on the next armed site (#596): breakpoints on
+/// `tick` and `tick+1`. The `step` off `tick` is a hit of `tick+1`, counted once; the
+/// next `step` runs that instruction once, and both count six hits by the exit.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn step_off_landing_on_the_next_site_is_one_hit() {
+    let _serial = crate::tracer::TEST_SERIAL.lock().await;
+    let (state, _root) = pthread_state("debug-step-off-land", "ticker", TICKER_FIXTURE).await;
+    tool(&state, "launch", json!({ "binary": "ticker" })).await;
+    let tick = symbol_addr(&state, "tick").await;
+    let b1 = tool(&state, "set_breakpoint", json!({ "addr": tick })).await["id"]
+        .as_u64()
+        .expect("id");
+    let b2 = tool(&state, "set_breakpoint", json!({ "addr": tick + 1 })).await["id"]
+        .as_u64()
+        .expect("id");
+    let first = cont(&state).await;
+    assert_eq!(first["stop_reason"]["breakpoint_id"], b1, "{first}");
+    let step = tool(&state, "step", json!({})).await;
+    let reason = &step["stop_reason"];
+    assert_eq!(reason["kind"], "breakpoint", "{step}");
+    assert_eq!(reason["breakpoint_id"], b2, "{step}");
+    let regs = tool(&state, "get_regs", json!({})).await;
+    assert_eq!(regs["regs"]["rip"].as_u64(), Some(tick + 1), "{regs}");
+    assert_eq!(hits_of(&state, (b1, b2)).await, (1, 1));
+    let step = tool(&state, "step", json!({})).await;
+    assert_eq!(step["stop_reason"]["kind"], "step", "{step}");
+    let regs = tool(&state, "get_regs", json!({})).await;
+    assert_ne!(regs["regs"]["rip"].as_u64(), Some(tick + 1), "{regs}");
+    assert_eq!(hits_of(&state, (b1, b2)).await, (1, 1));
+    let last = hits_at_exit(&state, &[b1, b2], "ticks=21\n", 12).await;
+    assert_eq!(last, [6, 6]);
+}
+
+const SIGNAL_HANDLER_FIXTURE: &str = r#"#include <signal.h>
+#include <stdio.h>
+#include <unistd.h>
+volatile int handled;
+void on_usr1(int s) { (void)s; handled++; }
+int main(void) {
+    signal(SIGUSR1, on_usr1);
+    kill(getpid(), SIGUSR1);
+    kill(getpid(), SIGUSR1);
+    printf("handled=%d\n", handled);
+    return 0;
+}
+"#;
+
+/// A `step` from a signal stop enters the handler (#596): with a breakpoint on the
+/// handler, that is a hit of it, though the trap is not a TRAP_TRACE one. The next
+/// `step` runs the handler's first instruction once, and the second signal's handler
+/// run hits it again: two hits and `handled=2`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn step_into_signal_handler_onto_breakpoint_is_one_hit() {
+    let _serial = crate::tracer::TEST_SERIAL.lock().await;
+    let (state, _root) = pthread_state("debug-step-sig-land", "sig", SIGNAL_HANDLER_FIXTURE).await;
+    tool(&state, "launch", json!({ "binary": "sig" })).await;
+    let handler = symbol_addr(&state, "on_usr1").await;
+    let id = tool(&state, "set_breakpoint", json!({ "addr": handler })).await["id"]
+        .as_u64()
+        .expect("id");
+    let first = cont(&state).await;
+    assert_eq!(first["stop_reason"]["signal"], "SIGUSR1", "{first}");
+    let step = tool(&state, "step", json!({})).await;
+    let reason = &step["stop_reason"];
+    let regs = tool(&state, "get_regs", json!({})).await;
+    assert_eq!(regs["regs"]["rip"].as_u64(), Some(handler), "{step} {regs}");
+    assert_eq!(reason["kind"], "breakpoint", "{step}");
+    assert_eq!(reason["breakpoint_id"], id, "{step}");
+    assert_eq!(hits_of(&state, (id, id)).await, (1, 1));
+    let step = tool(&state, "step", json!({})).await;
+    assert_eq!(step["stop_reason"]["kind"], "step", "{step}");
+    let regs = tool(&state, "get_regs", json!({})).await;
+    assert_eq!(regs["regs"]["rip"].as_u64(), Some(handler + 1), "{regs}");
+    let mut last = Vec::new();
+    for _ in 0..6 {
+        let stop = cont(&state).await;
+        let reason = &stop["stop_reason"];
+        match text(&reason["kind"]) {
+            "exited" => {
+                assert_eq!(reason["exit_code"], 0, "{stop}");
+                break;
+            }
+            // The second SIGUSR1 stop, then its handler's hit.
+            "signal" => assert_eq!(reason["signal"], "SIGUSR1", "{stop}"),
+            "exiting" => {}
+            "breakpoint" => last.push(hits_of(&state, (id, id)).await.0),
+            _ => panic!("unexpected stop: {stop}"),
+        }
+    }
+    assert_eq!(last, [2]);
+    let out = tool(&state, "read_output", json!({})).await;
+    assert_eq!(out["stdout"]["text"], "handled=2\n", "{out}");
+}
+
+/// A `step` that both trips a data watchpoint and lands on an armed site (#596): the
+/// `call` into `tick` writes the watched return-address slot. The watchpoint is the
+/// stop reported, with the breakpoint in `also_hit` and its hit counted; the next
+/// `step` (or `continue`) runs `push rbp` once, and `tick` counts six hits by the exit.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn step_onto_breakpoint_that_trips_a_watchpoint_is_one_hit() {
+    let _serial = crate::tracer::TEST_SERIAL.lock().await;
+    for by_step in [true, false] {
+        let name = format!("debug-step-watch-land-{by_step}");
+        let (state, tick) = sw_on_tick(&name, ("ticker", TICKER_FIXTURE), "process").await;
+        let first = cont(&state).await;
+        let id = first["stop_reason"]["breakpoint_id"].as_u64().expect("id");
+        let regs = tool(&state, "get_regs", json!({})).await;
+        let rsp = regs["regs"]["rsp"].as_u64().expect("rsp");
+        let w = json!({ "addr": rsp, "kind": "watch_write", "len": 8 });
+        let w = tool(&state, "set_breakpoint", w).await["id"]
+            .as_u64()
+            .expect("watch id");
+        let landed = step_back_onto(&state, tick).await;
+        let reason = &landed["stop_reason"];
+        assert_eq!(reason["kind"], "watchpoint", "{landed}");
+        assert_eq!(reason["breakpoint_id"], w, "{landed}");
+        assert_eq!(reason["also_hit"], json!([id]), "{landed}");
+        assert_eq!(hits_of(&state, (id, w)).await, (2, 1));
+        if by_step {
+            leave_landing(&state, tick, true).await;
+            assert_eq!(hits_of(&state, (id, w)).await, (2, 1));
+        }
+        let last = hits_at_exit(&state, &[id], "ticks=21\n", 200).await;
+        assert_eq!(last, [6], "by_step={by_step}");
+    }
+}
+
 /// What `push_watch_to_exit` saw: breakpoint stops per tid, and each watchpoint stop as
 /// `(tid, old_hex, new_hex)`.
 #[derive(Debug, Default)]
@@ -9524,5 +9884,355 @@ async fn software_breakpoint_step_off_reports_its_watchpoint_hit_across_threads(
         let per_tid: Vec<usize> = seen.breakpoint_stops.values().copied().collect();
         assert_eq!(per_tid, [6, 6], "{mode}: {seen:?}");
         assert_six_push_hits(&seen, mode);
+    }
+}
+
+/// One 16-byte `movaps` store over `gh.a` and `gh.b` per pass (#602). `store16` is that
+/// instruction and a `ret`; pass `i` (in `rdi`) writes `a = i` and `b = 100 + i`.
+const WIDE_STORE_FIXTURE: &str = r#"#include <emmintrin.h>
+#include <stdio.h>
+struct pair { long a; long b; };
+struct pair gh __attribute__((aligned(16)));
+void store16(long i, __m128i v);
+__asm__(".text\n"
+        ".globl store16\n"
+        ".type store16, @function\n"
+        "store16:\n"
+        "    movaps %xmm0, gh(%rip)\n"
+        "    ret\n"
+        ".size store16, .-store16\n");
+int main(void) {
+    for (long i = 1; i <= 6; i++) {
+        store16(i, _mm_set_epi64x(100 + i, i));
+    }
+    printf("a=%ld b=%ld\n", gh.a, gh.b);
+    return 0;
+}
+"#;
+
+/// `movaps %xmm0, gh(%rip)`: `0f 29 05` and a 32-bit displacement.
+const MOVAPS_LEN: u64 = 7;
+
+/// `set_breakpoint` with `args`; returns the new id.
+async fn set_breakpoint_id(state: &Arc<Mutex<AppState>>, args: Value) -> u64 {
+    let bp = tool(state, "set_breakpoint", args).await;
+    bp["id"].as_u64().unwrap_or_else(|| panic!("{bp}"))
+}
+
+/// Launch the wide-store fixture with `stop_at_exit` and put an 8-byte `watch_write` on
+/// `gh.a` and on `gh.b`, `a_extra` and `b_extra` merged into their arguments. Returns
+/// state, `store16` and the (a, b) watch ids.
+async fn wide_store_watched(
+    name: &str,
+    stop_at_exit: &str,
+    a_extra: Value,
+    b_extra: Value,
+) -> (Arc<Mutex<AppState>>, u64, (u64, u64)) {
+    let (state, _root) = pthread_state(name, "wide", WIDE_STORE_FIXTURE).await;
+    let launch = json!({ "binary": "wide", "stop_at_exit": stop_at_exit });
+    tool(&state, "launch", launch).await;
+    let store16 = symbol_addr(&state, "store16").await;
+    let mut ids = Vec::new();
+    for (addr, extra) in [("gh", a_extra), ("gh+8", b_extra)] {
+        let mut args = json!({ "addr": addr, "kind": "watch_write", "len": 8 });
+        for (k, v) in extra.as_object().into_iter().flatten() {
+            args[k] = v.clone();
+        }
+        ids.push(set_breakpoint_id(&state, args).await);
+    }
+    (state, store16, (ids[0], ids[1]))
+}
+
+/// What sits on `store16` besides the watchpoints: nothing (the plain watch trap), a
+/// software breakpoint (the watch trap comes from its step-off), or a hardware and a
+/// software one (#578: the hardware stop takes the int3 hit, the step-off is masked).
+#[derive(Clone, Copy, Debug)]
+enum WideSite {
+    Plain,
+    Software,
+    HardwareAndSoftware,
+}
+
+/// Plant `site` on `store16`; returns the breakpoint stop it makes there:
+/// `(kind, breakpoint_id, also_hit)`.
+async fn plant_wide_site(
+    state: &Arc<Mutex<AppState>>,
+    store16: u64,
+    site: WideSite,
+) -> Option<(&'static str, u64, Value)> {
+    match site {
+        WideSite::Plain => None,
+        WideSite::Software => {
+            let sw = set_breakpoint_id(state, json!({ "addr": store16 })).await;
+            Some(("breakpoint", sw, Value::Null))
+        }
+        WideSite::HardwareAndSoftware => {
+            let hw = json!({ "addr": store16, "kind": "hardware" });
+            let hw = set_breakpoint_id(state, hw).await;
+            let sw = set_breakpoint_id(state, json!({ "addr": store16 })).await;
+            Some(("hardware_breakpoint", hw, json!([sw])))
+        }
+    }
+}
+
+/// One stop of the wide-store fixture: its stop reason, the (a, b) watch hit counts and
+/// RIP at that stop.
+#[derive(Debug)]
+struct WideStop {
+    reason: Value,
+    hits: (u64, u64),
+    rip: u64,
+}
+
+/// `continue` to a clean exit printing `a=6 b=106`, at most `most` stops besides the
+/// exit stops.
+async fn wide_stops_to_exit(
+    state: &Arc<Mutex<AppState>>,
+    watches: (u64, u64),
+    most: usize,
+) -> Vec<WideStop> {
+    let mut stops = Vec::new();
+    loop {
+        let stop = cont(state).await;
+        let reason = stop["stop_reason"].clone();
+        match text(&reason["kind"]) {
+            "exiting" | "thread_exiting" => continue,
+            "exited" => {
+                assert_eq!(reason["exit_code"], 0, "{stop}");
+                break;
+            }
+            _ => {}
+        }
+        let regs = tool(state, "get_regs", json!({})).await;
+        let rip = regs["regs"]["rip"].as_u64().expect("rip");
+        let hits = hits_of(state, watches).await;
+        stops.push(WideStop { reason, hits, rip });
+        assert!(stops.len() <= most, "{stops:?}");
+    }
+    let out = tool(state, "read_output", json!({})).await;
+    assert_eq!(out["stdout"]["text"], "a=6 b=106\n", "{out}");
+    stops
+}
+
+/// A field of the wide-store fixture after pass `n` (0: before the first pass), as a
+/// watch reports its bytes.
+fn wide_field(base: u64, n: u64) -> Value {
+    let v = if n == 0 { 0 } else { base + n };
+    json!(hex::encode(v.to_le_bytes()))
+}
+
+/// `w` is pass `n`'s write of watch `id` on the field at `base` (`a`: 0, `b`: 100):
+/// its own old and new bytes, `hit_count` `n` and `pc_after` past the store.
+fn assert_wide_detail(w: &Value, (id, base): (u64, u64), n: u64, store16: u64, ctx: &str) {
+    assert_eq!(w["breakpoint_id"], id, "{ctx}: {w}");
+    assert_eq!(w["old_hex"], wide_field(base, n - 1), "{ctx} pass {n}: {w}");
+    assert_eq!(w["new_hex"], wide_field(base, n), "{ctx} pass {n}: {w}");
+    assert_eq!(w["changed"], true, "{ctx}: {w}");
+    assert_eq!(w["hit_count"], n, "{ctx}: {w}");
+    let pc_after = Some(store16 + MOVAPS_LEN);
+    assert_eq!(w["pc_after"].as_u64(), pc_after, "{ctx}: {w}");
+}
+
+/// The watchpoint stops among `stops`.
+fn watch_stops(stops: &[WideStop]) -> Vec<&WideStop> {
+    stops
+        .iter()
+        .filter(|s| s.reason["kind"] == "watchpoint")
+        .collect()
+}
+
+/// A 16-byte store over two watched fields (#602) is one stop per pass, plain or from
+/// a breakpoint's step-off (with a hardware breakpoint there too): the lower id is
+/// reported with the other in `also_hit`, both count every pass, and `watch` and
+/// `watches` carry each id's own old and new bytes.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn wide_store_over_two_watchpoints_is_one_stop_counting_both() {
+    let _serial = crate::tracer::TEST_SERIAL.lock().await;
+    let sites = [
+        WideSite::Plain,
+        WideSite::Software,
+        WideSite::HardwareAndSoftware,
+    ];
+    for mode in ["process", "threads"] {
+        for site in sites {
+            let ctx = format!("{mode} {site:?}");
+            let name = format!("debug-wide-{mode}-{site:?}").to_lowercase();
+            let (state, store16, (a, b)) =
+                wide_store_watched(&name, mode, json!({}), json!({})).await;
+            let bp = plant_wide_site(&state, store16, site).await;
+            let stops = wide_stops_to_exit(&state, (a, b), 12).await;
+            let mut n = 0;
+            for s in &stops {
+                let r = &s.reason;
+                if r["kind"] != "watchpoint" {
+                    let Some((kind, id, also_hit)) = &bp else {
+                        panic!("{ctx}: {s:?}");
+                    };
+                    assert_eq!(r["kind"], *kind, "{ctx}: {s:?}");
+                    assert_eq!(r["breakpoint_id"], *id, "{ctx}: {s:?}");
+                    assert_eq!(r["also_hit"], *also_hit, "{ctx}: {s:?}");
+                    assert_eq!(s.rip, store16, "{ctx}: {s:?}");
+                    assert_eq!(s.hits, (n, n), "{ctx}: {s:?}");
+                    continue;
+                }
+                n += 1;
+                assert_eq!(r["breakpoint_id"], a, "{ctx}: {s:?}");
+                assert_eq!(r["also_hit"], json!([b]), "{ctx}: {s:?}");
+                assert_eq!(s.rip, store16 + MOVAPS_LEN, "{ctx}: {s:?}");
+                assert_eq!(s.hits, (n, n), "{ctx}: {s:?}");
+                assert_wide_detail(&r["watch"], (a, 0), n, store16, &ctx);
+                let all = r["watches"].as_array().expect("watches");
+                assert_eq!(all.len(), 2, "{ctx}: {s:?}");
+                assert_wide_detail(&all[0], (a, 0), n, store16, &ctx);
+                assert_wide_detail(&all[1], (b, 100), n, store16, &ctx);
+            }
+            assert_eq!(n, 6, "{ctx}: {stops:?}");
+            let want = if bp.is_some() { 12 } else { 6 };
+            assert_eq!(stops.len(), want, "{ctx}: {stops:?}");
+        }
+    }
+}
+
+/// Each watchpoint's condition is its own (#602): `a`'s holds on pass 3 only, so `b`
+/// reports the other passes alone; with `b`'s holding on pass 5 only, passes 1, 2, 4
+/// and 6 resume by themselves. Both ids count every pass either way.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn wide_store_evaluates_each_watchpoints_condition() {
+    let _serial = crate::tracer::TEST_SERIAL.lock().await;
+    for site in [WideSite::Plain, WideSite::Software] {
+        let ctx = format!("one false {site:?}");
+        let name = format!("debug-wide-cond-{site:?}").to_lowercase();
+        let a_cond = json!({ "condition": "rdi == 3" });
+        let (state, store16, (a, b)) =
+            wide_store_watched(&name, "process", a_cond, json!({})).await;
+        plant_wide_site(&state, store16, site).await;
+        let stops = wide_stops_to_exit(&state, (a, b), 12).await;
+        let hits = watch_stops(&stops);
+        assert_eq!(hits.len(), 6, "{ctx}: {stops:?}");
+        for (s, n) in hits.iter().zip(1u64..) {
+            let r = &s.reason;
+            assert_eq!(s.hits, (n, n), "{ctx}: {s:?}");
+            if n == 3 {
+                assert_eq!(r["breakpoint_id"], a, "{ctx}: {s:?}");
+                assert_eq!(r["also_hit"], json!([b]), "{ctx}: {s:?}");
+                assert_wide_detail(&r["watch"], (a, 0), n, store16, &ctx);
+                let all = r["watches"].as_array().expect("watches");
+                assert_wide_detail(&all[1], (b, 100), n, store16, &ctx);
+            } else {
+                assert_eq!(r["breakpoint_id"], b, "{ctx}: {s:?}");
+                assert_eq!(r["also_hit"], Value::Null, "{ctx}: {s:?}");
+                assert_eq!(r["watches"], Value::Null, "{ctx}: {s:?}");
+                assert_wide_detail(&r["watch"], (b, 100), n, store16, &ctx);
+            }
+        }
+
+        let ctx = format!("both false {site:?}");
+        let name = format!("debug-wide-cond2-{site:?}").to_lowercase();
+        let a_cond = json!({ "condition": "rdi == 3" });
+        let b_cond = json!({ "condition": "rdi == 5" });
+        let (state, store16, (a, b)) = wide_store_watched(&name, "process", a_cond, b_cond).await;
+        plant_wide_site(&state, store16, site).await;
+        let stops = wide_stops_to_exit(&state, (a, b), 12).await;
+        let hits = watch_stops(&stops);
+        assert_eq!(hits.len(), 2, "{ctx}: {stops:?}");
+        let want = [(3, a, 0, 2), (5, b, 100, 1)];
+        for (s, (n, id, base, skipped)) in hits.iter().zip(want) {
+            let r = &s.reason;
+            assert_eq!(s.hits, (n, n), "{ctx}: {s:?}");
+            assert_eq!(r["breakpoint_id"], id, "{ctx}: {s:?}");
+            assert_eq!(r["also_hit"], Value::Null, "{ctx}: {s:?}");
+            assert_eq!(r["watches"], Value::Null, "{ctx}: {s:?}");
+            assert_wide_detail(&r["watch"], (id, base), n, store16, &ctx);
+            if matches!(site, WideSite::Plain) {
+                let skips = &r["logged"]["condition_false_hits"];
+                assert_eq!(*skips, skipped, "{ctx}: {s:?}");
+            }
+        }
+    }
+}
+
+/// A logging watchpoint on `gh.a` beside a stopping one on `gh.b` (#602): every pass
+/// stops on `b` alone and logs `a`'s hit with `a`'s own bytes. With both logging, no
+/// pass stops on them and each id logs six rows of its own field.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn wide_store_logs_a_watchpoint_beside_a_stopping_one() {
+    let _serial = crate::tracer::TEST_SERIAL.lock().await;
+    for site in [WideSite::Plain, WideSite::Software] {
+        for both_log in [false, true] {
+            let ctx = format!("{site:?} both_log={both_log}");
+            let name = format!("debug-wide-log-{site:?}-{both_log}").to_lowercase();
+            let log = json!({ "action": "log" });
+            let b_extra = if both_log { log.clone() } else { json!({}) };
+            let (state, store16, (a, b)) = wide_store_watched(&name, "process", log, b_extra).await;
+            plant_wide_site(&state, store16, site).await;
+            let stops = wide_stops_to_exit(&state, (a, b), 12).await;
+            let hits = watch_stops(&stops);
+            let want = if both_log { 0 } else { 6 };
+            assert_eq!(hits.len(), want, "{ctx}: {stops:?}");
+            for (s, n) in hits.iter().zip(1u64..) {
+                let r = &s.reason;
+                assert_eq!(s.hits, (n, n), "{ctx}: {s:?}");
+                assert_eq!(r["breakpoint_id"], b, "{ctx}: {s:?}");
+                assert_eq!(r["also_hit"], Value::Null, "{ctx}: {s:?}");
+                assert_eq!(r["watches"], Value::Null, "{ctx}: {s:?}");
+                assert_eq!(r["logged"]["logged_hits"], 1, "{ctx}: {s:?}");
+                assert_wide_detail(&r["watch"], (b, 100), n, store16, &ctx);
+            }
+            let logging = if both_log {
+                vec![(a, 0), (b, 100)]
+            } else {
+                vec![(a, 0)]
+            };
+            let all = tool(&state, "hit_log", json!({})).await;
+            let total = all["rows"].as_array().map(Vec::len);
+            assert_eq!(total, Some(6 * logging.len()), "{ctx}: {all}");
+            for (id, base) in logging {
+                let log = tool(&state, "hit_log", json!({ "breakpoint_id": id })).await;
+                let rows = log["rows"].as_array().expect("rows");
+                assert_eq!(rows.len(), 6, "{ctx}: {log}");
+                for (row, n) in rows.iter().zip(1u64..) {
+                    assert_eq!(row["old_hex"], wide_field(base, n - 1), "{ctx}: {row}");
+                    assert_eq!(row["new_hex"], wide_field(base, n), "{ctx}: {row}");
+                }
+            }
+        }
+    }
+}
+
+/// A `step` off a breakpoint on the store that hits both watchpoints and lands on the
+/// armed `ret` site (#602 with #596): one watchpoint stop on the lower id, the other
+/// watch and the `ret` breakpoint in `also_hit`, every id counting once per pass.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn step_off_onto_a_breakpoint_over_two_watchpoints_is_one_stop() {
+    let _serial = crate::tracer::TEST_SERIAL.lock().await;
+    for mode in ["process", "threads"] {
+        let name = format!("debug-wide-step-{mode}");
+        let (state, store16, (a, b)) = wide_store_watched(&name, mode, json!({}), json!({})).await;
+        let entry = set_breakpoint_id(&state, json!({ "addr": store16 })).await;
+        let ret = json!({ "addr": store16 + MOVAPS_LEN });
+        let ret = set_breakpoint_id(&state, ret).await;
+        for n in 1..=6u64 {
+            let stop = cont(&state).await;
+            assert_eq!(
+                stop["stop_reason"]["breakpoint_id"], entry,
+                "{mode}: {stop}"
+            );
+            let step = tool(&state, "step", json!({})).await;
+            let r = &step["stop_reason"];
+            assert_eq!(r["kind"], "watchpoint", "{mode}: {step}");
+            assert_eq!(r["breakpoint_id"], a, "{mode}: {step}");
+            assert_eq!(r["also_hit"], json!([b, ret]), "{mode}: {step}");
+            assert_wide_detail(&r["watch"], (a, 0), n, store16, mode);
+            let all = r["watches"].as_array().expect("watches");
+            assert_eq!(all.len(), 2, "{mode}: {step}");
+            assert_wide_detail(&all[1], (b, 100), n, store16, mode);
+            let regs = tool(&state, "get_regs", json!({})).await;
+            let rip = regs["regs"]["rip"].as_u64();
+            assert_eq!(rip, Some(store16 + MOVAPS_LEN), "{mode}: {regs}");
+            assert_eq!(hits_of(&state, (a, b)).await, (n, n), "{mode}");
+            assert_eq!(hits_of(&state, (entry, ret)).await, (n, n), "{mode}");
+        }
+        let rest = wide_stops_to_exit(&state, (a, b), 0).await;
+        assert!(rest.is_empty(), "{mode}: {rest:?}");
     }
 }
