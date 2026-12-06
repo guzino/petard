@@ -13,7 +13,9 @@
 
 `GET /api/host/toolchains` lists every profile with `installed`: whether its compiler or runtime is on `PATH`. `exec_build` on a profile that is not installed fails with the reason.
 
-Go (default-on `ARG PETARD_GO=1`, about 250 MB): the official `go1.27.4.linux-amd64.tar.gz`, checked against its pinned sha256 (`GO_VERSION` and `GO_SHA256` build args, values from https://go.dev/dl/) in a separate build stage and copied into the read-only root. `--build-arg PETARD_GO=0` leaves `/usr/local/go` empty and `go-stable` reports `installed: false`. Go builds keep the default compressed DWARF, which the debugger reads. `exec_test` is not offered for `go-stable` yet.
+Go (default-on `ARG PETARD_GO=1`, adds about 296 MB to the image uncompressed, 71 MB compressed): the official `go1.27.4.linux-amd64.tar.gz`, checked against its pinned sha256 (`GO_VERSION` and `GO_SHA256` build args, values from https://go.dev/dl/) in a separate build stage and copied into the read-only root. `--build-arg PETARD_GO=0` leaves `/usr/local/go` empty and `go-stable` reports `installed: false`. Go builds keep the default compressed DWARF, which the debugger reads. `exec_test` is not offered for `go-stable` yet.
+
+Go build inputs: `exec_build` refuses a `package` whose directory, or any file in it (in every directory below it for `/...`), is a symlink that resolves outside the project. Symlinked subdirectories are allowed, since `go` does not descend into them. A single-file `source` is resolved the same way. The build ignores the host process's Go settings: `GOFLAGS` (for example `-toolexec`) is cleared and `GOENV=off` skips any `go env -w` file. Code a build pulls in by other means is not scoped to the project: a `go.mod` `replace` with a relative path, or a C `#include "../.."`, can still read files outside it, in every toolchain.
 
 Native build dependencies (default-on `ARG PETARD_RUST_NATIVE_DEPS=1` in `Dockerfile`, ~85 MB): `pkg-config`, `libdbus-1-dev`, `protobuf-compiler`, `cmake`, and `perl`. Pass `--build-arg PETARD_RUST_NATIVE_DEPS=0` for a slim image without native crate build tools.
 

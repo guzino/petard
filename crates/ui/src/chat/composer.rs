@@ -2730,7 +2730,7 @@ c", 5
         for kind in ["chat", "local", "upload", ""] {
             assert!(!QuickActions::for_project(kind, "c-gnu").pull, "{kind}");
         }
-        for tc in ["c-gnu", "python3", "node22", "rust-stable"] {
+        for tc in ["c-gnu", "python3", "node22", "rust-stable", "go-stable"] {
             assert!(QuickActions::for_project("chat", tc).rebuild, "{tc}");
         }
         for tc in ["none", "None", "", "  "] {
