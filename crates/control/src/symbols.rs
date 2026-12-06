@@ -5227,6 +5227,10 @@ pub struct FrameVar {
     pub decl_line: Option<u64>,
 }
 
+/// A function's return type: name, byte size and scalar kind (`None` for aggregates);
+/// `None` for void.
+pub type ReturnType = Option<(String, Option<u64>, Option<ScalarKind>)>;
+
 /// The function containing a pc and its variables in scope there.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FrameScope {
@@ -5238,9 +5242,6 @@ pub struct FrameScope {
     /// parameters and locals are not written yet and the frame base may still be the
     /// caller's.
     pub body_start: Option<u64>,
-    /// Return type: name, byte size and scalar kind (`None` for aggregates). `None` for
-    /// a function without `DW_AT_type` (void).
-    pub return_type: Option<(String, Option<u64>, Option<ScalarKind>)>,
 }
 
 /// Parameters and locals in scope at module-relative `rel_pc`, from the DWARF of `path`.
@@ -5255,14 +5256,22 @@ pub fn frame_variables(path: &str, rel_pc: u64) -> Result<FrameScope> {
 /// `path`: a class non-trivial for the purposes of calls comes back through a hidden
 /// pointer (sret) whatever its size. Separate from [`frame_variables`] because classifying
 /// a declaration-only class reads the whole DWARF; only `force_return` needs it.
-pub fn return_passing(path: &str, rel_pc: u64) -> Result<CallPassing> {
+/// Returns the [`ReturnType`] with its passing; only
+/// an aggregate (no scalar kind) is classified, a scalar is `Value`. One DWARF read.
+pub fn return_passing(path: &str, rel_pc: u64) -> Result<(ReturnType, CallPassing)> {
     with_dwarf(path, |dwarf| {
         let Some((unit, offset)) = find_subprogram(dwarf, rel_pc)? else {
             return Ok(None);
         };
         let sub = unit.entry(offset)?;
-        let origin = origin_info_with(dwarf, &unit, &sub, OriginMode::ReturnPassing);
-        Ok(Some(origin.ty_passing))
+        let origin = origin_info_with(dwarf, &unit, &sub, OriginMode::Return);
+        let passing = match &origin.ty {
+            Some((_, _, None)) => {
+                origin_info_with(dwarf, &unit, &sub, OriginMode::ReturnPassing).ty_passing
+            }
+            _ => CallPassing::Value,
+        };
+        Ok(Some((origin.ty, passing)))
     })?
     .ok_or_else(|| anyhow!("no DWARF function covers pc 0x{rel_pc:x} in {path} (built with -g?)"))
 }
@@ -5302,9 +5311,8 @@ fn find_frame_scope(dwarf: &gimli::Dwarf<Reader<'_>>, rel_pc: u64) -> Result<Opt
     let sub = unit.entry(offset)?;
     // An out-of-line definition names itself through DW_AT_specification, a concrete
     // instance of an inlined function through DW_AT_abstract_origin.
-    let origin = origin_info_with(dwarf, &unit, &sub, OriginMode::Return);
+    let origin = origin_info_with(dwarf, &unit, &sub, OriginMode::Plain);
     let function = origin.name.unwrap_or_else(|| "<anon>".into());
-    let return_type = origin.ty;
     let frame_base = match sub.attr_value(gimli::DW_AT_frame_base) {
         Some(gimli::AttributeValue::Exprloc(e)) => frame_base_rule(e, unit.encoding()),
         _ => FrameBaseRule::Unknown,
@@ -5329,7 +5337,6 @@ fn find_frame_scope(dwarf: &gimli::Dwarf<Reader<'_>>, rel_pc: u64) -> Result<Opt
         frame_base,
         vars,
         body_start,
-        return_type,
     }))
 }
 

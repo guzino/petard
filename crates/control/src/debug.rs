@@ -9831,11 +9831,12 @@ fn return_type_issue(
         .locate_frame(pc, depth)
         .and_then(|l| l.symbol)
         .unwrap_or_else(|| format!("0x{pc:x}"));
-    let module = resolver.module_of(lookup);
-    let scope = module
-        .as_ref()
-        .and_then(|(path, rel, _)| crate::symbols::frame_variables(path, *rel).ok());
-    let Some(scope) = scope else {
+    // Only an aggregate return is classified (it may read the whole DWARF), and only here,
+    // not for every frame_variables call.
+    let found = resolver
+        .module_of(lookup)
+        .and_then(|(path, rel, _)| crate::symbols::return_passing(&path, rel).ok());
+    let Some((return_type, passing)) = found else {
         return (
             Some(ReturnIssue::Warn(format!(
                 "return type of {func} unknown (no DWARF): an sret struct or long double \
@@ -9844,17 +9845,10 @@ fn return_type_issue(
             given_width,
         );
     };
-    let Some((name, size, kind)) = scope.return_type else {
+    let Some((name, size, kind)) = return_type else {
         return (None, given_width);
     };
     let s = size.map(|s| format!(" ({s} bytes)")).unwrap_or_default();
-    // Only an aggregate can be non-trivial for calls; classifying it may read the whole
-    // DWARF, so it is done here rather than for every frame_variables call.
-    let passing = match (&module, kind) {
-        (Some((path, rel, _)), None) => crate::symbols::return_passing(path, *rel)
-            .unwrap_or_else(|e| CallPassing::Uncertain(format!("its DWARF is unreadable ({e})"))),
-        _ => CallPassing::Value,
-    };
     match passing {
         CallPassing::Value => {}
         CallPassing::Reference(why) => {
