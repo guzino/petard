@@ -4693,6 +4693,180 @@ async fn type_layout_values_follow_typedefs_qualifiers_and_enums() {
     assert_eq!(field("rp")["kind"], "pointer", "{detail}");
 }
 
+const TYPE_NAMES_C: &str = r#"struct dims {
+    int *const m2[2][3];
+    const char *const sarr[2][3];
+    int grid[2][3][4];
+    const volatile int cvi;
+    volatile const unsigned cvu;
+} g_dims;
+__attribute__((noinline)) int use(void) {
+    int *const lm[2][3] = {{0}};
+    const volatile int lcv = 3;
+    return lcv + (lm[0][0] != 0) + g_dims.grid[1][2][3];
+}
+int main(void) { return use(); }
+"#;
+
+const TYPE_NAMES_CPP: &str = r#"struct Host {
+    int x;
+    int get() const { return x; }
+};
+struct Refs {
+    int Host::*const pm;
+    const int Host::*cpm;
+    int (Host::*const pmf)() const;
+    const int &cr;
+    int *const &pcr;
+    int &&rr;
+};
+int gi = 5;
+int *gp = &gi;
+Refs g_refs{&Host::x, &Host::x, &Host::get, gi, gp, static_cast<int &&>(gi)};
+extern "C" __attribute__((noinline)) int use(const int &r, int &&rv) {
+    int Host::*const lpm = &Host::x;
+    const volatile int lcv = 1;
+    return r + rv + lcv + (lpm != nullptr);
+}
+int main() { return use(gi, 3) == 0; }
+"#;
+
+/// gcc always (the test image's compiler); clang too when it is installed.
+fn compilers(gcc: &'static str, clang: &'static str) -> Vec<&'static str> {
+    let mut found = vec![gcc];
+    if std::process::Command::new(clang)
+        .arg("--version")
+        .output()
+        .is_ok_and(|o| o.status.success())
+    {
+        found.push(clang);
+    } else {
+        eprintln!("skip {clang}: not installed, checking {gcc} only");
+    }
+    found
+}
+
+/// `type`/`size` of each named entry of a `type_layout` (`members`) or `frame_locals`
+/// (`vars`) detail result.
+fn types_of(out: &Value, list: &str) -> Vec<(String, Value, Value)> {
+    out[list]
+        .as_array()
+        .unwrap_or_else(|| panic!("no {list}: {out}"))
+        .iter()
+        .map(|m| {
+            (
+                text(&m["name"]).to_string(),
+                m["type"].clone(),
+                m["size"].clone(),
+            )
+        })
+        .collect()
+}
+
+fn assert_types(cc: &str, got: &[(String, Value, Value)], want: &[(&str, &str, u64)]) {
+    for (name, ty, size) in want {
+        let (_, t, s) = got
+            .iter()
+            .find(|(n, _, _)| n == name)
+            .unwrap_or_else(|| panic!("{cc}: no {name} in {got:?}"));
+        assert_eq!(t, ty, "{cc} {name}: {got:?}");
+        assert_eq!(s, size, "{cc} {name}: {got:?}");
+    }
+}
+
+/// #558: every array bound and the full size, canonical qualifier order.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn type_names_show_every_array_bound_and_canonical_qualifier_order() {
+    let _serial = crate::tracer::TEST_SERIAL.lock().await;
+    for cc in compilers("gcc", "clang") {
+        let state = cc_state(
+            cc,
+            "c",
+            &format!("debug-558-c-{cc}"),
+            "tn",
+            TYPE_NAMES_C,
+            &["-O0"],
+        )
+        .await;
+        tool(&state, "launch", json!({ "binary": "tn" })).await;
+        let layout = tool(
+            &state,
+            "type_layout",
+            json!({ "type": "dims", "addr": "g_dims", "detail": true }),
+        )
+        .await;
+        assert_types(
+            cc,
+            &types_of(&layout, "members"),
+            &[
+                ("m2", "int * const[2][3]", 48),
+                ("sarr", "const char * const[2][3]", 48),
+                ("grid", "int[2][3][4]", 96),
+                ("cvi", "const volatile int", 4),
+                ("cvu", "const volatile unsigned int", 4),
+            ],
+        );
+        stop_at(&state, json!("use"), false).await;
+        let locals = tool(&state, "frame_locals", json!({ "detail": true })).await;
+        assert_types(
+            cc,
+            &types_of(&locals, "vars"),
+            &[
+                ("lm", "int * const[2][3]", 48),
+                ("lcv", "const volatile int", 4),
+            ],
+        );
+    }
+}
+
+/// #558: C++ pointers to members and references.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn type_names_show_cpp_member_pointers_and_references() {
+    let _serial = crate::tracer::TEST_SERIAL.lock().await;
+    for cc in compilers("g++", "clang++") {
+        let state = cc_state(
+            cc,
+            "cpp",
+            &format!("debug-558-cpp-{cc}"),
+            "tn",
+            TYPE_NAMES_CPP,
+            &["-O0"],
+        )
+        .await;
+        tool(&state, "launch", json!({ "binary": "tn" })).await;
+        let layout = tool(
+            &state,
+            "type_layout",
+            json!({ "type": "Refs", "addr": "g_refs", "detail": true }),
+        )
+        .await;
+        assert_types(
+            cc,
+            &types_of(&layout, "members"),
+            &[
+                ("pm", "int Host::* const", 8),
+                ("cpm", "const int Host::*", 8),
+                ("pmf", "function Host::* const", 16),
+                ("cr", "const int &", 8),
+                ("pcr", "int * const &", 8),
+                ("rr", "int &&", 8),
+            ],
+        );
+        stop_at(&state, json!("use"), false).await;
+        let locals = tool(&state, "frame_locals", json!({ "detail": true })).await;
+        assert_types(
+            cc,
+            &types_of(&locals, "vars"),
+            &[
+                ("r", "const int &", 8),
+                ("rv", "int &&", 8),
+                ("lpm", "int Host::* const", 8),
+                ("lcv", "const volatile int", 4),
+            ],
+        );
+    }
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn type_layout_expands_nested_structs_and_write_memory_sets_fields_by_name() {
     let _serial = crate::tracer::TEST_SERIAL.lock().await;
