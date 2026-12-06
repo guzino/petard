@@ -554,8 +554,8 @@ pub struct ChatProject {
     pub kind: String,
     #[serde(default)]
     pub mount_status: String,
-    /// Toolchain profile: `none`, `c-gnu`, `python3`, `node22`, `rust-stable`. Empty on hosts
-    /// that don't report it.
+    /// Toolchain profile: `none`, `c-gnu`, `python3`, `node22`, `rust-stable`,
+    /// `go-stable`. Empty on hosts that don't report it.
     #[serde(default)]
     pub toolchain: String,
 }

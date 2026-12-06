@@ -51,7 +51,14 @@ impl Default for UiSettings {
 }
 
 /// Toolchains New Project offers; anything else in `settings.json` falls back to `none`.
-pub const PROJECT_TOOLCHAINS: &[&str] = &["none", "c-gnu", "python3", "node22", "rust-stable"];
+pub const PROJECT_TOOLCHAINS: &[&str] = &[
+    "none",
+    "c-gnu",
+    "python3",
+    "node22",
+    "rust-stable",
+    "go-stable",
+];
 
 /// Providers the Settings model row can apply. Anything else falls back to `stub`.
 pub const MODEL_PROVIDERS: &[&str] = &["stub", "scripted", "openai", "xai", "openrouter", "gemini"];

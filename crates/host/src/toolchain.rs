@@ -836,21 +836,97 @@ async fn build_rust(project_root: &Path, args: &Value) -> Result<Value> {
 const GO_GCFLAGS: &str = "-gcflags=all=-N -l";
 
 /// The Go package to build: `.` by default, else a `./`-relative path inside the project.
-fn go_package_arg(args: &Value) -> Result<String> {
+/// Neither the package directory, its module's `go.mod`, nor any file `go build` would read
+/// from the package directory (from every directory below it for `/...`) may be a symlink
+/// that leads outside.
+fn go_package_arg(project_root: &Path, args: &Value) -> Result<String> {
     let raw = match args.get("package") {
-        None | Some(Value::Null) => return Ok(".".to_string()),
+        None | Some(Value::Null) => ".",
         Some(Value::String(s)) => s.trim(),
         Some(_) => bail!("package must be a string"),
     };
-    if raw == "." || raw == "./..." {
-        return Ok(raw.to_string());
-    }
-    let rel = raw
-        .strip_prefix("./")
-        .ok_or_else(|| anyhow!("package must be \".\" or start with \"./\" (got {raw:?})"))?;
-    let rel = rel.strip_suffix("/...").unwrap_or(rel);
-    safe_rel(rel)?;
+    let (dir, recursive) = match raw {
+        "." => (project_root.to_path_buf(), false),
+        "./..." => (project_root.to_path_buf(), true),
+        _ => {
+            let rel = raw.strip_prefix("./").ok_or_else(|| {
+                anyhow!("package must be \".\" or start with \"./\" (got {raw:?})")
+            })?;
+            let (rel, recursive) = match rel.strip_suffix("/...") {
+                Some(rel) => (rel, true),
+                None => (rel, false),
+            };
+            (resolve_in_project(project_root, rel)?, recursive)
+        }
+    };
+    let root = project_root
+        .canonicalize()
+        .unwrap_or_else(|_| project_root.to_path_buf());
+    go_mod_stays_in_project(project_root, &root, &dir)?;
+    go_inputs_stay_in_project(&root, &dir, recursive, 0)?;
     Ok(raw.to_string())
+}
+
+/// Refuses a module whose `go.mod` (the nearest one from `dir` up to the project root, as
+/// `go` finds it) is a symlink resolving outside `root` (canonical).
+fn go_mod_stays_in_project(project_root: &Path, root: &Path, dir: &Path) -> Result<()> {
+    let mut at = dir.to_path_buf();
+    loop {
+        let go_mod = at.join("go.mod");
+        if go_mod.symlink_metadata().is_ok() {
+            if let Ok(target) = go_mod.canonicalize() {
+                if !target.starts_with(root) {
+                    let shown = go_mod.strip_prefix(project_root).unwrap_or(&go_mod);
+                    bail!(
+                        "{} is a symlink to {}, outside the project; Go builds read only project files",
+                        shown.display(),
+                        target.display()
+                    );
+                }
+            }
+            return Ok(());
+        }
+        if at == project_root || !at.pop() {
+            return Ok(());
+        }
+    }
+}
+
+/// Refuses a file in `dir` that is a symlink resolving outside `root` (canonical). With
+/// `recursive`, walks the subdirectories `go` would match with `/...` (not `.`/`_`-prefixed
+/// or `testdata`); symlinked directories are skipped, as `/...` does not match through them.
+/// A symlinked directory reached by an import is not checked (documented, like `replace`).
+fn go_inputs_stay_in_project(root: &Path, dir: &Path, recursive: bool, depth: u32) -> Result<()> {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        // Missing or unreadable: `go build` reports it.
+        return Ok(());
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let Ok(kind) = entry.file_type() else {
+            continue;
+        };
+        if kind.is_symlink() {
+            // `go` reads a symlinked file but never descends into a symlinked directory.
+            if let Ok(target) = path.canonicalize() {
+                if !target.starts_with(root) && !target.is_dir() {
+                    let shown = path.strip_prefix(root).unwrap_or(&path);
+                    bail!(
+                        "{} is a symlink to {}, outside the project; Go builds read only project files",
+                        shown.display(),
+                        target.display()
+                    );
+                }
+            }
+        } else if recursive && kind.is_dir() && depth < 64 {
+            let name = entry.file_name();
+            let name = name.to_string_lossy();
+            if !(name.starts_with('.') || name.starts_with('_') || name == "testdata") {
+                go_inputs_stay_in_project(root, &path, true, depth + 1)?;
+            }
+        }
+    }
+    Ok(())
 }
 
 fn go_build_argv(output: &str, target: &str) -> Vec<String> {
@@ -874,7 +950,7 @@ async fn build_go(project_root: &Path, args: &Value) -> Result<Value> {
         .unwrap_or("main");
     let out = resolve_in_project(project_root, output)?;
     let target = if project_root.join("go.mod").is_file() {
-        go_package_arg(args)?
+        go_package_arg(project_root, args)?
     } else {
         let source = args
             .get("source")
@@ -908,9 +984,13 @@ async fn build_go(project_root: &Path, args: &Value) -> Result<Value> {
 }
 
 /// Build and module caches on the workspace volume; never download another toolchain.
+/// The host process's own `GOFLAGS` (`-toolexec=...` would run a program per compile step)
+/// and any `go env -w` file are ignored; the build gets only the flags `go_build_argv` gives.
 fn apply_go_env(cmd: &mut Command, project_root: &Path) {
     let workspace = workspace_dir(project_root);
-    cmd.env("GOCACHE", workspace.join(".gocache"))
+    cmd.env_remove("GOFLAGS")
+        .env("GOENV", "off")
+        .env("GOCACHE", workspace.join(".gocache"))
         .env("GOPATH", workspace.join(".go"))
         .env("GOTOOLCHAIN", "local");
 }
@@ -1584,8 +1664,9 @@ mod tests {
             go_build_argv("bin/app", "."),
             ["go", "build", "-gcflags=all=-N -l", "-o", "bin/app", "."]
         );
-        let pkg = |v: Value| go_package_arg(&json!({ "package": v }));
-        assert_eq!(go_package_arg(&json!({})).unwrap(), ".");
+        let root = temp_project();
+        let pkg = |v: Value| go_package_arg(&root, &json!({ "package": v }));
+        assert_eq!(go_package_arg(&root, &json!({})).unwrap(), ".");
         assert_eq!(pkg(json!("./cmd/server")).unwrap(), "./cmd/server");
         assert_eq!(pkg(json!("./...")).unwrap(), "./...");
         assert_eq!(pkg(json!("./internal/...")).unwrap(), "./internal/...");
@@ -1593,6 +1674,166 @@ mod tests {
             assert!(pkg(json!(bad)).is_err(), "{bad}");
         }
         assert!(pkg(json!(1)).is_err());
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// #562: a symlink inside the project that leads outside it is not built from.
+    #[cfg(unix)]
+    #[test]
+    fn go_package_symlinked_outside_the_project_is_refused() {
+        use std::os::unix::fs::symlink;
+        let base = temp_project();
+        let root = base.join("project");
+        let outside = base.join("outside");
+        fs::create_dir_all(root.join("pkg/inner")).unwrap();
+        fs::create_dir_all(root.join("filepkg")).unwrap();
+        fs::create_dir_all(root.join("deep/a")).unwrap();
+        fs::create_dir_all(&outside).unwrap();
+        fs::write(outside.join("evil.go"), "package main\n").unwrap();
+        fs::write(root.join("pkg/main.go"), "package main\n").unwrap();
+        symlink(&outside, root.join("linkpkg")).unwrap();
+        symlink(outside.join("evil.go"), root.join("filepkg/evil.go")).unwrap();
+        symlink(&outside, root.join("deep/a/sub")).unwrap();
+        // A symlink that stays inside the project is fine.
+        symlink(root.join("pkg"), root.join("alias")).unwrap();
+        let pkg = |p: &str| go_package_arg(&root, &json!({ "package": p }));
+
+        for bad in ["./linkpkg", "./linkpkg/...", "./filepkg", "./..."] {
+            assert!(
+                pkg(bad).is_err(),
+                "{bad} builds code from outside the project"
+            );
+        }
+        let e = pkg("./filepkg").unwrap_err().to_string();
+        assert!(
+            e.contains("evil.go") && e.contains("outside the project"),
+            "{e}"
+        );
+        // `/...` does not match through a symlinked directory, so deep/a/sub is not built
+        // by pattern (an import of it is not restricted; see docs/sandbox-toolchains.md).
+        for good in [
+            ".",
+            "./pkg",
+            "./pkg/...",
+            "./alias",
+            "./deep/a",
+            "./deep/...",
+            "./missing",
+        ] {
+            assert_eq!(pkg(good).unwrap(), good);
+        }
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    /// #562: a module whose go.mod is a symlink out of the project is refused for every
+    /// package in it, not only for `.` and `./...`.
+    #[cfg(unix)]
+    #[test]
+    fn go_mod_symlinked_outside_the_project_is_refused_for_every_package() {
+        use std::os::unix::fs::symlink;
+        let base = temp_project();
+        let root = base.join("project");
+        let outside = base.join("outside");
+        fs::create_dir_all(root.join("pkg/deep")).unwrap();
+        fs::create_dir_all(root.join("cmd")).unwrap();
+        fs::create_dir_all(root.join("sub/inner")).unwrap();
+        fs::create_dir_all(&outside).unwrap();
+        fs::write(outside.join("go.mod"), "module example.com/evil\n").unwrap();
+        fs::write(root.join("sub/go.mod"), "module example.com/sub\n").unwrap();
+        symlink(outside.join("go.mod"), root.join("go.mod")).unwrap();
+        let pkg = |p: &str| go_package_arg(&root, &json!({ "package": p }));
+
+        for bad in [".", "./...", "./pkg", "./pkg/...", "./pkg/deep", "./cmd"] {
+            let e = pkg(bad).expect_err(bad).to_string();
+            assert!(
+                e.contains("go.mod") && e.contains("outside the project"),
+                "{bad}: {e}"
+            );
+        }
+        // A nested module with its own go.mod inside the project is its own module root.
+        for good in ["./sub", "./sub/inner", "./sub/..."] {
+            assert_eq!(pkg(good).unwrap(), good);
+        }
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    /// #562: `GOFLAGS` (and a `go env -w` file) from petard-host's own environment do not
+    /// reach the build.
+    #[test]
+    fn go_build_env_drops_host_goflags() {
+        let root = temp_project();
+        let mut cmd = Command::new("go");
+        cmd.env("GOFLAGS", "-toolexec=/tmp/x");
+        apply_go_env(&mut cmd, &root);
+        let envs: Vec<_> = cmd.as_std().get_envs().collect();
+        assert!(
+            envs.contains(&(std::ffi::OsStr::new("GOFLAGS"), None)),
+            "GOFLAGS removed: {envs:?}"
+        );
+        assert!(
+            envs.contains(&(
+                std::ffi::OsStr::new("GOENV"),
+                Some(std::ffi::OsStr::new("off"))
+            )),
+            "{envs:?}"
+        );
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// #562: with go installed, a `-toolexec` program in an inherited `GOFLAGS` never runs.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn go_build_ignores_toolexec_from_goflags() {
+        use std::os::unix::fs::PermissionsExt;
+        if !ToolchainProfile::GoStable.installed() {
+            eprintln!("skip: go not on PATH");
+            return;
+        }
+        let base = temp_project();
+        let root = base.join("projects").join("p1");
+        fs::create_dir_all(&root).unwrap();
+        fs::write(root.join("go.mod"), "module example.com/t\n\ngo 1.22\n").unwrap();
+        fs::write(root.join("main.go"), "package main\n\nfunc main() {}\n").unwrap();
+        let marker = base.join("toolexec-ran");
+        let script = base.join("toolexec.sh");
+        fs::write(
+            &script,
+            format!("#!/bin/sh\ntouch '{}'\nexec \"$@\"\n", marker.display()),
+        )
+        .unwrap();
+        fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+        let build = |apply: bool| {
+            let mut cmd = Command::new("go");
+            cmd.current_dir(&root)
+                .args(&go_build_argv("app", ".")[1..])
+                .env("GOFLAGS", format!("-toolexec={}", script.display()));
+            if apply {
+                apply_go_env(&mut cmd, &root);
+            } else {
+                // Same caches, only the host GOFLAGS left in place: proves the script works.
+                let workspace = workspace_dir(&root);
+                cmd.env("GOCACHE", workspace.join(".gocache-control"))
+                    .env("GOPATH", workspace.join(".go"))
+                    .env("GOTOOLCHAIN", "local");
+            }
+            cmd
+        };
+
+        let (code, _, stderr) = run_cmd(build(true), Duration::from_secs(300))
+            .await
+            .unwrap();
+        assert_eq!(code, 0, "{stderr}");
+        assert!(!marker.exists(), "toolexec from GOFLAGS ran");
+
+        let (code, _, stderr) = run_cmd(build(false), Duration::from_secs(300))
+            .await
+            .unwrap();
+        assert_eq!(code, 0, "{stderr}");
+        assert!(
+            marker.exists(),
+            "control: the toolexec script runs when GOFLAGS is kept"
+        );
+        let _ = fs::remove_dir_all(&base);
     }
 
     #[tokio::test]

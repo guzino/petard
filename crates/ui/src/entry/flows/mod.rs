@@ -31,6 +31,7 @@ pub const TOOLCHAINS: &[(&str, &str)] = &[
     ("python3", "Python 3"),
     ("node22", "Node 22"),
     ("rust-stable", "Rust"),
+    ("go-stable", "Go"),
 ];
 
 #[derive(Debug, Clone, PartialEq, Eq)]
