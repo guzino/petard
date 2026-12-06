@@ -5446,8 +5446,14 @@ impl DebugSession {
         // instruction has run: one resume injects only `later` (#561).
         let mut requeue: Vec<Signal> = Vec::new();
         let (mut end, mut watch_hit) = self.step_off_once(tid, addr)?;
-        // Each retry takes one pending signal off the thread, and every thread but this
-        // one is stopped, so the pending set only shrinks; the bound is a safety net.
+        // Each retry takes one pending signal off the thread. The other threads are
+        // stopped, but kernel timers (`setitimer`, `timer_create`) and other processes
+        // can keep sending, so the pending set need not shrink. The retries end when the
+        // instruction has run, on a fault (`report_step_off_fault` keeps the original
+        // byte and the re-arm pending), on a signal that is never delivered (a foreign
+        // SIGSTOP), or at the bound. In the last two cases RIP is still on `addr` and
+        // int3 goes back under the thread, which reports this hit again on the next
+        // resume.
         for _ in 0..64 {
             let StepEnd::Stopped(stepped, status @ WaitStatus::Stopped(_, sig)) = end else {
                 break;
@@ -5490,7 +5496,8 @@ impl DebugSession {
                     requeue.push(sig);
                 }
             } else {
-                // A fault from the instruction itself would recur on every retry.
+                // A fault from the instruction itself would recur on every retry. A
+                // signal that is never delivered (a foreign SIGSTOP) also ends here.
                 break;
             }
             (end, watch_hit) = self.step_off_once(tid, addr)?;
