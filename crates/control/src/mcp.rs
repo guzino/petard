@@ -384,7 +384,7 @@ pub fn tool_schemas() -> Value {
         },
         {
             "name": "attach",
-            "description": "Attach to an existing pid with ptrace. In the default sandbox this only works for processes petard-control started (Yama ptrace_scope=1); prefer launch. Returns pid, binary and stop_at_exit; aslr_disabled reports whether the process runs with ADDR_NO_RANDOMIZE. exec_during_attach: the process was attached mid-execve and is in the new image. signals_on_resume: signals it received around the attach, delivered when it next resumes.",
+            "description": "Attach to an existing pid with ptrace. In the default sandbox this only works for processes petard-control started (Yama ptrace_scope=1); prefer launch. Returns pid, binary and stop_at_exit; aslr_disabled reports whether the process runs with ADDR_NO_RANDOMIZE. exec_during_attach: the process was attached mid-execve and is in the new image. signals_on_resume: signals it received around the attach, delivered when it next resumes. leader_exited: the main thread had exited (pthread_exit) while others run, so the live threads are traced and current_tid names the selected one.",
             "inputSchema": {
                 "type": "object",
                 "properties": {

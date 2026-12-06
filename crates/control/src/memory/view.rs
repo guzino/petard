@@ -140,7 +140,9 @@ impl MemoryView {
             })
     }
 
-    /// A new launch or attach, held at its first ptrace stop.
+    /// A new launch or attach, held at its first ptrace stop. `regs` were read through
+    /// the thread memory is read through too (`via`): the leader, or a live thread when
+    /// an attached leader has exited (#593).
     pub fn launched(
         &self,
         pid: i32,
@@ -154,7 +156,7 @@ impl MemoryView {
             let total = regions.len();
             let t = TargetSnapshot {
                 pid,
-                via: pid,
+                via: regs.as_ref().map_or(pid, |(tid, _)| *tid),
                 program: program.to_string(),
                 state: TargetState::Stopped,
                 epoch: 0,

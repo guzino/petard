@@ -1193,13 +1193,23 @@ impl DebugSession {
             bail!("pid {pid} already in session; call select_target");
         }
         let child = Pid::from_raw(pid);
-        ptrace::attach(child).map_err(|e| attach_error(pid, e))?;
-        let found = match wait_attach_stop(child) {
-            Ok(Ok(found)) => found,
-            Ok(Err(status)) => bail!("target exited during attach: {status:?}"),
-            Err(e) => {
-                let _ = ptrace::detach(child, None);
-                return Err(e);
+        // The kernel refuses PTRACE_ATTACH on a leader that has exited (`pthread_exit`:
+        // a zombie until its last thread ends) with EPERM. Its live threads are attached
+        // instead, the leader treated as gone, as when it exits mid-session (#593).
+        let found = if leader_exited_with_live_threads(pid) {
+            None
+        } else {
+            match ptrace::attach(child) {
+                Ok(()) => match wait_attach_stop(child) {
+                    Ok(Ok(found)) => Some(found),
+                    Ok(Err(status)) => bail!("target exited during attach: {status:?}"),
+                    Err(e) => {
+                        let _ = ptrace::detach(child, None);
+                        return Err(e);
+                    }
+                },
+                Err(Errno::EPERM) if leader_exited_with_live_threads(pid) => None,
+                Err(e) => return Err(attach_error(pid, e)),
             }
         };
         let options = stop_at_exit.ptrace_options(
@@ -1211,16 +1221,25 @@ impl DebugSession {
                 | ptrace::Options::PTRACE_O_TRACEVFORK
                 | ptrace::Options::PTRACE_O_TRACEVFORKDONE,
         );
-        ptrace::setoptions(child, options).ok();
+        let mut tasks = match found {
+            Some(_) => {
+                ptrace::setoptions(child, options).ok();
+                Tasks::new(pid)
+            }
+            None => Tasks::without_leader(pid),
+        };
+        // What the threads' attach stops found: reported when the leader has exited.
+        let mut threads_found = AttachStop::default();
+        let mut first_refusal = None;
         // Attach the process's other threads too, or they would run untraced and die
         // on the first int3 they meet.
-        let mut tasks = Tasks::new(pid);
-        for (tid, _) in read_task_threads(pid).unwrap_or_default() {
-            if tid == pid {
+        for (tid, state) in read_task_threads(pid).unwrap_or_default() {
+            if tid == pid || matches!(state.as_str(), "Z" | "X") {
                 continue;
             }
             let t = Pid::from_raw(tid);
-            if ptrace::attach(t).is_err() {
+            if let Err(e) = ptrace::attach(t) {
+                first_refusal.get_or_insert((tid, e));
                 continue;
             }
             // A thread that died on the way (an exec of another thread kills it) is
@@ -1229,13 +1248,33 @@ impl DebugSession {
                 let _ = ptrace::setoptions(t, options);
                 tasks.add_stopped(tid);
                 thread_found.apply(&mut tasks, tid);
+                threads_found.merge(thread_found);
             }
         }
-        found.apply(&mut tasks, pid);
-        let aslr_disabled = launch_env::read_personality(pid).map(launch_env::is_aslr_disabled);
+        let leader_exited = found.is_none();
+        match &found {
+            Some(found) => found.apply(&mut tasks, pid),
+            None => {
+                let Some(&first) = tasks.tids().first() else {
+                    return Err(match first_refusal {
+                        Some((tid, e)) => attach_error(tid, e).context(format!(
+                            "the thread-group leader of {pid} has exited; attaching thread {tid} failed"
+                        )),
+                        None => anyhow!(
+                            "ptrace attach {pid}: the thread-group leader has exited and no live thread is left to attach"
+                        ),
+                    });
+                };
+                tasks.current = first;
+            }
+        }
+        let found = found.unwrap_or(threads_found);
+        // Read through a live thread: a zombie leader has no `exe` or memory (#570).
+        let via = tasks.current;
+        let aslr_disabled = launch_env::read_personality(via).map(launch_env::is_aslr_disabled);
         // Read after the attach stop: an exec passed on the way (#588) already replaced
         // the image, so the binary, symbols and maps are the new one's.
-        let exe = fs::read_link(format!("/proc/{pid}/exe"))
+        let exe = fs::read_link(format!("/proc/{via}/exe"))
             .ok()
             .map(|p| p.to_string_lossy().to_string())
             .unwrap_or_else(|| format!("pid:{pid}"));
@@ -1280,6 +1319,10 @@ impl DebugSession {
             "stop_at_exit": stop_at_exit.name(),
             "aslr_disabled": aslr_disabled,
         });
+        if leader_exited {
+            out["leader_exited"] = true.into();
+            out["current_tid"] = via.into();
+        }
         if found.exec {
             out["exec_during_attach"] = true.into();
         }
@@ -1384,12 +1427,19 @@ impl DebugSession {
             // A process already exiting (parked at its `exiting` stop, #490) drops this
             // SIGKILL: its tasks only end once resumed, which `reap_killed` does. The
             // leader's death is only reported once every traced thread is reaped.
+            let leader_traced = self
+                .targets
+                .get(&pid)
+                .is_some_and(|s| s.tasks.leader_traced());
             let _ = nix::sys::signal::kill(p, Signal::SIGKILL);
             for tid in others {
                 reap_killed(Pid::from_raw(tid));
             }
-            reap_killed(p);
-            let _ = ptrace::detach(p, None);
+            // A leader that had exited before the attach is not ours to reap (#593).
+            if leader_traced {
+                reap_killed(p);
+                let _ = ptrace::detach(p, None);
+            }
             self.forget_pid(pid, "reset");
         }
         self.active_pid = None;
@@ -4833,8 +4883,14 @@ impl DebugSession {
         let program = self
             .active_program()
             .unwrap_or_else(|| format!("pid:{pid}"));
-        let regions = memory::read_regions(pid).unwrap_or_default();
-        let regs = get_user_regs(Pid::from_raw(pid)).ok().map(|r| (pid, r));
+        // Through a live thread, as `mem_stopped`: an attached leader may be a zombie
+        // with neither memory nor registers (#593).
+        let via = self
+            .targets
+            .get(&pid)
+            .map_or(pid, |s| s.mem_task().as_raw());
+        let regions = memory::read_regions(via).unwrap_or_default();
+        let regs = get_user_regs(Pid::from_raw(via)).ok().map(|r| (via, r));
         self.memory.launched(pid, &program, reason, regions, regs);
     }
 
@@ -5192,7 +5248,9 @@ impl DebugSession {
         for tid in others {
             reap_killed(Pid::from_raw(tid));
         }
-        let leader_status = reap_killed(pid).unwrap_or(match status {
+        let leader_traced = self.active_slot().is_ok_and(|s| s.tasks.leader_traced());
+        let leader_status = leader_traced.then(|| reap_killed(pid)).flatten();
+        let leader_status = leader_status.unwrap_or(match status {
             WaitStatus::Signaled(_, sig, core) => WaitStatus::Signaled(pid, sig, core),
             WaitStatus::Exited(_, code) => WaitStatus::Exited(pid, code),
             _ => WaitStatus::Signaled(pid, Signal::SIGKILL, false),
@@ -5340,8 +5398,12 @@ impl DebugSession {
             let slot = self.active_slot()?;
             let leader = slot.pid.as_raw();
             let running = slot.tasks.running();
-            if running.is_empty() {
+            if running.is_empty() && slot.tasks.leader_traced() {
                 bail!("internal: no running thread to wait for");
+            }
+            if let Some(status) = self.poll_untraced_leader()? {
+                self.last_stop_at = (threads::monotonic_ns(), false);
+                return Ok(Some((leader, status)));
             }
             for tid in running {
                 match waitpid(
@@ -5380,8 +5442,8 @@ impl DebugSession {
         let leader = self.active_slot()?.pid.as_raw();
         match status {
             WaitStatus::Exited(..) | WaitStatus::Signaled(..) => {
-                if tid == leader {
-                    return Ok(Some(TaskStop::Gone(status)));
+                if let Some(end) = self.process_end(tid, status) {
+                    return Ok(Some(TaskStop::Gone(end)));
                 }
                 self.note_thread_death(tid, status)?;
                 Ok(None)
@@ -6052,6 +6114,12 @@ impl DebugSession {
     /// meant to be all-stopped (`absorb_bystander`). Reaped threads leave the table.
     /// Returns the leader's end, or the leader's PTRACE_EVENT_EXEC (its stop is kept).
     fn collect_reports(&mut self, skip: Option<i32>) -> Result<Option<Collected>> {
+        if let Some(status) = self.poll_untraced_leader()? {
+            let leader = self.active_slot()?.pid.as_raw();
+            if let Some(collected) = self.absorb_bystander(leader, status)? {
+                return Ok(Some(collected));
+            }
+        }
         let slot = self.active_slot()?;
         let leader = slot.pid.as_raw();
         let tids: Vec<i32> = slot
@@ -6113,8 +6181,8 @@ impl DebugSession {
         let leader = self.active_slot()?.pid.as_raw();
         match status {
             WaitStatus::Exited(..) | WaitStatus::Signaled(..) => {
-                if tid == leader {
-                    return Ok(Some(Collected::Gone(status)));
+                if let Some(end) = self.process_end(tid, status) {
+                    return Ok(Some(Collected::Gone(end)));
                 }
                 self.note_thread_death(tid, status)?;
                 return Ok(None);
@@ -6215,6 +6283,50 @@ impl DebugSession {
             .is_ok_and(|s| s.tasks.group_killed.is_some() || s.process_exit_claimed)
     }
 
+    /// How the process ended, if `tid` dying with `status` ends it: the leader's own
+    /// end, or the last traced thread's when the leader had exited before the attach
+    /// and was never traced (#593), given under the leader's pid.
+    fn process_end(&self, tid: i32, status: WaitStatus) -> Option<WaitStatus> {
+        let slot = self.active_slot().ok()?;
+        let leader = slot.pid;
+        // A worker's `execve` kills the other threads and hands its pid over: the leader's
+        // pid then names that live thread, about to report its exec (`poll_untraced_leader`).
+        let last_traced = !slot.tasks.leader_traced()
+            && slot.tasks.tids() == [tid]
+            && matches!(task_state(leader.as_raw()), None | Some('Z' | 'X'));
+        if tid != leader.as_raw() && !last_traced {
+            return None;
+        }
+        match status {
+            WaitStatus::Exited(_, code) => Some(WaitStatus::Exited(leader, code)),
+            WaitStatus::Signaled(_, sig, core) => Some(WaitStatus::Signaled(leader, sig, core)),
+            _ => None,
+        }
+    }
+
+    /// A leader that had exited before the attach is not traced (#593), but a worker's
+    /// `execve` gives the exec'ing thread, still traced, the leader's pid: its
+    /// PTRACE_EVENT_EXEC comes from that pid. Polls it while it is untraced; a report
+    /// takes the thread into the table as the (traced, stopped) leader, and the exec is
+    /// then handled as any worker's exec (#541). Until the exec, the zombie leader is not
+    /// ours to wait for (ECHILD), or, while its threads live, still alive.
+    fn poll_untraced_leader(&mut self) -> Result<Option<WaitStatus>> {
+        let slot = self.active_slot_mut()?;
+        if slot.tasks.leader_traced() {
+            return Ok(None);
+        }
+        let leader = slot.pid;
+        match waitpid(leader, Some(WaitPidFlag::__WALL | WaitPidFlag::WNOHANG)) {
+            Ok(WaitStatus::StillAlive) | Err(_) => Ok(None),
+            Ok(status) => {
+                if !matches!(status, WaitStatus::Exited(..) | WaitStatus::Signaled(..)) {
+                    slot.tasks.add_stopped(leader.as_raw());
+                }
+                Ok(Some(status))
+            }
+        }
+    }
+
     /// The leader is a zombie (or gone) while every other thread sits in a tracing stop:
     /// its end cannot be reported before theirs.
     fn leader_zombie_beside_stopped_threads(&self) -> bool {
@@ -6231,9 +6343,10 @@ impl DebugSession {
 
     /// The stepped thread `tid` (not the leader) died. Alone (`pthread_exit`), the other
     /// threads still sit in their ptrace stops; killed with the process (`exit_group`,
-    /// a fatal signal), they were woken out of them by the kill.
+    /// a fatal signal), they were woken out of them by the kill. The last traced thread
+    /// of a process whose leader exited before the attach ends it either way (#593).
     fn group_dying_after(&self, tid: i32, status: WaitStatus) -> bool {
-        if matches!(status, WaitStatus::Signaled(..)) {
+        if matches!(status, WaitStatus::Signaled(..)) || self.process_end(tid, status).is_some() {
             return true;
         }
         self.active_slot().is_ok_and(|s| {
@@ -7395,6 +7508,16 @@ struct AttachStop {
 }
 
 impl AttachStop {
+    /// Fold another thread's findings into this summary (exec seen, signals held back).
+    fn merge(&mut self, other: AttachStop) {
+        self.exec |= other.exec;
+        for sig in other.signals {
+            if !self.signals.contains(&sig) {
+                self.signals.push(sig);
+            }
+        }
+    }
+
     /// Record on `tid`'s task what its attach found: the first held-back signal is
     /// delivered on its first resume, any others are queued to it again (once resumed
     /// it stops for them, as for any signal), and a still-queued SIGSTOP is absorbed
@@ -7678,27 +7801,180 @@ fn read_proc_mem(pid: Pid, addr: u64, buf: &mut [u8]) -> Result<()> {
     Ok(())
 }
 
-/// Explain a refused `PTRACE_ATTACH`. Under Yama `ptrace_scope=1` (Docker Desktop's
-/// VM, Ubuntu) a tracer without `CAP_SYS_PTRACE` may only attach to its own
-/// descendants, and the sandbox runs `petard-control` with no effective capabilities.
-/// Processes the agent starts from its terminal are children of `petard-host`.
-fn attach_error(pid: i32, e: Errno) -> anyhow::Error {
-    if e != Errno::EPERM {
-        return anyhow!("ptrace attach {pid}: {e}");
+/// The thread-group leader `pid` has exited (a zombie, or reaped) while other threads
+/// of the process still run: it cannot be traced, they can (#593).
+fn leader_exited_with_live_threads(pid: i32) -> bool {
+    matches!(task_state(pid), Some('Z' | 'X'))
+        && read_task_threads(pid)
+            .unwrap_or_default()
+            .iter()
+            .any(|(tid, state)| *tid != pid && !matches!(state.as_str(), "Z" | "X"))
+}
+
+/// What `/proc` says about a pid whose `PTRACE_ATTACH` failed with EPERM.
+#[derive(Debug, Clone, Default, PartialEq)]
+struct AttachFacts {
+    /// State letter of the task (`None`: gone).
+    state: Option<char>,
+    /// Threads of its process other than it that have not exited.
+    live_threads: usize,
+    kernel_thread: bool,
+    /// It is a thread of `petard-control` itself.
+    own_process: bool,
+    /// `TracerPid`: another tracer already holds it.
+    tracer: Option<i32>,
+    /// `/proc/sys/kernel/yama/ptrace_scope` (`None`: no Yama).
+    yama_scope: Option<u8>,
+    /// `petard-control` is an ancestor of the process.
+    descendant: bool,
+    /// `petard-control` has `CAP_SYS_PTRACE` in its effective set.
+    cap_sys_ptrace: bool,
+    /// Real uids of the target and of `petard-control`.
+    uids: Option<(u32, u32)>,
+}
+
+impl AttachFacts {
+    fn read(pid: i32) -> AttachFacts {
+        /// `PF_KTHREAD` in the `flags` field of `/proc/<pid>/stat`.
+        const PF_KTHREAD: u64 = 0x0020_0000;
+        /// `CAP_SYS_PTRACE` in `CapEff`.
+        const CAP_SYS_PTRACE: u64 = 1 << 19;
+        let stat = fs::read_to_string(format!("/proc/{pid}/stat")).unwrap_or_default();
+        let fields: Vec<&str> = stat
+            .rsplit_once(')')
+            .map(|(_, rest)| rest.split_whitespace().collect())
+            .unwrap_or_default();
+        let flags: u64 = fields.get(6).and_then(|f| f.parse().ok()).unwrap_or(0);
+        let status = fs::read_to_string(format!("/proc/{pid}/status")).unwrap_or_default();
+        let own = fs::read_to_string("/proc/self/status").unwrap_or_default();
+        let field = |text: &str, key: &str| {
+            text.lines()
+                .find_map(|l| l.strip_prefix(key))
+                .map(|v| v.trim().to_string())
+        };
+        let real_uid = |text: &str| {
+            field(text, "Uid:").and_then(|v| v.split_whitespace().next()?.parse::<u32>().ok())
+        };
+        let me = std::process::id() as i32;
+        AttachFacts {
+            state: fields.first().and_then(|s| s.chars().next()),
+            live_threads: read_task_threads(pid)
+                .unwrap_or_default()
+                .iter()
+                .filter(|(tid, state)| *tid != pid && !matches!(state.as_str(), "Z" | "X"))
+                .count(),
+            kernel_thread: flags & PF_KTHREAD != 0,
+            own_process: field(&status, "Tgid:").and_then(|t| t.parse().ok()) == Some(me),
+            tracer: field(&status, "TracerPid:")
+                .and_then(|t| t.parse().ok())
+                .filter(|&t| t != 0),
+            yama_scope: fs::read_to_string("/proc/sys/kernel/yama/ptrace_scope")
+                .ok()
+                .and_then(|s| s.trim().parse().ok()),
+            descendant: is_descendant_of(pid, me),
+            cap_sys_ptrace: field(&own, "CapEff:")
+                .and_then(|c| u64::from_str_radix(&c, 16).ok())
+                .is_some_and(|c| c & CAP_SYS_PTRACE != 0),
+            uids: real_uid(&status).zip(real_uid(&own)),
+        }
     }
-    let scope = fs::read_to_string("/proc/sys/kernel/yama/ptrace_scope")
-        .map(|s| s.trim().to_string())
-        .unwrap_or_else(|_| "unknown".into());
-    anyhow!(
-        concat!(
-            "ptrace attach {pid}: EPERM. Yama ptrace_scope={scope}: petard-control may only ",
-            "attach to processes it started, and processes started from the terminal are ",
-            "not its descendants. Start the program with `launch` instead (it is traced ",
-            "from its first instruction)."
-        ),
-        pid = pid,
-        scope = scope
+
+    /// Yama refuses this attach: `ptrace_scope` 1 lets a tracer without
+    /// `CAP_SYS_PTRACE` attach only to its descendants, 2 only with it, 3 never.
+    fn yama_refuses(&self) -> bool {
+        match self.yama_scope {
+            Some(1) => !self.descendant && !self.cap_sys_ptrace,
+            Some(2) => !self.cap_sys_ptrace,
+            Some(3) => true,
+            _ => false,
+        }
+    }
+}
+
+/// `pid` or one of its ancestors is `ancestor`.
+fn is_descendant_of(pid: i32, ancestor: i32) -> bool {
+    let mut p = pid;
+    for _ in 0..4096 {
+        if p == ancestor {
+            return true;
+        }
+        match parent_pid(p) {
+            Some(parent) if p > 1 => p = parent,
+            _ => return false,
+        }
+    }
+    false
+}
+
+/// Why `PTRACE_ATTACH` of `pid` failed with EPERM, from what `/proc` shows. The Yama
+/// hint is given only when Yama's rule is what refuses it: under `ptrace_scope=1`
+/// (Docker Desktop's VM, Ubuntu) a tracer without `CAP_SYS_PTRACE` may only attach to
+/// its own descendants, and the sandbox runs `petard-control` with no effective
+/// capabilities; processes the agent starts from its terminal are children of
+/// `petard-host`.
+fn explain_attach_eperm(pid: i32, f: &AttachFacts) -> String {
+    let head = format!("ptrace attach {pid}: EPERM.");
+    let scope = f
+        .yama_scope
+        .map_or_else(|| "none".to_string(), |s| s.to_string());
+    let launch =
+        "Start the program with `launch` instead (it is traced from its first instruction).";
+    match f.state {
+        None => return format!("{head} No such process."),
+        Some('Z' | 'X') if f.live_threads == 0 => {
+            return format!(
+                "{head} Process {pid} has exited: it is a zombie its parent has not reaped yet, with no thread left to attach to."
+            );
+        }
+        Some('Z' | 'X') => {
+            return format!(
+                "{head} Its thread-group leader has exited, and its {} live thread(s) could not be attached either.",
+                f.live_threads
+            );
+        }
+        _ => {}
+    }
+    if f.kernel_thread {
+        return format!("{head} {pid} is a kernel thread, which cannot be traced.");
+    }
+    if f.own_process {
+        return format!("{head} {pid} is petard-control itself.");
+    }
+    if let Some(tracer) = f.tracer {
+        return format!(
+            "{head} It is already traced by pid {tracer} (another debugger or tracer); only one tracer can attach at a time."
+        );
+    }
+    if f.yama_refuses() {
+        return match f.yama_scope {
+            Some(1) => format!(
+                "{head} Yama ptrace_scope=1: petard-control may only attach to processes it started, and processes started from the terminal are not its descendants. {launch}"
+            ),
+            Some(2) => format!(
+                "{head} Yama ptrace_scope=2: only a tracer with CAP_SYS_PTRACE may attach, and petard-control has none. {launch}"
+            ),
+            _ => format!(
+                "{head} Yama ptrace_scope={scope}: attaching is disabled on this system. {launch}"
+            ),
+        };
+    }
+    if let Some((target, own)) = f.uids.filter(|(t, o)| t != o && !f.cap_sys_ptrace) {
+        return format!(
+            "{head} The process runs as uid {target} and petard-control as uid {own}, without CAP_SYS_PTRACE."
+        );
+    }
+    format!(
+        "{head} Not refused by Yama (ptrace_scope={scope}): the kernel refuses to trace a process that is not dumpable (a setuid or setgid program, or prctl PR_SET_DUMPABLE 0), and a seccomp or LSM (AppArmor, SELinux) policy can block ptrace."
     )
+}
+
+/// Explain a refused `PTRACE_ATTACH`.
+fn attach_error(pid: i32, e: Errno) -> anyhow::Error {
+    match e {
+        Errno::EPERM => anyhow!(explain_attach_eperm(pid, &AttachFacts::read(pid))),
+        Errno::ESRCH => anyhow!("ptrace attach {pid}: ESRCH. No such process."),
+        _ => anyhow!("ptrace attach {pid}: {e}"),
+    }
 }
 
 fn write_proc_mem(pid: Pid, addr: u64, data: &[u8]) -> Result<()> {
@@ -7880,6 +8156,129 @@ pub(crate) mod tests {
     use super::*;
     use std::sync::mpsc;
     use std::time::{Duration, Instant};
+
+    /// #593: the Yama hint only when Yama's rule refuses the attach; every other EPERM
+    /// names its own cause.
+    #[test]
+    fn attach_eperm_names_its_cause() {
+        let running = AttachFacts {
+            state: Some('S'),
+            yama_scope: Some(1),
+            uids: Some((1000, 1000)),
+            ..AttachFacts::default()
+        };
+        let why = |f: AttachFacts| explain_attach_eperm(42, &f);
+        let yama = why(running.clone());
+        assert!(yama.starts_with("ptrace attach 42: EPERM."), "{yama}");
+        assert!(
+            yama.contains("ptrace_scope=1") && yama.contains("launch"),
+            "{yama}"
+        );
+
+        let cases = [
+            (
+                AttachFacts {
+                    state: Some('Z'),
+                    ..running.clone()
+                },
+                "has exited",
+            ),
+            (
+                AttachFacts {
+                    state: Some('Z'),
+                    live_threads: 2,
+                    ..running.clone()
+                },
+                "leader has exited",
+            ),
+            (
+                AttachFacts {
+                    state: None,
+                    ..running.clone()
+                },
+                "No such process",
+            ),
+            (
+                AttachFacts {
+                    kernel_thread: true,
+                    ..running.clone()
+                },
+                "kernel thread",
+            ),
+            (
+                AttachFacts {
+                    own_process: true,
+                    ..running.clone()
+                },
+                "petard-control itself",
+            ),
+            (
+                AttachFacts {
+                    tracer: Some(7),
+                    ..running.clone()
+                },
+                "already traced by pid 7",
+            ),
+            (
+                AttachFacts {
+                    descendant: true,
+                    ..running.clone()
+                },
+                "not dumpable",
+            ),
+            (
+                AttachFacts {
+                    cap_sys_ptrace: true,
+                    ..running.clone()
+                },
+                "not dumpable",
+            ),
+            (
+                AttachFacts {
+                    yama_scope: None,
+                    uids: Some((0, 1000)),
+                    ..running.clone()
+                },
+                "uid 0 and petard-control as uid 1000",
+            ),
+            (
+                AttachFacts {
+                    yama_scope: Some(0),
+                    ..running.clone()
+                },
+                "Not refused by Yama (ptrace_scope=0)",
+            ),
+        ];
+        for (facts, says) in cases {
+            let err = why(facts.clone());
+            assert!(err.contains(says), "{facts:?}: {err}");
+            assert!(!err.contains("may only attach"), "{facts:?}: {err}");
+        }
+
+        let admin = why(AttachFacts {
+            yama_scope: Some(2),
+            descendant: true,
+            ..running.clone()
+        });
+        assert!(
+            admin.contains("ptrace_scope=2") && admin.contains("CAP_SYS_PTRACE"),
+            "{admin}"
+        );
+        let off = why(AttachFacts {
+            yama_scope: Some(3),
+            cap_sys_ptrace: true,
+            ..running.clone()
+        });
+        assert!(
+            off.contains("ptrace_scope=3") && off.contains("disabled"),
+            "{off}"
+        );
+
+        let me = std::process::id() as i32;
+        let parent = parent_pid(me).expect("ppid");
+        assert!(is_descendant_of(me, parent));
+        assert!(!is_descendant_of(1, me));
+    }
 
     #[test]
     fn runtime_hints_come_from_symbols_maps_and_path_with_evidence() {

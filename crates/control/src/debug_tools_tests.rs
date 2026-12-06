@@ -1529,6 +1529,292 @@ async fn attach_to_a_running_descendant_then_detach_leaves_it_running() {
     );
 }
 
+/// The main thread `pthread_exit`s and stays a zombie while a ticking worker and a
+/// sleeping one run on (#593). `go_exit` set non-zero makes the worker `exit(go_exit)`;
+/// `go_exec` makes it exec the program again as `zl execd`, a single thread ticking.
+const ZOMBIE_LEADER_FIXTURE: &str = r#"#include <pthread.h>
+#include <stdlib.h>
+#include <string.h>
+#include <unistd.h>
+
+volatile int marker = 0x5a17;
+volatile int go_exit;
+volatile int go_exec;
+volatile unsigned long ticks;
+
+__attribute__((noinline)) void tick(void) {
+    ticks++;
+}
+
+static void *ticker(void *arg) {
+    (void)arg;
+    for (;;) {
+        if (go_exec) {
+            char *argv[] = {"zl", "execd", 0};
+            execv("/proc/thread-self/exe", argv);
+            _exit(99);
+        }
+        tick();
+        if (go_exit)
+            exit(go_exit);
+        usleep(2000);
+    }
+}
+
+static void *sleeper(void *arg) {
+    (void)arg;
+    for (;;)
+        pause();
+}
+
+int main(int argc, char **argv) {
+    pthread_t t;
+    if (argc > 1 && !strcmp(argv[1], "execd")) {
+        for (;;) {
+            tick();
+            usleep(2000);
+        }
+    }
+    pthread_create(&t, 0, ticker, 0);
+    pthread_create(&t, 0, sleeper, 0);
+    pthread_exit(NULL);
+}
+"#;
+
+/// A spawned child, killed and reaped when dropped, a failed assertion included: one
+/// left running would outlive the test run. The reap is bounded: a child whose threads
+/// a failed test left traced cannot be reaped until the session lets them go.
+struct KilledOnDrop(std::process::Child);
+
+impl Drop for KilledOnDrop {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while matches!(self.0.try_wait(), Ok(None)) && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+    }
+}
+
+/// Start `bin` in `root` as a child of this process (so Yama `ptrace_scope=1` allows
+/// the attach) and wait until its main thread is a zombie.
+fn spawn_with_zombie_leader(root: &Path, bin: &str) -> KilledOnDrop {
+    let child = std::process::Command::new(root.join(bin))
+        .current_dir(root)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .unwrap_or_else(|e| panic!("spawn {bin}: {e}"));
+    let child = KilledOnDrop(child);
+    let stat = format!("/proc/{}/stat", child.0.id());
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while !std::fs::read_to_string(&stat).is_ok_and(|s| s.contains(") Z ")) {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "main thread of {bin} never became a zombie"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    child
+}
+
+/// State letter of thread `tid` of `pid` (`None` once it is gone).
+fn thread_state(pid: u32, tid: i64) -> Option<char> {
+    let stat = std::fs::read_to_string(format!("/proc/{pid}/task/{tid}/stat")).ok()?;
+    stat.rsplit_once(')')?.1.trim_start().chars().next()
+}
+
+/// #593: the kernel refuses PTRACE_ATTACH on an exited thread-group leader. Attaching
+/// by pid goes through the live threads instead, and the session works on them.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn attach_by_pid_after_the_leader_pthread_exit_works_through_the_workers() {
+    let _serial = crate::tracer::TEST_SERIAL.lock().await;
+    let (state, root) = pthread_state("attach-zombie-leader", "zl", ZOMBIE_LEADER_FIXTURE).await;
+    let mut child = spawn_with_zombie_leader(&root, "zl");
+    let pid = child.0.id() as i64;
+
+    let attached = tool(&state, "attach", json!({ "pid": pid })).await;
+    assert_eq!(attached["pid"].as_i64(), Some(pid), "{attached}");
+    assert_eq!(attached["leader_exited"], true, "{attached}");
+    let current = attached["current_tid"].as_i64().expect("current_tid");
+    assert_ne!(current, pid, "{attached}");
+    assert!(text(&attached["binary"]).ends_with("/zl"), "{attached}");
+    // The human memory view has the worker's registers from the attach on.
+    let view = state.lock().await.session.memory_view();
+    let (status, view_regs) = view_get(
+        &view,
+        "/api/memory/regs",
+        &[("target", format!("pid:{pid}"))],
+    );
+    assert_eq!(status, 200, "{view_regs}");
+    assert_eq!(view_regs["tid"].as_i64(), Some(current), "{view_regs}");
+
+    let threads = tool(&state, "list_threads", json!({})).await;
+    assert_eq!(threads["current_tid"].as_i64(), Some(current), "{threads}");
+    let rows = threads["threads"].as_array().unwrap();
+    let leader = rows.iter().find(|t| t["tid"] == pid).expect("leader row");
+    assert_eq!(leader["traced"], false, "{threads}");
+    let traced = rows.iter().filter(|t| t["traced"] == true).count();
+    assert_eq!(traced, 2, "both workers traced: {threads}");
+
+    let read = tool(&state, "read_memory", json!({ "addr": "marker", "len": 4 })).await;
+    assert_eq!(read["data_hex"], "175a0000", "{read}");
+    let bt = tool(&state, "backtrace", json!({})).await;
+    assert!(
+        !bt["frames"].as_array().unwrap().is_empty(),
+        "backtrace of the current worker: {bt}"
+    );
+
+    let bp = tool(&state, "set_breakpoint", json!({ "addr": "tick" })).await;
+    let hit = cont(&state).await;
+    let reason = &hit["stop_reason"];
+    assert_eq!(reason["kind"], "breakpoint", "{hit}");
+    assert_ne!(reason["tid"].as_i64(), Some(pid), "{hit}");
+    assert!(text(&reason["location"]).starts_with("tick"), "{hit}");
+    let bt = tool(&state, "backtrace", json!({ "detail": true })).await;
+    assert_eq!(bt["frames"][0]["symbol"], "tick", "{bt}");
+    assert_eq!(bt["frames"][1]["symbol"], "ticker", "{bt}");
+    let again = cont(&state).await;
+    assert_eq!(again["stop_reason"]["kind"], "breakpoint", "{again}");
+    tool(&state, "remove_breakpoint", json!({ "id": bp["id"] })).await;
+
+    let detached = tool(&state, "detach", json!({})).await;
+    assert_eq!(detached["ok"], true, "{detached}");
+    let before = std::fs::read_to_string(format!("/proc/{pid}/stat")).unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(200));
+    assert!(
+        child.0.try_wait().expect("try_wait").is_none(),
+        "detach must leave the process running"
+    );
+    for tid in [current, reason["tid"].as_i64().unwrap()] {
+        let s = thread_state(child.0.id(), tid);
+        assert!(
+            matches!(s, Some('S' | 'R')),
+            "thread {tid} runs after detach, not stopped: {s:?}"
+        );
+    }
+    assert!(before.contains(") Z "), "{before}");
+    // Detached cleanly: it can be attached again.
+    let reattached = tool(&state, "attach", json!({ "pid": pid })).await;
+    assert_eq!(reattached["leader_exited"], true, "{reattached}");
+    tool(&state, "detach", json!({})).await;
+}
+
+/// TracerPid of `pid` (`None` once it is gone).
+fn tracer_of(pid: u32) -> Option<i64> {
+    let status = std::fs::read_to_string(format!("/proc/{pid}/status")).ok()?;
+    status
+        .lines()
+        .find_map(|l| l.strip_prefix("TracerPid:"))
+        .and_then(|v| v.trim().parse().ok())
+}
+
+/// A worker's `execve` under a zombie leader (#593) hands it the leader's pid. The
+/// session takes it in as the traced leader, as for any worker's exec: the breakpoint
+/// is planted again in the new image and hit there, and `detach` lets it run untraced.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn attach_by_pid_after_the_leader_pthread_exit_follows_a_worker_exec() {
+    let _serial = crate::tracer::TEST_SERIAL.lock().await;
+    let (state, root) = pthread_state("attach-zombie-exec", "zl", ZOMBIE_LEADER_FIXTURE).await;
+    let child = spawn_with_zombie_leader(&root, "zl");
+    let pid = child.0.id() as i64;
+    let attached = tool(&state, "attach", json!({ "pid": pid })).await;
+    assert_eq!(attached["leader_exited"], true, "{attached}");
+    tool(&state, "set_breakpoint", json!({ "addr": "tick" })).await;
+    let wrote = tool(
+        &state,
+        "write_memory",
+        json!({ "addr": "go_exec", "data": "01000000" }),
+    )
+    .await;
+    assert_eq!(wrote["ok"], true, "{wrote}");
+
+    let hit = cont(&state).await;
+    let reason = &hit["stop_reason"];
+    assert_eq!(reason["kind"], "breakpoint", "{hit}");
+    assert_eq!(
+        reason["tid"].as_i64(),
+        Some(pid),
+        "the exec'd thread has the pid: {hit}"
+    );
+    assert!(text(&reason["location"]).starts_with("tick"), "{hit}");
+    assert!(hit.to_string().contains("breakpoints_reresolved"), "{hit}");
+    let threads = tool(&state, "list_threads", json!({})).await;
+    let rows = threads["threads"].as_array().unwrap();
+    assert_eq!(rows.len(), 1, "{threads}");
+    assert_eq!(rows[0]["traced"], true, "{threads}");
+    let again = cont(&state).await;
+    assert_eq!(again["stop_reason"]["kind"], "breakpoint", "{again}");
+
+    let detached = tool(&state, "detach", json!({})).await;
+    assert_eq!(detached["ok"], true, "{detached}");
+    std::thread::sleep(std::time::Duration::from_millis(200));
+    let s = thread_state(child.0.id(), pid);
+    assert!(matches!(s, Some('S' | 'R')), "runs after detach: {s:?}");
+    assert_eq!(tracer_of(child.0.id()), Some(0), "untraced after detach");
+}
+
+/// Attached through the workers of a zombie leader (#593), the process's own end is
+/// reported with its status under either `stop_at_exit` mode.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn attach_by_pid_after_the_leader_pthread_exit_reports_the_exit_code() {
+    let _serial = crate::tracer::TEST_SERIAL.lock().await;
+    let (state, root) = pthread_state("attach-zombie-exit", "zl", ZOMBIE_LEADER_FIXTURE).await;
+    for mode in ["never", "process"] {
+        let mut child = spawn_with_zombie_leader(&root, "zl");
+        let pid = child.0.id() as i64;
+        let attached = tool(
+            &state,
+            "attach",
+            json!({ "pid": pid, "stop_at_exit": mode }),
+        )
+        .await;
+        assert_eq!(attached["leader_exited"], true, "{mode}: {attached}");
+        let wrote = tool(
+            &state,
+            "write_memory",
+            json!({ "addr": "go_exit", "data": "07000000" }),
+        )
+        .await;
+        assert_eq!(wrote["ok"], true, "{mode}: {wrote}");
+        let mut stop = cont(&state).await;
+        if mode == "process" {
+            assert_eq!(stop["stop_reason"]["kind"], "exiting", "{mode}: {stop}");
+            assert_eq!(stop["stop_reason"]["exit_code"], 7, "{mode}: {stop}");
+            stop = cont(&state).await;
+        }
+        assert_eq!(stop["stop_reason"]["kind"], "exited", "{mode}: {stop}");
+        assert_eq!(stop["stop_reason"]["exit_code"], 7, "{mode}: {stop}");
+        let listed = tool(&state, "list_targets", json!({})).await;
+        assert_eq!(listed["targets"], json!([]), "{mode}: {listed}");
+        let status = child.0.wait().expect("wait");
+        assert_eq!(status.code(), Some(7), "{mode}");
+    }
+}
+
+/// A process that has fully exited (a zombie nobody reaped) cannot be attached: the
+/// error says so instead of blaming Yama (#593).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn attach_to_an_exited_process_names_the_zombie_not_yama() {
+    let _serial = crate::tracer::TEST_SERIAL.lock().await;
+    let (state, _root) = pthread_state("attach-zombie-process", "zl", ZOMBIE_LEADER_FIXTURE).await;
+    let mut child = std::process::Command::new("true")
+        .spawn()
+        .expect("spawn true");
+    let stat = format!("/proc/{}/stat", child.id());
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while !std::fs::read_to_string(&stat).is_ok_and(|s| s.contains(") Z ")) {
+        assert!(std::time::Instant::now() < deadline, "true never exited");
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    let refused = call_tool("attach", json!({ "pid": child.id() }), &state).await;
+    let err = format!("{:#}", refused.expect_err("attach to a zombie must fail"));
+    let _ = child.wait();
+    assert!(err.contains("has exited"), "{err}");
+    assert!(!err.contains("ptrace_scope"), "{err}");
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn list_threads_reports_blocking_syscalls_in_a_deadlock() {
     let _serial = crate::tracer::TEST_SERIAL.lock().await;
