@@ -205,6 +205,20 @@ impl Tasks {
             .collect()
     }
 
+    /// The task holding the exit stop that ends the process (`group_exit`), if one does.
+    pub fn held_process_exit(&self) -> Option<i32> {
+        self.map
+            .iter()
+            .find(|(_, t)| {
+                t.group_exit
+                    && matches!(
+                        t.held,
+                        Some(WaitStatus::PtraceEvent(_, _, libc::PTRACE_EVENT_EXIT))
+                    )
+            })
+            .map(|(tid, _)| *tid)
+    }
+
     /// The oldest held stop, current thread first, removed from its task. Once the
     /// group is killed, held signal stops are stale and dropped instead.
     pub fn take_held(&mut self) -> Option<(i32, WaitStatus)> {
