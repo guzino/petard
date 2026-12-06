@@ -6837,18 +6837,147 @@ int main(void) {
 }
 "#;
 
+/// Launch `ticker` (six calls of `tick(1..=6)`). Returns state, pid, `tick` and its
+/// first 16 bytes before any breakpoint.
+async fn ticker_launched(name: &str) -> (Arc<Mutex<AppState>>, i64, u64, Vec<u8>) {
+    let (state, _root) = pthread_state(name, "ticker", TICKER_FIXTURE).await;
+    let launched = tool(&state, "launch", json!({ "binary": "ticker" })).await;
+    let pid = launched["pid"].as_i64().unwrap();
+    let tick = symbol_addr(&state, "tick").await;
+    let before = raw_target_bytes(pid, tick, 16).expect("read tick");
+    assert_ne!(before[0], 0xCC, "{before:02x?}");
+    (state, pid, tick, before)
+}
+
+/// `continue` to a clean exit of `ticker`; returns `(breakpoint_id, also_hit)` of each
+/// breakpoint stop on the way.
+async fn ticker_stops_to_exit(state: &Arc<Mutex<AppState>>) -> Vec<(Value, Value)> {
+    let mut stops = Vec::new();
+    loop {
+        let stop = cont(state).await;
+        let reason = &stop["stop_reason"];
+        match text(&reason["kind"]) {
+            "breakpoint" => {
+                stops.push((reason["breakpoint_id"].clone(), reason["also_hit"].clone()))
+            }
+            "exiting" => {}
+            "exited" => {
+                assert_eq!(reason["exit_code"], 0, "{stop}");
+                break;
+            }
+            _ => panic!("unexpected stop after {stops:?}: {stop}"),
+        }
+        assert!(stops.len() <= 6, "{stops:?}");
+    }
+    let out = tool(state, "read_output", json!({})).await;
+    assert_eq!(out["stdout"]["text"], "ticks=21\n", "{out}");
+    stops
+}
+
+/// A shared site evaluates every id's condition (#576): a lower id whose condition is
+/// false never hides a higher plain id, and both stopping ids are reported.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn shared_breakpoint_site_evaluates_each_ids_condition() {
+    let _serial = crate::tracer::TEST_SERIAL.lock().await;
+    let (state, _, tick, _) = ticker_launched("debug-dup-bp-cond").await;
+    let a = tool(
+        &state,
+        "set_breakpoint",
+        json!({ "addr": "tick", "condition": "rdi == 3" }),
+    )
+    .await;
+    let b = tool(&state, "set_breakpoint", json!({ "addr": tick })).await;
+    assert_eq!(b["shares_site_with"], json!([a["id"]]), "{b}");
+    let (a, b) = (a["id"].clone(), b["id"].clone());
+    let mut want = vec![(b.clone(), Value::Null); 6];
+    // tick(3): both hold; the lowest is reported, the other listed.
+    want[2] = (a.clone(), json!([b]));
+    assert_eq!(ticker_stops_to_exit(&state).await, want);
+}
+
+/// A logging id and a stopping id at one address: every hit is logged and stops,
+/// whichever of the two ids is lower (#576).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn shared_breakpoint_site_logs_and_stops() {
+    let _serial = crate::tracer::TEST_SERIAL.lock().await;
+    for log_first in [true, false] {
+        let name = format!("debug-dup-bp-log-{log_first}");
+        let (state, _, tick, _) = ticker_launched(&name).await;
+        let log = json!({ "addr": "tick", "action": "log" });
+        let stop = json!({ "addr": tick });
+        let (first, second) = if log_first { (log, stop) } else { (stop, log) };
+        let first = tool(&state, "set_breakpoint", first).await;
+        let second = tool(&state, "set_breakpoint", second).await;
+        assert_eq!(second["shares_site_with"], json!([first["id"]]), "{second}");
+        let (log_id, stop_id) = if log_first {
+            (first["id"].clone(), second["id"].clone())
+        } else {
+            (second["id"].clone(), first["id"].clone())
+        };
+        assert_eq!(
+            ticker_stops_to_exit(&state).await,
+            vec![(stop_id, Value::Null); 6],
+            "log_first={log_first}"
+        );
+        let summary = tool(&state, "hit_summary", json!({ "breakpoint_id": log_id })).await;
+        assert_eq!(summary["total_hits"], 6, "log_first={log_first}: {summary}");
+        let rows = tool(&state, "hit_log", json!({})).await;
+        assert!(
+            rows.to_string()
+                .matches(&format!("\"breakpoint_id\":{log_id}"))
+                .count()
+                >= 6,
+            "log_first={log_first}: {rows}"
+        );
+    }
+}
+
+/// A thread holding the trap of a shared site keeps it while another id remains there:
+/// removing the lower id neither rewinds it nor lifts the int3, and its hit is then
+/// reported for the remaining id (#576).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn held_trap_at_a_shared_site_passes_to_the_remaining_id() {
+    let _serial = crate::tracer::TEST_SERIAL.lock().await;
+    let (state, leader, h, tick, bp) = hold_a_tick_trap("debug-dup-bp-held").await;
+    let b = tool(&state, "set_breakpoint", json!({ "addr": tick })).await;
+    assert_eq!(b["shares_site_with"], json!([bp]), "{b}");
+    let removed = tool(&state, "remove_breakpoint", json!({ "id": bp })).await;
+    assert!(removed.get("rewound_threads").is_none(), "{removed}");
+    assert_eq!(raw_target_bytes(leader, tick, 1), Some(vec![0xCC]));
+    let (_, held) = thread_pcs(&state).await;
+    assert_eq!(held.len(), 1, "{held:?}");
+    let stop = cont(&state).await;
+    assert_eq!(stop["stop_reason"]["kind"], "breakpoint", "{stop}");
+    assert_eq!(stop["stop_reason"]["breakpoint_id"], b["id"], "{stop}");
+    assert_eq!(stop["stop_reason"]["tid"].as_i64(), Some(h), "{stop}");
+    tool(&state, "remove_breakpoint", json!({ "id": b["id"] })).await;
+    release_and_exit(&state).await;
+}
+
+/// Held trap at a shared site: removing the higher id leaves it held; removing the last
+/// one rewinds it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn held_trap_at_a_shared_site_is_rewound_with_the_last_id() {
+    let _serial = crate::tracer::TEST_SERIAL.lock().await;
+    let (state, _, h, tick, bp) = hold_a_tick_trap("debug-dup-bp-held-both").await;
+    let b = tool(&state, "set_breakpoint", json!({ "addr": tick })).await;
+    let removed = tool(&state, "remove_breakpoint", json!({ "id": b["id"] })).await;
+    assert!(removed.get("rewound_threads").is_none(), "{removed}");
+    let removed = tool(&state, "remove_breakpoint", json!({ "id": bp })).await;
+    assert_eq!(removed["rewound_threads"], json!([h]), "{removed}");
+    let (pcs, held) = thread_pcs(&state).await;
+    assert!(held.is_empty(), "{held:?}");
+    assert!(pcs.contains(&(h, tick)), "{pcs:?}");
+    release_and_exit(&state).await;
+}
+
 /// Two software breakpoints at one address share one int3 site (#576): the second
 /// must not record the first one's 0xCC as its original byte, removing either keeps
 /// the int3 for the other, and removing both restores the program text.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn two_breakpoints_at_one_address_share_the_original_byte() {
     let _serial = crate::tracer::TEST_SERIAL.lock().await;
-    let (state, _root) = pthread_state("debug-dup-bp", "ticker", TICKER_FIXTURE).await;
-    let launched = tool(&state, "launch", json!({ "binary": "ticker" })).await;
-    let pid = launched["pid"].as_i64().unwrap();
-    let tick = symbol_addr(&state, "tick").await;
-    let before = raw_target_bytes(pid, tick, 16).expect("read tick");
-    assert_ne!(before[0], 0xCC, "{before:02x?}");
+    let (state, pid, tick, before) = ticker_launched("debug-dup-bp").await;
 
     let a = tool(&state, "set_breakpoint", json!({ "addr": "tick" })).await;
     let b = tool(&state, "set_breakpoint", json!({ "addr": tick })).await;
