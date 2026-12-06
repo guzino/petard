@@ -43,10 +43,11 @@ const IGNORED_DIRS: [&str; 9] = [
 const IGNORED_EXTS: [&str; 6] = ["o", "so", "a", "obj", "pyc", "d"];
 const MAX_EXPORT_FILES: usize = 200;
 const MAX_EXPORT_BYTES: u64 = 25 * 1024 * 1024;
-const EVIDENCE_TOOLS: [&str; 11] = [
+const EVIDENCE_TOOLS: [&str; 12] = [
     "write_memory",
     "set_regs",
     "force_return",
+    "send_signal",
     "read_memory",
     "set_breakpoint",
     "evaluate",
