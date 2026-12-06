@@ -1466,6 +1466,10 @@ impl DebugSession {
     fn cont_inner(&mut self, deadline: Option<Instant>) -> Result<StopReason> {
         let still_running = std::mem::take(&mut self.active_slot_mut()?.timeout_stop_unanswered);
         if !still_running {
+            // A kill since the last stop (#582): its exit stops and deaths come first.
+            if let Some(reason) = self.settle_reports()? {
+                return Ok(reason);
+            }
             // Threads a timed-out `continue` left running are collected first; not when
             // the stop being resumed from is an exit stop, which ends them anyway (#541).
             let slot = self.active_slot()?;
@@ -1481,8 +1485,9 @@ impl DebugSession {
             self.require_live_pid()?
         } else {
             // Classic soft-BP: step off the restored site before re-planting int3. Once
-            // every thread is killed (#540), none runs target code again and the dying
-            // ones take no ptrace writes: no step-off, no re-plant.
+            // every thread is killed (#540) or a thread made the process's exit stop,
+            // none runs target code again and the dying ones take no ptrace writes: no
+            // step-off, no re-plant.
             if self.group_ending() {
                 self.active_slot_mut()?.pending_rearm = None;
             } else if let Some(reason) = self.step_past_pending_rearm()? {
@@ -1611,6 +1616,18 @@ impl DebugSession {
 
     fn step_inner(&mut self) -> Result<serde_json::Value> {
         let pid = self.require_live_pid()?;
+        // A kill since the last stop (#582): its exit stops and deaths come first.
+        if let Some(reason) = self.settle_reports()? {
+            let reason = self.annotate_stop(reason, pid.as_raw());
+            return Ok(serde_json::json!({ "stop_reason": reason }));
+        }
+        if self.group_ending() {
+            self.active_slot_mut()?.pending_rearm = None;
+            if let Some(reason) = self.report_held_stop() {
+                let reason = self.annotate_stop(reason?, pid.as_raw());
+                return Ok(serde_json::json!({ "stop_reason": reason }));
+            }
+        }
         let tid = self.active_slot()?.tasks.current;
         let pending = self.active_slot().map(|s| s.pending_rearm).unwrap_or(None);
         if pending.is_some_and(|(_, t)| t == tid) {
@@ -1632,13 +1649,14 @@ impl DebugSession {
         }
         // At the process's exit stop, or the leader's own: stepping would wait forever,
         // because the leader's end is only reported once every other (stopped) thread
-        // is reaped. Finish the exit as `continue` does instead.
+        // is reaped. The same goes for a thread already past its exit stop, and for any
+        // thread once the process is ending. Finish the exit as `continue` does instead.
         let exiting = self
             .active_slot()?
             .tasks
             .get(tid)
-            .is_some_and(|t| t.exiting && (t.group_exit || tid == pid.as_raw()));
-        if exiting {
+            .is_some_and(|t| t.exiting && (t.group_exit || tid == pid.as_raw()) || t.dying());
+        if exiting || self.group_ending() {
             let reason = self.cont_inner(None)?;
             let reason = self.annotate_stop(reason, pid.as_raw());
             return Ok(serde_json::json!({ "stop_reason": reason }));
@@ -1695,11 +1713,18 @@ impl DebugSession {
     }
 
     /// The stop to report for how a step ended: the process's end (the leader's, or a
-    /// worker's death that took the group with it, #541), or the stepped thread's stop. `None`: the stepped thread ended on
+    /// worker's death that took the group with it, #541), a held exit stop that ends the
+    /// process (#582), or the stepped thread's stop. `None`: the stepped thread ended on
     /// its own and the rest of the process lives on (`note_lone_exit`).
     fn step_end_reason(&mut self, pid: Pid, end: StepEnd) -> Result<Option<StopReason>> {
         let (tid, status) = match end {
             StepEnd::Gone(status) => return Ok(Some(self.process_gone_reason(status))),
+            StepEnd::HeldExit => {
+                return self
+                    .report_held_process_exit(WaitStatus::StillAlive)
+                    .map(Some)
+                    .ok_or_else(|| anyhow!("internal: the held exit stop could not be reported"));
+            }
             StepEnd::Exec(_) => bail!("internal: exec not absorbed by the step"),
             StepEnd::LeaderExited => return Ok(None),
             StepEnd::Stopped(tid, status) => (tid, status),
@@ -5470,6 +5495,12 @@ impl DebugSession {
                     if self.track_ptrace_event(tid, libc::PTRACE_EVENT_EXIT) {
                         return Ok(StepEnd::Stopped(tid, status));
                     }
+                    // Another thread's exit stop already ends the process (#582). Stepped
+                    // on, this one becomes a zombie that is only reaped after that thread:
+                    // it stays in its exit stop and the held one is reported.
+                    if self.active_slot()?.tasks.held_process_exit().is_some() {
+                        return Ok(StepEnd::HeldExit);
+                    }
                 }
                 WaitStatus::PtraceEvent(_, _, event) => {
                     self.track_ptrace_event(tid, event);
@@ -5537,10 +5568,15 @@ impl DebugSession {
                 _ => {}
             }
             // A zombie leader is only reaped once every other thread is: while those sit
-            // in their stops nothing more comes from it until the next resume: the leader
-            // ended alone.
-            if zombie_leader && self.leader_zombie_beside_stopped_threads() {
-                return Ok(StepEnd::LeaderExited);
+            // in their stops nothing more comes from it until the next resume. Another
+            // thread holds the process's exit stop (#582), or the leader ended alone.
+            if zombie_leader {
+                if self.active_slot()?.tasks.held_process_exit().is_some() {
+                    return Ok(StepEnd::HeldExit);
+                }
+                if self.leader_zombie_beside_stopped_threads() {
+                    return Ok(StepEnd::LeaderExited);
+                }
             }
             std::thread::sleep(nap);
             nap = (nap * 2).min(Duration::from_millis(1));
@@ -5654,11 +5690,41 @@ impl DebugSession {
         let _ = ptrace::cont(Pid::from_raw(tid), None);
     }
 
-    /// True once every thread was killed (#540): nothing of the target runs its own
-    /// code again.
+    /// Before a resume: take what the tasks reported since the last stop. A SIGKILL
+    /// (from outside, or with `exit_group` or `execve` of another thread) wakes a task
+    /// out of its ptrace stop; it stops again at its exit or dies. Tasks seen stopped
+    /// that are no longer in a tracing stop are waited for (up to `SETTLE_LIMIT`), so
+    /// their exit stop or death is known before anything is written or stepped (#582).
+    /// Returns the process's end if it is over.
+    fn settle_reports(&mut self) -> Result<Option<StopReason>> {
+        let deadline = Instant::now() + SETTLE_LIMIT;
+        let mut nap = Duration::from_micros(50);
+        loop {
+            let woken: Vec<i32> = {
+                let tasks = &self.active_slot()?.tasks;
+                tasks
+                    .tids()
+                    .into_iter()
+                    .filter(|t| tasks.get(*t).is_some_and(|x| x.stopped))
+                    .filter(|t| task_state(*t) != Some('t'))
+                    .collect()
+            };
+            if let Some(Collected::Gone(status)) = self.collect_reports(None)? {
+                return Ok(Some(self.process_gone_reason(status)));
+            }
+            if woken.is_empty() || Instant::now() >= deadline {
+                return Ok(None);
+            }
+            std::thread::sleep(nap);
+            nap = (nap * 2).min(Duration::from_millis(2));
+        }
+    }
+
+    /// True once nothing of the target runs its own code again: every thread was killed
+    /// (#540), or a thread made the exit stop that ends the process.
     fn group_ending(&self) -> bool {
         self.active_slot()
-            .is_ok_and(|s| s.tasks.group_killed.is_some())
+            .is_ok_and(|s| s.tasks.group_killed.is_some() || s.process_exit_claimed)
     }
 
     /// The leader is a zombie (or gone) while every other thread sits in a tracing stop:
@@ -5963,6 +6029,9 @@ enum StepEnd {
     Gone(WaitStatus),
     /// The stepped worker exec'd and took over the leader's tid (`wait_step` only).
     Exec(i32),
+    /// The stepped thread sits at an exit stop nobody is shown, or is a zombie leader,
+    /// while another thread holds the exit stop that ends the process: report that one.
+    HeldExit,
     /// The stepped leader ended alone (`pthread_exit`): a zombie until the others end.
     LeaderExited,
 }
@@ -6682,6 +6751,9 @@ fn reap_killed(pid: Pid) -> Option<WaitStatus> {
 
 /// How long `reap_killed` waits for one killed task to die.
 const REAP_KILLED_LIMIT: Duration = Duration::from_secs(5);
+
+/// How long `settle_reports` waits for killed tasks to reach their exit stop or die.
+const SETTLE_LIMIT: Duration = Duration::from_secs(2);
 
 fn wait_for_stop(pid: Pid) -> Result<WaitStatus> {
     loop {

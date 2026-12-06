@@ -7716,3 +7716,56 @@ async fn continue_never_wedges_when_main_execs_under_breakpoint_hits() {
     }
     assert!(failures.is_empty(), "{failures:#?}");
 }
+
+/// Three threads at breakpoints on `hit`; after six stops `sig` comes from outside.
+/// `continue` must reach the process's end, with `want` as the last stop.
+async fn external_signal_runs(sig: i32, modes: &[&str], runs: usize, want: &str) {
+    let _serial = crate::tracer::TEST_SERIAL.lock().await;
+    let dir = format!("wait-loop-external-{sig}");
+    let (state, _root) = pthread_state(&dir, "wl", WAIT_LOOP_FIXTURE).await;
+    let mut failures = Vec::new();
+    'runs: for run in 0..runs {
+        for mode in modes {
+            let what = format!("run {run}/{mode}");
+            let launched = tool(
+                &state,
+                "launch",
+                json!({ "binary": "wl", "args": ["hits"], "stop_at_exit": mode }),
+            )
+            .await;
+            let pid = launched["pid"].as_i64().unwrap();
+            tool(&state, "set_breakpoint", json!({ "addr": "hit" })).await;
+            match wait_loop_run_out(&state, pid, Some((6, sig)), &what).await {
+                Ok(seen) if seen.last().map(String::as_str) == Some(want) => {
+                    assert_reaped(pid, &what)
+                }
+                Ok(seen) => failures.push(format!("{what}: {seen:?}")),
+                Err(e) => {
+                    failures.push(e);
+                    wait_loop_abandon(&state, pid).await;
+                    break 'runs;
+                }
+            }
+        }
+    }
+    assert!(failures.is_empty(), "{failures:#?}");
+}
+
+// #582: the step-off steps the leader with the SIGSEGV, a worker's exit stop claims the
+// process exit, and the leader must not be stepped on into a zombie nobody reaps.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn external_sigsegv_at_breakpoints_ends_the_process() {
+    external_signal_runs(libc::SIGSEGV, &["process"], 50, "signaled:SIGSEGV").await;
+}
+
+// #582: SIGKILL from outside while every thread sits in a breakpoint stop.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn external_sigkill_at_breakpoints_ends_the_process_in_every_mode() {
+    external_signal_runs(
+        libc::SIGKILL,
+        &["process", "threads", "never"],
+        10,
+        "signaled:SIGKILL",
+    )
+    .await;
+}
