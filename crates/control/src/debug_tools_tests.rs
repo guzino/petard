@@ -1815,6 +1815,329 @@ async fn attach_to_an_exited_process_names_the_zombie_not_yama() {
     assert!(!err.contains("ptrace_scope"), "{err}");
 }
 
+/// `parent <wait_us> <fds>` forks the target and reports on stdout `pid <pid>`, then
+/// `exit <code>` or `signal <sig>` once it has reaped it, so a test sees what the
+/// target's real parent gets. The target runs two raw `clone` threads (no CLONE_FILES:
+/// its leader keeps a file table of its own) ticking and sleeping, holds `<fds>` more
+/// descriptors, waits `<wait_us>`, says `ready`, and ends its leader alone with
+/// SYS_exit. Closing that table keeps the leader inside its exit, past where it could
+/// take a signal, for milliseconds: a PTRACE_ATTACH landing then sees its SIGSTOP never
+/// taken (#609). `go_exit` makes the ticking thread `exit_group(go_exit)`.
+const LEADER_EXIT_RACE_FIXTURE: &str = r#"#define _GNU_SOURCE
+#include <sched.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/resource.h>
+#include <sys/syscall.h>
+#include <sys/wait.h>
+#include <time.h>
+#include <unistd.h>
+
+volatile int marker = 0x5a17;
+volatile int go_exit;
+volatile unsigned long ticks;
+static char stacks[2][65536] __attribute__((aligned(16)));
+
+__attribute__((noinline)) void tick(void) { ticks++; }
+
+static void nap_ms(long ms) {
+    struct timespec ts = {ms / 1000, (ms % 1000) * 1000000};
+    syscall(SYS_nanosleep, &ts, 0);
+}
+
+static int ticker(void *arg) {
+    (void)arg;
+    for (;;) {
+        tick();
+        if (go_exit)
+            syscall(SYS_exit_group, go_exit);
+        nap_ms(2);
+    }
+}
+
+static int sleeper(void *arg) {
+    (void)arg;
+    for (;;)
+        nap_ms(1000);
+}
+
+static void say(const char *line) {
+    if (write(1, line, strlen(line)) < 0)
+        _exit(2);
+}
+
+static void target(long wait_us, long fds) {
+    int flags = CLONE_VM | CLONE_SIGHAND | CLONE_THREAD | CLONE_SYSVSEM;
+    if (clone(ticker, stacks[0] + sizeof stacks[0], flags, 0) < 0 ||
+        clone(sleeper, stacks[1] + sizeof stacks[1], flags, 0) < 0)
+        _exit(3);
+    struct rlimit lim;
+    getrlimit(RLIMIT_NOFILE, &lim);
+    if (lim.rlim_max != RLIM_INFINITY && (rlim_t)fds + 64 > lim.rlim_max)
+        fds = (long)lim.rlim_max - 64;
+    lim.rlim_cur = lim.rlim_max;
+    setrlimit(RLIMIT_NOFILE, &lim);
+    long held = 0;
+    while (held < fds && dup(0) >= 0)
+        held++;
+    usleep(wait_us);
+    char line[32];
+    snprintf(line, sizeof line, "ready %ld\n", held);
+    say(line);
+    syscall(SYS_exit, 0);
+}
+
+int main(int argc, char **argv) {
+    if (argc < 4 || strcmp(argv[1], "parent"))
+        return 1;
+    int pid = fork();
+    if (pid == 0)
+        target(atol(argv[2]), atol(argv[3]));
+    char line[64];
+    snprintf(line, sizeof line, "pid %d\n", pid);
+    say(line);
+    int st;
+    while (waitpid(pid, &st, 0) != pid)
+        ;
+    if (WIFEXITED(st))
+        snprintf(line, sizeof line, "exit %d\n", WEXITSTATUS(st));
+    else
+        snprintf(line, sizeof line, "signal %d\n", WTERMSIG(st));
+    say(line);
+    return 0;
+}
+"#;
+
+/// The `parent` of `LEADER_EXIT_RACE_FIXTURE` and its target, both SIGKILLed when
+/// dropped (a failed assertion included), with the lines the parent writes.
+struct RaceTarget {
+    parent: std::process::Child,
+    pid: i32,
+    lines: std::sync::mpsc::Receiver<String>,
+}
+
+impl RaceTarget {
+    fn spawn(root: &Path, wait_us: u32, fds: u32) -> RaceTarget {
+        use std::io::BufRead;
+        let mut parent = std::process::Command::new(root.join("race"))
+            .args(["parent", &wait_us.to_string(), &fds.to_string()])
+            .current_dir(root)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .expect("spawn race");
+        let out = std::io::BufReader::new(parent.stdout.take().unwrap());
+        let (tx, lines) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            for line in out.lines().map_while(Result::ok) {
+                let _ = tx.send(line);
+            }
+        });
+        let mut target = RaceTarget {
+            parent,
+            pid: 0,
+            lines,
+        };
+        let first = target.line("pid");
+        target.pid = first["pid ".len()..].parse().expect("pid line");
+        target
+    }
+
+    /// The parent's next line, which must start with `word` (a `ready` line not asked
+    /// for is skipped).
+    fn line(&self, word: &str) -> String {
+        loop {
+            let line = self
+                .lines
+                .recv_timeout(std::time::Duration::from_secs(10))
+                .unwrap_or_else(|e| panic!("no `{word}` line from race {}: {e}", self.pid));
+            if word != "ready" && line.starts_with("ready") {
+                continue;
+            }
+            assert!(line.starts_with(word), "expected `{word}`, got `{line}`");
+            return line;
+        }
+    }
+}
+
+impl Drop for RaceTarget {
+    fn drop(&mut self) {
+        if self.pid > 0 {
+            unsafe { libc::kill(self.pid, libc::SIGKILL) };
+        }
+        let _ = self.parent.kill();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while matches!(self.parent.try_wait(), Ok(None)) && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+    }
+}
+
+/// `(tid, state, TracerPid)` of every thread of `pid` still in /proc.
+fn thread_rows(pid: i32) -> Vec<(i64, char, i64)> {
+    let Ok(dir) = std::fs::read_dir(format!("/proc/{pid}/task")) else {
+        return Vec::new();
+    };
+    let mut rows: Vec<(i64, char, i64)> = dir
+        .flatten()
+        .filter_map(|t| {
+            let tid: i64 = t.file_name().to_str()?.parse().ok()?;
+            let state = thread_state(pid as u32, tid)?;
+            let status = std::fs::read_to_string(t.path().join("status")).ok()?;
+            let tracer = status
+                .lines()
+                .find_map(|l| l.strip_prefix("TracerPid:"))?
+                .trim()
+                .parse()
+                .ok()?;
+            Some((tid, state, tracer))
+        })
+        .collect();
+    rows.sort_unstable();
+    rows
+}
+
+/// A debugger call that must return within 20 s (a wedged tracer fails the test
+/// instead of hanging it) and succeed.
+async fn bounded(state: &Arc<Mutex<AppState>>, name: &str, args: Value, pid: i32) -> Value {
+    let limit = std::time::Duration::from_secs(20);
+    within(state, limit, call_tool(name, args.clone(), state))
+        .await
+        .unwrap_or_else(|| panic!("{name} {args} wedged: threads {:?}", thread_rows(pid)))
+        .unwrap_or_else(|e| panic!("{name} {args}: {e:#} threads {:?}", thread_rows(pid)))
+}
+
+/// #609: a leader that ends (SYS_exit, as `pthread_exit` does) 0-4 ms after the
+/// target starts, against attaches at varied times. Half the targets close a large file
+/// table on the way out, so the attach often lands while the leader is inside its exit:
+/// PTRACE_ATTACH succeeds, its SIGSTOP is never taken, and the leader becomes a traced
+/// zombie that no blocking wait reports while the other threads live. Every attach
+/// returns in bounded time, normally or through the live threads (`leader_exited`); a
+/// worker's breakpoint hits; detach leaves no live thread stopped or traced and the
+/// target running; and the end, in the session or after the detach, reaches the real
+/// parent with its status.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn attach_while_the_leader_exits_never_wedges_the_tracer() {
+    let _serial = crate::tracer::TEST_SERIAL.lock().await;
+    let (state, root) =
+        pthread_state("attach-leader-exit-race", "race", LEADER_EXIT_RACE_FIXTURE).await;
+    let (mut normal, mut untraced_leader, mut traced_leader) = (0, 0, 0);
+    let mut wide_windows = 0;
+    for i in 0..96u32 {
+        let wide = i % 2 == 1;
+        let wait_us = (i * 397) % 4000;
+        let target = RaceTarget::spawn(&root, wait_us, if wide { 1_000_000 } else { 0 });
+        let pid = target.pid;
+        if wide {
+            let ready = target.line("ready");
+            if ready["ready ".len()..].parse::<u32>().unwrap_or(0) >= 100_000 {
+                wide_windows += 1;
+            }
+            std::thread::sleep(std::time::Duration::from_micros(u64::from((i * 37) % 400)));
+        } else {
+            std::thread::sleep(std::time::Duration::from_micros(u64::from(
+                (i * 131) % 3000,
+            )));
+        }
+        let started = std::time::Instant::now();
+        let attached = bounded(&state, "attach", json!({ "pid": pid }), pid).await;
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(5),
+            "attach {i} took {:?}: {attached}",
+            started.elapsed()
+        );
+        if attached["leader_exited"] == true {
+            let leader_tracer = thread_rows(pid)
+                .iter()
+                .find(|r| r.0 == i64::from(pid))
+                .map(|r| r.2);
+            if leader_tracer.is_some_and(|t| t != 0) {
+                traced_leader += 1;
+            } else {
+                untraced_leader += 1;
+            }
+            assert_ne!(
+                attached["current_tid"].as_i64(),
+                Some(i64::from(pid)),
+                "{attached}"
+            );
+        } else {
+            normal += 1;
+        }
+        let read = bounded(
+            &state,
+            "read_memory",
+            json!({ "addr": "marker", "len": 4 }),
+            pid,
+        )
+        .await;
+        assert_eq!(read["data_hex"], "175a0000", "{i}: {read} after {attached}");
+        let bp = bounded(&state, "set_breakpoint", json!({ "addr": "tick" }), pid).await;
+        let hit = bounded(&state, "continue", json!({}), pid).await;
+        let reason = &hit["stop_reason"];
+        assert_eq!(reason["kind"], "breakpoint", "{i}: {hit} after {attached}");
+        assert_ne!(reason["tid"].as_i64(), Some(i64::from(pid)), "{i}: {hit}");
+        bounded(&state, "remove_breakpoint", json!({ "id": bp["id"] }), pid).await;
+
+        if i % 3 == 2 {
+            // The process ends in the session: reported with its code, and its real
+            // parent reaps it with the same.
+            let wrote = bounded(
+                &state,
+                "write_memory",
+                json!({ "addr": "go_exit", "data": "07000000" }),
+                pid,
+            )
+            .await;
+            assert_eq!(wrote["ok"], true, "{wrote}");
+            let mut stops = Vec::new();
+            let end = loop {
+                let stop = bounded(&state, "continue", json!({}), pid).await;
+                let kind = text(&stop["stop_reason"]["kind"]).to_string();
+                stops.push(stop.clone());
+                if kind != "exiting" || stops.len() > 3 {
+                    break stop;
+                }
+            };
+            assert_eq!(
+                end["stop_reason"]["kind"], "exited",
+                "{i}: {stops:?} after {attached}"
+            );
+            assert_eq!(end["stop_reason"]["exit_code"], 7, "{i}: {stops:?}");
+            assert_eq!(target.line("exit"), "exit 7", "{i}");
+            continue;
+        }
+
+        let detached = bounded(&state, "detach", json!({}), pid).await;
+        assert_eq!(detached["ok"], true, "{detached}");
+        std::thread::sleep(std::time::Duration::from_millis(30));
+        let rows = thread_rows(pid);
+        let live: Vec<_> = rows.iter().filter(|r| !matches!(r.1, 'Z' | 'X')).collect();
+        assert_eq!(
+            live.len(),
+            2,
+            "{i}: both threads run on after detach: {rows:?}"
+        );
+        for (tid, s, tracer) in live {
+            assert!(
+                matches!(s, 'S' | 'R') && *tracer == 0,
+                "{i}: thread {tid} runs untraced after detach: {rows:?} (attach {attached})"
+            );
+        }
+        // The process's end reaches its real parent, a traced exited leader included.
+        unsafe { libc::kill(pid, libc::SIGTERM) };
+        assert_eq!(target.line("signal"), "signal 15", "{i} after {attached}");
+    }
+    eprintln!(
+        "attach race: normal={normal} untraced_leader={untraced_leader} traced_leader={traced_leader} wide_windows={wide_windows}"
+    );
+    if wide_windows > 0 {
+        assert!(traced_leader > 0, "no attach landed inside a leader's exit");
+    }
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn list_threads_reports_blocking_syscalls_in_a_deadlock() {
     let _serial = crate::tracer::TEST_SERIAL.lock().await;
