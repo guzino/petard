@@ -3495,6 +3495,126 @@ async fn pass_through_signal_during_step_off_does_not_repeat_the_hit() {
     assert_eq!(stop["stop_reason"]["kind"], "exited", "{stop}");
 }
 
+/// The leader calls `bump` `ROUNDS` times while a worker keeps sending it bursts of
+/// pass-through signals (handled, so they do not end it), the way the Go runtime's
+/// SIGURG preemption does to a cgo program (#561). A short pause between bursts lets
+/// the leader make progress under ptrace, where each signal is a stop.
+/// `hits` counts the real calls; `handled` the handler runs (SIGUSR1 and SIGUSR2 too).
+const STEP_OFF_STORM_FIXTURE: &str = r#"#include <pthread.h>
+#include <signal.h>
+#include <sys/syscall.h>
+#include <unistd.h>
+#define ROUNDS 200
+volatile unsigned long hits;
+volatile unsigned long handled;
+volatile int leader;
+volatile int done;
+static void on_signal(int sig) {
+    (void)sig;
+    __atomic_add_fetch(&handled, 1, __ATOMIC_SEQ_CST);
+}
+__attribute__((noinline)) void bump(void) { hits += 1; }
+static void *storm(void *arg) {
+    static const int sigs[] = {SIGURG, SIGCHLD, SIGWINCH, SIGALRM};
+    (void)arg;
+    while (!done) {
+        for (int i = 0; i < 4; i++) syscall(SYS_tgkill, getpid(), leader, sigs[i]);
+        usleep(2000);
+    }
+    return NULL;
+}
+int main(void) {
+    static const int sigs[] = {SIGURG, SIGCHLD, SIGWINCH, SIGALRM, SIGUSR1, SIGUSR2};
+    struct sigaction sa = {0};
+    pthread_t t;
+    sa.sa_handler = on_signal;
+    sa.sa_flags = SA_RESTART;
+    for (int i = 0; i < 6; i++) sigaction(sigs[i], &sa, NULL);
+    leader = (int)syscall(SYS_gettid);
+    pthread_create(&t, NULL, storm, NULL);
+    while (!handled) {
+    }
+    for (int i = 0; i < ROUNDS; i++) bump();
+    done = 1;
+    pthread_join(t, NULL);
+    return 0;
+}
+"#;
+
+// #561: pass-through signals taken by the step-off one after another (more than one
+// pending at the stop) must not leave the thread on the breakpoint with int3 re-armed:
+// the next `continue` would report the same hit again without `bump` having run. Each
+// stop also gets two different ones queued for certain, besides the worker's bursts.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn signal_storm_during_step_off_never_repeats_a_hit() {
+    let _serial = crate::tracer::TEST_SERIAL.lock().await;
+    let (state, _root) =
+        pthread_state("debug-step-off-storm", "storm", STEP_OFF_STORM_FIXTURE).await;
+    let launched = tool(&state, "launch", json!({ "binary": "storm" })).await;
+    let pid = launched["pid"].as_i64().unwrap();
+    tool(&state, "set_breakpoint", json!({ "addr": "bump" })).await;
+    let (mut reported, mut handled) = (0u64, 0u64);
+    let mut stop = cont(&state).await;
+    while stop["stop_reason"]["kind"] == "breakpoint" {
+        assert_eq!(stop["stop_reason"]["tid"].as_i64(), Some(pid), "{stop}");
+        // Stopped on entry to `bump`: every earlier report was a call that ran.
+        let hits = read_u64_at(&state, "hits").await;
+        assert_eq!(
+            hits, reported,
+            "report {reported} repeats a hit: bump ran {hits} times; {stop}"
+        );
+        reported += 1;
+        handled = read_u64_at(&state, "handled").await;
+        for sig in [libc::SIGURG, libc::SIGCHLD] {
+            let r = unsafe { libc::syscall(libc::SYS_tgkill, pid, pid, sig) };
+            assert_eq!(r, 0, "tgkill");
+        }
+        stop = cont(&state).await;
+    }
+    assert_eq!(reported, 200, "{stop}");
+    assert!(handled > 200, "the signals ran their handler: {handled}");
+    assert_eq!(stop["stop_reason"]["kind"], "exiting", "{stop}");
+    let stop = cont(&state).await;
+    assert_eq!(stop["stop_reason"]["kind"], "exited", "{stop}");
+    assert_eq!(stop["stop_reason"]["exit_code"], 0, "{stop}");
+}
+
+// #561: two signals to report, both pending when the step-off starts. The first is
+// held and reported; the second is not left to end the step-off on the breakpoint (int3
+// back under the thread) but queued again and reported by the next `continue`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn second_reported_signal_during_step_off_does_not_repeat_the_hit() {
+    let _serial = crate::tracer::TEST_SERIAL.lock().await;
+    let (state, _root) = pthread_state("debug-step-off-two", "storm", STEP_OFF_STORM_FIXTURE).await;
+    let launched = tool(&state, "launch", json!({ "binary": "storm" })).await;
+    let pid = launched["pid"].as_i64().unwrap();
+    let bp = tool(&state, "set_breakpoint", json!({ "addr": "bump" })).await;
+    let hit = cont(&state).await;
+    assert_eq!(hit["stop_reason"]["kind"], "breakpoint", "{hit}");
+    for sig in [libc::SIGUSR1, libc::SIGUSR2] {
+        let r = unsafe { libc::syscall(libc::SYS_tgkill, pid, pid, sig) };
+        assert_eq!(r, 0, "tgkill");
+    }
+    let mut seen = Vec::new();
+    let mut stop = cont(&state).await;
+    while stop["stop_reason"]["kind"] == "signal" {
+        assert_eq!(stop["stop_reason"]["tid"].as_i64(), Some(pid), "{stop}");
+        let rip = tool(&state, "get_regs", json!({})).await["regs"]["rip"].as_u64();
+        assert_ne!(rip, bp["addr"].as_u64(), "the step-off finished: {stop}");
+        seen.push(stop["stop_reason"]["signal"].as_str().unwrap().to_string());
+        stop = cont(&state).await;
+    }
+    seen.sort();
+    assert_eq!(seen, ["SIGUSR1", "SIGUSR2"], "both reported: {stop}");
+    assert_eq!(stop["stop_reason"]["kind"], "breakpoint", "{stop}");
+    assert_eq!(
+        read_u64_at(&state, "hits").await,
+        1,
+        "a new call, not the same hit: {stop}"
+    );
+    assert!(read_u64_at(&state, "handled").await > 0);
+}
+
 /// Ends by `exit(3)` from `finish` (through a pointer, so the call is not the last
 /// instruction of `finish` and its return address stays inside it), or as `argv[1]`
 /// says: `abort`, `segv`, a raw `exit_group(5)`, `exit(300)`, `exit(3)` with two
