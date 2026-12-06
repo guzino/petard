@@ -4409,7 +4409,7 @@ async fn handle_github_pr(
     project_id: &str,
     kind: github_pr::PublishKind,
     body: &mut Value,
-    raw: &mut Vec<u8>,
+    raw: &mut [u8],
 ) -> (u16, Value) {
     let (workspace, surface, api_base, session, installs) = {
         let st = state.lock().await;

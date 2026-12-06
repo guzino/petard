@@ -282,6 +282,18 @@ const HIT_LOG_RING_MAX: usize = 100_000;
 /// Capture expressions per breakpoint, and rows per `hit_log` page.
 const MAX_CAPTURES: usize = 4;
 const HIT_LOG_PAGE_MAX: usize = 1000;
+/// Most events kept in each per-target evidence list on the IR process node
+/// (`forced_returns`, `signal_events`): the oldest goes first (#618).
+const MAX_PROCESS_EVENTS: usize = 64;
+
+/// Append `event` to a per-target evidence list, dropping the oldest past
+/// `MAX_PROCESS_EVENTS`.
+fn push_process_event(list: &mut Vec<Value>, event: Value) {
+    if list.len() >= MAX_PROCESS_EVENTS {
+        list.drain(..=list.len() - MAX_PROCESS_EVENTS);
+    }
+    list.push(event);
+}
 /// A logging `continue` hands back to the agent after this many hits or this long.
 const MAX_AUTO_HITS: u64 = 100_000;
 const MAX_AUTO_TIME: Duration = Duration::from_secs(120);
@@ -543,11 +555,12 @@ struct TargetSlot {
     process_exit_claimed: bool,
     /// `ADDR_NO_RANDOMIZE` in the target's persona at launch/attach (#496).
     aslr_disabled: Option<bool>,
-    /// `force_return` calls on this target (#481), kept on the IR process node as evidence.
+    /// `force_return` calls on this target (#481), kept on the IR process node as evidence
+    /// (the last `MAX_PROCESS_EVENTS`).
     forced_returns: Vec<Value>,
     /// Fatal signals the agent suppressed or replaced (`continue {signal}`), changes of
     /// `signal_policy` and signals sent with `send_signal` (#489), kept as evidence on
-    /// the IR process node.
+    /// the IR process node (the last `MAX_PROCESS_EVENTS`).
     signal_events: Vec<Value>,
     /// Which signals stop `continue` and which are delivered (`signal_policy`, #489).
     /// Every launch or attach starts from the defaults.
@@ -1350,7 +1363,7 @@ impl DebugSession {
             None => {
                 let Some(&first) = tasks.tids().first() else {
                     if leader_traced_exited {
-                        detach_when_stopped(&[pid]);
+                        detach_when_stopped(&[pid], &[]);
                     }
                     return Err(match first_refusal {
                         Some((tid, e)) => attach_error(tid, e).context(format!(
@@ -1466,7 +1479,7 @@ impl DebugSession {
                 }
             }
             // Threads holding an int3 hit sit one byte into the restored instruction.
-            let soft: Vec<u64> = self
+            let soft_breakpoints: Vec<u64> = self
                 .targets
                 .get(&pid)
                 .map(|s| {
@@ -1477,7 +1490,7 @@ impl DebugSession {
                         .collect()
                 })
                 .unwrap_or_default();
-            for addr in soft {
+            for &addr in &soft_breakpoints {
                 self.rewind_held_traps(addr);
             }
             if let Some(slot) = self.targets.get(&pid) {
@@ -1524,13 +1537,14 @@ impl DebugSession {
                         && slot.tasks.leader_traced()
                         && matches!(task_state(pid), Some('Z' | 'X'))
                     {
-                        detach_when_stopped(&[pid]);
+                        detach_when_stopped(&[pid], &soft_breakpoints);
                     }
                 }
             } else if !still_running.contains(&pid) {
                 let _ = ptrace::detach(Pid::from_raw(pid), None);
             }
-            detach_when_stopped(&still_running);
+            // A thread still running may hit an int3 before its byte is restored.
+            detach_when_stopped(&still_running, &soft_breakpoints);
             self.forget_pid(pid, "detached");
         }
         let mut out = serde_json::json!({ "ok": true, "active_pid": self.active_pid });
@@ -2312,7 +2326,7 @@ impl DebugSession {
         // Recorded before the resume: a target that exits on it loses its slot.
         let recorded = siginfo::is_fatal_fault(pending as i32);
         if recorded {
-            self.active_slot_mut()?.signal_events.push(event.clone());
+            push_process_event(&mut self.active_slot_mut()?.signal_events, event.clone());
             self.sync_ir_process("stopped");
         }
         Ok(Some(AppliedSignal {
@@ -2392,7 +2406,7 @@ impl DebugSession {
             if let Some(pass) = pass {
                 event["pass"] = serde_json::json!(pass);
             }
-            slot.signal_events.push(event);
+            push_process_event(&mut slot.signal_events, event);
             self.sync_ir_process("stopped");
         }
         let slot = self.active_slot()?;
@@ -2550,7 +2564,7 @@ impl DebugSession {
         if let Some(v) = value {
             event["value"] = serde_json::json!(v);
         }
-        self.active_slot_mut()?.signal_events.push(event);
+        push_process_event(&mut self.active_slot_mut()?.signal_events, event);
         self.sync_ir_process("stopped");
         Ok(serde_json::json!({
             "ok": true,
@@ -3041,13 +3055,7 @@ impl DebugSession {
             "popped_frames": pop.popped.len(),
             "exact": exact,
         });
-        {
-            let forced = &mut self.active_slot_mut()?.forced_returns;
-            if forced.len() >= 64 {
-                forced.remove(0);
-            }
-            forced.push(event);
-        }
+        push_process_event(&mut self.active_slot_mut()?.forced_returns, event);
         self.sync_ir_process("stopped");
         Ok(out)
     }
@@ -7879,7 +7887,15 @@ fn is_esrch_anyhow(err: &anyhow::Error) -> bool {
 /// tracer thread detaches each one at its next stop; until then it would sit in a
 /// traced stop forever. A traced leader that has exited is a zombie that never stops:
 /// it is reaped once its process ends, which hands its exit to its parent.
-static DETACH_WHEN_STOPPED: Mutex<Vec<i32>> = Mutex::new(Vec::new());
+static DETACH_WHEN_STOPPED: Mutex<Vec<Leftover>> = Mutex::new(Vec::new());
+
+/// A thread queued on `DETACH_WHEN_STOPPED`, with the addresses of the software
+/// breakpoints its session had planted (#618): an `int3` trap one byte past one of them
+/// is the session's, any other is the program's own (`leftover_trap_signal`).
+struct Leftover {
+    tid: i32,
+    soft_breakpoints: Arc<[u64]>,
+}
 
 /// `tid` is still traced by this thread, queued for the leftover poller: an exited
 /// leader a session detached from (#609), left to be reaped, or a thread an attach gave
@@ -7922,7 +7938,7 @@ fn keep_stop_queued(tid: i32) {
     let list = DETACH_WHEN_STOPPED
         .lock()
         .unwrap_or_else(|e| e.into_inner());
-    if list.contains(&tid) && !sigstop_pending(tid) {
+    if list.iter().any(|l| l.tid == tid) && !sigstop_pending(tid) {
         // SAFETY: tgkill takes plain integers.
         unsafe { libc::syscall(libc::SYS_tgkill, tgid_of(tid), tid, libc::SIGSTOP) };
     }
@@ -7934,7 +7950,7 @@ fn stop_detaching(pid: i32) {
     DETACH_WHEN_STOPPED
         .lock()
         .unwrap_or_else(|e| e.into_inner())
-        .retain(|&t| t != pid);
+        .retain(|l| l.tid != pid);
 }
 
 /// Let go of the tasks an attach that fails has traced: each in its attach stop, with
@@ -7953,16 +7969,23 @@ fn release_attached(tasks: &Tasks, leader_traced_exited: bool) {
         let _ = ptrace::detach(Pid::from_raw(tid), deliver);
     }
     if leader_traced_exited {
-        detach_when_stopped(&[tasks.leader]);
+        detach_when_stopped(&[tasks.leader], &[]);
     }
 }
 
-fn detach_when_stopped(tids: &[i32]) {
+/// Queue `tids` for the leftover poller. `soft_breakpoints` are the addresses of the
+/// software breakpoints their session planted (none for an attach that gave up): a
+/// thread that hit one before its byte was restored is moved back onto it (#618).
+fn detach_when_stopped(tids: &[i32], soft_breakpoints: &[u64]) {
     if !tids.is_empty() {
+        let soft_breakpoints: Arc<[u64]> = soft_breakpoints.into();
         let mut list = DETACH_WHEN_STOPPED
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        list.extend_from_slice(tids);
+        list.extend(tids.iter().map(|&tid| Leftover {
+            tid,
+            soft_breakpoints: Arc::clone(&soft_breakpoints),
+        }));
     }
 }
 
@@ -7980,13 +8003,23 @@ pub fn detach_stopped_leftovers() {
         return;
     }
     let mut born = Vec::new();
-    list.retain(|&tid| detach_if_stopped(tid, &mut born));
+    list.retain(|l| {
+        let mut children = Vec::new();
+        let keep = detach_if_stopped(l.tid, &l.soft_breakpoints, &mut children);
+        // A clone shares the memory, and a fork child has a copy of it: the same sites.
+        born.extend(children.into_iter().map(|tid| Leftover {
+            tid,
+            soft_breakpoints: Arc::clone(&l.soft_breakpoints),
+        }));
+        keep
+    });
     list.extend(born);
 }
 
 /// One pass of `detach_stopped_leftovers` over `tid`: `true` while it must stay queued.
-/// Children it reported forking or cloning go to `born`.
-fn detach_if_stopped(tid: i32, born: &mut Vec<i32>) -> bool {
+/// Children it reported forking or cloning go to `born`. `soft_breakpoints` as for
+/// `detach_when_stopped`.
+fn detach_if_stopped(tid: i32, soft_breakpoints: &[u64], born: &mut Vec<i32>) -> bool {
     let p = Pid::from_raw(tid);
     let status = match waitpid(p, Some(WaitPidFlag::__WALL | WaitPidFlag::WNOHANG)) {
         Ok(WaitStatus::StillAlive) | Err(Errno::EINTR) => return true,
@@ -8001,7 +8034,7 @@ fn detach_if_stopped(tid: i32, born: &mut Vec<i32>) -> bool {
             let _ = ptrace::detach(p, None);
             return false;
         }
-        WaitStatus::Stopped(_, Signal::SIGTRAP) => leftover_trap_signal(p),
+        WaitStatus::Stopped(_, Signal::SIGTRAP) => leftover_trap_signal(p, soft_breakpoints),
         WaitStatus::Stopped(_, sig) => Some(sig),
         WaitStatus::PtraceEvent(_, _, event) => {
             if matches!(
@@ -8033,14 +8066,21 @@ fn disarm_debug_regs(tid: Pid) {
 
 /// The signal the leftover poller detaches `tid` with from a SIGTRAP stop. A SIGTRAP a
 /// process sent is the target's own and is delivered, as a session delivers it
-/// (`report_task_stop`, #489). An `int3` (`SI_KERNEL`) is the program's own when the
-/// byte before RIP is still `0xCC`, and delivered too; otherwise it hit one of the
-/// session's breakpoints before the byte was restored, and RIP goes back onto the
-/// restored instruction. Everything else is the debugger's and dropped: a hardware
+/// (`report_task_stop`, #489). An `int3` trap (`SI_KERNEL`) one byte past one of the
+/// session's software breakpoints (`soft_breakpoints`) hit it before its byte was
+/// restored: RIP goes back onto the restored instruction and the trap is dropped. Any
+/// other `int3` trap is the program's own (`CC`, or the two-byte `int $3`, `CD 03`,
+/// #618) and delivered. Everything else is the debugger's and dropped: a hardware
 /// breakpoint or watchpoint, a single step (`TRAP_HWBKPT`, `TRAP_TRACE`,
 /// `TRAP_BRKPT`), a ptrace notification, and the legacy exec SIGTRAP of a task
 /// attached in the middle of `execve` (`SI_USER` from the task itself).
-fn leftover_trap_signal(tid: Pid) -> Option<Signal> {
+///
+/// When the siginfo or the registers cannot be read the trap is dropped: delivered with
+/// no tracer left, a trap that was the session's would kill the process (SIGTRAP's
+/// default action), while a dropped program `int3` only runs on past it, as when a
+/// debugger swallows it. The thread is in a ptrace stop, so these reads fail only when
+/// it is being killed.
+fn leftover_trap_signal(tid: Pid, soft_breakpoints: &[u64]) -> Option<Signal> {
     let si = ptrace::getsiginfo(tid).ok().map(SigInfo::from)?;
     if siginfo::is_sent_trap(Some(si)) {
         return (!is_legacy_exec_trap(tid)).then_some(Signal::SIGTRAP);
@@ -8048,13 +8088,17 @@ fn leftover_trap_signal(tid: Pid) -> Option<Signal> {
     if si.code() != libc::SI_KERNEL {
         return None;
     }
-    let mut regs = get_user_regs(tid).ok()?;
-    let site = regs.get("rip").and_then(Value::as_u64)?.checked_sub(1)?;
-    let mut byte = [0u8; 1];
-    read_proc_mem(tid, site, &mut byte).ok()?;
-    if byte[0] == 0xCC {
+    if soft_breakpoints.is_empty() {
         return Some(Signal::SIGTRAP);
     }
+    let mut regs = get_user_regs(tid).ok()?;
+    let rip = regs.get("rip").and_then(Value::as_u64)?;
+    let Some(site) = rip
+        .checked_sub(1)
+        .filter(|site| soft_breakpoints.contains(site))
+    else {
+        return Some(Signal::SIGTRAP);
+    };
     regs["rip"] = serde_json::json!(site);
     if let Err(e) = set_user_regs(tid, &regs) {
         tracing::warn!(
@@ -8088,7 +8132,12 @@ fn sigstop_pending(tid: i32) -> bool {
 /// Queue `sig` to thread `tid` of `tgid` again (`tgkill`): a signal it already took
 /// that cannot ride on its next resume, which injects only one (#617). The thread
 /// dequeues it once resumed, and `continue` treats it as the signal policy says. Its
-/// siginfo is now Petard's `SI_TKILL`.
+/// siginfo is now Petard's `SI_TKILL` (the kernel refuses a positive `si_code` such as
+/// `CLD_*` from another process). It stays on this thread even if it was sent to the
+/// process (#618): a displaced signal's siginfo is not kept, so its direction is not
+/// known, and moving a thread-directed one (SIGPIPE, `tgkill`) to another thread would
+/// be worse than the rare loss of one the thread blocks and then exits with. Both
+/// limits are in docs/tools.md.
 fn requeue_signal(tgid: i32, tid: i32, sig: Signal) {
     // SAFETY: tgkill takes plain integers.
     let rc = unsafe { libc::syscall(libc::SYS_tgkill, tgid, tid, sig as libc::c_int) };
@@ -8245,10 +8294,11 @@ fn let_go_unstopped(tid: i32, held: &[Signal]) {
         unsafe { libc::syscall(libc::SYS_tgkill, tgid, tid, sig) };
     }
     let mut born = Vec::new();
-    if detach_if_stopped(tid, &mut born) {
-        detach_when_stopped(&[tid]);
+    // An attach plants no breakpoints before it succeeds.
+    if detach_if_stopped(tid, &[], &mut born) {
+        detach_when_stopped(&[tid], &[]);
     }
-    detach_when_stopped(&born);
+    detach_when_stopped(&born, &[]);
 }
 
 /// How `wait_attach_stop` found a task it just attached.
@@ -10319,5 +10369,84 @@ mod typed_value_tests {
         assert_eq!(kind_value(0xffff_fff5, 4, "unsigned"), "4294967285");
         assert_eq!(kind_value(1.5f64.to_bits(), 8, "float"), "1.5");
         assert_eq!(kind_value(0x10, 8, "pointer"), "0x10");
+    }
+}
+
+/// The leftover poller and an `int3` trap (#618): only one at a session's software
+/// breakpoint is rewound and dropped; the program's own `int3` (`CC`) and `int $3`
+/// (`CD 03`) are delivered with RIP left where the kernel put it.
+#[cfg(test)]
+mod leftover_trap_tests {
+    use super::*;
+
+    /// A child that traces itself and runs `int3` (`CC`) or `int $3` (`CD 03`).
+    /// `soft_breakpoints` gets the address of that instruction and returns the
+    /// session's software breakpoint addresses. Returns (the signal
+    /// `leftover_trap_signal` chose, RIP before, RIP after, the instruction's address).
+    fn run(
+        two_byte: bool,
+        soft_breakpoints: impl Fn(u64) -> Vec<u64>,
+    ) -> (Option<Signal>, u64, u64, u64) {
+        // SAFETY: the child only makes raw syscalls and runs the trap before _exit.
+        let child = unsafe { libc::fork() };
+        if child == 0 {
+            unsafe {
+                libc::ptrace(libc::PTRACE_TRACEME, 0, 0, 0);
+                if two_byte {
+                    std::arch::asm!(".byte 0xcd, 0x03", "nop", "nop", "nop");
+                } else {
+                    std::arch::asm!("int3", "nop", "nop", "nop");
+                }
+                libc::_exit(0);
+            }
+        }
+        let p = Pid::from_raw(child);
+        let st = waitpid(p, None).unwrap();
+        assert!(
+            matches!(st, WaitStatus::Stopped(_, Signal::SIGTRAP)),
+            "{st:?}"
+        );
+        let si = ptrace::getsiginfo(p).unwrap();
+        assert_eq!(si.si_code, libc::SI_KERNEL);
+        let before = ptrace::getregs(p).unwrap().rip;
+        let insn = before - if two_byte { 2 } else { 1 };
+        let sig = leftover_trap_signal(p, &soft_breakpoints(insn));
+        let after = ptrace::getregs(p).unwrap().rip;
+        let _ = nix::sys::signal::kill(p, Signal::SIGKILL);
+        let _ = waitpid(p, None);
+        (sig, before, after, insn)
+    }
+
+    #[test]
+    fn leftover_program_int3_forms_are_delivered() {
+        let _serial = crate::tracer::TEST_SERIAL.blocking_lock();
+        // The two-byte form: RIP-1 is the `03` byte, never a site, even with a breakpoint
+        // on the instruction itself. Main moved RIP onto the `03` byte and dropped the
+        // trap.
+        let none: fn(u64) -> Vec<u64> = |_| Vec::new();
+        let elsewhere: fn(u64) -> Vec<u64> = |insn| vec![insn + 0x40];
+        let at_insn: fn(u64) -> Vec<u64> = |insn| vec![insn];
+        for bps in [none, elsewhere, at_insn] {
+            let (sig, before, after, _) = run(true, bps);
+            assert_eq!(sig, Some(Signal::SIGTRAP), "CD 03 swallowed");
+            assert_eq!(after, before, "CD 03: RIP moved");
+        }
+        // A one-byte `int3` that is no session breakpoint.
+        for bps in [none, elsewhere] {
+            let (sig, before, after, _) = run(false, bps);
+            assert_eq!(sig, Some(Signal::SIGTRAP), "CC swallowed");
+            assert_eq!(after, before, "CC: RIP moved");
+        }
+    }
+
+    #[test]
+    fn leftover_breakpoint_hit_is_rewound_and_dropped() {
+        let _serial = crate::tracer::TEST_SERIAL.blocking_lock();
+        // An `int3` at one of the session's software breakpoints (its byte was restored
+        // after the hit): RIP goes back onto the site and the trap is not delivered.
+        let (sig, before, after, insn) = run(false, |insn| vec![insn - 0x10, insn]);
+        assert_eq!(sig, None, "a session breakpoint's trap was delivered");
+        assert_eq!(after, insn, "RIP not rewound onto the site");
+        assert_eq!(after, before - 1);
     }
 }
