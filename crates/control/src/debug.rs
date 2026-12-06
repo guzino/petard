@@ -354,6 +354,7 @@ fn check_captures(capture: &[String], log: bool) -> Result<Option<Arc<[String]>>
 fn hand_back_at_cap(mut reason: StopReason) -> (StopReason, Option<u64>) {
     reason.kind = "log_limit".into();
     reason.watch = None;
+    reason.also_hit = None;
     let resumed = reason.breakpoint_id.take();
     (reason, resumed)
 }
@@ -573,6 +574,17 @@ impl TargetSlot {
             .collect();
         ids.sort_unstable();
         ids
+    }
+
+    /// DR7 enable bits (local and global) of the enabled hardware execute breakpoints
+    /// at `addr`.
+    fn hw_exec_enables_at(&self, addr: u64) -> u64 {
+        self.breakpoints
+            .values()
+            .filter(|b| b.addr == addr && b.enabled)
+            .filter(|b| matches!(b.kind, BreakpointKind::Hardware))
+            .filter_map(|b| b.hw_slot)
+            .fold(0, |mask, hw| mask | (0b11u64 << (2 * hw)))
     }
 
     /// The program byte under the int3 a software breakpoint already planted at `addr`.
@@ -2609,10 +2621,16 @@ impl DebugSession {
             let Some(bp) = slot.breakpoints.get(&id) else {
                 return Ok(AutoResume::Stop);
             };
-            let ids = if reason.kind == "breakpoint" {
-                slot.software_ids_at(bp.addr)
-            } else {
-                Vec::new()
+            let ids = match reason.kind.as_str() {
+                "breakpoint" => slot.software_ids_at(bp.addr),
+                // Software ids on the same instruction, hit with it (#578).
+                "hardware_breakpoint" => {
+                    let mut ids = vec![id];
+                    ids.extend(reason.also_hit.iter().flatten());
+                    ids.sort_unstable();
+                    ids
+                }
+                _ => Vec::new(),
             };
             let ids = if ids.is_empty() { vec![id] } else { ids };
             ids.iter()
@@ -2660,11 +2678,21 @@ impl DebugSession {
     }
 
     /// Report the lowest of the stopping ids `stops` (ascending, non-empty), the rest
-    /// in `also_hit`.
+    /// in `also_hit`. At a site with a hardware and a software breakpoint the kind is
+    /// the reported id's (#578).
     fn report_stops(&self, reason: &mut StopReason, stops: Vec<u64>) -> AutoResume {
         if let Some((&first, rest)) = stops.split_first() {
             reason.breakpoint_id = Some(first);
             reason.also_hit = (!rest.is_empty()).then(|| rest.to_vec());
+            let kind = self
+                .active_slot()
+                .ok()
+                .and_then(|s| s.breakpoints.get(&first));
+            match kind.map(|b| b.kind) {
+                Some(BreakpointKind::Software) => reason.kind = "breakpoint".into(),
+                Some(BreakpointKind::Hardware) => reason.kind = "hardware_breakpoint".into(),
+                _ => {}
+            }
         }
         AutoResume::Stop
     }
@@ -4071,6 +4099,13 @@ impl DebugSession {
         }
     }
 
+    /// `hit_count` of breakpoint `id` on the active target.
+    #[cfg(test)]
+    pub(crate) fn hit_count(&self, id: u64) -> Option<u64> {
+        let slot = self.active_slot().ok()?;
+        slot.breakpoints.get(&id).map(|b| b.hit_count)
+    }
+
     pub fn breakpoint_limits(&self) -> Result<serde_json::Value> {
         let slot = self.active_slot().ok();
         let hw_used = slot
@@ -4677,7 +4712,7 @@ impl DebugSession {
                 Some(d) if threads::is_fault(d) => None,
                 _ => t.deliver.take(),
             });
-        let mut end = self.single_step_task(tid)?;
+        let mut end = self.step_off_once(tid, addr)?;
         for _ in 0..8 {
             let StepEnd::Stopped(stepped, status @ WaitStatus::Stopped(_, sig)) = end else {
                 break;
@@ -4704,7 +4739,7 @@ impl DebugSession {
                 // A fault from the instruction itself would recur on every retry.
                 break;
             }
-            end = self.single_step_task(tid)?;
+            end = self.step_off_once(tid, addr)?;
         }
         let status = match end {
             // A worker's exec (#541): the old image went with the breakpoint, which
@@ -4789,6 +4824,40 @@ impl DebugSession {
             return self.report_task_stop(tid, status).map(Some);
         }
         Ok(None)
+    }
+
+    /// One step of `tid` over the original instruction restored at `addr` (a step-off).
+    /// A hardware execute breakpoint on `addr` fires before that instruction runs: the
+    /// step would end in its SIGTRAP (DR6 B<n> without BS) with RIP still on `addr`, and
+    /// int3 would go back under the thread (#578). Its DR7 enable bits are masked on
+    /// `tid` for the step; that trip was already reported (or merged into this stop).
+    fn step_off_once(&mut self, tid: i32, addr: u64) -> Result<StepEnd> {
+        let mask = self.active_slot()?.hw_exec_enables_at(addr);
+        if mask == 0 {
+            return self.single_step_task(tid);
+        }
+        let tp = Pid::from_raw(tid);
+        let masked = match peek_debug_reg(tp, 7) {
+            Ok(dr7) if dr7 & mask != 0 => match poke_debug_reg(tp, 7, dr7 & !mask) {
+                Ok(()) => dr7 & mask,
+                Err(e) => {
+                    tracing::warn!(tid, addr, "step-off: could not mask DR7: {e:#}");
+                    0
+                }
+            },
+            _ => 0,
+        };
+        let end = self.single_step_task(tid);
+        // Re-enable the slots still on `addr`: the thread may have ended, or exec'd
+        // (which drops its debug registers; the breakpoints were re-planted or removed).
+        let still = self.active_slot().map_or(0, |s| s.hw_exec_enables_at(addr));
+        let restore = masked & still;
+        if restore != 0 {
+            if let Ok(dr7) = peek_debug_reg(tp, 7) {
+                let _ = poke_debug_reg(tp, 7, dr7 | restore);
+            }
+        }
+        end
     }
 
     /// A thread of `pid` ended with `status` while the others were stopped, and the
@@ -5995,6 +6064,7 @@ impl DebugSession {
         let mut breakpoint_id = None;
         let mut kind = "signal".to_string();
         let mut watch = None;
+        let mut also_hit = None;
         if sig == Signal::SIGTRAP {
             // DR6 names the debug-register slot that fired: an execute breakpoint
             // (RIP on the instruction, no rearm) or a data watchpoint (RIP after
@@ -6056,6 +6126,9 @@ impl DebugSession {
                         }));
                     } else {
                         kind = "hardware_breakpoint".into();
+                        if stop_pc == Some(addr) {
+                            also_hit = self.merge_software_site(tp, addr)?;
+                        }
                     }
                     self.sync_ir_breakpoints();
                     break;
@@ -6110,11 +6183,41 @@ impl DebugSession {
             exit_code: None,
             breakpoint_id,
             watch,
+            also_hit,
             tid: Some(tid),
             threads: (threads_total > 1).then_some(threads_total),
             note,
             ..Default::default()
         })
+    }
+
+    /// Thread `tp` stopped on a hardware execute breakpoint at `addr`, before running
+    /// the instruction there. An int3 planted on that instruction would trap as soon as
+    /// it resumes: the same trip, reported as a second stop (#578). Take that hit now:
+    /// count it for every software id there, restore the original byte and leave the
+    /// step-off pending, as an int3 stop does. Returns the software ids, for `also_hit`.
+    fn merge_software_site(&mut self, tp: Pid, addr: u64) -> Result<Option<Vec<u64>>> {
+        let mut byte = [0u8; 1];
+        if read_proc_mem(tp, addr, &mut byte).is_err() || byte[0] != 0xCC {
+            return Ok(None);
+        }
+        let slot = self.active_slot_mut()?;
+        let ids = slot.software_ids_at(addr);
+        let Some(original) = ids
+            .first()
+            .and_then(|id| slot.breakpoints.get(id))
+            .and_then(|b| b.original)
+        else {
+            return Ok(None);
+        };
+        for id in &ids {
+            if let Some(b) = slot.breakpoints.get_mut(id) {
+                b.hit_count += 1;
+            }
+        }
+        slot.pending_rearm = Some((ids[0], tp.as_raw()));
+        write_proc_mem(tp, addr, &[original])?;
+        Ok(Some(ids))
     }
 }
 

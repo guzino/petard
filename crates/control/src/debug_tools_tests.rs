@@ -8858,3 +8858,194 @@ async fn attach_mid_exec_absorbs_the_exec_sigtrap_and_its_own_sigstop() {
         "no attach landed mid-exec in {ATTEMPTS} attempts ({after_exec} after the exec)"
     );
 }
+
+/// Two workers each call `tick(1..=6)`.
+const TWO_TICKERS_FIXTURE: &str = r#"#include <pthread.h>
+#include <stdio.h>
+volatile int ticks;
+__attribute__((noinline)) void tick(int i) {
+    __atomic_add_fetch(&ticks, i, __ATOMIC_SEQ_CST);
+}
+void *worker(void *arg) {
+    (void)arg;
+    for (int i = 1; i <= 6; i++) {
+        tick(i);
+    }
+    return NULL;
+}
+int main(void) {
+    pthread_t t[2];
+    for (int i = 0; i < 2; i++) pthread_create(&t[i], NULL, worker, NULL);
+    for (int i = 0; i < 2; i++) pthread_join(t[i], NULL);
+    printf("ticks=%d\n", ticks);
+    return 0;
+}
+"#;
+
+/// One breakpoint stop on `tick` with a hardware and a software breakpoint there (#578):
+/// kind, breakpoint_id, also_hit, tid and the (hardware, software) hit counts at the stop.
+#[derive(Debug)]
+struct SiteStop {
+    kind: String,
+    id: Value,
+    also_hit: Value,
+    tid: i64,
+    hits: (u64, u64),
+}
+
+/// `continue` to a clean exit; every breakpoint stop must sit on `tick` (RIP on it).
+async fn site_stops_to_exit(
+    state: &Arc<Mutex<AppState>>,
+    tick: u64,
+    (hw, sw): (u64, u64),
+    stdout: &str,
+    most: usize,
+) -> Vec<SiteStop> {
+    let mut stops = Vec::new();
+    loop {
+        let stop = cont(state).await;
+        let reason = &stop["stop_reason"];
+        match text(&reason["kind"]) {
+            kind @ ("breakpoint" | "hardware_breakpoint") => {
+                let regs = tool(state, "get_regs", json!({})).await;
+                assert_eq!(regs["regs"]["rip"].as_u64(), Some(tick), "{stop}");
+                let hits = {
+                    let app = state.lock().await;
+                    let count = |id| app.session.hit_count(id).expect("breakpoint exists");
+                    (count(hw), count(sw))
+                };
+                stops.push(SiteStop {
+                    kind: kind.to_string(),
+                    id: reason["breakpoint_id"].clone(),
+                    also_hit: reason["also_hit"].clone(),
+                    tid: reason["tid"].as_i64().unwrap_or_default(),
+                    hits,
+                });
+            }
+            "exiting" | "thread_exiting" => {}
+            "exited" => {
+                assert_eq!(reason["exit_code"], 0, "{stop}");
+                break;
+            }
+            _ => panic!("unexpected stop after {stops:?}: {stop}"),
+        }
+        assert!(stops.len() <= most, "{stops:?}");
+    }
+    let out = tool(state, "read_output", json!({})).await;
+    assert_eq!(out["stdout"]["text"], stdout, "{out}");
+    stops
+}
+
+/// `(kind, breakpoint_id, also_hit, hits)` of each stop.
+fn site_rows(stops: &[SiteStop]) -> Vec<(&str, Value, Value, (u64, u64))> {
+    stops
+        .iter()
+        .map(|s| (s.kind.as_str(), s.id.clone(), s.also_hit.clone(), s.hits))
+        .collect()
+}
+
+/// Launch `bin` built from `src` with `stop_at_exit`, then plant a hardware and a
+/// software breakpoint on `tick` in the given order. Returns state, `tick` and the
+/// (hardware, software) ids.
+async fn hw_and_sw_on_tick(
+    name: &str,
+    (bin, src): (&str, &str),
+    stop_at_exit: &str,
+    hw_first: bool,
+    hw_condition: Option<&str>,
+) -> (Arc<Mutex<AppState>>, u64, (u64, u64)) {
+    let (state, _root) = pthread_state(name, bin, src).await;
+    tool(
+        &state,
+        "launch",
+        json!({ "binary": bin, "stop_at_exit": stop_at_exit }),
+    )
+    .await;
+    let tick = symbol_addr(&state, "tick").await;
+    let mut hw_args = json!({ "addr": "tick", "kind": "hardware" });
+    if let Some(cond) = hw_condition {
+        hw_args["condition"] = json!(cond);
+    }
+    let sw_args = json!({ "addr": tick });
+    let (hw, sw) = if hw_first {
+        let hw = tool(&state, "set_breakpoint", hw_args).await;
+        (hw, tool(&state, "set_breakpoint", sw_args).await)
+    } else {
+        let sw = tool(&state, "set_breakpoint", sw_args).await;
+        (tool(&state, "set_breakpoint", hw_args).await, sw)
+    };
+    assert_eq!(hw["kind"], "hardware", "{hw}");
+    assert_eq!(sw["kind"], "software", "{sw}");
+    let ids = (hw["id"].as_u64().unwrap(), sw["id"].as_u64().unwrap());
+    (state, tick, ids)
+}
+
+/// A hardware and a software breakpoint at one address (#578): each trip through the
+/// site is one stop on it, reporting the lower id with the other in `also_hit`, and
+/// counts one hit for each. The step-off runs the real instruction with the hardware
+/// slot masked, so the target runs all six ticks to a clean exit, in every
+/// `stop_at_exit` mode and whichever breakpoint was set first.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn hardware_and_software_breakpoint_share_an_address() {
+    let _serial = crate::tracer::TEST_SERIAL.lock().await;
+    for mode in ["process", "threads", "never"] {
+        for hw_first in [true, false] {
+            let name = format!("debug-hw-sw-{mode}-{hw_first}");
+            let fixture = ("ticker", TICKER_FIXTURE);
+            let (state, tick, (hw, sw)) =
+                hw_and_sw_on_tick(&name, fixture, mode, hw_first, None).await;
+            let stops = site_stops_to_exit(&state, tick, (hw, sw), "ticks=21\n", 6).await;
+            let (kind, id, other) = if hw_first {
+                ("hardware_breakpoint", hw, sw)
+            } else {
+                ("breakpoint", sw, hw)
+            };
+            let want: Vec<_> = (1..=6u64)
+                .map(|n| (kind, json!(id), json!([other]), (n, n)))
+                .collect();
+            assert_eq!(site_rows(&stops), want, "{mode} hw_first={hw_first}");
+        }
+    }
+}
+
+/// The hardware id's condition is its own (#578): a false one leaves the software id to
+/// report the stop, and both still count every trip.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn hardware_and_software_breakpoint_conditions_at_one_address() {
+    let _serial = crate::tracer::TEST_SERIAL.lock().await;
+    let fixture = ("ticker", TICKER_FIXTURE);
+    let cond = Some("rdi == 3");
+    let (state, tick, (hw, sw)) =
+        hw_and_sw_on_tick("debug-hw-sw-cond", fixture, "process", true, cond).await;
+    let stops = site_stops_to_exit(&state, tick, (hw, sw), "ticks=21\n", 6).await;
+    let want: Vec<_> = (1..=6u64)
+        .map(|n| match n {
+            3 => ("hardware_breakpoint", json!(hw), json!([sw]), (n, n)),
+            _ => ("breakpoint", json!(sw), Value::Null, (n, n)),
+        })
+        .collect();
+    assert_eq!(site_rows(&stops), want);
+}
+
+/// Two threads through a site with a hardware and a software breakpoint (#578): twelve
+/// stops, six per worker, each counting one hit for both ids, and a clean exit.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn hardware_and_software_breakpoint_share_an_address_across_threads() {
+    let _serial = crate::tracer::TEST_SERIAL.lock().await;
+    for mode in ["process", "threads"] {
+        let name = format!("debug-hw-sw-mt-{mode}");
+        let fixture = ("tickers", TWO_TICKERS_FIXTURE);
+        let (state, tick, (hw, sw)) = hw_and_sw_on_tick(&name, fixture, mode, true, None).await;
+        let stops = site_stops_to_exit(&state, tick, (hw, sw), "ticks=42\n", 12).await;
+        let want: Vec<_> = (1..=12u64)
+            .map(|n| ("hardware_breakpoint", json!(hw), json!([sw]), (n, n)))
+            .collect();
+        assert_eq!(site_rows(&stops), want, "{mode}");
+        let mut per_tid = std::collections::BTreeMap::<i64, usize>::new();
+        for s in &stops {
+            *per_tid.entry(s.tid).or_default() += 1;
+        }
+        let per_tid: Vec<usize> = per_tid.into_values().collect();
+        assert_eq!(per_tid, [6, 6], "{mode}: {stops:?}");
+    }
+}
