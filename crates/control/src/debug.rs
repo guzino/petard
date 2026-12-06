@@ -5618,7 +5618,30 @@ impl DebugSession {
                 return Ok(Some(collected));
             }
         }
+        self.note_silent_deaths(skip)?;
         Ok(None)
+    }
+
+    /// A thread the group's kill (a fatal signal, `exit_group`) took while it ran can
+    /// become a zombie without an exit stop: with the kill's SIGKILL pending, the kernel
+    /// skips its `PTRACE_EVENT_EXIT` stop. It never stops again, so it counts as dying,
+    /// as if resumed from its exit stop, and nothing waits for it to take a SIGSTOP
+    /// (#589). A zombie leader is reaped once the others are.
+    fn note_silent_deaths(&mut self, skip: Option<i32>) -> Result<()> {
+        let tasks = &mut self.active_slot_mut()?.tasks;
+        for tid in tasks.tids() {
+            if Some(tid) == skip {
+                continue;
+            }
+            let Some(t) = tasks.get_mut(tid) else {
+                continue;
+            };
+            if !t.stopped && !t.exit_seen && matches!(task_state(tid), Some('Z' | 'X')) {
+                t.exit_seen = true;
+                t.sigstop_pending = false;
+            }
+        }
+        Ok(())
     }
 
     /// `tid` reported `status` while another thread's stop is being taken or stepped.

@@ -1315,12 +1315,38 @@ async fn registered_state(base: &Path, root: &Path) -> Arc<Mutex<AppState>> {
 
 /// `continue` with a deadline: a hang here is the bug (#312), not a slow test.
 async fn cont(state: &Arc<Mutex<AppState>>) -> Value {
-    tokio::time::timeout(
-        std::time::Duration::from_secs(20),
-        tool(state, "continue", json!({})),
-    )
-    .await
-    .expect("continue returned (multi-threaded target must not wedge control)")
+    let limit = std::time::Duration::from_secs(20);
+    within(state, limit, tool(state, "continue", json!({})))
+        .await
+        .expect("continue returned (multi-threaded target must not wedge control)")
+}
+
+/// `call`, a debugger call on `state`, with a deadline (`None` once it passed). A call
+/// that wedges keeps the one tracer thread busy, and every later test's debugger call
+/// would queue behind it until the outer timeout (#589). So the active target is killed
+/// then, which ends the call's wait loop, and the tracer gets a few seconds to come free
+/// before the caller fails.
+async fn within<T>(
+    state: &Arc<Mutex<AppState>>,
+    limit: std::time::Duration,
+    call: impl std::future::Future<Output = T>,
+) -> Option<T> {
+    // Not `lock().await`: a call wedged earlier on the tracer still holds the state.
+    let pid = state
+        .try_lock()
+        .ok()
+        .and_then(|app| app.session.active_pid());
+    match tokio::time::timeout(limit, call).await {
+        Ok(out) => Some(out),
+        Err(_) => {
+            if let Some(pid) = pid {
+                unsafe { libc::kill(pid, libc::SIGKILL) };
+            }
+            let drained = crate::tracer::run(|| ());
+            let _ = tokio::time::timeout(std::time::Duration::from_secs(10), drained).await;
+            None
+        }
+    }
 }
 
 /// `continue` through the stop at process exit (#490) to `exited` or `signaled`.
@@ -2442,9 +2468,10 @@ int main(int argc, char **argv) {
 /// Run `name` and return its result and how long it took, in ms.
 async fn timed(state: &Arc<Mutex<AppState>>, name: &str, args: Value) -> (Value, u64) {
     let started = std::time::Instant::now();
-    let out = tokio::time::timeout(std::time::Duration::from_secs(20), tool(state, name, args))
+    let limit = std::time::Duration::from_secs(20);
+    let out = within(state, limit, tool(state, name, args))
         .await
-        .unwrap_or_else(|_| panic!("{name} returned"));
+        .unwrap_or_else(|| panic!("{name} returned"));
     (out, started.elapsed().as_millis() as u64)
 }
 
@@ -3305,12 +3332,10 @@ async fn continue_reports_exit_when_main_returns_past_stopped_threads() {
 
 /// `name` (no arguments) with a deadline: a hang is the bug, not a slow test.
 async fn tool_within(state: &Arc<Mutex<AppState>>, name: &str, secs: u64, what: &str) -> Value {
-    tokio::time::timeout(
-        std::time::Duration::from_secs(secs),
-        tool(state, name, json!({})),
-    )
-    .await
-    .unwrap_or_else(|_| panic!("{what}: {name} hung"))
+    let limit = std::time::Duration::from_secs(secs);
+    within(state, limit, tool(state, name, json!({})))
+        .await
+        .unwrap_or_else(|| panic!("{what}: {name} hung"))
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -7612,6 +7637,13 @@ int main(int argc, char **argv) {
         pthread_create(&t[1], NULL, hitter, NULL);
         for (;;) hit();
     }
+    if (!strcmp(mode, "slow_hits")) {
+        pthread_create(&t[0], NULL, spinner, NULL);
+        for (;;) {
+            hit();
+            usleep(1000);
+        }
+    }
     if (!strcmp(mode, "spin_exec")) {
         pthread_create(&t[0], NULL, spinner, NULL);
         usleep(30000);
@@ -7638,15 +7670,21 @@ async fn wait_loop_call(
     args: Value,
     what: &str,
 ) -> Result<Value, String> {
-    match tokio::time::timeout(
-        std::time::Duration::from_secs(8),
-        call_tool(name, args, state),
-    )
-    .await
-    {
-        Err(_) => Err(format!("{what}: {name} hung")),
-        Ok(Err(e)) => Err(format!("{what}: {name} failed: {e:#}")),
-        Ok(Ok(v)) => Ok(v),
+    wait_loop_call_within(state, name, args, what, std::time::Duration::from_secs(8)).await
+}
+
+/// `wait_loop_call` with its own limit.
+async fn wait_loop_call_within(
+    state: &Arc<Mutex<AppState>>,
+    name: &str,
+    args: Value,
+    what: &str,
+    limit: std::time::Duration,
+) -> Result<Value, String> {
+    match within(state, limit, call_tool(name, args, state)).await {
+        None => Err(format!("{what}: {name} hung")),
+        Some(Err(e)) => Err(format!("{what}: {name} failed: {e:#}")),
+        Some(Ok(v)) => Ok(v),
     }
 }
 
@@ -7658,6 +7696,18 @@ async fn wait_loop_run_out(
     kill: Option<(usize, i32)>,
     what: &str,
 ) -> Result<Vec<String>, String> {
+    let limit = std::time::Duration::from_secs(8);
+    wait_loop_run_out_within(state, pid, kill, what, limit).await
+}
+
+/// `wait_loop_run_out` with `limit` on each `continue`.
+async fn wait_loop_run_out_within(
+    state: &Arc<Mutex<AppState>>,
+    pid: i64,
+    kill: Option<(usize, i32)>,
+    what: &str,
+    limit: std::time::Duration,
+) -> Result<Vec<String>, String> {
     let mut seen: Vec<String> = Vec::new();
     while seen.len() < 4000 {
         if let Some((after, sig)) = kill {
@@ -7666,7 +7716,7 @@ async fn wait_loop_run_out(
             }
         }
         let w = format!("{what} after {seen:?}");
-        let stop = wait_loop_call(state, "continue", json!({}), &w).await?;
+        let stop = wait_loop_call_within(state, "continue", json!({}), &w, limit).await?;
         let r = &stop["stop_reason"];
         let kind = text(&r["kind"]).to_string();
         let detail = match kind.as_str() {
@@ -7971,4 +8021,69 @@ async fn external_sigkill_at_breakpoints_ends_the_process_in_every_mode() {
         "signaled:SIGKILL",
     )
     .await;
+}
+
+// #589: a fatal signal with no handler, sent from outside while the threads sit at a
+// breakpoint, must end the process in every mode. The thread that takes it makes the
+// exit stop; the other one, running, dies without one, and `continue` once waited forever
+// for that zombie leader to take a SIGSTOP. Each call is bounded, so a wedge fails.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn external_fatal_signal_without_handler_never_wedges_continue() {
+    let _serial = crate::tracer::TEST_SERIAL.lock().await;
+    let (state, _root) = pthread_state("wait-loop-fatal-nohandler", "wl", WAIT_LOOP_FIXTURE).await;
+    let sigs = [
+        (libc::SIGTERM, "SIGTERM"),
+        (libc::SIGINT, "SIGINT"),
+        (libc::SIGQUIT, "SIGQUIT"),
+    ];
+    let modes = ["process", "threads", "never"];
+    let limit = std::time::Duration::from_secs(4);
+    let mut failures = Vec::new();
+    for run in 0..200 {
+        let (sig, name) = sigs[run % sigs.len()];
+        let mode = modes[(run / sigs.len()) % modes.len()];
+        let what = format!("run {run}/{name}/{mode}");
+        let launched = tool(
+            &state,
+            "launch",
+            json!({ "binary": "wl", "args": ["slow_hits"], "stop_at_exit": mode }),
+        )
+        .await;
+        let pid = launched["pid"].as_i64().unwrap();
+        tool(&state, "set_breakpoint", json!({ "addr": "hit" })).await;
+        match wait_loop_run_out_within(&state, pid, Some((3, sig)), &what, limit).await {
+            Ok(seen) => {
+                let has = |kind: &str| seen.contains(&format!("{kind}:{name}"));
+                let ended = seen.last() == Some(&format!("signaled:{name}"));
+                if ended && has("signal") && has("exiting") == (mode != "never") {
+                    assert_reaped(pid, &what);
+                } else {
+                    failures.push(format!("{what}: {seen:?}"));
+                }
+            }
+            Err(e) => {
+                failures.push(format!("{e}; tasks {:?}", task_states(pid)));
+                wait_loop_abandon(&state, pid).await;
+                break;
+            }
+        }
+    }
+    assert!(failures.is_empty(), "{failures:#?}");
+}
+
+/// `tid:state` of every task of `pid` in /proc.
+fn task_states(pid: i64) -> Vec<String> {
+    let Ok(dir) = std::fs::read_dir(format!("/proc/{pid}/task")) else {
+        return Vec::new();
+    };
+    dir.flatten()
+        .map(|t| {
+            let tid = t.file_name().to_string_lossy().into_owned();
+            let stat = std::fs::read_to_string(t.path().join("stat")).unwrap_or_default();
+            let state = stat
+                .rsplit_once(')')
+                .and_then(|(_, rest)| rest.trim_start().chars().next());
+            format!("{tid}:{}", state.unwrap_or('?'))
+        })
+        .collect()
 }
