@@ -273,6 +273,22 @@ const MAX_AUTO_TIME: Duration = Duration::from_secs(120);
 /// task in uninterruptible sleep only takes it when the sleep ends.
 const TIMEOUT_STOP_GRACE: Duration = Duration::from_secs(2);
 
+/// Tests only: set by a test whose bounded debugger call timed out. The wedged wait loop
+/// then fails instead of keeping the one tracer thread busy, so later tests' calls do
+/// not queue behind it until the outer timeout (#589).
+#[cfg(test)]
+pub(crate) static ABANDON_WAIT: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+/// An unbounded wait loop's check, between polls: see `ABANDON_WAIT`.
+fn wait_abandoned() -> Result<()> {
+    #[cfg(test)]
+    if ABANDON_WAIT.load(std::sync::atomic::Ordering::SeqCst) {
+        bail!("wait abandoned: a test's call timed out");
+    }
+    Ok(())
+}
+
 /// What `auto_resume` decided for one hit.
 enum AutoResume {
     Stop,
@@ -4911,6 +4927,7 @@ impl DebugSession {
             if deadline.is_some_and(|d| Instant::now() >= d) {
                 return Ok(None);
             }
+            wait_abandoned()?;
             std::thread::sleep(nap);
             nap = (nap * 2).min(Duration::from_millis(5));
         }
@@ -5446,6 +5463,7 @@ impl DebugSession {
             if deadline.is_some_and(|d| Instant::now() >= d) {
                 return Ok(None);
             }
+            wait_abandoned()?;
             std::thread::sleep(nap);
             nap = (nap * 2).min(Duration::from_millis(2));
         }
@@ -5584,6 +5602,7 @@ impl DebugSession {
                     return Ok(StepEnd::LeaderExited);
                 }
             }
+            wait_abandoned()?;
             std::thread::sleep(nap);
             nap = (nap * 2).min(Duration::from_millis(1));
         }

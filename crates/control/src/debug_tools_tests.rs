@@ -1324,8 +1324,9 @@ async fn cont(state: &Arc<Mutex<AppState>>) -> Value {
 /// `call`, a debugger call on `state`, with a deadline (`None` once it passed). A call
 /// that wedges keeps the one tracer thread busy, and every later test's debugger call
 /// would queue behind it until the outer timeout (#589). So the active target is killed
-/// then, which ends the call's wait loop, and the tracer gets a few seconds to come free
-/// before the caller fails.
+/// then and the wedged wait loop told to give up (`ABANDON_WAIT`), and the tracer gets a
+/// few seconds to come free before the caller fails. A target in its exit stop does not
+/// die of SIGKILL: the kill alone does not end such a wedge.
 async fn within<T>(
     state: &Arc<Mutex<AppState>>,
     limit: std::time::Duration,
@@ -1342,8 +1343,11 @@ async fn within<T>(
             if let Some(pid) = pid {
                 unsafe { libc::kill(pid, libc::SIGKILL) };
             }
+            use std::sync::atomic::Ordering;
+            crate::debug::ABANDON_WAIT.store(true, Ordering::SeqCst);
             let drained = crate::tracer::run(|| ());
             let _ = tokio::time::timeout(std::time::Duration::from_secs(10), drained).await;
+            crate::debug::ABANDON_WAIT.store(false, Ordering::SeqCst);
             None
         }
     }
