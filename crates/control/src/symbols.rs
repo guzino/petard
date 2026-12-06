@@ -4220,10 +4220,36 @@ struct OriginInfo {
     name: Option<String>,
     /// C name, byte size and scalar kind of the type.
     ty: Option<(String, Option<u64>, Option<ScalarKind>)>,
-    /// How the Itanium C++ ABI passes and returns the type (see
-    /// [`call_passing`]); filled only by [`origin_info_with`] with `by_ref`.
+    /// How the Itanium C++ ABI passes and returns the type (see [`call_passing`]); filled
+    /// only with [`OriginMode::ReturnPassing`].
     ty_passing: CallPassing,
     decl_line: Option<u64>,
+}
+
+/// What [`origin_info_with`] reads about the type beyond its name, size and kind.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum OriginMode {
+    /// A variable or parameter.
+    Plain,
+    /// A function's return type: an unresolved one is not taken for void, and a type unit
+    /// stub (`DW_AT_signature`) is described from its type unit.
+    Return,
+    /// [`OriginMode::Return`] plus its [`CallPassing`], which may scan the whole DWARF (a
+    /// declaration-only class): only `force_return` asks for it.
+    ReturnPassing,
+}
+
+/// The type unit DIE a `DW_AT_signature` stub at `o` stands for.
+fn signature_target<'a>(
+    dwarf: &gimli::Dwarf<Reader<'a>>,
+    unit: &gimli::Unit<Reader<'a>>,
+    o: gimli::UnitOffset,
+) -> Option<(gimli::Unit<Reader<'a>>, gimli::UnitOffset)> {
+    let v = unit.entry(o).ok()?.attr_value(gimli::DW_AT_signature)?;
+    match resolve_ref(dwarf, unit, v)? {
+        (Some(other), to) => Some((other, to)),
+        (None, _) => None,
+    }
 }
 
 /// The [`OriginInfo`] of `entry`, filled from the DIE it is a concrete instance or definition
@@ -4237,24 +4263,24 @@ fn origin_info<'a>(
     unit: &gimli::Unit<Reader<'a>>,
     entry: &gimli::DebuggingInformationEntry<Reader<'a>>,
 ) -> OriginInfo {
-    origin_info_with(dwarf, unit, entry, false)
+    origin_info_with(dwarf, unit, entry, OriginMode::Plain)
 }
 
-/// [`origin_info`], also checking with `by_ref` whether the type is passed by invisible
-/// reference (only a function's return type needs it).
+/// [`origin_info`] with what `mode` adds for a function's return type.
 fn origin_info_with<'a>(
     dwarf: &gimli::Dwarf<Reader<'a>>,
     unit: &gimli::Unit<Reader<'a>>,
     entry: &gimli::DebuggingInformationEntry<Reader<'a>>,
-    by_ref: bool,
+    mode: OriginMode,
 ) -> OriginInfo {
     fn fill<'a>(
         info: &mut OriginInfo,
         dwarf: &gimli::Dwarf<Reader<'a>>,
         unit: &gimli::Unit<Reader<'a>>,
         die: &gimli::DebuggingInformationEntry<Reader<'a>>,
-        by_ref: bool,
+        mode: OriginMode,
     ) {
+        let ret = mode != OriginMode::Plain;
         if info.name.is_none() {
             info.name = die_name(dwarf, unit, die);
         }
@@ -4262,14 +4288,24 @@ fn origin_info_with<'a>(
             if let Some(v) = die.attr_value(gimli::DW_AT_type) {
                 info.ty = resolve_ref(dwarf, unit, v).map(|(other, o)| {
                     let u = other.as_ref().unwrap_or(unit);
+                    // A type unit stub has no name of its own (clang names it `<anon>`).
+                    let stub = if ret {
+                        signature_target(dwarf, u, o)
+                    } else {
+                        None
+                    };
+                    let (u, o) = match &stub {
+                        Some((tu, to)) => (tu, *to),
+                        None => (u, o),
+                    };
                     let (n, s) = describe_type(dwarf, u, o, 0);
-                    if by_ref {
+                    if mode == OriginMode::ReturnPassing {
                         info.ty_passing = call_passing(dwarf, u, o);
                     }
                     (n, s, scalar_kind(u, o, 0))
                 });
                 // A return type that does not resolve is not void: it may be anything.
-                if info.ty.is_none() && by_ref {
+                if info.ty.is_none() && ret {
                     info.ty = Some(("<unresolved type>".into(), None, None));
                     info.ty_passing = unresolved();
                 }
@@ -4288,7 +4324,7 @@ fn origin_info_with<'a>(
             .or_else(|| e.attr_value(gimli::DW_AT_specification))
     }
     let mut info = OriginInfo::default();
-    fill(&mut info, dwarf, unit, entry, by_ref);
+    fill(&mut info, dwarf, unit, entry, mode);
     let mut next = origin_of(entry);
     // The unit the last hop landed in, when it left `unit`.
     let mut held: Option<gimli::Unit<Reader<'a>>> = None;
@@ -4305,7 +4341,7 @@ fn origin_info_with<'a>(
         }
         let cur = held.as_ref().unwrap_or(unit);
         let Ok(die) = cur.entry(o) else { break };
-        fill(&mut info, dwarf, cur, &die, by_ref);
+        fill(&mut info, dwarf, cur, &die, mode);
         next = origin_of(&die);
     }
     info
@@ -5205,9 +5241,6 @@ pub struct FrameScope {
     /// Return type: name, byte size and scalar kind (`None` for aggregates). `None` for
     /// a function without `DW_AT_type` (void).
     pub return_type: Option<(String, Option<u64>, Option<ScalarKind>)>,
-    /// How the Itanium C++ ABI returns it: a class non-trivial for the purposes of calls
-    /// comes back through a hidden pointer (sret) whatever its size.
-    pub return_passing: CallPassing,
 }
 
 /// Parameters and locals in scope at module-relative `rel_pc`, from the DWARF of `path`.
@@ -5218,7 +5251,27 @@ pub fn frame_variables(path: &str, rel_pc: u64) -> Result<FrameScope> {
     })
 }
 
-fn find_frame_scope(dwarf: &gimli::Dwarf<Reader<'_>>, rel_pc: u64) -> Result<Option<FrameScope>> {
+/// How the Itanium C++ ABI returns the return type of the function covering `rel_pc` in
+/// `path`: a class non-trivial for the purposes of calls comes back through a hidden
+/// pointer (sret) whatever its size. Separate from [`frame_variables`] because classifying
+/// a declaration-only class reads the whole DWARF; only `force_return` needs it.
+pub fn return_passing(path: &str, rel_pc: u64) -> Result<CallPassing> {
+    with_dwarf(path, |dwarf| {
+        let Some((unit, offset)) = find_subprogram(dwarf, rel_pc)? else {
+            return Ok(None);
+        };
+        let sub = unit.entry(offset)?;
+        let origin = origin_info_with(dwarf, &unit, &sub, OriginMode::ReturnPassing);
+        Ok(Some(origin.ty_passing))
+    })?
+    .ok_or_else(|| anyhow!("no DWARF function covers pc 0x{rel_pc:x} in {path} (built with -g?)"))
+}
+
+/// The unit and DIE offset of the subprogram covering `rel_pc`.
+fn find_subprogram<'a>(
+    dwarf: &gimli::Dwarf<Reader<'a>>,
+    rel_pc: u64,
+) -> Result<Option<(gimli::Unit<Reader<'a>>, gimli::UnitOffset)>> {
     let mut units = dwarf.units();
     while let Some(header) = units.next()? {
         let unit = dwarf.unit(header)?;
@@ -5235,43 +5288,49 @@ fn find_frame_scope(dwarf: &gimli::Dwarf<Reader<'_>>, rel_pc: u64) -> Result<Opt
                 break;
             }
         }
-        let Some(offset) = found else { continue };
-        let sub = unit.entry(offset)?;
-        // An out-of-line definition names itself through DW_AT_specification, a concrete
-        // instance of an inlined function through DW_AT_abstract_origin.
-        let origin = origin_info_with(dwarf, &unit, &sub, true);
-        let function = origin.name.unwrap_or_else(|| "<anon>".into());
-        let return_type = origin.ty;
-        let return_passing = origin.ty_passing;
-        let frame_base = match sub.attr_value(gimli::DW_AT_frame_base) {
-            Some(gimli::AttributeValue::Exprloc(e)) => frame_base_rule(e, unit.encoding()),
-            _ => FrameBaseRule::Unknown,
-        };
-        let mut vars = Vec::new();
-        let mut tree = unit.entries_tree(Some(offset))?;
-        collect_vars(dwarf, &unit, tree.root()?, rel_pc, &mut vars)?;
-        // The range holding the pc; the body start is looked up inside it.
-        let mut span = None;
-        let mut ranges = dwarf.die_ranges(&unit, &sub)?;
-        while let Some(r) = ranges.next()? {
-            if rel_pc >= r.begin && rel_pc < r.end {
-                span = Some((r.begin, r.end));
-            }
+        if let Some(offset) = found {
+            return Ok(Some((unit, offset)));
         }
-        let body_start = match span {
-            Some((low, high)) => body_start(&unit, low, high)?,
-            None => None,
-        };
-        return Ok(Some(FrameScope {
-            function,
-            frame_base,
-            vars,
-            body_start,
-            return_type,
-            return_passing,
-        }));
     }
     Ok(None)
+}
+
+fn find_frame_scope(dwarf: &gimli::Dwarf<Reader<'_>>, rel_pc: u64) -> Result<Option<FrameScope>> {
+    let Some((unit, offset)) = find_subprogram(dwarf, rel_pc)? else {
+        return Ok(None);
+    };
+    let sub = unit.entry(offset)?;
+    // An out-of-line definition names itself through DW_AT_specification, a concrete
+    // instance of an inlined function through DW_AT_abstract_origin.
+    let origin = origin_info_with(dwarf, &unit, &sub, OriginMode::Return);
+    let function = origin.name.unwrap_or_else(|| "<anon>".into());
+    let return_type = origin.ty;
+    let frame_base = match sub.attr_value(gimli::DW_AT_frame_base) {
+        Some(gimli::AttributeValue::Exprloc(e)) => frame_base_rule(e, unit.encoding()),
+        _ => FrameBaseRule::Unknown,
+    };
+    let mut vars = Vec::new();
+    let mut tree = unit.entries_tree(Some(offset))?;
+    collect_vars(dwarf, &unit, tree.root()?, rel_pc, &mut vars)?;
+    // The range holding the pc; the body start is looked up inside it.
+    let mut span = None;
+    let mut ranges = dwarf.die_ranges(&unit, &sub)?;
+    while let Some(r) = ranges.next()? {
+        if rel_pc >= r.begin && rel_pc < r.end {
+            span = Some((r.begin, r.end));
+        }
+    }
+    let body_start = match span {
+        Some((low, high)) => body_start(&unit, low, high)?,
+        None => None,
+    };
+    Ok(Some(FrameScope {
+        function,
+        frame_base,
+        vars,
+        body_start,
+        return_type,
+    }))
 }
 
 /// Where the body of the function starting at `low` begins: the first line row in it marked

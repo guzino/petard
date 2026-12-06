@@ -9831,9 +9831,10 @@ fn return_type_issue(
         .locate_frame(pc, depth)
         .and_then(|l| l.symbol)
         .unwrap_or_else(|| format!("0x{pc:x}"));
-    let scope = resolver
-        .module_of(lookup)
-        .and_then(|(path, rel, _)| crate::symbols::frame_variables(&path, rel).ok());
+    let module = resolver.module_of(lookup);
+    let scope = module
+        .as_ref()
+        .and_then(|(path, rel, _)| crate::symbols::frame_variables(path, *rel).ok());
     let Some(scope) = scope else {
         return (
             Some(ReturnIssue::Warn(format!(
@@ -9847,7 +9848,14 @@ fn return_type_issue(
         return (None, given_width);
     };
     let s = size.map(|s| format!(" ({s} bytes)")).unwrap_or_default();
-    match scope.return_passing {
+    // Only an aggregate can be non-trivial for calls; classifying it may read the whole
+    // DWARF, so it is done here rather than for every frame_variables call.
+    let passing = match (&module, kind) {
+        (Some((path, rel, _)), None) => crate::symbols::return_passing(path, *rel)
+            .unwrap_or_else(|e| CallPassing::Uncertain(format!("its DWARF is unreadable ({e})"))),
+        _ => CallPassing::Value,
+    };
+    match passing {
         CallPassing::Value => {}
         CallPassing::Reference(why) => {
             return (
