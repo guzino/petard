@@ -52,6 +52,8 @@ struct Sym {
     /// `name` came from the Itanium C++ demangler.
     cpp: bool,
     func: bool,
+    /// `STB_LOCAL`: file-local (`static`), so other translation units may reuse the name.
+    local: bool,
 }
 
 impl Sym {
@@ -66,6 +68,7 @@ impl Sym {
             short: None,
             cpp: false,
             func,
+            local: false,
         };
         let parsed = (raw.starts_with("_Z") && !is_rust_legacy(raw))
             .then(|| cpp_demangle::Symbol::new(raw.as_bytes()).ok())
@@ -197,7 +200,9 @@ impl ElfInfo {
             if raw.is_empty() {
                 continue;
             }
-            syms.push(Sym::new(raw, sym.address(), sym.size(), func));
+            let mut s = Sym::new(raw, sym.address(), sym.size(), func);
+            s.local = sym.is_local();
+            syms.push(s);
         }
         syms.extend(plt_stubs(&file));
         syms.sort_by(|a, b| a.addr.cmp(&b.addr).then(b.size.cmp(&a.size)));
@@ -311,19 +316,34 @@ impl ElfInfo {
     }
 
     /// Index of the symbol named `name`: demangled, mangled, or a C++ name without
-    /// parameters when only one signature has it.
-    fn find_by_name(&self, name: &str) -> Result<Option<usize>> {
+    /// parameters when only one signature has it. With `file`, only symbols whose entry
+    /// line is in that source file count. `bias` places the addresses an ambiguity lists.
+    fn find_by_name(&self, name: &str, file: Option<&str>, bias: u64) -> Result<Option<usize>> {
+        let in_file = |ids: &[usize]| -> Vec<usize> {
+            ids.iter()
+                .copied()
+                .filter(|&i| file.is_none_or(|f| self.defined_in(i, f)))
+                .collect()
+        };
         if let Some(ids) = self.by_name.get(name) {
-            return self.pick(name, ids).map(Some);
+            let ids = in_file(ids);
+            if ids.is_empty() {
+                return Ok(None);
+            }
+            return self.pick(name, &ids, bias).map(Some);
         }
         let Some(ids) = self.by_short.get(name) else {
             return Ok(None);
         };
-        let mut full: Vec<&str> = ids.iter().map(|&i| self.syms[i].name.as_str()).collect();
+        let mut full: Vec<&str> = in_file(ids)
+            .iter()
+            .map(|&i| self.syms[i].name.as_str())
+            .collect();
         full.sort_unstable();
         full.dedup();
         match full[..] {
-            [one] => self.find_by_name(one),
+            [] => Ok(None),
+            [one] => self.find_by_name(one, file, bias),
             _ => bail!(
                 "{name} is overloaded: {}; pass the full signature or the mangled name",
                 full.join(", ")
@@ -331,10 +351,17 @@ impl ElfInfo {
         }
     }
 
+    /// Whether symbol `i` starts at a line of source file `file` (matched by path suffix).
+    fn defined_in(&self, i: usize, file: &str) -> bool {
+        self.line_at(self.syms[i].addr)
+            .is_some_and(|(path, _)| path_matches(path, file))
+    }
+
     /// One of the symbols named `name`: the one whose mangled name it is, else the sized
-    /// definition. A C++ signature at several addresses (a deleting and a complete
-    /// destructor) is ambiguous.
-    fn pick(&self, name: &str, ids: &[usize]) -> Result<usize> {
+    /// definition. A name at several addresses is ambiguous when it is a C++ signature (a
+    /// deleting and a complete destructor) or file-local (`static` functions and anonymous
+    /// namespaces of different translation units share even their mangled name).
+    fn pick(&self, name: &str, ids: &[usize], bias: u64) -> Result<usize> {
         let exact: Vec<usize> = ids
             .iter()
             .copied()
@@ -343,23 +370,10 @@ impl ElfInfo {
         let ids = if exact.is_empty() { ids } else { &exact[..] };
         let mut addrs: Vec<u64> = ids.iter().map(|&i| self.syms[i].addr).collect();
         addrs.dedup();
-        if exact.is_empty() && addrs.len() > 1 && ids.iter().all(|&i| self.syms[i].cpp) {
-            let at: Vec<String> = addrs
-                .iter()
-                .map(|&a| {
-                    let names: Vec<&str> = ids
-                        .iter()
-                        .filter(|&&i| self.syms[i].addr == a)
-                        .map(|&i| self.syms[i].raw())
-                        .collect();
-                    names.join(" = ")
-                })
-                .collect();
-            bail!(
-                "{name} is at {} addresses: {}; pass the mangled name",
-                addrs.len(),
-                at.join(", ")
-            );
+        let all_cpp = ids.iter().all(|&i| self.syms[i].cpp);
+        let any_local = ids.iter().any(|&i| self.syms[i].local);
+        if addrs.len() > 1 && (all_cpp || any_local) {
+            bail!("{}", self.ambiguity(name, ids, &addrs, bias));
         }
         Ok(ids
             .iter()
@@ -368,15 +382,58 @@ impl ElfInfo {
             .unwrap_or(ids[0]))
     }
 
+    /// `name is at 2 addresses: 0x.. raw (a.cpp:3), 0x.. raw (b.cpp:3); pass ...`, offering
+    /// the mangled name only when it tells the addresses apart.
+    fn ambiguity(&self, name: &str, ids: &[usize], addrs: &[u64], bias: u64) -> String {
+        let raws_at = |a: u64| -> Vec<&str> {
+            ids.iter()
+                .filter(|&&i| self.syms[i].addr == a)
+                .map(|&i| self.syms[i].raw())
+                .collect()
+        };
+        let rows: Vec<String> = addrs
+            .iter()
+            .map(|&a| {
+                let mut row = format!("0x{:x} {}", a.wrapping_add(bias), raws_at(a).join(" = "));
+                if let Some((file, line)) = self.line_at(a) {
+                    row.push_str(&format!(" ({}:{line})", short_path(file)));
+                }
+                row
+            })
+            .collect();
+        let mangled_differs = addrs.iter().all(|&a| {
+            raws_at(a)
+                .iter()
+                .all(|raw| addrs.iter().filter(|&&b| raws_at(b).contains(raw)).count() == 1)
+        });
+        let mut ways = Vec::new();
+        if mangled_differs {
+            ways.push("the mangled name".to_string());
+        }
+        if let Some((file, _)) = addrs.iter().find_map(|&a| self.line_at(a)) {
+            ways.push(format!(
+                "a file-qualified name like {}:{name}",
+                basename(file)
+            ));
+        }
+        ways.push("a file:line".to_string());
+        ways.push("an address".to_string());
+        let last = ways.pop().unwrap_or_default();
+        format!(
+            "{name} is at {} addresses: {}; pass {}, or {last}",
+            addrs.len(),
+            rows.join(", "),
+            ways.join(", ")
+        )
+    }
+
     /// Lowest statement address for `file:line`, matching the file by path suffix.
     fn addr_for_line(&self, file: &str, line: u32) -> Option<u64> {
-        let wanted = file.trim_start_matches("./");
-        let matches_file = |f: &str| f == wanted || f.ends_with(&format!("/{wanted}"));
         let file_ids: Vec<u32> = self
             .files
             .iter()
             .enumerate()
-            .filter(|(_, f)| matches_file(f))
+            .filter(|(_, f)| path_matches(f, file))
             .map(|(i, _)| i as u32)
             .collect();
         if file_ids.is_empty() {
@@ -1302,6 +1359,12 @@ impl Location {
     }
 }
 
+/// Whether source path `path` is `wanted` or ends with `/wanted`.
+fn path_matches(path: &str, wanted: &str) -> bool {
+    let wanted = wanted.trim_start_matches("./");
+    path == wanted || path.ends_with(&format!("/{wanted}"))
+}
+
 fn basename(path: &str) -> &str {
     path.rsplit('/').next().unwrap_or(path)
 }
@@ -1539,14 +1602,24 @@ impl Resolver {
         if module_filter == Some("perf-map") {
             return Ok(self.perf_map_start(name)?.wrapping_add_signed(delta));
         }
+        let (source_file, name) = match split_file_qualifier(name) {
+            Some((file, name)) => (Some(file), name),
+            None => (None, name),
+        };
         for m in &self.modules {
             if module_filter.is_some_and(|f| basename(&m.info.path) != f) {
                 continue;
             }
-            if let Some(i) = m.info.find_by_name(name)? {
+            if let Some(i) = m.info.find_by_name(name, source_file, m.bias())? {
                 let addr = m.info.syms[i].addr.wrapping_add(m.bias());
                 return Ok(addr.wrapping_add_signed(delta));
             }
+        }
+        if let Some(file) = source_file {
+            bail!(
+                "no symbol `{name}` starts in {file} (by the DWARF line tables of the loaded \
+                 modules); use lookup_symbol to search, or pass a file:line or an address"
+            );
         }
         bail!(
             "unknown symbol `{name}`; use lookup_symbol to search, pass an address, \
@@ -1832,6 +1905,20 @@ pub(crate) fn split_file_line(s: &str) -> Option<(&str, u32)> {
         return None;
     }
     Some((file, line.trim().parse().ok()?))
+}
+
+/// `a.cpp:helper` → `("a.cpp", "helper")`: a symbol defined in that source file. The
+/// file needs a `.` and no `(`, `<` or space, so C++ names (`ns::f`, `(anonymous
+/// namespace)::f`) are never split.
+fn split_file_qualifier(s: &str) -> Option<(&str, &str)> {
+    let (file, name) = s.split_once(':')?;
+    if name.is_empty() || name.starts_with(':') || !file.contains('.') {
+        return None;
+    }
+    if file.contains(['(', '<', ' ']) {
+        return None;
+    }
+    Some((file, name))
 }
 
 /// `name+0x10` / `name-8` / `name` → `(name, signed delta)`.
@@ -2244,6 +2331,111 @@ int main(int argc, char **) {
         }
     }
 
+    /// One translation unit of the file-local fixture: `helper` (anonymous namespace) and
+    /// `helper2` (`static`) exist in both, with different bodies so neither is folded.
+    fn file_local_unit(tag: &str, k: i32) -> String {
+        format!(
+            "namespace {{ int helper(int x) {{ return x * {k} + 1; }} }}\n\
+             static int helper2(int x) {{ return x - {k}; }}\n\
+             int {tag}_entry(int x) {{ return helper(x) + helper2(x); }}\n"
+        )
+    }
+
+    /// Needs g++ and gcc (run inside the Docker test container).
+    #[test]
+    fn same_named_file_local_functions_are_ambiguous_and_file_qualified() {
+        let dir = crate::review::test_support::scratch("file-local-twins");
+        fs::write(dir.join("a.cpp"), file_local_unit("a", 3)).unwrap();
+        let main =
+            "int a_entry(int);\nint main(int c, char **) { return a_entry(c) + b_entry(c); }\n";
+        fs::write(dir.join("b.cpp"), file_local_unit("b", 5) + main).unwrap();
+        let twin = |tag: &str, body: &str| {
+            format!("static int twin(int x) {{ return {body}; }}\nint {tag}_entry(int x) {{ return twin(x); }}\n")
+        };
+        fs::write(dir.join("c.c"), twin("c", "x + 7")).unwrap();
+        let c_main =
+            "int c_entry(int);\nint main(int c, char **v) { return c_entry(c) + d_entry(c); }\n";
+        fs::write(dir.join("d.c"), twin("d", "x * 9") + c_main).unwrap();
+        let build = |cc: &str, out: &str, srcs: &[&str]| {
+            let status = std::process::Command::new(cc)
+                .args(["-O0", "-g", "-o", out])
+                .args(srcs)
+                .current_dir(&dir)
+                .status()
+                .unwrap_or_else(|e| panic!("{cc}: {e}"));
+            assert!(status.success(), "{out}: build failed");
+            let path = dir.join(out);
+            let info = ElfInfo::parse(&path.to_string_lossy(), &fs::read(&path).unwrap()).unwrap();
+            Resolver {
+                modules: vec![Module {
+                    info: Arc::new(info),
+                    bias: Some(0x1000_0000),
+                    start: 0,
+                    end: u64::MAX,
+                    is_main: true,
+                }],
+                main_unreadable: None,
+                perf_map: None,
+            }
+        };
+        let cpp = build("g++", "twins", &["a.cpp", "b.cpp"]);
+        let file_of = |r: &Resolver, addr: u64| {
+            let loc = r.locate(addr).unwrap();
+            basename(loc.file.as_deref().unwrap()).to_string()
+        };
+        let ambiguous = |r: &Resolver, q: &str| {
+            let err = format!("{:#}", r.resolve_str(q).unwrap_err());
+            assert!(err.contains("is at 2 addresses"), "{q}: {err}");
+            err
+        };
+        for q in [
+            "(anonymous namespace)::helper(int)",
+            "(anonymous namespace)::helper",
+            "_ZN12_GLOBAL__N_16helperEi",
+            "helper2(int)",
+            "helper2",
+            "_ZL7helper2i",
+        ] {
+            let err = ambiguous(&cpp, q);
+            // Both copies share the mangled name, so it cannot pick one.
+            assert!(!err.contains("mangled name"), "{q}: {err}");
+            assert!(
+                err.contains("/a.cpp:") && err.contains("/b.cpp:"),
+                "{q}: {err}"
+            );
+            assert!(err.contains(&format!("a.cpp:{q}")), "{q}: {err}");
+            assert!(err.contains("0x1000"), "{q}: runtime addresses: {err}");
+        }
+        for q in [
+            "(anonymous namespace)::helper(int)",
+            "_ZL7helper2i",
+            "helper2",
+        ] {
+            let at = |file: &str| {
+                let fq = format!("{file}:{q}");
+                cpp.resolve_str(&fq)
+                    .unwrap_or_else(|e| panic!("{fq}: {e:#}"))
+            };
+            let (a, b) = (at("a.cpp"), at("b.cpp"));
+            assert_ne!(a, b, "{q}");
+            assert_eq!(file_of(&cpp, a), "a.cpp", "{q}");
+            assert_eq!(file_of(&cpp, b), "b.cpp", "{q}");
+            assert_eq!(at("./b.cpp"), b, "{q}");
+            let plus = format!("b.cpp:{q}+0x4");
+            assert_eq!(cpp.resolve_str(&plus).unwrap(), b + 4, "{plus}");
+        }
+        let main_addr = cpp.resolve_str("main").unwrap();
+        assert_eq!(cpp.resolve_str("b.cpp:main").unwrap(), main_addr);
+        let err = format!("{:#}", cpp.resolve_str("e.cpp:helper2").unwrap_err());
+        assert!(err.contains("no symbol `helper2` starts in e.cpp"), "{err}");
+
+        let c = build("gcc", "ctwins", &["c.c", "d.c"]);
+        let err = ambiguous(&c, "twin");
+        assert!(err.contains("/c.c:1)") && err.contains("/d.c:1)"), "{err}");
+        assert_eq!(file_of(&c, c.resolve_str("c.c:twin").unwrap()), "c.c");
+        assert_eq!(file_of(&c, c.resolve_str("d.c:twin").unwrap()), "d.c");
+    }
+
     #[test]
     fn labels_shorten_paths_and_hide_zero_offsets() {
         let loc = Location {
@@ -2315,7 +2507,7 @@ int main(int argc, char **) {
             let info = ElfInfo::parse(out, &data).unwrap();
             for name in ["fork@plt", "_exit@plt", "waitpid@plt", "puts@plt"] {
                 let i = info
-                    .find_by_name(name)
+                    .find_by_name(name, None, 0)
                     .unwrap()
                     .unwrap_or_else(|| panic!("{out}: no {name}"));
                 let stub = &info.syms[i];
