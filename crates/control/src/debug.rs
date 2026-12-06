@@ -1740,7 +1740,7 @@ impl DebugSession {
         let tid = self.active_slot()?.tasks.current;
         let pending = self.active_slot().map(|s| s.pending_rearm).unwrap_or(None);
         if pending.is_some_and(|(_, t)| t == tid) {
-            let reason = match self.step_past_pending_rearm()? {
+            let mut reason = match self.step_past_pending_rearm()? {
                 Some(reason) => reason,
                 // On the current thread: the leader once a worker exec'd during the step.
                 None => StopReason {
@@ -1750,6 +1750,11 @@ impl DebugSession {
                     ..Default::default()
                 },
             };
+            // The step-off can land on the next armed site (`tick` and `tick+1`).
+            if self.active_pid.is_some() {
+                self.take_step_landing(&mut reason)?;
+                self.settle_step_landing(&mut reason)?;
+            }
             if self.active_pid.is_some() {
                 self.sync_ir_process("stopped");
             }
@@ -1793,6 +1798,7 @@ impl DebugSession {
         let end = self.single_step_task(tid)?;
         let reason = match self.step_end_reason(pid, end)? {
             Some(mut reason) => {
+                self.take_step_landing(&mut reason)?;
                 self.settle_step_landing(&mut reason)?;
                 reason
             }
@@ -1810,8 +1816,103 @@ impl DebugSession {
         Ok(serde_json::json!({ "stop_reason": reason }))
     }
 
+    /// A step (or a step-off) of thread `reason.tid` stopped it with RIP on an armed
+    /// software breakpoint site, before the instruction under the int3 ran (#596): the
+    /// `call` into a function, a signal handler's entry, the instruction after a
+    /// `syscall`, the next site after a step-off. That is a hit of the site, as in gdb
+    /// and lldb: every software id there counts once, the original byte goes back and
+    /// the step-off is left pending, so the next `step` or `continue` runs that
+    /// instruction once and re-plants int3 without counting the hit again.
+    ///
+    /// An enabled hardware execute breakpoint there counts that hit too (#578), and the
+    /// thread's RF flag is set, as the CPU leaves it after that breakpoint's own trap:
+    /// the instruction then runs without tripping it again, even when the step-off is
+    /// dropped (the software ids removed meanwhile).
+    ///
+    /// A plain step (`step`, or `signal` SIGTRAP of any si_code) becomes the hit's stop,
+    /// evaluated by `settle_step_landing`. A data watchpoint the same step met stays the
+    /// stop reported: the site's ids that would stop join its `also_hit`.
+    fn take_step_landing(&mut self, reason: &mut StopReason) -> Result<()> {
+        let watch = match reason.kind.as_str() {
+            "step" | "signal" => false,
+            "watchpoint" => true,
+            _ => return Ok(()),
+        };
+        let Some(tid) = reason.tid else {
+            return Ok(());
+        };
+        if reason.landed || reason.signal.as_deref() != Some("SIGTRAP") {
+            return Ok(());
+        }
+        if !self
+            .active_slot()?
+            .tasks
+            .get(tid)
+            .is_some_and(|t| t.stopped && !t.exiting)
+        {
+            return Ok(());
+        }
+        let tp = Pid::from_raw(tid);
+        let Ok(mut regs) = get_user_regs(tp) else {
+            return Ok(());
+        };
+        let Some(rip) = regs.get("rip").and_then(Value::as_u64) else {
+            return Ok(());
+        };
+        let Some(ids) = self.merge_software_site(tp, rip)? else {
+            return Ok(());
+        };
+        let hw = self.active_slot_mut().ok().and_then(|slot| {
+            let id = slot.hw_exec_ids_at(rip).into_iter().next()?;
+            slot.breakpoints.get_mut(&id)?.hit_count += 1;
+            Some(id)
+        });
+        if hw.is_some() {
+            if let Some(flags) = regs.get("eflags").and_then(Value::as_u64) {
+                regs["eflags"] = serde_json::json!(flags | EFLAGS_RF);
+                if let Err(e) = set_user_regs(tp, &regs) {
+                    tracing::warn!(tid, rip, "landing: could not set RF: {e:#}");
+                }
+            }
+        }
+        self.sync_ir_breakpoints();
+        let (kind, first, also_hit) = match hw {
+            Some(hw) => ("hardware_breakpoint", hw, Some(ids)),
+            None => ("breakpoint", ids[0], None),
+        };
+        if !watch {
+            reason.kind = kind.into();
+            reason.breakpoint_id = Some(first);
+            reason.also_hit = also_hit;
+            reason.siginfo = None;
+            reason.landed = true;
+            return Ok(());
+        }
+        let mut hit = StopReason {
+            kind: kind.into(),
+            signal: reason.signal.clone(),
+            breakpoint_id: Some(first),
+            also_hit,
+            tid: Some(tid),
+            landed: true,
+            ..Default::default()
+        };
+        self.settle_step_landing(&mut hit)?;
+        if let Some(id) = hit.breakpoint_id {
+            let mut stops = vec![id];
+            stops.extend(hit.also_hit.into_iter().flatten());
+            stops.extend(reason.also_hit.take().into_iter().flatten());
+            reason.also_hit = Some(stops);
+        }
+        if hit.logged.is_some() {
+            reason.logged = hit.logged;
+        }
+        Ok(())
+    }
+
     /// A step that landed on an armed software breakpoint site (#596) took that hit
-    /// (`report_task_stop`); evaluate its ids as `continue` does. A stopping id is the
+    /// (`take_step_landing`, or a hardware stop there that merged it); evaluate its ids
+    /// as `continue` does. A stopping id is the
     /// reported breakpoint (`also_hit`: the others); when none would stop (false
     /// conditions, log actions) the step is reported as a plain step, its log rows
     /// written. Either way the hit is counted once and the step-off stays pending.
@@ -6251,37 +6352,8 @@ impl DebugSession {
             }
             let trap = sigtrap_cause(si.map(|si| si.code()), dr6_bs);
             // A step whose trap also names the hardware execute breakpoint of a site
-            // it landed on: that stop merged the int3 hit above, the same landing.
+            // it landed on: that stop merged the int3 hit above, a landing (#596).
             landed = trap == TrapCause::Step && also_hit.is_some();
-            if breakpoint_id.is_none() && trap == TrapCause::Step {
-                // A single-step that ended on an armed site, before the instruction
-                // under the int3 ran (#596): that is a hit, as in gdb and lldb, with
-                // no rewind. The original byte goes back and the step-off is left
-                // pending, so the next `step` or `continue` runs that instruction once
-                // and re-plants int3 without counting the hit again.
-                if let Some(rip) = stop_pc {
-                    if let Some(ids) = self.merge_software_site(tp, rip)? {
-                        landed = true;
-                        let hw = self.active_slot_mut().ok().and_then(|slot| {
-                            let id = slot.hw_exec_ids_at(rip).into_iter().next()?;
-                            slot.breakpoints.get_mut(&id)?.hit_count += 1;
-                            Some(id)
-                        });
-                        // A hardware execute breakpoint there too would trip as the
-                        // step-off starts, which masks it: this is its hit as well,
-                        // reported as a hardware stop on that site is (#578).
-                        if let Some(hw) = hw {
-                            kind = "hardware_breakpoint".into();
-                            breakpoint_id = Some(hw);
-                            also_hit = Some(ids);
-                        } else {
-                            kind = "breakpoint".into();
-                            breakpoint_id = ids.first().copied();
-                        }
-                        self.sync_ir_breakpoints();
-                    }
-                }
-            }
             // Only an int3 trap leaves RIP one byte past a site and needs the rewind. A
             // single-step that ran the original instruction restored under RIP ends
             // there too, one byte into `push rbp` for example: rewinding it would run
@@ -6636,6 +6708,8 @@ fn sigtrap_cause(code: Option<i32>, dr6_bs: Option<bool>) -> TrapCause {
 
 /// DR6 B0..B3: the debug-register slots whose condition was met.
 const DR6_B0_B3: u64 = 0xF;
+/// EFLAGS.RF: the next instruction does not trip a debug-register execute breakpoint.
+const EFLAGS_RF: u64 = 1 << 16;
 /// DR6 BS: the trap came from single-stepping.
 const DR6_BS: u64 = 1 << 14;
 
