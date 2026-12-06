@@ -273,6 +273,22 @@ const MAX_AUTO_TIME: Duration = Duration::from_secs(120);
 /// task in uninterruptible sleep only takes it when the sleep ends.
 const TIMEOUT_STOP_GRACE: Duration = Duration::from_secs(2);
 
+/// Tests only: set by a test whose bounded debugger call timed out. The wedged wait loop
+/// then fails instead of keeping the one tracer thread busy, so later tests' calls do
+/// not queue behind it until the outer timeout (#589).
+#[cfg(test)]
+pub(crate) static ABANDON_WAIT: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+/// An unbounded wait loop's check, between polls: see `ABANDON_WAIT`.
+fn wait_abandoned() -> Result<()> {
+    #[cfg(test)]
+    if ABANDON_WAIT.load(std::sync::atomic::Ordering::SeqCst) {
+        bail!("wait abandoned: a test's call timed out");
+    }
+    Ok(())
+}
+
 /// What `auto_resume` decided for one hit.
 enum AutoResume {
     Stop,
@@ -1581,6 +1597,15 @@ impl DebugSession {
             let all_stop_deadline = timed_out.then(|| Instant::now() + TIMEOUT_STOP_GRACE);
             if let Some(gone) = self.stop_other_tasks(tid, all_stop_deadline)? {
                 break self.process_gone_reason(gone);
+            }
+            // Only SIGKILL wakes a thread out of a ptrace stop: one that left the stop
+            // being taken was killed in it, with the group (#589). The other threads'
+            // deaths then need not have been reaped yet (a zombie leader no longer holds
+            // `stop_other_tasks` back): take its exit stop or death, and theirs, first.
+            if status.is_some() && task_state(tid) != Some('t') {
+                if let Some(reason) = self.settle_reports()? {
+                    break reason;
+                }
             }
             // A thread's fatal signal or `exit_group` killed the group while this stop
             // was being taken (#540): it is a stop the thread was killed in (or never
@@ -4945,6 +4970,7 @@ impl DebugSession {
             if deadline.is_some_and(|d| Instant::now() >= d) {
                 return Ok(None);
             }
+            wait_abandoned()?;
             std::thread::sleep(nap);
             nap = (nap * 2).min(Duration::from_millis(5));
         }
@@ -5480,6 +5506,7 @@ impl DebugSession {
             if deadline.is_some_and(|d| Instant::now() >= d) {
                 return Ok(None);
             }
+            wait_abandoned()?;
             std::thread::sleep(nap);
             nap = (nap * 2).min(Duration::from_millis(2));
         }
@@ -5618,6 +5645,7 @@ impl DebugSession {
                     return Ok(StepEnd::LeaderExited);
                 }
             }
+            wait_abandoned()?;
             std::thread::sleep(nap);
             nap = (nap * 2).min(Duration::from_millis(1));
         }
@@ -5652,7 +5680,30 @@ impl DebugSession {
                 return Ok(Some(collected));
             }
         }
+        self.note_silent_deaths(skip)?;
         Ok(None)
+    }
+
+    /// A thread the group's kill (a fatal signal, `exit_group`) took while it ran can
+    /// become a zombie without an exit stop: with the kill's SIGKILL pending, the kernel
+    /// skips its `PTRACE_EVENT_EXIT` stop. It never stops again, so it counts as dying,
+    /// as if resumed from its exit stop, and nothing waits for it to take a SIGSTOP
+    /// (#589). A zombie leader is reaped once the others are.
+    fn note_silent_deaths(&mut self, skip: Option<i32>) -> Result<()> {
+        let tasks = &mut self.active_slot_mut()?.tasks;
+        for tid in tasks.tids() {
+            if Some(tid) == skip {
+                continue;
+            }
+            let Some(t) = tasks.get_mut(tid) else {
+                continue;
+            };
+            if !t.stopped && !t.exit_seen && matches!(task_state(tid), Some('Z' | 'X')) {
+                t.exit_seen = true;
+                t.sigstop_pending = false;
+            }
+        }
+        Ok(())
     }
 
     /// `tid` reported `status` while another thread's stop is being taken or stepped.
