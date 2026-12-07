@@ -85,10 +85,18 @@ impl Task {
     /// (`pass: false`), else the one held for its next resume, as a resume would
     /// deliver them. Never a SIGTRAP stop's that is the debugger's (a program-sent one is
     /// the target's, #489), nor a SIGSTOP's unless another process sent it (a user's
-    /// job-control stop, kept). A signal `withheld` by the policy is not delivered.
-    pub fn signal_on_release(&self, policy: &SignalPolicy) -> Option<Signal> {
+    /// job-control stop, kept, unless `detach {signal: "suppress"}` dropped it). A
+    /// signal `withheld` by the policy is not delivered. `petard_pid` as for
+    /// `is_foreign_sigstop`.
+    pub fn signal_on_release(
+        &self,
+        policy: &SignalPolicy,
+        petard_pid: Option<i32>,
+    ) -> Option<Signal> {
         match self.held {
-            Some(WaitStatus::Stopped(_, Signal::SIGSTOP)) if self.held_stop_is_foreign() => {
+            Some(WaitStatus::Stopped(_, Signal::SIGSTOP))
+                if is_foreign_sigstop(self.held_siginfo, petard_pid) =>
+            {
                 return Some(Signal::SIGSTOP);
             }
             Some(WaitStatus::Stopped(_, sig)) if deliverable(sig, self.held_siginfo).is_some() => {
@@ -98,10 +106,18 @@ impl Task {
             }
             _ => {}
         }
-        if self.deliver.is_none() && self.withheld.is_none() && is_foreign_sigstop(self.siginfo) {
+        if self.foreign_stop(petard_pid) {
             return Some(Signal::SIGSTOP);
         }
         self.deliver
+    }
+
+    /// The stop just reported is a SIGSTOP someone else sent, still pending as such:
+    /// no signal was set to go with the next resume instead.
+    pub fn foreign_stop(&self, petard_pid: Option<i32>) -> bool {
+        self.deliver.is_none()
+            && self.withheld.is_none()
+            && is_foreign_sigstop(self.siginfo, petard_pid)
     }
 
     /// The signal of the stop just reported is pending for the next resume: delivered
@@ -127,10 +143,6 @@ impl Task {
         self.deliver.take()
     }
 
-    fn held_stop_is_foreign(&self) -> bool {
-        is_foreign_sigstop(self.held_siginfo)
-    }
-
     /// Forget a held signal stop the task has left (killed in it, #540). Held exit
     /// and other event stops stay.
     pub fn drop_held_signal_stop(&mut self) {
@@ -141,14 +153,23 @@ impl Task {
     }
 }
 
-/// A SIGSTOP another process sent (`kill`, `tgkill` with a sender pid): a user's
-/// job-control stop. Petard's own SIGSTOPs come from its pid, the attach one from the
-/// kernel, and a new thread's start-up one with no sender.
-fn is_foreign_sigstop(si: Option<SigInfo>) -> bool {
+/// A SIGSTOP another process sent (`kill`, `tgkill`, `sigqueue`): a user's job-control
+/// stop. Petard's own come with its pid (`kill`, `tgkill`), the attach one from the
+/// kernel (`SI_KERNEL`, no sender). `petard_pid` is Petard's pid as the target's pid
+/// namespace shows it (`petard_pid_seen_by`): a sender outside that namespace shows as
+/// pid 0, so with Petard inside it pid 0 is someone else's (a host-side `kill -STOP`, a
+/// sandbox supervisor). With Petard outside it (`None`, or not known) its own SIGSTOPs
+/// show as pid 0 too, and pid 0 is taken for Petard's. A new thread's start-up SIGSTOP
+/// also reads as `SI_USER` from pid 0 (the kernel queues it with no siginfo), but it is
+/// absorbed by `Task::awaiting_initial_stop` and never classified here.
+pub fn is_foreign_sigstop(si: Option<SigInfo>, petard_pid: Option<i32>) -> bool {
     let own = std::process::id() as i32;
     si.filter(|si| si.signo() == libc::SIGSTOP)
         .and_then(|si| si.sender())
-        .is_some_and(|(pid, _)| pid != 0 && pid != own)
+        .is_some_and(|(pid, _)| match petard_pid {
+            Some(petard) => pid != petard,
+            None => pid != 0 && pid != own,
+        })
 }
 
 /// `CLOCK_MONOTONIC` in nanoseconds: the time base of logged hits (`hit_log`).
@@ -172,6 +193,9 @@ pub struct Tasks {
     /// stop seen before it is stale: that thread was killed in the stop, or is on its
     /// way out. Exit stops still come, and are still reported.
     pub group_killed: Option<WaitStatus>,
+    /// Petard's pid as the target's pid namespace shows it, `None` when Petard is not in
+    /// that namespace or it is not known (`is_foreign_sigstop`).
+    pub petard_pid: Option<i32>,
     map: BTreeMap<i32, Task>,
 }
 
@@ -190,6 +214,7 @@ impl Tasks {
             leader,
             current: leader,
             group_killed: None,
+            petard_pid: None,
             map,
         }
     }
@@ -202,6 +227,7 @@ impl Tasks {
             leader,
             current: leader,
             group_killed: None,
+            petard_pid: None,
             map: BTreeMap::new(),
         }
     }
@@ -737,28 +763,31 @@ mod tests {
             ..Task::default()
         };
         assert_eq!(
-            held(Signal::SIGTRAP, trap(libc::SI_TKILL)).signal_on_release(&policy),
+            held(Signal::SIGTRAP, trap(libc::SI_TKILL)).signal_on_release(&policy, None),
             Some(Signal::SIGTRAP)
         );
         assert_eq!(
-            held(Signal::SIGTRAP, trap(libc::SI_KERNEL)).signal_on_release(&policy),
+            held(Signal::SIGTRAP, trap(libc::SI_KERNEL)).signal_on_release(&policy, None),
             None
         );
         let mut nopass = SignalPolicy::default();
         nopass.set(&[Signal::SIGUSR1], None, Some(false)).unwrap();
         assert_eq!(
-            held(Signal::SIGUSR1, None).signal_on_release(&policy),
+            held(Signal::SIGUSR1, None).signal_on_release(&policy, None),
             Some(Signal::SIGUSR1)
         );
-        assert_eq!(held(Signal::SIGUSR1, None).signal_on_release(&nopass), None);
+        assert_eq!(
+            held(Signal::SIGUSR1, None).signal_on_release(&nopass, None),
+            None
+        );
         // A reported stop's signal withheld by the policy is not delivered either.
         let mut t = Task::default();
         assert_eq!(t.set_pending(Signal::SIGUSR1, false), None);
-        assert_eq!(t.signal_on_release(&nopass), None);
+        assert_eq!(t.signal_on_release(&nopass, None), None);
         assert_eq!(t.take_resume_signal(), None);
         assert!(t.withheld.is_none());
         assert_eq!(t.set_pending(Signal::SIGUSR2, true), None);
-        assert_eq!(t.signal_on_release(&nopass), Some(Signal::SIGUSR2));
+        assert_eq!(t.signal_on_release(&nopass, None), Some(Signal::SIGUSR2));
         assert_eq!(t.take_resume_signal(), Some(Signal::SIGUSR2));
         // #617: a pass-through signal a step-off left in `deliver` is handed back, so
         // the reported signal is the pending one, withheld or not.
@@ -777,5 +806,60 @@ mod tests {
             ..Task::default()
         };
         assert_eq!(t.set_pending(Signal::SIGSEGV, true), None);
+    }
+
+    /// A SIGSTOP from `pid` with `si_code` `code`, as the target sees it.
+    fn stop_from(code: i32, pid: i32) -> Option<SigInfo> {
+        let mut raw = SigInfo::sent_by(libc::SIGSTOP, pid, 0).raw();
+        raw.si_code = code;
+        Some(SigInfo::from(raw))
+    }
+
+    /// #614: a SIGSTOP sent from outside the target's pid namespace reads as pid 0. With
+    /// Petard in that namespace it is someone else's, kept by `detach`; with Petard
+    /// outside it, Petard's own read as pid 0 too and pid 0 stays Petard's.
+    #[test]
+    fn a_sigstop_from_outside_the_pid_namespace_is_foreign() {
+        let own = std::process::id() as i32;
+        let other = own + 1;
+        for petard in [Some(own), None] {
+            // The attach SIGSTOP, and Petard's own `kill` and `tgkill` ones.
+            assert!(!is_foreign_sigstop(stop_from(libc::SI_KERNEL, 0), petard));
+            assert!(!is_foreign_sigstop(stop_from(libc::SI_USER, own), petard));
+            assert!(!is_foreign_sigstop(stop_from(libc::SI_TKILL, own), petard));
+            assert!(!is_foreign_sigstop(None, petard));
+            // Another process in the namespace.
+            for code in [libc::SI_USER, libc::SI_TKILL, libc::SI_QUEUE] {
+                assert!(is_foreign_sigstop(stop_from(code, other), petard));
+            }
+            // Not a SIGSTOP.
+            let usr1 = SigInfo::sent_by(libc::SIGUSR1, 0, 0);
+            assert!(!is_foreign_sigstop(Some(usr1), petard));
+        }
+        for code in [libc::SI_USER, libc::SI_TKILL, libc::SI_QUEUE] {
+            assert!(is_foreign_sigstop(stop_from(code, 0), Some(own)), "{code}");
+            assert!(!is_foreign_sigstop(stop_from(code, 0), None), "{code}");
+        }
+        // Reported or held, it goes with the detach.
+        let policy = SignalPolicy::default();
+        let reported = Task {
+            siginfo: stop_from(libc::SI_USER, 0),
+            ..Task::default()
+        };
+        assert_eq!(
+            reported.signal_on_release(&policy, Some(own)),
+            Some(Signal::SIGSTOP)
+        );
+        assert_eq!(reported.signal_on_release(&policy, None), None);
+        let held = Task {
+            held: Some(WaitStatus::Stopped(Pid::from_raw(10), Signal::SIGSTOP)),
+            held_siginfo: stop_from(libc::SI_TKILL, 0),
+            ..Task::default()
+        };
+        assert_eq!(
+            held.signal_on_release(&policy, Some(own)),
+            Some(Signal::SIGSTOP)
+        );
+        assert_eq!(held.signal_on_release(&policy, None), None);
     }
 }

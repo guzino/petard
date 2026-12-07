@@ -407,7 +407,7 @@ pub fn tool_schemas() -> Value {
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "signal": { "type": "string", "description": "As for continue, for the current thread's pending signal. Absent: signal_policy decides; \"deliver\" passes it to the target as it detaches, a pass=false one too; \"suppress\" drops it (move rip past a faulting instruction first, set_regs, or it faults again untraced and the process dies); a signal name (\"SIGTERM\") delivers that signal instead, as SI_USER from Petard's pid. The result then has signal_action. Fails when the current thread has no pending signal." }
+                    "signal": { "type": "string", "description": "As for continue, for the current thread's pending signal. Absent: signal_policy decides; \"deliver\" passes it to the target as it detaches, a pass=false one too; \"suppress\" drops it (move rip past a faulting instruction first, set_regs, or it faults again untraced and the process dies); a signal name (\"SIGTERM\") delivers that signal instead, as SI_USER from Petard's pid. At a SIGSTOP another process sent, which detach keeps, \"suppress\" drops that stop. The result then has signal_action. Fails when the current thread has no pending signal." }
                 }
             }
         },
