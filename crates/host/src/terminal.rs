@@ -136,6 +136,10 @@ async fn run_tool_with_env(
     cmd.current_dir(&cwd).kill_on_drop(true);
     env.apply_to(&mut cmd);
     hide_github_env(&mut cmd);
+    // Cargo builds land in the project's own `target/`, as they do for the structured
+    // build / test tools, so a binary built here is the one `run_binary` and the debugger
+    // see. Colour and CARGO_HOME stay as inherited: a terminal is for a person to read.
+    crate::toolchain::pin_cargo_target_dir(&mut cmd, project_root);
     let ask = if network.is_some() {
         match auth {
             Some(auth) => match crate::mount::GitAskPass::start(auth) {
@@ -1388,6 +1392,35 @@ mod tests {
             "{out}"
         );
         assert_eq!(out["timed_out"], false);
+    }
+
+    #[tokio::test]
+    async fn cargo_target_dir_is_the_projects_own_but_colour_is_inherited() {
+        let dir = scratch_dir("cargo-env");
+        let env = EnvSource::overlay(&[
+            ("CARGO_TARGET_DIR", Some("/elsewhere/target")),
+            ("CARGO_BUILD_TARGET_DIR", Some("/elsewhere/build")),
+            ("CARGO_TERM_COLOR", Some("always")),
+        ]);
+        #[cfg(windows)]
+        let command = "echo [%CARGO_TARGET_DIR%][%CARGO_BUILD_TARGET_DIR%][%CARGO_TERM_COLOR%]";
+        #[cfg(not(windows))]
+        let command = "echo \"[${CARGO_TARGET_DIR-%CARGO_TARGET_DIR%}][$CARGO_BUILD_TARGET_DIR][$CARGO_TERM_COLOR]\"";
+        let out = run_env(&env, &dir, &json!({ "command": command }), None)
+            .await
+            .unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(out["exit_code"], 0, "{out}");
+        // cmd echoes an unset variable's name back; the sh command mimics that.
+        let expected = format!(
+            "[%CARGO_TARGET_DIR%][{}][always]",
+            dir.join("target").display()
+        );
+        assert_eq!(
+            out["stdout"].as_str().unwrap_or("").trim(),
+            expected,
+            "{out}"
+        );
     }
 
     #[test]
