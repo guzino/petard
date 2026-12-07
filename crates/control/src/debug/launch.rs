@@ -219,19 +219,26 @@ impl DebugSession {
                 restore_slot_originals(slot);
             }
             let p = Pid::from_raw(pid);
-            let others: Vec<i32> = self
+            let mut others: Vec<i32> = self
                 .targets
                 .get(&pid)
                 .map(|s| s.tasks.tids().into_iter().filter(|t| *t != pid).collect())
                 .unwrap_or_default();
             // A process already exiting (parked at its `exiting` stop, #490) drops this
             // SIGKILL: its tasks only end once resumed, which `reap_killed` does. The
-            // leader's death is only reported once every traced thread is reaped.
+            // leader's death is only reported once every traced thread is reaped, the
+            // ones missing from the table included (#656): listed after the kill, which
+            // ends thread creation.
             let leader_traced = self
                 .targets
                 .get(&pid)
                 .is_some_and(|s| s.tasks.leader_traced());
             let _ = signals::kill(p, Signal::SIGKILL);
+            for tid in traced_threads(pid) {
+                if tid != pid && !others.contains(&tid) {
+                    others.push(tid);
+                }
+            }
             for tid in others {
                 reap_killed(Pid::from_raw(tid));
             }

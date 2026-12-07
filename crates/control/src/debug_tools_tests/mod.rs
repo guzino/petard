@@ -10,6 +10,7 @@
 //! - `attach`: `attach`: descendants, exited leaders, vforking workers and queued signals.
 //! - `breakpoints`: Software breakpoint placement and several breakpoints at one site.
 //! - `detach`: `detach`: held signals, late threads, watchpoints and the user's SIGSTOP.
+//! - `exec_churn`: Threads Petard was never told about: exec under thread creation.
 //! - `exec_vfork`: Breakpoints across vfork children and exec.
 //! - `exit`: Exit stops (`stop_at_exit`) and process ends with other threads stopped.
 //! - `force_return`: `force_return` across return types and ABIs.
@@ -42,6 +43,7 @@ mod addr_info;
 mod attach;
 mod breakpoints;
 mod detach;
+mod exec_churn;
 mod exec_vfork;
 mod exit;
 mod fixtures;
