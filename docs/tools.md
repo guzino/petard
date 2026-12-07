@@ -414,3 +414,7 @@ Agent-authored constraints (`author = "agent"`) and evidence. `record_test` stam
 | `region` | string | Optional label, such as a symbol or struct field |
 
 Memory guards are **advisory**: they are recorded in the IR, listed by `list_memory_guards` and shown to the human, but nothing enforces them yet (`write_memory` does not refuse writes into a `no_agent_write` range, and value rules are not checked at stops).
+
+## list_snapshots / restore_snapshot
+
+`snapshot_sandbox` archives the IR and the project tree. `restore_snapshot` restores the IR only: it never writes files on disk and never revives a live debuggee, and it refuses while a target is attached (`detach` or `reset` first). With multi-agent on, only the coordinator gets it. Restoring the workspace from a snapshot is the human-only HTTP route `POST /api/snapshots/:id/restore` ([host-surface-api.md](host-surface-api.md)).

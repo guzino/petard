@@ -411,6 +411,7 @@ MCP `project` freezes the active session's working tree as the next `proposed` r
 
 **Human-only accountability invariants:**
 - `POST /api/review/approve`, `POST /api/review/reject`, `DELETE /api/constraints/:id`, and `POST /api/snapshots/:id/restore` are **HTTP-only** and are never exposed as MCP tools to the agent.
+- MCP `restore_snapshot` is the deliberate exception for IR: it restores the snapshot's IR only and never writes the workspace, refuses while a live target is attached, and is offered to the coordinator only (debugger workers never get it). Restoring files on disk stays the human HTTP route above.
 - Optional `project` MCP args (`summary`, `rationale`, `confidence`, `confidence_note`, `evidence_node_ids`) cannot advance status past `proposed`.
 - HTTP `POST /api/constraints` records `author = "human"`; MCP `apply_constraint` stays `author = "agent"`.
 - All routes remain loopback-only (`127.0.0.1:7410` / `127.0.0.1:7420`).
