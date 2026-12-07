@@ -984,7 +984,7 @@ fn with_identified_dwarf<T>(
 /// How long after its last change a file read at `started` must have been left alone for
 /// its mtime and ctime to tell its bytes apart. The kernel stamps files from a coarse
 /// clock (one jiffy, up to 10 ms), so a write in the same tick as the last change keeps
-/// both stamps; whole-second stamps (no nanoseconds) get a 2 s margin.
+/// both stamps; a whole-second stamp (no nanoseconds) gets a 2 s margin.
 const SETTLE_FINE: std::time::Duration = std::time::Duration::from_millis(30);
 const SETTLE_WHOLE_SECONDS: std::time::Duration = std::time::Duration::from_secs(2);
 
@@ -992,25 +992,29 @@ const SETTLE_WHOLE_SECONDS: std::time::Duration = std::time::Duration::from_secs
 /// during the read could not have kept its timestamps (#629). A file changed just before,
 /// or stamped in the future, is read but what is derived from it is not cached.
 fn settled(meta: &fs::Metadata, started: SystemTime) -> bool {
-    let stamp = |secs: i64, nsec: i64| {
-        let secs = u64::try_from(secs).ok()?;
-        let nsec = u32::try_from(nsec).ok()?;
-        SystemTime::UNIX_EPOCH.checked_add(std::time::Duration::new(secs, nsec))
-    };
-    let margin = if meta.mtime_nsec() == 0 && meta.ctime_nsec() == 0 {
+    [
+        (meta.mtime(), meta.mtime_nsec()),
+        (meta.ctime(), meta.ctime_nsec()),
+    ]
+    .into_iter()
+    .all(|(secs, nsec)| stamp_settled(secs, nsec, started))
+}
+
+/// Whether one timestamp (`secs`, `nsec`) is far enough before `started`. Each stamp gets
+/// its own margin, since a filesystem can keep them at different precisions (vfat: 2 s
+/// mtime, 10 ms ctime).
+fn stamp_settled(secs: i64, nsec: i64, started: SystemTime) -> bool {
+    let margin = if nsec == 0 {
         SETTLE_WHOLE_SECONDS
     } else {
         SETTLE_FINE
     };
-    [
-        stamp(meta.mtime(), meta.mtime_nsec()),
-        stamp(meta.ctime(), meta.ctime_nsec()),
-    ]
-    .into_iter()
-    .all(|t| {
-        t.and_then(|t| t.checked_add(margin))
-            .is_some_and(|t| t <= started)
-    })
+    u64::try_from(secs)
+        .ok()
+        .zip(u32::try_from(nsec).ok())
+        .and_then(|(s, n)| SystemTime::UNIX_EPOCH.checked_add(std::time::Duration::new(s, n)))
+        .and_then(|t| t.checked_add(margin))
+        .is_some_and(|t| t <= started)
 }
 
 /// The decompressed DWARF of `path`, or why there is none to read.
@@ -4049,10 +4053,14 @@ int main(int argc, char **) {
     /// What `step` returns, from a run during which no index left the cache to make room:
     /// tests running in parallel may fill its 4 files at any time (#629).
     fn without_evictions<T>(mut step: impl FnMut() -> T) -> T {
+        let evictions = || {
+            DEFINITION_INDEXES.evictions.load(Ordering::Relaxed)
+                + TYPE_UNIT_INDEXES.evictions.load(Ordering::Relaxed)
+        };
         for _ in 0..50 {
-            let before = DEFINITION_INDEXES.evictions.load(Ordering::Relaxed);
+            let before = evictions();
             let out = step();
-            if DEFINITION_INDEXES.evictions.load(Ordering::Relaxed) == before {
+            if evictions() == before {
                 return out;
             }
         }
@@ -4092,6 +4100,62 @@ int main(int argc, char **) {
             .unwrap();
         let meta = fs::metadata(&path).unwrap();
         assert!(!settled(&meta, now + std::time::Duration::from_secs(3)));
+    }
+
+    /// A DWARF 2 member location block is read only when it is a lone
+    /// `DW_OP_plus_uconst` (#638).
+    #[test]
+    fn member_location_blocks_are_a_lone_plus_uconst() {
+        let encoding = gimli::Encoding {
+            address_size: 8,
+            format: gimli::Format::Dwarf32,
+            version: 2,
+        };
+        let read = |bytes: &[u8]| {
+            lone_plus_uconst(
+                gimli::EndianSlice::new(bytes, gimli::RunTimeEndian::Little),
+                encoding,
+            )
+        };
+        assert_eq!(read(&[0x23, 0x10]), Some(16));
+        assert_eq!(read(&[0x23, 0x80, 0x01]), Some(128));
+        assert_eq!(read(&[0x23, 0x10, 0x06]), None, "plus_uconst then deref");
+        assert_eq!(read(&[0x10, 0x05]), None, "constu");
+        assert_eq!(read(&[]), None);
+    }
+
+    /// Each timestamp gets its own margin: on vfat (2 s mtime, 10 ms ctime) the
+    /// whole-second mtime keeps the file unsettled for 2 s even though the ctime has
+    /// nanoseconds (#633).
+    #[test]
+    fn each_timestamp_gets_its_own_settle_margin() {
+        let at = |secs: u64, ms: u64| {
+            SystemTime::UNIX_EPOCH
+                + std::time::Duration::from_secs(secs)
+                + std::time::Duration::from_millis(ms)
+        };
+        let both = |m: (i64, i64), c: (i64, i64), started| {
+            [m, c]
+                .into_iter()
+                .all(|(secs, nsec)| stamp_settled(secs, nsec, started))
+        };
+        let (whole, fine) = ((1000, 0), (1000, 500_000_000));
+        // A fine stamp: settled 30 ms after it.
+        assert!(!stamp_settled(fine.0, fine.1, at(1000, 510)));
+        assert!(stamp_settled(fine.0, fine.1, at(1000, 540)));
+        // A whole-second stamp: settled 2 s after it.
+        assert!(!stamp_settled(whole.0, whole.1, at(1000, 600)));
+        assert!(!stamp_settled(whole.0, whole.1, at(1001, 990)));
+        assert!(stamp_settled(whole.0, whole.1, at(1002, 0)));
+        // Mixed precisions: the coarse mtime still needs its 2 s, either way round.
+        assert!(!both(whole, fine, at(1000, 600)));
+        assert!(!both(fine, whole, at(1000, 600)));
+        assert!(!both(whole, fine, at(1001, 500)));
+        assert!(both(whole, fine, at(1002, 0)));
+        assert!(both(fine, fine, at(1000, 600)));
+        // Stamps before the epoch or with nanoseconds out of range are never settled.
+        assert!(!stamp_settled(-1, 0, at(5000, 0)));
+        assert!(!stamp_settled(1000, -1, at(5000, 0)));
     }
 
     /// Needs g++ (clang++ too when installed). `Big` is only declared in main.cpp's unit
@@ -4220,7 +4284,7 @@ int main(int argc, char **) {
             assert_eq!((name.as_str(), size), ("Outer", Some(56)), "{run}");
             let got: Vec<(&str, u64)> = members
                 .iter()
-                .map(|m| (m.name.as_str(), m.offset))
+                .map(|m| (m.name.as_str(), m.offset.unwrap()))
                 .collect();
             assert_eq!(
                 got,
@@ -4266,16 +4330,216 @@ int main(int argc, char **) {
                     let (unit, to) = type_unit(dwarf, gimli::DebugTypeSignature(*sig)).unwrap();
                     assert_eq!((unit.header.offset().0, to), (at.unit, at.type_offset));
                 }
-                Ok(Some(units.len()))
+                Ok(Some(units.keys().copied().collect::<Vec<_>>()))
             })
-            .unwrap();
-            assert!(checked.is_some_and(|n| n >= 3), "{run}: {checked:?}");
-            let kept = TYPE_UNIT_INDEXES.of_path(&path);
+            .unwrap()
+            .unwrap_or_default();
+            assert!(checked.len() >= 3, "{run}: {checked:?}");
+            // Looking a signature up through the settled file keeps its index, which the
+            // next lookup reuses...
+            let found = |sig: u64| {
+                with_dwarf(&path, |d| {
+                    Ok(type_unit(d, gimli::DebugTypeSignature(sig)).map(|_| ()))
+                })
+                .unwrap()
+                .is_some()
+            };
+            let (kept, reused) = without_evictions(|| {
+                assert!(found(checked[0]), "{run}");
+                let kept = TYPE_UNIT_INDEXES.of_path(&path);
+                assert!(found(checked[0]), "{run}");
+                (kept, TYPE_UNIT_INDEXES.of_path(&path))
+            });
             assert!(
-                kept.len() <= 1 && kept.iter().all(|(_, i)| i.units.is_some()),
-                "{run}"
+                kept.len() == 1
+                    && reused.len() == 1
+                    && Arc::ptr_eq(&kept[0].1, &reused[0].1)
+                    && kept[0]
+                        .1
+                        .units
+                        .as_ref()
+                        .is_some_and(|u| u.len() == checked.len()),
+                "{run}: the type unit index was not kept"
+            );
+            // ...and is replaced when the binary is rebuilt at the same path.
+            fs::write(
+                dir.join("t.cpp"),
+                src.replace("long x; long y;", "long x; long y; long z;"),
+            )
+            .unwrap();
+            compile(&dir, cc, &args);
+            wait_settled(&prog);
+            let (_, size, _) = type_layout(&path, "Pt", 0).unwrap();
+            assert_eq!(size, Some(24), "{run}: the rebuilt binary was not read");
+            let sig = with_dwarf(&path, |d| {
+                Ok(TypeUnitIndex::build(d)
+                    .units
+                    .and_then(|u| u.keys().next().copied()))
+            })
+            .unwrap()
+            .unwrap();
+            let rebuilt = without_evictions(|| {
+                assert!(found(sig), "{run}");
+                TYPE_UNIT_INDEXES.of_path(&path)
+            });
+            assert!(
+                rebuilt.len() == 1
+                    && rebuilt[0].0 != kept[0].0
+                    && !Arc::ptr_eq(&rebuilt[0].1, &kept[0].1)
+                    && rebuilt[0]
+                        .1
+                        .units
+                        .as_ref()
+                        .is_some_and(|u| u.contains_key(&sig)),
+                "{run}: the old type unit index was kept"
             );
         }
+    }
+
+    /// Needs g++ (clang++ too when installed). Bitfield positions come out the same from
+    /// DWARF 5's `DW_AT_data_bit_offset` (gcc) and from the older MSB-relative
+    /// `DW_AT_bit_offset` (gcc's DWARF 4, clang at 4 and 5), and match where the program
+    /// itself finds each field's bits by setting it and dumping the struct (#633).
+    #[test]
+    fn bitfield_offsets_match_the_program() {
+        let src = r#"#include <cstddef>
+#include <cstdio>
+#include <cstring>
+struct BF {
+  unsigned a : 3; unsigned b : 5; unsigned c : 7;   // one storage unit
+  int s : 4;                                        // signed
+  char ch;
+  unsigned short after : 3; signed char sc : 2;     // after a char
+  long long wide : 40; long long rest : 24;
+};
+struct __attribute__((packed)) Straddle {
+  char ch;
+  unsigned x : 20; unsigned y : 20;                 // y straddles x's int
+  int z : 7; long long q : 33;
+};
+enum E { E0, E15 = 15 }; enum E8 : unsigned char { G0 };
+struct T2 { char pad; E e : 3; E f : 4; E8 g : 3; };    // enums past a char
+BF g_bf; Straddle g_st; T2 g_t2;
+template <class T, class F> void pos(const char *ty, const char *name, F set) {
+  T t; memset(&t, 0, sizeof t); set(t);
+  unsigned char *p = (unsigned char *)&t; int lo = -1, hi = -1;
+  for (int i = 0; i < (int)sizeof t * 8; i++)
+    if (p[i / 8] >> (i % 8) & 1) { if (lo < 0) lo = i; hi = i; }
+  printf("%s %s %d %d\n", ty, name, lo, hi - lo + 1);
+}
+#define P(T, f) pos<T>(#T, #f, [](T &t) { t.f = -1; })
+int main() {
+  P(BF, a); P(BF, b); P(BF, c); P(BF, s); P(BF, after); P(BF, sc); P(BF, wide); P(BF, rest);
+  P(Straddle, x); P(Straddle, y); P(Straddle, z); P(Straddle, q);
+  pos<T2>("T2", "e", [](T2 &t) { t.e = (E)7; });
+  pos<T2>("T2", "f", [](T2 &t) { t.f = (E)15; });
+  pos<T2>("T2", "g", [](T2 &t) { t.g = (E8)7; });
+  printf("T2 pad 0 8\nT2 size %d 0\n", (int)sizeof(T2));
+  printf("BF ch %d 8\nStraddle ch %d 8\n", (int)offsetof(BF, ch) * 8, (int)offsetof(Straddle, ch) * 8);
+  printf("BF size %d 0\nStraddle size %d 0\n", (int)sizeof(BF), (int)sizeof(Straddle));
+  return 0;
+}
+"#;
+        let mut runs = vec![
+            ("g++", "-gdwarf-2"),
+            ("g++", "-gdwarf-4"),
+            ("g++", "-gdwarf-5"),
+        ];
+        if std::process::Command::new("clang++")
+            .arg("--version")
+            .output()
+            .is_ok_and(|o| o.status.success())
+        {
+            runs.push(("clang++", "-gdwarf-2"));
+            runs.push(("clang++", "-gdwarf-4"));
+            runs.push(("clang++", "-gdwarf-5"));
+        }
+        for (cc, version) in runs {
+            let run = format!("{cc} {version}");
+            let dir = crate::review::test_support::scratch(&format!("633-bf-{cc}{version}"));
+            fs::write(dir.join("bf.cpp"), src).unwrap();
+            compile(
+                &dir,
+                cc,
+                &["-O0", "-g", version, "-w", "bf.cpp", "-o", "bf"],
+            );
+            let prog = dir.join("bf");
+            let out = std::process::Command::new(&prog).output().unwrap();
+            assert!(out.status.success(), "{run}");
+            // (type, field) -> (first bit, bits) as the program laid them out.
+            let truth: HashMap<(String, String), (u64, u64)> = String::from_utf8(out.stdout)
+                .unwrap()
+                .lines()
+                .map(|l| {
+                    let f: Vec<&str> = l.split(' ').collect();
+                    (
+                        (f[0].to_string(), f[1].to_string()),
+                        (f[2].parse().unwrap(), f[3].parse().unwrap()),
+                    )
+                })
+                .collect();
+            eprintln!("{run}: {truth:?}");
+            let path = prog.to_str().unwrap();
+            for (ty, fields) in [
+                (
+                    "BF",
+                    &["a", "b", "c", "s", "ch", "after", "sc", "wide", "rest"][..],
+                ),
+                ("Straddle", &["ch", "x", "y", "z", "q"][..]),
+                ("T2", &["pad", "e", "f", "g"][..]),
+            ] {
+                let (_, size, members) = type_layout(path, ty, 0).unwrap();
+                let key = |f: &str| (ty.to_string(), f.to_string());
+                assert_eq!(size, Some(truth[&key("size")].0), "{run} {ty}");
+                let got: Vec<&str> = members.iter().map(|m| m.name.as_str()).collect();
+                assert_eq!(got, fields, "{run} {ty}");
+                for m in &members {
+                    let (lo, bits) = truth[&key(&m.name)];
+                    let at = format!("{run} {ty}.{}: {m:?}", m.name);
+                    assert_eq!(m.offset, Some(lo / 8), "{at}");
+                    if ["ch", "pad"].contains(&m.name.as_str()) {
+                        assert_eq!((m.bit_size, m.bit_offset), (None, None), "{at}");
+                        continue;
+                    }
+                    assert_eq!((m.bit_size, m.bit_offset), (Some(bits), Some(lo)), "{at}");
+                    if ty == "T2" {
+                        continue; // enums: their encoding is not under test
+                    }
+                    let signed = ["s", "sc", "wide", "rest", "z", "q"].contains(&m.name.as_str());
+                    let kind = if signed {
+                        ScalarKind::Signed
+                    } else {
+                        ScalarKind::Unsigned
+                    };
+                    assert_eq!(m.kind, Some(kind), "{at}");
+                }
+            }
+            // Nested: a bitfield struct inside another is placed from the outer start.
+            let wrapped = wrapped_straddle(&dir, cc, version);
+            let y = wrapped.iter().find(|m| m.name == "st.y").expect("st.y");
+            let (lo, bits) = truth[&("Straddle".to_string(), "y".to_string())];
+            assert_eq!(
+                (y.offset, y.bit_offset, y.bit_size),
+                (Some(8 + lo / 8), Some(64 + lo), Some(bits)),
+                "{run}: {wrapped:?}"
+            );
+        }
+    }
+
+    /// The members of `Wrap` (a long, then the bitfield test's `Straddle` at byte 8),
+    /// expanded one level.
+    fn wrapped_straddle(dir: &Path, cc: &str, version: &str) -> Vec<Member> {
+        fs::write(
+            dir.join("w.cpp"),
+            "struct __attribute__((packed)) Straddle { char ch; unsigned x : 20; \
+             unsigned y : 20; int z : 7; long long q : 33; };\n\
+             struct Wrap { long l; Straddle st; } g_w;\nint main() { return 0; }\n",
+        )
+        .unwrap();
+        compile(dir, cc, &["-O0", "-g", version, "w.cpp", "-o", "w"]);
+        type_layout(dir.join("w").to_str().unwrap(), "Wrap", 1)
+            .unwrap()
+            .2
     }
 }
 
@@ -4283,7 +4547,9 @@ int main(int argc, char **) {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Member {
     pub name: String,
-    pub offset: u64,
+    /// Bytes from the start of the outermost struct; `None` when DWARF placed the member
+    /// with a location expression Petard does not evaluate.
+    pub offset: Option<u64>,
     pub size: Option<u64>,
     pub type_name: String,
     pub bit_size: Option<u64>,
@@ -4437,7 +4703,7 @@ fn find_type_layout_in<'a>(
             .and_then(|v| v.udata_value());
         let resolved = die_name(dwarf, u, &die).unwrap_or_else(|| name.to_string());
         let mut members = Vec::new();
-        collect_members(dwarf, u, offset, "", 0, depth, &mut members)?;
+        collect_members(dwarf, u, offset, "", Some(0), depth, &mut members)?;
         return Ok(Some((resolved, size, members)));
     }
     Ok(None)
@@ -4474,8 +4740,84 @@ fn layout_target<'a>(
 
 type Reader<'a> = gimli::EndianSlice<'a, gimli::RunTimeEndian>;
 
+/// `DW_AT_data_member_location` of `m` in bytes: a constant, or the block holding a lone
+/// `DW_OP_plus_uconst N` that gcc and clang write at DWARF 2 (#638). An absent location
+/// (union members, DWARF 5 bitfields) is 0; any other expression is unknown (`None`).
+fn member_location(
+    m: &gimli::DebuggingInformationEntry<Reader<'_>>,
+    encoding: gimli::Encoding,
+) -> Option<u64> {
+    let Some(attr) = m.attr(gimli::DW_AT_data_member_location) else {
+        return Some(0);
+    };
+    match attr.value() {
+        gimli::AttributeValue::Exprloc(expr) => lone_plus_uconst(expr.0, encoding),
+        gimli::AttributeValue::Block(block) => lone_plus_uconst(block, encoding),
+        v => v.udata_value(),
+    }
+}
+
+/// `N` when `ops` is exactly `DW_OP_plus_uconst N`.
+fn lone_plus_uconst(mut ops: Reader<'_>, encoding: gimli::Encoding) -> Option<u64> {
+    match gimli::Operation::parse(&mut ops, encoding).ok()? {
+        gimli::Operation::PlusConstant { value } if ops.is_empty() => Some(value),
+        _ => None,
+    }
+}
+
+/// The bit offset of a `bits`-wide bitfield member from the start of its struct (#633):
+/// `DW_AT_data_bit_offset` (DWARF 5 gcc), or the DWARF 2/3 `DW_AT_bit_offset` that gcc's
+/// DWARF 4 and clang (tuned for gdb) still write. That one counts from the most
+/// significant bit of a storage unit of `DW_AT_byte_size` bytes (else the member type's
+/// `type_size`) at `location`, so on a little-endian target the field starts
+/// `storage bits - bit_offset - bits` above the unit. It is negative for a field
+/// straddling the unit's end (packed structs), which still gives the right position.
+/// `None` when the unit's `location` is unknown, and on a big-endian target, whose bit
+/// numbering this does not model.
+fn data_bit_offset(
+    m: &gimli::DebuggingInformationEntry<Reader<'_>>,
+    little_endian: bool,
+    location: Option<u64>,
+    type_size: Option<u64>,
+    bits: u64,
+) -> Option<u64> {
+    if !little_endian {
+        return None;
+    }
+    if let Some(at) = m
+        .attr_value(gimli::DW_AT_data_bit_offset)
+        .and_then(|v| v.udata_value())
+    {
+        return Some(at);
+    }
+    let storage = m
+        .attr_value(gimli::DW_AT_byte_size)
+        .and_then(|v| v.udata_value())
+        .or(type_size)?;
+    // clang writes a negative offset in a fixed-size form (`DW_FORM_data8`, 2^64 - 16);
+    // a value past the storage unit can only be one, so it is read as signed at the
+    // form's width (the raw form: gimli's `value` widens it to `Udata`).
+    use gimli::AttributeValue as A;
+    let from_msb = match m.attr(gimli::DW_AT_bit_offset)?.raw_value() {
+        A::Sdata(v) => v,
+        A::Udata(v) => i64::try_from(v).ok()?,
+        v if v.udata_value()? < storage.saturating_mul(8) => {
+            i64::try_from(v.udata_value()?).ok()?
+        }
+        A::Data1(v) => i64::from(v as i8),
+        A::Data2(v) => i64::from(v as i16),
+        A::Data4(v) => i64::from(v as i32),
+        A::Data8(v) => v as i64,
+        _ => return None,
+    };
+    let at = i128::from(location?) * 8 + i128::from(storage) * 8
+        - i128::from(from_msb)
+        - i128::from(bits);
+    u64::try_from(at).ok()
+}
+
 /// Members of the struct/union at `offset`, named `prefix` + name and placed `base` bytes
-/// into the outermost struct; nested aggregates are expanded `depth` more levels. Member
+/// into the outermost struct (`None`: unknown); nested aggregates are expanded `depth` more levels. Member
 /// types are followed into other units and type units (`DW_FORM_ref_sig8`, gcc's DWARF 4
 /// with -fdebug-types-section).
 fn collect_members<'a>(
@@ -4483,10 +4825,12 @@ fn collect_members<'a>(
     unit: &gimli::Unit<Reader<'a>>,
     offset: gimli::UnitOffset,
     prefix: &str,
-    base: u64,
+    base: Option<u64>,
     depth: usize,
     out: &mut Vec<Member>,
 ) -> Result<()> {
+    use gimli::{Reader as _, Section as _};
+    let little_endian = dwarf.debug_info.reader().endian() == gimli::RunTimeEndian::Little;
     let mut tree = unit.entries_tree(Some(offset))?;
     let root = tree.root()?;
     let mut children = root.children();
@@ -4495,14 +4839,7 @@ fn collect_members<'a>(
         if m.tag() != gimli::DW_TAG_member {
             continue;
         }
-        let bit_offset = m
-            .attr_value(gimli::DW_AT_data_bit_offset)
-            .and_then(|v| v.udata_value());
-        let rel = m
-            .attr_value(gimli::DW_AT_data_member_location)
-            .and_then(|v| v.udata_value())
-            .or(bit_offset.map(|b| b / 8))
-            .unwrap_or(0);
+        let location = member_location(m, unit.encoding());
         let type_ref = m
             .attr_value(gimli::DW_AT_type)
             .and_then(|v| resolve_ref(dwarf, unit, v));
@@ -4518,6 +4855,11 @@ fn collect_members<'a>(
         let bit_size = m
             .attr_value(gimli::DW_AT_bit_size)
             .and_then(|v| v.udata_value());
+        let bit_offset =
+            bit_size.and_then(|bits| data_bit_offset(m, little_endian, location, msize, bits));
+        // A bitfield sits at the byte holding its first bit, whichever DWARF placed it.
+        let rel = bit_offset.map(|b| b / 8).or(location);
+        let at = base.zip(rel).map(|(b, r)| b + r);
         let nested = type_ref
             .filter(|_| bit_size.is_none())
             .and_then(|(other, o)| match other {
@@ -4531,30 +4873,22 @@ fn collect_members<'a>(
         // An anonymous struct/union: C reads its fields as the outer struct's own.
         if own.is_none() {
             if let Some((u, inner)) = nested {
-                collect_members(dwarf, u, inner, prefix, base + rel, depth, out)?;
+                collect_members(dwarf, u, inner, prefix, at, depth, out)?;
                 continue;
             }
         }
         let name = format!("{prefix}{}", own.as_deref().unwrap_or("<anon>"));
         out.push(Member {
             name: name.clone(),
-            offset: base + rel,
+            offset: at,
             size: msize,
             type_name,
             bit_size,
-            bit_offset: bit_offset.map(|b| b + base * 8),
+            bit_offset: bit_offset.zip(base).map(|(b, base)| b + base * 8),
             kind,
         });
         if let (Some((u, inner)), true) = (nested, depth > 0) {
-            collect_members(
-                dwarf,
-                u,
-                inner,
-                &format!("{name}."),
-                base + rel,
-                depth - 1,
-                out,
-            )?;
+            collect_members(dwarf, u, inner, &format!("{name}."), at, depth - 1, out)?;
         }
     }
     Ok(())
