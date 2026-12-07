@@ -446,6 +446,41 @@ async fn hw_and_sw_breakpoint_after_a_watched_store_count_once_each() {
     }
 }
 
+/// Three hardware breakpoints on the `ret` after a watched store, the lowest with a
+/// false condition (#646, #652): the watch trap takes every id's hit, so each pass is
+/// one watch stop listing the two stopping ids in `also_hit`, and every id, the
+/// false-condition one too, counts exactly one hit per pass.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn hw_breakpoints_after_a_watched_store_each_count_once() {
+    let _serial = crate::tracer::TEST_SERIAL.lock().await;
+    let cond = json!({ "condition": "rdi == 100" });
+    let (state, store16, (w, cond)) =
+        watch_and_hw_on_ret("debug-652-watch-hw-ids", "process", false, cond).await;
+    let mut plain = Vec::new();
+    for _ in 0..2 {
+        let hw = json!({ "addr": store16 + MOVAPS_LEN, "kind": "hardware" });
+        plain.push(set_breakpoint_id(&state, hw).await);
+    }
+    for n in 1..=6u64 {
+        let stop = cont(&state).await;
+        let r = &stop["stop_reason"];
+        assert_eq!(r["kind"], "watchpoint", "pass {n}: {stop}");
+        assert_eq!(r["breakpoint_id"], w, "pass {n}: {stop}");
+        assert_eq!(r["also_hit"], json!(plain), "pass {n}: {stop}");
+        assert_wide_detail(&r["watch"], (w, 0), n, store16, "multi hw");
+        let rip = tool(&state, "get_regs", json!({})).await["regs"]["rip"].as_u64();
+        assert_eq!(rip, Some(store16 + MOVAPS_LEN), "pass {n}: {stop}");
+        assert_eq!(hits_of(&state, (w, cond)).await, (n, n), "pass {n}");
+        assert_eq!(
+            hits_of(&state, (plain[0], plain[1])).await,
+            (n, n),
+            "pass {n}"
+        );
+    }
+    let rest = wide_stops_to_exit(&state, (w, cond), 0).await;
+    assert!(rest.is_empty(), "{rest:?}");
+}
+
 /// A `step` off a breakpoint on the store onto a hardware breakpoint on the `ret`
 /// (#607 with #596 and #598): the single-step trap names the watch alone (DR6.BS and
 /// its B<n>, no RF), so the step reports the watchpoint and the hardware breakpoint

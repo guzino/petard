@@ -293,6 +293,74 @@ async fn step_onto_hardware_and_software_breakpoint_is_one_hit() {
     }
 }
 
+/// The hit counts of `ids` and the number of `log`'s hit_log rows.
+async fn counts_and_log_rows(state: &Arc<Mutex<AppState>>, ids: &[u64], log: u64) -> Vec<u64> {
+    let mut counts = Vec::new();
+    for &id in ids {
+        counts.push(hits_of(state, (id, id)).await.0);
+    }
+    let rows = tool(state, "hit_log", json!({ "breakpoint_id": log })).await;
+    counts.push(rows["rows"].as_array().map_or(0, |r| r.len() as u64));
+    counts
+}
+
+/// Three hardware ids on `tick` (a false condition, the lowest; a plain one; a `log`
+/// one) and a software breakpoint there (#646, #652): a step landing on the site is one
+/// hit of every id, reported as `continue` reports the site (the plain hardware id,
+/// the software one in `also_hit`), and the log id writes one row per hit.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn step_onto_several_hw_ids_and_a_sw_breakpoint_is_one_hit() {
+    let _serial = crate::tracer::TEST_SERIAL.lock().await;
+    let (state, _root) =
+        pthread_state("debug-652-step-onto-hw-ids", "ticker", TICKER_FIXTURE).await;
+    tool(&state, "launch", json!({ "binary": "ticker" })).await;
+    let tick = symbol_addr(&state, "tick").await;
+    let mut ids = Vec::new();
+    for extra in [
+        json!({ "kind": "hardware", "condition": "rdi == 100" }),
+        json!({ "kind": "hardware" }),
+        json!({ "kind": "hardware", "action": "log" }),
+        json!({}),
+    ] {
+        let mut args = json!({ "addr": tick });
+        for (k, v) in extra.as_object().into_iter().flatten() {
+            args[k] = v.clone();
+        }
+        let bp = tool(&state, "set_breakpoint", args).await;
+        ids.push(bp["id"].as_u64().unwrap_or_else(|| panic!("{bp}")));
+    }
+    let (plain, log, sw) = (ids[1], ids[2], ids[3]);
+    let assert_site_stop = |stop: &Value, ctx: &str| {
+        let r = &stop["stop_reason"];
+        assert_eq!(r["kind"], "hardware_breakpoint", "{ctx}: {stop}");
+        assert_eq!(r["breakpoint_id"], plain, "{ctx}: {stop}");
+        assert_eq!(r["also_hit"], json!([sw]), "{ctx}: {stop}");
+    };
+    let first = cont(&state).await;
+    assert_site_stop(&first, "first");
+    assert_eq!(counts_and_log_rows(&state, &ids, log).await, [1; 5]);
+    let landed = step_back_onto(&state, tick).await;
+    assert_site_stop(&landed, "landing");
+    assert_eq!(counts_and_log_rows(&state, &ids, log).await, [2; 5]);
+    leave_landing(&state, tick, true).await;
+    assert_eq!(counts_and_log_rows(&state, &ids, log).await, [2; 5]);
+    for n in 3..=6u64 {
+        let stop = cont(&state).await;
+        assert_site_stop(&stop, &format!("call {n}"));
+        let regs = tool(&state, "get_regs", json!({})).await;
+        assert_eq!(regs["regs"]["rip"].as_u64(), Some(tick), "{stop}");
+        assert_eq!(
+            counts_and_log_rows(&state, &ids, log).await,
+            [n; 5],
+            "call {n}"
+        );
+    }
+    let exit = cont_to_exit(&state).await;
+    assert_eq!(exit["stop_reason"]["kind"], "exited", "{exit}");
+    let out = tool(&state, "read_output", json!({})).await;
+    assert_eq!(out["stdout"]["text"], "ticks=21\n", "{out}");
+}
+
 /// A step that lands on a site whose ids would not stop there (#596): a false
 /// condition and a `log` action. The hit is counted and logged, the step is reported
 /// as a plain step (with `logged`), and the next `step` runs `push rbp` once.
