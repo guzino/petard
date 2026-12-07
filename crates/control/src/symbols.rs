@@ -1007,7 +1007,10 @@ fn settled(meta: &fs::Metadata, started: SystemTime) -> bool {
         stamp(meta.ctime(), meta.ctime_nsec()),
     ]
     .into_iter()
-    .all(|t| t.and_then(|t| t.checked_add(margin)).is_some_and(|t| t <= started))
+    .all(|t| {
+        t.and_then(|t| t.checked_add(margin))
+            .is_some_and(|t| t <= started)
+    })
 }
 
 /// The decompressed DWARF of `path`, or why there is none to read.
@@ -4141,7 +4144,11 @@ int main(int argc, char **) {
             assert!(ty.is_some_and(|t| t.0 == "struct Big"), "{cc}");
             assert_eq!(passing, CallPassing::Value, "{cc}");
             assert_eq!(built.len(), 1, "{cc}: no index was built");
-            assert!(built[0].1.definitions.as_ref().is_some_and(|d| !d.is_empty()));
+            assert!(built[0]
+                .1
+                .definitions
+                .as_ref()
+                .is_some_and(|d| !d.is_empty()));
             let (built, again, reused) = without_evictions(|| {
                 let built = indexes_of(&path);
                 let (_, again) = return_passing(&path, pc).unwrap();
@@ -4196,15 +4203,25 @@ int main(int argc, char **) {
             let run = format!("{cc} {version}");
             let dir = crate::review::test_support::scratch(&format!("629-tu-{cc}{version}"));
             fs::write(dir.join("t.cpp"), src).unwrap();
-            let args = ["-O0", "-g", version, "-fdebug-types-section", "t.cpp", "-o", "t"];
+            let args = [
+                "-O0",
+                "-g",
+                version,
+                "-fdebug-types-section",
+                "t.cpp",
+                "-o",
+                "t",
+            ];
             compile(&dir, cc, &args);
             let prog = dir.join("t");
             let path = prog.to_str().unwrap().to_string();
             wait_settled(&prog);
             let (name, size, members) = type_layout(&path, "Outer", 1).unwrap();
             assert_eq!((name.as_str(), size), ("Outer", Some(56)), "{run}");
-            let got: Vec<(&str, u64)> =
-                members.iter().map(|m| (m.name.as_str(), m.offset)).collect();
+            let got: Vec<(&str, u64)> = members
+                .iter()
+                .map(|m| (m.name.as_str(), m.offset))
+                .collect();
             assert_eq!(
                 got,
                 [
@@ -4222,9 +4239,15 @@ int main(int argc, char **) {
                 "{run}: {members:?}"
             );
             let p = &members[0];
-            assert_eq!((p.type_name.as_str(), p.size), ("struct Pt", Some(16)), "{run}");
+            assert_eq!(
+                (p.type_name.as_str(), p.size),
+                ("struct Pt", Some(16)),
+                "{run}"
+            );
             assert!(
-                members.iter().all(|m| m.type_name != "?" && m.size.is_some()),
+                members
+                    .iter()
+                    .all(|m| m.type_name != "?" && m.size.is_some()),
                 "{run}: {members:?}"
             );
             assert_eq!(members[1].kind, Some(ScalarKind::Signed), "{run}");
@@ -4502,7 +4525,9 @@ fn collect_members<'a>(
                 Some(other) => aggregate_of(dwarf, &other, o, 0)
                     .map(|(further, at)| (Some(further.unwrap_or(other)), at)),
             });
-        let nested = nested.as_ref().map(|(other, at)| (other.as_ref().unwrap_or(unit), *at));
+        let nested = nested
+            .as_ref()
+            .map(|(other, at)| (other.as_ref().unwrap_or(unit), *at));
         // An anonymous struct/union: C reads its fields as the outer struct's own.
         if own.is_none() {
             if let Some((u, inner)) = nested {
