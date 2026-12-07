@@ -472,10 +472,10 @@ async fn continue_with_a_timeout_returns_under_thread_churn() {
         worst = (worst.0.max(elapsed), worst.1.max(threads));
         assert_eq!(stop["stop_reason"]["kind"], "timeout", "cycle {cycle}");
         assert!(
-            elapsed < std::time::Duration::from_secs(8),
+            elapsed < std::time::Duration::from_secs(1),
             "cycle {cycle}: {elapsed:?}, {threads} threads"
         );
-        assert!(threads < 2000, "cycle {cycle}: {threads} threads");
+        assert!(threads < 500, "cycle {cycle}: {threads} threads");
     }
     eprintln!("churn: worst {:?}, at most {} threads", worst.0, worst.1);
     bounded(&state, "detach", json!({}), pid).await;

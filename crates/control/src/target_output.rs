@@ -11,6 +11,7 @@ use serde_json::{json, Value};
 use std::fs::File;
 use std::io::{ErrorKind, Read};
 use std::os::fd::{AsRawFd, OwnedFd};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::Duration;
 
@@ -27,6 +28,9 @@ struct Stream {
     /// `total` at the last report.
     reported: u64,
     closed: bool,
+    /// The target has exited: nothing will complete a character it left unfinished,
+    /// though a child of it may keep the pipe open (#656).
+    writer_gone: bool,
 }
 
 impl Stream {
@@ -51,9 +55,10 @@ impl Stream {
 
     /// Output since the last report (capped), advancing the cursor. A character the
     /// target has only written part of so far is left for the next report (#637),
-    /// unless the stream is closed: split across two stops, it showed as U+FFFD in both.
+    /// unless the stream is closed or the target gone: split across two stops, it
+    /// showed as U+FFFD in both.
     fn take_new(&mut self, max: usize) -> Option<(String, bool)> {
-        let held = if self.closed {
+        let held = if self.closed || self.writer_gone {
             0
         } else {
             incomplete_utf8_tail(&self.tail)
@@ -106,6 +111,10 @@ pub struct OutputCapture {
     /// pipe happens under this lock and pushes before releasing it, so `sync` and the
     /// reader threads take bytes in order and nothing read is ever left unpushed.
     pipes: Mutex<[Option<File>; 2]>,
+    /// `sync` calls waiting for `pipes`: the reader threads let them take it first. The
+    /// lock is not fair, and a reader thread draining a pipe a writer keeps full took
+    /// it back ahead of a waiting `sync` for tens of milliseconds (#656).
+    syncs_waiting: AtomicUsize,
 }
 
 impl OutputCapture {
@@ -149,6 +158,9 @@ impl OutputCapture {
                 let rc = unsafe { libc::poll(&mut pfd, 1, -1) };
                 if rc < 0 && std::io::Error::last_os_error().kind() != ErrorKind::Interrupted {
                     break;
+                }
+                while cap.syncs_waiting.load(Ordering::SeqCst) > 0 {
+                    std::thread::sleep(Duration::from_micros(20));
                 }
                 if !cap.read_available(idx, true) {
                     break;
@@ -210,8 +222,18 @@ impl OutputCapture {
     /// target stopped, that is all it printed before the stop, which the reader threads
     /// may not have reached yet: an `exiting` stop's last line, most of all.
     pub fn sync(&self) {
+        self.syncs_waiting.fetch_add(1, Ordering::SeqCst);
         for idx in 0..2 {
             self.read_available(idx, false);
+        }
+        self.syncs_waiting.fetch_sub(1, Ordering::SeqCst);
+    }
+
+    /// The target has exited: a character it left unfinished is reported as it is
+    /// from now on instead of being held for bytes that will never come (#656).
+    pub fn note_writer_gone(&self) {
+        for stream in self.lock().iter_mut() {
+            stream.writer_gone = true;
         }
     }
 
@@ -406,5 +428,57 @@ mod tests {
         writer.join().unwrap();
         assert!(worst > 0, "the writer wrote");
         assert!(worst <= 4096, "one sync read {worst} bytes");
+    }
+
+    /// #656: once the target has exited, a character it left unfinished is reported,
+    /// even while a child of it keeps the pipe open.
+    #[test]
+    fn a_held_character_is_reported_once_the_target_has_exited() {
+        use std::io::Write;
+        let (out_r, mut out_w) = pipe();
+        let cap = OutputCapture::spawn(Some(out_r), None::<OwnedFd>);
+        out_w.write_all(b"bye \xe2\x82").unwrap();
+        cap.sync();
+        assert_eq!(cap.take_new().unwrap()["stdout"]["text"], "bye ");
+        assert!(
+            cap.take_new().is_none(),
+            "held for the rest of the character"
+        );
+        cap.note_writer_gone();
+        assert_eq!(cap.take_new().unwrap()["stdout"]["text"], "\u{fffd}");
+        drop(out_w);
+    }
+
+    /// #656: a `sync` is not kept waiting by the reader thread while a writer keeps
+    /// the pipe full.
+    #[test]
+    fn sync_is_not_starved_by_the_reader_thread() {
+        use std::io::Write;
+        use std::sync::atomic::AtomicBool;
+        let (out_r, mut out_w) = pipe();
+        let cap = OutputCapture::spawn(Some(out_r), None::<OwnedFd>);
+        let stop = Arc::new(AtomicBool::new(false));
+        let writer = std::thread::spawn({
+            let stop = Arc::clone(&stop);
+            move || {
+                let block = [b'x'; 4096];
+                while !stop.load(Ordering::Relaxed) {
+                    if out_w.write_all(&block).is_err() {
+                        break;
+                    }
+                }
+            }
+        });
+        let mut worst = Duration::ZERO;
+        for _ in 0..300 {
+            std::thread::sleep(Duration::from_millis(1));
+            let started = std::time::Instant::now();
+            cap.sync();
+            worst = worst.max(started.elapsed());
+        }
+        stop.store(true, Ordering::Relaxed);
+        writer.join().unwrap();
+        cap.settle(Duration::from_secs(2));
+        assert!(worst < Duration::from_millis(10), "worst sync {worst:?}");
     }
 }

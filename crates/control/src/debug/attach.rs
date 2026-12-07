@@ -338,12 +338,16 @@ impl DebugSession {
                 // let go with someone else's SIGSTOP: a SIGCONT generated after that
                 // stop signal was dequeued cancels it too (#614), and the stop it makes
                 // holds every thread until the user's SIGCONT, which discards ours.
+                // So does an interrupt's process-wide SIGSTOP still queued (#656): an
+                // exec in progress when it was sent takes it into the new image.
+                let interrupt_queued = self.gate.owes_sigstop(pid) && sigstop_pending(pid);
                 if !keeps_a_users_stop
-                    && slot
-                        .tasks
-                        .tids()
-                        .iter()
-                        .any(|t| slot.tasks.get(*t).is_some_and(|t| t.sigstop_pending))
+                    && (interrupt_queued
+                        || slot
+                            .tasks
+                            .tids()
+                            .iter()
+                            .any(|t| slot.tasks.get(*t).is_some_and(|t| t.sigstop_pending)))
                 {
                     let _ = signals::kill(Pid::from_raw(pid), Signal::SIGCONT);
                 }
@@ -379,6 +383,7 @@ impl DebugSession {
             }
             // A thread still running may hit an int3 before its byte is restored.
             detach_when_stopped(&still_running, &soft_breakpoints);
+            release_unannounced(pid, &soft_breakpoints);
             self.forget_pid(pid, "detached");
         }
         let mut out = serde_json::json!({ "ok": true, "active_pid": self.active_pid });
