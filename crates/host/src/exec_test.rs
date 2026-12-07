@@ -361,6 +361,33 @@ pub fn parse_cargo_summary(output: &str) -> TestSummary {
     }
 }
 
+/// Drops ANSI escape sequences (CSI such as `ESC[1;31m`, and two-byte `ESC x`), so the
+/// summary parsers still match when the environment forces colour (`CARGO_TERM_COLOR=always`,
+/// `FORCE_COLOR`).
+pub fn strip_ansi(s: &str) -> std::borrow::Cow<'_, str> {
+    if !s.contains('\x1b') {
+        return std::borrow::Cow::Borrowed(s);
+    }
+    let mut out = String::with_capacity(s.len());
+    let mut chars = s.chars();
+    while let Some(c) = chars.next() {
+        if c != '\x1b' {
+            out.push(c);
+            continue;
+        }
+        // CSI: parameter / intermediate bytes, then one final byte in @..~. Any other
+        // escape drops just the byte after ESC.
+        if chars.next() == Some('[') {
+            for c in chars.by_ref() {
+                if ('@'..='~').contains(&c) {
+                    break;
+                }
+            }
+        }
+    }
+    std::borrow::Cow::Owned(out)
+}
+
 /// First failing libtest name, else the first compiler / clippy error, else a rustfmt diff.
 pub fn first_problem(output: &str) -> Option<String> {
     let failed_test = output.lines().find_map(|l| {
@@ -657,6 +684,27 @@ test result: FAILED. 1 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; 
         assert_eq!(
             first_problem("Diff in /w/src/lib.rs at line 1:\n-fn a(){}\n").as_deref(),
             Some("Diff in /w/src/lib.rs at line 1:")
+        );
+
+        // Forced colour (CARGO_TERM_COLOR=always): the same output wrapped in SGR codes.
+        let coloured = "test it::two ... \x1b[31mFAILED\x1b[0m\n\n\
+             test result: \x1b[31mFAILED\x1b[0m. 1 passed; 1 failed; 0 ignored; 0 measured\n\
+             \x1b[1m\x1b[91merror[E0425]\x1b[0m\x1b[1m: cannot find value `x`\x1b[0m\n";
+        let plain = "test it::two ... FAILED\n\n\
+             test result: FAILED. 1 passed; 1 failed; 0 ignored; 0 measured\n\
+             error[E0425]: cannot find value `x`\n";
+        assert_eq!(strip_ansi(coloured), plain);
+        assert!(matches!(strip_ansi(plain), std::borrow::Cow::Borrowed(_)));
+        assert_eq!(strip_ansi("a\x1bMb\x1b"), "ab");
+        let s = parse_cargo_summary(&strip_ansi(coloured));
+        assert_eq!((s.passed, s.failed), (Some(1), Some(1)));
+        assert_eq!(s.first_failure.as_deref(), Some("it::two"));
+        assert_eq!(
+            first_problem(&strip_ansi(
+                "\x1b[1m\x1b[91merror[E0425]\x1b[0m\x1b[1m: cannot find value `x`\x1b[0m\n"
+            ))
+            .as_deref(),
+            Some("error[E0425]: cannot find value `x`")
         );
     }
 
