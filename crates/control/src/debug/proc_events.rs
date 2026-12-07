@@ -90,6 +90,7 @@ impl DebugSession {
         if let Some(cap) = self.output_for(pid) {
             if gone {
                 cap.settle(Duration::from_millis(300));
+                cap.note_writer_gone();
             } else {
                 // Stopped: what it wrote before the stop is all in the pipes, maybe not
                 // read by the capture threads yet (an `exiting` stop's last line, #628).
