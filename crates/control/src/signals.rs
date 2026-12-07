@@ -1,0 +1,368 @@
+// Copyright 2026 Guzino (https://github.com/guzino)
+// SPDX-License-Identifier: Apache-2.0
+
+//! Signal numbers, wait statuses and ptrace resumes that cover every Linux signal,
+//! real-time ones (32..=64) included (#636).
+//!
+//! `nix`'s `Signal` is an enum of the standard signals only, and its `waitpid` decodes
+//! a stop or death by a real-time signal into `EINVAL`, after the kernel has already
+//! handed the status over: the stop was lost and `continue` failed with
+//! `waitpid N: EINVAL`. The types here keep `nix`'s names and shapes (`Signal::SIGSEGV`,
+//! `WaitStatus::Stopped(pid, sig)`) so the debugger code reads the same, and decode the
+//! raw status themselves.
+
+use nix::errno::Errno;
+use nix::sys::wait::WaitPidFlag;
+use nix::unistd::Pid;
+use std::fmt;
+use std::str::FromStr;
+use std::sync::OnceLock;
+
+/// Highest signal number (`_NSIG - 1` on Linux).
+const MAX_SIGNO: i32 = 64;
+
+/// A Linux signal number, 1..=64: the standard signals and the real-time ones.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct Signal(i32);
+
+macro_rules! standard_signals {
+    ($($name:ident = $no:expr),* $(,)?) => {
+        #[allow(dead_code)]
+        impl Signal {
+            $(pub const $name: Signal = Signal($no);)*
+        }
+        /// The standard signals by number, with their names.
+        const STANDARD: &[(i32, &str)] = &[$(($no, stringify!($name))),*];
+    };
+}
+
+standard_signals! {
+    SIGHUP = libc::SIGHUP,
+    SIGINT = libc::SIGINT,
+    SIGQUIT = libc::SIGQUIT,
+    SIGILL = libc::SIGILL,
+    SIGTRAP = libc::SIGTRAP,
+    SIGABRT = libc::SIGABRT,
+    SIGBUS = libc::SIGBUS,
+    SIGFPE = libc::SIGFPE,
+    SIGKILL = libc::SIGKILL,
+    SIGUSR1 = libc::SIGUSR1,
+    SIGSEGV = libc::SIGSEGV,
+    SIGUSR2 = libc::SIGUSR2,
+    SIGPIPE = libc::SIGPIPE,
+    SIGALRM = libc::SIGALRM,
+    SIGTERM = libc::SIGTERM,
+    SIGSTKFLT = libc::SIGSTKFLT,
+    SIGCHLD = libc::SIGCHLD,
+    SIGCONT = libc::SIGCONT,
+    SIGSTOP = libc::SIGSTOP,
+    SIGTSTP = libc::SIGTSTP,
+    SIGTTIN = libc::SIGTTIN,
+    SIGTTOU = libc::SIGTTOU,
+    SIGURG = libc::SIGURG,
+    SIGXCPU = libc::SIGXCPU,
+    SIGXFSZ = libc::SIGXFSZ,
+    SIGVTALRM = libc::SIGVTALRM,
+    SIGPROF = libc::SIGPROF,
+    SIGWINCH = libc::SIGWINCH,
+    SIGIO = libc::SIGIO,
+    SIGPWR = libc::SIGPWR,
+    SIGSYS = libc::SIGSYS,
+}
+
+/// `SIGRTMIN` as the C library reports it (34 with glibc, which keeps 32 and 33 for
+/// itself: thread cancellation and `setxid`). Real-time names count from it.
+pub fn rtmin() -> i32 {
+    libc::SIGRTMIN()
+}
+
+/// `SIGRTMAX` (64).
+pub fn rtmax() -> i32 {
+    libc::SIGRTMAX()
+}
+
+/// Name of signal `signo` (valid): `SIGSEGV`, `SIGRTMIN`, `SIGRTMIN+3`, `SIGRTMAX`, and
+/// `SIG32` / `SIG33` for the real-time signals below the C library's `SIGRTMIN`.
+fn name_of(signo: i32) -> String {
+    if let Some((_, name)) = STANDARD.iter().find(|(no, _)| *no == signo) {
+        return (*name).to_string();
+    }
+    let (min, max) = (rtmin(), rtmax());
+    if signo == max {
+        "SIGRTMAX".to_string()
+    } else if signo == min {
+        "SIGRTMIN".to_string()
+    } else if signo > min && signo < max {
+        format!("SIGRTMIN+{}", signo - min)
+    } else {
+        format!("SIG{signo}")
+    }
+}
+
+impl Signal {
+    pub fn as_i32(self) -> i32 {
+        self.0
+    }
+
+    /// Bit of this signal in a 64-bit `sigset_t` (`SigBlk`, `PTRACE_SETSIGMASK`).
+    pub fn mask_bit(self) -> u64 {
+        1u64 << (self.0 - 1)
+    }
+
+    /// A real-time signal (32..=64), queued once per send with its value.
+    pub fn is_realtime(self) -> bool {
+        self.0 >= 32
+    }
+
+    /// The signal's name (`"SIGUSR1"`, `"SIGRTMIN+2"`).
+    pub fn as_str(self) -> &'static str {
+        static NAMES: OnceLock<Vec<String>> = OnceLock::new();
+        let names = NAMES.get_or_init(|| (0..=MAX_SIGNO).map(name_of).collect());
+        names[self.0 as usize].as_str()
+    }
+
+    /// Every signal in number order: the standard ones, then the real-time ones.
+    pub fn iterator() -> impl Iterator<Item = Signal> {
+        (1..=MAX_SIGNO).filter_map(|n| Signal::try_from(n).ok())
+    }
+}
+
+impl TryFrom<i32> for Signal {
+    type Error = Errno;
+
+    fn try_from(signo: i32) -> Result<Self, Errno> {
+        let standard = STANDARD.iter().any(|(no, _)| *no == signo);
+        if standard || (32..=MAX_SIGNO).contains(&signo) {
+            Ok(Signal(signo))
+        } else {
+            Err(Errno::EINVAL)
+        }
+    }
+}
+
+impl fmt::Debug for Signal {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl fmt::Display for Signal {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// `"SIGUSR1"`, and for real-time signals `"SIGRTMIN"`, `"SIGRTMIN+n"`, `"SIGRTMAX"`,
+/// `"SIGRTMAX-n"` (relative to the C library's range) and `"SIG<n>"` for any number
+/// 32..=64. Upper case with the `SIG` prefix, as `nix` parses.
+impl FromStr for Signal {
+    type Err = Errno;
+
+    fn from_str(s: &str) -> Result<Self, Errno> {
+        if let Some((no, _)) = STANDARD.iter().find(|(_, name)| *name == s) {
+            return Ok(Signal(*no));
+        }
+        let (min, max) = (rtmin(), rtmax());
+        let offset = |rest: &str| -> Result<i32, Errno> {
+            if rest.is_empty() {
+                return Ok(0);
+            }
+            rest.parse::<i32>().map_err(|_| Errno::EINVAL)
+        };
+        let signo = if let Some(rest) = s.strip_prefix("SIGRTMIN") {
+            let rest = rest.strip_prefix('+').unwrap_or(rest);
+            if rest.starts_with('-') {
+                return Err(Errno::EINVAL);
+            }
+            min + offset(rest)?
+        } else if let Some(rest) = s.strip_prefix("SIGRTMAX") {
+            if rest.is_empty() {
+                max
+            } else {
+                let rest = rest.strip_prefix('-').ok_or(Errno::EINVAL)?;
+                max - offset(rest)?
+            }
+        } else if let Some(n) = s.strip_prefix("SIG").and_then(|n| n.parse::<i32>().ok()) {
+            if !(32..=MAX_SIGNO).contains(&n) {
+                return Err(Errno::EINVAL);
+            }
+            n
+        } else {
+            return Err(Errno::EINVAL);
+        };
+        if s.starts_with("SIGRT") && !(min..=max).contains(&signo) {
+            return Err(Errno::EINVAL);
+        }
+        Signal::try_from(signo)
+    }
+}
+
+/// `nix::sys::wait::WaitStatus` with this module's `Signal`: a stop or death by a
+/// real-time signal decodes too.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WaitStatus {
+    Exited(Pid, i32),
+    Signaled(Pid, Signal, bool),
+    Stopped(Pid, Signal),
+    PtraceEvent(Pid, Signal, libc::c_int),
+    PtraceSyscall(Pid),
+    Continued(Pid),
+    StillAlive,
+}
+
+impl WaitStatus {
+    /// Decode a raw `waitpid` status of `pid`, as `nix` does for the standard signals
+    /// (`PTRACE_O_TRACESYSGOOD` syscall stops, `PTRACE_EVENT_*` stops).
+    pub fn from_raw(pid: Pid, status: i32) -> Result<WaitStatus, Errno> {
+        let sig = |n: i32| Signal::try_from(n);
+        Ok(if libc::WIFEXITED(status) {
+            WaitStatus::Exited(pid, libc::WEXITSTATUS(status))
+        } else if libc::WIFSIGNALED(status) {
+            WaitStatus::Signaled(pid, sig(libc::WTERMSIG(status))?, libc::WCOREDUMP(status))
+        } else if libc::WIFSTOPPED(status) {
+            let stop = libc::WSTOPSIG(status);
+            let event = status >> 16;
+            if stop == libc::SIGTRAP | 0x80 {
+                WaitStatus::PtraceSyscall(pid)
+            } else if event != 0 {
+                WaitStatus::PtraceEvent(pid, sig(stop)?, event)
+            } else {
+                WaitStatus::Stopped(pid, sig(stop)?)
+            }
+        } else if libc::WIFCONTINUED(status) {
+            WaitStatus::Continued(pid)
+        } else {
+            return Err(Errno::EINVAL);
+        })
+    }
+
+    #[allow(dead_code)]
+    pub fn pid(&self) -> Option<Pid> {
+        match *self {
+            WaitStatus::Exited(p, _)
+            | WaitStatus::Signaled(p, _, _)
+            | WaitStatus::Stopped(p, _)
+            | WaitStatus::PtraceEvent(p, _, _)
+            | WaitStatus::PtraceSyscall(p)
+            | WaitStatus::Continued(p) => Some(p),
+            WaitStatus::StillAlive => None,
+        }
+    }
+}
+
+/// `waitpid(2)` on `pid`, decoding every signal number (`WaitStatus::from_raw`).
+pub fn waitpid(pid: Pid, options: Option<WaitPidFlag>) -> Result<WaitStatus, Errno> {
+    let mut status: libc::c_int = 0;
+    let flags = options.map_or(0, |o| o.bits());
+    // SAFETY: `status` is a valid out pointer for the call.
+    let res = unsafe { libc::waitpid(pid.as_raw(), &mut status, flags) };
+    match Errno::result(res)? {
+        0 => Ok(WaitStatus::StillAlive),
+        res => WaitStatus::from_raw(Pid::from_raw(res), status),
+    }
+}
+
+fn resume(request: libc::c_uint, pid: Pid, sig: Option<Signal>) -> Result<(), Errno> {
+    let data = sig.map_or(0, Signal::as_i32) as libc::c_long;
+    // SAFETY: a ptrace resume request takes plain integers.
+    let res = unsafe {
+        libc::ptrace(
+            request,
+            pid.as_raw(),
+            std::ptr::null_mut::<libc::c_void>(),
+            data as *mut libc::c_void,
+        )
+    };
+    Errno::result(res).map(drop)
+}
+
+/// `PTRACE_CONT`, injecting `sig` (any signal number).
+pub fn cont(pid: Pid, sig: Option<Signal>) -> Result<(), Errno> {
+    resume(libc::PTRACE_CONT, pid, sig)
+}
+
+/// `PTRACE_SINGLESTEP`, injecting `sig`.
+pub fn step(pid: Pid, sig: Option<Signal>) -> Result<(), Errno> {
+    resume(libc::PTRACE_SINGLESTEP, pid, sig)
+}
+
+/// `PTRACE_SYSCALL`, injecting `sig`.
+pub fn syscall(pid: Pid, sig: Option<Signal>) -> Result<(), Errno> {
+    resume(libc::PTRACE_SYSCALL, pid, sig)
+}
+
+/// `PTRACE_DETACH`, injecting `sig`.
+pub fn detach(pid: Pid, sig: Option<Signal>) -> Result<(), Errno> {
+    resume(libc::PTRACE_DETACH, pid, sig)
+}
+
+/// `kill(2)`.
+pub fn kill(pid: Pid, sig: Signal) -> Result<(), Errno> {
+    // SAFETY: plain integers.
+    Errno::result(unsafe { libc::kill(pid.as_raw(), sig.as_i32()) }).map(drop)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn names_round_trip_for_every_signal() {
+        let all: Vec<Signal> = Signal::iterator().collect();
+        assert_eq!(all.len(), 64, "{all:?}");
+        for sig in all {
+            let name = sig.as_str();
+            assert_eq!(name.parse::<Signal>(), Ok(sig), "{name}");
+            assert_eq!(format!("{sig:?}"), name);
+        }
+        assert_eq!(Signal::SIGSEGV.as_str(), "SIGSEGV");
+        let min = rtmin();
+        assert_eq!(Signal::try_from(min).unwrap().as_str(), "SIGRTMIN");
+        assert_eq!(Signal::try_from(min + 2).unwrap().as_str(), "SIGRTMIN+2");
+        assert_eq!(Signal::try_from(64).unwrap().as_str(), "SIGRTMAX");
+        assert_eq!("SIGRTMAX-1".parse::<Signal>().unwrap().as_i32(), 63);
+        assert_eq!("SIG40".parse::<Signal>().unwrap().as_i32(), 40);
+        assert_eq!("SIG32".parse::<Signal>().unwrap().as_i32(), 32);
+        assert!("SIGRTMIN+40".parse::<Signal>().is_err());
+        assert!("SIGRTMIN-1".parse::<Signal>().is_err());
+        assert!("SIG65".parse::<Signal>().is_err());
+        assert!("SIG0".parse::<Signal>().is_err());
+        assert!(Signal::try_from(0).is_err());
+        assert!(Signal::try_from(65).is_err());
+    }
+
+    #[test]
+    fn raw_statuses_decode_real_time_signals() {
+        let p = Pid::from_raw(7);
+        let stopped = |sig: i32| (sig << 8) | 0x7f;
+        let rt = rtmin() + 1;
+        assert_eq!(
+            WaitStatus::from_raw(p, stopped(rt)),
+            Ok(WaitStatus::Stopped(p, Signal::try_from(rt).unwrap()))
+        );
+        assert_eq!(
+            WaitStatus::from_raw(p, stopped(libc::SIGTRAP | 0x80)),
+            Ok(WaitStatus::PtraceSyscall(p))
+        );
+        assert_eq!(
+            WaitStatus::from_raw(p, stopped(libc::SIGTRAP) | (libc::PTRACE_EVENT_EXIT << 16)),
+            Ok(WaitStatus::PtraceEvent(
+                p,
+                Signal::SIGTRAP,
+                libc::PTRACE_EVENT_EXIT
+            ))
+        );
+        assert_eq!(
+            WaitStatus::from_raw(p, 40),
+            Ok(WaitStatus::Signaled(
+                p,
+                Signal::try_from(40).unwrap(),
+                false
+            ))
+        );
+        assert_eq!(
+            WaitStatus::from_raw(p, 3 << 8),
+            Ok(WaitStatus::Exited(p, 3))
+        );
+    }
+}

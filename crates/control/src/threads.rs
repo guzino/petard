@@ -11,10 +11,9 @@
 //! stop in `held`, and the next `continue` reports it without resuming anything.
 
 use crate::siginfo::{self, SigInfo};
+use crate::signals::{Signal, WaitStatus};
 use anyhow::{bail, Result};
 use nix::sys::ptrace;
-use nix::sys::signal::Signal;
-use nix::sys::wait::WaitStatus;
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
 
@@ -381,19 +380,22 @@ impl Tasks {
 }
 
 /// Signals passed straight through without reporting a stop by default (gdb's
-/// `nostop` defaults): child, timer and window noise a target expects to receive.
+/// `nostop` defaults): child, timer and window noise a target expects to receive, and
+/// the real-time signals below the C library's `SIGRTMIN` (glibc's own `SIG32` for
+/// thread cancellation and `SIG33` for `setuid` across threads, #636).
 fn quiet_by_default(sig: Signal) -> bool {
-    matches!(
-        sig,
-        Signal::SIGCHLD
-            | Signal::SIGWINCH
-            | Signal::SIGURG
-            | Signal::SIGALRM
-            | Signal::SIGPROF
-            | Signal::SIGVTALRM
-            | Signal::SIGIO
-            | Signal::SIGPWR
-    )
+    (sig.is_realtime() && sig.as_i32() < crate::signals::rtmin())
+        || matches!(
+            sig,
+            Signal::SIGCHLD
+                | Signal::SIGWINCH
+                | Signal::SIGURG
+                | Signal::SIGALRM
+                | Signal::SIGPROF
+                | Signal::SIGVTALRM
+                | Signal::SIGIO
+                | Signal::SIGPWR
+        )
 }
 
 /// What a signal does to a traced target (gdb `handle SIG stop|nostop pass|nopass`):
@@ -454,7 +456,7 @@ pub struct SignalPolicy {
 impl SignalPolicy {
     pub fn get(&self, sig: Signal) -> Disposition {
         self.changed
-            .get(&(sig as i32))
+            .get(&(sig.as_i32()))
             .copied()
             .unwrap_or_else(|| Disposition::default_for(sig))
     }
@@ -508,9 +510,9 @@ impl SignalPolicy {
                 );
             }
             if d == Disposition::default_for(sig) {
-                next.changed.remove(&(sig as i32));
+                next.changed.remove(&(sig.as_i32()));
             } else {
-                next.changed.insert(sig as i32, d);
+                next.changed.insert(sig.as_i32(), d);
             }
             out.push((sig, d));
         }
@@ -543,7 +545,7 @@ impl SignalPolicy {
                 let d = self.get(sig);
                 let mut row = json!({
                     "signal": sig.as_str(),
-                    "signo": sig as i32,
+                    "signo": sig.as_i32(),
                     "stop": d.stop,
                     "pass": d.pass,
                     "default": d == Disposition::default_for(sig),

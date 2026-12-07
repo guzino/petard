@@ -434,7 +434,7 @@ pub fn tool_schemas() -> Value {
         },
         {
             "name": "step",
-            "description": "Single-step one instruction. signal: as for continue. stop_reason carries events like continue.",
+            "description": "Single-step one instruction. stop_reason kind=step (signal SIGTRAP, siginfo of the step's trap) unless the step met a breakpoint, watchpoint, signal or exit. signal: as for continue. stop_reason carries events like continue.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -458,7 +458,7 @@ pub fn tool_schemas() -> Value {
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "signals": { "type": "array", "items": { "type": "string" }, "description": "Signal names (\"SIGALRM\", \"PIPE\") to change; all are checked before any is changed." },
+                    "signals": { "type": "array", "items": { "type": "string" }, "description": "Signal names (\"SIGALRM\", \"PIPE\"; real-time: \"SIGRTMIN+2\", \"SIGRTMAX-1\", \"SIG40\") to change; all are checked before any is changed." },
                     "stop": { "type": "boolean", "description": "Stop continue and report the signal (kind=signal)." },
                     "pass": { "type": "boolean", "description": "Deliver the signal to the target on resume; false drops it." }
                 }
@@ -470,7 +470,7 @@ pub fn tool_schemas() -> Value {
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "signal": { "type": "string", "description": "Signal name (\"SIGUSR1\", \"TERM\")." },
+                    "signal": { "type": "string", "description": "Signal name (\"SIGUSR1\", \"TERM\"; real-time: \"SIGRTMIN+2\")." },
                     "tid": { "type": "integer", "description": "A thread of the target (list_threads). Absent: the process." },
                     "value": { "type": "integer", "description": "si_value (sigqueue): the signal is sent with SI_QUEUE. A negative value is sent as its 64-bit two's complement." }
                 },

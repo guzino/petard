@@ -4284,8 +4284,8 @@ async fn step_over_a_syscall_breakpoint_with_a_pending_signal_enters_the_call() 
     )
     .await
     .expect("step returned");
-    // A plain step past the call, which the pending signal interrupted.
-    assert_eq!(stop["stop_reason"]["kind"], "signal", "{stop}");
+    // A plain step past the call, which the pending signal interrupted (#636: a step).
+    assert_eq!(stop["stop_reason"]["kind"], "step", "{stop}");
     assert_eq!(stop["stop_reason"]["signal"], "SIGTRAP", "{stop}");
     let rip = tool(&state, "get_regs", json!({})).await["regs"]["rip"].as_u64();
     assert_eq!(rip, bp["addr"].as_u64().map(|a| a + 2), "{stop}");
@@ -5821,6 +5821,7 @@ async fn siginfo_reports_no_addr_for_si_kernel_and_ptrace_notifications() {
     assert_eq!(stop["stop_reason"]["signal"], "SIGUSR1", "{stop}");
     let step = tool(&state, "step", json!({})).await;
     let si = &step["stop_reason"]["siginfo"];
+    assert_eq!(step["stop_reason"]["kind"], "step", "{step}");
     assert_eq!(step["stop_reason"]["signal"], "SIGTRAP", "{step}");
     assert_eq!(si["code_name"], "PTRACE_NOTIFY", "{step}");
     assert_eq!(si["sender_pid"].as_i64(), Some(pid), "{step}");
@@ -12858,7 +12859,7 @@ async fn step_onto_conditional_breakpoint_counts_without_stopping() {
     assert_eq!(hits_of(&state, (id, log)).await, (1, 1));
     let landed = step_back_onto(&state, tick).await;
     let reason = &landed["stop_reason"];
-    assert_eq!(reason["kind"], "signal", "{landed}");
+    assert_eq!(reason["kind"], "step", "{landed}");
     assert_eq!(reason["signal"], "SIGTRAP", "{landed}");
     assert_eq!(reason["breakpoint_id"], Value::Null, "{landed}");
     assert_eq!(reason["logged"]["logged_hits"], 1, "{landed}");
@@ -14259,4 +14260,691 @@ async fn a_merged_sigstop_taken_by_a_step_off_is_reported_once() {
     }
     assert_eq!(reported, 3, "{stop}");
     assert_eq!(stop["stop_reason"]["kind"], "exiting", "{stop}");
+}
+
+/// #636. `thr`: a spinner thread (`tick`) and a thread making five `getpid` calls through
+/// `do_getpid`, whose `syscall` is at `do_getpid+5` and `ret` at `do_getpid+7`. `calls
+/// [us]`: 40 `do_getpid` calls. `tick [us]`: 20 `tick` calls. `read`: one blocking
+/// `read` that only a signal ends (no SA_RESTART). Anything else: one `do_getpid` call.
+/// `us`: an ITIMER_REAL storm of that period while the calls run. The handlers record
+/// each real-time signal's number, `si_value` and `si_code`, and a SIGSEGV / SIGBUS's
+/// `si_code` and sender.
+const SIGNALS_636_FIXTURE: &str = r#"#define _GNU_SOURCE
+#include <pthread.h>
+#include <signal.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/time.h>
+#include <unistd.h>
+volatile unsigned long calls, ticks, c_alrm, c_segv, segv_code, segv_pid, n_rt;
+volatile unsigned long last_ret, read_ret, thr_calls, stop_spin;
+volatile unsigned long rt_sig[16], rt_val[16], rt_code[16];
+long do_getpid(void);
+long do_read(int fd, void *buf, long n);
+__asm__(".text\n.globl do_getpid\n.type do_getpid,@function\ndo_getpid:\n mov $39, %eax\n syscall\n ret\n.size do_getpid,.-do_getpid\n");
+__asm__(".text\n.globl do_read\n.type do_read,@function\ndo_read:\n xor %eax, %eax\n syscall\n ret\n.size do_read,.-do_read\n");
+__attribute__((noinline)) void tick(void) { ticks++; }
+static void on_sig(int sig, siginfo_t *si, void *uc) {
+    (void)uc;
+    if (sig == SIGALRM) {
+        c_alrm++;
+    } else if (sig == SIGSEGV || sig == SIGBUS) {
+        c_segv++;
+        segv_code = (unsigned long)(long)si->si_code;
+        segv_pid = (unsigned long)si->si_pid;
+    } else if (sig >= SIGRTMIN) {
+        unsigned long i = n_rt++;
+        if (i < 16) {
+            rt_sig[i] = (unsigned long)sig;
+            rt_val[i] = (unsigned long)si->si_value.sival_int;
+            rt_code[i] = (unsigned long)(long)si->si_code;
+        }
+    }
+}
+static void timer_us(long us) {
+    struct itimerval it = {{0, us}, {0, us}};
+    setitimer(ITIMER_REAL, &it, NULL);
+}
+static void *spinner(void *arg) {
+    (void)arg;
+    while (!stop_spin) tick();
+    return NULL;
+}
+static void *sys_thread(void *arg) {
+    (void)arg;
+    for (int i = 0; i < 5; i++) {
+        last_ret = (unsigned long)do_getpid();
+        thr_calls++;
+    }
+    return NULL;
+}
+int main(int argc, char **argv) {
+    const char *mode = argc > 1 ? argv[1] : "one";
+    long us = argc > 2 ? atol(argv[2]) : 0;
+    struct sigaction sa;
+    memset(&sa, 0, sizeof sa);
+    sa.sa_sigaction = on_sig;
+    sa.sa_flags = SA_SIGINFO | (strcmp(mode, "read") ? SA_RESTART : 0);
+    int sigs[] = {SIGALRM, SIGSEGV, SIGBUS, SIGRTMIN, SIGRTMIN + 1, SIGRTMIN + 2};
+    for (int i = 0; i < 6; i++) sigaction(sigs[i], &sa, NULL);
+    if (!strcmp(mode, "thr")) {
+        pthread_t a, b;
+        pthread_create(&a, NULL, spinner, NULL);
+        pthread_create(&b, NULL, sys_thread, NULL);
+        pthread_join(b, NULL);
+        stop_spin = 1;
+        pthread_join(a, NULL);
+        return 0;
+    }
+    if (us) timer_us(us);
+    if (!strcmp(mode, "calls")) {
+        for (int i = 0; i < 40; i++) {
+            last_ret = (unsigned long)do_getpid();
+            calls++;
+        }
+    } else if (!strcmp(mode, "tick")) {
+        for (int i = 0; i < 20; i++) {
+            tick();
+            calls++;
+        }
+    } else if (!strcmp(mode, "read")) {
+        int p[2];
+        char c;
+        if (pipe(p)) return 9;
+        read_ret = (unsigned long)do_read(p[0], &c, 1);
+    } else {
+        last_ret = (unsigned long)do_getpid();
+        calls++;
+    }
+    timer_us(0);
+    return 0;
+}
+"#;
+
+/// Queue real-time (or any) signal `sig` with `si_value` `value` to process `pid`, as
+/// `sigqueue(3)` does: `SI_QUEUE` from this process.
+fn sigqueue_636(pid: i64, sig: i32, value: u64) {
+    // SAFETY: getuid cannot fail.
+    let uid = unsafe { libc::getuid() };
+    let info = crate::siginfo::SigInfo::queued(sig, std::process::id() as i32, uid, value).raw();
+    // SAFETY: plain integers and a valid siginfo_t that outlives the call.
+    let rc = unsafe {
+        libc::syscall(
+            libc::SYS_rt_sigqueueinfo,
+            pid,
+            sig,
+            &info as *const libc::siginfo_t,
+        )
+    };
+    assert_eq!(rc, 0, "rt_sigqueueinfo {sig}");
+}
+
+/// `n` consecutive u64s of the array `name` in the target.
+async fn read_u64s_636(state: &Arc<Mutex<AppState>>, name: &str, n: usize) -> Vec<u64> {
+    let read = tool(state, "read_memory", json!({ "addr": name, "len": 8 * n })).await;
+    hex::decode(text(&read["data_hex"]))
+        .unwrap()
+        .chunks(8)
+        .map(|c| u64::from_le_bytes(c.try_into().unwrap()))
+        .collect()
+}
+
+/// One stop of `stops_to_exit_636`: kind, signal, `siginfo.value`, `siginfo.code_name`.
+type Stop636 = (String, String, Option<u64>, String);
+
+/// From `first`, `continue` until the target is `exiting` (at most `max` stops). Returns
+/// every stop and the last one.
+async fn stops_to_exit_636(
+    state: &Arc<Mutex<AppState>>,
+    first: Value,
+    max: usize,
+) -> (Vec<Stop636>, Value) {
+    let mut seen = Vec::new();
+    let mut stop = first;
+    for _ in 0..max {
+        let r = &stop["stop_reason"];
+        let kind = text(&r["kind"]).to_string();
+        seen.push((
+            kind.clone(),
+            text(&r["signal"]).to_string(),
+            r["siginfo"]["value"].as_u64(),
+            text(&r["siginfo"]["code_name"]).to_string(),
+        ));
+        if matches!(kind.as_str(), "exiting" | "exited" | "signaled") {
+            break;
+        }
+        stop = cont(state).await;
+    }
+    (seen, stop)
+}
+
+/// The real-time signal `SIGRTMIN + n` by name, as Petard reports it.
+fn rt_name_636(n: i32) -> String {
+    if n == 0 {
+        "SIGRTMIN".to_string()
+    } else {
+        format!("SIGRTMIN+{n}")
+    }
+}
+
+// #636 (1): thread B stops on a `syscall` breakpoint, and `step` on thread A steps B off
+// only up to its syscall-entry stop. B is shown as it is: about to make `getpid`, with
+// its number and arguments, not yet executed; not as a call that returned -ENOSYS. A
+// write to rax there is flagged (the call overwrites it), and a step of B runs the call.
+// A SIGSTOP someone else sends, held at the same kind of stop, is reported with the call
+// it is at.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_thread_left_at_syscall_entry_shows_the_call_not_yet_made() {
+    let _serial = crate::tracer::TEST_SERIAL.lock().await;
+    let (state, _root) = pthread_state("debug-636-entry", "t636", SIGNALS_636_FIXTURE).await;
+    let pid = tool(
+        &state,
+        "launch",
+        json!({ "binary": "t636", "args": ["thr"] }),
+    )
+    .await["pid"]
+        .as_i64()
+        .unwrap();
+    let bp = tool(&state, "set_breakpoint", json!({ "addr": "do_getpid+5" })).await;
+    let at = bp["addr"].as_u64().unwrap();
+    let hit = cont(&state).await;
+    assert_eq!(hit["stop_reason"]["kind"], "breakpoint", "{hit}");
+    let b = hit["stop_reason"]["tid"].as_i64().unwrap();
+    let threads = tool(&state, "list_threads", json!({})).await;
+    let a = threads["threads"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|t| t["tid"].as_i64())
+        .find(|&t| t != b && t != pid)
+        .expect("spinner thread");
+    tool(&state, "select_thread", json!({ "tid": a })).await;
+    let step = within(
+        &state,
+        std::time::Duration::from_secs(20),
+        tool(&state, "step", json!({})),
+    )
+    .await
+    .expect("step returned");
+    assert_eq!(step["stop_reason"]["kind"], "step", "{step}");
+    assert_eq!(step["stop_reason"]["tid"], a, "{step}");
+    assert!(step["stop_reason"].get("syscall_entry").is_none(), "{step}");
+
+    tool(&state, "select_thread", json!({ "tid": b })).await;
+    let regs = tool(&state, "get_regs", json!({})).await;
+    let entry = &regs["syscall_entry"];
+    assert_eq!(entry["name"], "getpid", "{regs}");
+    assert_eq!(entry["nr"], 39, "{regs}");
+    assert_eq!(entry["abi"], "x86_64", "{regs}");
+    assert_eq!(entry["at_entry"], true, "{regs}");
+    assert_eq!(entry["executed"], false, "{regs}");
+    assert_eq!(regs["regs"]["rip"].as_u64(), Some(at + 2), "{regs}");
+    assert_eq!(regs["regs"]["orig_rax"], 39, "{regs}");
+    let threads = tool(&state, "list_threads", json!({})).await;
+    let row = |tid: i64| {
+        threads["threads"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|t| t["tid"] == tid)
+            .cloned()
+            .unwrap_or_else(|| panic!("{tid} in {threads}"))
+    };
+    let sc = row(b)["syscall"].clone();
+    assert_eq!(sc["name"], "getpid", "{threads}");
+    assert_eq!(sc["at_entry"], true, "{threads}");
+    assert_eq!(sc["executed"], false, "{threads}");
+    assert!(sc.get("interrupted").is_none(), "{threads}");
+    assert_ne!(row(a)["syscall"]["at_entry"], true, "{threads}");
+
+    // rax is no result yet: a write to it is flagged, and the call overwrites it.
+    let w = tool(&state, "set_regs", json!({ "regs": { "rax": 1234 } })).await;
+    assert!(text(&w["note"]).contains("syscall-entry"), "{w}");
+    let step = within(
+        &state,
+        std::time::Duration::from_secs(20),
+        tool(&state, "step", json!({})),
+    )
+    .await
+    .expect("step returned");
+    assert_eq!(step["stop_reason"]["kind"], "step", "{step}");
+    let regs = tool(&state, "get_regs", json!({})).await;
+    assert_eq!(regs["regs"]["rax"].as_i64(), Some(pid), "{regs}");
+    assert_eq!(regs["regs"]["rip"].as_u64(), Some(at + 2), "{regs}");
+    assert!(regs.get("syscall_entry").is_none(), "{regs}");
+
+    tool(&state, "remove_breakpoint", json!({ "id": bp["id"] })).await;
+    let stop = cont(&state).await;
+    assert_eq!(stop["stop_reason"]["kind"], "exiting", "{stop}");
+    assert_eq!(read_u64_at(&state, "thr_calls").await, 5);
+    assert_eq!(read_u64_at(&state, "last_ret").await, pid as u64);
+
+    // A SIGSTOP from another process, pending at a `syscall` breakpoint: the step-off
+    // holds it and enters the call, and the stop is reported at that entry.
+    let (state, _root) = pthread_state("debug-636-entry-stop", "t636", SIGNALS_636_FIXTURE).await;
+    let pid = tool(&state, "launch", json!({ "binary": "t636" })).await["pid"]
+        .as_i64()
+        .unwrap();
+    tool(&state, "set_breakpoint", json!({ "addr": "do_getpid+5" })).await;
+    let hit = cont(&state).await;
+    assert_eq!(hit["stop_reason"]["kind"], "breakpoint", "{hit}");
+    foreign_sigstop(pid as i32, None);
+    let stop = cont(&state).await;
+    let reason = &stop["stop_reason"];
+    assert_eq!(reason["signal"], "SIGSTOP", "{stop}");
+    assert_eq!(reason["syscall_entry"]["name"], "getpid", "{stop}");
+    assert_eq!(reason["syscall_entry"]["executed"], false, "{stop}");
+    let stop = cont(&state).await;
+    assert_eq!(stop["stop_reason"]["kind"], "exiting", "{stop}");
+    assert_eq!(read_u64_at(&state, "calls").await, 1);
+    assert_eq!(read_u64_at(&state, "last_ret").await, pid as u64);
+}
+
+// #636 (2): `step` from a `syscall` breakpoint runs the call and is reported as a step
+// (`kind: "step"`), rip past the `syscall` and rax the call's result. With a second
+// breakpoint on the `ret` right after it, the step lands there: that hit is the step's
+// stop, and the next `continue` does not report it again. 40 calls, quiet and under a
+// 50 µs timer storm.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn step_from_a_syscall_breakpoint_is_a_step_and_takes_the_next_hit() {
+    let _serial = crate::tracer::TEST_SERIAL.lock().await;
+    let (state, _root) = pthread_state("debug-636-step", "t636", SIGNALS_636_FIXTURE).await;
+    let pid = tool(&state, "launch", json!({ "binary": "t636" })).await["pid"]
+        .as_i64()
+        .unwrap();
+    let bp = tool(&state, "set_breakpoint", json!({ "addr": "do_getpid+5" })).await;
+    let hit = cont(&state).await;
+    assert_eq!(hit["stop_reason"]["kind"], "breakpoint", "{hit}");
+    let step = tool(&state, "step", json!({})).await;
+    assert_eq!(step["stop_reason"]["kind"], "step", "{step}");
+    assert_eq!(step["stop_reason"]["signal"], "SIGTRAP", "{step}");
+    let regs = tool(&state, "get_regs", json!({})).await;
+    assert_eq!(
+        regs["regs"]["rip"].as_u64(),
+        bp["addr"].as_u64().map(|a| a + 2)
+    );
+    assert_eq!(regs["regs"]["rax"].as_i64(), Some(pid), "{regs}");
+    let stop = cont(&state).await;
+    assert_eq!(stop["stop_reason"]["kind"], "exiting", "{stop}");
+
+    for us in ["0", "50"] {
+        let name = format!("debug-636-step-adj-{us}");
+        let (state, _root) = pthread_state(&name, "t636", SIGNALS_636_FIXTURE).await;
+        tool(
+            &state,
+            "launch",
+            json!({ "binary": "t636", "args": ["calls", us] }),
+        )
+        .await;
+        let a = tool(&state, "set_breakpoint", json!({ "addr": "do_getpid+5" })).await;
+        let b = tool(&state, "set_breakpoint", json!({ "addr": "do_getpid+7" })).await;
+        let (mut hits_a, mut landed_b) = (0u64, 0u64);
+        let mut stop = cont(&state).await;
+        for _ in 0..200 {
+            let r = &stop["stop_reason"];
+            if r["kind"] == "exiting" {
+                break;
+            }
+            let calls = read_u64_at(&state, "calls").await;
+            assert_eq!(r["kind"], "breakpoint", "us={us} call {calls}: {stop}");
+            assert_eq!(
+                r["breakpoint_id"], a["id"],
+                "us={us} call {calls}: b repeated: {stop}"
+            );
+            assert_eq!(calls, hits_a, "us={us}: a repeated: {stop}");
+            hits_a += 1;
+            let step = within(
+                &state,
+                std::time::Duration::from_secs(20),
+                tool(&state, "step", json!({})),
+            )
+            .await
+            .expect("step returned");
+            let s = &step["stop_reason"];
+            assert_eq!(s["kind"], "breakpoint", "us={us}: {step}");
+            assert_eq!(s["breakpoint_id"], b["id"], "us={us}: {step}");
+            let rip = tool(&state, "get_regs", json!({})).await["regs"]["rip"].as_u64();
+            assert_eq!(rip, b["addr"].as_u64(), "us={us}: {step}");
+            landed_b += 1;
+            stop = cont(&state).await;
+        }
+        assert_eq!(stop["stop_reason"]["kind"], "exiting", "us={us}: {stop}");
+        assert_eq!((hits_a, landed_b), (40, 40), "us={us}");
+        assert_eq!(read_u64_at(&state, "calls").await, 40);
+    }
+}
+
+// #636 (3): real-time signals queued with values (`sigqueue`) while the target sits on a
+// `syscall` breakpoint (a blocking `read` no signal restarts). `waitpid` used to fail
+// with EINVAL on their stops. Each is reported once (`SIGRTMIN`, `SIGRTMIN+1`, with its
+// `si_value` and SI_QUEUE) and delivered once with its value; the first interrupts the
+// `read` (EINTR), and the hit is not reported again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn rt_signals_with_values_at_a_syscall_breakpoint_are_delivered_once() {
+    let _serial = crate::tracer::TEST_SERIAL.lock().await;
+    let (state, _root) = pthread_state("debug-636-rt-sys", "t636", SIGNALS_636_FIXTURE).await;
+    let pid = tool(
+        &state,
+        "launch",
+        json!({ "binary": "t636", "args": ["read"] }),
+    )
+    .await["pid"]
+        .as_i64()
+        .unwrap();
+    tool(&state, "set_breakpoint", json!({ "addr": "do_read+2" })).await;
+    let hit = cont(&state).await;
+    assert_eq!(hit["stop_reason"]["kind"], "breakpoint", "{hit}");
+    let rt = libc::SIGRTMIN();
+    sigqueue_636(pid, rt, 0x1111);
+    sigqueue_636(pid, rt, 0x2222);
+    sigqueue_636(pid, rt + 1, 0x3333);
+    let first = cont(&state).await;
+    let (seen, stop) = stops_to_exit_636(&state, first, 20).await;
+    assert_eq!(stop["stop_reason"]["kind"], "exiting", "{seen:?}");
+    // Each send once, with its value; one number's sends first in, first out (the
+    // handler of SIGRTMIN blocks it, so SIGRTMIN+1 may come between its two).
+    let reported: Vec<(String, u64)> = seen
+        .iter()
+        .filter(|s| s.0 == "signal")
+        .map(|s| {
+            assert_eq!(s.3, "SI_QUEUE", "{seen:?}");
+            (s.1.clone(), s.2.expect("value"))
+        })
+        .collect();
+    let of = |n: i32| -> Vec<u64> {
+        reported
+            .iter()
+            .filter(|r| r.0 == rt_name_636(n))
+            .map(|r| r.1)
+            .collect()
+    };
+    assert_eq!(reported.len(), 3, "{seen:?}");
+    assert_eq!(of(0), [0x1111, 0x2222], "{seen:?}");
+    assert_eq!(of(1), [0x3333], "{seen:?}");
+    assert!(seen.iter().all(|s| s.0 != "breakpoint"), "{seen:?}");
+    assert_eq!(read_u64_at(&state, "n_rt").await, 3, "{seen:?}");
+    let mut vals = read_u64s_636(&state, "rt_val", 3).await;
+    vals.sort_unstable();
+    assert_eq!(vals, [0x1111, 0x2222, 0x3333]);
+    let codes = read_u64s_636(&state, "rt_code", 3).await;
+    assert!(
+        codes.iter().all(|&c| c as i64 == libc::SI_QUEUE as i64),
+        "{codes:x?}"
+    );
+    assert_eq!(read_u64_at(&state, "read_ret").await, EINTR_RET);
+}
+
+// #636 (3): the same at an ordinary breakpoint (`tick`), quiet and with a 50 µs timer
+// storm pending at every step-off. Three values are queued at the first hit and three
+// more at the tenth: each is reported once and delivered once with its value, and each
+// of the 20 calls hits the breakpoint once.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn rt_signals_with_values_at_a_breakpoint_and_its_step_off_are_delivered_once() {
+    let _serial = crate::tracer::TEST_SERIAL.lock().await;
+    let rt = libc::SIGRTMIN();
+    for us in ["0", "50"] {
+        let name = format!("debug-636-rt-bp-{us}");
+        let (state, _root) = pthread_state(&name, "t636", SIGNALS_636_FIXTURE).await;
+        let pid = tool(
+            &state,
+            "launch",
+            json!({ "binary": "t636", "args": ["tick", us] }),
+        )
+        .await["pid"]
+            .as_i64()
+            .unwrap();
+        tool(&state, "set_breakpoint", json!({ "addr": "tick" })).await;
+        let mut stop = cont(&state).await;
+        let (mut hits, mut reported) = (0u64, Vec::new());
+        for _ in 0..200 {
+            let r = &stop["stop_reason"];
+            match text(&r["kind"]) {
+                "exiting" => break,
+                "breakpoint" => {
+                    let calls = read_u64_at(&state, "calls").await;
+                    assert_eq!(calls, hits, "us={us}: hit repeated: {stop}");
+                    hits += 1;
+                    if hits == 1 || hits == 10 {
+                        let base = if hits == 1 { 0x100 } else { 0x200 };
+                        sigqueue_636(pid, rt, base + 1);
+                        sigqueue_636(pid, rt + 1, base + 2);
+                        sigqueue_636(pid, rt + 2, base + 3);
+                    }
+                }
+                "signal" => {
+                    let name = text(&r["signal"]);
+                    assert!(name.starts_with("SIGRTMIN"), "us={us}: {stop}");
+                    assert_eq!(r["siginfo"]["code_name"], "SI_QUEUE", "{stop}");
+                    reported.push(r["siginfo"]["value"].as_u64().expect("value"));
+                }
+                _ => panic!("us={us}: {stop}"),
+            }
+            stop = cont(&state).await;
+        }
+        assert_eq!(stop["stop_reason"]["kind"], "exiting", "us={us}: {stop}");
+        assert_eq!(hits, 20, "us={us}");
+        reported.sort_unstable();
+        let want = [0x101, 0x102, 0x103, 0x201, 0x202, 0x203];
+        assert_eq!(reported, want, "us={us}");
+        assert_eq!(read_u64_at(&state, "n_rt").await, 6, "us={us}");
+        let mut vals = read_u64s_636(&state, "rt_val", 6).await;
+        vals.sort_unstable();
+        assert_eq!(vals, want, "us={us}");
+        let codes = read_u64s_636(&state, "rt_code", 6).await;
+        assert!(
+            codes.iter().all(|&c| c as i64 == libc::SI_QUEUE as i64),
+            "{codes:x?}"
+        );
+    }
+}
+
+// #636 (3): `signal_policy` and `send_signal` take real-time signals by name
+// (`SIGRTMIN+n`, `rtmin+n`, `SIGRTMAX-n`, `SIG<n>`), and their table lists every signal
+// up to SIGRTMAX. A pass-through one is delivered without a stop, a sent one with a
+// value is reported with it, and both reach the handler once.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn signal_policy_and_send_signal_take_rt_signals() {
+    let _serial = crate::tracer::TEST_SERIAL.lock().await;
+    let (state, _root) = pthread_state("debug-636-rt-policy", "t636", SIGNALS_636_FIXTURE).await;
+    let pid = tool(&state, "launch", json!({ "binary": "t636" })).await["pid"]
+        .as_i64()
+        .unwrap();
+    let rt = libc::SIGRTMIN();
+    let bp = tool(&state, "set_breakpoint", json!({ "addr": "do_getpid" })).await;
+    let hit = cont(&state).await;
+    assert_eq!(hit["stop_reason"]["kind"], "breakpoint", "{hit}");
+    let p = tool(
+        &state,
+        "signal_policy",
+        json!({ "signals": ["rtmin+1"], "stop": false }),
+    )
+    .await;
+    assert_eq!(p["changed"][0]["signal"], rt_name_636(1), "{p}");
+    assert_eq!(p["changed"][0]["signo"], rt + 1, "{p}");
+    assert_eq!(p["changes"][rt_name_636(1)]["stop"], false, "{p}");
+    let table = p["table"].as_array().unwrap();
+    assert_eq!(table.len(), 64, "{p}");
+    let row = |name: &str| table.iter().find(|r| r["signal"] == name).cloned();
+    assert_eq!(row("SIGRTMAX").unwrap()["signo"], 64, "{p}");
+    let rtmin = row("SIGRTMIN").unwrap();
+    assert_eq!(
+        (rtmin["stop"].clone(), rtmin["pass"].clone()),
+        (json!(true), json!(true))
+    );
+    let err = call_tool(
+        "signal_policy",
+        json!({ "signals": ["SIGRTMIN+99"], "stop": false }),
+        &state,
+    )
+    .await
+    .expect_err("out of range");
+    assert!(format!("{err:#}").contains("SIGRTMIN+99"), "{err:#}");
+    let parsed = tool(
+        &state,
+        "signal_policy",
+        json!({ "signals": ["SIGRTMAX-1"], "pass": true }),
+    )
+    .await;
+    assert_eq!(parsed["changed"][0]["signo"], 63, "{parsed}");
+
+    let sent = tool(
+        &state,
+        "send_signal",
+        json!({ "signal": "SIGRTMIN", "value": 0x55 }),
+    )
+    .await;
+    assert_eq!(sent["signal"], "SIGRTMIN", "{sent}");
+    assert_eq!(sent["signo"], rt, "{sent}");
+    let sent = tool(
+        &state,
+        "send_signal",
+        json!({ "signal": rt_name_636(1), "tid": pid, "value": 0x66 }),
+    )
+    .await;
+    assert_eq!(sent["policy"]["stop"], false, "{sent}");
+    let sent = tool(
+        &state,
+        "send_signal",
+        json!({ "signal": format!("SIG{}", rt + 2), "tid": pid }),
+    )
+    .await;
+    assert_eq!(sent["signal"], rt_name_636(2), "{sent}");
+    tool(&state, "remove_breakpoint", json!({ "id": bp["id"] })).await;
+    let first = cont(&state).await;
+    let (seen, stop) = stops_to_exit_636(&state, first, 20).await;
+    assert_eq!(stop["stop_reason"]["kind"], "exiting", "{seen:?}");
+    let signals: Vec<&Stop636> = seen.iter().filter(|s| s.0 == "signal").collect();
+    assert_eq!(signals.len(), 2, "SIGRTMIN+1 passes through: {seen:?}");
+    assert!(
+        signals
+            .iter()
+            .any(|s| s.1 == "SIGRTMIN" && s.2 == Some(0x55) && s.3 == "SI_QUEUE"),
+        "{seen:?}"
+    );
+    assert!(
+        signals
+            .iter()
+            .any(|s| s.1 == rt_name_636(2) && s.3 == "SI_TKILL"),
+        "{seen:?}"
+    );
+    assert_eq!(read_u64_at(&state, "n_rt").await, 3, "{seen:?}");
+    let sigs = read_u64s_636(&state, "rt_sig", 3).await;
+    let vals = read_u64s_636(&state, "rt_val", 3).await;
+    let mut got: Vec<(u64, u64)> = sigs.into_iter().zip(vals).collect();
+    got.sort_unstable();
+    let rt = rt as u64;
+    assert_eq!(got[0], (rt, 0x55), "{got:x?}");
+    assert_eq!(got[1], (rt + 1, 0x66), "{got:x?}");
+    assert_eq!(got[2].0, rt + 2, "{got:x?}");
+}
+
+// #636 (4): a SIGSEGV (`tgkill`) or SIGBUS (`kill`) sent while the target sits on a
+// `syscall` breakpoint is not the instruction's fault. It is reported once, with the
+// siginfo it was sent with, and delivered once; the breakpoint's hit is not reported a
+// second time for the same call.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_sent_fault_at_a_syscall_breakpoint_does_not_repeat_the_hit() {
+    let _serial = crate::tracer::TEST_SERIAL.lock().await;
+    for (sig, via_kill) in [(libc::SIGSEGV, false), (libc::SIGBUS, true)] {
+        let name = format!("debug-636-sent-fault-{sig}");
+        let (state, _root) = pthread_state(&name, "t636", SIGNALS_636_FIXTURE).await;
+        let pid = tool(&state, "launch", json!({ "binary": "t636" })).await["pid"]
+            .as_i64()
+            .unwrap();
+        let bp = tool(&state, "set_breakpoint", json!({ "addr": "do_getpid+5" })).await;
+        let hit = cont(&state).await;
+        assert_eq!(hit["stop_reason"]["kind"], "breakpoint", "{hit}");
+        let rc = if via_kill {
+            unsafe { libc::kill(pid as i32, sig) as libc::c_long }
+        } else {
+            unsafe { libc::syscall(libc::SYS_tgkill, pid, pid, sig) }
+        };
+        assert_eq!(rc, 0, "send {sig}");
+        let first = cont(&state).await;
+        let (seen, stop) = stops_to_exit_636(&state, first, 10).await;
+        let want = if via_kill { "SI_USER" } else { "SI_TKILL" };
+        let name = if via_kill { "SIGBUS" } else { "SIGSEGV" };
+        assert_eq!(stop["stop_reason"]["kind"], "exiting", "{seen:?}");
+        assert_eq!(seen.len(), 2, "one signal stop, then the exit: {seen:?}");
+        assert_eq!(
+            (seen[0].0.as_str(), seen[0].1.as_str()),
+            ("signal", name),
+            "{seen:?}"
+        );
+        assert_eq!(seen[0].3, want, "{seen:?}");
+        assert_eq!(read_u64_at(&state, "c_segv").await, 1, "{seen:?}");
+        let code = if via_kill {
+            libc::SI_USER
+        } else {
+            libc::SI_TKILL
+        };
+        assert_eq!(read_u64_at(&state, "segv_code").await as i64, code as i64);
+        assert_eq!(
+            read_u64_at(&state, "segv_pid").await,
+            u64::from(std::process::id())
+        );
+        assert_eq!(read_u64_at(&state, "calls").await, 1);
+        assert_eq!(read_u64_at(&state, "last_ret").await, pid as u64);
+        let hits = state
+            .lock()
+            .await
+            .session
+            .hit_count(bp["id"].as_u64().unwrap());
+        assert_eq!(hits, Some(1), "{seen:?}");
+    }
+}
+
+// #636 (review): a pass-through real-time signal (`stop: false, pass: true`) queued at an
+// ordinary breakpoint. The step-off takes the first one before the instruction runs and
+// delivers it on the next resume, from the step's SIGTRAP stop: it must keep the
+// siginfo it was sent with (SI_QUEUE, its value), not read as the tracer's SI_USER with
+// value 0. All six reach the handler once, in the order they were queued.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_pass_through_rt_signal_taken_by_a_step_off_keeps_its_value() {
+    let _serial = crate::tracer::TEST_SERIAL.lock().await;
+    let (state, _root) = pthread_state("debug-636-rt-pass", "t636", SIGNALS_636_FIXTURE).await;
+    let pid = tool(
+        &state,
+        "launch",
+        json!({ "binary": "t636", "args": ["tick"] }),
+    )
+    .await["pid"]
+        .as_i64()
+        .unwrap();
+    let rt = libc::SIGRTMIN();
+    tool(
+        &state,
+        "signal_policy",
+        json!({ "signals": ["SIGRTMIN"], "stop": false, "pass": true }),
+    )
+    .await;
+    tool(&state, "set_breakpoint", json!({ "addr": "tick" })).await;
+    let mut stop = cont(&state).await;
+    let mut hits = 0u64;
+    for _ in 0..40 {
+        match text(&stop["stop_reason"]["kind"]) {
+            "exiting" => break,
+            "breakpoint" => {
+                assert_eq!(read_u64_at(&state, "calls").await, hits, "{stop}");
+                hits += 1;
+                if hits == 1 {
+                    for v in 1..=6 {
+                        sigqueue_636(pid, rt, v);
+                    }
+                }
+            }
+            _ => panic!("{stop}"),
+        }
+        stop = cont(&state).await;
+    }
+    assert_eq!(stop["stop_reason"]["kind"], "exiting", "{stop}");
+    assert_eq!(hits, 20);
+    assert_eq!(read_u64_at(&state, "n_rt").await, 6);
+    let vals = read_u64s_636(&state, "rt_val", 6).await;
+    assert_eq!(vals, [1, 2, 3, 4, 5, 6]);
+    let codes = read_u64s_636(&state, "rt_code", 6).await;
+    assert!(
+        codes.iter().all(|&c| c as i64 == libc::SI_QUEUE as i64),
+        "{codes:x?}"
+    );
 }
