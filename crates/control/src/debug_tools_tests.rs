@@ -13629,7 +13629,8 @@ async fn watch_and_hw_on_ret(
 }
 
 /// A hardware execute breakpoint on the instruction after a watched store (#607) trips
-/// in the watch's own trap (DR6 names both; the kernel sets RF): one stop per pass that
+/// in the watch's own trap (on Intel DR6 names both and the kernel sets RF; on AMD it
+/// names only the watch and Petard takes the hit and sets RF, #643): one stop per pass that
 /// reports both ids, the lower as `breakpoint_id`, each counting every pass, in either
 /// set order and both stop modes.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
