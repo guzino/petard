@@ -14641,17 +14641,26 @@ async fn rt_signals_with_values_at_a_syscall_breakpoint_are_delivered_once() {
     let first = cont(&state).await;
     let (seen, stop) = stops_to_exit_636(&state, first, 20).await;
     assert_eq!(stop["stop_reason"]["kind"], "exiting", "{seen:?}");
-    let mut reported: Vec<u64> = seen
+    // Each send once, with its value; one number's sends first in, first out (the
+    // handler of SIGRTMIN blocks it, so SIGRTMIN+1 may come between its two).
+    let reported: Vec<(String, u64)> = seen
         .iter()
         .filter(|s| s.0 == "signal")
         .map(|s| {
-            assert!(s.1 == rt_name_636(0) || s.1 == rt_name_636(1), "{seen:?}");
             assert_eq!(s.3, "SI_QUEUE", "{seen:?}");
-            s.2.expect("value")
+            (s.1.clone(), s.2.expect("value"))
         })
         .collect();
-    reported.sort_unstable();
-    assert_eq!(reported, [0x1111, 0x2222, 0x3333], "{seen:?}");
+    let of = |n: i32| -> Vec<u64> {
+        reported
+            .iter()
+            .filter(|r| r.0 == rt_name_636(n))
+            .map(|r| r.1)
+            .collect()
+    };
+    assert_eq!(reported.len(), 3, "{seen:?}");
+    assert_eq!(of(0), [0x1111, 0x2222], "{seen:?}");
+    assert_eq!(of(1), [0x3333], "{seen:?}");
     assert!(seen.iter().all(|s| s.0 != "breakpoint"), "{seen:?}");
     assert_eq!(read_u64_at(&state, "n_rt").await, 3, "{seen:?}");
     let mut vals = read_u64s_636(&state, "rt_val", 3).await;

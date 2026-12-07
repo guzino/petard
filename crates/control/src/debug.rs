@@ -5723,7 +5723,15 @@ impl DebugSession {
         } else {
             StepHow::Insn
         };
-        let (mut end, mut watch_hit) = self.step_off_once(tid, addr, how)?;
+        // A system call instruction's first attempt is blocked too (#636): what it would
+        // take is handed back to the kernel anyway (below), and taken off the queue and
+        // queued again it would go behind the signals sent after it, so two real-time
+        // signals of one number would be delivered out of their order.
+        let (mut end, mut watch_hit) = if syscall {
+            self.step_off_blocked(tid, addr, how)?
+        } else {
+            self.step_off_once(tid, addr, how)?
+        };
         // Each retry without a block takes one pending signal off the thread. The other
         // threads are stopped, but kernel timers (`setitimer`, `timer_create`) and other
         // processes can keep sending, so the pending set need not shrink: a 35 µs
@@ -5989,15 +5997,22 @@ impl DebugSession {
         };
         let block = match how {
             StepHow::Insn => step_off_block_mask(),
-            // A sent fault injected into this retry (#636) is blocked for it too, to
-            // be queued again with its siginfo.
+            // A sent fault injected into this retry from its own delivery stop (#636) is
+            // blocked for it too, to be queued again with its siginfo. A fault of the
+            // instruction's own never is: blocked, it would reset the handler.
             StepHow::ToSyscallEntry => {
+                let sent = |d: Signal| {
+                    let si = ptrace::getsiginfo(Pid::from_raw(tid))
+                        .ok()
+                        .map(SigInfo::from);
+                    si.is_some_and(|si| si.signo() == d.as_i32()) && siginfo::is_sent(si)
+                };
                 let fault = self
                     .active_slot()?
                     .tasks
                     .get(tid)
                     .and_then(|t| t.deliver)
-                    .filter(|&d| threads::is_fault(d));
+                    .filter(|&d| threads::is_fault(d) && sent(d));
                 syscall_step_block_mask() | fault.map_or(0, Signal::mask_bit)
             }
         };
