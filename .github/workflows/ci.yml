@@ -1,0 +1,134 @@
+# Copyright 2026 Guzino (https://github.com/guzino)
+# SPDX-License-Identifier: Apache-2.0
+#
+# petard-control tests, fmt and clippy inside the sandbox image (Dockerfile target `ci`),
+# with the same caps / seccomp profile / no-new-privileges as local runs.
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  # Must match RUST_VERSION in Dockerfile; part of the cargo cache key.
+  RUST_VERSION: "1.91.1"
+  CI_IMAGE: petard-ci:latest
+  DOCKER_BUILD_SUMMARY: "false"
+  DOCKER_BUILD_RECORD_UPLOAD: "false"
+
+defaults:
+  run:
+    # Explicit bash gets -o pipefail, so `... | tee log` still fails the step.
+    shell: bash
+
+jobs:
+  sandbox:
+    name: petard-control tests, fmt, clippy (sandbox)
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - uses: docker/setup-buildx-action@v3
+
+      - name: Build sandbox image (target ci)
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          target: ci
+          tags: ${{ env.CI_IMAGE }}
+          load: true
+          cache-from: type=gha,scope=petard-ci-image
+          cache-to: type=gha,mode=max,scope=petard-ci-image
+
+      - name: Restore cargo cache
+        id: cargo-cache
+        uses: actions/cache/restore@v4
+        with:
+          path: |
+            ~/ci-cache/cargo/registry/index
+            ~/ci-cache/cargo/registry/cache
+            ~/ci-cache/cargo/git/db
+            ~/ci-cache/target
+          key: cargo-${{ env.RUST_VERSION }}-${{ hashFiles('Cargo.lock') }}-${{ github.run_id }}
+          restore-keys: |
+            cargo-${{ env.RUST_VERSION }}-${{ hashFiles('Cargo.lock') }}-
+            cargo-${{ env.RUST_VERSION }}-
+
+      - name: Prepare cache dirs for the sandbox user (uid 1000)
+        run: |
+          mkdir -p ~/ci-cache/cargo ~/ci-cache/target
+          sudo chown -R 1000:1000 ~/ci-cache
+
+      - name: Check toolchains (no Go/clang test may be skipped)
+        run: |
+          .github/scripts/sandbox-run.sh '
+            go version | tee /dev/stderr | grep -q "go1.27.4 "
+            clang --version | head -n1 | tee /dev/stderr | grep -q "clang version 14\."
+            clang++ --version >/dev/null
+            gcc --version | head -n1 | tee /dev/stderr | grep -q " 12\.2\."
+            rustc --version | tee /dev/stderr | grep -q "rustc ${{ env.RUST_VERSION }} "
+          '
+
+      - name: cargo fmt --check
+        run: .github/scripts/sandbox-run.sh 'cargo fmt --all --check'
+
+      - name: cargo clippy (petard-control, petard-host)
+        run: >-
+          .github/scripts/sandbox-run.sh
+          'cargo clippy -q --locked -p petard-control -p petard-host --all-targets -- -D warnings'
+
+      - name: cargo test -p petard-control
+        run: |
+          .github/scripts/sandbox-run.sh 'cargo test --locked -p petard-control' 2>&1 \
+            | tee "$RUNNER_TEMP/test-control.log"
+
+      - name: cargo test -p petard-host
+        run: |
+          .github/scripts/sandbox-run.sh 'cargo test --locked -p petard-host' 2>&1 \
+            | tee "$RUNNER_TEMP/test-host.log"
+
+      - name: Test counts
+        if: ${{ !cancelled() }}
+        run: |
+          for log in "$RUNNER_TEMP"/test-*.log; do
+            [ -f "$log" ] || continue
+            sed 's/\x1b\[[0-9;]*m//g' "$log" | awk -v name="$(basename "$log" .log)" '
+              /^test result:/ { for (i = 1; i <= NF; i++) {
+                if ($(i) ~ /^passed;/)  p += $(i-1)
+                if ($(i) ~ /^failed;/)  f += $(i-1)
+                if ($(i) ~ /^ignored;/) g += $(i-1) } }
+              END { printf "%s: %d passed, %d failed, %d ignored\n", name, p, f, g }'
+          done | tee -a "$GITHUB_STEP_SUMMARY"
+
+      - name: Prune workspace crates from the cargo cache
+        if: ${{ !cancelled() && (github.event_name == 'push' || steps.cargo-cache.outputs.cache-matched-key == '') }}
+        run: |
+          .github/scripts/sandbox-run.sh '
+            cd /cache/target/debug 2>/dev/null || exit 0
+            rm -rf deps/petard_* deps/libpetard_* .fingerprint/petard-* build/petard-* \
+              incremental petard-control petard-host petard-ui
+          '
+
+      # main refreshes the shared cache on every push; a PR saves only when nothing was
+      # restored (cold), so PR re-runs do not each upload a multi-GB target dir.
+      - name: Save cargo cache
+        if: ${{ !cancelled() && (github.event_name == 'push' || steps.cargo-cache.outputs.cache-matched-key == '') }}
+        uses: actions/cache/save@v4
+        with:
+          path: |
+            ~/ci-cache/cargo/registry/index
+            ~/ci-cache/cargo/registry/cache
+            ~/ci-cache/cargo/git/db
+            ~/ci-cache/target
+          key: ${{ steps.cargo-cache.outputs.cache-primary-key }}
