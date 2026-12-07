@@ -8,7 +8,9 @@
 //! a "reported" cursor: stop results carry only output that is new since the last one.
 
 use serde_json::{json, Value};
-use std::io::Read;
+use std::fs::File;
+use std::io::{ErrorKind, Read};
+use std::os::fd::{AsRawFd, OwnedFd};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::Duration;
 
@@ -69,42 +71,98 @@ impl Stream {
 pub struct OutputCapture {
     streams: Mutex<[Stream; 2]>,
     closed: Condvar,
+    /// Read end of each pipe, non-blocking, while it is open (#628). Every read of a
+    /// pipe happens under this lock and pushes before releasing it, so `sync` and the
+    /// reader threads take bytes in order and nothing read is ever left unpushed.
+    pipes: Mutex<[Option<File>; 2]>,
 }
 
 impl OutputCapture {
     /// Start draining `stdout` and `stderr` on two background threads.
     pub fn spawn(
-        stdout: Option<impl Read + Send + 'static>,
-        stderr: Option<impl Read + Send + 'static>,
+        stdout: Option<impl Into<OwnedFd>>,
+        stderr: Option<impl Into<OwnedFd>>,
     ) -> Arc<Self> {
         let cap = Arc::new(Self::default());
-        Self::drain(&cap, 0, stdout);
-        Self::drain(&cap, 1, stderr);
+        Self::drain(&cap, 0, stdout.map(Into::into));
+        Self::drain(&cap, 1, stderr.map(Into::into));
         cap
     }
 
-    fn drain(cap: &Arc<Self>, idx: usize, pipe: Option<impl Read + Send + 'static>) {
-        let Some(mut pipe) = pipe else {
+    fn drain(cap: &Arc<Self>, idx: usize, pipe: Option<OwnedFd>) {
+        let Some(pipe) = pipe else {
             cap.lock()[idx].closed = true;
             return;
         };
+        let fd = pipe.as_raw_fd();
+        // SAFETY: `fd` is open and owned by `pipe`.
+        unsafe {
+            let flags = libc::fcntl(fd, libc::F_GETFL);
+            libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK);
+        }
+        cap.pipes_lock()[idx] = Some(File::from(pipe));
         let cap = Arc::clone(cap);
         let _ = std::thread::Builder::new()
             .name(format!(
                 "target-{}",
                 if idx == 0 { "stdout" } else { "stderr" }
             ))
-            .spawn(move || {
-                let mut buf = [0u8; 8192];
-                loop {
-                    match pipe.read(&mut buf) {
-                        Ok(0) | Err(_) => break,
-                        Ok(n) => cap.lock()[idx].push(&buf[..n]),
-                    }
+            .spawn(move || loop {
+                let mut pfd = libc::pollfd {
+                    fd,
+                    events: libc::POLLIN,
+                    revents: 0,
+                };
+                // SAFETY: one valid pollfd; `fd` stays open until this thread closes it
+                // below (`sync` never closes a pipe).
+                let rc = unsafe { libc::poll(&mut pfd, 1, -1) };
+                if rc < 0 && std::io::Error::last_os_error().kind() != ErrorKind::Interrupted {
+                    break;
                 }
-                cap.lock()[idx].closed = true;
-                cap.closed.notify_all();
+                if !cap.read_available(idx, true) {
+                    break;
+                }
             });
+    }
+
+    /// Read what `idx`'s pipe holds now into its tail. False once the pipe hit EOF or
+    /// failed. Only its reader thread (`own`) closes it then and marks it closed: that
+    /// thread may be polling the descriptor.
+    fn read_available(&self, idx: usize, own: bool) -> bool {
+        let mut pipes = self.pipes_lock();
+        let Some(pipe) = pipes[idx].as_mut() else {
+            return false;
+        };
+        let mut buf = [0u8; 8192];
+        loop {
+            match pipe.read(&mut buf) {
+                Ok(0) => break,
+                Ok(n) => self.lock()[idx].push(&buf[..n]),
+                Err(e) if e.kind() == ErrorKind::WouldBlock => return true,
+                Err(e) if e.kind() == ErrorKind::Interrupted => {}
+                Err(_) => break,
+            }
+        }
+        if !own {
+            return false;
+        }
+        pipes[idx] = None;
+        self.lock()[idx].closed = true;
+        self.closed.notify_all();
+        false
+    }
+
+    /// Take everything already written to the pipes into the tails (#628). With the
+    /// target stopped, that is all it printed before the stop, which the reader threads
+    /// may not have reached yet: an `exiting` stop's last line, most of all.
+    pub fn sync(&self) {
+        for idx in 0..2 {
+            self.read_available(idx, false);
+        }
+    }
+
+    fn pipes_lock(&self) -> std::sync::MutexGuard<'_, [Option<File>; 2]> {
+        self.pipes.lock().unwrap_or_else(|e| e.into_inner())
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, [Stream; 2]> {
@@ -156,7 +214,6 @@ impl OutputCapture {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::io::Cursor;
 
     #[test]
     fn tails_are_bounded_and_reports_only_carry_new_output() {
@@ -173,12 +230,25 @@ mod tests {
         assert!(dropped, "older bytes were dropped from the tail");
     }
 
+    /// A pipe pair: (read end, write end).
+    fn pipe() -> (OwnedFd, File) {
+        use std::os::fd::FromRawFd;
+        let mut fds = [0; 2];
+        // SAFETY: `fds` has room for both descriptors, which are then owned here.
+        assert_eq!(unsafe { libc::pipe(fds.as_mut_ptr()) }, 0);
+        // SAFETY: both were just opened and nothing else owns them.
+        unsafe { (OwnedFd::from_raw_fd(fds[0]), File::from_raw_fd(fds[1])) }
+    }
+
     #[test]
     fn capture_drains_pipes_and_settles_on_eof() {
-        let cap = OutputCapture::spawn(
-            Some(Cursor::new(b"out 1\n".to_vec())),
-            Some(Cursor::new(b"err\n".to_vec())),
-        );
+        use std::io::Write;
+        let (out_r, mut out_w) = pipe();
+        let (err_r, mut err_w) = pipe();
+        let cap = OutputCapture::spawn(Some(out_r), Some(err_r));
+        out_w.write_all(b"out 1\n").unwrap();
+        err_w.write_all(b"err\n").unwrap();
+        drop((out_w, err_w));
         cap.settle(Duration::from_secs(2));
         let snap = cap.snapshot(1024);
         assert_eq!(snap["stdout"]["text"], "out 1\n");
@@ -187,5 +257,32 @@ mod tests {
         let new = cap.take_new().unwrap();
         assert_eq!(new["stdout"]["text"], "out 1\n");
         assert!(cap.take_new().is_none());
+    }
+
+    /// #628: what was written before `sync` is in the tail when it returns, whether or
+    /// not the reader thread got to it, in order, and the pipe stays open.
+    #[test]
+    fn sync_takes_everything_already_written() {
+        use std::io::Write;
+        let (out_r, mut out_w) = pipe();
+        let cap = OutputCapture::spawn(Some(out_r), None::<OwnedFd>);
+        let mut want = String::new();
+        for i in 0..2000 {
+            let line = format!("line {i}\n");
+            out_w.write_all(line.as_bytes()).unwrap();
+            want.push_str(&line);
+            if i % 97 == 0 {
+                cap.sync();
+                let snap = cap.snapshot(TAIL_BYTES);
+                assert!(snap["stdout"]["text"].as_str().unwrap().ends_with(&line));
+            }
+        }
+        cap.sync();
+        let snap = cap.snapshot(TAIL_BYTES);
+        assert_eq!(snap["stdout"]["text"], want.as_str());
+        assert_eq!(snap["stdout"]["closed"], false);
+        drop(out_w);
+        cap.settle(Duration::from_secs(2));
+        assert_eq!(cap.snapshot(16)["stdout"]["closed"], true);
     }
 }
