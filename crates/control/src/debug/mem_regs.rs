@@ -1,0 +1,501 @@
+// Copyright 2026 Guzino (https://github.com/guzino)
+// SPDX-License-Identifier: Apache-2.0
+
+//! Memory and register access through /proc/<pid>/mem and ptrace regsets.
+
+use super::*;
+
+impl DebugSession {
+    #[allow(dead_code)]
+    pub fn read_memory(&mut self, addr: u64, len: usize) -> Result<serde_json::Value> {
+        let (val, _, _) = self.read_memory_for_op(addr, len, None)?;
+        Ok(val)
+    }
+
+    /// Reads memory and records a single `op_id`-keyed IR `AddressRange` node with SHA-256 digest.
+    pub fn read_memory_for_op(
+        &mut self,
+        addr: u64,
+        len: usize,
+        op_id: Option<&str>,
+    ) -> Result<(serde_json::Value, Vec<u8>, String)> {
+        let via = self.mem_pid()?;
+        let pid = self.require_pid()?;
+        if len == 0 || len > 1024 * 1024 {
+            bail!("len must be 1..=1048576");
+        }
+        let snap = self.memory.get(pid.as_raw());
+        let shadow = snap
+            .as_ref()
+            .map(|t| t.bp_shadow.clone())
+            .unwrap_or_default();
+        let mut buf = vec![0u8; len];
+        let (holes, masked) = match read_proc_mem(via, addr, &mut buf) {
+            Ok(()) => (
+                Vec::new(),
+                crate::memory::source::mask_breakpoints(addr, &mut buf, &shadow),
+            ),
+            Err(e) => {
+                let regions = snap.map(|t| t.regions).unwrap_or_default();
+                let chunk = crate::memory::source::ProcPtraceSource::read(
+                    via.as_raw(),
+                    addr,
+                    len,
+                    &regions,
+                    &shadow,
+                );
+                if chunk.fully_unreadable() {
+                    return Err(self.escalate_gone(e));
+                }
+                buf = chunk.bytes;
+                (chunk.holes, chunk.masked)
+            }
+        };
+        let digest = crate::memory::ledger::sha256_hex(&buf);
+        let process_id = self.ir.process_node_id();
+        let node_id = self.ir.record_memory_op_with_meta(
+            addr,
+            len,
+            "read_memory",
+            process_id.as_deref(),
+            &crate::ir::MemoryOpIrMeta {
+                op_id,
+                bytes_digest: Some(&digest),
+                before_digest: None,
+                after_digest: None,
+                truncated: len > crate::memory::ledger::PAYLOAD_BYTE_CAP,
+            },
+        );
+        let val = serde_json::json!({
+            "addr": addr,
+            "len": len,
+            "data_hex": hex::encode(&buf),
+            "holes": holes,
+            "masked_breakpoints": masked,
+        });
+        Ok((val, buf, node_id))
+    }
+
+    /// Best-effort read of `before` bytes right before `write_memory`, without mutating IR or view.
+    pub fn read_raw_bytes_for_ledger(&mut self, addr: u64, len: usize) -> Option<Vec<u8>> {
+        if len == 0 || len > 1024 * 1024 {
+            return None;
+        }
+        let via = self.mem_pid().ok()?;
+        let mut buf = vec![0u8; len];
+        read_proc_mem(via, addr, &mut buf).ok()?;
+        // Armed int3s are ours, not the target's: record the original bytes, so reverting a
+        // patch from this "before" image never writes 0xCC back as program text.
+        if let Ok(slot) = self.active_slot() {
+            let end = addr.saturating_add(len as u64);
+            for bp in slot.breakpoints.values() {
+                if let Some(original) = bp.original {
+                    if bp.addr >= addr && bp.addr < end {
+                        let i = (bp.addr - addr) as usize;
+                        if buf[i] == 0xCC {
+                            buf[i] = original;
+                        }
+                    }
+                }
+            }
+        }
+        Some(buf)
+    }
+
+    #[allow(dead_code)]
+    pub fn write_memory(&mut self, addr: u64, data_hex: &str) -> Result<serde_json::Value> {
+        let (val, _, _) = self.write_memory_for_op(addr, data_hex, None, None)?;
+        Ok(val)
+    }
+
+    /// Writes memory and records a single `op_id`-keyed IR `Patch` node with before/after digests.
+    pub fn write_memory_for_op(
+        &mut self,
+        addr: u64,
+        data_hex: &str,
+        op_id: Option<&str>,
+        before_bytes: Option<&[u8]>,
+    ) -> Result<(serde_json::Value, Vec<u8>, String)> {
+        let via = self.mem_pid()?;
+        let pid = self.require_pid()?;
+        self.refuse_at_exit_stop("write_memory", false)?;
+        let data = hex::decode(data_hex).context("data must be hex")?;
+        if data.is_empty() || data.len() > 1024 * 1024 {
+            bail!("data length must be 1..=1048576");
+        }
+        write_proc_mem(via, addr, &data).map_err(|e| self.escalate_gone(e))?;
+        let rearmed = self.keep_breakpoints_armed(via, addr, &data)?;
+        self.memory.wrote(pid.as_raw(), None);
+        let before_digest = before_bytes.map(crate::memory::ledger::sha256_hex);
+        let after_digest = crate::memory::ledger::sha256_hex(&data);
+        let process_id = self.ir.process_node_id();
+        let node_id = self.ir.record_memory_op_with_meta(
+            addr,
+            data.len(),
+            "write_memory",
+            process_id.as_deref(),
+            &crate::ir::MemoryOpIrMeta {
+                op_id,
+                bytes_digest: None,
+                before_digest: before_digest.as_deref(),
+                after_digest: Some(&after_digest),
+                truncated: data.len() > crate::memory::ledger::PAYLOAD_BYTE_CAP
+                    || before_bytes
+                        .is_some_and(|b| b.len() > crate::memory::ledger::PAYLOAD_BYTE_CAP),
+            },
+        );
+        let mut val = serde_json::json!({ "ok": true, "addr": addr, "len": data.len() });
+        if !rearmed.is_empty() {
+            val["breakpoints_kept"] = serde_json::json!(rearmed);
+            val["note"] = serde_json::json!(
+                "The write covered software breakpoints: they stay armed over the new bytes, which they restore when removed."
+            );
+        }
+        Ok((val, data, node_id))
+    }
+
+    /// A write over software breakpoints replaced their int3: adopt the written byte as
+    /// each one's original (so removing it restores the patch, not the stale byte) and put
+    /// the int3 back unless that breakpoint is the one currently stepped over. Returns the
+    /// ids kept armed.
+    fn keep_breakpoints_armed(&mut self, via: Pid, addr: u64, data: &[u8]) -> Result<Vec<u64>> {
+        let end = addr.saturating_add(data.len() as u64);
+        let slot = self.active_slot_mut()?;
+        let stepping = slot.pending_rearm.map(|(id, _)| id);
+        let mut kept = Vec::new();
+        let mut rewrite = Vec::new();
+        for bp in slot.breakpoints.values_mut() {
+            if bp.original.is_none() || bp.addr < addr || bp.addr >= end {
+                continue;
+            }
+            // Writing an int3 over a breakpoint is not new program text: keep the original.
+            let written = data[(bp.addr - addr) as usize];
+            if written != 0xCC {
+                bp.original = Some(written);
+            }
+            if bp.enabled && stepping != Some(bp.id) {
+                rewrite.push(bp.addr);
+            }
+            kept.push(bp.id);
+        }
+        if !self.int3_lifted() {
+            for at in rewrite {
+                write_proc_mem(via, at, &[0xCC]).map_err(|e| self.escalate_gone(e))?;
+            }
+        }
+        if !kept.is_empty() {
+            self.sync_ir_breakpoints();
+        }
+        kept.sort_unstable();
+        Ok(kept)
+    }
+
+    pub fn get_regs(&mut self) -> Result<serde_json::Value> {
+        self.require_live_pid()?;
+        let tid = self.current_tid()?;
+        let regs = get_user_regs(tid).map_err(|e| self.escalate_gone(e))?;
+        let pc_location = regs
+            .get("rip")
+            .and_then(Value::as_u64)
+            .and_then(|rip| self.resolver().ok()?.label(rip));
+        let mut out =
+            serde_json::json!({ "regs": regs, "pc_location": pc_location, "tid": tid.as_raw() });
+        // At a syscall-entry stop rax is no result yet (#636): say what the thread is at.
+        if let Some(entry) = syscall_entry_of(tid.as_raw()) {
+            out["syscall_entry"] = entry;
+        }
+        Ok(out)
+    }
+
+    /// Refuse a state-changing `tool` at an exit stop (#556): the exit cannot be
+    /// cancelled, so a write there would only be lost. At the process's `exiting` stop
+    /// every write is refused; at one thread's exit stop (`thread_exiting`, or a thread
+    /// killed by another's `exit_group`) only writes to that thread's registers
+    /// (`thread_regs`), since memory stays shared with the threads that live on.
+    pub(super) fn refuse_at_exit_stop(&self, tool: &str, thread_regs: bool) -> Result<()> {
+        let slot = self.active_slot()?;
+        let exiting = slot
+            .tasks
+            .tids()
+            .into_iter()
+            .find(|&t| slot.tasks.get(t).is_some_and(|x| x.exiting && x.group_exit));
+        if let Some(tid) = exiting {
+            bail!(
+                "the process is at its exiting stop (thread {tid}): the exit cannot be cancelled, so {tool} would change nothing. Reads still work; continue to let the exit finish, or launch again to rerun"
+            );
+        }
+        let current = slot.tasks.current;
+        if thread_regs
+            && slot
+                .tasks
+                .get(current)
+                .is_some_and(|t| t.exiting || t.exit_seen)
+        {
+            bail!(
+                "thread {current} is at its exit stop: its exit cannot be cancelled, so {tool} would change nothing. Reads still work; select_thread another thread, or continue"
+            );
+        }
+        Ok(())
+    }
+
+    pub fn set_regs(&mut self, regs: &serde_json::Value) -> Result<serde_json::Value> {
+        let pid = self.require_live_pid()?;
+        self.refuse_at_exit_stop("set_regs", true)?;
+        let tid = self.current_tid()?;
+        set_user_regs(tid, regs).map_err(|e| self.escalate_gone(e))?;
+        let now = get_user_regs(tid).ok().map(|r| (tid.as_raw(), r));
+        self.memory.wrote(pid.as_raw(), now);
+        let mut out = serde_json::json!({ "ok": true });
+        // A call not yet run overwrites rax with its result (#636).
+        if let Some(entry) = syscall_entry_of(tid.as_raw()) {
+            if regs.get("rax").is_some() {
+                out["note"] = serde_json::json!(
+                    "the thread is at a syscall-entry stop: the call has not run yet, and its \
+                     result will overwrite rax; set orig_rax or the argument registers to change \
+                     the call"
+                );
+            }
+            out["syscall_entry"] = entry;
+        }
+        Ok(out)
+    }
+
+    pub fn maps(&mut self) -> Result<Vec<MapEntry>> {
+        let via = self.mem_pid()?.as_raw();
+        let pid = self.require_pid()?.as_raw();
+        let regions = memory::read_regions(via).map_err(|e| self.escalate_gone(e))?;
+        let maps = regions.iter().map(MapEntry::from).collect();
+        self.memory.refresh_regions(pid, via, regions);
+        Ok(maps)
+    }
+}
+
+pub(super) fn parse_maps(pid: i32) -> Result<Vec<MapEntry>> {
+    Ok(memory::read_regions(pid)?
+        .iter()
+        .map(MapEntry::from)
+        .collect())
+}
+
+impl From<&memory::MemRegion> for MapEntry {
+    fn from(r: &memory::MemRegion) -> Self {
+        Self {
+            start: r.start,
+            end: r.end,
+            perms: r.perms.clone(),
+            path: r.path.clone(),
+        }
+    }
+}
+
+/// 8 bytes of `pid`'s memory at `addr` (little-endian), with each planted int3 in
+/// `shadow` (address -> original byte) read back as the original. The unwinders read
+/// code through this too: a breakpoint on a Go function's `name+0` would otherwise hide
+/// the stack check `at_entry_frame` matches (#631).
+pub(super) fn read_u64_unpatched(pid: Pid, shadow: &BTreeMap<u64, u8>, addr: u64) -> Option<u64> {
+    let mut b = [0u8; 8];
+    read_proc_mem(pid, addr, &mut b).ok()?;
+    for (&at, &original) in shadow.range(addr..addr.saturating_add(8)) {
+        b[(at - addr) as usize] = original;
+    }
+    Some(u64::from_le_bytes(b))
+}
+
+pub(super) fn read_proc_mem(pid: Pid, addr: u64, buf: &mut [u8]) -> Result<()> {
+    let want = buf.len();
+    {
+        let local = IoSliceMut::new(buf);
+        let remote = nix::sys::uio::RemoteIoVec {
+            base: addr as usize,
+            len: want,
+        };
+        match nix::sys::uio::process_vm_readv(pid, &mut [local], &[remote]) {
+            Ok(n) if n == want => return Ok(()),
+            Ok(_) | Err(_) => {}
+        }
+    }
+    let mut offset = 0usize;
+    while offset < buf.len() {
+        let word = ptrace::read(pid, (addr as usize + offset) as ptrace::AddressType)
+            .map_err(|e| anyhow!("ptrace read: {e}"))? as u64;
+        let bytes = word.to_ne_bytes();
+        let take = (buf.len() - offset).min(8);
+        buf[offset..offset + take].copy_from_slice(&bytes[..take]);
+        offset += take;
+    }
+    Ok(())
+}
+
+pub(super) fn write_proc_mem(pid: Pid, addr: u64, data: &[u8]) -> Result<()> {
+    let local = IoSlice::new(data);
+    let remote = nix::sys::uio::RemoteIoVec {
+        base: addr as usize,
+        len: data.len(),
+    };
+    match nix::sys::uio::process_vm_writev(pid, &[local], &[remote]) {
+        Ok(n) if n == data.len() => return Ok(()),
+        Ok(_) | Err(_) => {}
+    }
+    let mut offset = 0usize;
+    while offset < data.len() {
+        let aligned = (addr as usize + offset) & !7;
+        let mut word = if aligned == addr as usize + offset && data.len() - offset >= 8 {
+            0u64
+        } else {
+            ptrace::read(pid, aligned as ptrace::AddressType).unwrap_or(0) as u64
+        };
+        let mut bytes = word.to_ne_bytes();
+        while offset < data.len() {
+            let bi = (addr as usize + offset) - aligned;
+            if bi >= 8 {
+                break;
+            }
+            bytes[bi] = data[offset];
+            offset += 1;
+        }
+        word = u64::from_ne_bytes(bytes);
+        unsafe {
+            let ret = libc::ptrace(
+                libc::PTRACE_POKEDATA,
+                pid.as_raw(),
+                aligned as *const libc::c_void,
+                word as *const libc::c_void,
+            );
+            if ret == -1 {
+                return Err(anyhow!("PTRACE_POKEDATA failed: {}", Errno::last()));
+            }
+        }
+    }
+    Ok(())
+}
+
+pub(super) fn get_user_regs(pid: Pid) -> Result<serde_json::Value> {
+    let regs = read_user_regs(pid)?;
+    Ok(serde_json::json!({
+        "r15": regs.r15,
+        "r14": regs.r14,
+        "r13": regs.r13,
+        "r12": regs.r12,
+        "rbp": regs.rbp,
+        "rbx": regs.rbx,
+        "r11": regs.r11,
+        "r10": regs.r10,
+        "r9": regs.r9,
+        "r8": regs.r8,
+        "rax": regs.rax,
+        "rcx": regs.rcx,
+        "rdx": regs.rdx,
+        "rsi": regs.rsi,
+        "rdi": regs.rdi,
+        "orig_rax": regs.orig_rax,
+        "rip": regs.rip,
+        "cs": regs.cs,
+        "eflags": regs.eflags,
+        "rsp": regs.rsp,
+        "ss": regs.ss,
+        "fs_base": regs.fs_base,
+        "gs_base": regs.gs_base,
+        "ds": regs.ds,
+        "es": regs.es,
+        "fs": regs.fs,
+        "gs": regs.gs,
+    }))
+}
+
+pub(super) fn read_user_regs(pid: Pid) -> Result<libc::user_regs_struct> {
+    let mut regs: libc::user_regs_struct = unsafe { std::mem::zeroed() };
+    let iov = libc::iovec {
+        iov_base: &mut regs as *mut _ as *mut libc::c_void,
+        iov_len: std::mem::size_of_val(&regs),
+    };
+    let ret = unsafe {
+        libc::ptrace(
+            libc::PTRACE_GETREGSET,
+            pid.as_raw(),
+            libc::NT_PRSTATUS as *const libc::c_void,
+            &iov as *const _ as *const libc::c_void,
+        )
+    };
+    if ret == -1 {
+        let ret2 = unsafe {
+            libc::ptrace(
+                libc::PTRACE_GETREGS,
+                pid.as_raw(),
+                std::ptr::null::<libc::c_void>(),
+                &mut regs as *mut _ as *mut libc::c_void,
+            )
+        };
+        if ret2 == -1 {
+            return Err(anyhow!("get regs failed: {}", Errno::last()));
+        }
+    }
+    Ok(regs)
+}
+
+pub(super) fn set_user_regs(pid: Pid, regs_json: &serde_json::Value) -> Result<()> {
+    let mut regs: libc::user_regs_struct = unsafe { std::mem::zeroed() };
+    let current = get_user_regs(pid)?;
+    macro_rules! set_reg {
+        ($field:ident) => {
+            regs.$field = regs_json
+                .get(stringify!($field))
+                .and_then(|v| v.as_u64())
+                .or_else(|| current.get(stringify!($field)).and_then(|v| v.as_u64()))
+                .unwrap_or(0);
+        };
+    }
+    set_reg!(r15);
+    set_reg!(r14);
+    set_reg!(r13);
+    set_reg!(r12);
+    set_reg!(rbp);
+    set_reg!(rbx);
+    set_reg!(r11);
+    set_reg!(r10);
+    set_reg!(r9);
+    set_reg!(r8);
+    set_reg!(rax);
+    set_reg!(rcx);
+    set_reg!(rdx);
+    set_reg!(rsi);
+    set_reg!(rdi);
+    set_reg!(orig_rax);
+    set_reg!(rip);
+    set_reg!(cs);
+    set_reg!(eflags);
+    set_reg!(rsp);
+    set_reg!(ss);
+    set_reg!(fs_base);
+    set_reg!(gs_base);
+    set_reg!(ds);
+    set_reg!(es);
+    set_reg!(fs);
+    set_reg!(gs);
+
+    let iov = libc::iovec {
+        iov_base: &regs as *const _ as *mut libc::c_void,
+        iov_len: std::mem::size_of_val(&regs),
+    };
+    let ret = unsafe {
+        libc::ptrace(
+            libc::PTRACE_SETREGSET,
+            pid.as_raw(),
+            libc::NT_PRSTATUS as *const libc::c_void,
+            &iov as *const _ as *const libc::c_void,
+        )
+    };
+    if ret == -1 {
+        let ret2 = unsafe {
+            libc::ptrace(
+                libc::PTRACE_SETREGS,
+                pid.as_raw(),
+                std::ptr::null::<libc::c_void>(),
+                &regs as *const _ as *const libc::c_void,
+            )
+        };
+        if ret2 == -1 {
+            return Err(anyhow!("set regs failed: {}", Errno::last()));
+        }
+    }
+    Ok(())
+}
