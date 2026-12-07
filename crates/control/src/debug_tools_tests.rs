@@ -3493,7 +3493,11 @@ async fn list_threads_reports_blocking_syscalls_in_a_deadlock() {
         "{poller}"
     );
     let wchan = &poller["wchan_before_stop"];
-    assert!(wchan.is_null() || text(wchan).contains("epoll"), "{poller}");
+    // The kernel symbol is `ep_poll` (fs/eventpoll.c); kernels that hide wchan give null.
+    assert!(
+        wchan.is_null() || ["epoll", "ep_poll"].iter().any(|s| text(wchan).contains(s)),
+        "{poller}"
+    );
     let receiver = named("receiver");
     let sc = &receiver["syscall"];
     assert_eq!(sc["name"], "recvfrom", "{receiver}");
