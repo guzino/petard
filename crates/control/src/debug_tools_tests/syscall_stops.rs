@@ -712,6 +712,137 @@ async fn step_over_a_seccomp_trapped_syscall_leaves_no_stray_sigtrap() {
     }
 }
 
+/// One `do_getpid` under a seccomp filter that traps `getpid` (SIGSYS), then a pause.
+/// Exits 42 when the handler ran once, with SYS_SECCOMP.
+const SECCOMP_ONCE_657_FIXTURE: &str = r#"#define _GNU_SOURCE
+#include <linux/filter.h>
+#include <linux/seccomp.h>
+#include <signal.h>
+#include <stddef.h>
+#include <string.h>
+#include <sys/prctl.h>
+#include <sys/syscall.h>
+#include <unistd.h>
+volatile unsigned long c_sys, sys_code;
+long do_getpid(void);
+__asm__(".text\n.globl do_getpid\n.type do_getpid,@function\ndo_getpid:\n mov $39, %eax\n syscall\n ret\n.size do_getpid,.-do_getpid\n");
+static void on_sys(int sig, siginfo_t *si, void *uc) {
+    (void)sig; (void)uc;
+    c_sys++;
+    sys_code = (unsigned long)(long)si->si_code;
+}
+int main(void) {
+    struct sigaction sa;
+    memset(&sa, 0, sizeof sa);
+    sa.sa_sigaction = on_sys;
+    sa.sa_flags = SA_SIGINFO;
+    sigaction(SIGSYS, &sa, NULL);
+    if (prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0)) return 7;
+    struct sock_filter f[] = {
+        BPF_STMT(BPF_LD | BPF_W | BPF_ABS, offsetof(struct seccomp_data, nr)),
+        BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, SYS_getpid, 0, 1),
+        BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_TRAP),
+        BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ALLOW),
+    };
+    struct sock_fprog prog = {4, f};
+    if (syscall(SYS_seccomp, SECCOMP_SET_MODE_FILTER, 0, &prog)) return 8;
+    do_getpid();
+    usleep(300000);
+    return c_sys == 1 && sys_code == 1 ? 42 : 43;
+}
+"#;
+
+// #657 (4): the step over a seccomp-trapped `syscall` takes the step's trap behind the
+// SIGSYS. Its fallback when no trap comes in 2 s, a SIGSTOP of Petard's, is forced here
+// (`SYSCALL_STEP_TRAP_TIMEOUT_FOR`): the trap still comes first, and that SIGSTOP stays
+// queued. A `detach`, `continue` or `step` after it reports no SIGSTOP, delivers the
+// SIGSYS once with SYS_SECCOMP, and does not leave a detached target stopped.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_forced_step_trap_timeout_leaves_no_sigstop_behind() {
+    let _serial = crate::tracer::TEST_SERIAL.lock().await;
+    struct Unset;
+    impl Drop for Unset {
+        fn drop(&mut self) {
+            *crate::debug::SYSCALL_STEP_TRAP_TIMEOUT_FOR
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()) = None;
+        }
+    }
+    let _unset = Unset;
+    for how in ["detach", "continue", "step"] {
+        let (state, _root) = pthread_state(
+            &format!("debug-657-step-timeout-{how}"),
+            "t657s",
+            SECCOMP_ONCE_657_FIXTURE,
+        )
+        .await;
+        let pid = tool(&state, "launch", json!({ "binary": "t657s" })).await["pid"]
+            .as_i64()
+            .unwrap();
+        *crate::debug::SYSCALL_STEP_TRAP_TIMEOUT_FOR.lock().unwrap() = Some(pid as i32);
+        let bp = tool(&state, "set_breakpoint", json!({ "addr": "do_getpid+5" })).await;
+        let hit = cont(&state).await;
+        assert_eq!(hit["stop_reason"]["kind"], "breakpoint", "{how}: {hit}");
+        tool(&state, "remove_breakpoint", json!({ "id": bp["id"] })).await;
+        let s = within(
+            &state,
+            std::time::Duration::from_secs(20),
+            tool(&state, "step", json!({})),
+        )
+        .await
+        .expect("step returned");
+        assert_eq!(s["stop_reason"]["signal"], "SIGSYS", "{how}: {s}");
+        assert_eq!(s["stop_reason"]["siginfo"]["code"], 1, "{how}: {s}");
+        // The fallback ran: its SIGSTOP is still queued on the thread.
+        let pending = proc_status(pid, "SigPnd:")
+            .and_then(|m| u64::from_str_radix(m.trim(), 16).ok())
+            .unwrap_or(0);
+        assert_ne!(pending & (1 << (libc::SIGSTOP - 1)), 0, "{how}: {s}");
+        if how == "detach" {
+            tool(&state, "detach", json!({})).await;
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            let mut st = String::new();
+            while std::time::Instant::now() < deadline {
+                st = proc_status(pid, "State:").unwrap_or_default();
+                if st.is_empty() || st.starts_with('Z') || st.starts_with('T') {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+            if st.starts_with('T') {
+                unsafe { libc::kill(pid as i32, libc::SIGKILL) };
+            }
+            let mut status = 0;
+            unsafe { libc::waitpid(pid as i32, &mut status, libc::__WALL) };
+            assert!(!st.starts_with('T'), "detached target left stopped: {st}");
+            assert!(
+                libc::WIFEXITED(status) && libc::WEXITSTATUS(status) == 42,
+                "SIGSYS delivered once with SYS_SECCOMP: {status:#x}"
+            );
+            continue;
+        }
+        let mut stop = tool(&state, how, json!({})).await;
+        let mut seen = Vec::new();
+        for _ in 0..10 {
+            let r = &stop["stop_reason"];
+            seen.push(format!("{}:{}", text(&r["kind"]), text(&r["signal"])));
+            if r["kind"] == "exiting" {
+                break;
+            }
+            stop = cont(&state).await;
+        }
+        assert_eq!(stop["stop_reason"]["kind"], "exiting", "{how}: {seen:?}");
+        assert!(
+            !seen
+                .iter()
+                .any(|s| s.contains("SIGSTOP") || s.starts_with("signal:SIGTRAP")),
+            "{how}: {seen:?}"
+        );
+        assert_eq!(read_u64_at(&state, "c_sys").await, 1, "{how}: {seen:?}");
+        assert_eq!(stop["stop_reason"]["exit_code"], 42, "{how}: {seen:?}");
+    }
+}
+
 // #642 (1): a SIGSEGV a POSIX timer sends (SI_TIMER) while the target sits on a
 // `syscall` breakpoint is no more the instruction's fault than a `kill`ed one (#636): it
 // is reported once, with its siginfo, delivered once, and the hit is not reported again.

@@ -982,3 +982,22 @@ pub(super) fn sigqueue_636(pid: i64, sig: i32, value: u64) {
     };
     assert_eq!(rc, 0, "rt_sigqueueinfo {sig}");
 }
+
+/// Wait (up to 10 s) until signal `sig` is pending on process `pid` (`ShdPnd`).
+pub(super) fn wait_shared_pending(pid: i64, sig: i32) {
+    let bit = 1u64 << (sig - 1);
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    loop {
+        let pending = proc_status(pid, "ShdPnd:")
+            .and_then(|m| u64::from_str_radix(m.trim(), 16).ok())
+            .unwrap_or(0);
+        if pending & bit != 0 {
+            return;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "signal {sig} never pending on {pid}"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+}

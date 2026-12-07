@@ -634,8 +634,13 @@ impl DebugSession {
             let tp = Pid::from_raw(tid);
             // Only an int3 trap belongs to the breakpoint. A data watchpoint after a
             // 1-byte instruction at `addr`, or a SIGTRAP the program sent itself, also
-            // leaves RIP there: those stops are kept.
-            if !is_int3_trap(tp) {
+            // leaves RIP there: those stops are kept. An int3 merged into the program's
+            // blocked SIGTRAP (#657) is the breakpoint's; that SIGTRAP is kept.
+            let rip = get_user_regs(tp)
+                .ok()
+                .and_then(|r| r.get("rip").and_then(Value::as_u64));
+            let merged = merged_program_trap(task, tid, task.held_siginfo, rip);
+            if !is_int3_trap(tp) && merged.is_none() {
                 continue;
             }
             let Ok(mut regs) = get_user_regs(tp) else {
@@ -648,6 +653,7 @@ impl DebugSession {
             if set_user_regs(tp, &regs).is_ok() {
                 task.held = None;
                 task.held_siginfo = None;
+                task.program_trap = merged;
                 rewound.push(tid);
             }
         }

@@ -63,7 +63,7 @@ impl DebugSession {
                  which is never delivered)"
             );
         };
-        let si = task.siginfo.filter(|si| si.signo() == pending.as_i32());
+        let si = task.siginfo_for(pending);
         let (fault_pc, resumes) = (task.signal_pc, task.resumes);
         if action == SignalAction::Deliver {
             if let Some(t) = self.active_slot_mut()?.tasks.get_mut(tid) {
@@ -105,6 +105,7 @@ impl DebugSession {
         }
         if let Some(t) = self.active_slot_mut()?.tasks.get_mut(tid) {
             t.deliver = replacement;
+            t.deliver_siginfo = None;
             t.withheld = None;
             if foreign_stop.is_some() {
                 // No longer the stop `detach` keeps.
@@ -545,6 +546,68 @@ pub(super) fn restore_siginfo(tid: i32, sig: Signal, si: Option<SigInfo>) {
             tracing::debug!(tid, %e, "PTRACE_SETSIGINFO for a held signal");
         }
     }
+}
+
+/// The program's own SIGTRAP that a debugger trap of `tid` (whose stop has siginfo `si`)
+/// merged into (#657), if it did. With SIGTRAP blocked and pending, an `int3`, a
+/// hardware breakpoint, a watchpoint or a single-step trap is forced onto the thread
+/// (`force_sig`): the kernel unblocks SIGTRAP, resets its handler to SIG_DFL and, the
+/// signal being pending already, drops the trap's own siginfo. The stop then reads as
+/// the program's sent SIGTRAP, with SIGTRAP unblocked and at SIG_DFL. Only a stop of a
+/// `PTRACE_CONT` (not a step's) at `stop_pc`; where it is (an `int3` site of ours one
+/// byte before, a debug-register hit) is the caller's to check. A sent SIGTRAP taken
+/// at once on that resume, before any instruction ran, stops at the resume's RIP with
+/// SIGTRAP unblocked then: that one is the program's, even where an `int3` of ours
+/// precedes RIP (a 1-byte instruction just stepped off).
+pub(super) fn merged_program_trap(
+    task: &threads::Task,
+    tid: i32,
+    si: Option<SigInfo>,
+    stop_pc: Option<u64>,
+) -> Option<SigInfo> {
+    let blocked_at_cont = task.sigtrap_blocked_at_cont?;
+    if !siginfo::is_sent_trap(si) || !(blocked_at_cont || stop_pc != task.resume_pc) {
+        return None;
+    }
+    si.filter(|_| sigtrap_reset_by_kernel(tid))
+}
+
+/// SIGTRAP is unblocked, not ignored and has no handler on `tid` (`SigBlk`, `SigIgn`,
+/// `SigCgt` in /proc): as `force_sig` leaves it after a trap met it blocked.
+fn sigtrap_reset_by_kernel(tid: i32) -> bool {
+    let bit = Signal::SIGTRAP.mask_bit();
+    let status = fs::read_to_string(format!("/proc/{tid}/status")).unwrap_or_default();
+    let field = |name: &str| {
+        status
+            .lines()
+            .find_map(|l| u64::from_str_radix(l.strip_prefix(name)?.trim(), 16).ok())
+    };
+    ["SigBlk:", "SigIgn:", "SigCgt:"]
+        .into_iter()
+        .all(|name| field(name).is_some_and(|m| m & bit == 0))
+}
+
+/// Before `PTRACE_CONT` or detach of `tid`: the program's SIGTRAP that a debugger trap
+/// merged into (`Task::program_trap`, #657) goes back to the thread, blocked and
+/// pending, as the program left it (the merge unblocked it). Its siginfo is kept, as
+/// `SI_QUEUE` when it was `SI_USER` or `SI_TKILL` (`requeue_signal_with`). Returns
+/// whether SIGTRAP is blocked for the resume (`Task::sigtrap_blocked_at_cont`).
+pub(super) fn requeue_program_trap(tgid: i32, tid: i32, trap: Option<SigInfo>) -> bool {
+    let bit = Signal::SIGTRAP.mask_bit();
+    let mask = sigmask_of(tid).ok();
+    let Some(si) = trap else {
+        return mask.is_some_and(|m| m & bit != 0);
+    };
+    let blocked = match mask {
+        Some(m) if m & bit != 0 => true,
+        Some(m) => set_sigmask(tid, m | bit).is_ok(),
+        None => false,
+    };
+    if !blocked {
+        tracing::warn!(tid, "the program's SIGTRAP is queued again unblocked");
+    }
+    requeue_signal_with(tgid, tid, Signal::SIGTRAP, Some(si));
+    blocked
 }
 
 /// `signo` is in `tid`'s blocked mask (`SigBlk` in /proc): sent to it, it stays pending.
