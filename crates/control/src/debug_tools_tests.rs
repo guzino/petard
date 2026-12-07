@@ -13708,3 +13708,238 @@ async fn a_users_sigstop_merged_with_the_attach_stop_is_kept() {
     target.expect_lines(&["back"]);
     target.runs_untraced();
 }
+
+/// `MERGED_SIGSTOP_FIXTURE` attached, its worker let go (`go`): `(target, pid, worker)`
+/// with every thread stopped and the worker not yet in `vfork`.
+async fn merged_fixture_attached(
+    state: &Arc<Mutex<AppState>>,
+    root: &Path,
+) -> (PipedTarget, i32, i64) {
+    let target = PipedTarget::spawn(root, "ms");
+    let pid = target.pid();
+    target.expect_lines(&["ready"]);
+    bounded(state, "attach", json!({ "pid": pid }), pid).await;
+    bounded(
+        state,
+        "write_memory",
+        json!({ "addr": "go", "data": "01000000" }),
+        pid,
+    )
+    .await;
+    let worker = thread_rows(pid)
+        .into_iter()
+        .map(|r| r.0)
+        .find(|&t| t != i64::from(pid))
+        .expect("worker thread");
+    (target, pid, worker)
+}
+
+/// #628: a stop that is not a timeout's no longer waits without bound for a thread that
+/// cannot take its SIGSTOP. The main thread's SIGUSR1 stop comes while the worker sleeps
+/// in `vfork` (`D`, its child waiting on stdin): `continue` returns within the 2 s grace
+/// with the worker in `unstopped_tids`, the next `continue {timeout_ms}` within its
+/// timeout, and once the vfork child exits the stop is collected and the target runs on.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_stop_with_a_thread_in_vfork_returns_in_bounded_time() {
+    let _serial = crate::tracer::TEST_SERIAL.lock().await;
+    let (state, root) = pthread_state("bounded-all-stop", "ms", MERGED_SIGSTOP_FIXTURE).await;
+    let (mut target, pid, worker) = merged_fixture_attached(&state, &root).await;
+    let started = std::time::Instant::now();
+    let cont = tokio::spawn({
+        let state = state.clone();
+        async move { call_tool("continue", json!({ "timeout_ms": 60000 }), &state).await }
+    });
+    assert_eq!(worker_in_vfork(pid), worker);
+    std::fs::write(root.join("usr1-now"), b"").unwrap();
+    let stop = tokio::time::timeout(std::time::Duration::from_secs(20), cont)
+        .await
+        .expect("continue wedged on the thread in vfork")
+        .unwrap()
+        .expect("continue");
+    let elapsed = started.elapsed();
+    let reason = &stop["stop_reason"];
+    assert_eq!(reason["signal"], "SIGUSR1", "{stop}");
+    assert_eq!(reason["tid"], pid, "{stop}");
+    assert_eq!(reason["unstopped_tids"], json!([worker]), "{stop}");
+    assert!(
+        elapsed < std::time::Duration::from_secs(8),
+        "{elapsed:?}: {stop}"
+    );
+    let summary = reason["thread_summary"].as_array().expect("thread_summary");
+    let row = summary
+        .iter()
+        .find(|t| t["tid"] == worker)
+        .expect("worker row");
+    assert_eq!(row["state"], "D", "{stop}");
+    // Still in `vfork`: the next `continue` collects, within its own timeout.
+    let (again, ms) = timed(&state, "continue", json!({ "timeout_ms": 300 })).await;
+    assert_eq!(again["stop_reason"]["kind"], "timeout", "{again}");
+    assert_eq!(
+        again["stop_reason"]["unstopped_tids"],
+        json!([worker]),
+        "{again}"
+    );
+    assert!(ms < 3000, "{ms} ms: {again}");
+    target.release();
+    // Out of `vfork` now: its stop is collected and the target runs again, to the
+    // timeout, every thread stopped.
+    while thread_rows(pid).iter().any(|r| r.1 == 'D') {
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    let (done, ms) = timed(&state, "continue", json!({ "timeout_ms": 500 })).await;
+    assert_eq!(done["stop_reason"]["kind"], "timeout", "{done}");
+    assert!(
+        done["stop_reason"].get("unstopped_tids").is_none(),
+        "{done}"
+    );
+    assert!(ms < 3000, "{ms} ms: {done}");
+    bounded(&state, "detach", json!({}), pid).await;
+    target.expect_lines(&["back"]);
+    target.runs_untraced();
+}
+
+/// #628 (item 4 of #614's follow-ups): the merged-SIGSTOP hold of `absorb_bystander`.
+/// The worker's `PTRACE_O_TRACEVFORKDONE` is cleared, as for a thread still under other
+/// options, so it leaves `vfork` with no event stop and its first report is the SIGSTOP
+/// stop itself, collected while the main thread's SIGUSR1 stop is taken: the user's
+/// SIGSTOP, pending first, that Petard's merged into. Held, reported by the next
+/// `continue`, and kept by `detach`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_merged_sigstop_collected_beside_another_stop_is_kept() {
+    let _serial = crate::tracer::TEST_SERIAL.lock().await;
+    let (state, root) =
+        pthread_state("merged-sigstop-bystander", "ms", MERGED_SIGSTOP_FIXTURE).await;
+    let (mut target, pid, worker) = merged_fixture_attached(&state, &root).await;
+    let options = nix::sys::ptrace::Options::PTRACE_O_TRACEEXEC
+        | nix::sys::ptrace::Options::PTRACE_O_EXITKILL
+        | nix::sys::ptrace::Options::PTRACE_O_TRACESYSGOOD
+        | nix::sys::ptrace::Options::PTRACE_O_TRACECLONE
+        | nix::sys::ptrace::Options::PTRACE_O_TRACEFORK
+        | nix::sys::ptrace::Options::PTRACE_O_TRACEVFORK
+        | nix::sys::ptrace::Options::PTRACE_O_TRACEEXIT;
+    let w = nix::unistd::Pid::from_raw(worker as i32);
+    crate::tracer::run(move || nix::sys::ptrace::setoptions(w, options))
+        .await
+        .unwrap()
+        .expect("PTRACE_SETOPTIONS on the worker");
+    let cont = tokio::spawn({
+        let state = state.clone();
+        async move { call_tool("continue", json!({ "timeout_ms": 20000 }), &state).await }
+    });
+    assert_eq!(worker_in_vfork(pid), worker);
+    foreign_sigstop(pid, Some(worker));
+    std::fs::write(root.join("usr1-now"), b"").unwrap();
+    // Within the all-stop grace: Petard's SIGSTOP is queued behind the user's by then.
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    target.release();
+    let stop = tokio::time::timeout(std::time::Duration::from_secs(20), cont)
+        .await
+        .expect("continue returned")
+        .unwrap()
+        .expect("continue");
+    assert_eq!(stop["stop_reason"]["signal"], "SIGUSR1", "{stop}");
+    assert!(
+        stop["stop_reason"].get("unstopped_tids").is_none(),
+        "the worker's stop was collected: {stop}"
+    );
+    let stop = bounded(&state, "continue", json!({ "timeout_ms": 3000 }), pid).await;
+    assert_eq!(stop["stop_reason"]["signal"], "SIGSTOP", "{stop}");
+    assert_eq!(stop["stop_reason"]["tid"], worker, "{stop}");
+    assert_ne!(
+        stop["stop_reason"]["siginfo"]["sender_pid"].as_i64(),
+        Some(std::process::id() as i64),
+        "someone else's: {stop}"
+    );
+    bounded(&state, "detach", json!({}), pid).await;
+    stopped_untraced_then_continued(pid);
+    target.expect_lines(&["back"]);
+    target.runs_untraced();
+}
+
+/// #628: the merged-SIGSTOP hold of `single_step_task`. The worker reports `VFORK_DONE`
+/// with the user's SIGSTOP and Petard's merged and still queued; a `step` of the worker
+/// takes it: the step ends there, reported as the user's SIGSTOP, and `detach` keeps it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_merged_sigstop_taken_by_a_step_is_reported_and_kept() {
+    let _serial = crate::tracer::TEST_SERIAL.lock().await;
+    let (state, root) = pthread_state("merged-sigstop-step", "ms", MERGED_SIGSTOP_FIXTURE).await;
+    let (mut target, pid, worker) = merged_fixture_attached(&state, &root).await;
+    let cont = tokio::spawn({
+        let state = state.clone();
+        async move { call_tool("continue", json!({ "timeout_ms": 20000 }), &state).await }
+    });
+    assert_eq!(worker_in_vfork(pid), worker);
+    foreign_sigstop(pid, Some(worker));
+    std::fs::write(root.join("usr1-now"), b"").unwrap();
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    target.release();
+    let stop = tokio::time::timeout(std::time::Duration::from_secs(20), cont)
+        .await
+        .expect("continue returned")
+        .unwrap()
+        .expect("continue");
+    assert_eq!(stop["stop_reason"]["signal"], "SIGUSR1", "{stop}");
+    bounded(&state, "select_thread", json!({ "tid": worker }), pid).await;
+    // A step from the `VFORK_DONE` stop first ends with its trap at the syscall's
+    // return, before any signal is taken; the next one takes the SIGSTOP.
+    let mut step = bounded(&state, "step", json!({}), pid).await;
+    if step["stop_reason"]["signal"] == "SIGTRAP" {
+        step = bounded(&state, "step", json!({}), pid).await;
+    }
+    assert_eq!(step["stop_reason"]["kind"], "signal", "{step}");
+    assert_eq!(step["stop_reason"]["signal"], "SIGSTOP", "{step}");
+    assert_eq!(step["stop_reason"]["tid"], worker, "{step}");
+    assert_ne!(
+        step["stop_reason"]["siginfo"]["sender_pid"].as_i64(),
+        Some(std::process::id() as i64),
+        "someone else's: {step}"
+    );
+    bounded(&state, "detach", json!({}), pid).await;
+    stopped_untraced_then_continued(pid);
+    target.expect_lines(&["back"]);
+    target.runs_untraced();
+}
+
+/// #628: the merged-SIGSTOP hold of a step-off. The thread sits on a breakpoint with the
+/// user's SIGSTOP queued and Petard's merged behind it (`queue_own_sigstop_for_test`: the
+/// SIGSTOP `stop_other_tasks` leaves queued when the thread traps as it is sent). The
+/// step-off takes it: reported once as the user's, the instruction still runs (the hit
+/// is not reported again), and no second SIGSTOP stop follows.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_merged_sigstop_taken_by_a_step_off_is_reported_once() {
+    let _serial = crate::tracer::TEST_SERIAL.lock().await;
+    let (state, _root) =
+        pthread_state("merged-sigstop-step-off", "t622", STEP_OFF_622_FIXTURE).await;
+    let pid = tool(&state, "launch", json!({ "binary": "t622" })).await["pid"]
+        .as_i64()
+        .unwrap();
+    let bp = tool(&state, "set_breakpoint", json!({ "addr": "bump" })).await;
+    let hit = cont(&state).await;
+    assert_eq!(hit["stop_reason"]["kind"], "breakpoint", "{hit}");
+    foreign_sigstop(pid as i32, Some(pid));
+    state
+        .lock()
+        .await
+        .session
+        .queue_own_sigstop_for_test(pid as i32);
+    let stop = cont(&state).await;
+    assert_eq!(stop["stop_reason"]["kind"], "signal", "{stop}");
+    assert_eq!(stop["stop_reason"]["signal"], "SIGSTOP", "{stop}");
+    assert_ne!(
+        stop["stop_reason"]["siginfo"]["sender_pid"].as_i64(),
+        Some(std::process::id() as i64),
+        "someone else's: {stop}"
+    );
+    let rip = tool(&state, "get_regs", json!({})).await["regs"]["rip"].as_u64();
+    assert_ne!(rip, bp["addr"].as_u64(), "the step-off finished: {stop}");
+    let mut reported = 1u64;
+    let mut stop = cont(&state).await;
+    while stop["stop_reason"]["kind"] == "breakpoint" {
+        let hits = read_u64_at(&state, "hits").await;
+        assert_eq!(hits, reported, "report {reported} repeats a hit: {stop}");
+        reported += 1;
+        stop = cont(&state).await;
+    }
+    assert_eq!(reported, 3, "{stop}");
+    assert_eq!(stop["stop_reason"]["kind"], "exiting", "{stop}");
+}

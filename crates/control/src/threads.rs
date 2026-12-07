@@ -62,6 +62,22 @@ pub struct Task {
     pub exit_seen: bool,
     /// Its exit stop is the one that ends the whole process (`kind: "exiting"`).
     pub group_exit: bool,
+    /// A thread born traced under an earlier session's options and taken over by an
+    /// attach in another stop, its start-up SIGSTOP still queued (#628). The kernel
+    /// queues that one with no siginfo, so it reads as `SI_USER` from pid 0, like a
+    /// SIGSTOP sent from outside the pid namespace: the one it next takes so is its
+    /// start-up stop, not someone else's.
+    pub startup_sigstop_queued: bool,
+}
+
+/// A SIGSTOP stop's siginfo reads as the start-up SIGSTOP of a new thread: `SI_USER`
+/// from pid 0 (`Task::startup_sigstop_queued`).
+pub fn reads_as_startup_sigstop(si: Option<SigInfo>) -> bool {
+    si.is_some_and(|si| {
+        si.signo() == libc::SIGSTOP
+            && si.code() == libc::SI_USER
+            && si.sender().is_some_and(|(pid, _)| pid == 0)
+    })
 }
 
 impl Task {

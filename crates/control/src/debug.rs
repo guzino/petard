@@ -881,6 +881,18 @@ impl DebugSession {
         Arc::clone(&self.gate)
     }
 
+    /// Tests only: queue a SIGSTOP of Petard's to `tid`, stopped, as `stop_other_tasks`
+    /// leaves one when the thread takes a trap the moment it is sent (the synchronous
+    /// trap is dequeued first and the SIGSTOP stays queued behind it).
+    #[cfg(test)]
+    pub(crate) fn queue_own_sigstop_for_test(&mut self, tid: i32) {
+        let tgid = self.active_pid.expect("a target");
+        // SAFETY: tgkill takes plain integers.
+        unsafe { libc::syscall(libc::SYS_tgkill, tgid, tid, libc::SIGSTOP) };
+        let task = self.active_slot_mut().unwrap().tasks.get_mut(tid).unwrap();
+        task.sigstop_pending = true;
+    }
+
     pub fn memory_view(&self) -> Arc<MemoryView> {
         Arc::clone(&self.memory)
     }
@@ -1311,7 +1323,12 @@ impl DebugSession {
             add_born(&mut to_attach, &mut born, pid, &found.threads_born);
         }
         let mut next = 0;
-        while let Some(&tid) = to_attach.get(next) {
+        while let Some(&tid) = {
+            if next == to_attach.len() {
+                add_threads_cloned_since(&mut to_attach, pid);
+            }
+            to_attach.get(next)
+        } {
             next += 1;
             let t = Pid::from_raw(tid);
             let adopted = match ptrace::attach(t) {
@@ -1352,6 +1369,13 @@ impl DebugSession {
                     let _ = ptrace::setoptions(t, options);
                     tasks.add_stopped(tid);
                     thread_found.apply(&mut tasks, tid);
+                    // Born traced on the way and kept in another stop: the SIGSTOP still
+                    // queued is its start-up one (#628).
+                    if thread_found.sigstop_pending && born.contains(&tid) {
+                        if let Some(t) = tasks.get_mut(tid) {
+                            t.startup_sigstop_queued = true;
+                        }
+                    }
                     add_born(&mut to_attach, &mut born, pid, &thread_found.threads_born);
                     if !thread_found.signals.is_empty() {
                         held_by_thread.push((tid, thread_found.signals.clone()));
@@ -1703,7 +1727,17 @@ impl DebugSession {
                     skipped += 1;
                 }
             }
-            if let Some(cap) = auto_resume_cap(resumed, started.elapsed()) {
+            // A thread that did not take its SIGSTOP in time (#628) must be collected
+            // before anything resumes: hand back rather than wait on it.
+            let unstopped = self
+                .active_slot()
+                .is_ok_and(|s| !s.tasks.all_stopped() && !s.timeout_stop_unanswered);
+            let cap = if unstopped {
+                Some("unstopped_threads")
+            } else {
+                auto_resume_cap(resumed, started.elapsed())
+            };
+            if let Some(cap) = cap {
                 let (r, resumed_bp) = hand_back_at_cap(reason);
                 capped = Some((cap, resumed_bp));
                 break r;
@@ -1726,6 +1760,20 @@ impl DebugSession {
                 info["cap"] = serde_json::json!("timeout");
             }
             reason.logged = Some(info);
+        }
+        // Any other stop can leave threads that did not take their SIGSTOP within the
+        // grace too (#628): listed as a timeout lists them, with the thread summary.
+        if reason.kind != "timeout" && reason.unstopped_tids.is_none() {
+            let unstopped = match self.targets.get(&pid) {
+                Some(slot) if !slot.timeout_stop_unanswered => slot.tasks.stoppable(),
+                _ => Vec::new(),
+            };
+            if !unstopped.is_empty() {
+                reason.unstopped_tids = Some(unstopped);
+                if reason.thread_summary.is_none() {
+                    reason.thread_summary = self.thread_summary();
+                }
+            }
         }
         if reason.kind == "timeout" {
             reason.timeout_ms = timeout.map(|t| t.as_millis() as u64);
@@ -1902,8 +1950,11 @@ impl DebugSession {
                 TaskStop::Stopped(tid, status) => (tid, Some(status), false),
             };
             let timed_out = interrupted && timeout_sigstop_sent;
-            // A thread in uninterruptible sleep must not stretch a timeout without bound.
-            let all_stop_deadline = timed_out.then(|| Instant::now() + TIMEOUT_STOP_GRACE);
+            // A thread in uninterruptible sleep (a vfork parent whose child neither execs
+            // nor exits) takes no SIGSTOP until the sleep ends, so the all-stop is bounded
+            // for every stop, not only a timeout's (#628): the stop is reported with that
+            // thread in `unstopped_tids`, its SIGSTOP still on its way.
+            let all_stop_deadline = Some(Instant::now() + TIMEOUT_STOP_GRACE);
             if let Some(gone) = self.stop_other_tasks(tid, all_stop_deadline)? {
                 break self.process_gone_reason(gone);
             }
@@ -4719,6 +4770,9 @@ impl DebugSession {
         let cap = self.output_for(pid).ok_or_else(|| {
             anyhow!("target {pid} was attached, not launched; its output is not captured")
         })?;
+        // Between tool calls a live target is stopped: everything it printed is in the
+        // pipes already (#628).
+        cap.sync();
         let mut out = cap.snapshot(max_bytes);
         out["pid"] = serde_json::json!(pid);
         out["live"] = serde_json::json!(self.targets.contains_key(&pid));
@@ -4770,6 +4824,10 @@ impl DebugSession {
         if let Some(cap) = self.output_for(pid) {
             if gone {
                 cap.settle(Duration::from_millis(300));
+            } else {
+                // Stopped: what it wrote before the stop is all in the pipes, maybe not
+                // read by the capture threads yet (an `exiting` stop's last line, #628).
+                cap.sync();
             }
             reason.output = cap.take_new();
         }
@@ -6117,8 +6175,7 @@ impl DebugSession {
                         t.sigstop_pending = false;
                     }
                     // Someone else's SIGSTOP that ours merged into (#614) is reported.
-                    let petard_pid = self.active_slot()?.tasks.petard_pid;
-                    if !stopped_by_foreign_sigstop(tid, petard_pid) {
+                    if !self.merged_sigstop_is_foreign(tid)? {
                         self.resume_task(tid)?;
                         return Ok(None);
                     }
@@ -6695,8 +6752,7 @@ impl DebugSession {
                         x.sigstop_pending = false;
                     }
                     // Someone else's SIGSTOP that ours merged into (#614) ends the step.
-                    let petard_pid = self.active_slot()?.tasks.petard_pid;
-                    if stopped_by_foreign_sigstop(tid, petard_pid) {
+                    if self.merged_sigstop_is_foreign(tid)? {
                         return Ok(StepEnd::Stopped(tid, status));
                     }
                 }
@@ -6870,8 +6926,17 @@ impl DebugSession {
             }
             _ => {}
         }
+        let merged = self
+            .active_slot()?
+            .tasks
+            .get(tid)
+            .is_some_and(|t| t.sigstop_pending);
         let foreign_stop = matches!(status, WaitStatus::Stopped(_, Signal::SIGSTOP))
-            && stopped_by_foreign_sigstop(tid, self.active_slot()?.tasks.petard_pid);
+            && if merged {
+                self.merged_sigstop_is_foreign(tid)?
+            } else {
+                stopped_by_foreign_sigstop(tid, self.active_slot()?.tasks.petard_pid)
+            };
         let mut new_thread = false;
         let slot = self.active_slot_mut()?;
         let policy = &slot.signal_policy;
@@ -6903,6 +6968,27 @@ impl DebugSession {
             self.install_hw_on(tid);
         }
         Ok(None)
+    }
+
+    /// `tid` is in a SIGSTOP stop while a SIGSTOP of Petard's was queued for it: true
+    /// when the stop is someone else's that ours merged into (#614). A thread taken over
+    /// with its start-up SIGSTOP still queued (`Task::startup_sigstop_queued`) reads its
+    /// first `SI_USER` from pid 0 as that one, not as a sender outside the pid namespace
+    /// (#628).
+    fn merged_sigstop_is_foreign(&mut self, tid: i32) -> Result<bool> {
+        let si = ptrace::getsiginfo(Pid::from_raw(tid))
+            .ok()
+            .map(SigInfo::from);
+        let tasks = &mut self.active_slot_mut()?.tasks;
+        let petard_pid = tasks.petard_pid;
+        if let Some(t) = tasks.get_mut(tid) {
+            if std::mem::take(&mut t.startup_sigstop_queued)
+                && threads::reads_as_startup_sigstop(si)
+            {
+                return Ok(false);
+            }
+        }
+        Ok(threads::is_foreign_sigstop(si, petard_pid))
     }
 
     /// Resume `tid` from an exit stop nobody is shown: it dies, and its death is reaped
@@ -8125,6 +8211,22 @@ fn add_born(to_attach: &mut Vec<i32>, born: &mut Vec<i32>, leader: i32, new: &[i
     }
 }
 
+/// Once every listed thread is attached: the threads of `pid` cloned since the list was
+/// read, by a thread not attached yet then, are untraced and were never listed. They
+/// would die of the first int3 they meet, and the process with them (#628). Listed now;
+/// the list stops growing once every thread is attached and stopped.
+fn add_threads_cloned_since(to_attach: &mut Vec<i32>, pid: i32) {
+    let fresh: Vec<i32> = read_task_threads(pid)
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|(tid, state)| {
+            *tid != pid && !matches!(state.as_str(), "Z" | "X") && !to_attach.contains(tid)
+        })
+        .map(|(tid, _)| tid)
+        .collect();
+    to_attach.extend(fresh);
+}
+
 /// An attach that fails lets go of the threads born traced during it that it had not
 /// taken over yet: each is detached at its start-up stop, which a SIGSTOP of ours makes
 /// sure comes should `release_attached`'s SIGCONT have discarded it.
@@ -8715,7 +8817,8 @@ fn pass_to_attach_stop(
     /// Stops passed before the one at hand is kept instead.
     const MAX_PASSED: usize = 64;
     let mut passed = 0;
-    let Some(mut status) = wait_first_attach_stop(tid)? else {
+    let mut resent = false;
+    let Some(mut status) = wait_first_attach_stop(tid, &mut resent)? else {
         return Ok(AttachWait::LeaderExited);
     };
     // Set again with this session's options once the attach stop is reached.
@@ -8726,6 +8829,11 @@ fn pass_to_attach_stop(
                 let si = ptrace::getsiginfo(tid).ok().map(SigInfo::from);
                 if threads::is_foreign_sigstop(si, petard_pid_seen_by(tid.as_raw())) {
                     found.foreign_stop = si;
+                }
+                // The SIGSTOP queued again after a lost one, when the first came after
+                // all: still queued, absorbed as ours when it arrives.
+                if resent && sigstop_pending(tid.as_raw()) {
+                    found.sigstop_pending = true;
                 }
                 return Ok(AttachWait::Stopped(std::mem::take(found)));
             }
@@ -8823,8 +8931,9 @@ pub(crate) static ATTACH_STOP_LIMIT_FOR: Mutex<Option<(i32, Duration)>> = Mutex:
 
 /// The first status of `tid`, just attached; `None` if it is a thread-group leader that
 /// has exited (#609). Polled: once the leader has exited, a blocking wait on it would
-/// not return while any other thread of its process lives.
-fn wait_first_attach_stop(tid: Pid) -> Result<Option<WaitStatus>> {
+/// not return while any other thread of its process lives. `resent` is set when the
+/// attach SIGSTOP was lost to a SIGCONT and queued again.
+fn wait_first_attach_stop(tid: Pid, resent: &mut bool) -> Result<Option<WaitStatus>> {
     let raw = tid.as_raw();
     let leader = tgid_of(raw) == raw;
     let limit = if leader {
@@ -8842,13 +8951,33 @@ fn wait_first_attach_stop(tid: Pid) -> Result<Option<WaitStatus>> {
     };
     let deadline = Instant::now() + limit;
     let mut nap = Duration::from_micros(20);
+    // Since when the task has slept with no SIGSTOP pending (#628).
+    let mut lost_since: Option<Instant> = None;
     loop {
         match waitpid(tid, Some(WaitPidFlag::__WALL | WaitPidFlag::WNOHANG)) {
             Ok(WaitStatus::StillAlive) | Err(Errno::EINTR) => {}
             other => return Ok(Some(other.context("waitpid")?)),
         }
-        if leader && matches!(task_state(raw), Some('Z' | 'X')) {
+        let state = task_state(raw);
+        if leader && matches!(state, Some('Z' | 'X')) {
             return Ok(None);
+        }
+        // A SIGCONT sent right after PTRACE_ATTACH discards the attach SIGSTOP: a task
+        // asleep then never stops, and the attach waited out its limit (#628). A task
+        // between taking the SIGSTOP and its ptrace stop is running, never asleep, so a
+        // sleeping task with none pending for a while lost it: queue another (Petard's
+        // own, `SI_TKILL`). Should the first still come, the second stays queued and
+        // is absorbed as ours (`resent_sigstop_still_queued`).
+        if matches!(state, Some('S' | 'D')) && !sigstop_pending(raw) {
+            let since = *lost_since.get_or_insert_with(Instant::now);
+            if since.elapsed() >= ATTACH_SIGSTOP_LOST_AFTER {
+                // SAFETY: tgkill takes plain integers.
+                unsafe { libc::syscall(libc::SYS_tgkill, tgid_of(raw), raw, libc::SIGSTOP) };
+                *resent = true;
+                lost_since = None;
+            }
+        } else {
+            lost_since = None;
         }
         wait_abandoned()?;
         if Instant::now() >= deadline {
@@ -8861,6 +8990,10 @@ fn wait_first_attach_stop(tid: Pid) -> Result<Option<WaitStatus>> {
         nap = (nap * 2).min(Duration::from_millis(5));
     }
 }
+
+/// How long a task just attached sleeps with no SIGSTOP pending before
+/// `wait_first_attach_stop` takes its attach SIGSTOP for discarded by a SIGCONT.
+const ATTACH_SIGSTOP_LOST_AFTER: Duration = Duration::from_millis(20);
 
 /// How long `wait_any_task` polls an untraced leader's pid with no traced task running.
 const UNTRACED_LEADER_LIMIT: Duration = Duration::from_secs(2);
@@ -11224,6 +11357,65 @@ mod attach_signal_edge_tests {
             assert_eq!(seen.0, Some(0), "{i}: child still traced ({:?})", seen.1);
             assert_ne!(seen.1, Some('t'), "{i}: child left in a ptrace stop");
         }
+    }
+
+    /// #628: a SIGCONT generated right after PTRACE_ATTACH discards the attach SIGSTOP.
+    /// Here the task sleeps in `vfork` meanwhile and blocks SIGCONT, so no stop comes for
+    /// it either (as when another, untraced thread takes a process-directed SIGCONT):
+    /// it would run on and the attach wait out its whole limit. It gets another SIGSTOP
+    /// and stops soon after its vfork child exits.
+    #[test]
+    fn attach_wait_queues_a_sigstop_a_sigcont_discarded() {
+        let _serial = crate::tracer::TEST_SERIAL.blocking_lock();
+        // SAFETY: the child makes raw syscalls; its vfork child only sleeps and exits.
+        let child = unsafe { libc::fork() };
+        if child == 0 {
+            unsafe {
+                let mut set: libc::sigset_t = std::mem::zeroed();
+                libc::sigemptyset(&mut set);
+                libc::sigaddset(&mut set, libc::SIGCONT);
+                libc::sigprocmask(libc::SIG_BLOCK, &set, std::ptr::null_mut());
+                // `vfork` on a stack of its own: the parent sleeps in `D` until it exits.
+                extern "C" fn vfork_child(_: *mut libc::c_void) -> libc::c_int {
+                    unsafe {
+                        libc::usleep(400_000);
+                        libc::_exit(0)
+                    }
+                }
+                // No allocation after a fork of a threaded process.
+                let mut stack = [0u8; 64 * 1024];
+                let top = stack.as_mut_ptr().add(stack.len()).cast::<libc::c_void>();
+                libc::clone(
+                    vfork_child,
+                    top,
+                    libc::CLONE_VM | libc::CLONE_VFORK | libc::SIGCHLD,
+                    std::ptr::null_mut(),
+                );
+                loop {
+                    libc::pause();
+                }
+            }
+        }
+        wait_state(child, 'D');
+        let p = Pid::from_raw(child);
+        ptrace::attach(p).unwrap();
+        nix::sys::signal::kill(p, Signal::SIGCONT).unwrap();
+        assert!(
+            !sigstop_pending(child),
+            "the SIGCONT discarded the attach SIGSTOP"
+        );
+        let started = Instant::now();
+        let out = wait_attach_stop(p, &[]);
+        let elapsed = started.elapsed();
+        let pending = sigstop_pending(child);
+        kill_and_reap(&[child]);
+        let out = out.unwrap();
+        let AttachWait::Stopped(found) = out else {
+            panic!("{out:?}");
+        };
+        assert!(elapsed < Duration::from_secs(3), "{elapsed:?}");
+        assert!(found.signals.is_empty(), "{found:?}");
+        assert!(!found.sigstop_pending && !pending, "{found:?}");
     }
 
     /// #614: a thread a task clones during the attach wait, under an earlier session's
