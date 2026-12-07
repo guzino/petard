@@ -1007,15 +1007,27 @@ fn workspace_cargo_home(project_root: &Path) -> PathBuf {
     workspace_dir(project_root).join(".cargo")
 }
 
+/// Cargo artifacts go to the project's own `target/`, whatever petard-host inherited or the
+/// project configures: a CARGO_TARGET_DIR from petard-host's environment, or a
+/// `build.target-dir` in the project's `.cargo/config.toml`, would put them (and the
+/// `run_binary` paths that point at them) outside the project.
+///
+/// CARGO_TARGET_DIR outranks every other setting, so it is removed; CARGO_BUILD_TARGET_DIR
+/// outranks any config file. The value is absolute because cargo resolves a relative one
+/// against the current directory, not the workspace root, so `target` from a subdirectory
+/// would land in `<subdir>/target`.
+pub(crate) fn pin_cargo_target_dir(cmd: &mut Command, project_root: &Path) {
+    cmd.env_remove("CARGO_TARGET_DIR")
+        .env("CARGO_BUILD_TARGET_DIR", project_root.join("target"));
+}
+
 /// Cargo / rustc tool commands: the workspace's own CARGO_HOME, artifacts in the project's
-/// own `target/` (a CARGO_TARGET_DIR inherited from petard-host's environment would put
-/// them, and `run_binary` paths, somewhere else), and no forced colour so the summary
-/// parsers see plain text.
+/// own `target/` (see `pin_cargo_target_dir`), and no forced colour so the summary parsers
+/// see plain text.
 fn apply_rust_env(cmd: &mut Command, project_root: &Path) {
     cmd.env("CARGO_HOME", workspace_cargo_home(project_root))
-        .env_remove("CARGO_TARGET_DIR")
-        .env_remove("CARGO_BUILD_TARGET_DIR")
         .env("CARGO_TERM_COLOR", "never");
+    pin_cargo_target_dir(cmd, project_root);
 }
 
 pub async fn run_binary(
@@ -1477,7 +1489,11 @@ mod tests {
         let rust = env_of(ToolchainProfile::RustStable);
         // Some(None) = explicitly removed from the inherited environment.
         assert_eq!(rust.get("CARGO_TARGET_DIR"), Some(&None));
-        assert_eq!(rust.get("CARGO_BUILD_TARGET_DIR"), Some(&None));
+        // Set, not removed, so it also outranks a project's `build.target-dir`.
+        assert_eq!(
+            rust.get("CARGO_BUILD_TARGET_DIR"),
+            Some(&Some(root.join("target").display().to_string()))
+        );
         assert_eq!(
             rust.get("CARGO_TERM_COLOR"),
             Some(&Some("never".to_string()))
@@ -1489,6 +1505,46 @@ mod tests {
             ))
         );
         assert!(env_of(ToolchainProfile::Python3).is_empty());
+    }
+
+    #[tokio::test]
+    async fn project_build_target_dir_config_cannot_move_artifacts_out_of_the_project() {
+        if !has_tool("cargo", "--version") {
+            eprintln!("skip: cargo not available");
+            return;
+        }
+        // projects/<id> layout so CARGO_HOME lands inside the temp tree.
+        let ws = temp_project();
+        let root = ws.join("projects").join("demo");
+        fs::create_dir_all(root.join("src")).unwrap();
+        fs::create_dir_all(root.join(".cargo")).unwrap();
+        fs::write(
+            root.join("Cargo.toml"),
+            "[package]\nname = \"demo\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[workspace]\n",
+        )
+        .unwrap();
+        fs::write(root.join("src").join("lib.rs"), "").unwrap();
+        // A relative and an absolute (TOML literal string) value, both outside the project.
+        let outside = ws.join("elsewhere");
+        for config in [
+            "[build]\ntarget-dir = \"../../elsewhere\"\n".to_string(),
+            format!("[build]\ntarget-dir = '{}'\n", outside.display()),
+        ] {
+            fs::write(root.join(".cargo").join("config.toml"), config).unwrap();
+            let argv =
+                ["cargo", "metadata", "--format-version", "1", "--no-deps"].map(str::to_string);
+            let cmd = test_command(&root, ToolchainProfile::RustStable, &argv);
+            let out = run_cmd_full(cmd, Duration::from_secs(120)).await.unwrap();
+            assert_eq!(out.code, 0, "{}", out.stderr);
+            let meta: Value = serde_json::from_str(&out.stdout).unwrap();
+            assert_eq!(
+                meta["target_directory"].as_str().map(PathBuf::from),
+                Some(root.join("target")),
+                "{}",
+                out.stdout
+            );
+        }
+        let _ = fs::remove_dir_all(&ws);
     }
 
     #[test]

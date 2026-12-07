@@ -133,6 +133,10 @@ impl DebugSession {
             if deadline.is_some_and(|d| Instant::now() >= d) {
                 return Ok(None);
             }
+            if let Some((tid, status)) = self.adopt_unannounced_if_due()? {
+                self.note_wait_report(tid, status)?;
+                return Ok(Some((tid, status)));
+            }
             let slot = self.active_slot()?;
             let leader = slot.pid.as_raw();
             let running = slot.tasks.running();
@@ -156,14 +160,7 @@ impl DebugSession {
                 ) {
                     Ok(WaitStatus::StillAlive) | Err(Errno::EINTR) => {}
                     Ok(status) => {
-                        self.last_stop_at = (threads::monotonic_ns(), false);
-                        let tasks = &mut self.active_slot_mut()?.tasks;
-                        tasks.wait_cursor = tid;
-                        if !matches!(status, WaitStatus::Exited(..) | WaitStatus::Signaled(..)) {
-                            if let Some(t) = tasks.get_mut(tid) {
-                                t.stopped = true;
-                            }
-                        }
+                        self.note_wait_report(tid, status)?;
                         return Ok(Some((tid, status)));
                     }
                     Err(Errno::ECHILD) if tid != leader => {
@@ -179,6 +176,62 @@ impl DebugSession {
             std::thread::sleep(nap);
             nap = (nap * 2).min(Duration::from_millis(5));
         }
+    }
+
+    /// `wait_any_task` took `status` from `tid`: the next pass starts after it, and a
+    /// task that is not gone is in a ptrace stop.
+    fn note_wait_report(&mut self, tid: i32, status: WaitStatus) -> Result<()> {
+        self.last_stop_at = (threads::monotonic_ns(), false);
+        let tasks = &mut self.active_slot_mut()?.tasks;
+        tasks.wait_cursor = tid;
+        if !matches!(status, WaitStatus::Exited(..) | WaitStatus::Signaled(..)) {
+            if let Some(t) = tasks.get_mut(tid) {
+                t.stopped = true;
+            }
+        }
+        Ok(())
+    }
+
+    /// `adopt_unannounced`, at most once every `UNANNOUNCED_SCAN_EVERY`: the wait loops
+    /// call it on every pass.
+    pub(super) fn adopt_unannounced_if_due(&mut self) -> Result<Option<(i32, WaitStatus)>> {
+        let now = Instant::now();
+        if now < self.unannounced_scan_due {
+            return Ok(None);
+        }
+        self.unannounced_scan_due = now + UNANNOUNCED_SCAN_EVERY;
+        self.adopt_unannounced()
+    }
+
+    /// Take the active target's `unannounced_tracees` into the task table, each as a
+    /// new thread waiting for its start-up stop (#656). The first one with a report
+    /// pending hands it back, for the caller to absorb as any other task's: its
+    /// start-up SIGSTOP, its exit stop, or its death. The rest are waited for with the
+    /// other running tasks.
+    pub(super) fn adopt_unannounced(&mut self) -> Result<Option<(i32, WaitStatus)>> {
+        for tid in unannounced_tracees(&self.active_slot()?.tasks) {
+            // Not the leftover poller's any more: its stops are ours to take.
+            reclaim_traced(tid);
+            let status = waitpid(
+                Pid::from_raw(tid),
+                Some(WaitPidFlag::__WALL | WaitPidFlag::WNOHANG),
+            );
+            let tasks = &mut self.active_slot_mut()?.tasks;
+            match status {
+                Ok(WaitStatus::StillAlive) | Err(Errno::EINTR) => tasks.add_new_thread(tid),
+                Ok(status) => {
+                    tasks.add_new_thread(tid);
+                    if let Some(t) = tasks.get_mut(tid) {
+                        t.awaiting_initial_stop =
+                            matches!(status, WaitStatus::Stopped(_, Signal::SIGSTOP));
+                    }
+                    tracing::debug!(tid, ?status, "took over an unannounced thread");
+                    return Ok(Some((tid, status)));
+                }
+                Err(_) => {}
+            }
+        }
+        Ok(None)
     }
 
     /// Handle one report from a running target. Thread births and exits, forks, execs,
@@ -365,6 +418,11 @@ impl DebugSession {
                 }
                 Err(e) => bail!("waitpid leader {tid}: {e}"),
             };
+            if let Some(collected) = self.absorb_bystander(tid, status)? {
+                return Ok(Some(collected));
+            }
+        }
+        if let Some((tid, status)) = self.adopt_unannounced_if_due()? {
             if let Some(collected) = self.absorb_bystander(tid, status)? {
                 return Ok(Some(collected));
             }
@@ -556,6 +614,38 @@ fn own_sigstop_discarded(tid: i32) -> bool {
     !sigstop_pending(tid) && !matches!(task_state(tid), Some('t' | 'Z' | 'X') | None)
 }
 
+/// Thread ids of `pid`'s process in /proc, the leader included.
+fn task_tids(pid: i32) -> Vec<i32> {
+    let Ok(dir) = fs::read_dir(format!("/proc/{pid}/task")) else {
+        return Vec::new();
+    };
+    dir.flatten()
+        .filter_map(|e| e.file_name().to_str()?.parse().ok())
+        .collect()
+}
+
+/// Threads of `pid`'s process whose tracer is this thread, the leader included.
+pub(super) fn traced_threads(pid: i32) -> Vec<i32> {
+    task_tids(pid)
+        .into_iter()
+        .filter(|&tid| is_traced_by_us(tid))
+        .collect()
+}
+
+/// Threads of the process of `tasks` traced by this thread but missing from the table
+/// (#656). The kernel attaches every new thread of a traced process, but Petard learns
+/// of it from its creator's PTRACE_EVENT_CLONE stop, and a creator killed in or before
+/// that stop (by another thread's `execve` or `exit_group`, or a fatal signal) never
+/// reports it. Such a thread sits in its start-up stop, or, killed too, in its exit
+/// stop or as a zombie only its tracer can reap; `de_thread` and the leader's end wait
+/// for it for ever. The leader's pid is left to `poll_untraced_leader`.
+fn unannounced_tracees(tasks: &Tasks) -> Vec<i32> {
+    task_tids(tasks.leader)
+        .into_iter()
+        .filter(|&tid| tid != tasks.leader && !tasks.contains(tid) && is_traced_by_us(tid))
+        .collect()
+}
+
 /// What a running target reported that the agent must see.
 pub(super) enum TaskStop {
     Stopped(i32, WaitStatus),
@@ -575,3 +665,7 @@ pub(super) enum Collected {
 
 /// How long `settle_reports` waits for killed tasks to reach their exit stop or die.
 const SETTLE_LIMIT: Duration = Duration::from_secs(2);
+
+/// How often the wait loops look for `unannounced_tracees`: a directory read, and a
+/// `/proc` status read per thread missing from the table.
+const UNANNOUNCED_SCAN_EVERY: Duration = Duration::from_millis(10);

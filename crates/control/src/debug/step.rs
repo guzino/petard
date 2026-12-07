@@ -165,12 +165,12 @@ impl DebugSession {
         // The watch trap named the hardware execute breakpoint there and took the hit
         // already, the int3 site's too (#607). A single-step trap names only the watch
         // on the CPUs tested, leaving that breakpoint to fire on the next resume.
-        if let Some((&hw, sw)) = reason.exec_hits.split_first() {
+        if let Some((&hw, rest)) = reason.exec_hits.split_first() {
             let hit = StopReason {
                 kind: "hardware_breakpoint".into(),
                 signal: reason.signal.clone(),
                 breakpoint_id: Some(hw),
-                also_hit: (!sw.is_empty()).then(|| sw.to_vec()),
+                also_hit: (!rest.is_empty()).then(|| rest.to_vec()),
                 tid: Some(tid),
                 landed: true,
                 ..Default::default()

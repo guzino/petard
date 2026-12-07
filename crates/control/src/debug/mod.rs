@@ -95,9 +95,9 @@ use self::launch::*;
 pub use self::leftover::detach_stopped_leftovers;
 use self::leftover::*;
 use self::mem_regs::*;
-#[cfg(test)]
-pub(crate) use self::proc_events::BORN_AS_ADOPTED_FOR;
 use self::proc_events::*;
+#[cfg(test)]
+pub(crate) use self::proc_events::{BORN_AS_ADOPTED_FOR, CLONE_EVENTS_LOST_FOR};
 use self::resume::*;
 #[cfg(test)]
 use self::runtime_info::*;
@@ -541,6 +541,13 @@ impl InterruptGate {
         self.lock().stale.remove(&pid);
     }
 
+    /// An interrupt's SIGSTOP sent to `pid` may still be queued: one is awaited, or
+    /// owed as stale.
+    fn owes_sigstop(&self, pid: i32) -> bool {
+        let g = self.lock();
+        (g.running == Some(pid) && g.pending > 0) || g.stale.get(&pid).is_some_and(|n| *n > 0)
+    }
+
     fn forget(&self, pid: i32) {
         let mut g = self.lock();
         g.stale.remove(&pid);
@@ -571,6 +578,9 @@ pub struct DebugSession {
     /// Fork/vfork/exec/clone events per target pid, drained into the next stop result.
     /// Kept outside `TargetSlot` so the exit stop still carries them.
     proc_events: HashMap<i32, ProcEvents>,
+    /// When the wait loops next look for traced threads missing from the task table
+    /// (`adopt_unannounced_if_due`).
+    unannounced_scan_due: Instant,
 }
 
 impl DebugSession {
@@ -588,6 +598,7 @@ impl DebugSession {
             parked_hit_logs: HashMap::new(),
             last_stop_at: (0, false),
             proc_events: HashMap::new(),
+            unannounced_scan_due: Instant::now(),
         }
     }
 

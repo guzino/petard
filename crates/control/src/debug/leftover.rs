@@ -162,6 +162,30 @@ pub(super) fn detach_when_stopped(tids: &[i32], soft_breakpoints: &[u64]) {
     }
 }
 
+/// After a detach from `pid`: let go of every thread of it this thread still traces and
+/// the leftover poller does not have yet, the ones the session never knew of (#656)
+/// above all. Each is detached now if it is stopped, at its next stop otherwise.
+pub(super) fn release_unannounced(pid: i32, soft_breakpoints: &[u64]) {
+    for tid in traced_threads(pid) {
+        if queued_to_detach(tid) {
+            continue;
+        }
+        let mut born = Vec::new();
+        if detach_if_stopped(tid, soft_breakpoints, &mut born) {
+            detach_when_stopped(&[tid], soft_breakpoints);
+        }
+        detach_when_stopped(&born, soft_breakpoints);
+    }
+}
+
+fn queued_to_detach(tid: i32) -> bool {
+    DETACH_WHEN_STOPPED
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .iter()
+        .any(|l| l.tid == tid)
+}
+
 /// Detach every thread queued by `detach_when_stopped` that has stopped since. Runs on
 /// the tracer thread between jobs. A thread stopping for something else first (SIGCHLD
 /// from the vfork child, a ptrace event) while our SIGSTOP is still pending is resumed

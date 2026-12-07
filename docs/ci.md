@@ -1,6 +1,6 @@
 # CI
 
-GitHub Actions runs [.github/workflows/ci.yml](../.github/workflows/ci.yml) on every pull request and every push to `main`. It has one job.
+GitHub Actions runs [.github/workflows/ci.yml](../.github/workflows/ci.yml) on every pull request, every push to `main`, and a manual run (`workflow_dispatch`, "Run workflow" in the Actions tab). It has one job.
 
 ## What runs
 

@@ -90,6 +90,7 @@ impl DebugSession {
         if let Some(cap) = self.output_for(pid) {
             if gone {
                 cap.settle(Duration::from_millis(300));
+                cap.note_writer_gone();
             } else {
                 // Stopped: what it wrote before the stop is all in the pipes, maybe not
                 // read by the capture threads yet (an `exiting` stop's last line, #628).
@@ -153,6 +154,21 @@ impl DebugSession {
 #[cfg(test)]
 pub(crate) static BORN_AS_ADOPTED_FOR: Mutex<Option<i32>> = Mutex::new(None);
 
+/// Tests only: the tgid whose PTRACE_EVENT_CLONE stops are ignored, as if each creator
+/// had been killed before its event was collected (#656): its new threads are traced
+/// but missing from the task table.
+#[cfg(test)]
+pub(crate) static CLONE_EVENTS_LOST_FOR: Mutex<Option<i32>> = Mutex::new(None);
+
+#[cfg(test)]
+fn clone_event_lost_for_test(pid: Option<i32>) -> bool {
+    pid.is_some()
+        && *CLONE_EVENTS_LOST_FOR
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            == pid
+}
+
 #[cfg(test)]
 fn born_as_adopted_for_test(tasks: &mut Tasks, child: i32) {
     let wanted = *BORN_AS_ADOPTED_FOR
@@ -178,6 +194,10 @@ impl DebugSession {
         if event == libc::PTRACE_EVENT_EXIT {
             return self.note_exit_stop(tid);
         } else if event == libc::PTRACE_EVENT_CLONE {
+            #[cfg(test)]
+            if clone_event_lost_for_test(self.active_pid) {
+                return false;
+            }
             if let Some(child) = new_task() {
                 if let Ok(slot) = self.active_slot_mut() {
                     slot.tasks.add_new_thread(child);
