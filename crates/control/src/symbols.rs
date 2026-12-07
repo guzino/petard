@@ -4434,9 +4434,7 @@ int main() {
   pos<T2>("T2", "e", [](T2 &t) { t.e = (E)7; });
   pos<T2>("T2", "f", [](T2 &t) { t.f = (E)15; });
   pos<T2>("T2", "g", [](T2 &t) { t.g = (E8)7; });
-  printf("T2 pad 0 8
-T2 size %d 0
-", (int)sizeof(T2));
+  printf("T2 pad 0 8\nT2 size %d 0\n", (int)sizeof(T2));
   printf("BF ch %d 8\nStraddle ch %d 8\n", (int)offsetof(BF, ch) * 8, (int)offsetof(Straddle, ch) * 8);
   printf("BF size %d 0\nStraddle size %d 0\n", (int)sizeof(BF), (int)sizeof(Straddle));
   return 0;
@@ -4831,7 +4829,7 @@ fn collect_members<'a>(
     depth: usize,
     out: &mut Vec<Member>,
 ) -> Result<()> {
-    use gimli::Reader as _;
+    use gimli::{Reader as _, Section as _};
     let little_endian = dwarf.debug_info.reader().endian() == gimli::RunTimeEndian::Little;
     let mut tree = unit.entries_tree(Some(offset))?;
     let root = tree.root()?;

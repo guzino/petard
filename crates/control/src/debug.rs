@@ -11109,7 +11109,7 @@ fn typed_value(raw: u64, size: u64, ty: &str) -> String {
 
 #[cfg(test)]
 mod typed_value_tests {
-    use super::{kind_value, typed_value};
+    use super::{kind_value, member_line, typed_value, Value};
 
     #[test]
     fn scalars_show_by_their_c_type() {
