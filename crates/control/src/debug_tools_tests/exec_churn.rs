@@ -52,6 +52,18 @@ fn exec_done(pid: i32) -> bool {
     std::fs::read_to_string(format!("/proc/{pid}/cmdline")).is_ok_and(|c| c.contains("again"))
 }
 
+/// Kill a target the session let go of and reap it: launched, it is this process's
+/// child, and a zombie left behind fails the tests that count zombie children.
+fn kill_and_reap(pid: i32) {
+    unsafe { libc::kill(pid, libc::SIGKILL) };
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+    while unsafe { libc::waitpid(pid, std::ptr::null_mut(), libc::WNOHANG) } == 0
+        && std::time::Instant::now() < deadline
+    {
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+}
+
 /// `(tid, state, tracer)` rows of `pid` that are still traced, or stopped.
 fn held_threads(pid: i32) -> Vec<(i64, char, i64)> {
     thread_rows(pid)
@@ -142,7 +154,7 @@ async fn detach_during_exec_under_thread_churn_lets_every_thread_go() {
         std::thread::sleep(std::time::Duration::from_millis(20));
     }
     let (held, execd) = (held_threads(pid), exec_done(pid));
-    unsafe { libc::kill(pid, libc::SIGKILL) };
+    kill_and_reap(pid);
     assert!(held.is_empty(), "after detach: {held:?}");
     assert!(execd, "exec never completed: {:?}", thread_rows(pid));
 }
@@ -261,7 +273,7 @@ async fn detach_lets_an_unannounced_thread_go() {
         std::thread::sleep(std::time::Duration::from_millis(20));
     }
     let held = held_threads(pid);
-    unsafe { libc::kill(pid, libc::SIGKILL) };
+    kill_and_reap(pid);
     assert!(held.is_empty(), "after detach: {held:?}");
 }
 
