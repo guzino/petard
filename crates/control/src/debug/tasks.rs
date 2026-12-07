@@ -87,14 +87,15 @@ impl DebugSession {
             task.signal_pc = None;
             task.resumes += 1;
             let program_trap = task.program_trap.take();
+            let reblock = std::mem::take(&mut task.reblock_sigtrap);
             let resume = task.take_resume_signal();
             if let Some((sig, si)) = resume {
                 restore_siginfo(tid, sig, si);
             }
             let tgid = self.active_slot()?.pid.as_raw();
-            let blocked = requeue_program_trap(tgid, tid, program_trap);
+            let at_cont = restore_program_sigtrap(tgid, tid, program_trap, reblock);
             if let Some(task) = self.active_slot_mut()?.tasks.get_mut(tid) {
-                task.sigtrap_blocked_at_cont = Some(blocked);
+                task.sigtrap_at_cont = Some(at_cont);
             }
             resume.map(|(sig, _)| sig)
         };

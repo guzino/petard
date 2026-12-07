@@ -557,7 +557,7 @@ impl DebugSession {
     /// sees.
     fn ptrace_step(&mut self, tid: i32, sig: Option<Signal>, how: StepHow) -> Result<()> {
         if let Some(t) = self.active_slot_mut()?.tasks.get_mut(tid) {
-            t.sigtrap_blocked_at_cont = None;
+            t.sigtrap_at_cont = None;
         }
         let (done, what) = match how {
             StepHow::Insn => (signals::step(Pid::from_raw(tid), sig), "PTRACE_SINGLESTEP"),

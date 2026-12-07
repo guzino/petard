@@ -46,10 +46,13 @@ pub struct Task {
     pub deliver_siginfo: Option<SigInfo>,
     /// RIP when this task was last resumed.
     pub resume_pc: Option<u64>,
-    /// Whether SIGTRAP was in this thread's blocked mask when `PTRACE_CONT` last resumed
-    /// it; `None` once a single-step resumed it since. A debugger trap that meets a
-    /// blocked, pending SIGTRAP of the program's merges into it (#657).
-    pub sigtrap_blocked_at_cont: Option<bool>,
+    /// SIGTRAP's state when `PTRACE_CONT` last resumed this thread; `None` once a
+    /// single-step resumed it since. A debugger trap that meets a blocked, pending
+    /// SIGTRAP of the program's merges into it (#657).
+    pub sigtrap_at_cont: Option<SigtrapAtCont>,
+    /// A debugger trap unblocked the program's blocked SIGTRAP (`force_sig`, #657): it
+    /// goes back into the mask on the next `PTRACE_CONT` or detach.
+    pub reblock_sigtrap: bool,
     /// The program's own SIGTRAP, blocked and pending, that a debugger trap merged into
     /// (#657): taken out of that stop, it is queued to the thread again, blocked again,
     /// on the next `PTRACE_CONT` or detach, not on a single-step (whose own trap would
@@ -84,6 +87,15 @@ pub struct Task {
     pub startup_sigstop_queued: bool,
 }
 
+/// SIGTRAP in a thread's mask and pending sets when `PTRACE_CONT` resumed it (#657).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SigtrapAtCont {
+    Blocked,
+    /// Unblocked and pending: taken before the thread runs an instruction.
+    Deliverable,
+    Unblocked,
+}
+
 /// A SIGSTOP stop's siginfo reads as the start-up SIGSTOP of a new thread: `SI_USER`
 /// from pid 0 (`Task::startup_sigstop_queued`).
 pub fn reads_as_startup_sigstop(si: Option<SigInfo>) -> bool {
@@ -98,6 +110,12 @@ impl Task {
     /// Resumed from its PTRACE_EVENT_EXIT stop: nothing but its death is left to see.
     pub fn dying(&self) -> bool {
         self.exit_seen && !self.stopped
+    }
+
+    /// A sent SIGTRAP stop at `stop_pc` is the one already deliverable when `PTRACE_CONT`
+    /// resumed the thread (`at_cont`), taken before any instruction ran (#657).
+    pub fn taken_at_resume(&self, at_cont: SigtrapAtCont, stop_pc: Option<u64>) -> bool {
+        at_cont == SigtrapAtCont::Deliverable && stop_pc.is_some() && stop_pc == self.resume_pc
     }
 
     /// Keep `status` to report on the next resume, stamped with the time it was seen.
