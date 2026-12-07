@@ -222,6 +222,65 @@ async fn force_return_without_cfi_is_exact_only_at_the_entry() {
     assert!(stdout.starts_with("parse=-1,7 calls=0\n"), "{stdout}");
 }
 
+/// A hardware breakpoint stop leaves RF set for the instruction it stopped on (the
+/// kernel sets it on every vendor). Moving rip by `force_return` or `set_regs` clears it
+/// (#646): a hardware breakpoint at the new rip, the return address here, still fires,
+/// instead of being skipped by the stale RF.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn hw_breakpoint_at_a_moved_rip_fires_despite_rf() {
+    let _serial = crate::tracer::TEST_SERIAL.lock().await;
+    for how in ["force_return", "set_regs"] {
+        let name = format!("debug-646-rf-{how}");
+        let state = gcc_state(&name, "forced", FORCE_RETURN_FIXTURE, &["-O0"]).await;
+        tool(&state, "launch", json!({ "binary": "forced" })).await;
+        let entry = json!({ "addr": "parse", "kind": "hardware" });
+        let entry = tool(&state, "set_breakpoint", entry).await;
+        let stop = cont(&state).await;
+        let r = &stop["stop_reason"];
+        assert_eq!(r["kind"], "hardware_breakpoint", "{how}: {stop}");
+        assert_eq!(r["breakpoint_id"], entry["id"], "{how}: {stop}");
+        assert_ne!(
+            eflags(&state).await & EFLAGS_RF,
+            0,
+            "{how}: RF after the hw stop"
+        );
+        let back = json!({ "addr": "*(u64)$rsp", "kind": "hardware" });
+        let back = tool(&state, "set_breakpoint", back).await;
+        let to = back["addr"].as_u64().expect("return address");
+        if how == "force_return" {
+            let ret = tool(&state, "force_return", json!({ "value": -1 })).await;
+            assert_eq!(ret["new"]["pc"].as_u64(), Some(to), "{ret}");
+        } else {
+            let regs = tool(&state, "get_regs", json!({})).await;
+            let sp = regs["regs"]["rsp"].as_u64().expect("rsp");
+            let set = json!({ "regs": { "rip": to, "rsp": sp + 8, "rax": u64::MAX } });
+            tool(&state, "set_regs", set).await;
+        }
+        assert_eq!(
+            eflags(&state).await & EFLAGS_RF,
+            0,
+            "{how}: RF at the new rip"
+        );
+        let stop = cont(&state).await;
+        let r = &stop["stop_reason"];
+        assert_eq!(r["kind"], "hardware_breakpoint", "{how}: {stop}");
+        assert_eq!(r["breakpoint_id"], back["id"], "{how}: {stop}");
+        let rip = tool(&state, "get_regs", json!({})).await["regs"]["rip"].as_u64();
+        assert_eq!(rip, Some(to), "{how}");
+        for bp in [&entry, &back] {
+            tool(&state, "remove_breakpoint", json!({ "id": bp["id"] })).await;
+        }
+        let exit = cont_to_exit(&state).await;
+        assert_eq!(exit["stop_reason"]["kind"], "exited", "{how}: {exit}");
+        let out = tool(&state, "read_output", json!({})).await;
+        let stdout = text(&out["stdout"]["text"]);
+        assert!(
+            stdout.starts_with("parse=-1,2 calls=1\n"),
+            "{how}: {stdout}"
+        );
+    }
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn force_return_refuses_a_thread_holding_an_unreported_stop() {
     let _serial = crate::tracer::TEST_SERIAL.lock().await;

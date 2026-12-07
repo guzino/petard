@@ -352,7 +352,7 @@ impl DebugSession {
                     if let Some(at) = stop_pc {
                         let hit = self
                             .take_hw_exec_hit(dr6, Some(at))
-                            .map(|(id, _)| id)
+                            .map(|(ids, _)| ids)
                             .or_else(|| {
                                 if step {
                                     None
@@ -360,23 +360,28 @@ impl DebugSession {
                                     self.take_unflagged_hw_exec(tp, at)
                                 }
                             });
-                        if let Some(id) = hit {
-                            exec_hits.push(id);
+                        if let Some(ids) = hit {
+                            exec_hits.extend(ids);
                             exec_hits
                                 .extend(self.merge_software_site(tp, at)?.into_iter().flatten());
                         }
                     }
                     self.sync_ir_breakpoints();
-                } else if let Some((id, addr)) = self.take_hw_exec_hit(dr6, None) {
-                    breakpoint_id = Some(id);
+                } else if let Some((ids, addr)) = self.take_hw_exec_hit(dr6, None) {
+                    // Every hardware id on the site counts the trip (#646): the lowest is
+                    // reported, the others (and the int3 site's) in `also_hit`.
+                    breakpoint_id = Some(ids[0]);
                     kind = "hardware_breakpoint".into();
+                    let mut also = ids[1..].to_vec();
                     if stop_pc == Some(addr) {
-                        also_hit = self.merge_software_site(tp, addr)?;
+                        let sw = self.merge_software_site(tp, addr)?;
                         // A step whose trap also names the hardware execute breakpoint
                         // of a site it landed on: that stop merged the int3 hit, a
                         // landing (#596).
-                        landed = also_hit.is_some();
+                        landed = sw.is_some();
+                        also.extend(sw.into_iter().flatten());
                     }
+                    also_hit = (!also.is_empty()).then_some(also);
                     self.sync_ir_breakpoints();
                 }
             }

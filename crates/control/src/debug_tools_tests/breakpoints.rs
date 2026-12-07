@@ -368,3 +368,53 @@ async fn two_breakpoints_at_one_address_share_the_original_byte() {
     let out = tool(&state, "read_output", json!({})).await;
     assert_eq!(out["stdout"]["text"], "ticks=21\n", "{out}");
 }
+
+/// Hardware breakpoints at one address count each trip for every id, as a software site
+/// does (#576, #646): each id's condition and action is evaluated, a lower id whose
+/// condition is false never hides a higher plain id, the logging id logs every call,
+/// and the lowest stopping id is reported with the others in `also_hit`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn hw_breakpoints_at_one_address_each_count_and_evaluate() {
+    let _serial = crate::tracer::TEST_SERIAL.lock().await;
+    let (state, _, tick, _) = ticker_launched("debug-646-dup-hw").await;
+    let mut ids = Vec::new();
+    for extra in [
+        json!({ "condition": "rdi == 3" }),
+        json!({}),
+        json!({ "action": "log" }),
+    ] {
+        let mut args = json!({ "addr": tick, "kind": "hardware" });
+        for (k, v) in extra.as_object().into_iter().flatten() {
+            args[k] = v.clone();
+        }
+        let bp = tool(&state, "set_breakpoint", args).await;
+        ids.push(bp["id"].as_u64().unwrap_or_else(|| panic!("{bp}")));
+    }
+    let (cond, plain, log) = (ids[0], ids[1], ids[2]);
+    let mut stops = Vec::new();
+    loop {
+        let stop = cont(&state).await;
+        let r = &stop["stop_reason"];
+        match text(&r["kind"]) {
+            "hardware_breakpoint" => {
+                stops.push((r["breakpoint_id"].clone(), r["also_hit"].clone()));
+                // Every call stops for `plain`: each id has counted each call so far.
+                let n = stops.len() as u64;
+                assert_eq!(hits_of(&state, (cond, plain)).await, (n, n), "{stop}");
+                assert_eq!(hits_of(&state, (log, log)).await, (n, n), "{stop}");
+            }
+            "exiting" => {}
+            "exited" => break,
+            _ => panic!("unexpected stop after {stops:?}: {stop}"),
+        }
+        assert!(stops.len() <= 6, "{stops:?}");
+    }
+    let mut want = vec![(json!(plain), Value::Null); 6];
+    // tick(3): both stopping ids hold; the lowest is reported, the other listed.
+    want[2] = (json!(cond), json!([plain]));
+    assert_eq!(stops, want);
+    let summary = tool(&state, "hit_summary", json!({ "breakpoint_id": log })).await;
+    assert_eq!(summary["total_hits"], 6, "{summary}");
+    let out = tool(&state, "read_output", json!({})).await;
+    assert_eq!(out["stdout"]["text"], "ticks=21\n", "{out}");
+}

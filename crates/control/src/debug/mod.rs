@@ -343,6 +343,19 @@ impl TargetSlot {
         ids
     }
 
+    /// Count a trip of the hardware execute breakpoint site `addr` for each enabled id
+    /// there, as a software site counts each of its ids (#576, #646); returns the ids,
+    /// lowest first.
+    fn count_hw_exec_hit(&mut self, addr: u64) -> Vec<u64> {
+        let ids = self.hw_exec_ids_at(addr);
+        for id in &ids {
+            if let Some(b) = self.breakpoints.get_mut(id) {
+                b.hit_count += 1;
+            }
+        }
+        ids
+    }
+
     /// The DR6 B0..B3 bits of the slots holding an enabled data watchpoint.
     fn watch_dr6_bits(&self) -> u64 {
         self.breakpoints
