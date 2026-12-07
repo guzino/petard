@@ -155,6 +155,8 @@ cargo test -p petard-host -p petard-ui           # native
 docker run --rm -v "$PWD:/src" -w /src rust:1.88-bookworm cargo test -p petard-control   # ptrace needs Linux
 ```
 
+GitHub Actions runs fmt, clippy and both test suites inside the sandbox image on every PR and push to `main`; see [docs/ci.md](docs/ci.md).
+
 With `docker compose up` running:
 
 ```bash
@@ -183,6 +185,7 @@ python examples/smoke_toolchain_c.py
 - Surface and host HTTP, review API: [docs/host-surface-api.md](docs/host-surface-api.md)
 - Sandbox toolchains: [docs/sandbox-toolchains.md](docs/sandbox-toolchains.md)
 - Isolation backends: [docs/isolation.md](docs/isolation.md)
+- CI (GitHub Actions): [docs/ci.md](docs/ci.md)
 - Native UI releases: [docs/rust-ui-migration.md](docs/rust-ui-migration.md)
 - Review directory layout: [review/README.md](review/README.md)
 

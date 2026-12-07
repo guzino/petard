@@ -1,21 +1,27 @@
 # Copyright 2026 Guzino (https://github.com/guzino)
 # SPDX-License-Identifier: Apache-2.0
 #
-# petard-control tests, fmt and clippy inside the sandbox image (Dockerfile target `ci`),
-# with the same caps / seccomp profile / no-new-privileges as local runs.
+# petard-control and petard-host tests, fmt and clippy inside the sandbox image (Dockerfile
+# target `ci`), with the same caps / seccomp profile / no-new-privileges / read-only rootfs
+# as docker-compose.yml. See docs/ci.md.
 name: CI
 
 on:
   pull_request:
   push:
     branches: [main]
+  # Manual run of a branch ("Run workflow" in the Actions tab), e.g. when GitHub did not
+  # deliver a PR's first push. Same job, no inputs, no extra permissions.
+  workflow_dispatch:
 
 permissions:
   contents: read
 
 concurrency:
   group: ci-${{ github.ref }}
-  cancel-in-progress: true
+  # A newer push to a PR supersedes its older run. Runs on main always finish: a cancelled
+  # run saves no cache.
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
   # Must match RUST_VERSION in Dockerfile; part of the cargo cache key.
@@ -35,14 +41,15 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 60
     steps:
-      - uses: actions/checkout@v4
+      # Every action is pinned to a full commit SHA (the tag in the comment).
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           persist-credentials: false
 
-      - uses: docker/setup-buildx-action@v3
+      - uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3.12.0
 
       - name: Build sandbox image (target ci)
-        uses: docker/build-push-action@v6
+        uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6.19.2
         with:
           context: .
           target: ci
@@ -51,24 +58,28 @@ jobs:
           cache-from: type=gha,scope=petard-ci-image
           cache-to: type=gha,mode=max,scope=petard-ci-image
 
+      # One immutable entry per Rust version + Cargo.lock + Cargo.toml files, with no
+      # fallback restore key. After a dependency change the first run builds the deps cold
+      # instead of restoring an older target dir and piling new artifacts on top of it.
+      # The entry holds only dependency artifacts (workspace crates are pruned before the
+      # save), so it is saved once, when missing, and never re-uploaded. Entries for old
+      # lock files are no longer read, and GitHub evicts them after 7 days unused.
       - name: Restore cargo cache
         id: cargo-cache
-        uses: actions/cache/restore@v4
+        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
         with:
           path: |
             ~/ci-cache/cargo/registry/index
             ~/ci-cache/cargo/registry/cache
             ~/ci-cache/cargo/git/db
             ~/ci-cache/target
-          key: cargo-${{ env.RUST_VERSION }}-${{ hashFiles('Cargo.lock') }}-${{ github.run_id }}
-          restore-keys: |
-            cargo-${{ env.RUST_VERSION }}-${{ hashFiles('Cargo.lock') }}-
-            cargo-${{ env.RUST_VERSION }}-
+          key: cargo-deps-${{ env.RUST_VERSION }}-${{ hashFiles('Cargo.lock', 'Cargo.toml', 'crates/*/Cargo.toml') }}
 
-      - name: Prepare cache dirs for the sandbox user (uid 1000)
+      - name: Prepare cache and workspace dirs for the sandbox user (uid 1000)
         run: |
-          mkdir -p ~/ci-cache/cargo ~/ci-cache/target
-          sudo chown -R 1000:1000 ~/ci-cache
+          mkdir -p ~/ci-cache/cargo ~/ci-cache/target \
+            ~/ci-work/workspace/.cargo ~/ci-work/workspace/.petard/tmp ~/ci-work/review
+          sudo chown -R 1000:1000 ~/ci-cache ~/ci-work
 
       - name: Check toolchains (no Go/clang test may be skipped)
         run: |
@@ -96,18 +107,26 @@ jobs:
           .github/scripts/sandbox-run.sh 'cargo test --locked -p petard-control' 2>&1 \
             | tee "$RUNNER_TEMP/test-control.log"
 
-      # Runs even when the control tests fail, so one run reports both suites.
+      # Runs even when the control tests fail, so one run reports both suites. Uses the
+      # image's own TMPDIR (/workspace/.petard/tmp), like the sandbox.
       - name: cargo test -p petard-host
         if: ${{ !cancelled() && steps.test-control.outcome != 'skipped' }}
         run: |
-          # TMPDIR=/tmp: petard-host's toolchain tests expect the test process's own temp
-          # dir outside /workspace (the image default is /workspace/.petard/tmp).
-          .github/scripts/sandbox-run.sh 'TMPDIR=/tmp cargo test --locked -p petard-host' 2>&1 \
+          .github/scripts/sandbox-run.sh 'cargo test --locked -p petard-host' 2>&1 \
             | tee "$RUNNER_TEMP/test-host.log"
 
       - name: Test counts
+        id: counts
         if: ${{ !cancelled() }}
         run: |
+          # built=true once both suites compiled and ran (a test result line each), even if
+          # tests failed: then the dependency artifacts in the target dir are complete.
+          built=true
+          for suite in control host; do
+            sed 's/\x1b\[[0-9;]*m//g' "$RUNNER_TEMP/test-$suite.log" 2>/dev/null \
+              | grep -q "^test result:" || built=false
+          done
+          echo "built=$built" >> "$GITHUB_OUTPUT"
           for log in "$RUNNER_TEMP"/test-*.log; do
             [ -f "$log" ] || continue
             sed 's/\x1b\[[0-9;]*m//g' "$log" | awk -v name="$(basename "$log" .log)" '
@@ -118,20 +137,21 @@ jobs:
               END { printf "%s: %d passed, %d failed, %d ignored\n", name, p, f, g }'
           done | tee -a "$GITHUB_STEP_SUMMARY"
 
+      # Saved only when the key was missing and both suites built, so a partial build (a
+      # compile error, a cancelled run) never becomes the immutable entry for this key.
       - name: Prune workspace crates from the cargo cache
-        if: ${{ !cancelled() && (github.event_name == 'push' || steps.cargo-cache.outputs.cache-matched-key == '') }}
+        if: ${{ !cancelled() && steps.counts.outputs.built == 'true' && steps.cargo-cache.outputs.cache-hit != 'true' }}
         run: |
           .github/scripts/sandbox-run.sh '
             cd /cache/target/debug 2>/dev/null || exit 0
             rm -rf deps/petard_* deps/libpetard_* .fingerprint/petard-* build/petard-* \
               incremental petard-control petard-host petard-ui
+            du -sh /cache/target /cache/cargo
           '
 
-      # main refreshes the shared cache on every push; a PR saves only when nothing was
-      # restored (cold), so PR re-runs do not each upload a multi-GB target dir.
       - name: Save cargo cache
-        if: ${{ !cancelled() && (github.event_name == 'push' || steps.cargo-cache.outputs.cache-matched-key == '') }}
-        uses: actions/cache/save@v4
+        if: ${{ !cancelled() && steps.counts.outputs.built == 'true' && steps.cargo-cache.outputs.cache-hit != 'true' }}
+        uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
         with:
           path: |
             ~/ci-cache/cargo/registry/index
