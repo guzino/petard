@@ -3748,8 +3748,8 @@ impl DebugSession {
                     v["bit_size"] = serde_json::json!(bits);
                     v["bit_offset"] = serde_json::json!(m.bit_offset);
                 }
-                if let Some(base) = addr {
-                    let at = base.wrapping_add(m.offset);
+                if let (Some(base), Some(offset)) = (addr, m.offset) {
+                    let at = base.wrapping_add(offset);
                     v["addr"] = serde_json::json!(at);
                     v["addr_hex"] = serde_json::json!(format!("0x{at:x}"));
                     // Scalars only: an aggregate that happens to fit in 8 bytes has no value.
@@ -3851,12 +3851,18 @@ impl DebugSession {
         };
         let bytes = encode_field_value(value, kind, size)
             .map_err(|e| anyhow!("value for `{field}` ({}, {size} bytes): {e}", m.type_name))?;
-        let at = base.wrapping_add(m.offset);
+        let Some(offset) = m.offset else {
+            bail!(
+                "`{field}` has no known offset in {resolved}: DWARF places it with a \
+                 location expression Petard does not evaluate"
+            );
+        };
+        let at = base.wrapping_add(offset);
         let note = serde_json::json!({
             "type": resolved,
             "field": field,
             "field_type": m.type_name,
-            "offset": m.offset,
+            "offset": offset,
             "size": size,
             "value": value,
         });
@@ -11145,20 +11151,38 @@ impl NameFilter {
 }
 
 /// One `type_layout` member as a line: `+0x8 b: long [8] @0x55d0… = 2`, with
-/// `bits a..b` for bitfields; address and value appear only when an instance was given.
+/// `bits a..b of the struct (bytes c..d, type size n)` for bitfields in place of `[n]`;
+/// address and value appear only when an instance was given. An unknown offset is `+?`.
 fn member_line(m: &Value) -> String {
-    let mut s = format!(
-        "+0x{:x} {}: {}",
-        m["offset"].as_u64().unwrap_or(0),
+    let mut s = match m["offset"].as_u64() {
+        Some(offset) => format!("+0x{offset:x}"),
+        None => "+?".to_string(),
+    };
+    s.push_str(&format!(
+        " {}: {}",
         m["name"].as_str().unwrap_or("?"),
         m["type"].as_str().unwrap_or("?"),
-    );
-    if let Some(n) = m["size"].as_u64() {
-        s.push_str(&format!(" [{n}]"));
-    }
+    ));
+    let size = m["size"].as_u64();
     if let Some(bits) = m["bit_size"].as_u64() {
-        let from = m["bit_offset"].as_u64().unwrap_or(0);
-        s.push_str(&format!(" bits {from}..{} of the struct", from + bits));
+        // The bits and the bytes they span; `size` is the declared type's, not a span.
+        let mut about = Vec::new();
+        match m["bit_offset"].as_u64() {
+            Some(from) => {
+                let to = from + bits;
+                s.push_str(&format!(" bits {from}..{to} of the struct"));
+                about.push(format!("bytes {}..{}", from / 8, to.div_ceil(8)));
+            }
+            None => s.push_str(&format!(" {bits} bits at an unknown position")),
+        }
+        if let Some(n) = size {
+            about.push(format!("type size {n}"));
+        }
+        if !about.is_empty() {
+            s.push_str(&format!(" ({})", about.join(", ")));
+        }
+    } else if let Some(n) = size {
+        s.push_str(&format!(" [{n}]"));
     }
     if let Some(at) = m["addr_hex"].as_str() {
         s.push_str(&format!(" @{at}"));
@@ -11241,7 +11265,7 @@ fn typed_value(raw: u64, size: u64, ty: &str) -> String {
 
 #[cfg(test)]
 mod typed_value_tests {
-    use super::{kind_value, typed_value};
+    use super::{kind_value, member_line, typed_value, Value};
 
     #[test]
     fn scalars_show_by_their_c_type() {
@@ -11262,6 +11286,27 @@ mod typed_value_tests {
         assert_eq!(kind_value(0xffff_fff5, 4, "unsigned"), "4294967285");
         assert_eq!(kind_value(1.5f64.to_bits(), 8, "float"), "1.5");
         assert_eq!(kind_value(0x10, 8, "pointer"), "0x10");
+        // A bitfield line shows its bits and the bytes they span; `size` is the type's.
+        let bf = |offset: Value, bit_offset: Value| {
+            member_line(&serde_json::json!({
+                "name": "y", "type": "unsigned int", "offset": offset, "size": 4,
+                "bit_size": 20, "bit_offset": bit_offset,
+            }))
+        };
+        assert_eq!(
+            bf(3.into(), 28.into()),
+            "+0x3 y: unsigned int bits 28..48 of the struct (bytes 3..6, type size 4)"
+        );
+        assert_eq!(
+            bf(Value::Null, Value::Null),
+            "+? y: unsigned int 20 bits at an unknown position (type size 4)"
+        );
+        assert_eq!(
+            member_line(&serde_json::json!({
+                "name": "a", "type": "long", "offset": 8, "size": 8,
+            })),
+            "+0x8 a: long [8]"
+        );
     }
 }
 
