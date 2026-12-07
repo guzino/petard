@@ -660,3 +660,132 @@ async fn pass_through_signal_survives_a_fault_while_stepping_off() {
         "SIGCHLD delivered: {end}"
     );
 }
+
+/// `tick` (a store into `ticks`) six times; handlers record the value and si_code of
+/// each SIGRTMIN and SIGUSR1 they take.
+const PASS_WATCH_645_FIXTURE: &str = r#"#define _GNU_SOURCE
+#include <signal.h>
+#include <string.h>
+volatile unsigned long ticks, calls, n_rt, c_usr1;
+volatile unsigned long rt_val[8], rt_code[8], u_val[8], u_code[8];
+__attribute__((noinline)) void tick(void) { ticks++; }
+static void on_sig(int sig, siginfo_t *si, void *uc) {
+    (void)uc;
+    volatile unsigned long *n = sig == SIGUSR1 ? &c_usr1 : &n_rt;
+    volatile unsigned long *val = sig == SIGUSR1 ? u_val : rt_val;
+    volatile unsigned long *code = sig == SIGUSR1 ? u_code : rt_code;
+    unsigned long i = (*n)++;
+    if (i < 8) {
+        val[i] = (unsigned long)si->si_value.sival_int;
+        code[i] = (unsigned long)(long)si->si_code;
+    }
+}
+int main(void) {
+    struct sigaction sa;
+    memset(&sa, 0, sizeof sa);
+    sa.sa_sigaction = on_sig;
+    sa.sa_flags = SA_SIGINFO | SA_RESTART;
+    sigaction(SIGUSR1, &sa, NULL);
+    sigaction(SIGRTMIN, &sa, NULL);
+    for (int i = 0; i < 6; i++) {
+        tick();
+        calls++;
+    }
+    return 0;
+}
+"#;
+
+// #645: a pass-through signal (`stop: false, pass: true`) the step-off takes before the
+// instruction runs keeps its siginfo for the next resume (#636), also when that
+// instruction trips a write watchpoint and the step-off reports the watch stop: the
+// handler sees each `sigqueue` value and SI_QUEUE, not the tracer's SI_USER with 0.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn pass_through_signal_keeps_its_siginfo_when_the_step_off_trips_a_watchpoint() {
+    let _serial = crate::tracer::TEST_SERIAL.lock().await;
+    for (sig, name) in [(libc::SIGRTMIN(), "SIGRTMIN"), (libc::SIGUSR1, "SIGUSR1")] {
+        let (state, _root) = pthread_state(
+            &format!("debug-645-pass-watch-{sig}"),
+            "t645",
+            PASS_WATCH_645_FIXTURE,
+        )
+        .await;
+        let pid = tool(&state, "launch", json!({ "binary": "t645" })).await["pid"]
+            .as_i64()
+            .unwrap();
+        tool(
+            &state,
+            "signal_policy",
+            json!({ "signals": [name], "stop": false, "pass": true }),
+        )
+        .await;
+        let entry = tool(&state, "set_breakpoint", json!({ "addr": "tick" })).await;
+        let hit = cont(&state).await;
+        assert_eq!(hit["stop_reason"]["kind"], "breakpoint", "{hit}");
+        tool(
+            &state,
+            "set_breakpoint",
+            json!({ "addr": "ticks", "kind": "watch_write", "len": 8 }),
+        )
+        .await;
+        // The store into `ticks`: the instruction whose step trips the watch.
+        let mut store = None;
+        for _ in 0..12 {
+            let rip = tool(&state, "get_regs", json!({})).await["regs"]["rip"].as_u64();
+            let s = tool(&state, "step", json!({})).await;
+            if s["stop_reason"]["kind"] == "watchpoint" {
+                store = rip;
+                break;
+            }
+        }
+        let store = store.expect("the store into ticks");
+        tool(&state, "remove_breakpoint", json!({ "id": entry["id"] })).await;
+        let at_store = tool(&state, "set_breakpoint", json!({ "addr": store })).await;
+        let mut stop = cont(&state).await;
+        let (mut queued, mut watches) = (0u64, 0);
+        for _ in 0..40 {
+            let r = &stop["stop_reason"];
+            match text(&r["kind"]) {
+                "exiting" => break,
+                "breakpoint" => {
+                    assert_eq!(r["breakpoint_id"], at_store["id"], "{stop}");
+                    if queued < 3 {
+                        queued += 1;
+                        sigqueue_636(pid, sig, 0x40 + queued);
+                    }
+                }
+                "watchpoint" => watches += 1,
+                _ => panic!("{name}: {stop}"),
+            }
+            stop = cont(&state).await;
+        }
+        assert_eq!(stop["stop_reason"]["kind"], "exiting", "{name}: {stop}");
+        assert_eq!(watches, 5, "{name}: one watch stop per later call");
+        let (n, vals, codes) = if name == "SIGUSR1" {
+            ("c_usr1", "u_val", "u_code")
+        } else {
+            ("n_rt", "rt_val", "rt_code")
+        };
+        assert_eq!(
+            read_u64_at(&state, n).await,
+            3,
+            "{name}: each delivered once"
+        );
+        let vals = read_u64s_645(&state, vals, 3).await;
+        assert_eq!(vals, [0x41, 0x42, 0x43], "{name}");
+        let codes = read_u64s_645(&state, codes, 3).await;
+        assert!(
+            codes.iter().all(|&c| c as i64 == libc::SI_QUEUE as i64),
+            "{name}: {codes:x?}"
+        );
+    }
+}
+
+/// `n` consecutive u64s of the array `name` in the target.
+async fn read_u64s_645(state: &Arc<Mutex<AppState>>, name: &str, n: usize) -> Vec<u64> {
+    let read = tool(state, "read_memory", json!({ "addr": name, "len": 8 * n })).await;
+    hex::decode(text(&read["data_hex"]))
+        .unwrap()
+        .chunks(8)
+        .map(|c| u64::from_le_bytes(c.try_into().unwrap()))
+        .collect()
+}
