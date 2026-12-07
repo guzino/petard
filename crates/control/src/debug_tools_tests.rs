@@ -1090,13 +1090,18 @@ func main() {
 
 /// Build `GO_PLACEMENT_MAIN` as `bin` in `root` with `flags`.
 fn go_build_placement(workspace: &Path, root: &Path, bin: &str, flags: &[&str]) {
+    go_build_source(workspace, root, GO_PLACEMENT_MAIN, bin, flags);
+}
+
+/// Build the Go program `source` as `bin` in `root` with `flags`.
+fn go_build_source(workspace: &Path, root: &Path, source: &str, bin: &str, flags: &[&str]) {
     std::fs::create_dir_all(root).unwrap();
     std::fs::write(
         root.join("go.mod"),
         "module example.com/goplace\n\ngo 1.22\n",
     )
     .unwrap();
-    std::fs::write(root.join("main.go"), GO_PLACEMENT_MAIN).unwrap();
+    std::fs::write(root.join("main.go"), source).unwrap();
     let built = std::process::Command::new("go")
         .arg("build")
         .args(flags)
@@ -1185,6 +1190,92 @@ async fn go_function_breakpoint_placement_keeps_calls_and_force_return() {
     assert_eq!(exit["stop_reason"]["kind"], "exited", "{exit}");
     let out = tool(&state, "read_output", json!({})).await;
     assert_eq!(out["stdout"]["text"], "3 40\n", "{out}");
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+/// `huge`'s frame is larger than the stack guard, so its stack check is the
+/// `mov r12,rsp; sub r12,N; jb` form. Prints `10`, or what `force_return` made it return.
+const GO_HUGE_MAIN: &str = r#"package main
+
+import "fmt"
+
+//go:noinline
+func huge(n int) int {
+	var a [20000]int
+	for i := range a {
+		a[i] = i + n
+	}
+	return a[n%20000]
+}
+
+func main() {
+	fmt.Println(huge(5))
+}
+"#;
+
+// #631: with `name+0` set too, the int3 on the entry is read back as the original byte
+// when the stack check is matched, so at the moved stop the frame is still the entry's:
+// the backtrace keeps the caller and `force_return` pops exactly.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn go_moved_breakpoint_with_entry_breakpoint_keeps_caller_and_force_return() {
+    let has_go = std::process::Command::new("go")
+        .arg("version")
+        .output()
+        .is_ok_and(|o| o.status.success());
+    if !has_go {
+        eprintln!("skip: go not on PATH (image built with PETARD_GO=0)");
+        return;
+    }
+    let _serial = crate::tracer::TEST_SERIAL.lock().await;
+    let base = scratch("debug-go-entry-and-moved");
+    let workspace = base.join("workspace");
+    let root = workspace.join("projects").join("p1");
+    let debug = ["-gcflags=all=-N -l"];
+    go_build_source(&workspace, &root, GO_HUGE_MAIN, "gohuge-opt", &[]);
+    go_build_source(&workspace, &root, GO_HUGE_MAIN, "gohuge-dbg", &debug);
+    let state = registered_state(&base, &root).await;
+    for bin in ["gohuge-opt", "gohuge-dbg"] {
+        tool(&state, "launch", json!({ "binary": bin })).await;
+        let entry = tool(&state, "lookup_symbol", json!({ "query": "main.huge" })).await["addr"]
+            .as_u64()
+            .unwrap();
+        let exact = tool(&state, "set_breakpoint", json!({ "addr": "main.huge+0" })).await;
+        assert_eq!(exact["addr"].as_u64(), Some(entry), "{bin}: {exact}");
+        let moved = tool(&state, "set_breakpoint", json!({ "addr": "main.huge" })).await;
+        let at = moved["addr"].as_u64().unwrap();
+        assert!(
+            text(&moved["placement"]).contains("stack check"),
+            "{bin}: {moved}"
+        );
+        let first = tool(&state, "continue", json!({ "timeout_ms": 20000 })).await;
+        assert_eq!(
+            first["stop_reason"]["breakpoint_id"], exact["id"],
+            "{bin}: {first}"
+        );
+        let stop = tool(&state, "continue", json!({ "timeout_ms": 20000 })).await;
+        assert_eq!(
+            stop["stop_reason"]["breakpoint_id"], moved["id"],
+            "{bin}: {stop}"
+        );
+        let rip = tool(&state, "get_regs", json!({})).await["regs"]["rip"].as_u64();
+        assert_eq!(rip, Some(at), "{bin}: {stop}");
+        let bt = tool(&state, "backtrace", json!({ "max_frames": 4 })).await;
+        let frames = bt["frames"].as_array().expect("frames");
+        assert!(text(&frames[0]).contains("main.huge"), "{bin}: {bt}");
+        assert!(text(&frames[1]).contains("main.main"), "{bin}: {bt}");
+        let popped = tool(&state, "force_return", json!({ "value": 40 })).await;
+        assert_eq!(popped["ok"], true, "{bin}: {popped}");
+        assert_eq!(popped["exact"], true, "{bin}: {popped}");
+        assert_eq!(
+            popped["popped"][0]["unwound_by"], "entry",
+            "{bin}: {popped}"
+        );
+        let (hits, exit) = breakpoints_to_exit(&state).await;
+        assert!(hits.is_empty(), "{bin}: {hits:?}");
+        assert_eq!(exit["stop_reason"]["kind"], "exited", "{bin}: {exit}");
+        let out = tool(&state, "read_output", json!({})).await;
+        assert_eq!(out["stdout"]["text"], "40\n", "{bin}: {out}");
+    }
     let _ = std::fs::remove_dir_all(&base);
 }
 
@@ -4020,6 +4111,232 @@ async fn fault_in_the_step_off_keeps_a_held_signal() {
         assert_eq!(read_u64_at(&state, counter).await, 1, "{counter}: {seen:?}");
     }
     assert_eq!(read_u64_at(&state, "hits").await, 0);
+}
+
+/// System call instructions under a breakpoint (#631): `do_getpid` (`syscall` at +5)
+/// 30 times under a 50 µs ITIMER_REAL (`storm`, SA_RESTART), or one blocking `read` of
+/// an empty pipe by `do_read` (`syscall` at +2) that only a signal ends, with a one-shot
+/// 200 ms SIGALRM (`alarm`) or without (`read`). The handlers have no SA_RESTART
+/// otherwise, so an interrupted `read` returns -EINTR into `read_ret`.
+const STEP_OFF_631_FIXTURE: &str = r#"#define _GNU_SOURCE
+#include <signal.h>
+#include <string.h>
+#include <sys/time.h>
+#include <unistd.h>
+volatile unsigned long calls, c_usr1, c_alrm, read_ret, usr1_code, usr1_pid;
+long do_getpid(void);
+long do_read(int fd, void *buf, long n);
+__asm__(".text\n.globl do_getpid\n.type do_getpid,@function\ndo_getpid:\n mov $39, %eax\n syscall\n ret\n.size do_getpid,.-do_getpid\n");
+__asm__(".text\n.globl do_read\n.type do_read,@function\ndo_read:\n xor %eax, %eax\n syscall\n ret\n.size do_read,.-do_read\n");
+static void on_sig(int sig, siginfo_t *si, void *uc) {
+    (void)uc;
+    if (sig == SIGALRM) c_alrm++;
+    if (sig == SIGUSR1) {
+        c_usr1++;
+        usr1_code = (unsigned long)(long)si->si_code;
+        usr1_pid = (unsigned long)si->si_pid;
+    }
+}
+int main(int argc, char **argv) {
+    const char *mode = argc > 1 ? argv[1] : "read";
+    struct sigaction sa;
+    memset(&sa, 0, sizeof sa);
+    sa.sa_sigaction = on_sig;
+    sa.sa_flags = SA_SIGINFO;
+    if (!strcmp(mode, "storm")) sa.sa_flags |= SA_RESTART;
+    sigaction(SIGUSR1, &sa, NULL);
+    sigaction(SIGALRM, &sa, NULL);
+    if (!strcmp(mode, "storm")) {
+        struct itimerval it = {{0, 50}, {0, 50}};
+        setitimer(ITIMER_REAL, &it, NULL);
+        for (int i = 0; i < 30; i++) {
+            do_getpid();
+            calls++;
+        }
+        struct itimerval off = {{0, 0}, {0, 0}};
+        setitimer(ITIMER_REAL, &off, NULL);
+        return 0;
+    }
+    int p[2];
+    char c;
+    if (pipe(p)) return 9;
+    if (!strcmp(mode, "alarm")) {
+        struct itimerval once = {{0, 0}, {0, 200000}};
+        setitimer(ITIMER_REAL, &once, NULL);
+    }
+    read_ret = (unsigned long)do_read(p[0], &c, 1);
+    return 0;
+}
+"#;
+
+/// -EINTR as `read_ret` holds it.
+const EINTR_RET: u64 = (-(libc::EINTR as i64)) as u64;
+
+// #631: a one-shot SIGALRM is pending at the stop on a blocking `read`'s `syscall`. The
+// step-off takes it, gives it back to the kernel and runs the instruction only up to
+// its syscall-entry stop, so `continue` does not wait in the step-off: the alarm then
+// interrupts the `read` (EINTR) and its handler runs once.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn syscall_step_off_keeps_a_pending_alarm_for_the_call() {
+    let _serial = crate::tracer::TEST_SERIAL.lock().await;
+    let (state, _root) = pthread_state("debug-step-off-alarm", "t631", STEP_OFF_631_FIXTURE).await;
+    tool(
+        &state,
+        "launch",
+        json!({ "binary": "t631", "args": ["alarm"] }),
+    )
+    .await;
+    tool(&state, "set_breakpoint", json!({ "addr": "do_read+2" })).await;
+    let hit = cont(&state).await;
+    assert_eq!(hit["stop_reason"]["kind"], "breakpoint", "{hit}");
+    // The alarm fires while the thread sits on the breakpoint.
+    std::thread::sleep(std::time::Duration::from_millis(500));
+    let stop = within(
+        &state,
+        std::time::Duration::from_secs(20),
+        tool(&state, "continue", json!({ "timeout_ms": 10000 })),
+    )
+    .await
+    .expect("continue returned");
+    assert_eq!(stop["stop_reason"]["kind"], "exiting", "{stop}");
+    assert_eq!(read_u64_at(&state, "read_ret").await, EINTR_RET, "{stop}");
+    assert_eq!(read_u64_at(&state, "c_alrm").await, 1, "{stop}");
+    let stop = cont(&state).await;
+    assert_eq!(stop["stop_reason"]["kind"], "exited", "{stop}");
+}
+
+// #631: a signal to report is pending at the stop on a blocking `read`'s `syscall`. It
+// is reported once, from its own stop after the call entered, with the siginfo it was
+// sent with (`tgkill`: SI_TKILL, this process); its handler runs once and the `read`
+// it interrupted returns EINTR. The hit is not reported again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn syscall_step_off_reports_a_pending_signal_once_with_its_siginfo() {
+    let _serial = crate::tracer::TEST_SERIAL.lock().await;
+    let (state, _root) =
+        pthread_state("debug-step-off-sysusr1", "t631", STEP_OFF_631_FIXTURE).await;
+    let pid = tool(
+        &state,
+        "launch",
+        json!({ "binary": "t631", "args": ["read"] }),
+    )
+    .await["pid"]
+        .as_i64()
+        .unwrap();
+    let bp = tool(&state, "set_breakpoint", json!({ "addr": "do_read+2" })).await;
+    let hit = cont(&state).await;
+    assert_eq!(hit["stop_reason"]["kind"], "breakpoint", "{hit}");
+    let r = unsafe { libc::syscall(libc::SYS_tgkill, pid, pid, libc::SIGUSR1) };
+    assert_eq!(r, 0, "tgkill");
+    let stop = cont(&state).await;
+    let reason = &stop["stop_reason"];
+    assert_eq!(reason["kind"], "signal", "{stop}");
+    assert_eq!(reason["signal"], "SIGUSR1", "{stop}");
+    assert_eq!(reason["siginfo"]["code_name"], "SI_TKILL", "{stop}");
+    assert_eq!(
+        reason["siginfo"]["sender_pid"].as_i64(),
+        Some(std::process::id() as i64),
+        "{stop}"
+    );
+    let rip = tool(&state, "get_regs", json!({})).await["regs"]["rip"].as_u64();
+    assert_eq!(
+        rip,
+        bp["addr"].as_u64().map(|a| a + 2),
+        "in the call: {stop}"
+    );
+    let stop = cont(&state).await;
+    assert_eq!(stop["stop_reason"]["kind"], "exiting", "{stop}");
+    assert_eq!(read_u64_at(&state, "read_ret").await, EINTR_RET, "{stop}");
+    assert_eq!(read_u64_at(&state, "c_usr1").await, 1);
+    assert_eq!(
+        read_u64_at(&state, "usr1_code").await,
+        libc::SI_TKILL as i64 as u64
+    );
+    assert_eq!(
+        read_u64_at(&state, "usr1_pid").await,
+        u64::from(std::process::id())
+    );
+}
+
+// #631: `step` from that stop instead. The step-off enters the call and the step goes on
+// through it: the pending signal interrupts the `read`, the step ends past the
+// `syscall`, and the signal is reported once, with its siginfo, on the next resume.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn step_over_a_syscall_breakpoint_with_a_pending_signal_enters_the_call() {
+    let _serial = crate::tracer::TEST_SERIAL.lock().await;
+    let (state, _root) = pthread_state("debug-step-sysusr1", "t631", STEP_OFF_631_FIXTURE).await;
+    let pid = tool(
+        &state,
+        "launch",
+        json!({ "binary": "t631", "args": ["read"] }),
+    )
+    .await["pid"]
+        .as_i64()
+        .unwrap();
+    let bp = tool(&state, "set_breakpoint", json!({ "addr": "do_read+2" })).await;
+    let hit = cont(&state).await;
+    assert_eq!(hit["stop_reason"]["kind"], "breakpoint", "{hit}");
+    let r = unsafe { libc::syscall(libc::SYS_tgkill, pid, pid, libc::SIGUSR1) };
+    assert_eq!(r, 0, "tgkill");
+    let stop = within(
+        &state,
+        std::time::Duration::from_secs(20),
+        tool(&state, "step", json!({})),
+    )
+    .await
+    .expect("step returned");
+    // A plain step past the call, which the pending signal interrupted.
+    assert_eq!(stop["stop_reason"]["kind"], "signal", "{stop}");
+    assert_eq!(stop["stop_reason"]["signal"], "SIGTRAP", "{stop}");
+    let rip = tool(&state, "get_regs", json!({})).await["regs"]["rip"].as_u64();
+    assert_eq!(rip, bp["addr"].as_u64().map(|a| a + 2), "{stop}");
+    let stop = cont(&state).await;
+    let reason = &stop["stop_reason"];
+    assert_eq!(reason["kind"], "signal", "{stop}");
+    assert_eq!(reason["signal"], "SIGUSR1", "{stop}");
+    assert_eq!(reason["siginfo"]["code_name"], "SI_TKILL", "{stop}");
+    let stop = cont(&state).await;
+    assert_eq!(stop["stop_reason"]["kind"], "exiting", "{stop}");
+    assert_eq!(read_u64_at(&state, "read_ret").await, EINTR_RET, "{stop}");
+    assert_eq!(read_u64_at(&state, "c_usr1").await, 1);
+}
+
+// #631: a `syscall` under a breakpoint and a 50 µs ITIMER_REAL. Each step-off enters the
+// call even though a signal is pending on every attempt, so each of the 30 calls is
+// reported once (not once per retry bound), SIGALRM reaches its handler, and the
+// block is gone again at every stop.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn syscall_step_off_under_a_timer_storm_reports_each_call_once() {
+    let _serial = crate::tracer::TEST_SERIAL.lock().await;
+    let (state, _root) =
+        pthread_state("debug-step-off-sysstorm", "t631", STEP_OFF_631_FIXTURE).await;
+    let pid = tool(
+        &state,
+        "launch",
+        json!({ "binary": "t631", "args": ["storm"] }),
+    )
+    .await["pid"]
+        .as_i64()
+        .unwrap();
+    tool(&state, "set_breakpoint", json!({ "addr": "do_getpid+5" })).await;
+    let mut reported = 0u64;
+    let mut stop = cont(&state).await;
+    while stop["stop_reason"]["kind"] == "breakpoint" {
+        let calls = read_u64_at(&state, "calls").await;
+        assert_eq!(calls, reported, "report {reported} repeats a call: {stop}");
+        assert_eq!(
+            blocked_mask(pid),
+            0,
+            "the step-off's block is undone: {stop}"
+        );
+        reported += 1;
+        stop = cont(&state).await;
+    }
+    assert_eq!(stop["stop_reason"]["kind"], "exiting", "{stop}");
+    assert_eq!(reported, 30, "{stop}");
+    assert!(read_u64_at(&state, "c_alrm").await > 0);
+    let stop = cont(&state).await;
+    assert_eq!(stop["stop_reason"]["kind"], "exited", "{stop}");
+    assert_eq!(stop["stop_reason"]["exit_code"], 0, "{stop}");
 }
 
 /// Ends by `exit(3)` from `finish` (through a pointer, so the call is not the last

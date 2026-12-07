@@ -985,6 +985,7 @@ impl DebugSession {
             self.ir.sync_threads(&process_id, &view);
         }
         let resolver = self.symbols_for_threads();
+        let shadow = self.breakpoint_shadow();
         let slot = self.active_slot()?;
         let current = slot.tasks.current;
         let entries = threads
@@ -1008,6 +1009,7 @@ impl DebugSession {
                             r,
                             resolver.as_ref(),
                             task.and_then(|t| t.restart_block.as_ref()),
+                            &shadow,
                         )
                     }),
                     "wchan_before_stop": task.and_then(|t| t.wchan_before_stop.clone()),
@@ -2038,8 +2040,18 @@ impl DebugSession {
         }
         let tid = self.active_slot()?.tasks.current;
         let pending = self.active_slot().map(|s| s.pending_rearm).unwrap_or(None);
+        let mut stepped_off = None;
         if pending.is_some_and(|(_, t)| t == tid) {
-            let mut reason = match self.step_past_pending_rearm()? {
+            stepped_off = Some(self.step_past_pending_rearm()?);
+        }
+        // A system call instruction stepped off only to its syscall-entry stop (a signal
+        // came first, #631): the step goes on through the call below, as a step over a
+        // `syscall` does.
+        let entered_call = matches!(stepped_off, Some(None))
+            && self.active_slot().is_ok_and(|s| s.tasks.current == tid)
+            && at_syscall_entry_stop(tid);
+        if let Some(stepped_off) = stepped_off.filter(|_| !entered_call) {
+            let mut reason = match stepped_off {
                 Some(reason) => reason,
                 // On the current thread: the leader once a worker exec'd during the step.
                 None => StopReason {
@@ -2973,11 +2985,10 @@ impl DebugSession {
         let reg = |k: &str| regs.get(k).and_then(Value::as_u64).unwrap_or(0);
         let (old_pc, old_sp) = (reg("rip"), reg("rsp"));
         let resolver = self.resolver()?;
-        let read_u64 = |addr: u64| -> Option<u64> {
-            let mut b = [0u8; 8];
-            read_proc_mem(via, addr, &mut b).ok()?;
-            Some(u64::from_le_bytes(b))
-        };
+        // Code is decoded through this too (`at_entry_frame`): planted int3s read back
+        // as the original bytes (#631).
+        let shadow = self.breakpoint_shadow();
+        let read_u64 = |addr: u64| read_u64_unpatched(via, &shadow, addr);
         let mut pop = plan_frame_pop(&resolver, &read_u64, &regs, req.frame)
             .map_err(|why| anyhow!("cannot pop frame {}: {why}", req.frame))?;
         // Only scalar, {rax, rdx} and xmm0 returns are filled in: an sret or x87 return
@@ -3374,16 +3385,24 @@ impl DebugSession {
         ))
     }
 
+    /// Planted int3s of the active target: address -> original byte. Empty without one.
+    fn breakpoint_shadow(&self) -> BTreeMap<u64, u8> {
+        self.active_slot().map_or_else(
+            |_| BTreeMap::new(),
+            |slot| {
+                slot.breakpoints
+                    .values()
+                    .filter_map(|bp| Some((bp.addr, bp.original?)))
+                    .collect()
+            },
+        )
+    }
+
     /// Target code at `[addr, addr + len)` up to the first unreadable byte, with planted
     /// int3s read back as the original bytes.
     fn read_code_unpatched(&mut self, addr: u64, len: usize) -> Result<Vec<u8>> {
         let via = self.mem_pid()?;
-        let shadow: BTreeMap<u64, u8> = self
-            .active_slot()?
-            .breakpoints
-            .values()
-            .filter_map(|bp| Some((bp.addr, bp.original?)))
-            .collect();
+        let shadow = self.breakpoint_shadow();
         let regions = memory::read_regions(via.as_raw())?;
         let chunk = crate::memory::source::ProcPtraceSource::read(
             via.as_raw(),
@@ -3402,6 +3421,33 @@ impl DebugSession {
         let mut bytes = chunk.bytes;
         bytes.truncate(readable);
         Ok(bytes)
+    }
+
+    /// Whether the instruction at breakpoint site `addr` is a system call instruction
+    /// (`disasm::is_syscall`), planted int3s read as their original bytes. Asked on
+    /// every step-off, so it reads only the instruction's bytes (up to the page end if
+    /// the next page is unreadable). Unreadable code counts as not one.
+    fn syscall_insn_at(&self, addr: u64) -> bool {
+        const LEN: usize = crate::disasm::MAX_INSN_LEN;
+        let Ok(slot) = self.active_slot() else {
+            return false;
+        };
+        let via = slot.mem_task();
+        let to_page_end = (0x1000 - (addr & 0xfff)) as usize;
+        let mut bytes = [0u8; LEN];
+        let Some(n) = [LEN, to_page_end.min(LEN)]
+            .into_iter()
+            .find(|&n| read_proc_mem(via, addr, &mut bytes[..n]).is_ok())
+        else {
+            return false;
+        };
+        for bp in slot.breakpoints.values().filter(|bp| bp.addr >= addr) {
+            let at = (bp.addr - addr) as usize;
+            if let (Some(original), true) = (bp.original, at < n) {
+                bytes[at] = original;
+            }
+        }
+        crate::disasm::is_syscall(&bytes[..n])
     }
 
     /// For a crash: a planted software breakpoint inside (not at the start of) the
@@ -4464,11 +4510,10 @@ impl DebugSession {
         let reg = |k: &str| regs.get(k).and_then(Value::as_u64).unwrap_or(0);
         let (mut pc, mut sp, mut bp) = (reg("rip"), reg("rsp"), reg("rbp"));
         let resolver = self.resolver()?;
-        let read_u64 = |addr: u64| -> Option<u64> {
-            let mut b = [0u8; 8];
-            read_proc_mem(via, addr, &mut b).ok()?;
-            Some(u64::from_le_bytes(b))
-        };
+        // Code is decoded through this too (`at_entry_frame`): planted int3s read back
+        // as the original bytes (#631).
+        let shadow = self.breakpoint_shadow();
+        let read_u64 = |addr: u64| read_u64_unpatched(via, &shadow, addr);
         let mut frames = Vec::new();
         let mut how = "registers";
         let mut end = "max_frames";
@@ -4542,11 +4587,10 @@ impl DebugSession {
             reg("rbp").unwrap_or(0),
         );
         let resolver = self.resolver()?;
-        let read_u64 = |addr: u64| -> Option<u64> {
-            let mut b = [0u8; 8];
-            read_proc_mem(via, addr, &mut b).ok()?;
-            Some(u64::from_le_bytes(b))
-        };
+        // Code is decoded through this too (`at_entry_frame`): planted int3s read back
+        // as the original bytes (#631).
+        let shadow = self.breakpoint_shadow();
+        let read_u64 = |addr: u64| read_u64_unpatched(via, &shadow, addr);
         // Same numbering limit as `backtrace`.
         if frame >= 256 {
             return Err(anyhow!(
@@ -5452,11 +5496,7 @@ impl DebugSession {
         self.ir
             .sync_breakpoints(bps.into_iter(), process_id.as_deref());
         if let Ok(slot) = self.active_slot() {
-            let shadow = slot
-                .breakpoints
-                .values()
-                .filter_map(|b| Some((b.addr, b.original?)))
-                .collect();
+            let shadow = self.breakpoint_shadow();
             self.memory.set_breakpoints(slot.pid.as_raw(), shadow);
         }
     }
@@ -5632,7 +5672,13 @@ impl DebugSession {
         // Further signals the retries took, queued to the thread again once the
         // instruction has run: one resume injects only `later` (#561).
         let mut requeue: Vec<(Signal, Option<SigInfo>)> = Vec::new();
-        let (mut end, mut watch_hit) = self.step_off_once(tid, addr)?;
+        let syscall = self.syscall_insn_at(addr);
+        let how = if syscall {
+            StepHow::ToSyscallEntry
+        } else {
+            StepHow::Insn
+        };
+        let (mut end, mut watch_hit) = self.step_off_once(tid, addr, how)?;
         // Each retry without a block takes one pending signal off the thread. The other
         // threads are stopped, but kernel timers (`setitimer`, `timer_create`) and other
         // processes can keep sending, so the pending set need not shrink: a 35 µs
@@ -5643,12 +5689,23 @@ impl DebugSession {
         // would have taken it a moment later anyway. The instruction then runs on the
         // first retry, unless it faults (`report_step_off_fault` keeps the original byte
         // and the re-arm pending) or a SIGSTOP (which no mask blocks) comes first.
-        // Not for a system call instruction: blocked signals could not interrupt the
-        // call (an `alarm` timeout on a blocking `read` would hang it), and restoring
-        // the mask afterwards would undo a `rt_sigprocmask` it made. Those retry
-        // unblocked; at the bound RIP is still on `addr` and int3 goes back under the
-        // thread, which reports this hit again on the next resume.
-        let mut block = None;
+        //
+        // A system call instruction (`syscall`, `sysenter`, `int 0x80`) is stepped off
+        // only up to its syscall-entry stop (PTRACE_SYSCALL), its retries blocked the
+        // same way (#631). The step-off must not wait inside the call: a blocking `read`
+        // would hold `continue` (and, the other threads being stopped, the whole
+        // process) until it returns, for ever if a stopped thread was to end it.
+        // Stepped whole, a blocked signal could not interrupt the call either (an
+        // `alarm` timeout on a blocking `read` would hang it) and the mask restore
+        // would undo an `rt_sigprocmask` it made; unblocked, a storm keeps it from ever
+        // entering. At the entry stop the call has not run yet: the thread's own mask
+        // goes back first, so the call runs under it, and what is pending interrupts it
+        // (EINTR, or a restart) or is taken when it returns, as a signal arriving just
+        // after entry would be. The signal the first attempt took is not held or kept
+        // for later: it is injected into the blocked retry, which makes the kernel
+        // queue it again with its own siginfo (sender, code, value; `ptrace_signal`
+        // requeues a blocked signal) to be taken (and reported) from a stop of its own
+        // after entry. It is still delivered once.
         for _ in 0..64 {
             let StepEnd::Stopped(stepped, status @ WaitStatus::Stopped(_, sig)) = end else {
                 break;
@@ -5674,6 +5731,8 @@ impl DebugSession {
                 break;
             };
             let report = threads::report_during_step_off(sig, si, &policy);
+            let passed = !policy.stops(sig) && policy.passes(sig) && !threads::is_fault(sig);
+            let blockable = syscall_step_block_mask() & (1u64 << (sig as u32 - 1)) != 0;
             if sig == Signal::SIGSTOP {
                 // Never delivered: a SIGSTOP of Petard's own was absorbed by the step. One
                 // someone else sent (#622) is held, to be reported and kept by `detach`
@@ -5687,6 +5746,10 @@ impl DebugSession {
                 } else {
                     requeue.push((sig, si));
                 }
+            } else if syscall && blockable && (report || passed) {
+                // Back to the kernel with its siginfo (see above): this stop is its
+                // delivery stop, so the injection keeps that siginfo.
+                t.deliver = Some(sig);
             } else if report && t.held.is_none() {
                 t.hold(status);
             } else if !policy.stops(sig) && !policy.passes(sig) && !threads::is_fault(sig) {
@@ -5707,17 +5770,14 @@ impl DebugSession {
                 // A fault from the instruction itself would recur on every retry.
                 break;
             }
-            let block = *block.get_or_insert_with(|| {
-                let syscall = self
-                    .read_code_unpatched(addr, crate::disasm::MAX_INSN_LEN)
-                    .map_or(true, |b| crate::disasm::is_syscall(&b));
-                !syscall
-            });
-            (end, watch_hit) = if block {
-                self.step_off_blocked(tid, addr)?
-            } else {
-                self.step_off_once(tid, addr)?
-            };
+            (end, watch_hit) = self.step_off_blocked(tid, addr, how)?;
+        }
+        // A resume from a syscall stop cannot inject a signal with its siginfo (the
+        // kernel sends it anew as SI_KERNEL): one still kept is queued again instead.
+        if matches!(end, StepEnd::Stopped(_, WaitStatus::PtraceSyscall(_))) {
+            if let Some(sig) = later.take() {
+                requeue.push((sig, None));
+            }
         }
         for (sig, si) in requeue {
             requeue_signal_with(tgid, tid, sig, si);
@@ -5825,8 +5885,8 @@ impl DebugSession {
     /// stop. DR6 is cleared, except when the stepped instruction tripped an enabled data
     /// watchpoint: then only that slot's bits are kept, and the second value is true,
     /// for `report_task_stop` to report that hit.
-    fn step_off_once(&mut self, tid: i32, addr: u64) -> Result<(StepEnd, bool)> {
-        let end = self.step_off_masked(tid, addr)?;
+    fn step_off_once(&mut self, tid: i32, addr: u64, how: StepHow) -> Result<(StepEnd, bool)> {
+        let end = self.step_off_masked(tid, addr, how)?;
         let watch_hit = match &end {
             StepEnd::Stopped(stepped, WaitStatus::Stopped(_, sig)) if *stepped == tid => {
                 let tp = Pid::from_raw(tid);
@@ -5865,13 +5925,18 @@ impl DebugSession {
 
     /// `step_off_once` with every signal in `step_off_block_mask` blocked on `tid` for
     /// the step, its own mask put back as soon as it stops (#622). Unblocked if the
-    /// mask cannot be read or set.
-    fn step_off_blocked(&mut self, tid: i32, addr: u64) -> Result<(StepEnd, bool)> {
+    /// mask cannot be read or set. To a syscall-entry stop, SIGTRAP and SIGSYS are
+    /// blocked too (`syscall_step_block_mask`).
+    fn step_off_blocked(&mut self, tid: i32, addr: u64, how: StepHow) -> Result<(StepEnd, bool)> {
         let Ok(mask) = sigmask_of(tid) else {
-            return self.step_off_once(tid, addr);
+            return self.step_off_once(tid, addr, how);
         };
-        let blocked = set_sigmask(tid, mask | step_off_block_mask()).is_ok();
-        let out = self.step_off_once(tid, addr);
+        let block = match how {
+            StepHow::Insn => step_off_block_mask(),
+            StepHow::ToSyscallEntry => syscall_step_block_mask(),
+        };
+        let blocked = set_sigmask(tid, mask | block).is_ok();
+        let out = self.step_off_once(tid, addr, how);
         // The step ends in a ptrace stop of `tid`, its exit stop or its death; only the
         // last refuses the write, and then nothing is left to restore.
         if blocked {
@@ -5884,10 +5949,10 @@ impl DebugSession {
 
     /// `step_off_once` without the DR6 bookkeeping: the step with the hardware execute
     /// breakpoints on `addr` masked.
-    fn step_off_masked(&mut self, tid: i32, addr: u64) -> Result<StepEnd> {
+    fn step_off_masked(&mut self, tid: i32, addr: u64, how: StepHow) -> Result<StepEnd> {
         let mask = self.active_slot()?.hw_exec_enables_at(addr);
         if mask == 0 {
-            return self.single_step_task(tid);
+            return self.step_task(tid, how);
         }
         let tp = Pid::from_raw(tid);
         let masked = match peek_debug_reg(tp, 7) {
@@ -5900,7 +5965,7 @@ impl DebugSession {
             },
             _ => 0,
         };
-        let end = self.single_step_task(tid);
+        let end = self.step_task(tid, how);
         // Re-enable the slots still on `addr`: the thread may have ended, or exec'd
         // (which drops its debug registers; the breakpoints were re-planted or removed).
         let still = self.active_slot().map_or(0, |s| s.hw_exec_enables_at(addr));
@@ -6034,14 +6099,21 @@ impl DebugSession {
     /// Before `tid` resumes: remember the call its stop interrupted with
     /// `-ERESTART_RESTARTBLOCK`, so a later stop inside `restart_syscall` can name it.
     fn note_restart_block(&mut self, tid: i32) {
+        let regs = read_user_regs(Pid::from_raw(tid)).ok();
+        // Only a stop inside a call reads code (its ABI); the other resumes skip that.
+        let shadow = regs
+            .filter(|r| syscalls::may_be_interrupted(&sys_regs(r)))
+            .map(|_| self.breakpoint_shadow())
+            .unwrap_or_default();
         let Ok(slot) = self.active_slot_mut() else {
             return;
         };
         let Some(task) = slot.tasks.get_mut(tid) else {
             return;
         };
-        task.restart_block = read_user_regs(Pid::from_raw(tid)).ok().and_then(|regs| {
-            let interrupted = interrupted_syscall_of(tid, &regs, task.restart_block.as_ref());
+        task.restart_block = regs.and_then(|regs| {
+            let interrupted =
+                interrupted_syscall_of(tid, &regs, task.restart_block.as_ref(), &shadow);
             syscalls::restart_block_after_resume(interrupted.as_ref())
         });
     }
@@ -6432,8 +6504,9 @@ impl DebugSession {
     fn note_exit_stop(&mut self, tid: i32) -> bool {
         let tp = Pid::from_raw(tid);
         let status = ptrace::getevent(tp).map(|v| v as i32).unwrap_or(0);
+        let shadow = self.breakpoint_shadow();
         let syscall = read_user_regs(tp).ok().map(|r| {
-            let (abi, _) = syscall_stop_abi(tid, r.rip);
+            let (abi, _) = syscall_stop_abi(tid, r.rip, &shadow);
             let (exit, exit_group) = match abi {
                 Abi::X86_64 => (libc::SYS_exit, libc::SYS_exit_group),
                 Abi::I386 => (1, 252),
@@ -6508,6 +6581,7 @@ impl DebugSession {
         if kind != "exec" {
             if let Ok(regs) = read_user_regs(Pid::from_raw(tid)) {
                 let symbols = self.regions_and_resolver().ok();
+                let shadow = self.breakpoint_shadow();
                 let label = |pc: u64| {
                     symbols
                         .as_ref()
@@ -6515,9 +6589,9 @@ impl DebugSession {
                         .unwrap_or_else(|| format!("0x{pc:x}"))
                 };
                 row["at"] = label(regs.rip).into();
-                let caller = symbols
-                    .as_ref()
-                    .and_then(|(regions, r)| first_pc_outside_libc(tid, &regs, regions, r));
+                let caller = symbols.as_ref().and_then(|(regions, r)| {
+                    first_pc_outside_libc(tid, &regs, regions, r, &shadow)
+                });
                 // A static binary has no separate libc: the caller would be `at` again.
                 if let Some(pc) = caller.filter(|&pc| pc != regs.rip) {
                     row["caller"] = label(pc).into();
@@ -6699,6 +6773,12 @@ impl DebugSession {
     /// during the step, an exec, our own stale SIGSTOP) re-issue the step. Once a worker
     /// execs, the leader's pid names it (`StepEnd::Stopped` says which tid stopped).
     fn single_step_task(&mut self, tid: i32) -> Result<StepEnd> {
+        self.step_task(tid, StepHow::Insn)
+    }
+
+    /// `single_step_task`, or with `StepHow::ToSyscallEntry` a PTRACE_SYSCALL that ends
+    /// at the next syscall-entry stop (its `WaitStatus::PtraceSyscall`).
+    fn step_task(&mut self, tid: i32, how: StepHow) -> Result<StepEnd> {
         let leader = self.active_slot()?.pid.as_raw();
         self.note_restart_block(tid);
         let deliver = self.active_slot_mut()?.tasks.get_mut(tid).and_then(|task| {
@@ -6711,7 +6791,7 @@ impl DebugSession {
             Some(sig)
         });
         let mut tid = tid;
-        self.ptrace_step(tid, deliver)?;
+        self.ptrace_step(tid, deliver, how)?;
         loop {
             let status = match self.wait_step(tid)? {
                 StepEnd::Stopped(_, status) => status,
@@ -6719,7 +6799,7 @@ impl DebugSession {
                 // tid now names it, and it steps on in the new image as the leader would.
                 StepEnd::Exec(new_tid) => {
                     tid = new_tid;
-                    self.ptrace_step(tid, None)?;
+                    self.ptrace_step(tid, None, how)?;
                     continue;
                 }
                 end => return Ok(end),
@@ -6739,6 +6819,9 @@ impl DebugSession {
                 }
                 WaitStatus::PtraceEvent(_, _, event) => {
                     self.track_ptrace_event(tid, event);
+                }
+                WaitStatus::PtraceSyscall(_) if how == StepHow::ToSyscallEntry => {
+                    return Ok(StepEnd::Stopped(tid, status));
                 }
                 WaitStatus::PtraceSyscall(_) => {}
                 WaitStatus::Stopped(_, Signal::SIGSTOP)
@@ -6760,17 +6843,22 @@ impl DebugSession {
                     if self.gate.on_stop(leader, true) == StopDisposition::Stale => {}
                 other => return Ok(StepEnd::Stopped(tid, other)),
             }
-            self.ptrace_step(tid, None)?;
+            self.ptrace_step(tid, None, how)?;
         }
     }
 
-    /// PTRACE_SINGLESTEP. A task killed in its stop (SIGKILL: an external one, or another
-    /// thread's `exit_group` or `execve`) refuses it with ESRCH; its exit stop or death is
-    /// then what the wait sees.
-    fn ptrace_step(&mut self, tid: i32, sig: Option<Signal>) -> Result<()> {
-        match ptrace::step(Pid::from_raw(tid), sig) {
+    /// PTRACE_SINGLESTEP (PTRACE_SYSCALL for `StepHow::ToSyscallEntry`). A task killed
+    /// in its stop (SIGKILL: an external one, or another thread's `exit_group` or
+    /// `execve`) refuses it with ESRCH; its exit stop or death is then what the wait
+    /// sees.
+    fn ptrace_step(&mut self, tid: i32, sig: Option<Signal>, how: StepHow) -> Result<()> {
+        let (done, what) = match how {
+            StepHow::Insn => (ptrace::step(Pid::from_raw(tid), sig), "PTRACE_SINGLESTEP"),
+            StepHow::ToSyscallEntry => (ptrace::syscall(Pid::from_raw(tid), sig), "PTRACE_SYSCALL"),
+        };
+        match done {
             Ok(()) | Err(Errno::ESRCH) => Ok(()),
-            Err(e) => Err(self.escalate_gone(anyhow!("PTRACE_SINGLESTEP: {e}"))),
+            Err(e) => Err(self.escalate_gone(anyhow!("{what}: {e}"))),
         }
     }
 
@@ -7499,6 +7587,16 @@ enum TaskStop {
     Gone(WaitStatus),
 }
 
+/// How `step_task` moves one thread.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum StepHow {
+    /// One instruction (PTRACE_SINGLESTEP).
+    Insn,
+    /// Up to its next syscall-entry stop (PTRACE_SYSCALL): the step-off of a system
+    /// call instruction (#631).
+    ToSyscallEntry,
+}
+
 /// How a single-step of one thread ended.
 enum StepEnd {
     /// The stepped thread (under the leader's tid after its `execve`) reported this:
@@ -7892,6 +7990,7 @@ fn first_pc_outside_libc(
     regs: &libc::user_regs_struct,
     regions: &[memory::MemRegion],
     resolver: &Resolver,
+    shadow: &BTreeMap<u64, u8>,
 ) -> Option<u64> {
     let in_libc = |pc: u64| {
         regions.iter().any(|r| {
@@ -7904,11 +8003,7 @@ fn first_pc_outside_libc(
         })
     };
     let t = Pid::from_raw(tid);
-    let read_u64 = |addr: u64| -> Option<u64> {
-        let mut b = [0u8; 8];
-        read_proc_mem(t, addr, &mut b).ok()?;
-        Some(u64::from_le_bytes(b))
-    };
+    let read_u64 = |addr: u64| read_u64_unpatched(t, shadow, addr);
     let is_code = |pc: u64| {
         regions
             .iter()
@@ -7943,10 +8038,28 @@ fn parent_pid(pid: i32) -> Option<i32> {
 const PTRACE_GET_SYSCALL_INFO: libc::c_uint = 0x420e;
 const AUDIT_ARCH_I386: u32 = 0x4000_0003;
 
+/// Whether `tid` sits in a syscall-entry stop (PTRACE_GET_SYSCALL_INFO's op is
+/// PTRACE_SYSCALL_INFO_ENTRY; Linux 5.3+, false before).
+fn at_syscall_entry_stop(tid: i32) -> bool {
+    let mut info = [0u8; 88];
+    // SAFETY: the kernel writes at most `info.len()` bytes into `info`.
+    let n = unsafe {
+        libc::ptrace(
+            PTRACE_GET_SYSCALL_INFO,
+            tid,
+            info.len() as libc::c_ulong,
+            info.as_mut_ptr() as *mut libc::c_void,
+        )
+    };
+    n >= 1 && info[0] == 1
+}
+
 /// ABI of the syscall a stopped thread entered the kernel with, and whether the stop is
 /// a syscall entry/exit/seccomp stop. PTRACE_GET_SYSCALL_INFO (Linux 5.3+) gives the
-/// arch at any stop; the bytes before the pc (`cd 80`, `int 0x80`) confirm or replace it.
-fn syscall_stop_abi(tid: i32, rip: u64) -> (Abi, bool) {
+/// arch at any stop; the bytes before the pc (`cd 80`, `int 0x80`) confirm or replace it,
+/// read with the int3s in `shadow` as their original bytes: a breakpoint on the
+/// `int 0x80` itself plants 0xCC over its `cd` (#631).
+fn syscall_stop_abi(tid: i32, rip: u64, shadow: &BTreeMap<u64, u8>) -> (Abi, bool) {
     let mut info = [0u8; 88];
     let n = unsafe {
         libc::ptrace(
@@ -7965,11 +8078,8 @@ fn syscall_stop_abi(tid: i32, rip: u64) -> (Abi, bool) {
     // A syscall instruction (`0f 05` or `cd 80`) ends at the pc of a thread stopped
     // inside the call: the kernel moves the pc back only when it restarts the call.
     let int80 = || {
-        ptrace::read(
-            Pid::from_raw(tid),
-            rip.wrapping_sub(2) as ptrace::AddressType,
-        )
-        .is_ok_and(|w| (w as u64) & 0xffff == 0x80cd)
+        read_u64_unpatched(Pid::from_raw(tid), shadow, rip.wrapping_sub(2))
+            .is_some_and(|w| w & 0xffff == 0x80cd)
     };
     let abi = if arch_i386 || int80() {
         Abi::I386
@@ -7993,12 +8103,13 @@ fn interrupted_syscall_of(
     tid: i32,
     regs: &libc::user_regs_struct,
     restart_block: Option<&SyscallCall>,
+    shadow: &BTreeMap<u64, u8>,
 ) -> Option<syscalls::Interrupted> {
     let sys = sys_regs(regs);
     if !syscalls::may_be_interrupted(&sys) {
         return None;
     }
-    let (abi, at_syscall_stop) = syscall_stop_abi(tid, regs.rip);
+    let (abi, at_syscall_stop) = syscall_stop_abi(tid, regs.rip, shadow);
     syscalls::interrupted_syscall(&sys, abi, at_syscall_stop, restart_block)
 }
 
@@ -8014,8 +8125,9 @@ fn blocked_syscall(
     regs: &libc::user_regs_struct,
     resolver: Option<&Resolver>,
     restart_block: Option<&SyscallCall>,
+    shadow: &BTreeMap<u64, u8>,
 ) -> Option<Value> {
-    let interrupted = interrupted_syscall_of(tid, regs, restart_block)?;
+    let interrupted = interrupted_syscall_of(tid, regs, restart_block, shadow)?;
     let call = &interrupted.call;
     let args = call.args;
     let name = call.name();
@@ -8588,6 +8700,16 @@ fn step_off_block_mask() -> u64 {
     raised
         .iter()
         .fold(u64::MAX, |mask, &sig| mask & !(1u64 << (sig as u32 - 1)))
+}
+
+/// What a step-off blocks up to a system call instruction's syscall-entry stop (#631):
+/// `step_off_block_mask` and SIGTRAP and SIGSYS too. Before entry, the instruction
+/// raises neither (no single-step trap; seccomp's SIGSYS comes after the entry stop,
+/// under the thread's own mask again), so only a fault, SIGKILL and SIGSTOP get through.
+fn syscall_step_block_mask() -> u64 {
+    step_off_block_mask()
+        | 1u64 << (Signal::SIGTRAP as u32 - 1)
+        | 1u64 << (Signal::SIGSYS as u32 - 1)
 }
 
 /// Before `tid` resumes or is detached with `sig`, whose stop had siginfo `si`: a
@@ -9166,6 +9288,19 @@ impl From<&memory::MemRegion> for MapEntry {
             path: r.path.clone(),
         }
     }
+}
+
+/// 8 bytes of `pid`'s memory at `addr` (little-endian), with each planted int3 in
+/// `shadow` (address -> original byte) read back as the original. The unwinders read
+/// code through this too: a breakpoint on a Go function's `name+0` would otherwise hide
+/// the stack check `at_entry_frame` matches (#631).
+fn read_u64_unpatched(pid: Pid, shadow: &BTreeMap<u64, u8>, addr: u64) -> Option<u64> {
+    let mut b = [0u8; 8];
+    read_proc_mem(pid, addr, &mut b).ok()?;
+    for (&at, &original) in shadow.range(addr..addr.saturating_add(8)) {
+        b[(at - addr) as usize] = original;
+    }
+    Some(u64::from_le_bytes(b))
 }
 
 fn read_proc_mem(pid: Pid, addr: u64, buf: &mut [u8]) -> Result<()> {
@@ -10309,6 +10444,9 @@ struct FramePop {
 /// instruction, or the one right after Go's stack check (`disasm::go_stack_check`), which
 /// touches only r12 and flags. Go binaries have no `.eh_frame`, so without this a
 /// `force_return` at a Go function-name breakpoint would have no exact unwind (#622).
+/// `read_u64` must read planted int3s back as the original bytes
+/// (`read_u64_unpatched`): with a `name+0` breakpoint too, the check starts with 0xCC
+/// and would not match (#631).
 fn at_entry_frame(read_u64: &dyn Fn(u64) -> Option<u64>, start: u64, pc: u64) -> bool {
     if pc == start {
         return true;
