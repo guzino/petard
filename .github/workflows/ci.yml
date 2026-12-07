@@ -72,6 +72,8 @@ jobs:
 
       - name: Check toolchains (no Go/clang test may be skipped)
         run: |
+          # The CPU model matters: hardware breakpoint/watchpoint tests read DR6.
+          grep -m1 "model name" /proc/cpuinfo; nproc; uname -r
           .github/scripts/sandbox-run.sh '
             go version | tee /dev/stderr | grep -q "go1.27.4 "
             clang --version | head -n1 | tee /dev/stderr | grep -q "clang version 14\."
