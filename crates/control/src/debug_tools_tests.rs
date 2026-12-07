@@ -7946,6 +7946,80 @@ async fn type_names_show_cpp_member_pointers_and_references() {
     }
 }
 
+/// Variables whose types live in type units (-fdebug-types-section).
+const TYPE_UNIT_LOCALS_CPP: &str = r#"#include <cstdio>
+namespace tu {
+struct Pt { long x; long y; };
+enum class Mode : unsigned char { A = 1, B = 200 };
+}
+extern "C" __attribute__((noinline)) long use(tu::Pt p, const tu::Pt *pp, tu::Pt &rp, tu::Mode m) {
+    tu::Pt local = p;
+    local.x += pp->y + rp.x;
+    return local.x + (long)m;
+}
+int main() {
+    tu::Pt a{1, 2};
+    tu::Pt b{3, 4};
+    std::printf("%ld\n", use(a, &a, b, tu::Mode::B));
+    return 0;
+}
+"#;
+
+/// #620: frame_locals names and sizes a type from its type unit (a
+/// clang stub has no name, a gcc stub no size; gcc's DWARF 4 refers into .debug_types).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn frame_locals_name_types_from_their_type_units() {
+    let _serial = crate::tracer::TEST_SERIAL.lock().await;
+    let mut runs = vec![("g++", "-gdwarf-4"), ("g++", "-gdwarf-5")];
+    if compilers("g++", "clang++").contains(&"clang++") {
+        runs.push(("clang++", "-gdwarf-4"));
+        runs.push(("clang++", "-gdwarf-5"));
+    }
+    for (cc, dwarf) in runs {
+        let state = cc_state(
+            cc,
+            "cpp",
+            &format!("debug-620-tu-{cc}{dwarf}"),
+            "tu",
+            TYPE_UNIT_LOCALS_CPP,
+            &["-O0", "-fdebug-types-section", dwarf],
+        )
+        .await;
+        tool(&state, "launch", json!({ "binary": "tu" })).await;
+        // The `return` line of `use`, past its prologue.
+        stop_at(&state, json!("tu.cpp:9"), false).await;
+        let locals = tool(&state, "frame_locals", json!({ "detail": true })).await;
+        let run = format!("{cc} {dwarf}");
+        assert_types(
+            &run,
+            &types_of(&locals, "vars"),
+            &[
+                ("p", "struct Pt", 16),
+                ("pp", "const struct Pt *", 8),
+                ("rp", "struct Pt &", 8),
+                ("m", "enum Mode", 1),
+                ("local", "struct Pt", 16),
+            ],
+        );
+        let m = locals["vars"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|v| v["name"] == "m")
+            .unwrap();
+        assert_eq!(m["kind"], "unsigned", "{run}: {m}");
+        assert_eq!(m["value"], "200", "{run}: {m}");
+        let caller = tool(&state, "frame_locals", json!({ "frame": 1 })).await;
+        let caller = caller.to_string();
+        assert!(
+            caller.contains("local a: struct Pt") && !caller.contains("<anon>"),
+            "{run}: {caller}"
+        );
+        let exit = cont_to_exit(&state).await;
+        assert_eq!(exit["stop_reason"]["kind"], "exited", "{run}: {exit}");
+    }
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn type_layout_expands_nested_structs_and_write_memory_sets_fields_by_name() {
     let _serial = crate::tracer::TEST_SERIAL.lock().await;
@@ -10070,6 +10144,13 @@ struct CopyDefArg {
 struct Poly { long a; virtual ~Poly(); virtual long get() const; };
 struct HoldPoly { Poly p; };
 struct ExtCopy { long a; explicit ExtCopy(long x); ExtCopy(const ExtCopy &o); };
+// Two copy constructors: a trivial one does not make the other a non-copy one (#620).
+struct TwoCopy {
+    long a;
+    TwoCopy(long x) : a(x) {}
+    TwoCopy(const TwoCopy &) = default;
+    TwoCopy(TwoCopy &o, long = 0) : a(o.a) { sink = 5; }
+};
 #define MK(T, name, init) \
     extern "C" __attribute__((noinline)) T name(long x) { sink = x; return init; }
 MK(MemDtor, mk_memdtor, (MemDtor{x, {}}))
@@ -10079,9 +10160,10 @@ MK(WDeep, mk_wdeep, WDeep{})
 MK(CopyDefArg, mk_copydefarg, CopyDefArg(x))
 MK(HoldPoly, mk_holdpoly, HoldPoly{})
 MK(ExtCopy, mk_extcopy, ExtCopy(x))
+MK(TwoCopy, mk_twocopy, TwoCopy(x))
 int main() {
     mk_memdtor(1); mk_deep(2); mk_tdnest(3); mk_wdeep(4);
-    mk_copydefarg(5); mk_holdpoly(6); mk_extcopy(7);
+    mk_copydefarg(5); mk_holdpoly(6); mk_extcopy(7); mk_twocopy(8);
     std::puts("done");
     return 0;
 }
@@ -10125,6 +10207,7 @@ async fn force_return_never_pops_a_hidden_sret_return() {
             "mk_copydefarg",
             "mk_holdpoly",
             "mk_extcopy",
+            "mk_twocopy",
         ] {
             stop_at(&state, json!(func), false).await;
             let err = call_tool("force_return", json!({ "value": 0 }), &state)

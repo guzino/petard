@@ -925,13 +925,33 @@ fn with_dwarf<T>(
     path: &str,
     find: impl FnOnce(&gimli::Dwarf<Reader<'_>>) -> Result<Option<T>>,
 ) -> Result<Option<T>> {
-    let meta = fs::metadata(path).with_context(|| format!("read {path}"))?;
+    with_identified_dwarf(path, |dwarf, _| find(dwarf))
+}
+
+/// [`with_dwarf`] that also hands `find` the identity of the bytes read, or `None` when
+/// the file changed while it was read.
+fn with_identified_dwarf<T>(
+    path: &str,
+    find: impl FnOnce(&gimli::Dwarf<Reader<'_>>, Option<&DwarfFileId>) -> Result<Option<T>>,
+) -> Result<Option<T>> {
+    let mut handle = fs::File::open(path).with_context(|| format!("read {path}"))?;
+    let meta = handle.metadata().with_context(|| format!("read {path}"))?;
     let key = (path.to_string(), (meta.len(), meta.modified().ok()));
     if let Some(e) = DWARF_FAILURES.lock().unwrap().get(&key) {
         bail!("{e}");
     }
-    let data = fs::read(path).with_context(|| format!("read {path}"))?;
+    let mut data = Vec::with_capacity(usize::try_from(meta.len()).unwrap_or(0));
+    handle
+        .read_to_end(&mut data)
+        .with_context(|| format!("read {path}"))?;
     let file = object::File::parse(&*data).context("parse ELF")?;
+    let read_after = handle.metadata().ok();
+    let id = read_after
+        .filter(|after| {
+            DwarfFileId::new(path, after, None) == DwarfFileId::new(path, &meta, None)
+                && after.len() == data.len() as u64
+        })
+        .map(|_| DwarfFileId::new(path, &meta, file.build_id().ok().flatten()));
     let sections = match open_dwarf(path, &file) {
         Ok(sections) => sections,
         Err(e) => {
@@ -944,7 +964,7 @@ fn with_dwarf<T>(
         }
     };
     let dwarf = borrow_dwarf(&sections, file.is_little_endian());
-    let found = find(&dwarf);
+    let found = find(&dwarf, id.as_ref());
     if !matches!(found, Ok(Some(_))) {
         if let Some(dwo) = split_dwarf_name(&dwarf) {
             bail!(
@@ -3984,6 +4004,83 @@ int main(int argc, char **) {
         assert_eq!(perf_names(&third), ["after_cap"]);
         fs::remove_file(&path).unwrap();
     }
+
+    fn indexes_of(path: &str) -> Vec<Arc<DefinitionIndex>> {
+        lock(&DEFINITION_INDEXES)
+            .iter()
+            .filter(|i| i.file.path == path)
+            .cloned()
+            .collect()
+    }
+
+    /// Needs g++ (clang++ too when installed). `Big` is only declared in main.cpp's unit
+    /// (clang's limited debug info; gcc with -femit-struct-debug-baseonly) and defined in
+    /// big.cpp's. Its definitions are found through an index built once per file and
+    /// rebuilt when the binary is rebuilt in place (#620).
+    #[test]
+    fn declared_return_types_use_an_index_rebuilt_with_the_binary() {
+        let mut runs = vec![("g++", vec!["-femit-struct-debug-baseonly"])];
+        if std::process::Command::new("clang++")
+            .arg("--version")
+            .output()
+            .is_ok_and(|o| o.status.success())
+        {
+            runs.push(("clang++", vec![]));
+        }
+        let main = "#include \"big.h\"\n\
+                    extern \"C\" __attribute__((noinline)) Big mk(long x) { return Big(x); }\n\
+                    int main(int c, char **) { return (int)mk(c).a; }\n";
+        let trivial = "struct Big { long a; Big(long x); };\n";
+        let with_dtor = "struct Big { long a; Big(long x); ~Big(); };\n";
+        for (cc, flags) in runs {
+            let dir = crate::review::test_support::scratch(&format!("620-index-{cc}"));
+            let prog = dir.join("prog");
+            let path = prog.to_str().unwrap().to_string();
+            let build = |header: &str, dtor: &str| {
+                fs::write(dir.join("big.h"), header).unwrap();
+                fs::write(
+                    dir.join("big.cpp"),
+                    format!("#include \"big.h\"\nBig::Big(long x) : a(x) {{}}\n{dtor}"),
+                )
+                .unwrap();
+                fs::write(dir.join("main.cpp"), main).unwrap();
+                let mut args = vec!["-O0", "-g", "big.cpp", "main.cpp", "-o", "prog"];
+                args.extend(flags.iter().copied());
+                compile(&dir, cc, &args);
+                let data = fs::read(&prog).unwrap();
+                let file = object::File::parse(&*data).unwrap();
+                file.symbols()
+                    .find(|s| s.name() == Ok("mk"))
+                    .map(|s| s.address())
+                    .expect("mk")
+            };
+            let pc = build(trivial, "");
+            let (ty, passing) = return_passing(&path, pc).unwrap();
+            assert!(ty.is_some_and(|t| t.0 == "struct Big"), "{cc}");
+            assert_eq!(passing, CallPassing::Value, "{cc}");
+            let built = indexes_of(&path);
+            assert_eq!(built.len(), 1, "{cc}: no index was built");
+            assert!(built[0].definitions.as_ref().is_some_and(|d| !d.is_empty()));
+            let (_, again) = return_passing(&path, pc).unwrap();
+            assert_eq!(again, CallPassing::Value, "{cc}");
+            let reused = indexes_of(&path);
+            assert!(
+                reused.len() == 1 && Arc::ptr_eq(&built[0], &reused[0]),
+                "{cc}: the index was built again"
+            );
+            let pc = build(with_dtor, "Big::~Big() {}\n");
+            let (_, passing) = return_passing(&path, pc).unwrap();
+            assert!(
+                matches!(passing, CallPassing::Reference(_)),
+                "{cc}: the rebuilt binary was read with the old index: {passing:?}"
+            );
+            let rebuilt = indexes_of(&path);
+            assert!(
+                rebuilt.len() == 1 && !Arc::ptr_eq(&built[0], &rebuilt[0]),
+                "{cc}: the old index was kept"
+            );
+        }
+    }
 }
 
 /// One struct/union member from DWARF.
@@ -4020,15 +4117,25 @@ impl ScalarKind {
     }
 }
 
-/// The [`ScalarKind`] of the type at `offset`, following typedefs, qualifiers and enums.
+/// The [`ScalarKind`] of the type at `offset`, following typedefs, qualifiers and enums,
+/// and type unit stubs and references into type units or other units.
 fn scalar_kind(
+    dwarf: &gimli::Dwarf<Reader<'_>>,
     unit: &gimli::Unit<Reader<'_>>,
     offset: gimli::UnitOffset,
     depth: usize,
 ) -> Option<ScalarKind> {
     let die = unit.entry(offset).ok()?;
+    if depth < 8 {
+        if let Some((tu, to)) = signature_target(dwarf, unit, offset) {
+            return scalar_kind(dwarf, &tu, to, depth + 1);
+        }
+    }
     let inner = || match die.attr_value(gimli::DW_AT_type) {
-        Some(gimli::AttributeValue::UnitRef(o)) if depth < 8 => scalar_kind(unit, o, depth + 1),
+        Some(v) if depth < 8 => match resolve_ref(dwarf, unit, v)? {
+            (None, o) => scalar_kind(dwarf, unit, o, depth + 1),
+            (Some(other), o) => scalar_kind(dwarf, &other, o, depth + 1),
+        },
         _ => None,
     };
     match die.tag() {
@@ -4166,7 +4273,7 @@ fn collect_members(
         let (type_name, msize, kind) = match type_ref {
             Some(o) => {
                 let (n, s) = describe_type(dwarf, unit, o, 0);
-                (n, s, scalar_kind(unit, o, 0))
+                (n, s, scalar_kind(dwarf, unit, o, 0))
             }
             None => ("?".to_string(), None, None),
         };
@@ -4342,16 +4449,15 @@ struct OriginInfo {
 }
 
 /// What [`origin_info_with`] reads about the type beyond its name, size and kind.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum OriginMode {
+#[derive(Clone, Copy)]
+enum OriginMode<'d> {
     /// A variable or parameter.
     Plain,
-    /// A function's return type: an unresolved one is not taken for void, and a type unit
-    /// stub (`DW_AT_signature`) is described from its type unit.
+    /// A function's return type: an unresolved one is not taken for void.
     Return,
-    /// [`OriginMode::Return`] plus its [`CallPassing`], which may scan the whole DWARF (a
-    /// declaration-only class): only `force_return` asks for it.
-    ReturnPassing,
+    /// [`OriginMode::Return`] plus its [`CallPassing`], which may look up the definitions
+    /// of a declaration-only class: only `force_return` asks for it.
+    ReturnPassing(&'d ClassDefinitions<'d>),
 }
 
 /// The type unit DIE a `DW_AT_signature` stub at `o` stands for.
@@ -4386,16 +4492,16 @@ fn origin_info_with<'a>(
     dwarf: &gimli::Dwarf<Reader<'a>>,
     unit: &gimli::Unit<Reader<'a>>,
     entry: &gimli::DebuggingInformationEntry<Reader<'a>>,
-    mode: OriginMode,
+    mode: OriginMode<'_>,
 ) -> OriginInfo {
     fn fill<'a>(
         info: &mut OriginInfo,
         dwarf: &gimli::Dwarf<Reader<'a>>,
         unit: &gimli::Unit<Reader<'a>>,
         die: &gimli::DebuggingInformationEntry<Reader<'a>>,
-        mode: OriginMode,
+        mode: OriginMode<'_>,
     ) {
-        let ret = mode != OriginMode::Plain;
+        let ret = !matches!(mode, OriginMode::Plain);
         if info.name.is_none() {
             info.name = die_name(dwarf, unit, die);
         }
@@ -4403,21 +4509,11 @@ fn origin_info_with<'a>(
             if let Some(v) = die.attr_value(gimli::DW_AT_type) {
                 info.ty = resolve_ref(dwarf, unit, v).map(|(other, o)| {
                     let u = other.as_ref().unwrap_or(unit);
-                    // A type unit stub has no name of its own (clang names it `<anon>`).
-                    let stub = if ret {
-                        signature_target(dwarf, u, o)
-                    } else {
-                        None
-                    };
-                    let (u, o) = match &stub {
-                        Some((tu, to)) => (tu, *to),
-                        None => (u, o),
-                    };
                     let (n, s) = describe_type(dwarf, u, o, 0);
-                    if mode == OriginMode::ReturnPassing {
-                        info.ty_passing = call_passing(dwarf, u, o);
+                    if let OriginMode::ReturnPassing(definitions) = mode {
+                        info.ty_passing = call_passing(dwarf, u, o, definitions);
                     }
-                    (n, s, scalar_kind(u, o, 0))
+                    (n, s, scalar_kind(dwarf, u, o, 0))
                 });
                 // A return type that does not resolve is not void: it may be anything.
                 if info.ty.is_none() && ret {
@@ -4582,8 +4678,16 @@ fn call_passing<'a>(
     dwarf: &gimli::Dwarf<Reader<'a>>,
     unit: &gimli::Unit<Reader<'a>>,
     offset: gimli::UnitOffset,
+    definitions: &ClassDefinitions<'_>,
 ) -> CallPassing {
-    call_passing_in(dwarf, unit, offset, 0, &mut PassingFacts::default())
+    call_passing_in(
+        dwarf,
+        unit,
+        offset,
+        0,
+        &mut PassingFacts::default(),
+        definitions,
+    )
 }
 
 /// What a typedef / qualifier / array hop leads to.
@@ -4607,6 +4711,7 @@ fn call_passing_in<'a>(
     offset: gimli::UnitOffset,
     depth: usize,
     facts: &mut PassingFacts,
+    definitions: &ClassDefinitions<'_>,
 ) -> CallPassing {
     use CallPassing::{Uncertain, Value};
     if depth > PASSING_DEPTH {
@@ -4660,8 +4765,15 @@ fn call_passing_in<'a>(
         }
     }
     match &held {
-        Some(other) => class_passing(dwarf, other, at, depth, &mut PassingFacts::default()),
-        None => class_passing(dwarf, unit, at, depth, facts),
+        Some(other) => class_passing(
+            dwarf,
+            other,
+            at,
+            depth,
+            &mut PassingFacts::default(),
+            definitions,
+        ),
+        None => class_passing(dwarf, unit, at, depth, facts, definitions),
     }
 }
 
@@ -4672,6 +4784,7 @@ fn class_passing<'a>(
     offset: gimli::UnitOffset,
     depth: usize,
     facts: &mut PassingFacts,
+    definitions: &ClassDefinitions<'_>,
 ) -> CallPassing {
     use CallPassing::{Reference, Uncertain, Value};
     let Ok(die) = unit.entry(offset) else {
@@ -4684,16 +4797,23 @@ fn class_passing<'a>(
     if let Some(v) = die.attr_value(gimli::DW_AT_signature) {
         return match resolve_ref(dwarf, unit, v) {
             None => unresolved(),
-            Some((Some(other), o)) => {
-                call_passing_in(dwarf, &other, o, depth + 1, &mut PassingFacts::default())
+            Some((Some(other), o)) => call_passing_in(
+                dwarf,
+                &other,
+                o,
+                depth + 1,
+                &mut PassingFacts::default(),
+                definitions,
+            ),
+            Some((None, o)) if o != offset => {
+                call_passing_in(dwarf, unit, o, depth + 1, facts, definitions)
             }
-            Some((None, o)) if o != offset => call_passing_in(dwarf, unit, o, depth + 1, facts),
             Some((None, _)) => unresolved(),
         };
     }
     // Only declared here: the definition is in another unit (clang's limited debug info).
     if die.attr_value(gimli::DW_AT_declaration).is_some() {
-        return declared_class_passing(dwarf, unit, offset, &class, depth);
+        return declared_class_passing(dwarf, unit, offset, &class, depth, definitions);
     }
     if let Some(v) = die.attr_value(gimli::DW_AT_calling_convention) {
         let cc = match v {
@@ -4722,10 +4842,15 @@ fn class_passing<'a>(
         None => Uncertain(format!("a base or member of {class} has no type")),
         Some(v) => match resolve_ref(dwarf, unit, v) {
             None => unresolved(),
-            Some((None, o)) => call_passing_in(dwarf, unit, o, depth + 1, facts),
-            Some((Some(other), o)) => {
-                call_passing_in(dwarf, &other, o, depth + 1, &mut PassingFacts::default())
-            }
+            Some((None, o)) => call_passing_in(dwarf, unit, o, depth + 1, facts, definitions),
+            Some((Some(other), o)) => call_passing_in(
+                dwarf,
+                &other,
+                o,
+                depth + 1,
+                &mut PassingFacts::default(),
+                definitions,
+            ),
         },
     };
     let virtual_attr = |e: &gimli::DebuggingInformationEntry<Reader<'_>>| match e
@@ -4866,6 +4991,7 @@ fn declared_class_passing<'a>(
     offset: gimli::UnitOffset,
     class: &str,
     depth: usize,
+    definitions: &ClassDefinitions<'_>,
 ) -> CallPassing {
     let only_declared = || {
         CallPassing::Uncertain(format!(
@@ -4875,30 +5001,20 @@ fn declared_class_passing<'a>(
     let Some(path) = scoped_path(dwarf, unit, offset) else {
         return only_declared();
     };
+    let found = definitions.find(dwarf, &path);
+    if found.iter().map(|(_, at)| at.len()).sum::<usize>() > PASSING_DEFINITIONS {
+        return only_declared();
+    }
     let mut verdicts: Vec<CallPassing> = Vec::new();
-    let mut headers = dwarf.units();
-    let mut type_headers = dwarf.type_units();
-    loop {
-        let header = match headers.next() {
-            Ok(Some(h)) => h,
-            _ => match type_headers.next() {
-                Ok(Some(h)) => h,
-                _ => break,
-            },
-        };
-        let Ok(other) = dwarf.unit(header) else {
-            continue;
-        };
-        for o in definitions_at(dwarf, &other, &path) {
-            if verdicts.len() >= PASSING_DEFINITIONS {
-                return only_declared();
-            }
+    for (other, at) in &found {
+        for &o in at {
             verdicts.push(class_passing(
                 dwarf,
-                &other,
+                other,
                 o,
                 depth + 1,
                 &mut PassingFacts::default(),
+                definitions,
             ));
         }
     }
@@ -4951,16 +5067,10 @@ fn walk_scopes<'a>(
 /// Whether two scope paths name the same type: the same names, and namespaces against
 /// namespaces (struct / class / union count as one kind; the unit step is skipped).
 fn same_scope(a: &[ScopeStep], b: &[ScopeStep]) -> bool {
-    let kind = |t: gimli::DwTag| match t {
-        gimli::DW_TAG_structure_type | gimli::DW_TAG_class_type | gimli::DW_TAG_union_type => {
-            gimli::DW_TAG_structure_type
-        }
-        t => t,
-    };
     let strip = |p: &[ScopeStep]| -> Vec<(gimli::DwTag, String)> {
         p.iter()
             .filter(|(t, _)| *t != gimli::DW_TAG_compile_unit)
-            .map(|(t, n)| (kind(*t), n.clone()))
+            .map(|(t, n)| (scope_kind(*t), n.clone()))
             .collect()
     };
     let (a, b) = (strip(a), strip(b));
@@ -4994,17 +5104,341 @@ fn definitions_at<'a>(
 ) -> Vec<gimli::UnitOffset> {
     let mut out = Vec::new();
     walk_scopes(dwarf, unit, |e, p| {
-        if matches!(
-            e.tag(),
-            gimli::DW_TAG_structure_type | gimli::DW_TAG_class_type | gimli::DW_TAG_union_type
-        ) && e.attr_value(gimli::DW_AT_declaration).is_none()
-            && same_scope(p, path)
-        {
+        if is_class_definition(e) && same_scope(p, path) {
             out.push(e.offset());
         }
         out.len() <= PASSING_DEFINITIONS
     });
     out
+}
+
+fn is_class_definition(e: &gimli::DebuggingInformationEntry<Reader<'_>>) -> bool {
+    matches!(
+        e.tag(),
+        gimli::DW_TAG_structure_type | gimli::DW_TAG_class_type | gimli::DW_TAG_union_type
+    ) && e.attr_value(gimli::DW_AT_declaration).is_none()
+}
+
+/// Struct, class and union count as one kind of scope.
+fn scope_kind(t: gimli::DwTag) -> gimli::DwTag {
+    match t {
+        gimli::DW_TAG_structure_type | gimli::DW_TAG_class_type | gimli::DW_TAG_union_type => {
+            gimli::DW_TAG_structure_type
+        }
+        t => t,
+    }
+}
+
+/// Hash of the scope path that extends `parent` by one step, matching [`same_scope`].
+fn scope_step_hash(parent: u64, tag: gimli::DwTag, name: &str) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    parent.hash(&mut h);
+    scope_kind(tag).0.hash(&mut h);
+    name.hash(&mut h);
+    h.finish()
+}
+
+/// [`scope_step_hash`] of a whole path; the unit step is skipped as in [`same_scope`].
+fn scope_hash(path: &[ScopeStep]) -> u64 {
+    path.iter()
+        .filter(|(t, _)| *t != gimli::DW_TAG_compile_unit)
+        .fold(0, |h, (t, n)| scope_step_hash(h, *t, n))
+}
+
+/// The units holding the definitions of a class, with the offsets of those definitions.
+type FoundDefinitions<'a> = Vec<(gimli::Unit<Reader<'a>>, Vec<gimli::UnitOffset>)>;
+
+/// The first definitions (up to one past [`PASSING_DEFINITIONS`]) of the class with scope
+/// path `path`, in unit order: `.debug_info` units, then `.debug_types` units.
+fn walk_definitions<'a>(
+    dwarf: &gimli::Dwarf<Reader<'a>>,
+    path: &[ScopeStep],
+) -> FoundDefinitions<'a> {
+    let mut found: FoundDefinitions<'a> = Vec::new();
+    let mut count = 0;
+    let mut headers = dwarf.units();
+    let mut type_headers = dwarf.type_units();
+    while count <= PASSING_DEFINITIONS {
+        let header = match headers.next() {
+            Ok(Some(h)) => h,
+            _ => match type_headers.next() {
+                Ok(Some(h)) => h,
+                _ => break,
+            },
+        };
+        let Ok(other) = dwarf.unit(header) else {
+            continue;
+        };
+        let mut at = definitions_at(dwarf, &other, path);
+        at.truncate(PASSING_DEFINITIONS + 1 - count);
+        if !at.is_empty() {
+            count += at.len();
+            found.push((other, at));
+        }
+    }
+    found
+}
+
+/// Identity of the bytes of an ELF file, for what is derived from its DWARF and kept
+/// between calls: a rebuilt, replaced or rewritten file has another inode, size, mtime,
+/// ctime or build-id.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct DwarfFileId {
+    path: String,
+    dev: u64,
+    ino: u64,
+    len: u64,
+    mtime: (i64, i64),
+    ctime: (i64, i64),
+    build_id: Option<Vec<u8>>,
+}
+
+impl DwarfFileId {
+    fn new(path: &str, meta: &fs::Metadata, build_id: Option<&[u8]>) -> Self {
+        Self {
+            path: path.to_string(),
+            dev: meta.dev(),
+            ino: meta.ino(),
+            len: meta.len(),
+            mtime: (meta.mtime(), meta.mtime_nsec()),
+            ctime: (meta.ctime(), meta.ctime_nsec()),
+            build_id: build_id.map(<[u8]>::to_vec),
+        }
+    }
+}
+
+/// One indexed class definition: the hash of its scope path, its unit (offset in
+/// `.debug_types` when `in_types`, else `.debug_info`) and its DIE offset in that unit.
+#[derive(Debug, Clone, Copy)]
+struct IndexedDefinition {
+    scope: u64,
+    in_types: bool,
+    unit: usize,
+    die: gimli::UnitOffset,
+}
+
+/// Every named struct, class and union definition of one file by scope path, so a
+/// declaration-only class (clang's limited debug info) finds its definitions without
+/// walking every unit on each `force_return`.
+struct DefinitionIndex {
+    file: DwarfFileId,
+    /// Sorted by scope hash, in unit order within one hash; at most [`INDEX_BUCKET`] per
+    /// hash. `None` when the file has more than [`MAX_INDEXED_DEFINITIONS`].
+    definitions: Option<Vec<IndexedDefinition>>,
+}
+
+/// Most definitions kept per scope hash: one past what [`declared_class_passing`] reads,
+/// plus one more so a full bucket shows that some were dropped.
+const INDEX_BUCKET: usize = PASSING_DEFINITIONS + 2;
+/// Most definitions one index holds while it is built (32 bytes each).
+const MAX_INDEXED_DEFINITIONS: usize = 1 << 20;
+/// Most files whose index is kept; the least recently used goes first.
+const MAX_INDEXED_FILES: usize = 4;
+
+static DEFINITION_INDEXES: std::sync::LazyLock<Mutex<Vec<Arc<DefinitionIndex>>>> =
+    std::sync::LazyLock::new(Default::default);
+
+impl DefinitionIndex {
+    fn build(file: DwarfFileId, dwarf: &gimli::Dwarf<Reader<'_>>) -> Self {
+        let mut all: Vec<IndexedDefinition> = Vec::new();
+        let mut headers = dwarf.units();
+        let mut type_headers = dwarf.type_units();
+        loop {
+            let (header, in_types) = match headers.next() {
+                Ok(Some(h)) => (h, false),
+                _ => match type_headers.next() {
+                    Ok(Some(h)) => (h, true),
+                    _ => break,
+                },
+            };
+            let unit_at = header.offset().0;
+            let Ok(unit) = dwarf.unit(header) else {
+                continue;
+            };
+            // Scope hash after each depth; DIEs without children are never a scope.
+            let mut scopes: Vec<u64> = Vec::new();
+            let mut entries = unit.entries();
+            while let Ok(Some(e)) = entries.next_dfs() {
+                let Ok(d) = usize::try_from(e.depth()) else {
+                    continue;
+                };
+                scopes.truncate(d);
+                let parent = scopes.last().copied().unwrap_or(0);
+                let class = is_class_definition(e);
+                let unit_die = matches!(
+                    e.tag(),
+                    gimli::DW_TAG_compile_unit
+                        | gimli::DW_TAG_type_unit
+                        | gimli::DW_TAG_partial_unit
+                );
+                let mut scope = parent;
+                if !unit_die && (class || e.has_children()) {
+                    let name = e
+                        .attr_value(gimli::DW_AT_name)
+                        .and_then(|v| dwarf.attr_string(&unit, v).ok())
+                        .map(|s| s.to_string_lossy())
+                        .unwrap_or_default();
+                    scope = scope_step_hash(parent, e.tag(), &name);
+                    if class && !name.is_empty() {
+                        if all.len() >= MAX_INDEXED_DEFINITIONS {
+                            return Self {
+                                file,
+                                definitions: None,
+                            };
+                        }
+                        all.push(IndexedDefinition {
+                            scope,
+                            in_types,
+                            unit: unit_at,
+                            die: e.offset(),
+                        });
+                    }
+                }
+                scopes.push(scope);
+            }
+        }
+        all.sort_by_key(|d| d.scope);
+        let mut definitions: Vec<IndexedDefinition> = Vec::with_capacity(all.len());
+        for d in all {
+            let kept = definitions
+                .iter()
+                .rev()
+                .take_while(|k| k.scope == d.scope)
+                .count();
+            if kept < INDEX_BUCKET {
+                definitions.push(d);
+            }
+        }
+        definitions.shrink_to_fit();
+        Self {
+            file,
+            definitions: Some(definitions),
+        }
+    }
+
+    /// The index of the file `file`, built from `dwarf` (its DWARF) when not cached.
+    fn of(file: &DwarfFileId, dwarf: &gimli::Dwarf<Reader<'_>>) -> Arc<Self> {
+        {
+            let mut indexes = lock(&DEFINITION_INDEXES);
+            if let Some(i) = indexes.iter().position(|x| x.file == *file) {
+                let index = indexes.remove(i);
+                indexes.push(index.clone());
+                return index;
+            }
+        }
+        let built = Arc::new(Self::build(file.clone(), dwarf));
+        let mut indexes = lock(&DEFINITION_INDEXES);
+        // A rebuilt or replaced binary at the same path makes its old index useless.
+        indexes.retain(|x| x.file.path != file.path);
+        while indexes.len() >= MAX_INDEXED_FILES {
+            indexes.remove(0);
+        }
+        indexes.push(built.clone());
+        built
+    }
+
+    /// What [`walk_definitions`] finds, read through the index: each candidate is checked
+    /// against `path` itself. `None` when the index cannot answer (too many definitions to
+    /// index, or a full bucket that may have dropped some).
+    fn find<'a>(
+        &self,
+        dwarf: &gimli::Dwarf<Reader<'a>>,
+        path: &[ScopeStep],
+    ) -> Option<FoundDefinitions<'a>> {
+        let definitions = self.definitions.as_ref()?;
+        let scope = scope_hash(path);
+        let start = definitions.partition_point(|d| d.scope < scope);
+        let bucket: Vec<&IndexedDefinition> = definitions[start..]
+            .iter()
+            .take_while(|d| d.scope == scope)
+            .collect();
+        let mut found: FoundDefinitions<'a> = Vec::new();
+        let mut count = 0;
+        for d in &bucket {
+            if count > PASSING_DEFINITIONS {
+                break;
+            }
+            let same_unit = found
+                .last()
+                .is_some_and(|(u, _)| u.header.offset().0 == d.unit && in_types(u) == d.in_types);
+            if !same_unit {
+                found.push((unit_at(dwarf, d.in_types, d.unit)?, Vec::new()));
+            }
+            let Some((unit, at)) = found.last_mut() else {
+                continue;
+            };
+            let matches = scoped_path(dwarf, unit, d.die).is_some_and(|p| same_scope(&p, path));
+            if matches {
+                at.push(d.die);
+                count += 1;
+            }
+        }
+        found.retain(|(_, at)| !at.is_empty());
+        if bucket.len() >= INDEX_BUCKET && count <= PASSING_DEFINITIONS {
+            return None;
+        }
+        Some(found)
+    }
+}
+
+fn in_types(unit: &gimli::Unit<Reader<'_>>) -> bool {
+    unit.header.section() == gimli::SectionId::DebugTypes
+}
+
+/// The unit at `offset` of `.debug_types` (`in_types`) or `.debug_info`.
+fn unit_at<'a>(
+    dwarf: &gimli::Dwarf<Reader<'a>>,
+    in_types: bool,
+    offset: usize,
+) -> Option<gimli::Unit<Reader<'a>>> {
+    let header = if in_types {
+        let mut headers = dwarf.type_units();
+        loop {
+            match headers.next() {
+                Ok(Some(h)) if h.offset().0 == offset => break h,
+                Ok(Some(_)) => continue,
+                _ => return None,
+            }
+        }
+    } else {
+        dwarf
+            .debug_info
+            .header_from_offset(gimli::DebugInfoOffset(offset))
+            .ok()?
+    };
+    dwarf.unit(header).ok()
+}
+
+/// Finds the definitions of a declaration-only class by scope path for one
+/// `force_return`: through the file's [`DefinitionIndex`] when the bytes read have a known
+/// identity, else by walking every unit.
+struct ClassDefinitions<'f> {
+    file: Option<&'f DwarfFileId>,
+    index: std::cell::OnceCell<Option<Arc<DefinitionIndex>>>,
+}
+
+impl<'f> ClassDefinitions<'f> {
+    fn new(file: Option<&'f DwarfFileId>) -> Self {
+        Self {
+            file,
+            index: std::cell::OnceCell::new(),
+        }
+    }
+
+    fn find<'a>(
+        &self,
+        dwarf: &gimli::Dwarf<Reader<'a>>,
+        path: &[ScopeStep],
+    ) -> FoundDefinitions<'a> {
+        let index = self
+            .index
+            .get_or_init(|| self.file.map(|f| DefinitionIndex::of(f, dwarf)));
+        index
+            .as_ref()
+            .and_then(|i| i.find(dwarf, path))
+            .unwrap_or_else(|| walk_definitions(dwarf, path))
+    }
 }
 
 /// Whether a constructor or assignment's parameters make it a copy or move one.
@@ -5198,13 +5632,21 @@ fn describe_type(
     let Ok(die) = unit.entry(offset) else {
         return ("?".into(), None);
     };
+    // A type unit stub (-fdebug-types-section) has no size, and under clang no name.
+    if depth < 8 {
+        if let Some((tu, to)) = signature_target(dwarf, unit, offset) {
+            return describe_type(dwarf, &tu, to, depth + 1);
+        }
+    }
     let size = die
         .attr_value(gimli::DW_AT_byte_size)
         .and_then(|v| v.udata_value());
     let inner = || match die.attr_value(gimli::DW_AT_type) {
-        Some(gimli::AttributeValue::UnitRef(o)) if depth < 8 => {
-            describe_type(dwarf, unit, o, depth + 1)
-        }
+        Some(v) if depth < 8 => match resolve_ref(dwarf, unit, v) {
+            Some((None, o)) => describe_type(dwarf, unit, o, depth + 1),
+            Some((Some(other), o)) => describe_type(dwarf, &other, o, depth + 1),
+            None => ("?".to_string(), None),
+        },
         _ => ("void".to_string(), None),
     };
     let named = die_name(dwarf, unit, &die);
@@ -5374,7 +5816,7 @@ pub fn frame_variables(path: &str, rel_pc: u64) -> Result<FrameScope> {
 /// Returns the [`ReturnType`] with its passing; only
 /// an aggregate (no scalar kind) is classified, a scalar is `Value`. One DWARF read.
 pub fn return_passing(path: &str, rel_pc: u64) -> Result<(ReturnType, CallPassing)> {
-    with_dwarf(path, |dwarf| {
+    with_identified_dwarf(path, |dwarf, file| {
         let Some((unit, offset)) = find_subprogram(dwarf, rel_pc)? else {
             return Ok(None);
         };
@@ -5382,7 +5824,9 @@ pub fn return_passing(path: &str, rel_pc: u64) -> Result<(ReturnType, CallPassin
         let origin = origin_info_with(dwarf, &unit, &sub, OriginMode::Return);
         let passing = match &origin.ty {
             Some((_, _, None)) => {
-                origin_info_with(dwarf, &unit, &sub, OriginMode::ReturnPassing).ty_passing
+                let definitions = ClassDefinitions::new(file);
+                let mode = OriginMode::ReturnPassing(&definitions);
+                origin_info_with(dwarf, &unit, &sub, mode).ty_passing
             }
             _ => CallPassing::Value,
         };
