@@ -4,8 +4,8 @@
 //! The `siginfo_t` of a signal stop (`stop_reason.siginfo`) and the `signal` argument
 //! of `continue` / `step`, which delivers, suppresses or replaces the pending signal.
 
+use crate::signals::Signal;
 use anyhow::{anyhow, bail, Result};
-use nix::sys::signal::Signal;
 use serde_json::{json, Value};
 use std::fmt;
 
@@ -296,8 +296,16 @@ pub fn is_sent_trap(si: Option<SigInfo>) -> bool {
     })
 }
 
+/// A signal a process sent (`kill`, `tgkill`, `sigqueue`: `SI_USER`, `SI_TKILL`,
+/// `SI_QUEUE`), not one the kernel raised for an instruction. A sent SIGSEGV or SIGBUS
+/// is not the fault of the instruction at RIP (#636).
+pub fn is_sent(si: Option<SigInfo>) -> bool {
+    si.is_some_and(|si| matches!(si.code(), libc::SI_USER | libc::SI_TKILL | libc::SI_QUEUE))
+}
+
 /// A signal by name, with or without the `SIG` prefix, in any case (`"SIGUSR1"`,
-/// `"usr1"`). Real-time signals have no name here.
+/// `"usr1"`). Real-time signals go by `"SIGRTMIN+n"`, `"SIGRTMAX-n"` or `"SIG<n>"`
+/// (32..=64).
 pub fn parse_signal_name(s: &str) -> Result<Signal> {
     let upper = s.trim().to_ascii_uppercase();
     let name = if upper.starts_with("SIG") {

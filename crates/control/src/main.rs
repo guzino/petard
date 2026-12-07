@@ -21,6 +21,7 @@ mod memory;
 mod project;
 mod review;
 mod siginfo;
+mod signals;
 mod snapshot;
 mod surface;
 mod symbols;

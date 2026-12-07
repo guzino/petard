@@ -7,6 +7,7 @@ use crate::ir::IrGraph;
 use crate::launch_env;
 use crate::memory::{self, MemoryView};
 use crate::siginfo::{self, SigInfo, SignalAction};
+use crate::signals::{self, waitpid, Signal, WaitStatus};
 use crate::symbols::{CfaReg, Location, Resolver, ScalarKind, SymbolCache};
 use crate::syscalls::{self, Abi, SysRegs, SyscallCall};
 use crate::target_output::OutputCapture;
@@ -14,8 +15,7 @@ use crate::threads::{self, SignalPolicy, Tasks};
 use anyhow::{anyhow, bail, Context, Result};
 use nix::errno::Errno;
 use nix::sys::ptrace;
-use nix::sys::signal::Signal;
-use nix::sys::wait::{waitpid, WaitPidFlag, WaitStatus};
+use nix::sys::wait::WaitPidFlag;
 use nix::unistd::Pid;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -107,6 +107,11 @@ pub struct StopReason {
     /// addr_hex?, sender_pid?, sender_uid?, timer_id?, errno?}`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub siginfo: Option<Value>,
+    /// The reported thread sits at the syscall-entry stop of a call it has not made yet
+    /// (#636): `{abi, nr, name, args, at_entry, executed: false, state, note}`. Its rax
+    /// reads -ENOSYS until the call runs on the next resume.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub syscall_entry: Option<Value>,
     /// Breakpoints an exec in the target looked up again and planted in the new image
     /// (same id): `[{id, kind, spec, old_addr_hex, addr, addr_hex, location}]` (#543).
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -767,7 +772,7 @@ impl InterruptGate {
                 was_running: false,
             });
         };
-        match nix::sys::signal::kill(Pid::from_raw(pid), Signal::SIGSTOP) {
+        match signals::kill(Pid::from_raw(pid), Signal::SIGSTOP) {
             Ok(()) => {
                 g.pending += 1;
                 Ok(Interrupted {
@@ -1002,7 +1007,9 @@ impl DebugSession {
                     "held_stop": task.and_then(|t| t.held.map(|h| format!("{h:?}"))),
                     "pc": pc,
                     "pc_location": pc.and_then(|pc| resolver.as_ref()?.label(pc)),
-                    "syscall": regs.as_ref().ok().and_then(|r| {
+                    // A thread parked at its syscall-entry stop (#636) is about to make
+                    // the call; any other stop inside one interrupted it.
+                    "syscall": syscall_entry_of(*tid).or_else(|| regs.as_ref().ok().and_then(|r| {
                         blocked_syscall(
                             pid.as_raw(),
                             *tid,
@@ -1011,7 +1018,7 @@ impl DebugSession {
                             task.and_then(|t| t.restart_block.as_ref()),
                             &shadow,
                         )
-                    }),
+                    })),
                     "wchan_before_stop": task.and_then(|t| t.wchan_before_stop.clone()),
                 });
                 let (stats, mut unavailable) = thread_run_stats(pid.as_raw(), *tid);
@@ -1032,7 +1039,13 @@ impl DebugSession {
                 .iter()
                 .zip(&entries)
                 .map(|((tid, _), e)| {
+                    // Not yet in the call at its entry stop: no wait to note.
                     let sc = &e["syscall"];
+                    let sc = if sc["at_entry"] == true {
+                        &Value::Null
+                    } else {
+                        sc
+                    };
                     (*tid, sc["name"].as_str(), sc["futex"]["uaddr"].as_u64())
                 })
                 .collect();
@@ -1570,7 +1583,7 @@ impl DebugSession {
                         .iter()
                         .any(|t| slot.tasks.get(*t).is_some_and(|t| t.sigstop_pending))
                 {
-                    let _ = nix::sys::signal::kill(Pid::from_raw(pid), Signal::SIGCONT);
+                    let _ = signals::kill(Pid::from_raw(pid), Signal::SIGCONT);
                 }
                 let held = |tid: i32| {
                     let t = slot.tasks.get(tid)?;
@@ -1578,17 +1591,17 @@ impl DebugSession {
                     let si = [t.held_siginfo, t.siginfo]
                         .into_iter()
                         .flatten()
-                        .find(|si| si.signo() == sig as i32);
+                        .find(|si| si.signo() == sig.as_i32());
                     restore_siginfo(tid, sig, si);
                     Some(sig)
                 };
                 for tid in slot.tasks.tids() {
                     if tid != pid && !still_running.contains(&tid) {
-                        let _ = ptrace::detach(Pid::from_raw(tid), held(tid));
+                        let _ = signals::detach(Pid::from_raw(tid), held(tid));
                     }
                 }
                 if !still_running.contains(&pid) {
-                    let detached = ptrace::detach(Pid::from_raw(pid), held(pid));
+                    let detached = signals::detach(Pid::from_raw(pid), held(pid));
                     // A traced leader that has exited (#570, #609) cannot be detached:
                     // the tracer reaps it once the last thread ends, which hands its
                     // exit to its parent.
@@ -1600,7 +1613,7 @@ impl DebugSession {
                     }
                 }
             } else if !still_running.contains(&pid) {
-                let _ = ptrace::detach(Pid::from_raw(pid), None);
+                let _ = signals::detach(Pid::from_raw(pid), None);
             }
             // A thread still running may hit an int3 before its byte is restored.
             detach_when_stopped(&still_running, &soft_breakpoints);
@@ -1633,14 +1646,14 @@ impl DebugSession {
                 .targets
                 .get(&pid)
                 .is_some_and(|s| s.tasks.leader_traced());
-            let _ = nix::sys::signal::kill(p, Signal::SIGKILL);
+            let _ = signals::kill(p, Signal::SIGKILL);
             for tid in others {
                 reap_killed(Pid::from_raw(tid));
             }
             // A leader that had exited before the attach is not ours to reap (#593).
             if leader_traced {
                 reap_killed(p);
-                let _ = ptrace::detach(p, None);
+                let _ = signals::detach(p, None);
             }
             self.forget_pid(pid, "reset");
         }
@@ -1664,7 +1677,7 @@ impl DebugSession {
             self.add_pending_proc_events(&mut out, pid.as_raw());
             return Ok(out);
         }
-        match nix::sys::signal::kill(pid, Signal::SIGSTOP) {
+        match signals::kill(pid, Signal::SIGSTOP) {
             Ok(()) => {}
             Err(Errno::ESRCH) => {
                 self.forget_pid(pid.as_raw(), "gone");
@@ -2066,6 +2079,7 @@ impl DebugSession {
                 self.take_step_landing(&mut reason)?;
                 self.settle_step_landing(&mut reason)?;
             }
+            mark_plain_step(&mut reason);
             if self.active_pid.is_some() {
                 self.sync_ir_process("stopped");
             }
@@ -2111,6 +2125,7 @@ impl DebugSession {
             Some(mut reason) => {
                 self.take_step_landing(&mut reason)?;
                 self.settle_step_landing(&mut reason)?;
+                mark_plain_step(&mut reason);
                 reason
             }
             None => {
@@ -2369,7 +2384,7 @@ impl DebugSession {
                  which is never delivered)"
             );
         };
-        let si = task.siginfo.filter(|si| si.signo() == pending as i32);
+        let si = task.siginfo.filter(|si| si.signo() == pending.as_i32());
         let (fault_pc, resumes) = (task.signal_pc, task.resumes);
         if action == SignalAction::Deliver {
             if let Some(t) = self.active_slot_mut()?.tasks.get_mut(tid) {
@@ -2379,7 +2394,7 @@ impl DebugSession {
             let event = serde_json::json!({
                 "kind": "signal_delivered",
                 "tid": tid,
-                "signo": pending as i32,
+                "signo": pending.as_i32(),
                 "signal": pending.as_str(),
                 "code": si.map(|si| si.code()),
                 "code_name": si.and_then(|si| siginfo::code_name(si.signo(), si.code())),
@@ -2401,7 +2416,7 @@ impl DebugSession {
         if let Some(new) = replacement {
             // SAFETY: getuid cannot fail.
             let uid = unsafe { libc::getuid() };
-            let info = SigInfo::sent_by(new as i32, std::process::id() as i32, uid);
+            let info = SigInfo::sent_by(new.as_i32(), std::process::id() as i32, uid);
             // The restart signal must match si_signo (ptrace(2)). Outside a
             // signal-delivery-stop this fails, and the kernel builds the same SI_USER
             // siginfo from the tracer itself.
@@ -2423,7 +2438,7 @@ impl DebugSession {
         let mut event = serde_json::json!({
             "kind": if replacement.is_some() { "signal_replaced" } else { "signal_suppressed" },
             "tid": tid,
-            "signo": pending as i32,
+            "signo": pending.as_i32(),
             "signal": pending.as_str(),
             "code": si.map(|si| si.code()),
             "code_name": si.and_then(|si| siginfo::code_name(si.signo(), si.code())),
@@ -2435,7 +2450,7 @@ impl DebugSession {
             event["replacement"] = serde_json::json!(new.as_str());
         }
         // Recorded before the resume: a target that exits on it loses its slot.
-        let recorded = siginfo::is_fatal_fault(pending as i32);
+        let recorded = siginfo::is_fatal_fault(pending.as_i32());
         if recorded {
             push_process_event(&mut self.active_slot_mut()?.signal_events, event.clone());
             self.sync_ir_process("stopped");
@@ -2507,7 +2522,7 @@ impl DebugSession {
             for (sig, d) in slot.signal_policy.set(sigs, stop, pass)? {
                 changed.push(serde_json::json!({
                     "signal": sig.as_str(),
-                    "signo": sig as i32,
+                    "signo": sig.as_i32(),
                     "stop": d.stop,
                     "pass": d.pass,
                 }));
@@ -2587,7 +2602,7 @@ impl DebugSession {
         let me = std::process::id() as i32;
         // SAFETY: getuid cannot fail.
         let uid = unsafe { libc::getuid() };
-        let signo = sig as i32;
+        let signo = sig.as_i32();
         let info = value.map(|v| SigInfo::queued(signo, me, uid, v).raw());
         // SAFETY: plain integers, and `info` outlives the call.
         let rc = unsafe {
@@ -2897,7 +2912,13 @@ impl DebugSession {
             .get("rip")
             .and_then(Value::as_u64)
             .and_then(|rip| self.resolver().ok()?.label(rip));
-        Ok(serde_json::json!({ "regs": regs, "pc_location": pc_location, "tid": tid.as_raw() }))
+        let mut out =
+            serde_json::json!({ "regs": regs, "pc_location": pc_location, "tid": tid.as_raw() });
+        // At a syscall-entry stop rax is no result yet (#636): say what the thread is at.
+        if let Some(entry) = syscall_entry_of(tid.as_raw()) {
+            out["syscall_entry"] = entry;
+        }
+        Ok(out)
     }
 
     /// Refuse a state-changing `tool` at an exit stop (#556): the exit cannot be
@@ -2938,7 +2959,19 @@ impl DebugSession {
         set_user_regs(tid, regs).map_err(|e| self.escalate_gone(e))?;
         let now = get_user_regs(tid).ok().map(|r| (tid.as_raw(), r));
         self.memory.wrote(pid.as_raw(), now);
-        Ok(serde_json::json!({ "ok": true }))
+        let mut out = serde_json::json!({ "ok": true });
+        // A call not yet run overwrites rax with its result (#636).
+        if let Some(entry) = syscall_entry_of(tid.as_raw()) {
+            if regs.get("rax").is_some() {
+                out["note"] = serde_json::json!(
+                    "the thread is at a syscall-entry stop: the call has not run yet, and its \
+                     result will overwrite rax; set orig_rax or the argument registers to change \
+                     the call"
+                );
+            }
+            out["syscall_entry"] = entry;
+        }
+        Ok(out)
     }
 
     /// `force_return` (#481): pop frames `0..=frame` of the current thread as if the
@@ -4837,6 +4870,8 @@ impl DebugSession {
     fn annotate_stop(&mut self, mut reason: StopReason, pid: i32) -> StopReason {
         let gone = matches!(reason.kind.as_str(), "exited" | "signaled");
         if !gone && self.targets.contains_key(&pid) {
+            let tid = self.current_tid().unwrap_or(Pid::from_raw(pid));
+            reason.syscall_entry = syscall_entry_of(tid.as_raw());
             if let Ok((regions, resolver)) = self.regions_and_resolver() {
                 let tid = self.current_tid().unwrap_or(Pid::from_raw(pid));
                 let rip = get_user_regs(tid)
@@ -5584,9 +5619,19 @@ impl DebugSession {
         Ok(())
     }
 
+    /// Plant every software breakpoint before `tid` is single-stepped, except the one
+    /// under its RIP, whose instruction the step runs. A thread at its syscall-entry stop
+    /// (#636) runs the call, not the instruction at RIP (the one after the `syscall`):
+    /// the step ends before it, so a breakpoint there is planted too, and the step lands
+    /// on it as a hit instead of the next `continue` reporting it.
     fn apply_breakpoints_except_rip(&self, tid: Pid) -> Result<()> {
         let regs = get_user_regs(tid)?;
         let rip = regs.get("rip").and_then(|v| v.as_u64()).unwrap_or(u64::MAX);
+        let rip = if at_syscall_entry_stop(tid.as_raw()) {
+            u64::MAX
+        } else {
+            rip
+        };
         let slot = self.active_slot()?;
         let via = slot.mem_task();
         for bp in slot.breakpoints.values() {
@@ -5732,7 +5777,7 @@ impl DebugSession {
             };
             let report = threads::report_during_step_off(sig, si, &policy);
             let passed = !policy.stops(sig) && policy.passes(sig) && !threads::is_fault(sig);
-            let blockable = syscall_step_block_mask() & (1u64 << (sig as u32 - 1)) != 0;
+            let blockable = syscall_step_block_mask() & sig.mask_bit() != 0;
             if sig == Signal::SIGSTOP {
                 // Never delivered: a SIGSTOP of Petard's own was absorbed by the step. One
                 // someone else sent (#622) is held, to be reported and kept by `detach`
@@ -5749,6 +5794,17 @@ impl DebugSession {
             } else if syscall && blockable && (report || passed) {
                 // Back to the kernel with its siginfo (see above): this stop is its
                 // delivery stop, so the injection keeps that siginfo.
+                t.deliver = Some(sig);
+            } else if syscall && threads::is_fault(sig) && siginfo::is_sent(si) {
+                // A SIGSEGV / SIGBUS (...) another process sent (#636) is not the fault
+                // of the instruction, which has not run. Delivered here, into a handler,
+                // it would end the step-off at the handler's first system call (its
+                // `rt_sigreturn`), and the handler's return would run into int3 again:
+                // the hit reported twice for one execution. It goes back to the kernel
+                // like the signals above, blocked for the retry only
+                // (`step_off_blocked`): up to the syscall-entry stop the instruction
+                // raises no fault, so the block cannot turn one of its own into a reset
+                // of the handler. It is taken (and reported) once the call returns.
                 t.deliver = Some(sig);
             } else if report && t.held.is_none() {
                 t.hold(status);
@@ -5933,7 +5989,17 @@ impl DebugSession {
         };
         let block = match how {
             StepHow::Insn => step_off_block_mask(),
-            StepHow::ToSyscallEntry => syscall_step_block_mask(),
+            // A sent fault injected into this retry (#636) is blocked for it too, to
+            // be queued again with its siginfo.
+            StepHow::ToSyscallEntry => {
+                let fault = self
+                    .active_slot()?
+                    .tasks
+                    .get(tid)
+                    .and_then(|t| t.deliver)
+                    .filter(|&d| threads::is_fault(d));
+                syscall_step_block_mask() | fault.map_or(0, Signal::mask_bit)
+            }
         };
         let blocked = set_sigmask(tid, mask | block).is_ok();
         let out = self.step_off_once(tid, addr, how);
@@ -6045,7 +6111,7 @@ impl DebugSession {
         // handler's entry cannot inject it).
         if let Some(sig) = later {
             let queued =
-                unsafe { libc::syscall(libc::SYS_tgkill, pid.as_raw(), tid, sig as libc::c_int) };
+                unsafe { libc::syscall(libc::SYS_tgkill, pid.as_raw(), tid, sig.as_i32()) };
             if queued != 0 {
                 tracing::warn!(?sig, ?status, tid, "step-off: could not re-queue a signal");
             }
@@ -6137,7 +6203,7 @@ impl DebugSession {
             }
             sig
         };
-        match ptrace::cont(Pid::from_raw(tid), sig) {
+        match signals::cont(Pid::from_raw(tid), sig) {
             Ok(()) => Ok(()),
             // The thread was killed (another thread ran `exit_group`, or a fatal signal)
             // while in its ptrace stop. It is not gone: it becomes a zombie only we can
@@ -6631,7 +6697,7 @@ impl DebugSession {
             slot.vforking.retain(|&t| tasks.contains(t));
             slot.vforking.push(tid);
         }
-        let _ = ptrace::detach(c, None);
+        let _ = signals::detach(c, None);
     }
 
     /// The vfork child exec'd or exited: once no vfork child shares the memory any
@@ -6679,7 +6745,7 @@ impl DebugSession {
                 }
             }
         }
-        let _ = ptrace::detach(c, None);
+        let _ = signals::detach(c, None);
     }
 
     /// SIGSTOP every other running task and wait until each is in a ptrace stop. A task
@@ -6853,8 +6919,10 @@ impl DebugSession {
     /// sees.
     fn ptrace_step(&mut self, tid: i32, sig: Option<Signal>, how: StepHow) -> Result<()> {
         let (done, what) = match how {
-            StepHow::Insn => (ptrace::step(Pid::from_raw(tid), sig), "PTRACE_SINGLESTEP"),
-            StepHow::ToSyscallEntry => (ptrace::syscall(Pid::from_raw(tid), sig), "PTRACE_SYSCALL"),
+            StepHow::Insn => (signals::step(Pid::from_raw(tid), sig), "PTRACE_SINGLESTEP"),
+            StepHow::ToSyscallEntry => {
+                (signals::syscall(Pid::from_raw(tid), sig), "PTRACE_SYSCALL")
+            }
         };
         match done {
             Ok(()) | Err(Errno::ESRCH) => Ok(()),
@@ -7087,7 +7155,7 @@ impl DebugSession {
                 t.stopped = false;
             }
         }
-        let _ = ptrace::cont(Pid::from_raw(tid), None);
+        let _ = signals::cont(Pid::from_raw(tid), None);
     }
 
     /// Before a resume: take what the tasks reported since the last stop. A SIGKILL
@@ -7322,7 +7390,7 @@ impl DebugSession {
             .and_then(|t| t.held_siginfo.take());
         let si = held_siginfo
             .or_else(|| ptrace::getsiginfo(tp).ok().map(SigInfo::from))
-            .filter(|si| si.signo() == sig as i32);
+            .filter(|si| si.signo() == sig.as_i32());
         let stop_pc = get_user_regs(tp)
             .ok()
             .and_then(|r| r.get("rip").and_then(Value::as_u64));
@@ -7451,9 +7519,11 @@ impl DebugSession {
                 }
             }
         }
-        let note = matches!(sig, Signal::SIGSEGV | Signal::SIGBUS | Signal::SIGILL)
-            .then(|| self.breakpoint_inside_faulting_insn(tp))
-            .flatten();
+        // A sent one is no instruction's fault.
+        let note = (matches!(sig, Signal::SIGSEGV | Signal::SIGBUS | Signal::SIGILL)
+            && !siginfo::is_sent(si))
+        .then(|| self.breakpoint_inside_faulting_insn(tp))
+        .flatten();
         self.sync_ir_process("stopped");
         let _ = self.refresh_threads_ir(&self.ir.process_node_id().unwrap_or_default());
         let siginfo = (kind == "signal")
@@ -7848,6 +7918,27 @@ fn sigtrap_cause(code: Option<i32>, dr6_bs: Option<bool>) -> TrapCause {
     }
 }
 
+/// A `step` whose stop is the kernel's own trap for that step (#636) is reported as
+/// `kind: "step"` (`signal: "SIGTRAP"`, its `siginfo` kept), not as a signal: a
+/// single-step trap (`TRAP_TRACE`), the trap a step over a system call raises at the
+/// call's return (`TRAP_BRKPT`: `syscall`, `vfork`, the call entered at a syscall
+/// breakpoint) and the ptrace notification of a step into a signal handler
+/// (`si_code` `SIGTRAP`). A SIGTRAP the program sent (`SI_USER`, `SI_TKILL`, `SI_QUEUE`)
+/// or raised with its own `int3` (`SI_KERNEL`) stays a `signal` stop.
+fn mark_plain_step(reason: &mut StopReason) {
+    if reason.kind != "signal" || reason.signal.as_deref() != Some("SIGTRAP") {
+        return;
+    }
+    let code = reason
+        .siginfo
+        .as_ref()
+        .and_then(|si| si["code"].as_i64())
+        .and_then(|c| i32::try_from(c).ok());
+    if matches!(code, Some(TRAP_TRACE | TRAP_BRKPT | libc::SIGTRAP)) {
+        reason.kind = "step".into();
+    }
+}
+
 /// DR6 B0..B3: the debug-register slots whose condition was met.
 const DR6_B0_B3: u64 = 0xF;
 /// EFLAGS.RF: the next instruction does not trip a debug-register execute breakpoint.
@@ -8052,6 +8143,54 @@ fn at_syscall_entry_stop(tid: i32) -> bool {
         )
     };
     n >= 1 && info[0] == 1
+}
+
+/// The call thread `tid` is about to make, when it sits in a syscall-entry stop (#636):
+/// a syscall breakpoint's step-off ends there when another stop comes first (a `step`
+/// of another thread, a held SIGSTOP, #631). The call has not run: its number and
+/// arguments are PTRACE_GET_SYSCALL_INFO's, and `rax` reads `-ENOSYS` (the kernel's
+/// placeholder) until it returns, which is no result. `None` at any other stop.
+fn syscall_entry_of(tid: i32) -> Option<Value> {
+    let mut info = [0u8; 88];
+    // SAFETY: the kernel writes at most `info.len()` bytes into `info`.
+    let n = unsafe {
+        libc::ptrace(
+            PTRACE_GET_SYSCALL_INFO,
+            tid,
+            info.len() as libc::c_ulong,
+            info.as_mut_ptr() as *mut libc::c_void,
+        )
+    };
+    // op ENTRY; `entry.nr` and `entry.args[6]` follow op, arch, ip and sp.
+    if n < 80 || info[0] != 1 {
+        return None;
+    }
+    let word = |at: usize| u64::from_ne_bytes(info[at..at + 8].try_into().unwrap_or_default());
+    let arch = u32::from_ne_bytes([info[4], info[5], info[6], info[7]]);
+    let abi = if arch == AUDIT_ARCH_I386 {
+        Abi::I386
+    } else {
+        Abi::X86_64
+    };
+    let call = SyscallCall {
+        abi,
+        nr: word(24),
+        args: std::array::from_fn(|i| word(32 + 8 * i)),
+    };
+    Some(serde_json::json!({
+        "abi": abi.as_str(),
+        "nr": call.nr,
+        "name": call.name(),
+        "args": call.args,
+        "at_entry": true,
+        "executed": false,
+        "state": "at syscall entry: not yet executed",
+        "note": "stopped at the call's syscall-entry stop: the call has not run and runs on \
+                 the next resume (continue or step). rax reads -ENOSYS until it returns, \
+                 which is not a result; a write to rax is overwritten by the call's result. \
+                 The arguments are the registers above: set_regs on them, or on orig_rax \
+                 (the call number), changes the call that runs.",
+    }))
 }
 
 /// ABI of the syscall a stopped thread entered the kernel with, and whether the stop is
@@ -8405,11 +8544,11 @@ fn release_attached(tasks: &Tasks, leader_traced_exited: bool) {
         .iter()
         .any(|t| tasks.get(*t).is_some_and(|t| t.sigstop_pending))
     {
-        let _ = nix::sys::signal::kill(Pid::from_raw(tasks.leader), Signal::SIGCONT);
+        let _ = signals::kill(Pid::from_raw(tasks.leader), Signal::SIGCONT);
     }
     for tid in tids {
         let deliver = tasks.get(tid).and_then(|t| t.deliver);
-        let _ = ptrace::detach(Pid::from_raw(tid), deliver);
+        let _ = signals::detach(Pid::from_raw(tid), deliver);
     }
     if leader_traced_exited {
         detach_when_stopped(&[tasks.leader], &[]);
@@ -8474,7 +8613,7 @@ fn detach_if_stopped(tid: i32, soft_breakpoints: &[u64], born: &mut Vec<i32>) ->
     disarm_debug_regs(p);
     let deliver = match status {
         WaitStatus::Stopped(_, Signal::SIGSTOP) => {
-            let _ = ptrace::detach(p, None);
+            let _ = signals::detach(p, None);
             return false;
         }
         WaitStatus::Stopped(_, Signal::SIGTRAP) => leftover_trap_signal(p, soft_breakpoints),
@@ -8493,9 +8632,9 @@ fn detach_if_stopped(tid: i32, soft_breakpoints: &[u64], born: &mut Vec<i32>) ->
         _ => None,
     };
     if sigstop_pending(tid) {
-        return ptrace::cont(p, deliver).is_ok();
+        return signals::cont(p, deliver).is_ok();
     }
-    let _ = ptrace::detach(p, deliver);
+    let _ = signals::detach(p, deliver);
     false
 }
 
@@ -8591,7 +8730,7 @@ fn sigstop_pending(tid: i32) -> bool {
 /// limits are in docs/tools.md.
 fn requeue_signal(tgid: i32, tid: i32, sig: Signal) {
     // SAFETY: tgkill takes plain integers.
-    let rc = unsafe { libc::syscall(libc::SYS_tgkill, tgid, tid, sig as libc::c_int) };
+    let rc = unsafe { libc::syscall(libc::SYS_tgkill, tgid, tid, sig.as_i32()) };
     if rc != 0 {
         tracing::warn!(?sig, tid, "could not queue a displaced signal again");
     }
@@ -8604,7 +8743,10 @@ fn requeue_signal(tgid: i32, tid: i32, sig: Signal) {
 /// same sender; other user codes (`SI_QUEUE`, `SI_TIMER`, `SI_MESGQ`) go as they were. A
 /// kernel's own code (`SI_KERNEL`, `CLD_*`) cannot be sent at all: `requeue_signal`.
 fn requeue_signal_with(tgid: i32, tid: i32, sig: Signal, si: Option<SigInfo>) {
-    let Some(mut raw) = si.filter(|si| si.signo() == sig as i32).map(|si| si.raw()) else {
+    let Some(mut raw) = si
+        .filter(|si| si.signo() == sig.as_i32())
+        .map(|si| si.raw())
+    else {
         return requeue_signal(tgid, tid, sig);
     };
     match raw.si_code {
@@ -8618,7 +8760,7 @@ fn requeue_signal_with(tgid: i32, tid: i32, sig: Signal, si: Option<SigInfo>) {
             libc::SYS_rt_tgsigqueueinfo,
             tgid,
             tid,
-            sig as libc::c_int,
+            sig.as_i32(),
             &raw as *const libc::siginfo_t,
         )
     };
@@ -8699,7 +8841,7 @@ fn step_off_block_mask() -> u64 {
     ];
     raised
         .iter()
-        .fold(u64::MAX, |mask, &sig| mask & !(1u64 << (sig as u32 - 1)))
+        .fold(u64::MAX, |mask, &sig| mask & !sig.mask_bit())
 }
 
 /// What a step-off blocks up to a system call instruction's syscall-entry stop (#631):
@@ -8707,9 +8849,7 @@ fn step_off_block_mask() -> u64 {
 /// raises neither (no single-step trap; seccomp's SIGSYS comes after the entry stop,
 /// under the thread's own mask again), so only a fault, SIGKILL and SIGSTOP get through.
 fn syscall_step_block_mask() -> u64 {
-    step_off_block_mask()
-        | 1u64 << (Signal::SIGTRAP as u32 - 1)
-        | 1u64 << (Signal::SIGSYS as u32 - 1)
+    step_off_block_mask() | Signal::SIGTRAP.mask_bit() | Signal::SIGSYS.mask_bit()
 }
 
 /// Before `tid` resumes or is detached with `sig`, whose stop had siginfo `si`: a
@@ -8719,11 +8859,11 @@ fn syscall_step_block_mask() -> u64 {
 /// signal was sent with (sender, code, value). In the signal's own stop, or one a
 /// replacement already set, nothing changes.
 fn restore_siginfo(tid: i32, sig: Signal, si: Option<SigInfo>) {
-    let Some(si) = si.filter(|si| si.signo() == sig as i32) else {
+    let Some(si) = si.filter(|si| si.signo() == sig.as_i32()) else {
         return;
     };
     let tp = Pid::from_raw(tid);
-    if ptrace::getsiginfo(tp).is_ok_and(|now| now.si_signo != sig as i32) {
+    if ptrace::getsiginfo(tp).is_ok_and(|now| now.si_signo != sig.as_i32()) {
         if let Err(e) = ptrace::setsiginfo(tp, &si.raw()) {
             tracing::debug!(tid, %e, "PTRACE_SETSIGINFO for a held signal");
         }
@@ -8752,7 +8892,7 @@ fn reap_killed(pid: Pid) -> Option<WaitStatus> {
     let deadline = Instant::now() + REAP_KILLED_LIMIT;
     let mut nap = Duration::from_micros(50);
     loop {
-        let _ = ptrace::cont(pid, None);
+        let _ = signals::cont(pid, None);
         match waitpid(pid, Some(WaitPidFlag::__WALL | WaitPidFlag::WNOHANG)) {
             Ok(s @ (WaitStatus::Exited(..) | WaitStatus::Signaled(..))) => return Some(s),
             Ok(_) | Err(Errno::EINTR) => {}
@@ -8829,7 +8969,7 @@ impl AttachStop {
         task.deliver = signals.next().copied();
         for &sig in signals {
             // SAFETY: tgkill takes plain integers.
-            unsafe { libc::syscall(libc::SYS_tgkill, tgid, tid, sig as i32) };
+            unsafe { libc::syscall(libc::SYS_tgkill, tgid, tid, sig.as_i32()) };
         }
     }
 }
@@ -8885,7 +9025,7 @@ fn let_go_unstopped(tid: i32, held: &[Signal], soft_breakpoints: &[u64]) {
     let requeue: Vec<i32> = if held.is_empty() && !sigstop_pending(tid) {
         vec![libc::SIGSTOP]
     } else {
-        held.iter().map(|&s| s as i32).collect()
+        held.iter().map(|&s| s.as_i32()).collect()
     };
     for sig in requeue {
         // SAFETY: tgkill takes plain integers.
@@ -9010,7 +9150,7 @@ fn pass_to_attach_stop(
             return Ok(AttachWait::Stopped(std::mem::take(found)));
         }
         // ESRCH: killed in the stop. The next wait sees its death.
-        let _ = ptrace::cont(tid, None);
+        let _ = signals::cont(tid, None);
         status = match wait_passed_stop(tid)? {
             Some(s) => s,
             // Still running (its SIGSTOP went between the check and the resume): stop it
@@ -10112,7 +10252,7 @@ pub(crate) mod tests {
             let first = waitpid(pid, Some(WaitPidFlag::__WALL)).unwrap();
             assert_eq!(first, WaitStatus::Stopped(pid, Signal::SIGTRAP));
             let exec_trap = is_legacy_exec_trap(pid);
-            ptrace::cont(pid, None).unwrap();
+            signals::cont(pid, None).unwrap();
             let second = waitpid(pid, Some(WaitPidFlag::__WALL)).unwrap();
             let self_sent = matches!(second, WaitStatus::Stopped(_, Signal::SIGTRAP)).then(|| {
                 let si = ptrace::getsiginfo(pid).map(SigInfo::from).unwrap();
@@ -10341,7 +10481,8 @@ pub(crate) mod tests {
         o.send("step");
         let stepped = o.wait(Duration::from_secs(2));
         assert_eq!(stepped["stop_reason"]["signal"], "SIGTRAP");
-        assert_eq!(kind(&stepped), "signal");
+        // The step's own trap: a step (#636), not a signal.
+        assert_eq!(kind(&stepped), "step");
 
         o.send("reset");
         o.wait(Duration::from_secs(3));
@@ -11149,7 +11290,7 @@ mod leftover_trap_tests {
         let insn = before - if two_byte { 2 } else { 1 };
         let sig = leftover_trap_signal(p, &soft_breakpoints(insn));
         let after = ptrace::getregs(p).unwrap().rip;
-        let _ = nix::sys::signal::kill(p, Signal::SIGKILL);
+        let _ = signals::kill(p, Signal::SIGKILL);
         let _ = waitpid(p, None);
         (sig, before, after, insn)
     }
@@ -11214,7 +11355,7 @@ mod attach_signal_edge_tests {
 
     fn kill_and_reap(tids: &[i32]) {
         for &tid in tids {
-            let _ = nix::sys::signal::kill(Pid::from_raw(tid), Signal::SIGKILL);
+            let _ = signals::kill(Pid::from_raw(tid), Signal::SIGKILL);
         }
         for &tid in tids {
             let _ = waitpid(Pid::from_raw(tid), Some(WaitPidFlag::__WALL));
@@ -11256,17 +11397,17 @@ mod attach_signal_edge_tests {
         let attach = stop_with(p, || ptrace::attach(p).unwrap());
         assert_eq!(attach.map(|si| si.code()), Some(libc::SI_KERNEL));
         assert!(!threads::is_foreign_sigstop(attach, petard));
-        ptrace::cont(p, None).unwrap();
+        signals::cont(p, None).unwrap();
         let tgkilled = stop_with(p, || tgkill(child, libc::SIGSTOP));
         assert_eq!(tgkilled.map(|si| si.code()), Some(libc::SI_TKILL));
         assert_eq!(sender(tgkilled), Some(own));
         assert!(!threads::is_foreign_sigstop(tgkilled, petard));
-        ptrace::cont(p, None).unwrap();
-        let killed = stop_with(p, || nix::sys::signal::kill(p, Signal::SIGSTOP).unwrap());
+        signals::cont(p, None).unwrap();
+        let killed = stop_with(p, || signals::kill(p, Signal::SIGSTOP).unwrap());
         assert_eq!(killed.map(|si| si.code()), Some(libc::SI_USER));
         assert_eq!(sender(killed), Some(own));
         assert!(!threads::is_foreign_sigstop(killed, petard));
-        ptrace::cont(p, None).unwrap();
+        signals::cont(p, None).unwrap();
         let mut helper = 0;
         let foreign = stop_with(p, || {
             // SAFETY: the helper only makes a raw syscall and exits.
@@ -11414,7 +11555,7 @@ mod attach_signal_edge_tests {
                 | ptrace::Options::PTRACE_O_TRACEVFORK,
         )
         .unwrap();
-        ptrace::cont(p, None).unwrap();
+        signals::cont(p, None).unwrap();
         // In the event stop of the spawn, once the new task exists.
         let deadline = Instant::now() + Duration::from_secs(10);
         while children_of(child).is_empty()
@@ -11537,7 +11678,7 @@ mod attach_signal_edge_tests {
         wait_state(child, 'D');
         let p = Pid::from_raw(child);
         ptrace::attach(p).unwrap();
-        nix::sys::signal::kill(p, Signal::SIGCONT).unwrap();
+        signals::kill(p, Signal::SIGCONT).unwrap();
         assert!(
             !sigstop_pending(child),
             "the SIGCONT discarded the attach SIGSTOP"
