@@ -361,25 +361,93 @@ pub fn parse_cargo_summary(output: &str) -> TestSummary {
     }
 }
 
-/// Drops ANSI escape sequences (CSI such as `ESC[1;31m`, and two-byte `ESC x`), so the
-/// summary parsers still match when the environment forces colour (`CARGO_TERM_COLOR=always`,
-/// `FORCE_COLOR`).
+/// 8-bit CSI, the one-character form of `ESC [`.
+const CSI_8BIT: char = '\u{9b}';
+/// 8-bit String Terminator, the one-character form of `ESC \`.
+const ST_8BIT: char = '\u{9c}';
+
+/// Drops ANSI escape sequences, so the summary parsers still match when the environment
+/// forces colour (`CARGO_TERM_COLOR=always`, `FORCE_COLOR`) or hyperlinks:
+/// - CSI, `ESC [` or 8-bit U+009B: parameter / intermediate bytes, then one final byte.
+/// - OSC, `ESC ]` (such as OSC 8 hyperlinks): everything up to BEL or ST (`ESC \`).
+/// - Charset designation, `ESC (` / `ESC )`, plus the one character after it.
+/// - Any other `ESC` plus a final byte (0x40..=0x7E), such as `ESC M`.
+///
+/// A malformed escape drops only what it already matched: the character that breaks it is
+/// kept, and a newline is never dropped, so a stray ESC cannot join two lines.
 pub fn strip_ansi(s: &str) -> std::borrow::Cow<'_, str> {
-    if !s.contains('\x1b') {
+    if !s.contains(['\x1b', CSI_8BIT]) {
         return std::borrow::Cow::Borrowed(s);
     }
+    let is_final = |c: char| ('\x40'..='\x7e').contains(&c);
     let mut out = String::with_capacity(s.len());
-    let mut chars = s.chars();
+    let mut chars = s.chars().peekable();
     while let Some(c) = chars.next() {
-        if c != '\x1b' {
-            out.push(c);
-            continue;
-        }
-        // CSI: parameter / intermediate bytes, then one final byte in @..~. Any other
-        // escape drops just the byte after ESC.
-        if chars.next() == Some('[') {
-            for c in chars.by_ref() {
-                if ('@'..='~').contains(&c) {
+        let csi = match c {
+            CSI_8BIT => true,
+            '\x1b' => match chars.peek() {
+                Some('[') => {
+                    chars.next();
+                    true
+                }
+                Some(']') => {
+                    chars.next();
+                    // OSC: the payload runs to BEL or ST. A newline ends a malformed one
+                    // early (and is kept).
+                    while let Some(&c) = chars.peek() {
+                        match c {
+                            '\n' => break,
+                            '\x07' | ST_8BIT => {
+                                chars.next();
+                                break;
+                            }
+                            // ST (`ESC \`) ends it. Any other ESC ends a malformed one
+                            // and starts the next escape.
+                            '\x1b' => {
+                                let mut ahead = chars.clone();
+                                ahead.next();
+                                if ahead.peek() == Some(&'\\') {
+                                    chars = ahead;
+                                    chars.next();
+                                }
+                                break;
+                            }
+                            _ => {
+                                chars.next();
+                            }
+                        }
+                    }
+                    false
+                }
+                Some('(' | ')') => {
+                    chars.next();
+                    if chars.peek().is_some_and(|&c| c != '\n' && c != '\x1b') {
+                        chars.next();
+                    }
+                    false
+                }
+                Some(&c) if is_final(c) => {
+                    chars.next();
+                    false
+                }
+                // A lone ESC: drop it and keep whatever follows.
+                _ => false,
+            },
+            _ => {
+                out.push(c);
+                continue;
+            }
+        };
+        if csi {
+            // Parameter (0x30..=0x3F) and intermediate (0x20..=0x2F) bytes, then one final
+            // byte. Anything else ends a malformed sequence and is kept.
+            while let Some(&c) = chars.peek() {
+                if ('\x20'..='\x3f').contains(&c) {
+                    chars.next();
+                } else {
+                    if is_final(c) {
+                        chars.next();
+                    }
                     break;
                 }
             }
@@ -706,6 +774,53 @@ test result: FAILED. 1 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; 
             .as_deref(),
             Some("error[E0425]: cannot find value `x`")
         );
+    }
+
+    #[test]
+    fn strip_ansi_never_joins_lines() {
+        // A lone ESC before a newline keeps the line break (it used to eat the `\n`).
+        let out = "test it::two ... FAILED\x1b\ntest result: FAILED. 0 passed; 1 failed; \
+                   0 ignored\n";
+        let stripped = strip_ansi(out);
+        assert_eq!(
+            stripped,
+            "test it::two ... FAILED\ntest result: FAILED. 0 passed; 1 failed; 0 ignored\n"
+        );
+        assert_eq!(parse_cargo_summary(&stripped).failed, Some(1));
+        assert_eq!(strip_ansi("a\x1b\nb"), "a\nb");
+        assert_eq!(strip_ansi("a\x1b(\nb"), "a\nb");
+        assert_eq!(strip_ansi("a\x1b[1;\nb"), "a\nb");
+        assert_eq!(strip_ansi("a\x1b]8;;url\nb"), "a\nb");
+        // ESC + a final byte (0x40..=0x7E) is one escape; any other byte is kept.
+        assert_eq!(strip_ansi("a\x1bMb\x1b=c\x1b"), "ab=c");
+        assert_eq!(strip_ansi("a\x1b1b"), "a1b");
+        assert_eq!(strip_ansi("a\x1b\x1b[0mb"), "ab");
+        // Charset designation: `ESC (` / `ESC )` and one more character.
+        assert_eq!(strip_ansi("a\x1b(Bb\x1b)0c"), "abc");
+    }
+
+    #[test]
+    fn strip_ansi_drops_osc_and_8bit_csi() {
+        // OSC 8 hyperlinks, terminated by ST (`ESC \`) or BEL.
+        assert_eq!(
+            strip_ansi("see \x1b]8;;https://x.test/a\x1b\\docs\x1b]8;;\x1b\\ here"),
+            "see docs here"
+        );
+        assert_eq!(
+            strip_ansi("\x1b]8;;file:///w/src/lib.rs\x07src/lib.rs\x1b]8;;\x07:3"),
+            "src/lib.rs:3"
+        );
+        assert_eq!(strip_ansi("\x1b]0;title\u{9c}ok"), "ok");
+        // An unterminated OSC ends at the next escape, which is still stripped.
+        assert_eq!(strip_ansi("\x1b]0;title\x1b[31mok\x1b[0m"), "ok");
+        // 8-bit CSI (U+009B).
+        assert_eq!(strip_ansi("\u{9b}31mFAILED\u{9b}0m."), "FAILED.");
+        let out = "test it::two ... \u{9b}31mFAILED\u{9b}0m\n\
+                   test result: \x1b]8;;https://x.test\x1b\\FAILED\x1b]8;;\x1b\\. \
+                   1 passed; 1 failed; 0 ignored\n";
+        let s = parse_cargo_summary(&strip_ansi(out));
+        assert_eq!((s.passed, s.failed), (Some(1), Some(1)));
+        assert_eq!(s.first_failure.as_deref(), Some("it::two"));
     }
 
     #[test]
