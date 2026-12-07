@@ -3493,7 +3493,11 @@ async fn list_threads_reports_blocking_syscalls_in_a_deadlock() {
         "{poller}"
     );
     let wchan = &poller["wchan_before_stop"];
-    assert!(wchan.is_null() || text(wchan).contains("epoll"), "{poller}");
+    // The kernel symbol is `ep_poll` (fs/eventpoll.c); kernels that hide wchan give null.
+    assert!(
+        wchan.is_null() || ["epoll", "ep_poll"].iter().any(|s| text(wchan).contains(s)),
+        "{poller}"
+    );
     let receiver = named("receiver");
     let sc = &receiver["syscall"];
     assert_eq!(sc["name"], "recvfrom", "{receiver}");
@@ -13626,7 +13630,8 @@ async fn watch_and_hw_on_ret(
 }
 
 /// A hardware execute breakpoint on the instruction after a watched store (#607) trips
-/// in the watch's own trap (DR6 names both; the kernel sets RF): one stop per pass that
+/// in the watch's own trap (on Intel DR6 names both and the kernel sets RF; on AMD it
+/// names only the watch and Petard takes the hit and sets RF, #643): one stop per pass that
 /// reports both ids, the lower as `breakpoint_id`, each counting every pass, in either
 /// set order and both stop modes.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

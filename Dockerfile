@@ -1,8 +1,8 @@
 # Copyright 2026 Guzino (https://github.com/guzino)
 # SPDX-License-Identifier: Apache-2.0
 
-# --- build stage (debian + rustup; avoids huge rust:* image pulls) ---
-FROM debian:bookworm-slim AS build
+# --- Rust toolchain stage (debian + rustup; avoids huge rust:* image pulls) ---
+FROM debian:bookworm-slim AS rust-toolchain
 
 RUN apt-get update \
     && apt-get install -y --no-install-recommends \
@@ -26,6 +26,8 @@ RUN curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs \
     && cargo fmt --version \
     && cargo clippy --version
 
+# --- build stage (release petard-control + petard-host) ---
+FROM rust-toolchain AS build
 WORKDIR /src
 COPY Cargo.toml ./
 COPY crates/control/Cargo.toml crates/control/Cargo.toml
@@ -80,10 +82,10 @@ RUN mkdir -p /usr/local/go \
         && /usr/local/go/bin/go version; \
     fi
 
-# --- runtime sandbox ---
+# --- runtime sandbox base (everything but the Petard binaries) ---
 # Root stays read-only at compose time; compilers live in the image.
 # Build artifacts + cargo/npm/pip caches + build tmp go under writable /workspace (T0).
-FROM debian:bookworm-slim
+FROM debian:bookworm-slim AS runtime-base
 
 ARG PETARD_RUST_NATIVE_DEPS=1
 
@@ -113,11 +115,9 @@ RUN apt-get update \
     && rm -rf /var/lib/apt/lists/* \
     && useradd --create-home --uid 1000 --shell /bin/bash petard
 
-COPY --from=build /usr/local/rustup /usr/local/rustup
-COPY --from=build /usr/local/cargo/bin /usr/local/cargo/bin
+COPY --from=rust-toolchain /usr/local/rustup /usr/local/rustup
+COPY --from=rust-toolchain /usr/local/cargo/bin /usr/local/cargo/bin
 COPY --from=go-toolchain /usr/local/go /usr/local/go
-COPY --from=build /usr/local/bin/petard-control /usr/local/bin/petard-control
-COPY --from=build /usr/local/bin/petard-host /usr/local/bin/petard-host
 COPY --from=hello-build /build/hello /usr/local/bin/hello
 COPY --from=hello-build /build/memfixture /usr/local/bin/memfixture
 COPY targets/hello/hello.c /opt/petard/hello.c
@@ -151,3 +151,19 @@ ENV PETARD_BUILD_TIMEOUT_SECS=600
 ENV PETARD_TEST_TIMEOUT_SECS=900
 
 ENTRYPOINT ["/bin/bash", "-c", "mkdir -p /workspace/.cargo /workspace/.petard/tmp && exec /usr/local/bin/petard-entrypoint.sh \"$@\"", "--"]
+
+# --- CI test image (`docker build --target ci`) ---
+# The runtime base plus clang 14 (bookworm's `clang`), so the clang DWARF/type-unit tests
+# run instead of falling back to gcc only. No release build: CI compiles the workspace
+# itself, so source changes do not invalidate this image.
+FROM runtime-base AS ci
+USER root
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends clang \
+    && rm -rf /var/lib/apt/lists/*
+USER petard
+
+# --- runtime sandbox (default target) ---
+FROM runtime-base
+COPY --from=build /usr/local/bin/petard-control /usr/local/bin/petard-control
+COPY --from=build /usr/local/bin/petard-host /usr/local/bin/petard-host

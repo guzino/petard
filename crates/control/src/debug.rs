@@ -7472,8 +7472,20 @@ impl DebugSession {
                     // The same trap names the hardware execute breakpoint on the next
                     // instruction (#607): the kernel set RF, so it never traps there by
                     // itself. Take its hit (and an int3 site's there) with this stop.
+                    // AMD does not name it (#643): take it all the same and set RF.
+                    let step = sigtrap_cause(si.map(|si| si.code()), dr6_bs) == TrapCause::Step;
                     if let Some(at) = stop_pc {
-                        if let Some((id, _)) = self.take_hw_exec_hit(dr6, Some(at)) {
+                        let hit = self
+                            .take_hw_exec_hit(dr6, Some(at))
+                            .map(|(id, _)| id)
+                            .or_else(|| {
+                                if step {
+                                    None
+                                } else {
+                                    self.take_unflagged_hw_exec(tp, at)
+                                }
+                            });
+                        if let Some(id) = hit {
                             exec_hits.push(id);
                             exec_hits
                                 .extend(self.merge_software_site(tp, at)?.into_iter().flatten());
@@ -7673,6 +7685,31 @@ impl DebugSession {
         let bp = slot.breakpoints.get_mut(&bp)?;
         bp.hit_count += 1;
         Some((bp.id, bp.addr))
+    }
+
+    /// A data watchpoint trap (not a single-step) of `tp` stopped with RIP on `at`, an
+    /// enabled hardware execute breakpoint there, and DR6 does not name it (#643). Intel
+    /// reports the instruction breakpoint of the next instruction in the same #DB, and
+    /// the kernel then sets RF; AMD reports only the data breakpoint, so the execute
+    /// breakpoint would fault on the next resume, a second stop for the same trip. Take
+    /// its hit now (the lowest id there, as `take_hw_exec_hit`) and set RF, as the
+    /// kernel would have: the instruction then runs once without tripping it.
+    fn take_unflagged_hw_exec(&mut self, tp: Pid, at: u64) -> Option<u64> {
+        let slot = self.active_slot_mut().ok()?;
+        let id = slot.hw_exec_ids_at(at).into_iter().next()?;
+        let mut regs = get_user_regs(tp).ok()?;
+        let flags = regs.get("eflags").and_then(Value::as_u64)?;
+        if flags & EFLAGS_RF == 0 {
+            regs["eflags"] = serde_json::json!(flags | EFLAGS_RF);
+            if let Err(e) = set_user_regs(tp, &regs) {
+                // Without RF the breakpoint fires on resume: leave that stop to count it.
+                tracing::warn!(tid = tp.as_raw(), at, "watch trap: could not set RF: {e:#}");
+                return None;
+            }
+        }
+        let slot = self.active_slot_mut().ok()?;
+        slot.breakpoints.get_mut(&id)?.hit_count += 1;
+        Some(id)
     }
 }
 
