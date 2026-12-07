@@ -4102,6 +4102,28 @@ int main(int argc, char **) {
         assert!(!settled(&meta, now + std::time::Duration::from_secs(3)));
     }
 
+    /// A DWARF 2 member location block is read only when it is a lone
+    /// `DW_OP_plus_uconst` (#638).
+    #[test]
+    fn member_location_blocks_are_a_lone_plus_uconst() {
+        let encoding = gimli::Encoding {
+            address_size: 8,
+            format: gimli::Format::Dwarf32,
+            version: 2,
+        };
+        let read = |bytes: &[u8]| {
+            lone_plus_uconst(
+                gimli::EndianSlice::new(bytes, gimli::RunTimeEndian::Little),
+                encoding,
+            )
+        };
+        assert_eq!(read(&[0x23, 0x10]), Some(16));
+        assert_eq!(read(&[0x23, 0x80, 0x01]), Some(128));
+        assert_eq!(read(&[0x23, 0x10, 0x06]), None, "plus_uconst then deref");
+        assert_eq!(read(&[0x10, 0x05]), None, "constu");
+        assert_eq!(read(&[]), None);
+    }
+
     /// Each timestamp gets its own margin: on vfat (2 s mtime, 10 ms ctime) the
     /// whole-second mtime keeps the file unsettled for 2 s even though the ctime has
     /// nanoseconds (#633).
@@ -4262,7 +4284,7 @@ int main(int argc, char **) {
             assert_eq!((name.as_str(), size), ("Outer", Some(56)), "{run}");
             let got: Vec<(&str, u64)> = members
                 .iter()
-                .map(|m| (m.name.as_str(), m.offset))
+                .map(|m| (m.name.as_str(), m.offset.unwrap()))
                 .collect();
             assert_eq!(
                 got,
@@ -4395,7 +4417,9 @@ struct __attribute__((packed)) Straddle {
   unsigned x : 20; unsigned y : 20;                 // y straddles x's int
   int z : 7; long long q : 33;
 };
-BF g_bf; Straddle g_st;
+enum E { E0, E15 = 15 }; enum E8 : unsigned char { G0 };
+struct T2 { char pad; E e : 3; E f : 4; E8 g : 3; };    // enums past a char
+BF g_bf; Straddle g_st; T2 g_t2;
 template <class T, class F> void pos(const char *ty, const char *name, F set) {
   T t; memset(&t, 0, sizeof t); set(t);
   unsigned char *p = (unsigned char *)&t; int lo = -1, hi = -1;
@@ -4407,17 +4431,28 @@ template <class T, class F> void pos(const char *ty, const char *name, F set) {
 int main() {
   P(BF, a); P(BF, b); P(BF, c); P(BF, s); P(BF, after); P(BF, sc); P(BF, wide); P(BF, rest);
   P(Straddle, x); P(Straddle, y); P(Straddle, z); P(Straddle, q);
+  pos<T2>("T2", "e", [](T2 &t) { t.e = (E)7; });
+  pos<T2>("T2", "f", [](T2 &t) { t.f = (E)15; });
+  pos<T2>("T2", "g", [](T2 &t) { t.g = (E8)7; });
+  printf("T2 pad 0 8
+T2 size %d 0
+", (int)sizeof(T2));
   printf("BF ch %d 8\nStraddle ch %d 8\n", (int)offsetof(BF, ch) * 8, (int)offsetof(Straddle, ch) * 8);
   printf("BF size %d 0\nStraddle size %d 0\n", (int)sizeof(BF), (int)sizeof(Straddle));
   return 0;
 }
 "#;
-        let mut runs = vec![("g++", "-gdwarf-4"), ("g++", "-gdwarf-5")];
+        let mut runs = vec![
+            ("g++", "-gdwarf-2"),
+            ("g++", "-gdwarf-4"),
+            ("g++", "-gdwarf-5"),
+        ];
         if std::process::Command::new("clang++")
             .arg("--version")
             .output()
             .is_ok_and(|o| o.status.success())
         {
+            runs.push(("clang++", "-gdwarf-2"));
             runs.push(("clang++", "-gdwarf-4"));
             runs.push(("clang++", "-gdwarf-5"));
         }
@@ -4453,6 +4488,7 @@ int main() {
                     &["a", "b", "c", "s", "ch", "after", "sc", "wide", "rest"][..],
                 ),
                 ("Straddle", &["ch", "x", "y", "z", "q"][..]),
+                ("T2", &["pad", "e", "f", "g"][..]),
             ] {
                 let (_, size, members) = type_layout(path, ty, 0).unwrap();
                 let key = |f: &str| (ty.to_string(), f.to_string());
@@ -4462,12 +4498,15 @@ int main() {
                 for m in &members {
                     let (lo, bits) = truth[&key(&m.name)];
                     let at = format!("{run} {ty}.{}: {m:?}", m.name);
-                    assert_eq!(m.offset, lo / 8, "{at}");
-                    if m.name == "ch" {
+                    assert_eq!(m.offset, Some(lo / 8), "{at}");
+                    if ["ch", "pad"].contains(&m.name.as_str()) {
                         assert_eq!((m.bit_size, m.bit_offset), (None, None), "{at}");
                         continue;
                     }
                     assert_eq!((m.bit_size, m.bit_offset), (Some(bits), Some(lo)), "{at}");
+                    if ty == "T2" {
+                        continue; // enums: their encoding is not under test
+                    }
                     let signed = ["s", "sc", "wide", "rest", "z", "q"].contains(&m.name.as_str());
                     let kind = if signed {
                         ScalarKind::Signed
@@ -4483,7 +4522,7 @@ int main() {
             let (lo, bits) = truth[&("Straddle".to_string(), "y".to_string())];
             assert_eq!(
                 (y.offset, y.bit_offset, y.bit_size),
-                (8 + lo / 8, Some(64 + lo), Some(bits)),
+                (Some(8 + lo / 8), Some(64 + lo), Some(bits)),
                 "{run}: {wrapped:?}"
             );
         }
@@ -4510,7 +4549,9 @@ int main() {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Member {
     pub name: String,
-    pub offset: u64,
+    /// Bytes from the start of the outermost struct; `None` when DWARF placed the member
+    /// with a location expression Petard does not evaluate.
+    pub offset: Option<u64>,
     pub size: Option<u64>,
     pub type_name: String,
     pub bit_size: Option<u64>,
@@ -4664,7 +4705,7 @@ fn find_type_layout_in<'a>(
             .and_then(|v| v.udata_value());
         let resolved = die_name(dwarf, u, &die).unwrap_or_else(|| name.to_string());
         let mut members = Vec::new();
-        collect_members(dwarf, u, offset, "", 0, depth, &mut members)?;
+        collect_members(dwarf, u, offset, "", Some(0), depth, &mut members)?;
         return Ok(Some((resolved, size, members)));
     }
     Ok(None)
@@ -4701,6 +4742,31 @@ fn layout_target<'a>(
 
 type Reader<'a> = gimli::EndianSlice<'a, gimli::RunTimeEndian>;
 
+/// `DW_AT_data_member_location` of `m` in bytes: a constant, or the block holding a lone
+/// `DW_OP_plus_uconst N` that gcc and clang write at DWARF 2 (#638). An absent location
+/// (union members, DWARF 5 bitfields) is 0; any other expression is unknown (`None`).
+fn member_location(
+    m: &gimli::DebuggingInformationEntry<Reader<'_>>,
+    encoding: gimli::Encoding,
+) -> Option<u64> {
+    let Some(attr) = m.attr(gimli::DW_AT_data_member_location) else {
+        return Some(0);
+    };
+    match attr.value() {
+        gimli::AttributeValue::Exprloc(expr) => lone_plus_uconst(expr.0, encoding),
+        gimli::AttributeValue::Block(block) => lone_plus_uconst(block, encoding),
+        v => v.udata_value(),
+    }
+}
+
+/// `N` when `ops` is exactly `DW_OP_plus_uconst N`.
+fn lone_plus_uconst(mut ops: Reader<'_>, encoding: gimli::Encoding) -> Option<u64> {
+    match gimli::Operation::parse(&mut ops, encoding).ok()? {
+        gimli::Operation::PlusConstant { value } if ops.is_empty() => Some(value),
+        _ => None,
+    }
+}
+
 /// The bit offset of a `bits`-wide bitfield member from the start of its struct (#633):
 /// `DW_AT_data_bit_offset` (DWARF 5 gcc), or the DWARF 2/3 `DW_AT_bit_offset` that gcc's
 /// DWARF 4 and clang (tuned for gdb) still write. That one counts from the most
@@ -4708,12 +4774,18 @@ type Reader<'a> = gimli::EndianSlice<'a, gimli::RunTimeEndian>;
 /// `type_size`) at `location`, so on a little-endian target the field starts
 /// `storage bits - bit_offset - bits` above the unit. It is negative for a field
 /// straddling the unit's end (packed structs), which still gives the right position.
+/// `None` when the unit's `location` is unknown, and on a big-endian target, whose bit
+/// numbering this does not model.
 fn data_bit_offset(
     m: &gimli::DebuggingInformationEntry<Reader<'_>>,
+    little_endian: bool,
     location: Option<u64>,
     type_size: Option<u64>,
     bits: u64,
 ) -> Option<u64> {
+    if !little_endian {
+        return None;
+    }
     if let Some(at) = m
         .attr_value(gimli::DW_AT_data_bit_offset)
         .and_then(|v| v.udata_value())
@@ -4740,14 +4812,14 @@ fn data_bit_offset(
         A::Data8(v) => v as i64,
         _ => return None,
     };
-    let at = i128::from(location.unwrap_or(0)) * 8 + i128::from(storage) * 8
+    let at = i128::from(location?) * 8 + i128::from(storage) * 8
         - i128::from(from_msb)
         - i128::from(bits);
     u64::try_from(at).ok()
 }
 
 /// Members of the struct/union at `offset`, named `prefix` + name and placed `base` bytes
-/// into the outermost struct; nested aggregates are expanded `depth` more levels. Member
+/// into the outermost struct (`None`: unknown); nested aggregates are expanded `depth` more levels. Member
 /// types are followed into other units and type units (`DW_FORM_ref_sig8`, gcc's DWARF 4
 /// with -fdebug-types-section).
 fn collect_members<'a>(
@@ -4755,10 +4827,12 @@ fn collect_members<'a>(
     unit: &gimli::Unit<Reader<'a>>,
     offset: gimli::UnitOffset,
     prefix: &str,
-    base: u64,
+    base: Option<u64>,
     depth: usize,
     out: &mut Vec<Member>,
 ) -> Result<()> {
+    use gimli::Reader as _;
+    let little_endian = dwarf.debug_info.reader().endian() == gimli::RunTimeEndian::Little;
     let mut tree = unit.entries_tree(Some(offset))?;
     let root = tree.root()?;
     let mut children = root.children();
@@ -4767,9 +4841,7 @@ fn collect_members<'a>(
         if m.tag() != gimli::DW_TAG_member {
             continue;
         }
-        let location = m
-            .attr_value(gimli::DW_AT_data_member_location)
-            .and_then(|v| v.udata_value());
+        let location = member_location(m, unit.encoding());
         let type_ref = m
             .attr_value(gimli::DW_AT_type)
             .and_then(|v| resolve_ref(dwarf, unit, v));
@@ -4785,9 +4857,11 @@ fn collect_members<'a>(
         let bit_size = m
             .attr_value(gimli::DW_AT_bit_size)
             .and_then(|v| v.udata_value());
-        let bit_offset = bit_size.and_then(|bits| data_bit_offset(m, location, msize, bits));
+        let bit_offset =
+            bit_size.and_then(|bits| data_bit_offset(m, little_endian, location, msize, bits));
         // A bitfield sits at the byte holding its first bit, whichever DWARF placed it.
-        let rel = bit_offset.map(|b| b / 8).or(location).unwrap_or(0);
+        let rel = bit_offset.map(|b| b / 8).or(location);
+        let at = base.zip(rel).map(|(b, r)| b + r);
         let nested = type_ref
             .filter(|_| bit_size.is_none())
             .and_then(|(other, o)| match other {
@@ -4801,30 +4875,22 @@ fn collect_members<'a>(
         // An anonymous struct/union: C reads its fields as the outer struct's own.
         if own.is_none() {
             if let Some((u, inner)) = nested {
-                collect_members(dwarf, u, inner, prefix, base + rel, depth, out)?;
+                collect_members(dwarf, u, inner, prefix, at, depth, out)?;
                 continue;
             }
         }
         let name = format!("{prefix}{}", own.as_deref().unwrap_or("<anon>"));
         out.push(Member {
             name: name.clone(),
-            offset: base + rel,
+            offset: at,
             size: msize,
             type_name,
             bit_size,
-            bit_offset: bit_offset.map(|b| b + base * 8),
+            bit_offset: bit_offset.zip(base).map(|(b, base)| b + base * 8),
             kind,
         });
         if let (Some((u, inner)), true) = (nested, depth > 0) {
-            collect_members(
-                dwarf,
-                u,
-                inner,
-                &format!("{name}."),
-                base + rel,
-                depth - 1,
-                out,
-            )?;
+            collect_members(dwarf, u, inner, &format!("{name}."), at, depth - 1, out)?;
         }
     }
     Ok(())
