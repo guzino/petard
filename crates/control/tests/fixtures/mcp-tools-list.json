@@ -123,7 +123,7 @@
       "name": "continue"
     },
     {
-      "description": "Single-step one instruction. signal: as for continue. stop_reason carries events like continue.",
+      "description": "Single-step one instruction. stop_reason kind=step (signal SIGTRAP, siginfo of the step's trap) unless the step met a breakpoint, watchpoint, signal or exit. signal: as for continue. stop_reason carries events like continue.",
       "inputSchema": {
         "properties": {
           "signal": {
@@ -157,7 +157,7 @@
             "type": "boolean"
           },
           "signals": {
-            "description": "Signal names (\"SIGALRM\", \"PIPE\") to change; all are checked before any is changed.",
+            "description": "Signal names (\"SIGALRM\", \"PIPE\"; real-time: \"SIGRTMIN+2\", \"SIGRTMAX-1\", \"SIG40\") to change; all are checked before any is changed.",
             "items": {
               "type": "string"
             },
@@ -177,7 +177,7 @@
       "inputSchema": {
         "properties": {
           "signal": {
-            "description": "Signal name (\"SIGUSR1\", \"TERM\").",
+            "description": "Signal name (\"SIGUSR1\", \"TERM\"; real-time: \"SIGRTMIN+2\").",
             "type": "string"
           },
           "tid": {
