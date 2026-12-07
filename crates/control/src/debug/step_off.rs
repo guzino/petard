@@ -1,0 +1,573 @@
+// Copyright 2026 Guzino (https://github.com/guzino)
+// SPDX-License-Identifier: Apache-2.0
+
+//! Stepping a thread off a planted breakpoint before resuming, with
+//! signals blocked, re-queued or reported as they arrive.
+
+use super::*;
+
+impl DebugSession {
+    /// True while a vfork child shares the target's memory: software breakpoints are
+    /// lifted and must not be planted until `end_vfork`, or the child runs into them.
+    pub(super) fn int3_lifted(&self) -> bool {
+        self.active_slot()
+            .map(TargetSlot::int3_lifted)
+            .unwrap_or(false)
+    }
+
+    pub(super) fn apply_all_breakpoints(&self) -> Result<()> {
+        let slot = self.active_slot()?;
+        let via = slot.mem_task();
+        let lifted = slot.int3_lifted();
+        for bp in slot.breakpoints.values() {
+            if bp.enabled && !lifted && matches!(bp.kind, BreakpointKind::Software) {
+                write_proc_mem(via, bp.addr, &[0xCCu8])?;
+            }
+        }
+        // DR slots are per thread.
+        install_hw_all(via, slot)?;
+        for tid in slot.tasks.tids() {
+            if tid != via.as_raw() {
+                let _ = install_hw_all(Pid::from_raw(tid), slot);
+            }
+        }
+        Ok(())
+    }
+
+    /// Plant every software breakpoint before `tid` is single-stepped, except the one
+    /// under its RIP, whose instruction the step runs. A thread at its syscall-entry stop
+    /// (#636) runs the call, not the instruction at RIP (the one after the `syscall`):
+    /// the step ends before it, so a breakpoint there is planted too, and the step lands
+    /// on it as a hit instead of the next `continue` reporting it.
+    pub(super) fn apply_breakpoints_except_rip(&self, tid: Pid) -> Result<()> {
+        let regs = get_user_regs(tid)?;
+        let rip = regs.get("rip").and_then(|v| v.as_u64()).unwrap_or(u64::MAX);
+        let rip = if at_syscall_entry_stop(tid.as_raw()) {
+            u64::MAX
+        } else {
+            rip
+        };
+        let slot = self.active_slot()?;
+        let via = slot.mem_task();
+        for bp in slot.breakpoints.values() {
+            if !bp.enabled || !matches!(bp.kind, BreakpointKind::Software) {
+                continue;
+            }
+            let original = bp.original.unwrap_or(0x90);
+            if bp.addr == rip {
+                write_proc_mem(via, bp.addr, &[original])?;
+            } else if !slot.int3_lifted() {
+                write_proc_mem(via, bp.addr, &[0xCCu8])?;
+            }
+        }
+        Ok(())
+    }
+
+    /// If a soft-BP was just hit (original restored, RIP on site), single-step
+    /// one instruction then re-plant 0xCC so a following CONT does not re-trap.
+    /// Returns a stop to report instead of resuming: the instruction faulted, or the
+    /// process ended during the step.
+    pub(super) fn step_past_pending_rearm(&mut self) -> Result<Option<StopReason>> {
+        let (bp_id, tid) = {
+            let slot = self.active_slot_mut()?;
+            match slot.pending_rearm.take() {
+                Some(p) => p,
+                None => return Ok(None),
+            }
+        };
+        let pid = self.require_live_pid()?;
+        let (addr, original) = {
+            let slot = self.active_slot()?;
+            let bp = slot
+                .breakpoints
+                .get(&bp_id)
+                .ok_or_else(|| anyhow!("pending_rearm id {bp_id} missing"))?;
+            let original = bp
+                .original
+                .ok_or_else(|| anyhow!("pending_rearm id {bp_id} is not a software breakpoint"))?;
+            (bp.addr, original)
+        };
+        let via = self.active_slot()?.mem_task();
+        write_proc_mem(via, addr, &[original]).map_err(|e| self.escalate_gone(e))?;
+        if !self.active_slot()?.tasks.contains(tid) {
+            // The thread that hit it is gone; just re-plant.
+            if !self.int3_lifted() {
+                write_proc_mem(via, addr, &[0xCCu8]).map_err(|e| self.escalate_gone(e))?;
+            }
+            return Ok(None);
+        }
+        // A signal queued for the thread is taken on this step, before the instruction
+        // runs. The step-off must still run that instruction before int3 goes back in:
+        // re-arming with RIP on `addr` makes the thread (or a handler returning there)
+        // hit the same breakpoint again. So nothing is injected into the step-off;
+        // a signal that stops it before the instruction ran is held (sent signals: this
+        // `continue` reports it, the way `stop_other_tasks` holds one) or kept for the
+        // next resume (pass-through signals), and the step is retried.
+        // The exception is a fault this step-off already reported: it belongs to the
+        // instruction, so it is delivered on this step.
+        let tgid = pid.as_raw();
+        let mut later = self
+            .active_slot_mut()?
+            .tasks
+            .get_mut(tid)
+            .and_then(|t| match t.deliver {
+                Some(d) if threads::is_fault(d) => {
+                    // Delivered into a handler, the fault ends this step at the handler's
+                    // entry, a ptrace notification: a resume from there injects nothing.
+                    // A signal stop held since that step-off would be delivered from
+                    // there, and lost (#622): queue it to the thread again with its
+                    // siginfo instead, to be taken (and reported) from a stop of its own.
+                    requeue_held_signal(tgid, tid, t);
+                    None
+                }
+                _ => t.deliver.take(),
+            });
+        // The siginfo `later` was taken with, when a retry took it: injected from the
+        // step's SIGTRAP stop it would otherwise read as the tracer's SI_USER, its
+        // sender and `sigqueue` value lost (#636).
+        let mut later_si: Option<SigInfo> = None;
+        let policy = self.active_slot()?.signal_policy.clone();
+        let petard_pid = self.active_slot()?.tasks.petard_pid;
+        let siginfo_of = |tid: i32| {
+            ptrace::getsiginfo(Pid::from_raw(tid))
+                .ok()
+                .map(SigInfo::from)
+        };
+        // Further signals the retries took, queued to the thread again once the
+        // instruction has run: one resume injects only `later` (#561).
+        let mut requeue: Vec<(Signal, Option<SigInfo>)> = Vec::new();
+        let syscall = self.syscall_insn_at(addr);
+        let how = if syscall {
+            StepHow::ToSyscallEntry
+        } else {
+            StepHow::Insn
+        };
+        // A system call instruction's first attempt is blocked too (#636): what it would
+        // take is handed back to the kernel anyway (below), and taken off the queue and
+        // queued again it would go behind the signals sent after it, so two real-time
+        // signals of one number would be delivered out of their order.
+        let (mut end, mut watch_hit) = if syscall {
+            self.step_off_blocked(tid, addr, how)?
+        } else {
+            self.step_off_once(tid, addr, how)?
+        };
+        // Each retry without a block takes one pending signal off the thread. The other
+        // threads are stopped, but kernel timers (`setitimer`, `timer_create`) and other
+        // processes can keep sending, so the pending set need not shrink: a 35 µs
+        // ITIMER_REAL refills it faster than a step round trip (#622). So the retries
+        // block every signal the instruction cannot raise itself (`step_off_block_mask`)
+        // for their step: whatever arrives stays pending, in the kernel with its own
+        // siginfo, and is taken on the next resume, after the instruction, as the thread
+        // would have taken it a moment later anyway. The instruction then runs on the
+        // first retry, unless it faults (`report_step_off_fault` keeps the original byte
+        // and the re-arm pending) or a SIGSTOP (which no mask blocks) comes first.
+        //
+        // A system call instruction (`syscall`, `sysenter`, `int 0x80`) is stepped off
+        // only up to its syscall-entry stop (PTRACE_SYSCALL), its retries blocked the
+        // same way (#631). The step-off must not wait inside the call: a blocking `read`
+        // would hold `continue` (and, the other threads being stopped, the whole
+        // process) until it returns, for ever if a stopped thread was to end it.
+        // Stepped whole, a blocked signal could not interrupt the call either (an
+        // `alarm` timeout on a blocking `read` would hang it) and the mask restore
+        // would undo an `rt_sigprocmask` it made; unblocked, a storm keeps it from ever
+        // entering. At the entry stop the call has not run yet: the thread's own mask
+        // goes back first, so the call runs under it, and what is pending interrupts it
+        // (EINTR, or a restart) or is taken when it returns, as a signal arriving just
+        // after entry would be. The signal the first attempt took is not held or kept
+        // for later: it is injected into the blocked retry, which makes the kernel
+        // queue it again with its own siginfo (sender, code, value; `ptrace_signal`
+        // requeues a blocked signal) to be taken (and reported) from a stop of its own
+        // after entry. It is still delivered once.
+        for _ in 0..64 {
+            let StepEnd::Stopped(stepped, status @ WaitStatus::Stopped(_, sig)) = end else {
+                break;
+            };
+            if stepped != tid {
+                break;
+            }
+            // The step's own trap ends it; a SIGTRAP the program sent (#489) is a sent
+            // signal like any other.
+            let si = siginfo_of(tid);
+            if sig == Signal::SIGTRAP && !siginfo::is_sent_trap(si) {
+                break;
+            }
+            // Retry only while the instruction has not run. A signal the instruction
+            // raised itself (`syscall` doing `kill`) stops the thread past `addr`.
+            let rip = get_user_regs(Pid::from_raw(tid))
+                .ok()
+                .and_then(|r| r.get("rip").and_then(|v| v.as_u64()));
+            if rip != Some(addr) {
+                break;
+            }
+            let Some(t) = self.active_slot_mut()?.tasks.get_mut(tid) else {
+                break;
+            };
+            let report = threads::report_during_step_off(sig, si, &policy);
+            let passed = !policy.stops(sig) && policy.passes(sig) && !threads::is_fault(sig);
+            let blockable = syscall_step_block_mask() & sig.mask_bit() != 0;
+            if sig == Signal::SIGSTOP {
+                // Never delivered: a SIGSTOP of Petard's own was absorbed by the step. One
+                // someone else sent (#622) is held, to be reported and kept by `detach`
+                // as #614 keeps one, and the step goes on; a second one while another
+                // stop is held goes back to the thread with its sender, still foreign.
+                if !threads::is_foreign_sigstop(si, petard_pid) {
+                    break;
+                }
+                if t.held.is_none() {
+                    t.hold(status);
+                } else {
+                    requeue.push((sig, si));
+                }
+            } else if syscall && blockable && (report || passed) {
+                // Back to the kernel with its siginfo (see above): this stop is its
+                // delivery stop, so the injection keeps that siginfo.
+                t.deliver = Some(sig);
+            } else if syscall && threads::is_fault(sig) && siginfo::is_sent(si) {
+                // A SIGSEGV / SIGBUS (...) another process sent (#636) is not the fault
+                // of the instruction, which has not run. Delivered here, into a handler,
+                // it would end the step-off at the handler's first system call (its
+                // `rt_sigreturn`), and the handler's return would run into int3 again:
+                // the hit reported twice for one execution. It goes back to the kernel
+                // like the signals above, blocked for the retry only
+                // (`step_off_blocked`): up to the syscall-entry stop the instruction
+                // raises no fault, so the block cannot turn one of its own into a reset
+                // of the handler. It is taken (and reported) once the call returns.
+                t.deliver = Some(sig);
+            } else if report && t.held.is_none() {
+                t.hold(status);
+            } else if !policy.stops(sig) && !policy.passes(sig) && !threads::is_fault(sig) {
+                // Dropped (`pass: false`), as a `continue` drops it.
+            } else if report || (!policy.stops(sig) && !threads::is_fault(sig)) {
+                // A pass-through signal, or a second one to report while the first is
+                // held. Stopping the retries here would re-arm int3 under the thread,
+                // still on `addr`: the next resume would report this hit again (#561).
+                // The first pass-through one is delivered on the next resume; the rest
+                // go back to the thread. Each was sent anew after the one before was
+                // taken, so a repeat is a send of its own.
+                if !policy.stops(sig) && later.is_none() {
+                    later = Some(sig);
+                    later_si = si;
+                } else {
+                    requeue.push((sig, si));
+                }
+            } else {
+                // A fault from the instruction itself would recur on every retry.
+                break;
+            }
+            (end, watch_hit) = self.step_off_blocked(tid, addr, how)?;
+        }
+        // A resume from a syscall stop cannot inject a signal with its siginfo (the
+        // kernel sends it anew as SI_KERNEL): one still kept is queued again instead.
+        if matches!(end, StepEnd::Stopped(_, WaitStatus::PtraceSyscall(_))) {
+            if let Some(sig) = later.take() {
+                requeue.push((sig, later_si.take()));
+            }
+        }
+        for (sig, si) in requeue {
+            requeue_signal_with(tgid, tid, sig, si);
+        }
+        let status = match end {
+            // A worker's exec (#541): the old image went with the breakpoint, which
+            // `rebind_breakpoints_at_exec` planted again in the new one if it could. The
+            // leader, current now, stopped one instruction into the new image.
+            StepEnd::Stopped(stepped, _) if stepped != tid => return Ok(None),
+            StepEnd::Stopped(_, status) => status,
+            StepEnd::LeaderExited => {
+                self.note_lone_exit(tid);
+                WaitStatus::StillAlive
+            }
+            other => return self.step_end_reason(pid, other),
+        };
+        match status {
+            WaitStatus::Exited(..) | WaitStatus::Signaled(..) => {
+                if self.group_dying_after(tid, status) {
+                    return Ok(Some(self.reap_dying_group(pid, status)));
+                }
+                self.note_lone_exit(tid);
+            }
+            WaitStatus::Stopped(_, sig) if threads::is_fault(sig) => {
+                return self.report_step_off_fault(bp_id, tid, addr, later, later_si, status);
+            }
+            WaitStatus::Stopped(_, sig) => {
+                // A signal raised by the stepped instruction itself: a sent one is
+                // reported, anything else is delivered on resume.
+                let si = siginfo_of(tid);
+                let petard_pid = self.active_slot()?.tasks.petard_pid;
+                if let Some(t) = self.active_slot_mut()?.tasks.get_mut(tid) {
+                    // A SIGSTOP someone else sent is reported too (#614), not lost.
+                    let report = threads::report_during_step_off(sig, si, &policy)
+                        || threads::is_foreign_sigstop(si, petard_pid);
+                    if report && t.held.is_none() {
+                        t.hold(status);
+                    } else if let Some(d) =
+                        threads::deliverable(sig, si).filter(|&d| policy.passes(d))
+                    {
+                        // One resume injects one signal: an earlier pass-through one
+                        // is queued to the thread again rather than lost (#617).
+                        if let Some(prev) = later.replace(d).filter(|&p| p != d) {
+                            requeue_signal_with(pid.as_raw(), tid, prev, later_si);
+                        }
+                        later_si = si;
+                    }
+                }
+            }
+            _ => {}
+        }
+        if let Some(d) = later {
+            if let Some(t) = self.active_slot_mut()?.tasks.get_mut(tid) {
+                t.deliver = Some(d);
+                // The resume's `restore_siginfo` puts it back.
+                if let Some(si) = later_si.filter(|si| si.signo() == d.as_i32()) {
+                    t.siginfo = Some(si);
+                }
+            }
+        }
+        // The step ended in an exit stop to report (#490): `exit_group`, the delivered
+        // fatal fault, or the thread's own exit. The other threads may be on their way
+        // out of their stops, so re-plant through the stepped thread, the one task
+        // known to be stopped, and report the exit stop instead of resuming past it.
+        let exit_stop = matches!(
+            status,
+            WaitStatus::PtraceEvent(_, _, libc::PTRACE_EVENT_EXIT)
+        );
+        let via = if exit_stop {
+            Pid::from_raw(tid)
+        } else {
+            self.active_slot()?.mem_task()
+        };
+        if let Ok(slot) = self.active_slot_mut() {
+            let lifted = slot.int3_lifted();
+            if let Some(bp) = slot.breakpoints.get_mut(&bp_id) {
+                bp.enabled = true;
+                // A thread that ran `exit_group` took the whole process with it.
+                if !lifted {
+                    if let Err(e) = write_proc_mem(via, bp.addr, &[0xCCu8]) {
+                        if exit_stop {
+                            tracing::warn!(addr = bp.addr, "re-plant at an exit stop: {e:#}");
+                        } else if is_esrch_anyhow(&e) {
+                            return Ok(Some(self.reap_dying_group(pid, status)));
+                        } else {
+                            return Err(self.escalate_gone(e));
+                        }
+                    }
+                }
+            }
+        }
+        self.sync_ir_breakpoints();
+        // The stepped instruction met a data watchpoint's condition (#598): that is the
+        // stop to report, in place of the resume. The step-off is complete and int3 is
+        // back, so the next resume runs on normally.
+        if exit_stop || watch_hit {
+            return self.report_task_stop(tid, status).map(Some);
+        }
+        Ok(None)
+    }
+
+    /// One step of `tid` over the original instruction restored at `addr` (a step-off).
+    /// A hardware execute breakpoint on `addr` fires before that instruction runs: the
+    /// step would end in its SIGTRAP (DR6 B<n> without BS) with RIP still on `addr`, and
+    /// int3 would go back under the thread (#578). Its DR7 enable bits are masked on
+    /// `tid` for the step; that trip was already reported (or merged into this stop).
+    ///
+    /// The step's own trap is consumed here, so its DR6 is too (#598): left set, a B<n>
+    /// bit would classify the next int3 trap (which does not touch DR6) as that slot's
+    /// stop. DR6 is cleared, except when the stepped instruction tripped an enabled data
+    /// watchpoint: then only that slot's bits are kept, and the second value is true,
+    /// for `report_task_stop` to report that hit.
+    fn step_off_once(&mut self, tid: i32, addr: u64, how: StepHow) -> Result<(StepEnd, bool)> {
+        let end = self.step_off_masked(tid, addr, how)?;
+        let watch_hit = match &end {
+            StepEnd::Stopped(stepped, WaitStatus::Stopped(_, sig)) if *stepped == tid => {
+                let tp = Pid::from_raw(tid);
+                let watch = self.active_slot().map_or(0, TargetSlot::watch_dr6_bits);
+                match peek_debug_reg(tp, 6) {
+                    Ok(dr6) => {
+                        let mut keep = if *sig == Signal::SIGTRAP {
+                            dr6 & watch
+                        } else {
+                            0
+                        };
+                        // With the watch hit, an execute breakpoint where the step
+                        // ended, should the trap name it too: the kernel then set RF,
+                        // so this is its only trip (#607).
+                        if keep != 0 {
+                            let rip = get_user_regs(tp)
+                                .ok()
+                                .and_then(|r| r.get("rip").and_then(Value::as_u64));
+                            let exec = rip.map_or(0, |rip| {
+                                self.active_slot().map_or(0, |s| s.hw_exec_dr6_bits_at(rip))
+                            });
+                            keep |= dr6 & exec;
+                        }
+                        if dr6 & (DR6_B0_B3 | DR6_BS) != keep {
+                            let _ = poke_debug_reg(tp, 6, keep);
+                        }
+                        keep != 0
+                    }
+                    Err(_) => false,
+                }
+            }
+            _ => false,
+        };
+        Ok((end, watch_hit))
+    }
+
+    /// `step_off_once` with every signal in `step_off_block_mask` blocked on `tid` for
+    /// the step, its own mask put back as soon as it stops (#622). Unblocked if the
+    /// mask cannot be read or set. To a syscall-entry stop, SIGTRAP and SIGSYS are
+    /// blocked too (`syscall_step_block_mask`).
+    fn step_off_blocked(&mut self, tid: i32, addr: u64, how: StepHow) -> Result<(StepEnd, bool)> {
+        let Ok(mask) = sigmask_of(tid) else {
+            return self.step_off_once(tid, addr, how);
+        };
+        let block = match how {
+            StepHow::Insn => step_off_block_mask(),
+            // A sent fault injected into this retry from its own delivery stop (#636) is
+            // blocked for it too, to be queued again with its siginfo. A fault of the
+            // instruction's own never is: blocked, it would reset the handler.
+            StepHow::ToSyscallEntry => {
+                let sent = |d: Signal| {
+                    let si = ptrace::getsiginfo(Pid::from_raw(tid))
+                        .ok()
+                        .map(SigInfo::from);
+                    si.is_some_and(|si| si.signo() == d.as_i32()) && siginfo::is_sent(si)
+                };
+                let fault = self
+                    .active_slot()?
+                    .tasks
+                    .get(tid)
+                    .and_then(|t| t.deliver)
+                    .filter(|&d| threads::is_fault(d) && sent(d));
+                syscall_step_block_mask() | fault.map_or(0, Signal::mask_bit)
+            }
+        };
+        let blocked = set_sigmask(tid, mask | block).is_ok();
+        let out = self.step_off_once(tid, addr, how);
+        // The step ends in a ptrace stop of `tid`, its exit stop or its death; only the
+        // last refuses the write, and then nothing is left to restore.
+        if blocked {
+            if let Err(e) = set_sigmask(tid, mask) {
+                tracing::debug!(tid, "step-off: signal mask not restored: {e:#}");
+            }
+        }
+        out
+    }
+
+    /// `step_off_once` without the DR6 bookkeeping: the step with the hardware execute
+    /// breakpoints on `addr` masked.
+    fn step_off_masked(&mut self, tid: i32, addr: u64, how: StepHow) -> Result<StepEnd> {
+        let mask = self.active_slot()?.hw_exec_enables_at(addr);
+        if mask == 0 {
+            return self.step_task(tid, how);
+        }
+        let tp = Pid::from_raw(tid);
+        let masked = match peek_debug_reg(tp, 7) {
+            Ok(dr7) if dr7 & mask != 0 => match poke_debug_reg(tp, 7, dr7 & !mask) {
+                Ok(()) => dr7 & mask,
+                Err(e) => {
+                    tracing::warn!(tid, addr, "step-off: could not mask DR7: {e:#}");
+                    0
+                }
+            },
+            _ => 0,
+        };
+        let end = self.step_task(tid, how);
+        // Re-enable the slots still on `addr`: the thread may have ended, or exec'd
+        // (which drops its debug registers; the breakpoints were re-planted or removed).
+        let still = self.active_slot().map_or(0, |s| s.hw_exec_enables_at(addr));
+        let restore = masked & still;
+        if restore != 0 {
+            if let Ok(dr7) = peek_debug_reg(tp, 7) {
+                let _ = poke_debug_reg(tp, 7, dr7 | restore);
+            }
+        }
+        end
+    }
+
+    /// A thread of `pid` ended with `status` while the others were stopped, and the
+    /// process is going down with it (fatal signal, `exit_group`): reap every thread,
+    /// the leader last (its end is only reported once the others are reaped), and
+    /// report how the process ended.
+    pub(super) fn reap_dying_group(&mut self, pid: Pid, status: WaitStatus) -> StopReason {
+        // Another thread already made the process's exit stop (#490) while this one
+        // was being stepped: report that stop; the next resume finishes the exit.
+        if let Some(reason) = self.report_held_process_exit(status) {
+            return reason;
+        }
+        let others: Vec<i32> = self
+            .active_slot()
+            .map(|s| s.tasks.tids())
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|t| *t != pid.as_raw())
+            .collect();
+        for tid in others {
+            reap_killed(Pid::from_raw(tid));
+        }
+        let leader_traced = self.active_slot().is_ok_and(|s| s.tasks.leader_traced());
+        let leader_status = leader_traced.then(|| reap_killed(pid)).flatten();
+        let leader_status = leader_status.unwrap_or(match status {
+            WaitStatus::Signaled(_, sig, core) => WaitStatus::Signaled(pid, sig, core),
+            WaitStatus::Exited(_, code) => WaitStatus::Exited(pid, code),
+            _ => WaitStatus::Signaled(pid, Signal::SIGKILL, false),
+        });
+        self.process_gone_reason(leader_status)
+    }
+
+    /// The held exit stop that ends the process, if a thread made it: reported now, with
+    /// the thread whose death `status` is (not the leader) dropped from the table.
+    pub(super) fn report_held_process_exit(&mut self, status: WaitStatus) -> Option<StopReason> {
+        let slot = self.active_slot_mut().ok()?;
+        let leader = slot.pid.as_raw();
+        let tid = slot.tasks.held_process_exit()?;
+        if let WaitStatus::Exited(dead, _) | WaitStatus::Signaled(dead, _, _) = status {
+            if dead.as_raw() != leader && dead.as_raw() != tid {
+                slot.tasks.remove(dead.as_raw());
+            }
+        }
+        let held = slot.tasks.get_mut(tid)?.held.take()?;
+        self.report_task_stop(tid, held).ok()
+    }
+
+    /// The step-off of breakpoint `bp_id` stopped thread `tid` with a fault: report it
+    /// as a signal stop, delivered on the next resume. A fault before the instruction
+    /// ran (RIP still on `addr`) keeps the original byte in place and the re-arm
+    /// pending, so the instruction re-executes intact; otherwise int3 goes back now.
+    fn report_step_off_fault(
+        &mut self,
+        bp_id: u64,
+        tid: i32,
+        addr: u64,
+        later: Option<Signal>,
+        later_si: Option<SigInfo>,
+        status: WaitStatus,
+    ) -> Result<Option<StopReason>> {
+        let pid = self.require_live_pid()?;
+        let rip = get_user_regs(Pid::from_raw(tid))
+            .ok()
+            .and_then(|r| r.get("rip").and_then(|v| v.as_u64()));
+        let instruction_ran = rip != Some(addr);
+        // `deliver` holds the fault now. Queue the pass-through signal the step-off took
+        // again: the thread takes it after the fault (a resume from the stop at a
+        // handler's entry cannot inject it).
+        if let Some(sig) = later {
+            requeue_signal_with(pid.as_raw(), tid, sig, later_si);
+        }
+        let slot = self.active_slot_mut()?;
+        if !instruction_ran {
+            slot.pending_rearm = Some((bp_id, tid));
+        }
+        let rearm = instruction_ran
+            && slot
+                .breakpoints
+                .get_mut(&bp_id)
+                .map(|bp| bp.enabled = true)
+                .is_some();
+        // While a vfork child shares the memory, `end_vfork` plants it.
+        if rearm && !slot.int3_lifted() {
+            write_proc_mem(slot.mem_task(), addr, &[0xCCu8]).map_err(|e| self.escalate_gone(e))?;
+        }
+        self.sync_ir_breakpoints();
+        self.report_task_stop(tid, status).map(Some)
+    }
+}
