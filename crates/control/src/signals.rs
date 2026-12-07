@@ -163,26 +163,28 @@ impl FromStr for Signal {
             return Ok(Signal(*no));
         }
         let (min, max) = (rtmin(), rtmax());
-        let offset = |rest: &str| -> Result<i32, Errno> {
-            if rest.is_empty() {
-                return Ok(0);
-            }
-            rest.parse::<i32>().map_err(|_| Errno::EINVAL)
-        };
-        let signo = if let Some(rest) = s.strip_prefix("SIGRTMIN") {
-            let rest = rest.strip_prefix('+').unwrap_or(rest);
-            if rest.starts_with('-') {
+        // A plain decimal number: no sign of its own (`str::parse` takes `+1`), not empty.
+        let number = |digits: &str| -> Result<i32, Errno> {
+            if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
                 return Err(Errno::EINVAL);
             }
-            min + offset(rest)?
-        } else if let Some(rest) = s.strip_prefix("SIGRTMAX") {
-            if rest.is_empty() {
-                max
-            } else {
-                let rest = rest.strip_prefix('-').ok_or(Errno::EINVAL)?;
-                max - offset(rest)?
+            digits.parse::<i32>().map_err(|_| Errno::EINVAL)
+        };
+        // `SIGRTMIN`, `SIGRTMIN+n`; `SIGRTMAX`, `SIGRTMAX-n` (#642: not `SIGRTMIN1`,
+        // `SIGRTMIN+`, `SIGRTMAX-+1`).
+        let signo = if let Some(rest) = s.strip_prefix("SIGRTMIN") {
+            match rest {
+                "" => min,
+                _ => min
+                    .checked_add(number(rest.strip_prefix('+').ok_or(Errno::EINVAL)?)?)
+                    .ok_or(Errno::EINVAL)?,
             }
-        } else if let Some(n) = s.strip_prefix("SIG").and_then(|n| n.parse::<i32>().ok()) {
+        } else if let Some(rest) = s.strip_prefix("SIGRTMAX") {
+            match rest {
+                "" => max,
+                _ => max - number(rest.strip_prefix('-').ok_or(Errno::EINVAL)?)?,
+            }
+        } else if let Some(n) = s.strip_prefix("SIG").and_then(|n| number(n).ok()) {
             if !(32..=MAX_SIGNO).contains(&n) {
                 return Err(Errno::EINVAL);
             }
@@ -325,6 +327,45 @@ mod tests {
         assert_eq!("SIG32".parse::<Signal>().unwrap().as_i32(), 32);
         assert!("SIGRTMIN+40".parse::<Signal>().is_err());
         assert!("SIGRTMIN-1".parse::<Signal>().is_err());
+        assert_eq!("SIGRTMIN+0".parse::<Signal>().unwrap().as_i32(), min);
+        assert_eq!("SIGRTMAX-0".parse::<Signal>().unwrap().as_i32(), 64);
+    }
+
+    // #642: only `SIGRTMIN+n` and `SIGRTMAX-n` with a plain decimal `n`, and `SIG<n>`.
+    #[test]
+    fn malformed_real_time_names_are_refused() {
+        for bad in [
+            "SIGRTMIN1",
+            "SIGRTMIN+",
+            "SIGRTMIN++1",
+            "SIGRTMIN+-1",
+            "SIGRTMIN+ 1",
+            "SIGRTMIN+1x",
+            "SIGRTMIN-+1",
+            "SIGRTMAX1",
+            "SIGRTMAX-",
+            "SIGRTMAX-+1",
+            "SIGRTMAX--1",
+            "SIGRTMAX+1",
+            "SIGRTMAX+0",
+            "SIGRTMAX-1x",
+            "SIG+40",
+            "SIG-40",
+            "SIG 40",
+            "SIG",
+            "SIGRTMIN+99999999999",
+            "SIGRTMIN+2147483647",
+            "SIGRTMIN+2147483630",
+            "SIGRTMAX-2147483647",
+        ] {
+            assert!(bad.parse::<Signal>().is_err(), "{bad}");
+        }
+        assert_eq!(
+            "SIGRTMIN+1".parse::<Signal>().unwrap().as_i32(),
+            rtmin() + 1
+        );
+        assert_eq!("SIGRTMAX-2".parse::<Signal>().unwrap().as_i32(), 62);
+        assert_eq!("SIG040".parse::<Signal>().unwrap().as_i32(), 40);
         assert!("SIG65".parse::<Signal>().is_err());
         assert!("SIG0".parse::<Signal>().is_err());
         assert!(Signal::try_from(0).is_err());

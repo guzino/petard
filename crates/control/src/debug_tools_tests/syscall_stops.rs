@@ -575,6 +575,203 @@ async fn a_pass_through_rt_signal_taken_by_a_step_off_keeps_its_value() {
     );
 }
 
+/// `do_getpid` (`syscall` at +5) under a seccomp filter that traps `getpid`
+/// (SECCOMP_RET_TRAP: a SIGSYS, the call skipped) three times (`seccomp`), or once with
+/// a POSIX timer armed to send SIGSEGV with value 0x642 a second later (`timer`). The
+/// handlers record each signal's si_code (and `si_syscall`, `si_value`).
+const SYSCALL_642_FIXTURE: &str = r#"#define _GNU_SOURCE
+#include <linux/filter.h>
+#include <linux/seccomp.h>
+#include <signal.h>
+#include <stddef.h>
+#include <string.h>
+#include <sys/prctl.h>
+#include <sys/syscall.h>
+#include <time.h>
+#include <unistd.h>
+volatile unsigned long calls, last_ret, c_sys, sys_code, sys_nr, c_segv, segv_code, segv_val;
+long do_getpid(void);
+__asm__(".text\n.globl do_getpid\n.type do_getpid,@function\ndo_getpid:\n mov $39, %eax\n syscall\n ret\n.size do_getpid,.-do_getpid\n");
+static void on_sig(int sig, siginfo_t *si, void *uc) {
+    (void)uc;
+    if (sig == SIGSYS) {
+        c_sys++;
+        sys_code = (unsigned long)(long)si->si_code;
+        sys_nr = (unsigned long)si->si_syscall;
+    } else if (sig == SIGSEGV) {
+        c_segv++;
+        segv_code = (unsigned long)(long)si->si_code;
+        segv_val = (unsigned long)si->si_value.sival_int;
+    }
+}
+int main(int argc, char **argv) {
+    const char *mode = argc > 1 ? argv[1] : "seccomp";
+    struct sigaction sa;
+    memset(&sa, 0, sizeof sa);
+    sa.sa_sigaction = on_sig;
+    sa.sa_flags = SA_SIGINFO;
+    sigaction(SIGSYS, &sa, NULL);
+    sigaction(SIGSEGV, &sa, NULL);
+    if (!strcmp(mode, "timer")) {
+        struct sigevent sev;
+        memset(&sev, 0, sizeof sev);
+        sev.sigev_notify = SIGEV_SIGNAL;
+        sev.sigev_signo = SIGSEGV;
+        sev.sigev_value.sival_int = 0x642;
+        int id;
+        if (syscall(SYS_timer_create, CLOCK_MONOTONIC, &sev, &id)) return 8;
+        struct itimerspec its;
+        memset(&its, 0, sizeof its);
+        its.it_value.tv_sec = 1;
+        if (syscall(SYS_timer_settime, id, 0, &its, NULL)) return 9;
+        last_ret = (unsigned long)do_getpid();
+        calls++;
+        return 0;
+    }
+    if (prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0)) return 7;
+    struct sock_filter f[] = {
+        BPF_STMT(BPF_LD | BPF_W | BPF_ABS, offsetof(struct seccomp_data, nr)),
+        BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, SYS_getpid, 0, 1),
+        BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_TRAP),
+        BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ALLOW),
+    };
+    struct sock_fprog prog = {4, f};
+    if (syscall(SYS_seccomp, SECCOMP_SET_MODE_FILTER, 0, &prog)) return 8;
+    for (int i = 0; i < 3; i++) {
+        last_ret = (unsigned long)do_getpid();
+        calls++;
+    }
+    return 0;
+}
+"#;
+
+// #642 (2): `step` over a `syscall` that seccomp traps ends in the SIGSYS, past the
+// instruction. The step's own trap, raised behind that SIGSYS at the call's exit, is
+// the step's: the next `continue` runs the handler and stops at the next hit, not at a
+// stray `signal SIGTRAP`. The SIGSYS reaches the handler once, with its siginfo. From a
+// breakpoint on the `syscall` (stepped off to its syscall-entry stop, then through the
+// call) and from one on the instruction before it (a plain step over the `syscall`).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn step_over_a_seccomp_trapped_syscall_leaves_no_stray_sigtrap() {
+    let _serial = crate::tracer::TEST_SERIAL.lock().await;
+    for (at, steps) in [("do_getpid+5", 1), ("do_getpid", 2)] {
+        let (state, _root) = pthread_state(
+            &format!("debug-642-seccomp-{steps}"),
+            "t642",
+            SYSCALL_642_FIXTURE,
+        )
+        .await;
+        tool(
+            &state,
+            "launch",
+            json!({ "binary": "t642", "args": ["seccomp"] }),
+        )
+        .await;
+        tool(&state, "set_breakpoint", json!({ "addr": at })).await;
+        let insn = symbol_addr(&state, "do_getpid").await + 5;
+        let mut stop = cont(&state).await;
+        let mut hits = 0;
+        for _ in 0..10 {
+            if stop["stop_reason"]["kind"] == "exiting" {
+                break;
+            }
+            assert_eq!(stop["stop_reason"]["kind"], "breakpoint", "{at}: {stop}");
+            hits += 1;
+            let mut s = Value::Null;
+            for _ in 0..steps {
+                s = within(
+                    &state,
+                    std::time::Duration::from_secs(20),
+                    tool(&state, "step", json!({})),
+                )
+                .await
+                .expect("step returned");
+            }
+            let r = &s["stop_reason"];
+            assert_eq!(r["kind"], "signal", "{at}: {s}");
+            assert_eq!(r["signal"], "SIGSYS", "{at}: {s}");
+            assert_eq!(r["siginfo"]["code"], 1, "SYS_SECCOMP: {s}");
+            let rip = tool(&state, "get_regs", json!({})).await["regs"]["rip"].as_u64();
+            assert_eq!(rip, Some(insn + 2), "{at}: past the syscall: {s}");
+            stop = cont(&state).await;
+        }
+        assert_eq!(stop["stop_reason"]["kind"], "exiting", "{at}: {stop}");
+        assert_eq!(hits, 3, "{at}");
+        assert_eq!(read_u64_at(&state, "calls").await, 3, "{at}");
+        assert_eq!(read_u64_at(&state, "c_sys").await, 3, "{at}");
+        assert_eq!(
+            read_u64_at(&state, "sys_code").await,
+            1,
+            "{at}: SYS_SECCOMP"
+        );
+        assert_eq!(
+            read_u64_at(&state, "sys_nr").await,
+            libc::SYS_getpid as u64,
+            "{at}"
+        );
+    }
+}
+
+// #642 (1): a SIGSEGV a POSIX timer sends (SI_TIMER) while the target sits on a
+// `syscall` breakpoint is no more the instruction's fault than a `kill`ed one (#636): it
+// is reported once, with its siginfo, delivered once, and the hit is not reported again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_timer_sent_fault_at_a_syscall_breakpoint_does_not_repeat_the_hit() {
+    let _serial = crate::tracer::TEST_SERIAL.lock().await;
+    let (state, _root) = pthread_state("debug-642-timer-fault", "t642", SYSCALL_642_FIXTURE).await;
+    let pid = tool(
+        &state,
+        "launch",
+        json!({ "binary": "t642", "args": ["timer"] }),
+    )
+    .await["pid"]
+        .as_i64()
+        .unwrap();
+    let bp = tool(&state, "set_breakpoint", json!({ "addr": "do_getpid+5" })).await;
+    let hit = cont(&state).await;
+    assert_eq!(hit["stop_reason"]["kind"], "breakpoint", "{hit}");
+    // The timer fires while the target sits in the breakpoint's stop.
+    let segv = 1u64 << (libc::SIGSEGV - 1);
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    let pending = || {
+        proc_status(pid, "ShdPnd:")
+            .and_then(|m| u64::from_str_radix(m.trim(), 16).ok())
+            .is_some_and(|m| m & segv != 0)
+    };
+    while !pending() {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the timer never fired"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    let first = cont(&state).await;
+    let (seen, stop) = stops_to_exit_636(&state, first, 10).await;
+    assert_eq!(stop["stop_reason"]["kind"], "exiting", "{seen:?}");
+    assert_eq!(seen.len(), 2, "one signal stop, then the exit: {seen:?}");
+    assert_eq!(
+        (seen[0].0.as_str(), seen[0].1.as_str()),
+        ("signal", "SIGSEGV"),
+        "{seen:?}"
+    );
+    assert_eq!(seen[0].2, Some(0x642), "{seen:?}");
+    assert_eq!(seen[0].3, "SI_TIMER", "{seen:?}");
+    assert_eq!(read_u64_at(&state, "c_segv").await, 1, "{seen:?}");
+    assert_eq!(
+        read_u64_at(&state, "segv_code").await as i64,
+        libc::SI_TIMER as i64
+    );
+    assert_eq!(read_u64_at(&state, "segv_val").await, 0x642);
+    assert_eq!(read_u64_at(&state, "calls").await, 1);
+    assert_eq!(read_u64_at(&state, "last_ret").await, pid as u64);
+    let hits = state
+        .lock()
+        .await
+        .session
+        .hit_count(bp["id"].as_u64().unwrap());
+    assert_eq!(hits, Some(1), "{seen:?}");
+}
+
 /// A hardware breakpoint stop on a `syscall` leaves RF set so the `syscall` runs once
 /// without tripping it again (#646). RF must not carry through the call to the `ret`
 /// after it: a hardware breakpoint there stops every call too, a step from it also.
@@ -626,5 +823,138 @@ async fn hw_breakpoint_after_a_syscall_with_rf_set_fires() {
             "call {call}: {regs}"
         );
         assert_eq!(read_u64_at(&state, "calls").await, call, "call {call}");
+    }
+}
+
+/// Blocks SIGTRAP and raises one (pending, blocked), arms a 2 s ITIMER_REAL (a SIGALRM
+/// with SI_KERNEL), opens an empty pipe (`pfd`) and spins. `do_getpid` and `do_read`
+/// (`syscall` at +5) are only run by a test that moves RIP onto them.
+const BLOCKED_TRAP_650_FIXTURE: &str = r#"#define _GNU_SOURCE
+#include <signal.h>
+#include <string.h>
+#include <sys/time.h>
+#include <unistd.h>
+volatile long pfd;
+volatile char rbuf;
+volatile int go;
+volatile unsigned long c_alrm, alrm_code;
+long do_read(int fd, void *buf, unsigned long n);
+__asm__(".text\n.globl do_read\n.type do_read,@function\ndo_read:\n mov $0, %eax\n syscall\n ret\n.size do_read,.-do_read\n");
+long do_getpid(void);
+__asm__(".text\n.globl do_getpid\n.type do_getpid,@function\ndo_getpid:\n mov $39, %eax\n syscall\n ret\n.size do_getpid,.-do_getpid\n");
+static void on_sig(int sig, siginfo_t *si, void *uc) {
+    (void)uc;
+    if (sig == SIGALRM) {
+        c_alrm++;
+        alrm_code = (unsigned long)(long)si->si_code;
+    }
+}
+int main(void) {
+    struct sigaction sa;
+    memset(&sa, 0, sizeof sa);
+    sa.sa_sigaction = on_sig;
+    sa.sa_flags = SA_SIGINFO;
+    sigaction(SIGALRM, &sa, NULL);
+    sigset_t s;
+    sigemptyset(&s);
+    sigaddset(&s, SIGTRAP);
+    sigprocmask(SIG_BLOCK, &s, NULL);
+    raise(SIGTRAP);
+    struct itimerval it;
+    memset(&it, 0, sizeof it);
+    it.it_value.tv_sec = 2;
+    setitimer(ITIMER_REAL, &it, NULL);
+    int p[2];
+    if (pipe(p)) return 6;
+    pfd = p[0];
+    while (!go) {}
+    return 0;
+}
+"#;
+
+// #650 review: `step` with RIP on a `syscall` (`getpid`, or a `read` of an empty pipe
+// that would block) while a blocked SIGTRAP the program raised is pending and a kernel
+// SIGALRM (SI_KERNEL, `stop: true`) comes first. The step ends in that SIGALRM before
+// the call runs, RIP still on the `syscall`; the blocked SIGTRAP is no step trap to
+// take, so the step neither runs the call (a `read` would hang the step) nor reports
+// the program's SIGTRAP. The SIGALRM keeps its siginfo through to its handler.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn step_at_a_syscall_with_a_blocked_sigtrap_reports_the_signal_first() {
+    let _serial = crate::tracer::TEST_SERIAL.lock().await;
+    for (nr, func) in [(libc::SYS_getpid as u64, "do_getpid"), (0, "do_read")] {
+        let (state, _root) = pthread_state(
+            &format!("debug-650-blocked-trap-{nr}"),
+            "t650",
+            BLOCKED_TRAP_650_FIXTURE,
+        )
+        .await;
+        let pid = tool(&state, "launch", json!({ "binary": "t650" })).await["pid"]
+            .as_i64()
+            .unwrap();
+        tool(
+            &state,
+            "signal_policy",
+            json!({ "signals": ["SIGALRM"], "stop": true, "pass": true }),
+        )
+        .await;
+        // Stopped in the spin loop by a timeout (no trap of its own).
+        let t = within(
+            &state,
+            std::time::Duration::from_secs(20),
+            tool(&state, "continue", json!({ "timeout_ms": 300 })),
+        )
+        .await
+        .expect("continue returned");
+        assert!(
+            !matches!(
+                text(&t["stop_reason"]["kind"]),
+                "exiting" | "exited" | "signaled"
+            ),
+            "{t}"
+        );
+        let insn = symbol_addr(&state, func).await + 5;
+        let fd = read_u64_at(&state, "pfd").await;
+        let buf = symbol_addr(&state, "rbuf").await;
+        tool(
+            &state,
+            "set_regs",
+            json!({ "regs": { "rip": insn, "rax": nr, "rdi": fd, "rsi": buf, "rdx": 1 } }),
+        )
+        .await;
+        let alrm = 1u64 << (libc::SIGALRM - 1);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        let pending = || {
+            proc_status(pid, "ShdPnd:")
+                .and_then(|m| u64::from_str_radix(m.trim(), 16).ok())
+                .is_some_and(|m| m & alrm != 0)
+        };
+        while !pending() {
+            assert!(std::time::Instant::now() < deadline, "no SIGALRM");
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        let step = within(
+            &state,
+            std::time::Duration::from_secs(15),
+            tool(&state, "step", json!({})),
+        )
+        .await
+        .unwrap_or_else(|| panic!("{func}: the step hung"));
+        let r = &step["stop_reason"];
+        assert_eq!(r["kind"], "signal", "{func}: {step}");
+        assert_eq!(r["signal"], "SIGALRM", "{func}: {step}");
+        assert_eq!(r["siginfo"]["code_name"], "SI_KERNEL", "{func}: {step}");
+        let rip = tool(&state, "get_regs", json!({})).await["regs"]["rip"].as_u64();
+        assert_eq!(rip, Some(insn), "{func}: the call has not run: {step}");
+        // Taken once, not queued again (as Petard's SI_TKILL); the program's blocked
+        // SIGTRAP is left pending as it was.
+        let mask = |field: &str| {
+            proc_status(pid, field)
+                .and_then(|m| u64::from_str_radix(m.trim(), 16).ok())
+                .unwrap_or(0)
+        };
+        let pending = mask("SigPnd:") | mask("ShdPnd:");
+        assert_eq!(pending & alrm, 0, "{func}: SIGALRM queued again");
+        assert_ne!(pending & (1 << (libc::SIGTRAP - 1)), 0, "{func}");
+        tool(&state, "reset", json!({})).await;
     }
 }

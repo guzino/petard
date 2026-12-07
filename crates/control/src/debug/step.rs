@@ -98,7 +98,21 @@ impl DebugSession {
         }
         self.apply_breakpoints_except_rip(Pid::from_raw(tid))
             .map_err(|e| self.escalate_gone(e))?;
+        // The system call instruction this step runs, if it runs one: the one at RIP, or
+        // the one just before it at a syscall-entry stop (the call entered, not run).
+        let rip = get_user_regs(Pid::from_raw(tid))
+            .ok()
+            .and_then(|r| r.get("rip").and_then(Value::as_u64));
+        let syscall_insn = if at_syscall_entry_stop(tid) {
+            rip.and_then(|r| r.checked_sub(SYSCALL_INSN_LEN))
+        } else {
+            rip.filter(|&r| self.syscall_insn_at(r))
+        };
         let end = self.single_step_task(tid)?;
+        let end = match syscall_insn {
+            Some(insn) => self.absorb_syscall_step_trap(end, insn)?,
+            None => end,
+        };
         let reason = match self.step_end_reason(pid, end)? {
             Some(mut reason) => {
                 self.take_step_landing(&mut reason)?;
@@ -324,6 +338,107 @@ impl DebugSession {
         })
     }
 
+    /// A single-step over the system call instruction at `insn` ended in a signal the
+    /// kernel raised during the call (#642): seccomp's SECCOMP_RET_TRAP SIGSYS, queued
+    /// at syscall entry. The step's own trap (a SIGTRAP the kernel forces, unblocked, at
+    /// syscall exit) is then still pending behind it, and the next resume would report
+    /// it as a stray `signal SIGTRAP` at the handler's entry. It is taken now: the
+    /// thread leaves the signal's delivery stop without the signal, and the pending trap
+    /// stops it again before any of its code runs. The signal is still the stop
+    /// reported, with its siginfo (`held_siginfo`), and the next resume injects it from
+    /// the trap's stop as from its own (`restore_siginfo`).
+    ///
+    /// Only when the call ran (RIP past `insn`) and SIGTRAP is pending and unblocked: a
+    /// signal taken before the call (RIP still on `insn`) has no step trap behind it,
+    /// and a blocked SIGTRAP the program raised is no step trap and would not stop the
+    /// thread, which would run on into the call (#650 review).
+    fn absorb_syscall_step_trap(&mut self, end: StepEnd, insn: u64) -> Result<StepEnd> {
+        let StepEnd::Stopped(tid, status @ WaitStatus::Stopped(_, sig)) = end else {
+            return Ok(end);
+        };
+        let tp = Pid::from_raw(tid);
+        let rip_of = |tp| {
+            get_user_regs(tp)
+                .ok()
+                .and_then(|r| r.get("rip").and_then(Value::as_u64))
+        };
+        let at = rip_of(tp);
+        if sig == Signal::SIGTRAP
+            || at != Some(insn + SYSCALL_INSN_LEN)
+            || !thread_signal_pending(tid, libc::SIGTRAP)
+            || signal_blocked(tid, libc::SIGTRAP)
+        {
+            return Ok(end);
+        }
+        // Only a kernel-raised signal (si_code > 0) is dequeued ahead of the trap; a sent
+        // one would have come after it, and the step would have ended at the trap.
+        let Some(si) = ptrace::getsiginfo(tp)
+            .ok()
+            .map(SigInfo::from)
+            .filter(|si| si.signo() == sig.as_i32() && si.code() > 0)
+        else {
+            return Ok(end);
+        };
+        self.ptrace_step(tid, None, StepHow::Insn)?;
+        // The pending, unblocked trap stops the thread at once. Should nothing come, it
+        // is stopped with a SIGSTOP of Petard's, so the wait stays bounded.
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let mut sent_stop = false;
+        let next = match self.wait_step_until(tid, Some(deadline))? {
+            Some(next) => next,
+            None => {
+                tracing::warn!(tid, "step over a syscall: no step trap came; stopping it");
+                let tgid = self.active_slot()?.pid.as_raw();
+                // SAFETY: tgkill takes plain integers.
+                unsafe { libc::syscall(libc::SYS_tgkill, tgid, tid, libc::SIGSTOP) };
+                sent_stop = true;
+                self.wait_step(tid)?
+            }
+        };
+        let landed = matches!(next, StepEnd::Stopped(t, _) if t == tid) && rip_of(tp) == at;
+        let taken = match next {
+            StepEnd::Stopped(_, WaitStatus::Stopped(_, Signal::SIGTRAP)) if landed => {
+                !siginfo::is_sent_trap(ptrace::getsiginfo(tp).ok().map(SigInfo::from))
+            }
+            // Our own SIGSTOP, nothing else having come.
+            StepEnd::Stopped(_, WaitStatus::Stopped(_, Signal::SIGSTOP)) if landed => {
+                std::mem::take(&mut sent_stop)
+            }
+            _ => false,
+        };
+        if taken {
+            // DR6.BS of that trap must not classify a later stop.
+            if let Ok(dr6) = peek_debug_reg(tp, 6) {
+                if dr6 & DR6_BS != 0 {
+                    let _ = poke_debug_reg(tp, 6, dr6 & !DR6_BS);
+                }
+            }
+            if let Some(task) = self.active_slot_mut()?.tasks.get_mut(tid) {
+                task.held_siginfo = Some(si);
+                // A SIGSTOP of ours still queued (the trap came first) is absorbed later.
+                task.sigstop_pending |= sent_stop;
+            }
+            return Ok(StepEnd::Stopped(tid, status));
+        }
+        // Something else came first. The signal goes back to the thread, to be taken
+        // after that stop. A kernel-raised siginfo (si_code > 0) cannot be queued again
+        // by another process: it goes as a plain tgkill (SI_TKILL), its fields lost.
+        tracing::debug!(
+            tid,
+            ?sig,
+            "step over a syscall: another stop before the trap"
+        );
+        let tgid = self.active_slot()?.pid.as_raw();
+        requeue_signal_with(tgid, tid, sig, Some(si));
+        if sent_stop {
+            if let Some(task) = self.active_slot_mut()?.tasks.get_mut(tid) {
+                task.sigstop_pending = true;
+            }
+        }
+        // That stop is handled as the step's own (exit stops, events, stale SIGSTOPs).
+        self.step_loop(tid, StepHow::Insn, Some(next))
+    }
+
     /// Phase 0 naive step_over: single-step (no call-skip yet).
     pub fn step_over(&mut self) -> Result<serde_json::Value> {
         self.step()
@@ -339,7 +454,6 @@ impl DebugSession {
     /// `single_step_task`, or with `StepHow::ToSyscallEntry` a PTRACE_SYSCALL that ends
     /// at the next syscall-entry stop (its `WaitStatus::PtraceSyscall`).
     pub(super) fn step_task(&mut self, tid: i32, how: StepHow) -> Result<StepEnd> {
-        let leader = self.active_slot()?.pid.as_raw();
         self.note_restart_block(tid);
         let deliver = self.active_slot_mut()?.tasks.get_mut(tid).and_then(|task| {
             task.wchan_before_stop = None;
@@ -350,10 +464,22 @@ impl DebugSession {
             restore_siginfo(tid, sig, si);
             Some(sig)
         });
-        let mut tid = tid;
         self.ptrace_step(tid, deliver, how)?;
+        self.step_loop(tid, how, None)
+    }
+
+    /// The rest of `step_task` once `tid` was resumed: wait for its stop and re-issue
+    /// the step past bookkeeping stops. `first`: a stop already waited for, handled as
+    /// the first one the wait would have returned.
+    fn step_loop(&mut self, tid: i32, how: StepHow, mut first: Option<StepEnd>) -> Result<StepEnd> {
+        let leader = self.active_slot()?.pid.as_raw();
+        let mut tid = tid;
         loop {
-            let status = match self.wait_step(tid)? {
+            let got = match first.take() {
+                Some(end) => end,
+                None => self.wait_step(tid)?,
+            };
+            let status = match got {
                 StepEnd::Stopped(_, status) => status,
                 // The worker's exec is absorbed as `continue` absorbs one; the leader's
                 // tid now names it, and it steps on in the new image as the leader would.
@@ -433,6 +559,12 @@ impl DebugSession {
     /// A worker's `execve` takes over the leader's pid (its own tid is gone, ECHILD): the
     /// leader's PTRACE_EVENT_EXEC is the step's stop, under the leader's tid.
     fn wait_step(&mut self, tid: i32) -> Result<StepEnd> {
+        self.wait_step_until(tid, None)?
+            .ok_or_else(|| anyhow!("internal: an unbounded wait timed out"))
+    }
+
+    /// `wait_step`, giving up (`None`) once `deadline` passes.
+    fn wait_step_until(&mut self, tid: i32, deadline: Option<Instant>) -> Result<Option<StepEnd>> {
         let leader = self.active_slot()?.pid.as_raw();
         let mut nap = Duration::from_micros(5);
         loop {
@@ -445,15 +577,15 @@ impl DebugSession {
             ) {
                 Ok(WaitStatus::StillAlive) | Err(Errno::EINTR) => {}
                 Ok(s @ (WaitStatus::Exited(..) | WaitStatus::Signaled(..))) if tid == leader => {
-                    return Ok(StepEnd::Gone(s));
+                    return Ok(Some(StepEnd::Gone(s)));
                 }
-                Ok(s) => return Ok(StepEnd::Stopped(tid, s)),
+                Ok(s) => return Ok(Some(StepEnd::Stopped(tid, s))),
                 Err(Errno::ECHILD) if tid != leader => {}
                 Err(e) => return Err(self.escalate_gone(anyhow!("waitpid {tid}: {e}"))),
             }
             match self.collect_reports(Some(tid))? {
-                Some(Collected::Gone(status)) => return Ok(StepEnd::Gone(status)),
-                Some(Collected::Exec) if tid != leader => return Ok(StepEnd::Exec(leader)),
+                Some(Collected::Gone(status)) => return Ok(Some(StepEnd::Gone(status))),
+                Some(Collected::Exec) if tid != leader => return Ok(Some(StepEnd::Exec(leader))),
                 _ => {}
             }
             // A zombie leader is only reaped once every other thread is: while those sit
@@ -461,17 +593,33 @@ impl DebugSession {
             // thread holds the process's exit stop (#582), or the leader ended alone.
             if zombie_leader {
                 if self.active_slot()?.tasks.held_process_exit().is_some() {
-                    return Ok(StepEnd::HeldExit);
+                    return Ok(Some(StepEnd::HeldExit));
                 }
                 if self.leader_zombie_beside_stopped_threads() {
-                    return Ok(StepEnd::LeaderExited);
+                    return Ok(Some(StepEnd::LeaderExited));
                 }
+            }
+            if deadline.is_some_and(|d| Instant::now() >= d) {
+                return Ok(None);
             }
             wait_abandoned()?;
             std::thread::sleep(nap);
             nap = (nap * 2).min(Duration::from_millis(1));
         }
     }
+}
+
+/// Length of every system call instruction (`syscall`, `sysenter`, `int 0x80`).
+const SYSCALL_INSN_LEN: u64 = 2;
+
+/// `signo` is pending on thread `tid` itself (`SigPnd` in /proc, not the process's).
+fn thread_signal_pending(tid: i32, signo: i32) -> bool {
+    let bit = 1u64 << (signo - 1);
+    fs::read_to_string(format!("/proc/{tid}/status"))
+        .unwrap_or_default()
+        .lines()
+        .find_map(|l| u64::from_str_radix(l.strip_prefix("SigPnd:")?.trim(), 16).ok())
+        .is_some_and(|pending| pending & bit != 0)
 }
 
 /// How `step_task` moves one thread.

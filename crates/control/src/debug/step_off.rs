@@ -358,7 +358,18 @@ impl DebugSession {
         // stop to report, in place of the resume. The step-off is complete and int3 is
         // back, so the next resume runs on normally.
         if exit_stop || watch_hit {
-            return self.report_task_stop(tid, status).map(Some);
+            let reason = self.report_task_stop(tid, status)?;
+            // That report took the step's SIGTRAP siginfo for the thread: the
+            // pass-through signal kept for the next resume gets its own back, or it
+            // would be injected as the tracer's SI_USER, its sender and value lost (#645).
+            if let Some(t) = self.active_slot_mut()?.tasks.get_mut(tid) {
+                if let Some(si) =
+                    later_si.filter(|si| t.deliver.is_some_and(|d| d.as_i32() == si.signo()))
+                {
+                    t.siginfo = Some(si);
+                }
+            }
+            return Ok(Some(reason));
         }
         Ok(None)
     }

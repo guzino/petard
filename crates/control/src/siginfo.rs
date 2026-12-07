@@ -285,22 +285,21 @@ pub fn is_fatal_fault(signo: i32) -> bool {
     )
 }
 
-/// A SIGTRAP a process sent (`raise`, `kill`, `tgkill`, `sigqueue`: `SI_USER`,
-/// `SI_TKILL`, `SI_QUEUE`), the target's own signal (#489). Every other SIGTRAP is the
-/// debugger's: an `int3` (`SI_KERNEL`), a hardware breakpoint or watchpoint, a
-/// single-step, a ptrace notification. Without a siginfo it is not a sent one.
+/// A SIGTRAP a process sent (`raise`, `kill`, `tgkill`, `sigqueue`, a POSIX timer:
+/// `is_sent`), the target's own signal (#489). Every other SIGTRAP is the debugger's:
+/// an `int3` (`SI_KERNEL`), a hardware breakpoint or watchpoint, a single-step, a ptrace
+/// notification. Without a siginfo it is not a sent one.
 pub fn is_sent_trap(si: Option<SigInfo>) -> bool {
-    si.is_some_and(|si| {
-        si.signo() == libc::SIGTRAP
-            && matches!(si.code(), libc::SI_USER | libc::SI_TKILL | libc::SI_QUEUE)
-    })
+    si.is_some_and(|si| si.signo() == libc::SIGTRAP) && is_sent(si)
 }
 
-/// A signal a process sent (`kill`, `tgkill`, `sigqueue`: `SI_USER`, `SI_TKILL`,
-/// `SI_QUEUE`), not one the kernel raised for an instruction. A sent SIGSEGV or SIGBUS
-/// is not the fault of the instruction at RIP (#636).
+/// A signal from userspace, not one the kernel raised for an instruction: any
+/// `si_code <= 0`, the kernel's own `SI_FROMUSER` test. That is `kill` (`SI_USER`),
+/// `sigqueue` (`SI_QUEUE`), `tgkill` (`SI_TKILL`), a POSIX timer (`SI_TIMER`), a
+/// message queue (`SI_MESGQ`), async I/O (`SI_ASYNCIO`, `SI_SIGIO`, `SI_ASYNCNL`). A
+/// sent SIGSEGV or SIGBUS is not the fault of the instruction at RIP (#636, #642).
 pub fn is_sent(si: Option<SigInfo>) -> bool {
-    si.is_some_and(|si| matches!(si.code(), libc::SI_USER | libc::SI_TKILL | libc::SI_QUEUE))
+    si.is_some_and(|si| si.code() <= 0)
 }
 
 /// A signal by name, with or without the `SIG` prefix, in any case (`"SIGUSR1"`,
@@ -435,6 +434,38 @@ mod tests {
         assert_eq!(j["value"], 0x1_0000_0007u64);
     }
 
+    // #642: every userspace si_code (<= 0) is a sent signal, not only kill, tgkill and
+    // sigqueue: a POSIX timer's or a message queue's SIGSEGV is no instruction's fault.
+    #[test]
+    fn every_userspace_si_code_is_sent() {
+        let with_code = |signo, code| {
+            let mut si = SigInfo::sent_by(signo, 1, 0);
+            si.write_i32(CODE, code);
+            Some(si)
+        };
+        let user = [
+            libc::SI_USER,
+            libc::SI_QUEUE,
+            libc::SI_TIMER,
+            libc::SI_MESGQ,
+            libc::SI_ASYNCIO,
+            libc::SI_SIGIO,
+            libc::SI_TKILL,
+            -7,  // SI_DETHREAD
+            -60, // SI_ASYNCNL
+        ];
+        for signo in [libc::SIGSEGV, libc::SIGBUS] {
+            for code in user {
+                assert!(is_sent(with_code(signo, code)), "{signo} {code}");
+            }
+            // SEGV_MAPERR / BUS_ADRALN, SEGV_ACCERR / BUS_ADRERR, SI_KERNEL (a #GP).
+            for code in [1, 2, 3, libc::SI_KERNEL] {
+                assert!(!is_sent(with_code(signo, code)), "{signo} {code}");
+            }
+        }
+        assert!(!is_sent(None));
+    }
+
     #[test]
     fn only_traps_a_process_sent_are_the_targets() {
         let sent = |code| {
@@ -442,7 +473,12 @@ mod tests {
             si.write_i32(CODE, code);
             Some(si)
         };
-        for code in [libc::SI_USER, libc::SI_TKILL, libc::SI_QUEUE] {
+        for code in [
+            libc::SI_USER,
+            libc::SI_TKILL,
+            libc::SI_QUEUE,
+            libc::SI_TIMER,
+        ] {
             assert!(is_sent_trap(sent(code)), "{code}");
         }
         // int3, TRAP_BRKPT, TRAP_TRACE, TRAP_HWBKPT, a ptrace notification.
@@ -454,6 +490,17 @@ mod tests {
         assert_eq!(parse_signal_name("alrm").unwrap(), Signal::SIGALRM);
         assert_eq!(parse_signal_name(" SIGPIPE ").unwrap(), Signal::SIGPIPE);
         assert!(parse_signal_name("SIGNOPE").is_err());
+        // #642: a real-time name takes `+n` after SIGRTMIN and `-n` after SIGRTMAX only.
+        for bad in [
+            "SIGRTMIN1",
+            "rtmin1",
+            "SIGRTMAX-+1",
+            "rtmax-+1",
+            "SIGRTMIN+",
+        ] {
+            assert!(parse_signal_name(bad).is_err(), "{bad}");
+        }
+        assert_eq!(parse_signal_name("rtmax-1").unwrap().as_i32(), 63);
     }
 
     #[test]
