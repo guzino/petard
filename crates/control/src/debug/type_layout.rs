@@ -307,7 +307,8 @@ impl NameFilter {
 }
 
 /// One `type_layout` member as a line: `+0x8 b: long [8] @0x55d0… = 2`, with
-/// `bits a..b of the struct (bytes c..d, type size n)` for bitfields in place of `[n]`;
+/// `bits a..b of the struct (bytes c..d, type size n)` for bitfields in place of `[n]`
+/// (`N bits at an unknown position (type size n)` when the bits cannot be placed);
 /// address and value appear only when an instance was given. An unknown offset is `+?`.
 fn member_line(m: &Value) -> String {
     let mut s = match m["offset"].as_u64() {
