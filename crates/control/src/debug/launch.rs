@@ -1,0 +1,289 @@
+// Copyright 2026 Guzino (https://github.com/guzino)
+// SPDX-License-Identifier: Apache-2.0
+
+//! `launch` and `reset` of the target, sanitizer defaults, and reaping.
+
+use super::*;
+
+/// Sanitizer option variables whose `detect_leaks` `launch` defaults to 0 (#473).
+const LEAK_OPTION_VARS: [&str; 2] = ["ASAN_OPTIONS", "LSAN_OPTIONS"];
+
+/// LeakSanitizer stops the world with its own ptrace, which fails while Petard is the
+/// tracer, so an ASan target would end in a fatal LSan error instead of its real exit.
+/// For each of `LEAK_OPTION_VARS` (the caller's `env`, else `inherited`): unset gets
+/// `detect_leaks=0`, set without `detect_leaks` gets `:detect_leaks=0` appended, and an
+/// explicit `detect_leaks` is kept. An explicit `detect_leaks=1` adds a warning and leaves
+/// the other variable alone, since a default there would override the caller's choice.
+/// Returns only the variables Petard set or changed, with their full new values.
+pub(super) fn sanitizer_env_defaults(
+    env: &HashMap<String, String>,
+    inherited: impl Fn(&str) -> Option<String>,
+) -> (BTreeMap<String, String>, Vec<String>) {
+    let effective: Vec<(&str, Option<String>)> = LEAK_OPTION_VARS
+        .iter()
+        .map(|key| (*key, env.get(*key).cloned().or_else(|| inherited(key))))
+        .collect();
+    let enabled: Vec<&str> = effective
+        .iter()
+        .filter(|(_, v)| v.as_deref().and_then(detect_leaks_flag) == Some(true))
+        .map(|(key, _)| *key)
+        .collect();
+    if !enabled.is_empty() {
+        let warning = format!(
+            "{} sets detect_leaks=1: LeakSanitizer fails under ptrace; expect a fatal LSan error at exit",
+            enabled.join(" and ")
+        );
+        return (BTreeMap::new(), vec![warning]);
+    }
+    let mut defaults = BTreeMap::new();
+    for (key, value) in effective {
+        let merged = match value.as_deref() {
+            None | Some("") => "detect_leaks=0".to_string(),
+            Some(v) if detect_leaks_flag(v).is_some() => continue,
+            Some(v) => format!("{v}:detect_leaks=0"),
+        };
+        defaults.insert(key.to_string(), merged);
+    }
+    (defaults, Vec::new())
+}
+
+/// The last `detect_leaks` value in a sanitizer options string, if any. Sanitizers split
+/// options on `:`, `,` and whitespace and read 1/true/yes as on.
+fn detect_leaks_flag(options: &str) -> Option<bool> {
+    options
+        .split(|c: char| c == ':' || c == ',' || c.is_whitespace())
+        .filter_map(|o| o.strip_prefix("detect_leaks="))
+        .next_back()
+        .map(|v| {
+            matches!(
+                v.trim_matches(|c| c == '"' || c == '\''),
+                "1" | "true" | "yes"
+            )
+        })
+}
+
+impl DebugSession {
+    /// Launch `binary` under ptrace in `cwd` (the project root when the caller has one).
+    /// A relative `binary` resolves against `cwd`; stdout/stderr are captured. With
+    /// `aslr` false the target runs with `ADDR_NO_RANDOMIZE` (gdb's default).
+    pub fn launch(
+        &mut self,
+        binary: &str,
+        args: &[String],
+        env: &HashMap<String, String>,
+        cwd: Option<&Path>,
+        aslr: bool,
+        stop_at_exit: StopAtExit,
+    ) -> Result<serde_json::Value> {
+        // Phase 3: allow multiple live targets; new launch becomes active.
+        self.sweep_dead_targets();
+        let resolved = match cwd {
+            Some(dir) if Path::new(binary).is_relative() => dir.join(binary),
+            _ => Path::new(binary).to_path_buf(),
+        };
+        if !resolved.exists() {
+            bail!(
+                "binary not found: {}{}",
+                resolved.display(),
+                cwd.map(|d| format!(" (relative paths resolve against {})", d.display()))
+                    .unwrap_or_default()
+            );
+        }
+        let binary = resolved.to_string_lossy().into_owned();
+        let (env_defaults, warnings) = sanitizer_env_defaults(env, |k| std::env::var(k).ok());
+
+        // Use Command::pre_exec (runs in the child after fork) so we never
+        // call fork() directly from the multithreaded tokio runtime.
+        let mut cmd = Command::new(&binary);
+        cmd.args(args)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .envs(env.iter().map(|(k, v)| (k.as_str(), v.as_str())))
+            .envs(env_defaults.iter().map(|(k, v)| (k.as_str(), v.as_str())));
+        if let Some(dir) = cwd {
+            cmd.current_dir(dir);
+        }
+        let mut persona_pipe = launch_env::PersonaPipe::new().context("persona pipe")?;
+        let report_fd = persona_pipe.child_fd();
+        unsafe {
+            cmd.pre_exec(move || {
+                ptrace::traceme().map_err(std::io::Error::other)?;
+                launch_env::apply_in_child(aslr, report_fd);
+                Ok(())
+            });
+        }
+        let spawned = cmd.spawn();
+        persona_pipe.close_write();
+        let mut child_proc = spawned.context("spawn target under ptrace")?;
+        let child = Pid::from_raw(child_proc.id() as i32);
+        let output = OutputCapture::spawn(child_proc.stdout.take(), child_proc.stderr.take());
+        // Drop Child without waiting; we own the process via ptrace.
+        std::mem::forget(child_proc);
+        let binary = binary.as_str();
+
+        let status = wait_for_stop(child).inspect_err(|_| {
+            self.forget_pid(child.as_raw(), "launch_wait_failed");
+        })?;
+        if matches!(
+            status,
+            WaitStatus::Exited(_, _) | WaitStatus::Signaled(_, _, _)
+        ) {
+            self.note_process_gone(child, &status);
+            bail!("target exited during launch: {status:?}");
+        }
+        ptrace::setoptions(
+            child,
+            stop_at_exit.ptrace_options(
+                ptrace::Options::PTRACE_O_TRACEEXEC
+                    | ptrace::Options::PTRACE_O_EXITKILL
+                    | ptrace::Options::PTRACE_O_TRACESYSGOOD
+                    | ptrace::Options::PTRACE_O_TRACECLONE
+                    | ptrace::Options::PTRACE_O_TRACEFORK
+                    | ptrace::Options::PTRACE_O_TRACEVFORK
+                    | ptrace::Options::PTRACE_O_TRACEVFORKDONE,
+            ),
+        )
+        .context("setoptions")?;
+
+        let raw = child.as_raw();
+        let persona = launch_env::read_personality(raw);
+        let aslr_fields = launch_env::aslr_report(aslr, persona, persona_pipe.failure());
+        let aslr_disabled = aslr_fields.get("aslr_disabled").and_then(Value::as_bool);
+        self.symbols.forget_process(raw);
+        self.proc_events.remove(&raw);
+        let mut tasks = Tasks::new(raw);
+        tasks.petard_pid = petard_pid_seen_by(raw);
+        self.targets.insert(
+            raw,
+            TargetSlot {
+                pid: child,
+                binary: Some(binary.to_string()),
+                args: args.to_vec(),
+                breakpoints: HashMap::new(),
+                hw_slots: [None; HW_BREAKPOINT_SLOTS],
+                next_bp_id: 1,
+                pending_rearm: None,
+                vforking: Vec::new(),
+                tasks,
+                timeout_stop_unanswered: false,
+                output: Some(Arc::clone(&output)),
+                env_defaults: env_defaults.clone(),
+                stop_at_exit,
+                final_state: None,
+                process_exit_claimed: false,
+                aslr_disabled,
+                forced_returns: Vec::new(),
+                signal_events: Vec::new(),
+                signal_policy: SignalPolicy::default(),
+            },
+        );
+        self.last_output = Some((raw, output));
+        self.active_pid = Some(raw);
+        self.mem_launched(raw, "launch");
+        self.start_hit_log(raw, "launch");
+        let process_id = self.sync_ir_process("stopped");
+        let maps = self.maps().map_err(|e| self.escalate_gone(e))?;
+        self.sync_ir_maps(&maps, &process_id);
+        let _ = self.refresh_threads_ir(&process_id);
+        let mut result = serde_json::json!({
+            "pid": raw,
+            "binary": binary,
+            "cwd": cwd.map(|d| d.display().to_string()),
+            "maps": maps,
+            "active_pid": raw,
+            "target_count": self.targets.len(),
+            "env_defaults": env_defaults,
+            "stop_at_exit": stop_at_exit.name(),
+            "auxv_random": self.auxv_random(child),
+            "env_digest": launch_env::env_digest(raw),
+        });
+        let mut warnings = warnings;
+        if let Some(err) = aslr_fields.get("aslr_error").and_then(Value::as_str) {
+            warnings.push(err.to_string());
+        }
+        if let Some(obj) = result.as_object_mut() {
+            obj.extend(aslr_fields);
+        }
+        if !warnings.is_empty() {
+            result["warnings"] = serde_json::json!(warnings);
+        }
+        Ok(result)
+    }
+
+    /// Kill all live targets and clear the session.
+    pub fn reset(&mut self) -> Result<serde_json::Value> {
+        let pids: Vec<i32> = self.targets.keys().copied().collect();
+        for &pid in &pids {
+            if let Some(slot) = self.targets.get(&pid) {
+                restore_slot_originals(slot);
+            }
+            let p = Pid::from_raw(pid);
+            let others: Vec<i32> = self
+                .targets
+                .get(&pid)
+                .map(|s| s.tasks.tids().into_iter().filter(|t| *t != pid).collect())
+                .unwrap_or_default();
+            // A process already exiting (parked at its `exiting` stop, #490) drops this
+            // SIGKILL: its tasks only end once resumed, which `reap_killed` does. The
+            // leader's death is only reported once every traced thread is reaped.
+            let leader_traced = self
+                .targets
+                .get(&pid)
+                .is_some_and(|s| s.tasks.leader_traced());
+            let _ = signals::kill(p, Signal::SIGKILL);
+            for tid in others {
+                reap_killed(Pid::from_raw(tid));
+            }
+            // A leader that had exited before the attach is not ours to reap (#593).
+            if leader_traced {
+                reap_killed(p);
+                let _ = signals::detach(p, None);
+            }
+            self.forget_pid(pid, "reset");
+        }
+        self.active_pid = None;
+        self.ir.clear_session_runtime();
+        Ok(serde_json::json!({ "ok": true, "killed": pids }))
+    }
+}
+
+/// Reap a SIGKILLed tracee so it does not linger as a zombie in `ps`: its final
+/// status, unless it was already reaped.
+///
+/// Never a blocking wait: a task in a ptrace stop we already collected (its exit stop,
+/// #490, most of all) reports nothing more until it is resumed, and a process already
+/// exiting drops the SIGKILL that would wake it. So every pass resumes the task
+/// (PTRACE_CONT fails harmlessly on one that is not stopped) and polls. Gives up after
+/// `REAP_KILLED_LIMIT` rather than wedge the session.
+pub(super) fn reap_killed(pid: Pid) -> Option<WaitStatus> {
+    let deadline = Instant::now() + REAP_KILLED_LIMIT;
+    let mut nap = Duration::from_micros(50);
+    loop {
+        let _ = signals::cont(pid, None);
+        match waitpid(pid, Some(WaitPidFlag::__WALL | WaitPidFlag::WNOHANG)) {
+            Ok(s @ (WaitStatus::Exited(..) | WaitStatus::Signaled(..))) => return Some(s),
+            Ok(_) | Err(Errno::EINTR) => {}
+            Err(_) => return None,
+        }
+        if Instant::now() >= deadline {
+            tracing::warn!(pid = pid.as_raw(), "killed task not reaped in time");
+            return None;
+        }
+        std::thread::sleep(nap);
+        nap = (nap * 2).min(Duration::from_millis(5));
+    }
+}
+
+/// How long `reap_killed` waits for one killed task to die.
+const REAP_KILLED_LIMIT: Duration = Duration::from_secs(5);
+
+pub(super) fn wait_for_stop(pid: Pid) -> Result<WaitStatus> {
+    loop {
+        let status = waitpid(pid, Some(WaitPidFlag::empty())).context("waitpid")?;
+        match status {
+            WaitStatus::StillAlive => continue,
+            s => return Ok(s),
+        }
+    }
+}

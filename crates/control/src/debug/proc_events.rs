@@ -1,0 +1,519 @@
+// Copyright 2026 Guzino (https://github.com/guzino)
+// SPDX-License-Identifier: Apache-2.0
+
+//! Target output and process events (fork, vfork, exec, clone) carried on
+//! the next stop.
+
+use super::*;
+
+/// Most process events one stop result carries; later ones only count as dropped.
+const PROC_EVENTS_PER_STOP: usize = 32;
+
+/// Process events absorbed while a target ran, held for its next stop result.
+#[derive(Default)]
+pub(super) struct ProcEvents {
+    pub(super) rows: Vec<Value>,
+    pub(super) dropped: BTreeMap<&'static str, u64>,
+    pub(super) threads_created: u64,
+    /// What execs did to the breakpoints (`rebind_breakpoints_at_exec`); not capped
+    /// like `rows`, so a burst of forks never hides a dropped breakpoint.
+    pub(super) breakpoints_reresolved: Vec<Value>,
+    pub(super) breakpoints_dropped: Vec<Value>,
+}
+
+impl DebugSession {
+    /// Captured stdout/stderr tail of the active target, or of the last launched one
+    /// after it exited.
+    pub fn read_output(&mut self, max_bytes: usize) -> Result<serde_json::Value> {
+        let pid = self
+            .active_pid
+            .or_else(|| self.last_output.as_ref().map(|(p, _)| *p))
+            .ok_or_else(|| {
+                anyhow!("no launched target; output is captured for launch, not attach")
+            })?;
+        let cap = self.output_for(pid).ok_or_else(|| {
+            anyhow!("target {pid} was attached, not launched; its output is not captured")
+        })?;
+        // Between tool calls a live target is stopped: everything it printed is in the
+        // pipes already (#628).
+        cap.sync();
+        let mut out = cap.snapshot(max_bytes);
+        out["pid"] = serde_json::json!(pid);
+        out["live"] = serde_json::json!(self.targets.contains_key(&pid));
+        Ok(out)
+    }
+
+    fn output_for(&self, pid: i32) -> Option<Arc<OutputCapture>> {
+        if let Some(cap) = self.targets.get(&pid).and_then(|t| t.output.clone()) {
+            return Some(cap);
+        }
+        self.last_output
+            .as_ref()
+            .filter(|(p, _)| *p == pid)
+            .map(|(_, c)| Arc::clone(c))
+    }
+
+    /// Add the stop pc's `symbol+off (file:line)` and any new target output.
+    pub(super) fn annotate_stop(&mut self, mut reason: StopReason, pid: i32) -> StopReason {
+        let gone = matches!(reason.kind.as_str(), "exited" | "signaled");
+        if !gone && self.targets.contains_key(&pid) {
+            let tid = self.current_tid().unwrap_or(Pid::from_raw(pid));
+            reason.syscall_entry = syscall_entry_of(tid.as_raw());
+            if let Ok((regions, resolver)) = self.regions_and_resolver() {
+                let tid = self.current_tid().unwrap_or(Pid::from_raw(pid));
+                let rip = get_user_regs(tid)
+                    .ok()
+                    .and_then(|r| r.get("rip").and_then(Value::as_u64));
+                reason.location = rip.and_then(|rip| resolver.label(rip));
+                let details = reason
+                    .watch
+                    .iter_mut()
+                    .chain(reason.watches.iter_mut().flatten());
+                for w in details {
+                    if let Some(pc) = w["pc_after"].as_u64() {
+                        w["pc_after_location"] = serde_json::json!(resolver.label(pc));
+                        // The trap fires after the access: pc_after - 1 is inside the
+                        // instruction that made it, so its line is the writer's line.
+                        w["writer_location"] = serde_json::json!(resolver.label(pc - 1));
+                    }
+                    // Heap and stack addresses have no symbol: fall back to the region
+                    // summary.
+                    if let Some(addr) = w["addr"].as_u64() {
+                        let location = resolver.label(addr).or_else(|| {
+                            Some(self.classify_with(addr, &regions, &resolver).ok()?.summary)
+                        });
+                        w["addr_location"] = serde_json::json!(location);
+                    }
+                }
+            }
+        }
+        if let Some(cap) = self.output_for(pid) {
+            if gone {
+                cap.settle(Duration::from_millis(300));
+            } else {
+                // Stopped: what it wrote before the stop is all in the pipes, maybe not
+                // read by the capture threads yet (an `exiting` stop's last line, #628).
+                cap.sync();
+            }
+            reason.output = cap.take_new();
+        }
+        self.drain_proc_events(&mut reason, pid);
+        reason
+    }
+
+    /// `stop` without a stop reason: put the queued process events (`events`,
+    /// `events_dropped`, `threads_created`) on its result so the next stop does not
+    /// report them as new.
+    pub(super) fn add_pending_proc_events(&mut self, out: &mut Value, pid: i32) {
+        let mut reason = StopReason::default();
+        self.drain_proc_events(&mut reason, pid);
+        if let (Ok(Value::Object(fields)), Some(obj)) =
+            (serde_json::to_value(&reason), out.as_object_mut())
+        {
+            for key in [
+                "events",
+                "events_dropped",
+                "threads_created",
+                "breakpoints_reresolved",
+                "breakpoints_dropped",
+            ] {
+                if let Some(v) = fields.get(key) {
+                    obj.insert(key.into(), v.clone());
+                }
+            }
+        }
+    }
+
+    /// Move the process events queued for `pid` into `reason`.
+    fn drain_proc_events(&mut self, reason: &mut StopReason, pid: i32) {
+        let Some(q) = self.proc_events.remove(&pid) else {
+            return;
+        };
+        reason.events = (!q.rows.is_empty()).then_some(q.rows);
+        reason.events_dropped = (!q.dropped.is_empty()).then(|| {
+            q.dropped
+                .into_iter()
+                .map(|(k, n)| (k.to_string(), n))
+                .collect()
+        });
+        reason.threads_created = (q.threads_created > 0).then_some(q.threads_created);
+        reason.breakpoints_reresolved =
+            (!q.breakpoints_reresolved.is_empty()).then_some(q.breakpoints_reresolved);
+        reason.breakpoints_dropped =
+            (!q.breakpoints_dropped.is_empty()).then_some(q.breakpoints_dropped);
+    }
+
+    /// New threads join the task table (and count in `threads_created`); forked children
+    /// are let go. Fork, vfork and exec are recorded for the next stop result
+    /// (`record_proc_event`). Returns true for an exit stop `stop_at_exit` asks to
+    /// report (`note_exit_stop`).
+    pub(super) fn track_ptrace_event(&mut self, tid: i32, event: i32) -> bool {
+        let new_task = || ptrace::getevent(Pid::from_raw(tid)).ok().map(|v| v as i32);
+        if event == libc::PTRACE_EVENT_EXIT {
+            return self.note_exit_stop(tid);
+        } else if event == libc::PTRACE_EVENT_CLONE {
+            if let Some(child) = new_task() {
+                if let Ok(slot) = self.active_slot_mut() {
+                    slot.tasks.add_new_thread(child);
+                }
+                if let Some(pid) = self.active_pid {
+                    self.proc_events.entry(pid).or_default().threads_created += 1;
+                }
+            }
+        } else if event == libc::PTRACE_EVENT_FORK {
+            if let Some(child) = new_task() {
+                self.release_fork_child(child);
+                self.record_proc_event(tid, "fork", |e| e["child_pid"] = child.into());
+            }
+        } else if event == libc::PTRACE_EVENT_VFORK {
+            if let Some(child) = new_task() {
+                self.release_vfork_child(tid, child);
+                self.record_proc_event(tid, "vfork", |e| e["child_pid"] = child.into());
+            }
+        } else if event == libc::PTRACE_EVENT_VFORK_DONE {
+            self.end_vfork(tid);
+        } else if event == libc::PTRACE_EVENT_EXEC {
+            // execve killed every other thread, including any waiting on a vfork
+            // child (they never report VFORK_DONE), and the exec'ing thread took the
+            // leader's tid, so a bare tid in `vforking` can look alive. No vfork child
+            // shares the new image: nothing is lifted any more. The leader's tid now
+            // names the exec'ing thread, alive whatever exit stop the old leader made.
+            let former_tid = new_task().filter(|&t| t != tid);
+            if let Ok(slot) = self.active_slot_mut() {
+                slot.vforking.clear();
+                slot.process_exit_claimed = false;
+                let leader = slot.pid.as_raw();
+                // A worker that exec'd is the leader now (#541): its own tid is gone, and
+                // the leader's entry takes over a SIGSTOP of ours it has not taken yet.
+                let former = former_tid.and_then(|t| slot.tasks.get(t).cloned());
+                if let Some(t) = former_tid {
+                    slot.tasks.remove(t);
+                }
+                if let Some(t) = slot.tasks.get_mut(leader) {
+                    t.exit_seen = false;
+                    t.exiting = false;
+                    t.group_exit = false;
+                    if let Some(former) = former {
+                        t.sigstop_pending = former.sigstop_pending;
+                        t.held = None;
+                        t.deliver = None;
+                        t.withheld = None;
+                    }
+                }
+            }
+            let path = fs::read_link(format!("/proc/{tid}/exe"))
+                .ok()
+                .map(|p| p.to_string_lossy().into_owned());
+            self.record_proc_event(tid, "exec", |e| {
+                e["path"] = path.clone().into();
+                if let Some(t) = former_tid {
+                    e["former_tid"] = t.into();
+                }
+            });
+            self.rebind_breakpoints_at_exec(tid, path);
+        }
+        false
+    }
+
+    /// `tid` is in its PTRACE_EVENT_EXEC stop. The old image is gone with every int3
+    /// planted in it, so nothing is restored, and the kernel cleared the debug registers.
+    /// Breakpoints set by symbol or file:line in the main executable are looked up in the
+    /// new one and planted there under the same id; the rest are dropped (raw addresses
+    /// and register expressions name nothing in the new image, watchpoints watch the old
+    /// image's data, shared libraries are not mapped yet). The hit log starts over, since
+    /// its pcs and labels describe the old image. Both lists go on the next stop result.
+    fn rebind_breakpoints_at_exec(&mut self, tid: i32, path: Option<String>) {
+        let Some(pid) = self.active_pid else {
+            return;
+        };
+        let Ok(slot) = self.active_slot_mut() else {
+            return;
+        };
+        if path.is_some() {
+            slot.binary = path;
+        }
+        slot.pending_rearm = None;
+        slot.hw_slots = [None; HW_BREAKPOINT_SLOTS];
+        let mut old: Vec<Breakpoint> = slot.breakpoints.drain().map(|(_, bp)| bp).collect();
+        old.sort_by_key(|bp| bp.id);
+        self.symbols.forget_process(pid);
+        self.start_hit_log(pid, "exec");
+        let t = Pid::from_raw(tid);
+        let mut reresolved = Vec::new();
+        let mut dropped = Vec::new();
+        for bp in old {
+            let (id, kind, old_addr) = (bp.id, bp.kind.name(), bp.addr);
+            let spec = bp.origin.as_ref().map(|o| o.spec.clone());
+            let planted = self
+                .exec_address_of(&bp)
+                .and_then(|addr| self.plant_after_exec(t, bp, addr));
+            match planted {
+                Ok(addr) => {
+                    let location = self.resolver().ok().and_then(|r| r.label(addr));
+                    reresolved.push(serde_json::json!({
+                        "id": id,
+                        "kind": kind,
+                        "spec": spec,
+                        "old_addr_hex": format!("0x{old_addr:x}"),
+                        "addr": addr,
+                        "addr_hex": format!("0x{addr:x}"),
+                        "location": location,
+                    }));
+                }
+                Err(reason) => {
+                    let mut row = serde_json::json!({
+                        "id": id,
+                        "kind": kind,
+                        "addr_hex": format!("0x{old_addr:x}"),
+                        "reason": reason,
+                    });
+                    if let Some(spec) = spec {
+                        row["spec"] = spec.into();
+                    }
+                    dropped.push(row);
+                }
+            }
+        }
+        self.sync_ir_breakpoints();
+        let queue = self.proc_events.entry(pid).or_default();
+        queue.breakpoints_reresolved.extend(reresolved);
+        queue.breakpoints_dropped.extend(dropped);
+    }
+
+    /// Where `bp` goes in the image just exec'd, or why it has no place there.
+    fn exec_address_of(&mut self, bp: &Breakpoint) -> Result<u64, String> {
+        if matches!(bp.kind, BreakpointKind::Watch { .. }) {
+            return Err("watchpoint: the data it watched belonged to the old image".into());
+        }
+        let Some(origin) = &bp.origin else {
+            return Err(
+                "set by address or register expression, which names nothing in the new image"
+                    .into(),
+            );
+        };
+        let spec = &origin.spec;
+        if !origin.in_main {
+            return Err(format!(
+                "`{spec}` was in a shared library, not loaded yet when the new image starts; set it again once it is"
+            ));
+        }
+        let resolver = self.resolver().map_err(|e| format!("{e:#}"))?;
+        let addr = resolver
+            .resolve_str(spec)
+            .map_err(|e| format!("`{spec}` does not resolve in the new image: {e:#}"))?;
+        if resolver.module_of(addr).map(|m| m.0) != resolver.main_module_path() {
+            return Err(format!(
+                "`{spec}` resolves outside the new main executable (0x{addr:x})"
+            ));
+        }
+        let spec = spec.clone();
+        let addr = self.past_go_prologue(Some(&spec), addr).unwrap_or(addr);
+        if matches!(bp.kind, BreakpointKind::Software) {
+            if let InstructionBoundary::Inside(why) = self.instruction_boundary(addr) {
+                return Err(format!("{why}; set it again with force"));
+            }
+        }
+        Ok(addr)
+    }
+
+    /// Plant `bp` at `addr` in the new image through the exec'ing thread `t`, keeping
+    /// its id, DR slot, condition, action and hit count. Returns `addr`.
+    fn plant_after_exec(&mut self, t: Pid, bp: Breakpoint, addr: u64) -> Result<u64, String> {
+        let slot = self.active_slot_mut().map_err(|e| format!("{e:#}"))?;
+        let original = match bp.kind {
+            BreakpointKind::Software => {
+                // A second breakpoint on one address: the first one's int3 is no program text.
+                let original = match slot.planted_original(addr) {
+                    Some(o) => o,
+                    None => {
+                        let mut byte = [0u8; 1];
+                        read_proc_mem(t, addr, &mut byte).map_err(|e| format!("{e:#}"))?;
+                        byte[0]
+                    }
+                };
+                write_proc_mem(t, addr, &[0xCCu8]).map_err(|e| format!("{e:#}"))?;
+                Some(original)
+            }
+            _ => {
+                let hw = bp.hw_slot.ok_or("hardware breakpoint without a DR slot")?;
+                install_hw_breakpoint(t, hw, addr).map_err(|e| format!("{e:#}"))?;
+                slot.hw_slots[hw as usize] = Some(bp.id);
+                None
+            }
+        };
+        slot.breakpoints.insert(
+            bp.id,
+            Breakpoint {
+                addr,
+                original,
+                ..bp
+            },
+        );
+        Ok(addr)
+    }
+
+    /// Queue `{kind, tid, at, caller, ...}` for the active target's next stop result.
+    /// `at` labels the reporting thread's pc (in libc, just after the syscall) and
+    /// `caller` the return address of the first frame outside libc. An exec has neither:
+    /// its pc is in the new image, which the cached symbols do not describe yet.
+    fn record_proc_event(&mut self, tid: i32, kind: &'static str, fill: impl FnOnce(&mut Value)) {
+        let Some(pid) = self.active_pid else {
+            return;
+        };
+        let queue = self.proc_events.entry(pid).or_default();
+        if queue.rows.len() >= PROC_EVENTS_PER_STOP {
+            *queue.dropped.entry(kind).or_default() += 1;
+            return;
+        }
+        let mut row = serde_json::json!({ "kind": kind, "tid": tid });
+        if kind != "exec" {
+            if let Ok(regs) = read_user_regs(Pid::from_raw(tid)) {
+                let symbols = self.regions_and_resolver().ok();
+                let shadow = self.breakpoint_shadow();
+                let label = |pc: u64| {
+                    symbols
+                        .as_ref()
+                        .and_then(|(_, r)| r.label(pc))
+                        .unwrap_or_else(|| format!("0x{pc:x}"))
+                };
+                row["at"] = label(regs.rip).into();
+                let caller = symbols.as_ref().and_then(|(regions, r)| {
+                    first_pc_outside_libc(tid, &regs, regions, r, &shadow)
+                });
+                // A static binary has no separate libc: the caller would be `at` again.
+                if let Some(pc) = caller.filter(|&pc| pc != regs.rip) {
+                    row["caller"] = label(pc).into();
+                }
+            }
+        }
+        fill(&mut row);
+        self.proc_events.entry(pid).or_default().rows.push(row);
+    }
+
+    /// A vfork child (`vfork`, and `posix_spawn`, which glibc's `system` and `popen`
+    /// use) runs in the parent's memory until it execs or exits, so its int3 bytes are
+    /// the parent's. Lift every software breakpoint so the child cannot trap on one,
+    /// let the child go, and re-plant at `PTRACE_EVENT_VFORK_DONE` (`end_vfork`). The
+    /// kernel keeps the vforking thread suspended meanwhile; other threads of the
+    /// parent run without software breakpoints for that short window, as under gdb,
+    /// and nothing plants int3 until then (`int3_lifted`).
+    ///
+    /// Writes go through the stopped child: the leader may be running when another
+    /// thread vforks, and `PTRACE_POKEDATA` (needed for read-only text) only works on a
+    /// task in a ptrace stop.
+    fn release_vfork_child(&mut self, tid: i32, child: i32) {
+        let c = Pid::from_raw(child);
+        let _ = waitpid(c, Some(WaitPidFlag::__WALL));
+        if let Ok(slot) = self.active_slot_mut() {
+            for bp in slot.breakpoints.values() {
+                if let Some(original) = bp.original {
+                    if let Err(e) = write_proc_mem(c, bp.addr, &[original]) {
+                        tracing::warn!(addr = bp.addr, "lift for vfork child: {e:#}");
+                    }
+                }
+                if let Some(hw) = bp.hw_slot {
+                    let _ = clear_hw_breakpoint(c, hw);
+                }
+            }
+            let tasks = &slot.tasks;
+            slot.vforking.retain(|&t| tasks.contains(t));
+            slot.vforking.push(tid);
+        }
+        let _ = signals::detach(c, None);
+    }
+
+    /// The vfork child exec'd or exited: once no vfork child shares the memory any
+    /// more, put int3 back on every enabled software breakpoint. The one being stepped
+    /// off (`pending_rearm`) keeps its original byte; the step-off re-plants it. Writes
+    /// go through `tid`, the vforking thread, which is in its VFORK_DONE ptrace stop.
+    fn end_vfork(&mut self, tid: i32) {
+        let Ok(slot) = self.active_slot_mut() else {
+            return;
+        };
+        let Some(at) = slot.vforking.iter().position(|&t| t == tid) else {
+            return;
+        };
+        slot.vforking.remove(at);
+        if slot.int3_lifted() {
+            return;
+        }
+        let t = Pid::from_raw(tid);
+        let stepping_off = slot.pending_rearm.map(|(id, _)| id);
+        for bp in slot.breakpoints.values() {
+            if bp.enabled
+                && matches!(bp.kind, BreakpointKind::Software)
+                && Some(bp.id) != stepping_off
+            {
+                if let Err(e) = write_proc_mem(t, bp.addr, &[0xCCu8]) {
+                    tracing::warn!(addr = bp.addr, "re-plant after vfork: {e:#}");
+                }
+            }
+        }
+    }
+
+    /// A forked child starts traced (PTRACE_O_TRACEFORK) with its own copy of our int3
+    /// bytes and debug registers. Put the original bytes back and detach so it runs
+    /// normally. Not for vfork children, which share the parent's memory.
+    fn release_fork_child(&mut self, child: i32) {
+        let c = Pid::from_raw(child);
+        let _ = waitpid(c, Some(WaitPidFlag::__WALL));
+        if let Ok(slot) = self.active_slot() {
+            for bp in slot.breakpoints.values() {
+                if let Some(original) = bp.original {
+                    let _ = write_proc_mem(c, bp.addr, &[original]);
+                }
+                if let Some(hw) = bp.hw_slot {
+                    let _ = clear_hw_breakpoint(c, hw);
+                }
+            }
+        }
+        let _ = signals::detach(c, None);
+    }
+}
+
+/// Frames to unwind through libc before giving up on an event's caller.
+const EVENT_CALLER_MAX_FRAMES: usize = 8;
+
+/// The pc of the first frame of stopped thread `tid` that is not in libc: the return
+/// address into the program's call of `fork`, say. `None` when unwinding fails first, or
+/// when that pc is not code a symbol covers: glibc's `clone` (the vfork of `system` and
+/// `posix_spawn`) is marked outermost, so the frame-pointer fallback reads stack data,
+/// and glibc's `vfork` pops its return address before the syscall.
+fn first_pc_outside_libc(
+    tid: i32,
+    regs: &libc::user_regs_struct,
+    regions: &[memory::MemRegion],
+    resolver: &Resolver,
+    shadow: &BTreeMap<u64, u8>,
+) -> Option<u64> {
+    let in_libc = |pc: u64| {
+        regions.iter().any(|r| {
+            pc >= r.start
+                && pc < r.end
+                && Path::new(&r.path)
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(|n| n.starts_with("libc.so") || n.starts_with("libc-"))
+        })
+    };
+    let t = Pid::from_raw(tid);
+    let read_u64 = |addr: u64| read_u64_unpatched(t, shadow, addr);
+    let is_code = |pc: u64| {
+        regions
+            .iter()
+            .any(|r| pc >= r.start && pc < r.end && r.perms.contains('x'))
+            && resolver.locate(pc).is_some_and(|l| l.symbol.is_some())
+    };
+    let (mut pc, mut sp, mut bp) = (regs.rip, regs.rsp, regs.rbp);
+    for depth in 0..EVENT_CALLER_MAX_FRAMES {
+        if !in_libc(pc) {
+            return is_code(pc).then_some(pc);
+        }
+        let (ra, new_sp, new_bp, _) = unwind_step(resolver, &read_u64, depth, pc, sp, bp).ok()?;
+        if ra < 0x1000 || new_sp <= sp {
+            return None;
+        }
+        (pc, sp, bp) = (ra, new_sp, new_bp);
+    }
+    None
+}

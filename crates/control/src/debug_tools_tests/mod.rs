@@ -1,0 +1,69 @@
+// Copyright 2026 Guzino (https://github.com/guzino)
+// SPDX-License-Identifier: Apache-2.0
+
+//! Symbol-aware debugger tools against a small PIE C fixture: launch in the project
+//! root with captured output, symbol and file:line addresses, backtrace, and a data
+//! watchpoint. Needs gcc and ptrace (run inside the Docker test container).
+//!
+//! One submodule per area (`fixtures` and `helpers` hold what they share):
+//! - `addr_info`: `addr_info` address classification: globals, heap, stacks, TLS.
+//! - `attach`: `attach`: descendants, exited leaders, vforking workers and queued signals.
+//! - `breakpoints`: Software breakpoint placement and several breakpoints at one site.
+//! - `detach`: `detach`: held signals, late threads, watchpoints and the user's SIGSTOP.
+//! - `exec_vfork`: Breakpoints across vfork children and exec.
+//! - `exit`: Exit stops (`stop_at_exit`) and process ends with other threads stopped.
+//! - `force_return`: `force_return` across return types and ABIs.
+//! - `frames`: `frame_locals` and backtraces through PLT stubs and noreturn calls.
+//! - `go`: Go binaries: detection and function breakpoint placement.
+//! - `hit_log`: Log and conditional breakpoints and the hit log.
+//! - `launch`: `launch` options, sanitizers, runtime detection, ASLR and compressed DWARF.
+//! - `memory_view`: The memory view across stops, exits and targets.
+//! - `proc_events`: Fork, vfork, exec and clone events on stops.
+//! - `signals`: Siginfo on signal stops, signal policy and `send_signal`.
+//! - `sigstop`: Signal events and the user's SIGSTOP merged with Petard's own.
+//! - `step_off`: Stepping off a breakpoint with signals, faults and timers in flight.
+//! - `step_onto`: Hardware and software breakpoints at one address, and steps landing on them.
+//! - `symbols`: Symbols, demangling, reverse lookups, perf maps and disassembly.
+//! - `syscall_stops`: Breakpoints at syscalls, syscall-entry state and real-time signals.
+//! - `threads`: Breakpoints and steps in worker threads, thread listing and held traps.
+//! - `timeouts`: Continue timeouts, hung targets and writes refused at the exit stop.
+//! - `types`: `type_layout`, type names and writes to fields by name.
+//! - `wait_loop`: The wait loop: exits, execs and external signals during steps and continues.
+//! - `watch`: Watchpoints hit by wide stores and beside hardware breakpoints.
+
+use crate::mcp::{call_tool, AppState};
+use crate::review::test_support::scratch;
+use serde_json::{json, Value};
+use std::path::Path;
+use std::sync::Arc;
+use tokio::sync::Mutex;
+
+mod addr_info;
+mod attach;
+mod breakpoints;
+mod detach;
+mod exec_vfork;
+mod exit;
+mod fixtures;
+mod force_return;
+mod frames;
+mod go;
+mod helpers;
+mod hit_log;
+mod launch;
+mod memory_view;
+mod proc_events;
+mod signals;
+mod sigstop;
+mod step_off;
+mod step_onto;
+mod symbols;
+mod syscall_stops;
+mod threads;
+mod timeouts;
+mod types;
+mod wait_loop;
+mod watch;
+
+use self::fixtures::*;
+use self::helpers::*;

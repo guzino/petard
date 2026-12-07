@@ -1,0 +1,496 @@
+// Copyright 2026 Guzino (https://github.com/guzino)
+// SPDX-License-Identifier: Apache-2.0
+
+//! Single-stepping one thread: `step`, `step_over`, landing on breakpoints
+//! and watchpoints.
+
+use super::*;
+
+impl DebugSession {
+    pub fn step(&mut self) -> Result<serde_json::Value> {
+        let pid = self.require_live_pid()?.as_raw();
+        self.memory.resumed(pid);
+        let out = self.step_inner();
+        self.mem_settle(pid, &out);
+        out
+    }
+
+    fn step_inner(&mut self) -> Result<serde_json::Value> {
+        let pid = self.require_live_pid()?;
+        // A kill since the last stop (#582): its exit stops and deaths come first.
+        if let Some(reason) = self.settle_reports()? {
+            let reason = self.annotate_stop(reason, pid.as_raw());
+            return Ok(serde_json::json!({ "stop_reason": reason }));
+        }
+        if self.group_ending() {
+            self.active_slot_mut()?.pending_rearm = None;
+            if let Some(reason) = self.report_held_stop() {
+                let reason = self.annotate_stop(reason?, pid.as_raw());
+                return Ok(serde_json::json!({ "stop_reason": reason }));
+            }
+        }
+        let tid = self.active_slot()?.tasks.current;
+        let pending = self.active_slot().map(|s| s.pending_rearm).unwrap_or(None);
+        let mut stepped_off = None;
+        if pending.is_some_and(|(_, t)| t == tid) {
+            stepped_off = Some(self.step_past_pending_rearm()?);
+        }
+        // A system call instruction stepped off only to its syscall-entry stop (a signal
+        // came first, #631): the step goes on through the call below, as a step over a
+        // `syscall` does.
+        let entered_call = matches!(stepped_off, Some(None))
+            && self.active_slot().is_ok_and(|s| s.tasks.current == tid)
+            && at_syscall_entry_stop(tid);
+        if let Some(stepped_off) = stepped_off.filter(|_| !entered_call) {
+            let mut reason = match stepped_off {
+                Some(reason) => reason,
+                // On the current thread: the leader once a worker exec'd during the step.
+                None => StopReason {
+                    kind: "step".into(),
+                    signal: Some("SIGTRAP".into()),
+                    tid: Some(self.active_slot().map_or(tid, |s| s.tasks.current)),
+                    ..Default::default()
+                },
+            };
+            // The step-off can land on the next armed site (`tick` and `tick+1`).
+            if self.active_pid.is_some() {
+                self.take_step_landing(&mut reason)?;
+                self.settle_step_landing(&mut reason)?;
+            }
+            mark_plain_step(&mut reason);
+            if self.active_pid.is_some() {
+                self.sync_ir_process("stopped");
+            }
+            let reason = self.annotate_stop(reason, pid.as_raw());
+            return Ok(serde_json::json!({ "stop_reason": reason }));
+        }
+        // At the process's exit stop, or the leader's own: stepping would wait forever,
+        // because the leader's end is only reported once every other (stopped) thread
+        // is reaped. The same goes for a thread already past its exit stop, and for any
+        // thread once the process is ending. Finish the exit as `continue` does instead.
+        let exiting = self
+            .active_slot()?
+            .tasks
+            .get(tid)
+            .is_some_and(|t| t.exiting && (t.group_exit || tid == pid.as_raw()) || t.dying());
+        if exiting || self.group_ending() {
+            let reason = self.cont_inner(None)?;
+            let reason = self.annotate_stop(reason, pid.as_raw());
+            return Ok(serde_json::json!({ "stop_reason": reason }));
+        }
+        // Another thread sits on a restored breakpoint site: re-plant it first. A fault
+        // there is reported in place of this step.
+        if let Some(reason) = self.step_past_pending_rearm()? {
+            let reason = self.annotate_stop(reason, pid.as_raw());
+            return Ok(serde_json::json!({ "stop_reason": reason }));
+        }
+        // The selected thread already stopped while another stop was being reported:
+        // report that stop instead of stepping from it, as `continue` does.
+        let held = self
+            .active_slot_mut()?
+            .tasks
+            .get_mut(tid)
+            .and_then(|t| t.held.take());
+        if let Some(status) = held {
+            let reason = self.report_task_stop(tid, status)?;
+            let reason = self.annotate_stop(reason, pid.as_raw());
+            return Ok(serde_json::json!({ "stop_reason": reason }));
+        }
+        self.apply_breakpoints_except_rip(Pid::from_raw(tid))
+            .map_err(|e| self.escalate_gone(e))?;
+        let end = self.single_step_task(tid)?;
+        let reason = match self.step_end_reason(pid, end)? {
+            Some(mut reason) => {
+                self.take_step_landing(&mut reason)?;
+                self.settle_step_landing(&mut reason)?;
+                mark_plain_step(&mut reason);
+                reason
+            }
+            None => {
+                // The stepped thread ended alone (pthread_exit); the others stay stopped.
+                self.note_lone_exit(tid);
+                StopReason {
+                    kind: "thread_exited".into(),
+                    tid: Some(tid),
+                    ..Default::default()
+                }
+            }
+        };
+        let reason = self.annotate_stop(reason, pid.as_raw());
+        Ok(serde_json::json!({ "stop_reason": reason }))
+    }
+
+    /// A step (or a step-off) of thread `reason.tid` stopped it with RIP on an armed
+    /// software breakpoint site, before the instruction under the int3 ran (#596): the
+    /// `call` into a function, a signal handler's entry, the instruction after a
+    /// `syscall`, the next site after a step-off. That is a hit of the site, as in gdb
+    /// and lldb: every software id there counts once, the original byte goes back and
+    /// the step-off is left pending, so the next `step` or `continue` runs that
+    /// instruction once and re-plants int3 without counting the hit again.
+    ///
+    /// An enabled hardware execute breakpoint there counts that hit too (#578), and the
+    /// thread's RF flag is set, as the CPU leaves it after that breakpoint's own trap:
+    /// the instruction then runs without tripping it again, even when the step-off is
+    /// dropped (the software ids removed meanwhile).
+    ///
+    /// A plain step (`step`, or `signal` SIGTRAP of any si_code) becomes the hit's stop,
+    /// evaluated by `settle_step_landing`. A data watchpoint the same step met stays the
+    /// stop reported: the site's ids that would stop join its `also_hit`.
+    fn take_step_landing(&mut self, reason: &mut StopReason) -> Result<()> {
+        let watch = match reason.kind.as_str() {
+            "step" | "signal" => false,
+            "watchpoint" => true,
+            _ => return Ok(()),
+        };
+        let Some(tid) = reason.tid else {
+            return Ok(());
+        };
+        if reason.landed || reason.signal.as_deref() != Some("SIGTRAP") {
+            return Ok(());
+        }
+        // The watch trap named the hardware execute breakpoint there and took the hit
+        // already, the int3 site's too (#607). A single-step trap names only the watch
+        // on the CPUs tested, leaving that breakpoint to fire on the next resume.
+        if let Some((&hw, sw)) = reason.exec_hits.split_first() {
+            let hit = StopReason {
+                kind: "hardware_breakpoint".into(),
+                signal: reason.signal.clone(),
+                breakpoint_id: Some(hw),
+                also_hit: (!sw.is_empty()).then(|| sw.to_vec()),
+                tid: Some(tid),
+                landed: true,
+                ..Default::default()
+            };
+            return self.join_landing_to_watch(reason, hit);
+        }
+        if !self
+            .active_slot()?
+            .tasks
+            .get(tid)
+            .is_some_and(|t| t.stopped && !t.exiting)
+        {
+            return Ok(());
+        }
+        let tp = Pid::from_raw(tid);
+        let Ok(mut regs) = get_user_regs(tp) else {
+            return Ok(());
+        };
+        let Some(rip) = regs.get("rip").and_then(Value::as_u64) else {
+            return Ok(());
+        };
+        let Some(ids) = self.merge_software_site(tp, rip)? else {
+            return Ok(());
+        };
+        let hw = self.active_slot_mut().ok().and_then(|slot| {
+            let id = slot.hw_exec_ids_at(rip).into_iter().next()?;
+            slot.breakpoints.get_mut(&id)?.hit_count += 1;
+            Some(id)
+        });
+        if hw.is_some() {
+            if let Some(flags) = regs.get("eflags").and_then(Value::as_u64) {
+                regs["eflags"] = serde_json::json!(flags | EFLAGS_RF);
+                if let Err(e) = set_user_regs(tp, &regs) {
+                    tracing::warn!(tid, rip, "landing: could not set RF: {e:#}");
+                }
+            }
+        }
+        self.sync_ir_breakpoints();
+        let (kind, first, also_hit) = match hw {
+            Some(hw) => ("hardware_breakpoint", hw, Some(ids)),
+            None => ("breakpoint", ids[0], None),
+        };
+        if !watch {
+            reason.kind = kind.into();
+            reason.breakpoint_id = Some(first);
+            reason.also_hit = also_hit;
+            reason.siginfo = None;
+            reason.landed = true;
+            return Ok(());
+        }
+        let hit = StopReason {
+            kind: kind.into(),
+            signal: reason.signal.clone(),
+            breakpoint_id: Some(first),
+            also_hit,
+            tid: Some(tid),
+            landed: true,
+            ..Default::default()
+        };
+        self.join_landing_to_watch(reason, hit)
+    }
+
+    /// A step's watchpoint stop `reason` also took landing hit `hit` (#596, #607):
+    /// evaluate its ids; the stopping ones join the watch stop's `also_hit`.
+    fn join_landing_to_watch(
+        &mut self,
+        reason: &mut StopReason,
+        mut hit: StopReason,
+    ) -> Result<()> {
+        self.settle_step_landing(&mut hit)?;
+        if let Some(id) = hit.breakpoint_id {
+            let mut stops = vec![id];
+            stops.extend(hit.also_hit.into_iter().flatten());
+            stops.extend(reason.also_hit.take().into_iter().flatten());
+            stops.sort_unstable();
+            stops.dedup();
+            reason.also_hit = Some(stops);
+        }
+        if hit.logged.is_some() {
+            reason.logged = hit.logged;
+        }
+        Ok(())
+    }
+
+    /// A step that landed on an armed software breakpoint site (#596) took that hit
+    /// (`take_step_landing`, or a hardware stop there that merged it); evaluate its ids
+    /// as `continue` does. A stopping id is the
+    /// reported breakpoint (`also_hit`: the others); when none would stop (false
+    /// conditions, log actions) the step is reported as a plain step, its log rows
+    /// written. Either way the hit is counted once and the step-off stays pending.
+    fn settle_step_landing(&mut self, reason: &mut StopReason) -> Result<()> {
+        if !std::mem::take(&mut reason.landed) {
+            return Ok(());
+        }
+        let mut rows = 0u64;
+        let verdict = self.auto_resume(reason, &mut rows)?;
+        let skipped = matches!(verdict, AutoResume::Skipped);
+        if !matches!(verdict, AutoResume::Stop) {
+            reason.kind = "signal".into();
+            reason.breakpoint_id = None;
+            reason.also_hit = None;
+            let tid = self.active_slot()?.tasks.current;
+            reason.siginfo = self
+                .active_slot()?
+                .tasks
+                .get(tid)
+                .and_then(|t| t.siginfo)
+                .map(|si| si.to_json());
+        }
+        if rows > 0 || skipped {
+            reason.logged = Some(serde_json::json!({
+                "logged_hits": rows,
+                "condition_false_hits": u64::from(skipped),
+                "details": "hit_summary",
+            }));
+        }
+        Ok(())
+    }
+
+    /// Thread `tid` ended by itself during a step. A worker leaves the table; the leader
+    /// stays, dying, as a zombie whose end is reaped with the process's.
+    pub(super) fn note_lone_exit(&mut self, tid: i32) {
+        let Ok(slot) = self.active_slot_mut() else {
+            return;
+        };
+        if tid != slot.pid.as_raw() {
+            slot.tasks.remove(tid);
+        } else if let Some(t) = slot.tasks.get_mut(tid) {
+            t.exit_seen = true;
+            t.stopped = false;
+        }
+    }
+
+    /// The stop to report for how a step ended: the process's end (the leader's, or a
+    /// worker's death that took the group with it, #541), a held exit stop that ends the
+    /// process (#582), or the stepped thread's stop. `None`: the stepped thread ended on
+    /// its own and the rest of the process lives on (`note_lone_exit`).
+    pub(super) fn step_end_reason(&mut self, pid: Pid, end: StepEnd) -> Result<Option<StopReason>> {
+        let (tid, status) = match end {
+            StepEnd::Gone(status) => return Ok(Some(self.process_gone_reason(status))),
+            StepEnd::HeldExit => {
+                return self
+                    .report_held_process_exit(WaitStatus::StillAlive)
+                    .map(Some)
+                    .ok_or_else(|| anyhow!("internal: the held exit stop could not be reported"));
+            }
+            StepEnd::Exec(_) => bail!("internal: exec not absorbed by the step"),
+            StepEnd::LeaderExited => return Ok(None),
+            StepEnd::Stopped(tid, status) => (tid, status),
+        };
+        Ok(match status {
+            WaitStatus::Exited(..) | WaitStatus::Signaled(..) => {
+                if self.group_dying_after(tid, status) {
+                    Some(self.reap_dying_group(pid, status))
+                } else {
+                    None
+                }
+            }
+            other => Some(self.report_task_stop(tid, other)?),
+        })
+    }
+
+    /// Phase 0 naive step_over: single-step (no call-skip yet).
+    pub fn step_over(&mut self) -> Result<serde_json::Value> {
+        self.step()
+    }
+
+    /// Single-step one task while the others stay stopped. Bookkeeping stops (a clone
+    /// during the step, an exec, our own stale SIGSTOP) re-issue the step. Once a worker
+    /// execs, the leader's pid names it (`StepEnd::Stopped` says which tid stopped).
+    fn single_step_task(&mut self, tid: i32) -> Result<StepEnd> {
+        self.step_task(tid, StepHow::Insn)
+    }
+
+    /// `single_step_task`, or with `StepHow::ToSyscallEntry` a PTRACE_SYSCALL that ends
+    /// at the next syscall-entry stop (its `WaitStatus::PtraceSyscall`).
+    pub(super) fn step_task(&mut self, tid: i32, how: StepHow) -> Result<StepEnd> {
+        let leader = self.active_slot()?.pid.as_raw();
+        self.note_restart_block(tid);
+        let deliver = self.active_slot_mut()?.tasks.get_mut(tid).and_then(|task| {
+            task.wchan_before_stop = None;
+            let si = task.siginfo.take();
+            task.signal_pc = None;
+            task.resumes += 1;
+            let sig = task.take_resume_signal()?;
+            restore_siginfo(tid, sig, si);
+            Some(sig)
+        });
+        let mut tid = tid;
+        self.ptrace_step(tid, deliver, how)?;
+        loop {
+            let status = match self.wait_step(tid)? {
+                StepEnd::Stopped(_, status) => status,
+                // The worker's exec is absorbed as `continue` absorbs one; the leader's
+                // tid now names it, and it steps on in the new image as the leader would.
+                StepEnd::Exec(new_tid) => {
+                    tid = new_tid;
+                    self.ptrace_step(tid, None, how)?;
+                    continue;
+                }
+                end => return Ok(end),
+            };
+            match status {
+                // The step ran `exit_group` (or the thread's own exit): its exit stop.
+                WaitStatus::PtraceEvent(_, _, libc::PTRACE_EVENT_EXIT) => {
+                    if self.track_ptrace_event(tid, libc::PTRACE_EVENT_EXIT) {
+                        return Ok(StepEnd::Stopped(tid, status));
+                    }
+                    // Another thread's exit stop already ends the process (#582). Stepped
+                    // on, this one becomes a zombie that is only reaped after that thread:
+                    // it stays in its exit stop and the held one is reported.
+                    if self.active_slot()?.tasks.held_process_exit().is_some() {
+                        return Ok(StepEnd::HeldExit);
+                    }
+                }
+                WaitStatus::PtraceEvent(_, _, event) => {
+                    self.track_ptrace_event(tid, event);
+                }
+                WaitStatus::PtraceSyscall(_) if how == StepHow::ToSyscallEntry => {
+                    return Ok(StepEnd::Stopped(tid, status));
+                }
+                WaitStatus::PtraceSyscall(_) => {}
+                WaitStatus::Stopped(_, Signal::SIGSTOP)
+                    if self
+                        .active_slot()?
+                        .tasks
+                        .get(tid)
+                        .is_some_and(|x| x.sigstop_pending) =>
+                {
+                    if let Some(x) = self.active_slot_mut()?.tasks.get_mut(tid) {
+                        x.sigstop_pending = false;
+                    }
+                    // Someone else's SIGSTOP that ours merged into (#614) ends the step.
+                    if self.merged_sigstop_is_foreign(tid)? {
+                        return Ok(StepEnd::Stopped(tid, status));
+                    }
+                }
+                WaitStatus::Stopped(_, Signal::SIGSTOP)
+                    if self.gate.on_stop(leader, true) == StopDisposition::Stale => {}
+                other => return Ok(StepEnd::Stopped(tid, other)),
+            }
+            self.ptrace_step(tid, None, how)?;
+        }
+    }
+
+    /// PTRACE_SINGLESTEP (PTRACE_SYSCALL for `StepHow::ToSyscallEntry`). A task killed
+    /// in its stop (SIGKILL: an external one, or another thread's `exit_group` or
+    /// `execve`) refuses it with ESRCH; its exit stop or death is then what the wait
+    /// sees.
+    fn ptrace_step(&mut self, tid: i32, sig: Option<Signal>, how: StepHow) -> Result<()> {
+        let (done, what) = match how {
+            StepHow::Insn => (signals::step(Pid::from_raw(tid), sig), "PTRACE_SINGLESTEP"),
+            StepHow::ToSyscallEntry => {
+                (signals::syscall(Pid::from_raw(tid), sig), "PTRACE_SYSCALL")
+            }
+        };
+        match done {
+            Ok(()) | Err(Errno::ESRCH) => Ok(()),
+            Err(e) => Err(self.escalate_gone(anyhow!("{what}: {e}"))),
+        }
+    }
+
+    /// Wait for the stepped thread `tid` to report. Not a blocking wait on `tid` alone:
+    /// every other task is polled too (`collect_reports`), stopped or not. A step that
+    /// runs `exit_group` kills them, and the leader's end is only reported once they are
+    /// reaped; one that runs `execve` waits in `de_thread` until they are; a thread a
+    /// timed-out `continue` left running (#541) dies with them.
+    ///
+    /// A worker's `execve` takes over the leader's pid (its own tid is gone, ECHILD): the
+    /// leader's PTRACE_EVENT_EXEC is the step's stop, under the leader's tid.
+    fn wait_step(&mut self, tid: i32) -> Result<StepEnd> {
+        let leader = self.active_slot()?.pid.as_raw();
+        let mut nap = Duration::from_micros(5);
+        loop {
+            // Sampled before the polls below, so a thread that stops again meanwhile is
+            // seen by them rather than taken for one that never left its stop.
+            let zombie_leader = tid == leader && self.leader_zombie_beside_stopped_threads();
+            match waitpid(
+                Pid::from_raw(tid),
+                Some(WaitPidFlag::__WALL | WaitPidFlag::WNOHANG),
+            ) {
+                Ok(WaitStatus::StillAlive) | Err(Errno::EINTR) => {}
+                Ok(s @ (WaitStatus::Exited(..) | WaitStatus::Signaled(..))) if tid == leader => {
+                    return Ok(StepEnd::Gone(s));
+                }
+                Ok(s) => return Ok(StepEnd::Stopped(tid, s)),
+                Err(Errno::ECHILD) if tid != leader => {}
+                Err(e) => return Err(self.escalate_gone(anyhow!("waitpid {tid}: {e}"))),
+            }
+            match self.collect_reports(Some(tid))? {
+                Some(Collected::Gone(status)) => return Ok(StepEnd::Gone(status)),
+                Some(Collected::Exec) if tid != leader => return Ok(StepEnd::Exec(leader)),
+                _ => {}
+            }
+            // A zombie leader is only reaped once every other thread is: while those sit
+            // in their stops nothing more comes from it until the next resume. Another
+            // thread holds the process's exit stop (#582), or the leader ended alone.
+            if zombie_leader {
+                if self.active_slot()?.tasks.held_process_exit().is_some() {
+                    return Ok(StepEnd::HeldExit);
+                }
+                if self.leader_zombie_beside_stopped_threads() {
+                    return Ok(StepEnd::LeaderExited);
+                }
+            }
+            wait_abandoned()?;
+            std::thread::sleep(nap);
+            nap = (nap * 2).min(Duration::from_millis(1));
+        }
+    }
+}
+
+/// How `step_task` moves one thread.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum StepHow {
+    /// One instruction (PTRACE_SINGLESTEP).
+    Insn,
+    /// Up to its next syscall-entry stop (PTRACE_SYSCALL): the step-off of a system
+    /// call instruction (#631).
+    ToSyscallEntry,
+}
+
+/// How a single-step of one thread ended.
+pub(super) enum StepEnd {
+    /// The stepped thread (under the leader's tid after its `execve`) reported this:
+    /// a stop, its exit stop, or its own death when it is not the leader.
+    Stopped(i32, WaitStatus),
+    /// The process ended; the leader's status.
+    Gone(WaitStatus),
+    /// The stepped worker exec'd and took over the leader's tid (`wait_step` only).
+    Exec(i32),
+    /// The stepped thread sits at an exit stop nobody is shown, or is a zombie leader,
+    /// while another thread holds the exit stop that ends the process: report that one.
+    HeldExit,
+    /// The stepped leader ended alone (`pthread_exit`): a zombie until the others end.
+    LeaderExited,
+}

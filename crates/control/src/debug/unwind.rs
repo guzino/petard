@@ -1,0 +1,373 @@
+// Copyright 2026 Guzino (https://github.com/guzino)
+// SPDX-License-Identifier: Apache-2.0
+
+//! Backtraces and per-frame locals.
+
+use super::*;
+
+impl DebugSession {
+    /// Unwind the active thread's stack: `.eh_frame` rules where the module has them,
+    /// frame pointers otherwise.
+    ///
+    /// Frames are one line each (`#3 0x55d0… array_construct+0x101 (py/objarray.c:164)`)
+    /// so a deep stack fits the model's tool-result cap (#310); `detail` returns the full
+    /// per-frame fields (pc, sp, symbol, file, line, unwind method) instead.
+    pub fn backtrace(&mut self, max_frames: usize, detail: bool) -> Result<serde_json::Value> {
+        let via = self.mem_pid()?;
+        let pid = self.require_pid()?;
+        let tid = self.current_tid()?;
+        let regs = get_user_regs(tid).map_err(|e| self.escalate_gone(e))?;
+        let reg = |k: &str| regs.get(k).and_then(Value::as_u64).unwrap_or(0);
+        let (mut pc, mut sp, mut bp) = (reg("rip"), reg("rsp"), reg("rbp"));
+        let resolver = self.resolver()?;
+        // Code is decoded through this too (`at_entry_frame`): planted int3s read back
+        // as the original bytes (#631).
+        let shadow = self.breakpoint_shadow();
+        let read_u64 = |addr: u64| read_u64_unpatched(via, &shadow, addr);
+        let mut frames = Vec::new();
+        let mut how = "registers";
+        let mut end = "max_frames";
+        for depth in 0..max_frames.clamp(1, 256) {
+            let loc = resolver.locate_frame(pc, depth);
+            if !detail {
+                let label = loc.as_ref().map_or_else(|| "??".to_string(), |l| l.label());
+                frames.push(serde_json::json!(format!("#{depth} 0x{pc:x} {label}")));
+            } else {
+                frames.push(serde_json::json!({
+                "frame": depth,
+                "pc": pc,
+                "pc_hex": format!("0x{pc:x}"),
+                "label": loc.as_ref().map(|l| l.label()),
+                "symbol": loc.as_ref().and_then(|l| l.symbol.clone()),
+                "file": loc.as_ref().and_then(|l| l.file.clone()),
+                "line": loc.as_ref().and_then(|l| l.line),
+                "sp": sp,
+                "unwound_by": how,
+                }));
+            }
+            let (ra, new_sp, new_bp, method) =
+                match unwind_step(&resolver, &read_u64, depth, pc, sp, bp) {
+                    Ok(next) => next,
+                    Err(why) => {
+                        end = why;
+                        break;
+                    }
+                };
+            if ra < 0x1000 {
+                end = "outermost_frame";
+                break;
+            }
+            if new_sp <= sp {
+                end = "stack_not_advancing";
+                break;
+            }
+            pc = ra;
+            sp = new_sp;
+            bp = new_bp;
+            how = method;
+        }
+        Ok(serde_json::json!({
+            "pid": pid.as_raw(),
+            "tid": tid.as_raw(),
+            "frames": frames,
+            "end": end,
+        }))
+    }
+
+    /// `frame_locals`: parameters and locals of stack frame `frame` (0 = innermost) by name,
+    /// from DWARF, with where each lives and, for scalars, its current value (#309).
+    ///
+    /// Frame-base and stack-slot variables work in every frame; a variable held in a
+    /// register is read only in frame 0, since callee-saved registers are not unwound.
+    /// `names` keeps only these variables: the exact name if one matches, else names
+    /// containing it (case ignored) (#478).
+    pub fn frame_locals(
+        &mut self,
+        frame: usize,
+        names: &[String],
+        detail: bool,
+    ) -> Result<serde_json::Value> {
+        let via = self.mem_pid()?;
+        let tid = self.current_tid()?;
+        let regs = get_user_regs(tid).map_err(|e| self.escalate_gone(e))?;
+        let reg = |k: &str| regs.get(k).and_then(Value::as_u64);
+        let (mut pc, mut sp, mut bp) = (
+            reg("rip").unwrap_or(0),
+            reg("rsp").unwrap_or(0),
+            reg("rbp").unwrap_or(0),
+        );
+        let resolver = self.resolver()?;
+        // Code is decoded through this too (`at_entry_frame`): planted int3s read back
+        // as the original bytes (#631).
+        let shadow = self.breakpoint_shadow();
+        let read_u64 = |addr: u64| read_u64_unpatched(via, &shadow, addr);
+        // Same numbering limit as `backtrace`.
+        if frame >= 256 {
+            return Err(anyhow!(
+                "frame {frame} is past the 256 frames backtrace numbers"
+            ));
+        }
+        for depth in 0..frame {
+            let (ra, new_sp, new_bp, _) = unwind_step(&resolver, &read_u64, depth, pc, sp, bp)
+                .map_err(|why| {
+                    anyhow!("frame {frame} is past the stack: {why} at frame {depth}")
+                })?;
+            if ra < 0x1000 || new_sp <= sp {
+                bail!("frame {frame} is past the stack: it ends at frame {depth}");
+            }
+            (pc, sp, bp) = (ra, new_sp, new_bp);
+        }
+        // This frame's CFA is the caller's sp after one more unwind step.
+        let cfa = unwind_step(&resolver, &read_u64, frame, pc, sp, bp)
+            .ok()
+            .map(|(_, new_sp, _, _)| new_sp);
+        // A caller's pc is a return address, past the call: look up the call itself.
+        let lookup = if frame == 0 { pc } else { pc.saturating_sub(1) };
+        let (path, rel, bias) = resolver
+            .module_of(lookup)
+            .ok_or_else(|| anyhow!("pc 0x{pc:x} is outside every mapped ELF file"))?;
+        let scope = match crate::symbols::frame_variables(&path, rel) {
+            Ok(scope) => scope,
+            // A frame in a library without DWARF (libc's start code): name it, list nothing.
+            Err(e) => {
+                let loc = resolver.locate_frame(pc, frame);
+                let mut out = serde_json::json!({
+                    "frame": frame,
+                    "pc_hex": format!("0x{pc:x}"),
+                    "label": loc.as_ref().map(|l| l.label()),
+                    "var_count": 0,
+                    "vars": [],
+                    "note": format!("no variables: {e:#}"),
+                });
+                mark_call_line(&mut out, frame, loc.as_ref());
+                return Ok(out);
+            }
+        };
+        // Stopped on a function's first instructions (a breakpoint on its name): the
+        // prologue has not stored parameters or set up the frame yet, so stack slots hold
+        // stale data. Their values are withheld rather than shown wrong.
+        // Before the body only stack slots are stale; a function whose variables all live in
+        // registers or location lists (optimized code) reads fine at entry.
+        let in_prologue = frame == 0
+            && scope.body_start.is_some_and(|b| rel < b)
+            && scope.vars.iter().any(|v| {
+                !v.location_listed
+                    && matches!(
+                        v.location,
+                        crate::symbols::VarLocation::FrameBase(_)
+                            | crate::symbols::VarLocation::RegisterOffset(..)
+                    )
+            });
+        // Registers known in this frame: all of them in frame 0, else only sp, bp and pc.
+        let reg_value = |n: u16| -> Option<u64> {
+            match crate::symbols::dwarf_reg_name(n)? {
+                "rsp" => Some(sp),
+                "rbp" => Some(bp),
+                "rip" => Some(pc),
+                name if frame == 0 => reg(name),
+                _ => None,
+            }
+        };
+        // Why a register variable has no value: vector / x87 registers (DWARF 17+) are not
+        // read at all; general registers are known only in frame 0 (and rsp/rbp/rip above).
+        let missing_reg = |n: u16| {
+            if crate::symbols::dwarf_reg_name(n).is_none() {
+                "register not readable (vector/FP)"
+            } else {
+                "register not unwound past frame 0"
+            }
+        };
+        let frame_base = match scope.frame_base {
+            crate::symbols::FrameBaseRule::Cfa => cfa,
+            crate::symbols::FrameBaseRule::Register(n, off) => {
+                reg_value(n).map(|v| v.wrapping_add_signed(off))
+            }
+            crate::symbols::FrameBaseRule::Unknown => None,
+        };
+        let wanted = NameFilter::new(names, scope.vars.iter().map(|v| v.name.as_str()), false);
+        let total = scope.vars.len();
+        let vars: Vec<Value> = scope
+            .vars
+            .iter()
+            .filter(|v| wanted.keeps(&v.name))
+            .map(|v| {
+                use crate::symbols::VarLocation as L;
+                let reg_label = |n: u16| {
+                    crate::symbols::dwarf_reg_name(n)
+                        .map_or_else(|| format!("reg{n}"), str::to_string)
+                };
+                let stale = in_prologue && !v.location_listed;
+                let (addr, raw, location, note): (Option<u64>, Option<u64>, String, Option<&str>) =
+                    match &v.location {
+                        L::FrameBase(off) if stale => (
+                            None,
+                            None,
+                            format!("frame_base{off:+}"),
+                            Some(PROLOGUE_NOTE),
+                        ),
+                        L::RegisterOffset(n, off) if stale => (
+                            None,
+                            None,
+                            format!("{}{off:+}", reg_label(*n)),
+                            Some(PROLOGUE_NOTE),
+                        ),
+                        L::FrameBase(off) => (
+                            frame_base.map(|b| b.wrapping_add_signed(*off)),
+                            None,
+                            format!("frame_base{off:+}"),
+                            frame_base.is_none().then_some("frame base unknown here"),
+                        ),
+                        L::Static(a) => (Some(a.wrapping_add(bias)), None, "static".into(), None),
+                        L::RegisterOffset(n, off) => (
+                            reg_value(*n).map(|r| r.wrapping_add_signed(*off)),
+                            None,
+                            format!("{}{off:+}", reg_label(*n)),
+                            reg_value(*n).is_none().then(|| missing_reg(*n)),
+                        ),
+                        L::Register(n) => (
+                            None,
+                            reg_value(*n),
+                            format!("in {}", reg_label(*n)),
+                            reg_value(*n).is_none().then(|| missing_reg(*n)),
+                        ),
+                        L::Const(c) => (None, Some(*c as u64), "constant".into(), None),
+                        L::Unavailable => (None, None, "optimized out".into(), None),
+                        L::Unsupported(what) => (None, None, format!("unsupported: {what}"), None),
+                    };
+                // Scalars up to 8 bytes read from their address; register values as held.
+                let raw = raw.or_else(|| {
+                    let (at, n @ 1..=8) = (addr?, v.size?) else {
+                        return None;
+                    };
+                    v.kind?;
+                    let mut buf = vec![0u8; n as usize];
+                    read_proc_mem(via, at, &mut buf).ok()?;
+                    let mut word = [0u8; 8];
+                    word[..buf.len()].copy_from_slice(&buf);
+                    Some(u64::from_le_bytes(word))
+                });
+                let shown = match (raw, v.size, v.kind) {
+                    (Some(r), Some(n), Some(k)) => Some(kind_value(r, n, k.as_str())),
+                    (Some(r), _, _) => Some(format!("{}", r as i64)),
+                    _ => None,
+                };
+                let role = if v.is_param { "param" } else { "local" };
+                if detail {
+                    serde_json::json!({
+                        "name": v.name,
+                        "role": role,
+                        "type": v.type_name,
+                        "size": v.size,
+                        "kind": v.kind.map(|k| k.as_str()),
+                        "location": location,
+                        "addr": addr,
+                        "addr_hex": addr.map(|a| format!("0x{a:x}")),
+                        "value": shown,
+                        "raw_hex": raw.map(|r| format!("0x{r:x}")),
+                        "decl_line": v.decl_line,
+                        "note": note,
+                    })
+                } else {
+                    let mut s = format!("{role} {}: {}", v.name, v.type_name);
+                    match addr {
+                        Some(a) => s.push_str(&format!(" @0x{a:x}")),
+                        None => s.push_str(&format!(" ({location})")),
+                    }
+                    if let Some(val) = &shown {
+                        s.push_str(&format!(" = {val}"));
+                    } else if let Some(why) = note {
+                        s.push_str(&format!(" ({why})"));
+                    }
+                    serde_json::json!(s)
+                }
+            })
+            .collect();
+        let loc = resolver.locate_frame(pc, frame);
+        let mut out = serde_json::json!({
+            "frame": frame,
+            "pc_hex": format!("0x{pc:x}"),
+            "function": scope.function,
+            "label": loc.as_ref().map(|l| l.label()),
+            "frame_base_hex": frame_base.map(|b| format!("0x{b:x}")),
+            "var_count": total,
+            "vars": vars,
+        });
+        mark_call_line(&mut out, frame, loc.as_ref());
+        if in_prologue {
+            let body = scope.body_start.map(|b| b.wrapping_add(bias));
+            out["in_prologue"] = serde_json::json!(true);
+            out["body_start_hex"] = serde_json::json!(body.map(|b| format!("0x{b:x}")));
+            out["note"] = serde_json::json!(format!(
+                "stopped in {}'s prologue: stack parameters and locals are not stored yet; step \
+                 or set a breakpoint at {} to read them",
+                scope.function,
+                body.and_then(|b| resolver.locate(b))
+                    .map_or_else(|| "the first statement".into(), |l| l.label()),
+            ));
+        }
+        if !wanted.is_empty() {
+            out["names"] = wanted.echo();
+            out["vars_filtered_out"] = serde_json::json!(total - vars.len());
+        }
+        Ok(out)
+    }
+}
+
+/// One unwind step from frame `depth` at (pc, sp, bp): the caller's pc, sp and bp (that sp
+/// is this frame's CFA) and how it was found, or why unwinding ends here. `.eh_frame` rules
+/// first, then the frame-pointer chain.
+pub(super) fn unwind_step(
+    resolver: &crate::symbols::Resolver,
+    read_u64: &dyn Fn(u64) -> Option<u64>,
+    depth: usize,
+    pc: u64,
+    sp: u64,
+    bp: u64,
+) -> std::result::Result<(u64, u64, u64, &'static str), &'static str> {
+    // A return address points after the call; look up the call itself.
+    let lookup = if depth == 0 { pc } else { pc.saturating_sub(1) };
+    match resolver.frame_rule(lookup) {
+        Some(rule) => {
+            let base = match rule.cfa_reg {
+                CfaReg::Rsp => sp,
+                CfaReg::Rbp => bp,
+            };
+            let cfa = base.wrapping_add_signed(rule.cfa_offset);
+            // No return-address rule: the outermost frame (e.g. _start).
+            let off = rule.ra_offset.ok_or("outermost_frame")?;
+            let ra = read_u64(cfa.wrapping_add_signed(off)).ok_or("unreadable_frame")?;
+            let saved_bp = rule
+                .rbp_offset
+                .and_then(|o| read_u64(cfa.wrapping_add_signed(o)))
+                .unwrap_or(bp);
+            Ok((ra, cfa, saved_bp, "cfi"))
+        }
+        // Frame 0 still with its entry's frame (no CFI, as in Go): rbp is the caller's, so
+        // the frame-pointer chain would skip the caller (#622).
+        None if depth == 0
+            && resolver
+                .function_bounds(pc)
+                .is_some_and(|(start, _)| at_entry_frame(read_u64, start, pc)) =>
+        {
+            let ra = read_u64(sp).ok_or("unreadable_frame")?;
+            Ok((ra, sp.wrapping_add(8), bp, "entry"))
+        }
+        None if bp != 0 && bp > sp.saturating_sub(1) => {
+            match (read_u64(bp.wrapping_add(8)), read_u64(bp)) {
+                (Some(ra), Some(saved)) => Ok((ra, bp.wrapping_add(16), saved, "frame_pointer")),
+                _ => Err("unreadable_frame"),
+            }
+        }
+        None => Err("no_unwind_info"),
+    }
+}
+
+/// A caller frame's `frame_locals` label shows the line of the call, not the line its
+/// pc (the return address) is about to execute; a label without a line has nothing to mark.
+fn mark_call_line(out: &mut serde_json::Value, frame: usize, loc: Option<&Location>) {
+    if frame > 0 && loc.is_some_and(|l| l.line.is_some()) {
+        out["call_line"] = serde_json::Value::Bool(true);
+    }
+}
+
+const PROLOGUE_NOTE: &str = "in prologue: not stored yet";

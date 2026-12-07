@@ -1,0 +1,416 @@
+// Copyright 2026 Guzino (https://github.com/guzino)
+// SPDX-License-Identifier: Apache-2.0
+
+//! Continue timeouts, hung targets and writes refused at the exit stop.
+
+use super::*;
+
+/// `continue {timeout_ms}` on a target that never stops by itself.
+async fn cont_timeout(state: &Arc<Mutex<AppState>>, timeout_ms: u64) -> Value {
+    let (stop, elapsed) = timed(state, "continue", json!({ "timeout_ms": timeout_ms })).await;
+    let reason = &stop["stop_reason"];
+    assert_eq!(reason["kind"], "timeout", "{stop}");
+    assert_ne!(reason["stopped"], false, "{stop}");
+    assert_eq!(reason["timeout_ms"].as_u64(), Some(timeout_ms), "{stop}");
+    assert!(
+        elapsed >= timeout_ms && elapsed < timeout_ms + 3000,
+        "{elapsed} ms: {stop}"
+    );
+    stop
+}
+
+/// Every thread is in the timeout's `thread_summary`, and every thread is stopped.
+async fn assert_all_threads_summarized(state: &Arc<Mutex<AppState>>, stop: &Value) {
+    let listed = tool(state, "list_threads", json!({})).await;
+    let tids = |v: &Value| -> Vec<i64> {
+        v.as_array()
+            .unwrap()
+            .iter()
+            .map(|t| t["tid"].as_i64().unwrap())
+            .collect()
+    };
+    let summary = &stop["stop_reason"]["thread_summary"];
+    assert_eq!(tids(summary), tids(&listed["threads"]), "{stop}\n{listed}");
+    for t in listed["threads"].as_array().unwrap() {
+        assert_eq!(t["state"], "t", "traced stop: {listed}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn writes_are_refused_at_the_exit_stop() {
+    let _serial = crate::tracer::TEST_SERIAL.lock().await;
+    let (state, _root) = pthread_state("debug-stop-at-exit-writes", "exits", EXIT_FIXTURE).await;
+
+    // The process stop: no write can cancel the exit, so every one is refused and the
+    // exit status stays 3. Reads still work.
+    launch_exits(&state, "exit", "process").await;
+    let stop = cont(&state).await;
+    assert_eq!(stop["stop_reason"]["kind"], "exiting", "{stop}");
+    let regs = tool(&state, "get_regs", json!({})).await;
+    let rip = regs["regs"]["rip"].as_u64().expect("rip");
+    for (name, args) in [
+        ("force_return", json!({ "value": 0 })),
+        ("set_regs", json!({ "regs": { "rax": 7 } })),
+        (
+            "write_memory",
+            json!({ "addr": "last_words", "data": "00000000" }),
+        ),
+    ] {
+        let err = refused(&state, name, args).await;
+        assert!(
+            err.contains("exiting stop") && err.contains("cannot be cancelled"),
+            "{name}: {err}"
+        );
+    }
+    let after = tool(&state, "get_regs", json!({})).await;
+    assert_eq!(after["regs"]["rip"].as_u64(), Some(rip), "{after}");
+    let global = tool(
+        &state,
+        "read_memory",
+        json!({ "addr": "last_words", "len": 4 }),
+    )
+    .await;
+    assert_eq!(global["data_hex"], "0d600000", "{global}");
+    let exit = cont(&state).await;
+    assert_eq!(exit["stop_reason"]["kind"], "exited", "{exit}");
+    assert_eq!(exit["stop_reason"]["exit_code"], 3, "{exit}");
+
+    // One thread's stop (`threads`): its registers are refused, but memory is shared
+    // with the worker that lives on, so write_memory still works.
+    let pid = launch_exits(&state, "leader_pthread_exit", "threads").await;
+    let stop = cont(&state).await;
+    assert_eq!(stop["stop_reason"]["kind"], "thread_exiting", "{stop}");
+    assert_eq!(stop["stop_reason"]["tid"].as_i64(), Some(pid), "{stop}");
+    for (name, args) in [
+        ("force_return", json!({ "value": 0 })),
+        ("set_regs", json!({ "regs": { "rax": 7 } })),
+    ] {
+        let err = refused(&state, name, args).await;
+        assert!(
+            err.contains(&format!("thread {pid} is at its exit stop")),
+            "{name}: {err}"
+        );
+    }
+    let wrote = tool(
+        &state,
+        "write_memory",
+        json!({ "addr": "last_words", "data": "01000000" }),
+    )
+    .await;
+    assert_eq!(wrote["ok"], true, "{wrote}");
+    let stops = kinds_to_exit(&state, 4).await;
+    let kinds: Vec<&str> = stops.iter().map(|s| s.0.as_str()).collect();
+    assert_eq!(kinds, ["exiting", "exited"], "{stops:?}");
+    assert_eq!(stops[1].2, 9, "{stops:?}");
+}
+
+/// The leader's `pthread_exit` leaves it a zombie without memory while the worker runs
+/// on (#570): every memory access, symbol lookup and int3 write goes through a thread
+/// that still has it, up to the worker's `exit(9)`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn worker_stop_after_the_leader_pthread_exit_is_usable() {
+    let _serial = crate::tracer::TEST_SERIAL.lock().await;
+    let (state, _root) = pthread_state("debug-leader-gone", "exits", EXIT_FIXTURE).await;
+    let pid = launch_exits(&state, "leader_gone_bump", "process").await;
+    tool(&state, "set_breakpoint", json!({ "addr": "bump" })).await;
+    let stop = cont(&state).await;
+    let reason = &stop["stop_reason"];
+    assert_eq!(reason["kind"], "breakpoint", "{stop}");
+    assert_ne!(reason["tid"].as_i64(), Some(pid), "{stop}");
+    assert!(text(&reason["location"]).starts_with("bump"), "{stop}");
+    let leader = std::fs::read_to_string(format!("/proc/{pid}/stat")).unwrap();
+    assert!(leader.contains(") Z "), "the leader is a zombie: {leader}");
+
+    let found = tool(&state, "lookup_symbol", json!({ "query": "last_words" })).await;
+    assert!(found["addr"].is_u64(), "{found}");
+    let wrote = tool(
+        &state,
+        "write_memory",
+        json!({ "addr": "last_words", "data": "41000000" }),
+    )
+    .await;
+    assert_eq!(wrote["ok"], true, "{wrote}");
+    let read = tool(
+        &state,
+        "read_memory",
+        json!({ "addr": "last_words", "len": 4 }),
+    )
+    .await;
+    assert_eq!(read["data_hex"], "41000000", "{read}");
+    let bt = tool(&state, "backtrace", json!({ "detail": true })).await;
+    assert_eq!(bt["frames"][0]["symbol"], "bump", "{bt}");
+    assert_eq!(bt["frames"][1]["symbol"], "bump_then_exit", "{bt}");
+    let info = tool(&state, "addr_info", json!({ "addr": "last_words" })).await;
+    assert!(info.to_string().contains("last_words"), "{info}");
+
+    // Popping `bump` reads the frame through the worker; it never increments.
+    let popped = tool(&state, "force_return", json!({ "value": 0 })).await;
+    assert_eq!(popped["ok"], true, "{popped}");
+
+    let parked = tool(&state, "set_breakpoint", json!({ "addr": "park" })).await;
+    let removed = tool(&state, "remove_breakpoint", json!({ "id": parked["id"] })).await;
+    assert_eq!(removed["ok"], true, "{removed}");
+
+    // `bump` stays armed: its int3 goes back in through the worker on the way out.
+    let exiting = cont(&state).await;
+    let reason = &exiting["stop_reason"];
+    assert_eq!(reason["kind"], "exiting", "{exiting}");
+    assert_ne!(reason["tid"].as_i64(), Some(pid), "{exiting}");
+    assert!(reason["location"].is_string(), "{exiting}");
+    let read = tool(
+        &state,
+        "read_memory",
+        json!({ "addr": "last_words", "len": 4 }),
+    )
+    .await;
+    assert_eq!(read["data_hex"], "41000000", "bump was popped: {read}");
+    let exit = cont(&state).await;
+    assert_eq!(exit["stop_reason"]["kind"], "exited", "{exit}");
+    assert_eq!(exit["stop_reason"]["exit_code"], 9, "{exit}");
+}
+
+/// The human `/api/memory` view reads through the same live thread as the agent tools
+/// once the leader is a zombie (#592): bytes come back without a hole, and the
+/// registers are the stopped worker's.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn memory_view_reads_through_the_worker_after_the_leader_pthread_exit() {
+    let _serial = crate::tracer::TEST_SERIAL.lock().await;
+    let (state, _root) = pthread_state("debug-leader-gone-view", "exits", EXIT_FIXTURE).await;
+    let pid = launch_exits(&state, "leader_gone_bump", "process").await;
+    let bump = tool(&state, "set_breakpoint", json!({ "addr": "bump" })).await;
+    let stop = cont(&state).await;
+    let reason = &stop["stop_reason"];
+    assert_eq!(reason["kind"], "breakpoint", "{stop}");
+    let worker = reason["tid"].as_i64().expect("stop tid");
+    assert_ne!(worker, pid, "{stop}");
+    let leader = std::fs::read_to_string(format!("/proc/{pid}/stat")).unwrap();
+    assert!(leader.contains(") Z "), "the leader is a zombie: {leader}");
+
+    let found = tool(&state, "lookup_symbol", json!({ "query": "last_words" })).await;
+    let addr = found["addr"].as_u64().expect("last_words addr");
+    let wrote = tool(
+        &state,
+        "write_memory",
+        json!({ "addr": "last_words", "data": "5a5aa5a5" }),
+    )
+    .await;
+    assert_eq!(wrote["ok"], true, "{wrote}");
+    let regs = tool(&state, "get_regs", json!({})).await;
+    assert_eq!(regs["tid"].as_i64(), Some(worker), "{regs}");
+
+    let view = state.lock().await.session.memory_view();
+    let target = ("target", format!("pid:{pid}"));
+    let (status, read) = view_get(
+        &view,
+        "/api/memory/read",
+        &[
+            target.clone(),
+            ("addr", format!("0x{addr:x}")),
+            ("len", "4".into()),
+        ],
+    );
+    assert_eq!(status, 200, "{read}");
+    assert_eq!(read["holes"], json!([]), "{read}");
+    assert_eq!(read["bytes_hex"], "5a5aa5a5", "{read}");
+
+    let (status, view_regs) = view_get(&view, "/api/memory/regs", &[target]);
+    assert_eq!(status, 200, "{view_regs}");
+    assert_eq!(view_regs["tid"].as_i64(), Some(worker), "{view_regs}");
+    assert_eq!(view_regs["regs"]["rip"], regs["regs"]["rip"], "{view_regs}");
+    assert_eq!(view_regs["regs"]["rsp"], regs["regs"]["rsp"], "{view_regs}");
+
+    tool(&state, "remove_breakpoint", json!({ "id": bump["id"] })).await;
+    let exiting = cont(&state).await;
+    assert_eq!(exiting["stop_reason"]["kind"], "exiting", "{exiting}");
+    let exit = cont(&state).await;
+    assert_eq!(exit["stop_reason"]["exit_code"], 9, "{exit}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn threads_mode_gives_no_stop_to_threads_killed_by_exit_group() {
+    let _serial = crate::tracer::TEST_SERIAL.lock().await;
+    let (state, _root) = pthread_state("debug-stop-at-exit-killed", "exits", EXIT_FIXTURE).await;
+    // The leader's exit_group kills two workers (blocked in a syscall, or parked): the
+    // last of them to go is not a thread ending by itself and makes no stop (#556).
+    for how in ["mid_syscall", "threads"] {
+        let pid = launch_exits(&state, how, "threads").await;
+        let stops = kinds_to_exit(&state, 5).await;
+        let kinds: Vec<&str> = stops.iter().map(|s| s.0.as_str()).collect();
+        assert_eq!(kinds, ["exiting", "exited"], "{how}: {stops:?}");
+        assert_eq!(
+            (stops[0].1, &stops[0].2),
+            (pid, &json!(3)),
+            "{how}: {stops:?}"
+        );
+        assert_eq!(stops[1].2, 3, "{how}: {stops:?}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn stop_at_exit_sees_the_ia32_exit_group() {
+    let _serial = crate::tracer::TEST_SERIAL.lock().await;
+    let (state, _root) = pthread_state("debug-stop-at-exit-ia32", "exits", EXIT_FIXTURE).await;
+    // exit_group through `int 0x80` is syscall 252, not 231. The image has no -m32
+    // multilib, so a 64-bit leader takes the compat ABI itself; the parked worker keeps
+    // it from being the last thread, which would end the process on its own (#556).
+    for mode in ["process", "threads"] {
+        let pid = launch_exits(&state, "int80_exit_group", mode).await;
+        let stops = kinds_to_exit(&state, 4).await;
+        let kinds: Vec<&str> = stops.iter().map(|s| s.0.as_str()).collect();
+        assert_eq!(kinds, ["exiting", "exited"], "{mode}: {stops:?}");
+        assert_eq!(
+            (stops[0].1, &stops[0].2),
+            (pid, &json!(5)),
+            "the leader ends the process: {mode}: {stops:?}"
+        );
+        assert_eq!(stops[1].2, 5, "{mode}: {stops:?}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn continue_timeout_stops_a_spinning_and_a_deadlocked_target() {
+    let _serial = crate::tracer::TEST_SERIAL.lock().await;
+    let (state, _root) = pthread_state("debug-continue-timeout", "hang", HANG_FIXTURE).await;
+
+    tool(
+        &state,
+        "launch",
+        json!({ "binary": "hang", "args": ["spin"] }),
+    )
+    .await;
+    let refused = call_tool("continue", json!({ "timeout_ms": 5 }), &state).await;
+    assert!(refused.is_err(), "timeout_ms below 10 is refused");
+    let stop = cont_timeout(&state, 500).await;
+    assert!(
+        text(&stop["stop_reason"]["location"]).starts_with("spin+"),
+        "{stop}"
+    );
+    assert_all_threads_summarized(&state, &stop).await;
+    // The timeout's SIGSTOP was consumed: the next run is not cut short by it.
+    let again = cont_timeout(&state, 300).await;
+    assert!(
+        text(&again["stop_reason"]["location"]).starts_with("spin+"),
+        "{again}"
+    );
+    tool(&state, "reset", json!({})).await;
+
+    tool(
+        &state,
+        "launch",
+        json!({ "binary": "hang", "args": ["deadlock"] }),
+    )
+    .await;
+    let stop = cont_timeout(&state, 500).await;
+    assert_eq!(stop["stop_reason"]["threads"].as_u64(), Some(3), "{stop}");
+    assert_all_threads_summarized(&state, &stop).await;
+    let again = cont_timeout(&state, 200).await;
+    assert_all_threads_summarized(&state, &again).await;
+    tool(&state, "reset", json!({})).await;
+}
+
+// B-27 D2: the parent blocks in `waitpid` on a child that stopped itself.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn continue_timeout_returns_while_the_parent_waits_on_a_stopped_child() {
+    let _serial = crate::tracer::TEST_SERIAL.lock().await;
+    let (state, _root) = pthread_state("debug-continue-timeout-fork", "hang", HANG_FIXTURE).await;
+    tool(
+        &state,
+        "launch",
+        json!({ "binary": "hang", "args": ["waitpid"] }),
+    )
+    .await;
+    let stop = cont_timeout(&state, 500).await;
+    assert_all_threads_summarized(&state, &stop).await;
+    let printed = text(&stop["stop_reason"]["output"]["stdout"]["text"]).to_string();
+    let child: i32 = printed
+        .trim()
+        .strip_prefix("child=")
+        .and_then(|p| p.parse().ok())
+        .unwrap_or_else(|| panic!("child pid printed: {stop}"));
+    tool(&state, "reset", json!({})).await;
+    unsafe { libc::kill(child, libc::SIGKILL) };
+}
+
+// All-stop after the timeout SIGSTOP is bounded too: a worker in `D` (vfork parent) is
+// reported in `unstopped_tids`, and the next `continue` collects its stop.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn continue_timeout_is_bounded_by_a_thread_in_uninterruptible_sleep() {
+    let _serial = crate::tracer::TEST_SERIAL.lock().await;
+    let (state, _root) = pthread_state("debug-continue-timeout-d", "hang", HANG_FIXTURE).await;
+    let launched = tool(
+        &state,
+        "launch",
+        json!({ "binary": "hang", "args": ["vfork_worker", "6"] }),
+    )
+    .await;
+    let leader = launched["pid"].as_i64().unwrap();
+    let (stop, elapsed) = timed(&state, "continue", json!({ "timeout_ms": 500 })).await;
+    let reason = &stop["stop_reason"];
+    assert_eq!(reason["kind"], "timeout", "{stop}");
+    assert!(elapsed < 4000, "{elapsed} ms: {stop}");
+    let unstopped = reason["unstopped_tids"].as_array().expect("unstopped_tids");
+    assert_eq!(unstopped.len(), 1, "{stop}");
+    assert_ne!(unstopped[0].as_i64(), Some(leader), "{stop}");
+    let worker = reason["thread_summary"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|t| t["tid"] == unstopped[0])
+        .unwrap_or_else(|| panic!("worker summarized: {stop}"));
+    assert_eq!(worker["state"], "D", "{stop}");
+
+    let (stop, elapsed) = timed(&state, "continue", json!({ "timeout_ms": 15000 })).await;
+    assert_eq!(stop["stop_reason"]["kind"], "timeout", "{stop}");
+    assert!(
+        stop["stop_reason"].get("unstopped_tids").is_none(),
+        "{stop}"
+    );
+    assert!(
+        elapsed < 10000,
+        "collected once the vfork child exits: {elapsed} ms"
+    );
+    assert_all_threads_summarized(&state, &stop).await;
+    tool(&state, "reset", json!({})).await;
+}
+
+// A target that never took the timeout SIGSTOP (`stopped: false`): `stop` gives up after
+// the grace period, and `detach` leaves it running untraced once it leaves `D`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn detach_after_an_unanswered_timeout_leaves_the_target_running_untraced() {
+    let _serial = crate::tracer::TEST_SERIAL.lock().await;
+    let (state, _root) = pthread_state("debug-continue-timeout-detach", "hang", HANG_FIXTURE).await;
+    let launched = tool(
+        &state,
+        "launch",
+        json!({ "binary": "hang", "args": ["vfork", "9"] }),
+    )
+    .await;
+    let pid = launched["pid"].as_i64().unwrap();
+    let (stop, _) = timed(&state, "continue", json!({ "timeout_ms": 100 })).await;
+    assert_eq!(stop["stop_reason"]["kind"], "timeout", "{stop}");
+    assert_eq!(stop["stop_reason"]["stopped"], false, "{stop}");
+
+    let (stopped, elapsed) = timed(&state, "stop", json!({})).await;
+    assert!(elapsed < 4000, "stop is bounded: {elapsed} ms");
+    assert_eq!(stopped["stop_reason"]["stopped"], false, "{stopped}");
+
+    let detached = tool(&state, "detach", json!({})).await;
+    assert_eq!(detached["detach_pending_tids"], json!([pid]), "{detached}");
+    let started = std::time::Instant::now();
+    loop {
+        let tracer = proc_status(pid, "TracerPid:");
+        let run_state = proc_status(pid, "State:").unwrap_or_default();
+        if tracer.as_deref() == Some("0") && run_state.starts_with('S') {
+            break;
+        }
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(15),
+            "target still traced or stopped: TracerPid {tracer:?}, State {run_state}"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+    unsafe {
+        libc::kill(pid as i32, libc::SIGKILL);
+        libc::waitpid(pid as i32, std::ptr::null_mut(), 0);
+    }
+}

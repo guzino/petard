@@ -1,0 +1,664 @@
+// Copyright 2026 Guzino (https://github.com/guzino)
+// SPDX-License-Identifier: Apache-2.0
+
+//! Siginfo on signal stops, signal policy and `send_signal`.
+
+use super::*;
+
+/// Launch `sig` with `mode` in a fresh project and continue to its first stop.
+async fn siginfo_stop(name: &str, mode: &str) -> (Arc<Mutex<AppState>>, i64, Value) {
+    let (state, _root) = pthread_state(name, "sig", SIGINFO_FIXTURE).await;
+    let launched = tool(&state, "launch", json!({ "binary": "sig", "args": [mode] })).await;
+    let pid = launched["pid"].as_i64().unwrap();
+    let stop = cont(&state).await;
+    assert_eq!(stop["stop_reason"]["kind"], "signal", "{stop}");
+    (state, pid, stop)
+}
+
+// #488: a signal stop says who raised it and why; `continue {signal}` can drop a fault
+// after the agent repaired it in memory, or hand the target a different signal.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn signal_stops_carry_siginfo_and_can_be_suppressed() {
+    let _serial = crate::tracer::TEST_SERIAL.lock().await;
+    let me = std::process::id() as i64;
+
+    // NULL->value: an unmapped address, the field offset.
+    let (state, pid, stop) = siginfo_stop("debug-siginfo-null", "null").await;
+    let si = &stop["stop_reason"]["siginfo"];
+    assert_eq!(si["name"], "SIGSEGV", "{stop}");
+    assert_eq!(si["code_name"], "SEGV_MAPERR", "{stop}");
+    assert_eq!(si["addr"], 0x10, "{stop}");
+    assert_eq!(si["addr_hex"], "0x10", "{stop}");
+    assert!(si.get("sender_pid").is_none(), "{stop}");
+    // Delivered as before when nothing else is asked.
+    assert_killed_by_sigsegv(&state, "continue").await;
+
+    // Repair in memory: skip the faulting load, drop the SIGSEGV, run to a clean exit.
+    let (state, pid2, stop) = siginfo_stop("debug-siginfo-repair", "null").await;
+    assert_ne!(pid, pid2);
+    let rip = tool(&state, "get_regs", json!({})).await["regs"]["rip"]
+        .as_u64()
+        .unwrap();
+    let next = next_insn(&state).await;
+    assert!(next > rip, "{stop}");
+    tool(&state, "set_regs", json!({ "regs": { "rip": next } })).await;
+    let end = tokio::time::timeout(
+        std::time::Duration::from_secs(20),
+        tool(&state, "continue", json!({ "signal": "suppress" })),
+    )
+    .await
+    .expect("continue returned");
+    // The repaired run ends: its exit stop (#490) carries the signal_action.
+    assert_eq!(end["stop_reason"]["kind"], "exiting", "{end}");
+    assert_eq!(end["stop_reason"]["exit_code"], 0, "{end}");
+    assert_eq!(
+        end["stop_reason"]["output"]["stdout"]["text"], "survived 1\n",
+        "{end}"
+    );
+    let action = &end["signal_action"];
+    assert_eq!(action["kind"], "signal_suppressed", "{end}");
+    assert_eq!(action["signal"], "SIGSEGV", "{end}");
+    assert_eq!(action["code_name"], "SEGV_MAPERR", "{end}");
+    assert_eq!(action["addr"], 0x10, "{end}");
+    assert_eq!(action["fault_pc"].as_u64(), Some(rip), "{end}");
+    assert_eq!(action["pc"].as_u64(), Some(next), "{end}");
+    {
+        let app = state.lock().await;
+        let id = crate::ir::IrGraph::stable_id(crate::ir::NodeKind::Process, &pid2.to_string());
+        let node = app.session.ir.nodes.get(&id).expect("process node");
+        let events = node.props.get("signal_events").cloned().unwrap_or_default();
+        assert_eq!(events[0]["kind"], "signal_suppressed", "{events}");
+        assert_eq!(events[0]["signo"], libc::SIGSEGV, "{events}");
+    }
+    let exit = cont(&state).await;
+    assert_eq!(exit["stop_reason"]["kind"], "exited", "{exit}");
+    assert_eq!(exit["stop_reason"]["exit_code"], 0, "{exit}");
+
+    // A write to .rodata: mapped, but not writable.
+    let (state, _, stop) = siginfo_stop("debug-siginfo-rodata", "rodata").await;
+    let si = &stop["stop_reason"]["siginfo"];
+    assert_eq!(si["code_name"], "SEGV_ACCERR", "{stop}");
+    let ro = symbol_addr(&state, "ro_value").await;
+    assert_eq!(si["addr"].as_u64(), Some(ro), "{stop}");
+    tool(&state, "reset", json!({})).await;
+
+    // kill() from another process: SI_USER with that process as the sender.
+    let (state, _root) = pthread_state("debug-siginfo-kill", "sig", SIGINFO_FIXTURE).await;
+    let launched = tool(&state, "launch", json!({ "binary": "sig" })).await;
+    let pid = launched["pid"].as_i64().unwrap();
+    assert_eq!(unsafe { libc::kill(pid as i32, libc::SIGUSR1) }, 0, "kill");
+    let stop = cont(&state).await;
+    let si = &stop["stop_reason"]["siginfo"];
+    assert_eq!(stop["stop_reason"]["signal"], "SIGUSR1", "{stop}");
+    assert_eq!(si["code_name"], "SI_USER", "{stop}");
+    assert_eq!(si["sender_pid"].as_i64(), Some(me), "{stop}");
+    assert_eq!(
+        si["sender_uid"].as_u64(),
+        Some(unsafe { libc::getuid() } as u64),
+        "{stop}"
+    );
+    assert!(si.get("addr").is_none(), "{stop}");
+    // Dropped, SIGUSR1's default action (terminate) never runs.
+    let end = tool(&state, "continue", json!({ "signal": "suppress" })).await;
+    assert_eq!(end["stop_reason"]["kind"], "exiting", "{end}");
+    assert_eq!(end["stop_reason"]["output"]["stdout"]["text"], "idle\n");
+    assert_eq!(end["signal_action"]["kind"], "signal_suppressed", "{end}");
+    let exit = cont(&state).await;
+    assert_eq!(exit["stop_reason"]["kind"], "exited", "{exit}");
+
+    // pthread_kill: tgkill from the target itself.
+    let (state, pid, stop) = siginfo_stop("debug-siginfo-tkill", "tkill").await;
+    let si = &stop["stop_reason"]["siginfo"];
+    assert_eq!(si["code_name"], "SI_TKILL", "{stop}");
+    assert_eq!(si["sender_pid"].as_i64(), Some(pid), "{stop}");
+    // Dropped: the target runs on to its exit.
+    let end = tool(&state, "continue", json!({ "signal": "suppress" })).await;
+    assert_eq!(end["stop_reason"]["kind"], "exiting", "{end}");
+    let exit = cont(&state).await;
+    assert_eq!(exit["stop_reason"]["kind"], "exited", "{exit}");
+
+    // Replace: the target's handler sees SIGTERM, sent by Petard, instead of SIGUSR1.
+    let (state, _, stop) = siginfo_stop("debug-siginfo-replace", "replace").await;
+    assert_eq!(stop["stop_reason"]["signal"], "SIGUSR1", "{stop}");
+    let end = tool(&state, "continue", json!({ "signal": "SIGTERM" })).await;
+    assert_eq!(end["stop_reason"]["kind"], "exiting", "{end}");
+    assert_eq!(
+        end["stop_reason"]["output"]["stdout"]["text"],
+        format!("handled SIGTERM code={} pid={me}\n", libc::SI_USER),
+        "{end}"
+    );
+    assert_eq!(end["signal_action"]["kind"], "signal_replaced", "{end}");
+    assert_eq!(end["signal_action"]["replacement"], "SIGTERM", "{end}");
+    let exit = cont(&state).await;
+    assert_eq!(exit["stop_reason"]["kind"], "exited", "{exit}");
+}
+
+// SI_KERNEL faults and traps leave si_addr 0, and a ptrace notification holds a pid
+// there: none of them report an `addr` that would read as a NULL dereference.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn siginfo_reports_no_addr_for_si_kernel_and_ptrace_notifications() {
+    let _serial = crate::tracer::TEST_SERIAL.lock().await;
+
+    // #GP from a non-canonical pointer: SIGSEGV SI_KERNEL.
+    let (state, _, stop) = siginfo_stop("debug-siginfo-noncanon", "noncanon").await;
+    let si = &stop["stop_reason"]["siginfo"];
+    assert_eq!(si["name"], "SIGSEGV", "{stop}");
+    assert_eq!(si["code_name"], "SI_KERNEL", "{stop}");
+    assert!(si.get("addr").is_none(), "{stop}");
+    let rip = tool(&state, "get_regs", json!({})).await["regs"]["rip"]
+        .as_u64()
+        .unwrap();
+    let next = next_insn(&state).await;
+    tool(&state, "set_regs", json!({ "regs": { "rip": next } })).await;
+    let end = tool(&state, "continue", json!({ "signal": "suppress" })).await;
+    assert_eq!(end["stop_reason"]["kind"], "exiting", "{end}");
+    let action = &end["signal_action"];
+    assert_eq!(action["code_name"], "SI_KERNEL", "{end}");
+    assert!(action["addr"].is_null(), "{end}");
+    assert_eq!(action["fault_pc"].as_u64(), Some(rip), "{end}");
+    let exit = cont(&state).await;
+    assert_eq!(exit["stop_reason"]["kind"], "exited", "{exit}");
+
+    // The program's own int3: SIGTRAP SI_KERNEL, never pending, so `signal` is refused.
+    let (state, _, stop) = siginfo_stop("debug-siginfo-int3", "int3").await;
+    let si = &stop["stop_reason"]["siginfo"];
+    assert_eq!(stop["stop_reason"]["signal"], "SIGTRAP", "{stop}");
+    assert_eq!(si["code_name"], "SI_KERNEL", "{stop}");
+    assert!(si.get("addr").is_none(), "{stop}");
+    let err = call_tool("continue", json!({ "signal": "suppress" }), &state)
+        .await
+        .expect_err("nothing pending at a SIGTRAP stop");
+    assert!(format!("{err:#}").contains("SIGTRAP"), "{err:#}");
+    let end = cont(&state).await;
+    assert_eq!(end["stop_reason"]["kind"], "exiting", "{end}");
+    assert_eq!(
+        end["stop_reason"]["output"]["stdout"]["text"],
+        "after int3\n"
+    );
+    let exit = cont(&state).await;
+    assert_eq!(exit["stop_reason"]["kind"], "exited", "{exit}");
+
+    // `step` from a signal stop into its handler: the kernel's ptrace notification.
+    let (state, pid, stop) = siginfo_stop("debug-siginfo-handler", "handler").await;
+    assert_eq!(stop["stop_reason"]["signal"], "SIGUSR1", "{stop}");
+    let step = tool(&state, "step", json!({})).await;
+    let si = &step["stop_reason"]["siginfo"];
+    assert_eq!(step["stop_reason"]["kind"], "step", "{step}");
+    assert_eq!(step["stop_reason"]["signal"], "SIGTRAP", "{step}");
+    assert_eq!(si["code_name"], "PTRACE_NOTIFY", "{step}");
+    assert_eq!(si["sender_pid"].as_i64(), Some(pid), "{step}");
+    assert!(si.get("addr").is_none(), "{step}");
+    tool(&state, "reset", json!({})).await;
+}
+
+// `signal` is checked before anything resumes: unknown names, the debugger's own
+// signals, and a thread with no pending signal are refused.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn continue_signal_argument_is_validated() {
+    let _serial = crate::tracer::TEST_SERIAL.lock().await;
+    let (state, _root) = pthread_state("debug-siginfo-args", "sig", SIGINFO_FIXTURE).await;
+    tool(&state, "launch", json!({ "binary": "sig" })).await;
+    for (args, needle) in [
+        (json!({ "signal": "SIGNOPE" }), "signal name"),
+        (json!({ "signal": "SIGSTOP" }), "debugger's own"),
+        (json!({ "signal": "suppress" }), "no pending signal"),
+        (json!({ "signal": "SIGTERM" }), "no pending signal"),
+    ] {
+        let err = call_tool("continue", args.clone(), &state)
+            .await
+            .expect_err("refused");
+        assert!(format!("{err:#}").contains(needle), "{args}: {err:#}");
+    }
+    let err = call_tool("step", json!({ "signal": "suppress" }), &state)
+        .await
+        .expect_err("refused");
+    assert!(format!("{err:#}").contains("no pending signal"), "{err:#}");
+    // Still stopped at the start: a plain continue runs it to the end.
+    let end = cont_to_exit(&state).await;
+    assert_eq!(end["stop_reason"]["kind"], "exited", "{end}");
+    let out = tool(&state, "read_output", json!({})).await;
+    assert_eq!(out["stdout"]["text"], "idle\n", "{out}");
+}
+
+fn table_row<'a>(out: &'a Value, signal: &str) -> &'a Value {
+    out["table"]
+        .as_array()
+        .and_then(|t| t.iter().find(|r| r["signal"] == signal))
+        .unwrap_or_else(|| panic!("{signal} in {out}"))
+}
+
+// #489 acceptance: a configurable stop/pass table, a send-signal tool, and delivery of
+// a SIGTRAP the program raises itself (with breakpoints still stopping as breakpoints).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn signal_policy_send_signal_and_program_sigtrap() {
+    let _serial = crate::tracer::TEST_SERIAL.lock().await;
+    let me = std::process::id() as i64;
+
+    // SIGALRM passes through by default; with stop=true, alarm(1) stops continue.
+    let (state, pid) = signal_policy_target("debug-sigpol-alarm", "alarm").await;
+    let read = tool(&state, "signal_policy", json!({})).await;
+    assert_eq!(table_row(&read, "SIGALRM")["stop"], false, "{read}");
+    assert_eq!(read["changes"], json!({}), "{read}");
+    assert!(read.get("changed").is_none(), "{read}");
+    let set = tool(
+        &state,
+        "signal_policy",
+        json!({ "signals": ["SIGALRM"], "stop": true }),
+    )
+    .await;
+    assert_eq!(
+        set["changed"],
+        json!([{ "signal": "SIGALRM", "signo": libc::SIGALRM, "stop": true, "pass": true }]),
+        "{set}"
+    );
+    let row = table_row(&set, "SIGALRM");
+    assert_eq!(
+        (row["stop"].clone(), row["default"].clone()),
+        (json!(true), json!(false))
+    );
+    let stop = cont(&state).await;
+    let reason = &stop["stop_reason"];
+    assert_eq!(reason["kind"], "signal", "{stop}");
+    assert_eq!(reason["signal"], "SIGALRM", "{stop}");
+    assert_eq!(reason["siginfo"]["code_name"], "SI_KERNEL", "{stop}");
+    // Delivered on the next continue: the handler runs.
+    let end = cont(&state).await;
+    assert_eq!(end["stop_reason"]["kind"], "exiting", "{end}");
+    let out = tool(&state, "read_output", json!({})).await;
+    assert_eq!(
+        out["stdout"]["text"],
+        format!("alarm handled code={}\n", libc::SI_KERNEL),
+        "{out}"
+    );
+    let (events, policy) = process_signal_props(&state, pid).await;
+    assert_eq!(policy, json!({ "SIGALRM": { "stop": true, "pass": true } }));
+    assert_eq!(
+        events,
+        json!([{ "kind": "signal_policy", "signals": ["SIGALRM"], "stop": true }])
+    );
+    tool(&state, "reset", json!({})).await;
+
+    // SIGPIPE stops by default; with stop=false pass=true the handler takes it and
+    // write gets EPIPE without a stop. A new launch starts from the default table.
+    let (state, _) = signal_policy_target("debug-sigpol-pipe", "pipe").await;
+    let read = tool(&state, "signal_policy", json!({})).await;
+    assert_eq!(table_row(&read, "SIGALRM")["stop"], false, "{read}");
+    assert_eq!(table_row(&read, "SIGPIPE")["stop"], true, "{read}");
+    tool(
+        &state,
+        "signal_policy",
+        json!({ "signals": ["PIPE"], "stop": false, "pass": true }),
+    )
+    .await;
+    let end = cont(&state).await;
+    assert_eq!(end["stop_reason"]["kind"], "exiting", "{end}");
+    let out = tool(&state, "read_output", json!({})).await;
+    assert_eq!(out["stdout"]["text"], "write=-1 EPIPE handled=1\n", "{out}");
+    tool(&state, "reset", json!({})).await;
+    // pass=false too: dropped, the handler never runs, write still fails with EPIPE.
+    let (state, _) = signal_policy_target("debug-sigpol-pipe-drop", "pipe").await;
+    tool(
+        &state,
+        "signal_policy",
+        json!({ "signals": ["SIGPIPE"], "stop": false, "pass": false }),
+    )
+    .await;
+    let end = cont(&state).await;
+    assert_eq!(end["stop_reason"]["kind"], "exiting", "{end}");
+    let out = tool(&state, "read_output", json!({})).await;
+    assert_eq!(out["stdout"]["text"], "write=-1 EPIPE handled=0\n", "{out}");
+    tool(&state, "reset", json!({})).await;
+
+    // send_signal while stopped at a breakpoint: queued; the next continue reports it
+    // from Petard's pid, the one after delivers it to the handler.
+    let (state, pid) = signal_policy_target("debug-sigpol-send", "usr1").await;
+    tool(&state, "set_breakpoint", json!({ "addr": "ready" })).await;
+    let hit = cont(&state).await;
+    assert_eq!(hit["stop_reason"]["kind"], "breakpoint", "{hit}");
+    let sent = tool(&state, "send_signal", json!({ "signal": "SIGUSR1" })).await;
+    assert_eq!(
+        sent["status"], "queued; delivered on next continue",
+        "{sent}"
+    );
+    assert_eq!(sent["directed"], "process", "{sent}");
+    assert_eq!(sent["code_name"], "SI_USER", "{sent}");
+    assert_eq!(sent["sender_pid"].as_i64(), Some(me), "{sent}");
+    assert_eq!(sent["blocked"], false, "{sent}");
+    let stop = cont(&state).await;
+    let reason = &stop["stop_reason"];
+    assert_eq!(reason["kind"], "signal", "{stop}");
+    assert_eq!(reason["signal"], "SIGUSR1", "{stop}");
+    assert_eq!(reason["tid"].as_i64(), Some(pid), "{stop}");
+    assert_eq!(reason["siginfo"]["code_name"], "SI_USER", "{stop}");
+    assert_eq!(reason["siginfo"]["sender_pid"].as_i64(), Some(me), "{stop}");
+    let hit = cont(&state).await;
+    assert_eq!(hit["stop_reason"]["kind"], "breakpoint", "{hit}");
+    let out = tool(&state, "read_output", json!({})).await;
+    assert_eq!(
+        out["stdout"]["text"],
+        format!("usr1 code={} pid={me} value=0\n", libc::SI_USER),
+        "{out}"
+    );
+    // To the thread, with a value: SI_QUEUE through rt_tgsigqueueinfo.
+    let sent = tool(
+        &state,
+        "send_signal",
+        json!({ "signal": "usr1", "tid": pid, "value": 42 }),
+    )
+    .await;
+    assert_eq!(sent["directed"], "thread", "{sent}");
+    assert_eq!(sent["code_name"], "SI_QUEUE", "{sent}");
+    let stop = cont(&state).await;
+    let si = &stop["stop_reason"]["siginfo"];
+    assert_eq!(si["code_name"], "SI_QUEUE", "{stop}");
+    assert_eq!(si["value"], 42, "{stop}");
+    assert_eq!(si["sender_pid"].as_i64(), Some(me), "{stop}");
+    let end = cont(&state).await;
+    assert_eq!(end["stop_reason"]["kind"], "exiting", "{end}");
+    let out = tool(&state, "read_output", json!({})).await;
+    assert!(
+        text(&out["stdout"]["text"])
+            .ends_with(&format!("usr1 code={} pid={me} value=42\n", libc::SI_QUEUE)),
+        "{out}"
+    );
+    let (events, _) = process_signal_props(&state, pid).await;
+    let sent: Vec<&Value> = events
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|e| e["kind"] == "signal_sent")
+        .collect();
+    assert_eq!(sent.len(), 2, "{events}");
+    assert_eq!(sent[0]["signal"], "SIGUSR1", "{events}");
+    assert!(sent[0]["tid"].is_null(), "{events}");
+    assert_eq!(sent[1]["tid"].as_i64(), Some(pid), "{events}");
+    assert_eq!(sent[1]["value"], 42, "{events}");
+    tool(&state, "reset", json!({})).await;
+
+    // raise(SIGTRAP) with a handler: reported as a signal and delivered; the int3
+    // breakpoints around it still stop as breakpoints.
+    let (state, pid) = signal_policy_target("debug-sigpol-trap", "trap").await;
+    let bp = tool(&state, "set_breakpoint", json!({ "addr": "bp_site" })).await;
+    let hit = cont(&state).await;
+    assert_eq!(hit["stop_reason"]["kind"], "breakpoint", "{hit}");
+    assert_eq!(hit["stop_reason"]["breakpoint_id"], bp["id"], "{hit}");
+    let stop = cont(&state).await;
+    let reason = &stop["stop_reason"];
+    assert_eq!(reason["kind"], "signal", "{stop}");
+    assert_eq!(reason["signal"], "SIGTRAP", "{stop}");
+    assert_eq!(reason["siginfo"]["code_name"], "SI_TKILL", "{stop}");
+    assert_eq!(
+        reason["siginfo"]["sender_pid"].as_i64(),
+        Some(pid),
+        "{stop}"
+    );
+    let hit = cont(&state).await;
+    assert_eq!(hit["stop_reason"]["kind"], "breakpoint", "{hit}");
+    assert_eq!(hit["stop_reason"]["breakpoint_id"], bp["id"], "{hit}");
+    let out = tool(&state, "read_output", json!({})).await;
+    assert_eq!(
+        out["stdout"]["text"],
+        format!("trap handled=1 code={}\n", libc::SI_TKILL),
+        "{out}"
+    );
+    let end = cont(&state).await;
+    assert_eq!(end["stop_reason"]["kind"], "exiting", "{end}");
+    let exit = cont(&state).await;
+    assert_eq!(exit["stop_reason"]["kind"], "exited", "{exit}");
+    assert_eq!(exit["stop_reason"]["exit_code"], 0, "{exit}");
+    let out = tool(&state, "read_output", json!({})).await;
+    assert!(text(&out["stdout"]["text"]).ends_with("done\n"), "{out}");
+}
+
+// #489: a pass=false signal is dropped on resume; an explicit `continue {signal}` wins.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn signal_policy_pass_false_drops_unless_continue_says_deliver() {
+    let _serial = crate::tracer::TEST_SERIAL.lock().await;
+    let (state, pid) = signal_policy_target("debug-sigpol-nopass", "usr1").await;
+    tool(
+        &state,
+        "signal_policy",
+        json!({ "signals": ["SIGUSR1"], "pass": false }),
+    )
+    .await;
+    tool(&state, "set_breakpoint", json!({ "addr": "ready" })).await;
+    let hit = cont(&state).await;
+    assert_eq!(hit["stop_reason"]["kind"], "breakpoint", "{hit}");
+    let sent = tool(&state, "send_signal", json!({ "signal": "SIGUSR1" })).await;
+    assert!(text(&sent["status"]).contains("dropped"), "{sent}");
+    let stop = cont(&state).await;
+    assert_eq!(stop["stop_reason"]["kind"], "signal", "{stop}");
+    // "deliver" overrides pass=false for this stop: the handler runs.
+    let hit = tool(
+        &state,
+        "continue",
+        json!({ "signal": "deliver", "timeout_ms": 20000 }),
+    )
+    .await;
+    assert_eq!(hit["stop_reason"]["kind"], "breakpoint", "{hit}");
+    assert_eq!(hit["signal_action"]["kind"], "signal_delivered", "{hit}");
+    assert_eq!(hit["signal_action"]["signal"], "SIGUSR1", "{hit}");
+    let out = tool(&state, "read_output", json!({})).await;
+    assert!(text(&out["stdout"]["text"]).starts_with("usr1 "), "{out}");
+    // Without `signal` the policy drops it: the target waits on, never handling it.
+    tool(
+        &state,
+        "send_signal",
+        json!({ "signal": "SIGUSR1", "tid": pid }),
+    )
+    .await;
+    let stop = cont(&state).await;
+    assert_eq!(stop["stop_reason"]["kind"], "signal", "{stop}");
+    let waited = tool(&state, "continue", json!({ "timeout_ms": 1500 })).await;
+    assert_eq!(waited["stop_reason"]["kind"], "timeout", "{waited}");
+    assert!(waited.get("signal_action").is_none(), "{waited}");
+    let out = tool(&state, "read_output", json!({})).await;
+    assert_eq!(
+        text(&out["stdout"]["text"]).matches("usr1 ").count(),
+        1,
+        "{out}"
+    );
+    let (_, policy) = process_signal_props(&state, pid).await;
+    assert_eq!(
+        policy,
+        json!({ "SIGUSR1": { "stop": true, "pass": false } })
+    );
+    tool(&state, "reset", json!({})).await;
+}
+
+// #489: `signal_policy` and `send_signal` refuse what they cannot do, before anything
+// changes or is sent.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn signal_policy_and_send_signal_validate_arguments() {
+    let _serial = crate::tracer::TEST_SERIAL.lock().await;
+    let (state, pid) = signal_policy_target("debug-sigpol-args", "usr1").await;
+    for (name, args, needle) in [
+        (
+            "signal_policy",
+            json!({ "signals": ["SIGKILL"], "stop": true }),
+            "SIGKILL",
+        ),
+        (
+            "signal_policy",
+            json!({ "signals": ["SIGSTOP"], "pass": true }),
+            "SIGSTOP",
+        ),
+        (
+            "signal_policy",
+            json!({ "signals": ["SIGTRAP"], "stop": false }),
+            "SIGTRAP",
+        ),
+        (
+            "signal_policy",
+            json!({ "signals": ["SIGNOPE"], "stop": true }),
+            "SIGNOPE",
+        ),
+        (
+            "signal_policy",
+            json!({ "signals": ["SIGUSR1"] }),
+            "stop and/or pass",
+        ),
+        (
+            "signal_policy",
+            json!({ "stop": true }),
+            "signals is required",
+        ),
+        (
+            "signal_policy",
+            json!({ "signals": ["SIGSEGV"], "stop": false, "pass": false }),
+            "forever",
+        ),
+        ("send_signal", json!({ "signal": "SIGSTOP" }), "stop"),
+        ("send_signal", json!({ "signal": "SIGKILL" }), "reset"),
+        (
+            "send_signal",
+            json!({ "signal": "SIGUSR1", "tid": 1 }),
+            "list_threads",
+        ),
+        ("send_signal", json!({}), "signal required"),
+    ] {
+        let err = call_tool(name, args.clone(), &state)
+            .await
+            .expect_err("refused");
+        assert!(
+            format!("{err:#}").contains(needle),
+            "{name} {args}: {err:#}"
+        );
+    }
+    // Nothing was changed or recorded.
+    let read = tool(&state, "signal_policy", json!({})).await;
+    assert_eq!(read["changes"], json!({}), "{read}");
+    let (events, _) = process_signal_props(&state, pid).await;
+    assert!(events.is_null(), "{events}");
+    // Nothing was sent: the target runs to its first `ready` and waits there.
+    let waited = tool(&state, "continue", json!({ "timeout_ms": 500 })).await;
+    assert_eq!(waited["stop_reason"]["kind"], "timeout", "{waited}");
+    tool(&state, "reset", json!({})).await;
+}
+
+/// Spins until `go`, then raises SIGTRAP; its handler prints `trap`.
+const DETACH_TRAP_FIXTURE: &str = r#"#include <signal.h>
+#include <unistd.h>
+volatile int go;
+static volatile sig_atomic_t traps;
+static void on_trap(int sig) { (void)sig; traps++; }
+int main(void) {
+    signal(SIGTRAP, on_trap);
+    if (write(1, "ready\n", 6) != 6) return 1;
+    while (!go)
+        ;
+    raise(SIGTRAP);
+    if (traps && write(1, "trap\n", 5) != 5) return 1;
+    for (;;)
+        usleep(2000);
+}
+"#;
+
+// #489: a program-raised SIGTRAP pending at `detach` is the target's: it goes with the
+// detach (its handler runs), not dropped as the debugger's own.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn detach_delivers_a_program_raised_sigtrap() {
+    let _serial = crate::tracer::TEST_SERIAL.lock().await;
+    let (state, root) = pthread_state("detach-program-trap", "dtrap", DETACH_TRAP_FIXTURE).await;
+    let mut target = PipedTarget::spawn(&root, "dtrap");
+    let pid = target.pid();
+    target.expect_lines(&["ready"]);
+    bounded(&state, "attach", json!({ "pid": pid }), pid).await;
+    bounded(
+        &state,
+        "write_memory",
+        json!({ "addr": "go", "data": "01000000" }),
+        pid,
+    )
+    .await;
+    let stop = bounded(&state, "continue", json!({ "timeout_ms": 10000 }), pid).await;
+    let reason = &stop["stop_reason"];
+    assert_eq!(reason["kind"], "signal", "{stop}");
+    assert_eq!(reason["signal"], "SIGTRAP", "{stop}");
+    assert_eq!(reason["siginfo"]["code_name"], "SI_TKILL", "{stop}");
+    bounded(&state, "detach", json!({}), pid).await;
+    target.expect_lines(&["trap"]);
+    target.runs_untraced();
+}
+
+/// #617 (tester): handlers count SIGUSR1 and SIGCHLD; `ready` is the breakpoint site.
+const ADV617B: &str = r#"#include <signal.h>
+#include <stdio.h>
+#include <string.h>
+#include <unistd.h>
+static volatile sig_atomic_t usr1s, chlds;
+static void on_usr1(int s) { (void)s; usr1s++; }
+static void on_chld(int s) { (void)s; chlds++; }
+__attribute__((noinline)) void ready(void) { __asm__ volatile("" ::: "memory"); }
+int main(void) {
+    setvbuf(stdout, NULL, _IONBF, 0);
+    signal(SIGUSR1, on_usr1);
+    signal(SIGCHLD, on_chld);
+    ready();
+    for (int i = 0; i < 300 && !usr1s; i++) usleep(1000);
+    printf("usr1=%d chld=%d\n", (int)usr1s, (int)chlds);
+    return 0;
+}
+"#;
+
+// #617: a stop signal held by a breakpoint step-off while a pass-through signal
+// (SIGCHLD) taken by the same step-off waits for the resume. `continue {signal}` acts on
+// the reported signal (and `"deliver"` overrides its pass=false), and the pass-through
+// signal is never lost: it is queued again. Also with pass=true and no `signal`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn t617_deliver_after_step_off_with_quiet_signal_pending() {
+    let _serial = crate::tracer::TEST_SERIAL.lock().await;
+    for (action, pass, want, acted_on) in [
+        ("deliver", false, "usr1=1 chld=1", Some("signal_delivered")),
+        (
+            "suppress",
+            false,
+            "usr1=0 chld=1",
+            Some("signal_suppressed"),
+        ),
+        ("", true, "usr1=1 chld=1", None),
+    ] {
+        let name = format!("t617-wh-{action}-{pass}");
+        let (state, _root) = pthread_state(&name, "advb", ADV617B).await;
+        tool(&state, "launch", json!({ "binary": "advb" })).await;
+        tool(
+            &state,
+            "signal_policy",
+            json!({ "signals": ["SIGUSR1"], "pass": pass }),
+        )
+        .await;
+        tool(&state, "set_breakpoint", json!({ "addr": "ready" })).await;
+        let hit = cont(&state).await;
+        assert_eq!(hit["stop_reason"]["kind"], "breakpoint", "{hit}");
+        tool(&state, "send_signal", json!({ "signal": "SIGCHLD" })).await;
+        tool(&state, "send_signal", json!({ "signal": "SIGUSR1" })).await;
+        let r = cont(&state).await;
+        assert_eq!(r["stop_reason"]["signal"], "SIGUSR1", "{r}");
+        let mut args = json!({ "timeout_ms": 5000 });
+        if !action.is_empty() {
+            args["signal"] = json!(action);
+        }
+        let r = within(
+            &state,
+            std::time::Duration::from_secs(20),
+            call_tool("continue", args, &state),
+        )
+        .await
+        .expect("returned")
+        .expect("continue");
+        match acted_on {
+            Some(kind) => {
+                assert_eq!(r["signal_action"]["kind"], kind, "{r}");
+                assert_eq!(r["signal_action"]["signal"], "SIGUSR1", "{r}");
+            }
+            None => assert!(r.get("signal_action").is_none(), "{r}"),
+        }
+        let o = tool(&state, "read_output", json!({})).await;
+        let out = text(&o["stdout"]["text"]).to_string();
+        tool(&state, "reset", json!({})).await;
+        assert!(
+            out.contains(want),
+            "{action} pass={pass}: want {want}, got {out:?}"
+        );
+    }
+}

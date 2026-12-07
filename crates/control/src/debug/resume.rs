@@ -1,0 +1,379 @@
+// Copyright 2026 Guzino (https://github.com/guzino)
+// SPDX-License-Identifier: Apache-2.0
+
+//! `stop` and `continue`: the resume loop, timeouts, and held stops.
+
+use super::*;
+
+/// After a `continue` deadline SIGSTOPs the target, how long to wait for that stop. A
+/// task in uninterruptible sleep only takes it when the sleep ends.
+pub(super) const TIMEOUT_STOP_GRACE: Duration = Duration::from_secs(2);
+
+impl DebugSession {
+    pub fn stop(&mut self) -> Result<serde_json::Value> {
+        let pid = self.require_pid()?;
+        // The SIGSTOP of a timed-out `continue` is still on its way: wait (bounded) for
+        // that one instead of sending another.
+        if self.timeout_stop_outstanding() {
+            let out = self.cont(Some(TIMEOUT_STOP_GRACE))?;
+            return Ok(serde_json::json!({ "ok": true, "stop_reason": out["stop_reason"] }));
+        }
+        // Between tool calls the target is always all-stopped: a SIGSTOP would stay queued
+        // and a wait for it would block forever.
+        if self.active_slot()?.tasks.all_stopped() {
+            let mut out = serde_json::json!({ "ok": true, "already_stopped": true });
+            self.add_pending_proc_events(&mut out, pid.as_raw());
+            return Ok(out);
+        }
+        match signals::kill(pid, Signal::SIGSTOP) {
+            Ok(()) => {}
+            Err(Errno::ESRCH) => {
+                self.forget_pid(pid.as_raw(), "gone");
+                return Ok(serde_json::json!({ "ok": true, "reset": true, "reason": "ESRCH" }));
+            }
+            Err(e) => return Err(anyhow!("SIGSTOP: {e}")),
+        }
+        match wait_for_stop(pid) {
+            Ok(status) => {
+                if matches!(
+                    status,
+                    WaitStatus::Exited(_, _) | WaitStatus::Signaled(_, _, _)
+                ) {
+                    self.note_process_gone(pid, &status);
+                    return Ok(
+                        serde_json::json!({ "ok": true, "reset": true, "status": format!("{status:?}") }),
+                    );
+                }
+                self.sync_ir_process("stopped");
+                self.mem_stopped(pid.as_raw(), "signal");
+                let mut out = serde_json::json!({ "ok": true });
+                self.add_pending_proc_events(&mut out, pid.as_raw());
+                Ok(out)
+            }
+            Err(e) => {
+                if is_esrch_anyhow(&e) || !process_alive(pid) {
+                    self.forget_pid(pid.as_raw(), "gone");
+                    Ok(serde_json::json!({ "ok": true, "reset": true, "reason": format!("{e:#}") }))
+                } else {
+                    Err(e)
+                }
+            }
+        }
+    }
+
+    /// `continue`. With `timeout`, the target is stopped (all-stop) and handed back as
+    /// `kind: "timeout"` when it has not stopped by itself in time.
+    pub fn cont(&mut self, timeout: Option<Duration>) -> Result<serde_json::Value> {
+        let pid = self.require_live_pid()?.as_raw();
+        self.memory.resumed(pid);
+        let out = self.cont_auto(pid, timeout);
+        self.mem_settle(pid, &out);
+        out
+    }
+
+    /// `continue`, resuming by itself past false conditions and logging breakpoints.
+    fn cont_auto(&mut self, pid: i32, timeout: Option<Duration>) -> Result<serde_json::Value> {
+        let started = Instant::now();
+        let deadline = timeout.map(|t| started + t);
+        // `logged`: hit_log rows written, those of the hit that stops included (#579).
+        // `resumed`: hits resumed past (the cap counts these); `skipped`: the ones of
+        // them where no id's condition held.
+        let (mut logged, mut skipped, mut resumed) = (0u64, 0u64, 0u64);
+        let mut capped: Option<(&'static str, Option<u64>)> = None;
+        let mut reason = loop {
+            let mut reason = self.cont_inner(deadline)?;
+            match self.auto_resume(&mut reason, &mut logged)? {
+                AutoResume::Stop => break reason,
+                AutoResume::Logged => resumed += 1,
+                AutoResume::Skipped => {
+                    resumed += 1;
+                    skipped += 1;
+                }
+            }
+            // A thread that did not take its SIGSTOP in time (#628) must be collected
+            // before anything resumes: hand back rather than wait on it.
+            let unstopped = self
+                .active_slot()
+                .is_ok_and(|s| !s.tasks.all_stopped() && !s.timeout_stop_unanswered);
+            let cap = if unstopped {
+                Some("unstopped_threads")
+            } else {
+                auto_resume_cap(resumed, started.elapsed())
+            };
+            if let Some(cap) = cap {
+                let (r, resumed_bp) = hand_back_at_cap(reason);
+                capped = Some((cap, resumed_bp));
+                break r;
+            }
+            if !self.targets.contains_key(&pid) {
+                break reason;
+            }
+        };
+        if logged + skipped > 0 {
+            let mut info = serde_json::json!({
+                "logged_hits": logged,
+                "condition_false_hits": skipped,
+                "seconds": started.elapsed().as_secs_f32(),
+                "details": "hit_summary",
+            });
+            if let Some((cap, resumed_bp)) = capped {
+                info["cap"] = serde_json::json!(cap);
+                info["last_resumed_breakpoint_id"] = serde_json::json!(resumed_bp);
+            } else if reason.kind == "timeout" {
+                info["cap"] = serde_json::json!("timeout");
+            }
+            reason.logged = Some(info);
+        }
+        // Any other stop can leave threads that did not take their SIGSTOP within the
+        // grace too (#628): listed as a timeout lists them, with the thread summary.
+        if reason.kind != "timeout" && reason.unstopped_tids.is_none() {
+            let unstopped = match self.targets.get(&pid) {
+                Some(slot) if !slot.timeout_stop_unanswered => slot.tasks.stoppable(),
+                _ => Vec::new(),
+            };
+            if !unstopped.is_empty() {
+                reason.unstopped_tids = Some(unstopped);
+                if reason.thread_summary.is_none() {
+                    reason.thread_summary = self.thread_summary();
+                }
+            }
+        }
+        if reason.kind == "timeout" {
+            reason.timeout_ms = timeout.map(|t| t.as_millis() as u64);
+            reason.elapsed_ms = Some(started.elapsed().as_millis() as u64);
+            if reason.stopped.is_none() {
+                reason.thread_summary = self.thread_summary();
+            }
+        }
+        let reason = self.annotate_stop(reason, pid);
+        Ok(serde_json::json!({ "stop_reason": reason }))
+    }
+
+    /// `kind: "timeout"` for a target stopped at `tid`. Threads that did not take their
+    /// SIGSTOP in time are listed in `unstopped_tids`; the next `continue` or `stop`
+    /// collects them.
+    fn timeout_reason(&mut self, tid: i32) -> StopReason {
+        let (threads, unstopped) = match self.active_slot_mut() {
+            Ok(slot) => {
+                slot.tasks.current = tid;
+                (slot.tasks.len(), slot.tasks.stoppable())
+            }
+            Err(_) => (1, Vec::new()),
+        };
+        self.sync_ir_process("stopped");
+        StopReason {
+            kind: "timeout".into(),
+            signal: Some("SIGSTOP".into()),
+            tid: Some(tid),
+            threads: (threads > 1).then_some(threads),
+            unstopped_tids: (!unstopped.is_empty()).then_some(unstopped),
+            ..Default::default()
+        }
+    }
+
+    /// A timed-out `continue` left threads that had not taken their SIGSTOP: wait for
+    /// them (until `deadline`) and report the target as a timeout stop again, without
+    /// resuming anything.
+    fn finish_timeout_all_stop(&mut self, deadline: Option<Instant>) -> Result<StopReason> {
+        let tid = self.active_slot()?.tasks.current;
+        if let Some(gone) = self.stop_other_tasks(tid, deadline)? {
+            return Ok(self.process_gone_reason(gone));
+        }
+        Ok(self.timeout_reason(tid))
+    }
+
+    /// True when a timed-out `continue` left the target (or some of its threads) running
+    /// with a SIGSTOP still on its way.
+    pub(super) fn timeout_stop_outstanding(&self) -> bool {
+        self.active_slot()
+            .is_ok_and(|s| s.timeout_stop_unanswered || !s.tasks.all_stopped())
+    }
+
+    /// `[{tid, state, pc_location}]` of every thread of the active target.
+    pub(super) fn thread_summary(&mut self) -> Option<Value> {
+        let listed = self.list_threads().ok()?;
+        let summary = listed["threads"]
+            .as_array()?
+            .iter()
+            .map(|t| {
+                serde_json::json!({
+                    "tid": t["tid"],
+                    "state": t["state"],
+                    "pc_location": t["pc_location"],
+                })
+            })
+            .collect();
+        Some(Value::Array(summary))
+    }
+
+    /// Report a stop held while the last one was taken, without resuming anything.
+    pub(super) fn report_held_stop(&mut self) -> Option<Result<StopReason>> {
+        let (tid, status) = self.active_slot_mut().ok()?.tasks.take_held()?;
+        let seen = self
+            .active_slot()
+            .ok()?
+            .tasks
+            .get(tid)
+            .map_or(0, |t| t.held_t_ns);
+        self.last_stop_at = (seen, true);
+        Some(self.report_task_stop(tid, status))
+    }
+
+    /// Resume every thread and wait for the next stop. At `deadline` the target is sent
+    /// one SIGSTOP through the interrupt gate (stale-SIGSTOP accounting included) and
+    /// that stop is reported as `kind: "timeout"`.
+    pub(super) fn cont_inner(&mut self, deadline: Option<Instant>) -> Result<StopReason> {
+        let still_running = std::mem::take(&mut self.active_slot_mut()?.timeout_stop_unanswered);
+        if !still_running {
+            // A kill since the last stop (#582): its exit stops and deaths come first.
+            if let Some(reason) = self.settle_reports()? {
+                return Ok(reason);
+            }
+            // Threads a timed-out `continue` left running are collected first; not when
+            // the stop being resumed from is an exit stop, which ends them anyway (#541).
+            let slot = self.active_slot()?;
+            let at_exit_stop = slot
+                .tasks
+                .get(slot.tasks.current)
+                .is_some_and(|t| t.exiting);
+            if !slot.tasks.all_stopped() && !at_exit_stop {
+                return self.finish_timeout_all_stop(deadline);
+            }
+        }
+        let pid = if still_running {
+            self.require_live_pid()?
+        } else {
+            // Classic soft-BP: step off the restored site before re-planting int3. Once
+            // every thread is killed (#540) or a thread made the process's exit stop,
+            // none runs target code again and the dying ones take no ptrace writes: no
+            // step-off, no re-plant.
+            if self.group_ending() {
+                self.active_slot_mut()?.pending_rearm = None;
+            } else if let Some(reason) = self.step_past_pending_rearm()? {
+                return Ok(reason);
+            }
+            let pid = self.require_live_pid()?;
+            if !self.group_ending() {
+                self.apply_all_breakpoints()
+                    .map_err(|e| self.escalate_gone(e))?;
+            }
+            // A second thread stopped while the first stop was being reported: report it
+            // now without resuming anything.
+            if let Some(reason) = self.report_held_stop() {
+                return reason;
+            }
+            self.gate.enter(pid.as_raw());
+            if let Err(e) = self.resume_all_tasks() {
+                self.gate.leave(pid.as_raw());
+                return Err(self.escalate_gone(e));
+            }
+            pid
+        };
+        let mut timeout_sigstop_sent = still_running;
+        let mut deadline = deadline;
+        let reason = loop {
+            let (tid, status) = match self.wait_any_task(deadline) {
+                Ok(Some(x)) => x,
+                Ok(None) if !timeout_sigstop_sent => {
+                    timeout_sigstop_sent = true;
+                    if let Err(e) = self.gate.interrupt() {
+                        self.gate.leave(pid.as_raw());
+                        return Err(e);
+                    }
+                    deadline = Some(Instant::now() + TIMEOUT_STOP_GRACE);
+                    continue;
+                }
+                Ok(None) => {
+                    // The gate stays armed: the stop is collected by the next call.
+                    self.active_slot_mut()?.timeout_stop_unanswered = true;
+                    break StopReason {
+                        kind: "timeout".into(),
+                        stopped: Some(false),
+                        ..Default::default()
+                    };
+                }
+                Err(e) => {
+                    self.gate.leave(pid.as_raw());
+                    return Err(self.escalate_gone(e));
+                }
+            };
+            let stop = match self.absorb_task_event(tid, status) {
+                Ok(Some(stop)) => stop,
+                Ok(None) => continue,
+                Err(e) => {
+                    self.gate.leave(pid.as_raw());
+                    return Err(self.escalate_gone(e));
+                }
+            };
+            self.gate.leave(pid.as_raw());
+            let (tid, status, interrupted) = match stop {
+                TaskStop::Gone(status) => break self.process_gone_reason(status),
+                TaskStop::Interrupted(tid) => (tid, None, true),
+                TaskStop::Exiting(tid) => (tid, None, false),
+                TaskStop::Stopped(tid, status) => (tid, Some(status), false),
+            };
+            let timed_out = interrupted && timeout_sigstop_sent;
+            // A thread in uninterruptible sleep (a vfork parent whose child neither execs
+            // nor exits) takes no SIGSTOP until the sleep ends, so the all-stop is bounded
+            // for every stop, not only a timeout's (#628): the stop is reported with that
+            // thread in `unstopped_tids`, its SIGSTOP still on its way.
+            let all_stop_deadline = Some(Instant::now() + TIMEOUT_STOP_GRACE);
+            if let Some(gone) = self.stop_other_tasks(tid, all_stop_deadline)? {
+                break self.process_gone_reason(gone);
+            }
+            // Only SIGKILL wakes a thread out of a ptrace stop: one that left the stop
+            // being taken was killed in it, with the group (#589). The other threads'
+            // deaths then need not have been reaped yet (a zombie leader no longer holds
+            // `stop_other_tasks` back): take its exit stop or death, and theirs, first.
+            if status.is_some() && task_state(tid) != Some('t') {
+                if let Some(reason) = self.settle_reports()? {
+                    break reason;
+                }
+            }
+            // A thread's fatal signal or `exit_group` killed the group while this stop
+            // was being taken (#540): it is a stop the thread was killed in (or never
+            // left, reaped), not one to report. Report a held exit stop, or the end.
+            let killed = self.active_slot()?.tasks.group_killed;
+            if let (Some(kill), Some(WaitStatus::Stopped(..))) = (killed, status) {
+                if let Some(reason) = self.report_held_stop() {
+                    break reason?;
+                }
+                break self.reap_dying_group(pid, kill);
+            }
+            // The thread that stopped died meanwhile, killed in its stop by another
+            // thread's `execve` (#575): its stop went with it. Report one held meanwhile,
+            // or resume and wait on.
+            if !self.active_slot()?.tasks.contains(tid) {
+                if let Some(reason) = self.report_held_stop() {
+                    break reason?;
+                }
+                self.gate.enter(pid.as_raw());
+                if let Err(e) = self.resume_all_tasks() {
+                    self.gate.leave(pid.as_raw());
+                    return Err(self.escalate_gone(e));
+                }
+                continue;
+            }
+            if timed_out {
+                break self.timeout_reason(tid);
+            }
+            if interrupted {
+                if let Ok(slot) = self.active_slot_mut() {
+                    slot.tasks.current = tid;
+                }
+                self.sync_ir_process("stopped");
+                break StopReason {
+                    kind: "interrupted".into(),
+                    signal: Some("SIGSTOP".into()),
+                    tid: Some(tid),
+                    ..Default::default()
+                };
+            }
+            break match status {
+                Some(status) => self.report_task_stop(tid, status)?,
+                None => self.report_exiting(tid)?,
+            };
+        };
+        Ok(reason)
+    }
+}
