@@ -5,7 +5,8 @@
 //! instructions out; the debugger reads the bytes (breakpoints masked) and annotates them.
 
 use iced_x86::{
-    Decoder, DecoderOptions, FlowControl, Formatter, IntelFormatter, MemorySizeOptions, OpKind,
+    Decoder, DecoderOptions, FlowControl, Formatter, IntelFormatter, MemorySizeOptions, Mnemonic,
+    OpKind, Register,
 };
 
 /// Longest x86-64 instruction; reads for `count` instructions size their window by it.
@@ -116,9 +117,120 @@ pub fn decode(bytes: &[u8], base: u64, max: usize) -> Vec<Insn> {
     out
 }
 
+/// Go's stack check at a function's entry (register ABI, Go 1.17+, `g` in r14), as in
+/// `bytes` read from the entry `base`:
+///
+/// ```text
+/// [lea r12,[rsp-N] | mov r12,rsp; sub r12,N; jb slow]   frames over a page or two
+/// cmp rsp|r12,qword ptr [r14+0x10]                       g.stackguard0
+/// jbe slow                                               to runtime.morestack*
+/// ```
+///
+/// Returns the address right after the `jbe` and its target `slow`. Nothing before that
+/// address writes rsp or memory: the frame is still exactly as at the entry (return address
+/// at `[rsp]`, arguments in registers), only r12 and flags differ. `None` for anything
+/// else: a function without the check (small leaves, `//go:nosplit`) or another shape.
+pub fn go_stack_check(bytes: &[u8], base: u64) -> Option<(u64, u64)> {
+    let mut decoder = Decoder::with_ip(64, bytes, base, DecoderOptions::NONE);
+    let mut compared = false;
+    for _ in 0..6 {
+        if !decoder.can_decode() {
+            return None;
+        }
+        let insn = decoder.decode();
+        if insn.is_invalid() {
+            return None;
+        }
+        let r12_dest = insn.op_count() >= 1
+            && insn.op0_kind() == OpKind::Register
+            && insn.op0_register() == Register::R12;
+        match insn.mnemonic() {
+            Mnemonic::Jbe if compared => {
+                return matches!(insn.op0_kind(), OpKind::NearBranch64)
+                    .then(|| (insn.next_ip(), insn.near_branch_target()));
+            }
+            _ if compared => return None,
+            Mnemonic::Cmp
+                if insn.op0_kind() == OpKind::Register
+                    && matches!(insn.op0_register(), Register::RSP | Register::R12)
+                    && insn.op1_kind() == OpKind::Memory
+                    && insn.memory_base() == Register::R14
+                    && insn.memory_index() == Register::None
+                    && insn.memory_displacement64() == 0x10 =>
+            {
+                compared = true;
+            }
+            Mnemonic::Lea if r12_dest && insn.memory_base() == Register::RSP => {}
+            Mnemonic::Mov
+                if r12_dest
+                    && insn.op1_kind() == OpKind::Register
+                    && insn.op1_register() == Register::RSP => {}
+            Mnemonic::Sub if r12_dest && insn.op1_kind() != OpKind::Memory => {}
+            Mnemonic::Jb if matches!(insn.op0_kind(), OpKind::NearBranch64) => {}
+            _ => return None,
+        }
+    }
+    None
+}
+
+/// The instruction at the start of `bytes` is a system call (`syscall`, `sysenter`,
+/// `int 0x80`), whatever legacy or REX prefixes come before its opcode (`2e 0f 05`).
+pub fn is_syscall(bytes: &[u8]) -> bool {
+    let mut decoder = Decoder::with_ip(64, bytes, 0, DecoderOptions::NONE);
+    if !decoder.can_decode() {
+        return false;
+    }
+    let insn = decoder.decode();
+    match insn.mnemonic() {
+        Mnemonic::Syscall | Mnemonic::Sysenter => true,
+        Mnemonic::Int => insn.immediate8() == 0x80,
+        _ => false,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn go_stack_check_shapes() {
+        // lea r12,[rsp-0x30]; cmp r12,[r14+0x10]; jbe +0x2b5; push rbp
+        let medium = [
+            0x4c, 0x8d, 0x64, 0x24, 0xd0, 0x4d, 0x3b, 0x66, 0x10, 0x0f, 0x86, 0xaf, 0x02, 0x00,
+            0x00, 0x55,
+        ];
+        assert_eq!(
+            go_stack_check(&medium, 0x4b8e80),
+            Some((0x4b8e8f, 0x4b913e))
+        );
+        // cmp rsp,[r14+0x10]; jbe +0x20; push rbp
+        let small = [0x49, 0x3b, 0x66, 0x10, 0x76, 0x20, 0x55];
+        assert_eq!(go_stack_check(&small, 0x1000), Some((0x1006, 0x1026)));
+        // An optimized leaf: test rax,rax; jle +6; mov eax,1; ret
+        let leaf = [
+            0x48, 0x85, 0xc0, 0x7e, 0x06, 0xb8, 0x01, 0x00, 0x00, 0x00, 0xc3,
+        ];
+        assert_eq!(go_stack_check(&leaf, 0x1000), None);
+        // A frame set up first: push rbp; cmp rsp,[r14+0x10]; jbe
+        let pushed = [0x55, 0x49, 0x3b, 0x66, 0x10, 0x76, 0x20];
+        assert_eq!(go_stack_check(&pushed, 0x1000), None);
+        // The check against another register's g: cmp rsp,[rcx+0x10]; jbe
+        let other_g = [0x48, 0x3b, 0x61, 0x10, 0x76, 0x20];
+        assert_eq!(go_stack_check(&other_g, 0x1000), None);
+    }
+
+    #[test]
+    fn syscall_instructions_with_prefixes() {
+        assert!(is_syscall(&[0x0f, 0x05]));
+        assert!(is_syscall(&[0x2e, 0x0f, 0x05]));
+        assert!(is_syscall(&[0x48, 0x0f, 0x05]));
+        assert!(is_syscall(&[0x66, 0x2e, 0x0f, 0x05]));
+        assert!(is_syscall(&[0x0f, 0x34]));
+        assert!(is_syscall(&[0xcd, 0x80]));
+        assert!(!is_syscall(&[0xcd, 0x03]));
+        assert!(!is_syscall(&[0x48, 0x85, 0xc0]));
+        assert!(!is_syscall(&[0x0f]));
+    }
 
     #[test]
     fn decodes_a_function_prologue_with_addresses_and_bytes() {

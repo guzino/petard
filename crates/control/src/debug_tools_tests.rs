@@ -983,6 +983,211 @@ async fn go_binary_launches_and_is_detected() {
     let _ = std::fs::remove_dir_all(&base);
 }
 
+// #622: a breakpoint on a Go function's name goes past its stack-check prologue, which a
+// goroutine runs again after `morestack` or a preemption there (a second stop for one
+// call). `name+0` still stops at the entry itself.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn go_function_breakpoint_goes_past_the_stack_check() {
+    let has_go = std::process::Command::new("go")
+        .arg("version")
+        .output()
+        .is_ok_and(|o| o.status.success());
+    if !has_go {
+        eprintln!("skip: go not on PATH (image built with PETARD_GO=0)");
+        return;
+    }
+    let _serial = crate::tracer::TEST_SERIAL.lock().await;
+    let base = scratch("debug-go-prologue");
+    let workspace = base.join("workspace");
+    let root = workspace.join("projects").join("p1");
+    std::fs::create_dir_all(&root).unwrap();
+    std::fs::write(
+        root.join("go.mod"),
+        "module example.com/goprologue\n\ngo 1.22\n",
+    )
+    .unwrap();
+    std::fs::write(root.join("main.go"), GO_FIXTURE_MAIN).unwrap();
+    let built = std::process::Command::new("go")
+        .args(["build", "-gcflags=all=-N -l", "-o", "goprologue", "."])
+        .current_dir(&root)
+        .env("GOCACHE", workspace.join(".gocache"))
+        .env("GOPATH", workspace.join(".go"))
+        .env("GOTOOLCHAIN", "local")
+        .env("GOPROXY", "off")
+        .output()
+        .unwrap();
+    assert!(
+        built.status.success(),
+        "go build: {}",
+        String::from_utf8_lossy(&built.stderr)
+    );
+    let state = registered_state(&base, &root).await;
+    tool(&state, "launch", json!({ "binary": "goprologue" })).await;
+    let entry = tool(&state, "lookup_symbol", json!({ "query": "main.main" })).await["addr"]
+        .as_u64()
+        .unwrap();
+    let exact = tool(&state, "set_breakpoint", json!({ "addr": "main.main+0" })).await;
+    assert_eq!(exact["addr"].as_u64(), Some(entry), "{exact}");
+    assert!(exact.get("placement").is_none(), "{exact}");
+    tool(
+        &state,
+        "remove_breakpoint",
+        json!({ "id": exact["id"].as_u64().unwrap() }),
+    )
+    .await;
+    let bp = tool(&state, "set_breakpoint", json!({ "addr": "main.main" })).await;
+    let at = bp["addr"].as_u64().unwrap();
+    assert!(at > entry && at < entry + 64, "past the prologue: {bp}");
+    assert_eq!(bp["function_entry_hex"], format!("0x{entry:x}"), "{bp}");
+    assert!(text(&bp["placement"]).contains("stack check"), "{bp}");
+    // The instructions skipped are the stack check and its branch to morestack.
+    let dis = tool(&state, "disassemble", json!({ "addr": entry, "count": 8 })).await;
+    let skipped: Vec<String> = dis["instructions"]
+        .as_array()
+        .expect("instructions")
+        .iter()
+        .filter(|i| {
+            let hex = text(&i["addr_hex"]).trim_start_matches("0x");
+            u64::from_str_radix(hex, 16).is_ok_and(|a| a < at)
+        })
+        .map(|i| text(&i["text"]).to_string())
+        .collect();
+    assert!(
+        skipped.iter().any(|i| i.contains("r14")),
+        "the stack check reads g from r14: {skipped:?}"
+    );
+    let stop = tool(&state, "continue", json!({ "timeout_ms": 20000 })).await;
+    assert_eq!(stop["stop_reason"]["kind"], "breakpoint", "{stop}");
+    let rip = tool(&state, "get_regs", json!({})).await["regs"]["rip"].as_u64();
+    assert_eq!(rip, Some(at), "{stop}");
+    let (hits, exit) = breakpoints_to_exit(&state).await;
+    assert!(hits.is_empty(), "{hits:?}");
+    assert_eq!(exit["stop_reason"]["kind"], "exited", "{exit}");
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+/// `leaf` has no stack check once optimized (a frameless leaf); `wrap` calls it, so it
+/// has one. Prints `3 10`, or what `force_return` made `wrap` return.
+const GO_PLACEMENT_MAIN: &str = r#"package main
+
+import "fmt"
+
+//go:noinline
+func leaf(x int) int {
+	if x > 0 {
+		return 1
+	}
+	return 2
+}
+
+//go:noinline
+func wrap(x int) int { return leaf(x) * 10 }
+
+func main() {
+	fmt.Println(leaf(1)+leaf(-1), wrap(1))
+}
+"#;
+
+/// Build `GO_PLACEMENT_MAIN` as `bin` in `root` with `flags`.
+fn go_build_placement(workspace: &Path, root: &Path, bin: &str, flags: &[&str]) {
+    std::fs::create_dir_all(root).unwrap();
+    std::fs::write(
+        root.join("go.mod"),
+        "module example.com/goplace\n\ngo 1.22\n",
+    )
+    .unwrap();
+    std::fs::write(root.join("main.go"), GO_PLACEMENT_MAIN).unwrap();
+    let built = std::process::Command::new("go")
+        .arg("build")
+        .args(flags)
+        .args(["-o", bin, "."])
+        .current_dir(root)
+        .env("GOCACHE", workspace.join(".gocache"))
+        .env("GOPATH", workspace.join(".go"))
+        .env("GOTOOLCHAIN", "local")
+        .env("GOPROXY", "off")
+        .output()
+        .unwrap();
+    assert!(
+        built.status.success(),
+        "go build: {}",
+        String::from_utf8_lossy(&built.stderr)
+    );
+}
+
+// #622: a Go function-name breakpoint moves only past a real stack check. An optimized
+// leaf without one stays on its entry and stops on every call (a line-table guess would
+// land inside one branch). Past the check the frame is still the entry's, so
+// `force_return` pops it exactly (Go has no `.eh_frame`) and its stack slots are
+// withheld as in a prologue.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn go_function_breakpoint_placement_keeps_calls_and_force_return() {
+    let has_go = std::process::Command::new("go")
+        .arg("version")
+        .output()
+        .is_ok_and(|o| o.status.success());
+    if !has_go {
+        eprintln!("skip: go not on PATH (image built with PETARD_GO=0)");
+        return;
+    }
+    let _serial = crate::tracer::TEST_SERIAL.lock().await;
+    let base = scratch("debug-go-placement");
+    let workspace = base.join("workspace");
+    let root = workspace.join("projects").join("p1");
+    go_build_placement(&workspace, &root, "goplace-opt", &[]);
+    go_build_placement(&workspace, &root, "goplace-dbg", &["-gcflags=all=-N -l"]);
+    let state = registered_state(&base, &root).await;
+
+    // Optimized: `leaf` has no check and stays on its entry, hit by every call.
+    tool(&state, "launch", json!({ "binary": "goplace-opt" })).await;
+    let entry = tool(&state, "lookup_symbol", json!({ "query": "main.leaf" })).await["addr"]
+        .as_u64()
+        .unwrap();
+    let leaf = tool(&state, "set_breakpoint", json!({ "addr": "main.leaf" })).await;
+    assert_eq!(leaf["addr"].as_u64(), Some(entry), "{leaf}");
+    assert!(leaf.get("placement").is_none(), "{leaf}");
+    let wrap = tool(&state, "set_breakpoint", json!({ "addr": "main.wrap" })).await;
+    assert!(text(&wrap["placement"]).contains("stack check"), "{wrap}");
+    let (hits, exit) = breakpoints_to_exit(&state).await;
+    let ids: Vec<u64> = hits
+        .iter()
+        .filter_map(|h| h["stop_reason"]["breakpoint_id"].as_u64())
+        .collect();
+    let leaf_id = leaf["id"].as_u64().unwrap();
+    let wrap_id = wrap["id"].as_u64().unwrap();
+    assert_eq!(
+        ids.iter().filter(|&&i| i == leaf_id).count(),
+        3,
+        "leaf(1), leaf(-1) and wrap's leaf(1) each stop: {hits:?}"
+    );
+    assert_eq!(ids.iter().filter(|&&i| i == wrap_id).count(), 1, "{hits:?}");
+    assert_eq!(exit["stop_reason"]["kind"], "exited", "{exit}");
+
+    // Unoptimized: stopped right after `wrap`'s check, the frame is the entry's.
+    tool(&state, "launch", json!({ "binary": "goplace-dbg" })).await;
+    let wrap = tool(&state, "set_breakpoint", json!({ "addr": "main.wrap" })).await;
+    let at = wrap["addr"].as_u64().unwrap();
+    assert!(text(&wrap["placement"]).contains("stack check"), "{wrap}");
+    let stop = tool(&state, "continue", json!({ "timeout_ms": 20000 })).await;
+    assert_eq!(stop["stop_reason"]["kind"], "breakpoint", "{stop}");
+    let rip = tool(&state, "get_regs", json!({})).await["regs"]["rip"].as_u64();
+    assert_eq!(rip, Some(at), "{stop}");
+    let locals = tool(&state, "frame_locals", json!({})).await;
+    assert_eq!(locals["in_prologue"], true, "{locals}");
+    let bt = tool(&state, "backtrace", json!({ "max_frames": 4 })).await;
+    assert!(bt.to_string().contains("main.main"), "{bt}");
+    let popped = tool(&state, "force_return", json!({ "value": 40 })).await;
+    assert_eq!(popped["ok"], true, "{popped}");
+    assert_eq!(popped["exact"], true, "{popped}");
+    assert_eq!(popped["popped"][0]["unwound_by"], "entry", "{popped}");
+    let (hits, exit) = breakpoints_to_exit(&state).await;
+    assert!(hits.is_empty(), "{hits:?}");
+    assert_eq!(exit["stop_reason"]["kind"], "exited", "{exit}");
+    let out = tool(&state, "read_output", json!({})).await;
+    assert_eq!(out["stdout"]["text"], "3 40\n", "{out}");
+    let _ = std::fs::remove_dir_all(&base);
+}
+
 /// `mov rax,[rsp-0x8]` (48 8b 44 24 f8): an int3 over its SIB byte makes it
 /// `mov rax,[rsp+rcx*8-0x8]`, and rcx holds a value that makes that non-canonical.
 const WIDE_FIXTURE: &str = r#"__attribute__((noinline)) long wide(void) {
@@ -3613,6 +3818,208 @@ async fn second_reported_signal_during_step_off_does_not_repeat_the_hit() {
         "a new call, not the same hit: {stop}"
     );
     assert!(read_u64_at(&state, "handled").await > 0);
+}
+
+/// `bump` under an ITIMER_REAL of `argv[2]` µs (`timer`), the faulting `crash` caught by
+/// a SIGSEGV handler that `siglongjmp`s back (`fault`), or plain calls of `bump`. Each
+/// handled signal has its own counter.
+const STEP_OFF_622_FIXTURE: &str = r#"#include <setjmp.h>
+#include <signal.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/time.h>
+volatile unsigned long hits, c_usr1, c_urg, c_chld, c_segv, c_alrm;
+static sigjmp_buf env;
+static void on_sig(int sig) {
+    switch (sig) {
+    case SIGUSR1: c_usr1++; break;
+    case SIGURG: c_urg++; break;
+    case SIGCHLD: c_chld++; break;
+    case SIGALRM: c_alrm++; break;
+    case SIGSEGV: c_segv++; siglongjmp(env, 1);
+    }
+}
+__attribute__((noinline)) void bump(void) { hits += 1; }
+void crash(void);
+__asm__(".text\n.globl crash\n.type crash,@function\ncrash:\n movl $1, 0\n ret\n.size crash,.-crash\n");
+int main(int argc, char **argv) {
+    static const int sigs[] = {SIGUSR1, SIGURG, SIGCHLD, SIGALRM, SIGSEGV};
+    struct sigaction sa;
+    memset(&sa, 0, sizeof sa);
+    sa.sa_handler = on_sig;
+    sa.sa_flags = SA_RESTART;
+    for (int i = 0; i < 5; i++) sigaction(sigs[i], &sa, NULL);
+    const char *mode = argc > 1 ? argv[1] : "plain";
+    if (!strcmp(mode, "timer")) {
+        long us = argc > 2 ? atol(argv[2]) : 100;
+        struct itimerval it = {{0, us}, {0, us}};
+        setitimer(ITIMER_REAL, &it, NULL);
+        for (int i = 0; i < 20; i++) bump();
+        struct itimerval off = {{0, 0}, {0, 0}};
+        setitimer(ITIMER_REAL, &off, NULL);
+        return 0;
+    }
+    if (!strcmp(mode, "fault")) {
+        if (!sigsetjmp(env, 1)) crash();
+        bump();
+        return 0;
+    }
+    for (int i = 0; i < 3; i++) bump();
+    return 0;
+}
+"#;
+
+/// `SigBlk` of thread `tid` in `/proc`.
+fn blocked_mask(tid: i64) -> u64 {
+    let status = std::fs::read_to_string(format!("/proc/{tid}/status")).unwrap();
+    let line = status
+        .lines()
+        .find_map(|l| l.strip_prefix("SigBlk:"))
+        .expect("SigBlk");
+    u64::from_str_radix(line.trim(), 16).unwrap()
+}
+
+// #622: an ITIMER_REAL faster than a step round trip refills the pending set on every
+// step-off retry. Each step-off still runs `bump`'s first instruction (no hit reported
+// twice), SIGALRM still reaches its handler, and the mask the retries block with is
+// gone again at every stop.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn timer_storm_never_exhausts_the_step_off() {
+    let _serial = crate::tracer::TEST_SERIAL.lock().await;
+    let (state, _root) = pthread_state("debug-step-off-timer", "t622", STEP_OFF_622_FIXTURE).await;
+    let pid = tool(
+        &state,
+        "launch",
+        json!({ "binary": "t622", "args": ["timer", "50"] }),
+    )
+    .await["pid"]
+        .as_i64()
+        .unwrap();
+    tool(&state, "set_breakpoint", json!({ "addr": "bump" })).await;
+    let mut reported = 0u64;
+    let mut stop = cont(&state).await;
+    while stop["stop_reason"]["kind"] == "breakpoint" {
+        let hits = read_u64_at(&state, "hits").await;
+        assert_eq!(
+            hits, reported,
+            "report {reported} repeats a hit: bump ran {hits} times; {stop}"
+        );
+        assert_eq!(
+            blocked_mask(pid),
+            0,
+            "the step-off's block is undone: {stop}"
+        );
+        reported += 1;
+        stop = cont(&state).await;
+    }
+    assert_eq!(stop["stop_reason"]["kind"], "exiting", "{stop}");
+    assert_eq!(reported, 20, "{stop}");
+    assert!(read_u64_at(&state, "c_alrm").await > 0);
+    let stop = cont(&state).await;
+    assert_eq!(stop["stop_reason"]["kind"], "exited", "{stop}");
+    assert_eq!(stop["stop_reason"]["exit_code"], 0, "{stop}");
+}
+
+// #622: a SIGSTOP another process sends while the target sits on a breakpoint is taken
+// by the step-off. It is reported once, as someone else's stop, and the step-off still
+// runs the instruction: the next `continue` does not report the same hit again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn foreign_sigstop_during_step_off_does_not_repeat_the_hit() {
+    let _serial = crate::tracer::TEST_SERIAL.lock().await;
+    let (state, _root) = pthread_state("debug-step-off-fstop", "t622", STEP_OFF_622_FIXTURE).await;
+    let pid = tool(&state, "launch", json!({ "binary": "t622" })).await["pid"]
+        .as_i64()
+        .unwrap();
+    let bp = tool(&state, "set_breakpoint", json!({ "addr": "bump" })).await;
+    let hit = cont(&state).await;
+    assert_eq!(hit["stop_reason"]["kind"], "breakpoint", "{hit}");
+    let sent = std::process::Command::new("kill")
+        .args(["-STOP", &pid.to_string()])
+        .status()
+        .unwrap();
+    assert!(sent.success());
+    let stop = cont(&state).await;
+    assert_eq!(stop["stop_reason"]["kind"], "signal", "{stop}");
+    assert_eq!(stop["stop_reason"]["signal"], "SIGSTOP", "{stop}");
+    assert_ne!(
+        stop["stop_reason"]["siginfo"]["sender_pid"].as_i64(),
+        Some(std::process::id() as i64),
+        "someone else's: {stop}"
+    );
+    let rip = tool(&state, "get_regs", json!({})).await["regs"]["rip"].as_u64();
+    assert_ne!(rip, bp["addr"].as_u64(), "the step-off finished: {stop}");
+    let mut reported = 1u64;
+    let mut stop = cont(&state).await;
+    while stop["stop_reason"]["kind"] == "breakpoint" {
+        let hits = read_u64_at(&state, "hits").await;
+        assert_eq!(hits, reported, "report {reported} repeats a hit: {stop}");
+        reported += 1;
+        stop = cont(&state).await;
+    }
+    assert_eq!(reported, 3, "{stop}");
+    assert_eq!(stop["stop_reason"]["kind"], "exiting", "{stop}");
+}
+
+// #622: the instruction under the breakpoint faults (caught, `siglongjmp`) while SIGUSR1
+// and two pass-through signals are pending at the stop. The step-off holds SIGUSR1 and
+// reports the fault; the fault keeps its own siginfo, SIGUSR1 is reported once with its
+// sender and its handler runs exactly once, as do the others'.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn fault_in_the_step_off_keeps_a_held_signal() {
+    let _serial = crate::tracer::TEST_SERIAL.lock().await;
+    let (state, _root) = pthread_state("debug-step-off-fault", "t622", STEP_OFF_622_FIXTURE).await;
+    let pid = tool(
+        &state,
+        "launch",
+        json!({ "binary": "t622", "args": ["fault"] }),
+    )
+    .await["pid"]
+        .as_i64()
+        .unwrap();
+    let crash = tool(&state, "set_breakpoint", json!({ "addr": "crash" })).await;
+    tool(&state, "set_breakpoint", json!({ "addr": "bump" })).await;
+    let hit = cont(&state).await;
+    assert_eq!(hit["stop_reason"]["kind"], "breakpoint", "{hit}");
+    for sig in [libc::SIGUSR1, libc::SIGURG, libc::SIGCHLD] {
+        let r = unsafe { libc::syscall(libc::SYS_tgkill, pid, pid, sig) };
+        assert_eq!(r, 0, "tgkill");
+    }
+    let mut seen = Vec::new();
+    let mut stop = cont(&state).await;
+    while stop["stop_reason"]["kind"] == "signal" {
+        let reason = &stop["stop_reason"];
+        let rip = tool(&state, "get_regs", json!({})).await["regs"]["rip"].as_u64();
+        match reason["signal"].as_str() {
+            Some("SIGSEGV") => {
+                assert_eq!(rip, crash["addr"].as_u64(), "{stop}");
+                assert_eq!(reason["siginfo"]["code_name"], "SEGV_MAPERR", "{stop}");
+                assert_eq!(reason["siginfo"]["addr"], 0, "{stop}");
+            }
+            Some("SIGUSR1") => {
+                assert_eq!(
+                    reason["siginfo"]["sender_pid"].as_i64(),
+                    Some(std::process::id() as i64),
+                    "{stop}"
+                );
+            }
+            _ => panic!("{stop}"),
+        }
+        seen.push(reason["signal"].as_str().unwrap().to_string());
+        stop = cont(&state).await;
+    }
+    assert_eq!(stop["stop_reason"]["kind"], "breakpoint", "{seen:?} {stop}");
+    let rip = tool(&state, "get_regs", json!({})).await["regs"]["rip"].as_u64();
+    assert_ne!(
+        rip,
+        crash["addr"].as_u64(),
+        "crash hit again: {seen:?} {stop}"
+    );
+    seen.sort();
+    assert_eq!(seen, ["SIGSEGV", "SIGUSR1"], "{stop}");
+    for counter in ["c_segv", "c_usr1", "c_urg", "c_chld"] {
+        assert_eq!(read_u64_at(&state, counter).await, 1, "{counter}: {seen:?}");
+    }
+    assert_eq!(read_u64_at(&state, "hits").await, 0);
 }
 
 /// Ends by `exit(3)` from `finish` (through a pointer, so the call is not the last

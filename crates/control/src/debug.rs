@@ -3119,7 +3119,7 @@ impl DebugSession {
     #[allow(clippy::too_many_arguments)]
     pub fn set_breakpoint(
         &mut self,
-        addr: u64,
+        mut addr: u64,
         kind: &str,
         len: Option<u8>,
         condition: Option<&str>,
@@ -3141,6 +3141,7 @@ impl DebugSession {
                     .map_err(|e| anyhow!("capture `{expr}`: {e:#}"))?;
             }
         }
+        let mut prologue_note = None;
         let mut out = match kind.trim().to_ascii_lowercase().as_str() {
             k @ ("watch" | "watch_write" | "watch_rw" | "watch_readwrite") => {
                 let rw = if k.starts_with("watch_r") {
@@ -3152,6 +3153,21 @@ impl DebugSession {
             }
             k => {
                 let software = matches!(k, "software" | "soft" | "");
+                if let Some(body) = self.past_go_prologue(spec, addr) {
+                    let name = spec.unwrap_or_default().trim();
+                    prologue_note = Some((
+                        addr,
+                        format!(
+                            "placed right after {name}'s Go stack check (cmp [r14+0x10]; jbe to \
+                             runtime.morestack), before its frame is set up: a goroutine that \
+                             grows its stack or is preempted at the check runs the entry again, \
+                             which would stop twice for one call. The return address is still \
+                             at [rsp] and the arguments in their registers. Set {name}+0 to \
+                             stop at the entry itself."
+                        ),
+                    ));
+                    addr = body;
+                }
                 let boundary = self.instruction_boundary(addr);
                 if let InstructionBoundary::Inside(why) = &boundary {
                     if software && !force {
@@ -3184,6 +3200,10 @@ impl DebugSession {
             out["location"] = serde_json::json!(label);
         }
         out["addr_hex"] = serde_json::json!(format!("0x{addr:x}"));
+        if let Some((entry, note)) = prologue_note {
+            out["function_entry_hex"] = serde_json::json!(format!("0x{entry:x}"));
+            out["placement"] = serde_json::json!(note);
+        }
         if let Some(id) = out["id"].as_u64() {
             let origin = spec.and_then(|spec| {
                 let resolver = self.resolver().ok()?;
@@ -3210,6 +3230,44 @@ impl DebugSession {
             }
         }
         Ok(out)
+    }
+
+    /// Where a breakpoint on the bare function name `spec`, resolved to `addr`, goes past
+    /// a Go function's stack check (#622), or `None` to stay on `addr`. A Go function
+    /// opens with `cmp rsp|r12,[r14+0x10]; jbe` to a call of `runtime.morestack*`: a
+    /// goroutine whose stack must grow, or that is asked to yield there (`stackguard0` set
+    /// to `stackPreempt`), comes back to the first instruction and runs it again, so a
+    /// breakpoint there reports one call twice. The breakpoint goes right after the `jbe`
+    /// instead, which each call passes once. Nothing before it writes rsp or memory, so
+    /// the frame is still the entry's: return address at `[rsp]`, arguments in their
+    /// registers, `force_return` exact (`at_entry_frame`). Only when the entry is exactly
+    /// that check (`disasm::go_stack_check`) and its slow path calls `runtime.morestack*`.
+    /// A function without one (an optimized leaf, `//go:nosplit`), `name+0`, `file:line`,
+    /// an address, and C, C++ or Go assembly functions stay on `addr`. Returns the
+    /// address after the check.
+    fn past_go_prologue(&mut self, spec: Option<&str>, addr: u64) -> Option<u64> {
+        let spec = spec?.trim();
+        if spec.is_empty() || spec.contains(['+', ':']) {
+            return None;
+        }
+        let resolver = self.resolver().ok()?;
+        let loc = resolver.locate(addr)?;
+        if loc.symbol.is_none() || loc.offset != 0 || !loc.file.as_deref()?.ends_with(".go") {
+            return None;
+        }
+        let (start, size) = resolver.function_bounds(addr)?;
+        let entry = self.read_code_unpatched(addr, 32).ok()?;
+        let (after, slow) = crate::disasm::go_stack_check(&entry, addr)?;
+        if after >= start + size {
+            return None;
+        }
+        // The slow path spills the argument registers, then calls morestack.
+        let slow_code = self.read_code_unpatched(slow, 96).ok()?;
+        let call = crate::disasm::decode(&slow_code, slow, 16)
+            .into_iter()
+            .find(|i| i.flow.is_some())?;
+        let callee = call.target.and_then(|t| resolver.locate(t)?.symbol)?;
+        (call.flow == Some("call") && callee.starts_with("runtime.morestack")).then_some(after)
     }
 
     /// Whether `addr` starts an instruction. Symbol starts and DWARF line-table rows are
@@ -5489,15 +5547,25 @@ impl DebugSession {
         // next resume (pass-through signals), and the step is retried.
         // The exception is a fault this step-off already reported: it belongs to the
         // instruction, so it is delivered on this step.
+        let tgid = pid.as_raw();
         let mut later = self
             .active_slot_mut()?
             .tasks
             .get_mut(tid)
             .and_then(|t| match t.deliver {
-                Some(d) if threads::is_fault(d) => None,
+                Some(d) if threads::is_fault(d) => {
+                    // Delivered into a handler, the fault ends this step at the handler's
+                    // entry, a ptrace notification: a resume from there injects nothing.
+                    // A signal stop held since that step-off would be delivered from
+                    // there, and lost (#622): queue it to the thread again with its
+                    // siginfo instead, to be taken (and reported) from a stop of its own.
+                    requeue_held_signal(tgid, tid, t);
+                    None
+                }
                 _ => t.deliver.take(),
             });
         let policy = self.active_slot()?.signal_policy.clone();
+        let petard_pid = self.active_slot()?.tasks.petard_pid;
         let siginfo_of = |tid: i32| {
             ptrace::getsiginfo(Pid::from_raw(tid))
                 .ok()
@@ -5505,16 +5573,24 @@ impl DebugSession {
         };
         // Further signals the retries took, queued to the thread again once the
         // instruction has run: one resume injects only `later` (#561).
-        let mut requeue: Vec<Signal> = Vec::new();
+        let mut requeue: Vec<(Signal, Option<SigInfo>)> = Vec::new();
         let (mut end, mut watch_hit) = self.step_off_once(tid, addr)?;
-        // Each retry takes one pending signal off the thread. The other threads are
-        // stopped, but kernel timers (`setitimer`, `timer_create`) and other processes
-        // can keep sending, so the pending set need not shrink. The retries end when the
-        // instruction has run, on a fault (`report_step_off_fault` keeps the original
-        // byte and the re-arm pending), on a signal that is never delivered (a foreign
-        // SIGSTOP), or at the bound. In the last two cases RIP is still on `addr` and
-        // int3 goes back under the thread, which reports this hit again on the next
-        // resume.
+        // Each retry without a block takes one pending signal off the thread. The other
+        // threads are stopped, but kernel timers (`setitimer`, `timer_create`) and other
+        // processes can keep sending, so the pending set need not shrink: a 35 µs
+        // ITIMER_REAL refills it faster than a step round trip (#622). So the retries
+        // block every signal the instruction cannot raise itself (`step_off_block_mask`)
+        // for their step: whatever arrives stays pending, in the kernel with its own
+        // siginfo, and is taken on the next resume, after the instruction, as the thread
+        // would have taken it a moment later anyway. The instruction then runs on the
+        // first retry, unless it faults (`report_step_off_fault` keeps the original byte
+        // and the re-arm pending) or a SIGSTOP (which no mask blocks) comes first.
+        // Not for a system call instruction: blocked signals could not interrupt the
+        // call (an `alarm` timeout on a blocking `read` would hang it), and restoring
+        // the mask afterwards would undo a `rt_sigprocmask` it made. Those retry
+        // unblocked; at the bound RIP is still on `addr` and int3 goes back under the
+        // thread, which reports this hit again on the next resume.
+        let mut block = None;
         for _ in 0..64 {
             let StepEnd::Stopped(stepped, status @ WaitStatus::Stopped(_, sig)) = end else {
                 break;
@@ -5540,7 +5616,20 @@ impl DebugSession {
                 break;
             };
             let report = threads::report_during_step_off(sig, si, &policy);
-            if report && t.held.is_none() {
+            if sig == Signal::SIGSTOP {
+                // Never delivered: a SIGSTOP of Petard's own was absorbed by the step. One
+                // someone else sent (#622) is held, to be reported and kept by `detach`
+                // as #614 keeps one, and the step goes on; a second one while another
+                // stop is held goes back to the thread with its sender, still foreign.
+                if !threads::is_foreign_sigstop(si, petard_pid) {
+                    break;
+                }
+                if t.held.is_none() {
+                    t.hold(status);
+                } else {
+                    requeue.push((sig, si));
+                }
+            } else if report && t.held.is_none() {
                 t.hold(status);
             } else if !policy.stops(sig) && !policy.passes(sig) && !threads::is_fault(sig) {
                 // Dropped (`pass: false`), as a `continue` drops it.
@@ -5554,17 +5643,26 @@ impl DebugSession {
                 if !policy.stops(sig) && later.is_none() {
                     later = Some(sig);
                 } else {
-                    requeue.push(sig);
+                    requeue.push((sig, si));
                 }
             } else {
-                // A fault from the instruction itself would recur on every retry. A
-                // signal that is never delivered (a foreign SIGSTOP) also ends here.
+                // A fault from the instruction itself would recur on every retry.
                 break;
             }
-            (end, watch_hit) = self.step_off_once(tid, addr)?;
+            let block = *block.get_or_insert_with(|| {
+                let syscall = self
+                    .read_code_unpatched(addr, crate::disasm::MAX_INSN_LEN)
+                    .map_or(true, |b| crate::disasm::is_syscall(&b));
+                !syscall
+            });
+            (end, watch_hit) = if block {
+                self.step_off_blocked(tid, addr)?
+            } else {
+                self.step_off_once(tid, addr)?
+            };
         }
-        for sig in requeue {
-            requeue_signal(pid.as_raw(), tid, sig);
+        for (sig, si) in requeue {
+            requeue_signal_with(tgid, tid, sig, si);
         }
         let status = match end {
             // A worker's exec (#541): the old image went with the breakpoint, which
@@ -5705,6 +5803,25 @@ impl DebugSession {
             _ => false,
         };
         Ok((end, watch_hit))
+    }
+
+    /// `step_off_once` with every signal in `step_off_block_mask` blocked on `tid` for
+    /// the step, its own mask put back as soon as it stops (#622). Unblocked if the
+    /// mask cannot be read or set.
+    fn step_off_blocked(&mut self, tid: i32, addr: u64) -> Result<(StepEnd, bool)> {
+        let Ok(mask) = sigmask_of(tid) else {
+            return self.step_off_once(tid, addr);
+        };
+        let blocked = set_sigmask(tid, mask | step_off_block_mask()).is_ok();
+        let out = self.step_off_once(tid, addr);
+        // The step ends in a ptrace stop of `tid`, its exit stop or its death; only the
+        // last refuses the write, and then nothing is left to restore.
+        if blocked {
+            if let Err(e) = set_sigmask(tid, mask) {
+                tracing::debug!(tid, "step-off: signal mask not restored: {e:#}");
+            }
+        }
+        out
     }
 
     /// `step_off_once` without the DR6 bookkeeping: the step with the hardware execute
@@ -6198,6 +6315,8 @@ impl DebugSession {
                 "`{spec}` resolves outside the new main executable (0x{addr:x})"
             ));
         }
+        let spec = spec.clone();
+        let addr = self.past_go_prologue(Some(&spec), addr).unwrap_or(addr);
         if matches!(bp.kind, BreakpointKind::Software) {
             if let InstructionBoundary::Inside(why) = self.instruction_boundary(addr) {
                 return Err(format!("{why}; set it again with force"));
@@ -7018,11 +7137,14 @@ impl DebugSession {
             }
         };
         // A held stop's siginfo was read when it was seen; the thread may have left that
-        // signal-delivery-stop since (step-off retry).
+        // signal-delivery-stop since (step-off retry). While `held` is still set, the
+        // stop reported is another one (the fault of a step-off that held a signal,
+        // #622): the held one keeps its siginfo for its own report.
         let held_siginfo = self
             .active_slot_mut()?
             .tasks
             .get_mut(tid)
+            .filter(|t| t.held.is_none())
             .and_then(|t| t.held_siginfo.take());
         let si = held_siginfo
             .or_else(|| ptrace::getsiginfo(tp).ok().map(SigInfo::from))
@@ -8259,6 +8381,111 @@ fn requeue_signal(tgid: i32, tid: i32, sig: Signal) {
     if rc != 0 {
         tracing::warn!(?sig, tid, "could not queue a displaced signal again");
     }
+}
+
+/// `requeue_signal` keeping what siginfo `si` says (#622): its sender's pid and uid and
+/// its value, so the stop it makes reads as the first one did (a user's SIGSTOP stays
+/// foreign, a sent SIGTRAP stays the program's). `kill`'s `SI_USER` and `tgkill`'s
+/// `SI_TKILL` cannot be forged for another process, so those go as `SI_QUEUE` from the
+/// same sender; other user codes (`SI_QUEUE`, `SI_TIMER`, `SI_MESGQ`) go as they were. A
+/// kernel's own code (`SI_KERNEL`, `CLD_*`) cannot be sent at all: `requeue_signal`.
+fn requeue_signal_with(tgid: i32, tid: i32, sig: Signal, si: Option<SigInfo>) {
+    let Some(mut raw) = si.filter(|si| si.signo() == sig as i32).map(|si| si.raw()) else {
+        return requeue_signal(tgid, tid, sig);
+    };
+    match raw.si_code {
+        libc::SI_USER | libc::SI_TKILL => raw.si_code = libc::SI_QUEUE,
+        code if code < 0 => {}
+        _ => return requeue_signal(tgid, tid, sig),
+    }
+    // SAFETY: plain integers and a valid siginfo_t that outlives the call.
+    let rc = unsafe {
+        libc::syscall(
+            libc::SYS_rt_tgsigqueueinfo,
+            tgid,
+            tid,
+            sig as libc::c_int,
+            &raw as *const libc::siginfo_t,
+        )
+    };
+    if rc != 0 {
+        tracing::warn!(?sig, tid, "could not queue a signal again with its siginfo");
+        requeue_signal(tgid, tid, sig);
+    }
+}
+
+/// The signal stop thread `tid` holds, if it is the target's signal (a SIGSTOP held is
+/// always someone else's), queued to the thread again with its siginfo and dropped from
+/// `held` (#622): the thread is about to move to a stop a resume cannot inject from, so
+/// it takes the signal from a stop of its own instead, reported as the held one would
+/// have been. A held debugger trap stays.
+fn requeue_held_signal(tgid: i32, tid: i32, t: &mut threads::Task) {
+    let Some(WaitStatus::Stopped(_, sig)) = t.held else {
+        return;
+    };
+    if sig != Signal::SIGSTOP && threads::deliverable(sig, t.held_siginfo).is_none() {
+        return;
+    }
+    requeue_signal_with(tgid, tid, sig, t.held_siginfo);
+    t.held = None;
+    t.held_siginfo = None;
+}
+
+/// `PTRACE_GETSIGMASK` / `PTRACE_SETSIGMASK` (Linux 3.11): the blocked mask of a
+/// stopped tracee, bit `n - 1` for signal `n`.
+const PTRACE_GETSIGMASK: libc::c_uint = 0x420a;
+const PTRACE_SETSIGMASK: libc::c_uint = 0x420b;
+
+fn sigmask_of(tid: i32) -> Result<u64> {
+    let mut mask = 0u64;
+    // SAFETY: the kernel writes the 8-byte sigset into `mask`.
+    let rc = unsafe {
+        libc::ptrace(
+            PTRACE_GETSIGMASK,
+            tid,
+            std::mem::size_of::<u64>() as *mut libc::c_void,
+            &mut mask as *mut u64,
+        )
+    };
+    if rc == -1 {
+        bail!("PTRACE_GETSIGMASK: {}", Errno::last());
+    }
+    Ok(mask)
+}
+
+fn set_sigmask(tid: i32, mask: u64) -> Result<()> {
+    // SAFETY: the kernel reads the 8-byte sigset from `mask`.
+    let rc = unsafe {
+        libc::ptrace(
+            PTRACE_SETSIGMASK,
+            tid,
+            std::mem::size_of::<u64>() as *mut libc::c_void,
+            &mask as *const u64,
+        )
+    };
+    if rc == -1 {
+        bail!("PTRACE_SETSIGMASK: {}", Errno::last());
+    }
+    Ok(())
+}
+
+/// The signals a step-off retry blocks (#622): every one but those the stepped
+/// instruction raises itself (its fault, its trap, SIGSYS), which a block would turn
+/// into a reset of the handler, and SIGKILL and SIGSTOP, which cannot be blocked.
+fn step_off_block_mask() -> u64 {
+    let raised = [
+        Signal::SIGKILL,
+        Signal::SIGSTOP,
+        Signal::SIGTRAP,
+        Signal::SIGSEGV,
+        Signal::SIGBUS,
+        Signal::SIGILL,
+        Signal::SIGFPE,
+        Signal::SIGSYS,
+    ];
+    raised
+        .iter()
+        .fold(u64::MAX, |mask, &sig| mask & !(1u64 << (sig as u32 - 1)))
 }
 
 /// Before `tid` resumes or is detached with `sig`, whose stop had siginfo `si`: a
@@ -9945,9 +10172,28 @@ struct FramePop {
     unsafe_reasons: Vec<String>,
 }
 
+/// `pc` in the function starting at `start` still has the entry's frame: it is the first
+/// instruction, or the one right after Go's stack check (`disasm::go_stack_check`), which
+/// touches only r12 and flags. Go binaries have no `.eh_frame`, so without this a
+/// `force_return` at a Go function-name breakpoint would have no exact unwind (#622).
+fn at_entry_frame(read_u64: &dyn Fn(u64) -> Option<u64>, start: u64, pc: u64) -> bool {
+    if pc == start {
+        return true;
+    }
+    let mut code = Vec::with_capacity(32);
+    for i in 0..4 {
+        match read_u64(start + i * 8) {
+            Some(word) => code.extend_from_slice(&word.to_le_bytes()),
+            None => break,
+        }
+    }
+    crate::disasm::go_stack_check(&code, start).is_some_and(|(after, _)| after == pc)
+}
+
 /// Unwind frames `0..=frame` from the registers `regs`, tracking the callee-saved
 /// registers each frame restores. `.eh_frame` rules first; without CFI, a pc at its
-/// function's first instruction pops exactly (`rip = [rsp]`, `rsp += 8`), and anything
+/// function's first instruction, or right after a Go stack check, pops exactly
+/// (`rip = [rsp]`, `rsp += 8`), and anything
 /// else falls back to the frame-pointer chain and is marked unsafe. Errors are frames
 /// that cannot be popped at all.
 fn plan_frame_pop(
@@ -10035,9 +10281,11 @@ fn plan_frame_pop(
                 if depth == 0
                     && resolver
                         .function_bounds(pc)
-                        .is_some_and(|(start, _)| start == pc) =>
+                        .is_some_and(|(start, _)| at_entry_frame(read_u64, start, pc)) =>
             {
-                // First instruction: nothing pushed yet, the return address is at [rsp].
+                // First instruction, or right past a Go stack check (where a breakpoint on
+                // a Go function's name sits, #622): nothing pushed yet, the return
+                // address is at [rsp].
                 let ra = read_u64(sp)
                     .ok_or_else(|| format!("return address at [rsp] 0x{sp:x} is unreadable"))?;
                 (ra, sp.wrapping_add(8), "entry")
@@ -10301,6 +10549,16 @@ fn unwind_step(
                 .and_then(|o| read_u64(cfa.wrapping_add_signed(o)))
                 .unwrap_or(bp);
             Ok((ra, cfa, saved_bp, "cfi"))
+        }
+        // Frame 0 still with its entry's frame (no CFI, as in Go): rbp is the caller's, so
+        // the frame-pointer chain would skip the caller (#622).
+        None if depth == 0
+            && resolver
+                .function_bounds(pc)
+                .is_some_and(|(start, _)| at_entry_frame(read_u64, start, pc)) =>
+        {
+            let ra = read_u64(sp).ok_or("unreadable_frame")?;
+            Ok((ra, sp.wrapping_add(8), bp, "entry"))
         }
         None if bp != 0 && bp > sp.saturating_sub(1) => {
             match (read_u64(bp.wrapping_add(8)), read_u64(bp)) {
