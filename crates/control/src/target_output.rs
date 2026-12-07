@@ -49,22 +49,53 @@ impl Stream {
         )
     }
 
-    /// Output since the last report (capped), advancing the cursor.
+    /// Output since the last report (capped), advancing the cursor. A character the
+    /// target has only written part of so far is left for the next report (#637),
+    /// unless the stream is closed: split across two stops, it showed as U+FFFD in both.
     fn take_new(&mut self, max: usize) -> Option<(String, bool)> {
-        let new = self.total.saturating_sub(self.reported);
+        let held = if self.closed {
+            0
+        } else {
+            incomplete_utf8_tail(&self.tail)
+        };
+        let end = self.tail.len() - held;
+        let new = self
+            .total
+            .saturating_sub(held as u64)
+            .saturating_sub(self.reported);
         if new == 0 {
             return None;
         }
-        self.reported = self.total;
-        let avail = (new as usize).min(self.tail.len());
+        self.reported = self.total - held as u64;
+        let avail = (new as usize).min(end);
         let take = avail.min(max);
-        let start = self.tail.len() - take;
+        let mut start = end - take;
         let truncated = (new as usize) > take;
+        if truncated {
+            // Cut inside a character: start at the next one.
+            let skip = self.tail[start..end]
+                .iter()
+                .take(3)
+                .take_while(|&&b| b & 0xC0 == 0x80)
+                .count();
+            start += skip;
+        }
         Some((
-            String::from_utf8_lossy(&self.tail[start..]).into_owned(),
+            String::from_utf8_lossy(&self.tail[start..end]).into_owned(),
             truncated,
         ))
     }
+}
+
+/// Length of the start of a UTF-8 character `bytes` ends with, its other bytes not
+/// written yet (0 when it ends on a whole character, or on bytes that are no UTF-8).
+fn incomplete_utf8_tail(bytes: &[u8]) -> usize {
+    (1..=3.min(bytes.len()))
+        .find(|&k| {
+            matches!(std::str::from_utf8(&bytes[bytes.len() - k..]),
+                Err(e) if e.valid_up_to() == 0 && e.error_len().is_none())
+        })
+        .unwrap_or(0)
 }
 
 #[derive(Default)]
@@ -128,16 +159,39 @@ impl OutputCapture {
     /// Read what `idx`'s pipe holds now into its tail. False once the pipe hit EOF or
     /// failed. Only its reader thread (`own`) closes it then and marks it closed: that
     /// thread may be polling the descriptor.
+    ///
+    /// Bounded (#637): at most the bytes the pipe held on entry (`FIONREAD`) are read,
+    /// so a writer that keeps the pipe full (a child Petard does not stop) cannot hold
+    /// the lock, and a stop's `sync`, for ever. The reader thread reads at least one
+    /// byte, to see EOF; it polls again for the rest.
     fn read_available(&self, idx: usize, own: bool) -> bool {
         let mut pipes = self.pipes_lock();
         let Some(pipe) = pipes[idx].as_mut() else {
             return false;
         };
+        let mut queued: libc::c_int = 0;
+        // SAFETY: FIONREAD writes one int; the descriptor is open while `pipe` is.
+        let rc = unsafe { libc::ioctl(pipe.as_raw_fd(), libc::FIONREAD, &mut queued) };
+        let mut left = if rc == 0 {
+            queued.max(0) as usize
+        } else {
+            usize::MAX
+        };
+        if own {
+            left = left.max(1);
+        }
         let mut buf = [0u8; 8192];
         loop {
-            match pipe.read(&mut buf) {
+            let want = left.min(buf.len());
+            if want == 0 {
+                return true;
+            }
+            match pipe.read(&mut buf[..want]) {
                 Ok(0) => break,
-                Ok(n) => self.lock()[idx].push(&buf[..n]),
+                Ok(n) => {
+                    left -= n;
+                    self.lock()[idx].push(&buf[..n]);
+                }
                 Err(e) if e.kind() == ErrorKind::WouldBlock => return true,
                 Err(e) if e.kind() == ErrorKind::Interrupted => {}
                 Err(_) => break,
@@ -284,5 +338,73 @@ mod tests {
         drop(out_w);
         cap.settle(Duration::from_secs(2));
         assert_eq!(cap.snapshot(16)["stdout"]["closed"], true);
+    }
+
+    /// #637: a character split across two stops is reported whole by the second one,
+    /// not as U+FFFD in both; a closed stream reports what it has.
+    #[test]
+    fn a_character_split_across_reports_is_reported_whole() {
+        let euro = "\u{20ac}".as_bytes();
+        let mut st = Stream::default();
+        st.push(b"price: ");
+        st.push(&euro[..1]);
+        assert_eq!(st.take_new(100), Some(("price: ".into(), false)));
+        st.push(&euro[1..2]);
+        assert_eq!(st.take_new(100), None, "still incomplete");
+        st.push(&euro[2..]);
+        st.push(b" end\n");
+        assert_eq!(st.take_new(100), Some(("\u{20ac} end\n".into(), false)));
+        // A cut report starts at a character, not inside one.
+        st.push("\u{20ac}\u{20ac}".as_bytes());
+        assert_eq!(st.take_new(5), Some(("\u{20ac}".into(), true)));
+        // Bytes that are no UTF-8 are not held.
+        st.push(b"\xff\x80");
+        assert_eq!(st.take_new(100), Some(("\u{fffd}\u{fffd}".into(), false)));
+        st.push(&euro[..2]);
+        st.closed = true;
+        assert_eq!(st.take_new(100), Some(("\u{fffd}".into(), false)));
+        assert_eq!(st.take_new(100), None);
+    }
+
+    /// #637: one `sync` reads at most what the pipe held when it started, however fast
+    /// a writer refills it.
+    #[test]
+    fn sync_is_bounded_by_what_the_pipe_held() {
+        use std::io::Write;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let (out_r, mut out_w) = pipe();
+        // SAFETY: both ends are open; a page is the smallest pipe size.
+        unsafe {
+            libc::fcntl(out_r.as_raw_fd(), libc::F_SETPIPE_SZ, 4096);
+            let flags = libc::fcntl(out_r.as_raw_fd(), libc::F_GETFL);
+            libc::fcntl(out_r.as_raw_fd(), libc::F_SETFL, flags | libc::O_NONBLOCK);
+        }
+        // No reader thread: only `sync` reads.
+        let cap = Arc::new(OutputCapture::default());
+        cap.pipes_lock()[0] = Some(File::from(out_r));
+        let stop = Arc::new(AtomicBool::new(false));
+        let writer = std::thread::spawn({
+            let stop = Arc::clone(&stop);
+            move || {
+                let block = [b'x'; 512];
+                while !stop.load(Ordering::Relaxed) {
+                    if out_w.write_all(&block).is_err() {
+                        break;
+                    }
+                }
+            }
+        });
+        let mut worst = 0;
+        for _ in 0..200 {
+            std::thread::sleep(Duration::from_millis(1));
+            let before = cap.lock()[0].total;
+            cap.sync();
+            worst = worst.max(cap.lock()[0].total - before);
+        }
+        stop.store(true, Ordering::Relaxed);
+        cap.pipes_lock()[0] = None;
+        writer.join().unwrap();
+        assert!(worst > 0, "the writer wrote");
+        assert!(worst <= 4096, "one sync read {worst} bytes");
     }
 }

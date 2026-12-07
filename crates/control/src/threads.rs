@@ -211,6 +211,9 @@ pub struct Tasks {
     /// Petard's pid as the target's pid namespace shows it, `None` when Petard is not in
     /// that namespace or it is not known (`is_foreign_sigstop`).
     pub petard_pid: Option<i32>,
+    /// The task `wait_any_task` took its last report from: the next poll starts after
+    /// it, so every running task gets its turn (#637).
+    pub wait_cursor: i32,
     map: BTreeMap<i32, Task>,
 }
 
@@ -230,6 +233,7 @@ impl Tasks {
             current: leader,
             group_killed: None,
             petard_pid: None,
+            wait_cursor: 0,
             map,
         }
     }
@@ -243,6 +247,7 @@ impl Tasks {
             current: leader,
             group_killed: None,
             petard_pid: None,
+            wait_cursor: 0,
             map: BTreeMap::new(),
         }
     }
@@ -323,10 +328,13 @@ impl Tasks {
         }
     }
 
-    /// Tasks not in a ptrace stop (to wait on).
+    /// Tasks not in a ptrace stop (to wait on): those after `wait_cursor` first, then
+    /// the rest from the lowest tid.
     pub fn running(&self) -> Vec<i32> {
+        let after = self.wait_cursor.saturating_add(1);
         self.map
-            .iter()
+            .range(after..)
+            .chain(self.map.range(..after))
             .filter(|(_, t)| !t.stopped)
             .map(|(tid, _)| *tid)
             .collect()
@@ -599,6 +607,17 @@ mod tests {
         assert!(t.all_stopped());
         t.add_new_thread(11);
         assert_eq!(t.running(), vec![11]);
+        // #637: polled in turn, from after the task that reported last.
+        t.add_new_thread(12);
+        t.add_new_thread(13);
+        assert_eq!(t.running(), vec![11, 12, 13]);
+        t.wait_cursor = 12;
+        assert_eq!(t.running(), vec![13, 11, 12]);
+        t.wait_cursor = 13;
+        assert_eq!(t.running(), vec![11, 12, 13]);
+        t.remove(12);
+        t.remove(13);
+        t.wait_cursor = 0;
         assert!(t.get(11).unwrap().awaiting_initial_stop);
         t.current = 11;
         t.remove(11);

@@ -107,7 +107,15 @@ impl DebugSession {
     /// Wait until any running task of the active target reports. Each task is polled
     /// with a non-blocking `__WALL` wait: a blocking wait on one task would never see
     /// the others (and would deadlock on a leader whose threads are unreaped zombies).
-    /// Returns `None` once `deadline` has passed with no report.
+    /// Returns `None` once `deadline` has passed.
+    ///
+    /// Under a thread-creation storm some task always has a report (#637), so the
+    /// deadline is checked on entry, not only after a pass that found none: the caller
+    /// absorbs one report per call, and a `continue {timeout_ms}` would otherwise never
+    /// time out. Each pass starts after the task that reported last
+    /// (`Tasks::wait_cursor`): starting from the lowest tid, the creating threads' clone
+    /// events starved every later task, so new threads sat in their start-up stop and
+    /// dead ones went unreaped, by the thousand.
     pub(super) fn wait_any_task(
         &mut self,
         deadline: Option<Instant>,
@@ -115,6 +123,9 @@ impl DebugSession {
         let mut nap = Duration::from_micros(100);
         let mut idle_since = None;
         loop {
+            if deadline.is_some_and(|d| Instant::now() >= d) {
+                return Ok(None);
+            }
             let slot = self.active_slot()?;
             let leader = slot.pid.as_raw();
             let running = slot.tasks.running();
@@ -139,8 +150,10 @@ impl DebugSession {
                     Ok(WaitStatus::StillAlive) | Err(Errno::EINTR) => {}
                     Ok(status) => {
                         self.last_stop_at = (threads::monotonic_ns(), false);
+                        let tasks = &mut self.active_slot_mut()?.tasks;
+                        tasks.wait_cursor = tid;
                         if !matches!(status, WaitStatus::Exited(..) | WaitStatus::Signaled(..)) {
-                            if let Some(t) = self.active_slot_mut()?.tasks.get_mut(tid) {
+                            if let Some(t) = tasks.get_mut(tid) {
                                 t.stopped = true;
                             }
                         }
@@ -263,9 +276,10 @@ impl DebugSession {
                 .into_iter()
                 .filter(|tid| {
                     *tid != except
-                        && tasks
-                            .get(*tid)
-                            .is_some_and(|t| !t.awaiting_initial_stop && !t.sigstop_pending)
+                        && tasks.get(*tid).is_some_and(|t| {
+                            !t.awaiting_initial_stop
+                                && (!t.sigstop_pending || own_sigstop_discarded(*tid))
+                        })
                 })
                 .collect()
         };
@@ -521,6 +535,17 @@ impl DebugSession {
             nap = (nap * 2).min(Duration::from_millis(2));
         }
     }
+}
+
+/// The SIGSTOP Petard queued for `tid` (`Task::sigstop_pending`), which has not stopped
+/// it yet, is gone: a SIGCONT discarded it (#637). Nothing would ever stop the thread
+/// then, and every later `continue` handed back with it in `unstopped_tids` without
+/// resuming the target. Another is sent, as the attach does (#628). `SigPnd`/`ShdPnd`
+/// are read under the signal lock, which the thread holds from dequeuing a SIGSTOP to
+/// entering its stop (`t`): read before the state, a SIGSTOP taken but not collected
+/// yet shows as either queued or `t`, never as lost.
+fn own_sigstop_discarded(tid: i32) -> bool {
+    !sigstop_pending(tid) && !matches!(task_state(tid), Some('t' | 'Z' | 'X') | None)
 }
 
 /// What a running target reported that the agent must see.

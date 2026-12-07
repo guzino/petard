@@ -95,6 +95,8 @@ use self::launch::*;
 pub use self::leftover::detach_stopped_leftovers;
 use self::leftover::*;
 use self::mem_regs::*;
+#[cfg(test)]
+pub(crate) use self::proc_events::BORN_AS_ADOPTED_FOR;
 use self::proc_events::*;
 use self::resume::*;
 #[cfg(test)]
