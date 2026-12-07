@@ -14893,3 +14893,58 @@ async fn a_sent_fault_at_a_syscall_breakpoint_does_not_repeat_the_hit() {
         assert_eq!(hits, Some(1), "{seen:?}");
     }
 }
+
+// #636 (review): a pass-through real-time signal (`stop: false, pass: true`) queued at an
+// ordinary breakpoint. The step-off takes the first one before the instruction runs and
+// delivers it on the next resume, from the step's SIGTRAP stop: it must keep the
+// siginfo it was sent with (SI_QUEUE, its value), not read as the tracer's SI_USER with
+// value 0. All six reach the handler once, in the order they were queued.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_pass_through_rt_signal_taken_by_a_step_off_keeps_its_value() {
+    let _serial = crate::tracer::TEST_SERIAL.lock().await;
+    let (state, _root) = pthread_state("debug-636-rt-pass", "t636", SIGNALS_636_FIXTURE).await;
+    let pid = tool(
+        &state,
+        "launch",
+        json!({ "binary": "t636", "args": ["tick"] }),
+    )
+    .await["pid"]
+        .as_i64()
+        .unwrap();
+    let rt = libc::SIGRTMIN();
+    tool(
+        &state,
+        "signal_policy",
+        json!({ "signals": ["SIGRTMIN"], "stop": false, "pass": true }),
+    )
+    .await;
+    tool(&state, "set_breakpoint", json!({ "addr": "tick" })).await;
+    let mut stop = cont(&state).await;
+    let mut hits = 0u64;
+    for _ in 0..40 {
+        match text(&stop["stop_reason"]["kind"]) {
+            "exiting" => break,
+            "breakpoint" => {
+                assert_eq!(read_u64_at(&state, "calls").await, hits, "{stop}");
+                hits += 1;
+                if hits == 1 {
+                    for v in 1..=6 {
+                        sigqueue_636(pid, rt, v);
+                    }
+                }
+            }
+            _ => panic!("{stop}"),
+        }
+        stop = cont(&state).await;
+    }
+    assert_eq!(stop["stop_reason"]["kind"], "exiting", "{stop}");
+    assert_eq!(hits, 20);
+    assert_eq!(read_u64_at(&state, "n_rt").await, 6);
+    let vals = read_u64s_636(&state, "rt_val", 6).await;
+    assert_eq!(vals, [1, 2, 3, 4, 5, 6]);
+    let codes = read_u64s_636(&state, "rt_code", 6).await;
+    assert!(
+        codes.iter().all(|&c| c as i64 == libc::SI_QUEUE as i64),
+        "{codes:x?}"
+    );
+}

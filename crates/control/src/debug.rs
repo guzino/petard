@@ -5713,6 +5713,10 @@ impl DebugSession {
                 }
                 _ => t.deliver.take(),
             });
+        // The siginfo `later` was taken with, when a retry took it: injected from the
+        // step's SIGTRAP stop it would otherwise read as the tracer's SI_USER, its
+        // sender and `sigqueue` value lost (#636).
+        let mut later_si: Option<SigInfo> = None;
         let policy = self.active_slot()?.signal_policy.clone();
         let petard_pid = self.active_slot()?.tasks.petard_pid;
         let siginfo_of = |tid: i32| {
@@ -5833,6 +5837,7 @@ impl DebugSession {
                 // taken, so a repeat is a send of its own.
                 if !policy.stops(sig) && later.is_none() {
                     later = Some(sig);
+                    later_si = si;
                 } else {
                     requeue.push((sig, si));
                 }
@@ -5846,7 +5851,7 @@ impl DebugSession {
         // kernel sends it anew as SI_KERNEL): one still kept is queued again instead.
         if matches!(end, StepEnd::Stopped(_, WaitStatus::PtraceSyscall(_))) {
             if let Some(sig) = later.take() {
-                requeue.push((sig, None));
+                requeue.push((sig, later_si.take()));
             }
         }
         for (sig, si) in requeue {
@@ -5872,7 +5877,7 @@ impl DebugSession {
                 self.note_lone_exit(tid);
             }
             WaitStatus::Stopped(_, sig) if threads::is_fault(sig) => {
-                return self.report_step_off_fault(bp_id, tid, addr, later, status);
+                return self.report_step_off_fault(bp_id, tid, addr, later, later_si, status);
             }
             WaitStatus::Stopped(_, sig) => {
                 // A signal raised by the stepped instruction itself: a sent one is
@@ -5891,8 +5896,9 @@ impl DebugSession {
                         // One resume injects one signal: an earlier pass-through one
                         // is queued to the thread again rather than lost (#617).
                         if let Some(prev) = later.replace(d).filter(|&p| p != d) {
-                            requeue_signal(pid.as_raw(), tid, prev);
+                            requeue_signal_with(pid.as_raw(), tid, prev, later_si);
                         }
+                        later_si = si;
                     }
                 }
             }
@@ -5901,6 +5907,10 @@ impl DebugSession {
         if let Some(d) = later {
             if let Some(t) = self.active_slot_mut()?.tasks.get_mut(tid) {
                 t.deliver = Some(d);
+                // The resume's `restore_siginfo` puts it back.
+                if let Some(si) = later_si.filter(|si| si.signo() == d.as_i32()) {
+                    t.siginfo = Some(si);
+                }
             }
         }
         // The step ended in an exit stop to report (#490): `exit_group`, the delivered
@@ -6120,6 +6130,7 @@ impl DebugSession {
         tid: i32,
         addr: u64,
         later: Option<Signal>,
+        later_si: Option<SigInfo>,
         status: WaitStatus,
     ) -> Result<Option<StopReason>> {
         let pid = self.require_live_pid()?;
@@ -6131,11 +6142,7 @@ impl DebugSession {
         // again: the thread takes it after the fault (a resume from the stop at a
         // handler's entry cannot inject it).
         if let Some(sig) = later {
-            let queued =
-                unsafe { libc::syscall(libc::SYS_tgkill, pid.as_raw(), tid, sig.as_i32()) };
-            if queued != 0 {
-                tracing::warn!(?sig, ?status, tid, "step-off: could not re-queue a signal");
-            }
+            requeue_signal_with(pid.as_raw(), tid, sig, later_si);
         }
         let slot = self.active_slot_mut()?;
         if !instruction_ran {
