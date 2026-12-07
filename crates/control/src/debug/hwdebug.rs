@@ -156,21 +156,29 @@ impl DebugSession {
         hits
     }
 
-    /// The enabled hardware execute breakpoint in the lowest DR6-flagged slot of `dr6`
-    /// (at `at` only, when given), its hit counted: `(id, addr)`.
-    pub(super) fn take_hw_exec_hit(&mut self, dr6: u64, at: Option<u64>) -> Option<(u64, u64)> {
+    /// The hardware execute breakpoint site of the lowest DR6-flagged slot of `dr6` that
+    /// holds an enabled one (at `at` only, when given): its address and the ids of every
+    /// enabled hardware execute breakpoint there (never empty), lowest first, each hit
+    /// counted. Like
+    /// the ids sharing a software site (#576), each id on the address counts the trip,
+    /// and each id's condition and action is evaluated (#646).
+    pub(super) fn take_hw_exec_hit(
+        &mut self,
+        dr6: u64,
+        at: Option<u64>,
+    ) -> Option<(Vec<u64>, u64)> {
         let slot = self.active_slot_mut().ok()?;
-        let bp = (0..HW_BREAKPOINT_SLOTS)
+        let addr = (0..HW_BREAKPOINT_SLOTS)
             .filter(|i| dr6 & (1u64 << i) != 0)
             .filter_map(|i| slot.hw_slots[i])
             .find_map(|id| {
                 let bp = slot.breakpoints.get(&id)?;
                 let here = at.is_none_or(|a| a == bp.addr);
-                (bp.enabled && here && matches!(bp.kind, BreakpointKind::Hardware)).then_some(id)
+                (bp.enabled && here && matches!(bp.kind, BreakpointKind::Hardware))
+                    .then_some(bp.addr)
             })?;
-        let bp = slot.breakpoints.get_mut(&bp)?;
-        bp.hit_count += 1;
-        Some((bp.id, bp.addr))
+        let ids = slot.count_hw_exec_hit(addr);
+        (!ids.is_empty()).then_some((ids, addr))
     }
 
     /// A data watchpoint trap (not a single-step) of `tp` stopped with RIP on `at`, an
@@ -178,11 +186,16 @@ impl DebugSession {
     /// reports the instruction breakpoint of the next instruction in the same #DB, and
     /// the kernel then sets RF; AMD reports only the data breakpoint, so the execute
     /// breakpoint would fault on the next resume, a second stop for the same trip. Take
-    /// its hit now (the lowest id there, as `take_hw_exec_hit`) and set RF, as the
-    /// kernel would have: the instruction then runs once without tripping it.
-    pub(super) fn take_unflagged_hw_exec(&mut self, tp: Pid, at: u64) -> Option<u64> {
-        let slot = self.active_slot_mut().ok()?;
-        let id = slot.hw_exec_ids_at(at).into_iter().next()?;
+    /// its hit now (every id there, as `take_hw_exec_hit`) and set RF, as the kernel
+    /// would have: the instruction then runs once without tripping it. Only when one of
+    /// those slots is armed in this thread's DR7 (#646): a slot the thread does not have
+    /// (masked for a step-off, not installed in a new thread) would not fault on resume,
+    /// so there is no trip to take.
+    pub(super) fn take_unflagged_hw_exec(&mut self, tp: Pid, at: u64) -> Option<Vec<u64>> {
+        let enables = self.active_slot().ok()?.hw_exec_enables_at(at);
+        if !hw_exec_armed(peek_debug_reg(tp, 7).ok()?, enables) {
+            return None;
+        }
         let mut regs = get_user_regs(tp).ok()?;
         let flags = regs.get("eflags").and_then(Value::as_u64)?;
         if flags & EFLAGS_RF == 0 {
@@ -193,10 +206,15 @@ impl DebugSession {
                 return None;
             }
         }
-        let slot = self.active_slot_mut().ok()?;
-        slot.breakpoints.get_mut(&id)?.hit_count += 1;
-        Some(id)
+        let ids = self.active_slot_mut().ok()?.count_hw_exec_hit(at);
+        (!ids.is_empty()).then_some(ids)
     }
+}
+
+/// True when DR7 value `dr7` arms any of the slots whose enable bits are `enables`
+/// (`hw_exec_enables_at`): an execute breakpoint there faults when RIP reaches it.
+pub(super) fn hw_exec_armed(dr7: u64, enables: u64) -> bool {
+    dr7 & enables != 0
 }
 
 /// Program every enabled DR-slot breakpoint and watchpoint of `slot` into one thread.
@@ -221,8 +239,8 @@ fn debugreg_user_offset(index: usize) -> Result<usize> {
 }
 
 /// True when `tid`'s current SIGTRAP stop came from an `int3` (si_code SI_KERNEL), not
-/// a debug-register hit (TRAP_HWBKPT) or a SIGTRAP sent by the program (SI_TKILL,
-/// SI_USER).
+/// a debug-register hit (TRAP_HWBKPT) or a SIGTRAP sent by the program (any si_code
+/// <= 0: SI_TKILL, SI_USER, SI_TIMER, ...).
 pub(super) fn is_int3_trap(tid: Pid) -> bool {
     ptrace::getsiginfo(tid).is_ok_and(|si| si.si_code == libc::SI_KERNEL)
 }
@@ -265,7 +283,7 @@ pub(super) fn sigtrap_cause(code: Option<i32>, dr6_bs: Option<bool>) -> TrapCaus
 /// single-step trap (`TRAP_TRACE`), the trap a step over a system call raises at the
 /// call's return (`TRAP_BRKPT`: `syscall`, `vfork`, the call entered at a syscall
 /// breakpoint) and the ptrace notification of a step into a signal handler
-/// (`si_code` `SIGTRAP`). A SIGTRAP the program sent (`SI_USER`, `SI_TKILL`, `SI_QUEUE`)
+/// (`si_code` `SIGTRAP`). A SIGTRAP the program sent (`si_code <= 0`: `SI_USER`, `SI_TKILL`, ...)
 /// or raised with its own `int3` (`SI_KERNEL`) stays a `signal` stop.
 pub(super) fn mark_plain_step(reason: &mut StopReason) {
     if reason.kind != "signal" || reason.signal.as_deref() != Some("SIGTRAP") {

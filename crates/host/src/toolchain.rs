@@ -741,9 +741,8 @@ async fn build_rust(project_root: &Path, args: &Value) -> Result<Value> {
     if project_root.join("Cargo.toml").is_file() {
         let argv = cargo_build_argv(args)?;
         let mut cmd = Command::new(&argv[0]);
-        cmd.current_dir(project_root)
-            .env("CARGO_HOME", workspace_cargo_home(project_root))
-            .args(&argv[1..]);
+        cmd.current_dir(project_root).args(&argv[1..]);
+        apply_rust_env(&mut cmd, project_root);
         apply_tool_env(&mut cmd, project_root);
         let (code, stdout, stderr) = run_cmd(cmd, limit).await?;
         let ms = t0.elapsed().as_millis() as u64;
@@ -799,8 +798,8 @@ async fn build_rust(project_root: &Path, args: &Value) -> Result<Value> {
         }
     }
     let mut cmd = Command::new("rustc");
+    apply_rust_env(&mut cmd, project_root);
     cmd.current_dir(project_root)
-        .env("CARGO_HOME", workspace_cargo_home(project_root))
         .args(["-g", "-o"])
         .arg(&out)
         .arg(&src);
@@ -1008,6 +1007,17 @@ fn workspace_cargo_home(project_root: &Path) -> PathBuf {
     workspace_dir(project_root).join(".cargo")
 }
 
+/// Cargo / rustc tool commands: the workspace's own CARGO_HOME, artifacts in the project's
+/// own `target/` (a CARGO_TARGET_DIR inherited from petard-host's environment would put
+/// them, and `run_binary` paths, somewhere else), and no forced colour so the summary
+/// parsers see plain text.
+fn apply_rust_env(cmd: &mut Command, project_root: &Path) {
+    cmd.env("CARGO_HOME", workspace_cargo_home(project_root))
+        .env_remove("CARGO_TARGET_DIR")
+        .env_remove("CARGO_BUILD_TARGET_DIR")
+        .env("CARGO_TERM_COLOR", "never");
+}
+
 pub async fn run_binary(
     project_root: &Path,
     profile: ToolchainProfile,
@@ -1086,6 +1096,8 @@ enum SummaryParser {
 
 impl SummaryParser {
     fn parse(self, output: &str) -> TestSummary {
+        let output = exec_test::strip_ansi(output);
+        let output = output.as_ref();
         match self {
             Self::Cargo => exec_test::parse_cargo_summary(output),
             Self::Unittest => exec_test::parse_unittest_summary(output),
@@ -1130,7 +1142,7 @@ fn test_command(project_root: &Path, profile: ToolchainProfile, argv: &[String])
     let mut cmd = Command::new(&argv[0]);
     cmd.current_dir(project_root).args(&argv[1..]);
     if profile == ToolchainProfile::RustStable {
-        cmd.env("CARGO_HOME", workspace_cargo_home(project_root));
+        apply_rust_env(&mut cmd, project_root);
     }
     apply_tool_env(&mut cmd, project_root);
     cmd
@@ -1441,7 +1453,51 @@ mod tests {
             Some(Path::new("/workspace").join(".petard").join("tmp"))
         );
         assert_eq!(tool_tmpdir(Path::new("/home/me/demo")), None);
-        assert_eq!(tool_tmpdir(&std::env::temp_dir()), None);
+        // A literal path, not std::env::temp_dir(): under the sandbox image the test
+        // process's own TMPDIR is /workspace/.petard/tmp.
+        assert_eq!(tool_tmpdir(Path::new("/tmp/petard-test")), None);
+    }
+
+    #[test]
+    fn rust_tool_commands_drop_inherited_target_dir_and_forced_colour() {
+        let argv = ["cargo".to_string(), "test".to_string()];
+        let root = Path::new("/home/me/projects/demo");
+        let env_of = |profile| {
+            let cmd = test_command(root, profile, &argv);
+            cmd.as_std()
+                .get_envs()
+                .map(|(k, v)| {
+                    (
+                        k.to_string_lossy().into_owned(),
+                        v.map(|v| v.to_string_lossy().into_owned()),
+                    )
+                })
+                .collect::<std::collections::HashMap<_, _>>()
+        };
+        let rust = env_of(ToolchainProfile::RustStable);
+        // Some(None) = explicitly removed from the inherited environment.
+        assert_eq!(rust.get("CARGO_TARGET_DIR"), Some(&None));
+        assert_eq!(rust.get("CARGO_BUILD_TARGET_DIR"), Some(&None));
+        assert_eq!(
+            rust.get("CARGO_TERM_COLOR"),
+            Some(&Some("never".to_string()))
+        );
+        assert_eq!(
+            rust.get("CARGO_HOME"),
+            Some(&Some(
+                Path::new("/home/me").join(".cargo").display().to_string()
+            ))
+        );
+        assert!(env_of(ToolchainProfile::Python3).is_empty());
+    }
+
+    #[test]
+    fn coloured_cargo_output_still_names_the_first_failure() {
+        let out = "test it::two ... \x1b[31mFAILED\x1b[0m\n\
+                   test result: \x1b[31mFAILED\x1b[0m. 2 passed; 1 failed; 0 ignored\n";
+        let s = SummaryParser::Cargo.parse(out);
+        assert_eq!((s.passed, s.failed), (Some(2), Some(1)));
+        assert_eq!(s.first_failure.as_deref(), Some("it::two"));
     }
 
     #[test]

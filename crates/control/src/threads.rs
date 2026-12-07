@@ -438,8 +438,8 @@ fn fixed_reason(sig: Signal) -> Option<&'static str> {
         ),
         Signal::SIGTRAP => Some(
             "the debugger's own signal: breakpoints, watchpoints and steps are never delivered; \
-             a SIGTRAP the program sent (SI_USER, SI_TKILL, SI_QUEUE) that no breakpoint claims \
-             is reported as kind=signal and delivered on resume",
+             a SIGTRAP the program sent (si_code <= 0: SI_USER, SI_TKILL, SI_QUEUE, \
+             SI_TIMER, ...) that no breakpoint claims is reported as kind=signal and delivered on resume",
         ),
         _ => None,
     }
@@ -562,8 +562,9 @@ impl SignalPolicy {
 
 /// A stop signal that belongs to the target and is delivered when it resumes, unless
 /// the signal policy drops it. SIGSTOP is the debugger's own and never delivered, and
-/// so is a SIGTRAP, except one a process sent (`si` with `SI_USER`, `SI_TKILL` or
-/// `SI_QUEUE`, #489): `raise(SIGTRAP)` and JIT or sanitizer debug hooks.
+/// so is a SIGTRAP, except one sent from userspace (`si` with `si_code <= 0`: `SI_USER`,
+/// `SI_TKILL`, `SI_QUEUE`, `SI_TIMER`, ..., #489, #642): `raise(SIGTRAP)` and JIT or
+/// sanitizer debug hooks.
 pub fn deliverable(sig: Signal, si: Option<SigInfo>) -> Option<Signal> {
     match sig {
         Signal::SIGSTOP => None,

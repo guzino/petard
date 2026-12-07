@@ -683,6 +683,55 @@ fn dr7_encodes_watch_condition_and_length_per_slot() {
     assert!(dr7_rw_len(Some((WatchRw::Write, 3))).is_err());
 }
 
+/// An unflagged execute breakpoint hit is taken only when the thread's DR7 arms one of
+/// the site's slots (#646): a slot masked for a step-off, or never installed in this
+/// thread, would not fault on resume.
+#[test]
+fn unflagged_hw_exec_hit_needs_the_slot_armed_in_dr7() {
+    // Slots 1 and 3 hold execute breakpoints on the site: enable bits L/G 1 and 3.
+    let site = (0b11 << 2) | (0b11 << 6);
+    let slot1 = dr7_with_slot(0, 1, 0);
+    let slot3 = dr7_with_slot(0, 3, 0);
+    let watch0 = dr7_with_slot(0, 0, dr7_rw_len(Some((WatchRw::Write, 8))).unwrap());
+    assert!(hw_exec_armed(slot1, site));
+    assert!(hw_exec_armed(slot3 | watch0, site));
+    // Only another slot armed (the watch), slot 1 masked for a step-off, or nothing.
+    assert!(!hw_exec_armed(watch0, site));
+    assert!(!hw_exec_armed(slot1 & !(0b11 << 2), site));
+    assert!(!hw_exec_armed(0, site));
+    // No execute breakpoint on the site at all.
+    assert!(!hw_exec_armed(slot1 | slot3, 0));
+}
+
+/// A register write that moves rip drops a stale RF (#646), unless the write sets or
+/// clears RF itself; one that keeps rip keeps whatever EFLAGS it writes.
+#[test]
+fn moving_rip_clears_a_stale_rf() {
+    let rf = EFLAGS_RF;
+    let base = 0x246;
+    let at = |rip: u64, eflags: u64| serde_json::json!({ "rip": rip, "eflags": eflags });
+    // RF set for the instruction at 0x1000: kept there, dropped at 0x2000.
+    assert_eq!(
+        moved_rip_eflags(&at(0x1000, base | rf), 0x1000, base | rf),
+        base | rf
+    );
+    assert_eq!(
+        moved_rip_eflags(&at(0x1000, base | rf), 0x2000, base | rf),
+        base
+    );
+    // The write sets RF on purpose at the new rip, or puts back an earlier RF.
+    assert_eq!(
+        moved_rip_eflags(&at(0x1000, base), 0x2000, base | rf),
+        base | rf
+    );
+    // Without RF nothing changes; other flags are kept either way.
+    assert_eq!(moved_rip_eflags(&at(0x1000, base), 0x2000, base), base);
+    assert_eq!(
+        moved_rip_eflags(&at(0x1000, base | rf), 0x2000, 0x202 | rf),
+        0x202
+    );
+}
+
 #[test]
 fn gate_bookkeeping_without_a_process() {
     let g = InterruptGate::default();

@@ -108,7 +108,7 @@
       "inputSchema": {
         "properties": {
           "signal": {
-            "description": "What to do with the signal the current thread stopped on (stop_reason kind=signal; a SIGTRAP only when the program sent it, SI_USER/SI_TKILL/SI_QUEUE, never a breakpoint's or step's). Absent: signal_policy decides (delivered, or dropped for a pass=false signal). \"deliver\" passes it to the target, a pass=false one too; \"suppress\" drops it; a signal name (\"SIGTERM\") delivers that signal instead, as SI_USER from Petard's pid. Suppressing a fault without moving rip past the faulting instruction (set_regs) faults again. A dropped or replaced SIGSEGV/SIGBUS/SIGILL/SIGFPE/SIGABRT is recorded on the IR process node (signal_events). Fails when the current thread has no pending signal.",
+            "description": "What to do with the signal the current thread stopped on (stop_reason kind=signal; a SIGTRAP only when the program sent it (any si_code <= 0: SI_USER, SI_TKILL, SI_QUEUE, SI_TIMER, ...), never a breakpoint's or step's). Absent: signal_policy decides (delivered, or dropped for a pass=false signal). \"deliver\" passes it to the target, a pass=false one too; \"suppress\" drops it; a signal name (\"SIGTERM\") delivers that signal instead, as SI_USER from Petard's pid. Suppressing a fault without moving rip past the faulting instruction (set_regs) faults again. A dropped or replaced SIGSEGV/SIGBUS/SIGILL/SIGFPE/SIGABRT is recorded on the IR process node (signal_events). Fails when the current thread has no pending signal.",
             "type": "string"
           },
           "timeout_ms": {
@@ -127,7 +127,7 @@
       "inputSchema": {
         "properties": {
           "signal": {
-            "description": "What to do with the signal the current thread stopped on (stop_reason kind=signal; a SIGTRAP only when the program sent it, SI_USER/SI_TKILL/SI_QUEUE, never a breakpoint's or step's). Absent: signal_policy decides (delivered, or dropped for a pass=false signal). \"deliver\" passes it to the target, a pass=false one too; \"suppress\" drops it; a signal name (\"SIGTERM\") delivers that signal instead, as SI_USER from Petard's pid. Suppressing a fault without moving rip past the faulting instruction (set_regs) faults again. A dropped or replaced SIGSEGV/SIGBUS/SIGILL/SIGFPE/SIGABRT is recorded on the IR process node (signal_events). Fails when the current thread has no pending signal.",
+            "description": "What to do with the signal the current thread stopped on (stop_reason kind=signal; a SIGTRAP only when the program sent it (any si_code <= 0: SI_USER, SI_TKILL, SI_QUEUE, SI_TIMER, ...), never a breakpoint's or step's). Absent: signal_policy decides (delivered, or dropped for a pass=false signal). \"deliver\" passes it to the target, a pass=false one too; \"suppress\" drops it; a signal name (\"SIGTERM\") delivers that signal instead, as SI_USER from Petard's pid. Suppressing a fault without moving rip past the faulting instruction (set_regs) faults again. A dropped or replaced SIGSEGV/SIGBUS/SIGILL/SIGFPE/SIGABRT is recorded on the IR process node (signal_events). Fails when the current thread has no pending signal.",
             "type": "string"
           }
         },
@@ -140,7 +140,7 @@
       "inputSchema": {
         "properties": {
           "signal": {
-            "description": "What to do with the signal the current thread stopped on (stop_reason kind=signal; a SIGTRAP only when the program sent it, SI_USER/SI_TKILL/SI_QUEUE, never a breakpoint's or step's). Absent: signal_policy decides (delivered, or dropped for a pass=false signal). \"deliver\" passes it to the target, a pass=false one too; \"suppress\" drops it; a signal name (\"SIGTERM\") delivers that signal instead, as SI_USER from Petard's pid. Suppressing a fault without moving rip past the faulting instruction (set_regs) faults again. A dropped or replaced SIGSEGV/SIGBUS/SIGILL/SIGFPE/SIGABRT is recorded on the IR process node (signal_events). Fails when the current thread has no pending signal.",
+            "description": "What to do with the signal the current thread stopped on (stop_reason kind=signal; a SIGTRAP only when the program sent it (any si_code <= 0: SI_USER, SI_TKILL, SI_QUEUE, SI_TIMER, ...), never a breakpoint's or step's). Absent: signal_policy decides (delivered, or dropped for a pass=false signal). \"deliver\" passes it to the target, a pass=false one too; \"suppress\" drops it; a signal name (\"SIGTERM\") delivers that signal instead, as SI_USER from Petard's pid. Suppressing a fault without moving rip past the faulting instruction (set_regs) faults again. A dropped or replaced SIGSEGV/SIGBUS/SIGILL/SIGFPE/SIGABRT is recorded on the IR process node (signal_events). Fails when the current thread has no pending signal.",
             "type": "string"
           }
         },
@@ -269,7 +269,7 @@
       "name": "get_regs"
     },
     {
-      "description": "Set registers from a partial or full regs object. Refused at an exit stop (kind=exiting, or the thread's own thread_exiting): the exit cannot be cancelled.",
+      "description": "Set registers from a partial or full regs object. A write that moves rip clears EFLAGS.RF unless it changes RF itself, so a hardware breakpoint at the new rip fires. Refused at an exit stop (kind=exiting, or the thread's own thread_exiting): the exit cannot be cancelled.",
       "inputSchema": {
         "properties": {
           "regs": {
@@ -461,7 +461,7 @@
       "name": "hit_log"
     },
     {
-      "description": "DWARF layout of a struct/union/typedef in the target binary, one line per member: `+offset name: type [size]`. With addr (an address or symbol), also each member's address and current scalar value (`@0x… = v`), so a field can be read or watched by name; a pointer that lands on a symbol shows it (`= 0x… <g_pair>`). depth=N expands nested struct/union members N levels (`hdr.len`, offsets from the outer struct). For large structs pass fields to list only matching members; member_count is the full count. detail=true returns per-member objects. To change a field, use write_memory with type + field + value.",
+      "description": "DWARF layout of a struct/union/typedef in the target binary, one line per member: `+offset name: type [size]`. offset is null when unknown (a DWARF location expression Petard does not evaluate, a bitfield it cannot place): `+?` in the line, and no address, value or write. A bitfield line reads `bits a..b of the struct (bytes c..d, type size n)` in place of `[size]` (bit_offset/bit_size per member). With addr (an address or symbol), also each member's address and current scalar value (`@0x… = v`), so a field can be read or watched by name; a pointer that lands on a symbol shows it (`= 0x… <g_pair>`). depth=N expands nested struct/union members N levels (`hdr.len`, offsets from the outer struct). For large structs pass fields to list only matching members; member_count is the full count. detail=true returns per-member objects. To change a field, use write_memory with type + field + value.",
       "inputSchema": {
         "properties": {
           "addr": {

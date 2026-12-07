@@ -175,7 +175,9 @@ impl FromStr for Signal {
         let signo = if let Some(rest) = s.strip_prefix("SIGRTMIN") {
             match rest {
                 "" => min,
-                _ => min + number(rest.strip_prefix('+').ok_or(Errno::EINVAL)?)?,
+                _ => min
+                    .checked_add(number(rest.strip_prefix('+').ok_or(Errno::EINVAL)?)?)
+                    .ok_or(Errno::EINVAL)?,
             }
         } else if let Some(rest) = s.strip_prefix("SIGRTMAX") {
             match rest {
@@ -352,6 +354,9 @@ mod tests {
             "SIG 40",
             "SIG",
             "SIGRTMIN+99999999999",
+            "SIGRTMIN+2147483647",
+            "SIGRTMIN+2147483630",
+            "SIGRTMAX-2147483647",
         ] {
             assert!(bad.parse::<Signal>().is_err(), "{bad}");
         }

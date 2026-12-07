@@ -548,7 +548,7 @@ pub(super) fn restore_siginfo(tid: i32, sig: Signal, si: Option<SigInfo>) {
 }
 
 /// `signo` is in `tid`'s blocked mask (`SigBlk` in /proc): sent to it, it stays pending.
-fn signal_blocked(tid: i32, signo: i32) -> bool {
+pub(super) fn signal_blocked(tid: i32, signo: i32) -> bool {
     let bit = 1u64 << (signo - 1);
     fs::read_to_string(format!("/proc/{tid}/status"))
         .unwrap_or_default()
