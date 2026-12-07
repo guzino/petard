@@ -4332,7 +4332,11 @@ int main(int argc, char **) {
                 kept.len() == 1
                     && reused.len() == 1
                     && Arc::ptr_eq(&kept[0].1, &reused[0].1)
-                    && kept[0].1.units.as_ref().is_some_and(|u| u.len() == checked.len()),
+                    && kept[0]
+                        .1
+                        .units
+                        .as_ref()
+                        .is_some_and(|u| u.len() == checked.len()),
                 "{run}: the type unit index was not kept"
             );
             // ...and is replaced when the binary is rebuilt at the same path.
@@ -4360,7 +4364,11 @@ int main(int argc, char **) {
                 rebuilt.len() == 1
                     && rebuilt[0].0 != kept[0].0
                     && !Arc::ptr_eq(&rebuilt[0].1, &kept[0].1)
-                    && rebuilt[0].1.units.as_ref().is_some_and(|u| u.contains_key(&sig)),
+                    && rebuilt[0]
+                        .1
+                        .units
+                        .as_ref()
+                        .is_some_and(|u| u.contains_key(&sig)),
                 "{run}: the old type unit index was kept"
             );
         }
@@ -4417,7 +4425,11 @@ int main() {
             let run = format!("{cc} {version}");
             let dir = crate::review::test_support::scratch(&format!("633-bf-{cc}{version}"));
             fs::write(dir.join("bf.cpp"), src).unwrap();
-            compile(&dir, cc, &["-O0", "-g", version, "-w", "bf.cpp", "-o", "bf"]);
+            compile(
+                &dir,
+                cc,
+                &["-O0", "-g", version, "-w", "bf.cpp", "-o", "bf"],
+            );
             let prog = dir.join("bf");
             let out = std::process::Command::new(&prog).output().unwrap();
             assert!(out.status.success(), "{run}");
@@ -4455,11 +4467,7 @@ int main() {
                         assert_eq!((m.bit_size, m.bit_offset), (None, None), "{at}");
                         continue;
                     }
-                    assert_eq!(
-                        (m.bit_size, m.bit_offset),
-                        (Some(bits), Some(lo)),
-                        "{at}"
-                    );
+                    assert_eq!((m.bit_size, m.bit_offset), (Some(bits), Some(lo)), "{at}");
                     let signed = ["s", "sc", "wide", "rest", "z", "q"].contains(&m.name.as_str());
                     let kind = if signed {
                         ScalarKind::Signed
@@ -4723,7 +4731,9 @@ fn data_bit_offset(
     let from_msb = match m.attr(gimli::DW_AT_bit_offset)?.raw_value() {
         A::Sdata(v) => v,
         A::Udata(v) => i64::try_from(v).ok()?,
-        v if v.udata_value()? < storage.saturating_mul(8) => i64::try_from(v.udata_value()?).ok()?,
+        v if v.udata_value()? < storage.saturating_mul(8) => {
+            i64::try_from(v.udata_value()?).ok()?
+        }
         A::Data1(v) => i64::from(v as i8),
         A::Data2(v) => i64::from(v as i16),
         A::Data4(v) => i64::from(v as i32),
