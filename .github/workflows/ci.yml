@@ -91,11 +91,14 @@ jobs:
           'cargo clippy -q --locked -p petard-control -p petard-host --all-targets -- -D warnings'
 
       - name: cargo test -p petard-control
+        id: test-control
         run: |
           .github/scripts/sandbox-run.sh 'cargo test --locked -p petard-control' 2>&1 \
             | tee "$RUNNER_TEMP/test-control.log"
 
+      # Runs even when the control tests fail, so one run reports both suites.
       - name: cargo test -p petard-host
+        if: ${{ !cancelled() && steps.test-control.outcome != 'skipped' }}
         run: |
           .github/scripts/sandbox-run.sh 'cargo test --locked -p petard-host' 2>&1 \
             | tee "$RUNNER_TEMP/test-host.log"
