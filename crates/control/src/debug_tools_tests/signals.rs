@@ -876,24 +876,49 @@ int main(void) {
 }
 "#;
 
-// #661 B2: the second hit merges into the program's blocked SIGTRAP one past the 1-byte
-// site, the RIP the previous continue resumed from with SIGTRAP unblocked and nothing
-// pending. Only a SIGTRAP deliverable at that resume is taken there at once: this stop
-// is the breakpoint's hit, and the program's SIGTRAP stays pending and blocked.
+// #661: the second hit merges into the program's blocked SIGTRAP one past the 1-byte
+// `nop` site, the RIP the previous continue resumed from with SIGTRAP unblocked. Nothing
+// proves it a hit (a handler's return lands there too), so it is reported as the
+// program's SIGTRAP, not rewound, with a `note`. Resolved as the note says (RIP back on
+// the site, the signal suppressed), the breakpoint reports the hit and the target runs
+// on: three hits, `tick1` run three times, exit 43 (the program's SIGTRAP was dropped).
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_merge_one_past_a_one_byte_site_is_still_a_hit() {
+async fn an_unprovable_merge_one_past_a_one_byte_site_is_reported_with_a_note() {
     let _serial = crate::tracer::TEST_SERIAL.lock().await;
     let (state, _root) = pthread_state("debug-661-one-byte", "t661a", ONE_BYTE_657_FIXTURE).await;
     tool(&state, "launch", json!({ "binary": "t661a" })).await;
     let bp = tool(&state, "set_breakpoint", json!({ "addr": "tick1" })).await;
-    let (seen, stop) = stops_to_exit(&state, 8).await;
-    let want = format!("breakpoint:SIGTRAP:{}", bp["id"]);
+    let site = symbol_addr(&state, "tick1").await;
+    let stop = cont(&state).await;
+    assert_eq!(stop["stop_reason"]["breakpoint_id"], bp["id"], "{stop}");
+    let stop = cont(&state).await;
+    let r = &stop["stop_reason"];
     assert_eq!(
-        seen.iter().filter(|s| **s == want).count(),
-        3,
-        "{seen:?} {stop}"
+        (text(&r["kind"]), text(&r["signal"])),
+        ("signal", "SIGTRAP"),
+        "{stop}"
     );
-    assert_eq!(stop["stop_reason"]["exit_code"], 42, "{seen:?} {stop}");
+    assert!(text(&r["note"]).contains("cannot tell"), "{stop}");
+    let rip = tool(&state, "get_regs", json!({})).await["regs"]["rip"].as_u64();
+    assert_eq!(rip, Some(site + 1), "not rewound: {stop}");
+    tool(&state, "set_regs", json!({ "regs": { "rip": site } })).await;
+    let stop = within(
+        &state,
+        std::time::Duration::from_secs(20),
+        tool(&state, "continue", json!({ "signal": "suppress" })),
+    )
+    .await
+    .expect("continue returned");
+    assert_eq!(stop["stop_reason"]["breakpoint_id"], bp["id"], "{stop}");
+    let (seen, stop) = stops_to_exit(&state, 8).await;
+    assert_eq!(stop["stop_reason"]["exit_code"], 43, "{seen:?} {stop}");
+    assert_eq!(read_u64_at(&state, "ticks").await, 3, "{seen:?}");
+    let hits = state
+        .lock()
+        .await
+        .session
+        .hit_count(bp["id"].as_u64().unwrap());
+    assert_eq!(hits, Some(3), "{seen:?}");
 }
 
 /// A process-directed SIGTRAP (`kill`) pending and blocked while `tick` runs three times.
@@ -935,4 +960,138 @@ async fn a_process_directed_blocked_sigtrap_stays_blocked_past_hits() {
         "{seen:?} {stop}"
     );
     assert_eq!(stop["stop_reason"]["exit_code"], 42, "{seen:?} {stop}");
+}
+
+/// `tick` (1-byte `push rbp` first) runs twice. The SIGUSR1 handler, with SIGTRAP in its
+/// `sa_mask`, raises SIGTRAP: it is delivered as the handler returns, at the RIP the
+/// handler interrupted. With `h`, a SIGTRAP handler counts it; with `spin`, the SIGUSR1
+/// handler then spins (so a `continue` timeout stops the thread inside it).
+const USR1_RAISES_661_FIXTURE: &str = r#"#define _GNU_SOURCE
+#include <signal.h>
+#include <string.h>
+volatile unsigned long ticks, c_trap, c_usr1, spin, spins;
+__attribute__((noinline)) void tick(void) { ticks++; }
+static void on_trap(int s) { (void)s; c_trap++; }
+__attribute__((noinline)) void on_usr1(int s) {
+    (void)s;
+    c_usr1++;
+    raise(SIGTRAP);
+    for (spin = 0; spin < spins; spin++) ;
+}
+int main(int argc, char **argv) {
+    struct sigaction sa;
+    memset(&sa, 0, sizeof sa);
+    int handled = argc > 1 && strchr(argv[1], 'h');
+    if (argc > 1 && strstr(argv[1], "spin")) spins = 1500000000UL;
+    if (handled) {
+        sa.sa_handler = on_trap;
+        sigaction(SIGTRAP, &sa, 0);
+    }
+    memset(&sa, 0, sizeof sa);
+    sa.sa_handler = on_usr1;
+    sigaddset(&sa.sa_mask, SIGTRAP);
+    sigaction(SIGUSR1, &sa, 0);
+    tick();
+    tick();
+    return ticks == 2 && c_trap == (handled ? 1 : 0) ? 42 : 43;
+}
+"#;
+
+// #661 B4: at the `tick` hit, SIGUSR1 is sent and passed (stop: false); the continue's
+// step-off leaves the thread one past the 1-byte site, and the handler's SIGTRAP (SIG_DFL,
+// `stop: false, pass: false`) lands there, at the RIP the continue resumed from. `push
+// rbp` ran: it is the program's, dropped. Never rewound onto the site (which would run
+// `push rbp` twice and crash the target).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_program_sigtrap_at_the_resume_rip_past_a_site_is_not_a_hit() {
+    let _serial = crate::tracer::TEST_SERIAL.lock().await;
+    let (state, _root) = pthread_state("debug-661-b4", "t661c", USR1_RAISES_661_FIXTURE).await;
+    tool(
+        &state,
+        "launch",
+        json!({ "binary": "t661c", "args": ["d"] }),
+    )
+    .await;
+    tool(
+        &state,
+        "signal_policy",
+        json!({ "signals": ["SIGUSR1"], "stop": false }),
+    )
+    .await;
+    tool(
+        &state,
+        "signal_policy",
+        json!({ "signals": ["SIGTRAP"], "stop": false, "pass": false }),
+    )
+    .await;
+    let bp = tool(&state, "set_breakpoint", json!({ "addr": "tick" })).await;
+    let stop = cont(&state).await;
+    assert_eq!(stop["stop_reason"]["breakpoint_id"], bp["id"], "{stop}");
+    tool(&state, "send_signal", json!({ "signal": "SIGUSR1" })).await;
+    let (seen, stop) = stops_to_exit(&state, 8).await;
+    let hits = state
+        .lock()
+        .await
+        .session
+        .hit_count(bp["id"].as_u64().unwrap());
+    assert_eq!(hits, Some(2), "{seen:?}");
+    assert_eq!(stop["stop_reason"]["exit_code"], 42, "{seen:?} {stop}");
+}
+
+// #661 B3: as above with a SIGTRAP handler, and a `continue` timeout stopping the thread
+// inside the SIGUSR1 handler, so the next resume is from there. The handler's SIGTRAP
+// lands one past `tick`'s site as it returns (`push rbp` ran), neither at `tick`'s entry
+// nor at the resume RIP: the program's, reported (or passed with `stop: false`) and
+// delivered to its handler once. Never rewound.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_program_sigtrap_past_a_site_after_a_handler_returns_is_not_a_hit() {
+    let _serial = crate::tracer::TEST_SERIAL.lock().await;
+    for trap_stop in [true, false] {
+        let (state, _root) = pthread_state(
+            &format!("debug-661-b3-{trap_stop}"),
+            "t661d",
+            USR1_RAISES_661_FIXTURE,
+        )
+        .await;
+        tool(
+            &state,
+            "launch",
+            json!({ "binary": "t661d", "args": ["h-spin"] }),
+        )
+        .await;
+        tool(
+            &state,
+            "signal_policy",
+            json!({ "signals": ["SIGUSR1"], "stop": false }),
+        )
+        .await;
+        if !trap_stop {
+            tool(
+                &state,
+                "signal_policy",
+                json!({ "signals": ["SIGTRAP"], "stop": false }),
+            )
+            .await;
+        }
+        let bp = tool(&state, "set_breakpoint", json!({ "addr": "tick" })).await;
+        let stop = cont(&state).await;
+        assert_eq!(stop["stop_reason"]["breakpoint_id"], bp["id"], "{stop}");
+        tool(&state, "send_signal", json!({ "signal": "SIGUSR1" })).await;
+        let stop = tool(&state, "continue", json!({ "timeout_ms": 300 })).await;
+        assert_eq!(
+            stop["stop_reason"]["kind"], "timeout",
+            "{trap_stop}: {stop}"
+        );
+        let (seen, stop) = stops_to_exit(&state, 8).await;
+        let hits = state
+            .lock()
+            .await
+            .session
+            .hit_count(bp["id"].as_u64().unwrap());
+        assert_eq!(hits, Some(2), "{trap_stop}: {seen:?}");
+        assert_eq!(
+            stop["stop_reason"]["exit_code"], 42,
+            "{trap_stop}: {seen:?} {stop}"
+        );
+    }
 }

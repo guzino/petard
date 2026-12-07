@@ -560,14 +560,13 @@ pub(super) fn restore_siginfo(tid: i32, sig: Signal, si: Option<SigInfo>) {
 /// (`force_sig`): the kernel unblocks SIGTRAP, resets its handler to SIG_DFL and, the
 /// signal being pending already, drops the trap's own siginfo. The stop then reads as
 /// the program's sent SIGTRAP, with SIGTRAP unblocked and at SIG_DFL. Only a stop of a
-/// `PTRACE_CONT` (not a step's) at `stop_pc`; where it is (an `int3` site of ours one
-/// byte before, a debug-register hit) is the caller's to check.
+/// `PTRACE_CONT` (not a step's) at `stop_pc`. For a debug-register hit, which DR6
+/// proves; one byte past an `int3` of ours, `DebugSession::sent_trap_past_site` decides
+/// whether it is a hit at all (#661).
 ///
 /// A SIGTRAP already deliverable when `PTRACE_CONT` resumed the thread (pending and
 /// unblocked, `SigtrapAtCont::Deliverable`) is taken before any instruction runs: a stop
-/// at the resume's own RIP is then that signal, even where an `int3` of ours precedes
-/// RIP (a 1-byte instruction just stepped off). Otherwise a stop at the resume's RIP
-/// means the thread ran and came back (a loop through the site), and may be a merge.
+/// at the resume's own RIP is then that signal.
 pub(super) fn merged_program_trap(
     task: &threads::Task,
     tid: i32,
@@ -637,7 +636,9 @@ pub(super) fn block_sigtrap(tid: i32) {
     }
 }
 
-fn sigtrap_reset_by_kernel(tid: i32) -> bool {
+/// SIGTRAP of `tid` is unblocked, not ignored and has no handler, as `force_sig` leaves
+/// it after a trap met it blocked.
+pub(super) fn sigtrap_reset_by_kernel(tid: i32) -> bool {
     sigtrap_reset_in(&proc_status_sigsets(tid))
 }
 
