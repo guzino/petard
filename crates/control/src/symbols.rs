@@ -934,6 +934,7 @@ fn with_identified_dwarf<T>(
     path: &str,
     find: impl FnOnce(&gimli::Dwarf<Reader<'_>>, Option<&DwarfFileId>) -> Result<Option<T>>,
 ) -> Result<Option<T>> {
+    let started = SystemTime::now();
     let mut handle = fs::File::open(path).with_context(|| format!("read {path}"))?;
     let meta = handle.metadata().with_context(|| format!("read {path}"))?;
     let key = (path.to_string(), (meta.len(), meta.modified().ok()));
@@ -950,6 +951,7 @@ fn with_identified_dwarf<T>(
         .filter(|after| {
             DwarfFileId::new(path, after, None) == DwarfFileId::new(path, &meta, None)
                 && after.len() == data.len() as u64
+                && settled(&meta, started)
         })
         .map(|_| DwarfFileId::new(path, &meta, file.build_id().ok().flatten()));
     let sections = match open_dwarf(path, &file) {
@@ -964,7 +966,10 @@ fn with_identified_dwarf<T>(
         }
     };
     let dwarf = borrow_dwarf(&sections, file.is_little_endian());
-    let found = find(&dwarf, id.as_ref());
+    let found = {
+        let _open = OpenDwarf::enter(&dwarf, id.as_ref());
+        find(&dwarf, id.as_ref())
+    };
     if !matches!(found, Ok(Some(_))) {
         if let Some(dwo) = split_dwarf_name(&dwarf) {
             bail!(
@@ -974,6 +979,38 @@ fn with_identified_dwarf<T>(
         }
     }
     found.with_context(|| format!("DWARF of {path} unreadable ({})", dwarf_storage(&file)))
+}
+
+/// How long after its last change a file read at `started` must have been left alone for
+/// its mtime and ctime to tell its bytes apart. The kernel stamps files from a coarse
+/// clock (one jiffy, up to 10 ms), so a write in the same tick as the last change keeps
+/// both stamps; whole-second stamps (no nanoseconds) get a 2 s margin.
+const SETTLE_FINE: std::time::Duration = std::time::Duration::from_millis(30);
+const SETTLE_WHOLE_SECONDS: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// Whether `meta` (read at `started`) was last changed long enough before it that a write
+/// during the read could not have kept its timestamps (#629). A file changed just before,
+/// or stamped in the future, is read but what is derived from it is not cached.
+fn settled(meta: &fs::Metadata, started: SystemTime) -> bool {
+    let stamp = |secs: i64, nsec: i64| {
+        let secs = u64::try_from(secs).ok()?;
+        let nsec = u32::try_from(nsec).ok()?;
+        SystemTime::UNIX_EPOCH.checked_add(std::time::Duration::new(secs, nsec))
+    };
+    let margin = if meta.mtime_nsec() == 0 && meta.ctime_nsec() == 0 {
+        SETTLE_WHOLE_SECONDS
+    } else {
+        SETTLE_FINE
+    };
+    [
+        stamp(meta.mtime(), meta.mtime_nsec()),
+        stamp(meta.ctime(), meta.ctime_nsec()),
+    ]
+    .into_iter()
+    .all(|t| {
+        t.and_then(|t| t.checked_add(margin))
+            .is_some_and(|t| t <= started)
+    })
 }
 
 /// The decompressed DWARF of `path`, or why there is none to read.
@@ -4005,12 +4042,56 @@ int main(int argc, char **) {
         fs::remove_file(&path).unwrap();
     }
 
-    fn indexes_of(path: &str) -> Vec<Arc<DefinitionIndex>> {
-        lock(&DEFINITION_INDEXES)
-            .iter()
-            .filter(|i| i.file.path == path)
-            .cloned()
-            .collect()
+    fn indexes_of(path: &str) -> Vec<(DwarfFileId, Arc<DefinitionIndex>)> {
+        DEFINITION_INDEXES.of_path(path)
+    }
+
+    /// What `step` returns, from a run during which no index left the cache to make room:
+    /// tests running in parallel may fill its 4 files at any time (#629).
+    fn without_evictions<T>(mut step: impl FnMut() -> T) -> T {
+        for _ in 0..50 {
+            let before = DEFINITION_INDEXES.evictions.load(Ordering::Relaxed);
+            let out = step();
+            if DEFINITION_INDEXES.evictions.load(Ordering::Relaxed) == before {
+                return out;
+            }
+        }
+        panic!("indexes kept being evicted");
+    }
+
+    /// Waits until `path` was last changed long enough ago for its DWARF to be cached.
+    fn wait_settled(path: &Path) {
+        for _ in 0..400 {
+            if settled(&fs::metadata(path).unwrap(), SystemTime::now()) {
+                return;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        panic!("{} never settled", path.display());
+    }
+
+    /// A file changed less than a clock tick before it is read, or stamped in the future,
+    /// is not cached: a write in the same tick would keep its mtime and ctime (#629).
+    #[test]
+    fn files_changed_just_before_a_read_are_not_settled() {
+        let dir = crate::review::test_support::scratch("629-settled");
+        let path = dir.join("f");
+        fs::write(&path, b"x").unwrap();
+        let meta = fs::metadata(&path).unwrap();
+        let written = meta.modified().unwrap();
+        let ms = std::time::Duration::from_millis;
+        assert!(!settled(&meta, written));
+        assert!(!settled(&meta, written + ms(10)));
+        assert!(settled(&meta, written + ms(3000)));
+        let now = SystemTime::now();
+        fs::File::options()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_modified(now + std::time::Duration::from_secs(3600))
+            .unwrap();
+        let meta = fs::metadata(&path).unwrap();
+        assert!(!settled(&meta, now + std::time::Duration::from_secs(3)));
     }
 
     /// Needs g++ (clang++ too when installed). `Big` is only declared in main.cpp's unit
@@ -4055,29 +4136,144 @@ int main(int argc, char **) {
                     .expect("mk")
             };
             let pc = build(trivial, "");
-            let (ty, passing) = return_passing(&path, pc).unwrap();
+            wait_settled(&prog);
+            let (ty, passing, built) = without_evictions(|| {
+                let (ty, passing) = return_passing(&path, pc).unwrap();
+                (ty, passing, indexes_of(&path))
+            });
             assert!(ty.is_some_and(|t| t.0 == "struct Big"), "{cc}");
             assert_eq!(passing, CallPassing::Value, "{cc}");
-            let built = indexes_of(&path);
             assert_eq!(built.len(), 1, "{cc}: no index was built");
-            assert!(built[0].definitions.as_ref().is_some_and(|d| !d.is_empty()));
-            let (_, again) = return_passing(&path, pc).unwrap();
+            assert!(built[0]
+                .1
+                .definitions
+                .as_ref()
+                .is_some_and(|d| !d.is_empty()));
+            let (built, again, reused) = without_evictions(|| {
+                let built = indexes_of(&path);
+                let (_, again) = return_passing(&path, pc).unwrap();
+                (built, again, indexes_of(&path))
+            });
             assert_eq!(again, CallPassing::Value, "{cc}");
-            let reused = indexes_of(&path);
             assert!(
-                reused.len() == 1 && Arc::ptr_eq(&built[0], &reused[0]),
+                built.len() == 1 && reused.len() == 1 && Arc::ptr_eq(&built[0].1, &reused[0].1),
                 "{cc}: the index was built again"
             );
             let pc = build(with_dtor, "Big::~Big() {}\n");
-            let (_, passing) = return_passing(&path, pc).unwrap();
+            wait_settled(&prog);
+            let (passing, rebuilt) = without_evictions(|| {
+                let (_, passing) = return_passing(&path, pc).unwrap();
+                (passing, indexes_of(&path))
+            });
             assert!(
                 matches!(passing, CallPassing::Reference(_)),
                 "{cc}: the rebuilt binary was read with the old index: {passing:?}"
             );
-            let rebuilt = indexes_of(&path);
             assert!(
-                rebuilt.len() == 1 && !Arc::ptr_eq(&built[0], &rebuilt[0]),
+                rebuilt.len() == 1
+                    && rebuilt[0].0 != built[0].0
+                    && !Arc::ptr_eq(&built[0].1, &rebuilt[0].1),
                 "{cc}: the old index was kept"
+            );
+        }
+    }
+
+    /// Needs g++ (clang++ too when installed). With -fdebug-types-section `type_layout`
+    /// finds a struct defined only in a type unit and names its members from theirs, also
+    /// through a typedef, an anonymous struct and gcc's DWARF 4 `DW_FORM_ref_sig8`; each
+    /// type unit is found by signature through an index kept with the file (#629).
+    #[test]
+    fn type_layout_follows_type_units() {
+        let src = "namespace tu { struct Pt { long x; long y; }; }\n\
+                   typedef tu::Pt PtAlias;\n\
+                   struct Outer { tu::Pt p; PtAlias pa; int k; struct { tu::Pt in; }; };\n\
+                   typedef struct { tu::Pt q; } Anon;\n\
+                   Outer g_outer; Anon g_anon;\n\
+                   int main() { return (int)(g_outer.p.x + g_outer.pa.y + g_anon.q.y); }\n";
+        let mut runs = vec![("g++", "-gdwarf-4"), ("g++", "-gdwarf-5")];
+        if std::process::Command::new("clang++")
+            .arg("--version")
+            .output()
+            .is_ok_and(|o| o.status.success())
+        {
+            runs.push(("clang++", "-gdwarf-4"));
+            runs.push(("clang++", "-gdwarf-5"));
+        }
+        for (cc, version) in runs {
+            let run = format!("{cc} {version}");
+            let dir = crate::review::test_support::scratch(&format!("629-tu-{cc}{version}"));
+            fs::write(dir.join("t.cpp"), src).unwrap();
+            let args = [
+                "-O0",
+                "-g",
+                version,
+                "-fdebug-types-section",
+                "t.cpp",
+                "-o",
+                "t",
+            ];
+            compile(&dir, cc, &args);
+            let prog = dir.join("t");
+            let path = prog.to_str().unwrap().to_string();
+            wait_settled(&prog);
+            let (name, size, members) = type_layout(&path, "Outer", 1).unwrap();
+            assert_eq!((name.as_str(), size), ("Outer", Some(56)), "{run}");
+            let got: Vec<(&str, u64)> = members
+                .iter()
+                .map(|m| (m.name.as_str(), m.offset))
+                .collect();
+            assert_eq!(
+                got,
+                [
+                    ("p", 0),
+                    ("p.x", 0),
+                    ("p.y", 8),
+                    ("pa", 16),
+                    ("pa.x", 16),
+                    ("pa.y", 24),
+                    ("k", 32),
+                    ("in", 40),
+                    ("in.x", 40),
+                    ("in.y", 48),
+                ],
+                "{run}: {members:?}"
+            );
+            let p = &members[0];
+            assert_eq!(
+                (p.type_name.as_str(), p.size),
+                ("struct Pt", Some(16)),
+                "{run}"
+            );
+            assert!(
+                members
+                    .iter()
+                    .all(|m| m.type_name != "?" && m.size.is_some()),
+                "{run}: {members:?}"
+            );
+            assert_eq!(members[1].kind, Some(ScalarKind::Signed), "{run}");
+            let (_, _, anon) = type_layout(&path, "Anon", 1).unwrap();
+            let got: Vec<&str> = anon.iter().map(|m| m.name.as_str()).collect();
+            assert_eq!(got, ["q", "q.x", "q.y"], "{run}: {anon:?}");
+            assert_eq!(anon[0].type_name, "struct Pt", "{run}");
+            // The index has every type unit, each found again at its offset.
+            let checked = with_dwarf(&path, |dwarf| {
+                let index = TypeUnitIndex::build(dwarf);
+                let units = index.units.as_ref().unwrap();
+                for (sig, at) in units {
+                    let h = unit_header_at(dwarf, at.in_types, at.unit).unwrap();
+                    assert_eq!(h.offset().0, at.unit, "{run}");
+                    assert_eq!(type_signature(&h).map(|(s, _)| s.0), Some(*sig), "{run}");
+                    let (unit, to) = type_unit(dwarf, gimli::DebugTypeSignature(*sig)).unwrap();
+                    assert_eq!((unit.header.offset().0, to), (at.unit, at.type_offset));
+                }
+                Ok(Some(units.len()))
+            })
+            .unwrap();
+            assert!(checked.is_some_and(|n| n >= 3), "{run}: {checked:?}");
+            let kept = TYPE_UNIT_INDEXES.of_path(&path);
+            assert!(
+                kept.len() <= 1 && kept.iter().all(|(_, i)| i.units.is_some()),
+                "{run}"
             );
         }
     }
@@ -4188,62 +4384,103 @@ fn find_type_layout(
     name: &str,
     depth: usize,
 ) -> Result<Option<TypeLayout>> {
+    // `.debug_info` (with DWARF 5 type units), then DWARF 4 `.debug_types`, where gcc's
+    // -fdebug-types-section leaves the only definition of a type.
     let mut units = dwarf.units();
     while let Some(header) = units.next()? {
-        let unit = dwarf.unit(header)?;
-        let mut entries = unit.entries();
-        while let Some(entry) = entries.next_dfs()? {
-            let tag = entry.tag();
-            if !matches!(
-                tag,
-                gimli::DW_TAG_structure_type | gimli::DW_TAG_union_type | gimli::DW_TAG_typedef
-            ) {
-                continue;
-            }
-            if die_name(dwarf, &unit, entry).as_deref() != Some(name) {
-                continue;
-            }
-            // A typedef points at the struct; a forward declaration has no members.
-            let mut offset = entry.offset();
-            for _ in 0..8 {
-                let die = unit.entry(offset)?;
-                if die.tag() == gimli::DW_TAG_typedef {
-                    match die.attr_value(gimli::DW_AT_type) {
-                        Some(gimli::AttributeValue::UnitRef(o)) => offset = o,
-                        _ => break,
-                    }
-                    continue;
-                }
-                break;
-            }
-            let die = unit.entry(offset)?;
-            if die.attr_value(gimli::DW_AT_declaration).is_some()
-                || !matches!(
-                    die.tag(),
-                    gimli::DW_TAG_structure_type | gimli::DW_TAG_union_type
-                )
-            {
-                continue;
-            }
-            let size = die
-                .attr_value(gimli::DW_AT_byte_size)
-                .and_then(|v| v.udata_value());
-            let resolved = die_name(dwarf, &unit, &die).unwrap_or_else(|| name.to_string());
-            let mut members = Vec::new();
-            collect_members(dwarf, &unit, offset, "", 0, depth, &mut members)?;
-            return Ok(Some((resolved, size, members)));
+        if let Some(found) = find_type_layout_in(dwarf, dwarf.unit(header)?, name, depth)? {
+            return Ok(Some(found));
+        }
+    }
+    let mut types = dwarf.type_units();
+    while let Some(header) = types.next()? {
+        if let Some(found) = find_type_layout_in(dwarf, dwarf.unit(header)?, name, depth)? {
+            return Ok(Some(found));
         }
     }
     Ok(None)
 }
 
+fn find_type_layout_in<'a>(
+    dwarf: &gimli::Dwarf<Reader<'a>>,
+    unit: gimli::Unit<Reader<'a>>,
+    name: &str,
+    depth: usize,
+) -> Result<Option<TypeLayout>> {
+    let mut entries = unit.entries();
+    while let Some(entry) = entries.next_dfs()? {
+        let tag = entry.tag();
+        if !matches!(
+            tag,
+            gimli::DW_TAG_structure_type | gimli::DW_TAG_union_type | gimli::DW_TAG_typedef
+        ) {
+            continue;
+        }
+        if die_name(dwarf, &unit, entry).as_deref() != Some(name) {
+            continue;
+        }
+        // A typedef points at the struct, a type unit stub at its type unit; a forward
+        // declaration has no members.
+        let (other, offset) = layout_target(dwarf, &unit, entry.offset());
+        let u = other.as_ref().unwrap_or(&unit);
+        let die = u.entry(offset)?;
+        if die.attr_value(gimli::DW_AT_declaration).is_some()
+            || !matches!(
+                die.tag(),
+                gimli::DW_TAG_structure_type | gimli::DW_TAG_union_type
+            )
+        {
+            continue;
+        }
+        let size = die
+            .attr_value(gimli::DW_AT_byte_size)
+            .and_then(|v| v.udata_value());
+        let resolved = die_name(dwarf, u, &die).unwrap_or_else(|| name.to_string());
+        let mut members = Vec::new();
+        collect_members(dwarf, u, offset, "", 0, depth, &mut members)?;
+        return Ok(Some((resolved, size, members)));
+    }
+    Ok(None)
+}
+
+/// Where a `type_layout` name leads once typedefs and type unit stubs are followed (a few
+/// hops, into other units and type units): the unit when not `unit`, and the DIE offset.
+fn layout_target<'a>(
+    dwarf: &gimli::Dwarf<Reader<'a>>,
+    unit: &gimli::Unit<Reader<'a>>,
+    offset: gimli::UnitOffset,
+) -> (Option<gimli::Unit<Reader<'a>>>, gimli::UnitOffset) {
+    let mut held: Option<gimli::Unit<Reader<'a>>> = None;
+    let mut at = offset;
+    for _ in 0..8 {
+        let u = held.as_ref().unwrap_or(unit);
+        let next = match signature_target(dwarf, u, at) {
+            Some((tu, to)) => Some((Some(tu), to)),
+            None => match u.entry(at) {
+                Ok(die) if die.tag() == gimli::DW_TAG_typedef => die
+                    .attr_value(gimli::DW_AT_type)
+                    .and_then(|v| resolve_ref(dwarf, u, v)),
+                _ => None,
+            },
+        };
+        match next {
+            Some((Some(other), to)) => (held, at) = (Some(other), to),
+            Some((None, to)) => at = to,
+            None => break,
+        }
+    }
+    (held, at)
+}
+
 type Reader<'a> = gimli::EndianSlice<'a, gimli::RunTimeEndian>;
 
 /// Members of the struct/union at `offset`, named `prefix` + name and placed `base` bytes
-/// into the outermost struct; nested aggregates are expanded `depth` more levels.
-fn collect_members(
-    dwarf: &gimli::Dwarf<Reader<'_>>,
-    unit: &gimli::Unit<Reader<'_>>,
+/// into the outermost struct; nested aggregates are expanded `depth` more levels. Member
+/// types are followed into other units and type units (`DW_FORM_ref_sig8`, gcc's DWARF 4
+/// with -fdebug-types-section).
+fn collect_members<'a>(
+    dwarf: &gimli::Dwarf<Reader<'a>>,
+    unit: &gimli::Unit<Reader<'a>>,
     offset: gimli::UnitOffset,
     prefix: &str,
     base: u64,
@@ -4266,14 +4503,14 @@ fn collect_members(
             .and_then(|v| v.udata_value())
             .or(bit_offset.map(|b| b / 8))
             .unwrap_or(0);
-        let type_ref = match m.attr_value(gimli::DW_AT_type) {
-            Some(gimli::AttributeValue::UnitRef(o)) => Some(o),
-            _ => None,
-        };
-        let (type_name, msize, kind) = match type_ref {
-            Some(o) => {
-                let (n, s) = describe_type(dwarf, unit, o, 0);
-                (n, s, scalar_kind(dwarf, unit, o, 0))
+        let type_ref = m
+            .attr_value(gimli::DW_AT_type)
+            .and_then(|v| resolve_ref(dwarf, unit, v));
+        let (type_name, msize, kind) = match &type_ref {
+            Some((other, o)) => {
+                let u = other.as_ref().unwrap_or(unit);
+                let (n, s) = describe_type(dwarf, u, *o, 0);
+                (n, s, scalar_kind(dwarf, u, *o, 0))
             }
             None => ("?".to_string(), None, None),
         };
@@ -4283,11 +4520,18 @@ fn collect_members(
             .and_then(|v| v.udata_value());
         let nested = type_ref
             .filter(|_| bit_size.is_none())
-            .and_then(|o| aggregate_of(unit, o, 0));
+            .and_then(|(other, o)| match other {
+                None => aggregate_of(dwarf, unit, o, 0),
+                Some(other) => aggregate_of(dwarf, &other, o, 0)
+                    .map(|(further, at)| (Some(further.unwrap_or(other)), at)),
+            });
+        let nested = nested
+            .as_ref()
+            .map(|(other, at)| (other.as_ref().unwrap_or(unit), *at));
         // An anonymous struct/union: C reads its fields as the outer struct's own.
         if own.is_none() {
-            if let Some(inner) = nested {
-                collect_members(dwarf, unit, inner, prefix, base + rel, depth, out)?;
+            if let Some((u, inner)) = nested {
+                collect_members(dwarf, u, inner, prefix, base + rel, depth, out)?;
                 continue;
             }
         }
@@ -4301,10 +4545,10 @@ fn collect_members(
             bit_offset: bit_offset.map(|b| b + base * 8),
             kind,
         });
-        if let (Some(inner), true) = (nested, depth > 0) {
+        if let (Some((u, inner)), true) = (nested, depth > 0) {
             collect_members(
                 dwarf,
-                unit,
+                u,
                 inner,
                 &format!("{name}."),
                 base + rel,
@@ -4316,31 +4560,41 @@ fn collect_members(
     Ok(())
 }
 
-/// The struct/union DIE a type names once typedefs and qualifiers are followed; `None` for
+/// The struct/union DIE a type names once typedefs, qualifiers and type unit stubs are
+/// followed (into other units and type units: the unit when not `unit`); `None` for
 /// scalars, pointers, arrays and declarations without members.
-fn aggregate_of(
-    unit: &gimli::Unit<Reader<'_>>,
+fn aggregate_of<'a>(
+    dwarf: &gimli::Dwarf<Reader<'a>>,
+    unit: &gimli::Unit<Reader<'a>>,
     offset: gimli::UnitOffset,
     hops: usize,
-) -> Option<gimli::UnitOffset> {
+) -> Option<(Option<gimli::Unit<Reader<'a>>>, gimli::UnitOffset)> {
+    if hops > 8 {
+        return None;
+    }
+    // Continues at `o` in `other` (or `unit`), keeping the unit the walk ends in.
+    let follow = |other: Option<gimli::Unit<Reader<'a>>>, o| match other {
+        None => aggregate_of(dwarf, unit, o, hops + 1),
+        Some(other) => aggregate_of(dwarf, &other, o, hops + 1)
+            .map(|(further, at)| (Some(further.unwrap_or(other)), at)),
+    };
+    if let Some((tu, to)) = signature_target(dwarf, unit, offset) {
+        return follow(Some(tu), to);
+    }
     let die = unit.entry(offset).ok()?;
     match die.tag() {
         gimli::DW_TAG_structure_type | gimli::DW_TAG_union_type
             if die.attr_value(gimli::DW_AT_declaration).is_none() =>
         {
-            Some(offset)
+            Some((None, offset))
         }
         gimli::DW_TAG_typedef
         | gimli::DW_TAG_const_type
         | gimli::DW_TAG_volatile_type
         | gimli::DW_TAG_restrict_type
-        | gimli::DW_TAG_atomic_type
-            if hops < 8 =>
-        {
-            match die.attr_value(gimli::DW_AT_type) {
-                Some(gimli::AttributeValue::UnitRef(o)) => aggregate_of(unit, o, hops + 1),
-                _ => None,
-            }
+        | gimli::DW_TAG_atomic_type => {
+            let (other, o) = resolve_ref(dwarf, unit, die.attr_value(gimli::DW_AT_type)?)?;
+            follow(other, o)
         }
         _ => None,
     }
@@ -4405,20 +4659,23 @@ fn resolve_ref<'a>(
 }
 
 /// The type unit with signature `sig` (in `.debug_types` for DWARF 4, `.debug_info` for
-/// DWARF 5) and the offset of its type DIE.
+/// DWARF 5) and the offset of its type DIE. Found through the [`TypeUnitIndex`] of the
+/// DWARF being read, when it is read by [`with_identified_dwarf`].
 fn type_unit<'a>(
     dwarf: &gimli::Dwarf<Reader<'a>>,
     sig: gimli::DebugTypeSignature,
 ) -> Option<(gimli::Unit<Reader<'a>>, gimli::UnitOffset)> {
-    let found = |h: &gimli::UnitHeader<Reader<'a>>| match h.type_() {
-        gimli::UnitType::Type {
-            type_signature,
-            type_offset,
-        }
-        | gimli::UnitType::SplitType {
-            type_signature,
-            type_offset,
-        } if type_signature == sig => Some(type_offset),
+    if let Some(units) = OpenDwarf::type_units(dwarf)
+        .as_ref()
+        .and_then(|index| index.units.as_ref())
+    {
+        let at = units.get(&sig.0)?;
+        let header = unit_header_at(dwarf, at.in_types, at.unit)?;
+        return Some((dwarf.unit(header).ok()?, at.type_offset));
+    }
+    // Outside `with_identified_dwarf`, or too many type units to index.
+    let found = |h: &gimli::UnitHeader<Reader<'a>>| match type_signature(h) {
+        Some((s, o)) if s == sig => Some(o),
         _ => None,
     };
     let mut types = dwarf.type_units();
@@ -5222,7 +5479,6 @@ struct IndexedDefinition {
 /// declaration-only class (clang's limited debug info) finds its definitions without
 /// walking every unit on each `force_return`.
 struct DefinitionIndex {
-    file: DwarfFileId,
     /// Sorted by scope hash, in unit order within one hash; at most [`INDEX_BUCKET`] per
     /// hash. `None` when the file has more than [`MAX_INDEXED_DEFINITIONS`].
     definitions: Option<Vec<IndexedDefinition>>,
@@ -5236,11 +5492,10 @@ const MAX_INDEXED_DEFINITIONS: usize = 1 << 20;
 /// Most files whose index is kept; the least recently used goes first.
 const MAX_INDEXED_FILES: usize = 4;
 
-static DEFINITION_INDEXES: std::sync::LazyLock<Mutex<Vec<Arc<DefinitionIndex>>>> =
-    std::sync::LazyLock::new(Default::default);
+static DEFINITION_INDEXES: FileCache<DefinitionIndex> = FileCache::new();
 
 impl DefinitionIndex {
-    fn build(file: DwarfFileId, dwarf: &gimli::Dwarf<Reader<'_>>) -> Self {
+    fn build(dwarf: &gimli::Dwarf<Reader<'_>>) -> Self {
         let mut all: Vec<IndexedDefinition> = Vec::new();
         let mut headers = dwarf.units();
         let mut type_headers = dwarf.type_units();
@@ -5282,10 +5537,7 @@ impl DefinitionIndex {
                     scope = scope_step_hash(parent, e.tag(), &name);
                     if class && !name.is_empty() {
                         if all.len() >= MAX_INDEXED_DEFINITIONS {
-                            return Self {
-                                file,
-                                definitions: None,
-                            };
+                            return Self { definitions: None };
                         }
                         all.push(IndexedDefinition {
                             scope,
@@ -5312,30 +5564,13 @@ impl DefinitionIndex {
         }
         definitions.shrink_to_fit();
         Self {
-            file,
             definitions: Some(definitions),
         }
     }
 
     /// The index of the file `file`, built from `dwarf` (its DWARF) when not cached.
     fn of(file: &DwarfFileId, dwarf: &gimli::Dwarf<Reader<'_>>) -> Arc<Self> {
-        {
-            let mut indexes = lock(&DEFINITION_INDEXES);
-            if let Some(i) = indexes.iter().position(|x| x.file == *file) {
-                let index = indexes.remove(i);
-                indexes.push(index.clone());
-                return index;
-            }
-        }
-        let built = Arc::new(Self::build(file.clone(), dwarf));
-        let mut indexes = lock(&DEFINITION_INDEXES);
-        // A rebuilt or replaced binary at the same path makes its old index useless.
-        indexes.retain(|x| x.file.path != file.path);
-        while indexes.len() >= MAX_INDEXED_FILES {
-            indexes.remove(0);
-        }
-        indexes.push(built.clone());
-        built
+        DEFINITION_INDEXES.get_or_build(file, || Self::build(dwarf))
     }
 
     /// What [`walk_definitions`] finds, read through the index: each candidate is checked
@@ -5392,22 +5627,227 @@ fn unit_at<'a>(
     in_types: bool,
     offset: usize,
 ) -> Option<gimli::Unit<Reader<'a>>> {
-    let header = if in_types {
-        let mut headers = dwarf.type_units();
-        loop {
-            match headers.next() {
-                Ok(Some(h)) if h.offset().0 == offset => break h,
-                Ok(Some(_)) => continue,
-                _ => return None,
+    dwarf.unit(unit_header_at(dwarf, in_types, offset)?).ok()
+}
+
+/// The header of the unit at `offset` of `.debug_types` (`in_types`) or `.debug_info`.
+fn unit_header_at<'a>(
+    dwarf: &gimli::Dwarf<Reader<'a>>,
+    in_types: bool,
+    offset: usize,
+) -> Option<gimli::UnitHeader<Reader<'a>>> {
+    if !in_types {
+        return dwarf.unit_header(gimli::DebugInfoOffset(offset)).ok();
+    }
+    // gimli reads `.debug_types` headers only in order: read this one from a section that
+    // starts at it, then give it back its offset in the real section.
+    let mut rest = *gimli::Section::reader(&dwarf.debug_types);
+    gimli::Reader::skip(&mut rest, offset).ok()?;
+    let h = gimli::DebugTypes::from(rest).units().next().ok()??;
+    let entries = h.range_from(h.root_offset()..).ok()?;
+    Some(gimli::UnitHeader::new(
+        h.encoding(),
+        h.unit_length(),
+        h.type_(),
+        h.debug_abbrev_offset(),
+        gimli::SectionId::DebugTypes,
+        gimli::UnitSectionOffset(offset),
+        entries,
+    ))
+}
+
+/// What is derived from the DWARF of a few files and kept between calls, by file
+/// identity: the least recently used file goes first, and a file rebuilt or replaced at
+/// the same path drops what was derived from the old one.
+struct FileCache<T> {
+    entries: Mutex<Vec<(DwarfFileId, Arc<T>)>>,
+    /// Entries dropped to make room, so a test can tell a rebuild after one from a miss.
+    evictions: AtomicUsize,
+}
+
+impl<T> FileCache<T> {
+    const fn new() -> Self {
+        Self {
+            entries: Mutex::new(Vec::new()),
+            evictions: AtomicUsize::new(0),
+        }
+    }
+
+    /// What is kept for `file`, made by `build` (from that file's bytes) when missing.
+    fn get_or_build(&self, file: &DwarfFileId, build: impl FnOnce() -> T) -> Arc<T> {
+        {
+            let mut entries = lock(&self.entries);
+            if let Some(i) = entries.iter().position(|(f, _)| f == file) {
+                let entry = entries.remove(i);
+                let kept = entry.1.clone();
+                entries.push(entry);
+                return kept;
             }
         }
-    } else {
-        dwarf
-            .debug_info
-            .header_from_offset(gimli::DebugInfoOffset(offset))
-            .ok()?
-    };
-    dwarf.unit(header).ok()
+        let built = Arc::new(build());
+        let mut entries = lock(&self.entries);
+        entries.retain(|(f, _)| f.path != file.path);
+        while entries.len() >= MAX_INDEXED_FILES {
+            entries.remove(0);
+            self.evictions.fetch_add(1, Ordering::Relaxed);
+        }
+        entries.push((file.clone(), built.clone()));
+        built
+    }
+
+    #[cfg(test)]
+    fn of_path(&self, path: &str) -> Vec<(DwarfFileId, Arc<T>)> {
+        lock(&self.entries)
+            .iter()
+            .filter(|(f, _)| f.path == path)
+            .cloned()
+            .collect()
+    }
+}
+
+/// Where one type unit is: its unit (offset in `.debug_types` when `in_types`, else
+/// `.debug_info`) and the offset of its type DIE in that unit.
+#[derive(Debug, Clone, Copy)]
+struct TypeUnitAt {
+    in_types: bool,
+    unit: usize,
+    type_offset: gimli::UnitOffset,
+}
+
+/// The type units of one file by signature, so each `DW_FORM_ref_sig8` or
+/// `DW_AT_signature` reference finds its unit without reading every unit header (#629).
+struct TypeUnitIndex {
+    /// The first unit with each signature, in the order [`type_unit`] reads the headers.
+    /// `None` when the file has more than [`MAX_INDEXED_TYPE_UNITS`].
+    units: Option<HashMap<u64, TypeUnitAt>>,
+}
+
+/// Most type units one index holds (about 40 bytes each).
+const MAX_INDEXED_TYPE_UNITS: usize = 1 << 20;
+
+static TYPE_UNIT_INDEXES: FileCache<TypeUnitIndex> = FileCache::new();
+
+/// The signature and type DIE offset of a type unit header.
+fn type_signature(
+    h: &gimli::UnitHeader<Reader<'_>>,
+) -> Option<(gimli::DebugTypeSignature, gimli::UnitOffset)> {
+    match h.type_() {
+        gimli::UnitType::Type {
+            type_signature,
+            type_offset,
+        }
+        | gimli::UnitType::SplitType {
+            type_signature,
+            type_offset,
+        } => Some((type_signature, type_offset)),
+        _ => None,
+    }
+}
+
+impl TypeUnitIndex {
+    /// Reads every unit header once: `.debug_types` (DWARF 4), then `.debug_info`
+    /// (DWARF 5 type units), as [`type_unit`] searches them.
+    fn build(dwarf: &gimli::Dwarf<Reader<'_>>) -> Self {
+        let mut units = HashMap::new();
+        let mut add = |h: &gimli::UnitHeader<Reader<'_>>, in_types: bool| {
+            let Some((sig, type_offset)) = type_signature(h) else {
+                return true;
+            };
+            if units.len() >= MAX_INDEXED_TYPE_UNITS {
+                return false;
+            }
+            units.entry(sig.0).or_insert(TypeUnitAt {
+                in_types,
+                unit: h.offset().0,
+                type_offset,
+            });
+            true
+        };
+        let mut types = dwarf.type_units();
+        while let Ok(Some(h)) = types.next() {
+            if !add(&h, true) {
+                return Self { units: None };
+            }
+        }
+        let mut infos = dwarf.units();
+        while let Ok(Some(h)) = infos.next() {
+            if !add(&h, false) {
+                return Self { units: None };
+            }
+        }
+        Self { units: Some(units) }
+    }
+}
+
+/// A DWARF that [`with_identified_dwarf`] is running a lookup over on this thread, so the
+/// type unit references followed deep inside the lookup share one [`TypeUnitIndex`] (the
+/// file's cached one when its bytes have a known identity) without every function on the
+/// way passing it down.
+struct OpenDwarf {
+    /// Address of the `gimli::Dwarf`, which stays put while the lookup runs.
+    at: usize,
+    file: Option<DwarfFileId>,
+    type_units: Option<Arc<TypeUnitIndex>>,
+}
+
+thread_local! {
+    static OPEN_DWARF: std::cell::RefCell<Vec<OpenDwarf>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// Ends an [`OpenDwarf`] when the lookup returns or unwinds.
+struct OpenDwarfGuard;
+
+impl Drop for OpenDwarfGuard {
+    fn drop(&mut self) {
+        OPEN_DWARF.with_borrow_mut(|open| {
+            open.pop();
+        });
+    }
+}
+
+impl OpenDwarf {
+    fn address(dwarf: &gimli::Dwarf<Reader<'_>>) -> usize {
+        std::ptr::from_ref(dwarf).cast::<()>() as usize
+    }
+
+    #[must_use]
+    fn enter(dwarf: &gimli::Dwarf<Reader<'_>>, file: Option<&DwarfFileId>) -> OpenDwarfGuard {
+        OPEN_DWARF.with_borrow_mut(|open| {
+            open.push(OpenDwarf {
+                at: Self::address(dwarf),
+                file: file.cloned(),
+                type_units: None,
+            });
+        });
+        OpenDwarfGuard
+    }
+
+    /// The [`TypeUnitIndex`] of `dwarf` when a lookup over it is running on this thread,
+    /// built on first use; `None` outside one.
+    fn type_units(dwarf: &gimli::Dwarf<Reader<'_>>) -> Option<Arc<TypeUnitIndex>> {
+        let at = Self::address(dwarf);
+        let known = OPEN_DWARF.with_borrow(|open| {
+            let o = open.iter().rev().find(|o| o.at == at)?;
+            Some(match &o.type_units {
+                Some(index) => Ok(index.clone()),
+                None => Err(o.file.clone()),
+            })
+        })?;
+        let index = match known {
+            Ok(index) => return Some(index),
+            Err(Some(file)) => {
+                TYPE_UNIT_INDEXES.get_or_build(&file, || TypeUnitIndex::build(dwarf))
+            }
+            Err(None) => Arc::new(TypeUnitIndex::build(dwarf)),
+        };
+        OPEN_DWARF.with_borrow_mut(|open| {
+            if let Some(o) = open.iter_mut().rev().find(|o| o.at == at) {
+                o.type_units = Some(index.clone());
+            }
+        });
+        Some(index)
+    }
 }
 
 /// Finds the definitions of a declaration-only class by scope path for one
