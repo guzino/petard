@@ -1,0 +1,663 @@
+// Copyright 2026 Guzino (https://github.com/guzino)
+// SPDX-License-Identifier: Apache-2.0
+
+//! `launch` options, sanitizers, runtime detection, ASLR and compressed DWARF.
+
+use super::*;
+
+const ASAN_LEAK_FIXTURE: &str = r#"#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+void *keep;
+int main(void) {
+    keep = malloc(64);
+    memset(keep, 1, 64);
+    keep = 0; /* leaked */
+    printf("done\n");
+    return 0;
+}
+"#;
+
+/// Launch `/bin/sh` printing the sanitizer variables the target sees, run it to exit.
+async fn sanitizer_env_seen(state: &Arc<Mutex<AppState>>, env: Value) -> (Value, String) {
+    let launched = tool(
+        state,
+        "launch",
+        json!({
+            "binary": "/bin/sh",
+            "args": ["-c", "echo \"$ASAN_OPTIONS|$LSAN_OPTIONS\""],
+            "env": env,
+        }),
+    )
+    .await;
+    let exit = cont_to_exit(state).await;
+    assert_eq!(exit["stop_reason"]["kind"], "exited", "{exit}");
+    let out = tool(state, "read_output", json!({})).await;
+    let seen = text(&out["stdout"]["text"]).trim_end();
+    (launched, seen.to_string())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn asan_target_runs_to_exit_under_launch() {
+    let _serial = crate::tracer::TEST_SERIAL.lock().await;
+    let base = scratch("debug-asan");
+    let workspace = base.join("workspace");
+    let root = workspace.join("projects").join("p1");
+    std::fs::create_dir_all(&root).unwrap();
+    let state = Arc::new(Mutex::new(AppState::new(workspace, base.join("review"))));
+    {
+        let mut app = state.lock().await;
+        let AppState {
+            session, review, ..
+        } = &mut *app;
+        review
+            .register_session("p1", &root, None, &session.ir)
+            .expect("review session");
+    }
+    // Clear what the test process inherited so the defaults are deterministic.
+    let clear = json!({ "ASAN_OPTIONS": "", "LSAN_OPTIONS": "" });
+
+    // #473: the target sees detect_leaks=0, merged with the caller's options.
+    let (launched, seen) = sanitizer_env_seen(&state, clear.clone()).await;
+    assert_eq!(seen, "detect_leaks=0|detect_leaks=0");
+    assert_eq!(launched["env_defaults"]["ASAN_OPTIONS"], "detect_leaks=0");
+    assert!(launched.get("warnings").is_none(), "{launched}");
+    let (_, seen) = sanitizer_env_seen(
+        &state,
+        json!({ "ASAN_OPTIONS": "abort_on_error=1", "LSAN_OPTIONS": "" }),
+    )
+    .await;
+    assert_eq!(seen, "abort_on_error=1:detect_leaks=0|detect_leaks=0");
+    let (launched, seen) = sanitizer_env_seen(
+        &state,
+        json!({ "ASAN_OPTIONS": "detect_leaks=1", "LSAN_OPTIONS": "" }),
+    )
+    .await;
+    assert_eq!(seen, "detect_leaks=1|");
+    assert_eq!(launched["env_defaults"], json!({}));
+    assert!(
+        text(&launched["warnings"][0]).contains("LeakSanitizer fails under ptrace"),
+        "{launched}"
+    );
+
+    std::fs::write(root.join("leak.c"), ASAN_LEAK_FIXTURE).unwrap();
+    // -no-pie: GCC 12's libasan crashes or spins at startup in about 1 of 10 PIE runs on
+    // kernels with 32-bit mmap ASLR (WSL2 6.6), with or without a tracer. A fixed
+    // executable base avoids that, so the test checks the LSan trap and nothing else.
+    let built = std::process::Command::new("gcc")
+        .args([
+            "-fsanitize=address",
+            "-g",
+            "-no-pie",
+            "-o",
+            "leak",
+            "leak.c",
+        ])
+        .current_dir(&root)
+        .output()
+        .expect("gcc available (run in the Docker test container)");
+    if !built.status.success() {
+        eprintln!(
+            "skipping ASan part: -fsanitize=address does not link here: {}",
+            String::from_utf8_lossy(&built.stderr)
+        );
+        return;
+    }
+    let launched = tool(&state, "launch", json!({ "binary": "leak", "env": clear })).await;
+    assert_eq!(launched["env_defaults"]["ASAN_OPTIONS"], "detect_leaks=0");
+    let exit = cont_to_exit(&state).await;
+    let reason = &exit["stop_reason"];
+    assert_eq!(reason["kind"], "exited", "{exit}");
+    assert_eq!(reason["exit_code"], 0, "{exit}");
+    let out = tool(&state, "read_output", json!({})).await;
+    assert_eq!(out["stdout"]["text"], "done\n", "{out}");
+    assert!(!out.to_string().contains("LeakSanitizer"), "{out}");
+    // The defaults stay on the IR process node as evidence.
+    let app = state.lock().await;
+    let pid = launched["pid"].as_i64().unwrap().to_string();
+    let node = app
+        .session
+        .ir
+        .nodes
+        .values()
+        .find(|n| n.props.get("pid").map(|p| p.to_string()) == Some(pid.clone()))
+        .expect("process node");
+    assert_eq!(
+        node.props["env_defaults"]["ASAN_OPTIONS"], "detect_leaks=0",
+        "{:?}",
+        node.props
+    );
+}
+
+/// Go runtime markers defined through `__asm__` labels, with a Go string header for
+/// `runtime.buildVersion`.
+const GO_FIXTURE: &str = r#"#include <stdio.h>
+void go_main(void) __asm__("runtime.main");
+void go_main(void) {}
+void go_exit(void) __asm__("runtime.goexit");
+void go_exit(void) {}
+struct gostring { const char *p; long n; };
+struct gostring build_version __asm__("runtime.buildVersion") = {"go1.22.4", 8};
+int main(void) {
+    go_main();
+    go_exit();
+    printf("%s\n", build_version.p);
+    return 0;
+}
+"#;
+
+const LUA_FIXTURE: &str = r#"void lua_newstate(void) {}
+int main(void) {
+    lua_newstate();
+    return 0;
+}
+"#;
+
+const LUAJIT_FIXTURE: &str = r#"void lua_newstate(void) {}
+void luaJIT_setmode(void) {}
+int main(void) {
+    lua_newstate();
+    luaJIT_setmode();
+    return 0;
+}
+"#;
+
+/// Build `src`, stop at `main` (relocations applied) and return `runtime_info`.
+async fn runtime_info_of(name: &str, src: &str) -> Value {
+    let (state, _root) = pthread_state(name, "rt", src).await;
+    tool(&state, "launch", json!({ "binary": "rt" })).await;
+    tool(&state, "set_breakpoint", json!({ "addr": "main" })).await;
+    let stop = tool(&state, "continue", json!({})).await;
+    assert_eq!(stop["stop_reason"]["kind"], "breakpoint", "{stop}");
+    tool(&state, "runtime_info", json!({})).await
+}
+
+fn hints(info: &Value) -> Vec<&str> {
+    info["hints"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|h| h.as_str())
+        .collect()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn runtime_info_detects_go_lua_and_luajit_from_symbols() {
+    let _serial = crate::tracer::TEST_SERIAL.lock().await;
+    let go = runtime_info_of("rt-go", GO_FIXTURE).await;
+    assert!(hints(&go).contains(&"go"), "{go}");
+    assert!(!hints(&go).contains(&"native_or_unknown"), "{go}");
+    assert_eq!(
+        go["evidence"]["go"],
+        "symbols runtime.main and runtime.goexit"
+    );
+    assert_eq!(go["go_version"], "go1.22.4", "{go}");
+
+    let lua = runtime_info_of("rt-lua", LUA_FIXTURE).await;
+    assert!(hints(&lua).contains(&"lua"), "{lua}");
+    assert!(!hints(&lua).contains(&"luajit"), "{lua}");
+    assert_eq!(lua["evidence"]["lua"], "symbol lua_newstate");
+    assert!(lua.get("go_version").is_none(), "{lua}");
+
+    let luajit = runtime_info_of("rt-luajit", LUAJIT_FIXTURE).await;
+    assert!(hints(&luajit).contains(&"luajit"), "{luajit}");
+    assert!(!hints(&luajit).contains(&"lua"), "{luajit}");
+    assert_eq!(luajit["evidence"]["luajit"], "symbol luaJIT_setmode");
+
+    let plain = runtime_info_of("rt-plain", FIXTURE).await;
+    assert_eq!(hints(&plain), ["native_or_unknown"], "{plain}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn go_binary_launches_and_is_detected() {
+    let has_go = std::process::Command::new("go")
+        .arg("version")
+        .output()
+        .is_ok_and(|o| o.status.success());
+    if !has_go {
+        eprintln!("skip: go not on PATH (image built with PETARD_GO=0)");
+        return;
+    }
+    let _serial = crate::tracer::TEST_SERIAL.lock().await;
+    let base = scratch("debug-go-binary");
+    let workspace = base.join("workspace");
+    let root = workspace.join("projects").join("p1");
+    std::fs::create_dir_all(&root).unwrap();
+    std::fs::write(
+        root.join("go.mod"),
+        "module example.com/gofixture\n\ngo 1.22\n",
+    )
+    .unwrap();
+    std::fs::write(root.join("main.go"), GO_FIXTURE_MAIN).unwrap();
+    // The `go-stable` profile's flags; `-s -w` strips the symbol table and DWARF.
+    let go_build = |out: &str, ldflags: &str| {
+        let built = std::process::Command::new("go")
+            .args(["build", "-gcflags=all=-N -l", ldflags, "-o", out, "."])
+            .current_dir(&root)
+            .env("GOCACHE", workspace.join(".gocache"))
+            .env("GOPATH", workspace.join(".go"))
+            .env("GOTOOLCHAIN", "local")
+            .env("GOPROXY", "off")
+            .output()
+            .unwrap();
+        assert!(
+            built.status.success(),
+            "go build: {}",
+            String::from_utf8_lossy(&built.stderr)
+        );
+    };
+    go_build("gofixture", "-ldflags=");
+    go_build("gofixture-stripped", "-ldflags=-s -w");
+    let go_version = String::from_utf8(
+        std::process::Command::new("go")
+            .args(["env", "GOVERSION"])
+            .output()
+            .unwrap()
+            .stdout,
+    )
+    .unwrap();
+    let state = registered_state(&base, &root).await;
+
+    tool(&state, "launch", json!({ "binary": "gofixture" })).await;
+    tool(&state, "set_breakpoint", json!({ "addr": "main.main" })).await;
+    let stop = tool(&state, "continue", json!({ "timeout_ms": 20000 })).await;
+    assert_eq!(stop["stop_reason"]["kind"], "breakpoint", "{stop}");
+
+    let info = tool(&state, "runtime_info", json!({})).await;
+    assert_eq!(hints(&info), ["go"], "{info}");
+    assert_eq!(
+        info["evidence"]["go"], "symbols runtime.main and runtime.goexit.abi0",
+        "{info}"
+    );
+    assert_eq!(info["go_version"], go_version.trim(), "{info}");
+
+    // Goroutines, timers and the os/exec child all run under ptrace and seccomp, up to
+    // the stop at process exit (#529) and on to the reaped exit, with the breakpoint
+    // still armed (#581).
+    let (hits, exit) = breakpoints_to_exit(&state).await;
+    assert!(hits.is_empty(), "{hits:?}");
+    assert_eq!(exit["stop_reason"]["kind"], "exited", "{exit}");
+    assert_eq!(exit["stop_reason"]["exit_code"], 0, "{exit}");
+    let out = tool(&state, "read_output", json!({})).await;
+    assert_eq!(out["stdout"]["text"], "squares [0 1 4 9]\n", "{out}");
+
+    // Go calls exit_group from any thread, often not the leader, which then ends first
+    // (#570): the exit stop is located from the exiting thread, and the armed int3 is
+    // rewritten through a thread that still has the memory.
+    for run in 0..20 {
+        tool(&state, "launch", json!({ "binary": "gofixture" })).await;
+        tool(&state, "set_breakpoint", json!({ "addr": "main.main" })).await;
+        let stop = tool(&state, "continue", json!({ "timeout_ms": 20000 })).await;
+        assert_eq!(
+            stop["stop_reason"]["kind"], "breakpoint",
+            "run {run}: {stop}"
+        );
+        let exiting = cont(&state).await;
+        assert_eq!(
+            exiting["stop_reason"]["kind"], "exiting",
+            "run {run}: {exiting}"
+        );
+        assert!(
+            exiting["stop_reason"]["location"].is_string(),
+            "run {run}: {exiting}"
+        );
+        let exit = cont(&state).await;
+        assert_eq!(exit["stop_reason"]["kind"], "exited", "run {run}: {exit}");
+        assert_eq!(exit["stop_reason"]["exit_code"], 0, "run {run}: {exit}");
+    }
+
+    tool(&state, "launch", json!({ "binary": "gofixture-stripped" })).await;
+    let info = tool(&state, "runtime_info", json!({})).await;
+    assert_eq!(hints(&info), ["go"], "{info}");
+    assert_eq!(info["evidence"]["go"], "section .go.buildinfo", "{info}");
+    assert_eq!(info["go_version"], go_version.trim(), "{info}");
+    let (_, exit) = breakpoints_to_exit(&state).await;
+    assert_eq!(exit["stop_reason"]["kind"], "exited", "{exit}");
+    assert_eq!(exit["stop_reason"]["exit_code"], 0, "{exit}");
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+const ASLR_FIXTURE: &str = r#"#include <stdlib.h>
+#include <stdio.h>
+__attribute__((noinline)) void ready(void *p) { printf("%p\n", p); }
+int main(void) {
+    void *p = malloc(64);
+    ready(p);
+    free(p);
+    return 0;
+}
+"#;
+
+/// Start address of the first mapping whose path satisfies `pick`.
+fn map_base(maps: &Value, pick: impl Fn(&str) -> bool) -> Option<u64> {
+    maps["maps"]
+        .as_array()?
+        .iter()
+        .find(|m| pick(text(&m["path"])))
+        .and_then(|m| m["start"].as_u64())
+}
+
+/// Launch the ASLR fixture, stop at `ready` (or at `ready_addr` when given) and
+/// return the launch result, the bases of binary/heap/libc/stack and `ready`'s address.
+async fn aslr_run(
+    state: &Arc<Mutex<AppState>>,
+    aslr: bool,
+    ready_addr: Option<u64>,
+) -> (Value, [Option<u64>; 4], u64) {
+    let launched = tool(state, "launch", json!({ "binary": "aslr", "aslr": aslr })).await;
+    let pid = launched["pid"].as_i64().unwrap();
+    let persona = std::fs::read_to_string(format!("/proc/{pid}/personality")).unwrap();
+    let want = if aslr { "00000000" } else { "00040000" };
+    assert_eq!(persona.trim(), want, "{launched}");
+    let addr = match ready_addr {
+        Some(a) => json!(a),
+        None => json!("ready"),
+    };
+    let bp = tool(state, "set_breakpoint", json!({ "addr": addr })).await;
+    let stop = cont(state).await;
+    assert_eq!(stop["stop_reason"]["kind"], "breakpoint", "{stop}");
+    assert_eq!(stop["stop_reason"]["breakpoint_id"], bp["id"], "{stop}");
+    let maps = tool(state, "maps", json!({})).await;
+    let bases = [
+        map_base(&maps, |p| p.ends_with("/aslr")),
+        map_base(&maps, |p| p == "[heap]"),
+        map_base(&maps, |p| p.contains("/libc.so") || p.contains("/libc-")),
+        map_base(&maps, |p| p == "[stack]"),
+    ];
+    assert!(bases.iter().all(Option::is_some), "{maps}");
+    tool(state, "reset", json!({})).await;
+    (launched, bases, bp["addr"].as_u64().unwrap())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn launch_without_aslr_gives_stable_addresses() {
+    let _serial = crate::tracer::TEST_SERIAL.lock().await;
+    let (state, _root) = pthread_state("aslr", "aslr", ASLR_FIXTURE).await;
+
+    let (first, bases, ready) = aslr_run(&state, false, None).await;
+    assert_eq!(first["aslr_disabled"], true, "{first}");
+    assert_eq!(first["personality"], "0x40000", "{first}");
+    assert!(first.get("aslr_error").is_none(), "{first}");
+    assert_eq!(text(&first["auxv_random"]).len(), 32, "{first}");
+    assert_eq!(text(&first["env_digest"]).len(), 64, "{first}");
+    // Run 2 takes run 1's numeric breakpoint address without re-resolving `ready`.
+    let (second, again, _) = aslr_run(&state, false, Some(ready)).await;
+    assert_eq!(
+        bases, again,
+        "binary, heap, libc, stack bases with ASLR off"
+    );
+    assert_eq!(first["env_digest"], second["env_digest"]);
+    {
+        let app = state.lock().await;
+        let pid = second["pid"].to_string();
+        let node = app
+            .session
+            .ir
+            .nodes
+            .values()
+            .find(|n| n.props.get("pid").map(|p| p.to_string()) == Some(pid.clone()))
+            .expect("process node");
+        assert_eq!(node.props["aslr_disabled"], true, "{:?}", node.props);
+    }
+
+    let mut on = Vec::new();
+    for _ in 0..3 {
+        let (launched, bases, _) = aslr_run(&state, true, None).await;
+        assert_eq!(launched["aslr_disabled"], false, "{launched}");
+        assert!(launched.get("aslr_error").is_none(), "{launched}");
+        on.push(bases);
+    }
+    let full_randomization = std::fs::read_to_string("/proc/sys/kernel/randomize_va_space")
+        .is_ok_and(|v| v.trim() == "2");
+    if full_randomization {
+        for (i, name) in ["binary", "heap", "libc", "stack"].iter().enumerate() {
+            let distinct: std::collections::HashSet<_> = on.iter().map(|b| b[i]).collect();
+            assert!(
+                distinct.len() > 1,
+                "{name} base did not move with ASLR on: {on:?}"
+            );
+        }
+    }
+}
+
+/// Runs `cmd args` in `dir`; false when it fails (a toolchain without that option).
+fn try_run(dir: &Path, cmd: &str, args: &[&str]) -> bool {
+    std::process::Command::new(cmd)
+        .args(args)
+        .current_dir(dir)
+        .status()
+        .unwrap_or_else(|e| panic!("{cmd}: {e}"))
+        .success()
+}
+
+/// How `bin`'s `.debug_info` is stored: (section name, compression format).
+fn debug_info_storage(bin: &Path) -> (String, object::CompressionFormat) {
+    use object::{Object, ObjectSection};
+    let data = std::fs::read(bin).unwrap();
+    let file = object::File::parse(&*data).unwrap();
+    let section = file.section_by_name(".debug_info").expect(".debug_info");
+    let format = section.compressed_file_range().unwrap().format;
+    (section.name().unwrap().to_string(), format)
+}
+
+/// A session over `base/workspace` with its own review store, so no breakpoint or target
+/// carries over from an earlier launch.
+fn fresh_state(base: &Path, name: &str) -> Arc<Mutex<AppState>> {
+    let review = base.join(format!("review-{name}"));
+    Arc::new(Mutex::new(AppState::new(base.join("workspace"), review)))
+}
+
+/// Launches `bin`, stops in `leaf` and returns what the DWARF tools say there: the
+/// `lookup_symbol fixture.c:N` result, the `frame_locals` note and the `type_layout` error.
+async fn dwarf_report(base: &Path, root: &Path, bin: &str) -> (Value, String, String) {
+    let state = &fresh_state(base, bin);
+    let cwd = root.display().to_string();
+    tool(state, "launch", json!({ "binary": bin, "cwd": cwd })).await;
+    let at = format!("fixture.c:{LEAF_LINE}");
+    let lookup = tool(state, "lookup_symbol", json!({ "query": at })).await;
+    tool(state, "set_breakpoint", json!({ "addr": "leaf" })).await;
+    let stop = cont(state).await;
+    assert_eq!(stop["stop_reason"]["kind"], "breakpoint", "{bin}: {stop}");
+    let locals = tool(state, "frame_locals", json!({})).await;
+    assert_eq!(locals["vars"], json!([]), "{bin}: {locals}");
+    let layout = call_tool("type_layout", json!({ "type": "pair" }), state).await;
+    let layout = format!("{:#}", layout.expect_err("no type_layout without DWARF"));
+    tool(state, "stop", json!({})).await;
+    (lookup, text(&locals["note"]).to_string(), layout)
+}
+
+/// What the agent sees of the fixture's DWARF, without runtime addresses: `fixture.c:N`,
+/// the backtrace at that line, the locals of leaf and main, and `struct pair`.
+async fn dwarf_view(base: &Path, root: &Path, bin: &str) -> Value {
+    let state = &fresh_state(base, bin);
+    let cwd = root.display().to_string();
+    tool(state, "launch", json!({ "binary": bin, "cwd": cwd })).await;
+    let at = format!("fixture.c:{LEAF_LINE}");
+    let found = tool(state, "lookup_symbol", json!({ "query": at })).await;
+    let loc = &found["location"];
+    tool(state, "set_breakpoint", json!({ "addr": at })).await;
+    let stop = cont(state).await;
+    assert_eq!(stop["stop_reason"]["kind"], "breakpoint", "{bin}: {stop}");
+    let bt = tool(state, "backtrace", json!({ "detail": true })).await;
+    let frames: Vec<&Value> = bt["frames"].as_array().unwrap()[..3]
+        .iter()
+        .map(|f| &f["label"])
+        .collect();
+    let rows = |out: &Value, keys: &[&str]| -> Vec<Value> {
+        let rows = out["vars"].as_array().or(out["members"].as_array());
+        let rows = rows.unwrap_or_else(|| panic!("{bin}: {out}"));
+        let row = |r: &Value| keys.iter().map(|k| r[*k].clone()).collect::<Value>();
+        rows.iter().map(row).collect()
+    };
+    let leaf = tool(state, "frame_locals", json!({ "detail": true })).await;
+    let main = tool(state, "frame_locals", json!({ "frame": 2, "detail": true })).await;
+    let pair = tool(
+        state,
+        "type_layout",
+        json!({ "type": "pair", "addr": "g_pair", "detail": true }),
+    )
+    .await;
+    tool(state, "stop", json!({})).await;
+    json!({
+        "lookup": [loc["symbol"], loc["offset"], loc["line"]],
+        "frames": frames,
+        // leaf's `p` points into the stack, which moves between runs: no values.
+        "leaf": [leaf["function"], rows(&leaf, &["name", "type", "role"])],
+        "main": [main["function"], rows(&main, &["name", "type", "role", "value"])],
+        "pair": [pair["size"], rows(&pair, &["name", "offset", "type", "value"])],
+    })
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn compressed_dwarf_reads_like_plain_dwarf() {
+    // #432: SHF_COMPRESSED (zlib, zstd) and GNU .zdebug_* DWARF give the same lines,
+    // locals and types as plain DWARF; a binary without DWARF says so.
+    use object::CompressionFormat::{None as Plain, Zlib, Zstandard};
+    let _serial = crate::tracer::TEST_SERIAL.lock().await;
+    let base = scratch("debug-compressed-dwarf");
+    let workspace = base.join("workspace");
+    let root = workspace.join("projects").join("p1");
+    std::fs::create_dir_all(&root).unwrap();
+    build_fixture(&root);
+    let gcc = |out: &str, gz: &str| {
+        let args = [
+            "-O0",
+            "-g",
+            gz,
+            "-fno-omit-frame-pointer",
+            "-o",
+            out,
+            "fixture.c",
+        ];
+        try_run(&root, "gcc", &args)
+    };
+    let objcopy = |mode: &str, out: &str| try_run(&root, "objcopy", &[mode, "fixture", out]);
+    let mut variants = vec![("fixture", ".debug_info", Plain)];
+    assert!(gcc("gz_zlib", "-gz=zlib"), "gcc -gz=zlib");
+    variants.push(("gz_zlib", ".debug_info", Zlib));
+    assert!(objcopy("--compress-debug-sections", "objcopy_zlib"));
+    variants.push(("objcopy_zlib", ".debug_info", Zlib));
+    if gcc("gz_zstd", "-gz=zstd") {
+        variants.push(("gz_zstd", ".debug_info", Zstandard));
+    } else {
+        eprintln!("skipping gcc -gz=zstd: this gcc cannot write zstd DWARF");
+    }
+    if objcopy("--compress-debug-sections=zstd", "objcopy_zstd") {
+        variants.push(("objcopy_zstd", ".debug_info", Zstandard));
+    } else {
+        eprintln!("skipping objcopy zstd: this objcopy cannot write zstd DWARF");
+    }
+    if objcopy("--compress-debug-sections=zlib-gnu", "zdebug") {
+        variants.push(("zdebug", ".zdebug_info", Zlib));
+    } else {
+        eprintln!("skipping .zdebug_*: this objcopy cannot write zlib-gnu");
+    }
+
+    let plain = dwarf_view(&base, &root, "fixture").await;
+    assert_eq!(plain["lookup"][0], "leaf", "{plain}");
+    assert_eq!(plain["lookup"][2], LEAF_LINE, "{plain}");
+    assert_eq!(
+        plain["main"][1][0],
+        json!(["x", "int", "local", "41"]),
+        "{plain}"
+    );
+    assert_eq!(plain["pair"][0], 24, "{plain}");
+    for (bin, section, format) in &variants {
+        assert_eq!(
+            debug_info_storage(&root.join(bin)),
+            (section.to_string(), *format),
+            "{bin}"
+        );
+        let view = dwarf_view(&base, &root, bin).await;
+        assert_eq!(view, plain, "{bin} reads like plain DWARF");
+    }
+
+    // A file:line that resolves nowhere says why instead of returning a bare empty search.
+    let cwd = root.display().to_string();
+    let state = fresh_state(&base, "missing-line");
+    tool(&state, "launch", json!({ "binary": "gz_zlib", "cwd": cwd })).await;
+    let missing = tool(
+        &state,
+        "lookup_symbol",
+        json!({ "query": "nosuchfile.c:3" }),
+    )
+    .await;
+    assert_eq!(missing["matches"], json!([]), "{missing}");
+    let note = text(&missing["note"]);
+    assert!(note.starts_with("no code for nosuchfile.c:3"), "{missing}");
+    tool(&state, "stop", json!({})).await;
+
+    // Without usable DWARF every DWARF tool names the cause.
+    assert!(objcopy("--strip-debug", "stripped"));
+    let (lookup, locals, layout) = dwarf_report(&base, &root, "stripped").await;
+    let why = "no .debug_line section (stripped or built without -g)";
+    let note = text(&lookup["note"]);
+    assert!(note.contains(&format!("/p1/stripped: {why}")), "{lookup}");
+    // Libraries without DWARF are counted, not listed.
+    assert!(note.ends_with("libraries without DWARF"), "{lookup}");
+    assert!(!note.contains("libc"), "{lookup}");
+    let why = "has no DWARF: no .debug_info section (stripped or built without -g)";
+    assert!(locals.contains(&format!("/p1/stripped {why}")), "{locals}");
+    assert!(layout.contains(why), "{layout}");
+
+    // .gnu_debuglink: the debug info is in another file, which is named.
+    assert!(objcopy("--only-keep-debug", "fixture.debug"));
+    let args = [
+        "--strip-debug",
+        "--add-gnu-debuglink=fixture.debug",
+        "fixture",
+        "linked",
+    ];
+    assert!(try_run(&root, "objcopy", &args));
+    let (lookup, locals, layout) = dwarf_report(&base, &root, "linked").await;
+    let why = "its debug info is in `fixture.debug` (.gnu_debuglink), which Petard does not load";
+    assert!(text(&lookup["note"]).contains(why), "{lookup}");
+    assert!(locals.contains(why), "{locals}");
+    assert!(layout.contains(why), "{layout}");
+
+    // Split DWARF: lines stay in the binary, types and variables are in a .dwo.
+    for (bin, version) in [("split5", "-gdwarf-5"), ("split4", "-gdwarf-4")] {
+        let args = [
+            "-O0",
+            "-g",
+            version,
+            "-gsplit-dwarf",
+            "-o",
+            bin,
+            "fixture.c",
+        ];
+        assert!(try_run(&root, "gcc", &args), "{bin}");
+        let (lookup, locals, layout) = dwarf_report(&base, &root, bin).await;
+        assert_eq!(lookup["location"]["line"], LEAF_LINE, "{bin}: {lookup}");
+        for out in [&locals, &layout] {
+            assert!(
+                out.contains(&format!("/p1/{bin} uses split DWARF ("))
+                    && out.contains(".dwo), which is not supported"),
+                "{bin}: {out}"
+            );
+        }
+    }
+
+    // A main binary that cannot be parsed (section headers cut off; it still runs) is
+    // named as unreadable rather than silently missing from the note.
+    let mut elf = std::fs::read(root.join("fixture")).unwrap();
+    let shoff = u64::from_le_bytes(elf[0x28..0x30].try_into().unwrap());
+    elf.truncate(shoff as usize);
+    std::fs::write(root.join("truncated"), elf).unwrap();
+    let perms = std::fs::metadata(root.join("fixture"))
+        .unwrap()
+        .permissions();
+    std::fs::set_permissions(root.join("truncated"), perms).unwrap();
+    let state = fresh_state(&base, "truncated");
+    tool(
+        &state,
+        "launch",
+        json!({ "binary": "truncated", "cwd": cwd }),
+    )
+    .await;
+    let at = format!("fixture.c:{LEAF_LINE}");
+    let lookup = tool(&state, "lookup_symbol", json!({ "query": at })).await;
+    let note = text(&lookup["note"]);
+    assert!(note.contains("/p1/truncated: unreadable ELF"), "{lookup}");
+    tool(&state, "stop", json!({})).await;
+}

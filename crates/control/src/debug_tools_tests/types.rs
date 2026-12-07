@@ -1,0 +1,686 @@
+// Copyright 2026 Guzino (https://github.com/guzino)
+// SPDX-License-Identifier: Apache-2.0
+
+//! `type_layout`, type names and writes to fields by name.
+
+use super::*;
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn log_and_conditional_breakpoints_count_hits_without_stopping() {
+    let _serial = crate::tracer::TEST_SERIAL.lock().await;
+    let (state, _root) = threads_state("debug-logbp").await;
+    tool(&state, "launch", json!({ "binary": "threads" })).await;
+    // Logging breakpoint: both workers' calls are recorded and the program runs to exit.
+    let bp = tool(
+        &state,
+        "set_breakpoint",
+        json!({ "addr": "bump", "action": "log" }),
+    )
+    .await;
+    assert_eq!(bp["action"], "log");
+    // Logging watchpoint on the shared counter.
+    tool(
+        &state,
+        "set_breakpoint",
+        json!({ "addr": "shared", "kind": "watch_write", "len": 4, "action": "log" }),
+    )
+    .await;
+    let exit = cont(&state).await;
+    let reason = &exit["stop_reason"];
+    assert_eq!(reason["kind"], "exiting", "{exit}");
+    assert_eq!(reason["logged"]["logged_hits"], 4, "{exit}");
+    let summary = tool(&state, "hit_summary", json!({})).await;
+    assert_eq!(summary["total_hits"], 4, "{summary}");
+    let sites = summary["sites"].as_array().unwrap();
+    let at_bump = sites
+        .iter()
+        .find(|s| s["breakpoint_id"] == bp["id"])
+        .expect("bump site");
+    assert_eq!(at_bump["hits"], 2);
+    assert_eq!(at_bump["by_tid"].as_array().unwrap().len(), 2, "{summary}");
+    // The watch site is the writing line (`shared += id;`), not the line after it.
+    let writer = sites
+        .iter()
+        .find(|s| s["breakpoint_id"] != bp["id"])
+        .expect("watch site");
+    assert!(text(&writer["at"]).ends_with("threads.c:5)"), "{summary}");
+    assert_eq!(
+        summary["watch_changes"].as_array().unwrap().len(),
+        2,
+        "{summary}"
+    );
+
+    assert_eq!(summary["run"], "current", "{summary}");
+    assert_eq!(summary["started_by"], "launch", "{summary}");
+    let first_pid = summary["pid"].clone();
+    assert!(first_pid.is_i64(), "{summary}");
+    let exit = cont(&state).await;
+    assert_eq!(exit["stop_reason"]["kind"], "exited", "{exit}");
+
+    // #319: a relaunch starts a fresh log; the first run stays readable.
+    tool(&state, "launch", json!({ "binary": "threads" })).await;
+    let fresh = tool(&state, "hit_summary", json!({})).await;
+    assert_eq!(fresh["total_hits"], 0, "{fresh}");
+    assert_ne!(fresh["pid"], first_pid, "{fresh}");
+    assert_eq!(fresh["previous_run"]["total_hits"], 4, "{fresh}");
+    assert_eq!(
+        fresh["previous_run"]["launch_number"], summary["launch_number"],
+        "{fresh}"
+    );
+    let prev = tool(&state, "hit_summary", json!({ "previous": true })).await;
+    assert_eq!(prev["total_hits"], 4, "{prev}");
+    assert_eq!(prev["pid"], first_pid, "{prev}");
+    let exit = cont_to_exit(&state).await;
+    assert_eq!(exit["stop_reason"]["kind"], "exited", "{exit}");
+
+    // Conditional breakpoint: stops only when bump's argument (rdi) is 2.
+    tool(&state, "launch", json!({ "binary": "threads" })).await;
+    tool(
+        &state,
+        "set_breakpoint",
+        json!({ "addr": "bump", "condition": "rdi == 2" }),
+    )
+    .await;
+    let stop = cont(&state).await;
+    assert_eq!(stop["stop_reason"]["kind"], "breakpoint", "{stop}");
+    let regs = tool(&state, "get_regs", json!({})).await;
+    assert_eq!(regs["regs"]["rdi"], 2, "{regs}");
+    let bad = call_tool(
+        "set_breakpoint",
+        json!({ "addr": "bump", "condition": "rdi = 2" }),
+        &state,
+    )
+    .await;
+    assert!(bad.unwrap_err().to_string().contains("condition"));
+    // A load from an address that is unmapped right now is still a valid condition:
+    // it is only evaluated at hits (planting used to fail with EIO).
+    let later = tool(
+        &state,
+        "set_breakpoint",
+        json!({ "addr": "bump", "condition": "*(u16)(0x10+rdi) != 128" }),
+    )
+    .await;
+    assert!(later["id"].is_u64(), "{later}");
+    tool(&state, "remove_breakpoint", json!({ "id": later["id"] })).await;
+    let exit = cont_to_exit(&state).await;
+    assert_eq!(exit["stop_reason"]["kind"], "exited", "{exit}");
+}
+
+const TYPE_NAMES_C: &str = r#"struct dims {
+    int *const m2[2][3];
+    const char *const sarr[2][3];
+    int grid[2][3][4];
+    const volatile int cvi;
+    volatile const unsigned cvu;
+} g_dims;
+__attribute__((noinline)) int use(void) {
+    int *const lm[2][3] = {{0}};
+    const volatile int lcv = 3;
+    return lcv + (lm[0][0] != 0) + g_dims.grid[1][2][3];
+}
+int main(void) { return use(); }
+"#;
+
+const TYPE_NAMES_CPP: &str = r#"struct Host {
+    int x;
+    int get() const { return x; }
+};
+struct Refs {
+    int Host::*const pm;
+    const int Host::*cpm;
+    int (Host::*const pmf)() const;
+    const int &cr;
+    int *const &pcr;
+    int &&rr;
+};
+int gi = 5;
+int *gp = &gi;
+Refs g_refs{&Host::x, &Host::x, &Host::get, gi, gp, static_cast<int &&>(gi)};
+extern "C" __attribute__((noinline)) int use(const int &r, int &&rv) {
+    int Host::*const lpm = &Host::x;
+    const volatile int lcv = 1;
+    return r + rv + lcv + (lpm != nullptr);
+}
+int main() { return use(gi, 3) == 0; }
+"#;
+
+/// `type`/`size` of each named entry of a `type_layout` (`members`) or `frame_locals`
+/// (`vars`) detail result.
+fn types_of(out: &Value, list: &str) -> Vec<(String, Value, Value)> {
+    out[list]
+        .as_array()
+        .unwrap_or_else(|| panic!("no {list}: {out}"))
+        .iter()
+        .map(|m| {
+            (
+                text(&m["name"]).to_string(),
+                m["type"].clone(),
+                m["size"].clone(),
+            )
+        })
+        .collect()
+}
+
+fn assert_types(cc: &str, got: &[(String, Value, Value)], want: &[(&str, &str, u64)]) {
+    for (name, ty, size) in want {
+        let (_, t, s) = got
+            .iter()
+            .find(|(n, _, _)| n == name)
+            .unwrap_or_else(|| panic!("{cc}: no {name} in {got:?}"));
+        assert_eq!(t, ty, "{cc} {name}: {got:?}");
+        assert_eq!(s, size, "{cc} {name}: {got:?}");
+    }
+}
+
+/// #558: every array bound and the full size, canonical qualifier order.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn type_names_show_every_array_bound_and_canonical_qualifier_order() {
+    let _serial = crate::tracer::TEST_SERIAL.lock().await;
+    for cc in compilers("gcc", "clang") {
+        let state = cc_state(
+            cc,
+            "c",
+            &format!("debug-558-c-{cc}"),
+            "tn",
+            TYPE_NAMES_C,
+            &["-O0"],
+        )
+        .await;
+        tool(&state, "launch", json!({ "binary": "tn" })).await;
+        let layout = tool(
+            &state,
+            "type_layout",
+            json!({ "type": "dims", "addr": "g_dims", "detail": true }),
+        )
+        .await;
+        assert_types(
+            cc,
+            &types_of(&layout, "members"),
+            &[
+                ("m2", "int * const[2][3]", 48),
+                ("sarr", "const char * const[2][3]", 48),
+                ("grid", "int[2][3][4]", 96),
+                ("cvi", "const volatile int", 4),
+                ("cvu", "const volatile unsigned int", 4),
+            ],
+        );
+        stop_at(&state, json!("use"), false).await;
+        let locals = tool(&state, "frame_locals", json!({ "detail": true })).await;
+        assert_types(
+            cc,
+            &types_of(&locals, "vars"),
+            &[
+                ("lm", "int * const[2][3]", 48),
+                ("lcv", "const volatile int", 4),
+            ],
+        );
+    }
+}
+
+/// #558: C++ pointers to members and references.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn type_names_show_cpp_member_pointers_and_references() {
+    let _serial = crate::tracer::TEST_SERIAL.lock().await;
+    for cc in compilers("g++", "clang++") {
+        let state = cc_state(
+            cc,
+            "cpp",
+            &format!("debug-558-cpp-{cc}"),
+            "tn",
+            TYPE_NAMES_CPP,
+            &["-O0"],
+        )
+        .await;
+        tool(&state, "launch", json!({ "binary": "tn" })).await;
+        let layout = tool(
+            &state,
+            "type_layout",
+            json!({ "type": "Refs", "addr": "g_refs", "detail": true }),
+        )
+        .await;
+        assert_types(
+            cc,
+            &types_of(&layout, "members"),
+            &[
+                ("pm", "int Host::* const", 8),
+                ("cpm", "const int Host::*", 8),
+                ("pmf", "function Host::* const", 16),
+                ("cr", "const int &", 8),
+                ("pcr", "int * const &", 8),
+                ("rr", "int &&", 8),
+            ],
+        );
+        stop_at(&state, json!("use"), false).await;
+        let locals = tool(&state, "frame_locals", json!({ "detail": true })).await;
+        assert_types(
+            cc,
+            &types_of(&locals, "vars"),
+            &[
+                ("r", "const int &", 8),
+                ("rv", "int &&", 8),
+                ("lpm", "int Host::* const", 8),
+                ("lcv", "const volatile int", 4),
+            ],
+        );
+    }
+}
+
+/// Variables whose types live in type units (-fdebug-types-section).
+const TYPE_UNIT_LOCALS_CPP: &str = r#"#include <cstdio>
+namespace tu {
+struct Pt { long x; long y; };
+enum class Mode : unsigned char { A = 1, B = 200 };
+}
+extern "C" __attribute__((noinline)) long use(tu::Pt p, const tu::Pt *pp, tu::Pt &rp, tu::Mode m) {
+    tu::Pt local = p;
+    local.x += pp->y + rp.x;
+    return local.x + (long)m;
+}
+int main() {
+    tu::Pt a{1, 2};
+    tu::Pt b{3, 4};
+    std::printf("%ld\n", use(a, &a, b, tu::Mode::B));
+    return 0;
+}
+"#;
+
+/// #620: frame_locals names and sizes a type from its type unit (a
+/// clang stub has no name, a gcc stub no size; gcc's DWARF 4 refers into .debug_types).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn frame_locals_name_types_from_their_type_units() {
+    let _serial = crate::tracer::TEST_SERIAL.lock().await;
+    let mut runs = vec![("g++", "-gdwarf-4"), ("g++", "-gdwarf-5")];
+    if compilers("g++", "clang++").contains(&"clang++") {
+        runs.push(("clang++", "-gdwarf-4"));
+        runs.push(("clang++", "-gdwarf-5"));
+    }
+    for (cc, dwarf) in runs {
+        let state = cc_state(
+            cc,
+            "cpp",
+            &format!("debug-620-tu-{cc}{dwarf}"),
+            "tu",
+            TYPE_UNIT_LOCALS_CPP,
+            &["-O0", "-fdebug-types-section", dwarf],
+        )
+        .await;
+        tool(&state, "launch", json!({ "binary": "tu" })).await;
+        // The `return` line of `use`, past its prologue.
+        stop_at(&state, json!("tu.cpp:9"), false).await;
+        let locals = tool(&state, "frame_locals", json!({ "detail": true })).await;
+        let run = format!("{cc} {dwarf}");
+        assert_types(
+            &run,
+            &types_of(&locals, "vars"),
+            &[
+                ("p", "struct Pt", 16),
+                ("pp", "const struct Pt *", 8),
+                ("rp", "struct Pt &", 8),
+                ("m", "enum Mode", 1),
+                ("local", "struct Pt", 16),
+            ],
+        );
+        let m = locals["vars"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|v| v["name"] == "m")
+            .unwrap();
+        assert_eq!(m["kind"], "unsigned", "{run}: {m}");
+        assert_eq!(m["value"], "200", "{run}: {m}");
+        let caller = tool(&state, "frame_locals", json!({ "frame": 1 })).await;
+        let caller = caller.to_string();
+        assert!(
+            caller.contains("local a: struct Pt") && !caller.contains("<anon>"),
+            "{run}: {caller}"
+        );
+        let exit = cont_to_exit(&state).await;
+        assert_eq!(exit["stop_reason"]["kind"], "exited", "{run}: {exit}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn type_layout_expands_nested_structs_and_write_memory_sets_fields_by_name() {
+    let _serial = crate::tracer::TEST_SERIAL.lock().await;
+    let base = scratch("debug-type-nested");
+    let workspace = base.join("workspace");
+    let root = workspace.join("projects").join("p1");
+    std::fs::create_dir_all(&root).unwrap();
+    build_fixture(&root);
+    let state = Arc::new(Mutex::new(AppState::new(workspace, base.join("review"))));
+    tool(
+        &state,
+        "launch",
+        json!({ "binary": "fixture", "cwd": root.display().to_string() }),
+    )
+    .await;
+    // Run to main so ld.so has relocated the PIE's pointer initializers.
+    tool(&state, "set_breakpoint", json!({ "addr": "main" })).await;
+    let stop = cont(&state).await;
+    assert_eq!(stop["stop_reason"]["kind"], "breakpoint", "{stop}");
+    let lines = |v: &Value| -> Vec<String> {
+        v["members"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|l| l.as_str().map(str::to_string))
+            .collect()
+    };
+    let line_of = |lines: &[String], name: &str| -> Option<String> {
+        lines
+            .iter()
+            .find(|l| l.contains(&format!(" {name}: ")))
+            .cloned()
+    };
+
+    // depth 0: the nested struct is one member; the anonymous union's fields are the
+    // holder's own; pointers that land on symbols are labelled.
+    let flat = tool(
+        &state,
+        "type_layout",
+        json!({ "type": "holder", "addr": "g_holder" }),
+    )
+    .await;
+    let flat = lines(&flat);
+    assert!(line_of(&flat, "hdr").is_some(), "{flat:?}");
+    assert!(line_of(&flat, "hdr.b").is_none(), "{flat:?}");
+    assert!(
+        line_of(&flat, "as_int").unwrap().ends_with(" = 10"),
+        "{flat:?}"
+    );
+    let next = line_of(&flat, "next").unwrap();
+    assert!(next.ends_with(" <g_pair>"), "{next}");
+    let func = line_of(&flat, "fn").unwrap();
+    assert!(func.contains(" <leaf"), "{func}");
+
+    // depth 1: hdr's members, dotted, at offsets from the holder.
+    let nested = tool(
+        &state,
+        "type_layout",
+        json!({ "type": "holder", "addr": "g_holder", "depth": 1, "detail": true }),
+    )
+    .await;
+    let field = |name: &str| {
+        nested["members"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|m| m["name"] == name)
+            .unwrap_or_else(|| panic!("{name} in {nested}"))
+            .clone()
+    };
+    assert_eq!(field("hdr.a")["value"], 8, "{nested}");
+    assert_eq!(field("hdr.b")["value"], 9, "{nested}");
+    assert_eq!(
+        field("hdr.b")["offset"].as_u64().unwrap(),
+        field("hdr")["offset"].as_u64().unwrap() + 8
+    );
+    assert_eq!(field("next")["points_to"], "g_pair", "{nested}");
+
+    // Field writes go through write_memory with type + field + value.
+    let w = tool(
+        &state,
+        "write_memory",
+        json!({ "addr": "g_holder", "type": "holder", "field": "hdr.b", "value": -5 }),
+    )
+    .await;
+    assert_eq!(w["field"]["field"], "hdr.b", "{w}");
+    tool(
+        &state,
+        "write_memory",
+        json!({ "addr": "g_holder", "type": "holder", "field": "tc", "value": "0x7f" }),
+    )
+    .await;
+    tool(
+        &state,
+        "write_memory",
+        json!({ "addr": "g_holder", "type": "holder", "field": "ratio", "value": 2.5 }),
+    )
+    .await;
+    let after = tool(
+        &state,
+        "type_layout",
+        json!({ "type": "holder", "addr": "g_holder", "depth": 1 }),
+    )
+    .await;
+    let after = lines(&after);
+    assert!(
+        line_of(&after, "hdr.b").unwrap().ends_with(" = -5"),
+        "{after:?}"
+    );
+    assert!(
+        line_of(&after, "tc").unwrap().ends_with(" = 127"),
+        "{after:?}"
+    );
+    assert!(
+        line_of(&after, "ratio").unwrap().ends_with(" = 2.5"),
+        "{after:?}"
+    );
+
+    // Refusals: out of range, not a scalar, unknown member, data and field together.
+    let err = |args: Value| {
+        let state = state.clone();
+        async move {
+            call_tool("write_memory", args, &state)
+                .await
+                .unwrap_err()
+                .to_string()
+        }
+    };
+    let e = err(json!({ "addr": "g_holder", "type": "holder", "field": "tc", "value": 128 })).await;
+    assert!(e.contains("does not fit"), "{e}");
+    let e = err(json!({ "addr": "g_holder", "type": "holder", "field": "hdr", "value": 1 })).await;
+    assert!(e.contains("not a scalar"), "{e}");
+    let e = err(json!({ "addr": "g_holder", "type": "holder", "field": "nope", "value": 1 })).await;
+    assert!(e.contains("no member `nope`"), "{e}");
+    let e = err(
+        json!({ "addr": "g_holder", "type": "holder", "field": "tc", "value": 1, "data": "00" }),
+    )
+    .await;
+    assert!(e.contains("not both"), "{e}");
+    let e =
+        err(json!({ "addr": "g_holder", "type": "holder", "field": "as_float", "value": 1e40 }))
+            .await;
+    assert!(e.contains("does not fit a 4-byte float"), "{e}");
+    let e = err(json!({ "addr": "g_holder", "type": "holder", "value": 1, "data": "00" })).await;
+    assert!(e.contains("pass field too"), "{e}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn hit_logs_stay_with_their_target_across_select_target() {
+    let _serial = crate::tracer::TEST_SERIAL.lock().await;
+    let (state, _root) = threads_state("debug-logbp-multi").await;
+    let a = tool(&state, "launch", json!({ "binary": "threads" })).await;
+    let a_pid = a["pid"].as_i64().expect("pid");
+    tool(
+        &state,
+        "set_breakpoint",
+        json!({ "addr": "bump", "action": "log" }),
+    )
+    .await;
+    // B launches while A is still stopped at its entry.
+    let b = tool(&state, "launch", json!({ "binary": "threads" })).await;
+    let b_pid = b["pid"].as_i64().expect("pid");
+    assert_ne!(a_pid, b_pid);
+    tool(&state, "select_target", json!({ "pid": a_pid })).await;
+    let exit = cont_to_exit(&state).await;
+    assert_eq!(exit["stop_reason"]["kind"], "exited", "{exit}");
+    let a_log = tool(&state, "hit_summary", json!({})).await;
+    assert_eq!(a_log["pid"], a_pid, "{a_log}");
+    assert_eq!(a_log["total_hits"], 2, "A's hits are A's: {a_log}");
+    tool(&state, "select_target", json!({ "pid": b_pid })).await;
+    let b_log = tool(&state, "hit_summary", json!({})).await;
+    assert_eq!(b_log["pid"], b_pid, "{b_log}");
+    assert_eq!(b_log["total_hits"], 0, "{b_log}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn disassemble_masks_breakpoints_and_annotates_symbols_and_lines() {
+    let _serial = crate::tracer::TEST_SERIAL.lock().await;
+    let base = scratch("debug-disassemble");
+    let workspace = base.join("workspace");
+    let root = workspace.join("projects").join("p1");
+    std::fs::create_dir_all(&root).unwrap();
+    build_fixture(&root);
+    let state = Arc::new(Mutex::new(AppState::new(workspace, base.join("review"))));
+    tool(
+        &state,
+        "launch",
+        json!({ "binary": "fixture", "cwd": root.display().to_string() }),
+    )
+    .await;
+    let bp = tool(&state, "set_breakpoint", json!({ "addr": "middle" })).await;
+    let bp_id = bp["id"].as_u64().expect("breakpoint id");
+    let stop = tool(&state, "continue", json!({})).await;
+    assert_eq!(stop["stop_reason"]["kind"], "breakpoint", "{stop}");
+
+    let dis = tool(
+        &state,
+        "disassemble",
+        json!({ "addr": "middle", "count": 12 }),
+    )
+    .await;
+    let insns = dis["instructions"].as_array().unwrap();
+    assert_eq!(insns.len(), 12, "{dis}");
+    // The int3 at `middle` reads back as the real first instruction, flagged.
+    let first = &insns[0];
+    assert_eq!(first["at"], "middle", "{dis}");
+    assert_eq!(first["text"], "push rbp", "{dis}");
+    assert_eq!(first["breakpoint"].as_u64(), Some(bp_id), "{dis}");
+    assert_eq!(first["pc"], true, "stopped on it: {dis}");
+    assert_eq!(text(&first["source"]), "projects/p1/fixture.c:6", "{dis}");
+    // `middle` calls `leaf`: the call's target is symbolized.
+    let call = insns
+        .iter()
+        .find(|i| i["flow"] == "call")
+        .unwrap_or_else(|| panic!("a call in middle: {dis}"));
+    assert!(text(&call["target"]).ends_with("<leaf>"), "{call}");
+    assert!(text(&insns[1]["at"]).starts_with("middle+0x"), "{dis}");
+    // #475: a call through the PLT names the import's stub, and pcs inside it label it.
+    let in_main = tool(
+        &state,
+        "disassemble",
+        json!({ "addr": "main", "count": 40 }),
+    )
+    .await;
+    let printf_call = in_main["instructions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|i| i["flow"] == "call" && text(&i["target"]).ends_with("<printf@plt>"));
+    assert!(printf_call.is_some(), "{in_main}");
+    let stub = tool(&state, "lookup_symbol", json!({ "query": "printf@plt" })).await;
+    assert_eq!(text(&stub["location"]["symbol"]), "printf@plt", "{stub}");
+    let inside = tool(
+        &state,
+        "lookup_symbol",
+        json!({ "query": "printf@plt+0x4" }),
+    )
+    .await;
+    assert_eq!(
+        text(&inside["location"]["label"]),
+        "printf@plt+0x4",
+        "{inside}"
+    );
+
+    // #476: register expressions are addresses; no addr defaults to the pc.
+    let at_rip = tool(&state, "disassemble", json!({ "addr": "$rip", "count": 1 })).await;
+    assert_eq!(at_rip["addr_hex"], dis["addr_hex"], "{at_rip}");
+    assert_eq!(at_rip["instructions"][0]["pc"], true, "{at_rip}");
+    let default = tool(&state, "disassemble", json!({})).await;
+    assert_eq!(
+        default["addr_hex"], dis["addr_hex"],
+        "pc at symbol start: {default}"
+    );
+    assert_eq!(default["instructions"][0]["pc"], true, "{default}");
+    let stack = tool(&state, "read_memory", json!({ "addr": "$rsp+8", "len": 8 })).await;
+    let slot = tool(&state, "evaluate", json!({ "expr": "*(u64)($rsp+8)" })).await;
+    let slot_le = slot["value"].as_u64().unwrap().to_le_bytes();
+    let slot_hex: String = slot_le.iter().map(|b| format!("{b:02x}")).collect();
+    assert_eq!(text(&stack["data_hex"]), slot_hex, "{stack}");
+    let ret_bp = tool(&state, "set_breakpoint", json!({ "addr": "*(u64)$rsp" })).await;
+    let ret = tool(&state, "evaluate", json!({ "expr": "*(u64)$rsp" })).await;
+    assert_eq!(ret_bp["addr_hex"], ret["value_hex"], "{ret_bp}");
+    let caller = tool(
+        &state,
+        "lookup_symbol",
+        json!({ "query": ret["value_hex"] }),
+    )
+    .await;
+    assert_eq!(caller["location"]["symbol"], "main", "{caller}");
+    tool(&state, "remove_breakpoint", json!({ "id": ret_bp["id"] })).await;
+    let unknown = call_tool("disassemble", json!({ "addr": "no_such_sym" }), &state).await;
+    let unknown = unknown.unwrap_err().to_string();
+    assert!(
+        unknown.contains("unknown symbol `no_such_sym`"),
+        "{unknown}"
+    );
+    let bad_reg = call_tool("disassemble", json!({ "addr": "$nope+1" }), &state).await;
+    let bad_reg = bad_reg.unwrap_err().to_string();
+    assert!(
+        bad_reg.contains("unknown symbol or expression"),
+        "{bad_reg}"
+    );
+
+    // A breakpoint not yet hit still holds its int3 in memory; it reads back masked.
+    let leaf_bp = tool(&state, "set_breakpoint", json!({ "addr": "leaf" })).await;
+    let at_leaf = tool(&state, "disassemble", json!({ "addr": "leaf", "count": 2 })).await;
+    assert_eq!(at_leaf["masked_breakpoints"], 1, "{at_leaf}");
+    assert_eq!(at_leaf["instructions"][0]["text"], "push rbp", "{at_leaf}");
+    assert_eq!(
+        at_leaf["instructions"][0]["breakpoint"], leaf_bp["id"],
+        "{at_leaf}"
+    );
+    assert!(at_leaf["instructions"][0].get("pc").is_none(), "{at_leaf}");
+
+    // A byte range decodes every instruction inside it.
+    let ranged = tool(
+        &state,
+        "disassemble",
+        json!({ "addr": "middle", "bytes": 4 }),
+    )
+    .await;
+    let ranged = ranged["instructions"].as_array().unwrap();
+    assert!(!ranged.is_empty() && ranged.len() <= 4, "{ranged:?}");
+    let unmapped = call_tool("disassemble", json!({ "addr": 16 }), &state).await;
+    assert!(unmapped.unwrap_err().to_string().contains("not readable"));
+    // The top of the address space errors instead of overflowing.
+    let top = call_tool("disassemble", json!({ "addr": u64::MAX - 2 }), &state).await;
+    assert!(top.is_err());
+
+    // Patching over an armed breakpoint keeps it armed; removing it keeps the patch.
+    let leaf_addr = text(&at_leaf["addr_hex"]).to_string();
+    let wrote = tool(
+        &state,
+        "write_memory",
+        json!({ "addr": leaf_addr, "data": "90" }),
+    )
+    .await;
+    assert_eq!(wrote["breakpoints_kept"], json!([leaf_bp["id"]]), "{wrote}");
+    let patched = tool(&state, "disassemble", json!({ "addr": "leaf", "count": 1 })).await;
+    assert_eq!(patched["masked_breakpoints"], 1, "still armed: {patched}");
+    assert_eq!(patched["instructions"][0]["text"], "nop", "{patched}");
+    // An int3 written over a breakpoint is not adopted as its original byte.
+    tool(
+        &state,
+        "write_memory",
+        json!({ "addr": leaf_addr, "data": "cc" }),
+    )
+    .await;
+    tool(&state, "remove_breakpoint", json!({ "id": leaf_bp["id"] })).await;
+    let after = tool(&state, "disassemble", json!({ "addr": "leaf", "count": 1 })).await;
+    assert_eq!(after["masked_breakpoints"], 0, "{after}");
+    assert_eq!(
+        after["instructions"][0]["text"], "nop",
+        "patch survives removal: {after}"
+    );
+
+    // #476: off the symbol start, the default window leads in from earlier instructions.
+    tool(&state, "step", json!({})).await;
+    tool(&state, "step", json!({})).await;
+    let lead_in = tool(&state, "disassemble", json!({ "count": 4 })).await;
+    let rows = lead_in["instructions"].as_array().unwrap();
+    assert_eq!(lead_in["addr_hex"], dis["addr_hex"], "{lead_in}");
+    assert_eq!(rows[2]["pc"], true, "two instructions in: {lead_in}");
+    assert!(crate::mcp::is_debugger_tool("disassemble"), "lease-gated");
+}
