@@ -100,7 +100,9 @@ jobs:
       - name: cargo test -p petard-host
         if: ${{ !cancelled() && steps.test-control.outcome != 'skipped' }}
         run: |
-          .github/scripts/sandbox-run.sh 'cargo test --locked -p petard-host' 2>&1 \
+          # TMPDIR=/tmp: petard-host's toolchain tests expect the test process's own temp
+          # dir outside /workspace (the image default is /workspace/.petard/tmp).
+          .github/scripts/sandbox-run.sh 'TMPDIR=/tmp cargo test --locked -p petard-host' 2>&1 \
             | tee "$RUNNER_TEMP/test-host.log"
 
       - name: Test counts

@@ -23,7 +23,6 @@ exec docker run --rm --init \
   -e CARGO_HOME=/cache/cargo \
   -e CARGO_TARGET_DIR=/cache/target \
   -e CARGO_INCREMENTAL=0 \
-  -e CARGO_TERM_COLOR=always \
   -w /src \
   --entrypoint bash \
   "$CI_IMAGE" -c "set -euo pipefail; $1"
