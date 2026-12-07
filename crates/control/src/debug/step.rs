@@ -181,11 +181,12 @@ impl DebugSession {
         let Some(ids) = self.merge_software_site(tp, rip)? else {
             return Ok(());
         };
-        let hw = self.active_slot_mut().ok().and_then(|slot| {
-            let id = slot.hw_exec_ids_at(rip).into_iter().next()?;
-            slot.breakpoints.get_mut(&id)?.hit_count += 1;
-            Some(id)
-        });
+        // Every hardware id there counts too (#646); the lowest is reported.
+        let hw_ids = self
+            .active_slot_mut()
+            .map(|slot| slot.count_hw_exec_hit(rip))
+            .unwrap_or_default();
+        let hw = hw_ids.first().copied();
         if hw.is_some() {
             if let Some(flags) = regs.get("eflags").and_then(Value::as_u64) {
                 regs["eflags"] = serde_json::json!(flags | EFLAGS_RF);
@@ -196,7 +197,11 @@ impl DebugSession {
         }
         self.sync_ir_breakpoints();
         let (kind, first, also_hit) = match hw {
-            Some(hw) => ("hardware_breakpoint", hw, Some(ids)),
+            Some(hw) => {
+                let mut also = hw_ids[1..].to_vec();
+                also.extend(ids);
+                ("hardware_breakpoint", hw, Some(also))
+            }
             None => ("breakpoint", ids[0], None),
         };
         if !watch {

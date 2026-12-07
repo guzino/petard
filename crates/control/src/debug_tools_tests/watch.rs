@@ -483,6 +483,41 @@ async fn step_off_a_watched_store_onto_a_hw_breakpoint_is_one_stop() {
     }
 }
 
+/// The watch stop that takes the hit of a hardware breakpoint on the `ret` leaves RF set
+/// for the `ret` (the kernel on Intel, Petard on AMD, #643). `set_regs` moving rip back
+/// to the store clears it (#646): a hardware breakpoint on the store fires there, and
+/// the rerun store and the `ret` stop again for the watch and the breakpoint.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn hw_breakpoint_at_a_rip_set_after_a_watch_stop_fires() {
+    let _serial = crate::tracer::TEST_SERIAL.lock().await;
+    let (state, store16, (w, hw)) =
+        watch_and_hw_on_ret("debug-646-rf-watch", "process", false, json!({})).await;
+    let stop = cont(&state).await;
+    let r = &stop["stop_reason"];
+    assert_eq!(r["kind"], "watchpoint", "{stop}");
+    assert_eq!(r["also_hit"], json!([hw]), "{stop}");
+    assert_ne!(eflags(&state).await & EFLAGS_RF, 0, "RF after the watch stop");
+    let again = json!({ "addr": store16, "kind": "hardware" });
+    let again = set_breakpoint_id(&state, again).await;
+    tool(&state, "set_regs", json!({ "regs": { "rip": store16 } })).await;
+    assert_eq!(eflags(&state).await & EFLAGS_RF, 0, "RF at the new rip");
+    let stop = cont(&state).await;
+    let r = &stop["stop_reason"];
+    assert_eq!(r["kind"], "hardware_breakpoint", "{stop}");
+    assert_eq!(r["breakpoint_id"], again, "{stop}");
+    let rip = tool(&state, "get_regs", json!({})).await["regs"]["rip"].as_u64();
+    assert_eq!(rip, Some(store16), "{stop}");
+    // The rerun store writes pass 1's values again: one stop, both hits counted.
+    let stop = cont(&state).await;
+    let r = &stop["stop_reason"];
+    assert_eq!(r["kind"], "watchpoint", "{stop}");
+    assert_eq!(r["also_hit"], json!([hw]), "{stop}");
+    assert_eq!(hits_of(&state, (w, hw)).await, (2, 2), "{stop}");
+    tool(&state, "remove_breakpoint", json!({ "id": again })).await;
+    let rest = wide_stops_to_exit(&state, (w, hw), 5).await;
+    assert_eq!(rest.len(), 5, "{rest:?}");
+}
+
 /// A logging hardware breakpoint on the `ret` after a watched store (#607) logs its own
 /// hits: at `store16+0x7`, without the watch's bytes or a `watch_changes` entry. The
 /// watch's rows (when it logs too) keep the store's pc and their own bytes.

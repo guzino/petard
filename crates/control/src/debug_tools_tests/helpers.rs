@@ -938,6 +938,15 @@ pub(super) async fn hits_of(state: &Arc<Mutex<AppState>>, (a, b): (u64, u64)) ->
     (count(a), count(b))
 }
 
+/// EFLAGS.RF: the next instruction does not trip a hardware execute breakpoint.
+pub(super) const EFLAGS_RF: u64 = 1 << 16;
+
+/// The current thread's EFLAGS.
+pub(super) async fn eflags(state: &Arc<Mutex<AppState>>) -> u64 {
+    let regs = tool(state, "get_regs", json!({})).await;
+    regs["regs"]["eflags"].as_u64().expect("eflags")
+}
+
 /// `kill -STOP` from another process: SIGSTOPs from this one are Petard's own. With
 /// `tid`, to that thread (`tgkill`).
 pub(super) fn foreign_sigstop(pid: i32, tid: Option<i64>) {

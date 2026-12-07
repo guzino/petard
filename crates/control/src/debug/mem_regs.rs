@@ -432,6 +432,24 @@ pub(super) fn read_user_regs(pid: Pid) -> Result<libc::user_regs_struct> {
     Ok(regs)
 }
 
+/// The EFLAGS to write with `rip` over the registers `current`: `eflags` without RF when
+/// the write moves rip and does not change RF itself (#646). RF belongs to the
+/// instruction it was set for: the kernel sets it after a hardware execute breakpoint's
+/// trap, Petard when a watch trap or a step landing takes that hit, so the instruction
+/// runs once without tripping it again. Left set at a new rip (`force_return`,
+/// `set_regs`), it would let the instruction there past its own hardware execute
+/// breakpoint. A write that sets or clears RF on purpose keeps its value.
+pub(super) fn moved_rip_eflags(current: &Value, rip: u64, eflags: u64) -> u64 {
+    let was = |k: &str| current.get(k).and_then(Value::as_u64);
+    let moved = was("rip").is_some_and(|r| r != rip);
+    let rf_unchanged = was("eflags").is_none_or(|f| (f ^ eflags) & EFLAGS_RF == 0);
+    if moved && rf_unchanged {
+        eflags & !EFLAGS_RF
+    } else {
+        eflags
+    }
+}
+
 pub(super) fn set_user_regs(pid: Pid, regs_json: &serde_json::Value) -> Result<()> {
     let mut regs: libc::user_regs_struct = unsafe { std::mem::zeroed() };
     let current = get_user_regs(pid)?;
@@ -471,6 +489,7 @@ pub(super) fn set_user_regs(pid: Pid, regs_json: &serde_json::Value) -> Result<(
     set_reg!(es);
     set_reg!(fs);
     set_reg!(gs);
+    regs.eflags = moved_rip_eflags(&current, regs.rip, regs.eflags);
 
     let iov = libc::iovec {
         iov_base: &regs as *const _ as *mut libc::c_void,
