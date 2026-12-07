@@ -1039,7 +1039,7 @@ async fn go_function_breakpoint_goes_past_the_stack_check() {
     let at = bp["addr"].as_u64().unwrap();
     assert!(at > entry && at < entry + 64, "past the prologue: {bp}");
     assert_eq!(bp["function_entry_hex"], format!("0x{entry:x}"), "{bp}");
-    assert!(text(&bp["placement"]).contains("prologue"), "{bp}");
+    assert!(text(&bp["placement"]).contains("stack check"), "{bp}");
     // The instructions skipped are the stack check and its branch to morestack.
     let dis = tool(&state, "disassemble", json!({ "addr": entry, "count": 8 })).await;
     let skipped: Vec<String> = dis["instructions"]
@@ -1063,6 +1063,128 @@ async fn go_function_breakpoint_goes_past_the_stack_check() {
     let (hits, exit) = breakpoints_to_exit(&state).await;
     assert!(hits.is_empty(), "{hits:?}");
     assert_eq!(exit["stop_reason"]["kind"], "exited", "{exit}");
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+/// `leaf` has no stack check once optimized (a frameless leaf); `wrap` calls it, so it
+/// has one. Prints `3 10`, or what `force_return` made `wrap` return.
+const GO_PLACEMENT_MAIN: &str = r#"package main
+
+import "fmt"
+
+//go:noinline
+func leaf(x int) int {
+	if x > 0 {
+		return 1
+	}
+	return 2
+}
+
+//go:noinline
+func wrap(x int) int { return leaf(x) * 10 }
+
+func main() {
+	fmt.Println(leaf(1)+leaf(-1), wrap(1))
+}
+"#;
+
+/// Build `GO_PLACEMENT_MAIN` as `bin` in `root` with `flags`.
+fn go_build_placement(workspace: &Path, root: &Path, bin: &str, flags: &[&str]) {
+    std::fs::create_dir_all(root).unwrap();
+    std::fs::write(
+        root.join("go.mod"),
+        "module example.com/goplace\n\ngo 1.22\n",
+    )
+    .unwrap();
+    std::fs::write(root.join("main.go"), GO_PLACEMENT_MAIN).unwrap();
+    let built = std::process::Command::new("go")
+        .arg("build")
+        .args(flags)
+        .args(["-o", bin, "."])
+        .current_dir(root)
+        .env("GOCACHE", workspace.join(".gocache"))
+        .env("GOPATH", workspace.join(".go"))
+        .env("GOTOOLCHAIN", "local")
+        .env("GOPROXY", "off")
+        .output()
+        .unwrap();
+    assert!(
+        built.status.success(),
+        "go build: {}",
+        String::from_utf8_lossy(&built.stderr)
+    );
+}
+
+// #622: a Go function-name breakpoint moves only past a real stack check. An optimized
+// leaf without one stays on its entry and stops on every call (a line-table guess would
+// land inside one branch). Past the check the frame is still the entry's, so
+// `force_return` pops it exactly (Go has no `.eh_frame`) and its stack slots are
+// withheld as in a prologue.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn go_function_breakpoint_placement_keeps_calls_and_force_return() {
+    let has_go = std::process::Command::new("go")
+        .arg("version")
+        .output()
+        .is_ok_and(|o| o.status.success());
+    if !has_go {
+        eprintln!("skip: go not on PATH (image built with PETARD_GO=0)");
+        return;
+    }
+    let _serial = crate::tracer::TEST_SERIAL.lock().await;
+    let base = scratch("debug-go-placement");
+    let workspace = base.join("workspace");
+    let root = workspace.join("projects").join("p1");
+    go_build_placement(&workspace, &root, "goplace-opt", &[]);
+    go_build_placement(&workspace, &root, "goplace-dbg", &["-gcflags=all=-N -l"]);
+    let state = registered_state(&base, &root).await;
+
+    // Optimized: `leaf` has no check and stays on its entry, hit by every call.
+    tool(&state, "launch", json!({ "binary": "goplace-opt" })).await;
+    let entry = tool(&state, "lookup_symbol", json!({ "query": "main.leaf" })).await["addr"]
+        .as_u64()
+        .unwrap();
+    let leaf = tool(&state, "set_breakpoint", json!({ "addr": "main.leaf" })).await;
+    assert_eq!(leaf["addr"].as_u64(), Some(entry), "{leaf}");
+    assert!(leaf.get("placement").is_none(), "{leaf}");
+    let wrap = tool(&state, "set_breakpoint", json!({ "addr": "main.wrap" })).await;
+    assert!(text(&wrap["placement"]).contains("stack check"), "{wrap}");
+    let (hits, exit) = breakpoints_to_exit(&state).await;
+    let ids: Vec<u64> = hits
+        .iter()
+        .filter_map(|h| h["stop_reason"]["breakpoint_id"].as_u64())
+        .collect();
+    let leaf_id = leaf["id"].as_u64().unwrap();
+    let wrap_id = wrap["id"].as_u64().unwrap();
+    assert_eq!(
+        ids.iter().filter(|&&i| i == leaf_id).count(),
+        3,
+        "leaf(1), leaf(-1) and wrap's leaf(1) each stop: {hits:?}"
+    );
+    assert_eq!(ids.iter().filter(|&&i| i == wrap_id).count(), 1, "{hits:?}");
+    assert_eq!(exit["stop_reason"]["kind"], "exited", "{exit}");
+
+    // Unoptimized: stopped right after `wrap`'s check, the frame is the entry's.
+    tool(&state, "launch", json!({ "binary": "goplace-dbg" })).await;
+    let wrap = tool(&state, "set_breakpoint", json!({ "addr": "main.wrap" })).await;
+    let at = wrap["addr"].as_u64().unwrap();
+    assert!(text(&wrap["placement"]).contains("stack check"), "{wrap}");
+    let stop = tool(&state, "continue", json!({ "timeout_ms": 20000 })).await;
+    assert_eq!(stop["stop_reason"]["kind"], "breakpoint", "{stop}");
+    let rip = tool(&state, "get_regs", json!({})).await["regs"]["rip"].as_u64();
+    assert_eq!(rip, Some(at), "{stop}");
+    let locals = tool(&state, "frame_locals", json!({})).await;
+    assert_eq!(locals["in_prologue"], true, "{locals}");
+    let bt = tool(&state, "backtrace", json!({ "max_frames": 4 })).await;
+    assert!(bt.to_string().contains("main.main"), "{bt}");
+    let popped = tool(&state, "force_return", json!({ "value": 40 })).await;
+    assert_eq!(popped["ok"], true, "{popped}");
+    assert_eq!(popped["exact"], true, "{popped}");
+    assert_eq!(popped["popped"][0]["unwound_by"], "entry", "{popped}");
+    let (hits, exit) = breakpoints_to_exit(&state).await;
+    assert!(hits.is_empty(), "{hits:?}");
+    assert_eq!(exit["stop_reason"]["kind"], "exited", "{exit}");
+    let out = tool(&state, "read_output", json!({})).await;
+    assert_eq!(out["stdout"]["text"], "3 40\n", "{out}");
     let _ = std::fs::remove_dir_all(&base);
 }
 

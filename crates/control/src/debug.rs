@@ -3158,10 +3158,12 @@ impl DebugSession {
                     prologue_note = Some((
                         addr,
                         format!(
-                            "placed past {name}'s Go stack-check prologue (prologue_end), as gdb \
-                             and Delve do: a goroutine that grows its stack or is preempted \
-                             there runs the entry again, which would stop twice for one call. \
-                             Set {name}+0 to stop at the entry itself."
+                            "placed right after {name}'s Go stack check (cmp [r14+0x10]; jbe to \
+                             runtime.morestack), before its frame is set up: a goroutine that \
+                             grows its stack or is preempted at the check runs the entry again, \
+                             which would stop twice for one call. The return address is still \
+                             at [rsp] and the arguments in their registers. Set {name}+0 to \
+                             stop at the entry itself."
                         ),
                     ));
                     addr = body;
@@ -3231,14 +3233,18 @@ impl DebugSession {
     }
 
     /// Where a breakpoint on the bare function name `spec`, resolved to `addr`, goes past
-    /// a Go function's prologue (#622), or `None` to stay on `addr`. A Go function opens
-    /// with its stack check (`cmp 0x10(%r14),%r12; jbe` to `runtime.morestack`): a
-    /// goroutine whose stack must grow, or that is asked to yield there (`stackguard0`
-    /// set to `stackPreempt`), comes back to the first instruction and runs it again, so
-    /// a breakpoint there reports one call twice. As gdb and Delve do, a breakpoint on a
-    /// Go function's name goes to its body start (`prologue_end` in the line table,
-    /// `FrameScope::body_start`), past the check. `name+0`, `file:line`, an address, a C
-    /// or C++ function and a Go assembly one (no `.go` line rows) stay on `addr`.
+    /// a Go function's stack check (#622), or `None` to stay on `addr`. A Go function
+    /// opens with `cmp rsp|r12,[r14+0x10]; jbe` to a call of `runtime.morestack*`: a
+    /// goroutine whose stack must grow, or that is asked to yield there (`stackguard0` set
+    /// to `stackPreempt`), comes back to the first instruction and runs it again, so a
+    /// breakpoint there reports one call twice. The breakpoint goes right after the `jbe`
+    /// instead, which each call passes once. Nothing before it writes rsp or memory, so
+    /// the frame is still the entry's: return address at `[rsp]`, arguments in their
+    /// registers, `force_return` exact (`at_entry_frame`). Only when the entry is exactly
+    /// that check (`disasm::go_stack_check`) and its slow path calls `runtime.morestack*`.
+    /// A function without one (an optimized leaf, `//go:nosplit`), `name+0`, `file:line`,
+    /// an address, and C, C++ or Go assembly functions stay on `addr`. Returns the
+    /// address after the check.
     fn past_go_prologue(&mut self, spec: Option<&str>, addr: u64) -> Option<u64> {
         let spec = spec?.trim();
         if spec.is_empty() || spec.contains(['+', ':']) {
@@ -3249,13 +3255,19 @@ impl DebugSession {
         if loc.symbol.is_none() || loc.offset != 0 || !loc.file.as_deref()?.ends_with(".go") {
             return None;
         }
-        let (path, rel, bias) = resolver.module_of(addr)?;
         let (start, size) = resolver.function_bounds(addr)?;
-        let body = crate::symbols::frame_variables(&path, rel)
-            .ok()?
-            .body_start?
-            .wrapping_add(bias);
-        (body > addr && body < start + size).then_some(body)
+        let entry = self.read_code_unpatched(addr, 32).ok()?;
+        let (after, slow) = crate::disasm::go_stack_check(&entry, addr)?;
+        if after >= start + size {
+            return None;
+        }
+        // The slow path spills the argument registers, then calls morestack.
+        let slow_code = self.read_code_unpatched(slow, 96).ok()?;
+        let call = crate::disasm::decode(&slow_code, slow, 16)
+            .into_iter()
+            .find(|i| i.flow.is_some())?;
+        let callee = call.target.and_then(|t| resolver.locate(t)?.symbol)?;
+        (call.flow == Some("call") && callee.starts_with("runtime.morestack")).then_some(after)
     }
 
     /// Whether `addr` starts an instruction. Symbol starts and DWARF line-table rows are
@@ -5639,8 +5651,8 @@ impl DebugSession {
             }
             let block = *block.get_or_insert_with(|| {
                 let syscall = self
-                    .read_code_unpatched(addr, 2)
-                    .map_or(true, |b| is_syscall_insn(&b));
+                    .read_code_unpatched(addr, crate::disasm::MAX_INSN_LEN)
+                    .map_or(true, |b| crate::disasm::is_syscall(&b));
                 !syscall
             });
             (end, watch_hit) = if block {
@@ -8476,14 +8488,6 @@ fn step_off_block_mask() -> u64 {
         .fold(u64::MAX, |mask, &sig| mask & !(1u64 << (sig as u32 - 1)))
 }
 
-/// `bytes` start a system call instruction: `syscall`, `sysenter` or `int 0x80`.
-fn is_syscall_insn(bytes: &[u8]) -> bool {
-    matches!(
-        bytes,
-        [0x0f, 0x05, ..] | [0x0f, 0x34, ..] | [0xcd, 0x80, ..]
-    )
-}
-
 /// Before `tid` resumes or is detached with `sig`, whose stop had siginfo `si`: a
 /// thread no longer in that signal's delivery-stop (a step-off stepped on past it and
 /// held the stop, #489) is in the step's SIGTRAP stop, and the kernel would hand the
@@ -10168,9 +10172,28 @@ struct FramePop {
     unsafe_reasons: Vec<String>,
 }
 
+/// `pc` in the function starting at `start` still has the entry's frame: it is the first
+/// instruction, or the one right after Go's stack check (`disasm::go_stack_check`), which
+/// touches only r12 and flags. Go binaries have no `.eh_frame`, so without this a
+/// `force_return` at a Go function-name breakpoint would have no exact unwind (#622).
+fn at_entry_frame(read_u64: &dyn Fn(u64) -> Option<u64>, start: u64, pc: u64) -> bool {
+    if pc == start {
+        return true;
+    }
+    let mut code = Vec::with_capacity(32);
+    for i in 0..4 {
+        match read_u64(start + i * 8) {
+            Some(word) => code.extend_from_slice(&word.to_le_bytes()),
+            None => break,
+        }
+    }
+    crate::disasm::go_stack_check(&code, start).is_some_and(|(after, _)| after == pc)
+}
+
 /// Unwind frames `0..=frame` from the registers `regs`, tracking the callee-saved
 /// registers each frame restores. `.eh_frame` rules first; without CFI, a pc at its
-/// function's first instruction pops exactly (`rip = [rsp]`, `rsp += 8`), and anything
+/// function's first instruction, or right after a Go stack check, pops exactly
+/// (`rip = [rsp]`, `rsp += 8`), and anything
 /// else falls back to the frame-pointer chain and is marked unsafe. Errors are frames
 /// that cannot be popped at all.
 fn plan_frame_pop(
@@ -10258,9 +10281,11 @@ fn plan_frame_pop(
                 if depth == 0
                     && resolver
                         .function_bounds(pc)
-                        .is_some_and(|(start, _)| start == pc) =>
+                        .is_some_and(|(start, _)| at_entry_frame(read_u64, start, pc)) =>
             {
-                // First instruction: nothing pushed yet, the return address is at [rsp].
+                // First instruction, or right past a Go stack check (where a breakpoint on
+                // a Go function's name sits, #622): nothing pushed yet, the return
+                // address is at [rsp].
                 let ra = read_u64(sp)
                     .ok_or_else(|| format!("return address at [rsp] 0x{sp:x} is unreadable"))?;
                 (ra, sp.wrapping_add(8), "entry")
@@ -10524,6 +10549,16 @@ fn unwind_step(
                 .and_then(|o| read_u64(cfa.wrapping_add_signed(o)))
                 .unwrap_or(bp);
             Ok((ra, cfa, saved_bp, "cfi"))
+        }
+        // Frame 0 still with its entry's frame (no CFI, as in Go): rbp is the caller's, so
+        // the frame-pointer chain would skip the caller (#622).
+        None if depth == 0
+            && resolver
+                .function_bounds(pc)
+                .is_some_and(|(start, _)| at_entry_frame(read_u64, start, pc)) =>
+        {
+            let ra = read_u64(sp).ok_or("unreadable_frame")?;
+            Ok((ra, sp.wrapping_add(8), bp, "entry"))
         }
         None if bp != 0 && bp > sp.saturating_sub(1) => {
             match (read_u64(bp.wrapping_add(8)), read_u64(bp)) {
