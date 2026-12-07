@@ -409,3 +409,108 @@ async fn a_merged_sigstop_taken_by_a_step_off_is_reported_once() {
     assert_eq!(reported, 3, "{stop}");
     assert_eq!(stop["stop_reason"]["kind"], "exiting", "{stop}");
 }
+
+/// #637: a SIGCONT discards the SIGSTOP Petard queued for a thread that could not take
+/// it (the worker, in `vfork`). Petard still counted it as on its way and never sent
+/// another, so every later `continue` handed back with the worker in `unstopped_tids`
+/// and never resumed the target. Another SIGSTOP is sent: the worker is collected and
+/// the target runs again, every thread stopped at the end.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_unstopped_threads_sigstop_discarded_by_a_sigcont_is_sent_again() {
+    let _serial = crate::tracer::TEST_SERIAL.lock().await;
+    let (state, root) = pthread_state("sigcont-unstopped", "ms", MERGED_SIGSTOP_FIXTURE).await;
+    let (mut target, pid, worker) = merged_fixture_attached(&state, &root).await;
+    let cont = tokio::spawn({
+        let state = state.clone();
+        async move { call_tool("continue", json!({ "timeout_ms": 60000 }), &state).await }
+    });
+    assert_eq!(worker_in_vfork(pid), worker);
+    std::fs::write(root.join("usr1-now"), b"").unwrap();
+    let stop = tokio::time::timeout(std::time::Duration::from_secs(20), cont)
+        .await
+        .expect("continue wedged")
+        .unwrap()
+        .expect("continue");
+    assert_eq!(
+        stop["stop_reason"]["unstopped_tids"],
+        json!([worker]),
+        "{stop}"
+    );
+    unsafe { libc::kill(pid, libc::SIGCONT) };
+    let sigpnd = proc_status(worker, "SigPnd:").expect("worker status");
+    assert_eq!(
+        u64::from_str_radix(&sigpnd, 16).unwrap() & (1 << (libc::SIGSTOP - 1)),
+        0,
+        "the SIGCONT discarded the worker's SIGSTOP"
+    );
+    target.release();
+    // The SIGCONT itself stops a thread once (`signal_policy` stops it by default).
+    let mut seen = Vec::new();
+    for _ in 0..5 {
+        let (s, ms) = timed(&state, "continue", json!({ "timeout_ms": 300 })).await;
+        let r = &s["stop_reason"];
+        assert!(ms < 3000, "{ms} ms: {s}");
+        assert!(
+            r["kind"] == "timeout" || r["signal"] == "SIGCONT",
+            "{s}, after {seen:?}"
+        );
+        seen.push((r["kind"].clone(), r["unstopped_tids"].clone(), ms));
+    }
+    let ran = |(kind, unstopped, ms): &(Value, Value, u64)| {
+        kind == "timeout" && unstopped.is_null() && *ms >= 300
+    };
+    assert!(
+        seen[2..].iter().all(ran),
+        "the target runs again, every thread stopped at the end: {seen:?}"
+    );
+    bounded(&state, "detach", json!({}), pid).await;
+    target.expect_lines(&["back"]);
+    target.runs_untraced();
+}
+
+/// Creates and joins four threads, then calls `joined`.
+const BORN_FIXTURE: &str = r#"#include <pthread.h>
+static void *worker(void *a) { return a; }
+__attribute__((noinline)) void joined(void) { __asm__ volatile(""); }
+int main(void) {
+    for (int i = 0; i < 4; i++) {
+        pthread_t t;
+        pthread_create(&t, 0, worker, 0);
+        pthread_join(t, 0);
+    }
+    joined();
+    return 0;
+}
+"#;
+
+/// #628 item 5: a thread an attach took over that was born traced under an earlier
+/// session's options, kept in another stop with its start-up SIGSTOP still queued
+/// (`Task::startup_sigstop_queued`). That SIGSTOP reads as `SI_USER` from pid 0, as one
+/// sent from outside the pid namespace would, and Petard shares the target's pid
+/// namespace here, so pid 0 is someone else's: it must still be taken as the start-up
+/// stop and swallowed, not reported. `BORN_AS_ADOPTED_FOR` enters each new thread in
+/// that state; its start-up SIGSTOP is the kernel's real one.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_queued_startup_sigstop_of_a_thread_taken_over_is_not_reported() {
+    let _serial = crate::tracer::TEST_SERIAL.lock().await;
+    let (state, _root) = pthread_state("startup-sigstop-queued", "born", BORN_FIXTURE).await;
+    let pid = tool(&state, "launch", json!({ "binary": "born" })).await["pid"]
+        .as_i64()
+        .unwrap() as i32;
+    struct Unset;
+    impl Drop for Unset {
+        fn drop(&mut self) {
+            *crate::debug::BORN_AS_ADOPTED_FOR
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()) = None;
+        }
+    }
+    let _unset = Unset;
+    *crate::debug::BORN_AS_ADOPTED_FOR.lock().unwrap() = Some(pid);
+    tool(&state, "set_breakpoint", json!({ "addr": "joined" })).await;
+    let stop = cont(&state).await;
+    assert_eq!(stop["stop_reason"]["kind"], "breakpoint", "{stop}");
+    assert_eq!(stop["stop_reason"]["threads_created"], 4, "{stop}");
+    let stop = cont_to_exit(&state).await;
+    assert_eq!(stop["stop_reason"]["kind"], "exited", "{stop}");
+}

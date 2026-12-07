@@ -738,9 +738,15 @@ mod attach_signal_edge_tests {
 
     /// #628: a SIGCONT generated right after PTRACE_ATTACH discards the attach SIGSTOP.
     /// Here the task sleeps in `vfork` meanwhile and blocks SIGCONT, so no stop comes for
-    /// it either (as when another, untraced thread takes a process-directed SIGCONT):
-    /// it would run on and the attach wait out its whole limit. It gets another SIGSTOP
-    /// and stops soon after its vfork child exits.
+    /// it either (as when another, untraced thread takes a process-directed SIGCONT).
+    /// It gets another SIGSTOP and stops soon after its vfork child exits.
+    ///
+    /// Without that SIGSTOP the attach does not wait out its limit here: the first stop
+    /// comes when the vfork child exits, for that child's SIGCHLD, and with no SIGSTOP
+    /// pending it is taken as the attach stop, the SIGCHLD held (`found.signals`), so
+    /// that is the assertion that fails (#637). With it, the thread-directed SIGSTOP is
+    /// dequeued before the process-directed SIGCHLD and is the attach stop. A thread
+    /// that sleeps on with no signal coming would wait out the limit.
     #[test]
     fn attach_wait_queues_a_sigstop_a_sigcont_discarded() {
         let _serial = crate::tracer::TEST_SERIAL.blocking_lock();

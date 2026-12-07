@@ -142,7 +142,33 @@ impl DebugSession {
         reason.breakpoints_dropped =
             (!q.breakpoints_dropped.is_empty()).then_some(q.breakpoints_dropped);
     }
+}
 
+/// Tests only: the tgid whose new threads are entered as an attach enters a thread
+/// born traced under an earlier session's options and taken over in another stop
+/// (#628 item 5): its start-up SIGSTOP still queued, marked as a SIGSTOP of Petard's
+/// (`sigstop_pending`) and as that start-up one (`startup_sigstop_queued`). The
+/// start-up SIGSTOP then arrives as it does for such a thread, read as `SI_USER` from
+/// pid 0.
+#[cfg(test)]
+pub(crate) static BORN_AS_ADOPTED_FOR: Mutex<Option<i32>> = Mutex::new(None);
+
+#[cfg(test)]
+fn born_as_adopted_for_test(tasks: &mut Tasks, child: i32) {
+    let wanted = *BORN_AS_ADOPTED_FOR
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    if wanted != Some(tasks.leader) {
+        return;
+    }
+    if let Some(t) = tasks.get_mut(child) {
+        t.awaiting_initial_stop = false;
+        t.sigstop_pending = true;
+        t.startup_sigstop_queued = true;
+    }
+}
+
+impl DebugSession {
     /// New threads join the task table (and count in `threads_created`); forked children
     /// are let go. Fork, vfork and exec are recorded for the next stop result
     /// (`record_proc_event`). Returns true for an exit stop `stop_at_exit` asks to
@@ -155,6 +181,8 @@ impl DebugSession {
             if let Some(child) = new_task() {
                 if let Ok(slot) = self.active_slot_mut() {
                     slot.tasks.add_new_thread(child);
+                    #[cfg(test)]
+                    born_as_adopted_for_test(&mut slot.tasks, child);
                 }
                 if let Some(pid) = self.active_pid {
                     self.proc_events.entry(pid).or_default().threads_created += 1;

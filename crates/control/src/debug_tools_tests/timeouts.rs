@@ -414,3 +414,69 @@ async fn detach_after_an_unanswered_timeout_leaves_the_target_running_untraced()
         libc::waitpid(pid as i32, std::ptr::null_mut(), 0);
     }
 }
+
+/// Eight threads each create a detached thread every 50 µs, and each of those creates
+/// and joins one more (#637).
+const CHURN_FIXTURE: &str = r#"#include <pthread.h>
+#include <stdio.h>
+#include <unistd.h>
+static void *short_lived(void *a) { return a; }
+static void *nested(void *a) {
+    pthread_t t;
+    if (pthread_create(&t, 0, short_lived, 0) == 0) pthread_join(t, 0);
+    return a;
+}
+static void *churner(void *a) {
+    (void)a;
+    for (;;) {
+        pthread_t t;
+        if (pthread_create(&t, 0, nested, 0) == 0) pthread_detach(t);
+        usleep(50);
+    }
+}
+int main(void) {
+    pthread_t t;
+    for (int i = 0; i < 8; i++) pthread_create(&t, 0, churner, 0);
+    printf("ready\n");
+    fflush(stdout);
+    for (;;) pause();
+}
+"#;
+
+/// #637: under a thread-creation storm `continue {timeout_ms: 20}` never returned: some
+/// thread always had a report, so the wait never reached its deadline, and the
+/// creating threads starved the rest, which piled up by the thousand in their
+/// start-up stops. It now returns within its timeout plus the stop graces, and the
+/// thread count stays bounded.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn continue_with_a_timeout_returns_under_thread_churn() {
+    let _serial = crate::tracer::TEST_SERIAL.lock().await;
+    let (state, root) = pthread_state("churn-637", "churn", CHURN_FIXTURE).await;
+    let target = PipedTarget::spawn(&root, "churn");
+    let pid = target.pid();
+    target.expect_lines(&["ready"]);
+    bounded(&state, "attach", json!({ "pid": pid }), pid).await;
+    let mut worst = (std::time::Duration::ZERO, 0);
+    for cycle in 0..5 {
+        let started = std::time::Instant::now();
+        let stop = within(
+            &state,
+            std::time::Duration::from_secs(30),
+            call_tool("continue", json!({ "timeout_ms": 20 }), &state),
+        )
+        .await
+        .unwrap_or_else(|| panic!("cycle {cycle}: continue wedged"))
+        .expect("continue");
+        let elapsed = started.elapsed();
+        let threads = thread_rows(pid).len();
+        worst = (worst.0.max(elapsed), worst.1.max(threads));
+        assert_eq!(stop["stop_reason"]["kind"], "timeout", "cycle {cycle}");
+        assert!(
+            elapsed < std::time::Duration::from_secs(8),
+            "cycle {cycle}: {elapsed:?}, {threads} threads"
+        );
+        assert!(threads < 2000, "cycle {cycle}: {threads} threads");
+    }
+    eprintln!("churn: worst {:?}, at most {} threads", worst.0, worst.1);
+    bounded(&state, "detach", json!({}), pid).await;
+}
