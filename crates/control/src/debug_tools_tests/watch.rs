@@ -496,7 +496,11 @@ async fn hw_breakpoint_at_a_rip_set_after_a_watch_stop_fires() {
     let r = &stop["stop_reason"];
     assert_eq!(r["kind"], "watchpoint", "{stop}");
     assert_eq!(r["also_hit"], json!([hw]), "{stop}");
-    assert_ne!(eflags(&state).await & EFLAGS_RF, 0, "RF after the watch stop");
+    assert_ne!(
+        eflags(&state).await & EFLAGS_RF,
+        0,
+        "RF after the watch stop"
+    );
     let again = json!({ "addr": store16, "kind": "hardware" });
     let again = set_breakpoint_id(&state, again).await;
     tool(&state, "set_regs", json!({ "regs": { "rip": store16 } })).await;

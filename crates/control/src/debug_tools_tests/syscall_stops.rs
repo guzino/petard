@@ -583,17 +583,31 @@ async fn hw_breakpoint_after_a_syscall_with_rf_set_fires() {
     let _serial = crate::tracer::TEST_SERIAL.lock().await;
     let (state, _root) = pthread_state("debug-646-rf-syscall", "t636", SIGNALS_636_FIXTURE).await;
     let launch = json!({ "binary": "t636", "args": ["calls"] });
-    let pid = tool(&state, "launch", launch).await["pid"].as_i64().unwrap();
+    let pid = tool(&state, "launch", launch).await["pid"]
+        .as_i64()
+        .unwrap();
     let mut ids = Vec::new();
     for at in ["do_getpid+5", "do_getpid+7"] {
-        let bp = tool(&state, "set_breakpoint", json!({ "addr": at, "kind": "hardware" })).await;
+        let bp = tool(
+            &state,
+            "set_breakpoint",
+            json!({ "addr": at, "kind": "hardware" }),
+        )
+        .await;
         ids.push(bp["id"].clone());
     }
     for call in 0..4 {
         let stop = cont(&state).await;
-        assert_eq!(stop["stop_reason"]["breakpoint_id"], ids[0], "call {call}: {stop}");
+        assert_eq!(
+            stop["stop_reason"]["breakpoint_id"], ids[0],
+            "call {call}: {stop}"
+        );
         let regs = tool(&state, "get_regs", json!({})).await;
-        assert_ne!(regs["regs"]["eflags"].as_u64().unwrap() & EFLAGS_RF, 0, "{regs}");
+        assert_ne!(
+            regs["regs"]["eflags"].as_u64().unwrap() & EFLAGS_RF,
+            0,
+            "{regs}"
+        );
         // Odd calls step the `syscall` from the stop; even ones continue.
         let stop = if call % 2 == 1 {
             let step = tool(&state, "step", json!({})).await;
@@ -606,7 +620,11 @@ async fn hw_breakpoint_after_a_syscall_with_rf_set_fires() {
         assert_eq!(r["kind"], "hardware_breakpoint", "call {call}: {stop}");
         assert_eq!(r["breakpoint_id"], ids[1], "call {call}: {stop}");
         let regs = tool(&state, "get_regs", json!({})).await;
-        assert_eq!(regs["regs"]["rax"].as_i64(), Some(pid), "call {call}: {regs}");
+        assert_eq!(
+            regs["regs"]["rax"].as_i64(),
+            Some(pid),
+            "call {call}: {regs}"
+        );
         assert_eq!(read_u64_at(&state, "calls").await, call, "call {call}");
     }
 }

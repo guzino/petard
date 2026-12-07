@@ -4557,8 +4557,20 @@ int main() {
             0,
         ];
         let big = endian == gimli::RunTimeEndian::Big;
-        let u16_bytes = |v: u16| if big { v.to_be_bytes() } else { v.to_le_bytes() };
-        let u32_bytes = |v: u32| if big { v.to_be_bytes() } else { v.to_le_bytes() };
+        let u16_bytes = |v: u16| {
+            if big {
+                v.to_be_bytes()
+            } else {
+                v.to_le_bytes()
+            }
+        };
+        let u32_bytes = |v: u32| {
+            if big {
+                v.to_be_bytes()
+            } else {
+                v.to_le_bytes()
+            }
+        };
         // unit_length (patched below), version 5, DW_UT_compile, address size 8, abbrev 0.
         let mut info = vec![0u8; 4];
         info.extend(u16_bytes(5));

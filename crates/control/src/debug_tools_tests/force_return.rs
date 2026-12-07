@@ -239,7 +239,11 @@ async fn hw_breakpoint_at_a_moved_rip_fires_despite_rf() {
         let r = &stop["stop_reason"];
         assert_eq!(r["kind"], "hardware_breakpoint", "{how}: {stop}");
         assert_eq!(r["breakpoint_id"], entry["id"], "{how}: {stop}");
-        assert_ne!(eflags(&state).await & EFLAGS_RF, 0, "{how}: RF after the hw stop");
+        assert_ne!(
+            eflags(&state).await & EFLAGS_RF,
+            0,
+            "{how}: RF after the hw stop"
+        );
         let back = json!({ "addr": "*(u64)$rsp", "kind": "hardware" });
         let back = tool(&state, "set_breakpoint", back).await;
         let to = back["addr"].as_u64().expect("return address");
@@ -252,7 +256,11 @@ async fn hw_breakpoint_at_a_moved_rip_fires_despite_rf() {
             let set = json!({ "regs": { "rip": to, "rsp": sp + 8, "rax": u64::MAX } });
             tool(&state, "set_regs", set).await;
         }
-        assert_eq!(eflags(&state).await & EFLAGS_RF, 0, "{how}: RF at the new rip");
+        assert_eq!(
+            eflags(&state).await & EFLAGS_RF,
+            0,
+            "{how}: RF at the new rip"
+        );
         let stop = cont(&state).await;
         let r = &stop["stop_reason"];
         assert_eq!(r["kind"], "hardware_breakpoint", "{how}: {stop}");
@@ -266,7 +274,10 @@ async fn hw_breakpoint_at_a_moved_rip_fires_despite_rf() {
         assert_eq!(exit["stop_reason"]["kind"], "exited", "{how}: {exit}");
         let out = tool(&state, "read_output", json!({})).await;
         let stdout = text(&out["stdout"]["text"]);
-        assert!(stdout.starts_with("parse=-1,2 calls=1\n"), "{how}: {stdout}");
+        assert!(
+            stdout.starts_with("parse=-1,2 calls=1\n"),
+            "{how}: {stdout}"
+        );
     }
 }
 

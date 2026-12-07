@@ -711,13 +711,25 @@ fn moving_rip_clears_a_stale_rf() {
     let base = 0x246;
     let at = |rip: u64, eflags: u64| serde_json::json!({ "rip": rip, "eflags": eflags });
     // RF set for the instruction at 0x1000: kept there, dropped at 0x2000.
-    assert_eq!(moved_rip_eflags(&at(0x1000, base | rf), 0x1000, base | rf), base | rf);
-    assert_eq!(moved_rip_eflags(&at(0x1000, base | rf), 0x2000, base | rf), base);
+    assert_eq!(
+        moved_rip_eflags(&at(0x1000, base | rf), 0x1000, base | rf),
+        base | rf
+    );
+    assert_eq!(
+        moved_rip_eflags(&at(0x1000, base | rf), 0x2000, base | rf),
+        base
+    );
     // The write sets RF on purpose at the new rip, or puts back an earlier RF.
-    assert_eq!(moved_rip_eflags(&at(0x1000, base), 0x2000, base | rf), base | rf);
+    assert_eq!(
+        moved_rip_eflags(&at(0x1000, base), 0x2000, base | rf),
+        base | rf
+    );
     // Without RF nothing changes; other flags are kept either way.
     assert_eq!(moved_rip_eflags(&at(0x1000, base), 0x2000, base), base);
-    assert_eq!(moved_rip_eflags(&at(0x1000, base | rf), 0x2000, 0x202 | rf), 0x202);
+    assert_eq!(
+        moved_rip_eflags(&at(0x1000, base | rf), 0x2000, 0x202 | rf),
+        0x202
+    );
 }
 
 #[test]
