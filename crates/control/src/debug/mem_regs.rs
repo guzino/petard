@@ -198,8 +198,12 @@ impl DebugSession {
             .get("rip")
             .and_then(Value::as_u64)
             .and_then(|rip| self.resolver().ok()?.label(rip));
-        let mut out =
-            serde_json::json!({ "regs": regs, "pc_location": pc_location, "tid": tid.as_raw() });
+        let mut out = serde_json::json!({
+            "regs_hex": regs_hex(&regs),
+            "regs": regs,
+            "pc_location": pc_location,
+            "tid": tid.as_raw(),
+        });
         // At a syscall-entry stop rax is no result yet (#636): say what the thread is at.
         if let Some(entry) = syscall_entry_of(tid.as_raw()) {
             out["syscall_entry"] = entry;
@@ -275,6 +279,32 @@ pub(super) fn parse_maps(pid: i32) -> Result<Vec<MapEntry>> {
         .iter()
         .map(MapEntry::from)
         .collect())
+}
+
+impl MapEntry {
+    /// The `maps` tool row: the numeric bounds plus `start_hex` / `end_hex` (#671), so
+    /// alignment and page or cage boundaries read without arithmetic.
+    pub fn to_json(&self) -> serde_json::Value {
+        serde_json::json!({
+            "start": self.start,
+            "end": self.end,
+            "start_hex": format!("0x{:x}", self.start),
+            "end_hex": format!("0x{:x}", self.end),
+            "perms": self.perms,
+            "path": self.path,
+        })
+    }
+}
+
+/// `get_regs`' `regs_hex` (#671): each numeric register of `regs` as a lowercase
+/// `"0x..."` string under the same key. `regs` itself stays numeric for `set_regs`.
+pub(super) fn regs_hex(regs: &serde_json::Value) -> serde_json::Value {
+    let hex = regs
+        .as_object()
+        .into_iter()
+        .flatten()
+        .filter_map(|(k, v)| Some((k.clone(), format!("0x{:x}", v.as_u64()?).into())));
+    serde_json::Value::Object(hex.collect())
 }
 
 impl From<&memory::MemRegion> for MapEntry {
