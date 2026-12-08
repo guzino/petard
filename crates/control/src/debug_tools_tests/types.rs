@@ -727,6 +727,7 @@ async fn type_layout_places_virtual_bases_from_the_vtable() {
                struct M3 : M2, virtual V { int m3; };\n\
                struct Offs { long l_v, di_lv, di_rv, m2_m1, m2_w, m3_m1, m3_w, m3_v; };\n\
                AnonTd g_anon_td; L g_l; Diamond g_di; M2 g_m2; M3 g_m3; Offs g_offs;\n\
+               n1::T g_t1; n2::T g_t2;\n\
                char g_raw[64];\n\
                #define OFF(o, p) ((char *)(p) - (char *)&(o))\n\
                int main() {\n\

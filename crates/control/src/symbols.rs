@@ -4584,6 +4584,10 @@ struct AnonTd : n1::T, n2::T { int at; };
 typedef struct { int g; } G;
 struct OneAnon : G { int o; };
 AnonTd g_anon_td; OneAnon g_one_anon;
+n1::T g_t1; n2::T g_t2; G g_g;
+namespace n3 { typedef struct { int q; } U; }
+namespace n4 { typedef struct { int q; } U; }
+struct Untyped : n3::U, n4::U { int u; } g_untyped;
 #define AT(o, T, path, p) printf(#T " " path " %td\n", (char *)(p) - (char *)&o)
 int main() {
   Derived dd; Multi mu; Ebo eb; Ebo2 e2; Nested ne; Diamond di;
@@ -4721,6 +4725,25 @@ int main() {
             let (_, _, members) = type_layout(path, "OneAnon", 1).unwrap();
             let names: Vec<_> = members.iter().map(|m| m.name.as_str()).collect();
             assert_eq!(names, ["G", "G.g", "o"], "{tag}: {members:?}");
+            // Typedefs nothing else uses: gcc still names the classes (by their linkage
+            // name), clang writes no typedef, and its bases keep `<anon>` in their scopes.
+            let (_, _, members) = type_layout(path, "Untyped", 1).unwrap();
+            let names: Vec<_> = members.iter().map(|m| m.name.as_str()).collect();
+            let want = if cc == "g++" {
+                ["n3::U", "n3::U.q", "n4::U", "n4::U.q", "u"]
+            } else {
+                [
+                    "n3::<anon>",
+                    "n3::<anon>.q",
+                    "n4::<anon>",
+                    "n4::<anon>.q",
+                    "u",
+                ]
+            };
+            assert!(
+                names == want || names == ["n3::U", "n3::U.q", "n4::U", "n4::U.q", "u"],
+                "{tag}: {members:?}"
+            );
             // With a live object, a virtual base is placed from the subobject whose class
             // names it, reading the slot the DWARF expression gives (the ABI's -24 here).
             let slots = std::cell::RefCell::new(Vec::new());
@@ -5637,9 +5660,10 @@ fn base_name<'a>(
 
 /// The scoped typedef name (`n1::T`) of the nameless class DIE at `at` in `u`, for a class
 /// named only by a typedef for linkage purposes. gcc gives the class the mangled name as
-/// `DW_AT_linkage_name` (`N2n11TE`) and no typedef DIE; clang writes the typedef, which is
-/// looked for in the class's unit and in `near` (the unit using it, which refers to a
-/// type unit's class by signature).
+/// `DW_AT_linkage_name` (`N2n11TE`) and no typedef DIE. clang gives it neither name and
+/// writes the typedef only when a variable or member uses it; that typedef is looked for
+/// in the class's unit, in `near` (the unit using the class as a base) and, for a class
+/// in a type unit, in every compile unit.
 fn typedef_name_of<'a>(
     dwarf: &gimli::Dwarf<Reader<'a>>,
     near: &gimli::Unit<Reader<'a>>,
@@ -5662,7 +5686,7 @@ fn typedef_name_of<'a>(
         return Some(name);
     }
     let target = (u.header.offset(), at);
-    for unit in [u, near] {
+    let named_in = |unit: &gimli::Unit<Reader<'a>>| {
         let mut found = None;
         let mut entries = unit.entries();
         while let Ok(Some(e)) = entries.next_dfs() {
@@ -5686,8 +5710,28 @@ fn typedef_name_of<'a>(
                 break;
             }
         }
-        if let Some(name) = found.and_then(|o| qualified_name(dwarf, unit, o)) {
-            return Some(name.strip_prefix("::").unwrap_or(&name).to_string());
+        let name = qualified_name(dwarf, unit, found?)?;
+        Some(name.strip_prefix("::").unwrap_or(&name).to_string())
+    };
+    if let Some(name) = named_in(u).or_else(|| named_in(near)) {
+        return Some(name);
+    }
+    // A class in a type unit (clang's -fdebug-types-section) is shared, so its typedef
+    // may be in any compile unit; outside one, another unit's typedef names its own copy.
+    if !matches!(
+        u.header.type_(),
+        gimli::UnitType::Type { .. } | gimli::UnitType::SplitType { .. }
+    ) {
+        return None;
+    }
+    let seen = [u.header.offset(), near.header.offset()];
+    let mut headers = dwarf.units();
+    while let Ok(Some(h)) = headers.next() {
+        if seen.contains(&h.offset()) {
+            continue;
+        }
+        if let Some(name) = dwarf.unit(h).ok().as_ref().and_then(named_in) {
+            return Some(name);
         }
     }
     None
