@@ -190,7 +190,7 @@ impl DebugSession {
             "pid": raw,
             "binary": binary,
             "cwd": cwd.map(|d| d.display().to_string()),
-            "maps": maps,
+            "maps": maps.iter().map(MapEntry::to_json).collect::<Vec<_>>(),
             "active_pid": raw,
             "target_count": self.targets.len(),
             "env_defaults": env_defaults,
