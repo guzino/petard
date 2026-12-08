@@ -1021,6 +1021,49 @@ pub(crate) fn pin_cargo_target_dir(cmd: &mut Command, project_root: &Path) {
         .env("CARGO_BUILD_TARGET_DIR", project_root.join("target"));
 }
 
+/// Whether a cargo command run in `cwd` builds a different workspace than the project
+/// root's, such as an unrelated `tools/foo/Cargo.toml` inside the project. Pinning that one
+/// to `<project>/target` too would share one target dir between two workspaces: they
+/// contend for its lock and same-named binaries overwrite each other.
+///
+/// It follows cargo's own lookup, cheaply: the nearest `Cargo.toml` from `cwd` up is the
+/// package, and its workspace root is the nearest `Cargo.toml` from there up with a
+/// `[workspace]` table. Below the project root, such a root means another workspace. A
+/// nested package with none belongs to the project root's workspace when the root's
+/// manifest has `[workspace]`, and is its own workspace otherwise. A `cwd` outside the
+/// project, or one that cannot be resolved, counts as the project's own. A
+/// `package.workspace` key pointing elsewhere is not followed.
+pub(crate) fn in_other_cargo_workspace(project_root: &Path, cwd: &Path) -> bool {
+    let (Ok(root), Ok(cwd)) = (project_root.canonicalize(), cwd.canonicalize()) else {
+        return false;
+    };
+    if cwd == root || !cwd.starts_with(&root) {
+        return false;
+    }
+    let mut found_package = false;
+    for dir in cwd.ancestors().take_while(|d| *d != root) {
+        let manifest = dir.join("Cargo.toml");
+        if manifest.is_file() {
+            if has_workspace_table(&manifest) {
+                return true;
+            }
+            found_package = true;
+        }
+    }
+    found_package && !has_workspace_table(&root.join("Cargo.toml"))
+}
+
+/// A `[workspace]` (or `[workspace.*]`) table header in a cargo manifest.
+fn has_workspace_table(manifest: &Path) -> bool {
+    std::fs::read_to_string(manifest).is_ok_and(|text| {
+        text.lines().any(|line| {
+            line.trim_start()
+                .strip_prefix("[workspace")
+                .is_some_and(|rest| rest.starts_with([']', '.']))
+        })
+    })
+}
+
 /// Cargo / rustc tool commands: the workspace's own CARGO_HOME, artifacts in the project's
 /// own `target/` (see `pin_cargo_target_dir`), and no forced colour so the summary parsers
 /// see plain text.
@@ -1361,6 +1404,48 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
         dir
+    }
+
+    /// #663: a cwd in a nested cargo workspace is not the project's own.
+    #[test]
+    fn nested_cargo_workspaces_are_told_apart() {
+        let root = temp_project();
+        let write = |rel: &str, text: &str| {
+            let path = root.join(rel);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, text).unwrap();
+        };
+        let mkdir = |rel: &str| fs::create_dir_all(root.join(rel)).unwrap();
+        let other = |rel: &str| in_other_cargo_workspace(&root, &root.join(rel));
+        write("tools/ws/Cargo.toml", "[workspace]\nmembers = [\"a\"]\n");
+        write("tools/ws/a/Cargo.toml", "[package]\nname = \"a\"\n");
+        mkdir("tools/ws/a/src");
+        write("tools/solo/Cargo.toml", "[package]\nname = \"solo\"\n");
+        write(
+            "tools/deps/Cargo.toml",
+            "[workspace.dependencies]\nx = \"1\"\n",
+        );
+        mkdir("docs/notes");
+
+        // No root manifest: any nested package is its own workspace.
+        assert!(other("tools/ws"));
+        assert!(other("tools/ws/a/src"));
+        assert!(other("tools/solo"));
+        assert!(other("tools/deps"));
+        assert!(!other("docs/notes"));
+        assert!(!other("."));
+        assert!(!in_other_cargo_workspace(&root, &std::env::temp_dir()));
+
+        // A root package without `[workspace]`: still separate.
+        write("Cargo.toml", "[package]\nname = \"root\"\n# [workspace]\n");
+        assert!(other("tools/solo"));
+        // A root workspace takes in a nested package without `[workspace]` of its own, but
+        // not one with it.
+        write("Cargo.toml", "[package]\nname = \"root\"\n\n[workspace]\n");
+        assert!(!other("tools/solo"));
+        assert!(!other("docs/notes"));
+        assert!(other("tools/ws/a/src"));
+        let _ = fs::remove_dir_all(&root);
     }
 
     #[tokio::test]

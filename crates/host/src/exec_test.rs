@@ -370,6 +370,7 @@ const ST_8BIT: char = '\u{9c}';
 /// forces colour (`CARGO_TERM_COLOR=always`, `FORCE_COLOR`) or hyperlinks:
 /// - CSI, `ESC [` or 8-bit U+009B: parameter / intermediate bytes, then one final byte.
 /// - OSC, `ESC ]` (such as OSC 8 hyperlinks): everything up to BEL or ST (`ESC \`).
+/// - DCS, SOS, PM and APC, `ESC P` / `ESC X` / `ESC ^` / `ESC _`: everything up to ST.
 /// - Charset designation, `ESC (` / `ESC )`, plus the one character after it.
 /// - Any other `ESC` plus a final byte (0x40..=0x7E), such as `ESC M`.
 ///
@@ -392,31 +393,14 @@ pub fn strip_ansi(s: &str) -> std::borrow::Cow<'_, str> {
                 }
                 Some(']') => {
                     chars.next();
-                    // OSC: the payload runs to BEL or ST. A newline ends a malformed one
-                    // early (and is kept).
-                    while let Some(&c) = chars.peek() {
-                        match c {
-                            '\n' => break,
-                            '\x07' | ST_8BIT => {
-                                chars.next();
-                                break;
-                            }
-                            // ST (`ESC \`) ends it. Any other ESC ends a malformed one
-                            // and starts the next escape.
-                            '\x1b' => {
-                                let mut ahead = chars.clone();
-                                ahead.next();
-                                if ahead.peek() == Some(&'\\') {
-                                    chars = ahead;
-                                    chars.next();
-                                }
-                                break;
-                            }
-                            _ => {
-                                chars.next();
-                            }
-                        }
-                    }
+                    skip_control_string(&mut chars, true);
+                    false
+                }
+                // DCS, SOS, PM, APC: a payload up to ST, like OSC (but BEL does not end
+                // one). Checked before the two-byte `ESC` + final byte case below.
+                Some('P' | 'X' | '^' | '_') => {
+                    chars.next();
+                    skip_control_string(&mut chars, false);
                     false
                 }
                 Some('(' | ')') => {
@@ -441,6 +425,11 @@ pub fn strip_ansi(s: &str) -> std::borrow::Cow<'_, str> {
         if csi {
             // Parameter (0x30..=0x3F) and intermediate (0x20..=0x2F) bytes, then one final
             // byte. Anything else ends a malformed sequence and is kept.
+            //
+            // A CSI with no parameters takes the next letter as its final byte, so a stray
+            // `ESC [` before text eats one letter (`ESC [test` becomes `est`). That is
+            // kept on purpose: `ESC [m` and `ESC [K` are real parameterless sequences and
+            // look the same, and a real CSI always ends in a final byte.
             while let Some(&c) = chars.peek() {
                 if ('\x20'..='\x3f').contains(&c) {
                     chars.next();
@@ -454,6 +443,37 @@ pub fn strip_ansi(s: &str) -> std::borrow::Cow<'_, str> {
         }
     }
     std::borrow::Cow::Owned(out)
+}
+
+/// Skips a control string's payload (OSC, DCS, SOS, PM, APC) after its introducer, up to and
+/// including ST (`ESC \` or U+009C), or BEL as well when `bel_ends` (OSC only). A newline
+/// ends a malformed one early and is kept; any other ESC ends it and starts the next escape.
+fn skip_control_string(chars: &mut std::iter::Peekable<std::str::Chars<'_>>, bel_ends: bool) {
+    while let Some(&c) = chars.peek() {
+        match c {
+            '\n' => break,
+            ST_8BIT => {
+                chars.next();
+                break;
+            }
+            '\x07' if bel_ends => {
+                chars.next();
+                break;
+            }
+            '\x1b' => {
+                let mut ahead = chars.clone();
+                ahead.next();
+                if ahead.peek() == Some(&'\\') {
+                    *chars = ahead;
+                    chars.next();
+                }
+                break;
+            }
+            _ => {
+                chars.next();
+            }
+        }
+    }
 }
 
 /// First failing libtest name, else the first compiler / clippy error, else a rustfmt diff.
@@ -797,6 +817,37 @@ test result: FAILED. 1 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; 
         assert_eq!(strip_ansi("a\x1b\x1b[0mb"), "ab");
         // Charset designation: `ESC (` / `ESC )` and one more character.
         assert_eq!(strip_ansi("a\x1b(Bb\x1b)0c"), "abc");
+    }
+
+    #[test]
+    fn strip_ansi_drops_dcs_sos_pm_apc_payloads() {
+        // Each payload runs to ST, either `ESC \` or the 8-bit U+009C.
+        assert_eq!(strip_ansi("a\x1bP1$r0m\x1b\\b"), "ab");
+        assert_eq!(strip_ansi("a\x1bXsos\u{9c}b"), "ab");
+        assert_eq!(strip_ansi("a\x1b^pm\x1b\\b"), "ab");
+        assert_eq!(strip_ansi("a\x1b_Gi=1;AAAA\x1b\\b"), "ab");
+        // BEL ends only an OSC: in a DCS it is part of the payload.
+        assert_eq!(strip_ansi("a\x1bPx\x07y\x1b\\b"), "ab");
+        // An unterminated one stops at the newline, which is kept, and never joins lines.
+        assert_eq!(strip_ansi("a\x1b_payload\nb"), "a\nb");
+        assert_eq!(
+            strip_ansi("a\x1bPq#0\ntest result: ok"),
+            "a\ntest result: ok"
+        );
+        // Another ESC ends a malformed one and starts the next escape.
+        assert_eq!(strip_ansi("a\x1bPjunk\x1b[31mb\x1b[0m"), "ab");
+        assert_eq!(strip_ansi("a\x1b_x"), "a");
+    }
+
+    /// A CSI with no parameters takes the next character as its final byte when that is a
+    /// letter: `ESC [m` is a real SGR reset, so a stray `ESC [` before text eats a letter.
+    #[test]
+    fn strip_ansi_bare_csi_takes_the_next_letter_as_final() {
+        assert_eq!(strip_ansi("\x1b[test result"), "est result");
+        assert_eq!(strip_ansi("a\x1b[mb"), "ab");
+        assert_eq!(strip_ansi("\u{9b}Kok"), "ok");
+        // A character that cannot be a final byte is kept.
+        assert_eq!(strip_ansi("a\x1b[\u{e9}b"), "a\u{e9}b");
     }
 
     #[test]
