@@ -10,9 +10,33 @@ impl DebugSession {
     pub fn step(&mut self) -> Result<serde_json::Value> {
         let pid = self.require_live_pid()?.as_raw();
         self.memory.resumed(pid);
-        let out = self.step_inner();
+        let mut out = self.step_inner();
+        if let Ok(out) = &mut out {
+            let pc = out["stop_reason"]["pc"].as_u64();
+            if let Some(insn) = pc.and_then(|pc| self.instruction_at(pc)) {
+                out["instruction"] = insn;
+            }
+        }
         self.mem_settle(pid, &out);
         out
+    }
+
+    /// `{addr_hex, bytes, text}` of the instruction at `pc`, planted int3s read as
+    /// their original bytes, as `disassemble` shows them (#668). `None` when the code
+    /// cannot be read or does not decode.
+    fn instruction_at(&mut self, pc: u64) -> Option<serde_json::Value> {
+        self.active_pid?;
+        let bytes = self
+            .read_code_unpatched(pc, crate::disasm::MAX_INSN_LEN)
+            .ok()?;
+        let insn = crate::disasm::decode(&bytes, pc, 1).into_iter().next()?;
+        (!insn.invalid).then(|| {
+            serde_json::json!({
+                "addr_hex": format!("0x{:x}", insn.addr),
+                "bytes": insn.bytes_hex(),
+                "text": insn.text,
+            })
+        })
     }
 
     fn step_inner(&mut self) -> Result<serde_json::Value> {
