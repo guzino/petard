@@ -282,7 +282,7 @@ pub(super) fn sigtrap_cause(code: Option<i32>, dr6_bs: Option<bool>) -> TrapCaus
 /// `kind: "step"` (`signal: "SIGTRAP"`, its `siginfo` kept), not as a signal: a
 /// single-step trap (`TRAP_TRACE`), the trap a step over a system call raises at the
 /// call's return (`TRAP_BRKPT`: `syscall`, `vfork`, the call entered at a syscall
-/// breakpoint) and the ptrace notification of a step into a signal handler
+/// breakpoint, a call interrupted with ERESTARTSYS that the step restarts, #691) and the ptrace notification of a step into a signal handler
 /// (`si_code` `SIGTRAP`). A SIGTRAP the program sent (`si_code <= 0`: `SI_USER`, `SI_TKILL`, ...)
 /// or raised with its own `int3` (`SI_KERNEL`) stays a `signal` stop.
 pub(super) fn mark_plain_step(reason: &mut StopReason) {
