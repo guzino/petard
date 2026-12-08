@@ -48,14 +48,21 @@ impl DebugSession {
             // Delivered anyway, as without `signal`.
             return Ok(None);
         }
-        let foreign_stop = task
-            .foreign_stop(self.active_slot()?.tasks.petard_pid)
-            .then_some(task.siginfo)
-            .flatten();
-        let Some(pending) = task
+        // A reported SIGSTOP someone else sent is the stop `signal` acts on, not a
+        // pass-through signal a step-off left in `deliver` for the resume (#665): that one
+        // keeps its siginfo and is delivered as it would have been.
+        let foreign_stop = (task.withheld.is_none()
+            && threads::is_foreign_sigstop(task.siginfo, self.active_slot()?.tasks.petard_pid))
+        .then_some(task.siginfo)
+        .flatten();
+        let pass_through = task
             .deliver
+            .filter(|_| foreign_stop.is_some())
+            .map(|sig| (sig, task.siginfo_for(sig)));
+        let Some(pending) = foreign_stop
+            .map(|_| Signal::SIGSTOP)
+            .or(task.deliver)
             .or(task.withheld)
-            .or(foreign_stop.map(|_| Signal::SIGSTOP))
         else {
             bail!(
                 "thread {tid} has no pending signal: `signal` applies to the signal stop \
@@ -103,18 +110,40 @@ impl DebugSession {
                 tracing::debug!(tid, %e, "PTRACE_SETSIGINFO for a replacement signal");
             }
         }
-        if let Some(t) = self.active_slot_mut()?.tasks.get_mut(tid) {
-            t.deliver = replacement;
-            t.deliver_siginfo = None;
-            t.withheld = None;
-            if foreign_stop.is_some() {
-                // No longer the stop `detach` keeps.
-                t.siginfo = None;
-            }
-        }
         let pc = get_user_regs(tp)
             .ok()
             .and_then(|r| r.get("rip").and_then(Value::as_u64));
+        let tgid = self.active_slot()?.pid.as_raw();
+        if let Some(t) = self.active_slot_mut()?.tasks.get_mut(tid) {
+            if foreign_stop.is_some() {
+                // No longer the stop `detach` keeps.
+                t.siginfo = None;
+                if let Some(new) = replacement {
+                    // One resume injects one signal: the pass-through one waits in the
+                    // thread's queue instead.
+                    if let Some((sig, si)) = pass_through {
+                        requeue_signal_with(tgid, tid, sig, si);
+                    }
+                    t.deliver = Some(new);
+                    t.deliver_siginfo = None;
+                }
+            } else {
+                t.deliver = replacement;
+                t.deliver_siginfo = None;
+                t.withheld = None;
+            }
+            // An ambiguous stop resolved as the note says (RIP back on the site, the
+            // signal suppressed) was the hit: it had merged into the program's blocked,
+            // pending SIGTRAP and the kernel reset SIGTRAP. SIGTRAP is blocked again before
+            // the site's `int3` traps, and the program's SIGTRAP is owed back (#665).
+            let resolved_as_hit = t
+                .ambiguous_trap
+                .filter(|&(site, _)| replacement.is_none() && pc == Some(site));
+            if resolved_as_hit.is_some() {
+                t.owed_program_trap = resolved_as_hit;
+                t.reblock_sigtrap = true;
+            }
+        }
         let mut event = serde_json::json!({
             "kind": if replacement.is_some() { "signal_replaced" } else { "signal_suppressed" },
             "tid": tid,
@@ -163,8 +192,11 @@ impl DebugSession {
             return;
         };
         if applied.foreign_stop.is_some() {
-            task.deliver = None;
-            task.withheld = None;
+            // A replacement took `deliver` (its pass-through signal was queued to the
+            // thread again); a suppression left it alone.
+            if applied.original.is_some() {
+                task.deliver = None;
+            }
             task.siginfo = applied.foreign_stop;
         } else if applied.withheld {
             task.deliver = None;

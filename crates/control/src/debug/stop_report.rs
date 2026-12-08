@@ -26,17 +26,32 @@ pub(super) enum PastSite {
 }
 
 /// The `note` of a sent SIGTRAP stop one byte past breakpoint site `site` that cannot be
-/// told from that breakpoint's hit (#661).
-fn ambiguous_trap_note(site: u64) -> String {
+/// told from that breakpoint's hit (#661). `reset`: SIGTRAP is now unblocked at SIG_DFL,
+/// as a hit that merged into the program's blocked, pending SIGTRAP leaves it (#665).
+fn ambiguous_trap_note(site: u64, reset: bool) -> String {
+    let (merged, after_hit, otherwise) = if reset {
+        (
+            "the program's SIGTRAP, blocked and pending (the kernel then unblocked SIGTRAP \
+             and reset its handler to SIG_DFL, as SIGTRAP is now)",
+            "the breakpoint then reports its hit, and Petard blocks SIGTRAP again and queues \
+             the program's SIGTRAP back to it, blocked and pending",
+            "it is the program's: continue delivers it, at SIG_DFL, which ends the target",
+        )
+    } else {
+        (
+            "a SIGTRAP of the program's pending as it trapped",
+            "the breakpoint then reports its hit; send_signal can send the program its \
+             SIGTRAP again",
+            "continue delivers the program's SIGTRAP",
+        )
+    };
     format!(
         "this SIGTRAP, sent by the program, stopped one byte past the software breakpoint \
          at 0x{site:x}, whose instruction is 1 byte long: it is either the program's own \
-         SIGTRAP or that breakpoint's int3 hit, merged with a SIGTRAP of the program's \
-         pending as it trapped. Petard cannot tell them apart and did not rewind. If the \
-         instruction at 0x{site:x} has not run (check the registers and memory it changes), \
-         it was the hit: set_regs rip=0x{site:x} and continue with signal \"suppress\" \
-         (the breakpoint then reports its hit; send_signal can send the program its \
-         SIGTRAP again). Otherwise continue delivers the program's SIGTRAP"
+         SIGTRAP or that breakpoint's int3 hit, merged with {merged}. Petard cannot tell \
+         them apart and did not rewind. If the instruction at 0x{site:x} has not run (check \
+         the registers and memory it changes), it was the hit: set_regs rip=0x{site:x} and \
+         continue with signal \"suppress\" ({after_hit}). Otherwise {otherwise}"
     )
 }
 
@@ -363,9 +378,16 @@ impl DebugSession {
             None
         };
         let raced = int3_site && program_trap.is_none();
-        let ambiguous_note = (past_site == Some(PastSite::Ambiguous))
-            .then(|| stop_pc.map(|pc| ambiguous_trap_note(pc - 1)))
-            .flatten();
+        // An ambiguous stop with SIGTRAP reset: if it was the hit, the program's blocked,
+        // pending SIGTRAP is `si` (#665).
+        let ambiguous = match (past_site, stop_pc) {
+            (Some(PastSite::Ambiguous), Some(pc)) => Some((pc - 1, sigtrap_reset_by_kernel(tid))),
+            _ => None,
+        };
+        let ambiguous_trap = ambiguous
+            .filter(|&(_, reset)| reset)
+            .and_then(|(site, _)| si.map(|si| (site, si)));
+        let ambiguous_note = ambiguous.map(|(site, reset)| ambiguous_trap_note(site, reset));
         let slot = self.active_slot_mut()?;
         let pass = slot.signal_policy.passes(sig);
         let tgid = slot.pid.as_raw();
@@ -378,6 +400,7 @@ impl DebugSession {
             }
             t.siginfo = si;
             t.signal_pc = stop_pc;
+            t.ambiguous_trap = ambiguous_trap;
         }
         let mut breakpoint_id = None;
         let mut kind = "signal".to_string();
@@ -521,8 +544,19 @@ impl DebugSession {
         // pending, on the next continue; the kernel's reset of its handler stands. A trap
         // of ours that only unblocked it (one pending for the process, #657) gets it
         // blocked again too.
+        // So does one owed since an ambiguous stop resolved as the hit (#665): the site's
+        // `int3` has trapped by now, with SIGTRAP blocked and nothing pending to merge into.
         let ours = sig == Signal::SIGTRAP && kind != "signal";
-        let merged_note = program_trap.filter(|_| ours).map(|trap| {
+        let owed = if ours {
+            self.active_slot_mut()
+                .ok()
+                .and_then(|s| s.tasks.get_mut(tid))
+                .and_then(|t| t.owed_program_trap.take())
+                .map(|(_, si)| si)
+        } else {
+            None
+        };
+        let merged_note = program_trap.or(owed).filter(|_| ours).map(|trap| {
             if let Some(t) = self
                 .active_slot_mut()
                 .ok()
@@ -619,12 +653,17 @@ impl DebugSession {
     ///   thread from `pc`: taken before any instruction ran, it is the program's.
     /// - The site's instruction is longer than one byte: `pc` is inside it, where only
     ///   the `int3` leaves a thread. A hit.
-    /// - It is `push rbp` (64-bit code): run, it left `rbp` on top of the stack; not
-    ///   run, the top is what was there before (a return address at a function entry).
-    ///   `[rsp] == rbp` is the program's, anything else a hit.
+    /// - It is `push rbp` or `push rbx` (64-bit code) at a function's entry (its symbol's
+    ///   start, or just past an `endbr64` there): run, it left the register on top of the
+    ///   stack; not run, the top is the return address. `[rsp] == reg` is the program's,
+    ///   anything else a hit. Anywhere else the top of the stack before the push can equal
+    ///   the register (`push r14; push rbp` with `r14 == rbp`, #665), and `pc` can be a
+    ///   branch target that skipped the push.
     ///
     /// Anything else is `Ambiguous`: a handler's return, or the step-off of a 1-byte
-    /// instruction, puts the thread at `pc` as well.
+    /// instruction, puts the thread at `pc` as well. A `nop` changes nothing to tell by,
+    /// and a `pop`, `leave` or `ret` leaves no proof the thread did not reach `pc` by a
+    /// branch (an epilogue's shared tail, the next block or function).
     pub(super) fn sent_trap_past_site(&mut self, tid: i32, pc: u64) -> PastSite {
         let site = pc.wrapping_sub(1);
         let taken_at_resume = self
@@ -649,19 +688,38 @@ impl DebugSession {
         let Ok(regs) = read_user_regs(tp) else {
             return PastSite::Ambiguous;
         };
-        // `push rbp`; 64-bit code only (CS 0x33): a 32-bit `push ebp` stores 4 bytes.
-        if insn.bytes != [0x55] || regs.cs != 0x33 {
+        // 64-bit code only (CS 0x33): a 32-bit `push` stores 4 bytes.
+        let pushed = match insn.bytes[..] {
+            [0x55] => regs.rbp,
+            [0x53] => regs.rbx,
+            _ => return PastSite::Ambiguous,
+        };
+        if regs.cs != 0x33 || !self.is_function_entry(site) {
             return PastSite::Ambiguous;
         }
         let mut top = [0u8; 8];
         if read_proc_mem(tp, regs.rsp, &mut top).is_err() {
             return PastSite::Ambiguous;
         }
-        if u64::from_le_bytes(top) == regs.rbp {
+        if u64::from_le_bytes(top) == pushed {
             PastSite::Program
         } else {
             PastSite::Hit
         }
+    }
+
+    /// `addr` is where a function starts: its sized symbol's start, or the instruction
+    /// after an `endbr64` there.
+    fn is_function_entry(&mut self, addr: u64) -> bool {
+        const ENDBR64: [u8; 4] = [0xf3, 0x0f, 0x1e, 0xfa];
+        let Some((start, _)) = self.resolver().ok().and_then(|r| r.function_bounds(addr)) else {
+            return false;
+        };
+        addr == start
+            || addr == start + ENDBR64.len() as u64
+                && self
+                    .read_code_unpatched(start, ENDBR64.len())
+                    .is_ok_and(|b| b == ENDBR64)
     }
 
     /// An `int3` of one of our enabled software breakpoints is in memory one byte before

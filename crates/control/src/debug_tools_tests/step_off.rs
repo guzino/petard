@@ -784,13 +784,14 @@ async fn pass_through_signal_keeps_its_siginfo_when_the_step_off_trips_a_watchpo
 // 0x77) and holds a SIGSTOP another process sent, which the `continue` reports. The
 // SIGUSR1's siginfo stays apart from that stop's: the handler gets SI_QUEUE and 0x77
 // once, not the tracer's SI_USER with 0. With and without the step-off also tripping a
-// write watchpoint (#645).
+// write watchpoint (#645). `continue {signal: "suppress"}` at the SIGSTOP stop drops
+// that SIGSTOP, not the SIGUSR1 waiting for the same resume (#665).
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn pass_through_signal_keeps_its_siginfo_past_a_held_foreign_sigstop() {
     let _serial = crate::tracer::TEST_SERIAL.lock().await;
-    for watch in [false, true] {
+    for (watch, suppress) in [(false, false), (true, false), (false, true)] {
         let (state, _root) = pthread_state(
-            &format!("debug-657-held-sigstop-{watch}"),
+            &format!("debug-657-held-sigstop-{watch}-{suppress}"),
             "t645",
             PASS_WATCH_645_FIXTURE,
         )
@@ -843,7 +844,14 @@ async fn pass_through_signal_keeps_its_siginfo_past_a_held_foreign_sigstop() {
             if r["kind"] == "exiting" {
                 break;
             }
-            stop = cont(&state).await;
+            if suppress && r["signal"] == "SIGSTOP" {
+                stop = tool(&state, "continue", json!({ "signal": "suppress" })).await;
+                let action = &stop["signal_action"];
+                assert_eq!(action["kind"], "signal_suppressed", "{stop}");
+                assert_eq!(action["signal"], "SIGSTOP", "{stop}");
+            } else {
+                stop = cont(&state).await;
+            }
         }
         assert_eq!(stop["stop_reason"]["kind"], "exiting", "{watch}: {seen:?}");
         assert!(

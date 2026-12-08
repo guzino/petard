@@ -58,6 +58,16 @@ pub struct Task {
     /// on the next `PTRACE_CONT` or detach, not on a single-step (whose own trap would
     /// merge into it once more).
     pub program_trap: Option<SigInfo>,
+    /// The stop just reported is an ambiguous SIGTRAP one past the software breakpoint at
+    /// this site (#661) that met SIGTRAP reset by the kernel: if it was the site's hit, it
+    /// merged into this SIGTRAP of the program's, blocked and pending (#665).
+    pub ambiguous_trap: Option<(u64, SigInfo)>,
+    /// `ambiguous_trap` resolved as the hit (`set_regs rip=site`, then `continue {signal:
+    /// "suppress"}`): the program's SIGTRAP is owed back to it, blocked and pending (#665).
+    /// It becomes `program_trap` at the thread's next debugger trap (the site's `int3`,
+    /// which would merge into it again if it were queued before), or is queued on any
+    /// other `PTRACE_CONT` (not from the site with its `int3` in place), or on detach.
+    pub owed_program_trap: Option<(u64, SigInfo)>,
     /// RIP when that stop was reported: the faulting instruction of a fault, kept
     /// because `set_regs` may move RIP before the resume.
     pub signal_pc: Option<u64>,
@@ -199,6 +209,7 @@ impl Task {
         let si = sig.and_then(|sig| self.siginfo_for(sig));
         self.siginfo = None;
         self.deliver_siginfo = None;
+        self.ambiguous_trap = None;
         sig.map(|sig| (sig, si))
     }
 
