@@ -384,7 +384,12 @@ impl DebugSession {
         // is stopped with a SIGSTOP of Petard's, so the wait stays bounded.
         let deadline = Instant::now() + Duration::from_secs(2);
         let mut sent_stop = false;
-        let next = match self.wait_step_until(tid, Some(deadline))? {
+        let waited = if self.syscall_step_trap_timeout_forced() {
+            None
+        } else {
+            self.wait_step_until(tid, Some(deadline))?
+        };
+        let next = match waited {
             Some(next) => next,
             None => {
                 tracing::warn!(tid, "step over a syscall: no step trap came; stopping it");
@@ -439,6 +444,20 @@ impl DebugSession {
         self.step_loop(tid, StepHow::Insn, Some(next))
     }
 
+    /// A test forces the timeout of `absorb_syscall_step_trap` for this target
+    /// (`SYSCALL_STEP_TRAP_TIMEOUT_FOR`).
+    fn syscall_step_trap_timeout_forced(&self) -> bool {
+        #[cfg(test)]
+        {
+            let forced = *SYSCALL_STEP_TRAP_TIMEOUT_FOR
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            forced.is_some_and(|pid| self.active_slot().is_ok_and(|s| s.pid.as_raw() == pid))
+        }
+        #[cfg(not(test))]
+        false
+    }
+
     /// Phase 0 naive step_over: single-step (no call-skip yet).
     pub fn step_over(&mut self) -> Result<serde_json::Value> {
         self.step()
@@ -457,10 +476,9 @@ impl DebugSession {
         self.note_restart_block(tid);
         let deliver = self.active_slot_mut()?.tasks.get_mut(tid).and_then(|task| {
             task.wchan_before_stop = None;
-            let si = task.siginfo.take();
             task.signal_pc = None;
             task.resumes += 1;
-            let sig = task.take_resume_signal()?;
+            let (sig, si) = task.take_resume_signal()?;
             restore_siginfo(tid, sig, si);
             Some(sig)
         });
@@ -538,6 +556,9 @@ impl DebugSession {
     /// `execve`) refuses it with ESRCH; its exit stop or death is then what the wait
     /// sees.
     fn ptrace_step(&mut self, tid: i32, sig: Option<Signal>, how: StepHow) -> Result<()> {
+        if let Some(t) = self.active_slot_mut()?.tasks.get_mut(tid) {
+            t.sigtrap_at_cont = None;
+        }
         let (done, what) = match how {
             StepHow::Insn => (signals::step(Pid::from_raw(tid), sig), "PTRACE_SINGLESTEP"),
             StepHow::ToSyscallEntry => {
@@ -608,6 +629,14 @@ impl DebugSession {
         }
     }
 }
+
+/// Tests only: for the target with this pid, `absorb_syscall_step_trap` does not wait
+/// for the step's trap and takes the path of its timeout at once, stopping the thread
+/// with a SIGSTOP of Petard's (#657). The trap is pending already, so it comes first
+/// and that SIGSTOP stays queued, for the next resume or `detach` to absorb.
+#[cfg(test)]
+pub(crate) static SYSCALL_STEP_TRAP_TIMEOUT_FOR: std::sync::Mutex<Option<i32>> =
+    std::sync::Mutex::new(None);
 
 /// Length of every system call instruction (`syscall`, `sysenter`, `int 0x80`).
 const SYSCALL_INSN_LEN: u64 = 2;

@@ -102,7 +102,10 @@ use self::resume::*;
 #[cfg(test)]
 use self::runtime_info::*;
 use self::signal_ops::*;
+#[cfg(test)]
+pub(crate) use self::step::SYSCALL_STEP_TRAP_TIMEOUT_FOR;
 use self::step::*;
+use self::stop_report::PastSite;
 #[cfg(test)]
 pub(crate) use self::tasks::ABANDON_WAIT;
 use self::tasks::*;

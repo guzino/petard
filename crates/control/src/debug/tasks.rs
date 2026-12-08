@@ -66,6 +66,7 @@ impl DebugSession {
         let Some(task) = slot.tasks.get_mut(tid) else {
             return;
         };
+        task.resume_pc = regs.map(|r| r.rip);
         task.restart_block = regs.and_then(|regs| {
             let interrupted =
                 interrupted_syscall_of(tid, &regs, task.restart_block.as_ref(), &shadow);
@@ -83,14 +84,20 @@ impl DebugSession {
                 .ok_or_else(|| anyhow!("unknown thread {tid}"))?;
             task.stopped = false;
             task.wchan_before_stop = None;
-            let si = task.siginfo.take();
             task.signal_pc = None;
             task.resumes += 1;
-            let sig = task.take_resume_signal();
-            if let Some(sig) = sig {
+            let program_trap = task.program_trap.take();
+            let reblock = std::mem::take(&mut task.reblock_sigtrap);
+            let resume = task.take_resume_signal();
+            if let Some((sig, si)) = resume {
                 restore_siginfo(tid, sig, si);
             }
-            sig
+            let tgid = self.active_slot()?.pid.as_raw();
+            let at_cont = restore_program_sigtrap(tgid, tid, program_trap, reblock);
+            if let Some(task) = self.active_slot_mut()?.tasks.get_mut(tid) {
+                task.sigtrap_at_cont = Some(at_cont);
+            }
+            resume.map(|(sig, _)| sig)
         };
         match signals::cont(Pid::from_raw(tid), sig) {
             Ok(()) => Ok(()),
@@ -291,11 +298,11 @@ impl DebugSession {
                     };
                 }
                 // `signal_policy` stop=false: passed through (or dropped, pass=false)
-                // without a stop. SIGTRAP always stops.
-                let policy = self.active_slot()?.signal_policy.get(sig);
-                if !policy.stop {
+                // without a stop. A debugger SIGTRAP always stops.
+                if self.passes_quietly(tid, sig) {
+                    let pass = self.active_slot()?.signal_policy.passes(sig);
                     if let Some(t) = self.active_slot_mut()?.tasks.get_mut(tid) {
-                        if policy.pass {
+                        if pass {
                             t.deliver = Some(sig);
                         }
                     }
@@ -499,6 +506,7 @@ impl DebugSession {
             } else {
                 stopped_by_foreign_sigstop(tid, self.active_slot()?.tasks.petard_pid)
             };
+        let quiet = matches!(status, WaitStatus::Stopped(_, sig) if self.passes_quietly(tid, sig));
         let mut new_thread = false;
         let slot = self.active_slot_mut()?;
         let policy = &slot.signal_policy;
@@ -516,7 +524,7 @@ impl DebugSession {
                 } else if sig == Signal::SIGSTOP && t.awaiting_initial_stop {
                     t.awaiting_initial_stop = false;
                     new_thread = true;
-                } else if !policy.stops(sig) {
+                } else if quiet {
                     // Passed through on the next resume, or dropped (`pass: false`).
                     if policy.passes(sig) {
                         t.deliver = Some(sig);

@@ -6,6 +6,40 @@
 
 use super::*;
 
+/// `note` of a breakpoint, hardware breakpoint or watchpoint stop whose trap merged into
+/// the program's blocked, pending SIGTRAP (#657).
+const MERGED_PROGRAM_TRAP_NOTE: &str = "the program had SIGTRAP blocked and pending: this \
+    trap merged into it, and the kernel unblocked SIGTRAP and reset its handler to SIG_DFL. \
+    Petard queues the program's SIGTRAP again, blocked, on the next continue (or detach); \
+    the handler cannot be restored, so the program dies of that SIGTRAP if it unblocks it \
+    without installing its handler again";
+
+/// A sent SIGTRAP stop one byte past an `int3` of ours (`sent_trap_past_site`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum PastSite {
+    /// The breakpoint's hit (the program's SIGTRAP merged into it): rewound.
+    Hit,
+    /// The program's own SIGTRAP.
+    Program,
+    /// Either: reported as the program's signal, with `ambiguous_trap_note`.
+    Ambiguous,
+}
+
+/// The `note` of a sent SIGTRAP stop one byte past breakpoint site `site` that cannot be
+/// told from that breakpoint's hit (#661).
+fn ambiguous_trap_note(site: u64) -> String {
+    format!(
+        "this SIGTRAP, sent by the program, stopped one byte past the software breakpoint \
+         at 0x{site:x}, whose instruction is 1 byte long: it is either the program's own \
+         SIGTRAP or that breakpoint's int3 hit, merged with a SIGTRAP of the program's \
+         pending as it trapped. Petard cannot tell them apart and did not rewind. If the \
+         instruction at 0x{site:x} has not run (check the registers and memory it changes), \
+         it was the hit: set_regs rip=0x{site:x} and continue with signal \"suppress\" \
+         (the breakpoint then reports its hit; send_signal can send the program its \
+         SIGTRAP again). Otherwise continue delivers the program's SIGTRAP"
+    )
+}
+
 /// The syscall a thread at its PTRACE_EVENT_EXIT stop was in, in its own ABI.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum ExitSyscall {
@@ -297,14 +331,49 @@ impl DebugSession {
         let stop_pc = get_user_regs(tp)
             .ok()
             .and_then(|r| r.get("rip").and_then(Value::as_u64));
+        // A sent SIGTRAP one byte past an int3 of ours (#657, #661): the program's own,
+        // or that breakpoint's hit merged with a SIGTRAP of the program's pending as it
+        // trapped (`sent_trap_past_site`). Rewound only when the hit is proven.
+        let past_site = match stop_pc {
+            Some(pc)
+                if sig == Signal::SIGTRAP
+                    && siginfo::is_sent_trap(si)
+                    && self.int3_planted_before(tp, pc) =>
+            {
+                Some(self.sent_trap_past_site(tid, pc))
+            }
+            _ => None,
+        };
+        let int3_site = past_site == Some(PastSite::Hit);
+        // The program's SIGTRAP a debugger trap merged into. Blocked when it merged, the
+        // kernel reset SIGTRAP to SIG_DFL and unblocked it: it goes back to the program
+        // blocked and pending (`program_trap`). With its handler still in place it was
+        // not blocked (a thread-directed timer's, landing as the int3 trapped): it is
+        // queued again for the handler (`raced`). A hardware breakpoint or watchpoint
+        // merge is told by DR6 (below).
+        let program_trap = if int3_site {
+            si.filter(|_| sigtrap_reset_by_kernel(tid))
+        } else if past_site.is_none() {
+            self.active_slot()?
+                .tasks
+                .get(tid)
+                .filter(|_| sig == Signal::SIGTRAP)
+                .and_then(|t| merged_program_trap(t, tid, si, stop_pc))
+        } else {
+            None
+        };
+        let raced = int3_site && program_trap.is_none();
+        let ambiguous_note = (past_site == Some(PastSite::Ambiguous))
+            .then(|| stop_pc.map(|pc| ambiguous_trap_note(pc - 1)))
+            .flatten();
         let slot = self.active_slot_mut()?;
         let pass = slot.signal_policy.passes(sig);
         let tgid = slot.pid.as_raw();
         if let Some(t) = slot.tasks.get_mut(tid) {
             // A SIGTRAP is pending only once no breakpoint claims it (below).
             if let Some(d) = threads::deliverable(sig, si).filter(|_| sig != Signal::SIGTRAP) {
-                if let Some(other) = t.set_pending(d, pass) {
-                    requeue_signal(tgid, tid, other);
+                if let Some((other, other_si)) = t.set_pending(d, pass) {
+                    requeue_signal_with(tgid, tid, other, other_si);
                 }
             }
             t.siginfo = si;
@@ -331,7 +400,7 @@ impl DebugSession {
                 dr6_bs = Some(dr6 & DR6_BS != 0);
                 // An int3 trap does not touch DR6: any B<n> bit there is left over from
                 // an earlier trap nobody classified, never this stop's (#598).
-                let int3 = si.is_some_and(|si| si.code() == libc::SI_KERNEL);
+                let int3 = int3_site || si.is_some_and(|si| si.code() == libc::SI_KERNEL);
                 let dr6 = if int3 { 0 } else { dr6 };
                 let hits = self.take_watch_hits(tp, dr6, stop_pc);
                 if let Some((first, rest)) = hits.split_first() {
@@ -385,7 +454,11 @@ impl DebugSession {
                     self.sync_ir_breakpoints();
                 }
             }
-            let trap = sigtrap_cause(si.map(|si| si.code()), dr6_bs);
+            let trap = if int3_site {
+                TrapCause::Int3
+            } else {
+                sigtrap_cause(si.map(|si| si.code()), dr6_bs)
+            };
             landed &= trap == TrapCause::Step;
             // Only an int3 trap leaves RIP one byte past a site and needs the rewind. A
             // single-step that ran the original instruction restored under RIP ends
@@ -426,16 +499,51 @@ impl DebugSession {
             }
             // A SIGTRAP the program sent itself (`raise`, `kill`, `sigqueue`: #489) that
             // no breakpoint or watchpoint claimed is the target's own signal: reported as
-            // `kind: "signal"` and delivered on the next resume, to its handler.
+            // `kind: "signal"` and delivered on the next resume, to its handler (dropped
+            // there for `signal_policy` pass=false).
+            if raced && kind != "signal" {
+                let tgid = self.active_slot()?.pid.as_raw();
+                requeue_signal_with(tgid, tid, sig, si);
+            }
             if kind == "signal" && siginfo::is_sent_trap(si) {
                 let slot = self.active_slot_mut()?;
                 let tgid = slot.pid.as_raw();
-                if let Some(other) = slot
+                if let Some((other, other_si)) = slot
                     .tasks
                     .get_mut(tid)
-                    .and_then(|t| t.set_pending(sig, true))
+                    .and_then(|t| t.set_pending(sig, pass))
                 {
-                    requeue_signal(tgid, tid, other);
+                    requeue_signal_with(tgid, tid, other, other_si);
+                }
+            }
+        }
+        // The program's SIGTRAP a trap of ours merged into goes back to it, blocked and
+        // pending, on the next continue; the kernel's reset of its handler stands. A trap
+        // of ours that only unblocked it (one pending for the process, #657) gets it
+        // blocked again too.
+        let ours = sig == Signal::SIGTRAP && kind != "signal";
+        let merged_note = program_trap.filter(|_| ours).map(|trap| {
+            if let Some(t) = self
+                .active_slot_mut()
+                .ok()
+                .and_then(|s| s.tasks.get_mut(tid))
+            {
+                t.program_trap = Some(trap);
+            }
+            MERGED_PROGRAM_TRAP_NOTE.to_string()
+        });
+        if ours {
+            if let Some(t) = self
+                .active_slot_mut()
+                .ok()
+                .and_then(|s| s.tasks.get_mut(tid))
+            {
+                t.reblock_sigtrap = merged_note.is_some() || sigtrap_unblocked_by_trap(t, tid);
+                // At once too: unblocked, a SIGTRAP pending for the process would be taken
+                // by the step-off, before the instruction runs. Each trap of ours unblocks
+                // it again; the next `PTRACE_CONT` blocks it once more.
+                if t.reblock_sigtrap {
+                    block_sigtrap(tid);
                 }
             }
         }
@@ -443,7 +551,9 @@ impl DebugSession {
         let note = (matches!(sig, Signal::SIGSEGV | Signal::SIGBUS | Signal::SIGILL)
             && !siginfo::is_sent(si))
         .then(|| self.breakpoint_inside_faulting_insn(tp))
-        .flatten();
+        .flatten()
+        .or(merged_note)
+        .or(ambiguous_note);
         self.sync_ir_process("stopped");
         let _ = self.refresh_threads_ir(&self.ir.process_node_id().unwrap_or_default());
         let siginfo = (kind == "signal")
@@ -465,6 +575,106 @@ impl DebugSession {
             exec_hits,
             ..Default::default()
         })
+    }
+
+    /// `signal_policy` stop=false lets `sig`, the signal stop `tid` is in, through without
+    /// a stop. A SIGTRAP only when the program sent it (#657) and it is no trap of ours
+    /// that merged into one: no debug-register hit or single-step in DR6 (a stale bit
+    /// stops it, to be classified), and one byte past an `int3` of ours only
+    /// when it is proven the program's (`sent_trap_past_site`): delivering a merged hit
+    /// would skip the site's instruction, so an ambiguous one is reported (#661).
+    pub(super) fn passes_quietly(&mut self, tid: i32, sig: Signal) -> bool {
+        let Ok(slot) = self.active_slot() else {
+            return false;
+        };
+        if slot.signal_policy.stops(sig) {
+            return false;
+        }
+        if sig != Signal::SIGTRAP {
+            return true;
+        }
+        let tp = Pid::from_raw(tid);
+        let si = ptrace::getsiginfo(tp).ok().map(SigInfo::from);
+        if !siginfo::is_sent_trap(si) {
+            return false;
+        }
+        let Some(pc) = read_user_regs(tp).ok().map(|r| r.rip) else {
+            return false;
+        };
+        let debug_trap = peek_debug_reg(tp, 6).map_or(true, |dr6| dr6 & (DR6_B0_B3 | DR6_BS) != 0);
+        if debug_trap {
+            return false;
+        }
+        // Under `continue`, a trap of ours that merged into the program's SIGTRAP left
+        // either a debug-register bit or RIP one past an `int3` of ours.
+        !self.int3_planted_before(tp, pc) || self.sent_trap_past_site(tid, pc) == PastSite::Program
+    }
+
+    /// What a sent SIGTRAP stop of `tid` at `pc`, one byte past an `int3` of ours, is
+    /// (#657, #661). The program's own SIGTRAP can stop there; so can the `int3`'s trap
+    /// when a SIGTRAP of the program's was pending as it trapped (blocked, or queued to
+    /// the thread at that very moment): the kernel then drops the trap's siginfo for
+    /// the program's. Only what proves one or the other counts:
+    /// - SIGTRAP was deliverable (pending, unblocked) when `PTRACE_CONT` resumed the
+    ///   thread from `pc`: taken before any instruction ran, it is the program's.
+    /// - The site's instruction is longer than one byte: `pc` is inside it, where only
+    ///   the `int3` leaves a thread. A hit.
+    /// - It is `push rbp` (64-bit code): run, it left `rbp` on top of the stack; not
+    ///   run, the top is what was there before (a return address at a function entry).
+    ///   `[rsp] == rbp` is the program's, anything else a hit.
+    ///
+    /// Anything else is `Ambiguous`: a handler's return, or the step-off of a 1-byte
+    /// instruction, puts the thread at `pc` as well.
+    pub(super) fn sent_trap_past_site(&mut self, tid: i32, pc: u64) -> PastSite {
+        let site = pc.wrapping_sub(1);
+        let taken_at_resume = self
+            .active_slot()
+            .ok()
+            .and_then(|s| s.tasks.get(tid))
+            .and_then(|t| t.sigtrap_at_cont.map(|at| t.taken_at_resume(at, Some(pc))))
+            .unwrap_or(false);
+        if taken_at_resume {
+            return PastSite::Program;
+        }
+        let Ok(bytes) = self.read_code_unpatched(site, crate::disasm::MAX_INSN_LEN) else {
+            return PastSite::Ambiguous;
+        };
+        let Some(insn) = crate::disasm::decode(&bytes, site, 1).into_iter().next() else {
+            return PastSite::Ambiguous;
+        };
+        if insn.bytes.len() > 1 {
+            return PastSite::Hit;
+        }
+        let tp = Pid::from_raw(tid);
+        let Ok(regs) = read_user_regs(tp) else {
+            return PastSite::Ambiguous;
+        };
+        // `push rbp`; 64-bit code only (CS 0x33): a 32-bit `push ebp` stores 4 bytes.
+        if insn.bytes != [0x55] || regs.cs != 0x33 {
+            return PastSite::Ambiguous;
+        }
+        let mut top = [0u8; 8];
+        if read_proc_mem(tp, regs.rsp, &mut top).is_err() {
+            return PastSite::Ambiguous;
+        }
+        if u64::from_le_bytes(top) == regs.rbp {
+            PastSite::Program
+        } else {
+            PastSite::Hit
+        }
+    }
+
+    /// An `int3` of one of our enabled software breakpoints is in memory one byte before
+    /// `pc`: a stop at `pc` may be that breakpoint's hit.
+    pub(super) fn int3_planted_before(&self, tp: Pid, pc: u64) -> bool {
+        let Some(site) = pc.checked_sub(1) else {
+            return false;
+        };
+        let ours = self
+            .active_slot()
+            .is_ok_and(|s| !s.software_ids_at(site).is_empty());
+        let mut byte = [0u8; 1];
+        ours && read_proc_mem(tp, site, &mut byte).is_ok() && byte[0] == 0xCC
     }
 
     /// Thread `tp` stopped on a hardware execute breakpoint at `addr`, before running

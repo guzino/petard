@@ -40,6 +40,24 @@ pub struct Task {
     pub withheld: Option<Signal>,
     /// `siginfo_t` of the stop reported for this task, until it is resumed.
     pub siginfo: Option<SigInfo>,
+    /// `siginfo_t` to inject `deliver` with when it is not the reported stop's signal:
+    /// a pass-through signal a step-off took (#636) while it held another stop, such
+    /// as a foreign SIGSTOP (#657). Used only while its signal number is `deliver`'s.
+    pub deliver_siginfo: Option<SigInfo>,
+    /// RIP when this task was last resumed.
+    pub resume_pc: Option<u64>,
+    /// SIGTRAP's state when `PTRACE_CONT` last resumed this thread; `None` once a
+    /// single-step resumed it since. A debugger trap that meets a blocked, pending
+    /// SIGTRAP of the program's merges into it (#657).
+    pub sigtrap_at_cont: Option<SigtrapAtCont>,
+    /// A debugger trap unblocked the program's blocked SIGTRAP (`force_sig`, #657): it
+    /// goes back into the mask on the next `PTRACE_CONT` or detach.
+    pub reblock_sigtrap: bool,
+    /// The program's own SIGTRAP, blocked and pending, that a debugger trap merged into
+    /// (#657): taken out of that stop, it is queued to the thread again, blocked again,
+    /// on the next `PTRACE_CONT` or detach, not on a single-step (whose own trap would
+    /// merge into it once more).
+    pub program_trap: Option<SigInfo>,
     /// RIP when that stop was reported: the faulting instruction of a fault, kept
     /// because `set_regs` may move RIP before the resume.
     pub signal_pc: Option<u64>,
@@ -69,6 +87,15 @@ pub struct Task {
     pub startup_sigstop_queued: bool,
 }
 
+/// SIGTRAP in a thread's mask and pending sets when `PTRACE_CONT` resumed it (#657).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SigtrapAtCont {
+    Blocked,
+    /// Unblocked and pending: taken before the thread runs an instruction.
+    Deliverable,
+    Unblocked,
+}
+
 /// A SIGSTOP stop's siginfo reads as the start-up SIGSTOP of a new thread: `SI_USER`
 /// from pid 0 (`Task::startup_sigstop_queued`).
 pub fn reads_as_startup_sigstop(si: Option<SigInfo>) -> bool {
@@ -83,6 +110,12 @@ impl Task {
     /// Resumed from its PTRACE_EVENT_EXIT stop: nothing but its death is left to see.
     pub fn dying(&self) -> bool {
         self.exit_seen && !self.stopped
+    }
+
+    /// A sent SIGTRAP stop at `stop_pc` is the one already deliverable when `PTRACE_CONT`
+    /// resumed the thread (`at_cont`), taken before any instruction ran (#657).
+    pub fn taken_at_resume(&self, at_cont: SigtrapAtCont, stop_pc: Option<u64>) -> bool {
+        at_cont == SigtrapAtCont::Deliverable && stop_pc.is_some() && stop_pc == self.resume_pc
     }
 
     /// Keep `status` to report on the next resume, stamped with the time it was seen.
@@ -140,9 +173,15 @@ impl Task {
     /// signal, and `continue {signal}` acts on the reported one: another signal already
     /// waiting in `deliver` (a pass-through one a step-off took, #617) is taken out and
     /// returned, for the caller to queue to the thread again so it is not lost.
+    /// The displaced signal comes with its `deliver_siginfo`.
     #[must_use = "a displaced signal must be queued again"]
-    pub fn set_pending(&mut self, sig: Signal, pass: bool) -> Option<Signal> {
-        let displaced = self.deliver.take().filter(|&d| d != sig);
+    pub fn set_pending(&mut self, sig: Signal, pass: bool) -> Option<(Signal, Option<SigInfo>)> {
+        let displaced_si = self.deliver_siginfo.take();
+        let displaced = self
+            .deliver
+            .take()
+            .filter(|&d| d != sig)
+            .map(|d| (d, displaced_si.filter(|si| si.signo() == d.as_i32())));
         if pass {
             self.deliver = Some(sig);
             self.withheld = None;
@@ -152,10 +191,23 @@ impl Task {
         displaced
     }
 
-    /// Resumed: the pending signal is taken (delivered), a withheld one dropped.
-    pub fn take_resume_signal(&mut self) -> Option<Signal> {
+    /// Resumed: the pending signal is taken (delivered), with the siginfo to inject it
+    /// with (`siginfo_for`); a withheld one is dropped. The reported stop's siginfo goes.
+    pub fn take_resume_signal(&mut self) -> Option<(Signal, Option<SigInfo>)> {
         self.withheld = None;
-        self.deliver.take()
+        let sig = self.deliver.take();
+        let si = sig.and_then(|sig| self.siginfo_for(sig));
+        self.siginfo = None;
+        self.deliver_siginfo = None;
+        sig.map(|sig| (sig, si))
+    }
+
+    /// The siginfo `sig` is pending with: `deliver_siginfo`, else the reported stop's.
+    pub fn siginfo_for(&self, sig: Signal) -> Option<SigInfo> {
+        [self.deliver_siginfo, self.siginfo]
+            .into_iter()
+            .flatten()
+            .find(|si| si.signo() == sig.as_i32())
     }
 
     /// Forget a held signal stop the task has left (killed in it, #540). Held exit
@@ -444,14 +496,14 @@ fn fixed_reason(sig: Signal) -> Option<&'static str> {
         Signal::SIGSTOP => Some(
             "Petard's own stop signal; one another process sends is reported, and kept by detach",
         ),
-        Signal::SIGTRAP => Some(
-            "the debugger's own signal: breakpoints, watchpoints and steps are never delivered; \
-             a SIGTRAP the program sent (si_code <= 0: SI_USER, SI_TKILL, SI_QUEUE, \
-             SI_TIMER, ...) that no breakpoint claims is reported as kind=signal and delivered on resume",
-        ),
         _ => None,
     }
 }
+
+/// What a change of SIGTRAP applies to (#657): the table's `note` for it.
+const SIGTRAP_NOTE: &str = "applies only to a SIGTRAP the program sent (si_code <= 0: SI_USER, \
+    SI_TKILL, SI_QUEUE, SI_TIMER, ...) that no breakpoint claims; breakpoints, watchpoints and \
+    steps are the debugger's own: they always stop and are never delivered";
 
 /// Per-target stop/pass table (`signal_policy`, #489), seeded with the defaults: every
 /// signal stops and is delivered, except the child, timer and window signals above,
@@ -480,9 +532,10 @@ impl SignalPolicy {
     }
 
     /// Check a change of `stop` and/or `pass` for every signal in `sigs` without
-    /// applying it: SIGKILL, SIGSTOP and SIGTRAP are refused, and so is a fault that
-    /// would neither stop nor be delivered (it would be raised again forever, with
-    /// `continue` never returning).
+    /// applying it: SIGKILL and SIGSTOP are refused, and so is a fault that would neither
+    /// stop nor be delivered (it would be raised again forever, with `continue` never
+    /// returning). A SIGTRAP's disposition is that of the SIGTRAPs the program sends
+    /// (#657): a timer-driven storm of them can pass through without a stop.
     pub fn check(sigs: &[Signal], stop: Option<bool>, pass: Option<bool>) -> Result<()> {
         if stop.is_none() && pass.is_none() {
             bail!("give stop and/or pass to change the signals, or no arguments to read the table");
@@ -561,6 +614,8 @@ impl SignalPolicy {
                 if let Some(why) = fixed_reason(sig) {
                     row["fixed"] = json!(true);
                     row["note"] = json!(why);
+                } else if sig == Signal::SIGTRAP {
+                    row["note"] = json!(SIGTRAP_NOTE);
                 }
                 row
             })
@@ -762,7 +817,7 @@ mod tests {
         );
         p.set(&[Signal::SIGPIPE], Some(false), Some(false)).unwrap();
         assert!(!p.stops(Signal::SIGPIPE) && !p.passes(Signal::SIGPIPE));
-        for fixed in [Signal::SIGKILL, Signal::SIGSTOP, Signal::SIGTRAP] {
+        for fixed in [Signal::SIGKILL, Signal::SIGSTOP] {
             let err = p.set(&[Signal::SIGPIPE, fixed], Some(true), None);
             assert!(format!("{:#}", err.unwrap_err()).contains(fixed.as_str()));
         }
@@ -785,10 +840,20 @@ mod tests {
         let row = |name: &str| table.iter().find(|r| r["signal"] == name).unwrap().clone();
         assert_eq!(row("SIGPIPE")["default"], false);
         assert_eq!(row("SIGCHLD")["stop"], false);
-        assert_eq!(row("SIGTRAP")["fixed"], true);
+        assert!(row("SIGTRAP").get("fixed").is_none());
+        assert!(text_of(&row("SIGTRAP")["note"]).contains("program sent"));
         assert_eq!(row("SIGKILL")["fixed"], true);
         assert_eq!(row("SIGUSR1")["stop"], true);
         assert!(row("SIGUSR1").get("fixed").is_none());
+        // #657: a SIGTRAP storm the program sends can pass through.
+        p.set(&[Signal::SIGTRAP], Some(false), None).unwrap();
+        assert!(!p.stops(Signal::SIGTRAP) && p.passes(Signal::SIGTRAP));
+        p.set(&[Signal::SIGTRAP], None, Some(false)).unwrap();
+        assert!(!p.passes(Signal::SIGTRAP));
+    }
+
+    fn text_of(v: &Value) -> &str {
+        v.as_str().unwrap_or_default()
     }
 
     #[test]
@@ -820,13 +885,16 @@ mod tests {
         );
         // A reported stop's signal withheld by the policy is not delivered either.
         let mut t = Task::default();
-        assert_eq!(t.set_pending(Signal::SIGUSR1, false), None);
+        assert!(t.set_pending(Signal::SIGUSR1, false).is_none());
         assert_eq!(t.signal_on_release(&nopass, None), None);
-        assert_eq!(t.take_resume_signal(), None);
+        assert!(t.take_resume_signal().is_none());
         assert!(t.withheld.is_none());
-        assert_eq!(t.set_pending(Signal::SIGUSR2, true), None);
+        assert!(t.set_pending(Signal::SIGUSR2, true).is_none());
         assert_eq!(t.signal_on_release(&nopass, None), Some(Signal::SIGUSR2));
-        assert_eq!(t.take_resume_signal(), Some(Signal::SIGUSR2));
+        assert_eq!(
+            t.take_resume_signal().map(|(sig, _)| sig),
+            Some(Signal::SIGUSR2)
+        );
         // #617: a pass-through signal a step-off left in `deliver` is handed back, so
         // the reported signal is the pending one, withheld or not.
         for pass in [false, true] {
@@ -834,7 +902,8 @@ mod tests {
                 deliver: Some(Signal::SIGCHLD),
                 ..Task::default()
             };
-            assert_eq!(t.set_pending(Signal::SIGUSR1, pass), Some(Signal::SIGCHLD));
+            let displaced = t.set_pending(Signal::SIGUSR1, pass);
+            assert_eq!(displaced.map(|(sig, _)| sig), Some(Signal::SIGCHLD));
             assert_eq!(t.deliver, pass.then_some(Signal::SIGUSR1));
             assert_eq!(t.withheld, (!pass).then_some(Signal::SIGUSR1));
         }
@@ -843,7 +912,7 @@ mod tests {
             deliver: Some(Signal::SIGSEGV),
             ..Task::default()
         };
-        assert_eq!(t.set_pending(Signal::SIGSEGV, true), None);
+        assert!(t.set_pending(Signal::SIGSEGV, true).is_none());
     }
 
     /// A SIGSTOP from `pid` with `si_code` `code`, as the target sees it.

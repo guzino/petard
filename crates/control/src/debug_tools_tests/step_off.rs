@@ -780,6 +780,88 @@ async fn pass_through_signal_keeps_its_siginfo_when_the_step_off_trips_a_watchpo
     }
 }
 
+// #657: the step-off takes a pass-through SIGUSR1 (`stop: false`, queued with value
+// 0x77) and holds a SIGSTOP another process sent, which the `continue` reports. The
+// SIGUSR1's siginfo stays apart from that stop's: the handler gets SI_QUEUE and 0x77
+// once, not the tracer's SI_USER with 0. With and without the step-off also tripping a
+// write watchpoint (#645).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn pass_through_signal_keeps_its_siginfo_past_a_held_foreign_sigstop() {
+    let _serial = crate::tracer::TEST_SERIAL.lock().await;
+    for watch in [false, true] {
+        let (state, _root) = pthread_state(
+            &format!("debug-657-held-sigstop-{watch}"),
+            "t645",
+            PASS_WATCH_645_FIXTURE,
+        )
+        .await;
+        let pid = tool(&state, "launch", json!({ "binary": "t645" })).await["pid"]
+            .as_i64()
+            .unwrap();
+        tool(
+            &state,
+            "signal_policy",
+            json!({ "signals": ["SIGUSR1"], "stop": false, "pass": true }),
+        )
+        .await;
+        let entry = tool(&state, "set_breakpoint", json!({ "addr": "tick" })).await;
+        let hit = cont(&state).await;
+        assert_eq!(hit["stop_reason"]["kind"], "breakpoint", "{hit}");
+        let w = tool(
+            &state,
+            "set_breakpoint",
+            json!({ "addr": "ticks", "kind": "watch_write", "len": 8 }),
+        )
+        .await;
+        // The store into `ticks`: the instruction whose step-off trips the watch.
+        let mut store = None;
+        for _ in 0..12 {
+            let rip = tool(&state, "get_regs", json!({})).await["regs"]["rip"].as_u64();
+            let s = tool(&state, "step", json!({})).await;
+            if s["stop_reason"]["kind"] == "watchpoint" {
+                store = rip;
+                break;
+            }
+        }
+        let store = store.expect("the store into ticks");
+        tool(&state, "remove_breakpoint", json!({ "id": entry["id"] })).await;
+        if !watch {
+            tool(&state, "remove_breakpoint", json!({ "id": w["id"] })).await;
+        }
+        tool(&state, "set_breakpoint", json!({ "addr": store })).await;
+        let stop = cont(&state).await;
+        assert_eq!(stop["stop_reason"]["kind"], "breakpoint", "{stop}");
+        sigqueue_636(pid, libc::SIGUSR1, 0x77);
+        foreign_sigstop(pid as i32, None);
+        wait_shared_pending(pid, libc::SIGSTOP);
+        wait_shared_pending(pid, libc::SIGUSR1);
+        let mut stop = cont(&state).await;
+        let mut seen = Vec::new();
+        for _ in 0..20 {
+            let r = &stop["stop_reason"];
+            seen.push(format!("{}:{}", text(&r["kind"]), text(&r["signal"])));
+            if r["kind"] == "exiting" {
+                break;
+            }
+            stop = cont(&state).await;
+        }
+        assert_eq!(stop["stop_reason"]["kind"], "exiting", "{watch}: {seen:?}");
+        assert!(
+            seen.iter().any(|s| s == "signal:SIGSTOP"),
+            "{watch}: the foreign SIGSTOP is reported: {seen:?}"
+        );
+        assert_eq!(
+            read_u64_at(&state, "c_usr1").await,
+            1,
+            "{watch}: delivered once: {seen:?}"
+        );
+        let vals = read_u64s_645(&state, "u_val", 1).await;
+        assert_eq!(vals, [0x77], "{watch}: {seen:?}");
+        let codes = read_u64s_645(&state, "u_code", 1).await;
+        assert_eq!(codes[0] as i64, libc::SI_QUEUE as i64, "{watch}: {seen:?}");
+    }
+}
+
 /// `n` consecutive u64s of the array `name` in the target.
 async fn read_u64s_645(state: &Arc<Mutex<AppState>>, name: &str, n: usize) -> Vec<u64> {
     let read = tool(state, "read_memory", json!({ "addr": name, "len": 8 * n })).await;

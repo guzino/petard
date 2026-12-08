@@ -353,8 +353,9 @@ impl DebugSession {
                 }
                 let held = |tid: i32| {
                     let t = slot.tasks.get(tid)?;
+                    restore_program_sigtrap(pid, tid, t.program_trap, t.reblock_sigtrap);
                     let sig = t.signal_on_release(policy, petard_pid)?;
-                    let si = [t.held_siginfo, t.siginfo]
+                    let si = [t.held_siginfo, t.deliver_siginfo, t.siginfo]
                         .into_iter()
                         .flatten()
                         .find(|si| si.signo() == sig.as_i32());

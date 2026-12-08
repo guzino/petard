@@ -306,7 +306,7 @@ impl DebugSession {
 
     /// Target code at `[addr, addr + len)` up to the first unreadable byte, with planted
     /// int3s read back as the original bytes.
-    fn read_code_unpatched(&mut self, addr: u64, len: usize) -> Result<Vec<u8>> {
+    pub(super) fn read_code_unpatched(&mut self, addr: u64, len: usize) -> Result<Vec<u8>> {
         let via = self.mem_pid()?;
         let shadow = self.breakpoint_shadow();
         let regions = memory::read_regions(via.as_raw())?;
@@ -620,36 +620,69 @@ impl DebugSession {
     /// original instruction) and drop the held stop, which belonged to the removed
     /// breakpoint. Returns the rewound tids.
     pub(super) fn rewind_held_traps(&mut self, addr: u64) -> Vec<i32> {
-        let Ok(slot) = self.active_slot_mut() else {
+        let Ok(slot) = self.active_slot() else {
             return Vec::new();
         };
+        let tgid = slot.pid.as_raw();
+        let held_traps: Vec<i32> = slot
+            .tasks
+            .tids()
+            .into_iter()
+            .filter(|&tid| {
+                slot.tasks.get(tid).is_some_and(|t| {
+                    matches!(t.held, Some(WaitStatus::Stopped(_, Signal::SIGTRAP)))
+                })
+            })
+            .collect();
         let mut rewound = Vec::new();
-        for tid in slot.tasks.tids() {
-            let Some(task) = slot.tasks.get_mut(tid) else {
-                continue;
-            };
-            if !matches!(task.held, Some(WaitStatus::Stopped(_, Signal::SIGTRAP))) {
-                continue;
-            }
+        for tid in held_traps {
             let tp = Pid::from_raw(tid);
-            // Only an int3 trap belongs to the breakpoint. A data watchpoint after a
-            // 1-byte instruction at `addr`, or a SIGTRAP the program sent itself, also
-            // leaves RIP there: those stops are kept.
-            if !is_int3_trap(tp) {
-                continue;
-            }
             let Ok(mut regs) = get_user_regs(tp) else {
                 continue;
             };
             if regs.get("rip").and_then(Value::as_u64) != Some(addr.wrapping_add(1)) {
                 continue;
             }
+            // Only an int3 trap belongs to the breakpoint. A data watchpoint after a
+            // 1-byte instruction at `addr`, or a SIGTRAP the program sent itself, also
+            // leaves RIP there: those stops are kept. A sent SIGTRAP proven to be an int3
+            // hit merged with the program's (#657, #661) is the breakpoint's: the
+            // program's SIGTRAP goes back to it, blocked (`program_trap`) or, its handler
+            // still in place, queued again now.
+            let held_si = self
+                .active_slot()
+                .ok()
+                .and_then(|s| s.tasks.get(tid))
+                .and_then(|t| t.held_siginfo);
+            let (hit, merged) = if is_int3_trap(tp) {
+                (true, None)
+            } else if siginfo::is_sent_trap(held_si)
+                && self.sent_trap_past_site(tid, addr.wrapping_add(1)) == PastSite::Hit
+            {
+                (true, held_si.filter(|_| sigtrap_reset_by_kernel(tid)))
+            } else {
+                (false, None)
+            };
+            if !hit {
+                continue;
+            }
             regs["rip"] = serde_json::json!(addr);
-            if set_user_regs(tp, &regs).is_ok() {
+            if set_user_regs(tp, &regs).is_err() {
+                continue;
+            }
+            if siginfo::is_sent_trap(held_si) && merged.is_none() {
+                requeue_signal_with(tgid, tid, Signal::SIGTRAP, held_si);
+            }
+            if let Some(task) = self
+                .active_slot_mut()
+                .ok()
+                .and_then(|s| s.tasks.get_mut(tid))
+            {
                 task.held = None;
                 task.held_siginfo = None;
-                rewound.push(tid);
+                task.program_trap = merged;
             }
+            rewound.push(tid);
         }
         rewound
     }

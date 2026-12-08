@@ -63,7 +63,7 @@ impl DebugSession {
                  which is never delivered)"
             );
         };
-        let si = task.siginfo.filter(|si| si.signo() == pending.as_i32());
+        let si = task.siginfo_for(pending);
         let (fault_pc, resumes) = (task.signal_pc, task.resumes);
         if action == SignalAction::Deliver {
             if let Some(t) = self.active_slot_mut()?.tasks.get_mut(tid) {
@@ -105,6 +105,7 @@ impl DebugSession {
         }
         if let Some(t) = self.active_slot_mut()?.tasks.get_mut(tid) {
             t.deliver = replacement;
+            t.deliver_siginfo = None;
             t.withheld = None;
             if foreign_stop.is_some() {
                 // No longer the stop `detach` keeps.
@@ -534,17 +535,196 @@ pub(super) fn syscall_step_block_mask() -> u64 {
 /// held the stop, #489) is in the step's SIGTRAP stop, and the kernel would hand the
 /// target a made-up SI_USER siginfo from the tracer thread. Put back the one the
 /// signal was sent with (sender, code, value). In the signal's own stop, or one a
-/// replacement already set, nothing changes.
+/// replacement already set, nothing changes. A program's SIGTRAP delivered from the
+/// step's own SIGTRAP stop gets its siginfo back too: that stop's is the step's trap
+/// (`TRAP_TRACE`), which the program's handler must never see (#657).
 pub(super) fn restore_siginfo(tid: i32, sig: Signal, si: Option<SigInfo>) {
     let Some(si) = si.filter(|si| si.signo() == sig.as_i32()) else {
         return;
     };
     let tp = Pid::from_raw(tid);
-    if ptrace::getsiginfo(tp).is_ok_and(|now| now.si_signo != sig.as_i32()) {
+    let stale = |now: libc::siginfo_t| {
+        now.si_signo != sig.as_i32()
+            || sig == Signal::SIGTRAP && !siginfo::is_sent_trap(Some(SigInfo::from(now)))
+    };
+    if ptrace::getsiginfo(tp).is_ok_and(stale) {
         if let Err(e) = ptrace::setsiginfo(tp, &si.raw()) {
             tracing::debug!(tid, %e, "PTRACE_SETSIGINFO for a held signal");
         }
     }
+}
+
+/// The program's own SIGTRAP that a debugger trap of `tid` (whose stop has siginfo `si`)
+/// merged into (#657), if it did. With SIGTRAP blocked and pending, an `int3`, a
+/// hardware breakpoint, a watchpoint or a single-step trap is forced onto the thread
+/// (`force_sig`): the kernel unblocks SIGTRAP, resets its handler to SIG_DFL and, the
+/// signal being pending already, drops the trap's own siginfo. The stop then reads as
+/// the program's sent SIGTRAP, with SIGTRAP unblocked and at SIG_DFL. Only a stop of a
+/// `PTRACE_CONT` (not a step's) at `stop_pc`. For a debug-register hit, which DR6
+/// proves; one byte past an `int3` of ours, `DebugSession::sent_trap_past_site` decides
+/// whether it is a hit at all (#661).
+///
+/// A SIGTRAP already deliverable when `PTRACE_CONT` resumed the thread (pending and
+/// unblocked, `SigtrapAtCont::Deliverable`) is taken before any instruction runs: a stop
+/// at the resume's own RIP is then that signal.
+pub(super) fn merged_program_trap(
+    task: &threads::Task,
+    tid: i32,
+    si: Option<SigInfo>,
+    stop_pc: Option<u64>,
+) -> Option<SigInfo> {
+    let at_cont = task.sigtrap_at_cont?;
+    if !siginfo::is_sent_trap(si) || task.taken_at_resume(at_cont, stop_pc) {
+        return None;
+    }
+    si.filter(|_| sigtrap_reset_by_kernel(tid))
+}
+
+/// A debugger trap of `tid`, a stop of a `PTRACE_CONT`, met the program's SIGTRAP
+/// blocked (#657): `force_sig` unblocked it and reset it to SIG_DFL, and the program's
+/// mask must get SIGTRAP back. Told by SIGTRAP being in that reset state now, and blocked
+/// at the resume or still pending (a pending SIGTRAP left unblocked would have been
+/// taken before the trap). A process-directed SIGTRAP stays pending, unmerged, beside
+/// an `int3`'s: the trap is reported as it is, but the next resume would take it.
+pub(super) fn sigtrap_unblocked_by_trap(task: &threads::Task, tid: i32) -> bool {
+    let Some(at_cont) = task.sigtrap_at_cont else {
+        return false;
+    };
+    let status = proc_status_sigsets(tid);
+    sigtrap_reset_in(&status)
+        && (at_cont == threads::SigtrapAtCont::Blocked || sigtrap_pending_in(&status))
+}
+
+/// `/proc/<tid>/status`, for its signal sets.
+fn proc_status_sigsets(tid: i32) -> String {
+    fs::read_to_string(format!("/proc/{tid}/status")).unwrap_or_default()
+}
+
+/// The signal set `name` (`SigBlk:`, `ShdPnd:`, ...) of a /proc status text.
+fn sigset_in(status: &str, name: &str) -> Option<u64> {
+    status
+        .lines()
+        .find_map(|l| u64::from_str_radix(l.strip_prefix(name)?.trim(), 16).ok())
+}
+
+/// SIGTRAP is unblocked, not ignored and has no handler (`SigBlk`, `SigIgn`, `SigCgt`):
+/// as `force_sig` leaves it after a trap met it blocked.
+fn sigtrap_reset_in(status: &str) -> bool {
+    let bit = Signal::SIGTRAP.mask_bit();
+    ["SigBlk:", "SigIgn:", "SigCgt:"]
+        .into_iter()
+        .all(|name| sigset_in(status, name).is_some_and(|m| m & bit == 0))
+}
+
+/// SIGTRAP is pending on the thread or its process (`SigPnd`, `ShdPnd`).
+fn sigtrap_pending_in(status: &str) -> bool {
+    let bit = Signal::SIGTRAP.mask_bit();
+    ["SigPnd:", "ShdPnd:"]
+        .into_iter()
+        .any(|name| sigset_in(status, name).is_some_and(|m| m & bit != 0))
+}
+
+/// Put SIGTRAP back into `tid`'s blocked mask (#657).
+pub(super) fn block_sigtrap(tid: i32) {
+    let bit = Signal::SIGTRAP.mask_bit();
+    let blocked = match sigmask_of(tid) {
+        Ok(m) => m & bit != 0 || set_sigmask(tid, m | bit).is_ok(),
+        Err(_) => false,
+    };
+    if !blocked {
+        tracing::warn!(tid, "SIGTRAP could not be blocked again");
+    }
+}
+
+/// SIGTRAP of `tid` is unblocked, not ignored and has no handler, as `force_sig` leaves
+/// it after a trap met it blocked.
+pub(super) fn sigtrap_reset_by_kernel(tid: i32) -> bool {
+    sigtrap_reset_in(&proc_status_sigsets(tid))
+}
+
+/// Before `PTRACE_CONT` or detach of `tid` (#657): SIGTRAP goes back into the
+/// thread's mask when a debugger trap unblocked it (`reblock`, `Task::reblock_sigtrap`),
+/// and the program's SIGTRAP that trap merged into (`Task::program_trap`) is queued to
+/// the thread again, blocked and pending as the program left it. Its siginfo is kept,
+/// as `SI_QUEUE` when it was `SI_USER` or `SI_TKILL` (`requeue_signal_with`). Returns
+/// SIGTRAP's state for the resume (`Task::sigtrap_at_cont`).
+pub(super) fn restore_program_sigtrap(
+    tgid: i32,
+    tid: i32,
+    trap: Option<SigInfo>,
+    reblock: bool,
+) -> threads::SigtrapAtCont {
+    let bit = Signal::SIGTRAP.mask_bit();
+    if trap.is_some() || reblock {
+        block_sigtrap(tid);
+    }
+    if let Some(si) = trap {
+        requeue_signal_with(tgid, tid, Signal::SIGTRAP, Some(si));
+    }
+    // Every `PTRACE_CONT` comes here, a signal storm's pass-throughs too: two ptrace
+    // calls, not a /proc read, which would slow each round trip past a 50 µs timer.
+    if sigmask_of(tid).is_ok_and(|m| m & bit != 0) {
+        threads::SigtrapAtCont::Blocked
+    } else if sigtrap_queued(tid) {
+        threads::SigtrapAtCont::Deliverable
+    } else {
+        threads::SigtrapAtCont::Unblocked
+    }
+}
+
+/// `PTRACE_PEEKSIGINFO` (Linux 3.10) and its flag for the process-wide queue.
+const PTRACE_PEEKSIGINFO: libc::c_uint = 0x4209;
+const PTRACE_PEEKSIGINFO_SHARED: u32 = 1;
+
+/// A SIGTRAP is queued to stopped tracee `tid` or its process (`PTRACE_PEEKSIGINFO`).
+/// A queue too long to scan falls back to /proc's pending sets.
+fn sigtrap_queued(tid: i32) -> bool {
+    #[repr(C)]
+    struct PeekArgs {
+        off: u64,
+        flags: u32,
+        nr: i32,
+    }
+    const PAGE: usize = 16;
+    // SAFETY: an all-zero siginfo_t is a valid value (plain integers and padding).
+    let mut buf: [libc::siginfo_t; PAGE] = unsafe { std::mem::zeroed() };
+    for flags in [0, PTRACE_PEEKSIGINFO_SHARED] {
+        let mut off = 0u64;
+        for _ in 0..16 {
+            let args = PeekArgs {
+                off,
+                flags,
+                nr: PAGE as i32,
+            };
+            // SAFETY: the kernel reads `args` and writes at most `nr` entries to `buf`.
+            let n = unsafe {
+                libc::ptrace(
+                    PTRACE_PEEKSIGINFO,
+                    tid,
+                    &args as *const PeekArgs as *mut libc::c_void,
+                    buf.as_mut_ptr() as *mut libc::c_void,
+                )
+            };
+            if n < 0 {
+                return sigtrap_pending_in(&proc_status_sigsets(tid));
+            }
+            let n = n as usize;
+            if buf[..n.min(PAGE)]
+                .iter()
+                .any(|si| si.si_signo == libc::SIGTRAP)
+            {
+                return true;
+            }
+            if n < PAGE {
+                break;
+            }
+            off += n as u64;
+        }
+        if off >= (16 * PAGE) as u64 {
+            return sigtrap_pending_in(&proc_status_sigsets(tid));
+        }
+    }
+    false
 }
 
 /// `signo` is in `tid`'s blocked mask (`SigBlk` in /proc): sent to it, it stays pending.
