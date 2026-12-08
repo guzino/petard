@@ -4542,6 +4542,41 @@ int main() {
             .2
     }
 
+    /// Needs g++. A C++ `class` has a layout, by name and as a member expanded one level,
+    /// at gcc's DWARF 4 and 5; its static data member (a declared `DW_TAG_member` at DWARF
+    /// 4) and member function take no place in it (#673).
+    #[test]
+    fn cpp_classes_have_a_layout() {
+        let src = "class Pt { public: int x; static int count; long y; \
+                   int sum() const { return x + (int)y; } };\n\
+                   int Pt::count;\n\
+                   struct Holder { char tag; Pt p; } g_h;\n\
+                   int main() { return g_h.p.sum(); }\n";
+        for version in ["-gdwarf-4", "-gdwarf-5"] {
+            let dir = crate::review::test_support::scratch(&format!("673-class{version}"));
+            fs::write(dir.join("c.cpp"), src).unwrap();
+            compile(&dir, "g++", &["-O0", "-g", version, "c.cpp", "-o", "c"]);
+            let path = dir.join("c");
+            let path = path.to_str().unwrap();
+            let placed = |members: Vec<Member>| -> Vec<(String, Option<u64>)> {
+                members.into_iter().map(|m| (m.name, m.offset)).collect()
+            };
+            let (name, size, members) = type_layout(path, "Pt", 0).unwrap();
+            assert_eq!((name.as_str(), size), ("Pt", Some(16)), "{version}");
+            let want = [("x".to_string(), Some(0)), ("y".to_string(), Some(8))];
+            assert_eq!(placed(members), want, "{version}");
+            let (_, _, members) = type_layout(path, "Holder", 1).unwrap();
+            let want = [
+                ("tag", Some(0)),
+                ("p", Some(8)),
+                ("p.x", Some(8)),
+                ("p.y", Some(16)),
+            ]
+            .map(|(n, o)| (n.to_string(), o));
+            assert_eq!(placed(members), want, "{version}");
+        }
+    }
+
     /// A DWARF `version` (4 or 5) unit (`.debug_info`, `.debug_abbrev`) in byte order
     /// `endian`: a `tag` aggregate `T` of `size` bytes whose members, each named by one
     /// letter and typed `unsigned`, carry the given `DW_FORM_data1` attributes.
@@ -4686,8 +4721,10 @@ int main() {
     /// clang 14 writes it at DWARF 4 and 5 for x86_64, powerpc64 and s390x:
     /// `DW_AT_bit_offset` from the top of the storage unit at `DW_AT_data_member_location`.
     /// A big-endian target counts its bits from that top, so its positions match a
-    /// little-endian one's (#662). A struct bitfield without a location (`d`, `e`) cannot
-    /// be placed, whatever its bit attributes: offset and bits are unknown.
+    /// little-endian one's (#662). A struct bitfield without a location (`d`, `e`) is at
+    /// the start (DWARF 4 5.5.6, DWARF 5 5.7.6, #673): `d`'s storage unit is at 0, and
+    /// `e`, with no bit attribute either, is at offset 0 with its bits unknown, as in a
+    /// union.
     #[test]
     fn struct_bitfields_count_from_the_storage_unit_top() {
         use gimli::{
@@ -4716,8 +4753,8 @@ int main() {
                     ("b", Some(0), Some(3), Some(5)),
                     ("n", Some(4), None, None),
                     ("c", Some(8), Some(64), Some(4)),
-                    ("d", None, None, Some(4)),
-                    ("e", None, None, Some(4)),
+                    ("d", Some(0), Some(4), Some(4)),
+                    ("e", Some(0), None, Some(4)),
                 ]);
                 assert_eq!(got, want, "DWARF {version} {endian:?}");
             }
@@ -4760,6 +4797,48 @@ int main() {
             }
         }
     }
+
+    /// A member that is not a bitfield, placed by `DW_AT_data_bit_offset` alone, is at
+    /// that offset's byte (`p`), unknown when it is not a whole byte (`q`); with neither
+    /// attribute it is at 0 (`z`) (#673).
+    #[test]
+    fn members_placed_by_a_data_bit_offset_alone_are_at_its_byte() {
+        use gimli::DW_AT_data_bit_offset as DATA_BIT;
+        for endian in ENDIANS {
+            let got = aggregate_layout(
+                endian,
+                5,
+                gimli::DW_TAG_structure_type,
+                12,
+                &[
+                    (b'z', &[]),
+                    (b'p', &[(DATA_BIT, 32)]),
+                    (b'q', &[(DATA_BIT, 68)]),
+                ],
+            );
+            let want = named(&[
+                ("z", Some(0), None, None),
+                ("p", Some(4), None, None),
+                ("q", None, None, None),
+            ]);
+            assert_eq!(got, want, "{endian:?}");
+        }
+    }
+
+    /// `type_layout` finds a C++ `class` (`DW_TAG_class_type`) as it finds a struct (#673).
+    #[test]
+    fn class_types_have_a_layout() {
+        use gimli::DW_AT_data_member_location as AT;
+        let got = aggregate_layout(
+            gimli::RunTimeEndian::Little,
+            5,
+            gimli::DW_TAG_class_type,
+            8,
+            &[(b'a', &[(AT, 0)]), (b'b', &[(AT, 4)])],
+        );
+        let want = named(&[("a", Some(0), None, None), ("b", Some(4), None, None)]);
+        assert_eq!(got, want);
+    }
 }
 
 /// One struct/union member from DWARF.
@@ -4767,7 +4846,9 @@ int main() {
 pub struct Member {
     pub name: String,
     /// Bytes from the start of the outermost struct; `None` when DWARF placed the member
-    /// with a location expression Petard does not evaluate, or a bitfield it cannot place.
+    /// with a location expression Petard does not evaluate (a bitfield's
+    /// `DW_AT_data_bit_offset` still places it), or a member that is not a bitfield at a
+    /// `DW_AT_data_bit_offset` that is not a whole byte.
     pub offset: Option<u64>,
     pub size: Option<u64>,
     pub type_name: String,
@@ -4899,7 +4980,10 @@ fn find_type_layout_in<'a>(
         let tag = entry.tag();
         if !matches!(
             tag,
-            gimli::DW_TAG_structure_type | gimli::DW_TAG_union_type | gimli::DW_TAG_typedef
+            gimli::DW_TAG_structure_type
+                | gimli::DW_TAG_class_type
+                | gimli::DW_TAG_union_type
+                | gimli::DW_TAG_typedef
         ) {
             continue;
         }
@@ -4914,7 +4998,7 @@ fn find_type_layout_in<'a>(
         if die.attr_value(gimli::DW_AT_declaration).is_some()
             || !matches!(
                 die.tag(),
-                gimli::DW_TAG_structure_type | gimli::DW_TAG_union_type
+                gimli::DW_TAG_structure_type | gimli::DW_TAG_class_type | gimli::DW_TAG_union_type
             )
         {
             continue;
@@ -4963,18 +5047,27 @@ type Reader<'a> = gimli::EndianSlice<'a, gimli::RunTimeEndian>;
 
 /// `DW_AT_data_member_location` of `m` in bytes: a constant, or the block holding a lone
 /// `DW_OP_plus_uconst N` that gcc and clang write at DWARF 2 (#638); any other expression
-/// is unknown (`None`). An absent location is 0 for a union member, whatever bit
-/// attributes it has, and for a struct member that is not a bitfield (DWARF 5 5.7.6: a
-/// member at the start needs no location). A struct bitfield without one is placed by
-/// its bits alone (`None` here): gcc and clang give every other one a location (#662).
+/// is unknown (`None`). Without a location, a member that is not a bitfield but has a
+/// `DW_AT_data_bit_offset` is at that many bits' byte (`None` when it is not a whole
+/// byte, #673); any other member, in a struct or a union, bitfield or not, is at 0: DWARF
+/// 4 5.5.6 and DWARF 5 5.7.6 say a member at the start of its container needs neither a
+/// location nor a bit offset. A bitfield's `DW_AT_data_bit_offset` places its bits from
+/// there, and an older `DW_AT_bit_offset` counts within a storage unit at 0 (#673).
 fn member_location(
     m: &gimli::DebuggingInformationEntry<Reader<'_>>,
     encoding: gimli::Encoding,
-    in_union: bool,
 ) -> Option<u64> {
     let Some(attr) = m.attr(gimli::DW_AT_data_member_location) else {
-        let bitfield = m.attr(gimli::DW_AT_bit_size).is_some();
-        return (in_union || !bitfield).then_some(0);
+        if m.attr(gimli::DW_AT_bit_size).is_some() {
+            return Some(0);
+        }
+        return match m.attr_value(gimli::DW_AT_data_bit_offset) {
+            None => Some(0),
+            Some(v) => v
+                .udata_value()
+                .filter(|bits| bits % 8 == 0)
+                .map(|bits| bits / 8),
+        };
     };
     match attr.value() {
         gimli::AttributeValue::Exprloc(expr) => lone_plus_uconst(expr.0, encoding),
@@ -5061,14 +5154,15 @@ fn collect_members<'a>(
     let little_endian = dwarf.debug_info.reader().endian() == gimli::RunTimeEndian::Little;
     let mut tree = unit.entries_tree(Some(offset))?;
     let root = tree.root()?;
-    let in_union = root.entry().tag() == gimli::DW_TAG_union_type;
     let mut children = root.children();
     while let Some(child) = children.next()? {
         let m = child.entry();
-        if m.tag() != gimli::DW_TAG_member {
+        // A C++ static data member (DWARF 4 writes it as a declared member) has no place
+        // in the layout.
+        if m.tag() != gimli::DW_TAG_member || m.attr_value(gimli::DW_AT_declaration).is_some() {
             continue;
         }
-        let location = member_location(m, unit.encoding(), in_union);
+        let location = member_location(m, unit.encoding());
         let type_ref = m
             .attr_value(gimli::DW_AT_type)
             .and_then(|v| resolve_ref(dwarf, unit, v));
@@ -5147,7 +5241,7 @@ fn aggregate_of<'a>(
     }
     let die = unit.entry(offset).ok()?;
     match die.tag() {
-        gimli::DW_TAG_structure_type | gimli::DW_TAG_union_type
+        gimli::DW_TAG_structure_type | gimli::DW_TAG_class_type | gimli::DW_TAG_union_type
             if die.attr_value(gimli::DW_AT_declaration).is_none() =>
         {
             Some((None, offset))
