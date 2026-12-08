@@ -943,6 +943,60 @@ async fn an_unprovable_merge_one_past_a_one_byte_site_is_reported_with_a_note() 
     assert_eq!(hits, Some(3), "{seen:?}");
 }
 
+/// `tf` (`push rbx`) entered through `ttc`, a tail call (`jmp tf`), from `tw`, which
+/// leaves rbx equal to the return address of its `call ttc` and, in the slot above it,
+/// one of a (never run) direct `call tf`. Called once with SIGTRAP blocked and pending.
+const TAIL_CALL_PROGRAM_FIXTURE: &str = r#"#define _GNU_SOURCE
+#include <signal.h>
+volatile unsigned long ticks, pend, blk;
+__asm__(".text\n"
+        ".globl tf\n.type tf,@function\ntf:\n push %rbx\n lock incq ticks(%rip)\n pop %rbx\n ret\n.size tf,.-tf\n"
+        ".globl ttc\n.type ttc,@function\nttc:\n jmp tf\n.size ttc,.-ttc\n"
+        ".globl tw\n.type tw,@function\ntw:\n push %rbx\n lea 2f(%rip), %rax\n push %rax\n"
+        " lea 1f(%rip), %rbx\n call ttc\n1:\n pop %rax\n pop %rbx\n ret\n call tf\n2:\n ud2\n"
+        ".size tw,.-tw\n");
+void tw(void);
+int main(void) {
+    sigset_t s, p, cur;
+    sigemptyset(&s);
+    sigaddset(&s, SIGTRAP);
+    sigprocmask(SIG_BLOCK, &s, 0);
+    raise(SIGTRAP);
+    tw();
+    sigpending(&p);
+    sigprocmask(SIG_BLOCK, 0, &cur);
+    pend = sigismember(&p, SIGTRAP);
+    blk = sigismember(&cur, SIGTRAP);
+    return ticks == 1 && pend && blk ? 42 : 43;
+}
+"#;
+
+// #674: the hit at `tf`'s entry push merges into the program's blocked SIGTRAP. `tf` was
+// entered by a tail call, so `[rsp]` is the return address of a call of `ttc`, which rbx
+// equals, and the slot above is one of a direct call of `tf`: what the push leaves once
+// it has run. That a call of another function is on top proves nothing either way (it
+// used to prove the push had run: the hit was delivered as the program's SIG_DFL
+// SIGTRAP, ending the target). Ambiguous, resolved as a hit, the target exits 42.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_tail_called_entry_hit_is_never_the_programs() {
+    let _serial = crate::tracer::TEST_SERIAL.lock().await;
+    let (state, _root) =
+        pthread_state("debug-674-tail-program", "t674p", TAIL_CALL_PROGRAM_FIXTURE).await;
+    tool(&state, "launch", json!({ "binary": "t674p" })).await;
+    let bp = tool(&state, "set_breakpoint", json!({ "addr": "tf" })).await;
+    let site = symbol_addr(&state, "tf").await;
+    resolve_ambiguous_merge_as_hit(&state, site, &bp["id"], 0).await;
+    let (seen, stop) = stops_to_exit(&state, 8).await;
+    assert_eq!(stop["stop_reason"]["exit_code"], 42, "{seen:?} {stop}");
+    assert_eq!(read_u64_at(&state, "ticks").await, 1, "{seen:?}");
+    let hits = state
+        .lock()
+        .await
+        .session
+        .hit_count(bp["id"].as_u64().unwrap());
+    assert_eq!(hits, Some(1), "{seen:?}");
+}
+
 /// A process-directed SIGTRAP (`kill`) pending and blocked while `tick` runs three times.
 const PROC_TRAP_657_FIXTURE: &str = r#"#define _GNU_SOURCE
 #include <signal.h>
@@ -1390,9 +1444,64 @@ async fn a_saved_register_holding_a_return_address_is_never_a_hit() {
     .await;
 }
 
+/// `SAVED_RETURN_ADDRESS_PRELUDE` with `gtrace` reaching `f` through `tc`, a tail call
+/// (`jmp f`): written as gcc -O2 emits it (`asm`), or left to gcc's sibling-call
+/// optimization.
+fn tail_call_prelude(asm: bool) -> String {
+    let tc = if asm {
+        r#"__asm__(".text\n.globl tc\n.type tc,@function\ntc:\n jmp f\n.size tc,.-tc\n");
+void tc(void);"#
+    } else {
+        r#"__attribute__((noinline, optimize("O1", "optimize-sibling-calls"))) void tc(void) { f(); }"#
+    };
+    format!(
+        r#"volatile unsigned long sink;
+void *volatile sinkp;
+volatile long cnt;
+__attribute__((noinline)) long g(void) {{ return --cnt > 0 ? cnt : 0; }}
+__attribute__((noinline)) void h(long x) {{ sink += x; }}
+__attribute__((noinline, optimize("O1"))) void f(void) {{ long x; do {{ x = g(); h(x); }} while (x); }}
+{tc}
+__attribute__((noinline, optimize("O1"))) void gtrace(void) {{ void *ra = __builtin_return_address(0); tc(); sinkp = ra; calls++; }}
+void (*volatile gp)(void) = gtrace;"#
+    )
+}
+
+// #674: as above with `f` entered by a tail call. Once the push has run, the top of the
+// stack is a return address after an indirect call and the slot above it one after a
+// call of `tc`, neither of them a direct call of `f`: never a hit. No return address
+// proves a hit either, so a hit merged with a storm SIGTRAP is an ambiguous stop too,
+// resolved as the note says (the push has not run: rsp is still 8 mod 16).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_tail_called_entry_push_is_never_a_hit() {
+    let _serial = crate::tracer::TEST_SERIAL.lock().await;
+    let prelude = tail_call_prelude(true);
+    loop_head_storm_resolving("tail-asm", "f", &prelude, "cnt = 1000000; gp();", true).await;
+}
+
+// #674: as above, the tail call from gcc's sibling-call optimization.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_sibling_called_entry_push_is_never_a_hit() {
+    let _serial = crate::tracer::TEST_SERIAL.lock().await;
+    let prelude = tail_call_prelude(false);
+    loop_head_storm_resolving("tail-c", "f", &prelude, "cnt = 1000000; gp();", true).await;
+}
+
 /// Run `loop_head_storm_fixture(prelude, body)` with a breakpoint on `func` and SIGTRAP
 /// `stop: false` to its end: five hits, only ambiguous stops besides, exit 42.
 async fn loop_head_storm(name: &str, func: &str, prelude: &str, body: &str) {
+    loop_head_storm_resolving(name, func, prelude, body, false).await;
+}
+
+/// `loop_head_storm`; with `resolve_entry_hits`, an ambiguous stop whose rsp is 8 mod 16
+/// (`func` entered by a call, its entry push not run) is resolved as the hit it is.
+async fn loop_head_storm_resolving(
+    name: &str,
+    func: &str,
+    prelude: &str,
+    body: &str,
+    resolve_entry_hits: bool,
+) {
     let (state, _root) = pthread_state(
         &format!("debug-674-loop-head-{name}"),
         "t674",
@@ -1408,16 +1517,18 @@ async fn loop_head_storm(name: &str, func: &str, prelude: &str, body: &str) {
     )
     .await;
     let bp = tool(&state, "set_breakpoint", json!({ "addr": func })).await;
-    let (mut hits, mut ambiguous, mut other) = (0, 0, Vec::new());
+    let (mut hits, mut ambiguous, mut resolved, mut other) = (0, 0, 0, Vec::new());
     let mut stop = Value::Null;
+    let mut args = json!({ "timeout_ms": 30000 });
     for _ in 0..20000 {
         stop = within(
             &state,
             std::time::Duration::from_secs(60),
-            tool(&state, "continue", json!({ "timeout_ms": 30000 })),
+            tool(&state, "continue", args),
         )
         .await
         .expect("continue returned");
+        args = json!({ "timeout_ms": 30000 });
         let r = &stop["stop_reason"];
         if r["kind"] == "exiting" || r["kind"] == "exited" || r["kind"] == "signaled" {
             break;
@@ -1426,11 +1537,22 @@ async fn loop_head_storm(name: &str, func: &str, prelude: &str, body: &str) {
             hits += 1;
         } else if r["kind"] == "signal" && text(&r["note"]).contains("cannot tell") {
             ambiguous += 1;
+            let regs = tool(&state, "get_regs", json!({})).await;
+            let (rip, rsp) = (regs["regs"]["rip"].as_u64(), regs["regs"]["rsp"].as_u64());
+            if resolve_entry_hits && rsp.is_some_and(|sp| sp % 16 == 8) {
+                let site = rip.expect("rip") - 1;
+                tool(&state, "set_regs", json!({ "regs": { "rip": site } })).await;
+                args = json!({ "timeout_ms": 30000, "signal": "suppress" });
+                resolved += 1;
+            }
         } else {
             other.push(r.to_string());
         }
     }
-    eprintln!("{name}: {hits} hits, {ambiguous} ambiguous stops, entry {dis}");
+    eprintln!(
+        "{name}: {hits} hits, {ambiguous} ambiguous stops ({resolved} resolved as hits), \
+         entry {dis}"
+    );
     assert!(other.is_empty(), "{name}: {other:?}");
     assert_eq!(hits, 5, "{name}: {ambiguous} ambiguous: {stop}");
     assert_eq!(stop["stop_reason"]["exit_code"], 42, "{name}: {stop}");

@@ -34,8 +34,21 @@ enum NearCall {
     Indirect,
 }
 
+/// The near `call` a return address follows, against the function whose entry trapped.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CallBefore {
+    /// A direct call of that function.
+    Into,
+    /// A direct call of another function (which may tail-call it).
+    Elsewhere,
+    /// An indirect call: its target is not known.
+    Indirect,
+}
+
 /// The kind of near `call` `code` encodes, after any segment, address-size or `notrack`
-/// prefixes and a REX prefix. Far calls (`ff /3`, `9a`) and anything else are `None`.
+/// prefixes and a REX prefix. Far calls (`ff /3`, `9a`) and anything else are `None`, as
+/// are encodings with prefixes not handled here (`f2` (`bnd`), `66`, a legacy prefix after
+/// REX): a call written so is not taken for one, which only makes a stop ambiguous.
 fn near_call_opcode(code: &[u8]) -> Option<NearCall> {
     let legacy = code
         .iter()
@@ -687,11 +700,13 @@ impl DebugSession {
     ///   start, or just past an `endbr64` there): not run, the top of the stack is the
     ///   return address of a call into the function, with the caller's frame above; run,
     ///   it is the register as pushed (which a loop whose head is `pc` may have changed
-    ///   since, #674) with that return address above. A return address (executable,
-    ///   right after a near `call` of the function or an indirect one) on top that is
-    ///   not the register, with none above, is a hit; the register on top that is no such
-    ///   return address, with one above, is the program's; anything else is ambiguous (a
-    ///   saved register can itself be a return address). Away from the entry the top of
+    ///   since, #674) with that return address above. A return address of a direct call
+    ///   of the function (executable, right after its `e8 rel32`) on top that is not the
+    ///   register, with no return address of a call into it above (direct or indirect), is
+    ///   a hit; the register on top that is no such return address, with a direct call's
+    ///   above, is the program's; anything else is ambiguous (a saved register can itself
+    ///   be a return address; a function entered by an indirect call, a PLT stub or a tail
+    ///   call has no return address that proves anything). Away from the entry the top of
     ///   the stack before the push can equal the register (`push r14; push rbp` with
     ///   `r14 == rbp`, #665).
     ///
@@ -754,12 +769,17 @@ impl DebugSession {
         // top, the caller's frame above it. Run, it leaves the register on top, which the
         // code after it may have changed since (`pc` a loop head, #674), with the return
         // address above. A saved register can itself be a return address (one the caller
-        // keeps live, #674): only the slot above tells the two apart.
-        let top_returns = self.returns_from_call_to(&regions, top, function);
-        let above_returns = self.returns_from_call_to(&regions, above, function);
-        match (top_returns, above_returns, top == pushed) {
-            (true, false, false) => PastSite::Hit,
-            (false, true, true) => PastSite::Program,
+        // keeps live, #674): only the slot above tells the two apart. Only a direct call
+        // of the function proves a return address into it: after an indirect one (or a
+        // call of a PLT stub or of a function that tail-calls it) the slot above can be
+        // anything, the function's own return address included. The function's entry
+        // reached by a tail call leaves the return address of a call of another function
+        // on top: Program needs a top that is no return address at all.
+        let top_call = self.call_returning_to(&regions, top, function);
+        let above_call = self.call_returning_to(&regions, above, function);
+        match (top_call, above_call, top == pushed) {
+            (Some(CallBefore::Into), None | Some(CallBefore::Elsewhere), false) => PastSite::Hit,
+            (None, Some(CallBefore::Into), true) => PastSite::Program,
             _ => PastSite::Ambiguous,
         }
     }
@@ -777,46 +797,49 @@ impl DebugSession {
         entry.then_some(start)
     }
 
-    /// `ret` can be the return address of a call into `function`: it is in executable
-    /// memory, right after a near `call` whose target is `function` (`e8 rel32`) or not
-    /// known (`ff /2`, through a register or memory).
-    fn returns_from_call_to(
+    /// Which near `call` `ret` can be the return address of: it is in executable memory,
+    /// right after an `e8 rel32` whose target is `function` (`Into`) or another address
+    /// (`Elsewhere`), or an `ff /2` through a register or memory (`Indirect`). `Indirect`
+    /// when the bytes before `ret` decode as both; `None` when they decode as no call.
+    fn call_returning_to(
         &mut self,
         regions: &[memory::MemRegion],
         ret: u64,
         function: u64,
-    ) -> bool {
+    ) -> Option<CallBefore> {
         const MAX_CALL_LEN: usize = 7;
-        let Some(from) = ret.checked_sub(MAX_CALL_LEN as u64) else {
-            return false;
-        };
+        let from = ret.checked_sub(MAX_CALL_LEN as u64)?;
         let executable = regions
             .iter()
             .any(|r| r.start <= from && ret <= r.end && r.perms.contains('x'));
         if !executable {
-            return false;
+            return None;
         }
-        let Ok(bytes) = self.read_code_unpatched_in(regions, from, MAX_CALL_LEN) else {
-            return false;
-        };
-        if bytes.len() < MAX_CALL_LEN {
-            return false;
-        }
-        (2..=MAX_CALL_LEN).any(|len| {
-            let code = &bytes[MAX_CALL_LEN - len..];
-            crate::disasm::decode(code, ret - len as u64, 1)
-                .first()
-                .is_some_and(|i| {
-                    !i.invalid
-                        && i.bytes.len() == len
-                        && i.flow == Some("call")
-                        && match near_call_opcode(code) {
-                            Some(NearCall::Direct) => i.target == Some(function),
-                            Some(NearCall::Indirect) => true,
-                            None => false,
-                        }
+        let bytes = self
+            .read_code_unpatched_in(regions, from, MAX_CALL_LEN)
+            .ok()
+            .filter(|b| b.len() == MAX_CALL_LEN)?;
+        let calls: Vec<CallBefore> = (2..=MAX_CALL_LEN)
+            .filter_map(|len| {
+                let code = &bytes[MAX_CALL_LEN - len..];
+                let insn = crate::disasm::decode(code, ret - len as u64, 1)
+                    .into_iter()
+                    .next()?;
+                if insn.invalid || insn.bytes.len() != len || insn.flow != Some("call") {
+                    return None;
+                }
+                Some(match near_call_opcode(code)? {
+                    NearCall::Direct if insn.target == Some(function) => CallBefore::Into,
+                    NearCall::Direct => CallBefore::Elsewhere,
+                    NearCall::Indirect => CallBefore::Indirect,
                 })
-        })
+            })
+            .collect();
+        if calls.contains(&CallBefore::Indirect) {
+            Some(CallBefore::Indirect)
+        } else {
+            calls.first().copied()
+        }
     }
 
     /// An `int3` of one of our enabled software breakpoints is in memory one byte before
