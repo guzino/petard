@@ -285,8 +285,17 @@ impl Drop for DebuggerOpGuard {
     }
 }
 
+/// How long `continue` runs when the call passes no `timeout_ms` (#654). An idle target
+/// (a server in `epoll_wait` that no client reaches) never stops by itself, so without a
+/// bound the agent's call, and every debugger call queued behind it, would wait forever.
+/// The default ends it as an explicit `timeout_ms` does: `kind: "timeout"`, all-stop.
+pub const DEFAULT_CONTINUE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+
 pub struct AppState {
     pub session: DebugSession,
+    /// `continue` without `timeout_ms` stops after this long: `DEFAULT_CONTINUE_TIMEOUT`,
+    /// shorter in tests.
+    pub continue_default_timeout: std::time::Duration,
     pub projector: Projector,
     pub snapshots: SnapshotStore,
     pub review: ReviewStore,
@@ -301,6 +310,7 @@ impl AppState {
         session.memory_view().attach_bus(events.clone());
         Self {
             session,
+            continue_default_timeout: DEFAULT_CONTINUE_TIMEOUT,
             snapshots: SnapshotStore::new(review.clone(), workspace.clone()),
             review: ReviewStore::new(workspace, review.clone()),
             projector: Projector::new(review),
@@ -418,7 +428,7 @@ pub fn tool_schemas() -> Value {
         },
         {
             "name": "continue",
-            "description": "Continue execution until next stop. Steps past a soft-BP hit before re-arming. Returns stop_reason with pc/pc_hex (the stopped thread's rip, where it resumes: a breakpoint hit's address), the stop location (symbol+off (file:line)), watchpoint old/new bytes, and target output printed since the last stop. A kind=signal stop carries siginfo {signo, name, code, code_name (SEGV_MAPERR, SEGV_ACCERR, BUS_ADRALN, SI_USER, SI_TKILL, ...), addr/addr_hex (faults other than SI_KERNEL, hardware traps), sender_pid/sender_uid (sent signals, PTRACE_NOTIFY traps), timer_id, value (sigqueue, timers), errno}; the next resume delivers that signal unless signal says otherwise (the result then has signal_action). When log or false-condition hits were resumed past, or the stopping hit also logged, stop_reason.logged has logged_hits (hit_log rows written by this continue, one per logging id whose condition held, the stopping hit's rows included) and condition_false_hits (hits resumed past because no id's condition held). kind=log_limit means the auto-resume cap for log/conditional hits was reached (no breakpoint fired; breakpoint_id null, no watch): call continue again. Always pass timeout_ms: when it elapses the target is stopped (all threads) and handed back with kind=timeout, tid, timeout_ms, elapsed_ms and thread_summary [{tid, state, pc_location}]; stopped=false (whole target) or unstopped_tids (some threads) means they did not take the stop within 2 s (uninterruptible sleep) and still run; any other stop carries unstopped_tids (and thread_summary) the same way when a thread did not stop within 2 s; register and memory tools on them fail (ESRCH) until continue {timeout_ms} or stop collects the stop. events lists the fork/vfork/exec events absorbed since the last stop, oldest first: [{kind, tid, at (pc in libc), caller (first frame outside libc), child_pid (fork, vfork), path and former_tid (exec)}]; fork and vfork children were released untraced. At most 32 per stop; events_dropped counts the rest by kind ({fork: n, ...}). threads_created counts new threads (see list_threads). After an exec, breakpoints_reresolved [{id, kind, spec, old_addr_hex, addr, addr_hex, location}] lists the breakpoints set by symbol or file:line in the main executable that were planted in the new image under the same id, and breakpoints_dropped [{id, kind, addr_hex, spec, reason}] the ones removed (raw addresses, register expressions, watchpoints, shared-library symbols, names the new image lacks).",
+            "description": "Continue execution until next stop. Steps past a soft-BP hit before re-arming. Returns stop_reason with pc/pc_hex (the stopped thread's rip, where it resumes: a breakpoint hit's address), the stop location (symbol+off (file:line)), watchpoint old/new bytes, and target output printed since the last stop. A kind=signal stop carries siginfo {signo, name, code, code_name (SEGV_MAPERR, SEGV_ACCERR, BUS_ADRALN, SI_USER, SI_TKILL, ...), addr/addr_hex (faults other than SI_KERNEL, hardware traps), sender_pid/sender_uid (sent signals, PTRACE_NOTIFY traps), timer_id, value (sigqueue, timers), errno}; the next resume delivers that signal unless signal says otherwise (the result then has signal_action). When log or false-condition hits were resumed past, or the stopping hit also logged, stop_reason.logged has logged_hits (hit_log rows written by this continue, one per logging id whose condition held, the stopping hit's rows included) and condition_false_hits (hits resumed past because no id's condition held). kind=log_limit means the auto-resume cap for log/conditional hits was reached (no breakpoint fired; breakpoint_id null, no watch): call continue again. Every continue is bounded: timeout_ms, default 30000 (30 s), there is no unbounded wait. A target idle in a blocking call (a server in epoll_wait or accept that no client reaches) does not stop by itself: it comes back as kind=timeout, so drive it (send it input) before calling continue again. When timeout_ms elapses the target is stopped (all threads) and handed back with kind=timeout, tid, timeout_ms, elapsed_ms and thread_summary [{tid, state, pc_location}]; stopped=false (whole target) or unstopped_tids (some threads) means they did not take the stop within 2 s (uninterruptible sleep) and still run; any other stop carries unstopped_tids (and thread_summary) the same way when a thread did not stop within 2 s; register and memory tools on them fail (ESRCH) until continue {timeout_ms} or stop collects the stop. events lists the fork/vfork/exec events absorbed since the last stop, oldest first: [{kind, tid, at (pc in libc), caller (first frame outside libc), child_pid (fork, vfork), path and former_tid (exec)}]; fork and vfork children were released untraced. At most 32 per stop; events_dropped counts the rest by kind ({fork: n, ...}). threads_created counts new threads (see list_threads). After an exec, breakpoints_reresolved [{id, kind, spec, old_addr_hex, addr, addr_hex, location}] lists the breakpoints set by symbol or file:line in the main executable that were planted in the new image under the same id, and breakpoints_dropped [{id, kind, addr_hex, spec, reason}] the ones removed (raw addresses, register expressions, watchpoints, shared-library symbols, names the new image lacks).",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -426,7 +436,8 @@ pub fn tool_schemas() -> Value {
                         "type": "integer",
                         "minimum": 10,
                         "maximum": 600000,
-                        "description": "Stop the target and return kind=timeout after this many milliseconds. Absent: no timeout."
+                        "default": 30000,
+                        "description": "Stop the target and return kind=timeout after this many milliseconds. Absent: 30000 (30 s); there is no unbounded wait, call continue again to keep running."
                     },
                     "signal": { "type": "string", "description": "What to do with the signal the current thread stopped on (stop_reason kind=signal; a SIGTRAP only when the program sent it (any si_code <= 0: SI_USER, SI_TKILL, SI_QUEUE, SI_TIMER, ...), never a breakpoint's or step's). Absent: signal_policy decides (delivered, or dropped for a pass=false signal). \"deliver\" passes it to the target, a pass=false one too; \"suppress\" drops it; a signal name (\"SIGTERM\") delivers that signal instead, as SI_USER from Petard's pid (SIGTRAP and SIGSTOP are refused as replacements, at a SIGSTOP another process sent too). Suppressing a fault without moving rip past the faulting instruction (set_regs) faults again. A dropped or replaced SIGSEGV/SIGBUS/SIGILL/SIGFPE/SIGABRT is recorded on the IR process node (signal_events). Fails when the current thread has no pending signal." }
                 }
@@ -1117,16 +1128,17 @@ pub(crate) async fn call_tool_with_meta(
             }
             "reset" => app.session.reset(),
             "continue" => {
+                // Absent: the default bound (#654). There is no unbounded wait.
                 let timeout = match args.get("timeout_ms") {
-                    None | Some(Value::Null) => None,
+                    None | Some(Value::Null) => app.continue_default_timeout,
                     Some(v) => match v.as_u64() {
-                        Some(ms @ 10..=600_000) => Some(std::time::Duration::from_millis(ms)),
+                        Some(ms @ 10..=600_000) => std::time::Duration::from_millis(ms),
                         _ => anyhow::bail!("timeout_ms must be an integer from 10 to 600000, got {v}"),
                     },
                 };
                 let action = SignalAction::parse(args.get("signal"))?;
                 let applied = app.session.apply_signal_action(action)?;
-                let out = app.session.cont(timeout);
+                let out = app.session.cont(Some(timeout));
                 with_signal_action(&mut app.session, out, applied)
             }
             "step" | "step_over" => {
