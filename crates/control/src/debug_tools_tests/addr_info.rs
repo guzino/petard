@@ -618,3 +618,49 @@ async fn frame_locals_reads_parameters_and_locals_in_every_frame() {
     assert_eq!(libc["vars"].as_array().unwrap().len(), 0, "{libc}");
     assert!(text(&libc["note"]).starts_with("no variables"), "{libc}");
 }
+
+const HEX_FIXTURE: &str = r#"__attribute__((noinline)) long park(long cage) {
+    return cage + 1;
+}
+int main(void) {
+    return (int)park(0x206100000000L);
+}
+"#;
+
+/// #671: `get_regs` has `regs_hex` beside `regs`, and every `maps` row has
+/// `start_hex` / `end_hex` beside its numeric bounds.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn get_regs_and_maps_carry_hex_beside_the_numbers() {
+    let _serial = crate::tracer::TEST_SERIAL.lock().await;
+    let (state, _root) = pthread_state("debug-regs-maps-hex", "hexregs", HEX_FIXTURE).await;
+    tool(&state, "launch", json!({ "binary": "hexregs" })).await;
+    tool(&state, "set_breakpoint", json!({ "addr": "park" })).await;
+    let stop = cont(&state).await;
+    assert_eq!(stop["stop_reason"]["kind"], "breakpoint", "{stop}");
+
+    let got = tool(&state, "get_regs", json!({})).await;
+    let regs = got["regs"].as_object().expect("regs");
+    let hex = got["regs_hex"].as_object().expect("regs_hex");
+    assert_eq!(
+        regs.keys().collect::<Vec<_>>(),
+        hex.keys().collect::<Vec<_>>(),
+        "{got}"
+    );
+    for (k, v) in regs {
+        let n = v.as_u64().unwrap_or_else(|| panic!("{k} numeric: {got}"));
+        assert_eq!(hex[k], json!(format!("0x{n:x}")), "{k}: {got}");
+    }
+    assert_eq!(hex["rdi"], "0x206100000000", "{got}");
+
+    let maps = tool(&state, "maps", json!({})).await;
+    let rows = maps["maps"].as_array().expect("maps");
+    assert!(!rows.is_empty(), "{maps}");
+    for row in rows {
+        let (start, end) = (row["start"].as_u64().unwrap(), row["end"].as_u64().unwrap());
+        assert!(start < end, "{row}");
+        assert_eq!(row["start_hex"], json!(format!("0x{start:x}")), "{row}");
+        assert_eq!(row["end_hex"], json!(format!("0x{end:x}")), "{row}");
+        assert!(row["perms"].is_string() && row["path"].is_string(), "{row}");
+    }
+    tool(&state, "stop", json!({})).await;
+}

@@ -506,7 +506,7 @@ pub fn tool_schemas() -> Value {
         },
         {
             "name": "get_regs",
-            "description": "Get general-purpose registers (x86_64) and pc_location (symbol+off (file:line) of rip).",
+            "description": "Get general-purpose registers (x86_64) and pc_location (symbol+off (file:line) of rip). regs holds the values as integers (pass them back to set_regs); regs_hex has the same keys as lowercase \"0x...\" strings, for tag bits, alignment and pointer-compression cage bases.",
             "inputSchema": { "type": "object", "properties": {} }
         },
         {
@@ -702,7 +702,7 @@ pub fn tool_schemas() -> Value {
         },
         {
             "name": "maps",
-            "description": "Return /proc/pid/maps entries.",
+            "description": "Return /proc/pid/maps entries: start and end as integers, start_hex and end_hex as \"0x...\" strings, perms and path.",
             "inputSchema": { "type": "object", "properties": {} }
         },
         {
@@ -1522,6 +1522,7 @@ pub(crate) async fn call_tool_with_meta(
             }
             "maps" => {
                 let maps = app.session.maps()?;
+                let maps: Vec<Value> = maps.iter().map(crate::debug::MapEntry::to_json).collect();
                 Ok(json!({ "maps": maps }))
             }
             "snapshot_ir" => Ok(app.session.snapshot_ir()),

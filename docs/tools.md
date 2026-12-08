@@ -369,7 +369,13 @@ Every thread's TCB and static TLS are named first, wherever its sp is (the main 
 
 A data watchpoint stop's `watch.addr_location` falls back to this summary when the address has no symbol (heap, stack).
 
+## get_regs
+
+`get_regs` returns the current thread's general-purpose registers twice: `regs` as integers (the form `set_regs` takes back) and `regs_hex` with the same keys as lowercase `"0x..."` strings (`"r14": "0x206100000000"`), so tag bits, alignment and a pointer-compression cage base read without an `evaluate`. It also has `tid`, `pc_location` (`symbol+off (file:line)` of `rip`) and, at a syscall-entry stop, `syscall_entry`.
+
 ## maps / snapshot_ir / snapshot_ir_delta / project
+
+`maps` returns `/proc/<pid>/maps` rows as `{start, end, start_hex, end_hex, perms, path}`: the bounds as integers and as `"0x..."` strings.
 
 `snapshot_ir` phase is `4`. `snapshot_ir_delta` returns incremental `change_log` entries. `project` freezes the working tree as a proposed Human Review revision (optional `summary`, `rationale`, `confidence`, `confidence_note`, `evidence_node_ids`) and writes `review/ir.json` + `review/DIFF.ir.patch`. Approve and reject are human-only HTTP routes, never MCP tools ([host-surface-api.md](host-surface-api.md)). Commit (`POST /projects/:id/github/commit`) publishes an approved revision through a branch ref and stops. Commit and Create PR (`POST /projects/:id/github/pr`) does that and also opens the pull request. Neither is an MCP tool.
 
