@@ -668,7 +668,7 @@ pub(crate) static SYSCALL_STEP_TRAP_TIMEOUT_FOR: std::sync::Mutex<Option<i32>> =
     std::sync::Mutex::new(None);
 
 /// Length of every system call instruction (`syscall`, `sysenter`, `int 0x80`).
-const SYSCALL_INSN_LEN: u64 = 2;
+pub(super) const SYSCALL_INSN_LEN: u64 = 2;
 
 /// `signo` is pending on thread `tid` itself (`SigPnd` in /proc, not the process's).
 fn thread_signal_pending(tid: i32, signo: i32) -> bool {

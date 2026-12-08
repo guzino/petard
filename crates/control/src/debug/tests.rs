@@ -793,3 +793,34 @@ fn gate_bookkeeping_without_a_process() {
     g.forget(7);
     assert!(g.lock().stale.is_empty());
 }
+
+/// #707: a pass-through signal the program ignores (`SIG_IGN`, or no handler and ignored
+/// by default) changes nothing when delivered; one with a handler, or a default action
+/// other than ignoring, does.
+#[test]
+fn ignored_by_program_reads_sigign_and_sigcgt() {
+    let status = |ign: u64, cgt: u64| {
+        format!("SigBlk:\t0000000000000000\nSigIgn:\t{ign:016x}\nSigCgt:\t{cgt:016x}\n")
+    };
+    let bit = |s: Signal| s.mask_bit();
+    // SIGCHLD and SIGWINCH with no handler: ignored by default.
+    assert!(ignored_in(&status(0, 0), Signal::SIGCHLD));
+    assert!(ignored_in(&status(0, 0), Signal::SIGWINCH));
+    // A handler for it: delivered to the handler.
+    assert!(!ignored_in(
+        &status(0, bit(Signal::SIGCHLD)),
+        Signal::SIGCHLD
+    ));
+    // SIGUSR1 with no handler terminates; with SIG_IGN it is ignored.
+    assert!(!ignored_in(&status(0, 0), Signal::SIGUSR1));
+    assert!(ignored_in(
+        &status(bit(Signal::SIGUSR1), 0),
+        Signal::SIGUSR1
+    ));
+    assert!(!ignored_in(
+        &status(0, bit(Signal::SIGUSR1)),
+        Signal::SIGUSR1
+    ));
+    // Unreadable status: never taken as ignored.
+    assert!(!ignored_in("", Signal::SIGCHLD));
+}

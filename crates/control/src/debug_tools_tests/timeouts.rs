@@ -286,6 +286,14 @@ async fn continue_timeout_stops_a_spinning_and_a_deadlocked_target() {
         "{stop}"
     );
     assert_all_threads_summarized(&state, &stop).await;
+    // Spinning in user code: not idle, and no blocked call to name (#707).
+    assert!(stop["stop_reason"].get("idle").is_none(), "{stop}");
+    assert!(
+        stop["stop_reason"]["thread_summary"][0]
+            .get("syscall")
+            .is_none(),
+        "{stop}"
+    );
     // The timeout's SIGSTOP was consumed: the next run is not cut short by it.
     let again = cont_timeout(&state, 300).await;
     assert!(
@@ -363,6 +371,16 @@ async fn continue_without_timeout_ms_returns_from_an_idle_target() {
         );
         assert_eq!(reason["threads"].as_u64(), Some(2), "{stop}");
         assert_all_threads_summarized(&state, &stop).await;
+        // Both threads blocked in a call (#707): `read` and `pause`.
+        assert_eq!(reason["idle"], true, "{stop}");
+        let mut calls: Vec<&str> = reason["thread_summary"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|t| text(&t["syscall"]))
+            .collect();
+        calls.sort_unstable();
+        assert_eq!(calls, ["pause", "read"], "{stop}");
     }
     // An explicit timeout_ms wins over the default.
     let explicit = cont_timeout(&state, 900).await;
@@ -533,4 +551,109 @@ async fn continue_with_a_timeout_returns_under_thread_churn() {
     }
     eprintln!("churn: worst {:?}, at most {} threads", worst.0, worst.1);
     bounded(&state, "detach", json!({}), pid).await;
+}
+
+/// Two threads read a pipe through the same `syscall` instruction (`raw_read+5`), each
+/// counting a wake-up in `woken` before it reads again (#707).
+const RESTART_FIXTURE: &str = r#"#include <pthread.h>
+#include <unistd.h>
+volatile unsigned long woken, wfd;
+int p[2];
+__asm__(".text\n.globl raw_read\n.type raw_read,@function\nraw_read:\n mov $0, %eax\n"
+        ".globl raw_read_sc\nraw_read_sc:\n syscall\n ret\n");
+long raw_read(int fd, void *buf, unsigned long n);
+__attribute__((noinline)) void woke(void) { __atomic_fetch_add(&woken, 1, __ATOMIC_SEQ_CST); }
+static void *reader(void *a) {
+    char c;
+    (void)a;
+    for (;;) {
+        raw_read(p[0], &c, 1);
+        woke();
+    }
+    return NULL;
+}
+int main(void) {
+    pthread_t t;
+    if (pipe(p) != 0) return 1;
+    wfd = (unsigned long)p[1];
+    pthread_create(&t, NULL, reader, NULL);
+    reader(NULL);
+    return 0;
+}
+"#;
+
+/// #707: a stop (a timeout's SIGSTOP, the all-stop of another thread's hit) interrupts a
+/// thread blocked in `read`; on the next resume the kernel restarts the call by moving
+/// RIP back onto its `syscall` instruction. With a breakpoint there, that restart ran
+/// the int3 and was reported as a hit the program never made: timeout, breakpoint,
+/// timeout, breakpoint... on an idle target, and with two threads blocked there each
+/// one's spurious hit interrupted the other's call. The restart is now stepped into the
+/// call before the resume: an idle target only times out (`idle: true`, each thread's
+/// `syscall` named), and a genuine loop back to the instruction is one hit.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn restarted_syscall_under_a_breakpoint_is_no_hit() {
+    let _serial = crate::tracer::TEST_SERIAL.lock().await;
+    let (state, _root) = pthread_state("debug-restart-707", "restart", RESTART_FIXTURE).await;
+    let default_ms = 300;
+    state.lock().await.continue_default_timeout = std::time::Duration::from_millis(default_ms);
+    let launched = tool(&state, "launch", json!({ "binary": "restart" })).await;
+    let pid = launched["pid"].as_i64().unwrap();
+    // The `syscall` after `mov $0, %eax` (5 bytes).
+    let site = symbol_addr(&state, "raw_read").await + 5;
+    let bp = tool(
+        &state,
+        "set_breakpoint",
+        json!({ "addr": format!("{site:#x}") }),
+    )
+    .await;
+    let id = bp["id"].as_u64().unwrap();
+    let hits = || async { state.lock().await.session.hit_count(id).unwrap() };
+
+    // Each thread's first call is a hit; after those, only timeouts.
+    let mut kinds = Vec::new();
+    for _ in 0..8 {
+        let stop = cont(&state).await;
+        let reason = &stop["stop_reason"];
+        let kind = text(&reason["kind"]).to_string();
+        if kind == "breakpoint" {
+            assert_eq!(reason["breakpoint_id"].as_u64(), Some(id), "{stop}");
+            assert_eq!(reason["pc"].as_u64(), Some(site), "{stop}");
+        } else {
+            assert_eq!(kind, "timeout", "{stop}");
+            assert_eq!(reason["idle"], true, "{stop}");
+            let rows = reason["thread_summary"].as_array().unwrap();
+            assert_eq!(rows.len(), 2, "{stop}");
+            assert!(rows.iter().all(|t| t["syscall"] == "read"), "{stop}");
+        }
+        kinds.push(kind);
+    }
+    let first_hits = kinds.iter().filter(|k| *k == "breakpoint").count();
+    assert_eq!(first_hits, 2, "one hit per thread's first call: {kinds:?}");
+    assert!(
+        kinds[kinds.len() - 4..].iter().all(|k| k == "timeout"),
+        "{kinds:?}"
+    );
+    assert_eq!(hits().await, 2, "{kinds:?}");
+    assert_eq!(read_u64_at(&state, "woken").await, 0);
+
+    // One byte wakes one reader: it loops back to the instruction, one genuine hit.
+    let wfd = read_u64_at(&state, "wfd").await;
+    let path = format!("/proc/{pid}/fd/{wfd}");
+    std::fs::OpenOptions::new()
+        .write(true)
+        .open(&path)
+        .and_then(|mut f| std::io::Write::write_all(&mut f, b"x"))
+        .unwrap_or_else(|e| panic!("{path}: {e}"));
+    let mut kinds = Vec::new();
+    for _ in 0..6 {
+        let stop = cont(&state).await;
+        let kind = text(&stop["stop_reason"]["kind"]).to_string();
+        assert!(kind == "breakpoint" || kind == "timeout", "{stop}");
+        kinds.push(kind);
+    }
+    assert_eq!(kinds[0], "breakpoint", "{kinds:?}");
+    assert!(kinds[1..].iter().all(|k| k == "timeout"), "{kinds:?}");
+    assert_eq!(read_u64_at(&state, "woken").await, 1);
+    assert_eq!(hits().await, 3, "{kinds:?}");
+    tool(&state, "reset", json!({})).await;
 }

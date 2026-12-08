@@ -668,6 +668,25 @@ pub(super) fn block_sigtrap(tid: i32) {
     }
 }
 
+/// Delivering `sig` to `tid` changes nothing: the program ignores it (`SigIgn`), or has
+/// no handler for it (`SigCgt`) and its default action is to ignore it (#707).
+pub(super) fn ignored_by_program(tid: i32, sig: Signal) -> bool {
+    ignored_in(&proc_status_sigsets(tid), sig)
+}
+
+pub(super) fn ignored_in(status: &str, sig: Signal) -> bool {
+    let bit = sig.mask_bit();
+    let ignored_by_default = matches!(
+        sig,
+        Signal::SIGCHLD | Signal::SIGCONT | Signal::SIGURG | Signal::SIGWINCH
+    );
+    match (sigset_in(status, "SigIgn:"), sigset_in(status, "SigCgt:")) {
+        (Some(ign), _) if ign & bit != 0 => true,
+        (Some(_), Some(cgt)) => cgt & bit == 0 && ignored_by_default,
+        _ => false,
+    }
+}
+
 /// SIGTRAP of `tid` is unblocked, not ignored and has no handler, as `force_sig` leaves
 /// it after a trap met it blocked.
 pub(super) fn sigtrap_reset_by_kernel(tid: i32) -> bool {

@@ -99,6 +99,9 @@ use self::proc_events::*;
 #[cfg(test)]
 pub(crate) use self::proc_events::{BORN_AS_ADOPTED_FOR, CLONE_EVENTS_LOST_FOR};
 use self::resume::*;
+/// Tests only: `resume::TIMEOUT_STOP_GRACE`, for the test helpers' deadlines (#707).
+#[cfg(test)]
+pub(crate) const TIMEOUT_STOP_GRACE_FOR_TEST: Duration = TIMEOUT_STOP_GRACE;
 #[cfg(test)]
 use self::runtime_info::*;
 use self::signal_ops::*;
@@ -184,6 +187,12 @@ pub struct StopReason {
     /// the hang without a `select_thread` + `backtrace` per thread.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub thread_summary: Option<Value>,
+    /// `kind: "timeout"`: true when every thread was blocked in a system call when the
+    /// timeout stopped it (`thread_summary` names each one's `syscall`): the target waits
+    /// for something outside it (input, a signal, a peer) or is deadlocked, and another
+    /// `continue` alone changes nothing (#707).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub idle: Option<bool>,
     /// Hint linking a crash to the debugger, e.g. a software breakpoint planted inside
     /// the faulting instruction.
     #[serde(default, skip_serializing_if = "Option::is_none")]
