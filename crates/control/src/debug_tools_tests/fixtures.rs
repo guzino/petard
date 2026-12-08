@@ -578,6 +578,16 @@ pthread_barrier_t both_hold_one;
 __attribute__((noinline)) void spin(void) {
     for (;;) spins++;
 }
+__attribute__((noinline)) void woke(void) { spins++; }
+static void on_usr1(int s) {
+    (void)s;
+    woke();
+}
+void *idle_worker(void *arg) {
+    (void)arg;
+    for (;;) pause();
+    return NULL;
+}
 void *lock_ab(void *arg) {
     (void)arg;
     pthread_mutex_lock(&a);
@@ -612,6 +622,16 @@ int main(int argc, char **argv) {
         pthread_create(&t[0], NULL, lock_ab, NULL);
         pthread_create(&t[1], NULL, lock_ba, NULL);
         pthread_join(t[0], NULL);
+    } else if (!strcmp(mode, "idle")) {
+        /* Idle as a server no client reaches: blocked in read and pause, never
+           stopping by itself until a SIGUSR1 runs woke. */
+        int p[2];
+        char c;
+        pthread_t t;
+        signal(SIGUSR1, on_usr1);
+        pthread_create(&t, NULL, idle_worker, NULL);
+        if (pipe(p) == 0)
+            for (;;) read(p[0], &c, 1);
     } else if (!strcmp(mode, "waitpid")) {
         pid_t child = fork();
         if (child == 0) {

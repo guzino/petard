@@ -331,6 +331,60 @@ async fn continue_timeout_returns_while_the_parent_waits_on_a_stopped_child() {
     unsafe { libc::kill(child, libc::SIGKILL) };
 }
 
+/// `continue` without `timeout_ms` on a target idle in blocking calls (#654): nothing
+/// stops it by itself, so the default bound hands it back as `kind: "timeout"`, all-stop,
+/// as an explicit `timeout_ms` does, and it stays under control. The default is
+/// shortened here; an explicit `timeout_ms` still wins over it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn continue_without_timeout_ms_returns_from_an_idle_target() {
+    let _serial = crate::tracer::TEST_SERIAL.lock().await;
+    let (state, _root) =
+        pthread_state("debug-continue-default-timeout", "hang", HANG_FIXTURE).await;
+    let default_ms = 400;
+    state.lock().await.continue_default_timeout = std::time::Duration::from_millis(default_ms);
+    tool(
+        &state,
+        "launch",
+        json!({ "binary": "hang", "args": ["idle"] }),
+    )
+    .await;
+    tool(&state, "set_breakpoint", json!({ "addr": "woke" })).await;
+
+    for args in [json!({}), json!({ "timeout_ms": null })] {
+        let (stop, elapsed) = timed(&state, "continue", args).await;
+        let reason = &stop["stop_reason"];
+        assert_eq!(reason["kind"], "timeout", "{stop}");
+        assert_ne!(reason["stopped"], false, "{stop}");
+        assert!(reason["breakpoint_id"].is_null(), "{stop}");
+        assert_eq!(reason["timeout_ms"].as_u64(), Some(default_ms), "{stop}");
+        assert!(
+            elapsed >= default_ms && elapsed < default_ms + 3000,
+            "{elapsed} ms: {stop}"
+        );
+        assert_eq!(reason["threads"].as_u64(), Some(2), "{stop}");
+        assert_all_threads_summarized(&state, &stop).await;
+    }
+    // An explicit timeout_ms wins over the default.
+    let explicit = cont_timeout(&state, 900).await;
+    assert_all_threads_summarized(&state, &explicit).await;
+
+    // Still under control: driven by a signal, it runs on to the breakpoint.
+    tool(&state, "send_signal", json!({ "signal": "SIGUSR1" })).await;
+    let sig = cont(&state).await;
+    assert_eq!(sig["stop_reason"]["kind"], "signal", "{sig}");
+    assert_eq!(sig["stop_reason"]["signal"], "SIGUSR1", "{sig}");
+    let hit = cont(&state).await;
+    assert_eq!(hit["stop_reason"]["kind"], "breakpoint", "{hit}");
+    assert!(
+        text(&hit["stop_reason"]["location"]).starts_with("woke"),
+        "{hit}"
+    );
+    // Back in its blocking calls, it times out again.
+    let idle = cont(&state).await;
+    assert_eq!(idle["stop_reason"]["kind"], "timeout", "{idle}");
+    tool(&state, "reset", json!({})).await;
+}
+
 // All-stop after the timeout SIGSTOP is bounded too: a worker in `D` (vfork parent) is
 // reported in `unstopped_tids`, and the next `continue` collects its stop.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
