@@ -371,11 +371,13 @@ A data watchpoint stop's `watch.addr_location` falls back to this summary when t
 
 ## get_regs
 
-`get_regs` returns the current thread's general-purpose registers twice: `regs` as integers (the form `set_regs` takes back) and `regs_hex` with the same keys as lowercase `"0x..."` strings (`"r14": "0x206100000000"`), so tag bits, alignment and a pointer-compression cage base read without an `evaluate`. It also has `tid`, `pc_location` (`symbol+off (file:line)` of `rip`) and, at a syscall-entry stop, `syscall_entry`.
+`get_regs` returns the current thread's general-purpose registers twice: `regs` as integers and `regs_hex` with the same keys as lowercase `"0x..."` strings (`"r14": "0x206100000000"`), so tag bits, alignment and a pointer-compression cage base read without an `evaluate`. It also has `tid`, `pc_location` (`symbol+off (file:line)` of `rip`) and, at a syscall-entry stop, `syscall_entry`.
+
+`set_regs` takes a partial or full `regs` object under the same names and writes those registers of the current thread; the others keep their values. Each value is an integer (`4096`), a negative integer written as its 64-bit two's complement (`-1` is `0xffffffffffffffff`), or a `"0x..."` string of at most 64 bits (case-insensitive, `0X` too), so both `regs` and `regs_hex` from `get_regs` can be passed back as they are. Anything else (another string, a float, a bool, a number or hex string wider than 64 bits, an unknown register name) is an error naming the register, and nothing is written: every entry is checked before any register changes (#681).
 
 ## maps / snapshot_ir / snapshot_ir_delta / project
 
-`maps` returns `/proc/<pid>/maps` rows as `{start, end, start_hex, end_hex, perms, path}`: the bounds as integers and as `"0x..."` strings.
+`maps` returns `/proc/<pid>/maps` rows as `{start, end, start_hex, end_hex, perms, path}`: the bounds as integers and as `"0x..."` strings. `launch` returns its initial `maps` in the same row shape.
 
 `snapshot_ir` phase is `4`. `snapshot_ir_delta` returns incremental `change_log` entries. `project` freezes the working tree as a proposed Human Review revision (optional `summary`, `rationale`, `confidence`, `confidence_note`, `evidence_node_ids`) and writes `review/ir.json` + `review/DIFF.ir.patch`. Approve and reject are human-only HTTP routes, never MCP tools ([host-surface-api.md](host-surface-api.md)). Commit (`POST /projects/:id/github/commit`) publishes an approved revision through a branch ref and stops. Commit and Create PR (`POST /projects/:id/github/pr`) does that and also opens the pull request. Neither is an MCP tool.
 

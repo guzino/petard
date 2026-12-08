@@ -732,6 +732,41 @@ fn moving_rip_clears_a_stale_rf() {
     );
 }
 
+/// #681: `set_regs` values are integers (negative ones as two's complement) or
+/// `"0x..."` strings of at most 64 bits; anything else is an error naming the register.
+#[test]
+fn reg_value_takes_integers_and_hex_and_names_the_register_otherwise() {
+    use serde_json::json;
+    let ok = |v: Value| reg_value("rax", &v).unwrap_or_else(|e| panic!("{v}: {e:#}"));
+    assert_eq!(ok(json!(0)), 0);
+    assert_eq!(ok(json!(u64::MAX)), u64::MAX);
+    assert_eq!(ok(json!(-1)), u64::MAX);
+    assert_eq!(ok(json!(i64::MIN)), 1 << 63);
+    assert_eq!(ok(json!("0x206100000000")), 0x2061_0000_0000);
+    assert_eq!(ok(json!("0XabCDef")), 0xab_cdef);
+    assert_eq!(ok(json!("0xffffffffffffffff")), u64::MAX);
+    assert_eq!(ok(json!("0x00000000000000000001")), 1);
+    let bad = [
+        json!("12"),
+        json!("0x"),
+        json!("0x+1"),
+        json!("0x1_0"),
+        json!(" 0x10"),
+        json!("0xg"),
+        json!("0x10000000000000000"),
+        json!(1.5),
+        json!(1.0),
+        json!(1.8446744073709552e19),
+        json!(true),
+        Value::Null,
+        json!([1]),
+    ];
+    for v in bad {
+        let err = reg_value("rax", &v).expect_err(&v.to_string());
+        assert!(format!("{err:#}").contains("register rax"), "{v}: {err:#}");
+    }
+}
+
 #[test]
 fn gate_bookkeeping_without_a_process() {
     let g = InterruptGate::default();

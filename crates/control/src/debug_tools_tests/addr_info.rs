@@ -633,7 +633,9 @@ int main(void) {
 async fn get_regs_and_maps_carry_hex_beside_the_numbers() {
     let _serial = crate::tracer::TEST_SERIAL.lock().await;
     let (state, _root) = pthread_state("debug-regs-maps-hex", "hexregs", HEX_FIXTURE).await;
-    tool(&state, "launch", json!({ "binary": "hexregs" })).await;
+    let launched = tool(&state, "launch", json!({ "binary": "hexregs" })).await;
+    // #681: launch's initial maps have the maps tool's rows.
+    assert_hex_map_rows(&launched);
     tool(&state, "set_breakpoint", json!({ "addr": "park" })).await;
     let stop = cont(&state).await;
     assert_eq!(stop["stop_reason"]["kind"], "breakpoint", "{stop}");
@@ -652,15 +654,70 @@ async fn get_regs_and_maps_carry_hex_beside_the_numbers() {
     }
     assert_eq!(hex["rdi"], "0x206100000000", "{got}");
 
-    let maps = tool(&state, "maps", json!({})).await;
-    let rows = maps["maps"].as_array().expect("maps");
-    assert!(!rows.is_empty(), "{maps}");
+    assert_hex_map_rows(&tool(&state, "maps", json!({})).await);
+    tool(&state, "stop", json!({})).await;
+}
+
+fn assert_hex_map_rows(result: &Value) {
+    let rows = result["maps"].as_array().expect("maps");
+    assert!(!rows.is_empty(), "{result}");
     for row in rows {
         let (start, end) = (row["start"].as_u64().unwrap(), row["end"].as_u64().unwrap());
         assert!(start < end, "{row}");
         assert_eq!(row["start_hex"], json!(format!("0x{start:x}")), "{row}");
         assert_eq!(row["end_hex"], json!(format!("0x{end:x}")), "{row}");
         assert!(row["perms"].is_string() && row["path"].is_string(), "{row}");
+    }
+}
+
+/// #681: `set_regs` takes `get_regs`' `regs_hex` back as it is and a negative integer
+/// as two's complement; any other value is refused, naming the register, with no
+/// register written, even one listed before it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn set_regs_takes_hex_and_negative_values_and_refuses_the_rest_whole() {
+    let _serial = crate::tracer::TEST_SERIAL.lock().await;
+    let (state, _root) = pthread_state("debug-set-regs-hex", "setregshex", HEX_FIXTURE).await;
+    tool(&state, "launch", json!({ "binary": "setregshex" })).await;
+    tool(&state, "set_breakpoint", json!({ "addr": "park" })).await;
+    let stop = cont(&state).await;
+    assert_eq!(stop["stop_reason"]["kind"], "breakpoint", "{stop}");
+    let regs = || async { tool(&state, "get_regs", json!({})).await };
+
+    let before = regs().await;
+    let mut hex = before["regs_hex"].clone();
+    hex["rbx"] = json!("0X1234ABCD");
+    tool(&state, "set_regs", json!({ "regs": hex })).await;
+    let after = regs().await;
+    let mut want = before["regs"].clone();
+    want["rbx"] = json!(0x1234_abcd);
+    assert_eq!(after["regs"], want, "regs_hex round trip: {after}");
+
+    tool(&state, "set_regs", json!({ "regs": { "rax": -1 } })).await;
+    let got = regs().await;
+    assert_eq!(got["regs"]["rax"], json!(u64::MAX), "{got}");
+    assert_eq!(got["regs_hex"]["rax"], "0xffffffffffffffff", "{got}");
+
+    let unchanged = got["regs"].clone();
+    let bad = [
+        ("rbx", json!("1234")),
+        ("rbx", json!(1.5)),
+        ("rbx", json!(true)),
+        ("rbx", json!(1.8446744073709552e19)),
+        ("rbx", json!("0x10000000000000000")),
+        ("rsi", json!(null)),
+        ("rzz", json!(1)),
+    ];
+    for (name, v) in bad {
+        // rax sorts first, so it is checked before the bad entry.
+        let err = refused(
+            &state,
+            "set_regs",
+            json!({ "regs": { "rax": 7, name: v.clone() } }),
+        )
+        .await;
+        assert!(err.contains(name), "{name}={v}: {err}");
+        let now = regs().await;
+        assert_eq!(now["regs"], unchanged, "{name}={v} wrote registers: {now}");
     }
     tool(&state, "stop", json!({})).await;
 }
