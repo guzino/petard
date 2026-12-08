@@ -53,12 +53,19 @@ impl DebugSession {
             .map(|(_, c)| Arc::clone(c))
     }
 
-    /// Add the stop pc's `symbol+off (file:line)` and any new target output.
+    /// Add the stopped thread's pc, the stop pc's `symbol+off (file:line)` and any new
+    /// target output.
     pub(super) fn annotate_stop(&mut self, mut reason: StopReason, pid: i32) -> StopReason {
         let gone = matches!(reason.kind.as_str(), "exited" | "signaled");
         if !gone && self.targets.contains_key(&pid) {
             let tid = self.current_tid().unwrap_or(Pid::from_raw(pid));
             reason.syscall_entry = syscall_entry_of(tid.as_raw());
+            // Read after every rewind: a breakpoint hit's rip is back on the site (#668).
+            let stopped = reason.tid.map_or(tid, Pid::from_raw);
+            reason.pc = get_user_regs(stopped)
+                .ok()
+                .and_then(|r| r.get("rip").and_then(Value::as_u64));
+            reason.pc_hex = reason.pc.map(|pc| format!("0x{pc:x}"));
             if let Ok((regions, resolver)) = self.regions_and_resolver() {
                 let tid = self.current_tid().unwrap_or(Pid::from_raw(pid));
                 let rip = get_user_regs(tid)

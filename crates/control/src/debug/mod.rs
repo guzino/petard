@@ -132,6 +132,13 @@ pub struct StopReason {
     /// Further breakpoint ids at the same address that would also stop here (#576).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub also_hit: Option<Vec<u64>>,
+    /// The stopped thread's rip, where it resumes: for a software breakpoint hit, the
+    /// breakpoint's address (rewound). Absent when its registers cannot be read (the
+    /// process or thread is gone, or still running after a timeout) (#668).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pc: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pc_hex: Option<String>,
     /// `symbol+0xoff (file:line)` of the stop pc, when symbols are available.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub location: Option<String>,

@@ -8,6 +8,15 @@ Framing: newline-delimited JSON-RPC 2.0 over TCP `7400` (or `--transport stdio`)
 
 Same as prior phases. `launch` may keep prior targets (Phase 3). Soft-BP `continue` still steps past `int3` (write `0xCC` in prose) before re-arm.
 
+Every stop whose thread's registers can be read carries `stop_reason.pc` and `pc_hex`: that thread's `rip`, where it resumes. For a software breakpoint hit it is the breakpoint's address (the `rip` after the rewind past `int3`). Exit stops (`exited`, `signaled`), a thread that ended (`thread_exited`) and a timeout whose thread did not stop have none. `location` (`symbol+off (file:line)`) is still given only when a symbol covers the pc, so in JIT or stripped code `pc` is the only position (#668).
+
+`step` and `step_over` also return `instruction`: `{addr_hex, bytes, text}` of the instruction at the new pc, decoded as `disassemble` does it, with planted breakpoints read as their original bytes. It is left out when the code there cannot be read or does not decode. Walking machine code one instruction at a time needs no `get_regs` or `evaluate("$rip")` after each step:
+
+```json
+{"stop_reason": {"kind": "step", "signal": "SIGTRAP", "pc": 93741858423073, "pc_hex": "0x5541fa2c0121", "tid": 4242, ...},
+ "instruction": {"addr_hex": "0x5541fa2c0121", "bytes": "e8 da ff ff ff", "text": "call 0x5541fa2c0100"}}
+```
+
 `continue` resumes by itself past `action: "log"` hits and false conditions. It hands back after 100,000 such hits or 120 s with `stop_reason.kind = "log_limit"`. That stop is not a breakpoint hit: `breakpoint_id` is `null` and there is no `watch`, and `logged` carries `cap` (`"hits"` or `"time"`) and `last_resumed_breakpoint_id`. Call `continue` again to keep going.
 
 When it resumed past such hits, or the hit it stops on also logged, `stop_reason.logged` carries `logged_hits` and `condition_false_hits`. `logged_hits` counts the `hit_log` rows this `continue` wrote: one per `log` id whose condition held at each hit, so two `log` ids at one address add 2 per hit, and the rows written on the hit that stops are included. `condition_false_hits` counts the hits it resumed past because no id's condition held. The 100,000 cap counts resumed hits, not rows.

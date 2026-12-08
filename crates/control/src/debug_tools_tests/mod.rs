@@ -23,6 +23,7 @@
 //! - `signals`: Siginfo on signal stops, signal policy and `send_signal`.
 //! - `sigstop`: Signal events and the user's SIGSTOP merged with Petard's own.
 //! - `step_off`: Stepping off a breakpoint with signals, faults and timers in flight.
+//! - `step_pc`: The stop pc on every stop and the instruction a step lands on.
 //! - `step_onto`: Hardware and software breakpoints at one address, and steps landing on them.
 //! - `symbols`: Symbols, demangling, reverse lookups, perf maps and disassembly.
 //! - `syscall_stops`: Breakpoints at syscalls, syscall-entry state and real-time signals.
@@ -59,6 +60,7 @@ mod signals;
 mod sigstop;
 mod step_off;
 mod step_onto;
+mod step_pc;
 mod symbols;
 mod syscall_stops;
 mod threads;
