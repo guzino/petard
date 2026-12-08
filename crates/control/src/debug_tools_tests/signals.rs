@@ -1523,6 +1523,152 @@ async fn a_saved_non_return_address_under_a_tail_call_is_never_a_hit() {
     loop_head_storm_resolving("ra-tail-1", "f", &prelude, "cnt = 1000000; k();", true, 10).await;
 }
 
+/// `f` (-O1: `push rbx`, the loop head at f+1) is a SIGUSR1 handler and is called
+/// directly too, returning its own return address. `k` keeps what its direct `call f`
+/// returned, plus `RA_OFFSET`, live in rbx while it spins on: each time a SIGUSR1 run of
+/// `f` has counted `cnt` down, `k` sets it again, 31 times. A storm of SIGTRAPs, with
+/// SIGUSR1 masked in their handler.
+const SIGNAL_HANDLER_ENTRY_FIXTURE: &str = r#"#define _GNU_SOURCE
+#include <signal.h>
+#include <string.h>
+#include <sys/syscall.h>
+#include <time.h>
+#include <unistd.h>
+#ifndef sigev_notify_thread_id
+#define sigev_notify_thread_id _sigev_un._tid
+#endif
+volatile unsigned long c_trap, sink, spins;
+void *volatile sinkp;
+volatile long cnt;
+__attribute__((noinline)) long g(void) { return --cnt > 0 ? cnt : 0; }
+__attribute__((noinline)) void h(long x) { sink += x; }
+__attribute__((noinline, optimize("O1"))) void *f(int s) { long x; do { x = g(); h(x); } while (x); return __builtin_return_address(0); }
+__attribute__((noinline, optimize("O1"))) int k(void) {
+    char *ra = (char *)f(0) + RA_OFFSET;
+    for (;;) { h(0); if (cnt <= 0) { if (++spins > 30) break; cnt = 200000; } }
+    sinkp = ra;
+    return ra != 0;
+}
+static void on_trap(int s, siginfo_t *si, void *u) { (void)s; (void)si; (void)u; c_trap++; }
+static int mk_timer(int signo, long ns) {
+    struct sigevent sev;
+    memset(&sev, 0, sizeof sev);
+    sev.sigev_notify = SIGEV_THREAD_ID;
+    sev.sigev_signo = signo;
+    sev.sigev_notify_thread_id = syscall(SYS_gettid);
+    int id;
+    if (syscall(SYS_timer_create, CLOCK_MONOTONIC, &sev, &id)) return -1;
+    struct itimerspec its;
+    memset(&its, 0, sizeof its);
+    its.it_value.tv_nsec = ns;
+    its.it_interval.tv_nsec = ns;
+    if (syscall(SYS_timer_settime, id, 0, &its, NULL)) return -1;
+    return id;
+}
+int main(void) {
+    struct sigaction sa;
+    memset(&sa, 0, sizeof sa);
+    sa.sa_sigaction = on_trap;
+    sa.sa_flags = SA_SIGINFO | SA_RESTART;
+    sigaddset(&sa.sa_mask, SIGUSR1);
+    sigaction(SIGTRAP, &sa, NULL);
+    struct sigaction su;
+    memset(&su, 0, sizeof su);
+    su.sa_handler = (void (*)(int))f;
+    su.sa_flags = SA_RESTART;
+    sigaction(SIGUSR1, &su, NULL);
+    int t1 = mk_timer(SIGTRAP, 200000), t2 = mk_timer(SIGUSR1, 20000000);
+    if (t1 < 0 || t2 < 0) return 9;
+    int r = k();
+    syscall(SYS_timer_delete, t1);
+    syscall(SYS_timer_delete, t2);
+    return r ? 42 : 43;
+}
+"#;
+
+/// Run `SIGNAL_HANDLER_ENTRY_FIXTURE` with `RA_OFFSET` under a breakpoint on `f`, SIGTRAP
+/// and SIGUSR1 `stop: false`, to its end. Ambiguous stops where `f`'s push has not run
+/// (rsp 8 mod 16, as at a call's or a handler's entry) are resolved as hits. Every entry
+/// is a hit (the direct call and at least 31 handler runs), nothing else stops, exit 42.
+async fn signal_handler_entry_storm(name: &str, ra_offset: u32) {
+    let (state, _root) = pthread_state(
+        &format!("debug-674-handler-{name}"),
+        "t674h",
+        &format!("#define RA_OFFSET {ra_offset}\n{SIGNAL_HANDLER_ENTRY_FIXTURE}"),
+    )
+    .await;
+    tool(&state, "launch", json!({ "binary": "t674h" })).await;
+    tool(
+        &state,
+        "signal_policy",
+        json!({ "signals": ["SIGTRAP", "SIGUSR1"], "stop": false, "pass": true }),
+    )
+    .await;
+    let bp = tool(&state, "set_breakpoint", json!({ "addr": "f" })).await;
+    let (mut ambiguous, mut resolved, mut other) = (0, 0, Vec::new());
+    let mut stop = Value::Null;
+    let mut args = json!({ "timeout_ms": 30000 });
+    for _ in 0..100000 {
+        stop = within(
+            &state,
+            std::time::Duration::from_secs(60),
+            tool(&state, "continue", args),
+        )
+        .await
+        .expect("continue returned");
+        args = json!({ "timeout_ms": 30000 });
+        let r = &stop["stop_reason"];
+        if r["kind"] == "exiting" || r["kind"] == "exited" || r["kind"] == "signaled" {
+            break;
+        }
+        if r["breakpoint_id"] == bp["id"] {
+            continue;
+        }
+        if r["kind"] == "signal" && text(&r["note"]).contains("cannot tell") {
+            ambiguous += 1;
+            let regs = tool(&state, "get_regs", json!({})).await;
+            let (rip, rsp) = (regs["regs"]["rip"].as_u64(), regs["regs"]["rsp"].as_u64());
+            if rsp.is_some_and(|sp| sp % 16 == 8) {
+                let site = rip.expect("rip") - 1;
+                tool(&state, "set_regs", json!({ "regs": { "rip": site } })).await;
+                args = json!({ "timeout_ms": 30000, "signal": "suppress" });
+                resolved += 1;
+            }
+        } else {
+            // A fault or a timeout: the target is broken, stop here.
+            other.push(r.to_string());
+            break;
+        }
+    }
+    let hits = state
+        .lock()
+        .await
+        .session
+        .hit_count(bp["id"].as_u64().unwrap())
+        .unwrap_or(0);
+    eprintln!("{name}: {hits} hits, {ambiguous} ambiguous stops ({resolved} resolved as hits)");
+    assert!(other.is_empty(), "{name}: {other:?}");
+    assert_eq!(stop["stop_reason"]["exit_code"], 42, "{name}: {stop}");
+    assert!(hits >= 32, "{name}: {hits} hits: {stop}");
+}
+
+// #674: `f` entered by SIGUSR1's delivery returns to `__restore_rt`, which glibc pads:
+// no call before it. Once `f`'s push has run, `[rsp]` is the saved rbx, the return
+// address of `k`'s direct `call f`, and the slot above is `__restore_rt`: code, so never
+// a hit (it was one: the push ran twice and the target died of SIGSEGV).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_saved_direct_return_address_in_a_signal_handler_is_never_a_hit() {
+    let _serial = crate::tracer::TEST_SERIAL.lock().await;
+    signal_handler_entry_storm("ra", 0).await;
+}
+
+// #674: control for the above, rbx one byte past that return address.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_saved_non_return_address_in_a_signal_handler_is_never_a_hit() {
+    let _serial = crate::tracer::TEST_SERIAL.lock().await;
+    signal_handler_entry_storm("ra-1", 1).await;
+}
+
 /// Run `loop_head_storm_fixture(prelude, body)` with a breakpoint on `func` and SIGTRAP
 /// `stop: false` to its end: five hits, only ambiguous stops besides, exit 42.
 async fn loop_head_storm(name: &str, func: &str, prelude: &str, body: &str) {

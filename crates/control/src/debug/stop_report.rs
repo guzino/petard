@@ -702,12 +702,16 @@ impl DebugSession {
     ///   it is the register as pushed (which a loop whose head is `pc` may have changed
     ///   since, #674) with that return address above. A return address of a direct call
     ///   of the function (executable, right after its `e8 rel32`) on top that is not the
-    ///   register, with no return address of any call above, is a hit; the register on
-    ///   top that is no return address of any call, with a direct call of the function's
-    ///   above, is the program's; anything else is ambiguous (a saved register can itself
-    ///   be a return address; a function entered by an indirect call, a PLT stub or a tail
-    ///   call has no return address that proves anything, and a hit whose caller's slot
-    ///   holds a return address proves nothing either). Away from the entry the top of
+    ///   register, with no code pointer above (outside every executable mapping), is a
+    ///   hit; the register on top that is no return address of any call, with a direct
+    ///   call of the function's above, is the program's; anything else is ambiguous (a
+    ///   saved register can itself be a return address; once the push has run, the slot
+    ///   above is the function's own return address, a code pointer however it was
+    ///   entered: a call, a tail call, a PLT stub, a signal handler's `__restore_rt`, a
+    ///   context's or thread's start routine; a function entered by an indirect call, a
+    ///   PLT stub or a tail call has no return address that proves anything, and a hit
+    ///   whose caller's slot holds a code pointer proves nothing either). Away from the
+    ///   entry the top of
     ///   the stack before the push can equal the register (`push r14; push rbp` with
     ///   `r14 == rbp`, #665).
     ///
@@ -776,16 +780,25 @@ impl DebugSession {
         // anything, the function's own return address included. The function's entry
         // reached by a tail call leaves the return address of a call of another function
         // on top, before the push, or above, after it (the function's own, with a saved
-        // register on top that a direct call of the function returned, #674): Hit needs
-        // a slot above that is no return address at all, Program a top that is none. A
-        // hit whose caller's slot holds a return address is ambiguous.
+        // register on top that a direct call of the function returned, #674). Nor does a
+        // return address that follows no recognised call: a signal handler returns to
+        // `__restore_rt`, which glibc pads (#674). Once the push has run the slot above
+        // is the function's own return address, in executable memory however it was
+        // entered: Hit needs a slot above that is no code pointer at all, Program a top
+        // that is no return address of any call. A hit whose caller's slot holds a code
+        // pointer is ambiguous.
         // Left (N15): a false Program needs a hit whose return address follows no call
         // (pushed, then jumped to), equal to the register, with a return address of a
-        // direct call of the function above it: only hand-written asm builds that.
+        // direct call of the function above it; a false Hit needs a function entered by
+        // a `jmp` with a slot above it that is not code. Only hand-written asm builds
+        // either.
         let top_call = self.call_returning_to(&regions, top, function);
         let above_call = self.call_returning_to(&regions, above, function);
+        let above_is_code = regions
+            .iter()
+            .any(|r| r.start <= above && above < r.end && r.perms.contains('x'));
         match (top_call, above_call, top == pushed) {
-            (Some(CallBefore::Into), None, false) => PastSite::Hit,
+            (Some(CallBefore::Into), _, false) if !above_is_code => PastSite::Hit,
             (None, Some(CallBefore::Into), true) => PastSite::Program,
             _ => PastSite::Ambiguous,
         }
