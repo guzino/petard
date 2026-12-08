@@ -1364,6 +1364,32 @@ async fn a_storm_at_an_o1_loop_head_after_an_entry_push_is_never_a_hit() {
     .await;
 }
 
+/// `LOOP_HEAD_O1_PRELUDE`'s `f`, called by `gtrace` through a function pointer; `gtrace`
+/// keeps its own return address (right after an indirect `call`) in rbx across the call.
+const SAVED_RETURN_ADDRESS_PRELUDE: &str = r#"volatile unsigned long sink;
+void *volatile sinkp;
+volatile long cnt;
+__attribute__((noinline)) long g(void) { return --cnt > 0 ? cnt : 0; }
+__attribute__((noinline)) void h(long x) { sink += x; }
+__attribute__((noinline, optimize("O1"))) void f(void) { long x; do { x = g(); h(x); } while (x); }
+__attribute__((noinline, optimize("O1"))) void gtrace(void) { void *ra = __builtin_return_address(0); f(); sinkp = ra; calls++; }
+void (*volatile gp)(void) = gtrace;"#;
+
+// #674: as above, with the rbx that `f`'s entry push saves being a return address (after
+// an indirect call), which a top-of-stack check alone takes for the push not having run.
+// The slot above it (`f`'s own return address) shows the push has run: never a hit.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_saved_register_holding_a_return_address_is_never_a_hit() {
+    let _serial = crate::tracer::TEST_SERIAL.lock().await;
+    loop_head_storm(
+        "saved-ra",
+        "f",
+        SAVED_RETURN_ADDRESS_PRELUDE,
+        "cnt = 1000000; gp();",
+    )
+    .await;
+}
+
 /// Run `loop_head_storm_fixture(prelude, body)` with a breakpoint on `func` and SIGTRAP
 /// `stop: false` to its end: five hits, only ambiguous stops besides, exit 42.
 async fn loop_head_storm(name: &str, func: &str, prelude: &str, body: &str) {

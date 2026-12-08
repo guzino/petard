@@ -307,14 +307,24 @@ impl DebugSession {
     /// Target code at `[addr, addr + len)` up to the first unreadable byte, with planted
     /// int3s read back as the original bytes.
     pub(super) fn read_code_unpatched(&mut self, addr: u64, len: usize) -> Result<Vec<u8>> {
+        let regions = memory::read_regions(self.mem_pid()?.as_raw())?;
+        self.read_code_unpatched_in(&regions, addr, len)
+    }
+
+    /// `read_code_unpatched` with the target's mappings already read.
+    pub(super) fn read_code_unpatched_in(
+        &mut self,
+        regions: &[memory::MemRegion],
+        addr: u64,
+        len: usize,
+    ) -> Result<Vec<u8>> {
         let via = self.mem_pid()?;
         let shadow = self.breakpoint_shadow();
-        let regions = memory::read_regions(via.as_raw())?;
         let chunk = crate::memory::source::ProcPtraceSource::read(
             via.as_raw(),
             addr,
             len,
-            &regions,
+            regions,
             &shadow,
         );
         let readable = chunk
