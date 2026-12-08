@@ -183,6 +183,39 @@ async fn step_without_a_symbol_still_reports_the_pc() {
     assert_eq!(gone["stop_reason"]["exit_code"], 0, "{gone}");
 }
 
+// A stop's `location` is the label of its own `pc` (#685), as `lookup_symbol` gives it
+// for that address, on a breakpoint hit and on each step after it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn stop_location_is_the_label_of_its_pc() {
+    let _serial = crate::tracer::TEST_SERIAL.lock().await;
+    let (state, _root) = pthread_state("debug-step-pc-loc", "steppc", STEP_PC_FIXTURE).await;
+    tool(&state, "launch", json!({ "binary": "steppc" })).await;
+    let bp = tool(&state, "set_breakpoint", json!({ "addr": "jumpy" })).await;
+    let mut stop = cont(&state).await;
+    assert_eq!(stop["stop_reason"]["kind"], "breakpoint", "{stop}");
+    // jumpy, jumpy+3, jumpy+11, its `ret`, then back in main.
+    for _ in 0..5 {
+        let reason = &stop["stop_reason"];
+        let found = tool(
+            &state,
+            "lookup_symbol",
+            json!({ "query": reason["pc_hex"] }),
+        )
+        .await;
+        let label = text(&found["location"]["label"]);
+        assert!(
+            label.starts_with("jumpy") || label.starts_with("main"),
+            "{found}"
+        );
+        assert_eq!(text(&reason["location"]), label, "{stop}");
+        stop = tool(&state, "step", json!({})).await;
+        assert_eq!(stop["stop_reason"]["kind"], "step", "{stop}");
+    }
+    tool(&state, "remove_breakpoint", json!({ "id": bp["id"] })).await;
+    let (_, gone) = breakpoints_to_exit(&state).await;
+    assert_eq!(gone["stop_reason"]["exit_code"], 0, "{gone}");
+}
+
 async fn launched_pid(state: &Arc<Mutex<AppState>>) -> i64 {
     i64::from(
         state
