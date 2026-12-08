@@ -83,7 +83,7 @@
       "name": "stop"
     },
     {
-      "description": "Detach from the live target (restores soft-BP bytes) and clear the session so launch can run again. Every thread takes the signal held for its next resume with it, as continue would deliver it (signal_policy pass=false signals are dropped, a SIGTRAP the program sent is delivered): at a kind=signal stop (a SIGSEGV too) the target receives that signal unless signal says otherwise: a SIGSEGV kills it even with rip moved past the fault. signal acts on the current thread only; other threads keep their own held signals.",
+      "description": "Detach from the live target (restores soft-BP bytes) and clear the session so launch can run again. Every thread takes the signal held for its next resume with it, as continue would deliver it (signal_policy pass=false signals are dropped, a SIGTRAP the program sent is delivered): at a kind=signal stop (a SIGSEGV too) the target receives that signal unless signal says otherwise: a SIGSEGV kills it even with rip moved past the fault. signal acts on the current thread only; other threads keep their own held signals. A SIGSTOP someone else sent (a user's kill -STOP), reported at the stop or queued while the target was stopped, is kept: the target is left stopped until its SIGCONT. One sent to a single thread (tgkill) while a SIGSTOP of Petard's is still queued for that thread merges into it and is lost at detach, as the kernel queues one SIGSTOP per thread: common with multi-threaded targets.",
       "inputSchema": {
         "properties": {
           "signal": {
@@ -619,7 +619,7 @@
       "name": "disassemble"
     },
     {
-      "description": "Tail of the launched target's captured stdout and stderr (also after it exits).",
+      "description": "Tail of the launched target's captured stdout and stderr (also after it exits). A UTF-8 character split across writes is held until its rest arrives, also after the target exits while a child keeps the pipe open; an incomplete tail left when the pipe closes shows as U+FFFD, here only, never in a stop's output.",
       "inputSchema": {
         "properties": {
           "max_bytes": {

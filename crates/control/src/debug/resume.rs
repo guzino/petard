@@ -223,6 +223,59 @@ impl DebugSession {
     /// one SIGSTOP through the interrupt gate (stale-SIGSTOP accounting included) and
     /// that stop is reported as `kind: "timeout"`.
     pub(super) fn cont_inner(&mut self, deadline: Option<Instant>) -> Result<StopReason> {
+        let reason = self.resume_and_wait(deadline)?;
+        self.take_owed_interrupt_sigstop();
+        Ok(reason)
+    }
+
+    /// An interrupt's SIGSTOP that lost the race to another stop is still queued for the
+    /// whole process, owed to the gate as stale. A `kill -STOP` the user sends while the
+    /// target is stopped merges into it (one is queued per signal number), and nothing
+    /// could tell them apart any more: `detach` would discard both (#664). So a stopped
+    /// thread takes it now (`swallow_queued_sigstop`), not with a SIGCONT, which the
+    /// program would see and a user's SIGCONT would merge into (#675). Only with every
+    /// thread stopped, and not when the one queued is someone else's that ours merged
+    /// into. Other threads are tried before the one the stop is reported for.
+    fn take_owed_interrupt_sigstop(&mut self) {
+        let Some(pid) = self.active_pid.filter(|&p| self.gate.owes_sigstop(p)) else {
+            return;
+        };
+        let Some(slot) = self.targets.get(&pid) else {
+            return;
+        };
+        let current = slot.tasks.current;
+        if !slot.tasks.all_stopped() || !pending_in(current, libc::SIGSTOP).1 {
+            return;
+        }
+        let mut tids = slot.tasks.tids();
+        tids.sort_by_key(|&tid| tid == current);
+        self.swallow_owed_sigstop(pid, &tids);
+    }
+
+    /// The gate's SIGSTOP still queued for process `pid`, taken by one of `tids`.
+    pub(super) fn swallow_owed_sigstop(&mut self, pid: i32, tids: &[i32]) {
+        for &tid in tids {
+            let free = self
+                .active_slot()
+                .ok()
+                .and_then(|s| s.tasks.get(tid))
+                .is_some_and(|t| t.holds_nothing_for_resume());
+            if !free {
+                continue;
+            }
+            if !pending_in(tid, libc::SIGSTOP).1 {
+                return;
+            }
+            if self.swallow_queued_sigstop(tid, true).unwrap_or(false) {
+                self.gate.sigstops_discarded(pid);
+                #[cfg(test)]
+                OWED_SIGSTOPS_TAKEN.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                return;
+            }
+        }
+    }
+
+    fn resume_and_wait(&mut self, deadline: Option<Instant>) -> Result<StopReason> {
         let still_running = std::mem::take(&mut self.active_slot_mut()?.timeout_stop_unanswered);
         if !still_running {
             // A kill since the last stop (#582): its exit stops and deaths come first.

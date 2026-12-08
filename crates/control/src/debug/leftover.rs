@@ -313,17 +313,37 @@ pub(super) fn leftover_trap_signal(tid: Pid, soft_breakpoints: &[u64]) -> Option
 
 /// SIGSTOP queued for `tid` or its thread group (`SigPnd` / `ShdPnd` in /proc).
 pub(super) fn sigstop_pending(tid: i32) -> bool {
-    let bit = 1u64 << (libc::SIGSTOP - 1);
-    fs::read_to_string(format!("/proc/{tid}/status"))
-        .unwrap_or_default()
-        .lines()
-        .filter_map(|l| {
-            let mask = l
-                .strip_prefix("SigPnd:")
-                .or_else(|| l.strip_prefix("ShdPnd:"))?;
-            u64::from_str_radix(mask.trim(), 16).ok()
-        })
-        .any(|mask| mask & bit != 0)
+    let (own, shared) = pending_in(tid, libc::SIGSTOP);
+    own || shared
+}
+
+/// `signo` queued for `tid` itself (`SigPnd`) and for its thread group (`ShdPnd`).
+pub(super) fn pending_in(tid: i32, signo: i32) -> (bool, bool) {
+    let bit = 1u64 << (signo - 1);
+    let (own, group) = pending_masks(tid);
+    (own & bit != 0, group & bit != 0)
+}
+
+/// The signals queued for `tid` itself (`SigPnd`) and for its thread group (`ShdPnd`).
+pub(super) fn pending_masks(tid: i32) -> (u64, u64) {
+    let status = fs::read_to_string(format!("/proc/{tid}/status")).unwrap_or_default();
+    let mask = |field: &str| {
+        status
+            .lines()
+            .find_map(|l| l.strip_prefix(field))
+            .and_then(|mask| u64::from_str_radix(mask.trim(), 16).ok())
+            .unwrap_or(0)
+    };
+    (mask("SigPnd:"), mask("ShdPnd:"))
+}
+
+/// SIGSTOP is in the queue `pending` and is the signal taken from it first: the kernel
+/// takes the synchronous signals (SIGSEGV, SIGBUS, SIGILL, SIGTRAP, SIGFPE, SIGSYS)
+/// first, then the lowest number.
+pub(super) fn dequeues_sigstop_first(pending: u64) -> bool {
+    let bit = |sig: i32| 1u64 << (sig - 1);
+    let stop = bit(libc::SIGSTOP);
+    pending & stop != 0 && pending & ((stop - 1) | bit(libc::SIGSYS)) == 0
 }
 
 /// The leftover poller and an `int3` trap (#618): only one at a session's software

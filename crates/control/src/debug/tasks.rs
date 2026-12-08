@@ -13,6 +13,13 @@ use super::*;
 pub(crate) static ABANDON_WAIT: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
 
+/// Tests only: interrupt SIGSTOPs that lost the race to another stop and that a thread
+/// took out of the process's queue (`swallow_owed_sigstop`): tells a test that the race
+/// it looks for came, once nothing is left queued to show for it.
+#[cfg(test)]
+pub(crate) static OWED_SIGSTOPS_TAKEN: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+
 /// An unbounded wait loop's check, between polls: see `ABANDON_WAIT`.
 pub(super) fn wait_abandoned() -> Result<()> {
     #[cfg(test)]
@@ -153,6 +160,13 @@ impl DebugSession {
                 self.last_stop_at = (threads::monotonic_ns(), false);
                 return Ok(Some((leader, status)));
             }
+            // A pass over thousands of threads costs a `waitpid` each: skipped when no
+            // report waits at all (#664).
+            let running = if report_waiting() {
+                running
+            } else {
+                Vec::new()
+            };
             for tid in running {
                 match waitpid(
                     Pid::from_raw(tid),
@@ -192,26 +206,32 @@ impl DebugSession {
         Ok(())
     }
 
-    /// `adopt_unannounced`, at most once every `UNANNOUNCED_SCAN_EVERY`: the wait loops
-    /// call it on every pass.
+    /// `adopt_unannounced`, at most once every `unannounced_scan_interval`: the wait
+    /// loops call it on every pass.
     pub(super) fn adopt_unannounced_if_due(&mut self) -> Result<Option<(i32, WaitStatus)>> {
         let now = Instant::now();
         if now < self.unannounced_scan_due {
             return Ok(None);
         }
-        self.unannounced_scan_due = now + UNANNOUNCED_SCAN_EVERY;
+        let threads = self.active_slot()?.tasks.len();
+        self.unannounced_scan_due = now + unannounced_scan_interval(threads);
         self.adopt_unannounced()
     }
 
     /// Take the active target's `unannounced_tracees` into the task table, each as a
-    /// new thread waiting for its start-up stop (#656). The first one with a report
-    /// pending hands it back, for the caller to absorb as any other task's: its
-    /// start-up SIGSTOP, its exit stop, or its death. The rest are waited for with the
-    /// other running tasks.
+    /// new thread waiting for its start-up stop (#656), all of them in one scan (#664).
+    /// The first one with a report pending hands it back, for the caller to absorb as
+    /// any other task's: its start-up SIGSTOP, its exit stop, or its death. The rest
+    /// are waited for with the other running tasks.
     pub(super) fn adopt_unannounced(&mut self) -> Result<Option<(i32, WaitStatus)>> {
+        let mut report = None;
         for tid in unannounced_tracees(&self.active_slot()?.tasks) {
             // Not the leftover poller's any more: its stops are ours to take.
             reclaim_traced(tid);
+            if report.is_some() {
+                self.active_slot_mut()?.tasks.add_new_thread(tid);
+                continue;
+            }
             let status = waitpid(
                 Pid::from_raw(tid),
                 Some(WaitPidFlag::__WALL | WaitPidFlag::WNOHANG),
@@ -226,12 +246,12 @@ impl DebugSession {
                             matches!(status, WaitStatus::Stopped(_, Signal::SIGSTOP));
                     }
                     tracing::debug!(tid, ?status, "took over an unannounced thread");
-                    return Ok(Some((tid, status)));
+                    report = Some((tid, status));
                 }
                 Err(_) => {}
             }
         }
-        Ok(None)
+        Ok(report)
     }
 
     /// Handle one report from a running target. Thread births and exits, forks, execs,
@@ -362,6 +382,7 @@ impl DebugSession {
             }
         }
         let mut nap = Duration::from_micros(50);
+        let mut adopted_all = false;
         loop {
             // Every task is polled, `except` and those already stopped included: a thread
             // killed in its ptrace stop by another's `exit_group` or `execve` stops again
@@ -375,6 +396,21 @@ impl DebugSession {
                 .stoppable()
                 .into_iter()
                 .any(|tid| tid != except);
+            if !waiting && !adopted_all {
+                // Unannounced threads are in a ptrace stop already: once in the table
+                // (#664), they are stopped threads like the others, and the next pass
+                // collects their stops.
+                adopted_all = true;
+                let known = self.active_slot()?.tasks.len();
+                if let Some((tid, status)) = self.adopt_unannounced()? {
+                    if let Some(Collected::Gone(gone)) = self.absorb_bystander(tid, status)? {
+                        return Ok(Some(gone));
+                    }
+                }
+                if self.active_slot()?.tasks.len() != known {
+                    continue;
+                }
+            }
             if !waiting {
                 return Ok(None);
             }
@@ -540,6 +576,90 @@ impl DebugSession {
         Ok(None)
     }
 
+    /// Take a SIGSTOP of Petard's out of a queue without a SIGCONT (#675): `tid`'s own
+    /// queue, or the process's (`shared`). A SIGCONT discards it too, but the program's
+    /// SIGCONT handler runs for that one, and a user's SIGCONT sent meanwhile merges into
+    /// it. Instead the stopped thread is resumed with that SIGSTOP the first signal it
+    /// dequeues: it stops in the SIGSTOP's signal-delivery-stop before it runs an
+    /// instruction, and the SIGSTOP is suppressed there, at its next resume. Only a thread
+    /// whose stop holds nothing for that resume; its stop's siginfo is put back. True once
+    /// taken. Another stop that comes instead is held as a bystander's.
+    pub(super) fn swallow_queued_sigstop(&mut self, tid: i32, shared: bool) -> Result<bool> {
+        let slot = self.active_slot()?;
+        let (tgid, petard_pid) = (slot.pid.as_raw(), slot.tasks.petard_pid);
+        if !slot
+            .tasks
+            .get(tid)
+            .is_some_and(|t| t.holds_nothing_for_resume())
+        {
+            return Ok(false);
+        }
+        let (own, group) = pending_masks(tid);
+        let first = if shared {
+            own == 0 && dequeues_sigstop_first(group)
+        } else {
+            dequeues_sigstop_first(own)
+        };
+        let queued = queued_siginfo(tid, libc::SIGSTOP, shared);
+        if !first || queued.is_none() || threads::is_foreign_sigstop(queued, petard_pid) {
+            return Ok(false);
+        }
+        let tp = Pid::from_raw(tid);
+        let before = ptrace::getsiginfo(tp).ok();
+        if signals::cont(tp, None).is_err() {
+            return Ok(false);
+        }
+        if let Some(t) = self.active_slot_mut()?.tasks.get_mut(tid) {
+            t.stopped = false;
+        }
+        let mut deadline = Instant::now() + SWALLOW_GRACE;
+        let mut prodded = false;
+        let status = loop {
+            match waitpid(tp, Some(WaitPidFlag::__WALL | WaitPidFlag::WNOHANG)) {
+                Ok(WaitStatus::StillAlive) | Err(Errno::EINTR) => {}
+                Ok(status) => break Some(status),
+                Err(_) => break None,
+            }
+            if Instant::now() >= deadline {
+                if prodded {
+                    break None;
+                }
+                // Not stopped at once: stopped as any other thread is.
+                unsafe { libc::syscall(libc::SYS_tgkill, tgid, tid, libc::SIGSTOP) };
+                if let Some(t) = self.active_slot_mut()?.tasks.get_mut(tid) {
+                    t.sigstop_pending = true;
+                }
+                prodded = true;
+                deadline = Instant::now() + SWALLOW_GRACE;
+            }
+            std::thread::sleep(Duration::from_micros(100));
+        };
+        let Some(status) = status else {
+            tracing::warn!(
+                tid,
+                "a thread resumed to take a queued SIGSTOP did not stop"
+            );
+            return Ok(false);
+        };
+        let taken = !prodded
+            && matches!(status, WaitStatus::Stopped(_, Signal::SIGSTOP))
+            && !threads::is_foreign_sigstop(
+                ptrace::getsiginfo(tp).ok().map(SigInfo::from),
+                petard_pid,
+            );
+        if !taken {
+            let _ = self.absorb_bystander(tid, status)?;
+            return Ok(false);
+        }
+        if let Some(si) = before {
+            let _ = ptrace::setsiginfo(tp, &si);
+        }
+        if let Some(t) = self.active_slot_mut()?.tasks.get_mut(tid) {
+            t.stopped = true;
+        }
+        Ok(true)
+    }
+
     /// `tid` is in a SIGSTOP stop while a SIGSTOP of Petard's was queued for it: true
     /// when the stop is someone else's that ours merged into (#614). A thread taken over
     /// with its start-up SIGSTOP still queued (`Task::startup_sigstop_queued`) reads its
@@ -639,7 +759,7 @@ pub(super) fn traced_threads(pid: i32) -> Vec<i32> {
 /// reports it. Such a thread sits in its start-up stop, or, killed too, in its exit
 /// stop or as a zombie only its tracer can reap; `de_thread` and the leader's end wait
 /// for it for ever. The leader's pid is left to `poll_untraced_leader`.
-fn unannounced_tracees(tasks: &Tasks) -> Vec<i32> {
+pub(super) fn unannounced_tracees(tasks: &Tasks) -> Vec<i32> {
     task_tids(tasks.leader)
         .into_iter()
         .filter(|&tid| tid != tasks.leader && !tasks.contains(tid) && is_traced_by_us(tid))
@@ -666,6 +786,38 @@ pub(super) enum Collected {
 /// How long `settle_reports` waits for killed tasks to reach their exit stop or die.
 const SETTLE_LIMIT: Duration = Duration::from_secs(2);
 
-/// How often the wait loops look for `unannounced_tracees`: a directory read, and a
-/// `/proc` status read per thread missing from the table.
-const UNANNOUNCED_SCAN_EVERY: Duration = Duration::from_millis(10);
+/// How long `swallow_queued_sigstop` waits for the thread it resumed to stop again: at
+/// once, as it takes the SIGSTOP before it runs an instruction.
+const SWALLOW_GRACE: Duration = Duration::from_millis(100);
+
+/// How often the wait loops look for `unannounced_tracees` in a process of `threads`
+/// threads. The look reads a `/proc` entry per thread (about 1 ms for 2000 in a debug
+/// build), and a `/proc` status per thread missing from the table: the interval grows
+/// with the threads, so the look stays a small part of the loop (#664).
+pub(super) fn unannounced_scan_interval(threads: usize) -> Duration {
+    const BASE: Duration = Duration::from_millis(10);
+    const PER_THREAD: Duration = Duration::from_micros(50);
+    const LIMIT: Duration = Duration::from_millis(250);
+    (PER_THREAD * u32::try_from(threads).unwrap_or(u32::MAX)).clamp(BASE, LIMIT)
+}
+
+/// Some child or tracee of this process has a report waiting: `waitid` with `WNOWAIT`
+/// leaves it to be collected. Any error but "no child at all" counts as one waiting.
+fn report_waiting() -> bool {
+    // SAFETY: an all-zero siginfo_t is a valid value; waitid writes it.
+    let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
+    // SAFETY: `info` is valid for the kernel to write.
+    let rc = unsafe {
+        libc::waitid(
+            libc::P_ALL,
+            0,
+            &mut info,
+            libc::WEXITED | libc::WSTOPPED | libc::WNOHANG | libc::WNOWAIT | libc::__WALL,
+        )
+    };
+    if rc != 0 {
+        return Errno::last() != Errno::ECHILD;
+    }
+    // SAFETY: waitid filled `info` (si_pid is 0 when no child had a report).
+    unsafe { info.si_pid() != 0 }
+}

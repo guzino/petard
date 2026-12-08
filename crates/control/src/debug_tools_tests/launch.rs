@@ -661,3 +661,49 @@ async fn compressed_dwarf_reads_like_plain_dwarf() {
     assert!(note.contains("/p1/truncated: unreadable ELF"), "{lookup}");
     tool(&state, "stop", json!({})).await;
 }
+
+/// Prints `parent` and exits; a child it forked writes a euro sign in two parts, 200 ms
+/// and 500 ms later, keeping the stdout pipe open past the parent's exit.
+const SPLIT_AFTER_EXIT_FIXTURE: &str = r#"#include <unistd.h>
+int main(void) {
+    if (fork() == 0) {
+        usleep(200000);
+        write(1, "\xe2\x82", 2);
+        usleep(300000);
+        write(1, "\xac\n", 2);
+        _exit(0);
+    }
+    write(1, "parent\n", 7);
+    return 0;
+}
+"#;
+
+/// #664: a character a child of the target splits across two writes after the target
+/// exited is held for its rest while the pipe is open, as it is before the exit, not
+/// reported as U+FFFD.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_character_a_child_splits_after_the_exit_is_not_garbled() {
+    let _serial = crate::tracer::TEST_SERIAL.lock().await;
+    let (state, _root) =
+        pthread_state("split-after-exit", "splitter", SPLIT_AFTER_EXIT_FIXTURE).await;
+    tool(&state, "launch", json!({ "binary": "splitter" })).await;
+    let mut reported = String::new();
+    loop {
+        let stop = cont(&state).await;
+        reported.push_str(text(&stop["stop_reason"]["output"]["stdout"]["text"]));
+        if matches!(text(&stop["stop_reason"]["kind"]), "exited" | "signaled") {
+            break;
+        }
+    }
+    assert!(!reported.contains('\u{fffd}'), "{reported:?}");
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    loop {
+        let out = tool(&state, "read_output", json!({})).await;
+        if out["stdout"]["closed"] == true {
+            assert_eq!(out["stdout"]["text"], "parent\n\u{20ac}\n", "{out}");
+            break;
+        }
+        assert!(std::time::Instant::now() < deadline, "{out}");
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+}

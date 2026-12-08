@@ -1001,3 +1001,15 @@ pub(super) fn wait_shared_pending(pid: i64, sig: i32) {
         std::thread::sleep(std::time::Duration::from_millis(20));
     }
 }
+
+/// Kill a target the session let go of and reap it: launched, it is this process's
+/// child, and a zombie left behind fails the tests that count zombie children.
+pub(super) fn kill_and_reap(pid: i32) {
+    unsafe { libc::kill(pid, libc::SIGKILL) };
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+    while unsafe { libc::waitpid(pid, std::ptr::null_mut(), libc::WNOHANG) } == 0
+        && std::time::Instant::now() < deadline
+    {
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+}
