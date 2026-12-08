@@ -206,3 +206,101 @@ async fn signal_sent_during_breakpoint_step_off_is_reported() {
     assert_eq!(gone["stop_reason"]["kind"], "signaled", "{gone}");
     assert_eq!(gone["stop_reason"]["signal"], "SIGUSR1", "{gone}");
 }
+
+/// A worker that ends itself with a raw `SYS_exit` from `worker_exit`, an asm symbol
+/// (#691), while the leader waits for it in `pthread_join`. The worker sleeps first so
+/// the leader is already in that wait when the worker reaches the symbol.
+const THREAD_EXIT_FIXTURE: &str = r#"#include <pthread.h>
+#include <unistd.h>
+
+__asm__(
+    ".text\n"
+    ".globl worker_exit\n"
+    ".type worker_exit,@function\n"
+    "worker_exit:\n"
+    "  mov $60, %eax\n"
+    "  xor %edi, %edi\n"
+    "  syscall\n"
+    "  ud2\n"
+    ".size worker_exit, .-worker_exit\n");
+
+void worker_exit(void);
+
+static void *worker(void *arg) {
+    (void)arg;
+    usleep(200000);
+    worker_exit();
+    return 0;
+}
+
+int main(void) {
+    pthread_t t;
+    if (pthread_create(&t, 0, worker, 0) != 0) return 2;
+    pthread_join(t, 0);
+    return 0;
+}
+"#;
+
+// #691: three steps from `worker_exit` run its `SYS_exit`, and the stop is
+// `thread_exited` with no `location`, `pc` or `instruction` (#689: the thread is gone,
+// and another thread's position is not its own). The next `step` steps the leader out of
+// its `pthread_join` futex wait, and the process then exits cleanly.
+//
+// That step's `TRAP_BRKPT` is its own trap, not a stale siginfo: the leader was stopped
+// in the futex call with ERESTARTSYS, so the step restarts the call (RIP back on its
+// `syscall`), the call returns at once with EAGAIN (the worker's tid word is cleared),
+// and the kernel reports a step over a system call at the call's return as TRAP_BRKPT,
+// with `si_addr` that return address: the same pc the stop had before.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn step_through_a_worker_sys_exit_reports_thread_exited_then_steps_the_leader() {
+    let _serial = crate::tracer::TEST_SERIAL.lock().await;
+    let (state, _root) = pthread_state("debug-thread-exited", "texit", THREAD_EXIT_FIXTURE).await;
+    let launched = tool(&state, "launch", json!({ "binary": "texit" })).await;
+    let pid = launched["pid"].as_i64().unwrap();
+    stop_at(&state, json!("worker_exit"), false).await;
+    let mut stop = Value::Null;
+    for _ in 0..3 {
+        stop = tool(&state, "step", json!({})).await;
+    }
+    let reason = &stop["stop_reason"];
+    assert_eq!(reason["kind"], "thread_exited", "{stop}");
+    let worker = reason["tid"].as_i64();
+    assert!(worker.is_some_and(|t| t != pid), "{stop}");
+    for absent in ["location", "pc", "pc_hex"] {
+        assert!(reason.get(absent).is_none(), "{absent}: {stop}");
+    }
+    assert!(stop.get("instruction").is_none(), "{stop}");
+
+    // The selection moved to the leader, waiting in `pthread_join`.
+    let threads = tool(&state, "list_threads", json!({})).await;
+    assert_eq!(threads["current_tid"].as_i64(), Some(pid), "{threads}");
+    let rows = threads["threads"].as_array().unwrap();
+    assert_eq!(rows.len(), 1, "{threads}");
+    assert_eq!(rows[0]["syscall"]["name"], "futex", "{threads}");
+    assert_eq!(rows[0]["syscall"]["restart"], "ERESTARTSYS", "{threads}");
+    let before = tool(&state, "get_regs", json!({})).await;
+    let wait_pc = before["regs"]["rip"].as_u64().unwrap();
+
+    let leader = tool(&state, "step", json!({})).await;
+    let reason = &leader["stop_reason"];
+    assert_eq!(reason["kind"], "step", "{leader}");
+    assert_eq!(reason["tid"].as_i64(), Some(pid), "{leader}");
+    assert_eq!(reason["pc"].as_u64(), Some(wait_pc), "{leader}");
+    assert_eq!(reason["siginfo"]["code_name"], "TRAP_BRKPT", "{leader}");
+    assert_eq!(
+        reason["siginfo"]["addr"].as_u64(),
+        Some(wait_pc),
+        "{leader}"
+    );
+    // The restarted futex call ran and returned EAGAIN.
+    let after = tool(&state, "get_regs", json!({})).await;
+    assert_eq!(after["regs"]["orig_rax"].as_u64(), Some(202), "{after}");
+    assert_eq!(
+        after["regs"]["rax"].as_u64(),
+        Some(-(libc::EAGAIN as i64) as u64),
+        "{after}"
+    );
+    let (_, gone) = breakpoints_to_exit(&state).await;
+    assert_eq!(gone["stop_reason"]["kind"], "exited", "{gone}");
+    assert_eq!(gone["stop_reason"]["exit_code"], 0, "{gone}");
+}
