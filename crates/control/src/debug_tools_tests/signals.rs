@@ -1476,7 +1476,7 @@ void (*volatile gp)(void) = gtrace;"#
 async fn a_tail_called_entry_push_is_never_a_hit() {
     let _serial = crate::tracer::TEST_SERIAL.lock().await;
     let prelude = tail_call_prelude(true);
-    loop_head_storm_resolving("tail-asm", "f", &prelude, "cnt = 1000000; gp();", true).await;
+    loop_head_storm_resolving("tail-asm", "f", &prelude, "cnt = 1000000; gp();", true, 5).await;
 }
 
 // #674: as above, the tail call from gcc's sibling-call optimization.
@@ -1484,23 +1484,61 @@ async fn a_tail_called_entry_push_is_never_a_hit() {
 async fn a_sibling_called_entry_push_is_never_a_hit() {
     let _serial = crate::tracer::TEST_SERIAL.lock().await;
     let prelude = tail_call_prelude(false);
-    loop_head_storm_resolving("tail-c", "f", &prelude, "cnt = 1000000; gp();", true).await;
+    loop_head_storm_resolving("tail-c", "f", &prelude, "cnt = 1000000; gp();", true, 5).await;
+}
+
+/// `f` (-O1: `push rbx`, the loop head at f+1) returns its own return address. `k` keeps
+/// what its direct `call f` returns, the address right after that call, live in rbx,
+/// then reaches `f` again through `tc`, a sibling call (`jmp f`): two calls of `f` per
+/// `k`. `RA_OFFSET` is added to the address `k` keeps.
+const SAVED_DIRECT_RETURN_PRELUDE: &str = r#"volatile unsigned long sink;
+void *volatile sinkp;
+volatile long cnt;
+__attribute__((noinline)) long g(void) { return --cnt > 0 ? cnt : 0; }
+__attribute__((noinline)) void h(long x) { sink += x; }
+__attribute__((noinline, optimize("O1"))) void *f(void) { long x; do { x = g(); h(x); } while (x); return __builtin_return_address(0); }
+__attribute__((noinline, optimize("O1", "optimize-sibling-calls"))) void tc(void) { f(); }
+__attribute__((noinline, optimize("O1"))) void k(void) { char *ra = (char *)f() + RA_OFFSET; cnt = 1000000; tc(); sinkp = ra; calls++; }"#;
+
+// #674: in the tail-called `f`, once its push has run, `[rsp]` is the saved rbx: the
+// return address of `k`'s direct `call f`. The slot above is `f`'s own return address,
+// after the `call tc` of another function. That pair, a direct call of `f` on top and a
+// call of another function above, is also what a hit leaves at an entry reached by a
+// direct call whose caller's slot holds a return address: it proves nothing, never a
+// hit (it was one: the push ran twice and the target died of SIGSEGV). Ambiguous,
+// resolved as a hit only where the push has not run: ten hits, exit 42.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_saved_direct_return_address_under_a_tail_call_is_never_a_hit() {
+    let _serial = crate::tracer::TEST_SERIAL.lock().await;
+    let prelude = format!("#define RA_OFFSET 0\n{SAVED_DIRECT_RETURN_PRELUDE}");
+    loop_head_storm_resolving("ra-tail", "f", &prelude, "cnt = 1000000; k();", true, 10).await;
+}
+
+// #674: control for the above, rbx one byte past that return address (no return address
+// at all): ten hits, exit 42.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_saved_non_return_address_under_a_tail_call_is_never_a_hit() {
+    let _serial = crate::tracer::TEST_SERIAL.lock().await;
+    let prelude = format!("#define RA_OFFSET 1\n{SAVED_DIRECT_RETURN_PRELUDE}");
+    loop_head_storm_resolving("ra-tail-1", "f", &prelude, "cnt = 1000000; k();", true, 10).await;
 }
 
 /// Run `loop_head_storm_fixture(prelude, body)` with a breakpoint on `func` and SIGTRAP
 /// `stop: false` to its end: five hits, only ambiguous stops besides, exit 42.
 async fn loop_head_storm(name: &str, func: &str, prelude: &str, body: &str) {
-    loop_head_storm_resolving(name, func, prelude, body, false).await;
+    loop_head_storm_resolving(name, func, prelude, body, false, 5).await;
 }
 
-/// `loop_head_storm`; with `resolve_entry_hits`, an ambiguous stop whose rsp is 8 mod 16
-/// (`func` entered by a call, its entry push not run) is resolved as the hit it is.
+/// `loop_head_storm` expecting `expected_hits`; with `resolve_entry_hits`, an ambiguous
+/// stop whose rsp is 8 mod 16 (`func` entered by a call, its entry push not run) is
+/// resolved as the hit it is.
 async fn loop_head_storm_resolving(
     name: &str,
     func: &str,
     prelude: &str,
     body: &str,
     resolve_entry_hits: bool,
+    expected_hits: usize,
 ) {
     let (state, _root) = pthread_state(
         &format!("debug-674-loop-head-{name}"),
@@ -1554,6 +1592,6 @@ async fn loop_head_storm_resolving(
          entry {dis}"
     );
     assert!(other.is_empty(), "{name}: {other:?}");
-    assert_eq!(hits, 5, "{name}: {ambiguous} ambiguous: {stop}");
+    assert_eq!(hits, expected_hits, "{name}: {ambiguous} ambiguous: {stop}");
     assert_eq!(stop["stop_reason"]["exit_code"], 42, "{name}: {stop}");
 }
