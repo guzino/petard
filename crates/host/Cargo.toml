@@ -23,6 +23,9 @@ ring = "=0.17.14"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 tokio = { version = "=1.44.2", features = ["io-util", "macros", "net", "process", "rt-multi-thread", "sync", "time"] }
+# Reads cargo manifests' `workspace` tables (#672). Parse-only, as proc-macro-crate already
+# uses it, so it adds nothing to Cargo.lock.
+toml_edit = { version = "0.25", default-features = false, features = ["parse"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 zip = { version = "2", default-features = false, features = ["deflate"] }

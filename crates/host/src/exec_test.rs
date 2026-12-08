@@ -365,19 +365,34 @@ pub fn parse_cargo_summary(output: &str) -> TestSummary {
 const CSI_8BIT: char = '\u{9b}';
 /// 8-bit String Terminator, the one-character form of `ESC \`.
 const ST_8BIT: char = '\u{9c}';
+/// 8-bit OSC, the one-character form of `ESC ]`.
+const OSC_8BIT: char = '\u{9d}';
+/// 8-bit DCS, SOS, PM and APC, the one-character forms of `ESC P` / `ESC X` / `ESC ^` /
+/// `ESC _`.
+const DCS_8BIT: char = '\u{90}';
+const SOS_8BIT: char = '\u{98}';
+const PM_8BIT: char = '\u{9e}';
+const APC_8BIT: char = '\u{9f}';
+/// Every character that can start an escape sequence `strip_ansi` drops.
+const ESCAPE_STARTS: [char; 7] = [
+    '\x1b', CSI_8BIT, OSC_8BIT, DCS_8BIT, SOS_8BIT, PM_8BIT, APC_8BIT,
+];
 
 /// Drops ANSI escape sequences, so the summary parsers still match when the environment
 /// forces colour (`CARGO_TERM_COLOR=always`, `FORCE_COLOR`) or hyperlinks:
 /// - CSI, `ESC [` or 8-bit U+009B: parameter / intermediate bytes, then one final byte.
-/// - OSC, `ESC ]` (such as OSC 8 hyperlinks): everything up to BEL or ST (`ESC \`).
-/// - DCS, SOS, PM and APC, `ESC P` / `ESC X` / `ESC ^` / `ESC _`: everything up to ST.
+/// - OSC, `ESC ]` or 8-bit U+009D (such as OSC 8 hyperlinks): everything up to BEL or ST
+///   (`ESC \` or U+009C).
+/// - DCS, SOS, PM and APC, `ESC P` / `ESC X` / `ESC ^` / `ESC _` or 8-bit U+0090 / U+0098 /
+///   U+009E / U+009F: everything up to ST.
 /// - Charset designation, `ESC (` / `ESC )`, plus the one character after it.
 /// - Any other `ESC` plus a final byte (0x40..=0x7E), such as `ESC M`.
 ///
 /// A malformed escape drops only what it already matched: the character that breaks it is
-/// kept, and a newline is never dropped, so a stray ESC cannot join two lines.
+/// kept, and a newline (with the CR of a CRLF) is never dropped, so a stray ESC cannot join
+/// two lines.
 pub fn strip_ansi(s: &str) -> std::borrow::Cow<'_, str> {
-    if !s.contains(['\x1b', CSI_8BIT]) {
+    if !s.contains(ESCAPE_STARTS) {
         return std::borrow::Cow::Borrowed(s);
     }
     let is_final = |c: char| ('\x40'..='\x7e').contains(&c);
@@ -386,6 +401,14 @@ pub fn strip_ansi(s: &str) -> std::borrow::Cow<'_, str> {
     while let Some(c) = chars.next() {
         let csi = match c {
             CSI_8BIT => true,
+            OSC_8BIT => {
+                skip_control_string(&mut chars, true);
+                false
+            }
+            DCS_8BIT | SOS_8BIT | PM_8BIT | APC_8BIT => {
+                skip_control_string(&mut chars, false);
+                false
+            }
             '\x1b' => match chars.peek() {
                 Some('[') => {
                     chars.next();
@@ -405,7 +428,10 @@ pub fn strip_ansi(s: &str) -> std::borrow::Cow<'_, str> {
                 }
                 Some('(' | ')') => {
                     chars.next();
-                    if chars.peek().is_some_and(|&c| c != '\n' && c != '\x1b') {
+                    if chars
+                        .peek()
+                        .is_some_and(|&c| !matches!(c, '\n' | '\r' | '\x1b'))
+                    {
                         chars.next();
                     }
                     false
@@ -447,11 +473,20 @@ pub fn strip_ansi(s: &str) -> std::borrow::Cow<'_, str> {
 
 /// Skips a control string's payload (OSC, DCS, SOS, PM, APC) after its introducer, up to and
 /// including ST (`ESC \` or U+009C), or BEL as well when `bel_ends` (OSC only). A newline
-/// ends a malformed one early and is kept; any other ESC ends it and starts the next escape.
+/// ends a malformed one early and is kept, with the CR of a CRLF; any other ESC, or an 8-bit
+/// introducer, ends it and starts the next escape.
 fn skip_control_string(chars: &mut std::iter::Peekable<std::str::Chars<'_>>, bel_ends: bool) {
     while let Some(&c) = chars.peek() {
         match c {
             '\n' => break,
+            '\r' => {
+                let mut ahead = chars.clone();
+                ahead.next();
+                if ahead.peek() == Some(&'\n') {
+                    break;
+                }
+                chars.next();
+            }
             ST_8BIT => {
                 chars.next();
                 break;
@@ -469,6 +504,7 @@ fn skip_control_string(chars: &mut std::iter::Peekable<std::str::Chars<'_>>, bel
                 }
                 break;
             }
+            c if ESCAPE_STARTS.contains(&c) => break,
             _ => {
                 chars.next();
             }
@@ -837,6 +873,41 @@ test result: FAILED. 1 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; 
         // Another ESC ends a malformed one and starts the next escape.
         assert_eq!(strip_ansi("a\x1bPjunk\x1b[31mb\x1b[0m"), "ab");
         assert_eq!(strip_ansi("a\x1b_x"), "a");
+    }
+
+    /// #672: the 8-bit introducers U+0090 (DCS), U+0098 (SOS), U+009D (OSC), U+009E (PM)
+    /// and U+009F (APC) work like their `ESC` forms, with the same terminators.
+    #[test]
+    fn strip_ansi_drops_8bit_control_strings() {
+        assert_eq!(strip_ansi("a\u{90}1$r0m\x1b\\b"), "ab");
+        assert_eq!(strip_ansi("a\u{98}sos\u{9c}b"), "ab");
+        assert_eq!(strip_ansi("a\u{9e}pm\x1b\\b"), "ab");
+        assert_eq!(strip_ansi("a\u{9f}Gi=1;AAAA\u{9c}b"), "ab");
+        assert_eq!(
+            strip_ansi("see \u{9d}8;;https://x.test\u{9c}docs\u{9d}8;;\x07 here"),
+            "see docs here"
+        );
+        // BEL ends only the OSC.
+        assert_eq!(strip_ansi("a\u{90}x\x07y\u{9c}b"), "ab");
+        // Unterminated: stops at the newline, or at the next escape.
+        assert_eq!(strip_ansi("a\u{9f}payload\nb"), "a\nb");
+        assert_eq!(strip_ansi("a\u{9d}0;title\u{9b}31mok"), "aok");
+        // The fast path does not skip a string whose only escape is 8-bit.
+        for intro in ['\u{90}', '\u{98}', '\u{9d}', '\u{9e}', '\u{9f}'] {
+            let s = format!("ok{intro}payload\u{9c}");
+            assert_eq!(strip_ansi(&s), "ok", "introducer U+{:04X}", intro as u32);
+        }
+    }
+
+    /// #672: a control string cut short by a line break keeps the whole CRLF.
+    #[test]
+    fn strip_ansi_keeps_crlf_after_a_malformed_control_string() {
+        assert_eq!(strip_ansi("a\x1bPx\r\nb"), "a\r\nb");
+        assert_eq!(strip_ansi("a\x1b]0;t\r\nb"), "a\r\nb");
+        assert_eq!(strip_ansi("a\u{9f}x\r\nb"), "a\r\nb");
+        assert_eq!(strip_ansi("a\x1b(\r\nb"), "a\r\nb");
+        // A CR not followed by LF is still payload.
+        assert_eq!(strip_ansi("a\x1bPx\ry\x1b\\b"), "ab");
     }
 
     /// A CSI with no parameters takes the next character as its final byte when that is a

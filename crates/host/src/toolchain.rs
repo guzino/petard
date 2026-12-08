@@ -1028,11 +1028,12 @@ pub(crate) fn pin_cargo_target_dir(cmd: &mut Command, project_root: &Path) {
 ///
 /// It follows cargo's own lookup, cheaply: the nearest `Cargo.toml` from `cwd` up is the
 /// package, and its workspace root is the nearest `Cargo.toml` from there up with a
-/// `[workspace]` table. Below the project root, such a root means another workspace. A
-/// nested package with none belongs to the project root's workspace when the root's
-/// manifest has `[workspace]`, and is its own workspace otherwise. A `cwd` outside the
-/// project, or one that cannot be resolved, counts as the project's own. A
-/// `package.workspace` key pointing elsewhere is not followed.
+/// `workspace` table that does not exclude the package (the package's own `workspace`
+/// table always makes it a root). Below the project root, such a root means another
+/// workspace. A nested package with none belongs to the project root's workspace when the
+/// root's manifest has a `workspace` table that does not exclude it, and is its own
+/// workspace otherwise. A `cwd` outside the project, or one that cannot be resolved, counts
+/// as the project's own. A `package.workspace` key pointing elsewhere is not followed.
 pub(crate) fn in_other_cargo_workspace(project_root: &Path, cwd: &Path) -> bool {
     let (Ok(root), Ok(cwd)) = (project_root.canonicalize(), cwd.canonicalize()) else {
         return false;
@@ -1040,28 +1041,62 @@ pub(crate) fn in_other_cargo_workspace(project_root: &Path, cwd: &Path) -> bool 
     if cwd == root || !cwd.starts_with(&root) {
         return false;
     }
-    let mut found_package = false;
+    let mut package_dir: Option<&Path> = None;
     for dir in cwd.ancestors().take_while(|d| *d != root) {
-        let manifest = dir.join("Cargo.toml");
-        if manifest.is_file() {
-            if has_workspace_table(&manifest) {
-                return true;
-            }
-            found_package = true;
+        if !dir.join("Cargo.toml").is_file() {
+            continue;
+        }
+        let package = *package_dir.get_or_insert(dir);
+        if CargoWorkspace::read(dir).is_some_and(|ws| package == dir || !ws.excludes(package)) {
+            return true;
         }
     }
-    found_package && !has_workspace_table(&root.join("Cargo.toml"))
+    package_dir
+        .is_some_and(|package| CargoWorkspace::read(&root).is_none_or(|ws| ws.excludes(package)))
 }
 
-/// A `[workspace]` (or `[workspace.*]`) table header in a cargo manifest.
-fn has_workspace_table(manifest: &Path) -> bool {
-    std::fs::read_to_string(manifest).is_ok_and(|text| {
-        text.lines().any(|line| {
-            line.trim_start()
-                .strip_prefix("[workspace")
-                .is_some_and(|rest| rest.starts_with([']', '.']))
+/// The `workspace` table of the cargo manifest in `dir`, in any TOML form: a `[workspace]`
+/// header (spaces allowed), `[workspace.*]` sub-tables, dotted `workspace.*` keys, or an
+/// inline table.
+struct CargoWorkspace {
+    dir: PathBuf,
+    members: Vec<String>,
+    exclude: Vec<String>,
+}
+
+impl CargoWorkspace {
+    /// None when the manifest is missing, is not valid TOML, or has no `workspace` table.
+    fn read(dir: &Path) -> Option<Self> {
+        let text = std::fs::read_to_string(dir.join("Cargo.toml")).ok()?;
+        let manifest = text.parse::<toml_edit::DocumentMut>().ok()?;
+        let workspace = manifest.get("workspace")?.as_table_like()?;
+        let strings = |key: &str| -> Vec<String> {
+            workspace
+                .get(key)
+                .and_then(toml_edit::Item::as_array)
+                .map(|list| {
+                    list.iter()
+                        .filter_map(|v| v.as_str().map(str::to_string))
+                        .collect()
+                })
+                .unwrap_or_default()
+        };
+        Some(Self {
+            dir: dir.to_path_buf(),
+            members: strings("members"),
+            exclude: strings("exclude"),
         })
-    })
+    }
+
+    /// Cargo's `is_excluded`: a package whose manifest is under an `exclude` path is not a
+    /// member, unless it is also under a `members` path. Both are path prefixes relative to
+    /// this manifest's directory, taken literally: cargo does not expand a glob member here,
+    /// so `crates/*` only lifts the exclusion for a directory literally named `*`.
+    fn excludes(&self, package_dir: &Path) -> bool {
+        let manifest = package_dir.join("Cargo.toml");
+        let under = |paths: &[String]| paths.iter().any(|p| manifest.starts_with(self.dir.join(p)));
+        under(&self.exclude) && !under(&self.members)
+    }
 }
 
 /// Cargo / rustc tool commands: the workspace's own CARGO_HOME, artifacts in the project's
@@ -1445,6 +1480,112 @@ mod tests {
         assert!(!other("tools/solo"));
         assert!(!other("docs/notes"));
         assert!(other("tools/ws/a/src"));
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// #672: the root workspace's `exclude` list, and `workspace` tables in every TOML form.
+    #[test]
+    fn cargo_workspace_exclude_and_table_forms() {
+        let root = temp_project();
+        let write = |rel: &str, text: &str| {
+            let path = root.join(rel);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, text).unwrap();
+        };
+        let other = |rel: &str| in_other_cargo_workspace(&root, &root.join(rel));
+        let fuzz = "[package]\nname = \"fuzz\"\n";
+        write("fuzz/Cargo.toml", fuzz);
+        write(
+            "fuzz/fuzz_targets/a/Cargo.toml",
+            "[package]\nname = \"a\"\n",
+        );
+        write("crates/x/Cargo.toml", "[package]\nname = \"x\"\n");
+        write("vendor/y/Cargo.toml", "[package]\nname = \"y\"\n");
+
+        // The old cargo-fuzz layout: an excluded `fuzz` is its own workspace.
+        write(
+            "Cargo.toml",
+            "[workspace]\nmembers = [\"crates/*\"]\nexclude = [\"fuzz\"]\n",
+        );
+        assert!(other("fuzz"));
+        assert!(other("fuzz/fuzz_targets/a"));
+        assert!(!other("crates/x"));
+        assert!(!other("vendor/y"));
+        // Prefixes match whole path components; `./` and a trailing slash do not matter.
+        write(
+            "Cargo.toml",
+            "[workspace]\nexclude = [\"./vendor/\", \"fu\"]\n",
+        );
+        assert!(other("vendor/y"));
+        assert!(!other("fuzz"));
+        // A package under a `members` path stays in, even under an excluded path: cargo
+        // matches members by prefix too, so a path dependency nested in a member counts.
+        write(
+            "Cargo.toml",
+            "[workspace]\nmembers = [\"fuzz\"]\nexclude = [\"fuzz\"]\n",
+        );
+        write("fuzz/sub/Cargo.toml", "[package]\nname = \"sub\"\n");
+        assert!(!other("fuzz"));
+        assert!(!other("fuzz/sub"));
+        assert!(!other("fuzz/fuzz_targets/a"));
+        write(
+            "crates/a/macros/Cargo.toml",
+            "[package]\nname = \"macros\"\n",
+        );
+        write(
+            "Cargo.toml",
+            "[workspace]\nmembers = [\"crates/a\"]\nexclude = [\"crates\"]\n",
+        );
+        assert!(!other("crates/a/macros"));
+        assert!(other("crates/x"));
+        // Cargo does not expand a glob member here, so it does not lift the exclusion.
+        write(
+            "Cargo.toml",
+            "[workspace]\nmembers = [\"crates/*\"]\nexclude = [\"crates\"]\n",
+        );
+        assert!(other("crates/x"));
+        // Dotted keys and an inline table are a `workspace` table too.
+        write("Cargo.toml", "workspace.exclude = [\"fuzz\"]\n");
+        assert!(other("fuzz"));
+        assert!(!other("crates/x"));
+        write("Cargo.toml", "workspace = { members = [\"crates/*\"] }\n");
+        assert!(!other("fuzz"));
+        // A nested workspace that excludes a package does not claim it: the lookup goes on
+        // up to the project root's workspace.
+        write(
+            "fuzz/Cargo.toml",
+            "[package]\nname = \"fuzz\"\n[workspace]\nexclude = [\"fuzz_targets\"]\n",
+        );
+        assert!(!other("fuzz/fuzz_targets/a"));
+        // A package's own `workspace` table makes it a root, whatever it excludes.
+        write(
+            "fuzz/Cargo.toml",
+            "[package]\nname = \"fuzz\"\n[workspace]\nexclude = [\".\"]\n",
+        );
+        assert!(other("fuzz"));
+        write("fuzz/Cargo.toml", fuzz);
+
+        // `[ workspace ]` with spaces is a workspace header.
+        write(
+            "Cargo.toml",
+            "[package]\nname = \"root\"\n\n[ workspace ]\n",
+        );
+        assert!(!other("crates/x"));
+        // `[workspace]` inside a multi-line string or a comment is not.
+        write(
+            "Cargo.toml",
+            "[package]\nname = \"root\"\ndescription = \"\"\"\n[workspace]\n\"\"\"\n# [workspace]\n",
+        );
+        assert!(other("crates/x"));
+        write(
+            "crates/x/Cargo.toml",
+            "[package]\nname = \"x\"\nnote = '''\n[workspace]\n'''\n",
+        );
+        write("Cargo.toml", "[workspace]\n");
+        assert!(!other("crates/x"));
+        // A manifest that is not valid TOML has no workspace.
+        write("Cargo.toml", "[workspace\n");
+        assert!(other("crates/x"));
         let _ = fs::remove_dir_all(&root);
     }
 
