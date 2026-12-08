@@ -3135,6 +3135,20 @@ int main(int argc, char **) {
         assert!(status.success(), "{cc} {args:?}: build failed");
     }
 
+    /// Each of `flags` with g++, then with clang++ when it is installed (the CI image has
+    /// clang 14; the local test image may not).
+    fn cxx_runs<'a>(flags: &[&'a [&'a str]]) -> Vec<(&'static str, &'a [&'a str])> {
+        let clang = std::process::Command::new("clang++")
+            .arg("--version")
+            .output()
+            .is_ok_and(|o| o.status.success());
+        let mut runs: Vec<_> = flags.iter().map(|f| ("g++", *f)).collect();
+        if clang {
+            runs.extend(flags.iter().map(|f| ("clang++", *f)));
+        }
+        runs
+    }
+
     /// A resolver over `files` (path in `dir`, bias), the first the main program. Each
     /// module spans 256 MiB from its bias.
     fn resolver_over(dir: &Path, files: &[(&str, u64)]) -> Resolver {
@@ -4542,9 +4556,138 @@ int main() {
             .2
     }
 
-    /// Needs g++. A C++ `class` has a layout, by name and as a member expanded one level,
-    /// at gcc's DWARF 4 and 5; its static data member (a declared `DW_TAG_member` at DWARF
-    /// 4) and member function take no place in it (#673).
+    /// Needs g++. C++ base classes are listed as subobjects named by their class, at the
+    /// offsets the program itself computes (`static_cast` pointer differences): single,
+    /// multiple, empty (EBO) and nested inheritance, with each base's own members and its
+    /// vptr when expanded. A virtual base has no offset (#698).
+    #[test]
+    fn cpp_base_classes_are_listed_at_their_offsets() {
+        let src = r#"#include <cstdio>
+struct Base { long b0; int b1; virtual ~Base() {} };
+struct Derived : Base { int d; char e; };
+class A { public: int a; };
+struct B { double b; };
+struct Multi : A, B { char m; };
+struct Empty {};
+struct Ebo : Empty { int x; };
+struct Ebo2 : Empty, A { int y; };
+struct Nested : Derived { short n; };
+struct V { int v; };
+struct L : virtual V { int l; };
+struct R : virtual V { int r; };
+struct Diamond : L, R { int z; };
+#define AT(o, T, path, p) printf(#T " " path " %td\n", (char *)(p) - (char *)&o)
+int main() {
+  Derived dd; Multi mu; Ebo eb; Ebo2 e2; Nested ne; Diamond di;
+  AT(dd, Derived, "Base", static_cast<Base *>(&dd));
+  AT(dd, Derived, "Base._vptr.Base", static_cast<Base *>(&dd));
+  AT(dd, Derived, "Base.b0", &dd.b0);
+  AT(dd, Derived, "Base.b1", &dd.b1);
+  AT(dd, Derived, "d", &dd.d);
+  AT(dd, Derived, "e", &dd.e);
+  AT(mu, Multi, "A", static_cast<A *>(&mu));
+  AT(mu, Multi, "A.a", &mu.a);
+  AT(mu, Multi, "B", static_cast<B *>(&mu));
+  AT(mu, Multi, "B.b", &mu.b);
+  AT(mu, Multi, "m", &mu.m);
+  AT(eb, Ebo, "Empty", static_cast<Empty *>(&eb));
+  AT(eb, Ebo, "x", &eb.x);
+  AT(e2, Ebo2, "Empty", static_cast<Empty *>(&e2));
+  AT(e2, Ebo2, "A", static_cast<A *>(&e2));
+  AT(e2, Ebo2, "A.a", &e2.a);
+  AT(e2, Ebo2, "y", &e2.y);
+  AT(ne, Nested, "Derived", static_cast<Derived *>(&ne));
+  AT(ne, Nested, "Derived.Base", static_cast<Base *>(&ne));
+  AT(ne, Nested, "Derived.Base.b0", &ne.b0);
+  AT(ne, Nested, "Derived.Base.b1", &ne.b1);
+  AT(ne, Nested, "Derived.d", &ne.d);
+  AT(ne, Nested, "Derived.e", &ne.e);
+  AT(ne, Nested, "n", &ne.n);
+  AT(di, Diamond, "L", static_cast<L *>(&di));
+  AT(di, Diamond, "L.l", &di.l);
+  AT(di, Diamond, "R", static_cast<R *>(&di));
+  AT(di, Diamond, "R.r", &di.r);
+  AT(di, Diamond, "z", &di.z);
+  return 0;
+}
+"#;
+        for (cc, flags) in cxx_runs(&[
+            &["-gdwarf-4"],
+            &["-gdwarf-5"],
+            &["-gdwarf-4", "-fdebug-types-section"],
+        ]) {
+            let tag = format!("{cc}{}", flags.join(""));
+            let dir = crate::review::test_support::scratch(&format!("698-bases-{tag}"));
+            fs::write(dir.join("b.cpp"), src).unwrap();
+            let mut args = vec!["-O0", "-g"];
+            args.extend(flags);
+            args.extend(["b.cpp", "-o", "b"]);
+            compile(&dir, cc, &args);
+            let path = dir.join("b");
+            let out = std::process::Command::new(&path).output().unwrap();
+            assert!(out.status.success(), "{tag}");
+            let path = path.to_str().unwrap();
+            let printed = String::from_utf8(out.stdout).unwrap();
+            // gcc names the vptr `_vptr.C`, clang `_vptr$C`.
+            let vptr = if cc == "g++" { "_vptr." } else { "_vptr$" };
+            let mut checked = 0;
+            for line in printed.lines() {
+                let mut words = line.split(' ');
+                let (ty, name, at) = (words.next().unwrap(), words.next().unwrap(), words.next());
+                let name = name.replace("_vptr.", vptr);
+                let name = name.as_str();
+                let at: u64 = at.unwrap().parse().unwrap();
+                let (_, _, members) = type_layout(path, ty, 2).unwrap();
+                let m = members.iter().find(|m| m.name == name);
+                let m = m.unwrap_or_else(|| panic!("{tag}: no {ty} {name} in {members:?}"));
+                assert_eq!(m.offset, Some(at), "{tag}: {ty} {name}");
+                let last = name.rsplit('.').next().unwrap();
+                // Bases are the capitalised names; the vptr is a member.
+                let base = !name.contains("_vptr") && last.starts_with(char::is_uppercase);
+                assert_eq!(m.base.is_some(), base, "{tag}: {ty} {name}");
+                if base {
+                    assert_eq!(m.base, Some(BaseKind::Direct), "{tag}: {ty} {name}");
+                    let ty_name = m.type_name.trim_start_matches("struct ");
+                    assert_eq!(ty_name, last, "{tag}: {ty} {name}");
+                }
+                checked += 1;
+            }
+            assert_eq!(checked, 29, "{tag}: {printed}");
+            // The vptr is the base's own (artificial) member, a pointer.
+            let (_, size, members) = type_layout(path, "Derived", 1).unwrap();
+            assert_eq!(size, Some(32), "{tag}");
+            let own = format!("Base.{vptr}Base");
+            let own = members.iter().find(|m| m.name == own).unwrap();
+            assert_eq!(
+                (own.offset, own.kind),
+                (Some(0), Some(ScalarKind::Pointer)),
+                "{tag}"
+            );
+            // Depth 0 lists the base as one entry covering its bytes, in DIE order.
+            let (_, _, members) = type_layout(path, "Multi", 0).unwrap();
+            let names: Vec<_> = members.iter().map(|m| m.name.as_str()).collect();
+            assert_eq!(names, ["A", "B", "m"], "{tag}");
+            let sizes: Vec<_> = members.iter().map(|m| m.size).collect();
+            assert_eq!(sizes, [Some(4), Some(8), Some(1)], "{tag}");
+            // Virtual bases: no offset, wherever they are listed, nor for their members.
+            let (_, _, members) = type_layout(path, "L", 1).unwrap();
+            let v = members.iter().find(|m| m.name == "V").unwrap();
+            assert_eq!((v.offset, v.base), (None, Some(BaseKind::Virtual)), "{tag}");
+            assert_eq!(v.size, Some(4), "{tag}");
+            let vv = members.iter().find(|m| m.name == "V.v").unwrap();
+            assert_eq!(vv.offset, None, "{tag}");
+            let own = format!("{vptr}L");
+            assert!(members.iter().any(|m| m.name == own), "{tag}: {members:?}");
+            let (_, _, members) = type_layout(path, "Diamond", 1).unwrap();
+            let v = members.iter().find(|m| m.name == "L.V").unwrap();
+            assert_eq!((v.offset, v.base), (None, Some(BaseKind::Virtual)), "{tag}");
+        }
+    }
+
+    /// Needs g++ (clang++ too when installed). A C++ `class` has a layout, by name and as a
+    /// member expanded one level, at DWARF 4 and 5; its static data member (a declared
+    /// `DW_TAG_member` at gcc's DWARF 4 and clang 14's 4 and 5) and member function take
+    /// no place in it (#673, #698).
     #[test]
     fn cpp_classes_have_a_layout() {
         let src = "class Pt { public: int x; static int count; long y; \
@@ -4552,10 +4695,11 @@ int main() {
                    int Pt::count;\n\
                    struct Holder { char tag; Pt p; } g_h;\n\
                    int main() { return g_h.p.sum(); }\n";
-        for version in ["-gdwarf-4", "-gdwarf-5"] {
-            let dir = crate::review::test_support::scratch(&format!("673-class{version}"));
+        for (cc, flags) in cxx_runs(&[&["-gdwarf-4"], &["-gdwarf-5"]]) {
+            let version = format!("{cc} {}", flags[0]);
+            let dir = crate::review::test_support::scratch(&format!("673-class-{cc}{}", flags[0]));
             fs::write(dir.join("c.cpp"), src).unwrap();
-            compile(&dir, "g++", &["-O0", "-g", version, "c.cpp", "-o", "c"]);
+            compile(&dir, cc, &["-O0", "-g", flags[0], "c.cpp", "-o", "c"]);
             let path = dir.join("c");
             let path = path.to_str().unwrap();
             let placed = |members: Vec<Member>| -> Vec<(String, Option<u64>)> {
@@ -4844,11 +4988,15 @@ int main() {
 /// One struct/union member from DWARF.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Member {
+    /// The member's name; for a base class subobject, its class's type name. Members of an
+    /// expanded member or base follow it after a dot (`hdr.len`, `Base.b0`).
     pub name: String,
     /// Bytes from the start of the outermost struct; `None` when DWARF placed the member
     /// with a location expression Petard does not evaluate (a bitfield's
-    /// `DW_AT_data_bit_offset` still places it), or a member that is not a bitfield at a
-    /// `DW_AT_data_bit_offset` that is not a whole byte.
+    /// `DW_AT_data_bit_offset` still places it), a member that is not a bitfield at a
+    /// `DW_AT_data_bit_offset` that is not a whole byte, a virtual base (its offset is
+    /// read from the vtable at runtime), or any member of an enclosing member or base
+    /// whose own offset is `None`.
     pub offset: Option<u64>,
     pub size: Option<u64>,
     pub type_name: String,
@@ -4859,6 +5007,18 @@ pub struct Member {
     /// How the bytes read as a scalar, from the base type's DW_AT_encoding (typedefs,
     /// const/volatile and enums followed); `None` for aggregates and arrays.
     pub kind: Option<ScalarKind>,
+    /// `Some` for a C++ base class subobject (`DW_TAG_inheritance`, #698).
+    pub base: Option<BaseKind>,
+}
+
+/// How a base class subobject is inherited.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BaseKind {
+    /// At a fixed offset (`DW_AT_data_member_location`).
+    Direct,
+    /// `virtual`: where it sits depends on the most derived object, so its offset is read
+    /// from the vtable at runtime and Petard gives none.
+    Virtual,
 }
 
 /// How a scalar member's bytes are shown.
@@ -5158,11 +5318,25 @@ fn collect_members<'a>(
     while let Some(child) = children.next()? {
         let m = child.entry();
         // A C++ static data member (DWARF 4 writes it as a declared member) has no place
-        // in the layout.
-        if m.tag() != gimli::DW_TAG_member || m.attr_value(gimli::DW_AT_declaration).is_some() {
-            continue;
-        }
-        let location = member_location(m, unit.encoding());
+        // in the layout. A base class (`DW_TAG_inheritance`) is a subobject named by its
+        // class (#698); a virtual one has no fixed offset: gcc and clang place it with a
+        // location expression that reads the vtable.
+        let base_kind = match m.tag() {
+            gimli::DW_TAG_member if m.attr_value(gimli::DW_AT_declaration).is_none() => None,
+            gimli::DW_TAG_inheritance => Some(match m.attr_value(gimli::DW_AT_virtuality) {
+                None => BaseKind::Direct,
+                Some(gimli::AttributeValue::Virtuality(v)) if v == gimli::DW_VIRTUALITY_none => {
+                    BaseKind::Direct
+                }
+                Some(v) if v.udata_value() == Some(0) => BaseKind::Direct,
+                Some(_) => BaseKind::Virtual,
+            }),
+            _ => continue,
+        };
+        let location = match base_kind {
+            Some(BaseKind::Virtual) => None,
+            _ => member_location(m, unit.encoding()),
+        };
         let type_ref = m
             .attr_value(gimli::DW_AT_type)
             .and_then(|v| resolve_ref(dwarf, unit, v));
@@ -5174,7 +5348,16 @@ fn collect_members<'a>(
             }
             None => ("?".to_string(), None, None),
         };
-        let own = die_name(dwarf, unit, m);
+        let own = match base_kind {
+            // `Base`, not the type's C-style `struct Base`.
+            Some(_) => Some(
+                type_name
+                    .strip_prefix("struct ")
+                    .unwrap_or(&type_name)
+                    .to_string(),
+            ),
+            None => die_name(dwarf, unit, m),
+        };
         let bit_size = m
             .attr_value(gimli::DW_AT_bit_size)
             .and_then(|v| v.udata_value());
@@ -5210,6 +5393,7 @@ fn collect_members<'a>(
             bit_size,
             bit_offset: bit_offset.zip(base).map(|(b, base)| b + base * 8),
             kind,
+            base: base_kind,
         });
         if let (Some((u, inner)), true) = (nested, depth > 0) {
             collect_members(dwarf, u, inner, &format!("{name}."), at, depth - 1, out)?;

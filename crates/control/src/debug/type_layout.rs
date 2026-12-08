@@ -47,6 +47,13 @@ impl DebugSession {
                     v["bit_size"] = serde_json::json!(bits);
                     v["bit_offset"] = serde_json::json!(m.bit_offset);
                 }
+                // A C++ base class subobject, named by its class (#698).
+                if let Some(how) = m.base {
+                    v["base"] = serde_json::json!(true);
+                    if how == crate::symbols::BaseKind::Virtual {
+                        v["virtual"] = serde_json::json!(true);
+                    }
+                }
                 if let (Some(base), Some(offset)) = (addr, m.offset) {
                     let at = base.wrapping_add(offset);
                     v["addr"] = serde_json::json!(at);
@@ -310,13 +317,20 @@ impl NameFilter {
 /// `bits a..b of the struct (bytes c..d, type size n)` for bitfields in place of `[n]`
 /// (`N bits at an unknown position (type size n)` when the bits cannot be placed);
 /// address and value appear only when an instance was given. An unknown offset is `+?`.
+/// A C++ base class reads `+0x0 Base: base struct Base [24]` (`virtual base` for a
+/// virtual one, at `+?`).
 fn member_line(m: &Value) -> String {
     let mut s = match m["offset"].as_u64() {
         Some(offset) => format!("+0x{offset:x}"),
         None => "+?".to_string(),
     };
+    let base = match (m["base"].as_bool(), m["virtual"].as_bool()) {
+        (Some(true), Some(true)) => "virtual base ",
+        (Some(true), _) => "base ",
+        _ => "",
+    };
     s.push_str(&format!(
-        " {}: {}",
+        " {}: {base}{}",
         m["name"].as_str().unwrap_or("?"),
         m["type"].as_str().unwrap_or("?"),
     ));
@@ -463,6 +477,20 @@ mod typed_value_tests {
                 "name": "a", "type": "long", "offset": 8, "size": 8,
             })),
             "+0x8 a: long [8]"
+        );
+        // A base class subobject is named by its class; a virtual one has no offset.
+        assert_eq!(
+            member_line(&serde_json::json!({
+                "name": "Base", "type": "struct Base", "offset": 0, "size": 24, "base": true,
+            })),
+            "+0x0 Base: base struct Base [24]"
+        );
+        assert_eq!(
+            member_line(&serde_json::json!({
+                "name": "V", "type": "V", "offset": null, "size": 4, "base": true,
+                "virtual": true,
+            })),
+            "+? V: virtual base V [4]"
         );
     }
 }
