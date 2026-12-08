@@ -1042,10 +1042,12 @@ pub(crate) fn in_other_cargo_workspace(project_root: &Path, cwd: &Path) -> bool 
     if cwd == root || !cwd.starts_with(&root) {
         return false;
     }
+    // `exists`, as cargo's `find_root_manifest_for_wd`: a directory named `Cargo.toml` is
+    // the manifest cargo then fails to read.
     let Some(package) = cwd
         .ancestors()
         .take_while(|d| *d != root)
-        .find(|d| d.join("Cargo.toml").is_file())
+        .find(|d| d.join("Cargo.toml").exists())
     else {
         return false;
     };
@@ -1056,56 +1058,142 @@ pub(crate) fn in_other_cargo_workspace(project_root: &Path, cwd: &Path) -> bool 
 /// outside the project: a `package.workspace` pointer out of it, or no `workspace` table in
 /// the project's manifest and one in a directory above it that does not exclude the
 /// project. Cargo would read that manifest and build in its workspace; the structured build
-/// and test tools look no further than the project. A manifest cargo itself refuses is left
-/// to cargo, whose error names it.
+/// and test tools look no further than the project. A `package.workspace` pointer to a
+/// directory without a manifest is refused as dangling. Any other manifest cargo itself
+/// refuses is left to cargo, whose error names it.
 fn ensure_cargo_workspace_in_project(project_root: &Path) -> Result<()> {
     let Ok(root) = project_root.canonicalize() else {
         return Ok(());
     };
     match cargo_workspace_root(&root) {
         Ok(ws) if !ws.starts_with(&root) => bail!(
-            "cargo would use the workspace at {}, outside the project root {}; Petard builds \
-             and tests only cargo workspaces inside the project. Add an empty `[workspace]` \
-             table to the project's Cargo.toml (and drop any `package.workspace` key) to make \
-             the project its own workspace root",
-            ws.join("Cargo.toml").display(),
-            root.display()
+            "cargo would use the workspace at {manifest}, outside the project root {root}; \
+             Petard builds and tests only cargo workspaces inside the project. If the project \
+             is a member crate of that workspace, open the workspace root {ws} as the Petard \
+             project instead. If it should build on its own, add an empty `[workspace]` table \
+             to the project's Cargo.toml (and drop any `package.workspace` key) to make it its \
+             own workspace root; do not commit that to a crate the workspace lists as a \
+             member, as it breaks that workspace",
+            manifest = ws.join("Cargo.toml").display(),
+            root = root.display(),
+            ws = ws.display(),
+        ),
+        Err(WorkspaceLookupError::Dangling { pointer, root: ws }) => bail!(
+            "the `package.workspace` key in {} is dangling: it points to {}, which has no \
+             Cargo.toml, so cargo cannot load the workspace. Fix the path to name the \
+             workspace root, or drop the key and add an empty `[workspace]` table to make the \
+             project its own workspace root",
+            pointer.display(),
+            ws.display()
         ),
         _ => Ok(()),
     }
 }
 
+/// Why cargo's workspace lookup fails: cargo refuses to load a manifest it reads on the
+/// way, and stops with an error rather than looking further up.
+#[derive(Debug, PartialEq)]
+enum WorkspaceLookupError {
+    /// A manifest cargo cannot read or parse, or one it rejects outright.
+    Manifest { manifest: PathBuf, message: String },
+    /// A `package.workspace` key in `pointer` names a `root` directory without a manifest.
+    Dangling { pointer: PathBuf, root: PathBuf },
+}
+
+impl WorkspaceLookupError {
+    fn manifest(manifest: &Path, message: impl std::fmt::Display) -> Self {
+        Self::Manifest {
+            manifest: manifest.to_path_buf(),
+            message: message.to_string(),
+        }
+    }
+
+    /// The manifest cargo's own error names: the one it failed to load.
+    #[cfg(test)]
+    fn failed_manifest(&self) -> PathBuf {
+        match self {
+            Self::Manifest { manifest, .. } => manifest.clone(),
+            Self::Dangling { root, .. } => root.join("Cargo.toml"),
+        }
+    }
+}
+
+impl std::fmt::Display for WorkspaceLookupError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Manifest { message, .. } => f.write_str(message),
+            Self::Dangling { pointer, root } => write!(
+                f,
+                "failed to read `{}`: the `package.workspace` key in `{}` points to a \
+                 directory without a manifest",
+                root.join("Cargo.toml").display(),
+                pointer.display()
+            ),
+        }
+    }
+}
+
 /// The workspace root cargo picks for the package whose manifest is in `package`, as
 /// cargo's `Workspace::find_root` does: the first manifest, from the package's own up
-/// through every ancestor directory to the filesystem root, that either has a `workspace`
-/// table that does not exclude the package (the package's own table always makes it a
-/// root) or has a `package.workspace` key, whose path is the root, taken as given. The
-/// package is its own root when none does.
+/// through its ancestor directories, that either has a `workspace` table that does not
+/// exclude the package (the package's own table always makes it a root) or has a
+/// `package.workspace` key, whose path is the root, taken as given. The package is its own
+/// root when none does.
+///
+/// Like cargo's `find_root_iter`, the walk stops before a `target/package` directory (where
+/// `cargo package` unpacks a crate to verify it on its own) and so never looks above one;
+/// it does not model the stop at CARGO_HOME, which is never an ancestor of a project.
 ///
 /// `package` should be canonical: cargo walks up from its physical current directory, so
 /// a package reached through a symlinked directory is seen at its target, and `exclude`
 /// paths are matched against that. A pointer's root is canonicalised here, where cargo
-/// keeps the lexical path; both name the same directory. Err is cargo's error for a
-/// manifest on the way that it refuses to load.
-fn cargo_workspace_root(package: &Path) -> std::result::Result<PathBuf, String> {
-    for dir in package.ancestors() {
-        if !dir.join("Cargo.toml").is_file() {
+/// keeps the lexical path; both name the same directory. Err is cargo's error: a manifest
+/// on the way, or the one a pointer names, that cargo cannot load (it stops the walk there
+/// rather than looking further up), or a pointer to a directory without one.
+fn cargo_workspace_root(package: &Path) -> std::result::Result<PathBuf, WorkspaceLookupError> {
+    let above = package
+        .ancestors()
+        .skip(1)
+        .take_while(|dir| !dir.ends_with("target/package"));
+    for dir in std::iter::once(package).chain(above) {
+        // `exists`, as cargo: a directory named `Cargo.toml` is a manifest it fails to read.
+        if !dir.join("Cargo.toml").exists() {
             continue;
         }
         match CargoWorkspace::read(dir)? {
-            Some(WorkspaceConfig::Root(ws)) if dir == package || !ws.excludes(package) => {
+            WorkspaceConfig::Root(ws) if dir == package || !ws.excludes(package) => {
                 return Ok(dir.to_path_buf());
             }
-            Some(WorkspaceConfig::Pointer(link)) => {
-                // Cargo's `read_root_pointer`: joined to the manifest's directory and
-                // normalised lexically, so `..` drops the component before it.
-                let ws = normalize_path(&dir.join(link));
-                return Ok(ws.canonicalize().unwrap_or(ws));
-            }
+            WorkspaceConfig::Pointer(link) => return pointer_root(dir, &link),
             _ => {}
         }
     }
     Ok(package.to_path_buf())
+}
+
+/// The root a `package.workspace` pointer in `dir`'s manifest names. Cargo's
+/// `read_root_pointer` joins it to the manifest's directory and normalises it lexically, so
+/// `..` drops the component before it; cargo then loads that manifest, which must be a
+/// workspace root.
+fn pointer_root(dir: &Path, link: &str) -> std::result::Result<PathBuf, WorkspaceLookupError> {
+    let ws = normalize_path(&dir.join(link));
+    let manifest = ws.join("Cargo.toml");
+    if !manifest.exists() {
+        return Err(WorkspaceLookupError::Dangling {
+            pointer: dir.join("Cargo.toml"),
+            root: ws,
+        });
+    }
+    match CargoWorkspace::read(&ws)? {
+        WorkspaceConfig::Root(_) => Ok(ws.canonicalize().unwrap_or(ws)),
+        _ => Err(WorkspaceLookupError::manifest(
+            &manifest,
+            format!(
+                "root of a workspace inferred but wasn't a root: {}",
+                manifest.display()
+            ),
+        )),
+    }
 }
 
 /// Cargo's `paths::normalize_path`: drops `.` components and resolves `..` against the
@@ -1130,6 +1218,8 @@ enum WorkspaceConfig {
     Root(CargoWorkspace),
     /// `package.workspace`: the path to the root, relative to the manifest's directory.
     Pointer(String),
+    /// A package with neither: a member of whatever root the lookup finds above it.
+    Member,
 }
 
 /// The `workspace` table of the cargo manifest in `dir`, in any TOML form: a `[workspace]`
@@ -1142,48 +1232,87 @@ struct CargoWorkspace {
 }
 
 impl CargoWorkspace {
-    /// The manifest's `workspace` table, or else its `package.workspace` pointer. None when
-    /// the manifest is missing, is not valid TOML, or has neither. A manifest with both is
-    /// an error, cargo's own, wherever it is on the lookup (cargo 1.91 fails to load it).
-    fn read(dir: &Path) -> std::result::Result<Option<WorkspaceConfig>, String> {
-        let Some(manifest) = std::fs::read_to_string(dir.join("Cargo.toml"))
-            .ok()
-            .and_then(|text| text.parse::<toml_edit::DocumentMut>().ok())
-        else {
-            return Ok(None);
+    /// The manifest's `workspace` table, or else its `package.workspace` pointer, or else
+    /// that it is a plain package. Err, cargo's own, wherever the manifest is on the lookup
+    /// (cargo 1.91 fails to load it and stops there): one that cannot be read (a directory
+    /// named `Cargo.toml` too) or is not valid TOML, one with neither a `package` nor a
+    /// `workspace` table, one whose `package`, `workspace`, pointer, `members` or `exclude`
+    /// has the wrong type, and one with both a `workspace` table and a pointer. Cargo still
+    /// accepts the old `[project]` name for `[package]`. Other checks cargo makes when it
+    /// loads a manifest (a missing `package.name`, a package without targets) are not
+    /// modelled: the lookup goes on past such a manifest.
+    fn read(dir: &Path) -> std::result::Result<WorkspaceConfig, WorkspaceLookupError> {
+        let path = dir.join("Cargo.toml");
+        let invalid = |message: String| {
+            WorkspaceLookupError::manifest(
+                &path,
+                format!(
+                    "failed to parse manifest at `{}`: {message}",
+                    path.display()
+                ),
+            )
         };
-        let pointer = manifest
-            .get("package")
-            .and_then(|p| p.as_table_like())
-            .and_then(|p| p.get("workspace"));
-        let Some(workspace) = manifest.get("workspace").and_then(|w| w.as_table_like()) else {
-            return Ok(pointer
-                .and_then(|link| link.as_str())
-                .map(|link| WorkspaceConfig::Pointer(link.to_string())));
+        let text = std::fs::read_to_string(&path).map_err(|err| {
+            WorkspaceLookupError::manifest(
+                &path,
+                format!("failed to read `{}`: {err}", path.display()),
+            )
+        })?;
+        let manifest = text
+            .parse::<toml_edit::DocumentMut>()
+            .map_err(|err| invalid(err.to_string().trim_end().to_string()))?;
+        let table = |key: &str| match manifest.get(key) {
+            None => Ok(None),
+            Some(item) => item
+                .as_table_like()
+                .map(Some)
+                .ok_or_else(|| invalid(format!("`{key}` is not a table"))),
         };
-        if pointer.is_some() {
-            return Err(format!(
-                "failed to parse manifest at `{}`: cannot configure both `package.workspace` \
-                 and `[workspace]`, only one can be specified",
-                dir.join("Cargo.toml").display()
-            ));
-        }
-        let strings = |key: &str| -> Vec<String> {
-            workspace
-                .get(key)
-                .and_then(toml_edit::Item::as_array)
-                .map(|list| {
+        let package = match table("package")? {
+            Some(package) => Some(package),
+            None => table("project")?,
+        };
+        let workspace = table("workspace")?;
+        let pointer = match package.and_then(|p| p.get("workspace")) {
+            None => None,
+            Some(link) => Some(
+                link.as_str()
+                    .ok_or_else(|| invalid("`package.workspace` is not a string".to_string()))?,
+            ),
+        };
+        let workspace = match (workspace, pointer) {
+            (Some(_), Some(_)) => {
+                return Err(invalid(
+                    "cannot configure both `package.workspace` and `[workspace]`, only one \
+                     can be specified"
+                        .to_string(),
+                ))
+            }
+            (None, Some(link)) => return Ok(WorkspaceConfig::Pointer(link.to_string())),
+            (None, None) if package.is_some() => return Ok(WorkspaceConfig::Member),
+            (None, None) => {
+                return Err(invalid(
+                    "manifest is missing either a `[package]` or a `[workspace]`".to_string(),
+                ))
+            }
+            (Some(workspace), None) => workspace,
+        };
+        let strings = |key: &str| match workspace.get(key) {
+            None => Ok(Vec::new()),
+            Some(item) => item
+                .as_array()
+                .and_then(|list| {
                     list.iter()
-                        .filter_map(|v| v.as_str().map(str::to_string))
-                        .collect()
+                        .map(|v| v.as_str().map(str::to_string))
+                        .collect::<Option<Vec<_>>>()
                 })
-                .unwrap_or_default()
+                .ok_or_else(|| invalid(format!("`workspace.{key}` is not a list of strings"))),
         };
-        Ok(Some(WorkspaceConfig::Root(Self {
+        Ok(WorkspaceConfig::Root(Self {
             dir: dir.to_path_buf(),
-            members: strings("members"),
-            exclude: strings("exclude"),
-        })))
+            members: strings("members")?,
+            exclude: strings("exclude")?,
+        }))
     }
 
     /// Cargo's `is_excluded`: a package whose manifest is under an `exclude` path is not a
@@ -1684,9 +1813,10 @@ mod tests {
         );
         write("Cargo.toml", "[workspace]\n");
         assert!(!other("crates/x"));
-        // A manifest that is not valid TOML has no workspace.
+        // #706: cargo refuses a manifest that is not valid TOML and stops there; nothing
+        // builds, so the cwd counts as the project's own.
         write("Cargo.toml", "[workspace\n");
-        assert!(other("crates/x"));
+        assert!(!other("crates/x"));
         let _ = fs::remove_dir_all(&root);
     }
 
@@ -1854,19 +1984,23 @@ mod tests {
         }
         /// Petard's root for a cargo command in `cwd`: the nearest package from the physical
         /// `cwd` up, as cargo finds it.
-        fn root_from(&self, cwd: &str) -> std::result::Result<PathBuf, String> {
+        fn root_from(&self, cwd: &str) -> std::result::Result<PathBuf, WorkspaceLookupError> {
             let cwd = self.path(cwd).canonicalize().unwrap();
             let package = cwd
                 .ancestors()
-                .find(|d| d.join("Cargo.toml").is_file())
+                .find(|d| d.join("Cargo.toml").exists())
                 .unwrap();
             cargo_workspace_root(package)
         }
         /// What `cargo metadata --no-deps` in `cwd` says: its `workspace_root`, or the
         /// workspace a "believes it's in a workspace" error names (the root cargo found,
-        /// whose member list leaves the package out), else its error. None without cargo.
-        fn cargo_root_from(&self, cwd: &str) -> Option<std::result::Result<PathBuf, String>> {
-            let out = std::process::Command::new("cargo")
+        /// whose member list leaves the package out), else its error.
+        ///
+        /// #706: the cargo that runs these tests is the one compared against; if it cannot
+        /// be started the test fails rather than skipping the comparison unseen.
+        fn cargo_root_from(&self, cwd: &str) -> std::result::Result<PathBuf, String> {
+            let cargo = std::env::var_os("CARGO").unwrap_or_else(|| env!("CARGO").into());
+            let out = std::process::Command::new(&cargo)
                 .args([
                     "metadata",
                     "--format-version",
@@ -1877,14 +2011,20 @@ mod tests {
                 .current_dir(self.path(cwd))
                 .env_remove("CARGO_TARGET_DIR")
                 .output()
-                .ok()?;
+                .unwrap_or_else(|err| {
+                    panic!(
+                        "{cwd}: `{} metadata` did not start ({err}); the Petard vs cargo \
+                         comparison needs cargo",
+                        cargo.to_string_lossy()
+                    )
+                });
             let canonical = |p: &str| {
                 let p = PathBuf::from(p);
                 p.canonicalize().unwrap_or(p)
             };
             if out.status.success() {
                 let meta: Value = serde_json::from_slice(&out.stdout).unwrap();
-                return Some(Ok(canonical(meta["workspace_root"].as_str().unwrap())));
+                return Ok(canonical(meta["workspace_root"].as_str().unwrap()));
             }
             let stderr = String::from_utf8_lossy(&out.stderr).to_string();
             if stderr.contains("believes it's in a workspace when it's not") {
@@ -1893,23 +2033,36 @@ mod tests {
                     .find_map(|l| l.trim().strip_prefix("workspace:"))
                     .unwrap()
                     .trim();
-                return Some(Ok(canonical(manifest.trim_end_matches("/Cargo.toml"))));
+                return Ok(canonical(manifest.trim_end_matches("/Cargo.toml")));
             }
-            Some(Err(stderr))
+            Err(stderr)
         }
-        /// Petard's root for `cwd` matches cargo's (when cargo is installed); returns it.
-        fn root_matches_cargo(&self, cwd: &str) -> std::result::Result<PathBuf, String> {
+        /// Petard's root for `cwd` matches cargo's; returns it. When both fail, cargo's
+        /// error names the manifest Petard's does: absolutely, or in a TOML diagnostic
+        /// relative to `cwd` (`Cargo.toml`, `../Cargo.toml`, ...).
+        fn root_matches_cargo(
+            &self,
+            cwd: &str,
+        ) -> std::result::Result<PathBuf, WorkspaceLookupError> {
             let ours = self.root_from(cwd);
-            if let Some(theirs) = self.cargo_root_from(cwd) {
-                match (&ours, &theirs) {
-                    (Ok(a), Ok(b)) => assert_eq!(a, b, "{cwd}: Petard vs cargo"),
-                    (Err(a), Err(b)) => assert!(
-                        b.contains("cannot configure both `package.workspace` and `[workspace]`")
-                            && a.contains("cannot configure both"),
-                        "{cwd}: Petard {a:?} vs cargo {b:?}"
-                    ),
-                    _ => panic!("{cwd}: Petard {ours:?} vs cargo {theirs:?}"),
+            let theirs = self.cargo_root_from(cwd);
+            match (&ours, &theirs) {
+                (Ok(a), Ok(b)) => assert_eq!(a, b, "{cwd}: Petard vs cargo"),
+                (Err(a), Err(b)) => {
+                    let manifest = a.failed_manifest();
+                    let here = self.path(cwd).canonicalize().unwrap();
+                    let relative = manifest.parent().and_then(|dir| {
+                        let up = here.strip_prefix(dir).ok()?.components().count();
+                        Some(format!(" --> {}Cargo.toml:", "../".repeat(up)))
+                    });
+                    assert!(
+                        b.contains(&format!("`{}`", manifest.display()))
+                            || b.contains(&format!(": {}\n", manifest.display()))
+                            || relative.is_some_and(|r| b.contains(&r)),
+                        "{cwd}: Petard {a} vs cargo {b:?}"
+                    );
                 }
+                _ => panic!("{cwd}: Petard {ours:?} vs cargo {theirs:?}"),
             }
             ours
         }
@@ -1968,7 +2121,11 @@ mod tests {
             assert!(
                 msg.contains(&t.path("Cargo.toml").display().to_string())
                     && msg.contains("outside the project root")
-                    && msg.contains("Add an empty `[workspace]` table"),
+                    && msg.contains(&format!(
+                        "open the workspace root {} as the Petard project",
+                        t.path("").display()
+                    ))
+                    && msg.contains("add an empty `[workspace]` table"),
                 "{msg}"
             );
         };
@@ -2072,8 +2229,8 @@ mod tests {
         let t = Tree::new();
         let proj = t.path("proj");
         let other = |rel: &str| in_other_cargo_workspace(&proj, &proj.join(rel));
-        let both = |r: std::result::Result<PathBuf, String>, manifest: &str| {
-            let err = r.unwrap_err();
+        let both = |r: std::result::Result<PathBuf, WorkspaceLookupError>, manifest: &str| {
+            let err = r.unwrap_err().to_string();
             assert!(
                 err.contains(&format!("`{}`", t.path(manifest).display()))
                     && err.contains("cannot configure both `package.workspace` and `[workspace]`"),
@@ -2116,6 +2273,221 @@ mod tests {
         t.package("proj/tools/t", "t", "");
         assert_eq!(t.root_matches_cargo("proj/tools/t"), Ok(proj.join("tools")));
         assert!(other("tools/t"));
+    }
+
+    /// #706: a `package.workspace` pointer to a directory without a manifest is refused as
+    /// dangling, not as a workspace at a manifest that does not exist; cargo fails to read
+    /// that manifest.
+    #[tokio::test]
+    async fn cargo_workspace_dangling_pointer_is_named() {
+        let t = Tree::new();
+        let proj = t.path("proj");
+        let dangling = |err: anyhow::Error, target: &str| {
+            let msg = err.to_string();
+            assert!(
+                msg.contains(&format!(
+                    "the `package.workspace` key in {} is dangling: it points to {},",
+                    proj.join("Cargo.toml").display(),
+                    t.path(target).display()
+                )) && !msg.contains("cargo would use the workspace"),
+                "{msg}"
+            );
+        };
+        // Out of the project, to a directory without a manifest.
+        t.package("proj", "root", "workspace = \"..\"\n");
+        assert_eq!(
+            t.root_matches_cargo("proj"),
+            Err(WorkspaceLookupError::Dangling {
+                pointer: proj.join("Cargo.toml"),
+                root: t.path(""),
+            })
+        );
+        dangling(ensure_cargo_workspace_in_project(&proj).unwrap_err(), "");
+        dangling(
+            exec_test(&proj, ToolchainProfile::RustStable, &json!({}))
+                .await
+                .unwrap_err(),
+            "",
+        );
+        dangling(build_rust(&proj, &json!({})).await.unwrap_err(), "");
+        // To a directory that does not exist, and to one inside the project.
+        t.package("proj", "root", "workspace = \"../nowhere\"\n");
+        t.root_matches_cargo("proj").unwrap_err();
+        dangling(
+            ensure_cargo_workspace_in_project(&proj).unwrap_err(),
+            "nowhere",
+        );
+        fs::create_dir_all(proj.join("ws")).unwrap();
+        t.package("proj", "root", "workspace = \"ws\"\n");
+        t.root_matches_cargo("proj").unwrap_err();
+        dangling(
+            ensure_cargo_workspace_in_project(&proj).unwrap_err(),
+            "proj/ws",
+        );
+
+        // A `Cargo.toml` directory there, or a package that is no workspace root: cargo's
+        // own error names it, so it is left to cargo.
+        fs::create_dir_all(proj.join("ws/Cargo.toml")).unwrap();
+        assert_eq!(
+            t.root_matches_cargo("proj").unwrap_err().failed_manifest(),
+            proj.join("ws/Cargo.toml")
+        );
+        ensure_cargo_workspace_in_project(&proj).unwrap();
+        t.package("other", "other", "");
+        t.package("proj", "root", "workspace = \"../other\"\n");
+        assert_eq!(
+            t.root_matches_cargo("proj").unwrap_err().failed_manifest(),
+            t.path("other/Cargo.toml")
+        );
+        ensure_cargo_workspace_in_project(&proj).unwrap();
+
+        // A terminal in a nested package whose pointer dangles inside the project: nothing
+        // builds there, so it counts as the project's own.
+        t.package("proj", "root", "[workspace]\n");
+        t.package("proj/tools/t", "t", "workspace = \"../ws2\"\n");
+        t.root_matches_cargo("proj/tools/t").unwrap_err();
+        assert!(!in_other_cargo_workspace(&proj, &proj.join("tools/t")));
+    }
+
+    /// #706: cargo stops its lookup with an error at a manifest it cannot load, rather than
+    /// looking further up. The structured tools leave that to cargo (they refuse nothing
+    /// cargo would build), and a terminal there counts as the project's own.
+    #[tokio::test]
+    async fn cargo_workspace_lookup_stops_at_a_manifest_cargo_refuses() {
+        let t = Tree::new();
+        let proj = t.path("x/proj");
+        let other = |rel: &str| in_other_cargo_workspace(&proj, &proj.join(rel));
+        // A workspace two levels up that takes in the project.
+        t.manifest(
+            "",
+            "[workspace]\nmembers = [\"x/proj\", \"x/proj/tools/t\"]\n",
+        );
+        t.package("x/proj", "root", "");
+        t.package("x/proj/tools/t", "t", "");
+        assert_eq!(t.root_matches_cargo("x/proj"), Ok(t.path("")));
+        ensure_cargo_workspace_in_project(&proj).unwrap_err();
+
+        let stops_at = |manifest: &str, case: &str| {
+            for cwd in ["x/proj", "x/proj/tools/t"] {
+                let err = t.root_matches_cargo(cwd).unwrap_err();
+                assert_eq!(err.failed_manifest(), t.path(manifest), "{case}: {cwd}");
+            }
+            ensure_cargo_workspace_in_project(&proj).unwrap();
+            assert!(!other("tools/t"), "{case}");
+        };
+        for (case, text) in [
+            ("invalid TOML", "[workspace\n"),
+            ("empty", ""),
+            ("neither table", "foo = 1\n"),
+            ("package not a table", "package = 1\n"),
+            ("workspace not a table", "workspace = 1\n"),
+            (
+                "pointer not a string",
+                "[package]\nname = \"x\"\nversion = \"0.1.0\"\nworkspace = 5\n",
+            ),
+            ("members not a list", "[workspace]\nmembers = 1\n"),
+            ("exclude not strings", "[workspace]\nexclude = [1]\n"),
+        ] {
+            t.manifest("x", text);
+            stops_at("x/Cargo.toml", case);
+        }
+        // A directory named `Cargo.toml`.
+        fs::remove_file(t.path("x/Cargo.toml")).unwrap();
+        fs::create_dir_all(t.path("x/Cargo.toml")).unwrap();
+        stops_at("x/Cargo.toml", "directory");
+        fs::remove_dir(t.path("x/Cargo.toml")).unwrap();
+        // An unreadable one (not when running with the capability to read it anyway).
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            t.manifest("x", "[workspace]\nmembers = [\"proj\", \"proj/tools/t\"]\n");
+            fs::set_permissions(t.path("x/Cargo.toml"), fs::Permissions::from_mode(0o000)).unwrap();
+            if fs::read(t.path("x/Cargo.toml")).is_err() {
+                stops_at("x/Cargo.toml", "mode 000");
+            } else {
+                eprintln!("skip: mode 000 Cargo.toml is readable here (running as root?)");
+            }
+            fs::set_permissions(t.path("x/Cargo.toml"), fs::Permissions::from_mode(0o644)).unwrap();
+            fs::remove_file(t.path("x/Cargo.toml")).unwrap();
+        }
+        // The project's own manifest: left to cargo too.
+        t.manifest("x/proj", "[package\n");
+        t.root_matches_cargo("x/proj").unwrap_err();
+        ensure_cargo_workspace_in_project(&proj).unwrap();
+
+        // A broken manifest above a root the lookup already found is never read.
+        t.package("x/proj", "root", "[workspace]\nmembers = [\"tools/t\"]\n");
+        t.manifest("x", "[workspace\n");
+        assert_eq!(t.root_matches_cargo("x/proj"), Ok(proj.clone()));
+        assert_eq!(t.root_matches_cargo("x/proj/tools/t"), Ok(proj.clone()));
+        ensure_cargo_workspace_in_project(&proj).unwrap();
+        assert!(!other("tools/t"));
+
+        // Between a nested package and a nested workspace in the project: the lookup used
+        // to skip it and find that workspace, leaving the terminal unpinned.
+        t.package("x/proj", "root", "[workspace]\n");
+        t.manifest("x/proj/a", "[workspace]\nmembers = [\"b/t\"]\n");
+        t.manifest("x/proj/a/b", "[workspace\n");
+        t.package("x/proj/a/b/t", "bt", "");
+        let err = t.root_matches_cargo("x/proj/a/b/t").unwrap_err();
+        assert_eq!(err.failed_manifest(), t.path("x/proj/a/b/Cargo.toml"));
+        assert!(!other("a/b/t"));
+        t.manifest(
+            "x/proj/a/b",
+            "[package]\nname = \"b\"\nversion = \"0.1.0\"\n",
+        );
+        assert!(other("a/b/t"));
+
+        // The old `[project]` name for `[package]` is still read, pointer and all.
+        t.package("x/proj/a/b", "b", "");
+        t.manifest(
+            "x/proj/a/b",
+            "[project]\nname = \"b\"\nversion = \"0.1.0\"\nworkspace = \"../..\"\n",
+        );
+        assert_eq!(t.root_matches_cargo("x/proj/a/b/t"), Ok(proj.clone()));
+        assert!(!other("a/b/t"));
+    }
+
+    /// #706: cargo's lookup stops before a `target/package` directory, where `cargo package`
+    /// verifies a crate on its own: a project opened there is its own root, not a member of
+    /// the source workspace above it.
+    #[tokio::test]
+    async fn cargo_workspace_lookup_stops_at_target_package() {
+        let t = Tree::new();
+        t.manifest("", "[workspace]\n");
+        let proj = t.path("target/package/foo-0.1.0");
+        t.package("target/package/foo-0.1.0", "foo", "");
+        assert_eq!(
+            t.root_matches_cargo("target/package/foo-0.1.0"),
+            Ok(proj.clone())
+        );
+        ensure_cargo_workspace_in_project(&proj).unwrap();
+        // A nested package there is its own workspace too, with its own target dir.
+        t.package("target/package/foo-0.1.0/sub/s", "s", "");
+        assert_eq!(
+            t.root_matches_cargo("target/package/foo-0.1.0/sub/s"),
+            Ok(proj.join("sub/s"))
+        );
+        assert!(in_other_cargo_workspace(&proj, &proj.join("sub/s")));
+        // A package at `target/package` itself still looks above it; one below it does not.
+        t.package("x/target/package", "pk", "");
+        assert_eq!(t.root_matches_cargo("x/target/package"), Ok(t.path("")));
+        t.package("x/target/package/sub", "sub", "");
+        assert_eq!(
+            t.root_matches_cargo("x/target/package/sub"),
+            Ok(t.path("x/target/package/sub"))
+        );
+        // Whole path components only.
+        t.package("a/target/packagex/foo", "foo2", "");
+        assert_eq!(
+            t.root_matches_cargo("a/target/packagex/foo"),
+            Ok(t.path(""))
+        );
+        t.package("a/xtarget/package/foo", "foo3", "");
+        assert_eq!(
+            t.root_matches_cargo("a/xtarget/package/foo"),
+            Ok(t.path(""))
+        );
     }
 
     #[tokio::test]
