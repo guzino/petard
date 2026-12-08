@@ -4542,120 +4542,34 @@ int main() {
             .2
     }
 
-    /// A DWARF 5 unit (`.debug_info`, `.debug_abbrev`) in byte order `endian`:
-    /// `struct S { unsigned a : 3; unsigned b : 5; unsigned n; }` (8 bytes), the
-    /// bitfields placed by `DW_AT_data_bit_offset` alone, as gcc writes them, `n` by
-    /// `DW_AT_data_member_location` 4.
-    fn dwarf5_bitfield_unit(endian: gimli::RunTimeEndian) -> (Vec<u8>, Vec<u8>) {
+    /// A DWARF `version` (4 or 5) unit (`.debug_info`, `.debug_abbrev`) in byte order
+    /// `endian`: a `tag` aggregate `T` of `size` bytes whose members, each named by one
+    /// letter and typed `unsigned`, carry the given `DW_FORM_data1` attributes.
+    fn aggregate_unit(
+        endian: gimli::RunTimeEndian,
+        version: u16,
+        tag: gimli::DwTag,
+        size: u8,
+        members: &[(u8, &[(gimli::DwAt, u8)])],
+    ) -> (Vec<u8>, Vec<u8>) {
+        let byte = |v: u16| u8::try_from(v).expect("a one-byte ULEB128");
+        // compile_unit, the aggregate (name, byte_size), base_type, then one per member.
         #[rustfmt::skip]
-        let abbrev = vec![
-            1, 0x11, 1, 0, 0,                                     // compile_unit
-            2, 0x13, 1, 0x03, 0x08, 0x0b, 0x0b, 0, 0,             // struct: name, byte_size
-            3, 0x0d, 0, 0x03, 0x08, 0x49, 0x13, 0x0d, 0x0b, 0x6b, 0x0b, 0, 0, // bitfield
-            4, 0x0d, 0, 0x03, 0x08, 0x49, 0x13, 0x38, 0x0b, 0, 0, // member at an offset
-            5, 0x24, 0, 0x03, 0x08, 0x0b, 0x0b, 0x3e, 0x0b, 0, 0, // base_type
-            0,
+        let mut abbrev = vec![
+            1, 0x11, 1, 0, 0,
+            2, byte(tag.0), 1, 0x03, 0x08, 0x0b, 0x0b, 0, 0,
+            3, 0x24, 0, 0x03, 0x08, 0x0b, 0x0b, 0x3e, 0x0b, 0, 0,
         ];
-        let big = endian == gimli::RunTimeEndian::Big;
-        let u16_bytes = |v: u16| {
-            if big {
-                v.to_be_bytes()
-            } else {
-                v.to_le_bytes()
+        for (i, (_, attrs)) in members.iter().enumerate() {
+            // member, no children: name (string), type (ref4), then the attributes.
+            let code = 4 + u8::try_from(i).unwrap();
+            abbrev.extend([code, 0x0d, 0, 0x03, 0x08, 0x49, 0x13]);
+            for (at, _) in attrs.iter() {
+                abbrev.extend([byte(at.0), 0x0b]);
             }
-        };
-        let u32_bytes = |v: u32| {
-            if big {
-                v.to_be_bytes()
-            } else {
-                v.to_le_bytes()
-            }
-        };
-        // unit_length (patched below), version 5, DW_UT_compile, address size 8, abbrev 0.
-        let mut info = vec![0u8; 4];
-        info.extend(u16_bytes(5));
-        info.extend([0x01, 8]);
-        info.extend(u32_bytes(0));
-        info.push(1);
-        info.extend([2, b'S', 0, 8]);
-        // Members refer to the base type (DW_FORM_ref4, from the unit's start): patched.
-        let mut refs = Vec::new();
-        for (name, bits, at) in [(b'a', 3u8, 0u8), (b'b', 5, 3)] {
-            info.extend([3, name, 0]);
-            refs.push(info.len());
-            info.extend([0; 4]);
-            info.extend([bits, at]);
+            abbrev.extend([0, 0]);
         }
-        info.extend([4, b'n', 0]);
-        refs.push(info.len());
-        info.extend([0; 4]);
-        info.push(4);
-        info.push(0);
-        let base = u32::try_from(info.len()).unwrap();
-        info.extend([5, b'u', 0, 4, 0x08]);
-        info.push(0);
-        for at in refs {
-            info[at..at + 4].copy_from_slice(&u32_bytes(base));
-        }
-        let len = u32::try_from(info.len() - 4).unwrap();
-        info[..4].copy_from_slice(&u32_bytes(len));
-        (info, abbrev)
-    }
-
-    /// A DWARF 5 bitfield is placed by `DW_AT_data_bit_offset` alone. On a big-endian
-    /// target, whose bit numbering is not modelled, its offset is unknown (`null`, `+?`),
-    /// not the 0 a missing `DW_AT_data_member_location` means for a union member (#640);
-    /// a plain member keeps its offset.
-    #[test]
-    fn big_endian_dwarf5_bitfield_has_no_offset() {
-        for endian in [gimli::RunTimeEndian::Little, gimli::RunTimeEndian::Big] {
-            let (info, abbrev) = dwarf5_bitfield_unit(endian);
-            let dwarf = gimli::Dwarf::load(|id| -> Result<Reader<'_>> {
-                let data: &[u8] = match id {
-                    gimli::SectionId::DebugInfo => &info,
-                    gimli::SectionId::DebugAbbrev => &abbrev,
-                    _ => &[],
-                };
-                Ok(gimli::EndianSlice::new(data, endian))
-            })
-            .unwrap();
-            let (name, size, members) = find_type_layout(&dwarf, "S", 0).unwrap().unwrap();
-            assert_eq!((name.as_str(), size), ("S", Some(8)), "{endian:?}");
-            let got: Vec<_> = members
-                .iter()
-                .map(|m| (m.name.as_str(), m.offset, m.bit_offset, m.bit_size))
-                .collect();
-            let (a, b) = if endian == gimli::RunTimeEndian::Little {
-                ((Some(0), Some(0)), (Some(0), Some(3)))
-            } else {
-                ((None, None), (None, None))
-            };
-            assert_eq!(
-                got,
-                [
-                    ("a", a.0, a.1, Some(3)),
-                    ("b", b.0, b.1, Some(5)),
-                    ("n", Some(4), None, None),
-                ],
-                "{endian:?}"
-            );
-        }
-    }
-
-    /// A DWARF `version` (4 or 5) unit in byte order `endian`:
-    /// `union U { unsigned a : 3; unsigned b : 7; int n; }` (4 bytes), as gcc 12 writes
-    /// it at either version: no member has `DW_AT_data_member_location`, the bitfields
-    /// carry `DW_AT_bit_offset` (from the storage unit's most significant bit).
-    fn union_bitfield_unit(endian: gimli::RunTimeEndian, version: u16) -> (Vec<u8>, Vec<u8>) {
-        #[rustfmt::skip]
-        let abbrev = vec![
-            1, 0x11, 1, 0, 0,                                     // compile_unit
-            2, 0x17, 1, 0x03, 0x08, 0x0b, 0x0b, 0, 0,             // union: name, byte_size
-            3, 0x0d, 0, 0x03, 0x08, 0x49, 0x13, 0x0d, 0x0b, 0x0c, 0x0b, 0, 0, // bitfield
-            4, 0x0d, 0, 0x03, 0x08, 0x49, 0x13, 0, 0,             // member, no location
-            5, 0x24, 0, 0x03, 0x08, 0x0b, 0x0b, 0x3e, 0x0b, 0, 0, // base_type
-            0,
-        ];
+        abbrev.push(0);
         let big = endian == gimli::RunTimeEndian::Big;
         let u16_bytes = |v: u16| {
             if big {
@@ -4682,24 +4596,18 @@ int main() {
             info.extend(u32_bytes(0));
             info.push(8);
         }
-        info.push(1);
-        info.extend([2, b'U', 0, 4]);
+        info.extend([1, 2, b'T', 0, size]);
         // Members refer to the base type (DW_FORM_ref4, from the unit's start): patched.
-        // Both bitfields start at the union's first bit: its least significant on a
-        // little-endian target, its most significant (DW_AT_bit_offset 0) on a big one.
         let mut refs = Vec::new();
-        for (name, bits, from_msb) in [(b'a', 3u8, 29u8), (b'b', 7, 25)] {
-            info.extend([3, name, 0]);
+        for (i, (name, attrs)) in members.iter().enumerate() {
+            info.extend([4 + u8::try_from(i).unwrap(), *name, 0]);
             refs.push(info.len());
             info.extend([0; 4]);
-            info.extend([bits, if big { 0 } else { from_msb }]);
+            info.extend(attrs.iter().map(|(_, v)| *v));
         }
-        info.extend([4, b'n', 0]);
-        refs.push(info.len());
-        info.extend([0; 4]);
         info.push(0);
         let base = u32::try_from(info.len()).unwrap();
-        info.extend([5, b'u', 0, 4, 0x08]);
+        info.extend([3, b'u', 0, 4, 0x08]);
         info.push(0);
         for at in refs {
             info[at..at + 4].copy_from_slice(&u32_bytes(base));
@@ -4709,40 +4617,146 @@ int main() {
         (info, abbrev)
     }
 
-    /// A union bitfield has no `DW_AT_data_member_location`, but its `DW_AT_bit_offset`
-    /// marks it as placed: it is at offset 0 at DWARF 4 and 5, on a big-endian target
-    /// too, where only its bit position is unknown (#652).
+    /// A member's `(name, offset, bit_offset, bit_size)`.
+    type Placed<N> = (N, Option<u64>, Option<u64>, Option<u64>);
+
+    /// Each member of `aggregate_unit`'s `T`, placed.
+    fn aggregate_layout(
+        endian: gimli::RunTimeEndian,
+        version: u16,
+        tag: gimli::DwTag,
+        size: u8,
+        members: &[(u8, &[(gimli::DwAt, u8)])],
+    ) -> Vec<Placed<String>> {
+        let (info, abbrev) = aggregate_unit(endian, version, tag, size, members);
+        let dwarf = gimli::Dwarf::load(|id| -> Result<Reader<'_>> {
+            let data: &[u8] = match id {
+                gimli::SectionId::DebugInfo => &info,
+                gimli::SectionId::DebugAbbrev => &abbrev,
+                _ => &[],
+            };
+            Ok(gimli::EndianSlice::new(data, endian))
+        })
+        .unwrap();
+        let (name, at_size, members) = find_type_layout(&dwarf, "T", 0).unwrap().unwrap();
+        assert_eq!((name.as_str(), at_size), ("T", Some(u64::from(size))));
+        members
+            .into_iter()
+            .map(|m| (m.name, m.offset, m.bit_offset, m.bit_size))
+            .collect()
+    }
+
+    fn named(rows: &[Placed<&str>]) -> Vec<Placed<String>> {
+        rows.iter()
+            .map(|&(n, o, b, s)| (n.to_string(), o, b, s))
+            .collect()
+    }
+
+    const ENDIANS: [gimli::RunTimeEndian; 2] =
+        [gimli::RunTimeEndian::Little, gimli::RunTimeEndian::Big];
+
+    /// gcc's DWARF 5 places a struct bitfield by `DW_AT_data_bit_offset` alone. DWARF
+    /// counts it in the target's bit order (DWARF 5 D.2.8), so the byte holding the first
+    /// bit is `bit / 8` on a big-endian target too: the same numbers on both (#662).
     #[test]
-    fn big_endian_union_bitfields_are_at_offset_zero() {
+    fn dwarf5_bitfields_are_placed_on_either_endianness() {
+        use gimli::{DW_AT_bit_size as BITS, DW_AT_data_bit_offset as DATA_BIT};
+        for endian in ENDIANS {
+            let got = aggregate_layout(
+                endian,
+                5,
+                gimli::DW_TAG_structure_type,
+                8,
+                &[
+                    (b'a', &[(BITS, 3), (DATA_BIT, 0)]),
+                    (b'b', &[(BITS, 5), (DATA_BIT, 11)]),
+                    (b'n', &[(gimli::DW_AT_data_member_location, 4)]),
+                ],
+            );
+            let want = named(&[
+                ("a", Some(0), Some(0), Some(3)),
+                ("b", Some(1), Some(11), Some(5)),
+                ("n", Some(4), None, None),
+            ]);
+            assert_eq!(got, want, "{endian:?}");
+        }
+    }
+
+    /// `struct T { unsigned a : 3; unsigned b : 5; unsigned n; unsigned c : 4; }` as
+    /// clang 14 writes it at DWARF 4 and 5 for x86_64, powerpc64 and s390x:
+    /// `DW_AT_bit_offset` from the top of the storage unit at `DW_AT_data_member_location`.
+    /// A big-endian target counts its bits from that top, so its positions match a
+    /// little-endian one's (#662). A struct bitfield without a location (`d`, `e`) cannot
+    /// be placed, whatever its bit attributes: offset and bits are unknown.
+    #[test]
+    fn struct_bitfields_count_from_the_storage_unit_top() {
+        use gimli::{
+            DW_AT_bit_offset as FROM_MSB, DW_AT_bit_size as BITS, DW_AT_data_member_location as AT,
+        };
         for version in [4, 5] {
-            for endian in [gimli::RunTimeEndian::Little, gimli::RunTimeEndian::Big] {
-                let (info, abbrev) = union_bitfield_unit(endian, version);
-                let dwarf = gimli::Dwarf::load(|id| -> Result<Reader<'_>> {
-                    let data: &[u8] = match id {
-                        gimli::SectionId::DebugInfo => &info,
-                        gimli::SectionId::DebugAbbrev => &abbrev,
-                        _ => &[],
-                    };
-                    Ok(gimli::EndianSlice::new(data, endian))
-                })
-                .unwrap();
-                let run = format!("DWARF {version} {endian:?}");
-                let (name, size, members) = find_type_layout(&dwarf, "U", 0).unwrap().unwrap();
-                assert_eq!((name.as_str(), size), ("U", Some(4)), "{run}");
-                let got: Vec<_> = members
-                    .iter()
-                    .map(|m| (m.name.as_str(), m.offset, m.bit_offset, m.bit_size))
-                    .collect();
-                let bit = (endian == gimli::RunTimeEndian::Little).then_some(0);
-                assert_eq!(
-                    got,
-                    [
-                        ("a", Some(0), bit, Some(3)),
-                        ("b", Some(0), bit, Some(7)),
-                        ("n", Some(0), None, None),
+            for endian in ENDIANS {
+                let le = endian == gimli::RunTimeEndian::Little;
+                let from_msb = |le_value: u8, be_value: u8| if le { le_value } else { be_value };
+                let got = aggregate_layout(
+                    endian,
+                    version,
+                    gimli::DW_TAG_structure_type,
+                    12,
+                    &[
+                        (b'a', &[(BITS, 3), (FROM_MSB, from_msb(29, 0)), (AT, 0)]),
+                        (b'b', &[(BITS, 5), (FROM_MSB, from_msb(24, 3)), (AT, 0)]),
+                        (b'n', &[(AT, 4)]),
+                        (b'c', &[(BITS, 4), (FROM_MSB, from_msb(28, 0)), (AT, 8)]),
+                        (b'd', &[(BITS, 4), (FROM_MSB, from_msb(24, 4))]),
+                        (b'e', &[(BITS, 4)]),
                     ],
-                    "{run}"
                 );
+                let want = named(&[
+                    ("a", Some(0), Some(0), Some(3)),
+                    ("b", Some(0), Some(3), Some(5)),
+                    ("n", Some(4), None, None),
+                    ("c", Some(8), Some(64), Some(4)),
+                    ("d", None, None, Some(4)),
+                    ("e", None, None, Some(4)),
+                ]);
+                assert_eq!(got, want, "DWARF {version} {endian:?}");
+            }
+        }
+    }
+
+    /// A union member without `DW_AT_data_member_location` is at offset 0 whatever bit
+    /// attributes it has (#652, #662): gcc 12's `DW_AT_bit_offset` (`a`, `b`, from the
+    /// storage unit's top: the union's first bit on either endianness), a lone
+    /// `DW_AT_data_bit_offset` (`d`), or none (`e`, whose bits are unknown).
+    #[test]
+    fn union_members_without_a_location_are_at_offset_zero() {
+        use gimli::{
+            DW_AT_bit_offset as FROM_MSB, DW_AT_bit_size as BITS, DW_AT_data_bit_offset as DATA_BIT,
+        };
+        for version in [4, 5] {
+            for endian in ENDIANS {
+                let le = endian == gimli::RunTimeEndian::Little;
+                let got = aggregate_layout(
+                    endian,
+                    version,
+                    gimli::DW_TAG_union_type,
+                    4,
+                    &[
+                        (b'a', &[(BITS, 3), (FROM_MSB, if le { 29 } else { 0 })]),
+                        (b'b', &[(BITS, 7), (FROM_MSB, if le { 25 } else { 0 })]),
+                        (b'd', &[(BITS, 4), (DATA_BIT, 0)]),
+                        (b'e', &[(BITS, 2)]),
+                        (b'n', &[]),
+                    ],
+                );
+                let want = named(&[
+                    ("a", Some(0), Some(0), Some(3)),
+                    ("b", Some(0), Some(0), Some(7)),
+                    ("d", Some(0), Some(0), Some(4)),
+                    ("e", Some(0), None, Some(2)),
+                    ("n", Some(0), None, None),
+                ]);
+                assert_eq!(got, want, "DWARF {version} {endian:?}");
             }
         }
     }
@@ -4753,11 +4767,13 @@ int main() {
 pub struct Member {
     pub name: String,
     /// Bytes from the start of the outermost struct; `None` when DWARF placed the member
-    /// with a location expression Petard does not evaluate.
+    /// with a location expression Petard does not evaluate, or a bitfield it cannot place.
     pub offset: Option<u64>,
     pub size: Option<u64>,
     pub type_name: String,
     pub bit_size: Option<u64>,
+    /// A bitfield's first bit from the start of the outermost struct, in the target's bit
+    /// order (from each byte's most significant bit on a big-endian target).
     pub bit_offset: Option<u64>,
     /// How the bytes read as a scalar, from the base type's DW_AT_encoding (typedefs,
     /// const/volatile and enums followed); `None` for aggregates and arrays.
@@ -4946,14 +4962,19 @@ fn layout_target<'a>(
 type Reader<'a> = gimli::EndianSlice<'a, gimli::RunTimeEndian>;
 
 /// `DW_AT_data_member_location` of `m` in bytes: a constant, or the block holding a lone
-/// `DW_OP_plus_uconst N` that gcc and clang write at DWARF 2 (#638). An absent location
-/// (union members, DWARF 5 bitfields) is 0; any other expression is unknown (`None`).
+/// `DW_OP_plus_uconst N` that gcc and clang write at DWARF 2 (#638); any other expression
+/// is unknown (`None`). An absent location is 0 for a union member, whatever bit
+/// attributes it has, and for a struct member that is not a bitfield (DWARF 5 5.7.6: a
+/// member at the start needs no location). A struct bitfield without one is placed by
+/// its bits alone (`None` here): gcc and clang give every other one a location (#662).
 fn member_location(
     m: &gimli::DebuggingInformationEntry<Reader<'_>>,
     encoding: gimli::Encoding,
+    in_union: bool,
 ) -> Option<u64> {
     let Some(attr) = m.attr(gimli::DW_AT_data_member_location) else {
-        return Some(0);
+        let bitfield = m.attr(gimli::DW_AT_bit_size).is_some();
+        return (in_union || !bitfield).then_some(0);
     };
     match attr.value() {
         gimli::AttributeValue::Exprloc(expr) => lone_plus_uconst(expr.0, encoding),
@@ -4970,15 +4991,17 @@ fn lone_plus_uconst(mut ops: Reader<'_>, encoding: gimli::Encoding) -> Option<u6
     }
 }
 
-/// The bit offset of a `bits`-wide bitfield member from the start of its struct (#633):
-/// `DW_AT_data_bit_offset` (DWARF 5 gcc), or the DWARF 2/3 `DW_AT_bit_offset` that gcc's
-/// DWARF 4 and clang (tuned for gdb) still write. That one counts from the most
-/// significant bit of a storage unit of `DW_AT_byte_size` bytes (else the member type's
-/// `type_size`) at `location`, so on a little-endian target the field starts
-/// `storage bits - bit_offset - bits` above the unit. It is negative for a field
-/// straddling the unit's end (packed structs), which still gives the right position.
-/// `None` when the unit's `location` is unknown, and on a big-endian target, whose bit
-/// numbering this does not model.
+/// The bit offset of a `bits`-wide bitfield member from the start of its struct (#633),
+/// in DWARF's bit order: from the least significant bit of each byte on a little-endian
+/// target, from the most significant on a big-endian one (DWARF 5 D.2.8). Byte `n / 8`
+/// holds bit `n` either way (#662). `DW_AT_data_bit_offset` (DWARF 5 gcc) is that count.
+/// The DWARF 2/3 `DW_AT_bit_offset` that gcc's DWARF 4 and clang (tuned for gdb) still
+/// write counts from the most significant bit of a storage unit of `DW_AT_byte_size`
+/// bytes (else the member type's `type_size`) at `location`: the field starts
+/// `bit_offset` bits into the unit on a big-endian target, and
+/// `storage bits - bit_offset - bits` above it on a little-endian one. That is negative
+/// for a field straddling the unit's end (packed structs), which still gives the right
+/// position. `None` when the unit's `location` is unknown.
 fn data_bit_offset(
     m: &gimli::DebuggingInformationEntry<Reader<'_>>,
     little_endian: bool,
@@ -4986,9 +5009,6 @@ fn data_bit_offset(
     type_size: Option<u64>,
     bits: u64,
 ) -> Option<u64> {
-    if !little_endian {
-        return None;
-    }
     if let Some(at) = m
         .attr_value(gimli::DW_AT_data_bit_offset)
         .and_then(|v| v.udata_value())
@@ -5015,9 +5035,12 @@ fn data_bit_offset(
         A::Data8(v) => v as i64,
         _ => return None,
     };
-    let at = i128::from(location?) * 8 + i128::from(storage) * 8
-        - i128::from(from_msb)
-        - i128::from(bits);
+    let unit = i128::from(location?) * 8;
+    let at = if little_endian {
+        unit + i128::from(storage) * 8 - i128::from(from_msb) - i128::from(bits)
+    } else {
+        unit + i128::from(from_msb)
+    };
     u64::try_from(at).ok()
 }
 
@@ -5038,13 +5061,14 @@ fn collect_members<'a>(
     let little_endian = dwarf.debug_info.reader().endian() == gimli::RunTimeEndian::Little;
     let mut tree = unit.entries_tree(Some(offset))?;
     let root = tree.root()?;
+    let in_union = root.entry().tag() == gimli::DW_TAG_union_type;
     let mut children = root.children();
     while let Some(child) = children.next()? {
         let m = child.entry();
         if m.tag() != gimli::DW_TAG_member {
             continue;
         }
-        let location = member_location(m, unit.encoding());
+        let location = member_location(m, unit.encoding(), in_union);
         let type_ref = m
             .attr_value(gimli::DW_AT_type)
             .and_then(|v| resolve_ref(dwarf, unit, v));
@@ -5062,21 +5086,9 @@ fn collect_members<'a>(
             .and_then(|v| v.udata_value());
         let bit_offset =
             bit_size.and_then(|bits| data_bit_offset(m, little_endian, location, msize, bits));
-        // A bitfield sits at the byte holding its first bit, whichever DWARF placed it.
-        // Without that bit (a big-endian target), a DWARF 2-4 bitfield's
-        // DW_AT_data_member_location still names its storage unit, but a DWARF 5 one
-        // has none: the 0 `member_location` assumes then would be a guess (#640). A union
-        // bitfield has no location either, but gcc gives it DW_AT_bit_offset: it is at 0.
-        let rel = match (bit_size, bit_offset) {
-            (_, Some(b)) => Some(b / 8),
-            (Some(_), None)
-                if m.attr(gimli::DW_AT_data_member_location).is_none()
-                    && m.attr(gimli::DW_AT_bit_offset).is_none() =>
-            {
-                None
-            }
-            _ => location,
-        };
+        // A bitfield sits at the byte holding its first bit, whichever DWARF placed it;
+        // when that bit cannot be placed, at its storage unit's location.
+        let rel = bit_offset.map(|b| b / 8).or(location);
         let at = base.zip(rel).map(|(b, r)| b + r);
         let nested = type_ref
             .filter(|_| bit_size.is_none())
