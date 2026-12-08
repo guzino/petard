@@ -2675,6 +2675,35 @@ pub fn extract_tool_calls(msg: &ChatMsg) -> Vec<(String, String, Value, Option<V
 /// with the count dropped, so the model knows what it did not see (#310). Anything else
 /// is cut at a char boundary with a `…(truncated)` marker.
 pub fn truncate_tool_content(v: &Value, max: usize) -> String {
+    truncate_tool_result("", v, max)
+}
+
+/// A list a tool pages through, and the field that says where the next page starts.
+struct ListContinuation {
+    tool: &'static str,
+    list: &'static str,
+    /// Field of each list item holding the item's own address.
+    item_addr_hex: &'static str,
+    /// Hex continuation field, set to the first omitted item's address.
+    next_hex: &'static str,
+    /// Numeric twin of `next_hex`, rewritten too when the result has it.
+    next_num: &'static str,
+}
+
+/// Tools whose continuation field must point at the first item the host dropped, so
+/// paging with it does not skip what the model never saw (#669).
+const LIST_CONTINUATIONS: &[ListContinuation] = &[ListContinuation {
+    tool: "disassemble",
+    list: "instructions",
+    item_addr_hex: "addr_hex",
+    next_hex: "next_addr_hex",
+    next_num: "next_addr",
+}];
+
+/// [`truncate_tool_content`] for the result of tool `tool`: when trimming drops the tail
+/// of a list the tool pages through, its continuation field is moved back to the first
+/// dropped item and `next_addr_note` says so.
+pub fn truncate_tool_result(tool: &str, v: &Value, max: usize) -> String {
     let s = serde_json::to_string(v).unwrap_or_else(|_| "{}".into());
     if s.len() <= max {
         return s;
@@ -2688,7 +2717,8 @@ pub fn truncate_tool_content(v: &Value, max: usize) -> String {
         (None, Some(text)) => text,
         _ => {
             let target = payload.as_ref().unwrap_or(v);
-            if let Some(fitted) = shrink_largest_list(target, max) {
+            let cont = LIST_CONTINUATIONS.iter().find(|c| c.tool == tool);
+            if let Some(fitted) = shrink_largest_list(target, max, cont) {
                 return fitted;
             }
             match payload {
@@ -2753,7 +2783,8 @@ fn mcp_payload(v: &Value) -> Option<Value> {
 }
 
 /// Drop trailing items from the object's largest top-level array until it fits `max`.
-fn shrink_largest_list(v: &Value, max: usize) -> Option<String> {
+/// When `cont` names that array, its continuation field points at the first dropped item.
+fn shrink_largest_list(v: &Value, max: usize, cont: Option<&ListContinuation>) -> Option<String> {
     let obj = v.as_object()?;
     let (key, items) = obj
         .iter()
@@ -2766,6 +2797,21 @@ fn shrink_largest_list(v: &Value, max: usize) -> Option<String> {
         let omitted_key = format!("{key}_omitted");
         let earlier = obj.get(&omitted_key).and_then(Value::as_u64).unwrap_or(0);
         out.insert(omitted_key, json!(earlier + (items.len() - keep) as u64));
+        if let Some(c) = cont.filter(|c| c.list == key.as_str() && keep < items.len()) {
+            if let Some(hex) = items[keep].get(c.item_addr_hex).and_then(Value::as_str) {
+                out.insert(c.next_hex.into(), Value::from(hex));
+                let num = hex
+                    .strip_prefix("0x")
+                    .and_then(|h| u64::from_str_radix(h, 16).ok());
+                if let (Some(n), true) = (num, out.contains_key(c.next_num)) {
+                    out.insert(c.next_num.into(), Value::from(n));
+                }
+                out.insert(
+                    "next_addr_note".into(),
+                    Value::from("trimmed for size; continue here"),
+                );
+            }
+        }
         serde_json::to_string(&out).unwrap_or_default()
     };
     // The largest prefix that fits; none fits when the other fields alone are too big.
@@ -4211,6 +4257,131 @@ mod tests {
             serde_json::from_str(&super::truncate_tool_content(&pre, 1_500)).unwrap();
         let kept = back["frames"].as_array().unwrap().len() as u64;
         assert_eq!(back["frames_omitted"].as_u64(), Some(10 + 64 - kept));
+    }
+
+    /// A `disassemble` result shaped like control's (symbols_view.rs): every instruction in
+    /// `[addr, addr + bytes)`, `next_addr_hex` at the end of the decoded range (#669).
+    fn fake_disassemble(addr: u64, bytes: u64, with_num: bool) -> serde_json::Value {
+        // Variable-length instructions, 1..=7 bytes, starting at 0x1000.
+        let mut rows = Vec::new();
+        let (mut a, mut n) = (0x1000u64, 0u64);
+        while a < 0x1000 + 4_000 {
+            let len = 1 + n % 7;
+            if a >= addr && a < addr + bytes {
+                rows.push(serde_json::json!({
+                    "addr_hex": format!("0x{a:x}"),
+                    "bytes": "90".repeat(len as usize),
+                    "text": format!("mov rax, qword ptr [rbp - 0x{n:x}]"),
+                    "at": format!("Builtins_InterpreterEntryTrampoline+0x{:x}", a - 0x1000),
+                }));
+            }
+            a += len;
+            n += 1;
+        }
+        let next = rows
+            .last()
+            .map(|r| {
+                let a = u64::from_str_radix(&r["addr_hex"].as_str().unwrap()[2..], 16).unwrap();
+                a + r["bytes"].as_str().unwrap().len() as u64 / 2
+            })
+            .unwrap_or(addr);
+        let mut body = serde_json::json!({
+            "pid": 42,
+            "addr_hex": format!("0x{addr:x}"),
+            "count": rows.len(),
+            "instructions": rows,
+            "next_addr_hex": format!("0x{next:x}"),
+            "masked_breakpoints": 0,
+            "truncated_at_unreadable": false,
+            "note": "Breakpoint bytes are shown as the original instruction.",
+        });
+        if with_num {
+            body["next_addr"] = serde_json::json!(next);
+        }
+        serde_json::json!({
+            "content": [{ "type": "text", "text": serde_json::to_string_pretty(&body).unwrap() }],
+            "structuredContent": body,
+            "isError": false,
+        })
+    }
+
+    /// The payload the model reads: `structuredContent` when the wrapper fit whole.
+    fn model_view(out: &str) -> serde_json::Value {
+        let v: serde_json::Value = serde_json::from_str(out).unwrap();
+        v.get("structuredContent").cloned().unwrap_or(v)
+    }
+
+    #[test]
+    fn trimmed_disassemble_pages_from_the_first_omitted_instruction() {
+        let all: Vec<String> = fake_disassemble(0x1000, 4_000, false)["structuredContent"]
+            ["instructions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|r| r["addr_hex"].as_str().unwrap().to_string())
+            .collect();
+        for cap in [
+            super::TOOL_RESULT_MAX_CHARS_MECHANICAL,
+            super::TOOL_RESULT_MAX_CHARS_DIAGNOSE,
+        ] {
+            assert_eq!(super::tool_result_max_chars("disassemble", false), 4_000);
+            let (mut addr, mut seen, mut trimmed_pages) = (0x1000u64, Vec::new(), 0);
+            while addr < 0x1000 + 4_000 {
+                let raw = fake_disassemble(addr, 512, false);
+                let out = super::truncate_tool_result("disassemble", &raw, cap);
+                assert!(out.len() <= cap, "{out}");
+                let page = model_view(&out);
+                let rows = page["instructions"].as_array().unwrap();
+                assert!(!rows.is_empty(), "{out}");
+                seen.extend(
+                    rows.iter()
+                        .map(|r| r["addr_hex"].as_str().unwrap().to_string()),
+                );
+                if page["instructions_omitted"].as_u64().unwrap_or(0) > 0 {
+                    trimmed_pages += 1;
+                    assert_eq!(page["next_addr_note"], "trimmed for size; continue here");
+                } else {
+                    assert!(page.get("next_addr_note").is_none(), "{out}");
+                }
+                let next = page["next_addr_hex"].as_str().unwrap();
+                addr = u64::from_str_radix(&next[2..], 16).unwrap();
+            }
+            assert!(trimmed_pages > 0, "512 bytes must exceed the {cap} cap");
+            assert_eq!(seen, all, "every instruction exactly once at cap {cap}");
+        }
+    }
+
+    #[test]
+    fn trimmed_continuation_rewrites_numeric_twin_and_only_for_its_tool() {
+        let raw = fake_disassemble(0x1000, 512, true);
+        let page: serde_json::Value =
+            serde_json::from_str(&super::truncate_tool_result("disassemble", &raw, 1_500)).unwrap();
+        let kept = page["instructions"].as_array().unwrap().len();
+        let first_omitted = &raw["structuredContent"]["instructions"][kept]["addr_hex"];
+        assert_eq!(&page["next_addr_hex"], first_omitted);
+        let hex = first_omitted.as_str().unwrap();
+        assert_eq!(
+            page["next_addr"],
+            u64::from_str_radix(&hex[2..], 16).unwrap()
+        );
+        // Another tool, or no tool name, keeps the field the tool reported.
+        for tool in ["", "read_memory"] {
+            let other: serde_json::Value =
+                serde_json::from_str(&super::truncate_tool_result(tool, &raw, 1_500)).unwrap();
+            assert_eq!(
+                other["next_addr_hex"],
+                raw["structuredContent"]["next_addr_hex"]
+            );
+            assert!(other.get("next_addr_note").is_none());
+        }
+        // Nothing trimmed: the tool's own continuation stands.
+        let small = fake_disassemble(0x1000, 16, false);
+        let page = model_view(&super::truncate_tool_result("disassemble", &small, 4_000));
+        assert_eq!(
+            page["next_addr_hex"],
+            small["structuredContent"]["next_addr_hex"]
+        );
+        assert!(page.get("next_addr_note").is_none());
     }
 
     #[test]
