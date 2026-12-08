@@ -139,7 +139,18 @@ async fn run_tool_with_env(
     // Cargo builds land in the project's own `target/`, as they do for the structured
     // build / test tools, so a binary built here is the one `run_binary` and the debugger
     // see. Colour and CARGO_HOME stay as inherited: a terminal is for a person to read.
-    crate::toolchain::pin_cargo_target_dir(&mut cmd, project_root);
+    //
+    // A cwd inside a different cargo workspace nested in the project (`tools/foo` with its
+    // own `[workspace]`) is not pinned, so the two do not share one target dir; petard-host's
+    // own target dir settings are still dropped, so it builds in its default `target/`. This
+    // is decided from the cwd at spawn: `cd tools/foo && cargo build` from the project root
+    // still gets the project's target dir.
+    if crate::toolchain::in_other_cargo_workspace(project_root, &cwd) {
+        cmd.env_remove("CARGO_TARGET_DIR")
+            .env_remove("CARGO_BUILD_TARGET_DIR");
+    } else {
+        crate::toolchain::pin_cargo_target_dir(&mut cmd, project_root);
+    }
     let ask = if network.is_some() {
         match auth {
             Some(auth) => match crate::mount::GitAskPass::start(auth) {
@@ -1419,6 +1430,39 @@ mod tests {
         assert_eq!(
             out["stdout"].as_str().unwrap_or("").trim(),
             expected,
+            "{out}"
+        );
+    }
+
+    /// #663: a cwd in another cargo workspace nested in the project gets no target dir
+    /// from petard-host, so cargo uses that workspace's own `target/`.
+    #[tokio::test]
+    async fn nested_cargo_workspace_keeps_its_own_target_dir() {
+        let dir = scratch_dir("cargo-nested");
+        let nested = dir.join("tools").join("foo");
+        std::fs::create_dir_all(&nested).unwrap();
+        std::fs::write(nested.join("Cargo.toml"), "[workspace]\n").unwrap();
+        let env = EnvSource::overlay(&[
+            ("CARGO_TARGET_DIR", Some("/elsewhere/target")),
+            ("CARGO_BUILD_TARGET_DIR", Some("/elsewhere/build")),
+        ]);
+        #[cfg(windows)]
+        let command = "echo [%CARGO_TARGET_DIR%][%CARGO_BUILD_TARGET_DIR%]";
+        #[cfg(not(windows))]
+        let command = "echo \"[${CARGO_TARGET_DIR-%CARGO_TARGET_DIR%}][${CARGO_BUILD_TARGET_DIR-%CARGO_BUILD_TARGET_DIR%}]\"";
+        let out = run_env(
+            &env,
+            &dir,
+            &json!({ "command": command, "cwd": "tools/foo" }),
+            None,
+        )
+        .await
+        .unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(out["exit_code"], 0, "{out}");
+        assert_eq!(
+            out["stdout"].as_str().unwrap_or("").trim(),
+            "[%CARGO_TARGET_DIR%][%CARGO_BUILD_TARGET_DIR%]",
             "{out}"
         );
     }

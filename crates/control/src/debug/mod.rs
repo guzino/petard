@@ -108,6 +108,8 @@ use self::step::*;
 use self::stop_report::PastSite;
 #[cfg(test)]
 pub(crate) use self::tasks::ABANDON_WAIT;
+#[cfg(test)]
+pub(crate) use self::tasks::OWED_SIGSTOPS_TAKEN;
 use self::tasks::*;
 use self::threads_info::*;
 use self::type_layout::*;

@@ -52,18 +52,6 @@ fn exec_done(pid: i32) -> bool {
     std::fs::read_to_string(format!("/proc/{pid}/cmdline")).is_ok_and(|c| c.contains("again"))
 }
 
-/// Kill a target the session let go of and reap it: launched, it is this process's
-/// child, and a zombie left behind fails the tests that count zombie children.
-fn kill_and_reap(pid: i32) {
-    unsafe { libc::kill(pid, libc::SIGKILL) };
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
-    while unsafe { libc::waitpid(pid, std::ptr::null_mut(), libc::WNOHANG) } == 0
-        && std::time::Instant::now() < deadline
-    {
-        std::thread::sleep(std::time::Duration::from_millis(10));
-    }
-}
-
 /// `(tid, state, tracer)` rows of `pid` that are still traced, or stopped.
 fn held_threads(pid: i32) -> Vec<(i64, char, i64)> {
     thread_rows(pid)
@@ -290,4 +278,51 @@ async fn reset_reaps_an_unannounced_thread() {
         "after reset: {:?}",
         thread_rows(pid)
     );
+}
+
+/// #664: with every clone event lost, the churning threads come in through the scan
+/// for unannounced ones alone. A scan took one of them in, and hundreds stayed out of
+/// the table at a stop, listed `traced: false`. Every one is in it at each stop now.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn every_unannounced_thread_is_in_the_table_at_a_stop() {
+    let _serial = crate::tracer::TEST_SERIAL.lock().await;
+    let state = churn_state("lost-clone-664-churn").await;
+    let pid = tool(
+        &state,
+        "launch",
+        json!({ "binary": "execchurn", "args": ["again"] }),
+    )
+    .await["pid"]
+        .as_i64()
+        .unwrap() as i32;
+    *crate::debug::CLONE_EVENTS_LOST_FOR
+        .lock()
+        .unwrap_or_else(|e| e.into_inner()) = Some(pid);
+    tool(&state, "set_breakpoint", json!({ "addr": "hit" })).await;
+    let mut checked = 0;
+    let mut untraced = Vec::new();
+    for _ in 0..40 {
+        let (stop, ms) = timed(&state, "continue", json!({ "timeout_ms": 50 })).await;
+        let kind = text(&stop["stop_reason"]["kind"]).to_string();
+        assert!(matches!(kind.as_str(), "breakpoint" | "timeout"), "{stop}");
+        assert!(ms < 2500, "continue took {ms} ms: {stop}");
+        if stop["stop_reason"]["unstopped_tids"].is_array() {
+            continue;
+        }
+        checked += 1;
+        let threads = tool(&state, "list_threads", json!({})).await;
+        untraced.extend(
+            threads["threads"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter(|t| t["traced"] == false)
+                .map(|t| (t["tid"].clone(), t["state"].clone())),
+        );
+    }
+    clone_events_found();
+    let (_, ms) = timed(&state, "reset", json!({})).await;
+    assert!(ms < 2000, "reset took {ms} ms");
+    assert!(checked > 0, "every stop left threads running");
+    assert!(untraced.is_empty(), "listed untraced: {untraced:?}");
 }

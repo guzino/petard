@@ -83,7 +83,7 @@
       "name": "stop"
     },
     {
-      "description": "Detach from the live target (restores soft-BP bytes) and clear the session so launch can run again. Every thread takes the signal held for its next resume with it, as continue would deliver it (signal_policy pass=false signals are dropped, a SIGTRAP the program sent is delivered): at a kind=signal stop (a SIGSEGV too) the target receives that signal unless signal says otherwise: a SIGSEGV kills it even with rip moved past the fault. signal acts on the current thread only; other threads keep their own held signals.",
+      "description": "Detach from the live target (restores soft-BP bytes) and clear the session so launch can run again. Every thread takes the signal held for its next resume with it, as continue would deliver it (signal_policy pass=false signals are dropped, a SIGTRAP the program sent is delivered): at a kind=signal stop (a SIGSEGV too) the target receives that signal unless signal says otherwise: a SIGSEGV kills it even with rip moved past the fault. signal acts on the current thread only; other threads keep their own held signals. A SIGSTOP someone else sent (a user's kill -STOP), reported at the stop or queued while the target was stopped, is kept: the target is left stopped until its SIGCONT. One sent to a single thread (tgkill) while a SIGSTOP of Petard's is still queued for that thread merges into it and is lost at detach, as the kernel queues one SIGSTOP per thread: common with multi-threaded targets.",
       "inputSchema": {
         "properties": {
           "signal": {
@@ -461,7 +461,7 @@
       "name": "hit_log"
     },
     {
-      "description": "DWARF layout of a struct/union/typedef in the target binary, one line per member: `+offset name: type [size]`. offset is null when unknown (a DWARF location expression Petard does not evaluate, a bitfield it cannot place): `+?` in the line, and no address, value or write. A bitfield line reads `bits a..b of the struct (bytes c..d, type size n)` in place of `[size]` (bit_offset/bit_size per member), or `N bits at an unknown position (type size n)` when its bits cannot be placed (bit_offset null). With addr (an address or symbol), also each member's address and current scalar value (`@0x… = v`), so a field can be read or watched by name; a pointer that lands on a symbol shows it (`= 0x… <g_pair>`). depth=N expands nested struct/union members N levels (`hdr.len`, offsets from the outer struct). For large structs pass fields to list only matching members; member_count is the full count. detail=true returns per-member objects. To change a field, use write_memory with type + field + value.",
+      "description": "DWARF layout of a struct/union/typedef in the target binary, one line per member: `+offset name: type [size]`. offset is null when unknown (a DWARF location expression Petard does not evaluate, a bitfield it cannot place): `+?` in the line, and no address, value or write. A bitfield line reads `bits a..b of the struct (bytes c..d, type size n)` in place of `[size]` (bit_offset/bit_size per member), or `N bits at an unknown position (type size n)` when its bits cannot be placed (bit_offset null); on a big-endian target bits count from each byte's most significant bit. With addr (an address or symbol), also each member's address and current scalar value (`@0x… = v`), so a field can be read or watched by name; a pointer that lands on a symbol shows it (`= 0x… <g_pair>`). depth=N expands nested struct/union members N levels (`hdr.len`, offsets from the outer struct). For large structs pass fields to list only matching members; member_count is the full count. detail=true returns per-member objects. To change a field, use write_memory with type + field + value.",
       "inputSchema": {
         "properties": {
           "addr": {
@@ -619,7 +619,7 @@
       "name": "disassemble"
     },
     {
-      "description": "Tail of the launched target's captured stdout and stderr (also after it exits).",
+      "description": "Tail of the launched target's captured stdout and stderr (also after it exits). A UTF-8 character split across writes is held until its rest arrives, also after the target exits while a child keeps the pipe open; an incomplete tail left when the pipe closes shows as U+FFFD, here only, never in a stop's output.",
       "inputSchema": {
         "properties": {
           "max_bytes": {
