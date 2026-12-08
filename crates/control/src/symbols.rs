@@ -4576,6 +4576,8 @@ struct V { int v; };
 struct L : virtual V { int l; };
 struct R : virtual V { int r; };
 struct Diamond : L, R { int z; };
+struct AnonA : A { union { int A; long w; }; };
+AnonA g_anon_a;
 #define AT(o, T, path, p) printf(#T " " path " %td\n", (char *)(p) - (char *)&o)
 int main() {
   Derived dd; Multi mu; Ebo eb; Ebo2 e2; Nested ne; Diamond di;
@@ -4681,6 +4683,17 @@ int main() {
             let (_, _, members) = type_layout(path, "Diamond", 1).unwrap();
             let v = members.iter().find(|m| m.name == "L.V").unwrap();
             assert_eq!((v.offset, v.base), (None, Some(BaseKind::Virtual)), "{tag}");
+            // A base named like a field of an anonymous union takes its scoped name.
+            let (_, _, members) = type_layout(path, "AnonA", 0).unwrap();
+            let placed: Vec<_> = members
+                .iter()
+                .map(|m| (m.name.as_str(), m.offset))
+                .collect();
+            assert_eq!(
+                placed,
+                [("::A", Some(0)), ("A", Some(8)), ("w", Some(8))],
+                "{tag}"
+            );
         }
     }
 
@@ -5312,11 +5325,21 @@ fn collect_members<'a>(
 ) -> Result<()> {
     use gimli::{Reader as _, Section as _};
     let little_endian = dwarf.debug_info.reader().endian() == gimli::RunTimeEndian::Little;
-    let mut tree = unit.entries_tree(Some(offset))?;
-    let root = tree.root()?;
-    let mut children = root.children();
-    while let Some(child) = children.next()? {
-        let m = child.entry();
+    let mut kids = Vec::new();
+    {
+        let mut tree = unit.entries_tree(Some(offset))?;
+        let root = tree.root()?;
+        let mut children = root.children();
+        while let Some(child) = children.next()? {
+            kids.push(child.entry().offset());
+        }
+    }
+    // How many members and bases of this aggregate take each name, so a base whose
+    // unqualified name another one takes is named by its qualified name instead (#698).
+    let mut taken: HashMap<String, usize> = HashMap::new();
+    count_names(dwarf, unit, &kids, 0, &mut taken)?;
+    for k in kids {
+        let m = &unit.entry(k)?;
         // A C++ static data member (DWARF 4 writes it as a declared member) has no place
         // in the layout. A base class (`DW_TAG_inheritance`) is a subobject named by its
         // class (#698); a virtual one has no fixed offset: gcc and clang place it with a
@@ -5349,13 +5372,7 @@ fn collect_members<'a>(
             None => ("?".to_string(), None, None),
         };
         let own = match base_kind {
-            // `Base`, not the type's C-style `struct Base`.
-            Some(_) => Some(
-                type_name
-                    .strip_prefix("struct ")
-                    .unwrap_or(&type_name)
-                    .to_string(),
-            ),
+            Some(_) => Some(unqualified_base(&type_name)),
             None => die_name(dwarf, unit, m),
         };
         let bit_size = m
@@ -5384,6 +5401,14 @@ fn collect_members<'a>(
                 continue;
             }
         }
+        // A base whose name a sibling member or base also takes (`struct TwoB : n1::B,
+        // n2::B`, `struct S : A { int A; }`) is named with its scopes: `n1::B`, `::A`.
+        let own = match (base_kind, own) {
+            (Some(_), Some(n)) if taken.get(&n).is_some_and(|&c| c > 1) => nested
+                .and_then(|(u, inner)| qualified_name(dwarf, u, inner))
+                .or(Some(n)),
+            (_, own) => own,
+        };
         let name = format!("{prefix}{}", own.as_deref().unwrap_or("<anon>"));
         out.push(Member {
             name: name.clone(),
@@ -5400,6 +5425,116 @@ fn collect_members<'a>(
         }
     }
     Ok(())
+}
+
+/// Counts into `taken` the names that the member and base DIEs `kids` give in
+/// `type_layout`: a member's own name, a base's unqualified class name, and the names of
+/// an anonymous struct/union member's fields, which C reads as the outer struct's own.
+fn count_names<'a>(
+    dwarf: &gimli::Dwarf<Reader<'a>>,
+    unit: &gimli::Unit<Reader<'a>>,
+    kids: &[gimli::UnitOffset],
+    hops: usize,
+    taken: &mut HashMap<String, usize>,
+) -> Result<()> {
+    for &k in kids {
+        let m = unit.entry(k)?;
+        let type_ref = m
+            .attr_value(gimli::DW_AT_type)
+            .and_then(|v| resolve_ref(dwarf, unit, v));
+        let name = match m.tag() {
+            gimli::DW_TAG_member if m.attr_value(gimli::DW_AT_declaration).is_none() => {
+                die_name(dwarf, unit, &m)
+            }
+            gimli::DW_TAG_inheritance => Some(match &type_ref {
+                Some((other, o)) => {
+                    let u = other.as_ref().unwrap_or(unit);
+                    unqualified_base(&describe_type(dwarf, u, *o, 0).0)
+                }
+                None => "?".to_string(),
+            }),
+            _ => continue,
+        };
+        if let Some(name) = name {
+            *taken.entry(name).or_default() += 1;
+            continue;
+        }
+        // An anonymous member: its aggregate's fields, a few levels deep.
+        let inner = type_ref
+            .filter(|_| hops < 8)
+            .and_then(|(other, o)| match other {
+                None => aggregate_of(dwarf, unit, o, 0),
+                Some(other) => aggregate_of(dwarf, &other, o, 0)
+                    .map(|(further, at)| (Some(further.unwrap_or(other)), at)),
+            });
+        if let Some((other, at)) = inner {
+            let u = other.as_ref().unwrap_or(unit);
+            let mut grand = Vec::new();
+            let mut tree = u.entries_tree(Some(at))?;
+            let root = tree.root()?;
+            let mut children = root.children();
+            while let Some(child) = children.next()? {
+                grand.push(child.entry().offset());
+            }
+            count_names(dwarf, u, &grand, hops + 1, taken)?;
+        }
+    }
+    Ok(())
+}
+
+/// A base class's member name from its type's: `Base`, not the C-style `struct Base`.
+fn unqualified_base(type_name: &str) -> String {
+    type_name
+        .strip_prefix("struct ")
+        .unwrap_or(type_name)
+        .to_string()
+}
+
+/// The C++ name of the class DIE at `target` with the namespaces and classes around it
+/// (`n1::B`, `(anonymous namespace)::B`), or `::A` at global scope; `None` for an
+/// anonymous class. A definition outside its scope that names its declaration by
+/// `DW_AT_specification` (gcc's DWARF 4 type units) takes the declaration's scopes.
+fn qualified_name<'a>(
+    dwarf: &gimli::Dwarf<Reader<'a>>,
+    unit: &gimli::Unit<Reader<'a>>,
+    target: gimli::UnitOffset,
+) -> Option<String> {
+    qualified_name_at(dwarf, unit, target, 0)
+}
+
+fn qualified_name_at<'a>(
+    dwarf: &gimli::Dwarf<Reader<'a>>,
+    unit: &gimli::Unit<Reader<'a>>,
+    target: gimli::UnitOffset,
+    hops: usize,
+) -> Option<String> {
+    let spec = unit
+        .entry(target)
+        .ok()?
+        .attr_value(gimli::DW_AT_specification)
+        .filter(|_| hops < 8)
+        .and_then(|v| resolve_ref(dwarf, unit, v));
+    match spec {
+        Some((None, o)) => return qualified_name_at(dwarf, unit, o, hops + 1),
+        Some((Some(other), o)) => return qualified_name_at(dwarf, &other, o, hops + 1),
+        None => {}
+    }
+    let path = scoped_path(dwarf, unit, target)?;
+    let steps: Vec<String> = path
+        .into_iter()
+        .filter(|(t, _)| *t != gimli::DW_TAG_compile_unit)
+        .map(|(t, n)| match (t, n.is_empty()) {
+            (gimli::DW_TAG_namespace, true) => "(anonymous namespace)".to_string(),
+            _ => n,
+        })
+        .collect();
+    if steps.last().is_none_or(|n| n.is_empty()) {
+        return None;
+    }
+    Some(match steps.as_slice() {
+        [only] => format!("::{only}"),
+        _ => steps.join("::"),
+    })
 }
 
 /// The struct/union DIE a type names once typedefs, qualifiers and type unit stubs are

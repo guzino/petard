@@ -139,13 +139,12 @@ impl DebugSession {
             .ok_or_else(|| anyhow!("no mapped ELF module for the target"))?;
         let depth = field.matches('.').count();
         let (resolved, _, members) = crate::symbols::type_layout(&path, type_name, depth)?;
-        let m = members.iter().find(|m| m.name == field).ok_or_else(|| {
-            let names: Vec<&str> = members.iter().map(|m| m.name.as_str()).collect();
-            anyhow!(
-                "no member `{field}` in {resolved}; members: {}",
-                names.join(", ")
-            )
-        })?;
+        let m = member_named(&members, field, &resolved)?;
+        // A member of a virtual base, or the base itself: placed through the vtable.
+        let in_virtual = members.iter().any(|b| {
+            b.base == Some(crate::symbols::BaseKind::Virtual)
+                && (field == b.name || field.starts_with(&format!("{}.", b.name)))
+        });
         if m.bit_size.is_some() {
             bail!("`{field}` is a bitfield; write its containing bytes with data instead");
         }
@@ -158,6 +157,12 @@ impl DebugSession {
         let bytes = encode_field_value(value, kind, size)
             .map_err(|e| anyhow!("value for `{field}` ({}, {size} bytes): {e}", m.type_name))?;
         let Some(offset) = m.offset else {
+            if in_virtual {
+                bail!(
+                    "`{field}` is inside a virtual base of {resolved}, whose offset is only \
+                     known at runtime (read from the vtable); write it by address instead"
+                );
+            }
             bail!(
                 "`{field}` has no known offset in {resolved}: DWARF places it with a \
                  location expression Petard does not evaluate"
@@ -313,6 +318,41 @@ impl NameFilter {
     }
 }
 
+/// The one member of `resolved` named `field`. Refused, listing each candidate's type and
+/// offset, when several share the name: a write never guesses between them (#698).
+fn member_named<'m>(
+    members: &'m [crate::symbols::Member],
+    field: &str,
+    resolved: &str,
+) -> Result<&'m crate::symbols::Member> {
+    let named: Vec<&crate::symbols::Member> = members.iter().filter(|m| m.name == field).collect();
+    match named.as_slice() {
+        [m] => Ok(m),
+        [] => {
+            let names: Vec<&str> = members.iter().map(|m| m.name.as_str()).collect();
+            bail!(
+                "no member `{field}` in {resolved}; members: {}",
+                names.join(", ")
+            )
+        }
+        many => {
+            let each: Vec<String> = many
+                .iter()
+                .map(|m| match m.offset {
+                    Some(o) => format!("{} at +0x{o:x}", m.type_name),
+                    None => format!("{} at an unknown offset", m.type_name),
+                })
+                .collect();
+            bail!(
+                "`{field}` names {} members of {resolved} ({}); nothing written: write the \
+                 bytes at the intended offset with addr and data instead",
+                many.len(),
+                each.join(", ")
+            )
+        }
+    }
+}
+
 /// One `type_layout` member as a line: `+0x8 b: long [8] @0x55d0… = 2`, with
 /// `bits a..b of the struct (bytes c..d, type size n)` for bitfields in place of `[n]`
 /// (`N bits at an unknown position (type size n)` when the bits cannot be placed);
@@ -436,7 +476,7 @@ fn typed_value(raw: u64, size: u64, ty: &str) -> String {
 
 #[cfg(test)]
 mod typed_value_tests {
-    use super::{kind_value, member_line, typed_value, Value};
+    use super::{kind_value, member_line, member_named, typed_value, ScalarKind, Value};
 
     #[test]
     fn scalars_show_by_their_c_type() {
@@ -492,5 +532,37 @@ mod typed_value_tests {
             })),
             "+? V: virtual base V [4]"
         );
+    }
+
+    /// A field name that several members share is refused with every candidate's type
+    /// and offset, never resolved to the first (#698).
+    #[test]
+    fn same_named_members_are_refused_with_their_offsets() {
+        let member = |name: &str, offset: Option<u64>, ty: &str| crate::symbols::Member {
+            name: name.to_string(),
+            offset,
+            size: Some(4),
+            type_name: ty.to_string(),
+            bit_size: None,
+            bit_offset: None,
+            kind: Some(ScalarKind::Signed),
+            base: None,
+        };
+        let members = [
+            member("x", Some(0), "int"),
+            member("x", Some(4), "unsigned int"),
+            member("x", None, "long"),
+            member("y", Some(8), "int"),
+        ];
+        let e = member_named(&members, "x", "S").unwrap_err().to_string();
+        assert_eq!(
+            e,
+            "`x` names 3 members of S (int at +0x0, unsigned int at +0x4, long at an unknown \
+             offset); nothing written: write the bytes at the intended offset with addr and \
+             data instead"
+        );
+        assert_eq!(member_named(&members, "y", "S").unwrap().offset, Some(8));
+        let e = member_named(&members, "z", "S").unwrap_err().to_string();
+        assert_eq!(e, "no member `z` in S; members: x, x, x, y");
     }
 }

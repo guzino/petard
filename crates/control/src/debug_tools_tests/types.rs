@@ -684,3 +684,106 @@ async fn disassemble_masks_breakpoints_and_annotates_symbols_and_lines() {
     assert_eq!(rows[2]["pc"], true, "two instructions in: {lead_in}");
     assert!(crate::mcp::is_debugger_tool("disassemble"), "lease-gated");
 }
+
+/// `(name, detail object)` of each `type_layout` member of the `ty` instance at `addr`,
+/// expanded one level.
+async fn detailed_members(
+    state: &Arc<Mutex<AppState>>,
+    ty: &str,
+    addr: &str,
+) -> Vec<(String, Value)> {
+    let v = tool(
+        state,
+        "type_layout",
+        json!({ "type": ty, "addr": addr, "depth": 1, "detail": true }),
+    )
+    .await;
+    v["members"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|m| (m["name"].as_str().unwrap().to_string(), m.clone()))
+        .collect()
+}
+
+/// Same-named C++ bases stay writable by name (#698): sibling bases that share their
+/// unqualified class name (`n1::B`, `n2::B`), or a base named like a member (`::A` beside
+/// `int A`), are named with their scopes, and a field inside a virtual base is refused
+/// with the reason. Each field reads back the value written to it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn write_memory_reaches_same_named_bases_by_qualified_name() {
+    let _serial = crate::tracer::TEST_SERIAL.lock().await;
+    let src = "namespace n1 { struct B { int x; }; }\n\
+               namespace n2 { struct B { int x; }; }\n\
+               struct TwoB : n1::B, n2::B { int t; };\n\
+               struct A { int a; };\n\
+               struct SameMember : A { int A; };\n\
+               struct V { int v; };\n\
+               struct L : virtual V { int l; };\n\
+               TwoB g_twob; SameMember g_same; L g_l;\n\
+               int main() { return g_twob.t + g_same.A + g_l.l; }\n";
+    for cc in compilers("g++", "clang++") {
+        for flags in [
+            &["-O0", "-gdwarf-5"][..],
+            &["-O0", "-gdwarf-4", "-fdebug-types-section"],
+        ] {
+            let run = format!("{cc} {flags:?}");
+            let name = format!("debug-698-{cc}-{}", flags.len());
+            let state = cc_state(cc, "cpp", &name, "bases", src, flags).await;
+            tool(&state, "launch", json!({ "binary": "bases" })).await;
+            let write = |ty: &str, addr: &str, field: &str, value: i64| {
+                let state = state.clone();
+                let args = json!({ "addr": addr, "type": ty, "field": field, "value": value });
+                async move { call_tool("write_memory", args, &state).await }
+            };
+
+            // Two bases named B: each by its namespace, at its own offset.
+            let two = detailed_members(&state, "TwoB", "g_twob").await;
+            let names: Vec<&str> = two.iter().map(|(n, _)| n.as_str()).collect();
+            assert_eq!(
+                names,
+                ["n1::B", "n1::B.x", "n2::B", "n2::B.x", "t"],
+                "{run}"
+            );
+            assert_eq!(
+                (&two[1].1["offset"], &two[3].1["offset"]),
+                (&json!(0), &json!(4))
+            );
+            assert_eq!(two[2].1["base"], true, "{run}");
+            write("TwoB", "g_twob", "n1::B.x", 5)
+                .await
+                .expect("n1::B.x");
+            write("TwoB", "g_twob", "n2::B.x", 6)
+                .await
+                .expect("n2::B.x");
+            let two = detailed_members(&state, "TwoB", "g_twob").await;
+            let got = (&two[1].1["value"], &two[3].1["value"]);
+            assert_eq!(got, (&json!(5), &json!(6)), "{run}");
+            let e = write("TwoB", "g_twob", "B.x", 1).await.unwrap_err();
+            let e = e.to_string();
+            assert!(
+                e.contains("no member `B.x`") && e.contains("n2::B.x"),
+                "{run}: {e}"
+            );
+
+            // A base named like a member: the base is `::A`, the member keeps `A`.
+            let same = detailed_members(&state, "SameMember", "g_same").await;
+            let names: Vec<&str> = same.iter().map(|(n, _)| n.as_str()).collect();
+            assert_eq!(names, ["::A", "::A.a", "A"], "{run}");
+            write("SameMember", "g_same", "A", 7).await.expect("A");
+            write("SameMember", "g_same", "::A.a", 8)
+                .await
+                .expect("::A.a");
+            let same = detailed_members(&state, "SameMember", "g_same").await;
+            assert_eq!(same[2].1["offset"], 4, "{run}");
+            let got = (&same[1].1["value"], &same[2].1["value"]);
+            assert_eq!(got, (&json!(8), &json!(7)), "{run}");
+
+            // A field of a virtual base has no fixed offset: refused, saying why.
+            let e = write("L", "g_l", "V.v", 1).await.unwrap_err().to_string();
+            assert!(e.contains("inside a virtual base"), "{run}: {e}");
+            let exit = cont_to_exit(&state).await;
+            assert_eq!(exit["stop_reason"]["kind"], "exited", "{run}: {exit}");
+        }
+    }
+}
