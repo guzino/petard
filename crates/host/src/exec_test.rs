@@ -373,9 +373,10 @@ const DCS_8BIT: char = '\u{90}';
 const SOS_8BIT: char = '\u{98}';
 const PM_8BIT: char = '\u{9e}';
 const APC_8BIT: char = '\u{9f}';
-/// Every character that can start an escape sequence `strip_ansi` drops.
-const ESCAPE_STARTS: [char; 7] = [
-    '\x1b', CSI_8BIT, OSC_8BIT, DCS_8BIT, SOS_8BIT, PM_8BIT, APC_8BIT,
+/// Every character that can start an escape sequence `strip_ansi` drops, plus a lone 8-bit
+/// ST.
+const ESCAPE_STARTS: [char; 8] = [
+    '\x1b', CSI_8BIT, OSC_8BIT, DCS_8BIT, SOS_8BIT, PM_8BIT, APC_8BIT, ST_8BIT,
 ];
 
 /// Drops ANSI escape sequences, so the summary parsers still match when the environment
@@ -387,6 +388,7 @@ const ESCAPE_STARTS: [char; 7] = [
 ///   U+009E / U+009F: everything up to ST.
 /// - Charset designation, `ESC (` / `ESC )`, plus the one character after it.
 /// - Any other `ESC` plus a final byte (0x40..=0x7E), such as `ESC M`.
+/// - A lone 8-bit ST (U+009C) outside a control string, like a lone `ESC \`.
 ///
 /// A malformed escape drops only what it already matched: the character that breaks it is
 /// kept, and a newline (with the CR of a CRLF) is never dropped, so a stray ESC cannot join
@@ -401,6 +403,8 @@ pub fn strip_ansi(s: &str) -> std::borrow::Cow<'_, str> {
     while let Some(c) = chars.next() {
         let csi = match c {
             CSI_8BIT => true,
+            // A lone ST: no control string is open, so there is nothing more to skip.
+            ST_8BIT => false,
             OSC_8BIT => {
                 skip_control_string(&mut chars, true);
                 false
@@ -897,6 +901,26 @@ test result: FAILED. 1 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; 
             let s = format!("ok{intro}payload\u{9c}");
             assert_eq!(strip_ansi(&s), "ok", "introducer U+{:04X}", intro as u32);
         }
+    }
+
+    /// #684: a lone 8-bit ST (U+009C) outside a control string is dropped, like a lone
+    /// `ESC \`; text around it, and a line break after it, are kept.
+    #[test]
+    fn strip_ansi_drops_a_lone_8bit_st() {
+        assert_eq!(strip_ansi("ok\u{9c}"), "ok");
+        assert_eq!(strip_ansi("a\u{9c}b\x1b\\c"), "abc");
+        assert_eq!(
+            strip_ansi("\u{9c}\u{9c}test result: ok\u{9c}\n"),
+            "test result: ok\n"
+        );
+        assert_eq!(strip_ansi("a\u{9c}\r\nb"), "a\r\nb");
+        // After a terminated control string, a second ST is lone too.
+        assert_eq!(strip_ansi("a\u{9d}0;t\u{9c}\u{9c}b"), "ab");
+        assert_eq!(strip_ansi("a\x1bPx\x1b\\\u{9c}b"), "ab");
+        // It ends a CSI as a malformed one, then goes too.
+        assert_eq!(strip_ansi("a\x1b[31\u{9c}b"), "ab");
+        // Next to a C1 control it does not start, nothing else is touched.
+        assert_eq!(strip_ansi("a\u{9a}\u{9c}\u{9a}b"), "a\u{9a}\u{9a}b");
     }
 
     /// #672: a control string cut short by a line break keeps the whole CRLF.
