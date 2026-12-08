@@ -702,18 +702,18 @@ impl DebugSession {
     ///   it is the register as pushed (which a loop whose head is `pc` may have changed
     ///   since, #674) with that return address above. A return address of a direct call
     ///   of the function (executable, right after its `e8 rel32`) on top that is not the
-    ///   register, with no code pointer above (outside every executable mapping), is a
-    ///   hit; the register on top that is no return address of any call, with a direct
-    ///   call of the function's above, is the program's; anything else is ambiguous (a
-    ///   saved register can itself be a return address; once the push has run, the slot
-    ///   above is the function's own return address, a code pointer however it was
-    ///   entered: a call, a tail call, a PLT stub, a signal handler's `__restore_rt`, a
-    ///   context's or thread's start routine; a function entered by an indirect call, a
-    ///   PLT stub or a tail call has no return address that proves anything, and a hit
-    ///   whose caller's slot holds a code pointer proves nothing either). Away from the
-    ///   entry the top of
-    ///   the stack before the push can equal the register (`push r14; push rbp` with
-    ///   `r14 == rbp`, #665).
+    ///   register, with no code pointer above (outside every executable mapping) and
+    ///   rsp 8 mod 16 (as the ABI enters a function; 0 once the push has run), is a hit;
+    ///   the register on top that is no return address of any call, with a direct call
+    ///   of the function's above, is the program's; anything else is ambiguous (a saved
+    ///   register can itself be a return address; once the push has run, the slot above
+    ///   is the function's own return address, a code pointer however it was entered: a
+    ///   call, a tail call, a PLT stub, a signal handler's `__restore_rt`, a context's or
+    ///   thread's start routine, unless its page was made non-executable meanwhile; a
+    ///   function entered by an indirect call, a PLT stub or a tail call has no return
+    ///   address that proves anything, and a hit whose caller's slot holds a code pointer
+    ///   proves nothing either). Away from the entry the top of the stack before the push
+    ///   can equal the register (`push r14; push rbp` with `r14 == rbp`, #665).
     ///
     /// Anything else is `Ambiguous`: a handler's return, or the step-off of a 1-byte
     /// instruction, puts the thread at `pc` as well. A `nop` changes nothing to tell by,
@@ -787,18 +787,24 @@ impl DebugSession {
         // entered: Hit needs a slot above that is no code pointer at all, Program a top
         // that is no return address of any call. A hit whose caller's slot holds a code
         // pointer is ambiguous.
+        // The slot above can stop being code while the function runs (its page made
+        // non-executable, W^X patching, #674): Hit also needs the alignment the ABI
+        // enters a function with, rsp 8 mod 16, which the push makes 0. Each proof alone
+        // can fail; both must hold.
         // Left (N15): a false Program needs a hit whose return address follows no call
         // (pushed, then jumped to), equal to the register, with a return address of a
-        // direct call of the function above it; a false Hit needs a function entered by
-        // a `jmp` with a slot above it that is not code. Only hand-written asm builds
-        // either.
+        // direct call of the function above it; a false Hit needs a function entered
+        // with rsp 0 mod 16 and a slot above it that is not code. Only hand-written asm
+        // (or a non-default `-mpreferred-stack-boundary`) builds either.
         let top_call = self.call_returning_to(&regions, top, function);
         let above_call = self.call_returning_to(&regions, above, function);
         let above_is_code = regions
             .iter()
             .any(|r| r.start <= above && above < r.end && r.perms.contains('x'));
         match (top_call, above_call, top == pushed) {
-            (Some(CallBefore::Into), _, false) if !above_is_code => PastSite::Hit,
+            (Some(CallBefore::Into), _, false) if !above_is_code && regs.rsp % 16 == 8 => {
+                PastSite::Hit
+            }
             (None, Some(CallBefore::Into), true) => PastSite::Program,
             _ => PastSite::Ambiguous,
         }

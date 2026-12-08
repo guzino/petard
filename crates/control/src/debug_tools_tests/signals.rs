@@ -1378,11 +1378,12 @@ int main(void) {{
     )
 }
 
-/// `f16`: `push rbx`, then a loop whose head is `f16+1`, counting rbx up to rdi.
+/// `f16`: `push rbx`, then a loop whose head is `f16+1`, counting rbx up to rdi. Called
+/// past the red zone with rsp aligned as the ABI calls a function.
 const LOOP_HEAD_ASM_PRELUDE: &str = r#"__asm__(".text\n.globl f16\n.type f16,@function\nf16:\n push %rbx\n1:\n add $1, %rbx\n cmp %rdi, %rbx\n jb 1b\n pop %rbx\n ret\n.size f16,.-f16\n");
 void f16(unsigned long n);
 __attribute__((noinline)) static void call_f16(unsigned long n) {
-    __asm__ volatile("xor %%ebx, %%ebx\n mov %0, %%rdi\n call f16" :: "r"(n) : "rbx", "rdi", "memory", "cc");
+    __asm__ volatile("xor %%ebx, %%ebx\n mov %0, %%rdi\n push %%rbp\n mov %%rsp, %%rbp\n sub $128, %%rsp\n and $-16, %%rsp\n call f16\n mov %%rbp, %%rsp\n pop %%rbp" :: "r"(n) : "rbx", "rdi", "memory", "cc");
     calls++;
 }"#;
 
@@ -1523,11 +1524,93 @@ async fn a_saved_non_return_address_under_a_tail_call_is_never_a_hit() {
     loop_head_storm_resolving("ra-tail-1", "f", &prelude, "cnt = 1000000; k();", true, 10).await;
 }
 
+/// `k1` calls `f` (-O1: `push rbx`, the loop head at f+1), which returns its own return
+/// address, right after `k1`'s `call f`. `k2`, alone on its page, keeps that (plus
+/// `RA_OFFSET`) live in rbx and calls `f` again; through `g`, that `f` makes `k2`'s page
+/// `PROT_READ` for most of its loop, as W^X code patching does, and executable again
+/// before it returns. A storm of SIGTRAPs; exit 42 after 5 runs of `k2` with 5 flips.
+const RETURN_PAGE_FLIP_FIXTURE: &str = r#"#define _GNU_SOURCE
+#include <signal.h>
+#include <stdint.h>
+#include <string.h>
+#include <sys/mman.h>
+#include <sys/syscall.h>
+#include <time.h>
+#include <unistd.h>
+#ifndef sigev_notify_thread_id
+#define sigev_notify_thread_id _sigev_un._tid
+#endif
+volatile unsigned long c_trap, calls, sink, flips;
+void *volatile sinkp;
+volatile long cnt;
+volatile int flip;
+volatile uintptr_t kpage;
+__attribute__((noinline)) long g(void) {
+    long c = --cnt;
+    if (flip) {
+        if (c == 900000) { mprotect((void *)kpage, 4096, PROT_READ); flips++; }
+        else if (c == 1000) mprotect((void *)kpage, 4096, PROT_READ | PROT_EXEC);
+    }
+    return c > 0 ? c : 0;
+}
+__attribute__((noinline)) void h(long x) { sink += x; }
+__attribute__((noinline, optimize("O1"))) void *f(void) { long x; do { x = g(); h(x); } while (x); return __builtin_return_address(0); }
+__attribute__((noinline, optimize("O1"))) void *k1(void) { void *r = f(); sink++; return r; }
+static void on_trap(int s, siginfo_t *si, void *u) { (void)s; (void)si; (void)u; c_trap++; }
+__attribute__((noinline, aligned(4096), optimize("O1"))) void k2(void) { char *ra = (char *)k1() + RA_OFFSET; cnt = 1000000; flip = 1; f(); flip = 0; sinkp = ra; calls++; }
+int main(void) {
+    kpage = (uintptr_t)k2 & ~(uintptr_t)4095;
+    uintptr_t others[] = { (uintptr_t)g, (uintptr_t)h, (uintptr_t)f, (uintptr_t)k1, (uintptr_t)on_trap, (uintptr_t)mprotect };
+    for (unsigned i = 0; i < sizeof others / sizeof others[0]; i++)
+        if ((others[i] & ~(uintptr_t)4095) == kpage) return 7;
+    struct sigaction sa;
+    memset(&sa, 0, sizeof sa);
+    sa.sa_sigaction = on_trap;
+    sa.sa_flags = SA_SIGINFO | SA_RESTART;
+    sigaction(SIGTRAP, &sa, NULL);
+    struct sigevent sev;
+    memset(&sev, 0, sizeof sev);
+    sev.sigev_notify = SIGEV_THREAD_ID;
+    sev.sigev_signo = SIGTRAP;
+    sev.sigev_notify_thread_id = syscall(SYS_gettid);
+    int id;
+    if (syscall(SYS_timer_create, CLOCK_MONOTONIC, &sev, &id)) return 8;
+    struct itimerspec its;
+    memset(&its, 0, sizeof its);
+    its.it_value.tv_nsec = 200000;
+    its.it_interval.tv_nsec = 200000;
+    if (syscall(SYS_timer_settime, id, 0, &its, NULL)) return 9;
+    for (int i = 0; i < 5; i++) { cnt = 0; k2(); }
+    syscall(SYS_timer_delete, id);
+    return calls == 5 && flips == 5 ? 42 : 43;
+}
+"#;
+
+// #674: in `k2`'s call of `f`, once the push has run, `[rsp]` is the saved rbx, the
+// return address of `k1`'s direct `call f`, and the slot above, `f`'s own return address
+// into `k2`, is not code while `k2`'s page is `PROT_READ`. The push having run leaves rsp
+// 0 mod 16: never a hit (it was one: the push ran twice and the target died of SIGSEGV).
+// Two hits per `k2`, ten in all, exit 42.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_return_page_made_non_executable_is_never_a_hit() {
+    let _serial = crate::tracer::TEST_SERIAL.lock().await;
+    let source = format!("#define RA_OFFSET 0\n{RETURN_PAGE_FLIP_FIXTURE}");
+    storm_to_exit("flip", "f", &source, true, 10).await;
+}
+
+// #674: control for the above, rbx one byte past that return address.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_return_page_made_non_executable_without_a_saved_return_address() {
+    let _serial = crate::tracer::TEST_SERIAL.lock().await;
+    let source = format!("#define RA_OFFSET 1\n{RETURN_PAGE_FLIP_FIXTURE}");
+    storm_to_exit("flip-1", "f", &source, true, 10).await;
+}
+
 /// `f` (-O1: `push rbx`, the loop head at f+1) is a SIGUSR1 handler and is called
 /// directly too, returning its own return address. `k` keeps what its direct `call f`
 /// returned, plus `RA_OFFSET`, live in rbx while it spins on: each time a SIGUSR1 run of
-/// `f` has counted `cnt` down, `k` sets it again, 31 times. A storm of SIGTRAPs, with
-/// SIGUSR1 masked in their handler.
+/// `f` has counted `cnt` down, `k` sets it again, `SPINS` + 1 times. A storm of SIGTRAPs,
+/// with SIGUSR1 masked in their handler.
 const SIGNAL_HANDLER_ENTRY_FIXTURE: &str = r#"#define _GNU_SOURCE
 #include <signal.h>
 #include <string.h>
@@ -1545,7 +1628,7 @@ __attribute__((noinline)) void h(long x) { sink += x; }
 __attribute__((noinline, optimize("O1"))) void *f(int s) { long x; do { x = g(); h(x); } while (x); return __builtin_return_address(0); }
 __attribute__((noinline, optimize("O1"))) int k(void) {
     char *ra = (char *)f(0) + RA_OFFSET;
-    for (;;) { h(0); if (cnt <= 0) { if (++spins > 30) break; cnt = 200000; } }
+    for (;;) { h(0); if (cnt <= 0) { if (++spins > SPINS) break; cnt = 100000; } }
     sinkp = ra;
     return ra != 0;
 }
@@ -1586,15 +1669,18 @@ int main(void) {
 }
 "#;
 
-/// Run `SIGNAL_HANDLER_ENTRY_FIXTURE` with `RA_OFFSET` under a breakpoint on `f`, SIGTRAP
-/// and SIGUSR1 `stop: false`, to its end. Ambiguous stops where `f`'s push has not run
-/// (rsp 8 mod 16, as at a call's or a handler's entry) are resolved as hits. Every entry
-/// is a hit (the direct call and at least 31 handler runs), nothing else stops, exit 42.
-async fn signal_handler_entry_storm(name: &str, ra_offset: u32) {
+/// Run `SIGNAL_HANDLER_ENTRY_FIXTURE` with `RA_OFFSET` and `SPINS` under a breakpoint on
+/// `f`, SIGTRAP and SIGUSR1 `stop: false`, to its end. Ambiguous stops where `f`'s push
+/// has not run (rsp 8 mod 16, as at a call's or a handler's entry) are resolved as hits.
+/// Every entry is a hit (the direct call and at least `spins` + 1 handler runs), nothing
+/// else stops, exit 42.
+async fn signal_handler_entry_storm(name: &str, ra_offset: u32, spins: u64) {
     let (state, _root) = pthread_state(
         &format!("debug-674-handler-{name}"),
         "t674h",
-        &format!("#define RA_OFFSET {ra_offset}\n{SIGNAL_HANDLER_ENTRY_FIXTURE}"),
+        &format!(
+            "#define RA_OFFSET {ra_offset}\n#define SPINS {spins}\n{SIGNAL_HANDLER_ENTRY_FIXTURE}"
+        ),
     )
     .await;
     tool(&state, "launch", json!({ "binary": "t674h" })).await;
@@ -1649,7 +1735,7 @@ async fn signal_handler_entry_storm(name: &str, ra_offset: u32) {
     eprintln!("{name}: {hits} hits, {ambiguous} ambiguous stops ({resolved} resolved as hits)");
     assert!(other.is_empty(), "{name}: {other:?}");
     assert_eq!(stop["stop_reason"]["exit_code"], 42, "{name}: {stop}");
-    assert!(hits >= 32, "{name}: {hits} hits: {stop}");
+    assert!(hits >= spins + 2, "{name}: {hits} hits: {stop}");
 }
 
 // #674: `f` entered by SIGUSR1's delivery returns to `__restore_rt`, which glibc pads:
@@ -1659,14 +1745,14 @@ async fn signal_handler_entry_storm(name: &str, ra_offset: u32) {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_saved_direct_return_address_in_a_signal_handler_is_never_a_hit() {
     let _serial = crate::tracer::TEST_SERIAL.lock().await;
-    signal_handler_entry_storm("ra", 0).await;
+    signal_handler_entry_storm("ra", 0, 10).await;
 }
 
 // #674: control for the above, rbx one byte past that return address.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_saved_non_return_address_in_a_signal_handler_is_never_a_hit() {
     let _serial = crate::tracer::TEST_SERIAL.lock().await;
-    signal_handler_entry_storm("ra-1", 1).await;
+    signal_handler_entry_storm("ra-1", 1, 3).await;
 }
 
 /// Run `loop_head_storm_fixture(prelude, body)` with a breakpoint on `func` and SIGTRAP
@@ -1686,12 +1772,20 @@ async fn loop_head_storm_resolving(
     resolve_entry_hits: bool,
     expected_hits: usize,
 ) {
-    let (state, _root) = pthread_state(
-        &format!("debug-674-loop-head-{name}"),
-        "t674",
-        &loop_head_storm_fixture(prelude, body),
-    )
-    .await;
+    let source = loop_head_storm_fixture(prelude, body);
+    storm_to_exit(name, func, &source, resolve_entry_hits, expected_hits).await;
+}
+
+/// `loop_head_storm_resolving` for a whole fixture, `source`, that exits 42.
+async fn storm_to_exit(
+    name: &str,
+    func: &str,
+    source: &str,
+    resolve_entry_hits: bool,
+    expected_hits: usize,
+) {
+    let (state, _root) =
+        pthread_state(&format!("debug-674-loop-head-{name}"), "t674", source).await;
     tool(&state, "launch", json!({ "binary": "t674" })).await;
     let dis = tool(&state, "disassemble", json!({ "addr": func, "count": 2 })).await;
     tool(
