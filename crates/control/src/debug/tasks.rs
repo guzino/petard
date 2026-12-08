@@ -83,6 +83,16 @@ impl DebugSession {
 
     fn resume_task(&mut self, tid: i32) -> Result<()> {
         self.note_restart_block(tid);
+        // On an `int3` of ours the owed SIGTRAP waits for that trap: queued now, the trap
+        // would merge into it again (#665).
+        let resumed_on_owed_site = self
+            .active_slot()?
+            .tasks
+            .get(tid)
+            .and_then(|t| Some((t.owed_program_trap?.0, t.resume_pc?)))
+            .and_then(|(site, pc)| (site == pc).then_some(site));
+        let owed_waits = resumed_on_owed_site
+            .is_some_and(|site| self.int3_planted_before(Pid::from_raw(tid), site + 1));
         let sig = {
             let task = self
                 .active_slot_mut()?
@@ -93,7 +103,12 @@ impl DebugSession {
             task.wchan_before_stop = None;
             task.signal_pc = None;
             task.resumes += 1;
-            let program_trap = task.program_trap.take();
+            let owed = if owed_waits {
+                None
+            } else {
+                task.owed_program_trap.take().map(|(_, si)| si)
+            };
+            let program_trap = task.program_trap.take().or(owed);
             let reblock = std::mem::take(&mut task.reblock_sigtrap);
             let resume = task.take_resume_signal();
             if let Some((sig, si)) = resume {

@@ -12,13 +12,18 @@ impl DebugSession {
     }
 
     pub(super) fn regions_and_resolver(&mut self) -> Result<(Vec<memory::MemRegion>, Resolver)> {
+        let regions = memory::read_regions(self.active_slot()?.mem_task().as_raw())?;
+        let resolver = self.resolver_in(&regions)?;
+        Ok((regions, resolver))
+    }
+
+    /// `resolver` over the target's mappings already read.
+    pub(super) fn resolver_in(&mut self, regions: &[memory::MemRegion]) -> Result<Resolver> {
         let slot = self.active_slot()?;
         let pid = slot.pid.as_raw();
         let via = slot.mem_task().as_raw();
         let binary = slot.binary.clone();
-        let regions = memory::read_regions(via)?;
-        let resolver = self.symbols.resolver(pid, via, &regions, binary.as_deref());
-        Ok((regions, resolver))
+        Ok(self.symbols.resolver(pid, via, regions, binary.as_deref()))
     }
 
     /// Address argument → runtime address: an integer, or a string holding a number,

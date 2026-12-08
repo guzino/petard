@@ -58,6 +58,16 @@ pub struct Task {
     /// on the next `PTRACE_CONT` or detach, not on a single-step (whose own trap would
     /// merge into it once more).
     pub program_trap: Option<SigInfo>,
+    /// The stop just reported is an ambiguous SIGTRAP one past the software breakpoint at
+    /// this site (#661) that met SIGTRAP reset by the kernel: if it was the site's hit, it
+    /// merged into this SIGTRAP of the program's, blocked and pending (#665).
+    pub ambiguous_trap: Option<(u64, SigInfo)>,
+    /// `ambiguous_trap` resolved as the hit (`set_regs rip=site`, then `continue {signal:
+    /// "suppress"}`): the program's SIGTRAP is owed back to it, blocked and pending (#665).
+    /// It becomes `program_trap` at the thread's next debugger trap (the site's `int3`,
+    /// which would merge into it again if it were queued before), or is queued on any
+    /// other `PTRACE_CONT` (not from the site with its `int3` in place), or on detach.
+    pub owed_program_trap: Option<(u64, SigInfo)>,
     /// RIP when that stop was reported: the faulting instruction of a fault, kept
     /// because `set_regs` may move RIP before the resume.
     pub signal_pc: Option<u64>,
@@ -121,13 +131,17 @@ impl Task {
     /// In a stop that holds nothing for its next resume: no stop to report, no signal
     /// to deliver, drop or put back, not exiting, not new. Resuming it with no signal
     /// and stopping it again before it runs an instruction changes nothing for it (a
-    /// SIGTRAP to block again, `reblock_sigtrap`, waits for the resume that runs it).
+    /// SIGTRAP to block again, `reblock_sigtrap`, waits for the resume that runs it). A
+    /// program SIGTRAP owed back, or an ambiguous merge the user may resolve as a hit
+    /// (#665), is something held: the resume would queue it back or settle it.
     pub fn holds_nothing_for_resume(&self) -> bool {
         self.stopped
             && self.held.is_none()
             && self.deliver.is_none()
             && self.withheld.is_none()
             && self.program_trap.is_none()
+            && self.owed_program_trap.is_none()
+            && self.ambiguous_trap.is_none()
             && !self.exiting
             && !self.exit_seen
             && !self.awaiting_initial_stop
@@ -228,6 +242,7 @@ impl Task {
         let si = sig.and_then(|sig| self.siginfo_for(sig));
         self.siginfo = None;
         self.deliver_siginfo = None;
+        self.ambiguous_trap = None;
         sig.map(|sig| (sig, si))
     }
 
@@ -1027,5 +1042,27 @@ mod tests {
             Some(Signal::SIGUSR1)
         );
         assert!(replaced.passed_beside_foreign_stop(Some(own)).is_none());
+    }
+
+    // #665: a program SIGTRAP owed back, or an ambiguous merge waiting to be resolved,
+    // is held for the next resume: the SIGSTOP swallow must not resume such a thread.
+    #[test]
+    fn an_owed_or_ambiguous_program_trap_is_held_for_resume() {
+        let trap = SigInfo::sent_by(libc::SIGTRAP, 7, 0);
+        let idle = Task {
+            stopped: true,
+            ..Task::default()
+        };
+        assert!(idle.holds_nothing_for_resume());
+        let owed = Task {
+            owed_program_trap: Some((0x1000, trap)),
+            ..idle.clone()
+        };
+        assert!(!owed.holds_nothing_for_resume());
+        let ambiguous = Task {
+            ambiguous_trap: Some((0x1000, trap)),
+            ..idle
+        };
+        assert!(!ambiguous.holds_nothing_for_resume());
     }
 }

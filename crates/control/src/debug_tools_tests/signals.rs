@@ -876,12 +876,50 @@ int main(void) {
 }
 "#;
 
+/// `continue` stops one past the breakpoint `bp` on 1-byte `site` with an ambiguous
+/// SIGTRAP that met SIGTRAP reset by the kernel (#661, #665), not rewound; resolved as its
+/// `note` says (`set_regs rip=site`, `continue {signal: "suppress"}`), `bp` reports the hit.
+async fn resolve_ambiguous_merge_as_hit(
+    state: &Arc<Mutex<AppState>>,
+    site: u64,
+    bp: &Value,
+    i: usize,
+) {
+    let stop = cont(state).await;
+    let r = &stop["stop_reason"];
+    assert_eq!(
+        (text(&r["kind"]), text(&r["signal"])),
+        ("signal", "SIGTRAP"),
+        "merge {i}: {stop}"
+    );
+    let note = text(&r["note"]);
+    assert!(note.contains("cannot tell"), "merge {i}: {stop}");
+    assert!(note.contains("blocks SIGTRAP again"), "merge {i}: {stop}");
+    let rip = tool(state, "get_regs", json!({})).await["regs"]["rip"].as_u64();
+    assert_eq!(rip, Some(site + 1), "merge {i}: not rewound: {stop}");
+    tool(state, "set_regs", json!({ "regs": { "rip": site } })).await;
+    let stop = within(
+        state,
+        std::time::Duration::from_secs(20),
+        tool(state, "continue", json!({ "signal": "suppress" })),
+    )
+    .await
+    .expect("continue returned");
+    assert_eq!(
+        stop["stop_reason"]["breakpoint_id"], *bp,
+        "merge {i}: {stop}"
+    );
+}
+
 // #661: the second hit merges into the program's blocked SIGTRAP one past the 1-byte
 // `nop` site, the RIP the previous continue resumed from with SIGTRAP unblocked. Nothing
 // proves it a hit (a handler's return lands there too), so it is reported as the
 // program's SIGTRAP, not rewound, with a `note`. Resolved as the note says (RIP back on
 // the site, the signal suppressed), the breakpoint reports the hit and the target runs
-// on: three hits, `tick1` run three times, exit 43 (the program's SIGTRAP was dropped).
+// on. The kernel had reset SIGTRAP: Petard blocks it again and gives the program its
+// SIGTRAP back, blocked and pending (#665), so the third hit merges into it too and is
+// resolved the same way: three hits, `tick1` run three times, and the target exits 42
+// (it used to see SIGTRAP neither pending nor blocked, and exit 43).
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_unprovable_merge_one_past_a_one_byte_site_is_reported_with_a_note() {
     let _serial = crate::tracer::TEST_SERIAL.lock().await;
@@ -891,27 +929,11 @@ async fn an_unprovable_merge_one_past_a_one_byte_site_is_reported_with_a_note() 
     let site = symbol_addr(&state, "tick1").await;
     let stop = cont(&state).await;
     assert_eq!(stop["stop_reason"]["breakpoint_id"], bp["id"], "{stop}");
-    let stop = cont(&state).await;
-    let r = &stop["stop_reason"];
-    assert_eq!(
-        (text(&r["kind"]), text(&r["signal"])),
-        ("signal", "SIGTRAP"),
-        "{stop}"
-    );
-    assert!(text(&r["note"]).contains("cannot tell"), "{stop}");
-    let rip = tool(&state, "get_regs", json!({})).await["regs"]["rip"].as_u64();
-    assert_eq!(rip, Some(site + 1), "not rewound: {stop}");
-    tool(&state, "set_regs", json!({ "regs": { "rip": site } })).await;
-    let stop = within(
-        &state,
-        std::time::Duration::from_secs(20),
-        tool(&state, "continue", json!({ "signal": "suppress" })),
-    )
-    .await
-    .expect("continue returned");
-    assert_eq!(stop["stop_reason"]["breakpoint_id"], bp["id"], "{stop}");
+    for i in 0..2 {
+        resolve_ambiguous_merge_as_hit(&state, site, &bp["id"], i).await;
+    }
     let (seen, stop) = stops_to_exit(&state, 8).await;
-    assert_eq!(stop["stop_reason"]["exit_code"], 43, "{seen:?} {stop}");
+    assert_eq!(stop["stop_reason"]["exit_code"], 42, "{seen:?} {stop}");
     assert_eq!(read_u64_at(&state, "ticks").await, 3, "{seen:?}");
     let hits = state
         .lock()
@@ -919,6 +941,60 @@ async fn an_unprovable_merge_one_past_a_one_byte_site_is_reported_with_a_note() 
         .session
         .hit_count(bp["id"].as_u64().unwrap());
     assert_eq!(hits, Some(3), "{seen:?}");
+}
+
+/// `tf` (`push rbx`) entered through `ttc`, a tail call (`jmp tf`), from `tw`, which
+/// leaves rbx equal to the return address of its `call ttc` and, in the slot above it,
+/// one of a (never run) direct `call tf`. Called once with SIGTRAP blocked and pending.
+const TAIL_CALL_PROGRAM_FIXTURE: &str = r#"#define _GNU_SOURCE
+#include <signal.h>
+volatile unsigned long ticks, pend, blk;
+__asm__(".text\n"
+        ".globl tf\n.type tf,@function\ntf:\n push %rbx\n lock incq ticks(%rip)\n pop %rbx\n ret\n.size tf,.-tf\n"
+        ".globl ttc\n.type ttc,@function\nttc:\n jmp tf\n.size ttc,.-ttc\n"
+        ".globl tw\n.type tw,@function\ntw:\n push %rbx\n lea 2f(%rip), %rax\n push %rax\n"
+        " lea 1f(%rip), %rbx\n call ttc\n1:\n pop %rax\n pop %rbx\n ret\n call tf\n2:\n ud2\n"
+        ".size tw,.-tw\n");
+void tw(void);
+int main(void) {
+    sigset_t s, p, cur;
+    sigemptyset(&s);
+    sigaddset(&s, SIGTRAP);
+    sigprocmask(SIG_BLOCK, &s, 0);
+    raise(SIGTRAP);
+    tw();
+    sigpending(&p);
+    sigprocmask(SIG_BLOCK, 0, &cur);
+    pend = sigismember(&p, SIGTRAP);
+    blk = sigismember(&cur, SIGTRAP);
+    return ticks == 1 && pend && blk ? 42 : 43;
+}
+"#;
+
+// #674: the hit at `tf`'s entry push merges into the program's blocked SIGTRAP. `tf` was
+// entered by a tail call, so `[rsp]` is the return address of a call of `ttc`, which rbx
+// equals, and the slot above is one of a direct call of `tf`: what the push leaves once
+// it has run. That a call of another function is on top proves nothing either way (it
+// used to prove the push had run: the hit was delivered as the program's SIG_DFL
+// SIGTRAP, ending the target). Ambiguous, resolved as a hit, the target exits 42.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_tail_called_entry_hit_is_never_the_programs() {
+    let _serial = crate::tracer::TEST_SERIAL.lock().await;
+    let (state, _root) =
+        pthread_state("debug-674-tail-program", "t674p", TAIL_CALL_PROGRAM_FIXTURE).await;
+    tool(&state, "launch", json!({ "binary": "t674p" })).await;
+    let bp = tool(&state, "set_breakpoint", json!({ "addr": "tf" })).await;
+    let site = symbol_addr(&state, "tf").await;
+    resolve_ambiguous_merge_as_hit(&state, site, &bp["id"], 0).await;
+    let (seen, stop) = stops_to_exit(&state, 8).await;
+    assert_eq!(stop["stop_reason"]["exit_code"], 42, "{seen:?} {stop}");
+    assert_eq!(read_u64_at(&state, "ticks").await, 1, "{seen:?}");
+    let hits = state
+        .lock()
+        .await
+        .session
+        .hit_count(bp["id"].as_u64().unwrap());
+    assert_eq!(hits, Some(1), "{seen:?}");
 }
 
 /// A process-directed SIGTRAP (`kill`) pending and blocked while `tick` runs three times.
@@ -1094,4 +1170,668 @@ async fn a_program_sigtrap_past_a_site_after_a_handler_returns_is_not_a_hit() {
             "{trap_stop}: {seen:?} {stop}"
         );
     }
+}
+
+/// `f15` saves `r14`, then `rbp` (a prologue's second push, `f15+2`), and is called with
+/// `r14 == rbp`: before that push runs, the top of the stack already equals `rbp`. Called
+/// once with SIGTRAP unblocked, then twice with it blocked and raised (pending).
+const PUSH_RBP_MID_PROLOGUE_FIXTURE: &str = r#"#define _GNU_SOURCE
+#include <signal.h>
+volatile unsigned long ticks, pend, blk;
+__asm__(".text\n.globl f15\n.type f15,@function\nf15:\n push %r14\n push %rbp\n lock incq ticks(%rip)\n pop %rbp\n pop %r14\n ret\n.size f15,.-f15\n");
+void f15(void);
+__attribute__((noinline)) static void call_f15(void) {
+    __asm__ volatile("mov %%rbp, %%r14\n call f15" ::: "r14", "memory");
+}
+int main(void) {
+    call_f15();
+    sigset_t s, p, cur;
+    sigemptyset(&s);
+    sigaddset(&s, SIGTRAP);
+    sigprocmask(SIG_BLOCK, &s, 0);
+    raise(SIGTRAP);
+    call_f15();
+    call_f15();
+    sigpending(&p);
+    sigprocmask(SIG_BLOCK, 0, &cur);
+    pend = sigismember(&p, SIGTRAP);
+    blk = sigismember(&cur, SIGTRAP);
+    return ticks == 3 && pend && blk ? 42 : 43;
+}
+"#;
+
+// #665 N9: hits 2 and 3 of a breakpoint on the `push rbp` at `f15+2` merge into the
+// program's blocked, pending SIGTRAP. `[rsp] == rbp` there proves nothing (the push has
+// not run; the top of the stack is the saved `r14`): only at a function's entry is the
+// top known to be the return address. Each is reported as an ambiguous SIGTRAP with a
+// `note`, never as the program's own (whose delivery at SIG_DFL killed the target).
+// Resolved as the note says, SIGTRAP is blocked again and the program's SIGTRAP given
+// back (N10): three hits, and the target ends 42 with it still pending and blocked.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_push_rbp_mid_prologue_with_rbp_on_top_of_the_stack_is_ambiguous() {
+    let _serial = crate::tracer::TEST_SERIAL.lock().await;
+    let (state, _root) = pthread_state(
+        "debug-665-mid-prologue",
+        "t665a",
+        PUSH_RBP_MID_PROLOGUE_FIXTURE,
+    )
+    .await;
+    tool(&state, "launch", json!({ "binary": "t665a" })).await;
+    let site = symbol_addr(&state, "f15").await + 2;
+    let bp = tool(&state, "set_breakpoint", json!({ "addr": site })).await;
+    let stop = cont(&state).await;
+    assert_eq!(stop["stop_reason"]["breakpoint_id"], bp["id"], "{stop}");
+    for i in 0..2 {
+        resolve_ambiguous_merge_as_hit(&state, site, &bp["id"], i).await;
+    }
+    let (seen, stop) = stops_to_exit(&state, 8).await;
+    assert_eq!(stop["stop_reason"]["exit_code"], 42, "{seen:?} {stop}");
+    assert_eq!(read_u64_at(&state, "ticks").await, 3, "{seen:?}");
+    let hits = state
+        .lock()
+        .await
+        .session
+        .hit_count(bp["id"].as_u64().unwrap());
+    assert_eq!(hits, Some(3), "{seen:?}");
+}
+
+/// A thread-directed SIGTRAP timer every 200 us while `tickb` (`push rbx` first) and
+/// `tickc` (`endbr64`, then `push rbp`) run 40 times each; the handler counts. Exits 42
+/// when both ran 40 times and the handler never saw a debugger trap's si_code.
+const ENTRY_PUSH_STORM_FIXTURE: &str = r#"#define _GNU_SOURCE
+#include <signal.h>
+#include <string.h>
+#include <sys/syscall.h>
+#include <time.h>
+#include <unistd.h>
+#ifndef sigev_notify_thread_id
+#define sigev_notify_thread_id _sigev_un._tid
+#endif
+volatile unsigned long ticks, c_trap, bad_code, work;
+__asm__(".text\n.globl tickb\n.type tickb,@function\ntickb:\n push %rbx\n lock incq ticks(%rip)\n pop %rbx\n ret\n.size tickb,.-tickb\n"
+        ".globl tickc\n.type tickc,@function\ntickc:\n endbr64\n push %rbp\n lock incq ticks(%rip)\n pop %rbp\n ret\n.size tickc,.-tickc\n");
+void tickb(void);
+void tickc(void);
+static void on_trap(int sig, siginfo_t *si, void *uc) {
+    (void)sig; (void)uc;
+    c_trap++;
+    if (si->si_code > 0) bad_code = (unsigned long)si->si_code;
+}
+int main(void) {
+    struct sigaction sa;
+    memset(&sa, 0, sizeof sa);
+    sa.sa_sigaction = on_trap;
+    sa.sa_flags = SA_SIGINFO | SA_RESTART;
+    sigaction(SIGTRAP, &sa, NULL);
+    struct sigevent sev;
+    memset(&sev, 0, sizeof sev);
+    sev.sigev_notify = SIGEV_THREAD_ID;
+    sev.sigev_signo = SIGTRAP;
+    sev.sigev_notify_thread_id = syscall(SYS_gettid);
+    int id;
+    if (syscall(SYS_timer_create, CLOCK_MONOTONIC, &sev, &id)) return 8;
+    struct itimerspec its;
+    memset(&its, 0, sizeof its);
+    its.it_value.tv_nsec = 200000;
+    its.it_interval.tv_nsec = 200000;
+    if (syscall(SYS_timer_settime, id, 0, &its, NULL)) return 9;
+    for (int i = 0; i < 40; i++) {
+        tickb();
+        tickc();
+        for (int j = 0; j < 100000; j++) work++;
+    }
+    syscall(SYS_timer_delete, id);
+    return bad_code ? 43 : (ticks == 80 ? 42 : 44);
+}
+"#;
+
+// #665 N8: under a thread-directed SIGTRAP storm with SIGTRAP `stop: false`, a 1-byte
+// `push rbx`, or a `push rbp` after `endbr64`, at a function's entry proves each sent
+// SIGTRAP one past it: the program's (the push ran: passed through without a stop) or a
+// merged hit (the return address still on top: rewound). No ambiguous stop, no hit lost.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_sigtrap_storm_past_entry_pushes_is_never_ambiguous() {
+    let _serial = crate::tracer::TEST_SERIAL.lock().await;
+    let (state, _root) = pthread_state(
+        "debug-665-entry-push-storm",
+        "t665b",
+        ENTRY_PUSH_STORM_FIXTURE,
+    )
+    .await;
+    tool(&state, "launch", json!({ "binary": "t665b" })).await;
+    tool(
+        &state,
+        "signal_policy",
+        json!({ "signals": ["SIGTRAP"], "stop": false }),
+    )
+    .await;
+    let bb = tool(&state, "set_breakpoint", json!({ "addr": "tickb" })).await;
+    let tickc = symbol_addr(&state, "tickc").await;
+    let bc = tool(&state, "set_breakpoint", json!({ "addr": tickc + 4 })).await;
+    let (mut hits_b, mut hits_c, mut other) = (0, 0, Vec::new());
+    let mut stop = Value::Null;
+    for _ in 0..400 {
+        stop = within(
+            &state,
+            std::time::Duration::from_secs(60),
+            tool(&state, "continue", json!({ "timeout_ms": 30000 })),
+        )
+        .await
+        .expect("continue returned");
+        let r = &stop["stop_reason"];
+        if r["kind"] == "exiting" || r["kind"] == "exited" {
+            break;
+        }
+        if r["breakpoint_id"] == bb["id"] {
+            hits_b += 1;
+        } else if r["breakpoint_id"] == bc["id"] {
+            hits_c += 1;
+        } else {
+            other.push(r.to_string());
+        }
+    }
+    assert!(other.is_empty(), "no other stop: {other:?}");
+    assert_eq!((hits_b, hits_c), (40, 40), "{stop}");
+    assert_eq!(stop["stop_reason"]["exit_code"], 42, "{stop}");
+}
+
+/// The thread-directed 200 us SIGTRAP timer of `ENTRY_PUSH_STORM_FIXTURE`, a handler
+/// counting, around `body`, which calls a function with a breakpoint on its entry five
+/// times. Exits 42 when all five calls returned.
+fn loop_head_storm_fixture(prelude: &str, body: &str) -> String {
+    format!(
+        r#"#define _GNU_SOURCE
+#include <signal.h>
+#include <string.h>
+#include <sys/syscall.h>
+#include <time.h>
+#include <unistd.h>
+#ifndef sigev_notify_thread_id
+#define sigev_notify_thread_id _sigev_un._tid
+#endif
+volatile unsigned long c_trap, calls;
+{prelude}
+static void on_trap(int s, siginfo_t *si, void *u) {{ (void)s; (void)si; (void)u; c_trap++; }}
+int main(void) {{
+    struct sigaction sa;
+    memset(&sa, 0, sizeof sa);
+    sa.sa_sigaction = on_trap;
+    sa.sa_flags = SA_SIGINFO | SA_RESTART;
+    sigaction(SIGTRAP, &sa, NULL);
+    struct sigevent sev;
+    memset(&sev, 0, sizeof sev);
+    sev.sigev_notify = SIGEV_THREAD_ID;
+    sev.sigev_signo = SIGTRAP;
+    sev.sigev_notify_thread_id = syscall(SYS_gettid);
+    int id;
+    if (syscall(SYS_timer_create, CLOCK_MONOTONIC, &sev, &id)) return 8;
+    struct itimerspec its;
+    memset(&its, 0, sizeof its);
+    its.it_value.tv_nsec = 200000;
+    its.it_interval.tv_nsec = 200000;
+    if (syscall(SYS_timer_settime, id, 0, &its, NULL)) return 9;
+    for (int i = 0; i < 5; i++) {{ {body} }}
+    syscall(SYS_timer_delete, id);
+    return calls == 5 ? 42 : 43;
+}}
+"#
+    )
+}
+
+/// `f16`: `push rbx`, then a loop whose head is `f16+1`, counting rbx up to rdi. Called
+/// past the red zone with rsp aligned as the ABI calls a function.
+const LOOP_HEAD_ASM_PRELUDE: &str = r#"__asm__(".text\n.globl f16\n.type f16,@function\nf16:\n push %rbx\n1:\n add $1, %rbx\n cmp %rdi, %rbx\n jb 1b\n pop %rbx\n ret\n.size f16,.-f16\n");
+void f16(unsigned long n);
+__attribute__((noinline)) static void call_f16(unsigned long n) {
+    __asm__ volatile("xor %%ebx, %%ebx\n mov %0, %%rdi\n push %%rbp\n mov %%rsp, %%rbp\n sub $128, %%rsp\n and $-16, %%rsp\n call f16\n mov %%rbp, %%rsp\n pop %%rbp" :: "r"(n) : "rbx", "rdi", "memory", "cc");
+    calls++;
+}"#;
+
+/// `f` at -O1: gcc emits `push rbx` (or `push rbp`), then the loop head `call g` at f+1.
+const LOOP_HEAD_O1_PRELUDE: &str = r#"volatile unsigned long sink;
+volatile long cnt;
+__attribute__((noinline)) long g(void) { return --cnt > 0 ? cnt : 0; }
+__attribute__((noinline)) void h(long x) { sink += x; }
+__attribute__((noinline, optimize("O1"))) void f(void) { long x; do { x = g(); h(x); } while (x); }"#;
+
+// #674: a function's entry `push rbx` whose next instruction is a loop head. Once the
+// push has run, the loop changes rbx, so a storm SIGTRAP taken at the loop head finds
+// `[rsp]` (rbx as pushed) unequal to rbx: no proof the push has not run (the top of the
+// stack is no return address). It is reported as ambiguous, never rewound onto the push
+// (which ran it twice and corrupted the stack): one hit per call, and the target ends 42.
+// Each ambiguous stop is the program's here, so `continue` delivers it to its handler.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_storm_at_a_loop_head_after_an_entry_push_is_never_a_hit() {
+    let _serial = crate::tracer::TEST_SERIAL.lock().await;
+    loop_head_storm("asm", "f16", LOOP_HEAD_ASM_PRELUDE, "call_f16(2000000UL);").await;
+}
+
+// #674: as above, from C at -O1 (`push rbx; 1: call g; ...; jne 1b`).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_storm_at_an_o1_loop_head_after_an_entry_push_is_never_a_hit() {
+    let _serial = crate::tracer::TEST_SERIAL.lock().await;
+    loop_head_storm(
+        "o1",
+        "f",
+        LOOP_HEAD_O1_PRELUDE,
+        "cnt = 1000000; f(); calls++;",
+    )
+    .await;
+}
+
+/// `LOOP_HEAD_O1_PRELUDE`'s `f`, called by `gtrace` through a function pointer; `gtrace`
+/// keeps its own return address (right after an indirect `call`) in rbx across the call.
+const SAVED_RETURN_ADDRESS_PRELUDE: &str = r#"volatile unsigned long sink;
+void *volatile sinkp;
+volatile long cnt;
+__attribute__((noinline)) long g(void) { return --cnt > 0 ? cnt : 0; }
+__attribute__((noinline)) void h(long x) { sink += x; }
+__attribute__((noinline, optimize("O1"))) void f(void) { long x; do { x = g(); h(x); } while (x); }
+__attribute__((noinline, optimize("O1"))) void gtrace(void) { void *ra = __builtin_return_address(0); f(); sinkp = ra; calls++; }
+void (*volatile gp)(void) = gtrace;"#;
+
+// #674: as above, with the rbx that `f`'s entry push saves being a return address (after
+// an indirect call), which a top-of-stack check alone takes for the push not having run.
+// The slot above it (`f`'s own return address) shows the push has run: never a hit.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_saved_register_holding_a_return_address_is_never_a_hit() {
+    let _serial = crate::tracer::TEST_SERIAL.lock().await;
+    loop_head_storm(
+        "saved-ra",
+        "f",
+        SAVED_RETURN_ADDRESS_PRELUDE,
+        "cnt = 1000000; gp();",
+    )
+    .await;
+}
+
+/// `SAVED_RETURN_ADDRESS_PRELUDE` with `gtrace` reaching `f` through `tc`, a tail call
+/// (`jmp f`): written as gcc -O2 emits it (`asm`), or left to gcc's sibling-call
+/// optimization.
+fn tail_call_prelude(asm: bool) -> String {
+    let tc = if asm {
+        r#"__asm__(".text\n.globl tc\n.type tc,@function\ntc:\n jmp f\n.size tc,.-tc\n");
+void tc(void);"#
+    } else {
+        r#"__attribute__((noinline, optimize("O1", "optimize-sibling-calls"))) void tc(void) { f(); }"#
+    };
+    format!(
+        r#"volatile unsigned long sink;
+void *volatile sinkp;
+volatile long cnt;
+__attribute__((noinline)) long g(void) {{ return --cnt > 0 ? cnt : 0; }}
+__attribute__((noinline)) void h(long x) {{ sink += x; }}
+__attribute__((noinline, optimize("O1"))) void f(void) {{ long x; do {{ x = g(); h(x); }} while (x); }}
+{tc}
+__attribute__((noinline, optimize("O1"))) void gtrace(void) {{ void *ra = __builtin_return_address(0); tc(); sinkp = ra; calls++; }}
+void (*volatile gp)(void) = gtrace;"#
+    )
+}
+
+// #674: as above with `f` entered by a tail call. Once the push has run, the top of the
+// stack is a return address after an indirect call and the slot above it one after a
+// call of `tc`, neither of them a direct call of `f`: never a hit. No return address
+// proves a hit either, so a hit merged with a storm SIGTRAP is an ambiguous stop too,
+// resolved as the note says (the push has not run: rsp is still 8 mod 16).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_tail_called_entry_push_is_never_a_hit() {
+    let _serial = crate::tracer::TEST_SERIAL.lock().await;
+    let prelude = tail_call_prelude(true);
+    loop_head_storm_resolving("tail-asm", "f", &prelude, "cnt = 1000000; gp();", true, 5).await;
+}
+
+// #674: as above, the tail call from gcc's sibling-call optimization.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_sibling_called_entry_push_is_never_a_hit() {
+    let _serial = crate::tracer::TEST_SERIAL.lock().await;
+    let prelude = tail_call_prelude(false);
+    loop_head_storm_resolving("tail-c", "f", &prelude, "cnt = 1000000; gp();", true, 5).await;
+}
+
+/// `f` (-O1: `push rbx`, the loop head at f+1) returns its own return address. `k` keeps
+/// what its direct `call f` returns, the address right after that call, live in rbx,
+/// then reaches `f` again through `tc`, a sibling call (`jmp f`): two calls of `f` per
+/// `k`. `RA_OFFSET` is added to the address `k` keeps.
+const SAVED_DIRECT_RETURN_PRELUDE: &str = r#"volatile unsigned long sink;
+void *volatile sinkp;
+volatile long cnt;
+__attribute__((noinline)) long g(void) { return --cnt > 0 ? cnt : 0; }
+__attribute__((noinline)) void h(long x) { sink += x; }
+__attribute__((noinline, optimize("O1"))) void *f(void) { long x; do { x = g(); h(x); } while (x); return __builtin_return_address(0); }
+__attribute__((noinline, optimize("O1", "optimize-sibling-calls"))) void tc(void) { f(); }
+__attribute__((noinline, optimize("O1"))) void k(void) { char *ra = (char *)f() + RA_OFFSET; cnt = 1000000; tc(); sinkp = ra; calls++; }"#;
+
+// #674: in the tail-called `f`, once its push has run, `[rsp]` is the saved rbx: the
+// return address of `k`'s direct `call f`. The slot above is `f`'s own return address,
+// after the `call tc` of another function. That pair, a direct call of `f` on top and a
+// call of another function above, is also what a hit leaves at an entry reached by a
+// direct call whose caller's slot holds a return address: it proves nothing, never a
+// hit (it was one: the push ran twice and the target died of SIGSEGV). Ambiguous,
+// resolved as a hit only where the push has not run: ten hits, exit 42.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_saved_direct_return_address_under_a_tail_call_is_never_a_hit() {
+    let _serial = crate::tracer::TEST_SERIAL.lock().await;
+    let prelude = format!("#define RA_OFFSET 0\n{SAVED_DIRECT_RETURN_PRELUDE}");
+    loop_head_storm_resolving("ra-tail", "f", &prelude, "cnt = 1000000; k();", true, 10).await;
+}
+
+// #674: control for the above, rbx one byte past that return address (no return address
+// at all): ten hits, exit 42.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_saved_non_return_address_under_a_tail_call_is_never_a_hit() {
+    let _serial = crate::tracer::TEST_SERIAL.lock().await;
+    let prelude = format!("#define RA_OFFSET 1\n{SAVED_DIRECT_RETURN_PRELUDE}");
+    loop_head_storm_resolving("ra-tail-1", "f", &prelude, "cnt = 1000000; k();", true, 10).await;
+}
+
+/// `k1` calls `f` (-O1: `push rbx`, the loop head at f+1), which returns its own return
+/// address, right after `k1`'s `call f`. `k2`, alone on its page, keeps that (plus
+/// `RA_OFFSET`) live in rbx and calls `f` again; through `g`, that `f` makes `k2`'s page
+/// `PROT_READ` for most of its loop, as W^X code patching does, and executable again
+/// before it returns. A storm of SIGTRAPs; exit 42 after 5 runs of `k2` with 5 flips.
+const RETURN_PAGE_FLIP_FIXTURE: &str = r#"#define _GNU_SOURCE
+#include <signal.h>
+#include <stdint.h>
+#include <string.h>
+#include <sys/mman.h>
+#include <sys/syscall.h>
+#include <time.h>
+#include <unistd.h>
+#ifndef sigev_notify_thread_id
+#define sigev_notify_thread_id _sigev_un._tid
+#endif
+volatile unsigned long c_trap, calls, sink, flips;
+void *volatile sinkp;
+volatile long cnt;
+volatile int flip;
+volatile uintptr_t kpage;
+__attribute__((noinline)) long g(void) {
+    long c = --cnt;
+    if (flip) {
+        if (c == 900000) { mprotect((void *)kpage, 4096, PROT_READ); flips++; }
+        else if (c == 1000) mprotect((void *)kpage, 4096, PROT_READ | PROT_EXEC);
+    }
+    return c > 0 ? c : 0;
+}
+__attribute__((noinline)) void h(long x) { sink += x; }
+__attribute__((noinline, optimize("O1"))) void *f(void) { long x; do { x = g(); h(x); } while (x); return __builtin_return_address(0); }
+__attribute__((noinline, optimize("O1"))) void *k1(void) { void *r = f(); sink++; return r; }
+static void on_trap(int s, siginfo_t *si, void *u) { (void)s; (void)si; (void)u; c_trap++; }
+__attribute__((noinline, aligned(4096), optimize("O1"))) void k2(void) { char *ra = (char *)k1() + RA_OFFSET; cnt = 1000000; flip = 1; f(); flip = 0; sinkp = ra; calls++; }
+int main(void) {
+    kpage = (uintptr_t)k2 & ~(uintptr_t)4095;
+    uintptr_t others[] = { (uintptr_t)g, (uintptr_t)h, (uintptr_t)f, (uintptr_t)k1, (uintptr_t)on_trap, (uintptr_t)mprotect };
+    for (unsigned i = 0; i < sizeof others / sizeof others[0]; i++)
+        if ((others[i] & ~(uintptr_t)4095) == kpage) return 7;
+    struct sigaction sa;
+    memset(&sa, 0, sizeof sa);
+    sa.sa_sigaction = on_trap;
+    sa.sa_flags = SA_SIGINFO | SA_RESTART;
+    sigaction(SIGTRAP, &sa, NULL);
+    struct sigevent sev;
+    memset(&sev, 0, sizeof sev);
+    sev.sigev_notify = SIGEV_THREAD_ID;
+    sev.sigev_signo = SIGTRAP;
+    sev.sigev_notify_thread_id = syscall(SYS_gettid);
+    int id;
+    if (syscall(SYS_timer_create, CLOCK_MONOTONIC, &sev, &id)) return 8;
+    struct itimerspec its;
+    memset(&its, 0, sizeof its);
+    its.it_value.tv_nsec = 200000;
+    its.it_interval.tv_nsec = 200000;
+    if (syscall(SYS_timer_settime, id, 0, &its, NULL)) return 9;
+    for (int i = 0; i < 5; i++) { cnt = 0; k2(); }
+    syscall(SYS_timer_delete, id);
+    return calls == 5 && flips == 5 ? 42 : 43;
+}
+"#;
+
+// #674: in `k2`'s call of `f`, once the push has run, `[rsp]` is the saved rbx, the
+// return address of `k1`'s direct `call f`, and the slot above, `f`'s own return address
+// into `k2`, is not code while `k2`'s page is `PROT_READ`. The push having run leaves rsp
+// 0 mod 16: never a hit (it was one: the push ran twice and the target died of SIGSEGV).
+// Two hits per `k2`, ten in all, exit 42.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_return_page_made_non_executable_is_never_a_hit() {
+    let _serial = crate::tracer::TEST_SERIAL.lock().await;
+    let source = format!("#define RA_OFFSET 0\n{RETURN_PAGE_FLIP_FIXTURE}");
+    storm_to_exit("flip", "f", &source, true, 10).await;
+}
+
+// #674: control for the above, rbx one byte past that return address.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_return_page_made_non_executable_without_a_saved_return_address() {
+    let _serial = crate::tracer::TEST_SERIAL.lock().await;
+    let source = format!("#define RA_OFFSET 1\n{RETURN_PAGE_FLIP_FIXTURE}");
+    storm_to_exit("flip-1", "f", &source, true, 10).await;
+}
+
+/// `f` (-O1: `push rbx`, the loop head at f+1) is a SIGUSR1 handler and is called
+/// directly too, returning its own return address. `k` keeps what its direct `call f`
+/// returned, plus `RA_OFFSET`, live in rbx while it spins on: each time a SIGUSR1 run of
+/// `f` has counted `cnt` down, `k` sets it again, `SPINS` + 1 times. A storm of SIGTRAPs,
+/// with SIGUSR1 masked in their handler.
+const SIGNAL_HANDLER_ENTRY_FIXTURE: &str = r#"#define _GNU_SOURCE
+#include <signal.h>
+#include <string.h>
+#include <sys/syscall.h>
+#include <time.h>
+#include <unistd.h>
+#ifndef sigev_notify_thread_id
+#define sigev_notify_thread_id _sigev_un._tid
+#endif
+volatile unsigned long c_trap, sink, spins;
+void *volatile sinkp;
+volatile long cnt;
+__attribute__((noinline)) long g(void) { return --cnt > 0 ? cnt : 0; }
+__attribute__((noinline)) void h(long x) { sink += x; }
+__attribute__((noinline, optimize("O1"))) void *f(int s) { long x; do { x = g(); h(x); } while (x); return __builtin_return_address(0); }
+__attribute__((noinline, optimize("O1"))) int k(void) {
+    char *ra = (char *)f(0) + RA_OFFSET;
+    for (;;) { h(0); if (cnt <= 0) { if (++spins > SPINS) break; cnt = 100000; } }
+    sinkp = ra;
+    return ra != 0;
+}
+static void on_trap(int s, siginfo_t *si, void *u) { (void)s; (void)si; (void)u; c_trap++; }
+static int mk_timer(int signo, long ns) {
+    struct sigevent sev;
+    memset(&sev, 0, sizeof sev);
+    sev.sigev_notify = SIGEV_THREAD_ID;
+    sev.sigev_signo = signo;
+    sev.sigev_notify_thread_id = syscall(SYS_gettid);
+    int id;
+    if (syscall(SYS_timer_create, CLOCK_MONOTONIC, &sev, &id)) return -1;
+    struct itimerspec its;
+    memset(&its, 0, sizeof its);
+    its.it_value.tv_nsec = ns;
+    its.it_interval.tv_nsec = ns;
+    if (syscall(SYS_timer_settime, id, 0, &its, NULL)) return -1;
+    return id;
+}
+int main(void) {
+    struct sigaction sa;
+    memset(&sa, 0, sizeof sa);
+    sa.sa_sigaction = on_trap;
+    sa.sa_flags = SA_SIGINFO | SA_RESTART;
+    sigaddset(&sa.sa_mask, SIGUSR1);
+    sigaction(SIGTRAP, &sa, NULL);
+    struct sigaction su;
+    memset(&su, 0, sizeof su);
+    su.sa_handler = (void (*)(int))f;
+    su.sa_flags = SA_RESTART;
+    sigaction(SIGUSR1, &su, NULL);
+    int t1 = mk_timer(SIGTRAP, 200000), t2 = mk_timer(SIGUSR1, 20000000);
+    if (t1 < 0 || t2 < 0) return 9;
+    int r = k();
+    syscall(SYS_timer_delete, t1);
+    syscall(SYS_timer_delete, t2);
+    return r ? 42 : 43;
+}
+"#;
+
+/// Run `SIGNAL_HANDLER_ENTRY_FIXTURE` with `RA_OFFSET` and `SPINS` under a breakpoint on
+/// `f`, SIGTRAP and SIGUSR1 `stop: false`, to its end. Ambiguous stops where `f`'s push
+/// has not run (rsp 8 mod 16, as at a call's or a handler's entry) are resolved as hits.
+/// Every entry is a hit (the direct call and at least `spins` + 1 handler runs), nothing
+/// else stops, exit 42.
+async fn signal_handler_entry_storm(name: &str, ra_offset: u32, spins: u64) {
+    let (state, _root) = pthread_state(
+        &format!("debug-674-handler-{name}"),
+        "t674h",
+        &format!(
+            "#define RA_OFFSET {ra_offset}\n#define SPINS {spins}\n{SIGNAL_HANDLER_ENTRY_FIXTURE}"
+        ),
+    )
+    .await;
+    tool(&state, "launch", json!({ "binary": "t674h" })).await;
+    tool(
+        &state,
+        "signal_policy",
+        json!({ "signals": ["SIGTRAP", "SIGUSR1"], "stop": false, "pass": true }),
+    )
+    .await;
+    let bp = tool(&state, "set_breakpoint", json!({ "addr": "f" })).await;
+    let (mut ambiguous, mut resolved, mut other) = (0, 0, Vec::new());
+    let mut stop = Value::Null;
+    let mut args = json!({ "timeout_ms": 30000 });
+    for _ in 0..100000 {
+        stop = within(
+            &state,
+            std::time::Duration::from_secs(60),
+            tool(&state, "continue", args),
+        )
+        .await
+        .expect("continue returned");
+        args = json!({ "timeout_ms": 30000 });
+        let r = &stop["stop_reason"];
+        if r["kind"] == "exiting" || r["kind"] == "exited" || r["kind"] == "signaled" {
+            break;
+        }
+        if r["breakpoint_id"] == bp["id"] {
+            continue;
+        }
+        if r["kind"] == "signal" && text(&r["note"]).contains("cannot tell") {
+            ambiguous += 1;
+            let regs = tool(&state, "get_regs", json!({})).await;
+            let (rip, rsp) = (regs["regs"]["rip"].as_u64(), regs["regs"]["rsp"].as_u64());
+            if rsp.is_some_and(|sp| sp % 16 == 8) {
+                let site = rip.expect("rip") - 1;
+                tool(&state, "set_regs", json!({ "regs": { "rip": site } })).await;
+                args = json!({ "timeout_ms": 30000, "signal": "suppress" });
+                resolved += 1;
+            }
+        } else {
+            // A fault or a timeout: the target is broken, stop here.
+            other.push(r.to_string());
+            break;
+        }
+    }
+    let hits = state
+        .lock()
+        .await
+        .session
+        .hit_count(bp["id"].as_u64().unwrap())
+        .unwrap_or(0);
+    eprintln!("{name}: {hits} hits, {ambiguous} ambiguous stops ({resolved} resolved as hits)");
+    assert!(other.is_empty(), "{name}: {other:?}");
+    assert_eq!(stop["stop_reason"]["exit_code"], 42, "{name}: {stop}");
+    assert!(hits >= spins + 2, "{name}: {hits} hits: {stop}");
+}
+
+// #674: `f` entered by SIGUSR1's delivery returns to `__restore_rt`, which glibc pads:
+// no call before it. Once `f`'s push has run, `[rsp]` is the saved rbx, the return
+// address of `k`'s direct `call f`, and the slot above is `__restore_rt`: code, so never
+// a hit (it was one: the push ran twice and the target died of SIGSEGV).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_saved_direct_return_address_in_a_signal_handler_is_never_a_hit() {
+    let _serial = crate::tracer::TEST_SERIAL.lock().await;
+    signal_handler_entry_storm("ra", 0, 10).await;
+}
+
+// #674: control for the above, rbx one byte past that return address.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_saved_non_return_address_in_a_signal_handler_is_never_a_hit() {
+    let _serial = crate::tracer::TEST_SERIAL.lock().await;
+    signal_handler_entry_storm("ra-1", 1, 3).await;
+}
+
+/// Run `loop_head_storm_fixture(prelude, body)` with a breakpoint on `func` and SIGTRAP
+/// `stop: false` to its end: five hits, only ambiguous stops besides, exit 42.
+async fn loop_head_storm(name: &str, func: &str, prelude: &str, body: &str) {
+    loop_head_storm_resolving(name, func, prelude, body, false, 5).await;
+}
+
+/// `loop_head_storm` expecting `expected_hits`; with `resolve_entry_hits`, an ambiguous
+/// stop whose rsp is 8 mod 16 (`func` entered by a call, its entry push not run) is
+/// resolved as the hit it is.
+async fn loop_head_storm_resolving(
+    name: &str,
+    func: &str,
+    prelude: &str,
+    body: &str,
+    resolve_entry_hits: bool,
+    expected_hits: usize,
+) {
+    let source = loop_head_storm_fixture(prelude, body);
+    storm_to_exit(name, func, &source, resolve_entry_hits, expected_hits).await;
+}
+
+/// `loop_head_storm_resolving` for a whole fixture, `source`, that exits 42.
+async fn storm_to_exit(
+    name: &str,
+    func: &str,
+    source: &str,
+    resolve_entry_hits: bool,
+    expected_hits: usize,
+) {
+    let (state, _root) =
+        pthread_state(&format!("debug-674-loop-head-{name}"), "t674", source).await;
+    tool(&state, "launch", json!({ "binary": "t674" })).await;
+    let dis = tool(&state, "disassemble", json!({ "addr": func, "count": 2 })).await;
+    tool(
+        &state,
+        "signal_policy",
+        json!({ "signals": ["SIGTRAP"], "stop": false }),
+    )
+    .await;
+    let bp = tool(&state, "set_breakpoint", json!({ "addr": func })).await;
+    let (mut hits, mut ambiguous, mut resolved, mut other) = (0, 0, 0, Vec::new());
+    let mut stop = Value::Null;
+    let mut args = json!({ "timeout_ms": 30000 });
+    for _ in 0..20000 {
+        stop = within(
+            &state,
+            std::time::Duration::from_secs(60),
+            tool(&state, "continue", args),
+        )
+        .await
+        .expect("continue returned");
+        args = json!({ "timeout_ms": 30000 });
+        let r = &stop["stop_reason"];
+        if r["kind"] == "exiting" || r["kind"] == "exited" || r["kind"] == "signaled" {
+            break;
+        }
+        if r["breakpoint_id"] == bp["id"] {
+            hits += 1;
+        } else if r["kind"] == "signal" && text(&r["note"]).contains("cannot tell") {
+            ambiguous += 1;
+            let regs = tool(&state, "get_regs", json!({})).await;
+            let (rip, rsp) = (regs["regs"]["rip"].as_u64(), regs["regs"]["rsp"].as_u64());
+            if resolve_entry_hits && rsp.is_some_and(|sp| sp % 16 == 8) {
+                let site = rip.expect("rip") - 1;
+                tool(&state, "set_regs", json!({ "regs": { "rip": site } })).await;
+                args = json!({ "timeout_ms": 30000, "signal": "suppress" });
+                resolved += 1;
+            }
+        } else {
+            other.push(r.to_string());
+        }
+    }
+    eprintln!(
+        "{name}: {hits} hits, {ambiguous} ambiguous stops ({resolved} resolved as hits), \
+         entry {dis}"
+    );
+    assert!(other.is_empty(), "{name}: {other:?}");
+    assert_eq!(hits, expected_hits, "{name}: {ambiguous} ambiguous: {stop}");
+    assert_eq!(stop["stop_reason"]["exit_code"], 42, "{name}: {stop}");
 }

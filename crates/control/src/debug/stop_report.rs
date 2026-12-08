@@ -25,18 +25,76 @@ pub(super) enum PastSite {
     Ambiguous,
 }
 
+/// A near `call` instruction, by its encoding.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum NearCall {
+    /// `e8 rel32`.
+    Direct,
+    /// `ff /2`, through a register or memory.
+    Indirect,
+}
+
+/// The near `call` a return address follows, against the function whose entry trapped.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CallBefore {
+    /// A direct call of that function.
+    Into,
+    /// A direct call of another function (which may tail-call it).
+    Elsewhere,
+    /// An indirect call: its target is not known.
+    Indirect,
+}
+
+/// The kind of near `call` `code` encodes, after any segment, address-size or `notrack`
+/// prefixes and a REX prefix. Far calls (`ff /3`, `9a`) and anything else are `None`, as
+/// are encodings with prefixes not handled here (`f2` (`bnd`), `66`, a legacy prefix after
+/// REX): a call written so is not taken for one, which only makes a stop ambiguous.
+fn near_call_opcode(code: &[u8]) -> Option<NearCall> {
+    let legacy = code
+        .iter()
+        .take_while(|b| matches!(b, 0x26 | 0x2e | 0x36 | 0x3e | 0x64 | 0x65 | 0x67))
+        .count();
+    let rest = &code[legacy..];
+    let rest = match rest.first() {
+        Some(0x40..=0x4f) => &rest[1..],
+        _ => rest,
+    };
+    match rest {
+        [0xe8, ..] => Some(NearCall::Direct),
+        [0xff, modrm, ..] if (modrm >> 3) & 7 == 2 => Some(NearCall::Indirect),
+        _ => None,
+    }
+}
+
 /// The `note` of a sent SIGTRAP stop one byte past breakpoint site `site` that cannot be
-/// told from that breakpoint's hit (#661).
-fn ambiguous_trap_note(site: u64) -> String {
+/// told from that breakpoint's hit (#661). `reset`: SIGTRAP is now unblocked at SIG_DFL,
+/// as a hit that merged into the program's blocked, pending SIGTRAP leaves it (#665).
+fn ambiguous_trap_note(site: u64, reset: bool) -> String {
+    let (merged, after_hit, otherwise) = if reset {
+        (
+            "the program's SIGTRAP, blocked and pending (the kernel then unblocked SIGTRAP \
+             and reset its handler to SIG_DFL, as SIGTRAP is now)",
+            "the breakpoint then reports its hit, and Petard blocks SIGTRAP again and queues \
+             the program's SIGTRAP back to it, blocked and pending; a later hit, also after \
+             a step or a hit whose condition is false, can merge into it again and stop \
+             like this once more, to be resolved the same way",
+            "it is the program's: continue delivers it, at SIG_DFL, which ends the target",
+        )
+    } else {
+        (
+            "a SIGTRAP of the program's pending as it trapped",
+            "the breakpoint then reports its hit; send_signal can send the program its \
+             SIGTRAP again",
+            "continue delivers the program's SIGTRAP",
+        )
+    };
     format!(
         "this SIGTRAP, sent by the program, stopped one byte past the software breakpoint \
          at 0x{site:x}, whose instruction is 1 byte long: it is either the program's own \
-         SIGTRAP or that breakpoint's int3 hit, merged with a SIGTRAP of the program's \
-         pending as it trapped. Petard cannot tell them apart and did not rewind. If the \
-         instruction at 0x{site:x} has not run (check the registers and memory it changes), \
-         it was the hit: set_regs rip=0x{site:x} and continue with signal \"suppress\" \
-         (the breakpoint then reports its hit; send_signal can send the program its \
-         SIGTRAP again). Otherwise continue delivers the program's SIGTRAP"
+         SIGTRAP or that breakpoint's int3 hit, merged with {merged}. Petard cannot tell \
+         them apart and did not rewind. If the instruction at 0x{site:x} has not run (check \
+         the registers and memory it changes), it was the hit: set_regs rip=0x{site:x} and \
+         continue with signal \"suppress\" ({after_hit}). Otherwise {otherwise}"
     )
 }
 
@@ -363,9 +421,16 @@ impl DebugSession {
             None
         };
         let raced = int3_site && program_trap.is_none();
-        let ambiguous_note = (past_site == Some(PastSite::Ambiguous))
-            .then(|| stop_pc.map(|pc| ambiguous_trap_note(pc - 1)))
-            .flatten();
+        // An ambiguous stop with SIGTRAP reset: if it was the hit, the program's blocked,
+        // pending SIGTRAP is `si` (#665).
+        let ambiguous = match (past_site, stop_pc) {
+            (Some(PastSite::Ambiguous), Some(pc)) => Some((pc - 1, sigtrap_reset_by_kernel(tid))),
+            _ => None,
+        };
+        let ambiguous_trap = ambiguous
+            .filter(|&(_, reset)| reset)
+            .and_then(|(site, _)| si.map(|si| (site, si)));
+        let ambiguous_note = ambiguous.map(|(site, reset)| ambiguous_trap_note(site, reset));
         let slot = self.active_slot_mut()?;
         let pass = slot.signal_policy.passes(sig);
         let tgid = slot.pid.as_raw();
@@ -378,6 +443,7 @@ impl DebugSession {
             }
             t.siginfo = si;
             t.signal_pc = stop_pc;
+            t.ambiguous_trap = ambiguous_trap;
         }
         let mut breakpoint_id = None;
         let mut kind = "signal".to_string();
@@ -521,8 +587,19 @@ impl DebugSession {
         // pending, on the next continue; the kernel's reset of its handler stands. A trap
         // of ours that only unblocked it (one pending for the process, #657) gets it
         // blocked again too.
+        // So does one owed since an ambiguous stop resolved as the hit (#665): the site's
+        // `int3` has trapped by now, with SIGTRAP blocked and nothing pending to merge into.
         let ours = sig == Signal::SIGTRAP && kind != "signal";
-        let merged_note = program_trap.filter(|_| ours).map(|trap| {
+        let owed = if ours {
+            self.active_slot_mut()
+                .ok()
+                .and_then(|s| s.tasks.get_mut(tid))
+                .and_then(|t| t.owed_program_trap.take())
+                .map(|(_, si)| si)
+        } else {
+            None
+        };
+        let merged_note = program_trap.or(owed).filter(|_| ours).map(|trap| {
             if let Some(t) = self
                 .active_slot_mut()
                 .ok()
@@ -619,12 +696,29 @@ impl DebugSession {
     ///   thread from `pc`: taken before any instruction ran, it is the program's.
     /// - The site's instruction is longer than one byte: `pc` is inside it, where only
     ///   the `int3` leaves a thread. A hit.
-    /// - It is `push rbp` (64-bit code): run, it left `rbp` on top of the stack; not
-    ///   run, the top is what was there before (a return address at a function entry).
-    ///   `[rsp] == rbp` is the program's, anything else a hit.
+    /// - It is `push rbp` or `push rbx` (64-bit code) at a function's entry (its symbol's
+    ///   start, or just past an `endbr64` there): not run, the top of the stack is the
+    ///   return address of a call into the function, with the caller's frame above; run,
+    ///   it is the register as pushed (which a loop whose head is `pc` may have changed
+    ///   since, #674) with that return address above. A return address of a direct call
+    ///   of the function (executable, right after its `e8 rel32`) on top that is not the
+    ///   register, with no code pointer above (outside every executable mapping) and
+    ///   rsp 8 mod 16 (as the ABI enters a function; 0 once the push has run), is a hit;
+    ///   the register on top that is no return address of any call, with a direct call
+    ///   of the function's above, is the program's; anything else is ambiguous (a saved
+    ///   register can itself be a return address; once the push has run, the slot above
+    ///   is the function's own return address, a code pointer however it was entered: a
+    ///   call, a tail call, a PLT stub, a signal handler's `__restore_rt`, a context's or
+    ///   thread's start routine, unless its page was made non-executable meanwhile; a
+    ///   function entered by an indirect call, a PLT stub or a tail call has no return
+    ///   address that proves anything, and a hit whose caller's slot holds a code pointer
+    ///   proves nothing either). Away from the entry the top of the stack before the push
+    ///   can equal the register (`push r14; push rbp` with `r14 == rbp`, #665).
     ///
     /// Anything else is `Ambiguous`: a handler's return, or the step-off of a 1-byte
-    /// instruction, puts the thread at `pc` as well.
+    /// instruction, puts the thread at `pc` as well. A `nop` changes nothing to tell by,
+    /// and a `pop`, `leave` or `ret` leaves no proof the thread did not reach `pc` by a
+    /// branch (an epilogue's shared tail, the next block or function).
     pub(super) fn sent_trap_past_site(&mut self, tid: i32, pc: u64) -> PastSite {
         let site = pc.wrapping_sub(1);
         let taken_at_resume = self
@@ -636,7 +730,16 @@ impl DebugSession {
         if taken_at_resume {
             return PastSite::Program;
         }
-        let Ok(bytes) = self.read_code_unpatched(site, crate::disasm::MAX_INSN_LEN) else {
+        // The target's mappings, read once for every lookup below.
+        let Some(regions) = self
+            .mem_pid()
+            .ok()
+            .and_then(|pid| memory::read_regions(pid.as_raw()).ok())
+        else {
+            return PastSite::Ambiguous;
+        };
+        let Ok(bytes) = self.read_code_unpatched_in(&regions, site, crate::disasm::MAX_INSN_LEN)
+        else {
             return PastSite::Ambiguous;
         };
         let Some(insn) = crate::disasm::decode(&bytes, site, 1).into_iter().next() else {
@@ -649,18 +752,119 @@ impl DebugSession {
         let Ok(regs) = read_user_regs(tp) else {
             return PastSite::Ambiguous;
         };
-        // `push rbp`; 64-bit code only (CS 0x33): a 32-bit `push ebp` stores 4 bytes.
-        if insn.bytes != [0x55] || regs.cs != 0x33 {
+        // 64-bit code only (CS 0x33): a 32-bit `push` stores 4 bytes.
+        let pushed = match insn.bytes[..] {
+            [0x55] => regs.rbp,
+            [0x53] => regs.rbx,
+            _ => return PastSite::Ambiguous,
+        };
+        let Some(function) = self
+            .function_entered_at(&regions, site)
+            .filter(|_| regs.cs == 0x33)
+        else {
+            return PastSite::Ambiguous;
+        };
+        let mut slots = [0u8; 16];
+        if read_proc_mem(tp, regs.rsp, &mut slots).is_err() {
             return PastSite::Ambiguous;
         }
-        let mut top = [0u8; 8];
-        if read_proc_mem(tp, regs.rsp, &mut top).is_err() {
-            return PastSite::Ambiguous;
+        let top = u64::from_le_bytes(slots[..8].try_into().unwrap_or_default());
+        let above = u64::from_le_bytes(slots[8..].try_into().unwrap_or_default());
+        // Not run, the push leaves the return address of the call into the function on
+        // top, the caller's frame above it. Run, it leaves the register on top, which the
+        // code after it may have changed since (`pc` a loop head, #674), with the return
+        // address above. A saved register can itself be a return address (one the caller
+        // keeps live, #674): only the slot above tells the two apart. Only a direct call
+        // of the function proves a return address into it: after an indirect one (or a
+        // call of a PLT stub or of a function that tail-calls it) the slot above can be
+        // anything, the function's own return address included. The function's entry
+        // reached by a tail call leaves the return address of a call of another function
+        // on top, before the push, or above, after it (the function's own, with a saved
+        // register on top that a direct call of the function returned, #674). Nor does a
+        // return address that follows no recognised call: a signal handler returns to
+        // `__restore_rt`, which glibc pads (#674). Once the push has run the slot above
+        // is the function's own return address, in executable memory however it was
+        // entered: Hit needs a slot above that is no code pointer at all, Program a top
+        // that is no return address of any call. A hit whose caller's slot holds a code
+        // pointer is ambiguous.
+        // The slot above can stop being code while the function runs (its page made
+        // non-executable, W^X patching, #674): Hit also needs the alignment the ABI
+        // enters a function with, rsp 8 mod 16, which the push makes 0. Each proof alone
+        // can fail; both must hold.
+        // Left (N15): a false Program needs a hit whose return address follows no call
+        // (pushed, then jumped to), equal to the register, with a return address of a
+        // direct call of the function above it; a false Hit needs a function entered
+        // with rsp 0 mod 16 and a slot above it that is not code. Only hand-written asm
+        // (or a non-default `-mpreferred-stack-boundary`) builds either.
+        let top_call = self.call_returning_to(&regions, top, function);
+        let above_call = self.call_returning_to(&regions, above, function);
+        let above_is_code = regions
+            .iter()
+            .any(|r| r.start <= above && above < r.end && r.perms.contains('x'));
+        match (top_call, above_call, top == pushed) {
+            (Some(CallBefore::Into), _, false) if !above_is_code && regs.rsp % 16 == 8 => {
+                PastSite::Hit
+            }
+            (None, Some(CallBefore::Into), true) => PastSite::Program,
+            _ => PastSite::Ambiguous,
         }
-        if u64::from_le_bytes(top) == regs.rbp {
-            PastSite::Program
+    }
+
+    /// The start of the function whose entry `addr` is: its sized symbol's start, or the
+    /// instruction after an `endbr64` there.
+    fn function_entered_at(&mut self, regions: &[memory::MemRegion], addr: u64) -> Option<u64> {
+        const ENDBR64: [u8; 4] = [0xf3, 0x0f, 0x1e, 0xfa];
+        let (start, _) = self.resolver_in(regions).ok()?.function_bounds(addr)?;
+        let entry = addr == start
+            || addr == start + ENDBR64.len() as u64
+                && self
+                    .read_code_unpatched_in(regions, start, ENDBR64.len())
+                    .is_ok_and(|b| b == ENDBR64);
+        entry.then_some(start)
+    }
+
+    /// Which near `call` `ret` can be the return address of: it is in executable memory,
+    /// right after an `e8 rel32` whose target is `function` (`Into`) or another address
+    /// (`Elsewhere`), or an `ff /2` through a register or memory (`Indirect`). `Indirect`
+    /// when the bytes before `ret` decode as both; `None` when they decode as no call.
+    fn call_returning_to(
+        &mut self,
+        regions: &[memory::MemRegion],
+        ret: u64,
+        function: u64,
+    ) -> Option<CallBefore> {
+        const MAX_CALL_LEN: usize = 7;
+        let from = ret.checked_sub(MAX_CALL_LEN as u64)?;
+        let executable = regions
+            .iter()
+            .any(|r| r.start <= from && ret <= r.end && r.perms.contains('x'));
+        if !executable {
+            return None;
+        }
+        let bytes = self
+            .read_code_unpatched_in(regions, from, MAX_CALL_LEN)
+            .ok()
+            .filter(|b| b.len() == MAX_CALL_LEN)?;
+        let calls: Vec<CallBefore> = (2..=MAX_CALL_LEN)
+            .filter_map(|len| {
+                let code = &bytes[MAX_CALL_LEN - len..];
+                let insn = crate::disasm::decode(code, ret - len as u64, 1)
+                    .into_iter()
+                    .next()?;
+                if insn.invalid || insn.bytes.len() != len || insn.flow != Some("call") {
+                    return None;
+                }
+                Some(match near_call_opcode(code)? {
+                    NearCall::Direct if insn.target == Some(function) => CallBefore::Into,
+                    NearCall::Direct => CallBefore::Elsewhere,
+                    NearCall::Indirect => CallBefore::Indirect,
+                })
+            })
+            .collect();
+        if calls.contains(&CallBefore::Indirect) {
+            Some(CallBefore::Indirect)
         } else {
-            PastSite::Hit
+            calls.first().copied()
         }
     }
 
@@ -704,5 +908,40 @@ impl DebugSession {
         slot.pending_rearm = Some((ids[0], tp.as_raw()));
         write_proc_mem(tp, addr, &[original])?;
         Ok(Some(ids))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_near_calls_count_as_calls() {
+        assert_eq!(
+            near_call_opcode(&[0xe8, 0, 0, 0, 0]),
+            Some(NearCall::Direct)
+        );
+        // call rax, call [rip+x], call r11 (REX), notrack call [rax].
+        for code in [
+            &[0xff, 0xd0][..],
+            &[0xff, 0x15, 0, 0, 0, 0],
+            &[0x41, 0xff, 0xd3],
+            &[0x3e, 0xff, 0x10],
+        ] {
+            assert_eq!(
+                near_call_opcode(code),
+                Some(NearCall::Indirect),
+                "{code:x?}"
+            );
+        }
+        // Far calls (`ff /3`, `9a`), a near jump (`ff /4`) and `e9`.
+        for code in [
+            &[0xff, 0x18][..],
+            &[0x9a, 0, 0, 0, 0, 0, 0],
+            &[0xff, 0xe0],
+            &[0xe9, 0, 0, 0, 0],
+        ] {
+            assert_eq!(near_call_opcode(code), None, "{code:x?}");
+        }
     }
 }
