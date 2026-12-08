@@ -1088,14 +1088,14 @@ impl CargoWorkspace {
         })
     }
 
-    /// Cargo's rule: a package under an `exclude` path (relative to this manifest's
-    /// directory) is not a member, unless `members` names its directory outright.
+    /// Cargo's `is_excluded`: a package whose manifest is under an `exclude` path is not a
+    /// member, unless it is also under a `members` path. Both are path prefixes relative to
+    /// this manifest's directory, taken literally: cargo does not expand a glob member here,
+    /// so `crates/*` only lifts the exclusion for a directory literally named `*`.
     fn excludes(&self, package_dir: &Path) -> bool {
-        let excluded = self
-            .exclude
-            .iter()
-            .any(|path| package_dir.starts_with(self.dir.join(path)));
-        excluded && !self.members.iter().any(|m| package_dir == self.dir.join(m))
+        let manifest = package_dir.join("Cargo.toml");
+        let under = |paths: &[String]| paths.iter().any(|p| manifest.starts_with(self.dir.join(p)));
+        under(&self.exclude) && !under(&self.members)
     }
 }
 
@@ -1518,13 +1518,32 @@ mod tests {
         );
         assert!(other("vendor/y"));
         assert!(!other("fuzz"));
-        // A member named outright stays in, even under an excluded path.
+        // A package under a `members` path stays in, even under an excluded path: cargo
+        // matches members by prefix too, so a path dependency nested in a member counts.
         write(
             "Cargo.toml",
             "[workspace]\nmembers = [\"fuzz\"]\nexclude = [\"fuzz\"]\n",
         );
+        write("fuzz/sub/Cargo.toml", "[package]\nname = \"sub\"\n");
         assert!(!other("fuzz"));
-        assert!(other("fuzz/fuzz_targets/a"));
+        assert!(!other("fuzz/sub"));
+        assert!(!other("fuzz/fuzz_targets/a"));
+        write(
+            "crates/a/macros/Cargo.toml",
+            "[package]\nname = \"macros\"\n",
+        );
+        write(
+            "Cargo.toml",
+            "[workspace]\nmembers = [\"crates/a\"]\nexclude = [\"crates\"]\n",
+        );
+        assert!(!other("crates/a/macros"));
+        assert!(other("crates/x"));
+        // Cargo does not expand a glob member here, so it does not lift the exclusion.
+        write(
+            "Cargo.toml",
+            "[workspace]\nmembers = [\"crates/*\"]\nexclude = [\"crates\"]\n",
+        );
+        assert!(other("crates/x"));
         // Dotted keys and an inline table are a `workspace` table too.
         write("Cargo.toml", "workspace.exclude = [\"fuzz\"]\n");
         assert!(other("fuzz"));
