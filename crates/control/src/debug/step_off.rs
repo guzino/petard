@@ -6,6 +6,28 @@
 
 use super::*;
 
+/// How many times a step-off retries a step that a signal stopped before the
+/// instruction ran.
+const STEP_OFF_PASSES: usize = 64;
+
+/// Tests only: when non-zero, the step-off's retry cap in place of `STEP_OFF_PASSES`,
+/// so a test can make a signal storm outlast it (#693).
+#[cfg(test)]
+pub(crate) static STEP_OFF_PASSES_FOR_TEST: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+
+/// The step-off's retry cap: `STEP_OFF_PASSES`, or `STEP_OFF_PASSES_FOR_TEST`.
+fn step_off_passes() -> usize {
+    #[cfg(test)]
+    {
+        let n = STEP_OFF_PASSES_FOR_TEST.load(std::sync::atomic::Ordering::SeqCst);
+        if n > 0 {
+            return n;
+        }
+    }
+    STEP_OFF_PASSES
+}
+
 impl DebugSession {
     /// True while a vfork child shares the target's memory: software breakpoints are
     /// lifted and must not be planted until `end_vfork`, or the child runs into them.
@@ -124,8 +146,18 @@ impl DebugSession {
             });
         // The siginfo `later` was taken with, when a retry took it: injected from the
         // step's SIGTRAP stop it would otherwise read as the tracer's SI_USER, its
-        // sender and `sigqueue` value lost (#636).
-        let mut later_si: Option<SigInfo> = None;
+        // sender and `sigqueue` value lost (#636). A signal kept from the stop reported
+        // last (an unfinished step-off's, #693) has it on the task: read now, as the
+        // step's resume clears it, and the program's handler must never see the step's
+        // TRAP_TRACE (#657) nor a re-queue lose its sender and value.
+        let mut later_si: Option<SigInfo> = later.and_then(|d| {
+            self.active_slot()
+                .ok()?
+                .tasks
+                .get(tid)?
+                .siginfo_for(d)
+                .filter(|si| si.signo() == d.as_i32())
+        });
         let policy = self.active_slot()?.signal_policy.clone();
         let petard_pid = self.active_slot()?.tasks.petard_pid;
         let siginfo_of = |tid: i32| {
@@ -160,7 +192,8 @@ impl DebugSession {
         // siginfo, and is taken on the next resume, after the instruction, as the thread
         // would have taken it a moment later anyway. The instruction then runs on the
         // first retry, unless it faults (`report_step_off_fault` keeps the original byte
-        // and the re-arm pending) or a SIGSTOP (which no mask blocks) comes first.
+        // and the re-arm pending) or a SIGSTOP or sent SIGTRAP (neither blockable here)
+        // comes first.
         //
         // A system call instruction (`syscall`, `sysenter`, `int 0x80`) is stepped off
         // only up to its syscall-entry stop (PTRACE_SYSCALL), its retries blocked the
@@ -178,7 +211,16 @@ impl DebugSession {
         // queue it again with its own siginfo (sender, code, value; `ptrace_signal`
         // requeues a blocked signal) to be taken (and reported) from a stop of its own
         // after entry. It is still delivered once.
-        for _ in 0..64 {
+        //
+        // A storm the masks cannot hold off (a SIGTRAP sent by a timer every 200 us, which
+        // the step's own trap rules out blocking, or SIGSTOPs from another process) can
+        // stop every retry before the instruction runs. The retries end after
+        // `step_off_passes` passes then, and int3 must not go back under the thread on
+        // `addr` (#693): a handler returning there, or the next resume, would report the
+        // same hit again. See `report_unfinished_step_off`.
+        let max_passes = step_off_passes();
+        let mut passes = 0;
+        loop {
             let StepEnd::Stopped(stepped, status @ WaitStatus::Stopped(_, sig)) = end else {
                 break;
             };
@@ -199,45 +241,57 @@ impl DebugSession {
             if rip != Some(addr) {
                 break;
             }
-            let Some(t) = self.active_slot_mut()?.tasks.get_mut(tid) else {
-                break;
-            };
             let report = threads::report_during_step_off(sig, si, &policy);
             let passed = !policy.stops(sig) && policy.passes(sig) && !threads::is_fault(sig);
             let blockable = syscall_step_block_mask() & sig.mask_bit() != 0;
+            // Back to the kernel with its siginfo (see above): this stop is its delivery
+            // stop, so the injection keeps that siginfo. So is a SIGSEGV / SIGBUS (...)
+            // another process sent (#636): not the fault of the instruction, which has
+            // not run. Delivered here, into a handler, it would end the step-off at the
+            // handler's first system call (its `rt_sigreturn`), and the handler's return
+            // would run into int3 again: the hit reported twice for one execution. It is
+            // blocked for the retry only (`step_off_blocked`): up to the syscall-entry
+            // stop the instruction raises no fault, so the block cannot turn one of its
+            // own into a reset of the handler. It is taken (and reported) once the call
+            // returns.
+            let back_to_kernel = syscall
+                && (blockable && (report || passed)
+                    || threads::is_fault(sig) && siginfo::is_sent(si));
+            let retry = sig == Signal::SIGSTOP
+                || back_to_kernel
+                || report
+                || !policy.stops(sig) && !threads::is_fault(sig);
+            if !retry {
+                // A fault from the instruction itself would recur on every retry.
+                break;
+            }
+            if passes == max_passes {
+                break;
+            }
+            passes += 1;
+            let Some(t) = self.active_slot_mut()?.tasks.get_mut(tid) else {
+                break;
+            };
             if sig == Signal::SIGSTOP {
-                // Never delivered: a SIGSTOP of Petard's own was absorbed by the step. One
-                // someone else sent (#622) is held, to be reported and kept by `detach`
-                // as #614 keeps one, and the step goes on; a second one while another
-                // stop is held goes back to the thread with its sender, still foreign.
-                if !threads::is_foreign_sigstop(si, petard_pid) {
-                    break;
+                // Never delivered: a SIGSTOP of Petard's own is absorbed by the step,
+                // which is retried. One someone else sent (#622) is held, to be reported
+                // and kept by `detach` as #614 keeps one, and the step goes on; a second
+                // one while another stop is held goes back to the thread with its
+                // sender, still foreign.
+                if threads::is_foreign_sigstop(si, petard_pid) {
+                    if t.held.is_none() {
+                        t.hold(status);
+                    } else {
+                        requeue.push((sig, si));
+                    }
                 }
-                if t.held.is_none() {
-                    t.hold(status);
-                } else {
-                    requeue.push((sig, si));
-                }
-            } else if syscall && blockable && (report || passed) {
-                // Back to the kernel with its siginfo (see above): this stop is its
-                // delivery stop, so the injection keeps that siginfo.
-                t.deliver = Some(sig);
-            } else if syscall && threads::is_fault(sig) && siginfo::is_sent(si) {
-                // A SIGSEGV / SIGBUS (...) another process sent (#636) is not the fault
-                // of the instruction, which has not run. Delivered here, into a handler,
-                // it would end the step-off at the handler's first system call (its
-                // `rt_sigreturn`), and the handler's return would run into int3 again:
-                // the hit reported twice for one execution. It goes back to the kernel
-                // like the signals above, blocked for the retry only
-                // (`step_off_blocked`): up to the syscall-entry stop the instruction
-                // raises no fault, so the block cannot turn one of its own into a reset
-                // of the handler. It is taken (and reported) once the call returns.
+            } else if back_to_kernel {
                 t.deliver = Some(sig);
             } else if report && t.held.is_none() {
                 t.hold(status);
-            } else if !policy.stops(sig) && !policy.passes(sig) && !threads::is_fault(sig) {
+            } else if !policy.stops(sig) && !policy.passes(sig) {
                 // Dropped (`pass: false`), as a `continue` drops it.
-            } else if report || (!policy.stops(sig) && !threads::is_fault(sig)) {
+            } else {
                 // A pass-through signal, or a second one to report while the first is
                 // held. Stopping the retries here would re-arm int3 under the thread,
                 // still on `addr`: the next resume would report this hit again (#561).
@@ -250,9 +304,6 @@ impl DebugSession {
                 } else {
                     requeue.push((sig, si));
                 }
-            } else {
-                // A fault from the instruction itself would recur on every retry.
-                break;
             }
             (end, watch_hit) = self.step_off_blocked(tid, addr, how)?;
         }
@@ -265,6 +316,21 @@ impl DebugSession {
         }
         for (sig, si) in requeue {
             requeue_signal_with(tgid, tid, sig, si);
+        }
+        // The retries ended with the thread in a signal stop still on `addr`, the
+        // instruction not run (#693): int3 stays out and the step-off pending.
+        if let StepEnd::Stopped(stepped, status @ WaitStatus::Stopped(_, sig)) = end {
+            let own_trap = sig == Signal::SIGTRAP && !siginfo::is_sent_trap(siginfo_of(tid));
+            let on_site = || {
+                get_user_regs(Pid::from_raw(tid))
+                    .ok()
+                    .and_then(|r| r.get("rip").and_then(|v| v.as_u64()))
+                    == Some(addr)
+            };
+            let known = self.active_slot()?.tasks.contains(tid);
+            if stepped == tid && known && !threads::is_fault(sig) && !own_trap && on_site() {
+                return self.report_unfinished_step_off(bp_id, tid, addr, later, later_si, status);
+            }
         }
         let status = match end {
             // A worker's exec (#541): the old image went with the breakpoint, which
@@ -527,6 +593,71 @@ impl DebugSession {
         }
         let held = slot.tasks.get_mut(tid)?.held.take()?;
         self.report_task_stop(tid, held).ok()
+    }
+
+    /// The step-off of breakpoint `bp_id` gave up with thread `tid` in `status`, a signal
+    /// stop still on `addr`: signals kept stopping its retries before the instruction ran
+    /// (#693). Re-planted now, int3 would be under the thread: the handler of the signal
+    /// it takes on resume would return onto it, or the resume itself run into it, and the
+    /// hit already reported would be reported again. Nothing may resume past it either,
+    /// with the breakpoint lifted for the other threads. So the original byte stays, the
+    /// re-arm stays pending, and a stop is reported in place of the resume: the one held
+    /// during the retries, else `status` (its signal delivered on the next resume as
+    /// usual). The next `continue` or `step` steps off again, with a fresh set of retries.
+    /// `later`, the pass-through signal the retries kept, goes back to the thread.
+    fn report_unfinished_step_off(
+        &mut self,
+        bp_id: u64,
+        tid: i32,
+        addr: u64,
+        later: Option<Signal>,
+        later_si: Option<SigInfo>,
+        status: WaitStatus,
+    ) -> Result<Option<StopReason>> {
+        let tgid = self.require_live_pid()?.as_raw();
+        if let Some(sig) = later {
+            requeue_signal_with(tgid, tid, sig, later_si);
+        }
+        let policy = self.active_slot()?.signal_policy.clone();
+        let petard_pid = self.active_slot()?.tasks.petard_pid;
+        let held = self
+            .active_slot_mut()?
+            .tasks
+            .get_mut(tid)
+            .and_then(|t| t.held.take().map(|held| (held, t.held_t_ns)));
+        let stop = match held {
+            Some((held, seen)) => {
+                // `status`'s signal goes back to the thread, unless it is dropped
+                // (`pass: false`) or a SIGSTOP of Petard's own.
+                if let WaitStatus::Stopped(_, sig) = status {
+                    let si = ptrace::getsiginfo(Pid::from_raw(tid))
+                        .ok()
+                        .map(SigInfo::from);
+                    let own_stop =
+                        sig == Signal::SIGSTOP && !threads::is_foreign_sigstop(si, petard_pid);
+                    let dropped = !policy.stops(sig) && !policy.passes(sig);
+                    if !own_stop && !dropped {
+                        requeue_signal_with(tgid, tid, sig, si);
+                    }
+                }
+                self.last_stop_at = (seen, true);
+                held
+            }
+            None => status,
+        };
+        self.active_slot_mut()?.pending_rearm = Some((bp_id, tid));
+        self.sync_ir_breakpoints();
+        let mut reason = self.report_task_stop(tid, stop)?;
+        let note = format!(
+            "signals kept stopping the step-off of breakpoint {bp_id} before its \
+             instruction at {addr:#x} ran: the breakpoint stays lifted, and the next \
+             `continue` or `step` steps off again"
+        );
+        reason.note = Some(match reason.note.take() {
+            Some(n) => format!("{n} {note}"),
+            None => note,
+        });
+        Ok(Some(reason))
     }
 
     /// The step-off of breakpoint `bp_id` stopped thread `tid` with a fault: report it
