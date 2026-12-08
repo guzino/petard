@@ -53,9 +53,21 @@ impl DebugSession {
             .map(|(_, c)| Arc::clone(c))
     }
 
-    /// Add the stopped thread's pc, the stop pc's `symbol+off (file:line)` and any new
-    /// target output.
-    pub(super) fn annotate_stop(&mut self, mut reason: StopReason, pid: i32) -> StopReason {
+    /// Add the stopped thread's pc, its `symbol+off (file:line)` and any new target
+    /// output.
+    pub(super) fn annotate_stop(&mut self, reason: StopReason, pid: i32) -> StopReason {
+        self.annotate_stop_in(reason, pid).0
+    }
+
+    /// `annotate_stop`, also handing back the target's mappings it read (`None` when
+    /// the target is gone or they could not be read), for a caller that reads code at
+    /// the stop: `step`'s `instruction` (#685).
+    pub(super) fn annotate_stop_in(
+        &mut self,
+        mut reason: StopReason,
+        pid: i32,
+    ) -> (StopReason, Option<Vec<memory::MemRegion>>) {
+        let mut stop_regions = None;
         let gone = matches!(reason.kind.as_str(), "exited" | "signaled");
         if !gone && self.targets.contains_key(&pid) {
             let tid = self.current_tid().unwrap_or(Pid::from_raw(pid));
@@ -67,11 +79,9 @@ impl DebugSession {
                 .and_then(|r| r.get("rip").and_then(Value::as_u64));
             reason.pc_hex = reason.pc.map(|pc| format!("0x{pc:x}"));
             if let Ok((regions, resolver)) = self.regions_and_resolver() {
-                let tid = self.current_tid().unwrap_or(Pid::from_raw(pid));
-                let rip = get_user_regs(tid)
-                    .ok()
-                    .and_then(|r| r.get("rip").and_then(Value::as_u64));
-                reason.location = rip.and_then(|rip| resolver.label(rip));
+                // The label of `pc` itself (#685): a stop without a pc has no location,
+                // and the location never names another thread's position.
+                reason.location = reason.pc.and_then(|pc| resolver.label(pc));
                 let details = reason
                     .watch
                     .iter_mut()
@@ -92,6 +102,7 @@ impl DebugSession {
                         w["addr_location"] = serde_json::json!(location);
                     }
                 }
+                stop_regions = Some(regions);
             }
         }
         if let Some(cap) = self.output_for(pid) {
@@ -105,7 +116,7 @@ impl DebugSession {
             reason.output = cap.take_new();
         }
         self.drain_proc_events(&mut reason, pid);
-        reason
+        (reason, stop_regions)
     }
 
     /// `stop` without a stop reason: put the queued process events (`events`,

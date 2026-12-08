@@ -10,25 +10,39 @@ impl DebugSession {
     pub fn step(&mut self) -> Result<serde_json::Value> {
         let pid = self.require_live_pid()?.as_raw();
         self.memory.resumed(pid);
-        let mut out = self.step_inner();
-        if let Ok(out) = &mut out {
-            let pc = out["stop_reason"]["pc"].as_u64();
-            if let Some(insn) = pc.and_then(|pc| self.instruction_at(pc)) {
+        let out = self.step_inner().map(|reason| {
+            // One maps read per step: the stop's annotation and its instruction share
+            // it (#685).
+            let (reason, regions) = self.annotate_stop_in(reason, pid);
+            let insn = reason
+                .pc
+                .and_then(|pc| self.instruction_at(pc, regions.as_deref()));
+            let mut out = serde_json::json!({ "stop_reason": reason });
+            if let Some(insn) = insn {
                 out["instruction"] = insn;
             }
-        }
+            out
+        });
         self.mem_settle(pid, &out);
         out
     }
 
     /// `{addr_hex, bytes, text}` of the instruction at `pc`, planted int3s read as
-    /// their original bytes, as `disassemble` shows them (#668). `None` when the code
-    /// cannot be read or does not decode.
-    fn instruction_at(&mut self, pc: u64) -> Option<serde_json::Value> {
+    /// their original bytes, as `disassemble` shows them (#668). `regions`: the
+    /// target's mappings already read for the stop, read afresh when `None`. `None`
+    /// when the code cannot be read or does not decode.
+    fn instruction_at(
+        &mut self,
+        pc: u64,
+        regions: Option<&[memory::MemRegion]>,
+    ) -> Option<serde_json::Value> {
         self.active_pid?;
-        let bytes = self
-            .read_code_unpatched(pc, crate::disasm::MAX_INSN_LEN)
-            .ok()?;
+        let len = crate::disasm::MAX_INSN_LEN;
+        let bytes = match regions {
+            Some(regions) => self.read_code_unpatched_in(regions, pc, len),
+            None => self.read_code_unpatched(pc, len),
+        }
+        .ok()?;
         let insn = crate::disasm::decode(&bytes, pc, 1).into_iter().next()?;
         (!insn.invalid).then(|| {
             serde_json::json!({
@@ -39,18 +53,17 @@ impl DebugSession {
         })
     }
 
-    fn step_inner(&mut self) -> Result<serde_json::Value> {
+    /// The stop a step ends at, before `annotate_stop`.
+    fn step_inner(&mut self) -> Result<StopReason> {
         let pid = self.require_live_pid()?;
         // A kill since the last stop (#582): its exit stops and deaths come first.
         if let Some(reason) = self.settle_reports()? {
-            let reason = self.annotate_stop(reason, pid.as_raw());
-            return Ok(serde_json::json!({ "stop_reason": reason }));
+            return Ok(reason);
         }
         if self.group_ending() {
             self.active_slot_mut()?.pending_rearm = None;
             if let Some(reason) = self.report_held_stop() {
-                let reason = self.annotate_stop(reason?, pid.as_raw());
-                return Ok(serde_json::json!({ "stop_reason": reason }));
+                return reason;
             }
         }
         let tid = self.active_slot()?.tasks.current;
@@ -85,8 +98,7 @@ impl DebugSession {
             if self.active_pid.is_some() {
                 self.sync_ir_process("stopped");
             }
-            let reason = self.annotate_stop(reason, pid.as_raw());
-            return Ok(serde_json::json!({ "stop_reason": reason }));
+            return Ok(reason);
         }
         // At the process's exit stop, or the leader's own: stepping would wait forever,
         // because the leader's end is only reported once every other (stopped) thread
@@ -98,15 +110,12 @@ impl DebugSession {
             .get(tid)
             .is_some_and(|t| t.exiting && (t.group_exit || tid == pid.as_raw()) || t.dying());
         if exiting || self.group_ending() {
-            let reason = self.cont_inner(None)?;
-            let reason = self.annotate_stop(reason, pid.as_raw());
-            return Ok(serde_json::json!({ "stop_reason": reason }));
+            return self.cont_inner(None);
         }
         // Another thread sits on a restored breakpoint site: re-plant it first. A fault
         // there is reported in place of this step.
         if let Some(reason) = self.step_past_pending_rearm()? {
-            let reason = self.annotate_stop(reason, pid.as_raw());
-            return Ok(serde_json::json!({ "stop_reason": reason }));
+            return Ok(reason);
         }
         // The selected thread already stopped while another stop was being reported:
         // report that stop instead of stepping from it, as `continue` does.
@@ -116,9 +125,7 @@ impl DebugSession {
             .get_mut(tid)
             .and_then(|t| t.held.take());
         if let Some(status) = held {
-            let reason = self.report_task_stop(tid, status)?;
-            let reason = self.annotate_stop(reason, pid.as_raw());
-            return Ok(serde_json::json!({ "stop_reason": reason }));
+            return self.report_task_stop(tid, status);
         }
         self.apply_breakpoints_except_rip(Pid::from_raw(tid))
             .map_err(|e| self.escalate_gone(e))?;
@@ -137,7 +144,7 @@ impl DebugSession {
             Some(insn) => self.absorb_syscall_step_trap(end, insn)?,
             None => end,
         };
-        let reason = match self.step_end_reason(pid, end)? {
+        Ok(match self.step_end_reason(pid, end)? {
             Some(mut reason) => {
                 self.take_step_landing(&mut reason)?;
                 self.settle_step_landing(&mut reason)?;
@@ -153,9 +160,7 @@ impl DebugSession {
                     ..Default::default()
                 }
             }
-        };
-        let reason = self.annotate_stop(reason, pid.as_raw());
-        Ok(serde_json::json!({ "stop_reason": reason }))
+        })
     }
 
     /// A step (or a step-off) of thread `reason.tid` stopped it with RIP on an armed
