@@ -153,6 +153,13 @@ impl DebugSession {
                 self.last_stop_at = (threads::monotonic_ns(), false);
                 return Ok(Some((leader, status)));
             }
+            // A pass over thousands of threads costs a `waitpid` each: skipped when no
+            // report waits at all (#664).
+            let running = if report_waiting() {
+                running
+            } else {
+                Vec::new()
+            };
             for tid in running {
                 match waitpid(
                     Pid::from_raw(tid),
@@ -192,26 +199,32 @@ impl DebugSession {
         Ok(())
     }
 
-    /// `adopt_unannounced`, at most once every `UNANNOUNCED_SCAN_EVERY`: the wait loops
-    /// call it on every pass.
+    /// `adopt_unannounced`, at most once every `unannounced_scan_interval`: the wait
+    /// loops call it on every pass.
     pub(super) fn adopt_unannounced_if_due(&mut self) -> Result<Option<(i32, WaitStatus)>> {
         let now = Instant::now();
         if now < self.unannounced_scan_due {
             return Ok(None);
         }
-        self.unannounced_scan_due = now + UNANNOUNCED_SCAN_EVERY;
+        let threads = self.active_slot()?.tasks.len();
+        self.unannounced_scan_due = now + unannounced_scan_interval(threads);
         self.adopt_unannounced()
     }
 
     /// Take the active target's `unannounced_tracees` into the task table, each as a
-    /// new thread waiting for its start-up stop (#656). The first one with a report
-    /// pending hands it back, for the caller to absorb as any other task's: its
-    /// start-up SIGSTOP, its exit stop, or its death. The rest are waited for with the
-    /// other running tasks.
+    /// new thread waiting for its start-up stop (#656), all of them in one scan (#664).
+    /// The first one with a report pending hands it back, for the caller to absorb as
+    /// any other task's: its start-up SIGSTOP, its exit stop, or its death. The rest
+    /// are waited for with the other running tasks.
     pub(super) fn adopt_unannounced(&mut self) -> Result<Option<(i32, WaitStatus)>> {
+        let mut report = None;
         for tid in unannounced_tracees(&self.active_slot()?.tasks) {
             // Not the leftover poller's any more: its stops are ours to take.
             reclaim_traced(tid);
+            if report.is_some() {
+                self.active_slot_mut()?.tasks.add_new_thread(tid);
+                continue;
+            }
             let status = waitpid(
                 Pid::from_raw(tid),
                 Some(WaitPidFlag::__WALL | WaitPidFlag::WNOHANG),
@@ -226,12 +239,12 @@ impl DebugSession {
                             matches!(status, WaitStatus::Stopped(_, Signal::SIGSTOP));
                     }
                     tracing::debug!(tid, ?status, "took over an unannounced thread");
-                    return Ok(Some((tid, status)));
+                    report = Some((tid, status));
                 }
                 Err(_) => {}
             }
         }
-        Ok(None)
+        Ok(report)
     }
 
     /// Handle one report from a running target. Thread births and exits, forks, execs,
@@ -259,6 +272,10 @@ impl DebugSession {
                 Ok(None)
             }
             WaitStatus::PtraceSyscall(_) => {
+                self.resume_task(tid)?;
+                Ok(None)
+            }
+            WaitStatus::Stopped(..) if self.takes_own_sigcont(tid, status)? => {
                 self.resume_task(tid)?;
                 Ok(None)
             }
@@ -362,6 +379,7 @@ impl DebugSession {
             }
         }
         let mut nap = Duration::from_micros(50);
+        let mut adopted_all = false;
         loop {
             // Every task is polled, `except` and those already stopped included: a thread
             // killed in its ptrace stop by another's `exit_group` or `execve` stops again
@@ -375,6 +393,21 @@ impl DebugSession {
                 .stoppable()
                 .into_iter()
                 .any(|tid| tid != except);
+            if !waiting && !adopted_all {
+                // Unannounced threads are in a ptrace stop already: once in the table
+                // (#664), they are stopped threads like the others, and the next pass
+                // collects their stops.
+                adopted_all = true;
+                let known = self.active_slot()?.tasks.len();
+                if let Some((tid, status)) = self.adopt_unannounced()? {
+                    if let Some(Collected::Gone(gone)) = self.absorb_bystander(tid, status)? {
+                        return Ok(Some(gone));
+                    }
+                }
+                if self.active_slot()?.tasks.len() != known {
+                    continue;
+                }
+            }
             if !waiting {
                 return Ok(None);
             }
@@ -493,6 +526,13 @@ impl DebugSession {
                 }
                 return Ok(None);
             }
+            WaitStatus::Stopped(..) if self.takes_own_sigcont(tid, status)? => {
+                // Dropped when the thread is next resumed.
+                if let Some(t) = self.active_slot_mut()?.tasks.get_mut(tid) {
+                    t.stopped = true;
+                }
+                return Ok(None);
+            }
             _ => {}
         }
         let merged = self
@@ -538,6 +578,26 @@ impl DebugSession {
             self.install_hw_on(tid);
         }
         Ok(None)
+    }
+
+    /// `tid` reported `status`, a stop for the SIGCONT `discard_owed_interrupt_sigstop`
+    /// queued: Petard's own, never delivered. The flag goes with it.
+    pub(super) fn takes_own_sigcont(&mut self, tid: i32, status: WaitStatus) -> Result<bool> {
+        if !matches!(status, WaitStatus::Stopped(_, Signal::SIGCONT))
+            || !self.active_slot()?.own_sigcont_queued
+        {
+            return Ok(false);
+        }
+        let si = ptrace::getsiginfo(Pid::from_raw(tid))
+            .ok()
+            .map(SigInfo::from);
+        let petard_pid = self.active_slot()?.tasks.petard_pid;
+        let own = si.is_some_and(|si| si.sender().is_some())
+            && !threads::is_foreign_signal(si, libc::SIGCONT, petard_pid);
+        if own {
+            self.active_slot_mut()?.own_sigcont_queued = false;
+        }
+        Ok(own)
     }
 
     /// `tid` is in a SIGSTOP stop while a SIGSTOP of Petard's was queued for it: true
@@ -639,7 +699,7 @@ pub(super) fn traced_threads(pid: i32) -> Vec<i32> {
 /// reports it. Such a thread sits in its start-up stop, or, killed too, in its exit
 /// stop or as a zombie only its tracer can reap; `de_thread` and the leader's end wait
 /// for it for ever. The leader's pid is left to `poll_untraced_leader`.
-fn unannounced_tracees(tasks: &Tasks) -> Vec<i32> {
+pub(super) fn unannounced_tracees(tasks: &Tasks) -> Vec<i32> {
     task_tids(tasks.leader)
         .into_iter()
         .filter(|&tid| tid != tasks.leader && !tasks.contains(tid) && is_traced_by_us(tid))
@@ -666,6 +726,34 @@ pub(super) enum Collected {
 /// How long `settle_reports` waits for killed tasks to reach their exit stop or die.
 const SETTLE_LIMIT: Duration = Duration::from_secs(2);
 
-/// How often the wait loops look for `unannounced_tracees`: a directory read, and a
-/// `/proc` status read per thread missing from the table.
-const UNANNOUNCED_SCAN_EVERY: Duration = Duration::from_millis(10);
+/// How often the wait loops look for `unannounced_tracees` in a process of `threads`
+/// threads. The look reads a `/proc` entry per thread (about 1 ms for 2000 in a debug
+/// build), and a `/proc` status per thread missing from the table: the interval grows
+/// with the threads, so the look stays a small part of the loop (#664).
+pub(super) fn unannounced_scan_interval(threads: usize) -> Duration {
+    const BASE: Duration = Duration::from_millis(10);
+    const PER_THREAD: Duration = Duration::from_micros(50);
+    const LIMIT: Duration = Duration::from_millis(250);
+    (PER_THREAD * u32::try_from(threads).unwrap_or(u32::MAX)).clamp(BASE, LIMIT)
+}
+
+/// Some child or tracee of this process has a report waiting: `waitid` with `WNOWAIT`
+/// leaves it to be collected. Any error but "no child at all" counts as one waiting.
+fn report_waiting() -> bool {
+    // SAFETY: an all-zero siginfo_t is a valid value; waitid writes it.
+    let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
+    // SAFETY: `info` is valid for the kernel to write.
+    let rc = unsafe {
+        libc::waitid(
+            libc::P_ALL,
+            0,
+            &mut info,
+            libc::WEXITED | libc::WSTOPPED | libc::WNOHANG | libc::WNOWAIT | libc::__WALL,
+        )
+    };
+    if rc != 0 {
+        return Errno::last() != Errno::ECHILD;
+    }
+    // SAFETY: waitid filled `info` (si_pid is 0 when no child had a report).
+    unsafe { info.si_pid() != 0 }
+}

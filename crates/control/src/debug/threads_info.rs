@@ -128,9 +128,11 @@ pub(super) fn process_alive(pid: Pid) -> bool {
 }
 
 /// State letter of task `tid` in /proc (`t`: tracing stop, `Z`: zombie), `None` once it
-/// is gone.
+/// is gone. Read from the thread's own `task/<tid>/stat`: `/proc/<tid>/stat` sums CPU
+/// times over every thread of the process, so reading it for each thread took time
+/// growing with the square of their number (#664).
 pub(super) fn task_state(tid: i32) -> Option<char> {
-    let stat = fs::read_to_string(format!("/proc/{tid}/stat")).ok()?;
+    let stat = fs::read_to_string(format!("/proc/{tid}/task/{tid}/stat")).ok()?;
     stat.rsplit_once(')')?.1.trim_start().chars().next()
 }
 

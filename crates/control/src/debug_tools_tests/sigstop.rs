@@ -514,3 +514,247 @@ async fn a_queued_startup_sigstop_of_a_thread_taken_over_is_not_reported() {
     let stop = cont_to_exit(&state).await;
     assert_eq!(stop["stop_reason"]["kind"], "exited", "{stop}");
 }
+
+/// `argv[1]` threads (3 by default) each spin for 10 ms and call `hit()`, all at about
+/// the same time. A SIGCONT handler counts into `conts`. With `pass`, main instead runs
+/// `tick()` six times with handlers for SIGUSR1, then exits with 0 if exactly one
+/// SIGUSR1 came, with `si_value` 0x77.
+const TICK_FIXTURE: &str = r#"#define _GNU_SOURCE
+#include <pthread.h>
+#include <signal.h>
+#include <stdlib.h>
+#include <string.h>
+#include <time.h>
+volatile unsigned long hits, conts, ticks, usr1s, usr1_value;
+__attribute__((noinline)) void hit(void) { hits++; __asm__ volatile(""); }
+__attribute__((noinline)) void tick(void) { ticks++; }
+static void on_cont(int sig) { (void)sig; conts++; }
+static void on_usr1(int sig, siginfo_t *si, void *uc) {
+    (void)sig; (void)uc;
+    usr1s++;
+    usr1_value = (unsigned long)si->si_value.sival_int;
+}
+static long now_us(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return ts.tv_sec * 1000000L + ts.tv_nsec / 1000;
+}
+static void *spin(void *a) {
+    for (;;) { long t = now_us(); while (now_us() - t < 10000) {} hit(); }
+    return a;
+}
+int main(int argc, char **argv) {
+    signal(SIGCONT, on_cont);
+    if (argc > 1 && strcmp(argv[1], "pass") == 0) {
+        struct sigaction sa;
+        memset(&sa, 0, sizeof sa);
+        sa.sa_sigaction = on_usr1;
+        sa.sa_flags = SA_SIGINFO | SA_RESTART;
+        sigaction(SIGUSR1, &sa, 0);
+        for (int i = 0; i < 6; i++) tick();
+        return usr1s == 1 && usr1_value == 0x77 ? 0 : 3;
+    }
+    int threads = argc > 1 ? atoi(argv[1]) : 3;
+    for (int i = 1; i < threads; i++) { pthread_t t; pthread_create(&t, 0, spin, 0); }
+    spin(0);
+}
+"#;
+
+/// `sig` is pending for the whole process `pid` (`ShdPnd`).
+fn shared_pending(pid: i32, sig: i32) -> bool {
+    proc_status(pid as i64, "ShdPnd:")
+        .and_then(|m| u64::from_str_radix(m.trim(), 16).ok())
+        .is_some_and(|m| m & (1 << (sig - 1)) != 0)
+}
+
+/// Launch the tick fixture with `threads` threads and a breakpoint on `hit`, then
+/// `continue {timeout_ms: 10}` until a breakpoint stop wins the race against the
+/// timeout's SIGSTOP: that interrupt is then lost, its SIGSTOP queued for the process,
+/// or discarded with a SIGCONT of Petard's queued instead. The hits come every 10 ms,
+/// so a race comes within a few tries.
+async fn interrupt_lost_to_a_breakpoint(state: &Arc<Mutex<AppState>>, threads: u32) -> i32 {
+    let pid = tool(
+        state,
+        "launch",
+        json!({ "binary": "tick", "args": [threads.to_string()] }),
+    )
+    .await["pid"]
+        .as_i64()
+        .unwrap() as i32;
+    tool(state, "set_breakpoint", json!({ "addr": "hit" })).await;
+    for _ in 0..300 {
+        let stop = bounded(state, "continue", json!({ "timeout_ms": 10 }), pid).await;
+        if stop["stop_reason"]["kind"] == "breakpoint"
+            && (shared_pending(pid, libc::SIGSTOP) || shared_pending(pid, libc::SIGCONT))
+        {
+            return pid;
+        }
+    }
+    tool(state, "reset", json!({})).await;
+    panic!("no breakpoint stop won the race against a timeout's SIGSTOP");
+}
+
+/// #656, #664: a `continue {timeout_ms}` whose SIGSTOP lost the race to a breakpoint
+/// leaves it queued for the process. With no other thread to stop, no thread had a
+/// SIGSTOP of Petard's to show for it, and `detach` let the target go with it: the
+/// target stopped (state T) at once. It now runs on.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn detach_after_an_interrupt_lost_to_a_breakpoint_lets_the_target_run() {
+    let _serial = crate::tracer::TEST_SERIAL.lock().await;
+    let (state, _root) = pthread_state("lost-interrupt-detach", "tick", TICK_FIXTURE).await;
+    for round in 0..3 {
+        let pid = interrupt_lost_to_a_breakpoint(&state, 1).await;
+        bounded(&state, "detach", json!({}), pid).await;
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        let rows = thread_rows(pid);
+        kill_and_reap(pid);
+        assert!(
+            rows.iter().all(|r| matches!(r.1, 'R' | 'S') && r.2 == 0),
+            "round {round}: {rows:?}"
+        );
+    }
+}
+
+/// #664: a user's `kill -STOP` sent while the target is stopped stays queued, beside
+/// the SIGSTOPs of Petard's that the workers have not taken (they hit the breakpoint
+/// too, first). `detach` discarded it with them (SIGCONT), and the target ran on. It
+/// is kept: the target is left stopped.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn detach_keeps_a_users_sigstop_sent_while_stopped() {
+    let _serial = crate::tracer::TEST_SERIAL.lock().await;
+    let (state, _root) = pthread_state("user-sigstop-while-stopped", "tick", TICK_FIXTURE).await;
+    for _ in 0..3 {
+        let pid = tool(&state, "launch", json!({ "binary": "tick" })).await["pid"]
+            .as_i64()
+            .unwrap() as i32;
+        tool(&state, "set_breakpoint", json!({ "addr": "hit" })).await;
+        let stop = bounded(&state, "continue", json!({}), pid).await;
+        assert_eq!(stop["stop_reason"]["kind"], "breakpoint", "{stop}");
+        foreign_sigstop(pid, None);
+        bounded(&state, "detach", json!({}), pid).await;
+        stopped_untraced_then_continued(pid);
+        kill_and_reap(pid);
+    }
+}
+
+/// #664: the same after a `continue {timeout_ms}` whose SIGSTOP lost the race to a
+/// breakpoint. That SIGSTOP stayed queued, the user's merged into it (one is queued
+/// per signal number), and `detach` discarded both. It is now discarded before the
+/// stop is reported, so the user's is queued on its own and kept.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn detach_keeps_a_users_sigstop_sent_after_an_interrupt_lost_to_a_breakpoint() {
+    let _serial = crate::tracer::TEST_SERIAL.lock().await;
+    let (state, _root) = pthread_state("user-sigstop-lost-interrupt", "tick", TICK_FIXTURE).await;
+    for _ in 0..3 {
+        let pid = interrupt_lost_to_a_breakpoint(&state, 3).await;
+        foreign_sigstop(pid, None);
+        bounded(&state, "detach", json!({}), pid).await;
+        stopped_untraced_then_continued(pid);
+        kill_and_reap(pid);
+    }
+}
+
+/// #664: the SIGCONT that discards a lost interrupt's SIGSTOP is Petard's: the program
+/// never sees it, whether a `step` or a `continue` resumes the thread that takes it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_sigcont_discarding_a_lost_interrupt_never_reaches_the_program() {
+    let _serial = crate::tracer::TEST_SERIAL.lock().await;
+    let (state, _root) = pthread_state("lost-interrupt-sigcont", "tick", TICK_FIXTURE).await;
+    let pid = interrupt_lost_to_a_breakpoint(&state, 1).await;
+    assert!(
+        shared_pending(pid, libc::SIGCONT),
+        "the SIGSTOP was discarded"
+    );
+    let step = bounded(&state, "step", json!({}), pid).await;
+    assert_ne!(step["stop_reason"]["signal"], "SIGCONT", "{step}");
+    assert!(!shared_pending(pid, libc::SIGCONT), "taken by the step");
+    let mut lost = false;
+    for _ in 0..300 {
+        let stop = bounded(&state, "continue", json!({ "timeout_ms": 10 }), pid).await;
+        let kind = text(&stop["stop_reason"]["kind"]).to_string();
+        assert!(matches!(kind.as_str(), "breakpoint" | "timeout"), "{stop}");
+        lost = kind == "breakpoint" && shared_pending(pid, libc::SIGCONT);
+        if lost {
+            break;
+        }
+    }
+    assert!(lost, "no other interrupt lost to a breakpoint");
+    let stop = bounded(&state, "continue", json!({}), pid).await;
+    assert_eq!(stop["stop_reason"]["kind"], "breakpoint", "{stop}");
+    assert!(!shared_pending(pid, libc::SIGCONT), "taken by the continue");
+    assert_eq!(read_u64_at(&state, "conts").await, 0);
+    tool(&state, "reset", json!({})).await;
+}
+
+/// #665 (N2a): at the stop for a user's SIGSTOP, a pass-through SIGUSR1 (`stop: false`)
+/// that a step-off took is held beside it. `detach` let the thread go with the SIGUSR1
+/// only: the user's stop was lost and the target ran to its end. Both are kept now: the
+/// target is left stopped, and once continued it handles the SIGUSR1, siginfo intact.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn detach_keeps_a_users_sigstop_held_beside_a_pass_through_signal() {
+    let _serial = crate::tracer::TEST_SERIAL.lock().await;
+    let (state, _root) = pthread_state("user-sigstop-pass-through", "tick", TICK_FIXTURE).await;
+    let pid = tool(
+        &state,
+        "launch",
+        json!({ "binary": "tick", "args": ["pass"] }),
+    )
+    .await["pid"]
+        .as_i64()
+        .unwrap();
+    tool(
+        &state,
+        "signal_policy",
+        json!({ "signals": ["SIGUSR1"], "stop": false, "pass": true }),
+    )
+    .await;
+    // A breakpoint on the store into `ticks`, found with a watchpoint, so its step-off
+    // runs with the signals already queued.
+    let entry = tool(&state, "set_breakpoint", json!({ "addr": "tick" })).await;
+    let hit = cont(&state).await;
+    assert_eq!(hit["stop_reason"]["kind"], "breakpoint", "{hit}");
+    let watch = tool(
+        &state,
+        "set_breakpoint",
+        json!({ "addr": "ticks", "kind": "watch_write", "len": 8 }),
+    )
+    .await;
+    let mut store = None;
+    for _ in 0..12 {
+        let rip = tool(&state, "get_regs", json!({})).await["regs"]["rip"].as_u64();
+        let step = tool(&state, "step", json!({})).await;
+        if step["stop_reason"]["kind"] == "watchpoint" {
+            store = rip;
+            break;
+        }
+    }
+    let store = store.expect("the store into ticks");
+    tool(&state, "remove_breakpoint", json!({ "id": entry["id"] })).await;
+    tool(&state, "remove_breakpoint", json!({ "id": watch["id"] })).await;
+    tool(&state, "set_breakpoint", json!({ "addr": store })).await;
+    let stop = cont(&state).await;
+    assert_eq!(stop["stop_reason"]["kind"], "breakpoint", "{stop}");
+    sigqueue_636(pid, libc::SIGUSR1, 0x77);
+    foreign_sigstop(pid as i32, None);
+    wait_shared_pending(pid, libc::SIGSTOP);
+    wait_shared_pending(pid, libc::SIGUSR1);
+    let mut seen = Vec::new();
+    loop {
+        let stop = cont(&state).await;
+        let r = &stop["stop_reason"];
+        seen.push(format!("{}:{}", text(&r["kind"]), text(&r["signal"])));
+        if r["kind"] == "signal" && r["signal"] == "SIGSTOP" {
+            break;
+        }
+        assert!(seen.len() < 6 && r["kind"] != "exiting", "{seen:?}");
+    }
+    bounded(&state, "detach", json!({}), pid as i32).await;
+    stopped_untraced_then_continued(pid as i32);
+    let mut status = 0;
+    // SAFETY: `pid` is this process's child (launched), and `status` is writable.
+    unsafe { libc::waitpid(pid as i32, &mut status, 0) };
+    assert!(
+        libc::WIFEXITED(status) && libc::WEXITSTATUS(status) == 0,
+        "status {status:#x}: the SIGUSR1 was lost or changed; stops {seen:?}"
+    );
+}

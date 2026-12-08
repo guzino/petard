@@ -229,6 +229,7 @@ impl DebugSession {
                 vforking: Vec::new(),
                 tasks,
                 timeout_stop_unanswered: false,
+                own_sigcont_queued: false,
                 output: None,
                 env_defaults: BTreeMap::new(),
                 stop_at_exit,
@@ -333,28 +334,27 @@ impl DebugSession {
                         })
                 });
                 // A thread that stopped for something else before our SIGSTOP still
-                // has it pending and would group-stop the target once detached.
-                // Generating SIGCONT discards pending stop signals. Not when a thread is
-                // let go with someone else's SIGSTOP: a SIGCONT generated after that
-                // stop signal was dequeued cancels it too (#614), and the stop it makes
-                // holds every thread until the user's SIGCONT, which discards ours.
-                // So does an interrupt's process-wide SIGSTOP still queued (#656): an
-                // exec in progress when it was sent takes it into the new image.
-                let interrupt_queued = self.gate.owes_sigstop(pid) && sigstop_pending(pid);
-                if !keeps_a_users_stop
-                    && (interrupt_queued
-                        || slot
-                            .tasks
-                            .tids()
-                            .iter()
-                            .any(|t| slot.tasks.get(*t).is_some_and(|t| t.sigstop_pending)))
-                {
+                // has it pending and would group-stop the target once detached, as would
+                // an interrupt's process-wide SIGSTOP still queued (#656): an exec in
+                // progress when it was sent takes it into the new image, and a target
+                // with no other thread to stop has no `sigstop_pending` to show for it.
+                // Generating SIGCONT discards pending stop signals. Not when the user's
+                // SIGSTOP is in the target: a thread let go with one, as a SIGCONT
+                // generated after that stop signal was dequeued cancels it too (#614),
+                // or one still queued (#664), which the SIGCONT would discard. Either way
+                // the user's stop holds every thread until the user's SIGCONT, which
+                // discards ours.
+                let queued = queued_sigstops(&slot.tasks, self.gate.owes_sigstop(pid));
+                if !keeps_a_users_stop && !queued.users && queued.petards {
                     let _ = signals::kill(Pid::from_raw(pid), Signal::SIGCONT);
                 }
                 let held = |tid: i32| {
                     let t = slot.tasks.get(tid)?;
                     restore_program_sigtrap(pid, tid, t.program_trap, t.reblock_sigtrap);
                     let sig = t.signal_on_release(policy, petard_pid)?;
+                    if let Some((passed, si)) = t.passed_beside_foreign_stop(petard_pid) {
+                        requeue_signal_with(pid, tid, passed, Some(si));
+                    }
                     let si = [t.held_siginfo, t.deliver_siginfo, t.siginfo]
                         .into_iter()
                         .flatten()
@@ -393,6 +393,53 @@ impl DebugSession {
         }
         Ok(out)
     }
+}
+
+/// SIGSTOPs queued for a target `detach` lets go.
+pub(super) struct QueuedSigstops {
+    /// One of Petard's may be among them.
+    pub(super) petards: bool,
+    /// One someone else sent is among them: the user's job-control stop.
+    pub(super) users: bool,
+}
+
+/// What `/proc` and `PTRACE_PEEKSIGINFO` show of the SIGSTOPs queued for the process of
+/// `tasks` (#664). Petard's own are a thread's `Task::sigstop_pending` and, while the
+/// interrupt gate owes one (`interrupt_owed`), the process-wide one. Any other is
+/// someone else's, as is one queued first that ours merged into (only one SIGSTOP is
+/// queued per queue: one sent while another is pending there is dropped, and cannot be
+/// told apart). A new thread's start-up SIGSTOP is the kernel's.
+pub(super) fn queued_sigstops(tasks: &Tasks, interrupt_owed: bool) -> QueuedSigstops {
+    let live: Vec<(i32, &threads::Task)> = tasks
+        .tids()
+        .into_iter()
+        .filter_map(|tid| Some((tid, tasks.get(tid)?)))
+        .filter(|(_, t)| !t.exit_seen)
+        .collect();
+    let sent_by_another = |tid: i32, shared: bool| {
+        threads::is_foreign_sigstop(queued_siginfo(tid, libc::SIGSTOP, shared), tasks.petard_pid)
+    };
+    let mut queued = QueuedSigstops {
+        petards: live.iter().any(|(_, t)| t.sigstop_pending),
+        users: false,
+    };
+    if let Some(&(tid, _)) = live.first() {
+        if pending_in(tid, libc::SIGSTOP).1 {
+            queued.petards |= interrupt_owed;
+            // Read through a stopped thread.
+            let stopped = live.iter().find(|(_, t)| t.stopped).map(|(tid, _)| *tid);
+            queued.users |=
+                !interrupt_owed || stopped.is_some_and(|tid| sent_by_another(tid, true));
+        }
+    }
+    for (tid, t) in live {
+        if t.awaiting_initial_stop || !pending_in(tid, libc::SIGSTOP).0 {
+            continue;
+        }
+        queued.users |= !t.sigstop_pending
+            || (t.stopped && !t.startup_sigstop_queued && sent_by_another(tid, false));
+    }
+    queued
 }
 
 /// The thread-group leader `pid` has exited (a zombie, or reaped) while other threads

@@ -313,17 +313,22 @@ pub(super) fn leftover_trap_signal(tid: Pid, soft_breakpoints: &[u64]) -> Option
 
 /// SIGSTOP queued for `tid` or its thread group (`SigPnd` / `ShdPnd` in /proc).
 pub(super) fn sigstop_pending(tid: i32) -> bool {
-    let bit = 1u64 << (libc::SIGSTOP - 1);
-    fs::read_to_string(format!("/proc/{tid}/status"))
-        .unwrap_or_default()
-        .lines()
-        .filter_map(|l| {
-            let mask = l
-                .strip_prefix("SigPnd:")
-                .or_else(|| l.strip_prefix("ShdPnd:"))?;
-            u64::from_str_radix(mask.trim(), 16).ok()
-        })
-        .any(|mask| mask & bit != 0)
+    let (own, shared) = pending_in(tid, libc::SIGSTOP);
+    own || shared
+}
+
+/// `signo` queued for `tid` itself (`SigPnd`) and for its thread group (`ShdPnd`).
+pub(super) fn pending_in(tid: i32, signo: i32) -> (bool, bool) {
+    let bit = 1u64 << (signo - 1);
+    let status = fs::read_to_string(format!("/proc/{tid}/status")).unwrap_or_default();
+    let set = |field: &str| {
+        status
+            .lines()
+            .find_map(|l| l.strip_prefix(field))
+            .and_then(|mask| u64::from_str_radix(mask.trim(), 16).ok())
+            .is_some_and(|mask| mask & bit != 0)
+    };
+    (set("SigPnd:"), set("ShdPnd:"))
 }
 
 /// The leftover poller and an `int3` trap (#618): only one at a session's software

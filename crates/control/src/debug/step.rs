@@ -545,6 +545,7 @@ impl DebugSession {
                 }
                 WaitStatus::Stopped(_, Signal::SIGSTOP)
                     if self.gate.on_stop(leader, true) == StopDisposition::Stale => {}
+                WaitStatus::Stopped(..) if self.takes_own_sigcont(tid, status)? => {}
                 other => return Ok(StepEnd::Stopped(tid, other)),
             }
             self.ptrace_step(tid, None, how)?;

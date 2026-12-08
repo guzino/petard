@@ -256,6 +256,9 @@ struct TargetSlot {
     /// A `continue` timed out before the target took its SIGSTOP: the target still runs
     /// and the next `continue` or `stop` waits for that stop instead of resuming.
     timeout_stop_unanswered: bool,
+    /// The SIGCONT of `discard_owed_interrupt_sigstop` is queued: taken back, not
+    /// delivered, when a thread takes it.
+    own_sigcont_queued: bool,
     /// stdout/stderr of a launched target (attach has none).
     output: Option<Arc<OutputCapture>>,
     /// Environment variables `launch` set or changed (sanitizer defaults, #473).

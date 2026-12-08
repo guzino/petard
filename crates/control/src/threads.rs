@@ -154,10 +154,23 @@ impl Task {
             }
             _ => {}
         }
-        if self.foreign_stop(petard_pid) {
+        if self.foreign_stop(petard_pid) || self.passed_beside_foreign_stop(petard_pid).is_some() {
             return Some(Signal::SIGSTOP);
         }
         self.deliver
+    }
+
+    /// A pass-through signal a step-off took (`deliver`, with its `deliver_siginfo`)
+    /// while it held the foreign SIGSTOP just reported (#657). A resume delivers the
+    /// signal and drops the stop; `detach` must keep both (#665): it lets the thread go
+    /// with the SIGSTOP and queues this signal to it again, with its siginfo.
+    pub fn passed_beside_foreign_stop(&self, petard_pid: Option<i32>) -> Option<(Signal, SigInfo)> {
+        let sig = self.deliver?;
+        let si = self
+            .deliver_siginfo
+            .filter(|si| si.signo() == sig.as_i32())?;
+        (self.withheld.is_none() && is_foreign_sigstop(self.siginfo, petard_pid))
+            .then_some((sig, si))
     }
 
     /// The stop just reported is a SIGSTOP someone else sent, still pending as such:
@@ -230,8 +243,13 @@ impl Task {
 /// also reads as `SI_USER` from pid 0 (the kernel queues it with no siginfo), but it is
 /// absorbed by `Task::awaiting_initial_stop` and never classified here.
 pub fn is_foreign_sigstop(si: Option<SigInfo>, petard_pid: Option<i32>) -> bool {
+    is_foreign_signal(si, libc::SIGSTOP, petard_pid)
+}
+
+/// `si` is a `signo` sent by another process, by `is_foreign_sigstop`'s rule.
+pub fn is_foreign_signal(si: Option<SigInfo>, signo: i32, petard_pid: Option<i32>) -> bool {
     let own = std::process::id() as i32;
-    si.filter(|si| si.signo() == libc::SIGSTOP)
+    si.filter(|si| si.signo() == signo)
         .and_then(|si| si.sender())
         .is_some_and(|(pid, _)| match petard_pid {
             Some(petard) => pid != petard,
@@ -968,5 +986,30 @@ mod tests {
             Some(Signal::SIGSTOP)
         );
         assert_eq!(held.signal_on_release(&policy, None), None);
+        // A pass-through signal a step-off took beside the reported stop (#665): the
+        // stop goes with the detach, the signal is queued again.
+        let usr1 = SigInfo::sent_by(libc::SIGUSR1, 77, 0);
+        let beside = Task {
+            siginfo: stop_from(libc::SI_USER, 0),
+            deliver: Some(Signal::SIGUSR1),
+            deliver_siginfo: Some(usr1),
+            ..Task::default()
+        };
+        assert_eq!(
+            beside.signal_on_release(&policy, Some(own)),
+            Some(Signal::SIGSTOP)
+        );
+        let (sig, si) = beside.passed_beside_foreign_stop(Some(own)).unwrap();
+        assert_eq!((sig, si.sender()), (Signal::SIGUSR1, usr1.sender()));
+        // `detach {signal}` replaced the signal: its siginfo went with it.
+        let replaced = Task {
+            deliver_siginfo: None,
+            ..beside.clone()
+        };
+        assert_eq!(
+            replaced.signal_on_release(&policy, Some(own)),
+            Some(Signal::SIGUSR1)
+        );
+        assert!(replaced.passed_beside_foreign_stop(Some(own)).is_none());
     }
 }

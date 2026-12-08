@@ -314,6 +314,8 @@ impl DebugSession {
             // one that will never come.
             self.gate.sigstops_discarded(pid);
             let slot = self.active_slot_mut()?;
+            // The agent's SIGCONT merges into one of Petard's still queued: delivered.
+            slot.own_sigcont_queued = false;
             for t in slot.tasks.tids() {
                 if let Some(task) = slot.tasks.get_mut(t) {
                     if task.sigstop_pending && !sigstop_pending(t) {
@@ -679,6 +681,27 @@ const PTRACE_PEEKSIGINFO_SHARED: u32 = 1;
 /// A SIGTRAP is queued to stopped tracee `tid` or its process (`PTRACE_PEEKSIGINFO`).
 /// A queue too long to scan falls back to /proc's pending sets.
 fn sigtrap_queued(tid: i32) -> bool {
+    for shared in [false, true] {
+        match peek_queued(tid, libc::SIGTRAP, shared) {
+            Ok(Some(_)) => return true,
+            Ok(None) => {}
+            Err(()) => return sigtrap_pending_in(&proc_status_sigsets(tid)),
+        }
+    }
+    false
+}
+
+/// The siginfo `signo` is queued with for the stopped tracee `tid`: in its own queue,
+/// or (`shared`) its process's. `None` when none is queued, or the queue cannot be
+/// read. A signal below SIGRTMIN is queued at most once per queue (one sent while it is
+/// pending there is dropped), so this is the first one sent.
+pub(super) fn queued_siginfo(tid: i32, signo: i32, shared: bool) -> Option<SigInfo> {
+    peek_queued(tid, signo, shared).ok().flatten()
+}
+
+/// `queued_siginfo` (`PTRACE_PEEKSIGINFO`). `Err` when the queue cannot be read, or is
+/// too long to scan.
+fn peek_queued(tid: i32, signo: i32, shared: bool) -> Result<Option<SigInfo>, ()> {
     #[repr(C)]
     struct PeekArgs {
         off: u64,
@@ -688,43 +711,36 @@ fn sigtrap_queued(tid: i32) -> bool {
     const PAGE: usize = 16;
     // SAFETY: an all-zero siginfo_t is a valid value (plain integers and padding).
     let mut buf: [libc::siginfo_t; PAGE] = unsafe { std::mem::zeroed() };
-    for flags in [0, PTRACE_PEEKSIGINFO_SHARED] {
-        let mut off = 0u64;
-        for _ in 0..16 {
-            let args = PeekArgs {
-                off,
-                flags,
-                nr: PAGE as i32,
-            };
-            // SAFETY: the kernel reads `args` and writes at most `nr` entries to `buf`.
-            let n = unsafe {
-                libc::ptrace(
-                    PTRACE_PEEKSIGINFO,
-                    tid,
-                    &args as *const PeekArgs as *mut libc::c_void,
-                    buf.as_mut_ptr() as *mut libc::c_void,
-                )
-            };
-            if n < 0 {
-                return sigtrap_pending_in(&proc_status_sigsets(tid));
-            }
-            let n = n as usize;
-            if buf[..n.min(PAGE)]
-                .iter()
-                .any(|si| si.si_signo == libc::SIGTRAP)
-            {
-                return true;
-            }
-            if n < PAGE {
-                break;
-            }
-            off += n as u64;
+    let flags = if shared { PTRACE_PEEKSIGINFO_SHARED } else { 0 };
+    let mut off = 0u64;
+    for _ in 0..16 {
+        let args = PeekArgs {
+            off,
+            flags,
+            nr: PAGE as i32,
+        };
+        // SAFETY: the kernel reads `args` and writes at most `nr` entries to `buf`.
+        let n = unsafe {
+            libc::ptrace(
+                PTRACE_PEEKSIGINFO,
+                tid,
+                &args as *const PeekArgs as *mut libc::c_void,
+                buf.as_mut_ptr() as *mut libc::c_void,
+            )
+        };
+        if n < 0 {
+            return Err(());
         }
-        if off >= (16 * PAGE) as u64 {
-            return sigtrap_pending_in(&proc_status_sigsets(tid));
+        let n = n as usize;
+        if let Some(si) = buf[..n.min(PAGE)].iter().find(|si| si.si_signo == signo) {
+            return Ok(Some(SigInfo::from(*si)));
         }
+        if n < PAGE {
+            return Ok(None);
+        }
+        off += n as u64;
     }
-    false
+    Err(())
 }
 
 /// `signo` is in `tid`'s blocked mask (`SigBlk` in /proc): sent to it, it stays pending.

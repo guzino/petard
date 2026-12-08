@@ -403,7 +403,7 @@ pub fn tool_schemas() -> Value {
         },
         {
             "name": "detach",
-            "description": "Detach from the live target (restores soft-BP bytes) and clear the session so launch can run again. Every thread takes the signal held for its next resume with it, as continue would deliver it (signal_policy pass=false signals are dropped, a SIGTRAP the program sent is delivered): at a kind=signal stop (a SIGSEGV too) the target receives that signal unless signal says otherwise: a SIGSEGV kills it even with rip moved past the fault. signal acts on the current thread only; other threads keep their own held signals.",
+            "description": "Detach from the live target (restores soft-BP bytes) and clear the session so launch can run again. Every thread takes the signal held for its next resume with it, as continue would deliver it (signal_policy pass=false signals are dropped, a SIGTRAP the program sent is delivered): at a kind=signal stop (a SIGSEGV too) the target receives that signal unless signal says otherwise: a SIGSEGV kills it even with rip moved past the fault. signal acts on the current thread only; other threads keep their own held signals. A SIGSTOP someone else sent (a user's kill -STOP), reported at the stop or queued while the target was stopped, is kept: the target is left stopped until its SIGCONT.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
