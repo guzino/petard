@@ -224,20 +224,19 @@ impl DebugSession {
     /// that stop is reported as `kind: "timeout"`.
     pub(super) fn cont_inner(&mut self, deadline: Option<Instant>) -> Result<StopReason> {
         let reason = self.resume_and_wait(deadline)?;
-        self.discard_owed_interrupt_sigstop();
+        self.take_owed_interrupt_sigstop();
         Ok(reason)
     }
 
     /// An interrupt's SIGSTOP that lost the race to another stop is still queued for the
     /// whole process, owed to the gate as stale. A `kill -STOP` the user sends while the
     /// target is stopped merges into it (one is queued per signal number), and nothing
-    /// could tell them apart any more: `detach` would discard both (#664). So it is
-    /// discarded now, with a SIGCONT that the next resume takes back
-    /// (`own_sigcont_queued`). Only with every thread stopped, as the SIGCONT discards
-    /// every SIGSTOP of ours, and not when the one queued is someone else's that ours
-    /// merged into. Nor while a traced thread missing from the table may still have its
-    /// start-up SIGSTOP queued.
-    fn discard_owed_interrupt_sigstop(&mut self) {
+    /// could tell them apart any more: `detach` would discard both (#664). So a stopped
+    /// thread takes it now (`swallow_queued_sigstop`), not with a SIGCONT, which the
+    /// program would see and a user's SIGCONT would merge into (#675). Only with every
+    /// thread stopped, and not when the one queued is someone else's that ours merged
+    /// into. Other threads are tried before the one the stop is reported for.
+    fn take_owed_interrupt_sigstop(&mut self) {
         let Some(pid) = self.active_pid.filter(|&p| self.gate.owes_sigstop(p)) else {
             return;
         };
@@ -245,30 +244,33 @@ impl DebugSession {
             return;
         };
         let current = slot.tasks.current;
-        if !slot.tasks.all_stopped()
-            || !pending_in(current, libc::SIGSTOP).1
-            || !unannounced_tracees(&slot.tasks).is_empty()
-        {
+        if !slot.tasks.all_stopped() || !pending_in(current, libc::SIGSTOP).1 {
             return;
         }
-        let queued = queued_siginfo(current, libc::SIGSTOP, true);
-        if queued.is_none() || threads::is_foreign_sigstop(queued, slot.tasks.petard_pid) {
-            return;
-        }
-        if signals::kill(Pid::from_raw(pid), Signal::SIGCONT).is_err() {
-            return;
-        }
-        self.gate.sigstops_discarded(pid);
-        let Some(slot) = self.targets.get_mut(&pid) else {
-            return;
-        };
-        slot.own_sigcont_queued = true;
-        for tid in slot.tasks.tids() {
-            if let Some(t) = slot.tasks.get_mut(tid) {
-                if t.sigstop_pending && t.stopped {
-                    t.sigstop_pending = false;
-                    t.startup_sigstop_queued = false;
-                }
+        let mut tids = slot.tasks.tids();
+        tids.sort_by_key(|&tid| tid == current);
+        self.swallow_owed_sigstop(pid, &tids);
+    }
+
+    /// The gate's SIGSTOP still queued for process `pid`, taken by one of `tids`.
+    pub(super) fn swallow_owed_sigstop(&mut self, pid: i32, tids: &[i32]) {
+        for &tid in tids {
+            let free = self
+                .active_slot()
+                .ok()
+                .and_then(|s| s.tasks.get(tid))
+                .is_some_and(|t| t.holds_nothing_for_resume());
+            if !free {
+                continue;
+            }
+            if !pending_in(tid, libc::SIGSTOP).1 {
+                return;
+            }
+            if self.swallow_queued_sigstop(tid, true).unwrap_or(false) {
+                self.gate.sigstops_discarded(pid);
+                #[cfg(test)]
+                OWED_SIGSTOPS_TAKEN.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                return;
             }
         }
     }

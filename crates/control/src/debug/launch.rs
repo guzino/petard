@@ -167,7 +167,6 @@ impl DebugSession {
                 vforking: Vec::new(),
                 tasks,
                 timeout_stop_unanswered: false,
-                own_sigcont_queued: false,
                 output: Some(Arc::clone(&output)),
                 env_defaults: env_defaults.clone(),
                 stop_at_exit,

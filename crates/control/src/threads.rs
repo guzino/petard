@@ -118,6 +118,22 @@ impl Task {
         at_cont == SigtrapAtCont::Deliverable && stop_pc.is_some() && stop_pc == self.resume_pc
     }
 
+    /// In a stop that holds nothing for its next resume: no stop to report, no signal
+    /// to deliver, drop or put back, not exiting, not new. Resuming it with no signal
+    /// and stopping it again before it runs an instruction changes nothing for it (a
+    /// SIGTRAP to block again, `reblock_sigtrap`, waits for the resume that runs it).
+    pub fn holds_nothing_for_resume(&self) -> bool {
+        self.stopped
+            && self.held.is_none()
+            && self.deliver.is_none()
+            && self.withheld.is_none()
+            && self.program_trap.is_none()
+            && !self.exiting
+            && !self.exit_seen
+            && !self.awaiting_initial_stop
+            && !self.startup_sigstop_queued
+    }
+
     /// Keep `status` to report on the next resume, stamped with the time it was seen.
     pub fn hold(&mut self, status: WaitStatus) {
         self.held_siginfo = match status {

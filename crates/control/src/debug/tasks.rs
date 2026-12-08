@@ -13,6 +13,13 @@ use super::*;
 pub(crate) static ABANDON_WAIT: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
 
+/// Tests only: interrupt SIGSTOPs that lost the race to another stop and that a thread
+/// took out of the process's queue (`swallow_owed_sigstop`): tells a test that the race
+/// it looks for came, once nothing is left queued to show for it.
+#[cfg(test)]
+pub(crate) static OWED_SIGSTOPS_TAKEN: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+
 /// An unbounded wait loop's check, between polls: see `ABANDON_WAIT`.
 pub(super) fn wait_abandoned() -> Result<()> {
     #[cfg(test)]
@@ -275,10 +282,6 @@ impl DebugSession {
                 self.resume_task(tid)?;
                 Ok(None)
             }
-            WaitStatus::Stopped(..) if self.takes_own_sigcont(tid, status)? => {
-                self.resume_task(tid)?;
-                Ok(None)
-            }
             WaitStatus::Stopped(_, sig) => {
                 let (initial, ours) = self
                     .active_slot()?
@@ -526,13 +529,6 @@ impl DebugSession {
                 }
                 return Ok(None);
             }
-            WaitStatus::Stopped(..) if self.takes_own_sigcont(tid, status)? => {
-                // Dropped when the thread is next resumed.
-                if let Some(t) = self.active_slot_mut()?.tasks.get_mut(tid) {
-                    t.stopped = true;
-                }
-                return Ok(None);
-            }
             _ => {}
         }
         let merged = self
@@ -580,24 +576,88 @@ impl DebugSession {
         Ok(None)
     }
 
-    /// `tid` reported `status`, a stop for the SIGCONT `discard_owed_interrupt_sigstop`
-    /// queued: Petard's own, never delivered. The flag goes with it.
-    pub(super) fn takes_own_sigcont(&mut self, tid: i32, status: WaitStatus) -> Result<bool> {
-        if !matches!(status, WaitStatus::Stopped(_, Signal::SIGCONT))
-            || !self.active_slot()?.own_sigcont_queued
+    /// Take a SIGSTOP of Petard's out of a queue without a SIGCONT (#675): `tid`'s own
+    /// queue, or the process's (`shared`). A SIGCONT discards it too, but the program's
+    /// SIGCONT handler runs for that one, and a user's SIGCONT sent meanwhile merges into
+    /// it. Instead the stopped thread is resumed with that SIGSTOP the first signal it
+    /// dequeues: it stops in the SIGSTOP's signal-delivery-stop before it runs an
+    /// instruction, and the SIGSTOP is suppressed there, at its next resume. Only a thread
+    /// whose stop holds nothing for that resume; its stop's siginfo is put back. True once
+    /// taken. Another stop that comes instead is held as a bystander's.
+    pub(super) fn swallow_queued_sigstop(&mut self, tid: i32, shared: bool) -> Result<bool> {
+        let slot = self.active_slot()?;
+        let (tgid, petard_pid) = (slot.pid.as_raw(), slot.tasks.petard_pid);
+        if !slot
+            .tasks
+            .get(tid)
+            .is_some_and(|t| t.holds_nothing_for_resume())
         {
             return Ok(false);
         }
-        let si = ptrace::getsiginfo(Pid::from_raw(tid))
-            .ok()
-            .map(SigInfo::from);
-        let petard_pid = self.active_slot()?.tasks.petard_pid;
-        let own = si.is_some_and(|si| si.sender().is_some())
-            && !threads::is_foreign_signal(si, libc::SIGCONT, petard_pid);
-        if own {
-            self.active_slot_mut()?.own_sigcont_queued = false;
+        let (own, group) = pending_masks(tid);
+        let first = if shared {
+            own == 0 && dequeues_sigstop_first(group)
+        } else {
+            dequeues_sigstop_first(own)
+        };
+        let queued = queued_siginfo(tid, libc::SIGSTOP, shared);
+        if !first || queued.is_none() || threads::is_foreign_sigstop(queued, petard_pid) {
+            return Ok(false);
         }
-        Ok(own)
+        let tp = Pid::from_raw(tid);
+        let before = ptrace::getsiginfo(tp).ok();
+        if signals::cont(tp, None).is_err() {
+            return Ok(false);
+        }
+        if let Some(t) = self.active_slot_mut()?.tasks.get_mut(tid) {
+            t.stopped = false;
+        }
+        let mut deadline = Instant::now() + SWALLOW_GRACE;
+        let mut prodded = false;
+        let status = loop {
+            match waitpid(tp, Some(WaitPidFlag::__WALL | WaitPidFlag::WNOHANG)) {
+                Ok(WaitStatus::StillAlive) | Err(Errno::EINTR) => {}
+                Ok(status) => break Some(status),
+                Err(_) => break None,
+            }
+            if Instant::now() >= deadline {
+                if prodded {
+                    break None;
+                }
+                // Not stopped at once: stopped as any other thread is.
+                unsafe { libc::syscall(libc::SYS_tgkill, tgid, tid, libc::SIGSTOP) };
+                if let Some(t) = self.active_slot_mut()?.tasks.get_mut(tid) {
+                    t.sigstop_pending = true;
+                }
+                prodded = true;
+                deadline = Instant::now() + SWALLOW_GRACE;
+            }
+            std::thread::sleep(Duration::from_micros(100));
+        };
+        let Some(status) = status else {
+            tracing::warn!(
+                tid,
+                "a thread resumed to take a queued SIGSTOP did not stop"
+            );
+            return Ok(false);
+        };
+        let taken = !prodded
+            && matches!(status, WaitStatus::Stopped(_, Signal::SIGSTOP))
+            && !threads::is_foreign_sigstop(
+                ptrace::getsiginfo(tp).ok().map(SigInfo::from),
+                petard_pid,
+            );
+        if !taken {
+            let _ = self.absorb_bystander(tid, status)?;
+            return Ok(false);
+        }
+        if let Some(si) = before {
+            let _ = ptrace::setsiginfo(tp, &si);
+        }
+        if let Some(t) = self.active_slot_mut()?.tasks.get_mut(tid) {
+            t.stopped = true;
+        }
+        Ok(true)
     }
 
     /// `tid` is in a SIGSTOP stop while a SIGSTOP of Petard's was queued for it: true
@@ -725,6 +785,10 @@ pub(super) enum Collected {
 
 /// How long `settle_reports` waits for killed tasks to reach their exit stop or die.
 const SETTLE_LIMIT: Duration = Duration::from_secs(2);
+
+/// How long `swallow_queued_sigstop` waits for the thread it resumed to stop again: at
+/// once, as it takes the SIGSTOP before it runs an instruction.
+const SWALLOW_GRACE: Duration = Duration::from_millis(100);
 
 /// How often the wait loops look for `unannounced_tracees` in a process of `threads`
 /// threads. The look reads a `/proc` entry per thread (about 1 ms for 2000 in a debug

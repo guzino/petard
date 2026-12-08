@@ -108,6 +108,8 @@ use self::step::*;
 use self::stop_report::PastSite;
 #[cfg(test)]
 pub(crate) use self::tasks::ABANDON_WAIT;
+#[cfg(test)]
+pub(crate) use self::tasks::OWED_SIGSTOPS_TAKEN;
 use self::tasks::*;
 use self::threads_info::*;
 use self::type_layout::*;
@@ -256,9 +258,6 @@ struct TargetSlot {
     /// A `continue` timed out before the target took its SIGSTOP: the target still runs
     /// and the next `continue` or `stop` waits for that stop instead of resuming.
     timeout_stop_unanswered: bool,
-    /// The SIGCONT of `discard_owed_interrupt_sigstop` is queued: taken back, not
-    /// delivered, when a thread takes it.
-    own_sigcont_queued: bool,
     /// stdout/stderr of a launched target (attach has none).
     output: Option<Arc<OutputCapture>>,
     /// Environment variables `launch` set or changed (sanitizer defaults, #473).

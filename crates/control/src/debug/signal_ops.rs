@@ -314,8 +314,6 @@ impl DebugSession {
             // one that will never come.
             self.gate.sigstops_discarded(pid);
             let slot = self.active_slot_mut()?;
-            // The agent's SIGCONT merges into one of Petard's still queued: delivered.
-            slot.own_sigcont_queued = false;
             for t in slot.tasks.tids() {
                 if let Some(task) = slot.tasks.get_mut(t) {
                     if task.sigstop_pending && !sigstop_pending(t) {

@@ -229,7 +229,6 @@ impl DebugSession {
                 vforking: Vec::new(),
                 tasks,
                 timeout_stop_unanswered: false,
-                own_sigcont_queued: false,
                 output: None,
                 env_defaults: BTreeMap::new(),
                 stop_at_exit,
@@ -317,6 +316,7 @@ impl DebugSession {
             for &addr in &soft_breakpoints {
                 self.rewind_held_traps(addr);
             }
+            self.swallow_own_sigstops(pid, &still_running);
             if let Some(slot) = self.targets.get(&pid) {
                 restore_slot_originals(slot);
                 // A signal held for a thread's next resume (one it stopped for, or one
@@ -392,6 +392,47 @@ impl DebugSession {
             out["detach_pending_tids"] = serde_json::json!(still_running);
         }
         Ok(out)
+    }
+}
+
+impl DebugSession {
+    /// Before `detach`: Petard's SIGSTOPs still queued, a thread's own
+    /// (`Task::sigstop_pending`) or the interrupt gate's for the process, are taken by
+    /// the stopped threads (`swallow_queued_sigstop`), not left to the SIGCONT that
+    /// discards them, whose handler the program would run once let go (#675). One a
+    /// thread cannot take (its stop holds something for its release) is left to it.
+    fn swallow_own_sigstops(&mut self, pid: i32, still_running: &[i32]) {
+        let Some(slot) = self.targets.get(&pid) else {
+            return;
+        };
+        let tids: Vec<i32> = slot
+            .tasks
+            .tids()
+            .into_iter()
+            .filter(|tid| !still_running.contains(tid))
+            .collect();
+        for &tid in &tids {
+            let ours = self
+                .targets
+                .get(&pid)
+                .and_then(|s| s.tasks.get(tid))
+                .is_some_and(|t| t.sigstop_pending && t.holds_nothing_for_resume());
+            if ours
+                && pending_in(tid, libc::SIGSTOP).0
+                && self.swallow_queued_sigstop(tid, false).unwrap_or(false)
+            {
+                if let Some(t) = self
+                    .targets
+                    .get_mut(&pid)
+                    .and_then(|s| s.tasks.get_mut(tid))
+                {
+                    t.sigstop_pending = false;
+                }
+            }
+        }
+        if self.gate.owes_sigstop(pid) {
+            self.swallow_owed_sigstop(pid, &tids);
+        }
     }
 }
 
