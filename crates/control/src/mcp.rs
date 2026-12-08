@@ -370,7 +370,7 @@ pub fn tool_schemas() -> Value {
     json!([
         {
             "name": "launch",
-            "description": "Launch a binary under ptrace. Runs in the project root (or cwd); relative binary and argument paths resolve there. stdout/stderr are captured: stop results carry new output, read_output returns the tail. Sets ASAN_OPTIONS/LSAN_OPTIONS detect_leaks=0 unless env sets it (LeakSanitizer cannot run under ptrace); env_defaults lists what was set. ASLR is off unless aslr is true (gdb's default), so addresses repeat across launches; aslr_disabled reports the effective state, aslr_error why it differs from the request. By default continue stops once more when the process ends (kind=exiting, exit_code or signal) with memory, registers and threads still readable (write_memory, set_regs and force_return are refused there: the exit cannot be cancelled); the next continue reports exited/signaled. Returns pid, stop_at_exit, initial memory maps, auxv_random (AT_RANDOM bytes) and env_digest (sha256 of the sorted environment), which still vary the canary and stack position with ASLR off.",
+            "description": "Launch a binary under ptrace. Runs in the project root (or cwd); relative binary and argument paths resolve there. stdout/stderr are captured: stop results carry new output, read_output returns the tail. Sets ASAN_OPTIONS/LSAN_OPTIONS detect_leaks=0 unless env sets it (LeakSanitizer cannot run under ptrace); env_defaults lists what was set. ASLR is off unless aslr is true (gdb's default), so addresses repeat across launches; aslr_disabled reports the effective state, aslr_error why it differs from the request. By default continue stops once more when the process ends (kind=exiting, exit_code or signal) with memory, registers and threads still readable (write_memory, set_regs and force_return are refused there: the exit cannot be cancelled); the next continue reports exited/signaled. Returns pid, stop_at_exit, initial memory maps (rows as the maps tool gives them, with start_hex and end_hex), auxv_random (AT_RANDOM bytes) and env_digest (sha256 of the sorted environment), which still vary the canary and stack position with ASLR off.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -511,7 +511,7 @@ pub fn tool_schemas() -> Value {
         },
         {
             "name": "set_regs",
-            "description": "Set registers from a partial or full regs object. A write that moves rip clears EFLAGS.RF unless it changes RF itself, so a hardware breakpoint at the new rip fires. Refused at an exit stop (kind=exiting, or the thread's own thread_exiting): the exit cannot be cancelled.",
+            "description": "Set registers from a partial or full regs object, under the names get_regs returns. Each value is an integer (a negative one as its 64-bit two's complement: -1 is 0xffffffffffffffff) or a \"0x...\" string of at most 64 bits, so get_regs' regs and regs_hex both pass back as they are. Any other value or an unknown name is an error naming the register, and then no register is written. A write that moves rip clears EFLAGS.RF unless it changes RF itself, so a hardware breakpoint at the new rip fires. Refused at an exit stop (kind=exiting, or the thread's own thread_exiting): the exit cannot be cancelled.",
             "inputSchema": {
                 "type": "object",
                 "properties": {

@@ -1607,10 +1607,12 @@ async fn a_return_page_made_non_executable_without_a_saved_return_address() {
 }
 
 /// `f` (-O1: `push rbx`, the loop head at f+1) is a SIGUSR1 handler and is called
-/// directly too, returning its own return address. `k` keeps what its direct `call f`
-/// returned, plus `RA_OFFSET`, live in rbx while it spins on: each time a SIGUSR1 run of
-/// `f` has counted `cnt` down, `k` sets it again, `SPINS` + 1 times. A storm of SIGTRAPs,
-/// with SIGUSR1 masked in their handler.
+/// directly too, returning its own return address, and counts its runs in `entries` as it
+/// leaves. `k` keeps what its direct `call f` returned, plus `RA_OFFSET`, live in rbx
+/// while it spins on: each time `cnt` is counted down (by the direct call first, then by
+/// a SIGUSR1 run of `f`), `k` sets it again, `SPINS` times, and returns once the last is
+/// counted down. So `f` runs at least `SPINS` + 1 times; how many more SIGUSR1 runs land
+/// depends on the timing. A storm of SIGTRAPs, with SIGUSR1 masked in their handler.
 const SIGNAL_HANDLER_ENTRY_FIXTURE: &str = r#"#define _GNU_SOURCE
 #include <signal.h>
 #include <string.h>
@@ -1620,12 +1622,12 @@ const SIGNAL_HANDLER_ENTRY_FIXTURE: &str = r#"#define _GNU_SOURCE
 #ifndef sigev_notify_thread_id
 #define sigev_notify_thread_id _sigev_un._tid
 #endif
-volatile unsigned long c_trap, sink, spins;
+volatile unsigned long c_trap, sink, spins, entries;
 void *volatile sinkp;
 volatile long cnt;
 __attribute__((noinline)) long g(void) { return --cnt > 0 ? cnt : 0; }
 __attribute__((noinline)) void h(long x) { sink += x; }
-__attribute__((noinline, optimize("O1"))) void *f(int s) { long x; do { x = g(); h(x); } while (x); return __builtin_return_address(0); }
+__attribute__((noinline, optimize("O1"))) void *f(int s) { long x; do { x = g(); h(x); } while (x); entries++; return __builtin_return_address(0); }
 __attribute__((noinline, optimize("O1"))) int k(void) {
     char *ra = (char *)f(0) + RA_OFFSET;
     for (;;) { h(0); if (cnt <= 0) { if (++spins > SPINS) break; cnt = 100000; } }
@@ -1672,8 +1674,9 @@ int main(void) {
 /// Run `SIGNAL_HANDLER_ENTRY_FIXTURE` with `RA_OFFSET` and `SPINS` under a breakpoint on
 /// `f`, SIGTRAP and SIGUSR1 `stop: false`, to its end. Ambiguous stops where `f`'s push
 /// has not run (rsp 8 mod 16, as at a call's or a handler's entry) are resolved as hits.
-/// Every entry is a hit (the direct call and at least `spins` + 1 handler runs), nothing
-/// else stops, exit 42.
+/// Every entry is a hit: at least as many hits as the target counted runs of `f`
+/// (`entries`: the direct call and at least `spins` handler runs, however many more the
+/// timing lets in), nothing else stops, exit 42.
 async fn signal_handler_entry_storm(name: &str, ra_offset: u32, spins: u64) {
     let (state, _root) = pthread_state(
         &format!("debug-674-handler-{name}"),
@@ -1684,6 +1687,7 @@ async fn signal_handler_entry_storm(name: &str, ra_offset: u32, spins: u64) {
     )
     .await;
     tool(&state, "launch", json!({ "binary": "t674h" })).await;
+    let dis = tool(&state, "disassemble", json!({ "addr": "f", "count": 2 })).await;
     tool(
         &state,
         "signal_policy",
@@ -1732,10 +1736,20 @@ async fn signal_handler_entry_storm(name: &str, ra_offset: u32, spins: u64) {
         .session
         .hit_count(bp["id"].as_u64().unwrap())
         .unwrap_or(0);
-    eprintln!("{name}: {hits} hits, {ambiguous} ambiguous stops ({resolved} resolved as hits)");
+    eprintln!(
+        "{name}: {hits} hits, {ambiguous} ambiguous stops ({resolved} resolved as hits), \
+         entry {dis}"
+    );
     assert!(other.is_empty(), "{name}: {other:?}");
     assert_eq!(stop["stop_reason"]["exit_code"], 42, "{name}: {stop}");
-    assert!(hits >= spins + 2, "{name}: {hits} hits: {stop}");
+    // At least one hit per run: a step-off that a 200 us SIGTRAP storm keeps from running
+    // the push can report one entry twice (#677), never none.
+    let entries = read_u64_at(&state, "entries").await;
+    assert!(entries > spins, "{name}: {entries} runs of f: {stop}");
+    assert!(
+        hits >= entries,
+        "{name}: {hits} hits, {entries} runs of f: {stop}"
+    );
 }
 
 // #674: `f` entered by SIGUSR1's delivery returns to `__restore_rt`, which glibc pads:

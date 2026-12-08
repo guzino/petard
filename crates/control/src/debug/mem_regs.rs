@@ -480,14 +480,51 @@ pub(super) fn moved_rip_eflags(current: &Value, rip: u64, eflags: u64) -> u64 {
     }
 }
 
+/// A `set_regs` value as the register's 64 bits (#681): a non-negative integer, a
+/// negative one as its two's complement (`-1` is `0xffffffffffffffff`), or a `"0x..."`
+/// string of at most 64 bits, as `get_regs`' `regs_hex` gives it. Anything else is an
+/// error naming `name`, never a silent keep of the current value.
+pub(super) fn reg_value(name: &str, v: &Value) -> Result<u64> {
+    if let Some(n) = v.as_u64() {
+        return Ok(n);
+    }
+    if let Some(n) = v.as_i64() {
+        return Ok(n as u64);
+    }
+    let hex = v
+        .as_str()
+        .and_then(|s| s.strip_prefix("0x").or_else(|| s.strip_prefix("0X")))
+        .filter(|h| !h.is_empty() && h.bytes().all(|b| b.is_ascii_hexdigit()));
+    match hex.map(|h| u64::from_str_radix(h, 16)) {
+        Some(Ok(n)) => Ok(n),
+        Some(Err(_)) => bail!("register {name}: {v} is wider than 64 bits"),
+        None => bail!(
+            "register {name}: {v} is not a register value; pass an integer (a negative one \
+             as two's complement) or a \"0x...\" string of at most 64 bits"
+        ),
+    }
+}
+
+/// Write the registers named in `regs_json` over the thread's current ones. Every name
+/// and value is checked before anything is written, so a bad entry changes nothing.
 pub(super) fn set_user_regs(pid: Pid, regs_json: &serde_json::Value) -> Result<()> {
     let mut regs: libc::user_regs_struct = unsafe { std::mem::zeroed() };
     let current = get_user_regs(pid)?;
+    let given = regs_json
+        .as_object()
+        .ok_or_else(|| anyhow!("regs must be an object of register names to values"))?;
+    let mut wanted = HashMap::new();
+    for (name, v) in given {
+        if current.get(name).is_none() {
+            bail!("unknown register {name:?}: get_regs lists the names set_regs takes");
+        }
+        wanted.insert(name.as_str(), reg_value(name, v)?);
+    }
     macro_rules! set_reg {
         ($field:ident) => {
-            regs.$field = regs_json
+            regs.$field = wanted
                 .get(stringify!($field))
-                .and_then(|v| v.as_u64())
+                .copied()
                 .or_else(|| current.get(stringify!($field)).and_then(|v| v.as_u64()))
                 .unwrap_or(0);
         };

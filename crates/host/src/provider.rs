@@ -2678,6 +2678,9 @@ pub fn truncate_tool_content(v: &Value, max: usize) -> String {
     truncate_tool_result("", v, max)
 }
 
+/// Ends text that the whole-string fallback cut; counted inside `max`.
+const TRUNCATED_MARKER: &str = "…(truncated)";
+
 /// A list a tool pages through, and the field that says where the next page starts.
 struct ListContinuation {
     tool: &'static str,
@@ -2686,8 +2689,8 @@ struct ListContinuation {
     item_addr_hex: &'static str,
     /// Hex continuation field, set to the first omitted item's address.
     next_hex: &'static str,
-    /// Numeric twin of `next_hex`, rewritten too when the result has it.
-    next_num: &'static str,
+    /// Field saying the host moved (or removed) `next_hex`.
+    note: &'static str,
 }
 
 /// Tools whose continuation field must point at the first item the host dropped, so
@@ -2697,12 +2700,50 @@ const LIST_CONTINUATIONS: &[ListContinuation] = &[ListContinuation {
     list: "instructions",
     item_addr_hex: "addr_hex",
     next_hex: "next_addr_hex",
-    next_num: "next_addr",
+    note: "next_addr_note",
 }];
+
+/// `note` when some items were kept and the rest start at `next_hex`.
+const NOTE_TRIMMED: &str = "trimmed for size; continue here";
+/// `note` when not even the first item fit.
+const NOTE_NONE_FIT: &str = "no item fit the size limit; continue here";
+/// `note` when the first omitted item has no address, so `next_hex` was removed.
+const NOTE_UNKNOWN: &str =
+    "trimmed for size; the first omitted item has no address, so the continuation is unknown";
+
+impl ListContinuation {
+    /// Point `next_hex` at `first_omitted`, the first item the model will not see, and
+    /// say so in `note`. Without an address the field is removed rather than left stale.
+    fn point_at(
+        &self,
+        out: &mut serde_json::Map<String, Value>,
+        first_omitted: &Value,
+        kept: usize,
+    ) {
+        match first_omitted
+            .get(self.item_addr_hex)
+            .and_then(Value::as_str)
+        {
+            Some(hex) => {
+                out.insert(self.next_hex.into(), Value::from(hex));
+                let note = if kept == 0 {
+                    NOTE_NONE_FIT
+                } else {
+                    NOTE_TRIMMED
+                };
+                out.insert(self.note.into(), Value::from(note));
+            }
+            None => {
+                out.remove(self.next_hex);
+                out.insert(self.note.into(), Value::from(NOTE_UNKNOWN));
+            }
+        }
+    }
+}
 
 /// [`truncate_tool_content`] for the result of tool `tool`: when trimming drops the tail
 /// of a list the tool pages through, its continuation field is moved back to the first
-/// dropped item and `next_addr_note` says so.
+/// dropped item and `next_addr_note` says so. The output is never longer than `max`.
 pub fn truncate_tool_result(tool: &str, v: &Value, max: usize) -> String {
     let s = serde_json::to_string(v).unwrap_or_else(|_| "{}".into());
     if s.len() <= max {
@@ -2711,6 +2752,7 @@ pub fn truncate_tool_result(tool: &str, v: &Value, max: usize) -> String {
     // An MCP `tools/call` result carries the payload twice: pretty text in `content` and the
     // object in `structuredContent`. Shrink the payload itself, not the wrapper.
     let payload = mcp_payload(v);
+    let mut resume = None;
     // A wrapper whose text is not a JSON object (plain text, an array): cut the text itself;
     // shrinking the `content` list would drop the only item and leave nothing.
     let s = match (&payload, mcp_text(v)) {
@@ -2721,6 +2763,21 @@ pub fn truncate_tool_result(tool: &str, v: &Value, max: usize) -> String {
             if let Some(fitted) = shrink_largest_list(target, max, cont) {
                 return fitted;
             }
+            // No prefix of the largest list fits. A paged list still says where to resume:
+            // first as an object of the scalar fields, else as a line after the cut text.
+            let paged = cont.zip(target.as_object()).and_then(|(c, obj)| {
+                let first = obj.get(c.list)?.as_array()?.first()?;
+                Some((c, obj, first))
+            });
+            if let Some((c, obj, first)) = paged {
+                if let Some(skeleton) = continuation_skeleton(obj, c, first, max) {
+                    return skeleton;
+                }
+                resume = Some(match first.get(c.item_addr_hex).and_then(Value::as_str) {
+                    Some(hex) => format!("\ncontinue at {hex}"),
+                    None => "\ncontinuation unknown".to_string(),
+                });
+            }
             match payload {
                 Some(p) => serde_json::to_string(&p).unwrap_or(s),
                 None => s,
@@ -2730,11 +2787,48 @@ pub fn truncate_tool_result(tool: &str, v: &Value, max: usize) -> String {
     if s.len() <= max {
         return s;
     }
-    let mut end = max.min(s.len());
+    cut_with_marker(&s, max, resume.as_deref().unwrap_or(""))
+}
+
+/// `s` cut at a char boundary so that it, the marker and `resume` fit in `max` bytes.
+/// When they do not all fit, `resume` goes first, then the marker.
+fn cut_with_marker(s: &str, max: usize, resume: &str) -> String {
+    let full = format!("{TRUNCATED_MARKER}{resume}");
+    let tail = [full.as_str(), TRUNCATED_MARKER, ""]
+        .into_iter()
+        .find(|t| t.len() <= max)
+        .unwrap_or("");
+    let mut end = (max - tail.len()).min(s.len());
     while !s.is_char_boundary(end) {
         end -= 1;
     }
-    format!("{}…(truncated)", &s[..end])
+    format!("{}{tail}", &s[..end])
+}
+
+/// The object's scalar fields, `c.list` emptied and counted in `<list>_omitted`, and
+/// the continuation at `first`, the list's first item; `None` when even that is over `max`.
+fn continuation_skeleton(
+    obj: &serde_json::Map<String, Value>,
+    c: &ListContinuation,
+    first: &Value,
+    max: usize,
+) -> Option<String> {
+    let rows = obj
+        .get(c.list)
+        .and_then(Value::as_array)
+        .map_or(0, Vec::len);
+    let mut out: serde_json::Map<String, Value> = obj
+        .iter()
+        .filter(|(_, v)| !v.is_array() && !v.is_object())
+        .map(|(k, v)| (k.clone(), v.clone()))
+        .collect();
+    out.insert(c.list.into(), json!([]));
+    let omitted_key = format!("{}_omitted", c.list);
+    let earlier = obj.get(&omitted_key).and_then(Value::as_u64).unwrap_or(0);
+    out.insert(omitted_key, json!(earlier + rows as u64));
+    c.point_at(&mut out, first, 0);
+    let s = serde_json::to_string(&out).ok()?;
+    (s.len() <= max).then_some(s)
 }
 
 /// The text items of an MCP `tools/call` result joined, with an `error:` prefix when
@@ -2790,6 +2884,7 @@ fn shrink_largest_list(v: &Value, max: usize, cont: Option<&ListContinuation>) -
         .iter()
         .filter_map(|(k, v)| v.as_array().map(|a| (k, a)))
         .max_by_key(|(_, a)| a.iter().map(|i| i.to_string().len()).sum::<usize>())?;
+    let cont = cont.filter(|c| c.list == key.as_str());
     let render = |keep: usize| {
         let mut out = obj.clone();
         out.insert(key.clone(), Value::Array(items[..keep].to_vec()));
@@ -2797,38 +2892,42 @@ fn shrink_largest_list(v: &Value, max: usize, cont: Option<&ListContinuation>) -
         let omitted_key = format!("{key}_omitted");
         let earlier = obj.get(&omitted_key).and_then(Value::as_u64).unwrap_or(0);
         out.insert(omitted_key, json!(earlier + (items.len() - keep) as u64));
-        if let Some(c) = cont.filter(|c| c.list == key.as_str() && keep < items.len()) {
-            if let Some(hex) = items[keep].get(c.item_addr_hex).and_then(Value::as_str) {
-                out.insert(c.next_hex.into(), Value::from(hex));
-                let num = hex
-                    .strip_prefix("0x")
-                    .and_then(|h| u64::from_str_radix(h, 16).ok());
-                if let (Some(n), true) = (num, out.contains_key(c.next_num)) {
-                    out.insert(c.next_num.into(), Value::from(n));
-                }
-                out.insert(
-                    "next_addr_note".into(),
-                    Value::from("trimmed for size; continue here"),
-                );
-            }
+        if let (Some(c), Some(first_omitted)) = (cont, items.get(keep)) {
+            c.point_at(&mut out, first_omitted, keep);
         }
         serde_json::to_string(&out).unwrap_or_default()
     };
-    // The largest prefix that fits; none fits when the other fields alone are too big.
-    let (mut lo, mut hi) = (0usize, items.len());
-    // Not even the first item fits: a char cut keeps some of it, an empty list keeps none.
-    if items.is_empty() || render(0).len() > max || render(1).len() > max {
+    let fits = |keep: usize| {
+        let s = render(keep);
+        (s.len() <= max).then_some(s)
+    };
+    if items.is_empty() {
         return None;
     }
+    // Every item fits once the wrapper is gone: the tool's own continuation stands.
+    if let Some(all) = fits(items.len()) {
+        return Some(all);
+    }
+    // A shorter prefix carries the continuation note, so `render(len - 1)` can be longer
+    // than `render(len)`; the search below covers only prefixes that carry it, where each
+    // added item (which holds its own address) outweighs the change in the continuation.
+    // None fits when the other fields alone are too big.
+    let none = fits(0)?;
+    // Not even the first item fits. A paged list resumes at it from an empty list; any
+    // other list gets a char cut, which keeps some of the item rather than none.
+    if fits(1).is_none() {
+        return cont.map(|_| none);
+    }
+    let (mut lo, mut hi) = (1usize, items.len() - 1);
     while lo < hi {
         let mid = (lo + hi).div_ceil(2);
-        if render(mid).len() <= max {
+        if fits(mid).is_some() {
             lo = mid;
         } else {
             hi = mid - 1;
         }
     }
-    Some(render(lo))
+    fits(lo)
 }
 
 #[cfg(test)]
@@ -4261,7 +4360,7 @@ mod tests {
 
     /// A `disassemble` result shaped like control's (symbols_view.rs): every instruction in
     /// `[addr, addr + bytes)`, `next_addr_hex` at the end of the decoded range (#669).
-    fn fake_disassemble(addr: u64, bytes: u64, with_num: bool) -> serde_json::Value {
+    fn fake_disassemble(addr: u64, bytes: u64) -> serde_json::Value {
         // Variable-length instructions, 1..=7 bytes, starting at 0x1000.
         let mut rows = Vec::new();
         let (mut a, mut n) = (0x1000u64, 0u64);
@@ -4285,7 +4384,7 @@ mod tests {
                 a + r["bytes"].as_str().unwrap().len() as u64 / 2
             })
             .unwrap_or(addr);
-        let mut body = serde_json::json!({
+        let body = serde_json::json!({
             "pid": 42,
             "addr_hex": format!("0x{addr:x}"),
             "count": rows.len(),
@@ -4295,9 +4394,6 @@ mod tests {
             "truncated_at_unreadable": false,
             "note": "Breakpoint bytes are shown as the original instruction.",
         });
-        if with_num {
-            body["next_addr"] = serde_json::json!(next);
-        }
         serde_json::json!({
             "content": [{ "type": "text", "text": serde_json::to_string_pretty(&body).unwrap() }],
             "structuredContent": body,
@@ -4313,8 +4409,7 @@ mod tests {
 
     #[test]
     fn trimmed_disassemble_pages_from_the_first_omitted_instruction() {
-        let all: Vec<String> = fake_disassemble(0x1000, 4_000, false)["structuredContent"]
-            ["instructions"]
+        let all: Vec<String> = fake_disassemble(0x1000, 4_000)["structuredContent"]["instructions"]
             .as_array()
             .unwrap()
             .iter()
@@ -4327,7 +4422,7 @@ mod tests {
             assert_eq!(super::tool_result_max_chars("disassemble", false), 4_000);
             let (mut addr, mut seen, mut trimmed_pages) = (0x1000u64, Vec::new(), 0);
             while addr < 0x1000 + 4_000 {
-                let raw = fake_disassemble(addr, 512, false);
+                let raw = fake_disassemble(addr, 512);
                 let out = super::truncate_tool_result("disassemble", &raw, cap);
                 assert!(out.len() <= cap, "{out}");
                 let page = model_view(&out);
@@ -4352,18 +4447,14 @@ mod tests {
     }
 
     #[test]
-    fn trimmed_continuation_rewrites_numeric_twin_and_only_for_its_tool() {
-        let raw = fake_disassemble(0x1000, 512, true);
+    fn trimmed_continuation_is_rewritten_only_for_its_tool() {
+        let raw = fake_disassemble(0x1000, 512);
         let page: serde_json::Value =
             serde_json::from_str(&super::truncate_tool_result("disassemble", &raw, 1_500)).unwrap();
         let kept = page["instructions"].as_array().unwrap().len();
         let first_omitted = &raw["structuredContent"]["instructions"][kept]["addr_hex"];
         assert_eq!(&page["next_addr_hex"], first_omitted);
-        let hex = first_omitted.as_str().unwrap();
-        assert_eq!(
-            page["next_addr"],
-            u64::from_str_radix(&hex[2..], 16).unwrap()
-        );
+        assert!(page.get("next_addr").is_none(), "no numeric twin: {page}");
         // Another tool, or no tool name, keeps the field the tool reported.
         for tool in ["", "read_memory"] {
             let other: serde_json::Value =
@@ -4375,7 +4466,7 @@ mod tests {
             assert!(other.get("next_addr_note").is_none());
         }
         // Nothing trimmed: the tool's own continuation stands.
-        let small = fake_disassemble(0x1000, 16, false);
+        let small = fake_disassemble(0x1000, 16);
         let page = model_view(&super::truncate_tool_result("disassemble", &small, 4_000));
         assert_eq!(
             page["next_addr_hex"],
@@ -4389,7 +4480,255 @@ mod tests {
         let payload = serde_json::json!({ "text": "é".repeat(100) });
         for max in 1..60 {
             let out = super::truncate_tool_content(&payload, max);
-            assert!(out.ends_with("…(truncated)"), "{out}");
+            assert!(out.len() <= max, "{max}: {out}");
+            if max >= super::TRUNCATED_MARKER.len() {
+                assert!(out.ends_with(super::TRUNCATED_MARKER), "{out}");
+            }
+        }
+    }
+
+    #[test]
+    fn whole_string_cut_keeps_its_marker_inside_max() {
+        let payload = serde_json::json!({ "text": "x".repeat(5_000) });
+        let wrapped = serde_json::json!({
+            "content": [{ "type": "text", "text": "y".repeat(5_000) }],
+            "isError": false,
+        });
+        for v in [&payload, &wrapped] {
+            for max in [0, 1, 13, 14, 15, 100, 4_000] {
+                let out = super::truncate_tool_content(v, max);
+                assert!(out.len() <= max, "{max}: {} bytes", out.len());
+                if max >= super::TRUNCATED_MARKER.len() {
+                    assert!(out.ends_with(super::TRUNCATED_MARKER), "{out}");
+                }
+            }
+        }
+        // Exactly at the limit, nothing is cut.
+        let exact = serde_json::to_string(&payload).unwrap();
+        assert_eq!(
+            super::truncate_tool_content(&payload, exact.len()),
+            exact.as_str()
+        );
+    }
+
+    /// A `disassemble` MCP result over `rows` (each `{addr_hex, text}`), with `extra` fields.
+    fn disassemble_of(
+        rows: &[serde_json::Value],
+        next: &str,
+        extra: serde_json::Value,
+    ) -> serde_json::Value {
+        let mut body = serde_json::json!({
+            "pid": 42,
+            "count": rows.len(),
+            "instructions": rows,
+            "next_addr_hex": next,
+        });
+        for (k, v) in extra.as_object().unwrap() {
+            body[k] = v.clone();
+        }
+        serde_json::json!({
+            "content": [{ "type": "text", "text": serde_json::to_string_pretty(&body).unwrap() }],
+            "structuredContent": body,
+            "isError": false,
+        })
+    }
+
+    fn row(addr: u64, text_len: usize) -> serde_json::Value {
+        serde_json::json!({ "addr_hex": format!("0x{addr:x}"), "text": "x".repeat(text_len) })
+    }
+
+    #[test]
+    fn oversized_first_row_still_says_where_to_resume() {
+        let rows = [row(0x1000, 3_000), row(0x1004, 10), row(0x1008, 10)];
+        // The other fields fit: an empty list that resumes at the first row.
+        let raw = disassemble_of(&rows, "0x100c", serde_json::json!({}));
+        let out = super::truncate_tool_result("disassemble", &raw, 1_500);
+        assert!(out.len() <= 1_500);
+        let page: serde_json::Value = serde_json::from_str(&out).unwrap();
+        assert_eq!(page["instructions"], serde_json::json!([]));
+        assert_eq!(page["instructions_omitted"], 3);
+        assert_eq!(page["next_addr_hex"], "0x1000");
+        assert_eq!(page["next_addr_note"], super::NOTE_NONE_FIT);
+        assert_eq!(page["pid"], 42);
+
+        // A big non-list field too: only the scalar fields stay, and the continuation.
+        let blob = serde_json::json!({ "blob": { "data": "z".repeat(3_000) }, "isError": false });
+        let raw = disassemble_of(&rows, "0x100c", blob);
+        let out = super::truncate_tool_result("disassemble", &raw, 1_500);
+        assert!(out.len() <= 1_500);
+        let page: serde_json::Value = serde_json::from_str(&out).unwrap();
+        assert!(page.get("blob").is_none(), "{page}");
+        assert_eq!(page["instructions"], serde_json::json!([]));
+        assert_eq!(page["instructions_omitted"], 3);
+        assert_eq!(page["next_addr_hex"], "0x1000");
+        assert_eq!(page["next_addr_note"], super::NOTE_NONE_FIT);
+        assert_eq!(page["count"], 3);
+
+        // A scalar field over the cap as well: cut text ending with the resume line.
+        let big = serde_json::json!({ "note": "n".repeat(3_000) });
+        let raw = disassemble_of(&rows, "0x100c", big);
+        for max in [1_500, 40, 33] {
+            let out = super::truncate_tool_result("disassemble", &raw, max);
+            assert!(out.len() <= max, "{max}: {out}");
+            assert!(out.ends_with("…(truncated)\ncontinue at 0x1000"), "{out}");
+        }
+        // Too small for the resume line: the marker alone, still within `max`.
+        let out = super::truncate_tool_result("disassemble", &raw, 20);
+        assert!(
+            out.len() <= 20 && out.ends_with(super::TRUNCATED_MARKER),
+            "{out}"
+        );
+        // Other tools keep the plain char cut.
+        let out = super::truncate_tool_result("read_memory", &raw, 1_500);
+        assert!(
+            out.len() <= 1_500 && out.ends_with(super::TRUNCATED_MARKER),
+            "{out}"
+        );
+    }
+
+    #[test]
+    fn first_omitted_row_without_an_address_drops_the_continuation() {
+        // Rows from the fourth on have no address.
+        let mut rows: Vec<_> = (0..40u64).map(|i| row(0x1000 + 4 * i, 60)).collect();
+        for r in &mut rows[3..] {
+            r.as_object_mut().unwrap().remove("addr_hex");
+        }
+        let raw = disassemble_of(&rows, "0x10a0", serde_json::json!({}));
+        let out = super::truncate_tool_result("disassemble", &raw, 1_000);
+        assert!(out.len() <= 1_000);
+        let page: serde_json::Value = serde_json::from_str(&out).unwrap();
+        assert!(
+            page["instructions"].as_array().unwrap().len() >= 3,
+            "{page}"
+        );
+        assert!(
+            page.get("next_addr_hex").is_none(),
+            "stale continuation: {page}"
+        );
+        assert_eq!(page["next_addr_note"], super::NOTE_UNKNOWN);
+
+        // The skeleton and the cut text do the same when the first row has no address.
+        let mut big = rows[3..].to_vec();
+        big[0]["text"] = serde_json::json!("x".repeat(3_000));
+        let raw = disassemble_of(&big, "0x10a0", serde_json::json!({}));
+        let page: serde_json::Value =
+            serde_json::from_str(&super::truncate_tool_result("disassemble", &raw, 1_500)).unwrap();
+        assert!(
+            page.get("next_addr_hex").is_none(),
+            "stale continuation: {page}"
+        );
+        assert_eq!(page["next_addr_note"], super::NOTE_UNKNOWN);
+        let raw = disassemble_of(
+            &big,
+            "0x10a0",
+            serde_json::json!({ "note": "n".repeat(3_000) }),
+        );
+        let out = super::truncate_tool_result("disassemble", &raw, 1_500);
+        assert!(out.len() <= 1_500);
+        assert!(out.ends_with("…(truncated)\ncontinuation unknown"), "{out}");
+    }
+
+    #[test]
+    fn note_does_not_trim_rows_that_fit() {
+        // Rows far smaller than the continuation note it would add.
+        let rows: Vec<_> = (0..10u64)
+            .map(|i| serde_json::json!({ "addr_hex": format!("0x{:x}", 0x10 + i) }))
+            .collect();
+        let raw = disassemble_of(&rows, "0x1a", serde_json::json!({}));
+        let mut all = raw["structuredContent"].clone();
+        all["instructions_omitted"] = serde_json::json!(0);
+        let all = serde_json::to_string(&all).unwrap();
+        assert!(serde_json::to_string(&raw).unwrap().len() > all.len());
+        // Every row fits without the note, though one fewer row with it does not.
+        let out = super::truncate_tool_result("disassemble", &raw, all.len());
+        assert_eq!(out, all);
+        // One byte less: the longest prefix whose note fits.
+        let out = super::truncate_tool_result("disassemble", &raw, all.len() - 1);
+        let page: serde_json::Value = serde_json::from_str(&out).unwrap();
+        let kept = page["instructions"].as_array().unwrap().len();
+        assert!(kept < 10 && out.len() < all.len(), "{out}");
+        assert_eq!(page["next_addr_hex"], rows[kept]["addr_hex"]);
+    }
+
+    /// Tiny xorshift so the property test needs no extra dependency.
+    struct Rng(u64);
+    impl Rng {
+        fn below(&mut self, n: u64) -> u64 {
+            self.0 ^= self.0 << 13;
+            self.0 ^= self.0 >> 7;
+            self.0 ^= self.0 << 17;
+            self.0 % n.max(1)
+        }
+    }
+
+    #[test]
+    fn truncation_property_fits_max_and_pages_every_row_once() {
+        let mut rng = Rng(0x9e37_79b9_7f4a_7c15);
+        for _ in 0..200 {
+            // A listing of rows with random sizes, some text multibyte.
+            let n = rng.below(60) as usize;
+            let mut addr = 0x1000u64;
+            let universe: Vec<serde_json::Value> = (0..n)
+                .map(|_| {
+                    let unit = if rng.below(3) == 0 { "é" } else { "x" };
+                    let r = serde_json::json!({
+                        "addr_hex": format!("0x{addr:x}"),
+                        "text": unit.repeat(rng.below(120) as usize),
+                    });
+                    addr += 1 + rng.below(15);
+                    r
+                })
+                .collect();
+            let end = addr;
+            let per_page = 1 + rng.below(40) as usize;
+            // The page the tool returns from `from`: at most `per_page` rows.
+            let addr_of = |r: &serde_json::Value| {
+                u64::from_str_radix(&r["addr_hex"].as_str().unwrap()[2..], 16).unwrap()
+            };
+            let page_at = |from: u64, extra: serde_json::Value| {
+                let start = universe
+                    .iter()
+                    .position(|r| addr_of(r) >= from)
+                    .unwrap_or(n);
+                let stop = (start + per_page).min(n);
+                let next = universe.get(stop).map_or(end, addr_of);
+                disassemble_of(&universe[start..stop], &format!("0x{next:x}"), extra)
+            };
+
+            // Any cap, any extra fields, any tool: never over `max`.
+            let extra = match rng.below(4) {
+                0 => serde_json::json!({}),
+                1 => serde_json::json!({ "note": "é".repeat(rng.below(2_000) as usize) }),
+                2 => serde_json::json!({ "blob": { "d": "z".repeat(rng.below(2_000) as usize) } }),
+                _ => serde_json::json!({ "instructions_omitted": rng.below(5) }),
+            };
+            let raw = page_at(0x1000, extra);
+            let cap = rng.below(3_000) as usize;
+            for tool in ["disassemble", "", "read_memory"] {
+                let out = super::truncate_tool_result(tool, &raw, cap);
+                assert!(out.len() <= cap, "{tool} {cap}: {} bytes", out.len());
+            }
+
+            // Paging with a cap one row always fits in returns every row exactly once.
+            let cap = 800 + rng.below(4_000) as usize;
+            let (mut from, mut seen, mut calls) = (0x1000u64, Vec::new(), 0);
+            while from < end {
+                calls += 1;
+                assert!(calls <= n + 1, "paging made no progress at 0x{from:x}");
+                let out = super::truncate_tool_result(
+                    "disassemble",
+                    &page_at(from, serde_json::json!({})),
+                    cap,
+                );
+                assert!(out.len() <= cap, "{cap}: {} bytes", out.len());
+                let page = model_view(&out);
+                seen.extend(page["instructions"].as_array().unwrap().iter().cloned());
+                let next = page["next_addr_hex"].as_str().unwrap();
+                let next = u64::from_str_radix(&next[2..], 16).unwrap();
+                assert!(next > from, "no progress at 0x{from:x}");
+                from = next;
+            }
+            assert_eq!(seen, universe, "per_page {per_page}, cap {cap}");
         }
     }
 
