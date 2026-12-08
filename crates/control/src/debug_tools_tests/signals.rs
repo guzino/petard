@@ -1335,6 +1335,12 @@ async fn a_sigtrap_storm_past_entry_pushes_is_never_ambiguous() {
     assert_eq!(stop["stop_reason"]["exit_code"], 42, "{stop}");
 }
 
+/// A stop reported in place of a step-off that a signal storm kept from running its
+/// instruction (#693): the breakpoint stays lifted, and `continue` steps off again.
+fn unfinished_step_off(r: &Value) -> bool {
+    r["kind"] == "signal" && text(&r["note"]).contains("step-off of breakpoint")
+}
+
 /// The thread-directed 200 us SIGTRAP timer of `ENTRY_PUSH_STORM_FIXTURE`, a handler
 /// counting, around `body`, which calls a function with a breakpoint on its entry five
 /// times. Exits 42 when all five calls returned.
@@ -1477,7 +1483,7 @@ void (*volatile gp)(void) = gtrace;"#
 async fn a_tail_called_entry_push_is_never_a_hit() {
     let _serial = crate::tracer::TEST_SERIAL.lock().await;
     let prelude = tail_call_prelude(true);
-    loop_head_storm_resolving("tail-asm", "f", &prelude, "cnt = 1000000; gp();", true, 5).await;
+    loop_head_storm_resolving("tail-asm", "f", &prelude, "cnt = 1000000; gp();", true, 1).await;
 }
 
 // #674: as above, the tail call from gcc's sibling-call optimization.
@@ -1485,7 +1491,7 @@ async fn a_tail_called_entry_push_is_never_a_hit() {
 async fn a_sibling_called_entry_push_is_never_a_hit() {
     let _serial = crate::tracer::TEST_SERIAL.lock().await;
     let prelude = tail_call_prelude(false);
-    loop_head_storm_resolving("tail-c", "f", &prelude, "cnt = 1000000; gp();", true, 5).await;
+    loop_head_storm_resolving("tail-c", "f", &prelude, "cnt = 1000000; gp();", true, 1).await;
 }
 
 /// `f` (-O1: `push rbx`, the loop head at f+1) returns its own return address. `k` keeps
@@ -1512,7 +1518,7 @@ __attribute__((noinline, optimize("O1"))) void k(void) { char *ra = (char *)f() 
 async fn a_saved_direct_return_address_under_a_tail_call_is_never_a_hit() {
     let _serial = crate::tracer::TEST_SERIAL.lock().await;
     let prelude = format!("#define RA_OFFSET 0\n{SAVED_DIRECT_RETURN_PRELUDE}");
-    loop_head_storm_resolving("ra-tail", "f", &prelude, "cnt = 1000000; k();", true, 10).await;
+    loop_head_storm_resolving("ra-tail", "f", &prelude, "cnt = 1000000; k();", true, 2).await;
 }
 
 // #674: control for the above, rbx one byte past that return address (no return address
@@ -1521,7 +1527,82 @@ async fn a_saved_direct_return_address_under_a_tail_call_is_never_a_hit() {
 async fn a_saved_non_return_address_under_a_tail_call_is_never_a_hit() {
     let _serial = crate::tracer::TEST_SERIAL.lock().await;
     let prelude = format!("#define RA_OFFSET 1\n{SAVED_DIRECT_RETURN_PRELUDE}");
-    loop_head_storm_resolving("ra-tail-1", "f", &prelude, "cnt = 1000000; k();", true, 10).await;
+    loop_head_storm_resolving("ra-tail-1", "f", &prelude, "cnt = 1000000; k();", true, 2).await;
+}
+
+// #693: the above with the step-off's retry cap forced down to one pass, so the 200 us
+// SIGTRAP storm often outlasts it with `f`'s `push rbx` not run yet. int3 must not go
+// back under the thread then: the storm's handler would return onto it and the same
+// entry would be reported again (11, 22, 29 hits for 10 entries). The step-off is left
+// pending and the signal stop reported instead, noted as such; `continue` steps off
+// again. Every entry is one hit, exit 42.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_step_off_a_storm_outlasts_never_reports_the_entry_twice() {
+    let _serial = crate::tracer::TEST_SERIAL.lock().await;
+    struct Cap;
+    impl Drop for Cap {
+        fn drop(&mut self) {
+            crate::debug::STEP_OFF_PASSES_FOR_TEST.store(0, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+    crate::debug::STEP_OFF_PASSES_FOR_TEST.store(1, std::sync::atomic::Ordering::SeqCst);
+    let _cap = Cap;
+    let prelude = format!("#define RA_OFFSET 1\n{SAVED_DIRECT_RETURN_PRELUDE}");
+    let source = loop_head_storm_fixture(&prelude, "cnt = 1000000; k();");
+    let (state, _root) = pthread_state("debug-693-unfinished-step-off", "t693", &source).await;
+    tool(&state, "launch", json!({ "binary": "t693" })).await;
+    tool(
+        &state,
+        "signal_policy",
+        json!({ "signals": ["SIGTRAP"], "stop": false }),
+    )
+    .await;
+    let bp = tool(&state, "set_breakpoint", json!({ "addr": "f" })).await;
+    let (mut hits, mut unfinished, mut ambiguous, mut other) = (0u64, 0u64, 0u64, Vec::new());
+    let mut stop = Value::Null;
+    let mut args = json!({ "timeout_ms": 30000 });
+    for _ in 0..20000 {
+        stop = within(
+            &state,
+            std::time::Duration::from_secs(60),
+            tool(&state, "continue", args),
+        )
+        .await
+        .expect("continue returned");
+        args = json!({ "timeout_ms": 30000 });
+        let r = &stop["stop_reason"];
+        if r["kind"] == "exiting" || r["kind"] == "exited" || r["kind"] == "signaled" {
+            break;
+        }
+        if r["breakpoint_id"] == bp["id"] {
+            hits += 1;
+        } else if unfinished_step_off(r) {
+            unfinished += 1;
+        } else if r["kind"] == "signal" && text(&r["note"]).contains("cannot tell") {
+            ambiguous += 1;
+            let regs = tool(&state, "get_regs", json!({})).await;
+            let (rip, rsp) = (regs["regs"]["rip"].as_u64(), regs["regs"]["rsp"].as_u64());
+            if rsp.is_some_and(|sp| sp % 16 == 8) {
+                let site = rip.expect("rip") - 1;
+                tool(&state, "set_regs", json!({ "regs": { "rip": site } })).await;
+                args = json!({ "timeout_ms": 30000, "signal": "suppress" });
+            }
+        } else {
+            other.push(r.to_string());
+        }
+    }
+    // `k` calls `f` twice: directly, then through the sibling call.
+    let entries = 2 * read_u64_at(&state, "calls").await;
+    eprintln!(
+        "unfinished step-off: {hits} hits, {entries} entries, {unfinished} unfinished \
+         step-offs, {ambiguous} ambiguous stops"
+    );
+    assert!(other.is_empty(), "{other:?}");
+    assert_eq!(stop["stop_reason"]["exit_code"], 42, "{stop}");
+    assert_eq!(hits, entries, "{unfinished} unfinished step-offs: {stop}");
+    assert_eq!(entries, 10, "{stop}");
+    // The storm outlasted the one pass at least once: the path under test ran.
+    assert!(unfinished > 0, "{hits} hits: {stop}");
 }
 
 /// `k1` calls `f` (-O1: `push rbx`, the loop head at f+1), which returns its own return
@@ -1595,7 +1676,7 @@ int main(void) {
 async fn a_return_page_made_non_executable_is_never_a_hit() {
     let _serial = crate::tracer::TEST_SERIAL.lock().await;
     let source = format!("#define RA_OFFSET 0\n{RETURN_PAGE_FLIP_FIXTURE}");
-    storm_to_exit("flip", "f", &source, true, 10).await;
+    storm_to_exit("flip", "f", &source, true, 2).await;
 }
 
 // #674: control for the above, rbx one byte past that return address.
@@ -1603,7 +1684,7 @@ async fn a_return_page_made_non_executable_is_never_a_hit() {
 async fn a_return_page_made_non_executable_without_a_saved_return_address() {
     let _serial = crate::tracer::TEST_SERIAL.lock().await;
     let source = format!("#define RA_OFFSET 1\n{RETURN_PAGE_FLIP_FIXTURE}");
-    storm_to_exit("flip-1", "f", &source, true, 10).await;
+    storm_to_exit("flip-1", "f", &source, true, 2).await;
 }
 
 /// `f` (-O1: `push rbx`, the loop head at f+1) is a SIGUSR1 handler and is called
@@ -1613,6 +1694,8 @@ async fn a_return_page_made_non_executable_without_a_saved_return_address() {
 /// a SIGUSR1 run of `f`), `k` sets it again, `SPINS` times, and returns once the last is
 /// counted down. So `f` runs at least `SPINS` + 1 times; how many more SIGUSR1 runs land
 /// depends on the timing. A storm of SIGTRAPs, with SIGUSR1 masked in their handler.
+/// `entries` is counted with one atomic add: a SIGUSR1 run of `f` landing inside a plain
+/// `entries++` (load, add, store) of the direct call would lose a count.
 const SIGNAL_HANDLER_ENTRY_FIXTURE: &str = r#"#define _GNU_SOURCE
 #include <signal.h>
 #include <string.h>
@@ -1627,7 +1710,7 @@ void *volatile sinkp;
 volatile long cnt;
 __attribute__((noinline)) long g(void) { return --cnt > 0 ? cnt : 0; }
 __attribute__((noinline)) void h(long x) { sink += x; }
-__attribute__((noinline, optimize("O1"))) void *f(int s) { long x; do { x = g(); h(x); } while (x); entries++; return __builtin_return_address(0); }
+__attribute__((noinline, optimize("O1"))) void *f(int s) { long x; do { x = g(); h(x); } while (x); __atomic_add_fetch(&entries, 1, __ATOMIC_RELAXED); return __builtin_return_address(0); }
 __attribute__((noinline, optimize("O1"))) int k(void) {
     char *ra = (char *)f(0) + RA_OFFSET;
     for (;;) { h(0); if (cnt <= 0) { if (++spins > SPINS) break; cnt = 100000; } }
@@ -1674,9 +1757,9 @@ int main(void) {
 /// Run `SIGNAL_HANDLER_ENTRY_FIXTURE` with `RA_OFFSET` and `SPINS` under a breakpoint on
 /// `f`, SIGTRAP and SIGUSR1 `stop: false`, to its end. Ambiguous stops where `f`'s push
 /// has not run (rsp 8 mod 16, as at a call's or a handler's entry) are resolved as hits.
-/// Every entry is a hit: at least as many hits as the target counted runs of `f`
-/// (`entries`: the direct call and at least `spins` handler runs, however many more the
-/// timing lets in), nothing else stops, exit 42.
+/// Every entry is one hit: as many hits as the target counted runs of `f` (`entries`:
+/// the direct call and at least `spins` handler runs, however many more the timing lets
+/// in), nothing else stops but a step-off the storm outlasted (#693), exit 42.
 async fn signal_handler_entry_storm(name: &str, ra_offset: u32, spins: u64) {
     let (state, _root) = pthread_state(
         &format!("debug-674-handler-{name}"),
@@ -1711,7 +1794,7 @@ async fn signal_handler_entry_storm(name: &str, ra_offset: u32, spins: u64) {
         if r["kind"] == "exiting" || r["kind"] == "exited" || r["kind"] == "signaled" {
             break;
         }
-        if r["breakpoint_id"] == bp["id"] {
+        if r["breakpoint_id"] == bp["id"] || unfinished_step_off(r) {
             continue;
         }
         if r["kind"] == "signal" && text(&r["note"]).contains("cannot tell") {
@@ -1736,18 +1819,18 @@ async fn signal_handler_entry_storm(name: &str, ra_offset: u32, spins: u64) {
         .session
         .hit_count(bp["id"].as_u64().unwrap())
         .unwrap_or(0);
+    let entries = read_u64_at(&state, "entries").await;
     eprintln!(
-        "{name}: {hits} hits, {ambiguous} ambiguous stops ({resolved} resolved as hits), \
-         entry {dis}"
+        "{name}: {hits} hits, {entries} entries, {ambiguous} ambiguous stops ({resolved} \
+         resolved as hits), entry {dis}"
     );
     assert!(other.is_empty(), "{name}: {other:?}");
     assert_eq!(stop["stop_reason"]["exit_code"], 42, "{name}: {stop}");
-    // At least one hit per run: a step-off that a 200 us SIGTRAP storm keeps from running
-    // the push can report one entry twice (#677), never none.
-    let entries = read_u64_at(&state, "entries").await;
     assert!(entries > spins, "{name}: {entries} runs of f: {stop}");
-    assert!(
-        hits >= entries,
+    // One hit per run: none lost, and none reported twice by a step-off that a 200 us
+    // SIGTRAP storm keeps from running the push (#677, #693).
+    assert_eq!(
+        hits, entries,
         "{name}: {hits} hits, {entries} runs of f: {stop}"
     );
 }
@@ -1770,24 +1853,26 @@ async fn a_saved_non_return_address_in_a_signal_handler_is_never_a_hit() {
 }
 
 /// Run `loop_head_storm_fixture(prelude, body)` with a breakpoint on `func` and SIGTRAP
-/// `stop: false` to its end: five hits, only ambiguous stops besides, exit 42.
+/// `stop: false` to its end: one hit per call (five), only ambiguous stops besides,
+/// exit 42.
 async fn loop_head_storm(name: &str, func: &str, prelude: &str, body: &str) {
-    loop_head_storm_resolving(name, func, prelude, body, false, 5).await;
+    loop_head_storm_resolving(name, func, prelude, body, false, 1).await;
 }
 
-/// `loop_head_storm` expecting `expected_hits`; with `resolve_entry_hits`, an ambiguous
-/// stop whose rsp is 8 mod 16 (`func` entered by a call, its entry push not run) is
-/// resolved as the hit it is.
+/// `loop_head_storm` with `entries_per_call` entries of `func` per counted call (hits
+/// expected: that times `calls`); with `resolve_entry_hits`, an ambiguous stop whose rsp
+/// is 8 mod 16 (`func` entered by a call, its entry push not run) is resolved as the hit
+/// it is.
 async fn loop_head_storm_resolving(
     name: &str,
     func: &str,
     prelude: &str,
     body: &str,
     resolve_entry_hits: bool,
-    expected_hits: usize,
+    entries_per_call: u64,
 ) {
     let source = loop_head_storm_fixture(prelude, body);
-    storm_to_exit(name, func, &source, resolve_entry_hits, expected_hits).await;
+    storm_to_exit(name, func, &source, resolve_entry_hits, entries_per_call).await;
 }
 
 /// `loop_head_storm_resolving` for a whole fixture, `source`, that exits 42.
@@ -1796,7 +1881,7 @@ async fn storm_to_exit(
     func: &str,
     source: &str,
     resolve_entry_hits: bool,
-    expected_hits: usize,
+    entries_per_call: u64,
 ) {
     let (state, _root) =
         pthread_state(&format!("debug-674-loop-head-{name}"), "t674", source).await;
@@ -1827,6 +1912,8 @@ async fn storm_to_exit(
         }
         if r["breakpoint_id"] == bp["id"] {
             hits += 1;
+        } else if unfinished_step_off(r) {
+            // Stepped off again by the next `continue`.
         } else if r["kind"] == "signal" && text(&r["note"]).contains("cannot tell") {
             ambiguous += 1;
             let regs = tool(&state, "get_regs", json!({})).await;
@@ -1841,11 +1928,17 @@ async fn storm_to_exit(
             other.push(r.to_string());
         }
     }
+    // Every fixture here exits 42 only once `calls` is 5.
+    let entries = entries_per_call * read_u64_at(&state, "calls").await;
     eprintln!(
-        "{name}: {hits} hits, {ambiguous} ambiguous stops ({resolved} resolved as hits), \
-         entry {dis}"
+        "{name}: {hits} hits, {entries} entries, {ambiguous} ambiguous stops ({resolved} \
+         resolved as hits), entry {dis}"
     );
     assert!(other.is_empty(), "{name}: {other:?}");
-    assert_eq!(hits, expected_hits, "{name}: {ambiguous} ambiguous: {stop}");
     assert_eq!(stop["stop_reason"]["exit_code"], 42, "{name}: {stop}");
+    // One hit per entry: none lost, none reported twice (#693).
+    assert_eq!(
+        hits, entries,
+        "{name}: {hits} hits, {entries} entries, {ambiguous} ambiguous: {stop}"
+    );
 }

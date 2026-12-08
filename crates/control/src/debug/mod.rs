@@ -105,6 +105,8 @@ use self::signal_ops::*;
 #[cfg(test)]
 pub(crate) use self::step::SYSCALL_STEP_TRAP_TIMEOUT_FOR;
 use self::step::*;
+#[cfg(test)]
+pub(crate) use self::step_off::STEP_OFF_PASSES_FOR_TEST;
 use self::stop_report::PastSite;
 #[cfg(test)]
 pub(crate) use self::tasks::ABANDON_WAIT;
