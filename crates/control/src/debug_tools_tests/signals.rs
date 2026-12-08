@@ -1530,31 +1530,47 @@ async fn a_saved_non_return_address_under_a_tail_call_is_never_a_hit() {
     loop_head_storm_resolving("ra-tail-1", "f", &prelude, "cnt = 1000000; k();", true, 2).await;
 }
 
-// #693: the above with the step-off's retry cap forced down to one pass, so the 200 us
-// SIGTRAP storm often outlasts it with `f`'s `push rbx` not run yet. int3 must not go
-// back under the thread then: the storm's handler would return onto it and the same
-// entry would be reported again (11, 22, 29 hits for 10 entries). The step-off is left
-// pending and the signal stop reported instead, noted as such; `continue` steps off
-// again. Every entry is one hit, exit 42.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_step_off_a_storm_outlasts_never_reports_the_entry_twice() {
-    let _serial = crate::tracer::TEST_SERIAL.lock().await;
-    struct Cap;
-    impl Drop for Cap {
-        fn drop(&mut self) {
-            crate::debug::STEP_OFF_PASSES_FOR_TEST.store(0, std::sync::atomic::Ordering::SeqCst);
-        }
+/// Tests only: the step-off's retry cap forced to `n` passes until dropped (#693).
+struct StepOffCap;
+
+impl StepOffCap {
+    fn set(n: usize) -> Self {
+        crate::debug::STEP_OFF_PASSES_FOR_TEST.store(n, std::sync::atomic::Ordering::SeqCst);
+        StepOffCap
     }
-    crate::debug::STEP_OFF_PASSES_FOR_TEST.store(1, std::sync::atomic::Ordering::SeqCst);
-    let _cap = Cap;
-    let prelude = format!("#define RA_OFFSET 1\n{SAVED_DIRECT_RETURN_PRELUDE}");
-    let source = loop_head_storm_fixture(&prelude, "cnt = 1000000; k();");
-    let (state, _root) = pthread_state("debug-693-unfinished-step-off", "t693", &source).await;
-    tool(&state, "launch", json!({ "binary": "t693" })).await;
+}
+
+impl Drop for StepOffCap {
+    fn drop(&mut self) {
+        crate::debug::STEP_OFF_PASSES_FOR_TEST.store(0, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+/// What `storm_with_unfinished_step_offs` saw: the breakpoint's hits, the stops reported
+/// for unfinished step-offs, the ambiguous stops, and the final stop.
+struct UnfinishedRun {
+    state: Arc<Mutex<AppState>>,
+    hits: u64,
+    unfinished: u64,
+    ambiguous: u64,
+    stop: Value,
+}
+
+/// Launch `source` as `binary`, make `signals` `stop: false`, break on `f` and continue
+/// to the end. Unfinished step-offs (#693) are continued; ambiguous stops where `f`'s
+/// push has not run (rsp 8 mod 16) are resolved as hits; anything else fails the test.
+async fn storm_with_unfinished_step_offs(
+    name: &str,
+    binary: &str,
+    source: &str,
+    signals: &[&str],
+) -> UnfinishedRun {
+    let (state, _root) = pthread_state(name, binary, source).await;
+    tool(&state, "launch", json!({ "binary": binary })).await;
     tool(
         &state,
         "signal_policy",
-        json!({ "signals": ["SIGTRAP"], "stop": false }),
+        json!({ "signals": signals, "stop": false }),
     )
     .await;
     let bp = tool(&state, "set_breakpoint", json!({ "addr": "f" })).await;
@@ -1591,17 +1607,161 @@ async fn a_step_off_a_storm_outlasts_never_reports_the_entry_twice() {
             other.push(r.to_string());
         }
     }
+    assert!(other.is_empty(), "{name}: {other:?}");
+    assert_eq!(stop["stop_reason"]["exit_code"], 42, "{name}: {stop}");
+    UnfinishedRun {
+        state,
+        hits,
+        unfinished,
+        ambiguous,
+        stop,
+    }
+}
+
+// #693: the above with the step-off's retry cap forced down to one pass, so the 200 us
+// SIGTRAP storm often outlasts it with `f`'s `push rbx` not run yet. int3 must not go
+// back under the thread then: the storm's handler would return onto it and the same
+// entry would be reported again (11, 22, 29 hits for 10 entries). The step-off is left
+// pending and the signal stop reported instead, noted as such; `continue` steps off
+// again. Every entry is one hit, exit 42.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_step_off_a_storm_outlasts_never_reports_the_entry_twice() {
+    let _serial = crate::tracer::TEST_SERIAL.lock().await;
+    let _cap = StepOffCap::set(1);
+    let prelude = format!("#define RA_OFFSET 1\n{SAVED_DIRECT_RETURN_PRELUDE}");
+    let source = loop_head_storm_fixture(&prelude, "cnt = 1000000; k();");
+    let run = storm_with_unfinished_step_offs(
+        "debug-693-unfinished-step-off",
+        "t693",
+        &source,
+        &["SIGTRAP"],
+    )
+    .await;
+    let UnfinishedRun {
+        hits,
+        unfinished,
+        ambiguous,
+        ref stop,
+        ..
+    } = run;
     // `k` calls `f` twice: directly, then through the sibling call.
-    let entries = 2 * read_u64_at(&state, "calls").await;
+    let entries = 2 * read_u64_at(&run.state, "calls").await;
     eprintln!(
         "unfinished step-off: {hits} hits, {entries} entries, {unfinished} unfinished \
          step-offs, {ambiguous} ambiguous stops"
     );
-    assert!(other.is_empty(), "{other:?}");
-    assert_eq!(stop["stop_reason"]["exit_code"], 42, "{stop}");
     assert_eq!(hits, entries, "{unfinished} unfinished step-offs: {stop}");
     assert_eq!(entries, 10, "{stop}");
     // The storm outlasted the one pass at least once: the path under test ran.
+    assert!(unfinished > 0, "{hits} hits: {stop}");
+}
+
+/// `f` (`sub rsp, 8`, 4 bytes, then a loop calling `g` at f+4) called twenty times under
+/// two thread-directed timers, each with its own `sigev_value`: SIGTRAP every 200 us and
+/// SIGUSR1 every 1 ms. A 4-byte entry leaves no stop one byte past it ambiguous. The
+/// handlers count every signal whose siginfo is not the timer's own (`SI_TIMER` and that
+/// value): a kernel trap code (`TRAP_TRACE` of a step), a tracer's `SI_USER` or a
+/// `tgkill`'s `SI_TKILL`. Exits 42 once `f` returned twenty times.
+const TIMER_SIGINFO_FIXTURE: &str = r#"#define _GNU_SOURCE
+#include <signal.h>
+#include <string.h>
+#include <sys/syscall.h>
+#include <time.h>
+#include <unistd.h>
+#ifndef sigev_notify_thread_id
+#define sigev_notify_thread_id _sigev_un._tid
+#endif
+volatile unsigned long calls, c_trap, c_usr1, bad_trap, bad_usr1;
+volatile long bad_trap_code, bad_usr1_code;
+volatile unsigned long sink;
+volatile long cnt;
+__attribute__((noinline)) long g(void) { sink++; return --cnt > 0 ? cnt : 0; }
+__asm__(".text\n.globl f\n.type f,@function\nf:\n sub $8, %rsp\n1:\n call g\n test %rax, %rax\n jne 1b\n add $8, %rsp\n ret\n.size f,.-f\n");
+void f(void);
+static void on_trap(int s, siginfo_t *si, void *u) {
+    (void)s; (void)u; c_trap++;
+    if (si->si_code != SI_TIMER || si->si_value.sival_int != 0x693) { bad_trap++; bad_trap_code = si->si_code; }
+}
+static void on_usr1(int s, siginfo_t *si, void *u) {
+    (void)s; (void)u; c_usr1++;
+    if (si->si_code != SI_TIMER || si->si_value.sival_int != 0x694) { bad_usr1++; bad_usr1_code = si->si_code; }
+}
+static int mk_timer(int signo, int value, long ns) {
+    struct sigaction sa;
+    memset(&sa, 0, sizeof sa);
+    sa.sa_sigaction = signo == SIGTRAP ? on_trap : on_usr1;
+    sa.sa_flags = SA_SIGINFO | SA_RESTART;
+    sigaction(signo, &sa, NULL);
+    struct sigevent sev;
+    memset(&sev, 0, sizeof sev);
+    sev.sigev_notify = SIGEV_THREAD_ID;
+    sev.sigev_signo = signo;
+    sev.sigev_value.sival_int = value;
+    sev.sigev_notify_thread_id = syscall(SYS_gettid);
+    int id;
+    if (syscall(SYS_timer_create, CLOCK_MONOTONIC, &sev, &id)) return -1;
+    struct itimerspec its;
+    memset(&its, 0, sizeof its);
+    its.it_value.tv_nsec = ns;
+    its.it_interval.tv_nsec = ns;
+    if (syscall(SYS_timer_settime, id, 0, &its, NULL)) return -1;
+    return id;
+}
+int main(void) {
+    int t1 = mk_timer(SIGTRAP, 0x693, 200000), t2 = mk_timer(SIGUSR1, 0x694, 1000000);
+    if (t1 < 0 || t2 < 0) return 9;
+    for (int i = 0; i < 20; i++) { cnt = 20000; f(); calls++; }
+    syscall(SYS_timer_delete, t1);
+    syscall(SYS_timer_delete, t2);
+    return calls == 20 ? 42 : 43;
+}
+"#;
+
+// #693: signals an unfinished step-off kept (the stop it reported, a pass-through one its
+// retries took) reach the program's handlers with the siginfo they were sent with: never
+// the step's TRAP_TRACE (#657), nor a re-queue's SI_TKILL in place of the timer's
+// SI_TIMER and value. Retry cap forced to one pass, SIGTRAP and SIGUSR1 timer storms,
+// both `stop: false`. One hit per entry, exit 42.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn signals_an_unfinished_step_off_kept_keep_their_siginfo() {
+    let _serial = crate::tracer::TEST_SERIAL.lock().await;
+    let _cap = StepOffCap::set(1);
+    let run = storm_with_unfinished_step_offs(
+        "debug-693-unfinished-siginfo",
+        "t693s",
+        TIMER_SIGINFO_FIXTURE,
+        &["SIGTRAP", "SIGUSR1"],
+    )
+    .await;
+    let UnfinishedRun {
+        hits,
+        unfinished,
+        ambiguous,
+        ref stop,
+        ..
+    } = run;
+    let mut seen = Vec::new();
+    for name in [
+        "calls",
+        "c_trap",
+        "c_usr1",
+        "bad_trap",
+        "bad_usr1",
+        "bad_trap_code",
+        "bad_usr1_code",
+    ] {
+        seen.push((name, read_u64_at(&run.state, name).await));
+    }
+    let get = |n: &str| seen.iter().find(|(k, _)| *k == n).map_or(0, |(_, v)| *v);
+    eprintln!(
+        "unfinished siginfo: {hits} hits, {} entries, {unfinished} unfinished step-offs, \
+         {ambiguous} ambiguous stops, {seen:?}",
+        get("calls")
+    );
+    assert_eq!(hits, get("calls"), "{seen:?}: {stop}");
+    assert_eq!(get("calls"), 20, "{stop}");
+    assert!(get("c_trap") > 0 && get("c_usr1") > 0, "{seen:?}");
+    assert_eq!((get("bad_trap"), get("bad_usr1")), (0, 0), "{seen:?}");
     assert!(unfinished > 0, "{hits} hits: {stop}");
 }
 

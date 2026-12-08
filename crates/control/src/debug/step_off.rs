@@ -146,8 +146,18 @@ impl DebugSession {
             });
         // The siginfo `later` was taken with, when a retry took it: injected from the
         // step's SIGTRAP stop it would otherwise read as the tracer's SI_USER, its
-        // sender and `sigqueue` value lost (#636).
-        let mut later_si: Option<SigInfo> = None;
+        // sender and `sigqueue` value lost (#636). A signal kept from the stop reported
+        // last (an unfinished step-off's, #693) has it on the task: read now, as the
+        // step's resume clears it, and the program's handler must never see the step's
+        // TRAP_TRACE (#657) nor a re-queue lose its sender and value.
+        let mut later_si: Option<SigInfo> = later.and_then(|d| {
+            self.active_slot()
+                .ok()?
+                .tasks
+                .get(tid)?
+                .siginfo_for(d)
+                .filter(|si| si.signo() == d.as_i32())
+        });
         let policy = self.active_slot()?.signal_policy.clone();
         let petard_pid = self.active_slot()?.tasks.petard_pid;
         let siginfo_of = |tid: i32| {
