@@ -2721,6 +2721,12 @@ const NOTE_NONE_FIT_NO_LENGTH: &str =
 const NOTE_NONE_FIT_NO_ADDR: &str =
     "no item fit the size limit and the first has no usable address, so the continuation is unknown";
 
+/// Why cut text skipped its first item: the item alone does not fit the cap.
+const SKIP_OVER_LIMIT: &str = "over the size limit";
+/// Why cut text skipped its first item: it would fit alone, but fields that sort before the
+/// list filled the cap (#708). As long as [`SKIP_OVER_LIMIT`].
+const SKIP_NO_ROOM: &str = "no room left for it";
+
 /// `note` when not even the first item, at `hex`, fit: paging skips it (#690).
 fn note_skipped(hex: &str) -> String {
     format!("the item at {hex} is over the size limit and was skipped; continue here")
@@ -2786,20 +2792,36 @@ impl ListContinuation {
         }
     }
 
-    /// The line after cut text whose leading `shown` items of `items` are wholly visible,
-    /// saying where to resume: past the first item when none is shown, at the first item
-    /// not shown, or at the tool's own continuation in `obj` when every item is shown.
+    /// The line after cut text of at most `max` bytes whose leading `shown` items of `items`
+    /// are wholly visible, saying where to resume: past the first item when none is shown,
+    /// at the first item not shown, or at the tool's own continuation in `obj` when every
+    /// item is shown.
+    ///
+    /// A skipped first item is said to be "over the size limit" only when it is. When its
+    /// own JSON, the marker and `continue at` past it would fit in `max`, fields that sort
+    /// before the list (a scalar over the cap, say `a_big`) took the room, and the line says
+    /// "no room left for it" instead (#708). The list is not moved ahead of such fields: the
+    /// cut text stays a prefix of the tool's JSON. Both reasons are the same length, so the
+    /// wording never changes which cut fits.
     fn resume_line(
         &self,
         obj: &serde_json::Map<String, Value>,
         items: &[Value],
         shown: usize,
+        max: usize,
     ) -> String {
         const UNKNOWN: &str = "\ncontinuation unknown";
         if shown == 0 {
             return match self.resume_past(&items[0]) {
                 Resume::Skip { skipped, next } => {
-                    format!("\nskipped {skipped}, over the size limit\ncontinue at {next}")
+                    let resume = format!("\ncontinue at {next}");
+                    let alone = items[0].to_string().len() + TRUNCATED_MARKER.len() + resume.len();
+                    let why = if alone <= max {
+                        SKIP_NO_ROOM
+                    } else {
+                        SKIP_OVER_LIMIT
+                    };
+                    format!("\nskipped {skipped}, {why}{resume}")
                 }
                 Resume::NoLength | Resume::NoAddr => UNKNOWN.to_string(),
             };
@@ -2841,7 +2863,10 @@ impl ListContinuation {
             })
             .collect();
         (0..=items.len()).rev().find_map(|shown| {
-            let tail = format!("{TRUNCATED_MARKER}{}", self.resume_line(obj, items, shown));
+            let tail = format!(
+                "{TRUNCATED_MARKER}{}",
+                self.resume_line(obj, items, shown, max)
+            );
             let mut end = max.checked_sub(tail.len())?.min(s.len());
             if let Some(&cut_into) = ends.get(shown) {
                 // Item `shown` must not be whole; its last byte is ASCII.
@@ -2904,8 +2929,10 @@ impl ListContinuation {
 /// says where to resume, past the items the cut text shows in full.
 ///
 /// The output is never longer than `max`. A cap under the 14-byte marker gets a bare
-/// prefix of the JSON, and the `continue at` line needs a few dozen bytes more; the real
-/// caps are 1500 and up.
+/// prefix of the JSON. The marker and the longest resume line take 93 bytes when addresses
+/// have up to 16 hex digits (`\nskipped 0x…, over the size limit\ncontinue at 0x…`): from
+/// that cap up, cut text always says where to resume; under it, it may end with the marker
+/// alone. The real caps are 1500 and up.
 pub fn truncate_tool_result(tool: &str, v: &Value, max: usize) -> String {
     let s = serde_json::to_string(v).unwrap_or_else(|_| "{}".into());
     if s.len() <= max {
@@ -4903,27 +4930,58 @@ mod tests {
         let (prefix, resume) = out.rsplit_once(super::TRUNCATED_MARKER).expect(out);
         let full = serde_json::to_string(page).unwrap();
         assert!(full.starts_with(prefix), "not a prefix of the page: {out}");
-        let list = "\"instructions\":[";
-        let mut end = full.find(list).unwrap() + list.len();
-        let mut shown = 0;
-        for (i, r) in page["instructions"].as_array().unwrap().iter().enumerate() {
-            end += usize::from(i > 0) + r.to_string().len();
-            if end > prefix.len() {
-                break;
-            }
-            shown += 1;
-        }
+        let shown = row_ends(page)
+            .iter()
+            .take_while(|&&end| end <= prefix.len())
+            .count();
         (shown, resume.to_string())
     }
 
-    /// The line after cut text of `page` that shows its leading `shown` rows whole.
-    fn expected_resume(page: &serde_json::Value, shown: usize) -> String {
+    /// The byte just past each row of `page` in its serialized JSON.
+    fn row_ends(page: &serde_json::Value) -> Vec<usize> {
+        let full = serde_json::to_string(page).unwrap();
+        let list = "\"instructions\":[";
+        let mut end = full.find(list).unwrap() + list.len();
+        let rows = page["instructions"].as_array().unwrap().iter();
+        rows.enumerate()
+            .map(|(i, r)| {
+                end += usize::from(i > 0) + r.to_string().len();
+                end
+            })
+            .collect()
+    }
+
+    /// Cut text of `page` in `cap` bytes that shows its leading `shown` rows whole shows as
+    /// many as fit: for every larger count, the rows up to it and the marker with its own
+    /// resume line are over `cap` (#708, mutation M10).
+    fn assert_cut_shows_most_rows(page: &serde_json::Value, shown: usize, cap: usize) {
+        let ends = row_ends(page);
+        for more in shown + 1..=ends.len() {
+            let tail = super::TRUNCATED_MARKER.len() + expected_resume(page, more, cap).len();
+            assert!(
+                ends[more - 1] + tail > cap,
+                "cut shows {shown} rows, but {more} fit in {cap}"
+            );
+        }
+    }
+
+    /// The line after cut text of `page` in `cap` bytes that shows its leading `shown` rows
+    /// whole. A skipped first row that would fit alone, with the marker and the line past
+    /// it, is "no room left for it" rather than "over the size limit" (#708).
+    fn expected_resume(page: &serde_json::Value, shown: usize, cap: usize) -> String {
         let rows = page["instructions"].as_array().unwrap();
         let hex = |v: &serde_json::Value| v.as_str().map(|h| format!("\ncontinue at {h}"));
         let line = if shown == 0 {
             skip_to(&rows[0]).map(|next| {
+                let resume = format!("\ncontinue at 0x{next:x}");
+                let alone = rows[0].to_string().len() + super::TRUNCATED_MARKER.len();
+                let why = if alone + resume.len() <= cap {
+                    "no room left for it"
+                } else {
+                    "over the size limit"
+                };
                 format!(
-                    "\nskipped {}, over the size limit\ncontinue at 0x{next:x}",
+                    "\nskipped {}, {why}{resume}",
                     rows[0]["addr_hex"].as_str().unwrap()
                 )
             })
@@ -5003,11 +5061,127 @@ mod tests {
             let out = super::truncate_tool_result("disassemble", &raw, cap);
             assert!(out.len() <= cap, "{cap}: {out}");
             let (shown, resume) = cut_rows_shown(&out, page);
-            assert_eq!(resume, expected_resume(page, shown), "{cap}: {out}");
+            assert_eq!(resume, expected_resume(page, shown, cap), "{cap}: {out}");
+            assert_cut_shows_most_rows(page, shown, cap);
             seen.insert(shown);
         }
         assert_eq!(seen.len(), 7, "{seen:?}");
     }
+
+    #[test]
+    fn cut_never_shows_a_row_it_resumes_at() {
+        use serde_json::json;
+        // #708: where the next address is longer than the last shown row's, the line for
+        // one more row is longer, so the cut can end just past a row it does not count. It
+        // must end before that row: the line resumes at it, so showing it whole would page
+        // it twice. Addresses cross a hex-digit boundary, or the tool's own continuation is
+        // longer than the rows' addresses.
+        let note = json!({ "note": "n".repeat(3_000) });
+        let one_byte = |addr: u64| json!({ "addr_hex": format!("0x{addr:x}"), "bytes": "90" });
+        let cases = [
+            ([0xffe, 0xfff, 0x1000].map(one_byte).to_vec(), "0x1001"),
+            ([0xfffe, 0xffff].map(one_byte).to_vec(), "0x10000"),
+            ([0x1000, 0x1001].map(one_byte).to_vec(), "0x7ffff7a3c000"),
+        ];
+        for (rows, next) in cases {
+            let raw = disassemble_of(&rows, next, note.clone());
+            let page = &raw["structuredContent"];
+            let ends = row_ends(page);
+            let mut boundary = 0;
+            for cap in super::TRUNCATED_MARKER.len()..ends[rows.len() - 1] + 40 {
+                let out = super::truncate_tool_result("disassemble", &raw, cap);
+                assert!(out.len() <= cap, "{cap}: {out}");
+                let Some((prefix, _)) = out.rsplit_once(super::TRUNCATED_MARKER) else {
+                    continue;
+                };
+                if !out.ends_with(super::TRUNCATED_MARKER) || cap >= RESUME_FITS {
+                    let (shown, resume) = cut_rows_shown(&out, page);
+                    assert_eq!(resume, expected_resume(page, shown, cap), "{cap}: {out}");
+                    assert_cut_shows_most_rows(page, shown, cap);
+                }
+                // A cap where the cut stops one byte short of the next row because that
+                // row's line is longer: the case the guard is for.
+                let (shown, _) = cut_rows_shown(&out, page);
+                if shown > 0
+                    && shown < rows.len()
+                    && prefix.len() + 1 == ends[shown]
+                    && expected_resume(page, shown + 1, cap).len()
+                        > expected_resume(page, shown, cap).len()
+                {
+                    boundary += 1;
+                }
+            }
+            assert!(boundary > 0, "{next}: no cap ends one byte short of a row");
+        }
+    }
+
+    #[test]
+    fn small_first_row_behind_a_big_earlier_field_is_not_over_the_limit() {
+        use serde_json::json;
+        // #708: a scalar over the cap that sorts before the list keeps the cut text from
+        // reaching the rows, so the first is skipped though it would fit alone. The line
+        // says there was no room for it, not that it is over the size limit, and paging
+        // still covers every row once.
+        let rows: Vec<_> = (0..3u64).map(|i| row(0x1000 + 4 * i, 10)).collect();
+        let big = json!({ "a_big": "a".repeat(3_000) });
+        let (mut from, mut skipped) = (0, Vec::new());
+        while from < rows.len() {
+            let raw = disassemble_of(&rows[from..], "0x100c", big.clone());
+            let out = super::truncate_tool_result("disassemble", &raw, 1_500);
+            assert!(out.len() <= 1_500);
+            let hex = rows[from]["addr_hex"].as_str().unwrap();
+            let past = skip_to(&rows[from]).unwrap();
+            let tail =
+                format!("…(truncated)\nskipped {hex}, no room left for it\ncontinue at 0x{past:x}");
+            assert!(out.ends_with(&tail), "{out}");
+            skipped.push(hex.to_string());
+            from += 1;
+        }
+        assert_eq!(skipped, ["0x1000", "0x1004", "0x1008"]);
+
+        // A row too big for the cap on its own is still over the size limit.
+        let rows = [row(0x1000, 3_000), row(0x1004, 10)];
+        let raw = disassemble_of(&rows, "0x1008", big);
+        let out = super::truncate_tool_result("disassemble", &raw, 1_500);
+        assert!(
+            out.ends_with("\nskipped 0x1000, over the size limit\ncontinue at 0x1004"),
+            "{out}"
+        );
+        assert_eq!(super::SKIP_NO_ROOM.len(), super::SKIP_OVER_LIMIT.len());
+    }
+
+    #[test]
+    fn resume_line_room_for_64_bit_addresses() {
+        use serde_json::json;
+        // #708: the longest resume line, with 16-digit addresses, and the marker take 93
+        // bytes: from that cap up the cut text says where to resume, under it it may not.
+        let first = json!({
+            "addr_hex": "0xffffffffffffff00",
+            "bytes": "90 90 90 90",
+            "text": "x".repeat(3_000),
+        });
+        let rows = [first, row(0xffff_ffff_ffff_ff04, 10)];
+        let raw = disassemble_of(
+            &rows,
+            "0xffffffffffffff08",
+            json!({ "note": "n".repeat(3_000) }),
+        );
+        let tail = "…(truncated)\nskipped 0xffffffffffffff00, over the size limit\ncontinue at 0xffffffffffffff04";
+        assert_eq!(tail.len(), RESUME_FITS);
+        for cap in [RESUME_FITS, RESUME_FITS + 1, 1_500] {
+            let out = super::truncate_tool_result("disassemble", &raw, cap);
+            assert!(out.len() <= cap && out.ends_with(tail), "{cap}: {out}");
+        }
+        let out = super::truncate_tool_result("disassemble", &raw, RESUME_FITS - 1);
+        assert!(
+            out.len() < RESUME_FITS && out.ends_with(super::TRUNCATED_MARKER),
+            "{out}"
+        );
+    }
+
+    /// Every cap at or above this fits the marker and the longest resume line, for
+    /// addresses of up to 16 hex digits (see [`super::truncate_tool_result`]).
+    const RESUME_FITS: usize = 93;
 
     #[test]
     fn object_field_is_dropped_before_a_row_is_skipped() {
@@ -5120,9 +5294,9 @@ mod tests {
         use serde_json::{json, Value};
         let addr_of =
             |r: &Value| u64::from_str_radix(&r["addr_hex"].as_str().unwrap()[2..], 16).unwrap();
-        // Cut text of a page: no row fits beside even the scalar fields alone (#700), and
-        // the line after the marker resumes past the rows the text shows whole. Returns
-        // how many it shows.
+        // Cut text of a page: no row fits beside even the scalar fields alone (#700), the
+        // line after the marker resumes past the rows the text shows whole, and it shows
+        // as many as fit (#708). Returns how many it shows.
         let check_cut = |out: &str, page: &Value, cap: usize| {
             // Each row past the first adds more than the continuation changes by, so a
             // page with more rows is only bigger: checking none and one covers them all.
@@ -5132,19 +5306,31 @@ mod tests {
                 assert!(fit.len() > cap, "cut, but {kept} rows fit in {cap}: {fit}");
             }
             let (shown, resume) = cut_rows_shown(out, page);
-            assert_eq!(resume, expected_resume(page, shown), "{cap}: {out}");
+            assert_eq!(resume, expected_resume(page, shown, cap), "{cap}: {out}");
+            assert_cut_shows_most_rows(page, shown, cap);
             shown
         };
-        // Every cap at or above this fits the marker and the longest resume line.
-        const RESUME_FITS: usize = 80;
         let mut rng = Rng(0x9e37_79b9_7f4a_7c15);
         let (mut trims, mut skips, mut cuts, mut cut_shows, mut unknown) = (0, 0, 0, 0, 0);
+        let (mut cut_shows_all, mut no_room, mut long_addrs) = (0, 0, 0);
         for _ in 0..400 {
             // A listing of rows with random sizes and random extra fields, some text
             // multibyte, now and then a `source` too big for a small cap, and now and then
-            // `bytes` that give no length: empty, an odd digit count, or not hex.
+            // `bytes` that give no length: empty, an odd digit count, or not hex. It starts
+            // at a short address, just under a hex-digit boundary, at a typical 64-bit
+            // library address, or with 16 digits (#708).
             let n = rng.below(60) as usize;
-            let mut addr = 0x1000u64;
+            let start = match rng.below(5) {
+                0 => 0x1000,
+                1 => 0x1000 - rng.below(200),
+                2 => 0x7fff_f7a3_c000 + rng.below(0x1000),
+                3 => 0x1_0000_0000_0000 - rng.below(200),
+                _ => 0xffff_ffff_ffff_0000 + rng.below(0x1000),
+            };
+            if start > 0xffff_ffff {
+                long_addrs += 1;
+            }
+            let mut addr = start;
             let universe: Vec<Value> = (0..n)
                 .map(|_| {
                     let unit = if rng.below(3) == 0 { "é" } else { "x" };
@@ -5187,17 +5373,19 @@ mod tests {
                     extra.clone(),
                 )
             };
-            let extra = match rng.below(5) {
+            let extra = match rng.below(6) {
                 0 => json!({}),
                 1 => json!({ "note": "é".repeat(rng.below(2_000) as usize) }),
                 2 => json!({ "blob": { "d": "z".repeat(rng.below(2_000) as usize) } }),
                 3 => json!({ "instructions_omitted": rng.below(5), "masked_breakpoints": 1 }),
+                // Sorts before the list, so cut text can end before the first row (#708).
+                4 => json!({ "a_big": "a".repeat(rng.below(2_000) as usize) }),
                 _ => json!({ "note": "n".repeat(rng.below(200) as usize), "isError": false }),
             };
 
             // Any cap, any tool: never over `max`, and once the marker fits, valid JSON or
             // cut text ending with the marker; a paged list also says where to resume.
-            let raw = page_at(0x1000, &extra);
+            let raw = page_at(start, &extra);
             let cap = rng.below(3_000) as usize;
             for tool in ["disassemble", "", "read_memory"] {
                 let out = super::truncate_tool_result(tool, &raw, cap);
@@ -5226,7 +5414,7 @@ mod tests {
                 RESUME_FITS + rng.below(4_000) as usize
             };
             let earlier = extra["instructions_omitted"].as_u64().unwrap_or(0);
-            let (mut from, mut pos, mut calls) = (0x1000u64, 0usize, 0usize);
+            let (mut from, mut pos, mut calls) = (start, 0usize, 0usize);
             while from < end {
                 calls += 1;
                 assert!(calls <= n, "paging made no progress at 0x{from:x}");
@@ -5303,6 +5491,15 @@ mod tests {
                         // it shows whole, or past the first row when it shows none.
                         cuts += 1;
                         let shown = check_cut(&out, page, cap);
+                        if out.contains(
+                            ", no room left for it
+",
+                        ) {
+                            no_room += 1;
+                        }
+                        if shown == rows {
+                            cut_shows_all += 1;
+                        }
                         if shown == 0 {
                             pos += 1;
                             let past = skip_to(first);
@@ -5330,7 +5527,16 @@ mod tests {
             assert_eq!(pos, n, "per_page {per_page}, cap {cap}");
         }
         // The fallbacks are exercised, not just the plain trim.
-        let counts = [trims, skips, cuts, cut_shows, unknown];
+        let counts = [
+            trims,
+            skips,
+            cuts,
+            cut_shows,
+            unknown,
+            cut_shows_all,
+            no_room,
+            long_addrs,
+        ];
         assert!(counts.iter().all(|&c| c > 0), "{counts:?}");
     }
 
