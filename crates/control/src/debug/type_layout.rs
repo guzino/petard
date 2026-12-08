@@ -26,10 +26,17 @@ impl DebugSession {
         let path = resolver
             .main_module_path()
             .ok_or_else(|| anyhow!("no mapped ELF module for the target"))?;
-        let (resolved, size, members) = crate::symbols::type_layout(&path, name, depth)?;
+        let tid = self.current_tid().ok();
+        // With an instance, virtual bases are placed from its vtable (#709).
+        let read = |obj: u64, slot: u64, size: u8| {
+            vbase_offset(&resolver, tid?, addr?.wrapping_add(obj), slot, size)
+        };
+        let live = addr
+            .and(tid)
+            .map(|_| &read as &crate::symbols::VbaseReader<'_>);
+        let (resolved, size, members) = crate::symbols::type_layout_live(&path, name, depth, live)?;
         let total = members.len();
         let wanted = NameFilter::new(fields, members.iter().map(|m| m.name.as_str()), true);
-        let tid = self.current_tid().ok();
         let members: Vec<Value> = members
             .into_iter()
             .filter(|m| wanted.keeps(&m.name))
@@ -52,6 +59,9 @@ impl DebugSession {
                     v["base"] = serde_json::json!(true);
                     if how == crate::symbols::BaseKind::Virtual {
                         v["virtual"] = serde_json::json!(true);
+                        if m.offset.is_some() {
+                            v["offset_from_vtable"] = serde_json::json!(true);
+                        }
                     }
                 }
                 if let (Some(base), Some(offset)) = (addr, m.offset) {
@@ -138,7 +148,13 @@ impl DebugSession {
             .main_module_path()
             .ok_or_else(|| anyhow!("no mapped ELF module for the target"))?;
         let depth = field.matches('.').count();
-        let (resolved, _, members) = crate::symbols::type_layout(&path, type_name, depth)?;
+        // A virtual base is placed only from this live object's vtable (#709).
+        let tid = self.current_tid().ok();
+        let read = |obj: u64, slot: u64, size: u8| {
+            vbase_offset(&resolver, tid?, base.wrapping_add(obj), slot, size)
+        };
+        let (resolved, _, members) =
+            crate::symbols::type_layout_live(&path, type_name, depth, Some(&read))?;
         let m = member_named(&members, field, &resolved)?;
         // A member of a virtual base, or the base itself: placed through the vtable.
         let in_virtual = members.iter().any(|b| {
@@ -159,8 +175,10 @@ impl DebugSession {
         let Some(offset) = m.offset else {
             if in_virtual {
                 bail!(
-                    "`{field}` is inside a virtual base of {resolved}, whose offset is only \
-                     known at runtime (read from the vtable); write it by address instead"
+                    "`{field}` is inside a virtual base of {resolved}, whose offset is read \
+                     from the object's vtable, and it could not be read from the object at \
+                     0x{base:x} (its vptr does not lead to a vtable symbol, or the memory is \
+                     unreadable); nothing written: write it by address instead"
                 );
             }
             bail!(
@@ -169,7 +187,7 @@ impl DebugSession {
             );
         };
         let at = base.wrapping_add(offset);
-        let note = serde_json::json!({
+        let mut note = serde_json::json!({
             "type": resolved,
             "field": field,
             "field_type": m.type_name,
@@ -177,8 +195,43 @@ impl DebugSession {
             "size": size,
             "value": value,
         });
+        if in_virtual {
+            note["offset_from_vtable"] = serde_json::json!(true);
+        }
         Ok((at, hex::encode(bytes), note))
     }
+}
+
+/// The offset of a virtual base from the subobject at `obj`, read from its vtable as the
+/// Itanium C++ ABI places it (#709): the `size`-byte signed word `slot` bytes below the
+/// subobject's vptr. Only when that word lies in a vtable symbol (`_ZTV`, or a
+/// construction vtable `_ZTC` while a constructor runs), aligned to a word, so an object
+/// that is not constructed (a null or stale vptr) or not of the type gives `None` rather
+/// than a guess.
+fn vbase_offset(resolver: &Resolver, tid: Pid, obj: u64, slot: u64, size: u8) -> Option<i64> {
+    let n = usize::from(size);
+    if n != 4 && n != 8 {
+        return None;
+    }
+    let word = |at: u64| {
+        let mut buf = [0u8; 8];
+        read_proc_mem(tid, at, &mut buf[..n]).ok()?;
+        Some(u64::from_le_bytes(buf))
+    };
+    let vptr = word(obj)?;
+    let at = vptr.checked_sub(slot)?;
+    let table = resolver.locate(at)?;
+    let raw_name = table.mangled.as_deref().or(table.symbol.as_deref())?;
+    if !(raw_name.starts_with("_ZTV") || raw_name.starts_with("_ZTC"))
+        || table.offset % size as u64 != 0
+    {
+        return None;
+    }
+    let raw = word(at)?;
+    Some(match n {
+        4 => i64::from(raw as u32 as i32),
+        _ => raw as i64,
+    })
 }
 
 /// Little-endian bytes of `value` for a scalar field of `size` bytes and `kind`. Integers
@@ -358,7 +411,7 @@ fn member_named<'m>(
 /// (`N bits at an unknown position (type size n)` when the bits cannot be placed);
 /// address and value appear only when an instance was given. An unknown offset is `+?`.
 /// A C++ base class reads `+0x0 Base: base struct Base [24]` (`virtual base` for a
-/// virtual one, at `+?`).
+/// virtual one, at `+?` unless read from an instance's vtable).
 fn member_line(m: &Value) -> String {
     let mut s = match m["offset"].as_u64() {
         Some(offset) => format!("+0x{offset:x}"),

@@ -706,6 +706,170 @@ async fn detailed_members(
         .collect()
 }
 
+/// Needs g++ (clang++ too when installed). Virtual bases of live objects are placed from
+/// their vtables (#709): single, diamond and multi-level virtual inheritance, at the
+/// offsets the program computes with `static_cast`, and their fields are writable by name.
+/// Without an instance, or on memory that holds no vptr, they stay unknown and writes are
+/// refused. Bases named only by a typedef take its scoped name (`n1::T`) and are writable.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn type_layout_places_virtual_bases_from_the_vtable() {
+    let _serial = crate::tracer::TEST_SERIAL.lock().await;
+    let src = "namespace n1 { typedef struct { int q; } T; }\n\
+               namespace n2 { typedef struct { int q; } T; }\n\
+               struct AnonTd : n1::T, n2::T { int at; };\n\
+               struct V { int v; };\n\
+               struct L : virtual V { int l; };\n\
+               struct R : virtual V { int r; };\n\
+               struct Diamond : L, R { int z; };\n\
+               struct W { long w; virtual ~W() {} };\n\
+               struct M1 : virtual W { int m1; };\n\
+               struct M2 : virtual M1 { int m2; };\n\
+               struct M3 : M2, virtual V { int m3; };\n\
+               struct Offs { long l_v, di_lv, di_rv, m2_m1, m2_w, m3_m1, m3_w, m3_v; };\n\
+               AnonTd g_anon_td; L g_l; Diamond g_di; M2 g_m2; M3 g_m3; Offs g_offs;\n\
+               char g_raw[64];\n\
+               #define OFF(o, p) ((char *)(p) - (char *)&(o))\n\
+               int main() {\n\
+                 g_offs.l_v = OFF(g_l, static_cast<V *>(&g_l));\n\
+                 g_offs.di_lv = OFF(g_di, static_cast<V *>(static_cast<L *>(&g_di)));\n\
+                 g_offs.di_rv = OFF(g_di, static_cast<V *>(static_cast<R *>(&g_di)));\n\
+                 g_offs.m2_m1 = OFF(g_m2, static_cast<M1 *>(&g_m2));\n\
+                 g_offs.m2_w = OFF(g_m2, static_cast<W *>(&g_m2));\n\
+                 g_offs.m3_m1 = OFF(g_m3, static_cast<M1 *>(&g_m3));\n\
+                 g_offs.m3_w = OFF(g_m3, static_cast<W *>(&g_m3));\n\
+                 g_offs.m3_v = OFF(g_m3, static_cast<V *>(&g_m3));\n\
+                 return g_anon_td.at + g_l.v + g_di.v + (int)g_m2.w + (int)g_m3.w + g_raw[0];\n\
+               }\n";
+    let line = src
+        .lines()
+        .position(|l| l.contains("return g_anon_td"))
+        .unwrap()
+        + 1;
+    for cc in compilers("g++", "clang++") {
+        for flags in [
+            &["-O0", "-gdwarf-4"][..],
+            &["-O0", "-gdwarf-5"],
+            &["-O0", "-gdwarf-4", "-fdebug-types-section"],
+        ] {
+            let run = format!("{cc} {flags:?}");
+            let name = format!("debug-709-{cc}-{}", flags.join(""));
+            let state = cc_state(cc, "cpp", &name, "vb", src, flags).await;
+            tool(&state, "launch", json!({ "binary": "vb" })).await;
+            stop_at(&state, json!(format!("vb.cpp:{line}")), false).await;
+            let write = |ty: &str, addr: &str, field: &str, value: i64| {
+                let state = state.clone();
+                let args = json!({ "addr": addr, "type": ty, "field": field, "value": value });
+                async move { call_tool("write_memory", args, &state).await }
+            };
+            let offs = detailed_members(&state, "Offs", "g_offs").await;
+            let off = |name: &str| -> Value {
+                let m = offs.iter().find(|(n, _)| n == name).unwrap();
+                m.1["value"].clone()
+            };
+            // `(type, instance, member, the program's offset)`, the members at any depth.
+            let want = [
+                ("L", "g_l", "V", off("l_v")),
+                ("Diamond", "g_di", "L.V", off("di_lv")),
+                ("Diamond", "g_di", "R.V", off("di_rv")),
+                ("M2", "g_m2", "M1", off("m2_m1")),
+                ("M2", "g_m2", "M1.W", off("m2_w")),
+                ("M3", "g_m3", "M2.M1", off("m3_m1")),
+                ("M3", "g_m3", "M2.M1.W", off("m3_w")),
+                ("M3", "g_m3", "V", off("m3_v")),
+            ];
+            for (ty, at, member, offset) in &want {
+                let v = tool(
+                    &state,
+                    "type_layout",
+                    json!({ "type": ty, "addr": at, "depth": 3, "detail": true }),
+                )
+                .await;
+                let m = v["members"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .find(|m| m["name"] == *member)
+                    .unwrap_or_else(|| panic!("{run}: no {ty} {member} in {v}"));
+                assert!(offset.as_u64().is_some_and(|o| o > 0), "{run}: {offset}");
+                assert_eq!(&m["offset"], offset, "{run}: {ty} {member}: {m}");
+                assert_eq!(
+                    (&m["virtual"], &m["offset_from_vtable"]),
+                    (&json!(true), &json!(true)),
+                    "{run}: {m}"
+                );
+            }
+            // Fields of virtual bases are written by name and read back, the diamond's
+            // shared V through either path.
+            write("L", "g_l", "V.v", 41).await.expect("L V.v");
+            write("Diamond", "g_di", "L.V.v", 42)
+                .await
+                .expect("Diamond L.V.v");
+            write("M3", "g_m3", "M2.M1.W.w", 43)
+                .await
+                .expect("M3 M2.M1.W.w");
+            let value = |ty: &'static str, at: &'static str, member: &'static str| {
+                let state = state.clone();
+                async move {
+                    let v = tool(
+                        &state,
+                        "type_layout",
+                        json!({ "type": ty, "addr": at, "depth": 3, "detail": true }),
+                    )
+                    .await;
+                    let m = v["members"].as_array().unwrap().iter();
+                    let m = m.clone().find(|m| m["name"] == member).cloned();
+                    m.unwrap_or_else(|| panic!("no {member} in {v}"))["value"].clone()
+                }
+            };
+            assert_eq!(value("L", "g_l", "V.v").await, 41, "{run}");
+            assert_eq!(value("Diamond", "g_di", "R.V.v").await, 42, "{run}");
+            assert_eq!(value("M3", "g_m3", "M2.M1.W.w").await, 43, "{run}");
+            // Without an instance, or where no vptr leads to a vtable: unknown, refused.
+            let v = tool(
+                &state,
+                "type_layout",
+                json!({ "type": "Diamond", "depth": 1 }),
+            )
+            .await;
+            assert!(v.to_string().contains("+? L.V: virtual base"), "{run}: {v}");
+            let v = tool(
+                &state,
+                "type_layout",
+                json!({ "type": "Diamond", "addr": "g_raw", "depth": 1, "detail": true }),
+            )
+            .await;
+            let lv = v["members"].as_array().unwrap().iter();
+            let lv = lv.clone().find(|m| m["name"] == "L.V").unwrap();
+            assert_eq!(lv["offset"], Value::Null, "{run}: {lv}");
+            let e = write("Diamond", "g_raw", "L.V.v", 1).await.unwrap_err();
+            assert!(
+                e.to_string().contains("inside a virtual base"),
+                "{run}: {e}"
+            );
+
+            // Two bases named only by typedefs: each by its namespace, writable by name.
+            let two = detailed_members(&state, "AnonTd", "g_anon_td").await;
+            let names: Vec<&str> = two.iter().map(|(n, _)| n.as_str()).collect();
+            assert_eq!(
+                names,
+                ["n1::T", "n1::T.q", "n2::T", "n2::T.q", "at"],
+                "{run}"
+            );
+            write("AnonTd", "g_anon_td", "n1::T.q", 5)
+                .await
+                .expect("n1::T.q");
+            write("AnonTd", "g_anon_td", "n2::T.q", 6)
+                .await
+                .expect("n2::T.q");
+            let two = detailed_members(&state, "AnonTd", "g_anon_td").await;
+            let got = (&two[1].1["value"], &two[3].1["value"]);
+            assert_eq!(got, (&json!(5), &json!(6)), "{run}");
+            let exit = cont_to_exit(&state).await;
+            assert_eq!(exit["stop_reason"]["kind"], "exited", "{run}: {exit}");
+        }
+    }
+}
+
 /// Same-named C++ bases stay writable by name (#698): sibling bases that share their
 /// unqualified class name (`n1::B`, `n2::B`), or a base named like a member (`::A` beside
 /// `int A`), are named with their scopes, and a field inside a virtual base is refused
@@ -720,8 +884,8 @@ async fn write_memory_reaches_same_named_bases_by_qualified_name() {
                struct SameMember : A { int A; };\n\
                struct V { int v; };\n\
                struct L : virtual V { int l; };\n\
-               TwoB g_twob; SameMember g_same; L g_l;\n\
-               int main() { return g_twob.t + g_same.A + g_l.l; }\n";
+               TwoB g_twob; SameMember g_same; L g_l; char g_raw[32];\n\
+               int main() { return g_twob.t + g_same.A + g_l.l + g_raw[0]; }\n";
     for cc in compilers("g++", "clang++") {
         for flags in [
             &["-O0", "-gdwarf-5"][..],
@@ -779,8 +943,9 @@ async fn write_memory_reaches_same_named_bases_by_qualified_name() {
             let got = (&same[1].1["value"], &same[2].1["value"]);
             assert_eq!(got, (&json!(8), &json!(7)), "{run}");
 
-            // A field of a virtual base has no fixed offset: refused, saying why.
-            let e = write("L", "g_l", "V.v", 1).await.unwrap_err().to_string();
+            // A field of a virtual base has no fixed offset: on memory whose vptr leads to
+            // no vtable it is refused, saying why.
+            let e = write("L", "g_raw", "V.v", 1).await.unwrap_err().to_string();
             assert!(e.contains("inside a virtual base"), "{run}: {e}");
             let exit = cont_to_exit(&state).await;
             assert_eq!(exit["stop_reason"]["kind"], "exited", "{run}: {exit}");

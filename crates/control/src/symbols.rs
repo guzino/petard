@@ -4578,6 +4578,12 @@ struct R : virtual V { int r; };
 struct Diamond : L, R { int z; };
 struct AnonA : A { union { int A; long w; }; };
 AnonA g_anon_a;
+namespace n1 { typedef struct { int q; } T; }
+namespace n2 { typedef struct { int q; } T; }
+struct AnonTd : n1::T, n2::T { int at; };
+typedef struct { int g; } G;
+struct OneAnon : G { int o; };
+AnonTd g_anon_td; OneAnon g_one_anon;
 #define AT(o, T, path, p) printf(#T " " path " %td\n", (char *)(p) - (char *)&o)
 int main() {
   Derived dd; Multi mu; Ebo eb; Ebo2 e2; Nested ne; Diamond di;
@@ -4694,6 +4700,46 @@ int main() {
                 [("::A", Some(0)), ("A", Some(8)), ("w", Some(8))],
                 "{tag}"
             );
+            // Classes named only by a typedef take its name, scoped when two collide
+            // (#709).
+            let (_, _, members) = type_layout(path, "AnonTd", 1).unwrap();
+            let placed: Vec<_> = members
+                .iter()
+                .map(|m| (m.name.as_str(), m.offset))
+                .collect();
+            assert_eq!(
+                placed,
+                [
+                    ("n1::T", Some(0)),
+                    ("n1::T.q", Some(0)),
+                    ("n2::T", Some(4)),
+                    ("n2::T.q", Some(4)),
+                    ("at", Some(8))
+                ],
+                "{tag}: {members:?}"
+            );
+            let (_, _, members) = type_layout(path, "OneAnon", 1).unwrap();
+            let names: Vec<_> = members.iter().map(|m| m.name.as_str()).collect();
+            assert_eq!(names, ["G", "G.g", "o"], "{tag}: {members:?}");
+            // With a live object, a virtual base is placed from the subobject whose class
+            // names it, reading the slot the DWARF expression gives (the ABI's -24 here).
+            let slots = std::cell::RefCell::new(Vec::new());
+            let read = |obj: u64, slot: u64, size: u8| {
+                slots.borrow_mut().push((obj, slot, size));
+                Some(40)
+            };
+            let (_, _, members) = type_layout_live(path, "Diamond", 2, Some(&read)).unwrap();
+            let at = |name: &str| members.iter().find(|m| m.name == name).unwrap().offset;
+            assert_eq!(
+                [at("L.V"), at("L.V.v"), at("R.V"), at("R.V.v")],
+                [Some(40), Some(40), Some(56), Some(56)],
+                "{tag}: {members:?}"
+            );
+            assert_eq!(*slots.borrow(), [(0, 24, 8), (16, 24, 8)], "{tag}");
+            // A reader that cannot tell leaves the offset unknown, as without one.
+            let (_, _, members) = type_layout_live(path, "L", 1, Some(&|_, _, _| None)).unwrap();
+            let v = members.iter().find(|m| m.name == "V").unwrap();
+            assert_eq!(v.offset, None, "{tag}");
         }
     }
 
@@ -4830,7 +4876,7 @@ int main() {
             Ok(gimli::EndianSlice::new(data, endian))
         })
         .unwrap();
-        let (name, at_size, members) = find_type_layout(&dwarf, "T", 0).unwrap().unwrap();
+        let (name, at_size, members) = find_type_layout(&dwarf, "T", 0, None).unwrap().unwrap();
         assert_eq!((name.as_str(), at_size), ("T", Some(u64::from(size))));
         members
             .into_iter()
@@ -5111,8 +5157,30 @@ pub type TypeLayout = (String, Option<u64>, Vec<Member>);
 /// With `depth` > 0, members that are themselves structs or unions are followed by their own
 /// members, `depth` levels deep, named `outer.inner` with offsets from the outer struct.
 /// Anonymous struct/union members add their fields under the outer name, as C reads them.
+/// Virtual bases have no offset: [`type_layout_live`] places them in a live object.
+#[cfg(test)]
 pub fn type_layout(path: &str, name: &str, depth: usize) -> Result<TypeLayout> {
-    with_dwarf(path, |dwarf| find_type_layout(dwarf, name, depth))?
+    type_layout_live(path, name, depth, None)
+}
+
+/// Reads a virtual base's offset from a live object (#709). Given the offset of the
+/// subobject whose class names the virtual base (from the start of the outermost object),
+/// the bytes `N` below that subobject's vptr where its vtable holds the base's offset, and
+/// the target's address size, returns the signed offset of the virtual base from that
+/// subobject: the Itanium C++ ABI's `*(ptrdiff_t *)(*(char **)obj - N)`. `None` when it
+/// cannot be read soundly.
+pub type VbaseReader<'r> = dyn Fn(u64, u64, u8) -> Option<i64> + 'r;
+
+/// [`type_layout`] of a live object: with `live`, each virtual base (and so its members)
+/// is placed at the offset its vtable gives, read where gcc and clang's DWARF location
+/// expression for the base says (see [`vbase_slot`]).
+pub fn type_layout_live(
+    path: &str,
+    name: &str,
+    depth: usize,
+    live: Option<&VbaseReader<'_>>,
+) -> Result<TypeLayout> {
+    with_dwarf(path, |dwarf| find_type_layout(dwarf, name, depth, live))?
         .ok_or_else(|| {
             anyhow!(
                 "no struct, union or typedef `{name}` with members in the DWARF of {path} (built with -g?)"
@@ -5124,18 +5192,19 @@ fn find_type_layout(
     dwarf: &gimli::Dwarf<Reader<'_>>,
     name: &str,
     depth: usize,
+    live: Option<&VbaseReader<'_>>,
 ) -> Result<Option<TypeLayout>> {
     // `.debug_info` (with DWARF 5 type units), then DWARF 4 `.debug_types`, where gcc's
     // -fdebug-types-section leaves the only definition of a type.
     let mut units = dwarf.units();
     while let Some(header) = units.next()? {
-        if let Some(found) = find_type_layout_in(dwarf, dwarf.unit(header)?, name, depth)? {
+        if let Some(found) = find_type_layout_in(dwarf, dwarf.unit(header)?, name, depth, live)? {
             return Ok(Some(found));
         }
     }
     let mut types = dwarf.type_units();
     while let Some(header) = types.next()? {
-        if let Some(found) = find_type_layout_in(dwarf, dwarf.unit(header)?, name, depth)? {
+        if let Some(found) = find_type_layout_in(dwarf, dwarf.unit(header)?, name, depth, live)? {
             return Ok(Some(found));
         }
     }
@@ -5147,6 +5216,7 @@ fn find_type_layout_in<'a>(
     unit: gimli::Unit<Reader<'a>>,
     name: &str,
     depth: usize,
+    live: Option<&VbaseReader<'_>>,
 ) -> Result<Option<TypeLayout>> {
     let mut entries = unit.entries();
     while let Some(entry) = entries.next_dfs()? {
@@ -5181,7 +5251,7 @@ fn find_type_layout_in<'a>(
             .and_then(|v| v.udata_value());
         let resolved = die_name(dwarf, u, &die).unwrap_or_else(|| name.to_string());
         let mut members = Vec::new();
-        collect_members(dwarf, u, offset, "", Some(0), depth, &mut members)?;
+        collect_members(dwarf, u, offset, "", Some(0), depth, live, &mut members)?;
         return Ok(Some((resolved, size, members)));
     }
     Ok(None)
@@ -5313,7 +5383,9 @@ fn data_bit_offset(
 /// Members of the struct/union at `offset`, named `prefix` + name and placed `base` bytes
 /// into the outermost struct (`None`: unknown); nested aggregates are expanded `depth` more levels. Member
 /// types are followed into other units and type units (`DW_FORM_ref_sig8`, gcc's DWARF 4
-/// with -fdebug-types-section).
+/// with -fdebug-types-section). With `live`, virtual bases are placed from the object's
+/// vtable.
+#[allow(clippy::too_many_arguments)]
 fn collect_members<'a>(
     dwarf: &gimli::Dwarf<Reader<'a>>,
     unit: &gimli::Unit<Reader<'a>>,
@@ -5321,6 +5393,7 @@ fn collect_members<'a>(
     prefix: &str,
     base: Option<u64>,
     depth: usize,
+    live: Option<&VbaseReader<'_>>,
     out: &mut Vec<Member>,
 ) -> Result<()> {
     use gimli::{Reader as _, Section as _};
@@ -5371,10 +5444,6 @@ fn collect_members<'a>(
             }
             None => ("?".to_string(), None, None),
         };
-        let own = match base_kind {
-            Some(_) => Some(unqualified_base(&type_name)),
-            None => die_name(dwarf, unit, m),
-        };
         let bit_size = m
             .attr_value(gimli::DW_AT_bit_size)
             .and_then(|v| v.udata_value());
@@ -5383,7 +5452,20 @@ fn collect_members<'a>(
         // A bitfield sits at the byte holding its first bit, whichever DWARF placed it;
         // when that bit cannot be placed, at its storage unit's location.
         let rel = bit_offset.map(|b| b / 8).or(location);
-        let at = base.zip(rel).map(|(b, r)| b + r);
+        let at = match base_kind {
+            // A virtual base of a live object: where its vtable says, from the subobject
+            // whose class names it (#709). An offset before the outermost object (it is
+            // itself a subobject of a more derived one) stays unknown.
+            Some(BaseKind::Virtual) => {
+                base.zip(live)
+                    .zip(vbase_slot(m, unit.encoding()))
+                    .and_then(|((b, read), slot)| {
+                        let off = read(b, slot, unit.encoding().address_size)?;
+                        u64::try_from(i128::from(b) + i128::from(off)).ok()
+                    })
+            }
+            _ => base.zip(rel).map(|(b, r)| b + r),
+        };
         let nested = type_ref
             .filter(|_| bit_size.is_none())
             .and_then(|(other, o)| match other {
@@ -5394,19 +5476,23 @@ fn collect_members<'a>(
         let nested = nested
             .as_ref()
             .map(|(other, at)| (other.as_ref().unwrap_or(unit), *at));
+        let own = match base_kind {
+            Some(_) => base_name(dwarf, unit, nested, &type_name, false),
+            None => die_name(dwarf, unit, m),
+        };
         // An anonymous struct/union: C reads its fields as the outer struct's own.
         if own.is_none() {
             if let Some((u, inner)) = nested {
-                collect_members(dwarf, u, inner, prefix, at, depth, out)?;
+                collect_members(dwarf, u, inner, prefix, at, depth, live, out)?;
                 continue;
             }
         }
         // A base whose name a sibling member or base also takes (`struct TwoB : n1::B,
         // n2::B`, `struct S : A { int A; }`) is named with its scopes: `n1::B`, `::A`.
         let own = match (base_kind, own) {
-            (Some(_), Some(n)) if taken.get(&n).is_some_and(|&c| c > 1) => nested
-                .and_then(|(u, inner)| qualified_name(dwarf, u, inner))
-                .or(Some(n)),
+            (Some(_), Some(n)) if taken.get(&n).is_some_and(|&c| c > 1) => {
+                base_name(dwarf, unit, nested, &type_name, true).or(Some(n))
+            }
             (_, own) => own,
         };
         let name = format!("{prefix}{}", own.as_deref().unwrap_or("<anon>"));
@@ -5421,7 +5507,8 @@ fn collect_members<'a>(
             base: base_kind,
         });
         if let (Some((u, inner)), true) = (nested, depth > 0) {
-            collect_members(dwarf, u, inner, &format!("{name}."), at, depth - 1, out)?;
+            let prefix = format!("{name}.");
+            collect_members(dwarf, u, inner, &prefix, at, depth - 1, live, out)?;
         }
     }
     Ok(())
@@ -5449,7 +5536,12 @@ fn count_names<'a>(
             gimli::DW_TAG_inheritance => Some(match &type_ref {
                 Some((other, o)) => {
                     let u = other.as_ref().unwrap_or(unit);
-                    unqualified_base(&describe_type(dwarf, u, *o, 0).0)
+                    let class = aggregate_of(dwarf, u, *o, 0);
+                    let class = class
+                        .as_ref()
+                        .map(|(further, at)| (further.as_ref().unwrap_or(u), *at));
+                    let ty = describe_type(dwarf, u, *o, 0).0;
+                    base_name(dwarf, unit, class, &ty, false).unwrap_or(ty)
                 }
                 None => "?".to_string(),
             }),
@@ -5488,6 +5580,162 @@ fn unqualified_base(type_name: &str) -> String {
         .strip_prefix("struct ")
         .unwrap_or(type_name)
         .to_string()
+}
+
+/// A base class's member name in `type_layout`: unqualified (`B`), or with `scoped` its
+/// name with its scopes (`n1::B`, `::A`; `None` when they cannot be told), for a base
+/// whose unqualified name is taken twice. `class` is the base's class DIE, `unit` the unit
+/// of the class inheriting it. A class with no name of its own (`typedef struct { int q; }
+/// T;`, #709) is named after its typedef, `T` and `n1::T`; one without even that keeps
+/// `<anon>`, scoped as `n1::<anon>`.
+fn base_name<'a>(
+    dwarf: &gimli::Dwarf<Reader<'a>>,
+    unit: &gimli::Unit<Reader<'a>>,
+    class: Option<(&gimli::Unit<Reader<'a>>, gimli::UnitOffset)>,
+    type_name: &str,
+    scoped: bool,
+) -> Option<String> {
+    let plain = unqualified_base(type_name);
+    let Some((u, at)) = class else {
+        return (!scoped).then_some(plain);
+    };
+    let nameless = u
+        .entry(at)
+        .ok()
+        .is_some_and(|die| die.attr_value(gimli::DW_AT_name).is_none());
+    if !nameless {
+        return match scoped {
+            false => Some(plain),
+            true => qualified_name(dwarf, u, at),
+        };
+    }
+    if let Some(name) = typedef_name_of(dwarf, unit, u, at) {
+        return Some(match (scoped, name.rsplit_once("::")) {
+            (false, Some((_, last))) => last.to_string(),
+            (false, None) | (true, Some(_)) => name,
+            (true, None) => format!("::{name}"),
+        });
+    }
+    if !scoped {
+        return Some(plain);
+    }
+    scoped_path(dwarf, u, at).map(|path| {
+        let steps: Vec<String> = path
+            .iter()
+            .filter(|(t, _)| *t != gimli::DW_TAG_compile_unit)
+            .map(|(t, n)| match (*t, n.is_empty()) {
+                (gimli::DW_TAG_namespace, true) => "(anonymous namespace)".to_string(),
+                _ => n.clone(),
+            })
+            .collect();
+        match steps.split_last() {
+            Some((_, [])) | None => "::<anon>".to_string(),
+            Some((_, outer)) => format!("{}::<anon>", outer.join("::")),
+        }
+    })
+}
+
+/// The scoped typedef name (`n1::T`) of the nameless class DIE at `at` in `u`, for a class
+/// named only by a typedef for linkage purposes. gcc gives the class the mangled name as
+/// `DW_AT_linkage_name` (`N2n11TE`) and no typedef DIE; clang writes the typedef, which is
+/// looked for in the class's unit and in `near` (the unit using it, which refers to a
+/// type unit's class by signature).
+fn typedef_name_of<'a>(
+    dwarf: &gimli::Dwarf<Reader<'a>>,
+    near: &gimli::Unit<Reader<'a>>,
+    u: &gimli::Unit<Reader<'a>>,
+    at: gimli::UnitOffset,
+) -> Option<String> {
+    let die = u.entry(at).ok()?;
+    let linkage = die
+        .attr_value(gimli::DW_AT_linkage_name)
+        .or_else(|| die.attr_value(gimli::DW_AT_MIPS_linkage_name))
+        .and_then(|v| dwarf.attr_string(u, v).ok())
+        .map(|s| s.to_string_lossy().into_owned());
+    if let Some(name) = linkage.and_then(|raw| {
+        let mangled = format!("_Z{raw}");
+        cpp_demangle::Symbol::new(mangled.as_bytes())
+            .ok()?
+            .demangle()
+            .ok()
+    }) {
+        return Some(name);
+    }
+    let target = (u.header.offset(), at);
+    for unit in [u, near] {
+        let mut found = None;
+        let mut entries = unit.entries();
+        while let Ok(Some(e)) = entries.next_dfs() {
+            if e.tag() != gimli::DW_TAG_typedef {
+                continue;
+            }
+            let Some((other, o)) = e
+                .attr_value(gimli::DW_AT_type)
+                .and_then(|v| resolve_ref(dwarf, unit, v))
+            else {
+                continue;
+            };
+            let to = other.as_ref().unwrap_or(unit);
+            // A stub standing for a type unit's class.
+            let lands = match signature_target(dwarf, to, o) {
+                Some((tu, to)) => (tu.header.offset(), to),
+                None => (to.header.offset(), o),
+            };
+            if lands == target {
+                found = Some(e.offset());
+                break;
+            }
+        }
+        if let Some(name) = found.and_then(|o| qualified_name(dwarf, unit, o)) {
+            return Some(name.strip_prefix("::").unwrap_or(&name).to_string());
+        }
+    }
+    None
+}
+
+/// The bytes `N` below the vptr where the vtable holds the offset of the virtual base that
+/// `m` (a `DW_TAG_inheritance`) names: its `DW_AT_data_member_location` is the Itanium C++
+/// ABI expression gcc and clang write for a virtual base, `DW_OP_dup; DW_OP_deref;
+/// <constant N>; DW_OP_minus; DW_OP_deref; DW_OP_plus` (the object's address plus
+/// `*(*addr - N)`). `None` for any other expression, which Petard does not evaluate.
+fn vbase_slot(
+    m: &gimli::DebuggingInformationEntry<Reader<'_>>,
+    encoding: gimli::Encoding,
+) -> Option<u64> {
+    use gimli::Operation as Op;
+    let mut ops = match m.attr_value(gimli::DW_AT_data_member_location)? {
+        gimli::AttributeValue::Exprloc(expr) => expr.0,
+        gimli::AttributeValue::Block(block) => block,
+        _ => return None,
+    };
+    let mut parsed = Vec::new();
+    while !ops.is_empty() && parsed.len() < 7 {
+        parsed.push(Op::parse(&mut ops, encoding).ok()?);
+    }
+    if !ops.is_empty() {
+        return None;
+    }
+    let word = |size: u8| size == encoding.address_size;
+    match parsed.as_slice() {
+        [Op::Pick { index: 0 }, Op::Deref {
+            size: s1,
+            space: false,
+            ..
+        }, n, Op::Minus, Op::Deref {
+            size: s2,
+            space: false,
+            ..
+        }, Op::Plus]
+            if word(*s1) && word(*s2) =>
+        {
+            match *n {
+                Op::UnsignedConstant { value } => Some(value),
+                Op::SignedConstant { value } => u64::try_from(value).ok(),
+                _ => None,
+            }
+        }
+        _ => None,
+    }
 }
 
 /// The C++ name of the class DIE at `target` with the namespaces and classes around it
