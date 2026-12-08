@@ -1280,3 +1280,132 @@ async fn a_sigtrap_storm_past_entry_pushes_is_never_ambiguous() {
     assert_eq!((hits_b, hits_c), (40, 40), "{stop}");
     assert_eq!(stop["stop_reason"]["exit_code"], 42, "{stop}");
 }
+
+/// The thread-directed 200 us SIGTRAP timer of `ENTRY_PUSH_STORM_FIXTURE`, a handler
+/// counting, around `body`, which calls a function with a breakpoint on its entry five
+/// times. Exits 42 when all five calls returned.
+fn loop_head_storm_fixture(prelude: &str, body: &str) -> String {
+    format!(
+        r#"#define _GNU_SOURCE
+#include <signal.h>
+#include <string.h>
+#include <sys/syscall.h>
+#include <time.h>
+#include <unistd.h>
+#ifndef sigev_notify_thread_id
+#define sigev_notify_thread_id _sigev_un._tid
+#endif
+volatile unsigned long c_trap, calls;
+{prelude}
+static void on_trap(int s, siginfo_t *si, void *u) {{ (void)s; (void)si; (void)u; c_trap++; }}
+int main(void) {{
+    struct sigaction sa;
+    memset(&sa, 0, sizeof sa);
+    sa.sa_sigaction = on_trap;
+    sa.sa_flags = SA_SIGINFO | SA_RESTART;
+    sigaction(SIGTRAP, &sa, NULL);
+    struct sigevent sev;
+    memset(&sev, 0, sizeof sev);
+    sev.sigev_notify = SIGEV_THREAD_ID;
+    sev.sigev_signo = SIGTRAP;
+    sev.sigev_notify_thread_id = syscall(SYS_gettid);
+    int id;
+    if (syscall(SYS_timer_create, CLOCK_MONOTONIC, &sev, &id)) return 8;
+    struct itimerspec its;
+    memset(&its, 0, sizeof its);
+    its.it_value.tv_nsec = 200000;
+    its.it_interval.tv_nsec = 200000;
+    if (syscall(SYS_timer_settime, id, 0, &its, NULL)) return 9;
+    for (int i = 0; i < 5; i++) {{ {body} }}
+    syscall(SYS_timer_delete, id);
+    return calls == 5 ? 42 : 43;
+}}
+"#
+    )
+}
+
+/// `f16`: `push rbx`, then a loop whose head is `f16+1`, counting rbx up to rdi.
+const LOOP_HEAD_ASM_PRELUDE: &str = r#"__asm__(".text\n.globl f16\n.type f16,@function\nf16:\n push %rbx\n1:\n add $1, %rbx\n cmp %rdi, %rbx\n jb 1b\n pop %rbx\n ret\n.size f16,.-f16\n");
+void f16(unsigned long n);
+__attribute__((noinline)) static void call_f16(unsigned long n) {
+    __asm__ volatile("xor %%ebx, %%ebx\n mov %0, %%rdi\n call f16" :: "r"(n) : "rbx", "rdi", "memory", "cc");
+    calls++;
+}"#;
+
+/// `f` at -O1: gcc emits `push rbx` (or `push rbp`), then the loop head `call g` at f+1.
+const LOOP_HEAD_O1_PRELUDE: &str = r#"volatile unsigned long sink;
+volatile long cnt;
+__attribute__((noinline)) long g(void) { return --cnt > 0 ? cnt : 0; }
+__attribute__((noinline)) void h(long x) { sink += x; }
+__attribute__((noinline, optimize("O1"))) void f(void) { long x; do { x = g(); h(x); } while (x); }"#;
+
+// #674: a function's entry `push rbx` whose next instruction is a loop head. Once the
+// push has run, the loop changes rbx, so a storm SIGTRAP taken at the loop head finds
+// `[rsp]` (rbx as pushed) unequal to rbx: no proof the push has not run (the top of the
+// stack is no return address). It is reported as ambiguous, never rewound onto the push
+// (which ran it twice and corrupted the stack): one hit per call, and the target ends 42.
+// Each ambiguous stop is the program's here, so `continue` delivers it to its handler.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_storm_at_a_loop_head_after_an_entry_push_is_never_a_hit() {
+    let _serial = crate::tracer::TEST_SERIAL.lock().await;
+    loop_head_storm("asm", "f16", LOOP_HEAD_ASM_PRELUDE, "call_f16(2000000UL);").await;
+}
+
+// #674: as above, from C at -O1 (`push rbx; 1: call g; ...; jne 1b`).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_storm_at_an_o1_loop_head_after_an_entry_push_is_never_a_hit() {
+    let _serial = crate::tracer::TEST_SERIAL.lock().await;
+    loop_head_storm(
+        "o1",
+        "f",
+        LOOP_HEAD_O1_PRELUDE,
+        "cnt = 1000000; f(); calls++;",
+    )
+    .await;
+}
+
+/// Run `loop_head_storm_fixture(prelude, body)` with a breakpoint on `func` and SIGTRAP
+/// `stop: false` to its end: five hits, only ambiguous stops besides, exit 42.
+async fn loop_head_storm(name: &str, func: &str, prelude: &str, body: &str) {
+    let (state, _root) = pthread_state(
+        &format!("debug-674-loop-head-{name}"),
+        "t674",
+        &loop_head_storm_fixture(prelude, body),
+    )
+    .await;
+    tool(&state, "launch", json!({ "binary": "t674" })).await;
+    let dis = tool(&state, "disassemble", json!({ "addr": func, "count": 2 })).await;
+    tool(
+        &state,
+        "signal_policy",
+        json!({ "signals": ["SIGTRAP"], "stop": false }),
+    )
+    .await;
+    let bp = tool(&state, "set_breakpoint", json!({ "addr": func })).await;
+    let (mut hits, mut ambiguous, mut other) = (0, 0, Vec::new());
+    let mut stop = Value::Null;
+    for _ in 0..20000 {
+        stop = within(
+            &state,
+            std::time::Duration::from_secs(60),
+            tool(&state, "continue", json!({ "timeout_ms": 30000 })),
+        )
+        .await
+        .expect("continue returned");
+        let r = &stop["stop_reason"];
+        if r["kind"] == "exiting" || r["kind"] == "exited" || r["kind"] == "signaled" {
+            break;
+        }
+        if r["breakpoint_id"] == bp["id"] {
+            hits += 1;
+        } else if r["kind"] == "signal" && text(&r["note"]).contains("cannot tell") {
+            ambiguous += 1;
+        } else {
+            other.push(r.to_string());
+        }
+    }
+    eprintln!("{name}: {hits} hits, {ambiguous} ambiguous stops, entry {dis}");
+    assert!(other.is_empty(), "{name}: {other:?}");
+    assert_eq!(hits, 5, "{name}: {ambiguous} ambiguous: {stop}");
+    assert_eq!(stop["stop_reason"]["exit_code"], 42, "{name}: {stop}");
+}

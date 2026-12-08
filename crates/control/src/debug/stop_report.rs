@@ -34,7 +34,9 @@ fn ambiguous_trap_note(site: u64, reset: bool) -> String {
             "the program's SIGTRAP, blocked and pending (the kernel then unblocked SIGTRAP \
              and reset its handler to SIG_DFL, as SIGTRAP is now)",
             "the breakpoint then reports its hit, and Petard blocks SIGTRAP again and queues \
-             the program's SIGTRAP back to it, blocked and pending",
+             the program's SIGTRAP back to it, blocked and pending; a later hit, also after \
+             a step or a hit whose condition is false, can merge into it again and stop \
+             like this once more, to be resolved the same way",
             "it is the program's: continue delivers it, at SIG_DFL, which ends the target",
         )
     } else {
@@ -654,11 +656,14 @@ impl DebugSession {
     /// - The site's instruction is longer than one byte: `pc` is inside it, where only
     ///   the `int3` leaves a thread. A hit.
     /// - It is `push rbp` or `push rbx` (64-bit code) at a function's entry (its symbol's
-    ///   start, or just past an `endbr64` there): run, it left the register on top of the
-    ///   stack; not run, the top is the return address. `[rsp] == reg` is the program's,
-    ///   anything else a hit. Anywhere else the top of the stack before the push can equal
-    ///   the register (`push r14; push rbp` with `r14 == rbp`, #665), and `pc` can be a
-    ///   branch target that skipped the push.
+    ///   start, or just past an `endbr64` there): not run, the top of the stack is the
+    ///   return address of a call into the function; run, it is the register as pushed,
+    ///   which a loop whose head is `pc` may have changed since (#674). A return address
+    ///   (executable, right after a `call` of the function or an indirect one) that is
+    ///   not the register is a hit; the register that is no such return address is the
+    ///   program's; anything else is ambiguous. Away from the entry the top of the stack
+    ///   before the push can equal the register (`push r14; push rbp` with
+    ///   `r14 == rbp`, #665).
     ///
     /// Anything else is `Ambiguous`: a handler's return, or the step-off of a 1-byte
     /// instruction, puts the thread at `pc` as well. A `nop` changes nothing to tell by,
@@ -694,32 +699,73 @@ impl DebugSession {
             [0x53] => regs.rbx,
             _ => return PastSite::Ambiguous,
         };
-        if regs.cs != 0x33 || !self.is_function_entry(site) {
+        let Some(function) = self.function_entered_at(site).filter(|_| regs.cs == 0x33) else {
             return PastSite::Ambiguous;
-        }
+        };
         let mut top = [0u8; 8];
         if read_proc_mem(tp, regs.rsp, &mut top).is_err() {
             return PastSite::Ambiguous;
         }
-        if u64::from_le_bytes(top) == pushed {
-            PastSite::Program
-        } else {
-            PastSite::Hit
+        let top = u64::from_le_bytes(top);
+        // The push not run leaves the return address of a call into the function on top.
+        // Run, it leaves the register there, which the code after it may have changed
+        // since: `pc` can be a loop head the program branched back to (#674).
+        match (self.returns_from_call_to(top, function), top == pushed) {
+            (true, false) => PastSite::Hit,
+            (false, true) => PastSite::Program,
+            _ => PastSite::Ambiguous,
         }
     }
 
-    /// `addr` is where a function starts: its sized symbol's start, or the instruction
-    /// after an `endbr64` there.
-    fn is_function_entry(&mut self, addr: u64) -> bool {
+    /// The start of the function whose entry `addr` is: its sized symbol's start, or the
+    /// instruction after an `endbr64` there.
+    fn function_entered_at(&mut self, addr: u64) -> Option<u64> {
         const ENDBR64: [u8; 4] = [0xf3, 0x0f, 0x1e, 0xfa];
-        let Some((start, _)) = self.resolver().ok().and_then(|r| r.function_bounds(addr)) else {
-            return false;
-        };
-        addr == start
+        let (start, _) = self.resolver().ok()?.function_bounds(addr)?;
+        let entry = addr == start
             || addr == start + ENDBR64.len() as u64
                 && self
                     .read_code_unpatched(start, ENDBR64.len())
-                    .is_ok_and(|b| b == ENDBR64)
+                    .is_ok_and(|b| b == ENDBR64);
+        entry.then_some(start)
+    }
+
+    /// `ret` can be the return address of a call into `function`: it is in executable
+    /// memory, right after a `call` instruction whose target is `function` (or not known:
+    /// an indirect call).
+    fn returns_from_call_to(&mut self, ret: u64, function: u64) -> bool {
+        const MAX_CALL_LEN: usize = 7;
+        let Some(from) = ret.checked_sub(MAX_CALL_LEN as u64) else {
+            return false;
+        };
+        let executable = self
+            .mem_pid()
+            .ok()
+            .and_then(|pid| memory::read_regions(pid.as_raw()).ok())
+            .is_some_and(|regions| {
+                regions
+                    .iter()
+                    .any(|r| r.start <= from && ret <= r.end && r.perms.contains('x'))
+            });
+        if !executable {
+            return false;
+        }
+        let Ok(bytes) = self.read_code_unpatched(from, MAX_CALL_LEN) else {
+            return false;
+        };
+        if bytes.len() < MAX_CALL_LEN {
+            return false;
+        }
+        (2..=MAX_CALL_LEN).any(|len| {
+            crate::disasm::decode(&bytes[MAX_CALL_LEN - len..], ret - len as u64, 1)
+                .first()
+                .is_some_and(|i| {
+                    !i.invalid
+                        && i.bytes.len() == len
+                        && i.flow == Some("call")
+                        && i.target.is_none_or(|t| t == function)
+                })
+        })
     }
 
     /// An `int3` of one of our enabled software breakpoints is in memory one byte before
