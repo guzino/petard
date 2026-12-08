@@ -1788,7 +1788,7 @@ async fn drive_worker(
                     step_started.elapsed().as_millis() as u64,
                 );
             }
-            let content = provider::truncate_tool_content(&result, 6000);
+            let content = provider::truncate_tool_result(&name, &result, 6000);
             let id = if call_id.is_empty() {
                 format!("wcall_{rounds_used}")
             } else {

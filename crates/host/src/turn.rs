@@ -2516,7 +2516,7 @@ async fn model_turn_inner(
                     .await;
                     stats.ops = stats.ops.saturating_add(1);
                     turn_tools.push(name.clone());
-                    let content = provider::truncate_tool_content(&result, 8000);
+                    let content = provider::truncate_tool_result(&name, &result, 8000);
                     let id = if call_id.is_empty() {
                         format!("call_{}", stats.ops)
                     } else {
@@ -2660,7 +2660,7 @@ async fn model_turn_inner(
                 stats.ops = stats.ops.saturating_add(1);
                 let trunc =
                     provider::tool_result_max_chars(&name, provider::mechanical_phase(&turn_tools));
-                let content = provider::truncate_tool_content(&result, trunc);
+                let content = provider::truncate_tool_result(&name, &result, trunc);
                 let id = if call_id.is_empty() {
                     format!("call_{}", stats.ops)
                 } else {
@@ -3004,7 +3004,7 @@ async fn model_turn_inner(
                     }
                     stats.ops = stats.ops.saturating_add(1);
                     let trunc = provider::tool_result_max_chars(&name, true);
-                    let content = provider::truncate_tool_content(&result, trunc);
+                    let content = provider::truncate_tool_result(&name, &result, trunc);
                     let id = if call_id.is_empty() {
                         format!("call_{}", stats.ops)
                     } else {
