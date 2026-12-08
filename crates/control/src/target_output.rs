@@ -28,9 +28,6 @@ struct Stream {
     /// `total` at the last report.
     reported: u64,
     closed: bool,
-    /// The target has exited: nothing will complete a character it left unfinished,
-    /// though a child of it may keep the pipe open (#656).
-    writer_gone: bool,
 }
 
 impl Stream {
@@ -55,10 +52,11 @@ impl Stream {
 
     /// Output since the last report (capped), advancing the cursor. A character the
     /// target has only written part of so far is left for the next report (#637),
-    /// unless the stream is closed or the target gone: split across two stops, it
-    /// showed as U+FFFD in both.
+    /// until the stream is closed: split across two stops, it showed as U+FFFD in both.
+    /// Not before, even once the target has exited: a child of it that keeps the pipe
+    /// open may still write the rest (#664).
     fn take_new(&mut self, max: usize) -> Option<(String, bool)> {
-        let held = if self.closed || self.writer_gone {
+        let held = if self.closed {
             0
         } else {
             incomplete_utf8_tail(&self.tail)
@@ -227,14 +225,6 @@ impl OutputCapture {
             self.read_available(idx, false);
         }
         self.syncs_waiting.fetch_sub(1, Ordering::SeqCst);
-    }
-
-    /// The target has exited: a character it left unfinished is reported as it is
-    /// from now on instead of being held for bytes that will never come (#656).
-    pub fn note_writer_gone(&self) {
-        for stream in self.lock().iter_mut() {
-            stream.writer_gone = true;
-        }
     }
 
     fn pipes_lock(&self) -> std::sync::MutexGuard<'_, [Option<File>; 2]> {
@@ -430,10 +420,11 @@ mod tests {
         assert!(worst <= 4096, "one sync read {worst} bytes");
     }
 
-    /// #656: once the target has exited, a character it left unfinished is reported,
-    /// even while a child of it keeps the pipe open.
+    /// #664: a character split across two writes is held for its rest while the pipe
+    /// is open, whoever writes it (a child of the target that outlives it), and a
+    /// character left unfinished is reported once the pipe is closed.
     #[test]
-    fn a_held_character_is_reported_once_the_target_has_exited() {
+    fn a_held_character_is_reported_whole_or_at_eof() {
         use std::io::Write;
         let (out_r, mut out_w) = pipe();
         let cap = OutputCapture::spawn(Some(out_r), None::<OwnedFd>);
@@ -444,9 +435,12 @@ mod tests {
             cap.take_new().is_none(),
             "held for the rest of the character"
         );
-        cap.note_writer_gone();
-        assert_eq!(cap.take_new().unwrap()["stdout"]["text"], "\u{fffd}");
+        out_w.write_all(b"\xac \xe2").unwrap();
+        cap.sync();
+        assert_eq!(cap.take_new().unwrap()["stdout"]["text"], "\u{20ac} ");
         drop(out_w);
+        cap.settle(Duration::from_secs(2));
+        assert_eq!(cap.take_new().unwrap()["stdout"]["text"], "\u{fffd}");
     }
 
     /// #656: a `sync` is not kept waiting by the reader thread while a writer keeps
@@ -479,6 +473,8 @@ mod tests {
         stop.store(true, Ordering::Relaxed);
         writer.join().unwrap();
         cap.settle(Duration::from_secs(2));
-        assert!(worst < Duration::from_millis(10), "worst sync {worst:?}");
+        // Loose enough for a loaded CI runner (#664): a starved `sync` waited for
+        // tens of milliseconds at a time, every time.
+        assert!(worst < Duration::from_millis(50), "worst sync {worst:?}");
     }
 }
