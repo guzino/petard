@@ -378,7 +378,19 @@ A data watchpoint stop's `watch.addr_location` falls back to this summary when t
 
 ## maps / snapshot_ir / snapshot_ir_delta / project
 
-`maps` returns `/proc/<pid>/maps` rows as `{start, end, start_hex, end_hex, perms, path}`: the bounds as integers and as `"0x..."` strings. `launch` returns its initial `maps` in the same row shape.
+`maps` returns `/proc/<pid>/maps` rows as `{start, end, start_hex, end_hex, perms, path}`: the bounds as integers and as `"0x..."` strings, in address order. `launch` returns its initial `maps` in the same row shape.
+
+All `maps` arguments are optional, and filters combine (a row must pass every one given). With none, every row is returned. `total` is always the number of rows that pass the filters in the whole map (#670).
+
+| Argument | Meaning |
+|---|---|
+| `perms` | Substring of the 4-character perms column (`rwxp` order, `-` for a missing permission, then `p` private or `s` shared): `"x"` any executable region, `"w"` any writable one, `"r-x"` read and execute but not write, `"rw-p"` the exact column, `"s"` shared. 1 to 4 of `r w x p s -`; a pattern that no column can contain (`"rx"`, `"xr"`) is an error that suggests `"r-x"`. |
+| `path` | Substring of the path (`"[heap]"`, `"[stack]"`, `"libc"`, `"/mapsfix"`). `"[anon]"` or `""` selects anonymous regions (no path). |
+| `addr` | Only the region holding this address (same address forms as `disassemble`: integer, `"0x.."`, symbol, `$rip`). When no row matches, `note` says why: `0x… is in no mapped region: in the unmapped gap 0x…-0x…` (or below the first / above the last region), or that the region holding it does not match `perms` / `path`. |
+| `from` | Only rows that end past this address, so a region holding it is included. Pass the previous `next_addr_hex` here, with the same filters, for the next page. |
+| `limit` | At most this many rows (1 to 65536, default all). When more match, `next_addr_hex` is the `start_hex` of the first row not returned. |
+
+A large map can still be trimmed by the host's tool-result size cap. `maps` pages like `disassemble` then: the result keeps the leading rows that fit, `maps_omitted` counts the rest of the page, `next_addr_hex` points at the first omitted row, and `next_addr_note` says `trimmed for size; continue here`. When not even the first row fits (a very long path), `next_addr_hex` is that row's `end_hex` and the note says the row at its `start_hex` was skipped, so paging always makes progress. Calling `maps` again with `from: next_addr_hex` and the same filters sees every row once.
 
 `snapshot_ir` phase is `4`. `snapshot_ir_delta` returns incremental `change_log` entries. `project` freezes the working tree as a proposed Human Review revision (optional `summary`, `rationale`, `confidence`, `confidence_note`, `evidence_node_ids`) and writes `review/ir.json` + `review/DIFF.ir.patch`. Approve and reject are human-only HTTP routes, never MCP tools ([host-surface-api.md](host-surface-api.md)). Commit (`POST /projects/:id/github/commit`) publishes an approved revision through a branch ref and stops. Commit and Create PR (`POST /projects/:id/github/pr`) does that and also opens the pull request. Neither is an MCP tool.
 

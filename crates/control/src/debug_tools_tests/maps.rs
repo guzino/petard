@@ -1,0 +1,185 @@
+// Copyright 2026 Guzino (https://github.com/guzino)
+// SPDX-License-Identifier: Apache-2.0
+
+//! `maps` filters and paging (#670) on a live target with 2000 small mappings.
+
+use super::*;
+
+/// 2000 one-page anonymous regions, one page apart, from `g_base`: every fourth is
+/// `r-xp`, the rest `rw-p`.
+const MANY_MAPS_FIXTURE: &str = r#"#include <sys/mman.h>
+#include <unistd.h>
+unsigned long g_base;
+__attribute__((noinline)) void park(void) {
+    __asm__ volatile("" ::: "memory");
+}
+int main(void) {
+    const unsigned long page = 4096, n = 2000;
+    char *base = mmap(NULL, 2 * n * page, PROT_READ | PROT_WRITE,
+                      MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (base == MAP_FAILED) return 1;
+    for (unsigned long i = 0; i < n; i++) {
+        munmap(base + (2 * i + 1) * page, page);
+        if (i % 4 == 0) mprotect(base + 2 * i * page, page, PROT_READ | PROT_EXEC);
+    }
+    g_base = (unsigned long)base;
+    park();
+    return 0;
+}
+"#;
+
+const PAGE: u64 = 4096;
+const REGIONS: u64 = 2000;
+
+fn starts(out: &Value) -> Vec<u64> {
+    out["maps"]
+        .as_array()
+        .unwrap_or_else(|| panic!("maps: {out}"))
+        .iter()
+        .map(|r| r["start"].as_u64().unwrap())
+        .collect()
+}
+
+/// Every page of `maps` with `args`, following `next_addr_hex`: the row starts in
+/// order, and the page count. Each page's `total` must be `total`.
+async fn page_all(state: &Arc<Mutex<AppState>>, mut args: Value, total: u64) -> (Vec<u64>, usize) {
+    let limit = args["limit"].as_u64().unwrap() as usize;
+    let (mut seen, mut pages) = (Vec::new(), 0);
+    loop {
+        let out = tool(state, "maps", args.clone()).await;
+        assert_eq!(out["total"], total, "{args}: {out}");
+        let rows = starts(&out);
+        assert!(rows.len() <= limit, "{args}: {out}");
+        seen.extend(rows);
+        pages += 1;
+        match out.get("next_addr_hex") {
+            Some(next) => args["from"] = next.clone(),
+            None => break,
+        }
+    }
+    (seen, pages)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn maps_filters_and_pages_2000_regions() {
+    let _serial = crate::tracer::TEST_SERIAL.lock().await;
+    let (state, _root) = pthread_state("debug-maps-filters", "mapsfix", MANY_MAPS_FIXTURE).await;
+    tool(&state, "launch", json!({ "binary": "mapsfix" })).await;
+    tool(&state, "set_breakpoint", json!({ "addr": "park" })).await;
+    let stop = cont(&state).await;
+    assert_eq!(stop["stop_reason"]["kind"], "breakpoint", "{stop}");
+    let base = read_u64_at(&state, "g_base").await;
+    let ours: Vec<u64> = (0..REGIONS).map(|i| base + 2 * i * PAGE).collect();
+    let in_ours = |s: &u64| (base..base + 2 * REGIONS * PAGE).contains(s);
+
+    // No arguments: every row, and total says how many.
+    let all = tool(&state, "maps", json!({})).await;
+    let all_starts = starts(&all);
+    let total = all["total"].as_u64().unwrap();
+    assert_eq!(all_starts.len() as u64, total, "{all}");
+    assert!(total > REGIONS, "{total}");
+    assert!(all.get("next_addr_hex").is_none());
+    let mine: Vec<u64> = all_starts.iter().copied().filter(in_ours).collect();
+    assert_eq!(mine, ours, "2000 separate regions");
+
+    // Paging the whole map in small pages sees every row once, in order.
+    let (seen, pages) = page_all(&state, json!({ "limit": 97 }), total).await;
+    assert_eq!(seen, all_starts);
+    assert_eq!(pages, (total as usize).div_ceil(97));
+
+    // perms: substring of the column.
+    let rx = tool(&state, "maps", json!({ "perms": "r-x" })).await;
+    for r in rx["maps"].as_array().unwrap() {
+        assert!(text(&r["perms"]).starts_with("r-x"), "{r}");
+    }
+    let rx_ours: Vec<u64> = starts(&rx).into_iter().filter(in_ours).collect();
+    assert_eq!(rx_ours, ours.iter().copied().step_by(4).collect::<Vec<_>>());
+    for r in tool(&state, "maps", json!({ "perms": "w" })).await["maps"]
+        .as_array()
+        .unwrap()
+    {
+        assert_eq!(&text(&r["perms"])[1..2], "w", "{r}");
+    }
+
+    // path: substring, and "[anon]" for no path.
+    let exe = tool(&state, "maps", json!({ "path": "mapsfix" })).await;
+    assert!(!starts(&exe).is_empty(), "{exe}");
+    for r in exe["maps"].as_array().unwrap() {
+        assert!(text(&r["path"]).ends_with("/mapsfix"), "{r}");
+    }
+    let anon = tool(&state, "maps", json!({ "path": "[anon]" })).await;
+    for r in anon["maps"].as_array().unwrap() {
+        assert_eq!(r["path"], "", "{r}");
+    }
+    assert_eq!(
+        starts(&anon).into_iter().filter(in_ours).count() as u64,
+        REGIONS
+    );
+
+    // Combined: our r-x anonymous regions, paged from base 50 at a time.
+    let args =
+        json!({ "perms": "r-xp", "path": "[anon]", "from": format!("0x{base:x}"), "limit": 50 });
+    let rx_anon_total = rx["maps"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|r| r["path"] == "")
+        .count() as u64;
+    let (seen, _) = page_all(&state, args, rx_anon_total).await;
+    let seen: Vec<u64> = seen.into_iter().filter(in_ours).collect();
+    assert_eq!(seen, ours.iter().copied().step_by(4).collect::<Vec<_>>());
+    let exec_code = tool(&state, "maps", json!({ "perms": "x", "path": "mapsfix" })).await;
+    assert!(!starts(&exec_code).is_empty(), "{exec_code}");
+    for r in exec_code["maps"].as_array().unwrap() {
+        assert!(
+            text(&r["perms"]).contains('x') && text(&r["path"]).contains("mapsfix"),
+            "{r}"
+        );
+    }
+
+    // addr: the one region holding it, by number, hex or register expression.
+    let fifth = base + 2 * 5 * PAGE;
+    let held = tool(&state, "maps", json!({ "addr": fifth + 100 })).await;
+    assert_eq!(starts(&held), [fifth], "{held}");
+    assert_eq!(held["maps"][0]["perms"], "rw-p");
+    assert_eq!(held["total"], 1);
+    let pc = tool(&state, "maps", json!({ "addr": "$rip" })).await;
+    assert_eq!(starts(&pc).len(), 1, "{pc}");
+    assert!(text(&pc["maps"][0]["path"]).ends_with("/mapsfix"), "{pc}");
+    assert!(text(&pc["maps"][0]["perms"]).contains('x'), "{pc}");
+    let excluded = tool(&state, "maps", json!({ "addr": fifth, "perms": "x" })).await;
+    assert_eq!(excluded["maps"], json!([]), "{excluded}");
+    assert!(
+        text(&excluded["note"]).contains("does not match perms/path"),
+        "{excluded}"
+    );
+
+    // An address in no region: an empty page naming the gap.
+    let hole = base + PAGE + 8;
+    let none = tool(&state, "maps", json!({ "addr": format!("0x{hole:x}") })).await;
+    assert_eq!(none["maps"], json!([]), "{none}");
+    assert_eq!(none["total"], 0);
+    assert_eq!(
+        none["note"],
+        format!(
+            "0x{hole:x} is in no mapped region: in the unmapped gap 0x{:x}-0x{:x}",
+            base + PAGE,
+            base + 2 * PAGE
+        )
+    );
+
+    // Invalid arguments are refused with a clear error.
+    for (args, want) in [
+        (json!({ "perms": "rx" }), "can never match"),
+        (json!({ "perms": "q" }), "must be 1 to 4 of the characters"),
+        (json!({ "limit": 0 }), "limit must be an integer 1..=65536"),
+        (json!({ "addr": "no_such_symbol_here" }), "maps addr"),
+    ] {
+        let err = call_tool("maps", args.clone(), &state)
+            .await
+            .expect_err(&args.to_string());
+        let err = format!("{err:#}");
+        assert!(err.contains(want), "{args}: {err}");
+    }
+    tool(&state, "stop", json!({})).await;
+}

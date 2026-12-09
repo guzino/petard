@@ -18,6 +18,7 @@
 //! - `go`: Go binaries: detection and function breakpoint placement.
 //! - `hit_log`: Log and conditional breakpoints and the hit log.
 //! - `launch`: `launch` options, sanitizers, runtime detection, ASLR and compressed DWARF.
+//! - `maps`: `maps` filters and paging over 2000 regions.
 //! - `memory_view`: The memory view across stops, exits and targets.
 //! - `proc_events`: Fork, vfork, exec and clone events on stops.
 //! - `signals`: Siginfo on signal stops, signal policy and `send_signal`.
@@ -54,6 +55,7 @@ mod go;
 mod helpers;
 mod hit_log;
 mod launch;
+mod maps;
 mod memory_view;
 mod proc_events;
 mod signals;
