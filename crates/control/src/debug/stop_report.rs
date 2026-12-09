@@ -94,7 +94,12 @@ fn ambiguous_trap_note(site: u64, reset: bool) -> String {
          SIGTRAP or that breakpoint's int3 hit, merged with {merged}. Petard cannot tell \
          them apart and did not rewind. If the instruction at 0x{site:x} has not run (check \
          the registers and memory it changes), it was the hit: set_regs rip=0x{site:x} and \
-         continue with signal \"suppress\" ({after_hit}). Otherwise {otherwise}"
+         continue with signal \"suppress\" ({after_hit}). Otherwise {otherwise}. For a \
+         push at a function's entry, entered as the ABI enters one (a call, a signal \
+         handler's delivery): rsp 8 mod 16 here means the push has not run (it was the \
+         hit), 0 mod 16 that it has. A hint only: it does not hold for a function entered \
+         with a misaligned stack (a call from inline asm, code built with \
+         -mpreferred-stack-boundary=3)"
     )
 }
 
@@ -402,6 +407,10 @@ impl DebugSession {
             }
             _ => None,
         };
+        // Only the first stop after a resume onto an `int3` of ours is that `int3`'s.
+        if let Some(t) = self.active_slot_mut()?.tasks.get_mut(tid) {
+            t.resumed_onto_int3 = None;
+        }
         let int3_site = past_site == Some(PastSite::Hit);
         // The program's SIGTRAP a debugger trap merged into. Blocked when it merged, the
         // kernel reset SIGTRAP to SIG_DFL and unblocked it: it goes back to the program
@@ -694,6 +703,17 @@ impl DebugSession {
     /// the program's. Only what proves one or the other counts:
     /// - SIGTRAP was deliverable (pending, unblocked) when `PTRACE_CONT` resumed the
     ///   thread from `pc`: taken before any instruction ran, it is the program's.
+    /// - The thread was resumed onto the site's `int3` itself, with SIGTRAP blocked, no
+    ///   signal delivered and no call to restart (`Task::resumed_onto_int3`), and this is
+    ///   its first stop since, RSP unchanged: no handler ran (a signal taken first stops
+    ///   the thread before its handler does) and no SIGTRAP of the program's could be
+    ///   taken first, so the `int3` was the first instruction to run. A hit (#677). The
+    ///   ambiguous stop's resolution resumes a thread so: a SIGTRAP timer that posts again
+    ///   during every stop, with SIGTRAP blocked at the site, would otherwise merge into
+    ///   each resolution's `int3` and stop it ambiguously again, forever. Left: an rseq
+    ///   critical section's abort, which moves RIP without a stop, followed by code that
+    ///   reaches `pc` without the `int3` and unblocks SIGTRAP right there (a hand-built
+    ///   `rt_sigreturn` frame).
     /// - The site's instruction is longer than one byte: `pc` is inside it, where only
     ///   the `int3` leaves a thread. A hit.
     /// - It is `push rbp` or `push rbx` (64-bit code) at a function's entry (its symbol's
@@ -729,6 +749,20 @@ impl DebugSession {
             .unwrap_or(false);
         if taken_at_resume {
             return PastSite::Program;
+        }
+        // Resumed onto the site's `int3` with SIGTRAP blocked and no signal delivered
+        // (`Task::resumed_onto_int3`): this is the thread's first stop since, so the
+        // `int3` ran first, and RIP one past it with RSP unchanged is its trap (#677).
+        let onto_int3 = self
+            .active_slot()
+            .ok()
+            .and_then(|s| s.tasks.get(tid))
+            .and_then(|t| t.resumed_onto_int3)
+            .filter(|&(at, _)| at == site);
+        if let Some((_, rsp)) = onto_int3 {
+            if read_user_regs(Pid::from_raw(tid)).is_ok_and(|r| r.rsp == rsp) {
+                return PastSite::Hit;
+            }
         }
         // The target's mappings, read once for every lookup below.
         let Some(regions) = self

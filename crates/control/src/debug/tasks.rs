@@ -386,6 +386,19 @@ impl DebugSession {
         self.active_slot().ok()?.tasks.get(tid)?.restart_watch
     }
 
+    /// The site of an `int3` of ours that thread `tid` is about to resume onto (its
+    /// `resume_pc`), with its RSP, unless the resume restarts a call (`orig_rax` a call
+    /// number): the kernel would then move RIP back onto the call's `syscall` first.
+    fn int3_under_resume_pc(&self, tid: i32) -> Option<(u64, u64)> {
+        let tp = Pid::from_raw(tid);
+        let pc = self.active_slot().ok()?.tasks.get(tid)?.resume_pc?;
+        if !self.int3_planted_before(tp, pc.checked_add(1)?) {
+            return None;
+        }
+        let regs = read_user_regs(tp).ok()?;
+        ((regs.orig_rax as i64) < 0 && regs.rip == pc).then_some((pc, regs.rsp))
+    }
+
     fn resume_task(&mut self, tid: i32) -> Result<()> {
         let restart_watch = self.note_restart_block(tid);
         // On an `int3` of ours the owed SIGTRAP waits for that trap: queued now, the trap
@@ -398,6 +411,7 @@ impl DebugSession {
             .and_then(|(site, pc)| (site == pc).then_some(site));
         let owed_waits = resumed_on_owed_site
             .is_some_and(|site| self.int3_planted_before(Pid::from_raw(tid), site + 1));
+        let onto_int3 = self.int3_under_resume_pc(tid);
         // With no breakpoint or watchpoint of ours, no trap of ours can come before the
         // thread's next stop, and nothing reads SIGTRAP's state for the resume until
         // then: a thread inside the C library's block-all is not watched (#734). Every
@@ -422,6 +436,7 @@ impl DebugSession {
             let program_trap = task.program_trap.take().or(owed);
             let reblock = std::mem::take(&mut task.reblock_sigtrap);
             let resume = task.take_resume_signal();
+            let delivers = resume.is_some();
             if let Some((sig, si)) = resume {
                 restore_siginfo(tid, sig, si);
             }
@@ -443,6 +458,14 @@ impl DebugSession {
                     task.mask_watch = None;
                     watch = false;
                 }
+                // Onto an `int3` of ours with SIGTRAP blocked and no signal delivered: no
+                // handler runs and no SIGTRAP of the program's is taken before the `int3`
+                // does, so it is the first instruction the thread runs (#677).
+                let blocked = matches!(
+                    task.sigtrap_at_cont,
+                    Some(threads::SigtrapAtCont::Blocked { .. })
+                );
+                task.resumed_onto_int3 = onto_int3.filter(|_| blocked && !delivers);
             }
             (resume.map(|(sig, _)| sig), watch)
         };
