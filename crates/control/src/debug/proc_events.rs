@@ -208,6 +208,20 @@ impl DebugSession {
     /// report (`note_exit_stop`).
     pub(super) fn track_ptrace_event(&mut self, tid: i32, event: i32) -> bool {
         let new_task = || ptrace::getevent(Pid::from_raw(tid)).ok().map(|v| v as i32);
+        let forks = [
+            libc::PTRACE_EVENT_CLONE,
+            libc::PTRACE_EVENT_FORK,
+            libc::PTRACE_EVENT_VFORK,
+        ];
+        if forks.contains(&event) {
+            if let Some(t) = self
+                .active_slot_mut()
+                .ok()
+                .and_then(|s| s.tasks.get_mut(tid))
+            {
+                start_mask_watch(t);
+            }
+        }
         if event == libc::PTRACE_EVENT_EXIT {
             return self.note_exit_stop(tid);
         } else if event == libc::PTRACE_EVENT_CLONE {

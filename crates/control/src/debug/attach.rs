@@ -351,7 +351,13 @@ impl DebugSession {
                 let held = |tid: i32| {
                     let t = slot.tasks.get(tid)?;
                     let owed = t.owed_program_trap.map(|(_, si)| si);
-                    restore_program_sigtrap(pid, tid, t.program_trap.or(owed), t.reblock_sigtrap);
+                    restore_program_sigtrap(
+                        pid,
+                        tid,
+                        t.program_trap.or(owed),
+                        t.reblock_sigtrap,
+                        false,
+                    );
                     let sig = t.signal_on_release(policy, petard_pid)?;
                     if let Some((passed, si)) = t.passed_beside_foreign_stop(petard_pid) {
                         requeue_signal_with(pid, tid, passed, Some(si));

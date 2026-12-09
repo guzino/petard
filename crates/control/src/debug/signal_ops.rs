@@ -655,6 +655,13 @@ pub(super) fn sigtrap_unblocked_by_trap(task: &threads::Task, tid: i32) -> bool 
 ///   sets 32 or 33 with raw syscalls, gets SIGTRAP blocked again, as before #719.
 /// - a block-all window the watch gives up on (`MASK_WATCH_STOPS` syscall stops) counts
 ///   as the program's mask, but for 32 to 34.
+///
+/// A thread resumed into a block-all while no breakpoint or watchpoint was set is not
+/// watched (#734). One set later while the thread still runs (a timed-out `continue`,
+/// or a thread in uninterruptible sleep that a stop left running, #628) does not leave
+/// it trapping with that stale state: the stop's SIGSTOP is still pending for it, so
+/// it stops before it runs on, and is resumed through `watch_for_mask_restore` with the
+/// breakpoint armed.
 fn still_blocked_at_trap(at_cont: threads::SigtrapAtCont, status: &str) -> bool {
     let threads::SigtrapAtCont::Blocked { mask, handled } = at_cont else {
         return false;
@@ -679,20 +686,41 @@ const LIBC_RESERVED_SIGNALS: u64 = 0b111 << 31;
 /// `clone`, a new glibc thread after a few calls of its start-up.
 const MASK_WATCH_STOPS: u8 = 16;
 
+/// `mask` is the C library's block-all around `clone`: `LIBC_INTERNAL_SIGNALS` blocked.
+fn inside_block_all(mask: u64) -> bool {
+    mask & LIBC_INTERNAL_SIGNALS == LIBC_INTERNAL_SIGNALS
+}
+
+/// `task`, about to resume, would be watched (`watch_for_mask_restore`) if its mask is
+/// the C library's block-all: it is not dying and its watch has stops left.
+pub(super) fn watch_possible(task: &threads::Task) -> bool {
+    !task.exiting && !task.exit_seen && task.mask_watch != Some(0)
+}
+
 /// `task` is being resumed by `PTRACE_CONT` with SIGTRAP as `at_cont` says: true to
 /// resume it with `PTRACE_SYSCALL` instead (#719). Inside the C library's block-all
 /// (`LIBC_INTERNAL_SIGNALS` blocked), the mask is not the program's: the thread stops
 /// at its syscalls, each stop resumed through here again, until its mask is the
 /// program's once more (put back by the C library's `rt_sigprocmask`, which shows at its
 /// exit stop) and `at_cont` the program's SIGTRAP state; at most `MASK_WATCH_STOPS`
-/// stops, after which the block-all mask stands. A thread dying is not watched.
+/// stops, after which the block-all mask stands. At the entry stop of that
+/// `rt_sigprocmask`, the mask it sets is known already: the thread is resumed by
+/// `PTRACE_CONT` from there (`sigtrap_after_mask_restore`). A thread dying is not
+/// watched, and neither is one resumed while the target has no breakpoint or
+/// watchpoint (`traps_armed`): no trap of Petard's can come before its next stop, and
+/// one set at a stop is set before every thread is resumed through here again (a
+/// thread a stop left running has the stop's SIGSTOP pending, and stops for it first;
+/// see `still_blocked_at_trap`). Each
+/// block-all has its own stops: the clone, fork or vfork event the C library's
+/// block-all is around starts the count again (`start_mask_watch`, #734).
 pub(super) fn watch_for_mask_restore(
     task: &mut threads::Task,
     at_cont: threads::SigtrapAtCont,
+    traps_armed: bool,
 ) -> bool {
     let inside = matches!(at_cont, threads::SigtrapAtCont::Blocked { mask, .. }
-        if mask & LIBC_INTERNAL_SIGNALS == LIBC_INTERNAL_SIGNALS);
-    if !inside || task.exiting || task.exit_seen {
+        if inside_block_all(mask));
+    if !inside || !traps_armed || task.exiting || task.exit_seen {
         task.mask_watch = None;
         return false;
     }
@@ -702,6 +730,15 @@ pub(super) fn watch_for_mask_restore(
     }
     *left -= 1;
     true
+}
+
+/// `task` is in a clone, fork or vfork event stop: inside a new block-all of the C
+/// library's, if any, whatever the watch of an earlier one spent (#734). A budget spent
+/// in one block-all would otherwise stay spent while the thread, resumed by
+/// `PTRACE_CONT`, restores its mask without a stop, and leave its next block-all
+/// (another `pthread_create`) unwatched.
+pub(super) fn start_mask_watch(task: &mut threads::Task) {
+    task.mask_watch = None;
 }
 
 /// `/proc/<tid>/status`, for its signal sets.
@@ -776,13 +813,19 @@ pub(super) fn sigtrap_reset_by_kernel(tid: i32) -> bool {
 /// the thread again, blocked and pending as the program left it. Its siginfo is kept,
 /// as `SI_QUEUE` when it was `SI_USER` or `SI_TKILL` (`requeue_signal_with`). Returns
 /// SIGTRAP's state for the resume (`Task::sigtrap_at_cont`).
+///
+/// `watched`: inside the C library's block-all, the thread is resumed to its next
+/// syscall stop (`watch_for_mask_restore`), or no trap of Petard's is armed, and
+/// SIGTRAP's handler is not read (#734). That state is replaced at the next stop's
+/// resume, and a trap before then meets the block-all mask unchanged, which
+/// `still_blocked_at_trap` takes as blocked whatever the handler.
 pub(super) fn restore_program_sigtrap(
     tgid: i32,
     tid: i32,
     trap: Option<SigInfo>,
     reblock: bool,
+    watched: bool,
 ) -> threads::SigtrapAtCont {
-    let bit = Signal::SIGTRAP.mask_bit();
     if trap.is_some() || reblock {
         block_sigtrap(tid);
     }
@@ -791,16 +834,118 @@ pub(super) fn restore_program_sigtrap(
     }
     // Every `PTRACE_CONT` comes here, a signal storm's pass-throughs too: two ptrace
     // calls, not a /proc read, which would slow each round trip past a 50 µs timer.
-    let mask = sigmask_of(tid).ok().filter(|m| m & bit != 0);
-    if let Some(mask) = mask {
-        // Only with SIGTRAP blocked: a /proc read, for its handler (#719).
-        let handled = sigset_in(&proc_status_sigsets(tid), "SigCgt:").is_some_and(|m| m & bit != 0);
+    sigtrap_state(tid, sigmask_of(tid).unwrap_or(0), watched)
+}
+
+/// SIGTRAP's state for a `PTRACE_CONT` of `tid` with blocked mask `mask`
+/// (`restore_program_sigtrap`).
+fn sigtrap_state(tid: i32, mask: u64, watched: bool) -> threads::SigtrapAtCont {
+    let bit = Signal::SIGTRAP.mask_bit();
+    if mask & bit != 0 {
+        // Only with SIGTRAP blocked, and not at each stop of a watched block-all: a
+        // /proc read, for its handler (#719).
+        let handled = !(watched && inside_block_all(mask))
+            && sigset_in(&proc_status_sigsets(tid), "SigCgt:").is_some_and(|m| m & bit != 0);
         threads::SigtrapAtCont::Blocked { mask, handled }
     } else if sigtrap_queued(tid) {
         threads::SigtrapAtCont::Deliverable
     } else {
         threads::SigtrapAtCont::Unblocked
     }
+}
+
+/// A thread watched inside the C library's block-all (`at_cont`, `watch_for_mask_restore`)
+/// sits in the syscall-entry stop of the `rt_sigprocmask` that puts the program's mask
+/// back (#734): SIGTRAP's state once that call has returned, for the thread to be
+/// resumed by `PTRACE_CONT` with it, without the call's exit stop. The call has not run
+/// yet: its new mask is worked out from its arguments, as the kernel does (an x86-64
+/// call with an 8-byte set it can read; SIGKILL and SIGSTOP are never blocked). `None`
+/// at any other stop, or for a call that leaves the block-all in place.
+///
+/// Not handled: a seccomp filter that fails `rt_sigprocmask` with an error (or a
+/// signal or trace verdict) does so after the entry stop, so the block-all would stay
+/// while its state is taken as the program's mask, as in `still_blocked_at_trap`'s
+/// gaps. Telling such a filter apart is not possible without CAP_SYS_ADMIN
+/// (`PTRACE_SECCOMP_GET_FILTER`), and every process in a container (Docker's default
+/// profile, Petard's sandbox) runs under a filter: skipping this for any filtered
+/// thread would give the watch back its exit stops wherever it matters. A possible later
+/// refinement, not implemented: compare the thread's `Seccomp_filters` count in /proc
+/// with the one it had at launch or attach, and skip this only for filters the program
+/// installed itself.
+pub(super) fn sigtrap_after_mask_restore(
+    tid: i32,
+    at_cont: threads::SigtrapAtCont,
+) -> Option<threads::SigtrapAtCont> {
+    let threads::SigtrapAtCont::Blocked { mask, .. } = at_cont else {
+        return None;
+    };
+    let after = mask_after_sigprocmask_entry(tid, mask)?;
+    (!inside_block_all(after)).then(|| sigtrap_state(tid, after, false))
+}
+
+/// `AUDIT_ARCH_X86_64`, PTRACE_GET_SYSCALL_INFO's `arch` of a 64-bit call.
+const AUDIT_ARCH_X86_64: u32 = 0xc000_003e;
+
+/// The blocked mask `tid`, now blocking `mask` and in the syscall-entry stop of an
+/// x86-64 `rt_sigprocmask` that changes it, has once the call has run. `None` at any
+/// other stop, for another call, or one that fails (a sigset size other than 8, a set
+/// that cannot be read, an unknown `how`). The set is read as the call reads it
+/// (`read_as_tracee`): a page the call could not read, such as a `PROT_NONE` one, fails
+/// it with EFAULT and leaves the mask as it is.
+fn mask_after_sigprocmask_entry(tid: i32, mask: u64) -> Option<u64> {
+    let mut info = [0u8; 88];
+    // SAFETY: the kernel writes at most `info.len()` bytes into `info`.
+    let n = unsafe {
+        libc::ptrace(
+            PTRACE_GET_SYSCALL_INFO,
+            tid,
+            info.len() as libc::c_ulong,
+            info.as_mut_ptr() as *mut libc::c_void,
+        )
+    };
+    // `struct ptrace_syscall_info`: op (1: entry), arch, then `entry.nr` at 24 and
+    // `entry.args` from 32.
+    if n < 64 || info[0] != 1 {
+        return None;
+    }
+    let word = |at: usize| {
+        let bytes: [u8; 8] = info[at..at + 8].try_into().expect("8 bytes");
+        u64::from_ne_bytes(bytes)
+    };
+    let arch = u32::from_ne_bytes(info[4..8].try_into().expect("4 bytes"));
+    if arch != AUDIT_ARCH_X86_64 || word(24) != libc::SYS_rt_sigprocmask as u64 {
+        return None;
+    }
+    let (how, set, size) = (word(32), word(40), word(56));
+    if size != 8 || set == 0 {
+        return None;
+    }
+    let set = read_as_tracee(tid, set)?;
+    let after = match how as i32 {
+        libc::SIG_BLOCK => mask | set,
+        libc::SIG_UNBLOCK => mask & !set,
+        libc::SIG_SETMASK => set,
+        _ => return None,
+    };
+    Some(after & !(Signal::SIGKILL.mask_bit() | Signal::SIGSTOP.mask_bit()))
+}
+
+/// The 8 bytes at `addr` in `tid`'s memory, read with `process_vm_readv`, which honours
+/// the page's protection as the tracee's own access does (unlike `PTRACE_PEEKDATA` or
+/// /proc/<tid>/mem, which force it). `None` on any failure or a short read.
+fn read_as_tracee(tid: i32, addr: u64) -> Option<u64> {
+    let mut word = [0u8; 8];
+    let local = libc::iovec {
+        iov_base: word.as_mut_ptr() as *mut libc::c_void,
+        iov_len: word.len(),
+    };
+    let remote = libc::iovec {
+        iov_base: addr as *mut libc::c_void,
+        iov_len: word.len(),
+    };
+    // SAFETY: `local` describes `word`, valid for 8 bytes; the kernel checks `remote`.
+    let n = unsafe { libc::process_vm_readv(tid, &local, 1, &remote, 1, 0) };
+    (n == word.len() as isize).then(|| u64::from_ne_bytes(word))
 }
 
 /// `PTRACE_PEEKSIGINFO` (Linux 3.10) and its flag for the process-wide queue.
