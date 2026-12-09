@@ -89,6 +89,7 @@ pub(crate) use self::attach_stop::ATTACH_STOP_LIMIT_FOR;
 use self::attach_stop::*;
 pub use self::breakpoints::symbolic_spec;
 use self::breakpoints::*;
+pub(crate) use self::file_image::is_mapped_file;
 #[cfg(test)]
 pub(crate) use self::file_image::{BEFORE_IMAGE_OPEN, FILE_IMAGE_PARSES};
 use self::force_return::*;
