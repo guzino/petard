@@ -106,7 +106,7 @@ Four of eight planned bugs were investigated with Petard (write-ups in [investig
 |---|---|---|
 | `continue` on a parent blocked in `waitpid` on a stopped traced child never returns; MCP `stop` waits behind it (142 s), new connections cannot `initialize`; only shell `kill -STOP` recovers | B-27, B-24 | investigation logs |
 | A software breakpoint inside an instruction is accepted silently; the target dies with SIGBUS/SIGSEGV with no hint | B-36 | `set_breakpoint fold_simplify_nummuldiv_negneg+0x8` |
-| `type_layout` / `frame_locals` follow only same-unit type refs (`UnitRef`); Go's `DW_FORM_ref_addr` gives `?` types and `void *` | B-24 | `crates/control/src/symbols.rs:870-873`; `resolve_ref` at `:984` already handles it |
+| `type_layout` / `frame_locals` followed only same-unit type refs (`UnitRef`); Go's `DW_FORM_ref_addr` gave `?` types and `void *` | B-24 | fixed (#368, #632, #442): every type walker follows `DW_FORM_ref_addr` through `resolve_ref` in `crates/control/src/symbols.rs`; `type_layout runtime.g` reads `goid` 1 and a Go pointer parameter is `main.Point *`; tests `type_layout_follows_ref_addr_types_across_units`, `go_type_layout_and_frame_locals_follow_cross_unit_types` |
 | Compressed DWARF fails with "unexpected end of input"; `lookup_symbol file:line` returns empty with no reason | B-24 | C-BIN-02 |
 | `backtrace` and `frame_locals` disagree on a caller frame's line | B-13, B-24 | lvm.c:342 vs 343; main.go:25 vs 26 |
 | `type_layout` shows a `volatile unsigned int` member as `?` | B-27 | `RAND_DRBG.reseed_prop_counter` |
