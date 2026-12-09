@@ -10,8 +10,31 @@
 
 #[cfg(test)]
 use std::collections::BTreeMap;
+use std::ffi::OsString;
+use std::sync::OnceLock;
 #[cfg(test)]
 use std::sync::{Arc, Mutex, PoisonError};
+
+/// The secrets [`seal_process_secrets`] took out of the process environment (#772).
+static SEALED: OnceLock<Vec<(String, String)>> = OnceLock::new();
+
+/// Take every secret-named variable out of petard-host's environment, keeping the values
+/// for [`EnvSource::var`], so no child (terminal, build, test, run_binary, git) inherits
+/// one. Call it first thing in `main`. Returns how many it took.
+pub(crate) fn seal_process_secrets() -> usize {
+    let taken = crate::sandbox_env::take_secrets_from_own_env();
+    let count = taken.len();
+    let _ = SEALED.set(taken);
+    count
+}
+
+fn sealed(key: &str) -> Option<String> {
+    SEALED
+        .get()?
+        .iter()
+        .find(|(name, _)| name == key)
+        .map(|(_, value)| value.clone())
+}
 
 #[cfg(test)]
 type Overlay = Arc<Mutex<BTreeMap<String, Option<String>>>>;
@@ -29,7 +52,8 @@ impl EnvSource {
         Self::default()
     }
 
-    /// Like `std::env::var(key).ok()`.
+    /// Like `std::env::var(key).ok()`, and also sees the secrets
+    /// [`seal_process_secrets`] took out of the process environment.
     pub(crate) fn var(&self, key: &str) -> Option<String> {
         #[cfg(test)]
         if let Some(overlay) = &self.overlay {
@@ -38,22 +62,27 @@ impl EnvSource {
                 return value.clone();
             }
         }
-        std::env::var(key).ok()
+        std::env::var(key).ok().or_else(|| sealed(key))
     }
 
-    /// Makes a child see this environment as if it had inherited it. A no-op for
-    /// `process()`, whose values the child inherits already.
-    pub(crate) fn apply_to(&self, _cmd: &mut tokio::process::Command) {
+    /// Every variable a child would inherit from this environment: the process
+    /// environment, with a test overlay applied. Sealed secrets are not in it.
+    pub(crate) fn vars(&self) -> Vec<(OsString, OsString)> {
+        #[allow(unused_mut)]
+        let mut vars: Vec<(OsString, OsString)> = std::env::vars_os().collect();
         #[cfg(test)]
         if let Some(overlay) = &self.overlay {
             let map = overlay.lock().unwrap_or_else(PoisonError::into_inner);
-            for (key, value) in map.iter() {
-                match value {
-                    Some(value) => _cmd.env(key, value),
-                    None => _cmd.env_remove(key),
-                };
-            }
+            vars.retain(|(name, _)| {
+                name.to_str()
+                    .is_none_or(|name| !map.keys().any(|key| key.eq_ignore_ascii_case(name)))
+            });
+            vars.extend(
+                map.iter()
+                    .filter_map(|(k, v)| v.as_ref().map(|v| (k.into(), v.into()))),
+            );
         }
+        vars
     }
 }
 

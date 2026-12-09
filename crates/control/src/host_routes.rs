@@ -49,10 +49,6 @@ impl HostRoutes {
         }
     }
 
-    pub fn from_env(gate: Arc<InterruptGate>) -> Self {
-        Self::new(gate, std::env::var("PETARD_HOST_TOKEN").ok())
-    }
-
     /// `on` when `PETARD_HOST_TOKEN` is set, so callers must present it.
     pub fn guard_label(&self) -> &'static str {
         if self.token.is_some() {

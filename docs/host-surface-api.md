@@ -5,7 +5,7 @@
 **Network exposure (SEC-0).** Both compose files publish MCP `:7400` and surface `:7410` on `127.0.0.1` only (`127.0.0.1:7400:7400`, `127.0.0.1:7410:7410`), so other machines on the LAN cannot reach them. Inside the container both still listen on `0.0.0.0` so Docker port forwarding works. Any local process on the Docker host can still call them:
 
 - **MCP `:7400` is outside the host Mutation Gate.** It is unauthenticated JSON-RPC. A client that connects to it directly bypasses host run control (step modes, gate pauses, Stop). Only `petard-host` should connect to it.
-- **Surface `:7410` routes are open to local callers**, except the host-only routes guarded by `PETARD_HOST_TOKEN` ([Bottom bar run control](#bottom-bar-run-control-surface-7410)). The desktop app holds no host token, so human routes such as `GET/POST /api/constraints` and read-only routes stay unguarded on purpose.
+- **Surface `:7410` routes are open to local callers**, except the host-only routes guarded by `PETARD_HOST_TOKEN` ([Bottom bar run control](#bottom-bar-run-control-surface-7410)). The desktop app holds no host token, so human routes such as `GET/POST /api/constraints` and read-only routes stay unguarded on purpose. "Local callers" includes the agent's own `terminal` commands inside the container: the human-only routes (approve, reject, constraint retirement, snapshot restore, Commit / Create PR) are reachable from the sandbox today. Agent commands no longer see the host token or model keys (#772); the open human-only routes are the remaining gap, see [isolation.md](isolation.md#secrets-and-the-agents-shell-772).
 - A unified human-session token for human-mutating routes, and MCP auth on `:7400`, are deferred to Memory tab phase M5.
 
 **Base URLs**

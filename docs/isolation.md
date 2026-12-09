@@ -41,6 +41,22 @@ Inside the container both still listen on `0.0.0.0`, which Docker port forwardin
 
 To reach the stack from another machine, tunnel to loopback (for example `ssh -L 7410:127.0.0.1:7410`) rather than publishing on `0.0.0.0`.
 
+## Secrets and the agent's shell (#772)
+
+petard-control, petard-host, the agent's `terminal` commands, `continue` triggers and every target run in one container, as one uid (`petard`). The container is given the host token (`PETARD_HOST_TOKEN`), the model API keys (`PETARD_MODEL_API_KEY`, `OPENAI_API_KEY`, `XAI_API_KEY`, `OPENROUTER_API_KEY`, `GEMINI_API_KEY`, `GOOGLE_API_KEY`) and possibly GitHub credentials. What keeps them from the agent:
+
+- **Agent commands get an allowlisted environment.** `terminal` commands and `continue` triggers start from an empty environment plus one shared policy (`crates/control/src/sandbox_env.rs`, compiled into both daemons): `PATH`, `HOME`, `USER`, `SHELL`, `TERM`, `LANG`/`LC_*`, the temp dirs, the C/C++ toolchain and `pkg-config` variables, `CARGO_*`, `RUST*`, `RUSTUP_*`, the Go, Node, Python and Java variables, proxies, CA bundles and sanitizer options. A secret-named variable is dropped even when allowlisted (`CARGO_REGISTRY_TOKEN`): `*_TOKEN`, `*_KEY`, `*_SECRET`, `*_PASSWORD`, `*_PASS`, `*_PASSWD`, `*_CREDENTIALS`, `*_AUTHTOKEN`, and the variables above by name. Petard's own configuration (`PETARD_*`) is not passed either. A variable a build needs that is not on the list has to be set in the command itself (`FOO=1 make`).
+- **The daemons drop secrets from their own environment at startup.** Each reads what it needs (petard-control the host token; petard-host the host token, model keys and GitHub credentials) and removes every secret-named variable from its environment before it starts anything, so `run_binary`, the build and test tools, a debugger `launch`, git and MCP servers inherit none either.
+- **The daemons are non-dumpable.** Removing a variable does not change `/proc/<pid>/environ`, which shows the environment the process started with, and any process of the same uid can read that file and `/proc/<pid>/mem`. Both daemons call `prctl(PR_SET_DUMPABLE, 0)` first thing, so those files become root-owned and a same-uid `ptrace` is refused. Their children are dumpable again after `execve`, so the debugger still traces its targets.
+
+**Remaining gap: the human-only routes are reachable from the sandbox.** Approve and reject (`POST /api/review/approve`, `/api/review/reject`), constraint retirement (`DELETE /api/constraints/:id`), snapshot restore (`POST /api/snapshots/:id/restore`) and Commit / Commit and Create PR (`POST /api/projects/:id/github/commit|pr`, and the same routes on petard-host's `:7420`) carry no credential at all: `PETARD_HOST_TOKEN` guards only the host-only run-control and event routes, and the desktop app holds no token. The surface listens inside the same network namespace as the agent's shell, so `curl -X POST http://127.0.0.1:7410/api/review/approve` from a `terminal` command reaches it. Hiding the host token does not close this. Options, each needing an owner decision:
+
+1. **A human-session credential the sandbox never sees**: minted outside the container (by the desktop app or the compose launcher), given to petard-control at startup and then sealed as above, presented by the desktop app on every human-only route. Needs the desktop app to obtain and store it.
+2. **A separate uid for agent commands**: run `terminal`, triggers and targets as a second user, so that user cannot read the daemons' memory even without `PR_SET_DUMPABLE`, and bind the human-only listener where that user cannot connect (for example a Unix socket owned by the daemon's uid, forwarded by the published port). Needs `CAP_SETUID`/`CAP_SETGID` for the daemon, or a setuid helper, which the current `cap_drop: ALL` and `no-new-privileges` rule out.
+3. **Peer-address checks** (refuse human-only routes from the container's own addresses) are not sound: Docker Desktop's `host.docker.internal` forwards to the host's loopback, so a sandbox connection can come back through the published port.
+
+`hidepid` on `/proc` is not available: the container cannot mount, and `/proc` is the runtime's.
+
 ## Firecracker (or equivalent)
 
 Full Firecracker needs:

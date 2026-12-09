@@ -572,8 +572,9 @@ pub async fn fetch_memory_preview(
 pub const HOST_TOKEN_HEADER: &str = "X-Petard-Host-Token";
 
 pub fn host_token_from_env() -> Option<String> {
-    std::env::var("PETARD_HOST_TOKEN")
-        .ok()
+    // Sealed out of the process environment at startup (#772); EnvSource still has it.
+    crate::env_source::EnvSource::process()
+        .var("PETARD_HOST_TOKEN")
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty())
 }

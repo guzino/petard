@@ -736,7 +736,7 @@ async fn ledger_captures_before_after_patch_uniqueness_guards_and_post_exit_ops(
     let surface_state = Arc::clone(&state);
     let surface_bus = Arc::clone(&bus);
     let surface_memory = Arc::clone(&memory);
-    let surface_host = Arc::new(HostRoutes::from_env(gate.clone()));
+    let surface_host = Arc::new(HostRoutes::new(gate.clone(), None));
     let http_addr = http.clone();
     tokio::spawn(async move {
         let _ = crate::surface::serve_surface(
