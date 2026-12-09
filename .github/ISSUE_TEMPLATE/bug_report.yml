@@ -1,0 +1,79 @@
+name: Bug report
+description: Something in Petard does not work as documented.
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for the report. For a security vulnerability, do not use this form: report it privately as described in SECURITY.md.
+        Redact API keys, tokens and `.env` values from anything you paste.
+  - type: input
+    id: version
+    attributes:
+      label: Petard version or commit
+      description: Release tag, or the output of `git rev-parse --short HEAD`.
+      placeholder: "v0.x.y or 78de50c"
+    validations:
+      required: true
+  - type: input
+    id: os
+    attributes:
+      label: OS
+      description: Where the desktop app and Docker run.
+      placeholder: "Windows 11 + Docker Desktop 4.x, Ubuntu 24.04 + Docker Engine, ..."
+    validations:
+      required: true
+  - type: dropdown
+    id: sandbox
+    attributes:
+      label: Sandbox backend
+      description: See docs/isolation.md.
+      options:
+        - docker (default compose)
+        - strong-docker
+        - firecracker
+        - not running a sandbox (desktop app only)
+        - other / not sure
+    validations:
+      required: true
+  - type: dropdown
+    id: area
+    attributes:
+      label: Area
+      options:
+        - Desktop app (Agents, Memory, IR Graph, Console, Human Review)
+        - Debugger / MCP tools (petard-control)
+        - Host / model tool loop (petard-host)
+        - Review, constraints, snapshots, Commit / Create PR
+        - Build, Docker, CI
+        - Docs
+        - Other
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to reproduce
+      description: Commands, the target program if it is small, and what you clicked or sent.
+      placeholder: |
+        1. docker compose up --build
+        2. cargo run -p petard-ui --release
+        3. ...
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: Expected behavior
+    validations:
+      required: true
+  - type: textarea
+    id: actual
+    attributes:
+      label: Actual behavior
+    validations:
+      required: true
+  - type: textarea
+    id: logs
+    attributes:
+      label: Logs and screenshots
+      description: Container logs (`docker compose logs`), Console output, HTTP responses, screenshots. Longer logs as a gist.
+      render: text

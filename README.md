@@ -190,6 +190,8 @@ python examples/smoke_toolchain_c.py
 - CI (GitHub Actions): [docs/ci.md](docs/ci.md)
 - Native UI releases: [docs/rust-ui-migration.md](docs/rust-ui-migration.md)
 - Review directory layout: [review/README.md](review/README.md)
+- Reporting a vulnerability: [SECURITY.md](SECURITY.md)
+- Contributing and conduct: [CONTRIBUTING.md](CONTRIBUTING.md), [CODE_OF_CONDUCT.md](CODE_OF_CONDUCT.md)
 
 ## Platform notes
 
