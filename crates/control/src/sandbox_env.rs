@@ -109,6 +109,7 @@ const ALLOWED: &[&str] = &[
     "NODE_PATH",
     "NODE_OPTIONS",
     "PIP_CACHE_DIR",
+    "PIP_FIND_LINKS",
     "PYTHONPATH",
     "VIRTUAL_ENV",
     "JAVA_HOME",
@@ -276,21 +277,31 @@ pub fn is_secret(name: &str) -> bool {
         || SECRET_SUFFIXES.iter().any(|suffix| upper.ends_with(suffix))
 }
 
+/// The separators the userinfo rules split on: space, `\t`, `\n`, `\r`, `\v` and `\f`
+/// only. `scripts/entrypoint.sh` uses this exact set (not `[[:space:]]` or
+/// `char::is_whitespace`, which depend on the locale or count Unicode spaces), so the two
+/// sides agree byte for byte; a no-break or ideographic space is not a separator.
+fn is_ascii_space(c: char) -> bool {
+    matches!(c, ' ' | '\t' | '\n' | '\r' | '\x0B' | '\x0C')
+}
+
 /// True when `value` holds a URL with userinfo (`scheme://user:password@host`), the way a
 /// proxy or index URL carries a password. An agent command never gets such a value.
 ///
 /// An authority starts after a `//` that begins the value, follows a scheme's `:`, or
-/// follows a separator (whitespace, `,`, `;`, `|`, `=`), so the scheme-relative
-/// `//user:pw@host` counts too; a `//` inside a path does not.
+/// follows a separator (space, `\t`, `\n`, `\r`, `\v`, `\f`, `,`, `;`, `|`, `=`), so the
+/// scheme-relative `//user:pw@host` counts too; a `//` inside a path, or after a quote or
+/// bracket (`"//u:p@h"`, `[//u:p@h]`), does not. The authority ends at `/`, `?`, `#` or a
+/// separator space.
 pub fn has_url_userinfo(value: &str) -> bool {
     value.match_indices("//").any(|(at, _)| {
         let starts_authority = value[..at]
             .chars()
             .next_back()
-            .is_none_or(|c| c.is_whitespace() || matches!(c, ':' | ',' | ';' | '|' | '='));
+            .is_none_or(|c| is_ascii_space(c) || matches!(c, ':' | ',' | ';' | '|' | '='));
         starts_authority
             && value[at + 2..]
-                .split(|c: char| c == '/' || c == '?' || c == '#' || c.is_whitespace())
+                .split(|c: char| c == '/' || c == '?' || c == '#' || is_ascii_space(c))
                 .next()
                 .unwrap_or("")
                 .contains('@')
@@ -309,11 +320,12 @@ fn is_proxy_like(name: &str) -> bool {
         )
 }
 
-/// True when the value of variable `name` carries userinfo: a URL with userinfo anywhere
-/// in it ([`has_url_userinfo`], which counts `ssh://git@host` and `//user:pw@host` too),
-/// or, for a `*_PROXY` variable (any case; `ALL_PROXY`, `NO_PROXY` lists included) or Go's
-/// `GOPROXY` / `GONOPROXY` / `GOPRIVATE` / `GONOSUMDB` / `GOSUMDB`, an `@` in the authority
-/// of any comma- or space-separated entry even without a scheme, as curl accepts
+/// True when the value of variable `name` carries userinfo: a URL with userinfo where
+/// [`has_url_userinfo`] finds an authority (it counts `ssh://git@host` and
+/// `//user:pw@host` too), or, for a `*_PROXY` variable (any case; `ALL_PROXY`, `NO_PROXY`
+/// lists included) or Go's `GOPROXY` / `GONOPROXY` / `GOPRIVATE` / `GONOSUMDB` /
+/// `GOSUMDB`, an `@` in the authority of any entry separated by `,`, `|` or a separator
+/// space (space, `\t`, `\n`, `\r`, `\v`, `\f`) even without a scheme, as curl accepts
 /// `user:pw@proxy:3128`. `scripts/entrypoint.sh` applies the same rule.
 pub fn carries_userinfo(name: &str, value: &str) -> bool {
     if has_url_userinfo(value) {
@@ -323,7 +335,7 @@ pub fn carries_userinfo(name: &str, value: &str) -> bool {
         return false;
     }
     value
-        .split(|c: char| c == ',' || c == '|' || c.is_whitespace())
+        .split(|c: char| c == ',' || c == '|' || is_ascii_space(c))
         .any(|item| {
             let item = item.find("://").map_or(item, |at| &item[at + 3..]);
             let item = item.strip_prefix("//").unwrap_or(item);
@@ -617,20 +629,41 @@ mod tests {
             ("DATABASE_URL", "postgres://u:pw@db/app", true),
             ("PETARD_HOST_TOKEN", "x", true),
             ("PIP_INDEX_URL", "https://idx/simple", true),
+            // The separator spaces are exactly ASCII space, \t, \n, \r, \v and \f on
+            // both sides, whatever the locale: \r, \v and \f split entries ...
+            ("HTTPS_PROXY", "http://h/x\ru:p@h", true),
+            ("GOPROXY", "https://h/x\x0Bgu:pw@h", true),
+            ("NO_PROXY", "localhost\x0Cu:p@h", true),
+            ("X", "a\x0C//u:p@h", true),
+            ("X", "a\t//u:p@h", true),
+            // ... while Unicode spaces (no-break, ideographic, NEL, em) do not.
+            ("X", "a\u{00a0}//u:p@h", false),
+            ("X", "a\u{3000}//u:p@h", false),
+            ("X", "a\u{2003}//u:p@h", false),
+            ("HTTP_PROXY", "http://h/x\u{85}u:p@h", false),
+            ("GOPROXY", "https://h/x\u{a0}gu:pw@h", false),
         ];
         for (name, value, expected) in cases {
             let rust = is_secret(name) || carries_userinfo(name, value);
-            let out = std::process::Command::new("bash")
-                .arg("-c")
-                .arg(format!("{function}\nis_secret \"$1\" && echo 1 || echo 0"))
-                .arg("matrix")
-                .arg(name)
-                .env(name, value)
-                .output()
-                .unwrap();
-            let bash = String::from_utf8_lossy(&out.stdout).trim() == "1";
-            assert_eq!(rust, *expected, "rust: {name}={value}");
-            assert_eq!(bash, *expected, "bash: {name}={value} ({:?})", out.stderr);
+            assert_eq!(rust, *expected, "rust: {name}={value:?}");
+            for locale in ["C", "C.UTF-8"] {
+                let out = std::process::Command::new("bash")
+                    .arg("-c")
+                    .arg(format!("{function}\nis_secret \"$1\" && echo 1 || echo 0"))
+                    .arg("matrix")
+                    .arg(name)
+                    .env(name, value)
+                    .env("LC_ALL", locale)
+                    .env("LANG", locale)
+                    .output()
+                    .unwrap();
+                let bash = String::from_utf8_lossy(&out.stdout).trim() == "1";
+                assert_eq!(
+                    bash, *expected,
+                    "bash ({locale}): {name}={value:?} ({:?})",
+                    out.stderr
+                );
+            }
         }
     }
 

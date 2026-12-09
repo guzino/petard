@@ -15,9 +15,12 @@ set -uo pipefail
 BIN="${PETARD_BIN_DIR:-/usr/local/bin}"
 
 # Same rule as crates/control/src/sandbox_env.rs `is_secret` (secret names and the
-# credential carriers) and `carries_userinfo` (a URL with userinfo anywhere in the value,
-# or, for a *_PROXY variable, an `@` in any entry even without a scheme), none of which
-# the supervisor needs.
+# credential carriers) and `carries_userinfo` (a `//` authority with userinfo at the start
+# of the value or after `:`, `,`, `;`, `|`, `=` or a separator space; and, for a *_PROXY
+# variable or Go's GOPROXY, GONOPROXY, GOPRIVATE, GONOSUMDB and GOSUMDB, an `@` in any
+# entry even without a scheme), none of which the supervisor needs. The separator spaces
+# are exactly space, \t, \n, \r, \v and \f, spelled out rather than [[:space:]] so the
+# result does not depend on the locale and matches the Rust side.
 is_secret() {
   case "${1^^}" in
     *_TOKEN | *_KEY | *_SECRET | *_PASSWORD | *_PASSWD | *_PASS | *_CREDENTIALS | *_AUTHTOKEN | *:_AUTH | NPM_CONFIG__AUTH) return 0 ;;
@@ -25,10 +28,11 @@ is_secret() {
     SCCACHE_REDIS | SCCACHE_REDIS_ENDPOINT | SCCACHE_REDIS_CLUSTER_ENDPOINTS | SCCACHE_MEMCACHED | SCCACHE_MEMCACHED_ENDPOINT) return 0 ;;
     SCCACHE_AZURE_CONNECTION_STRING | SCCACHE_WEBDAV_ENDPOINT | SCCACHE_GCS_CREDENTIALS_URL | CCACHE_REMOTE_STORAGE | CCACHE_SECONDARY_STORAGE) return 0 ;;
   esac
-  local value="${!1-}" userinfo='(^|[[:space:],;|=:])//[^/?#[:space:]]*@' authority='^[^/?#]*@' item items
+  local value="${!1-}" ws=$' \t\n\r\v\f' authority='^[^/?#]*@' userinfo item items
+  userinfo="(^|[${ws},;|=:])//[^/?#${ws}]*@"
   [[ "${value}" =~ ${userinfo} ]] && return 0
   if [[ "${1^^}" == *_PROXY || "${1^^}" =~ ^(GOPROXY|GONOPROXY|GOPRIVATE|GONOSUMDB|GOSUMDB)$ ]]; then
-    IFS=$', |\t\n' read -r -d '' -a items <<<"${value}" || true
+    IFS=$', |\t\n\r\v\f' read -r -d '' -a items <<<"${value}" || true
     for item in "${items[@]}"; do
       item="${item#*://}"
       item="${item#//}"
