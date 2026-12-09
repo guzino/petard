@@ -1344,6 +1344,16 @@ fn unfinished_step_off(r: &Value) -> bool {
 /// The thread-directed 200 us SIGTRAP timer of `ENTRY_PUSH_STORM_FIXTURE`, a handler
 /// counting, around `body`, which calls a function with a breakpoint on its entry five
 /// times. Exits 42 when all five calls returned.
+///
+/// The storm is bounded (#742, as #725 and #732 bounded their ITIMER_REAL storms): it is
+/// armed again before each `body`, and after `STORM_TRAPS` SIGTRAPs the handler holds
+/// it off for `STORM_GAP_NS`, then the next burst starts. Unbounded, a period shorter
+/// than the tracer's round trip for one pass-through SIGTRAP (on one CPU) starves the
+/// program: the next SIGTRAP is pending again when the handler returns, and `body` never
+/// runs. A burst rather than a one-off bound per call keeps SIGTRAPs coming through each
+/// whole call of the function, a second one in the same `body` (`k`'s sibling call)
+/// included, and the timer is never off, so a thread stopped at a hit always has a
+/// SIGTRAP pending within a gap. `c_trap` counts every SIGTRAP the handler took.
 fn loop_head_storm_fixture(prelude: &str, body: &str) -> String {
     format!(
         r#"#define _GNU_SOURCE
@@ -1355,9 +1365,30 @@ fn loop_head_storm_fixture(prelude: &str, body: &str) -> String {
 #ifndef sigev_notify_thread_id
 #define sigev_notify_thread_id _sigev_un._tid
 #endif
-volatile unsigned long c_trap, calls;
+volatile unsigned long c_trap, calls, trap_left;
+static int storm_id;
+#define STORM_TRAPS 4
+#define STORM_GAP_NS 250000
 {prelude}
-static void on_trap(int s, siginfo_t *si, void *u) {{ (void)s; (void)si; (void)u; c_trap++; }}
+static int storm_after(long first_ns) {{
+    struct itimerspec its;
+    memset(&its, 0, sizeof its);
+    its.it_value.tv_nsec = first_ns;
+    its.it_interval.tv_nsec = 200000;
+    return (int)syscall(SYS_timer_settime, storm_id, 0, &its, NULL);
+}}
+static void on_trap(int s, siginfo_t *si, void *u) {{
+    (void)s; (void)si; (void)u;
+    c_trap++;
+    if (trap_left && !--trap_left) {{
+        trap_left = STORM_TRAPS;
+        storm_after(STORM_GAP_NS);
+    }}
+}}
+static int storm(void) {{
+    trap_left = STORM_TRAPS;
+    return storm_after(200000);
+}}
 int main(void) {{
     struct sigaction sa;
     memset(&sa, 0, sizeof sa);
@@ -1369,15 +1400,12 @@ int main(void) {{
     sev.sigev_notify = SIGEV_THREAD_ID;
     sev.sigev_signo = SIGTRAP;
     sev.sigev_notify_thread_id = syscall(SYS_gettid);
-    int id;
-    if (syscall(SYS_timer_create, CLOCK_MONOTONIC, &sev, &id)) return 8;
-    struct itimerspec its;
-    memset(&its, 0, sizeof its);
-    its.it_value.tv_nsec = 200000;
-    its.it_interval.tv_nsec = 200000;
-    if (syscall(SYS_timer_settime, id, 0, &its, NULL)) return 9;
-    for (int i = 0; i < 5; i++) {{ {body} }}
-    syscall(SYS_timer_delete, id);
+    if (syscall(SYS_timer_create, CLOCK_MONOTONIC, &sev, &storm_id)) return 8;
+    for (int i = 0; i < 5; i++) {{
+        if (storm()) return 9;
+        {body}
+    }}
+    syscall(SYS_timer_delete, storm_id);
     return calls == 5 ? 42 : 43;
 }}
 "#
@@ -1706,9 +1734,10 @@ async fn a_step_off_a_storm_outlasts_never_reports_the_entry_twice() {
     } = run;
     // `k` calls `f` twice: directly, then through the sibling call.
     let entries = 2 * read_u64_at(&run.state, "calls").await;
+    let traps = read_u64_at(&run.state, "c_trap").await;
     eprintln!(
         "unfinished step-off: {hits} hits, {entries} entries, {unfinished} unfinished \
-         step-offs, {ambiguous} ambiguous stops"
+         step-offs, {ambiguous} ambiguous stops, {traps} storm SIGTRAPs handled"
     );
     assert_eq!(hits, entries, "{unfinished} unfinished step-offs: {stop}");
     assert_eq!(entries, 10, "{stop}");
@@ -2242,17 +2271,24 @@ async fn loop_head_storm_resolving(
     entries_per_call: u64,
 ) {
     let source = loop_head_storm_fixture(prelude, body);
-    storm_to_exit(name, func, &source, resolve_entry_hits, entries_per_call).await;
+    let past_push = storm_to_exit(name, func, &source, resolve_entry_hits, entries_per_call).await;
+    // The bounded storm still met `func` past its entry push (#742): the stops these
+    // tests are about ran.
+    assert!(
+        past_push > 0,
+        "{name}: no ambiguous stop past the entry push"
+    );
 }
 
-/// `loop_head_storm_resolving` for a whole fixture, `source`, that exits 42.
+/// `loop_head_storm_resolving` for a whole fixture, `source`, that exits 42. Returns how
+/// many ambiguous stops were past `func`'s entry push (rsp 0 mod 16).
 async fn storm_to_exit(
     name: &str,
     func: &str,
     source: &str,
     resolve_entry_hits: bool,
     entries_per_call: u64,
-) {
+) -> u64 {
     let (state, _root) =
         pthread_state(&format!("debug-674-loop-head-{name}"), "t674", source).await;
     tool(&state, "launch", json!({ "binary": "t674" })).await;
@@ -2265,6 +2301,7 @@ async fn storm_to_exit(
     .await;
     let bp = tool(&state, "set_breakpoint", json!({ "addr": func })).await;
     let (mut hits, mut ambiguous, mut resolved, mut other) = (0, 0, 0, Vec::new());
+    let mut past_push = 0u64;
     let mut stop = Value::Null;
     let mut args = json!({ "timeout_ms": 30000 });
     for _ in 0..20000 {
@@ -2288,6 +2325,9 @@ async fn storm_to_exit(
             ambiguous += 1;
             let regs = tool(&state, "get_regs", json!({})).await;
             let (rip, rsp) = (regs["regs"]["rip"].as_u64(), regs["regs"]["rsp"].as_u64());
+            if rsp.is_some_and(|sp| sp % 16 == 0) {
+                past_push += 1;
+            }
             if resolve_entry_hits && rsp.is_some_and(|sp| sp % 16 == 8) {
                 let site = rip.expect("rip") - 1;
                 tool(&state, "set_regs", json!({ "regs": { "rip": site } })).await;
@@ -2300,9 +2340,11 @@ async fn storm_to_exit(
     }
     // Every fixture here exits 42 only once `calls` is 5.
     let entries = entries_per_call * read_u64_at(&state, "calls").await;
+    let traps = read_u64_at(&state, "c_trap").await;
     eprintln!(
         "{name}: {hits} hits, {entries} entries, {ambiguous} ambiguous stops ({resolved} \
-         resolved as hits), entry {dis}"
+         resolved as hits, {past_push} past the entry push), {traps} storm SIGTRAPs \
+         handled, entry {dis}"
     );
     assert!(other.is_empty(), "{name}: {other:?}");
     assert_eq!(stop["stop_reason"]["exit_code"], 42, "{name}: {stop}");
@@ -2311,6 +2353,7 @@ async fn storm_to_exit(
         hits, entries,
         "{name}: {hits} hits, {entries} entries, {ambiguous} ambiguous: {stop}"
     );
+    past_push
 }
 
 /// `pthread_create` (glibc blocks every signal around its `clone`, then restores the
