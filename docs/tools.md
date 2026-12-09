@@ -511,7 +511,7 @@ A thread stopped in user space (spinning, on a breakpoint) has `orig_rax` = -1, 
 
 ## apply_constraint / record_test / record_trace / snapshot_sandbox
 
-Agent-authored constraints (`author = "agent"`) and evidence. `record_test` stamps the result with the current revision and tree hash, so Human Review can mark it stale on later revisions. Human constraints are added and retired over HTTP only.
+Agent-authored constraints (`author = "agent"`) and evidence. `record_test` stamps the result with the current revision and tree hash, so Human Review can mark it stale on later revisions. Human constraints are added and retired over HTTP only, and `apply_constraint` refuses a key that names one: the agent cannot rewrite, re-author or reactivate a person's constraint.
 
 `apply_constraint` also takes an optional `memory` block that guards an address range in a live target:
 
@@ -528,4 +528,4 @@ Memory guards are **advisory**: they are recorded in the IR, listed by `list_mem
 
 ## list_snapshots / restore_snapshot
 
-`snapshot_sandbox` archives the IR and the project tree. `restore_snapshot` restores the IR only: it never writes files on disk and never revives a live debuggee, and it refuses while a target is attached (`detach` or `reset` first). With multi-agent on, only the coordinator gets it. Restoring the workspace from a snapshot is the human-only HTTP route `POST /api/snapshots/:id/restore` ([host-surface-api.md](host-surface-api.md)).
+`snapshot_sandbox` archives the IR and the project tree. `restore_snapshot` restores the IR only: it never writes files on disk and never revives a live debuggee, and it refuses while a target is attached (`detach` or `reset` first). Every human-authored constraint in the IR before the restore is kept as it was (added, retired or unchanged since the snapshot), and one the snapshot holds that is gone from the IR is not revived; the result reports `human_constraints_kept`. With multi-agent on, only the coordinator gets it. Restoring the workspace from a snapshot is the human-only HTTP route `POST /api/snapshots/:id/restore` ([host-surface-api.md](host-surface-api.md)).

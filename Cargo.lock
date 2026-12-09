@@ -2864,6 +2864,7 @@ dependencies = [
  "libc",
  "nix",
  "object",
+ "ring",
  "rustc-demangle",
  "ruzstd",
  "serde",
@@ -2908,12 +2909,14 @@ dependencies = [
  "raw-window-handle",
  "resvg",
  "rfd",
+ "ring",
  "serde",
  "serde_json",
  "tungstenite",
  "ureq",
  "wgpu",
  "windows-sys 0.59.0",
+ "zeroize",
  "zip",
 ]
 

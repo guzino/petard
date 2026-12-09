@@ -17,6 +17,7 @@ services:
       PETARD_SANDBOX: strong-docker
       RUST_LOG: petard_control=info
       PETARD_HOST_TOKEN: ${PETARD_HOST_TOKEN:-}
+      PETARD_HUMAN_PUBKEY: ${PETARD_HUMAN_PUBKEY:-}
       # Go builds stay offline: vendored or already-cached modules only.
       GOPROXY: "off"
     tmpfs:

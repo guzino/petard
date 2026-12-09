@@ -36,6 +36,10 @@ image = { version = "0.25", default-features = false, features = ["png"] }
 # CommonMark + GFM parser for the Facts Markdown preview (rendering is our own).
 pulldown-cmark = { version = "0.12.2", default-features = false }
 resvg = "0.45"
+# Signs human-only requests with the desktop app's Ed25519 key (#778). Already in the
+# tree through rustls; petard-control and petard-host verify with the same crate.
+ring = "=0.17.14"
+zeroize = "1.9"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 tungstenite = { version = "0.26", default-features = false, features = ["handshake"] }

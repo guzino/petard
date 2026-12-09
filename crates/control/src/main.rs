@@ -14,6 +14,11 @@ mod disasm;
 mod eval;
 mod events;
 mod host_routes;
+#[cfg(test)]
+mod human_routes_tests;
+// Shared with petard-host and petard-ui (`#[path]`); only tests sign here.
+#[cfg_attr(not(test), allow(dead_code))]
+mod human_sig;
 mod ir;
 mod launch_env;
 mod mcp;
@@ -117,9 +122,12 @@ async fn main() -> Result<()> {
     let memory = app.session.memory_view();
     memory.set_sandbox_backend(&backend);
     let bus = Arc::new(app.events.clone());
-    let host_routes = Arc::new(host_routes::HostRoutes::from_env(
-        app.session.interrupt_gate(),
-    ));
+    // Human-only routes check the desktop app's signature against this key (#778).
+    let human_key = std::env::var(human_sig::PUBKEY_ENV).ok();
+    let host_routes = Arc::new(
+        host_routes::HostRoutes::from_env(app.session.interrupt_gate())
+            .with_human_key(human_key.as_deref()),
+    );
     let state = Arc::new(Mutex::new(app));
     tracing::info!(
         workspace = %cli.workspace.display(),
