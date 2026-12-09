@@ -161,10 +161,11 @@ impl DebugSession {
         let (resolved, _, members) =
             crate::symbols::type_layout_live(&path, type_name, depth, Some(&read))?;
         let m = member_named(&members, field, &resolved)?;
-        // A member of a virtual base, or the base itself: placed through the vtable.
+        // A member of a virtual base, or the base itself: placed through the vtable. The
+        // member's own name, since `field` may spell template arguments otherwise.
         let in_virtual = members.iter().any(|b| {
             b.base == Some(crate::symbols::BaseKind::Virtual)
-                && (field == b.name || field.starts_with(&format!("{}.", b.name)))
+                && (m.name == b.name || m.name.starts_with(&format!("{}.", b.name)))
         });
         if m.bit_size.is_some() {
             bail!("`{field}` is a bitfield; write its containing bytes with data instead");
@@ -404,13 +405,13 @@ fn vtable_facts(
         // Built: the base whose constructor runs, which the RTTI names, `inside` bytes
         // into the complete object.
         let (built, complete, inside) = construction_vtable(mangled, demangled)?;
-        if first != Some(built.as_str()) {
+        if first != Some(crate::symbols::canonical_type_name(&built).as_str()) {
             return None;
         }
-        Some((complete, inside))
+        Some((crate::symbols::canonical_type_name(&complete), inside))
     } else {
         let own = demangled.strip_prefix("vtable for ")?;
-        (first == Some(own)).then_some(())?;
+        (first == Some(crate::symbols::canonical_type_name(own).as_str())).then_some(())?;
         None
     };
     Some(crate::symbols::VtableFacts {
@@ -469,7 +470,11 @@ fn rtti_subobjects(
             && l.module == module
             && l.mangled.as_deref().is_some_and(|m| m.starts_with("_ZTI"));
         ok.then_some(())?;
-        Some(l.symbol?.strip_prefix("typeinfo for ")?.to_string())
+        let class = l.symbol?;
+        // Matched against DWARF names, which spell template arguments their own way.
+        Some(crate::symbols::canonical_type_name(
+            class.strip_prefix("typeinfo for ")?,
+        ))
     };
     // The vptr of the subobject `at` bytes into the object, when it is a genuine address
     // point of that subobject in the group.
@@ -681,9 +686,17 @@ impl NameFilter {
         Self { entries, paths }
     }
 
-    /// `name` is `entry`; for a member path, also when its last component is.
+    /// `name` is `entry`; for a member path, also when its last component is. Template
+    /// arguments may be spelled either way (#718): `Box<long, 3>.x` is `Box<long int,
+    /// 3>.x`.
     pub(super) fn same(name: &str, entry: &str, paths: bool) -> bool {
-        name == entry || (paths && name.rsplit('.').next() == Some(entry))
+        use crate::symbols::same_type_spelling;
+        same_type_spelling(name, entry)
+            || (paths
+                && name
+                    .rsplit('.')
+                    .next()
+                    .is_some_and(|l| same_type_spelling(l, entry)))
     }
 
     /// `name` or, for a member path, one of its parent paths is exactly `entry`.
@@ -733,7 +746,10 @@ fn member_named<'m>(
     field: &str,
     resolved: &str,
 ) -> Result<&'m crate::symbols::Member> {
-    let named: Vec<&crate::symbols::Member> = members.iter().filter(|m| m.name == field).collect();
+    let named: Vec<&crate::symbols::Member> = members
+        .iter()
+        .filter(|m| crate::symbols::same_type_spelling(&m.name, field))
+        .collect();
     match named.as_slice() {
         [m] => Ok(m),
         [] => {
