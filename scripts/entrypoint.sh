@@ -25,12 +25,13 @@ is_secret() {
     SCCACHE_REDIS | SCCACHE_REDIS_ENDPOINT | SCCACHE_REDIS_CLUSTER_ENDPOINTS | SCCACHE_MEMCACHED | SCCACHE_MEMCACHED_ENDPOINT) return 0 ;;
     SCCACHE_AZURE_CONNECTION_STRING | SCCACHE_WEBDAV_ENDPOINT | SCCACHE_GCS_CREDENTIALS_URL | CCACHE_REMOTE_STORAGE | CCACHE_SECONDARY_STORAGE) return 0 ;;
   esac
-  local value="${!1-}" userinfo='://[^/?#[:space:]]*@' authority='^[^/?#]*@' item items
+  local value="${!1-}" userinfo='(^|[[:space:],;|=:])//[^/?#[:space:]]*@' authority='^[^/?#]*@' item items
   [[ "${value}" =~ ${userinfo} ]] && return 0
-  if [[ "${1^^}" == *_PROXY ]]; then
-    IFS=$', \t\n' read -r -d '' -a items <<<"${value}" || true
+  if [[ "${1^^}" == *_PROXY || "${1^^}" =~ ^(GOPROXY|GONOPROXY|GOPRIVATE|GONOSUMDB|GOSUMDB)$ ]]; then
+    IFS=$', |\t\n' read -r -d '' -a items <<<"${value}" || true
     for item in "${items[@]}"; do
       item="${item#*://}"
+      item="${item#//}"
       [[ "${item}" =~ ${authority} ]] && return 0
     done
   fi

@@ -278,33 +278,55 @@ pub fn is_secret(name: &str) -> bool {
 
 /// True when `value` holds a URL with userinfo (`scheme://user:password@host`), the way a
 /// proxy or index URL carries a password. An agent command never gets such a value.
+///
+/// An authority starts after a `//` that begins the value, follows a scheme's `:`, or
+/// follows a separator (whitespace, `,`, `;`, `|`, `=`), so the scheme-relative
+/// `//user:pw@host` counts too; a `//` inside a path does not.
 pub fn has_url_userinfo(value: &str) -> bool {
-    value.match_indices("://").any(|(at, sep)| {
-        let rest = &value[at + sep.len()..];
-        let authority = rest
-            .split(|c: char| c == '/' || c == '?' || c == '#' || c.is_whitespace())
-            .next()
-            .unwrap_or("");
-        authority.contains('@')
+    value.match_indices("//").any(|(at, _)| {
+        let starts_authority = value[..at]
+            .chars()
+            .next_back()
+            .is_none_or(|c| c.is_whitespace() || matches!(c, ':' | ',' | ';' | '|' | '='));
+        starts_authority
+            && value[at + 2..]
+                .split(|c: char| c == '/' || c == '?' || c == '#' || c.is_whitespace())
+                .next()
+                .unwrap_or("")
+                .contains('@')
     })
 }
 
+/// Variables that name a proxy or module mirror without a scheme being required: every
+/// `*_PROXY` (any case), and Go's module settings, where `GOPROXY=user:pw@host` is sent
+/// as `https://user:pw@host`.
+fn is_proxy_like(name: &str) -> bool {
+    let upper = name.to_ascii_uppercase();
+    upper.ends_with("_PROXY")
+        || matches!(
+            upper.as_str(),
+            "GOPROXY" | "GONOPROXY" | "GOPRIVATE" | "GONOSUMDB" | "GOSUMDB"
+        )
+}
+
 /// True when the value of variable `name` carries userinfo: a URL with userinfo anywhere
-/// in it ([`has_url_userinfo`], which counts `ssh://git@host` too), or, for a `*_PROXY`
-/// variable (any case; `ALL_PROXY`, `NO_PROXY` lists included), an `@` in the authority
+/// in it ([`has_url_userinfo`], which counts `ssh://git@host` and `//user:pw@host` too),
+/// or, for a `*_PROXY` variable (any case; `ALL_PROXY`, `NO_PROXY` lists included) or Go's
+/// `GOPROXY` / `GONOPROXY` / `GOPRIVATE` / `GONOSUMDB` / `GOSUMDB`, an `@` in the authority
 /// of any comma- or space-separated entry even without a scheme, as curl accepts
 /// `user:pw@proxy:3128`. `scripts/entrypoint.sh` applies the same rule.
 pub fn carries_userinfo(name: &str, value: &str) -> bool {
     if has_url_userinfo(value) {
         return true;
     }
-    if !name.to_ascii_uppercase().ends_with("_PROXY") {
+    if !is_proxy_like(name) {
         return false;
     }
     value
-        .split(|c: char| c == ',' || c.is_whitespace())
+        .split(|c: char| c == ',' || c == '|' || c.is_whitespace())
         .any(|item| {
             let item = item.find("://").map_or(item, |at| &item[at + 3..]);
+            let item = item.strip_prefix("//").unwrap_or(item);
             item.split(['/', '?', '#'])
                 .next()
                 .unwrap_or("")
@@ -555,6 +577,63 @@ mod tests {
         assert!(is_secret("npm_config_//registry.npmjs.org/:_authToken"));
     }
 
+    /// #772: the entrypoint's bash `is_secret` and the Rust rules agree on one matrix of
+    /// names and values, and both catch scheme-less and scheme-relative userinfo.
+    #[cfg(unix)]
+    #[test]
+    fn bash_and_rust_agree_on_secrets_and_userinfo() {
+        use std::path::Path;
+        let script = std::fs::read_to_string(
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../../scripts/entrypoint.sh"),
+        )
+        .unwrap();
+        let start = script
+            .find("is_secret() {")
+            .expect("is_secret in entrypoint.sh");
+        let end = start + script[start..].find("\n}\n").expect("end of is_secret") + 3;
+        let function = &script[start..end];
+        let cases: &[(&str, &str, bool)] = &[
+            ("GOPROXY", "gu:pw@proxy.example", true),
+            ("GOPROXY", "https://proxy.golang.org,direct", false),
+            (
+                "GOPROXY",
+                "https://proxy.example|gu:pw@mirror.example",
+                true,
+            ),
+            ("GONOSUMDB", "gu:pw@corp.example", true),
+            ("GOPRIVATE", "*.corp.example,corp.example/x", false),
+            ("ALL_PROXY", "user:pw@proxy:3128", true),
+            ("npm_config_https_proxy", "user:pw@proxy:3128", true),
+            ("NO_PROXY", "localhost,.internal", false),
+            ("HTTPS_PROXY", "//user:pw@proxy:3128", true),
+            ("MY_URL", "//user:pw@host/x", true),
+            ("MY_URL", "--index=//user:pw@host/simple", true),
+            ("MY_URL", "https://host//path@x", false),
+            ("MY_URL", "https://host/path", false),
+            ("REPO", "ssh://git@github.com/o/r", true),
+            ("REPO", "git@github.com:o/r.git", false),
+            ("GIT_AUTHOR_EMAIL", "a@example.com", false),
+            ("PATH", "/usr/local/bin:/usr/bin", false),
+            ("DATABASE_URL", "postgres://u:pw@db/app", true),
+            ("PETARD_HOST_TOKEN", "x", true),
+            ("PIP_INDEX_URL", "https://idx/simple", true),
+        ];
+        for (name, value, expected) in cases {
+            let rust = is_secret(name) || carries_userinfo(name, value);
+            let out = std::process::Command::new("bash")
+                .arg("-c")
+                .arg(format!("{function}\nis_secret \"$1\" && echo 1 || echo 0"))
+                .arg("matrix")
+                .arg(name)
+                .env(name, value)
+                .output()
+                .unwrap();
+            let bash = String::from_utf8_lossy(&out.stdout).trim() == "1";
+            assert_eq!(rust, *expected, "rust: {name}={value}");
+            assert_eq!(bash, *expected, "bash: {name}={value} ({:?})", out.stderr);
+        }
+    }
+
     /// #772: a process that sealed its environment (as both daemons do at startup) starts
     /// children, `launch`ed targets among them, without secrets or credential carriers.
     /// Runs in a child test process so the test's own environment is never changed.
@@ -597,6 +676,8 @@ mod tests {
             .env("DATABASE_URL", "postgres://u:db-772@db.example/app")
             .env("HTTPS_PROXY", "http://u:proxy-772@proxy.example:3128")
             .env("ALL_PROXY", "user:allproxy-772@proxy.example:3128")
+            .env("GONOSUMDB", "gu:gonosumdb-772@corp.example")
+            .env("MY_MIRROR_URL", "//user:mirror-772@mirror.example/x")
             .env("PETARD_SANDBOX_PROBE", "kept")
             .output()
             .unwrap();
@@ -653,6 +734,8 @@ mod tests {
             .env("GIT_CONFIG_VALUE_0", "Authorization: bearer git-772")
             .env("HTTPS_PROXY", "http://user:proxy-772@proxy:3128")
             .env("ALL_PROXY", "user:allproxy-772@proxy:3128")
+            .env("GOPROXY", "gu:goproxy-772@proxy.example")
+            .env("MY_MIRROR_URL", "//user:mirror-772@mirror.example/x")
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::null())
