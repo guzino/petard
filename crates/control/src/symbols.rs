@@ -5397,6 +5397,22 @@ int main() {
             ("A<(char8_t)-1>", "A<255>"),
             ("A<(char32_t)-1>", "A<4294967295>"),
             ("A<(wchar_t)4294967295>", "A<-1>"),
+            (
+                "A<(unsigned __int128)-1>",
+                "A<340282366920938463463374607431768211455>",
+            ),
+            (
+                "A<(__int128)340282366920938463463374607431768211455>",
+                "A<-1>",
+            ),
+            (
+                "A<(__int128)170141183460469231731687303715884105728>",
+                "A<-170141183460469231731687303715884105728>",
+            ),
+            (
+                "A<(unsigned __int128)0xffffffffffffffffffffffffffffffff>",
+                "A<340282366920938463463374607431768211455>",
+            ),
             ("Box<Ya<(char16_t)-1>>", "Box<Ya<65535> >"),
             ("Box<Ya<u'\\uffff'> >", "Box<Ya<65535> >"),
         ] {
@@ -5420,6 +5436,12 @@ int main() {
             ("Box<Y<(char16_t)-1>>", "Box<Y<(char16_t)65535>>"),
             ("Box<Y<u8'\\xff'> >", "Box<Y<(char8_t)255>>"),
             ("Box<X<'a'> >", "Box<X<(char)97>>"),
+            ("Box<Q<-1L> >", "Box<Q<(long)-1>>"),
+            ("Box<Q<(long)-1>>", "Box<Q<(long)-1>>"),
+            (
+                "Box<Q<(unsigned __int128)-1>>",
+                "Box<Q<(unsigned __int128)340282366920938463463374607431768211455>>",
+            ),
         ] {
             assert_eq!(typed_type_name(a), typed, "{a}");
             assert_eq!(typed_type_name(typed), typed, "{a}");
@@ -5598,6 +5620,116 @@ int main() { return 0; }
                 got => Some(format!("{asked}: {:?}", got.map(|(r, n, _)| (r, n)))),
             })
             .collect();
+            assert!(wrong.is_empty(), "{tag}: {wrong:?}");
+        }
+    }
+
+    /// Needs g++ (clang++ too when installed). A name alike only once its nested
+    /// constants' types are dropped is taken only when the nested class it holds is one
+    /// the request names (#773): gcc's `Box<Gi<97> >` (an `int` `Gi<97>` of 104 bytes) is
+    /// not `Box<Gi<L'a'>>` when `Gi<L'a'>` is a class of 4 bytes, nor clang's
+    /// `Box<Gw<L'a'> >` the `Box<Gw<97>>` of a 4-byte `Gw<97>`; gcc's `Box<Q<-1> >`
+    /// classes are told apart by the `Q` each holds, and a cast past 64 bits is read in
+    /// its width (`(unsigned __int128)-1`).
+    #[test]
+    fn template_nested_class_is_the_one_asked_for() {
+        let src = "template <auto V> struct Gi { int x; };
+template <> struct Gi<97> { char b[100]; int x; };
+Gi<97> gi1; Gi<L'a'> gi2; Gi<(short)97> gi3; Gi<97u> gi4; Gi<(char16_t)97> gi5;
+template <auto V> struct Gw { int x; };
+template <> struct Gw<L'a'> { char b[600]; int x; };
+Gw<L'a'> gw1; Gw<97> gw2; Gw<(short)97> gw3;
+template <auto V> struct Gu { int x; };
+template <> struct Gu<(unsigned)-1> { char b[600]; int x; };
+Gu<(unsigned)-1> gu1; Gu<4294967295l> gu2; Gu<-1> gu3;
+template <auto V> struct Q { int x; };
+template <> struct Q<(long)-1> { char b[400]; int x; };
+template <> struct Q<(unsigned long)-1> { char b[500]; int x; };
+template <> struct Q<-1> { char b[510]; int x; };
+template <> struct Q<(__int128)-1> { char b[600]; int x; };
+template <> struct Q<(unsigned __int128)-1> { char b[700]; int x; };
+template <auto V> struct Q2 { int x; };
+template <> struct Q2<-1> { char b[100]; int x; };
+template <wchar_t V> struct W { int x; };
+template <> struct W<L'a'> { char b[200]; int x; };
+template <int V> struct I { int x; };
+template <> struct I<97> { char b[100]; int x; };
+I<98> i2;
+template <class T> struct Box { T t; };
+Box<I<97>> bi; Box<Gi<97>> bgi; Box<Gw<L'a'>> bgw; Box<Gu<(unsigned)-1>> bgu;
+Box<Q<(long)-1>> bq1; Box<Q<(unsigned long)-1>> bq2; Box<Q<-1>> bq3;
+Box<Q<(__int128)-1>> bq4; Box<Q<(unsigned __int128)-1>> bq5; Q<(unsigned __int128)-1> q5;
+Box<Q2<-1>> bq6; Box<W<L'a'>> bw;
+int main() { return 0; }
+";
+        // (request, size; 0 when no class is so named).
+        let asked: &[(&str, u64)] = &[
+            ("Box<Gi<97>>", 104),
+            ("Box<Gw<L'a'>>", 604),
+            ("Box<Gw<(wchar_t)97>>", 604),
+            ("Box<Gu<(unsigned)-1>>", 604),
+            ("Box<Gu<4294967295u>>", 604),
+            ("Box<Q<(long)-1>>", 404),
+            ("Box<Q<-1L>>", 404),
+            ("Box<Q<(unsigned long)-1>>", 504),
+            ("Box<Q<(__int128)-1>>", 604),
+            ("Box<Q<(unsigned __int128)-1>>", 704),
+            (
+                "Box<Q<(unsigned __int128)340282366920938463463374607431768211455>>",
+                704,
+            ),
+            (
+                "Q<(unsigned __int128)340282366920938463463374607431768211455>",
+                704,
+            ),
+            ("Box<Q2<-1>>", 104),
+            // gcc names the `long`, `int` and `__int128` -1 holders alike: each holds
+            // its own `Q`, and an untyped `-1` is the `int` one.
+            ("Box<Q<-1>>", 516),
+            ("Box<Q<(int)-1>>", 516),
+            ("Box<W<L'a'>>", 204),
+            ("Box<W<97>>", 204),
+            // A constant of another type converts to a `template <int V>`'s or
+            // `template <wchar_t V>`'s: these are the one class.
+            ("Box<W<u'a'>>", 204),
+            ("Box<I<L'a'>>", 104),
+            ("Box<I<(short)97>>", 104),
+            ("Box<I<u'a'>>", 104),
+            ("Box<Gi<L'a'>>", 0),
+            ("Box<Gi<(wchar_t)97>>", 0),
+            ("Box<Gi<u'a'>>", 0),
+            ("Box<Gi<(char16_t)97>>", 0),
+            ("Box<Gi<(short)97>>", 0),
+            ("Box<Gi<97u>>", 0),
+            ("Box<Gw<97>>", 0),
+            ("Box<Gw<(int)97>>", 0),
+            ("Box<Gw<(short)97>>", 0),
+            ("Box<Gw<u'a'>>", 0),
+            ("Box<Gu<(char32_t)-1>>", 0),
+            ("Box<Gu<-1>>", 0),
+            ("Box<Gu<4294967295l>>", 0),
+            ("Box<Q<(unsigned long long)-1>>", 0),
+            ("Box<Q2<(unsigned __int128)-1>>", 0),
+            ("Box<Q2<(unsigned long)-1>>", 0),
+        ];
+        for (cc, flags) in cxx_runs(&[&["-gdwarf-4"], &["-gdwarf-5"]]) {
+            let tag = format!("{cc}{}", flags.join(""));
+            let dir = crate::review::test_support::scratch(&format!("773-nested-{tag}"));
+            fs::write(dir.join("g.cpp"), src).unwrap();
+            let mut args = vec!["-std=c++20", "-O0", "-g", "-w"];
+            args.extend(flags);
+            args.extend(["g.cpp", "-o", "g"]);
+            compile(&dir, cc, &args);
+            let path = dir.join("g");
+            let path = path.to_str().unwrap();
+            let wrong: Vec<_> = asked
+                .iter()
+                .filter_map(|&(asked, size)| match type_layout(path, asked, 0) {
+                    Ok((_, Some(n), _)) if n == size => None,
+                    Err(_) if size == 0 => None,
+                    got => Some(format!("{asked}: {:?}", got.map(|(r, n, _)| (r, n)))),
+                })
+                .collect();
             assert!(wrong.is_empty(), "{tag}: {wrong:?}");
         }
     }
@@ -7382,23 +7514,52 @@ pub fn type_layout_live(
         .map_err(|ambiguous| anyhow!(ambiguous))
 }
 
-/// The struct, class or union definition a `type_layout` / `write_memory` `type` names
-/// (#757). Every definition the name could mean is gathered: one whose DWARF name is the
-/// request (scoped, `n1::L`, when the request is), else one whose name reads alike
-/// ([`canonical_type_name`], #718), and a template argument the request spells with a
-/// type (`A<(short)97>`, `A<'a'>`, `A<97u>`) must have that type and value in the
-/// definition's `DW_TAG_template_value_parameter`, which tells apart the classes gcc
-/// names alike (`A<97>` for the `int`, `short` and `signed char` 97 of a
-/// `template <auto V>`). An untyped integer (`A<97>`) matches a parameter of any type
-/// with that value. Definitions that differ in their size, members or template
-/// parameters are refused, listing them as they can be asked for; the same class in
-/// several units or type units is one.
-fn find_type_layout<'a>(
-    dwarf: &gimli::Dwarf<Reader<'a>>,
+/// A class definition's [`ClassShape`] and template constants: two definitions with
+/// one shape and constants that do not disagree are one class.
+type ClassIdentity = (ClassShape, Option<Vec<Option<Literal>>>);
+
+/// Whether two [`ClassIdentity`]s are one class: the same shape, and template value
+/// parameters that do not disagree (producers leave out different parameters: gcc
+/// writes no `bool` value parameter for `_Storage<int, true>`, clang does).
+fn one_class(a: &ClassIdentity, b: &ClassIdentity) -> bool {
+    a.0 == b.0 && !literals_conflict(&a.1, &b.1)
+}
+
+/// A definition a requested type name may mean, as [`named_definitions`] finds it.
+struct Definition {
+    seq: usize,
+    exact: bool,
+    canonical: bool,
+    typed: bool,
+    identity: ClassIdentity,
+    name: String,
+    size: String,
+    unit: String,
+}
+
+/// The definitions of [`named_definitions`] a request takes: those whose DWARF name is
+/// the request, else those that read as it with their constants' types, else those
+/// that read alike, else any.
+fn definition_tier(found: &[Definition]) -> Vec<&Definition> {
+    if found.iter().any(|c| c.exact) {
+        found.iter().filter(|c| c.exact).collect()
+    } else if found.iter().any(|c| c.typed) {
+        found.iter().filter(|c| c.typed).collect()
+    } else if found.iter().any(|c| c.canonical) {
+        found.iter().filter(|c| c.canonical).collect()
+    } else {
+        found.iter().collect()
+    }
+}
+
+/// Every struct, class or union definition the type name `name` may mean (see
+/// [`find_type_layout`]), in walk order; `nest` counts the nested lookups this one is
+/// made for.
+fn named_definitions(
+    dwarf: &gimli::Dwarf<Reader<'_>>,
     name: &str,
-    depth: usize,
-    live: Option<&Live<'_>>,
-) -> Result<Option<std::result::Result<TypeLayout, String>>> {
+    nest: usize,
+) -> Result<Vec<Definition>> {
     let asked = name.trim();
     // A leading `::` is the global scope: `::Node` is not `n1::Node`.
     let global = asked.starts_with("::");
@@ -7417,17 +7578,9 @@ fn find_type_layout<'a>(
         true => own.contains('<') && name_head(own) == head,
         false => own == last,
     };
-    struct Candidate {
-        seq: usize,
-        exact: bool,
-        canonical: bool,
-        typed: bool,
-        identity: (ClassShape, Option<Vec<Option<Literal>>>),
-        name: String,
-        size: String,
-        unit: String,
-    }
-    let mut found: Vec<Candidate> = Vec::new();
+    let mut found: Vec<Definition> = Vec::new();
+    // What each nested class argument of the request may be, by its own lookup.
+    let mut nested: HashMap<String, Vec<ClassIdentity>> = HashMap::new();
     let mut seq = 0;
     // Whether a name with given template parameters answers the request, and as what it
     // reads, worked out once per name: the same class defined in many units repeats it.
@@ -7471,6 +7624,14 @@ fn find_type_layout<'a>(
             let Some((alike, typed, shown)) = reading.clone() else {
                 return true;
             };
+            // A name other than the request (gcc's untyped
+            // `Box<Gi<97> >` for `Box<Gi<L'a'>>`) is taken only when each nested class
+            // it holds is one the request's nested argument names (#773): the
+            // `Gi<L'a'>` the request means, not the `Gi<97>` of another layout.
+            if !exact && !nested_classes_agree(dwarf, asked, spelled, u, offset, nest, &mut nested)
+            {
+                return true;
+            }
             let size = die
                 .attr_value(gimli::DW_AT_byte_size)
                 .and_then(|v| v.udata_value());
@@ -7478,7 +7639,7 @@ fn find_type_layout<'a>(
                 Some(n) => format!("{n} bytes"),
                 None => "size unknown".to_string(),
             };
-            found.push(Candidate {
+            found.push(Definition {
                 seq,
                 exact,
                 canonical: alike,
@@ -7491,27 +7652,274 @@ fn find_type_layout<'a>(
             true
         },
     )?;
-    // The name as the DWARF spells it first, then as it reads with its constants'
-    // types, then as it reads alike, then any match.
-    let tier: Vec<&Candidate> = if found.iter().any(|c| c.exact) {
-        found.iter().filter(|c| c.exact).collect()
-    } else if found.iter().any(|c| c.typed) {
-        found.iter().filter(|c| c.typed).collect()
-    } else if found.iter().any(|c| c.canonical) {
-        found.iter().filter(|c| c.canonical).collect()
-    } else {
-        found.iter().collect()
+    Ok(found)
+}
+
+/// Whether each nested class argument of a request (`Gi<L'a'>` of `Box<Gi<L'a'>>`) that
+/// a definition's name `spelled` spells otherwise once the constants' types are kept is
+/// the class the definition's template type parameter holds (#773): one of the
+/// definitions the argument names by its own lookup, typed constants matched against
+/// their `DW_TAG_template_value_parameter`s. So gcc's `Box<Gi<97> >` holding a
+/// `Gi<97>` of `int` is not `Box<Gi<L'a'>>` when `Gi<L'a'>` is another class, nor is
+/// clang's `Box<Gw<L'a'> >` the `Box<Gw<97>>` of a 4-byte `Gw<97>`, while clang's
+/// `Box<W<L'a'> >` of a `template <wchar_t V>` stays `Box<W<97>>`. A parameter that
+/// cannot be read (a pack, a declaration only) or a lookup nested 4 deep is not checked.
+fn nested_classes_agree<'a>(
+    dwarf: &gimli::Dwarf<Reader<'a>>,
+    asked: &str,
+    spelled: &str,
+    unit: &gimli::Unit<Reader<'a>>,
+    offset: gimli::UnitOffset,
+    nest: usize,
+    nested: &mut HashMap<String, Vec<ClassIdentity>>,
+) -> bool {
+    let (Some((_, req)), Some((_, cand))) = (template_split(asked), template_split(spelled)) else {
+        return true;
     };
+    if req.len() != cand.len() || nest >= 4 {
+        return true;
+    }
+    let checked: Vec<usize> = (0..req.len())
+        .filter(|&i| req[i].contains('<') && literal_arg(req[i]).is_none())
+        .collect();
+    if checked.is_empty() {
+        return true;
+    }
+    let Some(held) = template_type_classes(dwarf, unit, offset) else {
+        return true;
+    };
+    if held.len() != req.len() {
+        return true;
+    }
+    checked.into_iter().all(|i| {
+        let Some(holds) = &held[i] else {
+            return true;
+        };
+        let named = nested.entry(req[i].to_string()).or_insert_with(|| {
+            let found = named_definitions(dwarf, req[i], nest + 1).unwrap_or_default();
+            let tier = definition_tier(&found);
+            // An integer written without a type is an `int` (a `long` past it) where
+            // a class of that type is among them: `Gw<97>` is the `int` `Gw<97>`, not
+            // gcc's `wchar_t` one it names alike, while `W<97>` of a `template
+            // <wchar_t V>` is its one `W<L'a'>`.
+            let natural: Vec<&&Definition> = tier
+                .iter()
+                .filter(|d| untyped_constants_natural(req[i], &d.identity.1))
+                .collect();
+            match natural.is_empty() {
+                true => tier.iter().map(|d| d.identity.clone()).collect(),
+                false => natural.iter().map(|d| d.identity.clone()).collect(),
+            }
+        });
+        match named.is_empty() {
+            true => converts_to(dwarf, req[i], holds),
+            false => named.iter().any(|n| one_class(n, holds)),
+        }
+    })
+}
+
+/// Whether a nested class argument no definition answers by its own lookup
+/// (`I<L'a'>` of `Box<I<L'a'>>`, where the program has only `I<97>`) is the class `holds`
+/// by conversion (#773): each constant it writes has the value of the class's constant
+/// (no narrowing: `(unsigned __int128)-1` is not the `-1` of an `int`), and one of
+/// another type converts only where every instance of the template with the other
+/// arguments alike has a constant of the class's type there, as a `template <int V>` has
+/// (a `template <auto V>` with an `unsigned` and a `long` instance takes no
+/// `(char32_t)-1` for its `(unsigned)-1`).
+fn converts_to(dwarf: &gimli::Dwarf<Reader<'_>>, name: &str, holds: &ClassIdentity) -> bool {
+    let (Some((_, args)), Some(lits)) = (template_split(name), &holds.1) else {
+        return false;
+    };
+    if args.len() != lits.len() {
+        return false;
+    }
+    args.iter()
+        .zip(lits)
+        .enumerate()
+        .all(|(at, (a, held))| match (literal_arg(a), held) {
+            (Some(l), Some(h)) => {
+                let value = match l.ty.as_deref().and_then(integer_width) {
+                    Some((bits, signed)) => wrap_to(l.value, bits, signed),
+                    None => l.value,
+                };
+                value == h.value
+                    && (l.ty.is_none()
+                        || l.ty == h.ty
+                        || h.ty
+                            .as_deref()
+                            .is_some_and(|ty| one_parameter_type(dwarf, name, at, ty)))
+            }
+            (Some(_), None) => false,
+            // A constant the name does not read as one (`(unsigned __int128)-1`) is none
+            // of the class's.
+            (None, Some(_)) => false,
+            (None, None) => true,
+        })
+}
+
+/// Whether every definition of the template `name` instantiates whose other arguments
+/// read as `name`'s has a constant of type `ty` at argument `at` (see [`converts_to`]).
+fn one_parameter_type(dwarf: &gimli::Dwarf<Reader<'_>>, name: &str, at: usize, ty: &str) -> bool {
+    let asked = name.trim();
+    let global = asked.starts_with("::");
+    let asked = asked.strip_prefix("::").unwrap_or(asked);
+    let scoped = global || outside_arguments(asked).contains("::");
+    let Some((_, req)) = template_split(asked) else {
+        return false;
+    };
+    let head = name_head(last_component(asked));
+    let own_name = |own: &str| own.contains('<') && name_head(own) == head;
+    let mut one = true;
+    let walked = for_each_named_definition(
+        dwarf,
+        &head,
+        &own_name,
+        scoped,
+        &mut |spelled, _, _, u, offset| {
+            let Some((_, args)) = template_split(spelled) else {
+                return true;
+            };
+            let others_alike = args.len() == req.len()
+                && (0..args.len())
+                    .filter(|&k| k != at)
+                    .all(|k| canonical_type_name(args[k]) == canonical_type_name(req[k]));
+            if !others_alike {
+                return true;
+            }
+            let lits = template_literals(dwarf, u, offset, 0);
+            let typed = lits
+                .as_ref()
+                .and_then(|l| l.get(at))
+                .and_then(|l| l.as_ref())
+                .is_some_and(|l| l.ty.as_deref() == Some(ty));
+            one = typed;
+            typed
+        },
+    );
+    walked.is_ok() && one
+}
+
+/// Whether each constant a template name writes without a type (`97` of `Gw<97>`) is,
+/// in a definition's template constants `lits`, of the type C++ gives it: `int`, else
+/// `long`, else `__int128` by its value. False when a constant's type is not known.
+fn untyped_constants_natural(name: &str, lits: &Option<Vec<Option<Literal>>>) -> bool {
+    let (Some((_, args)), Some(lits)) = (template_split(name), lits) else {
+        return false;
+    };
+    if args.len() != lits.len() {
+        return false;
+    }
+    args.iter()
+        .zip(lits)
+        .all(|(a, l)| match (literal_arg(a), l) {
+            (
+                Some(Literal {
+                    ty: None, value, ..
+                }),
+                Some(l),
+            ) => {
+                let natural = if i32::try_from(value).is_ok() {
+                    "int"
+                } else if i64::try_from(value).is_ok() {
+                    "long"
+                } else {
+                    "__int128"
+                };
+                l.ty.as_deref() == Some(natural)
+            }
+            (Some(Literal { ty: None, .. }), None) => false,
+            _ => true,
+        })
+}
+
+/// For each template parameter of the class definition at `offset`, in order, the
+/// [`ClassIdentity`] of the class definition a type parameter holds (through typedefs
+/// and type unit stubs); `None` for a value parameter, a template template parameter,
+/// or a type that is no class definition. `None` overall when a parameter pack or no
+/// parameter is written.
+fn template_type_classes<'a>(
+    dwarf: &gimli::Dwarf<Reader<'a>>,
+    unit: &gimli::Unit<Reader<'a>>,
+    offset: gimli::UnitOffset,
+) -> Option<Vec<Option<ClassIdentity>>> {
+    let mut tree = unit.entries_tree(Some(offset)).ok()?;
+    let root = tree.root().ok()?;
+    let mut children = root.children();
+    let mut out = Vec::new();
+    while let Some(child) = children.next().ok()? {
+        let e = child.entry();
+        match e.tag() {
+            gimli::DW_TAG_template_type_parameter => {
+                let held = e
+                    .attr_value(gimli::DW_AT_type)
+                    .and_then(|v| resolve_ref(dwarf, unit, v))
+                    .and_then(|(other, at)| {
+                        let base = other.as_ref().unwrap_or(unit);
+                        let (target, at) = layout_target(dwarf, base, at);
+                        let u = target.as_ref().unwrap_or(base);
+                        let die = u.entry(at).ok()?;
+                        let class = matches!(
+                            die.tag(),
+                            gimli::DW_TAG_structure_type
+                                | gimli::DW_TAG_class_type
+                                | gimli::DW_TAG_union_type
+                        );
+                        (class && die.attr_value(gimli::DW_AT_declaration).is_none()).then(|| {
+                            (
+                                class_shape(dwarf, u, &die),
+                                template_literals(dwarf, u, at, 0),
+                            )
+                        })
+                    });
+                out.push(held);
+            }
+            gimli::DW_TAG_template_value_parameter | gimli::DW_TAG_GNU_template_template_param => {
+                out.push(None)
+            }
+            gimli::DW_TAG_GNU_template_parameter_pack => return None,
+            _ => {}
+        }
+    }
+    (!out.is_empty()).then_some(out)
+}
+
+/// The struct, class or union definition a `type_layout` / `write_memory` `type` names
+/// (#757). Every definition the name could mean is gathered: one whose DWARF name is the
+/// request (scoped, `n1::L`, when the request is), else one whose name reads alike
+/// ([`canonical_type_name`], #718), and a template argument the request spells with a
+/// type (`A<(short)97>`, `A<'a'>`, `A<97u>`) must have that type and value in the
+/// definition's `DW_TAG_template_value_parameter`, which tells apart the classes gcc
+/// names alike (`A<97>` for the `int`, `short` and `signed char` 97 of a
+/// `template <auto V>`). An untyped integer (`A<97>`) matches a parameter of any type
+/// with that value. Definitions that differ in their size, members or template
+/// parameters are refused, listing them as they can be asked for; the same class in
+/// several units or type units is one.
+fn find_type_layout<'a>(
+    dwarf: &gimli::Dwarf<Reader<'a>>,
+    name: &str,
+    depth: usize,
+    live: Option<&Live<'_>>,
+) -> Result<Option<std::result::Result<TypeLayout, String>>> {
+    let asked = name.trim();
+    let global = asked.starts_with("::");
+    let asked = asked.strip_prefix("::").unwrap_or(asked);
+    let scoped = global || outside_arguments(asked).contains("::");
+    let head = name_head(last_component(asked));
+    let last = last_component(asked);
+    let own_name = |own: &str| match last.contains('<') {
+        true => own.contains('<') && name_head(own) == head,
+        false => own == last,
+    };
+    let found = named_definitions(dwarf, name, 0)?;
+    let tier = definition_tier(&found);
     let Some(first) = tier.first() else {
         return Ok(None);
     };
     // One class: the same shape, and template value parameters that do not disagree
     // (producers leave out different parameters: gcc writes no `bool` value parameter
     // for `_Storage<int, true>`, clang does).
-    let same = |a: &Candidate, b: &Candidate| {
-        a.identity.0 == b.identity.0 && !literals_conflict(&a.identity.1, &b.identity.1)
-    };
-    let mut kinds: Vec<&Candidate> = Vec::new();
+    let same = |a: &Definition, b: &Definition| one_class(&a.identity, &b.identity);
+    let mut kinds: Vec<&Definition> = Vec::new();
     for c in &tier {
         if !kinds.iter().any(|k| same(k, c)) {
             kinds.push(c);
@@ -9460,6 +9868,10 @@ fn literal_arg(raw: &str) -> Option<Literal> {
     }
     let value: i128 = integer_literal(digits)?.parse().ok()?;
     let value = if negative { -value } else { value };
+    // An `unsigned __int128` past `__int128` is read by its spelling, not as a literal.
+    if value < 0 && cast.as_deref() == Some("unsigned __int128") {
+        return None;
+    }
     Some(Literal {
         ty: cast.or(suffix_type(digits).map(str::to_string)),
         value,
@@ -9911,6 +10323,31 @@ fn integer_width(ty: &str) -> Option<(u32, bool)> {
     })
 }
 
+/// An integer literal's decimal digits (`-` first when negative) read in a `bits`-wide
+/// integer, signed or not, as C++ converts it: whether it is negative, and its
+/// magnitude. `None` for digits that are no integer of up to 128 bits.
+fn wrap_digits(digits: &str, bits: u32, signed: bool) -> Option<(bool, u128)> {
+    let (negative, magnitude) = match digits.strip_prefix('-') {
+        Some(m) => (true, m.parse::<u128>().ok()?),
+        None => (false, digits.parse::<u128>().ok()?),
+    };
+    let bits = bits.clamp(1, 128);
+    let mask = if bits == 128 {
+        u128::MAX
+    } else {
+        (1u128 << bits) - 1
+    };
+    let value = match negative {
+        true => magnitude.wrapping_neg() & mask,
+        false => magnitude & mask,
+    };
+    match signed && value >> (bits - 1) & 1 == 1 {
+        true if bits == 128 => Some((true, value.wrapping_neg())),
+        true => Some((true, (1u128 << bits) - value)),
+        false => Some((false, value)),
+    }
+}
+
 /// [`canonical_type_name`], or with `typed` [`typed_type_name`].
 fn canonical_spelling(name: &str, typed: bool) -> String {
     #[derive(Clone, PartialEq)]
@@ -9959,13 +10396,21 @@ fn canonical_spelling(name: &str, typed: bool) -> String {
                 i += 1;
             }
             let raw: String = chars[start..i].iter().collect();
-            // Typed, a suffix is the literal's type: `97U` is `(unsigned int)97`.
+            // Typed, a suffix is the literal's type: `97U` is `(unsigned int)97`, and
+            // clang's `-1L` is `(long)-1`.
             let suffixed = suffix_type(&raw).filter(|_| typed);
             match (suffixed, integer_literal(&raw)) {
                 (Some(ty), Some(value)) => {
+                    let negative = matches!(toks.last(), Some(Tok::Punct(m)) if m == "-");
+                    if negative {
+                        toks.pop();
+                    }
                     toks.push(Tok::Punct("(".into()));
                     toks.extend(ty.split(' ').map(|w| Tok::Word(w.into())));
                     toks.push(Tok::Punct(")".into()));
+                    if negative {
+                        toks.push(Tok::Punct("-".into()));
+                    }
                     toks.push(Tok::Num(value));
                 }
                 (_, value) => toks.push(Tok::Num(value.unwrap_or(raw))),
@@ -10150,16 +10595,16 @@ fn canonical_spelling(name: &str, typed: bool) -> String {
                             Tok::Num(d) | Tok::Punct(d) | Tok::Word(d) => d.as_str(),
                         })
                         .collect();
-                    let read = integer_width(ty).zip(digits.parse::<i128>().ok());
-                    if let Some(((bits, signed), v)) = read {
-                        let value = wrap_to(v, bits, signed);
+                    let read = integer_width(ty)
+                        .and_then(|(bits, signed)| wrap_digits(&digits, bits, signed));
+                    if let Some((negative, magnitude)) = read {
                         if typed && ty != "int" {
                             out.extend(toks[k..k + 3].iter().cloned());
                         }
-                        if value < 0 {
+                        if negative {
                             out.push(Tok::Punct("-".into()));
                         }
-                        out.push(Tok::Num(value.unsigned_abs().to_string()));
+                        out.push(Tok::Num(magnitude.to_string()));
                         k += 3 + n;
                         continue;
                     }
