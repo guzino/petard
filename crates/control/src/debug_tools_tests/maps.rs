@@ -183,3 +183,85 @@ async fn maps_filters_and_pages_2000_regions() {
     }
     tool(&state, "stop", json!({})).await;
 }
+
+/// A `PR_SET_VMA_ANON_NAME` region (named with two consecutive spaces) and a deleted
+/// file whose name has two consecutive spaces. `g_named` is 0 when the kernel has no
+/// `CONFIG_ANON_VMA_NAME`.
+const NAMED_MAPS_FIXTURE: &str = r#"#include <fcntl.h>
+#include <stdio.h>
+#include <sys/mman.h>
+#include <sys/prctl.h>
+#include <unistd.h>
+unsigned long g_anon, g_file, g_named;
+char g_path[64];
+__attribute__((noinline)) void park(void) {
+    __asm__ volatile("" ::: "memory");
+}
+int main(void) {
+    char *anon = mmap(NULL, 3 * 4096, PROT_READ | PROT_WRITE,
+                      MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (anon == MAP_FAILED) return 1;
+    mprotect(anon + 4096, 4096, PROT_READ | PROT_EXEC);
+    g_named = prctl(0x53564d41 /* PR_SET_VMA */, 0 /* PR_SET_VMA_ANON_NAME */,
+                    (unsigned long)anon + 4096, 4096, "petard  jit") == 0;
+    snprintf(g_path, sizeof g_path, "/tmp/petard  maps %d", getpid());
+    int fd = open(g_path, O_CREAT | O_RDWR | O_TRUNC, 0600);
+    if (fd < 0 || ftruncate(fd, 4096) != 0) return 2;
+    char *file = mmap(NULL, 4096, PROT_READ, MAP_SHARED, fd, 0);
+    if (file == MAP_FAILED) return 3;
+    close(fd);
+    unlink(g_path);
+    g_anon = (unsigned long)anon;
+    g_file = (unsigned long)file;
+    park();
+    return 0;
+}
+"#;
+
+/// `"[anon]"` includes named anonymous regions, and a path with consecutive spaces is
+/// shown and filtered as the kernel wrote it, " (deleted)" included (#731).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn maps_named_anon_regions_and_paths_with_spaces() {
+    let _serial = crate::tracer::TEST_SERIAL.lock().await;
+    let (state, _root) = pthread_state("debug-maps-named", "mapsnamed", NAMED_MAPS_FIXTURE).await;
+    let launch = tool(&state, "launch", json!({ "binary": "mapsnamed" })).await;
+    let pid = launch["pid"].as_u64().unwrap();
+    tool(&state, "set_breakpoint", json!({ "addr": "park" })).await;
+    let stop = cont(&state).await;
+    assert_eq!(stop["stop_reason"]["kind"], "breakpoint", "{stop}");
+    let anon = read_u64_at(&state, "g_anon").await;
+    let file = read_u64_at(&state, "g_file").await;
+
+    // The deleted file: the path exactly as /proc shows it, and a filter copied from it.
+    let path = format!("/tmp/petard  maps {pid} (deleted)");
+    let held = tool(&state, "maps", json!({ "addr": file })).await;
+    assert_eq!(starts(&held), [file], "{held}");
+    assert_eq!(held["maps"][0]["path"], path.as_str(), "{held}");
+    let by_path = tool(&state, "maps", json!({ "path": format!("petard  maps {pid}") })).await;
+    assert_eq!(starts(&by_path), [file], "{by_path}");
+
+    if read_u64_at(&state, "g_named").await == 0 {
+        eprintln!("skipping named anon checks: PR_SET_VMA_ANON_NAME unsupported here");
+        tool(&state, "stop", json!({})).await;
+        return;
+    }
+    let jit = anon + PAGE;
+    let named = tool(&state, "maps", json!({ "addr": jit })).await;
+    assert_eq!(starts(&named), [jit], "{named}");
+    assert_eq!(named["maps"][0]["path"], "[anon:petard  jit]", "{named}");
+    assert_eq!(named["maps"][0]["perms"], "r-xp", "{named}");
+    // "[anon]" lists it with its unnamed neighbours; "[anon]" + "x" finds the JIT page.
+    let all_anon = starts(&tool(&state, "maps", json!({ "path": "[anon]" })).await);
+    // (The unnamed pages may merge with neighbouring anonymous mappings.)
+    for a in [anon, jit, anon + 2 * PAGE] {
+        let s = starts(&tool(&state, "maps", json!({ "addr": a })).await)[0];
+        assert!(all_anon.contains(&s), "0x{s:x} in {all_anon:x?}");
+    }
+    let code = tool(&state, "maps", json!({ "path": "[anon]", "perms": "x" })).await;
+    assert!(starts(&code).contains(&jit), "{code}");
+    for r in code["maps"].as_array().unwrap() {
+        let p = text(&r["path"]);
+        assert!(p.is_empty() || p.starts_with("[anon"), "{r}");
+    }
+    tool(&state, "stop", json!({})).await;
+}

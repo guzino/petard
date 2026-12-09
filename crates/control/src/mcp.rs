@@ -713,12 +713,12 @@ pub fn tool_schemas() -> Value {
         },
         {
             "name": "maps",
-            "description": "Return /proc/pid/maps entries in address order: start and end as integers, start_hex and end_hex as \"0x...\" strings, perms and path, with total (rows matching the filters in the whole map). Filters combine: perms is a substring of the perms column (\"x\" executable, \"w\" writable, \"r-x\" read+execute not writable, \"s\" shared); path is a substring of the path (\"[heap]\", \"libc\"; \"[anon]\" or \"\" for anonymous regions); addr returns only the region holding that address (a note names the unmapped gap when none does). Page with limit and from: next_addr_hex is the first row not returned; pass it as from, with the same filters, for the next page. A result trimmed for size also sets next_addr_hex (next_addr_note says so).",
+            "description": "Return /proc/pid/maps entries in address order: start and end as integers, start_hex and end_hex as \"0x...\" strings, perms and path, with total (rows matching the filters in the whole map). Filters combine: perms is a substring of the perms column (\"x\" executable, \"w\" writable, \"r-x\" read+execute not writable, \"s\" shared); path is a substring of the path (\"[heap]\", \"libc\"; \"[anon]\" or \"\" for anonymous regions, named [anon:name] ones included); addr returns only the region holding that address (a note names the unmapped gap when none does). Page with limit and from: next_addr_hex is the first row not returned; pass it as from, with the same filters, for the next page. A result trimmed for size also sets next_addr_hex (next_addr_note says so).",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "perms": { "type": "string", "description": "Substring of the 4-character perms column (rwxp order, - for a missing permission, p private or s shared): \"x\", \"w\", \"r-x\", \"rw-p\"" },
-                    "path": { "type": "string", "description": "Substring of the mapped path (\"[heap]\", \"[stack]\", \"libc\"); \"[anon]\" or \"\" selects anonymous regions" },
+                    "path": { "type": "string", "description": "Substring of the mapped path (\"[heap]\", \"[stack]\", \"libc\"); \"[anon]\" or \"\" selects anonymous regions, named ones ([anon:name], [anon_shmem:name]) included" },
                     "addr": { "type": ["integer", "string"], "description": "Only the region holding this address: integer, \"0x..\" hex, symbol, or a register expression ($rip, $rsp)" },
                     "from": { "type": ["integer", "string"], "description": "Only rows that end past this address (a region holding it is included); pass the previous next_addr_hex to page" },
                     "limit": { "type": "integer", "minimum": 1, "maximum": 65536, "description": "Most rows to return (default: all); next_addr_hex is set when more match" }

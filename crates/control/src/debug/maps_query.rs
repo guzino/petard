@@ -25,7 +25,8 @@ pub(crate) struct MapsQuery {
 
 #[derive(Debug)]
 enum PathFilter {
-    /// `""` or `"[anon]"`: rows with no path.
+    /// `""` or `"[anon]"`: anonymous rows, with no path or a `PR_SET_VMA_ANON_NAME`
+    /// name (`[anon:name]`, `[anon_shmem:name]`).
     Anonymous,
     Substring(String),
 }
@@ -33,7 +34,9 @@ enum PathFilter {
 impl PathFilter {
     fn matches(&self, path: &str) -> bool {
         match self {
-            Self::Anonymous => path.is_empty(),
+            Self::Anonymous => {
+                path.is_empty() || path.starts_with("[anon:") || path.starts_with("[anon_shmem:")
+            }
             Self::Substring(s) => path.contains(s.as_str()),
         }
     }
@@ -61,13 +64,47 @@ fn parse_perms(v: &Value) -> Result<String> {
         );
     }
     if !all_perms().any(|col| col.contains(p)) {
-        bail!(
-            "perms {p:?} can never match: it is a substring of the perms column \
-             (rwxp order, - for a missing permission), so read+execute is \"r-x\" \
-             and any executable region is \"x\""
-        );
+        bail!("perms {p:?} can never match: {}", never_matches_hint(p));
     }
     Ok(p.to_string())
+}
+
+/// Why `p` (1 to 4 valid characters) is in no perms column, with the fix when there
+/// is one.
+fn never_matches_hint(p: &str) -> String {
+    const COLUMN: &str = "the perms column is r, w, x (each - when missing), then p or s";
+    let slot = |c: char| match c {
+        'r' => Some(0),
+        'w' => Some(1),
+        'x' => Some(2),
+        'p' | 's' => Some(3),
+        _ => None,
+    };
+    let slots: Option<Vec<usize>> = p.chars().map(slot).collect();
+    // Letters in column order but with a gap: fill it with `-` ("rx" -> "r-x").
+    if let Some(slots) = slots.filter(|s| s.windows(2).all(|w| w[0] < w[1])) {
+        let fixed: String = (slots[0]..=slots[slots.len() - 1])
+            .map(|i| p.chars().find(|&c| slot(c) == Some(i)).unwrap_or('-'))
+            .collect();
+        return format!("{COLUMN}, so a missing permission needs its -: use {fixed:?}");
+    }
+    let share = p.find(['p', 's']);
+    if p.contains('p') && p.contains('s') || share.is_some_and(|i| i + 1 < p.len()) {
+        return "p (private) or s (shared) is the last character of the perms column, \
+                and a column has only one of them: use \"p\" or \"s\" alone, or end the \
+                pattern with it (\"r-xp\")"
+            .to_string();
+    }
+    let rwx: Vec<usize> = p.chars().filter_map(slot).filter(|&i| i < 3).collect();
+    if rwx.windows(2).any(|w| w[0] >= w[1]) {
+        let hint = if p.contains('r') && p.contains('x') {
+            ": read+execute is \"r-x\", any executable region is \"x\""
+        } else {
+            ""
+        };
+        return format!("its letters are out of order ({COLUMN}){hint}");
+    }
+    format!("each - stands for one missing r, w or x ({COLUMN}), so no column has {p:?}")
 }
 
 fn parse_path(v: &Value) -> Result<PathFilter> {
@@ -133,8 +170,17 @@ impl MapsQuery {
         if let Some(next) = page.next() {
             out["next_addr_hex"] = Value::from(format!("0x{:x}", next.start));
         }
-        if let (Some(addr), true) = (self.addr, matching.is_empty()) {
-            out["note"] = Value::from(addr_note(maps, addr));
+        match (self.addr, matching.first()) {
+            (Some(addr), None) => out["note"] = Value::from(addr_note(maps, addr)),
+            // The region holding `addr` passes the filters but ends at or before `from`.
+            (Some(addr), Some(m)) if m.end <= from => {
+                out["note"] = Value::from(format!(
+                    "the region holding 0x{addr:x} (0x{:x}-0x{:x}) ends at or before \
+                     from 0x{from:x}",
+                    m.start, m.end
+                ))
+            }
+            _ => {}
         }
         out
     }
@@ -297,6 +343,53 @@ mod tests {
                 "{anon:?}"
             );
         }
+    }
+
+    /// `PR_SET_VMA_ANON_NAME` regions (`[anon:name]`, `[anon_shmem:name]`) are
+    /// anonymous too (#731); a path merely containing "anon" is not.
+    #[test]
+    fn anon_also_selects_named_anonymous_regions() {
+        let maps = vec![
+            row(0x1000, 0x2000, "rw-p", ""),
+            row(0x2000, 0x3000, "r-xp", "[anon:v8 code]"),
+            row(0x3000, 0x4000, "rw-s", "[anon_shmem:ring]"),
+            row(0x4000, 0x5000, "rw-p", "[heap]"),
+            row(0x5000, 0x6000, "r--p", "/tmp/[anon:x]"),
+            row(0x6000, 0x7000, "r--p", "/opt/anon.so"),
+        ];
+        for anon in ["", "[anon]"] {
+            let out = MapsQuery::parse(&json!({ "path": anon }), resolve)
+                .unwrap()
+                .select(&maps);
+            assert_eq!(starts(&out), ["0x1000", "0x2000", "0x3000"], "{anon:?}");
+            assert_eq!(out["total"], 3);
+        }
+        let jit = MapsQuery::parse(&json!({ "path": "[anon]", "perms": "x" }), resolve)
+            .unwrap()
+            .select(&maps);
+        assert_eq!(starts(&jit), ["0x2000"], "{jit}");
+        // A name is still a substring filter.
+        let named = MapsQuery::parse(&json!({ "path": "v8 code" }), resolve)
+            .unwrap()
+            .select(&maps);
+        assert_eq!(starts(&named), ["0x2000"], "{named}");
+    }
+
+    /// `addr` inside a matching region, with `from` past that region's end: the page is
+    /// empty, `total` still counts it, and a note says why (#731).
+    #[test]
+    fn from_past_the_addr_region_says_so() {
+        let out = query(json!({ "addr": "0x401800", "from": "0x402000" }));
+        assert_eq!(out["maps"], json!([]), "{out}");
+        assert_eq!(out["total"], 1);
+        assert_eq!(
+            out["note"],
+            "the region holding 0x401800 (0x401000-0x402000) ends at or before from 0x402000"
+        );
+        // `from` inside the region keeps it, without a note.
+        let kept = query(json!({ "addr": "0x401800", "from": "0x401fff" }));
+        assert_eq!(starts(&kept), ["0x401000"], "{kept}");
+        assert!(kept.get("note").is_none(), "{kept}");
     }
 
     #[test]
@@ -463,6 +556,44 @@ mod tests {
             json!({ "perms": null, "path": null, "addr": null, "from": null, "limit": null }),
         );
         assert_eq!(out["total"], 8);
+    }
+
+    /// The "can never match" hint fits the mistake (#731): a missing `-` gets the fixed
+    /// pattern, `p`/`s` misuse is explained, and only an r/x mix-up suggests "r-x".
+    #[test]
+    fn never_match_hints_fit_the_mistake() {
+        for (perms, want, not) in [
+            ("rx", "use \"r-x\"", "p (private)"),
+            ("rp", "use \"r--p\"", "out of order"),
+            ("ws", "use \"w-s\"", "out of order"),
+            ("rxs", "use \"r-xs\"", "out of order"),
+            ("ps", "p (private) or s (shared) is the last character", "\"r-x\" "),
+            ("sp", "a column has only one of them", "\"x\""),
+            ("pr", "p (private) or s (shared) is the last character", "out of order"),
+            ("rws-", "p (private) or s (shared) is the last character", "out of order"),
+            ("xr", "out of order", "p (private)"),
+            ("xr", "read+execute is \"r-x\"", "use \""),
+            ("wr", "out of order", "r-x"),
+            ("xw", "out of order", "r-x"),
+            ("----", "each - stands for one missing r, w or x", "r-x"),
+            ("x-", "each - stands for one missing r, w or x", "r-x"),
+            ("r-w", "each - stands for one missing r, w or x", "r-x"),
+        ] {
+            let err = refused(json!({ "perms": perms }));
+            assert!(
+                err.starts_with(&format!("perms {perms:?} can never match: ")),
+                "{perms}: {err}"
+            );
+            assert!(err.contains(want), "{perms}: {err}");
+            assert!(!err.contains(not), "{perms}: {err}");
+        }
+        // Every suggested fix is itself a pattern some column holds.
+        for perms in ["rx", "rp", "ws", "rs", "wp", "rxs", "rwp", "rxp"] {
+            let err = refused(json!({ "perms": perms }));
+            let fixed = err.rsplit("use \"").next().unwrap().trim_end_matches('"');
+            assert!(all_perms().any(|c| c.contains(fixed)), "{perms}: {err}");
+            assert!(MapsQuery::parse(&json!({ "perms": fixed }), resolve).is_ok());
+        }
     }
 
     #[test]
