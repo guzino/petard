@@ -214,7 +214,11 @@ impl DebugSession {
             libc::PTRACE_EVENT_VFORK,
         ];
         if forks.contains(&event) {
-            if let Some(t) = self.active_slot_mut().ok().and_then(|s| s.tasks.get_mut(tid)) {
+            if let Some(t) = self
+                .active_slot_mut()
+                .ok()
+                .and_then(|s| s.tasks.get_mut(tid))
+            {
                 start_mask_watch(t);
             }
         }

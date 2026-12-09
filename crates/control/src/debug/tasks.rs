@@ -186,7 +186,8 @@ impl DebugSession {
         deadline: Option<Instant>,
     ) -> Result<Option<(i32, WaitStatus)>> {
         let mut nap = Duration::from_micros(100);
-        let spin_until = std::mem::take(&mut self.watch_resumed).then(|| Instant::now() + WATCH_SPIN);
+        let spin_until =
+            std::mem::take(&mut self.watch_resumed).then(|| Instant::now() + WATCH_SPIN);
         let mut idle_since = None;
         loop {
             if deadline.is_some_and(|d| Instant::now() >= d) {
