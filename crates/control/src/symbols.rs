@@ -5357,6 +5357,139 @@ int other() { return s2.a + d2.v + t2.x + td2.x + m2.y; }
         }
     }
 
+    /// The entries a `type_layout` refusal lists: each name as shown and its size.
+    fn refusal_listing(e: &str) -> Vec<(String, String)> {
+        let list = e
+            .split_once("in the DWARF: ")
+            .and_then(|(_, rest)| rest.split_once(". Ask"))
+            .map(|(list, _)| list)
+            .unwrap_or_else(|| panic!("no listing in {e}"));
+        let mut out = Vec::new();
+        let mut rest = list;
+        while !rest.is_empty() {
+            // An entry's name ends at the ` (N bytes` after it.
+            let at = (0..rest.len())
+                .filter(|&i| rest.is_char_boundary(i))
+                .find(|&i| {
+                    rest[i..].starts_with(" (")
+                        && rest[i + 2..].starts_with(|c: char| c.is_ascii_digit())
+                })
+                .unwrap_or_else(|| panic!("entry in {rest}"));
+            let close = at + rest[at..].find(')').unwrap();
+            let size = rest[at + 2..close].split(',').next().unwrap().to_string();
+            out.push((rest[..at].to_string(), size));
+            rest = rest[close + 1..].trim_start_matches(", ");
+        }
+        out
+    }
+
+    /// Needs g++ (clang++ too when installed). Type units (`-fdebug-types-section`)
+    /// mixed with ordinary units name a class as the units do (#757): gcc's DWARF 4 type
+    /// units define an enumeration outside its namespace, pointing at its declaration;
+    /// clang's nest a class's members in a nameless stub of the class around them. A
+    /// class whose members have such types is one class, a nested class lists by its
+    /// scoped name, and each name a refusal lists asks for its entry. Two anonymous
+    /// member classes of one size but other members are not one type.
+    #[test]
+    fn type_units_mixed_with_units_name_classes_alike() {
+        let shared = r#"#include <functional>
+#include <map>
+#include <vector>
+template <class T> struct Box { T t; struct In { T i; int j; }; In in; };
+struct Outer { struct Node { char c[7]; }; Node n; };
+struct Node { int v; Node *next; };
+"#;
+        let a = format!(
+            "{shared}{}",
+            r#"struct Anon { struct { int a; int b; } m; };
+std::map<int, int> m1; std::function<int()> f1; std::vector<int> v1; Box<int> b1;
+Outer o1; Node n1; Anon an1;
+int other();
+int main() { return b1.t + o1.n.c[0] + n1.v + an1.m.a + (int)m1.size() + other(); }
+"#
+        );
+        let b = format!(
+            "{shared}{}",
+            r#"struct Anon { struct { long a; } m; };
+std::map<int, int> m2; std::function<int()> f2; std::vector<int> v2; Box<int> b2;
+Outer o2; Node n2; Anon an2;
+int other() { return b2.t + o2.n.c[0] + n2.v + (int)an2.m.a + (int)m2.size(); }
+"#
+        );
+        let have = |cc: &str| {
+            std::process::Command::new(cc)
+                .arg("--version")
+                .output()
+                .is_ok_and(|o| o.status.success())
+        };
+        let types4 = "-gdwarf-4 -fdebug-types-section";
+        let mut runs = vec![
+            ("g++", types4, "g++", "-gdwarf-5"),
+            ("g++", "-gdwarf-5", "g++", types4),
+        ];
+        if have("clang++") {
+            runs.extend([
+                ("clang++", types4, "clang++", "-gdwarf-5"),
+                ("clang++", "-gdwarf-5 -fdebug-types-section", "g++", types4),
+            ]);
+        }
+        for (i, run) in runs.into_iter().enumerate() {
+            let dir = crate::review::test_support::scratch(&format!("757-tu-{i}"));
+            fs::write(dir.join("u1.cpp"), &a).unwrap();
+            fs::write(dir.join("u2.cpp"), &b).unwrap();
+            for (cc, flags, file) in [(run.0, run.1, "u1"), (run.2, run.3, "u2")] {
+                let mut args = vec!["-std=c++17", "-O0", "-g", "-c"];
+                args.extend(flags.split(' '));
+                let src = format!("{file}.cpp");
+                let obj = format!("{file}.o");
+                args.extend([src.as_str(), "-o", obj.as_str()]);
+                compile(&dir, cc, &args);
+            }
+            compile(&dir, "g++", &["u1.o", "u2.o", "-o", "m"]);
+            // Old enough that its identity is known, so the name index is built.
+            std::thread::sleep(std::time::Duration::from_millis(50));
+            let path = dir.join("m");
+            let path = path.to_str().unwrap();
+            for (asked, size) in [
+                ("std::_Rb_tree_node_base", 32),
+                ("std::_Function_base", 24),
+                ("Box<int>", 12),
+                ("Box<int>::In", 8),
+                ("std::_Vector_base<int, std::allocator<int> >", 24),
+                ("Outer::Node", 7),
+                ("::Node", 16),
+            ] {
+                let (_, got, _) =
+                    type_layout(path, asked, 0).unwrap_or_else(|e| panic!("{run:?}: {asked}: {e}"));
+                assert_eq!(got, Some(size), "{run:?}: {asked}");
+            }
+            // Each name listed asks for its entry.
+            let e = type_layout(path, "Node", 0)
+                .map(|(_, n, _)| n)
+                .expect_err("Node")
+                .to_string();
+            let listed = refusal_listing(&e);
+            let names: Vec<&str> = listed.iter().map(|(n, _)| n.as_str()).collect();
+            assert_eq!(names.len(), 2, "{run:?}: {e}");
+            assert!(names.contains(&"Outer::Node"), "{run:?}: {e}");
+            assert!(names.contains(&"::Node"), "{run:?}: {e}");
+            for (name, size) in &listed {
+                let (_, got, _) = type_layout(path, name, 0)
+                    .unwrap_or_else(|e| panic!("{run:?}: listed {name}: {e}"));
+                assert_eq!(
+                    got.map(|g| format!("{g} bytes")).as_deref(),
+                    Some(size.as_str()),
+                    "{run:?}: {name}"
+                );
+            }
+            let e = type_layout(path, "Anon", 0)
+                .map(|(_, n, _)| n)
+                .expect_err("Anon")
+                .to_string();
+            assert!(e.contains("cannot be selected by name"), "{run:?}: {e}");
+        }
+    }
+
     /// Needs g++ (clang++ too when installed). gcc names the `int`, `short`, `signed
     /// char` and `wchar_t` 97 of a `template <auto V>` all `A<97>` (#757): an untyped
     /// `A<97>` is refused there, listing them as they can be asked for, and each typed
@@ -6420,18 +6553,26 @@ fn find_type_layout(
     if kinds.len() > 1 {
         // Entries of one name are told apart by the unit that defines them, too: shown,
         // not requestable.
+        // Beside a scoped one, a class at global scope is listed with the leading `::`
+        // that asks for it alone (`::Node`, `Outer::Node`).
+        let scoped_name = |n: &str| outside_arguments(n).contains("::");
+        let global = kinds.iter().any(|k| scoped_name(&k.name));
         let mut repeated = false;
         let listed: Vec<String> = kinds
             .iter()
-            .map(
-                |k| match kinds.iter().filter(|o| o.name == k.name).count() {
-                    1 => format!("{} ({})", k.name, k.size),
+            .map(|k| {
+                let shown = match global && !scoped_name(&k.name) {
+                    true => format!("::{}", k.name),
+                    false => k.name.clone(),
+                };
+                match kinds.iter().filter(|o| o.name == k.name).count() {
+                    1 => format!("{shown} ({})", k.size),
                     _ => {
                         repeated = true;
-                        format!("{} ({}, {})", k.name, k.size, k.unit)
+                        format!("{shown} ({}, {})", k.size, k.unit)
                     }
-                },
-            )
+                }
+            })
             .collect();
         let unselectable = match repeated {
             true => {
@@ -6764,6 +6905,10 @@ impl TypeNameIndex {
             id
         };
         let mut count = 0usize;
+        // Each type unit's type's name by its signature, and the steps of the nameless
+        // stubs that stand for one, by signature.
+        let mut signed_names: HashMap<u64, String> = HashMap::new();
+        let mut stubs: HashMap<u32, u64> = HashMap::new();
         let mut headers = dwarf.units();
         let mut type_headers = dwarf.type_units();
         loop {
@@ -6775,11 +6920,13 @@ impl TypeNameIndex {
                 },
             };
             let unit_at = header.offset().0;
+            let signed = type_signature(&header);
             let Ok(unit) = dwarf.unit(header) else {
                 continue;
             };
-            // The step of each class declaration, for a definition elsewhere in the unit
-            // that names it by `DW_AT_specification`.
+            // The step of each class or enumeration declaration, for a definition
+            // elsewhere in the unit that names it by `DW_AT_specification` (gcc's DWARF 4
+            // type units define a class or enumeration outside its namespace).
             let mut declared: HashMap<gimli::UnitOffset, u32> = HashMap::new();
             let mut scopes: Vec<u32> = Vec::new();
             let mut entries = unit.entries();
@@ -6813,11 +6960,33 @@ impl TypeNameIndex {
                         .and_then(|v| dwarf.attr_string(&unit, v).ok())
                         .map(|s| s.to_string_lossy())
                         .unwrap_or_default();
-                    let spelled = match (e.tag(), name.is_empty()) {
-                        (gimli::DW_TAG_namespace, true) => "(anonymous namespace)",
+                    let typed = signed.filter(|(_, at)| *at == e.offset());
+                    if let Some((sig, _)) = typed.filter(|_| !name.is_empty()) {
+                        signed_names.insert(sig.0, name.to_string());
+                    }
+                    // A nameless stub of a class in a type unit (clang's type units nest
+                    // a class's members in such a stub of the class around them) is
+                    // named as the class it stands for, once every unit is read.
+                    let stub = match e.attr_value(gimli::DW_AT_signature) {
+                        Some(gimli::AttributeValue::DebugTypesRef(sig))
+                            if name.is_empty() && (classy || enumeration) =>
+                        {
+                            Some(sig.0)
+                        }
+                        _ => None,
+                    };
+                    let placeholder;
+                    let spelled = match (e.tag(), name.is_empty(), stub) {
+                        (_, _, Some(sig)) => {
+                            placeholder = format!("\0{sig:x}");
+                            &*placeholder
+                        }
+                        (gimli::DW_TAG_namespace, true, _) => "(anonymous namespace)",
                         _ => &*name,
                     };
-                    let spec = e.attr_value(gimli::DW_AT_specification).filter(|_| classy);
+                    let spec = e
+                        .attr_value(gimli::DW_AT_specification)
+                        .filter(|_| classy || enumeration);
                     step = match spec {
                         None => intern(&mut index.steps, parent, spelled),
                         Some(gimli::AttributeValue::UnitRef(o)) if declared.contains_key(&o) => {
@@ -6828,7 +6997,10 @@ impl TypeNameIndex {
                             None => intern(&mut index.steps, parent, spelled),
                         },
                     };
-                    if classy && e.attr_value(gimli::DW_AT_declaration).is_some() {
+                    if let Some(sig) = stub {
+                        stubs.insert(step, sig);
+                    }
+                    if (classy || enumeration) && e.attr_value(gimli::DW_AT_declaration).is_some() {
                         declared.insert(e.offset(), step);
                     }
                     if (classy || enumeration) && !name.is_empty() {
@@ -6852,6 +7024,12 @@ impl TypeNameIndex {
                     }
                 }
                 scopes.push(step);
+            }
+        }
+        for (step, sig) in stubs {
+            let name = signed_names.get(&sig).cloned().unwrap_or_default();
+            if let Some(s) = index.steps.get_mut(step as usize) {
+                s.1 = name.into();
             }
         }
         index
@@ -7746,13 +7924,25 @@ fn class_shape<'a>(
     unit: &gimli::Unit<Reader<'a>>,
     e: &gimli::DebuggingInformationEntry<Reader<'a>>,
 ) -> ClassShape {
+    let index = OpenDwarf::type_names(dwarf);
+    class_shape_at(dwarf, unit, e, index.as_deref(), 0)
+}
+
+/// [`class_shape`] at `depth` [`shape_type_key`]s down (an anonymous class is compared by
+/// its shape).
+fn class_shape_at<'a>(
+    dwarf: &gimli::Dwarf<Reader<'a>>,
+    unit: &gimli::Unit<Reader<'a>>,
+    e: &gimli::DebuggingInformationEntry<Reader<'a>>,
+    index: Option<&TypeNameIndex>,
+    depth: usize,
+) -> ClassShape {
     let size = e
         .attr_value(gimli::DW_AT_byte_size)
         .and_then(|v| v.udata_value());
     use gimli::{Reader as _, Section as _};
     let mut kids = Vec::new();
     let little_endian = dwarf.debug_info.reader().endian() == gimli::RunTimeEndian::Little;
-    let index = OpenDwarf::type_names(dwarf);
     let mut tree = unit.entries_tree(Some(e.offset())).ok()?;
     let root = tree.root().ok()?;
     let mut children = root.children();
@@ -7785,13 +7975,9 @@ fn class_shape<'a>(
         });
         let ty = match (&vptr, &target) {
             (Some(_), _) => "_vptr".to_string(),
-            (None, Some((other, o))) => shape_type_key(
-                dwarf,
-                other.as_ref().unwrap_or(unit),
-                *o,
-                index.as_deref(),
-                0,
-            ),
+            (None, Some((other, o))) => {
+                shape_type_key(dwarf, other.as_ref().unwrap_or(unit), *o, index, depth)
+            }
             (None, None) => "void".to_string(),
         };
         let location = member_location(m, unit.encoding());
@@ -7816,7 +8002,7 @@ fn class_shape<'a>(
 /// layout, and gcc writes a base written through a typedef as the class, clang as the
 /// typedef); a class, union or enumeration by its scoped name (`a::P`, `std::allocator<int>`,
 /// templates in [`canonical_type_name`] form), an anonymous one by the typedef naming
-/// it; pointers, references, arrays and function types by what they are built from, a
+/// it, else (a class or union) by its own [`class_shape`]; pointers, references, arrays and function types by what they are built from, a
 /// function type with its parameters (`int (int) *` is not `int (long) *`).
 fn shape_type_key<'a>(
     dwarf: &gimli::Dwarf<Reader<'a>>,
@@ -7854,7 +8040,10 @@ fn shape_type_key<'a>(
     match die.tag() {
         gimli::DW_TAG_typedef => {
             let peeled = inner();
-            match peeled.ends_with("<anon>") {
+            let anonymous = ["<anon>", "union <anon>", "enum <anon>"]
+                .iter()
+                .any(|a| peeled.starts_with(a));
+            match anonymous {
                 true => scoped().unwrap_or(peeled),
                 false => peeled,
             }
@@ -7916,11 +8105,23 @@ fn shape_type_key<'a>(
             }
             format!("{} ({})", inner(), params.join(", "))
         }
-        gimli::DW_TAG_structure_type | gimli::DW_TAG_class_type => {
-            scoped().unwrap_or_else(|| "<anon>".into())
-        }
-        gimli::DW_TAG_union_type => {
-            format!("union {}", scoped().unwrap_or_else(|| "<anon>".into()))
+        gimli::DW_TAG_structure_type | gimli::DW_TAG_class_type | gimli::DW_TAG_union_type => {
+            let union = match die.tag() {
+                gimli::DW_TAG_union_type => "union ",
+                _ => "",
+            };
+            let named = match die.attr_value(gimli::DW_AT_name) {
+                Some(_) => scoped(),
+                None => None,
+            };
+            match named {
+                Some(name) => format!("{union}{name}"),
+                // An anonymous one by what it holds.
+                None => format!(
+                    "{union}<anon>{:?}",
+                    class_shape_at(dwarf, unit, &die, index, depth + 1)
+                ),
+            }
         }
         gimli::DW_TAG_enumeration_type => {
             format!("enum {}", scoped().unwrap_or_else(|| "<anon>".into()))
@@ -9621,7 +9822,14 @@ fn walk_scopes<'a>(
         {
             (gimli::DW_TAG_compile_unit, String::new())
         } else {
-            (e.tag(), die_name(dwarf, unit, e).unwrap_or_default())
+            // A nameless type unit stub (clang nests a class's members in a stub of the
+            // class around them) is named as the class it stands for.
+            let name = die_name(dwarf, unit, e).or_else(|| {
+                e.attr_value(gimli::DW_AT_signature)?;
+                let (tu, to) = signature_target(dwarf, unit, e.offset())?;
+                die_name(dwarf, &tu, &tu.entry(to).ok()?)
+            });
+            (e.tag(), name.unwrap_or_default())
         };
         stack.push(step);
         if !visit(e, &stack) {
