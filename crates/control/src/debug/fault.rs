@@ -174,13 +174,19 @@ impl DebugSession {
         }
         // An instruction fetch: si_addr is the pc, or a later byte of the instruction
         // (one that straddles into the next page), where nothing executable is mapped.
+        // A decoded instruction bounds it by its length; only bytes that cannot be read
+        // or decoded at rip (straddling onto an unmapped page) leave the longest one.
+        let insn_end = original
+            .as_ref()
+            .map_or(disasm::MAX_INSN_LEN, |(_, len, _)| *len) as u64;
         let fetch = si_addr.is_some_and(|a| {
             a >= rip
-                && a - rip < disasm::MAX_INSN_LEN as u64
+                && a - rip < insn_end
                 && region_at(regions, a).is_none_or(|r| r.perms.as_bytes().get(2) != Some(&b'x'))
         });
+        let alignment_check = signo == libc::SIGBUS && code == 1;
         if let Some(a) = access.as_ref().filter(|_| !fetch) {
-            put_access(&mut out, a, si_addr);
+            put_access(&mut out, a, si_addr, alignment_check);
         } else if fetch {
             out["access"] = serde_json::json!("exec");
         }
@@ -291,7 +297,11 @@ fn unmapped_where(regions: &[memory::MemRegion], addr: u64) -> String {
 /// The access fields of `fault`: `access`, `size`, `operand`, `base_reg` / `base_value`,
 /// `index_reg` / `index_value` / `scale`, `effective_addr` and, when that is not
 /// `si_addr`'s, `effective_addr_note` (`addr` stays the kernel's `si_addr`).
-fn put_access(out: &mut Value, a: &MemAccess, si_addr: Option<u64>) {
+/// `alignment_note` only where misalignment is the cause: a BUS_ADRALN
+/// (`alignment_check`) whose operand is not naturally aligned, or a fault without
+/// `si_addr` (`SI_KERNEL`, a #GP) at a canonical address that misses the alignment the
+/// instruction itself demands (`movaps`, `vmovdqa`, `fxsave`, ...).
+fn put_access(out: &mut Value, a: &MemAccess, si_addr: Option<u64>, alignment_check: bool) {
     out["access"] = serde_json::json!(a.access);
     if let Some(size) = a.size {
         out["size"] = serde_json::json!(size);
@@ -310,17 +320,24 @@ fn put_access(out: &mut Value, a: &MemAccess, si_addr: Option<u64>) {
         return;
     };
     out["effective_addr"] = serde_json::json!(hex(ea));
-    let misaligned = a
+    let natural = a
         .size
         .filter(|&n| n > 1 && n.is_power_of_two() && n <= 64)
-        .is_some_and(|n| ea % n as u64 != 0);
-    if si_addr.is_none() && misaligned {
+        .filter(|&n| ea % n as u64 != 0);
+    let demanded = a
+        .align
+        .filter(|&n| si_addr.is_none() && disasm::is_canonical(ea) && ea % n as u64 != 0);
+    if let (true, Some(n)) = (alignment_check, natural) {
         out["alignment_note"] = serde_json::json!(format!(
-            "effective_addr {} is not aligned to the operand's {} bytes: an alignment check \
-             (#AC with EFLAGS.AC set), a split lock, or an aligned SSE/AVX move (movaps, \
-             vmovdqa: #GP) faults on that",
-            hex(ea),
-            a.size.unwrap_or(0)
+            "effective_addr {} is not aligned to the operand's {n} bytes: an alignment check \
+             (#AC with EFLAGS.AC set) or a split lock",
+            hex(ea)
+        ));
+    } else if let Some(n) = demanded {
+        out["alignment_note"] = serde_json::json!(format!(
+            "effective_addr {} is not aligned to the {n} bytes this instruction requires \
+             (#GP)",
+            hex(ea)
         ));
     }
     let within = |addr: u64| addr >= ea && addr - ea < a.size.unwrap_or(1).max(1) as u64;
@@ -392,25 +409,51 @@ mod tests {
             index: None,
             scale: 1,
             displacement: 0x18,
+            align: None,
         };
         let mut out = serde_json::json!({});
-        put_access(&mut out, &a, Some(0x1a));
+        put_access(&mut out, &a, Some(0x1a), false);
         assert_eq!(out["effective_addr"], "0x18");
         assert_eq!(out["base_reg"], "rax");
         assert_eq!(out["base_value"], "0x0");
         assert!(out.get("effective_addr_note").is_none(), "{out}");
         let mut out = serde_json::json!({});
-        put_access(&mut out, &a, None);
+        put_access(&mut out, &a, None, true);
         assert!(out.get("alignment_note").is_none(), "{out}");
         let odd = MemAccess {
             effective_addr: Some(0x19),
             ..a.clone()
         };
+        // BUS_ADRALN: a misaligned operand is the cause.
         let mut out = serde_json::json!({});
-        put_access(&mut out, &odd, None);
+        put_access(&mut out, &odd, None, true);
         assert!(text_of(&out["alignment_note"]).contains("0x19"), "{out}");
+        // A #GP of a plain mov: misalignment is not why it faulted.
         let mut out = serde_json::json!({});
-        put_access(&mut out, &a, Some(0x1000));
+        put_access(&mut out, &odd, None, false);
+        assert!(out.get("alignment_note").is_none(), "{out}");
+        // movaps demands 16 bytes: noted at a canonical address, never a non-canonical one.
+        let movaps = MemAccess {
+            size: Some(16),
+            align: Some(16),
+            effective_addr: Some(0x1008),
+            ..a.clone()
+        };
+        let mut out = serde_json::json!({});
+        put_access(&mut out, &movaps, None, false);
+        assert!(
+            text_of(&out["alignment_note"]).contains("16 bytes"),
+            "{out}"
+        );
+        let wild = MemAccess {
+            effective_addr: Some(0x8000_0000_0000_0008),
+            ..movaps.clone()
+        };
+        let mut out = serde_json::json!({});
+        put_access(&mut out, &wild, None, false);
+        assert!(out.get("alignment_note").is_none(), "{out}");
+        let mut out = serde_json::json!({});
+        put_access(&mut out, &a, Some(0x1000), false);
         assert!(out["effective_addr_note"]
             .as_str()
             .unwrap()

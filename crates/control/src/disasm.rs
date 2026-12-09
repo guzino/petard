@@ -142,6 +142,22 @@ pub struct MemAccess {
     pub index: Option<(&'static str, u64)>,
     pub scale: u32,
     pub displacement: i64,
+    /// Alignment the instruction itself demands of this operand, whatever EFLAGS.AC
+    /// says (#GP when missed): aligned SSE/AVX moves, `fxsave`, `cmpxchg16b`.
+    pub align: Option<usize>,
+}
+
+/// Alignment `mnemonic` demands of its memory operand of `size` bytes, if any.
+fn required_alignment(mnemonic: Mnemonic, size: Option<usize>) -> Option<usize> {
+    use Mnemonic::*;
+    match mnemonic {
+        Movaps | Movapd | Movdqa | Vmovaps | Vmovapd | Vmovdqa | Vmovdqa32 | Vmovdqa64
+        | Movntps | Movntpd | Movntdq | Movntdqa | Vmovntps | Vmovntpd | Vmovntdq | Vmovntdqa => {
+            size
+        }
+        Fxsave | Fxsave64 | Fxrstor | Fxrstor64 | Cmpxchg16b => Some(16),
+        _ => None,
+    }
 }
 
 /// The decoded instruction at the start of `bytes` (runtime address `rip`): its text,
@@ -242,6 +258,7 @@ pub fn fault_access(
             index,
             scale: m.scale(),
             displacement: m.displacement() as i64,
+            align: required_alignment(insn.mnemonic(), size),
         });
     }
     let holds = |a: &MemAccess, addr: u64| {
@@ -588,6 +605,21 @@ mod tests {
         let r = [("rsp", 0x7ffe0000), ("rcx", 0x0100_0000_0000_0000)];
         let a = fault_access(&wide, 0, regs(&r), None).unwrap().2.unwrap();
         assert!(!is_canonical(a.effective_addr.unwrap()), "{a:?}");
+
+        // movaps xmm0,xmmword ptr [rcx] demands 16-byte alignment; a plain mov none.
+        let a = fault_access(&[0x0f, 0x28, 0x01], 0, regs(&[("rcx", 8)]), None)
+            .unwrap()
+            .2
+            .unwrap();
+        assert_eq!((a.size, a.align), (Some(16), Some(16)), "{a:?}");
+        assert_eq!(
+            fault_access(&store, 0, regs(&[("rax", 0)]), None)
+                .unwrap()
+                .2
+                .unwrap()
+                .align,
+            None
+        );
 
         // lea reads nothing; undecodable bytes give nothing.
         let lea = [0x48, 0x8d, 0x40, 0x18];

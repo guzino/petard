@@ -59,8 +59,37 @@ __attribute__((noinline)) int straddle(int mapped) {
     int v = 7;
     return ((int (*)(int *))at)(&v);
 }
+/* `mov al,[rip+4]` (how 0, 1) or `mov [rip+4],al` (how 2), then `ret`, at page_end-8 of
+   an executable page: the instruction is whole there, its operand 2 bytes into the next
+   page, which is unmapped (0), PROT_NONE (1) or read-only (2). */
+__attribute__((noinline)) int near_page(int how) {
+    static const unsigned char load[] = { 0x8a, 0x05, 4, 0, 0, 0, 0xc3 };
+    static const unsigned char store[] = { 0x88, 0x05, 4, 0, 0, 0, 0xc3 };
+    unsigned char *p = mmap(0, 8192, PROT_READ | PROT_WRITE,
+                            MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    unsigned char *at = p + 4096 - 8;
+    memcpy(at, how == 2 ? store : load, sizeof load);
+    mprotect(p, 4096, PROT_READ | PROT_EXEC);
+    if (how == 0) munmap(p + 4096, 4096);
+    else mprotect(p + 4096, 4096, how == 1 ? PROT_NONE : PROT_READ);
+    return ((int (*)(void))at)();
+}
+__attribute__((noinline)) int noncanonical_read(void) {
+    int r;
+    __asm__ volatile("movabs $0x8000000000000001, %%rcx\n\tmovl (%%rcx), %0"
+                     : "=r"(r) : : "rcx", "memory");
+    return r;
+}
+__attribute__((noinline)) void misaligned_movaps(char *p) {
+    __asm__ volatile("movaps 1(%0), %%xmm0" : : "r"(p) : "xmm0", "memory");
+}
 int main(int argc, char **argv) {
     const char *k = argc > 1 ? argv[1] : "";
+    if (!strcmp(k, "near_unmapped")) return near_page(0);
+    if (!strcmp(k, "near_none")) return near_page(1);
+    if (!strcmp(k, "near_readonly")) return near_page(2);
+    if (!strcmp(k, "noncanon")) return noncanonical_read();
+    if (!strcmp(k, "movaps")) { char *p = aligned_alloc(64, 64); misaligned_movaps(p); }
     if (!strcmp(k, "adraln")) return misaligned_read(malloc(64));
     if (!strcmp(k, "straddle_unmapped")) return straddle(0);
     if (!strcmp(k, "straddle_noexec")) return straddle(1);
@@ -333,4 +362,73 @@ async fn straddling_instruction_fetch_is_an_exec_access() {
         }
     }
     assert!(wrong.is_empty(), "not reported as a fetch: {wrong:#?}");
+}
+
+/// A whole instruction near a page end whose data operand reaches into the next page:
+/// a data fault within 15 bytes of rip but past the instruction is no fetch.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn data_fault_just_past_the_instruction_is_no_fetch() {
+    let _serial = crate::tracer::TEST_SERIAL.lock().await;
+    let state = cc_state(
+        "gcc",
+        "c",
+        "debug-faults-near-page",
+        "faults",
+        FAULTS_FIXTURE,
+        &["-O0"],
+    )
+    .await;
+    let mut wrong = Vec::new();
+    for (kind, access, operand, class) in [
+        ("near_unmapped", "read", "byte ptr [rip+0x4]", "unmapped"),
+        ("near_none", "read", "byte ptr [rip+0x4]", "no_access"),
+        ("near_readonly", "write", "byte ptr [rip+0x4]", "read_only"),
+    ] {
+        let r = fault_stop(&state, kind, "SIGSEGV").await;
+        tool(&state, "reset", json!({})).await;
+        let f = &r["fault"];
+        let pc = r["pc"].as_u64().unwrap();
+        assert_eq!(pc & 0xfff, 0xff8, "{kind}: {r}");
+        assert_eq!(f["addr"], pc + 10, "{kind}: {r}");
+        let ok = f["access"] == access
+            && f["size"] == 1
+            && f["operand"] == operand
+            && f["effective_addr"] == f["addr_hex"]
+            && f["class"] == class;
+        if !ok {
+            wrong.push(format!("{kind}: {r}"));
+        }
+    }
+    assert!(wrong.is_empty(), "misread data faults: {wrong:#?}");
+}
+
+/// alignment_note only where misalignment is the cause: not on a #GP of a non-canonical
+/// pointer, but on a movaps of a canonical, misaligned address.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn alignment_note_only_where_alignment_faulted() {
+    let _serial = crate::tracer::TEST_SERIAL.lock().await;
+    let state = cc_state(
+        "gcc",
+        "c",
+        "debug-faults-align-note",
+        "faults",
+        FAULTS_FIXTURE,
+        &["-O0"],
+    )
+    .await;
+    let r = fault_stop(&state, "noncanon", "SIGSEGV").await;
+    tool(&state, "reset", json!({})).await;
+    let f = &r["fault"];
+    assert_eq!(f["code_name"], "SI_KERNEL", "{r}");
+    assert_eq!(f["class"], "non_canonical", "{r}");
+    assert_eq!(f["effective_addr"], "0x8000000000000001", "{r}");
+    assert!(f.get("alignment_note").is_none(), "{r}");
+
+    let r = fault_stop(&state, "movaps", "SIGSEGV").await;
+    tool(&state, "reset", json!({})).await;
+    let f = &r["fault"];
+    assert_eq!(f["code_name"], "SI_KERNEL", "{r}");
+    assert_eq!(f["size"], 16, "{r}");
+    assert_eq!(f["class"], "heap", "{r}");
+    assert!(text(&f["alignment_note"]).contains("16 bytes"), "{r}");
 }
