@@ -279,9 +279,15 @@ impl Task {
 /// namespace shows it (`petard_pid_seen_by`): a sender outside that namespace shows as
 /// pid 0, so with Petard inside it pid 0 is someone else's (a host-side `kill -STOP`, a
 /// sandbox supervisor). With Petard outside it (`None`, or not known) its own SIGSTOPs
-/// show as pid 0 too, and pid 0 is taken for Petard's. A new thread's start-up SIGSTOP
-/// also reads as `SI_USER` from pid 0 (the kernel queues it with no siginfo), but it is
-/// absorbed by `Task::awaiting_initial_stop` and never classified here.
+/// show as pid 0 too: the kernel zeroes `si_pid` for any sender in an ancestor pid
+/// namespace and keeps `si_code`, so Petard's `kill` and `tgkill` read as `SI_USER` and
+/// `SI_TKILL` from pid 0, exactly as a host-side `kill -STOP` or `tgkill` does (the
+/// `si_uid` too, under one uid). Those two are taken for Petard's (#727). Any other code
+/// from pid 0 is someone else's: Petard sends no SIGSTOP with `SI_QUEUE` but the one it
+/// queues again for another sender (`requeue_signal_with`), whose pid the kernel zeroes
+/// on the way. A new thread's start-up SIGSTOP also reads as `SI_USER` from pid 0 (the
+/// kernel queues it with no siginfo), but it is absorbed by `Task::awaiting_initial_stop`
+/// and never classified here.
 pub fn is_foreign_sigstop(si: Option<SigInfo>, petard_pid: Option<i32>) -> bool {
     is_foreign_signal(si, libc::SIGSTOP, petard_pid)
 }
@@ -290,10 +296,11 @@ pub fn is_foreign_sigstop(si: Option<SigInfo>, petard_pid: Option<i32>) -> bool 
 pub fn is_foreign_signal(si: Option<SigInfo>, signo: i32, petard_pid: Option<i32>) -> bool {
     let own = std::process::id() as i32;
     si.filter(|si| si.signo() == signo)
-        .and_then(|si| si.sender())
-        .is_some_and(|(pid, _)| match petard_pid {
+        .and_then(|si| si.sender().map(|(pid, _)| (pid, si.code())))
+        .is_some_and(|(pid, code)| match petard_pid {
             Some(petard) => pid != petard,
-            None => pid != 0 && pid != own,
+            None if pid == 0 => !matches!(code, libc::SI_USER | libc::SI_TKILL),
+            None => pid != own,
         })
 }
 
@@ -982,7 +989,8 @@ mod tests {
 
     /// #614: a SIGSTOP sent from outside the target's pid namespace reads as pid 0. With
     /// Petard in that namespace it is someone else's, kept by `detach`; with Petard
-    /// outside it, Petard's own read as pid 0 too and pid 0 stays Petard's.
+    /// outside it, Petard's own read as pid 0 too and pid 0 stays Petard's for the codes
+    /// they carry (`SI_USER`, `SI_TKILL`, #727).
     #[test]
     fn a_sigstop_from_outside_the_pid_namespace_is_foreign() {
         let own = std::process::id() as i32;
@@ -1003,7 +1011,15 @@ mod tests {
         }
         for code in [libc::SI_USER, libc::SI_TKILL, libc::SI_QUEUE] {
             assert!(is_foreign_sigstop(stop_from(code, 0), Some(own)), "{code}");
+        }
+        // #727: from outside, Petard's own `kill` and `tgkill` read as pid 0, as a
+        // host-side `kill -STOP` does; a `sigqueue`, or one Petard queued again for
+        // another sender, is someone else's.
+        for code in [libc::SI_USER, libc::SI_TKILL] {
             assert!(!is_foreign_sigstop(stop_from(code, 0), None), "{code}");
+        }
+        for code in [libc::SI_QUEUE, libc::SI_MESGQ] {
+            assert!(is_foreign_sigstop(stop_from(code, 0), None), "{code}");
         }
         // Reported or held, it goes with the detach.
         let policy = SignalPolicy::default();
