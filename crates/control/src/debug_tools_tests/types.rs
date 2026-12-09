@@ -1085,6 +1085,11 @@ async fn type_layout_refuses_same_named_anonymous_namespace_classes() {
             std::fs::write(&tu2, ANON_TU2_CPP).unwrap();
             let mut all = flags.to_vec();
             all.push(tu2.to_str().unwrap());
+            // clang writes a dynamic class's definition only where its vtable is homed
+            // (here the other unit), leaving `ABox.y` a declaration without its bases.
+            if cc.contains("clang") {
+                all.push("-fstandalone-debug");
+            }
             let state = cc_state(cc, "cpp", &name, "anon", src, &all).await;
             tool(&state, "launch", json!({ "binary": "anon" })).await;
             stop_at(
