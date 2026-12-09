@@ -7,6 +7,7 @@
 - **MCP `:7400` is outside the host Mutation Gate.** It is unauthenticated JSON-RPC. A client that connects to it directly bypasses host run control (step modes, gate pauses, Stop). Only `petard-host` should connect to it.
 - **Surface `:7410` routes are open to local callers**, except the host-only routes guarded by `PETARD_HOST_TOKEN` ([Bottom bar run control](#bottom-bar-run-control-surface-7410)) and the human-only routes, which must be signed by the desktop app ([Human-only routes](#human-only-routes-signed-by-the-desktop-app-778)). Read-only routes and routes the agent may also take (`POST /api/snapshots`) stay unguarded on purpose.
 - MCP auth on `:7400` is deferred to Memory tab phase M5.
+- **Secrets and the agent's shell.** Agent commands do not find the host token, the model keys or other credentials in their environment or in the daemons' `/proc` files (#772); see [isolation.md](isolation.md#secrets-and-the-agents-shell-772).
 
 ### Human-only routes: signed by the desktop app (#778)
 
@@ -178,6 +179,8 @@ and changes nothing, including fields listed before the bad one. Values set here
 environment while the host runs; on a restart the host starts from the environment and the
 desktop app re-sends its saved values automatically, once model settings have been applied in
 the app.
+
+**The model key and `base_url` (#772, #778).** `POST /model` can point `base_url` anywhere, and the host then sends the stored key there as `Authorization: Bearer <key>`. That is why `/model`, `/model/key` and `/model/test` are human-only routes that must be signed by the desktop app ([Human-only routes](#human-only-routes-signed-by-the-desktop-app-778)); agent commands cannot read the key from their environment or the daemons' `/proc` files either ([isolation.md](isolation.md#secrets-and-the-agents-shell-772)).
 
 #### `POST /model/key`
 

@@ -843,7 +843,12 @@ where
         .kill_on_drop(true)
         .env("GIT_TERMINAL_PROMPT", "0")
         .env("GIT_CONFIG_NOSYSTEM", "1")
-        .env("HOME", "/tmp");
+        .env("HOME", "/tmp")
+        // The proxy, which may have been sealed out of the process env for its password
+        // (#772), goes to this git only.
+        .envs(crate::env_source::proxy_env(
+            &crate::env_source::EnvSource::process(),
+        ));
     if let (Some(a), Some(guard)) = (auth, askpass.as_ref()) {
         cmd.env("GIT_ASKPASS", &guard.path)
             .env("PETARD_GIT_USER", &a.username)

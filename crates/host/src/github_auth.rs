@@ -664,7 +664,7 @@ async fn request_installation_token(
     if !session_bearer_stays_on_api_host(api_base, &url) {
         anyhow::bail!("refusing to send the app jwt to a different host");
     }
-    let client = reqwest::Client::builder()
+    let client = crate::env_source::http_client_builder()
         .redirect(reqwest::redirect::Policy::none())
         .connect_timeout(Duration::from_secs(5))
         .timeout(Duration::from_secs(10))
@@ -925,7 +925,7 @@ pub(crate) async fn fetch_login(
     if !session_bearer_stays_on_api_host(api_base, &url) {
         return Err("refusing to send the session token to a different host");
     }
-    let client = reqwest::Client::builder()
+    let client = crate::env_source::http_client_builder()
         .redirect(reqwest::redirect::Policy::none())
         .connect_timeout(Duration::from_secs(5))
         .timeout(Duration::from_secs(10))

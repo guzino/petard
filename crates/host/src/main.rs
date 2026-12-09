@@ -30,6 +30,9 @@ mod review_client;
 mod run_control;
 #[cfg(test)]
 mod run_control_tests;
+// One environment policy for sandbox commands, shared with petard-control (#772).
+#[path = "../../control/src/sandbox_env.rs"]
+mod sandbox_env;
 mod sweep;
 mod terminal;
 mod terminal_session;
@@ -5197,6 +5200,12 @@ async fn serve_http(bind: &str, state: Arc<Mutex<HostState>>) -> Result<()> {
 
 #[tokio::main]
 async fn main() -> Result<()> {
+    // Take the secrets (host token, model keys, GitHub tokens) out of the environment
+    // before anything reads it or starts a child: petard-host keeps the values, no child
+    // inherits them. Non-dumpable, so the agent's shell (same uid) cannot read them from
+    // /proc/<pid>/environ or /proc/<pid>/mem either (#772).
+    let sealed = env_source::seal_process_secrets();
+    let dumpable = sandbox_env::deny_same_uid_inspection();
     tracing_subscriber::fmt()
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env()
@@ -5204,6 +5213,13 @@ async fn main() -> Result<()> {
         )
         .with_writer(std::io::stderr)
         .init();
+    if let Err(e) = dumpable {
+        tracing::warn!("could not make petard-host non-dumpable: {e}");
+    }
+    tracing::info!(
+        secrets_removed = sealed,
+        "secrets kept out of child environments"
+    );
 
     let cli = Cli::parse();
     let control = std::env::var("PETARD_CONTROL")

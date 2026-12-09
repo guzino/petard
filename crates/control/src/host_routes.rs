@@ -70,10 +70,6 @@ impl HostRoutes {
         self
     }
 
-    pub fn from_env(gate: Arc<InterruptGate>) -> Self {
-        Self::new(gate, std::env::var("PETARD_HOST_TOKEN").ok())
-    }
-
     /// The desktop app's public key (hex) when one is configured, for `/health`.
     pub fn human_key(&self) -> Option<String> {
         self.human.public_key_hex()
