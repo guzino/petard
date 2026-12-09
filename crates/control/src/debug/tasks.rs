@@ -67,26 +67,82 @@ impl DebugSession {
             .filter(|r| syscalls::may_be_interrupted(&sys_regs(r)))
             .map(|_| self.breakpoint_shadow())
             .unwrap_or_default();
-        let Ok(slot) = self.active_slot_mut() else {
+        let Ok(slot) = self.active_slot() else {
             return;
         };
-        let Some(task) = slot.tasks.get_mut(tid) else {
+        let Some(task) = slot.tasks.get(tid) else {
             return;
         };
-        task.resume_pc = regs.map(|r| r.rip);
         // At the syscall-entry stop of a `restart_syscall` that a stepped restart entered
         // (#707), the call it continues is still the one remembered.
         let entering = regs.is_some_and(|r| r.rax as i64 == -(libc::ENOSYS as i64))
             && task.restart_block.is_some()
             && at_syscall_entry_stop(tid);
+        let interrupted = regs.filter(|_| !entering).and_then(|regs| {
+            interrupted_syscall_of(tid, &regs, task.restart_block.as_ref(), &shadow)
+        });
+        let deliver = task.deliver;
+        let kept = task.restart_onto.filter(|o| {
+            regs.is_some_and(|r| {
+                // Still inside the handler a signal of that resume ran (below the stack
+                // pointer of the call it interrupted), or stopped on the site after the
+                // kernel moved RIP back: the restart's trap is yet to come.
+                (o.via_handler && r.rsp < o.rsp) || (r.rip == o.site && r.rsp == o.rsp)
+            })
+        });
+        let onto = match (regs, &interrupted) {
+            (Some(regs), Some(i)) => self.restart_onto(tid, &regs, i.restart, deliver),
+            _ => None,
+        };
+        let Some(task) = self
+            .active_slot_mut()
+            .ok()
+            .and_then(|slot| slot.tasks.get_mut(tid))
+        else {
+            return;
+        };
+        task.resume_pc = regs.map(|r| r.rip);
+        task.restart_onto = onto.or(kept);
         if entering {
             return;
         }
-        task.restart_block = regs.and_then(|regs| {
-            let interrupted =
-                interrupted_syscall_of(tid, &regs, task.restart_block.as_ref(), &shadow);
-            syscalls::restart_block_after_resume(interrupted.as_ref())
-        });
+        task.restart_block = syscalls::restart_block_after_resume(interrupted.as_ref());
+    }
+
+    /// `Task::restart_onto` for thread `tid`, about to resume with `deliver` from a stop
+    /// inside a call (`regs`) whose return value is the kernel's `restart` code: the
+    /// planted `syscall` site the kernel restarts the call onto, if it may (#722).
+    ///
+    /// The kernel restarts any such call when no handler runs (no signal, an ignored one,
+    /// or one whose default action is no handler's). A handler ends `-ERESTARTNOHAND`
+    /// and `-ERESTART_RESTARTBLOCK` calls with EINTR, restarts `-ERESTARTNOINTR` ones,
+    /// and `-ERESTARTSYS` ones only with `SA_RESTART`, which /proc does not show: those
+    /// are told at the trap (`RestartOnto::via_handler`).
+    fn restart_onto(
+        &self,
+        tid: i32,
+        regs: &libc::user_regs_struct,
+        restart: Option<&'static str>,
+        deliver: Option<Signal>,
+    ) -> Option<threads::RestartOnto> {
+        let restart = restart?;
+        if self.int3_lifted() {
+            return None;
+        }
+        let site = regs.rip.checked_sub(SYSCALL_INSN_LEN)?;
+        let slot = self.active_slot().ok()?;
+        slot.software_ids_at(site).first()?;
+        let handled = deliver.is_some_and(|sig| caught_by_program(tid, sig));
+        let via_handler = match (handled, restart) {
+            (false, _) | (true, "ERESTARTNOINTR") => false,
+            (true, "ERESTARTSYS") => true,
+            (true, _) => return None,
+        };
+        self.syscall_insn_at(site).then_some(threads::RestartOnto {
+            site,
+            rsp: regs.rsp,
+            via_handler,
+        })
     }
 
     fn resume_task(&mut self, tid: i32) -> Result<()> {

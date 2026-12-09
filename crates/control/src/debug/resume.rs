@@ -9,6 +9,17 @@ use super::*;
 /// task in uninterruptible sleep only takes it when the sleep ends.
 pub(super) const TIMEOUT_STOP_GRACE: Duration = Duration::from_secs(2);
 
+/// `kind` of the internal result of `resume_and_wait` for the trap of a restarted call
+/// (`absorb_restart_trap`, #722): never reported, `cont_inner` resumes again.
+const RESTARTED_CALL: &str = "internal:restarted_call";
+
+fn restarted_call() -> StopReason {
+    StopReason {
+        kind: RESTARTED_CALL.into(),
+        ..Default::default()
+    }
+}
+
 impl DebugSession {
     pub fn stop(&mut self) -> Result<serde_json::Value> {
         let pid = self.require_pid()?;
@@ -145,7 +156,10 @@ impl DebugSession {
                 reason.thread_summary = self.thread_summary();
                 // Threads that did not take the stop are not known to be blocked.
                 if reason.unstopped_tids.is_none() {
-                    reason.idle = reason.thread_summary.as_ref().and_then(Self::idle_of);
+                    (reason.idle, reason.wakes_by_itself) = reason
+                        .thread_summary
+                        .as_ref()
+                        .map_or((None, None), Self::idle_of);
                 }
             }
         }
@@ -213,6 +227,20 @@ impl DebugSession {
                         Some(name) => Value::from(name),
                         None => Value::from(format!("syscall {}", sc["nr"])),
                     };
+                    // A call with a timeout returns by itself (#722).
+                    let args = sc["args"]
+                        .as_array()
+                        .map(|a| a.iter().map(|v| v.as_u64().unwrap_or(0)).collect())
+                        .and_then(|a: Vec<u64>| <[u64; 6]>::try_from(a).ok());
+                    let timed = match (sc["name"].as_str(), args) {
+                        (Some(name), Some(args)) => {
+                            syscalls::wakes_by_itself(name, &args, sc["restarted"] == true)
+                        }
+                        _ => false,
+                    };
+                    if timed {
+                        row["wakes_by_itself"] = Value::Bool(true);
+                    }
                 }
                 row
             })
@@ -220,15 +248,39 @@ impl DebugSession {
         Some(Value::Array(summary))
     }
 
-    /// `idle` of a timeout's `thread_summary`: every thread was blocked in a call.
-    fn idle_of(summary: &Value) -> Option<bool> {
-        let rows = summary.as_array()?;
-        (!rows.is_empty() && rows.iter().all(|t| t.get("syscall").is_some())).then_some(true)
+    /// `idle` and `wakes_by_itself` of a timeout's `thread_summary`, when every thread was
+    /// blocked in a call: `idle` when none of those calls has a timeout (only something
+    /// outside the target ends the wait), `wakes_by_itself` when one has (#722).
+    fn idle_of(summary: &Value) -> (Option<bool>, Option<bool>) {
+        let Some(rows) = summary.as_array() else {
+            return (None, None);
+        };
+        if rows.is_empty() || !rows.iter().all(|t| t.get("syscall").is_some()) {
+            return (None, None);
+        }
+        if rows.iter().any(|t| t["wakes_by_itself"] == true) {
+            (None, Some(true))
+        } else {
+            (Some(true), None)
+        }
     }
 
     /// Report a stop held while the last one was taken, without resuming anything.
     pub(super) fn report_held_stop(&mut self) -> Option<Result<StopReason>> {
+        self.report_held_stop_or_restart(false)
+    }
+
+    /// `report_held_stop`; with `restart_traps`, a held trap of a restarted call
+    /// (`absorb_restart_trap`, #722) is no stop: `RESTARTED_CALL` is returned for it.
+    fn report_held_stop_or_restart(&mut self, restart_traps: bool) -> Option<Result<StopReason>> {
         let (tid, status) = self.active_slot_mut().ok()?.tasks.take_held()?;
+        if restart_traps {
+            match self.absorb_restart_trap(tid, status) {
+                Ok(true) => return Some(Ok(restarted_call())),
+                Ok(false) => {}
+                Err(e) => return Some(Err(e)),
+            }
+        }
         let seen = self
             .active_slot()
             .ok()?
@@ -242,10 +294,18 @@ impl DebugSession {
     /// Resume every thread and wait for the next stop. At `deadline` the target is sent
     /// one SIGSTOP through the interrupt gate (stale-SIGSTOP accounting included) and
     /// that stop is reported as `kind: "timeout"`.
+    ///
+    /// The trap of a call the kernel restarted onto a planted `syscall` site is no stop
+    /// (`absorb_restart_trap`, #722): the target is resumed again, the restart entered
+    /// by the step-off of the site.
     pub(super) fn cont_inner(&mut self, deadline: Option<Instant>) -> Result<StopReason> {
-        let reason = self.resume_and_wait(deadline)?;
-        self.take_owed_interrupt_sigstop();
-        Ok(reason)
+        loop {
+            let reason = self.resume_and_wait(deadline)?;
+            self.take_owed_interrupt_sigstop();
+            if reason.kind != RESTARTED_CALL {
+                return Ok(reason);
+            }
+        }
     }
 
     /// An interrupt's SIGSTOP that lost the race to another stop is still queued for the
@@ -337,7 +397,7 @@ impl DebugSession {
             }
             // A second thread stopped while the first stop was being reported: report it
             // now without resuming anything.
-            if let Some(reason) = self.report_held_stop() {
+            if let Some(reason) = self.report_held_stop_or_restart(true) {
                 return reason;
             }
             self.gate.enter(pid.as_raw());
@@ -459,6 +519,7 @@ impl DebugSession {
                 };
             }
             break match status {
+                Some(status) if self.absorb_restart_trap(tid, status)? => restarted_call(),
                 Some(status) => self.report_task_stop(tid, status)?,
                 None => self.report_exiting(tid)?,
             };

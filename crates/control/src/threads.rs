@@ -84,6 +84,11 @@ pub struct Task {
     /// interrupted it with `-ERESTART_RESTARTBLOCK`. The kernel continues it as
     /// `restart_syscall`, whose own registers no longer say what it waits for.
     pub restart_block: Option<crate::syscalls::SyscallCall>,
+    /// Resumed from a stop inside a call the kernel restarts onto a planted `syscall`
+    /// breakpoint site, with nothing to step it into the call first (a signal delivered
+    /// on that resume, or a resume from inside the wait loop, #722): the trap the
+    /// restart runs into is no hit (`absorb_restart_trap`).
+    pub restart_onto: Option<RestartOnto>,
     /// Reported in its PTRACE_EVENT_EXIT stop: the next resume ends it.
     pub exiting: bool,
     /// Seen in its PTRACE_EVENT_EXIT stop (#490). Once resumed from it the task is
@@ -98,6 +103,19 @@ pub struct Task {
     /// SIGSTOP sent from outside the pid namespace: the one it next takes so is its
     /// start-up stop, not someone else's.
     pub startup_sigstop_queued: bool,
+}
+
+/// Where a restarted call traps (`Task::restart_onto`, #722).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RestartOnto {
+    /// The planted `syscall` instruction the kernel moves RIP back onto.
+    pub site: u64,
+    /// RSP at the stop inside the call: the restart traps with it unchanged.
+    pub rsp: u64,
+    /// The resume delivered a signal to a handler of the program's, which may or may
+    /// not restart the call (`SA_RESTART`): the trap is the restart only when the
+    /// handler's signal frame saved RIP on `site`.
+    pub via_handler: bool,
 }
 
 /// SIGTRAP in a thread's mask and pending sets when `PTRACE_CONT` resumed it (#657).

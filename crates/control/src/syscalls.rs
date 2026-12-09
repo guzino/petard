@@ -602,9 +602,80 @@ pub fn restart_block_after_resume(interrupted: Option<&Interrupted>) -> Option<S
         .map(|i| i.call.clone())
 }
 
+/// A blocking call `name` with `args` has a timeout (#722): it returns by itself when
+/// that runs out, so a thread blocked in it waits for nothing outside the target alone.
+/// `restarted`: the thread is in `restart_syscall`, which the kernel only continues
+/// calls with a timeout in (`nanosleep`, `clock_nanosleep`, `poll`, futex waits).
+/// A socket's `SO_RCVTIMEO` and the like are not seen here.
+pub fn wakes_by_itself(name: &str, args: &[u64; 6], restarted: bool) -> bool {
+    const FUTEX_PRIVATE: u64 = 128;
+    const FUTEX_CLOCK_REALTIME: u64 = 256;
+    // FUTEX_WAIT, FUTEX_LOCK_PI, FUTEX_WAIT_BITSET, FUTEX_WAIT_REQUEUE_PI, FUTEX_LOCK_PI2.
+    const FUTEX_TIMED_WAITS: [u64; 5] = [0, 6, 9, 11, 13];
+    if restarted {
+        return true;
+    }
+    // A millisecond count (negative: none) or a pointer to a timeout (null: none).
+    let millis = |i: usize| args[i] as i32 >= 0;
+    let pointer = |i: usize| args[i] != 0;
+    match name.strip_suffix("_time64").unwrap_or(name) {
+        "nanosleep" | "clock_nanosleep" | "restart_syscall" => true,
+        "poll" => millis(2),
+        "epoll_wait" | "epoll_pwait" => millis(3),
+        "ppoll" | "rt_sigtimedwait" => pointer(2),
+        "epoll_pwait2" | "futex_waitv" | "semtimedop" => pointer(3),
+        "select" | "_newselect" | "pselect6" | "io_getevents" | "io_pgetevents"
+        | "mq_timedreceive" | "mq_timedsend" | "recvmmsg" | "futex_wait" => pointer(4),
+        "futex" => {
+            let cmd = args[1] & !(FUTEX_PRIVATE | FUTEX_CLOCK_REALTIME);
+            FUTEX_TIMED_WAITS.contains(&cmd) && pointer(3)
+        }
+        _ => false,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn calls_with_a_timeout_wake_by_themselves() {
+        let none = [0u64; 6];
+        let with = |i: usize, v: u64| {
+            let mut a = [0u64; 6];
+            a[i] = v;
+            a
+        };
+        assert!(wakes_by_itself("nanosleep", &none, false));
+        assert!(wakes_by_itself("clock_nanosleep_time64", &none, false));
+        assert!(wakes_by_itself("read", &none, true));
+        assert!(!wakes_by_itself("read", &none, false));
+        assert!(!wakes_by_itself("pause", &none, false));
+        assert!(wakes_by_itself("poll", &none, false));
+        assert!(!wakes_by_itself("poll", &with(2, u64::MAX), false));
+        assert!(!wakes_by_itself(
+            "epoll_wait",
+            &with(3, (-1i64) as u64),
+            false
+        ));
+        assert!(wakes_by_itself("epoll_wait", &with(3, 2000), false));
+        assert!(!wakes_by_itself("ppoll", &none, false));
+        assert!(wakes_by_itself("ppoll", &with(2, 0x7000), false));
+        assert!(wakes_by_itself("pselect6", &with(4, 0x7000), false));
+        assert!(!wakes_by_itself("select", &none, false));
+        // FUTEX_WAIT_PRIVATE with and without a timeout; FUTEX_WAKE never blocks.
+        let mut futex = with(3, 0x7000);
+        futex[1] = 128;
+        assert!(wakes_by_itself("futex", &futex, false));
+        futex[3] = 0;
+        assert!(!wakes_by_itself("futex", &futex, false));
+        futex[1] = 1;
+        futex[3] = 0x7000;
+        assert!(!wakes_by_itself("futex", &futex, false));
+        // FUTEX_WAIT_BITSET_PRIVATE|FUTEX_CLOCK_REALTIME, as pthread_cond_timedwait.
+        futex[1] = 9 | 128 | 256;
+        assert!(wakes_by_itself("futex", &futex, false));
+    }
 
     #[test]
     fn syscall_names_are_sorted_and_name_blocking_calls() {

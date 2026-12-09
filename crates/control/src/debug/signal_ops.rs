@@ -741,6 +741,12 @@ pub(super) fn start_mask_watch(task: &mut threads::Task) {
     task.mask_watch = None;
 }
 
+/// The program has a handler installed for `sig` (`SigCgt`): delivering it runs that
+/// handler (#722).
+pub(super) fn caught_by_program(tid: i32, sig: Signal) -> bool {
+    sigset_in(&proc_status_sigsets(tid), "SigCgt:").is_some_and(|m| m & sig.mask_bit() != 0)
+}
+
 /// `/proc/<tid>/status`, for its signal sets.
 fn proc_status_sigsets(tid: i32) -> String {
     fs::read_to_string(format!("/proc/{tid}/status")).unwrap_or_default()

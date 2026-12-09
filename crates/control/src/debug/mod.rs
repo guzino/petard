@@ -198,12 +198,18 @@ pub struct StopReason {
     /// the hang without a `select_thread` + `backtrace` per thread.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub thread_summary: Option<Value>,
-    /// `kind: "timeout"`: true when every thread was blocked in a system call when the
-    /// timeout stopped it (`thread_summary` names each one's `syscall`): the target waits
-    /// for something outside it (input, a signal, a peer) or is deadlocked, and another
-    /// `continue` alone changes nothing (#707).
+    /// `kind: "timeout"`: true when every thread was blocked in a system call with no
+    /// timeout when the timeout stopped it (`thread_summary` names each one's `syscall`):
+    /// the target waits for something outside it (input, a signal, a peer) or is
+    /// deadlocked, and another `continue` alone changes nothing (#707).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub idle: Option<bool>,
+    /// `kind: "timeout"`: true, in place of `idle`, when every thread was blocked in a
+    /// system call and at least one of those calls has a timeout (`nanosleep`, a timed
+    /// `poll`, `epoll_wait` or futex wait; its `thread_summary` row says
+    /// `wakes_by_itself`): the target runs on by itself when that timeout expires (#722).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wakes_by_itself: Option<bool>,
     /// Hint linking a crash to the debugger, e.g. a software breakpoint planted inside
     /// the faulting instruction.
     #[serde(default, skip_serializing_if = "Option::is_none")]
