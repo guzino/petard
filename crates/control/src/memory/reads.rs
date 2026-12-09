@@ -313,7 +313,9 @@ pub fn eval(view: &MemoryView, src: Source, body: &[u8]) -> Reply {
                 json!({ "reason": "no_regs", "target_id": target_id(t.pid) }),
             );
         };
-        let result = crate::eval::evaluate_expr(&req.expr, &regs.regs, |addr, len| {
+        // Registers and memory of the view only: no symbol tables here.
+        let mut lookup = crate::eval::no_symbols;
+        let result = crate::eval::evaluate_expr(&req.expr, &regs.regs, &mut lookup, |addr, len| {
             let end = addr
                 .checked_add(len as u64)
                 .ok_or_else(|| anyhow::anyhow!("address overflow at 0x{addr:x}"))?;

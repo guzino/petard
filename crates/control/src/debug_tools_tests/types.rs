@@ -2066,6 +2066,135 @@ async fn type_layout_matches_template_spellings() {
     }
 }
 
+/// The program of [`template_classes_gcc_names_alike_are_told_apart`] (#757): gcc names
+/// the `int`, `short` and `signed char` 97 of a `template <auto V>` all `A<97>`; `Two`
+/// derives virtually from two of them, at the offsets `g_offs` holds.
+const ALIKE_NAMES_CPP: &str = r#"template <auto V> struct A { char pad[sizeof(V) * 100]; int x; };
+template <> struct A<97> { int x; };
+A<97> g_int; A<(signed char)97> g_sc; A<(short)97> g_sh; char g_after[4096];
+struct Two : virtual A<(short)97>, virtual A<(signed char)97> { int t; virtual ~Two() {} };
+Two g_two;
+struct Offs { long sh, sc; } g_offs;
+#define OFF(o, p) ((char *)(p) - (char *)&(o))
+int g_marked;
+__attribute__((noinline)) void mark() {
+  asm volatile("" ::: "memory");
+  g_marked++;
+}
+int main() {
+  g_offs.sh = OFF(g_two, static_cast<A<(short)97> *>(&g_two));
+  g_offs.sc = OFF(g_two, static_cast<A<(signed char)97> *>(&g_two));
+  mark();
+  return g_int.x + g_sc.x + g_sh.x + g_two.t + g_after[0];
+}
+"#;
+
+/// Needs g++ (clang++ too when installed). Classes gcc names alike are told apart by
+/// their template value parameter (#757): an untyped `A<97>` is refused under gcc, by
+/// `type_layout` and by a `write_memory` field write, which leaves memory as it was
+/// (the 104-byte `signed char` class's `x` lies 100 bytes past the 4-byte `g_int`); a
+/// typed `A<(short)97>` lays out and writes the `short` class; and both virtual bases
+/// of `Two` (RTTI `A<(short)97>` and `A<(signed char)97>`) are placed at the offsets the
+/// program computes.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn template_classes_gcc_names_alike_are_told_apart() {
+    let _serial = crate::tracer::TEST_SERIAL.lock().await;
+    let src = ALIKE_NAMES_CPP;
+    let line_of = |text: &str| src.lines().position(|l| l.contains(text)).unwrap() + 1;
+    for cc in compilers("g++", "clang++") {
+        for flags in [
+            &["-std=c++17", "-O0", "-gdwarf-5"][..],
+            &["-std=c++17", "-O0", "-gdwarf-4", "-fdebug-types-section"],
+        ] {
+            let run = format!("{cc} {flags:?}");
+            let name = format!("debug-757-alike-{cc}-{}", flags.join(""));
+            let state = cc_state(cc, "cpp", &name, "al", src, flags).await;
+            tool(&state, "launch", json!({ "binary": "al" })).await;
+            stop_at(
+                &state,
+                json!(format!("al.cpp:{}", line_of("g_marked++"))),
+                false,
+            )
+            .await;
+            let offs = detailed_members(&state, "Offs", "g_offs").await;
+            let off = |name: &str| -> Value {
+                let m = offs.iter().find(|(n, _)| n == name).unwrap();
+                m.1["value"].clone()
+            };
+            // Both virtual bases of `Two`, told apart by size, where the program has them.
+            let two = tool(
+                &state,
+                "type_layout",
+                json!({ "type": "Two", "addr": "g_two", "depth": 1, "detail": true }),
+            )
+            .await;
+            for (size, at) in [(204, off("sh")), (104, off("sc"))] {
+                assert!(at.as_u64().is_some(), "{run}: {at}");
+                let base = two["members"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .find(|m| m["virtual"] == true && m["size"] == size)
+                    .unwrap_or_else(|| panic!("{run}: {size}: {two}"));
+                assert_eq!(base["offset"], at, "{run}: {size}: {two}");
+                assert_eq!(base["offset_from_vtable"], true, "{run}: {size}: {two}");
+            }
+            // Typed spellings: each its own class.
+            for (ty, at, size) in [
+                ("A<(short)97>", "g_sh", 204),
+                ("A<(signed char)97>", "g_sc", 104),
+                ("A<(int)97>", "g_int", 4),
+            ] {
+                let v = tool(&state, "type_layout", json!({ "type": ty, "addr": at })).await;
+                assert_eq!(v["size"], size, "{run}: {ty}: {v}");
+            }
+            let write = |ty: &str, at: &str, value: i64| {
+                let state = state.clone();
+                let args = json!({ "addr": at, "type": ty, "field": "x", "value": value });
+                async move { call_tool("write_memory", args, &state).await }
+            };
+            write("A<(short)97>", "g_sh", 61)
+                .await
+                .unwrap_or_else(|e| panic!("{run}: {e}"));
+            let v = tool(
+                &state,
+                "type_layout",
+                json!({ "type": "A<(short)97>", "addr": "g_sh", "detail": true, "fields": ["x"] }),
+            )
+            .await;
+            assert_eq!(v["members"][0]["offset"], 200, "{run}: {v}");
+            assert_eq!(v["members"][0]["value"], 61, "{run}: {v}");
+            // The untyped name: refused under gcc, listing the classes; clang's is the int.
+            let read = json!({ "addr": "g_int", "len": 4096 });
+            let before = tool(&state, "read_memory", read.clone()).await["data_hex"].clone();
+            let laid = call_tool("type_layout", json!({ "type": "A<97>" }), &state).await;
+            let written = write("A<97>", "g_int", 7).await;
+            let after = tool(&state, "read_memory", read).await["data_hex"].clone();
+            if cc == "g++" {
+                let e = laid.expect_err(&run).to_string();
+                assert!(e.contains("different types"), "{run}: {e}");
+                assert!(e.contains("A<(signed char)97> (104 bytes)"), "{run}: {e}");
+                assert!(!e.contains("unreadable"), "{run}: {e}");
+                let e = written.expect_err(&run).to_string();
+                assert!(e.contains("A<(short)97> (204 bytes)"), "{run}: {e}");
+                assert_eq!(before, after, "{run}");
+            } else {
+                assert_eq!(laid.unwrap()["size"], 4, "{run}");
+                written.unwrap_or_else(|e| panic!("{run}: {e}"));
+                let x = tool(
+                    &state,
+                    "type_layout",
+                    json!({ "type": "A<97>", "addr": "g_int", "detail": true }),
+                )
+                .await;
+                assert_eq!(x["members"][0]["value"], 7, "{run}: {x}");
+            }
+            let exit = cont_to_exit(&state).await;
+            assert_eq!(exit["stop_reason"]["kind"], "exited", "{run}: {exit}");
+        }
+    }
+}
+
 /// The program of [`write_memory_keeps_multi_character_literals_apart`]: `'\0101'` is
 /// an `int` of two characters (2097), not the octal escape of `'A'`, so `gmc` is an
 /// `A<2097>` of 4 bytes beside the 1804-byte `A<'A'>`.

@@ -346,7 +346,8 @@ impl DebugSession {
             let spec = bp.origin.as_ref().map(|o| o.spec.clone());
             let planted = self
                 .exec_address_of(&bp)
-                .and_then(|addr| self.plant_after_exec(t, bp, addr));
+                .and_then(|addr| Ok((addr, self.recompile_at_exec(t, bp)?)))
+                .and_then(|(addr, bp)| self.plant_after_exec(t, bp, addr));
             match planted {
                 Ok(addr) => {
                     let location = self.resolver().ok().and_then(|r| r.label(addr));
@@ -417,6 +418,40 @@ impl DebugSession {
             }
         }
         Ok(addr)
+    }
+
+    /// `bp` with its condition and captures compiled again for the image just exec'd
+    /// (#441): the symbols they name are looked up in the new image, whose addresses
+    /// can differ. One that no longer resolves there (a shared library's symbol: no
+    /// library is mapped yet at the exec stop) drops the breakpoint, with the reason.
+    fn recompile_at_exec(&mut self, t: Pid, mut bp: Breakpoint) -> Result<Breakpoint, String> {
+        if bp.condition.is_none() && bp.capture_exprs.is_none() {
+            return Ok(bp);
+        }
+        let regs = get_user_regs(t).map_err(|e| format!("{e:#}"))?;
+        let mut lookup = self.symbol_lookup();
+        if let Some(cond) = &bp.condition {
+            let text = cond.text().to_string();
+            let again = crate::eval::compile(&text, &regs, &mut lookup).map_err(|e| {
+                format!("condition `{text}` does not resolve in the new image: {e:#}")
+            })?;
+            bp.condition = Some(Arc::new(again));
+        }
+        if let Some(exprs) = &bp.capture_exprs {
+            let again = exprs
+                .iter()
+                .map(|c| {
+                    crate::eval::compile(c.text(), &regs, &mut lookup).map_err(|e| {
+                        format!(
+                            "capture `{}` does not resolve in the new image: {e:#}",
+                            c.text()
+                        )
+                    })
+                })
+                .collect::<Result<Vec<_>, String>>()?;
+            bp.capture_exprs = Some(Arc::from(again));
+        }
+        Ok(bp)
     }
 
     /// Plant `bp` at `addr` in the new image through the exec'ing thread `t`, keeping

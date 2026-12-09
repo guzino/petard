@@ -71,6 +71,11 @@ pub struct Task {
     /// which would merge into it again if it were queued before), or is queued on any
     /// other `PTRACE_CONT` (not from the site with its `int3` in place), or on detach.
     pub owed_program_trap: Option<(u64, SigInfo)>,
+    /// Resumed by `PTRACE_CONT` (or `PTRACE_SYSCALL`) onto this site of an `int3` of ours,
+    /// at this RSP, with SIGTRAP blocked, no signal delivered and no call to restart: the
+    /// first instruction the thread runs is that `int3` (#677). Set anew at each resume,
+    /// cleared at a step and once its next stop is reported.
+    pub resumed_onto_int3: Option<(u64, u64)>,
     /// RIP when that stop was reported: the faulting instruction of a fault, kept
     /// because `set_regs` may move RIP before the resume.
     pub signal_pc: Option<u64>,
