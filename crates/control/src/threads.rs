@@ -56,6 +56,11 @@ pub struct Task {
     /// Syscall stops left to watch for the C library to restore this thread's mask
     /// after its block-all around `clone` (#719); `None` while it is not inside one.
     pub mask_watch: Option<u8>,
+    /// The thread runs under a seccomp filter (`Seccomp:` in /proc), read at most once
+    /// per block-all watch (#734): such a filter can fail the C library's mask restore
+    /// after its entry stop, so the watch waits for the exit stop. `None` until read;
+    /// forgotten at each clone, fork or vfork event.
+    pub seccomp_filtered: Option<bool>,
     /// The program's own SIGTRAP, blocked and pending, that a debugger trap merged into
     /// (#657): taken out of that stop, it is queued to the thread again, blocked again,
     /// on the next `PTRACE_CONT` or detach, not on a single-step (whose own trap would

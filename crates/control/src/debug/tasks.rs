@@ -103,7 +103,9 @@ impl DebugSession {
             .is_some_and(|site| self.int3_planted_before(Pid::from_raw(tid), site + 1));
         // With no breakpoint or watchpoint of ours, no trap of ours can come before the
         // thread's next stop, and nothing reads SIGTRAP's state for the resume until
-        // then: a thread inside the C library's block-all is not watched (#734).
+        // then: a thread inside the C library's block-all is not watched (#734). Every
+        // trap source of ours must count here: an int3 or debug register Petard plants
+        // for itself outside `slot.breakpoints` would have to be added.
         let traps_armed = !self.active_slot()?.breakpoints.is_empty();
         let sig = {
             let task = self
@@ -135,7 +137,7 @@ impl DebugSession {
                 watch = watch_for_mask_restore(task, at_cont, traps_armed);
                 // The C library's restore of the mask, at its entry stop (#734).
                 if let Some(after) = watch
-                    .then(|| sigtrap_after_mask_restore(tid, at_cont))
+                    .then(|| sigtrap_after_mask_restore(task, tid, at_cont))
                     .flatten()
                 {
                     task.sigtrap_at_cont = Some(after);

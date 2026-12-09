@@ -2588,3 +2588,85 @@ async fn a_spent_mask_watch_does_not_carry_into_the_next_block_all() {
     assert_eq!(stop["stop_reason"]["exit_code"], 42, "{seen:?} {stop}");
     assert_eq!(read_u64_at(&state, "blk").await, 1, "{seen:?}");
 }
+
+/// A program that blocked SIGTRAP alone (and took a SIGUSR1 stop since, so a resume
+/// records that), then a block-all of its own with raw `rt_sigprocmask` (signals 32 and
+/// 33 too), a hit on `inner` there, and an `rt_sigprocmask(SIG_SETMASK)` whose set is a
+/// `PROT_NONE` page: the call fails with EFAULT and the block-all stays. Then `tick`, and
+/// SIGTRAP's bit of the mask is recorded in `blk`. Exits 42 when SIGTRAP was still
+/// blocked and the call failed.
+const EFAULT_740_FIXTURE: &str = r#"#define _GNU_SOURCE
+#include <errno.h>
+#include <signal.h>
+#include <sys/mman.h>
+#include <sys/syscall.h>
+#include <unistd.h>
+volatile unsigned long ticks, inners, blk, err;
+__attribute__((noinline)) void tick(void) { ticks++; }
+__attribute__((noinline)) void inner(void) { inners++; }
+static unsigned long trap_blocked(void) {
+    unsigned long m = 0;
+    syscall(SYS_rt_sigprocmask, SIG_BLOCK, NULL, &m, 8);
+    return (m >> (SIGTRAP - 1)) & 1;
+}
+int main(void) {
+    unsigned long trap = 1UL << (SIGTRAP - 1), all = ~0UL, zero = 0;
+    void *none = mmap(NULL, 4096, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (none == MAP_FAILED) return 7;
+    syscall(SYS_rt_sigprocmask, SIG_SETMASK, &trap, NULL, 8);
+    raise(SIGUSR1);
+    syscall(SYS_rt_sigprocmask, SIG_SETMASK, &all, NULL, 8);
+    inner();
+    if (syscall(SYS_rt_sigprocmask, SIG_SETMASK, none, NULL, 8) == 0) return 8;
+    err = errno;
+    tick();
+    blk = trap_blocked();
+    syscall(SYS_rt_sigprocmask, SIG_SETMASK, &zero, NULL, 8);
+    return blk == 1 && err == EFAULT && ticks == 1 && inners == 1 ? 42 : 43;
+}
+"#;
+
+// #740 tester: the watch works out a mask restore's new mask at its entry stop from the
+// set it points to. Read with a forced access (`PTRACE_PEEKDATA`), a `PROT_NONE` set
+// read as zeros, while the call itself fails with EFAULT: the thread was taken to have
+// left its block-all with SIGTRAP unblocked, and the `tick` hit left the program's
+// SIGTRAP unblocked. Read as the call reads it, the failed read keeps the thread watched
+// to the call's exit stop, which shows the block-all still in place.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_mask_restore_that_faults_keeps_the_thread_watched() {
+    let _serial = crate::tracer::TEST_SERIAL.lock().await;
+    let (state, _root) = pthread_state("debug-740-efault", "t740", EFAULT_740_FIXTURE).await;
+    let launched = tool(&state, "launch", json!({ "binary": "t740" })).await;
+    let pid = launched["pid"].as_i64().unwrap();
+    tool(
+        &state,
+        "signal_policy",
+        json!({ "signals": ["SIGUSR1"], "stop": true, "pass": false }),
+    )
+    .await;
+    let inner = tool(&state, "set_breakpoint", json!({ "addr": "inner" })).await;
+    let tick = tool(&state, "set_breakpoint", json!({ "addr": "tick" })).await;
+    let stop = cont(&state).await;
+    let r = &stop["stop_reason"];
+    assert_eq!(
+        (text(&r["kind"]), text(&r["signal"])),
+        ("signal", "SIGUSR1"),
+        "{stop}"
+    );
+    for bp in [&inner, &tick] {
+        let stop = cont(&state).await;
+        let r = &stop["stop_reason"];
+        assert_eq!(r["kind"], "breakpoint", "{stop}");
+        assert_eq!(r["breakpoint_id"], bp["id"], "{stop}");
+    }
+    let sigblk = proc_status(pid, "SigBlk:").expect("SigBlk");
+    let mask = u64::from_str_radix(&sigblk, 16).expect("SigBlk hex");
+    let (seen, stop) = stops_to_exit(&state, 4).await;
+    assert!(
+        mask & (1 << (libc::SIGTRAP - 1)) != 0,
+        "SIGTRAP unblocked at the hit after the failed restore: SigBlk {sigblk}, then {seen:?}"
+    );
+    assert_eq!(stop["stop_reason"]["kind"], "exiting", "{seen:?} {stop}");
+    assert_eq!(stop["stop_reason"]["exit_code"], 42, "{seen:?} {stop}");
+    assert_eq!(read_u64_at(&state, "blk").await, 1, "{seen:?}");
+}
