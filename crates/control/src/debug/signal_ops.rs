@@ -868,7 +868,10 @@ fn sigtrap_state(tid: i32, mask: u64, watched: bool) -> threads::SigtrapAtCont {
 /// gaps. Telling such a filter apart is not possible without CAP_SYS_ADMIN
 /// (`PTRACE_SECCOMP_GET_FILTER`), and every process in a container (Docker's default
 /// profile, Petard's sandbox) runs under a filter: skipping this for any filtered
-/// thread would give the watch back its exit stops wherever it matters.
+/// thread would give the watch back its exit stops wherever it matters. A possible later
+/// refinement, not implemented: compare the thread's `Seccomp_filters` count in /proc
+/// with the one it had at launch or attach, and skip this only for filters the program
+/// installed itself.
 pub(super) fn sigtrap_after_mask_restore(
     tid: i32,
     at_cont: threads::SigtrapAtCont,
