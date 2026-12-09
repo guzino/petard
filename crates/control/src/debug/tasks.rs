@@ -888,23 +888,34 @@ impl DebugSession {
     /// it. Instead the stopped thread is resumed with that SIGSTOP the first signal it
     /// dequeues: it stops in the SIGSTOP's signal-delivery-stop before it runs an
     /// instruction, and the SIGSTOP is suppressed there, at its next resume. Only a thread
-    /// whose stop holds nothing for that resume; its stop's siginfo is put back. True once
-    /// taken. Another stop that comes instead is held as a bystander's.
-    pub(super) fn swallow_queued_sigstop(&mut self, tid: i32, shared: bool) -> Result<bool> {
+    /// whose stop holds nothing for that resume, and whose stop goes straight to its
+    /// signal queue when resumed (`resumes_into_signal_queue`, #676): never one at a
+    /// ptrace event stop, and one at a syscall-entry stop, which makes its call first,
+    /// only when the target is being let go (`letting_go`). Its stop's siginfo is put
+    /// back. True once taken. Another stop that comes instead is held as a bystander's.
+    pub(super) fn swallow_queued_sigstop(
+        &mut self,
+        tid: i32,
+        shared: bool,
+        letting_go: bool,
+    ) -> Result<bool> {
         let slot = self.active_slot()?;
         let (tgid, petard_pid) = (slot.pid.as_raw(), slot.tasks.petard_pid);
         if !slot
             .tasks
             .get(tid)
             .is_some_and(|t| t.holds_nothing_for_resume())
+            || !resumes_into_signal_queue(tid, letting_go)
         {
             return Ok(false);
         }
+        // Blocked signals stay queued: they are not taken before the SIGSTOP (#676).
         let (own, group) = pending_masks(tid);
+        let blocked = blocked_mask(tid);
         let first = if shared {
-            own == 0 && dequeues_sigstop_first(group)
+            own & !blocked == 0 && dequeues_sigstop_first(group, blocked)
         } else {
-            dequeues_sigstop_first(own)
+            dequeues_sigstop_first(own, blocked)
         };
         let queued = queued_siginfo(tid, libc::SIGSTOP, shared);
         if !first || queued.is_none() || threads::is_foreign_sigstop(queued, petard_pid) {

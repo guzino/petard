@@ -337,13 +337,28 @@ pub(super) fn pending_masks(tid: i32) -> (u64, u64) {
     (mask("SigPnd:"), mask("ShdPnd:"))
 }
 
-/// SIGSTOP is in the queue `pending` and is the signal taken from it first: the kernel
-/// takes the synchronous signals (SIGSEGV, SIGBUS, SIGILL, SIGTRAP, SIGFPE, SIGSYS)
-/// first, then the lowest number.
-pub(super) fn dequeues_sigstop_first(pending: u64) -> bool {
+/// The signals `tid` blocks (`SigBlk` in /proc; 0 when it cannot be read).
+pub(super) fn blocked_mask(tid: i32) -> u64 {
+    fs::read_to_string(format!("/proc/{tid}/status"))
+        .ok()
+        .and_then(|status| {
+            status
+                .lines()
+                .find_map(|l| l.strip_prefix("SigBlk:"))
+                .and_then(|mask| u64::from_str_radix(mask.trim(), 16).ok())
+        })
+        .unwrap_or(0)
+}
+
+/// SIGSTOP is in the queue `pending` and is the signal taken from it first by a thread
+/// that blocks `blocked`: the kernel takes only unblocked signals (SIGSTOP cannot be
+/// blocked), the synchronous ones (SIGSEGV, SIGBUS, SIGILL, SIGTRAP, SIGFPE, SIGSYS)
+/// first, then the lowest number (#676).
+pub(super) fn dequeues_sigstop_first(pending: u64, blocked: u64) -> bool {
     let bit = |sig: i32| 1u64 << (sig - 1);
     let stop = bit(libc::SIGSTOP);
-    pending & stop != 0 && pending & ((stop - 1) | bit(libc::SIGSYS)) == 0
+    let takeable = pending & !blocked;
+    pending & stop != 0 && takeable & ((stop - 1) | bit(libc::SIGSYS)) == 0
 }
 
 /// The leftover poller and an `int3` trap (#618): only one at a session's software
