@@ -567,11 +567,13 @@ fn shared_pending(pid: i32, sig: i32) -> bool {
         .is_some_and(|m| m & (1 << (sig - 1)) != 0)
 }
 
-/// Launch `binary` with `args` and a breakpoint on `hit`, then `continue {timeout_ms:
-/// 10}` until a breakpoint stop wins the race against the timeout's SIGSTOP: that
-/// interrupt is then lost, its SIGSTOP queued for the process until a stopped thread
-/// takes it (`OWED_SIGSTOPS_TAKEN`). The hits come every 10 ms, so a race comes within a
-/// few tries.
+/// Launch `binary` with `args` and a breakpoint on `hit`, then `continue {timeout_ms}`
+/// with the timeout's SIGSTOP losing the race to a breakpoint stop: that interrupt is
+/// then lost, its SIGSTOP queued for the process until a stopped thread takes it
+/// (`OWED_SIGSTOPS_TAKEN`). The race used to be left to chance, a few hundred
+/// `timeout_ms: 10` tries, and under load all of them could lose it (#712):
+/// `INTERRUPT_AT_TRAP_FOR` now sends that SIGSTOP right after the trap, with every
+/// thread trapped. Another try is left for a stop that is not the breakpoint's.
 async fn interrupt_lost_to_a_breakpoint_in(
     state: &Arc<Mutex<AppState>>,
     binary: &str,
@@ -582,9 +584,16 @@ async fn interrupt_lost_to_a_breakpoint_in(
         .unwrap() as i32;
     tool(state, "set_breakpoint", json!({ "addr": "hit" })).await;
     let taken = || crate::debug::OWED_SIGSTOPS_TAKEN.load(std::sync::atomic::Ordering::SeqCst);
-    for _ in 0..300 {
+    let due = |pid: Option<i32>| {
+        *crate::debug::INTERRUPT_AT_TRAP_FOR
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = pid;
+    };
+    for _ in 0..2 {
         let before = taken();
-        let stop = bounded(state, "continue", json!({ "timeout_ms": 10 }), pid).await;
+        due(Some(pid));
+        let stop = bounded(state, "continue", json!({ "timeout_ms": 5000 }), pid).await;
+        due(None);
         if stop["stop_reason"]["kind"] == "breakpoint"
             && (taken() > before || shared_pending(pid, libc::SIGSTOP))
         {
@@ -592,7 +601,7 @@ async fn interrupt_lost_to_a_breakpoint_in(
         }
     }
     tool(state, "reset", json!({})).await;
-    panic!("no breakpoint stop won the race against a timeout's SIGSTOP");
+    panic!("no breakpoint stop with a timeout's SIGSTOP lost to it");
 }
 
 /// `interrupt_lost_to_a_breakpoint_in` the tick fixture with `threads` threads.

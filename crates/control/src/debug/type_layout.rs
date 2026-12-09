@@ -26,10 +26,17 @@ impl DebugSession {
         let path = resolver
             .main_module_path()
             .ok_or_else(|| anyhow!("no mapped ELF module for the target"))?;
-        let (resolved, size, members) = crate::symbols::type_layout(&path, name, depth)?;
+        let tid = self.current_tid().ok();
+        // With an instance, virtual bases are placed from its vtable (#709).
+        let read = |obj: u64, slot: u64, size: u8| {
+            vtable_facts(&resolver, tid?, addr?.wrapping_add(obj), slot, size)
+        };
+        let live = addr
+            .and(tid)
+            .map(|_| &read as &crate::symbols::VbaseReader<'_>);
+        let (resolved, size, members) = crate::symbols::type_layout_live(&path, name, depth, live)?;
         let total = members.len();
         let wanted = NameFilter::new(fields, members.iter().map(|m| m.name.as_str()), true);
-        let tid = self.current_tid().ok();
         let members: Vec<Value> = members
             .into_iter()
             .filter(|m| wanted.keeps(&m.name))
@@ -46,6 +53,16 @@ impl DebugSession {
                 if let Some(bits) = m.bit_size {
                     v["bit_size"] = serde_json::json!(bits);
                     v["bit_offset"] = serde_json::json!(m.bit_offset);
+                }
+                // A C++ base class subobject, named by its class (#698).
+                if let Some(how) = m.base {
+                    v["base"] = serde_json::json!(true);
+                    if how == crate::symbols::BaseKind::Virtual {
+                        v["virtual"] = serde_json::json!(true);
+                        if m.offset.is_some() {
+                            v["offset_from_vtable"] = serde_json::json!(true);
+                        }
+                    }
                 }
                 if let (Some(base), Some(offset)) = (addr, m.offset) {
                     let at = base.wrapping_add(offset);
@@ -131,14 +148,19 @@ impl DebugSession {
             .main_module_path()
             .ok_or_else(|| anyhow!("no mapped ELF module for the target"))?;
         let depth = field.matches('.').count();
-        let (resolved, _, members) = crate::symbols::type_layout(&path, type_name, depth)?;
-        let m = members.iter().find(|m| m.name == field).ok_or_else(|| {
-            let names: Vec<&str> = members.iter().map(|m| m.name.as_str()).collect();
-            anyhow!(
-                "no member `{field}` in {resolved}; members: {}",
-                names.join(", ")
-            )
-        })?;
+        // A virtual base is placed only from this live object's vtable (#709).
+        let tid = self.current_tid().ok();
+        let read = |obj: u64, slot: u64, size: u8| {
+            vtable_facts(&resolver, tid?, base.wrapping_add(obj), slot, size)
+        };
+        let (resolved, _, members) =
+            crate::symbols::type_layout_live(&path, type_name, depth, Some(&read))?;
+        let m = member_named(&members, field, &resolved)?;
+        // A member of a virtual base, or the base itself: placed through the vtable.
+        let in_virtual = members.iter().any(|b| {
+            b.base == Some(crate::symbols::BaseKind::Virtual)
+                && (field == b.name || field.starts_with(&format!("{}.", b.name)))
+        });
         if m.bit_size.is_some() {
             bail!("`{field}` is a bitfield; write its containing bytes with data instead");
         }
@@ -151,13 +173,23 @@ impl DebugSession {
         let bytes = encode_field_value(value, kind, size)
             .map_err(|e| anyhow!("value for `{field}` ({}, {size} bytes): {e}", m.type_name))?;
         let Some(offset) = m.offset else {
+            if in_virtual {
+                bail!(
+                    "`{field}` is inside a virtual base of {resolved}, whose offset is read \
+                     from the object's vtable, and the object at 0x{base:x} does not give it \
+                     soundly (its vptr is not an address point of a vtable whose RTTI class \
+                     is or derives from the class, the base would not lie inside that \
+                     object, or the memory is unreadable); nothing written: write it by \
+                     address instead"
+                );
+            }
             bail!(
                 "`{field}` has no known offset in {resolved}: DWARF places it with a \
                  location expression Petard does not evaluate"
             );
         };
         let at = base.wrapping_add(offset);
-        let note = serde_json::json!({
+        let mut note = serde_json::json!({
             "type": resolved,
             "field": field,
             "field_type": m.type_name,
@@ -165,8 +197,175 @@ impl DebugSession {
             "size": size,
             "value": value,
         });
+        if in_virtual {
+            note["offset_from_vtable"] = serde_json::json!(true);
+        }
         Ok((at, hex::encode(bytes), note))
     }
+}
+
+/// What the vtable of the subobject at `obj` says about a virtual base whose offset it
+/// holds `slot` bytes below its vptr (#709), as the Itanium C++ ABI lays a vtable out:
+/// offset-to-top at `vptr[-2]`, the RTTI at `vptr[-1]`, virtual base offsets below.
+/// `None` unless the vptr is a real address point: those two words and the slot lie,
+/// word-aligned, in one vtable symbol (`_ZTV`, or a construction vtable `_ZTC` while a
+/// base's constructor runs), offset-to-top is not positive, and the RTTI word points at
+/// the start of a typeinfo symbol (`_ZTI`) naming the vtable's own class (for `_ZTC`,
+/// the base being built). A null or stale vptr, memory not holding a dynamic object, or a
+/// vptr into a vtable's function slots fails one of these. The RTTI's base classes are
+/// read from its `__si_class_type_info` / `__vmi_class_type_info` lists.
+fn vtable_facts(
+    resolver: &Resolver,
+    tid: Pid,
+    obj: u64,
+    slot: u64,
+    size: u8,
+) -> Option<crate::symbols::VtableFacts> {
+    let n = usize::from(size);
+    let w = u64::from(size);
+    if (n != 4 && n != 8) || slot < 3 * w || !slot.is_multiple_of(w) {
+        return None;
+    }
+    let word = |at: u64| {
+        let mut buf = [0u8; 8];
+        read_proc_mem(tid, at, &mut buf[..n]).ok()?;
+        Some(u64::from_le_bytes(buf))
+    };
+    let signed = |raw: u64| match n {
+        4 => i64::from(raw as u32 as i32),
+        _ => raw as i64,
+    };
+    let vptr = word(obj)?;
+    // The vtable symbol holding the address point's header, and its start.
+    let header = vptr.checked_sub(2 * w)?;
+    let table = resolver.locate(header)?;
+    let mangled = table.mangled.as_deref()?;
+    let ctor = mangled.starts_with("_ZTC");
+    if !(ctor || mangled.starts_with("_ZTV")) || !table.offset.is_multiple_of(w) {
+        return None;
+    }
+    let start = header - table.offset;
+    let at = vptr.checked_sub(slot)?;
+    let slot_table = resolver.locate(at)?;
+    if slot_table.mangled.as_deref() != Some(mangled) || at - slot_table.offset != start {
+        return None;
+    }
+    let offset_to_top = signed(word(header)?);
+    if offset_to_top > 0 {
+        return None;
+    }
+    let classes = rtti_classes(resolver, tid, word(vptr - w)?, w)?;
+    let demangled = table.symbol.as_deref()?;
+    let construction = if ctor {
+        // Built: the base whose constructor runs, which the RTTI names, `inside` bytes
+        // into the complete object.
+        let (built, complete, inside) = construction_vtable(mangled, demangled)?;
+        if classes.first() != Some(&built) {
+            return None;
+        }
+        Some((complete, inside))
+    } else {
+        let own = demangled.strip_prefix("vtable for ")?;
+        (classes.first().map(String::as_str) == Some(own)).then_some(())?;
+        None
+    };
+    Some(crate::symbols::VtableFacts {
+        vbase_offset: signed(word(at)?),
+        offset_to_top,
+        classes,
+        construction,
+    })
+}
+
+/// The class the typeinfo object at `rtti` names (demangled, `n1::Diamond`), then every
+/// class it derives from, breadth first. `None` unless `rtti` is the start of a typeinfo
+/// symbol (`_ZTI`). Bases are read from an `__si_class_type_info` (one base pointer after
+/// the vptr and name) or `__vmi_class_type_info` (flags, a count, then `{base, offset}`
+/// pairs); another kind, or a base that is not a typeinfo symbol, adds no bases.
+fn rtti_classes(resolver: &Resolver, tid: Pid, rtti: u64, w: u64) -> Option<Vec<String>> {
+    let n = w as usize;
+    let word = |at: u64| {
+        let mut buf = [0u8; 8];
+        read_proc_mem(tid, at, &mut buf[..n]).ok()?;
+        Some(u64::from_le_bytes(buf))
+    };
+    let named = |ti: u64| {
+        let l = resolver.locate(ti)?;
+        let ok = l.offset == 0 && l.mangled.as_deref().is_some_and(|m| m.starts_with("_ZTI"));
+        ok.then_some(())?;
+        Some(l.symbol?.strip_prefix("typeinfo for ")?.to_string())
+    };
+    let mut classes = vec![named(rtti)?];
+    let mut queue = std::collections::VecDeque::from([rtti]);
+    let mut seen = vec![rtti];
+    while let Some(ti) = queue.pop_front() {
+        if seen.len() > 256 {
+            break;
+        }
+        let kind = word(ti)
+            .and_then(|v| resolver.locate(v))
+            .and_then(|l| l.mangled);
+        let bases: Vec<u64> = match kind.as_deref() {
+            Some(k) if k.contains("__si_class_type_info") => word(ti + 2 * w).into_iter().collect(),
+            Some(k) if k.contains("__vmi_class_type_info") => {
+                let mut count = [0u8; 4];
+                if read_proc_mem(tid, ti + 2 * w + 4, &mut count).is_err() {
+                    continue;
+                }
+                let count = u64::from(u32::from_le_bytes(count)).min(64);
+                (0..count)
+                    .filter_map(|i| word(ti + 2 * w + 8 + i * 2 * w))
+                    .collect()
+            }
+            _ => Vec::new(),
+        };
+        for b in bases {
+            if seen.contains(&b) {
+                continue;
+            }
+            seen.push(b);
+            if let Some(name) = named(b) {
+                if !classes.contains(&name) {
+                    classes.push(name);
+                }
+                queue.push_back(b);
+            }
+        }
+    }
+    Some(classes)
+}
+
+/// `(built, complete, offset)` of a construction vtable `_ZTC<complete><offset>_<built>`
+/// ("construction vtable for LC-in-DC"): the base whose constructor runs, the complete
+/// class around it and the base's offset in it. The mangled name is split where the
+/// two typeinfo names it implies demangle to the two class names the demangled one shows.
+fn construction_vtable(mangled: &str, demangled: &str) -> Option<(String, String, u64)> {
+    let body = mangled.strip_prefix("_ZTC")?;
+    let names = demangled.strip_prefix("construction vtable for ")?;
+    let class = |m: &str| {
+        let ti = cpp_demangle::Symbol::new(format!("_ZTI{m}").as_bytes())
+            .ok()?
+            .demangle()
+            .ok()?;
+        Some(ti.strip_prefix("typeinfo for ")?.to_string())
+    };
+    let bytes = body.as_bytes();
+    for i in 1..bytes.len() {
+        if !bytes[i].is_ascii_digit() || bytes[i - 1].is_ascii_digit() {
+            continue;
+        }
+        let end = i + bytes[i..].iter().take_while(|b| b.is_ascii_digit()).count();
+        if bytes.get(end) != Some(&b'_') {
+            continue;
+        }
+        let (Some(complete), Some(built)) = (class(&body[..i]), class(&body[end + 1..])) else {
+            continue;
+        };
+        if names == format!("{built}-in-{complete}") {
+            return Some((built, complete, body[i..end].parse().ok()?));
+        }
+    }
+    None
 }
 
 /// Little-endian bytes of `value` for a scalar field of `size` bytes and `kind`. Integers
@@ -306,17 +505,59 @@ impl NameFilter {
     }
 }
 
+/// The one member of `resolved` named `field`. Refused, listing each candidate's type and
+/// offset, when several share the name: a write never guesses between them (#698).
+fn member_named<'m>(
+    members: &'m [crate::symbols::Member],
+    field: &str,
+    resolved: &str,
+) -> Result<&'m crate::symbols::Member> {
+    let named: Vec<&crate::symbols::Member> = members.iter().filter(|m| m.name == field).collect();
+    match named.as_slice() {
+        [m] => Ok(m),
+        [] => {
+            let names: Vec<&str> = members.iter().map(|m| m.name.as_str()).collect();
+            bail!(
+                "no member `{field}` in {resolved}; members: {}",
+                names.join(", ")
+            )
+        }
+        many => {
+            let each: Vec<String> = many
+                .iter()
+                .map(|m| match m.offset {
+                    Some(o) => format!("{} at +0x{o:x}", m.type_name),
+                    None => format!("{} at an unknown offset", m.type_name),
+                })
+                .collect();
+            bail!(
+                "`{field}` names {} members of {resolved} ({}); nothing written: write the \
+                 bytes at the intended offset with addr and data instead",
+                many.len(),
+                each.join(", ")
+            )
+        }
+    }
+}
+
 /// One `type_layout` member as a line: `+0x8 b: long [8] @0x55d0… = 2`, with
 /// `bits a..b of the struct (bytes c..d, type size n)` for bitfields in place of `[n]`
 /// (`N bits at an unknown position (type size n)` when the bits cannot be placed);
 /// address and value appear only when an instance was given. An unknown offset is `+?`.
+/// A C++ base class reads `+0x0 Base: base struct Base [24]` (`virtual base` for a
+/// virtual one, at `+?` unless read from an instance's vtable).
 fn member_line(m: &Value) -> String {
     let mut s = match m["offset"].as_u64() {
         Some(offset) => format!("+0x{offset:x}"),
         None => "+?".to_string(),
     };
+    let base = match (m["base"].as_bool(), m["virtual"].as_bool()) {
+        (Some(true), Some(true)) => "virtual base ",
+        (Some(true), _) => "base ",
+        _ => "",
+    };
     s.push_str(&format!(
-        " {}: {}",
+        " {}: {base}{}",
         m["name"].as_str().unwrap_or("?"),
         m["type"].as_str().unwrap_or("?"),
     ));
@@ -422,7 +663,7 @@ fn typed_value(raw: u64, size: u64, ty: &str) -> String {
 
 #[cfg(test)]
 mod typed_value_tests {
-    use super::{kind_value, member_line, typed_value, Value};
+    use super::{kind_value, member_line, member_named, typed_value, ScalarKind, Value};
 
     #[test]
     fn scalars_show_by_their_c_type() {
@@ -464,5 +705,51 @@ mod typed_value_tests {
             })),
             "+0x8 a: long [8]"
         );
+        // A base class subobject is named by its class; a virtual one has no offset.
+        assert_eq!(
+            member_line(&serde_json::json!({
+                "name": "Base", "type": "struct Base", "offset": 0, "size": 24, "base": true,
+            })),
+            "+0x0 Base: base struct Base [24]"
+        );
+        assert_eq!(
+            member_line(&serde_json::json!({
+                "name": "V", "type": "V", "offset": null, "size": 4, "base": true,
+                "virtual": true,
+            })),
+            "+? V: virtual base V [4]"
+        );
+    }
+
+    /// A field name that several members share is refused with every candidate's type
+    /// and offset, never resolved to the first (#698).
+    #[test]
+    fn same_named_members_are_refused_with_their_offsets() {
+        let member = |name: &str, offset: Option<u64>, ty: &str| crate::symbols::Member {
+            name: name.to_string(),
+            offset,
+            size: Some(4),
+            type_name: ty.to_string(),
+            bit_size: None,
+            bit_offset: None,
+            kind: Some(ScalarKind::Signed),
+            base: None,
+        };
+        let members = [
+            member("x", Some(0), "int"),
+            member("x", Some(4), "unsigned int"),
+            member("x", None, "long"),
+            member("y", Some(8), "int"),
+        ];
+        let e = member_named(&members, "x", "S").unwrap_err().to_string();
+        assert_eq!(
+            e,
+            "`x` names 3 members of S (int at +0x0, unsigned int at +0x4, long at an unknown \
+             offset); nothing written: write the bytes at the intended offset with addr and \
+             data instead"
+        );
+        assert_eq!(member_named(&members, "y", "S").unwrap().offset, Some(8));
+        let e = member_named(&members, "z", "S").unwrap_err().to_string();
+        assert_eq!(e, "no member `z` in S; members: x, x, x, y");
     }
 }
