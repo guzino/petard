@@ -5295,6 +5295,20 @@ int main() {
             ("A<'\\x-9f'>", "A<'a'>"),
             ("A<'\u{663}'>", "A<'c'>"),
             ("A<'\u{e9}'>", "A<(char)233>"),
+            // A universal character name a `char` does not hold as one byte, or of the
+            // wrong length, is no character's form (#773); nor is a code past `char16_t`.
+            ("A<'\\u0663'>", "A<'c'>"),
+            ("A<'\\u0663'>", "A<(char)99>"),
+            ("A<'\\u00e9'>", "A<(char)233>"),
+            ("A<u8'\\u00e9'>", "A<u8'\\xe9'>"),
+            ("A<'\\u61'>", "A<'a'>"),
+            ("A<'\\U0061'>", "A<'a'>"),
+            ("A<'\\u+061'>", "A<'a'>"),
+            ("A<u'\\u06633'>", "A<u'\\x663'>"),
+            ("A<u'\\U00010663'>", "A<u'\\x663'>"),
+            ("A<'\\777'>", "A<(char)-1>"),
+            ("A<u8'\\777'>", "A<u8'\\xff'>"),
+            ("A<u'\\ud800'>", "A<u'\\ud801'>"),
         ] {
             assert_ne!(canonical_type_name(a), canonical_type_name(b), "{a} / {b}");
             assert!(!same_type_spelling(a, b), "{a} / {b}");
@@ -5312,9 +5326,34 @@ int main() {
             ("A<'\\141'>", "A<'a'>"),
             ("A<'\\0'>", "A<'\\x0'>"),
             ("A<int &&>", "A<int&&>"),
+            // Universal character names, as clang writes a wide code (#773), and wide
+            // octal escapes past `\377`; a wide character is its integer, as gcc names it.
+            ("A<u'\\u0663'>", "A<u'\\x663'>"),
+            ("A<u'\u{663}'>", "A<u'\\x663'>"),
+            ("A<u'\\U00000663'>", "A<u'\\x663'>"),
+            ("A<L'\\777'>", "A<(wchar_t)511>"),
+            ("A<L'\\777'>", "A<L'\\u01ff'>"),
+            ("A<u'\\777'>", "A<(char16_t)511>"),
+            ("A<U'\\U0010ffff'>", "A<U'\\x10ffff'>"),
+            ("A<U'\\U00110000'>", "A<(char32_t)1114112>"),
+            ("A<u'\\ud800'>", "A<u'\\xd800'>"),
+            ("A<L'\\Uffffffff'>", "A<(wchar_t)-1>"),
+            ("A<L'\\U80000000'>", "A<-2147483648>"),
+            ("A<U'\\Uffffffff'>", "A<4294967295>"),
+            ("Box<A<L'\\u0663'> >", "Box<A<1635> >"),
+            ("Box<A<L'\\x663'>>", "Box<A<1635> >"),
+            ("Box<A<L'\\Uffffffff'> >", "Box<A<-1> >"),
+            // A plain `a` is `'a'`: an ASCII code is one byte, as C++ reads it.
+            ("A<'\\u0061'>", "A<'a'>"),
+            ("A<'\\U00000061'>", "A<(char)97>"),
+            ("A<u8'\\u0061'>", "A<u8'a'>"),
         ] {
             assert_eq!(canonical_type_name(a), canonical_type_name(b), "{a} / {b}");
         }
+        // A literal Petard does not read keeps its prefix, unspaced.
+        assert_eq!(canonical_type_name("A<u8 '\\x100'>"), "A<u8 '\\x100'>");
+        assert_eq!(canonical_type_name("A<u8'\\x100'>"), "A<u8'\\x100'>");
+        assert_eq!(canonical_type_name("A<L'\\x663'>"), "A<1635>");
         // Canonical is a fixed point, odd input included.
         for x in [
             "A<(char)9>",
@@ -5327,6 +5366,9 @@ int main() {
             "NT<'a', (char)-1, (unsigned)7>",
             "P1<const volatile n1::X<int>*>",
             "\u{e9}t\u{e9}<long, '\u{e9}'>",
+            "A<u8'\\x100'>",
+            "Box<A<L'\\Uffffffff'>, (wchar_t)-2>",
+            "A<'\\u0663', u'\\U00010000'>",
         ] {
             let once = canonical_type_name(x);
             assert_eq!(canonical_type_name(&once), once, "{x}");
@@ -5476,6 +5518,79 @@ int main() { return 0; }
         }
     }
 
+    /// Needs g++ (clang++ too when installed). Wide character template arguments are
+    /// read whichever way they are written (#773): clang names them with universal
+    /// character names (`A<L'٣'>`, `A<L'\Uffffffff'>` for `(wchar_t)-1`), gcc as
+    /// integers (`Box<A<1635> >`), and a wide octal escape may pass `\377`. So a class
+    /// nested in a template argument, `Box<A<L'\x663'>>`, resolves under both.
+    #[test]
+    fn template_wide_char_literals_resolve_nested() {
+        let src = "template <auto V> struct A { int x; };
+template <class T> struct Box { T t; };
+template <> struct A<L'\\x663'> { char big[100]; int x; };
+template <> struct A<(wchar_t)-1> { char big[200]; int x; };
+template <> struct A<U'\\x10ffff'> { char big[300]; int x; };
+template <> struct A<u'\\xd800'> { char big[400]; int x; };
+template <> struct A<L'\\777'> { char big[500]; int x; };
+template <> struct A<u'\\777'> { char big[600]; int x; };
+A<1> g1; A<u'\\777'> gu;
+Box<A<L'\\x663'>> b1; Box<A<(wchar_t)-1>> b2; Box<A<U'\\x10ffff'>> b3;
+Box<A<u'\\xd800'>> b4; Box<A<L'\\777'>> b5;
+int main() { return 0; }
+";
+        for (cc, flags) in cxx_runs(&[&["-gdwarf-5"]]) {
+            let tag = format!("{cc}{}", flags.join(""));
+            let dir = crate::review::test_support::scratch(&format!("773-wide-{tag}"));
+            fs::write(dir.join("w.cpp"), src).unwrap();
+            let mut args = vec!["-std=c++17", "-O0", "-g"];
+            args.extend(flags);
+            args.extend(["w.cpp", "-o", "w"]);
+            compile(&dir, cc, &args);
+            let path = dir.join("w");
+            let path = path.to_str().unwrap();
+            let wrong: Vec<_> = [
+                ("Box<A<L'\\x663'>>", 104),
+                ("Box<A<L'\\u0663'>>", 104),
+                ("Box<A<L'\u{663}'>>", 104),
+                ("Box<A<(wchar_t)1635>>", 104),
+                ("Box<A<(wchar_t)-1>>", 204),
+                ("Box<A<L'\\Uffffffff'>>", 204),
+                ("Box<A<L'\\xffffffff'>>", 204),
+                ("Box<A<U'\\U0010ffff'>>", 304),
+                ("Box<A<U'\\x10ffff'>>", 304),
+                ("Box<A<u'\\ud800'>>", 404),
+                ("Box<A<u'\\xd800'>>", 404),
+                ("Box<A<L'\\777'>>", 504),
+                ("Box<A<L'\\u01ff'>>", 504),
+                ("Box<A<(wchar_t)511>>", 504),
+                ("A<L'\\u0663'>", 104),
+                ("A<L'\\Uffffffff'>", 204),
+                ("A<U'\\U0010ffff'>", 304),
+                ("A<u'\\ud800'>", 404),
+                ("A<L'\\777'>", 504),
+                ("A<L'\\u01ff'>", 504),
+                ("A<u'\\777'>", 604),
+                ("A<u'\\u01ff'>", 604),
+            ]
+            .into_iter()
+            .filter_map(|(asked, size)| match type_layout(path, asked, 0) {
+                Ok((_, Some(n), _)) if n == size => None,
+                got => Some(format!("{asked}: {:?}", got.map(|(r, n, _)| (r, n)))),
+            })
+            .collect();
+            assert!(wrong.is_empty(), "{tag}: {wrong:?}");
+            // A code its type does not hold names no class.
+            let taken: Vec<_> = ["A<u'\\U00010663'>", "Box<A<'\\u0663'>>", "A<u8'\\777'>"]
+                .into_iter()
+                .filter_map(|asked| {
+                    let (r, n, _) = type_layout(path, asked, 0).ok()?;
+                    Some(format!("{asked} as {r} ({n:?})"))
+                })
+                .collect();
+            assert!(taken.is_empty(), "{tag}: {taken:?}");
+        }
+    }
+
     /// A constant template argument carries the type its spelling gives (#757), so the
     /// classes gcc names alike (`A<97>` for an `int`, a `short` and a `signed char` 97)
     /// can be asked for one by one, and RTTI names match DWARF ones with the type.
@@ -5530,6 +5645,45 @@ int main() { return 0; }
         assert_eq!(lit("u'\u{663}'"), typed("char16_t", 0x663));
         assert_eq!(lit("U'\\x1f600'"), typed("char32_t", 0x1f600));
         assert_eq!(lit("L'\\x161'"), typed("wchar_t", 0x161));
+        // Universal character names and wide octal escapes (#773), each as clang
+        // writes a wide code: past Unicode and surrogates included.
+        for (raw, ty, code) in [
+            ("u'\\u0663'", "char16_t", 0x663),
+            ("u'\\x663'", "char16_t", 0x663),
+            ("u'\u{663}'", "char16_t", 0x663),
+            ("L'\\u0663'", "wchar_t", 0x663),
+            ("L'\\777'", "wchar_t", 511),
+            ("(wchar_t)511", "wchar_t", 511),
+            ("u'\\777'", "char16_t", 511),
+            ("U'\\U0010ffff'", "char32_t", 0x10ffff),
+            ("U'\\x10ffff'", "char32_t", 0x10ffff),
+            ("U'\\U00110000'", "char32_t", 0x110000),
+            ("L'\\Uffffffff'", "wchar_t", 0xffff_ffff),
+            ("u'\\ud800'", "char16_t", 0xd800),
+            ("'\\u0061'", "char", 97),
+            ("'\\U00000061'", "char", 97),
+            ("u8'\\u0061'", "char8_t", 97),
+        ] {
+            assert_eq!(lit(raw), typed(ty, code), "{raw}");
+        }
+        for other in [
+            "'\\u0663'",
+            "'\\u00e9'",
+            "u8'\\u00e9'",
+            "u'\\U00010000'",
+            "'\\u61'",
+            "'\\U0061'",
+            "'\\u'",
+            "'\\uzzzz'",
+            "'\\u+663'",
+            "u'\\u06633'",
+            "'\\777'",
+            "u8'\\777'",
+            "L'\\7777'",
+            "L'\\37777777777'",
+        ] {
+            assert_eq!(lit(other), None, "{other}");
+        }
         assert_eq!(wrap_to(255, 8, true), -1);
         assert_eq!(wrap_to(-1, 8, false), 255);
         assert_eq!(wrap_to(-1, 32, false), 4_294_967_295);
@@ -9278,13 +9432,36 @@ pub fn canonical_type_name(name: &str) -> String {
             // reads back as itself. A literal Petard does not read (`'97'`, of several
             // characters) stays as written, which no character's form is.
             // Its prefix (`L'a'`, `u8'a'`) is the word just before it.
-            let max = match toks.last() {
-                Some(Tok::Word(w)) if start > 0 && !chars[start - 1].is_whitespace() => char_max(w),
-                _ => char_max(""),
+            let prefix = match toks.last() {
+                Some(Tok::Word(w))
+                    if start > 0
+                        && !chars[start - 1].is_whitespace()
+                        && matches!(w.as_str(), "u8" | "L" | "u" | "U") =>
+                {
+                    w.clone()
+                }
+                _ => String::new(),
             };
-            match char_literal(&raw, max) {
-                Some(code) => toks.extend(char_tokens(code)),
-                None => toks.push(Tok::Word(raw)),
+            if !prefix.is_empty() {
+                toks.pop();
+            }
+            match (char_literal(&raw, char_max(&prefix)), prefix.as_str()) {
+                (Some(code), "") => toks.extend(char_tokens(code)),
+                // A wide character is the integer of its code, as gcc names it
+                // (`A<1635>` for `A<L'\x663'>`, where clang writes `A<L'٣'>`), a
+                // `wchar_t` a signed 32-bit one (`L'\Uffffffff'` is `-1`).
+                (Some(code), wide) => {
+                    let value = match wide {
+                        "L" => i64::from(code as i32),
+                        _ => i64::from(code),
+                    };
+                    if value < 0 {
+                        toks.push(Tok::Punct("-".into()));
+                    }
+                    toks.push(Tok::Num(value.unsigned_abs().to_string()));
+                }
+                // Kept whole with its prefix: `u8'\x100'`.
+                (None, _) => toks.push(Tok::Word(format!("{prefix}{raw}"))),
             }
         } else if (c == ':' || c == '&') && chars.get(i + 1) == Some(&c) {
             // `::`, and `&&` apart from `& &`.
@@ -9355,10 +9532,16 @@ pub fn canonical_type_name(name: &str) -> String {
     // A builtin cast of an integer literal template argument: the literal (`(unsigned
     // int)7` is `7`), or for `char` the character (`(char)97` is `'a'`, spelled `(char)97`),
     // which stays apart from the integer `97` (`A<'a'>` and `A<97>` are two classes of
-    // `template <auto V>`). Casts to `signed char`, `unsigned char` and `bool` stay.
+    // `template <auto V>`). Casts to `signed char`, `unsigned char` and `bool` stay. A
+    // wide character type's cast is an integer type's (`(wchar_t)511` is `511`), as its
+    // literals are.
     let builtin = |t: &Tok| match t {
         Tok::Word(w) => w.split(' ').all(|p| BUILTIN.contains(&p)),
         _ => false,
+    };
+    let castable = |t: &Tok| {
+        builtin(t)
+            || matches!(t, Tok::Word(w) if ["wchar_t", "char8_t", "char16_t", "char32_t"].contains(&w.as_str()))
     };
     let punct = |t: Option<&Tok>, p: &str| matches!(t, Some(Tok::Punct(x)) if x == p);
     let mut out: Vec<Tok> = Vec::new();
@@ -9367,7 +9550,7 @@ pub fn canonical_type_name(name: &str) -> String {
         let opens_arg = out.is_empty() || punct(out.last(), "<") || punct(out.last(), ",");
         if opens_arg
             && punct(toks.get(k), "(")
-            && toks.get(k + 1).is_some_and(builtin)
+            && toks.get(k + 1).is_some_and(castable)
             && punct(toks.get(k + 2), ")")
         {
             let int = |t: Option<&Tok>| matches!(t, Some(Tok::Num(n)) if !n.starts_with('\''));
@@ -9516,8 +9699,8 @@ fn char_max(prefix: &str) -> u32 {
     }
 }
 
-/// The code of a character literal (`'a'` is 97, `'\n'` 10, `'\x41'` 65, `'\101'` 65)
-/// whose type holds codes up to `max` ([`char_max`]); `None` for a literal of several
+/// The code of a character literal (`'a'` is 97, `'\n'` 10, `'\x41'` 65, `'\101'` 65,
+/// `'A'` 65) whose type holds codes up to `max` ([`char_max`]); `None` for a literal of several
 /// characters or an escape Petard does not read. A code the type does not hold is never
 /// read as its low byte (#761): `'\x161'` and a signed `'\x+61'` are `None`, and so is
 /// a one-byte literal of a character past ASCII (`'\u{663}'` is several bytes in UTF-8,
@@ -9561,16 +9744,32 @@ fn char_literal(raw: &str, max: u32) -> Option<u32> {
             .ok()
             .filter(|v| *v <= max);
     }
+    // A universal character name: `\u` and exactly 4 hex digits, `\U` and exactly 8
+    // (#773). clang writes a wide code past 0xff so, whatever the code: `u'٣'`, a
+    // surrogate `u'\ud800'`, `U'\U0010ffff'`, and `L'\Uffffffff'` for `(wchar_t)-1`, so
+    // each is read as its code. In a one-byte literal only an ASCII code is one
+    // character (`'a'` is `'a'`; `'٣'` is several bytes in UTF-8).
+    let ucn = (rest.strip_prefix('u').map(|hex| (4, hex)))
+        .or_else(|| rest.strip_prefix('U').map(|hex| (8, hex)));
+    if let Some((len, hex)) = ucn {
+        if hex.len() != len || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return None;
+        }
+        let limit = if max <= 0xff { 0x7f } else { max };
+        return u32::from_str_radix(hex, 16).ok().filter(|v| *v <= limit);
+    }
     // An octal escape has 1 to 3 digits; more make a literal of several characters
-    // (`'\0101'` is the int 2097, not `'A'`). The one longer form read is gcc's for a
-    // negative `char`, its sign-extended 32-bit value: `'\37777777600'` (-128) to
-    // `'\37777777777'` (-1), whose low byte is the `char`.
+    // (`'\0101'` is the int 2097, not `'A'`), up to the type's largest code (`'\377'`,
+    // a wide `L'\777'` 511). The one longer form read is gcc's for a negative `char`,
+    // its sign-extended 32-bit value: `'\37777777600'` (-128) to `'\37777777777'` (-1),
+    // whose low byte is the `char`.
     let octal = rest.bytes().all(|b| (b'0'..=b'7').contains(&b));
     let negative = rest.len() == 11
+        && max <= 0xff
         && rest.starts_with("37777777")
         && matches!(rest.as_bytes()[8], b'6' | b'7');
     match (octal, rest.len()) {
-        (true, 1..=3) => u32::from_str_radix(&rest, 8).ok().filter(|v| *v <= 0o377),
+        (true, 1..=3) => u32::from_str_radix(&rest, 8).ok().filter(|v| *v <= max),
         (true, 11) if negative => u64::from_str_radix(&rest, 8).ok().map(|v| v as u8 as u32),
         _ => None,
     }
