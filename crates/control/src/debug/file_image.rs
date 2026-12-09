@@ -407,6 +407,54 @@ pub(crate) type BeforeImageOpen = Option<(String, Box<dyn FnOnce() + Send>)>;
 #[cfg(test)]
 pub(crate) static BEFORE_IMAGE_OPEN: Mutex<BeforeImageOpen> = Mutex::new(None);
 
+/// `path` opened for reading, and its metadata, only when it is a regular file (#744).
+/// The type is checked through an `O_PATH` descriptor first, which opens nothing: no
+/// wait on a FIFO for a writer, no device driver's open (a watchdog, a tape). That same
+/// file is then reopened for reading through `/proc/self/fd`, so a file swapped in at
+/// the path between the two is never opened, and non-blocking without a controlling
+/// terminal all the same; its device and inode are checked again.
+pub(crate) fn open_regular(path: &str) -> std::result::Result<(fs::File, fs::Metadata), String> {
+    use std::os::fd::AsRawFd;
+    let probe = fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_PATH)
+        .open(path)
+        .map_err(|e| format!("cannot open {path}: {e}"))?;
+    let first = probe
+        .metadata()
+        .map_err(|e| format!("cannot stat {path}: {e}"))?;
+    if !first.file_type().is_file() {
+        return Err(format!(
+            "{path} is {}, not a regular file, so it is not read",
+            file_kind(&first)
+        ));
+    }
+    let file = fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NONBLOCK | libc::O_NOCTTY)
+        .open(format!("/proc/self/fd/{}", probe.as_raw_fd()))
+        .map_err(|e| format!("cannot open {path}: {e}"))?;
+    let meta = file
+        .metadata()
+        .map_err(|e| format!("cannot stat {path}: {e}"))?;
+    if !meta.file_type().is_file() || (meta.dev(), meta.ino()) != (first.dev(), first.ino()) {
+        return Err(format!(
+            "{path} changed while it was opened, so it is not read"
+        ));
+    }
+    Ok((file, meta))
+}
+
+/// Whether the file at `path` now is the one a maps line names with device `dev` and
+/// `inode` (#744): the same check as [`identity_mismatch`], through a mapping of it in
+/// Petard's own process, so overlayfs device numbers compare as maps writes them.
+pub(crate) fn is_mapped_file(path: &str, dev: &str, inode: u64) -> bool {
+    let Ok((file, _)) = open_regular(path) else {
+        return false;
+    };
+    mapped_id(&file).is_ok_and(|(d, ino)| ino == inode && maps_dev(dev) == Some(d))
+}
+
 /// The image of `path`, the module the target maps per `regions`, or why it is not read:
 /// the file opened must be the one mapped (device and inode of its maps lines), and is
 /// read through that same open file. A parse is reused while the file's identity holds.
@@ -424,22 +472,7 @@ pub(super) fn load(
             }
         }
     }
-    // Without blocking on a FIFO until a writer opens it, or a terminal becoming the
-    // controlling one (#744); nothing but a regular file is mapped or read.
-    let mut handle = fs::OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_NONBLOCK | libc::O_NOCTTY)
-        .open(path)
-        .map_err(|e| format!("cannot open {path}: {e}"))?;
-    let meta = handle
-        .metadata()
-        .map_err(|e| format!("cannot stat {path}: {e}"))?;
-    if !meta.file_type().is_file() {
-        return Err(format!(
-            "{path} is {}, not a regular file, so it is not read",
-            file_kind(&meta)
-        ));
-    }
+    let (mut handle, meta) = open_regular(path)?;
     let own = mapped_id(&handle).map_err(|e| format!("{path}: {e}"))?;
     if let Some(why) = identity_mismatch(path, own, regions) {
         return Err(why);
@@ -582,6 +615,35 @@ mod tests {
         assert!(why.contains("no longer mapped"), "{why}");
         fs::remove_file(&path).unwrap();
         fs::remove_file(&other).unwrap();
+    }
+
+    /// Only a regular file is opened for reading (#744): a directory, a device and a FIFO
+    /// with no writer are refused by type, without being opened (the FIFO's open would
+    /// wait for a writer), and a regular file opens as itself.
+    #[test]
+    fn only_regular_files_are_opened() {
+        let dir = std::env::temp_dir().join(format!("petard-744-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let fifo = dir.join("fifo");
+        let c = std::ffi::CString::new(fifo.to_str().unwrap()).unwrap();
+        // SAFETY: a NUL-terminated path.
+        assert_eq!(unsafe { libc::mkfifo(c.as_ptr(), 0o600) }, 0);
+        for (path, kind) in [
+            (dir.to_str().unwrap(), "a directory"),
+            ("/dev/null", "a character device"),
+            (fifo.to_str().unwrap(), "a FIFO"),
+        ] {
+            let why = open_regular(path).unwrap_err();
+            assert_eq!(
+                why,
+                format!("{path} is {kind}, not a regular file, so it is not read")
+            );
+        }
+        let file = dir.join("file");
+        fs::write(&file, b"x").unwrap();
+        let (_, meta) = open_regular(file.to_str().unwrap()).unwrap();
+        assert_eq!(meta.ino(), fs::metadata(&file).unwrap().ino());
+        fs::remove_dir_all(&dir).unwrap();
     }
 
     /// An image of `len` bytes (each its own offset) in one section at 0x1000, with no

@@ -1209,37 +1209,30 @@ impl SymbolCache {
         let exe = fs::read_link(format!("/proc/{via}/exe"))
             .ok()
             .map(|p| p.to_string_lossy().into_owned());
-        // A maps path of the main executable that the file on disk no longer is: it was
-        // replaced (`mv` over it) or unlinked since the target loaded it.
-        let main_deleted = |path: &str| {
-            path.strip_suffix(" (deleted)").is_some_and(|on_disk| {
-                exe.as_deref() == Some(path)
-                    || main_binary.is_some_and(|b| b == path || b == on_disk)
-                    || main.as_deref() == Some(Path::new(on_disk))
+        // A maps line of the main executable whose file is gone from its path: replaced
+        // (`mv` over it) or unlinked since the target loaded it, so the kernel appends
+        // ` (deleted)`. A file whose own name ends that way is no deleted one: it is
+        // told apart by the file at the path, whole, being the very file the line maps
+        // (#744), compared as the #741 identity check compares (a mapping of it in
+        // Petard's own process, so overlayfs device numbers read as in maps). Only main
+        // executable paths ending ` (deleted)` are checked, once each.
+        let names_main = |path: &str, on_disk: &str| {
+            exe.as_deref() == Some(path)
+                || main_binary.is_some_and(|b| b == path || b == on_disk)
+                || main.as_deref() == Some(Path::new(on_disk))
+        };
+        let main_deleted = |r: &MemRegion| {
+            r.path.strip_suffix(" (deleted)").is_some_and(|on_disk| {
+                names_main(&r.path, on_disk)
+                    && !crate::debug::is_mapped_file(&r.path, &r.dev, r.inode)
             })
         };
         let mut modules: Vec<Module> = Vec::new();
         let mut main_missing = None;
+        let mut deleted_main: Option<&str> = None;
         let mut unloadable: Vec<(String, String)> = Vec::new();
         for r in regions {
-            if !r.path.starts_with('/') {
-                continue;
-            }
-            if main_deleted(&r.path) {
-                if main_missing.is_none() {
-                    let on_disk = r.path.trim_end_matches(" (deleted)");
-                    main_missing = Some(format!(
-                        "the main binary {on_disk} was replaced or deleted on disk after the \
-                         target loaded it (its maps lines name `{}`), so its symbols, DWARF \
-                         and vtables are not read; relaunch the target to debug the file \
-                         now on disk",
-                        r.path
-                    ));
-                    unloadable.push((
-                        r.path.clone(),
-                        "the file was replaced or deleted on disk".into(),
-                    ));
-                }
+            if !r.path.starts_with('/') || deleted_main == Some(r.path.as_str()) {
                 continue;
             }
             if let Some(m) = modules.iter_mut().find(|m| m.info.path == r.path) {
@@ -1248,6 +1241,31 @@ impl SymbolCache {
                 if m.bias.is_none() {
                     m.bias = m.info.bias_for(r.start, r.offset);
                 }
+                continue;
+            }
+            if deleted_main.is_none() && main_deleted(r) {
+                deleted_main = Some(&r.path);
+                let on_disk = r.path.trim_end_matches(" (deleted)");
+                main_missing = Some(if on_disk.starts_with("/memfd:") {
+                    format!(
+                        "the main binary is a memfd (its maps lines name `{}`): a memfd or \
+                         fexecve'd binary has no file on disk, so its symbols, DWARF and \
+                         vtables are not read",
+                        r.path
+                    )
+                } else {
+                    format!(
+                        "the main binary {on_disk} was replaced or deleted on disk after the \
+                         target loaded it (its maps lines name `{}`), so its symbols, DWARF \
+                         and vtables are not read; relaunch the target to debug the file \
+                         now on disk",
+                        r.path
+                    )
+                });
+                unloadable.push((
+                    r.path.clone(),
+                    "the file was replaced or deleted on disk".into(),
+                ));
                 continue;
             }
             let is_main = match &exe {

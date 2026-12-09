@@ -1828,6 +1828,46 @@ async fn main_binary_replaced_under_the_target(
     assert_eq!(before, after, "{run}: nothing written");
 }
 
+/// Needs g++. A main binary whose own file name ends in ` (deleted)` is no deleted one
+/// (#744): its maps lines and `/proc/<pid>/exe` read like those of a replaced binary,
+/// but the file at that path is the one mapped, so its symbols and DWARF load, a
+/// `file:line` breakpoint is hit, and a virtual base is placed from its file.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_main_binary_named_deleted_is_not_taken_for_a_deleted_one() {
+    let _serial = crate::tracer::TEST_SERIAL.lock().await;
+    let src = "struct V { int v; };\n\
+               struct D : virtual V { long d; };\n\
+               D g_d;\n\
+               int main() {\n\
+               g_d.d = 7;\n\
+               return (int)g_d.d + g_d.v;\n\
+               }\n";
+    let state = cc_state("g++", "cpp", "debug-744-literal", "lit", src, &["-O0"]).await;
+    // Where the build is, from a first run of it under its plain name.
+    let first = tool(&state, "launch", json!({ "binary": "lit" })).await;
+    let plain = first["binary"].as_str().unwrap().to_string();
+    let exit = cont_to_exit(&state).await;
+    assert_eq!(exit["stop_reason"]["kind"], "exited", "{exit}");
+    let literal = format!("{plain} (deleted)");
+    std::fs::copy(&plain, &literal).unwrap();
+
+    tool(&state, "launch", json!({ "binary": literal })).await;
+    stop_at(&state, json!("lit.cpp:5"), false).await;
+    let v = tool(
+        &state,
+        "type_layout",
+        json!({ "type": "D", "addr": "g_d", "depth": 2, "detail": true }),
+    )
+    .await;
+    assert_eq!(v["module"], json!(literal), "{v}");
+    assert_eq!(v.get("virtual_bases_refused"), None, "{v}");
+    let members = v["members"].as_array().unwrap();
+    let base = members.iter().find(|m| m["name"] == "V").unwrap();
+    assert!(base["offset"].as_u64().is_some(), "{v}");
+    let exit = cont_to_exit(&state).await;
+    assert_eq!(exit["stop_reason"]["kind"], "exited", "{exit}");
+}
+
 /// Same-named C++ bases stay writable by name (#698): sibling bases that share their
 /// unqualified class name (`n1::B`, `n2::B`), or a base named like a member (`::A` beside
 /// `int A`), are named with their scopes, and a field inside a virtual base is refused
