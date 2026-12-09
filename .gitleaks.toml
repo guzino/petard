@@ -1,0 +1,32 @@
+# Copyright 2026 Guzino (https://github.com/guzino)
+# SPDX-License-Identifier: Apache-2.0
+#
+# gitleaks config: the default rules plus two false-positive allowances found by the
+# history scan in #787. Each allowance needs its rule AND its file AND its exact text, so
+# the same text anywhere else, or any other secret in these files, is still reported.
+# These are scoped by content instead of by `.gitleaksignore` fingerprints
+# (commit:file:rule:line) because a fingerprint names one commit: a PR that moves or
+# extends these tests would be flagged again, and its fingerprint would not survive the
+# squash merge onto main. See docs/ci.md.
+
+[extend]
+useDefault = true
+
+# The public sample HS256 token (header {"alg":"HS256"}, payload {"sub":"1234567890"},
+# not signed by any real key). It is test input that checks MCP args and connection
+# strings redact JWTs.
+[[allowlists]]
+description = "Sample JWT in the MCP-arg redaction tests"
+targetRules = ["jwt"]
+condition = "AND"
+paths = ['''^crates/host/src/facts/tests\.rs$''']
+regexes = ['''^eyJhbGciOiJIUzI1NiJ9\.eyJzdWIiOiIxMjM0NTY3ODkwIn0\.dozjgNryP4J3jVmNHl0w5N_XgL0n3I9PlFUP0THsR8U$''']
+
+# Code that writes the PEM header around a key the test generates at runtime. The match
+# is Rust source (the header literal ends in an escaped `\n"`), not key material.
+[[allowlists]]
+description = "PEM header written around a runtime-generated test key"
+targetRules = ["private-key"]
+condition = "AND"
+paths = ['''^crates/host/src/github_auth\.rs$''']
+regexes = ['''^-----BEGIN PRIVATE KEY-----\\n"\);''']
