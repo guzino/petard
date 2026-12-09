@@ -20,6 +20,14 @@ pub(crate) static ABANDON_WAIT: std::sync::atomic::AtomicBool =
 pub(crate) static OWED_SIGSTOPS_TAKEN: std::sync::atomic::AtomicUsize =
     std::sync::atomic::AtomicUsize::new(0);
 
+/// Tests only: with `signals::SIGTRAP_AT_RESUME_PC_FOR_TEST` armed, log SIGTRAP's state
+/// `at_cont` that `resume_task` read for `tid`'s `PTRACE_CONT` (#742), beside what the
+/// resume itself logs.
+#[cfg(test)]
+fn note_cont_for_test(tid: i32, at_cont: threads::SigtrapAtCont) {
+    signals::log_resume_for_test(|| format!("resume_task {tid}: at_cont {at_cont:?}"));
+}
+
 /// Syscall stops a thread resumed into a signal handler is watched for, waiting for the
 /// handler's `rt_sigreturn` (`advance_restart_watch`, #722).
 const RESTART_WATCH_STOPS: u16 = 64;
@@ -291,6 +299,8 @@ impl DebugSession {
             let watched = !traps_armed || watch_possible(task);
             let tgid = self.active_slot()?.pid.as_raw();
             let at_cont = restore_program_sigtrap(tgid, tid, program_trap, reblock, watched);
+            #[cfg(test)]
+            note_cont_for_test(tid, at_cont);
             let mut watch = false;
             if let Some(task) = self.active_slot_mut()?.tasks.get_mut(tid) {
                 task.sigtrap_at_cont = Some(at_cont);

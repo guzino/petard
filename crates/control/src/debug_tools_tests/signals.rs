@@ -1344,6 +1344,18 @@ fn unfinished_step_off(r: &Value) -> bool {
 /// The thread-directed 200 us SIGTRAP timer of `ENTRY_PUSH_STORM_FIXTURE`, a handler
 /// counting, around `body`, which calls a function with a breakpoint on its entry five
 /// times. Exits 42 when all five calls returned.
+///
+/// The storm is bounded (#742, as #725 and #732 bounded their ITIMER_REAL storms): it is
+/// armed again before each `body`, and after `STORM_TRAPS` SIGTRAPs the handler holds
+/// it off for `STORM_GAP_NS`, then the next burst starts. Unbounded, a period shorter
+/// than the tracer's round trip for one pass-through SIGTRAP (on one CPU) starves the
+/// program: the next SIGTRAP is pending again when the handler returns, and `body` never
+/// runs. A burst rather than a one-off bound per call keeps SIGTRAPs coming through each
+/// whole call of the function, a second one in the same `body` (`k`'s sibling call)
+/// included, and the timer is never off, so a thread stopped at a hit always has a
+/// SIGTRAP pending within a gap. `c_trap` counts every SIGTRAP the handler took. A test
+/// can quiet the storm for a moment: with `storm_hold` set, the next SIGTRAP's handler
+/// disarms the timer and sets `storm_off` (until the next `body` arms it again).
 fn loop_head_storm_fixture(prelude: &str, body: &str) -> String {
     format!(
         r#"#define _GNU_SOURCE
@@ -1355,9 +1367,38 @@ fn loop_head_storm_fixture(prelude: &str, body: &str) -> String {
 #ifndef sigev_notify_thread_id
 #define sigev_notify_thread_id _sigev_un._tid
 #endif
-volatile unsigned long c_trap, calls;
+volatile unsigned long c_trap, calls, trap_left, storm_hold, storm_off;
+static int storm_id;
+#define STORM_TRAPS 4
+#define STORM_GAP_NS 250000
 {prelude}
-static void on_trap(int s, siginfo_t *si, void *u) {{ (void)s; (void)si; (void)u; c_trap++; }}
+static int storm_after(long first_ns) {{
+    struct itimerspec its;
+    memset(&its, 0, sizeof its);
+    its.it_value.tv_nsec = first_ns;
+    its.it_interval.tv_nsec = 200000;
+    return (int)syscall(SYS_timer_settime, storm_id, 0, &its, NULL);
+}}
+static void on_trap(int s, siginfo_t *si, void *u) {{
+    (void)s; (void)si; (void)u;
+    c_trap++;
+    if (storm_hold) {{
+        struct itimerspec off;
+        memset(&off, 0, sizeof off);
+        syscall(SYS_timer_settime, storm_id, 0, &off, NULL);
+        storm_off = 1;
+        return;
+    }}
+    if (trap_left && !--trap_left) {{
+        trap_left = STORM_TRAPS;
+        storm_after(STORM_GAP_NS);
+    }}
+}}
+static int storm(void) {{
+    storm_off = 0;
+    trap_left = STORM_TRAPS;
+    return storm_after(200000);
+}}
 int main(void) {{
     struct sigaction sa;
     memset(&sa, 0, sizeof sa);
@@ -1369,15 +1410,12 @@ int main(void) {{
     sev.sigev_notify = SIGEV_THREAD_ID;
     sev.sigev_signo = SIGTRAP;
     sev.sigev_notify_thread_id = syscall(SYS_gettid);
-    int id;
-    if (syscall(SYS_timer_create, CLOCK_MONOTONIC, &sev, &id)) return 8;
-    struct itimerspec its;
-    memset(&its, 0, sizeof its);
-    its.it_value.tv_nsec = 200000;
-    its.it_interval.tv_nsec = 200000;
-    if (syscall(SYS_timer_settime, id, 0, &its, NULL)) return 9;
-    for (int i = 0; i < 5; i++) {{ {body} }}
-    syscall(SYS_timer_delete, id);
+    if (syscall(SYS_timer_create, CLOCK_MONOTONIC, &sev, &storm_id)) return 8;
+    for (int i = 0; i < 5; i++) {{
+        if (storm()) return 9;
+        {body}
+    }}
+    syscall(SYS_timer_delete, storm_id);
     return calls == 5 ? 42 : 43;
 }}
 "#
@@ -1706,9 +1744,10 @@ async fn a_step_off_a_storm_outlasts_never_reports_the_entry_twice() {
     } = run;
     // `k` calls `f` twice: directly, then through the sibling call.
     let entries = 2 * read_u64_at(&run.state, "calls").await;
+    let traps = read_u64_at(&run.state, "c_trap").await;
     eprintln!(
         "unfinished step-off: {hits} hits, {entries} entries, {unfinished} unfinished \
-         step-offs, {ambiguous} ambiguous stops"
+         step-offs, {ambiguous} ambiguous stops, {traps} storm SIGTRAPs handled"
     );
     assert_eq!(hits, entries, "{unfinished} unfinished step-offs: {stop}");
     assert_eq!(entries, 10, "{stop}");
@@ -2046,7 +2085,7 @@ int main(void) {
 async fn a_return_page_made_non_executable_is_never_a_hit() {
     let _serial = crate::tracer::TEST_SERIAL.lock().await;
     let source = format!("#define RA_OFFSET 0\n{RETURN_PAGE_FLIP_FIXTURE}");
-    storm_to_exit("flip", "f", &source, true, 2).await;
+    storm_to_exit("flip", "f", &source, true, 2, false).await;
 }
 
 // #674: control for the above, rbx one byte past that return address.
@@ -2054,7 +2093,7 @@ async fn a_return_page_made_non_executable_is_never_a_hit() {
 async fn a_return_page_made_non_executable_without_a_saved_return_address() {
     let _serial = crate::tracer::TEST_SERIAL.lock().await;
     let source = format!("#define RA_OFFSET 1\n{RETURN_PAGE_FLIP_FIXTURE}");
-    storm_to_exit("flip-1", "f", &source, true, 2).await;
+    storm_to_exit("flip-1", "f", &source, true, 2, false).await;
 }
 
 /// `f` (-O1: `push rbx`, the loop head at f+1) is a SIGUSR1 handler and is called
@@ -2242,20 +2281,95 @@ async fn loop_head_storm_resolving(
     entries_per_call: u64,
 ) {
     let source = loop_head_storm_fixture(prelude, body);
-    storm_to_exit(name, func, &source, resolve_entry_hits, entries_per_call).await;
+    storm_to_exit(
+        name,
+        func,
+        &source,
+        resolve_entry_hits,
+        entries_per_call,
+        true,
+    )
+    .await;
+}
+
+/// Tests only: the next resume of a thread at `pc` meets a SIGTRAP queued as a timer
+/// sends it (`signals::SIGTRAP_AT_RESUME_PC_FOR_TEST`, #742), until dropped. `take_log`
+/// returns what each resume did meanwhile.
+struct SigtrapAtResumePc;
+
+impl SigtrapAtResumePc {
+    fn set(pc: u64, tgid: i64) -> Self {
+        crate::signals::RESUME_LOG_FOR_TEST.lock().unwrap().clear();
+        crate::signals::SIGTRAP_AT_RESUME_TGID_FOR_TEST
+            .store(tgid as i32, std::sync::atomic::Ordering::SeqCst);
+        crate::signals::SIGTRAP_AT_RESUME_PC_FOR_TEST
+            .store(pc, std::sync::atomic::Ordering::SeqCst);
+        SigtrapAtResumePc
+    }
+
+    fn take_log(&self) -> Vec<String> {
+        std::mem::take(&mut *crate::signals::RESUME_LOG_FOR_TEST.lock().unwrap())
+    }
+}
+
+impl Drop for SigtrapAtResumePc {
+    fn drop(&mut self) {
+        crate::signals::SIGTRAP_AT_RESUME_PC_FOR_TEST.store(0, std::sync::atomic::Ordering::SeqCst);
+        crate::signals::SIGTRAP_AT_RESUME_TGID_FOR_TEST
+            .store(0, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+/// SIGTRAP pending on thread `tid` or its process (`SigPnd`, `ShdPnd`).
+fn sigtrap_pending(tid: i64) -> bool {
+    let bit = 1u64 << (libc::SIGTRAP - 1);
+    ["SigPnd:", "ShdPnd:"].iter().any(|f| {
+        proc_status(tid, f)
+            .and_then(|m| u64::from_str_radix(&m, 16).ok())
+            .is_some_and(|m| m & bit != 0)
+    })
+}
+
+/// The first conditional branch in `func`'s first 32 instructions: the loop's back edge
+/// in every `loop_head_storm_fixture` prelude (`jb` / `jne` back to `func+1`).
+async fn loop_back_edge(state: &Arc<Mutex<AppState>>, func: &str) -> u64 {
+    let dis = tool(state, "disassemble", json!({ "addr": func, "count": 32 })).await;
+    let insns = dis["instructions"].as_array().cloned().unwrap_or_default();
+    let edge = insns.iter().find(|i| {
+        let t = text(&i["text"]);
+        t.starts_with('j') && !t.starts_with("jmp")
+    });
+    let hex = text(&edge.unwrap_or_else(|| panic!("no back edge in {dis}"))["addr_hex"]);
+    u64::from_str_radix(hex.trim_start_matches("0x"), 16).expect("addr_hex")
 }
 
 /// `loop_head_storm_resolving` for a whole fixture, `source`, that exits 42.
+///
+/// With `force_loop_head`, the storm is made to stop the thread once at `func`'s loop
+/// head past its entry push (#742), which it does only by chance: on a fast runner a
+/// whole run can go without it. The loop's back edge gets a temporary breakpoint. At its
+/// first hit the storm is told to quiet down (`storm_hold`); the loop runs on from hit
+/// to hit until the handler has disarmed the timer (`storm_off`) and no SIGTRAP is
+/// pending. Then the breakpoint goes, the thread is put on the loop head as the taken
+/// branch would (the loop has run: the pushed register is changed), and its resume
+/// there meets one SIGTRAP sent as the storm's timer sends it
+/// (`signals::SIGTRAP_AT_RESUME_PC_FOR_TEST`), with nothing else pending to be taken
+/// first. The very next stop must be that SIGTRAP, reported as ambiguous one past
+/// `func`'s entry with rsp 0 mod 16: never a hit (#674). Then the storm is let go again
+/// (it is armed again before the next `body`).
 async fn storm_to_exit(
     name: &str,
     func: &str,
     source: &str,
     resolve_entry_hits: bool,
     entries_per_call: u64,
+    force_loop_head: bool,
 ) {
     let (state, _root) =
         pthread_state(&format!("debug-674-loop-head-{name}"), "t674", source).await;
-    tool(&state, "launch", json!({ "binary": "t674" })).await;
+    let pid = tool(&state, "launch", json!({ "binary": "t674" })).await["pid"]
+        .as_i64()
+        .unwrap();
     let dis = tool(&state, "disassemble", json!({ "addr": func, "count": 2 })).await;
     tool(
         &state,
@@ -2264,10 +2378,19 @@ async fn storm_to_exit(
     )
     .await;
     let bp = tool(&state, "set_breakpoint", json!({ "addr": func })).await;
+    let loop_head = symbol_addr(&state, func).await + 1;
+    let mut edge_bp = Value::Null;
+    if force_loop_head {
+        let edge = loop_back_edge(&state, func).await;
+        edge_bp = tool(&state, "set_breakpoint", json!({ "addr": edge })).await;
+    }
     let (mut hits, mut ambiguous, mut resolved, mut other) = (0, 0, 0, Vec::new());
+    let (mut past_push, mut forced, mut forced_checked) = (0u64, false, false);
+    let mut edge_hits = 0u32;
     let mut stop = Value::Null;
     let mut args = json!({ "timeout_ms": 30000 });
     for _ in 0..20000 {
+        let armed = forced.then(|| SigtrapAtResumePc::set(loop_head, pid));
         stop = within(
             &state,
             std::time::Duration::from_secs(60),
@@ -2275,12 +2398,45 @@ async fn storm_to_exit(
         )
         .await
         .expect("continue returned");
+        let log = armed.as_ref().map(SigtrapAtResumePc::take_log);
+        drop(armed);
         args = json!({ "timeout_ms": 30000 });
         let r = &stop["stop_reason"];
+        if forced {
+            forced = false;
+            forced_checked = true;
+            let regs = tool(&state, "get_regs", json!({})).await;
+            let rsp = regs["regs"]["rsp"].as_u64().expect("rsp");
+            eprintln!("{name}: forced after {edge_hits} back-edge hits, resumes: {log:?}");
+            assert!(
+                r["kind"] == "signal"
+                    && text(&r["note"]).contains("cannot tell")
+                    && r["pc"].as_u64() == Some(loop_head)
+                    && rsp % 16 == 0,
+                "{name}: the SIGTRAP at the loop head past the entry push ({loop_head:#x}) \
+                 is not the ambiguous stop; resumes: {log:?}: {stop}"
+            );
+            let hold = json!({ "addr": "storm_hold", "data": "0000000000000000" });
+            tool(&state, "write_memory", hold).await;
+        }
         if r["kind"] == "exiting" || r["kind"] == "exited" || r["kind"] == "signaled" {
             break;
         }
-        if r["breakpoint_id"] == bp["id"] {
+        if !edge_bp.is_null() && r["breakpoint_id"] == edge_bp["id"] {
+            if edge_hits == 0 {
+                let hold = json!({ "addr": "storm_hold", "data": "0100000000000000" });
+                tool(&state, "write_memory", hold).await;
+            }
+            edge_hits += 1;
+            if read_u64_at(&state, "storm_off").await == 1 && !sigtrap_pending(pid) {
+                tool(&state, "remove_breakpoint", json!({ "id": edge_bp["id"] })).await;
+                edge_bp = Value::Null;
+                tool(&state, "set_regs", json!({ "regs": { "rip": loop_head } })).await;
+                forced = true;
+            } else {
+                assert!(edge_hits < 1000, "{name}: the storm never quieted: {stop}");
+            }
+        } else if r["breakpoint_id"] == bp["id"] {
             hits += 1;
         } else if unfinished_step_off(r) {
             // Stepped off again by the next `continue`.
@@ -2288,6 +2444,9 @@ async fn storm_to_exit(
             ambiguous += 1;
             let regs = tool(&state, "get_regs", json!({})).await;
             let (rip, rsp) = (regs["regs"]["rip"].as_u64(), regs["regs"]["rsp"].as_u64());
+            if rsp.is_some_and(|sp| sp % 16 == 0) {
+                past_push += 1;
+            }
             if resolve_entry_hits && rsp.is_some_and(|sp| sp % 16 == 8) {
                 let site = rip.expect("rip") - 1;
                 tool(&state, "set_regs", json!({ "regs": { "rip": site } })).await;
@@ -2300,9 +2459,11 @@ async fn storm_to_exit(
     }
     // Every fixture here exits 42 only once `calls` is 5.
     let entries = entries_per_call * read_u64_at(&state, "calls").await;
+    let traps = read_u64_at(&state, "c_trap").await;
     eprintln!(
         "{name}: {hits} hits, {entries} entries, {ambiguous} ambiguous stops ({resolved} \
-         resolved as hits), entry {dis}"
+         resolved as hits, {past_push} past the entry push), {traps} storm SIGTRAPs \
+         handled, entry {dis}"
     );
     assert!(other.is_empty(), "{name}: {other:?}");
     assert_eq!(stop["stop_reason"]["exit_code"], 42, "{name}: {stop}");
@@ -2310,6 +2471,10 @@ async fn storm_to_exit(
     assert_eq!(
         hits, entries,
         "{name}: {hits} hits, {entries} entries, {ambiguous} ambiguous: {stop}"
+    );
+    assert!(
+        !force_loop_head || forced_checked,
+        "{name}: the loop's back edge was never reached: {stop}"
     );
 }
 
