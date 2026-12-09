@@ -15,9 +15,12 @@ import sys
 import time
 import urllib.error
 import urllib.request
+from pathlib import Path
 from typing import Any
 
 S = "http://127.0.0.1:7410"
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from _human_sign import start_host  # noqa: E402  signs the human-only attach
 
 CARGO_TOML = """[package]
 name = "smoke_lib"
@@ -148,7 +151,7 @@ def self_test() -> None:
 
 
 def wait_idle() -> None:
-    req("POST", "/api/host/start")
+    start_host(S)
     for _ in range(60):
         _, st = req("GET", "/api/host/status")
         if (st or {}).get("status") == "idle":

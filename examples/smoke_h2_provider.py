@@ -11,9 +11,12 @@ import sys
 import time
 import urllib.error
 import urllib.request
+from pathlib import Path
 
 
 SURFACE = "http://127.0.0.1:7410"
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from _human_sign import start_host  # noqa: E402  signs the human-only attach
 
 
 def get(path: str) -> tuple[int, str]:
@@ -60,9 +63,12 @@ def main() -> int:
     # Offline stub path must stay green without keys.
     if not ready:
         assert provider in ("stub", "openai", "xai", "openrouter"), st
-        code, started = post_json("/api/host/start", None)
-        assert code == 200, started
-        wait_idle()
+        # Attach is human-only (#778): signed with a test key, or skipped without one.
+        attached = start_host(SURFACE)
+        if attached is not None:
+            code, started = attached
+            assert code == 200, started
+            wait_idle()
         print(
             "H2 PROVIDER SMOKE OK (stub)",
             {"provider": provider, "provider_ready": ready},
@@ -83,9 +89,11 @@ def main() -> int:
         return 0
 
     # Live OpenAI-compatible path (compose must have provider=openai + key).
-    code, started = post_json("/api/host/start", None)
-    assert code == 200, started
-    wait_idle()
+    attached = start_host(SURFACE)
+    if attached is not None:
+        code, started = attached
+        assert code == 200, started
+        wait_idle()
 
     before = json.load(
         urllib.request.urlopen(SURFACE + "/events/recent", timeout=10)

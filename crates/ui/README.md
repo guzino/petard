@@ -2,7 +2,7 @@
 
 Native desktop shell for Petard (egui/eframe). Talks to existing loopback APIs:
 
-- Surface `http://127.0.0.1:7410` (`/api/host/status`, `/api/host/start`, `/api/project`, `/api/chat`, `/api/ir`) and `ws://127.0.0.1:7410/ws` (Debugger Console log lines)
+- Surface `http://127.0.0.1:7410` (`/api/host/status`, `/api/project`, `/api/chat`, `/api/ir`; the human-only routes it calls, such as review decisions, run control and model settings, are signed with the app's key, see `src/human_key.rs`) and `ws://127.0.0.1:7410/ws` (Debugger Console log lines)
 - Host `http://127.0.0.1:7420` equivalents (fallback when surface is down)
 - Agents nav: host chat pane (messages + input) over those APIs
 - IR Graph nav: paints live `GET /api/ir` (falls back to `/review/ir.json` if the feed route is missing)

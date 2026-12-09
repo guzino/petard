@@ -5,10 +5,14 @@
 from __future__ import annotations
 
 import json
+import sys
 import time
 import urllib.request
+from pathlib import Path
 
 S = "http://127.0.0.1:7410"
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from _human_sign import start_host  # noqa: E402  signs the human-only attach
 
 
 def req(method: str, path: str, body=None):
@@ -20,7 +24,7 @@ def req(method: str, path: str, body=None):
 
 
 def wait_idle():
-    req("POST", "/api/host/start")
+    start_host(S)
     for _ in range(40):
         st = req("GET", "/api/host/status")
         if st.get("status") == "idle":

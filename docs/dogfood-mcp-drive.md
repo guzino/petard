@@ -12,13 +12,13 @@ How the Software Engineer (or any Cursor agent on MAS-1) validates in-IDE develo
 ## Drive path (MCP)
 
 1. `petard_host_status` - confirm `status` idle/ok; note `provider` / `provider_ready`
-2. `petard_host_attach` - stub attach turn; wait until status idle; the event feed gets first ops
+2. No attach step: `petard_host_attach` (`POST /api/host/start`, a stub turn) is a human-only route that must be signed by the desktop app (#778), so this unsigned bridge gets `401`. The chat turn in step 4 connects to the debugger on its own.
 3. `petard_project_create` with `kind=chat`, `name=dogfood-…`
 4. `petard_chat` with a fixed prompt, e.g. `Reset, launch /usr/local/bin/hello, get_regs, project.`
 5. `petard_events_recent` - assert new `op_started` / `op_ended` rows
 6. For file proof (B4): `petard_workspace_write` → `petard_workspace_read` → `petard_workspace_list`
 
-Offline CI/script equivalent: `python examples/smoke_petard_mcp_drive.py` (B2) and `python examples/smoke_workspace_fs.py` (B4).
+Offline CI/script equivalent: `python examples/smoke_petard_mcp_drive.py` (B2) and `python examples/smoke_workspace_fs.py` (B4). They sign the attach with a test key when `PETARD_TEST_HUMAN_KEY` is set and the stack trusts its public key, and skip it otherwise (see `examples/_human_sign.py`).
 
 ## What success looks like
 

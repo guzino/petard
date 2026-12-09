@@ -10,22 +10,18 @@ import sys
 import time
 import urllib.error
 import urllib.request
+from pathlib import Path
 
 
 SURFACE = "http://127.0.0.1:7410"
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from _human_sign import start_host  # noqa: E402  signs the human-only attach
 
 
 def get(path: str) -> tuple[int, str]:
     req = urllib.request.Request(SURFACE + path, method="GET")
     with urllib.request.urlopen(req, timeout=15) as res:
         return res.status, res.read().decode("utf-8")
-
-
-def post(path: str) -> tuple[int, dict]:
-    req = urllib.request.Request(SURFACE + path, method="POST", data=b"")
-    with urllib.request.urlopen(req, timeout=30) as res:
-        body = res.read().decode("utf-8")
-        return res.status, json.loads(body)
 
 
 def main() -> int:
@@ -47,7 +43,11 @@ def main() -> int:
         ]
     )
 
-    code, started = post("/api/host/start")
+    attached = start_host(SURFACE)
+    if attached is None:
+        print("HOST SHELL SMOKE SKIP (attach is human-only; no test key)")
+        return 0
+    code, started = attached
     assert code == 200, (code, started)
     assert started.get("status") in ("starting", "running", "idle"), started
 

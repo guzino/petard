@@ -445,3 +445,51 @@ async fn a_refused_delivery_is_reported_as_not_delivered() {
         "{reply}"
     );
 }
+
+/// The dev scripts in `examples/` sign with a test key through `examples/_human_sign.py`
+/// (#785), a pure-Python Ed25519. Its output for a fixed request (regenerate with
+/// `python examples/_human_sign.py vector`) must be what this crate signs and accepts.
+#[test]
+fn the_examples_python_signer_matches_the_verifier() {
+    let v: Value =
+        serde_json::from_str(include_str!("../tests/fixtures/human-sign-example.json")).unwrap();
+    let s = |k: &str| v[k].as_str().unwrap().to_string();
+    let seed = human_sig::from_hex(&s("seed")).unwrap();
+    let key = Ed25519KeyPair::from_seed_unchecked(&seed).unwrap();
+    assert_eq!(human_sig::public_key_hex(&key), s("public_key"));
+    let ts = v["ts"].as_u64().unwrap();
+    let (method, target, body, nonce) = (s("method"), s("target"), s("body"), s("nonce"));
+    assert_eq!(
+        human_sig::canonical(&method, &target, body.as_bytes(), ts, &nonce),
+        s("canonical")
+    );
+    // Ed25519 is deterministic: the same seed and message give the same signature.
+    let ours = human_sig::sign_with_nonce(&key, &method, &target, body.as_bytes(), ts, &nonce);
+    assert_eq!(ours.sig, s("sig"));
+
+    let python = SignedHeaders {
+        sig: s("sig"),
+        ts: ts.to_string(),
+        nonce,
+    };
+    let header = |name: &str| {
+        python
+            .pairs()
+            .iter()
+            .find(|(n, _)| *n == name)
+            .map(|(_, v)| v.to_string())
+    };
+    let targets = [target];
+    human_sig::Verifier::new(Some(&s("public_key")))
+        .verify(&method, &targets, body.as_bytes(), header, ts)
+        .expect("the Python signature verifies");
+    // The same headers on another body, or for a server trusting another key, are refused.
+    let fresh = human_sig::Verifier::new(Some(&s("public_key")));
+    assert!(fresh
+        .verify(&method, &targets, b"{}", header, ts)
+        .is_err());
+    let other = human_sig::public_key_hex(&test_keys::other());
+    assert!(human_sig::Verifier::new(Some(&other))
+        .verify(&method, &targets, body.as_bytes(), header, ts)
+        .is_err());
+}
