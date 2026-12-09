@@ -322,7 +322,7 @@ fn vtable_facts(
     };
     let rtti = word(vptr - w)?;
     let subobjects = rtti_subobjects(source, tid, rtti, w, top, &in_group)?;
-    let first = subobjects.first().map(|(c, _)| c.as_str());
+    let first = subobjects.first().map(|s| s.class.as_str());
     let demangled = table.symbol.as_deref()?;
     let construction = if ctor {
         // Built: the base whose constructor runs, which the RTTI names, `inside` bytes
@@ -362,7 +362,9 @@ fn vtable_facts(
 /// virtual base. Its offset-to-top word is minus the subobject's offset (relative to the
 /// base being built, for `_ZTC`) and its RTTI word is `rtti`. One that is not (a vptr
 /// copied from another subobject, or bytes that are no vptr) gives `None`: a forged vptr
-/// would otherwise only have to agree with itself.
+/// would otherwise only have to agree with itself. Each virtual base also records whether
+/// a genuine address point of a subobject there is stored at its offset, which the
+/// caller requires of a dynamic one.
 fn rtti_subobjects(
     source: &Source<'_>,
     tid: Pid,
@@ -370,7 +372,7 @@ fn rtti_subobjects(
     w: u64,
     top: u64,
     in_group: &dyn Fn(u64) -> bool,
-) -> Option<Vec<(String, u64)>> {
+) -> Option<Vec<crate::symbols::Subobject>> {
     let n = w as usize;
     let word = |at: u64| {
         let mut buf = [0u8; 8];
@@ -411,7 +413,13 @@ fn rtti_subobjects(
         Some(signed(word(slot)?))
     };
     address_point(0)?;
-    let mut out = vec![(named(rtti)?, 0)];
+    let subobject = |class: String, at: u64, virtual_base: bool| crate::symbols::Subobject {
+        class,
+        at,
+        virtual_base,
+        address_point: virtual_base && address_point(at).is_some(),
+    };
+    let mut out = vec![subobject(named(rtti)?, 0, false)];
     let mut queue = std::collections::VecDeque::from([(rtti, 0u64)]);
     let mut seen = vec![(rtti, 0u64)];
     while let Some((ti, at)) = queue.pop_front() {
@@ -421,10 +429,10 @@ fn rtti_subobjects(
         let kind = word(ti)
             .and_then(|v| resolver.locate(v))
             .and_then(|l| l.mangled);
-        let bases: Vec<(u64, u64)> = match kind.as_deref() {
+        let bases: Vec<(u64, u64, bool)> = match kind.as_deref() {
             Some(k) if k.contains("__si_class_type_info") => word(ti + 2 * w)
                 .filter(|_| source.read_only(ti + 2 * w, w))
-                .map(|b| (b, at))
+                .map(|b| (b, at, false))
                 .into_iter()
                 .collect(),
             Some(k) if k.contains("__vmi_class_type_info") => {
@@ -455,19 +463,20 @@ fn rtti_subobjects(
                             (_, Some(vptr)) => virtual_at(vptr, flags >> 8)?,
                             (_, None) => return None,
                         };
-                        Some((base, at.checked_add_signed(off)?))
+                        Some((base, at.checked_add_signed(off)?, flags & 1 != 0))
                     })
                     .collect()
             }
             _ => Vec::new(),
         };
-        for b in bases {
+        for (base, off, virtual_base) in bases {
+            let b = (base, off);
             if seen.contains(&b) {
                 continue;
             }
             seen.push(b);
-            if let Some(name) = named(b.0) {
-                out.push((name, b.1));
+            if let Some(name) = named(base) {
+                out.push(subobject(name, off, virtual_base));
                 queue.push_back(b);
             }
         }

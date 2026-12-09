@@ -1311,6 +1311,205 @@ async fn type_layout_refuses_writable_vtables() {
     }
 }
 
+/// The program of [`type_layout_keeps_virtual_bases_apart`]: classes with several virtual
+/// bases, each in a `Box` between padding, the genuine ones (`Dg`, `P2g`, `Ng`, `DX`'s
+/// `X1`, `TD` with `TV` in `TB`'s tail padding) beside ones whose vtable the program
+/// rewrites through `mprotect` and then makes read-only again (RELRO stays on): `D`'s
+/// `V` onto `W`, `P2`'s `NE2` (not nearly empty) onto `P2`'s vptr, `N`'s `V` (in `M`'s
+/// slot and in `N`'s own) onto `W`, and `DX`'s `X2` onto `X1::v` (with a genuine `DXg`). `g_info` holds each
+/// object's address and each base's offset as `static_cast` computes it.
+const APART_VBASES_CPP: &str = r#"#include <sys/mman.h>
+#include <unistd.h>
+#include <stdint.h>
+struct V { int v; };
+struct W { int v; };
+struct D : virtual V, virtual W { long d; };
+struct Dg : virtual V, virtual W { long d; };
+struct NE2 { virtual void f() {} int v; };
+struct P2 : virtual NE2 { virtual void g() {} };
+struct P2g : virtual NE2 { virtual void g() {} };
+struct NE { virtual void f() {} };
+struct P : virtual NE { virtual void g() {} };
+struct M : virtual V { int m; };
+struct N : virtual M, virtual W { int n; };
+struct Ng : virtual M, virtual W { int n; };
+struct TB { TB() {} long x; char c; };
+struct TV { char v; };
+struct TD : TB, virtual TV { };
+struct X1 { virtual void h() {} int v; };
+struct X2 { int v; };
+struct DX : virtual X1, virtual X2 { long d; };
+struct DXg : virtual X1, virtual X2 { long d; };
+template <class T> struct Box { long pre; T t; long after[4]; };
+Box<D> g_d; Box<Dg> g_dg; Box<P2> g_p2; Box<P2g> g_p2g; Box<P> g_p;
+Box<N> g_n; Box<Ng> g_ng; Box<TD> g_td; Box<DX> g_dx; Box<DXg> g_dxg;
+#define OFF(o, p) ((long)((char *)(p) - (char *)&(o)))
+struct Info {
+  void *d, *dg, *p2, *p2g, *p, *n, *ng, *td, *dx, *dxg;
+  long dg_v, dg_w, d_w, p2g_v, p_v, ng_mv, ng_w, n_w, td_v, dxg_x1, dxg_x2;
+} g_info;
+static void poke(long *p, long val) {
+  long pg = sysconf(_SC_PAGESIZE);
+  void *base = (void *)((uintptr_t)p & ~(uintptr_t)(pg - 1));
+  if (mprotect(base, pg, PROT_READ | PROT_WRITE)) __builtin_trap();
+  *p = val;
+  if (mprotect(base, pg, PROT_READ)) __builtin_trap();
+}
+// replaces the vbase slot holding `from` (one of vt[-3..-8]) with `to`
+static void repl(void *sub, long from, long to) {
+  long *vt = *(long **)sub;
+  for (int k = -3; k >= -8; k--)
+    if (vt[k] == from) { poke(&vt[k], to); return; }
+  __builtin_trap();
+}
+int g_marked;
+__attribute__((noinline)) void mark() {
+  asm volatile("" ::: "memory");
+  g_marked++;
+}
+int main() {
+  Info &i = g_info;
+  i.d = &g_d.t; i.dg = &g_dg.t; i.p2 = &g_p2.t; i.p2g = &g_p2g.t; i.p = &g_p.t;
+  i.n = &g_n.t; i.ng = &g_ng.t; i.td = &g_td.t; i.dx = &g_dx.t; i.dxg = &g_dxg.t;
+  i.dg_v = OFF(g_dg.t, static_cast<V *>(&g_dg.t)); i.dg_w = OFF(g_dg.t, static_cast<W *>(&g_dg.t));
+  long d_v = OFF(g_d.t, static_cast<V *>(&g_d.t)); i.d_w = OFF(g_d.t, static_cast<W *>(&g_d.t));
+  i.p2g_v = OFF(g_p2g.t, static_cast<NE2 *>(&g_p2g.t)); i.p_v = OFF(g_p.t, static_cast<NE *>(&g_p.t));
+  long p2_v = OFF(g_p2.t, static_cast<NE2 *>(&g_p2.t));
+  i.ng_mv = OFF(g_ng.t, static_cast<V *>(static_cast<M *>(&g_ng.t)));
+  i.ng_w = OFF(g_ng.t, static_cast<W *>(&g_ng.t));
+  long n_mv = OFF(g_n.t, static_cast<V *>(static_cast<M *>(&g_n.t)));
+  i.n_w = OFF(g_n.t, static_cast<W *>(&g_n.t));
+  i.td_v = OFF(g_td.t, static_cast<TV *>(&g_td.t));
+  i.dxg_x1 = OFF(g_dxg.t, static_cast<X1 *>(&g_dxg.t));
+  i.dxg_x2 = OFF(g_dxg.t, static_cast<X2 *>(&g_dxg.t));
+  long dx_x1 = OFF(g_dx.t, static_cast<X1 *>(&g_dx.t));
+  long dx_x2 = OFF(g_dx.t, static_cast<X2 *>(&g_dx.t));
+  repl(&g_d.t, d_v, i.d_w);
+  repl(&g_p2.t, p2_v, 0);
+  M *nm = static_cast<M *>(&g_n.t);
+  long nmo = OFF(g_n.t, nm);
+  repl(nm, n_mv - nmo, i.n_w - nmo);
+  repl(&g_n.t, n_mv, i.n_w);
+  repl(&g_dx.t, dx_x2, dx_x1 + 8);
+  mark();
+  return g_marked + (int)g_d.t.d + g_n.t.n + (int)g_td.t.x + (int)g_dx.t.d + (int)g_dxg.t.d;
+}
+"#;
+
+/// Needs g++ (clang++ too when installed). Virtual bases lie apart from each other and
+/// from the non-virtual layout (#718), whatever a vtable rewritten at runtime says: a
+/// vbase offset putting `V` onto `W`, a `NE2` that is not nearly empty onto its derived
+/// class's vptr, or `X2` onto the other virtual base `X1`'s member places nothing and
+/// writes nothing, not even for the virtual base the rewrite leaves alone (`D`'s `W`). The genuine twins keep every virtual base at the offset `static_cast`
+/// gives, the nearly empty `NE` sharing `P`'s vptr at 0 and `TV` in `TB`'s tail padding.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn type_layout_keeps_virtual_bases_apart() {
+    let _serial = crate::tracer::TEST_SERIAL.lock().await;
+    let src = APART_VBASES_CPP;
+    let line_of = |text: &str| src.lines().position(|l| l.contains(text)).unwrap() + 1;
+    for cc in compilers("g++", "clang++") {
+        for flags in [
+            &["-O0", "-gdwarf-5"][..],
+            &["-O2", "-gdwarf-4", "-fdebug-types-section"],
+        ] {
+            let run = format!("{cc} {flags:?}");
+            let name = format!("debug-718-apart-{cc}-{}", flags.join(""));
+            let mut all = flags.to_vec();
+            if cc.contains("clang") {
+                all.push("-fstandalone-debug");
+            }
+            let state = cc_state(cc, "cpp", &name, "apart", src, &all).await;
+            tool(&state, "launch", json!({ "binary": "apart" })).await;
+            stop_at(
+                &state,
+                json!(format!("apart.cpp:{}", line_of("g_marked++"))),
+                false,
+            )
+            .await;
+            let info = detailed_members(&state, "Info", "g_info").await;
+            let num = |name: &str| {
+                let m = info.iter().find(|(n, _)| n == name);
+                let v = &m.unwrap_or_else(|| panic!("{run}: no {name}")).1["value"];
+                match v {
+                    Value::String(at) => u64::from_str_radix(at.trim_start_matches("0x"), 16)
+                        .unwrap_or_else(|_| panic!("{run}: {name} = {v}")),
+                    v => v.as_u64().unwrap_or_else(|| panic!("{run}: {name} = {v}")),
+                }
+            };
+            // `(type, object, member, offset)`: `None` where the vtable was rewritten.
+            let cases = [
+                ("Dg", "dg", "V", Some("dg_v")),
+                ("Dg", "dg", "W", Some("dg_w")),
+                ("D", "d", "W", None),
+                ("D", "d", "V", None),
+                ("P2g", "p2g", "NE2", Some("p2g_v")),
+                ("P2", "p2", "NE2", None),
+                ("P", "p", "NE", Some("p_v")),
+                ("Ng", "ng", "M.V", Some("ng_mv")),
+                ("Ng", "ng", "W", Some("ng_w")),
+                ("N", "n", "M.V", None),
+                ("N", "n", "W", None),
+                ("TD", "td", "TV", Some("td_v")),
+                ("DXg", "dxg", "X1", Some("dxg_x1")),
+                ("DXg", "dxg", "X2", Some("dxg_x2")),
+                ("DX", "dx", "X2", None),
+                ("DX", "dx", "X1", None),
+            ];
+            for (ty, obj, member, want) in cases {
+                let at = num(obj);
+                let addr = format!("0x{at:x}");
+                let v = tool(
+                    &state,
+                    "type_layout",
+                    json!({ "type": ty, "addr": addr, "depth": 3, "detail": true }),
+                )
+                .await;
+                let m = v["members"].as_array().unwrap().iter();
+                let m = m.clone().find(|m| m["name"] == member).cloned();
+                let m = m.unwrap_or_else(|| panic!("{run}: no {ty}.{member} in {v}"));
+                let want = want.map(num);
+                assert_eq!(m["offset"], json!(want), "{run}: {ty}.{member} {m}");
+                if ty == "P" {
+                    continue;
+                }
+                let read = json!({ "addr": format!("0x{:x}", at - 8), "len": 96 });
+                let before = tool(&state, "read_memory", read.clone()).await["data_hex"].clone();
+                let field = format!("{member}.v");
+                let args = json!({ "addr": addr, "type": ty, "field": field, "value": 0x41 });
+                let w = call_tool("write_memory", args, &state).await;
+                let after = tool(&state, "read_memory", read.clone()).await["data_hex"].clone();
+                match want {
+                    Some(_) => {
+                        let w = w.unwrap_or_else(|e| panic!("{run}: {ty}.{field}: {e}"));
+                        let fields = v["members"].as_array().unwrap().iter();
+                        let f = fields.clone().find(|m| m["name"] == field.as_str());
+                        let f = f.unwrap_or_else(|| panic!("{run}: no {ty}.{field} in {v}"));
+                        let off = f["offset"].as_u64().unwrap();
+                        assert_eq!(w["field"]["offset"], json!(off), "{run}: {ty}.{field} {w}");
+                        let (b, a) = (before.as_str().unwrap(), after.as_str().unwrap());
+                        let changed = (0..b.len() / 2)
+                            .find(|i| b[2 * i..2 * i + 2] != a[2 * i..2 * i + 2])
+                            .map(|i| i as u64);
+                        assert_eq!(changed, Some(off + 8), "{run}: {ty}.{field}");
+                        let restore = json!({ "addr": format!("0x{:x}", at - 8), "data": before });
+                        tool(&state, "write_memory", restore).await;
+                    }
+                    None => {
+                        let e = w.unwrap_err();
+                        assert!(
+                            e.to_string().contains("inside a virtual base"),
+                            "{run}: {e}"
+                        );
+                        assert_eq!(before, after, "{run}: {ty}.{field}");
+                    }
+                }
+            }
+            let exit = cont_to_exit(&state).await;
+            assert_eq!(exit["stop_reason"]["kind"], "exited", "{run}: {exit}");
+        }
+    }
+}
+
 /// Same-named C++ bases stay writable by name (#698): sibling bases that share their
 /// unqualified class name (`n1::B`, `n2::B`), or a base named like a member (`::A` beside
 /// `int A`), are named with their scopes, and a field inside a virtual base is refused

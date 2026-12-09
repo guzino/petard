@@ -4750,12 +4750,18 @@ int main() {
             // the whole base: the last 4 bytes of the Diamond here.
             let (_, size, _) = type_layout(path, "Diamond", 0).unwrap();
             let end = size.unwrap() - 4;
+            // `V` is the virtual base (not dynamic, so no vptr to check).
             let facts = |obj: u64, vbase: u64, subobjects: &[(&str, u64)]| VtableFacts {
                 vbase_offset: vbase as i64 - obj as i64,
                 offset_to_top: -(obj as i64),
                 subobjects: subobjects
                     .iter()
-                    .map(|(c, at)| (c.to_string(), *at))
+                    .map(|(c, at)| Subobject {
+                        class: c.to_string(),
+                        at: *at,
+                        virtual_base: *c == "V",
+                        address_point: false,
+                    })
                     .collect(),
                 construction: None,
             };
@@ -4786,8 +4792,20 @@ int main() {
                     f.vbase_offset = -(obj as i64) - 4;
                     Some(f)
                 },
-                &|obj, _, _| Some(facts(obj, 8, &diamond)),
-                &|obj, _, _| Some(facts(obj, 18, &diamond)),
+                &|obj, _, _| {
+                    Some(facts(
+                        obj,
+                        8,
+                        &[("Diamond", 0), ("L", 0), ("R", 16), ("V", 8)],
+                    ))
+                },
+                &|obj, _, _| {
+                    Some(facts(
+                        obj,
+                        18,
+                        &[("Diamond", 0), ("L", 0), ("R", 16), ("V", 18)],
+                    ))
+                },
             ];
             for (i, read) in refused.into_iter().enumerate() {
                 let (_, _, members) = type_layout_live(path, "Diamond", 1, Some(read)).unwrap();
@@ -5254,10 +5272,24 @@ pub struct VtableFacts {
     /// (`n1::Diamond`), at 0, then each base class subobject of it and its offset from the
     /// object's start, read from the RTTI's base lists (a virtual base's offset from the
     /// live vtable of the subobject naming it). A repeated base appears at each offset.
-    pub subobjects: Vec<(String, u64)>,
+    pub subobjects: Vec<Subobject>,
     /// For a construction vtable (`_ZTC`, while a constructor of a base runs), the class
     /// of the complete object being built and the offset in it of the base the RTTI names.
     pub construction: Option<(String, u64)>,
+}
+
+/// A base class subobject (or the object's own class, first) that a vtable's RTTI lists.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Subobject {
+    /// Demangled scoped class name.
+    pub class: String,
+    /// Offset from the start of the object the vtable describes.
+    pub at: u64,
+    /// Reached as a virtual base (its offset read from a vbase slot).
+    pub virtual_base: bool,
+    /// For a virtual base: the vptr stored at its offset is a genuine address point of a
+    /// subobject there, in the same vtable group, with the object's RTTI.
+    pub address_point: bool,
 }
 
 /// Reads a virtual base's vtable facts from a live object (#709). Given the offset of the
@@ -5933,7 +5965,7 @@ fn place_virtual_base<'a>(
     if !facts
         .subobjects
         .iter()
-        .any(|(c, at)| c == own && *at == here)
+        .any(|s| s.class == own && s.at == here)
     {
         return None;
     }
@@ -5955,17 +5987,17 @@ fn place_virtual_base<'a>(
     let anchored = built
         || match (anchor.exact, &facts.construction) {
             (true, Some(_)) => false,
-            (true, None) => begin == 0 && facts.subobjects.first().is_some_and(|(c, _)| c == name),
+            (true, None) => begin == 0 && facts.subobjects.first().is_some_and(|s| s.class == name),
             (false, _) => facts
                 .subobjects
                 .iter()
-                .any(|(c, at)| c == name && i128::from(*at) == begin),
+                .any(|s| s.class == name && i128::from(s.at) == begin),
         };
     if !anchored {
         return None;
     }
     let (whole, before) = match &facts.construction {
-        None => (&facts.subobjects.first()?.0, 0),
+        None => (&facts.subobjects.first()?.class, 0),
         Some((complete, at)) => (complete, *at),
     };
     // Classes are told apart by name, so every class the checks rely on (the virtual
@@ -5999,23 +6031,63 @@ fn place_virtual_base<'a>(
     if !holds {
         return None;
     }
-    // A virtual base lies apart from the object's non-virtual layout (#718): a vbase
-    // offset landing on a member or a vptr of the complete class is not where its
-    // compiler put the base. A nearly empty virtual base can share the vptr it starts at
-    // (`struct P : virtual NE`).
-    let extents = {
+    // Virtual bases lie apart from each other and from the object's non-virtual layout
+    // (#718): a vbase offset landing on a member, a vptr or another virtual base is not
+    // where the compiler put the base, whatever the vtable says (a program can rewrite
+    // its vtable through `mprotect`). Every virtual base the RTTI lists is laid out with
+    // its class's own non-virtual layout; a virtual base appears at one offset only, a
+    // dynamic one must hold a genuine vptr there, and only a nearly empty one (a vptr and
+    // nothing else) may share the vptr at its own start with another subobject.
+    let extents_of = |class: &str| {
         let mut extents = live.extents.borrow_mut();
         extents
-            .entry(whole.clone())
-            .or_insert_with(|| class_extents_named(dwarf, whole))
+            .entry(class.to_string())
+            .or_insert_with(|| class_extents_named(dwarf, class))
             .clone()
-    }?;
-    let (rel, size) = (at - start, i128::from(placing.size));
-    let clash = extents.iter().any(|e| {
-        let (o, n) = (i128::from(e.at), i128::from(e.size));
-        rel < o + n && o < rel + size && !(e.vptr && o == rel)
-    });
-    (!clash).then(|| u64::try_from(at).ok()).flatten()
+    };
+    // `(class, offset from the complete object's start, extents, nearly empty)`.
+    let mut groups: Vec<(&str, i128, Vec<Extent>, bool)> =
+        vec![(whole.as_str(), 0, extents_of(whole)?, false)];
+    for v in facts.subobjects.iter().filter(|s| s.virtual_base) {
+        let place = i128::from(before) + i128::from(v.at);
+        match groups.iter().skip(1).find(|g| g.0 == v.class) {
+            Some(g) if g.1 == place => continue,
+            Some(_) => return None,
+            None => {}
+        }
+        unique_size(&v.class)?;
+        let extents = extents_of(&v.class)?;
+        let dynamic = extents.iter().any(|e| e.vptr && e.at == 0);
+        if dynamic && !v.address_point {
+            return None;
+        }
+        let nearly_empty = dynamic && extents.iter().all(|e| e.vptr);
+        groups.push((v.class.as_str(), place, extents, nearly_empty));
+    }
+    // The base placed here must be the one the RTTI lists, where it lists it.
+    let rel = at - start;
+    if !groups
+        .iter()
+        .skip(1)
+        .any(|g| g.0 == placing.class && g.1 == rel)
+    {
+        return None;
+    }
+    for (i, a) in groups.iter().enumerate() {
+        for b in &groups[i + 1..] {
+            for x in &a.2 {
+                for y in &b.2 {
+                    let (xo, yo) = (a.1 + i128::from(x.at), b.1 + i128::from(y.at));
+                    let overlap = xo < yo + i128::from(y.size) && yo < xo + i128::from(x.size);
+                    let shared = x.vptr && y.vptr && xo == yo && (a.3 || b.3);
+                    if overlap && !shared {
+                        return None;
+                    }
+                }
+            }
+        }
+    }
+    u64::try_from(at).ok()
 }
 
 /// Bytes that a class's non-virtual layout takes: a data member (of the class or of a
