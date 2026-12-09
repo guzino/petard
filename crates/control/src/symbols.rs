@@ -4598,7 +4598,10 @@ int main(int argc, char **) {
         })
         .unwrap();
 
-        let (resolved, size, members) = find_type_layout(&dwarf, "S", 1, None).unwrap().unwrap();
+        let (resolved, size, members) = find_type_layout(&dwarf, "S", 1, None)
+            .unwrap()
+            .unwrap()
+            .unwrap();
         assert_eq!((resolved.as_str(), size), ("S", Some(24)));
         let got: Vec<_> = members
             .iter()
@@ -4636,6 +4639,7 @@ int main(int argc, char **) {
         );
         // A typedef in unit 2 leads to the struct in unit 1.
         let (resolved, size, members) = find_type_layout(&dwarf, "TAlias", 0, None)
+            .unwrap()
             .unwrap()
             .unwrap();
         assert_eq!((resolved.as_str(), size, members.len()), ("T", Some(8), 2));
@@ -4929,6 +4933,10 @@ int main() {
         ] {
             assert_eq!(canonical_type_name(a), canonical_type_name(b), "{a} / {b}");
             assert!(same_type_spelling(a, b), "{a} / {b}");
+            for x in [a, b] {
+                let once = canonical_type_name(x);
+                assert_eq!(canonical_type_name(&once), once, "{x}");
+            }
         }
         for (a, b) in [
             ("Box<char, 1>", "Box<signed char, 1>"),
@@ -4944,6 +4952,10 @@ int main() {
         ] {
             assert_ne!(canonical_type_name(a), canonical_type_name(b), "{a} / {b}");
             assert!(!same_type_spelling(a, b), "{a} / {b}");
+            for x in [a, b] {
+                let once = canonical_type_name(x);
+                assert_eq!(canonical_type_name(&once), once, "{x}");
+            }
         }
         // A character template argument is not the integer of its code (#718).
         for (a, b) in [
@@ -4953,18 +4965,32 @@ int main() {
             ("D<(char)0>", "D<0>"),
             ("A<(signed char)97>", "A<(char)97>"),
             ("A<int& &>", "A<int&&>"),
+            // A literal of several characters is no character's form.
+            ("A<'97'>", "A<'a'>"),
+            ("A<'12'>", "A<'\\f'>"),
+            ("A<'97'>", "A<(char)97>"),
+            ("A<'9'>", "A<(char)9>"),
         ] {
             assert_ne!(canonical_type_name(a), canonical_type_name(b), "{a} / {b}");
+            assert!(!same_type_spelling(a, b), "{a} / {b}");
         }
         for (a, b) in [
             ("D<'\\000'>", "D<(char)0>"),
             ("A<'\\377'>", "A<(char)-1>"),
+            // gcc's negative `char`: its sign-extended value in octal.
+            ("A<'\\37777777777'>", "A<(char)-1>"),
+            ("A<'\\xff'>", "A<(char)-1>"),
+            ("A<'\\37777777637'>", "A<(char)-97>"),
             ("A<int &&>", "A<int&&>"),
         ] {
             assert_eq!(canonical_type_name(a), canonical_type_name(b), "{a} / {b}");
         }
         // Canonical is a fixed point, odd input included.
         for x in [
+            "A<(char)9>",
+            "A<'9'>",
+            "A<'97'>",
+            "A<'\\37777777777'>",
             "&unsigned \u{663}e",
             "Box<long int, 3>",
             "A<int& &>",
@@ -4995,7 +5021,8 @@ int main() {
         let src = r#"struct V0 { int v0; };
 template <auto V> struct A { int x; };
 template <> struct A<'a'> { char big[100]; int x; };
-A<'a'> g2; A<97> g1;
+template <> struct A<(char)-1> { char big[200]; int x; };
+A<'a'> g2; A<97> g1; A<(char)-1> g3;
 template <auto V> struct D { int x; };
 template <> struct D<(char)0> { char big[48]; int x; };
 D<'\0'> d2; D<0> d1;
@@ -5023,6 +5050,10 @@ int main() { return 0; }
                 ("A<'a'>", Some(104)),
                 ("A<(char)97>", Some(104)),
                 ("A<'\\x61'>", Some(104)),
+                ("A<(char)-1>", Some(204)),
+                ("A<'\\377'>", Some(204)),
+                ("A<'\\xff'>", Some(204)),
+                ("A<'\\37777777777'>", Some(204)),
                 ("D<0>", Some(4)),
                 ("D<'\\0'>", Some(52)),
                 ("D<'\\000'>", Some(52)),
@@ -5041,6 +5072,11 @@ int main() { return 0; }
                 if size.is_some() {
                     assert_eq!(got, size, "{tag}: {asked} as {resolved}");
                 }
+            }
+            // The multi-character literal `'97'` (an int) is no class here, `A<'a'>` least.
+            for asked in ["A<'97'>", "A<'12'>"] {
+                let got = type_layout(path, asked, 0).map(|(r, n, _)| (r, n));
+                assert!(got.is_err(), "{tag}: {asked} as {got:?}");
             }
         }
         // Several DWARF names for one request are refused, listing them; one is taken.
@@ -5516,7 +5552,10 @@ int main() {
             Ok(gimli::EndianSlice::new(data, endian))
         })
         .unwrap();
-        let (name, at_size, members) = find_type_layout(&dwarf, "T", 0, None).unwrap().unwrap();
+        let (name, at_size, members) = find_type_layout(&dwarf, "T", 0, None)
+            .unwrap()
+            .unwrap()
+            .unwrap();
         assert_eq!((name.as_str(), at_size), ("T", Some(u64::from(size))));
         members
             .into_iter()
@@ -5872,7 +5911,9 @@ pub fn type_layout_live(
             anyhow!(
                 "no struct, union or typedef `{name}` with members in the DWARF of {path} (built with -g?)"
             )
-        })
+        })?
+        // A name several DWARF types answer to is refused as such, not as unreadable DWARF.
+        .map_err(|ambiguous| anyhow!(ambiguous))
 }
 
 fn find_type_layout(
@@ -5880,11 +5921,11 @@ fn find_type_layout(
     name: &str,
     depth: usize,
     live: Option<&Live<'_>>,
-) -> Result<Option<TypeLayout>> {
+) -> Result<Option<std::result::Result<TypeLayout, String>>> {
     // The name as the DWARF spells it first.
     let exact = |n: &str| n == name;
     if let Some(found) = find_type_layout_by(dwarf, &exact, depth, live, None)? {
-        return Ok(Some(found));
+        return Ok(Some(Ok(found)));
     }
     if !name.contains('<') {
         return Ok(None);
@@ -5896,11 +5937,12 @@ fn find_type_layout(
     let same = |n: &str| n.contains('<') && canonical_type_name(n) == canonical;
     let mut names = Vec::new();
     find_type_layout_by(dwarf, &same, depth, live, Some(&mut names))?;
-    match one_spelling(name, names)? {
-        None => Ok(None),
-        Some(one) => {
+    match one_spelling(name, names) {
+        Err(ambiguous) => Ok(Some(Err(ambiguous))),
+        Ok(None) => Ok(None),
+        Ok(Some(one)) => {
             let exact = |n: &str| n == one;
-            find_type_layout_by(dwarf, &exact, depth, live, None)
+            Ok(find_type_layout_by(dwarf, &exact, depth, live, None)?.map(Ok))
         }
     }
 }
@@ -5908,16 +5950,17 @@ fn find_type_layout(
 /// The one DWARF name among `names` (those matching `name` once spelled alike, #718), or
 /// `None` when there is none. Several different names are refused, listing them: a
 /// layout or a write is never guessed between two classes.
-fn one_spelling(name: &str, mut names: Vec<String>) -> Result<Option<String>> {
+fn one_spelling(name: &str, mut names: Vec<String>) -> std::result::Result<Option<String>, String> {
     names.sort();
     names.dedup();
     match names.len() {
         0 => Ok(None),
         1 => Ok(names.pop()),
-        n => bail!(
-            "`{name}` names {n} types spelled differently in the DWARF ({}); give one of              them as the DWARF spells it",
+        n => Err(format!(
+            "`{name}` names {n} types spelled differently in the DWARF ({}); give one of \
+             them as the DWARF spells it",
             names.join(", ")
-        ),
+        )),
     }
 }
 
@@ -6954,7 +6997,8 @@ fn canonical_if_template(name: &str) -> String {
 /// integer literal is decimal without suffix (`7U`, `0x7` and `7` are `7`), and so is a
 /// cast of one to an integer type (`(unsigned int)7`); a character literal, or a cast
 /// of an integer to `char`, is a character spelled by its code, which stays apart from
-/// the integer (`'a'`, `'\x61'` and `(char)97` are `'97'`, not `97`); `const` /
+/// the integer (`'a'`, `'\x61'` and `(char)97` are `(char)97`, not `97`; gcc's
+/// `'\37777777777'`, `'\377'` and `(char)-1` are `(char)255`); `const` /
 /// `volatile` follow the type they qualify (`const char *` is `char const*`); `&&`
 /// stays apart from `& &`. Only ASCII letters and digits make words. An enumerator
 /// template argument is not resolved: gcc and the demangler write `(E)1`, and a DWARF
@@ -6972,6 +7016,15 @@ pub fn canonical_type_name(name: &str) -> String {
         "signed", "unsigned", "short", "long", "int", "char", "double", "float", "__int128", "bool",
     ];
     let is_word = |t: &Tok| matches!(t, Tok::Word(_) | Tok::Num(_));
+    // A character's one form: `(char)97`.
+    let char_tokens = |code: u32| {
+        [
+            Tok::Punct("(".into()),
+            Tok::Word("char".into()),
+            Tok::Punct(")".into()),
+            Tok::Num(code.to_string()),
+        ]
+    };
     let word = |t: &Tok, w: &str| matches!(t, Tok::Word(x) if x == w);
     // Tokens.
     let chars: Vec<char> = name.chars().collect();
@@ -7009,11 +7062,13 @@ pub fn canonical_type_name(name: &str) -> String {
             }
             i = (i + 1).min(chars.len());
             let raw: String = chars[start..i].iter().collect();
-            // Kept a character, apart from integers: `'a'` is `'97'`.
-            toks.push(match char_literal(&raw) {
-                Some(code) => Tok::Num(format!("'{code}'")),
-                None => Tok::Word(raw),
-            });
+            // Kept a character, apart from integers: `'a'` is `(char)97`, a form that
+            // reads back as itself. A literal Petard does not read (`'97'`, of several
+            // characters) stays as written, which no character's form is.
+            match char_literal(&raw) {
+                Some(code) => toks.extend(char_tokens(code)),
+                None => toks.push(Tok::Word(raw)),
+            }
         } else if (c == ':' || c == '&') && chars.get(i + 1) == Some(&c) {
             // `::`, and `&&` apart from `& &`.
             toks.push(Tok::Punct(format!("{c}{c}")));
@@ -7081,7 +7136,7 @@ pub fn canonical_type_name(name: &str) -> String {
     }
     let toks = out;
     // A builtin cast of an integer literal template argument: the literal (`(unsigned
-    // int)7` is `7`), or for `char` the character (`(char)97` is `'a'`, spelled `'97'`),
+    // int)7` is `7`), or for `char` the character (`(char)97` is `'a'`, spelled `(char)97`),
     // which stays apart from the integer `97` (`A<'a'>` and `A<97>` are two classes of
     // `template <auto V>`). Casts to `signed char`, `unsigned char` and `bool` stay.
     let builtin = |t: &Tok| match t {
@@ -7118,8 +7173,8 @@ pub fn canonical_type_name(name: &str) -> String {
                         })
                         .collect();
                     if let Ok(v) = digits.parse::<i64>() {
-                        // gcc spells a negative `char` as its unsigned byte, `'\377'`.
-                        out.push(Tok::Num(format!("'{}'", v as u8)));
+                        // A `char` is its low byte: `(char)-1` is `(char)255`.
+                        out.extend(char_tokens(u32::from(v as u8)));
                         k += 3 + n;
                         continue;
                     }
@@ -7261,11 +7316,14 @@ fn char_literal(raw: &str) -> Option<u32> {
         return simple;
     }
     if let Some(hex) = rest.strip_prefix('x') {
-        return u32::from_str_radix(hex, 16).ok();
+        return u64::from_str_radix(hex, 16).ok().map(|v| v as u8 as u32);
     }
-    (!rest.is_empty() && rest.len() <= 3)
-        .then(|| u32::from_str_radix(&rest, 8).ok())
+    // Octal of any length: gcc spells a negative `char` as its sign-extended 32-bit
+    // value, `(char)-1` as `'\37777777777'`; a `char` is its low byte.
+    (!rest.is_empty() && rest.len() <= 22)
+        .then(|| u64::from_str_radix(&rest, 8).ok())
         .flatten()
+        .map(|v| v as u8 as u32)
 }
 
 /// The bytes `N` below the vptr where the vtable holds the offset of the virtual base that
