@@ -264,7 +264,96 @@ pub fn waitpid(pid: Pid, options: Option<WaitPidFlag>) -> Result<WaitStatus, Err
     }
 }
 
+/// Tests only: when non-zero, the pc at which the next `PTRACE_CONT` or `PTRACE_SYSCALL`
+/// of a thread meets a SIGTRAP sent as a POSIX timer sends it (`SI_TIMER`), queued to the
+/// thread just before the resume, after the debugger read SIGTRAP's state for it (#742).
+/// Whether a 200 us SIGTRAP storm stops a thread at a loop head right past a
+/// breakpoint's entry push (#674) depends on the timer firing with the thread on that
+/// very instruction; on a fast runner none may in a whole test. Keyed on the resumed
+/// pc, so whichever path resumes the thread there (a `continue`, a quiet pass-through)
+/// meets it, before its first instruction: a sent SIGTRAP one past the site that the
+/// resume did not see coming. Reset to 0 once queued.
+#[cfg(test)]
+pub(crate) static SIGTRAP_AT_RESUME_PC_FOR_TEST: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+
+/// Tests only: what each resume did while `SIGTRAP_AT_RESUME_PC_FOR_TEST` was armed: its
+/// request, thread, pc, injected signal and SIGTRAP's pending state (#742).
+#[cfg(test)]
+pub(crate) static RESUME_LOG_FOR_TEST: std::sync::Mutex<Vec<String>> =
+    std::sync::Mutex::new(Vec::new());
+
+/// Tests only: append `line()` to `RESUME_LOG_FOR_TEST` while
+/// `SIGTRAP_AT_RESUME_PC_FOR_TEST` is armed.
+#[cfg(test)]
+pub(crate) fn log_resume_for_test(line: impl FnOnce() -> String) {
+    if SIGTRAP_AT_RESUME_PC_FOR_TEST.load(std::sync::atomic::Ordering::SeqCst) != 0 {
+        if let Ok(mut log) = RESUME_LOG_FOR_TEST.lock() {
+            log.push(line());
+        }
+    }
+}
+
+/// Tests only: before a `PTRACE_CONT` / `PTRACE_SYSCALL` (`request`) of `pid` injecting
+/// `sig`, see `SIGTRAP_AT_RESUME_PC_FOR_TEST`.
+#[cfg(test)]
+fn sigtrap_at_resume_pc_for_test(request: libc::c_uint, pid: Pid, sig: Option<Signal>) {
+    use std::sync::atomic::Ordering::SeqCst;
+    let want = SIGTRAP_AT_RESUME_PC_FOR_TEST.load(SeqCst);
+    if want == 0 || (request != libc::PTRACE_CONT && request != libc::PTRACE_SYSCALL) {
+        return;
+    }
+    let status = std::fs::read_to_string(format!("/proc/{pid}/status")).unwrap_or_default();
+    let field = |name: &str| {
+        status
+            .lines()
+            .find_map(|l| l.strip_prefix(name))
+            .map(str::trim)
+            .unwrap_or("")
+            .to_string()
+    };
+    let bit = 1u64 << (libc::SIGTRAP - 1);
+    let pending = |name: &str| u64::from_str_radix(&field(name), 16).unwrap_or(0) & bit != 0;
+    let (own, shared) = (pending("SigPnd:"), pending("ShdPnd:"));
+    let pc = nix::sys::ptrace::getregs(pid).map(|r| r.rip).ok();
+    let name = if request == libc::PTRACE_CONT {
+        "CONT"
+    } else {
+        "SYSCALL"
+    };
+    let mut line = format!(
+        "{name} {pid} at {pc:x?} sig {sig:?}, SIGTRAP pending {own}/{shared}",
+        sig = sig.map(Signal::as_i32)
+    );
+    if pc == Some(want) && !own && !shared {
+        let tgid: i32 = field("Tgid:").parse().unwrap_or(pid.as_raw());
+        // SAFETY: an all-zero siginfo_t is valid; only its number and code are set.
+        let mut si: libc::siginfo_t = unsafe { std::mem::zeroed() };
+        si.si_signo = libc::SIGTRAP;
+        si.si_code = libc::SI_TIMER;
+        // SAFETY: plain integers and a valid siginfo_t that outlives the call.
+        let rc = unsafe {
+            libc::syscall(
+                libc::SYS_rt_tgsigqueueinfo,
+                tgid,
+                pid.as_raw(),
+                libc::SIGTRAP,
+                &si as *const libc::siginfo_t,
+            )
+        };
+        line.push_str(&format!(": queued a SIGTRAP (rc {rc})"));
+        if rc == 0 {
+            SIGTRAP_AT_RESUME_PC_FOR_TEST.store(0, SeqCst);
+        }
+    }
+    if let Ok(mut log) = RESUME_LOG_FOR_TEST.lock() {
+        log.push(line);
+    }
+}
+
 fn resume(request: libc::c_uint, pid: Pid, sig: Option<Signal>) -> Result<(), Errno> {
+    #[cfg(test)]
+    sigtrap_at_resume_pc_for_test(request, pid, sig);
     let data = sig.map_or(0, Signal::as_i32) as libc::c_long;
     // SAFETY: a ptrace resume request takes plain integers.
     let res = unsafe {

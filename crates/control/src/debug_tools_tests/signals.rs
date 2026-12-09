@@ -1353,7 +1353,9 @@ fn unfinished_step_off(r: &Value) -> bool {
 /// runs. A burst rather than a one-off bound per call keeps SIGTRAPs coming through each
 /// whole call of the function, a second one in the same `body` (`k`'s sibling call)
 /// included, and the timer is never off, so a thread stopped at a hit always has a
-/// SIGTRAP pending within a gap. `c_trap` counts every SIGTRAP the handler took.
+/// SIGTRAP pending within a gap. `c_trap` counts every SIGTRAP the handler took. A test
+/// can quiet the storm for a moment: with `storm_hold` set, the next SIGTRAP's handler
+/// disarms the timer and sets `storm_off` (until the next `body` arms it again).
 fn loop_head_storm_fixture(prelude: &str, body: &str) -> String {
     format!(
         r#"#define _GNU_SOURCE
@@ -1365,7 +1367,7 @@ fn loop_head_storm_fixture(prelude: &str, body: &str) -> String {
 #ifndef sigev_notify_thread_id
 #define sigev_notify_thread_id _sigev_un._tid
 #endif
-volatile unsigned long c_trap, calls, trap_left;
+volatile unsigned long c_trap, calls, trap_left, storm_hold, storm_off;
 static int storm_id;
 #define STORM_TRAPS 4
 #define STORM_GAP_NS 250000
@@ -1380,12 +1382,20 @@ static int storm_after(long first_ns) {{
 static void on_trap(int s, siginfo_t *si, void *u) {{
     (void)s; (void)si; (void)u;
     c_trap++;
+    if (storm_hold) {{
+        struct itimerspec off;
+        memset(&off, 0, sizeof off);
+        syscall(SYS_timer_settime, storm_id, 0, &off, NULL);
+        storm_off = 1;
+        return;
+    }}
     if (trap_left && !--trap_left) {{
         trap_left = STORM_TRAPS;
         storm_after(STORM_GAP_NS);
     }}
 }}
 static int storm(void) {{
+    storm_off = 0;
     trap_left = STORM_TRAPS;
     return storm_after(200000);
 }}
@@ -2282,21 +2292,38 @@ async fn loop_head_storm_resolving(
     .await;
 }
 
-/// Tests only: the next `n` `PTRACE_CONT`s wait for a SIGTRAP to be pending before they
-/// resume the thread (#742), until dropped.
-struct ContsMeetingSigtrap;
+/// Tests only: the next resume of a thread at `pc` meets a SIGTRAP queued as a timer
+/// sends it (`signals::SIGTRAP_AT_RESUME_PC_FOR_TEST`, #742), until dropped. `take_log`
+/// returns what each resume did meanwhile.
+struct SigtrapAtResumePc;
 
-impl ContsMeetingSigtrap {
-    fn set(n: usize) -> Self {
-        crate::debug::CONTS_MEETING_SIGTRAP_FOR_TEST.store(n, std::sync::atomic::Ordering::SeqCst);
-        ContsMeetingSigtrap
+impl SigtrapAtResumePc {
+    fn set(pc: u64) -> Self {
+        crate::signals::RESUME_LOG_FOR_TEST.lock().unwrap().clear();
+        crate::signals::SIGTRAP_AT_RESUME_PC_FOR_TEST
+            .store(pc, std::sync::atomic::Ordering::SeqCst);
+        SigtrapAtResumePc
+    }
+
+    fn take_log(&self) -> Vec<String> {
+        std::mem::take(&mut *crate::signals::RESUME_LOG_FOR_TEST.lock().unwrap())
     }
 }
 
-impl Drop for ContsMeetingSigtrap {
+impl Drop for SigtrapAtResumePc {
     fn drop(&mut self) {
-        crate::debug::CONTS_MEETING_SIGTRAP_FOR_TEST.store(0, std::sync::atomic::Ordering::SeqCst);
+        crate::signals::SIGTRAP_AT_RESUME_PC_FOR_TEST.store(0, std::sync::atomic::Ordering::SeqCst);
     }
+}
+
+/// SIGTRAP pending on thread `tid` or its process (`SigPnd`, `ShdPnd`).
+fn sigtrap_pending(tid: i64) -> bool {
+    let bit = 1u64 << (libc::SIGTRAP - 1);
+    ["SigPnd:", "ShdPnd:"].iter().any(|f| {
+        proc_status(tid, f)
+            .and_then(|m| u64::from_str_radix(&m, 16).ok())
+            .is_some_and(|m| m & bit != 0)
+    })
 }
 
 /// The first conditional branch in `func`'s first 32 instructions: the loop's back edge
@@ -2316,12 +2343,16 @@ async fn loop_back_edge(state: &Arc<Mutex<AppState>>, func: &str) -> u64 {
 ///
 /// With `force_loop_head`, the storm is made to stop the thread once at `func`'s loop
 /// head past its entry push (#742), which it does only by chance: on a fast runner a
-/// whole run can go without it. At the first time the loop's back edge is reached (its
-/// own temporary breakpoint, then removed), the thread is put on the loop head as the
-/// taken branch would (the loop has run once: the pushed register is changed), and its
-/// first resume that finds no SIGTRAP deliverable meets one sent as the storm's timer
-/// sends it (`CONTS_MEETING_SIGTRAP_FOR_TEST`). The very next stop must be that SIGTRAP,
-/// reported as ambiguous one past `func`'s entry with rsp 0 mod 16: never a hit (#674).
+/// whole run can go without it. The loop's back edge gets a temporary breakpoint. At its
+/// first hit the storm is told to quiet down (`storm_hold`); the loop runs on from hit
+/// to hit until the handler has disarmed the timer (`storm_off`) and no SIGTRAP is
+/// pending. Then the breakpoint goes, the thread is put on the loop head as the taken
+/// branch would (the loop has run: the pushed register is changed), and its resume
+/// there meets one SIGTRAP sent as the storm's timer sends it
+/// (`signals::SIGTRAP_AT_RESUME_PC_FOR_TEST`), with nothing else pending to be taken
+/// first. The very next stop must be that SIGTRAP, reported as ambiguous one past
+/// `func`'s entry with rsp 0 mod 16: never a hit (#674). Then the storm is let go again
+/// (it is armed again before the next `body`).
 async fn storm_to_exit(
     name: &str,
     func: &str,
@@ -2332,7 +2363,9 @@ async fn storm_to_exit(
 ) {
     let (state, _root) =
         pthread_state(&format!("debug-674-loop-head-{name}"), "t674", source).await;
-    tool(&state, "launch", json!({ "binary": "t674" })).await;
+    let pid = tool(&state, "launch", json!({ "binary": "t674" })).await["pid"]
+        .as_i64()
+        .unwrap();
     let dis = tool(&state, "disassemble", json!({ "addr": func, "count": 2 })).await;
     tool(
         &state,
@@ -2349,10 +2382,11 @@ async fn storm_to_exit(
     }
     let (mut hits, mut ambiguous, mut resolved, mut other) = (0, 0, 0, Vec::new());
     let (mut past_push, mut forced, mut forced_checked) = (0u64, false, false);
+    let mut edge_hits = 0u32;
     let mut stop = Value::Null;
     let mut args = json!({ "timeout_ms": 30000 });
     for _ in 0..20000 {
-        let awaiting = forced.then(|| ContsMeetingSigtrap::set(1));
+        let armed = forced.then(|| SigtrapAtResumePc::set(loop_head));
         stop = within(
             &state,
             std::time::Duration::from_secs(60),
@@ -2360,9 +2394,8 @@ async fn storm_to_exit(
         )
         .await
         .expect("continue returned");
-        let unmet =
-            crate::debug::CONTS_MEETING_SIGTRAP_FOR_TEST.load(std::sync::atomic::Ordering::SeqCst);
-        drop(awaiting);
+        let log = armed.as_ref().map(SigtrapAtResumePc::take_log);
+        drop(armed);
         args = json!({ "timeout_ms": 30000 });
         let r = &stop["stop_reason"];
         if forced {
@@ -2370,24 +2403,35 @@ async fn storm_to_exit(
             forced_checked = true;
             let regs = tool(&state, "get_regs", json!({})).await;
             let rsp = regs["regs"]["rsp"].as_u64().expect("rsp");
+            eprintln!("{name}: forced after {edge_hits} back-edge hits, resumes: {log:?}");
             assert!(
                 r["kind"] == "signal"
                     && text(&r["note"]).contains("cannot tell")
                     && r["pc"].as_u64() == Some(loop_head)
                     && rsp % 16 == 0,
-                "{name}: the storm SIGTRAP at the loop head past the entry push \
-                 ({loop_head:#x}) is not the ambiguous stop ({unmet} resume left to meet \
-                 one): {stop}"
+                "{name}: the SIGTRAP at the loop head past the entry push ({loop_head:#x}) \
+                 is not the ambiguous stop; resumes: {log:?}: {stop}"
             );
+            let hold = json!({ "addr": "storm_hold", "data": "0000000000000000" });
+            tool(&state, "write_memory", hold).await;
         }
         if r["kind"] == "exiting" || r["kind"] == "exited" || r["kind"] == "signaled" {
             break;
         }
         if !edge_bp.is_null() && r["breakpoint_id"] == edge_bp["id"] {
-            tool(&state, "remove_breakpoint", json!({ "id": edge_bp["id"] })).await;
-            edge_bp = Value::Null;
-            tool(&state, "set_regs", json!({ "regs": { "rip": loop_head } })).await;
-            forced = true;
+            if edge_hits == 0 {
+                let hold = json!({ "addr": "storm_hold", "data": "0100000000000000" });
+                tool(&state, "write_memory", hold).await;
+            }
+            edge_hits += 1;
+            if read_u64_at(&state, "storm_off").await == 1 && !sigtrap_pending(pid) {
+                tool(&state, "remove_breakpoint", json!({ "id": edge_bp["id"] })).await;
+                edge_bp = Value::Null;
+                tool(&state, "set_regs", json!({ "regs": { "rip": loop_head } })).await;
+                forced = true;
+            } else {
+                assert!(edge_hits < 1000, "{name}: the storm never quieted: {stop}");
+            }
         } else if r["breakpoint_id"] == bp["id"] {
             hits += 1;
         } else if unfinished_step_off(r) {

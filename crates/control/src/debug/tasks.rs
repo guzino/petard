@@ -20,59 +20,14 @@ pub(crate) static ABANDON_WAIT: std::sync::atomic::AtomicBool =
 pub(crate) static OWED_SIGSTOPS_TAKEN: std::sync::atomic::AtomicUsize =
     std::sync::atomic::AtomicUsize::new(0);
 
-/// Tests only: how many `PTRACE_CONT`s still meet a SIGTRAP that arrives once SIGTRAP's
-/// state for the resume (`Task::sigtrap_at_cont`) has been read as not deliverable
-/// (#742). Whether a 200 us SIGTRAP storm stops a thread at a loop head right past a
-/// breakpoint's entry push (#674) depends on the timer firing with the thread on that
-/// very instruction; on a fast runner none may in a whole test. Resumed there with this
-/// set, the thread meets a SIGTRAP as the storm's timer sends it (`SI_TIMER`) before its
-/// first instruction, as if the timer had fired just after the resume: a sent SIGTRAP
-/// one past the site that the resume did not see coming. It is queued here, not awaited
-/// from the program's timer: when a POSIX timer's next signal is generated relative to a
-/// ptrace stop differs between kernels (#742: none came on CI's while the hook waited).
-#[cfg(test)]
-pub(crate) static CONTS_MEETING_SIGTRAP_FOR_TEST: std::sync::atomic::AtomicUsize =
-    std::sync::atomic::AtomicUsize::new(0);
-
-/// Before `PTRACE_CONT` of `tid` (thread group `tgid`), its SIGTRAP state `at_cont`
-/// read: while `CONTS_MEETING_SIGTRAP_FOR_TEST` is non-zero and SIGTRAP is not already
-/// deliverable, take one off it and, unless one is pending by now, queue a SIGTRAP with
-/// a timer's `SI_TIMER` to the thread. Does nothing outside tests.
-fn queue_sigtrap_before_cont_for_test(tgid: i32, tid: i32, at_cont: threads::SigtrapAtCont) {
+/// Tests only: with `signals::SIGTRAP_AT_RESUME_PC_FOR_TEST` armed, log SIGTRAP's state
+/// `at_cont` that `resume_task` read for `tid`'s `PTRACE_CONT` (#742), beside what the
+/// resume itself logs. Does nothing outside tests.
+fn note_cont_for_test(tid: i32, at_cont: threads::SigtrapAtCont) {
     #[cfg(test)]
-    {
-        use std::sync::atomic::Ordering::SeqCst;
-        if at_cont == threads::SigtrapAtCont::Deliverable {
-            return;
-        }
-        let take = |n: usize| n.checked_sub(1);
-        if CONTS_MEETING_SIGTRAP_FOR_TEST
-            .fetch_update(SeqCst, SeqCst, take)
-            .is_err()
-        {
-            return;
-        }
-        if pending_in(tid, libc::SIGTRAP) != (false, false) {
-            return;
-        }
-        // SAFETY: an all-zero siginfo_t is valid; only its number and code are set.
-        let mut si: libc::siginfo_t = unsafe { std::mem::zeroed() };
-        si.si_signo = libc::SIGTRAP;
-        si.si_code = libc::SI_TIMER;
-        // SAFETY: plain integers and a valid siginfo_t that outlives the call.
-        let rc = unsafe {
-            libc::syscall(
-                libc::SYS_rt_tgsigqueueinfo,
-                tgid,
-                tid,
-                libc::SIGTRAP,
-                &si as *const libc::siginfo_t,
-            )
-        };
-        assert_eq!(rc, 0, "queue a SIGTRAP to {tid}: {}", Errno::last());
-    }
+    signals::log_resume_for_test(|| format!("resume_task {tid}: at_cont {at_cont:?}"));
     #[cfg(not(test))]
-    let _ = (tgid, tid, at_cont);
+    let _ = (tid, at_cont);
 }
 
 /// An unbounded wait loop's check, between polls: see `ABANDON_WAIT`.
@@ -186,7 +141,7 @@ impl DebugSession {
             let watched = !traps_armed || watch_possible(task);
             let tgid = self.active_slot()?.pid.as_raw();
             let at_cont = restore_program_sigtrap(tgid, tid, program_trap, reblock, watched);
-            queue_sigtrap_before_cont_for_test(tgid, tid, at_cont);
+            note_cont_for_test(tid, at_cont);
             let mut watch = false;
             if let Some(task) = self.active_slot_mut()?.tasks.get_mut(tid) {
                 task.sigtrap_at_cont = Some(at_cont);
