@@ -27,9 +27,7 @@ impl DebugSession {
         // from the main module's read-only mappings (#718), whose file must be the one
         // these maps name (#741).
         let (maps, resolver) = self.regions_and_resolver()?;
-        let path = resolver
-            .main_module_path()
-            .ok_or_else(|| anyhow!("no mapped ELF module for the target"))?;
+        let path = resolver.main_module_path().map_err(|e| anyhow!(e))?;
         let tid = self.current_tid().ok();
         let source = Source::new(&resolver, &path, &maps);
         let read = |obj: u64, slot: u64, size: u8| {
@@ -152,9 +150,7 @@ impl DebugSession {
         value: &Value,
     ) -> Result<(u64, String, Value)> {
         let (maps, resolver) = self.regions_and_resolver()?;
-        let path = resolver
-            .main_module_path()
-            .ok_or_else(|| anyhow!("no mapped ELF module for the target"))?;
+        let path = resolver.main_module_path().map_err(|e| anyhow!(e))?;
         let depth = field.matches('.').count();
         // A virtual base is placed only from this live object's vtable (#709).
         let tid = self.current_tid().ok();
@@ -270,17 +266,18 @@ impl Source<'_> {
     }
 
     /// The constant `len`-byte word (offset-to-top, a vbase offset, typeinfo flags) at
-    /// runtime `at`, from the file; `None` when a relocation applies there.
+    /// runtime `at`, from the file; `None` when a relocation writes any of those bytes
+    /// (#744).
     fn constant(&self, at: u64, len: u64) -> Option<u64> {
         let (image, link, _) = self.file_at(at)?;
-        (!image.relocs.contains_key(&link)).then_some(())?;
+        matches!(image.reloc_over(link, len), Ok(None)).then_some(())?;
         image.bytes(link, len)
     }
 
     /// The pointer word at runtime `at`, from the file and its dynamic relocations.
     fn pointer(&self, at: u64, len: u64) -> Option<FilePtr> {
         let (image, link, bias) = self.file_at(at)?;
-        match image.relocs.get(&link) {
+        match image.reloc_over(link, len).ok()? {
             Some(Some((None, addend))) => Some(FilePtr::Addr(bias.checked_add_signed(*addend)?)),
             Some(Some((Some(name), addend))) => Some(FilePtr::Sym(name.clone(), *addend)),
             Some(None) => None,

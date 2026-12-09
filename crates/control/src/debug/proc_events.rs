@@ -380,7 +380,10 @@ impl DebugSession {
         let addr = resolver
             .resolve_str(spec)
             .map_err(|e| format!("`{spec}` does not resolve in the new image: {e:#}"))?;
-        if resolver.module_of(addr).map(|m| m.0) != resolver.main_module_path() {
+        let main = resolver
+            .main_module_path()
+            .map_err(|e| format!("`{spec}` is not looked up in the new image: {e}"))?;
+        if resolver.module_of(addr).map(|m| m.0) != Some(main) {
             return Err(format!(
                 "`{spec}` resolves outside the new main executable (0x{addr:x})"
             ));

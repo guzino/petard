@@ -175,7 +175,8 @@ impl DebugSession {
         if let Some(id) = out["id"].as_u64() {
             let origin = spec.and_then(|spec| {
                 let resolver = self.resolver().ok()?;
-                let in_main = resolver.module_of(addr).map(|m| m.0) == resolver.main_module_path();
+                let main = resolver.main_module_path().ok();
+                let in_main = resolver.module_of(addr).is_some_and(|m| Some(m.0) == main);
                 Some(SymbolicOrigin {
                     spec: spec.to_string(),
                     in_main,

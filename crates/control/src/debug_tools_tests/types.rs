@@ -1459,7 +1459,9 @@ int main() {
 /// all be named, so nothing is placed and nothing written. A PIE linked with
 /// `-z pack-relative-relocs` (when the linker can) is placed alike from its `DT_RELR`
 /// relocations (#741); the file is parsed once for all the calls of a run, and a file
-/// swapped in at the binary's path is refused (see [`file_replaced_under_the_target`]).
+/// swapped in at the binary's path is refused (see [`file_replaced_under_the_target`]),
+/// a FIFO there too, at once (#744, [`fifo_at_the_binary_path`]), and a binary replaced
+/// while the target runs is reported as such ([`main_binary_replaced_under_the_target`]).
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn type_layout_takes_virtual_bases_from_the_binary() {
     let _serial = crate::tracer::TEST_SERIAL.lock().await;
@@ -1599,6 +1601,8 @@ async fn type_layout_takes_virtual_bases_from_the_binary() {
             if variant == 0 {
                 file_replaced_under_the_target(&state, &run, &module, cc, &num).await;
                 assert_eq!(parses(), Some(1), "{run}: parses of {module}");
+                fifo_at_the_binary_path(&state, &run, &module, &num).await;
+                main_binary_replaced_under_the_target(&state, &run, &module, &num).await;
             }
             let exit = cont_to_exit(&state).await;
             assert_eq!(exit["stop_reason"]["kind"], "exited", "{run}: {exit}");
@@ -1723,6 +1727,105 @@ async fn file_replaced_under_the_target(
     let base = members.iter().find(|m| m["name"] == "V").unwrap();
     assert_eq!(base["offset"], json!(num("d_v")), "{run}: {v}");
     assert_eq!(v.get("virtual_bases_refused"), None, "{run}: {v}");
+}
+
+/// A FIFO put at the binary's path between the maps read and the open (#744) is refused
+/// at once, as not a regular file, without waiting for a writer to open it. A writer comes
+/// after 3 s, so that an open that blocks ends, and then late.
+async fn fifo_at_the_binary_path(
+    state: &Arc<Mutex<AppState>>,
+    run: &str,
+    module: &str,
+    num: &dyn Fn(&str) -> u64,
+) {
+    use std::os::unix::ffi::OsStrExt;
+    use std::os::unix::fs::OpenOptionsExt;
+    let fifo = Path::new(module).to_path_buf();
+    let dir = fifo.parent().unwrap().to_path_buf();
+    let mapped = dir.with_extension("fifo-mapped");
+    let hook = {
+        let (fifo, dir, mapped) = (fifo.clone(), dir.clone(), mapped.clone());
+        move || {
+            std::fs::rename(&dir, &mapped).unwrap();
+            std::fs::create_dir(&dir).unwrap();
+            let c = std::ffi::CString::new(fifo.as_os_str().as_bytes()).unwrap();
+            // SAFETY: a NUL-terminated path.
+            assert_eq!(unsafe { libc::mkfifo(c.as_ptr(), 0o600) }, 0, "mkfifo");
+        }
+    };
+    *crate::debug::BEFORE_IMAGE_OPEN.lock().unwrap() = Some((module.to_string(), Box::new(hook)));
+    let writer = {
+        let fifo = fifo.clone();
+        std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_secs(3));
+            // Non-blocking: opens only while a reader waits in its open.
+            let _ = std::fs::OpenOptions::new()
+                .write(true)
+                .custom_flags(libc::O_NONBLOCK)
+                .open(&fifo);
+        })
+    };
+    let addr = format!("0x{:x}", num("d"));
+    let started = std::time::Instant::now();
+    let v = tool(
+        state,
+        "type_layout",
+        json!({ "type": "D", "addr": addr, "depth": 3, "detail": true }),
+    )
+    .await;
+    let took = started.elapsed();
+    writer.join().unwrap();
+    let pending = crate::debug::BEFORE_IMAGE_OPEN.lock().unwrap().take();
+    assert!(pending.is_none(), "{run}: {module} was not opened");
+    std::fs::remove_file(&fifo).unwrap();
+    std::fs::remove_dir(&dir).unwrap();
+    std::fs::rename(&mapped, &dir).unwrap();
+    let why = v["virtual_bases_refused"].as_str().unwrap_or_default();
+    assert!(
+        why.contains(&format!("{module} is a FIFO, not a regular file")),
+        "{run}: {v}"
+    );
+    let base = v["members"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|m| m["name"] == "V");
+    assert_eq!(base.unwrap()["offset"], Value::Null, "{run}: {v}");
+    assert!(
+        took < std::time::Duration::from_secs(1),
+        "{run}: took {took:?}"
+    );
+}
+
+/// A main binary replaced on disk while the target runs (`mv` over it), so that its maps
+/// lines name it `(deleted)`, is reported as such (#744), not taken over by the first
+/// library mapped: `type_layout` and a write by field name both say so, and nothing is
+/// written.
+async fn main_binary_replaced_under_the_target(
+    state: &Arc<Mutex<AppState>>,
+    run: &str,
+    module: &str,
+    num: &dyn Fn(&str) -> u64,
+) {
+    let at = num("d");
+    let addr = format!("0x{at:x}");
+    let read = json!({ "addr": format!("0x{:x}", at - 8), "len": 128 });
+    let before = tool(state, "read_memory", read.clone()).await["data_hex"].clone();
+    let copy = format!("{module}.744");
+    std::fs::copy(module, &copy).unwrap();
+    std::fs::rename(&copy, module).unwrap();
+    let want = format!("the main binary {module} was replaced or deleted on disk");
+    let deleted = format!("`{module} (deleted)`");
+    let args = json!({ "type": "D", "addr": addr, "depth": 3, "detail": true });
+    let e = call_tool("type_layout", args, state).await.unwrap_err();
+    let e = format!("{e:#}");
+    assert!(e.contains(&want) && e.contains(&deleted), "{run}: {e}");
+    let args = json!({ "addr": addr, "type": "D", "field": "V.v", "value": 0x41 });
+    let e = call_tool("write_memory", args, state).await.unwrap_err();
+    let e = format!("{e:#}");
+    assert!(e.contains(&want), "{run}: {e}");
+    let after = tool(state, "read_memory", read).await["data_hex"].clone();
+    assert_eq!(before, after, "{run}: nothing written");
 }
 
 /// Same-named C++ bases stay writable by name (#698): sibling bases that share their

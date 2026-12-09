@@ -5,11 +5,11 @@
 //! and dynamic relocations (`RELA`/`REL` and packed `RELR`) that virtual-base placement
 //! reads vtable and typeinfo words from. The file is read only when it is the very file
 //! the target maps (same device and inode as the maps line), and the parse is kept
-//! between calls by file identity.
+//! between calls by file identity, within a memory budget (#744).
 
 use super::*;
 use std::io::Read;
-use std::os::unix::fs::MetadataExt;
+use std::os::unix::fs::{FileTypeExt, MetadataExt, OpenOptionsExt};
 
 /// A dynamic relocation: the symbol's name (`None` for a `RELATIVE` one) and the addend;
 /// `None` for a kind Petard does not apply.
@@ -21,8 +21,11 @@ pub(super) struct FileImage {
     /// `(link-time address, size, file offset)` of each section with bytes in the file.
     sections: Vec<(u64, u64, u64)>,
     /// Dynamic relocations by link-time address. A `RELR` entry (#741) is a `RELATIVE`
-    /// one whose addend is the word stored at its address in the file.
-    pub(super) relocs: HashMap<u64, FileReloc>,
+    /// one whose addend is the word stored at its address in the file. Each is taken to
+    /// write one word (`word` bytes) there, wherever it starts (#744).
+    relocs: BTreeMap<u64, FileReloc>,
+    /// The size of an address: 8 bytes, or 4 in a 32-bit file.
+    word: u64,
 }
 
 impl FileImage {
@@ -48,7 +51,7 @@ impl FileImage {
             a => return Err(format!("relocations of {a:?} are not applied")),
         };
         let dynsyms = file.dynamic_symbol_table();
-        let mut relocs = HashMap::new();
+        let mut relocs = BTreeMap::new();
         for (at, r) in file.dynamic_relocations().into_iter().flatten() {
             let object::RelocationFlags::Elf { r_type } = r.flags() else {
                 relocs.insert(at, None);
@@ -76,6 +79,7 @@ impl FileImage {
             data,
             sections,
             relocs,
+            word: word as u64,
         };
         if let Some((at, size, entry)) = relr {
             if let Some(e) = entry.filter(|e| *e != word as u64) {
@@ -87,20 +91,48 @@ impl FileImage {
                 .to_vec();
             let words = relr_addresses(&table, word)
                 .ok_or_else(|| format!("malformed DT_RELR table at 0x{at:x}"))?;
-            for w in words {
-                // The loader adds the load bias to the word stored there.
-                let reloc = image
-                    .bytes(w, word as u64)
-                    .map(|stored| (None, stored as i64));
-                image
-                    .relocs
-                    .entry(w)
-                    // Relocated twice: Petard does not know which the loader applies last.
-                    .and_modify(|r| *r = None)
-                    .or_insert(reloc);
-            }
+            image.add_relr(words);
         }
         Ok(image)
+    }
+
+    /// The `RELATIVE` relocations of a `RELR` table at link-time addresses `words`.
+    fn add_relr(&mut self, words: Vec<u64>) {
+        for w in words {
+            // The loader adds the load bias to the word stored there.
+            let reloc = self.bytes(w, self.word).map(|stored| (None, stored as i64));
+            self.relocs
+                .entry(w)
+                // Relocated twice: Petard does not know which the loader applies last.
+                .and_modify(|r| *r = None)
+                .or_insert(reloc);
+        }
+    }
+
+    /// What the dynamic loader writes over the `len` bytes at link-time address `at`:
+    /// `Ok(None)` when no relocation touches them, `Ok(Some(r))` when they are exactly
+    /// the word relocation `r` writes, and `Err(())` when a relocation writes only some of
+    /// them or more than one writes there. A relocation is taken to write the word that
+    /// starts at its offset, so one at an offset that is not a multiple of the word size
+    /// (#744) makes both aligned words it overlaps unreadable, rather than leaving them
+    /// to be read as the file's bytes, which the loader overwrites.
+    pub(super) fn reloc_over(
+        &self,
+        at: u64,
+        len: u64,
+    ) -> std::result::Result<Option<&FileReloc>, ()> {
+        let end = at.checked_add(len).ok_or(())?;
+        let mut over = self.relocs.range(at.saturating_sub(self.word - 1)..end);
+        match (over.next(), over.next()) {
+            (None, _) => Ok(None),
+            (Some((k, r)), None) if *k == at && len == self.word => Ok(Some(r)),
+            _ => Err(()),
+        }
+    }
+
+    /// How much memory the image holds, for the cache's budget.
+    fn bytes_held(&self) -> usize {
+        self.data.len()
     }
 
     /// The `len` bytes at link-time address `at`, from the section holding them all.
@@ -215,7 +247,8 @@ pub(super) fn maps_dev(text: &str) -> Option<(u64, u64)> {
 pub(super) type MappedId = ((u64, u64), u64);
 
 /// How the kernel names `file` in a maps line, found by mapping its first page into
-/// Petard's own process and reading that line of `/proc/self/maps` (#741). This is what
+/// Petard's own process and reading that line of `/proc/self/maps` (#741), which is
+/// Petard's own whatever pid namespace `/proc` was mounted from (#744). This is what
 /// the target's maps lines are compared with, not `fstat`: on overlayfs (Docker) maps
 /// shows the device of the layer holding the file (`08:30`), while `st_dev` is the
 /// overlay's own (`00:55`), with the same inode. `/proc/<pid>/map_files` would give the
@@ -243,10 +276,11 @@ pub(super) fn mapped_id(file: &fs::File) -> std::result::Result<MappedId, String
         ));
     }
     let start = at as u64;
-    let line = memory::read_regions(std::process::id() as i32)
-        .map_err(|e| format!("cannot read Petard's own maps: {e:#}"))
+    let line = fs::read("/proc/self/maps")
+        .map_err(|e| format!("cannot read Petard's own maps: {e}"))
         .and_then(|own| {
-            own.into_iter()
+            memory::parse_maps_bytes(&own)
+                .into_iter()
                 .find(|r| r.start == start)
                 .ok_or_else(|| "its mapping is not in Petard's own maps".to_string())
         });
@@ -311,6 +345,54 @@ impl ImageKey {
 /// Most files whose parse is kept; the least recently used goes first.
 const MAX_IMAGES: usize = 4;
 
+/// Most bytes of file contents kept by the cache (#744): the least recently used images
+/// go first, and a file larger than this is parsed for the call that needs it and not
+/// kept.
+const MAX_CACHED_BYTES: usize = 512 << 20;
+
+/// Keep `image` of the file `key` in `images`, most recently used last, dropping the
+/// least recently used ones so that at most `max_images` images of at most `max_bytes`
+/// in all stay. An image larger than `max_bytes` is not kept. An older parse of the
+/// same path goes either way.
+fn keep_image(
+    images: &mut Vec<(ImageKey, Arc<FileImage>)>,
+    key: ImageKey,
+    image: Arc<FileImage>,
+    max_images: usize,
+    max_bytes: usize,
+) {
+    images.retain(|(k, _)| k.path != key.path);
+    let size = image.bytes_held();
+    if size > max_bytes {
+        return;
+    }
+    let held = |images: &[(ImageKey, Arc<FileImage>)]| -> usize {
+        images.iter().map(|(_, i)| i.bytes_held()).sum()
+    };
+    while !images.is_empty() && (images.len() >= max_images || held(images) + size > max_bytes) {
+        images.remove(0);
+    }
+    images.push((key, image));
+}
+
+/// What kind of file `meta` is, for a refusal: anything but a regular file.
+fn file_kind(meta: &fs::Metadata) -> &'static str {
+    let t = meta.file_type();
+    if t.is_dir() {
+        "a directory"
+    } else if t.is_fifo() {
+        "a FIFO"
+    } else if t.is_char_device() {
+        "a character device"
+    } else if t.is_block_device() {
+        "a block device"
+    } else if t.is_socket() {
+        "a socket"
+    } else {
+        "not a regular file"
+    }
+}
+
 /// Parsed images by file identity, most recently used last.
 static IMAGES: Mutex<Vec<(ImageKey, Arc<FileImage>)>> = Mutex::new(Vec::new());
 
@@ -342,10 +424,22 @@ pub(super) fn load(
             }
         }
     }
-    let mut handle = fs::File::open(path).map_err(|e| format!("cannot open {path}: {e}"))?;
+    // Without blocking on a FIFO until a writer opens it, or a terminal becoming the
+    // controlling one (#744); nothing but a regular file is mapped or read.
+    let mut handle = fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NONBLOCK | libc::O_NOCTTY)
+        .open(path)
+        .map_err(|e| format!("cannot open {path}: {e}"))?;
     let meta = handle
         .metadata()
         .map_err(|e| format!("cannot stat {path}: {e}"))?;
+    if !meta.file_type().is_file() {
+        return Err(format!(
+            "{path} is {}, not a regular file, so it is not read",
+            file_kind(&meta)
+        ));
+    }
     let own = mapped_id(&handle).map_err(|e| format!("{path}: {e}"))?;
     if let Some(why) = identity_mismatch(path, own, regions) {
         return Err(why);
@@ -375,11 +469,13 @@ pub(super) fn load(
     }
     let image = Arc::new(FileImage::parse(data).map_err(|e| format!("{path}: {e}"))?);
     let mut images = IMAGES.lock().unwrap_or_else(|e| e.into_inner());
-    images.retain(|(k, _)| k.path != path);
-    while images.len() >= MAX_IMAGES {
-        images.remove(0);
-    }
-    images.push((key, image.clone()));
+    keep_image(
+        &mut images,
+        key,
+        image.clone(),
+        MAX_IMAGES,
+        MAX_CACHED_BYTES,
+    );
     Ok(image)
 }
 
@@ -486,5 +582,105 @@ mod tests {
         assert!(why.contains("no longer mapped"), "{why}");
         fs::remove_file(&path).unwrap();
         fs::remove_file(&other).unwrap();
+    }
+
+    /// An image of `len` bytes (each its own offset) in one section at 0x1000, with no
+    /// relocations yet.
+    fn image(word: u64, len: usize) -> FileImage {
+        FileImage {
+            data: (0..len).map(|i| i as u8).collect(),
+            sections: vec![(0x1000, len as u64, 0)],
+            relocs: BTreeMap::new(),
+            word,
+        }
+    }
+
+    /// A relocation at an offset that is not a multiple of the word size (#744), from a
+    /// `RELR` address entry or a `RELA` offset, makes the aligned words it overlaps
+    /// unreadable, as constants and as pointers, rather than leaving them to the file's
+    /// bytes: the loader writes over them. The relocated word itself is what the loader
+    /// writes, and the words around stay readable.
+    #[test]
+    fn misaligned_relocations_make_the_words_they_overlap_unreadable() {
+        // A RELR address entry at 2 mod 8: relocated by the word stored at 0x1012.
+        let mut img = image(8, 0x40);
+        img.add_relr(relr_addresses(&words64(&[0x1012]), 8).unwrap());
+        let stored = u64::from_le_bytes(std::array::from_fn(|i| 0x12 + i as u8)) as i64;
+        assert_eq!(img.reloc_over(0x1012, 8), Ok(Some(&Some((None, stored)))));
+        for (at, len) in [
+            (0x1010, 8),
+            (0x1018, 8),
+            (0x1014, 4),
+            (0x1018, 4),
+            (0x1019, 1),
+        ] {
+            assert_eq!(img.reloc_over(at, len), Err(()), "0x{at:x} {len}");
+        }
+        for (at, len) in [(0x1008, 8), (0x1020, 8), (0x1010, 2), (0x101a, 2)] {
+            assert_eq!(img.reloc_over(at, len), Ok(None), "0x{at:x} {len}");
+        }
+
+        // A RELA offset at 3 mod 8.
+        img.relocs.insert(0x1023, Some((None, 0x40)));
+        for at in [0x1020, 0x1028] {
+            assert_eq!(img.reloc_over(at, 8), Err(()), "0x{at:x}");
+        }
+        assert_eq!(img.reloc_over(0x1030, 8), Ok(None));
+        // An aligned one covers its whole word: a 4-byte read of its upper half too.
+        img.relocs.insert(0x1038, Some((None, 0x50)));
+        assert_eq!(img.reloc_over(0x1038, 8), Ok(Some(&Some((None, 0x50)))));
+        assert_eq!(img.reloc_over(0x103c, 4), Err(()));
+        assert_eq!(img.reloc_over(0x1038, 4), Err(()));
+
+        // 32-bit: a RELA offset at 2 mod 4 overlaps the words at 0x1000 and 0x1004.
+        let mut img = image(4, 0x10);
+        img.relocs.insert(0x1002, Some((Some("sym".into()), 0)));
+        assert_eq!(img.reloc_over(0x1000, 4), Err(()));
+        assert_eq!(img.reloc_over(0x1004, 4), Err(()));
+        assert_eq!(img.reloc_over(0x1008, 4), Ok(None));
+    }
+
+    fn key(path: &str) -> ImageKey {
+        ImageKey {
+            path: path.into(),
+            dev: 1,
+            ino: 2,
+            len: 3,
+            mtime: (0, 0),
+            ctime: (0, 0),
+        }
+    }
+
+    /// The cache keeps images within a byte budget (#744): the least recently used go
+    /// first, and one larger than the whole budget is not kept, though it was parsed.
+    #[test]
+    fn the_image_cache_keeps_to_its_byte_budget() {
+        let mut images = Vec::new();
+        let keep = |images: &mut Vec<_>, path: &str, len: usize| {
+            keep_image(images, key(path), Arc::new(image(8, len)), 4, 100);
+        };
+        let paths = |images: &Vec<(ImageKey, Arc<FileImage>)>| -> Vec<String> {
+            images.iter().map(|(k, _)| k.path.clone()).collect()
+        };
+        keep(&mut images, "a", 40);
+        keep(&mut images, "b", 40);
+        assert_eq!(paths(&images), ["a", "b"]);
+        // 40 + 40 + 30 > 100: `a` goes.
+        keep(&mut images, "c", 30);
+        assert_eq!(paths(&images), ["b", "c"]);
+        // Larger than the budget: not kept, and nothing else dropped for it.
+        keep(&mut images, "big", 101);
+        assert_eq!(paths(&images), ["b", "c"]);
+        // A new parse of a kept path replaces it.
+        keep(&mut images, "b", 10);
+        assert_eq!(paths(&images), ["c", "b"]);
+        // Small ones still stop at the count.
+        for p in ["d", "e", "f"] {
+            keep(&mut images, p, 1);
+        }
+        assert_eq!(paths(&images), ["b", "d", "e", "f"]);
+        // Exactly the budget: everything else goes.
+        keep(&mut images, "full", 100);
+        assert_eq!(paths(&images), ["full"]);
     }
 }

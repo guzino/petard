@@ -1203,11 +1203,43 @@ impl SymbolCache {
         main_binary: Option<&str>,
     ) -> Resolver {
         let main = main_binary.and_then(|b| fs::canonicalize(b).ok());
+        // The kernel's own name for the main executable, as the maps lines write it,
+        // ` (deleted)` included (#744); the binary Petard started or attached to when
+        // that link cannot be read.
+        let exe = fs::read_link(format!("/proc/{via}/exe"))
+            .ok()
+            .map(|p| p.to_string_lossy().into_owned());
+        // A maps path of the main executable that the file on disk no longer is: it was
+        // replaced (`mv` over it) or unlinked since the target loaded it.
+        let main_deleted = |path: &str| {
+            path.strip_suffix(" (deleted)").is_some_and(|on_disk| {
+                exe.as_deref() == Some(path)
+                    || main_binary.is_some_and(|b| b == path || b == on_disk)
+                    || main.as_deref() == Some(Path::new(on_disk))
+            })
+        };
         let mut modules: Vec<Module> = Vec::new();
-        let mut main_unreadable = None;
+        let mut main_missing = None;
         let mut unloadable: Vec<(String, String)> = Vec::new();
         for r in regions {
             if !r.path.starts_with('/') {
+                continue;
+            }
+            if main_deleted(&r.path) {
+                if main_missing.is_none() {
+                    let on_disk = r.path.trim_end_matches(" (deleted)");
+                    main_missing = Some(format!(
+                        "the main binary {on_disk} was replaced or deleted on disk after the \
+                         target loaded it (its maps lines name `{}`), so its symbols, DWARF \
+                         and vtables are not read; relaunch the target to debug the file \
+                         now on disk",
+                        r.path
+                    ));
+                    unloadable.push((
+                        r.path.clone(),
+                        "the file was replaced or deleted on disk".into(),
+                    ));
+                }
                 continue;
             }
             if let Some(m) = modules.iter_mut().find(|m| m.info.path == r.path) {
@@ -1218,12 +1250,18 @@ impl SymbolCache {
                 }
                 continue;
             }
-            let is_main = main.as_deref().is_some_and(|p| Path::new(&r.path) == p);
+            let is_main = match &exe {
+                Some(exe) => *exe == r.path,
+                None => main.as_deref().is_some_and(|p| Path::new(&r.path) == p),
+            };
             let info = match self.load(&r.path) {
                 Ok(info) => info,
                 Err(e) => {
                     if is_main {
-                        main_unreadable = Some((r.path.clone(), e.clone()));
+                        main_missing = Some(format!(
+                            "{}: unreadable ELF, so it has no symbols or lines: {e}",
+                            r.path
+                        ));
                     }
                     if !unloadable.iter().any(|(path, _)| *path == r.path) {
                         unloadable.push((r.path.clone(), e));
@@ -1244,7 +1282,7 @@ impl SymbolCache {
         modules.sort_by_key(|m| !m.is_main);
         Resolver {
             modules,
-            main_unreadable,
+            main_missing,
             unloadable,
             perf_map: self.perf_map(pid, via),
         }
@@ -1969,8 +2007,9 @@ pub enum CfaReg {
 
 pub struct Resolver {
     modules: Vec<Module>,
-    /// The main binary is mapped but its ELF could not be parsed: (path, why).
-    main_unreadable: Option<(String, String)>,
+    /// Why the main executable has no module: its ELF could not be parsed, or the file
+    /// was replaced or deleted on disk since the target loaded it (#744).
+    main_missing: Option<String>,
     /// Mapped files whose ELF could not be loaded: (path, why).
     unloadable: Vec<(String, String)>,
     perf_map: Option<PerfMap>,
@@ -2106,10 +2145,8 @@ impl Resolver {
     fn dwarf_problems(&self) -> String {
         const MAX_DWARF_NOTES: usize = 4;
         let mut notes = Vec::new();
-        if let Some((path, e)) = &self.main_unreadable {
-            notes.push(format!(
-                "{path}: unreadable ELF, so it has no symbols or lines: {e}"
-            ));
+        if let Some(why) = &self.main_missing {
+            notes.push(why.clone());
         }
         let mut without_dwarf = 0;
         for m in &self.modules {
@@ -2468,9 +2505,17 @@ impl Resolver {
         Some((m.info.path.clone(), addr.wrapping_sub(m.bias()), m.bias()))
     }
 
-    /// Path of the main program's ELF file, falling back to the first mapped module.
-    pub fn main_module_path(&self) -> Option<String> {
-        self.modules.first().map(|m| m.info.path.clone())
+    /// Path of the main program's ELF file, or why it has none: never another module
+    /// (#744), which would read a library's DWARF or vtables as the program's.
+    pub fn main_module_path(&self) -> std::result::Result<String, String> {
+        if let Some(why) = &self.main_missing {
+            return Err(why.clone());
+        }
+        self.modules
+            .iter()
+            .find(|m| m.is_main)
+            .map(|m| m.info.path.clone())
+            .ok_or_else(|| "no mapped ELF module is the target's main executable".into())
     }
 
     /// Number of modules with symbols (for diagnostics).
@@ -2969,7 +3014,7 @@ int main(int argc, char **) {
                     end: u64::MAX,
                     is_main: true,
                 }],
-                main_unreadable: None,
+                main_missing: None,
                 unloadable: Vec::new(),
                 perf_map: None,
             };
@@ -3057,7 +3102,7 @@ int main(int argc, char **) {
                     end: u64::MAX,
                     is_main: true,
                 }],
-                main_unreadable: None,
+                main_missing: None,
                 unloadable: Vec::new(),
                 perf_map: None,
             }
@@ -3169,7 +3214,7 @@ int main(int argc, char **) {
             .collect();
         Resolver {
             modules,
-            main_unreadable: None,
+            main_missing: None,
             unloadable: Vec::new(),
             perf_map: None,
         }
@@ -3693,7 +3738,7 @@ int main(int argc, char **) {
     fn perf_map_resolver(map: PerfMap) -> Resolver {
         Resolver {
             modules: Vec::new(),
-            main_unreadable: None,
+            main_missing: None,
             unloadable: Vec::new(),
             perf_map: Some(map),
         }
