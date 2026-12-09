@@ -296,8 +296,9 @@ fn vtable_facts(
 /// `__vmi_class_type_info` (flags, a count, then `{base, offset_flags}` pairs): a
 /// non-virtual base sits `offset_flags >> 8` bytes into the class naming it; a virtual
 /// one (flag 1) where the vbase offset `offset_flags >> 8` bytes from that class's live
-/// vptr says, read only when that vptr and the slot lie in the vtable group
-/// (`in_group`). Another kind, or a base that is not a typeinfo symbol or cannot be
+/// vptr says, read only when that vptr is an address point of that class in the vtable
+/// group (`in_group`): offset-to-top minus its offset, the RTTI word `rtti`, and the
+/// slot below them in the group. Another kind, or a base that is not a typeinfo symbol or cannot be
 /// placed, adds nothing. A base repeated non-virtually is listed at each of its offsets.
 fn rtti_subobjects(
     resolver: &Resolver,
@@ -325,10 +326,21 @@ fn rtti_subobjects(
     };
     // A virtual base of the class at `at`: `off` bytes from its vptr is the base's offset
     // from it.
+    // That vptr must itself be the class's address point in the group, like the one the
+    // caller started from: its offset-to-top word says the subobject is `at` bytes into
+    // the object (relative to the base being built, for `_ZTC`), its RTTI word is the
+    // object's typeinfo, and the slot lies below them. Otherwise a corrupted vptr in
+    // another subobject could make any word of the group read as an offset (#718).
     let virtual_at = |at: u64, off: i64| {
         let vptr = word(top.checked_add(at)?)?;
+        let header = vptr.checked_sub(2 * w)?;
         let slot = vptr.checked_add_signed(off)?;
-        let ok = in_group(vptr.checked_sub(2 * w)?) && in_group(slot) && slot.is_multiple_of(w);
+        let ok = vptr.is_multiple_of(w)
+            && off < -2 * w as i64
+            && in_group(header)
+            && in_group(slot)
+            && signed(word(header)?) == -i64::try_from(at).ok()?
+            && word(vptr - w)? == rtti;
         ok.then_some(())?;
         Some(signed(word(slot)?))
     };
