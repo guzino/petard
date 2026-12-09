@@ -1,25 +1,34 @@
 // Copyright 2026 Guzino (https://github.com/guzino)
 // SPDX-License-Identifier: Apache-2.0
 
-//! Phase 4 higher-level evaluate: registers, arithmetic, and memory dereferences.
+//! Phase 4 higher-level evaluate: registers, arithmetic, comparisons, logical operators
+//! and memory dereferences.
 
 use anyhow::{anyhow, bail, Result};
 use serde_json::{json, Value};
 
-pub const MAX_EXPR_LEN: usize = 256;
+pub const MAX_EXPR_LEN: usize = 1024;
 pub const MAX_DEREFS: usize = 16;
 const MAX_DEPTH: usize = 32;
 
 /// Evaluate a small expression against current regs and a memory reader.
 ///
-/// Grammar (C precedence, wrapping u64 arithmetic, little-endian loads):
+/// Grammar (C precedence and left associativity, wrapping u64 arithmetic,
+/// little-endian loads), loosest first:
+/// - `a || b`, then `a && b`: logical, 0 or 1, short-circuit (the right side is
+///   parsed but not evaluated, so its loads are not read, when the left decides)
+/// - `a == b`, `a != b`, then `a < b`, `a <= b`, `a > b`, `a >= b`: 0 or 1, unsigned
+///   64-bit compare (`-1 > 0` is 1, as for `u64` in C)
+/// - `a + b`, `a - b`, then `a * b`
+/// - unary `!a` (1 when `a` is 0, else 0), `-a`, `*a`, parentheses
 /// - registers `$rip` / `rip` (case-insensitive), integers `42` / `0x401000`
-/// - `a + b`, `a - b`, `a * b`, unary `-a`, parentheses
 /// - `*expr` loads a u64; `*(u8|u16|u32|u64|ptr)expr` and `*(u32*)expr` pick the width
 ///
-/// A dereference binds tighter than `+`/`-`: `*(u64)$rbp-8` is `(*(u64)$rbp) - 8`;
-/// write `*(u64)($rbp-8)` to load from `rbp - 8`. At most [`MAX_DEREFS`] loads and
-/// [`MAX_EXPR_LEN`] bytes per expression.
+/// As in C, `!` binds tighter than comparisons: `!rdi == 0` is `(!rdi) == 0`. A
+/// dereference binds tighter than `+`/`-`: `*(u64)$rbp-8` is `(*(u64)$rbp) - 8`; write
+/// `*(u64)($rbp-8)` to load from `rbp - 8`. At most [`MAX_DEREFS`] loads (counted as
+/// written, skipped ones included) and [`MAX_EXPR_LEN`] bytes per expression. Bitwise
+/// `& | ^ ~`, shifts, `/`, `%` and `&symbol` are not supported and are named as such.
 pub fn evaluate_expr(
     expr: &str,
     regs: &Value,
@@ -37,12 +46,16 @@ pub fn evaluate_expr(
         i: 0,
         regs,
         read_mem,
+        loads: 0,
         derefs: 0,
         depth: 0,
+        skip: 0,
+        last_op: None,
     };
-    let v = p.sum()?;
+    let v = p.or()?;
     p.ws();
     if p.i < p.s.len() {
+        p.unsupported()?;
         bail!("unexpected `{}` at offset {}", &expr[p.i..], p.i);
     }
     Ok(match v.origin {
@@ -91,6 +104,10 @@ impl Val {
             origin: Origin::Compound,
         }
     }
+
+    fn truth(b: bool) -> Self {
+        Self::compound(u64::from(b))
+    }
 }
 
 struct Parser<'a, F> {
@@ -98,8 +115,15 @@ struct Parser<'a, F> {
     i: usize,
     regs: &'a Value,
     read_mem: F,
+    /// Loads written in the expression, skipped ones included (the [`MAX_DEREFS`] cap).
+    loads: usize,
+    /// Loads actually read.
     derefs: usize,
     depth: usize,
+    /// Non-zero inside the right side of a short-circuited `&&` / `||`: parse only.
+    skip: usize,
+    /// The last binary or unary operator consumed, for "expected ... after `&&`".
+    last_op: Option<&'static str>,
 }
 
 impl<F: FnMut(u64, usize) -> Result<Vec<u8>>> Parser<'_, F> {
@@ -112,6 +136,26 @@ impl<F: FnMut(u64, usize) -> Result<Vec<u8>>> Parser<'_, F> {
     fn peek(&mut self) -> Option<u8> {
         self.ws();
         self.s.get(self.i).copied()
+    }
+
+    fn rest(&mut self) -> &[u8] {
+        self.ws();
+        &self.s[self.i..]
+    }
+
+    /// Consume operator `op` unless it is followed by one of `not_before` (so `<` does
+    /// not eat the first half of `<<` or `<=`).
+    fn op(&mut self, op: &'static str, not_before: &[u8]) -> bool {
+        let rest = self.rest();
+        if !rest.starts_with(op.as_bytes()) {
+            return false;
+        }
+        if rest.get(op.len()).is_some_and(|c| not_before.contains(c)) {
+            return false;
+        }
+        self.i += op.len();
+        self.last_op = Some(op);
+        true
     }
 
     fn eat(&mut self, c: u8) -> bool {
@@ -131,27 +175,118 @@ impl<F: FnMut(u64, usize) -> Result<Vec<u8>>> Parser<'_, F> {
         Ok(())
     }
 
-    fn sum(&mut self) -> Result<Val> {
+    /// Fail with a precise message when the input continues with an operator this
+    /// grammar does not have (instead of a bare "unexpected" or "missing `)`").
+    fn unsupported(&mut self) -> Result<()> {
+        self.ws();
+        let at = self.i;
+        let rest = &self.s[at..];
+        let msg = if rest.starts_with(b"<<") || rest.starts_with(b">>") {
+            "shift operators are not supported"
+        } else {
+            match rest.first() {
+                Some(b'&') => "bitwise `&` is not supported (use `&&` for logical and)",
+                Some(b'|') => "bitwise `|` is not supported (use `||` for logical or)",
+                Some(b'^') => "bitwise `^` is not supported",
+                Some(b'/') => "division `/` is not supported",
+                Some(b'%') => "remainder `%` is not supported",
+                Some(b'=') => "`=` is not a comparison (use `==`)",
+                _ => return Ok(()),
+            }
+        };
+        bail!("{msg} at offset {at}")
+    }
+
+    fn or(&mut self) -> Result<Val> {
         self.enter()?;
+        let mut acc = self.and()?;
+        while self.op("||", &[]) {
+            let decided = acc.v != 0;
+            self.skip += usize::from(decided);
+            let r = self.and();
+            self.skip -= usize::from(decided);
+            let r = r?;
+            acc = Val::truth(decided || r.v != 0);
+        }
+        self.depth -= 1;
+        Ok(acc)
+    }
+
+    fn and(&mut self) -> Result<Val> {
+        let mut acc = self.equality()?;
+        while self.op("&&", &[]) {
+            let decided = acc.v == 0;
+            self.skip += usize::from(decided);
+            let r = self.equality();
+            self.skip -= usize::from(decided);
+            let r = r?;
+            acc = Val::truth(!decided && r.v != 0);
+        }
+        Ok(acc)
+    }
+
+    fn equality(&mut self) -> Result<Val> {
+        let mut acc = self.relational()?;
+        loop {
+            let eq = if self.op("==", &[]) {
+                true
+            } else if self.op("!=", &[]) {
+                false
+            } else {
+                break;
+            };
+            let r = self.relational()?;
+            acc = Val::truth((acc.v == r.v) == eq);
+        }
+        Ok(acc)
+    }
+
+    fn relational(&mut self) -> Result<Val> {
+        let mut acc = self.sum()?;
+        loop {
+            // Two-character operators first; `<` and `>` never take half of `<<`/`>>`.
+            let op = if self.op("<=", &[]) {
+                "<="
+            } else if self.op(">=", &[]) {
+                ">="
+            } else if self.op("<", b"<") {
+                "<"
+            } else if self.op(">", b">") {
+                ">"
+            } else {
+                break;
+            };
+            let r = self.sum()?;
+            // Unsigned 64-bit, like the arithmetic.
+            acc = Val::truth(match op {
+                "<=" => acc.v <= r.v,
+                ">=" => acc.v >= r.v,
+                "<" => acc.v < r.v,
+                _ => acc.v > r.v,
+            });
+        }
+        Ok(acc)
+    }
+
+    fn sum(&mut self) -> Result<Val> {
         let mut acc = self.product()?;
         loop {
-            if self.eat(b'+') {
+            if self.op("+", &[]) {
                 let r = self.product()?;
                 acc = Val::compound(acc.v.wrapping_add(r.v));
-            } else if self.eat(b'-') {
+            } else if self.op("-", &[]) {
                 let r = self.product()?;
                 acc = Val::compound(acc.v.wrapping_sub(r.v));
             } else {
                 break;
             }
         }
-        self.depth -= 1;
         Ok(acc)
     }
 
     fn product(&mut self) -> Result<Val> {
         let mut acc = self.unary()?;
-        while self.eat(b'*') {
+        while self.op("*", &[]) {
             let r = self.unary()?;
             acc = Val::compound(acc.v.wrapping_mul(r.v));
         }
@@ -160,15 +295,19 @@ impl<F: FnMut(u64, usize) -> Result<Vec<u8>>> Parser<'_, F> {
 
     fn unary(&mut self) -> Result<Val> {
         self.enter()?;
-        let out = if self.eat(b'*') {
+        let out = if self.op("*", &[]) {
             let width = self.cast()?.unwrap_or(8);
             let addr = self.unary()?.v;
             self.load(addr, width)?
-        } else if self.eat(b'-') {
+        } else if self.op("-", &[]) {
             Val::compound(self.unary()?.v.wrapping_neg())
+        } else if self.op("!", b"=") {
+            Val::truth(self.unary()?.v == 0)
         } else if self.eat(b'(') {
-            let v = self.sum()?;
+            self.last_op = Some("(");
+            let v = self.or()?;
             if !self.eat(b')') {
+                self.unsupported()?;
                 bail!("missing `)`");
             }
             v
@@ -209,10 +348,15 @@ impl<F: FnMut(u64, usize) -> Result<Vec<u8>>> Parser<'_, F> {
     }
 
     fn load(&mut self, addr: u64, width: usize) -> Result<Val> {
-        self.derefs += 1;
-        if self.derefs > MAX_DEREFS {
+        self.loads += 1;
+        if self.loads > MAX_DEREFS {
             bail!("more than {MAX_DEREFS} dereferences");
         }
+        if self.skip > 0 {
+            // Short-circuited: the load is never read.
+            return Ok(Val::compound(0));
+        }
+        self.derefs += 1;
         let bytes = (self.read_mem)(addr, width)?;
         if bytes.len() < width {
             bail!("short read at 0x{addr:x}");
@@ -241,7 +385,19 @@ impl<F: FnMut(u64, usize) -> Result<Vec<u8>>> Parser<'_, F> {
         }
         let tok = std::str::from_utf8(&self.s[start..self.i]).unwrap_or("");
         if tok.is_empty() {
-            bail!("expected a register or integer at offset {start}");
+            match self.s.get(start) {
+                Some(b'&') => bail!("address-of `&` is not supported at offset {start}"),
+                Some(b'~') => bail!("bitwise `~` is not supported at offset {start}"),
+                _ => {}
+            }
+            let after = self
+                .last_op
+                .map(|op| format!(" after `{op}`"))
+                .unwrap_or_default();
+            if start >= self.s.len() {
+                bail!("expected a register or integer{after} at end of expression");
+            }
+            bail!("expected a register or integer{after} at offset {start}");
         }
         let v = if tok.as_bytes()[0].is_ascii_digit() && !dollar {
             parse_int(tok)?
@@ -272,62 +428,20 @@ fn parse_int(s: &str) -> Result<u64> {
     }
 }
 
-/// Breakpoint condition: `lhs OP rhs` with OP one of `== != <= >= < >` (unsigned u64
-/// compare), or a single expression that is true when non-zero. Each side uses the
-/// [`evaluate_expr`] grammar (registers, arithmetic, `*(u32)` loads).
+/// Breakpoint condition: an [`evaluate_expr`] expression, true when non-zero. It takes
+/// the full grammar: comparisons (`== != < <= > >=`, unsigned u64), `&&`, `||`, `!`,
+/// parentheses, arithmetic and `*(u32)` loads, e.g. `rdi > 5 && *(u8)rsi == 0`, where
+/// the load is not read on calls with `rdi <= 5`.
 pub fn eval_condition(
     cond: &str,
     regs: &Value,
-    mut read_mem: impl FnMut(u64, usize) -> Result<Vec<u8>>,
+    read_mem: impl FnMut(u64, usize) -> Result<Vec<u8>>,
 ) -> Result<bool> {
-    let value = |expr: &str, read: &mut dyn FnMut(u64, usize) -> Result<Vec<u8>>| -> Result<u64> {
-        evaluate_expr(expr, regs, &mut *read)?["value"]
-            .as_u64()
-            .ok_or_else(|| anyhow!("`{expr}` has no integer value"))
-    };
-    match split_comparison(cond) {
-        Some((lhs, op, rhs)) => {
-            let l = value(lhs, &mut read_mem)?;
-            let r = value(rhs, &mut read_mem)?;
-            Ok(match op {
-                "==" => l == r,
-                "!=" => l != r,
-                "<=" => l <= r,
-                ">=" => l >= r,
-                "<" => l < r,
-                _ => l > r,
-            })
-        }
-        None => Ok(value(cond, &mut read_mem)? != 0),
-    }
-}
-
-/// Split at the first comparison operator outside parentheses.
-fn split_comparison(cond: &str) -> Option<(&str, &'static str, &str)> {
-    let b = cond.as_bytes();
-    let mut depth = 0i32;
-    let mut i = 0;
-    while i < b.len() {
-        match b[i] {
-            b'(' => depth += 1,
-            b')' => depth -= 1,
-            _ if depth == 0 => {
-                let two = cond.get(i..i + 2).unwrap_or("");
-                for op in ["==", "!=", "<=", ">="] {
-                    if two == op {
-                        return Some((cond[..i].trim(), op, cond[i + 2..].trim()));
-                    }
-                }
-                if b[i] == b'<' || b[i] == b'>' {
-                    let op = if b[i] == b'<' { "<" } else { ">" };
-                    return Some((cond[..i].trim(), op, cond[i + 1..].trim()));
-                }
-            }
-            _ => {}
-        }
-        i += 1;
-    }
-    None
+    let v = evaluate_expr(cond, regs, read_mem)?;
+    let v = v["value"]
+        .as_u64()
+        .ok_or_else(|| anyhow!("`{cond}` has no integer value"))?;
+    Ok(v != 0)
 }
 
 #[cfg(test)]
@@ -345,6 +459,8 @@ mod tests {
         assert!(super::eval_condition("(rdi - 3) <= 0", &regs, mem).unwrap());
         assert!(super::eval_condition("rdi", &regs, mem).unwrap());
         assert!(super::eval_condition("rdi = 3", &regs, mem).is_err());
+        assert!(super::eval_condition("rdi == 3 && *(u8)(rsi + 8) == 7", &regs, mem).unwrap());
+        assert!(!super::eval_condition("rdi != 3 || !rsi", &regs, mem).unwrap());
     }
 
     use super::*;
@@ -413,11 +529,168 @@ mod tests {
         assert!(err("*0x5000").contains("unmapped"));
         assert!(err(&"*".repeat(17).add_rbp()).contains("dereferences"));
         assert!(err(&"(".repeat(40)).contains("deeper"));
-        assert!(err(&"1+".repeat(200)).contains("longer"));
+        assert!(err(&"1+".repeat(600)).contains("longer"));
         assert!(
             evaluate_expr(&"*".repeat(16).add_rbp(), &regs, mem).is_ok(),
             "self-loop at cap"
         );
+    }
+
+    /// Every row: expression, value. Covers C precedence and left associativity of
+    /// `|| && == != < <= > >= + - *` and unary `! - *`.
+    #[test]
+    fn logical_and_comparison_precedence_table() {
+        let regs = json!({ "rdi": 7u64, "rsi": 0u64, "rbp": 0x1000u64 });
+        let rows: &[(&str, u64)] = &[
+            ("rdi > 5 && rsi == 0", 1),
+            ("rdi > 5 && rsi != 0", 0),
+            ("rdi < 5 || rsi == 0", 1),
+            ("rdi < 5 || rsi != 0", 0),
+            // && binds tighter than ||.
+            ("1 || 0 && 0", 1),
+            ("(1 || 0) && 0", 0),
+            ("0 && 0 || 1", 1),
+            // Comparisons bind tighter than && and ||, arithmetic tighter than comparisons.
+            ("rdi - 7 == rsi", 1),
+            ("rdi == 3 + 4", 1),
+            ("2 * 3 == 6 && 6 >= 2 * 3", 1),
+            ("1 < 2 == 1", 1),
+            // Relational binds tighter than equality: 1 == (2 < 3).
+            ("1 == 2 < 3", 1),
+            // Left associative: (3 > 2) > 1 is 1 > 1.
+            ("3 > 2 > 1", 0),
+            ("1 == 1 == 1", 1),
+            ("5 - 2 - 1", 2),
+            // Results are 0 or 1, usable in arithmetic.
+            ("(rdi > 1) + (rdi > 2) + (rdi > 100)", 2),
+            ("rdi && 9", 1),
+            ("rsi || 0", 0),
+            // Unary !, tighter than comparisons as in C.
+            ("!rsi", 1),
+            ("!rdi", 0),
+            ("!!rdi", 1),
+            ("!rdi == 0", 1),
+            ("!(rdi == 0)", 1),
+            ("!(rdi == 0) || rsi == 1", 1),
+            ("-!rsi", u64::MAX),
+            ("!-rdi", 0),
+            // Unsigned 64-bit compare.
+            ("-1 > 0", 1),
+            ("0xffffffffffffffff >= rdi", 1),
+            ("rdi <= 7 && rdi >= 7 && !(rdi < 7) && !(rdi > 7)", 1),
+            // Loads inside logical expressions.
+            ("*(u64)rbp == 0x2000 && *(u64)*(u64)rbp == 0x3000", 1),
+            ("*(u16)($rbp - 8) != 0x7788", 0),
+            ("  rdi>5&&rsi==0  ", 1),
+        ];
+        for (expr, want) in rows {
+            let got = evaluate_expr(expr, &regs, mem).unwrap_or_else(|e| panic!("{expr}: {e:#}"));
+            assert_eq!(got["value"].as_u64(), Some(*want), "{expr}: {got}");
+        }
+        let cmp = evaluate_expr("rdi > 5", &regs, mem).unwrap();
+        assert_eq!(cmp["kind"], "expr", "{cmp}");
+    }
+
+    /// The right side of `&&` / `||` is not evaluated when the left decides: its loads
+    /// are never read (here they would fail), yet it is still parsed and checked.
+    #[test]
+    fn short_circuit_skips_the_right_side() {
+        let regs = json!({ "rdi": 0u64, "rsi": 1u64 });
+        let reads = std::cell::RefCell::new(Vec::new());
+        let mut never = |addr: u64, _len: usize| -> Result<Vec<u8>> {
+            reads.borrow_mut().push(addr);
+            bail!("unmapped 0x{addr:x}")
+        };
+        let e = |s: &str, read: &mut dyn FnMut(u64, usize) -> Result<Vec<u8>>| {
+            evaluate_expr(s, &regs, read)
+        };
+        for (expr, want) in [
+            ("rdi != 0 && *(u64)rdi == 5", 0u64),
+            ("rsi == 1 || *(u64)rdi == 5", 1),
+            ("rdi && (*(u8)0x10 || *(u8)0x20)", 0),
+            ("rsi || rdi && *(u64)0x30", 1),
+            ("!(rdi && *(u64)rdi)", 1),
+        ] {
+            let v = e(expr, &mut never).unwrap_or_else(|err| panic!("{expr}: {err:#}"));
+            assert_eq!(v["value"].as_u64(), Some(want), "{expr}: {v}");
+            assert_eq!(v["derefs"], 0, "{expr}: {v}");
+        }
+        assert!(
+            reads.borrow().is_empty(),
+            "short-circuited loads were read: {:x?}",
+            reads.borrow()
+        );
+        // Not short-circuited: the load runs and its error comes back.
+        let err = e("rsi == 1 && *(u64)rdi == 5", &mut never).unwrap_err();
+        assert!(format!("{err:#}").contains("unmapped 0x0"), "{err:#}");
+        assert_eq!(*reads.borrow(), vec![0]);
+        // The skipped side is still checked: an unknown register is an error.
+        let err = e("rdi && $nope", &mut never).unwrap_err();
+        assert!(
+            format!("{err:#}").contains("unknown register `nope`"),
+            "{err:#}"
+        );
+        // A condition takes the same short-circuit.
+        assert!(!eval_condition("rdi > 5 && *(u64)rdi == 0", &regs, |a, _| {
+            panic!("read 0x{a:x}")
+        })
+        .unwrap());
+    }
+
+    #[test]
+    fn malformed_logical_expressions_name_the_problem() {
+        let regs = json!({ "rdi": 1u64, "rsi": 2u64 });
+        let err = |s: &str| format!("{:#}", evaluate_expr(s, &regs, mem).unwrap_err());
+        let cases = [
+            (
+                "rdi &&",
+                "expected a register or integer after `&&` at end of expression",
+            ),
+            (
+                "rdi ||",
+                "expected a register or integer after `||` at end of expression",
+            ),
+            (
+                "!",
+                "expected a register or integer after `!` at end of expression",
+            ),
+            (
+                "rdi == ",
+                "expected a register or integer after `==` at end of expression",
+            ),
+            (
+                "rdi && || rsi",
+                "expected a register or integer after `&&` at offset 7",
+            ),
+            (
+                "rdi & rsi",
+                "bitwise `&` is not supported (use `&&` for logical and) at offset 4",
+            ),
+            (
+                "rdi | rsi",
+                "bitwise `|` is not supported (use `||` for logical or) at offset 4",
+            ),
+            ("(rdi & 1) == 1", "bitwise `&` is not supported"),
+            ("rdi ^ 1", "bitwise `^` is not supported"),
+            ("rdi << 2", "shift operators are not supported"),
+            ("rdi >> 2 == 0", "shift operators are not supported"),
+            ("rdi / 2", "division `/` is not supported"),
+            ("rdi % 2", "remainder `%` is not supported"),
+            ("rdi = 1", "`=` is not a comparison (use `==`) at offset 4"),
+            ("&rdi", "address-of `&` is not supported at offset 0"),
+            ("~rdi", "bitwise `~` is not supported at offset 0"),
+            ("(rdi == 1", "missing `)`"),
+            ("rdi == 1)", "unexpected `)` at offset 8"),
+            ("glob && rdi", "unknown register `glob`"),
+        ];
+        for (expr, want) in cases {
+            let got = err(expr);
+            assert!(got.contains(want), "{expr}: got {got:?}, want {want:?}");
+        }
+        // Several clauses fit the raised length cap.
+        let long = vec!["rdi > 0"; 80].join(" && ");
+        assert!(long.len() > 256, "{}", long.len());
+        assert_eq!(evaluate_expr(&long, &regs, mem).unwrap()["value"], 1);
     }
 
     trait AddRbp {

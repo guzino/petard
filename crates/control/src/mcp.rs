@@ -554,7 +554,7 @@ pub fn tool_schemas() -> Value {
                     "addr": { "type": ["integer", "string"], "description": "Address: integer, \"0x..\" hex, symbol, symbol+off, module!symbol, file:line, or a register expression ($rip, $rsp+0x20, *(u64)$rsp)" },
                     "kind": { "type": "string", "enum": ["software", "hardware", "watch_write", "watch_rw"], "default": "software" },
                     "len": { "type": "integer", "enum": [1, 2, 4, 8], "description": "Watchpoint length in bytes (default 8)" },
-                    "condition": { "type": "string", "description": "Only stop (or log) when true, evaluated on the hitting thread: `lhs OP rhs` with == != < <= > >= over registers, numbers and loads, e.g. \"rdi == 3\" or \"*(u32)(rsi+16) > 2\"" },
+                    "condition": { "type": "string", "description": "Only stop (or log) when non-zero, evaluated on the hitting thread, in the evaluate grammar: registers, numbers, + - *, *(u8|u16|u32|u64) loads, == != < <= > >= (unsigned 64-bit), && || ! (0 or 1, C precedence, short-circuit: a load right of && or || is not read when the left side decides) and parentheses, e.g. \"rdi == 3\" or \"rdi > 5 && *(u32)(rsi+16) != 0\"" },
                     "action": { "type": "string", "enum": ["stop", "log"], "default": "stop", "description": "log: record each hit (thread, source line, watch old/new) and keep running; continue returns at the next real stop with stop_reason.logged.logged_hits (hit_log rows written), hit_summary groups the hits, hit_log lists them in order with timestamps" },
                     "capture": { "type": "array", "items": { "type": "string" }, "maxItems": 4, "description": "action=log only: up to 4 evaluate expressions read on the hitting thread at each logged hit, e.g. [\"rdi\", \"*(u64)(rdi+8)\", \"*(u32)(rsi+16)\"]; hit_log shows them per row as captures {expr: \"0x..\"}" },
                     "force": { "type": "boolean", "default": false, "description": "Plant a software breakpoint even inside an instruction (refused by default: its int3 corrupts the instruction). Without a sized function symbol (JIT code, stripped binaries) the boundary is not checked and the result says boundary_check: skipped. A raw address after data embedded in .text, with no symbol or line-table row between them, can be misreported as inside an instruction: check with disassemble and pass force" }
@@ -702,7 +702,7 @@ pub fn tool_schemas() -> Value {
         },
         {
             "name": "evaluate",
-            "description": "Higher-level expression eval: $rip / regs, literals, *(u8|u16|u32|u64)ADDR.",
+            "description": "Evaluate an expression on the current thread: $rip / regs, literals, + - *, *(u8|u16|u32|u64)ADDR loads, comparisons == != < <= > >= (unsigned 64-bit) and && || ! (results 0 or 1, C precedence, short-circuit), with parentheses. Bitwise operators, shifts, / and % are not supported.",
             "inputSchema": {
                 "type": "object",
                 "properties": {

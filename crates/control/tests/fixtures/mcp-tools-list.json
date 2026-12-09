@@ -353,7 +353,7 @@
             "type": "array"
           },
           "condition": {
-            "description": "Only stop (or log) when true, evaluated on the hitting thread: `lhs OP rhs` with == != < <= > >= over registers, numbers and loads, e.g. \"rdi == 3\" or \"*(u32)(rsi+16) > 2\"",
+            "description": "Only stop (or log) when non-zero, evaluated on the hitting thread, in the evaluate grammar: registers, numbers, + - *, *(u8|u16|u32|u64) loads, == != < <= > >= (unsigned 64-bit), && || ! (0 or 1, C precedence, short-circuit: a load right of && or || is not read when the left side decides) and parentheses, e.g. \"rdi == 3\" or \"rdi > 5 && *(u32)(rsi+16) != 0\"",
             "type": "string"
           },
           "force": {
@@ -664,7 +664,7 @@
       "name": "runtime_info"
     },
     {
-      "description": "Higher-level expression eval: $rip / regs, literals, *(u8|u16|u32|u64)ADDR.",
+      "description": "Evaluate an expression on the current thread: $rip / regs, literals, + - *, *(u8|u16|u32|u64)ADDR loads, comparisons == != < <= > >= (unsigned 64-bit) and && || ! (results 0 or 1, C precedence, short-circuit), with parentheses. Bitwise operators, shifts, / and % are not supported.",
       "inputSchema": {
         "properties": {
           "expr": {

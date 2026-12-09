@@ -172,7 +172,7 @@ A resume hands a thread one signal. When a thread holds two to deliver (a pass-t
 - A `step` that lands on an armed software breakpoint (RIP on the site, before its instruction runs) is a hit of that breakpoint, as in gdb and lldb. This covers a plain step (the `call` into a function with a breakpoint on its entry), the step off a breakpoint onto the next armed site (breakpoints on `tick` and `tick+1`), a step from a signal stop into a handler with a breakpoint on its entry, and the step over a `syscall`, whatever the trap's `si_code`. The hit raises the `hit_count` of every id there once and is reported as `kind: "breakpoint"` at the site, with no rewind (RIP is already on it). Every id's `condition` and `action` are evaluated as for a hit under `continue`: when no id would stop (false conditions, `log` actions, whose rows are written), the step is reported as a plain step (`kind: "step"`, `SIGTRAP`) with `logged`, the hit still counted. With a `hardware` breakpoint there too, that is its hit as well (one per id, reported as a hardware stop on that site is), and the thread's RF flag is set, as the CPU leaves it after that breakpoint's own trap, so the instruction runs without tripping it again even if the software ids are removed first. When the same step also met a data watchpoint's condition (a `call` writing a watched return-address slot), the `watchpoint` stop is reported with the site's stopping ids in `also_hit`, the hit counted. Either way the site's original byte is restored and its step-off is pending, as after an `int3` hit: the next `step` or `continue` runs the instruction exactly once and plants `int3` again, without counting the hit a second time. Only an `int3` trap (`si_code` `SI_KERNEL`) is rewound one byte: a single-step (`TRAP_TRACE`, DR6.BS) that ends one byte past a site, after running the original instruction restored under RIP, and a `SIGTRAP` the program sent itself are never taken for an `int3` hit. A `step` onto a hardware execute breakpoint alone is unchanged: it reports a step, and the breakpoint fires when the thread resumes.
 - `breakpoint_limits` reports soft used vs hardware limit/used/remaining/slots.
 - Multi-threaded targets: other threads that hit the same `int3` while the first hit was being reported keep that hit and report it on the next `continue`. Removing a software breakpoint rewinds those threads onto the restored instruction and drops their pending hit, so they resume cleanly instead of one byte into it; the result lists them in `rewound_threads`. `detach` rewinds them the same way, and `step` on a thread holding a hit reports that hit first. Removing a hardware breakpoint or watchpoint drops other threads' pending hits from its debug-register slot (`dropped_held_stops`).
-- `condition` is checked for grammar and register names when planted; loads are only performed at hits, so `*(u16)(rdi+16) != 128` is accepted on a function entry even while `rdi` is not a pointer. The check does not tell whether a condition can ever hold: `*(u64)rdi == *(u64)rdi + 1` is accepted and never stops.
+- `condition` is an expression in the [`evaluate`](#evaluate) grammar, true when non-zero: comparisons, `&&`, `||`, `!` and parentheses combine tests in one breakpoint, e.g. `rdi > 5 && rsi == 0` or `!(rdi == 0) || *(u32)(rsi+16) > 2`. The right side of `&&` / `||` is not evaluated when the left side decides, so `rdi != 0 && *(u64)rdi == 5` never reads through a NULL `rdi`. A condition that fails to evaluate at a hit (an unreadable load) stops there. It is checked for grammar and register names when planted (the skipped side of `&&` / `||` included); loads are only performed at hits, so `*(u16)(rdi+16) != 128` is accepted on a function entry even while `rdi` is not a pointer. The check does not tell whether a condition can ever hold: `*(u64)rdi == *(u64)rdi + 1` is accepted and never stops.
 - `capture` (with `action: "log"` only): up to 4 expressions in the `evaluate` grammar, checked like `condition` when planted and evaluated on the hitting thread at each logged hit. Each load costs one `process_vm_readv` per hit. `hit_log` shows the values per row as `captures: {"rdi": "0x..", ...}`; a load that fails reads `"unreadable"`.
 
 ```json
@@ -290,7 +290,23 @@ Empty arguments. Returns language/runtime hints from the binary path, maps and l
 { "expr": "*(u64)0x401000" }
 ```
 
-Supports register atoms (`$rip`, `rax`, ...), integer/hex literals, and `*(u8|u16|u32|u64)ADDR`.
+```json
+{ "expr": "rdi > 5 && *(u32)(rsi+16) != 0" }
+```
+
+Grammar, loosest binding first (C precedence; binary operators are left associative):
+
+| Level | Operators | Result |
+| --- | --- | --- |
+| 1 | `a \|\| b` | 1 when either side is non-zero, else 0; `b` is not evaluated when `a` is non-zero |
+| 2 | `a && b` | 1 when both sides are non-zero, else 0; `b` is not evaluated when `a` is 0 |
+| 3 | `a == b`, `a != b` | 0 or 1 |
+| 4 | `a < b`, `a <= b`, `a > b`, `a >= b` | 0 or 1, unsigned 64-bit compare (`-1 > 0` is 1) |
+| 5 | `a + b`, `a - b` | wrapping u64 |
+| 6 | `a * b` | wrapping u64 |
+| 7 | `!a`, `-a`, `*a`, `*(u8\|u16\|u32\|u64\|ptr)a`, `(a)` | `!a` is 1 when `a` is 0, else 0; `*` loads little-endian (a u64 without a cast) |
+
+Atoms are registers (`$rip`, `rax`, ..., case-insensitive; `$` is optional) and decimal or `0x` hex integers. As in C, `!` and the loads bind tighter than everything else: `!rdi == 0` is `(!rdi) == 0`, and `*(u64)$rbp-8` is `(*(u64)$rbp) - 8` (write `*(u64)($rbp-8)` to load from `rbp - 8`). A short-circuited side is parsed and checked (registers, syntax) but its loads are not read: `derefs` counts the loads actually read. At most 16 loads written per expression and 1024 bytes. Bitwise `& | ^ ~`, shifts, `/` and `%` are rejected with an error naming the operator (`rdi & 1`: bitwise `&` is not supported, use `&&` for logical and); a missing operand names the operator before it (`rdi &&`: expected a register or integer after `&&` at end of expression). Globals by symbol name and `&symbol` are not supported yet (#441): read a global with `read_memory`, or with a load from its address (`lookup_symbol`).
 
 ## frame_locals / type_layout
 

@@ -418,3 +418,85 @@ async fn hw_breakpoints_at_one_address_each_count_and_evaluate() {
     let out = tool(&state, "read_output", json!({})).await;
     assert_eq!(out["stdout"]["text"], "ticks=21\n", "{out}");
 }
+
+/// `pick(n, p)` with every combination of `n > 5` and `*p == 0`; `p` is NULL whenever
+/// `n <= 5`, so a load of `*p` on those calls would fail.
+const PICK_FIXTURE: &str = r#"#include <stdio.h>
+static long zero = 0, one = 1;
+__attribute__((noinline)) long pick(long n, long *p) {
+    return n + (p ? *p : 0);
+}
+int main(void) {
+    long sum = 0;
+    sum += pick(3, 0);
+    sum += pick(7, &one);
+    sum += pick(9, &zero);
+    sum += pick(2, 0);
+    sum += pick(6, &zero);
+    printf("sum=%ld\n", sum);
+    return 0;
+}
+"#;
+
+/// A condition with `&&` stops only on the calls where both sides hold (#441), and its
+/// right-hand load is not read on calls where the left side is false (the NULL `p`
+/// would otherwise fail to read, and a condition that fails to evaluate stops).
+/// `evaluate` takes the same grammar.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn conditional_breakpoint_with_logical_and_stops_only_on_matching_calls() {
+    let _serial = crate::tracer::TEST_SERIAL.lock().await;
+    let state = cc_state(
+        "gcc",
+        "c",
+        "debug-bp-cond-and",
+        "pick",
+        PICK_FIXTURE,
+        &["-O0"],
+    )
+    .await;
+    tool(&state, "launch", json!({ "binary": "pick" })).await;
+    let bad = call_tool(
+        "set_breakpoint",
+        json!({ "addr": "pick", "condition": "rdi > 5 &&" }),
+        &state,
+    )
+    .await;
+    let bad = bad.unwrap_err().to_string();
+    assert!(bad.contains("after `&&` at end of expression"), "{bad}");
+    let bp = tool(
+        &state,
+        "set_breakpoint",
+        json!({ "addr": "pick", "condition": "rdi > 5 && *(u64)rsi == 0" }),
+    )
+    .await;
+    let mut stopped_on = Vec::new();
+    loop {
+        let stop = cont(&state).await;
+        let reason = &stop["stop_reason"];
+        match text(&reason["kind"]) {
+            "breakpoint" => {
+                assert_eq!(reason["breakpoint_id"], bp["id"], "{stop}");
+                let regs = tool(&state, "get_regs", json!({})).await;
+                stopped_on.push(regs["regs"]["rdi"].as_u64().unwrap());
+                let both = tool(
+                    &state,
+                    "evaluate",
+                    json!({ "expr": "rdi > 5 && *(u64)rsi == 0 && !(rdi == 7)" }),
+                )
+                .await;
+                assert_eq!(both["value"], 1, "{both}");
+                assert_eq!(both["derefs"], 1, "{both}");
+            }
+            "exiting" => {}
+            "exited" => {
+                assert_eq!(reason["exit_code"], 0, "{stop}");
+                break;
+            }
+            _ => panic!("unexpected stop after {stopped_on:?}: {stop}"),
+        }
+        assert!(stopped_on.len() <= 5, "{stopped_on:?}");
+    }
+    assert_eq!(stopped_on, vec![9, 6]);
+    let out = tool(&state, "read_output", json!({})).await;
+    assert_eq!(out["stdout"]["text"], "sum=28\n", "{out}");
+}
