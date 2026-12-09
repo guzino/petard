@@ -638,6 +638,10 @@ pub struct DebugSession {
     /// A thread was resumed to its next syscall stop since the last wait began
     /// (`watch_for_mask_restore`): the next `wait_any_task` spins for it first (#734).
     watch_resumed: bool,
+    /// `continue {trigger}` (#655): the trigger to start once every thread is resumed,
+    /// then the one started (or why it could not start), until the call reports it.
+    trigger_armed: Option<crate::trigger::TriggerSpec>,
+    trigger_started: Option<std::result::Result<crate::trigger::Trigger, String>>,
 }
 
 impl DebugSession {
@@ -657,6 +661,8 @@ impl DebugSession {
             proc_events: HashMap::new(),
             unannounced_scan_due: Instant::now(),
             watch_resumed: false,
+            trigger_armed: None,
+            trigger_started: None,
         }
     }
 
