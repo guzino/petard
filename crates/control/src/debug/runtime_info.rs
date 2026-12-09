@@ -107,15 +107,28 @@ impl DebugSession {
     }
 
     /// Symbol lookup for compiling an expression (#441): names resolve in the modules
-    /// mapped now, at their live addresses. The maps are read once, at the first name.
+    /// mapped now, at their live addresses. The maps are read once, at the first name;
+    /// a name several modules define may read the modules' relocated slots.
     pub(super) fn symbol_lookup(
         &mut self,
     ) -> impl FnMut(Option<&str>, &str) -> Result<Option<crate::eval::SymInfo>> + '_ {
-        let mut resolver: Option<std::result::Result<Resolver, String>> = None;
+        let mut resolver: Option<std::result::Result<(Resolver, Pid), String>> = None;
         move |module: Option<&str>, name: &str| {
-            let r = resolver.get_or_insert_with(|| self.resolver().map_err(|e| format!("{e:#}")));
+            let r = resolver.get_or_insert_with(|| {
+                let via = self.mem_pid().map_err(|e| format!("{e:#}"))?;
+                let r = self.resolver().map_err(|e| format!("{e:#}"))?;
+                Ok((r, via))
+            });
             match r {
-                Ok(r) => r.eval_symbol(module, name),
+                Ok((r, via)) => {
+                    let via = *via;
+                    let mut read_word = |addr: u64| {
+                        let mut buf = [0u8; 8];
+                        read_proc_mem(via, addr, &mut buf).ok()?;
+                        Some(u64::from_le_bytes(buf))
+                    };
+                    r.eval_symbol(module, name, &mut read_word)
+                }
                 Err(e) => bail!("no symbols for the target: {e}"),
             }
         }

@@ -688,8 +688,9 @@ async fn conditions_with_globals_and_logical_ops() {
 /// `dl <lib>` defines `shared_g = 1` and `shared_f`, dlopens `<lib>` (which defines
 /// its own `shared_g = 100` and `shared_f`), lets it increment the `shared_g` it binds
 /// to, and prints both views: `main_g`/`main_f` as the program sees them, `lib_g` as the
-/// library does, and `lib_call`, the `shared_f` the library calls (1: the program's,
-/// 100: its own). `-DALIAS` adds an alias of `shared_g`.
+/// library does, `lib_call`, the `shared_f` the library calls (1: the program's, 100:
+/// its own), and `lib_fptr`, its address as the library takes it. `-DALIAS` adds an
+/// alias of `shared_g`.
 const DL_MAIN: &str = r#"#include <dlfcn.h>
 #include <stdio.h>
 int shared_g = 1;
@@ -705,30 +706,74 @@ int main(int argc, char **argv) {
     void (*inc)(void) = (void (*)(void))dlsym(h, "d_inc");
     int *(*ad)(void) = (int *(*)(void))dlsym(h, "d_addr");
     int (*cf)(void) = (int (*)(void))dlsym(h, "d_callf");
+    void *(*fp)(void) = (void *(*)(void))dlsym(h, "d_fptr");
     inc();
-    printf("g=%d main_g=%lx lib_g=%lx main_f=%lx lib_call=%d\n", shared_g,
+    printf("g=%d main_g=%lx lib_g=%lx main_f=%lx lib_call=%d lib_fptr=%lx\n", shared_g,
            (unsigned long)&shared_g, (unsigned long)ad(), (unsigned long)(void *)shared_f,
-           cf());
+           cf(), (unsigned long)fp());
     fflush(stdout);
     after_dlopen();
     return 0;
 }
 "#;
 
-const DL_LIB: &str = r#"int shared_g = 100;
+/// The library side of `DL_MAIN`. `-DIFUNC` makes `shared_f` an IFUNC, `-DALIASED` adds
+/// a default-visibility alias `shared_z` of `shared_g` (exported alone with a dynamic
+/// list), `-DPROT` makes `shared_g` protected with that alias.
+const DL_LIB: &str = r#"#ifdef PROT
+__attribute__((visibility("protected"))) int shared_g = 100;
+#else
+int shared_g = 100;
+#endif
+#if defined(ALIASED) || defined(PROT)
+extern int shared_z __attribute__((alias("shared_g"), visibility("default")));
+int *d_z(void) { return &shared_z; }
+#endif
+#ifdef IFUNC
+static int impl_f(void) { return 100; }
+static void *res_f(void) { return (void *)impl_f; }
+int shared_f(void) __attribute__((ifunc("res_f")));
+#else
 int shared_f(void) { return 100; }
+#endif
 void d_inc(void) { shared_g++; }
 int *d_addr(void) { return &shared_g; }
 int d_callf(void) { return shared_f(); }
+void *d_fptr(void) { return (void *)shared_f; }
 "#;
 
-/// #441: a bare name the program and a library both define means the program's copy
-/// only where the library reaches the name through a dynamic relocation, so the dynamic
-/// linker binds it to the program's exported copy. A library that binds its own copy at
-/// link time (`-Bsymbolic`, `--dynamic-list`, `-Bsymbolic-functions` for functions,
-/// `-fno-semantic-interposition`), or a program that does not export the name, leaves
-/// it ambiguous. Each case checks the evaluator against what the program and the
-/// library print about the addresses they use.
+/// Checks a bare `&name` against what the program and the library use: the program's
+/// address when the library uses the program's copy (`shared`), else refused as
+/// defined in several modules. `lenient`: a refusal is also right when shared.
+async fn check_bare_name(
+    state: &Arc<Mutex<AppState>>,
+    case: &str,
+    name: &str,
+    (main_addr, shared, lenient): (u64, bool, bool),
+    wrong: &mut Vec<String>,
+) {
+    let expr = format!("&{name}");
+    let got = call_tool("evaluate", json!({ "expr": expr }), state).await;
+    let ok = match (&got, shared) {
+        (Ok(v), true) => v["value"].as_u64() == Some(main_addr),
+        (Err(e), false) => format!("{e:#}").contains("defined in 2 modules"),
+        (Err(e), true) => lenient && format!("{e:#}").contains("defined in 2 modules"),
+        (Ok(_), false) => false,
+    };
+    if !ok {
+        let got = got.map_err(|e| format!("{e:#}"));
+        wrong.push(format!(
+            "{case}: {expr}: library uses the program's copy: {shared} \
+             (program's at 0x{main_addr:x}), evaluate gave {got:?}"
+        ));
+    }
+}
+
+/// #441: a bare name the program and a library both define. Data means the program's
+/// copy only where the library's own relocated slots, read in the live target, hold the
+/// program's address; a function defined in several modules is always refused (calls
+/// may be bound or inlined inside a module). Each case checks the evaluator against
+/// what the program and the library print about the copies they use.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_bare_name_means_the_programs_copy_only_where_every_library_binds_to_it() {
     let _serial = crate::tracer::TEST_SERIAL.lock().await;
@@ -737,7 +782,16 @@ async fn a_bare_name_means_the_programs_copy_only_where_every_library_binds_to_i
     std::fs::create_dir_all(&root).unwrap();
     std::fs::write(root.join("dl.c"), DL_MAIN).unwrap();
     std::fs::write(root.join("libd.c"), DL_LIB).unwrap();
-    std::fs::write(root.join("dl.list"), "{ d_inc; d_addr; d_callf; };\n").unwrap();
+    std::fs::write(
+        root.join("dl.list"),
+        "{ d_inc; d_addr; d_callf; d_fptr; };\n",
+    )
+    .unwrap();
+    std::fs::write(
+        root.join("al.list"),
+        "{ shared_z; d_z; d_inc; d_addr; d_callf; d_fptr; };\n",
+    )
+    .unwrap();
     let lib = |out: &'static str, extra: &'static [&'static str]| {
         let mut a = vec!["-shared", "-fPIC"];
         a.extend_from_slice(extra);
@@ -750,6 +804,9 @@ async fn a_bare_name_means_the_programs_copy_only_where_every_library_binds_to_i
         lib("libdl.so", &["-Wl,--dynamic-list=dl.list"]),
         lib("libdf.so", &["-Wl,-Bsymbolic-functions"]),
         lib("libdn.so", &["-O2", "-fno-semantic-interposition"]),
+        lib("libis.so", &["-DIFUNC", "-Wl,-Bsymbolic"]),
+        lib("libal.so", &["-DALIASED", "-Wl,--dynamic-list=al.list"]),
+        lib("libpa.so", &["-DPROT"]),
         vec!["-o", "dl", "dl.c", "-ldl"],
         vec!["-rdynamic", "-o", "dlx", "dl.c", "-ldl"],
         vec!["-rdynamic", "-DALIAS", "-o", "dla", "dl.c", "-ldl"],
@@ -764,19 +821,22 @@ async fn a_bare_name_means_the_programs_copy_only_where_every_library_binds_to_i
         assert!(status.success(), "build {args:?} failed");
     }
     let state = registered_state(&base, &root).await;
-    // (binary, library, the library uses the program's shared_g, ... its shared_f);
-    // None: not pinned down here (the compiler decides), only checked for consistency.
+    // (binary, library, the library uses the program's shared_g); None: not pinned down
+    // here (the compiler decides), only checked against what the library prints.
     let cases = [
-        ("dl", "libd.so", Some(false), Some(false)),
-        ("dlx", "libd.so", Some(true), Some(true)),
-        ("dla", "libd.so", Some(true), Some(true)),
-        ("dlx", "libds.so", Some(false), Some(false)),
-        ("dlx", "libdl.so", Some(false), Some(false)),
-        ("dlx", "libdf.so", Some(true), Some(false)),
-        ("dlx", "libdn.so", None, Some(false)),
+        ("dl", "libd.so", Some(false)),
+        ("dlx", "libd.so", Some(true)),
+        ("dla", "libd.so", Some(true)),
+        ("dlx", "libds.so", Some(false)),
+        ("dlx", "libdl.so", Some(false)),
+        ("dlx", "libdf.so", Some(true)),
+        ("dlx", "libdn.so", None),
+        ("dlx", "libis.so", Some(false)),
+        ("dlx", "libal.so", Some(false)),
+        ("dlx", "libpa.so", Some(false)),
     ];
     let mut wrong = Vec::new();
-    for (bin, lib, g_shared, f_shared) in cases {
+    for (bin, lib, g_shared) in cases {
         let case = format!("{bin} ./{lib}");
         tool(
             &state,
@@ -793,35 +853,128 @@ async fn a_bare_name_means_the_programs_copy_only_where_every_library_binds_to_i
                 .map(|v| u64::from_str_radix(v, 16).unwrap())
                 .unwrap_or_else(|| panic!("{case}: no {key} in {line:?}"))
         };
-        let (main_g, main_f) = (field("main_g="), field("main_f="));
-        // The data the library writes, and the function it calls.
+        let main_g = field("main_g=");
         let g_is_main = field("lib_g=") == main_g;
-        let f_is_main = match field("lib_call=") {
-            0x1 => true,
-            0x100 => false,
-            other => panic!("{case}: lib_call={other:x}: {line}"),
+        if g_shared.is_some_and(|w| w != g_is_main) {
+            panic!("{case}: fixture: shared_g shared={g_is_main}, want {g_shared:?}: {line}");
+        }
+        check_bare_name(
+            &state,
+            &case,
+            "shared_g",
+            (main_g, g_is_main, false),
+            &mut wrong,
+        )
+        .await;
+        // A function defined in both is refused whatever the library binds.
+        check_bare_name(
+            &state,
+            &case,
+            "shared_f",
+            (field("main_f="), false, false),
+            &mut wrong,
+        )
+        .await;
+        cont_to_exit(&state).await;
+        tool(&state, "reset", json!({})).await;
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// The program side for C++ data with vague linkage: an `inline` variable and a
+/// template static (`STB_GNU_UNIQUE`), plus a plain namespace global, in the program and
+/// in the library it dlopens; prints each copy as both sides use it.
+const CPP_MAIN: &str = r#"#include <dlfcn.h>
+#include <cstdio>
+inline int ivar = 1;
+namespace ns { int counter = 1; }
+template <class T> struct S { static int s; };
+template <class T> int S<T>::s = 1;
+int touch() { return ivar + S<int>::s + ns::counter; }
+extern "C" __attribute__((noinline)) void after_dlopen(void) { __asm__ volatile(""); }
+int main(int argc, char **argv) {
+    (void)argc;
+    void *h = dlopen(argv[1], RTLD_NOW);
+    if (!h) { puts(dlerror()); return 1; }
+    auto a = (int *(*)(int))dlsym(h, "lib_addr");
+    std::printf("main_ivar=%lx lib_ivar=%lx main_S=%lx lib_S=%lx main_ns=%lx lib_ns=%lx\n",
+                (unsigned long)&ivar, (unsigned long)a(0), (unsigned long)&S<int>::s,
+                (unsigned long)a(2), (unsigned long)&ns::counter, (unsigned long)a(1));
+    std::fflush(stdout);
+    after_dlopen();
+    return touch() == 0;
+}
+"#;
+
+const CPP_LIB: &str = r#"inline int ivar = 100;
+namespace ns { int counter = 100; }
+template <class T> struct S { static int s; };
+template <class T> int S<T>::s = 100;
+extern "C" int *lib_addr(int i) { return i == 0 ? &ivar : i == 1 ? &ns::counter : &S<int>::s; }
+"#;
+
+/// #441: C++ `inline` variables and template statics are unique symbols; a `-Bsymbolic`
+/// library keeps relocations for them that bind to its own copies, which the live slot
+/// check sees. Each name is checked against the copies both sides print.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cpp_unique_data_of_a_bsymbolic_library_is_not_taken_for_the_programs() {
+    let _serial = crate::tracer::TEST_SERIAL.lock().await;
+    let base = scratch("debug-eval-cpp-unique");
+    let root = base.join("workspace").join("projects").join("p1");
+    std::fs::create_dir_all(&root).unwrap();
+    std::fs::write(root.join("cm.cpp"), CPP_MAIN).unwrap();
+    std::fs::write(root.join("cl.cpp"), CPP_LIB).unwrap();
+    let builds: [&[&str]; 3] = [
+        &["-shared", "-fPIC", "-o", "libcl.so", "cl.cpp"],
+        &[
+            "-shared",
+            "-fPIC",
+            "-Wl,-Bsymbolic",
+            "-o",
+            "libcls.so",
+            "cl.cpp",
+        ],
+        &["-rdynamic", "-o", "cm", "cm.cpp", "-ldl"],
+    ];
+    for args in builds {
+        let status = std::process::Command::new("g++")
+            .args(["-std=c++17", "-O0", "-g"])
+            .args(args)
+            .current_dir(&root)
+            .status()
+            .expect("g++ available (run in the Docker test container)");
+        assert!(status.success(), "build {args:?} failed");
+    }
+    let state = registered_state(&base, &root).await;
+    let mut wrong = Vec::new();
+    for (lib, bsymbolic) in [("libcl.so", false), ("libcls.so", true)] {
+        let case = format!("cm ./{lib}");
+        tool(
+            &state,
+            "launch",
+            json!({ "binary": "cm", "args": [format!("./{lib}")] }),
+        )
+        .await;
+        stop_at(&state, json!("after_dlopen"), false).await;
+        let out = tool(&state, "read_output", json!({})).await;
+        let line = text(&out["stdout"]["text"]).to_string();
+        let field = |key: &str| {
+            line.split_whitespace()
+                .find_map(|w| w.strip_prefix(key))
+                .map(|v| u64::from_str_radix(v, 16).unwrap())
+                .unwrap_or_else(|| panic!("{case}: no {key} in {line:?}"))
         };
-        for (name, main_addr, shared, want) in [
-            ("shared_g", main_g, g_is_main, g_shared),
-            ("shared_f", main_f, f_is_main, f_shared),
+        for (name, key) in [
+            ("ivar", "ivar="),
+            ("`S<int>::s`", "S="),
+            ("ns::counter", "ns="),
         ] {
-            if want.is_some_and(|w| w != shared) {
-                panic!("{case}: fixture: {name} shared={shared}, want {want:?}: {line}");
+            let main = field(&format!("main_{key}"));
+            let shared = field(&format!("lib_{key}")) == main;
+            if bsymbolic && shared {
+                panic!("{case}: fixture: {name} is shared under -Bsymbolic: {line}");
             }
-            let expr = format!("&{name}");
-            let got = call_tool("evaluate", json!({ "expr": expr }), &state).await;
-            let ok = match (&got, shared) {
-                (Ok(v), true) => v["value"].as_u64() == Some(main_addr),
-                (Err(e), false) => format!("{e:#}").contains("defined in 2 modules"),
-                _ => false,
-            };
-            if !ok {
-                let got = got.map_err(|e| format!("{e:#}"));
-                wrong.push(format!(
-                    "{case}: {expr}: library uses the program's copy: {shared} \
-                     (program's at 0x{main_addr:x}), evaluate gave {got:?}"
-                ));
-            }
+            check_bare_name(&state, &case, name, (main, shared, true), &mut wrong).await;
         }
         cont_to_exit(&state).await;
         tool(&state, "reset", json!({})).await;

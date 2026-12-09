@@ -156,16 +156,13 @@ pub struct ElfInfo {
     by_name: HashMap<String, Vec<usize>>,
     /// C++ names without parameters; overloads share a key.
     by_short: HashMap<String, Vec<usize>>,
-    /// Link-time addresses of this module's own dynamic symbols that one of its dynamic
-    /// relocations (`.rela.dyn`, `.rela.plt`: GLOB_DAT, JUMP_SLOT, R_X86_64_64, ...)
-    /// names: the module reaches those through the dynamic linker, which binds them to
-    /// the first definition in lookup order (the program's, when it exports one). A
-    /// definition not listed here is bound inside the module at link time
-    /// (`-Bsymbolic`, `--dynamic-list`, protected or hidden visibility), so the module
-    /// uses its own copy. An address with a local `name.localalias` symbol is left out
-    /// too: GCC's `-fno-semantic-interposition` calls a function through that alias, so
-    /// the module runs its own copy even though taking its address is relocated.
-    interposable: HashSet<u64>,
+    /// Data relocations of the dynamic linker (`R_X86_64_GLOB_DAT`, `R_X86_64_64`,
+    /// `R_X86_64_COPY`) by the raw name of their symbol: `(link-time r_offset, addend)`.
+    /// The slot at `r_offset` (plus the load bias) holds the address the dynamic linker
+    /// bound the name to for this module, which `Resolver::eval_symbol` reads.
+    data_relocs: HashMap<String, Vec<(u64, i64)>>,
+    /// `DT_SYMBOLIC` or `DF_SYMBOLIC`: the module looks names up in itself first.
+    symbolic: bool,
     /// Thread-local (`STT_TLS`) symbols, raw and demangled names: their value is an
     /// offset in each thread's TLS block, not an address, so they are kept apart.
     tls: HashSet<String>,
@@ -257,12 +254,6 @@ impl ElfInfo {
             }
             same
         });
-        let mut interposable = relocated_definitions(&file);
-        for s in &syms {
-            if s.local && s.raw().ends_with(".localalias") {
-                interposable.remove(&s.addr);
-            }
-        }
         let mut by_name: HashMap<String, Vec<usize>> = HashMap::new();
         let mut by_short: HashMap<String, Vec<usize>> = HashMap::new();
         for (i, s) in syms.iter().enumerate() {
@@ -316,7 +307,8 @@ impl ElfInfo {
             by_name,
             by_short,
             tls,
-            interposable,
+            data_relocs: data_relocations(&file),
+            symbolic: binds_symbolically(&file),
             sections,
             files,
             lines,
@@ -566,26 +558,66 @@ impl ElfInfo {
     }
 }
 
-/// Link-time addresses of the module's own (defined) dynamic symbols that its dynamic
-/// relocations name: see `ElfInfo::interposable`.
-fn relocated_definitions(file: &object::File<'_>) -> HashSet<u64> {
-    use object::{ObjectSymbolTable, RelocationTarget};
-    let mut out = HashSet::new();
+/// `ElfInfo::data_relocs` of an x86-64 ELF.
+fn data_relocations(file: &object::File<'_>) -> HashMap<String, Vec<(u64, i64)>> {
+    use object::{ObjectSymbolTable, RelocationFlags, RelocationTarget};
+    const R_X86_64_64: u32 = 1;
+    const R_X86_64_COPY: u32 = 5;
+    const R_X86_64_GLOB_DAT: u32 = 6;
+    let mut out: HashMap<String, Vec<(u64, i64)>> = HashMap::new();
+    if file.architecture() != object::Architecture::X86_64 {
+        return out;
+    }
     let (Some(relocs), Some(dynsym)) = (file.dynamic_relocations(), file.dynamic_symbol_table())
     else {
         return out;
     };
-    for (_, reloc) in relocs {
+    for (offset, reloc) in relocs {
+        let RelocationFlags::Elf { r_type } = reloc.flags() else {
+            continue;
+        };
+        if !matches!(r_type.0, R_X86_64_64 | R_X86_64_COPY | R_X86_64_GLOB_DAT) {
+            continue;
+        }
         let RelocationTarget::Symbol(index) = reloc.target() else {
             continue;
         };
-        if let Ok(sym) = dynsym.symbol_by_index(index) {
-            if !sym.is_undefined() && sym.address() != 0 {
-                out.insert(sym.address());
-            }
-        }
+        let Some(name) = dynsym
+            .symbol_by_index(index)
+            .ok()
+            .and_then(|sym| sym.name().ok().map(str::to_string))
+        else {
+            continue;
+        };
+        out.entry(name).or_default().push((offset, reloc.addend()));
     }
     out
+}
+
+/// Whether the `.dynamic` section of a 64-bit little-endian ELF sets `DT_SYMBOLIC` or
+/// `DF_SYMBOLIC` in `DT_FLAGS` (`-Wl,-Bsymbolic`).
+fn binds_symbolically(file: &object::File<'_>) -> bool {
+    const DT_NULL: i64 = 0;
+    const DT_SYMBOLIC: i64 = 16;
+    const DT_FLAGS: i64 = 30;
+    const DF_SYMBOLIC: u64 = 2;
+    if !file.is_64() || !file.is_little_endian() {
+        return false;
+    }
+    let Some(data) = file.section_by_name(".dynamic").and_then(|s| s.data().ok()) else {
+        return false;
+    };
+    for entry in data.chunks_exact(16) {
+        let tag = i64::from_le_bytes(entry[..8].try_into().unwrap_or_default());
+        let val = u64::from_le_bytes(entry[8..].try_into().unwrap_or_default());
+        match tag {
+            DT_NULL => break,
+            DT_SYMBOLIC => return true,
+            DT_FLAGS if val & DF_SYMBOLIC != 0 => return true,
+            _ => {}
+        }
+    }
+    false
 }
 
 /// One `name@plt` symbol per x86-64 PLT stub (`.plt`, `.plt.sec`, `.plt.got`): each stub's
@@ -2349,22 +2381,119 @@ impl Resolver {
         )
     }
 
+    /// Whether every module in `found` (copies of one name) uses the program's copy
+    /// `found[main]`, so a bare name can mean it; else why not. Only for data the program
+    /// exports (`.dynsym`, default visibility), and for each other defining module:
+    /// no `DT_SYMBOLIC`, its own copy exported, a data relocation (`GLOB_DAT`,
+    /// `R_X86_64_64`, `COPY`) naming the symbol (or an alias the program exports at its
+    /// copy's address too), and every slot relocated for it or for an alias at its
+    /// address holding, in the live target, the program copy's address (plus the
+    /// addend), as the dynamic linker filled it. Anything else (a function, whose calls may be bound or inlined inside
+    /// the module, a slot holding the module's own copy, an unreadable slot) says no.
+    fn program_copy_binds(
+        &self,
+        found: &[(&Module, &Sym)],
+        main: usize,
+        read_word: &mut dyn FnMut(u64) -> Option<u64>,
+    ) -> std::result::Result<(), String> {
+        let (pm, ps) = found[main];
+        if found.iter().any(|(_, s)| s.func) {
+            return Err(
+                "a function defined in several modules: calls in a module may run its own \
+                 copy, which its ELF file does not always show"
+                    .into(),
+            );
+        }
+        let program = basename(&pm.info.path);
+        if !ps.exported {
+            return Err(format!(
+                "{program} does not export it, so each module uses its own copy"
+            ));
+        }
+        let target = ps.addr.wrapping_add(pm.bias());
+        for (j, (m, s)) in found.iter().enumerate() {
+            if j == main {
+                continue;
+            }
+            let module = basename(&m.info.path);
+            if s.local {
+                return Err(format!("{module}'s copy is file-local"));
+            }
+            if m.info.symbolic {
+                return Err(format!(
+                    "{module} is linked -Bsymbolic: it uses its own copy"
+                ));
+            }
+            if !s.exported {
+                return Err(format!(
+                    "{module} does not export its copy (hidden, protected or local): it \
+                     uses its own"
+                ));
+            }
+            // Aliases at the copy's address: the name's own slots and theirs must all
+            // point at the program's copy. A relocation counts as reaching the name when
+            // it names it, or names an alias the program also exports at its copy's
+            // address (`ld` defines a copy-relocated variable's aliases in the program:
+            // libc relocates `__environ`, the program uses `environ`).
+            let mut names: Vec<&str> = m
+                .info
+                .syms
+                .iter()
+                .filter(|a| a.addr == s.addr && !a.func)
+                .map(Sym::raw)
+                .collect();
+            names.sort_unstable();
+            names.dedup();
+            let program_alias = |n: &str| {
+                pm.info
+                    .syms
+                    .iter()
+                    .any(|x| x.addr == ps.addr && x.exported && x.raw() == n)
+            };
+            let reached = names.iter().any(|n| {
+                (*n == s.raw() || program_alias(n)) && m.info.data_relocs.contains_key(*n)
+            });
+            if !reached {
+                return Err(format!(
+                    "{module} has no dynamic relocation for it: it uses its own copy"
+                ));
+            }
+            let slots: Vec<(u64, i64)> = names
+                .iter()
+                .filter_map(|n| m.info.data_relocs.get(*n))
+                .flatten()
+                .copied()
+                .collect();
+            for (offset, addend) in slots {
+                let slot = offset.wrapping_add(m.bias());
+                match read_word(slot) {
+                    Some(v) if v == target.wrapping_add_signed(addend) => {}
+                    Some(v) => {
+                        return Err(format!(
+                            "{module}'s slot at 0x{slot:x} holds 0x{v:x}, not {program}'s copy"
+                        ))
+                    }
+                    None => return Err(format!("{module}'s slot at 0x{slot:x} is unreadable")),
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// Symbol `name` (in `module`, a file name such as `libc.so.6`, when given) for the
     /// expression evaluator (#441): its runtime address in the live mapping (the load
     /// bias of a PIE or a library under ASLR applied), `st_size` and kind. `Ok(None)`
     /// when no loaded module defines it. A name several modules define is refused, with
-    /// the `module!name` of each, unless the main program exports it (in `.dynsym`, default
-    /// visibility) and every other module defining it reaches the name through a dynamic
-    /// relocation (`ElfInfo::interposable`): then the dynamic linker binds them all to
-    /// the program's copy (interposition, and the copy relocation of a library variable
-    /// such as `environ` the program uses). A library that binds its own copy at link
-    /// time, or a program global that is not exported, leaves the name ambiguous. Thread-local variables are refused (their address differs per
-    /// thread). `module!name` of a library not mapped yet is refused: a breakpoint
-    /// condition is resolved when it is set, not when the library loads later.
+    /// the `module!name` of each ([`Self::program_copy_binds`] gives the one exception,
+    /// for data). Thread-local variables are refused (their address differs per thread).
+    /// `module!name` of a library not mapped yet is refused: a breakpoint condition is
+    /// resolved when it is set, not when the library loads later. `read_word` reads 8
+    /// bytes of the target's memory.
     pub fn eval_symbol(
         &self,
         module: Option<&str>,
         name: &str,
+        read_word: &mut dyn FnMut(u64) -> Option<u64>,
     ) -> Result<Option<crate::eval::SymInfo>> {
         if module == Some("perf-map") {
             return Ok(Some(crate::eval::SymInfo {
@@ -2401,12 +2530,18 @@ impl Resolver {
                 found.push((m, &m.info.syms[i]));
             }
         }
-        // The program's copy wins only where the dynamic linker binds every module to
-        // it: exported from the program (`.dynsym`, default visibility), and every other
-        // copy reached by its module through a dynamic relocation, not bound at link time.
-        let main_global = found.iter().position(|(m, s)| m.is_main && s.exported);
-        let binds_own =
-            |(m, s): &(&Module, &Sym)| s.local || !m.info.interposable.contains(&s.addr);
+        let main_copy = found.iter().position(|(m, _)| m.is_main);
+        let mut why = String::new();
+        let main_global = match main_copy {
+            Some(i) if found.len() > 1 => match self.program_copy_binds(&found, i, read_word) {
+                Ok(()) => Some(i),
+                Err(reason) => {
+                    why = format!(" ({reason})");
+                    None
+                }
+            },
+            _ => None,
+        };
         let pick = match (found.len(), main_global) {
             (0, _) => {
                 if let Some(m) = modules.iter().find(|m| m.info.tls.contains(name)) {
@@ -2421,14 +2556,7 @@ impl Resolver {
                 return Ok(None);
             }
             (1, _) => 0,
-            (_, Some(i))
-                if found
-                    .iter()
-                    .enumerate()
-                    .all(|(j, f)| j == i || !binds_own(f)) =>
-            {
-                i
-            }
+            (_, Some(i)) => i,
             _ => {
                 let rows: Vec<String> = found
                     .iter()
@@ -2440,13 +2568,6 @@ impl Resolver {
                         )
                     })
                     .collect();
-                let why = if found.iter().any(|(m, _)| m.is_main) {
-                    " (each module may use its own copy: the program's is the one every \
-                     module uses only when the program exports it and each library reaches \
-                     the name through a dynamic relocation)"
-                } else {
-                    ""
-                };
                 bail!(
                     "`{name}` is defined in {} modules: {}{why}; write module!name to pick one",
                     found.len(),
