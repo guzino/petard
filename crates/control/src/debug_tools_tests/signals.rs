@@ -2298,8 +2298,10 @@ async fn loop_head_storm_resolving(
 struct SigtrapAtResumePc;
 
 impl SigtrapAtResumePc {
-    fn set(pc: u64) -> Self {
+    fn set(pc: u64, tgid: i64) -> Self {
         crate::signals::RESUME_LOG_FOR_TEST.lock().unwrap().clear();
+        crate::signals::SIGTRAP_AT_RESUME_TGID_FOR_TEST
+            .store(tgid as i32, std::sync::atomic::Ordering::SeqCst);
         crate::signals::SIGTRAP_AT_RESUME_PC_FOR_TEST
             .store(pc, std::sync::atomic::Ordering::SeqCst);
         SigtrapAtResumePc
@@ -2313,6 +2315,8 @@ impl SigtrapAtResumePc {
 impl Drop for SigtrapAtResumePc {
     fn drop(&mut self) {
         crate::signals::SIGTRAP_AT_RESUME_PC_FOR_TEST.store(0, std::sync::atomic::Ordering::SeqCst);
+        crate::signals::SIGTRAP_AT_RESUME_TGID_FOR_TEST
+            .store(0, std::sync::atomic::Ordering::SeqCst);
     }
 }
 
@@ -2386,7 +2390,7 @@ async fn storm_to_exit(
     let mut stop = Value::Null;
     let mut args = json!({ "timeout_ms": 30000 });
     for _ in 0..20000 {
-        let armed = forced.then(|| SigtrapAtResumePc::set(loop_head));
+        let armed = forced.then(|| SigtrapAtResumePc::set(loop_head, pid));
         stop = within(
             &state,
             std::time::Duration::from_secs(60),

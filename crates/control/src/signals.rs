@@ -277,6 +277,12 @@ pub fn waitpid(pid: Pid, options: Option<WaitPidFlag>) -> Result<WaitStatus, Err
 pub(crate) static SIGTRAP_AT_RESUME_PC_FOR_TEST: std::sync::atomic::AtomicU64 =
     std::sync::atomic::AtomicU64::new(0);
 
+/// Tests only: the thread group whose threads `SIGTRAP_AT_RESUME_PC_FOR_TEST` applies to
+/// (the target's pid); any other process's resumes are left alone.
+#[cfg(test)]
+pub(crate) static SIGTRAP_AT_RESUME_TGID_FOR_TEST: std::sync::atomic::AtomicI32 =
+    std::sync::atomic::AtomicI32::new(0);
+
 /// Tests only: what each resume did while `SIGTRAP_AT_RESUME_PC_FOR_TEST` was armed: its
 /// request, thread, pc, injected signal and SIGTRAP's pending state (#742).
 #[cfg(test)]
@@ -295,7 +301,8 @@ pub(crate) fn log_resume_for_test(line: impl FnOnce() -> String) {
 }
 
 /// Tests only: before a `PTRACE_CONT` / `PTRACE_SYSCALL` (`request`) of `pid` injecting
-/// `sig`, see `SIGTRAP_AT_RESUME_PC_FOR_TEST`.
+/// `sig`, see `SIGTRAP_AT_RESUME_PC_FOR_TEST` (only for a thread of
+/// `SIGTRAP_AT_RESUME_TGID_FOR_TEST`).
 #[cfg(test)]
 fn sigtrap_at_resume_pc_for_test(request: libc::c_uint, pid: Pid, sig: Option<Signal>) {
     use std::sync::atomic::Ordering::SeqCst;
@@ -312,6 +319,10 @@ fn sigtrap_at_resume_pc_for_test(request: libc::c_uint, pid: Pid, sig: Option<Si
             .unwrap_or("")
             .to_string()
     };
+    let tgid: i32 = field("Tgid:").parse().unwrap_or(pid.as_raw());
+    if tgid != SIGTRAP_AT_RESUME_TGID_FOR_TEST.load(SeqCst) {
+        return;
+    }
     let bit = 1u64 << (libc::SIGTRAP - 1);
     let pending = |name: &str| u64::from_str_radix(&field(name), 16).unwrap_or(0) & bit != 0;
     let (own, shared) = (pending("SigPnd:"), pending("ShdPnd:"));
@@ -326,7 +337,6 @@ fn sigtrap_at_resume_pc_for_test(request: libc::c_uint, pid: Pid, sig: Option<Si
         sig = sig.map(Signal::as_i32)
     );
     if pc == Some(want) && !own && !shared {
-        let tgid: i32 = field("Tgid:").parse().unwrap_or(pid.as_raw());
         // SAFETY: an all-zero siginfo_t is valid; only its number and code are set.
         let mut si: libc::siginfo_t = unsafe { std::mem::zeroed() };
         si.si_signo = libc::SIGTRAP;

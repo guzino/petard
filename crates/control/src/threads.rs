@@ -84,6 +84,17 @@ pub struct Task {
     /// interrupted it with `-ERESTART_RESTARTBLOCK`. The kernel continues it as
     /// `restart_syscall`, whose own registers no longer say what it waits for.
     pub restart_block: Option<crate::syscalls::SyscallCall>,
+    /// Resumed so that the first instruction it runs is the `syscall` instruction of a
+    /// planted breakpoint site, onto which the kernel restarted (or restarts on this
+    /// resume) the call the thread was in, with no handler in between (#722): the trap
+    /// that comes first is that restart, no hit (`absorb_restart_trap`). Set anew at
+    /// each resume (`note_restart_block`).
+    pub restart_onto: Option<RestartOnto>,
+    /// Resumed into a signal handler from a call the kernel may restart onto a planted
+    /// `syscall` site when the handler returns (#722): the thread runs to its syscall
+    /// stops (`PTRACE_SYSCALL`) until its handler's `rt_sigreturn` shows where it
+    /// returns (`advance_restart_watch`).
+    pub restart_watch: Option<RestartWatch>,
     /// Reported in its PTRACE_EVENT_EXIT stop: the next resume ends it.
     pub exiting: bool,
     /// Seen in its PTRACE_EVENT_EXIT stop (#490). Once resumed from it the task is
@@ -98,6 +109,31 @@ pub struct Task {
     /// SIGSTOP sent from outside the pid namespace: the one it next takes so is its
     /// start-up stop, not someone else's.
     pub startup_sigstop_queued: bool,
+}
+
+/// Where a restarted call traps (`Task::restart_onto`, #722).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RestartOnto {
+    /// The planted `syscall` instruction the kernel moves RIP back onto.
+    pub site: u64,
+    /// RSP at the stop inside the call: the restart traps with it unchanged.
+    pub rsp: u64,
+}
+
+/// A handler's return watched for a restart (`Task::restart_watch`, #722).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RestartWatch {
+    /// The planted `syscall` instruction of the interrupted call.
+    pub site: u64,
+    /// RSP in the call: the handler's `rt_sigreturn` restores it.
+    pub rsp: u64,
+    /// RAX a restart restores: the call's number (`orig_rax`), or the RAX of a thread
+    /// that the kernel had already moved back onto the site.
+    pub rax: u64,
+    /// Syscall stops left before the watch gives up (`RESTART_WATCH_STOPS`).
+    pub stops_left: u16,
+    /// The last syscall stop was the entry of an `rt_sigreturn`: the next is its exit.
+    pub in_sigreturn: bool,
 }
 
 /// SIGTRAP in a thread's mask and pending sets when `PTRACE_CONT` resumed it (#657).

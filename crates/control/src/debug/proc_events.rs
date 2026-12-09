@@ -272,6 +272,10 @@ impl DebugSession {
                     t.exit_seen = false;
                     t.exiting = false;
                     t.group_exit = false;
+                    // Calls and sites of the old image (#722).
+                    t.restart_block = None;
+                    t.restart_onto = None;
+                    t.restart_watch = None;
                     if let Some(former) = former {
                         t.sigstop_pending = former.sigstop_pending;
                         t.held = None;
@@ -380,7 +384,10 @@ impl DebugSession {
         let addr = resolver
             .resolve_str(spec)
             .map_err(|e| format!("`{spec}` does not resolve in the new image: {e:#}"))?;
-        if resolver.module_of(addr).map(|m| m.0) != resolver.main_module_path() {
+        let main = resolver
+            .main_module_path()
+            .map_err(|e| format!("`{spec}` is not looked up in the new image: {e}"))?;
+        if resolver.module_of(addr).map(|m| m.0) != Some(main) {
             return Err(format!(
                 "`{spec}` resolves outside the new main executable (0x{addr:x})"
             ));

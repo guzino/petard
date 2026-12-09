@@ -525,6 +525,82 @@ impl DebugSession {
         Ok(None)
     }
 
+    /// A SIGTRAP stop of `tid` (`status`) taken while a resume was waited on: when it is
+    /// the trap of a call the kernel restarted onto a planted `syscall` site, it is no
+    /// hit (#722). Its RIP is moved back onto the site and the original byte put back, as
+    /// for a hit but with no hit counted, and true is returned: the caller resumes again,
+    /// whose step-off enters the call (`ToSyscallEntry`, #631) before int3 goes back. Any
+    /// other stop is left alone (false).
+    ///
+    /// Only a trap known to be that restart counts: the thread was resumed so that the
+    /// site's instruction is the first it runs (`Task::restart_onto`: a resume from inside
+    /// the call with no handler to run, a pass-through signal or a stale SIGSTOP of
+    /// Petard's included, or from its handler's `rt_sigreturn` back onto the site,
+    /// `advance_restart_watch`), and this is its first stop: on the site with that RSP,
+    /// SIGTRAP's siginfo the int3's (`SI_KERNEL`, nothing of the program's merged), the
+    /// other threads all stopped. Nothing is read from the stack.
+    ///
+    /// A trap on the site with the RSP of a call whose handler is still watched
+    /// (`Task::restart_watch`) is a new call: the handler left by `siglongjmp`, or a
+    /// restart would have come through its `rt_sigreturn`. It is reported, and the watch
+    /// ends.
+    pub(super) fn absorb_restart_trap(&mut self, tid: i32, status: WaitStatus) -> Result<bool> {
+        if !matches!(status, WaitStatus::Stopped(_, Signal::SIGTRAP)) {
+            return Ok(false);
+        }
+        let tp = Pid::from_raw(tid);
+        let regs = read_user_regs(tp).ok();
+        let Some(t) = self.active_slot_mut()?.tasks.get_mut(tid) else {
+            return Ok(false);
+        };
+        let onto = t.restart_onto.take();
+        if let (Some(w), Some(r)) = (t.restart_watch, regs) {
+            if r.rip == w.site + 1 && r.rsp == w.rsp {
+                t.restart_watch = None;
+            }
+        }
+        let (Some(onto), Some(regs)) = (onto, regs) else {
+            return Ok(false);
+        };
+        let slot = self.active_slot()?;
+        let clean = slot.tasks.all_stopped()
+            && !slot.int3_lifted()
+            && slot.tasks.get(tid).is_some_and(|t| {
+                t.held.is_none()
+                    && t.deliver.is_none()
+                    && t.program_trap.is_none()
+                    && t.owed_program_trap.is_none()
+            });
+        let Some(&id) = slot.software_ids_at(onto.site).first().filter(|_| clean) else {
+            return Ok(false);
+        };
+        let Some(original) = slot.breakpoints.get(&id).and_then(|b| b.original) else {
+            return Ok(false);
+        };
+        let int3 = ptrace::getsiginfo(tp)
+            .ok()
+            .map(SigInfo::from)
+            .is_some_and(|si| si.signo() == libc::SIGTRAP && si.code() == libc::SI_KERNEL);
+        if !int3 || regs.rip != onto.site + 1 || regs.rsp != onto.rsp {
+            return Ok(false);
+        }
+        write_proc_mem(tp, onto.site, &[original]).map_err(|e| self.escalate_gone(e))?;
+        set_user_regs(tp, &serde_json::json!({ "rip": onto.site }))
+            .map_err(|e| self.escalate_gone(e))?;
+        let slot = self.active_slot_mut()?;
+        slot.pending_rearm = Some((id, tid));
+        if let Some(t) = slot.tasks.get_mut(tid) {
+            // A held trap's siginfo goes with it, not to the thread's next stop.
+            t.held_siginfo = None;
+            // As for a hit: the trap unblocked a SIGTRAP the program had blocked.
+            t.reblock_sigtrap = sigtrap_unblocked_by_trap(t, tid);
+            if t.reblock_sigtrap {
+                block_sigtrap(tid);
+            }
+        }
+        Ok(true)
+    }
+
     /// The software breakpoint (lowest id, address) that stopped thread `tid` would run
     /// into on a resume with no signal: its stop interrupted a call the kernel restarts
     /// (`-ERESTARTSYS`, `-ERESTARTNOINTR`, `-ERESTARTNOHAND`, `-ERESTART_RESTARTBLOCK`)
