@@ -97,6 +97,11 @@ impl DebugSession {
         spec: Option<&str>,
     ) -> Result<serde_json::Value> {
         let captures = check_captures(capture, log)?;
+        // Stored, echoed and parsed on every hit in its normalized form (#755).
+        let condition = condition
+            .map(|c| crate::eval::normalize_expr(c).map_err(|e| anyhow!("condition: {e:#}")))
+            .transpose()?;
+        let condition = condition.as_deref();
         if condition.is_some() || captures.is_some() {
             // Reject a malformed condition or capture now, not at the first hit.
             let tid = self.current_tid()?;

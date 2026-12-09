@@ -228,6 +228,24 @@ fn condition_check_ignores_live_memory_but_rejects_bad_syntax() {
     );
 }
 
+/// Captures are stored (and so echoed and logged) with whitespace collapsed, and their
+/// raw text is capped like any expression (#755).
+#[test]
+fn captures_are_normalized_and_their_raw_text_capped() {
+    let padded = format!("*(u64)\t(rdi{}+ 8)", " ".repeat(40_000));
+    let caps = check_captures(&[padded, "  rsi \n".into(), "\t".into()], true)
+        .unwrap()
+        .unwrap();
+    assert_eq!(caps.as_ref(), ["*(u64) (rdi + 8)", "rsi"]);
+    // Normalized first, so differently padded copies are one capture listed twice.
+    let twice = check_captures(&["rdi  + 1".into(), "rdi +\t1".into()], true).unwrap_err();
+    assert!(twice.to_string().contains("listed twice"), "{twice}");
+    let huge = format!("rdi{}", " ".repeat(1 << 20));
+    let err = format!("{:#}", check_captures(&[huge], true).unwrap_err());
+    assert!(err.starts_with("capture: expression is"), "{err}");
+    assert!(err.contains("over the 65536-byte limit"), "{err}");
+}
+
 #[test]
 fn sanitizer_defaults_merge_with_caller_and_inherited_options() {
     let env = |pairs: &[(&str, &str)]| -> HashMap<String, String> {

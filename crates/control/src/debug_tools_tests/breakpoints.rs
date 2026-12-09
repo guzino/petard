@@ -463,12 +463,35 @@ async fn conditional_breakpoint_with_logical_and_stops_only_on_matching_calls() 
     .await;
     let bad = bad.unwrap_err().to_string();
     assert!(bad.contains("after `&&` at end of expression"), "{bad}");
+    // Raw text is capped (#755): 1 MB of padding is refused with the limit named.
+    let huge = format!("rdi > 5 &&{}*(u64)rsi == 0", " ".repeat(1 << 20));
+    let err = call_tool(
+        "set_breakpoint",
+        json!({ "addr": "pick", "condition": huge }),
+        &state,
+    )
+    .await
+    .unwrap_err()
+    .to_string();
+    assert!(err.contains("over the 65536-byte limit"), "{err}");
+    assert!(
+        err.len() < 512,
+        "the padded text is not echoed: {} bytes",
+        err.len()
+    );
+    // Realistic padding still works, and is stored and echoed collapsed.
+    let padded = format!(
+        "\n\trdi >{}5 &&\r\n{}*(u64)rsi == 0  ",
+        " ".repeat(30_000),
+        "\t".repeat(30_000)
+    );
     let bp = tool(
         &state,
         "set_breakpoint",
-        json!({ "addr": "pick", "condition": "rdi > 5 && *(u64)rsi == 0" }),
+        json!({ "addr": "pick", "condition": padded }),
     )
     .await;
+    assert_eq!(bp["condition"], "rdi > 5 && *(u64)rsi == 0", "{bp}");
     let mut stopped_on = Vec::new();
     loop {
         let stop = cont(&state).await;
@@ -486,6 +509,14 @@ async fn conditional_breakpoint_with_logical_and_stops_only_on_matching_calls() 
                 .await;
                 assert_eq!(both["value"], 1, "{both}");
                 assert_eq!(both["derefs"], 1, "{both}");
+                let spaced = tool(
+                    &state,
+                    "evaluate",
+                    json!({ "expr": format!("rdi{}> 5", " ".repeat(60_000)) }),
+                )
+                .await;
+                assert_eq!(spaced["expr"], "rdi > 5", "{spaced}");
+                assert_eq!(spaced["value"], 1, "{spaced}");
             }
             "exiting" => {}
             "exited" => {

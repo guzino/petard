@@ -170,12 +170,15 @@ pub(super) fn check_condition_syntax(cond: &str, regs: &Value) -> Result<()> {
 
 /// `capture` of `set_breakpoint`: at most `MAX_CAPTURES` distinct, non-empty
 /// expressions, only on logging breakpoints (a stopping one can be read with `evaluate`).
+/// Each is kept in its [`crate::eval::normalize_expr`] form (#755).
 pub(super) fn check_captures(capture: &[String], log: bool) -> Result<Option<Arc<[String]>>> {
-    let exprs: Vec<String> = capture
-        .iter()
-        .map(|c| c.trim().to_string())
-        .filter(|c| !c.is_empty())
-        .collect();
+    let mut exprs = Vec::new();
+    for c in capture {
+        let e = crate::eval::normalize_expr(c).map_err(|e| anyhow!("capture: {e:#}"))?;
+        if !e.is_empty() {
+            exprs.push(e);
+        }
+    }
     if exprs.is_empty() {
         return Ok(None);
     }
