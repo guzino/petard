@@ -210,7 +210,7 @@ impl DebugSession {
     /// `[{tid, state, pc_location, syscall?}]` of every thread of the active target:
     /// `syscall` names the call a thread was blocked in when its stop interrupted it.
     pub(super) fn thread_summary(&mut self) -> Option<Value> {
-        let listed = self.list_threads().ok()?;
+        let listed = self.list_threads_with(false).ok()?;
         let summary = listed["threads"]
             .as_array()?
             .iter()
@@ -299,9 +299,46 @@ impl DebugSession {
     pub(super) fn cont_inner(&mut self, deadline: Option<Instant>) -> Result<StopReason> {
         loop {
             let reason = self.resume_and_wait(deadline)?;
+            // The process's owed SIGSTOP first: while it is queued, a user's `kill -STOP`
+            // merges into it, and each thread's take below is a resume and a wait (#676).
             self.take_owed_interrupt_sigstop();
+            self.take_own_queued_sigstops();
             if reason.kind != RESTARTED_CALL {
                 return Ok(reason);
+            }
+        }
+    }
+
+    /// A SIGSTOP of Petard's still queued to a stopped thread (`sigstop_pending`): the
+    /// all-stop sent it, and the thread stopped for something else first (a trap or a
+    /// signal it took first, which it holds to report). A user's SIGSTOP sent to that
+    /// thread (`tgkill`) while the target is stopped would merge into it (one is queued
+    /// per signal number), be taken for Petard's on the next resume and swallowed, and
+    /// be lost at `detach` (#676). So the thread takes it now (`swallow_queued_sigstop`),
+    /// before it runs an instruction, and the user's is queued on its own. Not while a
+    /// timed-out `continue` left the target running. Run after the owed interrupt's
+    /// SIGSTOP is taken: a user's `kill -STOP` sent during these takes would merge into
+    /// that one, still queued, and be swallowed with it.
+    fn take_own_queued_sigstops(&mut self) {
+        let Some(slot) = self.active_pid.and_then(|p| self.targets.get(&p)) else {
+            return;
+        };
+        if slot.timeout_stop_unanswered {
+            return;
+        }
+        let tids: Vec<i32> = slot
+            .tasks
+            .tids()
+            .into_iter()
+            .filter(|&tid| {
+                slot.tasks
+                    .get(tid)
+                    .is_some_and(|t| t.stopped && t.sigstop_pending)
+            })
+            .collect();
+        for tid in tids {
+            if pending_in(tid, libc::SIGSTOP).0 {
+                let _ = self.swallow_queued_sigstop(tid, false, false);
             }
         }
     }

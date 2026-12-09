@@ -28,6 +28,49 @@ pub(crate) static OWED_SIGSTOPS_TAKEN: std::sync::atomic::AtomicUsize =
 pub(crate) static SWALLOW_LATE: std::sync::atomic::AtomicUsize =
     std::sync::atomic::AtomicUsize::new(0);
 
+/// Tests only: a signal another process sends (#676) when `swallow_queued_sigstop` is
+/// about to resume a thread that holds a trap or signal stop to take its own SIGSTOP of
+/// Petard's: after the pending checks, before the resume. Sent once, from a forked
+/// sender: `sig` to that thread (`tgkill`), or with `to_process` to the whole process
+/// (`kill`). `sent_to` names the thread once it is sent.
+#[cfg(test)]
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct SendInHoldingSwallow {
+    pub sig: i32,
+    pub to_process: bool,
+    pub sent_to: Option<i32>,
+}
+
+/// Tests only: see `SendInHoldingSwallow`. Cleared by the test.
+#[cfg(test)]
+pub(crate) static SEND_IN_HOLDING_SWALLOW: std::sync::Mutex<Option<SendInHoldingSwallow>> =
+    std::sync::Mutex::new(None);
+
+/// Tests only: send `SEND_IN_HOLDING_SWALLOW`'s signal, if one is armed and not sent.
+#[cfg(test)]
+fn send_in_holding_swallow(tgid: i32, tid: i32) {
+    let mut hook = SEND_IN_HOLDING_SWALLOW
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let Some(h) = hook.as_mut().filter(|h| h.sent_to.is_none()) else {
+        return;
+    };
+    // SAFETY: the child only makes one raw syscall and exits.
+    let sender = unsafe { libc::fork() };
+    if sender == 0 {
+        let rc = if h.to_process {
+            unsafe { libc::kill(tgid, h.sig) as libc::c_long }
+        } else {
+            unsafe { libc::syscall(libc::SYS_tgkill, tgid, tid, h.sig) }
+        };
+        unsafe { libc::_exit(rc as i32) };
+    }
+    let mut status = -1;
+    // SAFETY: plain integers and a valid out pointer.
+    unsafe { libc::waitpid(sender, &mut status, 0) };
+    h.sent_to = Some(tid);
+}
+
 /// Tests only: whether this `swallow_queued_sigstop` call finds the tracer late
 /// (`SWALLOW_LATE`).
 #[cfg(test)]
@@ -923,10 +966,13 @@ impl DebugSession {
     ) -> Result<bool> {
         let slot = self.active_slot()?;
         let (tgid, petard_pid) = (slot.pid.as_raw(), slot.tasks.petard_pid);
-        if !slot
-            .tasks
-            .get(tid)
-            .is_some_and(|t| t.holds_nothing_for_resume())
+        let Some(task) = slot.tasks.get(tid) else {
+            return Ok(false);
+        };
+        // A thread's own SIGSTOP is dequeued before any signal of the process's: one
+        // that holds a trap or signal to report takes it too (#676).
+        let holding = !shared && task.holds_only_a_signal_stop();
+        if !(task.holds_nothing_for_resume() || holding)
             || !resumes_into_signal_queue(tid, letting_go)
         {
             return Ok(false);
@@ -945,6 +991,10 @@ impl DebugSession {
         }
         let tp = Pid::from_raw(tid);
         let before = ptrace::getsiginfo(tp).ok();
+        #[cfg(test)]
+        if holding {
+            send_in_holding_swallow(tgid, tid);
+        }
         // Round 0 takes the queued SIGSTOP. A thread prodded with a SIGSTOP of its own
         // after it took that one (the tracer was late to look, #676) has the prod still
         // queued to it: the next rounds take that one too, from its own queue.
@@ -977,6 +1027,24 @@ impl DebugSession {
             // for. With none left there, a prodded thread took the prod instead of the
             // process's SIGSTOP (its own queued one merges with the prod: taken).
             let own_left = pending_in(tid, libc::SIGSTOP).0;
+            if holding && !ours {
+                // A signal sent to it meanwhile, dequeued first: it holds a stop already,
+                // so the signal is queued to it again, and its held stop's siginfo put
+                // back. An exit stop or death is taken as any bystander's.
+                if let WaitStatus::Stopped(_, sig) = status {
+                    let si = ptrace::getsiginfo(tp).ok().map(SigInfo::from);
+                    requeue_signal_with(tgid, tid, sig, si);
+                    if let Some(t) = self.active_slot_mut()?.tasks.get_mut(tid) {
+                        t.stopped = true;
+                    }
+                    if let Some(si) = before {
+                        let _ = ptrace::setsiginfo(tp, &si);
+                    }
+                } else {
+                    let _ = self.absorb_bystander(tid, status)?;
+                }
+                return Ok(taken);
+            }
             if !ours || (prodded && from_shared && !own_left) {
                 // Held, or Petard's prod taken as such (`sigstop_pending`).
                 let _ = self.absorb_bystander(tid, status)?;

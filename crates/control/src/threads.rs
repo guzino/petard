@@ -194,8 +194,22 @@ impl Task {
     /// program SIGTRAP owed back, or an ambiguous merge the user may resolve as a hit
     /// (#665), is something held: the resume would queue it back or settle it.
     pub fn holds_nothing_for_resume(&self) -> bool {
+        self.held.is_none() && self.holds_nothing_besides_held()
+    }
+
+    /// `holds_nothing_for_resume` but for a signal stop seen while the other threads were
+    /// being stopped and kept to report (`held`, a trap or a signal, not a SIGSTOP): the
+    /// thread is in that stop's signal-delivery-stop, and its stop and siginfo are kept
+    /// in `held` and `held_siginfo` (#676). Resumed with no signal, it leaves that stop
+    /// for the next signal it dequeues, before it runs an instruction; its siginfo is
+    /// put back there, so its next resume injects the held signal as it would have.
+    pub fn holds_only_a_signal_stop(&self) -> bool {
+        matches!(self.held, Some(WaitStatus::Stopped(_, sig)) if sig != Signal::SIGSTOP)
+            && self.holds_nothing_besides_held()
+    }
+
+    fn holds_nothing_besides_held(&self) -> bool {
         self.stopped
-            && self.held.is_none()
             && self.deliver.is_none()
             && self.withheld.is_none()
             && self.program_trap.is_none()

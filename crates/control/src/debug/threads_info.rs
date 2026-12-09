@@ -8,6 +8,14 @@ use super::*;
 
 impl DebugSession {
     pub fn list_threads(&mut self) -> Result<serde_json::Value> {
+        self.list_threads_with(true)
+    }
+
+    /// `list_threads`; without `run_stats`, each thread's `/proc` run statistics (comm,
+    /// stat, status: three file reads per thread) are left out. A stop's
+    /// `thread_summary` shows none of them, and at about 2000 threads they were half
+    /// its cost (#676).
+    pub(super) fn list_threads_with(&mut self, run_stats: bool) -> Result<serde_json::Value> {
         let pid = self.require_live_pid()?;
         let threads = read_task_threads(pid.as_raw())?;
         let process_id = self.ir.process_node_id().unwrap_or_default();
@@ -47,7 +55,11 @@ impl DebugSession {
                     })),
                     "wchan_before_stop": task.and_then(|t| t.wchan_before_stop.clone()),
                 });
-                let (stats, mut unavailable) = thread_run_stats(pid.as_raw(), *tid);
+                let (stats, mut unavailable) = if run_stats {
+                    thread_run_stats(pid.as_raw(), *tid)
+                } else {
+                    Default::default()
+                };
                 if let Err(e) = &regs {
                     unavailable.insert("regs".into(), Value::String(format!("{e:#}")));
                 }
