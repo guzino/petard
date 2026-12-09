@@ -1024,8 +1024,11 @@ fn decided(resp: ureq::Response, ok_msg: String) -> ReviewMutationOutcome {
 /// `Some(reason)` when the reply says petard-host did not take the review feedback.
 fn undelivered_reason(body: &serde_json::Value) -> Option<String> {
     let fb = &body["host_feedback"];
-    if fb["delivered"].as_bool() != Some(false) {
-        return None;
+    match fb["delivered"].as_bool() {
+        Some(true) => return None,
+        Some(false) => {}
+        // A reply without the field (or one that did not parse) proves nothing.
+        None => return Some("no delivery report from petard-control".to_string()),
     }
     Some(
         match (
@@ -1370,7 +1373,11 @@ mod tests {
     #[test]
     fn undelivered_review_feedback_is_reported() {
         use serde_json::json;
-        assert_eq!(undelivered_reason(&json!({ "ok": true })), None);
+        assert_eq!(
+            undelivered_reason(&json!({ "ok": true })),
+            Some("no delivery report from petard-control".into())
+        );
+        assert!(undelivered_reason(&serde_json::Value::Null).is_some());
         assert_eq!(
             undelivered_reason(&json!({ "host_feedback": { "delivered": true, "status": 200 } })),
             None

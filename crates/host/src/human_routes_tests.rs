@@ -36,6 +36,9 @@ const ROUTES: &[(&str, &str, &str)] = &[
     // Agent run control, step mode and turn policy: only the person may pause, stop or
     // loosen how far the agent runs.
     ("POST", "/run/control", r#"{"action":"bogus"}"#),
+    // Attach a stub turn / cancel the turn (the same stop as `/run/control`).
+    ("POST", "/start", "{}"),
+    ("POST", "/stop", "{}"),
     ("POST", "/run/mode", r#"{"mode":"bogus"}"#),
     ("POST", "/run/policy", r#"{"bogus":true}"#),
     ("POST", "/chat/clear", "{}"),

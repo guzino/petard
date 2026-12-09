@@ -3148,6 +3148,10 @@ fn human_route(method: &str, path: &str) -> bool {
                 | "/model/key"
                 | "/model/test"
                 // Pause, stop and step the agent; set how far it may run unattended.
+                // `/start` and `/stop` are the older attach and cancel: `/stop` does what
+                // `/run/control` stop does.
+                | "/start"
+                | "/stop"
                 | "/run/control"
                 | "/run/mode"
                 | "/run/policy"
