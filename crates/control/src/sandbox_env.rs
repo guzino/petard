@@ -256,6 +256,9 @@ const SECRET_SUFFIXES: &[&str] = &[
     "_PASS",
     "_CREDENTIALS",
     "_AUTHTOKEN",
+    // npm per-registry auth from the environment: `NPM_CONFIG_//registry/:_auth`
+    // (`:_password` and `:_authToken` end in `_PASSWORD` / `_AUTHTOKEN` already).
+    ":_AUTH",
 ];
 
 /// True for a variable that carries a credential: a known secret, a known credential
@@ -286,6 +289,29 @@ pub fn has_url_userinfo(value: &str) -> bool {
     })
 }
 
+/// True when the value of variable `name` carries userinfo: a URL with userinfo anywhere
+/// in it ([`has_url_userinfo`], which counts `ssh://git@host` too), or, for a `*_PROXY`
+/// variable (any case; `ALL_PROXY`, `NO_PROXY` lists included), an `@` in the authority
+/// of any comma- or space-separated entry even without a scheme, as curl accepts
+/// `user:pw@proxy:3128`. `scripts/entrypoint.sh` applies the same rule.
+pub fn carries_userinfo(name: &str, value: &str) -> bool {
+    if has_url_userinfo(value) {
+        return true;
+    }
+    if !name.to_ascii_uppercase().ends_with("_PROXY") {
+        return false;
+    }
+    value
+        .split(|c: char| c == ',' || c.is_whitespace())
+        .any(|item| {
+            let item = item.find("://").map_or(item, |at| &item[at + 3..]);
+            item.split(['/', '?', '#'])
+                .next()
+                .unwrap_or("")
+                .contains('@')
+        })
+}
+
 /// True for a variable a sandbox command may see, before the secret check.
 pub fn is_allowed(name: &str) -> bool {
     let upper = name.to_ascii_uppercase();
@@ -309,17 +335,24 @@ pub fn for_agent_command(
         .filter(|(name, value)| {
             name.to_str()
                 .is_some_and(|name| is_allowed(name) && !is_secret(name))
-                && !has_url_userinfo(&value.to_string_lossy())
+                && !carries_userinfo(&name.to_string_lossy(), &value.to_string_lossy())
         })
         .collect()
 }
 
-/// Remove every secret-named variable from this process's environment and return them,
-/// so the process keeps the values but no child it starts inherits one. Call it first
-/// thing in `main`, before any other thread reads the environment.
+/// Remove every secret-named variable, credential carrier and value carrying userinfo
+/// ([`carries_userinfo`]: a proxy, registry, index or database URL with a password) from
+/// this process's environment and return them, so the process keeps the values but no
+/// child it starts inherits one. A daemon that needs one of them (petard-host's proxy
+/// settings) reads it from what this returns and hands it to that one client or command.
+/// Call it first thing in `main`, before any other thread reads the environment.
 pub fn take_secrets_from_own_env() -> Vec<(String, String)> {
     let secrets: Vec<(OsString, OsString)> = std::env::vars_os()
-        .filter(|(name, _)| name.to_str().is_some_and(is_secret))
+        .filter(|(name, value)| {
+            name.to_str().is_some_and(|name| {
+                is_secret(name) || carries_userinfo(name, &value.to_string_lossy())
+            })
+        })
         .collect();
     let mut taken = Vec::with_capacity(secrets.len());
     for (name, value) in secrets {
@@ -499,6 +532,29 @@ mod tests {
         }
     }
 
+    #[test]
+    fn proxy_values_carry_userinfo_without_a_scheme() {
+        for (name, value) in [
+            ("ALL_PROXY", "user:pw@proxy:3128"),
+            ("https_proxy", "user@proxy"),
+            ("NO_PROXY", "localhost, user:pw@proxy:3128"),
+            ("HTTP_PROXY", "http://user:pw@proxy:3128"),
+            ("REPO_URL", "ssh://git@github.com/o/r"),
+        ] {
+            assert!(carries_userinfo(name, value), "{name}={value}");
+        }
+        for (name, value) in [
+            ("ALL_PROXY", "proxy:3128"),
+            ("NO_PROXY", "localhost,.internal,10.0.0.0/8"),
+            ("GIT_REMOTE", "git@github.com:o/r.git"),
+            ("GIT_AUTHOR_EMAIL", "a@example.com"),
+        ] {
+            assert!(!carries_userinfo(name, value), "{name}={value}");
+        }
+        assert!(is_secret("NPM_CONFIG_//registry.npmjs.org/:_auth"));
+        assert!(is_secret("npm_config_//registry.npmjs.org/:_authToken"));
+    }
+
     /// #772: a process that sealed its environment (as both daemons do at startup) starts
     /// children, `launch`ed targets among them, without secrets or credential carriers.
     /// Runs in a child test process so the test's own environment is never changed.
@@ -532,6 +588,15 @@ mod tests {
             .env("GIT_CONFIG_KEY_0", "http.extraHeader")
             .env("GIT_CONFIG_VALUE_0", "Authorization: bearer git-772")
             .env("SCCACHE_REDIS", "redis://:redis-772@cache")
+            .env("GOPROXY", "https://u:goproxy-772@proxy.golang.example")
+            .env(
+                "CARGO_REGISTRIES_X_INDEX",
+                "https://u:cargo-772@reg.example/index",
+            )
+            .env("NPM_CONFIG_REGISTRY", "https://u:npm-772@npm.example/")
+            .env("DATABASE_URL", "postgres://u:db-772@db.example/app")
+            .env("HTTPS_PROXY", "http://u:proxy-772@proxy.example:3128")
+            .env("ALL_PROXY", "user:allproxy-772@proxy.example:3128")
             .env("PETARD_SANDBOX_PROBE", "kept")
             .output()
             .unwrap();
@@ -587,6 +652,7 @@ mod tests {
             .env("GIT_CONFIG_KEY_0", "http.extraHeader")
             .env("GIT_CONFIG_VALUE_0", "Authorization: bearer git-772")
             .env("HTTPS_PROXY", "http://user:proxy-772@proxy:3128")
+            .env("ALL_PROXY", "user:allproxy-772@proxy:3128")
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::null())

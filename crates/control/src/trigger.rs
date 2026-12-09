@@ -382,6 +382,7 @@ mod tests {
             ("GIT_CONFIG_VALUE_0", "Authorization: bearer git-772".into()),
             ("PIP_INDEX_URL", "https://u:pip-772@idx/simple".into()),
             ("HTTPS_PROXY", "http://user:proxy-772@proxy:3128".into()),
+            ("ALL_PROXY", "user:allproxy-772@proxy:3128".into()),
             ("PETARD_HOST_URL", "http://127.0.0.1:7420".into()),
         ]
         .map(|(k, v): (&str, std::ffi::OsString)| (k.into(), v));

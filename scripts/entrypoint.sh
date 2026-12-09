@@ -15,17 +15,26 @@ set -uo pipefail
 BIN="${PETARD_BIN_DIR:-/usr/local/bin}"
 
 # Same rule as crates/control/src/sandbox_env.rs `is_secret` (secret names and the
-# credential carriers), plus any value holding a URL with userinfo (a proxy or index URL
-# with a password), which the supervisor never needs.
+# credential carriers) and `carries_userinfo` (a URL with userinfo anywhere in the value,
+# or, for a *_PROXY variable, an `@` in any entry even without a scheme), none of which
+# the supervisor needs.
 is_secret() {
   case "${1^^}" in
-    *_TOKEN | *_KEY | *_SECRET | *_PASSWORD | *_PASSWD | *_PASS | *_CREDENTIALS | *_AUTHTOKEN | NPM_CONFIG__AUTH) return 0 ;;
+    *_TOKEN | *_KEY | *_SECRET | *_PASSWORD | *_PASSWD | *_PASS | *_CREDENTIALS | *_AUTHTOKEN | *:_AUTH | NPM_CONFIG__AUTH) return 0 ;;
     PIP_INDEX_URL | PIP_EXTRA_INDEX_URL | GIT_SSH_COMMAND | GIT_ASKPASS | SSH_ASKPASS | GIT_CONFIG_*) return 0 ;;
     SCCACHE_REDIS | SCCACHE_REDIS_ENDPOINT | SCCACHE_REDIS_CLUSTER_ENDPOINTS | SCCACHE_MEMCACHED | SCCACHE_MEMCACHED_ENDPOINT) return 0 ;;
     SCCACHE_AZURE_CONNECTION_STRING | SCCACHE_WEBDAV_ENDPOINT | SCCACHE_GCS_CREDENTIALS_URL | CCACHE_REMOTE_STORAGE | CCACHE_SECONDARY_STORAGE) return 0 ;;
   esac
-  local userinfo='://[^/?#[:space:]]*@'
-  [[ "${!1-}" =~ ${userinfo} ]]
+  local value="${!1-}" userinfo='://[^/?#[:space:]]*@' authority='^[^/?#]*@' item items
+  [[ "${value}" =~ ${userinfo} ]] && return 0
+  if [[ "${1^^}" == *_PROXY ]]; then
+    IFS=$', \t\n' read -r -d '' -a items <<<"${value}" || true
+    for item in "${items[@]}"; do
+      item="${item#*://}"
+      [[ "${item}" =~ ${authority} ]] && return 0
+    done
+  fi
+  return 1
 }
 
 alive() {
@@ -80,10 +89,13 @@ CONTROL_PID=$!
   --workspace "${PETARD_WORKSPACE:-/workspace}" &
 HOST_PID=$!
 
-# Stage 1 ends here: drop every secret and credential carrier, and become the supervisor.
+# Stage 1 ends here: become the supervisor with a rebuilt environment that holds no
+# secret, credential carrier or userinfo value. `env -i` also drops variables whose names
+# are not shell identifiers (`NPM_CONFIG_//registry/:_auth`), which `unset` cannot reach.
+KEEP=()
 while IFS= read -r name; do
-  if is_secret "${name}"; then
-    unset "${name}"
+  if ! is_secret "${name}"; then
+    KEEP+=("${name}=${!name}")
   fi
 done < <(compgen -e)
-exec /bin/bash "${BASH_SOURCE[0]}" --supervise "${CONTROL_PID}" "${HOST_PID}"
+exec env -i "${KEEP[@]}" /bin/bash "${BASH_SOURCE[0]}" --supervise "${CONTROL_PID}" "${HOST_PID}"

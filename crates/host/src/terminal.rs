@@ -1458,6 +1458,7 @@ mod tests {
             ("GIT_CONFIG_VALUE_0", "Authorization: bearer git-772"),
             ("PIP_INDEX_URL", "https://u:pip-772@idx/simple"),
             ("HTTPS_PROXY", "http://user:proxy-772@proxy:3128"),
+            ("ALL_PROXY", "user:allproxy-772@proxy:3128"),
         ];
         let mut vars: Vec<(&str, Option<&str>)> =
             secrets.iter().map(|(k, v)| (*k, Some(*v))).collect();

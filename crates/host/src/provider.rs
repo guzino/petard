@@ -1625,7 +1625,7 @@ fn provider_error_detail(text: &str) -> String {
 
 fn completion_client(timeout: Duration) -> Result<reqwest::Client> {
     let connect = Duration::from_secs(20).min(timeout);
-    reqwest::Client::builder()
+    crate::env_source::http_client_builder()
         .connect_timeout(connect)
         .timeout(timeout)
         .build()
