@@ -1105,28 +1105,132 @@ async fn type_layout_refuses_same_named_anonymous_namespace_classes() {
                 async move {
                     let v = tool(&state, "type_layout", args).await;
                     let m = v["members"].as_array().unwrap().iter();
-                    let m = m.clone().find(|m| m["name"] == member.as_str()).cloned();
-                    m.unwrap_or_else(|| panic!("no {member} in {v}"))
+                    m.clone().find(|m| m["name"] == member.as_str()).cloned()
                 }
             };
             // A named class beside them is placed.
-            let v = member("LBox", "g_lbox", "l.V").await;
+            let v = member("LBox", "g_lbox", "l.V").await.expect("l.V");
             assert_eq!(v["offset_from_vtable"], true, "{run}: {v}");
+            // clang with type units can leave `ABox.y` a declaration in this unit (no `AY`
+            // definition to expand); the write is refused all the same.
+            let undescribed = cc.contains("clang") && flags.contains(&"-fdebug-types-section");
             for at in ["g_aboxf", "g_abox"] {
                 let v = member("ABox", at, "y.AV").await;
-                assert_eq!(v["offset"], Value::Null, "{run}: {at}: {v}");
+                match &v {
+                    Some(v) => assert_eq!(v["offset"], Value::Null, "{run}: {at}: {v}"),
+                    None => assert!(undescribed, "{run}: {at}: no y.AV"),
+                }
                 let read = json!({ "addr": at, "len": 128 });
                 let before = tool(&state, "read_memory", read.clone()).await["data_hex"].clone();
                 let args =
                     json!({ "addr": at, "type": "ABox", "field": "y.AV.v", "value": 0x41414141 });
                 let e = call_tool("write_memory", args, &state).await.unwrap_err();
                 assert!(
-                    e.to_string().contains("inside a virtual base"),
+                    v.is_none() || e.to_string().contains("inside a virtual base"),
                     "{run}: {at}: {e}"
                 );
                 let after = tool(&state, "read_memory", read).await["data_hex"].clone();
                 assert_eq!(before, after, "{run}: {at}");
             }
+            let exit = cont_to_exit(&state).await;
+            assert_eq!(exit["stop_reason"]["kind"], "exited", "{run}: {exit}");
+        }
+    }
+}
+
+/// The program and shared library of [`type_layout_refuses_vtables_of_another_module`]:
+/// each defines `SY : virtual SV`, of one size but with `SV` at 28 in the program and 24 in
+/// the library (built with hidden visibility, so with its own vtable and typeinfo), and
+/// the program copies the library's vptr into its `g_sbf.y`.
+const MODULE_MAIN_CPP: &str = r#"struct SV { int v; };
+struct SY : virtual SV { char c[20]; };
+struct SBox { SY y; long after[4]; } g_sb, g_sbf;
+extern "C" void *plug_vptr();
+int g_marked;
+__attribute__((noinline)) void mark() {
+  asm volatile("" ::: "memory");
+  g_marked++;
+}
+int main() {
+  *(void **)&g_sbf.y = plug_vptr();
+  mark();
+  return g_sb.y.c[0] + g_sbf.y.c[0];
+}
+"#;
+const MODULE_PLUG_CPP: &str = r#"struct SV { int v; };
+struct SY : virtual SV { char c[4]; int d; long e; };
+static SY g_plug_sy;
+extern "C" __attribute__((visibility("default"))) void *plug_vptr() { return *(void **)&g_plug_sy; }
+"#;
+
+/// Needs g++ (clang++ too when installed). The vtable and typeinfo that place a virtual
+/// base must be in the module whose DWARF gives the layout (#718): a shared library's own
+/// `SY` (hidden visibility, another layout) copied into the program's `SBox.y` leaves its
+/// `SV` unknown and the write refused with nothing written, while the program's genuine
+/// `g_sb` is placed at 28.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn type_layout_refuses_vtables_of_another_module() {
+    let _serial = crate::tracer::TEST_SERIAL.lock().await;
+    let src = MODULE_MAIN_CPP;
+    let line_of = |text: &str| src.lines().position(|l| l.contains(text)).unwrap() + 1;
+    for cc in compilers("g++", "clang++") {
+        for flags in [
+            &["-O0", "-gdwarf-5"][..],
+            &["-O2", "-gdwarf-4", "-fdebug-types-section"],
+        ] {
+            let run = format!("{cc} {flags:?}");
+            let name = format!("debug-718-module-{cc}-{}", flags.join(""));
+            let lib_dir = scratch(&format!("{name}-lib"));
+            std::fs::write(lib_dir.join("plug.cpp"), MODULE_PLUG_CPP).unwrap();
+            let status = std::process::Command::new(cc)
+                .args(flags)
+                .args(["-g", "-shared", "-fPIC", "-fvisibility=hidden"])
+                .args(["-o", "libplug.so", "plug.cpp"])
+                .current_dir(&lib_dir)
+                .status()
+                .unwrap();
+            assert!(status.success(), "{run}: libplug.so build failed");
+            let lib = lib_dir.join("libplug.so");
+            let rpath = format!("-Wl,-rpath,{}", lib_dir.display());
+            let mut all = flags.to_vec();
+            all.extend(["-Wl,--no-as-needed", lib.to_str().unwrap(), rpath.as_str()]);
+            if cc.contains("clang") {
+                all.push("-fstandalone-debug");
+            }
+            let state = cc_state(cc, "cpp", &name, "mods", src, &all).await;
+            tool(&state, "launch", json!({ "binary": "mods" })).await;
+            stop_at(
+                &state,
+                json!(format!("mods.cpp:{}", line_of("g_marked++"))),
+                false,
+            )
+            .await;
+            let member = |at: &str| {
+                let state = state.clone();
+                let args = json!({ "type": "SBox", "addr": at, "depth": 2, "detail": true });
+                async move {
+                    let v = tool(&state, "type_layout", args).await;
+                    let m = v["members"].as_array().unwrap().iter();
+                    let m = m.clone().find(|m| m["name"] == "y.SV").cloned();
+                    m.unwrap_or_else(|| panic!("no y.SV in {v}"))
+                }
+            };
+            let v = member("g_sb").await;
+            assert_eq!(v["offset"], 28, "{run}: {v}");
+            assert_eq!(v["offset_from_vtable"], true, "{run}: {v}");
+            let v = member("g_sbf").await;
+            assert_eq!(v["offset"], Value::Null, "{run}: {v}");
+            let read = json!({ "addr": "g_sbf", "len": 128 });
+            let before = tool(&state, "read_memory", read.clone()).await["data_hex"].clone();
+            let args =
+                json!({ "addr": "g_sbf", "type": "SBox", "field": "y.SV.v", "value": 0x41414141 });
+            let e = call_tool("write_memory", args, &state).await.unwrap_err();
+            assert!(
+                e.to_string().contains("inside a virtual base"),
+                "{run}: {e}"
+            );
+            let after = tool(&state, "read_memory", read).await["data_hex"].clone();
+            assert_eq!(before, after, "{run}");
             let exit = cont_to_exit(&state).await;
             assert_eq!(exit["stop_reason"]["kind"], "exited", "{run}: {exit}");
         }

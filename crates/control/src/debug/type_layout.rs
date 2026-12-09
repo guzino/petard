@@ -29,7 +29,7 @@ impl DebugSession {
         let tid = self.current_tid().ok();
         // With an instance, virtual bases are placed from its vtable (#709).
         let read = |obj: u64, slot: u64, size: u8| {
-            vtable_facts(&resolver, tid?, addr?.wrapping_add(obj), slot, size)
+            vtable_facts(&resolver, &path, tid?, addr?.wrapping_add(obj), slot, size)
         };
         let live = addr
             .and(tid)
@@ -151,7 +151,7 @@ impl DebugSession {
         // A virtual base is placed only from this live object's vtable (#709).
         let tid = self.current_tid().ok();
         let read = |obj: u64, slot: u64, size: u8| {
-            vtable_facts(&resolver, tid?, base.wrapping_add(obj), slot, size)
+            vtable_facts(&resolver, &path, tid?, base.wrapping_add(obj), slot, size)
         };
         let (resolved, _, members) =
             crate::symbols::type_layout_live(&path, type_name, depth, Some(&read))?;
@@ -216,8 +216,13 @@ impl DebugSession {
 /// subobjects and their offsets are read from its `__si_class_type_info` /
 /// `__vmi_class_type_info` lists (see [`rtti_subobjects`]), so that the caller can check
 /// the vptr is the address point of the subobject it asks about (#718).
+///
+/// The vtable symbol and every typeinfo symbol must be in `module`, the ELF whose DWARF
+/// gives the layout (#718): a class of the same name in a shared library (built with
+/// hidden visibility, so with its own vtable and typeinfo) can have another layout.
 fn vtable_facts(
     resolver: &Resolver,
+    module: &str,
     tid: Pid,
     obj: u64,
     slot: u64,
@@ -241,6 +246,9 @@ fn vtable_facts(
     // The vtable symbol holding the address point's header, and its start.
     let header = vptr.checked_sub(2 * w)?;
     let table = resolver.locate(header)?;
+    if table.module != module {
+        return None;
+    }
     let mangled = table.mangled.as_deref()?;
     let ctor = mangled.starts_with("_ZTC");
     if !(ctor || mangled.starts_with("_ZTV")) || !table.offset.is_multiple_of(w) {
@@ -249,7 +257,10 @@ fn vtable_facts(
     let start = header - table.offset;
     let at = vptr.checked_sub(slot)?;
     let slot_table = resolver.locate(at)?;
-    if slot_table.mangled.as_deref() != Some(mangled) || at - slot_table.offset != start {
+    if slot_table.module != module
+        || slot_table.mangled.as_deref() != Some(mangled)
+        || at - slot_table.offset != start
+    {
         return None;
     }
     let offset_to_top = signed(word(header)?);
@@ -260,11 +271,12 @@ fn vtable_facts(
     // subobjects' vptrs point into this same vtable group.
     let top = obj.checked_add_signed(offset_to_top)?;
     let in_group = |at: u64| {
-        resolver
-            .locate(at)
-            .is_some_and(|l| l.mangled.as_deref() == Some(mangled) && at - l.offset == start)
+        resolver.locate(at).is_some_and(|l| {
+            l.module == module && l.mangled.as_deref() == Some(mangled) && at - l.offset == start
+        })
     };
-    let subobjects = rtti_subobjects(resolver, tid, word(vptr - w)?, w, top, &in_group)?;
+    let rtti = word(vptr - w)?;
+    let subobjects = rtti_subobjects(resolver, module, tid, rtti, w, top, &in_group)?;
     let first = subobjects.first().map(|(c, _)| c.as_str());
     let demangled = table.symbol.as_deref()?;
     let construction = if ctor {
@@ -297,7 +309,7 @@ fn vtable_facts(
 /// non-virtual base sits `offset_flags >> 8` bytes into the class naming it; a virtual
 /// one (flag 1) where the vbase offset `offset_flags >> 8` bytes from that class's live
 /// vptr says, with the slot below the vptr's header in the vtable group (`in_group`).
-/// Another kind, or a base that is not a typeinfo symbol, adds nothing. A base repeated
+/// Another kind, or a base that is not a typeinfo symbol in `module`, adds nothing. A base repeated
 /// non-virtually is listed at each of its offsets.
 ///
 /// Every vptr relied on must be a genuine address point of its subobject in the group
@@ -308,6 +320,7 @@ fn vtable_facts(
 /// would otherwise only have to agree with itself.
 fn rtti_subobjects(
     resolver: &Resolver,
+    module: &str,
     tid: Pid,
     rtti: u64,
     w: u64,
@@ -326,7 +339,9 @@ fn rtti_subobjects(
     };
     let named = |ti: u64| {
         let l = resolver.locate(ti)?;
-        let ok = l.offset == 0 && l.mangled.as_deref().is_some_and(|m| m.starts_with("_ZTI"));
+        let ok = l.offset == 0
+            && l.module == module
+            && l.mangled.as_deref().is_some_and(|m| m.starts_with("_ZTI"));
         ok.then_some(())?;
         Some(l.symbol?.strip_prefix("typeinfo for ")?.to_string())
     };

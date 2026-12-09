@@ -5577,9 +5577,16 @@ fn collect_members<'a>(
                     .zip(vbase_slot(m, unit.encoding()))
                     .and_then(|((b, live), slot)| {
                         let facts = (live.read)(b, slot, unit.encoding().address_size)?;
+                        // The virtual base's own class, whose name must be unique too.
+                        let class = type_ref.as_ref().and_then(|(other, o)| {
+                            let u = other.as_ref().unwrap_or(unit);
+                            let (further, at) = aggregate_of(dwarf, u, *o, 0)?;
+                            qualified_name(dwarf, further.as_ref().unwrap_or(u), at)
+                        })?;
                         let placing = Placing {
                             obj: b,
                             size: msize?,
+                            class: class.strip_prefix("::").unwrap_or(&class),
                             anchor,
                         };
                         place_virtual_base(dwarf, unit, offset, &placing, &facts, live)
@@ -5880,10 +5887,12 @@ impl Anchor {
 }
 
 /// A virtual base being placed: the offset (from the outermost object) of the subobject
-/// whose class names it, the base's size, and the complete object holding them.
+/// whose class names it, the base's size and scoped class name, and the complete object
+/// holding them.
 struct Placing<'p> {
     obj: u64,
     size: u64,
+    class: &'p str,
     anchor: &'p Anchor,
 }
 
@@ -5953,8 +5962,9 @@ fn place_virtual_base<'a>(
         None => (&facts.subobjects.first()?.0, 0),
         Some((complete, at)) => (complete, *at),
     };
-    // Classes are told apart by name, so every class the checks rely on must have one
-    // name program-wide (#718): not in an anonymous namespace, where each translation
+    // Classes are told apart by name, so every class the checks rely on (the virtual
+    // base's own class too) must have one name program-wide (#718): not in an anonymous
+    // namespace, where each translation
     // unit has its own class of that name (another unit's vtable would pass for this
     // one's), and with every DWARF definition of that name alike.
     let unique_size = |class: &str| {
@@ -5968,6 +5978,7 @@ fn place_virtual_base<'a>(
     };
     unique_size(own)?;
     unique_size(name)?;
+    unique_size(placing.class)?;
     let whole_size = unique_size(whole)?;
     let start = obj + i128::from(facts.offset_to_top) - i128::from(before);
     let end = start + i128::from(whole_size);
