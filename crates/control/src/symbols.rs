@@ -8967,7 +8967,11 @@ fn class_shape<'a>(
 /// could not be read whole, or one past [`MAX_ANONYMOUS_LEVELS`]): each use of it gets a
 /// fresh distinct key, as working it out again would.
 #[derive(Default)]
-struct ShapeMemo(std::cell::RefCell<HashMap<(bool, usize, usize, usize), Option<String>>>);
+struct ShapeMemo(std::cell::RefCell<HashMap<ShapeAt, Option<String>>>);
+
+/// Where [`ShapeMemo`] keeps an anonymous class: in `.debug_types` or not, the unit's
+/// offset, the DIE's offset in it, and its anonymous level.
+type ShapeAt = (bool, usize, usize, usize);
 
 #[cfg(test)]
 thread_local! {
