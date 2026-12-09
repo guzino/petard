@@ -2233,13 +2233,16 @@ async fn a_hit_after_pthread_create_keeps_a_blocked_sigtrap_blocked() {
     }
 }
 
-/// The block-all idiom of a program that waits for signals in one thread: it blocks
-/// every signal itself (`sigfillset`, so SIGTRAP too, but not the C library's internal
-/// ones). `thread`: then `pthread_create`, `tick` on the main thread and `wtick` first
-/// thing on the new one, each recording SIGTRAP's bit of its own mask after (`blk`,
-/// `wblk`). `spawn`: then `posix_spawn` of `/bin/true` (the C library blocks every signal
-/// around its `clone` too), `tick`, and the child is reaped. Exits 42 when every thread
-/// still had SIGTRAP blocked.
+/// A program that blocked SIGTRAP itself, with no stop since. `thread` and `spawn`: the
+/// block-all idiom of a program that waits for signals in one thread (`sigfillset`, so
+/// SIGTRAP too, but not glibc's internal 32 and 33). `minus_usr1`: every signal but
+/// SIGUSR1. `dfl`: SIGTRAP alone, at SIG_DFL. `handler`: SIGTRAP alone, with a handler
+/// (the first trap in the process resets it for every thread). `spawn`: then
+/// `posix_spawn` of `/bin/true` (the C library blocks every signal around its `clone`
+/// too), `tick`, and the child is reaped. The others: then `pthread_create`, `tick` on
+/// the main thread and `wtick` first thing on the new one, each recording SIGTRAP's bit
+/// of its own mask after (`blk`, `wblk`). Exits 42 when every thread still had SIGTRAP
+/// blocked.
 const BLOCK_ALL_719_FIXTURE: &str = r#"#define _GNU_SOURCE
 #include <pthread.h>
 #include <signal.h>
@@ -2255,11 +2258,23 @@ static unsigned long trap_blocked(void) {
     pthread_sigmask(SIG_BLOCK, NULL, &s);
     return (unsigned long)sigismember(&s, SIGTRAP);
 }
+static void on_trap(int s) { (void)s; }
 static void *worker(void *a) { (void)a; wtick(); wblk = trap_blocked(); return NULL; }
 int main(int argc, char **argv) {
     const char *mode = argc > 1 ? argv[1] : "thread";
     sigset_t s;
     sigfillset(&s);
+    if (!strcmp(mode, "minus_usr1")) sigdelset(&s, SIGUSR1);
+    if (!strcmp(mode, "dfl") || !strcmp(mode, "handler")) {
+        sigemptyset(&s);
+        sigaddset(&s, SIGTRAP);
+    }
+    if (!strcmp(mode, "handler")) {
+        struct sigaction sa;
+        memset(&sa, 0, sizeof sa);
+        sa.sa_handler = on_trap;
+        sigaction(SIGTRAP, &sa, NULL);
+    }
     pthread_sigmask(SIG_BLOCK, &s, NULL);
     if (!strcmp(mode, "spawn")) {
         pid_t child;
@@ -2279,14 +2294,24 @@ int main(int argc, char **argv) {
 }
 "#;
 
-// #719 tester: a program that blocked every signal itself keeps SIGTRAP blocked past
-// the first hit since the resume from a clone (or vfork) event stop, on the creating
-// thread, and on the new thread at its first hit. The mask at those resumes is the C
-// library's own block-all, which has its internal signals beside the program's.
+// #719 tester: a program that blocked SIGTRAP itself keeps it blocked past the first hit
+// since the resume from a clone (or vfork) event stop, on the creating thread, and on
+// the new thread at its first hit. The mask at those resumes is the C library's own
+// block-all, not the program's: the thread is watched to its syscall stops until the
+// program's mask is back, whether that blocks everything, all but SIGUSR1, or SIGTRAP
+// alone (with a handler, which the first trap resets for both threads, or without).
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_hit_after_a_block_all_clone_keeps_sigtrap_blocked() {
     let _serial = crate::tracer::TEST_SERIAL.lock().await;
-    for (mode, sites) in [("thread", &["tick", "wtick"][..]), ("spawn", &["tick"][..])] {
+    let both = &["tick", "wtick"][..];
+    let mut failed = Vec::new();
+    for (mode, sites) in [
+        ("thread", both),
+        ("spawn", &["tick"][..]),
+        ("minus_usr1", both),
+        ("dfl", both),
+        ("handler", both),
+    ] {
         let (state, _root) = pthread_state(
             &format!("debug-719-all-{mode}"),
             "t719a",
@@ -2304,6 +2329,7 @@ async fn a_hit_after_a_block_all_clone_keeps_sigtrap_blocked() {
             tool(&state, "set_breakpoint", json!({ "addr": site })).await;
         }
         let mut seen = Vec::new();
+        let mut lost = false;
         for _ in sites {
             let stop = cont(&state).await;
             let r = &stop["stop_reason"];
@@ -2318,21 +2344,15 @@ async fn a_hit_after_a_block_all_clone_keeps_sigtrap_blocked() {
                 .trim()
                 .to_string();
             let mask = u64::from_str_radix(&sigblk, 16).expect("SigBlk hex");
-            seen.push(format!("{tid}:{sigblk}"));
-            assert!(
-                mask & (1 << (libc::SIGTRAP - 1)) != 0,
-                "{mode}: SIGTRAP left unblocked at the hit: {seen:?} {stop}"
-            );
+            seen.push(format!("{}@{tid}:{sigblk}", text(&r["location"])));
+            lost |= mask & (1 << (libc::SIGTRAP - 1)) == 0;
         }
         let (more, stop) = stops_to_exit(&state, 4).await;
-        assert_eq!(
-            stop["stop_reason"]["kind"], "exiting",
-            "{mode}: {seen:?} {more:?} {stop}"
-        );
-        assert_eq!(
-            stop["stop_reason"]["exit_code"], 42,
-            "{mode}: {seen:?} {more:?} {stop}"
-        );
+        let exit = &stop["stop_reason"]["exit_code"];
+        if lost || stop["stop_reason"]["kind"] != "exiting" || exit != 42 {
+            failed.push(format!("{mode}: hits {seen:?}, then {more:?}, exit {exit}"));
+        }
         tool(&state, "reset", json!({})).await;
     }
+    assert!(failed.is_empty(), "SIGTRAP lost: {failed:#?}");
 }

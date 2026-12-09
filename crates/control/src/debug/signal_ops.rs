@@ -630,41 +630,79 @@ pub(super) fn sigtrap_unblocked_by_trap(task: &threads::Task, tid: i32) -> bool 
 
 /// SIGTRAP, blocked when `PTRACE_CONT` resumed the thread (`at_cont`), was still blocked
 /// when a debugger trap met it, the thread's /proc `status` now showing SIGTRAP
-/// unblocked and at SIG_DFL (#719). The program may have changed its mask in between:
-/// glibc's `pthread_create` blocks every signal around `clone`, so a resume from its
-/// clone event stop sees SIGTRAP blocked, and its restore of the mask before the trap
-/// unblocks it again. Nothing in the kernel's state tells that restore from
-/// `force_sig`'s, so:
+/// unblocked and at SIG_DFL (#719). Nothing in the kernel's state tells a program's own
+/// unblocking of SIGTRAP since the resume from `force_sig`'s, so:
 /// - the program had a SIGTRAP handler at the resume and it is gone now: `force_sig`
 ///   reset it, which it does only to a SIGTRAP blocked (or ignored, never with a
 ///   handler) when the trap came. Still blocked.
 /// - every other signal blocked at the resume is still blocked: the mask lost nothing
 ///   but SIGTRAP, as `force_sig` leaves it (a handler's entry only adds to it). Still
-///   blocked. The libc's internal signals (`LIBC_INTERNAL_SIGNALS`) do not count: its
-///   block-all around `clone` (and a new thread's mask until it starts) has them, a
-///   program's own mask never does (`sigfillset` leaves them out, `pthread_sigmask`
-///   refuses them), so a program that blocked everything itself keeps SIGTRAP blocked.
+///   blocked. Signals 32 to 34 (`LIBC_RESERVED_SIGNALS`) do not count.
 /// - otherwise the program restored or replaced its mask since: SIGTRAP as it is now
-///   is the program's own, not the kernel's doing. A program that keeps SIGTRAP blocked
-///   with no handler across such a change (its blocked set shrinking, SIGTRAP in it) is
-///   left with SIGTRAP unblocked: the rarer mistake than blocking it in every program
-///   that creates a thread. So is one that blocked everything and then unblocked some
-///   other signal (say SIGUSR1) before a thread's first trap since a resume, or that
-///   ignores SIGTRAP (SIG_IGN, which `force_sig` resets whether blocked or not, so it
-///   proves nothing).
+///   is the program's own, not the kernel's doing.
+///
+/// The C library's block-all around `clone` (`pthread_create`, `posix_spawn`), which
+/// a new thread also starts with, would make the mask at a resume from inside it say
+/// nothing of the program's: `watch_for_mask_restore` resumes such a thread to its
+/// syscall stops until the C library has put the program's mask back, and that mask is
+/// what `at_cont` holds. What is still open:
+/// - a program that changes its mask by itself between a resume and a trap, SIGTRAP at
+///   SIG_DFL or SIG_IGN (which `force_sig` resets whether blocked or not, so it proves
+///   nothing) blocked through the change while its blocked set shrinks (other than by
+///   signals 32 to 34), is left with SIGTRAP unblocked. One that blocks SIGTRAP after a
+///   resume was always left so (#657).
+/// - one that unblocks SIGTRAP and signals 32 to 34 only (glibc's 34 is SIGRTMIN), or
+///   sets 32 or 33 with raw syscalls, gets SIGTRAP blocked again, as before #719.
+/// - a block-all window the watch gives up on (`MASK_WATCH_STOPS` syscall stops) counts
+///   as the program's mask, but for 32 to 34.
 fn still_blocked_at_trap(at_cont: threads::SigtrapAtCont, status: &str) -> bool {
     let threads::SigtrapAtCont::Blocked { mask, handled } = at_cont else {
         return false;
     };
-    let ignore = Signal::SIGTRAP.mask_bit() | LIBC_INTERNAL_SIGNALS;
+    let ignore = Signal::SIGTRAP.mask_bit() | LIBC_RESERVED_SIGNALS;
     let now = sigset_in(status, "SigBlk:").unwrap_or(0) | ignore;
     handled || now & mask == mask
 }
 
-/// Signals 32 to 34, which the C library keeps for itself (glibc: SIGCANCEL and
-/// SIGSETXID, 32 and 33; musl: 32 to 34) and blocks around `clone` with every other
-/// one, though a program's own mask never has them (#719).
-const LIBC_INTERNAL_SIGNALS: u64 = 0b111 << 31;
+/// Signals 32 and 33, glibc's SIGCANCEL and SIGSETXID, two of musl's three reserved
+/// ones. The block-all of either C library around `clone` has both; a program's own
+/// mask never does: glibc's `sigfillset` leaves them out and `pthread_sigmask` refuses
+/// them (#719).
+const LIBC_INTERNAL_SIGNALS: u64 = 0b11 << 31;
+
+/// Signals 32 to 34, which musl keeps for itself. glibc's 34 is SIGRTMIN, which its
+/// `sigfillset` includes and a program may block; musl's is not a program's to block.
+const LIBC_RESERVED_SIGNALS: u64 = 0b111 << 31;
+
+/// Syscall stops a thread resumed inside the C library's block-all is watched for
+/// (`watch_for_mask_restore`): `pthread_create` restores the mask in the call after
+/// `clone`, a new glibc thread after a few calls of its start-up.
+const MASK_WATCH_STOPS: u8 = 16;
+
+/// `task` is being resumed by `PTRACE_CONT` with SIGTRAP as `at_cont` says: true to
+/// resume it with `PTRACE_SYSCALL` instead (#719). Inside the C library's block-all
+/// (`LIBC_INTERNAL_SIGNALS` blocked), the mask is not the program's: the thread stops
+/// at its syscalls, each stop resumed through here again, until its mask is the
+/// program's once more (put back by the C library's `rt_sigprocmask`, which shows at its
+/// exit stop) and `at_cont` the program's SIGTRAP state; at most `MASK_WATCH_STOPS`
+/// stops, after which the block-all mask stands. A thread dying is not watched.
+pub(super) fn watch_for_mask_restore(
+    task: &mut threads::Task,
+    at_cont: threads::SigtrapAtCont,
+) -> bool {
+    let inside = matches!(at_cont, threads::SigtrapAtCont::Blocked { mask, .. }
+        if mask & LIBC_INTERNAL_SIGNALS == LIBC_INTERNAL_SIGNALS);
+    if !inside || task.exiting || task.exit_seen {
+        task.mask_watch = None;
+        return false;
+    }
+    let left = task.mask_watch.get_or_insert(MASK_WATCH_STOPS);
+    if *left == 0 {
+        return false;
+    }
+    *left -= 1;
+    true
+}
 
 /// `/proc/<tid>/status`, for its signal sets.
 fn proc_status_sigsets(tid: i32) -> String {
