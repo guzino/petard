@@ -31,6 +31,7 @@
 //! - `syscall_stops`: Breakpoints at syscalls, syscall-entry state and real-time signals.
 //! - `threads`: Breakpoints and steps in worker threads, thread listing and held traps.
 //! - `timeouts`: Continue timeouts, hung targets and writes refused at the exit stop.
+//! - `trigger`: `continue {trigger}`: a command run once the target is resumed.
 //! - `types`: `type_layout`, type names and writes to fields by name.
 //! - `wait_loop`: The wait loop: exits, execs and external signals during steps and continues.
 //! - `watch`: Watchpoints hit by wide stores and beside hardware breakpoints.
@@ -69,6 +70,7 @@ mod symbols;
 mod syscall_stops;
 mod threads;
 mod timeouts;
+mod trigger;
 mod types;
 mod wait_loop;
 mod watch;

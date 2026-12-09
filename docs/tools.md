@@ -54,6 +54,20 @@ The next stop lists both in `stop_reason.breakpoints_reresolved` (`[{id, kind, s
 { "timeout_ms": 5000 }
 ```
 
+### Trigger: resume, then drive the target (#655)
+
+`continue` takes an optional `trigger {command, timeout_secs?}`: a shell command that drives the target (a client that connects and sends a request, a `set server ... state maint` over a stats socket), started in the same call right after every thread of the target is resumed. Without it, the agent has to start the client with `terminal` before `continue`, and the model round between the two calls is often longer than the client's own retry or receive timeout: it gives up while the target is still stopped, nothing reaches the breakpoint, and `continue` runs to its timeout.
+
+- **Where it runs.** In petard-control, inside the sandbox. petard-control runs in the same container (or microVM) as the target and as petard-host's `terminal` (`scripts/entrypoint.sh` starts both), so the trigger never runs on the machine outside it. It is the layer that knows the moment every thread runs again; a host-side tool could only start the command before or beside an MCP `continue` that blocks until the stop. It runs as `terminal` runs a command: `/bin/sh -c` in the project root, the sandbox's environment without the GitHub tokens, stdin from `/dev/null`, in its own process group.
+- **When.** Once every thread is resumed (or, after a `timeout` with `stopped: false`, once the call finds them still running). A `continue` that reports a stop it already held, without resuming anything, does not run it: the result has `trigger: {started: false, note}`; call `continue {trigger}` again.
+- **Result.** `trigger` sits next to `stop_reason`: `started`, `id`, `command`, `pgid`, `running`, `exit_code` (null when a signal ended it), `signal`, `timed_out`, `duration_ms`, `output`, `output_truncated`, `output_bytes`, `log_path`, `timeout_secs`. `output` is stdout and stderr together as written, at most 32,000 bytes: a longer one keeps its first and last 16,000 bytes around a `[... N bytes truncated: the whole output is in log_path ...]` marker. `log_path` (under `$TMPDIR/petard-triggers/`) has all of it.
+- **The target stops first.** `continue` never waits for the trigger: it returns as soon as the target stops, exits or times out. A trigger still running then is left running in the background, not killed (a client waiting for the reply of a server stopped at a breakpoint gets it on the next `continue`): `running: true`, with `status_path` and a `note`. Read its output from `log_path` and, once it ended, its exit status from `status_path` (`{exit_code, signal, timed_out, duration_ms}`) with `terminal`; stop it early with `kill -KILL -- -<pgid>`.
+- **Timeout and cleanup.** `timeout_secs` (1 to 600, default 120 as for `terminal`) counts from the trigger's start, whether or not `continue` has returned: then its whole process group is killed (`timed_out: true`, `signal: "SIGKILL"`). When the shell exits, what it left running in its process group (`client &`) is killed too, and petard-control reaps the shell, so a trigger leaves no process or zombie behind. Start long-lived helpers (a server, a load generator) with `terminal`, not as a trigger.
+
+```json
+{ "timeout_ms": 10000, "trigger": { "command": "printf 'GET / HTTP/1.0\\r\\n\\r\\n' | nc -q 5 127.0.0.1 8080", "timeout_secs": 30 } }
+```
+
 ### ASLR
 
 `launch` runs the target with address randomization off by default, like gdb and lldb: the child sets `ADDR_NO_RANDOMIZE` in its persona (`personality(2)`) before `execve`. The binary, heap, libc and stack bases then repeat from one launch to the next, so an address from an earlier run, a hit log or a review revision still applies (a numeric breakpoint address from run 1 hits in run 2). Pass `aslr: true` to keep randomization on (it clears an inherited `ADDR_NO_RANDOMIZE`).

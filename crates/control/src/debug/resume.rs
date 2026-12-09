@@ -82,6 +82,39 @@ impl DebugSession {
         out
     }
 
+    /// `continue {trigger}` (#655): start `spec` once every thread of the target is
+    /// resumed by the next `cont`. `take_trigger_report` hands back what became of it.
+    pub fn arm_trigger(&mut self, spec: crate::trigger::TriggerSpec) {
+        self.trigger_armed = Some(spec);
+        self.trigger_started = None;
+    }
+
+    /// The `trigger` field of the `continue` that armed one, read now: the call never
+    /// waits for the trigger. Disarms a trigger the call never started.
+    pub fn take_trigger_report(&mut self) -> Option<Value> {
+        let armed = self.trigger_armed.take();
+        match self.trigger_started.take() {
+            Some(Ok(trigger)) => Some(trigger.report()),
+            Some(Err(e)) => Some(serde_json::json!({
+                "started": false,
+                "running": false,
+                "error": e,
+            })),
+            None => armed.map(|_| {
+                crate::trigger::not_started(
+                    "the target was not resumed: this continue reported a stop (or end) it                      already held before any thread ran, so the trigger did not run; call                      continue {trigger} again",
+                )
+            }),
+        }
+    }
+
+    /// Every thread runs: start the armed trigger, if any (once per `continue`).
+    fn start_armed_trigger(&mut self) {
+        if let Some(spec) = self.trigger_armed.take() {
+            self.trigger_started = Some(crate::trigger::start(&spec).map_err(|e| format!("{e:#}")));
+        }
+    }
+
     /// `continue`, resuming by itself past false conditions and logging breakpoints.
     fn cont_auto(&mut self, pid: i32, timeout: Option<Duration>) -> Result<serde_json::Value> {
         let started = Instant::now();
@@ -445,6 +478,9 @@ impl DebugSession {
             }
             pid
         };
+        // Every thread is running now (resumed above, or still running after a timed-out
+        // `continue`): a trigger starts only from here (#655).
+        self.start_armed_trigger();
         let mut timeout_sigstop_sent = still_running;
         let mut deadline = deadline;
         let reason = loop {

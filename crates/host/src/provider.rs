@@ -1912,7 +1912,14 @@ pub fn system_prompt(
          continue waits at most timeout_ms (default 30000, 30 s), then stops the target and \
          returns kind=timeout; pass a larger timeout_ms to wait longer. A timeout with \
          idle=true needs the target driven (input, a signal) before continuing again; with \
-         wakes_by_itself=true a timed wait (sleep, timed poll) ends by itself\n\
+         wakes_by_itself=true a timed wait (sleep, timed poll) ends by itself. To drive \
+         the target as it resumes, pass continue {trigger: {command, timeout_secs}}: the \
+         command (a client request, a stats-socket command) starts in the sandbox right \
+         after every thread runs, in the same call, and its exit_code and output come back \
+         with stop_reason (running=true and a log_path when the target stopped first). A \
+         trigger you start yourself with terminal before continue must tolerate a stopped \
+         target (retry for long or forever, no short receive timeout) and run in the \
+         background with its output in a file (`client > out.log 2>&1 &`)\n\
          - State: get_regs/set_regs, read_memory/write_memory, force_return (make the \
          current function return now with a chosen value, e.g. an allocator returning NULL), \
          maps, evaluate, \
@@ -3783,6 +3790,9 @@ mod tests {
         assert!(p.contains("write_memory"));
         assert!(p.contains("Required loop"));
         assert!(p.contains("continue waits at most timeout_ms (default 30000, 30 s)"));
+        // #655: resume-then-trigger in one call, and triggers that outlast a stop.
+        assert!(p.contains("continue {trigger: {command, timeout_secs}}"));
+        assert!(p.contains("must tolerate a stopped"));
         assert!(p.contains("MUST still workspace_write"));
         assert!(p.contains("Do not stop after diagnosing"));
         assert!(p.contains("Active project name: demo."));

@@ -29,6 +29,7 @@ mod syscalls;
 mod target_output;
 mod threads;
 mod tracer;
+mod trigger;
 
 use anyhow::Result;
 use clap::{Parser, ValueEnum};
