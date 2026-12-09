@@ -742,7 +742,8 @@ async fn a_lost_interrupts_sigstop_is_taken_without_a_sigcont() {
 
 /// `argv[1]`: a file the SIGCONT handler appends `C` to. `argv[2]` threads (1 by
 /// default) each spin for 10 ms and call `hit()`. With `argv[3]` `busy`, one more
-/// thread spins without ever calling `hit()`: it is always running.
+/// thread spins without ever calling `hit()`: it is always running. With `argv[3]`
+/// `blockusr1`, every thread blocks SIGUSR1 and one is left pending for the process.
 const CONT_FILE_FIXTURE: &str = r#"#include <fcntl.h>
 #include <pthread.h>
 #include <signal.h>
@@ -768,6 +769,13 @@ int main(int argc, char **argv) {
     fd = open(argv[1], O_WRONLY | O_CREAT | O_APPEND, 0644);
     signal(SIGCONT, on_cont);
     int threads = argc > 2 ? atoi(argv[2]) : 1;
+    if (argc > 3 && strcmp(argv[3], "blockusr1") == 0) {
+        sigset_t s;
+        sigemptyset(&s);
+        sigaddset(&s, SIGUSR1);
+        sigprocmask(SIG_BLOCK, &s, 0);
+        kill(getpid(), SIGUSR1);
+    }
     for (int i = 1; i < threads; i++) { pthread_t t; pthread_create(&t, 0, spin, 0); }
     if (argc > 3 && strcmp(argv[3], "busy") == 0) { pthread_t t; pthread_create(&t, 0, busy, 0); }
     spin(0);
@@ -856,6 +864,160 @@ async fn detach_after_an_interrupt_lost_to_a_breakpoint_runs_no_sigcont_handler(
         );
         assert_eq!(handled, 0, "round {round} ({threads} threads)");
         assert_eq!(after_real, 1, "round {round}: a real SIGCONT is handled");
+    }
+}
+
+/// #676 (2): a lost interrupt's SIGSTOP queued for the process beside a signal the
+/// program blocks and that is lower-numbered (SIGUSR1, pending for the process) was not
+/// taken by a stopped thread: the blocked signal was counted as dequeued first. `detach`
+/// then discarded the SIGSTOP with a SIGCONT, whose handler the program ran. A blocked
+/// signal is not dequeued: the SIGSTOP is taken, the SIGUSR1 stays pending, and the
+/// handler runs only for a real SIGCONT.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_lost_interrupts_sigstop_is_taken_past_a_blocked_lower_signal() {
+    let _serial = crate::tracer::TEST_SERIAL.lock().await;
+    let (state, root) = pthread_state("lost-interrupt-blocked", "conts", CONT_FILE_FIXTURE).await;
+    for (round, threads) in [1, 3].into_iter().enumerate() {
+        let file = root.join(format!("conts-{round}"));
+        let pid = interrupt_lost_to_a_breakpoint_in(
+            &state,
+            "conts",
+            json!([file.to_str().unwrap(), threads.to_string(), "blockusr1"]),
+        )
+        .await;
+        assert!(
+            shared_pending(pid, libc::SIGUSR1),
+            "round {round} ({threads} threads): the blocked SIGUSR1 is not pending"
+        );
+        let still_queued = shared_pending(pid, libc::SIGSTOP);
+        bounded(&state, "detach", json!({}), pid).await;
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        let rows = thread_rows(pid);
+        let handled = sigconts_handled(&file);
+        if handled == 0 {
+            foreign_sigcont(pid);
+            std::thread::sleep(std::time::Duration::from_millis(200));
+        }
+        let after_real = sigconts_handled(&file);
+        kill_and_reap(pid);
+        assert!(
+            !still_queued,
+            "round {round} ({threads} threads): the SIGSTOP is still queued"
+        );
+        assert!(
+            rows.iter().all(|r| matches!(r.1, 'R' | 'S') && r.2 == 0),
+            "round {round} ({threads} threads): {rows:?}"
+        );
+        assert_eq!(handled, 0, "round {round} ({threads} threads)");
+        assert_eq!(after_real, 1, "round {round}: a real SIGCONT is handled");
+    }
+}
+
+/// `SWALLOW_LATE` set to `n` takes of a queued SIGSTOP, cleared on drop, a panic's
+/// unwinding included.
+struct SwallowLate;
+
+impl SwallowLate {
+    fn arm(n: usize) -> SwallowLate {
+        crate::debug::SWALLOW_LATE.store(n, std::sync::atomic::Ordering::SeqCst);
+        SwallowLate
+    }
+
+    fn left(&self) -> usize {
+        crate::debug::SWALLOW_LATE.load(std::sync::atomic::Ordering::SeqCst)
+    }
+}
+
+impl Drop for SwallowLate {
+    fn drop(&mut self) {
+        crate::debug::SWALLOW_LATE.store(0, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+/// `continue {timeout_ms: 100}` three times: every stop a breakpoint or a timeout, none
+/// a SIGSTOP of Petard's reported as a signal.
+async fn no_sigstop_reported(state: &Arc<Mutex<AppState>>, pid: i32, what: &str) {
+    for _ in 0..3 {
+        let stop = bounded(state, "continue", json!({ "timeout_ms": 100 }), pid).await;
+        let kind = text(&stop["stop_reason"]["kind"]).to_string();
+        assert!(
+            matches!(kind.as_str(), "breakpoint" | "timeout"),
+            "{what}: {stop}"
+        );
+    }
+}
+
+/// #676: the tracer late in a take of a lost interrupt's SIGSTOP (preempted past the
+/// 100 ms grace while the thread it resumed stopped on that SIGSTOP) still sent the
+/// thread its prod, and took the stop for the prod's: the SIGSTOP the thread took was
+/// not counted, and the prod, still queued to the thread, was no longer Petard's
+/// (`sigstop_pending` cleared): a `detach` took it for a user's and left the thread
+/// stopped (state T). The take is counted now and the prod taken too: `detach`, at once
+/// or after more stops (none of them a SIGSTOP), lets the target run with no SIGCONT
+/// handler run.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_late_tracer_takes_a_lost_interrupts_sigstop_and_its_prod() {
+    let _serial = crate::tracer::TEST_SERIAL.lock().await;
+    let (state, root) = pthread_state("late-take-owed", "conts", CONT_FILE_FIXTURE).await;
+    let rounds = [(1, false), (3, false), (1, true), (3, true)];
+    for (round, (threads, more_stops)) in rounds.into_iter().enumerate() {
+        let file = root.join(format!("conts-{round}"));
+        let late = SwallowLate::arm(1);
+        let pid = interrupt_lost_to_a_breakpoint_in(
+            &state,
+            "conts",
+            json!([file.to_str().unwrap(), threads.to_string()]),
+        )
+        .await;
+        assert_eq!(late.left(), 0, "round {round}: no take was late");
+        drop(late);
+        let what = format!("round {round} ({threads} threads)");
+        assert!(!shared_pending(pid, libc::SIGSTOP), "{what}: still queued");
+        if more_stops {
+            no_sigstop_reported(&state, pid, &what).await;
+        }
+        bounded(&state, "detach", json!({}), pid).await;
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        let rows = thread_rows(pid);
+        let handled = sigconts_handled(&file);
+        kill_and_reap(pid);
+        assert!(
+            rows.iter().all(|r| matches!(r.1, 'R' | 'S') && r.2 == 0),
+            "{what}: {rows:?}"
+        );
+        assert_eq!(handled, 0, "{what}");
+    }
+}
+
+/// #676: the same at `detach`, whose takes of the workers' own SIGSTOPs of Petard's
+/// (queued behind their breakpoint hits) were all late: each prod left queued was taken
+/// for a user's SIGSTOP, so `detach` kept it and left those threads stopped (state T).
+/// The prods are taken too now: every thread runs on, with no SIGCONT handler run.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn detach_with_a_late_tracer_lets_every_thread_run() {
+    let _serial = crate::tracer::TEST_SERIAL.lock().await;
+    let (state, root) = pthread_state("late-take-detach", "conts", CONT_FILE_FIXTURE).await;
+    for round in 0..3 {
+        let file = root.join(format!("conts-{round}"));
+        let pid = interrupt_lost_to_a_breakpoint_in(
+            &state,
+            "conts",
+            json!([file.to_str().unwrap(), "3"]),
+        )
+        .await;
+        let late = SwallowLate::arm(64);
+        bounded(&state, "detach", json!({}), pid).await;
+        let late_takes = 64 - late.left();
+        drop(late);
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        let rows = thread_rows(pid);
+        let handled = sigconts_handled(&file);
+        kill_and_reap(pid);
+        assert!(
+            rows.iter().all(|r| matches!(r.1, 'R' | 'S') && r.2 == 0),
+            "round {round} ({late_takes} late takes): {rows:?}"
+        );
+        assert_eq!(handled, 0, "round {round} ({late_takes} late takes)");
     }
 }
 

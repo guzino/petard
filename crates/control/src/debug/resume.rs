@@ -327,11 +327,11 @@ impl DebugSession {
         }
         let mut tids = slot.tasks.tids();
         tids.sort_by_key(|&tid| tid == current);
-        self.swallow_owed_sigstop(pid, &tids);
+        self.swallow_owed_sigstop(pid, &tids, false);
     }
 
     /// The gate's SIGSTOP still queued for process `pid`, taken by one of `tids`.
-    pub(super) fn swallow_owed_sigstop(&mut self, pid: i32, tids: &[i32]) {
+    pub(super) fn swallow_owed_sigstop(&mut self, pid: i32, tids: &[i32], letting_go: bool) {
         for &tid in tids {
             let free = self
                 .active_slot()
@@ -344,7 +344,10 @@ impl DebugSession {
             if !pending_in(tid, libc::SIGSTOP).1 {
                 return;
             }
-            if self.swallow_queued_sigstop(tid, true).unwrap_or(false) {
+            if self
+                .swallow_queued_sigstop(tid, true, letting_go)
+                .unwrap_or(false)
+            {
                 self.gate.sigstops_discarded(pid);
                 #[cfg(test)]
                 OWED_SIGSTOPS_TAKEN.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
@@ -579,6 +582,15 @@ pub(crate) static INTERRUPT_AT_TRAP_FOR: std::sync::Mutex<Option<InterruptAtTrap
 
 #[cfg(test)]
 impl DebugSession {
+    /// Tests only: `swallow_owed_sigstop` of the active target, tried by `tids` in that
+    /// order, as `take_owed_interrupt_sigstop` tries its own: the target stays stopped
+    /// (#676).
+    pub(crate) fn swallow_owed_sigstop_by(&mut self, tids: &[i32]) {
+        if let Some(pid) = self.active_pid {
+            self.swallow_owed_sigstop(pid, tids, false);
+        }
+    }
+
     /// `status`, the first stop of a `continue` of `pid`, reported by `tid`, is a trap
     /// that a test wants the deadline's SIGSTOP to lose to (`INTERRUPT_AT_TRAP_FOR`), with
     /// the other threads in the state it asks for: the caller sends that SIGSTOP.

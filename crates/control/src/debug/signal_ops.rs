@@ -1025,10 +1025,5 @@ fn peek_queued(tid: i32, signo: i32, shared: bool) -> Result<Option<SigInfo>, ()
 
 /// `signo` is in `tid`'s blocked mask (`SigBlk` in /proc): sent to it, it stays pending.
 pub(super) fn signal_blocked(tid: i32, signo: i32) -> bool {
-    let bit = 1u64 << (signo - 1);
-    fs::read_to_string(format!("/proc/{tid}/status"))
-        .unwrap_or_default()
-        .lines()
-        .find_map(|l| u64::from_str_radix(l.strip_prefix("SigBlk:")?.trim(), 16).ok())
-        .is_some_and(|mask| mask & bit != 0)
+    blocked_mask(tid) & (1u64 << (signo - 1)) != 0
 }

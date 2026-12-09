@@ -407,7 +407,9 @@ impl DebugSession {
     /// (`Task::sigstop_pending`) or the interrupt gate's for the process, are taken by
     /// the stopped threads (`swallow_queued_sigstop`), not left to the SIGCONT that
     /// discards them, whose handler the program would run once let go (#675). One a
-    /// thread cannot take (its stop holds something for its release) is left to it.
+    /// thread cannot take (its stop holds something for its release, or is a ptrace
+    /// event stop, #676) is left to it. A thread at a syscall-entry stop may take one
+    /// here: let go, it makes that call next anyway.
     fn swallow_own_sigstops(&mut self, pid: i32, still_running: &[i32]) {
         let Some(slot) = self.targets.get(&pid) else {
             return;
@@ -424,21 +426,14 @@ impl DebugSession {
                 .get(&pid)
                 .and_then(|s| s.tasks.get(tid))
                 .is_some_and(|t| t.sigstop_pending && t.holds_nothing_for_resume());
-            if ours
-                && pending_in(tid, libc::SIGSTOP).0
-                && self.swallow_queued_sigstop(tid, false).unwrap_or(false)
-            {
-                if let Some(t) = self
-                    .targets
-                    .get_mut(&pid)
-                    .and_then(|s| s.tasks.get_mut(tid))
-                {
-                    t.sigstop_pending = false;
-                }
+            // Taken, `sigstop_pending` says whether a SIGSTOP of Petard's is still
+            // queued to the thread (#676).
+            if ours && pending_in(tid, libc::SIGSTOP).0 {
+                let _ = self.swallow_queued_sigstop(tid, false, true);
             }
         }
         if self.gate.owes_sigstop(pid) {
-            self.swallow_owed_sigstop(pid, &tids);
+            self.swallow_owed_sigstop(pid, &tids, true);
         }
     }
 }

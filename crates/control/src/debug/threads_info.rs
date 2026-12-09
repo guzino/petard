@@ -206,6 +206,34 @@ pub(super) fn syscall_stop_op(tid: i32) -> u8 {
     }
 }
 
+/// Whether `tid` may be resumed with PTRACE_CONT from the ptrace stop it is in to take a
+/// signal queued for it, which it dequeues on its way back to user mode (#676). From a
+/// signal-delivery-stop or a syscall-exit stop (the call is over) it takes it before it
+/// runs anything. From a syscall-entry stop it makes the call first: never while the
+/// target is to stay stopped, where the call's effects would come while the agent
+/// sees a stopped target, only when it is being let go (`letting_go`, `detach`), where
+/// the call is the next thing the thread does anyway (one that would sleep returns at
+/// once, with that signal pending). Never from a ptrace event stop
+/// (`PTRACE_EVENT_VFORK`: the thread waits for the vfork child first; an exec, exit or
+/// seccomp stop carries on with its own work), a group-stop, or a stop whose siginfo
+/// cannot be read. A syscall stop PTRACE_GET_SYSCALL_INFO cannot tell (before Linux
+/// 5.3) counts as an entry.
+pub(super) fn resumes_into_signal_queue(tid: i32, letting_go: bool) -> bool {
+    let Ok(si) = ptrace::getsiginfo(Pid::from_raw(tid)) else {
+        return false;
+    };
+    if si.si_signo != libc::SIGTRAP {
+        return true;
+    }
+    let code = si.si_code;
+    if code == libc::SIGTRAP | 0x80 {
+        return letting_go || syscall_stop_op(tid) == SYSCALL_INFO_EXIT;
+    }
+    // An event stop's code is SIGTRAP | event << 8; the kernel's own SIGTRAP codes are
+    // below 0x100, and those a process sends are 0 or negative.
+    code <= 0 || code >> 8 == 0
+}
+
 /// Whether `tid` sits in a syscall-entry stop (PTRACE_GET_SYSCALL_INFO's op is
 /// PTRACE_SYSCALL_INFO_ENTRY; Linux 5.3+, false before).
 pub(super) fn at_syscall_entry_stop(tid: i32) -> bool {

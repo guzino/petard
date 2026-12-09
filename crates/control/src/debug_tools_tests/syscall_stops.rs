@@ -166,6 +166,99 @@ async fn a_thread_left_at_syscall_entry_shows_the_call_not_yet_made() {
     assert_eq!(read_u64_at(&state, "last_ret").await, pid as u64);
 }
 
+// #676 (1): an interrupt's SIGSTOP of Petard's still queued for the process is taken by a
+// stopped thread resumed with nothing else to take (#675). Thread B, left at its
+// syscall-entry stop by a `step` of thread A (#636), was resumed for it with PTRACE_CONT:
+// it made the call (`getpid`) first, while the target was meant to be stopped, and
+// stopped for the SIGSTOP past it. B now does not take it: it is still about to make
+// the call, and A, in a signal-delivery-stop, takes the SIGSTOP instead.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_thread_at_syscall_entry_does_not_take_a_queued_sigstop() {
+    let _serial = crate::tracer::TEST_SERIAL.lock().await;
+    let (state, _root) = pthread_state("debug-676-entry", "t636", SIGNALS_636_FIXTURE).await;
+    let pid = tool(
+        &state,
+        "launch",
+        json!({ "binary": "t636", "args": ["thr"] }),
+    )
+    .await["pid"]
+        .as_i64()
+        .unwrap();
+    let bp = tool(&state, "set_breakpoint", json!({ "addr": "do_getpid+5" })).await;
+    let hit = cont(&state).await;
+    assert_eq!(hit["stop_reason"]["kind"], "breakpoint", "{hit}");
+    let b = hit["stop_reason"]["tid"].as_i64().unwrap();
+    let threads = tool(&state, "list_threads", json!({})).await;
+    let a = threads["threads"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|t| t["tid"].as_i64())
+        .find(|&t| t != b && t != pid)
+        .expect("spinner thread");
+    tool(&state, "select_thread", json!({ "tid": a })).await;
+    let step = within(
+        &state,
+        std::time::Duration::from_secs(20),
+        tool(&state, "step", json!({})),
+    )
+    .await
+    .expect("step returned");
+    assert_eq!(step["stop_reason"]["kind"], "step", "{step}");
+    tool(&state, "select_thread", json!({ "tid": b })).await;
+    let regs = tool(&state, "get_regs", json!({})).await;
+    assert_eq!(regs["syscall_entry"]["executed"], false, "{regs}");
+
+    // A SIGSTOP of Petard's (sent from this process) queued for the process, as a lost
+    // interrupt's is.
+    // SAFETY: plain kill(2) to the traced target.
+    assert_eq!(unsafe { libc::kill(pid as i32, libc::SIGSTOP) }, 0);
+    wait_shared_pending(pid, libc::SIGSTOP);
+    let b32 = b as i32;
+    let s = state.clone();
+    crate::tracer::run(move || s.blocking_lock().session.swallow_owed_sigstop_by(&[b32]))
+        .await
+        .unwrap();
+    let regs = tool(&state, "get_regs", json!({})).await;
+    let entry = &regs["syscall_entry"];
+    assert_eq!(entry["name"], "getpid", "the call ran: {regs}");
+    assert_eq!(entry["at_entry"], true, "{regs}");
+    assert_eq!(entry["executed"], false, "{regs}");
+    let shd = || {
+        proc_status(pid, "ShdPnd:")
+            .and_then(|m| u64::from_str_radix(m.trim(), 16).ok())
+            .unwrap_or(0)
+    };
+    let stop_bit = 1u64 << (libc::SIGSTOP - 1);
+    assert_ne!(shd() & stop_bit, 0, "B took the SIGSTOP");
+    // A, resumed, must stop within the take's 100 ms grace; on a loaded machine it may
+    // not be scheduled that soon (it is then stopped by a SIGSTOP of its own, and the
+    // process's stays queued): try again.
+    // The first try is made with the tracer late (`SWALLOW_LATE`): A is sent its prod
+    // after it took the SIGSTOP. That prod is taken too, not left queued to be reported
+    // as a SIGSTOP by the `continue` below (#676).
+    crate::debug::SWALLOW_LATE.store(1, std::sync::atomic::Ordering::SeqCst);
+    let a32 = a as i32;
+    for _ in 0..20 {
+        if shd() & stop_bit == 0 {
+            break;
+        }
+        let s = state.clone();
+        crate::tracer::run(move || s.blocking_lock().session.swallow_owed_sigstop_by(&[a32]))
+            .await
+            .unwrap();
+    }
+    let late_left = crate::debug::SWALLOW_LATE.swap(0, std::sync::atomic::Ordering::SeqCst);
+    assert_eq!(late_left, 0, "A's take was not late");
+    assert_eq!(shd() & stop_bit, 0, "A did not take the SIGSTOP");
+
+    tool(&state, "remove_breakpoint", json!({ "id": bp["id"] })).await;
+    let stop = cont(&state).await;
+    assert_eq!(stop["stop_reason"]["kind"], "exiting", "{stop}");
+    assert_eq!(read_u64_at(&state, "thr_calls").await, 5);
+    assert_eq!(read_u64_at(&state, "last_ret").await, pid as u64);
+}
+
 // #636 (2): `step` from a `syscall` breakpoint runs the call and is reported as a step
 // (`kind: "step"`), rip past the `syscall` and rax the call's result. With a second
 // breakpoint on the `ret` right after it, the step lands there: that hit is the step's

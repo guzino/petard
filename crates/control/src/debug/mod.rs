@@ -127,6 +127,8 @@ use self::stop_report::PastSite;
 pub(crate) use self::tasks::ABANDON_WAIT;
 #[cfg(test)]
 pub(crate) use self::tasks::OWED_SIGSTOPS_TAKEN;
+#[cfg(test)]
+pub(crate) use self::tasks::SWALLOW_LATE;
 use self::tasks::*;
 use self::threads_info::*;
 use self::type_layout::*;
