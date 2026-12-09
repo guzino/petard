@@ -1038,6 +1038,96 @@ async fn type_layout_places_virtual_bases_from_the_vtable() {
     }
 }
 
+/// The two translation units of [`type_layout_refuses_same_named_anonymous_namespace_classes`]:
+/// each defines its own `(anonymous namespace)::AY : virtual AV`, of one size but with `AV`
+/// at different offsets, and the first copies the second's vptr into its `g_aboxf.y`.
+const ANON_TU1_CPP: &str = r#"namespace { struct AV { int v; }; struct AY : virtual AV { char c[20]; }; }
+struct ABox { AY y; long after[4]; } g_abox, g_aboxf;
+struct V { int v; };
+struct L : virtual V { int l; };
+struct LBox { L l; long after[4]; } g_lbox;
+void *tu2_vptr();
+int g_marked;
+__attribute__((noinline)) void mark() {
+  asm volatile("" ::: "memory");
+  g_marked++;
+}
+int main() {
+  *(void **)&g_aboxf.y = tu2_vptr();
+  mark();
+  return g_abox.y.c[0] + g_aboxf.y.c[0] + g_lbox.l.l;
+}
+"#;
+const ANON_TU2_CPP: &str = r#"namespace { struct AV { int v; }; struct AY : virtual AV { char c[4]; int d; long e; }; }
+AY g_tu2_ay;
+void *tu2_vptr() { return *(void **)&g_tu2_ay; }
+"#;
+
+/// Needs g++ (clang++ too when installed). Classes are matched by name, and a class in an
+/// anonymous namespace has that name in every translation unit that defines one (#718):
+/// another unit's genuine vptr in an `AY` member would place its virtual `AV` at the other
+/// class's offset (24, not 28). Virtual bases of anonymous-namespace classes stay unknown
+/// and writes are refused with nothing written, even for a genuine object; a named class
+/// in the same program is still placed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn type_layout_refuses_same_named_anonymous_namespace_classes() {
+    let _serial = crate::tracer::TEST_SERIAL.lock().await;
+    let src = ANON_TU1_CPP;
+    let line_of = |text: &str| src.lines().position(|l| l.contains(text)).unwrap() + 1;
+    for cc in compilers("g++", "clang++") {
+        for flags in [
+            &["-O0", "-gdwarf-5"][..],
+            &["-O2", "-gdwarf-4", "-fdebug-types-section"],
+        ] {
+            let run = format!("{cc} {flags:?}");
+            let name = format!("debug-718-anon-{cc}-{}", flags.join(""));
+            let tu2 = scratch(&format!("{name}-tu2")).join("tu2.cpp");
+            std::fs::write(&tu2, ANON_TU2_CPP).unwrap();
+            let mut all = flags.to_vec();
+            all.push(tu2.to_str().unwrap());
+            let state = cc_state(cc, "cpp", &name, "anon", src, &all).await;
+            tool(&state, "launch", json!({ "binary": "anon" })).await;
+            stop_at(
+                &state,
+                json!(format!("anon.cpp:{}", line_of("g_marked++"))),
+                false,
+            )
+            .await;
+            let member = |ty: &str, at: &str, member: &str| {
+                let state = state.clone();
+                let args = json!({ "type": ty, "addr": at, "depth": 2, "detail": true });
+                let member = member.to_string();
+                async move {
+                    let v = tool(&state, "type_layout", args).await;
+                    let m = v["members"].as_array().unwrap().iter();
+                    let m = m.clone().find(|m| m["name"] == member.as_str()).cloned();
+                    m.unwrap_or_else(|| panic!("no {member} in {v}"))
+                }
+            };
+            // A named class beside them is placed.
+            let v = member("LBox", "g_lbox", "l.V").await;
+            assert_eq!(v["offset_from_vtable"], true, "{run}: {v}");
+            for at in ["g_aboxf", "g_abox"] {
+                let v = member("ABox", at, "y.AV").await;
+                assert_eq!(v["offset"], Value::Null, "{run}: {at}: {v}");
+                let read = json!({ "addr": at, "len": 128 });
+                let before = tool(&state, "read_memory", read.clone()).await["data_hex"].clone();
+                let args =
+                    json!({ "addr": at, "type": "ABox", "field": "y.AV.v", "value": 0x41414141 });
+                let e = call_tool("write_memory", args, &state).await.unwrap_err();
+                assert!(
+                    e.to_string().contains("inside a virtual base"),
+                    "{run}: {at}: {e}"
+                );
+                let after = tool(&state, "read_memory", read).await["data_hex"].clone();
+                assert_eq!(before, after, "{run}: {at}");
+            }
+            let exit = cont_to_exit(&state).await;
+            assert_eq!(exit["stop_reason"]["kind"], "exited", "{run}: {exit}");
+        }
+    }
+}
+
 /// Same-named C++ bases stay writable by name (#698): sibling bases that share their
 /// unqualified class name (`n1::B`, `n2::B`), or a base named like a member (`::A` beside
 /// `int A`), are named with their scopes, and a field inside a virtual base is refused

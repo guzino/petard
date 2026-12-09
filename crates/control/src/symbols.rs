@@ -5953,12 +5953,22 @@ fn place_virtual_base<'a>(
         None => (&facts.subobjects.first()?.0, 0),
         Some((complete, at)) => (complete, *at),
     };
-    let whole_size = {
+    // Classes are told apart by name, so every class the checks rely on must have one
+    // name program-wide (#718): not in an anonymous namespace, where each translation
+    // unit has its own class of that name (another unit's vtable would pass for this
+    // one's), and with every DWARF definition of that name alike.
+    let unique_size = |class: &str| {
+        if class.contains("(anonymous namespace)") {
+            return None;
+        }
         let mut sizes = live.sizes.borrow_mut();
         *sizes
-            .entry(whole.clone())
-            .or_insert_with(|| class_size_named(dwarf, whole))
-    }?;
+            .entry(class.to_string())
+            .or_insert_with(|| class_size_named(dwarf, class))
+    };
+    unique_size(own)?;
+    unique_size(name)?;
+    let whole_size = unique_size(whole)?;
     let start = obj + i128::from(facts.offset_to_top) - i128::from(before);
     let end = start + i128::from(whole_size);
     let at = obj + i128::from(facts.vbase_offset);
@@ -5973,19 +5983,19 @@ fn place_virtual_base<'a>(
 }
 
 /// The DWARF byte size of the class definitions whose scoped name is `name` (`n1::L`,
-/// `L`, `(anonymous namespace)::X`), as a demangled RTTI name spells it; `None` when none
-/// is found or two disagree. Every definition is checked (#718), the scan stopping at the
-/// first that disagrees.
+/// `L`), as a demangled RTTI name spells it; `None` when none is found or two differ.
+/// Every definition is checked (#718), the scan stopping at the first that differs in
+/// its size or its direct members and bases (each one's kind, name, offset or vtable
+/// slot, and type), so that two classes sharing a name (an ODR violation) are not taken
+/// for one.
 fn class_size_named(dwarf: &gimli::Dwarf<Reader<'_>>, name: &str) -> Option<u64> {
-    let mut size: Option<Option<u64>> = None;
+    let mut first: Option<ClassShape> = None;
     let mut agree = true;
     let mut scan = |unit: &gimli::Unit<Reader<'_>>| {
         walk_scopes(dwarf, unit, |e, path| {
             if is_class_definition(e) && path_name(path).as_deref() == Some(name) {
-                let s = e
-                    .attr_value(gimli::DW_AT_byte_size)
-                    .and_then(|v| v.udata_value());
-                agree &= *size.get_or_insert(s) == s;
+                let shape = class_shape(dwarf, unit, e);
+                agree &= shape.is_some() && *first.get_or_insert_with(|| shape.clone()) == shape;
             }
             agree
         });
@@ -6007,7 +6017,60 @@ fn class_size_named(dwarf: &gimli::Dwarf<Reader<'_>>, name: &str) -> Option<u64>
             }
         }
     }
-    size.flatten()
+    first.flatten()?.0
+}
+
+/// A class definition's size and its direct members and bases: `(tag, name, offset,
+/// virtual base slot, type name)` each.
+type ClassShape = Option<(
+    Option<u64>,
+    Vec<(
+        gimli::DwTag,
+        Option<String>,
+        Option<u64>,
+        Option<u64>,
+        String,
+    )>,
+)>;
+
+/// The [`ClassShape`] of the class definition `e` in `unit`; `None` when its children
+/// cannot be read.
+fn class_shape<'a>(
+    dwarf: &gimli::Dwarf<Reader<'a>>,
+    unit: &gimli::Unit<Reader<'a>>,
+    e: &gimli::DebuggingInformationEntry<Reader<'a>>,
+) -> ClassShape {
+    let size = e
+        .attr_value(gimli::DW_AT_byte_size)
+        .and_then(|v| v.udata_value());
+    let mut kids = Vec::new();
+    let mut tree = unit.entries_tree(Some(e.offset())).ok()?;
+    let root = tree.root().ok()?;
+    let mut children = root.children();
+    while let Some(child) = children.next().ok()? {
+        let m = child.entry();
+        let keep = match m.tag() {
+            gimli::DW_TAG_member => m.attr_value(gimli::DW_AT_declaration).is_none(),
+            gimli::DW_TAG_inheritance => true,
+            _ => false,
+        };
+        if !keep {
+            continue;
+        }
+        let ty = m
+            .attr_value(gimli::DW_AT_type)
+            .and_then(|v| resolve_ref(dwarf, unit, v))
+            .map(|(other, o)| describe_type(dwarf, other.as_ref().unwrap_or(unit), o, 0).0)
+            .unwrap_or_default();
+        kids.push((
+            m.tag(),
+            die_name(dwarf, unit, m),
+            member_location(m, unit.encoding()),
+            vbase_slot(m, unit.encoding()),
+            ty,
+        ));
+    }
+    Some((size, kids))
 }
 
 /// The C++ name a scope path spells without a leading `::` (`n1::L`, `(anonymous
