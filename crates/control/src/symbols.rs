@@ -5889,6 +5889,143 @@ int other() { return s2.a + d2.v + t2.x + td2.x + m2.y; }
         format!("struct {name} {{ {s} }};\n")
     }
 
+    /// Needs g++ (clang++ too when installed). An anonymous class used by many members
+    /// (`decltype(a) f0, f1, f2;`), nested, has its shape worked out once per lookup and
+    /// anonymous depth, not once per path to it (#769): 3 members a level, 16 levels deep,
+    /// took exponential time. 16 anonymous classes deep is still one class in two units,
+    /// 17 deep still never merged.
+    #[test]
+    fn reused_anonymous_classes_are_shaped_once() {
+        let fan = |levels: usize| {
+            let mut s = "struct { int z; } a0;".to_string();
+            for i in 1..levels {
+                let body: String = (0..3)
+                    .map(|k| format!("decltype(a{}) f{k}; ", i - 1))
+                    .collect();
+                s = format!("{s} struct {{ {body}}} a{i};");
+            }
+            format!("struct S {{ {s} }};\n")
+        };
+        let mut runs = vec![("g++", "-gdwarf-5", "g++", "-gdwarf-4 -fdebug-types-section")];
+        if std::process::Command::new("clang++")
+            .arg("--version")
+            .output()
+            .is_ok_and(|o| o.status.success())
+        {
+            runs.push((
+                "g++",
+                "-gdwarf-5",
+                "clang++",
+                "-gdwarf-5 -fdebug-types-section",
+            ));
+        }
+        for (i, run) in runs.into_iter().enumerate() {
+            // Anonymous classes nested: 8, 16 (the most compared), 17.
+            for (levels, merged) in [(8, true), (16, true), (17, false)] {
+                let ctx = format!("{run:?} {levels}");
+                let dir = crate::review::test_support::scratch(&format!("769-fan-{i}-{levels}"));
+                let d = fan(levels);
+                fs::write(
+                    dir.join("u1.cpp"),
+                    format!("{d}S *s1;\nint other();\nint main() {{ return other() + (int)sizeof(S); }}\n"),
+                )
+                .unwrap();
+                fs::write(
+                    dir.join("u2.cpp"),
+                    format!("{d}S *s2;\nint other() {{ return (int)sizeof(S); }}\n"),
+                )
+                .unwrap();
+                for (cc, flags, file) in [(run.0, run.1, "u1"), (run.2, run.3, "u2")] {
+                    let mut args = vec!["-std=c++17", "-O0", "-g", "-c"];
+                    args.extend(flags.split(' '));
+                    let src = format!("{file}.cpp");
+                    let obj = format!("{file}.o");
+                    args.extend([src.as_str(), "-o", obj.as_str()]);
+                    compile(&dir, cc, &args);
+                }
+                compile(&dir, "g++", &["u1.o", "u2.o", "-o", "m"]);
+                std::thread::sleep(std::time::Duration::from_millis(50));
+                let path = dir.join("m");
+                let path = path.to_str().unwrap();
+                ANONYMOUS_SHAPES.with(|n| n.set(0));
+                let got = type_layout(path, "S", 0).map(|(_, n, m)| (n, m.len()));
+                let shaped = ANONYMOUS_SHAPES.with(|n| n.get());
+                // Each anonymous class once per unit and depth it is reached at: at most
+                // levels * (levels + 1) / 2 a unit (some slack), where each path took 3^levels.
+                assert!(
+                    shaped <= 4 * levels * (levels + 1),
+                    "{ctx}: {shaped} shaped"
+                );
+                match merged {
+                    true => {
+                        let size = (0..levels as u32).map(|k| 4 * 3u64.pow(k)).sum::<u64>();
+                        let (n, members) = got.unwrap_or_else(|e| panic!("{ctx}: {e}"));
+                        assert_eq!(n, Some(size), "{ctx}");
+                        assert_eq!(members, levels, "{ctx}");
+                    }
+                    false => {
+                        let e = got.expect_err(&ctx).to_string();
+                        assert!(e.contains("cannot be selected by name"), "{ctx}: {e}");
+                    }
+                }
+            }
+        }
+    }
+
+    /// Definitions of one shape are one class only when no two of their template value
+    /// parameters disagree (#769): one that lists none bridges a `true` and a `false`,
+    /// but merges with neither, in whatever order they are found.
+    #[test]
+    fn alike_definitions_are_grouped_whatever_their_order() {
+        let shape: ClassShape = Some((Some(4), vec![]));
+        let other: ClassShape = Some((Some(8), vec![]));
+        let b = |v: i128| {
+            Some(Literal {
+                ty: Some("bool".into()),
+                value: v,
+                bits: Some((8, false)),
+            })
+        };
+        let bare: ClassIdentity = (shape.clone(), Some(vec![None]));
+        let yes: ClassIdentity = (shape.clone(), Some(vec![b(1)]));
+        let no: ClassIdentity = (shape.clone(), Some(vec![b(0)]));
+        let yes2: ClassIdentity = (shape.clone(), Some(vec![b(1)]));
+        let wide: ClassIdentity = (other, Some(vec![None]));
+        let all = [&bare, &yes, &no, &yes2, &wide];
+        // Every order of the five: the same entries, by identity.
+        let mut orders: Vec<Vec<usize>> = vec![vec![]];
+        for _ in 0..all.len() {
+            orders = orders
+                .into_iter()
+                .flat_map(|o| {
+                    (0..all.len())
+                        .filter(|i| !o.contains(i))
+                        .map(|i| {
+                            let mut o = o.clone();
+                            o.push(i);
+                            o
+                        })
+                        .collect::<Vec<_>>()
+                })
+                .collect();
+        }
+        assert_eq!(orders.len(), 120);
+        for order in orders {
+            let ids: Vec<&ClassIdentity> = order.iter().map(|&i| all[i]).collect();
+            let kinds = distinct_kinds(&ids);
+            let mut got: Vec<&ClassIdentity> = kinds.iter().map(|&k| ids[k]).collect();
+            got.sort_by_key(|id| format!("{id:?}"));
+            let mut want = vec![&bare, &yes, &no, &wide];
+            want.sort_by_key(|id| format!("{id:?}"));
+            assert_eq!(got, want, "{order:?}");
+        }
+        // Without the `false`, the bare one and both `true`s are one class.
+        let kinds = distinct_kinds(&[&yes, &bare, &yes2]);
+        assert_eq!(kinds, vec![0]);
+        let kinds = distinct_kinds(&[&bare, &wide, &yes]);
+        assert_eq!(kinds, vec![0, 1]);
+    }
+
     /// Needs g++ (clang++ too when installed). Type units (`-fdebug-types-section`)
     /// mixed with ordinary units name a class as the units do (#757): gcc's DWARF 4 type
     /// units define an enumeration outside its namespace, pointing at its declaration;
@@ -7106,7 +7243,7 @@ fn find_type_layout<'a>(
         seq: usize,
         exact: bool,
         canonical: bool,
-        identity: (ClassShape, Option<Vec<Option<Literal>>>),
+        identity: ClassIdentity,
         name: String,
         size: String,
         unit: String,
@@ -7117,6 +7254,7 @@ fn find_type_layout<'a>(
     // reads, worked out once per name: the same class defined in many units repeats it.
     type Spelled = (String, String, Option<Vec<Option<Literal>>>);
     let mut read: HashMap<Spelled, Option<(bool, String)>> = HashMap::new();
+    let memo = ShapeMemo::default();
     for_each_named_definition(
         dwarf,
         &head,
@@ -7163,7 +7301,7 @@ fn find_type_layout<'a>(
                 seq,
                 exact,
                 canonical: alike,
-                identity: (class_shape(dwarf, u, &die), lits),
+                identity: (class_shape(dwarf, u, &die, &memo), lits),
                 name: shown,
                 size,
                 unit: unit_label(dwarf, origin),
@@ -7182,18 +7320,11 @@ fn find_type_layout<'a>(
     let Some(first) = tier.first() else {
         return Ok(None);
     };
-    // One class: the same shape, and template value parameters that do not disagree
-    // (producers leave out different parameters: gcc writes no `bool` value parameter
-    // for `_Storage<int, true>`, clang does).
-    let same = |a: &Candidate, b: &Candidate| {
-        a.identity.0 == b.identity.0 && !literals_conflict(&a.identity.1, &b.identity.1)
-    };
-    let mut kinds: Vec<&Candidate> = Vec::new();
-    for c in &tier {
-        if !kinds.iter().any(|k| same(k, c)) {
-            kinds.push(c);
-        }
-    }
+    let identities: Vec<&ClassIdentity> = tier.iter().map(|c| &c.identity).collect();
+    let kinds: Vec<&Candidate> = distinct_kinds(&identities)
+        .into_iter()
+        .map(|i| tier[i])
+        .collect();
     if kinds.len() > 1 {
         // Entries of one name are told apart by the unit that defines them, too: shown,
         // not requestable.
@@ -7259,6 +7390,49 @@ fn find_type_layout<'a>(
         },
     )?;
     out.transpose().map(|layout| layout.map(Ok))
+}
+
+/// What tells one class definition from another: its [`ClassShape`] and its template
+/// value parameters, each `None` when the producer did not write it.
+type ClassIdentity = (ClassShape, Option<Vec<Option<Literal>>>);
+
+/// The different classes among definitions of one name, each by the index of its first
+/// definition in `ids`, whatever their order (#769). Definitions of one shape are one
+/// class when their template value parameters do not disagree (producers leave out
+/// different parameters: gcc writes no `bool` value parameter for `_Storage<int, true>`,
+/// clang does). Not disagreeing is not transitive (one listing no parameter is alike to
+/// `true` and to `false`), so when two of one shape disagree, none of that shape is
+/// merged: each set of parameters written is its own entry. Only definitions of one
+/// shape are ever merged.
+fn distinct_kinds(ids: &[&ClassIdentity]) -> Vec<usize> {
+    let mut shapes: Vec<Vec<usize>> = Vec::new();
+    for (i, id) in ids.iter().enumerate() {
+        match shapes.iter_mut().find(|g| ids[g[0]].0 == id.0) {
+            Some(g) => g.push(i),
+            None => shapes.push(vec![i]),
+        }
+    }
+    let mut kinds = Vec::new();
+    for g in shapes {
+        let agree = g.iter().enumerate().all(|(n, &a)| {
+            g[n + 1..]
+                .iter()
+                .all(|&b| !literals_conflict(&ids[a].1, &ids[b].1))
+        });
+        if agree {
+            kinds.push(g[0]);
+            continue;
+        }
+        let mut written: Vec<usize> = Vec::new();
+        for &i in &g {
+            if !written.iter().any(|&k| ids[k].1 == ids[i].1) {
+                written.push(i);
+            }
+        }
+        kinds.extend(written);
+    }
+    kinds.sort_unstable();
+    kinds
 }
 
 /// The unit a definition comes from, for telling apart two of one name: its compile
@@ -8747,8 +8921,9 @@ fn not_layout_pod<'a>(
 fn class_size_named(dwarf: &gimli::Dwarf<Reader<'_>>, name: &str) -> Option<u64> {
     let mut first: Option<ClassShape> = None;
     let mut agree = true;
+    let memo = ShapeMemo::default();
     for_each_class_keyed(dwarf, name, &mut |unit, e| {
-        let shape = class_shape(dwarf, unit, e);
+        let shape = class_shape(dwarf, unit, e, &memo);
         agree &= shape.is_some() && *first.get_or_insert_with(|| shape.clone()) == shape;
         agree
     });
@@ -8779,9 +8954,29 @@ fn class_shape<'a>(
     dwarf: &gimli::Dwarf<Reader<'a>>,
     unit: &gimli::Unit<Reader<'a>>,
     e: &gimli::DebuggingInformationEntry<Reader<'a>>,
+    memo: &ShapeMemo,
 ) -> ClassShape {
     let index = OpenDwarf::type_names(dwarf);
-    class_shape_at(dwarf, unit, e, index.as_deref(), 0)
+    class_shape_at(dwarf, unit, e, index.as_deref(), memo, 0)
+}
+
+/// The keys of anonymous classes [`shape_type_key`] has worked out in one lookup (#769),
+/// by unit (`.debug_types` or not, offset), DIE offset and anonymous `level`: one
+/// reused by many members (`struct { ... } a, b, c;`), nested, is hashed once, not once
+/// per path to it. `None` is a class whose shape holds a [`distinct_key`] (a type that
+/// could not be read whole, or one past [`MAX_ANONYMOUS_LEVELS`]): each use of it gets a
+/// fresh distinct key, as working it out again would.
+#[derive(Default)]
+struct ShapeMemo(std::cell::RefCell<HashMap<ShapeAt, Option<String>>>);
+
+/// Where [`ShapeMemo`] keeps an anonymous class: in `.debug_types` or not, the unit's
+/// offset, the DIE's offset in it, and its anonymous level.
+type ShapeAt = (bool, usize, usize, usize);
+
+#[cfg(test)]
+thread_local! {
+    /// How many anonymous class shapes [`shape_type_key`] has hashed on this thread.
+    static ANONYMOUS_SHAPES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 /// [`class_shape`] of a class `level` anonymous classes deep (an anonymous class is
@@ -8791,6 +8986,7 @@ fn class_shape_at<'a>(
     unit: &gimli::Unit<Reader<'a>>,
     e: &gimli::DebuggingInformationEntry<Reader<'a>>,
     index: Option<&TypeNameIndex>,
+    memo: &ShapeMemo,
     level: usize,
 ) -> ClassShape {
     let size = e
@@ -8831,9 +9027,15 @@ fn class_shape_at<'a>(
         });
         let ty = match (&vptr, &target) {
             (Some(_), _) => "_vptr".to_string(),
-            (None, Some((other, o))) => {
-                shape_type_key(dwarf, other.as_ref().unwrap_or(unit), *o, index, level, 0)
-            }
+            (None, Some((other, o))) => shape_type_key(
+                dwarf,
+                other.as_ref().unwrap_or(unit),
+                *o,
+                index,
+                memo,
+                level,
+                0,
+            ),
             (None, None) => "void".to_string(),
         };
         let location = member_location(m, unit.encoding());
@@ -8876,7 +9078,8 @@ fn distinct_key() -> String {
 /// templates in [`canonical_type_name`] form), an anonymous one by the typedef naming
 /// it, else (a class or union) by a hash of its own [`class_shape`], `level` being how
 /// many anonymous classes deep it is (following a type unit stub, typedef or qualifier
-/// costs no level, so every producer counts alike); pointers, references, arrays and
+/// costs no level, so every producer counts alike; one whose shape holds a
+/// [`distinct_key`] gets one too; each kept in `memo`); pointers, references, arrays and
 /// function types by what they are built from, a function type with its parameters
 /// (`int (int) *` is not `int (long) *`).
 fn shape_type_key<'a>(
@@ -8884,6 +9087,7 @@ fn shape_type_key<'a>(
     unit: &gimli::Unit<Reader<'a>>,
     offset: gimli::UnitOffset,
     index: Option<&TypeNameIndex>,
+    memo: &ShapeMemo,
     level: usize,
     hops: usize,
 ) -> String {
@@ -8891,7 +9095,7 @@ fn shape_type_key<'a>(
         return distinct_key();
     }
     if let Some((tu, to)) = signature_target(dwarf, unit, offset) {
-        return shape_type_key(dwarf, &tu, to, index, level, hops + 1);
+        return shape_type_key(dwarf, &tu, to, index, memo, level, hops + 1);
     }
     let Ok(die) = unit.entry(offset) else {
         return distinct_key();
@@ -8899,8 +9103,10 @@ fn shape_type_key<'a>(
     // The key of the type an attribute of `of` names.
     let follow = |v: Option<gimli::AttributeValue<Reader<'a>>>| match v {
         Some(v) => match resolve_ref(dwarf, unit, v) {
-            Some((None, o)) => shape_type_key(dwarf, unit, o, index, level, hops + 1),
-            Some((Some(other), o)) => shape_type_key(dwarf, &other, o, index, level, hops + 1),
+            Some((None, o)) => shape_type_key(dwarf, unit, o, index, memo, level, hops + 1),
+            Some((Some(other), o)) => {
+                shape_type_key(dwarf, &other, o, index, memo, level, hops + 1)
+            }
             None => distinct_key(),
         },
         None => "void".to_string(),
@@ -8987,11 +9193,33 @@ fn shape_type_key<'a>(
             if level >= MAX_ANONYMOUS_LEVELS {
                 return format!("{union}<anon>{}", distinct_key());
             }
-            let shape = class_shape_at(dwarf, unit, &die, index, level + 1);
-            use std::hash::{Hash, Hasher};
-            let mut h = std::collections::hash_map::DefaultHasher::new();
-            shape.hash(&mut h);
-            format!("{union}<anon>#{:016x}", h.finish())
+            // Its shape depends on nothing but the DIE and `level` (its members start
+            // their own hops afresh), so it is worked out once per lookup (#769).
+            let at = (in_types(unit), unit.header.offset().0, offset.0, level);
+            let held = memo.0.borrow().get(&at).cloned();
+            let hashed = match held {
+                Some(hashed) => hashed,
+                None => {
+                    #[cfg(test)]
+                    ANONYMOUS_SHAPES.with(|n| n.set(n.get() + 1));
+                    let shape = class_shape_at(dwarf, unit, &die, index, memo, level + 1);
+                    // One holding a distinct key is never equal to another: kept as such,
+                    // not as a hash that a later use would share.
+                    let unread = shape
+                        .as_ref()
+                        .is_some_and(|(_, kids)| kids.iter().any(|k| k.5.contains('\u{1}')));
+                    use std::hash::{Hash, Hasher};
+                    let mut h = std::collections::hash_map::DefaultHasher::new();
+                    shape.hash(&mut h);
+                    let hashed = (!unread).then(|| format!("#{:016x}", h.finish()));
+                    memo.0.borrow_mut().insert(at, hashed.clone());
+                    hashed
+                }
+            };
+            match hashed {
+                Some(hash) => format!("{union}<anon>{hash}"),
+                None => format!("{union}<anon>{}", distinct_key()),
+            }
         }
         gimli::DW_TAG_enumeration_type => {
             format!("enum {}", scoped().unwrap_or_else(|| "<anon>".into()))
