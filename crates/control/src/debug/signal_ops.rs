@@ -614,9 +614,10 @@ pub(super) fn merged_program_trap(
 
 /// A debugger trap of `tid`, a stop of a `PTRACE_CONT`, met the program's SIGTRAP
 /// blocked (#657): `force_sig` unblocked it and reset it to SIG_DFL, and the program's
-/// mask must get SIGTRAP back. Told by SIGTRAP being in that reset state now, and blocked
-/// at the resume or still pending (a pending SIGTRAP left unblocked would have been
-/// taken before the trap). A process-directed SIGTRAP stays pending, unmerged, beside
+/// mask must get SIGTRAP back. Told by SIGTRAP being in that reset state now, and still
+/// pending (a pending SIGTRAP left unblocked would have been taken before the trap) or
+/// blocked at the resume and, as far as can be told, still blocked when the trap came
+/// (`still_blocked_at_trap`). A process-directed SIGTRAP stays pending, unmerged, beside
 /// an `int3`'s: the trap is reported as it is, but the next resume would take it.
 pub(super) fn sigtrap_unblocked_by_trap(task: &threads::Task, tid: i32) -> bool {
     let Some(at_cont) = task.sigtrap_at_cont else {
@@ -624,7 +625,83 @@ pub(super) fn sigtrap_unblocked_by_trap(task: &threads::Task, tid: i32) -> bool 
     };
     let status = proc_status_sigsets(tid);
     sigtrap_reset_in(&status)
-        && (at_cont == threads::SigtrapAtCont::Blocked || sigtrap_pending_in(&status))
+        && (still_blocked_at_trap(at_cont, &status) || sigtrap_pending_in(&status))
+}
+
+/// SIGTRAP, blocked when `PTRACE_CONT` resumed the thread (`at_cont`), was still blocked
+/// when a debugger trap met it, the thread's /proc `status` now showing SIGTRAP
+/// unblocked and at SIG_DFL (#719). Nothing in the kernel's state tells a program's own
+/// unblocking of SIGTRAP since the resume from `force_sig`'s, so:
+/// - the program had a SIGTRAP handler at the resume and it is gone now: `force_sig`
+///   reset it, which it does only to a SIGTRAP blocked (or ignored, never with a
+///   handler) when the trap came. Still blocked.
+/// - every other signal blocked at the resume is still blocked: the mask lost nothing
+///   but SIGTRAP, as `force_sig` leaves it (a handler's entry only adds to it). Still
+///   blocked. Signals 32 to 34 (`LIBC_RESERVED_SIGNALS`) do not count.
+/// - otherwise the program restored or replaced its mask since: SIGTRAP as it is now
+///   is the program's own, not the kernel's doing.
+///
+/// The C library's block-all around `clone` (`pthread_create`, `posix_spawn`), which
+/// a new thread also starts with, would make the mask at a resume from inside it say
+/// nothing of the program's: `watch_for_mask_restore` resumes such a thread to its
+/// syscall stops until the C library has put the program's mask back, and that mask is
+/// what `at_cont` holds. What is still open:
+/// - a program that changes its mask by itself between a resume and a trap, SIGTRAP at
+///   SIG_DFL or SIG_IGN (which `force_sig` resets whether blocked or not, so it proves
+///   nothing) blocked through the change while its blocked set shrinks (other than by
+///   signals 32 to 34), is left with SIGTRAP unblocked. One that blocks SIGTRAP after a
+///   resume was always left so (#657).
+/// - one that unblocks SIGTRAP and signals 32 to 34 only (glibc's 34 is SIGRTMIN), or
+///   sets 32 or 33 with raw syscalls, gets SIGTRAP blocked again, as before #719.
+/// - a block-all window the watch gives up on (`MASK_WATCH_STOPS` syscall stops) counts
+///   as the program's mask, but for 32 to 34.
+fn still_blocked_at_trap(at_cont: threads::SigtrapAtCont, status: &str) -> bool {
+    let threads::SigtrapAtCont::Blocked { mask, handled } = at_cont else {
+        return false;
+    };
+    let ignore = Signal::SIGTRAP.mask_bit() | LIBC_RESERVED_SIGNALS;
+    let now = sigset_in(status, "SigBlk:").unwrap_or(0) | ignore;
+    handled || now & mask == mask
+}
+
+/// Signals 32 and 33, glibc's SIGCANCEL and SIGSETXID, two of musl's three reserved
+/// ones. The block-all of either C library around `clone` has both; a program's own
+/// mask never does: glibc's `sigfillset` leaves them out and `pthread_sigmask` refuses
+/// them (#719).
+const LIBC_INTERNAL_SIGNALS: u64 = 0b11 << 31;
+
+/// Signals 32 to 34, which musl keeps for itself. glibc's 34 is SIGRTMIN, which its
+/// `sigfillset` includes and a program may block; musl's is not a program's to block.
+const LIBC_RESERVED_SIGNALS: u64 = 0b111 << 31;
+
+/// Syscall stops a thread resumed inside the C library's block-all is watched for
+/// (`watch_for_mask_restore`): `pthread_create` restores the mask in the call after
+/// `clone`, a new glibc thread after a few calls of its start-up.
+const MASK_WATCH_STOPS: u8 = 16;
+
+/// `task` is being resumed by `PTRACE_CONT` with SIGTRAP as `at_cont` says: true to
+/// resume it with `PTRACE_SYSCALL` instead (#719). Inside the C library's block-all
+/// (`LIBC_INTERNAL_SIGNALS` blocked), the mask is not the program's: the thread stops
+/// at its syscalls, each stop resumed through here again, until its mask is the
+/// program's once more (put back by the C library's `rt_sigprocmask`, which shows at its
+/// exit stop) and `at_cont` the program's SIGTRAP state; at most `MASK_WATCH_STOPS`
+/// stops, after which the block-all mask stands. A thread dying is not watched.
+pub(super) fn watch_for_mask_restore(
+    task: &mut threads::Task,
+    at_cont: threads::SigtrapAtCont,
+) -> bool {
+    let inside = matches!(at_cont, threads::SigtrapAtCont::Blocked { mask, .. }
+        if mask & LIBC_INTERNAL_SIGNALS == LIBC_INTERNAL_SIGNALS);
+    if !inside || task.exiting || task.exit_seen {
+        task.mask_watch = None;
+        return false;
+    }
+    let left = task.mask_watch.get_or_insert(MASK_WATCH_STOPS);
+    if *left == 0 {
+        return false;
+    }
+    *left -= 1;
+    true
 }
 
 /// `/proc/<tid>/status`, for its signal sets.
@@ -714,8 +791,11 @@ pub(super) fn restore_program_sigtrap(
     }
     // Every `PTRACE_CONT` comes here, a signal storm's pass-throughs too: two ptrace
     // calls, not a /proc read, which would slow each round trip past a 50 µs timer.
-    if sigmask_of(tid).is_ok_and(|m| m & bit != 0) {
-        threads::SigtrapAtCont::Blocked
+    let mask = sigmask_of(tid).ok().filter(|m| m & bit != 0);
+    if let Some(mask) = mask {
+        // Only with SIGTRAP blocked: a /proc read, for its handler (#719).
+        let handled = sigset_in(&proc_status_sigsets(tid), "SigCgt:").is_some_and(|m| m & bit != 0);
+        threads::SigtrapAtCont::Blocked { mask, handled }
     } else if sigtrap_queued(tid) {
         threads::SigtrapAtCont::Deliverable
     } else {

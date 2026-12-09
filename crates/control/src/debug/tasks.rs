@@ -124,12 +124,20 @@ impl DebugSession {
             }
             let tgid = self.active_slot()?.pid.as_raw();
             let at_cont = restore_program_sigtrap(tgid, tid, program_trap, reblock);
+            let mut watch = false;
             if let Some(task) = self.active_slot_mut()?.tasks.get_mut(tid) {
                 task.sigtrap_at_cont = Some(at_cont);
+                watch = watch_for_mask_restore(task, at_cont);
             }
-            resume.map(|(sig, _)| sig)
+            (resume.map(|(sig, _)| sig), watch)
         };
-        match signals::cont(Pid::from_raw(tid), sig) {
+        let (sig, watch) = sig;
+        let resumed = if watch {
+            signals::syscall(Pid::from_raw(tid), sig)
+        } else {
+            signals::cont(Pid::from_raw(tid), sig)
+        };
+        match resumed {
             Ok(()) => Ok(()),
             // The thread was killed (another thread ran `exit_group`, or a fatal signal)
             // while in its ptrace stop. It is not gone: it becomes a zombie only we can
