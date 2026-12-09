@@ -869,6 +869,11 @@ async fn timeout_with_a_timed_wait_is_not_idle() {
 /// - `nested`: SIGUSR1's handler (`SA_RESTART`) reads the second pipe through the same
 ///   instruction before it counts in `handled`.
 /// - `pollinf`: no read loop; `poll` with no timeout on the pipe.
+/// - `block`: SIGUSR1's handler (`SA_RESTART`) blocks in a C library `read` of the
+///   second pipe before it counts in `handled`.
+/// - `jmpup`: the loop reads through `deep_read`, whose frame lies below the loop's;
+///   SIGUSR1 (`SA_RESTART`) `siglongjmp`s back to the loop's frame, which counts that in
+///   `jumped` and blocks in a C library `read` of the second pipe before it reads again.
 const RESTART_722_FIXTURE: &str = r#"#include <poll.h>
 #include <setjmp.h>
 #include <signal.h>
@@ -885,6 +890,13 @@ static void h_count(int s) { (void)s; handled++; }
 static void h_intr(int s) { (void)s; interrupted++; }
 static void h_jmp(int s) { (void)s; handled++; siglongjmp(jb, 1); }
 static void h_nested(int s) { char c; (void)s; raw_read(q[0], &c, 1); handled++; }
+static void h_block(int s) { char c; (void)s; if (read(q[0], &c, 1) == 1) handled++; }
+__attribute__((noinline)) static void deep_read(char *c) {
+    volatile char pad[4096];
+    pad[0] = 0;
+    raw_read(p[0], c, 1);
+    pad[1] = pad[0];
+}
 static void on(int sig, void (*h)(int), int flags) {
     struct sigaction sa;
     memset(&sa, 0, sizeof sa);
@@ -921,6 +933,18 @@ int main(int argc, char **argv) {
         on(SIGUSR1, h_count, SA_RESTART | SA_ONSTACK);
     }
     if (!strcmp(mode, "nested")) on(SIGUSR1, h_nested, SA_RESTART);
+    if (!strcmp(mode, "block")) on(SIGUSR1, h_block, SA_RESTART);
+    if (!strcmp(mode, "jmpup")) {
+        on(SIGUSR1, h_jmp, SA_RESTART);
+        if (sigsetjmp(jb, 1)) {
+            jumped++;
+            if (read(q[0], &c, 1) != 1) return 3;
+        }
+        for (;;) {
+            deep_read(&c);
+            woken++;
+        }
+    }
     if (sigsetjmp(jb, 1)) jumped++;
     for (;;) {
         raw_read(p[0], &c, 1);
@@ -1056,6 +1080,75 @@ async fn a_handler_calling_the_same_instruction_keeps_the_outer_restart() {
     let hit = cont(&state).await;
     assert_eq!(hit["stop_reason"]["kind"], "breakpoint", "{hit}");
     assert_eq!(read_u64_at(&state, "woken").await, 1);
+    tool(&state, "reset", json!({})).await;
+}
+
+/// #722: an `SA_RESTART` handler blocked in a call across 40 `continue` timeouts. Each
+/// timeout's SIGSTOP interrupts that call (its exit stop) and the call restarts (its
+/// entry stop): those stops of Petard's spent the watch's 64 syscall stops, so the
+/// handler's return was no longer watched and its restart was reported as a hit. They
+/// no longer count: once the handler returns, the restart is no hit.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_handler_blocked_across_many_timeouts_keeps_its_restart() {
+    let _serial = crate::tracer::TEST_SERIAL.lock().await;
+    let (state, pid, site, id) = restart_722("block").await;
+    let blocked = deliver_722(&state, "SIGUSR1").await;
+    assert_eq!(blocked["stop_reason"]["kind"], "timeout", "{blocked}");
+    for round in 0..40 {
+        let stop = cont_timeout(&state, 50).await;
+        assert_eq!(
+            stop["stop_reason"]["kind"], "timeout",
+            "round {round}: {stop}"
+        );
+    }
+    let watch = state.lock().await.session.restart_watch_of(pid);
+    let watch = watch.expect("the handler's return is still watched");
+    assert_eq!(watch.site, site);
+    assert_eq!(read_u64_at(&state, "handled").await, 0);
+    write_byte_722(pid, read_u64_at(&state, "qfd").await);
+    let after = cont(&state).await;
+    assert_eq!(
+        after["stop_reason"]["kind"], "timeout",
+        "spurious hit: {after}"
+    );
+    assert_eq!(read_u64_at(&state, "handled").await, 1);
+    assert_eq!(state.lock().await.session.hit_count(id).unwrap(), 1);
+    write_byte_722(pid, read_u64_at(&state, "wfd").await);
+    let hit = cont(&state).await;
+    assert_eq!(hit["stop_reason"]["kind"], "breakpoint", "{hit}");
+    assert_eq!(hit["stop_reason"]["pc"].as_u64(), Some(site), "{hit}");
+    assert_eq!(read_u64_at(&state, "woken").await, 1);
+    assert_eq!(state.lock().await.session.hit_count(id).unwrap(), 2);
+    tool(&state, "reset", json!({})).await;
+}
+
+/// #722: an `SA_RESTART` handler `siglongjmp`s from a call in `deep_read` to the loop's
+/// shallower frame, which blocks in another `read`. The handler never returns, but the
+/// watch went on (`PTRACE_SYSCALL`, a stop per call) until it hit the instruction again
+/// or spent its 64 syscall stops. It now ends at the first stop above the call's stack
+/// pointer, and the loop's next call of the instruction is a genuine hit.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn siglongjmp_to_a_shallower_frame_ends_the_watch() {
+    let _serial = crate::tracer::TEST_SERIAL.lock().await;
+    let (state, pid, site, id) = restart_722("jmpup").await;
+    let jumped = deliver_722(&state, "SIGUSR1").await;
+    assert_eq!(jumped["stop_reason"]["kind"], "timeout", "{jumped}");
+    assert_eq!(
+        jumped["stop_reason"]["thread_summary"][0]["syscall"],
+        "read"
+    );
+    assert_eq!(read_u64_at(&state, "handled").await, 1);
+    assert_eq!(read_u64_at(&state, "jumped").await, 1);
+    let watch = state.lock().await.session.restart_watch_of(pid);
+    assert_eq!(watch, None, "still watched after the jump");
+    write_byte_722(pid, read_u64_at(&state, "qfd").await);
+    let hit = cont(&state).await;
+    assert_eq!(hit["stop_reason"]["kind"], "breakpoint", "{hit}");
+    assert_eq!(hit["stop_reason"]["pc"].as_u64(), Some(site), "{hit}");
+    assert_eq!(state.lock().await.session.hit_count(id).unwrap(), 2);
+    let idle = cont(&state).await;
+    assert_eq!(idle["stop_reason"]["kind"], "timeout", "{idle}");
+    assert_eq!(read_u64_at(&state, "woken").await, 0);
     tool(&state, "reset", json!({})).await;
 }
 

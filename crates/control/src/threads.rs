@@ -130,10 +130,19 @@ pub struct RestartWatch {
     /// RAX a restart restores: the call's number (`orig_rax`), or the RAX of a thread
     /// that the kernel had already moved back onto the site.
     pub rax: u64,
-    /// Syscall stops left before the watch gives up (`RESTART_WATCH_STOPS`).
+    /// Syscall stops left before the watch gives up (`RESTART_WATCH_STOPS`). Only the
+    /// thread's own calls count: not the exit and restart of a call that a SIGSTOP of
+    /// Petard's interrupted (`petard_interrupted`).
     pub stops_left: u16,
     /// The last syscall stop was the entry of an `rt_sigreturn`: the next is its exit.
     pub in_sigreturn: bool,
+    /// The thread was seen at a stop with an RSP below the call's: the handler runs on
+    /// the call's stack. A stop above it after that is past the call's frame.
+    pub seen_below: bool,
+    /// RIP and RSP at the exit stop of a call (in the handler) that a SIGSTOP of Petard's
+    /// interrupted with a restart code: the entry stop of its restart, with the same
+    /// RIP and RSP, is not counted either.
+    pub petard_interrupted: Option<(u64, u64)>,
 }
 
 /// SIGTRAP in a thread's mask and pending sets when `PTRACE_CONT` resumed it (#657).
