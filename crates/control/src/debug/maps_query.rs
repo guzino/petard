@@ -70,7 +70,8 @@ fn parse_perms(v: &Value) -> Result<String> {
 }
 
 /// Why `p` (1 to 4 valid characters) is in no perms column, with the fix when there
-/// is one.
+/// is one. A fix is always a pattern some column holds, made of `p`'s letters, each
+/// once, in `p`'s order.
 fn never_matches_hint(p: &str) -> String {
     const COLUMN: &str = "the perms column is r, w, x (each - when missing), then p or s";
     let slot = |c: char| match c {
@@ -80,12 +81,22 @@ fn never_matches_hint(p: &str) -> String {
         'p' | 's' => Some(3),
         _ => None,
     };
-    let slots: Option<Vec<usize>> = p.chars().map(slot).collect();
+    // The letters of `letters` in column order with every gap filled with `-`
+    // ("rx" -> "r-x"), when they are in column order: always a pattern some column
+    // holds.
+    let gap_filled = |letters: &str| -> Option<String> {
+        let slots: Vec<usize> = letters.chars().map(slot).collect::<Option<_>>()?;
+        if slots.is_empty() || slots.windows(2).any(|w| w[0] >= w[1]) {
+            return None;
+        }
+        Some(
+            (slots[0]..=slots[slots.len() - 1])
+                .map(|i| letters.chars().find(|&c| slot(c) == Some(i)).unwrap_or('-'))
+                .collect(),
+        )
+    };
     // Letters in column order but with a gap: fill it with `-` ("rx" -> "r-x").
-    if let Some(slots) = slots.filter(|s| s.windows(2).all(|w| w[0] < w[1])) {
-        let fixed: String = (slots[0]..=slots[slots.len() - 1])
-            .map(|i| p.chars().find(|&c| slot(c) == Some(i)).unwrap_or('-'))
-            .collect();
+    if let Some(fixed) = gap_filled(p) {
         return format!("{COLUMN}, so a missing permission needs its -: use {fixed:?}");
     }
     let share = p.find(['p', 's']);
@@ -95,16 +106,40 @@ fn never_matches_hint(p: &str) -> String {
                 pattern with it (\"r-xp\")"
             .to_string();
     }
-    let rwx: Vec<usize> = p.chars().filter_map(slot).filter(|&i| i < 3).collect();
-    if rwx.windows(2).any(|w| w[0] >= w[1]) {
-        let hint = if p.contains('r') && p.contains('x') {
-            ": read+execute is \"r-x\", any executable region is \"x\""
-        } else {
-            ""
-        };
-        return format!("its letters are out of order ({COLUMN}){hint}");
+    // Each letter once, first occurrences kept in order ("rr" -> "r", "rwr" -> "rw").
+    let mut letters = String::new();
+    for c in p.chars().filter(|&c| c != '-') {
+        if !letters.contains(c) {
+            letters.push(c);
+        }
     }
-    format!("each - stands for one missing r, w or x ({COLUMN}), so no column has {p:?}")
+    let repeated = letters.chars().find(|&c| p.matches(c).count() > 1);
+    let rx_hint = if p.contains('r') && p.contains('x') {
+        ": read+execute is \"r-x\", any executable region is \"x\""
+    } else {
+        ""
+    };
+    match (repeated, gap_filled(&letters)) {
+        (Some(c), Some(fixed)) => format!(
+            "\"{c}\" is repeated, and a column has each of r, w and x at most once \
+             ({COLUMN}): use {fixed:?}"
+        ),
+        (Some(c), None) => {
+            format!("\"{c}\" is repeated and its letters are out of order ({COLUMN}){rx_hint}")
+        }
+        (None, None) if !letters.is_empty() => {
+            format!("its letters are out of order ({COLUMN}){rx_hint}")
+        }
+        // The letters are in order, so a - is misplaced or extra ("rx-", "-rx",
+        // "r-wx"): the letters alone with their gaps filled, when there are any.
+        (None, fixed) => {
+            let fix = fixed.map_or(String::new(), |f| format!(": use {f:?}"));
+            format!(
+                "each - stands for one missing r, w or x ({COLUMN}), so no column has \
+                 {p:?}{fix}"
+            )
+        }
+    }
 }
 
 fn parse_path(v: &Value) -> Result<PathFilter> {
@@ -558,8 +593,9 @@ mod tests {
         assert_eq!(out["total"], 8);
     }
 
-    /// The "can never match" hint fits the mistake (#731): a missing `-` gets the fixed
-    /// pattern, `p`/`s` misuse is explained, and only an r/x mix-up suggests "r-x".
+    /// The "can never match" hint fits the mistake (#731, #736): a missing, misplaced or
+    /// extra `-` gets the fixed pattern, a repeated letter is called repeated, `p`/`s`
+    /// misuse is explained, and only an r/x mix-up suggests "r-x".
     #[test]
     fn never_match_hints_fit_the_mistake() {
         for (perms, want, not) in [
@@ -587,9 +623,33 @@ mod tests {
             ("xr", "read+execute is \"r-x\"", "use \""),
             ("wr", "out of order", "r-x"),
             ("xw", "out of order", "r-x"),
-            ("----", "each - stands for one missing r, w or x", "r-x"),
+            ("----", "each - stands for one missing r, w or x", "use \""),
             ("x-", "each - stands for one missing r, w or x", "r-x"),
+            ("x-", "use \"x\"", "out of order"),
             ("r-w", "each - stands for one missing r, w or x", "r-x"),
+            ("r-w", "use \"rw\"", "out of order"),
+            // A misplaced or extra - gets the letters with their gaps filled (#736).
+            ("rx-", "use \"r-x\"", "out of order"),
+            ("rx-", "so no column has \"rx-\"", "repeated"),
+            ("-rx", "use \"r-x\"", "out of order"),
+            ("r-wx", "use \"rwx\"", "out of order"),
+            ("-r-x", "use \"r-x\"", "out of order"),
+            // A repeated letter is called repeated, not out of order (#736).
+            ("rr", "\"r\" is repeated", "out of order"),
+            ("rr", "use \"r\"", "p (private)"),
+            ("ww", "\"w\" is repeated", "out of order"),
+            ("ww", "use \"w\"", "p (private)"),
+            ("xx", "\"x\" is repeated", "out of order"),
+            ("xx", "use \"x\"", "p (private)"),
+            ("r-r", "\"r\" is repeated", "out of order"),
+            ("rwr", "use \"rw\"", "out of order"),
+            ("rxr", "use \"r-x\"", "out of order"),
+            (
+                "xrx",
+                "\"x\" is repeated and its letters are out of order",
+                "use \"",
+            ),
+            ("xrx", "read+execute is \"r-x\"", "use \""),
         ] {
             let err = refused(json!({ "perms": perms }));
             assert!(
@@ -599,13 +659,48 @@ mod tests {
             assert!(err.contains(want), "{perms}: {err}");
             assert!(!err.contains(not), "{perms}: {err}");
         }
-        // Every suggested fix is itself a pattern some column holds.
-        for perms in ["rx", "rp", "ws", "rs", "wp", "rxs", "rwp", "rxp"] {
-            let err = refused(json!({ "perms": perms }));
-            let fixed = err.rsplit("use \"").next().unwrap().trim_end_matches('"');
-            assert!(all_perms().any(|c| c.contains(fixed)), "{perms}: {err}");
-            assert!(MapsQuery::parse(&json!({ "perms": fixed }), resolve).is_ok());
+        // Every suggested fix, over every pattern of 1 to 4 valid characters that can
+        // never match, is itself a pattern some column holds, with each of the input's
+        // letters once, in the input's order.
+        let alphabet = ['r', 'w', 'x', 'p', 's', '-'];
+        let mut patterns: Vec<String> = vec![String::new()];
+        let mut suggested = 0;
+        for _ in 0..4 {
+            patterns = patterns
+                .iter()
+                .flat_map(|p| alphabet.iter().map(move |c| format!("{p}{c}")))
+                .collect();
+            for perms in &patterns {
+                let Err(e) = MapsQuery::parse(&json!({ "perms": perms }), resolve) else {
+                    continue;
+                };
+                let err = format!("{e:#}");
+                assert!(err.contains("can never match"), "{perms}: {err}");
+                // (The p/s hint names two choices, not one fix.)
+                let Some(fixed) = err
+                    .rsplit_once(": use \"")
+                    .and_then(|(_, f)| f.strip_suffix('"'))
+                    .filter(|f| !f.contains('"'))
+                else {
+                    continue;
+                };
+                suggested += 1;
+                assert!(all_perms().any(|c| c.contains(fixed)), "{perms}: {err}");
+                assert!(
+                    MapsQuery::parse(&json!({ "perms": fixed }), resolve).is_ok(),
+                    "{perms}: {err}"
+                );
+                let mut want = String::new();
+                for c in perms.chars().filter(|&c| c != '-') {
+                    if !want.contains(c) {
+                        want.push(c);
+                    }
+                }
+                let got: String = fixed.chars().filter(|&c| c != '-').collect();
+                assert_eq!(got, want, "{perms}: {err}");
+            }
         }
+        assert!(suggested > 100, "{suggested}");
     }
 
     #[test]
