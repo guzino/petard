@@ -98,11 +98,27 @@ impl DebugSession {
         let via = self.mem_pid()?;
         let tid = self.current_tid()?;
         let regs = get_user_regs(tid).map_err(|e| self.escalate_gone(e))?;
-        crate::eval::evaluate_expr(expr, &regs, |addr, len| {
+        let compiled = crate::eval::compile(expr, &regs, &mut self.symbol_lookup())?;
+        compiled.eval(&regs, |addr, len| {
             let mut buf = vec![0u8; len];
             read_proc_mem(via, addr, &mut buf)?;
             Ok(buf)
         })
+    }
+
+    /// Symbol lookup for compiling an expression (#441): names resolve in the modules
+    /// mapped now, at their live addresses. The maps are read once, at the first name.
+    pub(super) fn symbol_lookup(
+        &mut self,
+    ) -> impl FnMut(Option<&str>, &str) -> Result<Option<crate::eval::SymInfo>> + '_ {
+        let mut resolver: Option<std::result::Result<Resolver, String>> = None;
+        move |module: Option<&str>, name: &str| {
+            let r = resolver.get_or_insert_with(|| self.resolver().map_err(|e| format!("{e:#}")));
+            match r {
+                Ok(r) => r.eval_symbol(module, name),
+                Err(e) => bail!("no symbols for the target: {e}"),
+            }
+        }
     }
 }
 

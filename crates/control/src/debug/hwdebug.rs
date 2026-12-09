@@ -65,6 +65,7 @@ impl DebugSession {
                 condition: None,
                 log: false,
                 captures: None,
+                capture_exprs: None,
                 origin: None,
             },
         );

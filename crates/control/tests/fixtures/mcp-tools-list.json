@@ -345,7 +345,7 @@
             ]
           },
           "capture": {
-            "description": "action=log only: up to 4 evaluate expressions read on the hitting thread at each logged hit, e.g. [\"rdi\", \"*(u64)(rdi+8)\", \"*(u32)(rsi+16)\"]; hit_log shows them per row as captures {expr: \"0x..\"}",
+            "description": "action=log only: up to 4 evaluate expressions read on the hitting thread at each logged hit, e.g. [\"rdi\", \"*(u64)(rdi+8)\", \"*(u32)(rsi+16)\"]; symbols resolve when set, as for condition; hit_log shows them per row as captures {expr: \"0x..\"}",
             "items": {
               "type": "string"
             },
@@ -353,7 +353,7 @@
             "type": "array"
           },
           "condition": {
-            "description": "Only stop (or log) when non-zero, evaluated on the hitting thread, in the evaluate grammar: registers, numbers, + - *, *(u8|u16|u32|u64) loads, == != < <= > >= (unsigned 64-bit), && || ! (0 or 1, C precedence, short-circuit: a load right of && or || is not read when the left side decides) and parentheses, e.g. \"rdi == 3\" or \"rdi > 5 && *(u32)(rsi+16) != 0\"",
+            "description": "Only stop (or log) when non-zero, evaluated on the hitting thread, in the evaluate grammar: registers, globals by symbol name (g_flag, &g_buf, libc.so.6!environ), numbers, + - *, *(u8|u16|u32|u64) loads, == != < <= > >= (unsigned 64-bit), && || ! (0 or 1, C precedence, short-circuit: a load right of && or || is not read when the left side decides) and parentheses, e.g. \"rdi == 3\" or \"rdi > 5 && *(u32)(rsi+16) != 0 && g_flag == 1\". Compiled when set: every symbol, short-circuited sides included, is resolved then to its current address (hits look nothing up) and an unknown or unusable name is refused; a library not loaded yet cannot be named (set the condition once it is). The result lists the bound symbols in condition_symbols; an exec resolves them again in the new image, and drops the breakpoint when they no longer resolve.",
             "type": "string"
           },
           "force": {
@@ -664,7 +664,7 @@
       "name": "runtime_info"
     },
     {
-      "description": "Evaluate an expression on the current thread: $rip / regs, literals, + - *, *(u8|u16|u32|u64)ADDR loads, comparisons == != < <= > >= (unsigned 64-bit) and && || ! (results 0 or 1, C precedence, short-circuit), with parentheses. Bitwise operators, shifts, / and % are not supported.",
+      "description": "Evaluate an expression on the current thread: $rip / regs, literals, globals by ELF symbol name (name, module!name such as libc.so.6!environ, `quoted name` for names with other characters; :: and . may appear in names), + - *, *(u8|u16|u32|u64)ADDR loads, comparisons == != < <= > >= (unsigned 64-bit) and && || ! (results 0 or 1, C precedence, short-circuit), with parentheses. A data symbol of 1, 2, 4 or 8 bytes is loaded at that size (a pointer global is its pointer value: *(u32)(globalL+16) reads a field), a function is its address, &name is any symbol's address; another size is refused (use &name or type_layout). Registers win over symbols of the same name; $name is always a register. Addresses are the live ones (PIE and library load bases applied); a name several modules define (unless the main program's global, which the dynamic linker binds), a thread-local variable or a module not loaded is refused. A lone symbol returns kind symbol (its value) or symbol_addr with symbol, addr_hex, size and module; symbols lists every symbol used. Bitwise operators, shifts, / and % are not supported.",
       "inputSchema": {
         "properties": {
           "expr": {

@@ -18,7 +18,7 @@ use anyhow::{anyhow, bail, Context, Result};
 use object::{Object, ObjectSection, ObjectSegment, ObjectSymbol, SymbolKind};
 use serde_json::{json, Value};
 use std::borrow::Cow;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
 use std::io::{Read, Seek, SeekFrom};
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
@@ -153,6 +153,9 @@ pub struct ElfInfo {
     by_name: HashMap<String, Vec<usize>>,
     /// C++ names without parameters; overloads share a key.
     by_short: HashMap<String, Vec<usize>>,
+    /// Thread-local (`STT_TLS`) symbols, raw and demangled names: their value is an
+    /// offset in each thread's TLS block, not an address, so they are kept apart.
+    tls: HashSet<String>,
     /// Loaded sections as `(link-time start, size, name)`, sorted by start.
     sections: Vec<(u64, u64, String)>,
     files: Vec<String>,
@@ -188,10 +191,20 @@ impl ElfInfo {
             .max()
             .unwrap_or(0);
         let mut syms = Vec::new();
+        let mut tls = HashSet::new();
         for sym in file.symbols().chain(file.dynamic_symbols()) {
             let func = match sym.kind() {
                 SymbolKind::Text => true,
                 SymbolKind::Data => false,
+                SymbolKind::Tls => {
+                    if let Ok(raw) = sym.name() {
+                        if !raw.is_empty() && !sym.is_undefined() {
+                            tls.insert(Sym::new(raw, 0, 0, false).name);
+                            tls.insert(raw.to_string());
+                        }
+                    }
+                    continue;
+                }
                 _ => continue,
             };
             if sym.address() == 0 || sym.is_undefined() {
@@ -262,6 +275,7 @@ impl ElfInfo {
             syms,
             by_name,
             by_short,
+            tls,
             sections,
             files,
             lines,
@@ -2270,6 +2284,99 @@ impl Resolver {
             "unknown symbol `{name}`{within}; use lookup_symbol to search, pass an address, \
              or a register expression like $rsp+0x20"
         )
+    }
+
+    /// Symbol `name` (in `module`, a file name such as `libc.so.6`, when given) for the
+    /// expression evaluator (#441): its runtime address in the live mapping (the load
+    /// bias of a PIE or a library under ASLR applied), `st_size` and kind. `Ok(None)`
+    /// when no loaded module defines it. A name several modules define is refused, with
+    /// the `module!name` of each, unless the main program defines it as a global: then
+    /// the program's copy is the one the dynamic linker binds every module to
+    /// (interposition, and the copy relocation of a library variable such as `environ`
+    /// the program uses). Thread-local variables are refused (their address differs per
+    /// thread). `module!name` of a library not mapped yet is refused: a breakpoint
+    /// condition is resolved when it is set, not when the library loads later.
+    pub fn eval_symbol(
+        &self,
+        module: Option<&str>,
+        name: &str,
+    ) -> Result<Option<crate::eval::SymInfo>> {
+        if module == Some("perf-map") {
+            return Ok(Some(crate::eval::SymInfo {
+                addr: self.perf_map_start(name)?,
+                size: 0,
+                func: true,
+                module: Some(PERF_MAP_MODULE.to_string()),
+            }));
+        }
+        let modules: Vec<&Module> = self
+            .modules
+            .iter()
+            .filter(|m| module.is_none_or(|f| basename(&m.info.path) == f))
+            .collect();
+        if let (Some(module), []) = (module, &modules[..]) {
+            if let Some((path, why)) = self
+                .unloadable
+                .iter()
+                .find(|(path, _)| basename(path) == module)
+            {
+                bail!(
+                    "module {module} is mapped ({path}) but its symbols could not be loaded: {why}"
+                );
+            }
+            bail!(
+                "module {module} is not loaded; name a loaded module's file name, as \
+                 lookup_symbol lists it (a library loaded later, by dlopen, is looked up \
+                 only once it is mapped: set the condition then)"
+            );
+        }
+        let mut found: Vec<(&Module, &Sym)> = Vec::new();
+        for &m in &modules {
+            if let Some(i) = m.info.find_by_name(name, None, m.bias())? {
+                found.push((m, &m.info.syms[i]));
+            }
+        }
+        let main_global = found.iter().position(|(m, s)| m.is_main && !s.local);
+        let pick = match (found.len(), main_global) {
+            (0, _) => {
+                if let Some(m) = modules.iter().find(|m| m.info.tls.contains(name)) {
+                    bail!(
+                        "`{name}` is thread-local in {}: each thread has its own copy at a \
+                         per-thread address, which the evaluator does not compute; read it \
+                         in a thread with frame_locals, or with read_memory at the address \
+                         that thread's code uses",
+                        basename(&m.info.path)
+                    );
+                }
+                return Ok(None);
+            }
+            (1, _) => 0,
+            (_, Some(i)) if found.iter().all(|(_, s)| !s.local) => i,
+            _ => {
+                let rows: Vec<String> = found
+                    .iter()
+                    .map(|(m, s)| {
+                        format!(
+                            "{}!{name} at 0x{:x}",
+                            basename(&m.info.path),
+                            s.addr.wrapping_add(m.bias())
+                        )
+                    })
+                    .collect();
+                bail!(
+                    "`{name}` is defined in {} modules: {}; write module!name to pick one",
+                    found.len(),
+                    capped_list(&rows, ", ")
+                );
+            }
+        };
+        let (m, s) = found[pick];
+        Ok(Some(crate::eval::SymInfo {
+            addr: s.addr.wrapping_add(m.bias()),
+            size: s.size,
+            func: s.func,
+            module: Some(basename(&m.info.path).to_string()),
+        }))
     }
 
     /// `file:name` → `(Some(file), name)` when `file` is a source file in the line tables

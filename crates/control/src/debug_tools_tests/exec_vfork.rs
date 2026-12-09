@@ -410,6 +410,67 @@ async fn exec_of_the_same_binary_replants_symbol_breakpoints_and_drops_the_rest(
     assert_eq!(out["stdout"]["text"], "ticks=2\n", "{out}");
 }
 
+/// #441: a condition naming a global is compiled again when its breakpoint is planted
+/// in the image an exec loads (here at a new ASLR base), so it reads the new image's
+/// variable; one naming a library symbol, which is not mapped at the exec stop, drops
+/// its breakpoint with the reason.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn exec_recompiles_condition_symbols_in_the_new_image() {
+    let _serial = crate::tracer::TEST_SERIAL.lock().await;
+    let (state, _root) = exec_bp_state("exec-cond-symbols").await;
+    tool(
+        &state,
+        "launch",
+        json!({ "binary": "xa", "args": ["exec", "/proc/self/exe"], "aslr": true }),
+    )
+    .await;
+    // At main, libc is mapped: `libc.so.6!environ` resolves before the exec.
+    stop_at(&state, json!("main"), false).await;
+    let old_ticks = symbol_addr(&state, "ticks").await;
+    // ticks is 1 - 2 = -1 when tick(3) is called, 0 when tick(1) is.
+    let tick = tool(
+        &state,
+        "set_breakpoint",
+        json!({ "addr": "tick", "condition": "ticks + 1 == 0" }),
+    )
+    .await;
+    assert_eq!(
+        tick["condition_symbols"][0]["addr"].as_u64(),
+        Some(old_ticks),
+        "{tick}"
+    );
+    let tock = tool(
+        &state,
+        "set_breakpoint",
+        json!({ "addr": "tock", "condition": "libc.so.6!environ != 0 || rdi == 2" }),
+    )
+    .await;
+
+    let stop = cont(&state).await;
+    assert_eq!(stop["stop_reason"]["signal"], "SIGUSR1", "{stop}");
+    row_of(&stop, "breakpoints_reresolved", &tick["id"]);
+    let dropped = row_of(&stop, "breakpoints_dropped", &tock["id"]);
+    let reason = text(&dropped["reason"]);
+    assert!(
+        reason.contains(
+            "condition `libc.so.6!environ != 0 || rdi == 2` does not resolve in the new image"
+        ) && reason.contains("module libc.so.6 is not loaded"),
+        "{stop}"
+    );
+    let new_ticks = symbol_addr(&state, "ticks").await;
+    assert_ne!(new_ticks, old_ticks, "ASLR on: a new base");
+
+    let stop = cont(&state).await;
+    assert_eq!(stop["stop_reason"]["kind"], "breakpoint", "{stop}");
+    assert_eq!(stop["stop_reason"]["breakpoint_id"], tick["id"], "{stop}");
+    let regs = tool(&state, "get_regs", json!({})).await;
+    assert_eq!(regs["regs"]["rdi"], 3, "only tick(3) holds: {regs}");
+    let exit = cont_to_exit(&state).await;
+    assert_eq!(exit["stop_reason"]["kind"], "exited", "{exit}");
+    let out = tool(&state, "read_output", json!({})).await;
+    assert_eq!(out["stdout"]["text"], "ticks=2\n", "{out}");
+}
+
 /// #543: a raw-address breakpoint before an exec of another binary, at an address both
 /// images map: it is dropped, the new image's bytes there are its own, and a breakpoint
 /// set after the exec hits.

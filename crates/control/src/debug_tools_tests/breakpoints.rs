@@ -531,3 +531,223 @@ async fn conditional_breakpoint_with_logical_and_stops_only_on_matching_calls() 
     let out = tool(&state, "read_output", json!({})).await;
     assert_eq!(out["stdout"]["text"], "sum=28\n", "{out}");
 }
+
+/// `globals` and two libraries that both define `dup_counter` (#441).
+const GLOBALS_MAIN: &str = r#"#include <stdint.h>
+#include <stdio.h>
+struct holder { uint64_t a, b; uint32_t c, d; };
+struct holder g_holder = {1, 2, 3, 0x77};
+static void *globalL;
+int g_flag;
+uint16_t g_small = 0x1234;
+__thread long t_counter;
+extern char **environ;
+int get_a(void);
+int get_b(void);
+__attribute__((noinline)) uint64_t divu64(uint64_t a, uint64_t b) { return b ? a / b : 0; }
+int main(void) {
+    const uint64_t big = 0x8000000000000000ull;
+    uint64_t s = 0;
+    globalL = &g_holder;
+    s += divu64(1, 1);
+    s += divu64(big, 1);
+    s += divu64(1, big);
+    g_flag = 1;
+    s += divu64(big, big + 2);
+    t_counter = (long)s + get_a() + get_b();
+    printf("s=%llu env=%d\n", (unsigned long long)s, environ != 0);
+    return 0;
+}
+"#;
+
+/// #441: conditions and `evaluate` name globals by symbol (loaded at their ELF size,
+/// `&name` for the address, a function is its address, `module!name` for a library's)
+/// next to `&&` / `||` / `!`. Under ASLR the addresses are the live ones. Names that
+/// cannot be used (unknown, 24 bytes, thread-local, defined in two libraries, a module
+/// not loaded) are refused when the breakpoint is set, also on a short-circuited side.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn conditions_with_globals_and_logical_ops() {
+    let _serial = crate::tracer::TEST_SERIAL.lock().await;
+    let base = scratch("debug-bp-cond-globals");
+    let root = base.join("workspace").join("projects").join("p1");
+    std::fs::create_dir_all(&root).unwrap();
+    std::fs::write(root.join("globals.c"), GLOBALS_MAIN).unwrap();
+    for (lib, value) in [("a", 11), ("b", 22)] {
+        std::fs::write(
+            root.join(format!("lib{lib}.c")),
+            format!("int dup_counter = {value};\nint get_{lib}(void) {{ return dup_counter; }}\n"),
+        )
+        .unwrap();
+    }
+    let builds: [&[&str]; 3] = [
+        &["-shared", "-fPIC", "-o", "liba.so", "liba.c"],
+        &["-shared", "-fPIC", "-o", "libb.so", "libb.c"],
+        &[
+            "-o",
+            "globals",
+            "globals.c",
+            "-L.",
+            "-la",
+            "-lb",
+            "-Wl,-rpath,$ORIGIN",
+        ],
+    ];
+    for args in builds {
+        let status = std::process::Command::new("gcc")
+            .args(["-O0", "-g"])
+            .args(args)
+            .current_dir(&root)
+            .status()
+            .expect("gcc available (run in the Docker test container)");
+        assert!(status.success(), "build {args:?} failed");
+    }
+    let state = registered_state(&base, &root).await;
+    tool(
+        &state,
+        "launch",
+        json!({ "binary": "globals", "aslr": true }),
+    )
+    .await;
+    let not_loaded = refused(
+        &state,
+        "set_breakpoint",
+        json!({ "addr": "divu64", "condition": "rdi > 1 || nosuch.so!x == 1" }),
+    )
+    .await;
+    assert!(
+        not_loaded.contains("module nosuch.so is not loaded"),
+        "{not_loaded}"
+    );
+    let both = tool(
+        &state,
+        "set_breakpoint",
+        json!({
+            "addr": "divu64",
+            "condition": "rdi > 0x7fffffffffffffff && rsi > 0x7fffffffffffffff",
+        }),
+    )
+    .await;
+    let flag = tool(
+        &state,
+        "set_breakpoint",
+        json!({ "addr": "divu64", "condition": "g_flag == 1 || !(rsi > 1)" }),
+    )
+    .await;
+    assert_eq!(flag["condition"], "g_flag == 1 || !(rsi > 1)", "{flag}");
+    let bound = &flag["condition_symbols"][0];
+    assert_eq!(bound["symbol"], "g_flag", "{flag}");
+    assert_eq!(bound["module"], "globals", "{flag}");
+    assert_eq!(bound["size"], 4, "{flag}");
+    let mut stops = Vec::new();
+    loop {
+        let stop = cont(&state).await;
+        let reason = &stop["stop_reason"];
+        match text(&reason["kind"]) {
+            "breakpoint" => {
+                let regs = tool(&state, "get_regs", json!({})).await;
+                let rdi = regs["regs"]["rdi"].as_u64().unwrap();
+                if stops.is_empty() {
+                    check_globals(&state, reason["pc"].as_u64().unwrap()).await;
+                }
+                stops.push((
+                    rdi,
+                    reason["breakpoint_id"].clone(),
+                    reason["also_hit"].clone(),
+                ));
+                let either = tool(
+                    &state,
+                    "evaluate",
+                    json!({ "expr": "rdi == 0 || g_flag == 1" }),
+                )
+                .await;
+                assert_eq!(either["value"], u64::from(stops.len() == 3), "{either}");
+            }
+            "exiting" => {}
+            "exited" => {
+                assert_eq!(reason["exit_code"], 0, "{stop}");
+                break;
+            }
+            _ => panic!("unexpected stop after {stops:?}: {stop}"),
+        }
+        assert!(stops.len() <= 4, "{stops:?}");
+    }
+    let big = 0x8000_0000_0000_0000u64;
+    let want = vec![
+        (1, flag["id"].clone(), Value::Null),
+        (big, flag["id"].clone(), Value::Null),
+        (big, both["id"].clone(), json!([flag["id"]])),
+    ];
+    assert_eq!(stops, want);
+    let out = tool(&state, "read_output", json!({})).await;
+    assert_eq!(
+        out["stdout"]["text"], "s=9223372036854775809 env=1\n",
+        "{out}"
+    );
+}
+
+/// `evaluate` with globals at the first `divu64(1, 1)` stop (`pc`), libraries loaded.
+async fn check_globals(state: &Arc<Mutex<AppState>>, pc: u64) {
+    let value = |v: &Value| v["value"].as_u64().unwrap_or_else(|| panic!("{v}"));
+    let holder = tool(state, "evaluate", json!({ "expr": "&g_holder" })).await;
+    assert_eq!(holder["kind"], "symbol_addr", "{holder}");
+    let global = tool(state, "evaluate", json!({ "expr": "globalL" })).await;
+    assert_eq!(global["kind"], "symbol", "{global}");
+    assert_eq!(global["size"], 8, "{global}");
+    // The program's own pointer: the symbol address is the live (ASLR) one.
+    assert_eq!(value(&global), value(&holder), "{global} {holder}");
+    let addr = tool(state, "evaluate", json!({ "expr": "&globalL" })).await;
+    assert_eq!(addr["kind"], "symbol_addr", "{addr}");
+    assert_eq!(value(&addr), symbol_addr(state, "globalL").await, "{addr}");
+    assert_eq!(addr["addr_hex"], global["addr_hex"], "{addr} {global}");
+    for (expr, want) in [
+        ("*(u32)(globalL+16)", 3),
+        ("*(u32)(globalL + 20) == 0x77", 1),
+        ("g_small", 0x1234),
+        ("g_flag", 0),
+        ("liba.so!dup_counter", 11),
+        ("libb.so!dup_counter", 22),
+        ("!(rdi == 0) || g_flag == 1", 1),
+        ("rdi == 0 || g_flag == 1", 0),
+        ("rdi == 1 && g_flag == 0 && *(u32)(globalL+16) == 3", 1),
+        ("environ != 0", 1),
+        ("divu64", pc),
+        ("&divu64", pc),
+    ] {
+        let got = tool(state, "evaluate", json!({ "expr": expr })).await;
+        assert_eq!(value(&got), want, "{expr}: {got}");
+    }
+    let skipped = tool(
+        state,
+        "evaluate",
+        json!({ "expr": "g_flag == 1 && *(u64)0 == 0" }),
+    )
+    .await;
+    assert_eq!(
+        (value(&skipped), skipped["derefs"].as_u64()),
+        (0, Some(1)),
+        "{skipped}"
+    );
+    let libc = tool(state, "evaluate", json!({ "expr": "&libc.so.6!environ" })).await;
+    assert_eq!(libc["module"], "libc.so.6", "{libc}");
+    for (expr, want) in [
+        ("nosuch", "unknown register or symbol `nosuch`"),
+        ("g_holder", "`g_holder` is 24 bytes"),
+        ("t_counter", "thread-local"),
+        ("dup_counter", "defined in 2 modules"),
+        ("dup_counter", "liba.so!dup_counter at 0x"),
+        ("dup_counter", "libb.so!dup_counter at 0x"),
+    ] {
+        let err = refused(state, "evaluate", json!({ "expr": expr })).await;
+        assert!(err.contains(want), "{expr}: {err}");
+    }
+    // Resolution errors on a short-circuited side are still refused when set.
+    for cond in ["rdi == 0 && nosuch == 1", "rdi == 1 || dup_counter == 1"] {
+        let err = refused(
+            state,
+            "set_breakpoint",
+            json!({ "addr": "divu64", "condition": cond }),
+        )
+        .await;
+        assert!(err.contains(&format!("condition `{cond}`")), "{err}");
+    }
+}

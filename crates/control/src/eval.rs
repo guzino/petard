@@ -1,8 +1,14 @@
 // Copyright 2026 Guzino (https://github.com/guzino)
 // SPDX-License-Identifier: Apache-2.0
 
-//! Phase 4 higher-level evaluate: registers, arithmetic, comparisons, logical operators
-//! and memory dereferences.
+//! Phase 4 higher-level evaluate: registers, globals by symbol name, arithmetic,
+//! comparisons, logical operators and memory dereferences.
+//!
+//! An expression is compiled once ([`compile`]): parsed, its registers named and its
+//! symbols resolved to addresses. The compiled form ([`CompiledExpr`]) is then evaluated
+//! against registers and a memory reader, as often as needed, without looking anything
+//! up again: a breakpoint condition is compiled when it is planted and only evaluated at
+//! each hit.
 
 use anyhow::{anyhow, bail, Result};
 use serde_json::{json, Value};
@@ -42,86 +48,268 @@ pub fn normalize_expr(raw: &str) -> Result<String> {
 pub const MAX_DEREFS: usize = 32;
 const MAX_DEPTH: usize = 32;
 
-/// Evaluate a small expression against current regs and a memory reader.
+/// What a symbol name resolves to, from the ELF symbol tables of the live modules.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SymInfo {
+    /// Runtime address: the link-time address plus the module's load bias.
+    pub addr: u64,
+    /// `st_size`: the width a data symbol is loaded at.
+    pub size: u64,
+    /// A function (or PLT stub, perf map entry): its value is its address.
+    pub func: bool,
+    /// File name of the module defining it (`libc.so.6`), for the result.
+    pub module: Option<String>,
+}
+
+/// Looks up a symbol for an expression: `(module, name)` from `name` or `module!name`.
+/// `Ok(None)` when nothing defines it; an error when the name cannot be used (ambiguous
+/// across modules, thread-local, module not loaded).
+pub type Lookup<'a> = &'a mut dyn FnMut(Option<&str>, &str) -> Result<Option<SymInfo>>;
+
+/// A [`Lookup`] that knows no symbols.
+pub fn no_symbols(_module: Option<&str>, _name: &str) -> Result<Option<SymInfo>> {
+    Ok(None)
+}
+
+/// Evaluate a small expression against current regs, symbols and a memory reader:
+/// [`compile`] then [`CompiledExpr::eval`].
 ///
 /// Grammar (C precedence and left associativity, wrapping u64 arithmetic,
 /// little-endian loads), loosest first:
 /// - `a || b`, then `a && b`: logical, 0 or 1, short-circuit (the right side is
-///   parsed but not evaluated, so its loads are not read, when the left decides)
+///   compiled but not evaluated, so its loads are not read, when the left decides)
 /// - `a == b`, `a != b`, then `a < b`, `a <= b`, `a > b`, `a >= b`: 0 or 1, unsigned
 ///   64-bit compare (`-1 > 0` is 1, as for `u64` in C)
 /// - `a + b`, `a - b`, then `a * b`
-/// - unary `!a` (1 when `a` is 0, else 0), `-a`, `*a`, parentheses
+/// - unary `!a` (1 when `a` is 0, else 0), `-a`, `*a`, `&symbol`, parentheses
 /// - registers `$rip` / `rip` (case-insensitive), integers `42` / `0x401000`
+/// - symbols `name`, `module!name`, `` `quoted name` ``: a data symbol of 1, 2, 4 or 8
+///   bytes is loaded at that width (C semantics: a pointer global's value is the
+///   pointer), a function is its address; `&name` is any symbol's address
 /// - `*expr` loads a u64; `*(u8|u16|u32|u64|ptr)expr` and `*(u32*)expr` pick the width
 ///
-/// As in C, `!` binds tighter than comparisons: `!rdi == 0` is `(!rdi) == 0`. A
-/// dereference binds tighter than `+`/`-`: `*(u64)$rbp-8` is `(*(u64)$rbp) - 8`; write
-/// `*(u64)($rbp-8)` to load from `rbp - 8`. At most [`MAX_DEREFS`] loads (counted as
-/// written, skipped ones included) and [`MAX_EXPR_LEN`] bytes, whitespace not
-/// counted, per expression; the raw text is capped at [`MAX_EXPR_RAW_LEN`] and parsed
-/// and echoed (`expr`) in its [`normalize_expr`] form. Bitwise
-/// `& | ^ ~`, shifts, `/`, `%` and `&symbol` are not supported and are named as such.
+/// Registers win over symbols of the same name; `$name` is always a register and a
+/// backticked name always a symbol. As in C, `!` binds tighter than comparisons:
+/// `!rdi == 0` is `(!rdi) == 0`. A dereference binds tighter than `+`/`-`:
+/// `*(u64)$rbp-8` is `(*(u64)$rbp) - 8`; write `*(u64)($rbp-8)` to load from
+/// `rbp - 8`. At most [`MAX_DEREFS`] loads (counted as written, skipped ones and
+/// symbol loads included) and [`MAX_EXPR_LEN`] bytes, whitespace not counted, per
+/// expression; the raw text is capped at [`MAX_EXPR_RAW_LEN`] and parsed and echoed
+/// (`expr`) in its [`normalize_expr`] form. Bitwise `& | ^ ~`, shifts, `/` and `%` are
+/// not supported and are named as such.
 pub fn evaluate_expr(
     expr: &str,
     regs: &Value,
+    lookup: Lookup<'_>,
     read_mem: impl FnMut(u64, usize) -> Result<Vec<u8>>,
 ) -> Result<Value> {
-    let expr = normalize_expr(expr)?;
-    let expr = expr.as_str();
-    if expr.is_empty() {
+    compile(expr, regs, lookup)?.eval(regs, read_mem)
+}
+
+/// Breakpoint condition: an [`evaluate_expr`] expression, true when non-zero. It takes
+/// the full grammar: comparisons (`== != < <= > >=`, unsigned u64), `&&`, `||`, `!`,
+/// parentheses, arithmetic, symbols and `*(u32)` loads, e.g. `rdi > 5 && *(u8)rsi == 0`,
+/// where the load is not read on calls with `rdi <= 5`. Breakpoints compile theirs once
+/// and call [`CompiledExpr::holds`] at each hit.
+#[cfg(test)]
+pub fn eval_condition(
+    cond: &str,
+    regs: &Value,
+    lookup: Lookup<'_>,
+    read_mem: impl FnMut(u64, usize) -> Result<Vec<u8>>,
+) -> Result<bool> {
+    compile(cond, regs, lookup)?.holds(regs, read_mem)
+}
+
+/// Parse `expr` (in its [`normalize_expr`] form), name its registers from the keys of
+/// `regs` and resolve every symbol it names through `lookup`, short-circuited sides
+/// included: a name that does not resolve is an error now, not at evaluation.
+pub fn compile(expr: &str, regs: &Value, lookup: Lookup<'_>) -> Result<CompiledExpr> {
+    let text = normalize_expr(expr)?;
+    if text.is_empty() {
         bail!("expression required");
     }
-    if expr.bytes().filter(|c| !c.is_ascii_whitespace()).count() > MAX_EXPR_LEN {
+    if text.bytes().filter(|c| !c.is_ascii_whitespace()).count() > MAX_EXPR_LEN {
         bail!("expression longer than {MAX_EXPR_LEN} bytes");
     }
     let mut p = Parser {
-        s: expr.as_bytes(),
+        s: text.as_bytes(),
         i: 0,
         regs,
-        read_mem,
+        lookup,
+        syms: Vec::new(),
         loads: 0,
-        derefs: 0,
         depth: 0,
-        skip: 0,
         last_op: None,
     };
-    let v = p.or()?;
+    let root = p.or()?;
     p.ws();
     if p.i < p.s.len() {
         p.unsupported()?;
-        bail!("unexpected `{}` at offset {}", &expr[p.i..], p.i);
+        bail!("unexpected `{}` at offset {}", &text[p.i..], p.i);
     }
-    Ok(match v.origin {
-        Origin::Atom => json!({
-            "expr": expr,
-            "kind": "atom",
-            "value": v.v,
-            "value_hex": format!("0x{:x}", v.v),
-        }),
-        Origin::Deref { addr, width } => json!({
-            "expr": expr,
-            "kind": format!("deref_u{}", width * 8),
-            "addr": addr,
-            "addr_hex": format!("0x{addr:x}"),
-            "value": v.v,
-            "value_hex": format!("0x{:x}", v.v),
-            "derefs": p.derefs,
-        }),
-        Origin::Compound => json!({
-            "expr": expr,
-            "kind": "expr",
-            "value": v.v,
-            "value_hex": format!("0x{:x}", v.v),
-            "derefs": p.derefs,
-        }),
-    })
+    let syms = p.syms;
+    Ok(CompiledExpr { text, root, syms })
+}
+
+/// An expression with its registers named and its symbols bound to addresses: evaluated
+/// without any lookup. Addresses are those of the modules mapped when it was compiled;
+/// compile it again after an exec, or once a library it names is loaded again.
+#[derive(Debug, Clone)]
+pub struct CompiledExpr {
+    text: String,
+    root: Node,
+    syms: Vec<Bound>,
+}
+
+/// A symbol named in an expression, as written, and what it resolved to.
+#[derive(Debug, Clone)]
+struct Bound {
+    written: String,
+    info: SymInfo,
+}
+
+#[derive(Debug, Clone, Copy)]
+enum BinOp {
+    Add,
+    Sub,
+    Mul,
+    Eq,
+    Ne,
+    Lt,
+    Le,
+    Gt,
+    Ge,
+}
+
+#[derive(Debug, Clone)]
+enum Node {
+    Int(u64),
+    /// The key of the register in the register object.
+    Reg(String),
+    /// `&sym` or a function symbol: the address of `syms[i]`.
+    Addr(usize),
+    /// A data symbol: `width` bytes at the address of `syms[i]`.
+    SymLoad(usize, usize),
+    Load(usize, Box<Node>),
+    Neg(Box<Node>),
+    Not(Box<Node>),
+    /// One precedence level of left-associative binary operators.
+    Bin(Box<Node>, Vec<(BinOp, Node)>),
+    /// `a && b && ...` (`and`) or `a || b || ...`: 0 or 1, short-circuit.
+    Logic(bool, Vec<Node>),
+}
+
+impl CompiledExpr {
+    /// The normalized text, as parsed, stored and echoed.
+    pub fn text(&self) -> &str {
+        &self.text
+    }
+
+    /// Evaluate against `regs` and `read_mem`: `{expr, kind, value, value_hex, ...}`.
+    pub fn eval(
+        &self,
+        regs: &Value,
+        read_mem: impl FnMut(u64, usize) -> Result<Vec<u8>>,
+    ) -> Result<Value> {
+        let mut ev = Eval {
+            regs,
+            read_mem,
+            syms: &self.syms,
+            derefs: 0,
+        };
+        let v = ev.eval(&self.root)?;
+        let expr = self.text.as_str();
+        let mut out = match v.origin {
+            Origin::Atom => json!({ "expr": expr, "kind": "atom" }),
+            Origin::Deref { addr, width } => json!({
+                "expr": expr,
+                "kind": format!("deref_u{}", width * 8),
+                "addr": addr,
+                "addr_hex": format!("0x{addr:x}"),
+            }),
+            Origin::Symbol { sym, loaded } => {
+                let b = &self.syms[sym];
+                let mut o = json!({
+                    "expr": expr,
+                    "kind": if loaded { "symbol" } else { "symbol_addr" },
+                    "symbol": b.written,
+                    "addr": b.info.addr,
+                    "addr_hex": format!("0x{:x}", b.info.addr),
+                    "size": b.info.size,
+                });
+                if let Some(m) = &b.info.module {
+                    o["module"] = json!(m);
+                }
+                o
+            }
+            Origin::Compound => json!({ "expr": expr, "kind": "expr" }),
+        };
+        out["value"] = json!(v.v);
+        out["value_hex"] = json!(format!("0x{:x}", v.v));
+        if !matches!(v.origin, Origin::Atom) {
+            out["derefs"] = json!(ev.derefs);
+        }
+        if let Some(syms) = self.symbols_json() {
+            out["symbols"] = syms;
+        }
+        Ok(out)
+    }
+
+    /// `[{symbol, kind, addr, addr_hex, size, module}]`: each symbol it names (as
+    /// written) and what it was bound to, or `None` when it names none.
+    pub fn symbols_json(&self) -> Option<Value> {
+        if self.syms.is_empty() {
+            return None;
+        }
+        let rows = self
+            .syms
+            .iter()
+            .map(|b| {
+                let mut o = json!({
+                    "symbol": b.written,
+                    "kind": if b.info.func { "function" } else { "data" },
+                    "addr": b.info.addr,
+                    "addr_hex": format!("0x{:x}", b.info.addr),
+                    "size": b.info.size,
+                });
+                if let Some(m) = &b.info.module {
+                    o["module"] = json!(m);
+                }
+                o
+            })
+            .collect();
+        Some(rows)
+    }
+
+    /// As a condition: whether it is non-zero.
+    pub fn holds(
+        &self,
+        regs: &Value,
+        read_mem: impl FnMut(u64, usize) -> Result<Vec<u8>>,
+    ) -> Result<bool> {
+        let mut ev = Eval {
+            regs,
+            read_mem,
+            syms: &self.syms,
+            derefs: 0,
+        };
+        Ok(ev.eval(&self.root)?.v != 0)
+    }
 }
 
 #[derive(Clone, Copy)]
 enum Origin {
     Atom,
-    Deref { addr: u64, width: usize },
+    Deref {
+        addr: u64,
+        width: usize,
+    },
+    /// A lone symbol: its value (`loaded`) or its address.
+    Symbol {
+        sym: usize,
+        loaded: bool,
+    },
     Compound,
 }
 
@@ -144,23 +332,128 @@ impl Val {
     }
 }
 
-struct Parser<'a, F> {
+struct Eval<'a, F> {
+    regs: &'a Value,
+    read_mem: F,
+    syms: &'a [Bound],
+    /// Loads actually read.
+    derefs: usize,
+}
+
+impl<F: FnMut(u64, usize) -> Result<Vec<u8>>> Eval<'_, F> {
+    fn eval(&mut self, n: &Node) -> Result<Val> {
+        Ok(match n {
+            Node::Int(v) => Val {
+                v: *v,
+                origin: Origin::Atom,
+            },
+            Node::Reg(name) => Val {
+                v: reg(self.regs, name).ok_or_else(|| anyhow!("no register `{name}`"))?,
+                origin: Origin::Atom,
+            },
+            Node::Addr(i) => Val {
+                v: self.syms[*i].info.addr,
+                origin: Origin::Symbol {
+                    sym: *i,
+                    loaded: false,
+                },
+            },
+            Node::SymLoad(i, width) => {
+                let v = self.load(self.syms[*i].info.addr, *width)?;
+                Val {
+                    v,
+                    origin: Origin::Symbol {
+                        sym: *i,
+                        loaded: true,
+                    },
+                }
+            }
+            Node::Load(width, addr) => {
+                let addr = self.eval(addr)?.v;
+                Val {
+                    v: self.load(addr, *width)?,
+                    origin: Origin::Deref {
+                        addr,
+                        width: *width,
+                    },
+                }
+            }
+            Node::Neg(a) => Val::compound(self.eval(a)?.v.wrapping_neg()),
+            Node::Not(a) => Val::truth(self.eval(a)?.v == 0),
+            Node::Bin(first, rest) => {
+                let mut acc = self.eval(first)?.v;
+                for (op, n) in rest {
+                    let r = self.eval(n)?.v;
+                    acc = match op {
+                        BinOp::Add => acc.wrapping_add(r),
+                        BinOp::Sub => acc.wrapping_sub(r),
+                        BinOp::Mul => acc.wrapping_mul(r),
+                        // Unsigned 64-bit, like the arithmetic.
+                        BinOp::Eq => u64::from(acc == r),
+                        BinOp::Ne => u64::from(acc != r),
+                        BinOp::Lt => u64::from(acc < r),
+                        BinOp::Le => u64::from(acc <= r),
+                        BinOp::Gt => u64::from(acc > r),
+                        BinOp::Ge => u64::from(acc >= r),
+                    };
+                }
+                Val::compound(acc)
+            }
+            Node::Logic(and, items) => {
+                // Short-circuit: the sides after the deciding one are never evaluated,
+                // so their loads are not read.
+                let mut acc = *and;
+                for n in items {
+                    if self.eval(n)?.v != 0 {
+                        if !*and {
+                            acc = true;
+                            break;
+                        }
+                    } else if *and {
+                        acc = false;
+                        break;
+                    }
+                }
+                Val::truth(acc)
+            }
+        })
+    }
+
+    fn load(&mut self, addr: u64, width: usize) -> Result<u64> {
+        self.derefs += 1;
+        let bytes = (self.read_mem)(addr, width)?;
+        if bytes.len() < width {
+            bail!("short read at 0x{addr:x}");
+        }
+        let mut arr = [0u8; 8];
+        arr[..width].copy_from_slice(&bytes[..width]);
+        Ok(u64::from_le_bytes(arr))
+    }
+}
+
+struct Parser<'a, 'l> {
     s: &'a [u8],
     i: usize,
     regs: &'a Value,
-    read_mem: F,
+    lookup: Lookup<'l>,
+    syms: Vec<Bound>,
     /// Loads written in the expression, skipped ones included (the [`MAX_DEREFS`] cap).
     loads: usize,
-    /// Loads actually read.
-    derefs: usize,
     depth: usize,
-    /// Non-zero inside the right side of a short-circuited `&&` / `||`: parse only.
-    skip: usize,
     /// The last binary or unary operator consumed, for "expected ... after `&&`".
     last_op: Option<&'static str>,
 }
 
-impl<F: FnMut(u64, usize) -> Result<Vec<u8>>> Parser<'_, F> {
+/// A character that starts an identifier (a register or a symbol).
+fn ident_start(c: u8) -> bool {
+    c.is_ascii_alphabetic() || c == b'_'
+}
+
+fn ident_char(c: u8) -> bool {
+    c.is_ascii_alphanumeric() || c == b'_'
+}
+
+impl Parser<'_, '_> {
     fn ws(&mut self) {
         while self.s.get(self.i).is_some_and(u8::is_ascii_whitespace) {
             self.i += 1;
@@ -231,112 +524,99 @@ impl<F: FnMut(u64, usize) -> Result<Vec<u8>>> Parser<'_, F> {
         bail!("{msg} at offset {at}")
     }
 
-    fn or(&mut self) -> Result<Val> {
+    fn or(&mut self) -> Result<Node> {
         self.enter()?;
-        let mut acc = self.and()?;
+        let mut items = vec![self.and()?];
         while self.op("||", &[]) {
-            let decided = acc.v != 0;
-            self.skip += usize::from(decided);
-            let r = self.and();
-            self.skip -= usize::from(decided);
-            let r = r?;
-            acc = Val::truth(decided || r.v != 0);
+            items.push(self.and()?);
         }
         self.depth -= 1;
-        Ok(acc)
+        Ok(logic(false, items))
     }
 
-    fn and(&mut self) -> Result<Val> {
-        let mut acc = self.equality()?;
+    fn and(&mut self) -> Result<Node> {
+        let mut items = vec![self.equality()?];
         while self.op("&&", &[]) {
-            let decided = acc.v == 0;
-            self.skip += usize::from(decided);
-            let r = self.equality();
-            self.skip -= usize::from(decided);
-            let r = r?;
-            acc = Val::truth(!decided && r.v != 0);
+            items.push(self.equality()?);
         }
-        Ok(acc)
+        Ok(logic(true, items))
     }
 
-    fn equality(&mut self) -> Result<Val> {
-        let mut acc = self.relational()?;
+    fn equality(&mut self) -> Result<Node> {
+        let first = self.relational()?;
+        let mut rest = Vec::new();
         loop {
-            let eq = if self.op("==", &[]) {
-                true
+            let op = if self.op("==", &[]) {
+                BinOp::Eq
             } else if self.op("!=", &[]) {
-                false
+                BinOp::Ne
             } else {
                 break;
             };
-            let r = self.relational()?;
-            acc = Val::truth((acc.v == r.v) == eq);
+            rest.push((op, self.relational()?));
         }
-        Ok(acc)
+        Ok(bin(first, rest))
     }
 
-    fn relational(&mut self) -> Result<Val> {
-        let mut acc = self.sum()?;
+    fn relational(&mut self) -> Result<Node> {
+        let first = self.sum()?;
+        let mut rest = Vec::new();
         loop {
             // Two-character operators first; `<` and `>` never take half of `<<`/`>>`.
             let op = if self.op("<=", &[]) {
-                "<="
+                BinOp::Le
             } else if self.op(">=", &[]) {
-                ">="
+                BinOp::Ge
             } else if self.op("<", b"<") {
-                "<"
+                BinOp::Lt
             } else if self.op(">", b">") {
-                ">"
+                BinOp::Gt
             } else {
                 break;
             };
-            let r = self.sum()?;
-            // Unsigned 64-bit, like the arithmetic.
-            acc = Val::truth(match op {
-                "<=" => acc.v <= r.v,
-                ">=" => acc.v >= r.v,
-                "<" => acc.v < r.v,
-                _ => acc.v > r.v,
-            });
+            rest.push((op, self.sum()?));
         }
-        Ok(acc)
+        Ok(bin(first, rest))
     }
 
-    fn sum(&mut self) -> Result<Val> {
-        let mut acc = self.product()?;
+    fn sum(&mut self) -> Result<Node> {
+        let first = self.product()?;
+        let mut rest = Vec::new();
         loop {
-            if self.op("+", &[]) {
-                let r = self.product()?;
-                acc = Val::compound(acc.v.wrapping_add(r.v));
+            let op = if self.op("+", &[]) {
+                BinOp::Add
             } else if self.op("-", &[]) {
-                let r = self.product()?;
-                acc = Val::compound(acc.v.wrapping_sub(r.v));
+                BinOp::Sub
             } else {
                 break;
-            }
+            };
+            rest.push((op, self.product()?));
         }
-        Ok(acc)
+        Ok(bin(first, rest))
     }
 
-    fn product(&mut self) -> Result<Val> {
-        let mut acc = self.unary()?;
+    fn product(&mut self) -> Result<Node> {
+        let first = self.unary()?;
+        let mut rest = Vec::new();
         while self.op("*", &[]) {
-            let r = self.unary()?;
-            acc = Val::compound(acc.v.wrapping_mul(r.v));
+            rest.push((BinOp::Mul, self.unary()?));
         }
-        Ok(acc)
+        Ok(bin(first, rest))
     }
 
-    fn unary(&mut self) -> Result<Val> {
+    fn unary(&mut self) -> Result<Node> {
         self.enter()?;
         let out = if self.op("*", &[]) {
             let width = self.cast()?.unwrap_or(8);
-            let addr = self.unary()?.v;
-            self.load(addr, width)?
+            let addr = self.unary()?;
+            self.count_load()?;
+            Node::Load(width, Box::new(addr))
         } else if self.op("-", &[]) {
-            Val::compound(self.unary()?.v.wrapping_neg())
+            Node::Neg(Box::new(self.unary()?))
         } else if self.op("!", b"=") {
-            Val::truth(self.unary()?.v == 0)
+            Node::Not(Box::new(self.unary()?))
+        } else if self.op("&", b"&") {
+            self.address_of()?
         } else if self.eat(b'(') {
             self.last_op = Some("(");
             let v = self.or()?;
@@ -350,6 +630,27 @@ impl<F: FnMut(u64, usize) -> Result<Vec<u8>>> Parser<'_, F> {
         };
         self.depth -= 1;
         Ok(out)
+    }
+
+    /// `&name` (after the `&`): the address of a symbol, whatever its kind or size.
+    fn address_of(&mut self) -> Result<Node> {
+        self.ws();
+        let start = self.i;
+        let c = self.s.get(start).copied();
+        if !c.is_some_and(|c| ident_start(c) || c == b'`') {
+            bail!("address-of `&` takes a symbol name (`&name`, `&module!name`) at offset {start}");
+        }
+        let (module, name, quoted) = self.symbol_name()?;
+        let written = std::str::from_utf8(&self.s[start..self.i]).unwrap_or("");
+        if module.is_none() && !quoted && reg_key(self.regs, &name).is_some() {
+            bail!(
+                "`&{written}`: `{written}` is a register, and `&` takes a symbol name; \
+                 write `&`{written}`` for a symbol of that name"
+            );
+        }
+        let written = written.to_string();
+        let i = self.bind(module.as_deref(), &name, &written)?;
+        Ok(Node::Addr(i))
     }
 
     /// `(u8|u16|u32|u64|ptr[*])` right after `*`, or `None` when it is a plain parenthesis.
@@ -381,77 +682,181 @@ impl<F: FnMut(u64, usize) -> Result<Vec<u8>>> Parser<'_, F> {
         Ok(None)
     }
 
-    fn load(&mut self, addr: u64, width: usize) -> Result<Val> {
+    fn count_load(&mut self) -> Result<()> {
         self.loads += 1;
         if self.loads > MAX_DEREFS {
             bail!("more than {MAX_DEREFS} dereferences");
         }
-        if self.skip > 0 {
-            // Short-circuited: the load is never read.
-            return Ok(Val::compound(0));
-        }
-        self.derefs += 1;
-        let bytes = (self.read_mem)(addr, width)?;
-        if bytes.len() < width {
-            bail!("short read at 0x{addr:x}");
-        }
-        let mut arr = [0u8; 8];
-        arr[..width].copy_from_slice(&bytes[..width]);
-        Ok(Val {
-            v: u64::from_le_bytes(arr),
-            origin: Origin::Deref { addr, width },
-        })
+        Ok(())
     }
 
-    fn atom(&mut self) -> Result<Val> {
-        self.ws();
-        let dollar = self.s.get(self.i) == Some(&b'$');
-        if dollar {
-            self.i += 1;
-        }
+    /// One part of a symbol name: `` `anything but a backtick` `` or an identifier,
+    /// which may hold `::` (C++, Rust) and `.` (Go `runtime.allgs`, `name.isra.0`).
+    /// Returns the name and whether it was quoted.
+    fn name_part(&mut self) -> Result<(String, bool)> {
         let start = self.i;
-        while self
-            .s
-            .get(self.i)
-            .is_some_and(|c| c.is_ascii_alphanumeric() || *c == b'_')
-        {
+        if self.s.get(start) == Some(&b'`') {
+            let body = start + 1;
+            let Some(len) = self.s[body..].iter().position(|&c| c == b'`') else {
+                bail!("unterminated backtick name at offset {start}");
+            };
+            if len == 0 {
+                bail!("empty backtick name at offset {start}");
+            }
+            self.i = body + len + 1;
+            let name = std::str::from_utf8(&self.s[body..body + len])
+                .map_err(|_| anyhow!("backtick name at offset {start} is not UTF-8"))?;
+            return Ok((name.to_string(), true));
+        }
+        while let Some(&c) = self.s.get(self.i) {
+            let next = self.s.get(self.i + 1).copied();
+            if ident_char(c) || (c == b'.' && next.is_some_and(|n| ident_char(n) || n == b'.')) {
+                self.i += 1;
+            } else if c == b':' && next == Some(b':') {
+                if !self.s.get(self.i + 2).is_some_and(|&n| ident_start(n)) {
+                    break;
+                }
+                self.i += 2;
+            } else {
+                break;
+            }
+        }
+        let name = std::str::from_utf8(&self.s[start..self.i]).unwrap_or("");
+        Ok((name.to_string(), false))
+    }
+
+    /// `name`, `module!name`, either part backticked: `(module, name, quoted)`.
+    /// `!` is a module separator only right after a name and before another one (not
+    /// `!=`), where the C grammar has no `!`.
+    fn symbol_name(&mut self) -> Result<(Option<String>, String, bool)> {
+        let (first, quoted) = self.name_part()?;
+        let next = self.s.get(self.i + 1).copied();
+        if self.s.get(self.i) == Some(&b'!') && next.is_some_and(|c| ident_start(c) || c == b'`') {
             self.i += 1;
+            let (name, quoted) = self.name_part()?;
+            return Ok((Some(first), name, quoted));
         }
-        let tok = std::str::from_utf8(&self.s[start..self.i]).unwrap_or("");
-        if tok.is_empty() {
-            match self.s.get(start) {
-                Some(b'&') => bail!("address-of `&` is not supported at offset {start}"),
-                Some(b'~') => bail!("bitwise `~` is not supported at offset {start}"),
-                _ => {}
-            }
-            let after = self
-                .last_op
-                .map(|op| format!(" after `{op}`"))
-                .unwrap_or_default();
-            if start >= self.s.len() {
-                bail!("expected a register or integer{after} at end of expression");
-            }
-            bail!("expected a register or integer{after} at offset {start}");
+        Ok((None, first, quoted))
+    }
+
+    /// Resolve `module!name` (written as `written`) once per expression: its index in
+    /// `syms`.
+    fn bind(&mut self, module: Option<&str>, name: &str, written: &str) -> Result<usize> {
+        if let Some(i) = self.syms.iter().position(|b| b.written == written) {
+            return Ok(i);
         }
-        let v = if tok.as_bytes()[0].is_ascii_digit() && !dollar {
-            parse_int(tok)?
-        } else {
-            reg(self.regs, tok).ok_or_else(|| anyhow!("unknown register `{tok}`"))?
-        };
-        Ok(Val {
-            v,
-            origin: Origin::Atom,
-        })
+        let info = (self.lookup)(module, name)
+            .map_err(|e| anyhow!("symbol `{written}`: {e:#}"))?
+            .ok_or_else(|| match module {
+                Some(_) => anyhow!("unknown symbol `{written}`"),
+                None => anyhow!("unknown register or symbol `{written}`"),
+            })?;
+        self.syms.push(Bound {
+            written: written.to_string(),
+            info,
+        });
+        Ok(self.syms.len() - 1)
+    }
+
+    fn atom(&mut self) -> Result<Node> {
+        self.ws();
+        let start = self.i;
+        let first = self.s.get(start).copied();
+        if first == Some(b'$') {
+            // `$name` is always a register.
+            self.i += 1;
+            while self.s.get(self.i).copied().is_some_and(ident_char) {
+                self.i += 1;
+            }
+            let tok = std::str::from_utf8(&self.s[start + 1..self.i]).unwrap_or("");
+            if tok.is_empty() {
+                bail!("expected a register name after `$` at offset {start}");
+            }
+            let key = reg_key(self.regs, tok).ok_or_else(|| anyhow!("unknown register `{tok}`"))?;
+            return Ok(Node::Reg(key));
+        }
+        if first.is_some_and(|c| c.is_ascii_digit()) {
+            while self.s.get(self.i).copied().is_some_and(ident_char) {
+                self.i += 1;
+            }
+            let tok = std::str::from_utf8(&self.s[start..self.i]).unwrap_or("");
+            return Ok(Node::Int(parse_int(tok)?));
+        }
+        if first.is_some_and(|c| ident_start(c) || c == b'`') {
+            let (module, name, quoted) = self.symbol_name()?;
+            if module.is_none() && !quoted {
+                // Registers win over symbols of the same name.
+                if let Some(key) = reg_key(self.regs, &name) {
+                    return Ok(Node::Reg(key));
+                }
+            }
+            let written = std::str::from_utf8(&self.s[start..self.i])
+                .unwrap_or("")
+                .to_string();
+            let i = self.bind(module.as_deref(), &name, &written)?;
+            let info = &self.syms[i].info;
+            if info.func {
+                return Ok(Node::Addr(i));
+            }
+            return match info.size {
+                1 | 2 | 4 | 8 => {
+                    let width = info.size as usize;
+                    self.count_load()?;
+                    Ok(Node::SymLoad(i, width))
+                }
+                0 => bail!(
+                    "`{written}` has no size in the symbol table, so it cannot be loaded; \
+                     use `&{written}` for its address"
+                ),
+                n => bail!(
+                    "`{written}` is {n} bytes, not a 1, 2, 4 or 8-byte value; use \
+                     `&{written}` for its address, or type_layout to read its fields"
+                ),
+            };
+        }
+        if first == Some(b'~') {
+            bail!("bitwise `~` is not supported at offset {start}");
+        }
+        let after = self
+            .last_op
+            .map(|op| format!(" after `{op}`"))
+            .unwrap_or_default();
+        if start >= self.s.len() {
+            bail!("expected a register, symbol or integer{after} at end of expression");
+        }
+        bail!("expected a register, symbol or integer{after} at offset {start}");
     }
 }
 
-fn reg(regs: &Value, name: &str) -> Option<u64> {
+fn logic(and: bool, mut items: Vec<Node>) -> Node {
+    if items.len() == 1 {
+        items.remove(0)
+    } else {
+        Node::Logic(and, items)
+    }
+}
+
+fn bin(first: Node, rest: Vec<(BinOp, Node)>) -> Node {
+    if rest.is_empty() {
+        first
+    } else {
+        Node::Bin(Box::new(first), rest)
+    }
+}
+
+/// The key of register `name` in `regs`: exact, else case-insensitive.
+fn reg_key(regs: &Value, name: &str) -> Option<String> {
     let obj = regs.as_object()?;
-    obj.get(name).and_then(Value::as_u64).or_else(|| {
-        obj.iter()
-            .find(|(k, _)| k.eq_ignore_ascii_case(name))
-            .and_then(|(_, v)| v.as_u64())
-    })
+    if obj.get(name).is_some_and(Value::is_u64) {
+        return Some(name.to_string());
+    }
+    obj.iter()
+        .find(|(k, v)| k.eq_ignore_ascii_case(name) && v.is_u64())
+        .map(|(k, _)| k.clone())
+}
+
+fn reg(regs: &Value, key: &str) -> Option<u64> {
+    regs.get(key).and_then(Value::as_u64)
 }
 
 fn parse_int(s: &str) -> Result<u64> {
@@ -460,22 +865,6 @@ fn parse_int(s: &str) -> Result<u64> {
     } else {
         s.parse::<u64>().map_err(|e| anyhow!("bad integer: {e}"))
     }
-}
-
-/// Breakpoint condition: an [`evaluate_expr`] expression, true when non-zero. It takes
-/// the full grammar: comparisons (`== != < <= > >=`, unsigned u64), `&&`, `||`, `!`,
-/// parentheses, arithmetic and `*(u32)` loads, e.g. `rdi > 5 && *(u8)rsi == 0`, where
-/// the load is not read on calls with `rdi <= 5`.
-pub fn eval_condition(
-    cond: &str,
-    regs: &Value,
-    read_mem: impl FnMut(u64, usize) -> Result<Vec<u8>>,
-) -> Result<bool> {
-    let v = evaluate_expr(cond, regs, read_mem)?;
-    let v = v["value"]
-        .as_u64()
-        .ok_or_else(|| anyhow!("`{cond}` has no integer value"))?;
-    Ok(v != 0)
 }
 
 #[cfg(test)]
@@ -487,14 +876,20 @@ mod tests {
             assert_eq!(addr, 0x1008);
             Ok(vec![7u8; len])
         };
-        assert!(super::eval_condition("rdi == 3", &regs, mem).unwrap());
-        assert!(!super::eval_condition("$rdi != 3", &regs, mem).unwrap());
-        assert!(super::eval_condition("*(u8)(rsi + 8) > 6", &regs, mem).unwrap());
-        assert!(super::eval_condition("(rdi - 3) <= 0", &regs, mem).unwrap());
-        assert!(super::eval_condition("rdi", &regs, mem).unwrap());
-        assert!(super::eval_condition("rdi = 3", &regs, mem).is_err());
-        assert!(super::eval_condition("rdi == 3 && *(u8)(rsi + 8) == 7", &regs, mem).unwrap());
-        assert!(!super::eval_condition("rdi != 3 || !rsi", &regs, mem).unwrap());
+        assert!(super::eval_condition("rdi == 3", &regs, &mut no_symbols, mem).unwrap());
+        assert!(!super::eval_condition("$rdi != 3", &regs, &mut no_symbols, mem).unwrap());
+        assert!(super::eval_condition("*(u8)(rsi + 8) > 6", &regs, &mut no_symbols, mem).unwrap());
+        assert!(super::eval_condition("(rdi - 3) <= 0", &regs, &mut no_symbols, mem).unwrap());
+        assert!(super::eval_condition("rdi", &regs, &mut no_symbols, mem).unwrap());
+        assert!(super::eval_condition("rdi = 3", &regs, &mut no_symbols, mem).is_err());
+        assert!(super::eval_condition(
+            "rdi == 3 && *(u8)(rsi + 8) == 7",
+            &regs,
+            &mut no_symbols,
+            mem
+        )
+        .unwrap());
+        assert!(!super::eval_condition("rdi != 3 || !rsi", &regs, &mut no_symbols, mem).unwrap());
     }
 
     use super::*;
@@ -502,10 +897,10 @@ mod tests {
     #[test]
     fn reg_and_deref() {
         let regs = json!({ "rip": 0x401000u64, "rax": 7u64 });
-        let v = evaluate_expr("$rip", &regs, |_, _| Ok(vec![])).unwrap();
+        let v = evaluate_expr("$rip", &regs, &mut no_symbols, |_, _| Ok(vec![])).unwrap();
         assert_eq!(v["value"], 0x401000);
         assert_eq!(v["kind"], "atom");
-        let v = evaluate_expr("*(u8)0x1000", &regs, |addr, len| {
+        let v = evaluate_expr("*(u8)0x1000", &regs, &mut no_symbols, |addr, len| {
             assert_eq!(addr, 0x1000);
             assert_eq!(len, 1);
             Ok(vec![0xab])
@@ -531,7 +926,7 @@ mod tests {
     #[test]
     fn arithmetic_nested_derefs_and_casts() {
         let regs = json!({ "rbp": 0x1000u64, "RSP": 0x0ff8u64 });
-        let e = |s: &str| evaluate_expr(s, &regs, mem).unwrap();
+        let e = |s: &str| evaluate_expr(s, &regs, &mut no_symbols, mem).unwrap();
         assert_eq!(e("$rbp + 0x10 * 2 - 1")["value"], 0x101f);
         assert_eq!(e("($rbp + 8) * 2")["value"], 0x2010);
         assert_eq!(e("rsp")["value"], 0x0ff8, "case-insensitive register");
@@ -555,7 +950,12 @@ mod tests {
     #[test]
     fn errors_and_caps() {
         let regs = json!({ "rbp": 0x3000u64 });
-        let err = |s: &str| format!("{:#}", evaluate_expr(s, &regs, mem).unwrap_err());
+        let err = |s: &str| {
+            format!(
+                "{:#}",
+                evaluate_expr(s, &regs, &mut no_symbols, mem).unwrap_err()
+            )
+        };
         assert!(err("$nope").contains("unknown register"));
         assert!(err("1 +").contains("expected"));
         assert!(err("(1").contains("missing"));
@@ -564,11 +964,14 @@ mod tests {
         // The load cap, apart from nesting depth: 33 loads side by side.
         let loads = |n: usize| vec!["*$rbp"; n].join(" + ");
         assert!(err(&loads(33)).contains("more than 32 dereferences"));
-        assert!(evaluate_expr(&loads(32), &regs, mem).is_ok(), "32 loads");
+        assert!(
+            evaluate_expr(&loads(32), &regs, &mut no_symbols, mem).is_ok(),
+            "32 loads"
+        );
         assert!(err(&"(".repeat(40)).contains("deeper"));
         assert!(err(&"1+".repeat(600)).contains("longer"));
         assert!(
-            evaluate_expr(&"*".repeat(16).add_rbp(), &regs, mem).is_ok(),
+            evaluate_expr(&"*".repeat(16).add_rbp(), &regs, &mut no_symbols, mem).is_ok(),
             "16 nested loads (self-loop)"
         );
     }
@@ -621,10 +1024,11 @@ mod tests {
             ("  rdi>5&&rsi==0  ", 1),
         ];
         for (expr, want) in rows {
-            let got = evaluate_expr(expr, &regs, mem).unwrap_or_else(|e| panic!("{expr}: {e:#}"));
+            let got = evaluate_expr(expr, &regs, &mut no_symbols, mem)
+                .unwrap_or_else(|e| panic!("{expr}: {e:#}"));
             assert_eq!(got["value"].as_u64(), Some(*want), "{expr}: {got}");
         }
-        let cmp = evaluate_expr("rdi > 5", &regs, mem).unwrap();
+        let cmp = evaluate_expr("rdi > 5", &regs, &mut no_symbols, mem).unwrap();
         assert_eq!(cmp["kind"], "expr", "{cmp}");
     }
 
@@ -639,7 +1043,7 @@ mod tests {
             bail!("unmapped 0x{addr:x}")
         };
         let e = |s: &str, read: &mut dyn FnMut(u64, usize) -> Result<Vec<u8>>| {
-            evaluate_expr(s, &regs, read)
+            evaluate_expr(s, &regs, &mut no_symbols, read)
         };
         for (expr, want) in [
             ("rdi != 0 && *(u64)rdi == 5", 0u64),
@@ -668,36 +1072,44 @@ mod tests {
             "{err:#}"
         );
         // A condition takes the same short-circuit.
-        assert!(!eval_condition("rdi > 5 && *(u64)rdi == 0", &regs, |a, _| {
-            panic!("read 0x{a:x}")
-        })
+        assert!(!eval_condition(
+            "rdi > 5 && *(u64)rdi == 0",
+            &regs,
+            &mut no_symbols,
+            |a, _| { panic!("read 0x{a:x}") }
+        )
         .unwrap());
     }
 
     #[test]
     fn malformed_logical_expressions_name_the_problem() {
         let regs = json!({ "rdi": 1u64, "rsi": 2u64 });
-        let err = |s: &str| format!("{:#}", evaluate_expr(s, &regs, mem).unwrap_err());
+        let err = |s: &str| {
+            format!(
+                "{:#}",
+                evaluate_expr(s, &regs, &mut no_symbols, mem).unwrap_err()
+            )
+        };
         let cases = [
             (
                 "rdi &&",
-                "expected a register or integer after `&&` at end of expression",
+                "expected a register, symbol or integer after `&&` at end of expression",
             ),
             (
                 "rdi ||",
-                "expected a register or integer after `||` at end of expression",
+                "expected a register, symbol or integer after `||` at end of expression",
             ),
             (
                 "!",
-                "expected a register or integer after `!` at end of expression",
+                "expected a register, symbol or integer after `!` at end of expression",
             ),
             (
                 "rdi == ",
-                "expected a register or integer after `==` at end of expression",
+                "expected a register, symbol or integer after `==` at end of expression",
             ),
             (
                 "rdi && || rsi",
-                "expected a register or integer after `&&` at offset 7",
+                "expected a register, symbol or integer after `&&` at offset 7",
             ),
             (
                 "rdi & rsi",
@@ -714,11 +1126,13 @@ mod tests {
             ("rdi / 2", "division `/` is not supported"),
             ("rdi % 2", "remainder `%` is not supported"),
             ("rdi = 1", "`=` is not a comparison (use `==`) at offset 4"),
-            ("&rdi", "address-of `&` is not supported at offset 0"),
+            ("&rdi", "`rdi` is a register, and `&` takes a symbol name"),
+            ("&(rdi)", "address-of `&` takes a symbol name"),
+            ("&1", "address-of `&` takes a symbol name"),
             ("~rdi", "bitwise `~` is not supported at offset 0"),
             ("(rdi == 1", "missing `)`"),
             ("rdi == 1)", "unexpected `)` at offset 8"),
-            ("glob && rdi", "unknown register `glob`"),
+            ("glob && rdi", "unknown register or symbol `glob`"),
         ];
         for (expr, want) in cases {
             let got = err(expr);
@@ -727,7 +1141,10 @@ mod tests {
         // Several clauses fit the raised length cap.
         let long = vec!["rdi > 0"; 80].join(" && ");
         assert!(long.len() > 256, "{}", long.len());
-        assert_eq!(evaluate_expr(&long, &regs, mem).unwrap()["value"], 1);
+        assert_eq!(
+            evaluate_expr(&long, &regs, &mut no_symbols, mem).unwrap()["value"],
+            1
+        );
     }
 
     /// The load budget covers what the former `lhs OP rhs` split allowed: 16 loads on
@@ -737,19 +1154,34 @@ mod tests {
         let regs = json!({ "rcx": 0x3000u64, "rdi": 7u64 });
         let side = format!("{}rcx", "*".repeat(16));
         let cond = format!("{side} != {side}");
-        assert!(!eval_condition(&cond, &regs, mem).unwrap(), "{cond}");
+        assert!(
+            !eval_condition(&cond, &regs, &mut no_symbols, mem).unwrap(),
+            "{cond}"
+        );
         let cond = format!("{side} == {side}");
-        assert!(eval_condition(&cond, &regs, mem).unwrap(), "{cond}");
+        assert!(
+            eval_condition(&cond, &regs, &mut no_symbols, mem).unwrap(),
+            "{cond}"
+        );
         let over = format!("{side} == *{side}");
-        let err = format!("{:#}", eval_condition(&over, &regs, mem).unwrap_err());
+        let err = format!(
+            "{:#}",
+            eval_condition(&over, &regs, &mut no_symbols, mem).unwrap_err()
+        );
         assert!(err.contains("more than 32 dereferences"), "{err}");
         // Skipped loads count too: the cap is a property of the text.
         let over = format!("0 && {side} == *{side}");
-        assert!(eval_condition(&over, &regs, mem).is_err(), "{over}");
+        assert!(
+            eval_condition(&over, &regs, &mut no_symbols, mem).is_err(),
+            "{over}"
+        );
         let padded = format!("rdi{}== 7", " ".repeat(1100));
-        assert!(eval_condition(&padded, &regs, mem).unwrap());
+        assert!(eval_condition(&padded, &regs, &mut no_symbols, mem).unwrap());
         let long = format!("rdi == {}", "0".repeat(1100));
-        let err = format!("{:#}", eval_condition(&long, &regs, mem).unwrap_err());
+        let err = format!(
+            "{:#}",
+            eval_condition(&long, &regs, &mut no_symbols, mem).unwrap_err()
+        );
         assert!(err.contains("longer than 1024 bytes"), "{err}");
     }
 
@@ -759,17 +1191,20 @@ mod tests {
     fn raw_text_is_capped_and_echoed_normalized() {
         let regs = json!({ "rdi": 7u64 });
         let huge = format!("rdi{}== 7", " ".repeat(1 << 20));
-        let err = format!("{:#}", evaluate_expr(&huge, &regs, mem).unwrap_err());
+        let err = format!(
+            "{:#}",
+            evaluate_expr(&huge, &regs, &mut no_symbols, mem).unwrap_err()
+        );
         assert!(err.contains("over the 65536-byte limit"), "{err}");
         assert!(err.len() < 256, "{err}");
-        assert!(eval_condition(&huge, &regs, mem).is_err());
+        assert!(eval_condition(&huge, &regs, &mut no_symbols, mem).is_err());
         let at_cap = format!("rdi{}== 7", " ".repeat(MAX_EXPR_RAW_LEN - 7));
         assert_eq!(at_cap.len(), MAX_EXPR_RAW_LEN);
-        let v = evaluate_expr(&at_cap, &regs, mem).unwrap();
+        let v = evaluate_expr(&at_cap, &regs, &mut no_symbols, mem).unwrap();
         assert_eq!(v["expr"], "rdi == 7");
         assert_eq!(v["value"], 1);
-        assert!(evaluate_expr(&format!("{at_cap} "), &regs, mem).is_err());
-        let v = evaluate_expr(" \t(rdi\n\n+\r\n1)\t*  2 ", &regs, mem).unwrap();
+        assert!(evaluate_expr(&format!("{at_cap} "), &regs, &mut no_symbols, mem).is_err());
+        let v = evaluate_expr(" \t(rdi\n\n+\r\n1)\t*  2 ", &regs, &mut no_symbols, mem).unwrap();
         assert_eq!(v["expr"], "(rdi + 1) * 2");
         assert_eq!(v["value"], 16);
         assert_eq!(normalize_expr(" a \t b\n").unwrap(), "a b");
@@ -793,16 +1228,223 @@ mod tests {
         let regs = json!({ "rdi": 7u64 });
         for ws in EDGE_WS {
             let e = format!("{ws}rdi{ws}");
-            let v = evaluate_expr(&e, &regs, mem).unwrap_or_else(|e| panic!("{ws:?}: {e:#}"));
+            let v = evaluate_expr(&e, &regs, &mut no_symbols, mem)
+                .unwrap_or_else(|e| panic!("{ws:?}: {e:#}"));
             assert_eq!(v["expr"], "rdi", "{ws:?}");
             assert_eq!(v["value"], 7, "{ws:?}");
             let cond = format!("{ws}rdi == 7{ws}");
             assert_eq!(normalize_expr(&cond).unwrap(), "rdi == 7", "{ws:?}");
-            assert!(eval_condition(&cond, &regs, mem).unwrap(), "{ws:?}");
+            assert!(
+                eval_condition(&cond, &regs, &mut no_symbols, mem).unwrap(),
+                "{ws:?}"
+            );
             assert_eq!(normalize_expr(ws).unwrap(), "", "{ws:?}");
             let inner = format!("rdi{}+ 1", ws.trim_end_matches([' ', '\t']));
-            assert!(evaluate_expr(&inner, &regs, mem).is_err(), "{ws:?}");
+            assert!(
+                evaluate_expr(&inner, &regs, &mut no_symbols, mem).is_err(),
+                "{ws:?}"
+            );
         }
+    }
+
+    /// Symbols of a fake program: `g8` (u64 0x2000 at 0x1000), `g4`, `g2`, `g1` (the
+    /// low bytes of the same word), `big` (40 bytes), `sized0`, function `main`,
+    /// `ns::count` and `runtime.allgs`, plus `environ` only in `libc.so.6`.
+    fn syms(module: Option<&str>, name: &str) -> Result<Option<SymInfo>> {
+        let data = |addr, size| SymInfo {
+            addr,
+            size,
+            func: false,
+            module: Some("prog".into()),
+        };
+        Ok(Some(match (module, name) {
+            (Some("libc.so.6"), "environ") => SymInfo {
+                addr: 0x3008,
+                size: 8,
+                func: false,
+                module: Some("libc.so.6".into()),
+            },
+            (Some("libc.so.6"), _) => return Ok(None),
+            (Some("nope.so"), _) => bail!("module nope.so is not loaded"),
+            (_, "g8" | "rip" | "operator+") => data(0x1000, 8),
+            (_, "g4") => data(0x1000, 4),
+            (_, "g2") => data(0x1000, 2),
+            (_, "g1") => data(0x1000, 1),
+            (_, "big") => data(0x2000, 40),
+            (_, "sized0") => data(0x2000, 0),
+            (_, "ns::count" | "runtime.allgs") => data(0x3008, 8),
+            (_, "tlsvar") => bail!("`tlsvar` is thread-local"),
+            (_, "dup") => bail!("dup is defined in 2 modules: a.so!dup, b.so!dup"),
+            (_, "main") => SymInfo {
+                addr: 0x401000,
+                size: 30,
+                func: true,
+                module: Some("prog".into()),
+            },
+            _ => return Ok(None),
+        }))
+    }
+
+    fn sym_eval(expr: &str) -> Result<Value> {
+        let regs = json!({ "rip": 0x401000u64, "rdi": 7u64 });
+        evaluate_expr(expr, &regs, &mut syms, mem)
+    }
+
+    #[test]
+    fn symbols_load_at_their_size_and_amp_gives_the_address() {
+        let v = |e: &str| {
+            sym_eval(e)
+                .unwrap_or_else(|err| panic!("{e}: {err:#}"))
+                .get("value")
+                .and_then(Value::as_u64)
+                .unwrap()
+        };
+        assert_eq!(v("g8"), 0x2000, "pointer global: its value, as in C");
+        assert_eq!(v("g4"), 0x2000);
+        assert_eq!(v("g2"), 0x2000);
+        assert_eq!(v("g1"), 0x00);
+        assert_eq!(v("&g8"), 0x1000);
+        assert_eq!(v("&big"), 0x2000, "& takes any size");
+        assert_eq!(v("main"), 0x401000, "a function is its address");
+        assert_eq!(v("&main"), 0x401000);
+        assert_eq!(
+            v("*(u64)(g8 + 0x1000)"),
+            0x3000,
+            "a field through the pointer"
+        );
+        assert_eq!(v("*(u32)(g8+0x1008)"), 0xC3C3_C3C3);
+        assert_eq!(v("*g8 == 0x3000 && g8 == 0x2000"), 1);
+        assert_eq!(v("libc.so.6!environ"), 0xC3C3_C3C3);
+        assert_eq!(v("&libc.so.6!environ"), 0x3008);
+        assert_eq!(v("ns::count"), 0xC3C3_C3C3);
+        assert_eq!(v("runtime.allgs"), 0xC3C3_C3C3);
+        assert_eq!(v("`operator+`"), 0x2000, "backticks quote any name");
+        // Registers win; `$` forces a register, backticks a symbol.
+        assert_eq!(v("rip"), 0x401000);
+        assert_eq!(v("$rip"), 0x401000);
+        assert_eq!(v("`rip`"), 0x2000);
+        assert_eq!(v("&`rip`"), 0x1000);
+        assert_eq!(v("rdi!=7"), 0, "`!=` after a name is no module separator");
+        assert_eq!(v("!g1"), 1);
+    }
+
+    #[test]
+    fn symbol_results_name_the_symbol() {
+        let g = sym_eval("g8").unwrap();
+        assert_eq!(g["kind"], "symbol", "{g}");
+        assert_eq!(g["symbol"], "g8", "{g}");
+        assert_eq!(g["addr_hex"], "0x1000", "{g}");
+        assert_eq!(g["size"], 8, "{g}");
+        assert_eq!(g["module"], "prog", "{g}");
+        assert_eq!(g["value_hex"], "0x2000", "{g}");
+        assert_eq!(g["derefs"], 1, "{g}");
+        let a = sym_eval("&g8").unwrap();
+        assert_eq!(a["kind"], "symbol_addr", "{a}");
+        assert_eq!(a["derefs"], 0, "{a}");
+        let c = sym_eval("g8 + 1 > main && libc.so.6!environ").unwrap();
+        assert_eq!(c["kind"], "expr", "{c}");
+        let names: Vec<&str> = c["symbols"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|s| s["symbol"].as_str().unwrap())
+            .collect();
+        assert_eq!(names, ["g8", "main", "libc.so.6!environ"], "{c}");
+        assert_eq!(c["symbols"][1]["kind"], "function", "{c}");
+        assert_eq!(c["symbols"][2]["module"], "libc.so.6", "{c}");
+        assert!(sym_eval("rdi + 1").unwrap().get("symbols").is_none());
+    }
+
+    #[test]
+    fn unusable_symbols_are_refused_at_compile_time() {
+        let err = |e: &str| format!("{:#}", sym_eval(e).unwrap_err());
+        let cases = [
+            ("nosuch", "unknown register or symbol `nosuch`"),
+            ("rdi > 1 && x", "unknown register or symbol `x`"),
+            ("libc.so.6!nosuch", "unknown symbol `libc.so.6!nosuch`"),
+            (
+                "nope.so!x",
+                "symbol `nope.so!x`: module nope.so is not loaded",
+            ),
+            (
+                "big",
+                "`big` is 40 bytes, not a 1, 2, 4 or 8-byte value; use `&big`",
+            ),
+            ("big", "type_layout"),
+            ("sized0", "use `&sized0`"),
+            ("tlsvar", "thread-local"),
+            ("dup + 1", "defined in 2 modules"),
+            ("$g8", "unknown register `g8`"),
+            ("&$rdi", "address-of `&` takes a symbol name"),
+            ("&rdi", "`rdi` is a register"),
+            ("`unterminated", "unterminated backtick name at offset 0"),
+            ("``", "empty backtick name"),
+            ("g8 & 1", "bitwise `&` is not supported"),
+        ];
+        for (expr, want) in cases {
+            let got = err(expr);
+            assert!(got.contains(want), "{expr}: got {got:?}, want {want:?}");
+        }
+    }
+
+    /// A short-circuited side's symbol loads are not read, but every symbol is still
+    /// resolved when compiling: a name that does not resolve fails even there.
+    #[test]
+    fn short_circuit_skips_symbol_loads_but_not_their_resolution() {
+        let regs = json!({ "rdi": 0u64 });
+        let reads = std::cell::RefCell::new(Vec::new());
+        let read = |a: u64, l: usize| -> Result<Vec<u8>> {
+            reads.borrow_mut().push(a);
+            mem(a, l)
+        };
+        let c = compile(
+            "rdi != 0 && g8 == 5 || !(rdi && *(u64)g8)",
+            &regs,
+            &mut syms,
+        )
+        .unwrap();
+        let v = c.eval(&regs, read).unwrap();
+        assert_eq!(v["value"], 1, "{v}");
+        assert_eq!(v["derefs"], 0, "{v}");
+        assert!(reads.borrow().is_empty(), "{:x?}", reads.borrow());
+        assert!(c.symbols_json().is_some());
+        // Taken: read once, at the symbol's address.
+        assert!(compile("rdi == 0 && g8 == 0x2000", &regs, &mut syms)
+            .unwrap()
+            .holds(&regs, read)
+            .unwrap());
+        assert_eq!(*reads.borrow(), vec![0x1000]);
+        for skipped in ["rdi && nosuch", "1 || big", "0 && nope.so!x", "1 || &$rdi"] {
+            assert!(
+                compile(skipped, &regs, &mut syms).is_err(),
+                "{skipped} compiled"
+            );
+        }
+        // Symbol loads count toward the load cap as written.
+        let many = vec!["g8"; 33].join(" + ");
+        let err = format!("{:#}", compile(&many, &regs, &mut syms).unwrap_err());
+        assert!(err.contains("more than 32 dereferences"), "{err}");
+        assert!(compile(&vec!["&g8"; 40].join(" + "), &regs, &mut syms).is_ok());
+    }
+
+    /// Compiling looks each name up once; evaluating looks nothing up.
+    #[test]
+    fn compiled_expressions_do_not_look_symbols_up_again() {
+        let regs = json!({ "rdi": 1u64 });
+        let mut calls = Vec::new();
+        let mut lookup = |m: Option<&str>, n: &str| {
+            calls.push(format!("{}!{n}", m.unwrap_or("")));
+            syms(m, n)
+        };
+        let c = compile("g8 == 0x2000 && g8 && &g8 && rdi", &regs, &mut lookup).unwrap();
+        assert_eq!(calls, ["!g8"], "one lookup per name");
+        for _ in 0..3 {
+            assert!(c.holds(&regs, mem).unwrap());
+        }
+        assert_eq!(c.text(), "g8 == 0x2000 && g8 && &g8 && rdi");
+        // A program without symbols: the same text, the names unknown.
+        let err = compile("g8 == 0", &regs, &mut no_symbols).unwrap_err();
+        assert!(format!("{err:#}").contains("unknown register or symbol `g8`"));
     }
 
     trait AddRbp {
