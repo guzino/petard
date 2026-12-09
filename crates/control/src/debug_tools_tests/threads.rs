@@ -304,3 +304,76 @@ async fn step_through_a_worker_sys_exit_reports_thread_exited_then_steps_the_lea
     assert_eq!(gone["stop_reason"]["kind"], "exited", "{gone}");
     assert_eq!(gone["stop_reason"]["exit_code"], 0, "{gone}");
 }
+
+/// `nthreads` threads in all (read from the file `nthreads`), each idle in `pause`
+/// on a 64 KiB stack; `ready` once they are made.
+const IDLE_THREADS_FIXTURE: &str = r#"#include <pthread.h>
+#include <stdio.h>
+#include <unistd.h>
+
+static void *worker(void *arg) { (void)arg; for (;;) pause(); }
+
+int main(void) {
+    int n = 1;
+    FILE *f = fopen("nthreads", "r");
+    if (f) {
+        if (fscanf(f, "%d", &n) != 1) n = 1;
+        fclose(f);
+    }
+    pthread_attr_t attr;
+    pthread_attr_init(&attr);
+    pthread_attr_setstacksize(&attr, 64 * 1024);
+    for (int i = 1; i < n; i++) {
+        pthread_t t;
+        if (pthread_create(&t, &attr, worker, 0) != 0) return 2;
+    }
+    setvbuf(stdout, 0, _IOLBF, 0);
+    printf("ready\n");
+    for (;;)
+        pause();
+}
+"#;
+
+/// #676 item 5, a measurement, not a check: what a `continue {timeout_ms: 500}` of an
+/// idle target costs past its timeout (resume, all-stop, `thread_summary`), and a
+/// `list_threads`, at 100, 500 and 2000 threads. Run with `--ignored --nocapture`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "measurement: run with --ignored --nocapture"]
+async fn all_stop_cost_by_thread_count() {
+    let _serial = crate::tracer::TEST_SERIAL.lock().await;
+    let ms = |d: std::time::Duration| d.as_secs_f64() * 1000.0;
+    let median = |mut v: Vec<f64>| {
+        v.sort_by(|a, b| a.total_cmp(b));
+        v[v.len() / 2]
+    };
+    for n in [100usize, 500, 2000] {
+        let (state, root) =
+            pthread_state(&format!("all-stop-cost-{n}"), "idle", IDLE_THREADS_FIXTURE).await;
+        std::fs::write(root.join("nthreads"), n.to_string()).unwrap();
+        let target = PipedTarget::spawn(&root, "idle");
+        let pid = target.pid();
+        target.expect_lines(&["ready"]);
+        let started = std::time::Instant::now();
+        bounded(&state, "attach", json!({ "pid": pid }), pid).await;
+        let attach = ms(started.elapsed());
+        let (mut over, mut listed) = (Vec::new(), Vec::new());
+        for _ in 0..7 {
+            let started = std::time::Instant::now();
+            let stop = bounded(&state, "continue", json!({ "timeout_ms": 500 }), pid).await;
+            over.push(ms(started.elapsed()) - 500.0);
+            assert_eq!(stop["stop_reason"]["kind"], "timeout", "{stop}");
+            assert_eq!(stop["stop_reason"]["threads"].as_u64(), Some(n as u64));
+            let started = std::time::Instant::now();
+            let threads = tool(&state, "list_threads", json!({})).await;
+            listed.push(ms(started.elapsed()));
+            assert_eq!(threads["threads"].as_array().map(Vec::len), Some(n));
+        }
+        eprintln!(
+            "ALL-STOP-COST threads={n} attach_ms={attach:.0} continue_past_timeout_ms \
+             median={:.0} all={over:.0?} list_threads_ms median={:.0}",
+            median(over.clone()),
+            median(listed.clone()),
+        );
+        bounded(&state, "detach", json!({}), pid).await;
+    }
+}

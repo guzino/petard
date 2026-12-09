@@ -923,10 +923,13 @@ impl DebugSession {
     ) -> Result<bool> {
         let slot = self.active_slot()?;
         let (tgid, petard_pid) = (slot.pid.as_raw(), slot.tasks.petard_pid);
-        if !slot
-            .tasks
-            .get(tid)
-            .is_some_and(|t| t.holds_nothing_for_resume())
+        let Some(task) = slot.tasks.get(tid) else {
+            return Ok(false);
+        };
+        // A thread's own SIGSTOP is dequeued before any signal of the process's: one
+        // that holds a trap or signal to report takes it too (#676).
+        let holding = !shared && task.holds_only_a_signal_stop();
+        if !(task.holds_nothing_for_resume() || holding)
             || !resumes_into_signal_queue(tid, letting_go)
         {
             return Ok(false);
@@ -977,6 +980,24 @@ impl DebugSession {
             // for. With none left there, a prodded thread took the prod instead of the
             // process's SIGSTOP (its own queued one merges with the prod: taken).
             let own_left = pending_in(tid, libc::SIGSTOP).0;
+            if holding && !ours {
+                // A signal sent to it meanwhile, dequeued first: it holds a stop already,
+                // so the signal is queued to it again, and its held stop's siginfo put
+                // back. An exit stop or death is taken as any bystander's.
+                if let WaitStatus::Stopped(_, sig) = status {
+                    let si = ptrace::getsiginfo(tp).ok().map(SigInfo::from);
+                    requeue_signal_with(tgid, tid, sig, si);
+                    if let Some(t) = self.active_slot_mut()?.tasks.get_mut(tid) {
+                        t.stopped = true;
+                    }
+                    if let Some(si) = before {
+                        let _ = ptrace::setsiginfo(tp, &si);
+                    }
+                } else {
+                    let _ = self.absorb_bystander(tid, status)?;
+                }
+                return Ok(taken);
+            }
             if !ours || (prodded && from_shared && !own_left) {
                 // Held, or Petard's prod taken as such (`sigstop_pending`).
                 let _ = self.absorb_bystander(tid, status)?;

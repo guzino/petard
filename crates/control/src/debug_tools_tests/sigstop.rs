@@ -1293,3 +1293,94 @@ async fn a_second_users_sigstop_is_reported_and_kept_by_detach() {
     stopped_untraced_then_continued(pid);
     target.runs_untraced();
 }
+
+/// Threads of the active target `pid` with a SIGSTOP queued to themselves (`SigPnd`),
+/// not to the process, but for one at a syscall-entry stop (a new thread under the mask
+/// watch, #719), which keeps Petard's queued while the target stays stopped (#676).
+/// With the `list_threads` read.
+async fn own_sigstop_queued(state: &Arc<Mutex<AppState>>, pid: i32) -> (Vec<i64>, Value) {
+    let listed = tool(state, "list_threads", json!({})).await;
+    let queued = listed["threads"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|t| t["syscall"]["at_entry"] != true)
+        .filter_map(|t| t["tid"].as_i64())
+        .filter(|&tid| {
+            proc_status(tid, "SigPnd:")
+                .and_then(|m| u64::from_str_radix(m.trim(), 16).ok())
+                .is_some_and(|m| m & (1 << (libc::SIGSTOP - 1)) != 0)
+        })
+        .collect();
+    assert_eq!(listed["pid"].as_i64(), Some(pid as i64), "{listed}");
+    (queued, listed)
+}
+
+/// A `continue` of the tick fixture with 3 threads whose workers all trap before they
+/// take the SIGSTOP of Petard's that stops them with the others
+/// (`InterruptAtTrapMode::EveryThreadTrapped`): each holds its trap. Returns the pid
+/// and a thread holding its trap that is not the current one.
+async fn workers_trapped_first(state: &Arc<Mutex<AppState>>) -> (i32, i64) {
+    let pid = interrupt_lost_to_a_breakpoint(state, 3).await;
+    let listed = tool(state, "list_threads", json!({})).await;
+    let worker = listed["threads"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|t| t["current"] == false && !t["held_stop"].is_null())
+        .and_then(|t| t["tid"].as_i64())
+        .unwrap_or_else(|| panic!("no other thread holds its trap: {listed}"));
+    (pid, worker)
+}
+
+/// #676 item 3: a thread that trapped before it took the SIGSTOP of Petard's that
+/// stops it with the others has that SIGSTOP taken at the stop, not left queued to it
+/// until its next resume or `detach`. A user's SIGSTOP sent to it (`tgkill`) while the
+/// target was stopped merged into Petard's, was taken for it, and `detach` let the
+/// target go running. It is queued on its own now, and kept.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_users_sigstop_to_a_worker_that_trapped_first_is_kept_by_detach() {
+    let _serial = crate::tracer::TEST_SERIAL.lock().await;
+    let (state, _root) = pthread_state("user-sigstop-trapped-worker", "tick", TICK_FIXTURE).await;
+    for _ in 0..3 {
+        let (pid, worker) = workers_trapped_first(&state).await;
+        foreign_sigstop(pid, Some(worker));
+        bounded(&state, "detach", json!({}), pid).await;
+        stopped_untraced_then_continued(pid);
+        kill_and_reap(pid);
+    }
+}
+
+/// #676 item 3: taking a trapped thread's SIGSTOP at the stop leaves its trap held as
+/// it was: the next `continue`s report each held hit at `hit` without resuming, then
+/// the target runs on to further hits, with no SIGSTOP reported and none left queued.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_worker_that_trapped_first_keeps_its_hit_once_its_sigstop_is_taken() {
+    let _serial = crate::tracer::TEST_SERIAL.lock().await;
+    let (state, _root) = pthread_state("trapped-worker-hit-kept", "tick", TICK_FIXTURE).await;
+    let (pid, worker) = workers_trapped_first(&state).await;
+    let (queued, listed) = own_sigstop_queued(&state, pid).await;
+    assert!(
+        queued.is_empty(),
+        "SIGSTOPs of Petard's still queued to {queued:?}: {listed}"
+    );
+    let mut reported = Vec::new();
+    let mut stops = Vec::new();
+    for _ in 0..6 {
+        let stop = bounded(&state, "continue", json!({ "timeout_ms": 5000 }), pid).await;
+        stops.push(stop["stop_reason"].clone());
+        assert_eq!(stop["stop_reason"]["kind"], "breakpoint", "{stop}");
+        assert!(
+            text(&stop["stop_reason"]["location"]).starts_with("hit"),
+            "{stop}"
+        );
+        reported.push(stop["stop_reason"]["tid"].as_i64().unwrap_or(0));
+    }
+    assert!(reported.contains(&worker), "{worker} not in {reported:?}");
+    let (queued, listed) = own_sigstop_queued(&state, pid).await;
+    assert!(
+        queued.is_empty() && !shared_pending(pid, libc::SIGSTOP),
+        "a SIGSTOP is queued: own {queued:?}, stops {stops:?}, threads {listed}"
+    );
+    tool(&state, "reset", json!({})).await;
+}
