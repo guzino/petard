@@ -362,6 +362,17 @@ impl TargetSlot {
         Pid::from_raw(*via.or_else(|| order.iter().find(live)).unwrap_or(&leader))
     }
 
+    /// A traced task other than `not` in a ptrace stop: one to write through when a
+    /// write through `not` gave ESRCH, before the process is taken for gone (#525).
+    fn stopped_task_besides(&self, not: Pid) -> Option<Pid> {
+        self.tasks
+            .tids()
+            .into_iter()
+            .filter(|&t| t != not.as_raw())
+            .find(|&t| self.tasks.get(t).is_some_and(|x| x.stopped) && task_state(t) == Some('t'))
+            .map(Pid::from_raw)
+    }
+
     /// Enabled software breakpoint ids at `addr`, lowest first. They share one int3
     /// site (#576): a hit there counts for each, every id's condition and action is
     /// evaluated, the lowest stopping id is reported, and the int3 stays while any id

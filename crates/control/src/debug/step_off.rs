@@ -444,18 +444,29 @@ impl DebugSession {
         };
         if let Ok(slot) = self.active_slot_mut() {
             let lifted = slot.int3_lifted();
-            if let Some(bp) = slot.breakpoints.get_mut(&bp_id) {
+            let addr = slot.breakpoints.get_mut(&bp_id).map(|bp| {
                 bp.enabled = true;
-                // A thread that ran `exit_group` took the whole process with it.
-                if !lifted {
-                    if let Err(e) = write_proc_mem(via, bp.addr, &[0xCCu8]) {
-                        if exit_stop {
-                            tracing::warn!(addr = bp.addr, "re-plant at an exit stop: {e:#}");
-                        } else if is_esrch_anyhow(&e) {
-                            return Ok(Some(self.reap_dying_group(pid, status)));
-                        } else {
-                            return Err(self.escalate_gone(e));
-                        }
+                bp.addr
+            });
+            if let Some(addr) = addr.filter(|_| !lifted) {
+                let mut planted = write_proc_mem(via, addr, &[0xCCu8]);
+                // ESRCH from one task is no proof the process is gone: a zombie leader
+                // or a thread that just ended gives it too (#525). Any other task still
+                // in a ptrace stop holds the memory; only with none left is the group
+                // going down, and only then is it reaped.
+                if !exit_stop && planted.as_ref().is_err_and(is_esrch_anyhow) {
+                    if let Some(other) = slot.stopped_task_besides(via) {
+                        planted = write_proc_mem(other, addr, &[0xCCu8]);
+                    }
+                }
+                if let Err(e) = planted {
+                    // A thread that ran `exit_group` took the whole process with it.
+                    if exit_stop {
+                        tracing::warn!(addr, "re-plant at an exit stop: {e:#}");
+                    } else if is_esrch_anyhow(&e) {
+                        return Ok(Some(self.reap_dying_group(pid, status)));
+                    } else {
+                        return Err(self.escalate_gone(e));
                     }
                 }
             }
