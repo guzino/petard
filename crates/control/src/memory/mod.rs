@@ -87,7 +87,9 @@ pub fn parse_maps_text(text: &str) -> Vec<MemRegion> {
 fn maps_field(rest: &str) -> Option<(&str, &str)> {
     let rest = rest.trim_start_matches(' ');
     let end = rest.find(' ').unwrap_or(rest.len());
-    Some(&rest[..end]).filter(|f| !f.is_empty()).map(|f| (f, &rest[end..]))
+    Some(&rest[..end])
+        .filter(|f| !f.is_empty())
+        .map(|f| (f, &rest[end..]))
 }
 
 fn parse_maps_line(line: &str) -> Option<MemRegion> {
@@ -105,7 +107,7 @@ fn parse_maps_line(line: &str) -> Option<MemRegion> {
     let inode = inode.parse::<u64>().ok()?;
     // The path is the rest of the line after the kernel's column padding, kept
     // byte for byte (consecutive spaces, a trailing " (deleted)") (#731).
-    let path = rest.trim_start_matches(' ').trim_end_matches('\r').to_string();
+    let path = rest.trim_start_matches(' ').to_string();
     let exec = perms.as_bytes().get(2) == Some(&b'x');
     let jit_like = exec && (path.is_empty() || path.starts_with("[anon"));
     let rwx = perms.starts_with("rwx");
@@ -501,7 +503,10 @@ ffffffffff600000-ffffffffff601000 --xp 00000000 00:00 0                  [vsysca
         assert_eq!(r.len(), 4, "{r:?}");
         assert_eq!(r[0].path, "/tmp/a [x]  b   c (deleted)");
         assert_eq!(r[0].group, "a [x]  b   c (deleted)");
-        assert_eq!((r[0].offset, r[0].inode, r[0].dev.as_str()), (0x1000, 7, "08:01"));
+        assert_eq!(
+            (r[0].offset, r[0].inode, r[0].dev.as_str()),
+            (0x1000, 7, "08:01")
+        );
         assert_eq!(r[1].path, "");
         assert_eq!(r[1].group, "anon");
         assert_eq!(r[2].path, "");

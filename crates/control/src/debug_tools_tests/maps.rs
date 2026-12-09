@@ -237,7 +237,12 @@ async fn maps_named_anon_regions_and_paths_with_spaces() {
     let held = tool(&state, "maps", json!({ "addr": file })).await;
     assert_eq!(starts(&held), [file], "{held}");
     assert_eq!(held["maps"][0]["path"], path.as_str(), "{held}");
-    let by_path = tool(&state, "maps", json!({ "path": format!("petard  maps {pid}") })).await;
+    let by_path = tool(
+        &state,
+        "maps",
+        json!({ "path": format!("petard  maps {pid}") }),
+    )
+    .await;
     assert_eq!(starts(&by_path), [file], "{by_path}");
 
     if read_u64_at(&state, "g_named").await == 0 {
