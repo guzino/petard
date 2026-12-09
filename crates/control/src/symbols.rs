@@ -4556,6 +4556,71 @@ int main() {
             .2
     }
 
+    /// Needs g++. A virtual base stays off the non-virtual layout however deep the
+    /// non-virtual base chain holding it runs (#718): under 21 levels (`DD : L20`, `L0`'s
+    /// vptr at 0 and `a` at 8), a vbase offset landing on `L0::a` or the vptr is refused
+    /// and the genuine one placed; past the nesting limit (`DK : K70`) the layout cannot
+    /// be measured whole and the virtual base is refused.
+    #[test]
+    fn cpp_virtual_bases_stay_off_deep_base_chains() {
+        let mut src = String::from("struct L0 { virtual void f() {} int a; };\n");
+        for i in 1..=20 {
+            src += &format!("struct L{i} : L{} {{}};\n", i - 1);
+        }
+        src += "struct K0 { virtual void f() {} int a; };\n";
+        for i in 1..=70 {
+            src += &format!("struct K{i} : K{} {{}};\n", i - 1);
+        }
+        src += "struct W2 { int v; };\n\
+                struct DD : L20, virtual W2 { int z; } g_dd;\n\
+                struct DK : K70, virtual W2 { int z; } g_dk;\n\
+                int main() { return g_dd.z + g_dk.z; }\n";
+        for (cc, flags) in cxx_runs(&[&["-gdwarf-5"], &["-gdwarf-4", "-fdebug-types-section"]]) {
+            let tag = format!("{cc}{}", flags.join(""));
+            let dir = crate::review::test_support::scratch(&format!("718-deep-{tag}"));
+            fs::write(dir.join("d.cpp"), &src).unwrap();
+            let mut args = vec!["-O0", "-g"];
+            args.extend(flags);
+            if cc.contains("clang") {
+                args.push("-fstandalone-debug");
+            }
+            args.extend(["d.cpp", "-o", "d"]);
+            compile(&dir, cc, &args);
+            let path = dir.join("d");
+            let path = path.to_str().unwrap();
+            let facts = |class: &'static str, vbase: i64| {
+                move |obj: u64, _: u64, _: u8| {
+                    Some(VtableFacts {
+                        vbase_offset: vbase - obj as i64,
+                        offset_to_top: -(obj as i64),
+                        subobjects: [(class, 0, false), ("W2", vbase as u64, true)]
+                            .iter()
+                            .map(|(c, at, v)| Subobject {
+                                class: c.to_string(),
+                                at: *at,
+                                virtual_base: *v,
+                                address_point: false,
+                            })
+                            .collect(),
+                        construction: None,
+                    })
+                }
+            };
+            let placed = |ty: &str, read: &VbaseReader<'_>| {
+                let (_, _, members) = type_layout_live(path, ty, 1, Some(read)).unwrap();
+                members.iter().find(|m| m.name == "W2").unwrap().offset
+            };
+            assert_eq!(placed("DD", &facts("DD", 16)), Some(16), "{tag}");
+            assert_eq!(placed("DD", &facts("DD", 8)), None, "{tag}: onto L0::a");
+            assert_eq!(placed("DD", &facts("DD", 0)), None, "{tag}: onto the vptr");
+            assert_eq!(
+                placed("DK", &facts("DK", 16)),
+                None,
+                "{tag}: past the limit"
+            );
+        }
+    }
+
     /// Needs g++. C++ base classes are listed as subobjects named by their class, at the
     /// offsets the program itself computes (`static_cast` pointer differences): single,
     /// multiple, empty (EBO) and nested inheritance, with each base's own members and its
@@ -4750,16 +4815,26 @@ int main() {
             // the whole base: the last 4 bytes of the Diamond here.
             let (_, size, _) = type_layout(path, "Diamond", 0).unwrap();
             let end = size.unwrap() - 4;
-            let facts = |obj: u64, vbase: u64, classes: &[&str]| VtableFacts {
+            // `V` is the virtual base (not dynamic, so no vptr to check).
+            let facts = |obj: u64, vbase: u64, subobjects: &[(&str, u64)]| VtableFacts {
                 vbase_offset: vbase as i64 - obj as i64,
                 offset_to_top: -(obj as i64),
-                classes: classes.iter().map(|c| c.to_string()).collect(),
+                subobjects: subobjects
+                    .iter()
+                    .map(|(c, at)| Subobject {
+                        class: c.to_string(),
+                        at: *at,
+                        virtual_base: *c == "V",
+                        address_point: false,
+                    })
+                    .collect(),
                 construction: None,
             };
+            let diamond = [("Diamond", 0), ("L", 0), ("R", 16), ("V", end)];
             let slots = std::cell::RefCell::new(Vec::new());
             let read = |obj: u64, slot: u64, size: u8| {
                 slots.borrow_mut().push((obj, slot, size));
-                Some(facts(obj, end, &["Diamond", "L", "R", "V"]))
+                Some(facts(obj, end, &diamond))
             };
             let (_, _, members) = type_layout_live(path, "Diamond", 2, Some(&read)).unwrap();
             let at = |name: &str| members.iter().find(|m| m.name == name).unwrap().offset;
@@ -4770,15 +4845,31 @@ int main() {
             );
             assert_eq!(*slots.borrow(), [(0, 24, 8), (16, 24, 8)], "{tag}");
             // Refused: a reader that cannot tell, a vtable of an unrelated class, a base
-            // past the end of the object, or one before its start.
-            let refused: [&VbaseReader<'_>; 4] = [
+            // past the end of the object, one before its start, or one on the `L.l`
+            // member (bytes 8..12) or on R's vptr (bytes 16..24) of the Diamond's
+            // non-virtual layout (#718).
+            let refused: [&VbaseReader<'_>; 6] = [
                 &|_, _, _| None,
-                &|obj, _, _| Some(facts(obj, end, &["Multi", "A", "B"])),
-                &|obj, _, _| Some(facts(obj, end + 1, &["Diamond", "L", "R", "V"])),
+                &|obj, _, _| Some(facts(obj, end, &[("Multi", 0), ("A", 0), ("B", 4)])),
+                &|obj, _, _| Some(facts(obj, end + 1, &diamond)),
                 &|obj, _, _| {
-                    let mut f = facts(obj, end, &["Diamond", "L", "R", "V"]);
+                    let mut f = facts(obj, end, &diamond);
                     f.vbase_offset = -(obj as i64) - 4;
                     Some(f)
+                },
+                &|obj, _, _| {
+                    Some(facts(
+                        obj,
+                        8,
+                        &[("Diamond", 0), ("L", 0), ("R", 16), ("V", 8)],
+                    ))
+                },
+                &|obj, _, _| {
+                    Some(facts(
+                        obj,
+                        18,
+                        &[("Diamond", 0), ("L", 0), ("R", 16), ("V", 18)],
+                    ))
                 },
             ];
             for (i, read) in refused.into_iter().enumerate() {
@@ -4786,6 +4877,29 @@ int main() {
                 let v = members.iter().find(|m| m.name == "L.V").unwrap();
                 assert_eq!(v.offset, None, "{tag}: reader {i}");
             }
+            // The vptr must be the address point of the subobject whose class names the
+            // base (#718): a vtable saying the object starts at the `R` (offset-to-top 0)
+            // describes a subobject there that is no `R` of the Diamond, and one whose
+            // RTTI class has an `L` only elsewhere does not place `L.V`.
+            let shared = |obj: u64, _: u64, _: u8| {
+                let mut f = facts(obj, end, &diamond);
+                f.offset_to_top = 0;
+                f.vbase_offset = end as i64 - obj as i64;
+                Some(f)
+            };
+            let (_, _, members) = type_layout_live(path, "Diamond", 1, Some(&shared)).unwrap();
+            let at = |name: &str| members.iter().find(|m| m.name == name).unwrap().offset;
+            assert_eq!([at("L.V"), at("R.V")], [Some(end), None], "{tag}");
+            let elsewhere = |obj: u64, _: u64, _: u8| {
+                Some(facts(
+                    obj,
+                    end,
+                    &[("X", 0), ("A", 0), ("L", 16), ("V", end)],
+                ))
+            };
+            let (_, _, members) = type_layout_live(path, "L", 1, Some(&elsewhere)).unwrap();
+            let v = members.iter().find(|m| m.name == "V").unwrap();
+            assert_eq!(v.offset, None, "{tag}");
         }
     }
 
@@ -5220,11 +5334,27 @@ pub struct VtableFacts {
     /// the subobject.
     pub offset_to_top: i64,
     /// The class of that object as its RTTI (`vptr[-1]`) names it, demangled
-    /// (`n1::Diamond`), then every class it derives from, read from the RTTI's base lists.
-    pub classes: Vec<String>,
+    /// (`n1::Diamond`), at 0, then each base class subobject of it and its offset from the
+    /// object's start, read from the RTTI's base lists (a virtual base's offset from the
+    /// live vtable of the subobject naming it). A repeated base appears at each offset.
+    pub subobjects: Vec<Subobject>,
     /// For a construction vtable (`_ZTC`, while a constructor of a base runs), the class
     /// of the complete object being built and the offset in it of the base the RTTI names.
     pub construction: Option<(String, u64)>,
+}
+
+/// A base class subobject (or the object's own class, first) that a vtable's RTTI lists.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Subobject {
+    /// Demangled scoped class name.
+    pub class: String,
+    /// Offset from the start of the object the vtable describes.
+    pub at: u64,
+    /// Reached as a virtual base (its offset read from a vbase slot).
+    pub virtual_base: bool,
+    /// For a virtual base: the vptr stored at its offset is a genuine address point of a
+    /// subobject there, in the same vtable group, with the object's RTTI.
+    pub address_point: bool,
 }
 
 /// Reads a virtual base's vtable facts from a live object (#709). Given the offset of the
@@ -5238,6 +5368,7 @@ pub type VbaseReader<'r> = dyn Fn(u64, u64, u8) -> Option<VtableFacts> + 'r;
 struct Live<'r> {
     read: &'r VbaseReader<'r>,
     sizes: std::cell::RefCell<HashMap<String, Option<u64>>>,
+    extents: std::cell::RefCell<HashMap<String, Option<Vec<Extent>>>>,
 }
 
 /// [`type_layout`] of a live object: with `live`, each virtual base (and so its members)
@@ -5252,6 +5383,7 @@ pub fn type_layout_live(
     let live = live.map(|read| Live {
         read,
         sizes: Default::default(),
+        extents: Default::default(),
     });
     with_dwarf(path, |dwarf| {
         find_type_layout(dwarf, name, depth, live.as_ref())
@@ -5325,8 +5457,19 @@ fn find_type_layout_in<'a>(
             .attr_value(gimli::DW_AT_byte_size)
             .and_then(|v| v.udata_value());
         let resolved = die_name(dwarf, u, &die).unwrap_or_else(|| name.to_string());
+        let anchor = Anchor::new(dwarf, u, offset, Some(0), size, live, false);
         let mut members = Vec::new();
-        collect_members(dwarf, u, offset, "", Some(0), depth, live, &mut members)?;
+        collect_members(
+            dwarf,
+            u,
+            offset,
+            "",
+            Some(0),
+            depth,
+            live,
+            &anchor,
+            &mut members,
+        )?;
         return Ok(Some((resolved, size, members)));
     }
     Ok(None)
@@ -5459,7 +5602,7 @@ fn data_bit_offset(
 /// into the outermost struct (`None`: unknown); nested aggregates are expanded `depth` more levels. Member
 /// types are followed into other units and type units (`DW_FORM_ref_sig8`, gcc's DWARF 4
 /// with -fdebug-types-section). With `live`, virtual bases are placed from the object's
-/// vtable.
+/// vtable, checked against `anchor`, the complete object holding these members.
 #[allow(clippy::too_many_arguments)]
 fn collect_members<'a>(
     dwarf: &gimli::Dwarf<Reader<'a>>,
@@ -5469,6 +5612,7 @@ fn collect_members<'a>(
     base: Option<u64>,
     depth: usize,
     live: Option<&Live<'_>>,
+    anchor: &Anchor,
     out: &mut Vec<Member>,
 ) -> Result<()> {
     use gimli::{Reader as _, Section as _};
@@ -5536,7 +5680,19 @@ fn collect_members<'a>(
                     .zip(vbase_slot(m, unit.encoding()))
                     .and_then(|((b, live), slot)| {
                         let facts = (live.read)(b, slot, unit.encoding().address_size)?;
-                        place_virtual_base(dwarf, unit, offset, b, msize?, &facts, live)
+                        // The virtual base's own class, whose name must be unique too.
+                        let class = type_ref.as_ref().and_then(|(other, o)| {
+                            let u = other.as_ref().unwrap_or(unit);
+                            let (further, at) = aggregate_of(dwarf, u, *o, 0)?;
+                            qualified_name(dwarf, further.as_ref().unwrap_or(u), at)
+                        })?;
+                        let placing = Placing {
+                            obj: b,
+                            size: msize?,
+                            class: class.strip_prefix("::").unwrap_or(&class),
+                            anchor,
+                        };
+                        place_virtual_base(dwarf, unit, offset, &placing, &facts, live)
                     })
             }
             _ => base.zip(rel).map(|(b, r)| b + r),
@@ -5558,7 +5714,7 @@ fn collect_members<'a>(
         // An anonymous struct/union: C reads its fields as the outer struct's own.
         if own.is_none() {
             if let Some((u, inner)) = nested {
-                collect_members(dwarf, u, inner, prefix, at, depth, live, out)?;
+                collect_members(dwarf, u, inner, prefix, at, depth, live, anchor, out)?;
                 continue;
             }
         }
@@ -5583,7 +5739,17 @@ fn collect_members<'a>(
         });
         if let (Some((u, inner)), true) = (nested, depth > 0) {
             let prefix = format!("{name}.");
-            collect_members(dwarf, u, inner, &prefix, at, depth - 1, live, out)?;
+            // A base is part of the same complete object; a data member of class type is
+            // a complete object of its own.
+            let own_anchor;
+            let anchor = match base_kind {
+                Some(_) => anchor,
+                None => {
+                    own_anchor = Anchor::new(dwarf, u, inner, at, msize, live, true);
+                    &own_anchor
+                }
+            };
+            collect_members(dwarf, u, inner, &prefix, at, depth - 1, live, anchor, out)?;
         }
     }
     Ok(())
@@ -5789,79 +5955,381 @@ fn typedef_name_of<'a>(
     None
 }
 
-/// The bytes `N` below the vptr where the vtable holds the offset of the virtual base that
-/// `m` (a `DW_TAG_inheritance`) names: its `DW_AT_data_member_location` is the Itanium C++
-/// ABI expression gcc and clang write for a virtual base, `DW_OP_dup; DW_OP_deref;
-/// <constant N>; DW_OP_minus; DW_OP_deref; DW_OP_plus` (the object's address plus
-/// `*(*addr - N)`). `None` for any other expression, which Petard does not evaluate.
+/// The complete object that members' virtual bases are checked against (#718): the
+/// requested type, or a data member of class type inside it. Its scoped name (as a
+/// demangled RTTI name spells it, looked up only for a live object), its offset from the
+/// outermost object and its DWARF size. A data member is `exact`: always a complete
+/// object of its declared class, never a base of a more derived one.
+struct Anchor {
+    name: Option<String>,
+    at: Option<u64>,
+    size: Option<u64>,
+    exact: bool,
+}
+
+impl Anchor {
+    fn new<'a>(
+        dwarf: &gimli::Dwarf<Reader<'a>>,
+        unit: &gimli::Unit<Reader<'a>>,
+        class: gimli::UnitOffset,
+        at: Option<u64>,
+        size: Option<u64>,
+        live: Option<&Live<'_>>,
+        exact: bool,
+    ) -> Self {
+        let name = live
+            .and_then(|_| qualified_name(dwarf, unit, class))
+            .map(|n| n.strip_prefix("::").map(str::to_string).unwrap_or(n));
+        Anchor {
+            name,
+            at,
+            size,
+            exact,
+        }
+    }
+}
+
+/// A virtual base being placed: the offset (from the outermost object) of the subobject
+/// whose class names it, the base's size and scoped class name, and the complete object
+/// holding them.
+struct Placing<'p> {
+    obj: u64,
+    size: u64,
+    class: &'p str,
+    anchor: &'p Anchor,
+}
+
 /// The offset from the outermost object of a virtual base of the class at `class` (in
-/// `unit`), whose subobject sits `obj` bytes in, from what its vtable says (#709). Only
-/// when the vtable describes an object of that class: the class is the RTTI's class or
-/// one it derives from. That object (from offset-to-top, or for a construction vtable the
-/// complete object being built around it) must hold the subobject and all `size` bytes
-/// of the base, measured with its class's DWARF size. `None` otherwise.
+/// `unit`), whose subobject sits `placing.obj` bytes in, from what its vtable says
+/// (#709). Only when the vtable describes an object holding a subobject of that class
+/// exactly where the vptr is (#718): the RTTI's class, or one of its bases offset-to-top
+/// bytes into it; and when that object holds the anchor (the requested type, or the data
+/// member of class type the subobject is in) where its DWARF layout puts it: the anchor's
+/// class is the object's class or one of its bases at the offset that the subobject's
+/// own DWARF offset in the anchor gives, or for a construction vtable the complete object
+/// being built, at its start. A data member anchor must be the object itself (its class
+/// the RTTI's, or the complete one being built, at offset 0). That object (from offset-to-top, or for a construction
+/// vtable the complete object being built around it) must hold the anchor and all
+/// `placing.size` bytes of the base, measured with its class's DWARF size. `None`
+/// otherwise.
 fn place_virtual_base<'a>(
     dwarf: &gimli::Dwarf<Reader<'a>>,
     unit: &gimli::Unit<Reader<'a>>,
     class: gimli::UnitOffset,
-    obj: u64,
-    size: u64,
+    placing: &Placing<'_>,
     facts: &VtableFacts,
     live: &Live<'_>,
 ) -> Option<u64> {
     let own = qualified_name(dwarf, unit, class)?;
     let own = own.strip_prefix("::").unwrap_or(&own);
-    if !facts.classes.iter().any(|c| c == own) {
+    // The vptr must be the address point of a subobject of this very class (#718): one
+    // offset-to-top bytes into the object the vtable describes. A vptr shared by another
+    // subobject (`L` asked for at the `A` that starts `struct X : A, L`) holds that
+    // subobject's virtual base offsets, not this class's.
+    let here = u64::try_from(facts.offset_to_top.checked_neg()?).ok()?;
+    if !facts
+        .subobjects
+        .iter()
+        .any(|s| s.class == own && s.at == here)
+    {
+        return None;
+    }
+    // The anchor must sit in that object where DWARF puts the subobject in the anchor: a
+    // vptr copied from elsewhere in the object (`L2`'s vptr set to `Y`'s primary one)
+    // agrees with itself but not with the layout of the requested type.
+    let anchor = placing.anchor;
+    let (Some(name), Some(anchor_at), Some(anchor_size)) =
+        (anchor.name.as_deref(), anchor.at, anchor.size)
+    else {
+        return None;
+    };
+    let obj = i128::from(placing.obj);
+    let begin = i128::from(here) - (obj - i128::from(anchor_at));
+    let built = matches!(&facts.construction,
+        Some((complete, before)) if complete == name && begin == -i128::from(*before));
+    // A data member is a complete object of its class: a vtable of a class derived from it
+    // (a `W : Y` vptr copied into a `Y` member) would place bases past the member.
+    let anchored = built
+        || match (anchor.exact, &facts.construction) {
+            (true, Some(_)) => false,
+            (true, None) => begin == 0 && facts.subobjects.first().is_some_and(|s| s.class == name),
+            (false, _) => facts
+                .subobjects
+                .iter()
+                .any(|s| s.class == name && i128::from(s.at) == begin),
+        };
+    if !anchored {
         return None;
     }
     let (whole, before) = match &facts.construction {
-        None => (facts.classes.first()?, 0),
+        None => (&facts.subobjects.first()?.class, 0),
         Some((complete, at)) => (complete, *at),
     };
-    let whole_size = {
+    // Classes are told apart by name, so every class the checks rely on (the virtual
+    // base's own class too) must have one name program-wide (#718): not in an anonymous
+    // namespace, where each translation
+    // unit has its own class of that name (another unit's vtable would pass for this
+    // one's), and with every DWARF definition of that name alike.
+    let unique_size = |class: &str| {
+        if class.contains("(anonymous namespace)") {
+            return None;
+        }
         let mut sizes = live.sizes.borrow_mut();
         *sizes
-            .entry(whole.clone())
-            .or_insert_with(|| class_size_named(dwarf, whole))
-    }?;
-    let obj = i128::from(obj);
+            .entry(class.to_string())
+            .or_insert_with(|| class_size_named(dwarf, class))
+    };
+    unique_size(own)?;
+    unique_size(name)?;
+    unique_size(placing.class)?;
+    let whole_size = unique_size(whole)?;
     let start = obj + i128::from(facts.offset_to_top) - i128::from(before);
     let end = start + i128::from(whole_size);
     let at = obj + i128::from(facts.vbase_offset);
-    let holds = start <= obj && obj < end && start <= at && at + i128::from(size) <= end;
-    holds.then(|| u64::try_from(at).ok()).flatten()
+    let anchor_at = i128::from(anchor_at);
+    let holds = start <= anchor_at
+        && anchor_at + i128::from(anchor_size) <= end
+        && start <= obj
+        && obj < end
+        && start <= at
+        && at + i128::from(placing.size) <= end;
+    if !holds {
+        return None;
+    }
+    // Virtual bases lie apart from each other and from the object's non-virtual layout
+    // (#718): a vbase offset landing on a member, a vptr or another virtual base is not
+    // where the compiler put the base, whatever the vtable says (a program can rewrite
+    // its vtable through `mprotect`). Every virtual base the RTTI lists is laid out with
+    // its class's own non-virtual layout; a virtual base appears at one offset only, a
+    // dynamic one must hold a genuine vptr there, and only a nearly empty one (a vptr and
+    // nothing else) may share the vptr at its own start with another subobject.
+    let extents_of = |class: &str| {
+        let mut extents = live.extents.borrow_mut();
+        extents
+            .entry(class.to_string())
+            .or_insert_with(|| class_extents_named(dwarf, class))
+            .clone()
+    };
+    // `(class, offset from the complete object's start, extents, nearly empty)`.
+    let mut groups: Vec<(&str, i128, Vec<Extent>, bool)> =
+        vec![(whole.as_str(), 0, extents_of(whole)?, false)];
+    for v in facts.subobjects.iter().filter(|s| s.virtual_base) {
+        let place = i128::from(before) + i128::from(v.at);
+        match groups.iter().skip(1).find(|g| g.0 == v.class) {
+            Some(g) if g.1 == place => continue,
+            Some(_) => return None,
+            None => {}
+        }
+        unique_size(&v.class)?;
+        let extents = extents_of(&v.class)?;
+        let dynamic = extents.iter().any(|e| e.vptr && e.at == 0);
+        if dynamic && !v.address_point {
+            return None;
+        }
+        let nearly_empty = dynamic && extents.iter().all(|e| e.vptr);
+        groups.push((v.class.as_str(), place, extents, nearly_empty));
+    }
+    // The base placed here must be the one the RTTI lists, where it lists it.
+    let rel = at - start;
+    if !groups
+        .iter()
+        .skip(1)
+        .any(|g| g.0 == placing.class && g.1 == rel)
+    {
+        return None;
+    }
+    for (i, a) in groups.iter().enumerate() {
+        for b in &groups[i + 1..] {
+            for x in &a.2 {
+                for y in &b.2 {
+                    let (xo, yo) = (a.1 + i128::from(x.at), b.1 + i128::from(y.at));
+                    let overlap = xo < yo + i128::from(y.size) && yo < xo + i128::from(x.size);
+                    let shared = x.vptr && y.vptr && xo == yo && (a.3 || b.3);
+                    if overlap && !shared {
+                        return None;
+                    }
+                }
+            }
+        }
+    }
+    u64::try_from(at).ok()
+}
+
+/// How deep [`class_extents_named`] expands members and non-virtual bases: a class
+/// nested deeper is refused rather than measured in part (#718).
+const EXTENT_DEPTH: usize = 64;
+
+/// Bytes that a class's non-virtual layout takes: a data member (of the class or of a
+/// non-virtual base, at any depth) or a vptr, at `at` from the class's start.
+#[derive(Debug, Clone, Copy)]
+struct Extent {
+    at: u64,
+    size: u64,
+    vptr: bool,
+}
+
+/// The [`Extent`]s of the class whose scoped name is `name`, from its first DWARF
+/// definition (all of them alike, see [`class_size_named`]); `None` when it is not found.
+/// Virtual bases have no offset without a live object, so their members are not among
+/// them.
+fn class_extents_named(dwarf: &gimli::Dwarf<Reader<'_>>, name: &str) -> Option<Vec<Extent>> {
+    let extents = |unit: &gimli::Unit<Reader<'_>>| {
+        let mut found = None;
+        walk_scopes(dwarf, unit, |e, path| {
+            if is_class_definition(e) && path_name(path).as_deref() == Some(name) {
+                found = Some(e.offset());
+                return false;
+            }
+            true
+        });
+        let class = found?;
+        let anchor = Anchor::new(dwarf, unit, class, Some(0), None, None, false);
+        let mut members = Vec::new();
+        collect_members(
+            dwarf,
+            unit,
+            class,
+            "",
+            Some(0),
+            EXTENT_DEPTH,
+            None,
+            &anchor,
+            &mut members,
+        )
+        .ok()?;
+        // Nesting level of a member: its name's `.`s, a vptr's own (`_vptr.L0`) aside.
+        let level = |name: &str| name.replace("_vptr.", "_vptr$").matches('.').count();
+        // The virtual bases, at any depth: they have no offset without a live object, and
+        // neither do their members.
+        let virtual_bases: Vec<String> = members
+            .iter()
+            .filter(|m| m.base == Some(BaseKind::Virtual))
+            .map(|m| format!("{}.", m.name))
+            .collect();
+        let mut extents = Vec::new();
+        for m in members {
+            // Members past the nesting limit were not expanded: the layout is incomplete
+            // (#718), as it is when any other member has no known offset or size.
+            (level(&m.name) < EXTENT_DEPTH).then_some(())?;
+            if m.base.is_some() {
+                continue;
+            }
+            if virtual_bases.iter().any(|v| m.name.starts_with(v.as_str())) {
+                continue;
+            }
+            let vptr = m.name.starts_with("_vptr") || m.name.contains("._vptr");
+            extents.push(Extent {
+                at: m.offset?,
+                size: m.size?,
+                vptr,
+            });
+        }
+        Some(extents)
+    };
+    let mut units = dwarf.units();
+    while let Ok(Some(h)) = units.next() {
+        if let Some(found) = dwarf.unit(h).ok().as_ref().and_then(extents) {
+            return Some(found);
+        }
+    }
+    let mut types = dwarf.type_units();
+    while let Ok(Some(h)) = types.next() {
+        if let Some(found) = dwarf.unit(h).ok().as_ref().and_then(extents) {
+            return Some(found);
+        }
+    }
+    None
 }
 
 /// The DWARF byte size of the class definitions whose scoped name is `name` (`n1::L`,
-/// `L`, `(anonymous namespace)::X`), as a demangled RTTI name spells it; `None` when none
-/// is found or two disagree.
+/// `L`), as a demangled RTTI name spells it; `None` when none is found or two differ.
+/// Every definition is checked (#718), the scan stopping at the first that differs in
+/// its size or its direct members and bases (each one's kind, name, offset or vtable
+/// slot, and type), so that two classes sharing a name (an ODR violation) are not taken
+/// for one.
 fn class_size_named(dwarf: &gimli::Dwarf<Reader<'_>>, name: &str) -> Option<u64> {
-    let mut sizes = Vec::new();
+    let mut first: Option<ClassShape> = None;
+    let mut agree = true;
     let mut scan = |unit: &gimli::Unit<Reader<'_>>| {
         walk_scopes(dwarf, unit, |e, path| {
             if is_class_definition(e) && path_name(path).as_deref() == Some(name) {
-                sizes.push(
-                    e.attr_value(gimli::DW_AT_byte_size)
-                        .and_then(|v| v.udata_value()),
-                );
+                let shape = class_shape(dwarf, unit, e);
+                agree &= shape.is_some() && *first.get_or_insert_with(|| shape.clone()) == shape;
             }
-            sizes.len() <= PASSING_DEFINITIONS
+            agree
         });
+        agree
     };
     let mut units = dwarf.units();
     while let Ok(Some(h)) = units.next() {
         if let Ok(u) = dwarf.unit(h) {
-            scan(&u);
+            if !scan(&u) {
+                return None;
+            }
         }
     }
     let mut types = dwarf.type_units();
     while let Ok(Some(h)) = types.next() {
         if let Ok(u) = dwarf.unit(h) {
-            scan(&u);
+            if !scan(&u) {
+                return None;
+            }
         }
     }
-    let first = (*sizes.first()?)?;
-    sizes.iter().all(|s| *s == Some(first)).then_some(first)
+    first.flatten()?.0
+}
+
+/// A class definition's size and its direct members and bases: `(tag, name, offset,
+/// virtual base slot, type name)` each.
+type ClassShape = Option<(
+    Option<u64>,
+    Vec<(
+        gimli::DwTag,
+        Option<String>,
+        Option<u64>,
+        Option<u64>,
+        String,
+    )>,
+)>;
+
+/// The [`ClassShape`] of the class definition `e` in `unit`; `None` when its children
+/// cannot be read.
+fn class_shape<'a>(
+    dwarf: &gimli::Dwarf<Reader<'a>>,
+    unit: &gimli::Unit<Reader<'a>>,
+    e: &gimli::DebuggingInformationEntry<Reader<'a>>,
+) -> ClassShape {
+    let size = e
+        .attr_value(gimli::DW_AT_byte_size)
+        .and_then(|v| v.udata_value());
+    let mut kids = Vec::new();
+    let mut tree = unit.entries_tree(Some(e.offset())).ok()?;
+    let root = tree.root().ok()?;
+    let mut children = root.children();
+    while let Some(child) = children.next().ok()? {
+        let m = child.entry();
+        let keep = match m.tag() {
+            gimli::DW_TAG_member => m.attr_value(gimli::DW_AT_declaration).is_none(),
+            gimli::DW_TAG_inheritance => true,
+            _ => false,
+        };
+        if !keep {
+            continue;
+        }
+        let ty = m
+            .attr_value(gimli::DW_AT_type)
+            .and_then(|v| resolve_ref(dwarf, unit, v))
+            .map(|(other, o)| describe_type(dwarf, other.as_ref().unwrap_or(unit), o, 0).0)
+            .unwrap_or_default();
+        kids.push((
+            m.tag(),
+            die_name(dwarf, unit, m),
+            member_location(m, unit.encoding()),
+            vbase_slot(m, unit.encoding()),
+            ty,
+        ));
+    }
+    Some((size, kids))
 }
 
 /// The C++ name a scope path spells without a leading `::` (`n1::L`, `(anonymous
@@ -5879,6 +6347,11 @@ fn path_name(path: &[ScopeStep]) -> Option<String> {
     Some(steps.join("::"))
 }
 
+/// The bytes `N` below the vptr where the vtable holds the offset of the virtual base that
+/// `m` (a `DW_TAG_inheritance`) names: its `DW_AT_data_member_location` is the Itanium C++
+/// ABI expression gcc and clang write for a virtual base, `DW_OP_dup; DW_OP_deref;
+/// <constant N>; DW_OP_minus; DW_OP_deref; DW_OP_plus` (the object's address plus
+/// `*(*addr - N)`). `None` for any other expression, which Petard does not evaluate.
 fn vbase_slot(
     m: &gimli::DebuggingInformationEntry<Reader<'_>>,
     encoding: gimli::Encoding,
