@@ -33,11 +33,7 @@ impl DebugSession {
             .and(tid)
             .and_then(|t| mem_regs::parse_maps(t.as_raw()).ok())
             .unwrap_or_default();
-        let source = Source {
-            resolver: &resolver,
-            path: &path,
-            maps: &maps,
-        };
+        let source = Source::new(&resolver, &path, &maps);
         let read = |obj: u64, slot: u64, size: u8| {
             vtable_facts(&source, tid?, addr?.wrapping_add(obj), slot, size)
         };
@@ -163,11 +159,7 @@ impl DebugSession {
         let maps = tid
             .and_then(|t| mem_regs::parse_maps(t.as_raw()).ok())
             .unwrap_or_default();
-        let source = Source {
-            resolver: &resolver,
-            path: &path,
-            maps: &maps,
-        };
+        let source = Source::new(&resolver, &path, &maps);
         let read = |obj: u64, slot: u64, size: u8| {
             vtable_facts(&source, tid?, base.wrapping_add(obj), slot, size)
         };
@@ -223,14 +215,160 @@ impl DebugSession {
 }
 
 /// Where vtables and typeinfo may be read from (#718): the module whose DWARF gives the
-/// layout, and the target's mappings.
+/// layout, and the target's mappings. Their words are read from that module's ELF file
+/// on disk (`image`, loaded on first use), not from the process: a program can rewrite
+/// its own vtable pages at runtime (`mprotect`), but not the binary.
 struct Source<'a> {
     resolver: &'a Resolver,
     path: &'a str,
     maps: &'a [MapEntry],
+    image: std::cell::OnceCell<Option<FileImage>>,
+}
+
+/// A pointer word of the ELF file as the dynamic loader fills it in.
+#[derive(Debug, Clone)]
+enum FilePtr {
+    /// A runtime address in the module (a `RELATIVE` relocation, or the plain bytes of a
+    /// module that is not relocated).
+    Addr(u64),
+    /// The mangled name of a symbol the word is relocated against, and the addend
+    /// (`_ZTVN10__cxxabiv121__vmi_class_type_infoE` + 16).
+    Sym(String, i64),
+}
+
+/// A dynamic relocation: the symbol's name (`None` for a `RELATIVE` one) and the addend;
+/// `None` for a kind Petard does not apply.
+type FileReloc = Option<(Option<String>, i64)>;
+
+/// The bytes of the module's ELF file and its dynamic relocations (#718).
+struct FileImage {
+    data: Vec<u8>,
+    /// `(link-time address, size, file offset)` of each section with bytes in the file.
+    sections: Vec<(u64, u64, u64)>,
+    /// Dynamic relocations by link-time address.
+    relocs: HashMap<u64, FileReloc>,
+}
+
+impl FileImage {
+    fn load(path: &str) -> Option<Self> {
+        use object::{Object, ObjectSection, ObjectSymbol, ObjectSymbolTable};
+        let data = std::fs::read(path).ok()?;
+        let file = object::File::parse(&*data).ok()?;
+        if file.format() != object::BinaryFormat::Elf || !file.is_little_endian() {
+            return None;
+        }
+        let sections = file
+            .sections()
+            .filter(|s| s.address() != 0)
+            .filter_map(|s| {
+                let (off, size) = s.file_range()?;
+                Some((s.address(), size, off))
+            })
+            .collect();
+        let relative = match file.architecture() {
+            object::Architecture::X86_64 => object::elf::R_X86_64_RELATIVE,
+            object::Architecture::I386 => object::elf::R_386_RELATIVE,
+            object::Architecture::Aarch64 => object::elf::R_AARCH64_RELATIVE,
+            _ => return None,
+        };
+        let dynsyms = file.dynamic_symbol_table();
+        let mut relocs = HashMap::new();
+        for (at, r) in file.dynamic_relocations().into_iter().flatten() {
+            let object::RelocationFlags::Elf { r_type } = r.flags() else {
+                relocs.insert(at, None);
+                continue;
+            };
+            let target = match r.target() {
+                object::RelocationTarget::Absolute if r_type == relative => Some(None),
+                object::RelocationTarget::Symbol(i) => dynsyms
+                    .as_ref()
+                    .and_then(|t| t.symbol_by_index(i).ok())
+                    .and_then(|s| s.name().ok().map(str::to_string))
+                    .map(Some),
+                _ => None,
+            };
+            let explicit = !r.has_implicit_addend();
+            relocs.insert(at, target.filter(|_| explicit).map(|t| (t, r.addend())));
+        }
+        Some(Self {
+            data,
+            sections,
+            relocs,
+        })
+    }
+
+    /// The `len` (at most 8) bytes at link-time address `at`, little-endian.
+    fn bytes(&self, at: u64, len: u64) -> Option<u64> {
+        let end = at.checked_add(len)?;
+        let (start, _, off) = *self
+            .sections
+            .iter()
+            .find(|(s, n, _)| *s <= at && end <= s.saturating_add(*n))?;
+        let from = usize::try_from(off.checked_add(at - start)?).ok()?;
+        let raw = self
+            .data
+            .get(from..from.checked_add(usize::try_from(len).ok()?)?)?;
+        let mut buf = [0u8; 8];
+        buf.get_mut(..raw.len())?.copy_from_slice(raw);
+        Some(u64::from_le_bytes(buf))
+    }
 }
 
 impl Source<'_> {
+    fn new<'a>(resolver: &'a Resolver, path: &'a str, maps: &'a [MapEntry]) -> Source<'a> {
+        Source {
+            resolver,
+            path,
+            maps,
+            image: std::cell::OnceCell::new(),
+        }
+    }
+
+    /// The module's file image, and the link-time address and load bias of runtime `at`.
+    fn file_at(&self, at: u64) -> Option<(&FileImage, u64, u64)> {
+        let (path, link, bias) = self.resolver.module_of(at)?;
+        (path == self.path).then_some(())?;
+        let image = self.image.get_or_init(|| FileImage::load(self.path));
+        Some((image.as_ref()?, link, bias))
+    }
+
+    /// The constant `len`-byte word (offset-to-top, a vbase offset, typeinfo flags) at
+    /// runtime `at`, from the file; `None` when a relocation applies there.
+    fn constant(&self, at: u64, len: u64) -> Option<u64> {
+        let (image, link, _) = self.file_at(at)?;
+        (!image.relocs.contains_key(&link)).then_some(())?;
+        image.bytes(link, len)
+    }
+
+    /// The pointer word at runtime `at`, from the file and its dynamic relocations.
+    fn pointer(&self, at: u64, len: u64) -> Option<FilePtr> {
+        let (image, link, bias) = self.file_at(at)?;
+        match image.relocs.get(&link) {
+            Some(Some((None, addend))) => Some(FilePtr::Addr(bias.checked_add_signed(*addend)?)),
+            Some(Some((Some(name), addend))) => Some(FilePtr::Sym(name.clone(), *addend)),
+            Some(None) => None,
+            // A module that is not relocated holds the address itself.
+            None => (bias == 0).then(|| image.bytes(link, len).map(FilePtr::Addr))?,
+        }
+    }
+
+    /// The runtime address the pointer word at `at` holds, when it lies in this module: a
+    /// symbol relocation (a typeinfo the executable exports) is followed only to this
+    /// module's own definition, which the dynamic loader finds first.
+    fn address(&self, at: u64, len: u64) -> Option<u64> {
+        match self.pointer(at, len)? {
+            FilePtr::Addr(a) => Some(a),
+            FilePtr::Sym(name, addend) => {
+                let a = self.resolver.resolve(&serde_json::json!(name)).ok()?;
+                let l = self.resolver.locate(a)?;
+                let own = l.module == self.path && l.offset == 0;
+                own.then_some(())?;
+                (l.mangled.as_deref() == Some(name.as_str())).then_some(())?;
+                a.checked_add_signed(addend)
+            }
+        }
+    }
+
     /// Whether the `len` bytes at `at` lie in one non-writable mapping.
     fn read_only(&self, at: u64, len: u64) -> bool {
         let Some(end) = at.checked_add(len) else {
@@ -259,7 +397,9 @@ impl Source<'_> {
 /// DWARF gives the layout (#718): a class of the same name in a shared library (built
 /// with hidden visibility, so with its own vtable and typeinfo) can have another layout.
 /// Every vtable and typeinfo word read must lie in a non-writable mapping: a vtable the
-/// program can write (`-z norelro`) could say anything.
+/// program can write (`-z norelro`) could say anything. Only the vptr comes from the
+/// process: every vtable and typeinfo word is read from the module's file (see
+/// [`Source`]), which a program rewriting its vtable pages at runtime cannot change.
 fn vtable_facts(
     source: &Source<'_>,
     tid: Pid,
@@ -305,7 +445,9 @@ fn vtable_facts(
     {
         return None;
     }
-    let offset_to_top = signed(word(header)?);
+    // Offset-to-top, the RTTI and the vbase offset come from the file, so a vtable the
+    // program rewrote at runtime says what the compiler wrote.
+    let offset_to_top = signed(source.constant(header, w)?);
     if offset_to_top > 0 {
         return None;
     }
@@ -320,7 +462,7 @@ fn vtable_facts(
                     && at - l.offset == start
             })
     };
-    let rtti = word(vptr - w)?;
+    let rtti = source.address(vptr - w, w)?;
     let subobjects = rtti_subobjects(source, tid, rtti, w, top, &in_group)?;
     let first = subobjects.first().map(|s| s.class.as_str());
     let demangled = table.symbol.as_deref()?;
@@ -338,7 +480,7 @@ fn vtable_facts(
         None
     };
     Some(crate::symbols::VtableFacts {
-        vbase_offset: signed(word(at)?),
+        vbase_offset: signed(source.constant(at, w)?),
         offset_to_top,
         subobjects,
         construction,
@@ -354,8 +496,10 @@ fn vtable_facts(
 /// non-virtual base sits `offset_flags >> 8` bytes into the class naming it; a virtual
 /// one (flag 1) where the vbase offset `offset_flags >> 8` bytes from that class's live
 /// vptr says, with the slot below the vptr's header in the vtable group (`in_group`).
-/// Another kind, or a base that is not a typeinfo symbol in `module`, adds nothing. A base repeated
-/// non-virtually is listed at each of its offsets.
+/// Another kind, or a base that is not a typeinfo symbol in `module`, gives `None`. A
+/// base repeated non-virtually is listed at each of its offsets. Offset-to-top words,
+/// vbase offsets, RTTI words and typeinfo contents are read from the module's ELF file
+/// (see [`Source`]); only the vptrs come from the process.
 ///
 /// Every vptr relied on must be a genuine address point of its subobject in the group
 /// (#718): the object's own at `top`, and that of each subobject whose class has a
@@ -401,8 +545,8 @@ fn rtti_subobjects(
         let ok = vptr.is_multiple_of(w)
             && in_group(header)
             && in_group(vptr - w)
-            && signed(word(header)?) == -i64::try_from(at).ok()?
-            && word(vptr - w)? == rtti;
+            && signed(source.constant(header, w)?) == -i64::try_from(at).ok()?
+            && source.address(vptr - w, w)? == rtti;
         ok.then_some(vptr)
     };
     // A virtual base of a class whose vptr is `vptr`: `off` bytes from it is the base's
@@ -410,7 +554,7 @@ fn rtti_subobjects(
     let virtual_at = |vptr: u64, off: i64| {
         let slot = vptr.checked_add_signed(off)?;
         (off < -2 * w as i64 && in_group(slot)).then_some(())?;
-        Some(signed(word(slot)?))
+        Some(signed(source.constant(slot, w)?))
     };
     address_point(0)?;
     let subobject = |class: String, at: u64, virtual_base: bool| crate::symbols::Subobject {
@@ -422,52 +566,47 @@ fn rtti_subobjects(
     let mut out = vec![subobject(named(rtti)?, 0, false)];
     let mut queue = std::collections::VecDeque::from([(rtti, 0u64)]);
     let mut seen = vec![(rtti, 0u64)];
+    // Every typeinfo word comes from the file too. A typeinfo object of a kind Petard
+    // does not read, a word it cannot take from the file, or a base it cannot name
+    // (one whose typeinfo another module holds, `std::runtime_error`) refuses the whole
+    // list: a subobject left out would escape the caller's overlap checks.
     while let Some((ti, at)) = queue.pop_front() {
-        if seen.len() > 256 {
-            break;
-        }
-        let kind = word(ti)
-            .and_then(|v| resolver.locate(v))
-            .and_then(|l| l.mangled);
-        let bases: Vec<(u64, u64, bool)> = match kind.as_deref() {
-            Some(k) if k.contains("__si_class_type_info") => word(ti + 2 * w)
-                .filter(|_| source.read_only(ti + 2 * w, w))
-                .map(|b| (b, at, false))
-                .into_iter()
-                .collect(),
-            Some(k) if k.contains("__vmi_class_type_info") => {
-                let mut count = [0u8; 4];
-                if !source.read_only(ti + 2 * w, 8)
-                    || read_proc_mem(tid, ti + 2 * w + 4, &mut count).is_err()
-                {
-                    continue;
-                }
-                let count = u64::from(u32::from_le_bytes(count)).min(64);
-                let entries: Vec<(u64, i64)> = (0..count)
-                    .filter_map(|i| {
-                        let entry = ti + 2 * w + 8 + i * 2 * w;
-                        source.read_only(entry, 2 * w).then_some(())?;
-                        Some((word(entry)?, signed(word(entry + w)?)))
-                    })
-                    .collect();
-                // A class with a virtual base is dynamic: its vptr must be genuine.
-                let vptr = match entries.iter().any(|(_, flags)| flags & 1 != 0) {
-                    true => Some(address_point(at)?),
-                    false => None,
-                };
-                entries
-                    .into_iter()
-                    .filter_map(|(base, flags)| {
-                        let off = match (flags & 1, vptr) {
-                            (0, _) => flags >> 8,
-                            (_, Some(vptr)) => virtual_at(vptr, flags >> 8)?,
-                            (_, None) => return None,
-                        };
-                        Some((base, at.checked_add_signed(off)?, flags & 1 != 0))
-                    })
-                    .collect()
+        let kind = match source.pointer(ti, w)? {
+            FilePtr::Sym(name, _) => name,
+            FilePtr::Addr(v) => resolver.locate(v)?.mangled?,
+        };
+        let base_at = |at: u64| source.read_only(at, w).then(|| source.address(at, w))?;
+        let bases: Vec<(u64, u64, bool)> = if kind.contains("__si_class_type_info") {
+            vec![(base_at(ti + 2 * w)?, at, false)]
+        } else if kind.contains("__vmi_class_type_info") {
+            source.read_only(ti + 2 * w, 8).then_some(())?;
+            let count = source.constant(ti + 2 * w + 4, 4)?;
+            (count <= 64).then_some(())?;
+            let mut entries = Vec::new();
+            for i in 0..count {
+                let entry = ti + 2 * w + 8 + i * 2 * w;
+                source.read_only(entry, 2 * w).then_some(())?;
+                entries.push((base_at(entry)?, signed(source.constant(entry + w, w)?)));
             }
-            _ => Vec::new(),
+            // A class with a virtual base is dynamic: its vptr must be genuine.
+            let vptr = match entries.iter().any(|(_, flags)| flags & 1 != 0) {
+                true => Some(address_point(at)?),
+                false => None,
+            };
+            let mut bases = Vec::new();
+            for (base, flags) in entries {
+                let off = match (flags & 1, vptr) {
+                    (0, _) => flags >> 8,
+                    (_, Some(vptr)) => virtual_at(vptr, flags >> 8)?,
+                    (_, None) => return None,
+                };
+                bases.push((base, at.checked_add_signed(off)?, flags & 1 != 0));
+            }
+            bases
+        } else if kind.contains("__class_type_info") {
+            Vec::new()
+        } else {
+            return None;
         };
         for (base, off, virtual_base) in bases {
             let b = (base, off);
@@ -475,10 +614,9 @@ fn rtti_subobjects(
                 continue;
             }
             seen.push(b);
-            if let Some(name) = named(base) {
-                out.push(subobject(name, off, virtual_base));
-                queue.push_back(b);
-            }
+            (seen.len() <= 256).then_some(())?;
+            out.push(subobject(named(base)?, off, virtual_base));
+            queue.push_back(b);
         }
     }
     Some(out)

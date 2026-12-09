@@ -4556,6 +4556,71 @@ int main() {
             .2
     }
 
+    /// Needs g++. A virtual base stays off the non-virtual layout however deep the
+    /// non-virtual base chain holding it runs (#718): under 21 levels (`DD : L20`, `L0`'s
+    /// vptr at 0 and `a` at 8), a vbase offset landing on `L0::a` or the vptr is refused
+    /// and the genuine one placed; past the nesting limit (`DK : K70`) the layout cannot
+    /// be measured whole and the virtual base is refused.
+    #[test]
+    fn cpp_virtual_bases_stay_off_deep_base_chains() {
+        let mut src = String::from("struct L0 { virtual void f() {} int a; };\n");
+        for i in 1..=20 {
+            src += &format!("struct L{i} : L{} {{}};\n", i - 1);
+        }
+        src += "struct K0 { virtual void f() {} int a; };\n";
+        for i in 1..=70 {
+            src += &format!("struct K{i} : K{} {{}};\n", i - 1);
+        }
+        src += "struct W2 { int v; };\n\
+                struct DD : L20, virtual W2 { int z; } g_dd;\n\
+                struct DK : K70, virtual W2 { int z; } g_dk;\n\
+                int main() { return g_dd.z + g_dk.z; }\n";
+        for (cc, flags) in cxx_runs(&[&["-gdwarf-5"], &["-gdwarf-4", "-fdebug-types-section"]]) {
+            let tag = format!("{cc}{}", flags.join(""));
+            let dir = crate::review::test_support::scratch(&format!("718-deep-{tag}"));
+            fs::write(dir.join("d.cpp"), &src).unwrap();
+            let mut args = vec!["-O0", "-g"];
+            args.extend(flags);
+            if cc.contains("clang") {
+                args.push("-fstandalone-debug");
+            }
+            args.extend(["d.cpp", "-o", "d"]);
+            compile(&dir, cc, &args);
+            let path = dir.join("d");
+            let path = path.to_str().unwrap();
+            let facts = |class: &'static str, vbase: i64| {
+                move |obj: u64, _: u64, _: u8| {
+                    Some(VtableFacts {
+                        vbase_offset: vbase - obj as i64,
+                        offset_to_top: -(obj as i64),
+                        subobjects: [(class, 0, false), ("W2", vbase as u64, true)]
+                            .iter()
+                            .map(|(c, at, v)| Subobject {
+                                class: c.to_string(),
+                                at: *at,
+                                virtual_base: *v,
+                                address_point: false,
+                            })
+                            .collect(),
+                        construction: None,
+                    })
+                }
+            };
+            let placed = |ty: &str, read: &VbaseReader<'_>| {
+                let (_, _, members) = type_layout_live(path, ty, 1, Some(read)).unwrap();
+                members.iter().find(|m| m.name == "W2").unwrap().offset
+            };
+            assert_eq!(placed("DD", &facts("DD", 16)), Some(16), "{tag}");
+            assert_eq!(placed("DD", &facts("DD", 8)), None, "{tag}: onto L0::a");
+            assert_eq!(placed("DD", &facts("DD", 0)), None, "{tag}: onto the vptr");
+            assert_eq!(
+                placed("DK", &facts("DK", 16)),
+                None,
+                "{tag}: past the limit"
+            );
+        }
+    }
+
     /// Needs g++. C++ base classes are listed as subobjects named by their class, at the
     /// offsets the program itself computes (`static_cast` pointer differences): single,
     /// multiple, empty (EBO) and nested inheritance, with each base's own members and its
@@ -6090,6 +6155,10 @@ fn place_virtual_base<'a>(
     u64::try_from(at).ok()
 }
 
+/// How deep [`class_extents_named`] expands members and non-virtual bases: a class
+/// nested deeper is refused rather than measured in part (#718).
+const EXTENT_DEPTH: usize = 64;
+
 /// Bytes that a class's non-virtual layout takes: a data member (of the class or of a
 /// non-virtual base, at any depth) or a vptr, at `at` from the class's start.
 #[derive(Debug, Clone, Copy)]
@@ -6122,26 +6191,40 @@ fn class_extents_named(dwarf: &gimli::Dwarf<Reader<'_>>, name: &str) -> Option<V
             class,
             "",
             Some(0),
-            16,
+            EXTENT_DEPTH,
             None,
             &anchor,
             &mut members,
         )
         .ok()?;
-        Some(
-            members
-                .into_iter()
-                .filter(|m| m.base.is_none())
-                .filter_map(|m| {
-                    let vptr = m.name.starts_with("_vptr") || m.name.contains("._vptr");
-                    Some(Extent {
-                        at: m.offset?,
-                        size: m.size?,
-                        vptr,
-                    })
-                })
-                .collect(),
-        )
+        // Nesting level of a member: its name's `.`s, a vptr's own (`_vptr.L0`) aside.
+        let level = |name: &str| name.replace("_vptr.", "_vptr$").matches('.').count();
+        // The virtual bases, at any depth: they have no offset without a live object, and
+        // neither do their members.
+        let virtual_bases: Vec<String> = members
+            .iter()
+            .filter(|m| m.base == Some(BaseKind::Virtual))
+            .map(|m| format!("{}.", m.name))
+            .collect();
+        let mut extents = Vec::new();
+        for m in members {
+            // Members past the nesting limit were not expanded: the layout is incomplete
+            // (#718), as it is when any other member has no known offset or size.
+            (level(&m.name) < EXTENT_DEPTH).then_some(())?;
+            if m.base.is_some() {
+                continue;
+            }
+            if virtual_bases.iter().any(|v| m.name.starts_with(v.as_str())) {
+                continue;
+            }
+            let vptr = m.name.starts_with("_vptr") || m.name.contains("._vptr");
+            extents.push(Extent {
+                at: m.offset?,
+                size: m.size?,
+                vptr,
+            });
+        }
+        Some(extents)
     };
     let mut units = dwarf.units();
     while let Ok(Some(h)) = units.next() {
