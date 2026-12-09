@@ -37,29 +37,23 @@ fn step_off_passes() -> usize {
 pub(crate) static STEP_OFF_RETRIES_AWAITING_SIGTRAP_FOR_TEST: std::sync::atomic::AtomicUsize =
     std::sync::atomic::AtomicUsize::new(0);
 
-/// Before a step-off retry of `tid`: while `STEP_OFF_RETRIES_AWAITING_SIGTRAP_FOR_TEST`
-/// is non-zero, take one off it and wait up to a second for a SIGTRAP pending on `tid`
-/// or its process. Does nothing outside tests.
+/// Tests only: before a step-off retry of `tid`, while
+/// `STEP_OFF_RETRIES_AWAITING_SIGTRAP_FOR_TEST` is non-zero, take one off it and wait up
+/// to a second for a SIGTRAP pending on `tid` or its process.
+#[cfg(test)]
 fn await_sigtrap_before_retry_for_test(tid: i32) {
-    #[cfg(test)]
+    use std::sync::atomic::Ordering::SeqCst;
+    let take = |n: usize| n.checked_sub(1);
+    if STEP_OFF_RETRIES_AWAITING_SIGTRAP_FOR_TEST
+        .fetch_update(SeqCst, SeqCst, take)
+        .is_err()
     {
-        use std::sync::atomic::Ordering::SeqCst;
-        let take = |n: usize| n.checked_sub(1);
-        if STEP_OFF_RETRIES_AWAITING_SIGTRAP_FOR_TEST
-            .fetch_update(SeqCst, SeqCst, take)
-            .is_err()
-        {
-            return;
-        }
-        let deadline = std::time::Instant::now() + Duration::from_secs(1);
-        while pending_in(tid, libc::SIGTRAP) == (false, false)
-            && std::time::Instant::now() < deadline
-        {
-            std::thread::sleep(Duration::from_micros(20));
-        }
+        return;
     }
-    #[cfg(not(test))]
-    let _ = tid;
+    let deadline = std::time::Instant::now() + Duration::from_secs(1);
+    while pending_in(tid, libc::SIGTRAP) == (false, false) && std::time::Instant::now() < deadline {
+        std::thread::sleep(Duration::from_micros(20));
+    }
 }
 
 impl DebugSession {
@@ -350,6 +344,7 @@ impl DebugSession {
                     requeue.push((sig, si));
                 }
             }
+            #[cfg(test)]
             await_sigtrap_before_retry_for_test(tid);
             (end, watch_hit) = self.step_off_blocked(tid, addr, how)?;
         }
