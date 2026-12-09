@@ -83,16 +83,31 @@ pub fn parse_maps_text(text: &str) -> Vec<MemRegion> {
     text.lines().filter_map(parse_maps_line).collect()
 }
 
+/// The next space-separated field of `rest` and what follows it.
+fn maps_field(rest: &str) -> Option<(&str, &str)> {
+    let rest = rest.trim_start_matches(' ');
+    let end = rest.find(' ').unwrap_or(rest.len());
+    Some(&rest[..end])
+        .filter(|f| !f.is_empty())
+        .map(|f| (f, &rest[end..]))
+}
+
 fn parse_maps_line(line: &str) -> Option<MemRegion> {
-    let mut parts = line.split_whitespace();
-    let (start, end) = parts.next()?.split_once('-')?;
+    let (range, rest) = maps_field(line)?;
+    let (start, end) = range.split_once('-')?;
     let start = u64::from_str_radix(start, 16).ok()?;
     let end = u64::from_str_radix(end, 16).ok()?;
-    let perms = parts.next()?.to_string();
-    let offset = u64::from_str_radix(parts.next()?, 16).ok()?;
-    let dev = parts.next()?.to_string();
-    let inode = parts.next()?.parse::<u64>().ok()?;
-    let path = parts.collect::<Vec<_>>().join(" ");
+    let (perms, rest) = maps_field(rest)?;
+    let perms = perms.to_string();
+    let (offset, rest) = maps_field(rest)?;
+    let offset = u64::from_str_radix(offset, 16).ok()?;
+    let (dev, rest) = maps_field(rest)?;
+    let dev = dev.to_string();
+    let (inode, rest) = maps_field(rest)?;
+    let inode = inode.parse::<u64>().ok()?;
+    // The path is the rest of the line after the kernel's column padding, kept
+    // byte for byte (consecutive spaces, a trailing " (deleted)") (#731).
+    let path = rest.trim_start_matches(' ').to_string();
     let exec = perms.as_bytes().get(2) == Some(&b'x');
     let jit_like = exec && (path.is_empty() || path.starts_with("[anon"));
     let rwx = perms.starts_with("rwx");
@@ -471,6 +486,34 @@ ffffffffff600000-ffffffffff601000 --xp 00000000 00:00 0                  [vsysca
         assert_eq!(r.len(), 1);
         assert_eq!(r[0].path, "/tmp/my prog (deleted)");
         assert_eq!(r[0].group, "my prog (deleted)");
+    }
+
+    /// The path is the rest of the line after the padding, so consecutive spaces
+    /// survive with the trailing " (deleted)" (#731); an anonymous row's trailing
+    /// space is no path.
+    #[test]
+    fn path_keeps_consecutive_spaces_and_deleted_suffix() {
+        let text = "\
+00400000-00401000 r-xp 00001000 08:01 7                                  /tmp/a [x]  b   c (deleted)
+00402000-00403000 rw-p 00000000 00:00 0
+00403000-00404000 rw-p 00000000 00:00 0
+00404000-00405000 r--p 00000000 00:00 0                                  [anon:my  name]
+";
+        let r = parse_maps_text(text);
+        assert_eq!(r.len(), 4, "{r:?}");
+        assert_eq!(r[0].path, "/tmp/a [x]  b   c (deleted)");
+        assert_eq!(r[0].group, "a [x]  b   c (deleted)");
+        assert_eq!(
+            (r[0].offset, r[0].inode, r[0].dev.as_str()),
+            (0x1000, 7, "08:01")
+        );
+        assert_eq!(r[1].path, "");
+        assert_eq!(r[1].group, "anon");
+        assert_eq!(r[2].path, "");
+        assert_eq!(r[3].path, "[anon:my  name]");
+        // The `maps` row and its filters see the real name.
+        let row = crate::debug::MapEntry::from(&r[0]);
+        assert_eq!(row.path, "/tmp/a [x]  b   c (deleted)");
     }
 
     #[test]
