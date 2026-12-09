@@ -1186,3 +1186,110 @@ async fn detach_keeps_a_users_sigstop_held_beside_a_pass_through_signal() {
         "status {status:#x}: the SIGUSR1 was lost or changed; stops {seen:?}"
     );
 }
+
+/// `nthreads` threads in all (read from the file `nthreads`, else 1), each sleeping in
+/// a `usleep` loop; `ready` once they are made.
+const N_THREADS_FIXTURE: &str = r#"#include <pthread.h>
+#include <stdio.h>
+#include <unistd.h>
+
+static void *worker(void *arg) { (void)arg; for (;;) usleep(1000); }
+
+int main(void) {
+    pthread_t t;
+    int n = 1;
+    FILE *f = fopen("nthreads", "r");
+    if (f) {
+        if (fscanf(f, "%d", &n) != 1) n = 1;
+        fclose(f);
+    }
+    for (int i = 1; i < n; i++)
+        pthread_create(&t, 0, worker, 0);
+    setvbuf(stdout, 0, _IOLBF, 0);
+    printf("ready\n");
+    for (;;)
+        usleep(1000);
+}
+"#;
+
+/// `N_THREADS_FIXTURE` with `n` threads, attached, stopped at a user's SIGSTOP (sent
+/// to the process, or with `to_worker` to a worker with `tgkill`) that a `continue`
+/// reported.
+async fn at_a_users_sigstop(
+    name: &str,
+    n: usize,
+    to_worker: bool,
+) -> (Arc<Mutex<AppState>>, PipedTarget) {
+    let (state, root) = pthread_state(name, "nt", N_THREADS_FIXTURE).await;
+    std::fs::write(root.join("nthreads"), n.to_string()).unwrap();
+    let target = PipedTarget::spawn(&root, "nt");
+    let pid = target.pid();
+    target.expect_lines(&["ready"]);
+    bounded(&state, "attach", json!({ "pid": pid }), pid).await;
+    let worker = thread_rows(pid)
+        .iter()
+        .map(|r| r.0)
+        .find(|&t| t != pid as i64);
+    assert_eq!(worker.is_some(), n > 1, "{:?}", thread_rows(pid));
+    let cont = tokio::spawn({
+        let state = state.clone();
+        async move { call_tool("continue", json!({ "timeout_ms": 5000 }), &state).await }
+    });
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    foreign_sigstop(pid, worker.filter(|_| to_worker));
+    let stop = cont.await.unwrap().expect("continue");
+    assert_eq!(stop["stop_reason"]["kind"], "signal", "{stop}");
+    assert_eq!(stop["stop_reason"]["signal"], "SIGSTOP", "{stop}");
+    (state, target)
+}
+
+/// #676: a `continue` from a reported user SIGSTOP ends that stop (a resume does not
+/// deliver a SIGSTOP), so a `detach` after it lets the target go running, whatever its
+/// thread count and wherever the SIGSTOP was sent; `detach` at the reported stop keeps
+/// it, for every thread count too.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_users_sigstop_continued_past_is_not_kept_by_detach_for_any_thread_count() {
+    let _serial = crate::tracer::TEST_SERIAL.lock().await;
+    for n in [1, 2, 3, 8] {
+        for to_worker in [false, true].into_iter().filter(|&w| !w || n > 1) {
+            for continues in [0, 1, 3] {
+                let name = format!("sigstop-continued-{n}-{to_worker}-{continues}");
+                let (state, mut target) = at_a_users_sigstop(&name, n, to_worker).await;
+                let pid = target.pid();
+                for _ in 0..continues {
+                    let more = bounded(&state, "continue", json!({ "timeout_ms": 300 }), pid).await;
+                    assert_eq!(more["stop_reason"]["kind"], "timeout", "{more}");
+                }
+                bounded(&state, "detach", json!({}), pid).await;
+                if continues == 0 {
+                    stopped_untraced_then_continued(pid);
+                }
+                target.runs_untraced();
+            }
+        }
+    }
+}
+
+/// #676: each user's SIGSTOP is a stop of its own. One sent to a worker while the
+/// target is stopped at another (reported) one is reported by the next `continue`, and
+/// a `detach` there keeps it: the target is left stopped, every thread of it. So
+/// whether `detach` after some `continue`s leaves the target stopped depends on whether
+/// the last stop reported was a user's SIGSTOP, not on the thread count.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_second_users_sigstop_is_reported_and_kept_by_detach() {
+    let _serial = crate::tracer::TEST_SERIAL.lock().await;
+    let (state, mut target) = at_a_users_sigstop("sigstop-second", 3, false).await;
+    let pid = target.pid();
+    let worker = thread_rows(pid)
+        .iter()
+        .map(|r| r.0)
+        .find(|&t| t != pid as i64);
+    foreign_sigstop(pid, worker);
+    let second = bounded(&state, "continue", json!({ "timeout_ms": 5000 }), pid).await;
+    assert_eq!(second["stop_reason"]["kind"], "signal", "{second}");
+    assert_eq!(second["stop_reason"]["signal"], "SIGSTOP", "{second}");
+    assert_eq!(second["stop_reason"]["tid"].as_i64(), worker, "{second}");
+    bounded(&state, "detach", json!({}), pid).await;
+    stopped_untraced_then_continued(pid);
+    target.runs_untraced();
+}
