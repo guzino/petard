@@ -3154,3 +3154,240 @@ async fn a_mask_restore_that_faults_keeps_the_thread_watched() {
     assert_eq!(stop["stop_reason"]["exit_code"], 42, "{seen:?} {stop}");
     assert_eq!(read_u64_at(&state, "blk").await, 1, "{seen:?}");
 }
+
+/// `f` (an entry `push`) run as SIGUSR1's handler 20 times, with SIGTRAP blocked all
+/// along and a thread-directed SIGTRAP timer posting every 50 us: SIGTRAP is pending
+/// again within each stop (#677 N16, the P22 shape: a SIGTRAP storm whose handler a
+/// signal running `f` interrupted, here with SIGTRAP blocked throughout). A handler's
+/// entry returns to `__restore_rt`, which follows no call: each hit that merges into the
+/// pending SIGTRAP is ambiguous.
+const BLOCKED_TRAP_TIMER_FIXTURE: &str = r#"#define _GNU_SOURCE
+#include <signal.h>
+#include <string.h>
+#include <sys/syscall.h>
+#include <time.h>
+#include <unistd.h>
+#ifndef sigev_notify_thread_id
+#define sigev_notify_thread_id _sigev_un._tid
+#endif
+#define RUNS 20
+volatile unsigned long sink, entries;
+volatile long cnt;
+__attribute__((noinline)) long g(void) { return --cnt > 0 ? cnt : 0; }
+__attribute__((noinline)) void h(long x) { sink += x; }
+__attribute__((noinline, optimize("O1"))) void f(int s) { long x; (void)s; cnt = 1000; do { x = g(); h(x); } while (x); entries++; }
+int main(void) {
+    struct sigaction su;
+    memset(&su, 0, sizeof su);
+    su.sa_handler = f;
+    sigaction(SIGUSR1, &su, NULL);
+    sigset_t s;
+    sigemptyset(&s);
+    sigaddset(&s, SIGTRAP);
+    sigprocmask(SIG_BLOCK, &s, NULL);
+    struct sigevent sev;
+    memset(&sev, 0, sizeof sev);
+    sev.sigev_notify = SIGEV_THREAD_ID;
+    sev.sigev_signo = SIGTRAP;
+    sev.sigev_notify_thread_id = syscall(SYS_gettid);
+    int id;
+    if (syscall(SYS_timer_create, CLOCK_MONOTONIC, &sev, &id)) return 8;
+    struct itimerspec its;
+    memset(&its, 0, sizeof its);
+    its.it_value.tv_nsec = 50000;
+    its.it_interval.tv_nsec = 50000;
+    if (syscall(SYS_timer_settime, id, 0, &its, NULL)) return 9;
+    for (int i = 0; i < RUNS; i++) raise(SIGUSR1);
+    syscall(SYS_timer_delete, id);
+    return entries == RUNS ? 42 : 43;
+}
+"#;
+
+/// Breakpoint on `f` of a fixture launched in `state`, with SIGTRAP and SIGUSR1 passed
+/// through (`stop: false`). Asserts its site holds the entry `push`.
+async fn entry_push_breakpoint(state: &Arc<Mutex<AppState>>) -> (Value, u64) {
+    tool(
+        state,
+        "signal_policy",
+        json!({ "signals": ["SIGTRAP", "SIGUSR1"], "stop": false, "pass": true }),
+    )
+    .await;
+    let bp = tool(state, "set_breakpoint", json!({ "addr": "f" })).await;
+    let site = bp["addr"].as_u64().unwrap_or_else(|| panic!("{bp}"));
+    let dis = tool(state, "disassemble", json!({ "addr": site, "count": 1 })).await;
+    let first = text(&dis["instructions"][0]["text"]).to_string();
+    assert!(first.starts_with("push"), "f's site holds {first}: {dis}");
+    (bp, site)
+}
+
+/// An ambiguous stop one past `site`, an entry `push` reached as SIGUSR1's handler: its
+/// `note` gives the alignment hint (#677 N13), and RSP is 8 mod 16 (the push has not
+/// run). Resolved as the note says: RIP back on the site; returns the arguments of the
+/// `continue` that ends it, `{signal: "suppress"}`.
+async fn resolve_handler_entry_merge(
+    state: &Arc<Mutex<AppState>>,
+    site: u64,
+    stop: &Value,
+) -> Value {
+    let note = text(&stop["stop_reason"]["note"]);
+    assert!(
+        note.contains("rsp 8 mod 16 here means the push has not run")
+            && note.contains("does not hold for a function entered with a misaligned stack"),
+        "no alignment hint: {stop}"
+    );
+    let regs = tool(state, "get_regs", json!({})).await;
+    let (rip, rsp) = (regs["regs"]["rip"].as_u64(), regs["regs"]["rsp"].as_u64());
+    assert_eq!(rip, Some(site + 1), "not one past the site: {stop}");
+    assert_eq!(rsp.map(|sp| sp % 16), Some(8), "the push has run: {stop}");
+    tool(state, "set_regs", json!({ "regs": { "rip": site } })).await;
+    json!({ "timeout_ms": 30000, "signal": "suppress" })
+}
+
+// #677 N16: an ambiguous stop resolved as the hit (RIP back on the site, the signal
+// suppressed) resumes the thread onto the site's `int3` with SIGTRAP blocked and nothing
+// delivered, so that `int3` is the first instruction to run. A timer posting SIGTRAP
+// again during the stop made the `int3` merge into it once more: the same ambiguous stop
+// came back after every resolution, forever (one run did 49,999 rounds with one hit).
+// That first stop one past the site, RSP unchanged, is now the hit: one ambiguous stop
+// at most per run of `f`, one hit per run, and the target exits 42.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_resolved_merge_is_the_hit_under_a_blocked_sigtrap_timer() {
+    let _serial = crate::tracer::TEST_SERIAL.lock().await;
+    let (state, _root) = pthread_state(
+        "debug-677-blocked-timer",
+        "t677t",
+        BLOCKED_TRAP_TIMER_FIXTURE,
+    )
+    .await;
+    tool(&state, "launch", json!({ "binary": "t677t" })).await;
+    let (bp, site) = entry_push_breakpoint(&state).await;
+    let (mut ambiguous, mut in_a_row, mut seen) = (0u32, 0u32, Vec::new());
+    let mut args = json!({ "timeout_ms": 30000 });
+    let mut stop = Value::Null;
+    for _ in 0..2000 {
+        stop = within(
+            &state,
+            std::time::Duration::from_secs(60),
+            tool(&state, "continue", args),
+        )
+        .await
+        .expect("continue returned");
+        args = json!({ "timeout_ms": 30000 });
+        let r = &stop["stop_reason"];
+        seen.push(format!("{}:{}", text(&r["kind"]), r["breakpoint_id"]));
+        if r["kind"] == "exiting" || r["kind"] == "exited" || r["kind"] == "signaled" {
+            break;
+        }
+        if r["breakpoint_id"] == bp["id"] {
+            in_a_row = 0;
+            continue;
+        }
+        if unfinished_step_off(r) {
+            continue;
+        }
+        assert!(
+            r["kind"] == "signal" && text(&r["note"]).contains("cannot tell"),
+            "{seen:?}: {stop}"
+        );
+        ambiguous += 1;
+        in_a_row += 1;
+        // Bounded: the resolution's own `int3` used to merge again every time.
+        assert!(
+            in_a_row < 3,
+            "{in_a_row} ambiguous stops in a row: the resolution's int3 merged into the \
+             timer's SIGTRAP again ({ambiguous} ambiguous stops in all): {stop}"
+        );
+        args = resolve_handler_entry_merge(&state, site, &stop).await;
+    }
+    let hits = state
+        .lock()
+        .await
+        .session
+        .hit_count(bp["id"].as_u64().unwrap())
+        .unwrap_or(0);
+    let entries = read_u64_at(&state, "entries").await;
+    eprintln!("{hits} hits, {entries} runs of f, {ambiguous} ambiguous stops");
+    assert_eq!(stop["stop_reason"]["exit_code"], 42, "{seen:?}: {stop}");
+    assert!(ambiguous > 0, "no merge to resolve: {seen:?}");
+    assert_eq!((hits, entries), (20, 20), "{seen:?}");
+}
+
+/// `f` (an entry `push`) run once as SIGUSR1's handler with SIGTRAP blocked and pending
+/// (`raise`): its hit merges into that SIGTRAP. Then the program installs its SIGTRAP
+/// handler again (the merge reset it to SIG_DFL, the kernel's doing, #665) and unblocks
+/// SIGTRAP: the handler counts the SIGTRAPs it takes.
+const BLOCKED_TRAP_ONCE_FIXTURE: &str = r#"#define _GNU_SOURCE
+#include <signal.h>
+#include <string.h>
+volatile unsigned long sink, entries, c_trap;
+volatile long cnt;
+static struct sigaction trap_sa;
+__attribute__((noinline)) long g(void) { return --cnt > 0 ? cnt : 0; }
+__attribute__((noinline)) void h(long x) { sink += x; }
+__attribute__((noinline, optimize("O1"))) void f(int s) { long x; (void)s; cnt = 1000; do { x = g(); h(x); } while (x); entries++; }
+static void on_trap(int s, siginfo_t *si, void *u) { (void)s; (void)si; (void)u; c_trap++; }
+int main(void) {
+    trap_sa.sa_sigaction = on_trap;
+    trap_sa.sa_flags = SA_SIGINFO;
+    sigaction(SIGTRAP, &trap_sa, NULL);
+    struct sigaction su;
+    memset(&su, 0, sizeof su);
+    su.sa_handler = f;
+    sigaction(SIGUSR1, &su, NULL);
+    sigset_t s;
+    sigemptyset(&s);
+    sigaddset(&s, SIGTRAP);
+    sigprocmask(SIG_BLOCK, &s, NULL);
+    raise(SIGTRAP);
+    raise(SIGUSR1);
+    sigaction(SIGTRAP, &trap_sa, NULL);
+    sigprocmask(SIG_UNBLOCK, &s, NULL);
+    return entries == 1 && c_trap == 1 ? 42 : 43;
+}
+"#;
+
+// #677 N16: a SIGTRAP of the program's sent while an ambiguous stop is being resolved
+// (as a timer's lands during the stop) is pending, blocked, when the resolution resumes
+// the thread onto the site's `int3`: the `int3` merges into it. That stop is the hit
+// (it used to come back as the same ambiguous stop), and the SIGTRAP it merged into goes
+// back to the program, blocked and pending, never swallowed: once the program unblocks
+// SIGTRAP its handler takes it exactly once (the SIGTRAP the first merge took and the
+// one sent meanwhile are one, as the kernel keeps one pending SIGTRAP).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_program_sigtrap_sent_during_a_resolution_is_delivered_once() {
+    let _serial = crate::tracer::TEST_SERIAL.lock().await;
+    let (state, _root) =
+        pthread_state("debug-677-sent-once", "t677o", BLOCKED_TRAP_ONCE_FIXTURE).await;
+    let pid = tool(&state, "launch", json!({ "binary": "t677o" })).await["pid"]
+        .as_i64()
+        .unwrap();
+    let (bp, site) = entry_push_breakpoint(&state).await;
+    let stop = cont(&state).await;
+    let r = &stop["stop_reason"];
+    assert!(
+        r["kind"] == "signal" && text(&r["note"]).contains("blocks SIGTRAP again"),
+        "the hit did not merge: {stop}"
+    );
+    let args = resolve_handler_entry_merge(&state, site, &stop).await;
+    thread_sigqueue(pid, pid, libc::SIGTRAP, 677);
+    let stop = within(
+        &state,
+        std::time::Duration::from_secs(60),
+        tool(&state, "continue", args),
+    )
+    .await
+    .expect("continue returned");
+    assert_eq!(
+        stop["stop_reason"]["breakpoint_id"], bp["id"],
+        "the resolution's int3 is not the hit: {stop}"
+    );
+    let (seen, stop) = stops_to_exit(&state, 8).await;
+    assert_eq!(stop["stop_reason"]["exit_code"], 42, "{seen:?} {stop}");
+    assert_eq!(read_u64_at(&state, "c_trap").await, 1, "{seen:?}");
+    let hits = state
+        .lock()
+        .await
+        .session
+        .hit_count(bp["id"].as_u64().unwrap());
+    assert_eq!(hits, Some(1), "{seen:?}");
+}
