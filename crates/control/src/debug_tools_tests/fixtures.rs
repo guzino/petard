@@ -346,22 +346,41 @@ int main(void) {
 }
 "#;
 
-/// `bump` under an ITIMER_REAL of `argv[2]` µs (`timer`), the faulting `crash` caught by
-/// a SIGSEGV handler that `siglongjmp`s back (`fault`), or plain calls of `bump`. Each
-/// handled signal has its own counter.
+/// 20 calls of `bump` under an ITIMER_REAL storm of `argv[2]` µs (`timer`), the faulting
+/// `crash` caught by a SIGSEGV handler that `siglongjmp`s back (`fault`), or plain calls
+/// of `bump`. Each handled signal has its own counter. The storm is armed again before
+/// each call and ended by the handler after `STORM_ALARMS` alarms (#732, as #725 did for
+/// `SIGNALS_636_FIXTURE`): while `alrm_left` is non-zero the timer runs, so a call
+/// stopped at its breakpoint has a SIGALRM pending at its step-off. Unbounded, a period
+/// shorter than the tracer's round trip for one pass-through SIGALRM (about 100 µs on
+/// one CPU) starves the program: the kernel re-arms ITIMER_REAL when it dequeues the
+/// signal, so the next one is pending again when the handler returns.
 pub(super) const STEP_OFF_622_FIXTURE: &str = r#"#include <setjmp.h>
 #include <signal.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/time.h>
-volatile unsigned long hits, c_usr1, c_urg, c_chld, c_segv, c_alrm;
+volatile unsigned long hits, c_usr1, c_urg, c_chld, c_segv, c_alrm, alrm_left;
 static sigjmp_buf env;
+static long storm_us;
+#define STORM_ALARMS 8
+static void timer_us(long us) {
+    struct itimerval it = {{0, us}, {0, us}};
+    setitimer(ITIMER_REAL, &it, NULL);
+}
+static void storm(void) {
+    alrm_left = STORM_ALARMS;
+    timer_us(storm_us);
+}
 static void on_sig(int sig) {
     switch (sig) {
     case SIGUSR1: c_usr1++; break;
     case SIGURG: c_urg++; break;
     case SIGCHLD: c_chld++; break;
-    case SIGALRM: c_alrm++; break;
+    case SIGALRM:
+        c_alrm++;
+        if (alrm_left && !--alrm_left) timer_us(0);
+        break;
     case SIGSEGV: c_segv++; siglongjmp(env, 1);
     }
 }
@@ -377,12 +396,12 @@ int main(int argc, char **argv) {
     for (int i = 0; i < 5; i++) sigaction(sigs[i], &sa, NULL);
     const char *mode = argc > 1 ? argv[1] : "plain";
     if (!strcmp(mode, "timer")) {
-        long us = argc > 2 ? atol(argv[2]) : 100;
-        struct itimerval it = {{0, us}, {0, us}};
-        setitimer(ITIMER_REAL, &it, NULL);
-        for (int i = 0; i < 20; i++) bump();
-        struct itimerval off = {{0, 0}, {0, 0}};
-        setitimer(ITIMER_REAL, &off, NULL);
+        storm_us = argc > 2 ? atol(argv[2]) : 100;
+        for (int i = 0; i < 20; i++) {
+            storm();
+            bump();
+        }
+        timer_us(0);
         return 0;
     }
     if (!strcmp(mode, "fault")) {

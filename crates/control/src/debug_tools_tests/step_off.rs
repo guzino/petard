@@ -164,10 +164,26 @@ fn blocked_mask(tid: i64) -> u64 {
     u64::from_str_radix(line.trim(), 16).unwrap()
 }
 
+/// At a stop on a storm fixture's call: true once a SIGALRM is pending for the step-off
+/// to meet. While the call's storm has alarms left (`alrm_left`), its ITIMER_REAL runs
+/// and the stopped program cannot take the signal, so one is pending within a period
+/// (waited for up to 10 s). With none left (the storm spent before the call reached
+/// its breakpoint, which needs the program preempted for the whole storm) there is
+/// nothing to wait for: false.
+async fn storm_pending_at_stop(state: &Arc<Mutex<AppState>>, pid: i64) -> bool {
+    if read_u64_at(state, "alrm_left").await == 0 {
+        return false;
+    }
+    wait_shared_pending(pid, libc::SIGALRM);
+    true
+}
+
 // #622: an ITIMER_REAL faster than a step round trip refills the pending set on every
 // step-off retry. Each step-off still runs `bump`'s first instruction (no hit reported
 // twice), SIGALRM still reaches its handler, and the mask the retries block with is
-// gone again at every stop.
+// gone again at every stop. The storm is armed again before each call and bounded, so
+// the program still runs on one CPU (#732), and a SIGALRM is pending at (nearly) every
+// step-off.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn timer_storm_never_exhausts_the_step_off() {
     let _serial = crate::tracer::TEST_SERIAL.lock().await;
@@ -182,6 +198,7 @@ async fn timer_storm_never_exhausts_the_step_off() {
         .unwrap();
     tool(&state, "set_breakpoint", json!({ "addr": "bump" })).await;
     let mut reported = 0u64;
+    let mut pending = 0u64;
     let mut stop = cont(&state).await;
     while stop["stop_reason"]["kind"] == "breakpoint" {
         let hits = read_u64_at(&state, "hits").await;
@@ -194,11 +211,18 @@ async fn timer_storm_never_exhausts_the_step_off() {
             0,
             "the step-off's block is undone: {stop}"
         );
+        if storm_pending_at_stop(&state, pid).await {
+            pending += 1;
+        }
         reported += 1;
         stop = cont(&state).await;
     }
     assert_eq!(stop["stop_reason"]["kind"], "exiting", "{stop}");
     assert_eq!(reported, 20, "{stop}");
+    assert!(
+        pending * 2 >= reported,
+        "a SIGALRM was pending at only {pending} of {reported} step-offs"
+    );
     assert!(read_u64_at(&state, "c_alrm").await > 0);
     let stop = cont(&state).await;
     assert_eq!(stop["stop_reason"]["kind"], "exited", "{stop}");
@@ -308,23 +332,35 @@ async fn fault_in_the_step_off_keeps_a_held_signal() {
 }
 
 /// System call instructions under a breakpoint (#631): `do_getpid` (`syscall` at +5)
-/// 30 times under a 50 µs ITIMER_REAL (`storm`, SA_RESTART), or one blocking `read` of
-/// an empty pipe by `do_read` (`syscall` at +2) that only a signal ends, with a one-shot
-/// 200 ms SIGALRM (`alarm`) or without (`read`). The handlers have no SA_RESTART
-/// otherwise, so an interrupted `read` returns -EINTR into `read_ret`.
+/// 30 times under a 50 µs ITIMER_REAL storm (`storm`, SA_RESTART), or one blocking
+/// `read` of an empty pipe by `do_read` (`syscall` at +2) that only a signal ends, with
+/// a one-shot 200 ms SIGALRM (`alarm`) or without (`read`). The handlers have no
+/// SA_RESTART otherwise, so an interrupted `read` returns -EINTR into `read_ret`. The
+/// storm is armed again before each call and ended by the handler after `STORM_ALARMS`
+/// alarms, like `STEP_OFF_622_FIXTURE`'s (#732): while `alrm_left` is non-zero a call
+/// stopped at its breakpoint has a SIGALRM pending at its step-off, and the program
+/// still runs on one CPU.
 const STEP_OFF_631_FIXTURE: &str = r#"#define _GNU_SOURCE
 #include <signal.h>
 #include <string.h>
 #include <sys/time.h>
 #include <unistd.h>
-volatile unsigned long calls, c_usr1, c_alrm, read_ret, usr1_code, usr1_pid;
+volatile unsigned long calls, c_usr1, c_alrm, read_ret, usr1_code, usr1_pid, alrm_left;
+#define STORM_ALARMS 8
 long do_getpid(void);
 long do_read(int fd, void *buf, long n);
 __asm__(".text\n.globl do_getpid\n.type do_getpid,@function\ndo_getpid:\n mov $39, %eax\n syscall\n ret\n.size do_getpid,.-do_getpid\n");
 __asm__(".text\n.globl do_read\n.type do_read,@function\ndo_read:\n xor %eax, %eax\n syscall\n ret\n.size do_read,.-do_read\n");
+static void timer_us(long us) {
+    struct itimerval it = {{0, us}, {0, us}};
+    setitimer(ITIMER_REAL, &it, NULL);
+}
 static void on_sig(int sig, siginfo_t *si, void *uc) {
     (void)uc;
-    if (sig == SIGALRM) c_alrm++;
+    if (sig == SIGALRM) {
+        c_alrm++;
+        if (alrm_left && !--alrm_left) timer_us(0);
+    }
     if (sig == SIGUSR1) {
         c_usr1++;
         usr1_code = (unsigned long)(long)si->si_code;
@@ -341,14 +377,13 @@ int main(int argc, char **argv) {
     sigaction(SIGUSR1, &sa, NULL);
     sigaction(SIGALRM, &sa, NULL);
     if (!strcmp(mode, "storm")) {
-        struct itimerval it = {{0, 50}, {0, 50}};
-        setitimer(ITIMER_REAL, &it, NULL);
         for (int i = 0; i < 30; i++) {
+            alrm_left = STORM_ALARMS;
+            timer_us(50);
             do_getpid();
             calls++;
         }
-        struct itimerval off = {{0, 0}, {0, 0}};
-        setitimer(ITIMER_REAL, &off, NULL);
+        timer_us(0);
         return 0;
     }
     int p[2];
@@ -494,7 +529,8 @@ async fn step_over_a_syscall_breakpoint_with_a_pending_signal_enters_the_call() 
 // #631: a `syscall` under a breakpoint and a 50 µs ITIMER_REAL. Each step-off enters the
 // call even though a signal is pending on every attempt, so each of the 30 calls is
 // reported once (not once per retry bound), SIGALRM reaches its handler, and the
-// block is gone again at every stop.
+// block is gone again at every stop. The storm is armed again before each call and
+// bounded (#732), and a SIGALRM is pending at (nearly) every step-off.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn syscall_step_off_under_a_timer_storm_reports_each_call_once() {
     let _serial = crate::tracer::TEST_SERIAL.lock().await;
@@ -510,6 +546,7 @@ async fn syscall_step_off_under_a_timer_storm_reports_each_call_once() {
         .unwrap();
     tool(&state, "set_breakpoint", json!({ "addr": "do_getpid+5" })).await;
     let mut reported = 0u64;
+    let mut pending = 0u64;
     let mut stop = cont(&state).await;
     while stop["stop_reason"]["kind"] == "breakpoint" {
         let calls = read_u64_at(&state, "calls").await;
@@ -519,11 +556,18 @@ async fn syscall_step_off_under_a_timer_storm_reports_each_call_once() {
             0,
             "the step-off's block is undone: {stop}"
         );
+        if storm_pending_at_stop(&state, pid).await {
+            pending += 1;
+        }
         reported += 1;
         stop = cont(&state).await;
     }
     assert_eq!(stop["stop_reason"]["kind"], "exiting", "{stop}");
     assert_eq!(reported, 30, "{stop}");
+    assert!(
+        pending * 2 >= reported,
+        "a SIGALRM was pending at only {pending} of {reported} step-offs"
+    );
     assert!(read_u64_at(&state, "c_alrm").await > 0);
     let stop = cont(&state).await;
     assert_eq!(stop["stop_reason"]["kind"], "exited", "{stop}");
