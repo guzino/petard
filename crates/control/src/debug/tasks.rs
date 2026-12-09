@@ -20,6 +20,47 @@ pub(crate) static ABANDON_WAIT: std::sync::atomic::AtomicBool =
 pub(crate) static OWED_SIGSTOPS_TAKEN: std::sync::atomic::AtomicUsize =
     std::sync::atomic::AtomicUsize::new(0);
 
+/// Tests only: how many `PTRACE_CONT`s still wait, once SIGTRAP's state for the resume
+/// (`Task::sigtrap_at_cont`) has been read as not deliverable, for a SIGTRAP to be
+/// pending on the thread (#742). Whether a 200 us SIGTRAP storm stops a thread at a
+/// loop head right past a breakpoint's entry push (#674) depends on the timer firing
+/// with the thread on that very instruction; on a fast runner none may in a whole test.
+/// Resumed there with this set, the thread meets the SIGTRAP before its first
+/// instruction, as if the timer had fired just after the resume: a sent SIGTRAP one past
+/// the site that the resume did not see coming.
+#[cfg(test)]
+pub(crate) static CONTS_AWAITING_SIGTRAP_FOR_TEST: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+
+/// Before `PTRACE_CONT` of `tid`, its SIGTRAP state `at_cont` read: while
+/// `CONTS_AWAITING_SIGTRAP_FOR_TEST` is non-zero and SIGTRAP is not already deliverable,
+/// take one off it and wait up to a second for a SIGTRAP pending on `tid` or its process.
+/// Does nothing outside tests.
+fn await_sigtrap_before_cont_for_test(tid: i32, at_cont: threads::SigtrapAtCont) {
+    #[cfg(test)]
+    {
+        use std::sync::atomic::Ordering::SeqCst;
+        if at_cont == threads::SigtrapAtCont::Deliverable {
+            return;
+        }
+        let take = |n: usize| n.checked_sub(1);
+        if CONTS_AWAITING_SIGTRAP_FOR_TEST
+            .fetch_update(SeqCst, SeqCst, take)
+            .is_err()
+        {
+            return;
+        }
+        let deadline = std::time::Instant::now() + Duration::from_secs(1);
+        while pending_in(tid, libc::SIGTRAP) == (false, false)
+            && std::time::Instant::now() < deadline
+        {
+            std::thread::sleep(Duration::from_micros(20));
+        }
+    }
+    #[cfg(not(test))]
+    let _ = (tid, at_cont);
+}
+
 /// An unbounded wait loop's check, between polls: see `ABANDON_WAIT`.
 pub(super) fn wait_abandoned() -> Result<()> {
     #[cfg(test)]
@@ -124,6 +165,7 @@ impl DebugSession {
             }
             let tgid = self.active_slot()?.pid.as_raw();
             let at_cont = restore_program_sigtrap(tgid, tid, program_trap, reblock);
+            await_sigtrap_before_cont_for_test(tid, at_cont);
             let mut watch = false;
             if let Some(task) = self.active_slot_mut()?.tasks.get_mut(tid) {
                 task.sigtrap_at_cont = Some(at_cont);
