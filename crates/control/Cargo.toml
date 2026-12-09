@@ -41,3 +41,7 @@ tokio = { version = "=1.44.2", features = ["io-std", "io-util", "macros", "net",
 tokio-tungstenite = { version = "=0.26.2", default-features = false, features = ["handshake"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+
+[dev-dependencies]
+# Synthetic DWARF for tests (cross-unit `DW_FORM_ref_addr` references, #442).
+gimli = { version = "=0.34.0", default-features = false, features = ["read", "std", "write"] }

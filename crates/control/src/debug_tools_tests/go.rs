@@ -300,3 +300,148 @@ async fn go_moved_breakpoint_with_entry_breakpoint_keeps_caller_and_force_return
     }
     let _ = std::fs::remove_dir_all(&base);
 }
+
+/// `touch` takes a pointer to a struct of the fixture's own; `pt` is a global of it. Go's
+/// linker gives member and parameter types as `DW_FORM_ref_addr` references into the
+/// unit holding the types.
+const GO_TYPES_MAIN: &str = r#"package main
+
+import "fmt"
+
+type Point struct {
+	X    int64
+	Y    int32
+	Next *Point
+	Name string
+}
+
+var pt = Point{X: 7, Y: -3, Name: "pt"}
+
+//go:noinline
+func touch(p *Point) int64 { return p.X + int64(p.Y) }
+
+func main() {
+	fmt.Println(touch(&pt))
+}
+"#;
+
+// #442: Go's member and parameter types are `DW_FORM_ref_addr` references into another
+// unit. `type_layout` names them, sizes them and reads their values (`runtime.g` of the
+// main goroutine, at r14, has `goid` 1), and `frame_locals` names a pointer parameter's
+// pointee instead of `void *`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn go_type_layout_and_frame_locals_follow_cross_unit_types() {
+    let has_go = std::process::Command::new("go")
+        .arg("version")
+        .output()
+        .is_ok_and(|o| o.status.success());
+    if !has_go {
+        eprintln!("skip: go not on PATH (image built with PETARD_GO=0)");
+        return;
+    }
+    let _serial = crate::tracer::TEST_SERIAL.lock().await;
+    let base = scratch("debug-go-cross-unit-types");
+    let workspace = base.join("workspace");
+    let root = workspace.join("projects").join("p1");
+    let debug = ["-gcflags=all=-N -l", "-ldflags=-compressdwarf=false"];
+    go_build_source(&workspace, &root, GO_TYPES_MAIN, "gotypes", &debug);
+    let state = registered_state(&base, &root).await;
+    tool(&state, "launch", json!({ "binary": "gotypes" })).await;
+    let member = |layout: &Value, name: &str| {
+        layout["members"]
+            .as_array()
+            .unwrap_or_else(|| panic!("no members: {layout}"))
+            .iter()
+            .find(|m| m["name"] == name)
+            .unwrap_or_else(|| panic!("no member {name}: {layout}"))
+            .clone()
+    };
+
+    // A struct of the fixture's own, read from the global `pt`.
+    let pt = tool(&state, "lookup_symbol", json!({ "query": "main.pt" })).await["addr"]
+        .as_u64()
+        .expect("main.pt");
+    let layout = tool(
+        &state,
+        "type_layout",
+        json!({ "type": "main.Point", "addr": pt, "detail": true }),
+    )
+    .await;
+    for (name, ty, offset, size) in [
+        ("X", "int64", 0, 8),
+        ("Y", "int32", 8, 4),
+        ("Next", "main.Point *", 16, 8),
+        ("Name", "struct string", 24, 16),
+    ] {
+        let m = member(&layout, name);
+        assert_eq!(m["type"], ty, "{name}: {layout}");
+        assert_eq!(m["offset"], offset, "{name}: {layout}");
+        assert_eq!(m["size"], size, "{name}: {layout}");
+    }
+    assert_eq!(member(&layout, "X")["value"], 7, "{layout}");
+    assert_eq!(member(&layout, "Y")["value"], -3, "{layout}");
+    assert_eq!(member(&layout, "Next")["value"], "0x0", "{layout}");
+    assert_eq!(member(&layout, "X")["kind"], "signed", "{layout}");
+    assert_eq!(member(&layout, "Next")["kind"], "pointer", "{layout}");
+
+    // `runtime.g` of the main goroutine, which Go's register ABI keeps in r14.
+    let stop = stop_at(&state, json!("main.touch"), false).await;
+    let g = tool(&state, "get_regs", json!({})).await["regs"]["r14"]
+        .as_u64()
+        .unwrap_or_else(|| panic!("r14: {stop}"));
+    let runtime_g = tool(
+        &state,
+        "type_layout",
+        json!({
+            "type": "runtime.g",
+            "addr": g,
+            "fields": ["goid", "atomicstatus", "stack"],
+            "detail": true,
+        }),
+    )
+    .await;
+    let goid = member(&runtime_g, "goid");
+    assert_eq!(goid["type"], "uint64", "{runtime_g}");
+    assert_eq!(goid["kind"], "unsigned", "{runtime_g}");
+    assert_eq!(goid["size"], 8, "{runtime_g}");
+    assert_eq!(goid["value"], 1, "{runtime_g}");
+    let status = member(&runtime_g, "atomicstatus");
+    assert!(
+        text(&status["type"]).ends_with("atomic.Uint32"),
+        "{runtime_g}"
+    );
+    assert_eq!(status["size"], 4, "{runtime_g}");
+    let stack = member(&runtime_g, "stack");
+    assert_eq!(stack["type"], "runtime.stack", "{runtime_g}");
+    assert_eq!(stack["size"], 16, "{runtime_g}");
+    // No member of `runtime.g` is left without a type or size.
+    let all = tool(
+        &state,
+        "type_layout",
+        json!({ "type": "runtime.g", "detail": true }),
+    )
+    .await;
+    let unknown: Vec<&Value> = all["members"]
+        .as_array()
+        .unwrap_or_else(|| panic!("no members: {all}"))
+        .iter()
+        .filter(|m| m["type"] == "?" || m["size"].is_null())
+        .collect();
+    assert!(unknown.is_empty(), "{unknown:?}");
+
+    // The pointer parameter names its pointee.
+    let locals = tool(&state, "frame_locals", json!({ "detail": true })).await;
+    let p = locals["vars"]
+        .as_array()
+        .unwrap_or_else(|| panic!("no vars: {locals}"))
+        .iter()
+        .find(|v| v["name"] == "p")
+        .unwrap_or_else(|| panic!("no p: {locals}"))
+        .clone();
+    assert_eq!(p["type"], "main.Point *", "{locals}");
+    assert_eq!(p["size"], 8, "{locals}");
+    let (hits, exit) = breakpoints_to_exit(&state).await;
+    assert!(hits.is_empty(), "{hits:?}");
+    assert_eq!(exit["stop_reason"]["kind"], "exited", "{exit}");
+    let _ = std::fs::remove_dir_all(&base);
+}

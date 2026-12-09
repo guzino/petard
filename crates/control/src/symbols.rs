@@ -4473,6 +4473,208 @@ int main(int argc, char **) {
         }
     }
 
+    /// #442: member, pointee and typedef types given as `DW_FORM_ref_addr` references into
+    /// another unit (Go writes every member type so; gcc LTO and dwz-style output too) are
+    /// named, sized and classified there, nested structs expand from there, and a
+    /// `DW_FORM_ref_addr` back into the unit it is read in resolves locally.
+    #[test]
+    fn type_layout_follows_ref_addr_types_across_units() {
+        use gimli::write::{self, AttributeValue as V, DebugInfoRef, LineProgram, UnitEntryId};
+        let encoding = gimli::Encoding {
+            format: gimli::Format::Dwarf32,
+            version: 4,
+            address_size: 8,
+        };
+        let mut out = write::Dwarf::new();
+        let name = |s: &str| V::String(s.as_bytes().to_vec());
+        let add = |unit: &mut write::Unit, tag, attrs: Vec<(gimli::DwAt, V)>| {
+            let root = unit.root();
+            let id = unit.add(root, tag);
+            for (at, v) in attrs {
+                unit.get_mut(id).set(at, v);
+            }
+            id
+        };
+        let member = |unit: &mut write::Unit, parent: UnitEntryId, n: &str, ty: V, at: u64| {
+            let id = unit.add(parent, gimli::DW_TAG_member);
+            let die = unit.get_mut(id);
+            die.set(gimli::DW_AT_name, name(n));
+            die.set(gimli::DW_AT_type, ty);
+            die.set(gimli::DW_AT_data_member_location, V::Udata(at));
+        };
+
+        // Unit 1 holds the types: `int`, `unsigned char`, `typedef int tint` and
+        // `struct T { tint x; unsigned char c; }`, whose references are all
+        // `DW_FORM_ref_addr`, into unit 1 itself.
+        let u1 = out
+            .units
+            .add(write::Unit::new(encoding, LineProgram::none()));
+        let unit = out.units.get_mut(u1);
+        let base = |n: &str, size: u64, ate| {
+            vec![
+                (gimli::DW_AT_name, name(n)),
+                (gimli::DW_AT_byte_size, V::Udata(size)),
+                (gimli::DW_AT_encoding, V::Encoding(ate)),
+            ]
+        };
+        let int = add(
+            unit,
+            gimli::DW_TAG_base_type,
+            base("int", 4, gimli::DW_ATE_signed),
+        );
+        let uchar = add(
+            unit,
+            gimli::DW_TAG_base_type,
+            base("unsigned char", 1, gimli::DW_ATE_unsigned_char),
+        );
+        let in_u1 = |id| V::DebugInfoRef(DebugInfoRef::Entry(u1, id));
+        let tint = add(
+            unit,
+            gimli::DW_TAG_typedef,
+            vec![
+                (gimli::DW_AT_name, name("tint")),
+                (gimli::DW_AT_type, in_u1(int)),
+            ],
+        );
+        let t = add(
+            unit,
+            gimli::DW_TAG_structure_type,
+            vec![
+                (gimli::DW_AT_name, name("T")),
+                (gimli::DW_AT_byte_size, V::Udata(8)),
+            ],
+        );
+        member(unit, t, "x", in_u1(tint), 0);
+        member(unit, t, "c", in_u1(uchar), 4);
+
+        // Unit 2: `struct S { int a; T *p; T t; }`, `typedef tint myint` and
+        // `typedef T TAlias`, every type but `T *` in unit 1.
+        let u2 = out
+            .units
+            .add(write::Unit::new(encoding, LineProgram::none()));
+        let unit = out.units.get_mut(u2);
+        let ptr = add(
+            unit,
+            gimli::DW_TAG_pointer_type,
+            vec![
+                (gimli::DW_AT_byte_size, V::Udata(8)),
+                (gimli::DW_AT_type, in_u1(t)),
+            ],
+        );
+        add(
+            unit,
+            gimli::DW_TAG_typedef,
+            vec![
+                (gimli::DW_AT_name, name("myint")),
+                (gimli::DW_AT_type, in_u1(tint)),
+            ],
+        );
+        add(
+            unit,
+            gimli::DW_TAG_typedef,
+            vec![
+                (gimli::DW_AT_name, name("TAlias")),
+                (gimli::DW_AT_type, in_u1(t)),
+            ],
+        );
+        let s = add(
+            unit,
+            gimli::DW_TAG_structure_type,
+            vec![
+                (gimli::DW_AT_name, name("S")),
+                (gimli::DW_AT_byte_size, V::Udata(24)),
+            ],
+        );
+        member(unit, s, "a", in_u1(int), 0);
+        member(unit, s, "p", V::UnitRef(ptr), 8);
+        member(unit, s, "t", in_u1(t), 16);
+
+        let mut sections =
+            write::Sections::new(write::EndianVec::new(gimli::RunTimeEndian::Little));
+        out.write(&mut sections).unwrap();
+        let dwarf = gimli::Dwarf::load(|id| -> gimli::Result<Reader<'_>> {
+            let bytes = sections.get(id).map_or(&[][..], |w| w.slice());
+            Ok(gimli::EndianSlice::new(bytes, gimli::RunTimeEndian::Little))
+        })
+        .unwrap();
+
+        let (resolved, size, members) = find_type_layout(&dwarf, "S", 1, None).unwrap().unwrap();
+        assert_eq!((resolved.as_str(), size), ("S", Some(24)));
+        let got: Vec<_> = members
+            .iter()
+            .map(|m| {
+                (
+                    m.name.as_str(),
+                    m.type_name.as_str(),
+                    m.offset,
+                    m.size,
+                    m.kind,
+                )
+            })
+            .collect();
+        assert_eq!(
+            got,
+            [
+                ("a", "int", Some(0), Some(4), Some(ScalarKind::Signed)),
+                (
+                    "p",
+                    "struct T *",
+                    Some(8),
+                    Some(8),
+                    Some(ScalarKind::Pointer)
+                ),
+                ("t", "struct T", Some(16), Some(8), None),
+                ("t.x", "tint", Some(16), Some(4), Some(ScalarKind::Signed)),
+                (
+                    "t.c",
+                    "unsigned char",
+                    Some(20),
+                    Some(1),
+                    Some(ScalarKind::Unsigned)
+                ),
+            ]
+        );
+        // A typedef in unit 2 leads to the struct in unit 1.
+        let (resolved, size, members) = find_type_layout(&dwarf, "TAlias", 0, None)
+            .unwrap()
+            .unwrap();
+        assert_eq!((resolved.as_str(), size, members.len()), ("T", Some(8), 2));
+
+        // Unit 2's pointer type and `myint`, read directly.
+        let mut headers = dwarf.units();
+        headers.next().unwrap().unwrap();
+        let second = dwarf.unit(headers.next().unwrap().unwrap()).unwrap();
+        let find = |tag| {
+            let mut entries = second.entries();
+            while let Some(die) = entries.next_dfs().unwrap() {
+                if die.tag() == tag {
+                    return die.offset();
+                }
+            }
+            panic!("no {tag} in unit 2");
+        };
+        let (ptr, myint) = (
+            find(gimli::DW_TAG_pointer_type),
+            find(gimli::DW_TAG_typedef),
+        );
+        assert_eq!(
+            describe_type(&dwarf, &second, ptr, 0),
+            ("struct T *".to_string(), Some(8))
+        );
+        assert_eq!(
+            describe_type(&dwarf, &second, myint, 0),
+            ("myint".to_string(), Some(4))
+        );
+        assert_eq!(
+            scalar_kind(&dwarf, &second, myint, 0),
+            Some(ScalarKind::Signed)
+        );
+        assert_eq!(
+            scalar_kind(&dwarf, &second, ptr, 0),
+            Some(ScalarKind::Pointer)
+        );
+    }
+
     /// Needs g++ (clang++ too when installed). Bitfield positions come out the same from
     /// DWARF 5's `DW_AT_data_bit_offset` (gcc) and from the older MSB-relative
     /// `DW_AT_bit_offset` (gcc's DWARF 4, clang at 4 and 5), and match where the program
