@@ -640,20 +640,31 @@ pub(super) fn sigtrap_unblocked_by_trap(task: &threads::Task, tid: i32) -> bool 
 ///   handler) when the trap came. Still blocked.
 /// - every other signal blocked at the resume is still blocked: the mask lost nothing
 ///   but SIGTRAP, as `force_sig` leaves it (a handler's entry only adds to it). Still
-///   blocked.
+///   blocked. The libc's internal signals (`LIBC_INTERNAL_SIGNALS`) do not count: its
+///   block-all around `clone` (and a new thread's mask until it starts) has them, a
+///   program's own mask never does (`sigfillset` leaves them out, `pthread_sigmask`
+///   refuses them), so a program that blocked everything itself keeps SIGTRAP blocked.
 /// - otherwise the program restored or replaced its mask since: SIGTRAP as it is now
 ///   is the program's own, not the kernel's doing. A program that keeps SIGTRAP blocked
 ///   with no handler across such a change (its blocked set shrinking, SIGTRAP in it) is
 ///   left with SIGTRAP unblocked: the rarer mistake than blocking it in every program
-///   that creates a thread.
+///   that creates a thread. So is one that blocked everything and then unblocked some
+///   other signal (say SIGUSR1) before a thread's first trap since a resume, or that
+///   ignores SIGTRAP (SIG_IGN, which `force_sig` resets whether blocked or not, so it
+///   proves nothing).
 fn still_blocked_at_trap(at_cont: threads::SigtrapAtCont, status: &str) -> bool {
     let threads::SigtrapAtCont::Blocked { mask, handled } = at_cont else {
         return false;
     };
-    let bit = Signal::SIGTRAP.mask_bit();
-    let now = sigset_in(status, "SigBlk:").unwrap_or(0) | bit;
+    let ignore = Signal::SIGTRAP.mask_bit() | LIBC_INTERNAL_SIGNALS;
+    let now = sigset_in(status, "SigBlk:").unwrap_or(0) | ignore;
     handled || now & mask == mask
 }
+
+/// Signals 32 to 34, which the C library keeps for itself (glibc: SIGCANCEL and
+/// SIGSETXID, 32 and 33; musl: 32 to 34) and blocks around `clone` with every other
+/// one, though a program's own mask never has them (#719).
+const LIBC_INTERNAL_SIGNALS: u64 = 0b111 << 31;
 
 /// `/proc/<tid>/status`, for its signal sets.
 fn proc_status_sigsets(tid: i32) -> String {

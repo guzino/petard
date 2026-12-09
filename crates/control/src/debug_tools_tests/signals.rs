@@ -2232,3 +2232,107 @@ async fn a_hit_after_pthread_create_keeps_a_blocked_sigtrap_blocked() {
         tool(&state, "reset", json!({})).await;
     }
 }
+
+/// The block-all idiom of a program that waits for signals in one thread: it blocks
+/// every signal itself (`sigfillset`, so SIGTRAP too, but not the C library's internal
+/// ones). `thread`: then `pthread_create`, `tick` on the main thread and `wtick` first
+/// thing on the new one, each recording SIGTRAP's bit of its own mask after (`blk`,
+/// `wblk`). `spawn`: then `posix_spawn` of `/bin/true` (the C library blocks every signal
+/// around its `clone` too), `tick`, and the child is reaped. Exits 42 when every thread
+/// still had SIGTRAP blocked.
+const BLOCK_ALL_719_FIXTURE: &str = r#"#define _GNU_SOURCE
+#include <pthread.h>
+#include <signal.h>
+#include <spawn.h>
+#include <string.h>
+#include <sys/wait.h>
+extern char **environ;
+volatile unsigned long ticks, wticks, blk, wblk;
+__attribute__((noinline)) void tick(void) { ticks++; }
+__attribute__((noinline)) void wtick(void) { wticks++; }
+static unsigned long trap_blocked(void) {
+    sigset_t s;
+    pthread_sigmask(SIG_BLOCK, NULL, &s);
+    return (unsigned long)sigismember(&s, SIGTRAP);
+}
+static void *worker(void *a) { (void)a; wtick(); wblk = trap_blocked(); return NULL; }
+int main(int argc, char **argv) {
+    const char *mode = argc > 1 ? argv[1] : "thread";
+    sigset_t s;
+    sigfillset(&s);
+    pthread_sigmask(SIG_BLOCK, &s, NULL);
+    if (!strcmp(mode, "spawn")) {
+        pid_t child;
+        char *args[] = {"true", NULL};
+        if (posix_spawn(&child, "/bin/true", NULL, NULL, args, environ)) return 7;
+        tick();
+        blk = trap_blocked();
+        waitpid(child, NULL, 0);
+        return blk == 1 && ticks == 1 ? 42 : 43;
+    }
+    pthread_t t;
+    if (pthread_create(&t, NULL, worker, NULL)) return 7;
+    tick();
+    blk = trap_blocked();
+    pthread_join(t, NULL);
+    return blk == 1 && wblk == 1 && ticks == 1 && wticks == 1 ? 42 : 43;
+}
+"#;
+
+// #719 tester: a program that blocked every signal itself keeps SIGTRAP blocked past
+// the first hit since the resume from a clone (or vfork) event stop, on the creating
+// thread, and on the new thread at its first hit. The mask at those resumes is the C
+// library's own block-all, which has its internal signals beside the program's.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_hit_after_a_block_all_clone_keeps_sigtrap_blocked() {
+    let _serial = crate::tracer::TEST_SERIAL.lock().await;
+    for (mode, sites) in [("thread", &["tick", "wtick"][..]), ("spawn", &["tick"][..])] {
+        let (state, _root) = pthread_state(
+            &format!("debug-719-all-{mode}"),
+            "t719a",
+            BLOCK_ALL_719_FIXTURE,
+        )
+        .await;
+        let launched = tool(
+            &state,
+            "launch",
+            json!({ "binary": "t719a", "args": [mode] }),
+        )
+        .await;
+        let pid = launched["pid"].as_i64().unwrap();
+        for site in sites {
+            tool(&state, "set_breakpoint", json!({ "addr": site })).await;
+        }
+        let mut seen = Vec::new();
+        for _ in sites {
+            let stop = cont(&state).await;
+            let r = &stop["stop_reason"];
+            assert_eq!(r["kind"], "breakpoint", "{mode}: {seen:?} {stop}");
+            let tid = r["tid"].as_i64().expect("tid");
+            let status = std::fs::read_to_string(format!("/proc/{pid}/task/{tid}/status"))
+                .expect("task status");
+            let sigblk = status
+                .lines()
+                .find_map(|l| l.strip_prefix("SigBlk:"))
+                .expect("SigBlk")
+                .trim()
+                .to_string();
+            let mask = u64::from_str_radix(&sigblk, 16).expect("SigBlk hex");
+            seen.push(format!("{tid}:{sigblk}"));
+            assert!(
+                mask & (1 << (libc::SIGTRAP - 1)) != 0,
+                "{mode}: SIGTRAP left unblocked at the hit: {seen:?} {stop}"
+            );
+        }
+        let (more, stop) = stops_to_exit(&state, 4).await;
+        assert_eq!(
+            stop["stop_reason"]["kind"], "exiting",
+            "{mode}: {seen:?} {more:?} {stop}"
+        );
+        assert_eq!(
+            stop["stop_reason"]["exit_code"], 42,
+            "{mode}: {seen:?} {more:?} {stop}"
+        );
+        tool(&state, "reset", json!({})).await;
+    }
+}
