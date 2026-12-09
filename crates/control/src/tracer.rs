@@ -21,12 +21,17 @@ type Job = Box<dyn FnOnce() + Send + 'static>;
 
 static TRACER: OnceLock<mpsc::Sender<Job>> = OnceLock::new();
 const LEFTOVER_POLL: std::time::Duration = std::time::Duration::from_millis(100);
+/// The tracer thread's stack (#741): room for the deepest layout Petard walks.
+const TRACER_STACK: usize = 64 << 20;
 
 fn sender() -> &'static mpsc::Sender<Job> {
     TRACER.get_or_init(|| {
         let (tx, rx) = mpsc::channel::<Job>();
         std::thread::Builder::new()
             .name("petard-tracer".into())
+            // Layouts nest up to `MAX_LAYOUT_NESTING` levels of member walks (#741), a few
+            // KiB each in a debug build; only the pages touched are ever committed.
+            .stack_size(TRACER_STACK)
             .spawn(move || {
                 // Between jobs, detach threads a timed-out `continue` left running.
                 loop {

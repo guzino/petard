@@ -58,6 +58,8 @@ cargo run -p petard-ui --release   # desktop app (on the host machine)
 
 Windows toolchain notes for the app: [docs/rust-ui-migration.md](docs/rust-ui-migration.md).
 
+Human-only actions (approve, reject, constraint retirement, snapshot restore, Commit / Create PR, model settings) must be signed by the desktop app. On first run the app creates its signing key on this machine; copy the `PETARD_HUMAN_PUBKEY=...` line from **Settings > Connection > Human signing key** into `.env` and restart the stack. Until then the stack refuses those actions. Details: [docs/isolation.md](docs/isolation.md#human-only-routes-are-signed-by-the-desktop-app-778).
+
 In the app, open **Agents**, click **Attach** (stub host turn), then **New chat project** and send a message. The turn's ops stream into the Console, the IR Graph updates live, and the proposed revision appears in Human Review.
 
 Repo upload and GitHub projects are created through the API:

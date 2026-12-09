@@ -35,6 +35,7 @@
 //! - `types`: `type_layout`, type names and writes to fields by name.
 //! - `wait_loop`: The wait loop: exits, execs and external signals during steps and continues.
 //! - `watch`: Watchpoints hit by wide stores and beside hardware breakpoints.
+//! - `zombie_leader`: A launched target whose main thread called `pthread_exit`.
 
 use crate::mcp::{call_tool, AppState};
 use crate::review::test_support::scratch;
@@ -74,6 +75,7 @@ mod trigger;
 mod types;
 mod wait_loop;
 mod watch;
+mod zombie_leader;
 
 use self::fixtures::*;
 use self::helpers::*;

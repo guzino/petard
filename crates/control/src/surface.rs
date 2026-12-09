@@ -26,7 +26,19 @@ use tokio_tungstenite::tungstenite::Message;
 
 const FEEDBACK_TIMEOUT: Duration = Duration::from_secs(2);
 
+#[cfg(test)]
+thread_local! {
+    /// Test-only petard-host address for this test's runtime thread, so a test can stand
+    /// in for the host without the process-wide `PETARD_HOST_URL`.
+    pub(crate) static HOST_BASE_FOR_TEST: std::cell::RefCell<Option<String>> =
+        const { std::cell::RefCell::new(None) };
+}
+
 fn host_base() -> String {
+    #[cfg(test)]
+    if let Some(base) = HOST_BASE_FOR_TEST.with(|b| b.borrow().clone()) {
+        return base;
+    }
     std::env::var("PETARD_HOST_URL")
         .ok()
         .filter(|s| !s.is_empty())
@@ -54,6 +66,9 @@ fn health_body(host: &HostRoutes, sandbox_backend: &str) -> String {
     json!({
         "ok": true,
         "host_guard": host.guard_label(),
+        // The public key human-only routes are checked against (not a secret), so the
+        // desktop app can tell whether the stack trusts its key.
+        "human_key": host.human_key(),
         "version": env!("CARGO_PKG_VERSION"),
         "sandbox_backend": sandbox_backend,
     })
@@ -220,6 +235,22 @@ async fn handle_conn(
     let n = raw.len();
     let req = String::from_utf8_lossy(&raw);
 
+    // Before any routing: a human-only action runs only when the desktop app signed it.
+    if HostRoutes::is_human_route(method, path) {
+        if let Err(reply) =
+            host.authorize_human(method, path, query, &body, |h| header_value(&head_str, h))
+        {
+            let body = reply.body.map(|b| b.to_string()).unwrap_or_default();
+            return write_http(
+                &mut stream,
+                reply.status,
+                "application/json; charset=utf-8",
+                body.as_bytes(),
+            )
+            .await;
+        }
+    }
+
     if is_websocket_upgrade(&req) && path == "/ws" {
         return accept_ws_with_preface(stream, &raw[..n], bus).await;
     }
@@ -258,10 +289,12 @@ async fn handle_conn(
         )
         .await;
     }
+    // petard-host checks the signature on its own human-only routes (#778); pass it on.
+    let human = human_sig_headers(&head_str);
     if let Some(rest) = path.strip_prefix("/api/host") {
         let sub = if rest.is_empty() { "/status" } else { rest };
         let sub = with_query(sub, query);
-        return proxy_host(&mut stream, method_of(&req), &sub, body_of(&raw)).await;
+        return proxy_host(&mut stream, method_of(&req), &sub, body_of(&raw), &human).await;
     }
     if path == "/api/project"
         || path.starts_with("/api/project/")
@@ -270,11 +303,11 @@ async fn handle_conn(
     {
         let sub = path.trim_start_matches("/api");
         let sub = with_query(sub, query);
-        return proxy_host(&mut stream, method_of(&req), &sub, body_of(&raw)).await;
+        return proxy_host(&mut stream, method_of(&req), &sub, body_of(&raw), &human).await;
     }
     if let Some(sub) = github_session_host_path(path) {
         let sub = with_query(sub, query);
-        return proxy_host(&mut stream, method_of(&req), &sub, body_of(&raw)).await;
+        return proxy_host(&mut stream, method_of(&req), &sub, body_of(&raw), &human).await;
     }
     if path == "/api/chat" || path.starts_with("/api/chat/") {
         let sub = if path == "/api/chat" {
@@ -283,19 +316,19 @@ async fn handle_conn(
             path.trim_start_matches("/api")
         };
         let sub = with_query(sub, query);
-        return proxy_host(&mut stream, method_of(&req), &sub, body_of(&raw)).await;
+        return proxy_host(&mut stream, method_of(&req), &sub, body_of(&raw), &human).await;
     }
     if let Some(sub) = index_status_subpath(path) {
         let sub = with_query(sub, query);
-        return proxy_host(&mut stream, method_of(&req), &sub, body_of(&raw)).await;
+        return proxy_host(&mut stream, method_of(&req), &sub, body_of(&raw), &human).await;
     }
     if let Some(sub) = facts_subpath(path) {
         let sub = with_query(sub, query);
-        return proxy_host(&mut stream, method_of(&req), &sub, body_of(&raw)).await;
+        return proxy_host(&mut stream, method_of(&req), &sub, body_of(&raw), &human).await;
     }
     if let Some(sub) = terminal_subpath(path) {
         let sub = with_query(sub, query);
-        return proxy_host(&mut stream, method_of(&req), &sub, body_of(&raw)).await;
+        return proxy_host(&mut stream, method_of(&req), &sub, body_of(&raw), &human).await;
     }
     if path == "/api/debug/lease" && method_of(&req) == "GET" {
         let lease_arc = Arc::clone(&state.lock().await.debugger_lease);
@@ -425,13 +458,21 @@ async fn handle_conn(
     }
     if is_review_api(path) {
         let if_none_match = header_value(&req, "if-none-match");
-        let reply = review_api(
+        // Approve and reject pass the app's signed request on to petard-host, which only
+        // acts on review feedback a person signed (#778).
+        let evidence = HumanEvidence {
+            method: method.to_string(),
+            target: crate::human_sig::path_and_query(path, query),
+            headers: human_sig_headers(&head_str),
+        };
+        let reply = review_api_signed(
             method_of(&req),
             path,
             query,
             &body_of(&raw),
             if_none_match,
             &state,
+            Some(&evidence),
         )
         .await;
         return write_http(&mut stream, reply.status, reply.content_type, &reply.body).await;
@@ -626,8 +667,9 @@ struct ApproveReq {
 
 #[derive(Deserialize)]
 struct ForceApproveReq {
-    #[serde(default)]
-    revision: Option<u32>,
+    /// Required: the revision the person saw, 0 for the working tree. petard-host binds the
+    /// feedback to it (#778).
+    revision: u32,
     note: Option<String>,
 }
 
@@ -711,6 +753,7 @@ fn constraints_body(app: &AppState, project_override: Option<&str>) -> Value {
 
 /// Singular `/api/review*`, `/api/constraints*`, `/api/snapshots*`. Approve, reject,
 /// constraint retirement, and workspace restore exist only here, never as MCP tools.
+#[cfg(test)]
 async fn review_api(
     method: &str,
     path: &str,
@@ -719,6 +762,32 @@ async fn review_api(
     if_none_match: Option<String>,
     state: &Arc<Mutex<AppState>>,
 ) -> Reply {
+    review_api_signed(method, path, query, body, if_none_match, state, None).await
+}
+
+/// The signed request and its exact body, when the route was reached over HTTP.
+type Signed<'a> = Option<(&'a HumanEvidence, &'a [u8])>;
+
+/// The desktop app's signed request behind an approve or reject, already verified here.
+/// petard-host checks the same signature again before it acts on the review feedback, so
+/// a forged `POST /review/feedback` from the sandbox is refused there (#778).
+#[derive(Debug, Clone, Default)]
+struct HumanEvidence {
+    method: String,
+    target: String,
+    headers: Vec<(&'static str, String)>,
+}
+
+async fn review_api_signed(
+    method: &str,
+    path: &str,
+    query: &str,
+    body: &[u8],
+    if_none_match: Option<String>,
+    state: &Arc<Mutex<AppState>>,
+    evidence: Option<&HumanEvidence>,
+) -> Reply {
+    let signed = evidence.map(|e| (e, body));
     let params = parse_query(query);
     let routed = match (method, path) {
         ("GET", "/api/review") => get_view(&params, if_none_match, state).await,
@@ -726,10 +795,10 @@ async fn review_api(
         ("GET", "/api/review/patch") => get_patch(&params, state).await,
         ("POST", "/api/review/session") => post_session(body, state).await,
         ("POST", "/api/review/touch") => post_touch(body, state).await,
-        ("POST", "/api/review/approve") => post_approve(body, state).await,
-        ("POST", "/api/review/force-approve") => post_force_approve(body, state).await,
+        ("POST", "/api/review/approve") => post_approve(body, state, signed).await,
+        ("POST", "/api/review/force-approve") => post_force_approve(body, state, signed).await,
         ("POST", "/api/review/revisions/last") => post_delete_last_revision(state).await,
-        ("POST", "/api/review/reject") => post_reject(body, state).await,
+        ("POST", "/api/review/reject") => post_reject(body, state, signed).await,
         ("GET", "/api/constraints") => {
             let project_override = params.get("project_id").cloned();
             with_app(state, move |app| {
@@ -889,7 +958,7 @@ fn schedule_live_refresh(state: Arc<Mutex<AppState>>, generation: u64) {
     });
 }
 
-async fn post_approve(body: &[u8], state: &Arc<Mutex<AppState>>) -> Routed {
+async fn post_approve(body: &[u8], state: &Arc<Mutex<AppState>>, signed: Signed<'_>) -> Routed {
     let req: ApproveReq = parse_body(body)?;
     let revision = req.revision;
     let (feedback, snapshot) = with_app(state, move |app| {
@@ -912,7 +981,7 @@ async fn post_approve(body: &[u8], state: &Arc<Mutex<AppState>>) -> Routed {
         Ok::<_, Reply>((feedback, snapshot))
     })
     .await??;
-    let host_feedback = forward_feedback(&host_base(), &feedback).await;
+    let host_feedback = forward_feedback(&host_base(), &feedback, signed).await;
     Ok(Reply::ok(json!({
         "ok": true,
         "revision": revision,
@@ -923,13 +992,17 @@ async fn post_approve(body: &[u8], state: &Arc<Mutex<AppState>>) -> Routed {
     })))
 }
 
-async fn post_force_approve(body: &[u8], state: &Arc<Mutex<AppState>>) -> Routed {
+async fn post_force_approve(
+    body: &[u8],
+    state: &Arc<Mutex<AppState>>,
+    signed: Signed<'_>,
+) -> Routed {
     let req: ForceApproveReq = parse_body(body)?;
     let feedback = with_app(state, move |app| {
         let ir = app.session.ir.clone();
         let feedback = app
             .review
-            .force_approve(&ir, req.revision, req.note.as_deref())
+            .force_approve(&ir, Some(req.revision), req.note.as_deref())
             .map_err(Reply::error)?;
         let decided = feedback["revision"].as_u64().unwrap_or(0) as u32;
         app.events
@@ -940,7 +1013,7 @@ async fn post_force_approve(body: &[u8], state: &Arc<Mutex<AppState>>) -> Routed
     .await??;
     let revision = feedback["revision"].clone();
     let overrides = feedback["overrides"].clone();
-    let host_feedback = forward_feedback(&host_base(), &feedback).await;
+    let host_feedback = forward_feedback(&host_base(), &feedback, signed).await;
     Ok(Reply::ok(json!({
         "ok": true,
         "revision": revision,
@@ -962,7 +1035,7 @@ async fn post_delete_last_revision(state: &Arc<Mutex<AppState>>) -> Routed {
     Ok(Reply::ok(out))
 }
 
-async fn post_reject(body: &[u8], state: &Arc<Mutex<AppState>>) -> Routed {
+async fn post_reject(body: &[u8], state: &Arc<Mutex<AppState>>, signed: Signed<'_>) -> Routed {
     let req: RejectReq = parse_body(body)?;
     if let Some(c) = &req.constraint {
         c.validated()?;
@@ -983,7 +1056,7 @@ async fn post_reject(body: &[u8], state: &Arc<Mutex<AppState>>) -> Routed {
         Ok::<_, Reply>(feedback)
     })
     .await??;
-    let host_feedback = forward_feedback(&host_base(), &feedback).await;
+    let host_feedback = forward_feedback(&host_base(), &feedback, signed).await;
     Ok(Reply::ok(json!({
         "ok": true,
         "revision": revision,
@@ -1091,14 +1164,29 @@ async fn restore_snapshot(id: String, state: &Arc<Mutex<AppState>>) -> Routed {
 
 /// Best effort: the human decision is already recorded, so an absent host (404 before
 /// the feedback endpoint ships, or connection refused) is reported, never an error.
-async fn forward_feedback(base: &str, payload: &Value) -> Value {
+///
+/// The feedback carries the person's signed request (`human_request` plus the signature
+/// headers); petard-host verifies it and that the decision and revision match it.
+async fn forward_feedback(base: &str, payload: &Value, signed: Signed<'_>) -> Value {
     let Some(addr) = host_addr(base) else {
         return json!({ "delivered": false, "error": format!("invalid PETARD_HOST_URL: {base}") });
+    };
+    let mut payload = payload.clone();
+    let headers: &[(&str, String)] = match signed {
+        Some((evidence, body)) => {
+            payload["human_request"] = json!({
+                "method": evidence.method,
+                "target": evidence.target,
+                "body": String::from_utf8_lossy(body),
+            });
+            &evidence.headers
+        }
+        None => &[],
     };
     let body = payload.to_string();
     let sent = tokio::time::timeout(
         FEEDBACK_TIMEOUT,
-        forward_http(&addr, "POST", "/review/feedback", body.as_bytes()),
+        forward_http(&addr, "POST", "/review/feedback", body.as_bytes(), headers),
     )
     .await;
     match sent {
@@ -1249,6 +1337,7 @@ async fn proxy_host(
     method: &str,
     subpath: &str,
     body: Vec<u8>,
+    human: &[(&str, String)],
 ) -> Result<()> {
     let base = host_base();
     let url_path = match subpath {
@@ -1274,7 +1363,7 @@ async fn proxy_host(
             .await;
         }
     };
-    match forward_http(&host_addr, method, url_path, &body).await {
+    match forward_http(&host_addr, method, url_path, &body, human).await {
         Ok((code, body)) => {
             write_http(stream, code, "application/json; charset=utf-8", &body).await
         }
@@ -1307,12 +1396,37 @@ fn host_addr(base: &str) -> Option<String> {
     )
 }
 
-async fn forward_http(addr: &str, method: &str, path: &str, body: &[u8]) -> Result<(u16, Vec<u8>)> {
+/// The desktop app's signature headers on a request, to pass through to petard-host, which
+/// checks them on its own human-only routes. Values outside `[0-9a-f]` are dropped (they
+/// cannot verify anyway), so nothing else can be spliced into the forwarded head.
+fn human_sig_headers(head: &str) -> Vec<(&'static str, String)> {
+    crate::human_sig::HEADERS
+        .iter()
+        .filter_map(|&name| {
+            let v = header_value(head, name)?;
+            v.bytes()
+                .all(|b| b.is_ascii_hexdigit())
+                .then_some((name, v))
+        })
+        .collect()
+}
+
+async fn forward_http(
+    addr: &str,
+    method: &str,
+    path: &str,
+    body: &[u8],
+    extra_headers: &[(&str, String)],
+) -> Result<(u16, Vec<u8>)> {
     let mut up = TcpStream::connect(addr)
         .await
         .with_context(|| format!("connect petard-host at {addr}"))?;
+    let extra: String = extra_headers
+        .iter()
+        .map(|(k, v)| format!("{k}: {v}\r\n"))
+        .collect();
     let req = format!(
-        "{method} {path} HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n",
+        "{method} {path} HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: {}\r\n{extra}\r\n",
         body.len()
     );
     up.write_all(req.as_bytes()).await?;
@@ -1637,6 +1751,41 @@ mod tests {
         assert_eq!(github_session_host_path("/api/projects/p/github/pr"), None);
     }
 
+    /// petard-host checks the signature on its human-only routes (#778), so the proxy must
+    /// pass the three headers through unchanged, and nothing that could split the head.
+    #[tokio::test]
+    async fn host_proxy_passes_the_human_signature_through() {
+        let head = "POST /api/host/model HTTP/1.1\r\nX-Petard-Human-Sig: ab12\r\nx-petard-human-ts: 1700000000\r\nX-Petard-Human-Nonce: 0f0f\r\nX-Other: 1\r\n\r\n";
+        let human = human_sig_headers(head);
+        assert_eq!(
+            human,
+            vec![
+                (crate::human_sig::SIG_HEADER, "ab12".to_string()),
+                (crate::human_sig::TS_HEADER, "1700000000".to_string()),
+                (crate::human_sig::NONCE_HEADER, "0f0f".to_string()),
+            ]
+        );
+        let spliced = "POST /x HTTP/1.1\r\nX-Petard-Human-Sig: ab X-Evil: 1\r\n\r\n";
+        assert!(human_sig_headers(spliced).is_empty());
+
+        let (base, host) = fake_host(200).await;
+        let addr = host_addr(&base).unwrap();
+        let (code, _) = forward_http(&addr, "POST", "/model", b"{}", &human)
+            .await
+            .unwrap();
+        assert_eq!(code, 200);
+        let req = host.await.unwrap();
+        assert!(req.starts_with("POST /model HTTP/1.1\r\n"), "{req}");
+        for line in [
+            "x-petard-human-sig: ab12\r\n",
+            "x-petard-human-ts: 1700000000\r\n",
+            "x-petard-human-nonce: 0f0f\r\n",
+        ] {
+            assert!(req.contains(line), "{line:?} missing from {req}");
+        }
+        assert!(!req.to_ascii_lowercase().contains("x-other"), "{req}");
+    }
+
     fn feedback() -> Value {
         json!({ "decision": "reject", "revision": 2, "note": "guard", "hunk_ids": [], "constraint_id": null })
     }
@@ -1644,7 +1793,7 @@ mod tests {
     #[tokio::test]
     async fn feedback_forward_tolerates_missing_endpoint() {
         let (base, host) = fake_host(404).await;
-        let out = forward_feedback(&base, &feedback()).await;
+        let out = forward_feedback(&base, &feedback(), None).await;
         assert_eq!(out, json!({ "delivered": false, "status": 404 }));
         let req = host.await.unwrap();
         assert!(req.starts_with("POST /review/feedback HTTP/1.1"));
@@ -1652,10 +1801,43 @@ mod tests {
         assert_eq!(body, feedback());
     }
 
+    /// petard-host acts on review feedback only with the person's signed request (#778), so
+    /// control forwards that request and its signature headers with the feedback.
+    #[tokio::test]
+    async fn feedback_forward_carries_the_signed_decision() {
+        let (base, host) = fake_host(200).await;
+        let evidence = HumanEvidence {
+            method: "POST".into(),
+            target: "/api/review/reject".into(),
+            headers: vec![
+                (crate::human_sig::SIG_HEADER, "ab12".to_string()),
+                (crate::human_sig::TS_HEADER, "1700000000".to_string()),
+                (crate::human_sig::NONCE_HEADER, "0f0f".to_string()),
+            ],
+        };
+        let signed_body = br#"{"revision":2,"reason":"guard"}"#;
+        let out = forward_feedback(&base, &feedback(), Some((&evidence, signed_body))).await;
+        assert_eq!(out["delivered"], true);
+        let req = host.await.unwrap();
+        for line in [
+            "x-petard-human-sig: ab12\r\n",
+            "x-petard-human-ts: 1700000000\r\n",
+            "x-petard-human-nonce: 0f0f\r\n",
+        ] {
+            assert!(req.contains(line), "{line:?} missing from {req}");
+        }
+        let body: Value = serde_json::from_slice(&body_of(req.as_bytes())).unwrap();
+        assert_eq!(
+            body["human_request"],
+            json!({ "method": "POST", "target": "/api/review/reject", "body": r#"{"revision":2,"reason":"guard"}"# })
+        );
+        assert_eq!(body["decision"], "reject");
+    }
+
     #[tokio::test]
     async fn feedback_forward_reports_delivery() {
         let (base, host) = fake_host(200).await;
-        let out = forward_feedback(&base, &feedback()).await;
+        let out = forward_feedback(&base, &feedback(), None).await;
         assert_eq!(out, json!({ "delivered": true, "status": 200 }));
         host.await.unwrap();
     }
@@ -1669,28 +1851,33 @@ mod tests {
         let reserved = tokio::net::TcpSocket::new_v4().unwrap();
         reserved.bind("127.0.0.1:0".parse().unwrap()).unwrap();
         let base = format!("http://{}", reserved.local_addr().unwrap());
-        let out = forward_feedback(&base, &feedback()).await;
+        let out = forward_feedback(&base, &feedback(), None).await;
         assert_eq!(out["delivered"], false);
         assert!(out["error"]
             .as_str()
             .unwrap()
             .contains("connect petard-host"));
 
-        let out = forward_feedback("https://nope", &feedback()).await;
+        let out = forward_feedback("https://nope", &feedback(), None).await;
         assert_eq!(out["delivered"], false);
     }
 
     #[test]
     fn health_reports_guard_version_and_sandbox_backend() {
         let gate = Arc::new(crate::debug::InterruptGate::default());
-        for (token, guard) in [(None, "off"), (Some("s3cre".to_string()), "on")] {
-            let host = HostRoutes::new(Arc::clone(&gate), token);
+        let key = "ab".repeat(32);
+        for (token, guard, human_key) in [
+            (None, "off", None),
+            (Some("s3cre".to_string()), "on", Some(key.as_str())),
+        ] {
+            let host = HostRoutes::new(Arc::clone(&gate), token).with_human_key(human_key);
             let body: Value = serde_json::from_str(&health_body(&host, "docker")).unwrap();
             assert_eq!(
                 body,
                 json!({
                     "ok": true,
                     "host_guard": guard,
+                    "human_key": human_key,
                     "version": env!("CARGO_PKG_VERSION"),
                     "sandbox_backend": "docker",
                 })
@@ -2405,7 +2592,7 @@ mod tests {
             facts_subpath("/api/facts/items/guideline%3Aagents%3AAGENTS.md").unwrap(),
             "x=1",
         );
-        let (code, body) = forward_http(&addr.to_string(), "GET", &sub, b"")
+        let (code, body) = forward_http(&addr.to_string(), "GET", &sub, b"", &[])
             .await
             .unwrap();
         assert_eq!(code, 409);
@@ -2442,7 +2629,7 @@ mod tests {
         });
 
         let payload = br#"{"message":"focus on 0x401000","turn_id":"t-1"}"#;
-        let (code, body) = forward_http(&addr.to_string(), "POST", sub, payload)
+        let (code, body) = forward_http(&addr.to_string(), "POST", sub, payload, &[])
             .await
             .unwrap();
         assert_eq!(code, 200);
@@ -2450,7 +2637,7 @@ mod tests {
         assert_eq!(parsed["accepted"], "steer");
         assert_eq!(parsed["agent_id"], "primary");
 
-        let (code2, body2) = forward_http(&addr.to_string(), "POST", sub, payload)
+        let (code2, body2) = forward_http(&addr.to_string(), "POST", sub, payload, &[])
             .await
             .unwrap();
         assert_eq!(code2, 409);

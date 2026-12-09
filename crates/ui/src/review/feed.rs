@@ -689,11 +689,11 @@ pub fn post_approve_async(
                 "tree_hash": tree_hash,
                 "note": note,
             });
-            let outcome = match ureq::post(&surface(REVIEW_APPROVE_PATH))
-                .timeout(Duration::from_millis(2500))
-                .send_json(body)
-            {
-                Ok(_) => ReviewMutationOutcome::ToastOk(format!("Approved rev {revision}")),
+            let outcome = match crate::human_key::send_json(
+                ureq::post(&surface(REVIEW_APPROVE_PATH)).timeout(Duration::from_millis(2500)),
+                &body,
+            ) {
+                Ok(resp) => decided(resp, format!("Approved rev {revision}")),
                 Err(ureq::Error::Status(409, resp)) => {
                     let parsed = resp
                         .into_json::<StaleApproveErrorDto>()
@@ -964,9 +964,8 @@ fn post_github(
     let url = endpoints
         .host(&host_path)
         .unwrap_or_else(|| endpoints.surface(&format!("/api/projects/{project_id}/{tail}")));
-    let sent = ureq::post(&url)
-        .timeout(Duration::from_secs(120))
-        .send_json(&payload);
+    let sent =
+        crate::human_key::send_json(ureq::post(&url).timeout(Duration::from_secs(120)), &payload);
     wipe_pr_token(&mut payload);
     match sent {
         Ok(resp) => resp
@@ -1009,6 +1008,42 @@ fn wipe_pr_token(body: &mut serde_json::Value) {
     body["token"] = serde_json::Value::Null;
 }
 
+/// The decision is recorded once control answers 2xx, but the agent only hears of it when
+/// petard-host took the feedback (`host_feedback.delivered`). Say so when it did not, so
+/// a refused or lost delivery never looks like success (#778).
+fn decided(resp: ureq::Response, ok_msg: String) -> ReviewMutationOutcome {
+    let body = resp.into_json::<serde_json::Value>().unwrap_or_default();
+    match undelivered_reason(&body) {
+        None => ReviewMutationOutcome::ToastOk(ok_msg),
+        Some(why) => {
+            ReviewMutationOutcome::ToastErr(format!("{ok_msg}, but the agent was not told ({why})"))
+        }
+    }
+}
+
+/// `Some(reason)` when the reply says petard-host did not take the review feedback.
+fn undelivered_reason(body: &serde_json::Value) -> Option<String> {
+    let fb = &body["host_feedback"];
+    match fb["delivered"].as_bool() {
+        Some(true) => return None,
+        Some(false) => {}
+        // A reply without the field (or one that did not parse) proves nothing.
+        None => return Some("no delivery report from petard-control".to_string()),
+    }
+    Some(
+        match (
+            fb["status"].as_u64(),
+            fb["error"].as_str(),
+            fb["reason"].as_str(),
+        ) {
+            (Some(status), _, Some(reason)) => format!("host HTTP {status}: {reason}"),
+            (Some(status), _, None) => format!("host HTTP {status}"),
+            (None, Some(e), _) => e.to_string(),
+            _ => "host unreachable".to_string(),
+        },
+    )
+}
+
 pub fn post_force_approve_async(
     revision: u32,
     dirty: Arc<AtomicBool>,
@@ -1023,11 +1058,12 @@ pub fn post_force_approve_async(
             } else {
                 format!("Force approved rev {revision}")
             };
-            let outcome = match ureq::post(&surface(REVIEW_FORCE_APPROVE_PATH))
-                .timeout(Duration::from_millis(2500))
-                .send_json(body)
-            {
-                Ok(_) => ReviewMutationOutcome::ToastOk(ok_msg),
+            let outcome = match crate::human_key::send_json(
+                ureq::post(&surface(REVIEW_FORCE_APPROVE_PATH))
+                    .timeout(Duration::from_millis(2500)),
+                &body,
+            ) {
+                Ok(resp) => decided(resp, ok_msg),
                 Err(ureq::Error::Status(code, _)) => {
                     ReviewMutationOutcome::ToastErr(format!("Force approve failed (HTTP {code})"))
                 }
@@ -1047,10 +1083,10 @@ pub fn post_delete_last_revision_async(
     std::thread::Builder::new()
         .name("petard-review-delete-last".into())
         .spawn(move || {
-            let outcome = match ureq::post(&surface(REVIEW_DELETE_LAST_PATH))
-                .timeout(Duration::from_millis(4000))
-                .send_json(serde_json::json!({}))
-            {
+            let outcome = match crate::human_key::send_json(
+                ureq::post(&surface(REVIEW_DELETE_LAST_PATH)).timeout(Duration::from_millis(4000)),
+                &serde_json::json!({}),
+            ) {
                 Ok(resp) => match resp.into_json::<serde_json::Value>() {
                     Ok(body) => ReviewMutationOutcome::DeletedLast {
                         deleted: body["deleted_revision"].as_u64().unwrap_or(0) as u32,
@@ -1168,13 +1204,14 @@ pub fn post_reject_async(
                 "hunk_ids": hunk_ids,
                 "constraint": constraint_val,
             });
-            let outcome = match ureq::post(&surface(REVIEW_REJECT_PATH))
-                .timeout(Duration::from_millis(2500))
-                .send_json(body)
-            {
-                Ok(_) => ReviewMutationOutcome::ToastOk(format!(
-                    "Rejected rev {revision} - feedback sent to agent"
-                )),
+            let outcome = match crate::human_key::send_json(
+                ureq::post(&surface(REVIEW_REJECT_PATH)).timeout(Duration::from_millis(2500)),
+                &body,
+            ) {
+                Ok(resp) => decided(
+                    resp,
+                    format!("Rejected rev {revision} - feedback sent to agent"),
+                ),
                 Err(ureq::Error::Status(code, _)) => {
                     ReviewMutationOutcome::ToastErr(format!("Reject failed (HTTP {code})"))
                 }
@@ -1198,10 +1235,10 @@ pub fn post_add_constraint_async(
                 "kind": kind,
                 "text": text,
             });
-            let outcome = match ureq::post(&surface(CONSTRAINTS_PATH))
-                .timeout(Duration::from_millis(2000))
-                .send_json(body)
-            {
+            let outcome = match crate::human_key::send_json(
+                ureq::post(&surface(CONSTRAINTS_PATH)).timeout(Duration::from_millis(2000)),
+                &body,
+            ) {
                 Ok(_) => ReviewMutationOutcome::ToastOk("Constraint applied to IR & agent".into()),
                 Err(ureq::Error::Status(code, _)) => {
                     ReviewMutationOutcome::ToastErr(format!("Add constraint failed (HTTP {code})"))
@@ -1224,10 +1261,9 @@ pub fn delete_constraint_async(
         .name("petard-review-constraint-del".into())
         .spawn(move || {
             let url = format!("{}/{}", surface(CONSTRAINTS_PATH), percent_encode(&id));
-            let outcome = match ureq::delete(&url)
-                .timeout(Duration::from_millis(2000))
-                .call()
-            {
+            let outcome = match crate::human_key::call(
+                ureq::delete(&url).timeout(Duration::from_millis(2000)),
+            ) {
                 Ok(_) => ReviewMutationOutcome::ToastOk(format!("Retired constraint {id}")),
                 Err(ureq::Error::Status(code, _)) => {
                     ReviewMutationOutcome::ToastErr(format!("Retire failed (HTTP {code})"))
@@ -1278,18 +1314,20 @@ pub fn post_restore_snapshot_async(
                 surface(SNAPSHOTS_PATH),
                 percent_encode(&id)
             );
-            let outcome = match ureq::post(&url).timeout(Duration::from_millis(4000)).call() {
-                Ok(_) => ReviewMutationOutcome::ToastOk(format!("Restored snapshot {id}")),
-                Err(ureq::Error::Status(409, _)) => ReviewMutationOutcome::ToastErr(
-                    "Cannot restore snapshot while live target is attached (409)".into(),
-                ),
-                Err(ureq::Error::Status(code, _)) => {
-                    ReviewMutationOutcome::ToastErr(format!("Restore failed (HTTP {code})"))
-                }
-                Err(_) => {
-                    ReviewMutationOutcome::ToastErr("Restore failed (surface offline)".into())
-                }
-            };
+            let outcome =
+                match crate::human_key::call(ureq::post(&url).timeout(Duration::from_millis(4000)))
+                {
+                    Ok(_) => ReviewMutationOutcome::ToastOk(format!("Restored snapshot {id}")),
+                    Err(ureq::Error::Status(409, _)) => ReviewMutationOutcome::ToastErr(
+                        "Cannot restore snapshot while live target is attached (409)".into(),
+                    ),
+                    Err(ureq::Error::Status(code, _)) => {
+                        ReviewMutationOutcome::ToastErr(format!("Restore failed (HTTP {code})"))
+                    }
+                    Err(_) => {
+                        ReviewMutationOutcome::ToastErr("Restore failed (surface offline)".into())
+                    }
+                };
             push_outcome(&inbox, Some(&dirty), outcome);
         })
         .ok();
@@ -1330,6 +1368,37 @@ pub fn hunk_content_id(path: &str, lines: &[DiffLineDto]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A decision petard-host refused (401) or never got is not reported as plain success.
+    #[test]
+    fn undelivered_review_feedback_is_reported() {
+        use serde_json::json;
+        assert_eq!(
+            undelivered_reason(&json!({ "ok": true })),
+            Some("no delivery report from petard-control".into())
+        );
+        assert!(undelivered_reason(&serde_json::Value::Null).is_some());
+        assert_eq!(
+            undelivered_reason(&json!({ "host_feedback": { "delivered": true, "status": 200 } })),
+            None
+        );
+        assert_eq!(
+            undelivered_reason(&json!({ "host_feedback": { "delivered": false, "status": 401 } })),
+            Some("host HTTP 401".into())
+        );
+        assert_eq!(
+            undelivered_reason(&json!({
+                "host_feedback": { "delivered": false, "status": 409, "reason": "project_mismatch" }
+            })),
+            Some("host HTTP 409: project_mismatch".into())
+        );
+        assert_eq!(
+            undelivered_reason(&json!({
+                "host_feedback": { "delivered": false, "error": "timed out" }
+            })),
+            Some("timed out".into())
+        );
+    }
 
     #[test]
     fn provenance_parses_the_resolution_from_control() {

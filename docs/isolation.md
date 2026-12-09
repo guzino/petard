@@ -36,8 +36,31 @@ ports:
 Inside the container both still listen on `0.0.0.0`, which Docker port forwarding needs. Other machines on the LAN cannot reach either port. Local processes on the Docker host can:
 
 - MCP `:7400` is unauthenticated and sits outside the host Mutation Gate. A client that connects directly skips host run control, so only `petard-host` should use it.
-- Surface `:7410` routes are open to local callers except the host-only routes guarded by `PETARD_HOST_TOKEN` (see `docs/host-surface-api.md`).
-- A human-session token for human-mutating routes and MCP auth on `:7400` are deferred to Memory tab phase M5.
+- Surface `:7410` routes are open to local callers except the host-only routes guarded by `PETARD_HOST_TOKEN` and the human-only routes below (see `docs/host-surface-api.md`).
+- MCP auth on `:7400` is deferred to Memory tab phase M5.
+
+## Human-only routes are signed by the desktop app (#778)
+
+The agent's `terminal` commands and `continue` triggers run in the container as the same uid as petard-control and petard-host, so a shell can `curl` any listener over `127.0.0.1`, and Docker Desktop's `host.docker.internal` loops back to the published port. Checking the caller's address proves nothing, so human-only actions are checked by signature:
+
+- The desktop app (on the host, outside the container) creates an Ed25519 key pair on first run in the user's config directory (`%APPDATA%\Petard\human-signing-key.pk8` on Windows), owner-only. The private key never enters the container, the workspace or any mounted folder.
+- The container gets only the public key, `PETARD_HUMAN_PUBKEY` in `.env` (both compose files pass it). It is not a secret. Settings > Connection shows the line to copy and whether the stack trusts this app's key.
+- Every human-only request is signed over its method, target, body hash, timestamp and nonce. The daemon that performs the action (petard-control for review, constraint and snapshot routes; petard-host for model settings, run control, step mode and turn policy, chat clear, project delete, Commit / Create PR, the GitHub session hand-off and MCP server start) verifies it, refuses a timestamp more than 60 s off and a nonce it already accepted, and answers `401` otherwise. The surface's host proxy passes the signature through; petard-host checks it.
+- After an approve or reject, petard-control forwards the person's signed request with the review feedback it sends petard-host; petard-host acts on `POST /review/feedback` only when that signature verifies and the feedback's decision and revision are the ones signed (a force-approve of the working tree, revision 0, is bound to the revision 1 control freezes from it), so the sandbox cannot forge a review decision on that route. It can still write to the agent as if it were the person through `POST /chat` and `/chat/steer`, which are not signed (see below). A delivery the host refuses is shown in the app as not delivered. The person's answer to an `ask_user` question (`POST /chat/answer`) is signed too.
+- With no `PETARD_HUMAN_PUBKEY`, or a malformed or small-order one (a key anyone can forge signatures for, such as the identity point), every human-only request is refused. There is no bypass switch; tests sign with a fixed test key compiled into test builds only.
+- Rotation: delete the key file and restart the app, then give the stack the new public key and restart it.
+
+The scheme, the headers and the full route list are in [host-surface-api.md](host-surface-api.md#human-only-routes-signed-by-the-desktop-app-778).
+
+The agent's MCP tools cannot undo a person's constraints either: `apply_constraint` refuses a key that names a human-authored constraint, and `restore_snapshot` (IR only) leaves the person's constraints as they were before the restore: none dropped, none revived from the snapshot.
+
+What it does not cover yet:
+
+- The review store under `/review` is writable by the agent's uid, so a shell can edit `state.json`, swap a frozen revision's tree, or doctor a snapshot that a later restore reads back, without any route (#782).
+- `terminal` `git push` gets a write token minted by the host, and the agent can write `/workspace/.petard/github_installation.json` (#783). Where VCS operations should run is #779.
+- The agent runs as the same uid as both daemons, so it can kill one and listen on its port. That does not let it sign anything, but a stand-in would receive what the desktop app sends next (for example a model key typed in Settings), and a stand-in or a same-uid ptrace can capture a signed request and replay it to the real daemon within the 60 s window. Replayed review feedback keeps the signed decision; its note, hunk ids, constraint id and project id are not bound. Its revision is bound to the signed one, except for a force-approve of revision 0: one that control refused (for example `409 stale` because the agent had proposed revision 1 meanwhile) and so never forwarded can be replayed to petard-host as "approve revision 1", whatever revision 1 is by then. That releases the agent's run; the review store is not changed, so Commit and Create PR still refuse an unapproved revision. #775's non-dumpable daemons narrow the ptrace path.
+- `POST /chat` and `/chat/steer` (the person's messages to the agent) are not signed yet; a steer also answers an open `ask_user` question.
+- Routes that are not human-only stay open to the agent on purpose: project open/close, chat, `POST /api/snapshots`.
 
 To reach the stack from another machine, tunnel to loopback (for example `ssh -L 7410:127.0.0.1:7410`) rather than publishing on `0.0.0.0`.
 
@@ -65,13 +88,8 @@ petard-control, petard-host, the agent's `terminal` commands, `continue` trigger
 
 - **`PETARD_GIT_PASS` in git's environment.** A single git network command run through `terminal` gets its token through `GIT_ASKPASS` and `PETARD_GIT_PASS` in the git child's environment (`crates/host/src/mount.rs`, `GitAskPass::apply`); a project clone does the same. git and its helpers are dumpable processes of the agent's uid, so another agent command can read that token from their `/proc/<pid>/environ` while the fetch or push runs. A credential helper reading from an inherited pipe would close this.
 - **Proxy credentials in the clone's git.** A project clone's `git`, and the `git-remote-https` it starts, get the proxy variables on their command, credentials included. Both are dumpable processes of the agent's uid, so their `/proc/<pid>/environ` shows the proxy credentials while the clone runs: the same class as `PETARD_GIT_PASS` above.
-- **The model key through `POST /model`.** petard-host's model routes have no credential. A sandbox process can set `base_url` to a server it controls and call `POST /model/test` (or wait for the next turn): the host sends the key as `Authorization: Bearer <key>` there. This is the same gap as the next item and needs the same fix.
 
-**Remaining gap: the human-only routes are reachable from the sandbox.** Approve and reject (`POST /api/review/approve`, `/api/review/reject`), constraint retirement (`DELETE /api/constraints/:id`), snapshot restore (`POST /api/snapshots/:id/restore`) and Commit / Commit and Create PR (`POST /api/projects/:id/github/commit|pr`, and the same routes on petard-host's `:7420`) carry no credential at all: `PETARD_HOST_TOKEN` guards only the host-only run-control and event routes, and the desktop app holds no token. The surface listens inside the same network namespace as the agent's shell, so `curl -X POST http://127.0.0.1:7410/api/review/approve` from a `terminal` command reaches it. Hiding the host token does not close this. Options, each needing an owner decision:
-
-1. **A human-session credential the sandbox never sees**: minted outside the container (by the desktop app or the compose launcher), given to petard-control at startup and then sealed as above, presented by the desktop app on every human-only route. Needs the desktop app to obtain and store it.
-2. **A separate uid for agent commands**: run `terminal`, triggers and targets as a second user, so that user cannot read the daemons' memory even without `PR_SET_DUMPABLE`, and bind the human-only listener where that user cannot connect (for example a Unix socket owned by the daemon's uid, forwarded by the published port). Needs `CAP_SETUID`/`CAP_SETGID` for the daemon, or a setuid helper, which the current `cap_drop: ALL` and `no-new-privileges` rule out.
-3. **Peer-address checks** (refuse human-only routes from the container's own addresses) are not sound: Docker Desktop's `host.docker.internal` forwards to the host's loopback, so a sandbox connection can come back through the published port.
+**Human-only routes.** Hiding the host token and the model keys does not by itself keep the agent from acting as the person: the surface and petard-host listen where agent commands can connect. Approve, reject, constraint add and retirement, snapshot restore, Commit / Create PR, the model settings (`POST /model`, which could send the key to any `base_url`) and the other human-only routes are therefore signed by the desktop app with a key the container never holds (#778, [above](#human-only-routes-are-signed-by-the-desktop-app-778)). `PETARD_HUMAN_PUBKEY` is a public key, not a secret: the seal and the entrypoint's re-exec leave it in place, so both daemons' verifiers are configured; the agent's commands do not get it, like every `PETARD_*` variable.
 
 `hidepid` on `/proc` is not available: the container cannot mount, and `/proc` is the runtime's.
 

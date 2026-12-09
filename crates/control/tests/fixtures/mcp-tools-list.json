@@ -815,7 +815,7 @@
       "name": "project"
     },
     {
-      "description": "Record an agent-authored constraint in the IR as a Contract or IntentNote with a ConstrainedBy edge, optionally with a memory guard (advisory, see list_memory_guards).",
+      "description": "Record an agent-authored constraint in the IR as a Contract or IntentNote with a ConstrainedBy edge, optionally with a memory guard (advisory, see list_memory_guards). A key that names a human-authored constraint is refused.",
       "inputSchema": {
         "properties": {
           "expression": {
@@ -922,7 +922,7 @@
       "name": "list_snapshots"
     },
     {
-      "description": "Restore IR from a sandbox snapshot. Requires no live target. Does not reattach a process.",
+      "description": "Restore IR from a sandbox snapshot. Requires no live target. Does not reattach a process. Human-authored constraints in the current IR are kept as they are.",
       "inputSchema": {
         "properties": {
           "id": {

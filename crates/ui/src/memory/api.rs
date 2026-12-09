@@ -310,13 +310,14 @@ impl MemoryApi for UreqApi {
 
     fn post(&self, path: &str, body: &Value) -> Result<(u16, String), String> {
         let req = ureq::post(&crate::endpoints::surface(path)).timeout(Duration::from_millis(2000));
-        finish(req.send_json(body.clone()))
+        finish(crate::human_key::send_json(req, body))
     }
 
     fn delete(&self, path: &str) -> Result<(u16, String), String> {
+        // Retiring a constraint is human-only (#778).
         let req =
             ureq::delete(&crate::endpoints::surface(path)).timeout(Duration::from_millis(2000));
-        finish(req.call())
+        finish(crate::human_key::call(req))
     }
 }
 

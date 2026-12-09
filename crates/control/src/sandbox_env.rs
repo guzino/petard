@@ -728,6 +728,69 @@ mod tests {
         assert!(!env.contains("GIT_CONFIG_"), "{env}");
     }
 
+    /// A well-formed Ed25519 public key for the entrypoint test (any 32 bytes pass through).
+    #[cfg(target_os = "linux")]
+    const HUMAN_PUBKEY: &str = "7e1c0d5a42f4a1d2e0e3b33c3a1f50b6a3f0b1d2c3e4f5a6b7c8d9e0f1a2b3c4";
+
+    /// #772 with #778: sealing a daemon's secrets leaves `PETARD_HUMAN_PUBKEY` in place, so
+    /// the verifier both daemons build from it after the seal is configured and still
+    /// accepts the desktop app's signature, while the host token is gone. Runs in a child
+    /// test process so the test's own environment is never changed.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_human_key_survives_the_seal_and_still_verifies() {
+        use crate::human_sig;
+        const CHILD: &str = "PETARD_SEAL_HUMAN_CHILD_772";
+        if std::env::var_os(CHILD).is_some() {
+            let sealed = take_secrets_from_own_env();
+            assert!(sealed.iter().any(|(n, _)| n == "PETARD_HOST_TOKEN"));
+            assert!(std::env::var_os("PETARD_HOST_TOKEN").is_none());
+            let verifier = human_sig::Verifier::from_env();
+            assert_eq!(verifier.unconfigured_reason(), None);
+            let key = human_sig::test_keys::human();
+            let now = human_sig::now_secs();
+            let body = br#"{"revision":1}"#;
+            let target = "/api/review/approve".to_string();
+            let signed = human_sig::sign(&key, "POST", &target, body, now);
+            let header = |name: &str| {
+                signed
+                    .pairs()
+                    .iter()
+                    .find(|(n, _)| *n == name)
+                    .map(|(_, v)| v.to_string())
+            };
+            assert!(verifier
+                .verify("POST", std::slice::from_ref(&target), body, header, now)
+                .is_ok());
+            let unsigned = verifier.verify("POST", &[target], body, |_| None, now);
+            assert_eq!(
+                unsigned.unwrap_err().json()["error"],
+                "human_signature_required"
+            );
+            println!("SEALED-HUMAN-KEY-VERIFIES");
+            return;
+        }
+        let pubkey = human_sig::public_key_hex(&human_sig::test_keys::human());
+        let out = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "sandbox_env::tests::the_human_key_survives_the_seal_and_still_verifies",
+                "--nocapture",
+                "--test-threads=1",
+            ])
+            .env(CHILD, "1")
+            .env("PETARD_HOST_TOKEN", "host-token-772")
+            .env(human_sig::PUBKEY_ENV, &pubkey)
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(
+            out.status.success() && stdout.contains("SEALED-HUMAN-KEY-VERIFIES"),
+            "{stdout}\n{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
     /// #772: `scripts/entrypoint.sh` is PID 1 for the container's life, as the agent's
     /// uid, and its `/proc/<pid>/environ` is readable by every agent command. Once it has
     /// started the daemons (which get the secrets), it must hold none.
@@ -769,6 +832,7 @@ mod tests {
             .env("ALL_PROXY", "user:allproxy-772@proxy:3128")
             .env("GOPROXY", "gu:goproxy-772@proxy.example")
             .env("MY_MIRROR_URL", "//user:mirror-772@mirror.example/x")
+            .env("PETARD_HUMAN_PUBKEY", HUMAN_PUBKEY)
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::null())
@@ -846,12 +910,16 @@ mod tests {
             "the entrypoint keeps secrets:\n{own}"
         );
         assert!(own.lines().any(|l| l == "PETARD_SANDBOX=docker"), "{own}");
+        // The desktop app's public key (#778) is not a secret: the supervisor keeps it.
+        let pubkey = format!("PETARD_HUMAN_PUBKEY={HUMAN_PUBKEY}");
+        assert!(own.lines().any(|l| l == pubkey), "{own}");
         assert_eq!(daemons.len(), 2, "both daemons start");
         for env in &daemon_env {
             assert!(
                 env.contains("PETARD_HOST_TOKEN=host-token-772")
-                    && env.contains("OPENAI_API_KEY=openai-key-772"),
-                "a daemon did not get the secrets:\n{env}"
+                    && env.contains("OPENAI_API_KEY=openai-key-772")
+                    && env.lines().any(|l| l == pubkey),
+                "a daemon did not get the secrets and the human key:\n{env}"
             );
         }
         let status = status.expect("the entrypoint stops on SIGTERM");
