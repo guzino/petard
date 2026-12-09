@@ -33,10 +33,10 @@ pub(crate) static SWALLOW_LATE: std::sync::atomic::AtomicUsize =
 #[cfg(test)]
 fn swallow_late_for_test() -> bool {
     use std::sync::atomic::Ordering;
-    std::env::var_os("PETARD_TEST_SWALLOW_LATE").is_some()
-        || SWALLOW_LATE
-            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1))
-            .is_ok()
+    let armed = SWALLOW_LATE
+        .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1))
+        .is_ok();
+    armed || std::env::var_os("PETARD_TEST_SWALLOW_LATE").is_some()
 }
 
 /// Tests only: with `signals::SIGTRAP_AT_RESUME_PC_FOR_TEST` armed, log SIGTRAP's state
@@ -912,6 +912,9 @@ impl DebugSession {
     /// ptrace event stop, and one at a syscall-entry stop, which makes its call first,
     /// only when the target is being let go (`letting_go`). Its stop's siginfo is put
     /// back. True once taken. Another stop that comes instead is held as a bystander's.
+    /// The thread is prodded with a SIGSTOP of its own when it does not stop at once; a
+    /// prod left queued once it took the SIGSTOP it was resumed for (the tracer looked
+    /// too late) is taken as well, or stays Petard's (`sigstop_pending`, #676).
     pub(super) fn swallow_queued_sigstop(
         &mut self,
         tid: i32,
@@ -942,31 +945,107 @@ impl DebugSession {
         }
         let tp = Pid::from_raw(tid);
         let before = ptrace::getsiginfo(tp).ok();
+        // Round 0 takes the queued SIGSTOP. A thread prodded with a SIGSTOP of its own
+        // after it took that one (the tracer was late to look, #676) has the prod still
+        // queued to it: the next rounds take that one too, from its own queue.
+        let mut taken = false;
+        let mut from_shared = shared;
+        for round in 0..SWALLOW_ROUNDS {
+            let Some((status, prodded)) = self.resume_to_take_sigstop(tid, tgid, round == 0)?
+            else {
+                let resumed = self
+                    .active_slot()?
+                    .tasks
+                    .get(tid)
+                    .is_some_and(|t| !t.stopped);
+                if resumed {
+                    tracing::warn!(
+                        tid,
+                        "a thread resumed to take a queued SIGSTOP did not stop"
+                    );
+                }
+                return Ok(taken);
+            };
+            let ours = matches!(status, WaitStatus::Stopped(_, Signal::SIGSTOP))
+                && !threads::is_foreign_sigstop(
+                    ptrace::getsiginfo(tp).ok().map(SigInfo::from),
+                    petard_pid,
+                );
+            // The prod is queued to the thread itself, whose own queue it takes from
+            // first, and only one SIGSTOP is queued per queue: one still in its own queue
+            // now is the prod, so the SIGSTOP this stop took is the one it was resumed
+            // for. With none left there, a prodded thread took the prod instead of the
+            // process's SIGSTOP (its own queued one merges with the prod: taken).
+            let own_left = pending_in(tid, libc::SIGSTOP).0;
+            if !ours || (prodded && from_shared && !own_left) {
+                // Held, or Petard's prod taken as such (`sigstop_pending`).
+                let _ = self.absorb_bystander(tid, status)?;
+                return Ok(taken);
+            }
+            taken = true;
+            if let Some(t) = self.active_slot_mut()?.tasks.get_mut(tid) {
+                t.stopped = true;
+                t.sigstop_pending = own_left;
+            }
+            if !own_left {
+                break;
+            }
+            from_shared = false;
+        }
+        if let Some(si) = before {
+            let _ = ptrace::setsiginfo(tp, &si);
+        }
+        Ok(taken)
+    }
+
+    /// One round of `swallow_queued_sigstop`: resume `tid` with PTRACE_CONT and wait for
+    /// its next stop. Not stopped within `SWALLOW_GRACE`, it is sent a SIGSTOP of
+    /// Petard's (the prod, `sigstop_pending`) and waited for as long again. Returns the
+    /// stop and whether the prod was sent; `None` when it did not stop.
+    fn resume_to_take_sigstop(
+        &mut self,
+        tid: i32,
+        tgid: i32,
+        first_round: bool,
+    ) -> Result<Option<(WaitStatus, bool)>> {
+        let tp = Pid::from_raw(tid);
         if signals::cont(tp, None).is_err() {
-            return Ok(false);
+            return Ok(None);
         }
         if let Some(t) = self.active_slot_mut()?.tasks.get_mut(tid) {
             t.stopped = false;
         }
+        #[cfg(test)]
+        let mut late = first_round && swallow_late_for_test();
+        #[cfg(not(test))]
+        let (mut late, _) = (false, first_round);
+        let poll = || waitpid(tp, Some(WaitPidFlag::__WALL | WaitPidFlag::WNOHANG));
         let mut deadline = Instant::now() + SWALLOW_GRACE;
         let mut prodded = false;
-        #[cfg(test)]
-        let mut late = swallow_late_for_test();
-        let status = loop {
-            match waitpid(tp, Some(WaitPidFlag::__WALL | WaitPidFlag::WNOHANG)) {
+        loop {
+            match poll() {
                 Ok(WaitStatus::StillAlive) | Err(Errno::EINTR) => {}
-                Ok(status) => break Some(status),
-                Err(_) => break None,
+                Ok(status) => return Ok(Some((status, prodded))),
+                Err(_) => return Ok(None),
             }
-            #[cfg(test)]
+            // Tests only: the tracer is preempted past the grace before it looks again,
+            // its last look made before the thread stopped (#676).
             if std::mem::take(&mut late) {
                 std::thread::sleep(SWALLOW_GRACE + Duration::from_millis(50));
                 deadline = Instant::now();
+            } else if Instant::now() >= deadline {
+                if prodded {
+                    return Ok(None);
+                }
+                // Look once more: a tracer that was late to look finds the thread stopped
+                // already, with no prod sent.
+                match poll() {
+                    Ok(WaitStatus::StillAlive) | Err(Errno::EINTR) => {}
+                    Ok(status) => return Ok(Some((status, prodded))),
+                    Err(_) => return Ok(None),
+                }
             }
             if Instant::now() >= deadline {
-                if prodded {
-                    break None;
-                }
                 // Not stopped at once: stopped as any other thread is.
                 unsafe { libc::syscall(libc::SYS_tgkill, tgid, tid, libc::SIGSTOP) };
                 if let Some(t) = self.active_slot_mut()?.tasks.get_mut(tid) {
@@ -976,31 +1055,7 @@ impl DebugSession {
                 deadline = Instant::now() + SWALLOW_GRACE;
             }
             std::thread::sleep(Duration::from_micros(100));
-        };
-        let Some(status) = status else {
-            tracing::warn!(
-                tid,
-                "a thread resumed to take a queued SIGSTOP did not stop"
-            );
-            return Ok(false);
-        };
-        let taken = !prodded
-            && matches!(status, WaitStatus::Stopped(_, Signal::SIGSTOP))
-            && !threads::is_foreign_sigstop(
-                ptrace::getsiginfo(tp).ok().map(SigInfo::from),
-                petard_pid,
-            );
-        if !taken {
-            let _ = self.absorb_bystander(tid, status)?;
-            return Ok(false);
         }
-        if let Some(si) = before {
-            let _ = ptrace::setsiginfo(tp, &si);
-        }
-        if let Some(t) = self.active_slot_mut()?.tasks.get_mut(tid) {
-            t.stopped = true;
-        }
-        Ok(true)
     }
 
     /// `tid` is in a SIGSTOP stop while a SIGSTOP of Petard's was queued for it: true
@@ -1136,6 +1191,10 @@ const SETTLE_LIMIT: Duration = Duration::from_secs(2);
 /// How long `swallow_queued_sigstop` waits for the thread it resumed to stop again: at
 /// once, as it takes the SIGSTOP before it runs an instruction.
 const SWALLOW_GRACE: Duration = Duration::from_millis(100);
+
+/// Rounds of `swallow_queued_sigstop`: the queued SIGSTOP, then a prod left queued
+/// behind it (#676).
+const SWALLOW_ROUNDS: usize = 3;
 
 /// How often the wait loops look for `unannounced_tracees` in a process of `threads`
 /// threads. The look reads a `/proc` entry per thread (about 1 ms for 2000 in a debug

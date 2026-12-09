@@ -426,19 +426,10 @@ impl DebugSession {
                 .get(&pid)
                 .and_then(|s| s.tasks.get(tid))
                 .is_some_and(|t| t.sigstop_pending && t.holds_nothing_for_resume());
-            if ours
-                && pending_in(tid, libc::SIGSTOP).0
-                && self
-                    .swallow_queued_sigstop(tid, false, true)
-                    .unwrap_or(false)
-            {
-                if let Some(t) = self
-                    .targets
-                    .get_mut(&pid)
-                    .and_then(|s| s.tasks.get_mut(tid))
-                {
-                    t.sigstop_pending = false;
-                }
+            // Taken, `sigstop_pending` says whether a SIGSTOP of Petard's is still
+            // queued to the thread (#676).
+            if ours && pending_in(tid, libc::SIGSTOP).0 {
+                let _ = self.swallow_queued_sigstop(tid, false, true);
             }
         }
         if self.gate.owes_sigstop(pid) {
