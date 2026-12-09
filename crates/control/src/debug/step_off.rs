@@ -526,32 +526,40 @@ impl DebugSession {
     }
 
     /// A SIGTRAP stop of `tid` (`status`) taken while a resume was waited on: when it is
-    /// the trap of a call the kernel restarted onto a planted `syscall` site after the
-    /// thread was resumed from a stop inside that call with nothing to step it in first
-    /// (`Task::restart_onto`, #722), it is no hit. Its RIP is moved back onto the site
-    /// and the original byte put back, as for a hit but with no hit counted, and true is
-    /// returned: the caller resumes again, whose step-off enters the call (`ToSyscallEntry`,
-    /// #631) before int3 goes back. Any other stop is left alone (false).
+    /// the trap of a call the kernel restarted onto a planted `syscall` site, it is no
+    /// hit (#722). Its RIP is moved back onto the site and the original byte put back, as
+    /// for a hit but with no hit counted, and true is returned: the caller resumes again,
+    /// whose step-off enters the call (`ToSyscallEntry`, #631) before int3 goes back. Any
+    /// other stop is left alone (false).
     ///
-    /// That restart comes after a signal the resume delivered: into a `SA_RESTART`
-    /// handler, which returns onto the site, or one that runs no handler; or after a
-    /// resume of the wait loop (a pass-through signal, a stale SIGSTOP of Petard's)
-    /// while the other threads run. The trap is the restart when the thread traps on
-    /// the site with the stack pointer of its stop in the call and SIGTRAP's siginfo is
-    /// the int3's (`SI_KERNEL`, nothing of the program's merged), the other threads all
-    /// stopped. After a handler, also only when its signal frame, still below that stack
-    /// pointer, saved RIP on the site (`sigframe_restarts`): without `SA_RESTART` the
-    /// call returned EINTR and a trap there is a new call (a loop calling it again).
+    /// Only a trap known to be that restart counts: the thread was resumed so that the
+    /// site's instruction is the first it runs (`Task::restart_onto`: a resume from inside
+    /// the call with no handler to run, a pass-through signal or a stale SIGSTOP of
+    /// Petard's included, or from its handler's `rt_sigreturn` back onto the site,
+    /// `advance_restart_watch`), and this is its first stop: on the site with that RSP,
+    /// SIGTRAP's siginfo the int3's (`SI_KERNEL`, nothing of the program's merged), the
+    /// other threads all stopped. Nothing is read from the stack.
+    ///
+    /// A trap on the site with the RSP of a call whose handler is still watched
+    /// (`Task::restart_watch`) is a new call: the handler left by `siglongjmp`, or a
+    /// restart would have come through its `rt_sigreturn`. It is reported, and the watch
+    /// ends.
     pub(super) fn absorb_restart_trap(&mut self, tid: i32, status: WaitStatus) -> Result<bool> {
         if !matches!(status, WaitStatus::Stopped(_, Signal::SIGTRAP)) {
             return Ok(false);
         }
-        let Some(onto) = self
-            .active_slot_mut()?
-            .tasks
-            .get_mut(tid)
-            .and_then(|t| t.restart_onto.take())
-        else {
+        let tp = Pid::from_raw(tid);
+        let regs = read_user_regs(tp).ok();
+        let Some(t) = self.active_slot_mut()?.tasks.get_mut(tid) else {
+            return Ok(false);
+        };
+        let onto = t.restart_onto.take();
+        if let (Some(w), Some(r)) = (t.restart_watch, regs) {
+            if r.rip == w.site + 1 && r.rsp == w.rsp {
+                t.restart_watch = None;
+            }
+        }
+        let (Some(onto), Some(regs)) = (onto, regs) else {
             return Ok(false);
         };
         let slot = self.active_slot()?;
@@ -569,18 +577,11 @@ impl DebugSession {
         let Some(original) = slot.breakpoints.get(&id).and_then(|b| b.original) else {
             return Ok(false);
         };
-        let tp = Pid::from_raw(tid);
         let int3 = ptrace::getsiginfo(tp)
             .ok()
             .map(SigInfo::from)
             .is_some_and(|si| si.signo() == libc::SIGTRAP && si.code() == libc::SI_KERNEL);
-        let Ok(regs) = read_user_regs(tp) else {
-            return Ok(false);
-        };
         if !int3 || regs.rip != onto.site + 1 || regs.rsp != onto.rsp {
-            return Ok(false);
-        }
-        if onto.via_handler && !sigframe_restarts(tp, onto) {
             return Ok(false);
         }
         write_proc_mem(tp, onto.site, &[original]).map_err(|e| self.escalate_gone(e))?;
@@ -1021,41 +1022,4 @@ impl DebugSession {
         self.sync_ir_breakpoints();
         self.report_task_stop(tid, status).map(Some)
     }
-}
-
-/// How far below the stack pointer of an interrupted call `sigframe_restarts` looks for
-/// the signal frame a handler ran on: the red zone, the extended FPU state (AMX tiles
-/// make it 11 KiB) and the frame itself.
-const SIGFRAME_SEARCH: u64 = 16 * 1024;
-
-/// The signal frame of a handler run on thread `tid`, from the call stopped at
-/// `onto.rsp`, saved RIP on `onto.site` (#722): the kernel moved RIP back before it saved
-/// the context, so the handler's return restarts the call there. Without `SA_RESTART`
-/// the frame holds RIP past the instruction. The frame is not cleared on return: its
-/// `uc_mcontext` holds `rsp` then `rip` side by side (`REG_RSP`, `REG_RIP`), searched for
-/// below the stack pointer. A handler on an alternate stack (`sigaltstack`) left no frame
-/// there: false, the trap is reported as a hit as before.
-fn sigframe_restarts(tid: Pid, onto: threads::RestartOnto) -> bool {
-    let mut want = [0u8; 16];
-    want[..8].copy_from_slice(&onto.rsp.to_ne_bytes());
-    want[8..].copy_from_slice(&onto.site.to_ne_bytes());
-    let floor = onto.rsp.saturating_sub(SIGFRAME_SEARCH) & !0xfff;
-    // Page by page downwards from the stack pointer, up to the first unreadable one.
-    let mut end = onto.rsp & !7;
-    while end > floor {
-        let start = (end - 1) & !0xfff;
-        let mut buf = vec![0u8; (end - start) as usize + 8];
-        let len = buf.len() - 8;
-        if read_proc_mem(tid, start, &mut buf[..len]).is_err() {
-            return false;
-        }
-        // The 8 bytes past this page (read with the page above) complete a pair that
-        // straddles the boundary.
-        let _ = read_proc_mem(tid, end, &mut buf[len..]);
-        if (0..len).step_by(8).any(|i| buf[i..i + 16] == want) {
-            return true;
-        }
-        end = start;
-    }
-    false
 }

@@ -233,9 +233,7 @@ impl DebugSession {
                         .map(|a| a.iter().map(|v| v.as_u64().unwrap_or(0)).collect())
                         .and_then(|a: Vec<u64>| <[u64; 6]>::try_from(a).ok());
                     let timed = match (sc["name"].as_str(), args) {
-                        (Some(name), Some(args)) => {
-                            syscalls::wakes_by_itself(name, &args, sc["restarted"] == true)
-                        }
+                        (Some(name), Some(args)) => syscalls::wakes_by_itself(name, &args),
                         _ => false,
                     };
                     if timed {

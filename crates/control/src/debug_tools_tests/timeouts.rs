@@ -858,3 +858,243 @@ async fn timeout_with_a_timed_wait_is_not_idle() {
     }
     tool(&state, "reset", json!({})).await;
 }
+
+/// One thread reads a pipe through `raw_read+5`'s `syscall`, counting each return in
+/// `woken`, with handlers picked by `argv[1]` (#722):
+/// - `jmp`: SIGUSR1 (`SA_RESTART`) counts in `handled` and `siglongjmp`s back to the
+///   loop, which counts that in `jumped` and reads again from the same frame.
+/// - `alt`: SIGUSR1 (`SA_RESTART`) on the thread's stack, SIGUSR2 (no `SA_RESTART`,
+///   counted in `interrupted`) on an alternate signal stack.
+/// - `altrestart`: SIGUSR1 (`SA_RESTART`) on an alternate signal stack.
+/// - `nested`: SIGUSR1's handler (`SA_RESTART`) reads the second pipe through the same
+///   instruction before it counts in `handled`.
+/// - `pollinf`: no read loop; `poll` with no timeout on the pipe.
+const RESTART_722_FIXTURE: &str = r#"#include <poll.h>
+#include <setjmp.h>
+#include <signal.h>
+#include <stdlib.h>
+#include <string.h>
+#include <unistd.h>
+volatile unsigned long woken, wfd, qfd, handled, interrupted, jumped;
+int p[2], q[2];
+static sigjmp_buf jb;
+__asm__(".text\n.globl raw_read\n.type raw_read,@function\nraw_read:\n mov $0, %eax\n"
+        " syscall\n ret\n");
+long raw_read(int fd, void *buf, unsigned long n);
+static void h_count(int s) { (void)s; handled++; }
+static void h_intr(int s) { (void)s; interrupted++; }
+static void h_jmp(int s) { (void)s; handled++; siglongjmp(jb, 1); }
+static void h_nested(int s) { char c; (void)s; raw_read(q[0], &c, 1); handled++; }
+static void on(int sig, void (*h)(int), int flags) {
+    struct sigaction sa;
+    memset(&sa, 0, sizeof sa);
+    sigemptyset(&sa.sa_mask);
+    sa.sa_handler = h;
+    sa.sa_flags = flags;
+    sigaction(sig, &sa, NULL);
+}
+static void altstack(void) {
+    stack_t ss;
+    ss.ss_sp = malloc(1 << 16);
+    ss.ss_size = 1 << 16;
+    ss.ss_flags = 0;
+    sigaltstack(&ss, NULL);
+}
+int main(int argc, char **argv) {
+    const char *mode = argc > 1 ? argv[1] : "";
+    char c;
+    if (pipe(p) != 0 || pipe(q) != 0) return 1;
+    wfd = (unsigned long)p[1];
+    qfd = (unsigned long)q[1];
+    if (!strcmp(mode, "pollinf")) {
+        struct pollfd f = { p[0], POLLIN, 0 };
+        for (;;) poll(&f, 1, -1);
+    }
+    if (!strcmp(mode, "jmp")) on(SIGUSR1, h_jmp, SA_RESTART);
+    if (!strcmp(mode, "alt")) {
+        altstack();
+        on(SIGUSR1, h_count, SA_RESTART);
+        on(SIGUSR2, h_intr, SA_ONSTACK);
+    }
+    if (!strcmp(mode, "altrestart")) {
+        altstack();
+        on(SIGUSR1, h_count, SA_RESTART | SA_ONSTACK);
+    }
+    if (!strcmp(mode, "nested")) on(SIGUSR1, h_nested, SA_RESTART);
+    if (sigsetjmp(jb, 1)) jumped++;
+    for (;;) {
+        raw_read(p[0], &c, 1);
+        woken++;
+    }
+    return 0;
+}
+"#;
+
+/// `RESTART_722_FIXTURE` launched in `mode`, with a breakpoint on `raw_read`'s
+/// `syscall`, run to its first (genuine) hit and its first idle timeout: the state, the
+/// pid, the site and the breakpoint id.
+async fn restart_722(mode: &str) -> (Arc<Mutex<AppState>>, i32, u64, u64) {
+    let (state, _root) = pthread_state(
+        &format!("debug-restart-722-{mode}"),
+        "restart722",
+        RESTART_722_FIXTURE,
+    )
+    .await;
+    state.lock().await.continue_default_timeout = std::time::Duration::from_millis(300);
+    let launched = tool(
+        &state,
+        "launch",
+        json!({ "binary": "restart722", "args": [mode] }),
+    )
+    .await;
+    let pid = launched["pid"].as_i64().unwrap() as i32;
+    let site = symbol_addr(&state, "raw_read").await + 5;
+    let bp = tool(
+        &state,
+        "set_breakpoint",
+        json!({ "addr": format!("{site:#x}") }),
+    )
+    .await;
+    let id = bp["id"].as_u64().unwrap();
+    let first = cont(&state).await;
+    assert_eq!(first["stop_reason"]["kind"], "breakpoint", "{first}");
+    let idle = cont(&state).await;
+    assert_eq!(idle["stop_reason"]["kind"], "timeout", "{idle}");
+    (state, pid, site, id)
+}
+
+/// `signal` sent to the target (stopped), reported by the next `continue`; the
+/// `continue` after it, which delivers it.
+async fn deliver_722(state: &Arc<Mutex<AppState>>, signal: &str) -> Value {
+    tool(state, "send_signal", json!({ "signal": signal })).await;
+    let sig = cont(state).await;
+    assert_eq!(sig["stop_reason"]["kind"], "signal", "{sig}");
+    assert_eq!(sig["stop_reason"]["signal"], signal, "{sig}");
+    cont(state).await
+}
+
+/// #722: an `SA_RESTART` handler that leaves by `siglongjmp` never returns onto the
+/// instruction, so the loop's next read, from the same frame, is a new call: a hit,
+/// not a restart to absorb (it was, while the restart was told from a signal frame left
+/// on the stack).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn siglongjmp_out_of_an_sa_restart_handler_then_the_next_call_is_a_hit() {
+    let _serial = crate::tracer::TEST_SERIAL.lock().await;
+    let (state, _pid, site, id) = restart_722("jmp").await;
+    let after = deliver_722(&state, "SIGUSR1").await;
+    assert_eq!(after["stop_reason"]["kind"], "breakpoint", "{after}");
+    assert_eq!(after["stop_reason"]["pc"].as_u64(), Some(site), "{after}");
+    assert_eq!(read_u64_at(&state, "handled").await, 1);
+    assert_eq!(read_u64_at(&state, "jumped").await, 1);
+    assert_eq!(state.lock().await.session.hit_count(id).unwrap(), 2);
+    let idle = cont(&state).await;
+    assert_eq!(idle["stop_reason"]["kind"], "timeout", "{idle}");
+    tool(&state, "reset", json!({})).await;
+}
+
+/// #722: after a restart through an `SA_RESTART` handler, a handler without it, on an
+/// alternate signal stack, makes the read return EINTR and the loop read again: that
+/// call is a hit (the first handler's frame, still below the stack pointer, was taken
+/// for a restart of it).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn eintr_after_an_earlier_restart_is_a_hit() {
+    let _serial = crate::tracer::TEST_SERIAL.lock().await;
+    let (state, _pid, site, id) = restart_722("alt").await;
+    let restarted = deliver_722(&state, "SIGUSR1").await;
+    assert_eq!(restarted["stop_reason"]["kind"], "timeout", "{restarted}");
+    assert_eq!(state.lock().await.session.hit_count(id).unwrap(), 1);
+    let again = deliver_722(&state, "SIGUSR2").await;
+    assert_eq!(again["stop_reason"]["kind"], "breakpoint", "{again}");
+    assert_eq!(again["stop_reason"]["pc"].as_u64(), Some(site), "{again}");
+    let counts = (
+        read_u64_at(&state, "handled").await,
+        read_u64_at(&state, "interrupted").await,
+        read_u64_at(&state, "woken").await,
+    );
+    assert_eq!(counts, (1, 1, 1));
+    assert_eq!(state.lock().await.session.hit_count(id).unwrap(), 2);
+    tool(&state, "reset", json!({})).await;
+}
+
+/// #722: an `SA_RESTART` handler on an alternate signal stack returns onto the
+/// instruction too: no hit, the read restarted.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn sa_restart_handler_on_an_alternate_stack_is_no_hit() {
+    let _serial = crate::tracer::TEST_SERIAL.lock().await;
+    let (state, pid, site, id) = restart_722("altrestart").await;
+    let after = deliver_722(&state, "SIGUSR1").await;
+    assert_eq!(after["stop_reason"]["kind"], "timeout", "{after}");
+    assert_eq!(read_u64_at(&state, "handled").await, 1);
+    assert_eq!(state.lock().await.session.hit_count(id).unwrap(), 1);
+    write_byte_722(pid, read_u64_at(&state, "wfd").await);
+    let hit = cont(&state).await;
+    assert_eq!(hit["stop_reason"]["kind"], "breakpoint", "{hit}");
+    assert_eq!(hit["stop_reason"]["pc"].as_u64(), Some(site), "{hit}");
+    assert_eq!(read_u64_at(&state, "woken").await, 1);
+    tool(&state, "reset", json!({})).await;
+}
+
+/// #722: the `SA_RESTART` handler reads through the same instruction (its own hit,
+/// genuine), blocks there, and once that read returns it returns onto the instruction:
+/// the outer read restarts with no hit.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_handler_calling_the_same_instruction_keeps_the_outer_restart() {
+    let _serial = crate::tracer::TEST_SERIAL.lock().await;
+    let (state, pid, site, id) = restart_722("nested").await;
+    let inner = deliver_722(&state, "SIGUSR1").await;
+    assert_eq!(inner["stop_reason"]["kind"], "breakpoint", "{inner}");
+    assert_eq!(inner["stop_reason"]["pc"].as_u64(), Some(site), "{inner}");
+    let blocked = cont(&state).await;
+    assert_eq!(blocked["stop_reason"]["kind"], "timeout", "{blocked}");
+    write_byte_722(pid, read_u64_at(&state, "qfd").await);
+    let outer = cont(&state).await;
+    assert_eq!(outer["stop_reason"]["kind"], "timeout", "{outer}");
+    assert_eq!(read_u64_at(&state, "handled").await, 1);
+    assert_eq!(read_u64_at(&state, "woken").await, 0);
+    assert_eq!(state.lock().await.session.hit_count(id).unwrap(), 2);
+    write_byte_722(pid, read_u64_at(&state, "wfd").await);
+    let hit = cont(&state).await;
+    assert_eq!(hit["stop_reason"]["kind"], "breakpoint", "{hit}");
+    assert_eq!(read_u64_at(&state, "woken").await, 1);
+    tool(&state, "reset", json!({})).await;
+}
+
+fn write_byte_722(pid: i32, fd: u64) {
+    let path = format!("/proc/{pid}/fd/{fd}");
+    std::fs::OpenOptions::new()
+        .write(true)
+        .open(&path)
+        .and_then(|mut f| std::io::Write::write_all(&mut f, b"x"))
+        .unwrap_or_else(|e| panic!("{path}: {e}"));
+}
+
+/// #722: a `poll` with no timeout continues as `restart_syscall` after a stop: it is
+/// still a call with no timeout, `idle`, on every timeout.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn poll_with_no_timeout_stays_idle_over_timeouts() {
+    let _serial = crate::tracer::TEST_SERIAL.lock().await;
+    let (state, _root) =
+        pthread_state("debug-pollinf-722", "restart722", RESTART_722_FIXTURE).await;
+    tool(
+        &state,
+        "launch",
+        json!({ "binary": "restart722", "args": ["pollinf"] }),
+    )
+    .await;
+    for round in 0..3 {
+        let stop = cont_timeout(&state, 300).await;
+        let reason = &stop["stop_reason"];
+        assert_eq!(reason["idle"], true, "round {round}: {stop}");
+        assert!(
+            reason.get("wakes_by_itself").is_none(),
+            "round {round}: {stop}"
+        );
+        let row = &reason["thread_summary"][0];
+        assert_eq!(row["syscall"], "poll", "round {round}: {stop}");
+        assert!(
+            row.get("wakes_by_itself").is_none(),
+            "round {round}: {stop}"
+        );
+    }
+    tool(&state, "reset", json!({})).await;
+}
