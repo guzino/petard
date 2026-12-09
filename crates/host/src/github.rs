@@ -241,7 +241,7 @@ async fn run_with_config(args: &Value, cfg: &GitHubConfig) -> Result<Value> {
         .map(|n| (n as usize).clamp(1, MAX_CHARS_CAP))
         .unwrap_or(DEFAULT_MAX_CHARS);
 
-    let client = reqwest::Client::builder()
+    let client = crate::env_source::http_client_builder()
         .redirect(Policy::none())
         .connect_timeout(Duration::from_secs(CONNECT_TIMEOUT_SECS))
         .timeout(Duration::from_secs(REQUEST_TIMEOUT_SECS))

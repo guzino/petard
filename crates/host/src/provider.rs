@@ -639,8 +639,9 @@ fn default_reasoning_effort(label: &str) -> String {
 }
 
 fn nonempty_env(name: &str) -> Option<String> {
-    env::var(name)
-        .ok()
+    // Through EnvSource: the model keys are sealed out of the process environment (#772).
+    crate::env_source::EnvSource::process()
+        .var(name)
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty())
 }
@@ -1624,7 +1625,7 @@ fn provider_error_detail(text: &str) -> String {
 
 fn completion_client(timeout: Duration) -> Result<reqwest::Client> {
     let connect = Duration::from_secs(20).min(timeout);
-    reqwest::Client::builder()
+    crate::env_source::http_client_builder()
         .connect_timeout(connect)
         .timeout(timeout)
         .build()
