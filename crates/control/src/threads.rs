@@ -139,6 +139,11 @@ pub struct RestartWatch {
     /// The thread was seen at a stop with an RSP below the call's: the handler runs on
     /// the call's stack. A stop above it after that is past the call's frame.
     pub seen_below: bool,
+    /// Handlers nested in the watched one that have not returned yet: entered at a
+    /// resume delivering a caught signal, left at an `rt_sigreturn` restoring another RSP
+    /// than the call's. While one runs, a stop above the call's RSP (an `SA_ONSTACK`
+    /// handler there) does not end the watch.
+    pub nested: u16,
     /// RIP and RSP at the exit stop of a call (in the handler) that a SIGSTOP of Petard's
     /// interrupted with a restart code: the entry stop of its restart, with the same
     /// RIP and RSP, is not counted either.

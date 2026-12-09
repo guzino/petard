@@ -156,7 +156,7 @@ impl DebugSession {
     ) -> (Option<threads::RestartOnto>, Option<threads::RestartWatch>) {
         let (mut onto, mut watch) = (None, None);
         if let Some(w) = watch_before {
-            match self.advance_restart_watch(tid, w, regs) {
+            match self.advance_restart_watch(tid, w, regs, deliver) {
                 WatchStep::Keep(w) => watch = Some(w),
                 WatchStep::Restart(o) => onto = Some(o),
                 WatchStep::Clear => {}
@@ -201,6 +201,7 @@ impl DebugSession {
                 stops_left: RESTART_WATCH_STOPS,
                 in_sigreturn: false,
                 seen_below: false,
+                nested: 0,
                 petard_interrupted: None,
             });
         }
@@ -223,7 +224,8 @@ impl DebugSession {
     ///   (`siglongjmp` to a caller), and the handler never returns (`Clear`). A handler on
     ///   the call's stack runs below the call's RSP (its signal frame and the red zone
     ///   are there), so a restart is never cut off by this. Until a stop below was seen
-    ///   (a handler on an alternate stack above the call's frame) nothing is cleared so.
+    ///   (a handler on an alternate stack above the call's frame), or while a handler
+    ///   nested in it runs (below), nothing is cleared so.
     /// - any syscall stop counts against `RESTART_WATCH_STOPS`: a handler that leaves by
     ///   `siglongjmp` never returns, and the watch ends (`Clear`) once they are spent.
     ///   A restart after that traps on the site and is reported as a hit, as before.
@@ -231,14 +233,24 @@ impl DebugSession {
     ///   that a SIGSTOP of Petard's interrupted (a `continue` timeout, another thread's
     ///   stop), and the entry stop of that call's restart, so a handler blocked across
     ///   any number of timeouts is still watched.
+    ///
+    /// Handlers nested in the watched one are counted (`RestartWatch::nested`): one more
+    /// at each resume that delivers a signal the program catches (its handler runs on
+    /// that resume), one less at each `rt_sigreturn` that restores another RSP than the
+    /// call's (a nested handler's return). While one runs, a stop above the call's RSP
+    /// is no exit from the call's frame: an `SA_ONSTACK` handler on an alternate stack
+    /// above it. A nested handler that leaves by `siglongjmp` leaves the count up; the
+    /// watch is then bounded by `RESTART_WATCH_STOPS` alone, as before.
     fn advance_restart_watch(
         &self,
         tid: i32,
         mut w: threads::RestartWatch,
         regs: &libc::user_regs_struct,
+        deliver: Option<Signal>,
     ) -> WatchStep {
         let op = syscall_stop_op(tid);
-        if std::mem::take(&mut w.in_sigreturn) && op == SYSCALL_INFO_EXIT && regs.rsp == w.rsp {
+        let sigreturn_exit = std::mem::take(&mut w.in_sigreturn) && op == SYSCALL_INFO_EXIT;
+        if sigreturn_exit && regs.rsp == w.rsp {
             let planted = self
                 .active_slot()
                 .is_ok_and(|slot| !slot.software_ids_at(w.site).is_empty())
@@ -252,10 +264,16 @@ impl DebugSession {
                 WatchStep::Clear
             };
         }
+        if sigreturn_exit {
+            w.nested = w.nested.saturating_sub(1);
+        }
         if regs.rsp < w.rsp {
             w.seen_below = true;
-        } else if regs.rsp > w.rsp && w.seen_below {
+        } else if regs.rsp > w.rsp && w.seen_below && w.nested == 0 {
             return WatchStep::Clear;
+        }
+        if deliver.is_some_and(|sig| caught_by_program(tid, sig)) {
+            w.nested = w.nested.saturating_add(1);
         }
         if op == SYSCALL_INFO_ENTRY && regs.orig_rax == libc::SYS_rt_sigreturn as u64 {
             w.in_sigreturn = true;
