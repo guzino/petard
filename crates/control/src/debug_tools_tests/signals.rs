@@ -1765,6 +1765,156 @@ async fn signals_an_unfinished_step_off_kept_keep_their_siginfo() {
     assert!(unfinished > 0, "{hits} hits: {stop}");
 }
 
+/// `f` (`sub rsp, 8`, 4 bytes, then `add rsp, 8; ret`) called twice, no timers: the test
+/// queues each signal at a breakpoint stop, so the step-off takes them in a known order.
+/// One handler for SIGRTMIN, SIGSYS and SIGUSR1 counts each and keeps the `si_code` and
+/// `si_value` of its last delivery. Exits 42 once `f` returned twice.
+const KEPT_SIGNAL_FIXTURE: &str = r#"#define _GNU_SOURCE
+#include <signal.h>
+#include <string.h>
+volatile unsigned long calls, n_rt, n_sys, n_usr1;
+volatile long rt_code, rt_value, sys_code, sys_value;
+__asm__(".text\n.globl f\n.type f,@function\nf:\n sub $8, %rsp\n add $8, %rsp\n ret\n.size f,.-f\n");
+void f(void);
+static void on_sig(int s, siginfo_t *si, void *u) {
+    (void)u;
+    if (s == SIGRTMIN) { n_rt++; rt_code = si->si_code; rt_value = si->si_value.sival_int; }
+    else if (s == SIGSYS) { n_sys++; sys_code = si->si_code; sys_value = si->si_value.sival_int; }
+    else if (s == SIGUSR1) n_usr1++;
+}
+int main(void) {
+    struct sigaction sa;
+    memset(&sa, 0, sizeof sa);
+    sa.sa_sigaction = on_sig;
+    sa.sa_flags = SA_SIGINFO | SA_RESTART;
+    sigaction(SIGRTMIN, &sa, NULL);
+    sigaction(SIGSYS, &sa, NULL);
+    sigaction(SIGUSR1, &sa, NULL);
+    for (int i = 0; i < 2; i++) { f(); calls++; }
+    return calls == 2 ? 42 : 43;
+}
+"#;
+
+/// Queue `sig` with `si_value` `value` to thread `tid` of `pid`, as `pthread_sigqueue(3)`
+/// does: `SI_QUEUE` from this process, pending for that thread alone.
+fn thread_sigqueue(pid: i64, tid: i64, sig: i32, value: u64) {
+    // SAFETY: getuid cannot fail.
+    let uid = unsafe { libc::getuid() };
+    let info = crate::siginfo::SigInfo::queued(sig, std::process::id() as i32, uid, value).raw();
+    // SAFETY: plain integers and a valid siginfo_t that outlives the call.
+    let rc = unsafe {
+        libc::syscall(
+            libc::SYS_rt_tgsigqueueinfo,
+            pid,
+            tid,
+            sig,
+            &info as *const libc::siginfo_t,
+        )
+    };
+    assert_eq!(rc, 0, "rt_tgsigqueueinfo {sig}");
+}
+
+/// Launch `KEPT_SIGNAL_FIXTURE` as `name`, make `signals` `stop: false` and continue to
+/// the first hit of `f`. Returns the state, the pid and the breakpoint.
+async fn kept_signal_first_hit(name: &str, signals: &[&str]) -> (Arc<Mutex<AppState>>, i64, Value) {
+    let (state, _root) = pthread_state(name, "t701", KEPT_SIGNAL_FIXTURE).await;
+    let pid = tool(&state, "launch", json!({ "binary": "t701" })).await["pid"]
+        .as_i64()
+        .unwrap();
+    tool(
+        &state,
+        "signal_policy",
+        json!({ "signals": signals, "stop": false }),
+    )
+    .await;
+    let bp = tool(&state, "set_breakpoint", json!({ "addr": "f" })).await;
+    let hit = cont(&state).await;
+    assert_eq!(hit["stop_reason"]["breakpoint_id"], bp["id"], "{hit}");
+    (state, pid, bp)
+}
+
+// #701: signals other than SIGTRAP that an unfinished step-off (#693) kept reach the
+// program with the siginfo they were sent with. Retry cap one pass. At the first hit a
+// SIGRTMIN (value 0x7011) is queued to the thread and a SIGSYS (value 0x7012) to the
+// process: the first attempt takes the thread's SIGRTMIN (its own queue comes first),
+// the blocked retry is stopped by the SIGSYS (which the retries cannot block), and that
+// ends the retries. The SIGRTMIN they kept is queued again (`report_unfinished_step_off`)
+// and the SIGSYS stop reported. The next `continue` steps off with the SIGSYS kept from
+// that stop, its siginfo read from the task before the step clears it. Both handlers
+// see `SI_QUEUE` and their value: a re-queue without the siginfo made the SIGRTMIN
+// `SI_TKILL`, and without the task's the SIGSYS read as Petard's `SI_USER`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_unfinished_step_off_keeps_the_siginfo_of_signals_besides_sigtrap() {
+    let _serial = crate::tracer::TEST_SERIAL.lock().await;
+    let _cap = StepOffCap::set(1);
+    let (state, pid, bp) =
+        kept_signal_first_hit("debug-701-kept-siginfo", &["SIGRTMIN", "SIGSYS"]).await;
+    thread_sigqueue(pid, pid, libc::SIGRTMIN(), 0x7011);
+    sigqueue_636(pid, libc::SIGSYS, 0x7012);
+    let stop = cont(&state).await;
+    let r = &stop["stop_reason"];
+    assert!(unfinished_step_off(r), "{stop}");
+    assert_eq!(r["signal"], "SIGSYS", "{stop}");
+    let rip = tool(&state, "get_regs", json!({})).await["regs"]["rip"].as_u64();
+    assert_eq!(rip, bp["addr"].as_u64(), "still on the site: {stop}");
+    let stop = cont(&state).await;
+    assert_eq!(stop["stop_reason"]["breakpoint_id"], bp["id"], "{stop}");
+    assert_eq!(read_u64_at(&state, "calls").await, 1, "{stop}");
+    let mut seen = Vec::new();
+    for name in [
+        "n_rt",
+        "rt_code",
+        "rt_value",
+        "n_sys",
+        "sys_code",
+        "sys_value",
+    ] {
+        seen.push((name, read_u64_at(&state, name).await as i64));
+    }
+    let si_queue = i64::from(libc::SI_QUEUE);
+    assert_eq!(
+        seen,
+        [
+            ("n_rt", 1),
+            ("rt_code", si_queue),
+            ("rt_value", 0x7011),
+            ("n_sys", 1),
+            ("sys_code", si_queue),
+            ("sys_value", 0x7012),
+        ],
+        "{stop}"
+    );
+    let stop = cont(&state).await;
+    assert_eq!(stop["stop_reason"]["kind"], "exiting", "{stop}");
+    let stop = cont(&state).await;
+    assert_eq!(stop["stop_reason"]["exit_code"], 42, "{stop}");
+}
+
+// #701: a SIGSTOP of Petard's own does not count against the step-off's retry cap. Cap
+// one pass; at the first hit a SIGUSR1 (`stop: false`) and then a SIGSTOP from this
+// process (Petard's) are sent to the thread: the first attempt takes the SIGUSR1, the
+// retry is stopped by the SIGSTOP. Counted, that ended the retries on the site and
+// `continue` reported an unfinished step-off as a SIGSTOP signal stop, a signal that is
+// never delivered. Now the step is retried, the instruction runs, and `continue` goes on
+// to the next hit, the SIGUSR1 delivered once.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn petards_own_sigstop_never_ends_a_step_off_at_its_cap() {
+    let _serial = crate::tracer::TEST_SERIAL.lock().await;
+    let _cap = StepOffCap::set(1);
+    let (state, pid, bp) = kept_signal_first_hit("debug-701-own-sigstop", &["SIGUSR1"]).await;
+    for sig in [libc::SIGUSR1, libc::SIGSTOP] {
+        // SAFETY: tgkill takes plain integers.
+        let r = unsafe { libc::syscall(libc::SYS_tgkill, pid, pid, sig) };
+        assert_eq!(r, 0, "tgkill {sig}");
+    }
+    let stop = cont(&state).await;
+    assert_eq!(stop["stop_reason"]["breakpoint_id"], bp["id"], "{stop}");
+    assert_eq!(read_u64_at(&state, "calls").await, 1, "{stop}");
+    assert_eq!(read_u64_at(&state, "n_usr1").await, 1, "{stop}");
+    let stop = cont(&state).await;
+    assert_eq!(stop["stop_reason"]["kind"], "exiting", "{stop}");
+}
+
 /// `k1` calls `f` (-O1: `push rbx`, the loop head at f+1), which returns its own return
 /// address, right after `k1`'s `call f`. `k2`, alone on its page, keeps that (plus
 /// `RA_OFFSET`) live in rbx and calls `f` again; through `g`, that `f` makes `k2`'s page
