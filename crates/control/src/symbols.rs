@@ -5437,7 +5437,23 @@ int main() { return 0; }
             compile(&dir, cc, &args);
             let path = dir.join("c");
             let path = path.to_str().unwrap();
-            for (asked, size) in [
+            // Each wrong spelling is refused, every one reported at once.
+            let taken: Vec<_> = [
+                "A<'\\x161'>",
+                "A<'\\x+61'>",
+                "A<'\\x+63'>",
+                "A<'\u{663}'>",
+                "A<'\u{e1}'>",
+                "WA<'\u{663}'>",
+            ]
+            .into_iter()
+            .filter_map(|asked| {
+                let (r, n, _) = type_layout(path, asked, 0).ok()?;
+                Some(format!("{asked} as {r} ({n:?})"))
+            })
+            .collect();
+            assert!(taken.is_empty(), "{tag}: {taken:?}");
+            let wrong: Vec<_> = [
                 ("A<'a'>", 104),
                 ("A<'\\x61'>", 104),
                 ("A<'\\x0061'>", 104),
@@ -5449,22 +5465,14 @@ int main() { return 0; }
                 ("WA<L'\u{663}'>", 52),
                 ("WA<L'\\x663'>", 52),
                 ("WA<(wchar_t)1635>", 52),
-            ] {
-                let (resolved, got, _) =
-                    type_layout(path, asked, 0).unwrap_or_else(|e| panic!("{tag}: {asked}: {e}"));
-                assert_eq!(got, Some(size), "{tag}: {asked} as {resolved}");
-            }
-            for asked in [
-                "A<'\\x161'>",
-                "A<'\\x+61'>",
-                "A<'\\x+63'>",
-                "A<'\u{663}'>",
-                "A<'\u{e1}'>",
-                "WA<'\u{663}'>",
-            ] {
-                let got = type_layout(path, asked, 0).map(|(r, n, _)| (r, n));
-                assert!(got.is_err(), "{tag}: {asked} as {got:?}");
-            }
+            ]
+            .into_iter()
+            .filter_map(|(asked, size)| match type_layout(path, asked, 0) {
+                Ok((_, Some(n), _)) if n == size => None,
+                got => Some(format!("{asked}: {:?}", got.map(|(r, n, _)| (r, n)))),
+            })
+            .collect();
+            assert!(wrong.is_empty(), "{tag}: {wrong:?}");
         }
     }
 
@@ -9271,9 +9279,7 @@ pub fn canonical_type_name(name: &str) -> String {
             // characters) stays as written, which no character's form is.
             // Its prefix (`L'a'`, `u8'a'`) is the word just before it.
             let max = match toks.last() {
-                Some(Tok::Word(w)) if start > 0 && !chars[start - 1].is_whitespace() => {
-                    char_max(w)
-                }
+                Some(Tok::Word(w)) if start > 0 && !chars[start - 1].is_whitespace() => char_max(w),
                 _ => char_max(""),
             };
             match char_literal(&raw, max) {
