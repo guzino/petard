@@ -98,6 +98,8 @@ use self::mem_regs::*;
 use self::proc_events::*;
 #[cfg(test)]
 pub(crate) use self::proc_events::{BORN_AS_ADOPTED_FOR, CLONE_EVENTS_LOST_FOR};
+#[cfg(test)]
+pub(crate) use self::resume::INTERRUPT_AT_TRAP_FOR;
 use self::resume::*;
 #[cfg(test)]
 use self::runtime_info::*;

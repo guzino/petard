@@ -350,6 +350,17 @@ impl DebugSession {
                     return Err(self.escalate_gone(e));
                 }
             };
+            // A test makes the deadline's SIGSTOP lose the race to this trap
+            // (`INTERRUPT_AT_TRAP_FOR`): sent as at the deadline above, but now.
+            #[cfg(test)]
+            if !timeout_sigstop_sent && interrupt_at_trap_due(pid.as_raw(), status) {
+                timeout_sigstop_sent = true;
+                if let Err(e) = self.gate.interrupt() {
+                    self.gate.leave(pid.as_raw());
+                    return Err(e);
+                }
+                deadline = Some(Instant::now() + TIMEOUT_STOP_GRACE);
+            }
             let stop = match self.absorb_task_event(tid, status) {
                 Ok(Some(stop)) => stop,
                 Ok(None) => continue,
@@ -429,4 +440,41 @@ impl DebugSession {
         };
         Ok(reason)
     }
+}
+
+/// Tests only: the next `continue` of the target with this pid that stops at a trap
+/// (a breakpoint hit) sends the SIGSTOP of its deadline right then, before the stop is
+/// taken, as if the deadline had passed while the thread trapped (#712). That SIGSTOP
+/// loses the race to the trap: it stays queued for the process, owed to the interrupt
+/// gate, as it does when the real race comes. Every thread is first left to trap too
+/// (each fixture thread hits the breakpoint every few ms), so none is running to take
+/// it. Cleared once used.
+#[cfg(test)]
+pub(crate) static INTERRUPT_AT_TRAP_FOR: std::sync::Mutex<Option<i32>> =
+    std::sync::Mutex::new(None);
+
+/// `status`, the first stop of a `continue` of `pid`, is a trap that a test wants the
+/// deadline's SIGSTOP to lose to (`INTERRUPT_AT_TRAP_FOR`): waits (up to 1 s) for every
+/// thread of `pid` to be in a tracing stop.
+#[cfg(test)]
+fn interrupt_at_trap_due(pid: i32, status: WaitStatus) -> bool {
+    if !matches!(status, WaitStatus::Stopped(_, Signal::SIGTRAP)) {
+        return false;
+    }
+    {
+        let mut due = INTERRUPT_AT_TRAP_FOR
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if *due != Some(pid) {
+            return false;
+        }
+        *due = None;
+    }
+    let until = Instant::now() + Duration::from_secs(1);
+    while Instant::now() < until
+        && read_task_threads(pid).is_ok_and(|t| t.iter().any(|(_, state)| state != "t"))
+    {
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    true
 }
