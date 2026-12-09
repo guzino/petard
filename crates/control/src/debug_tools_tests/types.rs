@@ -1454,9 +1454,10 @@ int main() {
 /// swapped with another slot, of the same or another size) is ignored, and every virtual
 /// base is placed, and written, where `static_cast` put it before the rewrite, under a
 /// 21-level non-virtual base chain too. The untouched twins and the nearly empty `NE`
-/// sharing `P`'s vptr at 0 are placed as before. A class with a virtual base whose
-/// typeinfo another module holds (`std::runtime_error`) is refused: its subobjects cannot
-/// all be named, so nothing is placed and nothing written. A PIE linked with
+/// sharing `P`'s vptr at 0 are placed as before. A class with a virtual
+/// `std::runtime_error`, whose typeinfo libstdc++ holds, is placed alike when the
+/// program's DWARF lays that class out (clang's `-fstandalone-debug`, #741), and refused
+/// with nothing written when it only declares it (gcc's default). A PIE linked with
 /// `-z pack-relative-relocs` (when the linker can) is placed alike from its `DT_RELR`
 /// relocations (#741); the file is parsed once for all the calls of a run, and a file
 /// swapped in at the binary's path is refused (see [`file_replaced_under_the_target`]),
@@ -1505,6 +1506,9 @@ async fn type_layout_takes_virtual_bases_from_the_binary() {
                     v => v.as_u64().unwrap_or_else(|| panic!("{run}: {name} = {v}")),
                 }
             };
+            // `std::runtime_error`'s typeinfo is libstdc++'s (#741); its layout is in the
+            // program's DWARF with clang's `-fstandalone-debug`, and only declared in gcc's.
+            let full_classes = cc.contains("clang");
             // `(type, object, virtual base, field written, offset)`: `None` when refused.
             let cases = [
                 ("Dg", "dg", "V", "V.v", Some("dg_v")),
@@ -1533,8 +1537,8 @@ async fn type_layout_takes_virtual_bases_from_the_binary() {
                 ("S4", "s4", "X3", "X3.q", Some("s4_x3")),
                 ("DDa", "dda", "W2", "W2.v", Some("dda_w2")),
                 ("DDb", "ddb", "W2", "W2.v", Some("ddb_w2")),
-                ("DEa", "dea", "W3", "W3.v", None),
-                ("DEb", "deb", "W3", "W3.v", None),
+                ("DEa", "dea", "W3", "W3.v", full_classes.then_some("dea_w3")),
+                ("DEb", "deb", "W3", "W3.v", full_classes.then_some("deb_w3")),
             ];
             let module = tool(&state, "type_layout", json!({ "type": "D" })).await["module"]
                 .as_str()
@@ -2115,6 +2119,234 @@ async fn write_memory_keeps_multi_character_literals_apart() {
         assert!(written.is_err(), "{run}: {written:?}");
         let after = tool(&state, "read_memory", read).await["data_hex"].clone();
         assert_eq!(before, after, "{run}");
+        let exit = cont_to_exit(&state).await;
+        assert_eq!(exit["stop_reason"]["kind"], "exited", "{run}: {exit}");
+    }
+}
+
+/// The libraries of [`type_layout_places_bases_of_other_modules_and_large_layouts`]:
+/// `LB`'s key function, so its vtable and typeinfo, are in `liblb.so`, not in the
+/// program; `LB2`'s are in both `liblb.so` and `liblb2.so`.
+const OTHER_MODULE_LIB_CPP: &str = r#"struct LB { virtual ~LB(); long lb = 5; };
+LB::~LB() {}
+struct LB2 { virtual ~LB2(); long lb = 6; };
+LB2::~LB2() {}
+"#;
+const OTHER_MODULE_LIB2_CPP: &str = r#"struct LB2 { virtual ~LB2(); long lb = 6; };
+LB2::~LB2() {}
+"#;
+
+/// The program of [`type_layout_places_bases_of_other_modules_and_large_layouts`]: a
+/// virtual `std::runtime_error` (typeinfo in libstdc++), a virtual `LB` (typeinfo in
+/// `liblb.so`) and a virtual `LB2` (typeinfo in two libraries), a virtual base in the
+/// tail padding of a `[[no_unique_address]]` member of a class that is not POD (`TP`)
+/// and past that of a POD one (`TQ`), a class with 70 direct bases (the last one
+/// virtual) and one under a 70-level base chain, each in a `Box` between padding. `g_info` holds each
+/// object's address and each virtual base's offset as `static_cast` computes it.
+fn other_modules_cpp() -> String {
+    let mut s = String::from(
+        r#"#include <stdexcept>
+struct LB { virtual ~LB(); long lb = 5; };
+struct LB2 { virtual ~LB2(); long lb = 6; };
+struct DE : virtual std::runtime_error { DE() : std::runtime_error("x") {} long d = 1; };
+struct DL : virtual LB { long d = 2; };
+struct DL2 : virtual LB2 { long d = 3; };
+struct TM { TM() {} long a; char c; };
+struct TV { char v; };
+struct TP : virtual TV { [[no_unique_address]] TM m; };
+struct TPod { long a; char c; };
+struct TQ : virtual TV { [[no_unique_address]] TPod m; };
+"#,
+    );
+    for i in 0..70 {
+        s += &format!("struct B{i} {{ int b{i}; }};\n");
+    }
+    let direct: Vec<String> = (0..69).map(|i| format!("B{i}")).collect();
+    s += &format!(
+        "struct MB : {}, virtual B69 {{ long d; }};\n",
+        direct.join(", ")
+    );
+    s += "struct C0 { int c0; };\n";
+    for i in 1..=70 {
+        s += &format!("struct C{i} : C{} {{}};\n", i - 1);
+    }
+    s += r#"struct VD { int v; };
+struct DD : C70, virtual VD { int z; };
+template <class T> struct Box { long pre; T t; long after[4]; };
+Box<DE> g_de; Box<DL> g_dl; Box<DL2> g_dl2; Box<TP> g_tp; Box<TQ> g_tq; Box<MB> g_mb;
+Box<DD> g_dd;
+#define OFF(o, p) ((long)((char *)(p) - (char *)&(o)))
+struct Info {
+  void *de, *dl, *dl2, *tp, *tq, *mb, *dd;
+  long de_re, dl_lb, dl2_lb2, tp_tv, tq_tv, mb_b69, dd_vd;
+} g_info;
+int g_marked;
+__attribute__((noinline)) void mark() {
+  asm volatile("" ::: "memory");
+  g_marked++;
+}
+int main() {
+  Info &i = g_info;
+  i.de = &g_de.t; i.dl = &g_dl.t; i.dl2 = &g_dl2.t; i.tp = &g_tp.t; i.tq = &g_tq.t;
+  i.mb = &g_mb.t; i.dd = &g_dd.t;
+  i.de_re = OFF(g_de.t, static_cast<std::runtime_error *>(&g_de.t));
+  i.dl_lb = OFF(g_dl.t, static_cast<LB *>(&g_dl.t));
+  i.dl2_lb2 = OFF(g_dl2.t, static_cast<LB2 *>(&g_dl2.t));
+  i.tp_tv = OFF(g_tp.t, static_cast<TV *>(&g_tp.t));
+  i.tq_tv = OFF(g_tq.t, static_cast<TV *>(&g_tq.t));
+  i.mb_b69 = OFF(g_mb.t, static_cast<B69 *>(&g_mb.t));
+  i.dd_vd = OFF(g_dd.t, static_cast<VD *>(&g_dd.t));
+  mark();
+  return g_marked + (int)g_de.t.d + (int)g_dl.t.d + (int)g_dl2.t.d + g_tp.t.m.c + g_tq.t.m.c
+      + (int)g_mb.t.d + g_dd.t.z;
+}
+"#;
+    s
+}
+
+/// Needs g++ (clang++ too when installed). Virtual bases that were refused before #741
+/// are placed where `static_cast` puts them, and a field written through each changes
+/// those bytes only: a virtual `std::runtime_error`, whose typeinfo libstdc++ holds, and
+/// a virtual `LB`, whose typeinfo a user library holds (each read from that module's
+/// file, with its DWARF layout from the program's own DWARF, so built with
+/// `-femit-class-debug-always` / `-fstandalone-debug`); a virtual base in the tail
+/// padding of a `[[no_unique_address]]` member of a class that is not POD (measured by
+/// its data size, not its sizeof), and one past a POD member, whose tail padding the
+/// compiler does not reuse; a class with 70 direct bases; and one under a 70-level base
+/// chain. A base whose typeinfo two libraries define (`LB2`) is still refused, with
+/// nothing written: Petard does not guess which definition the loader bound.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn type_layout_places_bases_of_other_modules_and_large_layouts() {
+    let _serial = crate::tracer::TEST_SERIAL.lock().await;
+    let src = other_modules_cpp();
+    let line_of = |text: &str| src.lines().position(|l| l.contains(text)).unwrap() + 1;
+    for cc in compilers("g++", "clang++") {
+        let run = cc.to_string();
+        let name = format!("debug-741-other-{cc}");
+        let lib_dir = scratch(&format!("{name}-lib"));
+        for (lib, src) in [("lb", OTHER_MODULE_LIB_CPP), ("lb2", OTHER_MODULE_LIB2_CPP)] {
+            std::fs::write(lib_dir.join(format!("{lib}.cpp")), src).unwrap();
+            let status = std::process::Command::new(cc)
+                .args(["-O0", "-g", "-shared", "-fPIC", "-o"])
+                .args([format!("lib{lib}.so"), format!("{lib}.cpp")])
+                .current_dir(&lib_dir)
+                .status()
+                .unwrap();
+            assert!(status.success(), "{run}: lib{lib}.so build failed");
+        }
+        let lib = lib_dir.join("liblb.so");
+        let lib2 = lib_dir.join("liblb2.so");
+        let rpath = format!("-Wl,-rpath,{}", lib_dir.display());
+        let full = match cc.contains("clang") {
+            true => "-fstandalone-debug",
+            false => "-femit-class-debug-always",
+        };
+        let flags = [
+            "-std=c++20",
+            "-O0",
+            "-gdwarf-5",
+            full,
+            "-Wl,--no-as-needed",
+            lib.to_str().unwrap(),
+            lib2.to_str().unwrap(),
+            rpath.as_str(),
+        ];
+        let state = cc_state(cc, "cpp", &name, "others", &src, &flags).await;
+        tool(&state, "launch", json!({ "binary": "others" })).await;
+        stop_at(
+            &state,
+            json!(format!("others.cpp:{}", line_of("g_marked++"))),
+            false,
+        )
+        .await;
+        let info = detailed_members(&state, "Info", "g_info").await;
+        let num = |name: &str| {
+            let m = info.iter().find(|(n, _)| n == name);
+            let v = &m.unwrap_or_else(|| panic!("{run}: no {name}")).1["value"];
+            match v {
+                Value::String(at) => u64::from_str_radix(at.trim_start_matches("0x"), 16)
+                    .unwrap_or_else(|_| panic!("{run}: {name} = {v}")),
+                v => v.as_u64().unwrap_or_else(|| panic!("{run}: {name} = {v}")),
+            }
+        };
+        // `(type, object, virtual base, field written, offset)`, `None` when refused; an
+        // empty field: the base's first pointer member (`std::runtime_error`'s message).
+        let cases = [
+            ("DE", "de", "runtime_error", "", Some("de_re")),
+            ("DL", "dl", "LB", "LB.lb", Some("dl_lb")),
+            ("DL2", "dl2", "LB2", "LB2.lb", None),
+            ("TP", "tp", "TV", "TV.v", Some("tp_tv")),
+            ("TQ", "tq", "TV", "TV.v", Some("tq_tv")),
+            ("MB", "mb", "B69", "B69.b69", Some("mb_b69")),
+            ("DD", "dd", "VD", "VD.v", Some("dd_vd")),
+        ];
+        for (ty, obj, member, field, want) in cases {
+            let at = num(obj);
+            let addr = format!("0x{at:x}");
+            let v = tool(
+                &state,
+                "type_layout",
+                json!({ "type": ty, "addr": addr, "depth": 3, "detail": true }),
+            )
+            .await;
+            let members = v["members"].as_array().unwrap();
+            let find = |name: &str| members.iter().find(|m| m["name"] == name);
+            let m = find(member).unwrap_or_else(|| panic!("{run}: no {ty}.{member} in {v}"));
+            // The whole `Box`: `pre`, the object and `after`.
+            let len = v["size"].as_u64().unwrap() + 40;
+            let read = json!({ "addr": format!("0x{:x}", at - 8), "len": len });
+            let before = tool(&state, "read_memory", read.clone()).await["data_hex"].clone();
+            let Some(want) = want else {
+                assert_eq!(m["offset"], Value::Null, "{run}: {ty}.{member} {m}");
+                let args = json!({ "addr": addr, "type": ty, "field": field, "value": 0x41 });
+                let e = call_tool("write_memory", args, &state).await.unwrap_err();
+                assert!(
+                    e.to_string().contains("inside a virtual base"),
+                    "{run}: {e}"
+                );
+                let after = tool(&state, "read_memory", read).await["data_hex"].clone();
+                assert_eq!(before, after, "{run}: {ty}.{field}");
+                continue;
+            };
+            let base = num(want);
+            assert_eq!(m["offset"], json!(base), "{run}: {ty}.{member} {m} {v}");
+            assert_eq!(m["offset_from_vtable"], true, "{run}: {ty}.{member} {m}");
+            let field = match field {
+                "" => {
+                    let prefix = format!("{member}.");
+                    let f = members.iter().find(|f| {
+                        let n = f["name"].as_str().unwrap();
+                        n.starts_with(&prefix) && !n.contains("_vptr") && f["kind"] == "pointer"
+                    });
+                    let f = f.unwrap_or_else(|| panic!("{run}: no pointer in {member}: {v}"));
+                    f["name"].as_str().unwrap().to_string()
+                }
+                f => f.to_string(),
+            };
+            let f = find(&field).unwrap_or_else(|| panic!("{run}: no {field} in {v}"));
+            let off = f["offset"].as_u64().unwrap();
+            assert!(off >= base, "{run}: {ty}.{field} {f}");
+            let args = json!({ "addr": addr, "type": ty, "field": field, "value": 0x41 });
+            let w = call_tool("write_memory", args, &state).await;
+            let w = w.unwrap_or_else(|e| panic!("{run}: {ty}.{field}: {e}"));
+            assert_eq!(w["field"]["offset"], json!(off), "{run}: {ty}.{field} {w}");
+            let after = tool(&state, "read_memory", read).await["data_hex"].clone();
+            let (b, a) = (before.as_str().unwrap(), after.as_str().unwrap());
+            let changed: Vec<u64> = (0..b.len() / 2)
+                .filter(|i| b[2 * i..2 * i + 2] != a[2 * i..2 * i + 2])
+                .map(|i| i as u64)
+                .collect();
+            assert_eq!(changed.first(), Some(&(off + 8)), "{run}: {ty}.{field}");
+            let width = f["size"].as_u64().unwrap();
+            assert!(
+                changed
+                    .iter()
+                    .all(|c| (off + 8..off + 8 + width).contains(c)),
+                "{run}: {ty}.{field} changed {changed:?}"
+            );
+            let restore = json!({ "addr": format!("0x{:x}", at - 8), "data": before });
+            tool(&state, "write_memory", restore).await;
+        }
         let exit = cont_to_exit(&state).await;
         assert_eq!(exit["stop_reason"]["kind"], "exited", "{run}: {exit}");
     }

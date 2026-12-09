@@ -2157,6 +2157,30 @@ impl Resolver {
             .any(|m| m.info.by_name.contains_key(name))
     }
 
+    /// Every definition of the symbol `name` (exact match) in the loaded modules, as
+    /// `(module path, runtime address)`, one per distinct address (#741).
+    pub fn definitions(&self, name: &str) -> Vec<(String, u64)> {
+        let mut out: Vec<(String, u64)> = Vec::new();
+        for m in &self.modules {
+            for &i in m
+                .info
+                .by_name
+                .get(name)
+                .map(Vec::as_slice)
+                .unwrap_or_default()
+            {
+                let at = (
+                    m.info.path.clone(),
+                    m.info.syms[i].addr.wrapping_add(m.bias()),
+                );
+                if !out.contains(&at) {
+                    out.push(at);
+                }
+            }
+        }
+        out
+    }
+
     /// Why line tables are missing, for a `file:line` that resolves nowhere: an unreadable
     /// main binary, then the modules whose DWARF is missing (main only) or unreadable, at
     /// most `MAX_DWARF_NOTES`, then a count of the libraries without DWARF.
@@ -4828,8 +4852,9 @@ int main() {
     /// Needs g++. A virtual base stays off the non-virtual layout however deep the
     /// non-virtual base chain holding it runs (#718): under 21 levels (`DD : L20`, `L0`'s
     /// vptr at 0 and `a` at 8), a vbase offset landing on `L0::a` or the vptr is refused
-    /// and the genuine one placed; past the nesting limit (`DK : K70`) the layout cannot
-    /// be measured whole and the virtual base is refused.
+    /// and the genuine one placed; under 70 levels (`DK : K70`, past the old limit of 64,
+    /// #741) it is placed too; past the nesting limit of 256 (`DJ : J260`) the layout
+    /// cannot be measured whole and the virtual base is refused.
     #[test]
     fn cpp_virtual_bases_stay_off_deep_base_chains() {
         let mut src = String::from("struct L0 { virtual void f() {} int a; };\n");
@@ -4840,10 +4865,15 @@ int main() {
         for i in 1..=70 {
             src += &format!("struct K{i} : K{} {{}};\n", i - 1);
         }
+        src += "struct J0 { virtual void f() {} int a; };\n";
+        for i in 1..=260 {
+            src += &format!("struct J{i} : J{} {{}};\n", i - 1);
+        }
         src += "struct W2 { int v; };\n\
                 struct DD : L20, virtual W2 { int z; } g_dd;\n\
                 struct DK : K70, virtual W2 { int z; } g_dk;\n\
-                int main() { return g_dd.z + g_dk.z; }\n";
+                struct DJ : J260, virtual W2 { int z; } g_dj;\n\
+                int main() { return g_dd.z + g_dk.z + g_dj.z; }\n";
         for (cc, flags) in cxx_runs(&[&["-gdwarf-5"], &["-gdwarf-4", "-fdebug-types-section"]]) {
             let tag = format!("{cc}{}", flags.join(""));
             let dir = crate::review::test_support::scratch(&format!("718-deep-{tag}"));
@@ -4882,8 +4912,10 @@ int main() {
             assert_eq!(placed("DD", &facts("DD", 16)), Some(16), "{tag}");
             assert_eq!(placed("DD", &facts("DD", 8)), None, "{tag}: onto L0::a");
             assert_eq!(placed("DD", &facts("DD", 0)), None, "{tag}: onto the vptr");
+            assert_eq!(placed("DK", &facts("DK", 16)), Some(16), "{tag}: 70 levels");
+            assert_eq!(placed("DK", &facts("DK", 8)), None, "{tag}: onto K0::a");
             assert_eq!(
-                placed("DK", &facts("DK", 16)),
+                placed("DJ", &facts("DJ", 16)),
                 None,
                 "{tag}: past the limit"
             );
@@ -5754,6 +5786,11 @@ pub struct Member {
     pub kind: Option<ScalarKind>,
     /// `Some` for a C++ base class subobject (`DW_TAG_inheritance`, #698).
     pub base: Option<BaseKind>,
+    /// For a data member of a class type that the DWARF shows is not POD for the purpose
+    /// of layout (see [`not_layout_pod`]), its data size (see [`class_dsize`]): as a
+    /// `[[no_unique_address]]` member, its tail padding past that may hold other
+    /// subobjects (#741).
+    pub dsize: Option<u64>,
 }
 
 /// How a base class subobject is inherited.
@@ -6317,6 +6354,9 @@ fn collect_members<'a>(
             (_, own) => own,
         };
         let name = format!("{prefix}{}", own.as_deref().unwrap_or("<anon>"));
+        let dsize = nested
+            .filter(|_| base_kind.is_none())
+            .and_then(|(u, at)| class_dsize(dwarf, u, at, 0));
         out.push(Member {
             name: name.clone(),
             offset: at,
@@ -6326,6 +6366,7 @@ fn collect_members<'a>(
             bit_offset: bit_offset.zip(base).map(|(b, base)| b + base * 8),
             kind,
             base: base_kind,
+            dsize,
         });
         if let (Some((u, inner)), true) = (nested, depth > 0) {
             let prefix = format!("{name}.");
@@ -6769,8 +6810,9 @@ fn place_virtual_base<'a>(
 }
 
 /// How deep [`class_extents_named`] expands members and non-virtual bases: a class
-/// nested deeper is refused rather than measured in part (#718).
-const EXTENT_DEPTH: usize = 64;
+/// nested deeper is refused rather than measured in part (#718). Deep enough for
+/// generated hierarchies (#741); each level is one frame of [`collect_members`].
+const EXTENT_DEPTH: usize = 256;
 
 /// Bytes that a class's non-virtual layout takes: a data member (of the class or of a
 /// non-virtual base, at any depth) or a vptr, at `at` from the class's start.
@@ -6823,7 +6865,7 @@ fn class_extents_named(dwarf: &gimli::Dwarf<Reader<'_>>, name: &str) -> Option<V
             .map(|m| format!("{}.", m.name))
             .collect();
         let mut extents = Vec::new();
-        for m in members {
+        for m in &members {
             // Members past the nesting limit were not expanded: the layout is incomplete
             // (#718), as it is when any other member has no known offset or size.
             (level(&m.name) < EXTENT_DEPTH).then_some(())?;
@@ -6834,11 +6876,12 @@ fn class_extents_named(dwarf: &gimli::Dwarf<Reader<'_>>, name: &str) -> Option<V
                 continue;
             }
             let vptr = m.name.starts_with("_vptr") || m.name.contains("._vptr");
-            extents.push(Extent {
-                at: m.offset?,
-                size: m.size?,
-                vptr,
-            });
+            // A member of a class that is not POD takes its data size (dsize), not its
+            // sizeof (#741): as a `[[no_unique_address]]` member, its tail padding may hold
+            // a virtual base. Its own members still take theirs.
+            let at = m.offset?;
+            let size = m.size?.min(m.dsize.unwrap_or(u64::MAX));
+            extents.push(Extent { at, size, vptr });
         }
         Some(extents)
     };
@@ -6855,6 +6898,138 @@ fn class_extents_named(dwarf: &gimli::Dwarf<Reader<'_>>, name: &str) -> Option<V
         }
     }
     None
+}
+
+/// The data size (Itanium `dsize`: its size without tail padding) of the class definition
+/// at `at` in `unit`, when the DWARF shows it is not POD for the purpose of layout (see
+/// [`not_layout_pod`]; a POD class's dsize is its sizeof, `None` here). Where the last of
+/// its direct parts ends: a data member (a vptr too) with the whole size of its type, an
+/// anonymous struct or union as one member, and a non-virtual base with its own dsize, or
+/// its whole size when that is not known. Never less than the compiler's dsize, so a
+/// placement in what is left is one the compiler can make. `None` with a virtual base
+/// (part of the dsize, but placed only in a live object), a bitfield, or a part of
+/// unknown offset or size.
+fn class_dsize<'a>(
+    dwarf: &gimli::Dwarf<Reader<'a>>,
+    unit: &gimli::Unit<Reader<'a>>,
+    at: gimli::UnitOffset,
+    hops: usize,
+) -> Option<u64> {
+    if hops > 8 || !not_layout_pod(dwarf, unit, at) {
+        return None;
+    }
+    let mut tree = unit.entries_tree(Some(at)).ok()?;
+    let root = tree.root().ok()?;
+    let mut children = root.children();
+    let mut end = 0u64;
+    while let Some(child) = children.next().ok()? {
+        let e = child.entry();
+        let base = match e.tag() {
+            gimli::DW_TAG_member if e.attr_value(gimli::DW_AT_declaration).is_none() => false,
+            gimli::DW_TAG_inheritance => true,
+            _ => continue,
+        };
+        let virtual_base = e
+            .attr_value(gimli::DW_AT_virtuality)
+            .is_some_and(|v| v.udata_value() != Some(0));
+        if virtual_base || e.attr_value(gimli::DW_AT_bit_size).is_some() {
+            return None;
+        }
+        let location = member_location(e, unit.encoding())?;
+        let (other, o) = resolve_ref(dwarf, unit, e.attr_value(gimli::DW_AT_type)?)?;
+        let u = other.as_ref().unwrap_or(unit);
+        let size = describe_type(dwarf, u, o, 0).1?;
+        let size = match base {
+            true => aggregate_of(dwarf, u, o, 0)
+                .and_then(|(further, b)| {
+                    class_dsize(dwarf, further.as_ref().unwrap_or(u), b, hops + 1)
+                })
+                .map_or(size, |d| d.min(size)),
+            false => size,
+        };
+        end = end.max(location.checked_add(size)?);
+    }
+    Some(end)
+}
+
+/// Whether the DWARF shows that the class definition at `at` in `unit` is not POD for the
+/// purpose of layout (the Itanium C++ ABI's C++03 POD), so that a potentially-overlapping
+/// (`[[no_unique_address]]`) member of its type may lend its tail padding to other
+/// subobjects (#741): it has a base class, a vptr or a virtual function, a non-static
+/// data member that is not public, or (DWARF 5, which marks members defaulted in the
+/// class) a user-provided constructor or destructor; gcc and clang both reuse the tail
+/// padding of each of these. Classes the compilers disagree on (a constructor or
+/// destructor `= default` or `= delete` in the class) are not counted. DWARF has no mark
+/// for `[[no_unique_address]]`, and clang leaves out member functions nothing uses: a
+/// class not shown to be non-POD keeps its tail padding, which refuses a placement there
+/// rather than accepting one the compiler would not make. A union is taken for POD.
+fn not_layout_pod<'a>(
+    dwarf: &gimli::Dwarf<Reader<'a>>,
+    unit: &gimli::Unit<Reader<'a>>,
+    at: gimli::UnitOffset,
+) -> bool {
+    let Ok(die) = unit.entry(at) else {
+        return false;
+    };
+    let class = match die.tag() {
+        gimli::DW_TAG_class_type => true,
+        gimli::DW_TAG_structure_type => false,
+        _ => return false,
+    };
+    let own = die_name(dwarf, unit, &die);
+    let own = own.as_deref().map(|n| n.split('<').next().unwrap_or(n));
+    let dwarf5 = unit.header.version() >= 5;
+    let Ok(mut tree) = unit.entries_tree(Some(at)) else {
+        return false;
+    };
+    let Ok(root) = tree.root() else {
+        return false;
+    };
+    let mut children = root.children();
+    while let Ok(Some(child)) = children.next() {
+        let e = child.entry();
+        let virtual_fn = e
+            .attr_value(gimli::DW_AT_virtuality)
+            .is_some_and(|v| v.udata_value() != Some(0));
+        match e.tag() {
+            gimli::DW_TAG_member if e.attr_value(gimli::DW_AT_declaration).is_none() => {
+                let name = die_name(dwarf, unit, e);
+                if name.as_deref().is_some_and(|n| n.starts_with("_vptr")) {
+                    return true;
+                }
+                // DWARF's default: private in a class, public in a struct.
+                let public = match e.attr_value(gimli::DW_AT_accessibility) {
+                    Some(gimli::AttributeValue::Accessibility(a)) => a == gimli::DW_ACCESS_public,
+                    Some(v) => v.udata_value() == Some(u64::from(gimli::DW_ACCESS_public.0)),
+                    None => !class,
+                };
+                if !public {
+                    return true;
+                }
+            }
+            gimli::DW_TAG_inheritance => return true,
+            gimli::DW_TAG_subprogram => {
+                if virtual_fn {
+                    return true;
+                }
+                let artificial = e.attr_value(gimli::DW_AT_artificial).is_some();
+                // `= default` in the class is not user-provided; out of it, it is.
+                let defaulted = e.attr_value(gimli::DW_AT_defaulted).is_some_and(|v| {
+                    v.udata_value() == Some(u64::from(gimli::DW_DEFAULTED_in_class.0))
+                });
+                let deleted = e.attr_value(gimli::DW_AT_deleted).is_some();
+                let name = die_name(dwarf, unit, e);
+                let special = name
+                    .as_deref()
+                    .is_some_and(|n| n.starts_with('~') || Some(n) == own);
+                if dwarf5 && special && !artificial && !defaulted && !deleted {
+                    return true;
+                }
+            }
+            _ => {}
+        }
+    }
+    false
 }
 
 /// The DWARF byte size of the class definitions whose scoped name is `name` (`n1::L`,

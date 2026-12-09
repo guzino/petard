@@ -24,12 +24,12 @@ impl DebugSession {
         depth: usize,
     ) -> Result<serde_json::Value> {
         // With an instance, virtual bases are placed from its vtable (#709), read only
-        // from the main module's read-only mappings (#718), whose file must be the one
-        // these maps name (#741).
+        // from the main module's read-only mappings (#718) (and bases' typeinfo from other
+        // modules', #741), whose files must be the ones these maps name (#741).
         let (maps, resolver) = self.regions_and_resolver()?;
         let path = resolver.main_module_path().map_err(|e| anyhow!(e))?;
         let tid = self.current_tid().ok();
-        let source = Source::new(&resolver, &path, &maps);
+        let source = Source::new(&resolver, &path, &maps, tid);
         let read = |obj: u64, slot: u64, size: u8| {
             vtable_facts(&source, tid?, addr?.wrapping_add(obj), slot, size)
         };
@@ -154,7 +154,7 @@ impl DebugSession {
         let depth = field.matches('.').count();
         // A virtual base is placed only from this live object's vtable (#709).
         let tid = self.current_tid().ok();
-        let source = Source::new(&resolver, &path, &maps);
+        let source = Source::new(&resolver, &path, &maps, tid);
         let read = |obj: u64, slot: u64, size: u8| {
             vtable_facts(&source, tid?, base.wrapping_add(obj), slot, size)
         };
@@ -218,17 +218,24 @@ impl DebugSession {
 }
 
 /// Where vtables and typeinfo may be read from (#718): the module whose DWARF gives the
-/// layout, and the target's mappings. Their words are read from that module's ELF file
-/// on disk (`image`, loaded on first use), not from the process: a program can rewrite
-/// its own vtable pages at runtime (`mprotect`), but not the binary. The file is read only
-/// when it is the one mapped, and its parse is kept between calls (#741, see
-/// [`file_image::load`]).
+/// layout (`path`), the other loaded modules for the typeinfo of a base class that one of
+/// them defines (`std::runtime_error` in libstdc++, #741), and the target's mappings.
+/// Their words are read from each module's ELF file on disk (`images`, loaded on first
+/// use; the module is the one whose mapping holds the address), not from the process: a
+/// program can rewrite its own vtable pages at runtime (`mprotect`), but not the binary.
+/// A file is read only when it is the one mapped, and its parse is kept between calls
+/// (#741, see [`file_image::load`]). `tid` reads the words a symbol relocation filled in,
+/// to check them against the definition Petard finds (see [`Source::address`]).
 struct Source<'a> {
     resolver: &'a Resolver,
     path: &'a str,
     maps: &'a [memory::MemRegion],
-    image: std::cell::OnceCell<std::result::Result<Arc<FileImage>, String>>,
+    tid: Option<Pid>,
+    images: std::cell::RefCell<Vec<(String, Loaded)>>,
 }
+
+/// A module's file image, or why it was not read.
+type Loaded = std::result::Result<Arc<FileImage>, String>;
 
 /// A pointer word of the ELF file as the dynamic loader fills it in.
 #[derive(Debug, Clone)]
@@ -242,28 +249,47 @@ enum FilePtr {
 }
 
 impl Source<'_> {
-    fn new<'a>(resolver: &'a Resolver, path: &'a str, maps: &'a [memory::MemRegion]) -> Source<'a> {
+    fn new<'a>(
+        resolver: &'a Resolver,
+        path: &'a str,
+        maps: &'a [memory::MemRegion],
+        tid: Option<Pid>,
+    ) -> Source<'a> {
         Source {
             resolver,
             path,
             maps,
-            image: std::cell::OnceCell::new(),
+            tid,
+            images: Default::default(),
         }
     }
 
-    /// The module's file image, and the link-time address and load bias of runtime `at`.
-    fn file_at(&self, at: u64) -> Option<(&FileImage, u64, u64)> {
+    /// The file image of the module mapped at runtime `at`, and the link-time address and
+    /// load bias of `at` in it.
+    fn file_at(&self, at: u64) -> Option<(Arc<FileImage>, u64, u64)> {
         let (path, link, bias) = self.resolver.module_of(at)?;
-        (path == self.path).then_some(())?;
-        let image = self
-            .image
-            .get_or_init(|| file_image::load(self.path, self.maps));
-        Some((image.as_ref().ok()?, link, bias))
+        let mut images = self.images.borrow_mut();
+        let image = match images.iter().find(|(p, _)| *p == path) {
+            Some((_, image)) => image.clone(),
+            None => {
+                let image = file_image::load(&path, self.maps);
+                images.push((path, image.clone()));
+                image
+            }
+        };
+        Some((image.ok()?, link, bias))
     }
 
-    /// Why the module's file was not read, once a vtable word was asked of it (#741).
-    fn refusal(&self) -> Option<&str> {
-        self.image.get()?.as_ref().err().map(String::as_str)
+    /// Why a module's file was not read, once a vtable or typeinfo word was asked of it
+    /// (#741): the layout's own module first.
+    fn refusal(&self) -> Option<String> {
+        let images = self.images.borrow();
+        let mut failed = images.iter().filter(|(_, image)| image.is_err());
+        let first = failed
+            .clone()
+            .find(|(p, _)| p == self.path)
+            .or_else(|| failed.next());
+        first.and_then(|(_, image)| image.as_ref().err().cloned())
     }
 
     /// The constant `len`-byte word (offset-to-top, a vbase offset, typeinfo flags) at
@@ -287,18 +313,34 @@ impl Source<'_> {
         }
     }
 
-    /// The runtime address the pointer word at `at` holds, when it lies in this module: a
-    /// symbol relocation (a typeinfo the executable exports) is followed only to this
-    /// module's own definition, which the dynamic loader finds first.
+    /// The runtime address the pointer word at `at` holds. A symbol relocation is followed
+    /// to the definition the dynamic loader binds it to: the layout's own module's, which
+    /// it finds first; else (a base class's typeinfo in libstdc++ or another library,
+    /// #741) the one definition in all the loaded modules, and only when the word the
+    /// loader wrote at `at` holds that address. A name defined at several addresses (in
+    /// two libraries, or a library loaded twice) is not guessed between.
     fn address(&self, at: u64, len: u64) -> Option<u64> {
         match self.pointer(at, len)? {
             FilePtr::Addr(a) => Some(a),
             FilePtr::Sym(name, addend) => {
-                let a = self.resolver.resolve(&serde_json::json!(name)).ok()?;
+                let defs = self.resolver.definitions(&name);
+                let own: Vec<u64> = defs
+                    .iter()
+                    .filter(|(m, _)| m.as_str() == self.path)
+                    .map(|&(_, a)| a)
+                    .collect();
+                let a = match (&own[..], &defs[..]) {
+                    ([a], _) => *a,
+                    ([], [(_, a)]) => {
+                        let n = usize::try_from(len).ok().filter(|n| *n <= 8)?;
+                        let mut buf = [0u8; 8];
+                        read_proc_mem(self.tid?, at, &mut buf[..n]).ok()?;
+                        (u64::from_le_bytes(buf) == a.checked_add_signed(addend)?).then_some(*a)?
+                    }
+                    _ => return None,
+                };
                 let l = self.resolver.locate(a)?;
-                let own = l.module == self.path && l.offset == 0;
-                own.then_some(())?;
-                (l.mangled.as_deref() == Some(name.as_str())).then_some(())?;
+                (l.offset == 0 && l.mangled.as_deref() == Some(name.as_str())).then_some(())?;
                 a.checked_add_signed(addend)
             }
         }
@@ -328,13 +370,16 @@ impl Source<'_> {
 /// `__vmi_class_type_info` lists (see [`rtti_subobjects`]), so that the caller can check
 /// the vptr is the address point of the subobject it asks about (#718).
 ///
-/// The vtable symbol and every typeinfo symbol must be in `source.path`, the ELF whose
-/// DWARF gives the layout (#718): a class of the same name in a shared library (built
-/// with hidden visibility, so with its own vtable and typeinfo) can have another layout.
-/// Every vtable and typeinfo word read must lie in a non-writable mapping: a vtable the
-/// program can write (`-z norelro`) could say anything. Only the vptr comes from the
-/// process: every vtable and typeinfo word is read from the module's file (see
-/// [`Source`]), which a program rewriting its vtable pages at runtime cannot change.
+/// The vtable symbol and its typeinfo must be in `source.path`, the ELF whose DWARF gives
+/// the layout (#718): a class of the same name in a shared library (built with hidden
+/// visibility, so with its own vtable and typeinfo) can have another layout. A base
+/// class's typeinfo may be in another loaded module (`std::runtime_error` in libstdc++,
+/// #741), reached only through the relocations the dynamic loader binds (see
+/// [`Source::address`]). Every vtable and typeinfo word read must lie in a non-writable
+/// mapping: a vtable the program can write (`-z norelro`) could say anything. Only the
+/// vptr comes from the process: every vtable and typeinfo word is read from its module's
+/// file (see [`Source`]), which a program rewriting its vtable pages at runtime cannot
+/// change.
 fn vtable_facts(
     source: &Source<'_>,
     tid: Pid,
@@ -397,7 +442,9 @@ fn vtable_facts(
                     && at - l.offset == start
             })
     };
+    // The vtable's own typeinfo is the module's; only those of bases may be elsewhere.
     let rtti = source.address(vptr - w, w)?;
+    (resolver.module_of(rtti)?.0 == module).then_some(())?;
     let subobjects = rtti_subobjects(source, tid, rtti, w, top, &in_group)?;
     let first = subobjects.first().map(|s| s.class.as_str());
     let demangled = table.symbol.as_deref()?;
@@ -431,10 +478,11 @@ fn vtable_facts(
 /// non-virtual base sits `offset_flags >> 8` bytes into the class naming it; a virtual
 /// one (flag 1) where the vbase offset `offset_flags >> 8` bytes from that class's live
 /// vptr says, with the slot below the vptr's header in the vtable group (`in_group`).
-/// Another kind, or a base that is not a typeinfo symbol in `module`, gives `None`. A
-/// base repeated non-virtually is listed at each of its offsets. Offset-to-top words,
-/// vbase offsets, RTTI words and typeinfo contents are read from the module's ELF file
-/// (see [`Source`]); only the vptrs come from the process.
+/// Another kind, or a base that is not a typeinfo symbol, gives `None`; a base's typeinfo
+/// may be in another loaded module (#741). A base repeated non-virtually is listed at
+/// each of its offsets. Offset-to-top words, vbase offsets, RTTI words and typeinfo
+/// contents are read from the ELF files of the modules holding them (see [`Source`]);
+/// only the vptrs come from the process.
 ///
 /// Every vptr relied on must be a genuine address point of its subobject in the group
 /// (#718): the object's own at `top`, and that of each subobject whose class has a
@@ -462,12 +510,14 @@ fn rtti_subobjects(
         4 => i64::from(raw as u32 as i32),
         _ => raw as i64,
     };
-    let (resolver, module) = (source.resolver, source.path);
+    let resolver = source.resolver;
+    // A typeinfo symbol of any loaded module (#741): the base pointers that lead to one
+    // in another module are the loader's bindings (see [`Source::address`]).
     let named = |ti: u64| {
         let l = resolver.locate(ti)?;
         let ok = l.offset == 0
             && source.read_only(ti, 2 * w)
-            && l.module == module
+            && resolver.module_of(ti).is_some()
             && l.mangled.as_deref().is_some_and(|m| m.starts_with("_ZTI"));
         ok.then_some(())?;
         let class = l.symbol?;
@@ -504,10 +554,10 @@ fn rtti_subobjects(
     };
     let mut out = vec![subobject(named(rtti)?, 0, false)];
     let mut queue = std::collections::VecDeque::from([(rtti, 0u64)]);
-    let mut seen = vec![(rtti, 0u64)];
-    // Every typeinfo word comes from the file too. A typeinfo object of a kind Petard
-    // does not read, a word it cannot take from the file, or a base it cannot name
-    // (one whose typeinfo another module holds, `std::runtime_error`) refuses the whole
+    let mut seen = std::collections::HashSet::from([(rtti, 0u64)]);
+    // Every typeinfo word comes from its module's file too. A typeinfo object of a kind
+    // Petard does not read, a word it cannot take from the file, or a base it cannot name
+    // (a typeinfo pointer whose binding is not one known definition) refuses the whole
     // list: a subobject left out would escape the caller's overlap checks.
     while let Some((ti, at)) = queue.pop_front() {
         let kind = match source.pointer(ti, w)? {
@@ -520,7 +570,7 @@ fn rtti_subobjects(
         } else if kind.contains("__vmi_class_type_info") {
             source.read_only(ti + 2 * w, 8).then_some(())?;
             let count = source.constant(ti + 2 * w + 4, 4)?;
-            (count <= 64).then_some(())?;
+            (count <= MAX_DIRECT_BASES).then_some(())?;
             let mut entries = Vec::new();
             for i in 0..count {
                 let entry = ti + 2 * w + 8 + i * 2 * w;
@@ -549,17 +599,23 @@ fn rtti_subobjects(
         };
         for (base, off, virtual_base) in bases {
             let b = (base, off);
-            if seen.contains(&b) {
+            if !seen.insert(b) {
                 continue;
             }
-            seen.push(b);
-            (seen.len() <= 256).then_some(())?;
+            (seen.len() <= MAX_SUBOBJECTS).then_some(())?;
             out.push(subobject(named(base)?, off, virtual_base));
             queue.push_back(b);
         }
     }
     Some(out)
 }
+
+/// Most direct bases one `__vmi_class_type_info` may list (#741): far more than written
+/// classes have, few enough that a crafted count costs little.
+const MAX_DIRECT_BASES: u64 = 4096;
+
+/// Most base class subobjects [`rtti_subobjects`] lists in one object (#741), all levels.
+const MAX_SUBOBJECTS: usize = 16384;
 
 /// `(built, complete, offset)` of a construction vtable `_ZTC<complete><offset>_<built>`
 /// ("construction vtable for LC-in-DC"): the base whose constructor runs, the complete
@@ -978,6 +1034,7 @@ mod typed_value_tests {
             bit_offset: None,
             kind: Some(ScalarKind::Signed),
             base: None,
+            dsize: None,
         };
         let members = [
             member("x", Some(0), "int"),
