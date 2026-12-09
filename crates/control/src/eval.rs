@@ -7,8 +7,11 @@
 use anyhow::{anyhow, bail, Result};
 use serde_json::{json, Value};
 
+/// Cap on the bytes of an expression, whitespace not counted.
 pub const MAX_EXPR_LEN: usize = 1024;
-pub const MAX_DEREFS: usize = 16;
+/// Cap on the loads written in one expression. 32 keeps every condition the former
+/// `lhs OP rhs` split accepted (16 loads per side) valid as one expression.
+pub const MAX_DEREFS: usize = 32;
 const MAX_DEPTH: usize = 32;
 
 /// Evaluate a small expression against current regs and a memory reader.
@@ -27,7 +30,8 @@ const MAX_DEPTH: usize = 32;
 /// As in C, `!` binds tighter than comparisons: `!rdi == 0` is `(!rdi) == 0`. A
 /// dereference binds tighter than `+`/`-`: `*(u64)$rbp-8` is `(*(u64)$rbp) - 8`; write
 /// `*(u64)($rbp-8)` to load from `rbp - 8`. At most [`MAX_DEREFS`] loads (counted as
-/// written, skipped ones included) and [`MAX_EXPR_LEN`] bytes per expression. Bitwise
+/// written, skipped ones included) and [`MAX_EXPR_LEN`] bytes, whitespace not
+/// counted, per expression. Bitwise
 /// `& | ^ ~`, shifts, `/`, `%` and `&symbol` are not supported and are named as such.
 pub fn evaluate_expr(
     expr: &str,
@@ -38,7 +42,7 @@ pub fn evaluate_expr(
     if expr.is_empty() {
         bail!("expression required");
     }
-    if expr.len() > MAX_EXPR_LEN {
+    if expr.bytes().filter(|c| !c.is_ascii_whitespace()).count() > MAX_EXPR_LEN {
         bail!("expression longer than {MAX_EXPR_LEN} bytes");
     }
     let mut p = Parser {
@@ -527,12 +531,15 @@ mod tests {
         assert!(err("(1").contains("missing"));
         assert!(err("1 2").contains("unexpected"));
         assert!(err("*0x5000").contains("unmapped"));
-        assert!(err(&"*".repeat(17).add_rbp()).contains("dereferences"));
+        // The load cap, apart from nesting depth: 33 loads side by side.
+        let loads = |n: usize| vec!["*$rbp"; n].join(" + ");
+        assert!(err(&loads(33)).contains("more than 32 dereferences"));
+        assert!(evaluate_expr(&loads(32), &regs, mem).is_ok(), "32 loads");
         assert!(err(&"(".repeat(40)).contains("deeper"));
         assert!(err(&"1+".repeat(600)).contains("longer"));
         assert!(
             evaluate_expr(&"*".repeat(16).add_rbp(), &regs, mem).is_ok(),
-            "self-loop at cap"
+            "16 nested loads (self-loop)"
         );
     }
 
@@ -691,6 +698,29 @@ mod tests {
         let long = vec!["rdi > 0"; 80].join(" && ");
         assert!(long.len() > 256, "{}", long.len());
         assert_eq!(evaluate_expr(&long, &regs, mem).unwrap()["value"], 1);
+    }
+
+    /// The load budget covers what the former `lhs OP rhs` split allowed: 16 loads on
+    /// each side of a comparison. Whitespace padding does not count toward the length.
+    #[test]
+    fn conditions_keep_the_former_per_side_budgets() {
+        let regs = json!({ "rcx": 0x3000u64, "rdi": 7u64 });
+        let side = format!("{}rcx", "*".repeat(16));
+        let cond = format!("{side} != {side}");
+        assert!(!eval_condition(&cond, &regs, mem).unwrap(), "{cond}");
+        let cond = format!("{side} == {side}");
+        assert!(eval_condition(&cond, &regs, mem).unwrap(), "{cond}");
+        let over = format!("{side} == *{side}");
+        let err = format!("{:#}", eval_condition(&over, &regs, mem).unwrap_err());
+        assert!(err.contains("more than 32 dereferences"), "{err}");
+        // Skipped loads count too: the cap is a property of the text.
+        let over = format!("0 && {side} == *{side}");
+        assert!(eval_condition(&over, &regs, mem).is_err(), "{over}");
+        let padded = format!("rdi{}== 7", " ".repeat(1100));
+        assert!(eval_condition(&padded, &regs, mem).unwrap());
+        let long = format!("rdi == {}", "0".repeat(1100));
+        let err = format!("{:#}", eval_condition(&long, &regs, mem).unwrap_err());
+        assert!(err.contains("longer than 1024 bytes"), "{err}");
     }
 
     trait AddRbp {
