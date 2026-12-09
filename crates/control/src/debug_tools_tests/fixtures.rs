@@ -1171,9 +1171,14 @@ int main(void) {
 /// `do_getpid`, whose `syscall` is at `do_getpid+5` and `ret` at `do_getpid+7`. `calls
 /// [us]`: 40 `do_getpid` calls. `tick [us]`: 20 `tick` calls. `read`: one blocking
 /// `read` that only a signal ends (no SA_RESTART). Anything else: one `do_getpid` call.
-/// `us`: an ITIMER_REAL storm of that period while the calls run. The handlers record
-/// each real-time signal's number, `si_value` and `si_code`, and a SIGSEGV / SIGBUS's
-/// `si_code` and sender.
+/// `us`: an ITIMER_REAL storm of that period, armed again before each call and ended by
+/// the handler after `STORM_ALARMS` alarms (#725). A call stopped at a breakpoint for
+/// longer than `us` has a SIGALRM pending at its step-off. Unbounded, a period shorter
+/// than the tracer's round trip for one pass-through SIGALRM (about 100 µs on one CPU)
+/// starves the program: the kernel re-arms ITIMER_REAL when it dequeues the signal, so
+/// the next one is pending again when the handler returns, and the calls never run.
+/// The handlers record each real-time signal's number, `si_value` and `si_code`, and a
+/// SIGSEGV / SIGBUS's `si_code` and sender.
 pub(super) const SIGNALS_636_FIXTURE: &str = r#"#define _GNU_SOURCE
 #include <pthread.h>
 #include <signal.h>
@@ -1184,15 +1189,29 @@ pub(super) const SIGNALS_636_FIXTURE: &str = r#"#define _GNU_SOURCE
 volatile unsigned long calls, ticks, c_alrm, c_segv, segv_code, segv_pid, n_rt;
 volatile unsigned long last_ret, read_ret, thr_calls, stop_spin;
 volatile unsigned long rt_sig[16], rt_val[16], rt_code[16];
+volatile unsigned long alrm_left;
+static long storm_us;
+#define STORM_ALARMS 8
 long do_getpid(void);
 long do_read(int fd, void *buf, long n);
 __asm__(".text\n.globl do_getpid\n.type do_getpid,@function\ndo_getpid:\n mov $39, %eax\n syscall\n ret\n.size do_getpid,.-do_getpid\n");
 __asm__(".text\n.globl do_read\n.type do_read,@function\ndo_read:\n xor %eax, %eax\n syscall\n ret\n.size do_read,.-do_read\n");
 __attribute__((noinline)) void tick(void) { ticks++; }
+static void timer_us(long us) {
+    struct itimerval it = {{0, us}, {0, us}};
+    setitimer(ITIMER_REAL, &it, NULL);
+}
+static void storm(void) {
+    if (storm_us) {
+        alrm_left = STORM_ALARMS;
+        timer_us(storm_us);
+    }
+}
 static void on_sig(int sig, siginfo_t *si, void *uc) {
     (void)uc;
     if (sig == SIGALRM) {
         c_alrm++;
+        if (alrm_left && !--alrm_left) timer_us(0);
     } else if (sig == SIGSEGV || sig == SIGBUS) {
         c_segv++;
         segv_code = (unsigned long)(long)si->si_code;
@@ -1205,10 +1224,6 @@ static void on_sig(int sig, siginfo_t *si, void *uc) {
             rt_code[i] = (unsigned long)(long)si->si_code;
         }
     }
-}
-static void timer_us(long us) {
-    struct itimerval it = {{0, us}, {0, us}};
-    setitimer(ITIMER_REAL, &it, NULL);
 }
 static void *spinner(void *arg) {
     (void)arg;
@@ -1241,14 +1256,16 @@ int main(int argc, char **argv) {
         pthread_join(a, NULL);
         return 0;
     }
-    if (us) timer_us(us);
+    storm_us = us;
     if (!strcmp(mode, "calls")) {
         for (int i = 0; i < 40; i++) {
+            storm();
             last_ret = (unsigned long)do_getpid();
             calls++;
         }
     } else if (!strcmp(mode, "tick")) {
         for (int i = 0; i < 20; i++) {
+            storm();
             tick();
             calls++;
         }
@@ -1258,6 +1275,7 @@ int main(int argc, char **argv) {
         if (pipe(p)) return 9;
         read_ret = (unsigned long)do_read(p[0], &c, 1);
     } else {
+        storm();
         last_ret = (unsigned long)do_getpid();
         calls++;
     }

@@ -301,7 +301,8 @@ async fn rt_signals_with_values_at_a_syscall_breakpoint_are_delivered_once() {
 }
 
 // #636 (3): the same at an ordinary breakpoint (`tick`), quiet and with a 50 µs timer
-// storm pending at every step-off. Three values are queued at the first hit and three
+// storm pending at every step-off (armed again per call and bounded, so the program
+// still runs on one CPU, #725). Three values are queued at the first hit and three
 // more at the tenth: each is reported once and delivered once with its value, and each
 // of the 20 calls hits the breakpoint once.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -353,6 +354,8 @@ async fn rt_signals_with_values_at_a_breakpoint_and_its_step_off_are_delivered_o
         let want = [0x101, 0x102, 0x103, 0x201, 0x202, 0x203];
         assert_eq!(reported, want, "us={us}");
         assert_eq!(read_u64_at(&state, "n_rt").await, 6, "us={us}");
+        let alarms = read_u64_at(&state, "c_alrm").await;
+        assert_eq!(alarms > 0, us != "0", "us={us}: {alarms} SIGALRMs");
         let mut vals = read_u64s_636(&state, "rt_val", 6).await;
         vals.sort_unstable();
         assert_eq!(vals, want, "us={us}");
