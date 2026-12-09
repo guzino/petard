@@ -905,7 +905,7 @@ fn draw_header(
         // Approved without a signature Commit accepts (#782): say so, never show the check.
         let unsigned = projection.is_some_and(crate::review::steer::approval_unsigned);
         let badge_text = if unsigned {
-            format!("APPROVED, NOT SIGNED · rev {rev}")
+            format!("NO VALID SIGNATURE · rev {rev}")
         } else if rev > 0 {
             format!("{} · rev {rev}", status_label(status))
         } else {
@@ -1206,7 +1206,7 @@ fn revision_selector_entries(
                     h.rev,
                     status_label(h.status),
                     if h.signed == Some(false) {
-                        ", NOT SIGNED"
+                        ", no valid signature"
                     } else {
                         ""
                     },

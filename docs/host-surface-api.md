@@ -579,7 +579,7 @@ Returns `ProjectionView` (checked-in fixtures: `fixtures/review/projection-rev3.
 }
 ```
 
-`tree_sha256` (#782) is the fingerprint of the change set Commit would export: for a stored revision, computed when it was frozen; for the working tree at revision 0, computed on the request. `history[].signed` appears on approved revisions only and is derived on each request from the stored signed approval (never read from `state.json`): `false` means Commit and Create PR will refuse the revision until the person approves it again.
+`tree_sha256` (#782) is the fingerprint of the change set Commit would export: for a stored revision, computed when it was frozen (or, for a revision frozen before #782, from its frozen tree on the request); for the working tree at revision 0, computed on the request. `history[].signed` appears on approved revisions only and is derived on each request from the stored signed approval (never read from `state.json`): `false` means Commit and Create PR will refuse the revision until the person approves it.
 
 **Content-hash `DiffHunk.id`:** Deterministic 12-char lowercase hex prefix of FNV-1a 64-bit (`offset = 0xcbf29ce484222325`, `prime = 0x0100000001b3`) over `path + "\0"` followed by each hunk line's kind prefix (`" "` for `ctx`, `"+"` for `add`, `"-"` for `del`) + `line.text` + `"\n"`. Hashing both sides keeps pure-deletion hunks distinct and preserves per-hunk reviewed checkmarks when unrelated hunks shift line numbers.
 
@@ -603,9 +603,9 @@ Body: `{ "project_id": "p1", "revision": 3, "tree_sha256": "<64 hex>", "note": "
 { "reason": "stale", "current_rev": 3, "changed_files": ["src/bugsum.c"] }
 ```
 
-The signed body must also name the active project (`409 wrong_project`) and the `tree_sha256` the app showed, which must be the revision's fingerprint as it is now and as it was frozen (`409 tree_changed`; `400` without one). An approved revision with no valid stored approval can be approved again this way. On success, control keeps the signed request as `revs/rev-N/approval.json`, marks `approved`, broadcasts `review_decided`, and forwards to host `POST /review/feedback`.
+The signed body must also name the active project and the `tree_sha256` the app showed (`400` when either is missing, checked first; `409 wrong_project` for another project), and the fingerprint must be the revision's as it is now and as it was frozen (`409 tree_changed`). An approved revision with no valid stored approval can be approved this way. On success, control keeps the signed request as `revs/rev-N/approval.json`, marks `approved`, broadcasts `review_decided`, and forwards to host `POST /review/feedback`.
 
-`POST /api/review/force-approve` takes the same fields (`note` optional). For revision 0 the fingerprint is the working tree's on screen: control checks it before freezing revision 1 and again on revision 1, which stays proposed if they differ. For a stale revision N it is revision N's frozen fingerprint.
+`POST /api/review/force-approve` takes the same fields (`note` optional). For revision 0 the fingerprint is the working tree's on screen: control checks it before freezing revision 1 and again on revision 1, which stays proposed if they differ. For a stale revision N it is revision N's frozen fingerprint, which the app signs only from the `rev=N` view of that frozen diff: on the stale (live) view, Force approve first switches to it.
 
 ### Signed approvals: Commit verifies the tree it exports (#782)
 

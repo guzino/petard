@@ -320,8 +320,9 @@ pub struct RevisionBriefDto {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tree_sha256: Option<String>,
     /// For an approved revision: whether a stored approval signed by this app's key covers
-    /// it. `Some(false)`: approved before approvals were signed (or the proof is gone), so
-    /// Commit refuses until the person approves it again.
+    /// it. `Some(false)`: the approval has no valid signature (made before approvals were
+    /// signed, or forged, or its proof is gone), so Commit refuses it until the person
+    /// reviews the diff and approves it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub signed: Option<bool>,
 }
@@ -713,19 +714,31 @@ impl ShownTree {
         }
     }
 
-    /// The fingerprint to sign for `revision`: the working tree on screen at revision 0,
-    /// else the frozen revision's (a stale force-approve approves the frozen tree, which
-    /// Commit then requires the working tree to match). `None` when control did not say.
+    /// The fingerprint to sign for `revision`, only while that tree is the one on screen:
+    /// the working tree at revision 0; else revision N's frozen tree, i.e. the view shows
+    /// revision N and its fingerprint is N's frozen one (not the live diff of a stale N).
+    /// `None` otherwise, or when control did not say: then nothing is signed.
     pub fn tree_sha256_for(&self, revision: u32) -> Option<String> {
-        let sha = if revision == 0 {
-            (self.revision == 0).then(|| self.tree_sha256.clone())
-        } else {
-            self.frozen
+        if self.revision != revision || self.tree_sha256.len() != 64 {
+            return None;
+        }
+        if revision > 0 {
+            let frozen = self
+                .frozen
                 .iter()
                 .find(|(rev, _)| *rev == revision)
-                .and_then(|(_, sha)| sha.clone())
-        };
-        sha.filter(|s| s.len() == 64)
+                .and_then(|(_, sha)| sha.as_deref());
+            if frozen != Some(self.tree_sha256.as_str()) {
+                return None;
+            }
+        }
+        Some(self.tree_sha256.clone())
+    }
+
+    /// A stale revision N whose frozen tree is not the one on screen (the view shows the
+    /// live diff): Force approve must first show N's frozen diff (#782).
+    pub fn frozen_not_on_screen(&self, revision: u32) -> bool {
+        revision > 0 && self.tree_sha256_for(revision).is_none()
     }
 
     /// Body of `POST /api/review/approve`.
@@ -749,6 +762,15 @@ impl ShownTree {
             serde_json::Value::Null,
         ))
     }
+}
+
+/// Points the review pane at revision `rev`'s frozen tree, whole (cumulative), so a stale
+/// force-approve signs the diff on screen (#782).
+pub fn show_frozen_revision(feed: &mut ReviewFeedState, rev: u32) {
+    feed.query.rev = Some(rev);
+    feed.query.scope = DiffScope::Cumulative;
+    feed.query.base = None;
+    feed.query_dirty = true;
 }
 
 const NO_FINGERPRINT: &str =
@@ -1874,11 +1896,41 @@ mod tests {
             );
         }
 
-        // A stale force-approve of rev 3 signs rev 3's frozen tree, not the live diff shown.
+        // A stale rev 3 whose screen shows the live diff: nothing is signed (neither the
+        // live tree nor rev 3's frozen one, which is not on screen). Force approve first
+        // shows rev 3's frozen diff; on that screen it signs the frozen tree.
         view.status = ProjectionStatus::Evolving;
+        view.working_tree_dirty = true;
         view.tree_sha256 = live.clone();
+        assert_eq!(ShownTree::of(&view).force_approve_body(3), None);
+        assert_eq!(ShownTree::of(&view).approve_body(3, None), None);
+        assert!(crate::review::steer::force_needs_frozen_view(&view));
+        assert!(crate::review::steer::force_approve_button_enabled(
+            &view, false, false
+        ));
+        // The first click asks control for rev 3's frozen tree, whole.
+        let mut feed = ReviewFeedState::default();
+        feed.query.scope = DiffScope::Delta;
+        show_frozen_revision(&mut feed, 3);
+        assert_eq!(
+            (feed.query.rev, feed.query.scope, feed.query_dirty),
+            (Some(3), DiffScope::Cumulative, true)
+        );
+        // Control answers with rev 3 as frozen: its status, its frozen fingerprint.
+        view.status = ProjectionStatus::Proposed;
+        view.tree_sha256 = frozen.clone();
+        assert!(!crate::review::steer::force_needs_frozen_view(&view));
+        assert!(crate::review::steer::force_approve_button_enabled(
+            &view, false, false
+        ));
         let body = ShownTree::of(&view).force_approve_body(3).unwrap();
         assert_eq!(body["tree_sha256"], frozen.as_str());
+        // Another revision's screen signs nothing for rev 3.
+        let other = ProjectionViewDto {
+            revision: 2,
+            ..view.clone()
+        };
+        assert_eq!(ShownTree::of(&other).force_approve_body(3), None);
 
         // At revision 0 the working tree on screen is signed; it counts for revision 1.
         let working = ProjectionViewDto {
@@ -1914,10 +1966,13 @@ mod tests {
         assert_eq!(ShownTree::of(&working).approve_body(3, None), None);
     }
 
-    /// #782 migration: an approval control cannot show as signed is offered again, and the
-    /// git actions are not.
+    /// #782 migration: an approval control cannot show as signed is offered for review and
+    /// approval (in neutral words: it may be forged), and the git actions are not.
     #[test]
     fn an_unsigned_approval_offers_approve_again_not_commit() {
+        let tip = crate::review::steer::UNSIGNED_APPROVAL_TIP;
+        assert!(tip.contains("no valid signature") && tip.contains("Review the diff"));
+        assert!(!tip.contains("before approvals were signed"), "{tip}");
         use crate::review::steer::{approval_unsigned, offers_github_publish};
         let mut view = ProjectionViewDto {
             project_id: "p1".into(),

@@ -1117,7 +1117,8 @@ impl ReviewStore {
                 h.signed = Some(self.approval_signed(h.rev));
             }
             if h.tree_sha256.is_none() {
-                h.tree_sha256 = session.revs.get(&h.rev).and_then(|r| r.tree_sha256.clone());
+                // A revision frozen before #782 has none stored: compute it from its tree.
+                h.tree_sha256 = frozen_fingerprint(session, h.rev);
             }
         }
         Ok(Some(ProjectionView {
@@ -1319,12 +1320,12 @@ impl ReviewStore {
         let Some(session) = self.session.as_ref() else {
             return false;
         };
-        let Some(hash) = session.revs.get(&n).and_then(|r| r.tree_sha256.as_deref()) else {
+        let Some(hash) = frozen_fingerprint(session, n) else {
             return false;
         };
         let stored = read_approval(&session.dir, n);
         self.human
-            .verify_stored_approval(&stored, &session.state.project_id, n, hash)
+            .verify_stored_approval(&stored, &session.state.project_id, n, &hash)
             .is_ok()
     }
 
@@ -1845,6 +1846,15 @@ fn change_set_hash(session: &Session, t: TreeRef, live: &Manifest) -> Option<Str
     crate::human_sig::approval_tree_hash(base, &entries).ok()
 }
 
+/// Revision `n`'s fingerprint: the one recorded when it was frozen, or for a revision
+/// frozen before #782 (none recorded), computed now from its frozen tree.
+fn frozen_fingerprint(session: &Session, n: u32) -> Option<String> {
+    let rec = session.revs.get(&n)?;
+    rec.tree_sha256
+        .clone()
+        .or_else(|| change_set_hash(session, TreeRef::Rev(n), &Manifest::new()))
+}
+
 /// The signed approval must name this project and the fingerprint of tree `t` as it is
 /// now (and, for a stored revision, as it was frozen): what the person saw is what gets
 /// approved.
@@ -1859,17 +1869,20 @@ fn check_signed_tree(
         .and_then(|b| serde_json::from_str(b).ok())
         .unwrap_or(Value::Null);
     let project_id = session.state.project_id.as_str();
-    if body["project_id"].as_str() != Some(project_id) {
-        return Err(ReviewError::conflict(json!({
-            "reason": "wrong_project",
-            "error": format!("the approval names project {}, not {project_id}", body["project_id"]),
-        })));
-    }
-    let Some(signed) = body["tree_sha256"].as_str().filter(|s| !s.is_empty()) else {
+    let (Some(named), Some(signed)) = (
+        body["project_id"].as_str(),
+        body["tree_sha256"].as_str().filter(|s| !s.is_empty()),
+    ) else {
         return Err(ReviewError::bad_request(
-            "tree_sha256 is required: the app signs the fingerprint of the tree it shows",
+            "project_id and tree_sha256 are required: the app signs the project and the fingerprint of the tree it shows",
         ));
     };
+    if named != project_id {
+        return Err(ReviewError::conflict(json!({
+            "reason": "wrong_project",
+            "error": format!("the approval names project {named}, not {project_id}"),
+        })));
+    }
     let now = change_set_hash(session, t, live);
     let frozen = match t {
         TreeRef::Rev(n) => session.revs.get(&n).and_then(|r| r.tree_sha256.clone()),
@@ -4739,6 +4752,105 @@ mod tests {
         assert_eq!(signed_flag(&mut store, 1), Some(true));
         let export = commit_check(&mut store, 1).unwrap();
         assert_eq!(human_sig::export_tree_hash(&export).unwrap(), tree);
+    }
+
+    /// A store written before #782: no `tree_sha256` in `rev.json` or `history`. Its
+    /// approved revision still shows a fingerprint (from the frozen tree), can be approved
+    /// again with a signature, and then passes Commit's check.
+    #[test]
+    fn a_revision_frozen_before_782_gets_a_fingerprint_and_can_be_approved_again() {
+        let (env, mut store) = proposed("review-782-true-legacy");
+        store.approve(1, None, None).unwrap();
+        drop(store);
+        for path in [
+            env.rev_file(1, "rev.json"),
+            env.review.join("projects/p1/state.json"),
+        ] {
+            let mut v: Value = serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+            if let Some(o) = v.as_object_mut() {
+                o.remove("tree_sha256");
+            }
+            for h in v["history"].as_array_mut().into_iter().flatten() {
+                h.as_object_mut().unwrap().remove("tree_sha256");
+            }
+            let text = v.to_string();
+            assert!(!text.contains("tree_sha256"), "{text}");
+            fs::write(&path, text).unwrap();
+        }
+        let mut store = env.reload();
+        let view = store
+            .view(&IrGraph::new(), Vec::new(), ViewQuery::default())
+            .unwrap();
+        let listed = view.history[0].tree_sha256.clone().unwrap();
+        assert_eq!(
+            (view.revision, view.tree_sha256.as_str()),
+            (1, listed.as_str())
+        );
+        assert_eq!(view.history[0].signed, Some(false));
+        assert_eq!(commit_check(&mut store, 1).unwrap_err(), "approval_missing");
+
+        store
+            .approve(1, None, Some(&approval_of("p1", 1, &listed)))
+            .unwrap();
+        assert_eq!(signed_flag(&mut store, 1), Some(true));
+        let export = commit_check(&mut store, 1).unwrap();
+        assert_eq!(human_sig::export_tree_hash(&export).unwrap(), listed);
+    }
+
+    /// A stale revision's default screen is the live diff; its fingerprint is not the frozen
+    /// one, so the app (which signs only a frozen fingerprint that is on screen) first asks
+    /// for `rev=N`, whose fingerprint is the frozen tree's (#782).
+    #[test]
+    fn a_stale_revision_shows_its_frozen_fingerprint_only_on_its_own_screen() {
+        let (env, mut store) = proposed("review-782-stale-screen");
+        env.write("src/a.c", &c_source("!="));
+        store.mark_dirty();
+        let live = store
+            .view(&IrGraph::new(), Vec::new(), ViewQuery::default())
+            .unwrap();
+        let frozen = live.history[0].tree_sha256.clone().unwrap();
+        assert!(live.working_tree_dirty);
+        assert_ne!(live.tree_sha256, frozen);
+        assert!(serde_json::to_string(&live.files).unwrap().contains("!="));
+        let rev1 = shown(&mut store, 1);
+        assert_eq!(rev1, frozen);
+        // Signing the frozen tree from its own screen is accepted.
+        store
+            .force_approve(
+                &IrGraph::new(),
+                Some(1),
+                None,
+                Some(&signed(
+                    &test_keys::human(),
+                    FORCE_APPROVE_TARGET,
+                    "p1",
+                    1,
+                    &rev1,
+                )),
+            )
+            .unwrap();
+    }
+
+    #[test]
+    fn a_signed_body_without_project_or_fingerprint_is_a_bad_request() {
+        let (_env, mut store) = proposed("review-782-old-body");
+        for body in [r#"{"revision":1}"#, r#"{"revision":1,"project_id":"p1"}"#] {
+            let h = human_sig::sign(
+                &test_keys::human(),
+                "POST",
+                APPROVE_TARGET,
+                body.as_bytes(),
+                human_sig::now_secs(),
+            );
+            let old = human_sig::stored_approval("POST", APPROVE_TARGET, body, |name| {
+                h.pairs()
+                    .iter()
+                    .find(|(n, _)| *n == name)
+                    .map(|(_, v)| v.to_string())
+            });
+            let err = store.approve(1, None, Some(&old)).unwrap_err();
+            assert_eq!(err.status, 400, "{body}: {:?}", err.body);
+        }
     }
 
     #[test]

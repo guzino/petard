@@ -389,7 +389,7 @@ pub fn draw_steer_action_row(
 
     let busy = state.action_in_flight;
     // An approval with no valid signature (#782) is not one Commit accepts: offer Approve
-    // again instead of the git actions.
+    // (of the diff on screen) instead of the git actions.
     let is_approved = view.status == ProjectionStatus::Approved && !approval_unsigned(view);
     let show_github = is_approved && offers_github_publish(state.github_backed, view.status);
     let width = ui.available_width();
@@ -514,6 +514,17 @@ fn draw_force_button(
     busy: bool,
 ) {
     let can_force = force_approve_button_enabled(view, state.stale_approve_error.is_some(), busy);
+    // A stale revision N shows the live diff; its frozen tree is what Force approve signs.
+    // So the first click shows N's frozen diff, and only a click on that screen signs (#782).
+    if can_force && force_needs_frozen_view(view) {
+        let label = format!("Show rev {} to force approve", view.revision);
+        let resp = shell::themed_secondary_button(ui, t, &label, true);
+        if resp.clicked() {
+            actions.push(ReviewAction::ShowFrozenRevision(view.revision));
+        }
+        resp.on_hover_text(FORCE_SHOWS_FROZEN_TIP);
+        return;
+    }
     let force_resp = shell::themed_secondary_button(ui, t, "Force approve", can_force);
     if force_resp.clicked() {
         actions.push(ReviewAction::ForceApprove {
@@ -540,7 +551,8 @@ fn draw_approve_button(
     busy: bool,
 ) {
     let unsigned = approval_unsigned(view);
-    // An unsigned approval is approved again like a proposed revision (#782).
+    // An approval with no valid signature is treated like a proposed revision (#782): the
+    // person reviews the diff on screen and approves it if they agree.
     let gate_status = if unsigned {
         ProjectionStatus::Proposed
     } else {
@@ -553,9 +565,7 @@ fn draw_approve_button(
         state.stale_approve_error.is_some(),
         busy,
     );
-    let label = if unsigned {
-        format!("{}  Approve rev {} again", icons::APPROVE, view.revision)
-    } else if view.revision > 0 {
+    let label = if view.revision > 0 {
         format!("{}  Approve rev {}", icons::APPROVE, view.revision)
     } else {
         format!("{}  Approve", icons::APPROVE)
@@ -581,10 +591,11 @@ fn draw_approve_button(
     }
 }
 
-pub const UNSIGNED_APPROVAL_TIP: &str = "Approved before approvals were signed (or the signed record is gone). Commit and Create PR need your signed approval of this exact tree: approve it again.";
+pub const UNSIGNED_APPROVAL_TIP: &str =
+    "This approval has no valid signature. Review the diff and approve if you agree.";
 
 /// The revision on screen is marked approved, but no approval signed by this app's key
-/// covers it (#782): Commit and Create PR refuse it until the person approves it again.
+/// covers it (#782): Commit and Create PR refuse it until the person approves it.
 pub fn approval_unsigned(view: &ProjectionViewDto) -> bool {
     view.history.iter().any(|h| {
         h.rev == view.revision && h.status == ProjectionStatus::Approved && h.signed == Some(false)
@@ -608,6 +619,14 @@ pub fn approve_button_enabled(
 
 /// Secondary override next to Approve. Enabled only for the cases the normal
 /// gate still rejects: a dirty Proposed revision, or a live diff with no revision yet.
+pub const FORCE_SHOWS_FROZEN_TIP: &str = "The diff on screen is the working tree, not rev N as frozen. Force approve signs the frozen revision, so it is shown first: review it, then click Force approve.";
+
+/// True when Force approve on this screen would sign a frozen revision other than the
+/// tree shown: a stale revision N whose view is the live diff (#782).
+pub fn force_needs_frozen_view(view: &ProjectionViewDto) -> bool {
+    crate::review::feed::ShownTree::of(view).frozen_not_on_screen(view.revision)
+}
+
 pub fn force_approve_button_enabled(
     view: &ProjectionViewDto,
     has_stale_error: bool,

@@ -2721,6 +2721,11 @@ impl PetardApp {
                             );
                         }
                     }
+                    ReviewAction::ShowFrozenRevision(rev) => {
+                        if let Ok(mut g) = self.review_feed.lock() {
+                            review::feed::show_frozen_revision(&mut g, rev);
+                        }
+                    }
                     other => {
                         self.review_view.dispatch_http_action(
                             other,

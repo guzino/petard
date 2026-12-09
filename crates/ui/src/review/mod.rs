@@ -107,6 +107,9 @@ pub enum ReviewAction {
     ForceApprove {
         revision: u32,
     },
+    /// Show revision N's frozen diff (cumulative), so a stale force-approve signs the tree
+    /// on screen (#782). The next Force approve click signs it.
+    ShowFrozenRevision(u32),
     /// Delete the newest revision directory in the review store. No revision id.
     DeleteLastRevision,
     Reject {
@@ -743,7 +746,8 @@ impl ReviewViewState {
             | ReviewAction::RevealFile(_)
             | ReviewAction::AttachFileToChat(_)
             | ReviewAction::AskAgent(_)
-            | ReviewAction::AttachLinesToChat { .. } => {}
+            | ReviewAction::AttachLinesToChat { .. }
+            | ReviewAction::ShowFrozenRevision(_) => {}
         }
     }
 }
