@@ -4900,7 +4900,8 @@ int main() {
                                 virtual_base: *v,
                                 address_point: false,
                             })
-                            .collect(),
+                            .collect::<Vec<_>>()
+                            .into(),
                         construction: None,
                     })
                 }
@@ -5382,7 +5383,8 @@ int main() {
                         virtual_base: *c == "V",
                         address_point: false,
                     })
-                    .collect(),
+                    .collect::<Vec<_>>()
+                    .into(),
                 construction: None,
             };
             let diamond = [("Diamond", 0), ("L", 0), ("R", 16), ("V", end)];
@@ -5900,7 +5902,8 @@ pub struct VtableFacts {
     /// (`n1::Diamond`), at 0, then each base class subobject of it and its offset from the
     /// object's start, read from the RTTI's base lists (a virtual base's offset from the
     /// live vtable of the subobject naming it). A repeated base appears at each offset.
-    pub subobjects: Vec<Subobject>,
+    /// Shared between the virtual bases of one object, whose checks it keys (#741).
+    pub subobjects: Arc<Vec<Subobject>>,
     /// For a construction vtable (`_ZTC`, while a constructor of a base runs), the class
     /// of the complete object being built and the offset in it of the base the RTTI names.
     pub construction: Option<(String, u64)>,
@@ -5927,12 +5930,136 @@ pub struct Subobject {
 /// address point (offset-to-top, then a typeinfo object, in one vtable symbol).
 pub type VbaseReader<'r> = dyn Fn(u64, u64, u8) -> Option<VtableFacts> + 'r;
 
-/// A [`VbaseReader`] with the class sizes looked up while placing virtual bases.
-struct Live<'r> {
+/// A [`VbaseReader`] with what placing virtual bases looks up, kept for one layout: class
+/// sizes and extents by name, the DWARF's class definitions by name (read once, #741), and
+/// the checks of each vtable's subobject list (shared by all the virtual bases of one
+/// object, #741).
+struct Live<'r, 'a> {
     read: &'r VbaseReader<'r>,
     sizes: std::cell::RefCell<HashMap<String, Option<u64>>>,
     extents: std::cell::RefCell<HashMap<String, Option<Vec<Extent>>>>,
+    classes: std::cell::OnceCell<ClassIndex<'a>>,
+    objects: std::cell::RefCell<HashMap<usize, ObjectChecks>>,
+    names: std::cell::RefCell<HashMap<gimli::UnitSectionOffset, ScopedNames>>,
 }
+
+/// The [`qualified_name`] of each struct, class and union of a unit, by DIE offset.
+type ScopedNames = HashMap<gimli::UnitOffset, Option<String>>;
+
+impl<'a> Live<'_, 'a> {
+    /// [`qualified_name`], with every class name of the unit read in one walk of it (#741):
+    /// each virtual base of a wide class looks up the names of its own class and of the
+    /// class naming it, and a walk per lookup made placing them quadratic.
+    fn qualified_name(
+        &self,
+        dwarf: &gimli::Dwarf<Reader<'a>>,
+        unit: &gimli::Unit<Reader<'a>>,
+        target: gimli::UnitOffset,
+    ) -> Option<String> {
+        let plain = unit.entry(target).ok().is_some_and(|e| {
+            e.attr_value(gimli::DW_AT_specification).is_none()
+                && matches!(
+                    e.tag(),
+                    gimli::DW_TAG_structure_type
+                        | gimli::DW_TAG_class_type
+                        | gimli::DW_TAG_union_type
+                )
+        });
+        if !plain {
+            return qualified_name(dwarf, unit, target);
+        }
+        let mut names = self.names.borrow_mut();
+        let unit_names = names.entry(unit.header.offset()).or_insert_with(|| {
+            let mut found = HashMap::new();
+            walk_scopes(dwarf, unit, |e, path| {
+                if matches!(
+                    e.tag(),
+                    gimli::DW_TAG_structure_type
+                        | gimli::DW_TAG_class_type
+                        | gimli::DW_TAG_union_type
+                ) {
+                    found.insert(e.offset(), qualified_from_path(path.to_vec()));
+                }
+                true
+            });
+            found
+        });
+        unit_names.get(&target).cloned().flatten()
+    }
+}
+
+/// The class definitions of a DWARF by scoped name ([`canonical_type_name`] form when it
+/// has template arguments), in unit order (`.debug_info`, then `.debug_types`), with the
+/// units holding them (#741): one walk of the DWARF for all the classes a layout looks up.
+#[derive(Default)]
+struct ClassIndex<'a> {
+    units: Vec<gimli::Unit<Reader<'a>>>,
+    by_name: HashMap<String, Vec<(usize, gimli::UnitOffset)>>,
+}
+
+impl<'a> ClassIndex<'a> {
+    fn new(dwarf: &gimli::Dwarf<Reader<'a>>) -> Self {
+        let mut index = ClassIndex::default();
+        let mut headers = Vec::new();
+        let mut units = dwarf.units();
+        while let Ok(Some(h)) = units.next() {
+            headers.push(h);
+        }
+        let mut types = dwarf.type_units();
+        while let Ok(Some(h)) = types.next() {
+            headers.push(h);
+        }
+        for h in headers {
+            let Ok(unit) = dwarf.unit(h) else {
+                continue;
+            };
+            let i = index.units.len();
+            let by_name = &mut index.by_name;
+            walk_scopes(dwarf, &unit, |e, path| {
+                if is_class_definition(e) {
+                    if let Some(p) = path_name(path) {
+                        let at = (i, e.offset());
+                        by_name
+                            .entry(canonical_if_template(&p))
+                            .or_default()
+                            .push(at);
+                    }
+                }
+                true
+            });
+            index.units.push(unit);
+        }
+        index
+    }
+
+    /// Each definition of the class `name`: its unit and DIE offset.
+    fn definitions(
+        &self,
+        name: &str,
+    ) -> impl Iterator<Item = (&gimli::Unit<Reader<'a>>, gimli::UnitOffset)> {
+        let at = self
+            .by_name
+            .get(name)
+            .map(Vec::as_slice)
+            .unwrap_or_default();
+        at.iter().map(|&(u, o)| (&self.units[u], o))
+    }
+}
+
+/// What [`place_virtual_base`] checks once per vtable subobject list (#741), whichever of
+/// the object's virtual bases is placed: the list (kept, so that its address, the key,
+/// stays its own), its `(class, offset)` pairs, and for each construction (`None`, or the
+/// complete class being built and the offset in it) the virtual bases' offsets from the
+/// complete object when they all pass the checks.
+struct ObjectChecks {
+    _list: Arc<Vec<Subobject>>,
+    at: std::collections::HashSet<(String, u64)>,
+    places: HashMap<Option<(String, u64)>, Option<Places>>,
+}
+
+/// The offsets of an object's virtual bases from the start of the complete object, by
+/// class (see [`virtual_places`]).
+type Places = std::rc::Rc<HashMap<String, i128>>;
 
 /// [`type_layout`] of a live object: with `live`, each virtual base (and so its members)
 /// is placed at the offset its vtable gives, read where gcc and clang's DWARF location
@@ -5943,12 +6070,15 @@ pub fn type_layout_live(
     depth: usize,
     live: Option<&VbaseReader<'_>>,
 ) -> Result<TypeLayout> {
-    let live = live.map(|read| Live {
-        read,
-        sizes: Default::default(),
-        extents: Default::default(),
-    });
     with_dwarf(path, |dwarf| {
+        let live = live.map(|read| Live {
+            read,
+            sizes: Default::default(),
+            extents: Default::default(),
+            classes: Default::default(),
+            objects: Default::default(),
+            names: Default::default(),
+        });
         find_type_layout(dwarf, name, depth, live.as_ref())
     })?
         .ok_or_else(|| {
@@ -5960,11 +6090,11 @@ pub fn type_layout_live(
         .map_err(|ambiguous| anyhow!(ambiguous))
 }
 
-fn find_type_layout(
-    dwarf: &gimli::Dwarf<Reader<'_>>,
+fn find_type_layout<'a>(
+    dwarf: &gimli::Dwarf<Reader<'a>>,
     name: &str,
     depth: usize,
-    live: Option<&Live<'_>>,
+    live: Option<&Live<'_, 'a>>,
 ) -> Result<Option<std::result::Result<TypeLayout, String>>> {
     // The name as the DWARF spells it first.
     let exact = |n: &str| n == name;
@@ -6012,11 +6142,11 @@ fn one_spelling(name: &str, mut names: Vec<String>) -> std::result::Result<Optio
 /// `matches`: `.debug_info` (with DWARF 5 type units), then DWARF 4 `.debug_types`, where
 /// gcc's -fdebug-types-section leaves the only definition of a type. With `names`, every
 /// matching definition's name is collected instead and `None` returned.
-fn find_type_layout_by(
-    dwarf: &gimli::Dwarf<Reader<'_>>,
+fn find_type_layout_by<'a>(
+    dwarf: &gimli::Dwarf<Reader<'a>>,
     matches: &dyn Fn(&str) -> bool,
     depth: usize,
-    live: Option<&Live<'_>>,
+    live: Option<&Live<'_, 'a>>,
     mut names: Option<&mut Vec<String>>,
 ) -> Result<Option<TypeLayout>> {
     let mut units = dwarf.units();
@@ -6043,7 +6173,7 @@ fn find_type_layout_in<'a>(
     unit: gimli::Unit<Reader<'a>>,
     matches: &dyn Fn(&str) -> bool,
     depth: usize,
-    live: Option<&Live<'_>>,
+    live: Option<&Live<'_, 'a>>,
     mut names: Option<&mut Vec<String>>,
 ) -> Result<Option<TypeLayout>> {
     let mut entries = unit.entries();
@@ -6224,6 +6354,38 @@ fn data_bit_offset(
     u64::try_from(at).ok()
 }
 
+/// Most [`collect_members`] calls nested on one thread (#741): the levels of a requested
+/// layout or field path, and inside them each extents walk a virtual base's placement
+/// makes ([`class_extents_named`]), all on the tracer thread's stack. Past it the layout
+/// is refused, never measured in part, and the stack cannot overflow (see
+/// `crate::tracer`, whose thread has room for this many).
+const MAX_LAYOUT_NESTING: usize = 1024;
+
+thread_local! {
+    static LAYOUT_NESTING: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// One level of [`collect_members`] nesting, counted while it lives.
+struct Nesting;
+
+impl Nesting {
+    fn enter() -> Result<Nesting> {
+        LAYOUT_NESTING.with(|n| {
+            if n.get() >= MAX_LAYOUT_NESTING {
+                bail!("the layout nests more than {MAX_LAYOUT_NESTING} levels deep");
+            }
+            n.set(n.get() + 1);
+            Ok(Nesting)
+        })
+    }
+}
+
+impl Drop for Nesting {
+    fn drop(&mut self) {
+        LAYOUT_NESTING.with(|n| n.set(n.get().saturating_sub(1)));
+    }
+}
+
 /// Members of the struct/union at `offset`, named `prefix` + name and placed `base` bytes
 /// into the outermost struct (`None`: unknown); nested aggregates are expanded `depth` more levels. Member
 /// types are followed into other units and type units (`DW_FORM_ref_sig8`, gcc's DWARF 4
@@ -6237,11 +6399,12 @@ fn collect_members<'a>(
     prefix: &str,
     base: Option<u64>,
     depth: usize,
-    live: Option<&Live<'_>>,
+    live: Option<&Live<'_, 'a>>,
     anchor: &Anchor,
     out: &mut Vec<Member>,
 ) -> Result<()> {
     use gimli::{Reader as _, Section as _};
+    let _nesting = Nesting::enter()?;
     let little_endian = dwarf.debug_info.reader().endian() == gimli::RunTimeEndian::Little;
     let mut kids = Vec::new();
     {
@@ -6310,7 +6473,7 @@ fn collect_members<'a>(
                         let class = type_ref.as_ref().and_then(|(other, o)| {
                             let u = other.as_ref().unwrap_or(unit);
                             let (further, at) = aggregate_of(dwarf, u, *o, 0)?;
-                            qualified_name(dwarf, further.as_ref().unwrap_or(u), at)
+                            live.qualified_name(dwarf, further.as_ref().unwrap_or(u), at)
                         })?;
                         let class = canonical_type_name(class.strip_prefix("::").unwrap_or(&class));
                         let placing = Placing {
@@ -6626,11 +6789,11 @@ impl Anchor {
         class: gimli::UnitOffset,
         at: Option<u64>,
         size: Option<u64>,
-        live: Option<&Live<'_>>,
+        live: Option<&Live<'_, 'a>>,
         exact: bool,
     ) -> Self {
         let name = live
-            .and_then(|_| qualified_name(dwarf, unit, class))
+            .and_then(|live| live.qualified_name(dwarf, unit, class))
             .map(|n| canonical_type_name(n.strip_prefix("::").unwrap_or(&n)));
         Anchor {
             name,
@@ -6670,10 +6833,10 @@ fn place_virtual_base<'a>(
     class: gimli::UnitOffset,
     placing: &Placing<'_>,
     facts: &VtableFacts,
-    live: &Live<'_>,
+    live: &Live<'_, 'a>,
 ) -> Option<u64> {
     // Names are compared in one spelling, as RTTI names are read (#718).
-    let own = qualified_name(dwarf, unit, class)?;
+    let own = live.qualified_name(dwarf, unit, class)?;
     let own = canonical_type_name(own.strip_prefix("::").unwrap_or(&own));
     let own = own.as_str();
     // The vptr must be the address point of a subobject of this very class (#718): one
@@ -6681,11 +6844,22 @@ fn place_virtual_base<'a>(
     // subobject (`L` asked for at the `A` that starts `struct X : A, L`) holds that
     // subobject's virtual base offsets, not this class's.
     let here = u64::try_from(facts.offset_to_top.checked_neg()?).ok()?;
-    if !facts
-        .subobjects
-        .iter()
-        .any(|s| s.class == own && s.at == here)
-    {
+    // The list's checks, made once for all the object's virtual bases (#741).
+    let key = Arc::as_ptr(&facts.subobjects) as usize;
+    let listed = |class: &str, at: u64| {
+        let mut objects = live.objects.borrow_mut();
+        let checks = objects.entry(key).or_insert_with(|| ObjectChecks {
+            _list: facts.subobjects.clone(),
+            at: facts
+                .subobjects
+                .iter()
+                .map(|s| (s.class.clone(), s.at))
+                .collect(),
+            places: HashMap::new(),
+        });
+        checks.at.contains(&(class.to_string(), at))
+    };
+    if !listed(own, here) {
         return None;
     }
     // The anchor must sit in that object where DWARF puts the subobject in the anchor: a
@@ -6707,10 +6881,7 @@ fn place_virtual_base<'a>(
         || match (anchor.exact, &facts.construction) {
             (true, Some(_)) => false,
             (true, None) => begin == 0 && facts.subobjects.first().is_some_and(|s| s.class == name),
-            (false, _) => facts
-                .subobjects
-                .iter()
-                .any(|s| s.class == name && i128::from(s.at) == begin),
+            (false, _) => u64::try_from(begin).is_ok_and(|begin| listed(name, begin)),
         };
     if !anchored {
         return None;
@@ -6728,10 +6899,11 @@ fn place_virtual_base<'a>(
         if class.contains("(anonymous namespace)") {
             return None;
         }
+        let classes = live.classes.get_or_init(|| ClassIndex::new(dwarf));
         let mut sizes = live.sizes.borrow_mut();
         *sizes
             .entry(class.to_string())
-            .or_insert_with(|| class_size_named(dwarf, class))
+            .or_insert_with(|| class_size_named(classes, dwarf, class))
     };
     unique_size(own)?;
     unique_size(name)?;
@@ -6750,27 +6922,63 @@ fn place_virtual_base<'a>(
     if !holds {
         return None;
     }
-    // Virtual bases lie apart from each other and from the object's non-virtual layout
-    // (#718): a vbase offset landing on a member, a vptr or another virtual base is not
-    // where the compiler put the base, whatever the vtable says (a program can rewrite
-    // its vtable through `mprotect`). Every virtual base the RTTI lists is laid out with
-    // its class's own non-virtual layout; a virtual base appears at one offset only, a
-    // dynamic one must hold a genuine vptr there, and only a nearly empty one (a vptr and
-    // nothing else) may share the vptr at its own start with another subobject.
+    // The base placed here must be the one the RTTI lists, where it lists it, among
+    // virtual bases that pass [`virtual_places`]; those are checked once per list (#741).
+    let cached = live
+        .objects
+        .borrow()
+        .get(&key)
+        .and_then(|c| c.places.get(&facts.construction).cloned());
+    let places = match cached {
+        Some(places) => places,
+        None => {
+            let places = virtual_places(dwarf, facts, whole, before, &unique_size, live)
+                .map(std::rc::Rc::new);
+            let mut objects = live.objects.borrow_mut();
+            if let Some(c) = objects.get_mut(&key) {
+                c.places.insert(facts.construction.clone(), places.clone());
+            }
+            places
+        }
+    }?;
+    (places.get(placing.class) == Some(&(at - start))).then_some(())?;
+    u64::try_from(at).ok()
+}
+
+/// The offsets of the virtual bases `facts` lists from the start of the complete object
+/// (`whole`, `before` bytes before the object the vtable describes), when they lie apart
+/// from each other and from the object's non-virtual layout (#718): a vbase offset
+/// landing on a member, a vptr or another virtual base is not where the compiler put the
+/// base, whatever the vtable says (a program can rewrite its vtable through `mprotect`).
+/// Every virtual base the RTTI lists is laid out with its class's own non-virtual layout;
+/// a virtual base appears at one offset only, a dynamic one must hold a genuine vptr
+/// there, and only a nearly empty one (a vptr and nothing else) may share the vptr at its
+/// own start with another subobject. `None` otherwise. The extents are swept in order of
+/// their start (#741), so that a wide class takes about linear time, not quadratic.
+fn virtual_places<'a>(
+    dwarf: &gimli::Dwarf<Reader<'a>>,
+    facts: &VtableFacts,
+    whole: &str,
+    before: u64,
+    unique_size: &dyn Fn(&str) -> Option<u64>,
+    live: &Live<'_, 'a>,
+) -> Option<HashMap<String, i128>> {
     let extents_of = |class: &str| {
+        let classes = live.classes.get_or_init(|| ClassIndex::new(dwarf));
         let mut extents = live.extents.borrow_mut();
         extents
             .entry(class.to_string())
-            .or_insert_with(|| class_extents_named(dwarf, class))
+            .or_insert_with(|| class_extents_named(classes, dwarf, class))
             .clone()
     };
-    // `(class, offset from the complete object's start, extents, nearly empty)`.
-    let mut groups: Vec<(&str, i128, Vec<Extent>, bool)> =
-        vec![(whole.as_str(), 0, extents_of(whole)?, false)];
+    // `(offset from the complete object's start, extents, nearly empty)` of each group:
+    // the complete class first, then each virtual base.
+    let mut groups: Vec<(i128, Vec<Extent>, bool)> = vec![(0, extents_of(whole)?, false)];
+    let mut places: HashMap<String, i128> = HashMap::new();
     for v in facts.subobjects.iter().filter(|s| s.virtual_base) {
         let place = i128::from(before) + i128::from(v.at);
-        match groups.iter().skip(1).find(|g| g.0 == v.class) {
-            Some(g) if g.1 == place => continue,
+        match places.get(&v.class) {
+            Some(&p) if p == place => continue,
             Some(_) => return None,
             None => {}
         }
@@ -6781,32 +6989,36 @@ fn place_virtual_base<'a>(
             return None;
         }
         let nearly_empty = dynamic && extents.iter().all(|e| e.vptr);
-        groups.push((v.class.as_str(), place, extents, nearly_empty));
+        places.insert(v.class.clone(), place);
+        groups.push((place, extents, nearly_empty));
     }
-    // The base placed here must be the one the RTTI lists, where it lists it.
-    let rel = at - start;
-    if !groups
+    // Every extent, `(start, end, group, vptr)`, by start; those still open at each start
+    // are the only ones it can overlap. Extents of one group may nest (a member and its
+    // own members), so at most that nesting stays open besides the one it is checked with.
+    let mut all: Vec<(i128, i128, usize, bool)> = groups
         .iter()
-        .skip(1)
-        .any(|g| g.0 == placing.class && g.1 == rel)
-    {
-        return None;
-    }
-    for (i, a) in groups.iter().enumerate() {
-        for b in &groups[i + 1..] {
-            for x in &a.2 {
-                for y in &b.2 {
-                    let (xo, yo) = (a.1 + i128::from(x.at), b.1 + i128::from(y.at));
-                    let overlap = xo < yo + i128::from(y.size) && yo < xo + i128::from(x.size);
-                    let shared = x.vptr && y.vptr && xo == yo && (a.3 || b.3);
-                    if overlap && !shared {
-                        return None;
-                    }
-                }
+        .enumerate()
+        .flat_map(|(g, (place, extents, _))| {
+            extents.iter().map(move |e| {
+                let from = place + i128::from(e.at);
+                (from, from + i128::from(e.size), g, e.vptr)
+            })
+        })
+        .collect();
+    all.sort_unstable();
+    let mut open: Vec<(i128, i128, usize, bool)> = Vec::new();
+    for x in all {
+        open.retain(|y| y.1 > x.0);
+        for y in &open {
+            let overlap = y.2 != x.2 && x.1 > y.0;
+            let shared = x.3 && y.3 && x.0 == y.0 && (groups[x.2].2 || groups[y.2].2);
+            if overlap && !shared {
+                return None;
             }
         }
+        open.push(x);
     }
-    u64::try_from(at).ok()
+    Some(places)
 }
 
 /// How deep [`class_extents_named`] expands members and non-virtual bases: a class
@@ -6828,19 +7040,12 @@ struct Extent {
 /// definition (all of them alike, see [`class_size_named`]); `None` when it is not found.
 /// Virtual bases have no offset without a live object, so their members are not among
 /// them.
-fn class_extents_named(dwarf: &gimli::Dwarf<Reader<'_>>, name: &str) -> Option<Vec<Extent>> {
-    let extents = |unit: &gimli::Unit<Reader<'_>>| {
-        let mut found = None;
-        walk_scopes(dwarf, unit, |e, path| {
-            if is_class_definition(e)
-                && path_name(path).is_some_and(|p| canonical_if_template(&p) == name)
-            {
-                found = Some(e.offset());
-                return false;
-            }
-            true
-        });
-        let class = found?;
+fn class_extents_named<'a>(
+    classes: &ClassIndex<'a>,
+    dwarf: &gimli::Dwarf<Reader<'a>>,
+    name: &str,
+) -> Option<Vec<Extent>> {
+    let extents = |unit: &gimli::Unit<Reader<'a>>, class: gimli::UnitOffset| {
         let anchor = Anchor::new(dwarf, unit, class, Some(0), None, None, false);
         let mut members = Vec::new();
         collect_members(
@@ -6885,15 +7090,14 @@ fn class_extents_named(dwarf: &gimli::Dwarf<Reader<'_>>, name: &str) -> Option<V
         }
         Some(extents)
     };
-    let mut units = dwarf.units();
-    while let Ok(Some(h)) = units.next() {
-        if let Some(found) = dwarf.unit(h).ok().as_ref().and_then(extents) {
-            return Some(found);
+    // The first definition in each unit, in unit order, until one is measured whole.
+    let mut tried: Vec<*const gimli::Unit<Reader<'a>>> = Vec::new();
+    for (unit, class) in classes.definitions(name) {
+        if tried.contains(&(unit as *const _)) {
+            continue;
         }
-    }
-    let mut types = dwarf.type_units();
-    while let Ok(Some(h)) = types.next() {
-        if let Some(found) = dwarf.unit(h).ok().as_ref().and_then(extents) {
+        tried.push(unit);
+        if let Some(found) = extents(unit, class) {
             return Some(found);
         }
     }
@@ -7038,35 +7242,17 @@ fn not_layout_pod<'a>(
 /// its size or its direct members and bases (each one's kind, name, offset or vtable
 /// slot, and type), so that two classes sharing a name (an ODR violation) are not taken
 /// for one.
-fn class_size_named(dwarf: &gimli::Dwarf<Reader<'_>>, name: &str) -> Option<u64> {
+fn class_size_named<'a>(
+    classes: &ClassIndex<'a>,
+    dwarf: &gimli::Dwarf<Reader<'a>>,
+    name: &str,
+) -> Option<u64> {
     let mut first: Option<ClassShape> = None;
-    let mut agree = true;
-    let mut scan = |unit: &gimli::Unit<Reader<'_>>| {
-        walk_scopes(dwarf, unit, |e, path| {
-            if is_class_definition(e)
-                && path_name(path).is_some_and(|p| canonical_if_template(&p) == name)
-            {
-                let shape = class_shape(dwarf, unit, e);
-                agree &= shape.is_some() && *first.get_or_insert_with(|| shape.clone()) == shape;
-            }
-            agree
-        });
-        agree
-    };
-    let mut units = dwarf.units();
-    while let Ok(Some(h)) = units.next() {
-        if let Ok(u) = dwarf.unit(h) {
-            if !scan(&u) {
-                return None;
-            }
-        }
-    }
-    let mut types = dwarf.type_units();
-    while let Ok(Some(h)) = types.next() {
-        if let Ok(u) = dwarf.unit(h) {
-            if !scan(&u) {
-                return None;
-            }
+    for (unit, at) in classes.definitions(name) {
+        let shape = class_shape(dwarf, unit, &unit.entry(at).ok()?);
+        shape.as_ref()?;
+        if *first.get_or_insert_with(|| shape.clone()) != shape {
+            return None;
         }
     }
     first.flatten()?.0
@@ -7589,7 +7775,11 @@ fn qualified_name_at<'a>(
         Some((Some(other), o)) => return qualified_name_at(dwarf, &other, o, hops + 1),
         None => {}
     }
-    let path = scoped_path(dwarf, unit, target)?;
+    qualified_from_path(scoped_path(dwarf, unit, target)?)
+}
+
+/// The name [`qualified_name`] gives the DIE at the end of `path`.
+fn qualified_from_path(path: Vec<ScopeStep>) -> Option<String> {
     let steps: Vec<String> = path
         .into_iter()
         .filter(|(t, _)| *t != gimli::DW_TAG_compile_unit)
@@ -9187,7 +9377,9 @@ fn describe_type(
                                     .or_else(|| {
                                         e.attr_value(gimli::DW_AT_upper_bound)
                                             .and_then(|v| v.udata_value())
-                                            .map(|u| u + 1)
+                                            // gcc's `int pad[0]` has upper bound -1: 0
+                                            // elements, not an overflow (#741).
+                                            .map(|u| u.wrapping_add(1))
                                     }),
                             );
                         }

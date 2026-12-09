@@ -152,6 +152,15 @@ impl DebugSession {
         let (maps, resolver) = self.regions_and_resolver()?;
         let path = resolver.main_module_path().map_err(|e| anyhow!(e))?;
         let depth = field.matches('.').count();
+        // A field path nests one layout level per component (#741).
+        if depth >= MAX_FIELD_DEPTH {
+            bail!(
+                "`{}…` has {} components, more than the {MAX_FIELD_DEPTH} a field path may \
+                 have; nothing written: write it by address instead",
+                field.chars().take(64).collect::<String>(),
+                depth + 1
+            );
+        }
         // A virtual base is placed only from this live object's vtable (#709).
         let tid = self.current_tid().ok();
         let source = Source::new(&resolver, &path, &maps, tid);
@@ -232,7 +241,13 @@ struct Source<'a> {
     maps: &'a [memory::MemRegion],
     tid: Option<Pid>,
     images: std::cell::RefCell<Vec<(String, Loaded)>>,
+    /// The subobject lists read from each object's RTTI, by `(rtti, top, vtable symbol
+    /// start)`: one read for all the virtual bases of one object (#741).
+    lists: std::cell::RefCell<HashMap<(u64, u64, u64), Option<SubobjectList>>>,
 }
+
+/// A vtable's subobject list, shared by the virtual bases of one object (#741).
+type SubobjectList = Arc<Vec<crate::symbols::Subobject>>;
 
 /// A module's file image, or why it was not read.
 type Loaded = std::result::Result<Arc<FileImage>, String>;
@@ -261,6 +276,7 @@ impl Source<'_> {
             maps,
             tid,
             images: Default::default(),
+            lists: Default::default(),
         }
     }
 
@@ -316,8 +332,8 @@ impl Source<'_> {
     /// The runtime address the pointer word at `at` holds. A symbol relocation is followed
     /// to the definition the dynamic loader binds it to: the layout's own module's, which
     /// it finds first; else (a base class's typeinfo in libstdc++ or another library,
-    /// #741) the one definition in all the loaded modules, and only when the word the
-    /// loader wrote at `at` holds that address. A name defined at several addresses (in
+    /// #741) the one definition in all the loaded modules; either way only when the word
+    /// the loader wrote at `at` holds that address. A name defined at several addresses (in
     /// two libraries, or a library loaded twice) is not guessed between.
     fn address(&self, at: u64, len: u64) -> Option<u64> {
         match self.pointer(at, len)? {
@@ -330,15 +346,14 @@ impl Source<'_> {
                     .map(|&(_, a)| a)
                     .collect();
                 let a = match (&own[..], &defs[..]) {
-                    ([a], _) => *a,
-                    ([], [(_, a)]) => {
-                        let n = usize::try_from(len).ok().filter(|n| *n <= 8)?;
-                        let mut buf = [0u8; 8];
-                        read_proc_mem(self.tid?, at, &mut buf[..n]).ok()?;
-                        (u64::from_le_bytes(buf) == a.checked_add_signed(addend)?).then_some(*a)?
-                    }
+                    ([a], _) | ([], [(_, a)]) => *a,
                     _ => return None,
                 };
+                // The word the loader wrote must hold it, whichever module defines it.
+                let n = usize::try_from(len).ok().filter(|n| *n <= 8)?;
+                let mut buf = [0u8; 8];
+                read_proc_mem(self.tid?, at, &mut buf[..n]).ok()?;
+                (u64::from_le_bytes(buf) == a.checked_add_signed(addend)?).then_some(())?;
                 let l = self.resolver.locate(a)?;
                 (l.offset == 0 && l.mangled.as_deref() == Some(name.as_str())).then_some(())?;
                 a.checked_add_signed(addend)
@@ -445,7 +460,17 @@ fn vtable_facts(
     // The vtable's own typeinfo is the module's; only those of bases may be elsewhere.
     let rtti = source.address(vptr - w, w)?;
     (resolver.module_of(rtti)?.0 == module).then_some(())?;
-    let subobjects = rtti_subobjects(source, tid, rtti, w, top, &in_group)?;
+    // Read once per object and vtable for all its virtual bases (#741).
+    let key = (rtti, top, start);
+    let cached = source.lists.borrow().get(&key).cloned();
+    let subobjects = match cached {
+        Some(list) => list,
+        None => {
+            let list = rtti_subobjects(source, tid, rtti, w, top, &in_group).map(Arc::new);
+            source.lists.borrow_mut().insert(key, list.clone());
+            list
+        }
+    }?;
     let first = subobjects.first().map(|s| s.class.as_str());
     let demangled = table.symbol.as_deref()?;
     let construction = if ctor {
@@ -609,6 +634,10 @@ fn rtti_subobjects(
     }
     Some(out)
 }
+
+/// Most components a `write_memory` field path may have (#741): each is one level of
+/// layout nesting, which the extents walks of virtual bases nest inside.
+const MAX_FIELD_DEPTH: usize = 512;
 
 /// Most direct bases one `__vmi_class_type_info` may list (#741): far more than written
 /// classes have, few enough that a crafted count costs little.

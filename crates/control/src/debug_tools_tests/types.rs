@@ -2136,6 +2136,43 @@ const OTHER_MODULE_LIB2_CPP: &str = r#"struct LB2 { virtual ~LB2(); long lb = 6;
 LB2::~LB2() {}
 "#;
 
+/// A program whose virtual base `TV` sits under a 200-level base chain (`K200`, its
+/// field path `K199.….K0.TV.v`) and under 400 and 600 levels of members (`N400`,
+/// `N600`, field paths `m.….m.TV.v`), each object in a `Box` (#741).
+fn deep_paths_cpp() -> String {
+    let mut s = String::from(
+        "struct TV { char v; };\n\
+         struct K0 : virtual TV { virtual void f() {} int a; };\n",
+    );
+    for i in 1..=200 {
+        s += &format!("struct K{i} : K{} {{}};\n", i - 1);
+    }
+    s += "struct N0 : virtual TV { virtual void f() {} int z; };\n";
+    for i in 1..=600 {
+        s += &format!("struct N{i} {{ N{} m; }};\n", i - 1);
+    }
+    s += r#"template <class T> struct Box { long pre; T t; long after[4]; };
+Box<K200> g_k; Box<N400> g_n400; Box<N600> g_n600;
+#define OFF(o, p) ((long)((char *)(p) - (char *)&(o)))
+struct Info { void *k, *n400, *n600; long k_tv, n_tv; } g_info;
+int g_marked;
+__attribute__((noinline)) void mark() {
+  asm volatile("" ::: "memory");
+  g_marked++;
+}
+int main() {
+  Info &i = g_info;
+  i.k = &g_k.t; i.n400 = &g_n400.t; i.n600 = &g_n600.t;
+  i.k_tv = OFF(g_k.t, static_cast<TV *>(&g_k.t));
+  N0 *n0 = (N0 *)&g_n400.t;
+  i.n_tv = OFF(*n0, static_cast<TV *>(n0));
+  mark();
+  return g_marked;
+}
+"#;
+    s
+}
+
 /// The program of [`type_layout_places_bases_of_other_modules_and_large_layouts`]: a
 /// virtual `std::runtime_error` (typeinfo in libstdc++), a virtual `LB` (typeinfo in
 /// `liblb.so`) and a virtual `LB2` (typeinfo in two libraries), a virtual base in the
@@ -2346,6 +2383,74 @@ async fn type_layout_places_bases_of_other_modules_and_large_layouts() {
             );
             let restore = json!({ "addr": format!("0x{:x}", at - 8), "data": before });
             tool(&state, "write_memory", restore).await;
+        }
+        let exit = cont_to_exit(&state).await;
+        assert_eq!(exit["stop_reason"]["kind"], "exited", "{run}: {exit}");
+    }
+}
+
+/// Field paths nested deep, through bases or members, to a virtual base (#741): a
+/// 200-level base chain and 400 levels of members are placed and written on the
+/// tracer thread without running out of stack (a debug build overflowed it before), and
+/// a 600-component path is refused with nothing written.
+#[tokio::test]
+async fn write_memory_places_virtual_bases_under_deep_field_paths() {
+    let _serial = crate::tracer::TEST_SERIAL.lock().await;
+    let src = deep_paths_cpp();
+    let line_of = |text: &str| src.lines().position(|l| l.contains(text)).unwrap() + 1;
+    for cc in compilers("g++", "clang++") {
+        let run = cc.to_string();
+        let name = format!("debug-741-deep-{cc}");
+        let flags = ["-std=c++20", "-O0", "-gdwarf-5"];
+        let state = cc_state(cc, "cpp", &name, "deep", &src, &flags).await;
+        tool(&state, "launch", json!({ "binary": "deep" })).await;
+        stop_at(
+            &state,
+            json!(format!("deep.cpp:{}", line_of("g_marked++"))),
+            false,
+        )
+        .await;
+        let info = detailed_members(&state, "Info", "g_info").await;
+        let num = |name: &str| {
+            let m = info.iter().find(|(n, _)| n == name);
+            let v = &m.unwrap_or_else(|| panic!("{run}: no {name}")).1["value"];
+            match v {
+                Value::String(at) => u64::from_str_radix(at.trim_start_matches("0x"), 16)
+                    .unwrap_or_else(|_| panic!("{run}: {name} = {v}")),
+                v => v.as_u64().unwrap_or_else(|| panic!("{run}: {name} = {v}")),
+            }
+        };
+        let chain: Vec<String> = (0..200).rev().map(|i| format!("K{i}")).collect();
+        let k_field = format!("{}.TV.v", chain.join("."));
+        let members = |n: usize| format!("{}TV.v", "m.".repeat(n));
+        // `(type, object, field, offset)`, `None` when refused.
+        let cases = [
+            ("K200", "k", k_field, Some(num("k_tv"))),
+            ("N400", "n400", members(400), Some(num("n_tv"))),
+            ("N600", "n600", members(600), None),
+        ];
+        for (ty, obj, field, want) in cases {
+            let at = num(obj);
+            let addr = format!("0x{at:x}");
+            let read = json!({ "addr": format!("0x{:x}", at - 8), "len": 64 });
+            let before = tool(&state, "read_memory", read.clone()).await["data_hex"].clone();
+            let args = json!({ "addr": addr, "type": ty, "field": field, "value": 0x41 });
+            let w = call_tool("write_memory", args, &state).await;
+            let after = tool(&state, "read_memory", read).await["data_hex"].clone();
+            let Some(off) = want else {
+                let e = w.unwrap_err().to_string();
+                assert!(e.contains("components"), "{run}: {ty}: {e}");
+                assert_eq!(before, after, "{run}: {ty}");
+                continue;
+            };
+            let w = w.unwrap_or_else(|e| panic!("{run}: {ty}: {e}"));
+            assert_eq!(w["field"]["offset"], json!(off), "{run}: {ty} {w}");
+            let (b, a) = (before.as_str().unwrap(), after.as_str().unwrap());
+            let changed: Vec<u64> = (0..b.len() / 2)
+                .filter(|i| b[2 * i..2 * i + 2] != a[2 * i..2 * i + 2])
+                .map(|i| i as u64)
+                .collect();
+            assert_eq!(changed, vec![off + 8], "{run}: {ty}");
         }
         let exit = cont_to_exit(&state).await;
         assert_eq!(exit["stop_reason"]["kind"], "exited", "{run}: {exit}");
