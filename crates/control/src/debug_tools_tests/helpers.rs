@@ -234,12 +234,41 @@ pub(super) async fn registered_state(base: &Path, root: &Path) -> Arc<Mutex<AppS
     state
 }
 
-/// `continue` with a deadline: a hang here is the bug (#312), not a slow test.
+/// `continue` with a deadline: a hang here is the bug (#312), not a slow test. The
+/// deadline is above the call's own bound (`continue_default_timeout`, 30 s unless the
+/// test shortens it, and the stop graces after it, #707): a target idle for the whole
+/// default comes back as `kind: "timeout"`, not as a wedge.
 pub(super) async fn cont(state: &Arc<Mutex<AppState>>) -> Value {
-    let limit = std::time::Duration::from_secs(20);
+    // Not `lock().await`: a call wedged earlier may still hold the state (`within`).
+    let default = state
+        .try_lock()
+        .map_or(crate::mcp::DEFAULT_CONTINUE_TIMEOUT, |app| {
+            app.continue_default_timeout
+        });
+    let limit = cont_guard(default);
     within(state, limit, tool(state, "continue", json!({})))
         .await
         .expect("continue returned (multi-threaded target must not wedge control)")
+}
+
+/// `cont`'s deadline for a `continue {}` bounded by `default`: that bound, the 2 s for
+/// the timeout's SIGSTOP and the 2 s all-stop grace after it, and slack for a loaded CI
+/// runner, never below the 20 s the helper always allowed.
+pub(super) fn cont_guard(default: std::time::Duration) -> std::time::Duration {
+    let graces = std::time::Duration::from_secs(4);
+    let slack = std::time::Duration::from_secs(10);
+    (default + graces + slack).max(std::time::Duration::from_secs(20))
+}
+
+/// #707: a `continue {}` on a target idle for the whole production default times out
+/// before the helper's guard calls it a wedge.
+#[test]
+fn cont_guard_outlasts_the_continue_default() {
+    let default = crate::mcp::DEFAULT_CONTINUE_TIMEOUT;
+    let grace = 2 * crate::debug::TIMEOUT_STOP_GRACE_FOR_TEST;
+    assert!(cont_guard(default) > default + grace);
+    let short = std::time::Duration::from_millis(400);
+    assert_eq!(cont_guard(short), std::time::Duration::from_secs(20));
 }
 
 /// `call`, a debugger call on `state`, with a deadline (`None` once it passed). A call

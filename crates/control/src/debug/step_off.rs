@@ -429,6 +429,205 @@ impl DebugSession {
         Ok(None)
     }
 
+    /// Before a resume of the all-stopped target (#707): every thread whose stop
+    /// interrupted a system call that the kernel restarts on that resume, on a planted
+    /// software breakpoint, is first stepped into the restarted call.
+    ///
+    /// A thread blocked in a call (a `read` with no input) that a stop interrupts (the
+    /// SIGSTOP of a timeout, of the all-stop, ...) holds `-ERESTARTSYS` (or another
+    /// restart code) in rax. Resumed with no signal for a handler, the kernel restarts
+    /// the call by moving RIP back onto its system call instruction. With int3 planted
+    /// there, the thread would trap on it at once and the next stop report a breakpoint
+    /// hit the program never made: on an idle target every `continue` after a timeout,
+    /// and with two such threads each one's trap interrupting the other's call.
+    ///
+    /// So the site's original byte goes back and the thread alone is resumed up to its
+    /// syscall-entry stop (PTRACE_SYSCALL, as the step-off of a system call instruction
+    /// is, #631): the kernel restarts the call as it would, under the thread's own signal
+    /// mask (nothing is blocked: a call such as `ppoll` restores a saved mask on the
+    /// way), and int3 goes back once the call is entered. A genuine later hit (the
+    /// program loops back to the instruction) traps as before.
+    ///
+    /// A signal pending for the thread is taken before the restart, as it would be on the
+    /// resume. One the resume would not deliver (a SIGSTOP of Petard's, `pass: false`,
+    /// or one the program ignores) is dropped and the step retried. Any other one ends
+    /// the step: held to be reported (`stop: true`, a SIGSTOP someone else sent, a
+    /// SIGTRAP) or delivered by the resume (pass-through), with its siginfo, from its own
+    /// delivery stop; int3 goes back, and the next resume restarts nothing the kernel
+    /// would not. A signal that comes after the kernel moved RIP back finds the thread on
+    /// the site with the instruction not run: the state of a breakpoint hit, finished by
+    /// the step-off (`step_past_pending_rearm`).
+    ///
+    /// Threads with a signal to deliver, a stop to report or a SIGTRAP of the program's
+    /// to give back are left alone: a handler runs before any restart.
+    pub(super) fn step_into_restarted_calls(&mut self) -> Result<Option<StopReason>> {
+        let planted = self.active_slot()?.breakpoints.values().any(|bp| {
+            bp.enabled && bp.original.is_some() && matches!(bp.kind, BreakpointKind::Software)
+        });
+        if !planted || self.int3_lifted() {
+            return Ok(None);
+        }
+        let shadow = self.breakpoint_shadow();
+        for tid in self.active_slot()?.tasks.tids() {
+            let Some((bp_id, site)) = self.restart_onto_site(tid, &shadow) else {
+                continue;
+            };
+            if let Some(reason) = self.step_into_restarted_call(tid, bp_id, site)? {
+                return Ok(Some(reason));
+            }
+        }
+        Ok(None)
+    }
+
+    /// The software breakpoint (lowest id, address) that stopped thread `tid` would run
+    /// into on a resume with no signal: its stop interrupted a call the kernel restarts
+    /// (`-ERESTARTSYS`, `-ERESTARTNOINTR`, `-ERESTARTNOHAND`, `-ERESTART_RESTARTBLOCK`)
+    /// and the system call instruction just before RIP is a planted site.
+    fn restart_onto_site(&self, tid: i32, shadow: &BTreeMap<u64, u8>) -> Option<(u64, u64)> {
+        let slot = self.active_slot().ok()?;
+        if !slot.tasks.get(tid)?.holds_nothing_for_resume() {
+            return None;
+        }
+        let regs = read_user_regs(Pid::from_raw(tid)).ok()?;
+        interrupted_syscall_of(tid, &regs, None, shadow)?.restart?;
+        let site = regs.rip.checked_sub(SYSCALL_INSN_LEN)?;
+        let id = *slot.software_ids_at(site).first()?;
+        self.syscall_insn_at(site).then_some((id, site))
+    }
+
+    /// `step_into_restarted_calls` for thread `tid`, restarting onto breakpoint `bp_id`
+    /// at `site`. Returns a stop to report instead of resuming (the process ended, a
+    /// fault of the step-off).
+    fn step_into_restarted_call(
+        &mut self,
+        tid: i32,
+        bp_id: u64,
+        site: u64,
+    ) -> Result<Option<StopReason>> {
+        let pid = self.require_live_pid()?;
+        let original = self
+            .active_slot()?
+            .breakpoints
+            .get(&bp_id)
+            .and_then(|bp| bp.original)
+            .ok_or_else(|| anyhow!("breakpoint {bp_id} is not a software breakpoint"))?;
+        let via = self.active_slot()?.mem_task();
+        write_proc_mem(via, site, &[original]).map_err(|e| self.escalate_gone(e))?;
+        let policy = self.active_slot()?.signal_policy.clone();
+        let petard_pid = self.active_slot()?.tasks.petard_pid;
+        let tp = Pid::from_raw(tid);
+        let rip_of = || read_user_regs(tp).ok().map(|r| r.rip);
+        let siginfo_of = || ptrace::getsiginfo(tp).ok().map(SigInfo::from);
+        // Taken before the restart (RIP still past the instruction) or after it (RIP on
+        // the site): either way the instruction has not run.
+        let unrun = |rip: Option<u64>| rip == Some(site) || rip == Some(site + SYSCALL_INSN_LEN);
+        let max_passes = step_off_passes();
+        let mut passes = 0;
+        let end = loop {
+            let end = self.step_off_masked(tid, site, StepHow::ToSyscallEntry)?;
+            let StepEnd::Stopped(stepped, WaitStatus::Stopped(_, sig)) = end else {
+                break end;
+            };
+            if stepped != tid || !unrun(rip_of()) || passes == max_passes {
+                break end;
+            }
+            let own_stop =
+                sig == Signal::SIGSTOP && !threads::is_foreign_sigstop(siginfo_of(), petard_pid);
+            let quiet = sig != Signal::SIGTRAP
+                && sig != Signal::SIGSTOP
+                && !policy.stops(sig)
+                && (!policy.passes(sig) || ignored_by_program(tid, sig));
+            if !own_stop && !quiet {
+                break end;
+            }
+            passes += 1;
+        };
+        let replant = |this: &mut Self, via: Pid| -> Result<()> {
+            if this.int3_lifted() {
+                return Ok(());
+            }
+            write_proc_mem(via, site, &[0xCCu8]).map_err(|e| this.escalate_gone(e))
+        };
+        match end {
+            // Entered: the call runs on the resume.
+            StepEnd::Stopped(stepped, WaitStatus::PtraceSyscall(_)) if stepped == tid => {
+                replant(self, via)?;
+                Ok(None)
+            }
+            StepEnd::Stopped(stepped, status @ WaitStatus::Stopped(_, sig)) if stepped == tid => {
+                let rip = rip_of();
+                let si = siginfo_of();
+                let own_stop =
+                    sig == Signal::SIGSTOP && !threads::is_foreign_sigstop(si, petard_pid);
+                let dropped = sig != Signal::SIGTRAP && !policy.stops(sig) && !policy.passes(sig);
+                if let Some(t) = self.active_slot_mut()?.tasks.get_mut(tid) {
+                    if own_stop || dropped {
+                        // Absorbed, or dropped as a resume drops it.
+                    } else if sig == Signal::SIGTRAP || sig == Signal::SIGSTOP || policy.stops(sig)
+                    {
+                        if t.held.is_none() {
+                            t.hold(status);
+                        } else {
+                            requeue_signal_with(pid.as_raw(), tid, sig, si);
+                        }
+                    } else {
+                        t.deliver = Some(sig);
+                        t.deliver_siginfo = si.filter(|si| si.signo() == sig.as_i32());
+                    }
+                }
+                if rip == Some(site) {
+                    // The kernel moved RIP back before the signal came: on the site, the
+                    // original byte in place, as after a hit.
+                    self.active_slot_mut()?.pending_rearm = Some((bp_id, tid));
+                    return self.step_past_pending_rearm();
+                }
+                // Not on the site: the call is restarted (or not) on the resume as the
+                // kernel decides for that signal.
+                replant(self, via)?;
+                Ok(None)
+            }
+            // A worker's exec (#541): the old image went with the breakpoint.
+            StepEnd::Stopped(stepped, _) if stepped != tid => Ok(None),
+            StepEnd::Stopped(_, status) => {
+                match status {
+                    WaitStatus::Exited(..) | WaitStatus::Signaled(..) => {
+                        if self.group_dying_after(tid, status) {
+                            return Ok(Some(self.reap_dying_group(pid, status)));
+                        }
+                        self.note_lone_exit(tid);
+                        let via = self.active_slot()?.mem_task();
+                        replant(self, via)?;
+                        Ok(None)
+                    }
+                    // Killed in the step (#490): its exit stop is reported, int3 put back
+                    // through it, the one task known to be stopped.
+                    WaitStatus::PtraceEvent(_, _, libc::PTRACE_EVENT_EXIT) => {
+                        if let Err(e) = replant(self, tp) {
+                            tracing::warn!(addr = site, "re-plant at an exit stop: {e:#}");
+                        }
+                        self.report_task_stop(tid, status).map(Some)
+                    }
+                    other => {
+                        replant(self, via)?;
+                        if let Some(t) = self.active_slot_mut()?.tasks.get_mut(tid) {
+                            if t.held.is_none() {
+                                t.hold(other);
+                            }
+                        }
+                        Ok(None)
+                    }
+                }
+            }
+            StepEnd::LeaderExited => {
+                self.note_lone_exit(tid);
+                let via = self.active_slot()?.mem_task();
+                replant(self, via)?;
+                Ok(None)
+            }
+            other => self.step_end_reason(pid, other),
+        }
+    }
+
     /// One step of `tid` over the original instruction restored at `addr` (a step-off).
     /// A hardware execute breakpoint on `addr` fires before that instruction runs: the
     /// step would end in its SIGTRAP (DR6 B<n> without BS) with RIP still on `addr`, and

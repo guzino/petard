@@ -74,6 +74,14 @@ impl DebugSession {
             return;
         };
         task.resume_pc = regs.map(|r| r.rip);
+        // At the syscall-entry stop of a `restart_syscall` that a stepped restart entered
+        // (#707), the call it continues is still the one remembered.
+        let entering = regs.is_some_and(|r| r.rax as i64 == -(libc::ENOSYS as i64))
+            && task.restart_block.is_some()
+            && at_syscall_entry_stop(tid);
+        if entering {
+            return;
+        }
         task.restart_block = regs.and_then(|regs| {
             let interrupted =
                 interrupted_syscall_of(tid, &regs, task.restart_block.as_ref(), &shadow);

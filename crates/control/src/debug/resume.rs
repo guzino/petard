@@ -143,6 +143,10 @@ impl DebugSession {
             reason.elapsed_ms = Some(started.elapsed().as_millis() as u64);
             if reason.stopped.is_none() {
                 reason.thread_summary = self.thread_summary();
+                // Threads that did not take the stop are not known to be blocked.
+                if reason.unstopped_tids.is_none() {
+                    reason.idle = reason.thread_summary.as_ref().and_then(Self::idle_of);
+                }
             }
         }
         let reason = self.annotate_stop(reason, pid);
@@ -189,21 +193,37 @@ impl DebugSession {
             .is_ok_and(|s| s.timeout_stop_unanswered || !s.tasks.all_stopped())
     }
 
-    /// `[{tid, state, pc_location}]` of every thread of the active target.
+    /// `[{tid, state, pc_location, syscall?}]` of every thread of the active target:
+    /// `syscall` names the call a thread was blocked in when its stop interrupted it.
     pub(super) fn thread_summary(&mut self) -> Option<Value> {
         let listed = self.list_threads().ok()?;
         let summary = listed["threads"]
             .as_array()?
             .iter()
             .map(|t| {
-                serde_json::json!({
+                let mut row = serde_json::json!({
                     "tid": t["tid"],
                     "state": t["state"],
                     "pc_location": t["pc_location"],
-                })
+                });
+                // A thread at a syscall-entry stop has not entered its call: not blocked.
+                let sc = &t["syscall"];
+                if sc["interrupted"] == true {
+                    row["syscall"] = match sc["name"].as_str() {
+                        Some(name) => Value::from(name),
+                        None => Value::from(format!("syscall {}", sc["nr"])),
+                    };
+                }
+                row
             })
             .collect();
         Some(Value::Array(summary))
+    }
+
+    /// `idle` of a timeout's `thread_summary`: every thread was blocked in a call.
+    fn idle_of(summary: &Value) -> Option<bool> {
+        let rows = summary.as_array()?;
+        (!rows.is_empty() && rows.iter().all(|t| t.get("syscall").is_some())).then_some(true)
     }
 
     /// Report a stop held while the last one was taken, without resuming anything.
@@ -309,6 +329,11 @@ impl DebugSession {
             if !self.group_ending() {
                 self.apply_all_breakpoints()
                     .map_err(|e| self.escalate_gone(e))?;
+                // A call the resume restarts onto a breakpoint site is entered first, so
+                // the restart is not reported as a hit (#707).
+                if let Some(reason) = self.step_into_restarted_calls()? {
+                    return Ok(reason);
+                }
             }
             // A second thread stopped while the first stop was being reported: report it
             // now without resuming anything.
