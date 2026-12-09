@@ -4,6 +4,7 @@
 //! Signal events and the user's SIGSTOP merged with Petard's own.
 
 use super::*;
+use crate::debug::{InterruptAtTrapMode, InterruptAtTrapOutcome};
 
 /// Every thread of `pid` untraced and in a job-control stop, within 5 s: a user's
 /// SIGSTOP kept by `detach`. Then the user's SIGCONT.
@@ -573,35 +574,84 @@ fn shared_pending(pid: i32, sig: i32) -> bool {
 /// (`OWED_SIGSTOPS_TAKEN`). The race used to be left to chance, a few hundred
 /// `timeout_ms: 10` tries, and under load all of them could lose it (#712):
 /// `INTERRUPT_AT_TRAP_FOR` now sends that SIGSTOP right after the trap, with every
-/// thread trapped. Another try is left for a stop that is not the breakpoint's.
+/// thread trapped.
 async fn interrupt_lost_to_a_breakpoint_in(
     state: &Arc<Mutex<AppState>>,
     binary: &str,
     args: Value,
+) -> i32 {
+    interrupt_lost_at_trap(state, binary, args, InterruptAtTrapMode::EveryThreadTrapped).await
+}
+
+/// `INTERRUPT_AT_TRAP_FOR` armed for `pid` with `mode`, cleared on drop, a panic's
+/// unwinding included, so no later `continue` of a reused pid finds it set (#717).
+struct InterruptAtTrapArmed;
+
+impl InterruptAtTrapArmed {
+    fn arm(pid: i32, mode: InterruptAtTrapMode) -> InterruptAtTrapArmed {
+        *interrupt_at_trap_hook() = Some(crate::debug::InterruptAtTrap {
+            pid,
+            mode,
+            outcome: None,
+        });
+        InterruptAtTrapArmed
+    }
+
+    fn outcome(&self) -> Option<InterruptAtTrapOutcome> {
+        interrupt_at_trap_hook().and_then(|h| h.outcome)
+    }
+}
+
+impl Drop for InterruptAtTrapArmed {
+    fn drop(&mut self) {
+        *interrupt_at_trap_hook() = None;
+    }
+}
+
+fn interrupt_at_trap_hook() -> std::sync::MutexGuard<'static, Option<crate::debug::InterruptAtTrap>>
+{
+    crate::debug::INTERRUPT_AT_TRAP_FOR
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+}
+
+/// `interrupt_lost_to_a_breakpoint_in`, the other threads in the state `mode` asks for.
+/// A try is repeated only when the hook sent nothing (no trap came first, or the threads
+/// were not in that state, `NotReached`): such a try loses nothing. Once the SIGSTOP is
+/// sent, the state must follow.
+async fn interrupt_lost_at_trap(
+    state: &Arc<Mutex<AppState>>,
+    binary: &str,
+    args: Value,
+    mode: InterruptAtTrapMode,
 ) -> i32 {
     let pid = tool(state, "launch", json!({ "binary": binary, "args": args })).await["pid"]
         .as_i64()
         .unwrap() as i32;
     tool(state, "set_breakpoint", json!({ "addr": "hit" })).await;
     let taken = || crate::debug::OWED_SIGSTOPS_TAKEN.load(std::sync::atomic::Ordering::SeqCst);
-    let due = |pid: Option<i32>| {
-        *crate::debug::INTERRUPT_AT_TRAP_FOR
-            .lock()
-            .unwrap_or_else(|e| e.into_inner()) = pid;
-    };
-    for _ in 0..2 {
+    let mut seen = Vec::new();
+    for _ in 0..10 {
         let before = taken();
-        due(Some(pid));
+        let armed = InterruptAtTrapArmed::arm(pid, mode);
         let stop = bounded(state, "continue", json!({ "timeout_ms": 5000 }), pid).await;
-        due(None);
-        if stop["stop_reason"]["kind"] == "breakpoint"
-            && (taken() > before || shared_pending(pid, libc::SIGSTOP))
-        {
+        let outcome = armed.outcome();
+        drop(armed);
+        if outcome == Some(InterruptAtTrapOutcome::Sent) {
+            assert_eq!(
+                stop["stop_reason"]["kind"], "breakpoint",
+                "{mode:?}: {stop}"
+            );
+            assert!(
+                taken() > before || shared_pending(pid, libc::SIGSTOP),
+                "{mode:?}: the SIGSTOP sent at the trap was not left owed: {stop}"
+            );
             return pid;
         }
+        seen.push(format!("{outcome:?}: {}", stop["stop_reason"]));
     }
     tool(state, "reset", json!({})).await;
-    panic!("no breakpoint stop with a timeout's SIGSTOP lost to it");
+    panic!("{mode:?}: no trap with the threads in that state: {seen:?}");
 }
 
 /// `interrupt_lost_to_a_breakpoint_in` the tick fixture with `threads` threads.
@@ -691,14 +741,17 @@ async fn a_lost_interrupts_sigstop_is_taken_without_a_sigcont() {
 }
 
 /// `argv[1]`: a file the SIGCONT handler appends `C` to. `argv[2]` threads (1 by
-/// default) each spin for 10 ms and call `hit()`.
+/// default) each spin for 10 ms and call `hit()`. With `argv[3]` `busy`, one more
+/// thread spins without ever calling `hit()`: it is always running.
 const CONT_FILE_FIXTURE: &str = r#"#include <fcntl.h>
 #include <pthread.h>
 #include <signal.h>
 #include <stdlib.h>
+#include <string.h>
 #include <time.h>
 #include <unistd.h>
-volatile unsigned long hits;
+volatile unsigned long hits, busy_loops;
+static void *busy(void *a) { for (;;) busy_loops++; return a; }
 static int fd = -1;
 __attribute__((noinline)) void hit(void) { hits++; __asm__ volatile(""); }
 static void on_cont(int sig) { (void)sig; if (fd >= 0) write(fd, "C", 1); }
@@ -716,6 +769,7 @@ int main(int argc, char **argv) {
     signal(SIGCONT, on_cont);
     int threads = argc > 2 ? atoi(argv[2]) : 1;
     for (int i = 1; i < threads; i++) { pthread_t t; pthread_create(&t, 0, spin, 0); }
+    if (argc > 3 && strcmp(argv[3], "busy") == 0) { pthread_t t; pthread_create(&t, 0, busy, 0); }
     spin(0);
 }
 "#;
@@ -798,6 +852,99 @@ async fn detach_after_an_interrupt_lost_to_a_breakpoint_runs_no_sigcont_handler(
         kill_and_reap(pid);
         assert!(
             rows.iter().all(|r| matches!(r.1, 'R' | 'S') && r.2 == 0),
+            "round {round} ({threads} threads): {rows:?}"
+        );
+        assert_eq!(handled, 0, "round {round} ({threads} threads)");
+        assert_eq!(after_real, 1, "round {round}: a real SIGCONT is handled");
+    }
+}
+
+/// `interrupt_lost_at_trap` the SIGCONT-file fixture with `threads` threads that hit the
+/// breakpoint and one busy thread that never does, still running when the SIGSTOP is
+/// sent: it stops on its own SIGSTOP from Petard, the process's left queued (#717).
+async fn interrupt_lost_with_a_thread_running(
+    state: &Arc<Mutex<AppState>>,
+    file: &std::path::Path,
+    threads: u32,
+) -> i32 {
+    interrupt_lost_at_trap(
+        state,
+        "conts",
+        json!([file.to_str().unwrap(), threads.to_string(), "busy"]),
+        InterruptAtTrapMode::ThreadsRunning,
+    )
+    .await
+}
+
+/// #717: a lost interrupt whose SIGSTOP was sent while a thread still ran, that thread
+/// then stopped by its own SIGSTOP from Petard (a thread takes its own signals before
+/// the process's): the process's SIGSTOP is taken from the queue as with every thread
+/// trapped, without a SIGCONT. Nothing is left queued, and the next `continue` runs
+/// every thread, the busy one included, with no SIGCONT handler run.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_interrupt_lost_with_a_thread_running_is_taken_without_a_sigcont() {
+    let _serial = crate::tracer::TEST_SERIAL.lock().await;
+    let (state, root) = pthread_state("lost-interrupt-running", "conts", CONT_FILE_FIXTURE).await;
+    for (round, threads) in [1, 3].into_iter().enumerate() {
+        let file = root.join(format!("conts-{round}"));
+        let pid = interrupt_lost_with_a_thread_running(&state, &file, threads).await;
+        assert!(
+            !shared_pending(pid, libc::SIGSTOP),
+            "round {round} ({threads} threads): the SIGSTOP is still queued"
+        );
+        assert!(
+            !shared_pending(pid, libc::SIGCONT),
+            "round {round} ({threads} threads): a SIGCONT is queued"
+        );
+        // Hits the other spinning threads made meanwhile are held and reported first,
+        // without a resume: at most one per spinning thread, then every thread runs.
+        let loops = read_u64_at(&state, "busy_loops").await;
+        let mut resumed = false;
+        for _ in 0..threads {
+            let stop = bounded(&state, "continue", json!({}), pid).await;
+            assert_eq!(stop["stop_reason"]["kind"], "breakpoint", "{stop}");
+            if read_u64_at(&state, "busy_loops").await > loops {
+                resumed = true;
+                break;
+            }
+        }
+        assert!(
+            resumed,
+            "round {round} ({threads} threads): the busy thread was not resumed"
+        );
+        assert_eq!(
+            sigconts_handled(&file),
+            0,
+            "round {round} ({threads} threads)"
+        );
+        tool(&state, "reset", json!({})).await;
+    }
+}
+
+/// #717: `detach` after a lost interrupt whose SIGSTOP was sent while a thread still
+/// ran (`interrupt_lost_with_a_thread_running`) lets every thread run, and the program's
+/// SIGCONT handler runs only for a real SIGCONT.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn detach_after_an_interrupt_lost_with_a_thread_running_runs_no_sigcont_handler() {
+    let _serial = crate::tracer::TEST_SERIAL.lock().await;
+    let (state, root) =
+        pthread_state("detach-running-no-sigcont", "conts", CONT_FILE_FIXTURE).await;
+    for (round, threads) in [1, 3, 1, 3].into_iter().enumerate() {
+        let file = root.join(format!("conts-{round}"));
+        let pid = interrupt_lost_with_a_thread_running(&state, &file, threads).await;
+        bounded(&state, "detach", json!({}), pid).await;
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        let rows = thread_rows(pid);
+        let handled = sigconts_handled(&file);
+        if handled == 0 {
+            foreign_sigcont(pid);
+            std::thread::sleep(std::time::Duration::from_millis(200));
+        }
+        let after_real = sigconts_handled(&file);
+        kill_and_reap(pid);
+        assert!(
+            rows.len() == threads as usize + 1
+                && rows.iter().all(|r| matches!(r.1, 'R' | 'S') && r.2 == 0),
             "round {round} ({threads} threads): {rows:?}"
         );
         assert_eq!(handled, 0, "round {round} ({threads} threads)");

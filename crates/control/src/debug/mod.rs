@@ -98,9 +98,11 @@ use self::mem_regs::*;
 use self::proc_events::*;
 #[cfg(test)]
 pub(crate) use self::proc_events::{BORN_AS_ADOPTED_FOR, CLONE_EVENTS_LOST_FOR};
-#[cfg(test)]
-pub(crate) use self::resume::INTERRUPT_AT_TRAP_FOR;
 use self::resume::*;
+#[cfg(test)]
+pub(crate) use self::resume::{
+    InterruptAtTrap, InterruptAtTrapMode, InterruptAtTrapOutcome, INTERRUPT_AT_TRAP_FOR,
+};
 /// Tests only: `resume::TIMEOUT_STOP_GRACE`, for the test helpers' deadlines (#707).
 #[cfg(test)]
 pub(crate) const TIMEOUT_STOP_GRACE_FOR_TEST: Duration = TIMEOUT_STOP_GRACE;
