@@ -1950,3 +1950,172 @@ async fn write_memory_reaches_same_named_bases_by_qualified_name() {
         }
     }
 }
+
+/// The program of [`type_layout_matches_template_spellings`]: template classes with a
+/// virtual base, whose names gcc's DWARF (`TB<long int, 2>`, `NT<'a', true>`), clang's
+/// and the demangled RTTI (`TB<long, 2>`, `NT<(char)97, true>`) spell differently, and
+/// each virtual base's offset as `static_cast` computes it.
+const TEMPLATE_SPELLINGS_CPP: &str = r#"struct V { int v; };
+template <typename X, int N> struct TB : virtual V { X x; int n[N]; };
+template <char C, bool B> struct NT : virtual V { int c = C; };
+struct FromTB : TB<unsigned long, 3> { int f; };
+TB<long, 2> g_tb; NT<'a', true> g_nt; FromTB g_from;
+struct Offs { long tb_v, nt_v, from_v; } g_offs;
+#define OFF(o, p) ((char *)(p) - (char *)&(o))
+int g_marked;
+__attribute__((noinline)) void mark() {
+  asm volatile("" ::: "memory");
+  g_marked++;
+}
+int main() {
+  g_offs.tb_v = OFF(g_tb, static_cast<V *>(&g_tb));
+  g_offs.nt_v = OFF(g_nt, static_cast<V *>(&g_nt));
+  g_offs.from_v = OFF(g_from, static_cast<V *>(&g_from));
+  mark();
+  return g_tb.v + g_nt.v + g_from.v;
+}
+"#;
+
+/// Needs g++ (clang++ too when installed). Template class names match however their
+/// arguments are spelled (#718): `type_layout` finds `TB<long, 2>` (gcc's DWARF says
+/// `TB<long int, 2>`), a virtual base of a template class is placed from the vtable
+/// although the demangled RTTI name (`NT<(char)97, true>`) differs from the DWARF one
+/// (`NT<'a', true>`), and `fields` and `write_memory` fields name a template base either
+/// way (`TB<unsigned long, 3>.V.v` for gcc's `TB<long unsigned int, 3>`).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn type_layout_matches_template_spellings() {
+    let _serial = crate::tracer::TEST_SERIAL.lock().await;
+    let src = TEMPLATE_SPELLINGS_CPP;
+    let line_of = |text: &str| src.lines().position(|l| l.contains(text)).unwrap() + 1;
+    for cc in compilers("g++", "clang++") {
+        for flags in [
+            &["-O0", "-gdwarf-5"][..],
+            &["-O0", "-gdwarf-4", "-fdebug-types-section"],
+        ] {
+            let run = format!("{cc} {flags:?}");
+            let name = format!("debug-718-tmpl-{cc}-{}", flags.join(""));
+            let state = cc_state(cc, "cpp", &name, "tm", src, flags).await;
+            tool(&state, "launch", json!({ "binary": "tm" })).await;
+            stop_at(
+                &state,
+                json!(format!("tm.cpp:{}", line_of("g_marked++"))),
+                false,
+            )
+            .await;
+            let offs = detailed_members(&state, "Offs", "g_offs").await;
+            let off = |name: &str| -> Value {
+                let m = offs.iter().find(|(n, _)| n == name).unwrap();
+                m.1["value"].clone()
+            };
+            // The one member `field` names, kept by an exact `fields` match.
+            let layout = |ty: &str, addr: &str, field: &str| {
+                let state = state.clone();
+                let args = json!({
+                    "type": ty, "addr": addr, "depth": 3, "detail": true, "fields": [field],
+                });
+                let field = field.to_string();
+                async move {
+                    let v = tool(&state, "type_layout", args).await;
+                    assert_eq!(v["fields"][0]["matched"], "exact", "{field}: {v}");
+                    v["members"][0].clone()
+                }
+            };
+            let write = |ty: &str, addr: &str, field: &str, value: i64| {
+                let state = state.clone();
+                let args = json!({ "addr": addr, "type": ty, "field": field, "value": value });
+                async move { call_tool("write_memory", args, &state).await }
+            };
+            for (ty, at, field, offset, value) in [
+                ("TB<long, 2>", "g_tb", "V", off("tb_v"), 51),
+                ("TB<long int,2>", "g_tb", "V", off("tb_v"), 52),
+                ("NT<'a', true>", "g_nt", "V", off("nt_v"), 53),
+                ("NT<(char)97,true>", "g_nt", "V", off("nt_v"), 54),
+                (
+                    "FromTB",
+                    "g_from",
+                    "TB<unsigned long, 3>.V",
+                    off("from_v"),
+                    55,
+                ),
+                (
+                    "FromTB",
+                    "g_from",
+                    "TB<long unsigned int,3>.V",
+                    off("from_v"),
+                    56,
+                ),
+            ] {
+                assert!(offset.as_u64().is_some(), "{run}: {offset}");
+                let m = layout(ty, at, field).await;
+                assert_eq!(m["offset"], offset, "{run}: {ty} {field}: {m}");
+                assert_eq!(m["offset_from_vtable"], true, "{run}: {ty} {field}: {m}");
+                let field = format!("{field}.v");
+                write(ty, at, &field, value)
+                    .await
+                    .unwrap_or_else(|e| panic!("{run}: {ty} {field}: {e}"));
+                let m = layout(ty, at, &field).await;
+                assert_eq!(m["value"], value, "{run}: {ty} {field}: {m}");
+            }
+            let exit = cont_to_exit(&state).await;
+            assert_eq!(exit["stop_reason"]["kind"], "exited", "{run}: {exit}");
+        }
+    }
+}
+
+/// The program of [`write_memory_keeps_multi_character_literals_apart`]: `'\0101'` is
+/// an `int` of two characters (2097), not the octal escape of `'A'`, so `gmc` is an
+/// `A<2097>` of 4 bytes beside the 1804-byte `A<'A'>`.
+const MULTI_CHAR_CPP: &str = r#"template <auto V> struct A { int x; };
+template <> struct A<'A'> { char big[1800]; int x; };
+A<'A'> gA; A<'\0101'> gmc; char g_after[4096];
+int g_marked;
+__attribute__((noinline)) void mark() {
+  asm volatile("" ::: "memory");
+  g_marked++;
+}
+int main() {
+  mark();
+  return gmc.x + gA.x + g_after[0];
+}
+"#;
+
+/// Needs g++ (clang++ too when installed). An octal escape has at most 3 digits (#718):
+/// `A<'\0101'>` is no `A<'A'>`, so `type_layout` does not lay it out as one and a
+/// `write_memory` by field to it writes nothing, rather than 1800 bytes past `gmc`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn write_memory_keeps_multi_character_literals_apart() {
+    let _serial = crate::tracer::TEST_SERIAL.lock().await;
+    let src = MULTI_CHAR_CPP;
+    let line_of = |text: &str| src.lines().position(|l| l.contains(text)).unwrap() + 1;
+    for cc in compilers("g++", "clang++") {
+        let flags = ["-std=c++17", "-O0", "-gdwarf-5", "-Wno-multichar"];
+        let run = cc.to_string();
+        let name = format!("debug-718-multichar-{cc}");
+        let state = cc_state(cc, "cpp", &name, "mc", src, &flags).await;
+        tool(&state, "launch", json!({ "binary": "mc" })).await;
+        stop_at(
+            &state,
+            json!(format!("mc.cpp:{}", line_of("g_marked++"))),
+            false,
+        )
+        .await;
+        let args = json!({ "type": "A<'\\0101'>", "addr": "gmc" });
+        match call_tool("type_layout", args, &state).await {
+            Ok(v) => {
+                let v = v.to_string();
+                assert!(!v.contains("A<'A'>"), "{run}: {v}");
+                assert!(!v.contains("1804"), "{run}: {v}");
+            }
+            Err(e) => assert!(e.to_string().contains("A<'\\0101'>"), "{run}: {e}"),
+        }
+        let read = json!({ "addr": "gmc", "len": 4096 });
+        let before = tool(&state, "read_memory", read.clone()).await["data_hex"].clone();
+        let args = json!({ "addr": "gmc", "type": "A<'\\0101'>", "field": "x", "value": 7 });
+        let written = call_tool("write_memory", args, &state).await;
+        assert!(written.is_err(), "{run}: {written:?}");
+        let after = tool(&state, "read_memory", read).await["data_hex"].clone();
+        assert_eq!(before, after, "{run}");
+        let exit = cont_to_exit(&state).await;
+        assert_eq!(exit["stop_reason"]["kind"], "exited", "{run}: {exit}");
+    }
+}
