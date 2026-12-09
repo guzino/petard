@@ -5203,19 +5203,44 @@ struct same s2;
 struct node { long x[5]; } n2;
 int other(void) { return s2.a + (int)n2.x[0]; }
 "#;
-        let p1 = r#"struct same { int a; unsigned b:3, c:5; unsigned long long d:33; } __attribute__((packed));
+        // Alike in both units: a base and a member written through a typedef (gcc names
+        // the class, clang the typedef), and `std::vector`'s `_Vector_impl`, whose base
+        // clang names `_Tp_alloc_type`.
+        let shared = r#"#include <vector>
+struct same { int a; unsigned b:3, c:5; unsigned long long d:33; } __attribute__((packed));
 struct D { virtual ~D() {} int v; unsigned f:7; };
-struct Config { int g; };
+struct Base { int b; };
+using Alias = Base;
+struct S : Alias { int x; };
+template <class T> struct TB { T b; };
+template <class T> struct TD { typedef TB<T> B; struct In : B { int x; }; };
+namespace a { struct P { int v; }; }
+namespace b { struct P { int v; }; }
+"#;
+        let p1 = format!(
+            "{shared}{}",
+            r#"struct Config { int g; };
 namespace n1 { struct Config { long x[3]; }; }
-same s1; D d1; Config c1; n1::Config nc1;
+struct M { Alias m; int y; };
+struct VP { int _vptr_a; };
+struct FP { int (*f)(int); };
+struct HP { a::P p; };
+same s1; D d1; Config c1; n1::Config nc1; S t1; TD<int>::In td1; std::vector<int> v1;
+M m1; VP vp1; FP fp1; HP hp1;
 int other();
-int main() { return s1.a + d1.v + c1.g + (int)nc1.x[0] + other(); }
-"#;
-        let p2 = r#"struct same { int a; unsigned b:3, c:5; unsigned long long d:33; } __attribute__((packed));
-struct D { virtual ~D() {} int v; unsigned f:7; };
-same s2; D d2;
-int other() { return s2.a + d2.v; }
-"#;
+int main() { return s1.a + d1.v + c1.g + (int)nc1.x[0] + t1.x + td1.x + m1.y + other(); }
+"#
+        );
+        let p2 = format!(
+            "{shared}{}",
+            r#"struct M { Base m; int y; };
+struct VP { int _vptr_b; };
+struct FP { int (*f)(long); };
+struct HP { b::P p; };
+same s2; D d2; S t2; TD<int>::In td2; std::vector<int> v2; M m2; VP vp2; FP fp2; HP hp2;
+int other() { return s2.a + d2.v + t2.x + td2.x + m2.y; }
+"#
+        );
         let have = |cc: &str| {
             std::process::Command::new(cc)
                 .arg("--version")
@@ -5285,8 +5310,20 @@ int other() { return s2.a + d2.v; }
         }
         for (i, run) in cpp_runs.into_iter().enumerate() {
             let tag = format!("cpp{i}");
-            let path = build(&tag, "cpp", p1, p2, run);
-            for (asked, size) in [("same", 10), ("D", 16), ("::Config", 4), ("n1::Config", 24)] {
+            let path = build(&tag, "cpp", &p1, &p2, run);
+            for (asked, size) in [
+                ("same", 10),
+                ("D", 16),
+                ("::Config", 4),
+                ("n1::Config", 24),
+                ("S", 8),
+                ("TD<int>::In", 8),
+                ("M", 8),
+                (
+                    "std::_Vector_base<int, std::allocator<int> >::_Vector_impl",
+                    24,
+                ),
+            ] {
                 let (_, got, _) = type_layout(&path, asked, 0)
                     .unwrap_or_else(|e| panic!("{run:?}: {asked}: {e}"));
                 assert_eq!(got, Some(size), "{run:?}: {asked}");
@@ -5296,9 +5333,24 @@ int other() { return s2.a + d2.v; }
                 "Config",
                 &["n1::Config (24 bytes)", "Config (4 bytes)"],
             );
+            // Alike in size and member names, but not one class: a member named like a
+            // vptr, a function pointer's parameter, a member's class's scope.
+            for (asked, size) in [("VP", 4), ("FP", 8), ("HP", 4)] {
+                refused(
+                    &path,
+                    asked,
+                    &[
+                        format!("{asked} ({size} bytes, from u1.cpp)").as_str(),
+                        "cannot be selected by name",
+                    ],
+                );
+            }
             with_dwarf(&path, |dwarf| {
                 assert_eq!(class_size_named(dwarf, "same"), Some(10), "{run:?}");
                 assert_eq!(class_size_named(dwarf, "D"), Some(16), "{run:?}");
+                assert_eq!(class_size_named(dwarf, "S"), Some(8), "{run:?}");
+                assert_eq!(class_size_named(dwarf, "M"), Some(8), "{run:?}");
+                assert_eq!(class_size_named(dwarf, "HP"), None, "{run:?}");
                 Ok(Some(()))
             })
             .unwrap();
@@ -6366,20 +6418,32 @@ fn find_type_layout(
         }
     }
     if kinds.len() > 1 {
-        // Entries of one name are told apart by the unit that defines them, too.
+        // Entries of one name are told apart by the unit that defines them, too: shown,
+        // not requestable.
+        let mut repeated = false;
         let listed: Vec<String> = kinds
             .iter()
             .map(
                 |k| match kinds.iter().filter(|o| o.name == k.name).count() {
                     1 => format!("{} ({})", k.name, k.size),
-                    _ => format!("{} ({}, {})", k.name, k.size, k.unit),
+                    _ => {
+                        repeated = true;
+                        format!("{} ({}, {})", k.name, k.size, k.unit)
+                    }
                 },
             )
             .collect();
+        let unselectable = match repeated {
+            true => {
+                "; entries listed under one name from different units (two definitions \
+                 of one class, an ODR violation) cannot be selected by name"
+            }
+            false => "",
+        };
         return Ok(Some(Err(format!(
-            "`{name}` names {} different types in the DWARF: {}; give one of them as \
-             listed (a template argument's type, as in `A<(short)97>`, picks among \
-             classes the compiler named alike)",
+            "`{name}` names {} different types in the DWARF: {}. Ask for one by its \
+             scoped name as listed (`n1::Node`), or, for classes the compiler named \
+             alike, with typed template arguments (`A<(short)97>`){unselectable}",
             kinds.len(),
             listed.join(", ")
         ))));
@@ -6656,6 +6720,10 @@ struct TypeNameIndex {
     steps: Vec<(u32, Box<str>)>,
     /// By [`head_hash`], in unit order: `.debug_info`, then `.debug_types`.
     by_head: HashMap<u64, Vec<NamedTypeAt>>,
+    /// Every named struct, class, union, enumeration and typedef DIE, declarations
+    /// included, in unit and DIE order (`.debug_info` first): the scoped name of a
+    /// member's type by where it is.
+    by_offset: Vec<NamedTypeAt>,
     /// `false` when the file has more than [`MAX_INDEXED_NAMED_TYPES`] (then unused).
     complete: bool,
     /// Each unit's abbreviations as read by an earlier lookup, by their offset in
@@ -6674,6 +6742,7 @@ impl TypeNameIndex {
         let mut index = Self {
             steps: vec![(0, "".into())],
             by_head: HashMap::new(),
+            by_offset: Vec::new(),
             complete: true,
             abbreviations: Mutex::new(HashMap::new()),
         };
@@ -6736,8 +6805,9 @@ impl TypeNameIndex {
                         | gimli::DW_TAG_union_type
                         | gimli::DW_TAG_typedef
                 );
+                let enumeration = e.tag() == gimli::DW_TAG_enumeration_type;
                 let mut step = parent;
-                if classy || e.has_children() {
+                if classy || enumeration || e.has_children() {
                     let name = e
                         .attr_value(gimli::DW_AT_name)
                         .and_then(|v| dwarf.attr_string(&unit, v).ok())
@@ -6761,23 +6831,24 @@ impl TypeNameIndex {
                     if classy && e.attr_value(gimli::DW_AT_declaration).is_some() {
                         declared.insert(e.offset(), step);
                     }
-                    if classy && !name.is_empty() && is_named_type(e) {
+                    if (classy || enumeration) && !name.is_empty() {
                         count += 1;
                         if count > MAX_INDEXED_NAMED_TYPES {
                             index.complete = false;
                             index.by_head.clear();
+                            index.by_offset.clear();
                             return index;
                         }
-                        index
-                            .by_head
-                            .entry(head_hash(&name))
-                            .or_default()
-                            .push(NamedTypeAt {
-                                step,
-                                in_types,
-                                unit: unit_at,
-                                die: e.offset(),
-                            });
+                        let at = NamedTypeAt {
+                            step,
+                            in_types,
+                            unit: unit_at,
+                            die: e.offset(),
+                        };
+                        index.by_offset.push(at);
+                        if classy && is_named_type(e) {
+                            index.by_head.entry(head_hash(&name)).or_default().push(at);
+                        }
                     }
                 }
                 scopes.push(step);
@@ -6806,6 +6877,17 @@ impl TypeNameIndex {
             }
         };
         gimli::Unit::new_with_abbreviations(dwarf, header, abbreviations).ok()
+    }
+
+    /// The scoped name of the named type DIE at `die` of the unit at `unit`, when the
+    /// index holds it (`None` too for an anonymous one).
+    fn scoped_at(&self, in_types: bool, unit: usize, die: gimli::UnitOffset) -> Option<String> {
+        let key = (in_types, unit, die.0);
+        let i = self
+            .by_offset
+            .binary_search_by(|a| (a.in_types, a.unit, a.die.0).cmp(&key))
+            .ok()?;
+        self.full_name(self.by_offset[i].step)
     }
 
     /// The DIEs whose name has the head `head`.
@@ -7670,6 +7752,7 @@ fn class_shape<'a>(
     use gimli::{Reader as _, Section as _};
     let mut kids = Vec::new();
     let little_endian = dwarf.debug_info.reader().endian() == gimli::RunTimeEndian::Little;
+    let index = OpenDwarf::type_names(dwarf);
     let mut tree = unit.entries_tree(Some(e.offset())).ok()?;
     let root = tree.root().ok()?;
     let mut children = root.children();
@@ -7683,16 +7766,34 @@ fn class_shape<'a>(
         if !keep {
             continue;
         }
-        let (ty, type_size) = m
+        let target = m
             .attr_value(gimli::DW_AT_type)
-            .and_then(|v| resolve_ref(dwarf, unit, v))
-            .map(|(other, o)| describe_type(dwarf, other.as_ref().unwrap_or(unit), o, 0))
-            .unwrap_or_default();
+            .and_then(|v| resolve_ref(dwarf, unit, v));
+        let type_size = target
+            .as_ref()
+            .and_then(|(other, o)| describe_type(dwarf, other.as_ref().unwrap_or(unit), *o, 0).1);
         // As producers and DWARF versions differ in writing one layout (#757): a bitfield
         // by its first bit from the class's start, however placed (gcc 5's
         // `DW_AT_data_bit_offset`, gcc 4's `DW_AT_bit_offset`, clang's storage unit and
         // `DW_AT_bit_offset`); a vptr (`_vptr.L` under gcc, `_vptr$L` under clang) by
-        // what it is; types in one spelling.
+        // what it is; types by their [`shape_type_key`] (gcc names a base by the class,
+        // clang by the typedef it was written as).
+        let vptr = die_name(dwarf, unit, m).filter(|n| {
+            n.starts_with("_vptr.")
+                || n.starts_with("_vptr$")
+                || (n.starts_with("_vptr") && m.attr_value(gimli::DW_AT_artificial).is_some())
+        });
+        let ty = match (&vptr, &target) {
+            (Some(_), _) => "_vptr".to_string(),
+            (None, Some((other, o))) => shape_type_key(
+                dwarf,
+                other.as_ref().unwrap_or(unit),
+                *o,
+                index.as_deref(),
+                0,
+            ),
+            (None, None) => "void".to_string(),
+        };
         let location = member_location(m, unit.encoding());
         let bits = m
             .attr_value(gimli::DW_AT_bit_size)
@@ -7701,20 +7802,160 @@ fn class_shape<'a>(
             Some(bits) => data_bit_offset(m, little_endian, location, type_size, bits),
             None => location,
         };
-        let name = die_name(dwarf, unit, m).map(|n| match n.starts_with("_vptr") {
-            true => "_vptr".to_string(),
-            false => n,
-        });
-        kids.push((
-            m.tag(),
-            name,
-            at,
-            bits,
-            vbase_slot(m, unit.encoding()),
-            canonical_type_name(&ty),
-        ));
+        let name = match vptr {
+            Some(_) => Some("_vptr".to_string()),
+            None => die_name(dwarf, unit, m),
+        };
+        kids.push((m.tag(), name, at, bits, vbase_slot(m, unit.encoding()), ty));
     }
     Some((size, kids))
+}
+
+/// A member's or base's type as [`class_shape`] compares it across units and producers
+/// (#757): typedefs, `const`, `volatile` and `restrict` peeled (they do not change a
+/// layout, and gcc writes a base written through a typedef as the class, clang as the
+/// typedef); a class, union or enumeration by its scoped name (`a::P`, `std::allocator<int>`,
+/// templates in [`canonical_type_name`] form), an anonymous one by the typedef naming
+/// it; pointers, references, arrays and function types by what they are built from, a
+/// function type with its parameters (`int (int) *` is not `int (long) *`).
+fn shape_type_key<'a>(
+    dwarf: &gimli::Dwarf<Reader<'a>>,
+    unit: &gimli::Unit<Reader<'a>>,
+    offset: gimli::UnitOffset,
+    index: Option<&TypeNameIndex>,
+    depth: usize,
+) -> String {
+    if depth > 16 {
+        return "?".into();
+    }
+    if let Some((tu, to)) = signature_target(dwarf, unit, offset) {
+        return shape_type_key(dwarf, &tu, to, index, depth + 1);
+    }
+    let Ok(die) = unit.entry(offset) else {
+        return "?".into();
+    };
+    let inner = || match die.attr_value(gimli::DW_AT_type) {
+        Some(v) => match resolve_ref(dwarf, unit, v) {
+            Some((None, o)) => shape_type_key(dwarf, unit, o, index, depth + 1),
+            Some((Some(other), o)) => shape_type_key(dwarf, &other, o, index, depth + 1),
+            None => "?".to_string(),
+        },
+        None => "void".to_string(),
+    };
+    // The scoped name of this DIE, from the file's index when it has one.
+    let scoped = || {
+        let held = index
+            .filter(|i| i.complete)
+            .and_then(|i| i.scoped_at(in_types(unit), unit.header.offset().0, offset));
+        let name = held.or_else(|| qualified_name(dwarf, unit, offset))?;
+        let name = name.trim_start_matches("::");
+        (!name.is_empty()).then(|| canonical_type_name(name))
+    };
+    match die.tag() {
+        gimli::DW_TAG_typedef => {
+            let peeled = inner();
+            match peeled.ends_with("<anon>") {
+                true => scoped().unwrap_or(peeled),
+                false => peeled,
+            }
+        }
+        gimli::DW_TAG_const_type
+        | gimli::DW_TAG_volatile_type
+        | gimli::DW_TAG_restrict_type
+        | gimli::DW_TAG_shared_type
+        | gimli::DW_TAG_immutable_type => inner(),
+        gimli::DW_TAG_atomic_type => format!("_Atomic {}", inner()),
+        gimli::DW_TAG_pointer_type => format!("{} *", inner()),
+        gimli::DW_TAG_reference_type => format!("{} &", inner()),
+        gimli::DW_TAG_rvalue_reference_type => format!("{} &&", inner()),
+        gimli::DW_TAG_ptr_to_member_type => {
+            let class = match die.attr_value(gimli::DW_AT_containing_type) {
+                Some(v) => match resolve_ref(dwarf, unit, v) {
+                    Some((None, o)) => shape_type_key(dwarf, unit, o, index, depth + 1),
+                    Some((Some(other), o)) => shape_type_key(dwarf, &other, o, index, depth + 1),
+                    None => "?".to_string(),
+                },
+                None => "?".to_string(),
+            };
+            format!("{} {class}::*", inner())
+        }
+        gimli::DW_TAG_array_type => {
+            let bounds: String = array_counts(unit, offset)
+                .iter()
+                .map(|c| format!("[{}]", c.map(|c| c.to_string()).unwrap_or_default()))
+                .collect();
+            format!("{}{bounds}", inner())
+        }
+        gimli::DW_TAG_subroutine_type => {
+            let mut params = Vec::new();
+            if let Ok(mut tree) = unit.entries_tree(Some(offset)) {
+                if let Ok(root) = tree.root() {
+                    let mut kids = root.children();
+                    while let Ok(Some(k)) = kids.next() {
+                        let p = k.entry();
+                        match p.tag() {
+                            gimli::DW_TAG_formal_parameter => {
+                                params.push(match p.attr_value(gimli::DW_AT_type) {
+                                    Some(v) => match resolve_ref(dwarf, unit, v) {
+                                        Some((None, o)) => {
+                                            shape_type_key(dwarf, unit, o, index, depth + 1)
+                                        }
+                                        Some((Some(other), o)) => {
+                                            shape_type_key(dwarf, &other, o, index, depth + 1)
+                                        }
+                                        None => "?".to_string(),
+                                    },
+                                    None => "?".to_string(),
+                                })
+                            }
+                            gimli::DW_TAG_unspecified_parameters => params.push("...".into()),
+                            _ => {}
+                        }
+                    }
+                }
+            }
+            format!("{} ({})", inner(), params.join(", "))
+        }
+        gimli::DW_TAG_structure_type | gimli::DW_TAG_class_type => {
+            scoped().unwrap_or_else(|| "<anon>".into())
+        }
+        gimli::DW_TAG_union_type => {
+            format!("union {}", scoped().unwrap_or_else(|| "<anon>".into()))
+        }
+        gimli::DW_TAG_enumeration_type => {
+            format!("enum {}", scoped().unwrap_or_else(|| "<anon>".into()))
+        }
+        _ => canonical_type_name(&die_name(dwarf, unit, &die).unwrap_or_else(|| "?".into())),
+    }
+}
+
+/// The element counts of the array type at `offset`, outermost first (`int m[2][3]`:
+/// 2, 3), one unknown when it has none.
+fn array_counts(unit: &gimli::Unit<Reader<'_>>, offset: gimli::UnitOffset) -> Vec<Option<u64>> {
+    let mut counts: Vec<Option<u64>> = Vec::new();
+    if let Ok(mut tree) = unit.entries_tree(Some(offset)) {
+        if let Ok(root) = tree.root() {
+            let mut kids = root.children();
+            while let Ok(Some(k)) = kids.next() {
+                let e = k.entry();
+                if e.tag() == gimli::DW_TAG_subrange_type {
+                    counts.push(
+                        e.attr_value(gimli::DW_AT_count)
+                            .and_then(|v| v.udata_value())
+                            .or_else(|| {
+                                e.attr_value(gimli::DW_AT_upper_bound)
+                                    .and_then(|v| v.udata_value())
+                                    .map(|u| u + 1)
+                            }),
+                    );
+                }
+            }
+        }
+    }
+    if counts.is_empty() {
+        counts.push(None);
+    }
+    counts
 }
 
 /// The C++ name a scope path spells without a leading `::` (`n1::L`, `(anonymous
@@ -10222,29 +10463,7 @@ fn describe_type(
         gimli::DW_TAG_array_type => {
             let (elem, esize) = inner();
             // C emits one subrange per dimension, outermost first: `int m[2][3]` has [2], [3].
-            let mut counts: Vec<Option<u64>> = Vec::new();
-            if let Ok(mut tree) = unit.entries_tree(Some(offset)) {
-                if let Ok(root) = tree.root() {
-                    let mut kids = root.children();
-                    while let Ok(Some(k)) = kids.next() {
-                        let e = k.entry();
-                        if e.tag() == gimli::DW_TAG_subrange_type {
-                            counts.push(
-                                e.attr_value(gimli::DW_AT_count)
-                                    .and_then(|v| v.udata_value())
-                                    .or_else(|| {
-                                        e.attr_value(gimli::DW_AT_upper_bound)
-                                            .and_then(|v| v.udata_value())
-                                            .map(|u| u + 1)
-                                    }),
-                            );
-                        }
-                    }
-                }
-            }
-            if counts.is_empty() {
-                counts.push(None);
-            }
+            let counts = array_counts(unit, offset);
             let bounds: String = counts
                 .iter()
                 .map(|c| format!("[{}]", c.map(|c| c.to_string()).unwrap_or_default()))
