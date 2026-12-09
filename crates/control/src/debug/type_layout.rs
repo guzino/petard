@@ -405,13 +405,13 @@ fn vtable_facts(
         // Built: the base whose constructor runs, which the RTTI names, `inside` bytes
         // into the complete object.
         let (built, complete, inside) = construction_vtable(mangled, demangled)?;
-        if first != Some(crate::symbols::canonical_type_name(&built).as_str()) {
+        if first != Some(crate::symbols::rtti_class_key(&built).as_str()) {
             return None;
         }
-        Some((crate::symbols::canonical_type_name(&complete), inside))
+        Some((crate::symbols::rtti_class_key(&complete), inside))
     } else {
         let own = demangled.strip_prefix("vtable for ")?;
-        (first == Some(crate::symbols::canonical_type_name(own).as_str())).then_some(())?;
+        (first == Some(crate::symbols::rtti_class_key(own).as_str())).then_some(())?;
         None
     };
     Some(crate::symbols::VtableFacts {
@@ -472,7 +472,7 @@ fn rtti_subobjects(
         ok.then_some(())?;
         let class = l.symbol?;
         // Matched against DWARF names, which spell template arguments their own way.
-        Some(crate::symbols::canonical_type_name(
+        Some(crate::symbols::rtti_class_key(
             class.strip_prefix("typeinfo for ")?,
         ))
     };
