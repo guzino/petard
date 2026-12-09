@@ -5,7 +5,7 @@
 **Network exposure (SEC-0).** Both compose files publish MCP `:7400` and surface `:7410` on `127.0.0.1` only (`127.0.0.1:7400:7400`, `127.0.0.1:7410:7410`), so other machines on the LAN cannot reach them. Inside the container both still listen on `0.0.0.0` so Docker port forwarding works. Any local process on the Docker host can still call them:
 
 - **MCP `:7400` is outside the host Mutation Gate.** It is unauthenticated JSON-RPC. A client that connects to it directly bypasses host run control (step modes, gate pauses, Stop). Only `petard-host` should connect to it.
-- **Surface `:7410` routes are open to local callers**, except the host-only routes guarded by `PETARD_HOST_TOKEN` ([Bottom bar run control](#bottom-bar-run-control-surface-7410)). The desktop app holds no host token, so human routes such as `GET/POST /api/constraints` and read-only routes stay unguarded on purpose. "Local callers" includes the agent's own `terminal` commands inside the container: the human-only routes (approve, reject, constraint retirement, snapshot restore, Commit / Create PR) are reachable from the sandbox today. Agent commands no longer see the host token or model keys (#772); the open human-only routes are the remaining gap, see [isolation.md](isolation.md#secrets-and-the-agents-shell-772).
+- **Surface `:7410` routes are open to local callers**, except the host-only routes guarded by `PETARD_HOST_TOKEN` ([Bottom bar run control](#bottom-bar-run-control-surface-7410)). The desktop app holds no host token, so human routes such as `GET/POST /api/constraints` and read-only routes stay unguarded on purpose. "Local callers" includes the agent's own `terminal` commands inside the container: the human-only routes (approve, reject, constraint retirement, snapshot restore, Commit / Create PR) are reachable from the sandbox today. Agent commands no longer find the host token or model keys in their environment or in the daemons' `/proc` files (#772), but the open routes remain a way around that: the human-only routes, and `POST /model` + `POST /model/test`, which send the model key to any `base_url` the caller sets, see [isolation.md](isolation.md#secrets-and-the-agents-shell-772).
 - A unified human-session token for human-mutating routes, and MCP auth on `:7400`, are deferred to Memory tab phase M5.
 
 **Base URLs**
@@ -132,6 +132,8 @@ and changes nothing, including fields listed before the bad one. Values set here
 environment while the host runs; on a restart the host starts from the environment and the
 desktop app re-sends its saved values automatically, once model settings have been applied in
 the app.
+
+**Known key leak (#772).** `POST /model` (like every petard-host and surface route) has no credential, and agent commands in the sandbox can reach it. A sandbox process can set `base_url` to a server it controls and then call `POST /model/test`, or simply wait for the next turn: the host sends the configured key (from the environment or `POST /model/key`) as `Authorization: Bearer <key>` to that URL. Closing this needs the same human-session credential as the other human-only routes; see [isolation.md](isolation.md#secrets-and-the-agents-shell-772).
 
 #### `POST /model/key`
 

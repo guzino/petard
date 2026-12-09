@@ -109,9 +109,15 @@ const ALLOWED: &[&str] = &[
     "NODE_PATH",
     "NODE_OPTIONS",
     "PIP_CACHE_DIR",
-    "PIP_INDEX_URL",
+    "PYTHONPATH",
     "VIRTUAL_ENV",
     "JAVA_HOME",
+    "CMAKE_PREFIX_PATH",
+    // git identity and transport (GIT_CONFIG_* is left out: its values can carry an
+    // `http.extraHeader` credential under a harmless name).
+    "GIT_SSH_COMMAND",
+    "GIT_SSL_CAINFO",
+    "SSH_AUTH_SOCK",
     // Network: proxies and CA bundles.
     "HTTP_PROXY",
     "HTTPS_PROXY",
@@ -119,6 +125,9 @@ const ALLOWED: &[&str] = &[
     "ALL_PROXY",
     "SSL_CERT_FILE",
     "SSL_CERT_DIR",
+    "REQUESTS_CA_BUNDLE",
+    "CURL_CA_BUNDLE",
+    "NODE_EXTRA_CA_CERTS",
     // Windows, where petard-host also runs: what `cmd` and toolchains expect.
     "SYSTEMROOT",
     "WINDIR",
@@ -144,8 +153,24 @@ const ALLOWED: &[&str] = &[
 
 /// Prefixes a sandbox command keeps: locale categories, cargo and rustup (`CARGO_HOME`,
 /// `RUSTUP_HOME`, `CARGO_TERM_COLOR`, ...), rustc (`RUSTFLAGS`, `RUST_BACKTRACE`,
-/// `RUSTC_WRAPPER`, ...), cgo, and npm's config.
-const ALLOWED_PREFIXES: &[&str] = &["LC_", "CARGO_", "RUST", "CGO_", "NPM_CONFIG_"];
+/// `RUSTC_WRAPPER`, ...), cgo, npm's config, compiler caches, git identity and the XDG
+/// base directories. `PIP_INDEX_URL` / `PIP_EXTRA_INDEX_URL` are left out: index URLs
+/// often embed a password.
+const ALLOWED_PREFIXES: &[&str] = &[
+    "LC_",
+    "CARGO_",
+    "RUST",
+    "CGO_",
+    "NPM_CONFIG_",
+    "SCCACHE_",
+    "CCACHE_",
+    "GIT_AUTHOR_",
+    "GIT_COMMITTER_",
+    "XDG_",
+];
+
+/// Suffixes a sandbox command keeps (`ASAN_SYMBOLIZER_PATH`, `LLVM_SYMBOLIZER_PATH`).
+const ALLOWED_SUFFIXES: &[&str] = &["_SYMBOLIZER_PATH"];
 
 /// Secrets the daemons are given by name (compose files, docs).
 const KNOWN_SECRETS: &[&str] = &[
@@ -195,6 +220,9 @@ pub fn is_allowed(name: &str) -> bool {
         || ALLOWED_PREFIXES
             .iter()
             .any(|prefix| upper.starts_with(prefix))
+        || ALLOWED_SUFFIXES
+            .iter()
+            .any(|suffix| upper.ends_with(suffix))
 }
 
 /// `vars` cut down to what a sandbox command gets: allowed and not secret. A name that is
@@ -312,7 +340,15 @@ mod tests {
             ("NPM_CONFIG_CACHE", "/workspace/.npm"),
             ("PIP_CACHE_DIR", "/workspace/.pip"),
             ("CC", "gcc"),
+            ("GIT_AUTHOR_NAME", "A"),
+            ("SSH_AUTH_SOCK", "/tmp/agent.sock"),
+            ("ASAN_SYMBOLIZER_PATH", "/usr/bin/llvm-symbolizer"),
+            ("XDG_CACHE_HOME", "/workspace/.cache"),
+            ("SCCACHE_DIR", "/workspace/.sccache"),
             ("PETARD_HOST_TOKEN", "host-secret"),
+            ("SCCACHE_REDIS_PASSWORD", "redis-secret"),
+            ("PIP_INDEX_URL", "https://u:p@example/simple"),
+            ("GIT_CONFIG_VALUE_0", "Authorization: bearer x"),
             ("PETARD_MODEL_API_KEY", "model-secret"),
             ("OPENAI_API_KEY", "sk-secret"),
             ("GOOGLE_API_KEY", "g-secret"),
@@ -342,11 +378,138 @@ mod tests {
                 "NPM_CONFIG_CACHE",
                 "PIP_CACHE_DIR",
                 "CC",
+                "GIT_AUTHOR_NAME",
+                "SSH_AUTH_SOCK",
+                "ASAN_SYMBOLIZER_PATH",
+                "XDG_CACHE_HOME",
+                "SCCACHE_DIR",
                 "RUST_LOG",
             ]
         );
         assert!(kept
             .iter()
             .all(|(_, v)| !v.to_str().unwrap().contains("secret")));
+    }
+
+    /// #772: `scripts/entrypoint.sh` is PID 1 for the container's life, as the agent's
+    /// uid, and its `/proc/<pid>/environ` is readable by every agent command. Once it has
+    /// started the daemons (which get the secrets), it must hold none.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn entrypoint_hands_secrets_to_the_daemons_and_keeps_none() {
+        use std::os::unix::fs::PermissionsExt;
+        use std::path::Path;
+        use std::time::{Duration, Instant};
+
+        let script = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../scripts/entrypoint.sh");
+        let dir = std::env::temp_dir().join(format!(
+            "petard-entrypoint-{}-{}",
+            env!("CARGO_PKG_NAME"),
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        for name in ["petard-control", "petard-host"] {
+            let fake = dir.join(name);
+            std::fs::write(&fake, "#!/bin/sh\nexec sleep 61\n").unwrap();
+            std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let mut entry = std::process::Command::new("/bin/bash")
+            .arg(&script)
+            .env_clear()
+            .env("PATH", std::env::var_os("PATH").unwrap_or_default())
+            .env("PETARD_BIN_DIR", &dir)
+            .env("PETARD_SANDBOX", "docker")
+            .env("PETARD_HOST_TOKEN", "host-token-772")
+            .env("PETARD_MODEL_API_KEY", "model-key-772")
+            .env("OPENAI_API_KEY", "openai-key-772")
+            .env("GITHUB_TOKEN", "github-token-772")
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        let pid = entry.id();
+        let environ = |pid: u32| {
+            std::fs::read(format!("/proc/{pid}/environ"))
+                .map(|b| String::from_utf8_lossy(&b).replace('\0', "\n"))
+                .unwrap_or_default()
+        };
+        let children = |cmdline: &[u8]| -> Vec<u32> {
+            std::fs::read_dir("/proc")
+                .into_iter()
+                .flatten()
+                .flatten()
+                .filter_map(|e| e.file_name().to_str()?.parse::<u32>().ok())
+                // The fakes run `sleep 61`; the supervisor's own poll is `sleep 1`.
+                .filter(|child| {
+                    std::fs::read(format!("/proc/{child}/cmdline"))
+                        .ok()
+                        .as_deref()
+                        == Some(cmdline)
+                })
+                .filter(|child| {
+                    std::fs::read_to_string(format!("/proc/{child}/stat"))
+                        .ok()
+                        .and_then(|stat| {
+                            let after = stat.rsplit_once(") ")?.1.to_string();
+                            after.split(' ').nth(1)?.parse::<u32>().ok()
+                        })
+                        == Some(pid)
+                })
+                .collect()
+        };
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let (own, daemons) = loop {
+            let daemons = children(b"sleep\x0061\x00");
+            // A poll under way means the supervisor's SIGTERM trap is set.
+            let polling = !children(b"sleep\x001\x00").is_empty();
+            let own = environ(pid);
+            let settled = daemons.len() == 2
+                && polling
+                && own.contains("PETARD_SANDBOX=docker")
+                && !own.contains("-772");
+            if settled || Instant::now() > deadline {
+                break (own, daemons);
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        };
+        let daemon_env: Vec<String> = daemons.iter().map(|&d| environ(d)).collect();
+        let _ = std::process::Command::new("kill")
+            .args(["-TERM", &pid.to_string()])
+            .status();
+        let stop_deadline = Instant::now() + Duration::from_secs(10);
+        let status = loop {
+            if let Some(status) = entry.try_wait().unwrap() {
+                break Some(status);
+            }
+            if Instant::now() > stop_deadline {
+                let _ = entry.kill();
+                break None;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        };
+        for d in &daemons {
+            let _ = std::process::Command::new("kill")
+                .args(["-KILL", &d.to_string()])
+                .status();
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+
+        assert!(
+            !own.contains("-772"),
+            "the entrypoint keeps secrets:\n{own}"
+        );
+        assert!(own.lines().any(|l| l == "PETARD_SANDBOX=docker"), "{own}");
+        assert_eq!(daemons.len(), 2, "both daemons start");
+        for env in &daemon_env {
+            assert!(
+                env.contains("PETARD_HOST_TOKEN=host-token-772")
+                    && env.contains("OPENAI_API_KEY=openai-key-772"),
+                "a daemon did not get the secrets:\n{env}"
+            );
+        }
+        let status = status.expect("the entrypoint stops on SIGTERM");
+        assert!(status.success(), "{status:?}");
     }
 }
