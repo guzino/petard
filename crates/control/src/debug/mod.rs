@@ -21,6 +21,7 @@
 //! - `hwdebug`: debug registers, hardware breakpoints/watchpoints, SIGTRAP causes.
 //! - `hit_log`: hit counts, the hit log and the auto-resume loop.
 //! - `mem_regs`: memory and register reads/writes.
+//! - `maps_query`: `maps` filters and paging.
 //! - `force_return`: popping a frame with a typed return value.
 //! - `unwind`: backtraces and frame locals.
 //! - `symbols_view`: symbol/address lookups, address classes, disassembly.
@@ -66,6 +67,7 @@ mod hwdebug;
 mod ir_sync;
 mod launch;
 mod leftover;
+mod maps_query;
 mod mem_regs;
 mod proc_events;
 mod resume;

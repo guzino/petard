@@ -2687,9 +2687,8 @@ struct ListContinuation {
     list: &'static str,
     /// Field of each list item holding the item's own address.
     item_addr_hex: &'static str,
-    /// Field of each list item holding its bytes as hex (`"48 89 e5"`), which gives the
-    /// item's length, so a page can resume past an item too big to show.
-    item_bytes_hex: &'static str,
+    /// Where each list item ends, so a page can resume past an item too big to show.
+    item_end: ItemEnd,
     /// Hex continuation field, set to the first omitted item's address.
     next_hex: &'static str,
     /// Field saying the host moved (or removed) `next_hex`.
@@ -2698,14 +2697,34 @@ struct ListContinuation {
 
 /// Tools whose continuation field must point at the first item the host dropped, so
 /// paging with it does not skip what the model never saw (#669).
-const LIST_CONTINUATIONS: &[ListContinuation] = &[ListContinuation {
-    tool: "disassemble",
-    list: "instructions",
-    item_addr_hex: "addr_hex",
-    item_bytes_hex: "bytes",
-    next_hex: "next_addr_hex",
-    note: "next_addr_note",
-}];
+const LIST_CONTINUATIONS: &[ListContinuation] = &[
+    ListContinuation {
+        tool: "disassemble",
+        list: "instructions",
+        item_addr_hex: "addr_hex",
+        item_end: ItemEnd::BytesHex("bytes"),
+        next_hex: "next_addr_hex",
+        note: "next_addr_note",
+    },
+    // `maps` pages with `from` (#670): a row ends at its `end_hex`.
+    ListContinuation {
+        tool: "maps",
+        list: "maps",
+        item_addr_hex: "start_hex",
+        item_end: ItemEnd::EndHex("end_hex"),
+        next_hex: "next_addr_hex",
+        note: "next_addr_note",
+    },
+];
+
+/// How a paged list item says where it ends.
+enum ItemEnd {
+    /// Field holding the item's bytes as hex (`"48 89 e5"`): it ends its byte length past
+    /// its address.
+    BytesHex(&'static str),
+    /// Field holding the `0x` hex address just past the item.
+    EndHex(&'static str),
+}
 
 /// `note` when some items were kept and the rest start at `next_hex`.
 const NOTE_TRIMMED: &str = "trimmed for size; continue here";
@@ -2753,13 +2772,20 @@ enum Resume {
 }
 
 impl ListContinuation {
-    /// The address just past `item`: its address plus its byte length. `None` without
-    /// both, with an empty or malformed `bytes`, or on overflow, so a returned address
-    /// is always past `item`.
+    /// The address just past `item`: its address plus its byte length, or its end field.
+    /// `None` without both, with an empty or malformed `bytes` or end, an end not above
+    /// the address, or on overflow, so a returned address is always past `item`.
     fn past(&self, item: &Value) -> Option<String> {
         let hex = item.get(self.item_addr_hex)?.as_str()?;
         let addr = parse_addr_hex(hex)?;
-        let bytes = item.get(self.item_bytes_hex)?.as_str()?;
+        let bytes_field = match self.item_end {
+            ItemEnd::BytesHex(field) => field,
+            ItemEnd::EndHex(field) => {
+                let end = parse_addr_hex(item.get(field)?.as_str()?)?;
+                return (end > addr).then(|| format!("0x{end:x}"));
+            }
+        };
+        let bytes = item.get(bytes_field)?.as_str()?;
         let mut digits = 0u64;
         for c in bytes.chars().filter(|c| !c.is_whitespace()) {
             if !c.is_ascii_hexdigit() {
@@ -4819,6 +4845,148 @@ mod tests {
             out.len() <= 1_500 && out.ends_with(super::TRUNCATED_MARKER),
             "{out}"
         );
+    }
+
+    /// A `maps` row `[start, end)` with `path`, as the control plane writes it.
+    fn map_row(start: u64, end: u64, path: &str) -> serde_json::Value {
+        serde_json::json!({
+            "start": start,
+            "end": end,
+            "start_hex": format!("0x{start:x}"),
+            "end_hex": format!("0x{end:x}"),
+            "perms": "rw-p",
+            "path": path,
+        })
+    }
+
+    /// A `maps` MCP result: the rows of `all` that end past `from`, as `maps {from}` returns
+    /// them, with `total`, and `extra` fields.
+    fn maps_from(
+        all: &[serde_json::Value],
+        from: u64,
+        extra: serde_json::Value,
+    ) -> serde_json::Value {
+        let rows: Vec<_> = all
+            .iter()
+            .filter(|r| r["end"].as_u64().unwrap() > from)
+            .cloned()
+            .collect();
+        let mut body = serde_json::json!({ "maps": rows, "total": all.len() });
+        for (k, v) in extra.as_object().unwrap() {
+            body[k] = v.clone();
+        }
+        serde_json::json!({
+            "content": [{ "type": "text", "text": serde_json::to_string_pretty(&body).unwrap() }],
+            "structuredContent": body,
+            "isError": false,
+        })
+    }
+
+    fn hex_addr(v: &serde_json::Value) -> u64 {
+        super::parse_addr_hex(v.as_str().unwrap()).unwrap()
+    }
+
+    /// #670: a `maps` result over 2000 small regions, trimmed at either cap, pages on with
+    /// `next_addr_hex` passed back as `from`: every row exactly once, in order.
+    #[test]
+    fn trimmed_maps_pages_from_the_first_omitted_row() {
+        let all: Vec<_> = (0..2000u64)
+            .map(|i| {
+                let start = 0x7f00_0000_0000 + i * 0x2000;
+                map_row(start, start + 0x1000, "")
+            })
+            .collect();
+        assert_eq!(super::tool_result_max_chars("maps", false), 4_000);
+        for cap in [
+            super::TOOL_RESULT_MAX_CHARS_MECHANICAL,
+            super::TOOL_RESULT_MAX_CHARS_DIAGNOSE,
+        ] {
+            let (mut from, mut seen, mut pages) = (0u64, Vec::new(), 0);
+            loop {
+                let out = super::truncate_tool_result(
+                    "maps",
+                    &maps_from(&all, from, serde_json::json!({})),
+                    cap,
+                );
+                assert!(out.len() <= cap, "{out}");
+                let page = model_view(&out);
+                assert_eq!(page["total"], 2000, "{out}");
+                let rows = page["maps"].as_array().unwrap();
+                seen.extend(rows.iter().map(|r| r["start"].as_u64().unwrap()));
+                pages += 1;
+                let Some(next) = page.get("next_addr_hex") else {
+                    // The last page lost only the MCP wrapper's duplicate, if anything.
+                    assert_eq!(page["maps_omitted"].as_u64().unwrap_or(0), 0, "{out}");
+                    break;
+                };
+                assert!(!rows.is_empty(), "{out}");
+                assert_eq!(page["next_addr_note"], super::NOTE_TRIMMED, "{out}");
+                assert_eq!(
+                    page["maps_omitted"].as_u64().unwrap() as usize,
+                    all.len() - seen.len(),
+                    "{out}"
+                );
+                from = hex_addr(next);
+            }
+            let want: Vec<u64> = all.iter().map(|r| r["start"].as_u64().unwrap()).collect();
+            assert_eq!(seen, want, "every row exactly once at cap {cap}");
+            assert!(pages > 10, "2000 rows need many pages at cap {cap}");
+        }
+        // Another tool keeps no continuation of its own.
+        let other = model_view(&super::truncate_tool_result(
+            "read_memory",
+            &maps_from(&all, 0, serde_json::json!({})),
+            4_000,
+        ));
+        assert!(other.get("next_addr_hex").is_none(), "{other}");
+    }
+
+    /// #670 with #690: a `maps` row too big for the cap (a long path) is skipped, and the
+    /// continuation points at its end, so paging makes progress.
+    #[test]
+    fn oversized_first_maps_row_pages_past_it() {
+        let all = [
+            map_row(0x1000, 0x3000, &"p".repeat(5_000)),
+            map_row(0x3000, 0x4000, "/lib/a.so"),
+            map_row(0x5000, 0x6000, "[heap]"),
+        ];
+        let out =
+            super::truncate_tool_result("maps", &maps_from(&all, 0, serde_json::json!({})), 4_000);
+        assert!(out.len() <= 4_000);
+        let page = model_view(&out);
+        assert_eq!(page["maps"], serde_json::json!([]), "{page}");
+        assert_eq!(page["maps_omitted"], 3);
+        assert_eq!(page["total"], 3);
+        assert_eq!(page["next_addr_hex"], "0x3000", "{page}");
+        assert_eq!(page["next_addr_note"], super::note_skipped("0x1000"));
+        // From there the rest fit, with no continuation left.
+        let next = maps_from(
+            &all,
+            hex_addr(&page["next_addr_hex"]),
+            serde_json::json!({}),
+        );
+        let page = model_view(&super::truncate_tool_result("maps", &next, 4_000));
+        assert_eq!(page["maps"].as_array().unwrap().len(), 2, "{page}");
+        assert!(page.get("next_addr_hex").is_none(), "{page}");
+
+        // A scalar field over the cap too: cut text says where to resume.
+        let big = maps_from(&all, 0, serde_json::json!({ "note": "n".repeat(5_000) }));
+        let out = super::truncate_tool_result("maps", &big, 1_500);
+        assert!(out.len() <= 1_500, "{out}");
+        assert!(
+            out.ends_with("…(truncated)\nskipped 0x1000, over the size limit\ncontinue at 0x3000"),
+            "{out}"
+        );
+
+        // An end not past the start gives no usable length: no continuation.
+        let bad = [map_row(0x3000, 0x3000, &"p".repeat(5_000))];
+        let page = model_view(&super::truncate_tool_result(
+            "maps",
+            &maps_from(&bad, 0, serde_json::json!({})),
+            4_000,
+        ));
+        assert!(page.get("next_addr_hex").is_none(), "{page}");
+        assert_eq!(page["next_addr_note"], super::NOTE_NONE_FIT_NO_LENGTH);
     }
 
     #[test]
