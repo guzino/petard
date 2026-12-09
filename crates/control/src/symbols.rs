@@ -5342,6 +5342,13 @@ int main() {
             ("A<'\\777'>", "A<(char)-1>"),
             ("A<u8'\\777'>", "A<u8'\\xff'>"),
             ("A<u'\\ud800'>", "A<u'\\ud801'>"),
+            // A cast reads its value in the type's width (#773): never another class's.
+            ("A<(unsigned)-1>", "A<-1>"),
+            ("A<(short)65535>", "A<65535>"),
+            ("Box<Ya<(char16_t)-1>>", "Box<Ya<-1> >"),
+            ("Box<Yc<(char8_t)-1>>", "Box<Yc<-1> >"),
+            ("Box<Yd<(char32_t)-1>>", "Box<Yd<-1> >"),
+            ("A<(double)1>", "A<1>"),
         ] {
             assert_ne!(canonical_type_name(a), canonical_type_name(b), "{a} / {b}");
             assert!(!same_type_spelling(a, b), "{a} / {b}");
@@ -5376,13 +5383,57 @@ int main() {
             ("Box<A<L'\\u0663'> >", "Box<A<1635> >"),
             ("Box<A<L'\\x663'>>", "Box<A<1635> >"),
             ("Box<A<L'\\Uffffffff'> >", "Box<A<-1> >"),
-            // A plain `a` is `'a'`: an ASCII code is one byte, as C++ reads it.
+            // A plain `'\u0061'` is `'a'`: an ASCII code is one byte, as C++ reads it.
             ("A<'\\u0061'>", "A<'a'>"),
             ("A<'\\U00000061'>", "A<(char)97>"),
             ("A<u8'\\u0061'>", "A<u8'a'>"),
+            // A cast reads its value in the type's width and signedness (#773).
+            ("A<(unsigned)-1>", "A<4294967295>"),
+            ("A<(unsigned int)4294967295>", "A<4294967295U>"),
+            ("A<(short)65535>", "A<-1>"),
+            ("A<(unsigned short)-1>", "A<65535>"),
+            ("A<(int)4294967295>", "A<-1>"),
+            ("A<(char16_t)-1>", "A<65535>"),
+            ("A<(char8_t)-1>", "A<255>"),
+            ("A<(char32_t)-1>", "A<4294967295>"),
+            ("A<(wchar_t)4294967295>", "A<-1>"),
+            ("Box<Ya<(char16_t)-1>>", "Box<Ya<65535> >"),
+            ("Box<Ya<u'\\uffff'> >", "Box<Ya<65535> >"),
         ] {
             assert_eq!(canonical_type_name(a), canonical_type_name(b), "{a} / {b}");
         }
+        // Typed, each constant keeps its type, as clang names it (#773); `int` is the
+        // untyped integer's.
+        for (a, typed) in [
+            ("Box<X<L'a'> >", "Box<X<(wchar_t)97>>"),
+            ("Box<X<(wchar_t)97>>", "Box<X<(wchar_t)97>>"),
+            ("Box<X<97> >", "Box<X<97>>"),
+            ("Box<X<(int)97>>", "Box<X<97>>"),
+            ("Box<X<0x61>>", "Box<X<97>>"),
+            ("Box<X<97U> >", "Box<X<(unsigned int)97>>"),
+            ("Box<X<97ul>>", "Box<X<(unsigned long)97>>"),
+            ("Box<Y<(unsigned)-1>>", "Box<Y<(unsigned int)4294967295>>"),
+            ("Box<Y<4294967295U> >", "Box<Y<(unsigned int)4294967295>>"),
+            ("Box<Y<(short)65535>>", "Box<Y<(short)-1>>"),
+            ("Box<Y<L'\\Uffffffff'> >", "Box<Y<(wchar_t)-1>>"),
+            ("Box<Y<u'\\uffff'> >", "Box<Y<(char16_t)65535>>"),
+            ("Box<Y<(char16_t)-1>>", "Box<Y<(char16_t)65535>>"),
+            ("Box<Y<u8'\\xff'> >", "Box<Y<(char8_t)255>>"),
+            ("Box<X<'a'> >", "Box<X<(char)97>>"),
+        ] {
+            assert_eq!(typed_type_name(a), typed, "{a}");
+            assert_eq!(typed_type_name(typed), typed, "{a}");
+        }
+        assert_ne!(
+            typed_type_name("Box<X<L'a'>>"),
+            typed_type_name("Box<X<97>>")
+        );
+        assert_ne!(typed_type_name("Ye<0x61>"), typed_type_name("Ye<L'a'>"));
+        assert_eq!(typed_type_name("Ye<0x61>"), typed_type_name("Ye<97>"));
+        assert_ne!(
+            typed_type_name("Box<X<u'a'>>"),
+            typed_type_name("Box<X<L'a'>>")
+        );
         // A literal Petard does not read keeps its prefix, unspaced.
         assert_eq!(canonical_type_name("A<u8 '\\x100'>"), "A<u8 '\\x100'>");
         assert_eq!(canonical_type_name("A<u8'\\x100'>"), "A<u8'\\x100'>");
@@ -5547,6 +5598,115 @@ int main() { return 0; }
                 got => Some(format!("{asked}: {:?}", got.map(|(r, n, _)| (r, n)))),
             })
             .collect();
+            assert!(wrong.is_empty(), "{tag}: {wrong:?}");
+        }
+    }
+
+    /// Needs g++ (clang++ too when installed). A nested constant template argument
+    /// written with a type keeps it (#773): a cast is read in its type's width
+    /// (`Box<Ya<(char16_t)-1>>` is gcc's `Box<Ya<65535> >`, never its `Box<Ya<-1> >`),
+    /// and clang, which names `Box<Ye<97> >` and `Box<Ye<L'a'> >` apart, has each found
+    /// by its own spelling. Where gcc names two classes alike (`Box<Ye<97> >` for both),
+    /// the request is refused there, never answered with one of them.
+    #[test]
+    fn template_nested_constants_keep_their_type() {
+        let src = "template <auto V> struct Ya { int x; };
+template <> struct Ya<-1> { char b[100]; int x; };
+template <> struct Ya<(char16_t)-1> { char b[300]; int x; };
+template <auto V> struct Yb { int x; };
+template <> struct Yb<-1> { char b[100]; int x; };
+template <> struct Yb<(unsigned)-1> { char b[600]; int x; };
+template <auto V> struct Yc { int x; };
+template <> struct Yc<-1> { char b[100]; int x; };
+template <> struct Yc<(char8_t)-1> { char b[500]; int x; };
+template <auto V> struct Yd { int x; };
+template <> struct Yd<-1> { char b[100]; int x; };
+template <> struct Yd<(char32_t)-1> { char b[400]; int x; };
+template <auto V> struct Ye { int x; };
+template <> struct Ye<97> { char b[100]; int x; };
+template <> struct Ye<L'a'> { char b[600]; int x; };
+template <auto V> struct Yf { int x; };
+template <> struct Yf<1635> { char b[100]; int x; };
+template <> struct Yf<u'\\x663'> { char b[1200]; int x; };
+template <auto V> struct Yg { int x; };
+template <> struct Yg<-1> { char b[100]; int x; };
+template <> struct Yg<(short)-1> { char b[900]; int x; };
+template <auto V> struct Yh { int x; };
+template <> struct Yh<-1> { char b[100]; int x; };
+template <> struct Yh<(wchar_t)-1> { char b[200]; int x; };
+template <wchar_t V> struct W { int x; };
+template <> struct W<L'a'> { char b[200]; int x; };
+template <class T> struct Box { T t; };
+Box<Ya<-1>> a1; Box<Ya<(char16_t)-1>> a2; Box<Yb<-1>> b1; Box<Yb<(unsigned)-1>> b2;
+Box<Yc<-1>> c1; Box<Yc<(char8_t)-1>> c2; Box<Yd<-1>> d1; Box<Yd<(char32_t)-1>> d2;
+Box<Ye<97>> e1; Box<Ye<L'a'>> e2; Box<Yf<1635>> f1; Box<Yf<u'\\x663'>> f2;
+Box<Yg<-1>> g1; Box<Yg<(short)-1>> g2; Box<Yh<-1>> h1; Box<Yh<(wchar_t)-1>> h2;
+Box<W<L'a'>> w1; Ya<(char16_t)-1> ta; Yg<(short)-1> tg;
+int main() { return 0; }
+";
+        // (request, size, whether gcc's names tell it apart).
+        let asked: &[(&str, u64, bool)] = &[
+            ("Box<Ya<-1>>", 104, true),
+            ("Box<Ya<(char16_t)-1>>", 304, true),
+            ("Box<Ya<(char16_t)65535>>", 304, true),
+            ("Box<Ya<u'\\uffff'>>", 304, true),
+            ("Box<Ya<u'\\uffff'> >", 304, true),
+            ("Box<Yb<-1>>", 104, true),
+            ("Box<Yb<(unsigned)-1>>", 604, true),
+            ("Box<Yb<(unsigned int)4294967295>>", 604, true),
+            ("Box<Yb<4294967295u>>", 604, true),
+            ("Box<Yc<-1>>", 104, true),
+            ("Box<Yc<(char8_t)-1>>", 504, true),
+            ("Box<Yc<(char8_t)255>>", 504, true),
+            ("Box<Yc<u8'\\xff'>>", 504, true),
+            ("Box<Yd<-1>>", 104, true),
+            ("Box<Yd<(char32_t)-1>>", 404, true),
+            ("Box<Yd<(char32_t)4294967295>>", 404, true),
+            ("Box<Yd<U'\\Uffffffff'>>", 404, true),
+            ("Box<Ye<97>>", 104, false),
+            ("Box<Ye<(int)97>>", 104, false),
+            ("Box<Ye<L'a'>>", 604, false),
+            ("Box<Ye<L'\\x61'>>", 604, false),
+            ("Box<Ye<(wchar_t)97>>", 604, false),
+            ("Box<Ye<0x61>>", 104, false),
+            ("Ye<0x61>", 104, false),
+            ("Box<Yf<1635>>", 104, false),
+            ("Box<Yf<u'\\x663'>>", 1204, false),
+            ("Box<Yf<u'\\u0663'>>", 1204, false),
+            ("Box<Yf<(char16_t)1635>>", 1204, false),
+            ("Box<Yg<-1>>", 104, false),
+            ("Box<Yg<(short)-1>>", 904, false),
+            ("Box<Yg<(short)65535>>", 904, false),
+            ("Box<Yh<-1>>", 104, false),
+            ("Box<Yh<(wchar_t)-1>>", 204, false),
+            ("Box<Yh<L'\\Uffffffff'>>", 204, false),
+            ("Box<Yh<(wchar_t)4294967295>>", 204, false),
+            ("Box<W<L'a'>>", 204, true),
+            ("Box<W<97>>", 204, true),
+            ("Ya<(char16_t)-1>", 304, true),
+            ("Ya<u'\\uffff'>", 304, true),
+            ("Yg<(short)65535>", 904, true),
+        ];
+        for (cc, flags) in cxx_runs(&[&["-gdwarf-4"], &["-gdwarf-5"]]) {
+            let tag = format!("{cc}{}", flags.join(""));
+            let dir = crate::review::test_support::scratch(&format!("773-typed-{tag}"));
+            fs::write(dir.join("y.cpp"), src).unwrap();
+            let mut args = vec!["-std=c++20", "-O0", "-g"];
+            args.extend(flags);
+            args.extend(["y.cpp", "-o", "y"]);
+            compile(&dir, cc, &args);
+            let path = dir.join("y");
+            let path = path.to_str().unwrap();
+            let wrong: Vec<_> = asked
+                .iter()
+                .filter_map(|&(asked, size, gcc_apart)| {
+                    match (type_layout(path, asked, 0), cc == "g++" && !gcc_apart) {
+                        (Ok((_, Some(n), _)), _) if n == size => None,
+                        (Err(e), true) if e.to_string().contains("different types") => None,
+                        (got, _) => Some(format!("{asked}: {:?}", got.map(|(r, n, _)| (r, n)))),
+                    }
+                })
+                .collect();
             assert!(wrong.is_empty(), "{tag}: {wrong:?}");
         }
     }
@@ -7247,6 +7407,7 @@ fn find_type_layout<'a>(
     let last = last_component(asked);
     let templated = asked.contains('<');
     let canonical = canonical_if_template(asked);
+    let typed_asked = typed_type_name(asked);
     let request = template_split(asked).map(|(head, args)| {
         let args: Vec<TemplateArg> = args.into_iter().map(name_arg).collect();
         (head, args)
@@ -7260,6 +7421,7 @@ fn find_type_layout<'a>(
         seq: usize,
         exact: bool,
         canonical: bool,
+        typed: bool,
         identity: (ClassShape, Option<Vec<Option<Literal>>>),
         name: String,
         size: String,
@@ -7270,7 +7432,7 @@ fn find_type_layout<'a>(
     // Whether a name with given template parameters answers the request, and as what it
     // reads, worked out once per name: the same class defined in many units repeats it.
     type Spelled = (String, String, Option<Vec<Option<Literal>>>);
-    let mut read: HashMap<Spelled, Option<(bool, String)>> = HashMap::new();
+    let mut read: HashMap<Spelled, Option<(bool, bool, String)>> = HashMap::new();
     for_each_named_definition(
         dwarf,
         &head,
@@ -7288,6 +7450,9 @@ fn find_type_layout<'a>(
                 let args = template_split(spelled)
                     .map(|(head, args)| (head, die_args(&args, lits.as_deref())));
                 let alike = templated && canonical_type_name(spelled) == canonical;
+                // Alike with the constants' types kept too (#773): clang's
+                // `Box<X<L'a'> >` for `Box<X<L'a'>>`, not its `Box<X<97> >`.
+                let typed = alike && typed_type_name(spelled) == typed_asked;
                 let matches = exact
                     || match (&request, &args) {
                         (Some(req), Some(cand)) => asks_for(req, cand),
@@ -7301,9 +7466,9 @@ fn find_type_layout<'a>(
                     }
                     None => full.to_string(),
                 };
-                matches.then_some((alike, shown))
+                matches.then_some((alike, typed, shown))
             });
-            let Some((alike, shown)) = reading.clone() else {
+            let Some((alike, typed, shown)) = reading.clone() else {
                 return true;
             };
             let size = die
@@ -7317,6 +7482,7 @@ fn find_type_layout<'a>(
                 seq,
                 exact,
                 canonical: alike,
+                typed,
                 identity: (class_shape(dwarf, u, &die), lits),
                 name: shown,
                 size,
@@ -7325,9 +7491,12 @@ fn find_type_layout<'a>(
             true
         },
     )?;
-    // The name as the DWARF spells it first, then as it reads alike, then any match.
+    // The name as the DWARF spells it first, then as it reads with its constants'
+    // types, then as it reads alike, then any match.
     let tier: Vec<&Candidate> = if found.iter().any(|c| c.exact) {
         found.iter().filter(|c| c.exact).collect()
+    } else if found.iter().any(|c| c.typed) {
+        found.iter().filter(|c| c.typed).collect()
     } else if found.iter().any(|c| c.canonical) {
         found.iter().filter(|c| c.canonical).collect()
     } else {
@@ -9291,6 +9460,16 @@ fn literal_arg(raw: &str) -> Option<Literal> {
     }
     let value: i128 = integer_literal(digits)?.parse().ok()?;
     let value = if negative { -value } else { value };
+    Some(Literal {
+        ty: cast.or(suffix_type(digits).map(str::to_string)),
+        value,
+        bits: None,
+    })
+}
+
+/// The type an integer literal's suffix gives it (`97u` is `unsigned int`, `97l`
+/// `long`, `97ULL` `unsigned long long`); `None` without one.
+fn suffix_type(digits: &str) -> Option<&'static str> {
     let suffix: String = digits
         .chars()
         .rev()
@@ -9298,19 +9477,14 @@ fn literal_arg(raw: &str) -> Option<Literal> {
         .map(|c| c.to_ascii_lowercase())
         .collect();
     let longs = suffix.matches('l').count();
-    let suffixed = match (suffix.contains('u'), longs) {
+    match (suffix.contains('u'), longs) {
         (false, 0) => None,
         (true, 0) => Some("unsigned int"),
         (true, 1) => Some("unsigned long"),
         (true, _) => Some("unsigned long long"),
         (false, 1) => Some("long"),
         (false, _) => Some("long long"),
-    };
-    Some(Literal {
-        ty: cast.or(suffixed.map(str::to_string)),
-        value,
-        bits: None,
-    })
+    }
 }
 
 /// A template argument as a name spells it.
@@ -9690,7 +9864,8 @@ fn canonical_if_template(name: &str) -> String {
 /// `long`; `long unsigned int` and `unsigned long` are `unsigned long`; `unsigned` is
 /// `unsigned int`; `short int` is `short`; `signed char` stays apart from `char`); an
 /// integer literal is decimal without suffix (`7U`, `0x7` and `7` are `7`), and so is a
-/// cast of one to an integer type (`(unsigned int)7`); a character literal, or a cast
+/// cast of one to an integer type, read in its width (`(unsigned int)7` is `7`,
+/// `(unsigned)-1` `4294967295`); a wide character literal is its integer too; a character literal, or a cast
 /// of an integer to `char`, is a character spelled by its code, which stays apart from
 /// the integer (`'a'`, `'\x61'` and `(char)97` are `(char)97`, not `97`; gcc's
 /// `'\37777777777'`, `'\377'` and `(char)-1` are `(char)255`); `const` /
@@ -9701,6 +9876,43 @@ fn canonical_if_template(name: &str) -> String {
 /// two classes of a `template <auto V>` (`A<7>`, `A<7U>`) read alike; lookups then
 /// refuse rather than pick one.
 pub fn canonical_type_name(name: &str) -> String {
+    canonical_spelling(name, false)
+}
+
+/// [`canonical_type_name`] keeping the type of each integer or character constant
+/// (#773): a cast to an integer type other than `int`, an integer suffix and a wide
+/// character literal are spelled as a cast of the value read in that type's width
+/// (`(unsigned int)4294967295` for `(unsigned)-1` and clang's `4294967295U`,
+/// `(wchar_t)97` for `L'a'`, `(short)-1` for `(short)65535`). clang names classes this
+/// way, so it tells apart the nested arguments it names apart (`Box<X<L'a'> >` and
+/// `Box<X<97> >`), which [`canonical_type_name`], reading as gcc names them, does not.
+fn typed_type_name(name: &str) -> String {
+    canonical_spelling(name, true)
+}
+
+/// The width in bits and signedness of a builtin integer type in [`canonical_type_name`]
+/// spelling, with the wide character types (x86-64: a signed 32-bit `wchar_t`); `None`
+/// for any other type.
+fn integer_width(ty: &str) -> Option<(u32, bool)> {
+    Some(match ty {
+        "short" => (16, true),
+        "unsigned short" => (16, false),
+        "int" => (32, true),
+        "unsigned int" => (32, false),
+        "long" | "long long" => (64, true),
+        "unsigned long" | "unsigned long long" => (64, false),
+        "__int128" => (128, true),
+        "unsigned __int128" => (128, false),
+        "wchar_t" => (32, true),
+        "char8_t" => (8, false),
+        "char16_t" => (16, false),
+        "char32_t" => (32, false),
+        _ => return None,
+    })
+}
+
+/// [`canonical_type_name`], or with `typed` [`typed_type_name`].
+fn canonical_spelling(name: &str, typed: bool) -> String {
     #[derive(Clone, PartialEq)]
     enum Tok {
         Word(String),
@@ -9747,7 +9959,17 @@ pub fn canonical_type_name(name: &str) -> String {
                 i += 1;
             }
             let raw: String = chars[start..i].iter().collect();
-            toks.push(Tok::Num(integer_literal(&raw).unwrap_or(raw)));
+            // Typed, a suffix is the literal's type: `97U` is `(unsigned int)97`.
+            let suffixed = suffix_type(&raw).filter(|_| typed);
+            match (suffixed, integer_literal(&raw)) {
+                (Some(ty), Some(value)) => {
+                    toks.push(Tok::Punct("(".into()));
+                    toks.extend(ty.split(' ').map(|w| Tok::Word(w.into())));
+                    toks.push(Tok::Punct(")".into()));
+                    toks.push(Tok::Num(value));
+                }
+                (_, value) => toks.push(Tok::Num(value.unwrap_or(raw))),
+            }
         } else if c == '\'' {
             // A character literal, up to its closing quote.
             let start = i;
@@ -9774,16 +9996,26 @@ pub fn canonical_type_name(name: &str) -> String {
             if !prefix.is_empty() {
                 toks.pop();
             }
+            let wide = match prefix.as_str() {
+                "L" => "wchar_t",
+                "u" => "char16_t",
+                "U" => "char32_t",
+                _ => "char8_t",
+            };
             match (char_literal(&raw, char_max(&prefix)), prefix.as_str()) {
                 (Some(code), "") => toks.extend(char_tokens(code)),
-                // A wide character is the integer of its code, as gcc names it
-                // (`A<1635>` for `A<L'\x663'>`, where clang writes `A<L'٣'>`), a
-                // `wchar_t` a signed 32-bit one (`L'\Uffffffff'` is `-1`).
-                (Some(code), wide) => {
-                    let value = match wide {
-                        "L" => i64::from(code as i32),
-                        _ => i64::from(code),
-                    };
+                // A wide character is the integer of its code read in its type, as gcc
+                // names it (`A<1635>` for `A<L'\x663'>`, where clang writes
+                // `A<L'٣'>`; a `wchar_t` is signed, so `L'\Uffffffff'` is `-1`),
+                // typed a cast of that to its type (`(wchar_t)-1`).
+                (Some(code), _) => {
+                    if typed {
+                        toks.push(Tok::Punct("(".into()));
+                        toks.push(Tok::Word(wide.into()));
+                        toks.push(Tok::Punct(")".into()));
+                    }
+                    let (bits, signed) = integer_width(wide).unwrap_or((32, false));
+                    let value = wrap_to(i128::from(code), bits, signed);
                     if value < 0 {
                         toks.push(Tok::Punct("-".into()));
                     }
@@ -9858,12 +10090,15 @@ pub fn canonical_type_name(name: &str) -> String {
         k += run;
     }
     let toks = out;
-    // A builtin cast of an integer literal template argument: the literal (`(unsigned
-    // int)7` is `7`), or for `char` the character (`(char)97` is `'a'`, spelled `(char)97`),
-    // which stays apart from the integer `97` (`A<'a'>` and `A<97>` are two classes of
-    // `template <auto V>`). Casts to `signed char`, `unsigned char` and `bool` stay. A
-    // wide character type's cast is an integer type's (`(wchar_t)511` is `511`), as its
-    // literals are.
+    // A builtin cast of an integer literal template argument: the literal read in the
+    // type's width and signedness, as C++ converts it (`(unsigned int)7` is `7`,
+    // `(unsigned)-1` `4294967295`, `(short)65535` `-1`, #773), typed a cast to the type
+    // of that (`(short)-1`, but `(int)7` is `7`), or for `char` the character
+    // (`(char)97` is `'a'`, spelled `(char)97`), which stays apart from the integer `97`
+    // (`A<'a'>` and `A<97>` are two classes of `template <auto V>`). A wide character
+    // type's cast is an integer type's (`(wchar_t)511` is `511`), as its literals are.
+    // Casts to `signed char`, `unsigned char` and `bool` stay, and so does a cast to a
+    // type of no known width (`(double)1`) or of a value Petard cannot read.
     let builtin = |t: &Tok| match t {
         Tok::Word(w) => w.split(' ').all(|p| BUILTIN.contains(&p)),
         _ => false,
@@ -9909,9 +10144,25 @@ pub fn canonical_type_name(name: &str) -> String {
                     }
                 }
                 (Some(n), _) => {
-                    out.extend(toks[k + 3..k + 3 + n].iter().cloned());
-                    k += 3 + n;
-                    continue;
+                    let digits: String = toks[k + 3..k + 3 + n]
+                        .iter()
+                        .map(|t| match t {
+                            Tok::Num(d) | Tok::Punct(d) | Tok::Word(d) => d.as_str(),
+                        })
+                        .collect();
+                    let read = integer_width(ty).zip(digits.parse::<i128>().ok());
+                    if let Some(((bits, signed), v)) = read {
+                        let value = wrap_to(v, bits, signed);
+                        if typed && ty != "int" {
+                            out.extend(toks[k..k + 3].iter().cloned());
+                        }
+                        if value < 0 {
+                            out.push(Tok::Punct("-".into()));
+                        }
+                        out.push(Tok::Num(value.unsigned_abs().to_string()));
+                        k += 3 + n;
+                        continue;
+                    }
                 }
             }
         }
