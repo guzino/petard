@@ -1198,10 +1198,10 @@ pub fn post_add_constraint_async(
                 "kind": kind,
                 "text": text,
             });
-            let outcome = match ureq::post(&surface(CONSTRAINTS_PATH))
-                .timeout(Duration::from_millis(2000))
-                .send_json(body)
-            {
+            let outcome = match crate::human_key::send_json(
+                ureq::post(&surface(CONSTRAINTS_PATH)).timeout(Duration::from_millis(2000)),
+                &body,
+            ) {
                 Ok(_) => ReviewMutationOutcome::ToastOk("Constraint applied to IR & agent".into()),
                 Err(ureq::Error::Status(code, _)) => {
                     ReviewMutationOutcome::ToastErr(format!("Add constraint failed (HTTP {code})"))

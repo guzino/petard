@@ -57,22 +57,21 @@ impl HostRoutes {
         }
     }
 
-    #[cfg(test)]
+    /// The desktop app's public key (`PETARD_HUMAN_PUBKEY`). `main` passes it explicitly,
+    /// next to the host token, so it does not depend on how the token is read.
     pub fn with_human_key(mut self, pubkey_hex: Option<&str>) -> Self {
         self.human = human_sig::Verifier::new(pubkey_hex);
+        if let Some(reason) = self.human.unconfigured_reason() {
+            tracing::warn!(
+                "{} {reason}: approve, reject, constraint add/retire, snapshot restore and review feedback refuse every request",
+                human_sig::PUBKEY_ENV
+            );
+        }
         self
     }
 
     pub fn from_env(gate: Arc<InterruptGate>) -> Self {
-        let mut routes = Self::new(gate, std::env::var("PETARD_HOST_TOKEN").ok());
-        routes.human = human_sig::Verifier::from_env();
-        if let Some(reason) = routes.human.unconfigured_reason() {
-            tracing::warn!(
-                "{} {reason}: approve, reject, constraint retirement and snapshot restore refuse every request",
-                human_sig::PUBKEY_ENV
-            );
-        }
-        routes
+        Self::new(gate, std::env::var("PETARD_HOST_TOKEN").ok())
     }
 
     /// The desktop app's public key (hex) when one is configured, for `/health`.
@@ -91,6 +90,8 @@ impl HostRoutes {
                         | "/api/review/force-approve"
                         | "/api/review/reject"
                         | "/api/review/revisions/last"
+                        // Records the constraint as human-authored.
+                        | "/api/constraints"
                 ) || (path.starts_with("/api/snapshots/") && path.ends_with("/restore"))
             }
             "DELETE" => path.starts_with("/api/constraints/"),

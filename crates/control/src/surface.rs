@@ -446,13 +446,21 @@ async fn handle_conn(
     }
     if is_review_api(path) {
         let if_none_match = header_value(&req, "if-none-match");
-        let reply = review_api(
+        // Approve and reject pass the app's signed request on to petard-host, which only
+        // acts on review feedback a person signed (#778).
+        let evidence = HumanEvidence {
+            method: method.to_string(),
+            target: crate::human_sig::path_and_query(path, query),
+            headers: human_sig_headers(&head_str),
+        };
+        let reply = review_api_signed(
             method_of(&req),
             path,
             query,
             &body_of(&raw),
             if_none_match,
             &state,
+            Some(&evidence),
         )
         .await;
         return write_http(&mut stream, reply.status, reply.content_type, &reply.body).await;
@@ -732,6 +740,7 @@ fn constraints_body(app: &AppState, project_override: Option<&str>) -> Value {
 
 /// Singular `/api/review*`, `/api/constraints*`, `/api/snapshots*`. Approve, reject,
 /// constraint retirement, and workspace restore exist only here, never as MCP tools.
+#[cfg(test)]
 async fn review_api(
     method: &str,
     path: &str,
@@ -740,6 +749,32 @@ async fn review_api(
     if_none_match: Option<String>,
     state: &Arc<Mutex<AppState>>,
 ) -> Reply {
+    review_api_signed(method, path, query, body, if_none_match, state, None).await
+}
+
+/// The signed request and its exact body, when the route was reached over HTTP.
+type Signed<'a> = Option<(&'a HumanEvidence, &'a [u8])>;
+
+/// The desktop app's signed request behind an approve or reject, already verified here.
+/// petard-host checks the same signature again before it acts on the review feedback, so
+/// a forged `POST /review/feedback` from the sandbox is refused there (#778).
+#[derive(Debug, Clone, Default)]
+struct HumanEvidence {
+    method: String,
+    target: String,
+    headers: Vec<(&'static str, String)>,
+}
+
+async fn review_api_signed(
+    method: &str,
+    path: &str,
+    query: &str,
+    body: &[u8],
+    if_none_match: Option<String>,
+    state: &Arc<Mutex<AppState>>,
+    evidence: Option<&HumanEvidence>,
+) -> Reply {
+    let signed = evidence.map(|e| (e, body));
     let params = parse_query(query);
     let routed = match (method, path) {
         ("GET", "/api/review") => get_view(&params, if_none_match, state).await,
@@ -747,10 +782,10 @@ async fn review_api(
         ("GET", "/api/review/patch") => get_patch(&params, state).await,
         ("POST", "/api/review/session") => post_session(body, state).await,
         ("POST", "/api/review/touch") => post_touch(body, state).await,
-        ("POST", "/api/review/approve") => post_approve(body, state).await,
-        ("POST", "/api/review/force-approve") => post_force_approve(body, state).await,
+        ("POST", "/api/review/approve") => post_approve(body, state, signed).await,
+        ("POST", "/api/review/force-approve") => post_force_approve(body, state, signed).await,
         ("POST", "/api/review/revisions/last") => post_delete_last_revision(state).await,
-        ("POST", "/api/review/reject") => post_reject(body, state).await,
+        ("POST", "/api/review/reject") => post_reject(body, state, signed).await,
         ("GET", "/api/constraints") => {
             let project_override = params.get("project_id").cloned();
             with_app(state, move |app| {
@@ -910,7 +945,7 @@ fn schedule_live_refresh(state: Arc<Mutex<AppState>>, generation: u64) {
     });
 }
 
-async fn post_approve(body: &[u8], state: &Arc<Mutex<AppState>>) -> Routed {
+async fn post_approve(body: &[u8], state: &Arc<Mutex<AppState>>, signed: Signed<'_>) -> Routed {
     let req: ApproveReq = parse_body(body)?;
     let revision = req.revision;
     let (feedback, snapshot) = with_app(state, move |app| {
@@ -933,7 +968,7 @@ async fn post_approve(body: &[u8], state: &Arc<Mutex<AppState>>) -> Routed {
         Ok::<_, Reply>((feedback, snapshot))
     })
     .await??;
-    let host_feedback = forward_feedback(&host_base(), &feedback).await;
+    let host_feedback = forward_feedback(&host_base(), &feedback, signed).await;
     Ok(Reply::ok(json!({
         "ok": true,
         "revision": revision,
@@ -944,7 +979,11 @@ async fn post_approve(body: &[u8], state: &Arc<Mutex<AppState>>) -> Routed {
     })))
 }
 
-async fn post_force_approve(body: &[u8], state: &Arc<Mutex<AppState>>) -> Routed {
+async fn post_force_approve(
+    body: &[u8],
+    state: &Arc<Mutex<AppState>>,
+    signed: Signed<'_>,
+) -> Routed {
     let req: ForceApproveReq = parse_body(body)?;
     let feedback = with_app(state, move |app| {
         let ir = app.session.ir.clone();
@@ -961,7 +1000,7 @@ async fn post_force_approve(body: &[u8], state: &Arc<Mutex<AppState>>) -> Routed
     .await??;
     let revision = feedback["revision"].clone();
     let overrides = feedback["overrides"].clone();
-    let host_feedback = forward_feedback(&host_base(), &feedback).await;
+    let host_feedback = forward_feedback(&host_base(), &feedback, signed).await;
     Ok(Reply::ok(json!({
         "ok": true,
         "revision": revision,
@@ -983,7 +1022,7 @@ async fn post_delete_last_revision(state: &Arc<Mutex<AppState>>) -> Routed {
     Ok(Reply::ok(out))
 }
 
-async fn post_reject(body: &[u8], state: &Arc<Mutex<AppState>>) -> Routed {
+async fn post_reject(body: &[u8], state: &Arc<Mutex<AppState>>, signed: Signed<'_>) -> Routed {
     let req: RejectReq = parse_body(body)?;
     if let Some(c) = &req.constraint {
         c.validated()?;
@@ -1004,7 +1043,7 @@ async fn post_reject(body: &[u8], state: &Arc<Mutex<AppState>>) -> Routed {
         Ok::<_, Reply>(feedback)
     })
     .await??;
-    let host_feedback = forward_feedback(&host_base(), &feedback).await;
+    let host_feedback = forward_feedback(&host_base(), &feedback, signed).await;
     Ok(Reply::ok(json!({
         "ok": true,
         "revision": revision,
@@ -1112,14 +1151,29 @@ async fn restore_snapshot(id: String, state: &Arc<Mutex<AppState>>) -> Routed {
 
 /// Best effort: the human decision is already recorded, so an absent host (404 before
 /// the feedback endpoint ships, or connection refused) is reported, never an error.
-async fn forward_feedback(base: &str, payload: &Value) -> Value {
+///
+/// The feedback carries the person's signed request (`human_request` plus the signature
+/// headers); petard-host verifies it and that the decision and revision match it.
+async fn forward_feedback(base: &str, payload: &Value, signed: Signed<'_>) -> Value {
     let Some(addr) = host_addr(base) else {
         return json!({ "delivered": false, "error": format!("invalid PETARD_HOST_URL: {base}") });
+    };
+    let mut payload = payload.clone();
+    let headers: &[(&str, String)] = match signed {
+        Some((evidence, body)) => {
+            payload["human_request"] = json!({
+                "method": evidence.method,
+                "target": evidence.target,
+                "body": String::from_utf8_lossy(body),
+            });
+            &evidence.headers
+        }
+        None => &[],
     };
     let body = payload.to_string();
     let sent = tokio::time::timeout(
         FEEDBACK_TIMEOUT,
-        forward_http(&addr, "POST", "/review/feedback", body.as_bytes(), &[]),
+        forward_http(&addr, "POST", "/review/feedback", body.as_bytes(), headers),
     )
     .await;
     match sent {
@@ -1726,7 +1780,7 @@ mod tests {
     #[tokio::test]
     async fn feedback_forward_tolerates_missing_endpoint() {
         let (base, host) = fake_host(404).await;
-        let out = forward_feedback(&base, &feedback()).await;
+        let out = forward_feedback(&base, &feedback(), None).await;
         assert_eq!(out, json!({ "delivered": false, "status": 404 }));
         let req = host.await.unwrap();
         assert!(req.starts_with("POST /review/feedback HTTP/1.1"));
@@ -1734,10 +1788,43 @@ mod tests {
         assert_eq!(body, feedback());
     }
 
+    /// petard-host acts on review feedback only with the person's signed request (#778), so
+    /// control forwards that request and its signature headers with the feedback.
+    #[tokio::test]
+    async fn feedback_forward_carries_the_signed_decision() {
+        let (base, host) = fake_host(200).await;
+        let evidence = HumanEvidence {
+            method: "POST".into(),
+            target: "/api/review/reject".into(),
+            headers: vec![
+                (crate::human_sig::SIG_HEADER, "ab12".to_string()),
+                (crate::human_sig::TS_HEADER, "1700000000".to_string()),
+                (crate::human_sig::NONCE_HEADER, "0f0f".to_string()),
+            ],
+        };
+        let signed_body = br#"{"revision":2,"reason":"guard"}"#;
+        let out = forward_feedback(&base, &feedback(), Some((&evidence, signed_body))).await;
+        assert_eq!(out["delivered"], true);
+        let req = host.await.unwrap();
+        for line in [
+            "x-petard-human-sig: ab12\r\n",
+            "x-petard-human-ts: 1700000000\r\n",
+            "x-petard-human-nonce: 0f0f\r\n",
+        ] {
+            assert!(req.contains(line), "{line:?} missing from {req}");
+        }
+        let body: Value = serde_json::from_slice(&body_of(req.as_bytes())).unwrap();
+        assert_eq!(
+            body["human_request"],
+            json!({ "method": "POST", "target": "/api/review/reject", "body": r#"{"revision":2,"reason":"guard"}"# })
+        );
+        assert_eq!(body["decision"], "reject");
+    }
+
     #[tokio::test]
     async fn feedback_forward_reports_delivery() {
         let (base, host) = fake_host(200).await;
-        let out = forward_feedback(&base, &feedback()).await;
+        let out = forward_feedback(&base, &feedback(), None).await;
         assert_eq!(out, json!({ "delivered": true, "status": 200 }));
         host.await.unwrap();
     }
@@ -1751,14 +1838,14 @@ mod tests {
         let reserved = tokio::net::TcpSocket::new_v4().unwrap();
         reserved.bind("127.0.0.1:0".parse().unwrap()).unwrap();
         let base = format!("http://{}", reserved.local_addr().unwrap());
-        let out = forward_feedback(&base, &feedback()).await;
+        let out = forward_feedback(&base, &feedback(), None).await;
         assert_eq!(out["delivered"], false);
         assert!(out["error"]
             .as_str()
             .unwrap()
             .contains("connect petard-host"));
 
-        let out = forward_feedback("https://nope", &feedback()).await;
+        let out = forward_feedback("https://nope", &feedback(), None).await;
         assert_eq!(out["delivered"], false);
     }
 

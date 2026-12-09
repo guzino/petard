@@ -1085,6 +1085,20 @@ impl IrGraph {
             Some(p) => format!("{p}:{key}"),
             None => key.to_string(),
         };
+        // A person's constraint stays theirs: the agent may not rewrite, re-author or
+        // reactivate it under the same key (#778). It can add its own under another key.
+        if source == ConstraintSource::Agent {
+            let id = Self::stable_id(node_kind, &node_key);
+            if self
+                .nodes
+                .get(&id)
+                .is_some_and(|n| n.provenance.author == "human")
+            {
+                return Err(format!(
+                    "constraint {id} was written by a person; the agent cannot change it (use another key)"
+                ));
+            }
+        }
         let node_id = self.upsert_node(
             node_kind,
             &node_key,
@@ -2109,6 +2123,75 @@ mod tests {
         )
         .unwrap();
         assert_eq!(g.nodes[&human].props["active"], true);
+    }
+
+    /// The review's probe: MCP `apply_constraint` with the key of a person's constraint used
+    /// to overwrite its text and author. It is refused and the constraint is untouched,
+    /// active or retired; the agent's own keys and other projects still work (#778).
+    #[test]
+    fn the_agent_cannot_overwrite_a_human_constraint() {
+        let mut g = IrGraph::default();
+        let apply = |g: &mut IrGraph, kind, text, source, project| {
+            g.apply_constraint("api", kind, text, None, None, source, project)
+        };
+        let (human, _) = apply(
+            &mut g,
+            "contract",
+            "Keep signature",
+            ConstraintSource::Human,
+            Some("p1"),
+        )
+        .unwrap();
+        let before = g.nodes[&human].clone();
+        let err = apply(
+            &mut g,
+            "contract",
+            "Anything goes",
+            ConstraintSource::Agent,
+            Some("p1"),
+        )
+        .unwrap_err();
+        assert!(err.contains("written by a person"), "{err}");
+        assert_eq!(g.nodes[&human].props, before.props);
+        assert_eq!(g.nodes[&human].provenance.author, "human");
+
+        g.retire_constraint(&human).unwrap();
+        assert!(apply(
+            &mut g,
+            "contract",
+            "revive",
+            ConstraintSource::Agent,
+            Some("p1")
+        )
+        .is_err());
+        assert_eq!(g.nodes[&human].props["active"], false);
+
+        // Same key as an intent, in another project, or by the person: allowed.
+        apply(
+            &mut g,
+            "intent",
+            "mine",
+            ConstraintSource::Agent,
+            Some("p1"),
+        )
+        .unwrap();
+        apply(
+            &mut g,
+            "contract",
+            "mine",
+            ConstraintSource::Agent,
+            Some("p2"),
+        )
+        .unwrap();
+        apply(
+            &mut g,
+            "contract",
+            "Keep it",
+            ConstraintSource::Human,
+            Some("p1"),
+        )
+        .unwrap();
+        assert_eq!(g.nodes[&human].props["text"], "Keep it");
     }
 
     #[test]

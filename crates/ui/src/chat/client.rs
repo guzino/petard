@@ -819,10 +819,12 @@ fn post_once(
 ) -> Result<(u16, Value), String> {
     let url = post_target(endpoints::current().candidates(path_surface, path_host))
         .ok_or_else(|| "no endpoint configured".to_string())?;
+    // Signed: some of these (`/chat/clear`) are human-only, and a signature costs a route
+    // that is not nothing.
     let req = ureq::post(&url).timeout(POST_TIMEOUT);
     let result = match body {
-        Some(v) => req.send_json(v),
-        None => req.call(),
+        Some(v) => crate::human_key::send_json(req, &v),
+        None => crate::human_key::call(req),
     };
     match result {
         Ok(resp) => {
@@ -1039,7 +1041,7 @@ pub fn delete_project_blocking(project_id: &str) -> Result<(), String> {
     let path = format!("/projects/{}", percent_encode(project_id));
     let url = post_target(endpoints::current().candidates(&format!("/api{path}"), &path))
         .ok_or_else(|| "no endpoint configured".to_string())?;
-    match ureq::delete(&url).timeout(POST_TIMEOUT).call() {
+    match crate::human_key::call(ureq::delete(&url).timeout(POST_TIMEOUT)) {
         Ok(resp) => {
             let code = resp.status();
             project_edit_result(code, &resp.into_json().unwrap_or(Value::Null))

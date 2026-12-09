@@ -188,7 +188,7 @@ pub fn send_json(
     let sent = signed(req, &bytes)
         .set("Content-Type", "application/json")
         .send_bytes(&bytes);
-    bytes.iter_mut().for_each(|b| *b = 0);
+    zeroize::Zeroize::zeroize(&mut bytes);
     sent
 }
 

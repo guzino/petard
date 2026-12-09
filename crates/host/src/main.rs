@@ -3141,7 +3141,20 @@ fn github_install_route(path: &str) -> bool {
 /// - GitHub session and installation hand-off (any method but `GET`);
 /// - starting or stopping an external MCP server: `POST /facts/mcp/servers/{name}`.
 fn human_route(method: &str, path: &str) -> bool {
-    (method == "POST" && matches!(path, "/model" | "/model/key" | "/model/test"))
+    (method == "POST"
+        && matches!(
+            path,
+            "/model"
+                | "/model/key"
+                | "/model/test"
+                // Pause, stop and step the agent; set how far it may run unattended.
+                | "/run/control"
+                | "/run/mode"
+                | "/run/policy"
+                // Drops the conversation the person is reviewing.
+                | "/chat/clear"
+        ))
+        || (method == "DELETE" && path.starts_with("/projects/"))
         || github_pr::route_publish(method, path).is_some()
         || (method != "GET" && (github_human_route(path).is_some() || github_install_route(path)))
         || (method == "POST" && path.starts_with("/facts/mcp/servers/"))
@@ -3172,6 +3185,82 @@ fn authorize_human(
             human_sig::now_secs(),
         )
         .map_err(|r| (r.status, r.json()))
+}
+
+/// `POST /review/feedback` tells the agent a person approved or rejected a revision, so it
+/// must carry that person's decision: petard-control forwards the desktop app's signed
+/// approve, force-approve or reject request (`human_request` plus the signature headers),
+/// and the feedback's decision and revision must be the ones that request names. A body
+/// the sandbox made up has no such signature (#778).
+fn authorize_review_feedback(
+    verifier: &human_sig::Verifier,
+    body: &Value,
+    headers: &std::collections::HashMap<String, String>,
+) -> std::result::Result<(), (u16, Value)> {
+    let refuse = |error: &str, detail: &str| {
+        (
+            401,
+            json!({ "ok": false, "error": error, "detail": detail }),
+        )
+    };
+    let signed = &body["human_request"];
+    let (Some(method), Some(target), Some(signed_body)) = (
+        signed["method"].as_str(),
+        signed["target"].as_str(),
+        signed["body"].as_str(),
+    ) else {
+        return Err(refuse(
+            "human_signature_required",
+            "review feedback must carry the desktop app's signed approve or reject request",
+        ));
+    };
+    let decision = match (method, target) {
+        ("POST", "/api/review/approve" | "/api/review/force-approve") => "approve",
+        ("POST", "/api/review/reject") => "reject",
+        _ => {
+            return Err(refuse(
+                "human_signature_invalid",
+                "the signed request is not an approve or reject",
+            ))
+        }
+    };
+    verifier
+        .verify(
+            method,
+            &[target.to_string()],
+            signed_body.as_bytes(),
+            |name| headers.get(name).cloned(),
+            human_sig::now_secs(),
+        )
+        .map_err(|r| (r.status, r.json()))?;
+    let claimed = body["decision"]
+        .as_str()
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
+    let claimed = match claimed.as_str() {
+        "approve" | "approved" => "approve",
+        "reject" | "rejected" | "needs_revision" => "reject",
+        _ => "",
+    };
+    if claimed != decision {
+        return Err(refuse(
+            "human_signature_invalid",
+            "the feedback's decision is not the one the person signed",
+        ));
+    }
+    let signed_rev = serde_json::from_str::<Value>(signed_body)
+        .ok()
+        .and_then(|v| v["revision"].as_u64());
+    if let Some(rev) = signed_rev {
+        if body["revision"].as_u64() != Some(rev) {
+            return Err(refuse(
+                "human_signature_invalid",
+                "the feedback's revision is not the one the person signed",
+            ));
+        }
+    }
+    Ok(())
 }
 
 fn query_param(query: &str, key: &str) -> Option<String> {
@@ -4612,6 +4701,12 @@ async fn handle_http(stream: &mut TcpStream, state: Arc<Mutex<HostState>>) -> Re
     } else {
         serde_json::from_slice(&body_bytes).unwrap_or(Value::Null)
     };
+    if method == "POST" && path == "/review/feedback" {
+        let verifier = Arc::clone(&state.lock().await.human);
+        if let Err((status, body)) = authorize_review_feedback(&verifier, &body_json, &headers) {
+            return write_json(stream, status, &body).await;
+        }
+    }
 
     let (status, body) = match (method.as_str(), path.as_str()) {
         ("GET", "/health") => (200, json!({"ok": true, "service": "petard-host"})),
@@ -5622,10 +5717,27 @@ y",
             let (mut sock, _) = listener.accept().await.unwrap();
             handle_http(&mut sock, st).await.unwrap();
         });
-        let body = reject_body(7).to_string();
+        // As control forwards it: with the person's signed reject request (#778).
+        let signed_body = r#"{"revision":7,"reason":"Add NULL guard"}"#;
+        let mut fb = reject_body(7);
+        fb["human_request"] =
+            json!({ "method": "POST", "target": "/api/review/reject", "body": signed_body });
+        let body = fb.to_string();
+        let h = crate::human_sig::sign(
+            &crate::human_sig::test_keys::human(),
+            "POST",
+            "/api/review/reject",
+            signed_body.as_bytes(),
+            crate::human_sig::now_secs(),
+        );
+        let extra: String = h
+            .pairs()
+            .iter()
+            .map(|(k, v)| format!("{k}: {v}\r\n"))
+            .collect();
         let mut sock = TcpStream::connect(addr).await.unwrap();
         let req = format!(
-            "POST /review/feedback HTTP/1.1\r\nHost: x\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+            "POST /review/feedback HTTP/1.1\r\nHost: x\r\nContent-Type: application/json\r\nContent-Length: {}\r\n{extra}\r\n{body}",
             body.len()
         );
         sock.write_all(req.as_bytes()).await.unwrap();

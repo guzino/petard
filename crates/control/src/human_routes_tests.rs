@@ -25,6 +25,12 @@ const ROUTES: &[(&str, &str, &str)] = &[
         r#"{"revision":1,"reason":"no"}"#,
     ),
     ("POST", "/api/review/revisions/last", "{}"),
+    // Records the constraint as human-authored, so only the person may add one this way.
+    (
+        "POST",
+        "/api/constraints",
+        r#"{"kind":"intent","text":"keep it small"}"#,
+    ),
     ("DELETE", "/api/constraints/contract%3Amissing", ""),
     ("POST", "/api/snapshots/missing/restore", ""),
 ];
@@ -229,11 +235,6 @@ async fn agent_and_read_routes_need_no_signature() {
     for (method, path, body) in [
         ("GET", "/api/review", ""),
         ("GET", "/api/constraints", ""),
-        (
-            "POST",
-            "/api/constraints",
-            r#"{"kind":"intent","text":"keep it small"}"#,
-        ),
         ("GET", "/api/snapshots", ""),
         ("POST", "/api/snapshots", r#"{"note":"n"}"#),
     ] {

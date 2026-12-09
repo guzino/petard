@@ -227,6 +227,41 @@ impl SnapshotStore {
         }))
     }
 
+    /// The agent's MCP `restore_snapshot`: [`Self::restore`], then every human-authored
+    /// constraint in the graph before the restore is put back as it was (added later,
+    /// retired later, or unchanged), with its `ConstrainedBy` edges whose ends still exist.
+    /// A rollback by the agent never drops or revives a person's constraint (#778).
+    pub fn restore_keeping_human_constraints(&self, ir: &mut IrGraph, id: &str) -> Result<Value> {
+        let human: Vec<_> = ir
+            .nodes
+            .values()
+            .filter(|n| {
+                matches!(n.kind, NodeKind::Contract | NodeKind::IntentNote)
+                    && n.provenance.author == "human"
+            })
+            .cloned()
+            .collect();
+        let edges: Vec<_> = ir
+            .edges
+            .values()
+            .filter(|e| human.iter().any(|n| n.id == e.to || n.id == e.from))
+            .cloned()
+            .collect();
+        let mut out = self.restore(ir, id)?;
+        let kept = human.len();
+        for node in human {
+            ir.nodes.insert(node.id.clone(), node);
+        }
+        for edge in edges {
+            if ir.nodes.contains_key(&edge.from) && ir.nodes.contains_key(&edge.to) {
+                ir.edges.insert(edge.id.clone(), edge);
+            }
+        }
+        ir.touch();
+        out["human_constraints_kept"] = json!(kept);
+        Ok(out)
+    }
+
     /// Mirror the snapshot's copy of `target_root` back onto disk. Paths skipped at
     /// capture time (dotfiles, `.git`, `target`) are left alone on both sides.
     pub fn restore_workspace(&self, id: &str, target_root: &Path) -> Result<Value> {
@@ -355,6 +390,46 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
         dir
+    }
+
+    /// The agent's `restore_snapshot` rolls the IR back but not a person's constraints: one
+    /// added after the snapshot stays, one retired after it stays retired, and the agent's
+    /// own later constraint goes with the rollback (#778).
+    #[test]
+    fn agent_restore_keeps_every_human_constraint() {
+        use crate::ir::ConstraintSource;
+        let base = scratch("human-constraints");
+        let workspace = base.join("workspace");
+        fs::create_dir_all(&workspace).unwrap();
+        let store = SnapshotStore::new(base.join("review"), &workspace);
+        let mut ir = IrGraph::default();
+        let apply = |ir: &mut IrGraph, key: &str, source| {
+            ir.apply_constraint(key, "contract", "text", None, None, source, Some("p1"))
+                .unwrap()
+                .0
+        };
+        let retired_later = apply(&mut ir, "old", ConstraintSource::Human);
+        store.create(&mut ir, Some("s1"), "before", None).unwrap();
+
+        let added_later = apply(&mut ir, "new", ConstraintSource::Human);
+        let agent_later = apply(&mut ir, "mine", ConstraintSource::Agent);
+        ir.retire_constraint(&retired_later).unwrap();
+
+        // The plain restore (what the human HTTP restore and this tool used to do) drops
+        // the person's later constraint and revives the one they retired.
+        let mut plain = ir.clone();
+        store.restore(&mut plain, "s1").unwrap();
+        assert!(!plain.nodes.contains_key(&added_later));
+        assert_eq!(plain.nodes[&retired_later].props["active"], true);
+
+        let out = store
+            .restore_keeping_human_constraints(&mut ir, "s1")
+            .unwrap();
+        assert_eq!(out["human_constraints_kept"], 2);
+        assert_eq!(ir.nodes[&added_later].provenance.author, "human");
+        assert_eq!(ir.nodes[&added_later].props["active"], true);
+        assert_eq!(ir.nodes[&retired_later].props["active"], false);
+        assert!(!ir.nodes.contains_key(&agent_later));
     }
 
     #[test]

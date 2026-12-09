@@ -5,7 +5,7 @@
 **Network exposure (SEC-0).** Both compose files publish MCP `:7400` and surface `:7410` on `127.0.0.1` only (`127.0.0.1:7400:7400`, `127.0.0.1:7410:7410`), so other machines on the LAN cannot reach them. Inside the container both still listen on `0.0.0.0` so Docker port forwarding works. Any local process on the Docker host can still call them:
 
 - **MCP `:7400` is outside the host Mutation Gate.** It is unauthenticated JSON-RPC. A client that connects to it directly bypasses host run control (step modes, gate pauses, Stop). Only `petard-host` should connect to it.
-- **Surface `:7410` routes are open to local callers**, except the host-only routes guarded by `PETARD_HOST_TOKEN` ([Bottom bar run control](#bottom-bar-run-control-surface-7410)) and the human-only routes, which must be signed by the desktop app ([Human-only routes](#human-only-routes-signed-by-the-desktop-app-778)). Read-only routes and routes the agent may also take (`POST /api/constraints`, `POST /api/snapshots`) stay unguarded on purpose.
+- **Surface `:7410` routes are open to local callers**, except the host-only routes guarded by `PETARD_HOST_TOKEN` ([Bottom bar run control](#bottom-bar-run-control-surface-7410)) and the human-only routes, which must be signed by the desktop app ([Human-only routes](#human-only-routes-signed-by-the-desktop-app-778)). Read-only routes and routes the agent may also take (`POST /api/snapshots`) stay unguarded on purpose.
 - MCP auth on `:7400` is deferred to Memory tab phase M5.
 
 ### Human-only routes: signed by the desktop app (#778)
@@ -23,7 +23,7 @@ The agent's `terminal` commands and `continue` triggers run in the same containe
 
   where `PATH?QUERY` is the request target exactly as sent (`PATH` alone without a query). The same code (`crates/control/src/human_sig.rs`) builds the string in the app and checks it in both daemons.
 - **Checks.** The service that performs the action verifies it before routing: the signature against the configured key, the timestamp within 60 s of its own clock, and the nonce not seen in that window (a bounded cache that only signed requests enter). petard-control passes the three headers through its host proxy unchanged; petard-host verifies them and accepts the prefixed target the app signed (`/api/host/model`, `/api/projects/:id/...`, `/api/github/...`, `/api/facts/...`), which names the same action.
-- **Refusals** are `401 {"ok": false, "error": "...", "detail": "..."}`: `human_signature_required` (a header is missing), `human_signature_invalid` (wrong key, or the method, target or body differ from what was signed), `human_signature_stale` (timestamp outside the window), `human_signature_replayed` (nonce already used), `human_key_not_configured` / `human_key_invalid` (no usable `PETARD_HUMAN_PUBKEY`: every human-only request is refused, never let through).
+- **Refusals** are `401 {"ok": false, "error": "...", "detail": "..."}`: `human_signature_required` (a header is missing), `human_signature_invalid` (wrong key, or the method, target or body differ from what was signed), `human_signature_stale` (timestamp outside the window), `human_signature_replayed` (nonce already used), `human_key_not_configured` / `human_key_invalid` (no usable `PETARD_HUMAN_PUBKEY`: every human-only request is refused, never let through; a key that is not 64 hex chars, a small-order point such as the identity, or a non-canonical encoding is `human_key_invalid`). A signature whose scalar half is not canonical (`S >= L`) is `human_signature_invalid`.
 - **Tests** sign with a fixed test key (`human_sig::test_keys`, test builds only). There is no bypass switch.
 
 Covered routes:
@@ -32,14 +32,23 @@ Covered routes:
 |----------|--------|------|-----------------|
 | Surface `:7410` | POST | `/api/review/approve`, `/api/review/force-approve`, `/api/review/reject` | - |
 | Surface `:7410` | POST | `/api/review/revisions/last` (delete the newest revision) | - |
+| Surface `:7410` | POST | `/api/constraints` (records a human-authored constraint) | - |
 | Surface `:7410` | DELETE | `/api/constraints/:id` | - |
 | Surface `:7410` | POST | `/api/snapshots/:id/restore` | - |
 | Host `:7420` | POST | `/model`, `/model/key`, `/model/test` (`/model` can point `base_url` anywhere the stored key is then sent) | `/api/host/model*` |
 | Host `:7420` | POST | `/projects/:id/github/commit`, `/projects/:id/github/pr` | `/api/projects/:id/github/*`, `/api/host/projects/...` |
 | Host `:7420` | any but GET | `/github/session`, `/github/installation` | `/api/github/*` |
 | Host `:7420` | POST | `/facts/mcp/servers/{name}` (start or stop an external MCP server) | `/api/facts/mcp/servers/{name}` |
+| Host `:7420` | POST | `/run/control`, `/run/mode`, `/run/policy` (pause, stop and step the agent; step mode; turn policy) | `/api/host/run/*` |
+| Host `:7420` | POST | `/chat/clear` | `/api/chat/clear` |
+| Host `:7420` | DELETE | `/projects/:id` | `/api/projects/:id` |
+| Host `:7420` | POST | `/review/feedback` (see below) | - |
 
-None of these is an MCP tool, and no MCP tool or agent-side code holds the private key, so the agent cannot sign one.
+`POST /review/feedback` is how petard-control tells petard-host a person approved or rejected a revision. It is not signed by the app directly: control forwards the app's signed approve, force-approve or reject request with it (`human_request: {method, target, body}` in the body, the three signature headers on the request). petard-host verifies that signature against the same key and nonce window, and requires the feedback's `decision` and `revision` to be the ones in the signed request; otherwise `401`.
+
+None of these is an MCP tool, and no MCP tool or agent-side code holds the private key, so the agent cannot sign one. The agent's own MCP tools cannot overwrite a person's constraint (`apply_constraint` refuses its key) or drop one with a rollback (`restore_snapshot` keeps every human-authored constraint).
+
+Still open, tracked separately: the review store under `/review` is writable by the agent's uid (#782); `terminal` `git push` gets a host-minted write token and the agent can write `/workspace/.petard/github_installation.json` (#783; where VCS operations run is #779); and a process of the agent's uid can stand in for a daemon on its port.
 
 **Base URLs**
 
@@ -89,7 +98,7 @@ The desktop app and agents should prefer **surface** proxies (`/api/host/*`, `/a
 | POST | `/api/review/reject` | — | Human-only, signed: reject with note (+ optional constraint); forwards to host `/review/feedback` |
 | POST | `/api/review/session` | — | Host-only: register active project root & capture per-project baseline |
 | POST | `/api/review/touch` | — | Host-only: notify `workspace_write` for 400 ms debounced live diff |
-| GET/POST | `/api/constraints` | — | List active constraints (+ `hash`) / add human-authored `contract` or `intent` |
+| GET/POST | `/api/constraints` | — | List active constraints (+ `hash`) / add human-authored `contract` or `intent` (POST is human-only, signed) |
 | DELETE | `/api/constraints/:id` | — | Human-only, signed: retire constraint (`active: false` in IR, audit trail kept) |
 | GET/POST | `/api/snapshots` | — | List or create IR + workspace snapshot |
 | POST | `/api/snapshots/:id/restore` | — | Human-only, signed: restore snapshot (`409` if live target attached) |
@@ -446,7 +455,7 @@ MCP `project` freezes the active session's working tree as the next `proposed` r
 - `POST /api/review/approve`, `POST /api/review/reject`, `DELETE /api/constraints/:id`, and `POST /api/snapshots/:id/restore` are **HTTP-only** and are never exposed as MCP tools to the agent.
 - MCP `restore_snapshot` is the deliberate exception for IR: it restores the snapshot's IR only and never writes the workspace, refuses while a live target is attached, and is offered to the coordinator only (debugger workers never get it). Restoring files on disk stays the human HTTP route above.
 - Optional `project` MCP args (`summary`, `rationale`, `confidence`, `confidence_note`, `evidence_node_ids`) cannot advance status past `proposed`.
-- HTTP `POST /api/constraints` records `author = "human"`; MCP `apply_constraint` stays `author = "agent"`.
+- HTTP `POST /api/constraints` (signed by the desktop app) records `author = "human"`; MCP `apply_constraint` stays `author = "agent"` and refuses the key of a human-authored constraint.
 - All routes remain loopback-only (`127.0.0.1:7410` / `127.0.0.1:7420`).
 
 ### `GET /api/review` (surface only)
@@ -624,7 +633,7 @@ There is no export route. An approved revision leaves Petard only through the ho
 - `history[]` entries carry an optional `note` (approve note or reject reason); `snapshots[]` entries carry an optional `revision` (latest review revision when taken).
 - Approve and reject reply `{ "ok", "revision", "status", "feedback", "host_feedback" }`, where `feedback` is the body sent to host `POST /review/feedback` and `host_feedback` is `{ "delivered": bool, "status": <http code> }` or `{ "delivered": false, "error": "..." }`. The decision is recorded before forwarding (2 s timeout), so a missing endpoint (`404`) or an unreachable host is reported, never an error. Approve with `create_snapshot: true` adds `snapshot`. Reject with `constraint` validates it first, applies it as a `human` constraint after the rejection is recorded, and sets `feedback.constraint_id`.
 - `POST /api/snapshots/:id/restore` restores the IR and mirrors the snapshot's copy of the active project root back onto disk (`workspace.files_written`, `workspace.paths_removed`; dotfiles, `.git`, and `target` are left alone). MCP `restore_snapshot` stays IR-only.
-- MCP `record_test` accepts optional `source` and is stamped with the latest `rev` and the live `tree_hash`. `DELETE /api/constraints/:id` keeps the node with `active: false`; re-applying the same key reactivates it.
+- MCP `record_test` accepts optional `source` and is stamped with the latest `rev` and the live `tree_hash`. `DELETE /api/constraints/:id` keeps the node with `active: false`; re-applying the same key over HTTP reactivates it (MCP `apply_constraint` cannot touch a human-authored one).
 
 ### `POST /review/feedback` (host `:7420`, control-only)
 

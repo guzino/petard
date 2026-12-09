@@ -156,11 +156,14 @@ pub struct Verifier {
 
 impl Verifier {
     /// `None`, blank or malformed means unconfigured: every human-only request is refused.
+    /// A small-order or non-canonical key counts as malformed: signatures for it can be
+    /// forged without any private key.
     pub fn new(pubkey_hex: Option<&str>) -> Self {
         let key = match pubkey_hex.map(str::trim).filter(|s| !s.is_empty()) {
             None => Err("human_key_not_configured"),
             Some(hex) => from_hex(hex)
                 .and_then(|b| <[u8; 32]>::try_from(b.as_slice()).ok())
+                .filter(|k| !weak_public_key(k))
                 .ok_or("human_key_invalid"),
         };
         Self {
@@ -171,6 +174,7 @@ impl Verifier {
 
     /// Reads [`PUBKEY_ENV`] once, at startup. The sandbox cannot change a running daemon's
     /// environment, so the agent cannot swap in a key of its own.
+    #[allow(dead_code)] // petard-host; petard-control passes the key to `HostRoutes` in main
     pub fn from_env() -> Self {
         Self::new(std::env::var(PUBKEY_ENV).ok().as_deref())
     }
@@ -201,7 +205,7 @@ impl Verifier {
             Err("human_key_invalid") => {
                 return Err(Refusal::unauthorized(
                     "human_key_invalid",
-                    format!("{PUBKEY_ENV} is not 64 hex characters; human-only routes are refused until the stack restarts with the desktop app's public key"),
+                    format!("{PUBKEY_ENV} is not a usable Ed25519 public key (64 hex characters, not a small-order point); human-only routes are refused until the stack restarts with the desktop app's public key"),
                 ))
             }
             Err(_) => {
@@ -236,7 +240,7 @@ impl Verifier {
             ));
         }
         let sig = from_hex(&sig)
-            .filter(|s| s.len() == 64)
+            .filter(|s| s.len() == 64 && canonical_scalar(&s[32..]))
             .ok_or_else(|| Refusal::unauthorized("human_signature_invalid", "bad signature"))?;
         let public = UnparsedPublicKey::new(&ED25519, key);
         let signed = signed_targets.iter().any(|target| {
@@ -267,6 +271,69 @@ impl Verifier {
         seen.insert(nonce, ts.saturating_add(MAX_SKEW_SECS));
         Ok(())
     }
+}
+
+/// The canonical encodings of the eight points of order 1, 2, 4 and 8 (the y coordinate in
+/// little-endian, the top bit the sign of x). With such a key `[h]A` takes at most eight
+/// values, so `R = -[h]A, S = 0` verifies for any message: no private key needed.
+const SMALL_ORDER_POINTS: [[u8; 32]; 8] = {
+    let mut identity = [0u8; 32];
+    identity[0] = 1;
+    let mut minus_one = [0xff; 32];
+    minus_one[0] = 0xec;
+    minus_one[31] = 0x7f;
+    let zero = [0u8; 32];
+    let mut zero_neg = [0u8; 32];
+    zero_neg[31] = 0x80;
+    let o8a = [
+        0x26, 0xe8, 0x95, 0x8f, 0xc2, 0xb2, 0x27, 0xb0, 0x45, 0xc3, 0xf4, 0x89, 0xf2, 0xef, 0x98,
+        0xf0, 0xd5, 0xdf, 0xac, 0x05, 0xd3, 0xc6, 0x33, 0x39, 0xb1, 0x38, 0x02, 0x88, 0x6d, 0x53,
+        0xfc, 0x05,
+    ];
+    let mut o8a_neg = o8a;
+    o8a_neg[31] |= 0x80;
+    let o8b = [
+        0xc7, 0x17, 0x6a, 0x70, 0x3d, 0x4d, 0xd8, 0x4f, 0xba, 0x3c, 0x0b, 0x76, 0x0d, 0x10, 0x67,
+        0x0f, 0x2a, 0x20, 0x53, 0xfa, 0x2c, 0x39, 0xcc, 0xc6, 0x4e, 0xc7, 0xfd, 0x77, 0x92, 0xac,
+        0x03, 0x7a,
+    ];
+    let mut o8b_neg = o8b;
+    o8b_neg[31] |= 0x80;
+    [
+        identity, minus_one, zero, zero_neg, o8a, o8a_neg, o8b, o8b_neg,
+    ]
+};
+
+/// True for a key no one needs a private key to sign for: a small-order point in any sign
+/// (including the non-canonical "negative zero" encodings), or a non-canonical y >= p.
+fn weak_public_key(k: &[u8; 32]) -> bool {
+    let mut y = *k;
+    y[31] &= 0x7f;
+    let small = SMALL_ORDER_POINTS.iter().any(|p| {
+        let mut q = *p;
+        q[31] &= 0x7f;
+        q == y
+    });
+    // p = 2^255 - 19: y >= p is 0x7f, thirty 0xff, then a low byte >= 0xed.
+    let non_canonical = y[31] == 0x7f && y[1..31].iter().all(|&b| b == 0xff) && y[0] >= 0xed;
+    small || non_canonical
+}
+
+/// The Ed25519 group order L, little-endian.
+const GROUP_ORDER: [u8; 32] = [
+    0xed, 0xd3, 0xf5, 0x5c, 0x1a, 0x63, 0x12, 0x58, 0xd6, 0x9c, 0xf7, 0xa2, 0xde, 0xf9, 0xde, 0x14,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x10,
+];
+
+/// `S < L`: a signature's scalar half in its one canonical form, so a signature cannot be
+/// re-encoded as a second valid one (ring checks this too; this does not depend on it).
+fn canonical_scalar(s: &[u8]) -> bool {
+    for i in (0..32).rev() {
+        if s[i] != GROUP_ORDER[i] {
+            return s[i] < GROUP_ORDER[i];
+        }
+    }
+    false
 }
 
 fn is_lower_hex(b: u8) -> bool {
@@ -432,5 +499,114 @@ mod tests {
         assert_eq!(from_hex("abc"), None);
         assert_eq!(from_hex("zz"), None);
         assert_eq!(random_nonce().len(), 32);
+    }
+
+    /// The blocklist really is the small-order points: for each, a signature `R || 0` with
+    /// `R` another small-order point verifies in ring for some message, with no private key.
+    /// That is the forgery `Verifier::new` must make impossible by refusing these keys.
+    #[test]
+    fn small_order_keys_admit_forgeries_and_are_refused() {
+        for key in SMALL_ORDER_POINTS {
+            let forged = (0..64u32).any(|i| {
+                let msg = format!("message {i}");
+                SMALL_ORDER_POINTS.iter().any(|r| {
+                    let mut sig = [0u8; 64];
+                    sig[..32].copy_from_slice(r);
+                    UnparsedPublicKey::new(&ED25519, key)
+                        .verify(msg.as_bytes(), &sig)
+                        .is_ok()
+                })
+            });
+            assert!(forged, "{} should admit a forgery", to_hex(&key));
+            for variant in [key, {
+                let mut k = key;
+                k[31] ^= 0x80;
+                k
+            }] {
+                let v = Verifier::new(Some(&to_hex(&variant)));
+                assert_eq!(v.unconfigured_reason(), Some("human_key_invalid"));
+                let e = v
+                    .verify("POST", &["/x".to_string()], b"", |_| None, 1)
+                    .unwrap_err();
+                assert_eq!(e.error, "human_key_invalid");
+            }
+        }
+        // Non-canonical y >= p (p = 2^255 - 19 .. 2^255 - 1).
+        for low in [0xedu8, 0xee, 0xff] {
+            let mut k = [0xffu8; 32];
+            k[0] = low;
+            k[31] = 0x7f;
+            assert_eq!(
+                Verifier::new(Some(&to_hex(&k))).unconfigured_reason(),
+                Some("human_key_invalid")
+            );
+        }
+        // A real key is fine.
+        assert_eq!(verifier().unconfigured_reason(), None);
+    }
+
+    fn human_sig_public() -> Vec<u8> {
+        test_keys::human().public_key().as_ref().to_vec()
+    }
+
+    /// The identity key the review found: all-zero signatures used to verify for it.
+    #[test]
+    fn the_identity_key_cannot_be_configured() {
+        let identity = format!("01{}", "00".repeat(31));
+        let v = Verifier::new(Some(&identity));
+        let zero_sig = SignedHeaders {
+            sig: "00".repeat(64),
+            ts: "1000".into(),
+            nonce: "0".repeat(32),
+        };
+        let e = v
+            .verify("POST", &["/x".to_string()], b"", headers(&zero_sig), 1000)
+            .unwrap_err();
+        assert_eq!((e.status, e.error), (401, "human_key_invalid"));
+    }
+
+    #[test]
+    fn garbage_and_non_canonical_signatures_are_refused() {
+        let v = verifier();
+        let now = 1_000_000;
+        let good = sign(&test_keys::human(), "POST", "/x", b"", now);
+        let t = ["/x".to_string()];
+        for bad in [
+            "00".repeat(64),
+            "ff".repeat(64),
+            format!("{}{}", &good.sig[..64], "00".repeat(32)),
+        ] {
+            let h = SignedHeaders {
+                sig: bad,
+                ..good.clone()
+            };
+            let e = v.verify("POST", &t, b"", headers(&h), now).unwrap_err();
+            assert_eq!(e.error, "human_signature_invalid");
+        }
+        // S + L: the same signature in a non-canonical form.
+        let mut raw = from_hex(&good.sig).unwrap();
+        let mut carry = 0u16;
+        for i in 0..32 {
+            let sum = u16::from(raw[32 + i]) + u16::from(GROUP_ORDER[i]) + carry;
+            raw[32 + i] = sum as u8;
+            carry = sum >> 8;
+        }
+        assert_eq!(carry, 0);
+        let h = SignedHeaders {
+            sig: to_hex(&raw),
+            ..good.clone()
+        };
+        let e = v.verify("POST", &t, b"", headers(&h), now).unwrap_err();
+        assert_eq!(e.error, "human_signature_invalid");
+        // ring refuses S >= L on its own as well; `canonical_scalar` keeps that explicit.
+        let msg = canonical("POST", "/x", b"", now, &good.nonce);
+        let public = human_sig_public();
+        assert!(UnparsedPublicKey::new(&ED25519, &public)
+            .verify(msg.as_bytes(), &raw)
+            .is_err());
+        assert!(!canonical_scalar(&GROUP_ORDER));
+        assert!(canonical_scalar(&[0u8; 32]));
+        // The untouched signature still verifies.
+        assert_eq!(v.verify("POST", &t, b"", headers(&good), now), Ok(()));
     }
 }
