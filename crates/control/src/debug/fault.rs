@@ -109,7 +109,11 @@ impl DebugSession {
         }
         let regs = read_user_regs(tid).ok()?;
         let rip = regs.rip;
-        let si_addr = si["addr"].as_u64();
+        // BUS_ADRALN (#AC with EFLAGS.AC, a fatal split lock) and SEGV_CPERR (a shadow
+        // stack violation) carry si_addr 0, not the data address: none is reported.
+        let si_addr = si["addr"]
+            .as_u64()
+            .filter(|_| !matches!((signo, code), (libc::SIGBUS, 1) | (libc::SIGSEGV, 10)));
         let mut out = serde_json::json!({
             "code": code,
             "code_name": siginfo::code_name(signo, code),
@@ -168,9 +172,13 @@ impl DebugSession {
             }
             return Some(out);
         }
-        // An instruction fetch: the pc itself faulted, where nothing executable is mapped.
-        let fetch = si_addr == Some(rip)
-            && region_at(regions, rip).is_none_or(|r| r.perms.as_bytes().get(2) != Some(&b'x'));
+        // An instruction fetch: si_addr is the pc, or a later byte of the instruction
+        // (one that straddles into the next page), where nothing executable is mapped.
+        let fetch = si_addr.is_some_and(|a| {
+            a >= rip
+                && a - rip < disasm::MAX_INSN_LEN as u64
+                && region_at(regions, a).is_none_or(|r| r.perms.as_bytes().get(2) != Some(&b'x'))
+        });
         if let Some(a) = access.as_ref().filter(|_| !fetch) {
             put_access(&mut out, a, si_addr);
         } else if fetch {
@@ -211,17 +219,13 @@ impl DebugSession {
         }
         let classified = self.classify_with(addr, regions, resolver).ok();
         if let Some(stack) = overflowed_stack(regions, addr, regs.rsp) {
-            let place = match classified.as_ref().filter(|c| c.class == "guard") {
-                Some(c) => c.summary.clone(),
-                None => {
-                    let whose = if stack.path == "[stack]" {
-                        "[stack]".to_string()
-                    } else {
-                        format!("the stack of thread {}", tid.as_raw())
-                    };
-                    format!("0x{:x} below {whose}", stack.start - addr)
-                }
+            let whose = if stack.path == "[stack]" {
+                "[stack]".to_string()
+            } else {
+                format!("the stack of thread {}", tid.as_raw())
             };
+            let guard = if region.is_some() { "guard page, " } else { "" };
+            let place = format!("{guard}0x{:x} below {whose}", stack.start - addr);
             return ("stack_overflow", place);
         }
         let Some(r) = region else {
@@ -306,6 +310,19 @@ fn put_access(out: &mut Value, a: &MemAccess, si_addr: Option<u64>) {
         return;
     };
     out["effective_addr"] = serde_json::json!(hex(ea));
+    let misaligned = a
+        .size
+        .filter(|&n| n > 1 && n.is_power_of_two() && n <= 64)
+        .is_some_and(|n| ea % n as u64 != 0);
+    if si_addr.is_none() && misaligned {
+        out["alignment_note"] = serde_json::json!(format!(
+            "effective_addr {} is not aligned to the operand's {} bytes: an alignment check \
+             (#AC with EFLAGS.AC set), a split lock, or an aligned SSE/AVX move (movaps, \
+             vmovdqa: #GP) faults on that",
+            hex(ea),
+            a.size.unwrap_or(0)
+        ));
+    }
     let within = |addr: u64| addr >= ea && addr - ea < a.size.unwrap_or(1).max(1) as u64;
     if let Some(addr) = si_addr.filter(|&addr| !within(addr)) {
         out["effective_addr_note"] = serde_json::json!(format!(
@@ -322,6 +339,10 @@ fn put_access(out: &mut Value, a: &MemAccess, si_addr: Option<u64>) {
 mod tests {
     use super::*;
     use crate::memory::parse_maps_text;
+
+    fn text_of(v: &Value) -> &str {
+        v.as_str().unwrap_or_default()
+    }
 
     const MAPS: &str = "\
 555500000000-555500001000 r--p 00000000 08:01 42 /bin/fault
@@ -378,6 +399,16 @@ mod tests {
         assert_eq!(out["base_reg"], "rax");
         assert_eq!(out["base_value"], "0x0");
         assert!(out.get("effective_addr_note").is_none(), "{out}");
+        let mut out = serde_json::json!({});
+        put_access(&mut out, &a, None);
+        assert!(out.get("alignment_note").is_none(), "{out}");
+        let odd = MemAccess {
+            effective_addr: Some(0x19),
+            ..a.clone()
+        };
+        let mut out = serde_json::json!({});
+        put_access(&mut out, &odd, None);
+        assert!(text_of(&out["alignment_note"]).contains("0x19"), "{out}");
         let mut out = serde_json::json!({});
         put_access(&mut out, &a, Some(0x1000));
         assert!(out["effective_addr_note"]

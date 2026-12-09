@@ -37,8 +37,33 @@ __attribute__((noinline)) long wide(void) {
         : "=r"(r) : : "rax", "rcx");
     return r;
 }
+__attribute__((noinline)) int misaligned_read(char *p) {
+    int r;
+    __asm__ volatile(
+        "pushf\n\torl $0x40000,(%%rsp)\n\tpopf\n\t"
+        "movl 1(%1),%0"
+        : "=r"(r) : "r"(p) : "memory", "cc");
+    return r;
+}
+/* `mov eax,dword ptr [rdi]` with a disp32 (8b 87 00 00 00 00) whose last 3 bytes, and
+   the `ret` after it, sit in the page after an executable one: unmapped, or mapped
+   read-write without exec. */
+__attribute__((noinline)) int straddle(int mapped) {
+    static const unsigned char code[] = { 0x8b, 0x87, 0, 0, 0, 0, 0xc3 };
+    unsigned char *p = mmap(0, 8192, PROT_READ | PROT_WRITE,
+                            MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    unsigned char *at = p + 4096 - 3;
+    memcpy(at, code, sizeof code);
+    mprotect(p, 4096, PROT_READ | PROT_EXEC);
+    if (!mapped) munmap(p + 4096, 4096);
+    int v = 7;
+    return ((int (*)(int *))at)(&v);
+}
 int main(int argc, char **argv) {
     const char *k = argc > 1 ? argv[1] : "";
+    if (!strcmp(k, "adraln")) return misaligned_read(malloc(64));
+    if (!strcmp(k, "straddle_unmapped")) return straddle(0);
+    if (!strcmp(k, "straddle_noexec")) return straddle(1);
     if (!strcmp(k, "null")) null_write((struct rec *)0);
     if (!strcmp(k, "unmapped")) {
         int *p = mmap(0, 4096, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
@@ -246,4 +271,66 @@ async fn fault_names_a_breakpoint_planted_inside_the_faulting_instruction() {
     assert_eq!(f["class"], "non_canonical", "{stop}");
     assert!(f.get("addr").is_none(), "{stop}");
     tool(&state, "reset", json!({})).await;
+}
+
+/// BUS_ADRALN (#AC with EFLAGS.AC set) carries si_addr 0: the class and where come from
+/// the operand's effective address, not the null page.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn alignment_fault_is_classified_by_the_effective_address() {
+    let _serial = crate::tracer::TEST_SERIAL.lock().await;
+    let state = cc_state(
+        "gcc",
+        "c",
+        "debug-faults-adraln",
+        "faults",
+        FAULTS_FIXTURE,
+        &["-O0"],
+    )
+    .await;
+    let r = fault_stop(&state, "adraln", "SIGBUS").await;
+    let f = &r["fault"];
+    assert_eq!(f["code_name"], "BUS_ADRALN", "{r}");
+    assert!(f.get("addr").is_none(), "{r}");
+    assert_eq!(f["access"], "read", "{r}");
+    assert_eq!(f["size"], 4, "{r}");
+    assert_eq!(f["class"], "heap", "{r}");
+    assert!(text(&f["where"]).starts_with("[heap] +0x"), "{r}");
+    let ea = u64::from_str_radix(text(&f["effective_addr"]).trim_start_matches("0x"), 16).unwrap();
+    assert_eq!(ea % 4, 1, "{r}");
+    assert!(text(&f["alignment_note"]).contains("not aligned"), "{r}");
+    tool(&state, "reset", json!({})).await;
+}
+
+/// An instruction that straddles into the next page faults on that page's boundary, not
+/// on rip: still an instruction fetch, whether the page is unmapped or not executable.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn straddling_instruction_fetch_is_an_exec_access() {
+    let _serial = crate::tracer::TEST_SERIAL.lock().await;
+    let state = cc_state(
+        "gcc",
+        "c",
+        "debug-faults-straddle",
+        "faults",
+        FAULTS_FIXTURE,
+        &["-O0"],
+    )
+    .await;
+    let mut wrong = Vec::new();
+    for (kind, class) in [
+        ("straddle_unmapped", "unmapped"),
+        ("straddle_noexec", "no_exec"),
+    ] {
+        let r = fault_stop(&state, kind, "SIGSEGV").await;
+        tool(&state, "reset", json!({})).await;
+        let f = &r["fault"];
+        let pc = r["pc"].as_u64().unwrap();
+        assert_eq!(pc & 0xfff, 0xffd, "{kind}: {r}");
+        assert_eq!(f["addr"], pc + 3, "{kind}: {r}");
+        // Both kinds checked before any assertion on the fetch fails.
+        let fetch = f["access"] == "exec" && f["class"] == class && f.get("operand").is_none();
+        if !fetch {
+            wrong.push(format!("{kind}: {r}"));
+        }
+    }
+    assert!(wrong.is_empty(), "not reported as a fetch: {wrong:#?}");
 }

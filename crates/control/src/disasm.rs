@@ -209,7 +209,13 @@ pub fn fault_access(
     let mut accesses = Vec::with_capacity(used.len());
     for m in &used {
         let explicit = is_explicit(m);
-        let size = Some(m.memory_size().size()).filter(|&n| n > 0);
+        // A rep string op's operand has no fixed size (the count is in rcx): the
+        // element it faults on is one of the instruction's width.
+        let size = Some(m.memory_size().size()).filter(|&n| n > 0).or_else(|| {
+            (insn.has_rep_prefix() || insn.has_repne_prefix())
+                .then(|| insn.memory_size().size())
+                .filter(|&n| n > 0)
+        });
         let mut operand = String::new();
         let formatted = explicit
             && explicit_op.is_some_and(|i| {
@@ -541,6 +547,12 @@ mod tests {
             .2
             .unwrap();
         assert_eq!((a.access, a.effective_addr), ("read", Some(0x2000)));
+        // rep movsd: one 4-byte element at a time.
+        let a = fault_access(&[0xf3, 0xa5], 0, regs(&r), Some(0x3000))
+            .unwrap()
+            .2
+            .unwrap();
+        assert_eq!((a.access, a.size), ("write", Some(4)), "{a:?}");
 
         // mov eax,dword ptr [rip+0x10]: the absolute target.
         let rip_rel = [0x8b, 0x05, 0x10, 0x00, 0x00, 0x00];
