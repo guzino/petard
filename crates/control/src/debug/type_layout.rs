@@ -665,8 +665,9 @@ fn encode_field_value(value: &Value, kind: ScalarKind, size: u64) -> Result<Vec<
 /// its last component counts as exact, and an exact parent also keeps its `parent.*`
 /// descendants, so `hdr` at depth 1 lists `hdr` and `hdr.a`, `hdr.b`, ...
 pub(super) struct NameFilter {
-    /// Each entry with whether it matched a name exactly, and its lowercase form.
-    pub(super) entries: Vec<(String, bool, String)>,
+    /// Each entry with whether it matched a name exactly, its lowercase form, and whether
+    /// it matched only once template arguments are spelled alike (#718).
+    pub(super) entries: Vec<(String, bool, String, bool)>,
     pub(super) paths: bool,
 }
 
@@ -679,34 +680,34 @@ impl NameFilter {
         let entries = wanted
             .iter()
             .map(|w| {
-                let exact = names.clone().any(|n| Self::same(n, w, paths));
-                (w.clone(), exact, w.to_lowercase())
+                // As spelled first: `A<97>` keeps `A<97>`, not also `A<'a'>`.
+                let raw = names.clone().any(|n| Self::same(n, w, paths, false));
+                let spelled = !raw && names.clone().any(|n| Self::same(n, w, paths, true));
+                (w.clone(), raw || spelled, w.to_lowercase(), spelled)
             })
             .collect();
         Self { entries, paths }
     }
 
-    /// `name` is `entry`; for a member path, also when its last component is. Template
-    /// arguments may be spelled either way (#718): `Box<long, 3>.x` is `Box<long int,
-    /// 3>.x`.
-    pub(super) fn same(name: &str, entry: &str, paths: bool) -> bool {
-        use crate::symbols::same_type_spelling;
-        same_type_spelling(name, entry)
-            || (paths
-                && name
-                    .rsplit('.')
-                    .next()
-                    .is_some_and(|l| same_type_spelling(l, entry)))
+    /// `name` is `entry`; for a member path, also when its last component is. With
+    /// `spelled`, template arguments may be spelled either way (#718): `Box<long, 3>.x` is
+    /// `Box<long int, 3>.x`.
+    pub(super) fn same(name: &str, entry: &str, paths: bool, spelled: bool) -> bool {
+        let same = |a: &str| match spelled {
+            true => crate::symbols::same_type_spelling(a, entry),
+            false => a == entry,
+        };
+        same(name) || (paths && name.rsplit('.').next().is_some_and(same))
     }
 
     /// `name` or, for a member path, one of its parent paths is exactly `entry`.
-    pub(super) fn exact(&self, name: &str, entry: &str) -> bool {
+    pub(super) fn exact(&self, name: &str, entry: &str, spelled: bool) -> bool {
         if !self.paths {
             return name == entry;
         }
         let ends = name.match_indices('.').map(|(i, _)| i);
         ends.chain([name.len()])
-            .any(|end| Self::same(&name[..end], entry, true))
+            .any(|end| Self::same(&name[..end], entry, true, spelled))
     }
 
     pub(super) fn is_empty(&self) -> bool {
@@ -716,9 +717,9 @@ impl NameFilter {
     pub(super) fn keeps(&self, name: &str) -> bool {
         let lower = name.to_lowercase();
         self.is_empty()
-            || self.entries.iter().any(|(w, exact, lw)| {
+            || self.entries.iter().any(|(w, exact, lw, spelled)| {
                 if *exact {
-                    self.exact(name, w)
+                    self.exact(name, w, *spelled)
                 } else {
                     lower.contains(lw.as_str())
                 }
@@ -729,7 +730,7 @@ impl NameFilter {
     pub(super) fn echo(&self) -> Value {
         self.entries
             .iter()
-            .map(|(w, exact, _)| {
+            .map(|(w, exact, _, _)| {
                 serde_json::json!({
                     "name": w,
                     "matched": if *exact { "exact" } else { "substring" },
@@ -746,10 +747,16 @@ fn member_named<'m>(
     field: &str,
     resolved: &str,
 ) -> Result<&'m crate::symbols::Member> {
-    let named: Vec<&crate::symbols::Member> = members
-        .iter()
-        .filter(|m| crate::symbols::same_type_spelling(&m.name, field))
-        .collect();
+    // As spelled first; else template arguments spelled either way (#718), still refused
+    // when that names several members.
+    let mut named: Vec<&crate::symbols::Member> =
+        members.iter().filter(|m| m.name == field).collect();
+    if named.is_empty() {
+        named = members
+            .iter()
+            .filter(|m| crate::symbols::same_type_spelling(&m.name, field))
+            .collect();
+    }
     match named.as_slice() {
         [m] => Ok(m),
         [] => {
