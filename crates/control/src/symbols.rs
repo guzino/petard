@@ -5148,19 +5148,21 @@ int main() {
                 names == want || names == ["n3::U", "n3::U.q", "n4::U", "n4::U.q", "u"],
                 "{tag}: {members:?}"
             );
-            // In an anonymous namespace too, where gcc's linkage name is `<anon>`: the
-            // class keeps its scope even unqualified (#718).
+            // In an anonymous namespace too, where gcc's linkage name is `<anon>` and it
+            // writes no typedef: the class keeps its scope even unqualified (#718). clang
+            // writes the typedef there, which names it.
             let (_, _, members) = type_layout(path, "InAnon", 1).unwrap();
             let names: Vec<_> = members.iter().map(|m| m.name.as_str()).collect();
-            assert_eq!(
-                names,
+            let want = if cc == "g++" {
                 [
                     "(anonymous namespace)::<anon>",
                     "(anonymous namespace)::<anon>.q",
-                    "ia"
-                ],
-                "{tag}: {members:?}"
-            );
+                    "ia",
+                ]
+            } else {
+                ["AnT", "AnT.q", "ia"]
+            };
+            assert_eq!(names, want, "{tag}: {members:?}");
             // Template arguments spelled otherwise than the DWARF does (#718): builtin
             // type names, spaces, `> >`.
             for (asked, want) in [
@@ -6243,9 +6245,9 @@ fn base_name<'a>(
     }
     let path = scoped_path(dwarf, u, at);
     // In an anonymous namespace even the unqualified name keeps its scopes (#718): there
-    // gcc writes `<anon>` as the class's linkage name, and neither compiler writes a
-    // typedef that nothing but base specifiers use, so the scope is all that tells it
-    // from an unnamed class anywhere else. gcc's type units (`-fdebug-types-section`)
+    // gcc writes `<anon>` as the class's linkage name and no typedef that nothing but
+    // base specifiers use, so the scope is all that tells it from an unnamed class
+    // anywhere else. gcc's type units (`-fdebug-types-section`)
     // leave out the anonymous namespace around such a class; its `<anon>` linkage name,
     // which gcc gives a nameless class with internal linkage, stands for it.
     let in_anonymous = path.as_deref().is_some_and(|path| {
