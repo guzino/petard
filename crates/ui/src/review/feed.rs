@@ -689,10 +689,10 @@ pub fn post_approve_async(
                 "tree_hash": tree_hash,
                 "note": note,
             });
-            let outcome = match ureq::post(&surface(REVIEW_APPROVE_PATH))
-                .timeout(Duration::from_millis(2500))
-                .send_json(body)
-            {
+            let outcome = match crate::human_key::send_json(
+                ureq::post(&surface(REVIEW_APPROVE_PATH)).timeout(Duration::from_millis(2500)),
+                &body,
+            ) {
                 Ok(_) => ReviewMutationOutcome::ToastOk(format!("Approved rev {revision}")),
                 Err(ureq::Error::Status(409, resp)) => {
                     let parsed = resp
@@ -964,9 +964,8 @@ fn post_github(
     let url = endpoints
         .host(&host_path)
         .unwrap_or_else(|| endpoints.surface(&format!("/api/projects/{project_id}/{tail}")));
-    let sent = ureq::post(&url)
-        .timeout(Duration::from_secs(120))
-        .send_json(&payload);
+    let sent =
+        crate::human_key::send_json(ureq::post(&url).timeout(Duration::from_secs(120)), &payload);
     wipe_pr_token(&mut payload);
     match sent {
         Ok(resp) => resp
@@ -1023,10 +1022,11 @@ pub fn post_force_approve_async(
             } else {
                 format!("Force approved rev {revision}")
             };
-            let outcome = match ureq::post(&surface(REVIEW_FORCE_APPROVE_PATH))
-                .timeout(Duration::from_millis(2500))
-                .send_json(body)
-            {
+            let outcome = match crate::human_key::send_json(
+                ureq::post(&surface(REVIEW_FORCE_APPROVE_PATH))
+                    .timeout(Duration::from_millis(2500)),
+                &body,
+            ) {
                 Ok(_) => ReviewMutationOutcome::ToastOk(ok_msg),
                 Err(ureq::Error::Status(code, _)) => {
                     ReviewMutationOutcome::ToastErr(format!("Force approve failed (HTTP {code})"))
@@ -1047,10 +1047,10 @@ pub fn post_delete_last_revision_async(
     std::thread::Builder::new()
         .name("petard-review-delete-last".into())
         .spawn(move || {
-            let outcome = match ureq::post(&surface(REVIEW_DELETE_LAST_PATH))
-                .timeout(Duration::from_millis(4000))
-                .send_json(serde_json::json!({}))
-            {
+            let outcome = match crate::human_key::send_json(
+                ureq::post(&surface(REVIEW_DELETE_LAST_PATH)).timeout(Duration::from_millis(4000)),
+                &serde_json::json!({}),
+            ) {
                 Ok(resp) => match resp.into_json::<serde_json::Value>() {
                     Ok(body) => ReviewMutationOutcome::DeletedLast {
                         deleted: body["deleted_revision"].as_u64().unwrap_or(0) as u32,
@@ -1168,10 +1168,10 @@ pub fn post_reject_async(
                 "hunk_ids": hunk_ids,
                 "constraint": constraint_val,
             });
-            let outcome = match ureq::post(&surface(REVIEW_REJECT_PATH))
-                .timeout(Duration::from_millis(2500))
-                .send_json(body)
-            {
+            let outcome = match crate::human_key::send_json(
+                ureq::post(&surface(REVIEW_REJECT_PATH)).timeout(Duration::from_millis(2500)),
+                &body,
+            ) {
                 Ok(_) => ReviewMutationOutcome::ToastOk(format!(
                     "Rejected rev {revision} - feedback sent to agent"
                 )),
@@ -1224,10 +1224,9 @@ pub fn delete_constraint_async(
         .name("petard-review-constraint-del".into())
         .spawn(move || {
             let url = format!("{}/{}", surface(CONSTRAINTS_PATH), percent_encode(&id));
-            let outcome = match ureq::delete(&url)
-                .timeout(Duration::from_millis(2000))
-                .call()
-            {
+            let outcome = match crate::human_key::call(
+                ureq::delete(&url).timeout(Duration::from_millis(2000)),
+            ) {
                 Ok(_) => ReviewMutationOutcome::ToastOk(format!("Retired constraint {id}")),
                 Err(ureq::Error::Status(code, _)) => {
                     ReviewMutationOutcome::ToastErr(format!("Retire failed (HTTP {code})"))
@@ -1278,18 +1277,20 @@ pub fn post_restore_snapshot_async(
                 surface(SNAPSHOTS_PATH),
                 percent_encode(&id)
             );
-            let outcome = match ureq::post(&url).timeout(Duration::from_millis(4000)).call() {
-                Ok(_) => ReviewMutationOutcome::ToastOk(format!("Restored snapshot {id}")),
-                Err(ureq::Error::Status(409, _)) => ReviewMutationOutcome::ToastErr(
-                    "Cannot restore snapshot while live target is attached (409)".into(),
-                ),
-                Err(ureq::Error::Status(code, _)) => {
-                    ReviewMutationOutcome::ToastErr(format!("Restore failed (HTTP {code})"))
-                }
-                Err(_) => {
-                    ReviewMutationOutcome::ToastErr("Restore failed (surface offline)".into())
-                }
-            };
+            let outcome =
+                match crate::human_key::call(ureq::post(&url).timeout(Duration::from_millis(4000)))
+                {
+                    Ok(_) => ReviewMutationOutcome::ToastOk(format!("Restored snapshot {id}")),
+                    Err(ureq::Error::Status(409, _)) => ReviewMutationOutcome::ToastErr(
+                        "Cannot restore snapshot while live target is attached (409)".into(),
+                    ),
+                    Err(ureq::Error::Status(code, _)) => {
+                        ReviewMutationOutcome::ToastErr(format!("Restore failed (HTTP {code})"))
+                    }
+                    Err(_) => {
+                        ReviewMutationOutcome::ToastErr("Restore failed (surface offline)".into())
+                    }
+                };
             push_outcome(&inbox, Some(&dirty), outcome);
         })
         .ok();

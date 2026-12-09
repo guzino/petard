@@ -14,6 +14,11 @@ mod disasm;
 mod eval;
 mod events;
 mod host_routes;
+#[cfg(test)]
+mod human_routes_tests;
+// Shared with petard-host and petard-ui (`#[path]`); only tests sign here.
+#[cfg_attr(not(test), allow(dead_code))]
+mod human_sig;
 mod ir;
 mod launch_env;
 mod mcp;

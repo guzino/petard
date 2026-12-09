@@ -5,8 +5,41 @@
 **Network exposure (SEC-0).** Both compose files publish MCP `:7400` and surface `:7410` on `127.0.0.1` only (`127.0.0.1:7400:7400`, `127.0.0.1:7410:7410`), so other machines on the LAN cannot reach them. Inside the container both still listen on `0.0.0.0` so Docker port forwarding works. Any local process on the Docker host can still call them:
 
 - **MCP `:7400` is outside the host Mutation Gate.** It is unauthenticated JSON-RPC. A client that connects to it directly bypasses host run control (step modes, gate pauses, Stop). Only `petard-host` should connect to it.
-- **Surface `:7410` routes are open to local callers**, except the host-only routes guarded by `PETARD_HOST_TOKEN` ([Bottom bar run control](#bottom-bar-run-control-surface-7410)). The desktop app holds no host token, so human routes such as `GET/POST /api/constraints` and read-only routes stay unguarded on purpose.
-- A unified human-session token for human-mutating routes, and MCP auth on `:7400`, are deferred to Memory tab phase M5.
+- **Surface `:7410` routes are open to local callers**, except the host-only routes guarded by `PETARD_HOST_TOKEN` ([Bottom bar run control](#bottom-bar-run-control-surface-7410)) and the human-only routes, which must be signed by the desktop app ([Human-only routes](#human-only-routes-signed-by-the-desktop-app-778)). Read-only routes and routes the agent may also take (`POST /api/constraints`, `POST /api/snapshots`) stay unguarded on purpose.
+- MCP auth on `:7400` is deferred to Memory tab phase M5.
+
+### Human-only routes: signed by the desktop app (#778)
+
+The agent's `terminal` commands and `continue` triggers run in the same container, as the same uid, as petard-control and petard-host, so they can reach every listener over `127.0.0.1`. Human-only actions are therefore checked by signature, not by where the caller is.
+
+- **Key.** On first run the desktop app creates an Ed25519 key pair in the user's config directory on the host: `%APPDATA%\Petard\human-signing-key.pk8` on Windows (next to `settings.json`), the app's data directory elsewhere (`~/.local/share/petard/`, `~/Library/Application Support/Petard/`), created owner-only (the file `0600`, a directory it creates `0700`; on Windows the user profile's ACL). The private key never enters the container, the workspace or any mounted folder.
+- **Public key.** The stack gets only the public key, as `PETARD_HUMAN_PUBKEY` (64 hex chars) from `.env` through both compose files. Settings > Connection > Human signing key shows the line to copy, and whether the running stack trusts this app's key (`GET /health` reports it as `human_key`, `null` when none is set). The app also writes it to `human-signing-key.pub`. Both daemons read it once at startup; the sandbox cannot change a running daemon's environment.
+- **Rotation.** Delete `human-signing-key.pk8` and restart the app: it creates a new pair. Put the new public key in `.env` and restart the stack. A key file that does not parse is reported in Settings and left alone.
+- **Signature.** Each human-only request carries three headers: `X-Petard-Human-Ts` (unix seconds), `X-Petard-Human-Nonce` (32 lowercase hex chars) and `X-Petard-Human-Sig` (128 hex chars), the Ed25519 signature over
+
+  ```text
+  METHOD\nPATH?QUERY\nhex(sha256(body))\nTS\nNONCE
+  ```
+
+  where `PATH?QUERY` is the request target exactly as sent (`PATH` alone without a query). The same code (`crates/control/src/human_sig.rs`) builds the string in the app and checks it in both daemons.
+- **Checks.** The service that performs the action verifies it before routing: the signature against the configured key, the timestamp within 60 s of its own clock, and the nonce not seen in that window (a bounded cache that only signed requests enter). petard-control passes the three headers through its host proxy unchanged; petard-host verifies them and accepts the prefixed target the app signed (`/api/host/model`, `/api/projects/:id/...`, `/api/github/...`, `/api/facts/...`), which names the same action.
+- **Refusals** are `401 {"ok": false, "error": "...", "detail": "..."}`: `human_signature_required` (a header is missing), `human_signature_invalid` (wrong key, or the method, target or body differ from what was signed), `human_signature_stale` (timestamp outside the window), `human_signature_replayed` (nonce already used), `human_key_not_configured` / `human_key_invalid` (no usable `PETARD_HUMAN_PUBKEY`: every human-only request is refused, never let through).
+- **Tests** sign with a fixed test key (`human_sig::test_keys`, test builds only). There is no bypass switch.
+
+Covered routes:
+
+| Listener | Method | Path | Also reached as |
+|----------|--------|------|-----------------|
+| Surface `:7410` | POST | `/api/review/approve`, `/api/review/force-approve`, `/api/review/reject` | - |
+| Surface `:7410` | POST | `/api/review/revisions/last` (delete the newest revision) | - |
+| Surface `:7410` | DELETE | `/api/constraints/:id` | - |
+| Surface `:7410` | POST | `/api/snapshots/:id/restore` | - |
+| Host `:7420` | POST | `/model`, `/model/key`, `/model/test` (`/model` can point `base_url` anywhere the stored key is then sent) | `/api/host/model*` |
+| Host `:7420` | POST | `/projects/:id/github/commit`, `/projects/:id/github/pr` | `/api/projects/:id/github/*`, `/api/host/projects/...` |
+| Host `:7420` | any but GET | `/github/session`, `/github/installation` | `/api/github/*` |
+| Host `:7420` | POST | `/facts/mcp/servers/{name}` (start or stop an external MCP server) | `/api/facts/mcp/servers/{name}` |
+
+None of these is an MCP tool, and no MCP tool or agent-side code holds the private key, so the agent cannot sign one.
 
 **Base URLs**
 
@@ -25,7 +58,7 @@ The desktop app and agents should prefer **surface** proxies (`/api/host/*`, `/a
 
 | Method | Path | Proxies to host | Notes |
 |--------|------|-----------------|-------|
-| GET | `/health` | — | `{ "ok": true, "host_guard": "on|off", "version": "0.1.0", "sandbox_backend": "docker|strong-docker|..." }`; fixed per process, never waits on the debugger |
+| GET | `/health` | — | `{ "ok": true, "host_guard": "on|off", "human_key": "<hex>|null", "version": "0.1.0", "sandbox_backend": "docker|strong-docker|..." }`; fixed per process, never waits on the debugger |
 | GET | `/api/host/status` | `GET /status` | Session snapshot |
 | GET | `/api/host/last_error` | `GET /last_error` | Same snapshot |
 | POST | `/api/host/start` | `POST /start` | Attach / stub turn |
@@ -52,14 +85,14 @@ The desktop app and agents should prefer **surface** proxies (`/api/host/*`, `/a
 | GET | `/api/review` | — | Projected source/IR review (`ProjectionView`, supports `scope`, `rev`, `base`, `etag` -> `304`) |
 | GET | `/api/review/context` | — | Expand folded context lines from frozen revision (or live tree when `evolving`) |
 | GET | `/api/review/patch` | — | Clean `text/plain` `git apply`-compatible patch (`a/<path>`, `b/<path>`) |
-| POST | `/api/review/approve` | — | Human-only approve (`409 Conflict` if stale); forwards to host `/review/feedback` |
-| POST | `/api/review/reject` | — | Human-only reject with note (+ optional constraint); forwards to host `/review/feedback` |
+| POST | `/api/review/approve` | — | Human-only, signed: approve (`409 Conflict` if stale); forwards to host `/review/feedback` |
+| POST | `/api/review/reject` | — | Human-only, signed: reject with note (+ optional constraint); forwards to host `/review/feedback` |
 | POST | `/api/review/session` | — | Host-only: register active project root & capture per-project baseline |
 | POST | `/api/review/touch` | — | Host-only: notify `workspace_write` for 400 ms debounced live diff |
 | GET/POST | `/api/constraints` | — | List active constraints (+ `hash`) / add human-authored `contract` or `intent` |
-| DELETE | `/api/constraints/:id` | — | Human-only: retire constraint (`active: false` in IR, audit trail kept) |
+| DELETE | `/api/constraints/:id` | — | Human-only, signed: retire constraint (`active: false` in IR, audit trail kept) |
 | GET/POST | `/api/snapshots` | — | List or create IR + workspace snapshot |
-| POST | `/api/snapshots/:id/restore` | — | Human-only: restore snapshot (`409` if live target attached) |
+| POST | `/api/snapshots/:id/restore` | — | Human-only, signed: restore snapshot (`409` if live target attached) |
 | GET | `/review/*` | — | Review files: `ir.json`, `DIFF.ir.patch` (written by `project`) |
 | WS | `/ws` | — | Live op, target, and review events |
 

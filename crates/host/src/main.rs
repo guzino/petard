@@ -15,6 +15,12 @@ mod fast_lane;
 mod github;
 mod github_auth;
 mod github_pr;
+#[cfg(test)]
+mod human_routes_tests;
+// Shared with petard-control and petard-ui so all three build the same signed string (#778).
+#[path = "../../control/src/human_sig.rs"]
+#[allow(dead_code)]
+mod human_sig;
 mod mcp_ext;
 mod mount;
 mod multiagent;
@@ -461,6 +467,9 @@ struct HostState {
     run_notify: Arc<Notify>,
     /// `X-Petard-Host-Token` for control's guarded host routes.
     host_token: Option<String>,
+    /// The desktop app's public key: human-only routes ([`human_route`]) must be signed
+    /// with its private key, which never enters the sandbox (#778).
+    human: Arc<human_sig::Verifier>,
     /// Ordered `POST /events/{agent_state,chat_state,project_state,project_job,facts_changed}` queue; started on first publish.
     publisher: Option<mpsc::UnboundedSender<Publish>>,
     /// Fires once the latest `run_gate` push has been answered by control. A released turn
@@ -656,6 +665,7 @@ impl HostState {
             },
             run_notify: Arc::new(Notify::new()),
             host_token: review_client::host_token_from_env(),
+            human: Arc::new(human_sig::Verifier::from_env()),
             publisher: None,
             gate_ack: None,
             jobs: std::collections::BTreeMap::new(),
@@ -3123,6 +3133,47 @@ fn github_install_route(path: &str) -> bool {
     matches!(path, "/github/installation" | "/api/github/installation")
 }
 
+/// Human-only routes on this API (#778): they run only with the desktop app's signature.
+/// Each test mirrors the router in `handle_http`, so no spelling of the action skips it.
+/// - model settings: `POST /model` (can point `base_url` anywhere the stored key is then
+///   sent), `/model/key`, `/model/test` (sends the key to the configured endpoint);
+/// - git: `POST /projects/:id/github/commit` and `/github/pr`;
+/// - GitHub session and installation hand-off (any method but `GET`);
+/// - starting or stopping an external MCP server: `POST /facts/mcp/servers/{name}`.
+fn human_route(method: &str, path: &str) -> bool {
+    (method == "POST" && matches!(path, "/model" | "/model/key" | "/model/test"))
+        || github_pr::route_publish(method, path).is_some()
+        || (method != "GET" && (github_human_route(path).is_some() || github_install_route(path)))
+        || (method == "POST" && path.starts_with("/facts/mcp/servers/"))
+}
+
+/// Checks the signature on a [`human_route`]. The desktop app may reach the route directly
+/// or through petard-control's proxy (`/api/host/*`, `/api/projects/*`, `/api/github/*`,
+/// `/api/facts/*`), which strips the prefix it signed; those prefixed forms name this same
+/// action, so a signature over any of them is accepted here, and only here.
+fn authorize_human(
+    verifier: &human_sig::Verifier,
+    method: &str,
+    path: &str,
+    query: &str,
+    body: &[u8],
+    headers: &std::collections::HashMap<String, String>,
+) -> std::result::Result<(), (u16, Value)> {
+    let targets: Vec<String> = [String::new(), "/api".into(), "/api/host".into()]
+        .iter()
+        .map(|prefix| human_sig::path_and_query(&format!("{prefix}{path}"), query))
+        .collect();
+    verifier
+        .verify(
+            method,
+            &targets,
+            body,
+            |name| headers.get(name).cloned(),
+            human_sig::now_secs(),
+        )
+        .map_err(|r| (r.status, r.json()))
+}
+
 fn query_param(query: &str, key: &str) -> Option<String> {
     for pair in query.split('&') {
         if pair.is_empty() {
@@ -4548,6 +4599,14 @@ async fn handle_http(stream: &mut TcpStream, state: Arc<Mutex<HostState>>) -> Re
         Ok(b) => b,
         Err((status, body)) => return write_json(stream, status, &body).await,
     };
+    if human_route(&method, &path) {
+        let verifier = Arc::clone(&state.lock().await.human);
+        if let Err((status, body)) =
+            authorize_human(&verifier, &method, &path, &query, &body_bytes, &headers)
+        {
+            return write_json(stream, status, &body).await;
+        }
+    }
     let mut body_json: Value = if body_bytes.is_empty() {
         Value::Null
     } else {
@@ -5128,6 +5187,12 @@ async fn main() -> Result<()> {
         "petard-host starting"
     );
     let state = Arc::new(Mutex::new(HostState::new(control, workspace, model)));
+    if let Some(reason) = state.lock().await.human.unconfigured_reason() {
+        tracing::warn!(
+            "{} {reason}: model settings, git commit/PR, GitHub session and MCP server start refuse every request",
+            human_sig::PUBKEY_ENV
+        );
+    }
     let surface = state.lock().await.surface_url.clone();
     spawn_guard_refresh(&state, surface);
     facts::spawn_ticker(Arc::clone(&state));
@@ -5370,6 +5435,10 @@ y",
     pub(crate) fn test_state(surface: &str) -> Arc<Mutex<HostState>> {
         let mut st = HostState::new("127.0.0.1:1".into(), std::env::temp_dir(), model(false));
         st.surface_url = surface.to_string();
+        // Trusts the fixed test key; `human_routes_tests::send_signed` signs with it.
+        st.human = Arc::new(human_sig::Verifier::new(Some(&human_sig::public_key_hex(
+            &human_sig::test_keys::human(),
+        ))));
         Arc::new(Mutex::new(st))
     }
 
@@ -5568,28 +5637,9 @@ y",
         assert_eq!(state.lock().await.turn_inbox.len(), 1);
     }
 
+    /// `POST /model` signed with the test key, as the desktop app sends it (#778).
     async fn post_model(state: &Arc<Mutex<HostState>>, body: Value) -> (u16, Value) {
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-        let st = Arc::clone(state);
-        tokio::spawn(async move {
-            let (mut sock, _) = listener.accept().await.unwrap();
-            handle_http(&mut sock, st).await.unwrap();
-        });
-        let body = body.to_string();
-        let mut sock = TcpStream::connect(addr).await.unwrap();
-        let req = format!(
-            "POST /model HTTP/1.1\r\nHost: x\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
-            body.len()
-        );
-        sock.write_all(req.as_bytes()).await.unwrap();
-        let mut raw = String::new();
-        sock.read_to_string(&mut raw).await.unwrap();
-        let code = raw[9..12].parse().unwrap();
-        (
-            code,
-            serde_json::from_str(raw.split_once("\r\n\r\n").unwrap().1).unwrap(),
-        )
+        crate::human_routes_tests::send_signed(state, "POST", "/model", &body.to_string()).await
     }
 
     /// A refused `POST /model` changes nothing, even fields it lists before the bad one.

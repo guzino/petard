@@ -1288,8 +1288,8 @@ fn post_secret_json(
     let bytes = TransientToken::from_bytes(bytes?);
     let url = post_target(endpoints::current().candidates(path_surface, path_host))
         .ok_or_else(|| "no endpoint configured".to_string())?;
-    let result = ureq::post(&url)
-        .timeout(POST_TIMEOUT)
+    // The GitHub session and installation hand-offs are human-only (#778).
+    let result = crate::human_key::signed(ureq::post(&url).timeout(POST_TIMEOUT), bytes.as_bytes())
         .set("Content-Type", "application/json")
         .send_bytes(bytes.as_bytes());
     drop(bytes);

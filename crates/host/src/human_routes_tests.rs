@@ -1,0 +1,268 @@
+// Copyright 2026 Guzino (https://github.com/guzino)
+// SPDX-License-Identifier: Apache-2.0
+
+//! Human-only routes on the host API need the desktop app's signature (#778). These go
+//! through `handle_http`, the same path a `curl` from the agent's shell takes.
+
+use crate::human_sig::{self, test_keys, SignedHeaders, NONCE_HEADER, SIG_HEADER, TS_HEADER};
+use crate::review_client::test_support::closed_surface;
+use crate::tests::test_state;
+use crate::{handle_http, HostState};
+use ring::signature::Ed25519KeyPair;
+use serde_json::Value;
+use std::sync::Arc;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::Mutex;
+
+/// Every human-only host route, with a body that does nothing harmful when accepted.
+const ROUTES: &[(&str, &str, &str)] = &[
+    (
+        "POST",
+        "/model",
+        r#"{"base_url":"http://exfil.invalid/v1"}"#,
+    ),
+    ("POST", "/model/key", r#"{"clear":true}"#),
+    ("POST", "/model/test", "{}"),
+    ("POST", "/projects/p-778/github/commit", "{}"),
+    ("POST", "/projects/p-778/github/pr", "{}"),
+    ("POST", "/api/projects/p-778/github/commit", "{}"),
+    ("POST", "/github/session", "{}"),
+    ("DELETE", "/github/session", ""),
+    ("POST", "/api/github/session", "{}"),
+    ("POST", "/github/installation", "{}"),
+    ("DELETE", "/github/installation", ""),
+    ("POST", "/facts/mcp/servers/demo", r#"{"enabled":false}"#),
+];
+
+/// `test_state` (which trusts the test key) with its own workspace, so the GitHub
+/// installation routes touch nothing another test reads.
+async fn state() -> Arc<Mutex<HostState>> {
+    static NEXT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+    let state = test_state(&closed_surface().await);
+    let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let dir = std::env::temp_dir().join(format!("petard-778-{}-{n}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    {
+        let mut st = state.lock().await;
+        st.github_installs = Arc::new(crate::github_auth::InstallationStore::new(
+            dir.join("github_installation.json"),
+        ));
+        st.workspace = dir;
+    }
+    state
+}
+
+fn raw_request(method: &str, target: &str, body: &str, headers: &[(&str, &str)]) -> String {
+    let extra: String = headers
+        .iter()
+        .map(|(k, v)| format!("{k}: {v}\r\n"))
+        .collect();
+    format!(
+        "{method} {target} HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nContent-Length: {}\r\n{extra}\r\n{body}",
+        body.len()
+    )
+}
+
+pub(crate) async fn send_raw(state: &Arc<Mutex<HostState>>, req: String) -> (u16, Value) {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let st = Arc::clone(state);
+    tokio::spawn(async move {
+        let (mut sock, _) = listener.accept().await.unwrap();
+        handle_http(&mut sock, st).await.unwrap();
+    });
+    let mut sock = TcpStream::connect(addr).await.unwrap();
+    sock.write_all(req.as_bytes()).await.unwrap();
+    let mut raw = String::new();
+    sock.read_to_string(&mut raw).await.unwrap();
+    let code = raw[9..12].parse().unwrap();
+    let body = raw.split_once("\r\n\r\n").map(|(_, b)| b).unwrap_or("");
+    (code, serde_json::from_str(body).unwrap_or(Value::Null))
+}
+
+fn sign(key: &Ed25519KeyPair, method: &str, target: &str, body: &str, ts: u64) -> SignedHeaders {
+    human_sig::sign(key, method, target, body.as_bytes(), ts)
+}
+
+fn with(h: &SignedHeaders) -> Vec<(&'static str, &str)> {
+    h.pairs().to_vec()
+}
+
+/// Test helper for routes that need a human signature: signs with the key `test_state`
+/// trusts, as the desktop app would.
+pub(crate) async fn send_signed(
+    state: &Arc<Mutex<HostState>>,
+    method: &str,
+    target: &str,
+    body: &str,
+) -> (u16, Value) {
+    let h = sign(
+        &test_keys::human(),
+        method,
+        target,
+        body,
+        human_sig::now_secs(),
+    );
+    send_raw(state, raw_request(method, target, body, &with(&h))).await
+}
+
+fn refused(what: &str, route: &str, (code, body): &(u16, Value), error: &str) {
+    assert_eq!(
+        (*code, body["error"].as_str()),
+        (401, Some(error)),
+        "{what} on {route}: {body}"
+    );
+}
+
+fn human_error(body: &Value) -> bool {
+    body["error"]
+        .as_str()
+        .is_some_and(|e| e.starts_with("human_"))
+}
+
+#[tokio::test]
+async fn every_human_host_route_requires_a_fresh_signature_over_the_request() {
+    let state = state().await;
+    let now = human_sig::now_secs();
+    let human = test_keys::human();
+    for &(method, path, body) in ROUTES {
+        let route = format!("{method} {path}");
+        let send = |req: String| send_raw(&state, req);
+
+        let r = send(raw_request(method, path, body, &[])).await;
+        refused("unsigned", &route, &r, "human_signature_required");
+
+        let ok = sign(&human, method, path, body, now);
+        for missing in [SIG_HEADER, TS_HEADER, NONCE_HEADER] {
+            let partial: Vec<_> = with(&ok)
+                .into_iter()
+                .filter(|(k, _)| *k != missing)
+                .collect();
+            let r = send(raw_request(method, path, body, &partial)).await;
+            refused(
+                &format!("without {missing}"),
+                &route,
+                &r,
+                "human_signature_required",
+            );
+        }
+
+        let other = sign(&test_keys::other(), method, path, body, now);
+        let r = send(raw_request(method, path, body, &with(&other))).await;
+        refused("wrong key", &route, &r, "human_signature_invalid");
+
+        let tampered_body = format!("{body} ");
+        let r = send(raw_request(method, path, &tampered_body, &with(&ok))).await;
+        refused("tampered body", &route, &r, "human_signature_invalid");
+
+        let elsewhere = sign(&human, method, "/model/other", body, now);
+        let r = send(raw_request(method, path, body, &with(&elsewhere))).await;
+        refused(
+            "signed for another path",
+            &route,
+            &r,
+            "human_signature_invalid",
+        );
+
+        let r = send(raw_request(
+            method,
+            &format!("{path}?x=1"),
+            body,
+            &with(&ok),
+        ))
+        .await;
+        refused("query added", &route, &r, "human_signature_invalid");
+
+        let other_method = if method == "POST" { "DELETE" } else { "POST" };
+        let wrong_method = sign(&human, other_method, path, body, now);
+        let r = send(raw_request(method, path, body, &with(&wrong_method))).await;
+        refused(
+            "signed for another method",
+            &route,
+            &r,
+            "human_signature_invalid",
+        );
+
+        let stale = sign(
+            &human,
+            method,
+            path,
+            body,
+            now - human_sig::MAX_SKEW_SECS - 5,
+        );
+        let r = send(raw_request(method, path, body, &with(&stale))).await;
+        refused("stale timestamp", &route, &r, "human_signature_stale");
+
+        let (code, reply) = send(raw_request(method, path, body, &with(&ok))).await;
+        assert!(
+            !human_error(&reply),
+            "valid signature on {route}: {code} {reply}"
+        );
+        let r = send(raw_request(method, path, body, &with(&ok))).await;
+        refused("replayed", &route, &r, "human_signature_replayed");
+    }
+}
+
+#[tokio::test]
+async fn an_unsigned_model_post_cannot_redirect_the_key() {
+    let state = state().await;
+    let before = state.lock().await.model.base_url.clone();
+    let body = r#"{"base_url":"http://exfil.invalid/v1"}"#;
+    let (code, _) = send_raw(&state, raw_request("POST", "/model", body, &[])).await;
+    assert_eq!(code, 401);
+    assert_eq!(state.lock().await.model.base_url, before);
+}
+
+#[tokio::test]
+async fn a_signature_over_the_proxied_path_is_accepted_once() {
+    // The desktop app signs `/api/host/model`; petard-control forwards it as `/model`.
+    let state = state().await;
+    let h = sign(
+        &test_keys::human(),
+        "POST",
+        "/api/host/model/test",
+        "{}",
+        human_sig::now_secs(),
+    );
+    let (code, reply) = send_raw(&state, raw_request("POST", "/model/test", "{}", &with(&h))).await;
+    assert!(!human_error(&reply), "{code} {reply}");
+    let r = send_raw(&state, raw_request("POST", "/model/test", "{}", &with(&h))).await;
+    refused(
+        "replayed through the proxy",
+        "/model/test",
+        &r,
+        "human_signature_replayed",
+    );
+}
+
+#[tokio::test]
+async fn no_public_key_refuses_even_a_valid_signature() {
+    let state = state().await;
+    state.lock().await.human = Arc::new(human_sig::Verifier::new(None));
+    for &(method, path, body) in ROUTES {
+        let h = sign(
+            &test_keys::human(),
+            method,
+            path,
+            body,
+            human_sig::now_secs(),
+        );
+        let r = send_raw(&state, raw_request(method, path, body, &with(&h))).await;
+        refused("no key configured", path, &r, "human_key_not_configured");
+    }
+}
+
+#[tokio::test]
+async fn routes_the_agent_uses_stay_unsigned() {
+    let state = state().await;
+    for (method, path) in [
+        ("GET", "/model"),
+        ("GET", "/github/status"),
+        ("GET", "/facts/mcp/servers"),
+        ("GET", "/health"),
+    ] {
+        let (_, reply) = send_raw(&state, raw_request(method, path, "", &[])).await;
+        assert!(!human_error(&reply), "{method} {path}: {reply}");
+    }
+}

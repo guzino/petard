@@ -54,6 +54,9 @@ fn health_body(host: &HostRoutes, sandbox_backend: &str) -> String {
     json!({
         "ok": true,
         "host_guard": host.guard_label(),
+        // The public key human-only routes are checked against (not a secret), so the
+        // desktop app can tell whether the stack trusts its key.
+        "human_key": host.human_key(),
         "version": env!("CARGO_PKG_VERSION"),
         "sandbox_backend": sandbox_backend,
     })
@@ -220,6 +223,22 @@ async fn handle_conn(
     let n = raw.len();
     let req = String::from_utf8_lossy(&raw);
 
+    // Before any routing: a human-only action runs only when the desktop app signed it.
+    if HostRoutes::is_human_route(method, path) {
+        if let Err(reply) =
+            host.authorize_human(method, path, query, &body, |h| header_value(&head_str, h))
+        {
+            let body = reply.body.map(|b| b.to_string()).unwrap_or_default();
+            return write_http(
+                &mut stream,
+                reply.status,
+                "application/json; charset=utf-8",
+                body.as_bytes(),
+            )
+            .await;
+        }
+    }
+
     if is_websocket_upgrade(&req) && path == "/ws" {
         return accept_ws_with_preface(stream, &raw[..n], bus).await;
     }
@@ -258,10 +277,12 @@ async fn handle_conn(
         )
         .await;
     }
+    // petard-host checks the signature on its own human-only routes (#778); pass it on.
+    let human = human_sig_headers(&head_str);
     if let Some(rest) = path.strip_prefix("/api/host") {
         let sub = if rest.is_empty() { "/status" } else { rest };
         let sub = with_query(sub, query);
-        return proxy_host(&mut stream, method_of(&req), &sub, body_of(&raw)).await;
+        return proxy_host(&mut stream, method_of(&req), &sub, body_of(&raw), &human).await;
     }
     if path == "/api/project"
         || path.starts_with("/api/project/")
@@ -270,11 +291,11 @@ async fn handle_conn(
     {
         let sub = path.trim_start_matches("/api");
         let sub = with_query(sub, query);
-        return proxy_host(&mut stream, method_of(&req), &sub, body_of(&raw)).await;
+        return proxy_host(&mut stream, method_of(&req), &sub, body_of(&raw), &human).await;
     }
     if let Some(sub) = github_session_host_path(path) {
         let sub = with_query(sub, query);
-        return proxy_host(&mut stream, method_of(&req), &sub, body_of(&raw)).await;
+        return proxy_host(&mut stream, method_of(&req), &sub, body_of(&raw), &human).await;
     }
     if path == "/api/chat" || path.starts_with("/api/chat/") {
         let sub = if path == "/api/chat" {
@@ -283,19 +304,19 @@ async fn handle_conn(
             path.trim_start_matches("/api")
         };
         let sub = with_query(sub, query);
-        return proxy_host(&mut stream, method_of(&req), &sub, body_of(&raw)).await;
+        return proxy_host(&mut stream, method_of(&req), &sub, body_of(&raw), &human).await;
     }
     if let Some(sub) = index_status_subpath(path) {
         let sub = with_query(sub, query);
-        return proxy_host(&mut stream, method_of(&req), &sub, body_of(&raw)).await;
+        return proxy_host(&mut stream, method_of(&req), &sub, body_of(&raw), &human).await;
     }
     if let Some(sub) = facts_subpath(path) {
         let sub = with_query(sub, query);
-        return proxy_host(&mut stream, method_of(&req), &sub, body_of(&raw)).await;
+        return proxy_host(&mut stream, method_of(&req), &sub, body_of(&raw), &human).await;
     }
     if let Some(sub) = terminal_subpath(path) {
         let sub = with_query(sub, query);
-        return proxy_host(&mut stream, method_of(&req), &sub, body_of(&raw)).await;
+        return proxy_host(&mut stream, method_of(&req), &sub, body_of(&raw), &human).await;
     }
     if path == "/api/debug/lease" && method_of(&req) == "GET" {
         let lease_arc = Arc::clone(&state.lock().await.debugger_lease);
@@ -1098,7 +1119,7 @@ async fn forward_feedback(base: &str, payload: &Value) -> Value {
     let body = payload.to_string();
     let sent = tokio::time::timeout(
         FEEDBACK_TIMEOUT,
-        forward_http(&addr, "POST", "/review/feedback", body.as_bytes()),
+        forward_http(&addr, "POST", "/review/feedback", body.as_bytes(), &[]),
     )
     .await;
     match sent {
@@ -1249,6 +1270,7 @@ async fn proxy_host(
     method: &str,
     subpath: &str,
     body: Vec<u8>,
+    human: &[(&str, String)],
 ) -> Result<()> {
     let base = host_base();
     let url_path = match subpath {
@@ -1274,7 +1296,7 @@ async fn proxy_host(
             .await;
         }
     };
-    match forward_http(&host_addr, method, url_path, &body).await {
+    match forward_http(&host_addr, method, url_path, &body, human).await {
         Ok((code, body)) => {
             write_http(stream, code, "application/json; charset=utf-8", &body).await
         }
@@ -1307,12 +1329,37 @@ fn host_addr(base: &str) -> Option<String> {
     )
 }
 
-async fn forward_http(addr: &str, method: &str, path: &str, body: &[u8]) -> Result<(u16, Vec<u8>)> {
+/// The desktop app's signature headers on a request, to pass through to petard-host, which
+/// checks them on its own human-only routes. Values outside `[0-9a-f]` are dropped (they
+/// cannot verify anyway), so nothing else can be spliced into the forwarded head.
+fn human_sig_headers(head: &str) -> Vec<(&'static str, String)> {
+    crate::human_sig::HEADERS
+        .iter()
+        .filter_map(|&name| {
+            let v = header_value(head, name)?;
+            v.bytes()
+                .all(|b| b.is_ascii_hexdigit())
+                .then_some((name, v))
+        })
+        .collect()
+}
+
+async fn forward_http(
+    addr: &str,
+    method: &str,
+    path: &str,
+    body: &[u8],
+    extra_headers: &[(&str, String)],
+) -> Result<(u16, Vec<u8>)> {
     let mut up = TcpStream::connect(addr)
         .await
         .with_context(|| format!("connect petard-host at {addr}"))?;
+    let extra: String = extra_headers
+        .iter()
+        .map(|(k, v)| format!("{k}: {v}\r\n"))
+        .collect();
     let req = format!(
-        "{method} {path} HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n",
+        "{method} {path} HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: {}\r\n{extra}\r\n",
         body.len()
     );
     up.write_all(req.as_bytes()).await?;
@@ -1637,6 +1684,41 @@ mod tests {
         assert_eq!(github_session_host_path("/api/projects/p/github/pr"), None);
     }
 
+    /// petard-host checks the signature on its human-only routes (#778), so the proxy must
+    /// pass the three headers through unchanged, and nothing that could split the head.
+    #[tokio::test]
+    async fn host_proxy_passes_the_human_signature_through() {
+        let head = "POST /api/host/model HTTP/1.1\r\nX-Petard-Human-Sig: ab12\r\nx-petard-human-ts: 1700000000\r\nX-Petard-Human-Nonce: 0f0f\r\nX-Other: 1\r\n\r\n";
+        let human = human_sig_headers(head);
+        assert_eq!(
+            human,
+            vec![
+                (crate::human_sig::SIG_HEADER, "ab12".to_string()),
+                (crate::human_sig::TS_HEADER, "1700000000".to_string()),
+                (crate::human_sig::NONCE_HEADER, "0f0f".to_string()),
+            ]
+        );
+        let spliced = "POST /x HTTP/1.1\r\nX-Petard-Human-Sig: ab X-Evil: 1\r\n\r\n";
+        assert!(human_sig_headers(spliced).is_empty());
+
+        let (base, host) = fake_host(200).await;
+        let addr = host_addr(&base).unwrap();
+        let (code, _) = forward_http(&addr, "POST", "/model", b"{}", &human)
+            .await
+            .unwrap();
+        assert_eq!(code, 200);
+        let req = host.await.unwrap();
+        assert!(req.starts_with("POST /model HTTP/1.1\r\n"), "{req}");
+        for line in [
+            "x-petard-human-sig: ab12\r\n",
+            "x-petard-human-ts: 1700000000\r\n",
+            "x-petard-human-nonce: 0f0f\r\n",
+        ] {
+            assert!(req.contains(line), "{line:?} missing from {req}");
+        }
+        assert!(!req.to_ascii_lowercase().contains("x-other"), "{req}");
+    }
+
     fn feedback() -> Value {
         json!({ "decision": "reject", "revision": 2, "note": "guard", "hunk_ids": [], "constraint_id": null })
     }
@@ -1683,14 +1765,19 @@ mod tests {
     #[test]
     fn health_reports_guard_version_and_sandbox_backend() {
         let gate = Arc::new(crate::debug::InterruptGate::default());
-        for (token, guard) in [(None, "off"), (Some("s3cre".to_string()), "on")] {
-            let host = HostRoutes::new(Arc::clone(&gate), token);
+        let key = "ab".repeat(32);
+        for (token, guard, human_key) in [
+            (None, "off", None),
+            (Some("s3cre".to_string()), "on", Some(key.as_str())),
+        ] {
+            let host = HostRoutes::new(Arc::clone(&gate), token).with_human_key(human_key);
             let body: Value = serde_json::from_str(&health_body(&host, "docker")).unwrap();
             assert_eq!(
                 body,
                 json!({
                     "ok": true,
                     "host_guard": guard,
+                    "human_key": human_key,
                     "version": env!("CARGO_PKG_VERSION"),
                     "sandbox_backend": "docker",
                 })
@@ -2405,7 +2492,7 @@ mod tests {
             facts_subpath("/api/facts/items/guideline%3Aagents%3AAGENTS.md").unwrap(),
             "x=1",
         );
-        let (code, body) = forward_http(&addr.to_string(), "GET", &sub, b"")
+        let (code, body) = forward_http(&addr.to_string(), "GET", &sub, b"", &[])
             .await
             .unwrap();
         assert_eq!(code, 409);
@@ -2442,7 +2529,7 @@ mod tests {
         });
 
         let payload = br#"{"message":"focus on 0x401000","turn_id":"t-1"}"#;
-        let (code, body) = forward_http(&addr.to_string(), "POST", sub, payload)
+        let (code, body) = forward_http(&addr.to_string(), "POST", sub, payload, &[])
             .await
             .unwrap();
         assert_eq!(code, 200);
@@ -2450,7 +2537,7 @@ mod tests {
         assert_eq!(parsed["accepted"], "steer");
         assert_eq!(parsed["agent_id"], "primary");
 
-        let (code2, body2) = forward_http(&addr.to_string(), "POST", sub, payload)
+        let (code2, body2) = forward_http(&addr.to_string(), "POST", sub, payload, &[])
             .await
             .unwrap();
         assert_eq!(code2, 409);

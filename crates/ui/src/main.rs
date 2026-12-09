@@ -21,6 +21,11 @@ mod entry;
 mod facts;
 mod github;
 mod github_session;
+mod human_key;
+// Shared with petard-control and petard-host so all three build the same signed string (#778).
+#[path = "../../control/src/human_sig.rs"]
+#[allow(dead_code)]
+mod human_sig;
 mod icons;
 mod ir_graph;
 mod key_store;
@@ -220,6 +225,9 @@ pub(crate) struct StatusSnapshot {
     /// Control surface version and sandbox backend from `/health` (absent on older stacks).
     pub(crate) health_version: Option<String>,
     pub(crate) health_sandbox_backend: Option<String>,
+    /// Public key the stack checks human-only requests against (#778); `None` when it has
+    /// none, so approve, restore, git and model settings are refused.
+    pub(crate) health_human_key: Option<String>,
 }
 
 impl Default for StatusSnapshot {
@@ -232,6 +240,7 @@ impl Default for StatusSnapshot {
             surface_latency_ms: None,
             health_version: None,
             health_sandbox_backend: None,
+            health_human_key: None,
         }
     }
 }
@@ -242,6 +251,7 @@ pub(crate) struct SurfaceHealth {
     pub(crate) host_guard: Option<String>,
     pub(crate) version: Option<String>,
     pub(crate) sandbox_backend: Option<String>,
+    pub(crate) human_key: Option<String>,
 }
 
 pub(crate) fn parse_health(value: &serde_json::Value) -> SurfaceHealth {
@@ -257,6 +267,7 @@ pub(crate) fn parse_health(value: &serde_json::Value) -> SurfaceHealth {
         host_guard: field("host_guard"),
         version: field("version"),
         sandbox_backend: field("sandbox_backend"),
+        human_key: field("human_key"),
     }
 }
 
@@ -4836,6 +4847,7 @@ fn ping_host_with(
             surface_latency_ms,
             health_version: health.version.clone(),
             health_sandbox_backend: health.sandbox_backend.clone(),
+            health_human_key: health.human_key.clone(),
         };
     for (source, url) in eps.candidates("/api/host/status", "/status") {
         match fetch(&url, Duration::from_millis(800)) {
@@ -4997,6 +5009,8 @@ fn wgpu_options() -> egui_wgpu::WgpuConfiguration {
 fn main() -> eframe::Result<()> {
     logging::init(log_dir());
     migrate_legacy_storage();
+    // Next to settings.json, on this machine only: never in a workspace or mounted folder.
+    human_key::init(settings_path().as_deref().and_then(Path::parent));
     let (settings, settings_notice) = SettingsStore::open(settings_path());
     let prefs = settings.get();
     endpoints::configure(prefs.connection.endpoints());
@@ -5588,6 +5602,7 @@ mod tests {
                 host_guard: Some("off".into()),
                 version: None,
                 sandbox_backend: None,
+                human_key: None,
             }
         );
         assert_eq!(

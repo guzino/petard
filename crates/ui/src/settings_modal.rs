@@ -921,6 +921,8 @@ fn draw_connection_page(
         },
     );
 
+    human_key_row(ui, t, snap.health_human_key.as_deref(), effect);
+
     if shell::themed_secondary_button(ui, t, "Reset section to defaults", true).clicked() {
         let def = ConnectionSettings::default();
         state.staged_surface_url = def.surface_url.clone();
@@ -929,6 +931,68 @@ fn draw_connection_page(
         endpoints::configure(mctx.store.get().connection.endpoints());
         effect.settings_changed = true;
     }
+}
+
+/// One line on whether the stack trusts this app's signing key (#778), and whether it is a
+/// warning. `stack` is `GET /health`'s `human_key`: `None` on a stack that has none (or
+/// predates the field), so human-only actions are refused there.
+fn human_key_state(own: Result<&str, &str>, stack: Option<&str>) -> (String, bool) {
+    match (own, stack) {
+        (Err(e), _) => (format!("No signing key: {e}"), true),
+        (Ok(own), Some(stack)) if own.eq_ignore_ascii_case(stack) => {
+            ("The stack trusts this app's key.".into(), false)
+        }
+        (Ok(_), Some(_)) => (
+            "The stack trusts a different key: set PETARD_HUMAN_PUBKEY below and restart it."
+                .into(),
+            true,
+        ),
+        (Ok(_), None) => (
+            "The stack has no key, so it refuses approve, restore, git and model changes. Set PETARD_HUMAN_PUBKEY below in .env and restart it."
+                .into(),
+            true,
+        ),
+    }
+}
+
+fn human_key_row(
+    ui: &mut Ui,
+    t: &Tokens,
+    stack_key: Option<&str>,
+    effect: &mut SettingsModalEffect,
+) {
+    let status = crate::human_key::status();
+    let own = status.public_key.as_deref().map_err(String::as_str);
+    let (line, warn) = human_key_state(own, stack_key);
+    setting_row(
+        ui,
+        t,
+        "Human signing key",
+        SourceTag::ReadOnly,
+        "Approve, reject, constraint retirement, snapshot restore, git actions and model settings are signed with a key that stays on this machine. The stack only gets the public key. Delete the key file and restart the app to rotate it.",
+        |ui| {
+            ui.label(
+                RichText::new(line)
+                    .size(11.5)
+                    .color(if warn { t.amber } else { t.cyan }),
+            );
+            if let Ok(public) = own {
+                let env_line = format!("{}={public}", crate::human_sig::PUBKEY_ENV);
+                ui.label(RichText::new(&env_line).size(11.0).color(t.ink));
+                if shell::themed_secondary_button(ui, t, "Copy for .env", true).clicked() {
+                    ui.ctx().copy_text(env_line);
+                    effect.toast = Some("Copied PETARD_HUMAN_PUBKEY for .env".into());
+                }
+            }
+            if let Some(path) = &status.path {
+                ui.label(
+                    RichText::new(format!("Key file: {}", path.display()))
+                        .size(11.0)
+                        .color(t.muted),
+                );
+            }
+        },
+    );
 }
 
 fn spawn_test_surface(
@@ -2394,6 +2458,16 @@ fn open_settings_folder(path: &Path) {
 mod tests {
     use super::*;
     use eframe::egui::{Event, Modifiers, PointerButton, Pos2, RawInput, Rect};
+
+    #[test]
+    fn human_key_state_warns_unless_the_stack_trusts_this_key() {
+        let own = "ab".repeat(32);
+        assert!(!human_key_state(Ok(&own), Some(&own.to_uppercase())).1);
+        let (line, warn) = human_key_state(Ok(&own), None);
+        assert!(warn && line.contains("PETARD_HUMAN_PUBKEY"), "{line}");
+        assert!(human_key_state(Ok(&own), Some(&"cd".repeat(32))).1);
+        assert!(human_key_state(Err("no dir"), Some(&own)).1);
+    }
 
     #[test]
     fn settings_frame_is_borderless_with_the_shared_header_at_every_width() {
