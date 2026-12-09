@@ -55,25 +55,35 @@ impl DebugSession {
 
     /// Upsert the IR process node for `pid`, keeping what `launch` recorded on it
     /// (`env_defaults`, `aslr_disabled`), the exiting stop's `final_state` and the
-    /// `forced_returns` and `signal_events` events and the `signal_policy` changes, so
+    /// `forced_returns`, `signal_events` and `faults` events and the `signal_policy` changes, so
     /// the evidence survives later state changes.
     pub(super) fn ir_set_process(&mut self, pid: i32, state: &str, source: &str) -> String {
-        let (binary, args, env_defaults, aslr_disabled, final_state, forced_returns, signal_events) =
-            self.targets
-                .get(&pid)
-                .map(|t| {
-                    let binary = t.binary.clone().unwrap_or_default();
-                    (
-                        binary,
-                        t.args.clone(),
-                        t.env_defaults.clone(),
-                        t.aslr_disabled,
-                        t.final_state.clone(),
-                        t.forced_returns.clone(),
-                        t.signal_events.clone(),
-                    )
-                })
-                .unwrap_or_default();
+        let (
+            binary,
+            args,
+            env_defaults,
+            aslr_disabled,
+            final_state,
+            forced_returns,
+            signal_events,
+            faults,
+        ) = self
+            .targets
+            .get(&pid)
+            .map(|t| {
+                let binary = t.binary.clone().unwrap_or_default();
+                (
+                    binary,
+                    t.args.clone(),
+                    t.env_defaults.clone(),
+                    t.aslr_disabled,
+                    t.final_state.clone(),
+                    t.forced_returns.clone(),
+                    t.signal_events.clone(),
+                    t.faults.clone(),
+                )
+            })
+            .unwrap_or_default();
         let policy_changes = self
             .targets
             .get(&pid)
@@ -102,6 +112,9 @@ impl DebugSession {
             if !signal_events.is_empty() {
                 node.props
                     .insert("signal_events".into(), Value::Array(signal_events));
+            }
+            if !faults.is_empty() {
+                node.props.insert("faults".into(), Value::Array(faults));
             }
         }
         process_id

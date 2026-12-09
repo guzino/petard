@@ -92,6 +92,20 @@ Every `kind = "signal"` stop carries `siginfo`, read with `PTRACE_GETSIGINFO` wh
 { "kind": "signal", "signal": "SIGSEGV", "siginfo": { "signo": 11, "name": "SIGSEGV", "code": 1, "code_name": "SEGV_MAPERR", "addr": 16, "addr_hex": "0x10" } }
 ```
 
+A SIGSEGV, SIGBUS, SIGILL or SIGFPE the instruction raised (`code > 0`; not one a process sent) also carries `fault` (#504), so a crash needs no `disassemble` + `get_regs` + arithmetic to read:
+
+- `code` / `code_name` as in `siginfo`, and `addr` / `addr_hex`: the kernel's `si_addr` (absent for `SI_KERNEL`: a #GP or #SS from a non-canonical pointer).
+- `insn`: the instruction at `rip`, decoded with planted breakpoints read as their original bytes.
+- SIGSEGV and SIGBUS: the memory operand that faulted (the one holding `si_addr`, or its page; the non-canonical one without `si_addr`): `access` (`read`, `write`, `read_write` for read-modify-write, `exec` for a jump to a bad address), `size` in bytes, `operand` (`dword ptr [rax+0x18]`, or an implicit one such as `push`'s `qword ptr [rsp-0x8]` or a string op's `[rdi]`), `base_reg` / `base_value`, `index_reg` / `index_value` / `scale`, and `effective_addr` computed from the registers (base + index * scale + displacement, the fs/gs base, a rip-relative operand's target). When it does not hold `si_addr` (page-granular reports, another element of a string op) `effective_addr_note` says so; `addr` stays the kernel's. Gathers and scatters have no single address and report no access.
+- `class` and `where`, from `addr_info`'s classifier on `si_addr` (or `effective_addr` without one): `null_page` (`where: "NULL+0x18"`), `stack_overflow` (the address is unmapped or in a guard at most 1 MiB, the kernel's stack guard gap, below the writable mapping the thread's `rsp` is in: `"0x8 below [stack]"`, `"guard page below thread 1234 stack"`), `unmapped` (with the distance to the mappings on either side), `non_canonical`, `guard_page` and `no_access` (a `---p` mapping), `read_only` (a write to a mapping without `w`, such as `"app .rodata msg+0x4"`), `no_exec`, and otherwise the region: `heap` (`"[heap] +0x3a10"`), `stack`, `image` (`module section symbol+off`), `file` (a mapped file, e.g. a SIGBUS `BUS_ADRERR` past its end) or `anon`. SIGILL and SIGFPE report `where` as the instruction's `symbol+off` and no class.
+- `planted_breakpoint` `{id, addr, addr_hex, offset}`: an enabled software breakpoint inside the instruction (not at its start, B-36). Its `int3` changed the bytes that ran: `executed_insn` is the instruction as it ran, and the access fields are decoded from it. `note` says the same in words.
+
+Each `fault` is also appended, with its `tid`, `pc` and `location`, to `faults` on the IR process node (the last 64).
+
+```json
+{ "kind": "signal", "signal": "SIGSEGV", "fault": { "code": 1, "code_name": "SEGV_MAPERR", "addr": 24, "addr_hex": "0x18", "insn": "mov dword ptr [rax+0x18],0x5", "access": "write", "size": 4, "operand": "dword ptr [rax+0x18]", "base_reg": "rax", "base_value": "0x0", "effective_addr": "0x18", "class": "null_page", "where": "NULL+0x18" } }
+```
+
 `continue`, `step` and `step_over` take an optional `signal` that decides what happens to the current thread's pending signal (the one its last `signal` stop reported; a SIGTRAP only when the program sent it, see above) when it resumes:
 
 - Absent: `signal_policy` decides: delivered, or dropped for a `pass: false` signal.

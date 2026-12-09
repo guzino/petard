@@ -5,8 +5,8 @@
 //! instructions out; the debugger reads the bytes (breakpoints masked) and annotates them.
 
 use iced_x86::{
-    Decoder, DecoderOptions, FlowControl, Formatter, IntelFormatter, MemorySizeOptions, Mnemonic,
-    OpKind, Register,
+    Decoder, DecoderOptions, FlowControl, Formatter, InstructionInfoFactory, IntelFormatter,
+    MemorySizeOptions, Mnemonic, OpAccess, OpKind, Register, UsedMemory,
 };
 
 /// Longest x86-64 instruction; reads for `count` instructions size their window by it.
@@ -44,20 +44,7 @@ impl Insn {
 /// reported as invalid, since it is only cut off by the read window.
 pub fn decode(bytes: &[u8], base: u64, max: usize) -> Vec<Insn> {
     let mut decoder = Decoder::with_ip(64, bytes, base, DecoderOptions::NONE);
-    let mut formatter = IntelFormatter::new();
-    {
-        let o = formatter.options_mut();
-        o.set_space_after_operand_separator(false);
-        o.set_hex_prefix("0x");
-        o.set_hex_suffix("");
-        o.set_uppercase_hex(false);
-        o.set_branch_leading_zeros(false);
-        o.set_show_branch_size(false);
-        // objdump-like: operand sizes always shown, every number in hex.
-        o.set_memory_size_options(MemorySizeOptions::Always);
-        o.set_small_hex_numbers_in_decimal(false);
-        o.set_rip_relative_addresses(true);
-    }
+    let mut formatter = intel_formatter();
     let mut out = Vec::new();
     let mut insn = iced_x86::Instruction::default();
     while decoder.can_decode() && out.len() < max {
@@ -115,6 +102,238 @@ pub fn decode(bytes: &[u8], base: u64, max: usize) -> Vec<Insn> {
         });
     }
     out
+}
+
+/// The Intel-syntax formatter `decode` uses: objdump-like, every operand size shown,
+/// every number in hex.
+fn intel_formatter() -> IntelFormatter {
+    let mut formatter = IntelFormatter::new();
+    let o = formatter.options_mut();
+    o.set_space_after_operand_separator(false);
+    o.set_hex_prefix("0x");
+    o.set_hex_suffix("");
+    o.set_uppercase_hex(false);
+    o.set_branch_leading_zeros(false);
+    o.set_show_branch_size(false);
+    o.set_memory_size_options(MemorySizeOptions::Always);
+    o.set_small_hex_numbers_in_decimal(false);
+    o.set_rip_relative_addresses(true);
+    formatter
+}
+
+/// The memory access of a faulting instruction (#504): one of its memory operands,
+/// explicit (`dword ptr [rax+0xc]`) or implicit (the stack slot of a `push` or `call`,
+/// the `[rsi]` / `[rdi]` of a string op), and where it points with the fault's registers.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MemAccess {
+    /// `read`, `write` or `read_write` (read-modify-write, `xchg`, `cmpxchg`).
+    pub access: &'static str,
+    /// Bytes accessed; `None` when the operand has no fixed size (`fxsave`, `xsave`).
+    pub size: Option<usize>,
+    /// Intel syntax: the instruction's own operand text, or one built for an implicit
+    /// operand (`qword ptr [rsp-0x8]`).
+    pub operand: String,
+    /// The instruction's ModRM memory operand, not an implicit one.
+    pub explicit: bool,
+    /// base + index * scale + displacement (+ the fs/gs base), wrapped to the address
+    /// size; the absolute target of a rip-relative operand.
+    pub effective_addr: Option<u64>,
+    pub base: Option<(&'static str, u64)>,
+    pub index: Option<(&'static str, u64)>,
+    pub scale: u32,
+    pub displacement: i64,
+}
+
+/// The decoded instruction at the start of `bytes` (runtime address `rip`): its text,
+/// its length and the memory access that most likely faulted. That is the operand
+/// whose `[effective_addr, effective_addr + size)` holds `si_addr`, else the one on its
+/// page, else (no `si_addr`: a #GP or #SS, `SI_KERNEL`) the one whose address is
+/// non-canonical, else the explicit operand, else the first. No access for an
+/// instruction without memory operands (`lea` computes an address but reads nothing) or
+/// with only vector-indexed ones (a gather has no single address). `reg` reads a 64-bit
+/// general register (`rax`, ..., `r15`) or `fs_base` / `gs_base` by name. `None` when
+/// the bytes do not decode.
+pub fn fault_access(
+    bytes: &[u8],
+    rip: u64,
+    mut reg: impl FnMut(&str) -> Option<u64>,
+    si_addr: Option<u64>,
+) -> Option<(String, usize, Option<MemAccess>)> {
+    let mut decoder = Decoder::with_ip(64, bytes, rip, DecoderOptions::NONE);
+    if !decoder.can_decode() {
+        return None;
+    }
+    let insn = decoder.decode();
+    if insn.is_invalid() {
+        return None;
+    }
+    let mut formatter = intel_formatter();
+    let mut text = String::new();
+    formatter.format(&insn, &mut text);
+    let mut factory = InstructionInfoFactory::new();
+    let used: Vec<UsedMemory> = factory
+        .info(&insn)
+        .used_memory()
+        .iter()
+        .filter(|m| m.access() != OpAccess::NoMemAccess && m.vsib_size() == 0)
+        .copied()
+        .collect();
+    let explicit_op = (0..insn.op_count()).find(|&i| insn.op_kind(i) == OpKind::Memory);
+    let (explicit_base, explicit_disp) = if insn.is_ip_rel_memory_operand() {
+        (Register::None, insn.ip_rel_memory_address())
+    } else {
+        (insn.memory_base(), insn.memory_displacement64())
+    };
+    let is_explicit = |m: &UsedMemory| {
+        explicit_op.is_some()
+            && m.base() == explicit_base
+            && m.index() == insn.memory_index()
+            && (m.index() == Register::None || m.scale() == insn.memory_index_scale())
+            && m.displacement() == explicit_disp
+    };
+    let mut value = |r: Register| -> Option<u64> {
+        match r {
+            Register::ES | Register::CS | Register::SS | Register::DS => Some(0),
+            Register::FS => reg("fs_base"),
+            Register::GS => reg("gs_base"),
+            _ => {
+                let v = reg(reg_name(r.full_register())?)?;
+                Some(match r.size() {
+                    4 => v & 0xffff_ffff,
+                    2 => v & 0xffff,
+                    _ => v,
+                })
+            }
+        }
+    };
+    let mut accesses = Vec::with_capacity(used.len());
+    for m in &used {
+        let explicit = is_explicit(m);
+        let size = Some(m.memory_size().size()).filter(|&n| n > 0);
+        let mut operand = String::new();
+        let formatted = explicit
+            && explicit_op.is_some_and(|i| {
+                matches!(formatter.get_formatter_operand(&insn, i), Ok(Some(f))
+                    if formatter.format_operand(&insn, &mut operand, f).is_ok())
+            });
+        if !formatted {
+            operand = implicit_operand_text(m, size);
+        }
+        let named = |r: Register| reg_name(r.full_register()).filter(|_| r != Register::None);
+        let base = named(m.base()).and_then(|n| Some((n, value(m.base())?)));
+        let index = named(m.index()).and_then(|n| Some((n, value(m.index())?)));
+        accesses.push(MemAccess {
+            access: match m.access() {
+                OpAccess::Read | OpAccess::CondRead => "read",
+                OpAccess::Write | OpAccess::CondWrite => "write",
+                _ => "read_write",
+            },
+            size,
+            operand,
+            explicit,
+            effective_addr: m.virtual_address(0, |r, _, _| value(r)),
+            base,
+            index,
+            scale: m.scale(),
+            displacement: m.displacement() as i64,
+        });
+    }
+    let holds = |a: &MemAccess, addr: u64| {
+        a.effective_addr
+            .is_some_and(|ea| addr >= ea && addr - ea < a.size.unwrap_or(1).max(1) as u64)
+    };
+    let same_page =
+        |a: &MemAccess, addr: u64| a.effective_addr.is_some_and(|ea| ea >> 12 == addr >> 12);
+    let chosen = match si_addr {
+        Some(addr) => accesses
+            .iter()
+            .position(|a| holds(a, addr))
+            .or_else(|| accesses.iter().position(|a| same_page(a, addr))),
+        None => accesses
+            .iter()
+            .position(|a| a.effective_addr.is_some_and(|ea| !is_canonical(ea))),
+    }
+    .or_else(|| accesses.iter().position(|a| a.explicit))
+    .or((!accesses.is_empty()).then_some(0));
+    let access = chosen.map(|i| accesses.swap_remove(i));
+    Some((text, insn.len(), access))
+}
+
+/// A canonical x86-64 address: bits 63..47 all equal (48-bit virtual addresses).
+pub fn is_canonical(addr: u64) -> bool {
+    matches!((addr as i64) >> 47, 0 | -1)
+}
+
+/// Lower-case name of a 64-bit general register (or `rip`).
+fn reg_name(r: Register) -> Option<&'static str> {
+    Some(match r {
+        Register::RAX => "rax",
+        Register::RBX => "rbx",
+        Register::RCX => "rcx",
+        Register::RDX => "rdx",
+        Register::RSI => "rsi",
+        Register::RDI => "rdi",
+        Register::RBP => "rbp",
+        Register::RSP => "rsp",
+        Register::R8 => "r8",
+        Register::R9 => "r9",
+        Register::R10 => "r10",
+        Register::R11 => "r11",
+        Register::R12 => "r12",
+        Register::R13 => "r13",
+        Register::R14 => "r14",
+        Register::R15 => "r15",
+        Register::RIP => "rip",
+        _ => return None,
+    })
+}
+
+/// Intel-syntax text of an implicit memory operand: `qword ptr [rsp-0x8]`.
+fn implicit_operand_text(m: &UsedMemory, size: Option<usize>) -> String {
+    let ptr = match size {
+        Some(1) => "byte ptr ",
+        Some(2) => "word ptr ",
+        Some(4) => "dword ptr ",
+        Some(8) => "qword ptr ",
+        Some(10) => "tbyte ptr ",
+        Some(16) => "xmmword ptr ",
+        Some(32) => "ymmword ptr ",
+        Some(64) => "zmmword ptr ",
+        _ => "",
+    };
+    let seg = match m.segment() {
+        Register::FS => "fs:",
+        Register::GS => "gs:",
+        _ => "",
+    };
+    let name = |r: Register| {
+        if r == Register::None {
+            None
+        } else {
+            reg_name(r.full_register())
+        }
+    };
+    let mut inner = Vec::new();
+    if let Some(b) = name(m.base()) {
+        inner.push(b.to_string());
+    }
+    if let Some(i) = name(m.index()) {
+        inner.push(if m.scale() > 1 {
+            format!("{i}*{}", m.scale())
+        } else {
+            i.to_string()
+        });
+    }
+    let disp = m.displacement() as i64;
+    let mut s = inner.join("+");
+    if s.is_empty() {
+        s = format!("0x{:x}", m.displacement());
+    } else if disp > 0 {
+        s.push_str(&format!("+0x{disp:x}"));
+    } else if disp < 0 {
+        s.push_str(&format!("-0x{:x}", disp.unsigned_abs()));
+    }
+    format!("{ptr}{seg}[{s}]")
 }
 
 /// Go's stack check at a function's entry (register ABI, Go 1.17+, `g` in r14), as in
@@ -281,6 +500,90 @@ mod tests {
         let all = decode(&code, 0, 10);
         assert_eq!(all.len(), 2, "{all:?}");
         assert!(all.iter().all(|i| !i.invalid));
+    }
+
+    fn regs<'a>(pairs: &'a [(&'static str, u64)]) -> impl FnMut(&str) -> Option<u64> + 'a {
+        move |name| pairs.iter().find(|(n, _)| *n == name).map(|(_, v)| *v)
+    }
+
+    #[test]
+    fn fault_access_decodes_explicit_implicit_and_rip_relative_operands() {
+        // mov dword ptr [rax+0x18],0x5 with rax = NULL.
+        let store = [0xc7, 0x40, 0x18, 0x05, 0x00, 0x00, 0x00];
+        let (text, len, a) = fault_access(&store, 0x1000, regs(&[("rax", 0)]), Some(0x18)).unwrap();
+        assert_eq!((text.as_str(), len), ("mov dword ptr [rax+0x18],0x5", 7));
+        let a = a.unwrap();
+        assert_eq!(
+            (a.access, a.size, a.operand.as_str(), a.explicit),
+            ("write", Some(4), "dword ptr [rax+0x18]", true)
+        );
+        assert_eq!((a.effective_addr, a.base), (Some(0x18), Some(("rax", 0))));
+
+        // push rbp: the implicit stack slot below rsp.
+        let (_, _, a) =
+            fault_access(&[0x55], 0x1000, regs(&[("rsp", 0x8000)]), Some(0x7ff8)).unwrap();
+        let a = a.unwrap();
+        assert_eq!(
+            (a.access, a.size, a.operand.as_str(), a.explicit),
+            ("write", Some(8), "qword ptr [rsp-0x8]", false)
+        );
+        assert_eq!(a.effective_addr, Some(0x7ff8));
+
+        // movsb: si_addr picks the source or the destination.
+        let r = [("rsi", 0x2000), ("rdi", 0x3000)];
+        let a = fault_access(&[0xa4], 0, regs(&r), Some(0x3000))
+            .unwrap()
+            .2
+            .unwrap();
+        assert_eq!((a.access, a.effective_addr), ("write", Some(0x3000)));
+        let a = fault_access(&[0xa4], 0, regs(&r), Some(0x2000))
+            .unwrap()
+            .2
+            .unwrap();
+        assert_eq!((a.access, a.effective_addr), ("read", Some(0x2000)));
+
+        // mov eax,dword ptr [rip+0x10]: the absolute target.
+        let rip_rel = [0x8b, 0x05, 0x10, 0x00, 0x00, 0x00];
+        let a = fault_access(&rip_rel, 0x1000, regs(&[]), None)
+            .unwrap()
+            .2
+            .unwrap();
+        assert_eq!(a.operand, "dword ptr [rip+0x10]");
+        assert_eq!(a.effective_addr, Some(0x1016));
+
+        // mov rax,qword ptr fs:[0x28]: the fs base counts.
+        let tls = [0x64, 0x48, 0x8b, 0x04, 0x25, 0x28, 0x00, 0x00, 0x00];
+        let a = fault_access(&tls, 0, regs(&[("fs_base", 0x7000)]), None)
+            .unwrap()
+            .2
+            .unwrap();
+        assert_eq!(a.effective_addr, Some(0x7028));
+
+        // add dword ptr [rbx+rcx*4],0x1: read-modify-write with an index.
+        let rmw = [0x83, 0x04, 0x8b, 0x01];
+        let a = fault_access(&rmw, 0, regs(&[("rbx", 0x100), ("rcx", 2)]), Some(0x108))
+            .unwrap()
+            .2
+            .unwrap();
+        assert_eq!(
+            (a.access, a.index, a.scale),
+            ("read_write", Some(("rcx", 2)), 4)
+        );
+        assert_eq!(a.effective_addr, Some(0x108));
+
+        // A non-canonical index (B-36's mov rax,[rsp+rcx*8-0x8]) with no si_addr.
+        let wide = [0x48, 0x8b, 0x44, 0xcc, 0xf8];
+        let r = [("rsp", 0x7ffe0000), ("rcx", 0x0100_0000_0000_0000)];
+        let a = fault_access(&wide, 0, regs(&r), None).unwrap().2.unwrap();
+        assert!(!is_canonical(a.effective_addr.unwrap()), "{a:?}");
+
+        // lea reads nothing; undecodable bytes give nothing.
+        let lea = [0x48, 0x8d, 0x40, 0x18];
+        assert_eq!(
+            fault_access(&lea, 0, regs(&[("rax", 0)]), None).unwrap().2,
+            None
+        );
+        assert_eq!(fault_access(&[0x06], 0, regs(&[]), None), None);
     }
 
     #[test]

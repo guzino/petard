@@ -102,6 +102,23 @@ impl DebugSession {
                         w["addr_location"] = serde_json::json!(location);
                     }
                 }
+                // A fault the instruction raised: decoded and kept on the IR process
+                // node (#504).
+                let fault = match (reason.kind.as_str(), reason.siginfo.clone()) {
+                    ("signal", Some(si)) => self.fault_detail(stopped, &si, &regions, &resolver),
+                    _ => None,
+                };
+                if let Some(fault) = &fault {
+                    let mut event = fault.clone();
+                    event["tid"] = serde_json::json!(stopped.as_raw());
+                    event["pc"] = serde_json::json!(reason.pc);
+                    event["location"] = serde_json::json!(reason.location);
+                    if let Ok(slot) = self.active_slot_mut() {
+                        push_process_event(&mut slot.faults, event);
+                    }
+                    self.sync_ir_process("stopped");
+                }
+                reason.fault = fault;
                 stop_regions = Some(regions);
             }
         }
