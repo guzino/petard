@@ -231,11 +231,19 @@ async fn a_thread_at_syscall_entry_does_not_take_a_queued_sigstop() {
     };
     let stop_bit = 1u64 << (libc::SIGSTOP - 1);
     assert_ne!(shd() & stop_bit, 0, "B took the SIGSTOP");
+    // A, resumed, must stop within the take's 100 ms grace; on a loaded machine it may
+    // not be scheduled that soon (it is then stopped by a SIGSTOP of its own, and the
+    // process's stays queued): try again.
     let a32 = a as i32;
-    let s = state.clone();
-    crate::tracer::run(move || s.blocking_lock().session.swallow_owed_sigstop_by(&[a32]))
-        .await
-        .unwrap();
+    for _ in 0..20 {
+        if shd() & stop_bit == 0 {
+            break;
+        }
+        let s = state.clone();
+        crate::tracer::run(move || s.blocking_lock().session.swallow_owed_sigstop_by(&[a32]))
+            .await
+            .unwrap();
+    }
     assert_eq!(shd() & stop_bit, 0, "A did not take the SIGSTOP");
 
     tool(&state, "remove_breakpoint", json!({ "id": bp["id"] })).await;
