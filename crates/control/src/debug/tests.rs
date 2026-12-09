@@ -217,11 +217,11 @@ fn go_buildinfo_version_reads_the_inline_string_header() {
 fn condition_check_ignores_live_memory_but_rejects_bad_syntax() {
     // rdi = 0 at plant time: the load must not be attempted against the target.
     let regs = serde_json::json!({ "rdi": 0, "rax": 5, "rdx": 5 });
-    check_condition_syntax("*(u16)(rdi+16) != 128", &regs).unwrap();
-    check_condition_syntax("rax == rdx", &regs).unwrap();
-    let bad = check_condition_syntax("rdi = 2", &regs).unwrap_err();
+    compile_condition("*(u16)(rdi+16) != 128", &regs, &mut crate::eval::no_symbols).unwrap();
+    compile_condition("rax == rdx", &regs, &mut crate::eval::no_symbols).unwrap();
+    let bad = compile_condition("rdi = 2", &regs, &mut crate::eval::no_symbols).unwrap_err();
     assert!(bad.to_string().contains("condition `rdi = 2`"), "{bad}");
-    let unknown = check_condition_syntax("rzz == 1", &regs).unwrap_err();
+    let unknown = compile_condition("rzz == 1", &regs, &mut crate::eval::no_symbols).unwrap_err();
     assert!(
         unknown.to_string().contains("unknown register"),
         "{unknown}"
@@ -255,7 +255,12 @@ fn captures_are_normalized_and_their_raw_text_capped() {
             .unwrap();
         assert_eq!(caps.as_ref(), ["rdi"], "{ws:?}");
         assert_eq!(check_captures(&[ws.to_string()], true).unwrap(), None);
-        check_condition_syntax(&format!("{ws}rsi == 0{ws}"), &regs).unwrap();
+        compile_condition(
+            &format!("{ws}rsi == 0{ws}"),
+            &regs,
+            &mut crate::eval::no_symbols,
+        )
+        .unwrap();
     }
 }
 

@@ -18,7 +18,7 @@ use anyhow::{anyhow, bail, Context, Result};
 use object::{Object, ObjectSection, ObjectSegment, ObjectSymbol, SymbolKind};
 use serde_json::{json, Value};
 use std::borrow::Cow;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
 use std::io::{Read, Seek, SeekFrom};
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
@@ -55,6 +55,8 @@ struct Sym {
     func: bool,
     /// `STB_LOCAL`: file-local (`static`), so other translation units may reuse the name.
     local: bool,
+    /// Defined in `.dynsym` with default visibility: other modules can bind to it.
+    exported: bool,
 }
 
 impl Sym {
@@ -70,6 +72,7 @@ impl Sym {
             cpp: false,
             func,
             local: false,
+            exported: false,
         };
         let parsed = (raw.starts_with("_Z") && !is_rust_legacy(raw))
             .then(|| cpp_demangle::Symbol::new(raw.as_bytes()).ok())
@@ -153,6 +156,16 @@ pub struct ElfInfo {
     by_name: HashMap<String, Vec<usize>>,
     /// C++ names without parameters; overloads share a key.
     by_short: HashMap<String, Vec<usize>>,
+    /// Data relocations of the dynamic linker (`R_X86_64_GLOB_DAT`, `R_X86_64_64`,
+    /// `R_X86_64_COPY`) by the raw name of their symbol: `(link-time r_offset, addend)`.
+    /// The slot at `r_offset` (plus the load bias) holds the address the dynamic linker
+    /// bound the name to for this module, which `Resolver::eval_symbol` reads.
+    data_relocs: HashMap<String, Vec<(u64, i64)>>,
+    /// `DT_SYMBOLIC` or `DF_SYMBOLIC`: the module looks names up in itself first.
+    symbolic: bool,
+    /// Thread-local (`STT_TLS`) symbols, raw and demangled names: their value is an
+    /// offset in each thread's TLS block, not an address, so they are kept apart.
+    tls: HashSet<String>,
     /// Loaded sections as `(link-time start, size, name)`, sorted by start.
     sections: Vec<(u64, u64, String)>,
     files: Vec<String>,
@@ -188,10 +201,21 @@ impl ElfInfo {
             .max()
             .unwrap_or(0);
         let mut syms = Vec::new();
-        for sym in file.symbols().chain(file.dynamic_symbols()) {
+        let mut tls = HashSet::new();
+        let dynamic = file.dynamic_symbols().map(|s| (true, s));
+        for (in_dynsym, sym) in file.symbols().map(|s| (false, s)).chain(dynamic) {
             let func = match sym.kind() {
                 SymbolKind::Text => true,
                 SymbolKind::Data => false,
+                SymbolKind::Tls => {
+                    if let Ok(raw) = sym.name() {
+                        if !raw.is_empty() && !sym.is_undefined() {
+                            tls.insert(Sym::new(raw, 0, 0, false).name);
+                            tls.insert(raw.to_string());
+                        }
+                    }
+                    continue;
+                }
                 _ => continue,
             };
             if sym.address() == 0 || sym.is_undefined() {
@@ -203,13 +227,33 @@ impl ElfInfo {
             }
             let mut s = Sym::new(raw, sym.address(), sym.size(), func);
             s.local = sym.is_local();
+            let visibility = match sym.flags() {
+                object::SymbolFlags::Elf { st_other, .. } => Some(st_other.visibility()),
+                _ => None,
+            };
+            s.exported =
+                in_dynsym && !s.local && visibility.is_none_or(|v| v == object::elf::STV_DEFAULT);
             syms.push(s);
         }
         syms.extend(plt_stubs(&file));
-        syms.sort_by(|a, b| a.addr.cmp(&b.addr).then(b.size.cmp(&a.size)));
+        // The raw name last, so the `.symtab` and `.dynsym` entries of one symbol are
+        // adjacent even when an alias shares its address and size.
+        syms.sort_by(|a, b| {
+            a.addr
+                .cmp(&b.addr)
+                .then(b.size.cmp(&a.size))
+                .then_with(|| a.raw().cmp(b.raw()))
+        });
         // By raw name: GCC's C1/C2 constructor and D1/D2 destructor aliases share one
         // address and one demangled name, and each mangled name must still resolve.
-        syms.dedup_by(|a, b| a.addr == b.addr && a.raw() == b.raw());
+        syms.dedup_by(|a, b| {
+            let same = a.addr == b.addr && a.raw() == b.raw();
+            if same {
+                // The `.symtab` and `.dynsym` entries of one symbol: keep what each knows.
+                b.exported |= a.exported;
+            }
+            same
+        });
         let mut by_name: HashMap<String, Vec<usize>> = HashMap::new();
         let mut by_short: HashMap<String, Vec<usize>> = HashMap::new();
         for (i, s) in syms.iter().enumerate() {
@@ -262,6 +306,9 @@ impl ElfInfo {
             syms,
             by_name,
             by_short,
+            tls,
+            data_relocs: data_relocations(&file),
+            symbolic: binds_symbolically(&file),
             sections,
             files,
             lines,
@@ -509,6 +556,68 @@ impl ElfInfo {
         let (_, vaddr) = self.segments.iter().find(|(off, _)| *off == offset)?;
         Some(start.wrapping_sub(*vaddr))
     }
+}
+
+/// `ElfInfo::data_relocs` of an x86-64 ELF.
+fn data_relocations(file: &object::File<'_>) -> HashMap<String, Vec<(u64, i64)>> {
+    use object::{ObjectSymbolTable, RelocationFlags, RelocationTarget};
+    const R_X86_64_64: u32 = 1;
+    const R_X86_64_COPY: u32 = 5;
+    const R_X86_64_GLOB_DAT: u32 = 6;
+    let mut out: HashMap<String, Vec<(u64, i64)>> = HashMap::new();
+    if file.architecture() != object::Architecture::X86_64 {
+        return out;
+    }
+    let (Some(relocs), Some(dynsym)) = (file.dynamic_relocations(), file.dynamic_symbol_table())
+    else {
+        return out;
+    };
+    for (offset, reloc) in relocs {
+        let RelocationFlags::Elf { r_type } = reloc.flags() else {
+            continue;
+        };
+        if !matches!(r_type.0, R_X86_64_64 | R_X86_64_COPY | R_X86_64_GLOB_DAT) {
+            continue;
+        }
+        let RelocationTarget::Symbol(index) = reloc.target() else {
+            continue;
+        };
+        let Some(name) = dynsym
+            .symbol_by_index(index)
+            .ok()
+            .and_then(|sym| sym.name().ok().map(str::to_string))
+        else {
+            continue;
+        };
+        out.entry(name).or_default().push((offset, reloc.addend()));
+    }
+    out
+}
+
+/// Whether the `.dynamic` section of a 64-bit little-endian ELF sets `DT_SYMBOLIC` or
+/// `DF_SYMBOLIC` in `DT_FLAGS` (`-Wl,-Bsymbolic`).
+fn binds_symbolically(file: &object::File<'_>) -> bool {
+    const DT_NULL: i64 = 0;
+    const DT_SYMBOLIC: i64 = 16;
+    const DT_FLAGS: i64 = 30;
+    const DF_SYMBOLIC: u64 = 2;
+    if !file.is_64() || !file.is_little_endian() {
+        return false;
+    }
+    let Some(data) = file.section_by_name(".dynamic").and_then(|s| s.data().ok()) else {
+        return false;
+    };
+    for entry in data.chunks_exact(16) {
+        let tag = i64::from_le_bytes(entry[..8].try_into().unwrap_or_default());
+        let val = u64::from_le_bytes(entry[8..].try_into().unwrap_or_default());
+        match tag {
+            DT_NULL => break,
+            DT_SYMBOLIC => return true,
+            DT_FLAGS if val & DF_SYMBOLIC != 0 => return true,
+            _ => {}
+        }
+    }
+    false
 }
 
 /// One `name@plt` symbol per x86-64 PLT stub (`.plt`, `.plt.sec`, `.plt.got`): each stub's
@@ -2270,6 +2379,209 @@ impl Resolver {
             "unknown symbol `{name}`{within}; use lookup_symbol to search, pass an address, \
              or a register expression like $rsp+0x20"
         )
+    }
+
+    /// Whether every module in `found` (copies of one name) uses the program's copy
+    /// `found[main]`, so a bare name can mean it; else why not. Only for data the program
+    /// exports (`.dynsym`, default visibility), and for each other defining module:
+    /// no `DT_SYMBOLIC`, its own copy exported, a data relocation (`GLOB_DAT`,
+    /// `R_X86_64_64`, `COPY`) naming the symbol (or an alias the program exports at its
+    /// copy's address too), and every slot relocated for it or for an alias at its
+    /// address holding, in the live target, the program copy's address (plus the
+    /// addend), as the dynamic linker filled it. Anything else (a function, whose calls may be bound or inlined inside
+    /// the module, a slot holding the module's own copy, an unreadable slot) says no.
+    fn program_copy_binds(
+        &self,
+        found: &[(&Module, &Sym)],
+        main: usize,
+        read_word: &mut dyn FnMut(u64) -> Option<u64>,
+    ) -> std::result::Result<(), String> {
+        let (pm, ps) = found[main];
+        if found.iter().any(|(_, s)| s.func) {
+            return Err(
+                "a function defined in several modules: calls in a module may run its own \
+                 copy, which its ELF file does not always show"
+                    .into(),
+            );
+        }
+        let program = basename(&pm.info.path);
+        if !ps.exported {
+            return Err(format!(
+                "{program} does not export it, so each module uses its own copy"
+            ));
+        }
+        let target = ps.addr.wrapping_add(pm.bias());
+        for (j, (m, s)) in found.iter().enumerate() {
+            if j == main {
+                continue;
+            }
+            let module = basename(&m.info.path);
+            if s.local {
+                return Err(format!("{module}'s copy is file-local"));
+            }
+            if m.info.symbolic {
+                return Err(format!(
+                    "{module} is linked -Bsymbolic: it uses its own copy"
+                ));
+            }
+            if !s.exported {
+                return Err(format!(
+                    "{module} does not export its copy (hidden, protected or local): it \
+                     uses its own"
+                ));
+            }
+            // Aliases at the copy's address: the name's own slots and theirs must all
+            // point at the program's copy. A relocation counts as reaching the name when
+            // it names it, or names an alias the program also exports at its copy's
+            // address (`ld` defines a copy-relocated variable's aliases in the program:
+            // libc relocates `__environ`, the program uses `environ`).
+            let mut names: Vec<&str> = m
+                .info
+                .syms
+                .iter()
+                .filter(|a| a.addr == s.addr && !a.func)
+                .map(Sym::raw)
+                .collect();
+            names.sort_unstable();
+            names.dedup();
+            let program_alias = |n: &str| {
+                pm.info
+                    .syms
+                    .iter()
+                    .any(|x| x.addr == ps.addr && x.exported && x.raw() == n)
+            };
+            let reached = names.iter().any(|n| {
+                (*n == s.raw() || program_alias(n)) && m.info.data_relocs.contains_key(*n)
+            });
+            if !reached {
+                return Err(format!(
+                    "{module} has no dynamic relocation for it: it uses its own copy"
+                ));
+            }
+            let slots: Vec<(u64, i64)> = names
+                .iter()
+                .filter_map(|n| m.info.data_relocs.get(*n))
+                .flatten()
+                .copied()
+                .collect();
+            for (offset, addend) in slots {
+                let slot = offset.wrapping_add(m.bias());
+                match read_word(slot) {
+                    Some(v) if v == target.wrapping_add_signed(addend) => {}
+                    Some(v) => {
+                        return Err(format!(
+                            "{module}'s slot at 0x{slot:x} holds 0x{v:x}, not {program}'s copy"
+                        ))
+                    }
+                    None => return Err(format!("{module}'s slot at 0x{slot:x} is unreadable")),
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Symbol `name` (in `module`, a file name such as `libc.so.6`, when given) for the
+    /// expression evaluator (#441): its runtime address in the live mapping (the load
+    /// bias of a PIE or a library under ASLR applied), `st_size` and kind. `Ok(None)`
+    /// when no loaded module defines it. A name several modules define is refused, with
+    /// the `module!name` of each ([`Self::program_copy_binds`] gives the one exception,
+    /// for data). Thread-local variables are refused (their address differs per thread).
+    /// `module!name` of a library not mapped yet is refused: a breakpoint condition is
+    /// resolved when it is set, not when the library loads later. `read_word` reads 8
+    /// bytes of the target's memory.
+    pub fn eval_symbol(
+        &self,
+        module: Option<&str>,
+        name: &str,
+        read_word: &mut dyn FnMut(u64) -> Option<u64>,
+    ) -> Result<Option<crate::eval::SymInfo>> {
+        if module == Some("perf-map") {
+            return Ok(Some(crate::eval::SymInfo {
+                addr: self.perf_map_start(name)?,
+                size: 0,
+                func: true,
+                module: Some(PERF_MAP_MODULE.to_string()),
+            }));
+        }
+        let modules: Vec<&Module> = self
+            .modules
+            .iter()
+            .filter(|m| module.is_none_or(|f| basename(&m.info.path) == f))
+            .collect();
+        if let (Some(module), []) = (module, &modules[..]) {
+            if let Some((path, why)) = self
+                .unloadable
+                .iter()
+                .find(|(path, _)| basename(path) == module)
+            {
+                bail!(
+                    "module {module} is mapped ({path}) but its symbols could not be loaded: {why}"
+                );
+            }
+            bail!(
+                "module {module} is not loaded; name a loaded module's file name, as \
+                 lookup_symbol lists it (a library loaded later, by dlopen, is looked up \
+                 only once it is mapped: set the condition then)"
+            );
+        }
+        let mut found: Vec<(&Module, &Sym)> = Vec::new();
+        for &m in &modules {
+            if let Some(i) = m.info.find_by_name(name, None, m.bias())? {
+                found.push((m, &m.info.syms[i]));
+            }
+        }
+        let main_copy = found.iter().position(|(m, _)| m.is_main);
+        let mut why = String::new();
+        let main_global = match main_copy {
+            Some(i) if found.len() > 1 => match self.program_copy_binds(&found, i, read_word) {
+                Ok(()) => Some(i),
+                Err(reason) => {
+                    why = format!(" ({reason})");
+                    None
+                }
+            },
+            _ => None,
+        };
+        let pick = match (found.len(), main_global) {
+            (0, _) => {
+                if let Some(m) = modules.iter().find(|m| m.info.tls.contains(name)) {
+                    bail!(
+                        "`{name}` is thread-local in {}: each thread has its own copy at a \
+                         per-thread address, which the evaluator does not compute; read it \
+                         in a thread with frame_locals, or with read_memory at the address \
+                         that thread's code uses",
+                        basename(&m.info.path)
+                    );
+                }
+                return Ok(None);
+            }
+            (1, _) => 0,
+            (_, Some(i)) => i,
+            _ => {
+                let rows: Vec<String> = found
+                    .iter()
+                    .map(|(m, s)| {
+                        format!(
+                            "{}!{name} at 0x{:x}",
+                            basename(&m.info.path),
+                            s.addr.wrapping_add(m.bias())
+                        )
+                    })
+                    .collect();
+                bail!(
+                    "`{name}` is defined in {} modules: {}{why}; write module!name to pick one",
+                    found.len(),
+                    capped_list(&rows, ", ")
+                );
+            }
+        };
+        let (m, s) = found[pick];
+        Ok(Some(crate::eval::SymInfo {
+            addr: s.addr.wrapping_add(m.bias()),
+            size: s.size,
+            func: s.func,
+            module: Some(basename(&m.info.path).to_string()),
+        }))
     }
 
     /// `file:name` → `(Some(file), name)` when `file` is a source file in the line tables

@@ -51,12 +51,16 @@ pub(super) struct Breakpoint {
     pub(super) hit_count: u64,
     /// Watchpoints: bytes at the watched address when last seen (set or last hit).
     pub(super) last_bytes: Option<Vec<u8>>,
-    /// Only stop (or log) when this register/memory condition holds.
-    pub(super) condition: Option<String>,
+    /// Only stop (or log) when this condition holds: compiled when set (symbols bound
+    /// to addresses), so a hit only evaluates it; its text is what the agent passed,
+    /// normalized.
+    pub(super) condition: Option<Arc<crate::eval::CompiledExpr>>,
     /// `action: "log"`: record the hit and resume instead of stopping.
     pub(super) log: bool,
     /// `capture`: expressions evaluated on the hitting thread at each logged hit.
     pub(super) captures: Option<Arc<[String]>>,
+    /// `captures`, compiled when set, in the same order.
+    pub(super) capture_exprs: Option<Arc<[crate::eval::CompiledExpr]>>,
     /// Set by symbol or file:line: looked up again when the target execs.
     pub(super) origin: Option<SymbolicOrigin>,
 }
@@ -101,19 +105,30 @@ impl DebugSession {
         let condition = condition
             .map(|c| crate::eval::normalize_expr(c).map_err(|e| anyhow!("condition: {e:#}")))
             .transpose()?;
-        let condition = condition.as_deref();
+        // Compiled now (#441): a malformed condition or capture, or a symbol that does not
+        // resolve (on a short-circuited side too), is refused here, not at the first
+        // hit; hits evaluate the compiled form without looking symbols up again.
+        let mut compiled_condition = None;
+        let mut capture_exprs = None;
         if condition.is_some() || captures.is_some() {
-            // Reject a malformed condition or capture now, not at the first hit.
             let tid = self.current_tid()?;
             let regs = get_user_regs(tid).map_err(|e| self.escalate_gone(e))?;
-            if let Some(cond) = condition {
-                check_condition_syntax(cond, &regs)?;
+            let mut lookup = self.symbol_lookup();
+            if let Some(cond) = &condition {
+                compiled_condition = Some(Arc::new(compile_condition(cond, &regs, &mut lookup)?));
             }
-            for expr in captures.iter().flat_map(|c| c.iter()) {
-                crate::eval::evaluate_expr(expr, &regs, |_, len| Ok(vec![0u8; len]))
-                    .map_err(|e| anyhow!("capture `{expr}`: {e:#}"))?;
+            if let Some(caps) = &captures {
+                let exprs = caps
+                    .iter()
+                    .map(|expr| {
+                        crate::eval::compile(expr, &regs, &mut lookup)
+                            .map_err(|e| anyhow!("capture `{expr}`: {e:#}"))
+                    })
+                    .collect::<Result<Vec<_>>>()?;
+                capture_exprs = Some(Arc::from(exprs));
             }
         }
+        let condition = condition.as_deref();
         let mut prologue_note = None;
         let mut out = match kind.trim().to_ascii_lowercase().as_str() {
             k @ ("watch" | "watch_write" | "watch_rw" | "watch_readwrite") => {
@@ -187,10 +202,14 @@ impl DebugSession {
                     in_main,
                 })
             });
+            if let Some(syms) = compiled_condition.as_ref().and_then(|c| c.symbols_json()) {
+                out["condition_symbols"] = syms;
+            }
             if let Some(bp) = self.active_slot_mut()?.breakpoints.get_mut(&id) {
-                bp.condition = condition.map(str::to_string);
+                bp.condition = compiled_condition;
                 bp.log = log;
                 bp.captures = captures.clone();
+                bp.capture_exprs = capture_exprs;
                 bp.origin = origin;
             }
             if let Some(cond) = condition {
@@ -432,6 +451,7 @@ impl DebugSession {
                         condition: None,
                         log: false,
                         captures: None,
+                        capture_exprs: None,
                         origin: None,
                     },
                 );
@@ -479,6 +499,7 @@ impl DebugSession {
                         condition: None,
                         log: false,
                         captures: None,
+                        capture_exprs: None,
                         origin: None,
                     },
                 );

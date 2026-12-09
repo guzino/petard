@@ -158,15 +158,21 @@ pub(super) fn auto_resume_cap(hits: u64, elapsed: Duration) -> Option<&'static s
     }
 }
 
-/// Validate a breakpoint condition when it is planted: grammar and register names only.
-/// Loads read as zero instead of touching live memory, because the condition is meant
-/// for the hit site: `*(u16)(rdi+16) != 128` on a function entry is valid even when
-/// `rdi` is not a pointer where the target is stopped now.
-pub(super) fn check_condition_syntax(cond: &str, regs: &Value) -> Result<()> {
-    crate::eval::eval_condition(cond, regs, |_, len| Ok(vec![0u8; len]))
-        .map(|_| ())
-        .map_err(|e| anyhow!("condition `{cond}`: {e:#}"))
+/// Compile a breakpoint condition when it is planted (#441): grammar, register names
+/// and symbols, each symbol resolved through `lookup` to its address now, also on a
+/// side `&&` / `||` would skip. Nothing is loaded, because the condition is meant for
+/// the hit site: `*(u16)(rdi+16) != 128` on a function entry is valid even when `rdi`
+/// is not a pointer where the target is stopped now.
+pub(super) fn compile_condition(
+    cond: &str,
+    regs: &Value,
+    lookup: crate::eval::Lookup<'_>,
+) -> Result<crate::eval::CompiledExpr> {
+    crate::eval::compile(cond, regs, lookup).map_err(|e| anyhow!("condition `{cond}`: {e:#}"))
 }
+
+/// A logging breakpoint's capture texts and their compiled forms, in the same order.
+type CompiledCaptures = (Arc<[String]>, Arc<[crate::eval::CompiledExpr]>);
 
 /// `capture` of `set_breakpoint`: at most `MAX_CAPTURES` distinct, non-empty
 /// expressions, only on logging breakpoints (a stopping one can be read with `evaluate`).
@@ -233,7 +239,12 @@ impl DebugSession {
         ) {
             return Ok(AutoResume::Stop);
         }
-        type Plan = (u64, Option<String>, bool, Option<Arc<[String]>>);
+        type Plan = (
+            u64,
+            Option<Arc<crate::eval::CompiledExpr>>,
+            bool,
+            Option<CompiledCaptures>,
+        );
         let plans: Vec<Plan> = {
             let slot = self.active_slot()?;
             let Some(bp) = slot.breakpoints.get(&id) else {
@@ -266,7 +277,10 @@ impl DebugSession {
             let ids = if ids.is_empty() { vec![id] } else { ids };
             ids.iter()
                 .filter_map(|i| slot.breakpoints.get(i))
-                .map(|b| (b.id, b.condition.clone(), b.log, b.captures.clone()))
+                .map(|b| {
+                    let captures = b.captures.clone().zip(b.capture_exprs.clone());
+                    (b.id, b.condition.clone(), b.log, captures)
+                })
                 .collect()
         };
         if plans.is_empty() {
@@ -281,12 +295,14 @@ impl DebugSession {
         let mut logged = false;
         for (bp_id, condition, log, captures) in plans {
             if let Some(cond) = &condition {
-                let holds = crate::eval::eval_condition(cond, &regs, |a, l| {
-                    let mut buf = vec![0u8; l];
-                    read_proc_mem(tid, a, &mut buf)?;
-                    Ok(buf)
-                })
-                .unwrap_or(true);
+                // Compiled when set: no symbol lookup (no maps read) per hit.
+                let holds = cond
+                    .holds(&regs, |a, l| {
+                        let mut buf = vec![0u8; l];
+                        read_proc_mem(tid, a, &mut buf)?;
+                        Ok(buf)
+                    })
+                    .unwrap_or(true);
                 if !holds {
                     continue;
                 }
@@ -354,7 +370,7 @@ impl DebugSession {
         id: u64,
         tid: Pid,
         regs: &Value,
-        captures: Option<Arc<[String]>>,
+        captures: Option<CompiledCaptures>,
     ) {
         // Source pc: the breakpoint site, or for a watchpoint the writing instruction
         // (the trap fires after it, so pc_after - 1 lies inside it).
@@ -381,11 +397,11 @@ impl DebugSession {
             self.hit_log.labels.insert(pc, label);
         }
         // One `process_vm_readv` per load, on the hitting thread's registers.
-        let captures = captures.map(|names| {
-            let values = names
+        let captures = captures.map(|(names, exprs)| {
+            let values = exprs
                 .iter()
                 .map(|expr| {
-                    crate::eval::evaluate_expr(expr, regs, |a, l| {
+                    expr.eval(regs, |a, l| {
                         let mut buf = vec![0u8; l];
                         read_proc_mem(tid, a, &mut buf)?;
                         Ok(buf)
