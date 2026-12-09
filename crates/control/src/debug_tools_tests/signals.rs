@@ -1546,6 +1546,44 @@ impl Drop for StepOffCap {
     }
 }
 
+/// Tests only: the next `n` step-off retries wait for a SIGTRAP to be pending before
+/// their step (#729), until dropped.
+struct RetriesAwaitingSigtrap;
+
+impl RetriesAwaitingSigtrap {
+    fn set(n: usize) -> Self {
+        crate::debug::STEP_OFF_RETRIES_AWAITING_SIGTRAP_FOR_TEST
+            .store(n, std::sync::atomic::Ordering::SeqCst);
+        RetriesAwaitingSigtrap
+    }
+}
+
+impl Drop for RetriesAwaitingSigtrap {
+    fn drop(&mut self) {
+        crate::debug::STEP_OFF_RETRIES_AWAITING_SIGTRAP_FOR_TEST
+            .store(0, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+/// Wait up to 10 s for SIGTRAP to be pending on thread `tid` (`SigPnd`).
+fn wait_thread_sigtrap_pending(tid: i64) {
+    let bit = 1u64 << (libc::SIGTRAP - 1);
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    loop {
+        let pending = proc_status(tid, "SigPnd:")
+            .and_then(|m| u64::from_str_radix(&m, 16).ok())
+            .unwrap_or(0);
+        if pending & bit != 0 {
+            return;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "SIGTRAP never pending on {tid}"
+        );
+        std::thread::sleep(std::time::Duration::from_micros(100));
+    }
+}
+
 /// What `storm_with_unfinished_step_offs` saw: the breakpoint's hits, the stops reported
 /// for unfinished step-offs, the ambiguous stops, and the final stop.
 struct UnfinishedRun {
@@ -1559,6 +1597,14 @@ struct UnfinishedRun {
 /// Launch `source` as `binary`, make `signals` `stop: false`, break on `f` and continue
 /// to the end. Unfinished step-offs (#693) are continued; ambiguous stops where `f`'s
 /// push has not run (rsp 8 mod 16) are resolved as hits; anything else fails the test.
+///
+/// The storm (a thread-directed SIGTRAP timer) outlasts a step-off forced to one pass
+/// only if it stops both the first attempt and the retry. Left to timing, a retry meets
+/// a SIGTRAP only when the timer fires within the tracer's round trip from the attempt
+/// before, and on a fast runner none did in a whole run (#729). So until one has been
+/// unfinished, each hit waits for a SIGTRAP to be pending before `continue` (the first
+/// attempt takes it), and the first retry waits for the next one: that step-off is
+/// unfinished, whatever the timing. The rest are left to the storm.
 async fn storm_with_unfinished_step_offs(
     name: &str,
     binary: &str,
@@ -1566,7 +1612,9 @@ async fn storm_with_unfinished_step_offs(
     signals: &[&str],
 ) -> UnfinishedRun {
     let (state, _root) = pthread_state(name, binary, source).await;
-    tool(&state, "launch", json!({ "binary": binary })).await;
+    let pid = tool(&state, "launch", json!({ "binary": binary })).await["pid"]
+        .as_i64()
+        .unwrap();
     tool(
         &state,
         "signal_policy",
@@ -1574,7 +1622,9 @@ async fn storm_with_unfinished_step_offs(
     )
     .await;
     let bp = tool(&state, "set_breakpoint", json!({ "addr": "f" })).await;
+    let _await = RetriesAwaitingSigtrap::set(1);
     let (mut hits, mut unfinished, mut ambiguous, mut other) = (0u64, 0u64, 0u64, Vec::new());
+    let mut awaited = false;
     let mut stop = Value::Null;
     let mut args = json!({ "timeout_ms": 30000 });
     for _ in 0..20000 {
@@ -1587,11 +1637,21 @@ async fn storm_with_unfinished_step_offs(
         .expect("continue returned");
         args = json!({ "timeout_ms": 30000 });
         let r = &stop["stop_reason"];
+        // The step-off after the first hit met a SIGTRAP on its attempt and its retry.
+        assert!(
+            !awaited || unfinished_step_off(r),
+            "{name}: the awaited storm left a step-off finished: {stop}"
+        );
+        awaited = false;
         if r["kind"] == "exiting" || r["kind"] == "exited" || r["kind"] == "signaled" {
             break;
         }
         if r["breakpoint_id"] == bp["id"] {
             hits += 1;
+            if unfinished == 0 {
+                wait_thread_sigtrap_pending(pid);
+                awaited = true;
+            }
         } else if unfinished_step_off(r) {
             unfinished += 1;
         } else if r["kind"] == "signal" && text(&r["note"]).contains("cannot tell") {

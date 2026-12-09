@@ -28,6 +28,40 @@ fn step_off_passes() -> usize {
     STEP_OFF_PASSES
 }
 
+/// Tests only: how many step-off retries still wait, before their step, for a SIGTRAP
+/// to be pending on the thread (#729). Whether a 200 us SIGTRAP storm stops a retry
+/// depends on the timer firing within the tracer's round trip from the attempt before;
+/// on a fast runner none may in a whole test. Waiting makes the retry meet one, so a
+/// test can make the storm outlast a forced cap (`STEP_OFF_PASSES_FOR_TEST`) for sure.
+#[cfg(test)]
+pub(crate) static STEP_OFF_RETRIES_AWAITING_SIGTRAP_FOR_TEST: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+
+/// Before a step-off retry of `tid`: while `STEP_OFF_RETRIES_AWAITING_SIGTRAP_FOR_TEST`
+/// is non-zero, take one off it and wait up to a second for a SIGTRAP pending on `tid`
+/// or its process. Does nothing outside tests.
+fn await_sigtrap_before_retry_for_test(tid: i32) {
+    #[cfg(test)]
+    {
+        use std::sync::atomic::Ordering::SeqCst;
+        let take = |n: usize| n.checked_sub(1);
+        if STEP_OFF_RETRIES_AWAITING_SIGTRAP_FOR_TEST
+            .fetch_update(SeqCst, SeqCst, take)
+            .is_err()
+        {
+            return;
+        }
+        let deadline = std::time::Instant::now() + Duration::from_secs(1);
+        while pending_in(tid, libc::SIGTRAP) == (false, false)
+            && std::time::Instant::now() < deadline
+        {
+            std::thread::sleep(Duration::from_micros(20));
+        }
+    }
+    #[cfg(not(test))]
+    let _ = tid;
+}
+
 impl DebugSession {
     /// True while a vfork child shares the target's memory: software breakpoints are
     /// lifted and must not be planted until `end_vfork`, or the child runs into them.
@@ -316,6 +350,7 @@ impl DebugSession {
                     requeue.push((sig, si));
                 }
             }
+            await_sigtrap_before_retry_for_test(tid);
             (end, watch_hit) = self.step_off_blocked(tid, addr, how)?;
         }
         // A resume from a syscall stop cannot inject a signal with its siginfo (the
