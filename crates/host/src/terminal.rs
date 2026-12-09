@@ -1449,6 +1449,15 @@ mod tests {
             ("CARGO_REGISTRY_TOKEN", "crates-token-772"),
             ("DEPLOY_SECRET", "deploy-secret-772"),
             ("DB_PASSWORD", "db-password-772"),
+            ("SCCACHE_REDIS", "redis://:redis-772@cache:6379"),
+            (
+                "SCCACHE_AZURE_CONNECTION_STRING",
+                "DefaultEndpointsProtocol=https;AccountKey=azure-772",
+            ),
+            ("GIT_SSH_COMMAND", "sshpass -p ssh-772 ssh"),
+            ("GIT_CONFIG_VALUE_0", "Authorization: bearer git-772"),
+            ("PIP_INDEX_URL", "https://u:pip-772@idx/simple"),
+            ("HTTPS_PROXY", "http://user:proxy-772@proxy:3128"),
         ];
         let mut vars: Vec<(&str, Option<&str>)> =
             secrets.iter().map(|(k, v)| (*k, Some(*v))).collect();

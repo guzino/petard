@@ -113,11 +113,50 @@ const ALLOWED: &[&str] = &[
     "VIRTUAL_ENV",
     "JAVA_HOME",
     "CMAKE_PREFIX_PATH",
-    // git identity and transport (GIT_CONFIG_* is left out: its values can carry an
-    // `http.extraHeader` credential under a harmless name).
-    "GIT_SSH_COMMAND",
+    // git identity and transport. GIT_SSH_COMMAND and GIT_CONFIG_* are credential
+    // carriers (see CREDENTIAL_CARRIERS), not allowed.
+    "GIT_AUTHOR_NAME",
+    "GIT_AUTHOR_EMAIL",
+    "GIT_AUTHOR_DATE",
+    "GIT_COMMITTER_NAME",
+    "GIT_COMMITTER_EMAIL",
+    "GIT_COMMITTER_DATE",
     "GIT_SSL_CAINFO",
     "SSH_AUTH_SOCK",
+    // Compiler caches: only the local settings. Remote backends (SCCACHE_REDIS,
+    // SCCACHE_AZURE_CONNECTION_STRING, CCACHE_REMOTE_STORAGE, ...) carry credentials.
+    "SCCACHE_DIR",
+    "SCCACHE_CACHE_SIZE",
+    "SCCACHE_IDLE_TIMEOUT",
+    "SCCACHE_LOG",
+    "SCCACHE_ERROR_LOG",
+    "SCCACHE_DIRECT",
+    "SCCACHE_NO_DAEMON",
+    "SCCACHE_SERVER_PORT",
+    "SCCACHE_START_SERVER",
+    "SCCACHE_CONF",
+    "SCCACHE_RECACHE",
+    "SCCACHE_CACHE_MULTIARCH",
+    "SCCACHE_IGNORE_SERVER_IO_ERROR",
+    "CCACHE_DIR",
+    "CCACHE_MAXSIZE",
+    "CCACHE_BASEDIR",
+    "CCACHE_COMPILERCHECK",
+    "CCACHE_SLOPPINESS",
+    "CCACHE_NOHASHDIR",
+    "CCACHE_TEMPDIR",
+    "CCACHE_LOGFILE",
+    "CCACHE_DISABLE",
+    "CCACHE_CONFIGPATH",
+    "CCACHE_UMASK",
+    // XDG base directories (paths only).
+    "XDG_CACHE_HOME",
+    "XDG_CONFIG_HOME",
+    "XDG_DATA_HOME",
+    "XDG_STATE_HOME",
+    "XDG_RUNTIME_DIR",
+    "XDG_CONFIG_DIRS",
+    "XDG_DATA_DIRS",
     // Network: proxies and CA bundles.
     "HTTP_PROXY",
     "HTTPS_PROXY",
@@ -153,21 +192,9 @@ const ALLOWED: &[&str] = &[
 
 /// Prefixes a sandbox command keeps: locale categories, cargo and rustup (`CARGO_HOME`,
 /// `RUSTUP_HOME`, `CARGO_TERM_COLOR`, ...), rustc (`RUSTFLAGS`, `RUST_BACKTRACE`,
-/// `RUSTC_WRAPPER`, ...), cgo, npm's config, compiler caches, git identity and the XDG
-/// base directories. `PIP_INDEX_URL` / `PIP_EXTRA_INDEX_URL` are left out: index URLs
-/// often embed a password.
-const ALLOWED_PREFIXES: &[&str] = &[
-    "LC_",
-    "CARGO_",
-    "RUST",
-    "CGO_",
-    "NPM_CONFIG_",
-    "SCCACHE_",
-    "CCACHE_",
-    "GIT_AUTHOR_",
-    "GIT_COMMITTER_",
-    "XDG_",
-];
+/// `RUSTC_WRAPPER`, ...), cgo and npm's config. A credential among them is caught by
+/// [`is_secret`] or by its URL userinfo ([`has_url_userinfo`]).
+const ALLOWED_PREFIXES: &[&str] = &["LC_", "CARGO_", "RUST", "CGO_", "NPM_CONFIG_"];
 
 /// Suffixes a sandbox command keeps (`ASAN_SYMBOLIZER_PATH`, `LLVM_SYMBOLIZER_PATH`).
 const ALLOWED_SUFFIXES: &[&str] = &["_SYMBOLIZER_PATH"];
@@ -192,6 +219,33 @@ const KNOWN_SECRETS: &[&str] = &[
     "GOOGLE_APPLICATION_CREDENTIALS",
 ];
 
+/// Variables whose names look harmless but whose values commonly carry a credential: a
+/// password in an index or cache URL, an `http.extraHeader` in git config from the
+/// environment, `sshpass -p` in an ssh command, an Azure connection string. Treated as
+/// secrets everywhere: kept out of agent commands, removed from the daemons' own
+/// environment (so targets do not inherit them) and from the entrypoint's.
+const CREDENTIAL_CARRIERS: &[&str] = &[
+    "PIP_INDEX_URL",
+    "PIP_EXTRA_INDEX_URL",
+    "GIT_SSH_COMMAND",
+    "GIT_ASKPASS",
+    "SSH_ASKPASS",
+    "SCCACHE_REDIS",
+    "SCCACHE_REDIS_ENDPOINT",
+    "SCCACHE_REDIS_CLUSTER_ENDPOINTS",
+    "SCCACHE_MEMCACHED",
+    "SCCACHE_MEMCACHED_ENDPOINT",
+    "SCCACHE_AZURE_CONNECTION_STRING",
+    "SCCACHE_WEBDAV_ENDPOINT",
+    "SCCACHE_GCS_CREDENTIALS_URL",
+    "CCACHE_REMOTE_STORAGE",
+    "CCACHE_SECONDARY_STORAGE",
+];
+
+/// Prefixes of credential carriers: `GIT_CONFIG_COUNT` / `GIT_CONFIG_KEY_n` /
+/// `GIT_CONFIG_VALUE_n` / `GIT_CONFIG_PARAMETERS` can set `http.extraHeader`.
+const CREDENTIAL_CARRIER_PREFIXES: &[&str] = &["GIT_CONFIG_"];
+
 /// Any variable whose name ends in one of these is treated as a secret.
 const SECRET_SUFFIXES: &[&str] = &[
     "_TOKEN",
@@ -204,13 +258,32 @@ const SECRET_SUFFIXES: &[&str] = &[
     "_AUTHTOKEN",
 ];
 
-/// True for a variable that carries a credential: a known secret, or a name ending in
-/// `_TOKEN`, `_KEY`, `_SECRET`, `_PASSWORD`, `_PASSWD`, `_PASS`, `_CREDENTIALS` or
-/// `_AUTHTOKEN` (case-insensitive). `PETARD_WORKER_MAX_CONTEXT_TOKENS` is not one.
+/// True for a variable that carries a credential: a known secret, a known credential
+/// carrier (`PIP_INDEX_URL`, `GIT_CONFIG_*`, `GIT_SSH_COMMAND`, `SCCACHE_REDIS`, ...), or a
+/// name ending in `_TOKEN`, `_KEY`, `_SECRET`, `_PASSWORD`, `_PASSWD`, `_PASS`,
+/// `_CREDENTIALS` or `_AUTHTOKEN` (case-insensitive). `PETARD_WORKER_MAX_CONTEXT_TOKENS`
+/// is not one. `scripts/entrypoint.sh` applies the same rule.
 pub fn is_secret(name: &str) -> bool {
     let upper = name.to_ascii_uppercase();
     KNOWN_SECRETS.contains(&upper.as_str())
+        || CREDENTIAL_CARRIERS.contains(&upper.as_str())
+        || CREDENTIAL_CARRIER_PREFIXES
+            .iter()
+            .any(|prefix| upper.starts_with(prefix))
         || SECRET_SUFFIXES.iter().any(|suffix| upper.ends_with(suffix))
+}
+
+/// True when `value` holds a URL with userinfo (`scheme://user:password@host`), the way a
+/// proxy or index URL carries a password. An agent command never gets such a value.
+pub fn has_url_userinfo(value: &str) -> bool {
+    value.match_indices("://").any(|(at, sep)| {
+        let rest = &value[at + sep.len()..];
+        let authority = rest
+            .split(|c: char| c == '/' || c == '?' || c == '#' || c.is_whitespace())
+            .next()
+            .unwrap_or("");
+        authority.contains('@')
+    })
 }
 
 /// True for a variable a sandbox command may see, before the secret check.
@@ -225,16 +298,18 @@ pub fn is_allowed(name: &str) -> bool {
             .any(|suffix| upper.ends_with(suffix))
 }
 
-/// `vars` cut down to what a sandbox command gets: allowed and not secret. A name that is
-/// not UTF-8 is dropped. Use it with `env_clear()`, so the child sees these and nothing
-/// else.
+/// `vars` cut down to what a sandbox command gets: allowed, not secret, and no URL with
+/// userinfo in the value (an `HTTPS_PROXY=http://user:pw@proxy` is dropped). A name that
+/// is not UTF-8 is dropped. Use it with `env_clear()`, so the child sees these and
+/// nothing else.
 pub fn for_agent_command(
     vars: impl IntoIterator<Item = (OsString, OsString)>,
 ) -> Vec<(OsString, OsString)> {
     vars.into_iter()
-        .filter(|(name, _)| {
+        .filter(|(name, value)| {
             name.to_str()
                 .is_some_and(|name| is_allowed(name) && !is_secret(name))
+                && !has_url_userinfo(&value.to_string_lossy())
         })
         .collect()
 }
@@ -309,6 +384,14 @@ mod tests {
             "aws_session_token",
             "NPM_CONFIG__AUTHTOKEN",
             "GOOGLE_APPLICATION_CREDENTIALS",
+            "PIP_INDEX_URL",
+            "PIP_EXTRA_INDEX_URL",
+            "GIT_CONFIG_VALUE_0",
+            "GIT_CONFIG_PARAMETERS",
+            "GIT_SSH_COMMAND",
+            "SCCACHE_REDIS",
+            "SCCACHE_AZURE_CONNECTION_STRING",
+            "CCACHE_REMOTE_STORAGE",
         ] {
             assert!(is_secret(name), "{name} is a secret");
         }
@@ -349,6 +432,10 @@ mod tests {
             ("SCCACHE_REDIS_PASSWORD", "redis-secret"),
             ("PIP_INDEX_URL", "https://u:p@example/simple"),
             ("GIT_CONFIG_VALUE_0", "Authorization: bearer x"),
+            ("SCCACHE_REDIS", "redis://:pw@cache:6379"),
+            ("GIT_SSH_COMMAND", "sshpass -p pw ssh"),
+            ("HTTPS_PROXY", "http://user:pw@proxy:3128"),
+            ("HTTP_PROXY", "http://proxy:3128"),
             ("PETARD_MODEL_API_KEY", "model-secret"),
             ("OPENAI_API_KEY", "sk-secret"),
             ("GOOGLE_API_KEY", "g-secret"),
@@ -383,12 +470,83 @@ mod tests {
                 "ASAN_SYMBOLIZER_PATH",
                 "XDG_CACHE_HOME",
                 "SCCACHE_DIR",
+                "HTTP_PROXY",
                 "RUST_LOG",
             ]
         );
         assert!(kept
             .iter()
             .all(|(_, v)| !v.to_str().unwrap().contains("secret")));
+    }
+
+    #[test]
+    fn url_userinfo_is_found_in_any_url_of_a_value() {
+        for value in [
+            "http://user:pw@proxy:3128",
+            "redis://:pw@cache",
+            "https://u@idx/simple",
+            "--index-url https://u:p@idx/simple",
+        ] {
+            assert!(has_url_userinfo(value), "{value}");
+        }
+        for value in [
+            "http://proxy:3128",
+            "https://idx/simple?user=a@b",
+            "user@example.com",
+            "/usr/bin",
+        ] {
+            assert!(!has_url_userinfo(value), "{value}");
+        }
+    }
+
+    /// #772: a process that sealed its environment (as both daemons do at startup) starts
+    /// children, `launch`ed targets among them, without secrets or credential carriers.
+    /// Runs in a child test process so the test's own environment is never changed.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_sealed_process_starts_children_without_credentials() {
+        const CHILD: &str = "PETARD_SEAL_CHILD_772";
+        if std::env::var_os(CHILD).is_some() {
+            take_secrets_from_own_env();
+            let out = std::process::Command::new("/bin/sh")
+                .args(["-c", r"tr '\0' '\n' </proc/self/environ"])
+                .output()
+                .unwrap();
+            println!(
+                "CHILD-ENV-BEGIN\n{}CHILD-ENV-END",
+                String::from_utf8_lossy(&out.stdout)
+            );
+            return;
+        }
+        let out = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "sandbox_env::tests::a_sealed_process_starts_children_without_credentials",
+                "--nocapture",
+                "--test-threads=1",
+            ])
+            .env(CHILD, "1")
+            .env("PETARD_HOST_TOKEN", "host-token-772")
+            .env("PIP_INDEX_URL", "https://u:pip-772@idx/simple")
+            .env("GIT_CONFIG_COUNT", "1")
+            .env("GIT_CONFIG_KEY_0", "http.extraHeader")
+            .env("GIT_CONFIG_VALUE_0", "Authorization: bearer git-772")
+            .env("SCCACHE_REDIS", "redis://:redis-772@cache")
+            .env("PETARD_SANDBOX_PROBE", "kept")
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        let env = stdout
+            .split_once("CHILD-ENV-BEGIN\n")
+            .and_then(|(_, rest)| rest.split_once("CHILD-ENV-END"))
+            .map(|(env, _)| env.to_string())
+            .unwrap_or_else(|| panic!("no child output: {stdout}"));
+        assert!(env.contains("PETARD_SANDBOX_PROBE=kept"), "{env}");
+        assert!(
+            !env.contains("-772"),
+            "a child inherited a credential:\n{env}"
+        );
+        assert!(!env.contains("GIT_CONFIG_"), "{env}");
     }
 
     /// #772: `scripts/entrypoint.sh` is PID 1 for the container's life, as the agent's
@@ -424,6 +582,11 @@ mod tests {
             .env("PETARD_MODEL_API_KEY", "model-key-772")
             .env("OPENAI_API_KEY", "openai-key-772")
             .env("GITHUB_TOKEN", "github-token-772")
+            .env("PIP_INDEX_URL", "https://u:pip-772@idx/simple")
+            .env("GIT_CONFIG_COUNT", "1")
+            .env("GIT_CONFIG_KEY_0", "http.extraHeader")
+            .env("GIT_CONFIG_VALUE_0", "Authorization: bearer git-772")
+            .env("HTTPS_PROXY", "http://user:proxy-772@proxy:3128")
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::null())

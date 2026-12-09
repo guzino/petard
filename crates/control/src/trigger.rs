@@ -373,6 +373,15 @@ mod tests {
             ("CARGO_REGISTRY_TOKEN", "crates-token-772".into()),
             ("DEPLOY_SECRET", "deploy-secret-772".into()),
             ("DB_PASSWORD", "db-password-772".into()),
+            ("SCCACHE_REDIS", "redis://:redis-772@cache:6379".into()),
+            (
+                "SCCACHE_AZURE_CONNECTION_STRING",
+                "DefaultEndpointsProtocol=https;AccountKey=azure-772".into(),
+            ),
+            ("GIT_SSH_COMMAND", "sshpass -p ssh-772 ssh".into()),
+            ("GIT_CONFIG_VALUE_0", "Authorization: bearer git-772".into()),
+            ("PIP_INDEX_URL", "https://u:pip-772@idx/simple".into()),
+            ("HTTPS_PROXY", "http://user:proxy-772@proxy:3128".into()),
             ("PETARD_HOST_URL", "http://127.0.0.1:7420".into()),
         ]
         .map(|(k, v): (&str, std::ffi::OsString)| (k.into(), v));

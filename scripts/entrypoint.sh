@@ -14,12 +14,18 @@ set -uo pipefail
 
 BIN="${PETARD_BIN_DIR:-/usr/local/bin}"
 
-# Same rule as crates/control/src/sandbox_env.rs `is_secret`.
+# Same rule as crates/control/src/sandbox_env.rs `is_secret` (secret names and the
+# credential carriers), plus any value holding a URL with userinfo (a proxy or index URL
+# with a password), which the supervisor never needs.
 is_secret() {
   case "${1^^}" in
     *_TOKEN | *_KEY | *_SECRET | *_PASSWORD | *_PASSWD | *_PASS | *_CREDENTIALS | *_AUTHTOKEN | NPM_CONFIG__AUTH) return 0 ;;
-    *) return 1 ;;
+    PIP_INDEX_URL | PIP_EXTRA_INDEX_URL | GIT_SSH_COMMAND | GIT_ASKPASS | SSH_ASKPASS | GIT_CONFIG_*) return 0 ;;
+    SCCACHE_REDIS | SCCACHE_REDIS_ENDPOINT | SCCACHE_REDIS_CLUSTER_ENDPOINTS | SCCACHE_MEMCACHED | SCCACHE_MEMCACHED_ENDPOINT) return 0 ;;
+    SCCACHE_AZURE_CONNECTION_STRING | SCCACHE_WEBDAV_ENDPOINT | SCCACHE_GCS_CREDENTIALS_URL | CCACHE_REMOTE_STORAGE | CCACHE_SECONDARY_STORAGE) return 0 ;;
   esac
+  local userinfo='://[^/?#[:space:]]*@'
+  [[ "${!1-}" =~ ${userinfo} ]]
 }
 
 alive() {
@@ -74,7 +80,7 @@ CONTROL_PID=$!
   --workspace "${PETARD_WORKSPACE:-/workspace}" &
 HOST_PID=$!
 
-# Stage 1 ends here: drop every secret and become the supervisor.
+# Stage 1 ends here: drop every secret and credential carrier, and become the supervisor.
 while IFS= read -r name; do
   if is_secret "${name}"; then
     unset "${name}"
