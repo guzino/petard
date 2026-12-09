@@ -27,9 +27,19 @@ impl DebugSession {
             .main_module_path()
             .ok_or_else(|| anyhow!("no mapped ELF module for the target"))?;
         let tid = self.current_tid().ok();
-        // With an instance, virtual bases are placed from its vtable (#709).
+        // With an instance, virtual bases are placed from its vtable (#709), read only
+        // from the main module's read-only mappings (#718).
+        let maps = addr
+            .and(tid)
+            .and_then(|t| mem_regs::parse_maps(t.as_raw()).ok())
+            .unwrap_or_default();
+        let source = Source {
+            resolver: &resolver,
+            path: &path,
+            maps: &maps,
+        };
         let read = |obj: u64, slot: u64, size: u8| {
-            vtable_facts(&resolver, &path, tid?, addr?.wrapping_add(obj), slot, size)
+            vtable_facts(&source, tid?, addr?.wrapping_add(obj), slot, size)
         };
         let live = addr
             .and(tid)
@@ -150,8 +160,16 @@ impl DebugSession {
         let depth = field.matches('.').count();
         // A virtual base is placed only from this live object's vtable (#709).
         let tid = self.current_tid().ok();
+        let maps = tid
+            .and_then(|t| mem_regs::parse_maps(t.as_raw()).ok())
+            .unwrap_or_default();
+        let source = Source {
+            resolver: &resolver,
+            path: &path,
+            maps: &maps,
+        };
         let read = |obj: u64, slot: u64, size: u8| {
-            vtable_facts(&resolver, &path, tid?, base.wrapping_add(obj), slot, size)
+            vtable_facts(&source, tid?, base.wrapping_add(obj), slot, size)
         };
         let (resolved, _, members) =
             crate::symbols::type_layout_live(&path, type_name, depth, Some(&read))?;
@@ -204,6 +222,26 @@ impl DebugSession {
     }
 }
 
+/// Where vtables and typeinfo may be read from (#718): the module whose DWARF gives the
+/// layout, and the target's mappings.
+struct Source<'a> {
+    resolver: &'a Resolver,
+    path: &'a str,
+    maps: &'a [MapEntry],
+}
+
+impl Source<'_> {
+    /// Whether the `len` bytes at `at` lie in one non-writable mapping.
+    fn read_only(&self, at: u64, len: u64) -> bool {
+        let Some(end) = at.checked_add(len) else {
+            return false;
+        };
+        self.maps
+            .iter()
+            .any(|m| m.start <= at && end <= m.end && m.perms.as_bytes().get(1) == Some(&b'-'))
+    }
+}
+
 /// What the vtable of the subobject at `obj` says about a virtual base whose offset it
 /// holds `slot` bytes below its vptr (#709), as the Itanium C++ ABI lays a vtable out:
 /// offset-to-top at `vptr[-2]`, the RTTI at `vptr[-1]`, virtual base offsets below.
@@ -217,12 +255,13 @@ impl DebugSession {
 /// `__vmi_class_type_info` lists (see [`rtti_subobjects`]), so that the caller can check
 /// the vptr is the address point of the subobject it asks about (#718).
 ///
-/// The vtable symbol and every typeinfo symbol must be in `module`, the ELF whose DWARF
-/// gives the layout (#718): a class of the same name in a shared library (built with
-/// hidden visibility, so with its own vtable and typeinfo) can have another layout.
+/// The vtable symbol and every typeinfo symbol must be in `source.path`, the ELF whose
+/// DWARF gives the layout (#718): a class of the same name in a shared library (built
+/// with hidden visibility, so with its own vtable and typeinfo) can have another layout.
+/// Every vtable and typeinfo word read must lie in a non-writable mapping: a vtable the
+/// program can write (`-z norelro`) could say anything.
 fn vtable_facts(
-    resolver: &Resolver,
-    module: &str,
+    source: &Source<'_>,
     tid: Pid,
     obj: u64,
     slot: u64,
@@ -242,6 +281,7 @@ fn vtable_facts(
         4 => i64::from(raw as u32 as i32),
         _ => raw as i64,
     };
+    let (resolver, module) = (source.resolver, source.path);
     let vptr = word(obj)?;
     // The vtable symbol holding the address point's header, and its start.
     let header = vptr.checked_sub(2 * w)?;
@@ -260,6 +300,8 @@ fn vtable_facts(
     if slot_table.module != module
         || slot_table.mangled.as_deref() != Some(mangled)
         || at - slot_table.offset != start
+        || !source.read_only(header, 2 * w)
+        || !source.read_only(at, w)
     {
         return None;
     }
@@ -271,12 +313,15 @@ fn vtable_facts(
     // subobjects' vptrs point into this same vtable group.
     let top = obj.checked_add_signed(offset_to_top)?;
     let in_group = |at: u64| {
-        resolver.locate(at).is_some_and(|l| {
-            l.module == module && l.mangled.as_deref() == Some(mangled) && at - l.offset == start
-        })
+        source.read_only(at, w)
+            && resolver.locate(at).is_some_and(|l| {
+                l.module == module
+                    && l.mangled.as_deref() == Some(mangled)
+                    && at - l.offset == start
+            })
     };
     let rtti = word(vptr - w)?;
-    let subobjects = rtti_subobjects(resolver, module, tid, rtti, w, top, &in_group)?;
+    let subobjects = rtti_subobjects(source, tid, rtti, w, top, &in_group)?;
     let first = subobjects.first().map(|(c, _)| c.as_str());
     let demangled = table.symbol.as_deref()?;
     let construction = if ctor {
@@ -319,8 +364,7 @@ fn vtable_facts(
 /// copied from another subobject, or bytes that are no vptr) gives `None`: a forged vptr
 /// would otherwise only have to agree with itself.
 fn rtti_subobjects(
-    resolver: &Resolver,
-    module: &str,
+    source: &Source<'_>,
     tid: Pid,
     rtti: u64,
     w: u64,
@@ -337,9 +381,11 @@ fn rtti_subobjects(
         4 => i64::from(raw as u32 as i32),
         _ => raw as i64,
     };
+    let (resolver, module) = (source.resolver, source.path);
     let named = |ti: u64| {
         let l = resolver.locate(ti)?;
         let ok = l.offset == 0
+            && source.read_only(ti, 2 * w)
             && l.module == module
             && l.mangled.as_deref().is_some_and(|m| m.starts_with("_ZTI"));
         ok.then_some(())?;
@@ -352,6 +398,7 @@ fn rtti_subobjects(
         let header = vptr.checked_sub(2 * w)?;
         let ok = vptr.is_multiple_of(w)
             && in_group(header)
+            && in_group(vptr - w)
             && signed(word(header)?) == -i64::try_from(at).ok()?
             && word(vptr - w)? == rtti;
         ok.then_some(vptr)
@@ -375,18 +422,23 @@ fn rtti_subobjects(
             .and_then(|v| resolver.locate(v))
             .and_then(|l| l.mangled);
         let bases: Vec<(u64, u64)> = match kind.as_deref() {
-            Some(k) if k.contains("__si_class_type_info") => {
-                word(ti + 2 * w).map(|b| (b, at)).into_iter().collect()
-            }
+            Some(k) if k.contains("__si_class_type_info") => word(ti + 2 * w)
+                .filter(|_| source.read_only(ti + 2 * w, w))
+                .map(|b| (b, at))
+                .into_iter()
+                .collect(),
             Some(k) if k.contains("__vmi_class_type_info") => {
                 let mut count = [0u8; 4];
-                if read_proc_mem(tid, ti + 2 * w + 4, &mut count).is_err() {
+                if !source.read_only(ti + 2 * w, 8)
+                    || read_proc_mem(tid, ti + 2 * w + 4, &mut count).is_err()
+                {
                     continue;
                 }
                 let count = u64::from(u32::from_le_bytes(count)).min(64);
                 let entries: Vec<(u64, i64)> = (0..count)
                     .filter_map(|i| {
                         let entry = ti + 2 * w + 8 + i * 2 * w;
+                        source.read_only(entry, 2 * w).then_some(())?;
                         Some((word(entry)?, signed(word(entry + w)?)))
                     })
                     .collect();

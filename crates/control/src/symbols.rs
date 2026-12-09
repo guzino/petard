@@ -4774,8 +4774,10 @@ int main() {
             );
             assert_eq!(*slots.borrow(), [(0, 24, 8), (16, 24, 8)], "{tag}");
             // Refused: a reader that cannot tell, a vtable of an unrelated class, a base
-            // past the end of the object, or one before its start.
-            let refused: [&VbaseReader<'_>; 4] = [
+            // past the end of the object, one before its start, or one on the `L.l`
+            // member (bytes 8..12) or on R's vptr (bytes 16..24) of the Diamond's
+            // non-virtual layout (#718).
+            let refused: [&VbaseReader<'_>; 6] = [
                 &|_, _, _| None,
                 &|obj, _, _| Some(facts(obj, end, &[("Multi", 0), ("A", 0), ("B", 4)])),
                 &|obj, _, _| Some(facts(obj, end + 1, &diamond)),
@@ -4784,6 +4786,8 @@ int main() {
                     f.vbase_offset = -(obj as i64) - 4;
                     Some(f)
                 },
+                &|obj, _, _| Some(facts(obj, 8, &diamond)),
+                &|obj, _, _| Some(facts(obj, 18, &diamond)),
             ];
             for (i, read) in refused.into_iter().enumerate() {
                 let (_, _, members) = type_layout_live(path, "Diamond", 1, Some(read)).unwrap();
@@ -5267,6 +5271,7 @@ pub type VbaseReader<'r> = dyn Fn(u64, u64, u8) -> Option<VtableFacts> + 'r;
 struct Live<'r> {
     read: &'r VbaseReader<'r>,
     sizes: std::cell::RefCell<HashMap<String, Option<u64>>>,
+    extents: std::cell::RefCell<HashMap<String, Option<Vec<Extent>>>>,
 }
 
 /// [`type_layout`] of a live object: with `live`, each virtual base (and so its members)
@@ -5281,6 +5286,7 @@ pub fn type_layout_live(
     let live = live.map(|read| Live {
         read,
         sizes: Default::default(),
+        extents: Default::default(),
     });
     with_dwarf(path, |dwarf| {
         find_type_layout(dwarf, name, depth, live.as_ref())
@@ -5990,7 +5996,94 @@ fn place_virtual_base<'a>(
         && obj < end
         && start <= at
         && at + i128::from(placing.size) <= end;
-    holds.then(|| u64::try_from(at).ok()).flatten()
+    if !holds {
+        return None;
+    }
+    // A virtual base lies apart from the object's non-virtual layout (#718): a vbase
+    // offset landing on a member or a vptr of the complete class is not where its
+    // compiler put the base. A nearly empty virtual base can share the vptr it starts at
+    // (`struct P : virtual NE`).
+    let extents = {
+        let mut extents = live.extents.borrow_mut();
+        extents
+            .entry(whole.clone())
+            .or_insert_with(|| class_extents_named(dwarf, whole))
+            .clone()
+    }?;
+    let (rel, size) = (at - start, i128::from(placing.size));
+    let clash = extents.iter().any(|e| {
+        let (o, n) = (i128::from(e.at), i128::from(e.size));
+        rel < o + n && o < rel + size && !(e.vptr && o == rel)
+    });
+    (!clash).then(|| u64::try_from(at).ok()).flatten()
+}
+
+/// Bytes that a class's non-virtual layout takes: a data member (of the class or of a
+/// non-virtual base, at any depth) or a vptr, at `at` from the class's start.
+#[derive(Debug, Clone, Copy)]
+struct Extent {
+    at: u64,
+    size: u64,
+    vptr: bool,
+}
+
+/// The [`Extent`]s of the class whose scoped name is `name`, from its first DWARF
+/// definition (all of them alike, see [`class_size_named`]); `None` when it is not found.
+/// Virtual bases have no offset without a live object, so their members are not among
+/// them.
+fn class_extents_named(dwarf: &gimli::Dwarf<Reader<'_>>, name: &str) -> Option<Vec<Extent>> {
+    let extents = |unit: &gimli::Unit<Reader<'_>>| {
+        let mut found = None;
+        walk_scopes(dwarf, unit, |e, path| {
+            if is_class_definition(e) && path_name(path).as_deref() == Some(name) {
+                found = Some(e.offset());
+                return false;
+            }
+            true
+        });
+        let class = found?;
+        let anchor = Anchor::new(dwarf, unit, class, Some(0), None, None, false);
+        let mut members = Vec::new();
+        collect_members(
+            dwarf,
+            unit,
+            class,
+            "",
+            Some(0),
+            16,
+            None,
+            &anchor,
+            &mut members,
+        )
+        .ok()?;
+        Some(
+            members
+                .into_iter()
+                .filter(|m| m.base.is_none())
+                .filter_map(|m| {
+                    let vptr = m.name.starts_with("_vptr") || m.name.contains("._vptr");
+                    Some(Extent {
+                        at: m.offset?,
+                        size: m.size?,
+                        vptr,
+                    })
+                })
+                .collect(),
+        )
+    };
+    let mut units = dwarf.units();
+    while let Ok(Some(h)) = units.next() {
+        if let Some(found) = dwarf.unit(h).ok().as_ref().and_then(extents) {
+            return Some(found);
+        }
+    }
+    let mut types = dwarf.type_units();
+    while let Ok(Some(h)) = types.next() {
+        if let Some(found) = dwarf.unit(h).ok().as_ref().and_then(extents) {
+            return Some(found);
+        }
+    }
+    None
 }
 
 /// The DWARF byte size of the class definitions whose scoped name is `name` (`n1::L`,

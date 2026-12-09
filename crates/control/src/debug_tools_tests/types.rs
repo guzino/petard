@@ -1237,6 +1237,80 @@ async fn type_layout_refuses_vtables_of_another_module() {
     }
 }
 
+/// The program of [`type_layout_refuses_writable_vtables`], linked with `-z norelro` so
+/// that its vtables stay writable: it rewrites `SY`'s vbase offset for `SV` from 28 to 24,
+/// onto `SY::c`.
+const WRITABLE_VTABLE_CPP: &str = r#"struct SV { int v; };
+struct SY : virtual SV { char c[20]; };
+struct SBox { SY y; long after[4]; } g_sb;
+int g_marked;
+__attribute__((noinline)) void mark() {
+  asm volatile("" ::: "memory");
+  g_marked++;
+}
+int main() {
+  long *vt = *(long **)&g_sb.y;
+  vt[-3] = 24;
+  mark();
+  return g_sb.y.c[0];
+}
+"#;
+
+/// Needs g++ (clang++ too when installed). A vtable in a writable mapping is not trusted
+/// (#718): with `-z norelro` the program rewrites a vbase offset so that `SV` would land
+/// on `SY::c`; `SV` stays unknown and the write is refused with nothing written.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn type_layout_refuses_writable_vtables() {
+    let _serial = crate::tracer::TEST_SERIAL.lock().await;
+    let src = WRITABLE_VTABLE_CPP;
+    let line_of = |text: &str| src.lines().position(|l| l.contains(text)).unwrap() + 1;
+    for cc in compilers("g++", "clang++") {
+        for flags in [
+            &["-O0", "-gdwarf-5"][..],
+            &["-O2", "-gdwarf-4", "-fdebug-types-section"],
+        ] {
+            let run = format!("{cc} {flags:?}");
+            let name = format!("debug-718-norelro-{cc}-{}", flags.join(""));
+            let mut all = flags.to_vec();
+            all.push("-Wl,-z,norelro");
+            if cc.contains("clang") {
+                all.push("-fstandalone-debug");
+            }
+            let state = cc_state(cc, "cpp", &name, "rw", src, &all).await;
+            tool(&state, "launch", json!({ "binary": "rw" })).await;
+            stop_at(
+                &state,
+                json!(format!("rw.cpp:{}", line_of("g_marked++"))),
+                false,
+            )
+            .await;
+            let v = tool(
+                &state,
+                "type_layout",
+                json!({ "type": "SBox", "addr": "g_sb", "depth": 2, "detail": true }),
+            )
+            .await;
+            let m = v["members"].as_array().unwrap().iter();
+            let m = m.clone().find(|m| m["name"] == "y.SV").cloned();
+            let m = m.unwrap_or_else(|| panic!("{run}: no y.SV in {v}"));
+            assert_eq!(m["offset"], Value::Null, "{run}: {m}");
+            let read = json!({ "addr": "g_sb", "len": 128 });
+            let before = tool(&state, "read_memory", read.clone()).await["data_hex"].clone();
+            let args =
+                json!({ "addr": "g_sb", "type": "SBox", "field": "y.SV.v", "value": 0x41414141 });
+            let e = call_tool("write_memory", args, &state).await.unwrap_err();
+            assert!(
+                e.to_string().contains("inside a virtual base"),
+                "{run}: {e}"
+            );
+            let after = tool(&state, "read_memory", read).await["data_hex"].clone();
+            assert_eq!(before, after, "{run}");
+            let exit = cont_to_exit(&state).await;
+            assert_eq!(exit["stop_reason"]["kind"], "exited", "{run}: {exit}");
+        }
+    }
+}
+
 /// Same-named C++ bases stay writable by name (#698): sibling bases that share their
 /// unqualified class name (`n1::B`, `n2::B`), or a base named like a member (`::A` beside
 /// `int A`), are named with their scopes, and a field inside a virtual base is refused
