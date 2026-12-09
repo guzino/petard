@@ -378,7 +378,7 @@ impl DebugSession {
             // A test makes the deadline's SIGSTOP lose the race to this trap
             // (`INTERRUPT_AT_TRAP_FOR`): sent as at the deadline above, but now.
             #[cfg(test)]
-            if !timeout_sigstop_sent && interrupt_at_trap_due(pid.as_raw(), status) {
+            if !timeout_sigstop_sent && self.interrupt_at_trap_due(pid.as_raw(), tid, status)? {
                 timeout_sigstop_sent = true;
                 if let Err(e) = self.gate.interrupt() {
                     self.gate.leave(pid.as_raw());
@@ -467,39 +467,114 @@ impl DebugSession {
     }
 }
 
-/// Tests only: the next `continue` of the target with this pid that stops at a trap
-/// (a breakpoint hit) sends the SIGSTOP of its deadline right then, before the stop is
+/// Tests only: the next `continue` of the target `pid` that stops at a trap (a
+/// breakpoint hit) sends the SIGSTOP of its deadline right then, before the stop is
 /// taken, as if the deadline had passed while the thread trapped (#712). That SIGSTOP
 /// loses the race to the trap: it stays queued for the process, owed to the interrupt
-/// gate, as it does when the real race comes. Every thread is first left to trap too
-/// (each fixture thread hits the breakpoint every few ms), so none is running to take
-/// it. Cleared once used.
+/// gate, as it does when the real race comes. `mode` says which outcome of the race is
+/// made. `outcome` is filled in when the hook is used, which is once.
 #[cfg(test)]
-pub(crate) static INTERRUPT_AT_TRAP_FOR: std::sync::Mutex<Option<i32>> =
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct InterruptAtTrap {
+    pub pid: i32,
+    pub mode: InterruptAtTrapMode,
+    pub outcome: Option<InterruptAtTrapOutcome>,
+}
+
+/// Tests only: the state `INTERRUPT_AT_TRAP_FOR` leaves the other threads in.
+#[cfg(test)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum InterruptAtTrapMode {
+    /// Every thread traps first (each fixture thread hits the breakpoint every few ms),
+    /// so none is running to take the SIGSTOP. Petard's own SIGSTOPs for the workers
+    /// then queue behind their traps.
+    EveryThreadTrapped,
+    /// Sent at the first trap while other threads still run (#717). Each of them is
+    /// first sent the SIGSTOP `stop_other_tasks` sends it, so it stops on that one: a
+    /// thread takes its own pending signals before the process's, as when the real race
+    /// lets its own SIGSTOP reach it before it takes the process's. The process's stays
+    /// queued, owed. A thread that never hits the breakpoint (a busy loop) is sure to be
+    /// running then.
+    ThreadsRunning,
+}
+
+/// Tests only: what `INTERRUPT_AT_TRAP_FOR` did at the trap.
+#[cfg(test)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum InterruptAtTrapOutcome {
+    /// The SIGSTOP was sent, the other threads in the state `mode` asks for.
+    Sent,
+    /// The other threads were not in that state (not every one trapped within 1 s, or
+    /// none was running): nothing was sent, the `continue` went on as without the hook,
+    /// and the test tries again (#717).
+    NotReached,
+}
+
+/// Tests only: see `InterruptAtTrap`. Cleared by the test. The `AppState` lock is held
+/// while the hook waits for the threads to trap, as it is for the whole `continue`,
+/// whose own wait for a stop blocks under it: the hook's wait is bounded (1 s) and adds
+/// nothing a `continue` with a deadline does not already do (#717).
+#[cfg(test)]
+pub(crate) static INTERRUPT_AT_TRAP_FOR: std::sync::Mutex<Option<InterruptAtTrap>> =
     std::sync::Mutex::new(None);
 
-/// `status`, the first stop of a `continue` of `pid`, is a trap that a test wants the
-/// deadline's SIGSTOP to lose to (`INTERRUPT_AT_TRAP_FOR`): waits (up to 1 s) for every
-/// thread of `pid` to be in a tracing stop.
 #[cfg(test)]
-fn interrupt_at_trap_due(pid: i32, status: WaitStatus) -> bool {
-    if !matches!(status, WaitStatus::Stopped(_, Signal::SIGTRAP)) {
-        return false;
-    }
-    {
-        let mut due = INTERRUPT_AT_TRAP_FOR
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        if *due != Some(pid) {
-            return false;
+impl DebugSession {
+    /// `status`, the first stop of a `continue` of `pid`, reported by `tid`, is a trap
+    /// that a test wants the deadline's SIGSTOP to lose to (`INTERRUPT_AT_TRAP_FOR`), with
+    /// the other threads in the state it asks for: the caller sends that SIGSTOP.
+    fn interrupt_at_trap_due(&mut self, pid: i32, tid: i32, status: WaitStatus) -> Result<bool> {
+        if !matches!(status, WaitStatus::Stopped(_, Signal::SIGTRAP)) {
+            return Ok(false);
         }
-        *due = None;
+        let hook = || {
+            INTERRUPT_AT_TRAP_FOR
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+        };
+        let mode = match *hook() {
+            Some(h) if h.pid == pid && h.outcome.is_none() => h.mode,
+            _ => return Ok(false),
+        };
+        let reached = match mode {
+            InterruptAtTrapMode::EveryThreadTrapped => {
+                let trapped = || {
+                    read_task_threads(pid).is_ok_and(|t| t.iter().all(|(_, state)| state == "t"))
+                };
+                let until = Instant::now() + Duration::from_secs(1);
+                while !trapped() && Instant::now() < until {
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+                trapped()
+            }
+            InterruptAtTrapMode::ThreadsRunning => {
+                let running: Vec<i32> = {
+                    let tasks = &self.active_slot()?.tasks;
+                    tasks
+                        .stoppable()
+                        .into_iter()
+                        .filter(|&t| {
+                            t != tid
+                                && task_state(t).is_some_and(|s| s != 't')
+                                && tasks
+                                    .get(t)
+                                    .is_some_and(|t| !t.awaiting_initial_stop && !t.sigstop_pending)
+                        })
+                        .collect()
+                };
+                for &t in &running {
+                    self.send_own_sigstop(pid, t)?;
+                }
+                !running.is_empty()
+            }
+        };
+        if let Some(h) = hook().as_mut().filter(|h| h.pid == pid) {
+            h.outcome = Some(if reached {
+                InterruptAtTrapOutcome::Sent
+            } else {
+                InterruptAtTrapOutcome::NotReached
+            });
+        }
+        Ok(reached)
     }
-    let until = Instant::now() + Duration::from_secs(1);
-    while Instant::now() < until
-        && read_task_threads(pid).is_ok_and(|t| t.iter().any(|(_, state)| state != "t"))
-    {
-        std::thread::sleep(Duration::from_millis(1));
-    }
-    true
 }

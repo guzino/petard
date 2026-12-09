@@ -387,22 +387,7 @@ impl DebugSession {
                 .collect()
         };
         for tid in to_signal {
-            let wchan = read_wchan(leader, tid);
-            let r = unsafe { libc::syscall(libc::SYS_tgkill, leader, tid, libc::SIGSTOP) };
-            let failed = (r != 0).then(Errno::last);
-            let slot = self.active_slot_mut()?;
-            match failed {
-                None => {
-                    if let Some(t) = slot.tasks.get_mut(tid) {
-                        t.sigstop_pending = true;
-                        t.wchan_before_stop = wchan;
-                    }
-                }
-                // Exiting: it stays running, so the wait below reaps it (or drops it on
-                // ECHILD). Dropping it unreaped would hide the leader's exit.
-                Some(Errno::ESRCH) => {}
-                Some(_) => slot.tasks.remove(tid),
-            }
+            self.send_own_sigstop(leader, tid)?;
         }
         let mut nap = Duration::from_micros(50);
         let mut adopted_all = false;
@@ -444,6 +429,28 @@ impl DebugSession {
             std::thread::sleep(nap);
             nap = (nap * 2).min(Duration::from_millis(2));
         }
+    }
+
+    /// SIGSTOP task `tid` of `leader`'s group to stop it with the others, noted as
+    /// Petard's own (`sigstop_pending`), as `stop_other_tasks` does.
+    pub(super) fn send_own_sigstop(&mut self, leader: i32, tid: i32) -> Result<()> {
+        let wchan = read_wchan(leader, tid);
+        let r = unsafe { libc::syscall(libc::SYS_tgkill, leader, tid, libc::SIGSTOP) };
+        let failed = (r != 0).then(Errno::last);
+        let slot = self.active_slot_mut()?;
+        match failed {
+            None => {
+                if let Some(t) = slot.tasks.get_mut(tid) {
+                    t.sigstop_pending = true;
+                    t.wchan_before_stop = wchan;
+                }
+            }
+            // Exiting: it stays running, so the all-stop's wait reaps it (or drops it on
+            // ECHILD). Dropping it unreaped would hide the leader's exit.
+            Some(Errno::ESRCH) => {}
+            Some(_) => slot.tasks.remove(tid),
+        }
+        Ok(())
     }
 
     /// Poll every task but `skip` once and take what it reported while the target is
