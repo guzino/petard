@@ -75,12 +75,20 @@ pub fn parse_target(id: &str) -> Option<i32> {
 }
 
 pub fn read_regions(pid: i32) -> Result<Vec<MemRegion>> {
-    let text = std::fs::read_to_string(format!("/proc/{pid}/maps")).context("read maps")?;
-    Ok(parse_maps_text(&text))
+    let bytes = std::fs::read(format!("/proc/{pid}/maps")).context("read maps")?;
+    Ok(parse_maps_bytes(&bytes))
 }
 
+/// `/proc/<pid>/maps` as the kernel wrote it. A mapped file's name is any bytes but
+/// `\n` (written as `\012`), so it is converted lossily: one name that is not UTF-8
+/// costs only its own bytes, not the whole map (#736).
+pub fn parse_maps_bytes(bytes: &[u8]) -> Vec<MemRegion> {
+    parse_maps_text(&String::from_utf8_lossy(bytes))
+}
+
+/// Split on `\n` only: a path may end in `\r`, which `str::lines` would drop (#736).
 pub fn parse_maps_text(text: &str) -> Vec<MemRegion> {
-    text.lines().filter_map(parse_maps_line).collect()
+    text.split('\n').filter_map(parse_maps_line).collect()
 }
 
 /// The next space-separated field of `rest` and what follows it.
@@ -514,6 +522,30 @@ ffffffffff600000-ffffffffff601000 --xp 00000000 00:00 0                  [vsysca
         // The `maps` row and its filters see the real name.
         let row = crate::debug::MapEntry::from(&r[0]);
         assert_eq!(row.path, "/tmp/a [x]  b   c (deleted)");
+    }
+
+    /// A mapped file whose name is not UTF-8 costs only its own bytes (lossy), and a
+    /// name ending in `\r` keeps it (#736); every other row reads as before.
+    #[test]
+    fn non_utf8_and_trailing_cr_paths_keep_the_rest_of_the_map() {
+        let mut bytes = b"00400000-00401000 r-xp 00001000 08:01 7 /opt/petard/fix\n".to_vec();
+        bytes.extend_from_slice(b"00402000-00403000 r--s 00000000 08:01 9 /tmp/a\xff\xfe b\r\n");
+        bytes.extend_from_slice(b"00403000-00404000 rw-p 00000000 08:01 10 /tmp/cr\r\r\n");
+        bytes.extend_from_slice(b"7ffd1b3d0000-7ffd1b3f1000 rw-p 00000000 00:00 0 [stack]\n");
+        assert!(std::str::from_utf8(&bytes).is_err());
+        let r = parse_maps_bytes(&bytes);
+        assert_eq!(r.len(), 4, "{r:?}");
+        assert_eq!(r[0].path, "/opt/petard/fix");
+        assert_eq!(r[1].path, "/tmp/a\u{fffd}\u{fffd} b\r");
+        assert_eq!(r[1].group, "a\u{fffd}\u{fffd} b\r");
+        assert_eq!((r[1].perms.as_str(), r[1].inode), ("r--s", 9));
+        assert_eq!(r[2].path, "/tmp/cr\r\r");
+        assert_eq!(r[3].path, "[stack]");
+        let row = crate::debug::MapEntry::from(&r[1]);
+        assert_eq!(row.path, "/tmp/a\u{fffd}\u{fffd} b\r");
+        // The text parser splits on \n only, too.
+        let text = parse_maps_text("00400000-00401000 r--p 00000000 08:01 7 /tmp/x\r\n");
+        assert_eq!(text[0].path, "/tmp/x\r");
     }
 
     #[test]

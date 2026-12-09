@@ -270,3 +270,90 @@ async fn maps_named_anon_regions_and_paths_with_spaces() {
     }
     tool(&state, "stop", json!({})).await;
 }
+
+/// A file whose name is not UTF-8 and ends in a CR, mapped and kept (not unlinked, so
+/// the name has no " (deleted)" suffix and the CR is its last byte).
+const ODD_NAME_MAPS_FIXTURE: &str = r#"#include <fcntl.h>
+#include <stdio.h>
+#include <sys/mman.h>
+#include <unistd.h>
+unsigned long g_file;
+char g_path[64];
+__attribute__((noinline)) void park(void) {
+    __asm__ volatile("" ::: "memory");
+}
+int main(void) {
+    snprintf(g_path, sizeof g_path, "/tmp/petard \xff\xfe maps %d\r", getpid());
+    int fd = open(g_path, O_CREAT | O_RDWR | O_TRUNC, 0600);
+    if (fd < 0 || ftruncate(fd, 4096) != 0) return 2;
+    char *file = mmap(NULL, 4096, PROT_READ, MAP_SHARED, fd, 0);
+    if (file == MAP_FAILED) return 3;
+    close(fd);
+    g_file = (unsigned long)file;
+    park();
+    unlink(g_path);
+    return 0;
+}
+"#;
+
+/// One mapped file named with invalid UTF-8 and a trailing CR no longer fails the
+/// whole maps read (#736): the rest of the map reads, and that row's path is lossy and
+/// keeps its CR, in the `maps` tool and the human memory view alike.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn maps_reads_past_a_non_utf8_name_ending_in_cr() {
+    use std::os::unix::ffi::OsStrExt;
+    let _serial = crate::tracer::TEST_SERIAL.lock().await;
+    let (state, _root) =
+        pthread_state("debug-maps-odd-name", "mapsodd", ODD_NAME_MAPS_FIXTURE).await;
+    let launch = tool(&state, "launch", json!({ "binary": "mapsodd" })).await;
+    let pid = launch["pid"].as_u64().unwrap();
+    let mut raw = b"/tmp/petard \xff\xfe maps ".to_vec();
+    raw.extend(format!("{pid}\r").bytes());
+    let raw = std::path::PathBuf::from(std::ffi::OsStr::from_bytes(&raw));
+    tool(&state, "set_breakpoint", json!({ "addr": "park" })).await;
+    let stop = cont(&state).await;
+    assert_eq!(stop["stop_reason"]["kind"], "breakpoint", "{stop}");
+    assert!(raw.exists(), "{}", raw.display());
+    let file = read_u64_at(&state, "g_file").await;
+    let lossy = format!("/tmp/petard \u{fffd}\u{fffd} maps {pid}\r");
+
+    // The whole map reads: the executable's rows, the stack and the odd file's row.
+    let all = tool(&state, "maps", json!({})).await;
+    assert!(starts(&all).contains(&file), "{all}");
+    let rows = all["maps"].as_array().unwrap();
+    assert!(
+        rows.iter().any(|r| text(&r["path"]).ends_with("/mapsodd")),
+        "{all}"
+    );
+    assert!(rows.iter().any(|r| r["path"] == "[stack]"), "{all}");
+    let held = tool(&state, "maps", json!({ "addr": file })).await;
+    assert_eq!(starts(&held), [file], "{held}");
+    assert_eq!(held["maps"][0]["path"], lossy.as_str(), "{held}");
+    assert_eq!(held["maps"][0]["perms"], "r--s", "{held}");
+    let by_path = tool(&state, "maps", json!({ "path": format!(" maps {pid}\r") })).await;
+    assert_eq!(starts(&by_path), [file], "{by_path}");
+
+    // The human memory view read the same map at the stop.
+    let view = state.lock().await.session.memory_view();
+    let (status, page) = view_get(
+        &view,
+        "/api/memory/maps",
+        &[("target", format!("pid:{pid}")), ("limit", "2048".into())],
+    );
+    assert_eq!(status, 200, "{page}");
+    let regions = page["regions"].as_array().unwrap();
+    assert!(
+        regions
+            .iter()
+            .any(|r| r["path"] == lossy.as_str() && r["start"] == file),
+        "{page}"
+    );
+    assert!(
+        regions
+            .iter()
+            .any(|r| text(&r["path"]).ends_with("/mapsodd")),
+        "{page}"
+    );
+    tool(&state, "stop", json!({})).await;
+    let _ = std::fs::remove_file(&raw);
+}
