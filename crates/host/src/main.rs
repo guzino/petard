@@ -3153,6 +3153,8 @@ fn human_route(method: &str, path: &str) -> bool {
                 | "/run/policy"
                 // Drops the conversation the person is reviewing.
                 | "/chat/clear"
+                // The person's answer to the agent's `ask_user` question.
+                | "/chat/answer"
         ))
         || (method == "DELETE" && path.starts_with("/projects/"))
         || github_pr::route_publish(method, path).is_some()
@@ -3197,70 +3199,13 @@ fn authorize_review_feedback(
     body: &Value,
     headers: &std::collections::HashMap<String, String>,
 ) -> std::result::Result<(), (u16, Value)> {
-    let refuse = |error: &str, detail: &str| {
-        (
-            401,
-            json!({ "ok": false, "error": error, "detail": detail }),
-        )
-    };
-    let signed = &body["human_request"];
-    let (Some(method), Some(target), Some(signed_body)) = (
-        signed["method"].as_str(),
-        signed["target"].as_str(),
-        signed["body"].as_str(),
-    ) else {
-        return Err(refuse(
-            "human_signature_required",
-            "review feedback must carry the desktop app's signed approve or reject request",
-        ));
-    };
-    let decision = match (method, target) {
-        ("POST", "/api/review/approve" | "/api/review/force-approve") => "approve",
-        ("POST", "/api/review/reject") => "reject",
-        _ => {
-            return Err(refuse(
-                "human_signature_invalid",
-                "the signed request is not an approve or reject",
-            ))
-        }
-    };
     verifier
-        .verify(
-            method,
-            &[target.to_string()],
-            signed_body.as_bytes(),
+        .verify_review_feedback(
+            body,
             |name| headers.get(name).cloned(),
             human_sig::now_secs(),
         )
-        .map_err(|r| (r.status, r.json()))?;
-    let claimed = body["decision"]
-        .as_str()
-        .unwrap_or("")
-        .trim()
-        .to_ascii_lowercase();
-    let claimed = match claimed.as_str() {
-        "approve" | "approved" => "approve",
-        "reject" | "rejected" | "needs_revision" => "reject",
-        _ => "",
-    };
-    if claimed != decision {
-        return Err(refuse(
-            "human_signature_invalid",
-            "the feedback's decision is not the one the person signed",
-        ));
-    }
-    let signed_rev = serde_json::from_str::<Value>(signed_body)
-        .ok()
-        .and_then(|v| v["revision"].as_u64());
-    if let Some(rev) = signed_rev {
-        if body["revision"].as_u64() != Some(rev) {
-            return Err(refuse(
-                "human_signature_invalid",
-                "the feedback's revision is not the one the person signed",
-            ));
-        }
-    }
-    Ok(())
+        .map_err(|r| (r.status, r.json()))
 }
 
 fn query_param(query: &str, key: &str) -> Option<String> {

@@ -336,6 +336,77 @@ fn canonical_scalar(s: &[u8]) -> bool {
     false
 }
 
+impl Verifier {
+    /// Checks the review feedback petard-control sends petard-host (`POST /review/feedback`)
+    /// after a person approved or rejected: it must carry their signed approve, force-approve
+    /// or reject request (`human_request: {method, target, body}` plus the signature headers),
+    /// and its `decision` and `revision` must be the ones that request fixes.
+    ///
+    /// The signed body must name a `revision`. The feedback's revision is that one, except
+    /// for a force-approve of revision 0, the working tree with no revision yet: control
+    /// freezes it as revision 1 (the first one, as there is none), so the feedback must say
+    /// revision 1 and `forced: true`. Lives here so control's tests run the same check
+    /// petard-host runs on what control actually sends.
+    pub fn verify_review_feedback(
+        &self,
+        feedback: &serde_json::Value,
+        header: impl Fn(&str) -> Option<String>,
+        now: u64,
+    ) -> Result<(), Refusal> {
+        let invalid = |detail: &str| Refusal::unauthorized("human_signature_invalid", detail);
+        let signed = &feedback["human_request"];
+        let (Some(method), Some(target), Some(body)) = (
+            signed["method"].as_str(),
+            signed["target"].as_str(),
+            signed["body"].as_str(),
+        ) else {
+            return Err(Refusal::unauthorized(
+                "human_signature_required",
+                "review feedback must carry the desktop app's signed approve or reject request",
+            ));
+        };
+        let (decision, forced) = match (method, target) {
+            ("POST", "/api/review/approve") => ("approve", false),
+            ("POST", "/api/review/force-approve") => ("approve", true),
+            ("POST", "/api/review/reject") => ("reject", false),
+            _ => return Err(invalid("the signed request is not an approve or reject")),
+        };
+        self.verify(method, &[target.to_string()], body.as_bytes(), header, now)?;
+        let claimed = match feedback["decision"].as_str().map(str::trim) {
+            Some("approve" | "approved") => "approve",
+            Some("reject" | "rejected" | "needs_revision") => "reject",
+            _ => "",
+        };
+        if claimed != decision {
+            return Err(invalid(
+                "the feedback's decision is not the one the person signed",
+            ));
+        }
+        let Some(signed_rev) = serde_json::from_str::<serde_json::Value>(body)
+            .ok()
+            .and_then(|v| v["revision"].as_u64())
+        else {
+            return Err(invalid("the signed request names no revision"));
+        };
+        let expected = if forced && signed_rev == 0 {
+            if feedback["forced"] != serde_json::Value::Bool(true) {
+                return Err(invalid(
+                    "a force-approve of the working tree must say forced",
+                ));
+            }
+            1
+        } else {
+            signed_rev
+        };
+        if feedback["revision"].as_u64() != Some(expected) {
+            return Err(invalid(
+                "the feedback's revision is not the one the person signed",
+            ));
+        }
+        Ok(())
+    }
+}
+
 fn is_lower_hex(b: u8) -> bool {
     b.is_ascii_digit() || (b'a'..=b'f').contains(&b)
 }

@@ -26,7 +26,19 @@ use tokio_tungstenite::tungstenite::Message;
 
 const FEEDBACK_TIMEOUT: Duration = Duration::from_secs(2);
 
+#[cfg(test)]
+thread_local! {
+    /// Test-only petard-host address for this test's runtime thread, so a test can stand
+    /// in for the host without the process-wide `PETARD_HOST_URL`.
+    pub(crate) static HOST_BASE_FOR_TEST: std::cell::RefCell<Option<String>> =
+        const { std::cell::RefCell::new(None) };
+}
+
 fn host_base() -> String {
+    #[cfg(test)]
+    if let Some(base) = HOST_BASE_FOR_TEST.with(|b| b.borrow().clone()) {
+        return base;
+    }
     std::env::var("PETARD_HOST_URL")
         .ok()
         .filter(|s| !s.is_empty())
@@ -655,8 +667,9 @@ struct ApproveReq {
 
 #[derive(Deserialize)]
 struct ForceApproveReq {
-    #[serde(default)]
-    revision: Option<u32>,
+    /// Required: the revision the person saw, 0 for the working tree. petard-host binds the
+    /// feedback to it (#778).
+    revision: u32,
     note: Option<String>,
 }
 
@@ -989,7 +1002,7 @@ async fn post_force_approve(
         let ir = app.session.ir.clone();
         let feedback = app
             .review
-            .force_approve(&ir, req.revision, req.note.as_deref())
+            .force_approve(&ir, Some(req.revision), req.note.as_deref())
             .map_err(Reply::error)?;
         let decided = feedback["revision"].as_u64().unwrap_or(0) as u32;
         app.events

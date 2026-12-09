@@ -41,14 +41,17 @@ Covered routes:
 | Host `:7420` | POST | `/facts/mcp/servers/{name}` (start or stop an external MCP server) | `/api/facts/mcp/servers/{name}` |
 | Host `:7420` | POST | `/run/control`, `/run/mode`, `/run/policy` (pause, stop and step the agent; step mode; turn policy) | `/api/host/run/*` |
 | Host `:7420` | POST | `/chat/clear` | `/api/chat/clear` |
+| Host `:7420` | POST | `/chat/answer` (the person's answer to the agent's `ask_user` question) | `/api/chat/answer` |
 | Host `:7420` | DELETE | `/projects/:id` | `/api/projects/:id` |
 | Host `:7420` | POST | `/review/feedback` (see below) | - |
 
-`POST /review/feedback` is how petard-control tells petard-host a person approved or rejected a revision. It is not signed by the app directly: control forwards the app's signed approve, force-approve or reject request with it (`human_request: {method, target, body}` in the body, the three signature headers on the request). petard-host verifies that signature against the same key and nonce window, and requires the feedback's `decision` and `revision` to be the ones in the signed request; otherwise `401`.
+`POST /review/feedback` is how petard-control tells petard-host a person approved or rejected a revision. It is not signed by the app directly: control forwards the app's signed approve, force-approve or reject request with it (`human_request: {method, target, body}` in the body, the three signature headers on the request). petard-host verifies that signature against the same key and nonce window, and requires the feedback's `decision` and `revision` to be the ones in the signed request; otherwise `401`. The signed body must name a `revision` (force-approve included). A force-approve of revision 0 is the working tree with no revision yet: control freezes it as revision 1, so that feedback must say revision 1 and `forced: true`. control reports a refused or failed delivery as `host_feedback.delivered: false` with the host's status, and the desktop app says the agent was not told.
 
-None of these is an MCP tool, and no MCP tool or agent-side code holds the private key, so the agent cannot sign one. The agent's own MCP tools cannot overwrite a person's constraint (`apply_constraint` refuses its key) or drop one with a rollback (`restore_snapshot` keeps every human-authored constraint).
+None of these is an MCP tool, and no MCP tool or agent-side code holds the private key, so the agent cannot sign one. The agent's own MCP tools cannot overwrite a person's constraint (`apply_constraint` refuses its key) or drop or revive one with a rollback (`restore_snapshot` leaves the set of human-authored constraints as it was before the restore).
 
-Still open, tracked separately: the review store under `/review` is writable by the agent's uid (#782); `terminal` `git push` gets a host-minted write token and the agent can write `/workspace/.petard/github_installation.json` (#783; where VCS operations run is #779); and a process of the agent's uid can stand in for a daemon on its port.
+What the signature does not stop: a process of the agent's uid that stands in for a daemon on its port, or ptraces one, can capture a signed request in flight and replay it to the real daemon within the 60 s window, if that daemon has not already seen its nonce. For review feedback the decision and revision stay bound to what the person signed; `note`, `hunk_ids`, `constraint_id` and `project_id` are not. #775's non-dumpable daemons narrow the ptrace path.
+
+Still open, tracked separately: the review store under `/review` is writable by the agent's uid, including the snapshots an agent `restore_snapshot` or a human restore reads back, so a doctored snapshot can bring back state (#782); `terminal` `git push` gets a host-minted write token and the agent can write `/workspace/.petard/github_installation.json` (#783; where VCS operations run is #779); and a process of the agent's uid can stand in for a daemon on its port.
 
 **Base URLs**
 
@@ -637,7 +640,7 @@ There is no export route. An approved revision leaves Petard only through the ho
 
 ### `POST /review/feedback` (host `:7420`, control-only)
 
-Body: `{ "decision": "approve|reject", "revision": 3, "note": "optional", "hunk_ids": [], "constraint_id": null }`.
+Body: `{ "decision": "approve|reject", "revision": 3, "note": "optional", "hunk_ids": [], "constraint_id": null, "forced": true?, "human_request": { "method", "target", "body" } }` plus the person's three signature headers; see [Human-only routes](#human-only-routes-signed-by-the-desktop-app-778).
 - On `reject`: injects `[Human Review - Rejected rev N]` into the running turn at the next round, or starts a revision turn automatically when idle.
 - On `approve`: injects `"approved rev N; stop editing"` and ends the active turn.
 

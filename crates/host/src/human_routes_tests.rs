@@ -375,7 +375,7 @@ async fn review_feedback_needs_the_persons_signed_decision() {
         "human_signature_replayed",
     );
 
-    // A reject and a force-approve (no revision in the request) are accepted the same way.
+    // A reject is accepted the same way.
     let (body, h) = feedback(
         "reject",
         7,
@@ -389,6 +389,7 @@ async fn review_feedback_needs_the_persons_signed_decision() {
     )
     .await;
     assert!(!human_error(&reply), "{reply}");
+    // A signed request that names no revision binds none, so it is refused.
     let (body, h) = feedback(
         "approve",
         9,
@@ -396,11 +397,111 @@ async fn review_feedback_needs_the_persons_signed_decision() {
         r#"{"note":"x"}"#,
         &human,
     );
-    let (_, reply) = send_raw(
+    let r = send_raw(
         &state,
         raw_request("POST", "/review/feedback", &body, &with(&h)),
     )
     .await;
+    refused(
+        "no signed revision",
+        "/review/feedback",
+        &r,
+        "human_signature_invalid",
+    );
+}
+
+/// Feedback as control sends it after a force-approve, `forced` set as control sets it.
+fn forced_feedback(revision: u32, signed_body: &str, forced: bool) -> (String, SignedHeaders) {
+    let target = "/api/review/force-approve";
+    let h = sign(
+        &test_keys::human(),
+        "POST",
+        target,
+        signed_body,
+        human_sig::now_secs(),
+    );
+    let mut body = serde_json::json!({
+        "decision": "approve",
+        "revision": revision,
+        "note": null,
+        "hunk_ids": [],
+        "constraint_id": null,
+        "human_request": { "method": "POST", "target": target, "body": signed_body },
+    });
+    if forced {
+        body["forced"] = serde_json::json!(true);
+        body["overrides"] = serde_json::json!(["empty_evidence"]);
+    }
+    (body.to_string(), h)
+}
+
+/// The re-review's blocker: at revision 0 the app signs a force-approve of `{"revision":0}`
+/// (the working tree), control freezes it as revision 1 and says so in the feedback. That
+/// is delivered and releases the run waiting on review; any other revision, or the same
+/// one without `forced`, is refused.
+#[tokio::test]
+async fn force_approve_of_the_working_tree_is_delivered_and_releases_the_run() {
+    let state = state().await;
+    for (rev, forced) in [(2, true), (0, true), (1, false)] {
+        let (body, h) = forced_feedback(rev, r#"{"revision":0}"#, forced);
+        let r = send_raw(
+            &state,
+            raw_request("POST", "/review/feedback", &body, &with(&h)),
+        )
+        .await;
+        refused(
+            &format!("rev {rev} forced {forced}"),
+            "/review/feedback",
+            &r,
+            "human_signature_invalid",
+        );
+    }
+
+    {
+        let mut st = state.lock().await;
+        st.status = crate::HostStatus::Running;
+        st.run.state = crate::run_control::RunState::AwaitingReview;
+    }
+    let (body, h) = forced_feedback(1, r#"{"revision":0}"#, true);
+    let (code, reply) = send_raw(
+        &state,
+        raw_request("POST", "/review/feedback", &body, &with(&h)),
+    )
+    .await;
+    assert_eq!(
+        (code, reply["action"].as_str()),
+        (200, Some("end_turn")),
+        "{reply}"
+    );
+    let st = state.lock().await;
+    assert_eq!(st.review_stop, Some(1));
+    assert_ne!(st.run.state, crate::run_control::RunState::AwaitingReview);
+    drop(st);
+
+    // A force-approve of an existing revision binds that revision.
+    let (body, h) = forced_feedback(3, r#"{"revision":3}"#, true);
+    let (code, reply) = send_raw(
+        &state,
+        raw_request("POST", "/review/feedback", &body, &with(&h)),
+    )
+    .await;
+    assert_eq!(code, 200, "{reply}");
+}
+
+/// The person's answer to the agent's `ask_user` question: unsigned, the agent could
+/// answer its own question as if it were the person.
+#[tokio::test]
+async fn chat_answer_needs_a_signature() {
+    let state = state().await;
+    let body = r#"{"call_id":"c1","answers":{"q":"yes"}}"#;
+    let r = send_raw(&state, raw_request("POST", "/chat/answer", body, &[])).await;
+    refused(
+        "unsigned answer",
+        "/chat/answer",
+        &r,
+        "human_signature_required",
+    );
+    let (_, reply) = send_signed(&state, "POST", "/chat/answer", body).await;
     assert!(!human_error(&reply), "{reply}");
 }
 

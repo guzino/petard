@@ -693,7 +693,7 @@ pub fn post_approve_async(
                 ureq::post(&surface(REVIEW_APPROVE_PATH)).timeout(Duration::from_millis(2500)),
                 &body,
             ) {
-                Ok(_) => ReviewMutationOutcome::ToastOk(format!("Approved rev {revision}")),
+                Ok(resp) => decided(resp, format!("Approved rev {revision}")),
                 Err(ureq::Error::Status(409, resp)) => {
                     let parsed = resp
                         .into_json::<StaleApproveErrorDto>()
@@ -1008,6 +1008,39 @@ fn wipe_pr_token(body: &mut serde_json::Value) {
     body["token"] = serde_json::Value::Null;
 }
 
+/// The decision is recorded once control answers 2xx, but the agent only hears of it when
+/// petard-host took the feedback (`host_feedback.delivered`). Say so when it did not, so
+/// a refused or lost delivery never looks like success (#778).
+fn decided(resp: ureq::Response, ok_msg: String) -> ReviewMutationOutcome {
+    let body = resp.into_json::<serde_json::Value>().unwrap_or_default();
+    match undelivered_reason(&body) {
+        None => ReviewMutationOutcome::ToastOk(ok_msg),
+        Some(why) => {
+            ReviewMutationOutcome::ToastErr(format!("{ok_msg}, but the agent was not told ({why})"))
+        }
+    }
+}
+
+/// `Some(reason)` when the reply says petard-host did not take the review feedback.
+fn undelivered_reason(body: &serde_json::Value) -> Option<String> {
+    let fb = &body["host_feedback"];
+    if fb["delivered"].as_bool() != Some(false) {
+        return None;
+    }
+    Some(
+        match (
+            fb["status"].as_u64(),
+            fb["error"].as_str(),
+            fb["reason"].as_str(),
+        ) {
+            (Some(status), _, Some(reason)) => format!("host HTTP {status}: {reason}"),
+            (Some(status), _, None) => format!("host HTTP {status}"),
+            (None, Some(e), _) => e.to_string(),
+            _ => "host unreachable".to_string(),
+        },
+    )
+}
+
 pub fn post_force_approve_async(
     revision: u32,
     dirty: Arc<AtomicBool>,
@@ -1027,7 +1060,7 @@ pub fn post_force_approve_async(
                     .timeout(Duration::from_millis(2500)),
                 &body,
             ) {
-                Ok(_) => ReviewMutationOutcome::ToastOk(ok_msg),
+                Ok(resp) => decided(resp, ok_msg),
                 Err(ureq::Error::Status(code, _)) => {
                     ReviewMutationOutcome::ToastErr(format!("Force approve failed (HTTP {code})"))
                 }
@@ -1172,9 +1205,10 @@ pub fn post_reject_async(
                 ureq::post(&surface(REVIEW_REJECT_PATH)).timeout(Duration::from_millis(2500)),
                 &body,
             ) {
-                Ok(_) => ReviewMutationOutcome::ToastOk(format!(
-                    "Rejected rev {revision} - feedback sent to agent"
-                )),
+                Ok(resp) => decided(
+                    resp,
+                    format!("Rejected rev {revision} - feedback sent to agent"),
+                ),
                 Err(ureq::Error::Status(code, _)) => {
                     ReviewMutationOutcome::ToastErr(format!("Reject failed (HTTP {code})"))
                 }
@@ -1331,6 +1365,33 @@ pub fn hunk_content_id(path: &str, lines: &[DiffLineDto]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A decision petard-host refused (401) or never got is not reported as plain success.
+    #[test]
+    fn undelivered_review_feedback_is_reported() {
+        use serde_json::json;
+        assert_eq!(undelivered_reason(&json!({ "ok": true })), None);
+        assert_eq!(
+            undelivered_reason(&json!({ "host_feedback": { "delivered": true, "status": 200 } })),
+            None
+        );
+        assert_eq!(
+            undelivered_reason(&json!({ "host_feedback": { "delivered": false, "status": 401 } })),
+            Some("host HTTP 401".into())
+        );
+        assert_eq!(
+            undelivered_reason(&json!({
+                "host_feedback": { "delivered": false, "status": 409, "reason": "project_mismatch" }
+            })),
+            Some("host HTTP 409: project_mismatch".into())
+        );
+        assert_eq!(
+            undelivered_reason(&json!({
+                "host_feedback": { "delivered": false, "error": "timed out" }
+            })),
+            Some("timed out".into())
+        );
+    }
 
     #[test]
     fn provenance_parses_the_resolution_from_control() {
