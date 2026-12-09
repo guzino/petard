@@ -4750,16 +4750,20 @@ int main() {
             // the whole base: the last 4 bytes of the Diamond here.
             let (_, size, _) = type_layout(path, "Diamond", 0).unwrap();
             let end = size.unwrap() - 4;
-            let facts = |obj: u64, vbase: u64, classes: &[&str]| VtableFacts {
+            let facts = |obj: u64, vbase: u64, subobjects: &[(&str, u64)]| VtableFacts {
                 vbase_offset: vbase as i64 - obj as i64,
                 offset_to_top: -(obj as i64),
-                classes: classes.iter().map(|c| c.to_string()).collect(),
+                subobjects: subobjects
+                    .iter()
+                    .map(|(c, at)| (c.to_string(), *at))
+                    .collect(),
                 construction: None,
             };
+            let diamond = [("Diamond", 0), ("L", 0), ("R", 16), ("V", end)];
             let slots = std::cell::RefCell::new(Vec::new());
             let read = |obj: u64, slot: u64, size: u8| {
                 slots.borrow_mut().push((obj, slot, size));
-                Some(facts(obj, end, &["Diamond", "L", "R", "V"]))
+                Some(facts(obj, end, &diamond))
             };
             let (_, _, members) = type_layout_live(path, "Diamond", 2, Some(&read)).unwrap();
             let at = |name: &str| members.iter().find(|m| m.name == name).unwrap().offset;
@@ -4773,10 +4777,10 @@ int main() {
             // past the end of the object, or one before its start.
             let refused: [&VbaseReader<'_>; 4] = [
                 &|_, _, _| None,
-                &|obj, _, _| Some(facts(obj, end, &["Multi", "A", "B"])),
-                &|obj, _, _| Some(facts(obj, end + 1, &["Diamond", "L", "R", "V"])),
+                &|obj, _, _| Some(facts(obj, end, &[("Multi", 0), ("A", 0), ("B", 4)])),
+                &|obj, _, _| Some(facts(obj, end + 1, &diamond)),
                 &|obj, _, _| {
-                    let mut f = facts(obj, end, &["Diamond", "L", "R", "V"]);
+                    let mut f = facts(obj, end, &diamond);
                     f.vbase_offset = -(obj as i64) - 4;
                     Some(f)
                 },
@@ -4786,6 +4790,29 @@ int main() {
                 let v = members.iter().find(|m| m.name == "L.V").unwrap();
                 assert_eq!(v.offset, None, "{tag}: reader {i}");
             }
+            // The vptr must be the address point of the subobject whose class names the
+            // base (#718): a vtable saying the object starts at the `R` (offset-to-top 0)
+            // describes a subobject there that is no `R` of the Diamond, and one whose
+            // RTTI class has an `L` only elsewhere does not place `L.V`.
+            let shared = |obj: u64, _: u64, _: u8| {
+                let mut f = facts(obj, end, &diamond);
+                f.offset_to_top = 0;
+                f.vbase_offset = end as i64 - obj as i64;
+                Some(f)
+            };
+            let (_, _, members) = type_layout_live(path, "Diamond", 1, Some(&shared)).unwrap();
+            let at = |name: &str| members.iter().find(|m| m.name == name).unwrap().offset;
+            assert_eq!([at("L.V"), at("R.V")], [Some(end), None], "{tag}");
+            let elsewhere = |obj: u64, _: u64, _: u8| {
+                Some(facts(
+                    obj,
+                    end,
+                    &[("X", 0), ("A", 0), ("L", 16), ("V", end)],
+                ))
+            };
+            let (_, _, members) = type_layout_live(path, "L", 1, Some(&elsewhere)).unwrap();
+            let v = members.iter().find(|m| m.name == "V").unwrap();
+            assert_eq!(v.offset, None, "{tag}");
         }
     }
 
@@ -5220,8 +5247,10 @@ pub struct VtableFacts {
     /// the subobject.
     pub offset_to_top: i64,
     /// The class of that object as its RTTI (`vptr[-1]`) names it, demangled
-    /// (`n1::Diamond`), then every class it derives from, read from the RTTI's base lists.
-    pub classes: Vec<String>,
+    /// (`n1::Diamond`), at 0, then each base class subobject of it and its offset from the
+    /// object's start, read from the RTTI's base lists (a virtual base's offset from the
+    /// live vtable of the subobject naming it). A repeated base appears at each offset.
+    pub subobjects: Vec<(String, u64)>,
     /// For a construction vtable (`_ZTC`, while a constructor of a base runs), the class
     /// of the complete object being built and the offset in it of the base the RTTI names.
     pub construction: Option<(String, u64)>,
@@ -5789,15 +5818,11 @@ fn typedef_name_of<'a>(
     None
 }
 
-/// The bytes `N` below the vptr where the vtable holds the offset of the virtual base that
-/// `m` (a `DW_TAG_inheritance`) names: its `DW_AT_data_member_location` is the Itanium C++
-/// ABI expression gcc and clang write for a virtual base, `DW_OP_dup; DW_OP_deref;
-/// <constant N>; DW_OP_minus; DW_OP_deref; DW_OP_plus` (the object's address plus
-/// `*(*addr - N)`). `None` for any other expression, which Petard does not evaluate.
 /// The offset from the outermost object of a virtual base of the class at `class` (in
 /// `unit`), whose subobject sits `obj` bytes in, from what its vtable says (#709). Only
-/// when the vtable describes an object of that class: the class is the RTTI's class or
-/// one it derives from. That object (from offset-to-top, or for a construction vtable the
+/// when the vtable describes an object holding a subobject of that class exactly where
+/// the vptr is (#718): the RTTI's class, or one of its bases offset-to-top bytes into it.
+/// That object (from offset-to-top, or for a construction vtable the
 /// complete object being built around it) must hold the subobject and all `size` bytes
 /// of the base, measured with its class's DWARF size. `None` otherwise.
 fn place_virtual_base<'a>(
@@ -5811,11 +5836,20 @@ fn place_virtual_base<'a>(
 ) -> Option<u64> {
     let own = qualified_name(dwarf, unit, class)?;
     let own = own.strip_prefix("::").unwrap_or(&own);
-    if !facts.classes.iter().any(|c| c == own) {
+    // The vptr must be the address point of a subobject of this very class (#718): one
+    // offset-to-top bytes into the object the vtable describes. A vptr shared by another
+    // subobject (`L` asked for at the `A` that starts `struct X : A, L`) holds that
+    // subobject's virtual base offsets, not this class's.
+    let here = u64::try_from(facts.offset_to_top.checked_neg()?).ok()?;
+    if !facts
+        .subobjects
+        .iter()
+        .any(|(c, at)| c == own && *at == here)
+    {
         return None;
     }
     let (whole, before) = match &facts.construction {
-        None => (facts.classes.first()?, 0),
+        None => (&facts.subobjects.first()?.0, 0),
         Some((complete, at)) => (complete, *at),
     };
     let whole_size = {
@@ -5834,34 +5868,40 @@ fn place_virtual_base<'a>(
 
 /// The DWARF byte size of the class definitions whose scoped name is `name` (`n1::L`,
 /// `L`, `(anonymous namespace)::X`), as a demangled RTTI name spells it; `None` when none
-/// is found or two disagree.
+/// is found or two disagree. Every definition is checked (#718), the scan stopping at the
+/// first that disagrees.
 fn class_size_named(dwarf: &gimli::Dwarf<Reader<'_>>, name: &str) -> Option<u64> {
-    let mut sizes = Vec::new();
+    let mut size: Option<Option<u64>> = None;
+    let mut agree = true;
     let mut scan = |unit: &gimli::Unit<Reader<'_>>| {
         walk_scopes(dwarf, unit, |e, path| {
             if is_class_definition(e) && path_name(path).as_deref() == Some(name) {
-                sizes.push(
-                    e.attr_value(gimli::DW_AT_byte_size)
-                        .and_then(|v| v.udata_value()),
-                );
+                let s = e
+                    .attr_value(gimli::DW_AT_byte_size)
+                    .and_then(|v| v.udata_value());
+                agree &= *size.get_or_insert(s) == s;
             }
-            sizes.len() <= PASSING_DEFINITIONS
+            agree
         });
+        agree
     };
     let mut units = dwarf.units();
     while let Ok(Some(h)) = units.next() {
         if let Ok(u) = dwarf.unit(h) {
-            scan(&u);
+            if !scan(&u) {
+                return None;
+            }
         }
     }
     let mut types = dwarf.type_units();
     while let Ok(Some(h)) = types.next() {
         if let Ok(u) = dwarf.unit(h) {
-            scan(&u);
+            if !scan(&u) {
+                return None;
+            }
         }
     }
-    let first = (*sizes.first()?)?;
-    sizes.iter().all(|s| *s == Some(first)).then_some(first)
+    size.flatten()
 }
 
 /// The C++ name a scope path spells without a leading `::` (`n1::L`, `(anonymous
@@ -5879,6 +5919,11 @@ fn path_name(path: &[ScopeStep]) -> Option<String> {
     Some(steps.join("::"))
 }
 
+/// The bytes `N` below the vptr where the vtable holds the offset of the virtual base that
+/// `m` (a `DW_TAG_inheritance`) names: its `DW_AT_data_member_location` is the Itanium C++
+/// ABI expression gcc and clang write for a virtual base, `DW_OP_dup; DW_OP_deref;
+/// <constant N>; DW_OP_minus; DW_OP_deref; DW_OP_plus` (the object's address plus
+/// `*(*addr - N)`). `None` for any other expression, which Petard does not evaluate.
 fn vbase_slot(
     m: &gimli::DebuggingInformationEntry<Reader<'_>>,
     encoding: gimli::Encoding,

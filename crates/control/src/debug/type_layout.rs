@@ -177,10 +177,10 @@ impl DebugSession {
                 bail!(
                     "`{field}` is inside a virtual base of {resolved}, whose offset is read \
                      from the object's vtable, and the object at 0x{base:x} does not give it \
-                     soundly (its vptr is not an address point of a vtable whose RTTI class \
-                     is or derives from the class, the base would not lie inside that \
-                     object, or the memory is unreadable); nothing written: write it by \
-                     address instead"
+                     soundly (its vptr is not the address point of a subobject of the class \
+                     naming the base, in a vtable whose RTTI class has that subobject \
+                     there, the base would not lie inside that object, or the memory is \
+                     unreadable); nothing written: write it by address instead"
                 );
             }
             bail!(
@@ -212,8 +212,10 @@ impl DebugSession {
 /// base's constructor runs), offset-to-top is not positive, and the RTTI word points at
 /// the start of a typeinfo symbol (`_ZTI`) naming the vtable's own class (for `_ZTC`,
 /// the base being built). A null or stale vptr, memory not holding a dynamic object, or a
-/// vptr into a vtable's function slots fails one of these. The RTTI's base classes are
-/// read from its `__si_class_type_info` / `__vmi_class_type_info` lists.
+/// vptr into a vtable's function slots fails one of these. The RTTI class's base class
+/// subobjects and their offsets are read from its `__si_class_type_info` /
+/// `__vmi_class_type_info` lists (see [`rtti_subobjects`]), so that the caller can check
+/// the vptr is the address point of the subobject it asks about (#718).
 fn vtable_facts(
     resolver: &Resolver,
     tid: Pid,
@@ -254,40 +256,66 @@ fn vtable_facts(
     if offset_to_top > 0 {
         return None;
     }
-    let classes = rtti_classes(resolver, tid, word(vptr - w)?, w)?;
+    // The object the vtable describes (for `_ZTC`, the base being built), whose other
+    // subobjects' vptrs point into this same vtable group.
+    let top = obj.checked_add_signed(offset_to_top)?;
+    let in_group = |at: u64| {
+        resolver
+            .locate(at)
+            .is_some_and(|l| l.mangled.as_deref() == Some(mangled) && at - l.offset == start)
+    };
+    let subobjects = rtti_subobjects(resolver, tid, word(vptr - w)?, w, top, &in_group)?;
+    let first = subobjects.first().map(|(c, _)| c.as_str());
     let demangled = table.symbol.as_deref()?;
     let construction = if ctor {
         // Built: the base whose constructor runs, which the RTTI names, `inside` bytes
         // into the complete object.
         let (built, complete, inside) = construction_vtable(mangled, demangled)?;
-        if classes.first() != Some(&built) {
+        if first != Some(built.as_str()) {
             return None;
         }
         Some((complete, inside))
     } else {
         let own = demangled.strip_prefix("vtable for ")?;
-        (classes.first().map(String::as_str) == Some(own)).then_some(())?;
+        (first == Some(own)).then_some(())?;
         None
     };
     Some(crate::symbols::VtableFacts {
         vbase_offset: signed(word(at)?),
         offset_to_top,
-        classes,
+        subobjects,
         construction,
     })
 }
 
-/// The class the typeinfo object at `rtti` names (demangled, `n1::Diamond`), then every
-/// class it derives from, breadth first. `None` unless `rtti` is the start of a typeinfo
-/// symbol (`_ZTI`). Bases are read from an `__si_class_type_info` (one base pointer after
-/// the vptr and name) or `__vmi_class_type_info` (flags, a count, then `{base, offset}`
-/// pairs); another kind, or a base that is not a typeinfo symbol, adds no bases.
-fn rtti_classes(resolver: &Resolver, tid: Pid, rtti: u64, w: u64) -> Option<Vec<String>> {
+/// The class the typeinfo object at `rtti` names (demangled, `n1::Diamond`) at offset 0,
+/// then each base class subobject of it, breadth first, with its offset from `top`, the
+/// address of the object the vtable describes (#718). `None` unless `rtti` is the start
+/// of a typeinfo symbol (`_ZTI`). Bases are read from an `__si_class_type_info` (one base
+/// pointer after the vptr and name, at the class's own offset) or
+/// `__vmi_class_type_info` (flags, a count, then `{base, offset_flags}` pairs): a
+/// non-virtual base sits `offset_flags >> 8` bytes into the class naming it; a virtual
+/// one (flag 1) where the vbase offset `offset_flags >> 8` bytes from that class's live
+/// vptr says, read only when that vptr and the slot lie in the vtable group
+/// (`in_group`). Another kind, or a base that is not a typeinfo symbol or cannot be
+/// placed, adds nothing. A base repeated non-virtually is listed at each of its offsets.
+fn rtti_subobjects(
+    resolver: &Resolver,
+    tid: Pid,
+    rtti: u64,
+    w: u64,
+    top: u64,
+    in_group: &dyn Fn(u64) -> bool,
+) -> Option<Vec<(String, u64)>> {
     let n = w as usize;
     let word = |at: u64| {
         let mut buf = [0u8; 8];
         read_proc_mem(tid, at, &mut buf[..n]).ok()?;
         Some(u64::from_le_bytes(buf))
+    };
+    let signed = |raw: u64| match n {
+        4 => i64::from(raw as u32 as i32),
+        _ => raw as i64,
     };
     let named = |ti: u64| {
         let l = resolver.locate(ti)?;
@@ -295,18 +323,29 @@ fn rtti_classes(resolver: &Resolver, tid: Pid, rtti: u64, w: u64) -> Option<Vec<
         ok.then_some(())?;
         Some(l.symbol?.strip_prefix("typeinfo for ")?.to_string())
     };
-    let mut classes = vec![named(rtti)?];
-    let mut queue = std::collections::VecDeque::from([rtti]);
-    let mut seen = vec![rtti];
-    while let Some(ti) = queue.pop_front() {
+    // A virtual base of the class at `at`: `off` bytes from its vptr is the base's offset
+    // from it.
+    let virtual_at = |at: u64, off: i64| {
+        let vptr = word(top.checked_add(at)?)?;
+        let slot = vptr.checked_add_signed(off)?;
+        let ok = in_group(vptr.checked_sub(2 * w)?) && in_group(slot) && slot.is_multiple_of(w);
+        ok.then_some(())?;
+        Some(signed(word(slot)?))
+    };
+    let mut out = vec![(named(rtti)?, 0)];
+    let mut queue = std::collections::VecDeque::from([(rtti, 0u64)]);
+    let mut seen = vec![(rtti, 0u64)];
+    while let Some((ti, at)) = queue.pop_front() {
         if seen.len() > 256 {
             break;
         }
         let kind = word(ti)
             .and_then(|v| resolver.locate(v))
             .and_then(|l| l.mangled);
-        let bases: Vec<u64> = match kind.as_deref() {
-            Some(k) if k.contains("__si_class_type_info") => word(ti + 2 * w).into_iter().collect(),
+        let bases: Vec<(u64, u64)> = match kind.as_deref() {
+            Some(k) if k.contains("__si_class_type_info") => {
+                word(ti + 2 * w).map(|b| (b, at)).into_iter().collect()
+            }
             Some(k) if k.contains("__vmi_class_type_info") => {
                 let mut count = [0u8; 4];
                 if read_proc_mem(tid, ti + 2 * w + 4, &mut count).is_err() {
@@ -314,7 +353,16 @@ fn rtti_classes(resolver: &Resolver, tid: Pid, rtti: u64, w: u64) -> Option<Vec<
                 }
                 let count = u64::from(u32::from_le_bytes(count)).min(64);
                 (0..count)
-                    .filter_map(|i| word(ti + 2 * w + 8 + i * 2 * w))
+                    .filter_map(|i| {
+                        let entry = ti + 2 * w + 8 + i * 2 * w;
+                        let base = word(entry)?;
+                        let flags = signed(word(entry + w)?);
+                        let off = match flags & 1 {
+                            0 => flags >> 8,
+                            _ => virtual_at(at, flags >> 8)?,
+                        };
+                        Some((base, at.checked_add_signed(off)?))
+                    })
                     .collect()
             }
             _ => Vec::new(),
@@ -324,15 +372,13 @@ fn rtti_classes(resolver: &Resolver, tid: Pid, rtti: u64, w: u64) -> Option<Vec<
                 continue;
             }
             seen.push(b);
-            if let Some(name) = named(b) {
-                if !classes.contains(&name) {
-                    classes.push(name);
-                }
+            if let Some(name) = named(b.0) {
+                out.push((name, b.1));
                 queue.push_back(b);
             }
         }
     }
-    Some(classes)
+    Some(out)
 }
 
 /// `(built, complete, offset)` of a construction vtable `_ZTC<complete><offset>_<built>`
