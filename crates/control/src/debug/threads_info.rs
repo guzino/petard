@@ -178,7 +178,7 @@ pub(super) fn parent_pid(pid: i32) -> Option<i32> {
         .ok()
 }
 
-const PTRACE_GET_SYSCALL_INFO: libc::c_uint = 0x420e;
+pub(super) const PTRACE_GET_SYSCALL_INFO: libc::c_uint = 0x420e;
 
 const AUDIT_ARCH_I386: u32 = 0x4000_0003;
 

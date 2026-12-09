@@ -1456,17 +1456,29 @@ int main() {
 /// 21-level non-virtual base chain too. The untouched twins and the nearly empty `NE`
 /// sharing `P`'s vptr at 0 are placed as before. A class with a virtual base whose
 /// typeinfo another module holds (`std::runtime_error`) is refused: its subobjects cannot
-/// all be named, so nothing is placed and nothing written.
+/// all be named, so nothing is placed and nothing written. A PIE linked with
+/// `-z pack-relative-relocs` (when the linker can) is placed alike from its `DT_RELR`
+/// relocations (#741); the file is parsed once for all the calls of a run, and a file
+/// swapped in at the binary's path is refused (see [`file_replaced_under_the_target`]).
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn type_layout_takes_virtual_bases_from_the_binary() {
     let _serial = crate::tracer::TEST_SERIAL.lock().await;
     let src = FILE_VBASES_CPP;
     let line_of = |text: &str| src.lines().position(|l| l.contains(text)).unwrap() + 1;
     for cc in compilers("g++", "clang++") {
-        for flags in [
+        let mut variants = vec![
             &["-O0", "-gdwarf-5"][..],
             &["-O2", "-gdwarf-4", "-fdebug-types-section"],
-        ] {
+        ];
+        // Packed relative relocations (#741): the RTTI and vtable pointers of a PIE are in
+        // `.relr.dyn`, not `.rela.dyn`.
+        const RELR: &str = "-Wl,-z,pack-relative-relocs";
+        if packs_relative_relocs(cc) {
+            variants.push(&["-O0", "-gdwarf-5", RELR]);
+        } else {
+            eprintln!("skip {cc} {RELR}: the linker does not pack relative relocations");
+        }
+        for (variant, flags) in variants.into_iter().enumerate() {
             let run = format!("{cc} {flags:?}");
             let name = format!("debug-718-file-{cc}-{}", flags.join(""));
             let mut all = flags.to_vec();
@@ -1522,6 +1534,12 @@ async fn type_layout_takes_virtual_bases_from_the_binary() {
                 ("DEa", "dea", "W3", "W3.v", None),
                 ("DEb", "deb", "W3", "W3.v", None),
             ];
+            let module = tool(&state, "type_layout", json!({ "type": "D" })).await["module"]
+                .as_str()
+                .unwrap()
+                .to_string();
+            let relr = has_relr(&module);
+            assert_eq!(relr, flags.contains(&RELR), "{run}: DT_RELR in {module}");
             for (ty, obj, member, field, want) in cases {
                 let at = num(obj);
                 let addr = format!("0x{at:x}");
@@ -1569,10 +1587,142 @@ async fn type_layout_takes_virtual_bases_from_the_binary() {
                     }
                 }
             }
+            // The file was read and parsed once for all those calls (#741).
+            let parses = || {
+                crate::debug::FILE_IMAGE_PARSES
+                    .lock()
+                    .unwrap()
+                    .get(&module)
+                    .copied()
+            };
+            assert_eq!(parses(), Some(1), "{run}: parses of {module}");
+            if variant == 0 {
+                file_replaced_under_the_target(&state, &run, &module, cc, &num).await;
+                assert_eq!(parses(), Some(1), "{run}: parses of {module}");
+            }
             let exit = cont_to_exit(&state).await;
             assert_eq!(exit["stop_reason"]["kind"], "exited", "{run}: {exit}");
         }
     }
+}
+
+/// Whether `cc` links a PIE with `-z pack-relative-relocs` into a `.relr.dyn` section
+/// (binutils 2.38+, lld 15+); an older GNU ld only warns that it ignores the option.
+fn packs_relative_relocs(cc: &str) -> bool {
+    let dir = scratch(&format!("debug-741-relr-probe-{cc}"));
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(
+        dir.join("p.cpp"),
+        "int x; int *p = &x; int main() { return *p; }\n",
+    )
+    .unwrap();
+    let built = std::process::Command::new(cc)
+        .args([
+            "-pie",
+            "-fPIE",
+            "-Wl,-z,pack-relative-relocs",
+            "-o",
+            "p",
+            "p.cpp",
+        ])
+        .current_dir(&dir)
+        .output()
+        .is_ok_and(|o| o.status.success());
+    built && has_relr(dir.join("p").to_str().unwrap())
+}
+
+/// Whether the ELF file at `path` has a `DT_RELR` table (`.relr.dyn`).
+fn has_relr(path: &str) -> bool {
+    use object::{Object, ObjectSection};
+    let data = std::fs::read(path).unwrap();
+    let file = object::File::parse(&*data).unwrap();
+    file.section_by_name(".relr.dyn")
+        .is_some_and(|s| s.size() > 0)
+}
+
+/// The identity check of #741: `vfile` is swapped for another build of it between the
+/// maps read and the file read (its directory renamed away, so the mapping keeps a live
+/// path, and a new one put in its place), and virtual bases are then refused with the
+/// reason, by `type_layout` and `write_memory` alike, with nothing written. Put back,
+/// the mapped file is read again (from the cache) and the base placed.
+async fn file_replaced_under_the_target(
+    state: &Arc<Mutex<AppState>>,
+    run: &str,
+    module: &str,
+    cc: &str,
+    num: &dyn Fn(&str) -> u64,
+) {
+    let dir = Path::new(module).parent().unwrap().to_path_buf();
+    let mapped = dir.with_extension("mapped");
+    let other = dir.with_extension("other");
+    std::fs::create_dir_all(&other).unwrap();
+    // Another build of the same program, so the file parses but holds other words.
+    let status = std::process::Command::new(cc)
+        .args(["-O2", "-g", "-o"])
+        .arg(other.join("vfile"))
+        .arg(dir.join("vfile.cpp"))
+        .status()
+        .unwrap();
+    assert!(status.success(), "{run}: other build");
+    // Run by Petard right before it opens `module`, after it read the maps.
+    let swap_in = || {
+        let (dir, mapped, other) = (dir.clone(), mapped.clone(), other.clone());
+        let hook = move || {
+            std::fs::rename(&dir, &mapped).unwrap();
+            std::fs::rename(&other, &dir).unwrap();
+        };
+        *crate::debug::BEFORE_IMAGE_OPEN.lock().unwrap() =
+            Some((module.to_string(), Box::new(hook)));
+    };
+    let swap_back = || {
+        let pending = crate::debug::BEFORE_IMAGE_OPEN.lock().unwrap().take();
+        assert!(pending.is_none(), "{run}: {module} was not opened");
+        std::fs::rename(&dir, &other).unwrap();
+        std::fs::rename(&mapped, &dir).unwrap();
+    };
+    let at = num("d");
+    let addr = format!("0x{at:x}");
+    let reason = "is not the file the target maps there";
+
+    swap_in();
+    let v = tool(
+        state,
+        "type_layout",
+        json!({ "type": "D", "addr": addr, "depth": 3, "detail": true }),
+    )
+    .await;
+    swap_back();
+    let members = v["members"].as_array().unwrap();
+    let base = members.iter().find(|m| m["name"] == "V").unwrap();
+    assert_eq!(base["offset"], Value::Null, "{run}: {v}");
+    let why = v["virtual_bases_refused"].as_str().unwrap_or_default();
+    assert!(why.contains(reason), "{run}: {v}");
+
+    let read = json!({ "addr": format!("0x{:x}", at - 8), "len": 128 });
+    let before = tool(state, "read_memory", read.clone()).await["data_hex"].clone();
+    swap_in();
+    let args = json!({ "addr": addr, "type": "D", "field": "V.v", "value": 0x41 });
+    let w = call_tool("write_memory", args, state).await;
+    swap_back();
+    let e = w.unwrap_err().to_string();
+    assert!(
+        e.contains("inside a virtual base") && e.contains(reason),
+        "{run}: {e}"
+    );
+    let after = tool(state, "read_memory", read).await["data_hex"].clone();
+    assert_eq!(before, after, "{run}: nothing written");
+
+    // The mapped file back at its path: read again, and the base placed.
+    let v = tool(
+        state,
+        "type_layout",
+        json!({ "type": "D", "addr": addr, "depth": 3, "detail": true }),
+    )
+    .await;
+    let members = v["members"].as_array().unwrap();
+    let base = members.iter().find(|m| m["name"] == "V").unwrap();
+    assert_eq!(base["offset"], json!(num("d_v")), "{run}: {v}");
+    assert_eq!(v.get("virtual_bases_refused"), None, "{run}: {v}");
 }
 
 /// Same-named C++ bases stay writable by name (#698): sibling bases that share their

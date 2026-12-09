@@ -61,6 +61,7 @@ use std::time::{Duration, Instant};
 mod attach;
 mod attach_stop;
 mod breakpoints;
+mod file_image;
 mod force_return;
 mod hit_log;
 mod hwdebug;
@@ -88,6 +89,8 @@ pub(crate) use self::attach_stop::ATTACH_STOP_LIMIT_FOR;
 use self::attach_stop::*;
 pub use self::breakpoints::symbolic_spec;
 use self::breakpoints::*;
+#[cfg(test)]
+pub(crate) use self::file_image::{BEFORE_IMAGE_OPEN, FILE_IMAGE_PARSES};
 use self::force_return::*;
 pub use self::force_return::{ForceFloat, ForceReturn};
 pub use self::hit_log::HitLogQuery;
@@ -612,6 +615,9 @@ pub struct DebugSession {
     /// When the wait loops next look for traced threads missing from the task table
     /// (`adopt_unannounced_if_due`).
     unannounced_scan_due: Instant,
+    /// A thread was resumed to its next syscall stop since the last wait began
+    /// (`watch_for_mask_restore`): the next `wait_any_task` spins for it first (#734).
+    watch_resumed: bool,
 }
 
 impl DebugSession {
@@ -630,6 +636,7 @@ impl DebugSession {
             last_stop_at: (0, false),
             proc_events: HashMap::new(),
             unannounced_scan_due: Instant::now(),
+            watch_resumed: false,
         }
     }
 
