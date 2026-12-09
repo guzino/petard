@@ -4746,23 +4746,46 @@ int main() {
             );
             // With a live object, a virtual base is placed from the subobject whose class
             // names it, reading the slot the DWARF expression gives (the ABI's -24 here).
+            // The vtable must describe a Diamond (or a class derived from one) that holds
+            // the whole base: the last 4 bytes of the Diamond here.
+            let (_, size, _) = type_layout(path, "Diamond", 0).unwrap();
+            let end = size.unwrap() - 4;
+            let facts = |obj: u64, vbase: u64, classes: &[&str]| VtableFacts {
+                vbase_offset: vbase as i64 - obj as i64,
+                offset_to_top: -(obj as i64),
+                classes: classes.iter().map(|c| c.to_string()).collect(),
+                construction: None,
+            };
             let slots = std::cell::RefCell::new(Vec::new());
             let read = |obj: u64, slot: u64, size: u8| {
                 slots.borrow_mut().push((obj, slot, size));
-                Some(40)
+                Some(facts(obj, end, &["Diamond", "L", "R", "V"]))
             };
             let (_, _, members) = type_layout_live(path, "Diamond", 2, Some(&read)).unwrap();
             let at = |name: &str| members.iter().find(|m| m.name == name).unwrap().offset;
             assert_eq!(
                 [at("L.V"), at("L.V.v"), at("R.V"), at("R.V.v")],
-                [Some(40), Some(40), Some(56), Some(56)],
+                [Some(end), Some(end), Some(end), Some(end)],
                 "{tag}: {members:?}"
             );
             assert_eq!(*slots.borrow(), [(0, 24, 8), (16, 24, 8)], "{tag}");
-            // A reader that cannot tell leaves the offset unknown, as without one.
-            let (_, _, members) = type_layout_live(path, "L", 1, Some(&|_, _, _| None)).unwrap();
-            let v = members.iter().find(|m| m.name == "V").unwrap();
-            assert_eq!(v.offset, None, "{tag}");
+            // Refused: a reader that cannot tell, a vtable of an unrelated class, a base
+            // past the end of the object, or one before its start.
+            let refused: [&VbaseReader<'_>; 4] = [
+                &|_, _, _| None,
+                &|obj, _, _| Some(facts(obj, end, &["Multi", "A", "B"])),
+                &|obj, _, _| Some(facts(obj, end + 1, &["Diamond", "L", "R", "V"])),
+                &|obj, _, _| {
+                    let mut f = facts(obj, end, &["Diamond", "L", "R", "V"]);
+                    f.vbase_offset = -(obj as i64) - 4;
+                    Some(f)
+                },
+            ];
+            for (i, read) in refused.into_iter().enumerate() {
+                let (_, _, members) = type_layout_live(path, "Diamond", 1, Some(read)).unwrap();
+                let v = members.iter().find(|m| m.name == "L.V").unwrap();
+                assert_eq!(v.offset, None, "{tag}: reader {i}");
+            }
         }
     }
 
@@ -5076,9 +5099,9 @@ pub struct Member {
     /// Bytes from the start of the outermost struct; `None` when DWARF placed the member
     /// with a location expression Petard does not evaluate (a bitfield's
     /// `DW_AT_data_bit_offset` still places it), a member that is not a bitfield at a
-    /// `DW_AT_data_bit_offset` that is not a whole byte, a virtual base (its offset is
-    /// read from the vtable at runtime), or any member of an enclosing member or base
-    /// whose own offset is `None`.
+    /// `DW_AT_data_bit_offset` that is not a whole byte, a virtual base unless read from a
+    /// live object's vtable ([`type_layout_live`]), or any member of an enclosing member
+    /// or base whose own offset is `None`.
     pub offset: Option<u64>,
     pub size: Option<u64>,
     pub type_name: String,
@@ -5099,7 +5122,7 @@ pub enum BaseKind {
     /// At a fixed offset (`DW_AT_data_member_location`).
     Direct,
     /// `virtual`: where it sits depends on the most derived object, so its offset is read
-    /// from the vtable at runtime and Petard gives none.
+    /// from the vtable at runtime: only [`type_layout_live`] gives one.
     Virtual,
 }
 
@@ -5186,13 +5209,36 @@ pub fn type_layout(path: &str, name: &str, depth: usize) -> Result<TypeLayout> {
     type_layout_live(path, name, depth, None)
 }
 
-/// Reads a virtual base's offset from a live object (#709). Given the offset of the
+/// What a live object's vtable says about one of its virtual bases (#709), read by a
+/// [`VbaseReader`] from the vtable its vptr points into.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VtableFacts {
+    /// The virtual base's offset from the subobject holding the vptr (the Itanium C++ ABI's
+    /// `*(ptrdiff_t *)(vptr - N)`).
+    pub vbase_offset: i64,
+    /// The vtable's offset-to-top (`vptr[-2]`): the start of the object it describes, from
+    /// the subobject.
+    pub offset_to_top: i64,
+    /// The class of that object as its RTTI (`vptr[-1]`) names it, demangled
+    /// (`n1::Diamond`), then every class it derives from, read from the RTTI's base lists.
+    pub classes: Vec<String>,
+    /// For a construction vtable (`_ZTC`, while a constructor of a base runs), the class
+    /// of the complete object being built and the offset in it of the base the RTTI names.
+    pub construction: Option<(String, u64)>,
+}
+
+/// Reads a virtual base's vtable facts from a live object (#709). Given the offset of the
 /// subobject whose class names the virtual base (from the start of the outermost object),
 /// the bytes `N` below that subobject's vptr where its vtable holds the base's offset, and
-/// the target's address size, returns the signed offset of the virtual base from that
-/// subobject: the Itanium C++ ABI's `*(ptrdiff_t *)(*(char **)obj - N)`. `None` when it
-/// cannot be read soundly.
-pub type VbaseReader<'r> = dyn Fn(u64, u64, u8) -> Option<i64> + 'r;
+/// the target's address size. `None` when the vptr does not lead to a well-formed vtable
+/// address point (offset-to-top, then a typeinfo object, in one vtable symbol).
+pub type VbaseReader<'r> = dyn Fn(u64, u64, u8) -> Option<VtableFacts> + 'r;
+
+/// A [`VbaseReader`] with the class sizes looked up while placing virtual bases.
+struct Live<'r> {
+    read: &'r VbaseReader<'r>,
+    sizes: std::cell::RefCell<HashMap<String, Option<u64>>>,
+}
 
 /// [`type_layout`] of a live object: with `live`, each virtual base (and so its members)
 /// is placed at the offset its vtable gives, read where gcc and clang's DWARF location
@@ -5203,7 +5249,13 @@ pub fn type_layout_live(
     depth: usize,
     live: Option<&VbaseReader<'_>>,
 ) -> Result<TypeLayout> {
-    with_dwarf(path, |dwarf| find_type_layout(dwarf, name, depth, live))?
+    let live = live.map(|read| Live {
+        read,
+        sizes: Default::default(),
+    });
+    with_dwarf(path, |dwarf| {
+        find_type_layout(dwarf, name, depth, live.as_ref())
+    })?
         .ok_or_else(|| {
             anyhow!(
                 "no struct, union or typedef `{name}` with members in the DWARF of {path} (built with -g?)"
@@ -5215,7 +5267,7 @@ fn find_type_layout(
     dwarf: &gimli::Dwarf<Reader<'_>>,
     name: &str,
     depth: usize,
-    live: Option<&VbaseReader<'_>>,
+    live: Option<&Live<'_>>,
 ) -> Result<Option<TypeLayout>> {
     // `.debug_info` (with DWARF 5 type units), then DWARF 4 `.debug_types`, where gcc's
     // -fdebug-types-section leaves the only definition of a type.
@@ -5239,7 +5291,7 @@ fn find_type_layout_in<'a>(
     unit: gimli::Unit<Reader<'a>>,
     name: &str,
     depth: usize,
-    live: Option<&VbaseReader<'_>>,
+    live: Option<&Live<'_>>,
 ) -> Result<Option<TypeLayout>> {
     let mut entries = unit.entries();
     while let Some(entry) = entries.next_dfs()? {
@@ -5416,7 +5468,7 @@ fn collect_members<'a>(
     prefix: &str,
     base: Option<u64>,
     depth: usize,
-    live: Option<&VbaseReader<'_>>,
+    live: Option<&Live<'_>>,
     out: &mut Vec<Member>,
 ) -> Result<()> {
     use gimli::{Reader as _, Section as _};
@@ -5477,14 +5529,14 @@ fn collect_members<'a>(
         let rel = bit_offset.map(|b| b / 8).or(location);
         let at = match base_kind {
             // A virtual base of a live object: where its vtable says, from the subobject
-            // whose class names it (#709). An offset before the outermost object (it is
-            // itself a subobject of a more derived one) stays unknown.
+            // whose class names it (#709), once the vtable is shown to describe an object
+            // of that class that holds the whole base.
             Some(BaseKind::Virtual) => {
                 base.zip(live)
                     .zip(vbase_slot(m, unit.encoding()))
-                    .and_then(|((b, read), slot)| {
-                        let off = read(b, slot, unit.encoding().address_size)?;
-                        u64::try_from(i128::from(b) + i128::from(off)).ok()
+                    .and_then(|((b, live), slot)| {
+                        let facts = (live.read)(b, slot, unit.encoding().address_size)?;
+                        place_virtual_base(dwarf, unit, offset, b, msize?, &facts, live)
                     })
             }
             _ => base.zip(rel).map(|(b, r)| b + r),
@@ -5742,6 +5794,91 @@ fn typedef_name_of<'a>(
 /// ABI expression gcc and clang write for a virtual base, `DW_OP_dup; DW_OP_deref;
 /// <constant N>; DW_OP_minus; DW_OP_deref; DW_OP_plus` (the object's address plus
 /// `*(*addr - N)`). `None` for any other expression, which Petard does not evaluate.
+/// The offset from the outermost object of a virtual base of the class at `class` (in
+/// `unit`), whose subobject sits `obj` bytes in, from what its vtable says (#709). Only
+/// when the vtable describes an object of that class: the class is the RTTI's class or
+/// one it derives from. That object (from offset-to-top, or for a construction vtable the
+/// complete object being built around it) must hold the subobject and all `size` bytes
+/// of the base, measured with its class's DWARF size. `None` otherwise.
+fn place_virtual_base<'a>(
+    dwarf: &gimli::Dwarf<Reader<'a>>,
+    unit: &gimli::Unit<Reader<'a>>,
+    class: gimli::UnitOffset,
+    obj: u64,
+    size: u64,
+    facts: &VtableFacts,
+    live: &Live<'_>,
+) -> Option<u64> {
+    let own = qualified_name(dwarf, unit, class)?;
+    let own = own.strip_prefix("::").unwrap_or(&own);
+    if !facts.classes.iter().any(|c| c == own) {
+        return None;
+    }
+    let (whole, before) = match &facts.construction {
+        None => (facts.classes.first()?, 0),
+        Some((complete, at)) => (complete, *at),
+    };
+    let whole_size = {
+        let mut sizes = live.sizes.borrow_mut();
+        *sizes
+            .entry(whole.clone())
+            .or_insert_with(|| class_size_named(dwarf, whole))
+    }?;
+    let obj = i128::from(obj);
+    let start = obj + i128::from(facts.offset_to_top) - i128::from(before);
+    let end = start + i128::from(whole_size);
+    let at = obj + i128::from(facts.vbase_offset);
+    let holds = start <= obj && obj < end && start <= at && at + i128::from(size) <= end;
+    holds.then(|| u64::try_from(at).ok()).flatten()
+}
+
+/// The DWARF byte size of the class definitions whose scoped name is `name` (`n1::L`,
+/// `L`, `(anonymous namespace)::X`), as a demangled RTTI name spells it; `None` when none
+/// is found or two disagree.
+fn class_size_named(dwarf: &gimli::Dwarf<Reader<'_>>, name: &str) -> Option<u64> {
+    let mut sizes = Vec::new();
+    let mut scan = |unit: &gimli::Unit<Reader<'_>>| {
+        walk_scopes(dwarf, unit, |e, path| {
+            if is_class_definition(e) && path_name(path).as_deref() == Some(name) {
+                sizes.push(
+                    e.attr_value(gimli::DW_AT_byte_size)
+                        .and_then(|v| v.udata_value()),
+                );
+            }
+            sizes.len() <= PASSING_DEFINITIONS
+        });
+    };
+    let mut units = dwarf.units();
+    while let Ok(Some(h)) = units.next() {
+        if let Ok(u) = dwarf.unit(h) {
+            scan(&u);
+        }
+    }
+    let mut types = dwarf.type_units();
+    while let Ok(Some(h)) = types.next() {
+        if let Ok(u) = dwarf.unit(h) {
+            scan(&u);
+        }
+    }
+    let first = (*sizes.first()?)?;
+    sizes.iter().all(|s| *s == Some(first)).then_some(first)
+}
+
+/// The C++ name a scope path spells without a leading `::` (`n1::L`, `(anonymous
+/// namespace)::X`); `None` when its last step has no name.
+fn path_name(path: &[ScopeStep]) -> Option<String> {
+    let steps: Vec<String> = path
+        .iter()
+        .filter(|(t, _)| *t != gimli::DW_TAG_compile_unit)
+        .map(|(t, n)| match (*t, n.is_empty()) {
+            (gimli::DW_TAG_namespace, true) => "(anonymous namespace)".to_string(),
+            _ => n.clone(),
+        })
+        .collect();
+    steps.last().filter(|n| !n.is_empty())?;
+    Some(steps.join("::"))
+}
+
 fn vbase_slot(
     m: &gimli::DebuggingInformationEntry<Reader<'_>>,
     encoding: gimli::Encoding,

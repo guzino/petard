@@ -29,7 +29,7 @@ impl DebugSession {
         let tid = self.current_tid().ok();
         // With an instance, virtual bases are placed from its vtable (#709).
         let read = |obj: u64, slot: u64, size: u8| {
-            vbase_offset(&resolver, tid?, addr?.wrapping_add(obj), slot, size)
+            vtable_facts(&resolver, tid?, addr?.wrapping_add(obj), slot, size)
         };
         let live = addr
             .and(tid)
@@ -151,7 +151,7 @@ impl DebugSession {
         // A virtual base is placed only from this live object's vtable (#709).
         let tid = self.current_tid().ok();
         let read = |obj: u64, slot: u64, size: u8| {
-            vbase_offset(&resolver, tid?, base.wrapping_add(obj), slot, size)
+            vtable_facts(&resolver, tid?, base.wrapping_add(obj), slot, size)
         };
         let (resolved, _, members) =
             crate::symbols::type_layout_live(&path, type_name, depth, Some(&read))?;
@@ -176,9 +176,11 @@ impl DebugSession {
             if in_virtual {
                 bail!(
                     "`{field}` is inside a virtual base of {resolved}, whose offset is read \
-                     from the object's vtable, and it could not be read from the object at \
-                     0x{base:x} (its vptr does not lead to a vtable symbol, or the memory is \
-                     unreadable); nothing written: write it by address instead"
+                     from the object's vtable, and the object at 0x{base:x} does not give it \
+                     soundly (its vptr is not an address point of a vtable whose RTTI class \
+                     is or derives from the class, the base would not lie inside that \
+                     object, or the memory is unreadable); nothing written: write it by \
+                     address instead"
                 );
             }
             bail!(
@@ -202,15 +204,26 @@ impl DebugSession {
     }
 }
 
-/// The offset of a virtual base from the subobject at `obj`, read from its vtable as the
-/// Itanium C++ ABI places it (#709): the `size`-byte signed word `slot` bytes below the
-/// subobject's vptr. Only when that word lies in a vtable symbol (`_ZTV`, or a
-/// construction vtable `_ZTC` while a constructor runs), aligned to a word, so an object
-/// that is not constructed (a null or stale vptr) or not of the type gives `None` rather
-/// than a guess.
-fn vbase_offset(resolver: &Resolver, tid: Pid, obj: u64, slot: u64, size: u8) -> Option<i64> {
+/// What the vtable of the subobject at `obj` says about a virtual base whose offset it
+/// holds `slot` bytes below its vptr (#709), as the Itanium C++ ABI lays a vtable out:
+/// offset-to-top at `vptr[-2]`, the RTTI at `vptr[-1]`, virtual base offsets below.
+/// `None` unless the vptr is a real address point: those two words and the slot lie,
+/// word-aligned, in one vtable symbol (`_ZTV`, or a construction vtable `_ZTC` while a
+/// base's constructor runs), offset-to-top is not positive, and the RTTI word points at
+/// the start of a typeinfo symbol (`_ZTI`) naming the vtable's own class (for `_ZTC`,
+/// the base being built). A null or stale vptr, memory not holding a dynamic object, or a
+/// vptr into a vtable's function slots fails one of these. The RTTI's base classes are
+/// read from its `__si_class_type_info` / `__vmi_class_type_info` lists.
+fn vtable_facts(
+    resolver: &Resolver,
+    tid: Pid,
+    obj: u64,
+    slot: u64,
+    size: u8,
+) -> Option<crate::symbols::VtableFacts> {
     let n = usize::from(size);
-    if n != 4 && n != 8 {
+    let w = u64::from(size);
+    if (n != 4 && n != 8) || slot < 3 * w || !slot.is_multiple_of(w) {
         return None;
     }
     let word = |at: u64| {
@@ -218,20 +231,141 @@ fn vbase_offset(resolver: &Resolver, tid: Pid, obj: u64, slot: u64, size: u8) ->
         read_proc_mem(tid, at, &mut buf[..n]).ok()?;
         Some(u64::from_le_bytes(buf))
     };
-    let vptr = word(obj)?;
-    let at = vptr.checked_sub(slot)?;
-    let table = resolver.locate(at)?;
-    let raw_name = table.mangled.as_deref().or(table.symbol.as_deref())?;
-    if !(raw_name.starts_with("_ZTV") || raw_name.starts_with("_ZTC"))
-        || table.offset % size as u64 != 0
-    {
-        return None;
-    }
-    let raw = word(at)?;
-    Some(match n {
+    let signed = |raw: u64| match n {
         4 => i64::from(raw as u32 as i32),
         _ => raw as i64,
+    };
+    let vptr = word(obj)?;
+    // The vtable symbol holding the address point's header, and its start.
+    let header = vptr.checked_sub(2 * w)?;
+    let table = resolver.locate(header)?;
+    let mangled = table.mangled.as_deref()?;
+    let ctor = mangled.starts_with("_ZTC");
+    if !(ctor || mangled.starts_with("_ZTV")) || !table.offset.is_multiple_of(w) {
+        return None;
+    }
+    let start = header - table.offset;
+    let at = vptr.checked_sub(slot)?;
+    let slot_table = resolver.locate(at)?;
+    if slot_table.mangled.as_deref() != Some(mangled) || at - slot_table.offset != start {
+        return None;
+    }
+    let offset_to_top = signed(word(header)?);
+    if offset_to_top > 0 {
+        return None;
+    }
+    let classes = rtti_classes(resolver, tid, word(vptr - w)?, w)?;
+    let demangled = table.symbol.as_deref()?;
+    let construction = if ctor {
+        // Built: the base whose constructor runs, which the RTTI names, `inside` bytes
+        // into the complete object.
+        let (built, complete, inside) = construction_vtable(mangled, demangled)?;
+        if classes.first() != Some(&built) {
+            return None;
+        }
+        Some((complete, inside))
+    } else {
+        let own = demangled.strip_prefix("vtable for ")?;
+        (classes.first().map(String::as_str) == Some(own)).then_some(())?;
+        None
+    };
+    Some(crate::symbols::VtableFacts {
+        vbase_offset: signed(word(at)?),
+        offset_to_top,
+        classes,
+        construction,
     })
+}
+
+/// The class the typeinfo object at `rtti` names (demangled, `n1::Diamond`), then every
+/// class it derives from, breadth first. `None` unless `rtti` is the start of a typeinfo
+/// symbol (`_ZTI`). Bases are read from an `__si_class_type_info` (one base pointer after
+/// the vptr and name) or `__vmi_class_type_info` (flags, a count, then `{base, offset}`
+/// pairs); another kind, or a base that is not a typeinfo symbol, adds no bases.
+fn rtti_classes(resolver: &Resolver, tid: Pid, rtti: u64, w: u64) -> Option<Vec<String>> {
+    let n = w as usize;
+    let word = |at: u64| {
+        let mut buf = [0u8; 8];
+        read_proc_mem(tid, at, &mut buf[..n]).ok()?;
+        Some(u64::from_le_bytes(buf))
+    };
+    let named = |ti: u64| {
+        let l = resolver.locate(ti)?;
+        let ok = l.offset == 0 && l.mangled.as_deref().is_some_and(|m| m.starts_with("_ZTI"));
+        ok.then_some(())?;
+        Some(l.symbol?.strip_prefix("typeinfo for ")?.to_string())
+    };
+    let mut classes = vec![named(rtti)?];
+    let mut queue = std::collections::VecDeque::from([rtti]);
+    let mut seen = vec![rtti];
+    while let Some(ti) = queue.pop_front() {
+        if seen.len() > 256 {
+            break;
+        }
+        let kind = word(ti)
+            .and_then(|v| resolver.locate(v))
+            .and_then(|l| l.mangled);
+        let bases: Vec<u64> = match kind.as_deref() {
+            Some(k) if k.contains("__si_class_type_info") => word(ti + 2 * w).into_iter().collect(),
+            Some(k) if k.contains("__vmi_class_type_info") => {
+                let mut count = [0u8; 4];
+                if read_proc_mem(tid, ti + 2 * w + 4, &mut count).is_err() {
+                    continue;
+                }
+                let count = u64::from(u32::from_le_bytes(count)).min(64);
+                (0..count)
+                    .filter_map(|i| word(ti + 2 * w + 8 + i * 2 * w))
+                    .collect()
+            }
+            _ => Vec::new(),
+        };
+        for b in bases {
+            if seen.contains(&b) {
+                continue;
+            }
+            seen.push(b);
+            if let Some(name) = named(b) {
+                if !classes.contains(&name) {
+                    classes.push(name);
+                }
+                queue.push_back(b);
+            }
+        }
+    }
+    Some(classes)
+}
+
+/// `(built, complete, offset)` of a construction vtable `_ZTC<complete><offset>_<built>`
+/// ("construction vtable for LC-in-DC"): the base whose constructor runs, the complete
+/// class around it and the base's offset in it. The mangled name is split where the
+/// two typeinfo names it implies demangle to the two class names the demangled one shows.
+fn construction_vtable(mangled: &str, demangled: &str) -> Option<(String, String, u64)> {
+    let body = mangled.strip_prefix("_ZTC")?;
+    let names = demangled.strip_prefix("construction vtable for ")?;
+    let class = |m: &str| {
+        let ti = cpp_demangle::Symbol::new(format!("_ZTI{m}").as_bytes())
+            .ok()?
+            .demangle()
+            .ok()?;
+        Some(ti.strip_prefix("typeinfo for ")?.to_string())
+    };
+    let bytes = body.as_bytes();
+    for i in 1..bytes.len() {
+        if !bytes[i].is_ascii_digit() || bytes[i - 1].is_ascii_digit() {
+            continue;
+        }
+        let end = i + bytes[i..].iter().take_while(|b| b.is_ascii_digit()).count();
+        if bytes.get(end) != Some(&b'_') {
+            continue;
+        }
+        let (Some(complete), Some(built)) = (class(&body[..i]), class(&body[end + 1..])) else {
+            continue;
+        };
+        if names == format!("{built}-in-{complete}") {
+            return Some((built, complete, body[i..end].parse().ok()?));
+        }
+    }
+    None
 }
 
 /// Little-endian bytes of `value` for a scalar field of `size` bytes and `kind`. Integers
