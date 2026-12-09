@@ -679,19 +679,32 @@ const LIBC_RESERVED_SIGNALS: u64 = 0b111 << 31;
 /// `clone`, a new glibc thread after a few calls of its start-up.
 const MASK_WATCH_STOPS: u8 = 16;
 
+/// `mask` is the C library's block-all around `clone`: `LIBC_INTERNAL_SIGNALS` blocked.
+fn inside_block_all(mask: u64) -> bool {
+    mask & LIBC_INTERNAL_SIGNALS == LIBC_INTERNAL_SIGNALS
+}
+
+/// `task`, about to resume, would be watched (`watch_for_mask_restore`) if its mask is
+/// the C library's block-all: it is not dying and its watch has stops left.
+pub(super) fn watch_possible(task: &threads::Task) -> bool {
+    !task.exiting && !task.exit_seen && task.mask_watch != Some(0)
+}
+
 /// `task` is being resumed by `PTRACE_CONT` with SIGTRAP as `at_cont` says: true to
 /// resume it with `PTRACE_SYSCALL` instead (#719). Inside the C library's block-all
 /// (`LIBC_INTERNAL_SIGNALS` blocked), the mask is not the program's: the thread stops
 /// at its syscalls, each stop resumed through here again, until its mask is the
 /// program's once more (put back by the C library's `rt_sigprocmask`, which shows at its
 /// exit stop) and `at_cont` the program's SIGTRAP state; at most `MASK_WATCH_STOPS`
-/// stops, after which the block-all mask stands. A thread dying is not watched.
+/// stops, after which the block-all mask stands. A thread dying is not watched. Each
+/// block-all has its own stops: the clone, fork or vfork event the C library's
+/// block-all is around starts the count again (`start_mask_watch`, #734).
 pub(super) fn watch_for_mask_restore(
     task: &mut threads::Task,
     at_cont: threads::SigtrapAtCont,
 ) -> bool {
     let inside = matches!(at_cont, threads::SigtrapAtCont::Blocked { mask, .. }
-        if mask & LIBC_INTERNAL_SIGNALS == LIBC_INTERNAL_SIGNALS);
+        if inside_block_all(mask));
     if !inside || task.exiting || task.exit_seen {
         task.mask_watch = None;
         return false;
@@ -702,6 +715,15 @@ pub(super) fn watch_for_mask_restore(
     }
     *left -= 1;
     true
+}
+
+/// `task` is in a clone, fork or vfork event stop: inside a new block-all of the C
+/// library's, if any, whatever the watch of an earlier one spent (#734). A budget spent
+/// in one block-all would otherwise stay spent while the thread, resumed by
+/// `PTRACE_CONT`, restores its mask without a stop, and leave its next block-all
+/// (another `pthread_create`) unwatched.
+pub(super) fn start_mask_watch(task: &mut threads::Task) {
+    task.mask_watch = None;
 }
 
 /// `/proc/<tid>/status`, for its signal sets.
@@ -776,11 +798,18 @@ pub(super) fn sigtrap_reset_by_kernel(tid: i32) -> bool {
 /// the thread again, blocked and pending as the program left it. Its siginfo is kept,
 /// as `SI_QUEUE` when it was `SI_USER` or `SI_TKILL` (`requeue_signal_with`). Returns
 /// SIGTRAP's state for the resume (`Task::sigtrap_at_cont`).
+///
+/// `watched`: inside the C library's block-all, the thread is resumed to its next
+/// syscall stop (`watch_for_mask_restore`), and SIGTRAP's handler is not read (#734).
+/// That state is replaced at the next stop's resume, and a trap before then meets the
+/// block-all mask unchanged, which `still_blocked_at_trap` takes as blocked whatever
+/// the handler.
 pub(super) fn restore_program_sigtrap(
     tgid: i32,
     tid: i32,
     trap: Option<SigInfo>,
     reblock: bool,
+    watched: bool,
 ) -> threads::SigtrapAtCont {
     let bit = Signal::SIGTRAP.mask_bit();
     if trap.is_some() || reblock {
@@ -793,8 +822,10 @@ pub(super) fn restore_program_sigtrap(
     // calls, not a /proc read, which would slow each round trip past a 50 µs timer.
     let mask = sigmask_of(tid).ok().filter(|m| m & bit != 0);
     if let Some(mask) = mask {
-        // Only with SIGTRAP blocked: a /proc read, for its handler (#719).
-        let handled = sigset_in(&proc_status_sigsets(tid), "SigCgt:").is_some_and(|m| m & bit != 0);
+        // Only with SIGTRAP blocked, and not at each stop of a watched block-all: a
+        // /proc read, for its handler (#719).
+        let handled = !(watched && inside_block_all(mask))
+            && sigset_in(&proc_status_sigsets(tid), "SigCgt:").is_some_and(|m| m & bit != 0);
         threads::SigtrapAtCont::Blocked { mask, handled }
     } else if sigtrap_queued(tid) {
         threads::SigtrapAtCont::Deliverable

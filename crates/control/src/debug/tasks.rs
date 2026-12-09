@@ -122,8 +122,9 @@ impl DebugSession {
             if let Some((sig, si)) = resume {
                 restore_siginfo(tid, sig, si);
             }
+            let watched = watch_possible(task);
             let tgid = self.active_slot()?.pid.as_raw();
-            let at_cont = restore_program_sigtrap(tgid, tid, program_trap, reblock);
+            let at_cont = restore_program_sigtrap(tgid, tid, program_trap, reblock, watched);
             let mut watch = false;
             if let Some(task) = self.active_slot_mut()?.tasks.get_mut(tid) {
                 task.sigtrap_at_cont = Some(at_cont);
@@ -132,6 +133,8 @@ impl DebugSession {
             (resume.map(|(sig, _)| sig), watch)
         };
         let (sig, watch) = sig;
+        // Its syscall stop comes within microseconds: the wait spins for it (#734).
+        self.watch_resumed |= watch;
         let resumed = if watch {
             signals::syscall(Pid::from_raw(tid), sig)
         } else {
@@ -161,11 +164,16 @@ impl DebugSession {
     /// (`Tasks::wait_cursor`): starting from the lowest tid, the creating threads' clone
     /// events starved every later task, so new threads sat in their start-up stop and
     /// dead ones went unreaped, by the thousand.
+    ///
+    /// After a thread was resumed to its next syscall stop (`watch_for_mask_restore`),
+    /// passes yield instead of napping for up to `WATCH_SPIN`: that stop comes within
+    /// microseconds, and a thread creation takes several such round trips (#734).
     pub(super) fn wait_any_task(
         &mut self,
         deadline: Option<Instant>,
     ) -> Result<Option<(i32, WaitStatus)>> {
         let mut nap = Duration::from_micros(100);
+        let spin_until = std::mem::take(&mut self.watch_resumed).then(|| Instant::now() + WATCH_SPIN);
         let mut idle_since = None;
         loop {
             if deadline.is_some_and(|d| Instant::now() >= d) {
@@ -218,6 +226,10 @@ impl DebugSession {
                 return Ok(None);
             }
             wait_abandoned()?;
+            if spin_until.is_some_and(|t| Instant::now() < t) {
+                std::thread::yield_now();
+                continue;
+            }
             std::thread::sleep(nap);
             nap = (nap * 2).min(Duration::from_millis(5));
         }
@@ -820,6 +832,10 @@ pub(super) enum Collected {
     /// The leader's PTRACE_EVENT_EXEC (tracked; the leader stays in that stop).
     Exec,
 }
+
+/// How long `wait_any_task` yields rather than naps after a watched thread was resumed
+/// to its next syscall stop (#734).
+const WATCH_SPIN: Duration = Duration::from_micros(200);
 
 /// How long `settle_reports` waits for killed tasks to reach their exit stop or die.
 const SETTLE_LIMIT: Duration = Duration::from_secs(2);

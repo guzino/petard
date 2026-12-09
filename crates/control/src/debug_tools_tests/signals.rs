@@ -2506,3 +2506,85 @@ async fn a_hit_after_a_block_all_clone_keeps_sigtrap_blocked() {
     }
     assert!(failed.is_empty(), "SIGTRAP lost: {failed:#?}");
 }
+
+/// A program that blocked SIGTRAP alone (and took a SIGUSR1 stop since, so a resume
+/// records that), then a block-all of its own with raw `rt_sigprocmask` (signals 32 and
+/// 33 too, as the C library's): a hit on `inner` there resumes the thread watched to its
+/// syscall stops, and 40 `getppid` calls spend every one of them. Its mask is put back
+/// with no stop since, then two `pthread_create` calls in a row, `tick`, and SIGTRAP's
+/// bit of the mask is recorded in `blk`. Exits 42 when SIGTRAP was still blocked.
+const BUDGET_734_FIXTURE: &str = r#"#define _GNU_SOURCE
+#include <pthread.h>
+#include <signal.h>
+#include <sys/syscall.h>
+#include <unistd.h>
+volatile unsigned long ticks, inners, blk;
+__attribute__((noinline)) void tick(void) { ticks++; }
+__attribute__((noinline)) void inner(void) { inners++; }
+static void *idle(void *a) { (void)a; return NULL; }
+static unsigned long trap_blocked(void) {
+    sigset_t s;
+    pthread_sigmask(SIG_BLOCK, NULL, &s);
+    return (unsigned long)sigismember(&s, SIGTRAP);
+}
+int main(void) {
+    unsigned long trap = 1UL << (SIGTRAP - 1), all = ~0UL, old = 0;
+    syscall(SYS_rt_sigprocmask, SIG_SETMASK, &trap, NULL, 8);
+    raise(SIGUSR1);
+    syscall(SYS_rt_sigprocmask, SIG_SETMASK, &all, &old, 8);
+    inner();
+    for (int i = 0; i < 40; i++) syscall(SYS_getppid);
+    syscall(SYS_rt_sigprocmask, SIG_SETMASK, &old, NULL, 8);
+    pthread_t a, b;
+    if (pthread_create(&a, NULL, idle, NULL) || pthread_create(&b, NULL, idle, NULL)) return 7;
+    tick();
+    blk = trap_blocked();
+    pthread_join(a, NULL);
+    pthread_join(b, NULL);
+    return blk == 1 && ticks == 1 && inners == 1 ? 42 : 43;
+}
+"#;
+
+// #734: the watch of a block-all has its own budget. One block-all (the program's own,
+// around 40 syscalls) spends all of the watch's stops; the thread then restores its
+// mask with no stop, so nothing reset the spent budget before #734, and the C library's
+// block-alls of the next two `pthread_create` calls went unwatched: the `tick` hit after
+// them compared against the block-all mask and left the program's SIGTRAP unblocked.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_spent_mask_watch_does_not_carry_into_the_next_block_all() {
+    let _serial = crate::tracer::TEST_SERIAL.lock().await;
+    let (state, _root) = pthread_state("debug-734-budget", "t734", BUDGET_734_FIXTURE).await;
+    let launched = tool(&state, "launch", json!({ "binary": "t734" })).await;
+    let pid = launched["pid"].as_i64().unwrap();
+    tool(
+        &state,
+        "signal_policy",
+        json!({ "signals": ["SIGUSR1"], "stop": true, "pass": false }),
+    )
+    .await;
+    let inner = tool(&state, "set_breakpoint", json!({ "addr": "inner" })).await;
+    let tick = tool(&state, "set_breakpoint", json!({ "addr": "tick" })).await;
+    let stop = cont(&state).await;
+    let r = &stop["stop_reason"];
+    assert_eq!(
+        (text(&r["kind"]), text(&r["signal"])),
+        ("signal", "SIGUSR1"),
+        "{stop}"
+    );
+    for bp in [&inner, &tick] {
+        let stop = cont(&state).await;
+        let r = &stop["stop_reason"];
+        assert_eq!(r["kind"], "breakpoint", "{stop}");
+        assert_eq!(r["breakpoint_id"], bp["id"], "{stop}");
+    }
+    let sigblk = proc_status(pid, "SigBlk:").expect("SigBlk");
+    let mask = u64::from_str_radix(&sigblk, 16).expect("SigBlk hex");
+    let (seen, stop) = stops_to_exit(&state, 4).await;
+    assert!(
+        mask & (1 << (libc::SIGTRAP - 1)) != 0,
+        "SIGTRAP unblocked at the hit after the pthread_creates: SigBlk {sigblk}, then {seen:?}"
+    );
+    assert_eq!(stop["stop_reason"]["kind"], "exiting", "{seen:?} {stop}");
+    assert_eq!(stop["stop_reason"]["exit_code"], 42, "{seen:?} {stop}");
+    assert_eq!(read_u64_at(&state, "blk").await, 1, "{seen:?}");
+}
