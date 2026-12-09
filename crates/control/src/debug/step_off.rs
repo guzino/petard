@@ -219,7 +219,7 @@ impl DebugSession {
         // `addr` (#693): a handler returning there, or the next resume, would report the
         // same hit again. See `report_unfinished_step_off`.
         let max_passes = step_off_passes();
-        let mut passes = 0;
+        let (mut passes, mut own_stops) = (0, 0);
         loop {
             let StepEnd::Stopped(stepped, status @ WaitStatus::Stopped(_, sig)) = end else {
                 break;
@@ -265,10 +265,21 @@ impl DebugSession {
                 // A fault from the instruction itself would recur on every retry.
                 break;
             }
-            if passes == max_passes {
+            // A SIGSTOP of Petard's own does not count against the cap (#701): the
+            // thread has at most one pending and Petard sends none during the step, so
+            // it cannot keep stopping the retries. Ending them on it would report it as
+            // a SIGSTOP signal stop, a signal that is never delivered. Its own budget
+            // keeps the loop bounded should another sender pose as Petard.
+            let own_stop = sig == Signal::SIGSTOP && !threads::is_foreign_sigstop(si, petard_pid);
+            let budget = if own_stop {
+                &mut own_stops
+            } else {
+                &mut passes
+            };
+            if *budget == max_passes {
                 break;
             }
-            passes += 1;
+            *budget += 1;
             let Some(t) = self.active_slot_mut()?.tasks.get_mut(tid) else {
                 break;
             };
