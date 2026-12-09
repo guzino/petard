@@ -5354,8 +5354,19 @@ fn find_type_layout_in<'a>(
             .attr_value(gimli::DW_AT_byte_size)
             .and_then(|v| v.udata_value());
         let resolved = die_name(dwarf, u, &die).unwrap_or_else(|| name.to_string());
+        let anchor = Anchor::new(dwarf, u, offset, Some(0), size, live);
         let mut members = Vec::new();
-        collect_members(dwarf, u, offset, "", Some(0), depth, live, &mut members)?;
+        collect_members(
+            dwarf,
+            u,
+            offset,
+            "",
+            Some(0),
+            depth,
+            live,
+            &anchor,
+            &mut members,
+        )?;
         return Ok(Some((resolved, size, members)));
     }
     Ok(None)
@@ -5488,7 +5499,7 @@ fn data_bit_offset(
 /// into the outermost struct (`None`: unknown); nested aggregates are expanded `depth` more levels. Member
 /// types are followed into other units and type units (`DW_FORM_ref_sig8`, gcc's DWARF 4
 /// with -fdebug-types-section). With `live`, virtual bases are placed from the object's
-/// vtable.
+/// vtable, checked against `anchor`, the complete object holding these members.
 #[allow(clippy::too_many_arguments)]
 fn collect_members<'a>(
     dwarf: &gimli::Dwarf<Reader<'a>>,
@@ -5498,6 +5509,7 @@ fn collect_members<'a>(
     base: Option<u64>,
     depth: usize,
     live: Option<&Live<'_>>,
+    anchor: &Anchor,
     out: &mut Vec<Member>,
 ) -> Result<()> {
     use gimli::{Reader as _, Section as _};
@@ -5565,7 +5577,12 @@ fn collect_members<'a>(
                     .zip(vbase_slot(m, unit.encoding()))
                     .and_then(|((b, live), slot)| {
                         let facts = (live.read)(b, slot, unit.encoding().address_size)?;
-                        place_virtual_base(dwarf, unit, offset, b, msize?, &facts, live)
+                        let placing = Placing {
+                            obj: b,
+                            size: msize?,
+                            anchor,
+                        };
+                        place_virtual_base(dwarf, unit, offset, &placing, &facts, live)
                     })
             }
             _ => base.zip(rel).map(|(b, r)| b + r),
@@ -5587,7 +5604,7 @@ fn collect_members<'a>(
         // An anonymous struct/union: C reads its fields as the outer struct's own.
         if own.is_none() {
             if let Some((u, inner)) = nested {
-                collect_members(dwarf, u, inner, prefix, at, depth, live, out)?;
+                collect_members(dwarf, u, inner, prefix, at, depth, live, anchor, out)?;
                 continue;
             }
         }
@@ -5612,7 +5629,17 @@ fn collect_members<'a>(
         });
         if let (Some((u, inner)), true) = (nested, depth > 0) {
             let prefix = format!("{name}.");
-            collect_members(dwarf, u, inner, &prefix, at, depth - 1, live, out)?;
+            // A base is part of the same complete object; a data member of class type is
+            // a complete object of its own.
+            let own_anchor;
+            let anchor = match base_kind {
+                Some(_) => anchor,
+                None => {
+                    own_anchor = Anchor::new(dwarf, u, inner, at, msize, live);
+                    &own_anchor
+                }
+            };
+            collect_members(dwarf, u, inner, &prefix, at, depth - 1, live, anchor, out)?;
         }
     }
     Ok(())
@@ -5818,19 +5845,57 @@ fn typedef_name_of<'a>(
     None
 }
 
+/// The complete object that members' virtual bases are checked against (#718): the
+/// requested type, or a data member of class type inside it. Its scoped name (as a
+/// demangled RTTI name spells it, looked up only for a live object), its offset from the
+/// outermost object and its DWARF size.
+struct Anchor {
+    name: Option<String>,
+    at: Option<u64>,
+    size: Option<u64>,
+}
+
+impl Anchor {
+    fn new<'a>(
+        dwarf: &gimli::Dwarf<Reader<'a>>,
+        unit: &gimli::Unit<Reader<'a>>,
+        class: gimli::UnitOffset,
+        at: Option<u64>,
+        size: Option<u64>,
+        live: Option<&Live<'_>>,
+    ) -> Self {
+        let name = live
+            .and_then(|_| qualified_name(dwarf, unit, class))
+            .map(|n| n.strip_prefix("::").map(str::to_string).unwrap_or(n));
+        Anchor { name, at, size }
+    }
+}
+
+/// A virtual base being placed: the offset (from the outermost object) of the subobject
+/// whose class names it, the base's size, and the complete object holding them.
+struct Placing<'p> {
+    obj: u64,
+    size: u64,
+    anchor: &'p Anchor,
+}
+
 /// The offset from the outermost object of a virtual base of the class at `class` (in
-/// `unit`), whose subobject sits `obj` bytes in, from what its vtable says (#709). Only
-/// when the vtable describes an object holding a subobject of that class exactly where
-/// the vptr is (#718): the RTTI's class, or one of its bases offset-to-top bytes into it.
-/// That object (from offset-to-top, or for a construction vtable the
-/// complete object being built around it) must hold the subobject and all `size` bytes
-/// of the base, measured with its class's DWARF size. `None` otherwise.
+/// `unit`), whose subobject sits `placing.obj` bytes in, from what its vtable says
+/// (#709). Only when the vtable describes an object holding a subobject of that class
+/// exactly where the vptr is (#718): the RTTI's class, or one of its bases offset-to-top
+/// bytes into it; and when that object holds the anchor (the requested type, or the data
+/// member of class type the subobject is in) where its DWARF layout puts it: the anchor's
+/// class is the object's class or one of its bases at the offset that the subobject's
+/// own DWARF offset in the anchor gives, or for a construction vtable the complete object
+/// being built, at its start. That object (from offset-to-top, or for a construction
+/// vtable the complete object being built around it) must hold the anchor and all
+/// `placing.size` bytes of the base, measured with its class's DWARF size. `None`
+/// otherwise.
 fn place_virtual_base<'a>(
     dwarf: &gimli::Dwarf<Reader<'a>>,
     unit: &gimli::Unit<Reader<'a>>,
     class: gimli::UnitOffset,
-    obj: u64,
-    size: u64,
+    placing: &Placing<'_>,
     facts: &VtableFacts,
     live: &Live<'_>,
 ) -> Option<u64> {
@@ -5848,6 +5913,26 @@ fn place_virtual_base<'a>(
     {
         return None;
     }
+    // The anchor must sit in that object where DWARF puts the subobject in the anchor: a
+    // vptr copied from elsewhere in the object (`L2`'s vptr set to `Y`'s primary one)
+    // agrees with itself but not with the layout of the requested type.
+    let anchor = placing.anchor;
+    let (Some(name), Some(anchor_at), Some(anchor_size)) =
+        (anchor.name.as_deref(), anchor.at, anchor.size)
+    else {
+        return None;
+    };
+    let obj = i128::from(placing.obj);
+    let begin = i128::from(here) - (obj - i128::from(anchor_at));
+    let anchored = facts
+        .subobjects
+        .iter()
+        .any(|(c, at)| c == name && i128::from(*at) == begin)
+        || matches!(&facts.construction,
+            Some((complete, before)) if complete == name && begin == -i128::from(*before));
+    if !anchored {
+        return None;
+    }
     let (whole, before) = match &facts.construction {
         None => (&facts.subobjects.first()?.0, 0),
         Some((complete, at)) => (complete, *at),
@@ -5858,11 +5943,16 @@ fn place_virtual_base<'a>(
             .entry(whole.clone())
             .or_insert_with(|| class_size_named(dwarf, whole))
     }?;
-    let obj = i128::from(obj);
     let start = obj + i128::from(facts.offset_to_top) - i128::from(before);
     let end = start + i128::from(whole_size);
     let at = obj + i128::from(facts.vbase_offset);
-    let holds = start <= obj && obj < end && start <= at && at + i128::from(size) <= end;
+    let anchor_at = i128::from(anchor_at);
+    let holds = start <= anchor_at
+        && anchor_at + i128::from(anchor_size) <= end
+        && start <= obj
+        && obj < end
+        && start <= at
+        && at + i128::from(placing.size) <= end;
     holds.then(|| u64::try_from(at).ok()).flatten()
 }
 

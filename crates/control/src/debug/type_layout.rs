@@ -296,10 +296,16 @@ fn vtable_facts(
 /// `__vmi_class_type_info` (flags, a count, then `{base, offset_flags}` pairs): a
 /// non-virtual base sits `offset_flags >> 8` bytes into the class naming it; a virtual
 /// one (flag 1) where the vbase offset `offset_flags >> 8` bytes from that class's live
-/// vptr says, read only when that vptr is an address point of that class in the vtable
-/// group (`in_group`): offset-to-top minus its offset, the RTTI word `rtti`, and the
-/// slot below them in the group. Another kind, or a base that is not a typeinfo symbol or cannot be
-/// placed, adds nothing. A base repeated non-virtually is listed at each of its offsets.
+/// vptr says, with the slot below the vptr's header in the vtable group (`in_group`).
+/// Another kind, or a base that is not a typeinfo symbol, adds nothing. A base repeated
+/// non-virtually is listed at each of its offsets.
+///
+/// Every vptr relied on must be a genuine address point of its subobject in the group
+/// (#718): the object's own at `top`, and that of each subobject whose class has a
+/// virtual base. Its offset-to-top word is minus the subobject's offset (relative to the
+/// base being built, for `_ZTC`) and its RTTI word is `rtti`. One that is not (a vptr
+/// copied from another subobject, or bytes that are no vptr) gives `None`: a forged vptr
+/// would otherwise only have to agree with itself.
 fn rtti_subobjects(
     resolver: &Resolver,
     tid: Pid,
@@ -324,26 +330,25 @@ fn rtti_subobjects(
         ok.then_some(())?;
         Some(l.symbol?.strip_prefix("typeinfo for ")?.to_string())
     };
-    // A virtual base of the class at `at`: `off` bytes from its vptr is the base's offset
-    // from it.
-    // That vptr must itself be the class's address point in the group, like the one the
-    // caller started from: its offset-to-top word says the subobject is `at` bytes into
-    // the object (relative to the base being built, for `_ZTC`), its RTTI word is the
-    // object's typeinfo, and the slot lies below them. Otherwise a corrupted vptr in
-    // another subobject could make any word of the group read as an offset (#718).
-    let virtual_at = |at: u64, off: i64| {
+    // The vptr of the subobject `at` bytes into the object, when it is a genuine address
+    // point of that subobject in the group.
+    let address_point = |at: u64| {
         let vptr = word(top.checked_add(at)?)?;
         let header = vptr.checked_sub(2 * w)?;
-        let slot = vptr.checked_add_signed(off)?;
         let ok = vptr.is_multiple_of(w)
-            && off < -2 * w as i64
             && in_group(header)
-            && in_group(slot)
             && signed(word(header)?) == -i64::try_from(at).ok()?
             && word(vptr - w)? == rtti;
-        ok.then_some(())?;
+        ok.then_some(vptr)
+    };
+    // A virtual base of a class whose vptr is `vptr`: `off` bytes from it is the base's
+    // offset from the class, in a slot below the vptr's header.
+    let virtual_at = |vptr: u64, off: i64| {
+        let slot = vptr.checked_add_signed(off)?;
+        (off < -2 * w as i64 && in_group(slot)).then_some(())?;
         Some(signed(word(slot)?))
     };
+    address_point(0)?;
     let mut out = vec![(named(rtti)?, 0)];
     let mut queue = std::collections::VecDeque::from([(rtti, 0u64)]);
     let mut seen = vec![(rtti, 0u64)];
@@ -364,14 +369,24 @@ fn rtti_subobjects(
                     continue;
                 }
                 let count = u64::from(u32::from_le_bytes(count)).min(64);
-                (0..count)
+                let entries: Vec<(u64, i64)> = (0..count)
                     .filter_map(|i| {
                         let entry = ti + 2 * w + 8 + i * 2 * w;
-                        let base = word(entry)?;
-                        let flags = signed(word(entry + w)?);
-                        let off = match flags & 1 {
-                            0 => flags >> 8,
-                            _ => virtual_at(at, flags >> 8)?,
+                        Some((word(entry)?, signed(word(entry + w)?)))
+                    })
+                    .collect();
+                // A class with a virtual base is dynamic: its vptr must be genuine.
+                let vptr = match entries.iter().any(|(_, flags)| flags & 1 != 0) {
+                    true => Some(address_point(at)?),
+                    false => None,
+                };
+                entries
+                    .into_iter()
+                    .filter_map(|(base, flags)| {
+                        let off = match (flags & 1, vptr) {
+                            (0, _) => flags >> 8,
+                            (_, Some(vptr)) => virtual_at(vptr, flags >> 8)?,
+                            (_, None) => return None,
                         };
                         Some((base, at.checked_add_signed(off)?))
                     })
