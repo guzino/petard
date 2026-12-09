@@ -237,6 +237,7 @@ impl DebugSession {
                 aslr_disabled,
                 forced_returns: Vec::new(),
                 signal_events: Vec::new(),
+                faults: Vec::new(),
                 signal_policy: SignalPolicy::default(),
             },
         );

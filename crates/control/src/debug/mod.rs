@@ -61,6 +61,7 @@ use std::time::{Duration, Instant};
 mod attach;
 mod attach_stop;
 mod breakpoints;
+mod fault;
 mod file_image;
 mod force_return;
 mod hit_log;
@@ -232,6 +233,12 @@ pub struct StopReason {
     /// addr_hex?, sender_pid?, sender_uid?, timer_id?, errno?}`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub siginfo: Option<Value>,
+    /// `kind: "signal"` for a SIGSEGV, SIGBUS, SIGILL or SIGFPE the instruction raised
+    /// (#504): `{code, code_name, addr?, addr_hex?, insn?, access?, size?, operand?,
+    /// base_reg?, base_value?, index_reg?, index_value?, scale?, effective_addr?,
+    /// effective_addr_note?, class?, where?, planted_breakpoint?, executed_insn?}`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fault: Option<Value>,
     /// The reported thread sits at the syscall-entry stop of a call it has not made yet
     /// (#636): `{abi, nr, name, args, at_entry, executed: false, state, note}`. Its rax
     /// reads -ENOSYS until the call runs on the next resume.
@@ -316,6 +323,10 @@ struct TargetSlot {
     /// `signal_policy` and signals sent with `send_signal` (#489), kept as evidence on
     /// the IR process node (the last `MAX_PROCESS_EVENTS`).
     signal_events: Vec<Value>,
+    /// The decoded fault of each SIGSEGV, SIGBUS, SIGILL or SIGFPE stop (#504), with
+    /// its `tid` and `pc`, kept as evidence on the IR process node as `faults` (the last
+    /// `MAX_PROCESS_EVENTS`).
+    faults: Vec<Value>,
     /// Which signals stop `continue` and which are delivered (`signal_policy`, #489).
     /// Every launch or attach starts from the defaults.
     signal_policy: SignalPolicy,

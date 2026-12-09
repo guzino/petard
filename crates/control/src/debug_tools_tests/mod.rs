@@ -13,6 +13,7 @@
 //! - `exec_churn`: Threads Petard was never told about: exec under thread creation.
 //! - `exec_vfork`: Breakpoints across vfork children and exec.
 //! - `exit`: Exit stops (`stop_at_exit`) and process ends with other threads stopped.
+//! - `faults`: `stop_reason.fault`: SIGSEGV, SIGBUS, SIGILL and SIGFPE decoded and classified.
 //! - `force_return`: `force_return` across return types and ABIs.
 //! - `frames`: `frame_locals` and backtraces through PLT stubs and noreturn calls.
 //! - `go`: Go binaries: detection and function breakpoint placement.
@@ -48,6 +49,7 @@ mod detach;
 mod exec_churn;
 mod exec_vfork;
 mod exit;
+mod faults;
 mod fixtures;
 mod force_return;
 mod frames;
