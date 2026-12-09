@@ -100,7 +100,13 @@ pub struct Task {
 /// SIGTRAP in a thread's mask and pending sets when `PTRACE_CONT` resumed it (#657).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SigtrapAtCont {
-    Blocked,
+    /// Blocked, with the thread's whole blocked mask then and whether the program had a
+    /// handler installed for SIGTRAP (`SigCgt`): what tells, at a later trap, whether the
+    /// program itself unblocked SIGTRAP since (#719).
+    Blocked {
+        mask: u64,
+        handled: bool,
+    },
     /// Unblocked and pending: taken before the thread runs an instruction.
     Deliverable,
     Unblocked,

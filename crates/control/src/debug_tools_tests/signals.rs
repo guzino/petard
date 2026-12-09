@@ -2102,3 +2102,133 @@ async fn storm_to_exit(
         "{name}: {hits} hits, {entries} entries, {ambiguous} ambiguous: {stop}"
     );
 }
+
+/// `pthread_create` (glibc blocks every signal around its `clone`, then restores the
+/// mask), then `tick`, whose hit is the main thread's first stop since the clone event's,
+/// then the SIGTRAP bit of its mask is recorded in `blk`. `free`: SIGTRAP never blocked;
+/// a handler is installed afterwards and `raise(SIGTRAP)` must reach it. `handled`:
+/// SIGTRAP has a handler and is blocked before the thread is created. `blocked`: SIGTRAP
+/// at SIG_DFL is blocked, and a SIGUSR1 stops the main thread after the thread is
+/// created, before `tick`. Exits 42 when the program saw its own mask.
+const PTHREAD_TRAP_719_FIXTURE: &str = r#"#define _GNU_SOURCE
+#include <pthread.h>
+#include <signal.h>
+#include <string.h>
+volatile unsigned long ticks, c_trap, blk;
+__attribute__((noinline)) void tick(void) { ticks++; }
+static void on_trap(int s) { (void)s; c_trap++; }
+static void *idle(void *a) { (void)a; return NULL; }
+static unsigned long trap_blocked(void) {
+    sigset_t s;
+    pthread_sigmask(SIG_BLOCK, NULL, &s);
+    return (unsigned long)sigismember(&s, SIGTRAP);
+}
+int main(int argc, char **argv) {
+    const char *mode = argc > 1 ? argv[1] : "free";
+    struct sigaction sa;
+    memset(&sa, 0, sizeof sa);
+    sa.sa_handler = on_trap;
+    sigset_t s;
+    sigemptyset(&s);
+    sigaddset(&s, SIGTRAP);
+    if (!strcmp(mode, "handled")) sigaction(SIGTRAP, &sa, NULL);
+    if (strcmp(mode, "free")) pthread_sigmask(SIG_BLOCK, &s, NULL);
+    pthread_t t;
+    if (pthread_create(&t, NULL, idle, NULL)) return 7;
+    if (!strcmp(mode, "blocked")) raise(SIGUSR1);
+    tick();
+    blk = trap_blocked();
+    pthread_join(t, NULL);
+    if (strcmp(mode, "free")) return blk == 1 && ticks == 1 ? 42 : 43;
+    sigaction(SIGTRAP, &sa, NULL);
+    raise(SIGTRAP);
+    return blk == 0 && c_trap == 1 && ticks == 1 ? 42 : 43;
+}
+"#;
+
+/// Launch the #719 fixture in `mode` (SIGTRAP `stop: false`, SIGUSR1 `stop: true, pass:
+/// false`) with a breakpoint on `tick` and continue to its hit. Returns the state and
+/// whether SIGTRAP is in the main thread's `SigBlk` then.
+async fn pthread_trap_719_hit(name: &str, mode: &str) -> (Arc<Mutex<AppState>>, bool) {
+    let (state, _root) = pthread_state(name, "t719", PTHREAD_TRAP_719_FIXTURE).await;
+    let launched = tool(
+        &state,
+        "launch",
+        json!({ "binary": "t719", "args": [mode] }),
+    )
+    .await;
+    let pid = launched["pid"].as_i64().unwrap();
+    tool(
+        &state,
+        "signal_policy",
+        json!({ "signals": ["SIGTRAP"], "stop": false }),
+    )
+    .await;
+    tool(
+        &state,
+        "signal_policy",
+        json!({ "signals": ["SIGUSR1"], "stop": true, "pass": false }),
+    )
+    .await;
+    let bp = tool(&state, "set_breakpoint", json!({ "addr": "tick" })).await;
+    if mode == "blocked" {
+        let stop = cont(&state).await;
+        let r = &stop["stop_reason"];
+        assert_eq!(
+            (text(&r["kind"]), text(&r["signal"])),
+            ("signal", "SIGUSR1"),
+            "{stop}"
+        );
+    }
+    let stop = cont(&state).await;
+    let r = &stop["stop_reason"];
+    assert_eq!(r["kind"], "breakpoint", "{mode}: {stop}");
+    assert_eq!(r["breakpoint_id"], bp["id"], "{mode}: {stop}");
+    let sigblk = proc_status(pid, "SigBlk:").expect("SigBlk");
+    let mask = u64::from_str_radix(&sigblk, 16).expect("SigBlk hex");
+    (state, mask & (1 << (libc::SIGTRAP - 1)) != 0)
+}
+
+// #719: glibc's `pthread_create` blocks every signal around `clone`, so the resume from
+// the clone event stop sees SIGTRAP blocked; the program's restore of its mask unblocks
+// it again before the `tick` hit. That trap's `force_sig` found SIGTRAP unblocked, so
+// nothing is blocked again: SIGTRAP stays out of the program's mask, and the SIGTRAP it
+// raises later (`stop: false`) reaches its handler.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_hit_after_pthread_create_leaves_sigtrap_unblocked() {
+    let _serial = crate::tracer::TEST_SERIAL.lock().await;
+    let (state, blocked) = pthread_trap_719_hit("debug-719-free", "free").await;
+    assert!(
+        !blocked,
+        "SIGTRAP left blocked in the program's mask at the hit"
+    );
+    let (seen, stop) = stops_to_exit(&state, 4).await;
+    assert_eq!(stop["stop_reason"]["kind"], "exiting", "{seen:?} {stop}");
+    assert_eq!(stop["stop_reason"]["exit_code"], 42, "{seen:?} {stop}");
+    assert_eq!(read_u64_at(&state, "blk").await, 0, "{seen:?}");
+    assert_eq!(read_u64_at(&state, "c_trap").await, 1, "{seen:?}");
+}
+
+// #719 beside #657: a program that blocked SIGTRAP keeps it blocked past a hit after
+// `pthread_create`. With a handler, `force_sig` resetting it proves SIGTRAP was blocked
+// at the trap. At SIG_DFL, a stop after the thread's creation (SIGUSR1) resumes the
+// thread with its own mask back, which loses nothing but SIGTRAP at the trap.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_hit_after_pthread_create_keeps_a_blocked_sigtrap_blocked() {
+    let _serial = crate::tracer::TEST_SERIAL.lock().await;
+    for mode in ["handled", "blocked"] {
+        let (state, blocked) = pthread_trap_719_hit(&format!("debug-719-{mode}"), mode).await;
+        assert!(blocked, "{mode}: SIGTRAP left unblocked at the hit");
+        let (seen, stop) = stops_to_exit(&state, 4).await;
+        assert_eq!(
+            stop["stop_reason"]["kind"], "exiting",
+            "{mode}: {seen:?} {stop}"
+        );
+        assert_eq!(
+            stop["stop_reason"]["exit_code"], 42,
+            "{mode}: {seen:?} {stop}"
+        );
+        assert_eq!(read_u64_at(&state, "blk").await, 1, "{mode}: {seen:?}");
+        tool(&state, "reset", json!({})).await;
+    }
+}
