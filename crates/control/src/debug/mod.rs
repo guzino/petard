@@ -125,7 +125,7 @@ use self::stop_report::PastSite;
 #[cfg(test)]
 pub(crate) use self::tasks::ABANDON_WAIT;
 #[cfg(test)]
-pub(crate) use self::tasks::CONTS_AWAITING_SIGTRAP_FOR_TEST;
+pub(crate) use self::tasks::CONTS_MEETING_SIGTRAP_FOR_TEST;
 #[cfg(test)]
 pub(crate) use self::tasks::OWED_SIGSTOPS_TAKEN;
 use self::tasks::*;

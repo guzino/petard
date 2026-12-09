@@ -2284,18 +2284,18 @@ async fn loop_head_storm_resolving(
 
 /// Tests only: the next `n` `PTRACE_CONT`s wait for a SIGTRAP to be pending before they
 /// resume the thread (#742), until dropped.
-struct ContsAwaitingSigtrap;
+struct ContsMeetingSigtrap;
 
-impl ContsAwaitingSigtrap {
+impl ContsMeetingSigtrap {
     fn set(n: usize) -> Self {
-        crate::debug::CONTS_AWAITING_SIGTRAP_FOR_TEST.store(n, std::sync::atomic::Ordering::SeqCst);
-        ContsAwaitingSigtrap
+        crate::debug::CONTS_MEETING_SIGTRAP_FOR_TEST.store(n, std::sync::atomic::Ordering::SeqCst);
+        ContsMeetingSigtrap
     }
 }
 
-impl Drop for ContsAwaitingSigtrap {
+impl Drop for ContsMeetingSigtrap {
     fn drop(&mut self) {
-        crate::debug::CONTS_AWAITING_SIGTRAP_FOR_TEST.store(0, std::sync::atomic::Ordering::SeqCst);
+        crate::debug::CONTS_MEETING_SIGTRAP_FOR_TEST.store(0, std::sync::atomic::Ordering::SeqCst);
     }
 }
 
@@ -2319,9 +2319,9 @@ async fn loop_back_edge(state: &Arc<Mutex<AppState>>, func: &str) -> u64 {
 /// whole run can go without it. At the first time the loop's back edge is reached (its
 /// own temporary breakpoint, then removed), the thread is put on the loop head as the
 /// taken branch would (the loop has run once: the pushed register is changed), and its
-/// resume waits for a storm SIGTRAP to be pending (`CONTS_AWAITING_SIGTRAP_FOR_TEST`).
-/// The very next stop must be that SIGTRAP, reported as ambiguous one past `func`'s
-/// entry with rsp 0 mod 16: never a hit (#674).
+/// first resume that finds no SIGTRAP deliverable meets one sent as the storm's timer
+/// sends it (`CONTS_MEETING_SIGTRAP_FOR_TEST`). The very next stop must be that SIGTRAP,
+/// reported as ambiguous one past `func`'s entry with rsp 0 mod 16: never a hit (#674).
 async fn storm_to_exit(
     name: &str,
     func: &str,
@@ -2352,7 +2352,7 @@ async fn storm_to_exit(
     let mut stop = Value::Null;
     let mut args = json!({ "timeout_ms": 30000 });
     for _ in 0..20000 {
-        let awaiting = forced.then(|| ContsAwaitingSigtrap::set(1));
+        let awaiting = forced.then(|| ContsMeetingSigtrap::set(1));
         stop = within(
             &state,
             std::time::Duration::from_secs(60),
@@ -2360,6 +2360,8 @@ async fn storm_to_exit(
         )
         .await
         .expect("continue returned");
+        let unmet =
+            crate::debug::CONTS_MEETING_SIGTRAP_FOR_TEST.load(std::sync::atomic::Ordering::SeqCst);
         drop(awaiting);
         args = json!({ "timeout_ms": 30000 });
         let r = &stop["stop_reason"];
@@ -2374,7 +2376,8 @@ async fn storm_to_exit(
                     && r["pc"].as_u64() == Some(loop_head)
                     && rsp % 16 == 0,
                 "{name}: the storm SIGTRAP at the loop head past the entry push \
-                 ({loop_head:#x}) is not the ambiguous stop: {stop}"
+                 ({loop_head:#x}) is not the ambiguous stop ({unmet} resume left to meet \
+                 one): {stop}"
             );
         }
         if r["kind"] == "exiting" || r["kind"] == "exited" || r["kind"] == "signaled" {
