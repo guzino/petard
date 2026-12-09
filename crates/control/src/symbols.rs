@@ -5184,6 +5184,127 @@ int main() { return 0; }
         assert!(!asks_for(&req("A<97, 1>"), &short97));
     }
 
+    /// Needs gcc and g++ (clang and clang++ too when installed). One class written by
+    /// different producers or DWARF versions is one class (#757): gcc 5's
+    /// `DW_AT_data_bit_offset`, gcc 4's `DW_AT_bit_offset` and clang's storage unit and
+    /// bit offset place a bitfield alike, and gcc's `_vptr.D` is clang's `_vptr$D`. Two
+    /// different `node`s are refused, each listed with the unit defining it; `::Config`
+    /// is the global class, not `n1::Config`. The file's name index is kept.
+    #[test]
+    fn one_class_from_mixed_producers_is_one_class() {
+        let c1 = r#"struct same { int a; unsigned b:3, c:5; unsigned long long d:33; } __attribute__((packed));
+struct same s1;
+struct node { int a; long b; } n1;
+int other(void);
+int main(void) { return s1.a + n1.a + other(); }
+"#;
+        let c2 = r#"struct same { int a; unsigned b:3, c:5; unsigned long long d:33; } __attribute__((packed));
+struct same s2;
+struct node { long x[5]; } n2;
+int other(void) { return s2.a + (int)n2.x[0]; }
+"#;
+        let p1 = r#"struct same { int a; unsigned b:3, c:5; unsigned long long d:33; } __attribute__((packed));
+struct D { virtual ~D() {} int v; unsigned f:7; };
+struct Config { int g; };
+namespace n1 { struct Config { long x[3]; }; }
+same s1; D d1; Config c1; n1::Config nc1;
+int other();
+int main() { return s1.a + d1.v + c1.g + (int)nc1.x[0] + other(); }
+"#;
+        let p2 = r#"struct same { int a; unsigned b:3, c:5; unsigned long long d:33; } __attribute__((packed));
+struct D { virtual ~D() {} int v; unsigned f:7; };
+same s2; D d2;
+int other() { return s2.a + d2.v; }
+"#;
+        let have = |cc: &str| {
+            std::process::Command::new(cc)
+                .arg("--version")
+                .output()
+                .is_ok_and(|o| o.status.success())
+        };
+        let mut c_runs = vec![
+            ("gcc", "-gdwarf-4", "gcc", "-gdwarf-5"),
+            ("gcc", "-gdwarf-5", "gcc", "-gdwarf-4"),
+        ];
+        let mut cpp_runs = vec![
+            ("g++", "-gdwarf-4", "g++", "-gdwarf-5"),
+            ("g++", "-gdwarf-5", "g++", "-gdwarf-4 -fdebug-types-section"),
+        ];
+        if have("clang") {
+            c_runs.extend([
+                ("gcc", "-gdwarf-5", "clang", "-gdwarf-5"),
+                ("gcc", "-gdwarf-4", "clang", "-gdwarf-4"),
+                ("clang", "-gdwarf-4", "gcc", "-gdwarf-5"),
+            ]);
+        }
+        if have("clang++") {
+            cpp_runs.extend([
+                ("g++", "-gdwarf-5", "clang++", "-gdwarf-5"),
+                ("clang++", "-gdwarf-4", "g++", "-gdwarf-5"),
+            ]);
+        }
+        let build = |tag: &str, ext: &str, a: &str, b: &str, run: (&str, &str, &str, &str)| {
+            let dir = crate::review::test_support::scratch(&format!("757-mixed-{tag}"));
+            fs::write(dir.join(format!("u1.{ext}")), a).unwrap();
+            fs::write(dir.join(format!("u2.{ext}")), b).unwrap();
+            for (cc, flags, file) in [(run.0, run.1, "u1"), (run.2, run.3, "u2")] {
+                let mut args = vec!["-O0", "-g", "-c"];
+                args.extend(flags.split(' '));
+                let src = format!("{file}.{ext}");
+                let obj = format!("{file}.o");
+                args.extend([src.as_str(), "-o", obj.as_str()]);
+                compile(&dir, cc, &args);
+            }
+            let link = if ext == "c" { "gcc" } else { "g++" };
+            compile(&dir, link, &["u1.o", "u2.o", "-o", "m"]);
+            // Old enough that its identity is known, so the name index is built.
+            std::thread::sleep(std::time::Duration::from_millis(50));
+            dir.join("m").to_str().unwrap().to_string()
+        };
+        let refused = |path: &str, asked: &str, listed: &[&str]| {
+            let e = type_layout(path, asked, 0).map(|(r, n, _)| (r, n));
+            let e = e.expect_err(asked).to_string();
+            assert!(e.contains("different types"), "{asked}: {e}");
+            for l in listed {
+                assert!(e.contains(l), "{asked}: {l} in {e}");
+            }
+        };
+        for (i, run) in c_runs.into_iter().enumerate() {
+            let tag = format!("c{i}");
+            let path = build(&tag, "c", c1, c2, run);
+            let (_, size, members) =
+                type_layout(&path, "same", 0).unwrap_or_else(|e| panic!("{run:?}: {e}"));
+            assert_eq!(size, Some(10), "{run:?}");
+            assert_eq!(members.len(), 4, "{run:?}");
+            refused(
+                &path,
+                "node",
+                &["node (16 bytes, from u1.c)", "node (40 bytes, from u2.c)"],
+            );
+            assert!(!TYPE_NAME_INDEXES.of_path(&path).is_empty(), "{run:?}");
+        }
+        for (i, run) in cpp_runs.into_iter().enumerate() {
+            let tag = format!("cpp{i}");
+            let path = build(&tag, "cpp", p1, p2, run);
+            for (asked, size) in [("same", 10), ("D", 16), ("::Config", 4), ("n1::Config", 24)] {
+                let (_, got, _) = type_layout(&path, asked, 0)
+                    .unwrap_or_else(|e| panic!("{run:?}: {asked}: {e}"));
+                assert_eq!(got, Some(size), "{run:?}: {asked}");
+            }
+            refused(
+                &path,
+                "Config",
+                &["n1::Config (24 bytes)", "Config (4 bytes)"],
+            );
+            with_dwarf(&path, |dwarf| {
+                assert_eq!(class_size_named(dwarf, "same"), Some(10), "{run:?}");
+                assert_eq!(class_size_named(dwarf, "D"), Some(16), "{run:?}");
+                Ok(Some(()))
+            })
+            .unwrap();
+        }
+    }
+
     /// Needs g++ (clang++ too when installed). gcc names the `int`, `short`, `signed
     /// char` and `wchar_t` 97 of a `template <auto V>` all `A<97>` (#757): an untyped
     /// `A<97>` is refused there, listing them as they can be asked for, and each typed
@@ -6142,8 +6263,10 @@ fn find_type_layout(
     live: Option<&Live<'_>>,
 ) -> Result<Option<std::result::Result<TypeLayout, String>>> {
     let asked = name.trim();
+    // A leading `::` is the global scope: `::Node` is not `n1::Node`.
+    let global = asked.starts_with("::");
     let asked = asked.strip_prefix("::").unwrap_or(asked);
-    let scoped = outside_arguments(asked).contains("::");
+    let scoped = global || outside_arguments(asked).contains("::");
     let last = last_component(asked);
     let templated = asked.contains('<');
     let canonical = canonical_if_template(asked);
@@ -6151,8 +6274,9 @@ fn find_type_layout(
         let args: Vec<TemplateArg> = args.into_iter().map(name_arg).collect();
         (head, args)
     });
-    let own_name = |own: &str| match templated {
-        true => own.contains('<') && name_head(own) == name_head(last),
+    let head = name_head(last);
+    let own_name = |own: &str| match last.contains('<') {
+        true => own.contains('<') && name_head(own) == head,
         false => own == last,
     };
     struct Candidate {
@@ -6160,51 +6284,70 @@ fn find_type_layout(
         exact: bool,
         canonical: bool,
         identity: (ClassShape, Option<Vec<Option<Literal>>>),
-        shown: String,
+        name: String,
+        size: String,
+        unit: String,
     }
     let mut found: Vec<Candidate> = Vec::new();
     let mut seq = 0;
-    for_each_named_definition(dwarf, &own_name, scoped, &mut |spelled, full, u, offset| {
-        seq += 1;
-        let Ok(die) = u.entry(offset) else {
-            return true;
-        };
-        let lits = template_literals(dwarf, u, offset, 0);
-        let split = template_split(spelled);
-        let args = split
-            .as_ref()
-            .map(|(head, args)| (*head, die_args(args, lits.as_deref())));
-        let exact = spelled == asked;
-        let matches = exact
-            || match (&request, &args) {
-                (Some(req), Some(cand)) => asks_for(req, cand),
-                (None, _) => templated && canonical_type_name(spelled) == canonical,
-                _ => false,
+    // Whether a name with given template parameters answers the request, and as what it
+    // reads, worked out once per name: the same class defined in many units repeats it.
+    type Spelled = (String, String, Option<Vec<Option<Literal>>>);
+    let mut read: HashMap<Spelled, Option<(bool, String)>> = HashMap::new();
+    for_each_named_definition(
+        dwarf,
+        &head,
+        &own_name,
+        scoped,
+        &mut |spelled, full, origin, u, offset| {
+            seq += 1;
+            let Ok(die) = u.entry(offset) else {
+                return true;
             };
-        if !matches {
-            return true;
-        }
-        let size = die
-            .attr_value(gimli::DW_AT_byte_size)
-            .and_then(|v| v.udata_value());
-        // Listed by its scoped name, typed arguments spelled out: a name to ask by.
-        let shown = match template_split(full) {
-            Some((head, args)) => spelled_template(head, &die_args(&args, lits.as_deref()), false),
-            None => full.to_string(),
-        };
-        let shown = match size {
-            Some(n) => format!("{shown} ({n} bytes)"),
-            None => format!("{shown} (size unknown)"),
-        };
-        found.push(Candidate {
-            seq,
-            exact,
-            canonical: templated && canonical_type_name(spelled) == canonical,
-            identity: (canonical_shape(class_shape(dwarf, u, &die)), lits),
-            shown,
-        });
-        true
-    })?;
+            let lits = template_literals(dwarf, u, offset, 0);
+            let exact = spelled == asked;
+            let key = (spelled.to_string(), full.to_string(), lits.clone());
+            let reading = read.entry(key).or_insert_with(|| {
+                let args = template_split(spelled)
+                    .map(|(head, args)| (head, die_args(&args, lits.as_deref())));
+                let alike = templated && canonical_type_name(spelled) == canonical;
+                let matches = exact
+                    || match (&request, &args) {
+                        (Some(req), Some(cand)) => asks_for(req, cand),
+                        (None, _) => alike,
+                        _ => false,
+                    };
+                // Listed by its scoped name, typed arguments spelled out: a name to ask by.
+                let shown = match template_split(full) {
+                    Some((head, args)) => {
+                        spelled_template(head, &die_args(&args, lits.as_deref()), false)
+                    }
+                    None => full.to_string(),
+                };
+                matches.then_some((alike, shown))
+            });
+            let Some((alike, shown)) = reading.clone() else {
+                return true;
+            };
+            let size = die
+                .attr_value(gimli::DW_AT_byte_size)
+                .and_then(|v| v.udata_value());
+            let size = match size {
+                Some(n) => format!("{n} bytes"),
+                None => "size unknown".to_string(),
+            };
+            found.push(Candidate {
+                seq,
+                exact,
+                canonical: alike,
+                identity: (class_shape(dwarf, u, &die), lits),
+                name: shown,
+                size,
+                unit: unit_label(dwarf, origin),
+            });
+            true
+        },
+    )?;
     // The name as the DWARF spells it first, then as it reads alike, then any match.
     let tier: Vec<&Candidate> = if found.iter().any(|c| c.exact) {
         found.iter().filter(|c| c.exact).collect()
@@ -6223,7 +6366,16 @@ fn find_type_layout(
         }
     }
     if kinds.len() > 1 {
-        let listed: Vec<&str> = kinds.iter().map(|k| k.shown.as_str()).collect();
+        // Entries of one name are told apart by the unit that defines them, too.
+        let listed: Vec<String> = kinds
+            .iter()
+            .map(
+                |k| match kinds.iter().filter(|o| o.name == k.name).count() {
+                    1 => format!("{} ({})", k.name, k.size),
+                    _ => format!("{} ({}, {})", k.name, k.size, k.unit),
+                },
+            )
+            .collect();
         return Ok(Some(Err(format!(
             "`{name}` names {} different types in the DWARF: {}; give one of them as \
              listed (a template argument's type, as in `A<(short)97>`, picks among \
@@ -6236,15 +6388,41 @@ fn find_type_layout(
     let chosen = first.seq;
     let mut seq = 0;
     let mut out: Option<Result<TypeLayout>> = None;
-    for_each_named_definition(dwarf, &own_name, scoped, &mut |spelled, _, u, offset| {
-        seq += 1;
-        if seq != chosen {
-            return true;
-        }
-        out = Some(lay_out(dwarf, u, offset, spelled, depth, live));
-        false
-    })?;
+    for_each_named_definition(
+        dwarf,
+        &head,
+        &own_name,
+        scoped,
+        &mut |spelled, _, _, u, offset| {
+            seq += 1;
+            if seq != chosen {
+                return true;
+            }
+            out = Some(lay_out(dwarf, u, offset, spelled, depth, live));
+            false
+        },
+    )?;
     out.transpose().map(|layout| layout.map(Ok))
+}
+
+/// The unit a definition comes from, for telling apart two of one name: its compile
+/// unit's name (the source file), else where the unit is.
+fn unit_label(dwarf: &gimli::Dwarf<Reader<'_>>, unit: &gimli::Unit<Reader<'_>>) -> String {
+    let named = unit
+        .entry(unit.header.root_offset())
+        .ok()
+        .and_then(|root| die_name(dwarf, unit, &root));
+    match (named, in_types(unit)) {
+        (Some(n), _) => format!("from {n}"),
+        (None, true) => format!(
+            "from the type unit at .debug_types+0x{:x}",
+            unit.header.offset().0
+        ),
+        (None, false) => format!(
+            "from the unit at .debug_info+0x{:x}",
+            unit.header.offset().0
+        ),
+    }
 }
 
 /// The layout of the class definition at `offset` in `u`, asked for as `spelled`.
@@ -6278,39 +6456,107 @@ fn lay_out<'a>(
 }
 
 /// What [`for_each_named_definition`] calls with each definition: the name it was
-/// found by, its scoped name, its unit and offset; `false` stops the walk.
-type DefinitionVisit<'v, 'a> =
-    dyn FnMut(&str, &str, &gimli::Unit<Reader<'a>>, gimli::UnitOffset) -> bool + 'v;
+/// found by, its scoped name, the unit of the DIE naming it, the definition's unit and
+/// offset; `false` stops the walk.
+type DefinitionVisit<'v, 'a> = dyn FnMut(&str, &str, &gimli::Unit<Reader<'a>>, &gimli::Unit<Reader<'a>>, gimli::UnitOffset) -> bool
+    + 'v;
 
 /// Each struct, class or union definition that a struct, class, union or typedef DIE
-/// leads to (following typedefs and type unit stubs) when its own name passes `own`:
-/// `.debug_info` (with DWARF 5 type units), then DWARF 4 `.debug_types`, where gcc's
-/// -fdebug-types-section leaves the only definition of a type. `visit` gets the DIE's
-/// name (scoped, `n1::L`, with `scoped`), its scoped name, and the definition's unit and
+/// leads to (following typedefs and type unit stubs) when its own name has the head
+/// `head` (before any `<`, spaces dropped) and passes `own`, in the order of
+/// [`for_each_named_type`]. `visit` gets the DIE's name (scoped, `n1::L`, with
+/// `scoped`), its scoped name, the unit holding that DIE, and the definition's unit and
 /// offset, and returns `false` to stop.
 fn for_each_named_definition<'a>(
     dwarf: &gimli::Dwarf<Reader<'a>>,
+    head: &str,
     own: &dyn Fn(&str) -> bool,
     scoped: bool,
     visit: &mut DefinitionVisit<'_, 'a>,
 ) -> Result<()> {
+    for_each_named_type(dwarf, head, &mut |name, full, unit, at| {
+        if !own(name) {
+            return true;
+        }
+        let spelled = match (scoped, full) {
+            (true, Some(p)) => p.to_string(),
+            (true, None) => return true,
+            (false, _) => name.to_string(),
+        };
+        let full = full.unwrap_or(name);
+        // A typedef points at the struct, a type unit stub at its type unit; a forward
+        // declaration has no members.
+        let (other, offset) = layout_target(dwarf, unit, at);
+        let u = other.as_ref().unwrap_or(unit);
+        let Ok(die) = u.entry(offset) else {
+            return true;
+        };
+        if die.attr_value(gimli::DW_AT_declaration).is_some()
+            || !matches!(
+                die.tag(),
+                gimli::DW_TAG_structure_type | gimli::DW_TAG_class_type | gimli::DW_TAG_union_type
+            )
+        {
+            return true;
+        }
+        visit(&spelled, full, unit, u, offset)
+    })
+}
+
+/// What [`for_each_named_type`] calls with each DIE: its own name, its scoped name
+/// (`None` when a scope has no name), its unit and offset; `false` stops.
+type NamedTypeVisit<'v, 'a> =
+    dyn FnMut(&str, Option<&str>, &gimli::Unit<Reader<'a>>, gimli::UnitOffset) -> bool + 'v;
+
+/// Each named struct, class, union or typedef DIE (a definition, a typedef, or a type
+/// unit stub; not a bare declaration) whose own name has the head `head`: `.debug_info`
+/// (with DWARF 5 type units), then DWARF 4 `.debug_types`, where gcc's
+/// -fdebug-types-section leaves the only definition of a type. Read through the file's
+/// [`TypeNameIndex`] when a lookup over a file of known identity is running, so only
+/// those DIEs are touched (#757); else by walking every unit.
+fn for_each_named_type<'a>(
+    dwarf: &gimli::Dwarf<Reader<'a>>,
+    head: &str,
+    visit: &mut NamedTypeVisit<'_, 'a>,
+) -> Result<()> {
+    if let Some(index) = OpenDwarf::type_names(dwarf).filter(|i| i.complete) {
+        let mut units: Vec<((bool, usize), gimli::Unit<Reader<'a>>)> = Vec::new();
+        for at in index.named(head) {
+            let key = (at.in_types, at.unit);
+            let i = match units.iter().position(|(k, _)| *k == key) {
+                Some(i) => i,
+                None => {
+                    let Some(unit) = index.unit_at(dwarf, at.in_types, at.unit) else {
+                        continue;
+                    };
+                    units.push((key, unit));
+                    units.len() - 1
+                }
+            };
+            let unit = &units[i].1;
+            let Ok(e) = unit.entry(at.die) else {
+                continue;
+            };
+            let Some(name) = die_name(dwarf, unit, &e) else {
+                continue;
+            };
+            let full = index.full_name(at.step);
+            if !visit(&name, full.as_deref(), unit, at.die) {
+                return Ok(());
+            }
+        }
+        return Ok(());
+    }
     let mut each = |unit: gimli::Unit<Reader<'a>>| {
         let mut go = true;
         walk_scopes(dwarf, &unit, |e, path| {
-            if !matches!(
-                e.tag(),
-                gimli::DW_TAG_structure_type
-                    | gimli::DW_TAG_class_type
-                    | gimli::DW_TAG_union_type
-                    | gimli::DW_TAG_typedef
-            ) {
+            if !is_named_type(e) {
                 return true;
             }
-            match path.last() {
-                Some((_, n)) if !n.is_empty() && own(n) => {}
+            let name = match path.last() {
+                Some((_, n)) if !n.is_empty() && name_head(n) == head => n.clone(),
                 _ => return true,
-            }
-            let name = path.last().map(|(_, n)| n.clone()).unwrap_or_default();
+            };
             // A definition outside its scope (gcc's DWARF 4 type units) takes its
             // declaration's.
             let full = match e.attr_value(gimli::DW_AT_specification) {
@@ -6318,30 +6564,7 @@ fn for_each_named_definition<'a>(
                     .map(|n| n.strip_prefix("::").map(str::to_string).unwrap_or(n)),
                 None => path_name(path),
             };
-            let spelled = match (scoped, &full) {
-                (true, Some(p)) => p.clone(),
-                (true, None) => return true,
-                (false, _) => name.clone(),
-            };
-            let full = full.unwrap_or(name);
-            // A typedef points at the struct, a type unit stub at its type unit; a
-            // forward declaration has no members.
-            let (other, offset) = layout_target(dwarf, &unit, e.offset());
-            let u = other.as_ref().unwrap_or(&unit);
-            let Ok(die) = u.entry(offset) else {
-                return true;
-            };
-            if die.attr_value(gimli::DW_AT_declaration).is_some()
-                || !matches!(
-                    die.tag(),
-                    gimli::DW_TAG_structure_type
-                        | gimli::DW_TAG_class_type
-                        | gimli::DW_TAG_union_type
-                )
-            {
-                return true;
-            }
-            go = visit(&spelled, &full, u, offset);
+            go = visit(&name, full.as_deref(), &unit, e.offset());
             go
         });
         go
@@ -6359,6 +6582,254 @@ fn for_each_named_definition<'a>(
         }
     }
     Ok(())
+}
+
+/// A struct, class, union or typedef DIE that can lead to a definition: not a bare
+/// declaration (a type unit stub, with `DW_AT_signature`, is kept).
+fn is_named_type(e: &gimli::DebuggingInformationEntry<Reader<'_>>) -> bool {
+    matches!(
+        e.tag(),
+        gimli::DW_TAG_structure_type
+            | gimli::DW_TAG_class_type
+            | gimli::DW_TAG_union_type
+            | gimli::DW_TAG_typedef
+    ) && (e.attr_value(gimli::DW_AT_declaration).is_none()
+        || e.attr_value(gimli::DW_AT_signature).is_some())
+}
+
+/// Each class definition (struct, class or union, not a declaration) whose
+/// [`rtti_class_key`] is `key`, with its unit, in [`for_each_named_type`] order, until
+/// `visit` returns `false`.
+fn for_each_class_keyed<'a>(
+    dwarf: &gimli::Dwarf<Reader<'a>>,
+    key: &str,
+    visit: &mut dyn FnMut(
+        &gimli::Unit<Reader<'a>>,
+        &gimli::DebuggingInformationEntry<Reader<'a>>,
+    ) -> bool,
+) {
+    let head = name_head(last_component(key));
+    let _ = for_each_named_type(dwarf, &head, &mut |_, full, unit, at| {
+        let Ok(e) = unit.entry(at) else {
+            return true;
+        };
+        if !is_class_definition(&e) {
+            return true;
+        }
+        match full {
+            Some(p) if has_class_key(dwarf, unit, &e, p, key) => visit(unit, &e),
+            _ => true,
+        }
+    });
+}
+
+/// The hash of a type name's head (before its first `<`, spaces dropped), by which
+/// [`TypeNameIndex`] files its DIEs.
+fn head_hash(name: &str) -> u64 {
+    use std::hash::Hasher;
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    for c in name.chars().take_while(|c| *c != '<') {
+        if !c.is_whitespace() {
+            h.write_u32(u32::from(c));
+        }
+    }
+    h.finish()
+}
+
+/// One DIE a [`TypeNameIndex`] holds: its scope step, its unit (offset in `.debug_types`
+/// when `in_types`, else `.debug_info`) and its offset there.
+#[derive(Debug, Clone, Copy)]
+struct NamedTypeAt {
+    step: u32,
+    in_types: bool,
+    unit: usize,
+    die: gimli::UnitOffset,
+}
+
+/// Every named struct, class, union and typedef DIE of one file that can lead to a
+/// definition (see [`is_named_type`]), by the head of its name, with its scoped name
+/// (#757): `type_layout` and the class lookups behind virtual base placement touch only
+/// the DIEs a name may mean instead of walking every unit on each call.
+struct TypeNameIndex {
+    /// Scope steps, each `(parent, name)` once (as [`path_name`] spells a step; step 0 is
+    /// the unit, with no name).
+    steps: Vec<(u32, Box<str>)>,
+    /// By [`head_hash`], in unit order: `.debug_info`, then `.debug_types`.
+    by_head: HashMap<u64, Vec<NamedTypeAt>>,
+    /// `false` when the file has more than [`MAX_INDEXED_NAMED_TYPES`] (then unused).
+    complete: bool,
+    /// Each unit's abbreviations as read by an earlier lookup, by their offset in
+    /// `.debug_abbrev`: a lookup reading many units parses each table once.
+    abbreviations: Mutex<HashMap<usize, Arc<gimli::Abbreviations>>>,
+}
+
+/// Most DIEs one [`TypeNameIndex`] holds (24 bytes each, plus their names once).
+const MAX_INDEXED_NAMED_TYPES: usize = 1 << 22;
+
+static TYPE_NAME_INDEXES: FileCache<TypeNameIndex> = FileCache::new();
+
+impl TypeNameIndex {
+    /// One walk over every unit.
+    fn build(dwarf: &gimli::Dwarf<Reader<'_>>) -> Self {
+        let mut index = Self {
+            steps: vec![(0, "".into())],
+            by_head: HashMap::new(),
+            complete: true,
+            abbreviations: Mutex::new(HashMap::new()),
+        };
+        let mut interned: HashMap<u64, Vec<u32>> = HashMap::new();
+        let mut intern = |steps: &mut Vec<(u32, Box<str>)>, parent: u32, name: &str| -> u32 {
+            use std::hash::{Hash, Hasher};
+            let mut h = std::collections::hash_map::DefaultHasher::new();
+            (parent, name).hash(&mut h);
+            let ids = interned.entry(h.finish()).or_default();
+            if let Some(id) = ids
+                .iter()
+                .find(|&&id| steps[id as usize].0 == parent && &*steps[id as usize].1 == name)
+            {
+                return *id;
+            }
+            let id = u32::try_from(steps.len()).unwrap_or(u32::MAX);
+            steps.push((parent, name.into()));
+            ids.push(id);
+            id
+        };
+        let mut count = 0usize;
+        let mut headers = dwarf.units();
+        let mut type_headers = dwarf.type_units();
+        loop {
+            let (header, in_types) = match headers.next() {
+                Ok(Some(h)) => (h, false),
+                _ => match type_headers.next() {
+                    Ok(Some(h)) => (h, true),
+                    _ => break,
+                },
+            };
+            let unit_at = header.offset().0;
+            let Ok(unit) = dwarf.unit(header) else {
+                continue;
+            };
+            // The step of each class declaration, for a definition elsewhere in the unit
+            // that names it by `DW_AT_specification`.
+            let mut declared: HashMap<gimli::UnitOffset, u32> = HashMap::new();
+            let mut scopes: Vec<u32> = Vec::new();
+            let mut entries = unit.entries();
+            while let Ok(Some(e)) = entries.next_dfs() {
+                let Ok(d) = usize::try_from(e.depth()) else {
+                    continue;
+                };
+                scopes.truncate(d);
+                let parent = scopes.last().copied().unwrap_or(0);
+                if matches!(
+                    e.tag(),
+                    gimli::DW_TAG_compile_unit
+                        | gimli::DW_TAG_type_unit
+                        | gimli::DW_TAG_partial_unit
+                ) {
+                    scopes.push(0);
+                    continue;
+                }
+                let classy = matches!(
+                    e.tag(),
+                    gimli::DW_TAG_structure_type
+                        | gimli::DW_TAG_class_type
+                        | gimli::DW_TAG_union_type
+                        | gimli::DW_TAG_typedef
+                );
+                let mut step = parent;
+                if classy || e.has_children() {
+                    let name = e
+                        .attr_value(gimli::DW_AT_name)
+                        .and_then(|v| dwarf.attr_string(&unit, v).ok())
+                        .map(|s| s.to_string_lossy())
+                        .unwrap_or_default();
+                    let spelled = match (e.tag(), name.is_empty()) {
+                        (gimli::DW_TAG_namespace, true) => "(anonymous namespace)",
+                        _ => &*name,
+                    };
+                    let spec = e.attr_value(gimli::DW_AT_specification).filter(|_| classy);
+                    step = match spec {
+                        None => intern(&mut index.steps, parent, spelled),
+                        Some(gimli::AttributeValue::UnitRef(o)) if declared.contains_key(&o) => {
+                            declared[&o]
+                        }
+                        Some(_) => match qualified_name(dwarf, &unit, e.offset()) {
+                            Some(q) => intern(&mut index.steps, 0, q.trim_start_matches("::")),
+                            None => intern(&mut index.steps, parent, spelled),
+                        },
+                    };
+                    if classy && e.attr_value(gimli::DW_AT_declaration).is_some() {
+                        declared.insert(e.offset(), step);
+                    }
+                    if classy && !name.is_empty() && is_named_type(e) {
+                        count += 1;
+                        if count > MAX_INDEXED_NAMED_TYPES {
+                            index.complete = false;
+                            index.by_head.clear();
+                            return index;
+                        }
+                        index
+                            .by_head
+                            .entry(head_hash(&name))
+                            .or_default()
+                            .push(NamedTypeAt {
+                                step,
+                                in_types,
+                                unit: unit_at,
+                                die: e.offset(),
+                            });
+                    }
+                }
+                scopes.push(step);
+            }
+        }
+        index
+    }
+
+    /// The unit at `offset` of `.debug_types` (`in_types`) or `.debug_info`, its
+    /// abbreviations parsed once per file.
+    fn unit_at<'a>(
+        &self,
+        dwarf: &gimli::Dwarf<Reader<'a>>,
+        in_types: bool,
+        offset: usize,
+    ) -> Option<gimli::Unit<Reader<'a>>> {
+        let header = unit_header_at(dwarf, in_types, offset)?;
+        let at = header.debug_abbrev_offset().0;
+        let kept = lock(&self.abbreviations).get(&at).cloned();
+        let abbreviations = match kept {
+            Some(a) => a,
+            None => {
+                let a = dwarf.abbreviations(&header).ok()?;
+                lock(&self.abbreviations).insert(at, a.clone());
+                a
+            }
+        };
+        gimli::Unit::new_with_abbreviations(dwarf, header, abbreviations).ok()
+    }
+
+    /// The DIEs whose name has the head `head`.
+    fn named(&self, head: &str) -> &[NamedTypeAt] {
+        self.by_head
+            .get(&head_hash(head))
+            .map(Vec::as_slice)
+            .unwrap_or_default()
+    }
+
+    /// The scoped name of `step`, as [`path_name`] spells it; `None` when its last step
+    /// has no name.
+    fn full_name(&self, step: u32) -> Option<String> {
+        let mut names: Vec<&str> = Vec::new();
+        let mut at = step;
+        while at != 0 && names.len() < 4096 {
+            let (parent, name) = self.steps.get(at as usize)?;
+            names.push(name);
+            at = *parent;
+        }
+        names.first().filter(|n| !n.is_empty())?;
+        names.reverse();
+        Some(names.join("::"))
+    }
 }
 
 /// Where a `type_layout` name leads once typedefs and type unit stubs are followed (a few
@@ -7097,18 +7568,7 @@ struct Extent {
 /// Virtual bases have no offset without a live object, so their members are not among
 /// them.
 fn class_extents_named(dwarf: &gimli::Dwarf<Reader<'_>>, name: &str) -> Option<Vec<Extent>> {
-    let extents = |unit: &gimli::Unit<Reader<'_>>| {
-        let mut found = None;
-        walk_scopes(dwarf, unit, |e, path| {
-            if is_class_definition(e)
-                && path_name(path).is_some_and(|p| has_class_key(dwarf, unit, e, &p, name))
-            {
-                found = Some(e.offset());
-                return false;
-            }
-            true
-        });
-        let class = found?;
+    let extents = |unit: &gimli::Unit<Reader<'_>>, class: gimli::UnitOffset| {
         let anchor = Anchor::new(dwarf, unit, class, Some(0), None, None, false);
         let mut members = Vec::new();
         collect_members(
@@ -7152,19 +7612,12 @@ fn class_extents_named(dwarf: &gimli::Dwarf<Reader<'_>>, name: &str) -> Option<V
         }
         Some(extents)
     };
-    let mut units = dwarf.units();
-    while let Ok(Some(h)) = units.next() {
-        if let Some(found) = dwarf.unit(h).ok().as_ref().and_then(extents) {
-            return Some(found);
-        }
-    }
-    let mut types = dwarf.type_units();
-    while let Ok(Some(h)) = types.next() {
-        if let Some(found) = dwarf.unit(h).ok().as_ref().and_then(extents) {
-            return Some(found);
-        }
-    }
-    None
+    let mut found = None;
+    for_each_class_keyed(dwarf, name, &mut |unit, e| {
+        found = extents(unit, e.offset());
+        found.is_none()
+    });
+    found
 }
 
 /// The DWARF byte size of the class definitions whose scoped name is `name` (`n1::L`,
@@ -7178,44 +7631,26 @@ fn class_extents_named(dwarf: &gimli::Dwarf<Reader<'_>>, name: &str) -> Option<V
 fn class_size_named(dwarf: &gimli::Dwarf<Reader<'_>>, name: &str) -> Option<u64> {
     let mut first: Option<ClassShape> = None;
     let mut agree = true;
-    let mut scan = |unit: &gimli::Unit<Reader<'_>>| {
-        walk_scopes(dwarf, unit, |e, path| {
-            if is_class_definition(e)
-                && path_name(path).is_some_and(|p| has_class_key(dwarf, unit, e, &p, name))
-            {
-                let shape = class_shape(dwarf, unit, e);
-                agree &= shape.is_some() && *first.get_or_insert_with(|| shape.clone()) == shape;
-            }
-            agree
-        });
+    for_each_class_keyed(dwarf, name, &mut |unit, e| {
+        let shape = class_shape(dwarf, unit, e);
+        agree &= shape.is_some() && *first.get_or_insert_with(|| shape.clone()) == shape;
         agree
-    };
-    let mut units = dwarf.units();
-    while let Ok(Some(h)) = units.next() {
-        if let Ok(u) = dwarf.unit(h) {
-            if !scan(&u) {
-                return None;
-            }
-        }
-    }
-    let mut types = dwarf.type_units();
-    while let Ok(Some(h)) = types.next() {
-        if let Ok(u) = dwarf.unit(h) {
-            if !scan(&u) {
-                return None;
-            }
-        }
+    });
+    if !agree {
+        return None;
     }
     first.flatten()?.0
 }
 
-/// A class definition's size and its direct members and bases: `(tag, name, offset,
-/// virtual base slot, type name)` each.
+/// A class definition's size and its direct members and bases: `(tag, name, offset (in
+/// bits from the class's start for a bitfield), bit size, virtual base slot, type name)`
+/// each.
 type ClassShape = Option<(
     Option<u64>,
     Vec<(
         gimli::DwTag,
         Option<String>,
+        Option<u64>,
         Option<u64>,
         Option<u64>,
         String,
@@ -7232,7 +7667,9 @@ fn class_shape<'a>(
     let size = e
         .attr_value(gimli::DW_AT_byte_size)
         .and_then(|v| v.udata_value());
+    use gimli::{Reader as _, Section as _};
     let mut kids = Vec::new();
+    let little_endian = dwarf.debug_info.reader().endian() == gimli::RunTimeEndian::Little;
     let mut tree = unit.entries_tree(Some(e.offset())).ok()?;
     let root = tree.root().ok()?;
     let mut children = root.children();
@@ -7246,17 +7683,35 @@ fn class_shape<'a>(
         if !keep {
             continue;
         }
-        let ty = m
+        let (ty, type_size) = m
             .attr_value(gimli::DW_AT_type)
             .and_then(|v| resolve_ref(dwarf, unit, v))
-            .map(|(other, o)| describe_type(dwarf, other.as_ref().unwrap_or(unit), o, 0).0)
+            .map(|(other, o)| describe_type(dwarf, other.as_ref().unwrap_or(unit), o, 0))
             .unwrap_or_default();
+        // As producers and DWARF versions differ in writing one layout (#757): a bitfield
+        // by its first bit from the class's start, however placed (gcc 5's
+        // `DW_AT_data_bit_offset`, gcc 4's `DW_AT_bit_offset`, clang's storage unit and
+        // `DW_AT_bit_offset`); a vptr (`_vptr.L` under gcc, `_vptr$L` under clang) by
+        // what it is; types in one spelling.
+        let location = member_location(m, unit.encoding());
+        let bits = m
+            .attr_value(gimli::DW_AT_bit_size)
+            .and_then(|v| v.udata_value());
+        let at = match bits {
+            Some(bits) => data_bit_offset(m, little_endian, location, type_size, bits),
+            None => location,
+        };
+        let name = die_name(dwarf, unit, m).map(|n| match n.starts_with("_vptr") {
+            true => "_vptr".to_string(),
+            false => n,
+        });
         kids.push((
             m.tag(),
-            die_name(dwarf, unit, m),
-            member_location(m, unit.encoding()),
+            name,
+            at,
+            bits,
             vbase_slot(m, unit.encoding()),
-            ty,
+            canonical_type_name(&ty),
         ));
     }
     Some((size, kids))
@@ -7280,7 +7735,7 @@ fn path_name(path: &[ScopeStep]) -> Option<String> {
 /// An integer or character constant template argument (#757): its type when known
 /// (canonical, `short`, `unsigned long`, `char`, `wchar_t`, `bool`) and value. From the
 /// DWARF, the width and signedness of the type, the value read in them.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 struct Literal {
     ty: Option<String>,
     value: i128,
@@ -7704,18 +8159,6 @@ fn has_class_key<'a>(
             name_head(path) == name_head(key) && die_class_key(dwarf, unit, e.offset(), path) == key
         }
     }
-}
-
-/// A [`ClassShape`] with its member type names in [`canonical_type_name`] form, so the
-/// same class described by two compilers is one shape.
-fn canonical_shape(shape: ClassShape) -> ClassShape {
-    shape.map(|(size, kids)| {
-        let kids = kids
-            .into_iter()
-            .map(|(tag, name, at, slot, ty)| (tag, name, at, slot, canonical_type_name(&ty)))
-            .collect();
-        (size, kids)
-    })
 }
 
 /// Whether two spellings of a C++ type or member path name the same thing (#718): equal,
@@ -9413,6 +9856,7 @@ struct OpenDwarf {
     at: usize,
     file: Option<DwarfFileId>,
     type_units: Option<Arc<TypeUnitIndex>>,
+    type_names: Option<Arc<TypeNameIndex>>,
 }
 
 thread_local! {
@@ -9443,6 +9887,7 @@ impl OpenDwarf {
                 at: Self::address(dwarf),
                 file: file.cloned(),
                 type_units: None,
+                type_names: None,
             });
         });
         OpenDwarfGuard
@@ -9450,6 +9895,31 @@ impl OpenDwarf {
 
     /// The [`TypeUnitIndex`] of `dwarf` when a lookup over it is running on this thread,
     /// built on first use; `None` outside one.
+    /// The [`TypeNameIndex`] of `dwarf` when a lookup over a file of known identity is
+    /// running on this thread: the file's cached one, built on first use. `None` outside
+    /// one, or for bytes whose identity is unknown (a file changing while read), which
+    /// are walked instead.
+    fn type_names(dwarf: &gimli::Dwarf<Reader<'_>>) -> Option<Arc<TypeNameIndex>> {
+        let at = Self::address(dwarf);
+        let known = OPEN_DWARF.with_borrow(|open| {
+            let o = open.iter().rev().find(|o| o.at == at)?;
+            Some(match &o.type_names {
+                Some(index) => Ok(index.clone()),
+                None => Err(o.file.clone()),
+            })
+        })?;
+        let index = match known {
+            Ok(index) => return Some(index),
+            Err(file) => TYPE_NAME_INDEXES.get_or_build(&file?, || TypeNameIndex::build(dwarf)),
+        };
+        OPEN_DWARF.with_borrow_mut(|open| {
+            if let Some(o) = open.iter_mut().rev().find(|o| o.at == at) {
+                o.type_names = Some(index.clone());
+            }
+        });
+        Some(index)
+    }
+
     fn type_units(dwarf: &gimli::Dwarf<Reader<'_>>) -> Option<Arc<TypeUnitIndex>> {
         let at = Self::address(dwarf);
         let known = OPEN_DWARF.with_borrow(|open| {
