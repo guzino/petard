@@ -2587,11 +2587,12 @@ impl PetardApp {
             &self.review_feed,
         );
         if !review_actions.is_empty() {
-            let tree_hash = self
+            // What is on screen: approve signs its project, revision and fingerprint (#782).
+            let shown = self
                 .review_feed
                 .lock()
                 .ok()
-                .and_then(|g| g.projection.as_ref().map(|p| p.tree_hash.clone()))
+                .and_then(|g| g.projection.as_ref().map(review::feed::ShownTree::of))
                 .unwrap_or_default();
             for act in review_actions {
                 match act {
@@ -2723,7 +2724,7 @@ impl PetardApp {
                     other => {
                         self.review_view.dispatch_http_action(
                             other,
-                            tree_hash.clone(),
+                            shown.clone(),
                             &self.review_dirty,
                         );
                     }

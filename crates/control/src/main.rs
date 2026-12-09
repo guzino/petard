@@ -124,6 +124,8 @@ async fn main() -> Result<()> {
     let bus = Arc::new(app.events.clone());
     // Human-only routes check the desktop app's signature against this key (#778).
     let human_key = std::env::var(human_sig::PUBKEY_ENV).ok();
+    // The review view tells signed approvals from unsigned ones with the same key (#782).
+    app.review.set_human_key(human_key.as_deref());
     let host_routes = Arc::new(
         host_routes::HostRoutes::from_env(app.session.interrupt_gate())
             .with_human_key(human_key.as_deref()),

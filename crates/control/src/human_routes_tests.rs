@@ -363,6 +363,39 @@ async fn signed_post(addr: &str, target: &str, body: &str) -> (u16, Value) {
     send(addr, "POST", target, body, &with(&h)).await
 }
 
+/// What the app shows for `rev` (the working tree at 0) and signs on approve (#782).
+async fn shown(addr: &str, state: &Arc<Mutex<AppState>>, rev: u64) -> (String, String) {
+    // The edit was just made: rescan, as the touch that follows an edit makes control do.
+    state.lock().await.review.mark_dirty();
+    let target = if rev == 0 {
+        "/api/review".to_string()
+    } else {
+        format!("/api/review?rev={rev}")
+    };
+    let (code, view) = send(addr, "GET", &target, "", &[]).await;
+    assert_eq!(code, 200, "{view}");
+    let sha = view["tree_sha256"].as_str().unwrap_or("").to_string();
+    assert_eq!(sha.len(), 64, "{view}");
+    (view["project_id"].as_str().unwrap().to_string(), sha)
+}
+
+/// The approve body the app signs: project, revision and the fingerprint it showed.
+async fn approval_body(addr: &str, state: &Arc<Mutex<AppState>>, rev: u64, extra: Value) -> String {
+    let (project, sha) = shown(addr, state, rev).await;
+    human_sig::approval_body(&project, rev as u32, &sha, extra).to_string()
+}
+
+/// Commit's check (#782), run on what control's export really sends after an approval
+/// that went over HTTP: the stored signed request covers the exported tree.
+async fn commit_check(state: &Arc<Mutex<AppState>>, rev: u32) {
+    let mut app = state.lock().await;
+    let worktree = app.review.test_stamp().1.unwrap();
+    let export = app.review.export_files("p1", rev, &worktree).unwrap();
+    human_sig::Verifier::new(Some(&trusted()))
+        .verify_export(&export, "p1", rev)
+        .unwrap();
+}
+
 async fn propose(state: &Arc<Mutex<AppState>>, summary: &str) -> u64 {
     let mut app = state.lock().await;
     let ir = app.session.ir.clone();
@@ -386,7 +419,8 @@ async fn signed_decisions_reach_the_host_and_pass_its_check() {
     crate::surface::HOST_BASE_FOR_TEST.with(|b| *b.borrow_mut() = Some(host));
     let (addr, state, root) = surface_with_change().await;
 
-    let (code, reply) = signed_post(&addr, "/api/review/force-approve", r#"{"revision":0}"#).await;
+    let body = approval_body(&addr, &state, 0, Value::Null).await;
+    let (code, reply) = signed_post(&addr, "/api/review/force-approve", &body).await;
     assert_eq!(code, 200, "{reply}");
     assert_eq!(reply["revision"], 1);
     assert_eq!(reply["host_feedback"]["delivered"], true, "{reply}");
@@ -395,6 +429,7 @@ async fn signed_decisions_reach_the_host_and_pass_its_check() {
         (status, fb["revision"].as_u64(), fb["forced"].as_bool()),
         (200, Some(1), Some(true))
     );
+    commit_check(&state, 1).await;
 
     std::fs::write(root.join("src/a.c"), "int a = 2;\n").unwrap();
     let rev = propose(&state, "two").await;
@@ -407,12 +442,13 @@ async fn signed_decisions_reach_the_host_and_pass_its_check() {
 
     std::fs::write(root.join("src/a.c"), "int a = 3;\n").unwrap();
     let rev = propose(&state, "three").await;
-    let body = format!(r#"{{"revision":{rev},"note":"ok"}}"#);
+    let body = approval_body(&addr, &state, rev, serde_json::json!({ "note": "ok" })).await;
     let (code, reply) = signed_post(&addr, "/api/review/approve", &body).await;
     assert_eq!(code, 200, "{reply}");
     assert_eq!(reply["host_feedback"]["delivered"], true, "{reply}");
     let (status, fb) = seen.recv().await.unwrap();
     assert_eq!((status, fb["revision"].as_u64()), (200, Some(rev)));
+    commit_check(&state, rev as u32).await;
 
     // A force-approve must name the revision the person saw.
     let (code, reply) = signed_post(&addr, "/api/review/force-approve", r#"{"note":"x"}"#).await;
@@ -433,8 +469,9 @@ async fn a_refused_delivery_is_reported_as_not_delivered() {
         }
     });
     crate::surface::HOST_BASE_FOR_TEST.with(|b| *b.borrow_mut() = Some(base));
-    let (addr, _state, _root) = surface_with_change().await;
-    let (code, reply) = signed_post(&addr, "/api/review/force-approve", r#"{"revision":0}"#).await;
+    let (addr, state, _root) = surface_with_change().await;
+    let body = approval_body(&addr, &state, 0, Value::Null).await;
+    let (code, reply) = signed_post(&addr, "/api/review/force-approve", &body).await;
     assert_eq!(code, 200, "{reply}");
     assert_eq!(
         (

@@ -4500,7 +4500,7 @@ async fn handle_github_pr(
     body: &mut Value,
     raw: &mut [u8],
 ) -> (u16, Value) {
-    let (workspace, surface, api_base, session, installs) = {
+    let (workspace, surface, api_base, session, installs, human) = {
         let st = state.lock().await;
         (
             st.workspace.clone(),
@@ -4508,6 +4508,7 @@ async fn handle_github_pr(
             st.github_api_base.clone(),
             Arc::clone(&st.github_session),
             Arc::clone(&st.github_installs),
+            Arc::clone(&st.human),
         )
     };
     let meta = match project_store::find_project(&workspace, project_id) {
@@ -4542,6 +4543,7 @@ async fn handle_github_pr(
             installs,
             project_dir,
             kind,
+            human,
         },
         body,
         raw,

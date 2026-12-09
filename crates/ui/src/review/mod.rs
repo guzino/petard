@@ -639,18 +639,18 @@ impl ReviewViewState {
     pub fn dispatch_http_action(
         &mut self,
         action: ReviewAction,
-        tree_hash: String,
+        shown: feed::ShownTree,
         dirty: &Arc<AtomicBool>,
     ) {
         let inbox = Arc::clone(&self.pending_action_results);
         match action {
             ReviewAction::Approve { revision, note } => {
                 self.action_in_flight = true;
-                feed::post_approve_async(revision, tree_hash, note, Arc::clone(dirty), inbox);
+                feed::post_approve_async(revision, shown, note, Arc::clone(dirty), inbox);
             }
             ReviewAction::ForceApprove { revision } => {
                 self.action_in_flight = true;
-                feed::post_force_approve_async(revision, Arc::clone(dirty), inbox);
+                feed::post_force_approve_async(revision, shown, Arc::clone(dirty), inbox);
             }
             ReviewAction::DeleteLastRevision => {
                 self.action_in_flight = true;

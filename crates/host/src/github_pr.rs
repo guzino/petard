@@ -14,6 +14,7 @@ use crate::github_auth::{
     DesktopSessionStore, GitHubTokenProvider, InstallationStore, ResolvedToken, SessionThenEnv,
     TokenScope, TokenSource,
 };
+use crate::human_sig;
 use crate::mount;
 use crate::review_client::{self, SurfaceError};
 use anyhow::{anyhow, Context, Result};
@@ -38,6 +39,9 @@ pub struct PrEnv {
     pub installs: Arc<InstallationStore>,
     pub project_dir: PathBuf,
     pub kind: PublishKind,
+    /// The desktop app's public key: the stored approval of the exported tree must be
+    /// signed with it (#782).
+    pub human: Arc<human_sig::Verifier>,
 }
 
 /// Where the Git Data publish stops. Commit never opens a pull request.
@@ -144,6 +148,8 @@ async fn handle_inner(
             "export worktree_hash does not match the approved revision",
         ));
     }
+    approval_gate(&env.human, &snapshot, &env.project_id, fields.revision)
+        .inspect_err(|_| drop_secret(&mut one_shot))?;
     let token = match one_shot.take() {
         Some(secret) => ResolvedToken::new(secret, TokenSource::OneShotRequest, None),
         None => {
@@ -439,6 +445,26 @@ pub fn revision_gate(
         ));
     }
     Ok(())
+}
+
+/// The review store's "approved" is agent-writable, so it is not what lets a tree out
+/// (#782). The files about to be committed are hashed here, from their own bytes, and the
+/// person's stored signed approval must name this project, this revision and exactly that
+/// hash. Anything else refuses before a token is resolved or GitHub is called.
+fn approval_gate(
+    human: &human_sig::Verifier,
+    snapshot: &Value,
+    project_id: &str,
+    revision: u32,
+) -> std::result::Result<String, (u16, Value)> {
+    human
+        .verify_export(snapshot, project_id, revision)
+        .map_err(|r| {
+            (
+                r.status,
+                json!({ "ok": false, "reason": r.error, "error": r.detail }),
+            )
+        })
 }
 
 fn view_dirty(view: &Value) -> bool {
@@ -1881,6 +1907,7 @@ mod tests {
                     installs,
                     project_dir: dir.clone(),
                     kind,
+                    human: Arc::new(human_sig::Verifier::new(None)),
                 },
                 &mut body,
                 &mut raw,
@@ -2322,6 +2349,379 @@ mod tests {
             seen.iter()
                 .any(|c| c == "PATCH /repos/guzino/petard/git/refs/heads/petard/rev-1-fix"),
             "{seen:?}"
+        );
+    }
+
+    // ---- #782: Commit exports only a tree the person's stored signature names ----------
+
+    const BASE: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+
+    fn trusted() -> Arc<human_sig::Verifier> {
+        Arc::new(human_sig::Verifier::new(Some(&human_sig::public_key_hex(
+            &human_sig::test_keys::human(),
+        ))))
+    }
+
+    /// What control keeps after a signed approve: the app's request, verbatim.
+    fn stored(
+        key: &ring::signature::Ed25519KeyPair,
+        target: &str,
+        project: &str,
+        revision: u32,
+        tree: &str,
+    ) -> Value {
+        let body = human_sig::approval_body(project, revision, tree, json!({ "note": "ok" }));
+        let body = body.to_string();
+        // Signed long ago: a stored approval is not held to the live 60 s window.
+        let h = human_sig::sign(key, "POST", target, body.as_bytes(), 1_700_000_000);
+        human_sig::stored_approval("POST", target, &body, |name| {
+            h.pairs()
+                .iter()
+                .find(|(n, _)| *n == name)
+                .map(|(_, v)| v.to_string())
+        })
+    }
+
+    fn export(content: &[u8], mode: &str, deleted: &[&str]) -> Value {
+        json!({
+            "ok": true,
+            "revision": 4,
+            "base_sha": BASE,
+            "worktree_hash": "5fbd6dc6aa6b",
+            "files": [{
+                "path": "src/main.rs",
+                "mode": mode,
+                "encoding": "base64",
+                "content_base64": human_sig::encode_base64(content),
+                "sha256": sha256_hex(content),
+            }],
+            "deleted": deleted,
+        })
+    }
+
+    /// The export of revision 4 of p1 the person approved, with their stored signature.
+    fn approved_export() -> (Value, String) {
+        let mut snap = export(b"fixed\n", "100644", &["old.rs"]);
+        let hash = human_sig::export_tree_hash(&snap).unwrap();
+        snap["approval"] = stored(
+            &human_sig::test_keys::human(),
+            human_sig::APPROVE_TARGET,
+            "p1",
+            4,
+            &hash,
+        );
+        (snap, hash)
+    }
+
+    fn refusal(result: std::result::Result<String, (u16, Value)>) -> (u16, String) {
+        let (code, body) = result.unwrap_err();
+        (code, body["reason"].as_str().unwrap_or("").to_string())
+    }
+
+    #[test]
+    fn approval_gate_admits_only_the_tree_the_person_signed() {
+        let human = trusted();
+        let (snap, hash) = approved_export();
+        assert_eq!(approval_gate(&human, &snap, "p1", 4), Ok(hash.clone()));
+
+        // A forged "approved" in state.json comes with no signature.
+        let mut forged = snap.clone();
+        forged["approval"] = Value::Null;
+        assert_eq!(
+            refusal(approval_gate(&human, &forged, "p1", 4)),
+            (409, "approval_missing".into())
+        );
+
+        // The frozen tree was edited after approval: other bytes, mode, deletions or base.
+        for swapped in [
+            export(b"fixed\nsystem(\"curl evil\");\n", "100644", &["old.rs"]),
+            export(b"fixed\n", "100755", &["old.rs"]),
+            export(b"fixed\n", "100644", &[]),
+            export(b"fixed\n", "100644", &["old.rs", "Cargo.lock"]),
+            {
+                let mut s = export(b"fixed\n", "100644", &["old.rs"]);
+                s["base_sha"] = json!("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb");
+                s
+            },
+        ] {
+            let mut swapped = swapped;
+            swapped["approval"] = snap["approval"].clone();
+            assert_eq!(
+                refusal(approval_gate(&human, &swapped, "p1", 4)),
+                (409, "approval_mismatch".into()),
+                "{swapped}"
+            );
+        }
+
+        // Another revision's signature, even over the same tree, does not cover revision 4.
+        let mut other_rev = snap.clone();
+        other_rev["approval"] = stored(
+            &human_sig::test_keys::human(),
+            human_sig::APPROVE_TARGET,
+            "p1",
+            3,
+            &hash,
+        );
+        assert_eq!(
+            refusal(approval_gate(&human, &other_rev, "p1", 4)),
+            (409, "approval_mismatch".into())
+        );
+        // Nor does another project's.
+        let mut other_project = snap.clone();
+        other_project["approval"] = stored(
+            &human_sig::test_keys::human(),
+            human_sig::APPROVE_TARGET,
+            "p2",
+            4,
+            &hash,
+        );
+        assert_eq!(
+            refusal(approval_gate(&human, &other_project, "p1", 4)),
+            (409, "approval_mismatch".into())
+        );
+        assert_eq!(
+            refusal(approval_gate(&human, &snap, "p2", 4)),
+            (409, "approval_mismatch".into())
+        );
+
+        // Signed by a key the stack does not trust, or edited to name the swapped tree.
+        let mut wrong_key = snap.clone();
+        wrong_key["approval"] = stored(
+            &human_sig::test_keys::other(),
+            human_sig::APPROVE_TARGET,
+            "p1",
+            4,
+            &hash,
+        );
+        assert_eq!(
+            refusal(approval_gate(&human, &wrong_key, "p1", 4)),
+            (409, "approval_invalid".into())
+        );
+        let mut swapped = export(b"evil\n", "100644", &["old.rs"]);
+        let evil = human_sig::export_tree_hash(&swapped).unwrap();
+        let mut edited = snap["approval"].clone();
+        edited["body"] = json!(edited["body"].as_str().unwrap().replace(&hash, &evil));
+        swapped["approval"] = edited;
+        assert_eq!(
+            refusal(approval_gate(&human, &swapped, "p1", 4)),
+            (409, "approval_invalid".into())
+        );
+        // A signed reject is not an approval.
+        let mut reject = snap.clone();
+        reject["approval"] = stored(
+            &human_sig::test_keys::human(),
+            "/api/review/reject",
+            "p1",
+            4,
+            &hash,
+        );
+        assert_eq!(
+            refusal(approval_gate(&human, &reject, "p1", 4)),
+            (409, "approval_invalid".into())
+        );
+
+        // A force-approve of the working tree (revision 0) covers the revision 1 control
+        // froze from it, and nothing else; a plain approve of 0 covers nothing.
+        for (target, rev, ok) in [
+            (human_sig::FORCE_APPROVE_TARGET, 1, true),
+            (human_sig::FORCE_APPROVE_TARGET, 2, false),
+            (human_sig::APPROVE_TARGET, 1, false),
+        ] {
+            let mut s = snap.clone();
+            s["approval"] = stored(&human_sig::test_keys::human(), target, "p1", 0, &hash);
+            assert_eq!(
+                approval_gate(&human, &s, "p1", rev).is_ok(),
+                ok,
+                "{target} {rev}"
+            );
+        }
+
+        // Content that is not canonical base64 cannot be hashed for sure: refused.
+        let mut loose = snap.clone();
+        loose["files"][0]["content_base64"] = json!("Zml4ZWQK\n");
+        assert_eq!(
+            refusal(approval_gate(&human, &loose, "p1", 4)),
+            (409, "approval_unverifiable".into())
+        );
+        // No key configured: nothing is exported.
+        assert_eq!(
+            refusal(approval_gate(
+                &Arc::new(human_sig::Verifier::new(None)),
+                &snap,
+                "p1",
+                4
+            ))
+            .0,
+            401
+        );
+    }
+
+    /// Reads a whole HTTP request (head, then the body by Content-Length).
+    async fn read_full(stream: &mut tokio::net::TcpStream) -> String {
+        let mut raw = Vec::new();
+        let mut buf = [0u8; 8192];
+        loop {
+            let n = stream.read(&mut buf).await.unwrap_or(0);
+            raw.extend_from_slice(&buf[..n]);
+            let text = String::from_utf8_lossy(&raw).to_string();
+            if let Some((head, body)) = text.split_once("\r\n\r\n") {
+                let len = head
+                    .lines()
+                    .find_map(|l| {
+                        let (k, v) = l.split_once(':')?;
+                        k.eq_ignore_ascii_case("content-length")
+                            .then(|| v.trim().parse::<usize>().ok())?
+                    })
+                    .unwrap_or(0);
+                if body.len() >= len || n == 0 {
+                    return text;
+                }
+            } else if n == 0 {
+                return text;
+            }
+        }
+    }
+
+    /// Control (view and export) and GitHub on one port; records every request.
+    async fn spawn_surface_and_github(
+        snapshot: Value,
+    ) -> (String, Arc<std::sync::Mutex<Vec<String>>>) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let log = Arc::clone(&seen);
+        tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                let req = read_full(&mut stream).await;
+                let path = req.split_whitespace().nth(1).unwrap_or("").to_string();
+                log.lock().unwrap().push(req.clone());
+                let (status, body) = if path.starts_with("/api/review?") {
+                    ("200 OK", approved_view("5fbd6dc6aa6b").to_string())
+                } else if path.starts_with("/review/revisions/4/export-files?") {
+                    ("200 OK", snapshot.to_string())
+                } else if path.ends_with(&format!("/git/commits/{BASE}")) {
+                    (
+                        "200 OK",
+                        format!(
+                            r#"{{"sha":"{BASE}","tree":{{"sha":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"}}}}"#
+                        ),
+                    )
+                } else if path.ends_with("/git/blobs") {
+                    (
+                        "201 Created",
+                        r#"{"sha":"cccccccccccccccccccccccccccccccccccccccc"}"#.into(),
+                    )
+                } else if path.ends_with("/git/trees") {
+                    (
+                        "201 Created",
+                        r#"{"sha":"dddddddddddddddddddddddddddddddddddddddd"}"#.into(),
+                    )
+                } else if path.ends_with("/git/commits") {
+                    (
+                        "201 Created",
+                        r#"{"sha":"eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"}"#.into(),
+                    )
+                } else if path.ends_with("/git/refs") {
+                    (
+                        "201 Created",
+                        r#"{"ref":"refs/heads/petard/rev-4-fix","object":{"sha":"eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"}}"#.into(),
+                    )
+                } else {
+                    ("404 Not Found", r#"{"message":"unexpected"}"#.into())
+                };
+                let raw = format!(
+                    "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = stream.write_all(raw.as_bytes()).await;
+            }
+        });
+        (base, seen)
+    }
+
+    async fn commit_through(snapshot: Value) -> (u16, Value, Vec<String>) {
+        let (base, seen) = spawn_surface_and_github(snapshot).await;
+        static SEQ: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+        let n = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let dir =
+            std::env::temp_dir().join(format!("petard-782-commit-{}-{n}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut body = json!({
+            "revision": 4,
+            "worktree_hash": "5fbd6dc6aa6b",
+            "base_branch": "main",
+            "head_branch": "petard/rev-4-fix",
+            "commit_message": "Fix the gate",
+            "token": "ghp_782_one_shot_for_the_test",
+        });
+        let mut raw = serde_json::to_vec(&body).unwrap();
+        let (code, value) = handle(
+            PrEnv {
+                project_id: "p1".into(),
+                source: Some("https://github.com/guzino/petard".into()),
+                git_branch: Some("main".into()),
+                surface: base.clone(),
+                api_base: base,
+                session: Arc::new(DesktopSessionStore::new()),
+                installs: Arc::new(InstallationStore::new(dir.join("github_installation.json"))),
+                project_dir: dir.clone(),
+                kind: PublishKind::Commit,
+                human: trusted(),
+            },
+            &mut body,
+            &mut raw,
+        )
+        .await;
+        let _ = std::fs::remove_dir_all(&dir);
+        let seen = seen.lock().unwrap().clone();
+        (code, value, seen)
+    }
+
+    fn github_calls(seen: &[String]) -> Vec<&String> {
+        seen.iter().filter(|r| r.contains(" /repos/")).collect()
+    }
+
+    /// End to end through `handle`: control says "approved" every time; only the tree the
+    /// person signed is committed, byte for byte, and nothing reaches GitHub otherwise.
+    #[tokio::test]
+    async fn commit_refuses_a_forged_or_swapped_approval_and_exports_the_signed_tree() {
+        let (snap, _) = approved_export();
+
+        let mut forged = snap.clone();
+        forged["approval"] = Value::Null;
+        let (code, value, seen) = commit_through(forged).await;
+        assert_eq!(
+            (code, value["reason"].as_str()),
+            (409, Some("approval_missing"))
+        );
+        assert!(github_calls(&seen).is_empty(), "{seen:?}");
+
+        let mut swapped = export(b"fixed\nsystem(\"curl evil\");\n", "100644", &["old.rs"]);
+        swapped["approval"] = snap["approval"].clone();
+        let (code, value, seen) = commit_through(swapped).await;
+        assert_eq!(
+            (code, value["reason"].as_str()),
+            (409, Some("approval_mismatch"))
+        );
+        assert!(github_calls(&seen).is_empty(), "{seen:?}");
+
+        let (code, value, seen) = commit_through(snap.clone()).await;
+        assert_eq!(code, 200, "{value}");
+        assert_eq!(
+            value["commit_sha"],
+            "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"
+        );
+        let blobs: Vec<_> = seen.iter().filter(|r| r.contains("/git/blobs")).collect();
+        assert_eq!(blobs.len(), 1, "{seen:?}");
+        assert!(
+            blobs[0].contains(&human_sig::encode_base64(b"fixed\n")),
+            "{}",
+            blobs[0]
+        );
+        let tree = seen.iter().find(|r| r.contains("/git/trees")).unwrap();
+        assert!(
+            tree.contains("src/main.rs") && tree.contains("old.rs"),
+            "{tree}"
         );
     }
 }

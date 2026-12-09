@@ -253,6 +253,16 @@ pub struct RevisionBrief {
     /// Human decision note (approve note or reject reason); kept out of the constraint list.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub note: Option<String>,
+    /// Fingerprint of the change set Commit would export for this revision
+    /// (`human_sig::approval_tree_hash`), computed when it was frozen. The app signs it
+    /// when the person approves (#782).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tree_sha256: Option<String>,
+    /// For an approved revision in `GET /api/review`: whether a stored approval signed by
+    /// the desktop app's key covers it. Derived on every view, never trusted from disk;
+    /// `false` means Commit will refuse until the person approves it again.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub signed: Option<bool>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -264,6 +274,10 @@ pub struct ProjectionView {
     pub updated_at_unix_ms: u64,
     pub ir_version: u32,
     pub tree_hash: String,
+    /// Fingerprint of the change set shown (the revision's, or the working tree's at
+    /// revision 0) that the app signs on approve (#782).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub tree_sha256: String,
     pub working_tree_dirty: bool,
     pub changed_since_proposed: Vec<String>,
     pub scope: DiffScope,
@@ -418,6 +432,9 @@ struct RevisionRecord {
     memory_ops: Vec<MemOpRecord>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     resolution: Option<Resolution>,
+    /// See `RevisionBrief::tree_sha256`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    tree_sha256: Option<String>,
     ir_version: u32,
     #[serde(default)]
     ir_nodes: BTreeMap<String, u64>,
@@ -462,6 +479,9 @@ pub struct ReviewStore {
     live: Option<LiveTree>,
     dirty: bool,
     touch_gen: u64,
+    /// The desktop app's public key, to tell signed approvals from unsigned ones in the
+    /// view (#782). petard-host checks the same signature again before Commit.
+    human: crate::human_sig::Verifier,
 }
 
 impl ReviewStore {
@@ -485,7 +505,13 @@ impl ReviewStore {
             live: None,
             dirty: true,
             touch_gen: 0,
+            human: crate::human_sig::Verifier::new(None),
         }
+    }
+
+    /// `PETARD_HUMAN_PUBKEY`, read once at startup.
+    pub fn set_human_key(&mut self, pubkey_hex: Option<&str>) {
+        self.human = crate::human_sig::Verifier::new(pubkey_hex);
     }
 
     /// Clears the active review session and removes `/review/projects/active.json`.
@@ -945,11 +971,15 @@ impl ReviewStore {
             evidence_ops,
             memory_ops: persisted_mem_ops,
             resolution: None,
+            tree_sha256: None,
             ir_version: ir.version,
             ir_nodes: ir_node_map(ir),
             stats,
         };
         apply_propose_args(&mut rec, args);
+        // The fingerprint the person will sign: read back from the frozen tree itself.
+        session.revs.insert(n, rec.clone());
+        rec.tree_sha256 = change_set_hash(session, TreeRef::Rev(n), &live.manifest);
         if !rec.memory_ops.is_empty() {
             write_json(&dir.join("memory_ops.json"), &rec.memory_ops)?;
         }
@@ -965,6 +995,8 @@ impl ReviewStore {
             additions: stats.additions,
             deletions: stats.deletions,
             note: None,
+            tree_sha256: rec.tree_sha256.clone(),
+            signed: None,
         });
         write_json(&session.dir.join("state.json"), &session.state)?;
         let out = propose_summary(session, &rec, false);
@@ -1073,6 +1105,21 @@ impl ReviewStore {
             _ => &session.state.baseline_ir,
         };
         let updated_at_unix_ms = record.map(|r| r.at_ms).unwrap_or(live.changed_at_ms);
+        let tree_sha256 = record
+            .and_then(|r| r.tree_sha256.clone())
+            .or_else(|| change_set_hash(session, target, &live.manifest))
+            .unwrap_or_default();
+        let mut history = session.state.history.clone();
+        for h in &mut history {
+            // Derived here, never read back from `state.json` (#782).
+            h.signed = None;
+            if h.status == ProjectionStatus::Approved {
+                h.signed = Some(self.approval_signed(h.rev));
+            }
+            if h.tree_sha256.is_none() {
+                h.tree_sha256 = session.revs.get(&h.rev).and_then(|r| r.tree_sha256.clone());
+            }
+        }
         Ok(Some(ProjectionView {
             project_id: session.state.project_id.clone(),
             revision,
@@ -1082,6 +1129,7 @@ impl ReviewStore {
             // A stored revision reports the IR version it was projected at, not the live one.
             ir_version: record.map(|r| r.ir_version).unwrap_or(ir.version),
             tree_hash,
+            tree_sha256,
             working_tree_dirty,
             changed_since_proposed,
             scope: q.scope,
@@ -1096,15 +1144,27 @@ impl ReviewStore {
             tests,
             snapshots: snapshots(),
             constraints: constraint_items(ir, Some(project_id)),
-            history: session.state.history.clone(),
+            history,
         }))
     }
 
     /// `POST /api/review/approve`: only the latest proposed revision whose frozen tree still
     /// matches the working tree. Returns the host feedback payload.
-    pub fn approve(&mut self, revision: u32, note: Option<&str>) -> ReviewResult<Value> {
+    ///
+    /// `approval` is the person's signed request (`human_sig::stored_approval`); its body
+    /// must name this project and the fingerprint of the revision as it is now, and it is
+    /// kept with the revision as the proof Commit checks (#782). An approved revision with
+    /// no valid stored approval (approved before approvals were signed) can be approved
+    /// again with one.
+    pub fn approve(
+        &mut self,
+        revision: u32,
+        note: Option<&str>,
+        approval: Option<&Value>,
+    ) -> ReviewResult<Value> {
         self.require_session()?;
         self.refresh_live(true)?;
+        let reapprove = approval.is_some() && !self.approval_signed(revision);
         let live = self.live.as_ref().expect("refreshed");
         let session = self.session.as_mut().expect("session");
         let latest = session.state.latest_rev;
@@ -1120,13 +1180,18 @@ impl ReviewStore {
             return Err(stale(changed_paths(&rec.manifest, &live.manifest)));
         }
         let current = history_status(&session.state.history, latest);
-        if current != ProjectionStatus::Proposed {
+        if current != ProjectionStatus::Proposed
+            && !(reapprove && current == ProjectionStatus::Approved)
+        {
             return Err(not_proposed(latest, current));
         }
         if rec.tree_hash != live.tree_hash {
             return Err(stale(changed_paths(&rec.manifest, &live.manifest)));
         }
-        self.finish_approve(revision, note, false, &[])
+        if let Some(approval) = approval {
+            check_signed_tree(session, approval, TreeRef::Rev(latest), &live.manifest)?;
+        }
+        self.finish_approve(revision, note, false, &[], approval)
     }
 
     /// Human override of the project and approve gates.
@@ -1135,11 +1200,16 @@ impl ReviewStore {
     /// and a live tree with no revision yet when evidence is empty or a Test
     /// failed. Still refuses `empty_diff`, `not_proposed`, `no_session`, and a
     /// revision that is not the latest.
+    ///
+    /// `approval` as for [`Self::approve`]. At revision 0 its fingerprint must be the
+    /// working tree's: checked before the tree is frozen, and again on the frozen
+    /// revision 1, which stays proposed if the two differ.
     pub fn force_approve(
         &mut self,
         ir: &IrGraph,
         revision: Option<u32>,
         note: Option<&str>,
+        approval: Option<&Value>,
     ) -> ReviewResult<Value> {
         self.require_session()?;
         self.refresh_live(true)?;
@@ -1153,13 +1223,21 @@ impl ReviewStore {
                     "changed_files": [],
                 })));
             }
-            return self.force_approve_live(ir, note);
+            if let Some(approval) = approval {
+                let live = self.live.as_ref().expect("refreshed");
+                let session = self.session.as_ref().expect("session");
+                check_signed_tree(session, approval, TreeRef::Live, &live.manifest)?;
+            }
+            return self.force_approve_live(ir, note, approval);
         }
+        let reapprove = approval.is_some() && !self.approval_signed(latest);
         let current = history_status(
             &self.session.as_ref().expect("session").state.history,
             latest,
         );
-        if current != ProjectionStatus::Proposed {
+        if current != ProjectionStatus::Proposed
+            && !(reapprove && current == ProjectionStatus::Approved)
+        {
             return Err(not_proposed(latest, current));
         }
         if revision.is_some_and(|asked| asked != latest) {
@@ -1186,12 +1264,22 @@ impl ReviewStore {
             .expect("latest rev")
             .tree_hash
             .clone();
+        if let Some(approval) = approval {
+            let live = self.live.as_ref().expect("refreshed");
+            let session = self.session.as_ref().expect("session");
+            check_signed_tree(session, approval, TreeRef::Rev(latest), &live.manifest)?;
+        }
         let overrides: &[&str] = if frozen != live_hash { &["stale"] } else { &[] };
-        self.finish_approve(latest, note, true, overrides)
+        self.finish_approve(latest, note, true, overrides, approval)
     }
 
     /// Freeze the live tree and approve it, skipping evidence and failing-test checks.
-    fn force_approve_live(&mut self, ir: &IrGraph, note: Option<&str>) -> ReviewResult<Value> {
+    fn force_approve_live(
+        &mut self,
+        ir: &IrGraph,
+        note: Option<&str>,
+        approval: Option<&Value>,
+    ) -> ReviewResult<Value> {
         let live_hash = self.live.as_ref().expect("refreshed").tree_hash.clone();
         let project_id = self
             .session
@@ -1211,11 +1299,33 @@ impl ReviewStore {
         };
         let created = self.propose_inner(ir, &[], &args, None, true)?;
         let rev = created["revision"].as_u64().unwrap_or(0) as u32;
+        if let Some(approval) = approval {
+            // The tree may have moved between the check above and the freeze: the frozen
+            // revision must be exactly what was shown, else it stays proposed for review.
+            let live = self.live.as_ref().expect("refreshed");
+            let session = self.session.as_ref().expect("session");
+            check_signed_tree(session, approval, TreeRef::Rev(rev), &live.manifest)?;
+        }
         let mut overrides = vec!["empty_evidence"];
         if !failing.is_empty() {
             overrides.push("failing_tests");
         }
-        self.finish_approve(rev, note, true, &overrides)
+        self.finish_approve(rev, note, true, &overrides, approval)
+    }
+
+    /// Whether revision `n` has a stored approval signed by the desktop app's key that
+    /// names this project, `n` and the fingerprint recorded when `n` was frozen.
+    fn approval_signed(&self, n: u32) -> bool {
+        let Some(session) = self.session.as_ref() else {
+            return false;
+        };
+        let Some(hash) = session.revs.get(&n).and_then(|r| r.tree_sha256.as_deref()) else {
+            return false;
+        };
+        let stored = read_approval(&session.dir, n);
+        self.human
+            .verify_stored_approval(&stored, &session.state.project_id, n, hash)
+            .is_ok()
     }
 
     fn finish_approve(
@@ -1224,8 +1334,15 @@ impl ReviewStore {
         note: Option<&str>,
         forced: bool,
         overrides: &[&str],
+        approval: Option<&Value>,
     ) -> ReviewResult<Value> {
         let session = self.session.as_mut().expect("session");
+        if let Some(approval) = approval {
+            write_json(
+                &rev_dir(&session.dir, revision).join(APPROVAL_FILE),
+                approval,
+            )?;
+        }
         let note = clean_note(note);
         set_history(
             &mut session.state.history,
@@ -1353,6 +1470,8 @@ impl ReviewStore {
                 "sha256": sha256_hex(&bytes),
             }));
         }
+        // petard-host checks this signature against the files above before it commits.
+        let approval = read_approval(&session.dir, revision);
         Ok(json!({
             "ok": true,
             "revision": revision,
@@ -1360,6 +1479,7 @@ impl ReviewStore {
             "worktree_hash": frozen,
             "files": files,
             "deleted": deleted,
+            "approval": approval,
         }))
     }
 
@@ -1678,6 +1798,92 @@ fn restore_ir_artifacts(review_root: &Path, session_dir: &Path, latest: u32) -> 
                 }
             }
         }
+    }
+    Ok(())
+}
+
+/// The person's signed approval of a revision, kept verbatim next to `rev.json` (#782).
+const APPROVAL_FILE: &str = "approval.json";
+
+/// The stored approval of revision `n`, or `null`. Only its signature makes it count.
+fn read_approval(session_dir: &Path, n: u32) -> Value {
+    fs::read_to_string(rev_dir(session_dir, n).join(APPROVAL_FILE))
+        .ok()
+        .and_then(|raw| serde_json::from_str(&raw).ok())
+        .unwrap_or(Value::Null)
+}
+
+/// `human_sig::approval_tree_hash` of the change set `export_files` sends for tree `t`:
+/// the base commit, each path changed from the baseline with its mode and the SHA-256 of
+/// its bytes (or a deletion), and the safe symlinks export adds. `None` when a file
+/// cannot be read.
+fn change_set_hash(session: &Session, t: TreeRef, live: &Manifest) -> Option<String> {
+    use crate::human_sig::ChangeEntry;
+    let manifest = manifest_of(session, t, live);
+    let mut entries = Vec::new();
+    for path in changed_paths(&session.baseline, manifest) {
+        let file = match manifest.get(&path) {
+            Some(entry) => {
+                let bytes = read_tree_file(session, t, &path)?;
+                let mode = if entry.exec { "100755" } else { "100644" };
+                Some((mode.to_string(), sha256_hex(&bytes)))
+            }
+            None => None,
+        };
+        entries.push(ChangeEntry { path, file });
+    }
+    for link in safe_symlinks(&session.state.root) {
+        if session.baseline.contains_key(&link.rel) || manifest.contains_key(&link.rel) {
+            continue;
+        }
+        entries.push(ChangeEntry {
+            path: link.rel,
+            file: Some(("120000".to_string(), sha256_hex(link.target.as_bytes()))),
+        });
+    }
+    let base = session.state.git_head.as_deref().unwrap_or("");
+    crate::human_sig::approval_tree_hash(base, &entries).ok()
+}
+
+/// The signed approval must name this project and the fingerprint of tree `t` as it is
+/// now (and, for a stored revision, as it was frozen): what the person saw is what gets
+/// approved.
+fn check_signed_tree(
+    session: &Session,
+    approval: &Value,
+    t: TreeRef,
+    live: &Manifest,
+) -> ReviewResult<()> {
+    let body: Value = approval["body"]
+        .as_str()
+        .and_then(|b| serde_json::from_str(b).ok())
+        .unwrap_or(Value::Null);
+    let project_id = session.state.project_id.as_str();
+    if body["project_id"].as_str() != Some(project_id) {
+        return Err(ReviewError::conflict(json!({
+            "reason": "wrong_project",
+            "error": format!("the approval names project {}, not {project_id}", body["project_id"]),
+        })));
+    }
+    let Some(signed) = body["tree_sha256"].as_str().filter(|s| !s.is_empty()) else {
+        return Err(ReviewError::bad_request(
+            "tree_sha256 is required: the app signs the fingerprint of the tree it shows",
+        ));
+    };
+    let now = change_set_hash(session, t, live);
+    let frozen = match t {
+        TreeRef::Rev(n) => session.revs.get(&n).and_then(|r| r.tree_sha256.clone()),
+        _ => None,
+    };
+    let moved = frozen.is_some() && frozen != now;
+    if now.as_deref() != Some(signed) || moved {
+        return Err(ReviewError::conflict(json!({
+            "reason": "tree_changed",
+            "error": "the tree is not the one shown when you approved; review it again",
+            "tree_sha256": now,
+            "frozen_tree_sha256": frozen,
+            "signed_tree_sha256": signed,
+        })));
     }
     Ok(())
 }
@@ -2798,6 +3004,7 @@ fn empty_view(ir: &IrGraph, snapshots: Vec<SnapshotMeta>, scope: DiffScope) -> P
         updated_at_unix_ms: 0,
         ir_version: ir.version,
         tree_hash: String::new(),
+        tree_sha256: String::new(),
         working_tree_dirty: false,
         changed_since_proposed: Vec::new(),
         scope,
@@ -3014,7 +3221,7 @@ mod tests {
         let ir = IrGraph::new();
         let mut store = env.store();
         store.register_session("p1", &env.root, None, &ir).unwrap();
-        let err = store.force_approve(&ir, None, None).unwrap_err();
+        let err = store.force_approve(&ir, None, None, None).unwrap_err();
         assert_eq!((err.status, reason(&err)), (409, "empty_diff"));
         assert_eq!(store.latest_rev(), 0);
 
@@ -3031,14 +3238,14 @@ mod tests {
         let err = store.propose(&ir, &[], &blank).unwrap_err();
         assert_eq!(reason(&err), "empty_evidence");
         let ok = store
-            .force_approve(&ir, None, Some("looked at it"))
+            .force_approve(&ir, None, Some("looked at it"), None)
             .unwrap();
         assert_eq!(ok["decision"], "approve");
         assert_eq!(ok["forced"], true);
         assert_eq!(ok["overrides"], json!(["empty_evidence"]));
         assert_eq!(ok["revision"], 1);
         assert_eq!(store.latest_rev(), 1);
-        let again = store.force_approve(&ir, None, None).unwrap_err();
+        let again = store.force_approve(&ir, None, None, None).unwrap_err();
         assert_eq!(reason(&again), "not_proposed");
 
         let env = Env::new("review-force-failing");
@@ -3062,7 +3269,7 @@ mod tests {
             .propose(&ir, &[], &cited("claimed fix", &[&id]))
             .unwrap_err();
         assert_eq!(reason(&err), "failing_tests");
-        let ok = store.force_approve(&ir, None, None).unwrap();
+        let ok = store.force_approve(&ir, None, None, None).unwrap();
         assert_eq!(ok["overrides"], json!(["empty_evidence", "failing_tests"]));
         assert_eq!(store.latest_rev(), 1);
         let view = store.view(&ir, vec![], ViewQuery::default()).unwrap();
@@ -3076,15 +3283,15 @@ mod tests {
         env.write("src/a.c", &c_source("<"));
         store.propose(&ir, &[], &args("fix bound")).unwrap();
         env.write("src/a.c", &c_source("!="));
-        let err = store.approve(1, None).unwrap_err();
+        let err = store.approve(1, None, None).unwrap_err();
         assert_eq!(reason(&err), "stale");
-        let wrong = store.force_approve(&ir, Some(9), None).unwrap_err();
+        let wrong = store.force_approve(&ir, Some(9), None, None).unwrap_err();
         assert_eq!(
             (reason(&wrong), wrong.body["current_rev"].as_u64()),
             ("stale", Some(1))
         );
         let ok = store
-            .force_approve(&ir, Some(1), Some("frozen tree"))
+            .force_approve(&ir, Some(1), Some("frozen tree"), None)
             .unwrap();
         assert_eq!(ok["forced"], true);
         assert_eq!(ok["overrides"], json!(["stale"]));
@@ -3092,7 +3299,10 @@ mod tests {
         let view = store.view(&ir, vec![], ViewQuery::default()).unwrap();
         assert_eq!(view.status, ProjectionStatus::Approved);
         assert!(view.working_tree_dirty);
-        assert_eq!(reason(&store.approve(1, None).unwrap_err()), "not_proposed");
+        assert_eq!(
+            reason(&store.approve(1, None, None).unwrap_err()),
+            "not_proposed"
+        );
     }
 
     #[test]
@@ -3104,7 +3314,7 @@ mod tests {
         store.register_session("p1", &env.root, None, &ir).unwrap();
         env.write("src/a.c", &c_source("<"));
         store.propose(&ir, &[], &args("first")).unwrap();
-        store.approve(1, None).unwrap();
+        store.approve(1, None, None).unwrap();
         // Same tree: approved revisions are not reused, so rev 2 shares rev 1's tree hash.
         store.propose(&ir, &[], &args("second")).unwrap();
         assert_eq!(store.status(), ProjectionStatus::Proposed);
@@ -3613,7 +3823,7 @@ mod tests {
         assert_eq!(view.provenance.summary, "fix loop bound");
 
         env.write("src/a.c", &c_source("!="));
-        let err = store.approve(1, None).unwrap_err();
+        let err = store.approve(1, None, None).unwrap_err();
         assert_eq!(err.status, 409);
         assert_eq!(
             err.body,
@@ -3627,14 +3837,17 @@ mod tests {
         env.write("src/a.c", &c_source("<"));
         env.write("src/guard.c", "int guard(void) { return 0; }\n");
         store.propose(&ir, &[], &args("add guard")).unwrap();
-        let old = store.approve(1, None).unwrap_err();
+        let old = store.approve(1, None, None).unwrap_err();
         assert_eq!(
             (old.status, old.body["current_rev"].as_u64()),
             (409, Some(2))
         );
-        let ok = store.approve(2, Some("looks right")).unwrap();
+        let ok = store.approve(2, Some("looks right"), None).unwrap();
         assert_eq!(ok["decision"], "approve");
-        assert_eq!(reason(&store.approve(2, None).unwrap_err()), "not_proposed");
+        assert_eq!(
+            reason(&store.approve(2, None, None).unwrap_err()),
+            "not_proposed"
+        );
 
         let delta = store
             .view(
@@ -3722,7 +3935,10 @@ mod tests {
         let view = store.view(&ir, vec![], ViewQuery::default()).unwrap();
         assert_eq!(view.status, ProjectionStatus::NeedsRevision);
         assert_eq!(view.history[0].note.as_deref(), Some("Add NULL guard"));
-        assert_eq!(reason(&store.approve(1, None).unwrap_err()), "not_proposed");
+        assert_eq!(
+            reason(&store.approve(1, None, None).unwrap_err()),
+            "not_proposed"
+        );
 
         env.write("src/a.c", &c_source("!="));
         store.touch("src/a.c", None).unwrap();
@@ -4109,7 +4325,7 @@ mod tests {
 
         env.write("src/a.c", &format!("// v2\n{}", c_source("<")));
         store.propose(&ir, &[], &args("rev 2")).unwrap();
-        let app = store.approve(2, Some("lgtm")).unwrap();
+        let app = store.approve(2, Some("lgtm"), None).unwrap();
         assert_eq!(app["project_id"], "proj-x");
     }
 
@@ -4154,7 +4370,7 @@ mod tests {
         let proposed = store.export_files("p1", 1, &hash).unwrap_err();
         assert_eq!(reason(&proposed), "not_approved");
 
-        store.approve(1, None).unwrap();
+        store.approve(1, None, None).unwrap();
         env.write("src/a.c", &c_source("!="));
         let drifted = store.export_files("p1", 1, &hash).unwrap_err();
         assert_eq!(reason(&drifted), "tree_mismatch");
@@ -4194,7 +4410,7 @@ mod tests {
         store.register_session("p1", &env.root, None, &ir).unwrap();
         env.write("src/a.c", &c_source("<"));
         store.propose(&ir, &[], &args("export me")).unwrap();
-        store.approve(1, None).unwrap();
+        store.approve(1, None, None).unwrap();
         let hash = store.test_stamp().1.unwrap();
         symlink("/etc/passwd", env.root.join("src/leak")).unwrap();
         let err = store.export_files("p1", 1, &hash).unwrap_err();
@@ -4228,7 +4444,7 @@ mod tests {
         store
             .propose(&ir, &[], &args("edit nested review"))
             .unwrap();
-        store.approve(1, None).unwrap();
+        store.approve(1, None, None).unwrap();
         let hash = store.test_stamp().1.unwrap();
 
         let exported = store.export_files("p1", 1, &hash).unwrap();
@@ -4248,5 +4464,305 @@ mod tests {
         let s: ProjectionStatus = serde_json::from_str("\"exported\"").unwrap();
         assert_eq!(s, ProjectionStatus::Approved);
         assert_eq!(serde_json::to_string(&s).unwrap(), "\"approved\"");
+    }
+
+    // ---- #782: approvals are signed; Commit's check runs on what export really sends ----
+
+    use crate::human_sig::{self, test_keys, Verifier, APPROVE_TARGET, FORCE_APPROVE_TARGET};
+
+    /// petard-host's verifier, with the key the app signs with.
+    fn host() -> Verifier {
+        Verifier::new(Some(&human_sig::public_key_hex(&test_keys::human())))
+    }
+
+    impl Env {
+        /// A store that knows the app's key, as `main` sets it up.
+        fn signed_store(&self) -> ReviewStore {
+            let mut store = self.store();
+            store.set_human_key(Some(&human_sig::public_key_hex(&test_keys::human())));
+            store
+        }
+
+        fn rev_file(&self, rev: u32, name: &str) -> PathBuf {
+            self.review
+                .join("projects/p1/revs")
+                .join(format!("rev-{rev}"))
+                .join(name)
+        }
+
+        /// What a shell of the agent's uid can do: mark `rev` approved in `state.json`.
+        fn forge_approved(&self, rev: u32) {
+            let path = self.review.join("projects/p1/state.json");
+            let mut state: Value =
+                serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+            state["status"] = json!("approved");
+            for h in state["history"].as_array_mut().unwrap() {
+                if h["rev"] == rev {
+                    h["status"] = json!("approved");
+                }
+            }
+            fs::write(&path, state.to_string()).unwrap();
+        }
+
+        /// A fresh store loading the session from disk, as after a restart or re-open.
+        fn reload(&self) -> ReviewStore {
+            let mut store = self.signed_store();
+            store
+                .register_session("p1", &self.root, Some(BASE_SHA), &IrGraph::new())
+                .unwrap();
+            store
+        }
+    }
+
+    const BASE_SHA: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+
+    /// The app's signed approve (or force-approve) request, as surface.rs stores it.
+    fn signed(
+        key: &ring::signature::Ed25519KeyPair,
+        target: &str,
+        project: &str,
+        rev: u32,
+        tree: &str,
+    ) -> Value {
+        let body = human_sig::approval_body(project, rev, tree, Value::Null).to_string();
+        let h = human_sig::sign(key, "POST", target, body.as_bytes(), human_sig::now_secs());
+        human_sig::stored_approval("POST", target, &body, |name| {
+            h.pairs()
+                .iter()
+                .find(|(n, _)| *n == name)
+                .map(|(_, v)| v.to_string())
+        })
+    }
+
+    fn approval_of(project: &str, rev: u32, tree: &str) -> Value {
+        signed(&test_keys::human(), APPROVE_TARGET, project, rev, tree)
+    }
+
+    /// The fingerprint `GET /api/review` shows for `rev` (the working tree at 0).
+    fn shown(store: &mut ReviewStore, rev: u32) -> String {
+        let q = ViewQuery {
+            rev: (rev > 0).then_some(rev),
+            ..ViewQuery::default()
+        };
+        // Freshly scanned, as the app sees it after the edit (a touch marks it dirty).
+        store.mark_dirty();
+        let view = store.view(&IrGraph::new(), Vec::new(), q).unwrap();
+        assert_eq!(view.tree_sha256.len(), 64, "{}", view.tree_sha256);
+        view.tree_sha256
+    }
+
+    fn signed_flag(store: &mut ReviewStore, rev: u32) -> Option<bool> {
+        let view = store
+            .view(&IrGraph::new(), Vec::new(), ViewQuery::default())
+            .unwrap();
+        view.history.iter().find(|h| h.rev == rev).unwrap().signed
+    }
+
+    /// Commit's input and check: control's export, then petard-host's verification.
+    fn commit_check(store: &mut ReviewStore, rev: u32) -> Result<Value, String> {
+        let worktree = store.test_stamp().1.unwrap();
+        let export = store.export_files("p1", rev, &worktree).unwrap();
+        host()
+            .verify_export(&export, "p1", rev)
+            .map(|_| export)
+            .map_err(|r| r.error.to_string())
+    }
+
+    fn proposed(name: &str) -> (Env, ReviewStore) {
+        let env = Env::new(name);
+        env.write("src/a.c", &c_source("<="));
+        env.write("src/gone.c", "int gone;\n");
+        let mut store = env.signed_store();
+        store
+            .register_session("p1", &env.root, Some(BASE_SHA), &IrGraph::new())
+            .unwrap();
+        env.write("src/a.c", &c_source("<"));
+        fs::remove_file(env.root.join("src/gone.c")).unwrap();
+        store
+            .propose(&IrGraph::new(), &[], &args("fix bound"))
+            .unwrap();
+        (env, store)
+    }
+
+    #[test]
+    fn a_forged_approved_state_json_is_not_committable() {
+        let (env, mut store) = proposed("review-782-forged-state");
+        assert_eq!(
+            reason(&store.export_files("p1", 1, "x").unwrap_err()),
+            "not_approved"
+        );
+        env.forge_approved(1);
+        let mut store = env.reload();
+        // The store believes it, as before #782 ...
+        let view = store
+            .view(&IrGraph::new(), Vec::new(), ViewQuery::default())
+            .unwrap();
+        assert_eq!(view.status, ProjectionStatus::Approved);
+        // ... but nothing signed it: the view says so and Commit refuses.
+        assert_eq!(signed_flag(&mut store, 1), Some(false));
+        assert_eq!(commit_check(&mut store, 1).unwrap_err(), "approval_missing");
+    }
+
+    #[test]
+    fn a_signed_approval_exports_exactly_the_approved_tree() {
+        let (env, mut store) = proposed("review-782-valid");
+        let tree = shown(&mut store, 1);
+        store
+            .approve(1, None, Some(&approval_of("p1", 1, &tree)))
+            .unwrap();
+        assert!(env.rev_file(1, APPROVAL_FILE).is_file());
+        assert_eq!(signed_flag(&mut store, 1), Some(true));
+        let export = commit_check(&mut store, 1).unwrap();
+        assert_eq!(human_sig::export_tree_hash(&export).unwrap(), tree);
+        let files = export["files"].as_array().unwrap();
+        assert_eq!(files.len(), 1, "{export}");
+        assert_eq!(files[0]["path"], "src/a.c");
+        assert_eq!(
+            files[0]["content_base64"],
+            base64_encode(c_source("<").as_bytes())
+        );
+        assert_eq!(export["deleted"], json!(["src/gone.c"]));
+        // It survives a reload: the proof is the stored signature, not process memory.
+        let mut again = env.reload();
+        assert_eq!(signed_flag(&mut again, 1), Some(true));
+        assert!(commit_check(&mut again, 1).is_ok());
+    }
+
+    #[test]
+    fn a_frozen_tree_swapped_after_approval_is_refused() {
+        let (env, mut store) = proposed("review-782-swap");
+        let tree = shown(&mut store, 1);
+        store
+            .approve(1, None, Some(&approval_of("p1", 1, &tree)))
+            .unwrap();
+        // The agent's shell rewrites the frozen file; rev.json and the live tree stay put,
+        // so the old checks (status, tree hash, live match) all still pass.
+        fs::write(env.rev_file(1, "tree/src/a.c"), "int pwned;\n").unwrap();
+        let mut store = env.reload();
+        assert_eq!(
+            commit_check(&mut store, 1).unwrap_err(),
+            "approval_mismatch"
+        );
+    }
+
+    #[test]
+    fn a_frozen_tree_changed_before_approval_cannot_be_approved() {
+        let (env, mut store) = proposed("review-782-swap-before");
+        let tree = shown(&mut store, 1);
+        fs::write(env.rev_file(1, "tree/src/a.c"), "int pwned;\n").unwrap();
+        let err = store
+            .approve(1, None, Some(&approval_of("p1", 1, &tree)))
+            .unwrap_err();
+        assert_eq!((err.status, reason(&err)), (409, "tree_changed"));
+        assert!(!env.rev_file(1, APPROVAL_FILE).exists());
+    }
+
+    #[test]
+    fn another_revisions_signature_is_refused() {
+        let (env, mut store) = proposed("review-782-other-rev");
+        let tree = shown(&mut store, 1);
+        store
+            .approve(1, None, Some(&approval_of("p1", 1, &tree)))
+            .unwrap();
+        env.write("src/a.c", &c_source("<").replace("total", "sum"));
+        store.propose(&IrGraph::new(), &[], &args("rev 2")).unwrap();
+        // Revision 2 marked approved, with revision 1's genuine signature next to it.
+        fs::copy(
+            env.rev_file(1, APPROVAL_FILE),
+            env.rev_file(2, APPROVAL_FILE),
+        )
+        .unwrap();
+        env.forge_approved(2);
+        let mut store = env.reload();
+        assert_eq!(signed_flag(&mut store, 2), Some(false));
+        assert_eq!(
+            commit_check(&mut store, 2).unwrap_err(),
+            "approval_mismatch"
+        );
+        // Re-signing revision 1's body for revision 2 needs the key: one made with any
+        // other key is not the person's.
+        let tree2 = shown(&mut store, 2);
+        let forged = signed(&test_keys::other(), APPROVE_TARGET, "p1", 2, &tree2);
+        write_json(&env.rev_file(2, APPROVAL_FILE), &forged).unwrap();
+        assert_eq!(commit_check(&mut store, 2).unwrap_err(), "approval_invalid");
+    }
+
+    #[test]
+    fn another_projects_signature_is_refused() {
+        let (env, mut store) = proposed("review-782-other-project");
+        let tree = shown(&mut store, 1);
+        let err = store
+            .approve(1, None, Some(&approval_of("p2", 1, &tree)))
+            .unwrap_err();
+        assert_eq!((err.status, reason(&err)), (409, "wrong_project"));
+        // A genuine approval of the same tree in project p2, planted in p1's store.
+        write_json(
+            &env.rev_file(1, APPROVAL_FILE),
+            &approval_of("p2", 1, &tree),
+        )
+        .unwrap();
+        env.forge_approved(1);
+        let mut store = env.reload();
+        assert_eq!(
+            commit_check(&mut store, 1).unwrap_err(),
+            "approval_mismatch"
+        );
+    }
+
+    #[test]
+    fn force_approve_of_the_working_tree_binds_what_was_shown_to_revision_1() {
+        let env = Env::new("review-782-force-live");
+        env.write("src/a.c", &c_source("<="));
+        let ir = IrGraph::new();
+        let mut store = env.signed_store();
+        store
+            .register_session("p1", &env.root, Some(BASE_SHA), &ir)
+            .unwrap();
+        env.write("src/a.c", &c_source("<"));
+        let tree = shown(&mut store, 0);
+        let force = |tree: &str| signed(&test_keys::human(), FORCE_APPROVE_TARGET, "p1", 0, tree);
+
+        // The working tree moved after the person looked: nothing is frozen or approved.
+        env.write("src/a.c", &c_source("!="));
+        let err = store
+            .force_approve(&ir, Some(0), None, Some(&force(&tree)))
+            .unwrap_err();
+        assert_eq!((err.status, reason(&err)), (409, "tree_changed"));
+        assert_eq!(store.latest_rev(), 0);
+
+        env.write("src/a.c", &c_source("<"));
+        let out = store
+            .force_approve(&ir, Some(0), None, Some(&force(&tree)))
+            .unwrap();
+        assert_eq!(out["revision"], 1);
+        assert_eq!(shown(&mut store, 1), tree);
+        assert_eq!(signed_flag(&mut store, 1), Some(true));
+        let export = commit_check(&mut store, 1).unwrap();
+        assert_eq!(human_sig::export_tree_hash(&export).unwrap(), tree);
+    }
+
+    #[test]
+    fn an_unsigned_legacy_approval_must_be_given_again_with_a_signature() {
+        let (_env, mut store) = proposed("review-782-migrate");
+        // Approved before approvals were signed (no request to keep).
+        store.approve(1, None, None).unwrap();
+        assert_eq!(signed_flag(&mut store, 1), Some(false));
+        assert_eq!(commit_check(&mut store, 1).unwrap_err(), "approval_missing");
+        // Unsigned it stays decided; the person's signed approval replaces it.
+        assert_eq!(
+            reason(&store.approve(1, None, None).unwrap_err()),
+            "not_proposed"
+        );
+        let tree = shown(&mut store, 1);
+        store
+            .approve(1, None, Some(&approval_of("p1", 1, &tree)))
+            .unwrap();
+        assert_eq!(signed_flag(&mut store, 1), Some(true));
+        assert!(commit_check(&mut store, 1).is_ok());
+        // A validly signed revision is not approved twice.
+        let again = store
+            .approve(1, None, Some(&approval_of("p1", 1, &tree)))
+            .unwrap_err();
+        assert_eq!(reason(&again), "not_proposed");
     }
 }

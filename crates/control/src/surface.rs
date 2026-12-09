@@ -961,10 +961,11 @@ fn schedule_live_refresh(state: Arc<Mutex<AppState>>, generation: u64) {
 async fn post_approve(body: &[u8], state: &Arc<Mutex<AppState>>, signed: Signed<'_>) -> Routed {
     let req: ApproveReq = parse_body(body)?;
     let revision = req.revision;
+    let approval = stored_approval(signed);
     let (feedback, snapshot) = with_app(state, move |app| {
         let feedback = app
             .review
-            .approve(req.revision, req.note.as_deref())
+            .approve(req.revision, req.note.as_deref(), approval.as_ref())
             .map_err(Reply::error)?;
         let snapshot = req.create_snapshot.then(|| {
             let note = format!("approved rev {}", req.revision);
@@ -998,11 +999,17 @@ async fn post_force_approve(
     signed: Signed<'_>,
 ) -> Routed {
     let req: ForceApproveReq = parse_body(body)?;
+    let approval = stored_approval(signed);
     let feedback = with_app(state, move |app| {
         let ir = app.session.ir.clone();
         let feedback = app
             .review
-            .force_approve(&ir, Some(req.revision), req.note.as_deref())
+            .force_approve(
+                &ir,
+                Some(req.revision),
+                req.note.as_deref(),
+                approval.as_ref(),
+            )
             .map_err(Reply::error)?;
         let decided = feedback["revision"].as_u64().unwrap_or(0) as u32;
         app.events
@@ -1023,6 +1030,25 @@ async fn post_force_approve(
         "feedback": feedback,
         "host_feedback": host_feedback,
     })))
+}
+
+/// The person's verified approve request as the review store keeps it: Commit checks this
+/// signature against the tree it exports (#782). `None` off HTTP (no signature to keep).
+fn stored_approval(signed: Signed<'_>) -> Option<Value> {
+    let (evidence, body) = signed?;
+    let header = |name: &str| {
+        evidence
+            .headers
+            .iter()
+            .find(|(n, _)| *n == name)
+            .map(|(_, v)| v.clone())
+    };
+    Some(crate::human_sig::stored_approval(
+        &evidence.method,
+        &evidence.target,
+        &String::from_utf8_lossy(body),
+        header,
+    ))
 }
 
 async fn post_delete_last_revision(state: &Arc<Mutex<AppState>>) -> Routed {

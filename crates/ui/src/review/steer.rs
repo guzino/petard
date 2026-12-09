@@ -388,8 +388,10 @@ pub fn draw_steer_action_row(
     ui.add_space(STEER_ROW_TOP);
 
     let busy = state.action_in_flight;
-    let is_approved = view.status == ProjectionStatus::Approved;
-    let show_github = offers_github_publish(state.github_backed, view.status);
+    // An approval with no valid signature (#782) is not one Commit accepts: offer Approve
+    // again instead of the git actions.
+    let is_approved = view.status == ProjectionStatus::Approved && !approval_unsigned(view);
+    let show_github = is_approved && offers_github_publish(state.github_backed, view.status);
     let width = ui.available_width();
     if steer_action_row_count(width, is_approved, show_github) <= 1 {
         ui.horizontal(|ui| {
@@ -442,7 +444,8 @@ fn draw_reject_button(
     busy: bool,
     is_approved: bool,
 ) {
-    let can_reject = !busy && view.revision > 0 && !is_approved;
+    let can_reject =
+        !busy && view.revision > 0 && !is_approved && view.status != ProjectionStatus::Approved;
     let label = format!("{}  Reject", icons::REJECT);
     if shell::themed_danger_button(ui, t, &label, can_reject).clicked() {
         state.open_reject_form();
@@ -536,14 +539,23 @@ fn draw_approve_button(
     actions: &mut Vec<ReviewAction>,
     busy: bool,
 ) {
+    let unsigned = approval_unsigned(view);
+    // An unsigned approval is approved again like a proposed revision (#782).
+    let gate_status = if unsigned {
+        ProjectionStatus::Proposed
+    } else {
+        view.status
+    };
     let can_approve = approve_button_enabled(
         view.revision,
-        view.status,
+        gate_status,
         view.working_tree_dirty,
         state.stale_approve_error.is_some(),
         busy,
     );
-    let label = if view.revision > 0 {
+    let label = if unsigned {
+        format!("{}  Approve rev {} again", icons::APPROVE, view.revision)
+    } else if view.revision > 0 {
         format!("{}  Approve rev {}", icons::APPROVE, view.revision)
     } else {
         format!("{}  Approve", icons::APPROVE)
@@ -555,7 +567,9 @@ fn draw_approve_button(
             note: None,
         });
     }
-    if !can_approve {
+    if can_approve && unsigned {
+        resp.on_hover_text(UNSIGNED_APPROVAL_TIP);
+    } else if !can_approve {
         let tip = if view.working_tree_dirty || state.stale_approve_error.is_some() {
             "Working tree changed since proposed revision - review delta first"
         } else if view.status != ProjectionStatus::Proposed {
@@ -565,6 +579,16 @@ fn draw_approve_button(
         };
         resp.on_hover_text(tip);
     }
+}
+
+pub const UNSIGNED_APPROVAL_TIP: &str = "Approved before approvals were signed (or the signed record is gone). Commit and Create PR need your signed approval of this exact tree: approve it again.";
+
+/// The revision on screen is marked approved, but no approval signed by this app's key
+/// covers it (#782): Commit and Create PR refuse it until the person approves it again.
+pub fn approval_unsigned(view: &ProjectionViewDto) -> bool {
+    view.history.iter().any(|h| {
+        h.rev == view.revision && h.status == ProjectionStatus::Approved && h.signed == Some(false)
+    })
 }
 
 /// Pure guard for enabling `Approve rev N`.
@@ -607,7 +631,7 @@ pub fn force_approve_button_enabled(
         .find(|h| h.rev == latest)
         .map(|h| h.status)
     {
-        if decision != ProjectionStatus::Proposed {
+        if decision != ProjectionStatus::Proposed && !approval_unsigned(view) {
             return false;
         }
         return view.working_tree_dirty

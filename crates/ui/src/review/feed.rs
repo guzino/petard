@@ -316,6 +316,14 @@ pub struct RevisionBriefDto {
     pub additions: usize,
     #[serde(default)]
     pub deletions: usize,
+    /// Fingerprint of the revision's frozen change set; the app signs it on approve (#782).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tree_sha256: Option<String>,
+    /// For an approved revision: whether a stored approval signed by this app's key covers
+    /// it. `Some(false)`: approved before approvals were signed (or the proof is gone), so
+    /// Commit refuses until the person approves it again.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub signed: Option<bool>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -333,6 +341,9 @@ pub struct ProjectionViewDto {
     pub ir_version: u32,
     #[serde(default)]
     pub tree_hash: String,
+    /// Fingerprint of the change set on screen (the working tree's at revision 0).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub tree_sha256: String,
     #[serde(default)]
     pub working_tree_dirty: bool,
     #[serde(default)]
@@ -674,9 +685,86 @@ fn push_outcome(
     }
 }
 
+/// What the person has on screen when they approve. The app signs the project, the
+/// revision and the fingerprint of that change set, and control keeps the signed request
+/// as the proof Commit checks against the tree it exports (#782).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ShownTree {
+    pub project_id: String,
+    pub revision: u32,
+    pub tree_hash: String,
+    pub tree_sha256: String,
+    /// `(rev, frozen fingerprint)` for every stored revision.
+    pub frozen: Vec<(u32, Option<String>)>,
+}
+
+impl ShownTree {
+    pub fn of(view: &ProjectionViewDto) -> Self {
+        Self {
+            project_id: view.project_id.clone(),
+            revision: view.revision,
+            tree_hash: view.tree_hash.clone(),
+            tree_sha256: view.tree_sha256.clone(),
+            frozen: view
+                .history
+                .iter()
+                .map(|h| (h.rev, h.tree_sha256.clone()))
+                .collect(),
+        }
+    }
+
+    /// The fingerprint to sign for `revision`: the working tree on screen at revision 0,
+    /// else the frozen revision's (a stale force-approve approves the frozen tree, which
+    /// Commit then requires the working tree to match). `None` when control did not say.
+    pub fn tree_sha256_for(&self, revision: u32) -> Option<String> {
+        let sha = if revision == 0 {
+            (self.revision == 0).then(|| self.tree_sha256.clone())
+        } else {
+            self.frozen
+                .iter()
+                .find(|(rev, _)| *rev == revision)
+                .and_then(|(_, sha)| sha.clone())
+        };
+        sha.filter(|s| s.len() == 64)
+    }
+
+    /// Body of `POST /api/review/approve`.
+    pub fn approve_body(&self, revision: u32, note: Option<&str>) -> Option<serde_json::Value> {
+        let sha = self.tree_sha256_for(revision)?;
+        Some(crate::human_sig::approval_body(
+            &self.project_id,
+            revision,
+            &sha,
+            serde_json::json!({ "tree_hash": self.tree_hash, "note": note }),
+        ))
+    }
+
+    /// Body of `POST /api/review/force-approve`.
+    pub fn force_approve_body(&self, revision: u32) -> Option<serde_json::Value> {
+        let sha = self.tree_sha256_for(revision)?;
+        Some(crate::human_sig::approval_body(
+            &self.project_id,
+            revision,
+            &sha,
+            serde_json::Value::Null,
+        ))
+    }
+}
+
+const NO_FINGERPRINT: &str =
+    "Not approved: petard-control did not report the tree's fingerprint (update the stack)";
+
+/// A `409` other than `stale` (`tree_changed`, `wrong_project`, `not_proposed`) is a toast
+/// with control's own words; nothing was approved.
+fn conflict_outcome(what: &str, body: serde_json::Value) -> ReviewMutationOutcome {
+    let reason = body["reason"].as_str().unwrap_or("conflict");
+    let detail = body["error"].as_str().unwrap_or(reason);
+    ReviewMutationOutcome::ToastErr(format!("{what} refused ({reason}): {detail}"))
+}
+
 pub fn post_approve_async(
     revision: u32,
-    tree_hash: String,
+    shown: ShownTree,
     note: Option<String>,
     dirty: Arc<AtomicBool>,
     inbox: Arc<Mutex<Vec<ReviewMutationOutcome>>>,
@@ -684,25 +772,34 @@ pub fn post_approve_async(
     std::thread::Builder::new()
         .name("petard-review-approve".into())
         .spawn(move || {
-            let body = serde_json::json!({
-                "revision": revision,
-                "tree_hash": tree_hash,
-                "note": note,
-            });
+            let Some(body) = shown.approve_body(revision, note.as_deref()) else {
+                push_outcome(
+                    &inbox,
+                    Some(&dirty),
+                    ReviewMutationOutcome::ToastErr(NO_FINGERPRINT.into()),
+                );
+                return;
+            };
             let outcome = match crate::human_key::send_json(
                 ureq::post(&surface(REVIEW_APPROVE_PATH)).timeout(Duration::from_millis(2500)),
                 &body,
             ) {
                 Ok(resp) => decided(resp, format!("Approved rev {revision}")),
                 Err(ureq::Error::Status(409, resp)) => {
-                    let parsed = resp
-                        .into_json::<StaleApproveErrorDto>()
-                        .unwrap_or_else(|_| StaleApproveErrorDto {
+                    let body = resp.into_json::<serde_json::Value>().unwrap_or_default();
+                    match serde_json::from_value::<StaleApproveErrorDto>(body.clone()) {
+                        Ok(parsed) if parsed.reason == "stale" => {
+                            ReviewMutationOutcome::StaleApprove(parsed)
+                        }
+                        _ if body["reason"].is_string() && body["reason"] != "stale" => {
+                            conflict_outcome("Approve", body)
+                        }
+                        _ => ReviewMutationOutcome::StaleApprove(StaleApproveErrorDto {
                             reason: "stale".into(),
                             current_rev: revision,
                             changed_files: Vec::new(),
-                        });
-                    ReviewMutationOutcome::StaleApprove(parsed)
+                        }),
+                    }
                 }
                 Err(ureq::Error::Status(code, _)) => {
                     ReviewMutationOutcome::ToastErr(format!("Approve failed (HTTP {code})"))
@@ -1046,13 +1143,21 @@ fn undelivered_reason(body: &serde_json::Value) -> Option<String> {
 
 pub fn post_force_approve_async(
     revision: u32,
+    shown: ShownTree,
     dirty: Arc<AtomicBool>,
     inbox: Arc<Mutex<Vec<ReviewMutationOutcome>>>,
 ) {
     std::thread::Builder::new()
         .name("petard-review-force-approve".into())
         .spawn(move || {
-            let body = serde_json::json!({ "revision": revision });
+            let Some(body) = shown.force_approve_body(revision) else {
+                push_outcome(
+                    &inbox,
+                    Some(&dirty),
+                    ReviewMutationOutcome::ToastErr(NO_FINGERPRINT.into()),
+                );
+                return;
+            };
             let ok_msg = if revision == 0 {
                 "Force approved the working tree".to_string()
             } else {
@@ -1064,6 +1169,10 @@ pub fn post_force_approve_async(
                 &body,
             ) {
                 Ok(resp) => decided(resp, ok_msg),
+                Err(ureq::Error::Status(409, resp)) => conflict_outcome(
+                    "Force approve",
+                    resp.into_json::<serde_json::Value>().unwrap_or_default(),
+                ),
                 Err(ureq::Error::Status(code, _)) => {
                     ReviewMutationOutcome::ToastErr(format!("Force approve failed (HTTP {code})"))
                 }
@@ -1698,5 +1807,141 @@ mod tests {
     fn legacy_exported_status_reads_back_as_approved() {
         let s: ProjectionStatus = serde_json::from_str("\"exported\"").unwrap();
         assert_eq!(s, ProjectionStatus::Approved);
+    }
+
+    /// Signs `body` as `send_json` does and returns what control stores for it.
+    fn signed_and_stored(url: &str, target: &str, body: &serde_json::Value) -> serde_json::Value {
+        let bytes = serde_json::to_vec(body).unwrap();
+        let req = crate::human_key::sign_with(
+            &crate::human_sig::test_keys::human(),
+            ureq::post(url),
+            &bytes,
+        );
+        crate::human_sig::stored_approval(
+            "POST",
+            target,
+            &String::from_utf8(bytes).unwrap(),
+            |name| req.header(name).map(str::to_string),
+        )
+    }
+
+    /// #782: the approve the app signs names the project, the revision and the fingerprint
+    /// of the tree on screen, and the signed request is one petard-host's Commit check takes
+    /// for exactly that tree.
+    #[test]
+    fn approve_signs_the_fingerprint_of_the_tree_on_screen() {
+        let human = crate::human_sig::Verifier::new(Some(&crate::human_sig::public_key_hex(
+            &crate::human_sig::test_keys::human(),
+        )));
+        let frozen = "a".repeat(64);
+        let live = "b".repeat(64);
+        let mut view = ProjectionViewDto {
+            project_id: "p1".into(),
+            revision: 3,
+            status: ProjectionStatus::Proposed,
+            tree_hash: "5fbd6dc6aa6b".into(),
+            tree_sha256: frozen.clone(),
+            history: vec![RevisionBriefDto {
+                rev: 3,
+                status: ProjectionStatus::Proposed,
+                tree_sha256: Some(frozen.clone()),
+                ..RevisionBriefDto::default()
+            }],
+            ..ProjectionViewDto::default()
+        };
+
+        let shown = ShownTree::of(&view);
+        let body = shown.approve_body(3, Some("lgtm")).unwrap();
+        assert_eq!(body["project_id"], "p1");
+        assert_eq!(body["revision"], 3);
+        assert_eq!(body["tree_sha256"], frozen.as_str());
+        assert_eq!(body["note"], "lgtm");
+        let stored = signed_and_stored(
+            "http://127.0.0.1:7410/api/review/approve",
+            REVIEW_APPROVE_PATH,
+            &body,
+        );
+        assert_eq!(
+            human.verify_stored_approval(&stored, "p1", 3, &frozen),
+            Ok(())
+        );
+        for (project, rev, tree) in [("p2", 3, &frozen), ("p1", 4, &frozen), ("p1", 3, &live)] {
+            assert!(
+                human
+                    .verify_stored_approval(&stored, project, rev, tree)
+                    .is_err(),
+                "{project} {rev} {tree}"
+            );
+        }
+
+        // A stale force-approve of rev 3 signs rev 3's frozen tree, not the live diff shown.
+        view.status = ProjectionStatus::Evolving;
+        view.tree_sha256 = live.clone();
+        let body = ShownTree::of(&view).force_approve_body(3).unwrap();
+        assert_eq!(body["tree_sha256"], frozen.as_str());
+
+        // At revision 0 the working tree on screen is signed; it counts for revision 1.
+        let working = ProjectionViewDto {
+            project_id: "p1".into(),
+            revision: 0,
+            status: ProjectionStatus::Evolving,
+            tree_sha256: live.clone(),
+            ..ProjectionViewDto::default()
+        };
+        let body = ShownTree::of(&working).force_approve_body(0).unwrap();
+        assert_eq!(body["revision"], 0);
+        assert_eq!(body["tree_sha256"], live.as_str());
+        let stored = signed_and_stored(
+            "http://127.0.0.1:7410/api/review/force-approve",
+            REVIEW_FORCE_APPROVE_PATH,
+            &body,
+        );
+        assert_eq!(
+            human.verify_stored_approval(&stored, "p1", 1, &live),
+            Ok(())
+        );
+
+        // A control that reports no fingerprint gets no approval at all.
+        let blind = ProjectionViewDto {
+            tree_sha256: String::new(),
+            history: vec![RevisionBriefDto {
+                rev: 3,
+                ..RevisionBriefDto::default()
+            }],
+            ..view
+        };
+        assert_eq!(ShownTree::of(&blind).approve_body(3, None), None);
+        assert_eq!(ShownTree::of(&working).approve_body(3, None), None);
+    }
+
+    /// #782 migration: an approval control cannot show as signed is offered again, and the
+    /// git actions are not.
+    #[test]
+    fn an_unsigned_approval_offers_approve_again_not_commit() {
+        use crate::review::steer::{approval_unsigned, offers_github_publish};
+        let mut view = ProjectionViewDto {
+            project_id: "p1".into(),
+            revision: 2,
+            status: ProjectionStatus::Approved,
+            history: vec![RevisionBriefDto {
+                rev: 2,
+                status: ProjectionStatus::Approved,
+                signed: Some(false),
+                ..RevisionBriefDto::default()
+            }],
+            ..ProjectionViewDto::default()
+        };
+        assert!(approval_unsigned(&view));
+        let row: serde_json::Value = serde_json::from_str(
+            r#"{"rev":2,"status":"approved","summary":"","at_ms":0,"additions":0,"deletions":0,"signed":false}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            serde_json::from_value::<RevisionBriefDto>(row).unwrap(),
+            view.history[0]
+        );
+        view.history[0].signed = Some(true);
+        assert!(!approval_unsigned(&view));
+        assert!(offers_github_publish(true, view.status));
     }
 }
