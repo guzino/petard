@@ -5206,7 +5206,10 @@ int other(void) { return s2.a + (int)n2.x[0]; }
         // Alike in both units: a base and a member written through a typedef (gcc names
         // the class, clang the typedef), and `std::vector`'s `_Vector_impl`, whose base
         // clang names `_Tp_alloc_type`.
-        let shared = r#"#include <vector>
+        let shared = r#"#include <memory>
+#include <optional>
+#include <tuple>
+#include <vector>
 struct same { int a; unsigned b:3, c:5; unsigned long long d:33; } __attribute__((packed));
 struct D { virtual ~D() {} int v; unsigned f:7; };
 struct Base { int b; };
@@ -5226,7 +5229,8 @@ struct VP { int _vptr_a; };
 struct FP { int (*f)(int); };
 struct HP { a::P p; };
 same s1; D d1; Config c1; n1::Config nc1; S t1; TD<int>::In td1; std::vector<int> v1;
-M m1; VP vp1; FP fp1; HP hp1;
+M m1; VP vp1; FP fp1; HP hp1; std::optional<int> o1; std::tuple<int, double, char> tu1;
+std::unique_ptr<int> up1; std::allocator<int> al1;
 int other();
 int main() { return s1.a + d1.v + c1.g + (int)nc1.x[0] + t1.x + td1.x + m1.y + other(); }
 "#
@@ -5238,6 +5242,8 @@ struct VP { int _vptr_b; };
 struct FP { int (*f)(long); };
 struct HP { b::P p; };
 same s2; D d2; S t2; TD<int>::In td2; std::vector<int> v2; M m2; VP vp2; FP fp2; HP hp2;
+std::optional<int> o2; std::tuple<int, double, char> tu2; std::unique_ptr<int> up2;
+std::allocator<int> al2;
 int other() { return s2.a + d2.v + t2.x + td2.x + m2.y; }
 "#
         );
@@ -5274,6 +5280,9 @@ int other() { return s2.a + d2.v + t2.x + td2.x + m2.y; }
             fs::write(dir.join(format!("u2.{ext}")), b).unwrap();
             for (cc, flags, file) in [(run.0, run.1, "u1"), (run.2, run.3, "u2")] {
                 let mut args = vec!["-O0", "-g", "-c"];
+                if ext == "cpp" {
+                    args.push("-std=c++17");
+                }
                 args.extend(flags.split(' '));
                 let src = format!("{file}.{ext}");
                 let obj = format!("{file}.o");
@@ -5322,6 +5331,15 @@ int other() { return s2.a + d2.v + t2.x + td2.x + m2.y; }
                 (
                     "std::_Vector_base<int, std::allocator<int> >::_Vector_impl",
                     24,
+                ),
+                // gcc writes no `bool` value parameter for `_Storage<int, true>`, nor
+                // the parameters clang writes for these.
+                ("std::_Optional_payload_base<int>::_Storage<int, true>", 4),
+                ("std::allocator<int>", 1),
+                ("std::tuple<int, double, char>", 24),
+                (
+                    "std::__uniq_ptr_data<int, std::default_delete<int>, true, true>",
+                    8,
                 ),
             ] {
                 let (_, got, _) = type_layout(&path, asked, 0)
@@ -5383,36 +5401,78 @@ int other() { return s2.a + d2.v + t2.x + td2.x + m2.y; }
         out
     }
 
+    /// Asks `type_layout` for `asked`, which must be refused, and each name the refusal
+    /// lists back (but those listed with their unit, which no name can select): each
+    /// must lay out its entry, with the size listed. Returns the names listed.
+    fn listing_round_trips(path: &str, asked: &str, ctx: &str) -> Vec<String> {
+        let e = type_layout(path, asked, 0)
+            .map(|(_, n, _)| n)
+            .expect_err(asked)
+            .to_string();
+        let listed = refusal_listing(&e);
+        for (name, size) in &listed {
+            if size.contains("from ") || e.contains(&format!("{name} ({size}, from")) {
+                continue;
+            }
+            let (_, got, _) = type_layout(path, name, 0)
+                .unwrap_or_else(|e| panic!("{ctx}: {asked}: listed {name}: {e}"));
+            assert_eq!(
+                got.map(|g| format!("{g} bytes")).as_deref(),
+                Some(size.as_str()),
+                "{ctx}: {asked}: {name}"
+            );
+        }
+        listed.into_iter().map(|(n, _)| n).collect()
+    }
+
+    /// A class `struct {name} { ... }` whose one member is `levels` anonymous structs
+    /// nested in one another (each a member `m`), the innermost holding `inner`.
+    fn nested_anonymous(name: &str, levels: usize, inner: &str) -> String {
+        let mut s = inner.to_string();
+        for _ in 0..levels {
+            s = format!("struct {{ {s} }} m;");
+        }
+        format!("struct {name} {{ {s} }};\n")
+    }
+
     /// Needs g++ (clang++ too when installed). Type units (`-fdebug-types-section`)
     /// mixed with ordinary units name a class as the units do (#757): gcc's DWARF 4 type
     /// units define an enumeration outside its namespace, pointing at its declaration;
     /// clang's nest a class's members in a nameless stub of the class around them. A
     /// class whose members have such types is one class, a nested class lists by its
     /// scoped name, and each name a refusal lists asks for its entry. Two anonymous
-    /// member classes of one size but other members are not one type.
+    /// member classes of one size but other members are not one type; anonymous classes
+    /// are compared 16 deep alike however the units nest them, and deeper never merged.
     #[test]
     fn type_units_mixed_with_units_name_classes_alike() {
-        let shared = r#"#include <functional>
+        let shared = format!(
+            "{}{}{}",
+            r#"#include <functional>
 #include <map>
 #include <vector>
 template <class T> struct Box { T t; struct In { T i; int j; }; In in; };
 struct Outer { struct Node { char c[7]; }; Node n; };
 struct Node { int v; Node *next; };
-"#;
+"#,
+            nested_anonymous("Deep9", 9, "int v;"),
+            nested_anonymous("Deep16", 16, "int v;"),
+        );
         let a = format!(
-            "{shared}{}",
+            "{shared}{}{}",
+            nested_anonymous("Deep17", 17, "int v;"),
             r#"struct Anon { struct { int a; int b; } m; };
 std::map<int, int> m1; std::function<int()> f1; std::vector<int> v1; Box<int> b1;
-Outer o1; Node n1; Anon an1;
+Outer o1; Node n1; Anon an1; Deep9 d9a; Deep16 d16a; Deep17 d17a;
 int other();
 int main() { return b1.t + o1.n.c[0] + n1.v + an1.m.a + (int)m1.size() + other(); }
 "#
         );
         let b = format!(
-            "{shared}{}",
+            "{shared}{}{}",
+            nested_anonymous("Deep17", 17, "float v;"),
             r#"struct Anon { struct { long a; } m; };
 std::map<int, int> m2; std::function<int()> f2; std::vector<int> v2; Box<int> b2;
-Outer o2; Node n2; Anon an2;
+Outer o2; Node n2; Anon an2; Deep9 d9b; Deep16 d16b; Deep17 d17b;
 int other() { return b2.t + o2.n.c[0] + n2.v + (int)an2.m.a + (int)m2.size(); }
 "#
         );
@@ -5423,6 +5483,7 @@ int other() { return b2.t + o2.n.c[0] + n2.v + (int)an2.m.a + (int)m2.size(); }
                 .is_ok_and(|o| o.status.success())
         };
         let types4 = "-gdwarf-4 -fdebug-types-section";
+        let types5 = "-gdwarf-5 -fdebug-types-section";
         let mut runs = vec![
             ("g++", types4, "g++", "-gdwarf-5"),
             ("g++", "-gdwarf-5", "g++", types4),
@@ -5430,7 +5491,8 @@ int other() { return b2.t + o2.n.c[0] + n2.v + (int)an2.m.a + (int)m2.size(); }
         if have("clang++") {
             runs.extend([
                 ("clang++", types4, "clang++", "-gdwarf-5"),
-                ("clang++", "-gdwarf-5 -fdebug-types-section", "g++", types4),
+                ("clang++", "-gdwarf-4", "clang++", types5),
+                ("clang++", types5, "g++", types4),
             ]);
         }
         for (i, run) in runs.into_iter().enumerate() {
@@ -5450,6 +5512,7 @@ int other() { return b2.t + o2.n.c[0] + n2.v + (int)an2.m.a + (int)m2.size(); }
             std::thread::sleep(std::time::Duration::from_millis(50));
             let path = dir.join("m");
             let path = path.to_str().unwrap();
+            let ctx = format!("{run:?}");
             for (asked, size) in [
                 ("std::_Rb_tree_node_base", 32),
                 ("std::_Function_base", 24),
@@ -5458,35 +5521,64 @@ int other() { return b2.t + o2.n.c[0] + n2.v + (int)an2.m.a + (int)m2.size(); }
                 ("std::_Vector_base<int, std::allocator<int> >", 24),
                 ("Outer::Node", 7),
                 ("::Node", 16),
+                ("Deep9", 4),
+                ("Deep16", 4),
             ] {
                 let (_, got, _) =
-                    type_layout(path, asked, 0).unwrap_or_else(|e| panic!("{run:?}: {asked}: {e}"));
-                assert_eq!(got, Some(size), "{run:?}: {asked}");
+                    type_layout(path, asked, 0).unwrap_or_else(|e| panic!("{ctx}: {asked}: {e}"));
+                assert_eq!(got, Some(size), "{ctx}: {asked}");
             }
-            // Each name listed asks for its entry.
-            let e = type_layout(path, "Node", 0)
-                .map(|(_, n, _)| n)
-                .expect_err("Node")
-                .to_string();
-            let listed = refusal_listing(&e);
-            let names: Vec<&str> = listed.iter().map(|(n, _)| n.as_str()).collect();
-            assert_eq!(names.len(), 2, "{run:?}: {e}");
-            assert!(names.contains(&"Outer::Node"), "{run:?}: {e}");
-            assert!(names.contains(&"::Node"), "{run:?}: {e}");
-            for (name, size) in &listed {
-                let (_, got, _) = type_layout(path, name, 0)
-                    .unwrap_or_else(|e| panic!("{run:?}: listed {name}: {e}"));
-                assert_eq!(
-                    got.map(|g| format!("{g} bytes")).as_deref(),
-                    Some(size.as_str()),
-                    "{run:?}: {name}"
-                );
+            let names = listing_round_trips(path, "Node", &ctx);
+            assert_eq!(names.len(), 2, "{ctx}: {names:?}");
+            assert!(names.iter().any(|n| n == "Outer::Node"), "{ctx}: {names:?}");
+            assert!(names.iter().any(|n| n == "::Node"), "{ctx}: {names:?}");
+            for asked in ["Anon", "Deep17"] {
+                let e = type_layout(path, asked, 0)
+                    .map(|(_, n, _)| n)
+                    .expect_err(asked)
+                    .to_string();
+                assert!(e.contains("cannot be selected by name"), "{ctx}: {e}");
             }
-            let e = type_layout(path, "Anon", 0)
-                .map(|(_, n, _)| n)
-                .expect_err("Anon")
-                .to_string();
-            assert!(e.contains("cannot be selected by name"), "{run:?}: {e}");
+        }
+    }
+
+    /// Needs g++ (clang++ too when installed). Every name a refusal lists asks for its
+    /// entry (#757): beside a namespace's class of the same name, a class at global scope
+    /// is listed with its `::` even when the namespace's is not among those listed.
+    #[test]
+    fn refusal_listings_ask_for_their_entries() {
+        let src = r#"template <auto V> struct A { char pad[sizeof(V) * 10]; int x; };
+namespace n { template <auto V> struct A { long q[3]; }; }
+A<(short)97> a_sh; A<97> a_int; A<(signed char)97> a_sc; n::A<97> n_int;
+int main() { return a_sh.x + a_int.x + a_sc.x + (int)n_int.q[0]; }
+"#;
+        for (cc, flags) in cxx_runs(&[&["-gdwarf-4"], &["-gdwarf-5"]]) {
+            let tag = format!("{cc}{}", flags.join(""));
+            let dir = crate::review::test_support::scratch(&format!("757-rt-{tag}"));
+            fs::write(dir.join("a.cpp"), src).unwrap();
+            let mut args = vec!["-std=c++17", "-O0", "-g"];
+            args.extend(flags);
+            args.extend(["a.cpp", "-o", "c"]);
+            compile(&dir, cc, &args);
+            std::thread::sleep(std::time::Duration::from_millis(50));
+            let path = dir.join("c");
+            let path = path.to_str().unwrap();
+            for asked in ["::A<97>", "A<97>"] {
+                let refused = type_layout(path, asked, 0).is_err();
+                // gcc names the three global classes alike.
+                if cc == "g++" {
+                    assert!(refused, "{tag}: {asked}");
+                }
+                if refused {
+                    let names = listing_round_trips(path, asked, &tag);
+                    if asked == "::A<97>" {
+                        assert!(
+                            names.iter().all(|n| n.starts_with("::A<")),
+                            "{tag}: {names:?}"
+                        );
+                    }
+                }
+            }
         }
     }
 
@@ -6544,24 +6636,37 @@ fn find_type_layout(
     let Some(first) = tier.first() else {
         return Ok(None);
     };
+    // One class: the same shape, and template value parameters that do not disagree
+    // (producers leave out different parameters: gcc writes no `bool` value parameter
+    // for `_Storage<int, true>`, clang does).
+    let same = |a: &Candidate, b: &Candidate| {
+        a.identity.0 == b.identity.0 && !literals_conflict(&a.identity.1, &b.identity.1)
+    };
     let mut kinds: Vec<&Candidate> = Vec::new();
     for c in &tier {
-        if !kinds.iter().any(|k| k.identity == c.identity) {
+        if !kinds.iter().any(|k| same(k, c)) {
             kinds.push(c);
         }
     }
     if kinds.len() > 1 {
         // Entries of one name are told apart by the unit that defines them, too: shown,
         // not requestable.
-        // Beside a scoped one, a class at global scope is listed with the leading `::`
-        // that asks for it alone (`::Node`, `Outer::Node`).
+        // A class at global scope is listed with the leading `::` that asks for it alone
+        // (`::Node`, `Outer::Node`) when any type of its name is defined in another scope,
+        // listed here or not: without it, the name would ask for those too.
         let scoped_name = |n: &str| outside_arguments(n).contains("::");
-        let global = kinds.iter().any(|k| scoped_name(&k.name));
+        let mut elsewhere = kinds.iter().any(|k| scoped_name(&k.name));
+        if !elsewhere {
+            for_each_named_type(dwarf, &head, &mut |n, full, _, _| {
+                elsewhere |= name_head(n) == head && full.is_some_and(scoped_name);
+                !elsewhere
+            })?;
+        }
         let mut repeated = false;
         let listed: Vec<String> = kinds
             .iter()
             .map(|k| {
-                let shown = match global && !scoped_name(&k.name) {
+                let shown = match elsewhere && !scoped_name(&k.name) {
                     true => format!("::{}", k.name),
                     false => k.name.clone(),
                 };
@@ -7027,7 +7132,10 @@ impl TypeNameIndex {
             }
         }
         for (step, sig) in stubs {
-            let name = signed_names.get(&sig).cloned().unwrap_or_default();
+            let name = signed_names
+                .get(&sig)
+                .cloned()
+                .unwrap_or_else(|| unresolved_stub_name(sig));
             if let Some(s) = index.steps.get_mut(step as usize) {
                 s.1 = name.into();
             }
@@ -7928,14 +8036,14 @@ fn class_shape<'a>(
     class_shape_at(dwarf, unit, e, index.as_deref(), 0)
 }
 
-/// [`class_shape`] at `depth` [`shape_type_key`]s down (an anonymous class is compared by
-/// its shape).
+/// [`class_shape`] of a class `level` anonymous classes deep (an anonymous class is
+/// compared by its shape).
 fn class_shape_at<'a>(
     dwarf: &gimli::Dwarf<Reader<'a>>,
     unit: &gimli::Unit<Reader<'a>>,
     e: &gimli::DebuggingInformationEntry<Reader<'a>>,
     index: Option<&TypeNameIndex>,
-    depth: usize,
+    level: usize,
 ) -> ClassShape {
     let size = e
         .attr_value(gimli::DW_AT_byte_size)
@@ -7976,7 +8084,7 @@ fn class_shape_at<'a>(
         let ty = match (&vptr, &target) {
             (Some(_), _) => "_vptr".to_string(),
             (None, Some((other, o))) => {
-                shape_type_key(dwarf, other.as_ref().unwrap_or(unit), *o, index, depth)
+                shape_type_key(dwarf, other.as_ref().unwrap_or(unit), *o, index, level, 0)
             }
             (None, None) => "void".to_string(),
         };
@@ -7997,37 +8105,59 @@ fn class_shape_at<'a>(
     Some((size, kids))
 }
 
+/// Most anonymous classes nested in one another whose shapes [`class_shape`] compares:
+/// one nested deeper gets a [`distinct_key`], so its class is told apart from every other.
+const MAX_ANONYMOUS_LEVELS: usize = 16;
+
+/// Most typedefs, qualifiers, pointers, arrays and function types [`shape_type_key`]
+/// follows within one level before giving up with a [`distinct_key`].
+const MAX_TYPE_HOPS: usize = 64;
+
+/// A type key equal to no other: a type that could not be read whole is never taken for
+/// another, so the class holding it is refused rather than merged with one it may not be.
+fn distinct_key() -> String {
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    format!("\u{1}unread#{n}")
+}
+
 /// A member's or base's type as [`class_shape`] compares it across units and producers
 /// (#757): typedefs, `const`, `volatile` and `restrict` peeled (they do not change a
 /// layout, and gcc writes a base written through a typedef as the class, clang as the
 /// typedef); a class, union or enumeration by its scoped name (`a::P`, `std::allocator<int>`,
 /// templates in [`canonical_type_name`] form), an anonymous one by the typedef naming
-/// it, else (a class or union) by its own [`class_shape`]; pointers, references, arrays and function types by what they are built from, a
-/// function type with its parameters (`int (int) *` is not `int (long) *`).
+/// it, else (a class or union) by a hash of its own [`class_shape`], `level` being how
+/// many anonymous classes deep it is (following a type unit stub, typedef or qualifier
+/// costs no level, so every producer counts alike); pointers, references, arrays and
+/// function types by what they are built from, a function type with its parameters
+/// (`int (int) *` is not `int (long) *`).
 fn shape_type_key<'a>(
     dwarf: &gimli::Dwarf<Reader<'a>>,
     unit: &gimli::Unit<Reader<'a>>,
     offset: gimli::UnitOffset,
     index: Option<&TypeNameIndex>,
-    depth: usize,
+    level: usize,
+    hops: usize,
 ) -> String {
-    if depth > 16 {
-        return "?".into();
+    if hops > MAX_TYPE_HOPS {
+        return distinct_key();
     }
     if let Some((tu, to)) = signature_target(dwarf, unit, offset) {
-        return shape_type_key(dwarf, &tu, to, index, depth + 1);
+        return shape_type_key(dwarf, &tu, to, index, level, hops + 1);
     }
     let Ok(die) = unit.entry(offset) else {
-        return "?".into();
+        return distinct_key();
     };
-    let inner = || match die.attr_value(gimli::DW_AT_type) {
+    // The key of the type an attribute of `of` names.
+    let follow = |v: Option<gimli::AttributeValue<Reader<'a>>>| match v {
         Some(v) => match resolve_ref(dwarf, unit, v) {
-            Some((None, o)) => shape_type_key(dwarf, unit, o, index, depth + 1),
-            Some((Some(other), o)) => shape_type_key(dwarf, &other, o, index, depth + 1),
-            None => "?".to_string(),
+            Some((None, o)) => shape_type_key(dwarf, unit, o, index, level, hops + 1),
+            Some((Some(other), o)) => shape_type_key(dwarf, &other, o, index, level, hops + 1),
+            None => distinct_key(),
         },
         None => "void".to_string(),
     };
+    let inner = || follow(die.attr_value(gimli::DW_AT_type));
     // The scoped name of this DIE, from the file's index when it has one.
     let scoped = || {
         let held = index
@@ -8059,12 +8189,8 @@ fn shape_type_key<'a>(
         gimli::DW_TAG_rvalue_reference_type => format!("{} &&", inner()),
         gimli::DW_TAG_ptr_to_member_type => {
             let class = match die.attr_value(gimli::DW_AT_containing_type) {
-                Some(v) => match resolve_ref(dwarf, unit, v) {
-                    Some((None, o)) => shape_type_key(dwarf, unit, o, index, depth + 1),
-                    Some((Some(other), o)) => shape_type_key(dwarf, &other, o, index, depth + 1),
-                    None => "?".to_string(),
-                },
-                None => "?".to_string(),
+                Some(v) => follow(Some(v)),
+                None => distinct_key(),
             };
             format!("{} {class}::*", inner())
         }
@@ -8085,16 +8211,8 @@ fn shape_type_key<'a>(
                         match p.tag() {
                             gimli::DW_TAG_formal_parameter => {
                                 params.push(match p.attr_value(gimli::DW_AT_type) {
-                                    Some(v) => match resolve_ref(dwarf, unit, v) {
-                                        Some((None, o)) => {
-                                            shape_type_key(dwarf, unit, o, index, depth + 1)
-                                        }
-                                        Some((Some(other), o)) => {
-                                            shape_type_key(dwarf, &other, o, index, depth + 1)
-                                        }
-                                        None => "?".to_string(),
-                                    },
-                                    None => "?".to_string(),
+                                    Some(v) => follow(Some(v)),
+                                    None => distinct_key(),
                                 })
                             }
                             gimli::DW_TAG_unspecified_parameters => params.push("...".into()),
@@ -8114,19 +8232,26 @@ fn shape_type_key<'a>(
                 Some(_) => scoped(),
                 None => None,
             };
-            match named {
-                Some(name) => format!("{union}{name}"),
-                // An anonymous one by what it holds.
-                None => format!(
-                    "{union}<anon>{:?}",
-                    class_shape_at(dwarf, unit, &die, index, depth + 1)
-                ),
+            if let Some(name) = named {
+                return format!("{union}{name}");
             }
+            // An anonymous one by what it holds, one level down.
+            if level >= MAX_ANONYMOUS_LEVELS {
+                return format!("{union}<anon>{}", distinct_key());
+            }
+            let shape = class_shape_at(dwarf, unit, &die, index, level + 1);
+            use std::hash::{Hash, Hasher};
+            let mut h = std::collections::hash_map::DefaultHasher::new();
+            shape.hash(&mut h);
+            format!("{union}<anon>#{:016x}", h.finish())
         }
         gimli::DW_TAG_enumeration_type => {
             format!("enum {}", scoped().unwrap_or_else(|| "<anon>".into()))
         }
-        _ => canonical_type_name(&die_name(dwarf, unit, &die).unwrap_or_else(|| "?".into())),
+        _ => match die_name(dwarf, unit, &die) {
+            Some(name) => canonical_type_name(&name),
+            None => distinct_key(),
+        },
     }
 }
 
@@ -8441,6 +8566,21 @@ fn template_literals<'a>(
     template_literals(dwarf, other.as_ref().unwrap_or(unit), o, hops + 1)
 }
 
+/// Whether two definitions' template value parameters tell them apart (#757): both
+/// lists hold one entry for each parameter and some constant differs in type or value.
+/// Lists of other lengths (a producer leaving parameters out: gcc writes no `bool`
+/// value parameter for libstdc++'s `_Storage<int, true>`, clang does) and parameters
+/// without a constant on one side do not.
+fn literals_conflict(a: &Option<Vec<Option<Literal>>>, b: &Option<Vec<Option<Literal>>>) -> bool {
+    match (a, b) {
+        (Some(a), Some(b)) if a.len() == b.len() => a
+            .iter()
+            .zip(b)
+            .any(|(x, y)| matches!((x, y), (Some(x), Some(y)) if x != y)),
+        _ => false,
+    }
+}
+
 /// The [`Literal`] of a `DW_TAG_template_value_parameter` whose type is an integer,
 /// character or `bool` type and that has a constant value.
 fn value_literal<'a>(
@@ -8450,6 +8590,7 @@ fn value_literal<'a>(
 ) -> Option<Literal> {
     let raw = match e.attr_value(gimli::DW_AT_const_value)? {
         gimli::AttributeValue::Sdata(v) => i128::from(v),
+        gimli::AttributeValue::Flag(v) => i128::from(v),
         v => i128::from(v.udata_value()?),
     };
     let (other, mut at) = resolve_ref(dwarf, unit, e.attr_value(gimli::DW_AT_type)?)?;
@@ -8473,6 +8614,11 @@ fn value_literal<'a>(
                     _ => return None,
                 };
                 let bits = u32::try_from(size.checked_mul(8)?).ok()?;
+                // C's `_Bool` is C++'s `bool`.
+                let name = match name.as_str() {
+                    "_Bool" => "bool".to_string(),
+                    _ => name,
+                };
                 return Some(Literal {
                     ty: Some(canonical_type_name(&name)),
                     value: wrap_to(raw, bits, signed),
@@ -9825,9 +9971,13 @@ fn walk_scopes<'a>(
             // A nameless type unit stub (clang nests a class's members in a stub of the
             // class around them) is named as the class it stands for.
             let name = die_name(dwarf, unit, e).or_else(|| {
-                e.attr_value(gimli::DW_AT_signature)?;
-                let (tu, to) = signature_target(dwarf, unit, e.offset())?;
-                die_name(dwarf, &tu, &tu.entry(to).ok()?)
+                let sig = e.attr_value(gimli::DW_AT_signature)?;
+                let named = signature_target(dwarf, unit, e.offset())
+                    .and_then(|(tu, to)| die_name(dwarf, &tu, &tu.entry(to).ok()?));
+                Some(named.unwrap_or_else(|| match sig {
+                    gimli::AttributeValue::DebugTypesRef(s) => unresolved_stub_name(s.0),
+                    _ => unresolved_stub_name(0),
+                }))
             });
             (e.tag(), name.unwrap_or_default())
         };
@@ -9836,6 +9986,12 @@ fn walk_scopes<'a>(
             return;
         }
     }
+}
+
+/// The scope step of a type unit stub whose type unit is not in the file: marked so that
+/// it never reads as a real name (nor as an empty one, which would list `std::::X`).
+fn unresolved_stub_name(sig: u64) -> String {
+    format!("<type unit {sig:#x} not found>")
 }
 
 /// Whether two scope paths name the same type: the same names, and namespaces against
