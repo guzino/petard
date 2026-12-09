@@ -272,6 +272,10 @@ impl DebugSession {
                     t.exit_seen = false;
                     t.exiting = false;
                     t.group_exit = false;
+                    // Calls and sites of the old image (#722).
+                    t.restart_block = None;
+                    t.restart_onto = None;
+                    t.restart_watch = None;
                     if let Some(former) = former {
                         t.sigstop_pending = former.sigstop_pending;
                         t.held = None;

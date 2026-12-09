@@ -182,6 +182,30 @@ pub(super) const PTRACE_GET_SYSCALL_INFO: libc::c_uint = 0x420e;
 
 const AUDIT_ARCH_I386: u32 = 0x4000_0003;
 
+/// PTRACE_GET_SYSCALL_INFO's op at a syscall-entry stop and at a syscall-exit stop.
+pub(super) const SYSCALL_INFO_ENTRY: u8 = 1;
+pub(super) const SYSCALL_INFO_EXIT: u8 = 2;
+
+/// PTRACE_GET_SYSCALL_INFO's op for `tid`'s stop: `SYSCALL_INFO_ENTRY`,
+/// `SYSCALL_INFO_EXIT`, 3 at a seccomp stop, 0 at any other stop (or before Linux 5.3).
+pub(super) fn syscall_stop_op(tid: i32) -> u8 {
+    let mut info = [0u8; 88];
+    // SAFETY: the kernel writes at most `info.len()` bytes into `info`.
+    let n = unsafe {
+        libc::ptrace(
+            PTRACE_GET_SYSCALL_INFO,
+            tid,
+            info.len() as libc::c_ulong,
+            info.as_mut_ptr() as *mut libc::c_void,
+        )
+    };
+    if n >= 1 {
+        info[0]
+    } else {
+        0
+    }
+}
+
 /// Whether `tid` sits in a syscall-entry stop (PTRACE_GET_SYSCALL_INFO's op is
 /// PTRACE_SYSCALL_INFO_ENTRY; Linux 5.3+, false before).
 pub(super) fn at_syscall_entry_stop(tid: i32) -> bool {

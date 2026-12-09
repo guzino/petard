@@ -20,6 +20,18 @@ pub(crate) static ABANDON_WAIT: std::sync::atomic::AtomicBool =
 pub(crate) static OWED_SIGSTOPS_TAKEN: std::sync::atomic::AtomicUsize =
     std::sync::atomic::AtomicUsize::new(0);
 
+/// Syscall stops a thread resumed into a signal handler is watched for, waiting for the
+/// handler's `rt_sigreturn` (`advance_restart_watch`, #722).
+const RESTART_WATCH_STOPS: u16 = 64;
+
+/// What one resume of a watched thread makes of its watch (`advance_restart_watch`).
+enum WatchStep {
+    Keep(threads::RestartWatch),
+    /// The handler returned onto the site: the next instruction is the restart.
+    Restart(threads::RestartOnto),
+    Clear,
+}
+
 /// An unbounded wait loop's check, between polls: see `ABANDON_WAIT`.
 pub(super) fn wait_abandoned() -> Result<()> {
     #[cfg(test)]
@@ -60,37 +72,185 @@ impl DebugSession {
 
     /// Before `tid` resumes: remember the call its stop interrupted with
     /// `-ERESTART_RESTARTBLOCK`, so a later stop inside `restart_syscall` can name it.
-    pub(super) fn note_restart_block(&mut self, tid: i32) {
+    /// Also sets what the resume means for a restart onto a planted `syscall` site
+    /// (#722): `Task::restart_onto` and `Task::restart_watch`. Returns true when the
+    /// thread is to be resumed to its next syscall stop for that watch.
+    pub(super) fn note_restart_block(&mut self, tid: i32) -> bool {
         let regs = read_user_regs(Pid::from_raw(tid)).ok();
         // Only a stop inside a call reads code (its ABI); the other resumes skip that.
         let shadow = regs
             .filter(|r| syscalls::may_be_interrupted(&sys_regs(r)))
             .map(|_| self.breakpoint_shadow())
             .unwrap_or_default();
-        let Ok(slot) = self.active_slot_mut() else {
-            return;
+        let Ok(slot) = self.active_slot() else {
+            return false;
         };
-        let Some(task) = slot.tasks.get_mut(tid) else {
-            return;
+        let Some(task) = slot.tasks.get(tid) else {
+            return false;
         };
-        task.resume_pc = regs.map(|r| r.rip);
         // At the syscall-entry stop of a `restart_syscall` that a stepped restart entered
         // (#707), the call it continues is still the one remembered.
         let entering = regs.is_some_and(|r| r.rax as i64 == -(libc::ENOSYS as i64))
             && task.restart_block.is_some()
             && at_syscall_entry_stop(tid);
-        if entering {
-            return;
-        }
-        task.restart_block = regs.and_then(|regs| {
-            let interrupted =
-                interrupted_syscall_of(tid, &regs, task.restart_block.as_ref(), &shadow);
-            syscalls::restart_block_after_resume(interrupted.as_ref())
+        let interrupted = regs.filter(|_| !entering).and_then(|regs| {
+            interrupted_syscall_of(tid, &regs, task.restart_block.as_ref(), &shadow)
         });
+        let (deliver, onto_before, watch_before) =
+            (task.deliver, task.restart_onto, task.restart_watch);
+        let (onto, watch) = match regs {
+            Some(regs) => self.restart_marks(
+                tid,
+                &regs,
+                interrupted.as_ref(),
+                deliver,
+                onto_before,
+                watch_before,
+            ),
+            None => (None, None),
+        };
+        let Some(task) = self
+            .active_slot_mut()
+            .ok()
+            .and_then(|slot| slot.tasks.get_mut(tid))
+        else {
+            return false;
+        };
+        task.resume_pc = regs.map(|r| r.rip);
+        task.restart_onto = onto;
+        task.restart_watch = watch;
+        if !entering {
+            task.restart_block = syscalls::restart_block_after_resume(interrupted.as_ref());
+        }
+        watch.is_some()
+    }
+
+    /// `Task::restart_onto` and `Task::restart_watch` for thread `tid`, about to resume
+    /// with `deliver` from a stop with `regs` (#722). Nothing is guessed: either the
+    /// first instruction the thread runs is known to be a restart on a planted site, or
+    /// the handler that runs first is watched until its `rt_sigreturn` shows where it
+    /// returns.
+    ///
+    /// A restart is pending when the stop interrupted a call the kernel restarts (a
+    /// restart code in rax) whose `syscall` instruction, just before RIP, is a planted
+    /// site; or when the kernel already moved RIP back onto that site (the thread was
+    /// marked so and stops there with the same RSP: a signal came before it ran the
+    /// instruction). Then:
+    /// - with no handler to run (no signal, or one the program has no handler for), the
+    ///   kernel restarts the call as it resumes: the next instruction is the site
+    ///   (`restart_onto`);
+    /// - with a handler, a call interrupted with `-ERESTARTNOHAND` or
+    ///   `-ERESTART_RESTARTBLOCK` returns EINTR: nothing. One with `-ERESTARTSYS` (restarted
+    ///   with `SA_RESTART` only) or `-ERESTARTNOINTR`, or already on the site, is watched
+    ///   (`restart_watch`, 64-bit code only).
+    ///
+    /// A watch already running goes on (`advance_restart_watch`); a new one replaces it.
+    fn restart_marks(
+        &self,
+        tid: i32,
+        regs: &libc::user_regs_struct,
+        interrupted: Option<&syscalls::Interrupted>,
+        deliver: Option<Signal>,
+        onto_before: Option<threads::RestartOnto>,
+        watch_before: Option<threads::RestartWatch>,
+    ) -> (Option<threads::RestartOnto>, Option<threads::RestartWatch>) {
+        let (mut onto, mut watch) = (None, None);
+        if let Some(w) = watch_before {
+            match self.advance_restart_watch(tid, w, regs) {
+                WatchStep::Keep(w) => watch = Some(w),
+                WatchStep::Restart(o) => onto = Some(o),
+                WatchStep::Clear => {}
+            }
+        }
+        if self.int3_lifted() {
+            return (None, None);
+        }
+        // (site, rax a restart restores, whether a handler ends the call, 64-bit code)
+        let pending = match interrupted {
+            Some(i) => i.restart.and_then(|code| {
+                let site = regs.rip.checked_sub(SYSCALL_INSN_LEN)?;
+                let handler_ends = matches!(code, "ERESTARTNOHAND" | "ERESTART_RESTARTBLOCK");
+                let x86_64 = i.call.abi == syscalls::Abi::X86_64;
+                Some((site, regs.orig_rax, handler_ends, x86_64))
+            }),
+            None => onto_before
+                .filter(|o| regs.rip == o.site && regs.rsp == o.rsp)
+                .map(|o| (o.site, regs.rax, false, true)),
+        };
+        let Some((site, rax, handler_ends, x86_64)) = pending else {
+            return (onto, watch);
+        };
+        let planted = self
+            .active_slot()
+            .is_ok_and(|slot| !slot.software_ids_at(site).is_empty())
+            && self.syscall_insn_at(site);
+        if !planted {
+            return (onto, watch);
+        }
+        let handled = deliver.is_some_and(|sig| caught_by_program(tid, sig));
+        if !handled {
+            onto = Some(threads::RestartOnto {
+                site,
+                rsp: regs.rsp,
+            });
+        } else if !handler_ends && x86_64 {
+            watch = Some(threads::RestartWatch {
+                site,
+                rsp: regs.rsp,
+                rax,
+                stops_left: RESTART_WATCH_STOPS,
+                in_sigreturn: false,
+            });
+        }
+        (onto, watch)
+    }
+
+    /// One resume of a thread watched for its handler's return (`Task::restart_watch`,
+    /// #722), from the stop it is in:
+    /// - the exit stop of an `rt_sigreturn` that restored the RSP of the call: the
+    ///   handler returns there. On the planted site with the call's RAX it is the
+    ///   restart, the site's instruction the next one to run (`Restart`); anywhere else
+    ///   (past the instruction, as without `SA_RESTART`) no restart comes (`Clear`).
+    ///   The `rt_sigreturn` of a handler nested in it restores another RSP: watched on.
+    /// - the entry stop of an `rt_sigreturn`: its exit stop comes next.
+    /// - any syscall stop counts against `RESTART_WATCH_STOPS`: a handler that leaves by
+    ///   `siglongjmp` never returns, and the watch ends (`Clear`) once they are spent.
+    ///   A restart after that traps on the site and is reported as a hit, as before.
+    fn advance_restart_watch(
+        &self,
+        tid: i32,
+        mut w: threads::RestartWatch,
+        regs: &libc::user_regs_struct,
+    ) -> WatchStep {
+        let op = syscall_stop_op(tid);
+        if std::mem::take(&mut w.in_sigreturn) && op == SYSCALL_INFO_EXIT && regs.rsp == w.rsp {
+            let planted = self
+                .active_slot()
+                .is_ok_and(|slot| !slot.software_ids_at(w.site).is_empty())
+                && !self.int3_lifted();
+            return if regs.rip == w.site && regs.rax == w.rax && planted {
+                WatchStep::Restart(threads::RestartOnto {
+                    site: w.site,
+                    rsp: w.rsp,
+                })
+            } else {
+                WatchStep::Clear
+            };
+        }
+        if op == SYSCALL_INFO_ENTRY && regs.orig_rax == libc::SYS_rt_sigreturn as u64 {
+            w.in_sigreturn = true;
+        }
+        if op != 0 {
+            if w.stops_left == 0 {
+                return WatchStep::Clear;
+            }
+            w.stops_left -= 1;
+        }
+        WatchStep::Keep(w)
     }
 
     fn resume_task(&mut self, tid: i32) -> Result<()> {
-        self.note_restart_block(tid);
+        let restart_watch = self.note_restart_block(tid);
         // On an `int3` of ours the owed SIGTRAP waits for that trap: queued now, the trap
         // would merge into it again (#665).
         let resumed_on_owed_site = self
@@ -150,7 +310,7 @@ impl DebugSession {
         let (sig, watch) = sig;
         // Its syscall stop comes within microseconds: the wait spins for it (#734).
         self.watch_resumed |= watch;
-        let resumed = if watch {
+        let resumed = if watch || restart_watch {
             signals::syscall(Pid::from_raw(tid), sig)
         } else {
             signals::cont(Pid::from_raw(tid), sig)

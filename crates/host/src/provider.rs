@@ -1908,7 +1908,11 @@ pub fn system_prompt(
          - Build/run/test: exec_build, run_binary, exec_test (cargo test/fmt/clippy/check); \
          launch/attach/reset a target\n\
          - Control: set_breakpoint (an address, symbol, symbol+off or file:line; \
-         kind=watch_write/watch_rw for data watchpoints), continue, step/step_over, stop\n\
+         kind=watch_write/watch_rw for data watchpoints), continue, step/step_over, stop. \
+         continue waits at most timeout_ms (default 30000, 30 s), then stops the target and \
+         returns kind=timeout; pass a larger timeout_ms to wait longer. A timeout with \
+         idle=true needs the target driven (input, a signal) before continuing again; with \
+         wakes_by_itself=true a timed wait (sleep, timed poll) ends by itself\n\
          - State: get_regs/set_regs, read_memory/write_memory, force_return (make the \
          current function return now with a chosen value, e.g. an allocator returning NULL), \
          maps, evaluate, \
@@ -3778,6 +3782,7 @@ mod tests {
         assert!(p.contains("not a general coding chatbot"));
         assert!(p.contains("write_memory"));
         assert!(p.contains("Required loop"));
+        assert!(p.contains("continue waits at most timeout_ms (default 30000, 30 s)"));
         assert!(p.contains("MUST still workspace_write"));
         assert!(p.contains("Do not stop after diagnosing"));
         assert!(p.contains("Active project name: demo."));
