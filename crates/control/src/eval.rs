@@ -15,10 +15,11 @@ pub const MAX_EXPR_LEN: usize = 1024;
 pub const MAX_EXPR_RAW_LEN: usize = 64 * 1024;
 
 /// The text an expression is parsed, stored and echoed as: at most
-/// [`MAX_EXPR_RAW_LEN`] raw bytes, leading and trailing whitespace dropped and every
-/// other whitespace run collapsed to one space. The grammar has no string literals, so
-/// this never changes what an expression means; the result is at most about twice
-/// [`MAX_EXPR_LEN`] once that cap holds.
+/// [`MAX_EXPR_RAW_LEN`] raw bytes, leading and trailing whitespace dropped (Unicode
+/// whitespace, as `str::trim`) and every other ASCII whitespace run collapsed to one
+/// space. The grammar has no string literals, so this never changes what an expression
+/// means (other whitespace inside stays, and stays an error); the result is at most
+/// about twice [`MAX_EXPR_LEN`] once that cap holds.
 pub fn normalize_expr(raw: &str) -> Result<String> {
     if raw.len() > MAX_EXPR_RAW_LEN {
         bail!(
@@ -28,7 +29,7 @@ pub fn normalize_expr(raw: &str) -> Result<String> {
         );
     }
     let mut out = String::with_capacity(raw.len().min(2 * MAX_EXPR_LEN + 1));
-    for word in raw.split_ascii_whitespace() {
+    for word in raw.trim().split_ascii_whitespace() {
         if !out.is_empty() {
             out.push(' ');
         }
@@ -773,6 +774,35 @@ mod tests {
         assert_eq!(v["value"], 16);
         assert_eq!(normalize_expr(" a \t b\n").unwrap(), "a b");
         assert_eq!(normalize_expr(" \t ").unwrap(), "");
+    }
+
+    /// Unicode whitespace that `str::trim` strips (main trimmed with it) is still
+    /// dropped at the edges; inside an expression it stays an error, as on main.
+    const EDGE_WS: [&str; 7] = [
+        "\u{a0}",
+        "\u{2003}",
+        "\u{b}",
+        "\u{3000}",
+        "\u{85}",
+        "\u{2028}",
+        "\u{a0} \u{2003}\t",
+    ];
+
+    #[test]
+    fn unicode_whitespace_at_the_edges_is_trimmed() {
+        let regs = json!({ "rdi": 7u64 });
+        for ws in EDGE_WS {
+            let e = format!("{ws}rdi{ws}");
+            let v = evaluate_expr(&e, &regs, mem).unwrap_or_else(|e| panic!("{ws:?}: {e:#}"));
+            assert_eq!(v["expr"], "rdi", "{ws:?}");
+            assert_eq!(v["value"], 7, "{ws:?}");
+            let cond = format!("{ws}rdi == 7{ws}");
+            assert_eq!(normalize_expr(&cond).unwrap(), "rdi == 7", "{ws:?}");
+            assert!(eval_condition(&cond, &regs, mem).unwrap(), "{ws:?}");
+            assert_eq!(normalize_expr(ws).unwrap(), "", "{ws:?}");
+            let inner = format!("rdi{}+ 1", ws.trim_end_matches([' ', '\t']));
+            assert!(evaluate_expr(&inner, &regs, mem).is_err(), "{ws:?}");
+        }
     }
 
     trait AddRbp {

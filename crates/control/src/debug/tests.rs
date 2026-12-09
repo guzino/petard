@@ -244,6 +244,19 @@ fn captures_are_normalized_and_their_raw_text_capped() {
     let err = format!("{:#}", check_captures(&[huge], true).unwrap_err());
     assert!(err.starts_with("capture: expression is"), "{err}");
     assert!(err.contains("over the 65536-byte limit"), "{err}");
+    // Unicode whitespace at the edges is trimmed as main's `str::trim` did, so a
+    // capture of only that is dropped as empty and the regs check accepts the rest.
+    let regs = serde_json::json!({ "rdi": 7, "rsi": 0 });
+    for ws in [
+        "\u{a0}", "\u{2003}", "\u{b}", "\u{3000}", "\u{85}", "\u{2028}",
+    ] {
+        let caps = check_captures(&[format!("{ws}rdi{ws}"), ws.to_string()], true)
+            .unwrap()
+            .unwrap();
+        assert_eq!(caps.as_ref(), ["rdi"], "{ws:?}");
+        assert_eq!(check_captures(&[ws.to_string()], true).unwrap(), None);
+        check_condition_syntax(&format!("{ws}rsi == 0{ws}"), &regs).unwrap();
+    }
 }
 
 #[test]

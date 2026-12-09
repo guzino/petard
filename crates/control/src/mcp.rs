@@ -1000,7 +1000,9 @@ enum McpLine {
 
 /// Read one `\n`-terminated line into `buf` (cleared first), holding at most `max`
 /// bytes of it: past that the rest of the line is consumed chunk by chunk and dropped,
-/// so the next line starts a fresh request.
+/// so the next line starts a fresh request. One `\r` before the `\n` (or before EOF) is
+/// line ending, not content: it is neither counted nor kept, so CRLF and LF framing
+/// have the same limit.
 async fn read_bounded_line<R: tokio::io::AsyncRead + Unpin>(
     reader: &mut BufReader<R>,
     buf: &mut Vec<u8>,
@@ -1008,24 +1010,23 @@ async fn read_bounded_line<R: tokio::io::AsyncRead + Unpin>(
 ) -> std::io::Result<McpLine> {
     buf.clear();
     let mut len = 0usize;
+    let mut last = None;
     let mut over = false;
     loop {
         let chunk = reader.fill_buf().await?;
-        if chunk.is_empty() {
-            return Ok(if over {
-                McpLine::TooLong(len)
-            } else if len == 0 {
-                McpLine::Eof
-            } else {
-                McpLine::Line
-            });
-        }
         let (take, used, done) = match chunk.iter().position(|&b| b == b'\n') {
             Some(i) => (i, i + 1, true),
-            None => (chunk.len(), chunk.len(), false),
+            None => (chunk.len(), chunk.len(), chunk.is_empty()),
         };
+        if done && len == 0 && take == 0 && used == 0 {
+            return Ok(McpLine::Eof);
+        }
         len += take;
-        if !over && len > max {
+        if take > 0 {
+            last = Some(chunk[take - 1]);
+        }
+        // Up to `max + 1` bytes are held: the extra one may be the `\r` of a CRLF.
+        if !over && len > max + 1 {
             over = true;
             *buf = Vec::new();
         }
@@ -1034,7 +1035,12 @@ async fn read_bounded_line<R: tokio::io::AsyncRead + Unpin>(
         }
         reader.consume(used);
         if done {
-            return Ok(if over {
+            if last == Some(b'\r') {
+                len -= 1;
+                buf.pop();
+            }
+            return Ok(if over || len > max {
+                *buf = Vec::new();
                 McpLine::TooLong(len)
             } else {
                 McpLine::Line
@@ -1901,6 +1907,18 @@ mod tests {
             read_bounded_line(&mut r, &mut buf, 8).await.unwrap(),
             McpLine::TooLong(9)
         ));
+        // A `\r` before the `\n` is line ending, not length, also across a chunk edge.
+        let input = b"1234567\r\n12345678\r\n123456789\r\n\r\nend\r".to_vec();
+        let mut r = BufReader::with_capacity(4, &input[..]);
+        let mut got = Vec::new();
+        loop {
+            match read_bounded_line(&mut r, &mut buf, 8).await.unwrap() {
+                McpLine::Eof => break,
+                McpLine::TooLong(n) => got.push(format!("too long: {n}")),
+                McpLine::Line => got.push(String::from_utf8(buf.clone()).unwrap()),
+            }
+        }
+        assert_eq!(got, ["1234567", "12345678", "too long: 9", "", "end"]);
     }
 
     /// An over-limit request line gets a JSON-RPC error (id null: the line was not
@@ -1913,22 +1931,25 @@ mod tests {
         let (mut client_w, server_r) = tokio::io::duplex(64 * 1024);
         let (server_w, client_r) = tokio::io::duplex(64 * 1024);
         let server = tokio::spawn(handle_rw(BufReader::new(server_r), server_w, state));
-        let ping = |id: u64, pad: usize| {
+        let ping = |id: u64, pad: usize, end: &str| {
             let head = format!(r#"{{"jsonrpc":"2.0","id":{id},"method":"ping","params":{{"pad":""#);
             let tail = r#""}}"#;
             let fill = pad - head.len() - tail.len();
-            format!("{head}{}{tail}\n", "x".repeat(fill))
+            format!("{head}{}{tail}{end}", "x".repeat(fill))
         };
         let writer = tokio::spawn(async move {
-            client_w
-                .write_all(ping(1, MAX_MCP_LINE_BYTES + 1).as_bytes())
-                .await
-                .unwrap();
-            client_w.write_all(ping(2, 64).as_bytes()).await.unwrap();
-            client_w
-                .write_all(ping(3, MAX_MCP_LINE_BYTES).as_bytes())
-                .await
-                .unwrap();
+            let lines = [
+                ping(1, MAX_MCP_LINE_BYTES + 1, "\n"),
+                ping(2, 64, "\n"),
+                ping(3, MAX_MCP_LINE_BYTES, "\n"),
+                // CRLF framing: the `\r` is part of the line ending, not the request.
+                ping(4, MAX_MCP_LINE_BYTES, "\r\n"),
+                ping(5, MAX_MCP_LINE_BYTES + 1, "\r\n"),
+                ping(6, 64, "\r\n"),
+            ];
+            for l in lines {
+                client_w.write_all(l.as_bytes()).await.unwrap();
+            }
             client_w.shutdown().await.unwrap();
         });
         let mut lines = BufReader::new(client_r).lines();
@@ -1947,9 +1968,16 @@ mod tests {
         let ok = next(&mut lines).await;
         assert_eq!(ok["id"], 2, "{ok}");
         assert_eq!(ok["result"], json!({}), "{ok}");
+        for id in [3, 4] {
+            let ok = next(&mut lines).await;
+            assert_eq!(ok["id"], id, "{ok}");
+            assert_eq!(ok["result"], json!({}), "{ok}");
+        }
+        let err = next(&mut lines).await;
+        assert_eq!(err["id"], Value::Null, "{err}");
+        assert_eq!(err["error"]["data"]["len"], MAX_MCP_LINE_BYTES + 1, "{err}");
         let ok = next(&mut lines).await;
-        assert_eq!(ok["id"], 3, "{ok}");
-        assert_eq!(ok["result"], json!({}), "{ok}");
+        assert_eq!(ok["id"], 6, "{ok}");
         writer.await.unwrap();
         server.await.unwrap().unwrap();
     }
