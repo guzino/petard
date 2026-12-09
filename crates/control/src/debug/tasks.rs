@@ -101,6 +101,10 @@ impl DebugSession {
             .and_then(|(site, pc)| (site == pc).then_some(site));
         let owed_waits = resumed_on_owed_site
             .is_some_and(|site| self.int3_planted_before(Pid::from_raw(tid), site + 1));
+        // With no breakpoint or watchpoint of ours, no trap of ours can come before the
+        // thread's next stop, and nothing reads SIGTRAP's state for the resume until
+        // then: a thread inside the C library's block-all is not watched (#734).
+        let traps_armed = !self.active_slot()?.breakpoints.is_empty();
         let sig = {
             let task = self
                 .active_slot_mut()?
@@ -122,13 +126,22 @@ impl DebugSession {
             if let Some((sig, si)) = resume {
                 restore_siginfo(tid, sig, si);
             }
-            let watched = watch_possible(task);
+            let watched = !traps_armed || watch_possible(task);
             let tgid = self.active_slot()?.pid.as_raw();
             let at_cont = restore_program_sigtrap(tgid, tid, program_trap, reblock, watched);
             let mut watch = false;
             if let Some(task) = self.active_slot_mut()?.tasks.get_mut(tid) {
                 task.sigtrap_at_cont = Some(at_cont);
-                watch = watch_for_mask_restore(task, at_cont);
+                watch = watch_for_mask_restore(task, at_cont, traps_armed);
+                // The C library's restore of the mask, at its entry stop (#734).
+                if let Some(after) = watch
+                    .then(|| sigtrap_after_mask_restore(tid, at_cont))
+                    .flatten()
+                {
+                    task.sigtrap_at_cont = Some(after);
+                    task.mask_watch = None;
+                    watch = false;
+                }
             }
             (resume.map(|(sig, _)| sig), watch)
         };
