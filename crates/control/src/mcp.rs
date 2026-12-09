@@ -919,18 +919,32 @@ where
     R: tokio::io::AsyncRead + Unpin,
     W: tokio::io::AsyncWrite + Unpin,
 {
-    let mut line = String::new();
+    let mut line = Vec::new();
     loop {
-        line.clear();
-        let n = reader.read_line(&mut line).await?;
-        if n == 0 {
-            break;
-        }
-        let trimmed = line.trim();
+        let trimmed = match read_bounded_line(&mut reader, &mut line, MAX_MCP_LINE_BYTES).await? {
+            McpLine::Eof => break,
+            McpLine::TooLong(len) => {
+                let err = json!({
+                    "jsonrpc": "2.0",
+                    "id": null,
+                    "error": {
+                        "code": -32600,
+                        "message": format!(
+                            "request line is {len} bytes, over the {MAX_MCP_LINE_BYTES}-byte \
+                             limit; it was discarded"
+                        ),
+                        "data": { "len": len, "max_len": MAX_MCP_LINE_BYTES }
+                    }
+                });
+                write_msg(&mut writer, &err).await?;
+                continue;
+            }
+            McpLine::Line => line.trim_ascii(),
+        };
         if trimmed.is_empty() {
             continue;
         }
-        let req: Value = match serde_json::from_str(trimmed) {
+        let req: Value = match serde_json::from_slice(trimmed) {
             Ok(v) => v,
             Err(e) => {
                 let err = json!({
@@ -966,6 +980,73 @@ where
         write_msg(&mut writer, &resp).await?;
     }
     Ok(())
+}
+
+/// Cap on one newline-delimited JSON-RPC request (#755), as the HTTP surface caps a
+/// body (`MAX_STANDARD_BODY_BYTES`, 4 MB): far above any real tool call, below what
+/// would let a client make the server buffer without bound.
+pub(crate) const MAX_MCP_LINE_BYTES: usize = 4 * 1024 * 1024;
+
+/// What [`read_bounded_line`] read.
+enum McpLine {
+    /// End of stream with nothing pending.
+    Eof,
+    /// One line (newline excluded, or the unterminated tail before EOF) is in the buffer.
+    Line,
+    /// The line was longer than the cap: it was read through and discarded, never held
+    /// whole in memory. Carries its length in bytes.
+    TooLong(usize),
+}
+
+/// Read one `\n`-terminated line into `buf` (cleared first), holding at most `max`
+/// bytes of it: past that the rest of the line is consumed chunk by chunk and dropped,
+/// so the next line starts a fresh request. One `\r` before the `\n` (or before EOF) is
+/// line ending, not content: it is neither counted nor kept, so CRLF and LF framing
+/// have the same limit.
+async fn read_bounded_line<R: tokio::io::AsyncRead + Unpin>(
+    reader: &mut BufReader<R>,
+    buf: &mut Vec<u8>,
+    max: usize,
+) -> std::io::Result<McpLine> {
+    buf.clear();
+    let mut len = 0usize;
+    let mut last = None;
+    let mut over = false;
+    loop {
+        let chunk = reader.fill_buf().await?;
+        let (take, used, done) = match chunk.iter().position(|&b| b == b'\n') {
+            Some(i) => (i, i + 1, true),
+            None => (chunk.len(), chunk.len(), chunk.is_empty()),
+        };
+        if done && len == 0 && take == 0 && used == 0 {
+            return Ok(McpLine::Eof);
+        }
+        len += take;
+        if take > 0 {
+            last = Some(chunk[take - 1]);
+        }
+        // Up to `max + 1` bytes are held: the extra one may be the `\r` of a CRLF.
+        if !over && len > max + 1 {
+            over = true;
+            *buf = Vec::new();
+        }
+        if !over {
+            buf.extend_from_slice(&chunk[..take]);
+        }
+        reader.consume(used);
+        if done {
+            if last == Some(b'\r') {
+                len -= 1;
+                buf.pop();
+            }
+            return Ok(if over || len > max {
+                *buf = Vec::new();
+                McpLine::TooLong(len)
+            } else {
+                McpLine::Line
+            });
+        }
+    }
 }
 
 async fn write_msg<W: tokio::io::AsyncWrite + Unpin>(writer: &mut W, msg: &Value) -> Result<()> {
@@ -1796,6 +1877,110 @@ pub(crate) fn sync_board_target(app: &AppState) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A line past the cap is read through in chunks and dropped, never held whole;
+    /// the lines around it come through intact (#755).
+    #[tokio::test]
+    async fn bounded_line_reader_discards_only_the_overlong_line() {
+        let input = b"abc\n0123456789xyz\n\nlast".to_vec();
+        let mut reader = BufReader::with_capacity(4, &input[..]);
+        let mut buf = Vec::new();
+        let mut got = Vec::new();
+        loop {
+            match read_bounded_line(&mut reader, &mut buf, 8).await.unwrap() {
+                McpLine::Eof => break,
+                McpLine::TooLong(n) => got.push(format!("too long: {n}")),
+                McpLine::Line => {
+                    assert!(buf.capacity() <= 16, "{}", buf.capacity());
+                    got.push(String::from_utf8(buf.clone()).unwrap());
+                }
+            }
+        }
+        assert_eq!(got, ["abc", "too long: 13", "", "last"]);
+        // Exactly at the cap is a line; one byte more is not.
+        let mut r = BufReader::new(&b"12345678\n123456789"[..]);
+        assert!(matches!(
+            read_bounded_line(&mut r, &mut buf, 8).await.unwrap(),
+            McpLine::Line
+        ));
+        assert!(matches!(
+            read_bounded_line(&mut r, &mut buf, 8).await.unwrap(),
+            McpLine::TooLong(9)
+        ));
+        // A `\r` before the `\n` is line ending, not length, also across a chunk edge.
+        let input = b"1234567\r\n12345678\r\n123456789\r\n\r\nend\r".to_vec();
+        let mut r = BufReader::with_capacity(4, &input[..]);
+        let mut got = Vec::new();
+        loop {
+            match read_bounded_line(&mut r, &mut buf, 8).await.unwrap() {
+                McpLine::Eof => break,
+                McpLine::TooLong(n) => got.push(format!("too long: {n}")),
+                McpLine::Line => got.push(String::from_utf8(buf.clone()).unwrap()),
+            }
+        }
+        assert_eq!(got, ["1234567", "12345678", "too long: 9", "", "end"]);
+    }
+
+    /// An over-limit request line gets a JSON-RPC error (id null: the line was not
+    /// parsed) and the same stream keeps serving; a request at the limit works.
+    #[tokio::test]
+    async fn overlong_request_line_is_refused_and_the_stream_keeps_serving() {
+        let tmp = std::env::temp_dir().join(format!("petard-mcp-line-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&tmp);
+        let state = Arc::new(Mutex::new(AppState::new(tmp.clone(), tmp.join("review"))));
+        let (mut client_w, server_r) = tokio::io::duplex(64 * 1024);
+        let (server_w, client_r) = tokio::io::duplex(64 * 1024);
+        let server = tokio::spawn(handle_rw(BufReader::new(server_r), server_w, state));
+        let ping = |id: u64, pad: usize, end: &str| {
+            let head = format!(r#"{{"jsonrpc":"2.0","id":{id},"method":"ping","params":{{"pad":""#);
+            let tail = r#""}}"#;
+            let fill = pad - head.len() - tail.len();
+            format!("{head}{}{tail}{end}", "x".repeat(fill))
+        };
+        let writer = tokio::spawn(async move {
+            let lines = [
+                ping(1, MAX_MCP_LINE_BYTES + 1, "\n"),
+                ping(2, 64, "\n"),
+                ping(3, MAX_MCP_LINE_BYTES, "\n"),
+                // CRLF framing: the `\r` is part of the line ending, not the request.
+                ping(4, MAX_MCP_LINE_BYTES, "\r\n"),
+                ping(5, MAX_MCP_LINE_BYTES + 1, "\r\n"),
+                ping(6, 64, "\r\n"),
+            ];
+            for l in lines {
+                client_w.write_all(l.as_bytes()).await.unwrap();
+            }
+            client_w.shutdown().await.unwrap();
+        });
+        let mut lines = BufReader::new(client_r).lines();
+        async fn next<R: tokio::io::AsyncBufRead + Unpin>(
+            lines: &mut tokio::io::Lines<R>,
+        ) -> Value {
+            let l = lines.next_line().await.unwrap().expect("a response");
+            serde_json::from_str(&l).unwrap()
+        }
+        let err = next(&mut lines).await;
+        assert_eq!(err["id"], Value::Null, "{err}");
+        assert_eq!(err["error"]["code"], -32600, "{err}");
+        assert_eq!(err["error"]["data"]["len"], MAX_MCP_LINE_BYTES + 1, "{err}");
+        let msg = err["error"]["message"].as_str().unwrap();
+        assert!(msg.contains("over the 4194304-byte limit"), "{msg}");
+        let ok = next(&mut lines).await;
+        assert_eq!(ok["id"], 2, "{ok}");
+        assert_eq!(ok["result"], json!({}), "{ok}");
+        for id in [3, 4] {
+            let ok = next(&mut lines).await;
+            assert_eq!(ok["id"], id, "{ok}");
+            assert_eq!(ok["result"], json!({}), "{ok}");
+        }
+        let err = next(&mut lines).await;
+        assert_eq!(err["id"], Value::Null, "{err}");
+        assert_eq!(err["error"]["data"]["len"], MAX_MCP_LINE_BYTES + 1, "{err}");
+        let ok = next(&mut lines).await;
+        assert_eq!(ok["id"], 6, "{ok}");
+        writer.await.unwrap();
+        server.await.unwrap().unwrap();
+    }
 
     #[test]
     fn human_only_review_actions_are_not_mcp_tools() {

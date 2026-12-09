@@ -228,6 +228,37 @@ fn condition_check_ignores_live_memory_but_rejects_bad_syntax() {
     );
 }
 
+/// Captures are stored (and so echoed and logged) with whitespace collapsed, and their
+/// raw text is capped like any expression (#755).
+#[test]
+fn captures_are_normalized_and_their_raw_text_capped() {
+    let padded = format!("*(u64)\t(rdi{}+ 8)", " ".repeat(40_000));
+    let caps = check_captures(&[padded, "  rsi \n".into(), "\t".into()], true)
+        .unwrap()
+        .unwrap();
+    assert_eq!(caps.as_ref(), ["*(u64) (rdi + 8)", "rsi"]);
+    // Normalized first, so differently padded copies are one capture listed twice.
+    let twice = check_captures(&["rdi  + 1".into(), "rdi +\t1".into()], true).unwrap_err();
+    assert!(twice.to_string().contains("listed twice"), "{twice}");
+    let huge = format!("rdi{}", " ".repeat(1 << 20));
+    let err = format!("{:#}", check_captures(&[huge], true).unwrap_err());
+    assert!(err.starts_with("capture: expression is"), "{err}");
+    assert!(err.contains("over the 65536-byte limit"), "{err}");
+    // Unicode whitespace at the edges is trimmed as main's `str::trim` did, so a
+    // capture of only that is dropped as empty and the regs check accepts the rest.
+    let regs = serde_json::json!({ "rdi": 7, "rsi": 0 });
+    for ws in [
+        "\u{a0}", "\u{2003}", "\u{b}", "\u{3000}", "\u{85}", "\u{2028}",
+    ] {
+        let caps = check_captures(&[format!("{ws}rdi{ws}"), ws.to_string()], true)
+            .unwrap()
+            .unwrap();
+        assert_eq!(caps.as_ref(), ["rdi"], "{ws:?}");
+        assert_eq!(check_captures(&[ws.to_string()], true).unwrap(), None);
+        check_condition_syntax(&format!("{ws}rsi == 0{ws}"), &regs).unwrap();
+    }
+}
+
 #[test]
 fn sanitizer_defaults_merge_with_caller_and_inherited_options() {
     let env = |pairs: &[(&str, &str)]| -> HashMap<String, String> {

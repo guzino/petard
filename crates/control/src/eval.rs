@@ -9,6 +9,34 @@ use serde_json::{json, Value};
 
 /// Cap on the bytes of an expression, whitespace not counted.
 pub const MAX_EXPR_LEN: usize = 1024;
+/// Cap on the raw text of an expression, whitespace included (#755). [`MAX_EXPR_LEN`]
+/// ignores whitespace, so without this a padded condition could be megabytes; 64 KiB
+/// leaves room for any realistic padding of a 1024-byte expression.
+pub const MAX_EXPR_RAW_LEN: usize = 64 * 1024;
+
+/// The text an expression is parsed, stored and echoed as: at most
+/// [`MAX_EXPR_RAW_LEN`] raw bytes, leading and trailing whitespace dropped (Unicode
+/// whitespace, as `str::trim`) and every other ASCII whitespace run collapsed to one
+/// space. The grammar has no string literals, so this never changes what an expression
+/// means (other whitespace inside stays, and stays an error); the result is at most
+/// about twice [`MAX_EXPR_LEN`] once that cap holds.
+pub fn normalize_expr(raw: &str) -> Result<String> {
+    if raw.len() > MAX_EXPR_RAW_LEN {
+        bail!(
+            "expression is {} bytes, over the {MAX_EXPR_RAW_LEN}-byte limit on raw text \
+             (whitespace included; at most {MAX_EXPR_LEN} bytes without whitespace)",
+            raw.len()
+        );
+    }
+    let mut out = String::with_capacity(raw.len().min(2 * MAX_EXPR_LEN + 1));
+    for word in raw.trim().split_ascii_whitespace() {
+        if !out.is_empty() {
+            out.push(' ');
+        }
+        out.push_str(word);
+    }
+    Ok(out)
+}
 /// Cap on the loads written in one expression. 32 keeps every condition the former
 /// `lhs OP rhs` split accepted (16 loads per side) valid as one expression.
 pub const MAX_DEREFS: usize = 32;
@@ -31,14 +59,16 @@ const MAX_DEPTH: usize = 32;
 /// dereference binds tighter than `+`/`-`: `*(u64)$rbp-8` is `(*(u64)$rbp) - 8`; write
 /// `*(u64)($rbp-8)` to load from `rbp - 8`. At most [`MAX_DEREFS`] loads (counted as
 /// written, skipped ones included) and [`MAX_EXPR_LEN`] bytes, whitespace not
-/// counted, per expression. Bitwise
+/// counted, per expression; the raw text is capped at [`MAX_EXPR_RAW_LEN`] and parsed
+/// and echoed (`expr`) in its [`normalize_expr`] form. Bitwise
 /// `& | ^ ~`, shifts, `/`, `%` and `&symbol` are not supported and are named as such.
 pub fn evaluate_expr(
     expr: &str,
     regs: &Value,
     read_mem: impl FnMut(u64, usize) -> Result<Vec<u8>>,
 ) -> Result<Value> {
-    let expr = expr.trim();
+    let expr = normalize_expr(expr)?;
+    let expr = expr.as_str();
     if expr.is_empty() {
         bail!("expression required");
     }
@@ -721,6 +751,58 @@ mod tests {
         let long = format!("rdi == {}", "0".repeat(1100));
         let err = format!("{:#}", eval_condition(&long, &regs, mem).unwrap_err());
         assert!(err.contains("longer than 1024 bytes"), "{err}");
+    }
+
+    /// The raw text is capped at 64 KiB, whitespace included, and parsed and echoed
+    /// with whitespace runs collapsed (#755); padding under the cap still parses.
+    #[test]
+    fn raw_text_is_capped_and_echoed_normalized() {
+        let regs = json!({ "rdi": 7u64 });
+        let huge = format!("rdi{}== 7", " ".repeat(1 << 20));
+        let err = format!("{:#}", evaluate_expr(&huge, &regs, mem).unwrap_err());
+        assert!(err.contains("over the 65536-byte limit"), "{err}");
+        assert!(err.len() < 256, "{err}");
+        assert!(eval_condition(&huge, &regs, mem).is_err());
+        let at_cap = format!("rdi{}== 7", " ".repeat(MAX_EXPR_RAW_LEN - 7));
+        assert_eq!(at_cap.len(), MAX_EXPR_RAW_LEN);
+        let v = evaluate_expr(&at_cap, &regs, mem).unwrap();
+        assert_eq!(v["expr"], "rdi == 7");
+        assert_eq!(v["value"], 1);
+        assert!(evaluate_expr(&format!("{at_cap} "), &regs, mem).is_err());
+        let v = evaluate_expr(" \t(rdi\n\n+\r\n1)\t*  2 ", &regs, mem).unwrap();
+        assert_eq!(v["expr"], "(rdi + 1) * 2");
+        assert_eq!(v["value"], 16);
+        assert_eq!(normalize_expr(" a \t b\n").unwrap(), "a b");
+        assert_eq!(normalize_expr(" \t ").unwrap(), "");
+    }
+
+    /// Unicode whitespace that `str::trim` strips (main trimmed with it) is still
+    /// dropped at the edges; inside an expression it stays an error, as on main.
+    const EDGE_WS: [&str; 7] = [
+        "\u{a0}",
+        "\u{2003}",
+        "\u{b}",
+        "\u{3000}",
+        "\u{85}",
+        "\u{2028}",
+        "\u{a0} \u{2003}\t",
+    ];
+
+    #[test]
+    fn unicode_whitespace_at_the_edges_is_trimmed() {
+        let regs = json!({ "rdi": 7u64 });
+        for ws in EDGE_WS {
+            let e = format!("{ws}rdi{ws}");
+            let v = evaluate_expr(&e, &regs, mem).unwrap_or_else(|e| panic!("{ws:?}: {e:#}"));
+            assert_eq!(v["expr"], "rdi", "{ws:?}");
+            assert_eq!(v["value"], 7, "{ws:?}");
+            let cond = format!("{ws}rdi == 7{ws}");
+            assert_eq!(normalize_expr(&cond).unwrap(), "rdi == 7", "{ws:?}");
+            assert!(eval_condition(&cond, &regs, mem).unwrap(), "{ws:?}");
+            assert_eq!(normalize_expr(ws).unwrap(), "", "{ws:?}");
+            let inner = format!("rdi{}+ 1", ws.trim_end_matches([' ', '\t']));
+            assert!(evaluate_expr(&inner, &regs, mem).is_err(), "{ws:?}");
+        }
     }
 
     trait AddRbp {
