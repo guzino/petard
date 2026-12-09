@@ -710,8 +710,16 @@ impl Parser<'_, '_> {
         }
         while let Some(&c) = self.s.get(self.i) {
             let next = self.s.get(self.i + 1).copied();
-            if ident_char(c) || (c == b'.' && next.is_some_and(|n| ident_char(n) || n == b'.')) {
+            if ident_char(c) {
                 self.i += 1;
+            } else if c == b'.' {
+                // A run of dots belongs to the name only when a name character follows
+                // it (Go `type..eq.T`); `g4..` ends at `g4`.
+                let run = self.s[self.i..].iter().take_while(|&&d| d == b'.').count();
+                if !self.s.get(self.i + run).copied().is_some_and(ident_char) {
+                    break;
+                }
+                self.i += run;
             } else if c == b':' && next == Some(b':') {
                 if !self.s.get(self.i + 2).is_some_and(|&n| ident_start(n)) {
                     break;
@@ -1272,7 +1280,7 @@ mod tests {
             (_, "g1") => data(0x1000, 1),
             (_, "big") => data(0x2000, 40),
             (_, "sized0") => data(0x2000, 0),
-            (_, "ns::count" | "runtime.allgs") => data(0x3008, 8),
+            (_, "ns::count" | "runtime.allgs" | "type..eq.T") => data(0x3008, 8),
             (_, "tlsvar") => bail!("`tlsvar` is thread-local"),
             (_, "dup") => bail!("dup is defined in 2 modules: a.so!dup, b.so!dup"),
             (_, "main") => SymInfo {
@@ -1318,6 +1326,7 @@ mod tests {
         assert_eq!(v("&libc.so.6!environ"), 0x3008);
         assert_eq!(v("ns::count"), 0xC3C3_C3C3);
         assert_eq!(v("runtime.allgs"), 0xC3C3_C3C3);
+        assert_eq!(v("type..eq.T"), 0xC3C3_C3C3);
         assert_eq!(v("`operator+`"), 0x2000, "backticks quote any name");
         // Registers win; `$` forces a register, backticks a symbol.
         assert_eq!(v("rip"), 0x401000);
@@ -1380,6 +1389,8 @@ mod tests {
             ("`unterminated", "unterminated backtick name at offset 0"),
             ("``", "empty backtick name"),
             ("g8 & 1", "bitwise `&` is not supported"),
+            ("g4..", "unexpected `..` at offset 2"),
+            ("g4.", "unexpected `.` at offset 2"),
         ];
         for (expr, want) in cases {
             let got = err(expr);

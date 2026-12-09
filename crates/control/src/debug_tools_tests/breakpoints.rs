@@ -685,6 +685,125 @@ async fn conditions_with_globals_and_logical_ops() {
     );
 }
 
+/// `dl <lib>` defines `shared_g = 1`, dlopens `<lib>` (which defines `shared_g = 100`)
+/// and calls its `d_inc`, which increments the `shared_g` it binds to.
+const DL_MAIN: &str = r#"#include <dlfcn.h>
+#include <stdio.h>
+int shared_g = 1;
+__attribute__((noinline)) void after_dlopen(void) { __asm__ volatile(""); }
+int main(int argc, char **argv) {
+    void *h = dlopen(argv[1], RTLD_NOW);
+    if (!h) { puts(dlerror()); return 1; }
+    void (*inc)(void) = (void (*)(void))dlsym(h, "d_inc");
+    inc();
+    after_dlopen();
+    printf("g=%d\n", shared_g);
+    return 0;
+}
+"#;
+
+/// #441: a bare name the program and a library both define means the program's copy
+/// only where the dynamic linker binds the library to it: the program exports it
+/// (`-rdynamic`) and the library does not bind its own (`-Bsymbolic`). Otherwise each
+/// module uses its own copy, and the name is refused as ambiguous.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_name_the_program_does_not_export_is_ambiguous_with_a_library_copy() {
+    let _serial = crate::tracer::TEST_SERIAL.lock().await;
+    let base = scratch("debug-eval-dl-copies");
+    let root = base.join("workspace").join("projects").join("p1");
+    std::fs::create_dir_all(&root).unwrap();
+    std::fs::write(root.join("dl.c"), DL_MAIN).unwrap();
+    std::fs::write(
+        root.join("libd.c"),
+        "int shared_g = 100;\nvoid d_inc(void) { shared_g++; }\n",
+    )
+    .unwrap();
+    let builds: [&[&str]; 4] = [
+        &["-shared", "-fPIC", "-o", "libd.so", "libd.c"],
+        &[
+            "-shared",
+            "-fPIC",
+            "-Wl,-Bsymbolic",
+            "-o",
+            "libds.so",
+            "libd.c",
+        ],
+        &["-o", "dl", "dl.c", "-ldl"],
+        &["-rdynamic", "-o", "dlx", "dl.c", "-ldl"],
+    ];
+    for args in builds {
+        let status = std::process::Command::new("gcc")
+            .args(["-O0", "-g"])
+            .args(args)
+            .current_dir(&root)
+            .status()
+            .expect("gcc available (run in the Docker test container)");
+        assert!(status.success(), "build {args:?} failed");
+    }
+    let state = registered_state(&base, &root).await;
+    // (binary, library, the bare name's value or None when ambiguous, library copy, output)
+    let cases = [
+        ("dl", "libd.so", None, 101, "g=1\n"),
+        ("dlx", "libd.so", Some(2), 100, "g=2\n"),
+        ("dlx", "libds.so", None, 101, "g=1\n"),
+    ];
+    for (bin, lib, bare, lib_value, output) in cases {
+        let case = format!("{bin} ./{lib}");
+        tool(
+            &state,
+            "launch",
+            json!({ "binary": bin, "args": [format!("./{lib}")] }),
+        )
+        .await;
+        stop_at(&state, json!("after_dlopen"), false).await;
+        let own = tool(
+            &state,
+            "evaluate",
+            json!({ "expr": format!("{bin}!shared_g") }),
+        )
+        .await;
+        assert_eq!(own["value"], bare.unwrap_or(1), "{case}: {own}");
+        let theirs = tool(
+            &state,
+            "evaluate",
+            json!({ "expr": format!("`{lib}`!shared_g") }),
+        )
+        .await;
+        assert_eq!(theirs["value"], lib_value, "{case}: {theirs}");
+        match bare {
+            Some(v) => {
+                let got = tool(&state, "evaluate", json!({ "expr": "shared_g" })).await;
+                assert_eq!(got["value"], v, "{case}: {got}");
+                assert_eq!(got["module"], bin, "{case}: {got}");
+            }
+            None => {
+                let err = refused(&state, "evaluate", json!({ "expr": "shared_g" })).await;
+                assert!(err.contains("defined in 2 modules"), "{case}: {err}");
+                assert!(
+                    err.contains(&format!("{bin}!shared_g at 0x")),
+                    "{case}: {err}"
+                );
+                assert!(
+                    err.contains(&format!("{lib}!shared_g at 0x")),
+                    "{case}: {err}"
+                );
+                let cond = refused(
+                    &state,
+                    "set_breakpoint",
+                    json!({ "addr": "after_dlopen", "condition": "shared_g > 100" }),
+                )
+                .await;
+                assert!(cond.contains("defined in 2 modules"), "{case}: {cond}");
+            }
+        }
+        let exit = cont_to_exit(&state).await;
+        assert_eq!(exit["stop_reason"]["kind"], "exited", "{case}: {exit}");
+        let out = tool(&state, "read_output", json!({})).await;
+        assert_eq!(out["stdout"]["text"], output, "{case}: {out}");
+        tool(&state, "reset", json!({})).await;
+    }
+}
+
 /// `evaluate` with globals at the first `divu64(1, 1)` stop (`pc`), libraries loaded.
 async fn check_globals(state: &Arc<Mutex<AppState>>, pc: u64) {
     let value = |v: &Value| v["value"].as_u64().unwrap_or_else(|| panic!("{v}"));

@@ -55,6 +55,10 @@ struct Sym {
     func: bool,
     /// `STB_LOCAL`: file-local (`static`), so other translation units may reuse the name.
     local: bool,
+    /// Defined in `.dynsym` with default visibility: other modules can bind to it.
+    exported: bool,
+    /// `STV_PROTECTED`: the module's own references bind to this copy.
+    protected: bool,
 }
 
 impl Sym {
@@ -70,6 +74,8 @@ impl Sym {
             cpp: false,
             func,
             local: false,
+            exported: false,
+            protected: false,
         };
         let parsed = (raw.starts_with("_Z") && !is_rust_legacy(raw))
             .then(|| cpp_demangle::Symbol::new(raw.as_bytes()).ok())
@@ -153,6 +159,9 @@ pub struct ElfInfo {
     by_name: HashMap<String, Vec<usize>>,
     /// C++ names without parameters; overloads share a key.
     by_short: HashMap<String, Vec<usize>>,
+    /// `DT_SYMBOLIC` or `DF_SYMBOLIC`: the module's references bind to its own
+    /// definitions before the program's.
+    symbolic: bool,
     /// Thread-local (`STT_TLS`) symbols, raw and demangled names: their value is an
     /// offset in each thread's TLS block, not an address, so they are kept apart.
     tls: HashSet<String>,
@@ -192,7 +201,8 @@ impl ElfInfo {
             .unwrap_or(0);
         let mut syms = Vec::new();
         let mut tls = HashSet::new();
-        for sym in file.symbols().chain(file.dynamic_symbols()) {
+        let dynamic = file.dynamic_symbols().map(|s| (true, s));
+        for (in_dynsym, sym) in file.symbols().map(|s| (false, s)).chain(dynamic) {
             let func = match sym.kind() {
                 SymbolKind::Text => true,
                 SymbolKind::Data => false,
@@ -216,13 +226,28 @@ impl ElfInfo {
             }
             let mut s = Sym::new(raw, sym.address(), sym.size(), func);
             s.local = sym.is_local();
+            let visibility = match sym.flags() {
+                object::SymbolFlags::Elf { st_other, .. } => Some(st_other.visibility()),
+                _ => None,
+            };
+            s.protected = visibility == Some(object::elf::STV_PROTECTED);
+            s.exported =
+                in_dynsym && !s.local && visibility.is_none_or(|v| v == object::elf::STV_DEFAULT);
             syms.push(s);
         }
         syms.extend(plt_stubs(&file));
         syms.sort_by(|a, b| a.addr.cmp(&b.addr).then(b.size.cmp(&a.size)));
         // By raw name: GCC's C1/C2 constructor and D1/D2 destructor aliases share one
         // address and one demangled name, and each mangled name must still resolve.
-        syms.dedup_by(|a, b| a.addr == b.addr && a.raw() == b.raw());
+        syms.dedup_by(|a, b| {
+            let same = a.addr == b.addr && a.raw() == b.raw();
+            if same {
+                // The `.symtab` and `.dynsym` entries of one symbol: keep what each knows.
+                b.exported |= a.exported;
+                b.protected |= a.protected;
+            }
+            same
+        });
         let mut by_name: HashMap<String, Vec<usize>> = HashMap::new();
         let mut by_short: HashMap<String, Vec<usize>> = HashMap::new();
         for (i, s) in syms.iter().enumerate() {
@@ -276,6 +301,7 @@ impl ElfInfo {
             by_name,
             by_short,
             tls,
+            symbolic: binds_symbolically(&file),
             sections,
             files,
             lines,
@@ -523,6 +549,32 @@ impl ElfInfo {
         let (_, vaddr) = self.segments.iter().find(|(off, _)| *off == offset)?;
         Some(start.wrapping_sub(*vaddr))
     }
+}
+
+/// Whether the `.dynamic` section of a 64-bit little-endian ELF sets `DT_SYMBOLIC` or
+/// `DF_SYMBOLIC` in `DT_FLAGS` (`-Wl,-Bsymbolic`).
+fn binds_symbolically(file: &object::File<'_>) -> bool {
+    const DT_NULL: i64 = 0;
+    const DT_SYMBOLIC: i64 = 16;
+    const DT_FLAGS: i64 = 30;
+    const DF_SYMBOLIC: u64 = 2;
+    if !file.is_64() || !file.is_little_endian() {
+        return false;
+    }
+    let Some(data) = file.section_by_name(".dynamic").and_then(|s| s.data().ok()) else {
+        return false;
+    };
+    for entry in data.chunks_exact(16) {
+        let tag = i64::from_le_bytes(entry[..8].try_into().unwrap_or_default());
+        let val = u64::from_le_bytes(entry[8..].try_into().unwrap_or_default());
+        match tag {
+            DT_NULL => break,
+            DT_SYMBOLIC => return true,
+            DT_FLAGS if val & DF_SYMBOLIC != 0 => return true,
+            _ => {}
+        }
+    }
+    false
 }
 
 /// One `name@plt` symbol per x86-64 PLT stub (`.plt`, `.plt.sec`, `.plt.got`): each stub's
@@ -2290,10 +2342,12 @@ impl Resolver {
     /// expression evaluator (#441): its runtime address in the live mapping (the load
     /// bias of a PIE or a library under ASLR applied), `st_size` and kind. `Ok(None)`
     /// when no loaded module defines it. A name several modules define is refused, with
-    /// the `module!name` of each, unless the main program defines it as a global: then
-    /// the program's copy is the one the dynamic linker binds every module to
-    /// (interposition, and the copy relocation of a library variable such as `environ`
-    /// the program uses). Thread-local variables are refused (their address differs per
+    /// the `module!name` of each, unless the main program exports it (in `.dynsym`, default
+    /// visibility) and no other copy binds locally (file-local, `STV_PROTECTED`, or a
+    /// `-Bsymbolic` library): then the program's copy is the one the dynamic linker binds
+    /// every module to (interposition, and the copy relocation of a library variable
+    /// such as `environ` the program uses). A program global that is not exported (the
+    /// usual case) is only the program's own, so the name stays ambiguous. Thread-local variables are refused (their address differs per
     /// thread). `module!name` of a library not mapped yet is refused: a breakpoint
     /// condition is resolved when it is set, not when the library loads later.
     pub fn eval_symbol(
@@ -2336,7 +2390,11 @@ impl Resolver {
                 found.push((m, &m.info.syms[i]));
             }
         }
-        let main_global = found.iter().position(|(m, s)| m.is_main && !s.local);
+        // The program's copy wins only where the dynamic linker binds every module to
+        // it: exported from the program (`.dynsym`, default visibility), and no other
+        // copy bound locally (file-local, protected, or a `-Bsymbolic` library).
+        let main_global = found.iter().position(|(m, s)| m.is_main && s.exported);
+        let binds_own = |(m, s): &(&Module, &Sym)| s.local || s.protected || m.info.symbolic;
         let pick = match (found.len(), main_global) {
             (0, _) => {
                 if let Some(m) = modules.iter().find(|m| m.info.tls.contains(name)) {
@@ -2351,7 +2409,14 @@ impl Resolver {
                 return Ok(None);
             }
             (1, _) => 0,
-            (_, Some(i)) if found.iter().all(|(_, s)| !s.local) => i,
+            (_, Some(i))
+                if found
+                    .iter()
+                    .enumerate()
+                    .all(|(j, f)| j == i || !binds_own(f)) =>
+            {
+                i
+            }
             _ => {
                 let rows: Vec<String> = found
                     .iter()
@@ -2363,8 +2428,15 @@ impl Resolver {
                         )
                     })
                     .collect();
+                let why = if found.iter().any(|(m, _)| m.is_main) {
+                    " (each module may use its own copy: the program's is not the one \
+                     every module binds to unless the program exports it and no library \
+                     binds its own)"
+                } else {
+                    ""
+                };
                 bail!(
-                    "`{name}` is defined in {} modules: {}; write module!name to pick one",
+                    "`{name}` is defined in {} modules: {}{why}; write module!name to pick one",
                     found.len(),
                     capped_list(&rows, ", ")
                 );
