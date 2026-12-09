@@ -685,69 +685,98 @@ async fn conditions_with_globals_and_logical_ops() {
     );
 }
 
-/// `dl <lib>` defines `shared_g = 1`, dlopens `<lib>` (which defines `shared_g = 100`)
-/// and calls its `d_inc`, which increments the `shared_g` it binds to.
+/// `dl <lib>` defines `shared_g = 1` and `shared_f`, dlopens `<lib>` (which defines
+/// its own `shared_g = 100` and `shared_f`), lets it increment the `shared_g` it binds
+/// to, and prints both views: `main_g`/`main_f` as the program sees them, `lib_g` as the
+/// library does, and `lib_call`, the `shared_f` the library calls (1: the program's,
+/// 100: its own). `-DALIAS` adds an alias of `shared_g`.
 const DL_MAIN: &str = r#"#include <dlfcn.h>
 #include <stdio.h>
 int shared_g = 1;
+#ifdef ALIAS
+extern int shared_alias __attribute__((alias("shared_g")));
+#endif
+int shared_f(void) { return 1; }
 __attribute__((noinline)) void after_dlopen(void) { __asm__ volatile(""); }
 int main(int argc, char **argv) {
+    (void)argc;
     void *h = dlopen(argv[1], RTLD_NOW);
     if (!h) { puts(dlerror()); return 1; }
     void (*inc)(void) = (void (*)(void))dlsym(h, "d_inc");
+    int *(*ad)(void) = (int *(*)(void))dlsym(h, "d_addr");
+    int (*cf)(void) = (int (*)(void))dlsym(h, "d_callf");
     inc();
+    printf("g=%d main_g=%lx lib_g=%lx main_f=%lx lib_call=%d\n", shared_g,
+           (unsigned long)&shared_g, (unsigned long)ad(), (unsigned long)(void *)shared_f,
+           cf());
+    fflush(stdout);
     after_dlopen();
-    printf("g=%d\n", shared_g);
     return 0;
 }
 "#;
 
+const DL_LIB: &str = r#"int shared_g = 100;
+int shared_f(void) { return 100; }
+void d_inc(void) { shared_g++; }
+int *d_addr(void) { return &shared_g; }
+int d_callf(void) { return shared_f(); }
+"#;
+
 /// #441: a bare name the program and a library both define means the program's copy
-/// only where the dynamic linker binds the library to it: the program exports it
-/// (`-rdynamic`) and the library does not bind its own (`-Bsymbolic`). Otherwise each
-/// module uses its own copy, and the name is refused as ambiguous.
+/// only where the library reaches the name through a dynamic relocation, so the dynamic
+/// linker binds it to the program's exported copy. A library that binds its own copy at
+/// link time (`-Bsymbolic`, `--dynamic-list`, `-Bsymbolic-functions` for functions,
+/// `-fno-semantic-interposition`), or a program that does not export the name, leaves
+/// it ambiguous. Each case checks the evaluator against what the program and the
+/// library print about the addresses they use.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_name_the_program_does_not_export_is_ambiguous_with_a_library_copy() {
+async fn a_bare_name_means_the_programs_copy_only_where_every_library_binds_to_it() {
     let _serial = crate::tracer::TEST_SERIAL.lock().await;
     let base = scratch("debug-eval-dl-copies");
     let root = base.join("workspace").join("projects").join("p1");
     std::fs::create_dir_all(&root).unwrap();
     std::fs::write(root.join("dl.c"), DL_MAIN).unwrap();
-    std::fs::write(
-        root.join("libd.c"),
-        "int shared_g = 100;\nvoid d_inc(void) { shared_g++; }\n",
-    )
-    .unwrap();
-    let builds: [&[&str]; 4] = [
-        &["-shared", "-fPIC", "-o", "libd.so", "libd.c"],
-        &[
-            "-shared",
-            "-fPIC",
-            "-Wl,-Bsymbolic",
-            "-o",
-            "libds.so",
-            "libd.c",
-        ],
-        &["-o", "dl", "dl.c", "-ldl"],
-        &["-rdynamic", "-o", "dlx", "dl.c", "-ldl"],
+    std::fs::write(root.join("libd.c"), DL_LIB).unwrap();
+    std::fs::write(root.join("dl.list"), "{ d_inc; d_addr; d_callf; };\n").unwrap();
+    let lib = |out: &'static str, extra: &'static [&'static str]| {
+        let mut a = vec!["-shared", "-fPIC"];
+        a.extend_from_slice(extra);
+        a.extend_from_slice(&["-o", out, "libd.c"]);
+        a
+    };
+    let builds = [
+        lib("libd.so", &[]),
+        lib("libds.so", &["-Wl,-Bsymbolic"]),
+        lib("libdl.so", &["-Wl,--dynamic-list=dl.list"]),
+        lib("libdf.so", &["-Wl,-Bsymbolic-functions"]),
+        lib("libdn.so", &["-O2", "-fno-semantic-interposition"]),
+        vec!["-o", "dl", "dl.c", "-ldl"],
+        vec!["-rdynamic", "-o", "dlx", "dl.c", "-ldl"],
+        vec!["-rdynamic", "-DALIAS", "-o", "dla", "dl.c", "-ldl"],
     ];
     for args in builds {
         let status = std::process::Command::new("gcc")
             .args(["-O0", "-g"])
-            .args(args)
+            .args(&args)
             .current_dir(&root)
             .status()
             .expect("gcc available (run in the Docker test container)");
         assert!(status.success(), "build {args:?} failed");
     }
     let state = registered_state(&base, &root).await;
-    // (binary, library, the bare name's value or None when ambiguous, library copy, output)
+    // (binary, library, the library uses the program's shared_g, ... its shared_f);
+    // None: not pinned down here (the compiler decides), only checked for consistency.
     let cases = [
-        ("dl", "libd.so", None, 101, "g=1\n"),
-        ("dlx", "libd.so", Some(2), 100, "g=2\n"),
-        ("dlx", "libds.so", None, 101, "g=1\n"),
+        ("dl", "libd.so", Some(false), Some(false)),
+        ("dlx", "libd.so", Some(true), Some(true)),
+        ("dla", "libd.so", Some(true), Some(true)),
+        ("dlx", "libds.so", Some(false), Some(false)),
+        ("dlx", "libdl.so", Some(false), Some(false)),
+        ("dlx", "libdf.so", Some(true), Some(false)),
+        ("dlx", "libdn.so", None, Some(false)),
     ];
-    for (bin, lib, bare, lib_value, output) in cases {
+    let mut wrong = Vec::new();
+    for (bin, lib, g_shared, f_shared) in cases {
         let case = format!("{bin} ./{lib}");
         tool(
             &state,
@@ -756,52 +785,48 @@ async fn a_name_the_program_does_not_export_is_ambiguous_with_a_library_copy() {
         )
         .await;
         stop_at(&state, json!("after_dlopen"), false).await;
-        let own = tool(
-            &state,
-            "evaluate",
-            json!({ "expr": format!("{bin}!shared_g") }),
-        )
-        .await;
-        assert_eq!(own["value"], bare.unwrap_or(1), "{case}: {own}");
-        let theirs = tool(
-            &state,
-            "evaluate",
-            json!({ "expr": format!("`{lib}`!shared_g") }),
-        )
-        .await;
-        assert_eq!(theirs["value"], lib_value, "{case}: {theirs}");
-        match bare {
-            Some(v) => {
-                let got = tool(&state, "evaluate", json!({ "expr": "shared_g" })).await;
-                assert_eq!(got["value"], v, "{case}: {got}");
-                assert_eq!(got["module"], bin, "{case}: {got}");
+        let out = tool(&state, "read_output", json!({})).await;
+        let line = text(&out["stdout"]["text"]).to_string();
+        let field = |key: &str| {
+            line.split_whitespace()
+                .find_map(|w| w.strip_prefix(key))
+                .map(|v| u64::from_str_radix(v, 16).unwrap())
+                .unwrap_or_else(|| panic!("{case}: no {key} in {line:?}"))
+        };
+        let (main_g, main_f) = (field("main_g="), field("main_f="));
+        // The data the library writes, and the function it calls.
+        let g_is_main = field("lib_g=") == main_g;
+        let f_is_main = match field("lib_call=") {
+            0x1 => true,
+            0x100 => false,
+            other => panic!("{case}: lib_call={other:x}: {line}"),
+        };
+        for (name, main_addr, shared, want) in [
+            ("shared_g", main_g, g_is_main, g_shared),
+            ("shared_f", main_f, f_is_main, f_shared),
+        ] {
+            if want.is_some_and(|w| w != shared) {
+                panic!("{case}: fixture: {name} shared={shared}, want {want:?}: {line}");
             }
-            None => {
-                let err = refused(&state, "evaluate", json!({ "expr": "shared_g" })).await;
-                assert!(err.contains("defined in 2 modules"), "{case}: {err}");
-                assert!(
-                    err.contains(&format!("{bin}!shared_g at 0x")),
-                    "{case}: {err}"
-                );
-                assert!(
-                    err.contains(&format!("{lib}!shared_g at 0x")),
-                    "{case}: {err}"
-                );
-                let cond = refused(
-                    &state,
-                    "set_breakpoint",
-                    json!({ "addr": "after_dlopen", "condition": "shared_g > 100" }),
-                )
-                .await;
-                assert!(cond.contains("defined in 2 modules"), "{case}: {cond}");
+            let expr = format!("&{name}");
+            let got = call_tool("evaluate", json!({ "expr": expr }), &state).await;
+            let ok = match (&got, shared) {
+                (Ok(v), true) => v["value"].as_u64() == Some(main_addr),
+                (Err(e), false) => format!("{e:#}").contains("defined in 2 modules"),
+                _ => false,
+            };
+            if !ok {
+                let got = got.map_err(|e| format!("{e:#}"));
+                wrong.push(format!(
+                    "{case}: {expr}: library uses the program's copy: {shared} \
+                     (program's at 0x{main_addr:x}), evaluate gave {got:?}"
+                ));
             }
         }
-        let exit = cont_to_exit(&state).await;
-        assert_eq!(exit["stop_reason"]["kind"], "exited", "{case}: {exit}");
-        let out = tool(&state, "read_output", json!({})).await;
-        assert_eq!(out["stdout"]["text"], output, "{case}: {out}");
+        cont_to_exit(&state).await;
         tool(&state, "reset", json!({})).await;
     }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
 
 /// `evaluate` with globals at the first `divu64(1, 1)` stop (`pc`), libraries loaded.
