@@ -5289,6 +5289,12 @@ int main() {
             ("A<'\\7777'>", "A<(char)-1>"),
             ("A<'\\37777777577'>", "A<(char)127>"),
             ("A<'\\47777777777'>", "A<(char)-1>"),
+            // A code a `char` does not hold is not its low byte (#761).
+            ("A<'\\x161'>", "A<'a'>"),
+            ("A<'\\x+61'>", "A<'a'>"),
+            ("A<'\\x-9f'>", "A<'a'>"),
+            ("A<'\u{663}'>", "A<'c'>"),
+            ("A<'\u{e9}'>", "A<(char)233>"),
         ] {
             assert_ne!(canonical_type_name(a), canonical_type_name(b), "{a} / {b}");
             assert!(!same_type_spelling(a, b), "{a} / {b}");
@@ -5300,6 +5306,11 @@ int main() {
             ("A<'\\37777777777'>", "A<(char)-1>"),
             ("A<'\\xff'>", "A<(char)-1>"),
             ("A<'\\37777777637'>", "A<(char)-97>"),
+            ("A<'\\x61'>", "A<'a'>"),
+            ("A<'\\x061'>", "A<'a'>"),
+            ("A<'a'>", "A<(char)97>"),
+            ("A<'\\141'>", "A<'a'>"),
+            ("A<'\\0'>", "A<'\\x0'>"),
             ("A<int &&>", "A<int&&>"),
         ] {
             assert_eq!(canonical_type_name(a), canonical_type_name(b), "{a} / {b}");
@@ -5400,6 +5411,63 @@ int main() { return 0; }
         }
     }
 
+    /// Needs g++ (clang++ too when installed). A character literal whose code its type
+    /// does not hold names no class, not the class of its low byte (#761): `A<'\x161'>`
+    /// and `A<'\x+61'>` are not `A<'a'>`, and `A<'\u{663}'>` (a multi-character `int`
+    /// in UTF-8) is not `A<'c'>`; the right spellings resolve, a wide literal to its
+    /// wide class.
+    #[test]
+    fn template_char_literal_past_its_type_names_no_class() {
+        let src = "template <auto V> struct A { int x; };
+template <> struct A<'a'> { char big[100]; int x; };
+template <> struct A<'c'> { char big[200]; int x; };
+A<'a'> ga; A<'c'> gc; A<97> g97;
+template <auto V> struct WA { int x; };
+template <> struct WA<L'\u{663}'> { char big[48]; int x; };
+WA<L'\u{663}'> gw; WA<99> gw99;
+int main() { return 0; }
+";
+        for (cc, flags) in cxx_runs(&[&["-gdwarf-5"]]) {
+            let tag = format!("{cc}{}", flags.join(""));
+            let dir = crate::review::test_support::scratch(&format!("761-chars-{tag}"));
+            fs::write(dir.join("c.cpp"), src).unwrap();
+            let mut args = vec!["-std=c++17", "-O0", "-g"];
+            args.extend(flags);
+            args.extend(["c.cpp", "-o", "c"]);
+            compile(&dir, cc, &args);
+            let path = dir.join("c");
+            let path = path.to_str().unwrap();
+            for (asked, size) in [
+                ("A<'a'>", 104),
+                ("A<'\\x61'>", 104),
+                ("A<'\\x0061'>", 104),
+                ("A<'\\141'>", 104),
+                ("A<(char)97>", 104),
+                ("A<'c'>", 204),
+                ("A<'\\x63'>", 204),
+                ("A<97>", 4),
+                ("WA<L'\u{663}'>", 52),
+                ("WA<L'\\x663'>", 52),
+                ("WA<(wchar_t)1635>", 52),
+            ] {
+                let (resolved, got, _) =
+                    type_layout(path, asked, 0).unwrap_or_else(|e| panic!("{tag}: {asked}: {e}"));
+                assert_eq!(got, Some(size), "{tag}: {asked} as {resolved}");
+            }
+            for asked in [
+                "A<'\\x161'>",
+                "A<'\\x+61'>",
+                "A<'\\x+63'>",
+                "A<'\u{663}'>",
+                "A<'\u{e1}'>",
+                "WA<'\u{663}'>",
+            ] {
+                let got = type_layout(path, asked, 0).map(|(r, n, _)| (r, n));
+                assert!(got.is_err(), "{tag}: {asked} as {got:?}");
+            }
+        }
+    }
+
     /// A constant template argument carries the type its spelling gives (#757), so the
     /// classes gcc names alike (`A<97>` for an `int`, a `short` and a `signed char` 97)
     /// can be asked for one by one, and RTTI names match DWARF ones with the type.
@@ -5432,6 +5500,28 @@ int main() { return 0; }
         for other in ["int", "'97'", "(E)1", "E1", "&g", "x::y", "1.5", ""] {
             assert_eq!(lit(other), None, "{other}");
         }
+        // A code its type does not hold is no literal of it, not its low byte (#761);
+        // a wide literal holds a wide code.
+        assert_eq!(lit("'\\x61'"), typed("char", 97));
+        assert_eq!(lit("'\\xff'"), typed("char", 255));
+        for other in [
+            "'\\x161'",
+            "'\\x+61'",
+            "'\\x-1'",
+            "'\\x'",
+            "'\u{663}'",
+            "'\u{e9}'",
+            "u8'\u{e9}'",
+            "u8'\\x161'",
+            "u'\\x10000'",
+            "u'\u{1f600}'",
+        ] {
+            assert_eq!(lit(other), None, "{other}");
+        }
+        assert_eq!(lit("L'\u{663}'"), typed("wchar_t", 0x663));
+        assert_eq!(lit("u'\u{663}'"), typed("char16_t", 0x663));
+        assert_eq!(lit("U'\\x1f600'"), typed("char32_t", 0x1f600));
+        assert_eq!(lit("L'\\x161'"), typed("wchar_t", 0x161));
         assert_eq!(wrap_to(255, 8, true), -1);
         assert_eq!(wrap_to(-1, 8, false), 255);
         assert_eq!(wrap_to(-1, 32, false), 4_294_967_295);
@@ -5494,6 +5584,17 @@ int main() { return 0; }
         assert!(!asks_for(&req("A<-1>"), &uc255));
         assert!(!asks_for(&req("B<97>"), &short97));
         assert!(!asks_for(&req("A<97, 1>"), &short97));
+        // A `char` 'a' or 'c' is not asked for by a code wider than a `char` (#761).
+        let char97 = die("char", 97, 8, true);
+        let char99 = die("char", 99, 8, true);
+        assert!(asks_for(&req("A<'a'>"), &char97));
+        assert!(asks_for(&req("A<'\\x61'>"), &char97));
+        assert!(asks_for(&req("A<'\\141'>"), &char97));
+        assert!(asks_for(&req("A<(char)97>"), &char97));
+        assert!(asks_for(&req("A<'c'>"), &char99));
+        assert!(!asks_for(&req("A<'\\x161'>"), &char97));
+        assert!(!asks_for(&req("A<'\\x+61'>"), &char97));
+        assert!(!asks_for(&req("A<'\u{663}'>"), &char99));
     }
 
     /// Needs gcc and g++ (clang and clang++ too when installed). One class written by
@@ -8687,7 +8788,7 @@ fn literal_arg(raw: &str) -> Option<Literal> {
         ("", "char"),
     ] {
         if let Some(quoted) = rest.strip_prefix(prefix).filter(|q| q.starts_with('\'')) {
-            return typed(ty, i128::from(char_literal(quoted)?));
+            return typed(ty, i128::from(char_literal(quoted, char_max(prefix))?));
         }
     }
     let (negative, digits) = match rest.strip_prefix('-') {
@@ -9168,7 +9269,14 @@ pub fn canonical_type_name(name: &str) -> String {
             // Kept a character, apart from integers: `'a'` is `(char)97`, a form that
             // reads back as itself. A literal Petard does not read (`'97'`, of several
             // characters) stays as written, which no character's form is.
-            match char_literal(&raw) {
+            // Its prefix (`L'a'`, `u8'a'`) is the word just before it.
+            let max = match toks.last() {
+                Some(Tok::Word(w)) if start > 0 && !chars[start - 1].is_whitespace() => {
+                    char_max(w)
+                }
+                _ => char_max(""),
+            };
+            match char_literal(&raw, max) {
                 Some(code) => toks.extend(char_tokens(code)),
                 None => toks.push(Tok::Word(raw)),
             }
@@ -9391,14 +9499,30 @@ fn integer_literal(raw: &str) -> Option<String> {
     Some(value.to_string())
 }
 
-/// The code of a character literal (`'a'` is 97, `'\n'` 10, `'\x41'` 65, `'\101'` 65);
-/// `None` for a literal of several characters or an escape Petard does not read.
-fn char_literal(raw: &str) -> Option<u32> {
+/// The largest code a character literal with this prefix holds: 0xff for a plain or
+/// `u8` literal (a `char` or `char8_t`), 0xffff for `u` (`char16_t`), any 32-bit code
+/// for `L` and `U`.
+fn char_max(prefix: &str) -> u32 {
+    match prefix {
+        "u" => 0xffff,
+        "L" | "U" => u32::MAX,
+        _ => 0xff,
+    }
+}
+
+/// The code of a character literal (`'a'` is 97, `'\n'` 10, `'\x41'` 65, `'\101'` 65)
+/// whose type holds codes up to `max` ([`char_max`]); `None` for a literal of several
+/// characters or an escape Petard does not read. A code the type does not hold is never
+/// read as its low byte (#761): `'\x161'` and a signed `'\x+61'` are `None`, and so is
+/// a one-byte literal of a character past ASCII (`'\u{663}'` is several bytes in UTF-8,
+/// a multi-character `int`).
+fn char_literal(raw: &str, max: u32) -> Option<u32> {
     let inner = raw.strip_prefix('\'')?.strip_suffix('\'')?;
     let mut chars = inner.chars();
     let first = chars.next()?;
     if first != '\\' {
-        return chars.next().is_none().then_some(first as u32);
+        let limit = if max <= 0xff { 0x7f } else { max };
+        return (chars.next().is_none() && u32::from(first) <= limit).then_some(u32::from(first));
     }
     let rest: String = chars.collect();
     let simple = match rest.as_str() {
@@ -9419,7 +9543,17 @@ fn char_literal(raw: &str) -> Option<u32> {
         return simple;
     }
     if let Some(hex) = rest.strip_prefix('x') {
-        return u64::from_str_radix(hex, 16).ok().map(|v| v as u8 as u32);
+        // Hex digits only (`from_str_radix` would take a sign), valued within the type.
+        if hex.is_empty() || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return None;
+        }
+        let digits = hex.trim_start_matches('0');
+        if digits.len() > 8 {
+            return None;
+        }
+        return u32::from_str_radix(if digits.is_empty() { "0" } else { digits }, 16)
+            .ok()
+            .filter(|v| *v <= max);
     }
     // An octal escape has 1 to 3 digits; more make a literal of several characters
     // (`'\0101'` is the int 2097, not `'A'`). The one longer form read is gcc's for a
