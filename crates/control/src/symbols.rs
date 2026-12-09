@@ -5655,8 +5655,14 @@ template <> struct W<L'a'> { char b[200]; int x; };
 template <int V> struct I { int x; };
 template <> struct I<97> { char b[100]; int x; };
 I<98> i2;
+template <auto A, auto B> struct M { int x; };
+template <> struct M<97, 1> { char b[100]; int x; };
+M<L'a', 2> m2;
+template <auto V> struct G1 { int x; };
+template <> struct G1<97> { char b[100]; int x; };
 template <class T> struct Box { T t; };
-Box<I<97>> bi; Box<Gi<97>> bgi; Box<Gw<L'a'>> bgw; Box<Gu<(unsigned)-1>> bgu;
+Box<I<97>> bi; Box<Gi<97>> bgi; Box<Box<Box<Gi<97>>>> bgi3;
+Box<const Gi<97>> bgc{}; Box<volatile Gi<97>> bgv; Box<M<97, 1>> bm; Box<G1<97>> bg1; Box<Gw<L'a'>> bgw; Box<Gu<(unsigned)-1>> bgu;
 Box<Q<(long)-1>> bq1; Box<Q<(unsigned long)-1>> bq2; Box<Q<-1>> bq3;
 Box<Q<(__int128)-1>> bq4; Box<Q<(unsigned __int128)-1>> bq5; Q<(unsigned __int128)-1> q5;
 Box<Q2<-1>> bq6; Box<W<L'a'>> bw;
@@ -5689,18 +5695,37 @@ int main() { return 0; }
             ("Box<Q<(int)-1>>", 516),
             ("Box<W<L'a'>>", 204),
             ("Box<W<97>>", 204),
-            // A constant of another type converts to a `template <int V>`'s or
-            // `template <wchar_t V>`'s: these are the one class.
-            ("Box<W<u'a'>>", 204),
-            ("Box<I<L'a'>>", 104),
+            // An integer cast to an integer type of the held constant's value, as
+            // before #773.
             ("Box<I<(short)97>>", 104),
-            ("Box<I<u'a'>>", 104),
+            ("Box<Box<Box<Gi<97>>>>", 104),
+            ("Box<const Gi<97>>", 104),
+            ("Box<volatile Gi<97>>", 104),
+            ("Box<M<97, 1>>", 104),
+            ("Box<G1<97>>", 104),
+            // DWARF does not tell a `template <int V>` from a `template <auto V>`: a
+            // character constant is not taken for the held `int` (nor `char16_t` for
+            // `wchar_t`), whether or not another instance shows the template's kind.
+            ("Box<I<L'a'>>", 0),
+            ("Box<I<u'a'>>", 0),
+            ("Box<W<u'a'>>", 0),
+            ("Box<G1<L'a'>>", 0),
+            ("Box<G1<(wchar_t)97>>", 0),
+            ("Box<M<L'a', 1>>", 0),
+            // Any number of class arguments deep, and through `const` / `volatile`.
+            ("Box<Box<Gi<L'a'>>>", 0),
+            ("Box<Box<Box<Gi<L'a'>>>>", 0),
+            ("Box<const Gi<L'a'>>", 0),
+            ("Box<const Gi<(wchar_t)97>>", 0),
+            ("Box<volatile Gi<L'a'>>", 0),
             ("Box<Gi<L'a'>>", 0),
             ("Box<Gi<(wchar_t)97>>", 0),
             ("Box<Gi<u'a'>>", 0),
             ("Box<Gi<(char16_t)97>>", 0),
             ("Box<Gi<(short)97>>", 0),
             ("Box<Gi<97u>>", 0),
+            // No `Gi<97l>` is defined, and `Gi<L'a'>` shows `Gi` takes any type.
+            ("Box<Gi<97l>>", 0),
             ("Box<Gw<97>>", 0),
             ("Box<Gw<(int)97>>", 0),
             ("Box<Gw<(short)97>>", 0),
@@ -6333,6 +6358,143 @@ int other() { return s2.a + d2.v + t2.x + td2.x + m2.y; }
             s = format!("struct {{ {s} }} m;");
         }
         format!("struct {name} {{ {s} }};\n")
+    }
+
+    /// Needs g++ (clang++ too when installed). An anonymous class used by many members
+    /// (`decltype(a) f0, f1, f2;`), nested, has its shape worked out once per lookup and
+    /// anonymous depth, not once per path to it (#769): 3 members a level, 16 levels deep,
+    /// took exponential time. 16 anonymous classes deep is still one class in two units,
+    /// 17 deep still never merged.
+    #[test]
+    fn reused_anonymous_classes_are_shaped_once() {
+        let fan = |levels: usize| {
+            let mut s = "struct { int z; } a0;".to_string();
+            for i in 1..levels {
+                let body: String = (0..3)
+                    .map(|k| format!("decltype(a{}) f{k}; ", i - 1))
+                    .collect();
+                s = format!("{s} struct {{ {body}}} a{i};");
+            }
+            format!("struct S {{ {s} }};\n")
+        };
+        let mut runs = vec![("g++", "-gdwarf-5", "g++", "-gdwarf-4 -fdebug-types-section")];
+        if std::process::Command::new("clang++")
+            .arg("--version")
+            .output()
+            .is_ok_and(|o| o.status.success())
+        {
+            runs.push((
+                "g++",
+                "-gdwarf-5",
+                "clang++",
+                "-gdwarf-5 -fdebug-types-section",
+            ));
+        }
+        for (i, run) in runs.into_iter().enumerate() {
+            // Anonymous classes nested: 8, 16 (the most compared), 17.
+            for (levels, merged) in [(8, true), (16, true), (17, false)] {
+                let ctx = format!("{run:?} {levels}");
+                let dir = crate::review::test_support::scratch(&format!("769-fan-{i}-{levels}"));
+                let d = fan(levels);
+                fs::write(
+                    dir.join("u1.cpp"),
+                    format!("{d}S *s1;\nint other();\nint main() {{ return other() + (int)sizeof(S); }}\n"),
+                )
+                .unwrap();
+                fs::write(
+                    dir.join("u2.cpp"),
+                    format!("{d}S *s2;\nint other() {{ return (int)sizeof(S); }}\n"),
+                )
+                .unwrap();
+                for (cc, flags, file) in [(run.0, run.1, "u1"), (run.2, run.3, "u2")] {
+                    let mut args = vec!["-std=c++17", "-O0", "-g", "-c"];
+                    args.extend(flags.split(' '));
+                    let src = format!("{file}.cpp");
+                    let obj = format!("{file}.o");
+                    args.extend([src.as_str(), "-o", obj.as_str()]);
+                    compile(&dir, cc, &args);
+                }
+                compile(&dir, "g++", &["u1.o", "u2.o", "-o", "m"]);
+                std::thread::sleep(std::time::Duration::from_millis(50));
+                let path = dir.join("m");
+                let path = path.to_str().unwrap();
+                ANONYMOUS_SHAPES.with(|n| n.set(0));
+                let got = type_layout(path, "S", 0).map(|(_, n, m)| (n, m.len()));
+                let shaped = ANONYMOUS_SHAPES.with(|n| n.get());
+                // Each anonymous class once per unit and depth it is reached at: at most
+                // levels * (levels + 1) / 2 a unit (some slack), where each path took 3^levels.
+                assert!(
+                    shaped <= 4 * levels * (levels + 1),
+                    "{ctx}: {shaped} shaped"
+                );
+                match merged {
+                    true => {
+                        let size = (0..levels as u32).map(|k| 4 * 3u64.pow(k)).sum::<u64>();
+                        let (n, members) = got.unwrap_or_else(|e| panic!("{ctx}: {e}"));
+                        assert_eq!(n, Some(size), "{ctx}");
+                        assert_eq!(members, levels, "{ctx}");
+                    }
+                    false => {
+                        let e = got.expect_err(&ctx).to_string();
+                        assert!(e.contains("cannot be selected by name"), "{ctx}: {e}");
+                    }
+                }
+            }
+        }
+    }
+
+    /// Definitions of one shape are one class only when no two of their template value
+    /// parameters disagree (#769): one that lists none bridges a `true` and a `false`,
+    /// but merges with neither, in whatever order they are found.
+    #[test]
+    fn alike_definitions_are_grouped_whatever_their_order() {
+        let shape: ClassShape = Some((Some(4), vec![]));
+        let other: ClassShape = Some((Some(8), vec![]));
+        let b = |v: i128| {
+            Some(Literal {
+                ty: Some("bool".into()),
+                value: v,
+                bits: Some((8, false)),
+            })
+        };
+        let bare: ClassIdentity = (shape.clone(), Some(vec![None]));
+        let yes: ClassIdentity = (shape.clone(), Some(vec![b(1)]));
+        let no: ClassIdentity = (shape.clone(), Some(vec![b(0)]));
+        let yes2: ClassIdentity = (shape.clone(), Some(vec![b(1)]));
+        let wide: ClassIdentity = (other, Some(vec![None]));
+        let all = [&bare, &yes, &no, &yes2, &wide];
+        // Every order of the five: the same entries, by identity.
+        let mut orders: Vec<Vec<usize>> = vec![vec![]];
+        for _ in 0..all.len() {
+            orders = orders
+                .into_iter()
+                .flat_map(|o| {
+                    (0..all.len())
+                        .filter(|i| !o.contains(i))
+                        .map(|i| {
+                            let mut o = o.clone();
+                            o.push(i);
+                            o
+                        })
+                        .collect::<Vec<_>>()
+                })
+                .collect();
+        }
+        assert_eq!(orders.len(), 120);
+        for order in orders {
+            let ids: Vec<&ClassIdentity> = order.iter().map(|&i| all[i]).collect();
+            let kinds = distinct_kinds(&ids);
+            let mut got: Vec<&ClassIdentity> = kinds.iter().map(|&k| ids[k]).collect();
+            got.sort_by_key(|id| format!("{id:?}"));
+            let mut want = vec![&bare, &yes, &no, &wide];
+            want.sort_by_key(|id| format!("{id:?}"));
+            assert_eq!(got, want, "{order:?}");
+        }
+        // Without the `false`, the bare one and both `true`s are one class.
+        let kinds = distinct_kinds(&[&yes, &bare, &yes2]);
+        assert_eq!(kinds, vec![0]);
+        let kinds = distinct_kinds(&[&bare, &wide, &yes]);
+        assert_eq!(kinds, vec![0, 1]);
     }
 
     /// Needs g++ (clang++ too when installed). Type units (`-fdebug-types-section`)
@@ -7514,17 +7676,6 @@ pub fn type_layout_live(
         .map_err(|ambiguous| anyhow!(ambiguous))
 }
 
-/// A class definition's [`ClassShape`] and template constants: two definitions with
-/// one shape and constants that do not disagree are one class.
-type ClassIdentity = (ClassShape, Option<Vec<Option<Literal>>>);
-
-/// Whether two [`ClassIdentity`]s are one class: the same shape, and template value
-/// parameters that do not disagree (producers leave out different parameters: gcc
-/// writes no `bool` value parameter for `_Storage<int, true>`, clang does).
-fn one_class(a: &ClassIdentity, b: &ClassIdentity) -> bool {
-    a.0 == b.0 && !literals_conflict(&a.1, &b.1)
-}
-
 /// A definition a requested type name may mean, as [`named_definitions`] finds it.
 struct Definition {
     seq: usize,
@@ -7559,6 +7710,7 @@ fn named_definitions(
     dwarf: &gimli::Dwarf<Reader<'_>>,
     name: &str,
     nest: usize,
+    memo: &ShapeMemo,
 ) -> Result<Vec<Definition>> {
     let asked = name.trim();
     // A leading `::` is the global scope: `::Node` is not `n1::Node`.
@@ -7628,7 +7780,8 @@ fn named_definitions(
             // `Box<Gi<97> >` for `Box<Gi<L'a'>>`) is taken only when each nested class
             // it holds is one the request's nested argument names (#773): the
             // `Gi<L'a'>` the request means, not the `Gi<97>` of another layout.
-            if !exact && !nested_classes_agree(dwarf, asked, spelled, u, offset, nest, &mut nested)
+            if !exact
+                && !nested_classes_agree(dwarf, asked, spelled, u, offset, nest, memo, &mut nested)
             {
                 return true;
             }
@@ -7644,7 +7797,7 @@ fn named_definitions(
                 exact,
                 canonical: alike,
                 typed,
-                identity: (class_shape(dwarf, u, &die), lits),
+                identity: (class_shape(dwarf, u, &die, memo), lits),
                 name: shown,
                 size,
                 unit: unit_label(dwarf, origin),
@@ -7655,15 +7808,21 @@ fn named_definitions(
     Ok(found)
 }
 
-/// Whether each nested class argument of a request (`Gi<L'a'>` of `Box<Gi<L'a'>>`) that
-/// a definition's name `spelled` spells otherwise once the constants' types are kept is
-/// the class the definition's template type parameter holds (#773): one of the
-/// definitions the argument names by its own lookup, typed constants matched against
-/// their `DW_TAG_template_value_parameter`s. So gcc's `Box<Gi<97> >` holding a
-/// `Gi<97>` of `int` is not `Box<Gi<L'a'>>` when `Gi<L'a'>` is another class, nor is
-/// clang's `Box<Gw<L'a'> >` the `Box<Gw<97>>` of a 4-byte `Gw<97>`, while clang's
-/// `Box<W<L'a'> >` of a `template <wchar_t V>` stays `Box<W<97>>`. A parameter that
-/// cannot be read (a pack, a declaration only) or a lookup nested 4 deep is not checked.
+/// How many template arguments deep a nested class argument is checked; one deeper is
+/// refused, not taken unchecked.
+const MAX_NESTED_LOOKUPS: usize = 16;
+
+/// Whether each nested class argument of a request (`Gi<L'a'>` of `Box<Gi<L'a'>>`,
+/// `const Gi<L'a'>` of `Box<const Gi<L'a'>>`) that a definition's name `spelled` spells
+/// otherwise once the constants' types are kept is the class the definition's template
+/// type parameter holds (#773): one of the definitions the argument names by its own
+/// lookup (itself checked so, any number of arguments deep), one class with it by
+/// [`distinct_kinds`]. So gcc's `Box<Gi<97> >` holding a `Gi<97>` of `int` is not
+/// `Box<Gi<L'a'>>` when `Gi<L'a'>` is another class, nor is clang's `Box<Gw<L'a'> >`
+/// the `Box<Gw<97>>` of a 4-byte `Gw<97>`. An argument no definition answers is the
+/// held class only as [`converts_to`] says. A parameter that cannot be read (a pack, a
+/// declaration only) is not checked.
+#[allow(clippy::too_many_arguments)]
 fn nested_classes_agree<'a>(
     dwarf: &gimli::Dwarf<Reader<'a>>,
     asked: &str,
@@ -7671,21 +7830,26 @@ fn nested_classes_agree<'a>(
     unit: &gimli::Unit<Reader<'a>>,
     offset: gimli::UnitOffset,
     nest: usize,
+    memo: &ShapeMemo,
     nested: &mut HashMap<String, Vec<ClassIdentity>>,
 ) -> bool {
     let (Some((_, req)), Some((_, cand))) = (template_split(asked), template_split(spelled)) else {
         return true;
     };
-    if req.len() != cand.len() || nest >= 4 {
+    if req.len() != cand.len() {
         return true;
     }
+    let req: Vec<&str> = req.into_iter().map(without_cv).collect();
     let checked: Vec<usize> = (0..req.len())
         .filter(|&i| req[i].contains('<') && literal_arg(req[i]).is_none())
         .collect();
     if checked.is_empty() {
         return true;
     }
-    let Some(held) = template_type_classes(dwarf, unit, offset) else {
+    if nest >= MAX_NESTED_LOOKUPS {
+        return false;
+    }
+    let Some(held) = template_type_classes(dwarf, unit, offset, memo) else {
         return true;
     };
     if held.len() != req.len() {
@@ -7696,7 +7860,7 @@ fn nested_classes_agree<'a>(
             return true;
         };
         let named = nested.entry(req[i].to_string()).or_insert_with(|| {
-            let found = named_definitions(dwarf, req[i], nest + 1).unwrap_or_default();
+            let found = named_definitions(dwarf, req[i], nest + 1, memo).unwrap_or_default();
             let tier = definition_tier(&found);
             // An integer written without a type is an `int` (a `long` past it) where
             // a class of that type is among them: `Gw<97>` is the `int` `Gw<97>`, not
@@ -7711,55 +7875,27 @@ fn nested_classes_agree<'a>(
                 false => natural.iter().map(|d| d.identity.clone()).collect(),
             }
         });
-        match named.is_empty() {
-            true => converts_to(dwarf, req[i], holds),
-            false => named.iter().any(|n| one_class(n, holds)),
+        if named.is_empty() {
+            return converts_to(dwarf, req[i], holds);
         }
+        // One class with one of them, as `find_type_layout` groups definitions: the
+        // held class is no entry of its own among them.
+        let mut ids: Vec<&ClassIdentity> = named.iter().collect();
+        ids.push(holds);
+        !distinct_kinds(&ids).contains(&(ids.len() - 1))
     })
 }
 
-/// Whether a nested class argument no definition answers by its own lookup
-/// (`I<L'a'>` of `Box<I<L'a'>>`, where the program has only `I<97>`) is the class `holds`
-/// by conversion (#773): each constant it writes has the value of the class's constant
-/// (no narrowing: `(unsigned __int128)-1` is not the `-1` of an `int`), and one of
-/// another type converts only where every instance of the template with the other
-/// arguments alike has a constant of the class's type there, as a `template <int V>` has
-/// (a `template <auto V>` with an `unsigned` and a `long` instance takes no
-/// `(char32_t)-1` for its `(unsigned)-1`).
-fn converts_to(dwarf: &gimli::Dwarf<Reader<'_>>, name: &str, holds: &ClassIdentity) -> bool {
-    let (Some((_, args)), Some(lits)) = (template_split(name), &holds.1) else {
-        return false;
-    };
-    if args.len() != lits.len() {
-        return false;
-    }
-    args.iter()
-        .zip(lits)
-        .enumerate()
-        .all(|(at, (a, held))| match (literal_arg(a), held) {
-            (Some(l), Some(h)) => {
-                let value = match l.ty.as_deref().and_then(integer_width) {
-                    Some((bits, signed)) => wrap_to(l.value, bits, signed),
-                    None => l.value,
-                };
-                value == h.value
-                    && (l.ty.is_none()
-                        || l.ty == h.ty
-                        || h.ty
-                            .as_deref()
-                            .is_some_and(|ty| one_parameter_type(dwarf, name, at, ty)))
-            }
-            (Some(_), None) => false,
-            // A constant the name does not read as one (`(unsigned __int128)-1`) is none
-            // of the class's.
-            (None, Some(_)) => false,
-            (None, None) => true,
-        })
-}
-
-/// Whether every definition of the template `name` instantiates whose other arguments
-/// read as `name`'s has a constant of type `ty` at argument `at` (see [`converts_to`]).
-fn one_parameter_type(dwarf: &gimli::Dwarf<Reader<'_>>, name: &str, at: usize, ty: &str) -> bool {
+/// Whether an instance of the template `name` instantiates, its other arguments
+/// reading as `name`'s, has a constant of a type other than `ty` at argument `at`: the
+/// parameter takes more than one type (see [`converts_to`]). No instance of another
+/// type says nothing: a `template <auto V>` may have one instance only.
+fn another_constant_type(
+    dwarf: &gimli::Dwarf<Reader<'_>>,
+    name: &str,
+    at: usize,
+    ty: &str,
+) -> bool {
     let asked = name.trim();
     let global = asked.starts_with("::");
     let asked = asked.strip_prefix("::").unwrap_or(asked);
@@ -7769,7 +7905,7 @@ fn one_parameter_type(dwarf: &gimli::Dwarf<Reader<'_>>, name: &str, at: usize, t
     };
     let head = name_head(last_component(asked));
     let own_name = |own: &str| own.contains('<') && name_head(own) == head;
-    let mut one = true;
+    let mut other = false;
     let walked = for_each_named_definition(
         dwarf,
         &head,
@@ -7783,20 +7919,91 @@ fn one_parameter_type(dwarf: &gimli::Dwarf<Reader<'_>>, name: &str, at: usize, t
                 && (0..args.len())
                     .filter(|&k| k != at)
                     .all(|k| canonical_type_name(args[k]) == canonical_type_name(req[k]));
-            if !others_alike {
-                return true;
+            if others_alike {
+                let lits = template_literals(dwarf, u, offset, 0);
+                other = lits
+                    .as_ref()
+                    .and_then(|l| l.get(at))
+                    .and_then(|l| l.as_ref())
+                    .and_then(|l| l.ty.as_deref())
+                    .is_some_and(|t| t != ty);
             }
-            let lits = template_literals(dwarf, u, offset, 0);
-            let typed = lits
-                .as_ref()
-                .and_then(|l| l.get(at))
-                .and_then(|l| l.as_ref())
-                .is_some_and(|l| l.ty.as_deref() == Some(ty));
-            one = typed;
-            typed
+            !other
         },
     );
-    walked.is_ok() && one
+    // Unreadable DWARF shows no other type, but takes no conversion either.
+    walked.is_err() || other
+}
+
+/// A type name without the `const` and `volatile` that qualify it (`const Gi<97>`,
+/// `Gi<97> const`), as a nested template argument may be written.
+fn without_cv(name: &str) -> &str {
+    let mut s = name.trim();
+    loop {
+        let before = s;
+        for q in ["const", "volatile"] {
+            if let Some(r) = s.strip_prefix(q).filter(|r| r.starts_with(' ')) {
+                s = r.trim_start();
+            }
+            if let Some(r) = s.strip_suffix(q).filter(|r| r.ends_with([' ', '>'])) {
+                s = r.trim_end();
+            }
+        }
+        if s == before {
+            return s;
+        }
+    }
+}
+
+/// Whether a nested class argument no definition answers by its own lookup is the
+/// class `holds` (#773). DWARF does not say whether a template's value parameter has a
+/// type (`template <int V>`) or takes any (`template <auto V>`), so a constant written
+/// with a type other than the held constant's is refused (`Gi<L'a'>` is not the `int`
+/// `Gi<97>`), except an integer type for an integer type of the same value written
+/// (`I<(short)97>` for an `int` `I<97>`, as before #773 when such casts were dropped)
+/// unless an instance of the template with the other arguments alike has a constant of
+/// another type there, which shows the parameter takes any (`Gi<(short)97>` is not the
+/// `int` `Gi<97>` where a `Gi<L'a'>` is defined); one written without a type needs the
+/// held constant's value; and a class argument (`Box<Gi<L'a'>>` of
+/// `Box<Box<Gi<L'a'>>>`) is refused, its own lookup having found no class it names.
+fn converts_to(dwarf: &gimli::Dwarf<Reader<'_>>, name: &str, holds: &ClassIdentity) -> bool {
+    let (Some((_, args)), Some(lits)) = (template_split(name), &holds.1) else {
+        return false;
+    };
+    if args.len() != lits.len() {
+        return false;
+    }
+    let plain = |ty: &str| {
+        integer_width(ty).is_some()
+            && !matches!(ty, "wchar_t" | "char8_t" | "char16_t" | "char32_t")
+    };
+    args.iter()
+        .zip(lits)
+        .enumerate()
+        .all(|(at, (a, held))| match (literal_arg(a), held) {
+            (Some(l), Some(h)) => match (l.ty.as_deref(), h.ty.as_deref()) {
+                (None, _) => l.value == h.value,
+                (Some(t), Some(ht)) if t == ht => {
+                    let value = match integer_width(t) {
+                        Some((bits, signed)) => wrap_to(l.value, bits, signed),
+                        None => l.value,
+                    };
+                    value == h.value
+                }
+                (Some(t), Some(ht)) => {
+                    plain(t)
+                        && plain(ht)
+                        && l.value == h.value
+                        && !another_constant_type(dwarf, name, at, ht)
+                }
+                (Some(_), None) => false,
+            },
+            (Some(_), None) => false,
+            // A constant the name does not read as one (`(unsigned __int128)-1`) is none
+            // of the class's.
+            (None, Some(_)) => false,
+            (None, None) => !a.contains('<'),
+        })
 }
 
 /// Whether each constant a template name writes without a type (`97` of `Gw<97>`) is,
@@ -7832,15 +8039,53 @@ fn untyped_constants_natural(name: &str, lits: &Option<Vec<Option<Literal>>>) ->
         })
 }
 
+/// The type a type reference `(other, at)` from `unit` names once typedefs, type unit
+/// stubs, `const` and `volatile` are passed: its unit (when not `unit`) and offset.
+fn unqualified_target<'a>(
+    dwarf: &gimli::Dwarf<Reader<'a>>,
+    unit: &gimli::Unit<Reader<'a>>,
+    mut other: Option<gimli::Unit<Reader<'a>>>,
+    mut at: gimli::UnitOffset,
+) -> (Option<gimli::Unit<Reader<'a>>>, gimli::UnitOffset) {
+    for _ in 0..8 {
+        let base = other.as_ref().unwrap_or(unit);
+        let (target, to) = layout_target(dwarf, base, at);
+        if target.is_some() {
+            other = target;
+        }
+        at = to;
+        let u = other.as_ref().unwrap_or(unit);
+        let next = match u.entry(at) {
+            Ok(die)
+                if matches!(
+                    die.tag(),
+                    gimli::DW_TAG_const_type | gimli::DW_TAG_volatile_type
+                ) =>
+            {
+                die.attr_value(gimli::DW_AT_type)
+                    .and_then(|v| resolve_ref(dwarf, u, v))
+            }
+            _ => None,
+        };
+        match next {
+            Some((Some(o), to)) => (other, at) = (Some(o), to),
+            Some((None, to)) => at = to,
+            None => break,
+        }
+    }
+    (other, at)
+}
+
 /// For each template parameter of the class definition at `offset`, in order, the
-/// [`ClassIdentity`] of the class definition a type parameter holds (through typedefs
-/// and type unit stubs); `None` for a value parameter, a template template parameter,
+/// [`ClassIdentity`] of the class definition a type parameter holds (through typedefs,
+/// `const`, `volatile` and type unit stubs); `None` for a value parameter, a template template parameter,
 /// or a type that is no class definition. `None` overall when a parameter pack or no
 /// parameter is written.
 fn template_type_classes<'a>(
     dwarf: &gimli::Dwarf<Reader<'a>>,
     unit: &gimli::Unit<Reader<'a>>,
     offset: gimli::UnitOffset,
+    memo: &ShapeMemo,
 ) -> Option<Vec<Option<ClassIdentity>>> {
     let mut tree = unit.entries_tree(Some(offset)).ok()?;
     let root = tree.root().ok()?;
@@ -7854,9 +8099,8 @@ fn template_type_classes<'a>(
                     .attr_value(gimli::DW_AT_type)
                     .and_then(|v| resolve_ref(dwarf, unit, v))
                     .and_then(|(other, at)| {
-                        let base = other.as_ref().unwrap_or(unit);
-                        let (target, at) = layout_target(dwarf, base, at);
-                        let u = target.as_ref().unwrap_or(base);
+                        let (target, at) = unqualified_target(dwarf, unit, other, at);
+                        let u = target.as_ref().unwrap_or(unit);
                         let die = u.entry(at).ok()?;
                         let class = matches!(
                             die.tag(),
@@ -7866,7 +8110,7 @@ fn template_type_classes<'a>(
                         );
                         (class && die.attr_value(gimli::DW_AT_declaration).is_none()).then(|| {
                             (
-                                class_shape(dwarf, u, &die),
+                                class_shape(dwarf, u, &die, memo),
                                 template_literals(dwarf, u, at, 0),
                             )
                         })
@@ -7910,21 +8154,17 @@ fn find_type_layout<'a>(
         true => own.contains('<') && name_head(own) == head,
         false => own == last,
     };
-    let found = named_definitions(dwarf, name, 0)?;
+    let memo = ShapeMemo::default();
+    let found = named_definitions(dwarf, name, 0, &memo)?;
     let tier = definition_tier(&found);
     let Some(first) = tier.first() else {
         return Ok(None);
     };
-    // One class: the same shape, and template value parameters that do not disagree
-    // (producers leave out different parameters: gcc writes no `bool` value parameter
-    // for `_Storage<int, true>`, clang does).
-    let same = |a: &Definition, b: &Definition| one_class(&a.identity, &b.identity);
-    let mut kinds: Vec<&Definition> = Vec::new();
-    for c in &tier {
-        if !kinds.iter().any(|k| same(k, c)) {
-            kinds.push(c);
-        }
-    }
+    let identities: Vec<&ClassIdentity> = tier.iter().map(|c| &c.identity).collect();
+    let kinds: Vec<&Definition> = distinct_kinds(&identities)
+        .into_iter()
+        .map(|i| tier[i])
+        .collect();
     if kinds.len() > 1 {
         // Entries of one name are told apart by the unit that defines them, too: shown,
         // not requestable.
@@ -7990,6 +8230,49 @@ fn find_type_layout<'a>(
         },
     )?;
     out.transpose().map(|layout| layout.map(Ok))
+}
+
+/// What tells one class definition from another: its [`ClassShape`] and its template
+/// value parameters, each `None` when the producer did not write it.
+type ClassIdentity = (ClassShape, Option<Vec<Option<Literal>>>);
+
+/// The different classes among definitions of one name, each by the index of its first
+/// definition in `ids`, whatever their order (#769). Definitions of one shape are one
+/// class when their template value parameters do not disagree (producers leave out
+/// different parameters: gcc writes no `bool` value parameter for `_Storage<int, true>`,
+/// clang does). Not disagreeing is not transitive (one listing no parameter is alike to
+/// `true` and to `false`), so when two of one shape disagree, none of that shape is
+/// merged: each set of parameters written is its own entry. Only definitions of one
+/// shape are ever merged.
+fn distinct_kinds(ids: &[&ClassIdentity]) -> Vec<usize> {
+    let mut shapes: Vec<Vec<usize>> = Vec::new();
+    for (i, id) in ids.iter().enumerate() {
+        match shapes.iter_mut().find(|g| ids[g[0]].0 == id.0) {
+            Some(g) => g.push(i),
+            None => shapes.push(vec![i]),
+        }
+    }
+    let mut kinds = Vec::new();
+    for g in shapes {
+        let agree = g.iter().enumerate().all(|(n, &a)| {
+            g[n + 1..]
+                .iter()
+                .all(|&b| !literals_conflict(&ids[a].1, &ids[b].1))
+        });
+        if agree {
+            kinds.push(g[0]);
+            continue;
+        }
+        let mut written: Vec<usize> = Vec::new();
+        for &i in &g {
+            if !written.iter().any(|&k| ids[k].1 == ids[i].1) {
+                written.push(i);
+            }
+        }
+        kinds.extend(written);
+    }
+    kinds.sort_unstable();
+    kinds
 }
 
 /// The unit a definition comes from, for telling apart two of one name: its compile
@@ -9478,8 +9761,9 @@ fn not_layout_pod<'a>(
 fn class_size_named(dwarf: &gimli::Dwarf<Reader<'_>>, name: &str) -> Option<u64> {
     let mut first: Option<ClassShape> = None;
     let mut agree = true;
+    let memo = ShapeMemo::default();
     for_each_class_keyed(dwarf, name, &mut |unit, e| {
-        let shape = class_shape(dwarf, unit, e);
+        let shape = class_shape(dwarf, unit, e, &memo);
         agree &= shape.is_some() && *first.get_or_insert_with(|| shape.clone()) == shape;
         agree
     });
@@ -9510,9 +9794,29 @@ fn class_shape<'a>(
     dwarf: &gimli::Dwarf<Reader<'a>>,
     unit: &gimli::Unit<Reader<'a>>,
     e: &gimli::DebuggingInformationEntry<Reader<'a>>,
+    memo: &ShapeMemo,
 ) -> ClassShape {
     let index = OpenDwarf::type_names(dwarf);
-    class_shape_at(dwarf, unit, e, index.as_deref(), 0)
+    class_shape_at(dwarf, unit, e, index.as_deref(), memo, 0)
+}
+
+/// The keys of anonymous classes [`shape_type_key`] has worked out in one lookup (#769),
+/// by unit (`.debug_types` or not, offset), DIE offset and anonymous `level`: one
+/// reused by many members (`struct { ... } a, b, c;`), nested, is hashed once, not once
+/// per path to it. `None` is a class whose shape holds a [`distinct_key`] (a type that
+/// could not be read whole, or one past [`MAX_ANONYMOUS_LEVELS`]): each use of it gets a
+/// fresh distinct key, as working it out again would.
+#[derive(Default)]
+struct ShapeMemo(std::cell::RefCell<HashMap<ShapeAt, Option<String>>>);
+
+/// Where [`ShapeMemo`] keeps an anonymous class: in `.debug_types` or not, the unit's
+/// offset, the DIE's offset in it, and its anonymous level.
+type ShapeAt = (bool, usize, usize, usize);
+
+#[cfg(test)]
+thread_local! {
+    /// How many anonymous class shapes [`shape_type_key`] has hashed on this thread.
+    static ANONYMOUS_SHAPES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 /// [`class_shape`] of a class `level` anonymous classes deep (an anonymous class is
@@ -9522,6 +9826,7 @@ fn class_shape_at<'a>(
     unit: &gimli::Unit<Reader<'a>>,
     e: &gimli::DebuggingInformationEntry<Reader<'a>>,
     index: Option<&TypeNameIndex>,
+    memo: &ShapeMemo,
     level: usize,
 ) -> ClassShape {
     let size = e
@@ -9562,9 +9867,15 @@ fn class_shape_at<'a>(
         });
         let ty = match (&vptr, &target) {
             (Some(_), _) => "_vptr".to_string(),
-            (None, Some((other, o))) => {
-                shape_type_key(dwarf, other.as_ref().unwrap_or(unit), *o, index, level, 0)
-            }
+            (None, Some((other, o))) => shape_type_key(
+                dwarf,
+                other.as_ref().unwrap_or(unit),
+                *o,
+                index,
+                memo,
+                level,
+                0,
+            ),
             (None, None) => "void".to_string(),
         };
         let location = member_location(m, unit.encoding());
@@ -9607,7 +9918,8 @@ fn distinct_key() -> String {
 /// templates in [`canonical_type_name`] form), an anonymous one by the typedef naming
 /// it, else (a class or union) by a hash of its own [`class_shape`], `level` being how
 /// many anonymous classes deep it is (following a type unit stub, typedef or qualifier
-/// costs no level, so every producer counts alike); pointers, references, arrays and
+/// costs no level, so every producer counts alike; one whose shape holds a
+/// [`distinct_key`] gets one too; each kept in `memo`); pointers, references, arrays and
 /// function types by what they are built from, a function type with its parameters
 /// (`int (int) *` is not `int (long) *`).
 fn shape_type_key<'a>(
@@ -9615,6 +9927,7 @@ fn shape_type_key<'a>(
     unit: &gimli::Unit<Reader<'a>>,
     offset: gimli::UnitOffset,
     index: Option<&TypeNameIndex>,
+    memo: &ShapeMemo,
     level: usize,
     hops: usize,
 ) -> String {
@@ -9622,7 +9935,7 @@ fn shape_type_key<'a>(
         return distinct_key();
     }
     if let Some((tu, to)) = signature_target(dwarf, unit, offset) {
-        return shape_type_key(dwarf, &tu, to, index, level, hops + 1);
+        return shape_type_key(dwarf, &tu, to, index, memo, level, hops + 1);
     }
     let Ok(die) = unit.entry(offset) else {
         return distinct_key();
@@ -9630,8 +9943,10 @@ fn shape_type_key<'a>(
     // The key of the type an attribute of `of` names.
     let follow = |v: Option<gimli::AttributeValue<Reader<'a>>>| match v {
         Some(v) => match resolve_ref(dwarf, unit, v) {
-            Some((None, o)) => shape_type_key(dwarf, unit, o, index, level, hops + 1),
-            Some((Some(other), o)) => shape_type_key(dwarf, &other, o, index, level, hops + 1),
+            Some((None, o)) => shape_type_key(dwarf, unit, o, index, memo, level, hops + 1),
+            Some((Some(other), o)) => {
+                shape_type_key(dwarf, &other, o, index, memo, level, hops + 1)
+            }
             None => distinct_key(),
         },
         None => "void".to_string(),
@@ -9718,11 +10033,33 @@ fn shape_type_key<'a>(
             if level >= MAX_ANONYMOUS_LEVELS {
                 return format!("{union}<anon>{}", distinct_key());
             }
-            let shape = class_shape_at(dwarf, unit, &die, index, level + 1);
-            use std::hash::{Hash, Hasher};
-            let mut h = std::collections::hash_map::DefaultHasher::new();
-            shape.hash(&mut h);
-            format!("{union}<anon>#{:016x}", h.finish())
+            // Its shape depends on nothing but the DIE and `level` (its members start
+            // their own hops afresh), so it is worked out once per lookup (#769).
+            let at = (in_types(unit), unit.header.offset().0, offset.0, level);
+            let held = memo.0.borrow().get(&at).cloned();
+            let hashed = match held {
+                Some(hashed) => hashed,
+                None => {
+                    #[cfg(test)]
+                    ANONYMOUS_SHAPES.with(|n| n.set(n.get() + 1));
+                    let shape = class_shape_at(dwarf, unit, &die, index, memo, level + 1);
+                    // One holding a distinct key is never equal to another: kept as such,
+                    // not as a hash that a later use would share.
+                    let unread = shape
+                        .as_ref()
+                        .is_some_and(|(_, kids)| kids.iter().any(|k| k.5.contains('\u{1}')));
+                    use std::hash::{Hash, Hasher};
+                    let mut h = std::collections::hash_map::DefaultHasher::new();
+                    shape.hash(&mut h);
+                    let hashed = (!unread).then(|| format!("#{:016x}", h.finish()));
+                    memo.0.borrow_mut().insert(at, hashed.clone());
+                    hashed
+                }
+            };
+            match hashed {
+                Some(hash) => format!("{union}<anon>{hash}"),
+                None => format!("{union}<anon>{}", distinct_key()),
+            }
         }
         gimli::DW_TAG_enumeration_type => {
             format!("enum {}", scoped().unwrap_or_else(|| "<anon>".into()))
