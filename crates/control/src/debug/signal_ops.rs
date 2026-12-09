@@ -739,7 +739,6 @@ pub(super) fn watch_for_mask_restore(
 /// (another `pthread_create`) unwatched.
 pub(super) fn start_mask_watch(task: &mut threads::Task) {
     task.mask_watch = None;
-    task.seccomp_filtered = None;
 }
 
 /// `/proc/<tid>/status`, for its signal sets.
@@ -863,12 +862,14 @@ fn sigtrap_state(tid: i32, mask: u64, watched: bool) -> threads::SigtrapAtCont {
 /// call with an 8-byte set it can read; SIGKILL and SIGSTOP are never blocked). `None`
 /// at any other stop, or for a call that leaves the block-all in place.
 ///
-/// Nor for a thread under a seccomp filter (`Task::seccomp_filtered`): a filter that
-/// returns an error for `rt_sigprocmask` fails the call after its entry stop, which
-/// leaves the block-all in place. The watch then waits for the call's exit stop, where
-/// the mask is read as it is.
+/// Not handled: a seccomp filter that fails `rt_sigprocmask` with an error (or a
+/// signal or trace verdict) does so after the entry stop, so the block-all would stay
+/// while its state is taken as the program's mask, as in `still_blocked_at_trap`'s
+/// gaps. Telling such a filter apart is not possible without CAP_SYS_ADMIN
+/// (`PTRACE_SECCOMP_GET_FILTER`), and every process in a container (Docker's default
+/// profile, Petard's sandbox) runs under a filter: skipping this for any filtered
+/// thread would give the watch back its exit stops wherever it matters.
 pub(super) fn sigtrap_after_mask_restore(
-    task: &mut threads::Task,
     tid: i32,
     at_cont: threads::SigtrapAtCont,
 ) -> Option<threads::SigtrapAtCont> {
@@ -876,19 +877,7 @@ pub(super) fn sigtrap_after_mask_restore(
         return None;
     };
     let after = mask_after_sigprocmask_entry(tid, mask)?;
-    if inside_block_all(after) {
-        return None;
-    }
-    let filtered = *task
-        .seccomp_filtered
-        .get_or_insert_with(|| seccomp_filtered(tid));
-    (!filtered).then(|| sigtrap_state(tid, after, false))
-}
-
-/// `tid` runs under seccomp (`Seccomp:` in its /proc status is not 0), or its status
-/// cannot be read.
-fn seccomp_filtered(tid: i32) -> bool {
-    sigset_in(&proc_status_sigsets(tid), "Seccomp:") != Some(0)
+    (!inside_block_all(after)).then(|| sigtrap_state(tid, after, false))
 }
 
 /// `AUDIT_ARCH_X86_64`, PTRACE_GET_SYSCALL_INFO's `arch` of a 64-bit call.

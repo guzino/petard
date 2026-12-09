@@ -137,7 +137,7 @@ impl DebugSession {
                 watch = watch_for_mask_restore(task, at_cont, traps_armed);
                 // The C library's restore of the mask, at its entry stop (#734).
                 if let Some(after) = watch
-                    .then(|| sigtrap_after_mask_restore(task, tid, at_cont))
+                    .then(|| sigtrap_after_mask_restore(tid, at_cont))
                     .flatten()
                 {
                     task.sigtrap_at_cont = Some(after);
