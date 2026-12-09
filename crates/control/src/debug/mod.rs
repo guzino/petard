@@ -130,6 +130,8 @@ pub(crate) use self::tasks::OWED_SIGSTOPS_TAKEN;
 #[cfg(test)]
 pub(crate) use self::tasks::SWALLOW_LATE;
 use self::tasks::*;
+#[cfg(test)]
+pub(crate) use self::tasks::{SendInHoldingSwallow, SEND_IN_HOLDING_SWALLOW};
 use self::threads_info::*;
 use self::type_layout::*;
 use self::unwind::*;

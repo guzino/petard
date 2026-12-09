@@ -299,8 +299,10 @@ impl DebugSession {
     pub(super) fn cont_inner(&mut self, deadline: Option<Instant>) -> Result<StopReason> {
         loop {
             let reason = self.resume_and_wait(deadline)?;
-            self.take_own_queued_sigstops();
+            // The process's owed SIGSTOP first: while it is queued, a user's `kill -STOP`
+            // merges into it, and each thread's take below is a resume and a wait (#676).
             self.take_owed_interrupt_sigstop();
+            self.take_own_queued_sigstops();
             if reason.kind != RESTARTED_CALL {
                 return Ok(reason);
             }
@@ -314,7 +316,9 @@ impl DebugSession {
     /// per signal number), be taken for Petard's on the next resume and swallowed, and
     /// be lost at `detach` (#676). So the thread takes it now (`swallow_queued_sigstop`),
     /// before it runs an instruction, and the user's is queued on its own. Not while a
-    /// timed-out `continue` left the target running.
+    /// timed-out `continue` left the target running. Run after the owed interrupt's
+    /// SIGSTOP is taken: a user's `kill -STOP` sent during these takes would merge into
+    /// that one, still queued, and be swallowed with it.
     fn take_own_queued_sigstops(&mut self) {
         let Some(slot) = self.active_pid.and_then(|p| self.targets.get(&p)) else {
             return;

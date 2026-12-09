@@ -556,6 +556,13 @@ int main(int argc, char **argv) {
         return usr1s == 1 && usr1_value == 0x77 ? 0 : 3;
     }
     int threads = argc > 1 ? atoi(argv[1]) : 3;
+    if (argc > 2 && strcmp(argv[2], "usr1") == 0) {
+        struct sigaction sa;
+        memset(&sa, 0, sizeof sa);
+        sa.sa_sigaction = on_usr1;
+        sa.sa_flags = SA_SIGINFO | SA_RESTART;
+        sigaction(SIGUSR1, &sa, 0);
+    }
     for (int i = 1; i < threads; i++) { pthread_t t; pthread_create(&t, 0, spin, 0); }
     spin(0);
 }
@@ -1382,5 +1389,86 @@ async fn a_worker_that_trapped_first_keeps_its_hit_once_its_sigstop_is_taken() {
         queued.is_empty() && !shared_pending(pid, libc::SIGSTOP),
         "a SIGSTOP is queued: own {queued:?}, stops {stops:?}, threads {listed}"
     );
+    tool(&state, "reset", json!({})).await;
+}
+
+/// `SEND_IN_HOLDING_SWALLOW` armed with `sig` (to the thread, or `to_process`), cleared
+/// on drop, a panic's unwinding included.
+struct SendInHoldingSwallowArmed;
+
+impl SendInHoldingSwallowArmed {
+    fn arm(sig: i32, to_process: bool) -> SendInHoldingSwallowArmed {
+        *send_in_holding_swallow_hook() = Some(crate::debug::SendInHoldingSwallow {
+            sig,
+            to_process,
+            sent_to: None,
+        });
+        SendInHoldingSwallowArmed
+    }
+
+    fn sent_to(&self) -> Option<i32> {
+        send_in_holding_swallow_hook().and_then(|h| h.sent_to)
+    }
+}
+
+impl Drop for SendInHoldingSwallowArmed {
+    fn drop(&mut self) {
+        *send_in_holding_swallow_hook() = None;
+    }
+}
+
+fn send_in_holding_swallow_hook(
+) -> std::sync::MutexGuard<'static, Option<crate::debug::SendInHoldingSwallow>> {
+    crate::debug::SEND_IN_HOLDING_SWALLOW
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+}
+
+/// #676: a user's `kill -STOP` sent while a trapped thread is resumed to take its own
+/// SIGSTOP of Petard's, with the interrupt's SIGSTOP still owed for the process, merged
+/// into that one and was swallowed with it: `detach` let the target go running. The
+/// owed one is taken first now, so the user's is queued on its own and kept.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_users_kill_stop_during_a_trapped_threads_take_is_kept() {
+    let _serial = crate::tracer::TEST_SERIAL.lock().await;
+    let (state, _root) = pthread_state("user-kill-stop-in-take", "tick", TICK_FIXTURE).await;
+    for round in 0..3 {
+        let armed = SendInHoldingSwallowArmed::arm(libc::SIGSTOP, true);
+        let pid = interrupt_lost_to_a_breakpoint(&state, 3).await;
+        assert!(
+            armed.sent_to().is_some(),
+            "round {round}: no trapped thread's take"
+        );
+        drop(armed);
+        bounded(&state, "detach", json!({}), pid).await;
+        stopped_untraced_then_continued(pid);
+        kill_and_reap(pid);
+    }
+}
+
+/// #676: a signal sent to a trapped thread just as it is resumed to take its own
+/// SIGSTOP of Petard's is the one it dequeues first. It already holds its trap, so the
+/// signal is queued to it again, not dropped: the program's handler runs for it exactly
+/// once, and the thread's held hit is still reported.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_signal_sent_during_a_trapped_threads_take_is_delivered_once() {
+    let _serial = crate::tracer::TEST_SERIAL.lock().await;
+    let (state, _root) = pthread_state("signal-in-take", "tick", TICK_FIXTURE).await;
+    let armed = SendInHoldingSwallowArmed::arm(libc::SIGUSR1, false);
+    let pid = interrupt_lost_to_a_breakpoint_in(&state, "tick", json!(["3", "usr1"])).await;
+    let thread = armed.sent_to().expect("no trapped thread's take") as i64;
+    drop(armed);
+    let mut stops = Vec::new();
+    for _ in 0..8 {
+        let stop = bounded(&state, "continue", json!({ "timeout_ms": 5000 }), pid).await;
+        stops.push(stop["stop_reason"].clone());
+    }
+    let held_hit = stops
+        .iter()
+        .any(|s| s["kind"] == "breakpoint" && s["tid"].as_i64() == Some(thread));
+    let usr1_stops = stops.iter().filter(|s| s["signal"] == "SIGUSR1").count();
+    assert!(held_hit, "{thread}'s held hit was not reported: {stops:?}");
+    assert!(usr1_stops <= 1, "{stops:?}");
+    assert_eq!(read_u64_at(&state, "usr1s").await, 1, "{stops:?}");
     tool(&state, "reset", json!({})).await;
 }

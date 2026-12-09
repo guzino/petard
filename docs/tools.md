@@ -138,6 +138,7 @@ A resume hands a thread one signal. When a thread holds two to deliver (a pass-t
 - Its siginfo is Petard's (`SI_TKILL`, `sender_pid` = Petard's pid), not the original: a SIGCHLD loses `si_pid`, `si_status` and its `CLD_*` code, and an `SI_QUEUE` signal its `si_value`. The kernel refuses a positive `si_code` (`CLD_*`) from another process, so `rt_tgsigqueueinfo` cannot rebuild them.
 - It goes to that thread even when it was sent to the process. The thread is stopped when it is queued and takes it on resume unless it blocks it by then, so it is lost only if the thread exits while still blocking it, where another thread could have taken a process-directed signal.
 - A signal a thread took more than once in its attach wait (several sends of one real-time signal) is held, and queued again, once.
+- A signal a thread dequeues at the moment Petard resumes it from a held trap or signal stop to take its own queued SIGSTOP (#676) is queued to it again with its sender kept: the sender's pid, uid and value stay, but a `kill` (`SI_USER`) or `tgkill` (`SI_TKILL`) goes as `SI_QUEUE` with value 0, since the kernel refuses those codes, like any positive one, from another process; a kernel-raised one (positive `si_code`) goes as Petard's `SI_TKILL`.
 
 ### Stop at exit
 
