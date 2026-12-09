@@ -3,6 +3,7 @@
 
 //! Type layouts, typed value rendering and field writes by name.
 
+use super::file_image::{self, FileImage};
 use super::*;
 
 impl DebugSession {
@@ -22,17 +23,14 @@ impl DebugSession {
         detail: bool,
         depth: usize,
     ) -> Result<serde_json::Value> {
-        let resolver = self.resolver()?;
+        // With an instance, virtual bases are placed from its vtable (#709), read only
+        // from the main module's read-only mappings (#718), whose file must be the one
+        // these maps name (#741).
+        let (maps, resolver) = self.regions_and_resolver()?;
         let path = resolver
             .main_module_path()
             .ok_or_else(|| anyhow!("no mapped ELF module for the target"))?;
         let tid = self.current_tid().ok();
-        // With an instance, virtual bases are placed from its vtable (#709), read only
-        // from the main module's read-only mappings (#718).
-        let maps = addr
-            .and(tid)
-            .and_then(|t| mem_regs::parse_maps(t.as_raw()).ok())
-            .unwrap_or_default();
         let source = Source::new(&resolver, &path, &maps);
         let read = |obj: u64, slot: u64, size: u8| {
             vtable_facts(&source, tid?, addr?.wrapping_add(obj), slot, size)
@@ -131,6 +129,10 @@ impl DebugSession {
             "member_count": total,
             "members": members,
         });
+        // Why no virtual base was placed from the module's file, when it was not read.
+        if let Some(why) = source.refusal() {
+            out["virtual_bases_refused"] = serde_json::json!(why);
+        }
         if !wanted.is_empty() {
             out["fields"] = wanted.echo();
             out["members_filtered_out"] = serde_json::json!(total - members.len());
@@ -149,16 +151,13 @@ impl DebugSession {
         field: &str,
         value: &Value,
     ) -> Result<(u64, String, Value)> {
-        let resolver = self.resolver()?;
+        let (maps, resolver) = self.regions_and_resolver()?;
         let path = resolver
             .main_module_path()
             .ok_or_else(|| anyhow!("no mapped ELF module for the target"))?;
         let depth = field.matches('.').count();
         // A virtual base is placed only from this live object's vtable (#709).
         let tid = self.current_tid().ok();
-        let maps = tid
-            .and_then(|t| mem_regs::parse_maps(t.as_raw()).ok())
-            .unwrap_or_default();
         let source = Source::new(&resolver, &path, &maps);
         let read = |obj: u64, slot: u64, size: u8| {
             vtable_facts(&source, tid?, base.wrapping_add(obj), slot, size)
@@ -183,6 +182,13 @@ impl DebugSession {
         let bytes = encode_field_value(value, kind, size)
             .map_err(|e| anyhow!("value for `{field}` ({}, {size} bytes): {e}", m.type_name))?;
         let Some(offset) = m.offset else {
+            if let (true, Some(why)) = (in_virtual, source.refusal()) {
+                bail!(
+                    "`{field}` is inside a virtual base of {resolved}, whose offset is read \
+                     from the object's vtable in the module's file, and that file was not \
+                     read: {why}; nothing written: write it by address instead"
+                );
+            }
             if in_virtual {
                 bail!(
                     "`{field}` is inside a virtual base of {resolved}, whose offset is read \
@@ -217,105 +223,29 @@ impl DebugSession {
 /// Where vtables and typeinfo may be read from (#718): the module whose DWARF gives the
 /// layout, and the target's mappings. Their words are read from that module's ELF file
 /// on disk (`image`, loaded on first use), not from the process: a program can rewrite
-/// its own vtable pages at runtime (`mprotect`), but not the binary.
+/// its own vtable pages at runtime (`mprotect`), but not the binary. The file is read only
+/// when it is the one mapped, and its parse is kept between calls (#741, see
+/// [`file_image::load`]).
 struct Source<'a> {
     resolver: &'a Resolver,
     path: &'a str,
-    maps: &'a [MapEntry],
-    image: std::cell::OnceCell<Option<FileImage>>,
+    maps: &'a [memory::MemRegion],
+    image: std::cell::OnceCell<std::result::Result<Arc<FileImage>, String>>,
 }
 
 /// A pointer word of the ELF file as the dynamic loader fills it in.
 #[derive(Debug, Clone)]
 enum FilePtr {
-    /// A runtime address in the module (a `RELATIVE` relocation, or the plain bytes of a
-    /// module that is not relocated).
+    /// A runtime address in the module (a `RELATIVE` or `RELR` relocation, or the plain
+    /// bytes of a module that is not relocated).
     Addr(u64),
     /// The mangled name of a symbol the word is relocated against, and the addend
     /// (`_ZTVN10__cxxabiv121__vmi_class_type_infoE` + 16).
     Sym(String, i64),
 }
 
-/// A dynamic relocation: the symbol's name (`None` for a `RELATIVE` one) and the addend;
-/// `None` for a kind Petard does not apply.
-type FileReloc = Option<(Option<String>, i64)>;
-
-/// The bytes of the module's ELF file and its dynamic relocations (#718).
-struct FileImage {
-    data: Vec<u8>,
-    /// `(link-time address, size, file offset)` of each section with bytes in the file.
-    sections: Vec<(u64, u64, u64)>,
-    /// Dynamic relocations by link-time address.
-    relocs: HashMap<u64, FileReloc>,
-}
-
-impl FileImage {
-    fn load(path: &str) -> Option<Self> {
-        use object::{Object, ObjectSection, ObjectSymbol, ObjectSymbolTable};
-        let data = std::fs::read(path).ok()?;
-        let file = object::File::parse(&*data).ok()?;
-        if file.format() != object::BinaryFormat::Elf || !file.is_little_endian() {
-            return None;
-        }
-        let sections = file
-            .sections()
-            .filter(|s| s.address() != 0)
-            .filter_map(|s| {
-                let (off, size) = s.file_range()?;
-                Some((s.address(), size, off))
-            })
-            .collect();
-        let relative = match file.architecture() {
-            object::Architecture::X86_64 => object::elf::R_X86_64_RELATIVE,
-            object::Architecture::I386 => object::elf::R_386_RELATIVE,
-            object::Architecture::Aarch64 => object::elf::R_AARCH64_RELATIVE,
-            _ => return None,
-        };
-        let dynsyms = file.dynamic_symbol_table();
-        let mut relocs = HashMap::new();
-        for (at, r) in file.dynamic_relocations().into_iter().flatten() {
-            let object::RelocationFlags::Elf { r_type } = r.flags() else {
-                relocs.insert(at, None);
-                continue;
-            };
-            let target = match r.target() {
-                object::RelocationTarget::Absolute if r_type == relative => Some(None),
-                object::RelocationTarget::Symbol(i) => dynsyms
-                    .as_ref()
-                    .and_then(|t| t.symbol_by_index(i).ok())
-                    .and_then(|s| s.name().ok().map(str::to_string))
-                    .map(Some),
-                _ => None,
-            };
-            let explicit = !r.has_implicit_addend();
-            relocs.insert(at, target.filter(|_| explicit).map(|t| (t, r.addend())));
-        }
-        Some(Self {
-            data,
-            sections,
-            relocs,
-        })
-    }
-
-    /// The `len` (at most 8) bytes at link-time address `at`, little-endian.
-    fn bytes(&self, at: u64, len: u64) -> Option<u64> {
-        let end = at.checked_add(len)?;
-        let (start, _, off) = *self
-            .sections
-            .iter()
-            .find(|(s, n, _)| *s <= at && end <= s.saturating_add(*n))?;
-        let from = usize::try_from(off.checked_add(at - start)?).ok()?;
-        let raw = self
-            .data
-            .get(from..from.checked_add(usize::try_from(len).ok()?)?)?;
-        let mut buf = [0u8; 8];
-        buf.get_mut(..raw.len())?.copy_from_slice(raw);
-        Some(u64::from_le_bytes(buf))
-    }
-}
-
 impl Source<'_> {
-    fn new<'a>(resolver: &'a Resolver, path: &'a str, maps: &'a [MapEntry]) -> Source<'a> {
+    fn new<'a>(resolver: &'a Resolver, path: &'a str, maps: &'a [memory::MemRegion]) -> Source<'a> {
         Source {
             resolver,
             path,
@@ -328,8 +258,15 @@ impl Source<'_> {
     fn file_at(&self, at: u64) -> Option<(&FileImage, u64, u64)> {
         let (path, link, bias) = self.resolver.module_of(at)?;
         (path == self.path).then_some(())?;
-        let image = self.image.get_or_init(|| FileImage::load(self.path));
-        Some((image.as_ref()?, link, bias))
+        let image = self
+            .image
+            .get_or_init(|| file_image::load(self.path, self.maps));
+        Some((image.as_ref().ok()?, link, bias))
+    }
+
+    /// Why the module's file was not read, once a vtable word was asked of it (#741).
+    fn refusal(&self) -> Option<&str> {
+        self.image.get()?.as_ref().err().map(String::as_str)
     }
 
     /// The constant `len`-byte word (offset-to-top, a vbase offset, typeinfo flags) at
