@@ -5354,7 +5354,7 @@ fn find_type_layout_in<'a>(
             .attr_value(gimli::DW_AT_byte_size)
             .and_then(|v| v.udata_value());
         let resolved = die_name(dwarf, u, &die).unwrap_or_else(|| name.to_string());
-        let anchor = Anchor::new(dwarf, u, offset, Some(0), size, live);
+        let anchor = Anchor::new(dwarf, u, offset, Some(0), size, live, false);
         let mut members = Vec::new();
         collect_members(
             dwarf,
@@ -5635,7 +5635,7 @@ fn collect_members<'a>(
             let anchor = match base_kind {
                 Some(_) => anchor,
                 None => {
-                    own_anchor = Anchor::new(dwarf, u, inner, at, msize, live);
+                    own_anchor = Anchor::new(dwarf, u, inner, at, msize, live, true);
                     &own_anchor
                 }
             };
@@ -5848,11 +5848,13 @@ fn typedef_name_of<'a>(
 /// The complete object that members' virtual bases are checked against (#718): the
 /// requested type, or a data member of class type inside it. Its scoped name (as a
 /// demangled RTTI name spells it, looked up only for a live object), its offset from the
-/// outermost object and its DWARF size.
+/// outermost object and its DWARF size. A data member is `exact`: always a complete
+/// object of its declared class, never a base of a more derived one.
 struct Anchor {
     name: Option<String>,
     at: Option<u64>,
     size: Option<u64>,
+    exact: bool,
 }
 
 impl Anchor {
@@ -5863,11 +5865,17 @@ impl Anchor {
         at: Option<u64>,
         size: Option<u64>,
         live: Option<&Live<'_>>,
+        exact: bool,
     ) -> Self {
         let name = live
             .and_then(|_| qualified_name(dwarf, unit, class))
             .map(|n| n.strip_prefix("::").map(str::to_string).unwrap_or(n));
-        Anchor { name, at, size }
+        Anchor {
+            name,
+            at,
+            size,
+            exact,
+        }
     }
 }
 
@@ -5887,7 +5895,8 @@ struct Placing<'p> {
 /// member of class type the subobject is in) where its DWARF layout puts it: the anchor's
 /// class is the object's class or one of its bases at the offset that the subobject's
 /// own DWARF offset in the anchor gives, or for a construction vtable the complete object
-/// being built, at its start. That object (from offset-to-top, or for a construction
+/// being built, at its start. A data member anchor must be the object itself (its class
+/// the RTTI's, or the complete one being built, at offset 0). That object (from offset-to-top, or for a construction
 /// vtable the complete object being built around it) must hold the anchor and all
 /// `placing.size` bytes of the base, measured with its class's DWARF size. `None`
 /// otherwise.
@@ -5924,12 +5933,19 @@ fn place_virtual_base<'a>(
     };
     let obj = i128::from(placing.obj);
     let begin = i128::from(here) - (obj - i128::from(anchor_at));
-    let anchored = facts
-        .subobjects
-        .iter()
-        .any(|(c, at)| c == name && i128::from(*at) == begin)
-        || matches!(&facts.construction,
-            Some((complete, before)) if complete == name && begin == -i128::from(*before));
+    let built = matches!(&facts.construction,
+        Some((complete, before)) if complete == name && begin == -i128::from(*before));
+    // A data member is a complete object of its class: a vtable of a class derived from it
+    // (a `W : Y` vptr copied into a `Y` member) would place bases past the member.
+    let anchored = built
+        || match (anchor.exact, &facts.construction) {
+            (true, Some(_)) => false,
+            (true, None) => begin == 0 && facts.subobjects.first().is_some_and(|(c, _)| c == name),
+            (false, _) => facts
+                .subobjects
+                .iter()
+                .any(|(c, at)| c == name && i128::from(*at) == begin),
+        };
     if !anchored {
         return None;
     }

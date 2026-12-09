@@ -713,7 +713,8 @@ async fn detailed_members(
 /// at its start (`g_x`, #718), and a `Z` whose `B` vptr is moved so that its virtual `L`
 /// offset slot reads B's own offset-to-top (`g_z2`, and a byte copy of it, #718), and
 /// `Y`s in `YBox`es whose `L2` vptr is Y's primary one (`g_yb`) or whose primary vptr is
-/// L2's (`g_ya`), each agreeing with itself but not with Y's layout (#718).
+/// L2's (`g_ya`), each agreeing with itself but not with Y's layout, and `Y` members
+/// holding the vptrs of classes derived from `Y` (`g_yw`, `g_yeb`, #718).
 const VIRTUAL_BASES_CPP: &str = r#"#include <cstring>
 #include <cxxabi.h>
 #include <typeinfo>
@@ -744,8 +745,12 @@ struct Z : A, B { int z; };
 struct L1 : L { int a1; };
 struct L2 : L { int a2; };
 struct Y : L1, L2 { int y; };
-struct YBox { Y y; long after[8]; } g_ya, g_yb, g_yc;
-struct Offs { long l_v, di_lv, di_rv, m2_m1, m2_w, m3_m1, m3_w, m3_v, big_v, p_ne, mv_v, mv_w, lc_v, x_lv, z_lv, yc_v; void *lc_this, *x_l, *yb_l2; };
+struct YBox { Y y; long after[8]; } g_ya, g_yb, g_yc, g_yw;
+struct YW : Y { int w; } g_w;
+struct BigY : Y { long pad[4]; } g_bigy;
+struct YEnd { long pre; Y y; } g_yeb, g_yend;
+struct Outer { int o; YBox inner; } g_outer;
+struct Offs { long l_v, di_lv, di_rv, m2_m1, m2_w, m3_m1, m3_w, m3_v, big_v, p_ne, mv_v, mv_w, lc_v, x_lv, z_lv, yc_v, outer_v, yend_v; void *lc_this, *x_l, *yb_l2; };
 AnonTd g_anon_td; L g_l; Diamond g_di; M2 g_m2; M3 g_m3; Offs g_offs; X g_x; Z g_z, g_z2;
 alignas(16) unsigned char g_zcopy[128];
 Big g_big; Many g_many; P g_p; MV g_mv;
@@ -792,11 +797,18 @@ int main() {
   g_offs.yb_l2 = static_cast<L2 *>(&g_yb.y);
   *(void **)static_cast<L2 *>(&g_yb.y) = *(void **)&g_yb.y;
   *(void **)&g_ya.y = *(void **)static_cast<L2 *>(&g_ya.y);
+  g_offs.outer_v = OFF(g_outer, static_cast<V *>(static_cast<L2 *>(&g_outer.inner.y)));
+  g_offs.yend_v = OFF(g_yend, static_cast<V *>(static_cast<L2 *>(&g_yend.y)));
+  // Genuine vptrs of classes derived from Y, in Y members.
+  *(void **)&g_yw.y = *(void **)&g_w;
+  *(void **)static_cast<L2 *>(&g_yw.y) = *(void **)static_cast<L2 *>(&g_w);
+  *(void **)&g_yeb.y = *(void **)&g_bigy;
+  *(void **)static_cast<L2 *>(&g_yeb.y) = *(void **)static_cast<L2 *>(&g_bigy);
   memcpy(g_arena, &g_big, 8);
   char *f = (char *)*(void ***)&g_many + 24;
   memcpy(g_fake_fn, &f, 8);
   DC dc;
-  return g_anon_td.at + g_l.v + g_di.v + (int)g_m2.w + (int)g_m3.w + g_raw[0] + dc.d + g_x.x + g_z.z + g_z2.z + g_ya.y.y + g_yb.y.y + g_yc.y.y;
+  return g_anon_td.at + g_l.v + g_di.v + (int)g_m2.w + (int)g_m3.w + g_raw[0] + dc.d + g_x.x + g_z.z + g_z2.z + g_ya.y.y + g_yb.y.y + g_yc.y.y + g_w.w + g_yw.y.y + g_yeb.y.y + g_outer.o;
 }
 "#;
 
@@ -835,7 +847,7 @@ async fn type_layout_places_virtual_bases_from_the_vtable() {
             };
             let layout = |ty: &str, addr: &str, member: &str| {
                 let state = state.clone();
-                let args = json!({ "type": ty, "addr": addr, "depth": 3, "detail": true });
+                let args = json!({ "type": ty, "addr": addr, "depth": 4, "detail": true });
                 let member = member.to_string();
                 async move {
                     let v = tool(&state, "type_layout", args).await;
@@ -895,6 +907,10 @@ async fn type_layout_places_virtual_bases_from_the_vtable() {
                 ("Z", "g_z", "B.L.V", off("z_lv")),
                 ("YBox", "g_yc", "y.L1.L.V", off("yc_v")),
                 ("YBox", "g_yc", "y.L2.L.V", off("yc_v")),
+                ("Outer", "g_outer", "inner.y.L1.L.V", off("outer_v")),
+                ("Outer", "g_outer", "inner.y.L2.L.V", off("outer_v")),
+                ("YEnd", "g_yend", "y.L1.L.V", off("yend_v")),
+                ("YEnd", "g_yend", "y.L2.L.V", off("yend_v")),
             ];
             for (ty, at, member, offset) in &want {
                 let m = layout(ty, at, member).await;
@@ -952,8 +968,9 @@ async fn type_layout_places_virtual_bases_from_the_vtable() {
             // an `L` asked for at the start of an `X`, where the vptr is the address point
             // of X's `A` (whose slot holds V2's offset, #718), at the start of a `Z` (or a
             // byte copy) whose `B` vptr is moved to list an `L` at 0, or a `Y` (or its
-            // `L1`/`L2`/`L`) whose vptrs were swapped between subobjects (#718): unknown,
-            // and writes refused with nothing written.
+            // `L1`/`L2`/`L`) whose vptrs were swapped between subobjects, or a `Y` member
+            // holding a derived class's vptrs (#718): unknown, and writes refused with
+            // nothing written.
             let read = |at: &str, len: u64| {
                 let state = state.clone();
                 let args = json!({ "addr": at, "len": len });
@@ -979,6 +996,10 @@ async fn type_layout_places_virtual_bases_from_the_vtable() {
                 ("Y", "g_ya", "L2.L.V"),
                 ("L", "g_ya", "V"),
                 ("L1", "g_ya", "L.V"),
+                ("YBox", "g_yw", "y.L1.L.V"),
+                ("YBox", "g_yw", "y.L2.L.V"),
+                ("YEnd", "g_yeb", "y.L1.L.V"),
+                ("YEnd", "g_yeb", "y.L2.L.V"),
             ] {
                 let v = layout(ty, at, member).await;
                 assert_eq!(v["offset"], Value::Null, "{run}: {ty} at {at}: {v}");
