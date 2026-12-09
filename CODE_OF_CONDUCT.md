@@ -60,8 +60,9 @@ representative at an online or offline event.
 
 Instances of abusive, harassing, or otherwise unacceptable behavior may be
 reported to the community leaders responsible for enforcement. For Petard,
-contact the maintainers via a private GitHub security advisory or by direct
-message to `@guzino`, the repository owner on GitHub.
+report it by opening an issue that asks for a private contact, without
+details, and the maintainer will follow up privately (the **Private contact
+request** issue form is for this).
 All complaints will be reviewed and investigated promptly and fairly.
 
 All community leaders are obligated to respect the privacy and security of the

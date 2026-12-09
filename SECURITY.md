@@ -6,7 +6,7 @@ Petard gives an AI agent a real debugger, memory writes and a shell inside a san
 
 Please report privately through GitHub's private vulnerability reporting: open the repository's **Security** tab and click **Report a vulnerability**. This opens a private advisory that only you and the maintainers can see.
 
-Until that button is available (GitHub offers private vulnerability reporting only once the repository is public), contact the maintainer by direct message on GitHub: `@guzino`.
+Until private vulnerability reporting is available, open an issue that says only that you have a security report to share — no details — and the maintainer will arrange a private channel. The **Private contact request** issue form is for this.
 
 Please do not open a public issue, pull request or discussion for a vulnerability.
 
@@ -39,7 +39,7 @@ These are documented in [docs/isolation.md](docs/isolation.md) and tracked. Repo
 
 - **The review store is writable by the agent's uid (#782, fix in review).** A shell can edit `/review/state.json`, swap a frozen revision's tree, or doctor a snapshot that a later restore reads back, without any route.
 - **`terminal` `git push` gets a host-minted write token, and the agent can write `/workspace/.petard/github_installation.json` (#783).** Where VCS operations should run is #779.
-- **Same-uid stand-ins and replay.** The agent runs as the same uid as both daemons, so it can kill one and listen on its port: the stand-in receives what the desktop app sends next (for example a model key typed in Settings), and a stand-in or same-uid ptrace can replay a captured signed request within the 60 s window, with the limits described in [docs/isolation.md](docs/isolation.md#human-only-routes-are-signed-by-the-desktop-app-778).
+- **Same-uid stand-ins and replay.** The agent runs as the same uid as both daemons, so a stand-in can kill a daemon and listen on its port. It receives what the desktop app sends next (for example a model key typed in Settings), and can replay a captured signed request to the real daemon within the 60 s window, with the limits described in [docs/isolation.md](docs/isolation.md#human-only-routes-are-signed-by-the-desktop-app-778). A same-uid ptrace of a daemon is refused (#775).
 - **Unsigned chat.** `POST /chat` and `/chat/steer` (the person's messages to the agent) are not signed yet; a steer also answers an open `ask_user` question.
 - **Remaining #772 gaps, tracked in #797** (see [Secrets and the agent's shell](docs/isolation.md#secrets-and-the-agents-shell-772)):
   - `PETARD_GIT_PASS` in git's environment: during a git network command run through `terminal`, or a project clone, the token is in the environment of git and its helpers, which are dumpable processes of the agent's uid, so another agent command can read it from `/proc/<pid>/environ` while git runs;
@@ -52,6 +52,6 @@ These are documented in [docs/isolation.md](docs/isolation.md) and tracked. Repo
 ## Out of scope
 
 - Attacks that need the host machine to be compromised already: for example reading the desktop app's signing key from the user's config directory, or tampering with the Docker daemon.
-- A misconfigured `.env` or compose setup: a wrong or leaked `PETARD_HUMAN_PUBKEY`, secrets committed to a repository, a credential given under a name the secret policy cannot recognise (the residual rule above), ports republished on `0.0.0.0`, or running with `docker run --init` / compose `init: true`, which makes the container's environment readable at `/proc/1/environ` (the shipped compose files do not use an init).
+- A misconfigured `.env` or compose setup: a wrong or leaked `PETARD_HUMAN_PUBKEY`, secrets committed to a repository, ports republished on `0.0.0.0`, or running with `docker run --init` / compose `init: true`, which makes the container's environment readable at `/proc/1/environ` (the shipped compose files do not use an init).
 - Bugs in the target programs you debug inside the sandbox; that is what the sandbox is for.
 - Findings from automated scanners without a demonstrated impact on the guarantees above.
