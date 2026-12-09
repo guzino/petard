@@ -4970,6 +4970,13 @@ int main() {
             ("A<'12'>", "A<'\\f'>"),
             ("A<'97'>", "A<(char)97>"),
             ("A<'9'>", "A<(char)9>"),
+            // An octal escape has at most 3 digits: these are ints of several characters.
+            ("A<'\\0101'>", "A<'A'>"),
+            ("A<'\\1011'>", "A<'\\t'>"),
+            ("A<'\\0000'>", "A<'\\0'>"),
+            ("A<'\\7777'>", "A<(char)-1>"),
+            ("A<'\\37777777577'>", "A<(char)127>"),
+            ("A<'\\47777777777'>", "A<(char)-1>"),
         ] {
             assert_ne!(canonical_type_name(a), canonical_type_name(b), "{a} / {b}");
             assert!(!same_type_spelling(a, b), "{a} / {b}");
@@ -7318,12 +7325,19 @@ fn char_literal(raw: &str) -> Option<u32> {
     if let Some(hex) = rest.strip_prefix('x') {
         return u64::from_str_radix(hex, 16).ok().map(|v| v as u8 as u32);
     }
-    // Octal of any length: gcc spells a negative `char` as its sign-extended 32-bit
-    // value, `(char)-1` as `'\37777777777'`; a `char` is its low byte.
-    (!rest.is_empty() && rest.len() <= 22)
-        .then(|| u64::from_str_radix(&rest, 8).ok())
-        .flatten()
-        .map(|v| v as u8 as u32)
+    // An octal escape has 1 to 3 digits; more make a literal of several characters
+    // (`'\0101'` is the int 2097, not `'A'`). The one longer form read is gcc's for a
+    // negative `char`, its sign-extended 32-bit value: `'\37777777600'` (-128) to
+    // `'\37777777777'` (-1), whose low byte is the `char`.
+    let octal = rest.bytes().all(|b| (b'0'..=b'7').contains(&b));
+    let negative = rest.len() == 11
+        && rest.starts_with("37777777")
+        && matches!(rest.as_bytes()[8], b'6' | b'7');
+    match (octal, rest.len()) {
+        (true, 1..=3) => u32::from_str_radix(&rest, 8).ok().filter(|v| *v <= 0o377),
+        (true, 11) if negative => u64::from_str_radix(&rest, 8).ok().map(|v| v as u8 as u32),
+        _ => None,
+    }
 }
 
 /// The bytes `N` below the vptr where the vtable holds the offset of the virtual base that

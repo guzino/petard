@@ -2061,3 +2061,61 @@ async fn type_layout_matches_template_spellings() {
         }
     }
 }
+
+/// The program of [`write_memory_keeps_multi_character_literals_apart`]: `'\0101'` is
+/// an `int` of two characters (2097), not the octal escape of `'A'`, so `gmc` is an
+/// `A<2097>` of 4 bytes beside the 1804-byte `A<'A'>`.
+const MULTI_CHAR_CPP: &str = r#"template <auto V> struct A { int x; };
+template <> struct A<'A'> { char big[1800]; int x; };
+A<'A'> gA; A<'\0101'> gmc; char g_after[4096];
+int g_marked;
+__attribute__((noinline)) void mark() {
+  asm volatile("" ::: "memory");
+  g_marked++;
+}
+int main() {
+  mark();
+  return gmc.x + gA.x + g_after[0];
+}
+"#;
+
+/// Needs g++ (clang++ too when installed). An octal escape has at most 3 digits (#718):
+/// `A<'\0101'>` is no `A<'A'>`, so `type_layout` does not lay it out as one and a
+/// `write_memory` by field to it writes nothing, rather than 1800 bytes past `gmc`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn write_memory_keeps_multi_character_literals_apart() {
+    let _serial = crate::tracer::TEST_SERIAL.lock().await;
+    let src = MULTI_CHAR_CPP;
+    let line_of = |text: &str| src.lines().position(|l| l.contains(text)).unwrap() + 1;
+    for cc in compilers("g++", "clang++") {
+        let flags = ["-std=c++17", "-O0", "-gdwarf-5", "-Wno-multichar"];
+        let run = cc.to_string();
+        let name = format!("debug-718-multichar-{cc}");
+        let state = cc_state(cc, "cpp", &name, "mc", src, &flags).await;
+        tool(&state, "launch", json!({ "binary": "mc" })).await;
+        stop_at(
+            &state,
+            json!(format!("mc.cpp:{}", line_of("g_marked++"))),
+            false,
+        )
+        .await;
+        let args = json!({ "type": "A<'\\0101'>", "addr": "gmc" });
+        match call_tool("type_layout", args, &state).await {
+            Ok(v) => {
+                let v = v.to_string();
+                assert!(!v.contains("A<'A'>"), "{run}: {v}");
+                assert!(!v.contains("1804"), "{run}: {v}");
+            }
+            Err(e) => assert!(e.to_string().contains("A<'\\0101'>"), "{run}: {e}"),
+        }
+        let read = json!({ "addr": "gmc", "len": 4096 });
+        let before = tool(&state, "read_memory", read.clone()).await["data_hex"].clone();
+        let args = json!({ "addr": "gmc", "type": "A<'\\0101'>", "field": "x", "value": 7 });
+        let written = call_tool("write_memory", args, &state).await;
+        assert!(written.is_err(), "{run}: {written:?}");
+        let after = tool(&state, "read_memory", read).await["data_hex"].clone();
+        assert_eq!(before, after, "{run}");
+        let exit = cont_to_exit(&state).await;
+        assert_eq!(exit["stop_reason"]["kind"], "exited", "{run}: {exit}");
+    }
+}
