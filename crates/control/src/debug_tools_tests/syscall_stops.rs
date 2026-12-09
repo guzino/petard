@@ -234,6 +234,10 @@ async fn a_thread_at_syscall_entry_does_not_take_a_queued_sigstop() {
     // A, resumed, must stop within the take's 100 ms grace; on a loaded machine it may
     // not be scheduled that soon (it is then stopped by a SIGSTOP of its own, and the
     // process's stays queued): try again.
+    // The first try is made with the tracer late (`SWALLOW_LATE`): A is sent its prod
+    // after it took the SIGSTOP. That prod is taken too, not left queued to be reported
+    // as a SIGSTOP by the `continue` below (#676).
+    crate::debug::SWALLOW_LATE.store(1, std::sync::atomic::Ordering::SeqCst);
     let a32 = a as i32;
     for _ in 0..20 {
         if shd() & stop_bit == 0 {
@@ -244,6 +248,8 @@ async fn a_thread_at_syscall_entry_does_not_take_a_queued_sigstop() {
             .await
             .unwrap();
     }
+    let late_left = crate::debug::SWALLOW_LATE.swap(0, std::sync::atomic::Ordering::SeqCst);
+    assert_eq!(late_left, 0, "A's take was not late");
     assert_eq!(shd() & stop_bit, 0, "A did not take the SIGSTOP");
 
     tool(&state, "remove_breakpoint", json!({ "id": bp["id"] })).await;

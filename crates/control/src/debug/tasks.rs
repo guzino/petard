@@ -20,6 +20,25 @@ pub(crate) static ABANDON_WAIT: std::sync::atomic::AtomicBool =
 pub(crate) static OWED_SIGSTOPS_TAKEN: std::sync::atomic::AtomicUsize =
     std::sync::atomic::AtomicUsize::new(0);
 
+/// Tests only: the next this many `swallow_queued_sigstop` calls find the tracer late
+/// (#676): preempted past `SWALLOW_GRACE` right after its first look, as if before the
+/// thread stopped, it sends the prod although the thread has stopped meanwhile. With
+/// `PETARD_TEST_SWALLOW_LATE` set in the environment, every call does.
+#[cfg(test)]
+pub(crate) static SWALLOW_LATE: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+
+/// Tests only: whether this `swallow_queued_sigstop` call finds the tracer late
+/// (`SWALLOW_LATE`).
+#[cfg(test)]
+fn swallow_late_for_test() -> bool {
+    use std::sync::atomic::Ordering;
+    std::env::var_os("PETARD_TEST_SWALLOW_LATE").is_some()
+        || SWALLOW_LATE
+            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1))
+            .is_ok()
+}
+
 /// Tests only: with `signals::SIGTRAP_AT_RESUME_PC_FOR_TEST` armed, log SIGTRAP's state
 /// `at_cont` that `resume_task` read for `tid`'s `PTRACE_CONT` (#742), beside what the
 /// resume itself logs.
@@ -931,11 +950,18 @@ impl DebugSession {
         }
         let mut deadline = Instant::now() + SWALLOW_GRACE;
         let mut prodded = false;
+        #[cfg(test)]
+        let mut late = swallow_late_for_test();
         let status = loop {
             match waitpid(tp, Some(WaitPidFlag::__WALL | WaitPidFlag::WNOHANG)) {
                 Ok(WaitStatus::StillAlive) | Err(Errno::EINTR) => {}
                 Ok(status) => break Some(status),
                 Err(_) => break None,
+            }
+            #[cfg(test)]
+            if std::mem::take(&mut late) {
+                std::thread::sleep(SWALLOW_GRACE + Duration::from_millis(50));
+                deadline = Instant::now();
             }
             if Instant::now() >= deadline {
                 if prodded {
