@@ -2,7 +2,7 @@ blank_issues_enabled: false
 contact_links:
   - name: Report a security vulnerability
     url: https://github.com/guzino/petard/security/advisories/new
-    about: Report vulnerabilities privately through a GitHub security advisory, not a public issue. See SECURITY.md.
-  - name: Documentation (Petard GitHub Wiki)
-    url: https://github.com/guzino/petard/wiki
-    about: Quick start, architecture and walkthroughs.
+    about: Report vulnerabilities privately through a GitHub security advisory, not a public issue. See SECURITY.md for the fallback contact until this form is available.
+  - name: Documentation
+    url: https://github.com/guzino/petard/tree/main/docs
+    about: Architecture, isolation, host and surface API, tools and CI docs in the docs/ folder.
