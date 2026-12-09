@@ -742,7 +742,8 @@ async fn a_lost_interrupts_sigstop_is_taken_without_a_sigcont() {
 
 /// `argv[1]`: a file the SIGCONT handler appends `C` to. `argv[2]` threads (1 by
 /// default) each spin for 10 ms and call `hit()`. With `argv[3]` `busy`, one more
-/// thread spins without ever calling `hit()`: it is always running.
+/// thread spins without ever calling `hit()`: it is always running. With `argv[3]`
+/// `blockusr1`, every thread blocks SIGUSR1 and one is left pending for the process.
 const CONT_FILE_FIXTURE: &str = r#"#include <fcntl.h>
 #include <pthread.h>
 #include <signal.h>
@@ -768,6 +769,13 @@ int main(int argc, char **argv) {
     fd = open(argv[1], O_WRONLY | O_CREAT | O_APPEND, 0644);
     signal(SIGCONT, on_cont);
     int threads = argc > 2 ? atoi(argv[2]) : 1;
+    if (argc > 3 && strcmp(argv[3], "blockusr1") == 0) {
+        sigset_t s;
+        sigemptyset(&s);
+        sigaddset(&s, SIGUSR1);
+        sigprocmask(SIG_BLOCK, &s, 0);
+        kill(getpid(), SIGUSR1);
+    }
     for (int i = 1; i < threads; i++) { pthread_t t; pthread_create(&t, 0, spin, 0); }
     if (argc > 3 && strcmp(argv[3], "busy") == 0) { pthread_t t; pthread_create(&t, 0, busy, 0); }
     spin(0);
@@ -850,6 +858,52 @@ async fn detach_after_an_interrupt_lost_to_a_breakpoint_runs_no_sigcont_handler(
         }
         let after_real = sigconts_handled(&file);
         kill_and_reap(pid);
+        assert!(
+            rows.iter().all(|r| matches!(r.1, 'R' | 'S') && r.2 == 0),
+            "round {round} ({threads} threads): {rows:?}"
+        );
+        assert_eq!(handled, 0, "round {round} ({threads} threads)");
+        assert_eq!(after_real, 1, "round {round}: a real SIGCONT is handled");
+    }
+}
+
+/// #676 (2): a lost interrupt's SIGSTOP queued for the process beside a signal the
+/// program blocks and that is lower-numbered (SIGUSR1, pending for the process) was not
+/// taken by a stopped thread: the blocked signal was counted as dequeued first. `detach`
+/// then discarded the SIGSTOP with a SIGCONT, whose handler the program ran. A blocked
+/// signal is not dequeued: the SIGSTOP is taken, the SIGUSR1 stays pending, and the
+/// handler runs only for a real SIGCONT.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_lost_interrupts_sigstop_is_taken_past_a_blocked_lower_signal() {
+    let _serial = crate::tracer::TEST_SERIAL.lock().await;
+    let (state, root) = pthread_state("lost-interrupt-blocked", "conts", CONT_FILE_FIXTURE).await;
+    for (round, threads) in [1, 3].into_iter().enumerate() {
+        let file = root.join(format!("conts-{round}"));
+        let pid = interrupt_lost_to_a_breakpoint_in(
+            &state,
+            "conts",
+            json!([file.to_str().unwrap(), threads.to_string(), "blockusr1"]),
+        )
+        .await;
+        assert!(
+            shared_pending(pid, libc::SIGUSR1),
+            "round {round} ({threads} threads): the blocked SIGUSR1 is not pending"
+        );
+        let still_queued = shared_pending(pid, libc::SIGSTOP);
+        bounded(&state, "detach", json!({}), pid).await;
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        let rows = thread_rows(pid);
+        let handled = sigconts_handled(&file);
+        if handled == 0 {
+            foreign_sigcont(pid);
+            std::thread::sleep(std::time::Duration::from_millis(200));
+        }
+        let after_real = sigconts_handled(&file);
+        kill_and_reap(pid);
+        assert!(
+            !still_queued,
+            "round {round} ({threads} threads): the SIGSTOP is still queued"
+        );
         assert!(
             rows.iter().all(|r| matches!(r.1, 'R' | 'S') && r.2 == 0),
             "round {round} ({threads} threads): {rows:?}"

@@ -579,6 +579,14 @@ pub(crate) static INTERRUPT_AT_TRAP_FOR: std::sync::Mutex<Option<InterruptAtTrap
 
 #[cfg(test)]
 impl DebugSession {
+    /// Tests only: `swallow_owed_sigstop` of the active target, tried by `tids` in that
+    /// order, as `take_owed_interrupt_sigstop` and `detach` try theirs (#676).
+    pub(crate) fn swallow_owed_sigstop_by(&mut self, tids: &[i32]) {
+        if let Some(pid) = self.active_pid {
+            self.swallow_owed_sigstop(pid, tids);
+        }
+    }
+
     /// `status`, the first stop of a `continue` of `pid`, reported by `tid`, is a trap
     /// that a test wants the deadline's SIGSTOP to lose to (`INTERRUPT_AT_TRAP_FOR`), with
     /// the other threads in the state it asks for: the caller sends that SIGSTOP.
