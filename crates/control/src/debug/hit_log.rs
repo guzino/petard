@@ -295,13 +295,11 @@ impl DebugSession {
         let mut logged = false;
         for (bp_id, condition, log, captures) in plans {
             if let Some(cond) = &condition {
-                // Compiled when set: no symbol lookup (no maps read) per hit.
-                let holds = cond
-                    .holds(&regs, |a, l| {
-                        let mut buf = vec![0u8; l];
-                        read_proc_mem(tid, a, &mut buf)?;
-                        Ok(buf)
-                    })
+                // Compiled when set: no symbol lookup (no maps read) per hit. The thread
+                // atoms (#458) see the hitting thread; `caller()` unwinds only when
+                // evaluation reaches it.
+                let holds = self
+                    .with_cond_ctx(tid, &regs, |ctx, read| cond.holds_in(&regs, read, ctx))
                     .unwrap_or(true);
                 if !holds {
                     continue;
@@ -401,13 +399,9 @@ impl DebugSession {
             let values = exprs
                 .iter()
                 .map(|expr| {
-                    expr.eval(regs, |a, l| {
-                        let mut buf = vec![0u8; l];
-                        read_proc_mem(tid, a, &mut buf)?;
-                        Ok(buf)
-                    })
-                    .ok()
-                    .and_then(|v| v["value"].as_u64())
+                    self.with_cond_ctx(tid, regs, |ctx, read| expr.eval_in(regs, read, ctx))
+                        .ok()
+                        .and_then(|v| v["value"].as_u64())
                 })
                 .collect();
             (names, values)
