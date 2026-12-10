@@ -365,7 +365,11 @@ impl DebugSession {
     /// by the step-off of the site.
     pub(super) fn cont_inner(&mut self, deadline: Option<Instant>) -> Result<StopReason> {
         loop {
-            let reason = self.resume_and_wait(deadline)?;
+            let reason = self.resume_and_wait(deadline);
+            // A deadlock's SIGSTOP (#468) is reported by the stop it brings, or lost
+            // to another stop (then owed, taken below): either way it is spent.
+            self.blocked_on = None;
+            let reason = reason?;
             // The process's owed SIGSTOP first: while it is queued, a user's `kill -STOP`
             // merges into it, and each thread's take below is a resume and a wait (#676).
             self.take_owed_interrupt_sigstop();
@@ -619,6 +623,9 @@ impl DebugSession {
                     slot.tasks.current = tid;
                 }
                 self.sync_ir_process("stopped");
+                if let Some(blocked) = self.blocked_on.take() {
+                    break blocked_reason(pid.as_raw(), tid, blocked);
+                }
                 break StopReason {
                     kind: "interrupted".into(),
                     signal: Some("SIGSTOP".into()),
@@ -633,6 +640,25 @@ impl DebugSession {
             };
         };
         Ok(reason)
+    }
+}
+
+/// The stop of a target found blocked on a stopped target of the session (#468): Petard
+/// SIGSTOPped it, as nothing else could ever have ended the `continue`.
+fn blocked_reason(pid: i32, tid: i32, blocked: blocked::BlockedOn) -> StopReason {
+    let child = blocked.child_pid;
+    StopReason {
+        kind: "blocked_on_stopped_target".into(),
+        signal: Some("SIGSTOP".into()),
+        tid: Some(tid),
+        note: Some(format!(
+            "pid {pid} is waiting ({}) for pid {child}, which Petard holds stopped: this \
+             continue could never have returned. select_target {child} and continue or \
+             detach it, then select_target {pid} and continue",
+            blocked.syscall
+        )),
+        blocked_on: Some(blocked),
+        ..Default::default()
     }
 }
 
