@@ -1716,21 +1716,32 @@ async fn unexpected_stop_report(
     reason: &Value,
     recent: &std::collections::VecDeque<String>,
 ) -> String {
-    let regs = tool(state, "get_regs", json!({})).await;
+    // `call_tool`, not `tool`: a failed read (no target, a target gone, an unreadable
+    // stack) goes into the report instead of panicking over the stop it is reporting.
     let hex = |v: Option<u64>| v.map_or_else(|| "?".to_string(), |v| format!("{v:#x}"));
-    let (rip, rsp) = (regs["regs"]["rip"].as_u64(), regs["regs"]["rsp"].as_u64());
-    let stack = match rsp {
-        Some(sp) => {
-            let read = tool(state, "read_memory", json!({ "addr": sp, "len": 16 })).await;
-            match hex::decode(text(&read["data_hex"])) {
-                Ok(b) if b.len() == 16 => {
-                    let word = |i: usize| u64::from_le_bytes(b[i..i + 8].try_into().unwrap());
-                    format!("[rsp] {:#x}, [rsp+8] {:#x}", word(0), word(8))
+    let (rip, rsp, stack) = match call_tool("get_regs", json!({}), state).await {
+        Err(e) => (None, None, format!("get_regs failed: {e:#}")),
+        Ok(regs) => {
+            let (rip, rsp) = (regs["regs"]["rip"].as_u64(), regs["regs"]["rsp"].as_u64());
+            let stack = match rsp {
+                None => format!("no rsp: {regs}"),
+                Some(sp) => {
+                    let args = json!({ "addr": sp, "len": 16 });
+                    match call_tool("read_memory", args, state).await {
+                        Err(e) => format!("[rsp] unreadable: {e:#}"),
+                        Ok(read) => match hex::decode(text(&read["data_hex"])) {
+                            Ok(b) if b.len() == 16 => {
+                                let word =
+                                    |i: usize| u64::from_le_bytes(b[i..i + 8].try_into().unwrap());
+                                format!("[rsp] {:#x}, [rsp+8] {:#x}", word(0), word(8))
+                            }
+                            _ => format!("[rsp] unreadable: {read}"),
+                        },
+                    }
                 }
-                _ => format!("[rsp] unreadable: {read}"),
-            }
+            };
+            (rip, rsp, stack)
         }
-        None => format!("no rsp: {regs}"),
     };
     let mut report = format!(
         "unexpected stop {reason}\n  rip {}, rsp {}, {stack}; f's breakpoint at {}\n  \
@@ -1744,6 +1755,30 @@ async fn unexpected_stop_report(
         report.push_str(&format!("\n  {i:2}: {r}"));
     }
     report
+}
+
+// #812: the unexpected-stop report keeps the stop and the stops before it when the
+// thread's registers cannot be read (here: no target at all) instead of panicking with
+// the read's error.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_unexpected_stop_report_survives_a_failed_register_read() {
+    let base = scratch("debug-812-report-no-target");
+    let root = base.join("workspace").join("projects").join("p1");
+    std::fs::create_dir_all(&root).unwrap();
+    let state = registered_state(&base, &root).await;
+    let reason = json!({ "kind": "signal", "signal": "SIGSEGV", "pc_hex": "0x7fffffffe4e8" });
+    let earlier = json!({ "kind": "breakpoint", "breakpoint_id": 1 }).to_string();
+    let recent = std::collections::VecDeque::from(vec![earlier.clone(), reason.to_string()]);
+    let report = unexpected_stop_report(&state, &json!({ "addr": 0x1234 }), &reason, &recent).await;
+    assert!(
+        report.starts_with(&format!("unexpected stop {reason}")),
+        "{report}"
+    );
+    assert!(report.contains("get_regs failed: "), "{report}");
+    assert!(report.contains("f's breakpoint at 0x1234"), "{report}");
+    assert!(report.contains("last 2 stops, oldest first:"), "{report}");
+    assert!(report.contains(&format!("\n   0: {earlier}")), "{report}");
+    assert!(report.contains(&format!("\n   1: {reason}")), "{report}");
 }
 
 /// What `storm_with_unfinished_step_offs` saw: the breakpoint's hits, the stops reported
