@@ -246,6 +246,8 @@ impl DebugSession {
                 signal_events: Vec::new(),
                 faults: Vec::new(),
                 signal_policy: SignalPolicy::default(),
+                stdin: None,
+                input: None,
             },
         );
         self.active_pid = Some(pid);

@@ -268,6 +268,7 @@ pub fn is_debugger_tool(name: &str) -> bool {
             | "force_return"
             | "signal_policy"
             | "send_signal"
+            | "write_stdin"
             | "maps"
             | "evaluate"
             | "runtime_info"
@@ -277,6 +278,110 @@ pub fn is_debugger_tool(name: &str) -> bool {
             | "addr_info"
             | "read_output"
     )
+}
+
+/// Count one debugger op in flight, or refuse `name` when another agent holds the lease.
+fn take_lease(
+    lease_arc: &Arc<std::sync::Mutex<DebuggerLeaseState>>,
+    name: &str,
+    caller: Option<&str>,
+) -> Result<DebuggerOpGuard> {
+    let mut lg = lease_arc.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(cur) = lg.lease.as_ref() {
+        if caller != Some(cur.holder_agent_id.as_str()) {
+            anyhow::bail!(
+                "debugger_lease_denied: tool `{name}` requires the exclusive debugger lease (held by `{}` at epoch {}, caller={:?})",
+                cur.holder_agent_id,
+                cur.lease_epoch,
+                caller,
+            );
+        }
+    }
+    lg.in_flight = lg.in_flight.saturating_add(1);
+    Ok(DebuggerOpGuard {
+        lease: Arc::clone(lease_arc),
+    })
+}
+
+/// `write_stdin`'s `{data, hex?, eof?}`: the bytes and the end-of-input flag.
+fn write_stdin_args(args: &Value) -> Result<(Vec<u8>, bool)> {
+    let data = args
+        .get("data")
+        .and_then(Value::as_str)
+        .ok_or_else(|| anyhow::anyhow!("data required (a string)"))?;
+    let bytes = match args.get("hex") {
+        None | Some(Value::Null) | Some(Value::Bool(false)) => data.as_bytes().to_vec(),
+        Some(Value::Bool(true)) => {
+            hex::decode(data.trim()).map_err(|e| anyhow::anyhow!("data is not hex: {e}"))?
+        }
+        Some(v) => anyhow::bail!("hex must be a boolean, got {v}"),
+    };
+    let eof = match args.get("eof") {
+        None | Some(Value::Null) => false,
+        Some(Value::Bool(b)) => *b,
+        Some(v) => anyhow::bail!("eof must be a boolean, got {v}"),
+    };
+    Ok((bytes, eof))
+}
+
+/// `write_stdin` while a `continue` runs on `pid` (#495). The continue holds the tracer
+/// and the session lock; this touches neither: only the input handle's own lock, through
+/// the writer the continue published on the interrupt gate. Lease and op events as for
+/// any call; the write is recorded on the handle like the others.
+fn write_stdin_running(
+    ctx: &McpCtx,
+    pid: i32,
+    writer: Option<crate::target_input::StdinWriter>,
+    args: &Value,
+    meta: &OpMeta,
+) -> Result<Value> {
+    let name = "write_stdin";
+    let op_id = ctx.events.next_op_id();
+    let t0 = now_ms();
+    ctx.events.emit_started(OpStarted {
+        op_id: op_id.clone(),
+        tool: name.into(),
+        args_summary: summarize_args(name, args),
+        target_pid: Some(pid),
+        press: press_on_start(name),
+        agent_id: meta.agent_id.clone(),
+        t0_unix_ms: t0,
+    });
+    let result = (|| {
+        let _lease = take_lease(&ctx.debugger_lease, name, meta.agent_id.as_deref())?;
+        let (bytes, eof) = write_stdin_args(args)?;
+        let writer = writer.ok_or_else(|| {
+            anyhow::anyhow!(
+                "target {pid}'s stdin is not a pipe or pty: write_stdin needs a target \
+                 launched with stdin \"pipe\" or \"pty\""
+            )
+        })?;
+        let mut out = writer.write(&bytes, eof)?;
+        out["mode"] = json!(writer.mode());
+        // Written while the continue runs: the result of that continue comes on its own.
+        out["while_running"] = json!(true);
+        Ok(out)
+    })();
+    let t1 = now_ms();
+    let (status, error) = match &result {
+        Ok(v) => (crate::events::EventBus::status_from_result(name, v), None),
+        Err(e) => ("failed".to_string(), Some(format!("{e:#}"))),
+    };
+    let ok = result.is_ok();
+    ctx.events.emit_ended(OpEnded {
+        op_id,
+        tool: name.into(),
+        status,
+        duration_ms: t1.saturating_sub(t0),
+        press: press_on_end(name, ok),
+        stop_reason: None,
+        error,
+        target_pid: Some(pid),
+        links: Vec::new(),
+        agent_id: meta.agent_id.clone(),
+        t1_unix_ms: t1,
+    });
+    result
 }
 
 struct DebuggerOpGuard {
@@ -397,7 +502,8 @@ pub fn tool_schemas() -> Value {
                     "aslr": { "type": "boolean", "default": false, "description": "Randomize the stack, heap, mmap and PIE base. Default false: launched with ADDR_NO_RANDOMIZE, so addresses from an earlier run still apply" },
                     "memory_profile": { "description": "Allocator and environment profile, a name or an array of names to combine (#506). strict: glibc malloc fills freed memory with 0xa5, tcache off, heap checks (GLIBC_TUNABLES glibc.malloc.perturb=165, tcache_count=0, check=3; LD_PRELOAD libc_malloc_debug.so.0 when the image has it; MALLOC_PERTURB_=165). deterministic: LC_ALL=C and TZ=UTC, ASLR off (refused with aslr: true; the launch fails when ASLR cannot be turned off). Merged with env and the inherited environment: a value from either wins on conflicts, an empty one too (nothing is added to an empty GLIBC_TUNABLES or LD_PRELOAD), and a set MALLOC_PERTURB_ keeps the perturb tunable out. The result echoes profile {name, env_applied, aslr}, also kept on the IR process node. asan comes with #499", "oneOf": [ { "type": "string", "enum": ["default", "strict", "deterministic"] }, { "type": "array", "items": { "type": "string", "enum": ["default", "strict", "deterministic"] } } ], "default": "default" },
                     "stop_at_exit": { "type": "string", "enum": ["process", "threads", "never"], "default": "process", "description": "Stop at the process exit (kind=exiting, after atexit handlers ran; cannot be cancelled), also at each thread exit (threads: kind=thread_exiting), or never" },
-                    "sanitizer": { "type": "string", "enum": ["auto", "off"], "default": "auto", "description": "auto: detect AddressSanitizer and stop at the bad access of its report (kind=sanitizer). off: no abort_on_error/halt_on_error defaults, no run to the entry point, no internal breakpoint (detect_leaks=0 is still set)" }
+                    "sanitizer": { "type": "string", "enum": ["auto", "off"], "default": "auto", "description": "auto: detect AddressSanitizer and stop at the bad access of its report (kind=sanitizer). off: no abort_on_error/halt_on_error defaults, no run to the entry point, no internal breakpoint (detect_leaks=0 is still set)" },
+                    "stdin": { "type": ["string", "object"], "description": "The target's stdin (#495). Absent or \"null\": /dev/null. {\"text\": string}: the text through a pipe, then end of file (a large text is flushed as the target reads; launch never waits). {\"file\": path}: a regular file of the project, relative to the project root, opened read-only (seekable): no absolute path, no .., no symlink on the way, no hard-linked file (nlink > 1 is refused); hashed as a stream up to 256 MiB, above that sha256 is null with a note. \"pipe\": a pipe that write_stdin feeds. \"pty\": a new pseudo-terminal of the sandbox (never a host terminal) as the target's controlling terminal and its stdin, stdout and stderr (isatty is true; its output, echo included, is read_output's stdout and stderr is merged into it; write_stdin \"\\u0003\" sends SIGINT through the line discipline). The result's stdin {mode, bytes, sha256 (text and file), file, tty, writes} is also on the IR process node; write_stdin appends {bytes, sha256, eof} to writes." }
                 },
                 "required": ["binary"]
             }
@@ -490,6 +596,19 @@ pub fn tool_schemas() -> Value {
                     "stop": { "type": "boolean", "description": "Stop continue and report the signal (kind=signal)." },
                     "pass": { "type": "boolean", "description": "Deliver the signal to the target on resume; false drops it." }
                 }
+            }
+        },
+        {
+            "name": "write_stdin",
+            "description": "Write to the active target's stdin when it was launched with stdin \"pipe\" or \"pty\" (#495); any other target is refused. What the pipe (or the pty's input queue) has room for is written at once, the rest is kept and flushed by a writer thread as the target reads: the call never waits for the target, which may be stopped. Returns written (bytes in the pipe now), pending (bytes still waiting), closed, mode and record {bytes, sha256, eof}, also appended to the launch's stdin.writes and the IR process node (at most 256 records; writes_not_recorded counts the rest). eof: after data, close the pipe once it is flushed, so the target reads end of file (later writes fail); on a pty it sends the end-of-file character ^D instead. On a pty the line discipline applies: \"\\u0003\" (^C) sends SIGINT to the target, which stops continue as a signal under signal_policy, and input is echoed into the output. read_output's stdin {mode, accepted, delivered, pending, closed} shows the progress. reset and detach close the write end. A write after the target closed its end fails (EPIPE) and leaves nothing pending. While a continue runs, write_stdin is not refused as target_running: it goes straight to the pipe or pty (the tracer is not involved), with while_running true, so a target blocked in read(0) is fed and that continue returns at its next stop. Op events show only bytes=N [hex] [eof], never the data.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "data": { "type": "string", "description": "Bytes to write: the string's UTF-8, or with hex true its hex digits" },
+                    "hex": { "type": "boolean", "default": false, "description": "data is hex (\"0a00ff\"), for bytes that are not UTF-8" },
+                    "eof": { "type": "boolean", "default": false, "description": "End the input after data (pipe: close it once flushed; pty: send ^D)" }
+                },
+                "required": ["data"]
             }
         },
         {
@@ -972,14 +1091,22 @@ pub fn tool_schemas() -> Value {
 pub struct McpCtx {
     pub state: Arc<Mutex<AppState>>,
     pub gate: Arc<InterruptGate>,
+    /// For `write_stdin` while a `continue` holds `state` (#495): its op events and its
+    /// lease check, without the session lock.
+    pub events: EventBus,
+    pub debugger_lease: Arc<std::sync::Mutex<DebuggerLeaseState>>,
 }
 
 impl McpCtx {
     pub fn new(app: AppState) -> Self {
         let gate = app.session.interrupt_gate();
+        let events = app.events.clone();
+        let debugger_lease = Arc::clone(&app.debugger_lease);
         Self {
             state: Arc::new(Mutex::new(app)),
             gate,
+            events,
+            debugger_lease,
         }
     }
 }
@@ -1246,6 +1373,19 @@ async fn dispatch(method: &str, params: Value, ctx: &McpCtx) -> Result<Value> {
                 .ok_or_else(|| anyhow::anyhow!("tools/call missing name"))?;
             let args = params.get("arguments").cloned().unwrap_or(json!({}));
             let meta = OpMeta::from_meta_value(params.get("_meta").or_else(|| args.get("_meta")));
+            // `write_stdin` during a `continue` (#495): straight to the target's pipe or
+            // pty, which the tracer never touches; feeding a target blocked in `read(0)`
+            // is what it is for. Not queued behind the continue, not refused.
+            if name == "write_stdin" {
+                if let Some((pid, writer)) = ctx.gate.running_stdin() {
+                    let value = write_stdin_running(ctx, pid, writer, &args, &meta)?;
+                    return Ok(json!({
+                        "content": [{ "type": "text", "text": serde_json::to_string_pretty(&value)? }],
+                        "structuredContent": value,
+                        "isError": false
+                    }));
+                }
+            }
             // Checked before the call is queued on the tracer, which a `continue` in
             // flight holds until the target stops (#468). A call that slips in between
             // this check and the queue still waits: the window is microseconds.
@@ -1300,26 +1440,7 @@ pub(crate) async fn call_tool_with_meta(
         });
 
         let lease_guard: Result<Option<DebuggerOpGuard>> = if is_debugger_tool(&name) {
-            let lease_arc = Arc::clone(&app.debugger_lease);
-            let mut lg = lease_arc.lock().unwrap_or_else(|e| e.into_inner());
-            if let Some(cur) = lg.lease.as_ref() {
-                if caller_agent_id.as_deref() != Some(cur.holder_agent_id.as_str()) {
-                    Err(anyhow::anyhow!(
-                        "debugger_lease_denied: tool `{name}` requires the exclusive debugger lease (held by `{}` at epoch {}, caller={:?})",
-                        cur.holder_agent_id,
-                        cur.lease_epoch,
-                        caller_agent_id,
-                    ))
-                } else {
-                    lg.in_flight = lg.in_flight.saturating_add(1);
-                    drop(lg);
-                    Ok(Some(DebuggerOpGuard { lease: lease_arc }))
-                }
-            } else {
-                lg.in_flight = lg.in_flight.saturating_add(1);
-                drop(lg);
-                Ok(Some(DebuggerOpGuard { lease: lease_arc }))
-            }
+            take_lease(&app.debugger_lease, &name, caller_agent_id.as_deref()).map(Some)
         } else {
             Ok(None)
         };
@@ -1372,6 +1493,10 @@ pub(crate) async fn call_tool_with_meta(
                 )?;
                 let profile = MemoryProfile::parse(args.get("memory_profile"))?;
                 let sanitizer = SanitizerMode::parse(args.get("sanitizer"))?;
+                let review = &app.review;
+                let stdin = crate::target_input::StdinSpec::parse(args.get("stdin"), |rel| {
+                    review.open_project_file(rel)
+                })?;
                 app.session.launch_profiled(
                     binary,
                     &arg_list,
@@ -1381,6 +1506,7 @@ pub(crate) async fn call_tool_with_meta(
                     stop_at_exit,
                     profile,
                     sanitizer,
+                    stdin,
                 )
             }
             "attach" => {
@@ -1488,6 +1614,10 @@ pub(crate) async fn call_tool_with_meta(
                 };
                 let (stop, pass) = (flag("stop")?, flag("pass")?);
                 app.session.signal_policy(&sigs, stop, pass)
+            }
+            "write_stdin" => {
+                let (bytes, eof) = write_stdin_args(&args)?;
+                app.session.write_stdin(&bytes, eof)
             }
             "send_signal" => {
                 let sig = match args.get("signal") {
