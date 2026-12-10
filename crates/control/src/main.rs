@@ -173,9 +173,24 @@ async fn main() -> Result<()> {
         }
     });
 
+    // However the serve loop ends, no `continue {trigger}` outlives petard-control: one
+    // still running would have no reaper and no timeout left (#771).
+    let _triggers = KillTriggersOnExit;
     match cli.transport {
         Transport::Tcp => serve_tcp(&cli.bind, state).await?,
         Transport::Stdio => serve_stdio(state).await?,
     }
     Ok(())
+}
+
+/// Kills the process group of every trigger still running when dropped.
+struct KillTriggersOnExit;
+
+impl Drop for KillTriggersOnExit {
+    fn drop(&mut self) {
+        let killed = trigger::kill_all_live("shutdown");
+        if !killed.is_empty() {
+            tracing::info!(?killed, "killed running triggers at shutdown");
+        }
+    }
 }

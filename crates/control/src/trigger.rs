@@ -13,22 +13,24 @@
 //! stdin from `/dev/null`, in its own process group, for at most `timeout_secs`
 //! (default 120, max 600).
 //!
-//! stdout and stderr go to one log file. `continue` never waits for the trigger: it
-//! returns as soon as the target stops, with the trigger's exit code and output when it
-//! has ended, or with `running: true` when it still runs. A running trigger is left
-//! running in the background (a client waiting for the reply of a server stopped at a
-//! breakpoint gets it on the next `continue`); its process group is killed when its
-//! timeout runs out. A reaper thread owns the child: it kills what the trigger left
-//! in its process group once the shell exits, reaps it, and writes the status file.
+//! stdout and stderr go through one pipe into one log file, at most [`MAX_LOG_BYTES`]
+//! of it (#771). `continue` never waits for the trigger: it returns as soon as the
+//! target stops, with the trigger's exit code and output when it has ended, or with
+//! `running: true` when it still runs. A running trigger is left running in the
+//! background (a client waiting for the reply of a server stopped at a breakpoint gets
+//! it on the next `continue`); its process group is killed when its timeout runs out,
+//! on `detach` / `reset` of its target, and when petard-control shuts down. A reaper
+//! thread owns the child: it kills what the trigger left in its process group once the
+//! shell exits, reaps it, and writes the status file.
 
 use anyhow::{anyhow, bail, Context, Result};
 use serde_json::{json, Value};
 use std::fs::File;
-use std::io::{Read, Seek, SeekFrom};
+use std::io::{Read, Seek, SeekFrom, Write};
 use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -36,12 +38,30 @@ use std::time::{Duration, Instant};
 pub const DEFAULT_TIMEOUT_SECS: u64 = 120;
 pub const MAX_TIMEOUT_SECS: u64 = 600;
 const MAX_COMMAND_CHARS: usize = 8_000;
-/// Bytes of output returned in the result; the log file keeps all of it.
+/// Bytes of output returned in the result; the log file keeps up to [`MAX_LOG_BYTES`].
 pub const MAX_OUTPUT_BYTES: usize = 32_000;
+/// Bytes of output one trigger's log file keeps (#771): later output is counted in
+/// `output_bytes` and dropped, after a [`LOG_CAP_MARKER`] line.
+pub const MAX_LOG_BYTES: u64 = 1024 * 1024;
+/// Trigger runs whose `.log` / `.status` files are kept in [`log_dir`]: starting a
+/// trigger deletes the oldest beyond this (a live trigger's never), so the directory
+/// holds at most about `KEEP_LOGS * MAX_LOG_BYTES` (#771).
+pub const KEEP_LOGS: usize = 32;
+/// Written once into a log that reached [`MAX_LOG_BYTES`].
+pub const LOG_CAP_MARKER: &str =
+    "\n[... trigger log capped at 1048576 bytes: later output is dropped (output_bytes counts it) ...]\n";
 /// How often the reaper looks for the shell's exit and the deadline.
 const POLL: Duration = Duration::from_millis(10);
+/// After the process group is killed, how long the reaper waits for the log copier to
+/// see the end of the output. A process that left the group (`setsid`) can keep the
+/// pipe open: then the copier drains on and the status is written without it.
+const COPY_GRACE: Duration = Duration::from_secs(1);
 
 static NEXT_ID: AtomicU64 = AtomicU64::new(1);
+
+/// Triggers whose shell is not reaped yet, for [`kill_all_live`] at shutdown and to keep
+/// their logs from [`prune_logs`].
+static LIVE: Mutex<Vec<Arc<Shared>>> = Mutex::new(Vec::new());
 
 /// The `trigger` argument of `continue`.
 #[derive(Debug, Clone)]
@@ -98,19 +118,58 @@ struct Ended {
     signal: Option<i32>,
     timed_out: bool,
     duration: Duration,
+    /// Killed by Petard before its timeout: `"detach"`, `"reset"` or `"shutdown"`.
+    stopped_by: Option<&'static str>,
 }
 
-/// A started trigger. Dropping it changes nothing: the reaper thread owns the process.
+/// What the reaper and the killers share.
+#[derive(Debug, Default)]
+struct Life {
+    /// The shell is reaped: its pid, and so the group id, may belong to another process.
+    reaped: bool,
+    stopped_by: Option<&'static str>,
+}
+
+/// The state a started trigger shares with its reaper and log copier.
 #[derive(Debug)]
-pub struct Trigger {
-    id: u64,
-    command: String,
+struct Shared {
     pgid: i32,
     log_path: PathBuf,
     status_path: PathBuf,
+    /// Held while the group is signalled and while the shell is reaped, so a kill never
+    /// reaches a group id the reaped shell's pid no longer holds.
+    life: Mutex<Life>,
+    ended: Mutex<Option<Ended>>,
+    /// Bytes the trigger wrote, those the log dropped included.
+    output_bytes: AtomicU64,
+    log_capped: AtomicBool,
+}
+
+impl Shared {
+    /// SIGKILL the trigger's process group unless its shell is already reaped. True when
+    /// it was signalled by this call.
+    fn kill(&self, why: &'static str) -> bool {
+        let Ok(mut life) = self.life.lock() else {
+            return false;
+        };
+        if life.reaped {
+            return false;
+        }
+        life.stopped_by.get_or_insert(why);
+        // SAFETY: kill takes plain integers; the group id is the unreaped shell's pid.
+        unsafe { libc::kill(-self.pgid, libc::SIGKILL) };
+        true
+    }
+}
+
+/// A started trigger. Dropping it changes nothing: the reaper thread owns the process.
+#[derive(Debug, Clone)]
+pub struct Trigger {
+    id: u64,
+    command: String,
     started: Instant,
     timeout: Duration,
-    ended: Arc<Mutex<Option<Ended>>>,
+    shared: Arc<Shared>,
 }
 
 fn log_dir() -> PathBuf {
@@ -122,6 +181,97 @@ pub fn start(spec: &TriggerSpec) -> Result<Trigger> {
     start_with_env(spec, std::env::vars_os())
 }
 
+/// SIGKILL the process group of every trigger still running in this process: at
+/// shutdown, so none outlives petard-control (#771). Returns the ids' process groups.
+pub fn kill_all_live(why: &'static str) -> Vec<i32> {
+    let live: Vec<Arc<Shared>> = LIVE.lock().map(|l| l.clone()).unwrap_or_default();
+    live.iter()
+        .filter(|s| s.kill(why))
+        .map(|s| s.pgid)
+        .collect()
+}
+
+/// Delete the `.log` / `.status` files of all but the newest `keep` trigger runs in
+/// `dir`, never those of a run in `live` (#771). Returns the stems deleted.
+fn prune_logs(dir: &Path, keep: usize, live: &[PathBuf]) -> Vec<String> {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return Vec::new();
+    };
+    let mut runs: std::collections::HashMap<String, std::time::SystemTime> =
+        std::collections::HashMap::new();
+    for entry in entries.flatten() {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        let Some(stem) = name
+            .strip_suffix(".log")
+            .or_else(|| name.strip_suffix(".status"))
+            .filter(|s| s.starts_with("trigger-"))
+        else {
+            continue;
+        };
+        let mtime = entry
+            .metadata()
+            .and_then(|m| m.modified())
+            .unwrap_or(std::time::UNIX_EPOCH);
+        let newest = runs.entry(stem.to_string()).or_insert(mtime);
+        *newest = (*newest).max(mtime);
+    }
+    let mut runs: Vec<(String, std::time::SystemTime)> = runs.into_iter().collect();
+    runs.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| b.0.cmp(&a.0)));
+    let is_live = |stem: &str| {
+        live.iter()
+            .any(|p| p.file_stem().is_some_and(|s| s == stem))
+    };
+    let mut deleted = Vec::new();
+    for (stem, _) in runs.into_iter().skip(keep) {
+        if is_live(&stem) {
+            continue;
+        }
+        for ext in ["log", "status"] {
+            let _ = std::fs::remove_file(dir.join(format!("{stem}.{ext}")));
+        }
+        deleted.push(stem);
+    }
+    deleted
+}
+
+/// Before exec, in the forked child: every signal back to its default action. An
+/// ignored signal stays ignored across exec, and petard-control, started as a
+/// background job of the entrypoint, ignores SIGINT and SIGQUIT (#771).
+fn default_signal_actions() -> std::io::Result<()> {
+    for sig in 1..=64 {
+        if sig == libc::SIGKILL || sig == libc::SIGSTOP {
+            continue;
+        }
+        // SAFETY: signal() is async-signal-safe; an invalid number only fails.
+        unsafe { libc::signal(sig, libc::SIG_DFL) };
+    }
+    Ok(())
+}
+
+/// Copy the trigger's output into its log, at most [`MAX_LOG_BYTES`] of it, counting
+/// all of it, until every writer closed the pipe.
+fn copy_capped(mut from: impl Read, mut log: File, shared: &Shared) {
+    let mut buf = vec![0u8; 64 * 1024];
+    let mut kept = 0u64;
+    loop {
+        let n = match from.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => n,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(_) => break,
+        };
+        shared.output_bytes.fetch_add(n as u64, Ordering::Relaxed);
+        let take = (MAX_LOG_BYTES - kept).min(n as u64) as usize;
+        if take > 0 {
+            let _ = log.write_all(&buf[..take]);
+            kept += take as u64;
+        }
+        if take < n && !shared.log_capped.swap(true, Ordering::Relaxed) {
+            let _ = log.write_all(LOG_CAP_MARKER.as_bytes());
+        }
+    }
+}
+
 /// [`start`] with the environment the trigger's is cut from given as `env`.
 fn start_with_env(
     spec: &TriggerSpec,
@@ -129,19 +279,30 @@ fn start_with_env(
 ) -> Result<Trigger> {
     let dir = log_dir();
     std::fs::create_dir_all(&dir).with_context(|| format!("create {}", dir.display()))?;
+    {
+        let live: Vec<PathBuf> = LIVE
+            .lock()
+            .map(|l| l.iter().map(|s| s.log_path.clone()).collect())
+            .unwrap_or_default();
+        // One slot for the run about to start.
+        prune_logs(&dir, KEEP_LOGS.saturating_sub(1), &live);
+    }
     let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
     let stem = format!("trigger-{}-{id}", std::process::id());
     let log_path = dir.join(format!("{stem}.log"));
     let status_path = dir.join(format!("{stem}.status"));
     let log = File::create(&log_path).with_context(|| format!("create {}", log_path.display()))?;
+    let (reader, writer) = std::io::pipe().context("create the trigger's output pipe")?;
     let mut cmd = Command::new("/bin/sh");
     cmd.arg("-c")
         .arg(&spec.command)
         .stdin(Stdio::null())
-        .stdout(log.try_clone()?)
-        .stderr(log)
+        .stdout(writer.try_clone()?)
+        .stderr(writer)
         // Its own process group, so the timeout stops everything the trigger started.
         .process_group(0);
+    // SAFETY: the hook only calls signal(), which is async-signal-safe.
+    unsafe { cmd.pre_exec(default_signal_actions) };
     if let Some(cwd) = spec.cwd.as_deref().filter(|d| d.is_dir()) {
         cmd.current_dir(cwd);
     }
@@ -149,28 +310,56 @@ fn start_with_env(
     cmd.env_clear()
         .envs(crate::sandbox_env::for_agent_command(env));
     let started = Instant::now();
-    let child = cmd.spawn().map_err(|e| anyhow!("spawn trigger: {e}"))?;
+    let spawned = cmd.spawn();
+    // The command holds this process's write end of the pipe: without dropping it the
+    // copier never sees the end of the output.
+    drop(cmd);
+    let child = spawned.map_err(|e| anyhow!("spawn trigger: {e}"))?;
     let pgid = child.id() as i32;
-    let ended = Arc::new(Mutex::new(None));
-    let reaper = {
-        let ended = Arc::clone(&ended);
-        let status_path = status_path.clone();
-        let deadline = started + spec.timeout;
-        move || reap(child, pgid, started, deadline, &ended, &status_path)
-    };
-    std::thread::Builder::new()
-        .name(format!("petard-trigger-{id}"))
-        .spawn(reaper)
-        .context("spawn the trigger's reaper thread")?;
-    Ok(Trigger {
-        id,
-        command: spec.command.clone(),
+    let shared = Arc::new(Shared {
         pgid,
         log_path,
         status_path,
+        life: Mutex::new(Life::default()),
+        ended: Mutex::new(None),
+        output_bytes: AtomicU64::new(0),
+        log_capped: AtomicBool::new(false),
+    });
+    if let Ok(mut live) = LIVE.lock() {
+        live.push(Arc::clone(&shared));
+    }
+    let (copied_tx, copied_rx) = std::sync::mpsc::channel::<()>();
+    let copier = {
+        let shared = Arc::clone(&shared);
+        move || {
+            copy_capped(reader, log, &shared);
+            let _ = copied_tx.send(());
+        }
+    };
+    let reaper = {
+        let shared = Arc::clone(&shared);
+        let deadline = started + spec.timeout;
+        move || reap(child, started, deadline, &shared, copied_rx)
+    };
+    let threads = std::thread::Builder::new()
+        .name(format!("petard-trigger-log-{id}"))
+        .spawn(copier)
+        .and_then(|_| {
+            std::thread::Builder::new()
+                .name(format!("petard-trigger-{id}"))
+                .spawn(reaper)
+        });
+    if let Err(e) = threads {
+        // Without a reaper nothing would ever stop or reap it.
+        shared.kill("shutdown");
+        return Err(anyhow!("spawn the trigger's threads: {e}"));
+    }
+    Ok(Trigger {
+        id,
+        command: spec.command.clone(),
         started,
         timeout: spec.timeout,
-        ended,
+        shared,
     })
 }
 
@@ -192,12 +381,12 @@ fn exited(pid: i32) -> bool {
 
 fn reap(
     mut child: Child,
-    pgid: i32,
     started: Instant,
     deadline: Instant,
-    ended: &Mutex<Option<Ended>>,
-    status_path: &Path,
+    shared: &Shared,
+    copied: std::sync::mpsc::Receiver<()>,
 ) {
+    let pgid = shared.pgid;
     let timed_out = loop {
         if exited(pgid) {
             break false;
@@ -207,19 +396,30 @@ fn reap(
         }
         std::thread::sleep(POLL);
     };
-    // At the timeout: everything the trigger started. After the shell exited: what it
-    // left running in its group (`client &`), which nothing would reap or stop.
-    // SAFETY: kill takes plain integers; the group id is the unreaped shell's pid.
-    unsafe { libc::kill(-pgid, libc::SIGKILL) };
-    let status = child.wait().ok();
+    let (status, stopped_by) = {
+        let mut life = shared.life.lock().unwrap_or_else(|e| e.into_inner());
+        // At the timeout: everything the trigger started. After the shell exited: what
+        // it left running in its group (`client &`), which nothing would reap or stop.
+        // SAFETY: kill takes plain integers; the group id is the unreaped shell's pid.
+        unsafe { libc::kill(-pgid, libc::SIGKILL) };
+        let status = child.wait().ok();
+        life.reaped = true;
+        (status, life.stopped_by)
+    };
+    if let Ok(mut live) = LIVE.lock() {
+        live.retain(|s| !std::ptr::eq(Arc::as_ptr(s), shared));
+    }
+    // The rest of the output, now that the group is gone.
+    let _ = copied.recv_timeout(COPY_GRACE);
     let end = Ended {
         exit_code: status.and_then(|s| s.code()),
         signal: status.and_then(|s| s.signal()),
-        timed_out,
+        timed_out: timed_out && stopped_by.is_none(),
         duration: started.elapsed(),
+        stopped_by,
     };
-    let _ = std::fs::write(status_path, ended_json(&end).to_string() + "\n");
-    if let Ok(mut slot) = ended.lock() {
+    let _ = std::fs::write(&shared.status_path, ended_json(&end).to_string() + "\n");
+    if let Ok(mut slot) = shared.ended.lock() {
         *slot = Some(end);
     }
 }
@@ -232,6 +432,9 @@ fn ended_json(end: &Ended) -> Value {
     });
     if let Some(sig) = end.signal {
         out["signal"] = json!(crate::siginfo::signal_name(sig));
+    }
+    if let Some(why) = end.stopped_by {
+        out["stopped_by"] = json!(why);
     }
     out
 }
@@ -276,18 +479,20 @@ impl Trigger {
     /// The trigger's state for the `continue` result, read now: `continue` never waits
     /// for it.
     pub fn report(&self) -> Value {
-        let ended = self.ended.lock().ok().and_then(|e| *e);
-        let (output, truncated, bytes) = read_capped(&self.log_path);
+        let s = &self.shared;
+        let ended = s.ended.lock().ok().and_then(|e| *e);
+        let (output, truncated, _) = read_capped(&s.log_path);
         let mut out = json!({
             "started": true,
             "id": self.id,
             "command": self.command,
-            "pgid": self.pgid,
+            "pgid": s.pgid,
             "running": ended.is_none(),
             "output": output,
             "output_truncated": truncated,
-            "output_bytes": bytes,
-            "log_path": self.log_path.display().to_string(),
+            "output_bytes": s.output_bytes.load(Ordering::Relaxed),
+            "log_path": s.log_path.display().to_string(),
+            "log_capped": s.log_capped.load(Ordering::Relaxed),
             "timeout_secs": self.timeout.as_secs(),
         });
         match ended {
@@ -299,24 +504,40 @@ impl Trigger {
             }
             None => {
                 out["duration_ms"] = json!(self.started.elapsed().as_millis() as u64);
-                out["status_path"] = json!(self.status_path.display().to_string());
+                out["status_path"] = json!(s.status_path.display().to_string());
                 out["note"] = json!(format!(
                     "the target stopped while the trigger still runs: it keeps running in the \
-                     background (process group {pgid}) until it exits or timeout_secs runs out, \
-                     when its process group is killed. Read its output (log_path) and, once it \
-                     ended, its exit status (status_path) with terminal; stop it early with \
-                     `kill -KILL -- -{pgid}`",
-                    pgid = self.pgid
+                     background (process group {pgid}) until it exits, timeout_secs runs out, \
+                     or the target is detached or reset, when its process group is killed. \
+                     Read its output (log_path) and, once it ended, its exit status \
+                     (status_path) with terminal; stop it early with `kill -KILL -- -{pgid}`",
+                    pgid = s.pgid
                 ));
             }
         }
         out
     }
+
+    pub fn id(&self) -> u64 {
+        self.id
+    }
+
+    /// The shell is reaped: nothing of the trigger is left to stop.
+    pub fn ended(&self) -> bool {
+        self.shared.life.lock().map(|l| l.reaped).unwrap_or(true)
+    }
+
+    /// SIGKILL its process group if it still runs (`detach`, `reset`). True when it did.
+    pub fn kill(&self, why: &'static str) -> bool {
+        self.shared.kill(why)
+    }
 }
 
-/// The `trigger` field of a `continue` that was given one but never resumed the target.
-pub fn not_started(reason: &str) -> Value {
-    json!({ "started": false, "running": false, "note": reason })
+/// The `trigger` field of a `continue` that was given one but did not run it: `reason`
+/// is a short code (`target_not_resumed`, `continue_failed`, `spawn_failed`), `note`
+/// says what happened.
+pub fn not_started(reason: &str, note: &str) -> Value {
+    json!({ "started": false, "running": false, "reason": reason, "note": note })
 }
 
 #[cfg(test)]
@@ -352,8 +573,180 @@ mod tests {
 
     /// #772: a trigger sees the toolchain variables and no secret, whatever petard-control
     /// was started with.
+    /// The report once the trigger has ended (at most 30 s).
+    fn wait_ended(trigger: &Trigger) -> Value {
+        let deadline = Instant::now() + Duration::from_secs(30);
+        loop {
+            let report = trigger.report();
+            if report["running"] == false || Instant::now() > deadline {
+                return report;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    fn spec(command: &str) -> TriggerSpec {
+        TriggerSpec {
+            command: command.into(),
+            timeout: Duration::from_secs(30),
+            cwd: None,
+        }
+    }
+
+    /// #771: the log keeps at most MAX_LOG_BYTES and a marker; output_bytes counts all.
+    #[test]
+    fn trigger_log_is_capped_with_a_marker() {
+        let _serial = crate::tracer::TEST_SERIAL.blocking_lock();
+        let total = 3 * MAX_LOG_BYTES + 12_345;
+        let trigger = start(&spec(&format!("head -c {total} /dev/zero | tr '\\0' a"))).unwrap();
+        let report = wait_ended(&trigger);
+        assert_eq!(report["exit_code"], 0, "{report}");
+        assert_eq!(report["output_bytes"], total, "{report}");
+        assert_eq!(report["log_capped"], true, "{report}");
+        let log = std::fs::read(&trigger.shared.log_path).unwrap();
+        assert_eq!(
+            log.len() as u64,
+            MAX_LOG_BYTES + LOG_CAP_MARKER.len() as u64,
+            "log size"
+        );
+        assert!(log.ends_with(LOG_CAP_MARKER.as_bytes()));
+        assert!(log[..MAX_LOG_BYTES as usize].iter().all(|&b| b == b'a'));
+        assert!(text_of(&report).ends_with(LOG_CAP_MARKER));
+    }
+
+    fn text_of(report: &Value) -> &str {
+        report["output"].as_str().unwrap_or("")
+    }
+
+    /// #771: starting a trigger deletes the oldest runs' files beyond KEEP_LOGS.
+    #[test]
+    fn starting_a_trigger_prunes_old_logs() {
+        let _serial = crate::tracer::TEST_SERIAL.blocking_lock();
+        let dir = log_dir();
+        std::fs::create_dir_all(&dir).unwrap();
+        // Runs of a pid no process has, older than any real one.
+        let old = std::time::UNIX_EPOCH + Duration::from_secs(1_000_000_000);
+        let stems: Vec<String> = (0..2 * KEEP_LOGS)
+            .map(|n| format!("trigger-0-{n}"))
+            .collect();
+        for (n, stem) in stems.iter().enumerate() {
+            for ext in ["log", "status"] {
+                let f = File::create(dir.join(format!("{stem}.{ext}"))).unwrap();
+                f.set_modified(old + Duration::from_secs(n as u64)).unwrap();
+            }
+        }
+        let trigger = start(&spec("echo kept")).unwrap();
+        assert_eq!(text_of(&wait_ended(&trigger)), "kept\n");
+        let left: Vec<&String> = stems
+            .iter()
+            .filter(|s| {
+                dir.join(format!("{s}.log")).exists() || dir.join(format!("{s}.status")).exists()
+            })
+            .collect();
+        assert!(left.len() < KEEP_LOGS, "{} old runs left", left.len());
+        // The newest of them go last.
+        for stem in &left {
+            let n: usize = stem.rsplit('-').next().unwrap().parse().unwrap();
+            assert!(
+                n >= 2 * KEEP_LOGS - left.len(),
+                "{stem} kept before newer ones"
+            );
+        }
+        let runs = std::fs::read_dir(&dir)
+            .unwrap()
+            .flatten()
+            .filter(|e| e.file_name().to_string_lossy().ends_with(".log"))
+            .count();
+        assert!(runs <= KEEP_LOGS, "{runs} runs in {}", dir.display());
+        for stem in left {
+            let _ = std::fs::remove_file(dir.join(format!("{stem}.log")));
+            let _ = std::fs::remove_file(dir.join(format!("{stem}.status")));
+        }
+    }
+
+    /// `prune_logs` never deletes a live trigger's files, whatever their age.
+    #[test]
+    fn prune_keeps_live_runs() {
+        let dir = std::env::temp_dir().join(format!("petard-prune-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let old = std::time::UNIX_EPOCH + Duration::from_secs(1_000_000_000);
+        for n in 0..5u64 {
+            let f = File::create(dir.join(format!("trigger-9-{n}.log"))).unwrap();
+            f.set_modified(old + Duration::from_secs(n)).unwrap();
+        }
+        std::fs::write(dir.join("other.log"), "x").unwrap();
+        let live = [dir.join("trigger-9-0.log")];
+        let mut deleted = prune_logs(&dir, 2, &live);
+        deleted.sort();
+        assert_eq!(deleted, ["trigger-9-1", "trigger-9-2"]);
+        for keep in [
+            "trigger-9-0.log",
+            "trigger-9-3.log",
+            "trigger-9-4.log",
+            "other.log",
+        ] {
+            assert!(dir.join(keep).exists(), "{keep}");
+        }
+        for n in [0, 3, 4] {
+            let _ = std::fs::remove_file(dir.join(format!("trigger-9-{n}.log")));
+        }
+        let _ = std::fs::remove_file(dir.join("other.log"));
+        let _ = std::fs::remove_dir(&dir);
+    }
+
+    /// #771: a trigger does not inherit petard-control's ignored SIGINT / SIGQUIT (the
+    /// entrypoint starts it as a background job, which ignores both).
+    #[test]
+    fn trigger_starts_with_default_signal_actions() {
+        let _serial = crate::tracer::TEST_SERIAL.blocking_lock();
+        // SAFETY: plain sigaction calls; the old actions are put back below.
+        let old: Vec<(i32, libc::sigaction)> = [libc::SIGINT, libc::SIGQUIT]
+            .into_iter()
+            .map(|sig| unsafe {
+                let mut ign: libc::sigaction = std::mem::zeroed();
+                ign.sa_sigaction = libc::SIG_IGN;
+                let mut old: libc::sigaction = std::mem::zeroed();
+                libc::sigaction(sig, &ign, &mut old);
+                (sig, old)
+            })
+            .collect();
+        let started = start(&spec("grep '^SigIgn:' /proc/self/status"));
+        for (sig, old) in &old {
+            unsafe { libc::sigaction(*sig, old, std::ptr::null_mut()) };
+        }
+        let report = wait_ended(&started.unwrap());
+        let line = text_of(&report).trim().to_string();
+        let mask = u64::from_str_radix(line.trim_start_matches("SigIgn:").trim(), 16)
+            .unwrap_or_else(|e| panic!("{line:?}: {e}"));
+        for sig in [libc::SIGINT, libc::SIGQUIT] {
+            assert_eq!(mask & (1 << (sig - 1)), 0, "signal {sig} ignored: {line}");
+        }
+    }
+
+    /// #771: at shutdown every running trigger's process group is killed.
+    #[test]
+    fn kill_all_live_stops_running_triggers() {
+        let _serial = crate::tracer::TEST_SERIAL.blocking_lock();
+        let trigger = start(&spec("sleep 60 & sleep 60")).unwrap();
+        let pgid = trigger.shared.pgid;
+        std::thread::sleep(Duration::from_millis(100));
+        assert!(kill_all_live("shutdown").contains(&pgid));
+        let report = wait_ended(&trigger);
+        assert_eq!(report["running"], false, "{report}");
+        assert_eq!(report["signal"], "SIGKILL", "{report}");
+        assert_eq!(report["stopped_by"], "shutdown", "{report}");
+        assert_eq!(report["timed_out"], false, "{report}");
+        assert!(trigger.ended());
+        assert!(
+            !trigger.kill("reset"),
+            "a reaped trigger is not signalled again"
+        );
+        assert!(!kill_all_live("shutdown").contains(&pgid));
+    }
+
     #[test]
     fn trigger_environment_holds_no_secret_and_keeps_path() {
+        let _serial = crate::tracer::TEST_SERIAL.blocking_lock();
         let path = std::env::var_os("PATH").unwrap_or_else(|| "/usr/bin:/bin".into());
         let given = [
             ("PATH", path.clone()),
