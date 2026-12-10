@@ -12,8 +12,9 @@ use super::*;
 ///
 /// Modes (clone flags): `own0` (exit signal 0), `ownusr1` (SIGUSR1): own memory, a
 /// clone event; `vm0`: `CLONE_VM`, exit signal 0, a clone event of a process sharing
-/// the memory; `vmchld`: `CLONE_VM | SIGCHLD`, a fork event sharing the memory. In all
-/// but `vmchld` the child calls `probe(2)` before and `later(2)` after its read.
+/// the memory; `vmchld`: `CLONE_VM | SIGCHLD`, a fork event of a process sharing the
+/// memory; `threadchld`: a thread (`CLONE_THREAD`) with exit signal SIGCHLD, a fork
+/// event. The child calls `probe(2)` before and `later(2)` after its read.
 const CLONE_FIXTURE: &str = r#"#define _GNU_SOURCE
 #include <sched.h>
 #include <signal.h>
@@ -47,15 +48,17 @@ static void on_usr1(int sig) { (void)sig; }
 
 int main(int argc, char **argv) {
     const char *mode = argc > 1 ? argv[1] : "own0";
-    int flags = 0, calls = 1;
+    int flags = 0;
+    long calls = 1;
     if (!strcmp(mode, "ownusr1"))
         flags = SIGUSR1;
     else if (!strcmp(mode, "vm0"))
         flags = CLONE_VM;
-    else if (!strcmp(mode, "vmchld")) {
+    else if (!strcmp(mode, "vmchld"))
         flags = CLONE_VM | SIGCHLD;
-        calls = 0;
-    }
+    else if (!strcmp(mode, "threadchld"))
+        flags = CLONE_VM | CLONE_FS | CLONE_FILES | CLONE_SIGHAND | CLONE_THREAD |
+                CLONE_SYSVSEM | SIGCHLD;
     struct sigaction sa;
     memset(&sa, 0, sizeof sa);
     sa.sa_handler = on_usr1;
@@ -63,7 +66,7 @@ int main(int argc, char **argv) {
     sigaction(SIGUSR1, &sa, 0);
     if (pipe(go) || pipe(done))
         return 2;
-    int pid = clone(child_main, stack + sizeof stack, flags, (void *)(long)calls);
+    int pid = clone(child_main, stack + sizeof stack, flags, (void *)calls);
     if (pid < 0) {
         perror("clone");
         return 2;
@@ -77,7 +80,9 @@ int main(int argc, char **argv) {
     fflush(stdout);
     later(1);
     int st = 0;
-    if (waitpid(pid, &st, __WALL) != pid || !WIFEXITED(st) || WEXITSTATUS(st))
+    /* A thread is not waited for: it has written its bytes and ends with the process. */
+    if (!(flags & CLONE_THREAD) &&
+        (waitpid(pid, &st, __WALL) != pid || !WIFEXITED(st) || WEXITSTATUS(st)))
         printf("child status %x\n", st);
     printf("hits %d\n", hits);
     return 0;
@@ -179,53 +184,68 @@ async fn clone_without_vm_exit_signal_sigusr1_is_released_as_a_fork() {
     assert_released_as_fork("ownusr1").await;
 }
 
-/// `CLONE_VM` without `CLONE_THREAD`: the child runs in the target's memory, so it stays
-/// a traced task and its hits are stepped off like a thread's; the parent's hits work.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn clone_vm_process_stays_a_task_and_both_hit() {
-    let _serial = crate::tracer::TEST_SERIAL.lock().await;
-    let run = run("vm0").await;
+/// A child in the target's memory stays a traced task: parent and child each hit both
+/// breakpoints (the child's stepped off like a thread's), the child read the planted
+/// int3s, and the target runs to a normal exit.
+async fn assert_traced_in_shared_memory(mode: &str) {
+    let run = run(mode).await;
     let by = |func: &str, parent: bool| {
         run.hits
             .iter()
             .filter(|(f, t)| f == func && (*t == run.pid) == parent)
             .count()
     };
-    assert_eq!(by("probe", true), 1, "{:?} {}", run.hits, run.stdout);
-    assert_eq!(by("probe", false), 1, "{:?} {}", run.hits, run.stdout);
-    assert_eq!(by("later", true), 1, "{:?} {}", run.hits, run.stdout);
-    assert_eq!(by("later", false), 1, "{:?} {}", run.hits, run.stdout);
-    assert_eq!(run.later_byte, Some(0xCC));
-    // Shared memory: the child read the planted int3s.
+    for (func, parent) in [
+        ("probe", true),
+        ("probe", false),
+        ("later", true),
+        ("later", false),
+    ] {
+        assert_eq!(
+            by(func, parent),
+            1,
+            "{mode} {func} parent={parent}: {:?} {}",
+            run.hits,
+            run.stdout
+        );
+    }
+    assert_eq!(run.later_byte, Some(0xCC), "{mode}");
     assert_eq!(
         child_read(&run),
         ["cc", "cc"].map(String::from),
-        "{}",
+        "{mode}: {}",
         run.stdout
     );
-    assert!(run.stdout.contains("hits 6"), "{}", run.stdout);
-    assert!(!run.stdout.contains("child status"), "{}", run.stdout);
+    assert!(run.stdout.contains("hits 6"), "{mode}: {}", run.stdout);
+    assert!(
+        !run.stdout.contains("child status"),
+        "{mode}: {}",
+        run.stdout
+    );
 }
 
-/// `clone(CLONE_VM | SIGCHLD)` is a fork event of a process in the target's memory:
-/// releasing it must not restore the original bytes there, or the parent's
-/// breakpoints are gone.
+/// `CLONE_VM` without `CLONE_THREAD`, exit signal 0: a clone event.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn clone_vm_sigchld_fork_keeps_the_parents_breakpoints() {
+async fn clone_vm_process_stays_a_task_and_both_hit() {
     let _serial = crate::tracer::TEST_SERIAL.lock().await;
-    let run = run("vmchld").await;
-    let expected = vec![
-        ("probe".to_string(), run.pid),
-        ("later".to_string(), run.pid),
-    ];
-    assert_eq!(run.hits, expected, "{}", run.stdout);
-    assert_eq!(
-        child_read(&run),
-        ["cc", "cc"].map(String::from),
-        "{}",
-        run.stdout
-    );
-    assert!(run.stdout.contains("hits 2"), "{}", run.stdout);
+    assert_traced_in_shared_memory("vm0").await;
+}
+
+/// `clone(CLONE_VM | SIGCHLD)` is a fork event of a process in the target's memory: it
+/// stays traced too. Released, restoring its bytes would strip the parent's
+/// breakpoints, and keeping them would let it die of the first int3 it ran.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn clone_vm_sigchld_fork_stays_a_task_and_both_hit() {
+    let _serial = crate::tracer::TEST_SERIAL.lock().await;
+    assert_traced_in_shared_memory("vmchld").await;
+}
+
+/// A real thread made with exit signal SIGCHLD is a fork event: it must stay a task, or
+/// its first int3 kills the whole target with SIGTRAP.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn clone_thread_with_sigchld_is_a_thread() {
+    let _serial = crate::tracer::TEST_SERIAL.lock().await;
+    assert_traced_in_shared_memory("threadchld").await;
 }
 
 /// #525 / #777: a step-off whose re-plant through `mem_task` gets ESRCH (that task just
