@@ -7,6 +7,7 @@
 #![recursion_limit = "256"]
 
 mod beneath;
+mod binary_id;
 mod debug;
 #[cfg(test)]
 mod debug_tools_tests;

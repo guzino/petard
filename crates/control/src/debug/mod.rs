@@ -32,6 +32,7 @@
 //! - `proc_events`: target output and fork/vfork/exec/clone events.
 //! - `pins`: pinned memory ranges, `changed` and `maps_changed` at every stop.
 //! - `ir_sync`: Semantic IR and memory-view sync.
+//! - `modules`: build-id, sha256 and producer of every mapped ELF on IR Module nodes.
 //! - `tests`: the session's unit tests; smaller test modules sit next to the
 //!   code they test. Tool-level tests live in `crate::debug_tools_tests`.
 
@@ -72,17 +73,21 @@ mod fault;
 mod file_image;
 mod force_return;
 mod fp_regs;
+mod heap_glibc;
 mod hit_log;
 mod hwdebug;
+mod internal_ids;
 mod ir_sync;
 mod launch;
 mod leftover;
 mod maps_query;
 mod mem_regs;
 mod memory_profile;
+mod modules;
 mod pins;
 mod proc_events;
 mod resume;
+mod run_to;
 mod runtime_info;
 mod sandbox_audit;
 mod sanitizer;
@@ -132,6 +137,7 @@ pub(crate) use self::step_off::REPLANT_ESRCH_ONCE_FOR;
 /// Tests only: `resume::TIMEOUT_STOP_GRACE`, for the test helpers' deadlines (#707).
 #[cfg(test)]
 pub(crate) const TIMEOUT_STOP_GRACE_FOR_TEST: Duration = TIMEOUT_STOP_GRACE;
+use self::internal_ids::*;
 #[cfg(test)]
 use self::runtime_info::*;
 use self::signal_ops::*;
@@ -776,6 +782,10 @@ pub struct DebugSession {
     /// Fork/vfork/exec/clone events per target pid, drained into the next stop result.
     /// Kept outside `TargetSlot` so the exit stop still carries them.
     proc_events: HashMap<i32, ProcEvents>,
+    /// Build-id, sha256 and producers of mapped ELFs, by file stat (#453).
+    binary_ids: crate::binary_id::IdentityCache,
+    /// Per target: a hash of the mapped file set the IR modules were last synced from.
+    module_sigs: HashMap<i32, u64>,
     /// When the wait loops next look for traced threads missing from the task table
     /// (`adopt_unannounced_if_due`).
     unannounced_scan_due: Instant,
@@ -811,6 +821,8 @@ impl DebugSession {
             parked_hit_logs: HashMap::new(),
             last_stop_at: (0, false),
             proc_events: HashMap::new(),
+            binary_ids: Default::default(),
+            module_sigs: HashMap::new(),
             unannounced_scan_due: Instant::now(),
             watch_resumed: false,
             trigger_armed: None,
@@ -890,7 +902,7 @@ impl DebugSession {
                     "binary": t.binary,
                     "args": t.args,
                     "active": Some(t.pid.as_raw()) == self.active_pid,
-                    "breakpoints": t.breakpoints.keys().filter(|&&id| !is_sanitizer_bp(id)).count(),
+                    "breakpoints": t.breakpoints.keys().filter(|&&id| !is_internal_bp(id)).count(),
                 })
             })
             .collect();

@@ -258,6 +258,7 @@ impl DebugSession {
         if let Ok(maps) = self.maps() {
             self.sync_ir_maps(&maps, &process_id);
         }
+        let binary_changed = self.sync_modules_now(pid);
         let _ = self.refresh_threads_ir(&process_id);
         let mut out = serde_json::json!({
             "ok": true,
@@ -273,6 +274,10 @@ impl DebugSession {
         }
         if found.exec {
             out["exec_during_attach"] = true.into();
+        }
+        if let Some(change) = binary_changed {
+            out["note"] = change["note"].clone();
+            out["binary_changed"] = change;
         }
         if !found.signals.is_empty() {
             let names: Vec<&str> = found.signals.iter().map(|s| s.as_str()).collect();

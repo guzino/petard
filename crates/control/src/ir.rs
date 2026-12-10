@@ -259,6 +259,89 @@ pub struct IrGraph {
     /// Ring buffer of recent graph mutations for incremental clients.
     #[serde(default, skip_serializing_if = "VecDeque::is_empty")]
     pub change_log: VecDeque<IrChange>,
+    /// Process node id -> the identity-keyed Module node of its main binary (#453).
+    #[serde(skip)]
+    main_modules: BTreeMap<NodeId, NodeId>,
+    /// Process node id -> mapped ranges of its Module nodes, to link memory evidence to
+    /// the module that holds the address (#453).
+    #[serde(skip)]
+    module_spans: BTreeMap<NodeId, Vec<(u64, u64, NodeId)>>,
+    /// The main Module synced last: evidence recorded after its process ended is stamped
+    /// with it.
+    #[serde(skip)]
+    last_main: Option<NodeId>,
+}
+
+/// One mapped ELF of a process, for [`IrGraph::sync_modules`] (#453).
+#[derive(Debug, Clone)]
+pub struct ModuleRecord {
+    pub path: String,
+    /// The process's executable (`/proc/<pid>/exe`).
+    pub main: bool,
+    pub identity: Option<std::sync::Arc<crate::binary_id::BinaryIdentity>>,
+    /// Why there is no identity (the file could not be opened).
+    pub error: Option<String>,
+    pub ranges: Vec<(u64, u64)>,
+}
+
+/// The binary a piece of evidence was gathered on: the main Module's path and identity.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BinaryStamp {
+    pub path: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub build_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sha256: Option<String>,
+}
+
+impl BinaryStamp {
+    fn of_node(n: &Node) -> Option<Self> {
+        Some(Self {
+            path: n.props.get("path")?.as_str()?.to_string(),
+            build_id: prop_str(n, "build_id").map(str::to_string),
+            sha256: prop_str(n, "sha256").map(str::to_string),
+        })
+    }
+
+    /// The stamp `binary_path`, `binary_build_id`, `binary_sha256` props of evidence.
+    pub fn of_props(props: &BTreeMap<String, Value>) -> Option<Self> {
+        let s = |k: &str| props.get(k).and_then(Value::as_str).map(str::to_string);
+        Some(Self {
+            path: s("binary_path")?,
+            build_id: s("binary_build_id"),
+            sha256: s("binary_sha256"),
+        })
+    }
+
+    fn stamp_props(&self, props: &mut BTreeMap<String, Value>) {
+        props.insert("binary_path".into(), json!(self.path));
+        if let Some(b) = &self.build_id {
+            props.insert("binary_build_id".into(), json!(b));
+        }
+        if let Some(s) = &self.sha256 {
+            props.insert("binary_sha256".into(), json!(s));
+        }
+    }
+
+    /// Whether `other` names other bytes: build-ids differ, or (either lacks one) the
+    /// sha256s differ. Two stamps with neither are not told apart.
+    pub fn differs_from(&self, other: &Self) -> bool {
+        match (&self.build_id, &other.build_id) {
+            (Some(a), Some(b)) => a != b,
+            _ => match (&self.sha256, &other.sha256) {
+                (Some(a), Some(b)) => a != b,
+                _ => false,
+            },
+        }
+    }
+
+    pub fn short(&self) -> String {
+        match (&self.build_id, &self.sha256) {
+            (Some(b), _) => format!("build-id {}..", &b[..b.len().min(8)]),
+            (None, Some(s)) => format!("sha256 {}..", &s[..s.len().min(8)]),
+            (None, None) => "unidentified".into(),
+        }
+    }
 }
 
 impl IrGraph {
@@ -273,6 +356,9 @@ impl IrGraph {
             edges: BTreeMap::new(),
             graph_provenance: Provenance::system("ir_graph"),
             change_log: VecDeque::new(),
+            main_modules: BTreeMap::new(),
+            module_spans: BTreeMap::new(),
+            last_main: None,
         }
     }
 
@@ -499,8 +585,22 @@ impl IrGraph {
             props,
             Provenance::system(source),
         );
-        // Module node keyed by binary path (stable across pids).
-        if !binary.is_empty() {
+        // Module node keyed by binary path (stable across pids), until `sync_modules` gives
+        // the process an identity-keyed one (#453).
+        let identified = self
+            .main_modules
+            .get(&process_id)
+            .filter(|m| self.nodes.contains_key(*m))
+            .cloned();
+        if let Some(module_id) = identified {
+            self.upsert_edge(
+                EdgeKind::Contains,
+                &process_id,
+                &module_id,
+                BTreeMap::new(),
+                Provenance::system(source),
+            );
+        } else if !binary.is_empty() {
             let mut mprops = BTreeMap::new();
             mprops.insert("path".into(), json!(binary));
             let module_id = self.upsert_node(
@@ -688,6 +788,16 @@ impl IrGraph {
                 BTreeMap::new(),
                 Provenance::agent(op),
             );
+            // The module whose mapping holds the address (#453).
+            if let Some(module) = self.module_at(pid, addr) {
+                self.upsert_edge(
+                    EdgeKind::MapsTo,
+                    &node_id,
+                    &module,
+                    BTreeMap::new(),
+                    Provenance::agent(op),
+                );
+            }
         }
         node_id
     }
@@ -733,6 +843,284 @@ impl IrGraph {
         }
         self.touch();
         self.record_change(IrChangeOp::Meta, "sync_memory_maps", Some("memory_region"));
+    }
+
+    /// Module nodes for every mapped ELF of a process (#453), keyed by identity
+    /// (`module:<build-id>`, else `module:sha256:<hex>`), so two builds at one path are two
+    /// nodes. Each gets `path`, `build_id`, `sha256`, `size`, `mtime_unix_ms`, `producers`
+    /// and a `Contains` edge from the process; edges to modules no longer mapped go.
+    ///
+    /// Returns what changed for the main binary when another build of its path was the
+    /// current one: the old and new identity and how many tests were stamped with the old.
+    pub fn sync_modules(&mut self, process_id: &str, modules: &[ModuleRecord]) -> Option<Value> {
+        // Every sync names the main binary afresh (an exec forces one): a process whose
+        // main is not found here has none, never the previous image's.
+        self.main_modules.remove(process_id);
+        let mut keep: Vec<NodeId> = Vec::new();
+        let mut spans: Vec<(u64, u64, NodeId)> = Vec::new();
+        let mut change = None;
+        for m in modules {
+            let key = m
+                .identity
+                .as_ref()
+                .and_then(|i| i.key())
+                .unwrap_or_else(|| m.path.clone());
+            let id = Self::stable_id(NodeKind::Module, &key);
+            if m.main {
+                change = self.main_binary_change(&m.path, &id, m.identity.as_deref());
+            }
+            let mut props = BTreeMap::new();
+            props.insert("path".into(), json!(m.path));
+            if m.main {
+                props.insert("main".into(), json!(true));
+            }
+            if let Some(i) = &m.identity {
+                if let Some(b) = &i.build_id {
+                    props.insert("build_id".into(), json!(b));
+                }
+                if let Some(s) = &i.sha256 {
+                    props.insert("sha256".into(), json!(s));
+                }
+                props.insert("size".into(), json!(i.size));
+                props.insert("mtime_unix_ms".into(), json!(i.mtime_unix_ms));
+                props.insert("producers".into(), json!(i.producers));
+                props.insert("debug_source".into(), json!(i.debug_source));
+                if !i.notes.is_empty() {
+                    props.insert("identity_notes".into(), json!(i.notes));
+                }
+            }
+            if let Some(e) = &m.error {
+                props.insert("identity_error".into(), json!(e));
+            }
+            self.upsert_node_silent(
+                NodeKind::Module,
+                &key,
+                m.path.clone(),
+                props,
+                Provenance::system("sync_modules"),
+            );
+            self.upsert_edge_silent(
+                EdgeKind::Contains,
+                process_id,
+                &id,
+                BTreeMap::new(),
+                Provenance::system("sync_modules"),
+            );
+            spans.extend(m.ranges.iter().map(|&(s, e)| (s, e, id.clone())));
+            if m.main {
+                // The path-keyed node `set_process` made before the identity was known.
+                let by_path = Self::stable_id(NodeKind::Module, &m.path);
+                if by_path != id {
+                    self.remove_node_silent(&by_path);
+                }
+                self.main_modules.insert(process_id.to_string(), id.clone());
+                self.last_main = Some(id.clone());
+            }
+            keep.push(id);
+        }
+        let gone: Vec<String> = self
+            .edges
+            .values()
+            .filter(|e| {
+                e.kind == EdgeKind::Contains
+                    && e.from == process_id
+                    && e.to.starts_with("module:")
+                    && !keep.contains(&e.to)
+            })
+            .map(|e| e.id.clone())
+            .collect();
+        for id in gone {
+            self.edges.remove(&id);
+        }
+        spans.sort();
+        self.module_spans.insert(process_id.to_string(), spans);
+        self.touch();
+        self.record_change(IrChangeOp::Meta, "sync_modules", Some("module"));
+        change
+    }
+
+    /// The main Module currently standing for `path`: the one synced last.
+    pub fn current_binary(&self, path: &str) -> Option<&Node> {
+        self.nodes
+            .values()
+            .filter(|n| {
+                n.kind == NodeKind::Module
+                    && n.props.get("main").and_then(Value::as_bool) == Some(true)
+                    && prop_str(n, "path") == Some(path)
+            })
+            .max_by_key(|n| n.provenance.updated_at_unix_ms)
+    }
+
+    /// The current identity of `path`, when a main Module was synced for it.
+    pub fn current_binary_stamp(&self, path: &str) -> Option<BinaryStamp> {
+        self.current_binary(path).and_then(BinaryStamp::of_node)
+    }
+
+    /// Whether evidence stamped with `stamp` was gathered on another build of its binary
+    /// than the current one.
+    pub fn binary_stale(&self, stamp: &BinaryStamp) -> bool {
+        self.current_binary_stamp(&stamp.path)
+            .is_some_and(|now| now.differs_from(stamp))
+    }
+
+    /// The binary evidence recorded now is gathered on: the live process's main Module,
+    /// else (no live process) the one synced last. `None` when it is not known.
+    pub fn binary_stamp(&self) -> Option<BinaryStamp> {
+        self.evidence_binary().ok().flatten()
+    }
+
+    /// [`Self::binary_stamp`], saying why it is unknown (#453): with a live process, only
+    /// its own main Module, identified, counts; never an earlier process's or image's.
+    /// `Ok(None)`: no process was ever seen.
+    pub fn evidence_binary(&self) -> Result<Option<BinaryStamp>, String> {
+        let Some(process) = self.active_process_id.as_ref() else {
+            return Ok(self
+                .last_main
+                .as_ref()
+                .and_then(|id| self.nodes.get(id))
+                .and_then(BinaryStamp::of_node));
+        };
+        let node = self
+            .main_modules
+            .get(process)
+            .and_then(|id| self.nodes.get(id));
+        let Some(node) = node else {
+            return Err(format!(
+                "the main binary of {process} is not identified (no main module synced)"
+            ));
+        };
+        match BinaryStamp::of_node(node) {
+            Some(b) if b.build_id.is_some() || b.sha256.is_some() => Ok(Some(b)),
+            _ => Err(format!(
+                "the main binary of {process} ({}) could not be identified{}",
+                prop_str(node, "path").unwrap_or("?"),
+                prop_str(node, "identity_error")
+                    .map(|e| format!(": {e}"))
+                    .unwrap_or_default()
+            )),
+        }
+    }
+
+    /// Stamp evidence `props` with the binary it is gathered on, or `binary_path:
+    /// "unknown"` and `binary_note` when that is not known (#453).
+    fn stamp_evidence(&self, props: &mut BTreeMap<String, Value>) {
+        match self.evidence_binary() {
+            Ok(Some(b)) => b.stamp_props(props),
+            Ok(None) => {}
+            Err(note) => {
+                props.insert("binary_path".into(), json!("unknown"));
+                props.insert("binary_note".into(), json!(note));
+            }
+        }
+    }
+
+    /// A process mapped more files than are identified (#453): how many were left out.
+    pub fn set_modules_truncated(&mut self, process_id: &str, left_out: usize, cap: usize) {
+        let Some(n) = self.nodes.get_mut(process_id) else {
+            return;
+        };
+        if left_out == 0 {
+            n.props.remove("modules_truncated");
+            n.props.remove("modules_note");
+        } else {
+            n.props.insert("modules_truncated".into(), json!(left_out));
+            n.props.insert(
+                "modules_note".into(),
+                json!(format!(
+                    "{left_out} more mapped files were not identified (at most {cap} per process)"
+                )),
+            );
+        }
+    }
+
+    /// Module nodes of a process (`Contains` edges), main first: `path`, `build_id`,
+    /// `sha256`, `producer` (the first), for `runtime_info`.
+    pub fn modules_of(&self, process_id: &str) -> Vec<Value> {
+        let mut out: Vec<(bool, Value)> = self
+            .edges
+            .values()
+            .filter(|e| e.kind == EdgeKind::Contains && e.from == process_id)
+            .filter_map(|e| self.nodes.get(&e.to))
+            .filter(|n| n.kind == NodeKind::Module)
+            .map(|n| {
+                let main = n.props.get("main").and_then(Value::as_bool) == Some(true);
+                let producer = n
+                    .props
+                    .get("producers")
+                    .and_then(|p| p.get(0))
+                    .cloned()
+                    .unwrap_or(Value::Null);
+                let row = json!({
+                    "node_id": n.id,
+                    "path": prop_str(n, "path").unwrap_or(n.label.as_str()),
+                    "main": main,
+                    "build_id": n.props.get("build_id").cloned().unwrap_or(Value::Null),
+                    "sha256": n.props.get("sha256").cloned().unwrap_or(Value::Null),
+                    "producer": producer,
+                });
+                (main, row)
+            })
+            .collect();
+        out.sort_by(|a, b| b.0.cmp(&a.0));
+        out.into_iter().map(|(_, v)| v).collect()
+    }
+
+    /// The Module node of `process_id` whose mapping holds `addr`.
+    fn module_at(&self, process_id: &str, addr: u64) -> Option<NodeId> {
+        self.module_spans
+            .get(process_id)?
+            .iter()
+            .find(|(s, e, _)| *s <= addr && addr < *e)
+            .map(|(_, _, id)| id.clone())
+    }
+
+    /// For [`Self::sync_modules`]: the change when `path`'s current main Module is
+    /// another identity than `new_id`.
+    fn main_binary_change(
+        &self,
+        path: &str,
+        new_id: &str,
+        new: Option<&crate::binary_id::BinaryIdentity>,
+    ) -> Option<Value> {
+        let old = self.current_binary(path)?;
+        if old.id == new_id {
+            return None;
+        }
+        let old_stamp = BinaryStamp::of_node(old)?;
+        let new_stamp = BinaryStamp {
+            path: path.to_string(),
+            build_id: new.and_then(|i| i.build_id.clone()),
+            sha256: new.and_then(|i| i.sha256.clone()),
+        };
+        if !new_stamp.differs_from(&old_stamp) {
+            return None;
+        }
+        let stale_tests = self
+            .nodes
+            .values()
+            .filter(|n| matches!(n.kind, NodeKind::Test | NodeKind::Trace))
+            .filter_map(|n| BinaryStamp::of_props(&n.props))
+            .filter(|s| s.path == path && s.differs_from(&new_stamp))
+            .count();
+        let note = format!(
+            "binary changed since {} ({} -> {}): {path}",
+            if stale_tests == 0 {
+                "the last launch".to_string()
+            } else if stale_tests == 1 {
+                "1 recorded test or trace".to_string()
+            } else {
+                format!("{stale_tests} recorded tests and traces")
+            },
+            old_stamp.short(),
+            new_stamp.short(),
+        );
+        Some(json!({
+            "path": path,
+            "old": old_stamp,
+            "new": new_stamp,
+            "stale_evidence": stale_tests,
+            "note": note,
+        }))
     }
 
     /// Sync Thread nodes from `/proc` task list (tid, state).
@@ -903,6 +1291,8 @@ impl IrGraph {
         if let Some(h) = tree_hash {
             props.insert("tree_hash".into(), json!(h));
         }
+        // The binary the test ran against (#453): a rebuild makes it `binary_stale`.
+        self.stamp_evidence(&mut props);
         let mut node_key = String::new();
         if let Some(p) = project_id {
             node_key.push_str(p);
@@ -970,6 +1360,7 @@ impl IrGraph {
         if let Some(ev) = events {
             props.insert("events".into(), ev);
         }
+        self.stamp_evidence(&mut props);
         let node_id = self.upsert_node(
             NodeKind::Trace,
             key,
@@ -1581,6 +1972,11 @@ fn node_display(n: &Node, regions: &[RegionSpan]) -> Value {
             let dir = path_dir(path);
             if !dir.is_empty() {
                 rows.push(("dir".into(), dir.into()));
+            }
+            if let Some(stamp) =
+                BinaryStamp::of_node(n).filter(|s| s.build_id.is_some() || s.sha256.is_some())
+            {
+                rows.push(("id".into(), stamp.short()));
             }
             tag = Some("elf".into());
         }
@@ -2232,6 +2628,74 @@ mod tests {
         )
         .unwrap();
         assert_eq!(g.nodes[&human].props["text"], "Keep it");
+    }
+
+    fn identity(build_id: Option<&str>, sha: &str) -> crate::binary_id::BinaryIdentity {
+        crate::binary_id::BinaryIdentity {
+            build_id: build_id.map(str::to_string),
+            sha256: Some(sha.to_string()),
+            size: 100,
+            mtime_unix_ms: 1,
+            producers: vec!["GNU C17 13.2.0 -g".into()],
+            debug_source: "inline",
+            notes: Vec::new(),
+        }
+    }
+
+    fn main_module(path: &str, id: crate::binary_id::BinaryIdentity) -> ModuleRecord {
+        ModuleRecord {
+            path: path.into(),
+            main: true,
+            identity: Some(std::sync::Arc::new(id)),
+            error: None,
+            ranges: vec![(0x1000, 0x2000)],
+        }
+    }
+
+    /// Two builds of one path are two Module nodes keyed by build-id (or sha256 without
+    /// one); the second build's sync names the change, stamped evidence of the first goes
+    /// `binary_stale`, and a memory op links to the module holding its address (#453).
+    #[test]
+    fn module_nodes_key_two_builds_of_one_path_apart() {
+        let mut g = IrGraph::new();
+        let p = g.set_process(10, "/w/app", &[], "stopped", "t");
+        assert!(g.nodes.contains_key("module:/w/app"));
+        let first = main_module("/w/app", identity(Some("aa11"), "s1"));
+        assert_eq!(g.sync_modules(&p, &[first]), None);
+        // The path-keyed node gives way to the identity-keyed one.
+        assert!(!g.nodes.contains_key("module:/w/app"));
+        assert_eq!(g.nodes["module:aa11"].props["sha256"], "s1");
+        g.set_process(10, "/w/app", &[], "stopped", "t");
+        assert!(!g.nodes.contains_key("module:/w/app"));
+        let (test, _) = g
+            .record_test("t1", "t1", "pass", None, None, &TestStamp::default())
+            .unwrap();
+        assert_eq!(g.nodes[&test].props["binary_build_id"], "aa11");
+        let stamp = BinaryStamp::of_props(&g.nodes[&test].props).unwrap();
+        assert!(!g.binary_stale(&stamp));
+        let write = g.record_memory_op(0x1800, 4, "write_memory", Some(&p));
+        assert!(g
+            .edges
+            .contains_key(&IrGraph::edge_id(EdgeKind::MapsTo, &write, "module:aa11")));
+
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        let p2 = g.set_process(11, "/w/app", &[], "stopped", "t");
+        let second = main_module("/w/app", identity(Some("bb22"), "s2"));
+        let change = g.sync_modules(&p2, &[second]).expect("a change");
+        assert_eq!(change["old"]["build_id"], "aa11");
+        assert_eq!(change["new"]["build_id"], "bb22");
+        assert_eq!(change["stale_evidence"], 1);
+        assert!(g.nodes.contains_key("module:aa11"));
+        assert!(g.nodes.contains_key("module:bb22"));
+        assert!(g.binary_stale(&stamp));
+
+        // Without a build-id, the sha256 keys the node.
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        let p3 = g.set_process(12, "/w/app", &[], "stopped", "t");
+        let third = main_module("/w/app", identity(None, "s3"));
+        let change = g.sync_modules(&p3, &[third]).expect("a change");
+        assert_eq!(change["new"]["sha256"], "s3");
+        assert!(g.nodes.contains_key("module:sha256:s3"));
     }
 
     #[test]
