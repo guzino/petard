@@ -330,6 +330,9 @@ impl DebugSession {
         let process_id = self.sync_ir_process("stopped");
         let maps = self.maps().map_err(|e| self.escalate_gone(e))?;
         self.sync_ir_maps(&maps, &process_id);
+        // Build-id, sha256 and producer of the binary (#453); a rebuild since the last
+        // launch of this path is noted on the result.
+        let binary_changed = self.sync_modules_now(raw);
         let _ = self.refresh_threads_ir(&process_id);
         let sanitizer = asan.map(|why| self.arm_sanitizer(why, &asan_added));
         let mut result = serde_json::json!({
@@ -348,6 +351,10 @@ impl DebugSession {
         });
         if let Some(s) = sanitizer {
             result["sanitizer"] = s;
+        }
+        if let Some(change) = binary_changed {
+            result["note"] = change["note"].clone();
+            result["binary_changed"] = change;
         }
         if let Some(err) = aslr_fields.get("aslr_error").and_then(Value::as_str) {
             warnings.push(err.to_string());

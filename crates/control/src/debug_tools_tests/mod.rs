@@ -8,6 +8,7 @@
 //! One submodule per area (`fixtures` and `helpers` hold what they share):
 //! - `addr_info`: `addr_info` address classification: globals, heap, stacks, TLS.
 //! - `attach`: `attach`: descendants, exited leaders, vforking workers and queued signals.
+//! - `binary_identity`: build-id, sha256 and producer on IR modules; evidence after a rebuild.
 //! - `breakpoints`: Software breakpoint placement and several breakpoints at one site.
 //! - `census`: `thread_census`: lock owners, wait-for cycles and what each thread waits on.
 //! - `cond_atoms`: The `tid`, `thread_name` and `caller()` condition atoms.
@@ -55,6 +56,7 @@ use tokio::sync::Mutex;
 
 mod addr_info;
 mod attach;
+mod binary_identity;
 mod blocked;
 mod breakpoints;
 mod census;

@@ -167,6 +167,8 @@ impl DebugSession {
                     self.sync_ir_process("stopped");
                 }
                 reason.fault = fault;
+                // A library loaded or unloaded since the last stop gets its module (#453).
+                let _ = self.sync_modules(pid, &regions, false);
                 stop_regions = Some(regions);
             }
         }
@@ -418,6 +420,8 @@ impl DebugSession {
         old.sort_by_key(|bp| bp.id);
         self.symbols.forget_process(pid);
         self.start_hit_log(pid, "exec");
+        // The new image's modules (#453).
+        let _ = self.sync_modules_now(pid);
         // Pins name the old image's memory (#501): dropped, listed on the next stop.
         self.pins.exec(pid);
         let t = Pid::from_raw(tid);
