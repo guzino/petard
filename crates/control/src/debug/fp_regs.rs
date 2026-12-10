@@ -482,42 +482,56 @@ fn u64_at(b: &[u8], at: usize) -> u64 {
 }
 
 /// An 80-bit x87 extended value (little-endian: 64-bit significand with its explicit
-/// integer bit, then sign and 15-bit exponent) as the nearest f64.
+/// integer bit, then sign and 15-bit exponent) as the nearest f64: the f64 bits are
+/// built with one round-half-even of the significand, in the subnormal range too.
 pub(super) fn ext80_to_f64(b: &[u8]) -> f64 {
     let mant = u64::from_le_bytes(b[0..8].try_into().unwrap());
     let se = u16::from_le_bytes([b[8], b[9]]);
     let exp = i32::from(se & 0x7fff);
-    let mag = if exp == 0x7fff {
-        if mant << 1 == 0 {
-            f64::INFINITY
+    let sign = u64::from(se >> 15) << 63;
+    if exp == 0x7fff {
+        return if mant << 1 == 0 {
+            f64::from_bits(sign | f64::INFINITY.to_bits())
         } else {
             f64::NAN
+        };
+    }
+    if mant == 0 {
+        return f64::from_bits(sign);
+    }
+    // Normalize: the leading one at bit 63, worth 2^e (denormals use exponent 1 - bias).
+    let lz = mant.leading_zeros();
+    let m = mant << lz;
+    let e = exp.max(1) - 16383 - lz as i32;
+    let biased = e + 1023;
+    // Bits of m dropped: 11 for a normal f64 (53 kept), more below the normal range.
+    let shift = if biased >= 1 { 11 } else { 11 + (1 - biased) } as u32;
+    if shift >= 128 {
+        return f64::from_bits(sign);
+    }
+    let wide = u128::from(m);
+    let mut kept = wide >> shift;
+    let rem = wide & ((1u128 << shift) - 1);
+    let half = 1u128 << (shift - 1);
+    if rem > half || (rem == half && kept & 1 == 1) {
+        kept += 1;
+    }
+    let bits = if biased >= 1 {
+        // kept is 1.f with 53 bits; rounding may carry into a 54th.
+        let (kept, biased) = if kept >> 53 != 0 {
+            (kept >> 1, biased + 1)
+        } else {
+            (kept, biased)
+        };
+        if biased >= 0x7ff {
+            return f64::from_bits(sign | f64::INFINITY.to_bits());
         }
-    } else if mant == 0 {
-        0.0
+        ((biased as u64) << 52) | (kept as u64 & ((1 << 52) - 1))
     } else {
-        // Denormals use exponent 1 - bias.
-        let e = exp.max(1) - 16383 - 63;
-        scale2(mant as f64, e)
+        // Subnormal: kept is the fraction; a carry to 2^52 is the smallest normal.
+        kept as u64
     };
-    if se & 0x8000 != 0 {
-        -mag
-    } else {
-        mag
-    }
-}
-
-/// `x * 2^e` without overflowing `powi` on the way.
-fn scale2(mut x: f64, mut e: i32) -> f64 {
-    while e > 1000 && x.is_finite() {
-        x *= 2f64.powi(1000);
-        e -= 1000;
-    }
-    while e < -1000 && x != 0.0 {
-        x *= 2f64.powi(-1000);
-        e += 1000;
-    }
-    x * 2f64.powi(e)
+    f64::from_bits(sign | bits)
 }
 
 /// `x` as an 80-bit x87 extended value, exactly (every f64 is representable).
@@ -848,6 +862,29 @@ mod tests {
         let mut tiny = [0u8; 10];
         tiny[7] = 0x80;
         assert_eq!(ext80_to_f64(&tiny), 0.0);
+        // One rounding in the f64 subnormal range: the remainder below half rounds down
+        // (#819 review: rounding to 53 bits first, then scaling, gave ...0002).
+        let st = |hex: &str| hex_value("st0", hex, 10).unwrap();
+        let sub = ext80_to_f64(&st("0x3bf8800000000017ffff"));
+        assert_eq!(sub.to_bits(), 0x0000_0800_0000_0001);
+        // A tie rounds to even, both ways.
+        assert_eq!(
+            ext80_to_f64(&st("0x3bf88000000000180000")).to_bits(),
+            0x0000_0800_0000_0002
+        );
+        assert_eq!(
+            ext80_to_f64(&st("0x3bf88000000000080000")).to_bits(),
+            0x0000_0800_0000_0000
+        );
+        // A normal value rounding up across the 53-bit significand.
+        assert_eq!(ext80_to_f64(&st("0x3fffffffffffffffffff")), 2.0);
+        // Overflow to inf, half of the smallest subnormal ties to 0, a bit above rounds up.
+        assert_eq!(ext80_to_f64(&st("0x7ffe8000000000000000")), f64::INFINITY);
+        assert_eq!(
+            ext80_to_f64(&st("0xbbcc8000000000000000")).to_bits(),
+            1 << 63
+        );
+        assert_eq!(ext80_to_f64(&st("0x3bcc8000000000000001")).to_bits(), 1);
     }
 
     #[test]

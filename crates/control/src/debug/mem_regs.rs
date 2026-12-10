@@ -532,8 +532,11 @@ pub(super) fn reg_value(name: &str, v: &Value) -> Result<u64> {
 
 /// `set_regs`: the general-purpose registers and (#491) the x87, mxcsr, xmm and ymm ones
 /// named in `regs_json`. Every name and value of both kinds is checked before anything
-/// is written. The FP state is written first; if the general-purpose write then fails,
-/// the FP state is put back, so a refused call leaves every register as it was.
+/// is written, so an entry refused by that check changes nothing. The FP state is
+/// written first; if the kernel then refuses the general-purpose write (`EIO` for a bad
+/// value such as `cs: 0`), the FP state is put back. The general-purpose registers are
+/// not: the kernel's `genregs_set` stores fields in order before it refuses one, so
+/// those before the bad field may already have changed, as on a GP-only write.
 pub(super) fn set_all_regs(pid: Pid, regs_json: &serde_json::Value) -> Result<()> {
     let given = regs_json
         .as_object()
