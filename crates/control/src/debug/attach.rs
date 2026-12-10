@@ -5,6 +5,11 @@
 
 use super::*;
 
+/// Makes the next `detach` of this pid fail before it does anything (#807).
+#[cfg(test)]
+pub(crate) static DETACH_FAILS_FOR_TEST: std::sync::Mutex<Option<i32>> =
+    std::sync::Mutex::new(None);
+
 impl DebugSession {
     pub fn attach(&mut self, pid: i32, stop_at_exit: StopAtExit) -> Result<serde_json::Value> {
         self.sweep_dead_targets();
@@ -290,17 +295,33 @@ impl DebugSession {
     /// `continue`s started that still run (#771).
     pub fn detach(&mut self) -> Result<serde_json::Value> {
         let pid = self.active_pid;
-        let mut out = self.detach_active()?;
-        if let Some(pid) = pid {
-            let triggers = self.kill_triggers(Some(pid), "detach");
-            if !triggers.is_empty() {
-                out["triggers_killed"] = serde_json::json!(triggers);
+        let detached = self.detach_active();
+        // Even when the detach failed: the triggers go with the target (#807).
+        let triggers = pid.map_or_else(Vec::new, |pid| self.kill_triggers(Some(pid), "detach"));
+        let mut out = match detached {
+            Ok(out) => out,
+            Err(e) if triggers.is_empty() => return Err(e),
+            Err(e) => {
+                return Err(e.context(format!(
+                    "detach failed; the target's running triggers {triggers:?} were killed"
+                )))
             }
+        };
+        if !triggers.is_empty() {
+            out["triggers_killed"] = serde_json::json!(triggers);
         }
         Ok(out)
     }
 
     fn detach_active(&mut self) -> Result<serde_json::Value> {
+        #[cfg(test)]
+        if DETACH_FAILS_FOR_TEST
+            .lock()
+            .map(|mut p| p.take_if(|p| Some(*p) == self.active_pid).is_some())
+            .unwrap_or(false)
+        {
+            anyhow::bail!("detach forced to fail for a test");
+        }
         let mut still_running = Vec::new();
         if let Some(pid) = self.active_pid {
             // A running thread cannot be detached: give a timed-out `continue`'s SIGSTOP a

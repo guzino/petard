@@ -56,11 +56,17 @@ const POLL: Duration = Duration::from_millis(10);
 /// see the end of the output. A process that left the group (`setsid`) can keep the
 /// pipe open: then the copier drains on and the status is written without it.
 const COPY_GRACE: Duration = Duration::from_secs(1);
+/// [`COPY_GRACE`] for a trigger killed at shutdown, so [`shutdown`] can wait for its
+/// status file without holding petard-control's exit long (#807).
+const SHUTDOWN_COPY_GRACE: Duration = Duration::from_millis(200);
+/// How long [`shutdown`] waits, at most, for the reapers to write the killed triggers'
+/// status files (#807).
+pub const SHUTDOWN_WAIT: Duration = Duration::from_secs(1);
 
 static NEXT_ID: AtomicU64 = AtomicU64::new(1);
 
-/// Triggers whose shell is not reaped yet, for [`kill_all_live`] at shutdown and to keep
-/// their logs from [`prune_logs`].
+/// Triggers whose status file is not written yet, for [`kill_all_live`] at shutdown and
+/// to keep their logs from [`prune_logs`].
 static LIVE: Mutex<Vec<Arc<Shared>>> = Mutex::new(Vec::new());
 
 /// The `trigger` argument of `continue`.
@@ -146,13 +152,16 @@ struct Shared {
 }
 
 impl Shared {
-    /// SIGKILL the trigger's process group unless its shell is already reaped. True when
+    /// SIGKILL the trigger's process group unless its shell has already exited. True when
     /// it was signalled by this call.
     fn kill(&self, why: &'static str) -> bool {
         let Ok(mut life) = self.life.lock() else {
             return false;
         };
-        if life.reaped {
+        // A shell that exited and is not reaped yet (the reaper polls) ended by itself:
+        // it is reported as exited, not killed (#807). The reaper still kills what it
+        // left in its group.
+        if life.reaped || exited(self.pgid) {
             return false;
         }
         life.stopped_by.get_or_insert(why);
@@ -183,53 +192,102 @@ pub fn start(spec: &TriggerSpec) -> Result<Trigger> {
 
 /// SIGKILL the process group of every trigger still running in this process: at
 /// shutdown, so none outlives petard-control (#771). Returns the ids' process groups.
+/// petard-control calls [`shutdown`], which also waits for the status files.
+#[cfg(test)]
 pub fn kill_all_live(why: &'static str) -> Vec<i32> {
+    kill_all_live_shared(why).iter().map(|s| s.pgid).collect()
+}
+
+fn kill_all_live_shared(why: &'static str) -> Vec<Arc<Shared>> {
     let live: Vec<Arc<Shared>> = LIVE.lock().map(|l| l.clone()).unwrap_or_default();
-    live.iter()
-        .filter(|s| s.kill(why))
-        .map(|s| s.pgid)
-        .collect()
+    live.into_iter().filter(|s| s.kill(why)).collect()
+}
+
+/// At shutdown: [`kill_all_live`] with `"shutdown"`, then wait up to `wait` for the
+/// reapers to write the killed triggers' status files, so `stopped_by: "shutdown"`
+/// lands before petard-control exits (#807). Returns the killed process groups.
+pub fn shutdown(wait: Duration) -> Vec<i32> {
+    let killed = kill_all_live_shared("shutdown");
+    let deadline = Instant::now() + wait;
+    while Instant::now() < deadline
+        && killed
+            .iter()
+            .any(|s| s.ended.lock().map(|e| e.is_none()).unwrap_or(false))
+    {
+        std::thread::sleep(POLL);
+    }
+    killed.iter().map(|s| s.pgid).collect()
+}
+
+/// The pid in a trigger run's stem, `trigger-<pid>-<id>`.
+fn stem_pid(stem: &[u8]) -> Option<u32> {
+    let rest = stem.strip_prefix(b"trigger-")?;
+    let digits = &rest[..rest.iter().position(|&b| b == b'-')?];
+    std::str::from_utf8(digits).ok()?.parse().ok()
 }
 
 /// Delete the `.log` / `.status` files of all but the newest `keep` trigger runs in
-/// `dir`, never those of a run in `live` (#771). Returns the stems deleted.
-fn prune_logs(dir: &Path, keep: usize, live: &[PathBuf]) -> Vec<String> {
+/// `dir` that are this process's or a gone process's, never those of a run in `live`
+/// (#771). Another petard-control sharing the directory prunes its own (#807). Names
+/// are matched as bytes and only regular files are deleted. Returns the stems deleted.
+fn prune_logs(dir: &Path, keep: usize, live: &[PathBuf]) -> Vec<std::ffi::OsString> {
+    use std::ffi::OsStr;
+    use std::os::unix::ffi::OsStrExt;
     let Ok(entries) = std::fs::read_dir(dir) else {
         return Vec::new();
     };
-    let mut runs: std::collections::HashMap<String, std::time::SystemTime> =
+    let me = std::process::id();
+    let mut owners: std::collections::HashMap<u32, bool> = std::collections::HashMap::new();
+    let mut ours = |pid: u32| {
+        *owners
+            .entry(pid)
+            .or_insert_with(|| pid == me || !Path::new(&format!("/proc/{pid}")).exists())
+    };
+    let mut runs: std::collections::HashMap<Vec<u8>, std::time::SystemTime> =
         std::collections::HashMap::new();
     for entry in entries.flatten() {
-        let name = entry.file_name().to_string_lossy().into_owned();
+        if !entry.file_type().is_ok_and(|t| t.is_file()) {
+            continue;
+        }
+        let name = entry.file_name();
+        let name = name.as_bytes();
         let Some(stem) = name
-            .strip_suffix(".log")
-            .or_else(|| name.strip_suffix(".status"))
-            .filter(|s| s.starts_with("trigger-"))
+            .strip_suffix(b".log")
+            .or_else(|| name.strip_suffix(b".status"))
         else {
             continue;
         };
+        if !stem_pid(stem).is_some_and(&mut ours) {
+            continue;
+        }
         let mtime = entry
             .metadata()
             .and_then(|m| m.modified())
             .unwrap_or(std::time::UNIX_EPOCH);
-        let newest = runs.entry(stem.to_string()).or_insert(mtime);
+        let newest = runs.entry(stem.to_vec()).or_insert(mtime);
         *newest = (*newest).max(mtime);
     }
-    let mut runs: Vec<(String, std::time::SystemTime)> = runs.into_iter().collect();
+    let mut runs: Vec<(Vec<u8>, std::time::SystemTime)> = runs.into_iter().collect();
     runs.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| b.0.cmp(&a.0)));
-    let is_live = |stem: &str| {
+    let is_live = |stem: &[u8]| {
         live.iter()
-            .any(|p| p.file_stem().is_some_and(|s| s == stem))
+            .any(|p| p.file_stem().is_some_and(|s| s.as_bytes() == stem))
     };
     let mut deleted = Vec::new();
     for (stem, _) in runs.into_iter().skip(keep) {
         if is_live(&stem) {
             continue;
         }
-        for ext in ["log", "status"] {
-            let _ = std::fs::remove_file(dir.join(format!("{stem}.{ext}")));
+        // The status first: an interrupted prune leaves a `.log`, still counted here.
+        let mut any = false;
+        for ext in [&b".status"[..], b".log"] {
+            let file = dir.join(OsStr::from_bytes(&[&stem[..], ext].concat()));
+            let is_file = std::fs::symlink_metadata(&file).is_ok_and(|m| m.is_file());
+            any |= is_file && std::fs::remove_file(&file).is_ok();
         }
-        deleted.push(stem);
+        if any {
+            deleted.push(OsStr::from_bytes(&stem).to_os_string());
+        }
     }
     deleted
 }
@@ -406,11 +464,13 @@ fn reap(
         life.reaped = true;
         (status, life.stopped_by)
     };
-    if let Ok(mut live) = LIVE.lock() {
-        live.retain(|s| !std::ptr::eq(Arc::as_ptr(s), shared));
-    }
     // The rest of the output, now that the group is gone.
-    let _ = copied.recv_timeout(COPY_GRACE);
+    let grace = if stopped_by == Some("shutdown") {
+        SHUTDOWN_COPY_GRACE
+    } else {
+        COPY_GRACE
+    };
+    let _ = copied.recv_timeout(grace);
     let end = Ended {
         exit_code: status.and_then(|s| s.code()),
         signal: status.and_then(|s| s.signal()),
@@ -421,6 +481,11 @@ fn reap(
     let _ = std::fs::write(&shared.status_path, ended_json(&end).to_string() + "\n");
     if let Ok(mut slot) = shared.ended.lock() {
         *slot = Some(end);
+    }
+    // Only now, with the status written: until then `prune_logs` keeps the run, so a
+    // prune never deletes the log and leaves the status written after it (#807).
+    if let Ok(mut live) = LIVE.lock() {
+        live.retain(|s| !std::ptr::eq(Arc::as_ptr(s), shared));
     }
 }
 
@@ -667,31 +732,146 @@ mod tests {
     /// `prune_logs` never deletes a live trigger's files, whatever their age.
     #[test]
     fn prune_keeps_live_runs() {
-        let dir = std::env::temp_dir().join(format!("petard-prune-{}", std::process::id()));
+        let me = std::process::id();
+        let dir = std::env::temp_dir().join(format!("petard-prune-{me}"));
         std::fs::create_dir_all(&dir).unwrap();
         let old = std::time::UNIX_EPOCH + Duration::from_secs(1_000_000_000);
         for n in 0..5u64 {
-            let f = File::create(dir.join(format!("trigger-9-{n}.log"))).unwrap();
+            let f = File::create(dir.join(format!("trigger-{me}-{n}.log"))).unwrap();
             f.set_modified(old + Duration::from_secs(n)).unwrap();
         }
         std::fs::write(dir.join("other.log"), "x").unwrap();
-        let live = [dir.join("trigger-9-0.log")];
-        let mut deleted = prune_logs(&dir, 2, &live);
-        deleted.sort();
-        assert_eq!(deleted, ["trigger-9-1", "trigger-9-2"]);
-        for keep in [
-            "trigger-9-0.log",
-            "trigger-9-3.log",
-            "trigger-9-4.log",
-            "other.log",
-        ] {
-            assert!(dir.join(keep).exists(), "{keep}");
+        let live = [dir.join(format!("trigger-{me}-0.log"))];
+        let deleted = prune_logs(&dir, 2, &live);
+        assert_eq!(deleted.len(), 2, "{deleted:?}");
+        for n in [1, 2] {
+            let stem = format!("trigger-{me}-{n}");
+            assert!(deleted.iter().any(|s| s == stem.as_str()), "{deleted:?}");
         }
         for n in [0, 3, 4] {
-            let _ = std::fs::remove_file(dir.join(format!("trigger-9-{n}.log")));
+            let keep = format!("trigger-{me}-{n}.log");
+            assert!(dir.join(&keep).exists(), "{keep}");
+            let _ = std::fs::remove_file(dir.join(keep));
         }
+        assert!(dir.join("other.log").exists());
         let _ = std::fs::remove_file(dir.join("other.log"));
         let _ = std::fs::remove_dir(&dir);
+    }
+
+    /// #807: names are matched as bytes (a non-UTF-8 one is deleted, not a lossy look-
+    /// alike), a directory is neither deleted nor reported, and the runs of another live
+    /// process sharing the directory are left to it.
+    #[test]
+    fn prune_matches_bytes_skips_directories_and_other_processes() {
+        use std::ffi::OsStr;
+        use std::os::unix::ffi::OsStrExt;
+        let me = std::process::id();
+        let dir = std::env::temp_dir().join(format!("petard-prune-807-{me}"));
+        std::fs::create_dir_all(&dir).unwrap();
+        let old = std::time::UNIX_EPOCH + Duration::from_secs(1_000_000_000);
+        let touch = |name: &OsStr, age: u64| {
+            let f = File::create(dir.join(name)).unwrap();
+            f.set_modified(old + Duration::from_secs(age)).unwrap();
+        };
+        // Pid 1 always runs: another process's runs.
+        touch(OsStr::new("trigger-1-1.log"), 0);
+        touch(OsStr::new("trigger-1-1.status"), 0);
+        // Non-UTF-8, and a UTF-8 name its lossy form would be.
+        let raw = OsStr::from_bytes(b"trigger-0-\xff.log");
+        touch(raw, 1);
+        let lookalike = format!("trigger-0-{}.log", char::REPLACEMENT_CHARACTER);
+        touch(OsStr::new(&lookalike), 100);
+        // A directory named as a run.
+        std::fs::create_dir_all(dir.join("trigger-0-dir.log")).unwrap();
+        touch(OsStr::new(&format!("trigger-{me}-7.log")), 50);
+
+        let deleted = prune_logs(&dir, 2, &[]);
+        assert!(!dir.join(raw).exists(), "non-UTF-8 run kept: {deleted:?}");
+        assert!(dir.join(&lookalike).exists(), "look-alike deleted");
+        assert!(dir.join("trigger-0-dir.log").is_dir(), "directory touched");
+        assert!(
+            !deleted.iter().any(|s| s == "trigger-0-dir"),
+            "directory reported deleted: {deleted:?}"
+        );
+        for other in ["trigger-1-1.log", "trigger-1-1.status"] {
+            assert!(dir.join(other).exists(), "{other} of pid 1 pruned");
+        }
+        assert_eq!(deleted.len(), 1, "{deleted:?}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// #807: a shell that exited but is not reaped yet ended by itself: a kill does not
+    /// claim it.
+    #[test]
+    fn kill_after_the_shell_exited_is_not_a_kill() {
+        // No other test's waitpid(-1) may reap the shell first.
+        let _serial = crate::tracer::TEST_SERIAL.blocking_lock();
+        let mut child = Command::new("/bin/true").process_group(0).spawn().unwrap();
+        let pgid = child.id() as i32;
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !exited(pgid) && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let shared = Shared {
+            pgid,
+            log_path: PathBuf::new(),
+            status_path: PathBuf::new(),
+            life: Mutex::new(Life::default()),
+            ended: Mutex::new(None),
+            output_bytes: AtomicU64::new(0),
+            log_capped: AtomicBool::new(false),
+        };
+        let killed = shared.kill("reset");
+        let stopped_by = shared.life.lock().unwrap().stopped_by;
+        let status = child.wait().unwrap();
+        assert!(!killed, "an exited shell reported killed");
+        assert_eq!(stopped_by, None);
+        assert_eq!(status.code(), Some(0));
+    }
+
+    /// #807: at shutdown the killed triggers' status files are written before
+    /// `shutdown` returns, so `stopped_by: "shutdown"` lands.
+    #[test]
+    fn shutdown_writes_the_status_files() {
+        let _serial = crate::tracer::TEST_SERIAL.blocking_lock();
+        let trigger = start(&spec("echo shut; sleep 100 & sleep 101")).unwrap();
+        std::thread::sleep(Duration::from_millis(100));
+        let started = Instant::now();
+        assert!(shutdown(SHUTDOWN_WAIT).contains(&trigger.shared.pgid));
+        assert!(started.elapsed() < SHUTDOWN_WAIT + Duration::from_millis(500));
+        let status = std::fs::read_to_string(&trigger.shared.status_path)
+            .unwrap_or_else(|e| panic!("no status file at shutdown: {e}"));
+        let status: Value = serde_json::from_str(&status).unwrap();
+        assert_eq!(status["stopped_by"], "shutdown", "{status}");
+        assert_eq!(status["signal"], "SIGKILL", "{status}");
+    }
+
+    /// #807: a run leaves LIVE (and so becomes prunable) only once its status file is
+    /// written. A `setsid` child holding the output pipe keeps the reaper in its copy
+    /// grace, the window where it used to be neither.
+    #[test]
+    fn status_is_written_before_the_run_is_prunable() {
+        let _serial = crate::tracer::TEST_SERIAL.blocking_lock();
+        let trigger = start(&spec("setsid sleep 3 & echo $!")).unwrap();
+        let shared = Arc::clone(&trigger.shared);
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let mut seen_out = false;
+        while Instant::now() < deadline {
+            let live = LIVE.lock().unwrap().iter().any(|s| Arc::ptr_eq(s, &shared));
+            if !live {
+                seen_out = true;
+                assert!(
+                    shared.status_path.exists(),
+                    "the run left LIVE before its status file was written"
+                );
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert!(seen_out, "the run never left LIVE");
+        if let Ok(pid) = text_of(&trigger.report()).trim().parse::<i32>() {
+            unsafe { libc::kill(pid, libc::SIGKILL) };
+        }
     }
 
     /// #771: a trigger does not inherit petard-control's ignored SIGINT / SIGQUIT (the
