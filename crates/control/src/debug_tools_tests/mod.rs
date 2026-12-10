@@ -26,6 +26,7 @@
 //! - `memory_view`: The memory view across stops, exits and targets.
 //! - `proc_events`: Fork, vfork, exec and clone events on stops.
 //! - `sanitizer`: AddressSanitizer targets stopped at the bad access.
+//! - `scan`: `search_memory`, `who_points_to` and `telescope`: patterns, dangling refs, chains.
 //! - `signals`: Siginfo on signal stops, signal policy and `send_signal`.
 //! - `sigstop`: Signal events and the user's SIGSTOP merged with Petard's own.
 //! - `step_off`: Stepping off a breakpoint with signals, faults and timers in flight.
@@ -74,6 +75,7 @@ mod memory_profile;
 mod memory_view;
 mod proc_events;
 mod sanitizer;
+mod scan;
 mod signals;
 mod sigstop;
 mod step_off;

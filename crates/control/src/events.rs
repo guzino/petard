@@ -538,7 +538,7 @@ pub fn summarize_args(tool: &str, args: &Value) -> String {
             "id={}",
             args.get("id").and_then(|v| v.as_u64()).unwrap_or(0)
         ),
-        "read_memory" => format!("addr={}", addr_arg(args)),
+        "read_memory" | "who_points_to" | "telescope" => format!("addr={}", addr_arg(args)),
         // A by-name field write shows which field it set.
         "write_memory" => match args.get("field").and_then(|v| v.as_str()) {
             Some(field) => truncate(

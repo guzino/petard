@@ -81,6 +81,7 @@ mod proc_events;
 mod resume;
 mod runtime_info;
 mod sanitizer;
+mod scan_tools;
 mod signal_ops;
 mod step;
 mod step_off;

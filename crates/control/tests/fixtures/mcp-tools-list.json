@@ -682,6 +682,168 @@
       "name": "addr_info"
     },
     {
+      "description": "Find bytes, a string or an integer anywhere in the stopped target's memory (#505), instead of reading hex word by word: \"where is this magic value / string / byte pattern\". Pass exactly one of pattern_hex, string (its bytes, no NUL) or value {int, size, endian}. Returns hits [{addr, addr_hex, where (addr_info summary, e.g. \"[heap] +0x3a10\", \"t .data g_table+0x18\", \"stack of thread N (sp+0x..)\"), class}], hit_count, scanned_bytes, scanned_regions, skipped_regions [{start_hex, end_hex, len, path, reason}] (left out by the region rules, unmapped parts of a range, pages that failed to read), max_hits, max_bytes, truncated and truncated_by. Reads in 1 MiB chunks through process_vm_readv (then /proc/pid/mem per page); planted software breakpoint bytes read as the original bytes. One memory ledger read op per call, with the regions and hit count, not the bytes.",
+      "inputSchema": {
+        "properties": {
+          "align": {
+            "default": 1,
+            "description": "Only hits at addresses that are multiples of this",
+            "enum": [
+              1,
+              2,
+              4,
+              8,
+              16
+            ],
+            "type": "integer"
+          },
+          "max_bytes": {
+            "default": 268435456,
+            "description": "Bytes read at most (256 MiB default, 2 GiB max); reaching it sets truncated (truncated_by max_bytes)",
+            "maximum": 2147483648,
+            "minimum": 1,
+            "type": "integer"
+          },
+          "max_hits": {
+            "default": 20,
+            "description": "Hits returned at most; more sets truncated (truncated_by max_hits)",
+            "maximum": 1000,
+            "minimum": 1,
+            "type": "integer"
+          },
+          "pattern_hex": {
+            "description": "Bytes as hex (spaces allowed), up to 4096 bytes",
+            "type": "string"
+          },
+          "regions": {
+            "description": "Region classes heap, stack, anon (anonymous mappings, thread stacks included), data (file-backed, not executable: .data, .bss, .rodata), code (file-backed executable, [vdso]) or all; or explicit \"0xstart-0xend\" ranges (not mixed with classes). Default: heap, stack, anon and data. Never read: mappings without r (guards, ---p), [vvar], [vsyscall], devices. Anonymous mappings over 256 MiB (ASan shadow, MAP_NORESERVE arenas) are read only through a range.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "string": {
+            "description": "Text to find, as its UTF-8 bytes (no terminating NUL)",
+            "type": "string"
+          },
+          "value": {
+            "description": "An integer: int (number, \"0x..\" or \"-3\"), size 1, 2, 4 or 8 (default 8), endian little (default) or big",
+            "properties": {
+              "endian": {
+                "default": "little",
+                "enum": [
+                  "little",
+                  "big"
+                ],
+                "type": "string"
+              },
+              "int": {
+                "type": [
+                  "integer",
+                  "string"
+                ]
+              },
+              "size": {
+                "default": 8,
+                "enum": [
+                  1,
+                  2,
+                  4,
+                  8
+                ],
+                "type": "integer"
+              }
+            },
+            "required": [
+              "int"
+            ],
+            "type": "object"
+          }
+        },
+        "type": "object"
+      },
+      "name": "search_memory"
+    },
+    {
+      "description": "Find every 8-byte aligned word whose value points into [addr, addr+len) (#505): \"who still points at this freed object\". Same regions and bounds as search_memory. Returns hits [{addr, addr_hex, where (addr_info summary, e.g. \"[heap] +0x3a10\", \"t .data g_table+0x18\", \"stack of thread N (sp+0x..)\"), class}], hit_count, scanned_bytes, scanned_regions, skipped_regions [{start_hex, end_hex, len, path, reason}] (left out by the region rules, unmapped parts of a range, pages that failed to read), max_hits, max_bytes, truncated and truncated_by. Reads in 1 MiB chunks through process_vm_readv (then /proc/pid/mem per page); planted software breakpoint bytes read as the original bytes. One memory ledger read op per call, with the regions and hit count, not the bytes. Each hit also has value_hex and target_offset (which byte of the range it points at); target {addr_hex, len, where} describes the range.",
+      "inputSchema": {
+        "properties": {
+          "addr": {
+            "description": "Address: integer, \"0x..\" hex, symbol, symbol+off, module!symbol, file:line, or a register expression ($rsp, *(u64)$rdi)",
+            "type": [
+              "integer",
+              "string"
+            ]
+          },
+          "len": {
+            "default": 1,
+            "description": "Bytes from addr a pointer may point at (an object's size)",
+            "minimum": 1,
+            "type": "integer"
+          },
+          "max_bytes": {
+            "default": 268435456,
+            "description": "Bytes read at most (256 MiB default, 2 GiB max); reaching it sets truncated (truncated_by max_bytes)",
+            "maximum": 2147483648,
+            "minimum": 1,
+            "type": "integer"
+          },
+          "max_hits": {
+            "default": 20,
+            "description": "Hits returned at most; more sets truncated (truncated_by max_hits)",
+            "maximum": 1000,
+            "minimum": 1,
+            "type": "integer"
+          },
+          "regions": {
+            "description": "Region classes heap, stack, anon (anonymous mappings, thread stacks included), data (file-backed, not executable: .data, .bss, .rodata), code (file-backed executable, [vdso]) or all; or explicit \"0xstart-0xend\" ranges (not mixed with classes). Default: heap, stack, anon and data. Never read: mappings without r (guards, ---p), [vvar], [vsyscall], devices. Anonymous mappings over 256 MiB (ASan shadow, MAP_NORESERVE arenas) are read only through a range.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "addr"
+        ],
+        "type": "object"
+      },
+      "name": "who_points_to"
+    },
+    {
+      "description": "Show words of memory from addr as labelled pointer chains (#505), one line per word, e.g. \"+0x08: 0x4052a0 <[heap] +0x2a0> -> 0x4052c0 <[heap] +0x2c0> -> NULL\". Each word is dereferenced up to depth times; a chain ends at NULL (end null), a value that points at no mapping (value), memory that cannot be read (unreadable), printable bytes (string, with a preview in string), an address already visited (cycle) or the depth limit (depth). Labels are addr_info summaries. Returns addr_hex, where and words [{offset, addr_hex, chain [{value_hex, label}], end, string?, line}].",
+      "inputSchema": {
+        "properties": {
+          "addr": {
+            "description": "Address: integer, \"0x..\" hex, symbol, symbol+off, module!symbol, file:line, or a register expression ($rsp, *(u64)$rdi)",
+            "type": [
+              "integer",
+              "string"
+            ]
+          },
+          "depth": {
+            "default": 3,
+            "description": "Dereferences per word",
+            "maximum": 16,
+            "minimum": 1,
+            "type": "integer"
+          },
+          "words": {
+            "default": 8,
+            "description": "8-byte words from addr",
+            "maximum": 64,
+            "minimum": 1,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "addr"
+        ],
+        "type": "object"
+      },
+      "name": "telescope"
+    },
+    {
       "description": "Decode x86-64 instructions in the live target (Intel syntax). addr takes an address, symbol, symbol+off, file:line or register expression ($rip); without addr it starts a few instructions before the current pc. Each instruction has addr_hex, bytes, text, symbol+offset (at), the source line where it changes, branch targets with their symbol, and the breakpoint id where one is set; breakpoint bytes are masked back to the original instruction and the current pc is flagged. Give count (default 16) or a byte range (bytes).",
       "inputSchema": {
         "properties": {

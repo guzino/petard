@@ -30,7 +30,9 @@ hex = "0.4"
 # x86-64 decoding for `disassemble`: decoder, Intel formatter and flow-control info only.
 iced-x86 = { version = "=1.21.0", default-features = false, features = ["std", "decoder", "intel", "instr_info"] }
 libc = "0.2"
-nix = { version = "0.29", features = ["process", "ptrace", "signal", "uio"] }
+# Pattern search for `search_memory` (#505); already in the lock file through other crates.
+memchr = "=2.8.3"
+nix ={ version = "0.29", features = ["process", "ptrace", "signal", "uio"] }
 object = { version = "=0.40.0", default-features = false, features = ["read_core", "elf", "std", "compression"] }
 # Ed25519 checks on human-only routes (#778); petard-host already pins it.
 ring = "=0.17.14"
