@@ -19,11 +19,11 @@
 
 use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Read, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{mpsc, Arc};
-use std::time::Duration;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{mpsc, Arc, Mutex, OnceLock};
+use std::time::{Duration, Instant};
 
 /// Larger objects are not read (nothing in a reviewable change set needs one).
 const MAX_OBJECT_BYTES: usize = 64 * 1024 * 1024;
@@ -68,14 +68,23 @@ pub fn git_command(root: &Path) -> Command {
     cmd
 }
 
-/// How long any git child control runs may take (#782). `.git/config` can make git wait
-/// forever (an `include.path` naming a FIFO): past this, the child is killed and its
-/// answer treated as missing (the base is then unverified, the live scan reads the tree).
+/// How long git may take (#782): one view's git children share this budget, and a
+/// child that makes no progress for this long is killed. `.git/config` can make git
+/// wait forever (an `include.path` naming a FIFO); a killed child's answer counts as
+/// missing (the base is unverified, the live scan cannot list paths and nothing is
+/// offered for signing).
 pub const GIT_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// After a git child of a project is killed (or a view's budget runs out), no git runs
+/// for that project for this long, so the next views do not wait again.
+pub const GIT_BACKOFF: Duration = Duration::from_secs(60);
 
 #[cfg(test)]
 thread_local! {
     pub static TEST_GIT_TIMEOUT: std::cell::Cell<Option<Duration>> =
+        const { std::cell::Cell::new(None) };
+    /// Slows each object read, to test the baseline write's progress-based timeout.
+    pub static TEST_OBJECT_DELAY: std::cell::Cell<Option<Duration>> =
         const { std::cell::Cell::new(None) };
 }
 
@@ -87,31 +96,131 @@ fn git_timeout() -> Duration {
     GIT_TIMEOUT
 }
 
-/// Kills process `pid` when it is still running after [`git_timeout`], unless dropped
-/// first.
+thread_local! {
+    /// The running view's git deadline (see [`view_budget`]).
+    static DEADLINE: std::cell::Cell<Option<Instant>> = const { std::cell::Cell::new(None) };
+}
+
+/// Projects whose git timed out, and until when no git runs for them.
+fn backoff() -> &'static Mutex<HashMap<PathBuf, Instant>> {
+    static BACKOFF: OnceLock<Mutex<HashMap<PathBuf, Instant>>> = OnceLock::new();
+    BACKOFF.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn mark_failed(root: &Path) {
+    if let Ok(mut map) = backoff().lock() {
+        map.insert(root.to_path_buf(), Instant::now() + GIT_BACKOFF);
+    }
+}
+
+/// Whether git may run for `root` now: not in backoff, and the view's budget (if any)
+/// is not spent. A spent budget counts as a failure.
+fn may_run(root: &Path) -> bool {
+    let now = Instant::now();
+    if let Ok(mut map) = backoff().lock() {
+        match map.get(root) {
+            Some(until) if *until > now => return false,
+            Some(_) => {
+                map.remove(root);
+            }
+            None => {}
+        }
+    }
+    if DEADLINE.with(|d| d.get()).is_some_and(|d| d <= now) {
+        mark_failed(root);
+        return false;
+    }
+    true
+}
+
+/// The deadline of a git child started now: [`GIT_TIMEOUT`] from now, or the view's
+/// deadline if sooner.
+fn child_deadline() -> Instant {
+    let own = Instant::now() + git_timeout();
+    DEADLINE.with(|d| d.get()).map_or(own, |d| d.min(own))
+}
+
+/// While the guard lives, the git children this thread runs share one budget of
+/// [`GIT_TIMEOUT`] (a view's). Nested guards keep the outer budget.
+pub fn view_budget() -> BudgetGuard {
+    let previous = DEADLINE.with(|d| d.get());
+    if previous.is_none() {
+        DEADLINE.with(|d| d.set(Some(Instant::now() + git_timeout())));
+    }
+    BudgetGuard { previous }
+}
+
+pub struct BudgetGuard {
+    previous: Option<Instant>,
+}
+
+impl Drop for BudgetGuard {
+    fn drop(&mut self) {
+        DEADLINE.with(|d| d.set(self.previous));
+    }
+}
+
+/// Moves the running view's deadline by `spent` (the baseline write's own time, which
+/// has its own progress-based limit and does not count against the view's budget).
+fn extend_budget(spent: Duration) {
+    DEADLINE.with(|d| d.set(d.get().map(|t| t + spent)));
+}
+
+/// Kills its child when the child passes its deadline or makes no progress for its idle
+/// limit, unless dropped first. It holds the child itself: `Child::kill` is a no-op once
+/// the child has been reaped, so a reused pid is never signalled.
 struct Watchdog {
     cancel: Option<mpsc::Sender<()>>,
     thread: Option<std::thread::JoinHandle<()>>,
     fired: Arc<AtomicBool>,
+    progress: Arc<AtomicU64>,
+    started: Instant,
 }
 
 impl Watchdog {
-    fn arm(pid: u32) -> Self {
+    fn arm(
+        child: Arc<Mutex<Child>>,
+        root: &Path,
+        deadline: Option<Instant>,
+        idle: Duration,
+    ) -> Self {
         let (cancel, rx) = mpsc::channel::<()>();
         let fired = Arc::new(AtomicBool::new(false));
-        let flag = Arc::clone(&fired);
-        let timeout = git_timeout();
-        let thread = std::thread::spawn(move || {
-            if let Err(mpsc::RecvTimeoutError::Timeout) = rx.recv_timeout(timeout) {
+        let progress = Arc::new(AtomicU64::new(0));
+        let started = Instant::now();
+        let (flag, seen, root) = (
+            Arc::clone(&fired),
+            Arc::clone(&progress),
+            root.to_path_buf(),
+        );
+        let thread = std::thread::spawn(move || loop {
+            match rx.recv_timeout(Duration::from_millis(25)) {
+                Err(mpsc::RecvTimeoutError::Timeout) => {}
+                _ => return,
+            }
+            let now = Instant::now();
+            let last = started + Duration::from_millis(seen.load(Ordering::SeqCst));
+            if deadline.is_some_and(|d| now >= d) || now.duration_since(last) >= idle {
                 flag.store(true, Ordering::SeqCst);
-                kill(pid);
+                mark_failed(&root);
+                if let Ok(mut child) = child.lock() {
+                    let _ = child.kill();
+                }
+                return;
             }
         });
         Self {
             cancel: Some(cancel),
             thread: Some(thread),
             fired,
+            progress,
+            started,
         }
+    }
+
+    fn touch(&self) {
+        let ms = u64::try_from(self.started.elapsed().as_millis()).unwrap_or(u64::MAX);
+        self.progress.store(ms, Ordering::SeqCst);
     }
 
     fn fired(&self) -> bool {
@@ -128,34 +237,54 @@ impl Drop for Watchdog {
     }
 }
 
-#[cfg(unix)]
-fn kill(pid: u32) {
-    if let Ok(pid) = i32::try_from(pid) {
-        // SAFETY: plain kill(2) on the git child this process spawned.
-        unsafe {
-            libc::kill(pid, libc::SIGKILL);
-        }
+/// Runs `git <args>` for `root` (built by [`git_command`], no stdin) within the time
+/// git may take (see [`GIT_TIMEOUT`]). `None` when it may not run, cannot start, is
+/// killed or fails.
+pub fn run(root: &Path, args: &[&str]) -> Option<Vec<u8>> {
+    if !may_run(root) {
+        return None;
     }
-}
-
-#[cfg(not(unix))]
-fn kill(_pid: u32) {}
-
-/// Runs a git command built by [`git_command`] with no stdin, killed after
-/// [`GIT_TIMEOUT`]. `None` when it cannot start, times out or fails.
-pub fn output(mut cmd: Command) -> Option<Vec<u8>> {
-    let child = cmd
+    let mut child = git_command(root)
+        .args(args)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .spawn()
         .ok()?;
-    let watchdog = Watchdog::arm(child.id());
-    let out = child.wait_with_output().ok();
+    let mut stdout = child.stdout.take()?;
+    let child = Arc::new(Mutex::new(child));
+    let watchdog = Watchdog::arm(
+        Arc::clone(&child),
+        root,
+        Some(child_deadline()),
+        Duration::MAX,
+    );
+    let mut out = Vec::new();
+    let read = stdout.read_to_end(&mut out);
+    // Disarmed before the child is reaped; a child that closed stdout but lingers is
+    // killed here (still unreaped, so its pid is still this child's).
     let fired = watchdog.fired();
     drop(watchdog);
-    let out = out?;
-    (!fired && out.status.success()).then_some(out.stdout)
+    let status = reap(&child)?;
+    (read.is_ok() && !fired && status.success()).then_some(out)
+}
+
+/// Waits briefly for an exited (or exiting) child, then kills and reaps it.
+fn reap(child: &Mutex<Child>) -> Option<std::process::ExitStatus> {
+    let started = Instant::now();
+    loop {
+        let mut guard = child.lock().ok()?;
+        if let Ok(Some(status)) = guard.try_wait() {
+            return Some(status);
+        }
+        if started.elapsed() > Duration::from_secs(1) {
+            let _ = guard.kill();
+            let _ = guard.wait();
+            return None;
+        }
+        drop(guard);
+        std::thread::sleep(Duration::from_millis(2));
+    }
 }
 
 #[cfg(unix)]
@@ -168,7 +297,7 @@ const NULL_DEVICE: &str = "NUL";
 pub type BaseFile = Option<(String, Vec<u8>)>;
 
 pub struct GitBase {
-    child: Child,
+    child: Arc<Mutex<Child>>,
     stdin: ChildStdin,
     stdout: BufReader<ChildStdout>,
     root_tree: String,
@@ -187,8 +316,15 @@ struct TreeEntry {
 impl GitBase {
     /// Opens commit `commit` of the repository at `root`, verified. `None` when git, the
     /// repository or the commit is not there, or the commit object does not match its id.
+    /// The reader counts against the running view's git budget.
     pub fn open(root: &Path, commit: &str) -> Option<Self> {
-        if !is_oid(commit) {
+        Self::open_with(root, commit, Some(child_deadline()))
+    }
+
+    /// `deadline: None`: no overall limit, only the idle one (no object for
+    /// [`GIT_TIMEOUT`]), for the baseline write, which reads every object of a large tree.
+    fn open_with(root: &Path, commit: &str, deadline: Option<Instant>) -> Option<Self> {
+        if !is_oid(commit) || !may_run(root) {
             return None;
         }
         let mut child = git_command(root)
@@ -198,9 +334,15 @@ impl GitBase {
             .stderr(Stdio::null())
             .spawn()
             .ok()?;
-        let watchdog = Some(Watchdog::arm(child.id()));
         let stdin = child.stdin.take()?;
         let stdout = BufReader::new(child.stdout.take()?);
+        let child = Arc::new(Mutex::new(child));
+        let watchdog = Some(Watchdog::arm(
+            Arc::clone(&child),
+            root,
+            deadline,
+            git_timeout(),
+        ));
         let mut base = Self {
             child,
             stdin,
@@ -339,6 +481,13 @@ impl GitBase {
         let mut body = vec![0; size + 1];
         self.stdout.read_exact(&mut body).ok()?;
         body.pop();
+        #[cfg(test)]
+        if let Some(delay) = TEST_OBJECT_DELAY.with(|d| d.get()) {
+            std::thread::sleep(delay);
+        }
+        if let Some(watchdog) = &self.watchdog {
+            watchdog.touch();
+        }
         if got_oid != oid || got_kind != kind {
             return None;
         }
@@ -350,8 +499,10 @@ impl Drop for GitBase {
     fn drop(&mut self) {
         // Disarmed before the child is reaped, so the watchdog never kills a reused pid.
         drop(self.watchdog.take());
-        let _ = self.child.kill();
-        let _ = self.child.wait();
+        if let Ok(mut child) = self.child.lock() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
     }
 }
 
@@ -382,8 +533,15 @@ pub fn read_base_files<'a>(
 /// Writes commit `commit`'s whole tree under `dest`, every object verified. It replaces
 /// `git archive`, which runs the filter and smudge drivers `.git/config` names and
 /// rewrites `export-subst` / `export-ignore` paths (#782).
+///
+/// It may take long on a large tree, so it has no overall limit: its reader is killed
+/// only when no object arrives for [`GIT_TIMEOUT`], and its time does not count against
+/// the running view's git budget.
 pub fn write_base_tree(root: &Path, commit: &str, dest: &Path) -> Option<()> {
-    GitBase::open(root, commit)?.write_all(dest)
+    let started = Instant::now();
+    let written = GitBase::open_with(root, commit, None).and_then(|mut base| base.write_all(dest));
+    extend_budget(started.elapsed());
+    written
 }
 
 /// The first line of a commit object's message.

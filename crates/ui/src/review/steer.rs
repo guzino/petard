@@ -690,18 +690,24 @@ pub fn base_commit_line(view: &ProjectionViewDto) -> Option<String> {
     Some(format!("Base {short}  {subject}"))
 }
 
+pub const GIT_UNAVAILABLE_TIP: &str = "Git could not list the project's files (it failed \
+or timed out), so the working tree was read whole, gitignored files included: it cannot be \
+approved until git answers again.";
+
 pub const BASE_UNVERIFIED_TIP: &str = "The base commit's files could not be read from git \
 and verified, so this diff cannot be shown as the change Commit would make: it cannot be \
 approved.";
 
 /// Nothing on this screen may be signed: its files or its base do not verify (#782).
 pub fn no_signing(view: &ProjectionViewDto) -> bool {
-    view.tree_tampered || view.base_unverified
+    view.tree_tampered || view.base_unverified || view.git_unavailable
 }
 
 fn no_signing_tip(view: &ProjectionViewDto) -> &'static str {
     if view.tree_tampered {
         TAMPERED_TIP
+    } else if view.git_unavailable {
+        GIT_UNAVAILABLE_TIP
     } else {
         BASE_UNVERIFIED_TIP
     }
@@ -1975,6 +1981,14 @@ mod tests {
         let mut unverified = signable_view();
         unverified.base_unverified = true;
         assert!(no_signing(&unverified));
+        let mut no_git = signable_view();
+        no_git.git_unavailable = true;
+        assert!(no_signing(&no_git));
+        assert_eq!(no_signing_tip(&no_git), GIT_UNAVAILABLE_TIP);
+        assert_eq!(
+            crate::review::feed::ShownTree::of(&no_git).approve_body(2, None),
+            None
+        );
         assert_eq!(
             crate::review::feed::ShownTree::of(&unverified).approve_body(2, None),
             None

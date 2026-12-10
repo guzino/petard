@@ -374,6 +374,10 @@ pub struct ProjectionViewDto {
     /// nothing is signed.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub base_unverified: bool,
+    /// The working tree was read without git's list of paths (gitignored files may be
+    /// in it): nothing is signed.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub git_unavailable: bool,
     /// The commit Commit and Create PR put this change set onto (#782).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub base_commit: Option<BaseCommitDto>,
@@ -746,7 +750,7 @@ impl ShownTree {
             tree_sha256: view.tree_sha256.clone(),
             frozen: view.frozen,
             whole: view.scope == DiffScope::Cumulative,
-            tampered: view.tree_tampered || view.base_unverified,
+            tampered: view.tree_tampered || view.base_unverified || view.git_unavailable,
         }
     }
 
