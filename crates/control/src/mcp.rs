@@ -246,6 +246,8 @@ pub fn is_debugger_tool(name: &str) -> bool {
             | "continue"
             | "step"
             | "step_over"
+            | "step_out"
+            | "run_to"
             | "select_target"
             | "list_threads"
             | "select_thread"
@@ -268,6 +270,7 @@ pub fn is_debugger_tool(name: &str) -> bool {
             | "force_return"
             | "signal_policy"
             | "send_signal"
+            | "write_stdin"
             | "maps"
             | "evaluate"
             | "runtime_info"
@@ -275,8 +278,114 @@ pub fn is_debugger_tool(name: &str) -> bool {
             | "backtrace"
             | "lookup_symbol"
             | "addr_info"
+            | "heap_chunk"
+            | "heap_bins"
             | "read_output"
     )
+}
+
+/// Count one debugger op in flight, or refuse `name` when another agent holds the lease.
+fn take_lease(
+    lease_arc: &Arc<std::sync::Mutex<DebuggerLeaseState>>,
+    name: &str,
+    caller: Option<&str>,
+) -> Result<DebuggerOpGuard> {
+    let mut lg = lease_arc.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(cur) = lg.lease.as_ref() {
+        if caller != Some(cur.holder_agent_id.as_str()) {
+            anyhow::bail!(
+                "debugger_lease_denied: tool `{name}` requires the exclusive debugger lease (held by `{}` at epoch {}, caller={:?})",
+                cur.holder_agent_id,
+                cur.lease_epoch,
+                caller,
+            );
+        }
+    }
+    lg.in_flight = lg.in_flight.saturating_add(1);
+    Ok(DebuggerOpGuard {
+        lease: Arc::clone(lease_arc),
+    })
+}
+
+/// `write_stdin`'s `{data, hex?, eof?}`: the bytes and the end-of-input flag.
+fn write_stdin_args(args: &Value) -> Result<(Vec<u8>, bool)> {
+    let data = args
+        .get("data")
+        .and_then(Value::as_str)
+        .ok_or_else(|| anyhow::anyhow!("data required (a string)"))?;
+    let bytes = match args.get("hex") {
+        None | Some(Value::Null) | Some(Value::Bool(false)) => data.as_bytes().to_vec(),
+        Some(Value::Bool(true)) => {
+            hex::decode(data.trim()).map_err(|e| anyhow::anyhow!("data is not hex: {e}"))?
+        }
+        Some(v) => anyhow::bail!("hex must be a boolean, got {v}"),
+    };
+    let eof = match args.get("eof") {
+        None | Some(Value::Null) => false,
+        Some(Value::Bool(b)) => *b,
+        Some(v) => anyhow::bail!("eof must be a boolean, got {v}"),
+    };
+    Ok((bytes, eof))
+}
+
+/// `write_stdin` while a `continue` runs on `pid` (#495). The continue holds the tracer
+/// and the session lock; this touches neither: only the input handle's own lock, through
+/// the writer the continue published on the interrupt gate. Lease and op events as for
+/// any call; the write is recorded on the handle like the others.
+fn write_stdin_running(
+    ctx: &McpCtx,
+    pid: i32,
+    writer: Option<crate::target_input::StdinWriter>,
+    args: &Value,
+    meta: &OpMeta,
+) -> Result<Value> {
+    let name = "write_stdin";
+    let op_id = ctx.events.next_op_id();
+    let t0 = now_ms();
+    ctx.events.emit_started(OpStarted {
+        op_id: op_id.clone(),
+        tool: name.into(),
+        args_summary: summarize_args(name, args),
+        target_pid: Some(pid),
+        press: press_on_start(name),
+        agent_id: meta.agent_id.clone(),
+        t0_unix_ms: t0,
+    });
+    let result = (|| {
+        let _lease = take_lease(&ctx.debugger_lease, name, meta.agent_id.as_deref())?;
+        let (bytes, eof) = write_stdin_args(args)?;
+        let writer = writer.ok_or_else(|| {
+            anyhow::anyhow!(
+                "target {pid}'s stdin is not a pipe or pty: write_stdin needs a target \
+                 launched with stdin \"pipe\" or \"pty\""
+            )
+        })?;
+        let mut out = writer.write(&bytes, eof)?;
+        out["mode"] = json!(writer.mode());
+        // Written while the continue runs: the result of that continue comes on its own.
+        out["while_running"] = json!(true);
+        Ok(out)
+    })();
+    let t1 = now_ms();
+    let (status, error) = match &result {
+        Ok(v) => (crate::events::EventBus::status_from_result(name, v), None),
+        Err(e) => ("failed".to_string(), Some(format!("{e:#}"))),
+    };
+    let ok = result.is_ok();
+    ctx.events.emit_ended(OpEnded {
+        op_id,
+        tool: name.into(),
+        status,
+        duration_ms: t1.saturating_sub(t0),
+        press: press_on_end(name, ok),
+        stop_reason: None,
+        error,
+        target_pid: Some(pid),
+        links: Vec::new(),
+        agent_id: meta.agent_id.clone(),
+        t1_unix_ms: t1,
+    });
+    result
 }
 
 struct DebuggerOpGuard {
@@ -386,7 +495,7 @@ pub fn tool_schemas() -> Value {
     json!([
         {
             "name": "launch",
-            "description": "Launch a binary under ptrace. Runs in the project root (or cwd); relative binary and argument paths resolve there. stdout/stderr are captured: stop results carry new output, read_output returns the tail. Sets ASAN_OPTIONS/LSAN_OPTIONS detect_leaks=0 unless env sets it (LeakSanitizer cannot run under ptrace); env_defaults lists what was set. ASLR is off unless aslr is true (gdb's default), so addresses repeat across launches; aslr_disabled reports the effective state, aslr_error why it differs from the request. By default continue stops once more when the process ends (kind=exiting, exit_code or signal) with memory, registers and threads still readable (write_memory, set_regs and force_return are refused there: the exit cannot be cancelled); the next continue reports exited/signaled. Returns pid, stop_at_exit, initial memory maps (rows as the maps tool gives them, with start_hex and end_hex), auxv_random (AT_RANDOM bytes) and env_digest (sha256 of the sorted environment), which still vary the canary and stack position with ASLR off. AddressSanitizer builds (sanitizer=auto, the default; found by __asan_init in the binary's symbols or a DT_NEEDED ASan runtime): ASAN_OPTIONS also gets abort_on_error=1:halt_on_error=1 for the keys env (or the inherited environment) does not set, the target is run to its ELF entry point (libasan loaded) before launch returns (launch fails with the exit status and stderr when ASan refuses to start), and internal breakpoints are planted on __asan::ReportGenericError (else __asan_report_error), __asan::ReportDoubleFree and __asan::ReportFreeNotMalloced (__sanitizer::Die when none is defined): not in breakpoint_limits, the IR, remove_breakpoint, shares_site_with or also_hit; an agent breakpoint on a report function still counts and is the stop's breakpoint_id. With memory_profile strict, an ASan binary skips strict's glibc malloc settings (profile.skipped). The result's sanitizer {tool, detected_by, asan_options_added, armed, report_function, report_function_addr_hex, report_functions, note} says what was done. A report then stops continue with kind=sanitizer at the bad access, the process alive. Binaries that only dlopen ASan are not detected; an exec'd ASan image is not armed again.",
+            "description": "Launch a binary under ptrace. Runs in the project root (or cwd); relative binary and argument paths resolve there. stdout/stderr are captured: stop results carry new output, read_output returns the tail. Sets ASAN_OPTIONS/LSAN_OPTIONS detect_leaks=0 unless env sets it (LeakSanitizer cannot run under ptrace); env_defaults lists what was set. ASLR is off unless aslr is true (gdb's default), so addresses repeat across launches; aslr_disabled reports the effective state, aslr_error why it differs from the request. By default continue stops once more when the process ends (kind=exiting, exit_code or signal) with memory, registers and threads still readable (write_memory, set_regs and force_return are refused there: the exit cannot be cancelled); the next continue reports exited/signaled. Returns pid, stop_at_exit, initial memory maps (rows as the maps tool gives them, with start_hex and end_hex), auxv_random (AT_RANDOM bytes) and env_digest (sha256 of the sorted environment), which still vary the canary and stack position with ASLR off. AddressSanitizer builds (sanitizer=auto, the default; found by __asan_init in the binary's symbols or a DT_NEEDED ASan runtime): ASAN_OPTIONS also gets abort_on_error=1:halt_on_error=1 for the keys env (or the inherited environment) does not set, the target is run to its ELF entry point (libasan loaded) before launch returns (launch fails with the exit status and stderr when ASan refuses to start), and internal breakpoints are planted on __asan::ReportGenericError (else __asan_report_error), __asan::ReportDoubleFree and __asan::ReportFreeNotMalloced (__sanitizer::Die when none is defined): not in breakpoint_limits, the IR, remove_breakpoint, shares_site_with or also_hit; an agent breakpoint on a report function still counts and is the stop's breakpoint_id. With memory_profile strict, an ASan binary skips strict's glibc malloc settings (profile.skipped). The result's sanitizer {tool, detected_by, asan_options_added, armed, report_function, report_function_addr_hex, report_functions, note} says what was done. A report then stops continue with kind=sanitizer at the bad access, the process alive. Binaries that only dlopen ASan are not detected; an exec'd ASan image is not armed again. Binary identity (#453): every mapped ELF gets an IR Module node keyed by its GNU build-id (else module:sha256:<hex>) with path, build_id, sha256 (streamed; not computed above 1 GiB), size, mtime_unix_ms, producers (DW_AT_producer of the first compile units, at most 4), debug_source and identity_notes (why a field is missing: no build-id, stripped, compressed DWARF); libraries get theirs at the first stop after they are mapped. When another build of the same binary path was launched before, binary_changed {path, old, new, stale_evidence, note} and note say so (old and new are {path, build_id, sha256}; stale_evidence counts tests and traces recorded on other builds).",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -397,14 +506,15 @@ pub fn tool_schemas() -> Value {
                     "aslr": { "type": "boolean", "default": false, "description": "Randomize the stack, heap, mmap and PIE base. Default false: launched with ADDR_NO_RANDOMIZE, so addresses from an earlier run still apply" },
                     "memory_profile": { "description": "Allocator and environment profile, a name or an array of names to combine (#506). strict: glibc malloc fills freed memory with 0xa5, tcache off, heap checks (GLIBC_TUNABLES glibc.malloc.perturb=165, tcache_count=0, check=3; LD_PRELOAD libc_malloc_debug.so.0 when the image has it; MALLOC_PERTURB_=165). deterministic: LC_ALL=C and TZ=UTC, ASLR off (refused with aslr: true; the launch fails when ASLR cannot be turned off). Merged with env and the inherited environment: a value from either wins on conflicts, an empty one too (nothing is added to an empty GLIBC_TUNABLES or LD_PRELOAD), and a set MALLOC_PERTURB_ keeps the perturb tunable out. The result echoes profile {name, env_applied, aslr}, also kept on the IR process node. asan comes with #499", "oneOf": [ { "type": "string", "enum": ["default", "strict", "deterministic"] }, { "type": "array", "items": { "type": "string", "enum": ["default", "strict", "deterministic"] } } ], "default": "default" },
                     "stop_at_exit": { "type": "string", "enum": ["process", "threads", "never"], "default": "process", "description": "Stop at the process exit (kind=exiting, after atexit handlers ran; cannot be cancelled), also at each thread exit (threads: kind=thread_exiting), or never" },
-                    "sanitizer": { "type": "string", "enum": ["auto", "off"], "default": "auto", "description": "auto: detect AddressSanitizer and stop at the bad access of its report (kind=sanitizer). off: no abort_on_error/halt_on_error defaults, no run to the entry point, no internal breakpoint (detect_leaks=0 is still set)" }
+                    "sanitizer": { "type": "string", "enum": ["auto", "off"], "default": "auto", "description": "auto: detect AddressSanitizer and stop at the bad access of its report (kind=sanitizer). off: no abort_on_error/halt_on_error defaults, no run to the entry point, no internal breakpoint (detect_leaks=0 is still set)" },
+                    "stdin": { "type": ["string", "object"], "description": "The target's stdin (#495). Absent or \"null\": /dev/null. {\"text\": string}: the text through a pipe, then end of file (a large text is flushed as the target reads; launch never waits). {\"file\": path}: a regular file of the project, relative to the project root, opened read-only (seekable): no absolute path, no .., no symlink on the way, no hard-linked file (nlink > 1 is refused); hashed as a stream up to 256 MiB, above that sha256 is null with a note. \"pipe\": a pipe that write_stdin feeds. \"pty\": a new pseudo-terminal of the sandbox (never a host terminal) as the target's controlling terminal and its stdin, stdout and stderr (isatty is true; its output, echo included, is read_output's stdout and stderr is merged into it; write_stdin \"\\u0003\" sends SIGINT through the line discipline). The result's stdin {mode, bytes, sha256 (text and file), file, tty, writes} is also on the IR process node; write_stdin appends {bytes, sha256, eof} to writes." }
                 },
                 "required": ["binary"]
             }
         },
         {
             "name": "attach",
-            "description": "Attach to an existing pid with ptrace. In the default sandbox this only works for processes petard-control started (Yama ptrace_scope=1); prefer launch. Returns pid, binary and stop_at_exit; aslr_disabled reports whether the process runs with ADDR_NO_RANDOMIZE. exec_during_attach: the process was attached mid-execve and is in the new image. signals_on_resume: signals it received around the attach, delivered when it next resumes (or detaches); signals_on_resume_by_thread [{tid, signals}] says which thread holds each. A SIGCONT that discards the attach SIGSTOP is handled (the stop at hand becomes the attach stop), but an outside SIGSTOP sent in the same window after it is taken for the attach stop and swallowed: the target then runs on when resumed. leader_exited: the main thread had exited (pthread_exit) while others run, so the live threads are traced and current_tid names the selected one.",
+            "description": "Attach to an existing pid with ptrace. In the default sandbox this only works for processes petard-control started (Yama ptrace_scope=1); prefer launch. Returns pid, binary and stop_at_exit; aslr_disabled reports whether the process runs with ADDR_NO_RANDOMIZE. exec_during_attach: the process was attached mid-execve and is in the new image. signals_on_resume: signals it received around the attach, delivered when it next resumes (or detaches); signals_on_resume_by_thread [{tid, signals}] says which thread holds each. A SIGCONT that discards the attach SIGSTOP is handled (the stop at hand becomes the attach stop), but an outside SIGSTOP sent in the same window after it is taken for the attach stop and swallowed: the target then runs on when resumed. leader_exited: the main thread had exited (pthread_exit) while others run, so the live threads are traced and current_tid names the selected one. Binary identity (#453): every mapped ELF gets an IR Module node keyed by its GNU build-id (else module:sha256:<hex>) with path, build_id, sha256 (streamed; not computed above 1 GiB), size, mtime_unix_ms, producers (DW_AT_producer of the first compile units, at most 4), debug_source and identity_notes (why a field is missing: no build-id, stripped, compressed DWARF); libraries get theirs at the first stop after they are mapped. binary_changed and note: as for launch.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -472,12 +582,39 @@ pub fn tool_schemas() -> Value {
         },
         {
             "name": "step_over",
-            "description": "Phase 0 naive step-over (currently single-step): returns stop_reason.pc/pc_hex and instruction as step does. signal: as for continue.",
+            "description": "Step over the current thread's instruction: a call (any form) or a rep-prefixed string instruction runs until the next instruction is reached in this frame (same thread, same rsp, so recursion inside the call does not end it); anything else is one step, as step does (operation.over false), and so is a system call (syscall, sysenter, int n), which may not return to the next instruction (rt_sigreturn, execve, exit). Other threads run meanwhile (all-stop: every thread resumes, as with continue). The internal breakpoint is never listed (breakpoint_limits, IR) and is removed however the operation ends; a user breakpoint, watchpoint, signal, ASan report (kind sanitizer), exit or the timeout that comes first ends it with that stop (operation.completed false), as does longjmp, an exception or exit that skips the return. Another thread reaching the internal breakpoint, or a deeper recursive call returning to it, is stepped past uncounted. The result is continue's, with operation {kind, target, target_hex, location, completed, passed (hits by other threads or deeper frames, stepped past)}; a stop at the internal breakpoint is stop_reason.kind step_over. signal: as for continue.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "signal": { "type": "string", "description": "What to do with the signal the current thread stopped on (stop_reason kind=signal; a SIGTRAP only when the program sent it (any si_code <= 0: SI_USER, SI_TKILL, SI_QUEUE, SI_TIMER, ...), never a breakpoint's or step's). Absent: signal_policy decides (delivered, or dropped for a pass=false signal). \"deliver\" passes it to the target, a pass=false one too; \"suppress\" drops it; a signal name (\"SIGTERM\") delivers that signal instead, as SI_USER from Petard's pid (SIGTRAP and SIGSTOP are refused as replacements, at a SIGSTOP another process sent too). Suppressing a fault without moving rip past the faulting instruction (set_regs) faults again. A dropped or replaced SIGSEGV/SIGBUS/SIGILL/SIGFPE/SIGABRT is recorded on the IR process node (signal_events). Fails when the current thread has no pending signal." }
+                    "signal": { "type": "string", "description": "What to do with the signal the current thread stopped on (stop_reason kind=signal; a SIGTRAP only when the program sent it (any si_code <= 0: SI_USER, SI_TKILL, SI_QUEUE, SI_TIMER, ...), never a breakpoint's or step's). Absent: signal_policy decides (delivered, or dropped for a pass=false signal). \"deliver\" passes it to the target, a pass=false one too; \"suppress\" drops it; a signal name (\"SIGTERM\") delivers that signal instead, as SI_USER from Petard's pid (SIGTRAP and SIGSTOP are refused as replacements, at a SIGSTOP another process sent too). Suppressing a fault without moving rip past the faulting instruction (set_regs) faults again. A dropped or replaced SIGSEGV/SIGBUS/SIGILL/SIGFPE/SIGABRT is recorded on the IR process node (signal_events). Fails when the current thread has no pending signal." },
+                    "timeout_ms": { "type": "integer", "minimum": 10, "maximum": 600000, "default": 30000, "description": "As for continue: the target is stopped and the call returns kind=timeout after this many milliseconds (default 30000)" }
                 }
+            }
+        },
+        {
+            "name": "step_out",
+            "description": "Run until the current function (or frame levels up) returns to its caller, stopping in the caller's frame (same thread, the caller's rsp: a recursive inner return to the same address does not end it). Fails before resuming anything when the stack does not unwind that far (no_unwind_info, outermost_frame). A caught C++ exception whose handler resumes exactly at the return address with the caller's rsp is indistinguishable from the return: it reports completed true with a meaningless return_value. Other threads run meanwhile (all-stop: every thread resumes, as with continue). The internal breakpoint is never listed (breakpoint_limits, IR) and is removed however the operation ends; a user breakpoint, watchpoint, signal, ASan report (kind sanitizer), exit or the timeout that comes first ends it with that stop (operation.completed false), as does longjmp, an exception or exit that skips the return. Another thread reaching the internal breakpoint, or a deeper recursive call returning to it, is stepped past uncounted. The result is continue's, with operation {kind, target, target_hex, location, completed, passed (hits by other threads or deeper frames, stepped past)}; a stop at the internal breakpoint is stop_reason.kind step_out, and the result adds return_value {rax, rax_hex, rax_i64, eax_i32, rdx, xmm0_f64, xmm0_f32, xmm0_hex} (SysV: integers and pointers in rax, rdx:rax for 128-bit, double/float in xmm0) and returned_from (the function exited). signal: as for continue.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "frame": { "type": "integer", "minimum": 0, "default": 0, "description": "Frame whose return to stop at, as backtrace numbers them: 0 returns from the current function, 1 from its caller" },
+                    "signal": { "type": "string", "description": "What to do with the signal the current thread stopped on (stop_reason kind=signal; a SIGTRAP only when the program sent it (any si_code <= 0: SI_USER, SI_TKILL, SI_QUEUE, SI_TIMER, ...), never a breakpoint's or step's). Absent: signal_policy decides (delivered, or dropped for a pass=false signal). \"deliver\" passes it to the target, a pass=false one too; \"suppress\" drops it; a signal name (\"SIGTERM\") delivers that signal instead, as SI_USER from Petard's pid (SIGTRAP and SIGSTOP are refused as replacements, at a SIGSTOP another process sent too). Suppressing a fault without moving rip past the faulting instruction (set_regs) faults again. A dropped or replaced SIGSEGV/SIGBUS/SIGILL/SIGFPE/SIGABRT is recorded on the IR process node (signal_events). Fails when the current thread has no pending signal." },
+                    "timeout_ms": { "type": "integer", "minimum": 10, "maximum": 600000, "default": 30000, "description": "As for continue: the target is stopped and the call returns kind=timeout after this many milliseconds (default 30000)" }
+                }
+            }
+        },
+        {
+            "name": "run_to",
+            "description": "Run until addr is reached (an instruction start in an executable mapping: an address inside an instruction, in data or unmapped is refused before anything runs; without a sized symbol to decode from, the boundary is not checked and operation.boundary_check says skipped), by any thread or only tid. Started at addr itself (the current thread, or tid, is at addr), that thread's instruction is stepped first, so it stops at the next arrival (a recursion's next entry). Other threads run meanwhile (all-stop: every thread resumes, as with continue). The internal breakpoint is never listed (breakpoint_limits, IR) and is removed however the operation ends; a user breakpoint, watchpoint, signal, ASan report (kind sanitizer), exit or the timeout that comes first ends it with that stop (operation.completed false), as does longjmp, an exception or exit that skips the return. Another thread reaching the internal breakpoint, or a deeper recursive call returning to it, is stepped past uncounted. The result is continue's, with operation {kind, target, target_hex, location, completed, passed (hits by other threads or deeper frames, stepped past)}; a stop at the internal breakpoint is stop_reason.kind run_to. signal: as for continue.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "addr": { "type": ["integer", "string"], "description": "Where to stop: integer, \"0x..\" hex, symbol, symbol+off, module!symbol or file:line, as set_breakpoint" },
+                    "tid": { "type": "integer", "description": "Only this thread ends the operation there (list_threads); others pass it" },
+                    "signal": { "type": "string", "description": "What to do with the signal the current thread stopped on (stop_reason kind=signal; a SIGTRAP only when the program sent it (any si_code <= 0: SI_USER, SI_TKILL, SI_QUEUE, SI_TIMER, ...), never a breakpoint's or step's). Absent: signal_policy decides (delivered, or dropped for a pass=false signal). \"deliver\" passes it to the target, a pass=false one too; \"suppress\" drops it; a signal name (\"SIGTERM\") delivers that signal instead, as SI_USER from Petard's pid (SIGTRAP and SIGSTOP are refused as replacements, at a SIGSTOP another process sent too). Suppressing a fault without moving rip past the faulting instruction (set_regs) faults again. A dropped or replaced SIGSEGV/SIGBUS/SIGILL/SIGFPE/SIGABRT is recorded on the IR process node (signal_events). Fails when the current thread has no pending signal." },
+                    "timeout_ms": { "type": "integer", "minimum": 10, "maximum": 600000, "default": 30000, "description": "As for continue: the target is stopped and the call returns kind=timeout after this many milliseconds (default 30000)" }
+                },
+                "required": ["addr"]
             }
         },
         {
@@ -490,6 +627,19 @@ pub fn tool_schemas() -> Value {
                     "stop": { "type": "boolean", "description": "Stop continue and report the signal (kind=signal)." },
                     "pass": { "type": "boolean", "description": "Deliver the signal to the target on resume; false drops it." }
                 }
+            }
+        },
+        {
+            "name": "write_stdin",
+            "description": "Write to the active target's stdin when it was launched with stdin \"pipe\" or \"pty\" (#495); any other target is refused. What the pipe (or the pty's input queue) has room for is written at once, the rest is kept and flushed by a writer thread as the target reads: the call never waits for the target, which may be stopped. Returns written (bytes in the pipe now), pending (bytes still waiting), closed, mode and record {bytes, sha256, eof}, also appended to the launch's stdin.writes and the IR process node (at most 256 records; writes_not_recorded counts the rest). eof: after data, close the pipe once it is flushed, so the target reads end of file (later writes fail); on a pty it sends the end-of-file character ^D instead. On a pty the line discipline applies: \"\\u0003\" (^C) sends SIGINT to the target, which stops continue as a signal under signal_policy, and input is echoed into the output. read_output's stdin {mode, accepted, delivered, pending, closed} shows the progress. reset and detach close the write end. A write after the target closed its end fails (EPIPE) and leaves nothing pending. While a continue runs, write_stdin is not refused as target_running: it goes straight to the pipe or pty (the tracer is not involved), with while_running true, so a target blocked in read(0) is fed and that continue returns at its next stop. Op events show only bytes=N [hex] [eof], never the data.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "data": { "type": "string", "description": "Bytes to write: the string's UTF-8, or with hex true its hex digits" },
+                    "hex": { "type": "boolean", "default": false, "description": "data is hex (\"0a00ff\"), for bytes that are not UTF-8" },
+                    "eof": { "type": "boolean", "default": false, "description": "End the input after data (pipe: close it once flushed; pty: send ^D)" }
+                },
+                "required": ["data"]
             }
         },
         {
@@ -768,7 +918,7 @@ pub fn tool_schemas() -> Value {
         },
         {
             "name": "runtime_info",
-            "description": "Language/runtime hints (python, javascript/node, go, luajit, lua, jit_or_anon_executable, native_or_unknown) from the binary path, maps and loaded symbols, with evidence per hint and go_version for Go; lists executable anon (JIT-like) regions with how many /tmp/perf-<pid>.map entries name each, and perf_map {path, entries, bytes, truncated, reading} or null (reading: a large map is still being parsed in the background). sanitizers lists the sanitizer runtimes in the process ([\"asan\"] when __asan_init is loaded).",
+            "description": "Language/runtime hints (python, javascript/node, go, luajit, lua, jit_or_anon_executable, native_or_unknown) from the binary path, maps and loaded symbols, with evidence per hint and go_version for Go; lists executable anon (JIT-like) regions with how many /tmp/perf-<pid>.map entries name each, and perf_map {path, entries, bytes, truncated, reading} or null (reading: a large map is still being parsed in the background). sanitizers lists the sanitizer runtimes in the process ([\"asan\"] when __asan_init is loaded). modules lists every mapped ELF, main binary first: {node_id, path, main, build_id, sha256, producer} (producer: its first DW_AT_producer, null without DWARF).",
             "inputSchema": { "type": "object", "properties": {} }
         },
         {
@@ -913,6 +1063,28 @@ pub fn tool_schemas() -> Value {
             }
         },
         {
+            "name": "heap_chunk",
+            "description": "glibc ptmalloc's view of one heap address in the stopped target (#497). Read-only: reads the target's memory, runs nothing in it. Walks the heap holding addr chunk by chunk from its first chunk and returns chunk, user, size, flags (PREV_INUSE, IS_MMAPPED, NON_MAIN_ARENA), offset_in_user, prev_chunk, next_chunk {chunk, size, flags}, prev_size (when PREV_INUSE is clear) and state: in_use, freed (with bin: tcache[0x50] / fastbin[0x30] / unsorted / smallbin[0x90] / largebin[N], position in the list, thread for a tcache, arena, fd decoded from safe-linking plus fd_stored, bk for doubly linked bins), top, mmapped (a chunk mmapped on its own, found by its own header, memalign's prev_size honoured), heap_metadata (a non-main heap's heap_info or malloc_state) or not_heap. A bad header on the way (size below 0x20, not 16-aligned, past the heap end, IS_MMAPPED inside a heap) ends the walk as state corrupt with corrupt_at, size_field, why and previous_chunk (the likely overflow source); nothing past it is read. A chunk on a list with a cycle (a double free) notes it. Also glibc (version), main_arena and main_arena_from (symbol with libc debug symbols, else scan: the one malloc_state in libc's data whose top runs to the end of [heap], whose next list closes and whose bins are consistent; two such are refused as ambiguous with main_arena_candidates). Cost: O(position of addr in its heap), about 0.5 s per million chunks before it in a debug build, holding the debugger; memory use is bounded (1 MiB page cache). Supports glibc 2.34..2.41 on x86_64 (the version is read from the mapped libc) and refuses others, a target with no libc.so.6 (static or musl) and a target with no [heap] yet, with the reason.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "addr": { "type": ["integer", "string"], "description": "Any address inside a chunk (header or user memory): integer, \"0x..\" hex, symbol, symbol+off, or a register expression ($rdi, *(u64)$rsp)" }
+                },
+                "required": ["addr"]
+            }
+        },
+        {
+            "name": "heap_bins",
+            "description": "Every non-empty glibc ptmalloc free list of the stopped target (#497). Read-only. tcache: per thread (tid, tcache struct, arena) its non-empty tcache bins with count (glibc's counts[]), length (walked), chunks (the first max_chunks chunk addresses) and count_mismatch when they differ. arenas: main_arena and every arena on its next list, each with top, fastbins, unsorted, smallbins and largebins. Walks are bounded (100000 nodes) and keep a visited set: a list that comes back to a chunk it passed has cycle: true and cycle_at (a double free into tcache or a fastbin shows here), a link outside every heap or misaligned ends the walk with corrupt, a doubly linked bin whose bk does not point back is corrupt too. Each thread's tcache is found from its static TLS (the tcache variable below fs_base: a 0x290-byte heap chunk whose entries are chunks of their bins' sizes, a heap's first chunk preferred). Same glibc support and refusals as heap_chunk; when main_arena cannot be found only the tcaches are listed, with a note.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "thread": { "type": "integer", "description": "Only this thread's tcache (arenas are still listed)" },
+                    "max_chunks": { "type": "integer", "minimum": 0, "maximum": 64, "default": 3, "description": "Chunk addresses listed per bin (the walk still counts all of them); values above 64 are clamped" }
+                }
+            }
+        },
+        {
             "name": "snapshot_ir_delta",
             "description": "Incremental IR change log since a prior version (needs_full if ring buffer missed).",
             "inputSchema": {
@@ -924,7 +1096,7 @@ pub fn tool_schemas() -> Value {
         },
         {
             "name": "record_test",
-            "description": "Record a Test evidence node (optional covers edge to a target node), stamped with the current review revision and working tree hash.",
+            "description": "Record a Test evidence node (optional covers edge to a target node), stamped with the current review revision and working tree hash, and with the binary it ran against: binary_path, binary_build_id, binary_sha256 of the live process's main module (else the last one launched); the result's binary repeats them. After a rebuild of that binary is launched, the review shows the test binary_stale.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -940,7 +1112,7 @@ pub fn tool_schemas() -> Value {
         },
         {
             "name": "record_trace",
-            "description": "Record a Trace evidence node linked to a target (default: active process).",
+            "description": "Record a Trace evidence node linked to a target (default: active process), stamped with binary_path, binary_build_id and binary_sha256 as record_test.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -972,14 +1144,22 @@ pub fn tool_schemas() -> Value {
 pub struct McpCtx {
     pub state: Arc<Mutex<AppState>>,
     pub gate: Arc<InterruptGate>,
+    /// For `write_stdin` while a `continue` holds `state` (#495): its op events and its
+    /// lease check, without the session lock.
+    pub events: EventBus,
+    pub debugger_lease: Arc<std::sync::Mutex<DebuggerLeaseState>>,
 }
 
 impl McpCtx {
     pub fn new(app: AppState) -> Self {
         let gate = app.session.interrupt_gate();
+        let events = app.events.clone();
+        let debugger_lease = Arc::clone(&app.debugger_lease);
         Self {
             state: Arc::new(Mutex::new(app)),
             gate,
+            events,
+            debugger_lease,
         }
     }
 }
@@ -1233,6 +1413,19 @@ async fn dispatch(method: &str, params: Value, ctx: &McpCtx) -> Result<Value> {
                 .ok_or_else(|| anyhow::anyhow!("tools/call missing name"))?;
             let args = params.get("arguments").cloned().unwrap_or(json!({}));
             let meta = OpMeta::from_meta_value(params.get("_meta").or_else(|| args.get("_meta")));
+            // `write_stdin` during a `continue` (#495): straight to the target's pipe or
+            // pty, which the tracer never touches; feeding a target blocked in `read(0)`
+            // is what it is for. Not queued behind the continue, not refused.
+            if name == "write_stdin" {
+                if let Some((pid, writer)) = ctx.gate.running_stdin() {
+                    let value = write_stdin_running(ctx, pid, writer, &args, &meta)?;
+                    return Ok(json!({
+                        "content": [{ "type": "text", "text": serde_json::to_string_pretty(&value)? }],
+                        "structuredContent": value,
+                        "isError": false
+                    }));
+                }
+            }
             // Checked before the call is queued on the tracer, which a `continue` in
             // flight holds until the target stops (#468). A call that slips in between
             // this check and the queue still waits: the window is microseconds.
@@ -1287,26 +1480,7 @@ pub(crate) async fn call_tool_with_meta(
         });
 
         let lease_guard: Result<Option<DebuggerOpGuard>> = if is_debugger_tool(&name) {
-            let lease_arc = Arc::clone(&app.debugger_lease);
-            let mut lg = lease_arc.lock().unwrap_or_else(|e| e.into_inner());
-            if let Some(cur) = lg.lease.as_ref() {
-                if caller_agent_id.as_deref() != Some(cur.holder_agent_id.as_str()) {
-                    Err(anyhow::anyhow!(
-                        "debugger_lease_denied: tool `{name}` requires the exclusive debugger lease (held by `{}` at epoch {}, caller={:?})",
-                        cur.holder_agent_id,
-                        cur.lease_epoch,
-                        caller_agent_id,
-                    ))
-                } else {
-                    lg.in_flight = lg.in_flight.saturating_add(1);
-                    drop(lg);
-                    Ok(Some(DebuggerOpGuard { lease: lease_arc }))
-                }
-            } else {
-                lg.in_flight = lg.in_flight.saturating_add(1);
-                drop(lg);
-                Ok(Some(DebuggerOpGuard { lease: lease_arc }))
-            }
+            take_lease(&app.debugger_lease, &name, caller_agent_id.as_deref()).map(Some)
         } else {
             Ok(None)
         };
@@ -1359,6 +1533,10 @@ pub(crate) async fn call_tool_with_meta(
                 )?;
                 let profile = MemoryProfile::parse(args.get("memory_profile"))?;
                 let sanitizer = SanitizerMode::parse(args.get("sanitizer"))?;
+                let review = &app.review;
+                let stdin = crate::target_input::StdinSpec::parse(args.get("stdin"), |rel| {
+                    review.open_project_file(rel)
+                })?;
                 app.session.launch_profiled(
                     binary,
                     &arg_list,
@@ -1368,6 +1546,7 @@ pub(crate) async fn call_tool_with_meta(
                     stop_at_exit,
                     profile,
                     sanitizer,
+                    stdin,
                 )
             }
             "attach" => {
@@ -1445,13 +1624,47 @@ pub(crate) async fn call_tool_with_meta(
                 };
                 with_signal_action(&mut app.session, out, applied)
             }
-            "step" | "step_over" => {
+            "step" | "step_over" | "step_out" | "run_to" => {
+                // Like `continue`, every operation that runs the target is bounded (#493).
+                let timeout = match args.get("timeout_ms") {
+                    None | Some(Value::Null) => app.continue_default_timeout,
+                    Some(v) => match v.as_u64() {
+                        Some(ms @ 10..=600_000) => std::time::Duration::from_millis(ms),
+                        _ => anyhow::bail!("timeout_ms must be an integer from 10 to 600000, got {v}"),
+                    },
+                };
+                // Checked before anything resumes.
+                let run_to = if name == "run_to" {
+                    let addr = app
+                        .session
+                        .resolve_addr(args.get("addr").unwrap_or(&Value::Null))?;
+                    let tid = match args.get("tid") {
+                        None | Some(Value::Null) => None,
+                        Some(v) => Some(
+                            v.as_i64()
+                                .and_then(|t| i32::try_from(t).ok())
+                                .ok_or_else(|| anyhow::anyhow!("tid must be a thread id, got {v}"))?,
+                        ),
+                    };
+                    Some((addr, tid))
+                } else {
+                    None
+                };
+                let frame = match args.get("frame") {
+                    None | Some(Value::Null) => 0,
+                    Some(v) => v
+                        .as_u64()
+                        .ok_or_else(|| anyhow::anyhow!("frame must be a frame number, got {v}"))?
+                        as usize,
+                };
                 let action = SignalAction::parse(args.get("signal"))?;
                 let applied = app.session.apply_signal_action(action)?;
-                let out = if name == "step" {
-                    app.session.step()
-                } else {
-                    app.session.step_over()
+                let out = match (name.as_str(), run_to) {
+                    ("step", _) => app.session.step(),
+                    ("step_over", _) => app.session.step_over(Some(timeout)),
+                    ("step_out", _) => app.session.step_out(frame, Some(timeout)),
+                    (_, Some((addr, tid))) => app.session.run_to(addr, tid, Some(timeout)),
+                    _ => unreachable!("run_to has its address"),
                 };
                 with_signal_action(&mut app.session, out, applied)
             }
@@ -1475,6 +1688,10 @@ pub(crate) async fn call_tool_with_meta(
                 };
                 let (stop, pass) = (flag("stop")?, flag("pass")?);
                 app.session.signal_policy(&sigs, stop, pass)
+            }
+            "write_stdin" => {
+                let (bytes, eof) = write_stdin_args(&args)?;
+                app.session.write_stdin(&bytes, eof)
             }
             "send_signal" => {
                 let sig = match args.get("signal") {
@@ -2018,6 +2235,30 @@ pub(crate) async fn call_tool_with_meta(
                 };
                 app.session.thread_census(tids.as_deref(), frames)
             }
+            "heap_chunk" => {
+                let addr = app
+                    .session
+                    .resolve_addr(args.get("addr").unwrap_or(&Value::Null))?;
+                app.session.heap_chunk(addr)
+            }
+            "heap_bins" => {
+                let thread = match args.get("thread") {
+                    None | Some(Value::Null) => None,
+                    Some(v) => Some(
+                        v.as_i64()
+                            .and_then(|t| i32::try_from(t).ok())
+                            .ok_or_else(|| anyhow::anyhow!("thread: {v} is not a thread id"))?,
+                    ),
+                };
+                let shown = match args.get("max_chunks") {
+                    None | Some(Value::Null) => 3,
+                    Some(v) => v.as_u64().ok_or_else(|| {
+                        anyhow::anyhow!("max_chunks must be a non-negative integer, got {v}")
+                    })?
+                    .min(64) as usize,
+                };
+                app.session.heap_bins(thread, shown)
+            }
             "snapshot_ir_delta" => {
                 let since = args
                     .get("since_version")
@@ -2056,6 +2297,12 @@ pub(crate) async fn call_tool_with_meta(
                     .record_test(key, name, result, covers, detail, &stamp)
                     .map_err(|e| anyhow::anyhow!(e))?;
                 app.emit_projection();
+                let binary = app
+                    .session
+                    .ir
+                    .nodes
+                    .get(&node_id)
+                    .and_then(|n| crate::ir::BinaryStamp::of_props(&n.props));
                 Ok(json!({
                     "ok": true,
                     "node_id": node_id,
@@ -2063,6 +2310,7 @@ pub(crate) async fn call_tool_with_meta(
                     "ir_version": app.session.ir.version,
                     "rev": stamp.rev,
                     "tree_hash": stamp.tree_hash,
+                    "binary": binary,
                 }))
             }
             "record_trace" => {

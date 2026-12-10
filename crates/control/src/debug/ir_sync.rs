@@ -34,6 +34,7 @@ impl DebugSession {
         self.memory.gone(pid.as_raw(), state, exit_code);
         self.gate.forget(pid.as_raw());
         self.symbols.forget_process(pid.as_raw());
+        self.module_sigs.remove(&pid.as_raw());
         self.targets.remove(&pid.as_raw());
         if self.active_pid == Some(pid.as_raw()) {
             self.active_pid = self.targets.keys().next().copied();
@@ -68,6 +69,7 @@ impl DebugSession {
             forced_returns,
             signal_events,
             faults,
+            stdin,
         ) = self
             .targets
             .get(&pid)
@@ -83,6 +85,7 @@ impl DebugSession {
                     t.forced_returns.clone(),
                     t.signal_events.clone(),
                     t.faults.clone(),
+                    t.stdin_evidence(),
                 )
             })
             .unwrap_or_default();
@@ -121,6 +124,9 @@ impl DebugSession {
             if !faults.is_empty() {
                 node.props.insert("faults".into(), Value::Array(faults));
             }
+            if let Some(stdin) = stdin {
+                node.props.insert("stdin".into(), stdin);
+            }
         }
         process_id
     }
@@ -132,7 +138,7 @@ impl DebugSession {
             .map(|s| {
                 s.breakpoints
                     .values()
-                    .filter(|b| !is_sanitizer_bp(b.id))
+                    .filter(|b| !is_internal_bp(b.id))
                     .map(|b| {
                         let kind = b.kind.name().to_string();
                         (b.id, b.addr, b.enabled, b.hit_count, kind, b.hw_slot)
