@@ -10,8 +10,11 @@ import sys
 import time
 import urllib.error
 import urllib.request
+from pathlib import Path
 
 SURFACE = "http://127.0.0.1:7410"
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from _human_sign import start_host  # noqa: E402  signs the human-only attach
 
 BUGSUM = r"""/* smoke bugsum */
 #include <stdio.h>
@@ -52,7 +55,7 @@ def main() -> int:
     ids = [t.get("id") for t in (profiles.get("toolchains") or [])]
     assert "c-gnu" in ids, ids
 
-    req("POST", "/api/host/start")
+    start_host(SURFACE)
     wait_idle()
 
     _, created = req(

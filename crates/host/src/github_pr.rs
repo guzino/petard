@@ -566,7 +566,7 @@ async fn publish(
             "the approved revision has no changes",
         ));
     }
-    let client = reqwest::Client::builder()
+    let client = crate::env_source::http_client_builder()
         .redirect(Policy::none())
         .connect_timeout(Duration::from_secs(10))
         .timeout(Duration::from_secs(30))

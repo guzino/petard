@@ -10,8 +10,9 @@
 //! invocation is exec'd directly with a fresh ephemeral askpass. A path to
 //! another git, `--exec-path`, a shell line that only mentions those words, or
 //! a chained command does not receive the token. The process clears fsmonitor
-//! and the hooks path, and ends with an empty credential helper. GitHub env
-//! tokens are removed from every child, and tool output is scrubbed.
+//! and the hooks path, and ends with an empty credential helper. Every child gets
+//! only the environment [`crate::sandbox_env`] allows (toolchain variables, no secret,
+//! no Petard configuration: #772), and tool output is scrubbed.
 
 use crate::env_source::EnvSource;
 use crate::terminal_session::{Exit, Session, Settled, StopOnDrop, Store, Stream};
@@ -134,8 +135,9 @@ async fn run_tool_with_env(
         cmd.process_group(0);
     }
     cmd.current_dir(&cwd).kill_on_drop(true);
-    env.apply_to(&mut cmd);
-    hide_github_env(&mut cmd);
+    // Only what a sandbox command may see: no host token, model key or other secret (#772).
+    cmd.env_clear()
+        .envs(crate::sandbox_env::for_agent_command(env.vars()));
     // Cargo builds land in the project's own `target/`, as they do for the structured
     // build / test tools, so a binary built here is the one `run_binary` and the debugger
     // see. Colour and CARGO_HOME stay as inherited: a terminal is for a person to read.
@@ -637,12 +639,6 @@ fn shell_words(command: &str) -> Option<Vec<String>> {
         words.push(current);
     }
     Some(words)
-}
-
-fn hide_github_env(cmd: &mut Command) {
-    for key in ["GITHUB_TOKEN", "GH_TOKEN", "PETARD_GITHUB_TOKEN"] {
-        cmd.env_remove(key);
-    }
 }
 
 fn secrets_to_scrub(auth: Option<&crate::mount::CloneAuth>, env: &EnvSource) -> Vec<String> {
@@ -1432,6 +1428,75 @@ mod tests {
             expected,
             "{out}"
         );
+    }
+
+    /// #772: `terminal env` shows no secret petard-host was started with, and keeps the
+    /// variables builds need.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn terminal_env_holds_no_secret_and_keeps_path() {
+        let dir = scratch_dir("secret-env");
+        let secrets = [
+            ("PETARD_HOST_TOKEN", "host-token-772"),
+            ("PETARD_MODEL_API_KEY", "model-key-772"),
+            ("OPENAI_API_KEY", "openai-key-772"),
+            ("XAI_API_KEY", "xai-key-772"),
+            ("OPENROUTER_API_KEY", "openrouter-key-772"),
+            ("GEMINI_API_KEY", "gemini-key-772"),
+            ("GOOGLE_API_KEY", "google-key-772"),
+            ("GITHUB_TOKEN", "github-token-772"),
+            ("PETARD_GITHUB_APP_PRIVATE_KEY", "app-key-772"),
+            ("CARGO_REGISTRY_TOKEN", "crates-token-772"),
+            ("DEPLOY_SECRET", "deploy-secret-772"),
+            ("DB_PASSWORD", "db-password-772"),
+            ("SCCACHE_REDIS", "redis://:redis-772@cache:6379"),
+            (
+                "SCCACHE_AZURE_CONNECTION_STRING",
+                "DefaultEndpointsProtocol=https;AccountKey=azure-772",
+            ),
+            ("GIT_SSH_COMMAND", "sshpass -p ssh-772 ssh"),
+            ("GIT_CONFIG_VALUE_0", "Authorization: bearer git-772"),
+            ("PIP_INDEX_URL", "https://u:pip-772@idx/simple"),
+            ("HTTPS_PROXY", "http://user:proxy-772@proxy:3128"),
+            ("ALL_PROXY", "user:allproxy-772@proxy:3128"),
+        ];
+        let mut vars: Vec<(&str, Option<&str>)> =
+            secrets.iter().map(|(k, v)| (*k, Some(*v))).collect();
+        vars.extend([
+            ("HOME", Some("/home/petard")),
+            ("LANG", Some("C.UTF-8")),
+            ("CARGO_HOME", Some("/workspace/.cargo")),
+            ("RUSTUP_HOME", Some("/usr/local/rustup")),
+            ("PETARD_HOST_URL", Some("http://127.0.0.1:7420")),
+        ]);
+        let env = EnvSource::overlay(&vars);
+        let out = run_env(&env, &dir, &json!({ "command": "env" }), None)
+            .await
+            .unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(out["exit_code"], 0, "{out}");
+        let stdout = out["stdout"].as_str().unwrap_or("");
+        for (name, value) in secrets {
+            assert!(
+                !stdout.contains(value)
+                    && !stdout.lines().any(|l| l.starts_with(&format!("{name}="))),
+                "{name} reached the terminal: {stdout}"
+            );
+        }
+        assert!(!stdout.contains("PETARD_HOST_URL="), "{stdout}");
+        let path = format!("PATH={}", std::env::var("PATH").unwrap_or_default());
+        assert!(stdout.lines().any(|l| l == path), "PATH missing: {stdout}");
+        for kept in [
+            "HOME=/home/petard",
+            "LANG=C.UTF-8",
+            "CARGO_HOME=/workspace/.cargo",
+            "RUSTUP_HOME=/usr/local/rustup",
+        ] {
+            assert!(
+                stdout.lines().any(|l| l == kept),
+                "{kept} missing: {stdout}"
+            );
+        }
     }
 
     /// #663: a cwd in another cargo workspace nested in the project gets no target dir

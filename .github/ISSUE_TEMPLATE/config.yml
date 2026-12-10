@@ -1,0 +1,8 @@
+blank_issues_enabled: false
+contact_links:
+  - name: Report a security vulnerability
+    url: https://github.com/guzino/petard/security/advisories/new
+    about: Report vulnerabilities privately through a GitHub security advisory once private vulnerability reporting is available. Until then, open a Private contact request issue that says only that you have a security report, with no details, and the maintainer will arrange a private channel. See SECURITY.md.
+  - name: Documentation
+    url: https://github.com/guzino/petard/tree/main/docs
+    about: Architecture, isolation, host and surface API, tools and CI docs in the docs/ folder.

@@ -10,9 +10,12 @@ import sys
 import time
 import urllib.error
 import urllib.request
+from pathlib import Path
 
 
 SURFACE = "http://127.0.0.1:7410"
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from _human_sign import start_host  # noqa: E402  signs the human-only attach
 
 
 def get(path: str) -> tuple[int, str]:
@@ -48,11 +51,13 @@ def wait_idle(timeout: float = 45.0) -> dict:
 
 
 def main() -> int:
-    # Attach host (stub turn).
-    code, started = post_json("/api/host/start", None)
-    assert code == 200, started
-    st = wait_idle()
-    assert int(st.get("turns_completed") or 0) >= 1, st
+    # Attach host (stub turn). Human-only (#778): signed with a test key, or skipped.
+    attached = start_host(SURFACE)
+    if attached is not None:
+        code, started = attached
+        assert code == 200, started
+        st = wait_idle()
+        assert int(st.get("turns_completed") or 0) >= 1, st
 
     before = json.load(
         urllib.request.urlopen(SURFACE + "/events/recent", timeout=10)

@@ -7,6 +7,7 @@
 - **MCP `:7400` is outside the host Mutation Gate.** It is unauthenticated JSON-RPC. A client that connects to it directly bypasses host run control (step modes, gate pauses, Stop). Only `petard-host` should connect to it.
 - **Surface `:7410` routes are open to local callers**, except the host-only routes guarded by `PETARD_HOST_TOKEN` ([Bottom bar run control](#bottom-bar-run-control-surface-7410)) and the human-only routes, which must be signed by the desktop app ([Human-only routes](#human-only-routes-signed-by-the-desktop-app-778)). Read-only routes and routes the agent may also take (`POST /api/snapshots`) stay unguarded on purpose.
 - MCP auth on `:7400` is deferred to Memory tab phase M5.
+- **Secrets and the agent's shell.** Agent commands do not find the host token, the model keys or other credentials in their environment or in the daemons' `/proc` files (#772); see [isolation.md](isolation.md#secrets-and-the-agents-shell-772).
 
 ### Human-only routes: signed by the desktop app (#778)
 
@@ -50,7 +51,7 @@ Covered routes:
 
 None of these is an MCP tool, and no MCP tool or agent-side code holds the private key, so the agent cannot sign one. The agent's own MCP tools cannot overwrite a person's constraint (`apply_constraint` refuses its key) or drop or revive one with a rollback (`restore_snapshot` leaves the set of human-authored constraints as it was before the restore).
 
-What the signature does not stop: a process of the agent's uid that stands in for a daemon on its port, or ptraces one, can capture a signed request in flight and replay it to the real daemon within the 60 s window, if that daemon has not already seen its nonce. For review feedback the decision stays bound to what the person signed; `note`, `hunk_ids`, `constraint_id` and `project_id` are not. The revision is bound too, except for a force-approve of revision 0: one that control refused (for example `409 stale` because revision 1 was proposed meanwhile) and never forwarded can be replayed to petard-host as feedback "approve revision 1, `forced`", whatever revision 1 is by then. That ends the agent's turn; it stores no approval, so Commit and Create PR are unaffected. #775's non-dumpable daemons narrow the ptrace path.
+What the signature does not stop: a process of the agent's uid that stands in for a daemon on its port can capture a signed request in flight and replay it to the real daemon within the 60 s window, if that daemon has not already seen its nonce. For review feedback the decision stays bound to what the person signed; `note`, `hunk_ids`, `constraint_id` and `project_id` are not. The revision is bound too, except for a force-approve of revision 0: one that control refused (for example `409 stale` because revision 1 was proposed meanwhile) and never forwarded can be replayed to petard-host as feedback "approve revision 1, `forced`", whatever revision 1 is by then. If the agent's turn is running, that ends it and resumes any held pause, whatever paused it; otherwise petard-host only records the approval. Either way it posts a system chat line saying revision 1 was approved. It does not approve anything in the review store, so Commit and Create PR are unaffected. A same-uid `ptrace` of either daemon is refused: both are non-dumpable (#775), so standing in on the port is the remaining way to capture a request.
 
 The review store under `/review` stays writable by the agent's uid, so an approval there is only a signature the app made: Commit and Create PR verify it against the tree they export ([Signed approvals](#signed-approvals-commit-verifies-the-tree-it-exports-782)). Snapshots are not signed: a doctored snapshot that the person restores brings in its IR, including constraints marked `author: human`, and its copy of the project files.
 
@@ -76,8 +77,8 @@ The desktop app and agents should prefer **surface** proxies (`/api/host/*`, `/a
 | GET | `/health` | — | `{ "ok": true, "host_guard": "on|off", "human_key": "<hex>|null", "version": "0.1.0", "sandbox_backend": "docker|strong-docker|..." }`; fixed per process, never waits on the debugger |
 | GET | `/api/host/status` | `GET /status` | Session snapshot |
 | GET | `/api/host/last_error` | `GET /last_error` | Same snapshot |
-| POST | `/api/host/start` | `POST /start` | Attach / stub turn |
-| POST | `/api/host/stop` | `POST /stop` | Cancel turn |
+| POST | `/api/host/start` | `POST /start` | Human-only, signed: attach / stub turn |
+| POST | `/api/host/stop` | `POST /stop` | Human-only, signed: cancel turn |
 | GET/POST | `/api/host/workspace/list` | `GET /workspace/list` | B4 (GET) |
 | GET | `/api/host/workspace/read` | `GET /workspace/read` | B4 |
 | POST | `/api/host/workspace/write` | `POST /workspace/write` | B4 |
@@ -180,6 +181,8 @@ and changes nothing, including fields listed before the bad one. Values set here
 environment while the host runs; on a restart the host starts from the environment and the
 desktop app re-sends its saved values automatically, once model settings have been applied in
 the app.
+
+**The model key and `base_url` (#772, #778).** `POST /model` can point `base_url` anywhere, and the host then sends the stored key there as `Authorization: Bearer <key>`. That is why `/model`, `/model/key` and `/model/test` are human-only routes that must be signed by the desktop app ([Human-only routes](#human-only-routes-signed-by-the-desktop-app-778)); agent commands cannot read the key from their environment or the daemons' `/proc` files either ([isolation.md](isolation.md#secrets-and-the-agents-shell-772)).
 
 #### `POST /model/key`
 

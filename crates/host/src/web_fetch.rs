@@ -123,7 +123,7 @@ async fn fetch_with_policy(raw_url: &str, max_chars: usize, policy: &FetchPolicy
             .ok_or_else(|| anyhow!("URL missing host"))?
             .to_string();
         let addrs = resolve_and_validate_addrs(&current, policy).await?;
-        let client = reqwest::Client::builder()
+        let client = crate::env_source::http_client_builder()
             .redirect(Policy::none())
             .connect_timeout(CONNECT_TIMEOUT.min(policy.request_timeout))
             .timeout(policy.request_timeout)

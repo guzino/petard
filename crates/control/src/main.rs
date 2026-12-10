@@ -26,6 +26,7 @@ mod mcp;
 mod memory;
 mod project;
 mod review;
+mod sandbox_env;
 mod siginfo;
 mod signals;
 mod snapshot;
@@ -100,6 +101,13 @@ struct Cli {
 
 #[tokio::main]
 async fn main() -> Result<()> {
+    // The host token is the only secret petard-control reads. Keep it, then take every
+    // secret out of the environment so no target, git or trigger inherits one, and make
+    // this process non-dumpable so the agent's shell (same uid) cannot read it from
+    // /proc/<pid>/environ or /proc/<pid>/mem either (#772).
+    let host_token = std::env::var("PETARD_HOST_TOKEN").ok();
+    let sealed = sandbox_env::take_secrets_from_own_env().len();
+    let dumpable = sandbox_env::deny_same_uid_inspection();
     tracing_subscriber::fmt()
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env()
@@ -123,13 +131,21 @@ async fn main() -> Result<()> {
     let memory = app.session.memory_view();
     memory.set_sandbox_backend(&backend);
     let bus = Arc::new(app.events.clone());
-    // Human-only routes check the desktop app's signature against this key (#778).
+    // Human-only routes check the desktop app's signature against this key (#778). It is
+    // not a secret, so the seal above leaves it in place.
     let human_key = std::env::var(human_sig::PUBKEY_ENV).ok();
     // The review view tells signed approvals from unsigned ones with the same key (#782).
     app.review.set_human_key(human_key.as_deref());
     let host_routes = Arc::new(
-        host_routes::HostRoutes::from_env(app.session.interrupt_gate())
+        host_routes::HostRoutes::new(app.session.interrupt_gate(), host_token)
             .with_human_key(human_key.as_deref()),
+    );
+    if let Err(e) = dumpable {
+        tracing::warn!("could not make petard-control non-dumpable: {e}");
+    }
+    tracing::info!(
+        secrets_removed = sealed,
+        "secrets kept out of child environments"
     );
     let state = Arc::new(Mutex::new(app));
     tracing::info!(

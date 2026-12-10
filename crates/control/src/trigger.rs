@@ -8,8 +8,9 @@
 //! moment every thread is running again, and petard-control runs inside the sandbox
 //! (the container or microVM that holds the target and the agent's `terminal`), so the
 //! command never runs on the machine outside it. It runs as `terminal` runs a command:
-//! `/bin/sh -c` in the project root, with the sandbox's environment minus the GitHub
-//! tokens, stdin from `/dev/null`, in its own process group, for at most `timeout_secs`
+//! `/bin/sh -c` in the project root, with the environment `terminal` gives its commands
+//! ([`crate::sandbox_env`]: the toolchain variables, no secret, no Petard configuration),
+//! stdin from `/dev/null`, in its own process group, for at most `timeout_secs`
 //! (default 120, max 600).
 //!
 //! stdout and stderr go to one log file. `continue` never waits for the trigger: it
@@ -39,8 +40,6 @@ const MAX_COMMAND_CHARS: usize = 8_000;
 pub const MAX_OUTPUT_BYTES: usize = 32_000;
 /// How often the reaper looks for the shell's exit and the deadline.
 const POLL: Duration = Duration::from_millis(10);
-/// Kept out of the trigger's environment, as `terminal` keeps them out of its commands.
-const HIDDEN_ENV: [&str; 3] = ["GITHUB_TOKEN", "GH_TOKEN", "PETARD_GITHUB_TOKEN"];
 
 static NEXT_ID: AtomicU64 = AtomicU64::new(1);
 
@@ -120,6 +119,14 @@ fn log_dir() -> PathBuf {
 
 /// Spawn the trigger and the thread that reaps it.
 pub fn start(spec: &TriggerSpec) -> Result<Trigger> {
+    start_with_env(spec, std::env::vars_os())
+}
+
+/// [`start`] with the environment the trigger's is cut from given as `env`.
+fn start_with_env(
+    spec: &TriggerSpec,
+    env: impl IntoIterator<Item = (std::ffi::OsString, std::ffi::OsString)>,
+) -> Result<Trigger> {
     let dir = log_dir();
     std::fs::create_dir_all(&dir).with_context(|| format!("create {}", dir.display()))?;
     let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
@@ -138,9 +145,9 @@ pub fn start(spec: &TriggerSpec) -> Result<Trigger> {
     if let Some(cwd) = spec.cwd.as_deref().filter(|d| d.is_dir()) {
         cmd.current_dir(cwd);
     }
-    for key in HIDDEN_ENV {
-        cmd.env_remove(key);
-    }
+    // Only what a sandbox command may see, as `terminal` builds it (#772).
+    cmd.env_clear()
+        .envs(crate::sandbox_env::for_agent_command(env));
     let started = Instant::now();
     let child = cmd.spawn().map_err(|e| anyhow!("spawn trigger: {e}"))?;
     let pgid = child.id() as i32;
@@ -340,6 +347,78 @@ mod tests {
             json!({ "command": "x", "timeout": 5 }),
         ] {
             assert!(TriggerSpec::parse(Some(&bad), None).is_err(), "{bad}");
+        }
+    }
+
+    /// #772: a trigger sees the toolchain variables and no secret, whatever petard-control
+    /// was started with.
+    #[test]
+    fn trigger_environment_holds_no_secret_and_keeps_path() {
+        let path = std::env::var_os("PATH").unwrap_or_else(|| "/usr/bin:/bin".into());
+        let given = [
+            ("PATH", path.clone()),
+            ("HOME", "/home/petard".into()),
+            ("LANG", "C.UTF-8".into()),
+            ("TMPDIR", std::env::temp_dir().into_os_string()),
+            ("CARGO_HOME", "/workspace/.cargo".into()),
+            ("RUSTUP_HOME", "/usr/local/rustup".into()),
+            ("PETARD_HOST_TOKEN", "host-token-772".into()),
+            ("PETARD_MODEL_API_KEY", "model-key-772".into()),
+            ("OPENAI_API_KEY", "openai-key-772".into()),
+            ("XAI_API_KEY", "xai-key-772".into()),
+            ("OPENROUTER_API_KEY", "openrouter-key-772".into()),
+            ("GEMINI_API_KEY", "gemini-key-772".into()),
+            ("GOOGLE_API_KEY", "google-key-772".into()),
+            ("GITHUB_TOKEN", "github-token-772".into()),
+            ("CARGO_REGISTRY_TOKEN", "crates-token-772".into()),
+            ("DEPLOY_SECRET", "deploy-secret-772".into()),
+            ("DB_PASSWORD", "db-password-772".into()),
+            ("SCCACHE_REDIS", "redis://:redis-772@cache:6379".into()),
+            (
+                "SCCACHE_AZURE_CONNECTION_STRING",
+                "DefaultEndpointsProtocol=https;AccountKey=azure-772".into(),
+            ),
+            ("GIT_SSH_COMMAND", "sshpass -p ssh-772 ssh".into()),
+            ("GIT_CONFIG_VALUE_0", "Authorization: bearer git-772".into()),
+            ("PIP_INDEX_URL", "https://u:pip-772@idx/simple".into()),
+            ("HTTPS_PROXY", "http://user:proxy-772@proxy:3128".into()),
+            ("ALL_PROXY", "user:allproxy-772@proxy:3128".into()),
+            ("PETARD_HOST_URL", "http://127.0.0.1:7420".into()),
+        ]
+        .map(|(k, v): (&str, std::ffi::OsString)| (k.into(), v));
+        let spec = TriggerSpec {
+            command: r"cat /proc/self/environ | tr '\0' '\n'".into(),
+            timeout: Duration::from_secs(30),
+            cwd: None,
+        };
+        let trigger = start_with_env(&spec, given).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(30);
+        let report = loop {
+            let report = trigger.report();
+            if report["running"] == false || Instant::now() > deadline {
+                break report;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        };
+        assert_eq!(report["exit_code"], 0, "{report}");
+        let output = report["output"].as_str().unwrap_or("");
+        assert!(
+            !output.contains("-772"),
+            "a secret reached the trigger: {output}"
+        );
+        let names: Vec<&str> = output.lines().filter_map(|l| l.split('=').next()).collect();
+        assert!(!names.contains(&"PETARD_HOST_URL"), "{output}");
+        let path_line = format!("PATH={}", path.to_string_lossy());
+        assert!(output.lines().any(|l| l == path_line), "{output}");
+        for kept in [
+            "HOME=/home/petard",
+            "LANG=C.UTF-8",
+            "CARGO_HOME=/workspace/.cargo",
+        ] {
+            assert!(
+                output.lines().any(|l| l == kept),
+                "{kept} missing: {output}"
+            );
         }
     }
 }

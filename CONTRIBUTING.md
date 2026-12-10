@@ -2,6 +2,8 @@
 
 Product: **Petard** (agent-native IDE). Architecture and run instructions: [README.md](README.md).
 
+Everyone taking part follows the [Code of Conduct](CODE_OF_CONDUCT.md). Report security vulnerabilities privately as described in [SECURITY.md](SECURITY.md), never in a public issue or PR.
+
 ## Before you open a PR
 
 1. Read [AGENTS.md](AGENTS.md) and [docs/use-cases.md](docs/use-cases.md) (Petard's target domains, product direction, and agent design heuristics).
