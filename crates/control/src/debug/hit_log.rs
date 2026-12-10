@@ -145,6 +145,8 @@ pub(super) enum AutoResume {
     Logged,
     /// Resume: every id's condition was false.
     Skipped,
+    /// Resume: every id is scoped to other threads (#459); its condition is not read.
+    ScopedOut,
 }
 
 /// Which auto-resume cap a logging/conditional `continue` has reached, if any.
@@ -275,13 +277,22 @@ impl DebugSession {
                 }
             };
             let ids = if ids.is_empty() { vec![id] } else { ids };
-            ids.iter()
+            // An int3 traps every thread: one scoped to others (#459) is passed by.
+            let hitter = slot.tasks.current;
+            let known = ids.iter().any(|i| slot.breakpoints.contains_key(i));
+            let plans: Vec<Plan> = ids
+                .iter()
                 .filter_map(|i| slot.breakpoints.get(i))
+                .filter(|b| b.admits(hitter))
                 .map(|b| {
                     let captures = b.captures.clone().zip(b.capture_exprs.clone());
                     (b.id, b.condition.clone(), b.log, captures)
                 })
-                .collect()
+                .collect();
+            if plans.is_empty() && known {
+                return Ok(AutoResume::ScopedOut);
+            }
+            plans
         };
         if plans.is_empty() {
             return Ok(AutoResume::Stop);

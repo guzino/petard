@@ -81,6 +81,10 @@ impl DebugSession {
         self.memory.resumed(pid);
         let out = self.cont_auto(pid, timeout);
         self.mem_settle(pid, &out);
+        // A thread a breakpoint is scoped to may have ended (#459): IR `orphaned`.
+        if self.targets.contains_key(&pid) && self.has_thread_scoped_breakpoints() {
+            self.sync_ir_breakpoints();
+        }
         out
     }
 
@@ -155,8 +159,10 @@ impl DebugSession {
         let deadline = timeout.map(|t| started + t);
         // `logged`: hit_log rows written, those of the hit that stops included (#579).
         // `resumed`: hits resumed past (the cap counts these); `skipped`: the ones of
-        // them where no id's condition held.
+        // them where no id's condition held; `scoped`: the ones where every id is scoped
+        // to other threads (#459).
         let (mut logged, mut skipped, mut resumed) = (0u64, 0u64, 0u64);
+        let mut scoped = 0u64;
         let mut capped: Option<(&'static str, Option<u64>)> = None;
         let mut reason = loop {
             let mut reason = self.cont_inner(deadline)?;
@@ -166,6 +172,10 @@ impl DebugSession {
                 AutoResume::Skipped => {
                     resumed += 1;
                     skipped += 1;
+                }
+                AutoResume::ScopedOut => {
+                    resumed += 1;
+                    scoped += 1;
                 }
             }
             // A thread that did not take its SIGSTOP in time (#628) must be collected
@@ -187,13 +197,16 @@ impl DebugSession {
                 break reason;
             }
         };
-        if logged + skipped > 0 {
+        if logged + skipped + scoped > 0 {
             let mut info = serde_json::json!({
                 "logged_hits": logged,
                 "condition_false_hits": skipped,
                 "seconds": started.elapsed().as_secs_f32(),
                 "details": "hit_summary",
             });
+            if scoped > 0 {
+                info["scoped_skips"] = serde_json::json!(scoped);
+            }
             if let Some((cap, resumed_bp)) = capped {
                 info["cap"] = serde_json::json!(cap);
                 info["last_resumed_breakpoint_id"] = serde_json::json!(resumed_bp);
