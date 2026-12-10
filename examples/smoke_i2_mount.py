@@ -8,7 +8,6 @@ from __future__ import annotations
 import io
 import json
 import sys
-import time
 import urllib.error
 import urllib.request
 import zipfile
@@ -17,6 +16,7 @@ from pathlib import Path
 
 SURFACE = "http://127.0.0.1:7410"
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+from _host_turn import assert_stub_turn_done, wait_turn_end  # noqa: E402
 from _human_sign import start_host  # noqa: E402  signs the human-only attach
 ROOT = Path(__file__).resolve().parents[1]
 WORKSPACE = ROOT / "workspace"
@@ -40,20 +40,6 @@ def post_json(path: str, payload: dict | None = None, timeout: float = 180.0) ->
         return res.status, json.loads(res.read().decode("utf-8"))
 
 
-def wait_idle(timeout: float = 60.0) -> dict:
-    deadline = time.time() + timeout
-    final: dict = {}
-    while time.time() < deadline:
-        _, raw = get("/api/host/status")
-        final = json.loads(raw)
-        if final.get("status") == "error":
-            raise AssertionError(final)
-        if final.get("status") == "idle":
-            return final
-        time.sleep(0.35)
-    raise AssertionError(f"host did not idle: {final}")
-
-
 def write_fixture_zip() -> Path:
     uploads = WORKSPACE / "uploads"
     uploads.mkdir(parents=True, exist_ok=True)
@@ -67,24 +53,28 @@ def write_fixture_zip() -> Path:
 
 
 def main() -> int:
-    code, shell = get("/")
+    # petard-control serves JSON and WebSocket only (the desktop app is the human UI):
+    # its health endpoint, and no HTML page at `/` (#801).
+    code, raw = get("/health")
     assert code == 200, code
-    assert "Extract upload" in shell or "Clone repository" in shell
-    assert "zip_base64" in shell or "project-file" in shell
-    # B1 / #21: primary stays disabled until zip/URL present.
-    assert "syncCreateEnabled" in shell
-    assert "hasUploadSource" in shell
-    assert "hasGithubSource" in shell
-    # B2: New project gated on session Attach, not leftover turns_completed.
-    assert "sessionAttached" in shell
-    assert "Attach the host first" in shell
-
-    # Ensure host is up (ignore if already warm).
+    health = json.loads(raw)
+    assert health.get("ok") is True and health.get("version"), health
     try:
-        start_host(SURFACE)
-        wait_idle()
-    except Exception:
-        wait_idle()
+        with urllib.request.urlopen(SURFACE + "/", timeout=20) as res:
+            root_type = res.headers.get("Content-Type", "")
+    except urllib.error.HTTPError as e:
+        root_type = e.headers.get("Content-Type", "")
+    assert "html" not in root_type.lower(), f"GET / serves HTML ({root_type})"
+
+    # Attach the host (stub turn). Human-only (#778): signed with a test key; without
+    # one `start_host` says so and returns None. A refused attach (a wrong key's 401)
+    # fails here. The stub turn ends idle or in the review gate's refusal of its
+    # `project` (#801); any other error fails.
+    attached = start_host(SURFACE)
+    if attached is not None:
+        code, started = attached
+        assert code == 200, started
+        assert_stub_turn_done(wait_turn_end(lambda: json.loads(get("/api/host/status")[1])))
 
     # --- Upload via workspace-relative path ---
     zpath = write_fixture_zip()

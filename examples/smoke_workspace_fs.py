@@ -15,6 +15,7 @@ from pathlib import Path
 
 SURFACE = "http://127.0.0.1:7410"
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+from _host_turn import assert_stub_turn_done, wait_turn_end  # noqa: E402
 from _human_sign import start_host  # noqa: E402  signs the human-only attach
 
 
@@ -40,17 +41,9 @@ def main() -> int:
     if attached is not None:
         code, started = attached
         assert code == 200, started
-    # Wait idle briefly
-    import time
-
-    deadline = time.time() + 45
-    while time.time() < deadline:
-        _, st = request("GET", "/api/host/status")
-        if st.get("status") == "idle":
-            break
-        time.sleep(0.3)
-    else:
-        raise AssertionError("host did not idle")
+        # The stub turn ends idle, or in the review gate's refusal of its `project`
+        # (#801); any other error fails.
+        assert_stub_turn_done(wait_turn_end(lambda: request("GET", "/api/host/status")[1]))
 
     code, created = request(
         "POST",
