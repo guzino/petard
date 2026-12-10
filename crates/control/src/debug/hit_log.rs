@@ -19,6 +19,10 @@ pub(super) struct HitLog {
     by_site: BTreeMap<(u64, u64, i32), u64>,
     /// (breakpoint id, old hex, new hex) -> hits, for watchpoints.
     pub(super) changes: BTreeMap<(u64, String, String), u64>,
+    /// (catchpoint id, call digest) -> hits, for logging syscall catchpoints (#480):
+    /// `openat "/etc/hosts" -> ENOENT`. At most `MAX_SYSCALL_DIGESTS` digests; the
+    /// rest count under `(other)`.
+    syscalls: BTreeMap<(u64, String), u64>,
     /// The last `ring_rows()` hits in sequence order (`hit_log`, `hit_summary recent`).
     pub(super) rows: VecDeque<HitRow>,
     /// Ring size set with `hit_summary {ring}`; 0 means `HIT_LOG_RING`.
@@ -74,6 +78,8 @@ pub(super) struct HitRow {
     pub(super) watch: Option<Box<(String, String)>>,
     /// The breakpoint's capture expressions and their values (`None`: unreadable).
     pub(super) captures: Option<Captures>,
+    /// Syscall catchpoints (#480): the call's digest (no buffer contents).
+    pub(super) syscall: Option<Box<str>>,
 }
 
 /// Capture expressions and the values read at one hit (`None`: unreadable).
@@ -109,6 +115,9 @@ impl HitRow {
         if self.held {
             row["held"] = serde_json::json!(true);
         }
+        if let Some(call) = &self.syscall {
+            row["syscall"] = serde_json::json!(call);
+        }
         row
     }
 }
@@ -132,6 +141,9 @@ const HIT_LOG_RING_MAX: usize = 100_000;
 const MAX_CAPTURES: usize = 4;
 
 const HIT_LOG_PAGE_MAX: usize = 1000;
+
+/// Distinct call digests `hit_summary` keeps per run (#480).
+const MAX_SYSCALL_DIGESTS: usize = 1000;
 
 /// A logging `continue` hands back to the agent after this many hits or this long.
 pub(super) const MAX_AUTO_HITS: u64 = 100_000;
@@ -436,6 +448,39 @@ impl DebugSession {
             pc,
             watch,
             captures,
+            syscall: None,
+        });
+        log.trim();
+    }
+
+    /// One `hit_log` row for logging syscall catchpoint `id` (#480), hit by `tid` at `pc`
+    /// (just past its `syscall` instruction), and its digest's count.
+    pub(super) fn log_syscall_hit(&mut self, id: u64, tid: i32, pc: u64, digest: String) {
+        if !self.hit_log.labels.contains_key(&pc) {
+            let label = self.resolver().ok().and_then(|r| r.label(pc));
+            self.hit_log.labels.insert(pc, label);
+        }
+        let log = &mut self.hit_log;
+        log.total += 1;
+        *log.by_site.entry((id, pc, tid)).or_default() += 1;
+        let key = if log.syscalls.len() < MAX_SYSCALL_DIGESTS
+            || log.syscalls.contains_key(&(id, digest.clone()))
+        {
+            digest.clone()
+        } else {
+            "(other)".to_string()
+        };
+        *log.syscalls.entry((id, key)).or_default() += 1;
+        log.rows.push_back(HitRow {
+            n: log.total,
+            t_ns: threads::monotonic_ns(),
+            held: false,
+            breakpoint_id: id,
+            tid,
+            pc,
+            watch: None,
+            captures: None,
+            syscall: Some(digest.into_boxed_str()),
         });
         log.trim();
     }
@@ -548,6 +593,13 @@ impl DebugSession {
             .filter(|((id, _, _), _)| keep(*id))
             .map(|((id, old, new), n)| serde_json::json!({ "breakpoint_id": id, "old_hex": old, "new_hex": new, "hits": n }))
             .collect();
+        let mut syscalls: Vec<Value> = log
+            .syscalls
+            .iter()
+            .filter(|((id, _), _)| keep(*id))
+            .map(|((id, call), n)| serde_json::json!({ "breakpoint_id": id, "call": call, "hits": n }))
+            .collect();
+        syscalls.sort_by(|a, b| b["hits"].as_u64().cmp(&a["hits"].as_u64()));
         let recent: Vec<Value> = log
             .rows
             .iter()
@@ -569,6 +621,7 @@ impl DebugSession {
             "total_hits": total,
             "sites": sites,
             "watch_changes": changes,
+            "syscalls": syscalls,
             "recent": recent,
             "ring": { "rows": log.rows.len(), "max_rows": log.ring_rows(), "dropped": log.dropped },
             "cleared": clear,

@@ -114,6 +114,28 @@ pub struct Task {
     /// SIGSTOP sent from outside the pid namespace: the one it next takes so is its
     /// start-up stop, not someone else's.
     pub startup_sigstop_queued: bool,
+    /// Syscall catchpoints (#480): the call this thread's last syscall-entry stop
+    /// entered, until its exit stop pairs with it. Cleared when the thread is resumed
+    /// without syscall stops (its exit would go unseen).
+    pub in_syscall: Option<SyscallEntry>,
+    /// Number of the call this thread's last syscall-exit stop showed interrupted with
+    /// `-ERESTART_RESTARTBLOCK` (#480): the `restart_syscall` it enters next continues it.
+    pub restartable: Option<u64>,
+    /// The syscall catchpoints this thread's syscall stop matched (ids, lowest first)
+    /// and the stop's `syscall` detail, until it is reported (#480).
+    pub syscall_hit: Option<(Vec<u64>, Value)>,
+}
+
+/// A call seen at its syscall-entry stop (#480): what its exit stop reports with it.
+#[derive(Debug, Clone)]
+pub struct SyscallEntry {
+    pub abi: crate::syscalls::Abi,
+    pub nr: u64,
+    pub args: [u64; 6],
+    /// Entered as `restart_syscall`: the number of the call it continues.
+    pub restart_of: Option<u64>,
+    /// The arguments decoded at entry (strings read then), when a catchpoint wanted it.
+    pub decoded: Option<Value>,
 }
 
 /// Where a restarted call traps (`Task::restart_onto`, #722).

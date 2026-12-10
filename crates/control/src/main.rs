@@ -33,6 +33,7 @@ mod signals;
 mod snapshot;
 mod surface;
 mod symbols;
+mod syscall_decode;
 mod syscalls;
 mod target_input;
 mod target_output;

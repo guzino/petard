@@ -149,7 +149,10 @@ pub fn classify(tool: &str) -> ToolClass {
         "launch" | "attach" | "detach" | "reset" => ("lifecycle", true, true),
         "select_target" => ("lifecycle", true, false),
         // Changes which signals stop `continue` and reach the target (#489).
-        "set_breakpoint" | "remove_breakpoint" | "signal_policy" => ("breakpoints", true, true),
+        // Syscall catchpoints (#480) are breakpoints in the same id space.
+        "set_breakpoint" | "remove_breakpoint" | "catch_syscall" | "signal_policy" => {
+            ("breakpoints", true, true)
+        }
         "write_memory" | "set_regs" | "force_return" | "send_signal" | "write_stdin" => {
             ("mutate-live", true, true)
         }
@@ -927,6 +930,7 @@ mod tests {
         "write_stdin",
         "set_breakpoint",
         "remove_breakpoint",
+        "catch_syscall",
         "breakpoint_limits",
         "runtime_info",
         "evaluate",
@@ -997,6 +1001,9 @@ mod tests {
                 intrusive: true
             }
         );
+        // #480: syscall catchpoints are breakpoints, gated like set_breakpoint.
+        assert_eq!(classify("catch_syscall"), classify("set_breakpoint"));
+        assert_eq!(classify("catch_syscall").class, "breakpoints");
         assert_eq!(
             classify("send_signal"),
             ToolClass {

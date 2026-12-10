@@ -412,6 +412,8 @@ impl DebugSession {
         let owed_waits = resumed_on_owed_site
             .is_some_and(|site| self.int3_planted_before(Pid::from_raw(tid), site + 1));
         let onto_int3 = self.int3_under_resume_pc(tid);
+        // A syscall catchpoint covers it (#480): resumed to its next syscall stop.
+        let catching = self.traces_syscalls(tid);
         // With no breakpoint or watchpoint of ours, no trap of ours can come before the
         // thread's next stop, and nothing reads SIGTRAP's state for the resume until
         // then: a thread inside the C library's block-all is not watched (#734). Every
@@ -425,6 +427,10 @@ impl DebugSession {
                 .get_mut(tid)
                 .ok_or_else(|| anyhow!("unknown thread {tid}"))?;
             task.stopped = false;
+            if !catching {
+                // Its exit stop goes unseen: no entry to pair with later (#480).
+                task.in_syscall = None;
+            }
             task.wchan_before_stop = None;
             task.signal_pc = None;
             task.resumes += 1;
@@ -473,8 +479,10 @@ impl DebugSession {
         // Its syscall stop comes within microseconds: the wait spins for it (#734). So
         // for a handler's return watched for a restart (#722): a handler that returns
         // at once makes its `rt_sigreturn` stops within microseconds too.
-        self.watch_resumed |= watch || restart_watch;
-        let resumed = if watch || restart_watch {
+        // A syscall catchpoint's thread too (#480): its next syscall stop is usually as
+        // close.
+        self.watch_resumed |= watch || restart_watch || catching;
+        let resumed = if watch || restart_watch || catching {
             signals::syscall(Pid::from_raw(tid), sig)
         } else {
             signals::cont(Pid::from_raw(tid), sig)
@@ -686,6 +694,12 @@ impl DebugSession {
                 Ok(None)
             }
             WaitStatus::PtraceSyscall(_) => {
+                // A syscall catchpoint's stop (#480); any other is resumed at once,
+                // without an all-stop.
+                if self.take_syscall_stop(tid)? {
+                    self.gate.on_stop(leader, false);
+                    return Ok(Some(TaskStop::Stopped(tid, status)));
+                }
                 self.resume_task(tid)?;
                 Ok(None)
             }
@@ -940,6 +954,20 @@ impl DebugSession {
                 }
                 if event == libc::PTRACE_EVENT_EXEC && tid == leader {
                     return Ok(Some(Collected::Exec));
+                }
+                return Ok(None);
+            }
+            // A syscall stop (#480): a catchpoint's is held to report, any other leaves
+            // the thread stopped there, resumed with the others.
+            WaitStatus::PtraceSyscall(_) => {
+                let hit = self.take_syscall_stop(tid)?;
+                if let Some(t) = self.active_slot_mut()?.tasks.get_mut(tid) {
+                    t.stopped = true;
+                    if hit && t.held.is_none() {
+                        t.hold(status);
+                    } else if hit {
+                        t.syscall_hit = None;
+                    }
                 }
                 return Ok(None);
             }
