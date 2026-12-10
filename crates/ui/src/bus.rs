@@ -709,7 +709,7 @@ fn map_started(tool: &str, args: &str) -> (&'static str, String, LogTone) {
     match classify(tool) {
         TagKind::Agent => {
             let msg = match tool {
-                "step" | "step_over" => {
+                "step" | "step_over" | "step_out" | "run_to" => {
                     if short.is_empty() {
                         "Stepping".into()
                     } else {
@@ -786,7 +786,9 @@ fn map_ended(tool: &str, args: &str, ev: &WireEvent) -> (&'static str, String, L
     match classify(tool) {
         TagKind::Agent => {
             let msg = match (tool, stop) {
-                ("step" | "step_over", _) => "Step complete. Awaiting command...".into(),
+                ("step" | "step_over" | "step_out" | "run_to", _) => {
+                    "Step complete. Awaiting command...".into()
+                }
                 ("launch" | "attach", Some(kind)) => format!("{tool} · {kind}"),
                 ("launch" | "attach", None) => format!("{tool} ready"),
                 ("continue", Some(kind)) => format!("Stopped · {kind}"),
@@ -802,7 +804,7 @@ fn map_ended(tool: &str, args: &str, ev: &WireEvent) -> (&'static str, String, L
             };
             if matches!(
                 tool,
-                "step" | "step_over" | "continue" | "launch" | "attach"
+                "step" | "step_over" | "step_out" | "run_to" | "continue" | "launch" | "attach"
             ) {
                 ("[Agent]", msg, LogTone::Ink)
             } else {
@@ -908,6 +910,25 @@ fn unix_ms() -> u64 {
 mod tests {
     use super::*;
     use crate::transport::{HostRunView, RunState};
+
+    // #493: step_out and run_to are labelled as step and step_over are.
+    #[test]
+    fn step_out_and_run_to_log_as_steps() {
+        let ev: WireEvent = serde_json::from_value(serde_json::json!({
+            "type": "op_ended", "tool": "run_to", "status": "ok",
+        }))
+        .unwrap();
+        for tool in ["step", "step_over", "step_out", "run_to"] {
+            let (tag, msg, _) = map_started(tool, "");
+            assert_eq!((tag, msg.as_str()), ("[Agent]", "Stepping"), "{tool}");
+            let (tag, msg, _) = map_ended(tool, "", &ev);
+            assert_eq!(
+                (tag, msg.as_str()),
+                ("[Agent]", "Step complete. Awaiting command..."),
+                "{tool}"
+            );
+        }
+    }
 
     #[test]
     fn run_gate_console_line_names_the_tool_once() {

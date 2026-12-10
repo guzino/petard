@@ -94,6 +94,21 @@ impl DebugSession {
         if let Some(v) = go_version {
             out["go_version"] = v.into();
         }
+        // Every mapped ELF with its build-id, sha256 and first DWARF producer (#453).
+        let _ = self.sync_modules_now(pid.as_raw());
+        out["modules"] = process_id
+            .as_deref()
+            .map(|p| self.ir.modules_of(p))
+            .unwrap_or_default()
+            .into();
+        // Files past the per-process cap were not identified: say how many.
+        if let Some(n) = process_id.as_deref().and_then(|p| self.ir.nodes.get(p)) {
+            for k in ["modules_truncated", "modules_note"] {
+                if let Some(v) = n.props.get(k) {
+                    out[k] = v.clone();
+                }
+            }
+        }
         Ok(out)
     }
 

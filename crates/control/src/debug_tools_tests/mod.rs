@@ -8,6 +8,7 @@
 //! One submodule per area (`fixtures` and `helpers` hold what they share):
 //! - `addr_info`: `addr_info` address classification: globals, heap, stacks, TLS.
 //! - `attach`: `attach`: descendants, exited leaders, vforking workers and queued signals.
+//! - `binary_identity`: build-id, sha256 and producer on IR modules; evidence after a rebuild.
 //! - `breakpoints`: Software breakpoint placement and several breakpoints at one site.
 //! - `census`: `thread_census`: lock owners, wait-for cycles and what each thread waits on.
 //! - `cond_atoms`: The `tid`, `thread_name` and `caller()` condition atoms.
@@ -21,12 +22,14 @@
 //! - `frames`: `frame_locals` and backtraces through PLT stubs and noreturn calls.
 //! - `go`: Go binaries: detection and function breakpoint placement.
 //! - `guards`: Memory guards enforced: guarded writes refused, value checks at stops.
+//! - `heap`: `heap_chunk` and `heap_bins`: glibc ptmalloc chunks, bins and tcaches.
 //! - `hit_log`: Log and conditional breakpoints and the hit log.
 //! - `launch`: `launch` options, sanitizers, runtime detection, ASLR and compressed DWARF.
 //! - `maps`: `maps` filters and paging over 2000 regions.
 //! - `memory_view`: The memory view across stops, exits and targets.
 //! - `pins`: Pinned ranges, `changed` and `maps_changed` at stops, `memory_diff`.
 //! - `proc_events`: Fork, vfork, exec and clone events on stops.
+//! - `run_to`: `step_over`, `step_out` with the return value, and `run_to`.
 //! - `sanitizer`: AddressSanitizer targets stopped at the bad access.
 //! - `signals`: Siginfo on signal stops, signal policy and `send_signal`.
 //! - `stdin`: `launch {stdin}` from a text, a project file, a pipe (`write_stdin`) and a pty.
@@ -54,6 +57,7 @@ use tokio::sync::Mutex;
 
 mod addr_info;
 mod attach;
+mod binary_identity;
 mod blocked;
 mod breakpoints;
 mod census;
@@ -70,6 +74,7 @@ mod fp_regs;
 mod frames;
 mod go;
 mod guards;
+mod heap;
 mod helpers;
 mod hit_log;
 mod launch;
@@ -78,6 +83,7 @@ mod memory_profile;
 mod memory_view;
 mod pins;
 mod proc_events;
+mod run_to;
 mod sanitizer;
 mod signals;
 mod sigstop;
