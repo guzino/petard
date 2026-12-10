@@ -47,6 +47,7 @@ use tokio::sync::Mutex;
 mod addr_info;
 mod attach;
 mod breakpoints;
+mod clone_process;
 mod detach;
 mod exec_churn;
 mod exec_vfork;

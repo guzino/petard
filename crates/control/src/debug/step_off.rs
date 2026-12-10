@@ -10,6 +10,24 @@ use super::*;
 /// instruction ran.
 const STEP_OFF_PASSES: usize = 64;
 
+/// Tests only: the target whose next step-off re-plant through `mem_task` fails with
+/// ESRCH without writing, as it does when that task just ended (#525, #777), so the
+/// retry through another stopped task runs.
+#[cfg(test)]
+pub(crate) static REPLANT_ESRCH_ONCE_FOR: Mutex<Option<i32>> = Mutex::new(None);
+
+#[cfg(test)]
+fn replant_esrch_forced_for_test(pid: Pid) -> bool {
+    let mut wanted = REPLANT_ESRCH_ONCE_FOR
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    if *wanted == Some(pid.as_raw()) {
+        *wanted = None;
+        return true;
+    }
+    false
+}
+
 /// Tests only: when non-zero, the step-off's retry cap in place of `STEP_OFF_PASSES`,
 /// so a test can make a signal storm outlast it (#693).
 #[cfg(test)]
@@ -449,7 +467,15 @@ impl DebugSession {
                 bp.addr
             });
             if let Some(addr) = addr.filter(|_| !lifted) {
-                let mut planted = write_proc_mem(via, addr, &[0xCCu8]);
+                #[cfg(test)]
+                let forced = replant_esrch_forced_for_test(pid);
+                #[cfg(not(test))]
+                let forced = false;
+                let mut planted = if forced {
+                    Err(anyhow!("forced for a test: {}", Errno::ESRCH))
+                } else {
+                    write_proc_mem(via, addr, &[0xCCu8])
+                };
                 // ESRCH from one task is no proof the process is gone: a zombie leader
                 // or a thread that just ended gives it too (#525). Any other task still
                 // in a ptrace stop holds the memory; only with none left is the group

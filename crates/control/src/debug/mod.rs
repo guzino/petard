@@ -110,6 +110,8 @@ use self::resume::*;
 pub(crate) use self::resume::{
     InterruptAtTrap, InterruptAtTrapMode, InterruptAtTrapOutcome, INTERRUPT_AT_TRAP_FOR,
 };
+#[cfg(test)]
+pub(crate) use self::step_off::REPLANT_ESRCH_ONCE_FOR;
 /// Tests only: `resume::TIMEOUT_STOP_GRACE`, for the test helpers' deadlines (#707).
 #[cfg(test)]
 pub(crate) const TIMEOUT_STOP_GRACE_FOR_TEST: Duration = TIMEOUT_STOP_GRACE;
