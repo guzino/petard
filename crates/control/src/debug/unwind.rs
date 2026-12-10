@@ -239,13 +239,18 @@ impl DebugSession {
         let wanted = NameFilter::new(names, scope.vars.iter().map(|v| v.name.as_str()), false);
         let total = scope.vars.len();
         // Type graphs for values shown beyond a scalar (#445): aggregates, strings, enums.
-        let dies: Vec<u64> = scope
+        let dies: Vec<_> = scope
             .vars
             .iter()
             .filter(|v| wanted.keeps(&v.name))
             .filter_map(|v| v.type_die)
             .collect();
-        let graphs = crate::symbols::dwarf_types::graphs_at(&path, &dies).unwrap_or_default();
+        let graphs = crate::symbols::dwarf_types::graphs_at(
+            &path,
+            &dies,
+            crate::value_render::Budget::COMPACT.depth,
+        )
+        .unwrap_or_default();
         let vars: Vec<Value> = scope
             .vars
             .iter()

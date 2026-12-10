@@ -8,10 +8,11 @@
 //! `print_value` renders values over it (`crate::value_render`).
 
 use super::{
-    array_counts, data_bit_offset, describe_type, die_name, member_location, resolve_ref,
-    signature_target, unit_containing, with_dwarf, Reader,
+    array_counts, data_bit_offset, describe_type, die_name, in_types, member_location, resolve_ref,
+    signature_target, unit_at, with_dwarf, Reader,
 };
 use anyhow::{anyhow, Result};
+use gimli::{Reader as _, Section as _};
 use std::collections::HashMap;
 
 /// Index of a type in [`TypeGraph::tys`].
@@ -69,6 +70,9 @@ pub enum Ty {
         fields: Vec<Field>,
         /// Only declared here (an incomplete type): its fields are unknown.
         declaration: bool,
+        /// Its fields were read: a record nested deeper than the graph was built for
+        /// (`graph_for_name`'s `depth`) has none, and renders as `{...}`.
+        expanded: bool,
     },
     /// `count` `None`: a flexible array member or `T[]`.
     Array {
@@ -215,18 +219,22 @@ impl TypeGraph {
 struct Builder<'d, 'a> {
     dwarf: &'d gimli::Dwarf<Reader<'a>>,
     g: TypeGraph,
-    memo: HashMap<(gimli::UnitSectionOffset, usize), TyId>,
+    /// Each type built, and the record nesting level it was built at.
+    memo: HashMap<TypeDie, (TyId, usize)>,
+    /// Records nested inside the one being built now.
+    level: usize,
+    /// Records at levels past this are left unexpanded: a C++ class reaches much of
+    /// the standard library through its members, and only what a rendering at the
+    /// requested depth can show is read.
+    limit: usize,
 }
 
-fn unit_key(
-    unit: &gimli::Unit<Reader<'_>>,
-    off: gimli::UnitOffset,
-) -> (gimli::UnitSectionOffset, usize) {
-    (unit.header.offset(), off.0)
+fn unit_key(unit: &gimli::Unit<Reader<'_>>, off: gimli::UnitOffset) -> TypeDie {
+    (in_types(unit), unit.header.offset().0, off.0)
 }
 
 impl<'d, 'a> Builder<'d, 'a> {
-    fn new(dwarf: &'d gimli::Dwarf<Reader<'a>>) -> Self {
+    fn new(dwarf: &'d gimli::Dwarf<Reader<'a>>, depth: usize) -> Self {
         Self {
             dwarf,
             g: TypeGraph {
@@ -235,6 +243,8 @@ impl<'d, 'a> Builder<'d, 'a> {
                 capped: false,
             },
             memo: HashMap::new(),
+            level: 0,
+            limit: depth,
         }
     }
 
@@ -263,8 +273,12 @@ impl<'d, 'a> Builder<'d, 'a> {
         chain: usize,
     ) -> TyId {
         let key = unit_key(unit, off);
-        if let Some(&id) = self.memo.get(&key) {
-            return id;
+        // A type built at this level or a shallower one has all a rendering here can
+        // show; one built deeper may have unexpanded records, and is built again.
+        if let Some(&(id, at)) = self.memo.get(&key) {
+            if at <= self.level {
+                return id;
+            }
         }
         if chain > MAX_CHAIN || self.g.tys.len() >= MAX_NODES {
             self.g.capped = true;
@@ -275,7 +289,7 @@ impl<'d, 'a> Builder<'d, 'a> {
         }
         if let Some((tu, to)) = signature_target(self.dwarf, unit, off) {
             let id = self.build(&tu, to, chain + 1);
-            self.memo.insert(key, id);
+            self.memo.insert(key, (id, self.level));
             return id;
         }
         let Ok(die) = unit.entry(off) else {
@@ -290,7 +304,7 @@ impl<'d, 'a> Builder<'d, 'a> {
             name: name.clone(),
             size,
         });
-        self.memo.insert(key, id);
+        self.memo.insert(key, (id, self.level));
         let ty = match die.tag() {
             gimli::DW_TAG_base_type => {
                 let enc = match die.attr_value(gimli::DW_AT_encoding) {
@@ -329,13 +343,22 @@ impl<'d, 'a> Builder<'d, 'a> {
             },
             gimli::DW_TAG_structure_type | gimli::DW_TAG_class_type | gimli::DW_TAG_union_type => {
                 let declaration = die.attr_value(gimli::DW_AT_declaration).is_some();
-                let fields = self.fields(unit, off, chain);
+                let expanded = self.level <= self.limit;
+                let fields = if expanded {
+                    self.level += 1;
+                    let fields = self.fields(unit, off, chain);
+                    self.level -= 1;
+                    fields
+                } else {
+                    Vec::new()
+                };
                 Ty::Record {
                     name,
                     union: die.tag() == gimli::DW_TAG_union_type,
                     size,
                     fields,
                     declaration,
+                    expanded,
                 }
             }
             gimli::DW_TAG_array_type => {
@@ -518,14 +541,16 @@ fn parse_spelling(s: &str) -> Result<Spelling> {
     loop {
         rest = rest.trim_end();
         if let Some(r) = rest.strip_suffix('*') {
-            if !dims_rev.is_empty() {
+            pointers += 1;
+            rest = r;
+        } else if let Some(r) = rest.strip_suffix(']') {
+            // Read from the right, `T *[4]` meets its bound first: a bound after a `*`
+            // (`int[2] *`) is not a C spelling.
+            if pointers > 0 {
                 return Err(anyhow!(
                     "type {s:?}: give pointers before array bounds (`T *[4]`, an array of pointers)"
                 ));
             }
-            pointers += 1;
-            rest = r;
-        } else if let Some(r) = rest.strip_suffix(']') {
             let open = r
                 .rfind('[')
                 .ok_or_else(|| anyhow!("type {s:?}: unbalanced ["))?;
@@ -588,10 +613,12 @@ fn tag_matches(want: Option<&str>, tag: gimli::DwTag) -> bool {
     }
 }
 
-/// The type `spelling` names in the DWARF of `path`, as a graph. A name defined with
-/// different sizes in several units is refused as ambiguous.
-pub fn graph_for_name(path: &str, spelling: &str) -> Result<TypeGraph> {
+/// The type `spelling` names in the DWARF of `path`, as a graph with records expanded
+/// `depth` levels deep. A name defined with different sizes in several units is refused
+/// as ambiguous.
+pub fn graph_for_name(path: &str, spelling: &str, depth: usize) -> Result<TypeGraph> {
     let sp = parse_spelling(spelling)?;
+    regular_file(path)?;
     with_dwarf(path, |dwarf| {
         let mut found: Option<(gimli::UnitHeader<Reader<'_>>, gimli::UnitOffset)> = None;
         let mut sizes: Vec<Option<u64>> = Vec::new();
@@ -633,7 +660,7 @@ pub fn graph_for_name(path: &str, spelling: &str) -> Result<TypeGraph> {
             ))));
         }
         let unit = dwarf.unit(h)?;
-        let mut b = Builder::new(dwarf);
+        let mut b = Builder::new(dwarf, depth);
         let mut root = b.build(&unit, off, 0);
         for _ in 0..sp.pointers {
             root = b.g.pointer_to(root);
@@ -647,8 +674,10 @@ pub fn graph_for_name(path: &str, spelling: &str) -> Result<TypeGraph> {
     .ok_or_else(|| anyhow!("no type `{spelling}` in the DWARF of {path} (built with -g?)"))?
 }
 
-/// The type of the global or static variable `name` in the DWARF of `path`.
-pub fn graph_for_variable(path: &str, name: &str) -> Result<Option<TypeGraph>> {
+/// The type of the global or static variable `name` in the DWARF of `path`, records
+/// expanded `depth` levels deep.
+pub fn graph_for_variable(path: &str, name: &str, depth: usize) -> Result<Option<TypeGraph>> {
+    regular_file(path)?;
     with_dwarf(path, |dwarf| {
         let mut headers = dwarf.units();
         while let Some(h) = headers.next()? {
@@ -679,7 +708,7 @@ pub fn graph_for_variable(path: &str, name: &str) -> Result<Option<TypeGraph>> {
                     continue;
                 }
                 let source = typed.unwrap_or_else(|| e.clone());
-                let mut b = Builder::new(dwarf);
+                let mut b = Builder::new(dwarf, depth);
                 let Some(root) = b.type_of(&unit, &source, 0) else {
                     continue;
                 };
@@ -691,27 +720,44 @@ pub fn graph_for_variable(path: &str, name: &str) -> Result<Option<TypeGraph>> {
     })
 }
 
-/// The types at global `.debug_info` offsets `dies` ([`super::FrameVar::type_die`]), one
-/// graph each, from one read of the DWARF of `path`; offsets with no type DIE are left out.
-pub fn graphs_at(path: &str, dies: &[u64]) -> Result<HashMap<u64, TypeGraph>> {
+/// Refuses a path that is no longer a regular file (a FIFO swapped in at a binary's
+/// path, #744), whose open would block the tracer until a writer came.
+fn regular_file(path: &str) -> Result<()> {
+    let meta = std::fs::metadata(path).map_err(|e| anyhow!("{path}: {e}"))?;
+    if !meta.is_file() {
+        return Err(anyhow!("{path} is not a regular file"));
+    }
+    Ok(())
+}
+
+/// Where a type DIE is: in `.debug_types` (DWARF 4 type units) or `.debug_info`, its
+/// unit's offset in that section and its offset in the unit.
+pub type TypeDie = (bool, usize, usize);
+
+/// The types at `dies` ([`super::FrameVar::type_die`]), one graph each, from one read of
+/// the DWARF of `path`, records expanded `depth` levels deep; a place with no unit is
+/// left out.
+pub fn graphs_at(
+    path: &str,
+    dies: &[TypeDie],
+    depth: usize,
+) -> Result<HashMap<TypeDie, TypeGraph>> {
     if dies.is_empty() {
         return Ok(HashMap::new());
     }
+    regular_file(path)?;
     Ok(with_dwarf(path, |dwarf| {
         let mut out = HashMap::new();
         for &die in dies {
             if out.contains_key(&die) {
                 continue;
             }
-            let at = gimli::DebugInfoOffset(die as usize);
-            let Some(unit) = unit_containing(dwarf, at) else {
+            let (types, unit_at_off, off) = die;
+            let Some(unit) = unit_at(dwarf, types, unit_at_off) else {
                 continue;
             };
-            let Some(off) = at.to_unit_offset(&unit.header) else {
-                continue;
-            };
-            let mut b = Builder::new(dwarf);
-            b.g.root = b.build(&unit, off, 0);
+            let mut b = Builder::new(dwarf, depth);
+            b.g.root = b.build(&unit, gimli::UnitOffset(off), 0);
             out.insert(die, b.g);
         }
         Ok(Some(out))

@@ -40,8 +40,10 @@ impl DebugSession {
         let total = members.len();
         // With an instance, enums read by name and strings as text (#445).
         let graph = addr.and(tid).and_then(|_| {
-            crate::symbols::dwarf_types::graph_for_name(&path, name)
-                .or_else(|_| crate::symbols::dwarf_types::graph_for_name(&path, &resolved))
+            crate::symbols::dwarf_types::graph_for_name(&path, name, depth + 1)
+                .or_else(|_| {
+                    crate::symbols::dwarf_types::graph_for_name(&path, &resolved, depth + 1)
+                })
                 .ok()
         });
         let wanted = NameFilter::new(fields, members.iter().map(|m| m.name.as_str()), true);

@@ -78,13 +78,14 @@ impl DebugSession {
         if !modules.contains(&main) {
             modules.push(main);
         }
+        let depth = a.depth.unwrap_or(2).min(MAX_DEPTH) as usize;
         let mut graph = None;
         let mut why = Vec::new();
         for m in &modules {
             let found = match a.ty {
-                Some(t) => dwarf_types::graph_for_name(m, t).map(Some),
+                Some(t) => dwarf_types::graph_for_name(m, t, depth).map(Some),
                 None => match addr_arg.as_str() {
-                    Some(name) => dwarf_types::graph_for_variable(m, name.trim()),
+                    Some(name) => dwarf_types::graph_for_variable(m, name.trim(), depth),
                     None => Ok(None),
                 },
             };
@@ -107,7 +108,7 @@ impl DebugSession {
             bail!("{}", why.join("; "));
         };
         let budget = Budget {
-            depth: a.depth.unwrap_or(2).min(MAX_DEPTH) as usize,
+            depth,
             max_elems: a.max_elems.unwrap_or(16).clamp(1, MAX_ELEMS) as usize,
             max_string: a.max_string.unwrap_or(256).clamp(1, MAX_STRING) as usize,
             max_bytes: a.max_bytes.unwrap_or(4096).clamp(1, MAX_BYTES) as usize,

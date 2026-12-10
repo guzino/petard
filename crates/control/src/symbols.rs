@@ -11939,8 +11939,8 @@ struct OriginInfo {
     name: Option<String>,
     /// C name, byte size and scalar kind of the type.
     ty: Option<(String, Option<u64>, Option<ScalarKind>)>,
-    /// The type DIE's `.debug_info` offset (for [`dwarf_types::graphs_at`]).
-    ty_die: Option<u64>,
+    /// Where the type DIE is (for [`dwarf_types::graphs_at`]).
+    ty_die: Option<dwarf_types::TypeDie>,
     /// How the Itanium C++ ABI passes and returns the type (see [`call_passing`]); filled
     /// only with [`OriginMode::ReturnPassing`].
     ty_passing: CallPassing,
@@ -12008,7 +12008,7 @@ fn origin_info_with<'a>(
             if let Some(v) = die.attr_value(gimli::DW_AT_type) {
                 info.ty = resolve_ref(dwarf, unit, v).map(|(other, o)| {
                     let u = other.as_ref().unwrap_or(unit);
-                    info.ty_die = o.to_debug_info_offset(&u.header).map(|d| d.0 as u64);
+                    info.ty_die = Some((in_types(u), u.header.offset().0, o.0));
                     let (n, s) = describe_type(dwarf, u, o, 0);
                     if let OriginMode::ReturnPassing(definitions) = mode {
                         info.ty_passing = call_passing(dwarf, u, o, definitions);
@@ -13487,8 +13487,8 @@ pub struct FrameVar {
     /// expression (typical at -O0) holds only once the prologue has run.
     pub location_listed: bool,
     pub decl_line: Option<u64>,
-    /// The type DIE's `.debug_info` offset: [`dwarf_types::graphs_at`] renders the value.
-    pub type_die: Option<u64>,
+    /// Where the type DIE is: [`dwarf_types::graphs_at`] renders the value.
+    pub type_die: Option<dwarf_types::TypeDie>,
 }
 
 /// A function's return type: name, byte size and scalar kind (`None` for aggregates);

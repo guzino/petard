@@ -194,11 +194,12 @@ impl Renderer<'_> {
             Ty::Record {
                 fields,
                 declaration,
+                expanded,
                 ..
             } => {
                 if *declaration && fields.is_empty() {
                     self.out.push_str("<incomplete type>");
-                } else if depth == 0 {
+                } else if depth == 0 || !expanded {
                     self.out.push_str("{...}");
                     self.cuts.insert("depth");
                 } else {
@@ -744,10 +745,14 @@ mod tests {
     #[test]
     fn enums_name_values_and_flag_sets() {
         let vals = |v: &[(&str, i64)]| v.iter().map(|(n, x)| (n.to_string(), *x)).collect();
-        let color: Vec<(String, i64)> = vals(&[("RED", 0), ("GREEN", 1), ("BLUE", 2)]);
+        let color: Vec<(String, i64)> = vals(&[("RED", 1), ("GREEN", 2), ("BLUE", 3)]);
         let flags: Vec<(String, i64)> = vals(&[("F_A", 1), ("F_B", 2), ("F_C", 8)]);
-        assert_eq!(enum_text(1, &color), "GREEN");
+        assert_eq!(enum_text(2, &color), "GREEN");
+        // Overlapping values (3 = 1 | 2): not a flag enum, so an unnamed value is a number.
         assert_eq!(enum_text(7, &color), "7");
+        // gdb's rule: {0, 1, 2} has disjoint non-zero bits, so it reads as flags.
+        let seq: Vec<(String, i64)> = vals(&[("A", 0), ("B", 1), ("C", 2)]);
+        assert_eq!(enum_text(7, &seq), "(B | C | unknown: 0x4)");
         assert_eq!(enum_text(3, &flags), "(F_A | F_B)");
         assert_eq!(enum_text(9 | 16, &flags), "(F_A | F_C | unknown: 0x10)");
         assert_eq!(enum_text(0, &flags), "0");
@@ -774,6 +779,7 @@ mod tests {
             size: Some(16),
             fields: vec![field("next", 0, 2), field("key", 8, 0)],
             declaration: false,
+            expanded: true,
         };
         let mut m = Mem::new();
         // a -> b -> a (cycle); c -> unmapped.
@@ -842,6 +848,7 @@ mod tests {
                     },
                 ],
                 declaration: false,
+                expanded: true,
             },
             base("float", 4, Enc::Float),
             Ty::Record {
@@ -850,6 +857,7 @@ mod tests {
                 size: Some(4),
                 fields: vec![field("i", 0, 1), field("f", 0, 3)],
                 declaration: false,
+                expanded: true,
             },
             Ty::Array {
                 name: "int[1000000]".into(),

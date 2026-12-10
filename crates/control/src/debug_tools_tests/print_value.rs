@@ -260,7 +260,7 @@ async fn print_value_renders_aggregates_strings_enums_within_budget() {
     let tl = tool(
         &state,
         "type_layout",
-        json!({ "type": "struct obj", "addr": "g_obj" }),
+        json!({ "type": "obj", "addr": "g_obj" }),
     )
     .await;
     let lines: Vec<&str> = tl["members"].as_array().unwrap().iter().map(text).collect();
