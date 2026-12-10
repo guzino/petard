@@ -185,6 +185,7 @@ impl DebugSession {
         self.sanitizer_abort(&mut reason, pid);
         self.drain_proc_events(&mut reason, pid);
         self.pins_at_stop(&mut reason, pid, gone, stop_regions.as_deref());
+        self.guards_at_stop(&mut reason, pid, gone);
         (reason, stop_regions)
     }
 
@@ -424,6 +425,7 @@ impl DebugSession {
         let _ = self.sync_modules_now(pid);
         // Pins name the old image's memory (#501): dropped, listed on the next stop.
         self.pins.exec(pid);
+        self.guards_stale(pid, "exec");
         let t = Pid::from_raw(tid);
         let mut reresolved = Vec::new();
         let mut dropped = Vec::new();
@@ -637,7 +639,7 @@ impl DebugSession {
         if let Ok(slot) = self.active_slot_mut() {
             for bp in slot.breakpoints.values() {
                 if let Some(original) = bp.original {
-                    if let Err(e) = write_proc_mem(c, bp.addr, &[original]) {
+                    if let Err(e) = restore_int3(c, bp.addr, original) {
                         tracing::warn!(addr = bp.addr, "lift for vfork child: {e:#}");
                     }
                 }
@@ -715,7 +717,7 @@ impl DebugSession {
         if let Ok(slot) = self.active_slot() {
             for bp in slot.breakpoints.values() {
                 if let Some(original) = bp.original.filter(|_| !shares_memory) {
-                    let _ = write_proc_mem(c, bp.addr, &[original]);
+                    let _ = restore_int3(c, bp.addr, original);
                 }
                 if let Some(hw) = bp.hw_slot {
                     let _ = clear_hw_breakpoint(c, hw);

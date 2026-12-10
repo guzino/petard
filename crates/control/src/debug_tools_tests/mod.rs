@@ -21,6 +21,7 @@
 //! - `fp_regs`: x87, SSE and AVX registers through `get_regs` and `set_regs`.
 //! - `frames`: `frame_locals` and backtraces through PLT stubs and noreturn calls.
 //! - `go`: Go binaries: detection and function breakpoint placement.
+//! - `guards`: Memory guards enforced: guarded writes refused, value checks at stops.
 //! - `heap`: `heap_chunk` and `heap_bins`: glibc ptmalloc chunks, bins and tcaches.
 //! - `hit_log`: Log and conditional breakpoints and the hit log.
 //! - `launch`: `launch` options, sanitizers, runtime detection, ASLR and compressed DWARF.
@@ -30,6 +31,7 @@
 //! - `proc_events`: Fork, vfork, exec and clone events on stops.
 //! - `run_to`: `step_over`, `step_out` with the return value, and `run_to`.
 //! - `sanitizer`: AddressSanitizer targets stopped at the bad access.
+//! - `scan`: `search_memory`, `who_points_to` and `telescope`: patterns, dangling refs, chains.
 //! - `signals`: Siginfo on signal stops, signal policy and `send_signal`.
 //! - `stdin`: `launch {stdin}` from a text, a project file, a pipe (`write_stdin`) and a pty.
 //! - `sigstop`: Signal events and the user's SIGSTOP merged with Petard's own.
@@ -43,6 +45,7 @@
 //! - `timeouts`: Continue timeouts, hung targets and writes refused at the exit stop.
 //! - `trigger`: `continue {trigger}`: a command run once the target is resumed.
 //! - `types`: `type_layout`, type names and writes to fields by name.
+//! - `unwind_regs`: Register variables in caller frames and unwinding through signal frames.
 //! - `wait_loop`: The wait loop: exits, execs and external signals during steps and continues.
 //! - `watch`: Watchpoints hit by wide stores and beside hardware breakpoints.
 //! - `zombie_leader`: A launched target whose main thread called `pthread_exit`.
@@ -72,6 +75,7 @@ mod force_return;
 mod fp_regs;
 mod frames;
 mod go;
+mod guards;
 mod heap;
 mod helpers;
 mod hit_log;
@@ -83,6 +87,7 @@ mod pins;
 mod proc_events;
 mod run_to;
 mod sanitizer;
+mod scan;
 mod signals;
 mod sigstop;
 mod stdin;
@@ -96,6 +101,7 @@ mod threads;
 mod timeouts;
 mod trigger;
 mod types;
+mod unwind_regs;
 mod wait_loop;
 mod watch;
 mod zombie_leader;

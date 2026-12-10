@@ -213,6 +213,16 @@ fn opt_u64(args: &Value, key: &str) -> Result<Option<u64>> {
     }
 }
 
+/// An optional string argument: absent or null is `None`; any other non-string is refused,
+/// not ignored (#837: a numeric pin `label` was dropped silently).
+fn opt_str<'a>(args: &'a Value, key: &str) -> Result<Option<&'a str>> {
+    match args.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(s)) => Ok(Some(s)),
+        Some(v) => anyhow::bail!("{key} must be a string, got {v}"),
+    }
+}
+
 /// A resume result with what `signal` did to the pending signal (`signal_action`).
 /// A resume that failed undoes it, so the signal stays pending.
 fn with_signal_action(
@@ -280,6 +290,9 @@ pub fn is_debugger_tool(name: &str) -> bool {
             | "addr_info"
             | "heap_chunk"
             | "heap_bins"
+            | "search_memory"
+            | "who_points_to"
+            | "telescope"
             | "read_output"
             | "thread_census"
     )
@@ -670,7 +683,7 @@ pub fn tool_schemas() -> Value {
         },
         {
             "name": "write_memory",
-            "description": "Write target memory from hex-encoded bytes, or one struct field by name: addr = the instance, type + field (dotted for nested, e.g. hdr.len) + value, and the bytes are encoded from DWARF (scalars only; out-of-range values are refused). For wrong live values / traps: call this to prove the fix under the debugger BEFORE editing source. A live patch proves a fix only for this process; you must still promote it to source (workspace_patch or workspace_write), build and test, and call project before ending the turn.",
+            "description": "Write target memory from hex-encoded bytes, or one struct field by name: addr = the instance, type + field (dotted for nested, e.g. hdr.len) + value, and the bytes are encoded from DWARF (scalars only; out-of-range values are refused). For wrong live values / traps: call this to prove the fix under the debugger BEFORE editing source. A live patch proves a fix only for this process; you must still promote it to source (workspace_patch or workspace_write), build and test, and call project before ending the turn. A write that reaches a byte of a no_agent_write memory guard (list_memory_guards) is refused before anything is written, with error guarded naming the guard and how it was reached (via): by address, through a target sharing the guarded address space, or through another mapping of the same file pages; what cannot be told is refused. Writes next to the range go through.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -768,7 +781,7 @@ pub fn tool_schemas() -> Value {
         },
         {
             "name": "set_breakpoint",
-            "description": "Plant a breakpoint or data watchpoint at addr (a symbol, file:line, address or register expression; *(u64)$rsp at a function entry is the return address). A bare Go function name (main.main) is placed right after its stack check (cmp [r14+0x10]; jbe to runtime.morestack), so a goroutine that grows its stack or is preempted at the check does not stop twice for one call; the frame there is still the entry's (*(u64)$rsp is the return address, arguments in registers) and the result adds function_entry_hex and placement. name+0 stops at the entry itself; a Go function without the check (optimized leaf, nosplit) stays at its entry. kind=software (int3, default), hardware (execute, DR slot), watch_write (stop after a write of len bytes) or watch_rw (after a read or write). Watchpoints share the 4 DR slots with hardware breakpoints; addr must be aligned to len. The stop reports old/new bytes and the instruction after the access. An address inside an instruction of its function is refused for software (pass force) and warned for hardware. Software breakpoints at one address share one int3 (the result lists shares_site_with): a hit raises hit_count of every id there (raw hits, also for an id whose condition is false), each id's condition and action is evaluated, and the stop reports the lowest stopping id as breakpoint_id with the others in also_hit. A hardware and a software breakpoint at one address work the same way: one stop per pass, counted for each id. One instruction that hits several watchpoints is one stop: the lowest stopping id as breakpoint_id, the others in also_hit, and watches with each one's old/new bytes. A hardware execute breakpoint on the instruction after a watched access is folded into that same stop (counted, its condition and action evaluated, its id in also_hit or breakpoint_id). When the target execs, a breakpoint set by symbol or file:line in the main executable is looked up in the new image and planted there; any other breakpoint or watchpoint is removed (the next stop lists both).",
+            "description": "Plant a breakpoint or data watchpoint at addr (a symbol, file:line, address or register expression; *(u64)$rsp at a function entry is the return address). A bare Go function name (main.main) is placed right after its stack check (cmp [r14+0x10]; jbe to runtime.morestack), so a goroutine that grows its stack or is preempted at the check does not stop twice for one call; the frame there is still the entry's (*(u64)$rsp is the return address, arguments in registers) and the result adds function_entry_hex and placement. name+0 stops at the entry itself; a Go function without the check (optimized leaf, nosplit) stays at its entry. kind=software (int3, default), hardware (execute, DR slot), watch_write (stop after a write of len bytes) or watch_rw (after a read or write). Watchpoints share the 4 DR slots with hardware breakpoints; addr must be aligned to len. The stop reports old/new bytes and the instruction after the access. An address inside an instruction of its function is refused for software (pass force) and warned for hardware. Software breakpoints at one address share one int3 (the result lists shares_site_with): a hit raises hit_count of every id there (raw hits, also for an id whose condition is false), each id's condition and action is evaluated, and the stop reports the lowest stopping id as breakpoint_id with the others in also_hit. A hardware and a software breakpoint at one address work the same way: one stop per pass, counted for each id. One instruction that hits several watchpoints is one stop: the lowest stopping id as breakpoint_id, the others in also_hit, and watches with each one's old/new bytes. A hardware execute breakpoint on the instruction after a watched access is folded into that same stop (counted, its condition and action evaluated, its id in also_hit or breakpoint_id). When the target execs, a breakpoint set by symbol or file:line in the main executable is looked up in the new image and planted there; any other breakpoint or watchpoint is removed (the next stop lists both). A software breakpoint inside a no_agent_write memory guard is refused unless the address is in an executable mapping (error guarded); removing one restores the saved byte only while the site still holds 0xCC (original_not_restored otherwise).",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -839,7 +852,7 @@ pub fn tool_schemas() -> Value {
         },
         {
             "name": "backtrace",
-            "description": "Call stack of the stopped target, one line per frame: `#n pc symbol+off (file:line)`. Unwinds with .eh_frame rules, falling back to frame pointers. Pass detail=true for per-frame objects (pc, sp, symbol, file, line, unwind method).",
+            "description": "Call stack of the stopped target, one line per frame: `#n pc symbol+off (file:line)`. Unwinds with .eh_frame rules, falling back to frame pointers, and through kernel signal frames: a frame returning to an rt_sigreturn trampoline (glibc's __restore_rt, or a hand-written SA_RESTORER without CFI) continues into the interrupted code at its exact pc from the frame's ucontext (`[interrupted by SIGSEGV]`; with detail unwound_by signal_frame, signal_frame true, signal and signal_source). The trampoline is code an FDE marks as a signal frame, or, with no FDE, a symbol starting with the sigreturn code (the same bytes after a call are not one). signal is the one Petard delivered to the thread there (signal_source delivery); without that record (a frame from before an attach) the masks name it only when unambiguous and the frame's siginfo agrees (sigmask_and_siginfo), else null (`[interrupted by a signal]`). Pass detail=true for per-frame objects (pc, sp, symbol, file, line, unwind method).",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -850,7 +863,7 @@ pub fn tool_schemas() -> Value {
         },
         {
             "name": "frame_locals",
-            "description": "Parameters and locals of a stack frame by name, from DWARF: one line per variable, `param p: int * @0x7ffe… = 0x7ffe…` (address and current scalar value) or `local n: long (in rbx) = 5`. frame 0 is the innermost (as numbered by backtrace). Stack and static variables work in every frame; register-held ones only in frame 0. Pass names to keep only matching variables, detail=true for per-variable objects with the DWARF location.",
+            "description": "Parameters and locals of a stack frame by name, from DWARF: one line per variable, `param p: int * @0x7ffe… = 0x7ffe…` (address and current scalar value) or `local n: long (in rbx) = 5`. frame 0 is the innermost (as numbered by backtrace). Stack and static variables work in every frame. Register-held ones: every register in frame 0 and in a frame a signal interrupted (from its ucontext); in callers the callee-saved registers the unwinder recovered (rbx, rbp, r12-r15, from the CFI's saved slots, detail via `unwound rbx`), while caller-saved ones (rax, rcx, rdx, rsi, rdi, r8-r11) say `caller-saved register, not preserved across the call`. Pass names to keep only matching variables, detail=true for per-variable objects with the DWARF location.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -879,6 +892,50 @@ pub fn tool_schemas() -> Value {
                 "type": "object",
                 "properties": {
                     "addr": { "type": ["integer", "string"], "description": "Address: integer, \"0x..\" hex, symbol, symbol+off, module!symbol, file:line, or a register expression ($rsp, *(u64)$rdi)" }
+                },
+                "required": ["addr"]
+            }
+        },
+        {
+            "name": "search_memory",
+            "description": "Find bytes, a string or an integer anywhere in the stopped target's memory (#505), instead of reading hex word by word: \"where is this magic value / string / byte pattern\". Pass exactly one of pattern_hex, string (its bytes, no NUL) or value {int, size, endian}. Returns hits [{addr, addr_hex, where (addr_info summary, e.g. \"[heap] +0x3a10\", \"t .data g_table+0x18\", \"stack of thread N (sp+0x..)\"), class}], hit_count, scanned_bytes, scanned_regions, skipped_regions [{start_hex, end_hex, len, path, reason}] (left out by the region rules, unmapped parts of a range, pages that failed to read), max_hits, max_bytes, truncated and truncated_by. Reads in 1 MiB chunks through process_vm_readv (then /proc/pid/mem per page); planted software breakpoint bytes read as the original bytes. One memory ledger read op per call, with the regions and hit count, not the bytes.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "pattern_hex": { "type": "string", "description": "Bytes as hex (spaces allowed), up to 4096 bytes" },
+                    "string": { "type": "string", "description": "Text to find, as its UTF-8 bytes (no terminating NUL)" },
+                    "value": { "type": "object", "description": "An integer: int (number, \"0x..\" or \"-3\"), size 1, 2, 4 or 8 (default 8), endian little (default) or big", "properties": { "int": { "type": ["integer", "string"] }, "size": { "type": "integer", "enum": [1, 2, 4, 8], "default": 8 }, "endian": { "type": "string", "enum": ["little", "big"], "default": "little" } }, "required": ["int"] },
+                    "align": { "type": "integer", "enum": [1, 2, 4, 8, 16], "default": 1, "description": "Only hits at addresses that are multiples of this" },
+                    "regions": { "type": "array", "items": { "type": "string" }, "description": "Region classes heap, stack, anon (anonymous mappings, thread stacks included), data (file-backed, not executable: .data, .bss, .rodata), code (file-backed executable, [vdso]) or all; or explicit \"0xstart-0xend\" ranges (not mixed with classes). Default: heap, stack, anon and data. Never read: mappings without r (guards, ---p), [vvar], [vsyscall], devices. Anonymous mappings over 256 MiB (ASan shadow, MAP_NORESERVE arenas) are read only through a range." },
+                    "max_hits": { "type": "integer", "minimum": 1, "maximum": 1000, "default": 20, "description": "Hits returned at most; more sets truncated (truncated_by max_hits)" },
+                    "max_bytes": { "type": "integer", "minimum": 1, "maximum": 2147483648_u64, "default": 268435456, "description": "Bytes read at most (256 MiB default, 2 GiB max); reaching it sets truncated (truncated_by max_bytes)" }
+                }
+            }
+        },
+        {
+            "name": "who_points_to",
+            "description": "Find every 8-byte aligned word whose value points into [addr, addr+len) (#505): \"who still points at this freed object\". Same regions and bounds as search_memory. Returns hits [{addr, addr_hex, where (addr_info summary, e.g. \"[heap] +0x3a10\", \"t .data g_table+0x18\", \"stack of thread N (sp+0x..)\"), class}], hit_count, scanned_bytes, scanned_regions, skipped_regions [{start_hex, end_hex, len, path, reason}] (left out by the region rules, unmapped parts of a range, pages that failed to read), max_hits, max_bytes, truncated and truncated_by. Reads in 1 MiB chunks through process_vm_readv (then /proc/pid/mem per page); planted software breakpoint bytes read as the original bytes. One memory ledger read op per call, with the regions and hit count, not the bytes. Each hit also has value_hex and target_offset (which byte of the range it points at); target {addr_hex, len, where} describes the range.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "addr": { "type": ["integer", "string"], "description": "Address: integer, \"0x..\" hex, symbol, symbol+off, module!symbol, file:line, or a register expression ($rsp, *(u64)$rdi)" },
+                    "len": { "type": "integer", "minimum": 1, "default": 1, "description": "Bytes from addr a pointer may point at (an object's size)" },
+                    "regions": { "type": "array", "items": { "type": "string" }, "description": "Region classes heap, stack, anon (anonymous mappings, thread stacks included), data (file-backed, not executable: .data, .bss, .rodata), code (file-backed executable, [vdso]) or all; or explicit \"0xstart-0xend\" ranges (not mixed with classes). Default: heap, stack, anon and data. Never read: mappings without r (guards, ---p), [vvar], [vsyscall], devices. Anonymous mappings over 256 MiB (ASan shadow, MAP_NORESERVE arenas) are read only through a range." },
+                    "max_hits": { "type": "integer", "minimum": 1, "maximum": 1000, "default": 20, "description": "Hits returned at most; more sets truncated (truncated_by max_hits)" },
+                    "max_bytes": { "type": "integer", "minimum": 1, "maximum": 2147483648_u64, "default": 268435456, "description": "Bytes read at most (256 MiB default, 2 GiB max); reaching it sets truncated (truncated_by max_bytes)" }
+                },
+                "required": ["addr"]
+            }
+        },
+        {
+            "name": "telescope",
+            "description": "Show words of memory from addr as labelled pointer chains (#505), one line per word, e.g. \"+0x08: 0x4052a0 <[heap] +0x2a0> -> 0x4052c0 <[heap] +0x2c0> -> NULL\". Each word is dereferenced up to depth times; a chain ends at NULL (end null), a value that points at no mapping (value), memory that cannot be read (unreadable), printable bytes (string, with a preview in string), an address already visited (cycle) or the depth limit (depth). Labels are addr_info summaries. Returns addr_hex, where and words [{offset, addr_hex, chain [{value_hex, label}], end, string?, line}].",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "addr": { "type": ["integer", "string"], "description": "Address: integer, \"0x..\" hex, symbol, symbol+off, module!symbol, file:line, or a register expression ($rsp, *(u64)$rdi)" },
+                    "words": { "type": "integer", "minimum": 1, "maximum": 64, "default": 8, "description": "8-byte words from addr" },
+                    "depth": { "type": "integer", "minimum": 1, "maximum": 16, "default": 3, "description": "Dereferences per word" }
                 },
                 "required": ["addr"]
             }
@@ -980,7 +1037,7 @@ pub fn tool_schemas() -> Value {
         },
         {
             "name": "apply_constraint",
-            "description": "Record an agent-authored constraint in the IR as a Contract or IntentNote with a ConstrainedBy edge, optionally with a memory guard (advisory, see list_memory_guards). A key that names a human-authored constraint is refused.",
+            "description": "Record an agent-authored constraint in the IR as a Contract or IntentNote with a ConstrainedBy edge, optionally with a memory guard (enforced, see list_memory_guards). A key that names a human-authored constraint is refused, and so is re-applying a key that carries a memory guard with a different, no, or a revived guard: a guard binds the agent that set it too, and only a person retires one (HTTP).",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -991,7 +1048,7 @@ pub fn tool_schemas() -> Value {
                     "expression": { "type": "string", "description": "Optional machine-oriented expression" },
                     "memory": {
                         "type": "object",
-                        "description": "Optional memory guard on a live target's address range. Advisory: recorded in the IR, listed by list_memory_guards and shown to the human; not enforced on write_memory or at stops yet.",
+                        "description": "Optional memory guard on a live target's address range, enforced: no_agent_write refuses write_memory (and every agent memory write) that shares a byte with the range, with error guarded; value_eq / value_in compare the range (at most 8 bytes, unsigned little-endian) to expr's value / to one of expr's comma-separated values, and invariant requires expr (an evaluate expression, e.g. *(u32)0x4010 <= *(u32)0x4014) to be non-zero, at every stop handed back to the agent; failures are stop_reason.guard_violations. Keyed by pid: an exec or exit makes the guard stale (guards_stale).",
                         "properties": {
                             "target_id": { "type": "string", "description": "pid:<n> of the target" },
                             "addr": { "type": ["integer", "string"], "description": "Start address, integer or \"0x..\" hex" },
@@ -1127,7 +1184,7 @@ pub fn tool_schemas() -> Value {
         },
         {
             "name": "list_memory_guards",
-            "description": "List active constraints that carry a memory guard (target_id, addr, len, rule, kind, note).",
+            "description": "List active constraints that carry a memory guard (target_id, addr, len, rule, kind, note, author). Guards are enforced: see apply_constraint. Per guard: stale (exec or exited) when its target exec'd or exited, and petard_int3_sites, the software breakpoints Petard keeps planted inside the range (Petard's own int3 bytes are allowed in a guarded range, and listed here).",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -1311,6 +1368,19 @@ where
                     "id": id,
                     "error": { "code": e.code, "message": e.message, "data": e.data }
                 }),
+                // A write a memory guard refused (#503): `data` names the guard.
+                None if err.downcast_ref::<crate::debug::GuardedWrite>().is_some() => {
+                    let e = err.downcast_ref::<crate::debug::GuardedWrite>().unwrap();
+                    json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "error": {
+                            "code": crate::debug::GUARDED_CODE,
+                            "message": e.message,
+                            "data": e.data
+                        }
+                    })
+                }
                 None => json!({
                     "jsonrpc": "2.0",
                     "id": id,
@@ -1765,7 +1835,7 @@ pub(crate) async fn call_tool_with_meta(
                     args.get("addr").unwrap_or(&Value::Null),
                     len,
                     text("type"),
-                    text("label"),
+                    opt_str(&args, "label")?,
                 )
             }
             "unpin_memory" => {
@@ -2070,6 +2140,55 @@ pub(crate) async fn call_tool_with_meta(
                 let limit = args.get("limit").and_then(|v| v.as_u64()).unwrap_or(20) as usize;
                 app.session.lookup_symbol(query, limit)
             }
+            "search_memory" | "who_points_to" | "telescope" => {
+                let (val, scanned) = match name.as_str() {
+                    "search_memory" => app.session.search_memory(&args)?,
+                    "who_points_to" => {
+                        let addr = app
+                            .session
+                            .resolve_addr(args.get("addr").unwrap_or(&Value::Null))?;
+                        app.session.who_points_to(addr, &args)?
+                    }
+                    _ => {
+                        let addr = app
+                            .session
+                            .resolve_addr(args.get("addr").unwrap_or(&Value::Null))?;
+                        let count = |key: &str, default: u64| match args.get(key) {
+                            None | Some(Value::Null) => Ok(default),
+                            Some(v) => v.as_u64().ok_or_else(|| {
+                                anyhow::anyhow!("{key} must be a positive integer, got {v}")
+                            }),
+                        };
+                        let words = count("words", 8)?;
+                        let depth = count("depth", 3)?;
+                        app.session.telescope(addr, words, depth)?
+                    }
+                };
+                // A scan is a read: one ledger op with what was covered, not the bytes.
+                if let Some(pid) = app.session.active_pid() {
+                    let mv = app.session.memory_view();
+                    let (epoch, write_seq) = mv.epoch_and_write_seq(pid);
+                    let rec = mv.ledger().record(RecordOpInput {
+                        op_id: &op_id,
+                        kind: MemOpKind::Read,
+                        tool: name.as_str(),
+                        meta: &meta,
+                        pid,
+                        epoch,
+                        write_seq,
+                        addr: scanned.addr,
+                        len: scanned.len,
+                        region: Some(scanned.label),
+                        read_bytes: None,
+                        before_bytes: None,
+                        after_bytes: None,
+                        ir_node_id: "",
+                        t_ms: now_ms(),
+                    });
+                    pending_memory_op = Some(rec.ws_summary());
+                }
+                Ok(val)
+            }
             "addr_info" => {
                 let addr = app
                     .session
@@ -2165,6 +2284,10 @@ pub(crate) async fn call_tool_with_meta(
                         project_id.as_deref(),
                     )
                     .map_err(|e| anyhow::anyhow!(e))?;
+                if memory.is_some() {
+                    // Applied again: it binds the target it names now (#845).
+                    app.session.guard_applied(&node_id);
+                }
                 app.emit_constraints();
                 Ok(json!({
                     "ok": true,
@@ -2175,7 +2298,8 @@ pub(crate) async fn call_tool_with_meta(
             }
             "list_memory_guards" => {
                 let target = args.get("target").and_then(|v| v.as_str());
-                let guards = app.session.ir.active_memory_guards(target);
+                let mut guards = app.session.ir.active_memory_guards(target);
+                app.session.annotate_memory_guards(&mut guards);
                 Ok(json!({
                     "guards": guards,
                     "count": guards.len(),
@@ -2690,6 +2814,17 @@ mod tests {
         client.tool("reset", json!({}), second).await;
     }
 
+    #[test]
+    fn a_pin_label_that_is_not_a_string_is_refused() {
+        let args = serde_json::json!({ "label": 7, "other": "x", "none": null });
+        let e = format!("{:#}", opt_str(&args, "label").unwrap_err());
+        assert_eq!(e, "label must be a string, got 7");
+        assert!(opt_str(&serde_json::json!({ "label": ["a"] }), "label").is_err());
+        assert!(opt_str(&serde_json::json!({ "label": true }), "label").is_err());
+        assert_eq!(opt_str(&args, "other").unwrap(), Some("x"));
+        assert_eq!(opt_str(&args, "none").unwrap(), None);
+        assert_eq!(opt_str(&args, "missing").unwrap(), None);
+    }
     #[test]
     fn human_only_review_actions_are_not_mcp_tools() {
         let schemas = tool_schemas();

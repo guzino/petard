@@ -233,19 +233,39 @@ impl SnapshotStore {
     /// and a human constraint the snapshot holds that is gone from the graph stays gone.
     /// A rollback by the agent never drops or revives a person's constraint (#778).
     pub fn restore_keeping_human_constraints(&self, ir: &mut IrGraph, id: &str) -> Result<Value> {
+        // A person's constraints, and every memory guard whoever set it: a guard binds the
+        // agent, so its own rollback cannot drop one (#845).
+        let kept_constraint = |n: &crate::ir::Node| {
+            matches!(n.kind, NodeKind::Contract | NodeKind::IntentNote)
+                && (n.provenance.author == "human" || n.props.contains_key("memory"))
+        };
         let human: Vec<_> = ir
             .nodes
             .values()
-            .filter(|n| {
-                matches!(n.kind, NodeKind::Contract | NodeKind::IntentNote)
-                    && n.provenance.author == "human"
-            })
+            .filter(|n| kept_constraint(n))
             .cloned()
             .collect();
+        let agent_guards = human
+            .iter()
+            .filter(|n| n.provenance.author != "human")
+            .count();
         let edges: Vec<_> = ir
             .edges
             .values()
             .filter(|e| human.iter().any(|n| n.id == e.to || n.id == e.from))
+            .cloned()
+            .collect();
+        // The evidence of guard violations stays too, with the process nodes it names.
+        let violations: Vec<_> = ir
+            .edges
+            .values()
+            .filter(|e| e.kind == crate::ir::EdgeKind::Violates)
+            .cloned()
+            .collect();
+        let violated: Vec<_> = ir
+            .nodes
+            .values()
+            .filter(|n| violations.iter().any(|e| e.to == n.id))
             .cloned()
             .collect();
         let mut out = self.restore(ir, id)?;
@@ -256,11 +276,7 @@ impl SnapshotStore {
         let stale: Vec<_> = ir
             .nodes
             .values()
-            .filter(|n| {
-                matches!(n.kind, NodeKind::Contract | NodeKind::IntentNote)
-                    && n.provenance.author == "human"
-                    && !human.iter().any(|h| h.id == n.id)
-            })
+            .filter(|n| kept_constraint(n) && !human.iter().any(|h| h.id == n.id))
             .map(|n| n.id.clone())
             .collect();
         for gone in &stale {
@@ -271,13 +287,19 @@ impl SnapshotStore {
         for node in human {
             ir.nodes.insert(node.id.clone(), node);
         }
-        for edge in edges {
+        for node in violated {
+            ir.nodes.entry(node.id.clone()).or_insert(node);
+        }
+        let violations_kept = violations.len();
+        for edge in edges.into_iter().chain(violations) {
             if ir.nodes.contains_key(&edge.from) && ir.nodes.contains_key(&edge.to) {
                 ir.edges.insert(edge.id.clone(), edge);
             }
         }
         ir.touch();
-        out["human_constraints_kept"] = json!(kept);
+        out["human_constraints_kept"] = json!(kept - agent_guards);
+        out["agent_guards_kept"] = json!(agent_guards);
+        out["guard_violations_kept"] = json!(violations_kept);
         Ok(out)
     }
 
