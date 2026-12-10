@@ -320,7 +320,10 @@ async fn first_type_index_build_leaves_other_tools_unblocked() {
     });
     let waited = std::time::Instant::now();
     while built().is_empty() {
-        assert!(waited.elapsed().as_secs() < 20, "the index build never started");
+        assert!(
+            waited.elapsed().as_secs() < 20,
+            "the index build never started"
+        );
         tokio::time::sleep(std::time::Duration::from_millis(10)).await;
     }
     // Another call while the index builds: answered at once, not after it.

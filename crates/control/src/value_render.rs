@@ -1191,7 +1191,10 @@ mod tests {
         );
         assert_eq!(f128(0x7fff_0000_0000_0000, 0), "inf");
         assert_eq!(f128(0xffff_0000_0000_0000, 0), "-inf");
-        assert_eq!(f128(0x7fff_8000_0000_0000, 0), "nan(0x8000000000000000000000000000)");
+        assert_eq!(
+            f128(0x7fff_8000_0000_0000, 0),
+            "nan(0x8000000000000000000000000000)"
+        );
         assert_eq!(f128(0x7fff_0000_0000_0000, 1), "nan(0x1)");
         // Beyond a double's range.
         assert!(f128(0x7ffe_0000_0000_0000, 0).starts_with("~inf <_Float128 "));

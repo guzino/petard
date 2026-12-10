@@ -3416,7 +3416,10 @@ mod tests {
         );
         assert_eq!(
             data("_ZN3app4nameB5cxx11E"),
-            ("app::name[abi:cxx11]".to_string(), Some("app::name".to_string()))
+            (
+                "app::name[abi:cxx11]".to_string(),
+                Some("app::name".to_string())
+            )
         );
         assert_eq!(data("_ZL7s_local"), ("s_local".to_string(), None));
         assert_eq!(strip_abi_tags("a[abi:x]::b[abi:y]"), "a::b");
@@ -9130,7 +9133,8 @@ static TYPE_NAME_INDEXES: FileCache<TypeNameIndex> = FileCache::new();
 #[cfg(test)]
 pub(crate) static TEST_SLOW_INDEX: Mutex<Option<(String, std::time::Duration)>> = Mutex::new(None);
 #[cfg(test)]
-pub(crate) static TEST_INDEX_BUILT_ON: Mutex<Vec<(String, Option<String>)>> = Mutex::new(Vec::new());
+pub(crate) static TEST_INDEX_BUILT_ON: Mutex<Vec<(String, Option<String>)>> =
+    Mutex::new(Vec::new());
 
 #[cfg(test)]
 fn test_slow_index_build(path: &str) {
