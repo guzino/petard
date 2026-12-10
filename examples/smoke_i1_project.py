@@ -7,7 +7,6 @@ from __future__ import annotations
 
 import json
 import sys
-import time
 import urllib.error
 import urllib.request
 from pathlib import Path
@@ -15,6 +14,7 @@ from pathlib import Path
 
 SURFACE = "http://127.0.0.1:7410"
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+from _host_turn import assert_stub_turn_done, wait_turn_end  # noqa: E402
 from _human_sign import start_host  # noqa: E402  signs the human-only attach
 
 
@@ -36,18 +36,12 @@ def post_json(path: str, payload: dict | None = None) -> tuple[int, dict]:
         return res.status, json.loads(res.read().decode("utf-8"))
 
 
-def wait_idle(timeout: float = 45.0) -> dict:
-    deadline = time.time() + timeout
-    final: dict = {}
-    while time.time() < deadline:
-        _, raw = get("/api/host/status")
-        final = json.loads(raw)
-        if final.get("status") == "error":
-            raise AssertionError(final)
-        if final.get("status") == "idle":
-            return final
-        time.sleep(0.35)
-    raise AssertionError(f"host did not idle: {final}")
+def wait_stub_turn(timeout: float = 45.0) -> dict:
+    """The stub turn just started has ended idle, or in the review gate's refusal (#801)."""
+    final = wait_turn_end(lambda: json.loads(get("/api/host/status")[1]), timeout)
+    if assert_stub_turn_done(final) == "idle":
+        assert int(final.get("turns_completed") or 0) >= 1, final
+    return final
 
 
 def main() -> int:
@@ -56,8 +50,7 @@ def main() -> int:
     if attached is not None:
         code, started = attached
         assert code == 200, started
-        st = wait_idle()
-        assert int(st.get("turns_completed") or 0) >= 1, st
+        wait_stub_turn()
 
     before = json.load(
         urllib.request.urlopen(SURFACE + "/events/recent", timeout=10)
@@ -85,7 +78,7 @@ def main() -> int:
     # Chat message triggers another stub turn → more ops.
     code, chat = post_json("/api/chat", {"message": "inspect hello"})
     assert code == 200, chat
-    wait_idle()
+    wait_stub_turn()
     after = json.load(
         urllib.request.urlopen(SURFACE + "/events/recent", timeout=10)
     )
