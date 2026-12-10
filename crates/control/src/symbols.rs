@@ -5675,11 +5675,21 @@ Box<Box<Box<Box<Box<Box<Box<Box<Box<Box<Box<Box<Box<Box<Box<Box<Box<Box<S0>>>>>>
 Box<Q<(long)-1>> bq1; Box<Q<(unsigned long)-1>> bq2; Box<Q<-1>> bq3;
 Box<Q<(__int128)-1>> bq4; Box<Q<(unsigned __int128)-1>> bq5; Q<(unsigned __int128)-1> q5;
 Box<Q2<-1>> bq6; Box<W<L'a'>> bw;
+template <auto V> struct Gs { char b[100]; int x; };
+Box<Gs<(short)-1>> bgs; Box<Box<Gs<(short)-1>>> bgs2;
+template <class A, class B> struct Pr { A a; B b; };
+Box<Box<Pr<const int, int>>> bpr{};
+template <auto V> struct Gx { int x; };
+Box<Box<Gx<L'a'>>> bgx;
 int main() { return 0; }
 ";
         // (request, size; 0 when no class is so named).
         let asked: &[(&str, u64)] = &[
             ("Box<Gi<97>>", 104),
+            // Held as `(short)-1` (clang) or `-1` (gcc), the only `Gs` there.
+            ("Box<Gs<-1>>", 104),
+            ("Box<Box<Gs<-1>>>", 104),
+            ("Box<Box<Pr<int const, int>>>", 8),
             ("Box<Gw<L'a'>>", 604),
             ("Box<Gw<(wchar_t)97>>", 604),
             ("Box<Gu<(unsigned)-1>>", 604),
@@ -5740,6 +5750,8 @@ int main() { return 0; }
             ("Box<volatile Gi<L'a'>>", 0),
             // Spelled otherwise where the DWARF cannot show the difference: an array's
             // or pointer's element, a pack, a scope's arguments.
+            // gcc's `Box<Box<Gx<97> > >` holds a `wchar_t`, not the `int` asked for.
+            ("Box<Box<Gx<(int)97>>>", 0),
             ("Box<Gi<L'a'>[2]>", 0),
             ("Box<const Gi<L'a'>[3]>", 0),
             ("Box<Gi<u'a'>[2]>", 0),
@@ -7855,6 +7867,23 @@ const MAX_VERIFIED_DEPTH: usize = 16;
 /// argument, gathered once per lookup.
 type Instances = std::cell::RefCell<HashMap<(String, usize), Vec<Literal>>>;
 
+/// Whether two spellings name one type by the language's rules alone: alike but for
+/// whitespace, or in [`typed_type_name`] form, which keeps each constant's type
+/// (`const int` and `int const`), its constants spelled alike: gcc's untyped `97` may
+/// hold a `wchar_t`, so it is not `(int)97`.
+fn alike_spelling(a: &str, b: &str) -> bool {
+    let (sa, sb) = (spaced(a), spaced(b));
+    sa == sb || constants(&sa) == constants(&sb) && typed_type_name(a) == typed_type_name(b)
+}
+
+/// The constants a name's template arguments spell, in order, as written.
+fn constants(name: &str) -> Vec<&str> {
+    name.split(['<', '>', ','])
+        .map(str::trim)
+        .filter(|p| p.starts_with('(') || p.contains('\'') || literal_arg(p).is_some())
+        .collect()
+}
+
 /// A name with whitespace only where two words meet: `Box<Gi<97> >` is `Box<Gi<97>>`.
 fn spaced(name: &str) -> String {
     let word = |c: char| c.is_alphanumeric() || c == '_';
@@ -7929,8 +7958,8 @@ fn template_params<'a>(
 enum Check {
     /// Every difference in spelling shown by the DWARF; what is spelled alike taken.
     Differences,
-    /// Every argument shown by the DWARF, spelled alike or not; only a constant of the
-    /// type written passes.
+    /// For narrowing among alike classes: fails only where the DWARF shows a constant
+    /// of another type or value than written; what cannot be read passes.
     Strict,
     /// Only whether the DWARF shows a constant spelled alike to be another: an untyped
     /// `97` held as gcc's `wchar_t` `Gw<97>` where an `int` `Gw<97>` is defined.
@@ -7940,7 +7969,7 @@ enum Check {
 impl Check {
     /// What an argument that cannot be checked counts as.
     fn unknown(self) -> bool {
-        self == Check::Contradiction
+        self != Check::Differences
     }
 }
 
@@ -7968,7 +7997,7 @@ fn spelling_verified<'a>(
     instances: &Instances,
 ) -> bool {
     let unknown = check.unknown();
-    if check == Check::Differences && spaced(asked) == spaced(spelled) {
+    if check == Check::Differences && alike_spelling(asked, spelled) {
         return true;
     }
     if !asked.contains('<') && !spelled.contains('<') {
@@ -7983,8 +8012,9 @@ fn spelling_verified<'a>(
         &spelled[..spelled.len() - lc.len()],
     );
     // The scopes a class is in are not checked against the DWARF: spelled alike or
-    // refused.
+    // refused. A request without one names the class in any scope.
     let scope = match pa.contains('<') || pc.contains('<') {
+        _ if nest == 0 && pa.trim().is_empty() => true,
         true => check != Check::Strict && spaced(pa) == spaced(pc),
         false => canonical_type_name(pa) == canonical_type_name(pc),
     };
@@ -8000,10 +8030,16 @@ fn spelling_verified<'a>(
     if spaced(ha) != spaced(hc) || ra.len() != rc.len() {
         return unknown;
     }
-    let alike = |a: &str, c: &str| check == Check::Differences && spaced(a) == spaced(c);
+    let alike = |a: &str, c: &str| check == Check::Differences && alike_spelling(a, c);
     let params = template_params(dwarf, unit, offset, 0).filter(|p| p.len() == ra.len());
+    // Without the parameters, constants are as the lookup read them at the top (see
+    // `asks_for`) and spelled alike below it.
     let Some(params) = params else {
-        return unknown || ra.iter().zip(&rc).all(|(a, c)| alike(a, c));
+        return unknown
+            || ra
+                .iter()
+                .zip(&rc)
+                .all(|(a, c)| alike(a, c) || nest == 0 && literal_arg(a).is_some());
     };
     let leaf = |a: &str, c: &str| {
         unknown
@@ -8069,7 +8105,7 @@ fn type_verified<'a>(
     instances: &Instances,
 ) -> bool {
     let unknown = check.unknown();
-    if check == Check::Differences && spaced(a) == spaced(c) {
+    if check == Check::Differences && alike_spelling(a, c) {
         return true;
     }
     // A function type or member pointer (`(` outside template arguments) is not
@@ -8224,15 +8260,26 @@ fn nested_constant(
                             .iter()
                             .any(|x| x.ty.as_deref() == Some(natural) && x.value == l.value)
                 }
-                _ => ht == natural && l.value == h.value,
+                Check::Strict => ht == natural && l.value == h.value,
+                // An unsuffixed integer held as another plain integer type
+                // (`3` for `3UL`, `-1` for `(short)-1`) is taken, as before,
+                // while no instance holds a constant of another type there.
+                Check::Differences => {
+                    l.value == h.value
+                        && (ht == natural
+                            || plain(ht)
+                                && !instance_constants(dwarf, name, at, instances)
+                                    .iter()
+                                    .any(|x| x.ty.as_deref().is_some_and(|y| y != ht)))
+                }
             }
         }
         Some(t) if t == ht => {
-            let value = match integer_width(t) {
+            let value = match h.bits.or_else(|| integer_width(t)) {
                 Some((bits, signed)) => wrap_to(l.value, bits, signed),
                 None => l.value,
             };
-            check.unknown() || value == h.value
+            check == Check::Contradiction || value == h.value
         }
         Some(t) => match check {
             Check::Contradiction => true,
