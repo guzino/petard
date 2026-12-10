@@ -741,6 +741,10 @@ impl ConstraintReq {
                 project_id.as_deref(),
             )
             .map_err(Reply::bad)?;
+        if self.memory.is_some() {
+            // Applied again: it binds the target it names now (#845).
+            app.session.guard_applied(&id);
+        }
         Ok(id)
     }
 }

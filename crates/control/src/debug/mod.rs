@@ -31,6 +31,7 @@
 //! - `threads_info`: thread listing and per-thread syscall state.
 //! - `proc_events`: target output and fork/vfork/exec/clone events.
 //! - `pins`: pinned memory ranges, `changed` and `maps_changed` at every stop.
+//! - `guards`: memory guards enforced: guarded writes refused, value checks at stops.
 //! - `ir_sync`: Semantic IR and memory-view sync.
 //! - `modules`: build-id, sha256 and producer of every mapped ELF on IR Module nodes.
 //! - `tests`: the session's unit tests; smaller test modules sit next to the
@@ -63,6 +64,7 @@ use std::process::{Command, Stdio};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+pub use guards::{GuardedWrite, GUARDED_CODE};
 pub use memory_profile::MemoryProfile;
 mod attach;
 mod attach_stop;
@@ -73,6 +75,7 @@ mod fault;
 mod file_image;
 mod force_return;
 mod fp_regs;
+mod guards;
 mod heap_glibc;
 mod hit_log;
 mod hwdebug;
@@ -91,6 +94,7 @@ mod run_to;
 mod runtime_info;
 mod sandbox_audit;
 mod sanitizer;
+mod scan_tools;
 mod signal_ops;
 mod step;
 mod step_off;
@@ -101,6 +105,7 @@ mod thread_scope;
 mod threads_info;
 mod type_layout;
 mod unwind;
+mod unwind_regs;
 #[cfg(test)]
 pub(crate) use self::attach::DETACH_FAILS_FOR_TEST;
 #[cfg(test)]
@@ -314,6 +319,22 @@ pub struct StopReason {
     /// Pins an exec dropped: `[{pin, label?, addr_hex, len, reason}]` (#501).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pins_dropped: Option<Vec<Value>>,
+    /// Value guards (`value_eq`, `value_in`, `invariant`) of the target that fail at this
+    /// stop (#503): `[{guard_id, key, rule, expr, author, addr_hex, len, observed_hex,
+    /// observed?, expected?, value?}]`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub guard_violations: Option<Vec<Value>>,
+    /// Value guards that could not be evaluated: `[{guard_id, key, rule, expr, error}]`,
+    /// once per guard until it evaluates again (#503).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub guard_errors: Option<Vec<Value>>,
+    /// Value guards past the per-stop cap of 32, not checked at this stop (#503).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub guard_checks_skipped: Option<usize>,
+    /// Guards an exec or exit made stale since the previous stop: `[{guard_id, key, rule,
+    /// addr_hex, len, reason, effect}]` (#503).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub guards_stale: Option<Vec<Value>>,
     /// A single-step landed on an armed software breakpoint site (#596): the hit was
     /// taken without a rewind, and `step` still evaluates conditions and log actions.
     #[serde(skip)]
@@ -804,6 +825,8 @@ pub struct DebugSession {
     blocked_on: Option<blocked::BlockedOn>,
     /// Pinned memory ranges and each target's mappings at its last stop (#501).
     pins: pins::PinStore,
+    /// Memory guards' session state: stale ones, pending notices (#503).
+    guards: guards::GuardStore,
 }
 
 impl DebugSession {
@@ -830,6 +853,7 @@ impl DebugSession {
             triggers: Vec::new(),
             blocked_on: None,
             pins: pins::PinStore::default(),
+            guards: guards::GuardStore::default(),
         }
     }
 
@@ -982,6 +1006,7 @@ impl DebugSession {
     }
 
     fn forget_pid(&mut self, pid: i32, state: &str) {
+        self.guards_forget(pid);
         self.ir_set_process(pid, state, "session_clear");
         self.memory.gone(pid, state, None);
         self.gate.forget(pid);

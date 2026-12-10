@@ -123,6 +123,8 @@ impl DebugSession {
         if data.is_empty() || data.len() > 1024 * 1024 {
             bail!("data length must be 1..=1048576");
         }
+        // Memory guards (#503): refused before a byte is written.
+        self.refuse_guarded_write(pid.as_raw(), addr, data.len(), "write_memory")?;
         write_proc_mem(via, addr, &data).map_err(|e| self.escalate_gone(e))?;
         let rearmed = self.keep_breakpoints_armed(via, addr, &data)?;
         self.memory.wrote(pid.as_raw(), None);
@@ -379,6 +381,17 @@ pub(super) fn read_proc_mem(pid: Pid, addr: u64, buf: &mut [u8]) -> Result<()> {
         offset += take;
     }
     Ok(())
+}
+
+/// Put back the byte an int3 replaced at `addr`, only while the site still holds 0xCC
+/// (#845): a program write over the int3 since then stays. Returns the byte found when
+/// it was left alone; when the site cannot be read, the byte is written as before.
+pub(super) fn restore_int3(pid: Pid, addr: u64, original: u8) -> Result<Option<u8>> {
+    let mut now = [0u8; 1];
+    if read_proc_mem(pid, addr, &mut now).is_ok() && now[0] != 0xCC {
+        return Ok(Some(now[0]));
+    }
+    write_proc_mem(pid, addr, &[original]).map(|()| None)
 }
 
 pub(super) fn write_proc_mem(pid: Pid, addr: u64, data: &[u8]) -> Result<()> {
