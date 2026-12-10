@@ -41,6 +41,16 @@ int main(int argc, char **argv) {
         printf("%ld %p\n", v, (void *)odd);
         return 0;
     }
+    if (argc > 1 && strcmp(argv[1], "unpoison") == 0) {
+        char *b = malloc(64);
+        free(p);
+        printf("b=%p\n", (void *)b);
+        fflush(stdout);
+        b[0] = 1; /* UNPOISON */
+        volatile char c = b[13];
+        printf("%d\n", c);
+        return 0;
+    }
     free(p); /* FREE */
     p[1] = 42; /* UAF */
     printf("after\n");
@@ -501,7 +511,7 @@ async fn asan_shadow_names_freed_and_redzone_bytes_and_poison_traps_next_access(
         "{tail}"
     );
     let rz = tool(&state, "asan_shadow", json!({ "addr": odd + 16 })).await;
-    assert_eq!(rz["reason"], "heap left redzone (fa)", "{rz}");
+    assert_eq!(rz["reason"], "heap redzone (fa)", "{rz}");
 
     // Poisoning: granule-aligned only, the error names the aligned ranges.
     let bad = call_tool("asan_poison", json!({ "addr": s + 4, "len": 4 }), &state)
@@ -542,6 +552,12 @@ async fn asan_shadow_names_freed_and_redzone_bytes_and_poison_traps_next_access(
             page.ops
         );
     }
+    // The IR Patch node is named for the tool that wrote.
+    let ir = tool(&state, "snapshot_ir", json!({})).await.to_string();
+    assert!(
+        ir.contains("asan_poison@0x"),
+        "asan_poison patch node in the IR"
+    );
     // The next access is ASan's.
     let stop = cont(&state).await;
     let r = &stop["stop_reason"];
@@ -553,6 +569,47 @@ async fn asan_shadow_names_freed_and_redzone_bytes_and_poison_traps_next_access(
         text(&r["sanitizer"]["pc_location"]).ends_with(&poisoned_line),
         "{stop}"
     );
+    tool(&state, "reset", json!({})).await;
+
+    // #832 review: unpoisoning 12 bytes of addressable memory changes nothing, so the
+    // read of b[13] is not a false report; unpoisoning freed memory warns.
+    tool(
+        &state,
+        "launch",
+        json!({ "binary": "uaf", "args": ["unpoison"], "env": clear }),
+    )
+    .await;
+    let at = format!("uaf.c:{}", fixture_line("/* UNPOISON */"));
+    tool(&state, "set_breakpoint", json!({ "addr": at })).await;
+    let stop = cont(&state).await;
+    assert_eq!(stop["stop_reason"]["kind"], "breakpoint", "{stop}");
+    let b = printed_named(&state, "b").await;
+    let p = printed_pointer(&state).await;
+    let un = tool(
+        &state,
+        "asan_poison",
+        json!({ "addr": b, "len": 12, "unpoison": true }),
+    )
+    .await;
+    assert_eq!(un["shadow_before"], "0000", "{un}");
+    assert_eq!(un["shadow_after"], "0000", "{un}");
+    assert!(un.get("warning").is_none(), "{un}");
+    let still = tool(&state, "asan_shadow", json!({ "addr": b, "len": 64 })).await;
+    assert_eq!(still["addressable"], true, "{still}");
+    let freed = tool(
+        &state,
+        "asan_poison",
+        json!({ "addr": p, "len": 16, "unpoison": true }),
+    )
+    .await;
+    assert_eq!(freed["shadow_after"], "0000", "{freed}");
+    assert!(
+        text(&freed["warning"]).contains("freed heap (fd) x2"),
+        "{freed}"
+    );
+    let end = cont_until_gone(&state).await;
+    assert_eq!(end["stop_reason"]["kind"], "exited", "{end}");
+    assert_eq!(end["stop_reason"]["exit_code"], 0, "{end}");
     tool(&state, "reset", json!({})).await;
 
     // A target without ASan: both tools refuse.

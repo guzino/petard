@@ -47,7 +47,8 @@ pub fn check_app_range(addr: u64, len: u64, offset: u64) -> Result<(), String> {
 /// What a magic (negative) shadow byte marks, as ASan's report legend names it.
 pub fn magic_name(s: u8) -> Option<&'static str> {
     Some(match s {
-        0xfa => "heap left redzone",
+        // ASan marks both sides of a heap chunk fa; fb is its legend's right redzone.
+        0xfa => "heap redzone",
         0xfb => "heap right redzone",
         0xfd => "freed heap",
         0xf1 => "stack left redzone",
@@ -96,8 +97,9 @@ pub fn byte_addressable(addr: u64, shadow: u8) -> bool {
 /// - poison: whole granules become `f7`; a last partial granule (`len % 8 = r`) is
 ///   poisoned only when no byte from `r` on is addressable now (its shadow is 1..=r),
 ///   since shadow cannot mark a prefix of a granule unaddressable, else it is kept;
-/// - unpoison: whole granules become `00`; a last partial granule becomes
-///   `max(r, current)` read as a signed byte, so `r` over any poison.
+/// - unpoison: whole granules become `00`; a last partial granule (`r` bytes) that is
+///   not already fully addressable (`00`) becomes `max(r, current)` read as a signed
+///   byte, so `r` over any poison and a wider partial value kept; a `00` one stays `00`.
 ///
 /// Returns the bytes and, when the tail granule was kept, why.
 pub fn poison_bytes(len: u64, old: &[u8], unpoison: bool) -> (Vec<u8>, Option<String>) {
@@ -112,7 +114,10 @@ pub fn poison_bytes(len: u64, old: &[u8], unpoison: bool) -> (Vec<u8>, Option<St
         if let Some(b) = new.get_mut(full) {
             let cur = *b;
             if unpoison {
-                *b = (cur as i8).max(tail as i8) as u8;
+                // As `__asan_unpoison_memory_region`: `if (end.value != 0)`.
+                if cur != 0 {
+                    *b = (cur as i8).max(tail as i8) as u8;
+                }
             } else if (1..=tail).contains(&cur) {
                 *b = 0xf7;
             } else {
@@ -125,6 +130,37 @@ pub fn poison_bytes(len: u64, old: &[u8], unpoison: bool) -> (Vec<u8>, Option<St
         }
     }
     (new, note)
+}
+
+/// When a shadow write turns ASan's own markings into addressable memory: freed heap,
+/// heap redzones, stack redzones and scopes, global redzones. Names each kind cleared
+/// (with its granule count), since ASan stops reporting bugs there.
+pub fn unpoison_warning(old: &[u8], new: &[u8]) -> Option<String> {
+    let mut cleared: Vec<(u8, usize)> = Vec::new();
+    for (&o, &n) in old.iter().zip(new) {
+        let asans_own = matches!(
+            o,
+            0xfa | 0xfb | 0xfd | 0xf1 | 0xf2 | 0xf3 | 0xf5 | 0xf8 | 0xf9
+        );
+        if asans_own && o != n {
+            match cleared.iter_mut().find(|(b, _)| *b == o) {
+                Some((_, count)) => *count += 1,
+                None => cleared.push((o, 1)),
+            }
+        }
+    }
+    if cleared.is_empty() {
+        return None;
+    }
+    let names: Vec<String> = cleared
+        .iter()
+        .map(|(b, n)| format!("{} x{n}", describe(*b)))
+        .collect();
+    Some(format!(
+        "unpoisoning cleared ASan's own shadow ({}): ASan will no longer detect bad \
+         accesses there",
+        names.join(", ")
+    ))
 }
 
 #[cfg(test)]
@@ -152,7 +188,7 @@ mod tests {
         assert_eq!(describe(0), "addressable (00)");
         assert_eq!(describe(5), "partial: first 5 of 8 bytes addressable (05)");
         assert_eq!(describe(0xfd), "freed heap (fd)");
-        assert_eq!(describe(0xfa), "heap left redzone (fa)");
+        assert_eq!(describe(0xfa), "heap redzone (fa)");
         assert_eq!(describe(0xe0), "unknown poison (e0)");
         assert!(byte_addressable(0x1004, 5));
         assert!(!byte_addressable(0x1005, 5));
@@ -172,5 +208,17 @@ mod tests {
         // Unpoison: whole granules 00, the tail r over poison, kept when wider.
         assert_eq!(poison_bytes(12, &[0xf7, 0xf7], true).0, [0, 4]);
         assert_eq!(poison_bytes(12, &[0xf7, 6], true).0, [0, 6]);
+        // #832 review: a fully addressable tail granule stays 00; a partial one widens.
+        assert_eq!(poison_bytes(12, &[0, 0], true).0, [0, 0]);
+        assert_eq!(poison_bytes(12, &[0, 3], true).0, [0, 4]);
+        assert_eq!(poison_bytes(12, &[0, 6], true).0, [0, 6]);
+        assert_eq!(poison_bytes(4, &[0], true).0, [0]);
+        assert_eq!(poison_bytes(4, &[0xfd], true).0, [4]);
+        // Clearing ASan's own markings warns; clearing user poison does not.
+        let w = unpoison_warning(&[0xfd, 0xfd, 0xfa], &[0, 0, 0]).unwrap();
+        assert!(w.contains("freed heap (fd) x2"), "{w}");
+        assert!(w.contains("heap redzone (fa) x1"), "{w}");
+        assert!(w.contains("no longer detect"), "{w}");
+        assert_eq!(unpoison_warning(&[0xf7, 0], &[0, 0]), None);
     }
 }

@@ -116,9 +116,22 @@ impl DebugSession {
         op_id: Option<&str>,
         before_bytes: Option<&[u8]>,
     ) -> Result<(serde_json::Value, Vec<u8>, String)> {
+        self.write_memory_as("write_memory", addr, data_hex, op_id, before_bytes)
+    }
+
+    /// `write_memory_for_op` for another tool's memory write (`asan_poison`): refusals and
+    /// the IR `Patch` node name `tool`.
+    pub fn write_memory_as(
+        &mut self,
+        tool: &str,
+        addr: u64,
+        data_hex: &str,
+        op_id: Option<&str>,
+        before_bytes: Option<&[u8]>,
+    ) -> Result<(serde_json::Value, Vec<u8>, String)> {
         let via = self.mem_pid()?;
         let pid = self.require_pid()?;
-        self.refuse_at_exit_stop("write_memory", false)?;
+        self.refuse_at_exit_stop(tool, false)?;
         let data = hex::decode(data_hex).context("data must be hex")?;
         if data.is_empty() || data.len() > 1024 * 1024 {
             bail!("data length must be 1..=1048576");
@@ -132,7 +145,7 @@ impl DebugSession {
         let node_id = self.ir.record_memory_op_with_meta(
             addr,
             data.len(),
-            "write_memory",
+            tool,
             process_id.as_deref(),
             &crate::ir::MemoryOpIrMeta {
                 op_id,

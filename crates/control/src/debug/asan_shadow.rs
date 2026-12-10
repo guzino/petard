@@ -204,6 +204,9 @@ impl DebugSession {
         if let Some(note) = note {
             info["tail_note"] = note.into();
         }
+        if let Some(w) = shadow::unpoison_warning(&old, &new) {
+            info["warning"] = w.into();
+        }
         Ok((at, hex::encode(&new), old, info))
     }
 }

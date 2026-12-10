@@ -133,18 +133,19 @@ With `memory_profile: "strict"`, a detected ASan binary does not get strict's gl
 ASan's shadow memory answers "is this pointer still valid, and if not, why" at any stop. Both tools take `addr` in any address form. On x86-64 Linux the shadow byte of `addr` is at `(addr >> 3) + offset`, and each shadow byte describes an 8-byte granule. The offset is read from the target's `__asan_shadow_memory_dynamic_address`; when that is missing or not set yet, the default `0x7fff8000` is used. `shadow_offset_source` says which one applied. Both tools are refused on a target that has no ASan runtime (no `__asan_init` in a loaded module), and for addresses outside ASan's application memory (the shadow itself and the shadow gap).
 
 `asan_shadow {addr, len = 8}` (up to 64 KiB) returns:
-- `addressable`: whether every byte in the range is addressable;
+- `addressable`: whether every byte in the range is addressable according to the shadow. This describes the shadow only and does not mean the address is mapped;
 - `first_bad`: the first byte that is not;
-- `reason`: that byte's shadow byte, named, such as `freed heap (fd)`, `heap left redzone (fa)`, `partial: first 5 of 8 bytes addressable (05)` or `user poisoned (f7)`, with the full ASan legend;
+- `reason`: that byte's shadow byte, named, such as `freed heap (fd)`, `heap redzone (fa)` (ASan marks both sides of a heap chunk with `fa`), `partial: first 5 of 8 bytes addressable (05)` or `user poisoned (f7)`, with the full ASan legend;
 - `region {start, end, class}`: the run of granules around it that have the same shadow byte, looked for up to 4 KiB each side (`capped: true` when the run reaches that limit);
 - `map`: up to 3 lines of 8 shadow bytes (64 application bytes per line), with the granule of interest in brackets.
 
 `asan_poison {addr, len, unpoison = false}` writes the shadow the same way ASan's `__asan_poison_memory_region` / `__asan_unpoison_memory_region` would. The next access by the target then stops `continue` with `kind: "sanitizer"`, `type: "use-after-poison"`.
 - `addr` must be 8-byte aligned. An unaligned `addr` is refused, and the error names the two aligned ranges to use instead.
 - Whole granules become `f7` when poisoning and `00` when unpoisoning.
-- A last partial granule (`len % 8` bytes) is poisoned only when none of its later bytes is addressable now. Otherwise it is left as it is, because shadow cannot mark the start of a granule bad while its end stays good; `tail_note` says so. Unpoisoning makes its first `len % 8` bytes addressable.
-- The shadow write is a memory write and is gated and recorded like `write_memory`. It is refused at the exit stop, recorded in the memory ledger as tool `asan_poison` with its before and after bytes, recorded as an IR `Patch` node, and counted as review evidence.
-- The result has the shadow write's `addr` and `len`, plus `shadow_addr_hex`, `granules`, `shadow_before` and `shadow_after`.
+- A last partial granule (`len % 8` bytes) is poisoned only when none of its later bytes is addressable now. Otherwise it is left as it is, because shadow cannot mark the start of a granule bad while its end stays good; `tail_note` says so. Unpoisoning makes at least its first `len % 8` bytes addressable, and leaves a fully addressable granule (`00`) unchanged, as `__asan_unpoison_memory_region` does.
+- Unpoisoning over ASan's own markings (freed heap `fd`, heap redzones `fa` / `fb`, stack redzones `f1`-`f3`, `f5`, `f8`, global redzone `f9`) returns a `warning` that names them: ASan no longer detects bad accesses there.
+- The shadow write is a memory write and is gated and recorded like `write_memory`. It is refused at the exit stop, recorded in the memory ledger as tool `asan_poison` with its before and after bytes, recorded as an IR `Patch` node named `asan_poison@0x...`, and counted as review evidence.
+- The result has the shadow write's `addr` and `len`, plus `shadow_addr_hex`, `granules`, `shadow_before`, `shadow_after`, `tail_note` and `warning`.
 
 When ASan finds a bad access, `continue` stops in the report function before the report prints, with the process alive (`read_memory` on the freed or overflowed address works), as `kind = "sanitizer"`:
 
