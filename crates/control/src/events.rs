@@ -496,8 +496,8 @@ pub fn now_ms() -> u64 {
 /// Pressed / released language for the op timeline.
 pub fn press_on_start(tool: &str) -> Option<&'static str> {
     match tool {
-        "set_breakpoint" | "stop" | "attach" | "launch" | "write_memory" | "step" | "step_over"
-        | "step_out" | "run_to" => Some("pressed"),
+        "set_breakpoint" | "stop" | "attach" | "launch" | "write_memory" | "asan_poison"
+        | "step" | "step_over" | "step_out" | "run_to" => Some("pressed"),
         "remove_breakpoint" | "continue" | "detach" | "reset" => Some("released"),
         _ => None,
     }
@@ -508,9 +508,8 @@ pub fn press_on_end(tool: &str, ok: bool) -> Option<&'static str> {
         return None;
     }
     match tool {
-        "write_memory" | "step" | "step_over" | "step_out" | "run_to" | "evaluate" | "continue" => {
-            Some("released")
-        }
+        "write_memory" | "asan_poison" | "step" | "step_over" | "step_out" | "run_to"
+        | "evaluate" | "continue" => Some("released"),
         "set_breakpoint" | "stop" | "attach" | "launch" => Some("pressed"),
         "remove_breakpoint" | "detach" | "reset" => Some("released"),
         _ => None,
@@ -586,7 +585,7 @@ pub fn summarize_args(tool: &str, args: &Value) -> String {
             "id={}",
             args.get("id").and_then(|v| v.as_u64()).unwrap_or(0)
         ),
-        "read_memory" => format!("addr={}", addr_arg(args)),
+        "read_memory" | "asan_shadow" | "asan_poison" => format!("addr={}", addr_arg(args)),
         "sandbox_audit" => match args.get("enabled").and_then(|v| v.as_bool()) {
             Some(on) => format!("enabled={on}"),
             None => "read".into(),

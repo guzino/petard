@@ -550,6 +550,8 @@ pub fn is_debugger_tool(name: &str) -> bool {
             | "list_breakpoints"
             | "read_memory"
             | "write_memory"
+            | "asan_shadow"
+            | "asan_poison"
             | "dirty_pages"
             | "get_regs"
             | "set_regs"

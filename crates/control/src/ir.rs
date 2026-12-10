@@ -809,7 +809,7 @@ impl IrGraph {
         if meta.truncated {
             props.insert("truncated".into(), json!(true));
         }
-        let kind = if op == "write_memory" {
+        let kind = if is_write_op(op) {
             NodeKind::Patch
         } else {
             NodeKind::AddressRange
@@ -822,7 +822,7 @@ impl IrGraph {
             Provenance::agent(op),
         );
         if let Some(pid) = process_id {
-            let edge_kind = if op == "write_memory" {
+            let edge_kind = if is_write_op(op) {
                 EdgeKind::Patches
             } else {
                 EdgeKind::MapsTo
@@ -1860,6 +1860,11 @@ impl IrGraph {
             })
             .collect()
     }
+}
+
+/// Memory ops that change the target: recorded as a `Patch` node with a `Patches` edge.
+fn is_write_op(op: &str) -> bool {
+    matches!(op, "write_memory" | "asan_poison")
 }
 
 fn node_ui_class(kind: NodeKind) -> &'static str {

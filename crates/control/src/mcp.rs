@@ -274,6 +274,8 @@ pub fn is_debugger_tool(name: &str) -> bool {
             | "list_breakpoints"
             | "read_memory"
             | "write_memory"
+            | "asan_shadow"
+            | "asan_poison"
             | "pin_memory"
             | "unpin_memory"
             | "list_pins"
@@ -524,7 +526,7 @@ pub fn tool_schemas() -> Value {
                     "env": { "type": "object", "additionalProperties": { "type": "string" }, "default": {} },
                     "cwd": { "type": "string", "description": "Working directory; relative to the project root. Default: the project root" },
                     "aslr": { "type": "boolean", "default": false, "description": "Randomize the stack, heap, mmap and PIE base. Default false: launched with ADDR_NO_RANDOMIZE, so addresses from an earlier run still apply" },
-                    "memory_profile": { "description": "Allocator and environment profile, a name or an array of names to combine (#506). strict: glibc malloc fills freed memory with 0xa5, tcache off, heap checks (GLIBC_TUNABLES glibc.malloc.perturb=165, tcache_count=0, check=3; LD_PRELOAD libc_malloc_debug.so.0 when the image has it; MALLOC_PERTURB_=165). deterministic: LC_ALL=C and TZ=UTC, ASLR off (refused with aslr: true; the launch fails when ASLR cannot be turned off). Merged with env and the inherited environment: a value from either wins on conflicts, an empty one too (nothing is added to an empty GLIBC_TUNABLES or LD_PRELOAD), and a set MALLOC_PERTURB_ keeps the perturb tunable out. The result echoes profile {name, env_applied, aslr}, also kept on the IR process node. asan comes with #499", "oneOf": [ { "type": "string", "enum": ["default", "strict", "deterministic"] }, { "type": "array", "items": { "type": "string", "enum": ["default", "strict", "deterministic"] } } ], "default": "default" },
+                    "memory_profile": { "description": "Allocator and environment profile, a name or an array of names to combine (#506). strict: glibc malloc fills freed memory with 0xa5, tcache off, heap checks (GLIBC_TUNABLES glibc.malloc.perturb=165, tcache_count=0, check=3; LD_PRELOAD libc_malloc_debug.so.0 when the image has it; MALLOC_PERTURB_=165). deterministic: LC_ALL=C and TZ=UTC, ASLR off (refused with aslr: true; the launch fails when ASLR cannot be turned off). Merged with env and the inherited environment: a value from either wins on conflicts, an empty one too (nothing is added to an empty GLIBC_TUNABLES or LD_PRELOAD), and a set MALLOC_PERTURB_ keeps the perturb tunable out. asan (AddressSanitizer builds only; refused for any other binary): ASAN_OPTIONS detect_leaks=0:abort_on_error=1:halt_on_error=1 and LSAN_OPTIONS detect_leaks=0, each key only when env or the inherited value does not set it (the options launch sets for a detected ASan build anyway, applied with sanitizer=off too), echoed in env_applied. With asan or a detected ASan build, strict leaves its glibc malloc settings out (skipped). The result echoes profile {name, env_applied, aslr, skipped?, note?}, also kept on the IR process node.", "oneOf": [ { "type": "string", "enum": ["default", "strict", "deterministic", "asan"] }, { "type": "array", "items": { "type": "string", "enum": ["default", "strict", "deterministic", "asan"] } } ], "default": "default" },
                     "stop_at_exit": { "type": "string", "enum": ["process", "threads", "never"], "default": "process", "description": "Stop at the process exit (kind=exiting, after atexit handlers ran; cannot be cancelled), also at each thread exit (threads: kind=thread_exiting), or never" },
                     "sanitizer": { "type": "string", "enum": ["auto", "off"], "default": "auto", "description": "auto: detect AddressSanitizer and stop at the bad access of its report (kind=sanitizer). off: no abort_on_error/halt_on_error defaults, no run to the entry point, no internal breakpoint (detect_leaks=0 is still set)" },
                     "breakpoints": { "type": "string", "enum": ["keep", "none"], "default": "keep", "description": "keep: plant the breakpoint specs kept for this binary (set by symbol, symbol+off, module!symbol or file:line, and syscall catchpoints) in earlier runs, with their kind, condition, action and capture, through set_breakpoint's own checks; the result lists each under breakpoints [{plan_id, spec, kind, status: planted|unresolved|refused|failed, id, addr_hex, location, runs, hits_total, error}]. unresolved: the spec does not resolve now (a shared library is not mapped yet at the exec stop); refused: a memory guard refused the int3. none: plant nothing and keep the specs for the next launch" },
@@ -702,6 +704,31 @@ pub fn tool_schemas() -> Value {
                     "value": { "type": ["integer", "number", "string", "boolean"], "description": "With field: the new value (integer, \"0x..\", \"-3\", or a float for float fields)" }
                 },
                 "required": ["addr"]
+            }
+        },
+        {
+            "name": "asan_shadow",
+            "description": "AddressSanitizer targets only (#500): read ASan's shadow memory for [addr, addr+len) of a stopped target and say whether every byte is addressable, and if not, why. Shadow address (addr >> 3) + offset; the offset is read from __asan_shadow_memory_dynamic_address, else the x86-64 default 0x7fff8000. Returns addressable (from the shadow only: it does not mean the address is mapped), first_bad (\"0x...\", the first unaddressable byte), reason (its granule's shadow byte named: addressable (00), partial: first N of 8 bytes addressable (0N), heap redzone (fa, ASan marks both sides of a chunk with it), heap right redzone (fb), freed heap (fd), stack left/mid/right redzone (f1/f2/f3), stack after return (f5), stack use after scope (f8), global redzone (f9), global init order (f6), user poisoned (f7), container overflow (fc), array cookie (ac), intra-object redzone (bb), left/right alloca redzone (ca/cb), ASan internal (fe), unknown poison), region {start, end, class, capped?} (the run of granules with that same shadow byte around first_bad, else around addr; a partially addressable granule is a run of one), map (up to 3 lines of 8 shadow bytes, 64 application bytes each, the granule of interest in brackets), shadow_addr_hex, shadow_offset_hex and shadow_offset_source. Refused on a target without the ASan runtime, and for addresses outside ASan's application memory (the shadow and the shadow gap).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "addr": { "type": ["integer", "string"], "description": "Address: integer, \"0x..\" hex, symbol, symbol+off, module!symbol, file:line, or a register expression ($rip, $rsp+0x20, *(u64)$rsp)" },
+                    "len": { "type": "integer", "minimum": 1, "maximum": 65536, "default": 8, "description": "Bytes from addr to check" }
+                },
+                "required": ["addr"]
+            }
+        },
+        {
+            "name": "asan_poison",
+            "description": "AddressSanitizer targets only (#500): poison (or with unpoison: true, unpoison) [addr, addr+len) in ASan's shadow, as __asan_poison_memory_region / __asan_unpoison_memory_region would, so the target's next access to it stops continue with kind=sanitizer, type use-after-poison. addr must be 8-byte aligned (ASan poisons whole granules; an unaligned addr is refused with the aligned ranges to use instead). Whole granules become f7 (00 to unpoison); a last partial granule is poisoned only when none of its bytes past the range is addressable (else it is left, tail_note says why); unpoisoning widens a partially addressable or poisoned last granule to at least its first len % 8 bytes and leaves a fully addressable one (00) as it is. Unpoisoning over ASan's own markings (freed heap fd, heap redzones fa/fb, stack redzones f1/f2/f3, stack after return f5, use after scope f8, global redzone f9) returns a warning naming them: ASan no longer detects bad accesses there. The shadow write is a memory write like write_memory: recorded in the memory ledger (tool asan_poison, before and after bytes) and as an IR Patch node, refused at the exit stop. Returns ok, the shadow write's addr and len, addr_hex, len, unpoison, shadow_addr_hex, granules, shadow_before, shadow_after, tail_note and warning. Refused on a target without the ASan runtime and for addresses outside ASan's application memory.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "addr": { "type": ["integer", "string"], "description": "Address: integer, \"0x..\" hex, symbol, symbol+off, module!symbol, file:line, or a register expression ($rip, $rsp+0x20, *(u64)$rsp)" },
+                    "len": { "type": "integer", "minimum": 1, "maximum": 1048576, "description": "Bytes from addr" },
+                    "unpoison": { "type": "boolean", "default": false, "description": "Make the range addressable again instead" }
+                },
+                "required": ["addr", "len"]
             }
         },
         {
@@ -2037,6 +2064,66 @@ pub(crate) async fn call_tool_with_meta(
                 let mut val = val;
                 if let Some(note) = field_note {
                     val["field"] = note;
+                }
+                Ok(val)
+            }
+            "asan_shadow" => {
+                let addr = app.session.resolve_addr(args.get("addr").unwrap_or(&Value::Null))?;
+                let len = match args.get("len") {
+                    None | Some(Value::Null) => 8,
+                    Some(v) => v
+                        .as_u64()
+                        .ok_or_else(|| anyhow::anyhow!("len must be a positive integer, got {v}"))?,
+                };
+                app.session.asan_shadow(addr, len)
+            }
+            "asan_poison" => {
+                let addr = app.session.resolve_addr(args.get("addr").unwrap_or(&Value::Null))?;
+                let len = args
+                    .get("len")
+                    .and_then(|v| v.as_u64())
+                    .ok_or_else(|| anyhow::anyhow!("len required: a positive integer"))?;
+                let unpoison = match args.get("unpoison") {
+                    None | Some(Value::Null) => false,
+                    Some(Value::Bool(b)) => *b,
+                    Some(v) => anyhow::bail!("unpoison must be a boolean, got {v}"),
+                };
+                let (at, data, before, info) = app.session.plan_asan_poison(addr, len, unpoison)?;
+                // The shadow bytes are target memory: written and recorded as write_memory
+                // writes are (ledger op, IR Patch node).
+                let (val, after_bytes, ir_node_id) = app.session.write_memory_as(
+                    "asan_poison",
+                    at,
+                    &data,
+                    Some(&op_id),
+                    Some(&before),
+                )?;
+                if let Some(pid) = app.session.active_pid() {
+                    let mv = app.session.memory_view();
+                    let (epoch, write_seq) = mv.epoch_and_write_seq(pid);
+                    let region = mv.region_label_at(pid, at);
+                    let rec = mv.ledger().record(RecordOpInput {
+                        op_id: &op_id,
+                        kind: MemOpKind::Write,
+                        tool: "asan_poison",
+                        meta: &meta,
+                        pid,
+                        epoch,
+                        write_seq,
+                        addr: at,
+                        len: after_bytes.len(),
+                        region,
+                        read_bytes: None,
+                        before_bytes: Some(&before),
+                        after_bytes: Some(&after_bytes),
+                        ir_node_id: &ir_node_id,
+                        t_ms: now_ms(),
+                    });
+                    pending_memory_op = Some(rec.ws_summary());
+                }
+                let mut val = val;
+                if let (Some(out), Value::Object(extra)) = (val.as_object_mut(), info) {
+                    out.extend(extra);
                 }
                 Ok(val)
             }
