@@ -521,8 +521,24 @@ pub struct InterruptGate {
 #[derive(Default)]
 struct GateInner {
     running: Option<i32>,
+    /// A `continue` executing on the tracer right now, with its pid and start (#468):
+    /// set and cleared by [`ContinueExecuting`]. Not `running`: a timeout whose SIGSTOP
+    /// went unanswered returns with the gate still armed, and the next call collects it.
+    executing: Option<(i32, Instant)>,
     pending: u32,
     stale: HashMap<i32, u32>,
+}
+
+/// A `continue` executing on the tracer (#468), from [`InterruptGate::continue_executing`]:
+/// cleared when dropped, however `cont` returns (a stop, a timeout, an error, a panic).
+pub(crate) struct ContinueExecuting {
+    gate: Arc<InterruptGate>,
+}
+
+impl Drop for ContinueExecuting {
+    fn drop(&mut self) {
+        self.gate.lock().executing = None;
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -568,9 +584,26 @@ impl InterruptGate {
         }
     }
 
+    /// The pid inside `PTRACE_CONT` (a `continue` in flight), if any. The server reads
+    /// [`Self::running`], which adds how long it has run.
     #[cfg(test)]
     pub fn running_pid(&self) -> Option<i32> {
         self.lock().running
+    }
+
+    /// The pid of the `continue` executing on the tracer right now and how long it has
+    /// run (#468): an MCP tool call made meanwhile fails with `target_running` instead
+    /// of queueing behind it.
+    pub fn running(&self) -> Option<(i32, Duration)> {
+        self.lock().executing.map(|(pid, t)| (pid, t.elapsed()))
+    }
+
+    /// Mark a `continue` on `pid` as executing until the guard drops, on every path out.
+    pub(crate) fn continue_executing(gate: &Arc<Self>, pid: i32) -> ContinueExecuting {
+        gate.lock().executing = Some((pid, Instant::now()));
+        ContinueExecuting {
+            gate: Arc::clone(gate),
+        }
     }
 
     fn enter(&self, pid: i32) {

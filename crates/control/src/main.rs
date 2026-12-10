@@ -39,10 +39,9 @@ mod trigger;
 
 use anyhow::Result;
 use clap::{Parser, ValueEnum};
-use mcp::{serve_stdio, serve_tcp, AppState};
+use mcp::{serve_stdio, serve_tcp, AppState, McpCtx};
 use std::path::PathBuf;
 use std::sync::Arc;
-use tokio::sync::Mutex;
 
 #[derive(Debug, Clone, ValueEnum)]
 enum Transport {
@@ -144,7 +143,8 @@ async fn main() -> Result<()> {
         secrets_removed = sealed,
         "secrets kept out of child environments"
     );
-    let state = Arc::new(Mutex::new(app));
+    let ctx = McpCtx::new(app);
+    let state = Arc::clone(&ctx.state);
     tracing::info!(
         workspace = %cli.workspace.display(),
         review = %cli.review.display(),
@@ -177,8 +177,8 @@ async fn main() -> Result<()> {
     // still running would have no reaper and no timeout left (#771).
     let _triggers = KillTriggersOnExit;
     match cli.transport {
-        Transport::Tcp => serve_tcp(&cli.bind, state).await?,
-        Transport::Stdio => serve_stdio(state).await?,
+        Transport::Tcp => serve_tcp(&cli.bind, ctx).await?,
+        Transport::Stdio => serve_stdio(ctx).await?,
     }
     Ok(())
 }
