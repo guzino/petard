@@ -373,6 +373,8 @@ Empty arguments. Returns language/runtime hints from the binary path, maps and l
 
 `evidence` maps each hint to what matched, e.g. `{"go": "symbols runtime.main and runtime.goexit", "lua": "symbol lua_newstate"}`.
 
+`modules` lists every mapped ELF, main binary first, as `{node_id, path, main, build_id, sha256, producer}` (`producer` is its first `DW_AT_producer`, `null` without DWARF); see [Binary identity](#binary-identity-453).
+
 `sanitizers` lists the sanitizer runtimes in the process: `["asan"]` when `__asan_init` is defined in a loaded module (see [Sanitizer builds](#sanitizer-builds-499)), else `[]`.
 
 `perf_map` is `{path, entries, bytes, truncated, reading}` (`reading`: a large map is still being parsed in the background) when the target has a perf map (see [lookup_symbol](#lookup_symbol)), else `null`; each `jit_regions` row carries `perf_map_entries`, the entries starting in it. Without a perf map, executable anonymous regions add a note naming the switches that make each runtime write one.
@@ -638,7 +640,7 @@ A thread stopped in user space (spinning, on a breakpoint) has `orig_rax` = -1, 
 
 ## apply_constraint / record_test / record_trace / snapshot_sandbox
 
-Agent-authored constraints (`author = "agent"`) and evidence. `record_test` stamps the result with the current revision and tree hash, so Human Review can mark it stale on later revisions. Human constraints are added and retired over HTTP only, and `apply_constraint` refuses a key that names one: the agent cannot rewrite, re-author or reactivate a person's constraint.
+Agent-authored constraints (`author = "agent"`) and evidence. `record_test` stamps the result with the current revision and tree hash, so Human Review can mark it stale on later revisions. It also stamps the binary the test ran against (see [Binary identity](#binary-identity-453)), and the result's `binary` repeats the stamp. Human constraints are added and retired over HTTP only, and `apply_constraint` refuses a key that names one: the agent cannot rewrite, re-author or reactivate a person's constraint.
 
 `apply_constraint` also takes an optional `memory` block that guards an address range in a live target:
 
@@ -652,6 +654,31 @@ Agent-authored constraints (`author = "agent"`) and evidence. `record_test` stam
 | `region` | string | Optional label, such as a symbol or struct field |
 
 Memory guards are **advisory**: they are recorded in the IR, listed by `list_memory_guards` and shown to the human, but nothing enforces them yet (`write_memory` does not refuse writes into a `no_agent_write` range, and value rules are not checked at stops).
+
+### Binary identity (#453)
+
+Evidence is tied to the build it was gathered on, not only to the source tree.
+
+- **Module nodes.** Every ELF a target maps gets an IR `Module` node. The node is keyed by the file's GNU build-id (`module:<build-id>`), or by `module:sha256:<hex>` when the file was linked without `--build-id`. Two builds at one path are therefore two nodes, and a `Contains` edge goes from the process to each module it maps. The main binary's node has `main: true`.
+- **When modules are synced.** At `launch`, `attach` and exec, and at the first stop after the set of mapped files changes. A library loaded by `ld.so` or `dlopen` gets its node at the stop after it is mapped. The main binary is read through `/proc/<pid>/exe`, so a binary rebuilt in place after the launch is never mistaken for the one running. A library whose file was replaced since it was mapped (other inode) gets `identity_error` and no identity.
+- **Node props.**
+  - `path`.
+  - `build_id`: hex, from the `NT_GNU_BUILD_ID` note.
+  - `sha256`: of the file's bytes.
+  - `size` and `mtime_unix_ms`.
+  - `producers`: the distinct `DW_AT_producer` strings of the first compile units (at most 4), e.g. `GNU C17 12.2.0 -mtune=generic -march=x86-64 -g -O0`.
+  - `debug_source`: `inline` when the file has DWARF sections, `none` otherwise.
+  - `identity_notes`: why a field is missing, e.g. `no build-id note (linked without --build-id); sha256 identifies it`, `no DWARF (.debug_info absent: stripped or built without -g)`, `compressed DWARF (.zdebug_info): producer not read`, or `sha256 not computed: the file is over 1024 MiB; the build-id identifies it`.
+  - A stripped or build-id-less binary still launches normally; only the missing fields are absent.
+- **Cost.** Every read is bounded. The sha256 streams the file through one 64 KiB buffer, and files over 1 GiB are not hashed. The build-id comes from the note sections (or note segments when there are no section headers). Producers come from at most a 64 KiB prefix of each of the first 16 compile units and a bounded read of their abbreviations and strings. No file is read into memory whole. Identities are cached by `(dev, inode, mtime, size)`, so a library shared by many targets is hashed once per change. A stop whose mapped file set is unchanged does no identity work.
+- **Evidence.**
+  - `record_test` and `record_trace` stamp `binary_path`, `binary_build_id` and `binary_sha256` of the live process's main module (else the last one synced).
+  - A `read_memory` or `write_memory` node gets a `MapsTo` edge to the module that holds its address.
+  - `runtime_info` returns `modules: [{node_id, path, main, build_id, sha256, producer}]`, main binary first.
+- **A rebuilt binary.** When `launch` or `attach` sees a main binary whose path was last seen as another build, the result carries `binary_changed: {path, old, new, stale_evidence, note}` and the same `note`. For example: `binary changed since 3 recorded tests and traces (build-id 3f2a1b2c.. -> 9c01d4e5..): /work/app`. Here `old` and `new` are `{path, build_id, sha256}`, and `stale_evidence` counts tests and traces stamped with another build. "Current" means the build of that path synced last, so launching the old build again makes its evidence current again.
+- **Review.**
+  - In `GET /api/review`, each test has `binary` (its stamp) and `binary_stale: true` when its binary was rebuilt since. A binary-stale test counts as stale in the verification badge, e.g. `1 test ran on an older build of the binary (rebuilt since)`, and a failure on an older build does not block `project`.
+  - The view lists `binaries`: the binaries its evidence came from. For a stored revision, this is what `project` recorded when it froze it (the current tests' stamps, the cited nodes' stamps and modules, and the live binary when there is live proof). For the working tree, it is the current tests' stamps. Each entry is `{path, build_id, sha256, current, changed}`, where `current` is that path's identity now. `binary_changed: true` says one was rebuilt, and the etag changes with it.
 
 ## list_snapshots / restore_snapshot
 

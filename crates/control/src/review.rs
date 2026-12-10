@@ -13,7 +13,7 @@
 use crate::beneath;
 use crate::diff_engine::{self, DiffFile, DiffLine, DiffStats, PatchPiece};
 use crate::git_base::BaseFile;
-use crate::ir::{IrGraph, MemoryConstraintSpec, NodeKind};
+use crate::ir::{BinaryStamp, EdgeKind, IrGraph, MemoryConstraintSpec, NodeKind};
 use crate::memory::{MemOpRecord, MemoryLedger};
 use crate::snapshot::SnapshotMeta;
 use serde::{Deserialize, Serialize};
@@ -217,6 +217,25 @@ pub struct TestResultItem {
     pub tree_hash: String,
     pub stale: bool,
     pub detail: Option<String>,
+    /// The binary the test ran against (#453).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub binary: Option<BinaryStamp>,
+    /// It ran on another build of that binary than the current one: rebuilt since.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub binary_stale: bool,
+}
+
+/// A binary the evidence came from, with the current identity of its path (#453).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BinaryRef {
+    #[serde(flatten)]
+    pub recorded: BinaryStamp,
+    /// The identity of the build at that path the debugger saw last.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub current: Option<BinaryStamp>,
+    /// `current` is another build than `recorded`: the binary was rebuilt.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub changed: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -324,6 +343,14 @@ pub struct ProjectionView {
     pub files: Vec<DiffFile>,
     pub ir_diff_summary: IrDiffSummary,
     pub tests: Vec<TestResultItem>,
+    /// The binaries the evidence came from (#453): a stored revision's, recorded when it
+    /// was frozen, or the working tree's current tests'; each with its path's current
+    /// identity.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub binaries: Vec<BinaryRef>,
+    /// A binary in `binaries` was rebuilt since: its evidence ran on another build.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub binary_changed: bool,
     pub snapshots: Vec<SnapshotMeta>,
     pub constraints: Vec<ConstraintItem>,
     pub history: Vec<RevisionBrief>,
@@ -498,6 +525,9 @@ struct RevisionRecord {
     memory_ops: Vec<MemOpRecord>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     resolution: Option<Resolution>,
+    /// The binaries its evidence came from, when it was frozen (#453).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    binaries: Vec<BinaryStamp>,
     /// See `RevisionBrief::tree_sha256`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     tree_sha256: Option<String>,
@@ -1166,12 +1196,20 @@ impl ReviewStore {
             evidence_ops,
             memory_ops: persisted_mem_ops,
             resolution: None,
+            binaries: Vec::new(),
             tree_sha256: None,
             ir_version: ir.version,
             ir_nodes: ir_node_map(ir),
             stats: DiffStats::default(),
         };
         apply_propose_args(&mut rec, args);
+        rec.binaries = evidence_binaries(
+            ir,
+            &session.state.project_id,
+            &rec.tree_hash,
+            &rec.evidence_node_ids,
+            session.state.baseline_at_ms,
+        );
         // The stats, DIFF.patch and the fingerprint the person will sign are all read
         // back from the frozen tree itself, never from the root again.
         session.revs.insert(n, rec.clone());
@@ -1307,7 +1345,29 @@ impl ReviewStore {
         let tree_sha256 = computed
             .filter(|_| !tree_tampered && !git_unavailable)
             .unwrap_or_default();
-        let current_etag = view_etag(revision, status, &tree_hash, &tree_sha256, tree_tampered);
+        let recorded = match record {
+            Some(r) => r.binaries.clone(),
+            None => evidence_binaries(
+                ir,
+                &session.state.project_id,
+                &tree_hash,
+                &[],
+                session.state.baseline_at_ms,
+            ),
+        };
+        let binaries = binary_refs(ir, recorded);
+        let binary_changed = binaries.iter().any(|b| b.changed);
+        let mut current_etag = view_etag(revision, status, &tree_hash, &tree_sha256, tree_tampered);
+        if binary_changed {
+            // A rebuild changes what the view says about its evidence.
+            current_etag.push_str(":binary-changed");
+            for b in binaries.iter().filter(|b| b.changed) {
+                if let Some(c) = &b.current {
+                    current_etag.push(':');
+                    current_etag.push_str(&c.short());
+                }
+            }
+        }
         if if_none_match == Some(current_etag.as_str()) {
             return Ok(None);
         }
@@ -1426,6 +1486,8 @@ impl ReviewStore {
             files,
             ir_diff_summary: ir_diff_summary(base_ir, &target_ir),
             tests,
+            binaries,
+            binary_changed,
             snapshots: snapshots(),
             constraints: constraint_items(ir, Some(project_id)),
             history,
@@ -3245,7 +3307,10 @@ pub fn test_items(
         .filter(|n| n.kind == NodeKind::Test && matches_project(&n.props, active_project))
         .map(|n| {
             let stamped = prop_str(&n.props, "tree_hash").unwrap_or_default();
+            let binary = BinaryStamp::of_props(&n.props);
             TestResultItem {
+                binary_stale: binary.as_ref().is_some_and(|b| ir.binary_stale(b)),
+                binary,
                 id: n.id.clone(),
                 name: prop_str(&n.props, "name").unwrap_or_else(|| n.label.clone()),
                 result: prop_str(&n.props, "result").unwrap_or_default(),
@@ -3258,8 +3323,8 @@ pub fn test_items(
         })
         .collect();
     items.sort_by(|a, b| {
-        a.stale
-            .cmp(&b.stale)
+        (a.stale || a.binary_stale)
+            .cmp(&(b.stale || b.binary_stale))
             .then_with(|| b.rev.cmp(&a.rev))
             .then_with(|| a.id.cmp(&b.id))
     });
@@ -3291,8 +3356,75 @@ fn is_fail(result: &str) -> bool {
 fn current_failing_tests(ir: &IrGraph, project_id: &str, tree_hash: &str) -> Vec<String> {
     test_items(ir, Some(project_id), tree_hash)
         .into_iter()
-        .filter(|t| !t.stale && is_fail(&t.result))
+        .filter(|t| !t.stale && !t.binary_stale && is_fail(&t.result))
         .map(|t| t.id)
+        .collect()
+}
+
+/// The binaries evidence came from (#453): those stamped on this project's tests of tree
+/// `tree_hash`, on the cited nodes (stamped, or linked to their module), and, when there
+/// is live proof since `since_ms`, the binary it was made on. Distinct.
+fn evidence_binaries(
+    ir: &IrGraph,
+    project_id: &str,
+    tree_hash: &str,
+    cited: &[String],
+    since_ms: u64,
+) -> Vec<BinaryStamp> {
+    let mut out: Vec<BinaryStamp> = Vec::new();
+    let mut add = |b: BinaryStamp| {
+        if !out.contains(&b) {
+            out.push(b);
+        }
+    };
+    for t in test_items(ir, Some(project_id), tree_hash) {
+        if let (false, Some(b)) = (t.stale, t.binary) {
+            add(b);
+        }
+    }
+    for id in cited.iter().flat_map(|id| ir.resolve_evidence_id(id)) {
+        let Some(n) = ir.nodes.get(&id) else {
+            continue;
+        };
+        if let Some(b) = BinaryStamp::of_props(&n.props) {
+            add(b);
+        }
+        let modules = ir
+            .edges
+            .values()
+            .filter(|e| e.kind == EdgeKind::MapsTo && e.from == id)
+            .filter_map(|e| ir.nodes.get(&e.to))
+            .filter(|m| m.kind == NodeKind::Module);
+        for m in modules {
+            if let Some(path) = m.props.get("path").and_then(Value::as_str) {
+                add(BinaryStamp {
+                    path: path.to_string(),
+                    build_id: prop_str(&m.props, "build_id"),
+                    sha256: prop_str(&m.props, "sha256"),
+                });
+            }
+        }
+    }
+    if has_live_proof(ir, since_ms) {
+        if let Some(b) = ir.binary_stamp() {
+            add(b);
+        }
+    }
+    out
+}
+
+/// Each recorded binary with its path's current identity.
+fn binary_refs(ir: &IrGraph, recorded: Vec<BinaryStamp>) -> Vec<BinaryRef> {
+    recorded
+        .into_iter()
+        .map(|b| {
+            let current = ir.current_binary_stamp(&b.path);
+            BinaryRef {
+                changed: current.as_ref().is_some_and(|c| c.differs_from(&b)),
+                current,
+                recorded: b,
+            }
+        })
         .collect()
 }
 
@@ -3310,14 +3442,30 @@ pub fn verification(
     live_proof: bool,
     rev: u32,
 ) -> (VerificationBadge, String) {
-    let current: Vec<_> = tests.iter().filter(|t| !t.stale).collect();
+    let current: Vec<_> = tests
+        .iter()
+        .filter(|t| !t.stale && !t.binary_stale)
+        .collect();
     let stale = tests.len() - current.len();
     let failing = current.iter().filter(|t| is_fail(&t.result)).count();
     let passing = current.iter().filter(|t| is_pass(&t.result)).count();
-    let stale_note = if stale > 0 {
-        format!(" ({} stale)", plural(stale, "older test"))
-    } else {
+    // Ran on the current tree, but on a build of the binary rebuilt since (#453).
+    let older_binary = tests.iter().filter(|t| !t.stale && t.binary_stale).count();
+    let older_tree = stale - older_binary;
+    let mut stale_parts = Vec::new();
+    if older_tree > 0 {
+        stale_parts.push(format!("{} stale", plural(older_tree, "older test")));
+    }
+    if older_binary > 0 {
+        stale_parts.push(format!(
+            "{} on an older binary",
+            plural(older_binary, "test")
+        ));
+    }
+    let stale_note = if stale_parts.is_empty() {
         String::new()
+    } else {
+        format!(" ({})", stale_parts.join("; "))
     };
     if failing > 0 {
         let basis = format!(
@@ -3340,6 +3488,15 @@ pub fn verification(
         return (
             VerificationBadge::Verified,
             format!("{}{stale_note}", parts.join(" + ")),
+        );
+    }
+    if older_tree == 0 && older_binary > 0 {
+        return (
+            VerificationBadge::Stale,
+            format!(
+                "{} ran on an older build of the binary (rebuilt since)",
+                plural(older_binary, "test")
+            ),
         );
     }
     if stale > 0 {
@@ -3587,6 +3744,8 @@ fn empty_view(ir: &IrGraph, snapshots: Vec<SnapshotMeta>, scope: DiffScope) -> P
             ..IrDiffSummary::default()
         },
         tests: Vec::new(),
+        binaries: Vec::new(),
+        binary_changed: false,
         snapshots,
         constraints: constraint_items(ir, None),
         history: Vec::new(),
@@ -4583,6 +4742,8 @@ mod tests {
             tree_hash: "x".into(),
             stale,
             detail: None,
+            binary: None,
+            binary_stale: false,
         };
         assert_eq!(verification(&[], false, 0).0, VerificationBadge::Unverified);
         assert_eq!(verification(&[], true, 1).1, "Live proof");

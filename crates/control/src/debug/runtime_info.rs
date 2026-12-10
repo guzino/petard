@@ -94,6 +94,13 @@ impl DebugSession {
         if let Some(v) = go_version {
             out["go_version"] = v.into();
         }
+        // Every mapped ELF with its build-id, sha256 and first DWARF producer (#453).
+        let _ = self.sync_modules_now(pid.as_raw());
+        out["modules"] = process_id
+            .as_deref()
+            .map(|p| self.ir.modules_of(p))
+            .unwrap_or_default()
+            .into();
         Ok(out)
     }
 

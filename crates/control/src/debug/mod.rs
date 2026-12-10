@@ -31,6 +31,7 @@
 //! - `threads_info`: thread listing and per-thread syscall state.
 //! - `proc_events`: target output and fork/vfork/exec/clone events.
 //! - `ir_sync`: Semantic IR and memory-view sync.
+//! - `modules`: build-id, sha256 and producer of every mapped ELF on IR Module nodes.
 //! - `tests`: the session's unit tests; smaller test modules sit next to the
 //!   code they test. Tool-level tests live in `crate::debug_tools_tests`.
 
@@ -77,6 +78,7 @@ mod leftover;
 mod maps_query;
 mod mem_regs;
 mod memory_profile;
+mod modules;
 mod proc_events;
 mod resume;
 mod runtime_info;
@@ -705,6 +707,10 @@ pub struct DebugSession {
     /// Fork/vfork/exec/clone events per target pid, drained into the next stop result.
     /// Kept outside `TargetSlot` so the exit stop still carries them.
     proc_events: HashMap<i32, ProcEvents>,
+    /// Build-id, sha256 and producers of mapped ELFs, by file stat (#453).
+    binary_ids: crate::binary_id::IdentityCache,
+    /// Per target: a hash of the mapped file set the IR modules were last synced from.
+    module_sigs: HashMap<i32, u64>,
     /// When the wait loops next look for traced threads missing from the task table
     /// (`adopt_unannounced_if_due`).
     unannounced_scan_due: Instant,
@@ -738,6 +744,8 @@ impl DebugSession {
             parked_hit_logs: HashMap::new(),
             last_stop_at: (0, false),
             proc_events: HashMap::new(),
+            binary_ids: Default::default(),
+            module_sigs: HashMap::new(),
             unannounced_scan_due: Instant::now(),
             watch_resumed: false,
             trigger_armed: None,
