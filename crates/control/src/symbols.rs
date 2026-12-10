@@ -5686,6 +5686,9 @@ template <> struct Gi<(unsigned __int128)1 << 100> { char b[300]; int x; };
 Gi<(__int128)1 << 100> gh1; Box<Gi<(__int128)1 << 100>> bgh1;
 Gi<(unsigned __int128)1 << 100> gh2; Box<Gi<(unsigned __int128)1 << 100>> bgh2;
 Box<Box<Gi<(__int128)1 << 100>>> bgh3;
+template <> struct Gi<(__int128)((unsigned __int128)1 << 127)> { char b[400]; int x; };
+Gi<(__int128)((unsigned __int128)1 << 127)> gm1; Box<Gi<(__int128)((unsigned __int128)1 << 127)>> bgm1;
+Box<Box<Gi<(__int128)((unsigned __int128)1 << 127)>>> bgm2;
 int main() { return 0; }
 ";
         // (request, size; 0 when no class is so named).
@@ -5705,6 +5708,15 @@ int main() { return 0; }
             ("Box<Gi<(unsigned __int128)1267650600228229401496703205376>>", 304),
             ("Box<Box<Gi<(__int128)0x10000000000000000000000000>>>", 204),
             ("Box<Box<Gi<1267650600228229401496703205376>>>", 204),
+            // `__int128`'s least value, whose magnitude is past `__int128`.
+            ("Gi<(__int128)-170141183460469231731687303715884105728>", 404),
+            ("Gi<(__int128)-0x80000000000000000000000000000000>", 404),
+            ("Box<Gi<(__int128)-170141183460469231731687303715884105728>>", 404),
+            ("Box<Gi<(__int128)-02000000000000000000000000000000000000000000>>", 404),
+            (
+                "Box<Box<Gi<(__int128)-170141183460469231731687303715884105728>>>",
+                404,
+            ),
             ("Box<Gw<L'a'>>", 604),
             ("Box<Gw<(wchar_t)97>>", 604),
             ("Box<Gu<(unsigned)-1>>", 604),
@@ -6029,6 +6041,19 @@ int main() { return 0; }
         assert_eq!(lit("(char)97"), typed("char", 97));
         assert_eq!(lit("(wchar_t)97"), typed("wchar_t", 97));
         assert_eq!(lit("true"), typed("bool", 1));
+        // `__int128`'s least value, in each base; its magnitude alone is past it.
+        for least in [
+            "(__int128)-170141183460469231731687303715884105728".to_string(),
+            "(__int128)-0x80000000000000000000000000000000".to_string(),
+            "(__int128)-02000000000000000000000000000000000000000000".to_string(),
+            format!("(__int128)-0b1{}", "0".repeat(127)),
+        ] {
+            assert_eq!(lit(&least), typed("__int128", i128::MIN), "{least}");
+        }
+        assert_eq!(
+            lit("(__int128)170141183460469231731687303715884105728"),
+            None
+        );
         for other in ["int", "'97'", "(E)1", "E1", "&g", "x::y", "1.5", ""] {
             assert_eq!(lit(other), None, "{other}");
         }
@@ -10686,8 +10711,14 @@ fn literal_arg(raw: &str) -> Option<Literal> {
     if !digits.starts_with(|c: char| c.is_ascii_digit()) {
         return None;
     }
-    let value: i128 = integer_literal(digits)?.parse().ok()?;
-    let value = if negative { -value } else { value };
+    // The magnitude read whole, so that `-2^127` (`__int128`'s least value) is one.
+    let magnitude: u128 = integer_literal(digits)?.parse().ok()?;
+    let value = match (negative, i128::try_from(magnitude)) {
+        (false, Ok(v)) => v,
+        (true, Ok(v)) => -v,
+        (true, Err(_)) if magnitude == 1u128 << 127 => i128::MIN,
+        _ => return None,
+    };
     // An `unsigned __int128` past `__int128` is read by its spelling, not as a literal.
     if value < 0 && cast.as_deref() == Some("unsigned __int128") {
         return None;
