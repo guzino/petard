@@ -307,3 +307,126 @@ async fn step_over_step_out_and_run_to() {
         "{end}"
     );
 }
+
+/// SIGALRM's handler records the pc it interrupted; `main` then calls `touch` (which
+/// writes the global `guard`) three times and `finish`.
+const SYSCALL_FIXTURE: &str = r#"#define _GNU_SOURCE
+#include <signal.h>
+#include <ucontext.h>
+
+volatile long guard = 0x1122334455667788;
+volatile unsigned long interrupted;
+volatile int got;
+static void on_alrm(int s, siginfo_t *si, void *uc) {
+    (void)si;
+    interrupted = ((ucontext_t *)uc)->uc_mcontext.gregs[REG_RIP];
+    got = s;
+}
+__attribute__((noinline)) void touch(void) { guard = guard + 1; }
+__attribute__((noinline)) void finish(void) { got++; }
+
+int main(void) {
+    struct sigaction sa = {0};
+    sa.sa_sigaction = on_alrm;
+    sa.sa_flags = SA_SIGINFO;
+    sigaction(SIGALRM, &sa, 0);
+    raise(SIGALRM);
+    for (int i = 0; i < 3; i++) touch();
+    finish();
+    return got == SIGALRM + 1 ? 0 : 1;
+}
+"#;
+
+// #493: run_to into data (a global the program writes) is refused before anything
+// runs; the data stays the program's and the program ends normally.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn run_to_refuses_data() {
+    let _serial = crate::tracer::TEST_SERIAL.lock().await;
+    let (state, _root) = pthread_state("debug-493-data", "sysc", SYSCALL_FIXTURE).await;
+    let launched = tool(&state, "launch", json!({ "binary": "sysc" })).await;
+    let pid = launched["pid"].as_i64().unwrap();
+    let guard = symbol_addr(&state, "guard").await;
+    let before = raw_target_bytes(pid, guard, 8).unwrap();
+    let out = call_tool(
+        "run_to",
+        json!({ "addr": "guard", "timeout_ms": 3000 }),
+        &state,
+    )
+    .await;
+    let err = format!("{:#}", out.as_ref().map(|v| v.to_string()).unwrap_err());
+    assert!(err.contains("not in an executable mapping"), "{err}");
+    assert!(err.contains("nothing was resumed"), "{err}");
+    assert_eq!(
+        raw_target_bytes(pid, guard, 8).unwrap(),
+        before,
+        "guard changed"
+    );
+    let end = tool(&state, "continue", json!({ "timeout_ms": 10000 })).await;
+    assert!(
+        matches!(text(&reason(&end)["kind"]), "exiting" | "exited"),
+        "{end}"
+    );
+    assert_eq!(reason(&end)["exit_code"], 0, "{end}");
+}
+
+// #493: step_over on a system call steps it (rt_sigreturn lands at the interrupted pc
+// instead of running the program to its end); after run_to, step_out and step_over
+// nothing stray stops the program.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn step_over_steps_syscalls() {
+    let _serial = crate::tracer::TEST_SERIAL.lock().await;
+    let (state, _root) = pthread_state("debug-493-syscall", "sysc", SYSCALL_FIXTURE).await;
+    let launched = tool(&state, "launch", json!({ "binary": "sysc" })).await;
+    let pid = launched["pid"].as_i64().unwrap();
+
+    // Into the handler, then step to __restore_rt's `syscall` (rt_sigreturn).
+    tool(&state, "set_breakpoint", json!({ "addr": "on_alrm" })).await;
+    let mut stop = cont(&state).await;
+    for _ in 0..4 {
+        if reason(&stop)["kind"] == "breakpoint" {
+            break;
+        }
+        stop = cont(&state).await;
+    }
+    assert_eq!(reason(&stop)["kind"], "breakpoint", "{stop}");
+    let mut at_syscall = false;
+    for _ in 0..64 {
+        let here = tool(&state, "disassemble", json!({ "addr": "$rip", "count": 1 })).await;
+        if text(&here["instructions"][0]["text"]).starts_with("syscall") {
+            at_syscall = true;
+            break;
+        }
+        tool(&state, "step", json!({})).await;
+    }
+    assert!(at_syscall, "no syscall within 64 steps of the handler");
+    let interrupted = u64::from_le_bytes(
+        raw_target_bytes(pid, symbol_addr(&state, "interrupted").await, 8)
+            .unwrap()
+            .try_into()
+            .unwrap(),
+    );
+    let out = tool(&state, "step_over", json!({})).await;
+    assert_eq!(reason(&out)["kind"], "step", "one step, not a run: {out}");
+    assert_eq!(out["operation"]["over"], false, "{out}");
+    assert_eq!(reason(&out)["pc"].as_u64(), Some(interrupted), "{out}");
+
+    // No leftovers: run_to touch, step_out of it, step_over the next call to touch;
+    // the later calls pass the same sites, and the next stop is finish's breakpoint.
+    let out = tool(&state, "run_to", json!({ "addr": "touch" })).await;
+    assert_eq!(reason(&out)["kind"], "run_to", "{out}");
+    let out = tool(&state, "step_out", json!({})).await;
+    assert_eq!(reason(&out)["kind"], "step_out", "{out}");
+    step_to_call(&state, "touch").await;
+    let out = tool(&state, "step_over", json!({})).await;
+    assert_eq!(reason(&out)["kind"], "step_over", "{out}");
+    let fin = tool(&state, "set_breakpoint", json!({ "addr": "finish" })).await;
+    let out = cont(&state).await;
+    assert_eq!(reason(&out)["kind"], "breakpoint", "no stray trap: {out}");
+    assert_eq!(reason(&out)["breakpoint_id"], fin["id"], "{out}");
+    let end = tool(&state, "continue", json!({ "timeout_ms": 10000 })).await;
+    assert!(
+        matches!(text(&reason(&end)["kind"]), "exiting" | "exited"),
+        "{end}"
+    );
+    assert_eq!(reason(&end)["exit_code"], 0, "{end}");
+}

@@ -17,7 +17,9 @@ use super::*;
 impl DebugSession {
     /// `step_over`: a `call` (any form) or a `rep`-prefixed string instruction at the
     /// current thread's pc runs to the next instruction, in this frame; anything else is
-    /// one `step`.
+    /// one `step`. A system call (`syscall`, `sysenter`, `int n`) is not a call here: it
+    /// may never come back to the next instruction (`rt_sigreturn`, `execve`, `exit`),
+    /// so it is one `step` too.
     pub fn step_over(&mut self, timeout: Option<Duration>) -> Result<Value> {
         let tid = self.current_tid()?;
         let regs = read_user_regs(tid).map_err(|e| self.escalate_gone(e))?;
@@ -27,14 +29,15 @@ impl DebugSession {
             .next()
             .filter(|i| !i.invalid);
         let over = insn.as_ref().filter(|i| {
-            i.flow == Some("call") || i.text.starts_with("rep") && is_string_op(&i.text)
+            i.flow == Some("call") && !is_system_call(&i.text)
+                || i.text.starts_with("rep") && is_string_op(&i.text)
         });
         let Some(insn) = over else {
             let mut out = self.step()?;
             out["operation"] = serde_json::json!({
                 "kind": "step_over",
                 "over": false,
-                "note": "not a call or rep string instruction: one instruction was stepped",
+                "note": "not a call or rep string instruction (system calls are stepped, not run over): one instruction was stepped",
             });
             return Ok(out);
         };
@@ -109,17 +112,19 @@ impl DebugSession {
                 );
             }
         }
-        if let InstructionBoundary::Inside(why) = self.instruction_boundary(addr) {
-            bail!("run_to: {why}; the internal breakpoint goes on an instruction start");
+        let mut info = serde_json::json!({ "tid": tid });
+        match self.instruction_boundary(addr) {
+            InstructionBoundary::Starts => {}
+            InstructionBoundary::Inside(why) => {
+                bail!("run_to: {why}; the internal breakpoint goes on an instruction start")
+            }
+            // Executable (checked in `run_with_temp`), but no sized symbol to decode from.
+            InstructionBoundary::Unchecked(reason) => {
+                info["boundary_check"] = serde_json::json!(format!("skipped: {reason}"));
+            }
         }
         let temp = TempStop { tid, rsp: None };
-        self.run_with_temp(
-            "run_to",
-            addr,
-            temp,
-            timeout,
-            serde_json::json!({ "tid": tid }),
-        )
+        self.run_with_temp("run_to", addr, temp, timeout, info)
     }
 
     /// Plant the internal breakpoint at `addr`, `continue`, and remove it again. The
@@ -134,11 +139,38 @@ impl DebugSession {
         info: Value,
     ) -> Result<Value> {
         let pid = self.require_live_pid()?.as_raw();
+        // Only code: an int3 in data would corrupt what the program reads there, and
+        // restoring the saved byte afterwards could undo the program's own write.
+        let maps = self.maps().map_err(|e| self.escalate_gone(e))?;
+        match maps.iter().find(|m| m.start <= addr && addr < m.end) {
+            Some(m) if m.perms.as_bytes().get(2) == Some(&b'x') => {}
+            Some(m) => bail!(
+                "{kind}: 0x{addr:x} is not in an executable mapping ({} {}): the internal \
+                 breakpoint goes on code only; nothing was resumed",
+                m.perms,
+                if m.path.is_empty() {
+                    "anonymous"
+                } else {
+                    m.path.as_str()
+                }
+            ),
+            None => bail!("{kind}: 0x{addr:x} is not mapped; nothing was resumed"),
+        }
         // Already there (`run_to` the current pc, or into a recursion from its entry):
-        // leave it first, so the operation stops at the next arrival, not in place.
-        let tid = self.current_tid()?;
+        // leave it first, so the operation stops at the next arrival, not in place. The
+        // thread checked is the one the operation waits for (`run_to {tid}`), stepped as
+        // the current thread for that one step.
+        let current = self.current_tid()?;
+        let tid = temp.tid.map(Pid::from_raw).unwrap_or(current);
         if read_user_regs(tid).map_err(|e| self.escalate_gone(e))?.rip == addr {
-            let mut first = self.step()?;
+            self.active_slot_mut()?.tasks.current = tid.as_raw();
+            let first = self.step();
+            if let Some(slot) = self.targets.get_mut(&pid) {
+                if slot.tasks.contains(current.as_raw()) {
+                    slot.tasks.current = current.as_raw();
+                }
+            }
+            let mut first = first?;
             if first["stop_reason"]["kind"] != "step" {
                 first["operation"] = serde_json::json!({
                     "kind": kind,
@@ -241,6 +273,15 @@ impl DebugSession {
         out["operation"] = op;
         Ok(out)
     }
+}
+
+/// `syscall`, `sysenter` and `int n` (iced counts the first two as calls).
+fn is_system_call(text: &str) -> bool {
+    let op = text.split_whitespace().next().unwrap_or_default();
+    matches!(
+        op,
+        "syscall" | "sysenter" | "int" | "int1" | "int3" | "into"
+    )
 }
 
 /// `movs`, `stos`, `cmps`, `scas`, `lods`, `ins`, `outs` after a `rep` prefix.
