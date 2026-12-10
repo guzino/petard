@@ -514,6 +514,40 @@
       "name": "memory_diff"
     },
     {
+      "description": "Which pages a run wrote (#502), from the kernel's soft-dirty bits. At a stop, arm: true clears the target's bits (writable regions over 256 MiB are skipped unless include_large; diff: true also copies writable memory, at most 32 MiB, to byte-diff against later). At a later stop, {} lists the writable pages written since: regions [{region, path, perms, start_hex, end_hex, pages, ranges: [{start_hex, end_hex, pages, label, class, sections, symbols, also_petard}]}] with coalesced ranges (at most 50; ranges_total, truncated), the addr_info label of each range and, in a module image, the data symbols it holds; total_pages, since_epoch, method (pagemap_scan on Linux 6.7+, else pagemap). Pages only Petard wrote (write_memory, breakpoints in writable memory) are left out and counted in petard_only_pages; a page the program wrote as well, other bytes or over Petard's own, has also_petard; a page whose other writer cannot be told is kept as also_petard and counted in petard_unknown_pages. With an arm-time copy, diff lists changed byte spans [{addr_hex, span, old_hex, new_hex, bytes}] (at most 100, only when at most 256 pages were written). Mappings created or grown since the arm (new mmaps, thread stacks, brk growth), which the kernel marks soft-dirty whole, never count missing pages; their present pages count as written only when the arm-time copy shows a change, else they are listed apart in new_or_grown_since_arm [{region, start_hex, end_hex, change: new|grown|flagged, present_pages, ranges}] with new_or_grown_pages. Without diff, a later adjacent mmap that merges into an old mapping demotes that mapping's written pages to grown; arm with diff: true to keep them as written. A region backed by huge pages says so (thp_kib or page_kib, granularity_note). rearm: true arms again after the report. method: auto (default), pagemap or pagemap_scan; the pagemap fallback scans at most 16 GiB of one region even with include_large. An exec, exit, detach or reset drops the arm and its copy, and the next call says which. Without soft-dirty support (kernel without CONFIG_MEM_SOFT_DIRTY) the result is {supported: false, status: unsupported, reason}.",
+      "inputSchema": {
+        "properties": {
+          "arm": {
+            "description": "Clear the soft-dirty bits now (start a new interval)",
+            "type": "boolean"
+          },
+          "diff": {
+            "description": "With arm: copy writable memory to diff against; with a report: false skips the diff",
+            "type": "boolean"
+          },
+          "include_large": {
+            "description": "With arm: also scan writable regions over 256 MiB",
+            "type": "boolean"
+          },
+          "method": {
+            "description": "How the bits are read (default auto: pagemap_scan when the kernel has it)",
+            "enum": [
+              "auto",
+              "pagemap",
+              "pagemap_scan"
+            ],
+            "type": "string"
+          },
+          "rearm": {
+            "description": "After the report, arm again",
+            "type": "boolean"
+          }
+        },
+        "type": "object"
+      },
+      "name": "dirty_pages"
+    },
+    {
       "description": "Get registers (x86_64) of the current thread and pc_location (symbol+off (file:line) of rip). set gp (default): regs holds the general-purpose values as integers (pass them back to set_regs); regs_hex has the same keys as lowercase \"0x...\" strings, for tag bits, alignment and pointer-compression cage bases. set fp: x87 (fcw/fsw/ftw/fop/fip/fdp, top, rounding, precision, raised/unmasked exceptions, st0-st7 as 80-bit hex plus an f64 approximation) and mxcsr (value, hex, rounding, flush_to_zero, denormals_are_zero, raised, unmasked, mask). set sse: mxcsr and xmm0-xmm15. set avx: mxcsr, ymm0-ymm15 and xstate (xstate_bv, xcr0, components, sizes); an error when the CPU has no AVX. set all: regs, regs_hex, x87, mxcsr, xmm, and ymm and xstate when AVX is there. Vector registers are {hex} plus, with view, lanes from lane 0 up. AVX-512 (k0-k7, zmm) is not read.",
       "inputSchema": {
         "properties": {

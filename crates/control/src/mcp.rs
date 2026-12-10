@@ -267,6 +267,7 @@ pub fn is_debugger_tool(name: &str) -> bool {
             | "unpin_memory"
             | "list_pins"
             | "memory_diff"
+            | "dirty_pages"
             | "get_regs"
             | "set_regs"
             | "force_return"
@@ -734,6 +735,20 @@ pub fn tool_schemas() -> Value {
                         "required": ["target"],
                         "description": "Compare with the same range in another target instead"
                     }
+                }
+            }
+        },
+        {
+            "name": "dirty_pages",
+            "description": "Which pages a run wrote (#502), from the kernel's soft-dirty bits. At a stop, arm: true clears the target's bits (writable regions over 256 MiB are skipped unless include_large; diff: true also copies writable memory, at most 32 MiB, to byte-diff against later). At a later stop, {} lists the writable pages written since: regions [{region, path, perms, start_hex, end_hex, pages, ranges: [{start_hex, end_hex, pages, label, class, sections, symbols, also_petard}]}] with coalesced ranges (at most 50; ranges_total, truncated), the addr_info label of each range and, in a module image, the data symbols it holds; total_pages, since_epoch, method (pagemap_scan on Linux 6.7+, else pagemap). Pages only Petard wrote (write_memory, breakpoints in writable memory) are left out and counted in petard_only_pages; a page the program wrote as well, other bytes or over Petard's own, has also_petard; a page whose other writer cannot be told is kept as also_petard and counted in petard_unknown_pages. With an arm-time copy, diff lists changed byte spans [{addr_hex, span, old_hex, new_hex, bytes}] (at most 100, only when at most 256 pages were written). Mappings created or grown since the arm (new mmaps, thread stacks, brk growth), which the kernel marks soft-dirty whole, never count missing pages; their present pages count as written only when the arm-time copy shows a change, else they are listed apart in new_or_grown_since_arm [{region, start_hex, end_hex, change: new|grown|flagged, present_pages, ranges}] with new_or_grown_pages. Without diff, a later adjacent mmap that merges into an old mapping demotes that mapping's written pages to grown; arm with diff: true to keep them as written. A region backed by huge pages says so (thp_kib or page_kib, granularity_note). rearm: true arms again after the report. method: auto (default), pagemap or pagemap_scan; the pagemap fallback scans at most 16 GiB of one region even with include_large. An exec, exit, detach or reset drops the arm and its copy, and the next call says which. Without soft-dirty support (kernel without CONFIG_MEM_SOFT_DIRTY) the result is {supported: false, status: unsupported, reason}.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "arm": { "type": "boolean", "description": "Clear the soft-dirty bits now (start a new interval)" },
+                    "diff": { "type": "boolean", "description": "With arm: copy writable memory to diff against; with a report: false skips the diff" },
+                    "include_large": { "type": "boolean", "description": "With arm: also scan writable regions over 256 MiB" },
+                    "rearm": { "type": "boolean", "description": "After the report, arm again" },
+                    "method": { "type": "string", "enum": ["auto", "pagemap", "pagemap_scan"], "description": "How the bits are read (default auto: pagemap_scan when the kernel has it)" }
                 }
             }
         },
@@ -1917,6 +1932,7 @@ pub(crate) async fn call_tool_with_meta(
                 };
                 app.session.memory_diff(pin_id, since, against)
             }
+            "dirty_pages" => app.session.dirty_pages(&args),
             "write_memory" => {
                 let addr = app.session.resolve_addr(args.get("addr").unwrap_or(&Value::Null))?;
                 // By field name (#309): addr is the struct instance, type + field + value

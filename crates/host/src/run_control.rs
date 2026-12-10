@@ -150,6 +150,8 @@ pub fn classify(tool: &str) -> ToolClass {
         "pin_memory" | "unpin_memory" | "list_pins" | "memory_diff" => ("observe", false, false),
         // The syscalls the sandbox denied the target (#492): evidence, read only.
         "sandbox_denials" => ("observe", false, false),
+        // Written pages (#502): arming clears the kernel's soft-dirty bits, never memory.
+        "dirty_pages" => ("observe", false, false),
         "continue" | "step" | "step_over" | "step_out" | "run_to" | "stop" => {
             ("execute", true, false)
         }
