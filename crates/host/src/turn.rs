@@ -2014,6 +2014,8 @@ async fn model_turn_inner(
                 | "continue"
                 | "step"
                 | "step_over"
+                | "step_out"
+                | "run_to"
                 | "set_regs"
                 | "force_return"
                 | "reset"
@@ -4203,7 +4205,7 @@ async fn update_debugger_from_tool(
                         .or_else(|| Some("attached".into()));
                 }
             }
-            "stop" | "continue" | "step" | "step_over" | "get_regs" => {
+            "stop" | "continue" | "step" | "step_over" | "step_out" | "run_to" | "get_regs" => {
                 if st.debugger.attached {
                     if let Some(pid) = result.get("pid").and_then(|v| v.as_u64()) {
                         st.debugger.pid = Some(pid);
@@ -4224,7 +4226,16 @@ async fn update_debugger_from_tool(
         }
         if matches!(
             name,
-            "launch" | "attach" | "reset" | "detach" | "stop" | "continue" | "step" | "step_over"
+            "launch"
+                | "attach"
+                | "reset"
+                | "detach"
+                | "stop"
+                | "continue"
+                | "step"
+                | "step_over"
+                | "step_out"
+                | "run_to"
         ) {
             Some(st.surface_url.clone())
         } else {
