@@ -211,6 +211,31 @@ impl DebugSession {
         Ok(out)
     }
 
+    /// `get_regs {set, view}` (#491): `set` gp (the default: [`Self::get_regs`]), fp,
+    /// sse, avx or all; `view` the lanes xmm and ymm are shown in. fp, sse and avx
+    /// leave out `regs` / `regs_hex`; all keeps them.
+    pub fn get_regs_in(
+        &mut self,
+        set: Option<&Value>,
+        view: Option<&Value>,
+    ) -> Result<serde_json::Value> {
+        let set = fp_regs::RegSet::parse(set)?;
+        let view = fp_regs::LaneView::parse(view, set)?;
+        let mut out = self.get_regs()?;
+        if set == fp_regs::RegSet::Gp {
+            return Ok(out);
+        }
+        let tid = self.current_tid()?;
+        let fp = fp_regs::read_sets(tid, set, view).map_err(|e| self.escalate_gone(e))?;
+        let obj = out.as_object_mut().expect("get_regs gives an object");
+        if set != fp_regs::RegSet::All {
+            obj.remove("regs");
+            obj.remove("regs_hex");
+        }
+        obj.extend(fp);
+        Ok(out)
+    }
+
     /// Refuse a state-changing `tool` at an exit stop (#556): the exit cannot be
     /// cancelled, so a write there would only be lost. At the process's `exiting` stop
     /// every write is refused; at one thread's exit stop (`thread_exiting`, or a thread
@@ -246,7 +271,7 @@ impl DebugSession {
         let pid = self.require_live_pid()?;
         self.refuse_at_exit_stop("set_regs", true)?;
         let tid = self.current_tid()?;
-        set_user_regs(tid, regs).map_err(|e| self.escalate_gone(e))?;
+        set_all_regs(tid, regs).map_err(|e| self.escalate_gone(e))?;
         let now = get_user_regs(tid).ok().map(|r| (tid.as_raw(), r));
         self.memory.wrote(pid.as_raw(), now);
         let mut out = serde_json::json!({ "ok": true });
@@ -505,18 +530,64 @@ pub(super) fn reg_value(name: &str, v: &Value) -> Result<u64> {
     }
 }
 
-/// Write the registers named in `regs_json` over the thread's current ones. Every name
-/// and value is checked before anything is written, so a bad entry changes nothing.
-pub(super) fn set_user_regs(pid: Pid, regs_json: &serde_json::Value) -> Result<()> {
-    let mut regs: libc::user_regs_struct = unsafe { std::mem::zeroed() };
-    let current = get_user_regs(pid)?;
+/// `set_regs`: the general-purpose registers and (#491) the x87, mxcsr, xmm and ymm ones
+/// named in `regs_json`. Every name and value of both kinds is checked before anything
+/// is written, so an entry refused by that check changes nothing. The FP state is
+/// written first; if the kernel then refuses the general-purpose write (`EIO` for a bad
+/// value such as `cs: 0`), the FP state is put back. The general-purpose registers are
+/// not: the kernel's `genregs_set` stores fields in order before it refuses one, so
+/// those before the bad field may already have changed, as on a GP-only write.
+pub(super) fn set_all_regs(pid: Pid, regs_json: &serde_json::Value) -> Result<()> {
     let given = regs_json
         .as_object()
         .ok_or_else(|| anyhow!("regs must be an object of register names to values"))?;
+    let (fp, gp): (Vec<_>, Vec<_>) = given.iter().partition(|(n, _)| fp_regs::is_fp_name(n));
+    if fp.is_empty() {
+        return set_user_regs(pid, regs_json);
+    }
+    let gp: serde_json::Map<String, Value> = gp
+        .into_iter()
+        .map(|(n, v)| (n.clone(), v.clone()))
+        .collect();
+    let gp_regs = plan_user_regs(pid, &gp)?;
+    let plan = fp_regs::plan(&fp)?;
+    let undo = fp_regs::write(pid, &plan)?;
+    if gp.is_empty() {
+        return Ok(());
+    }
+    if let Err(e) = write_user_regs(pid, &gp_regs) {
+        return Err(match undo.restore(pid) {
+            Ok(()) => e,
+            Err(r) => e.context(format!("and {r:#}")),
+        });
+    }
+    Ok(())
+}
+
+/// Write the registers named in `regs_json` over the thread's current ones. Every name
+/// and value is checked before anything is written, so a bad entry changes nothing.
+pub(super) fn set_user_regs(pid: Pid, regs_json: &serde_json::Value) -> Result<()> {
+    let given = regs_json
+        .as_object()
+        .ok_or_else(|| anyhow!("regs must be an object of register names to values"))?;
+    let regs = plan_user_regs(pid, given)?;
+    write_user_regs(pid, &regs)
+}
+
+/// The thread's general-purpose registers with the checked values of `given` in place.
+fn plan_user_regs(
+    pid: Pid,
+    given: &serde_json::Map<String, Value>,
+) -> Result<libc::user_regs_struct> {
+    let mut regs: libc::user_regs_struct = unsafe { std::mem::zeroed() };
+    let current = get_user_regs(pid)?;
     let mut wanted = HashMap::new();
     for (name, v) in given {
         if current.get(name).is_none() {
-            bail!("unknown register {name:?}: get_regs lists the names set_regs takes");
+            bail!(
+                "unknown register {name:?}: get_regs lists the names set_regs takes (set: all \
+                 for st0-7, xmm0-15, ymm0-15, mxcsr, fcw, fsw, ftw and fop)"
+            );
         }
         wanted.insert(name.as_str(), reg_value(name, v)?);
     }
@@ -557,10 +628,13 @@ pub(super) fn set_user_regs(pid: Pid, regs_json: &serde_json::Value) -> Result<(
     set_reg!(fs);
     set_reg!(gs);
     regs.eflags = moved_rip_eflags(&current, regs.rip, regs.eflags);
+    Ok(regs)
+}
 
+fn write_user_regs(pid: Pid, regs: &libc::user_regs_struct) -> Result<()> {
     let iov = libc::iovec {
-        iov_base: &regs as *const _ as *mut libc::c_void,
-        iov_len: std::mem::size_of_val(&regs),
+        iov_base: regs as *const libc::user_regs_struct as *mut libc::c_void,
+        iov_len: std::mem::size_of_val(regs),
     };
     let ret = unsafe {
         libc::ptrace(
@@ -576,7 +650,7 @@ pub(super) fn set_user_regs(pid: Pid, regs_json: &serde_json::Value) -> Result<(
                 libc::PTRACE_SETREGS,
                 pid.as_raw(),
                 std::ptr::null::<libc::c_void>(),
-                &regs as *const _ as *const libc::c_void,
+                regs as *const libc::user_regs_struct as *const libc::c_void,
             )
         };
         if ret2 == -1 {
