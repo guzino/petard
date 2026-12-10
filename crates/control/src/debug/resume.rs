@@ -76,6 +76,8 @@ impl DebugSession {
     /// `kind: "timeout"` when it has not stopped by itself in time.
     pub fn cont(&mut self, timeout: Option<Duration>) -> Result<serde_json::Value> {
         let pid = self.require_live_pid()?.as_raw();
+        // MCP tool calls made while this runs fail fast with `target_running` (#468).
+        let _executing = InterruptGate::continue_executing(&self.gate, pid);
         self.memory.resumed(pid);
         let out = self.cont_auto(pid, timeout);
         self.mem_settle(pid, &out);
