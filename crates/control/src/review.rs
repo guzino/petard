@@ -2436,11 +2436,9 @@ fn scan_dir(dir: &Path, prefix: &str, out: &mut Manifest) -> std::io::Result<()>
     Ok(())
 }
 
+/// Files the scans read, on any thread, for tests (#782); a test keeps its own project's.
 #[cfg(test)]
-thread_local! {
-    /// Files the scans of this thread read, for tests (#782).
-    static READ_FILES: std::cell::RefCell<Vec<PathBuf>> = const { std::cell::RefCell::new(Vec::new()) };
-}
+static READ_FILES: std::sync::Mutex<Vec<PathBuf>> = std::sync::Mutex::new(Vec::new());
 
 /// Manifest entry for one non-directory path, or `None` when the scan skips it
 /// (symlink or special file, ignored extension, ELF binary).
@@ -2457,7 +2455,7 @@ fn manifest_entry(
         return Ok(None);
     }
     #[cfg(test)]
-    READ_FILES.with(|r| r.borrow_mut().push(path.to_path_buf()));
+    READ_FILES.lock().unwrap().push(path.to_path_buf());
     let bytes = fs::read(path)?;
     if bytes.starts_with(b"\x7fELF") {
         return Ok(None);
@@ -2495,9 +2493,10 @@ fn git_live_manifest(session: &Session) -> Option<Manifest> {
     }
     let listed = git_listed_paths(root)?;
     let paths: BTreeSet<&String> = session.baseline.keys().chain(listed.keys()).collect();
+    let paths: Vec<&String> = paths.into_iter().collect();
     let mut out = Manifest::new();
-    for rel in paths {
-        match scan_path(root, rel) {
+    for (rel, scanned) in scan_paths(root, &paths) {
+        match scanned {
             Ok(Some(entry)) => {
                 out.insert(rel.clone(), entry);
             }
@@ -2517,6 +2516,47 @@ fn git_live_manifest(session: &Session) -> Option<Manifest> {
         }
     }
     Some(out)
+}
+
+/// At most this many threads read and hash a view's files.
+const SCAN_THREADS: usize = 8;
+/// A view spreads its files over threads only when each gets at least this many.
+const SCAN_PATHS_PER_THREAD: usize = 256;
+
+/// [`scan_path`] for each of `paths`, in order. Every file is read on every view, and
+/// hashing a large tree's bytes is most of a view's cost, so a large tree is split over
+/// up to [`SCAN_THREADS`] threads (#782).
+fn scan_paths<'a>(
+    root: &Path,
+    paths: &[&'a String],
+) -> Vec<(&'a String, std::io::Result<Option<FileEntry>>)> {
+    let threads = std::thread::available_parallelism()
+        .map_or(1, |n| n.get())
+        .min(SCAN_THREADS)
+        .min(paths.len() / SCAN_PATHS_PER_THREAD + 1);
+    if threads <= 1 {
+        return paths
+            .iter()
+            .map(|rel| (*rel, scan_path(root, rel)))
+            .collect();
+    }
+    let chunk = paths.len().div_ceil(threads);
+    std::thread::scope(|scope| {
+        let workers: Vec<_> = paths
+            .chunks(chunk)
+            .map(|part| {
+                scope.spawn(move || {
+                    part.iter()
+                        .map(|rel| (*rel, scan_path(root, rel)))
+                        .collect::<Vec<_>>()
+                })
+            })
+            .collect();
+        workers
+            .into_iter()
+            .flat_map(|w| w.join().unwrap_or_else(|p| std::panic::resume_unwind(p)))
+            .collect()
+    })
 }
 
 /// The index's paths and the untracked paths no ignore rule matches (`ls-files -t
@@ -5924,7 +5964,9 @@ mod tests {
     fn the_live_scan_reads_only_listed_files() {
         let env = Env::new("review-782-reads");
         env.write(".gitignore", "core.*\nbuild/\n");
-        for i in 0..40 {
+        // Enough files that the scan is split over threads (`SCAN_PATHS_PER_THREAD`).
+        let count = 3 * SCAN_PATHS_PER_THREAD;
+        for i in 0..count {
             env.write(&format!("src/f{i}.c"), &format!("int f{i};\n"));
         }
         let head = env.commit_all();
@@ -5936,14 +5978,19 @@ mod tests {
         env.write("build/out.txt", "generated");
         env.write("src/new.c", "int n;\n");
         let reads = |store: &mut ReviewStore| {
-            READ_FILES.with(|r| r.borrow_mut().clear());
+            // Other tests scan in parallel: keep only this project's reads.
+            READ_FILES
+                .lock()
+                .unwrap()
+                .retain(|p| !p.starts_with(&env.root));
             let v = live_view(store);
-            let read: Vec<String> = READ_FILES.with(|r| {
-                r.borrow()
-                    .iter()
-                    .map(|p| p.strip_prefix(&env.root).unwrap().display().to_string())
-                    .collect()
-            });
+            let read: Vec<String> = READ_FILES
+                .lock()
+                .unwrap()
+                .iter()
+                .filter_map(|p| p.strip_prefix(&env.root).ok())
+                .map(|p| p.display().to_string())
+                .collect();
             (v, read)
         };
         let (v, read) = reads(&mut store);
@@ -5954,7 +6001,7 @@ mod tests {
                 .any(|p| p.starts_with("core.") || p.starts_with("build")),
             "ignored files were opened: {read:?}"
         );
-        let mut expected: Vec<String> = (0..40).map(|i| format!("src/f{i}.c")).collect();
+        let mut expected: Vec<String> = (0..count).map(|i| format!("src/f{i}.c")).collect();
         expected.extend([".gitignore".to_string(), "src/new.c".to_string()]);
         expected.sort();
         let sorted = |mut read: Vec<String>| {
