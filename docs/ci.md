@@ -16,7 +16,9 @@ Every command runs through [.github/scripts/sandbox-run.sh](../.github/scripts/s
 The `gitleaks` job runs in parallel with the sandbox job. It downloads the official [gitleaks](https://github.com/gitleaks/gitleaks) release binary for linux_x64, pinned by version (`GITLEAKS_VERSION`), and checks it against the sha256 from the release's checksums file (`GITLEAKS_SHA256`). If the checksum does not match, the job stops before running anything. It does not use `gitleaks-action`, which has its own non-OSI licence and wants a token.
 
 - **Pull request:** only the PR's own commits, `base.sha..head.sha`.
-- **Push to `main` or manual run:** the full history of the checked-out ref.
+- **Push to `main` or manual run:** the full history of all fetched branches and tags (`--all`).
+
+Both modes pass `-m`, so a merge commit's diff against each parent is scanned too.
 
 Any finding fails the job. Findings are printed with `--redact`, so the log shows the rule, file, line and commit but not the secret.
 
@@ -25,9 +27,9 @@ The rules are gitleaks' defaults plus the allowances in [.gitleaks.toml](../.git
 - the public sample HS256 JWT in `crates/host/src/facts/tests.rs`, which is test input for the MCP-arg redaction tests;
 - the Rust code in `crates/host/src/github_auth.rs` that writes a `BEGIN PRIVATE KEY` header around a key the test generates at runtime.
 
-Each allowance needs the rule, the file path and the exact matched text, so the same text in another file, or another secret in these files, is still reported. Content-scoped allowances are used instead of `.gitleaksignore` fingerprints because a fingerprint names a single commit: a PR that moves these lines would be flagged again, and its fingerprint would not match the squash commit on `main`.
+Each allowance needs the rule, the file path and the exact matched text, anchored at both ends, so the same text in another file, or another secret in these files, is still reported. Content-scoped allowances are used instead of `.gitleaksignore` fingerprints because a fingerprint names a single commit: a PR that moves these lines would be flagged again, and its fingerprint would not match the squash commit on `main`.
 
-**When the job flags a real secret:** revoke or rotate it first. Removing it in a later commit does not take it out of history. **When it flags a false positive:** add a narrow `[[allowlists]]` entry to `.gitleaks.toml` with `targetRules`, `paths` and `regexes` and `condition = "AND"`, and say in a comment why it is not a secret. To run the same scan locally: `gitleaks git . --config .gitleaks.toml --redact` (add `--log-opts="--all"` to include every branch).
+**When the job flags a real secret:** revoke or rotate it first. Removing it in a later commit does not take it out of history. **When it flags a false positive:** add a narrow `[[allowlists]]` entry to `.gitleaks.toml` with `targetRules`, `paths` and `regexes` and `condition = "AND"`, and say in a comment why it is not a secret. Anchor the regex to the whole match (`^...$`): rules such as `private-key` match lazily up to the next footer, so a prefix-only regex can let real key material through. Changes to `.gitleaks.toml` are security-sensitive, so review them carefully: a loose allowance turns this check off without anyone noticing. To run the same full scan locally: `gitleaks git . --config .gitleaks.toml --redact --log-opts="--all --full-history -m"`.
 
 ## Runners
 

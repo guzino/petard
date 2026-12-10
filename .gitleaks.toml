@@ -23,10 +23,13 @@ paths = ['''^crates/host/src/facts/tests\.rs$''']
 regexes = ['''^eyJhbGciOiJIUzI1NiJ9\.eyJzdWIiOiIxMjM0NTY3ODkwIn0\.dozjgNryP4J3jVmNHl0w5N_XgL0n3I9PlFUP0THsR8U$''']
 
 # Code that writes the PEM header around a key the test generates at runtime. The match
-# is Rust source (the header literal ends in an escaped `\n"`), not key material.
+# is Rust source (the header literal ends in an escaped `\n"`), not key material. The regex
+# is anchored at both ends and spells out the whole loop between the header and footer
+# literals: the rule's lazy match runs to the next `KEY-----`, so a prefix-only regex would
+# also allow a real key pasted after the header.
 [[allowlists]]
 description = "PEM header written around a runtime-generated test key"
 targetRules = ["private-key"]
 condition = "AND"
 paths = ['''^crates/host/src/github_auth\.rs$''']
-regexes = ['''^-----BEGIN PRIVATE KEY-----\\n"\);''']
+regexes = ['''^-----BEGIN PRIVATE KEY-----\\n"\);\s+for \(n, ch\) in body\.chars\(\)\.enumerate\(\) \{\s+if n > 0 && n % 64 == 0 \{\s+wrapped\.push\('\\n'\);\s+\}\s+wrapped\.push\(ch\);\s+\}\s+wrapped\.push_str\("\\n-----END PRIVATE KEY-----$''']

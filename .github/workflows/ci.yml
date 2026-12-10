@@ -38,8 +38,9 @@ defaults:
 jobs:
   # Secret scan with the official gitleaks release binary, pinned by version and sha256.
   # A PR scans only its own commits (base..head); a push or manual run scans the full
-  # history of the checked-out ref. Any finding fails the job. Allowances live in
-  # .gitleaks.toml. See docs/ci.md.
+  # history of all fetched branches and tags (--all). -m also scans merge commits' diffs
+  # against each parent. Any finding fails the job. Allowances live in .gitleaks.toml.
+  # See docs/ci.md.
   gitleaks:
     name: gitleaks (secret scan)
     runs-on: ubuntu-latest
@@ -75,13 +76,13 @@ jobs:
           HEAD_SHA: ${{ github.event.pull_request.head.sha }}
         run: >-
           gitleaks git . --config .gitleaks.toml --redact --verbose --no-banner
-          --exit-code 1 --log-opts="$BASE_SHA..$HEAD_SHA"
+          --exit-code 1 --log-opts="-m $BASE_SHA..$HEAD_SHA"
 
       - name: gitleaks (full history)
         if: ${{ github.event_name != 'pull_request' }}
         run: >-
           gitleaks git . --config .gitleaks.toml --redact --verbose --no-banner
-          --exit-code 1
+          --exit-code 1 --log-opts="--all --full-history -m"
 
   sandbox:
     name: petard-control tests, fmt, clippy (sandbox)
