@@ -159,6 +159,9 @@ pub(super) enum AutoResume {
     Skipped,
     /// Resume: every id is scoped to other threads (#459); its condition is not read.
     ScopedOut,
+    /// Resume: only the internal breakpoint of a `step_over`, `step_out` or `run_to`
+    /// (#493) is here, hit by another thread or a deeper frame; nothing is counted.
+    Internal,
 }
 
 /// Which auto-resume cap a logging/conditional `continue` has reached, if any.
@@ -292,17 +295,28 @@ impl DebugSession {
             // An int3 traps every thread: one scoped to others (#459) is passed by.
             let hitter = slot.tasks.current;
             let known = ids.iter().any(|i| slot.breakpoints.contains_key(i));
+            // An operation's internal stop takes only its thread's hit in its frame (#493).
+            let hitter_sp = read_user_regs(Pid::from_raw(hitter)).ok().map(|r| r.rsp);
+            let only_temp = ids
+                .iter()
+                .filter_map(|i| slot.breakpoints.get(i))
+                .all(|b| b.temp.is_some());
             let plans: Vec<Plan> = ids
                 .iter()
                 .filter_map(|i| slot.breakpoints.get(i))
                 .filter(|b| b.admits(hitter))
+                .filter(|b| b.temp.is_none_or(|t| t.admits(hitter, hitter_sp)))
                 .map(|b| {
                     let captures = b.captures.clone().zip(b.capture_exprs.clone());
                     (b.id, b.condition.clone(), b.log, captures)
                 })
                 .collect();
             if plans.is_empty() && known {
-                return Ok(AutoResume::ScopedOut);
+                return Ok(if only_temp {
+                    AutoResume::Internal
+                } else {
+                    AutoResume::ScopedOut
+                });
             }
             plans
         };

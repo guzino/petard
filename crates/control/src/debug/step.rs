@@ -492,11 +492,6 @@ impl DebugSession {
         false
     }
 
-    /// Phase 0 naive step_over: single-step (no call-skip yet).
-    pub fn step_over(&mut self) -> Result<serde_json::Value> {
-        self.step()
-    }
-
     /// Single-step one task while the others stay stopped. Bookkeeping stops (a clone
     /// during the step, an exec, our own stale SIGSTOP) re-issue the step. Once a worker
     /// execs, the leader's pid names it (`StepEnd::Stopped` says which tid stopped).

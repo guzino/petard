@@ -197,6 +197,14 @@ fn regset(op: libc::c_uint, tid: Pid, nt: usize, buf: &mut [u8]) -> Result<usize
     }
 }
 
+/// `xmm0`'s 16 bytes (a `double` or `float` return value is in its low lanes).
+pub(super) fn xmm0_of(tid: Pid) -> Result<[u8; 16]> {
+    let fx = read_fxsave(tid)?;
+    let mut x = [0u8; 16];
+    x.copy_from_slice(&fx[160..176]);
+    Ok(x)
+}
+
 fn read_fxsave(tid: Pid) -> Result<Vec<u8>> {
     let mut buf = vec![0u8; FXSAVE_LEN];
     let len = regset(libc::PTRACE_GETREGSET, tid, NT_PRFPREG, &mut buf)
