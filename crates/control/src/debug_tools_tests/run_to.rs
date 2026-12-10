@@ -1,0 +1,309 @@
+// Copyright 2026 Guzino (https://github.com/guzino)
+// SPDX-License-Identifier: Apache-2.0
+
+//! `step_over`, `step_out` with the return value, and `run_to` (#493).
+
+use super::*;
+
+/// `main` calls `middle` twice (-> `leaf`), `fact(5)` (recursive), `half(5.0)`, `mark`
+/// and `raiser` (SIGUSR1, handled); then two spinners and `main` call `caller` ->
+/// `shared` in loops; then a thread runs `ender`, which calls `pthread_exit`, and `main`
+/// joins it and calls `after_threads`. Lines marked `// L:name` are found by the test.
+const STEPS_FIXTURE: &str = r#"#include <pthread.h>
+#include <signal.h>
+#include <unistd.h>
+
+volatile int sink;
+volatile int stop_spin = 0;
+volatile int usr1;
+__attribute__((noinline)) void leaf(int *p) { *p += 1; sink = *p; }
+__attribute__((noinline)) void middle(int *p) { leaf(p); }
+__attribute__((noinline)) long fact(long n) {
+    if (n <= 1) return 1;
+    long r = n * fact(n - 1);
+    return r;
+}
+__attribute__((noinline)) double half(double x) { return x / 2; }
+__attribute__((noinline)) void mark(void) { sink++; }
+__attribute__((noinline)) void raiser(void) { raise(SIGUSR1); }
+__attribute__((noinline)) void shared(void) { sink++; }
+__attribute__((noinline)) void caller(void) { shared(); }
+__attribute__((noinline)) void ender(void) { pthread_exit(0); }
+__attribute__((noinline)) void after_threads(void) { sink++; }
+static void on_usr1(int s) { usr1 = s; }
+static void *spin(void *a) {
+    while (!stop_spin) caller();
+    return a;
+}
+static void *exiter(void *a) {
+    ender();
+    return a;
+}
+
+int main(void) {
+    int x = 0;
+    signal(SIGUSR1, on_usr1);
+    middle(&x); // L:first
+    middle(&x); // L:second
+    long f = fact(5);
+    double h = half(5.0);
+    mark();
+    raiser(); // L:raise
+    pthread_t t1, t2, t3;
+    pthread_create(&t1, 0, spin, 0);
+    pthread_create(&t2, 0, spin, 0);
+    for (int i = 0; i < 2000; i++) caller();
+    stop_spin = 1;
+    pthread_join(t1, 0);
+    pthread_join(t2, 0);
+    pthread_create(&t3, 0, exiter, 0);
+    pthread_join(t3, 0);
+    after_threads();
+    return (int)f + (int)h + x;
+}
+"#;
+
+/// `steps.c:N` of the line marked `// L:name`.
+fn line(name: &str) -> String {
+    let marker = format!("// L:{name}");
+    let n = STEPS_FIXTURE
+        .lines()
+        .position(|l| l.contains(&marker))
+        .unwrap_or_else(|| panic!("no line {marker}"));
+    format!("steps.c:{}", n + 1)
+}
+
+/// `step` until the current instruction is a call (the line's only one, to `callee`);
+/// its address.
+async fn step_to_call(state: &Arc<Mutex<AppState>>, callee: &str) -> u64 {
+    for _ in 0..16 {
+        let here = tool(state, "disassemble", json!({ "addr": "$rip", "count": 1 })).await;
+        let insn = &here["instructions"][0];
+        if text(&insn["text"]).starts_with("call") {
+            return insn["addr_hex"]
+                .as_str()
+                .and_then(|hex| u64::from_str_radix(hex.trim_start_matches("0x"), 16).ok())
+                .unwrap_or_else(|| panic!("{here}"));
+        }
+        tool(state, "step", json!({})).await;
+    }
+    panic!("no call to {callee} within 16 instructions");
+}
+
+fn reason(out: &Value) -> &Value {
+    &out["stop_reason"]
+}
+
+/// The internal breakpoint is gone: the code at `addr` is the program's again, and
+/// only the user's breakpoints are counted.
+fn assert_removed(pid: i64, addr: u64, out: &Value) {
+    let byte = raw_target_bytes(pid, addr, 1).expect("readable");
+    assert_ne!(byte[0], 0xCC, "internal int3 left at 0x{addr:x}: {out}");
+}
+
+// #493: step_over skips a call (a log breakpoint inside still counts) and stops at a
+// user breakpoint inside it; step_out leaves the right frame of a recursion with rax,
+// and a double in xmm0; run_to takes file:line, symbols and addresses and only the
+// named thread; a signal and a thread's exit end an operation, which leaves nothing
+// planted or listed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn step_over_step_out_and_run_to() {
+    let _serial = crate::tracer::TEST_SERIAL.lock().await;
+    let (state, _root) = pthread_state("debug-493-steps", "steps", STEPS_FIXTURE).await;
+    let launched = tool(&state, "launch", json!({ "binary": "steps" })).await;
+    let pid = launched["pid"].as_i64().unwrap();
+
+    // run_to file:line, then step_over `call middle` with a log breakpoint in leaf.
+    let out = tool(&state, "run_to", json!({ "addr": line("first") })).await;
+    assert_eq!(reason(&out)["kind"], "run_to", "{out}");
+    assert_eq!(out["operation"]["completed"], true, "{out}");
+    let logbp = tool(
+        &state,
+        "set_breakpoint",
+        json!({ "addr": "leaf", "action": "log" }),
+    )
+    .await;
+    let call = step_to_call(&state, "middle").await;
+    let out = tool(&state, "step_over", json!({})).await;
+    assert_eq!(reason(&out)["kind"], "step_over", "{out}");
+    let pc = reason(&out)["pc"].as_u64().unwrap();
+    assert!(
+        pc > call && pc <= call + 15,
+        "next instruction in main: {out}"
+    );
+    assert!(
+        reason(&out)["location"]
+            .as_str()
+            .is_some_and(|l| l.starts_with("main")),
+        "{out}"
+    );
+    assert_removed(pid, pc, &out);
+    let limits = tool(&state, "breakpoint_limits", json!({})).await;
+    assert_eq!(limits["software"]["used"], 1, "only the user's: {limits}");
+    let summary = tool(
+        &state,
+        "hit_summary",
+        json!({ "breakpoint_id": logbp["id"] }),
+    )
+    .await;
+    assert_eq!(summary["total_hits"], 1, "the call ran leaf: {summary}");
+    tool(&state, "remove_breakpoint", json!({ "id": logbp["id"] })).await;
+
+    // A stopping breakpoint inside the call ends step_over there; step_out twice then
+    // comes back to main.
+    let stopbp = tool(&state, "set_breakpoint", json!({ "addr": "leaf" })).await;
+    // step_over left main at the second line's first instruction: a run_to there would
+    // run to its next arrival (run_to steps off the current pc first).
+    let rip = tool(&state, "get_regs", json!({})).await["regs"]["rip"].as_u64();
+    let second = tool(
+        &state,
+        "disassemble",
+        json!({ "addr": line("second"), "count": 1 }),
+    )
+    .await;
+    assert_eq!(
+        rip.map(|r| format!("0x{r:x}")).as_deref(),
+        second["instructions"][0]["addr_hex"].as_str(),
+        "{second}"
+    );
+    step_to_call(&state, "middle").await;
+    let out = tool(&state, "step_over", json!({})).await;
+    assert_eq!(reason(&out)["kind"], "breakpoint", "{out}");
+    assert_eq!(reason(&out)["breakpoint_id"], stopbp["id"], "{out}");
+    assert_eq!(out["operation"]["completed"], false, "{out}");
+    assert_removed(pid, out["operation"]["target"].as_u64().unwrap(), &out);
+    tool(&state, "remove_breakpoint", json!({ "id": stopbp["id"] })).await;
+    let out = tool(&state, "step_out", json!({})).await;
+    assert_eq!(reason(&out)["kind"], "step_out", "{out}");
+    assert_eq!(out["returned_from"], "leaf", "{out}");
+    assert!(
+        reason(&out)["location"]
+            .as_str()
+            .is_some_and(|l| l.starts_with("middle")),
+        "{out}"
+    );
+    let out = tool(&state, "step_out", json!({})).await;
+    assert_eq!(out["returned_from"], "middle", "{out}");
+    assert!(
+        reason(&out)["location"]
+            .as_str()
+            .is_some_and(|l| l.starts_with("main")),
+        "{out}"
+    );
+
+    // Recursion: from fact(3) (depth 3), step_out lands in fact(4)'s frame with 6, not in
+    // a deeper re-entry; the next two step_outs return 24 and then 120 to main.
+    for _ in 0..3 {
+        let out = tool(&state, "run_to", json!({ "addr": "fact" })).await;
+        assert_eq!(reason(&out)["kind"], "run_to", "{out}");
+    }
+    let rdi = tool(&state, "get_regs", json!({})).await["regs"]["rdi"].as_u64();
+    assert_eq!(rdi, Some(3), "at fact(3)");
+    let mut seen = Vec::new();
+    let mut deeper = Vec::new();
+    for _ in 0..3 {
+        let out = tool(&state, "step_out", json!({})).await;
+        deeper.push(out["operation"]["passed"].as_u64().unwrap());
+        assert_eq!(reason(&out)["kind"], "step_out", "{out}");
+        assert_eq!(out["returned_from"], "fact", "{out}");
+        seen.push(out["return_value"]["rax"].as_u64().unwrap());
+        assert_removed(pid, out["operation"]["target"].as_u64().unwrap(), &out);
+    }
+    assert_eq!(seen, vec![6, 24, 120], "one frame per step_out");
+    // fact(2) and fact(1) returned to the same address first, in deeper frames.
+    assert_eq!(deeper, vec![2, 0, 0], "inner recursive returns passed by");
+
+    // A double comes back in xmm0.
+    tool(&state, "run_to", json!({ "addr": "half" })).await;
+    let out = tool(&state, "step_out", json!({})).await;
+    assert_eq!(out["return_value"]["xmm0_f64"], 2.5, "{out}");
+
+    // run_to a numeric address.
+    let mark = symbol_addr(&state, "mark").await;
+    let out = tool(&state, "run_to", json!({ "addr": mark })).await;
+    assert_eq!(reason(&out)["kind"], "run_to", "{out}");
+    assert_eq!(reason(&out)["pc"].as_u64(), Some(mark), "{out}");
+
+    // A signal inside the call ends step_over; nothing stays planted.
+    tool(&state, "run_to", json!({ "addr": line("raise") })).await;
+    step_to_call(&state, "raiser").await;
+    let out = tool(&state, "step_over", json!({})).await;
+    assert_eq!(reason(&out)["kind"], "signal", "{out}");
+    assert_eq!(reason(&out)["signal"], "SIGUSR1", "{out}");
+    assert_eq!(out["operation"]["completed"], false, "{out}");
+    assert_removed(pid, out["operation"]["target"].as_u64().unwrap(), &out);
+
+    // Threads: two spinners call caller -> shared too. run_to with tid stops main only;
+    // step_out from shared returns to main's caller frame although the spinners keep
+    // passing the internal breakpoint.
+    let out = tool(&state, "run_to", json!({ "addr": "shared", "tid": pid })).await;
+    assert_eq!(reason(&out)["kind"], "run_to", "{out}");
+    assert_eq!(reason(&out)["tid"].as_i64(), Some(pid), "{out}");
+    let threads = tool(&state, "list_threads", json!({})).await;
+    assert!(
+        threads["threads"].as_array().map(Vec::len).unwrap_or(0) >= 3,
+        "{threads}"
+    );
+    let mut passed = 0;
+    for _ in 0..20 {
+        let out = tool(&state, "step_out", json!({})).await;
+        assert_eq!(reason(&out)["kind"], "step_out", "{out}");
+        passed += out["operation"]["passed"].as_u64().unwrap();
+        assert_eq!(
+            reason(&out)["tid"].as_i64(),
+            Some(pid),
+            "main's return: {out}"
+        );
+        assert!(
+            reason(&out)["location"]
+                .as_str()
+                .is_some_and(|l| l.starts_with("caller")),
+            "{out}"
+        );
+        let again = tool(&state, "run_to", json!({ "addr": "shared", "tid": pid })).await;
+        assert_eq!(reason(&again)["tid"].as_i64(), Some(pid), "{again}");
+        passed += again["operation"]["passed"].as_u64().unwrap();
+    }
+    // The spinners ran through caller -> shared meanwhile and were stepped past.
+    assert!(passed > 0, "no other thread reached an internal breakpoint");
+    let limits = tool(&state, "breakpoint_limits", json!({})).await;
+    assert_eq!(limits["software"]["used"], 0, "{limits}");
+    {
+        let app = state.lock().await;
+        let internal = app.session.ir.nodes.values().any(|n| {
+            n.kind == crate::ir::NodeKind::Breakpoint
+                && n.props.get("runtime_id").and_then(Value::as_u64) > Some(1_000_000)
+        });
+        assert!(!internal, "an internal breakpoint reached the IR");
+    }
+
+    // A thread that exits inside the frame: step_out ends on the next stop (main's
+    // breakpoint after the join), with nothing left planted.
+    let after = tool(&state, "set_breakpoint", json!({ "addr": "after_threads" })).await;
+    let out = tool(&state, "run_to", json!({ "addr": "ender" })).await;
+    assert_eq!(reason(&out)["kind"], "run_to", "{out}");
+    assert_ne!(
+        reason(&out)["tid"].as_i64(),
+        Some(pid),
+        "the exiter thread: {out}"
+    );
+    let out = tool(&state, "step_out", json!({})).await;
+    assert_eq!(reason(&out)["kind"], "breakpoint", "{out}");
+    assert_eq!(reason(&out)["breakpoint_id"], after["id"], "{out}");
+    assert_eq!(out["operation"]["completed"], false, "{out}");
+    assert_removed(pid, out["operation"]["target"].as_u64().unwrap(), &out);
+
+    // step_out from main's outermost frames fails before running anything.
+    let err = call_tool("step_out", json!({ "frame": 255 }), &state)
+        .await
+        .expect_err("past the stack");
+    assert!(
+        format!("{err:#}").contains("nothing was resumed"),
+        "{err:#}"
+    );
+    let end = tool(&state, "continue", json!({ "timeout_ms": 10000 })).await;
+    assert!(
+        matches!(text(&reason(&end)["kind"]), "exiting" | "exited"),
+        "{end}"
+    );
+}

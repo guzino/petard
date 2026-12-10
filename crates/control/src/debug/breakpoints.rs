@@ -66,6 +66,25 @@ pub(super) struct Breakpoint {
     /// `threads` (#459): only these tids hit it. A DR slot is programmed on them only;
     /// an int3 traps every thread, and the others are stepped past it uncounted.
     pub(super) threads: Option<BTreeSet<i32>>,
+    /// An internal stop of `step_over`, `step_out` or `run_to` (#493): never listed,
+    /// removed when the operation ends.
+    pub(super) temp: Option<TempStop>,
+}
+
+/// Which hits end a `step_over`, `step_out` or `run_to` (#493) at its internal
+/// breakpoint: those of `tid` (any thread when `None`) whose `rsp` is `rsp` (the frame
+/// the operation returns to, so a deeper recursive return to the same address is passed
+/// by; any frame when `None`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct TempStop {
+    pub(super) tid: Option<i32>,
+    pub(super) rsp: Option<u64>,
+}
+
+impl TempStop {
+    pub(super) fn admits(&self, tid: i32, rsp: Option<u64>) -> bool {
+        self.tid.is_none_or(|t| t == tid) && self.rsp.is_none_or(|r| Some(r) == rsp)
+    }
 }
 
 /// The symbolic address a breakpoint was set with (#543).
@@ -457,6 +476,7 @@ impl DebugSession {
                         capture_exprs: None,
                         origin: None,
                         threads: None,
+                        temp: None,
                     },
                 );
                 self.sync_ir_breakpoints();
@@ -506,6 +526,7 @@ impl DebugSession {
                         capture_exprs: None,
                         origin: None,
                         threads: None,
+                        temp: None,
                     },
                 );
                 self.sync_ir_breakpoints();
@@ -537,7 +558,7 @@ impl DebugSession {
             .map(|s| {
                 s.breakpoints
                     .values()
-                    .filter(|b| matches!(b.kind, BreakpointKind::Software))
+                    .filter(|b| matches!(b.kind, BreakpointKind::Software) && b.temp.is_none())
                     .count()
             })
             .unwrap_or(0);

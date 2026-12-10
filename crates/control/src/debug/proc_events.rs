@@ -365,6 +365,11 @@ impl DebugSession {
         let mut reresolved = Vec::new();
         let mut dropped = Vec::new();
         for bp in old {
+            // An operation's internal stop (#493) belonged to the old image: it goes
+            // unlisted, and the operation ends on this stop.
+            if bp.temp.is_some() {
+                continue;
+            }
             let (id, kind, old_addr) = (bp.id, bp.kind.name(), bp.addr);
             let spec = bp.origin.as_ref().map(|o| o.spec.clone());
             let planted = self

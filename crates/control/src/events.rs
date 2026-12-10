@@ -496,9 +496,8 @@ pub fn now_ms() -> u64 {
 /// Pressed / released language for the op timeline.
 pub fn press_on_start(tool: &str) -> Option<&'static str> {
     match tool {
-        "set_breakpoint" | "stop" | "attach" | "launch" | "write_memory" | "step" | "step_over" => {
-            Some("pressed")
-        }
+        "set_breakpoint" | "stop" | "attach" | "launch" | "write_memory" | "step" | "step_over"
+        | "step_out" | "run_to" => Some("pressed"),
         "remove_breakpoint" | "continue" | "detach" | "reset" => Some("released"),
         _ => None,
     }
@@ -509,7 +508,9 @@ pub fn press_on_end(tool: &str, ok: bool) -> Option<&'static str> {
         return None;
     }
     match tool {
-        "write_memory" | "step" | "step_over" | "evaluate" | "continue" => Some("released"),
+        "write_memory" | "step" | "step_over" | "step_out" | "run_to" | "evaluate" | "continue" => {
+            Some("released")
+        }
         "set_breakpoint" | "stop" | "attach" | "launch" => Some("pressed"),
         "remove_breakpoint" | "detach" | "reset" => Some("released"),
         _ => None,

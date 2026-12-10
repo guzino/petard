@@ -163,6 +163,9 @@ impl DebugSession {
         // to other threads (#459).
         let (mut logged, mut skipped, mut resumed) = (0u64, 0u64, 0u64);
         let mut scoped = 0u64;
+        // `internal`: hits of a step_over / step_out / run_to breakpoint by another
+        // thread or frame (#493); reported here only when they reached the cap.
+        let mut internal = 0u64;
         let mut capped: Option<(&'static str, Option<u64>)> = None;
         let mut reason = loop {
             let mut reason = self.cont_inner(deadline)?;
@@ -176,6 +179,10 @@ impl DebugSession {
                 AutoResume::ScopedOut => {
                     resumed += 1;
                     scoped += 1;
+                }
+                AutoResume::Internal => {
+                    resumed += 1;
+                    internal += 1;
                 }
             }
             // A thread that did not take its SIGSTOP in time (#628) must be collected
@@ -197,7 +204,7 @@ impl DebugSession {
                 break reason;
             }
         };
-        if logged + skipped + scoped > 0 {
+        if logged + skipped + scoped > 0 || (internal > 0 && capped.is_some()) {
             let mut info = serde_json::json!({
                 "logged_hits": logged,
                 "condition_false_hits": skipped,
@@ -206,6 +213,9 @@ impl DebugSession {
             });
             if scoped > 0 {
                 info["scoped_skips"] = serde_json::json!(scoped);
+            }
+            if internal > 0 {
+                info["internal_passes"] = serde_json::json!(internal);
             }
             if let Some((cap, resumed_bp)) = capped {
                 info["cap"] = serde_json::json!(cap);

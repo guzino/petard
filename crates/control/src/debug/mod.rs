@@ -78,6 +78,7 @@ mod mem_regs;
 mod memory_profile;
 mod proc_events;
 mod resume;
+mod run_to;
 mod runtime_info;
 mod signal_ops;
 mod step;
