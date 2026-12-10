@@ -7877,7 +7877,7 @@ fn spaced(name: &str) -> String {
 /// A class's template parameters as [`spelling_verified`] reads them.
 enum Param<'a> {
     /// A type parameter and the type it holds, where it is (`None`: in the class's unit).
-    Type(Option<(Option<gimli::Unit<Reader<'a>>>, gimli::UnitOffset)>),
+    Type(Option<Box<(Option<gimli::Unit<Reader<'a>>>, gimli::UnitOffset)>>),
     /// A value parameter: its constant, when read, and its builtin type's name.
     Value(Option<Literal>, Option<String>),
     /// A template template parameter.
@@ -7903,7 +7903,8 @@ fn template_params<'a>(
         match e.tag() {
             gimli::DW_TAG_template_type_parameter => out.push(Param::Type(
                 e.attr_value(gimli::DW_AT_type)
-                    .and_then(|v| resolve_ref(dwarf, unit, v)),
+                    .and_then(|v| resolve_ref(dwarf, unit, v))
+                    .map(Box::new),
             )),
             gimli::DW_TAG_template_value_parameter => out.push(Param::Value(
                 value_literal(dwarf, unit, e),
@@ -8044,7 +8045,8 @@ fn spelling_verified<'a>(
                 }
                 (None, Param::Template) => leaf(a, c),
                 (None, Param::Type(_)) if !a.contains('<') && !c.contains('<') => leaf(a, c),
-                (None, Param::Type(Some((other, to)))) => {
+                (None, Param::Type(Some(held))) => {
+                    let (other, to) = &**held;
                     let u = other.as_ref().unwrap_or(unit);
                     type_verified(dwarf, a, c, u, *to, check, nest + 1, instances)
                 }
