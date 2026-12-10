@@ -46,7 +46,7 @@ const IGNORED_DIRS: [&str; 9] = [
 const IGNORED_EXTS: [&str; 6] = ["o", "so", "a", "obj", "pyc", "d"];
 const MAX_EXPORT_FILES: usize = 200;
 const MAX_EXPORT_BYTES: u64 = 25 * 1024 * 1024;
-const EVIDENCE_TOOLS: [&str; 18] = [
+const EVIDENCE_TOOLS: [&str; 19] = [
     "write_memory",
     "write_stdin",
     "asan_poison",
@@ -59,6 +59,7 @@ const EVIDENCE_TOOLS: [&str; 18] = [
     "send_signal",
     "read_memory",
     "set_breakpoint",
+    "catch_syscall",
     "evaluate",
     "step",
     "run_binary",

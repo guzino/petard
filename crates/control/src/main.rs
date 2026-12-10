@@ -34,12 +34,14 @@ mod signals;
 mod snapshot;
 mod surface;
 mod symbols;
+mod syscall_decode;
 mod syscalls;
 mod target_input;
 mod target_output;
 mod threads;
 mod tracer;
 mod trigger;
+mod value_render;
 
 use anyhow::Result;
 use clap::{Parser, ValueEnum};

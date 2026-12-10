@@ -9,6 +9,7 @@
 
 pub mod asan;
 pub mod classify;
+pub mod dirty;
 pub mod ledger;
 pub mod reads;
 pub mod scan;

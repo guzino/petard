@@ -2202,6 +2202,48 @@ impl Resolver {
             .map(str::to_string)
     }
 
+    /// Sized data (non-function) symbols overlapping runtime `[start, end)` of one module,
+    /// at most `cap` distinct names, in address order (#502: which globals a written page
+    /// holds).
+    pub fn data_symbols_in(&self, start: u64, end: u64, cap: usize) -> Vec<String> {
+        let Some(m) = self.module_at(start) else {
+            return Vec::new();
+        };
+        let (lo, hi) = (start.wrapping_sub(m.bias()), end.wrapping_sub(m.bias()));
+        // Symbols starting a little before `lo` (a large array) may still cover it.
+        let from = m
+            .info
+            .syms
+            .partition_point(|s| s.addr < lo)
+            .saturating_sub(8);
+        let mut out: Vec<String> = Vec::new();
+        for s in &m.info.syms[from..] {
+            if s.addr >= hi || out.len() >= cap {
+                break;
+            }
+            if s.func || s.size == 0 || s.addr + s.size <= lo || out.contains(&s.name) {
+                continue;
+            }
+            out.push(s.name.clone());
+        }
+        out
+    }
+
+    /// Loaded sections overlapping runtime `[start, end)` of one module, in address order
+    /// (#502).
+    pub fn sections_in(&self, start: u64, end: u64) -> Vec<String> {
+        let Some(m) = self.module_at(start) else {
+            return Vec::new();
+        };
+        let (lo, hi) = (start.wrapping_sub(m.bias()), end.wrapping_sub(m.bias()));
+        m.info
+            .sections
+            .iter()
+            .filter(|(s, size, _)| *s < hi && s + size > lo)
+            .map(|(_, _, name)| name.clone())
+            .collect()
+    }
+
     /// Runtime start and size of the sized function symbol covering `addr`.
     pub fn function_bounds(&self, addr: u64) -> Option<(u64, u64)> {
         let m = self.module_at(addr)?;
@@ -7843,7 +7885,22 @@ pub fn type_layout_live(
     depth: usize,
     live: Option<&VbaseReader<'_>>,
 ) -> Result<TypeLayout> {
-    with_dwarf(path, |dwarf| {
+    Ok(type_layout_with_graph(path, name, depth, live, None)?.0)
+}
+
+/// [`type_layout_live`] and, with `graph_depth`, the type as a [`dwarf_types::TypeGraph`]
+/// built that many records deep, from one read of the DWARF (#445): `type_layout` of an
+/// instance renders enums and strings with it. The graph is `None` when the name does
+/// not lead to one.
+pub fn type_layout_with_graph(
+    path: &str,
+    name: &str,
+    depth: usize,
+    live: Option<&VbaseReader<'_>>,
+    graph_depth: Option<usize>,
+) -> Result<(TypeLayout, Option<dwarf_types::TypeGraph>)> {
+    let mut graph = None;
+    let layout = with_dwarf(path, |dwarf| {
         let live = live.map(|read| Live {
             read,
             sizes: Default::default(),
@@ -7851,7 +7908,13 @@ pub fn type_layout_live(
             objects: Default::default(),
             names: Default::default(),
         });
-        find_type_layout(dwarf, name, depth, live.as_ref())
+        let found = find_type_layout(dwarf, name, depth, live.as_ref())?;
+        if let (Some(Ok((resolved, _, _))), Some(d)) = (&found, graph_depth) {
+            graph = [name, resolved.as_str()]
+                .into_iter()
+                .find_map(|n| dwarf_types::graph_in(dwarf, n, d).ok().flatten()?.ok());
+        }
+        Ok(found)
     })?
         .ok_or_else(|| {
             anyhow!(
@@ -7859,7 +7922,8 @@ pub fn type_layout_live(
             )
         })?
         // A name several DWARF types answer to is refused as such, not as unreadable DWARF.
-        .map_err(|ambiguous| anyhow!(ambiguous))
+        .map_err(|ambiguous| anyhow!(ambiguous))?;
+    Ok((layout, graph))
 }
 
 /// A definition a requested type name may mean, as [`named_definitions`] finds it.
@@ -8939,6 +9003,42 @@ fn head_hash(name: &str) -> u64 {
     h.finish()
 }
 
+/// A base type spelling with its words in one order, so gcc's and clang's spellings and
+/// a C programmer's meet (`unsigned long`, `long unsigned int`, `unsigned long int`):
+/// `int` beside another word and `signed` (but in `signed char`) are dropped, and the
+/// rest sorted. A spelling with any other word is returned as written.
+pub(crate) fn base_type_key(name: &str) -> String {
+    const WORDS: [&str; 8] = [
+        "int", "signed", "unsigned", "short", "long", "char", "double", "float",
+    ];
+    let mut words: Vec<&str> = name.split_whitespace().collect();
+    if words.is_empty() || !words.iter().all(|w| WORDS.contains(w)) {
+        return name.trim().to_string();
+    }
+    if !words.contains(&"char") {
+        words.retain(|w| *w != "signed");
+    }
+    if words.len() > 1 {
+        words.retain(|w| *w != "int");
+    }
+    if words.is_empty() {
+        return "int".into();
+    }
+    words.sort_unstable();
+    words.join(" ")
+}
+
+#[cfg(test)]
+thread_local! {
+    /// [`TypeNameIndex`] builds on this thread, so a test can tell a cached lookup.
+    pub(crate) static NAME_INDEX_BUILDS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+fn note_name_index_build() {
+    NAME_INDEX_BUILDS.with(|n| n.set(n.get() + 1));
+}
+
 /// One DIE a [`TypeNameIndex`] holds: its scope step, its unit (offset in `.debug_types`
 /// when `in_types`, else `.debug_info`) and its offset there.
 #[derive(Debug, Clone, Copy)]
@@ -8963,6 +9063,14 @@ struct TypeNameIndex {
     /// included, in unit and DIE order (`.debug_info` first): the scoped name of a
     /// member's type by where it is.
     by_offset: Vec<NamedTypeAt>,
+    /// The first base type of each spelling, by [`base_type_key`] (`print_value`, #445).
+    bases: HashMap<Box<str>, NamedTypeAt>,
+    /// Named enumeration definitions by [`head_hash`] (`print_value`).
+    enums: HashMap<u64, Vec<NamedTypeAt>>,
+    /// Variables with a location outside every function (globals, statics, namespace
+    /// members), by name and by scoped name, in unit and DIE order (`print_value`).
+    variables: HashMap<Box<str>, Vec<NamedTypeAt>>,
+    variable_count: usize,
     /// `false` when the file has more than [`MAX_INDEXED_NAMED_TYPES`] (then unused).
     complete: bool,
     /// Each unit's abbreviations as read by an earlier lookup, by their offset in
@@ -8982,9 +9090,15 @@ impl TypeNameIndex {
             steps: vec![(0, "".into())],
             by_head: HashMap::new(),
             by_offset: Vec::new(),
+            bases: HashMap::new(),
+            enums: HashMap::new(),
+            variables: HashMap::new(),
+            variable_count: 0,
             complete: true,
             abbreviations: Mutex::new(HashMap::new()),
         };
+        #[cfg(test)]
+        note_name_index_build();
         let mut interned: HashMap<u64, Vec<u32>> = HashMap::new();
         let mut intern = |steps: &mut Vec<(u32, Box<str>)>, parent: u32, name: &str| -> u32 {
             use std::hash::{Hash, Hasher};
@@ -9027,13 +9141,17 @@ impl TypeNameIndex {
             // type units define a class or enumeration outside its namespace).
             let mut declared: HashMap<gimli::UnitOffset, u32> = HashMap::new();
             let mut scopes: Vec<u32> = Vec::new();
+            // Whether each scope is inside a function (its variables are locals).
+            let mut in_code: Vec<bool> = Vec::new();
             let mut entries = unit.entries();
             while let Ok(Some(e)) = entries.next_dfs() {
                 let Ok(d) = usize::try_from(e.depth()) else {
                     continue;
                 };
                 scopes.truncate(d);
+                in_code.truncate(d);
                 let parent = scopes.last().copied().unwrap_or(0);
+                let code = in_code.last().copied().unwrap_or(false);
                 if matches!(
                     e.tag(),
                     gimli::DW_TAG_compile_unit
@@ -9041,7 +9159,20 @@ impl TypeNameIndex {
                         | gimli::DW_TAG_partial_unit
                 ) {
                     scopes.push(0);
+                    in_code.push(false);
                     continue;
+                }
+                in_code.push(
+                    code || matches!(
+                        e.tag(),
+                        gimli::DW_TAG_subprogram
+                            | gimli::DW_TAG_lexical_block
+                            | gimli::DW_TAG_inlined_subroutine
+                    ),
+                );
+                if !in_types && !code && !index.add_value_name(dwarf, &unit, unit_at, e, parent) {
+                    index.give_up();
+                    return index;
                 }
                 let classy = matches!(
                     e.tag(),
@@ -9104,9 +9235,7 @@ impl TypeNameIndex {
                     if (classy || enumeration) && !name.is_empty() {
                         count += 1;
                         if count > MAX_INDEXED_NAMED_TYPES {
-                            index.complete = false;
-                            index.by_head.clear();
-                            index.by_offset.clear();
+                            index.give_up();
                             return index;
                         }
                         let at = NamedTypeAt {
@@ -9118,6 +9247,9 @@ impl TypeNameIndex {
                         index.by_offset.push(at);
                         if classy && is_named_type(e) {
                             index.by_head.entry(head_hash(&name)).or_default().push(at);
+                        }
+                        if enumeration && e.attr_value(gimli::DW_AT_declaration).is_none() {
+                            index.enums.entry(head_hash(&name)).or_default().push(at);
                         }
                     }
                 }
@@ -9134,6 +9266,72 @@ impl TypeNameIndex {
             }
         }
         index
+    }
+
+    /// Too many DIEs to index: nothing is kept, and lookups walk the units.
+    fn give_up(&mut self) {
+        self.complete = false;
+        self.by_head.clear();
+        self.by_offset.clear();
+        self.bases.clear();
+        self.enums.clear();
+        self.variables.clear();
+    }
+
+    /// Adds `e` of `.debug_info` (outside every function, under the scope `parent`) when
+    /// it is a base type or a variable with a location; `false` once the index is full.
+    fn add_value_name<'a>(
+        &mut self,
+        dwarf: &gimli::Dwarf<Reader<'a>>,
+        unit: &gimli::Unit<Reader<'a>>,
+        unit_at: usize,
+        e: &gimli::DebuggingInformationEntry<Reader<'a>>,
+        parent: u32,
+    ) -> bool {
+        let at = NamedTypeAt {
+            step: parent,
+            in_types: false,
+            unit: unit_at,
+            die: e.offset(),
+        };
+        match e.tag() {
+            gimli::DW_TAG_base_type => {
+                if let Some(name) = die_name(dwarf, unit, e) {
+                    self.bases.entry(base_type_key(&name).into()).or_insert(at);
+                }
+            }
+            gimli::DW_TAG_variable if e.attr_value(gimli::DW_AT_location).is_some() => {
+                // A definition of a declared variable (a C++ static member, a namespace
+                // member defined outside it) is named on the declaration.
+                let declared = match e.attr_value(gimli::DW_AT_specification) {
+                    Some(gimli::AttributeValue::UnitRef(o)) => Some(o),
+                    _ => None,
+                };
+                let own = die_name(dwarf, unit, e);
+                let name = own.or_else(|| {
+                    let d = unit.entry(declared?).ok()?;
+                    die_name(dwarf, unit, &d)
+                });
+                let Some(name) = name else {
+                    return true;
+                };
+                let scoped = match declared {
+                    Some(o) => qualified_name(dwarf, unit, o)
+                        .map(|q| q.trim_start_matches("::").to_string()),
+                    None => self.full_name(parent).map(|p| format!("{p}::{name}")),
+                };
+                self.variable_count += 1;
+                if self.variable_count > MAX_INDEXED_NAMED_TYPES {
+                    return false;
+                }
+                if let Some(q) = scoped.filter(|q| *q != name) {
+                    self.variables.entry(q.into()).or_default().push(at);
+                }
+                self.variables.entry(name.into()).or_default().push(at);
+            }
+            _ => {}
+        }
+        true
     }
 
     /// The unit at `offset` of `.debug_types` (`in_types`) or `.debug_info`, its
@@ -9223,6 +9421,8 @@ fn layout_target<'a>(
 }
 
 type Reader<'a> = gimli::EndianSlice<'a, gimli::RunTimeEndian>;
+
+pub mod dwarf_types;
 
 /// `DW_AT_data_member_location` of `m` in bytes: a constant, or the block holding a lone
 /// `DW_OP_plus_uconst N` that gcc and clang write at DWARF 2 (#638); any other expression
@@ -11963,6 +12163,8 @@ struct OriginInfo {
     name: Option<String>,
     /// C name, byte size and scalar kind of the type.
     ty: Option<(String, Option<u64>, Option<ScalarKind>)>,
+    /// Where the type DIE is (for [`dwarf_types::frame_variables_with_graphs`]).
+    ty_die: Option<dwarf_types::TypeDie>,
     /// How the Itanium C++ ABI passes and returns the type (see [`call_passing`]); filled
     /// only with [`OriginMode::ReturnPassing`].
     ty_passing: CallPassing,
@@ -12030,6 +12232,7 @@ fn origin_info_with<'a>(
             if let Some(v) = die.attr_value(gimli::DW_AT_type) {
                 info.ty = resolve_ref(dwarf, unit, v).map(|(other, o)| {
                     let u = other.as_ref().unwrap_or(unit);
+                    info.ty_die = Some((in_types(u), u.header.offset().0, o.0));
                     let (n, s) = describe_type(dwarf, u, o, 0);
                     if let OriginMode::ReturnPassing(definitions) = mode {
                         info.ty_passing = call_passing(dwarf, u, o, definitions);
@@ -13508,6 +13711,8 @@ pub struct FrameVar {
     /// expression (typical at -O0) holds only once the prologue has run.
     pub location_listed: bool,
     pub decl_line: Option<u64>,
+    /// Where the type DIE is: [`dwarf_types::frame_variables_with_graphs`] builds its type graph.
+    pub type_die: Option<dwarf_types::TypeDie>,
 }
 
 /// A function's return type: name, byte size and scalar kind (`None` for aggregates);
@@ -13527,17 +13732,9 @@ pub struct FrameScope {
     pub body_start: Option<u64>,
 }
 
-/// Parameters and locals in scope at module-relative `rel_pc`, from the DWARF of `path`.
-/// Lexical blocks count only when they cover the pc; inlined callees are left out.
-pub fn frame_variables(path: &str, rel_pc: u64) -> Result<FrameScope> {
-    with_dwarf(path, |dwarf| find_frame_scope(dwarf, rel_pc))?.ok_or_else(|| {
-        anyhow!("no DWARF function covers pc 0x{rel_pc:x} in {path} (built with -g?)")
-    })
-}
-
 /// How the Itanium C++ ABI returns the return type of the function covering `rel_pc` in
 /// `path`: a class non-trivial for the purposes of calls comes back through a hidden
-/// pointer (sret) whatever its size. Separate from [`frame_variables`] because classifying
+/// pointer (sret) whatever its size. Separate from [`find_frame_scope`] because classifying
 /// a declaration-only class reads the whole DWARF; only `force_return` needs it.
 /// Returns the [`ReturnType`] with its passing; only
 /// an aggregate (no scalar kind) is classified, a scalar is `Value`. One DWARF read.
@@ -13589,6 +13786,9 @@ fn find_subprogram<'a>(
     Ok(None)
 }
 
+/// Parameters and locals in scope at module-relative `rel_pc` (lexical blocks only when
+/// they cover the pc; inlined callees are left out), read by
+/// [`dwarf_types::frame_variables_with_graphs`].
 fn find_frame_scope(dwarf: &gimli::Dwarf<Reader<'_>>, rel_pc: u64) -> Result<Option<FrameScope>> {
     let Some((unit, offset)) = find_subprogram(dwarf, rel_pc)? else {
         return Ok(None);
@@ -13712,6 +13912,7 @@ fn collect_vars<'a>(
                         .attr_value(gimli::DW_AT_location)
                         .is_some_and(|a| !matches!(a, gimli::AttributeValue::Exprloc(_))),
                     decl_line: info.decl_line,
+                    type_die: info.ty_die,
                 });
             }
             gimli::DW_TAG_lexical_block => {

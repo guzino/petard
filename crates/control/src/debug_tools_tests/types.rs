@@ -327,7 +327,9 @@ async fn frame_locals_name_types_from_their_type_units() {
             .find(|v| v["name"] == "m")
             .unwrap();
         assert_eq!(m["kind"], "unsigned", "{run}: {m}");
-        assert_eq!(m["value"], "200", "{run}: {m}");
+        // By enumerator name (#445); the raw byte stays beside it.
+        assert_eq!(m["value"], "B", "{run}: {m}");
+        assert_eq!(m["raw_hex"], "0xc8", "{run}: {m}");
         let caller = tool(&state, "frame_locals", json!({ "frame": 1 })).await;
         let caller = caller.to_string();
         assert!(

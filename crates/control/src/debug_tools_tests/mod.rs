@@ -13,6 +13,7 @@
 //! - `census`: `thread_census`: lock owners, wait-for cycles and what each thread waits on.
 //! - `cond_atoms`: The `tid`, `thread_name` and `caller()` condition atoms.
 //! - `detach`: `detach`: held signals, late threads, watchpoints and the user's SIGSTOP.
+//! - `dirty_pages`: `dirty_pages`: pages a run wrote, Petard's own writes told apart.
 //! - `exec_churn`: Threads Petard was never told about: exec under thread creation.
 //! - `exec_vfork`: Breakpoints across vfork children and exec.
 //! - `exit`: Exit stops (`stop_at_exit`) and process ends with other threads stopped.
@@ -28,6 +29,7 @@
 //! - `maps`: `maps` filters and paging over 2000 regions.
 //! - `memory_view`: The memory view across stops, exits and targets.
 //! - `pins`: Pinned ranges, `changed` and `maps_changed` at stops, `memory_diff`.
+//! - `print_value`: `print_value` and the values `frame_locals` and `type_layout` render.
 //! - `proc_events`: Fork, vfork, exec and clone events on stops.
 //! - `run_to`: `step_over`, `step_out` with the return value, and `run_to`.
 //! - `sanitizer`: AddressSanitizer targets stopped at the bad access, shadow memory, the
@@ -40,6 +42,7 @@
 //! - `step_pc`: The stop pc on every stop and the instruction a step lands on.
 //! - `step_onto`: Hardware and software breakpoints at one address, and steps landing on them.
 //! - `symbols`: Symbols, demangling, reverse lookups, perf maps and disassembly.
+//! - `syscall_catch`: Syscall catchpoints: decoded entry and exit stops, filters, logging, exec.
 //! - `syscall_stops`: Breakpoints at syscalls, syscall-entry state and real-time signals.
 //! - `thread_scope`: Breakpoints and watchpoints scoped to threads (`threads`).
 //! - `threads`: Breakpoints and steps in worker threads, thread listing and held traps.
@@ -67,6 +70,7 @@ mod census;
 mod clone_process;
 mod cond_atoms;
 mod detach;
+mod dirty_pages;
 mod exec_churn;
 mod exec_vfork;
 mod exit;
@@ -85,6 +89,7 @@ mod maps;
 mod memory_profile;
 mod memory_view;
 mod pins;
+mod print_value;
 mod proc_events;
 mod run_to;
 mod sanitizer;
@@ -96,6 +101,7 @@ mod step_off;
 mod step_onto;
 mod step_pc;
 mod symbols;
+mod syscall_catch;
 mod syscall_stops;
 mod thread_scope;
 mod threads;

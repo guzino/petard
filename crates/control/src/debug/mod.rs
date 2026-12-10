@@ -23,6 +23,7 @@
 //! - `mem_regs`: memory and register reads/writes.
 //! - `fp_regs`: x87, SSE and AVX registers (FXSAVE and XSAVE regsets).
 //! - `maps_query`: `maps` filters and paging.
+//! - `dirty`: `dirty_pages`, the pages a run wrote, from soft-dirty bits.
 //! - `force_return`: popping a frame with a typed return value.
 //! - `unwind`: backtraces and frame locals.
 //! - `symbols_view`: symbol/address lookups, address classes, disassembly.
@@ -72,6 +73,7 @@ mod attach_stop;
 mod blocked;
 mod breakpoints;
 mod census;
+mod dirty;
 mod fault;
 mod file_image;
 mod force_return;
@@ -89,6 +91,7 @@ mod mem_regs;
 mod memory_profile;
 mod modules;
 mod pins;
+mod print_value;
 mod proc_events;
 mod resume;
 mod run_to;
@@ -100,6 +103,7 @@ mod step;
 mod step_off;
 mod stop_report;
 mod symbols_view;
+mod syscall_catch;
 mod tasks;
 mod thread_scope;
 mod threads_info;
@@ -127,6 +131,7 @@ use self::launch::*;
 pub use self::leftover::detach_stopped_leftovers;
 use self::leftover::*;
 use self::mem_regs::*;
+pub use self::print_value::PrintValueArgs;
 use self::proc_events::*;
 #[cfg(test)]
 pub(crate) use self::proc_events::{BORN_AS_ADOPTED_FOR, CLONE_EVENTS_LOST_FOR};
@@ -139,6 +144,7 @@ pub use self::sanitizer::SanitizerMode;
 use self::sanitizer::*;
 #[cfg(test)]
 pub(crate) use self::step_off::REPLANT_ESRCH_ONCE_FOR;
+pub use self::syscall_catch::CatchSyscallArgs;
 /// Tests only: `resume::TIMEOUT_STOP_GRACE`, for the test helpers' deadlines (#707).
 #[cfg(test)]
 pub(crate) const TIMEOUT_STOP_GRACE_FOR_TEST: Duration = TIMEOUT_STOP_GRACE;
@@ -154,6 +160,7 @@ pub(crate) use self::step_off::{
     STEP_OFF_PASSES_FOR_TEST, STEP_OFF_RETRIES_AWAITING_SIGTRAP_FOR_TEST,
 };
 use self::stop_report::PastSite;
+use self::syscall_catch::*;
 #[cfg(test)]
 pub(crate) use self::tasks::ABANDON_WAIT;
 #[cfg(test)]
@@ -287,6 +294,11 @@ pub struct StopReason {
     /// reads -ENOSYS until the call runs on the next resume.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub syscall_entry: Option<Value>,
+    /// `kind: "syscall"` (#480): the call a syscall catchpoint stopped at, `{nr, name,
+    /// abi, when, args, decoded?, ret?, ret_hex?, errno?, errno_name?, restart_of?,
+    /// entry_seen?, note?}`. `breakpoint_id` is the catchpoint's id.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub syscall: Option<Value>,
     /// Breakpoints an exec in the target looked up again and planted in the new image
     /// (same id): `[{id, kind, spec, old_addr_hex, addr, addr_hex, location}]` (#543).
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -418,6 +430,9 @@ struct TargetSlot {
     /// Which signals stop `continue` and which are delivered (`signal_policy`, #489).
     /// Every launch or attach starts from the defaults.
     signal_policy: SignalPolicy,
+    /// Syscall catchpoints (`catch_syscall`, #480) by id, in the breakpoint id space.
+    /// While any is enabled for a thread, that thread is resumed with `PTRACE_SYSCALL`.
+    syscall_catches: BTreeMap<u64, SyscallCatch>,
 }
 
 impl TargetSlot {
@@ -782,6 +797,8 @@ pub struct DebugSession {
     memory: Arc<MemoryView>,
     pub ir: IrGraph,
     symbols: SymbolCache,
+    /// `dirty_pages` arms by target pid (#502).
+    dirty: dirty::DirtyStore,
     /// Output of the most recent launched target, kept after it exits for `read_output`.
     last_output: Option<(i32, Arc<OutputCapture>)>,
     hit_log: HitLog,
@@ -817,6 +834,9 @@ pub struct DebugSession {
     blocked_on: Option<blocked::BlockedOn>,
     /// Pinned memory ranges and each target's mappings at its last stop (#501).
     pins: pins::PinStore,
+    /// Syscall catchpoint hits the running `continue` logged and resumed past without a
+    /// stop, and those whose condition was false (#480): added to its `logged`.
+    syscall_auto: (u64, u64),
     /// Memory guards' session state: stale ones, pending notices (#503).
     guards: guards::GuardStore,
 }
@@ -830,6 +850,7 @@ impl DebugSession {
             memory: Arc::new(MemoryView::default()),
             ir: IrGraph::new(),
             symbols: SymbolCache::default(),
+            dirty: dirty::DirtyStore::default(),
             last_output: None,
             hit_log: HitLog::default(),
             previous_hit_log: None,
@@ -845,6 +866,7 @@ impl DebugSession {
             triggers: Vec::new(),
             blocked_on: None,
             pins: pins::PinStore::default(),
+            syscall_auto: (0, 0),
             guards: guards::GuardStore::default(),
         }
     }
@@ -998,6 +1020,8 @@ impl DebugSession {
     }
 
     fn forget_pid(&mut self, pid: i32, state: &str) {
+        // Its dirty_pages arm and copy go with it (#841).
+        self.dirty.forget(pid, state);
         self.guards_forget(pid);
         self.ir_set_process(pid, state, "session_clear");
         self.memory.gone(pid, state, None);

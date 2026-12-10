@@ -252,6 +252,31 @@ fn diff_rows(pin: &Pin, old: &[u8], new: &[u8]) -> Vec<Value> {
     rows
 }
 
+/// Changed-byte spans between two copies of the memory at `addr`, as untyped pin rows
+/// without a pin (`addr_hex`, `span`, `old_hex`, `new_hex`, `bytes`): `dirty_pages`
+/// diffs (#502).
+pub(super) fn byte_spans(addr: u64, old: &[u8], new: &[u8]) -> Vec<Value> {
+    let pin = Pin {
+        id: 0,
+        pid: 0,
+        addr,
+        len: old.len(),
+        type_name: None,
+        label: None,
+        fields: Vec::new(),
+        pinned: Vec::new(),
+        last: Vec::new(),
+        unreadable: None,
+    };
+    let mut rows = diff_rows(&pin, old, new);
+    for row in &mut rows {
+        if let Some(o) = row.as_object_mut() {
+            o.remove("pin");
+        }
+    }
+    rows
+}
+
 /// The leaf members of a type layout, for field attribution: members that have members
 /// of their own (`hdr` of `hdr.len`, a base class) are covered by those.
 fn leaf_fields(members: &[crate::symbols::Member]) -> Vec<Field> {

@@ -254,10 +254,12 @@ pub fn is_debugger_tool(name: &str) -> bool {
             | "hit_summary"
             | "hit_log"
             | "type_layout"
+            | "print_value"
             | "frame_locals"
             | "disassemble"
             | "set_breakpoint"
             | "remove_breakpoint"
+            | "catch_syscall"
             | "breakpoint_limits"
             | "read_memory"
             | "write_memory"
@@ -267,6 +269,7 @@ pub fn is_debugger_tool(name: &str) -> bool {
             | "unpin_memory"
             | "list_pins"
             | "memory_diff"
+            | "dirty_pages"
             | "get_regs"
             | "set_regs"
             | "force_return"
@@ -760,6 +763,20 @@ pub fn tool_schemas() -> Value {
             }
         },
         {
+            "name": "dirty_pages",
+            "description": "Which pages a run wrote (#502), from the kernel's soft-dirty bits. At a stop, arm: true clears the target's bits (writable regions over 256 MiB are skipped unless include_large; diff: true also copies writable memory, at most 32 MiB, to byte-diff against later). At a later stop, {} lists the writable pages written since: regions [{region, path, perms, start_hex, end_hex, pages, ranges: [{start_hex, end_hex, pages, label, class, sections, symbols, also_petard}]}] with coalesced ranges (at most 50; ranges_total, truncated), the addr_info label of each range and, in a module image, the data symbols it holds; total_pages, since_epoch, method (pagemap_scan on Linux 6.7+, else pagemap). Pages only Petard wrote (write_memory, breakpoints in writable memory) are left out and counted in petard_only_pages; a page the program wrote as well, other bytes or over Petard's own, has also_petard; a page whose other writer cannot be told is kept as also_petard and counted in petard_unknown_pages. With an arm-time copy, diff lists changed byte spans [{addr_hex, span, old_hex, new_hex, bytes}] (at most 100, only when at most 256 pages were written). Mappings created or grown since the arm (new mmaps, thread stacks, brk growth), which the kernel marks soft-dirty whole, never count missing pages; their present pages count as written only when the arm-time copy shows a change, else they are listed apart in new_or_grown_since_arm [{region, start_hex, end_hex, change: new|grown|flagged, present_pages, ranges}] with new_or_grown_pages. Without diff, a later adjacent mmap that merges into an old mapping demotes that mapping's written pages to grown; arm with diff: true to keep them as written. A region backed by huge pages says so (thp_kib or page_kib, granularity_note). rearm: true arms again after the report. method: auto (default), pagemap or pagemap_scan; the pagemap fallback scans at most 16 GiB of one region even with include_large. An exec, exit, detach or reset drops the arm and its copy, and the next call says which. Without soft-dirty support (kernel without CONFIG_MEM_SOFT_DIRTY) the result is {supported: false, status: unsupported, reason}.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "arm": { "type": "boolean", "description": "Clear the soft-dirty bits now (start a new interval)" },
+                    "diff": { "type": "boolean", "description": "With arm: copy writable memory to diff against; with a report: false skips the diff" },
+                    "include_large": { "type": "boolean", "description": "With arm: also scan writable regions over 256 MiB" },
+                    "rearm": { "type": "boolean", "description": "After the report, arm again" },
+                    "method": { "type": "string", "enum": ["auto", "pagemap", "pagemap_scan"], "description": "How the bits are read (default auto: pagemap_scan when the kernel has it)" }
+                }
+            }
+        },
+        {
             "name": "get_regs",
             "description": "Get registers (x86_64) of the current thread and pc_location (symbol+off (file:line) of rip). set gp (default): regs holds the general-purpose values as integers (pass them back to set_regs); regs_hex has the same keys as lowercase \"0x...\" strings, for tag bits, alignment and pointer-compression cage bases. set fp: x87 (fcw/fsw/ftw/fop/fip/fdp, top, rounding, precision, raised/unmasked exceptions, st0-st7 as 80-bit hex plus an f64 approximation) and mxcsr (value, hex, rounding, flush_to_zero, denormals_are_zero, raised, unmasked, mask). set sse: mxcsr and xmm0-xmm15. set avx: mxcsr, ymm0-ymm15 and xstate (xstate_bv, xcr0, components, sizes); an error when the CPU has no AVX. set all: regs, regs_hex, x87, mxcsr, xmm, and ymm and xstate when AVX is there. Vector registers are {hex} plus, with view, lanes from lane 0 up. AVX-512 (k0-k7, zmm) is not read.",
             "inputSchema": {
@@ -844,7 +861,7 @@ pub fn tool_schemas() -> Value {
         },
         {
             "name": "type_layout",
-            "description": "DWARF layout of a struct/union/typedef in the target binary, one line per member: `+offset name: type [size]`. offset is null when unknown (a DWARF location expression Petard does not evaluate, a bitfield it cannot place): `+?` in the line, and no address, value or write. A bitfield line reads `bits a..b of the struct (bytes c..d, type size n)` in place of `[size]` (bit_offset/bit_size per member), or `N bits at an unknown position (type size n)` when its bits cannot be placed (bit_offset null); on a big-endian target bits count from each byte's most significant bit. A C++ base class is a member named by its class, `+offset Base: base struct Base [size]` (base: true; scoped, e.g. `n1::B` or `::A`, when another member or base takes its name; a class named only by a typedef takes the typedef's name, e.g. `n1::T`; depth expands its members as `Base.b0`); a virtual base reads `+? V: virtual base struct V [size]` (virtual: true, offset null) unless addr is given, when its offset is read from the instance's vtable (offset_from_vtable: true). With addr (an address or symbol), also each member's address and current scalar value (`@0x… = v`), so a field can be read or watched by name; a pointer that lands on a symbol shows it (`= 0x… <g_pair>`). depth=N expands nested struct/union members N levels (`hdr.len`, offsets from the outer struct). For large structs pass fields to list only matching members; member_count is the full count. detail=true returns per-member objects. To change a field, use write_memory with type + field + value.",
+            "description": "DWARF layout of a struct/union/typedef in the target binary, one line per member: `+offset name: type [size]`. offset is null when unknown (a DWARF location expression Petard does not evaluate, a bitfield it cannot place): `+?` in the line, and no address, value or write. A bitfield line reads `bits a..b of the struct (bytes c..d, type size n)` in place of `[size]` (bit_offset/bit_size per member), or `N bits at an unknown position (type size n)` when its bits cannot be placed (bit_offset null); on a big-endian target bits count from each byte's most significant bit. A C++ base class is a member named by its class, `+offset Base: base struct Base [size]` (base: true; scoped, e.g. `n1::B` or `::A`, when another member or base takes its name; a class named only by a typedef takes the typedef's name, e.g. `n1::T`; depth expands its members as `Base.b0`); a virtual base reads `+? V: virtual base struct V [size]` (virtual: true, offset null) unless addr is given, when its offset is read from the instance's vtable (offset_from_vtable: true). With addr (an address or symbol), also each member's address and current scalar value (`@0x… = v`), so a field can be read or watched by name; a pointer that lands on a symbol shows it (`= 0x… <g_pair>`); an enum member reads by name (`= BLUE`, flags `= (A | B)`), a char array or char * as its string (`= \"GET\"`, `= 0x… \"hi\"`; value_text with detail). depth=N expands nested struct/union members N levels (`hdr.len`, offsets from the outer struct). For large structs pass fields to list only matching members; member_count is the full count. detail=true returns per-member objects. To change a field, use write_memory with type + field + value.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -855,6 +872,22 @@ pub fn tool_schemas() -> Value {
                     "detail": { "type": "boolean", "default": false }
                 },
                 "required": ["type"]
+            }
+        },
+        {
+            "name": "print_value",
+            "description": "A typed value at an address rendered gdb-like within a budget, read-only: `{len = 3, next = 0x55d0… -> {key = 7, next = 0x0}, name = \"GET\", '\\000' <repeats 12 times>, flags = (FLAG_A | FLAG_B), data = {1, 2, 3, 4... (+36)}}`. Structs and unions show every member (a union all of its members, each read from the same bytes), anonymous members inline, bitfields as their value; arrays up to max_elems with runs of more than 10 equal elements collapsed (`0 <repeats 12 times>`); char arrays and char * as C strings (escaped, up to max_string); enums by enumerator name, flag enums as `(A | B)` with `unknown: 0x..` for unnamed bits, other values as numbers; pointers as `0x… <symbol>`, `0x0` for NULL, followed one level per depth (`-> {...}`), `<cycle>` when they point back into the value being printed, `<unreadable>` when the target cannot be read; function pointers by symbol. A flexible array member reads `<flexible array at 0x…, length unknown>`. Every cut is marked in the text (`{...}` at depth, `... (+N)` elements, `...` after a string, `<max_bytes>`, `... <max_output>`) and named in truncated_by (depth, elements, string, max_bytes, max_output); truncated is true when any applied. max_bytes caps the target bytes read in all. Returns {type, addr_hex, size, text, truncated, truncated_by, bytes_read, module}. A C expression (`expr`, `frame`) is not taken yet: it waits for the evaluator (#443).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "addr": { "type": ["integer", "string"], "description": "Address of the value: integer, \"0x..\" hex, symbol or &symbol, symbol+off, or a register expression ($rdi, *(u64)($rsp+8))" },
+                    "type": { "type": "string", "description": "C type of the value: struct obj, union u, enum e, a typedef or base type, with * and [N] (char *, int[40], struct node *[4]). Optional when addr names a global variable: its DWARF type is used" },
+                    "depth": { "type": "integer", "default": 2, "minimum": 0, "maximum": 8, "description": "Levels of nested structs and followed pointers" },
+                    "max_elems": { "type": "integer", "default": 16, "minimum": 1, "maximum": 1000, "description": "Array elements shown per array (a collapsed run counts once)" },
+                    "max_bytes": { "type": "integer", "default": 4096, "minimum": 1, "maximum": 1048576, "description": "Target bytes read in all" },
+                    "max_string": { "type": "integer", "default": 256, "minimum": 1, "maximum": 65536, "description": "Characters shown per string" }
+                },
+                "required": ["addr"]
             }
         },
         {
@@ -879,7 +912,7 @@ pub fn tool_schemas() -> Value {
         },
         {
             "name": "frame_locals",
-            "description": "Parameters and locals of a stack frame by name, from DWARF: one line per variable, `param p: int * @0x7ffe… = 0x7ffe…` (address and current scalar value) or `local n: long (in rbx) = 5`. frame 0 is the innermost (as numbered by backtrace). Stack and static variables work in every frame. Register-held ones: every register in frame 0 and in a frame a signal interrupted (from its ucontext); in callers the callee-saved registers the unwinder recovered (rbx, rbp, r12-r15, from the CFI's saved slots, detail via `unwound rbx`), while caller-saved ones (rax, rcx, rdx, rsi, rdi, r8-r11) say `caller-saved register, not preserved across the call`. Pass names to keep only matching variables, detail=true for per-variable objects with the DWARF location.",
+            "description": "Parameters and locals of a stack frame by name, from DWARF: one line per variable, `param p: int * @0x7ffe… = 0x7ffe…` (address and current scalar value) or `local n: long (in rbx) = 5`; a struct or array (a struct parameter by value included) shows compactly as print_value renders it (depth 1, 4 elements: `= {len = 3, next = 0x…, name = \"GET\", arr = {1, 2, 3, 4... (+36)}}`), an enum by name, a char * with its string. frame 0 is the innermost (as numbered by backtrace). Stack and static variables work in every frame. Register-held ones: every register in frame 0 and in a frame a signal interrupted (from its ucontext); in callers the callee-saved registers the unwinder recovered (rbx, rbp, r12-r15, from the CFI's saved slots, detail via `unwound rbx`), while caller-saved ones (rax, rcx, rdx, rsi, rdi, r8-r11) say `caller-saved register, not preserved across the call`. Pass names to keep only matching variables, detail=true for per-variable objects with the DWARF location.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -978,7 +1011,7 @@ pub fn tool_schemas() -> Value {
         },
         {
             "name": "remove_breakpoint",
-            "description": "Remove a software or hardware breakpoint by id.",
+            "description": "Remove a software or hardware breakpoint, a watchpoint or a syscall catchpoint (catch_syscall) by id.",
             "inputSchema": {
                 "type": "object",
                 "properties": { "id": { "type": "integer" } },
@@ -986,8 +1019,23 @@ pub fn tool_schemas() -> Value {
             }
         },
         {
+            "name": "catch_syscall",
+            "description": "Stop (or log) when the target makes chosen system calls, at their entry, exit or both (default exit), whichever way they are made: libc wrappers, raw syscall instructions, static or Go binaries, int 0x80. Returns {id} in the breakpoint id space: remove_breakpoint removes it, hit_summary and hit_log show its logged hits, breakpoint_limits lists it under syscall_catches. A stop has stop_reason.kind \"syscall\", breakpoint_id the catchpoint (also_hit others), tid the calling thread (the current thread), and syscall {nr, name, abi, when, args (raw, 6), decoded?, ret?, ret_hex?, errno?, errno_name?, restart_of?, entry_seen?, note?}. decoded names the arguments of common calls (read/write/open/openat/close/stat/mmap/mprotect/munmap/ioctl/pipe/dup/socket/connect/bind/accept/send*/recv*/clone/execve/exit/kill/futex/poll/epoll/unlink/mkdir/rename/...): fds with fd_path (from /proc/<pid>/fd: \"pipe:[123]\", a file path, \"socket:[..]\"), path strings (up to 256 bytes, <name>_truncated past that), execve argv (16 elements), socket addresses {family, addr}, and flags by name (O_*, PROT_*, MAP_*, CLONE_*, signals); buffers a call reads or writes show only their address and length, never their bytes. At exit, ret is the signed result; a failed call has errno and errno_name (\"EPIPE\"; the kernel's ERESTARTSYS etc. for a call a signal interrupted, which the kernel restarts), a new fd its ret_fd_path, pipe/pipe2/socketpair their fds. Unknown calls show raw args only; i386 (int 0x80) calls are named but not decoded. condition sees the registers plus nr, arg0..arg5 and, at the exit stop, ret (raw 64-bit) and errno (0 unless the call failed); comparisons are unsigned, so test failures with errno == 32 rather than ret < 0. action \"log\" resumes past each hit without a stop and records a hit_log row, and hit_summary.syscalls counts hits per call digest (the call, its path, fd path or address, and its outcome). A hit that does not stop resumes the thread at once, without stopping the other threads. Cost: every thread the catchpoint covers (tid limits it to one) runs with syscall stops (PTRACE_SYSCALL) while it exists, two stops per system call; with no catchpoint, threads resume with PTRACE_CONT. vDSO calls (clock_gettime, gettimeofday, time, getcpu) never enter the kernel and are never caught. A step (single-step) over a syscall instruction does not report the call.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "names": { "type": "array", "items": { "type": "string" }, "description": "x86_64 system call names: write, openat, connect, ..." },
+                    "numbers": { "type": "array", "items": { "type": "integer" }, "description": "x86_64 system call numbers (1 for write)." },
+                    "when": { "type": "string", "enum": ["entry", "exit", "both"], "default": "exit" },
+                    "tid": { "type": "integer", "description": "Only this thread's calls; the other threads run without syscall stops." },
+                    "condition": { "type": "string", "description": "Stop or log only when it holds: registers, nr, arg0..arg5, ret, errno, symbols and the thread atoms, as in set_breakpoint. ret and errno need when exit or both (0 at an entry)." },
+                    "action": { "type": "string", "enum": ["stop", "log"], "default": "stop" }
+                }
+            }
+        },
+        {
             "name": "breakpoint_limits",
-            "description": "Report software vs hardware breakpoint capacity and current usage for the active target. hardware.slots lists each DR slot's breakpoint_id and, when used, threads (the breakpoint's thread scope, null for every thread) and armed_tids (the threads whose DR7 enables the slot, read back from the registers; a scoped slot stays free on every other thread). thread_scoped lists every breakpoint set with threads: {id, kind, threads, live_threads, orphaned (all its threads exited), traps_other_threads}.",
+            "description": "Report software vs hardware breakpoint capacity and current usage for the active target. hardware.slots lists each DR slot's breakpoint_id and, when used, threads (the breakpoint's thread scope, null for every thread) and armed_tids (the threads whose DR7 enables the slot, read back from the registers; a scoped slot stays free on every other thread). thread_scoped lists every breakpoint set with threads: {id, kind, threads, live_threads, orphaned (all its threads exited), traps_other_threads}. syscall_catches lists the catch_syscall catchpoints: {id, kind, syscalls, when, tid, condition, action, hit_count}.",
             "inputSchema": { "type": "object", "properties": {} }
         },
         {
@@ -1879,6 +1927,7 @@ pub(crate) async fn call_tool_with_meta(
                 };
                 app.session.memory_diff(pin_id, since, against)
             }
+            "dirty_pages" => app.session.dirty_pages(&args),
             "write_memory" => {
                 let addr = app.session.resolve_addr(args.get("addr").unwrap_or(&Value::Null))?;
                 // By field name (#309): addr is the struct instance, type + field + value
@@ -2179,6 +2228,21 @@ pub(crate) async fn call_tool_with_meta(
                 let depth = args.get("depth").and_then(|v| v.as_u64()).unwrap_or(0).min(4) as usize;
                 app.session.type_layout(name, addr, &fields, detail, depth)
             }
+            "print_value" => {
+                let addr = args
+                    .get("addr")
+                    .filter(|v| !v.is_null())
+                    .ok_or_else(|| anyhow::anyhow!("addr required"))?;
+                let num = |k: &str| args.get(k).and_then(|v| v.as_u64());
+                app.session.print_value(crate::debug::PrintValueArgs {
+                    addr,
+                    ty: args.get("type").and_then(|v| v.as_str()),
+                    depth: num("depth"),
+                    max_elems: num("max_elems"),
+                    max_bytes: num("max_bytes"),
+                    max_string: num("max_string"),
+                })
+            }
             "select_thread" => {
                 let tid = args
                     .get("tid")
@@ -2293,6 +2357,44 @@ pub(crate) async fn call_tool_with_meta(
                     .and_then(|v| v.as_u64())
                     .ok_or_else(|| anyhow::anyhow!("id required"))?;
                 app.session.remove_breakpoint(id)
+            }
+            "catch_syscall" => {
+                let names = args
+                    .get("names")
+                    .and_then(|v| v.as_array())
+                    .map(|a| {
+                        a.iter()
+                            .map(|n| {
+                                n.as_str()
+                                    .map(str::to_string)
+                                    .ok_or_else(|| anyhow::anyhow!("names must be strings"))
+                            })
+                            .collect::<Result<Vec<_>>>()
+                    })
+                    .transpose()?
+                    .unwrap_or_default();
+                let numbers = args
+                    .get("numbers")
+                    .and_then(|v| v.as_array())
+                    .map(|a| {
+                        a.iter()
+                            .map(|n| {
+                                n.as_u64()
+                                    .ok_or_else(|| anyhow::anyhow!("numbers must be integers"))
+                            })
+                            .collect::<Result<Vec<_>>>()
+                    })
+                    .transpose()?
+                    .unwrap_or_default();
+                let text = |k: &str| args.get(k).and_then(|v| v.as_str()).map(str::to_string);
+                app.session.catch_syscall(crate::debug::CatchSyscallArgs {
+                    names,
+                    numbers,
+                    tid: args.get("tid").and_then(|v| v.as_i64()).map(|t| t as i32),
+                    when: text("when"),
+                    condition: text("condition"),
+                    action: text("action"),
+                })
             }
             "breakpoint_limits" => app.session.breakpoint_limits(),
             "runtime_info" => app.session.runtime_info(),
