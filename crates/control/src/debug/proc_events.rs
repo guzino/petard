@@ -247,19 +247,42 @@ impl DebugSession {
                 return false;
             }
             if let Some(child) = new_task() {
-                if let Ok(slot) = self.active_slot_mut() {
-                    slot.tasks.add_new_thread(child);
-                    #[cfg(test)]
-                    born_as_adopted_for_test(&mut slot.tasks, child);
-                }
-                if let Some(pid) = self.active_pid {
-                    self.proc_events.entry(pid).or_default().threads_created += 1;
+                // The kernel reports any clone whose exit signal is not SIGCHLD as
+                // PTRACE_EVENT_CLONE, a thread or not (#777). One with its own memory is
+                // a fork: as a task it would be a candidate for `mem_task`, and an int3
+                // planted or restored through it would land in its private copy.
+                let leader = self.leader_or(tid);
+                if classify_new_task(leader, tid, child) == NewTask::OwnMemory {
+                    self.release_fork_child(child, false);
+                    self.record_proc_event(tid, "fork", |e| {
+                        e["child_pid"] = child.into();
+                        e["clone"] = true.into();
+                    });
+                } else {
+                    self.adopt_new_task(child);
                 }
             }
         } else if event == libc::PTRACE_EVENT_FORK {
             if let Some(child) = new_task() {
-                self.release_fork_child(child);
-                self.record_proc_event(tid, "fork", |e| e["child_pid"] = child.into());
+                // And any clone whose exit signal is SIGCHLD as PTRACE_EVENT_FORK, a real
+                // thread (`CLONE_THREAD | ... | SIGCHLD`) included (#777): released, it
+                // would run untraced over the target's int3s, and its first SIGTRAP
+                // would kill the whole target. Only a thread of the target's group is
+                // kept as a task: one with its own tgid is released as a fork.
+                if attach_stop::tgid_of(child) == self.leader_or(tid) {
+                    self.adopt_new_task(child);
+                } else {
+                    // `clone(CLONE_VM | SIGCHLD)` runs in the target's memory: its int3
+                    // bytes are the target's, so none is restored through it.
+                    let shared = shares_memory(tid, child) == Some(true);
+                    self.release_fork_child(child, shared);
+                    self.record_proc_event(tid, "fork", |e| {
+                        e["child_pid"] = child.into();
+                        if shared {
+                            e["shares_memory"] = true.into();
+                        }
+                    });
+                }
             }
         } else if event == libc::PTRACE_EVENT_VFORK {
             if let Some(child) = new_task() {
@@ -589,15 +612,40 @@ impl DebugSession {
         }
     }
 
+    /// The active target's leader (its tgid), else `tid`.
+    fn leader_or(&self, tid: i32) -> i32 {
+        self.active_slot().map_or(tid, |s| s.pid.as_raw())
+    }
+
+    /// A new thread (or, from a clone event, a process in the target's memory) joins the
+    /// task table and counts in `threads_created`. The wait loop collects its start-up
+    /// stop.
+    fn adopt_new_task(&mut self, child: i32) {
+        if let Ok(slot) = self.active_slot_mut() {
+            slot.tasks.add_new_thread(child);
+            #[cfg(test)]
+            born_as_adopted_for_test(&mut slot.tasks, child);
+        }
+        if let Some(pid) = self.active_pid {
+            self.proc_events.entry(pid).or_default().threads_created += 1;
+        }
+    }
+
     /// A forked child starts traced (PTRACE_O_TRACEFORK) with its own copy of our int3
     /// bytes and debug registers. Put the original bytes back and detach so it runs
     /// normally. Not for vfork children, which share the parent's memory.
-    fn release_fork_child(&mut self, child: i32) {
+    ///
+    /// With `shares_memory` (a `clone(CLONE_VM | SIGCHLD)` child, #777) its bytes are the
+    /// target's: they stay planted, and only its debug registers are cleared. It then
+    /// runs over the target's int3s untraced, so one it executes ends it with SIGTRAP,
+    /// as for any untraced process sharing a debugged address space; the target's
+    /// breakpoints keep working.
+    fn release_fork_child(&mut self, child: i32, shares_memory: bool) {
         let c = Pid::from_raw(child);
         let _ = waitpid(c, Some(WaitPidFlag::__WALL));
         if let Ok(slot) = self.active_slot() {
             for bp in slot.breakpoints.values() {
-                if let Some(original) = bp.original {
+                if let Some(original) = bp.original.filter(|_| !shares_memory) {
                     let _ = write_proc_mem(c, bp.addr, &[original]);
                 }
                 if let Some(hw) = bp.hw_slot {
@@ -606,6 +654,71 @@ impl DebugSession {
             }
         }
         let _ = signals::detach(c, None);
+    }
+}
+
+/// What a task reported by a `PTRACE_EVENT_CLONE` is to the target (#777). The event
+/// kind follows the exit signal and `CLONE_VFORK`, not what the task is: any clone with
+/// exit signal SIGCHLD is a fork event (a thread among them, kept as a task there), any
+/// other a clone event.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum NewTask {
+    /// In the target's thread group: `CLONE_THREAD`. The kernel refuses `CLONE_THREAD`
+    /// without `CLONE_VM` (and `CLONE_SIGHAND`) with EINVAL, so a thread always shares
+    /// the memory.
+    Thread,
+    /// A process of its own that runs in the target's memory: `CLONE_VM` without
+    /// `CLONE_THREAD` and without `CLONE_VFORK` (that one is a vfork event). It stays a
+    /// task of the target, as before #777: every int3 is in the memory it runs, so it
+    /// must be traced to step off one it hits, and a write through it reaches the
+    /// target. Also when the check below cannot tell.
+    SharedMemory,
+    /// A process with its own copy of the memory (no `CLONE_VM`): a fork whatever the
+    /// call, released as one.
+    OwnMemory,
+}
+
+/// `KCMP_VM` of `<linux/kcmp.h>`.
+const KCMP_VM: libc::c_long = 1;
+
+/// Whether `child` is a thread of `leader`'s group and, if not, whether it shares the
+/// memory of `parent`, the thread stopped at the event.
+pub(super) fn classify_new_task(leader: i32, parent: i32, child: i32) -> NewTask {
+    if attach_stop::tgid_of(child) == leader {
+        return NewTask::Thread;
+    }
+    match shares_memory(parent, child) {
+        Some(false) => NewTask::OwnMemory,
+        Some(true) | None => NewTask::SharedMemory,
+    }
+}
+
+/// Whether `a` and `b` have one address space: `kcmp(KCMP_VM)`, exact, when the kernel
+/// has it (CONFIG_KCMP) and allows it (we trace both); otherwise `CLONE_VM` in the
+/// flags of the `clone` / `clone3` call `a` is stopped in. `None` when neither tells.
+pub(super) fn shares_memory(a: i32, b: i32) -> Option<bool> {
+    // SAFETY: kcmp takes plain integers and reads nothing of ours.
+    let rc = unsafe { libc::syscall(libc::SYS_kcmp, a, b, KCMP_VM, 0, 0) };
+    match rc {
+        0 => Some(true),
+        1 | 2 => Some(false),
+        _ => clone_flags_of(a).map(|f| f & libc::CLONE_VM as u64 != 0),
+    }
+}
+
+/// The flags of the `clone` (rdi) or `clone3` (`clone_args.flags`, first in the struct
+/// rdi points to) call `tid` is stopped in at its clone or fork event.
+fn clone_flags_of(tid: i32) -> Option<u64> {
+    let t = Pid::from_raw(tid);
+    let regs = read_user_regs(t).ok()?;
+    match regs.orig_rax as libc::c_long {
+        libc::SYS_clone => Some(regs.rdi),
+        libc::SYS_clone3 => {
+            let mut flags = [0u8; 8];
+            read_proc_mem(t, regs.rdi, &mut flags).ok()?;
+            Some(u64::from_ne_bytes(flags))
+        }
+        _ => None,
     }
 }
 
