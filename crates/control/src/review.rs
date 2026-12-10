@@ -19,9 +19,9 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs;
-use std::io::Write;
 use std::path::{Component, Path, PathBuf};
-use std::process::{Command, Stdio};
+#[cfg(test)]
+use std::process::Command;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 pub const TOUCH_DEBOUNCE: Duration = Duration::from_millis(400);
@@ -266,6 +266,16 @@ pub struct RevisionBrief {
     pub signed: Option<bool>,
 }
 
+/// The base commit of a review diff (#782).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BaseCommit {
+    pub sha: String,
+    /// First line of its message, read from the verified commit object; empty when the
+    /// commit could not be read and verified (`base_unverified`).
+    #[serde(default)]
+    pub subject: String,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ProjectionView {
     pub project_id: String,
@@ -293,6 +303,12 @@ pub struct ProjectionView {
     /// signing (#782).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub base_unverified: bool,
+    /// The commit the change set is committed onto (#782): the project's git HEAD when
+    /// the review started (or when it moved before the first proposal). The agent can
+    /// move HEAD, so the pane shows it next to Approve, and the host refuses Commit unless
+    /// it is the target branch's head or an ancestor of it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base_commit: Option<BaseCommit>,
     pub working_tree_dirty: bool,
     pub changed_since_proposed: Vec<String>,
     pub scope: DiffScope,
@@ -1139,7 +1155,14 @@ impl ReviewStore {
         let base_unverified = matches!(base, TreeRef::Baseline)
             && session.state.git_head.is_some()
             && git_old.is_err();
-        let git_old = git_old.ok();
+        let base_commit = session.state.git_head.as_ref().map(|sha| BaseCommit {
+            sha: sha.clone(),
+            subject: git_old
+                .as_ref()
+                .map(|read| read.subject.clone())
+                .unwrap_or_default(),
+        });
+        let git_old = git_old.ok().map(|read| read.files);
         let tree_sha256 = if base_unverified {
             String::new()
         } else {
@@ -1205,6 +1228,7 @@ impl ReviewStore {
             frozen,
             tree_tampered,
             base_unverified,
+            base_commit,
             working_tree_dirty,
             changed_since_proposed,
             scope: q.scope,
@@ -2334,10 +2358,10 @@ fn capture_baseline(
     }
     fs::create_dir_all(&base)?;
     if let Some(head) = git_head.filter(|_| root.join(".git").exists()) {
-        match git_archive(root, head, &base) {
-            Ok(()) => return Ok((scan_tree(&base)?, "git".into())),
-            Err(e) => {
-                tracing::warn!("baseline from git {head} failed, copying working tree: {e:#}");
+        match crate::git_base::write_base_tree(root, head, &base) {
+            Some(()) => return Ok((scan_tree(&base)?, "git".into())),
+            None => {
+                tracing::warn!("baseline from git {head} failed, copying working tree");
                 fs::remove_dir_all(&base)?;
                 fs::create_dir_all(&base)?;
             }
@@ -2348,38 +2372,6 @@ fn capture_baseline(
         copy_rel(root, &base, path)?;
     }
     Ok((manifest, "tree".into()))
-}
-
-fn git_archive(root: &Path, head: &str, dest: &Path) -> anyhow::Result<()> {
-    let out = Command::new("git")
-        .arg("-c")
-        .arg("safe.directory=*")
-        .arg("-C")
-        .arg(root)
-        .args(["archive", "--format=tar", head])
-        .output()?;
-    if !out.status.success() {
-        anyhow::bail!(
-            "git archive: {}",
-            String::from_utf8_lossy(&out.stderr).trim()
-        );
-    }
-    let mut tar = Command::new("tar")
-        .arg("-x")
-        .arg("-C")
-        .arg(dest)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::null())
-        .stderr(Stdio::piped())
-        .spawn()?;
-    if let Some(mut stdin) = tar.stdin.take() {
-        stdin.write_all(&out.stdout)?;
-    }
-    let done = tar.wait_with_output()?;
-    if !done.status.success() {
-        anyhow::bail!("tar -x: {}", String::from_utf8_lossy(&done.stderr).trim());
-    }
-    Ok(())
 }
 
 /// Project tree manifest. Skips VCS/toolchain output dirs, object files, ELF binaries, symlinks.
@@ -2499,11 +2491,8 @@ fn git_live_manifest(session: &Session) -> Option<Manifest> {
 
 /// Paths that differ from HEAD (staged, unstaged, untracked and not ignored).
 fn git_changed_paths(root: &Path) -> Option<Vec<String>> {
-    let out = Command::new("git")
-        .args(["-c", "safe.directory=*", "-c", "core.quotepath=off"])
-        .arg("--no-optional-locks")
-        .arg("-C")
-        .arg(root)
+    let out = crate::git_base::git_command(root)
+        .args(["-c", "core.quotepath=off", "--no-optional-locks"])
         .args([
             "status",
             "--porcelain=v1",
@@ -2555,12 +2544,8 @@ fn read_git_head(root: &Path) -> Option<String> {
     if !root.join(".git").exists() {
         return None;
     }
-    let out = Command::new("git")
-        .arg("-c")
-        .arg("safe.directory=*")
-        .arg("-C")
-        .arg(root)
-        .args(["rev-parse", "HEAD"])
+    let out = crate::git_base::git_command(root)
+        .args(["rev-parse", "--verify", "--end-of-options", "HEAD^{commit}"])
         .output()
         .ok()?;
     if !out.status.success() {
@@ -3247,6 +3232,7 @@ fn empty_view(ir: &IrGraph, snapshots: Vec<SnapshotMeta>, scope: DiffScope) -> P
         frozen: false,
         tree_tampered: false,
         base_unverified: false,
+        base_commit: None,
         working_tree_dirty: false,
         changed_since_proposed: Vec::new(),
         scope,
@@ -5427,6 +5413,121 @@ mod tests {
         fs::rename(env.root.join(".git"), env.root.join("git-gone")).unwrap();
         let v = view(&mut store);
         assert!(v.base_unverified && v.tree_sha256.is_empty());
+    }
+
+    /// Tester probe 786d: before the first proposal the agent commits a change (C') and
+    /// then makes a decoy edit. Control follows HEAD until a revision exists, so C' is the
+    /// base: the pane shows it with its subject next to Approve, and it is the `base_sha`
+    /// signed into the fingerprint, which petard-host refuses unless C' is on the target
+    /// branch (`base_not_on_target_branch`, #782).
+    #[test]
+    fn an_agent_commit_before_proposing_is_shown_as_the_base() {
+        let env = Env::new("review-782-agent-base");
+        env.write("src/a.c", &c_source("<"));
+        env.write("src/b.c", "int b;\n");
+        let head = env.commit_all();
+        let ir = IrGraph::new();
+        let mut store = env.signed_store();
+        store
+            .register_session("p1", &env.root, Some(&head), &ir)
+            .unwrap();
+        env.write("src/a.c", &c_source("<="));
+        git(
+            &env.root,
+            None,
+            &["commit", "-q", "-am", "Tidy the loop bound"],
+        )
+        .unwrap();
+        let cprime = env.head();
+        assert_ne!(cprime, head);
+        env.write("src/b.c", "int b; /* tidy */\n");
+        store.mark_dirty();
+        store.propose(&ir, &[], &args("tidy b")).unwrap();
+        store.mark_dirty();
+        let v = store.view(&ir, Vec::new(), ViewQuery::default()).unwrap();
+        assert_eq!(
+            v.base_commit,
+            Some(BaseCommit {
+                sha: cprime.clone(),
+                subject: "Tidy the loop bound".into(),
+            })
+        );
+        let paths: Vec<&str> = v.files.iter().map(|f| f.path.as_str()).collect();
+        assert_eq!(paths, ["src/b.c"], "a.c is in the base, not in the diff");
+        let json = serde_json::to_value(&v).unwrap();
+        assert_eq!(json["base_commit"]["sha"], cprime);
+        store
+            .approve(1, None, Some(&approval_of("p1", 1, &v.tree_sha256)))
+            .unwrap();
+        let export = commit_check(&mut store, 1).unwrap();
+        assert_eq!(export["base_sha"], cprime, "the host checks this base");
+    }
+
+    /// Tester probe 786d (git config): `.git/config` is agent-writable. No git that
+    /// control runs (the baseline, `status` for the live scan, `cat-file` for the base)
+    /// runs a smudge filter, the fsmonitor hook or a promisor remote's upload-pack, and
+    /// the baseline holds the committed bytes, not a filter's output (#782).
+    #[test]
+    fn git_config_in_the_project_runs_nothing() {
+        let env = Env::new("review-782-gitcfg");
+        env.write("src/a.c", &c_source("<"));
+        let head = env.commit_all();
+        let markers = env.workspace.join("markers");
+        fs::create_dir_all(&markers).unwrap();
+        let md = markers.display().to_string();
+        let upstream = env.workspace.join("upstream");
+        git(
+            &env.workspace,
+            None,
+            &["init", "-q", "--bare", &upstream.display().to_string()],
+        )
+        .unwrap();
+        let fsmonitor = format!("env > {md}/fsmonitor; false");
+        let smudge = format!("sh -c \"env > {md}/smudge; tr a-z A-Z\"");
+        let uploadpack = format!("sh -c \"env > {md}/uploadpack; exit 1\" --");
+        let up = upstream.display().to_string();
+        for (key, value) in [
+            ("core.fsmonitor", fsmonitor.as_str()),
+            ("filter.x.smudge", smudge.as_str()),
+            ("core.repositoryformatversion", "1"),
+            ("extensions.partialClone", "origin"),
+            ("remote.origin.url", up.as_str()),
+            ("remote.origin.promisor", "true"),
+            ("remote.origin.uploadpack", uploadpack.as_str()),
+        ] {
+            git(&env.root, None, &["config", key, value]).unwrap();
+        }
+        fs::create_dir_all(env.root.join(".git/info")).unwrap();
+        fs::write(env.root.join(".git/info/attributes"), "*.c filter=x\n").unwrap();
+        let ir = IrGraph::new();
+        let mut store = env.signed_store();
+        store
+            .register_session("p1", &env.root, Some(&head), &ir)
+            .unwrap();
+        let baseline = env.review.join("projects/p1/baseline/src/a.c");
+        assert_eq!(fs::read_to_string(&baseline).unwrap(), c_source("<"));
+        env.write("src/a.c", &c_source("<="));
+        let view = |store: &mut ReviewStore| {
+            store.mark_dirty();
+            store.view(&ir, Vec::new(), ViewQuery::default()).unwrap()
+        };
+        assert!(!view(&mut store).base_unverified);
+        // a.c's base blob is gone: a lazy fetch would run the promisor's upload-pack.
+        let blob = git(&env.root, None, &["rev-parse", &format!("{head}:src/a.c")]).unwrap();
+        fs::remove_file(
+            env.root
+                .join(".git/objects")
+                .join(&blob[..2])
+                .join(&blob[2..]),
+        )
+        .unwrap();
+        assert!(view(&mut store).base_unverified);
+        let fired: Vec<String> = fs::read_dir(&markers)
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().to_string())
+            .collect();
+        assert!(fired.is_empty(), "git config ran: {fired:?}");
     }
 
     /// A file not shown line by line (binary, or over the line budget) shows its size and

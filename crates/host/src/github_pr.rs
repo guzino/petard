@@ -6,7 +6,8 @@
 //! `POST /projects/:id/github/commit` publishes the approved snapshot as blobs,
 //! a tree, a commit, and a branch ref, then stops. `POST /projects/:id/github/pr`
 //! does that and also opens the pull request. Both refuse unless the revision is
-//! approved, the posted hash matches the frozen tree, and the live tree is clean.
+//! approved, the posted hash matches the frozen tree, the live tree is clean, and the
+//! signed base commit is the target branch's head or an ancestor of it (#782).
 //! The sandbox never receives a token. This process does not check out a
 //! repository, run `git`, or update an existing branch.
 
@@ -589,6 +590,17 @@ async fn publish(
         .filter(|sha| is_git_sha(sha))
         .ok_or_else(|| fail(502, "github", "base commit did not include a tree"))?
         .to_string();
+    let base_status = base_on_target_branch(
+        &client,
+        api_base,
+        token,
+        owner,
+        repo,
+        &fields.base_branch,
+        base_sha,
+        fields.revision,
+    )
+    .await?;
     let existing_branch = if fields.update_existing {
         resolve_existing_branch_for_update(
             &client,
@@ -711,6 +723,8 @@ async fn publish(
             "branch": fields.head_branch,
             "commit_sha": commit_sha,
             "updated_existing": updated_existing,
+            "base_sha": base_sha,
+            "base_status": base_status,
         }));
     }
     let pr_result = github_send(
@@ -776,7 +790,94 @@ async fn publish(
         "pr_number": pr_number,
         "pr_url": pr_url,
         "draft": pr_draft,
+        "base_sha": base_sha,
+        "base_status": base_status,
     }))
+}
+
+/// The signed `base_sha` must be the target branch's head or an ancestor of it (#782).
+///
+/// Control takes the base from the project's git HEAD, which the agent can move (a
+/// local commit before the first proposal, a rewritten `state.json`): a commit the agent
+/// made would carry changes the person never saw. The target branch is the person's
+/// Commit request (or the project's recorded branch), never control's export, and
+/// GitHub is asked with the host's token: `compare/{branch}...{base_sha}` must be
+/// `identical` (the base is the branch head) or `behind` (an ancestor). Anything else is
+/// refused before a blob is uploaded, and logged.
+#[allow(clippy::too_many_arguments)]
+async fn base_on_target_branch(
+    client: &reqwest::Client,
+    api_base: &str,
+    token: &ResolvedToken,
+    owner: &str,
+    repo: &str,
+    target_branch: &str,
+    base_sha: &str,
+    revision: u32,
+) -> std::result::Result<String, (u16, Value)> {
+    let refuse = |status: &str| {
+        tracing::warn!(
+            target: "petard_host::audit",
+            owner,
+            repo,
+            revision,
+            base_sha,
+            target_branch,
+            status,
+            "commit refused: the approved revision's base commit is not on the target branch"
+        );
+        let short = &base_sha[..base_sha.len().min(12)];
+        let mut body = fail(
+            409,
+            "base_not_on_target_branch",
+            &format!(
+                "the approved revision's base commit {short} is not on {target_branch} \
+                 (GitHub: {status}); the change set would carry commits that were never \
+                 shown for review"
+            ),
+        )
+        .1;
+        body["base_sha"] = json!(base_sha);
+        body["target_branch"] = json!(target_branch);
+        body["compare_status"] = json!(status);
+        (409, body)
+    };
+    let compare = match github_send(
+        client,
+        api_base,
+        token,
+        "GET",
+        &format!("/repos/{owner}/{repo}/compare/{target_branch}...{base_sha}"),
+        None,
+    )
+    .await
+    {
+        Ok(compare) => compare,
+        Err((409, body))
+            if body.get("reason").and_then(Value::as_str) == Some("compare_unavailable") =>
+        {
+            return Err(refuse("not_found"))
+        }
+        Err(other) => return Err(other),
+    };
+    let status = compare
+        .get("status")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_string();
+    let merge_base = compare
+        .pointer("/merge_base_commit/sha")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    let ok = matches!(status.as_str(), "identical" | "behind") && merge_base == base_sha;
+    if !ok {
+        return Err(refuse(if status.is_empty() {
+            "unknown"
+        } else {
+            &status
+        }));
+    }
+    Ok(status)
 }
 
 const MAX_CONCURRENT_BLOBS: usize = 8;
@@ -1167,6 +1268,13 @@ async fn github_send(
                 "base commit is not on GitHub yet; pull or push the base branch first",
             ));
         }
+        if matches!(status.as_u16(), 404 | 422) && path.contains("/compare/") {
+            return Err(fail(
+                409,
+                "compare_unavailable",
+                "GitHub could not compare those commits",
+            ));
+        }
         if matches!(status.as_u16(), 401 | 403) {
             let msg = match detail {
                 Some(d) => format!("GitHub denied access (HTTP {}): {d}", status.as_u16()),
@@ -1526,7 +1634,7 @@ mod tests {
         let addr = listener.local_addr().unwrap();
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<(String, String)>();
         tokio::spawn(async move {
-            for _ in 0..6 {
+            for _ in 0..7 {
                 let Ok((mut stream, _)) = listener.accept().await else {
                     break;
                 };
@@ -1542,9 +1650,9 @@ mod tests {
                     .unwrap_or("")
                     .to_string();
                 let _ = tx.send((path.clone(), req));
-                let resp = if path
-                    .ends_with("/git/commits/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
-                {
+                let resp = if path.contains("/compare/main...") {
+                    r#"{"status":"identical","merge_base_commit":{"sha":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}}"#
+                } else if path.ends_with("/git/commits/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa") {
                     r#"{"sha":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","tree":{"sha":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"}}"#
                 } else if path.ends_with("/git/blobs") {
                     r#"{"sha":"cccccccccccccccccccccccccccccccccccccccc"}"#
@@ -1639,7 +1747,7 @@ mod tests {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         tokio::spawn(async move {
-            for _ in 0..5 {
+            for _ in 0..6 {
                 let Ok((mut stream, _)) = listener.accept().await else {
                     break;
                 };
@@ -1653,7 +1761,12 @@ mod tests {
                     .split_whitespace()
                     .nth(1)
                     .unwrap_or("");
-                let (status, resp) = if path.ends_with("/git/refs") {
+                let (status, resp) = if path.contains("/compare/main...") {
+                    (
+                        200,
+                        r#"{"status":"identical","merge_base_commit":{"sha":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}}"#,
+                    )
+                } else if path.ends_with("/git/refs") {
                     (422, r#"{"message":"Reference already exists"}"#)
                 } else if path.contains("/git/commits/") {
                     (
@@ -1761,7 +1874,7 @@ mod tests {
         let addr = listener.local_addr().unwrap();
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<(String, String)>();
         tokio::spawn(async move {
-            for _ in 0..5 {
+            for _ in 0..6 {
                 let Ok((mut stream, _)) = listener.accept().await else {
                     break;
                 };
@@ -1771,9 +1884,9 @@ mod tests {
                 let line = req.lines().next().unwrap_or("").to_string();
                 let path = line.split_whitespace().nth(1).unwrap_or("").to_string();
                 let _ = tx.send((path.clone(), req));
-                let resp = if path
-                    .ends_with("/git/commits/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
-                {
+                let resp = if path.contains("/compare/main...") {
+                    r#"{"status":"identical","merge_base_commit":{"sha":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}}"#
+                } else if path.ends_with("/git/commits/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa") {
                     r#"{"sha":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","tree":{"sha":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"}}"#
                 } else if path.ends_with("/git/blobs") {
                     r#"{"sha":"cccccccccccccccccccccccccccccccccccccccc"}"#
@@ -1857,7 +1970,8 @@ mod tests {
         assert!(paths.iter().any(|path| path.ends_with("/git/trees")));
         assert!(paths.iter().any(|path| path.ends_with("/git/commits")));
         assert!(paths.iter().any(|path| path.ends_with("/git/refs")));
-        assert_eq!(paths.len(), 5, "{paths:?}");
+        assert_eq!(paths.len(), 6, "{paths:?}");
+        assert!(paths[1].contains("/compare/main...aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"));
     }
 
     #[tokio::test]
@@ -1998,7 +2112,24 @@ mod tests {
         }
     }
 
+    /// A mock GitHub on which the base commit `aaaa…` is `main`'s head.
     async fn spawn_mock_github<F>(
+        handler: F,
+    ) -> (std::net::SocketAddr, Arc<std::sync::Mutex<Vec<String>>>)
+    where
+        F: Fn(&str, &str) -> (&'static str, String) + Send + Sync + 'static,
+    {
+        spawn_mock_github_raw(move |method, path| {
+            if method == "GET" && path.contains("/compare/main...") {
+                ("200 OK", r#"{"status":"identical","merge_base_commit":{"sha":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}}"#.into())
+            } else {
+                handler(method, path)
+            }
+        })
+        .await
+    }
+
+    async fn spawn_mock_github_raw<F>(
         handler: F,
     ) -> (std::net::SocketAddr, Arc<std::sync::Mutex<Vec<String>>>)
     where
@@ -2599,6 +2730,13 @@ mod tests {
                     ("200 OK", approved_view("5fbd6dc6aa6b").to_string())
                 } else if path.starts_with("/review/revisions/4/export-files?") {
                     ("200 OK", snapshot.to_string())
+                } else if path.contains(&format!("/compare/main...{BASE}")) {
+                    (
+                        "200 OK",
+                        format!(
+                            r#"{{"status":"identical","merge_base_commit":{{"sha":"{BASE}"}}}}"#
+                        ),
+                    )
                 } else if path.ends_with(&format!("/git/commits/{BASE}")) {
                     (
                         "200 OK",
@@ -2723,5 +2861,119 @@ mod tests {
             tree.contains("src/main.rs") && tree.contains("old.rs"),
             "{tree}"
         );
+    }
+
+    /// Tester probe 786d: the agent committed C' locally before the first proposal, so
+    /// the approved revision's base is C', which carries changes never shown. Commit is
+    /// refused unless GitHub says the base is `main`'s head (`identical`) or an ancestor
+    /// of it (`behind`), and nothing is uploaded first (#782).
+    #[tokio::test]
+    async fn commit_refuses_a_base_that_is_not_on_the_target_branch() {
+        for (compare_status, merge_base, want) in [
+            (
+                "ahead",
+                "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                Err("ahead"),
+            ),
+            (
+                "diverged",
+                "ffffffffffffffffffffffffffffffffffffffff",
+                Err("diverged"),
+            ),
+            (
+                "behind",
+                "ffffffffffffffffffffffffffffffffffffffff",
+                Err("behind"),
+            ),
+            ("missing", "", Err("not_found")),
+            (
+                "behind",
+                "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                Ok("behind"),
+            ),
+            (
+                "identical",
+                "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                Ok("identical"),
+            ),
+        ] {
+            let (addr, calls) = spawn_mock_github_raw(move |method, path| {
+                if method == "GET" && path.contains("/compare/") {
+                    assert!(
+                        path.ends_with("/compare/release/2.x...aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"),
+                        "{path}"
+                    );
+                    if compare_status == "missing" {
+                        return ("404 Not Found", r#"{"message":"Not Found"}"#.into());
+                    }
+                    (
+                        "200 OK",
+                        format!(r#"{{"status":"{compare_status}","merge_base_commit":{{"sha":"{merge_base}"}}}}"#),
+                    )
+                } else if method == "GET" && path.ends_with("/git/commits/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa") {
+                    ("200 OK", r#"{"sha":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","tree":{"sha":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"}}"#.into())
+                } else if path.ends_with("/git/blobs") {
+                    ("201 Created", r#"{"sha":"cccccccccccccccccccccccccccccccccccccccc"}"#.into())
+                } else if path.ends_with("/git/trees") {
+                    ("201 Created", r#"{"sha":"dddddddddddddddddddddddddddddddddddddddd"}"#.into())
+                } else if path.ends_with("/git/commits") {
+                    ("201 Created", r#"{"sha":"eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"}"#.into())
+                } else if path.ends_with("/git/refs") {
+                    ("201 Created", r#"{"ref":"refs/heads/petard/rev-1-fix","object":{"sha":"eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"}}"#.into())
+                } else {
+                    ("404 Not Found", r#"{"message":"unexpected"}"#.into())
+                }
+            })
+            .await;
+            let fields = Fields {
+                revision: 1,
+                worktree_hash: "5fbd6dc6aa6b".into(),
+                base_branch: "release/2.x".into(),
+                head_branch: "petard/rev-1-fix".into(),
+                commit_message: "Fix".into(),
+                title: String::new(),
+                body: String::new(),
+                draft: false,
+                update_existing: false,
+                create_pull_request: false,
+            };
+            let token =
+                ResolvedToken::new("ghp_base_check".into(), TokenSource::OneShotRequest, None);
+            let result = publish(
+                &format!("http://{addr}"),
+                &token,
+                "guzino",
+                "petard",
+                &fields,
+                &sample_snapshot(),
+                None,
+            )
+            .await;
+            let calls = calls.lock().unwrap().clone();
+            match want {
+                Ok(status) => {
+                    let published = result.unwrap_or_else(|e| panic!("{compare_status}: {e:?}"));
+                    assert_eq!(published["base_status"], status);
+                    assert_eq!(
+                        published["base_sha"],
+                        "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+                    );
+                }
+                Err(status) => {
+                    let (code, body) = result.expect_err(compare_status);
+                    assert_eq!(
+                        (code, body["reason"].as_str()),
+                        (409, Some("base_not_on_target_branch")),
+                        "{compare_status}"
+                    );
+                    assert_eq!(body["compare_status"], status);
+                    assert_eq!(body["target_branch"], "release/2.x");
+                    assert!(
+                        !calls.iter().any(|c| c.starts_with("POST ")),
+                        "{compare_status}: nothing is written: {calls:?}"
+                    );
+                }
+            }
+        }
     }
 }

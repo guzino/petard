@@ -386,6 +386,10 @@ pub fn draw_steer_action_row(
     actions: &mut Vec<ReviewAction>,
 ) {
     ui.add_space(STEER_ROW_TOP);
+    if let Some(line) = base_commit_line(view) {
+        ui.label(RichText::new(line).monospace().size(10.5).color(t.muted))
+            .on_hover_text(BASE_COMMIT_TIP);
+    }
 
     let busy = state.action_in_flight;
     // An approval with no valid signature (#782) is not one Commit accepts: offer Approve
@@ -667,6 +671,24 @@ pub fn approve_button_enabled(
 pub const SHOW_BEFORE_SIGNING_TIP: &str = "An approval signs the whole change set. The \
 screen shows part of it (a delta) or the working tree instead of the frozen revision, so the \
 whole change set is shown first: review it, then approve.";
+
+pub const BASE_COMMIT_TIP: &str = "Commit and Create PR put this change set onto this \
+commit; the diff above is this commit -> the change set. Petard's host refuses them unless \
+the commit is the target branch's head or an ancestor of it: a commit made in the project \
+that is not on the branch would carry changes this diff does not show.";
+
+/// The base commit the change set is committed onto, shown next to the decision buttons
+/// (#782): `Base 1a2b3c4d5e6f  Fix the parser`.
+pub fn base_commit_line(view: &ProjectionViewDto) -> Option<String> {
+    let base = view.base_commit.as_ref()?;
+    let short: String = base.sha.chars().take(12).collect();
+    let subject = if base.subject.is_empty() {
+        "(not verified)".to_string()
+    } else {
+        base.subject.chars().take(72).collect()
+    };
+    Some(format!("Base {short}  {subject}"))
+}
 
 pub const BASE_UNVERIFIED_TIP: &str = "The base commit's files could not be read from git \
 and verified, so this diff cannot be shown as the change Commit would make: it cannot be \
@@ -1852,6 +1874,67 @@ mod tests {
         view.tree_sha256 = "c".repeat(64);
         view.history = vec![brief(2, ProjectionStatus::Proposed)];
         view
+    }
+
+    /// #782: the commit the change set goes onto is shown above Approve, from the view's
+    /// JSON, with its subject (or "(not verified)").
+    #[test]
+    fn the_base_commit_is_shown_next_to_approve() {
+        let mut view = signable_view();
+        assert_eq!(base_commit_line(&view), None);
+        let json = serde_json::json!({
+            "project_id": "p1",
+            "base_commit": {
+                "sha": "1a2b3c4d5e6f7a8b9c0d1a2b3c4d5e6f7a8b9c0d",
+                "subject": "Tidy the loop bound",
+            },
+        });
+        let parsed: ProjectionViewDto = serde_json::from_value(json).unwrap();
+        view.base_commit = parsed.base_commit;
+        assert_eq!(
+            base_commit_line(&view).as_deref(),
+            Some("Base 1a2b3c4d5e6f  Tidy the loop bound")
+        );
+        view.base_commit.as_mut().unwrap().subject.clear();
+        assert_eq!(
+            base_commit_line(&view).as_deref(),
+            Some("Base 1a2b3c4d5e6f  (not verified)")
+        );
+        // The pane draws it.
+        fn texts(shapes: &[egui::epaint::Shape], out: &mut Vec<String>) {
+            for shape in shapes {
+                match shape {
+                    egui::epaint::Shape::Text(ts) => out.push(ts.galley.text().to_string()),
+                    egui::epaint::Shape::Vec(v) => texts(v, out),
+                    _ => {}
+                }
+            }
+        }
+        let t = Tokens::default();
+        let ctx = egui::Context::default();
+        crate::theme::apply(&ctx, &t);
+        let mut state = ReviewViewState::default();
+        let mut actions = Vec::new();
+        let out = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(900.0, 600.0))),
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    draw_steer_action_row(ui, &t, &view, &mut state, &mut actions);
+                });
+            },
+        );
+        let shapes: Vec<_> = out.shapes.into_iter().map(|c| c.shape).collect();
+        let mut drawn = Vec::new();
+        texts(&shapes, &mut drawn);
+        assert!(
+            drawn
+                .iter()
+                .any(|s| s == "Base 1a2b3c4d5e6f  (not verified)"),
+            "{drawn:?}"
+        );
     }
 
     /// #782: a change set with files not shown line by line (binary, over the budget) is

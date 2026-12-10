@@ -9,6 +9,11 @@
 //! against its id (the hash of its type, size and bytes), from the base commit down
 //! through its trees to each blob, so a rewritten or replaced object is refused, not
 //! shown.
+//!
+//! `.git/config` is agent-writable too. Every git child control runs is built by
+//! [`git_command`]: no system or global config, no lazy fetch from a promisor remote, no
+//! network protocol, no fsmonitor hook, no replace objects, and `safe.directory` only for
+//! the project root. `cat-file --batch` applies no filter, smudge or textconv driver.
 
 use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Read, Write};
@@ -17,6 +22,51 @@ use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
 
 /// Larger objects are not read (nothing in a reviewable change set needs one).
 const MAX_OBJECT_BYTES: usize = 64 * 1024 * 1024;
+/// Per object when writing a whole base tree (the baseline copy).
+const MAX_BASELINE_OBJECT_BYTES: usize = 512 * 1024 * 1024;
+
+/// A `git -C root` command that runs nothing `.git/config` (agent-writable) names and
+/// fetches nothing (#782): system and global config are not read, lazy fetch from a
+/// promisor remote and every transport protocol are off, the fsmonitor hook and replace
+/// objects are ignored, and `safe.directory` names only `root`.
+pub fn git_command(root: &Path) -> Command {
+    let root_path = std::fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
+    let mut cmd = Command::new("git");
+    cmd.arg("-c")
+        .arg(format!("safe.directory={}", root_path.display()))
+        .args([
+            "-c",
+            "core.fsmonitor=false",
+            "-c",
+            "core.untrackedCache=false",
+            "-c",
+            "protocol.allow=never",
+            "-c",
+            "core.hooksPath=/dev/null",
+        ])
+        .arg("-C")
+        .arg(root)
+        .env("GIT_NO_LAZY_FETCH", "1")
+        .env("GIT_NO_REPLACE_OBJECTS", "1")
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_CONFIG_GLOBAL", NULL_DEVICE)
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .env("GIT_OPTIONAL_LOCKS", "0")
+        .env_remove("GIT_DIR")
+        .env_remove("GIT_WORK_TREE")
+        .env_remove("GIT_INDEX_FILE")
+        .env_remove("GIT_OBJECT_DIRECTORY")
+        .env_remove("GIT_ALTERNATE_OBJECT_DIRECTORIES")
+        .env_remove("GIT_CONFIG_PARAMETERS")
+        .env_remove("GIT_CONFIG_COUNT")
+        .env_remove("GIT_EXTERNAL_DIFF");
+    cmd
+}
+
+#[cfg(unix)]
+const NULL_DEVICE: &str = "/dev/null";
+#[cfg(not(unix))]
+const NULL_DEVICE: &str = "NUL";
 
 /// A path of the base tree: its git mode and bytes, or `None` when the base has no file
 /// there.
@@ -27,6 +77,7 @@ pub struct GitBase {
     stdin: ChildStdin,
     stdout: BufReader<ChildStdout>,
     root_tree: String,
+    subject: String,
     trees: HashMap<String, Vec<TreeEntry>>,
 }
 
@@ -44,13 +95,8 @@ impl GitBase {
         if !is_oid(commit) {
             return None;
         }
-        let mut child = Command::new("git")
-            .arg("-c")
-            .arg("safe.directory=*")
-            .arg("-C")
-            .arg(root)
+        let mut child = git_command(root)
             .args(["cat-file", "--batch"])
-            .env("GIT_NO_REPLACE_OBJECTS", "1")
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
@@ -63,16 +109,66 @@ impl GitBase {
             stdin,
             stdout,
             root_tree: String::new(),
+            subject: String::new(),
             trees: HashMap::new(),
         };
-        let body = base.object(commit, "commit")?;
+        let body = base.object(commit, "commit", MAX_OBJECT_BYTES)?;
         let first = body.split(|b| *b == b'\n').next()?;
         let tree = std::str::from_utf8(first.strip_prefix(b"tree ")?).ok()?;
         if !is_oid(tree) || tree.len() != commit.len() {
             return None;
         }
         base.root_tree = tree.to_string();
+        base.subject = commit_subject(&body);
         Some(base)
+    }
+
+    /// The commit message's first line (lossy UTF-8, at most 200 characters).
+    pub fn subject(&self) -> &str {
+        &self.subject
+    }
+
+    /// Writes every file of the base tree under `dest` (modes 100644/100755; symlinks
+    /// and submodules are left out, as the review scan leaves them out), each object
+    /// verified. `None` when an object cannot be read or verified or a name is unsafe.
+    pub fn write_all(&mut self, dest: &Path) -> Option<()> {
+        let root = self.root_tree.clone();
+        self.write_tree(&root, dest, 0)
+    }
+
+    fn write_tree(&mut self, oid: &str, dir: &Path, depth: usize) -> Option<()> {
+        if depth > 256 {
+            return None;
+        }
+        std::fs::create_dir_all(dir).ok()?;
+        for entry in self.tree(oid)? {
+            let name = std::str::from_utf8(&entry.name).ok()?;
+            if name.is_empty()
+                || name == "."
+                || name == ".."
+                || name.eq_ignore_ascii_case(".git")
+                || name.contains(['/', '\\', '\0'])
+            {
+                return None;
+            }
+            let path = dir.join(name);
+            match entry.mode.as_str() {
+                "40000" => self.write_tree(&entry.oid, &path, depth + 1)?,
+                "100644" | "100755" => {
+                    let bytes = self.object(&entry.oid, "blob", MAX_BASELINE_OBJECT_BYTES)?;
+                    std::fs::write(&path, bytes).ok()?;
+                    #[cfg(unix)]
+                    if entry.mode == "100755" {
+                        use std::os::unix::fs::PermissionsExt;
+                        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755))
+                            .ok()?;
+                    }
+                }
+                "120000" | "160000" => {}
+                _ => return None,
+            }
+        }
+        Some(())
     }
 
     /// The base tree's file at `path` (`Some(None)`: no file there). `None` when an object
@@ -91,7 +187,7 @@ impl GitBase {
                 ("40000", false) => tree = entry.oid.clone(),
                 ("40000", true) | (_, false) => return Some(None),
                 ("100644" | "100755" | "120000", true) => {
-                    let bytes = self.object(&entry.oid, "blob")?;
+                    let bytes = self.object(&entry.oid, "blob", MAX_OBJECT_BYTES)?;
                     return Some(Some((entry.mode.clone(), bytes)));
                 }
                 _ => return None,
@@ -104,7 +200,7 @@ impl GitBase {
         if let Some(entries) = self.trees.get(oid) {
             return Some(entries.clone());
         }
-        let body = self.object(oid, "tree")?;
+        let body = self.object(oid, "tree", MAX_OBJECT_BYTES)?;
         let raw_len = oid.len() / 2;
         let mut entries = Vec::new();
         let mut rest = body.as_slice();
@@ -131,7 +227,7 @@ impl GitBase {
     }
 
     /// Object `oid` of type `kind`, only if its bytes hash to `oid`.
-    fn object(&mut self, oid: &str, kind: &str) -> Option<Vec<u8>> {
+    fn object(&mut self, oid: &str, kind: &str, max: usize) -> Option<Vec<u8>> {
         writeln!(self.stdin, "{oid}").ok()?;
         self.stdin.flush().ok()?;
         let mut header = String::new();
@@ -139,7 +235,7 @@ impl GitBase {
         let mut parts = header.trim_end().split(' ');
         let (got_oid, got_kind, size) = (parts.next()?, parts.next()?, parts.next()?);
         let size: usize = size.parse().ok()?;
-        if size > MAX_OBJECT_BYTES {
+        if size > max {
             return None;
         }
         let mut body = vec![0; size + 1];
@@ -159,19 +255,49 @@ impl Drop for GitBase {
     }
 }
 
+/// The base commit's verified files at the paths asked for, and its subject line.
+pub struct BaseRead {
+    pub subject: String,
+    pub files: HashMap<String, BaseFile>,
+}
+
 /// Reads `paths` of commit `commit`'s tree, each verified. `None` when any cannot be.
 pub fn read_base_files<'a>(
     root: &Path,
     commit: &str,
     paths: impl IntoIterator<Item = &'a String>,
-) -> Option<HashMap<String, BaseFile>> {
+) -> Option<BaseRead> {
     let mut base = GitBase::open(root, commit)?;
-    let mut out = HashMap::new();
+    let mut files = HashMap::new();
     for path in paths {
         let file = base.file(path)?;
-        out.insert(path.clone(), file);
+        files.insert(path.clone(), file);
     }
-    Some(out)
+    Some(BaseRead {
+        subject: base.subject().to_string(),
+        files,
+    })
+}
+
+/// Writes commit `commit`'s whole tree under `dest`, every object verified. It replaces
+/// `git archive`, which runs the filter and smudge drivers `.git/config` names and
+/// rewrites `export-subst` / `export-ignore` paths (#782).
+pub fn write_base_tree(root: &Path, commit: &str, dest: &Path) -> Option<()> {
+    GitBase::open(root, commit)?.write_all(dest)
+}
+
+/// The first line of a commit object's message.
+fn commit_subject(body: &[u8]) -> String {
+    let Some(at) = body.windows(2).position(|w| w == b"\n\n") else {
+        return String::new();
+    };
+    let message = &body[at + 2..];
+    let line = message.split(|b| *b == b'\n').next().unwrap_or_default();
+    String::from_utf8_lossy(line)
+        .trim()
+        .chars()
+        .take(200)
+        .collect()
 }
 
 /// The git object id of `body` as an object of type `kind` (SHA-1 for 40-hex ids, SHA-256
@@ -214,5 +340,8 @@ mod tests {
         assert_eq!(object_id("blob", b"", 12), None);
         assert!(is_oid("ce013625030ba8dba906f756967f9e9ca394464a"));
         assert!(!is_oid("CE013625030ba8dba906f756967f9e9ca394464a"));
+        let commit = b"tree 4b825dc642cb6eb9a060e54bf8d69288fbee4904\nauthor x <x> 0 +0000\ncommitter x <x> 0 +0000\n\nFix the parser\n\nbody\n";
+        assert_eq!(commit_subject(commit), "Fix the parser");
+        assert_eq!(commit_subject(b"tree x\n"), "");
     }
 }

@@ -337,6 +337,14 @@ pub struct RevisionBriefDto {
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BaseCommitDto {
+    pub sha: String,
+    /// First line of its message; empty when control could not verify the commit.
+    #[serde(default)]
+    pub subject: String,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ProjectionViewDto {
     pub project_id: String,
     #[serde(default)]
@@ -366,6 +374,9 @@ pub struct ProjectionViewDto {
     /// nothing is signed.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub base_unverified: bool,
+    /// The commit Commit and Create PR put this change set onto (#782).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base_commit: Option<BaseCommitDto>,
     #[serde(default)]
     pub working_tree_dirty: bool,
     #[serde(default)]
