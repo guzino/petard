@@ -444,3 +444,93 @@ async fn dirty_pages_keeps_a_program_write_onto_petards_bytes() {
         assert_eq!(exit["stop_reason"]["kind"], "exited", "{exit}");
     }
 }
+
+/// Three page-aligned arrays set to 7 before the arm. Between two Petard writes to the
+/// same page, the program overwrites Petard's byte in `g_a` and other bytes of `g_b`.
+const COVER_FIXTURE: &str = r#"__attribute__((aligned(4096))) volatile int g_a[1024];
+__attribute__((aligned(4096))) volatile int g_b[1024];
+__attribute__((aligned(4096))) volatile int g_c[1024];
+
+__attribute__((noinline)) void checkpoint(int n) { __asm__ volatile("" ::: "memory"); }
+
+int main(void) {
+    for (int i = 0; i < 1024; i++) {
+        g_a[i] = g_b[i] = g_c[i] = 7;
+    }
+    checkpoint(1);
+    g_a[0] = 100;
+    g_b[100] = 9;
+    checkpoint(2);
+    return 0;
+}
+"#;
+
+/// The tester's repros for be1cc1dd (#841): a program write that a later Petard write to
+/// the same page covers was dropped, and the page counted as Petard's alone.
+/// - A: Petard writes `g_a[0]`, the program writes `g_a[0]`, Petard writes it again.
+/// - B: Petard writes `g_b[0]`, the program writes `g_b[100]`, Petard restores it to 7.
+///
+/// Both pages are listed `also_petard`; `g_c`, written twice by Petard alone, is not.
+/// The same with `diff: true`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn dirty_pages_keeps_a_program_write_a_later_petard_write_covers() {
+    let _serial = crate::tracer::TEST_SERIAL.lock().await;
+    let (state, root) = pthread_state("dirty-pages-cover", "cover", COVER_FIXTURE).await;
+    for diff in [false, true] {
+        let launched = tool(
+            &state,
+            "launch",
+            json!({ "binary": root.join("cover"), "stop_at_exit": "never" }),
+        )
+        .await;
+        assert!(launched["pid"].as_i64().is_some(), "{launched}");
+        let bp = tool(&state, "set_breakpoint", json!({ "addr": "checkpoint" })).await;
+        let stop = tool(&state, "continue", json!({})).await;
+        assert_eq!(stop["stop_reason"]["kind"], "breakpoint", "{stop}");
+        let armed = tool(&state, "dirty_pages", json!({ "arm": true, "diff": diff })).await;
+        if armed["supported"] == false {
+            eprintln!("SKIP: soft-dirty unsupported here: {}", armed["reason"]);
+            return;
+        }
+        let mut at = std::collections::BTreeMap::new();
+        for name in ["g_a", "g_b", "g_c"] {
+            let found = tool(&state, "lookup_symbol", json!({ "query": name })).await;
+            let addr = found["addr"].as_u64().unwrap();
+            at.insert(name, addr);
+            tool(
+                &state,
+                "write_memory",
+                json!({ "addr": addr, "data": "2a000000" }),
+            )
+            .await;
+        }
+        let stop = tool(&state, "continue", json!({})).await;
+        assert_eq!(stop["stop_reason"]["kind"], "breakpoint", "{stop}");
+        for (addr, data) in [
+            (at["g_a"], "2a000000"),
+            (at["g_b"] + 400, "07000000"),
+            (at["g_c"], "2b000000"),
+        ] {
+            tool(
+                &state,
+                "write_memory",
+                json!({ "addr": addr, "data": data }),
+            )
+            .await;
+        }
+        let report = tool(&state, "dirty_pages", json!({})).await;
+        for name in ["g_a", "g_b"] {
+            let row = range_at(&report, at[name])
+                .unwrap_or_else(|| panic!("diff {diff}: {name} dropped: {report}"));
+            assert_eq!(row["also_petard"], true, "diff {diff}: {name}: {report}");
+        }
+        assert!(
+            range_at(&report, at["g_c"]).is_none(),
+            "diff {diff}: g_c is Petard's alone: {report}"
+        );
+        assert_eq!(report["petard_only_pages"], 1, "diff {diff}: {report}");
+        tool(&state, "remove_breakpoint", json!({ "id": bp["id"] })).await;
+        let exit = tool(&state, "continue", json!({})).await;
+        assert_eq!(exit["stop_reason"]["kind"], "exited", "{exit}");
+    }
+}

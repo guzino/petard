@@ -22,8 +22,15 @@
 //! page's soft-dirty bit (#841): already set, the program wrote the page since the arm,
 //! and the page is never Petard's alone. It also keeps the bytes Petard last wrote, so a
 //! program write onto those same bytes afterwards (`x += 1` over Petard's value) keeps
-//! the page too. A program write of the very value already there changes nothing that
+//! the page too. Before each later Petard write to a page it already recorded, the page
+//! is read again: a program write in between shows as a byte that differs from what the
+//! record expects, and the page is never Petard's alone, even once Petard's new write
+//! covers that byte. A program write of the very value already there changes nothing that
 //! soft-dirty or a compare can see.
+//!
+//! A write through a `vfork` child, which shares the armed parent's address space, is
+//! recorded against the parent. A forked child's writes to `MAP_SHARED` pages set the
+//! child's soft-dirty bits, not the parent's, so they are not reported for the parent.
 //!
 //! The kernel marks a whole mapping soft-dirty (`VM_SOFTDIRTY`, `sd` in the smaps
 //! `VmFlags`) when it is created or grown after the clear (a new `mmap`, a thread stack,
@@ -432,6 +439,17 @@ pub fn before_petard_write(tid: i32, addr: u64, data: &[u8]) {
             None => return,
         },
     };
+    // A vfork child shares its parent's address space until it execs or exits: Petard's
+    // write through it lands in the armed parent's pages, so it is recorded there. Asked
+    // on every write, never cached, since the child's address space changes at its exec.
+    let tgid = if r.armed.contains_key(&tgid) {
+        tgid
+    } else {
+        match r.armed.keys().copied().find(|&g| same_mm(tgid, g)) {
+            Some(g) => g,
+            None => return,
+        }
+    };
     let Some(pages) = r.armed.get_mut(&tgid) else {
         return;
     };
@@ -454,12 +472,52 @@ pub fn before_petard_write(tid: i32, addr: u64, data: &[u8]) {
             );
         }
         if let Some(p) = pages.get_mut(&page) {
+            // Petard wrote this page before: a program write since then shows as a byte that
+            // no longer holds what Petard wrote there, or what was there before elsewhere.
+            // Checked before this write covers it (#841). The soft-dirty bit tells nothing
+            // here, as Petard's own earlier write set it.
+            if !p.program_wrote && changed_since(p, read_page(tid, page).as_deref()) {
+                p.program_wrote = true;
+            }
             for off in (at - page) as usize..(stop - page) as usize {
                 p.written[off / 64] |= 1 << (off % 64);
                 p.petard[off] = data[(page + off as u64 - addr) as usize];
             }
         }
         at = stop;
+    }
+}
+
+/// Whether `now`, the page as it reads before another Petard write, differs from what the
+/// record expects: Petard's values where Petard wrote, the earlier bytes elsewhere (only
+/// Petard's bytes when the earlier ones could not be read). An unreadable page counts as
+/// changed, so a program write is never claimed for Petard.
+fn changed_since(p: &PetardPage, now: Option<&[u8]>) -> bool {
+    let Some(now) = now else {
+        return true;
+    };
+    (0..PAGE as usize).any(|off| {
+        if p.wrote(off) {
+            now[off] != p.petard[off]
+        } else {
+            p.before.as_ref().is_some_and(|b| now[off] != b[off])
+        }
+    })
+}
+
+/// Whether processes `a` and `b` share one address space: `kcmp(KCMP_VM)`.
+fn same_mm(a: i32, b: i32) -> bool {
+    const KCMP_VM: libc::c_long = 1;
+    // SAFETY: kcmp takes two pids, a type and two unused indices; it reads nothing of ours.
+    unsafe {
+        libc::syscall(
+            libc::SYS_kcmp,
+            a as libc::c_long,
+            b as libc::c_long,
+            KCMP_VM,
+            0,
+            0,
+        ) == 0
     }
 }
 

@@ -461,6 +461,9 @@ Which pages a run wrote (#502), for "what did this call touch" questions: you do
 - A page where no other byte changed, and Petard's bytes still hold what Petard wrote, is left out and counted in `petard_only_pages`.
 - A page where another byte changed was written by the program too. It is listed with `also_petard: true`.
 - So is a page where the program wrote over Petard's own bytes afterwards (`x += 1` over Petard's value, or a new value).
+- Before each later write to a page it already wrote, petard-control reads the page again. A byte that no longer holds Petard's value, or (elsewhere) what was there before, means the program wrote the page in between. The page then stays `also_petard`, even when Petard's new write covers or restores that byte.
+- Petard's writes through a `vfork` child, which shares its parent's address space until it execs or exits, are recorded against the armed parent.
+- A forked child's writes to `MAP_SHARED` pages are not reported for the parent: soft-dirty bits live in each process's own page tables, so only the child's are set.
 - A program write of the very value already there is invisible: soft-dirty is already set by Petard's write, and no compare can see it. Such a page stays Petard-only.
 - Before its first write to a page, petard-control reads that page's soft-dirty bit. If it is already set, the program wrote the page since the arm: the page is never Petard's alone and is listed with `also_petard: true`, whatever Petard writes on it afterwards.
 - In a mapping the kernel flagged soft-dirty whole (`sd`), that bit is set on every page and proves nothing. There, the arm-time copy (`diff: true`) is the baseline. A page with no baseline to tell by (no copy, or unreadable now) is kept as `also_petard` and counted in `petard_unknown_pages`, rather than claimed for the program.
