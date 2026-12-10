@@ -513,6 +513,28 @@ struct Session {
     baseline: Manifest,
     baseline_hash: String,
     revs: BTreeMap<u32, RevisionRecord>,
+    /// While a revision is being frozen: its number and the store path (below the
+    /// session directory) of the tree it is staged in, read as that revision's tree until
+    /// the stage is renamed into place (#825).
+    staged: Option<(u32, String)>,
+}
+
+/// Removes a directory when dropped, unless disarmed: a revision being frozen leaves
+/// nothing behind when any step fails (#825).
+struct RemoveOnDrop(Option<PathBuf>);
+
+impl RemoveOnDrop {
+    fn disarm(&mut self) {
+        self.0 = None;
+    }
+}
+
+impl Drop for RemoveOnDrop {
+    fn drop(&mut self) {
+        if let Some(dir) = self.0.take() {
+            let _ = fs::remove_dir_all(dir);
+        }
+    }
 }
 
 impl Session {
@@ -708,6 +730,7 @@ impl ReviewStore {
             dir,
             baseline,
             revs,
+            staged: None,
         })
     }
 
@@ -780,6 +803,7 @@ impl ReviewStore {
                 dir,
                 baseline,
                 revs: BTreeMap::new(),
+                staged: None,
             }
         };
         write_json(&session.dir.join("state.json"), &session.state)?;
@@ -1083,38 +1107,26 @@ impl ReviewStore {
         }
 
         let n = latest + 1;
-        let dir = rev_dir(&session.dir, n);
-        if dir.exists() {
-            fs::remove_dir_all(&dir)?;
-        }
-        let tree = dir.join("tree");
-        fs::create_dir_all(&tree)?;
-        // Copied through one handle on the root, as the scan read it (#825).
+        // The revision is built in a stage directory and renamed to `rev-N` only when all
+        // of it is written; any failure on the way removes the stage, so no `rev-N` that
+        // was never proposed is left (#825). The root is held before anything is created,
+        // and the files are copied through that one handle, as the scan read them.
         let held = beneath::hold(session.root_base())?;
+        let stage_name = format!(".rev-{n}.tmp-{}", std::process::id());
+        let stage = session.dir.join("revs").join(&stage_name);
+        if stage.exists() {
+            fs::remove_dir_all(&stage)?;
+        }
+        let mut stage_guard = RemoveOnDrop(Some(stage.clone()));
+        let tree = stage.join("tree");
+        fs::create_dir_all(&tree)?;
         for path in changed_paths(&session.baseline, &live.manifest) {
             if live.manifest.contains_key(&path) {
                 copy_rel(session.root_base().through(&held), &tree, &path)?;
             }
         }
         drop(held);
-        let files = diff_trees(
-            session,
-            None,
-            TreeRef::Baseline,
-            TreeRef::Live,
-            &live.manifest,
-            None,
-            None,
-        );
-        let stats = DiffStats::of(&files);
-        let (patch, _) = patch_trees(session, TreeRef::Baseline, TreeRef::Live, &live.manifest);
-        // The stats and patch read the root by its path: it must still be the root for
-        // anything to be frozen (#825).
-        if let Err(e) = check_root(session.root_base()) {
-            let _ = fs::remove_dir_all(&dir);
-            return Err(e);
-        }
-        fs::write(dir.join("DIFF.patch"), patch)?;
+        check_root(session.root_base())?;
         let since_ms = session
             .revs
             .get(&latest)
@@ -1157,20 +1169,30 @@ impl ReviewStore {
             tree_sha256: None,
             ir_version: ir.version,
             ir_nodes: ir_node_map(ir),
-            stats,
+            stats: DiffStats::default(),
         };
         apply_propose_args(&mut rec, args);
-        // The fingerprint the person will sign: read back from the frozen tree itself.
+        // The stats, DIFF.patch and the fingerprint the person will sign are all read
+        // back from the frozen tree itself, never from the root again.
         session.revs.insert(n, rec.clone());
-        rec.tree_sha256 = change_set_hash(session, TreeRef::Rev(n), &live.manifest);
-        if !rec.memory_ops.is_empty() {
-            write_json(&dir.join("memory_ops.json"), &rec.memory_ops)?;
+        session.staged = Some((n, format!("revs/{stage_name}/tree")));
+        let staged = write_staged_revision(session, &stage, &review_root, rec);
+        session.staged = None;
+        session.revs.remove(&n);
+        let rec = staged?;
+        let stats = rec.stats;
+        let dir = rev_dir(&session.dir, n);
+        if dir.exists() {
+            // Left by a build that froze in place; never a revision (it is past `latest_rev`).
+            fs::remove_dir_all(&dir)?;
         }
-        write_json(&dir.join("rev.json"), &rec)?;
-        snapshot_ir_artifacts(&review_root, &dir)?;
-        session.state.latest_rev = n;
-        session.state.status = ProjectionStatus::Proposed;
-        session.state.history.push(RevisionBrief {
+        fs::rename(&stage, &dir)?;
+        stage_guard.disarm();
+        let mut dir_guard = RemoveOnDrop(Some(dir.clone()));
+        let mut state = session.state.clone();
+        state.latest_rev = n;
+        state.status = ProjectionStatus::Proposed;
+        state.history.push(RevisionBrief {
             rev: n,
             status: ProjectionStatus::Proposed,
             summary: rec.summary.clone(),
@@ -1181,7 +1203,9 @@ impl ReviewStore {
             tree_sha256: rec.tree_sha256.clone(),
             signed: None,
         });
-        write_json(&session.dir.join("state.json"), &session.state)?;
+        write_json(&session.dir.join("state.json"), &state)?;
+        dir_guard.disarm();
+        session.state = state;
         let out = propose_summary(session, &rec, false);
         session.revs.insert(n, rec);
         Ok(out)
@@ -1745,7 +1769,8 @@ impl ReviewStore {
 
     /// `POST /api/review/revisions/last`: delete the newest revision directory.
     ///
-    /// The number is the highest `revs/rev-<N>` folder in the session store.
+    /// The number is the highest `revs/rev-<N>` folder in the session store that holds a
+    /// `rev.json`.
     /// Callers do not pass a revision id, and this does not use a counter only
     /// the current process minted. Earlier revisions, the session, the baseline,
     /// snapshots, and the working tree stay.
@@ -2256,11 +2281,36 @@ fn check_signed_tree(
     Ok(())
 }
 
+/// Writes the revision `rec` describes into `stage`, where its tree was copied and where
+/// `session.staged` points reads of it: stats and DIFF.patch from the frozen bytes, the
+/// fingerprint, `memory_ops.json`, `rev.json` and the IR snapshot (#825).
+fn write_staged_revision(
+    session: &Session,
+    stage: &Path,
+    review_root: &Path,
+    mut rec: RevisionRecord,
+) -> ReviewResult<RevisionRecord> {
+    let n = TreeRef::Rev(rec.rev);
+    let manifest = rec.manifest.clone();
+    let files = diff_trees(session, None, TreeRef::Baseline, n, &manifest, None, None);
+    rec.stats = DiffStats::of(&files);
+    let (patch, _) = patch_trees(session, TreeRef::Baseline, n, &manifest);
+    fs::write(stage.join("DIFF.patch"), patch)?;
+    rec.tree_sha256 = change_set_hash(session, n, &manifest);
+    if !rec.memory_ops.is_empty() {
+        write_json(&stage.join("memory_ops.json"), &rec.memory_ops)?;
+    }
+    write_json(&stage.join("rev.json"), &rec)?;
+    snapshot_ir_artifacts(review_root, stage)?;
+    Ok(rec)
+}
+
 fn rev_dir(session_dir: &Path, n: u32) -> PathBuf {
     session_dir.join("revs").join(format!("rev-{n}"))
 }
 
-/// Directory names under `revs/`, not `rev.json` and not an in-memory counter.
+/// Directory names under `revs/` that hold a `rev.json` (whether or not this build can
+/// parse it), not an in-memory counter.
 fn stored_revision_numbers(session_dir: &Path) -> ReviewResult<Vec<u32>> {
     let revs = session_dir.join("revs");
     if !revs.is_dir() {
@@ -2282,7 +2332,9 @@ fn stored_revision_numbers(session_dir: &Path) -> ReviewResult<Vec<u32>> {
         let Ok(n) = rest.parse::<u32>() else {
             continue;
         };
-        if n > 0 {
+        // A revision directory holds its `rev.json` (#825): one without it was never
+        // proposed. Stage directories (`.rev-N.tmp-<pid>`) do not match `rev-N` at all.
+        if n > 0 && entry.path().join("rev.json").is_file() {
             nums.push(n);
         }
     }
@@ -2372,6 +2424,8 @@ fn read_tree_file(session: &Session, t: TreeRef, rel: &str) -> Option<Vec<u8>> {
             let entry = session.revs.get(&n)?.manifest.get(rel)?;
             if session.baseline.get(rel) == Some(entry) {
                 store_read(&session.dir, "baseline", rel)
+            } else if let Some((_, stage)) = session.staged.as_ref().filter(|(s, _)| *s == n) {
+                store_read(&session.dir, stage, rel)
             } else {
                 store_read(&session.dir, &format!("revs/rev-{n}/tree"), rel)
             }
@@ -6842,6 +6896,109 @@ mod tests {
             assert_eq!(shown_paths(&rev1), all, "git={git}");
             assert_eq!(rev1.tree_sha256, before.tree_sha256, "git={git}");
         }
+    }
+
+    /// Runs `act` once, when `rel` is opened for the `nth` time (#825).
+    fn on_nth_open(rel: &'static str, nth: usize, act: impl Fn() + 'static) {
+        let seen = std::rc::Rc::new(std::cell::Cell::new(0usize));
+        crate::beneath::TEST_BEFORE_OPEN.with(|h| {
+            *h.borrow_mut() = Some(Box::new(move |r: &str| {
+                if r == rel {
+                    seen.set(seen.get() + 1);
+                    if seen.get() == nth {
+                        act();
+                    }
+                }
+            }));
+        });
+    }
+
+    fn rev_dir_names(env: &Env) -> Vec<String> {
+        let mut names: Vec<String> = fs::read_dir(env.review.join("projects/p1/revs"))
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        names.sort();
+        names
+    }
+
+    /// #825: a `project` that fails while it copies the tree (a file deleted, or the
+    /// root moved away, in the middle of the copy) leaves no revision directory and no
+    /// stage behind, and deleting the last revision still deletes the real one.
+    #[test]
+    fn a_failed_freeze_leaves_no_revision_directory() {
+        for git in [false, true] {
+            for case in ["file deleted", "root moved away"] {
+                let env = Env::new("review-825-failed-freeze");
+                let files: Vec<String> = (0..10).map(|i| format!("src/f{i:02}.c")).collect();
+                for f in &files {
+                    env.write(f, "int a;\n");
+                }
+                let head = git.then(|| env.commit_all());
+                let mut store = env.signed_store();
+                store
+                    .register_session("p1", &env.root, head.as_deref(), &IrGraph::new())
+                    .unwrap();
+                env.write("src/f00.c", "int a = 1;\n");
+                store
+                    .propose(&IrGraph::new(), &[], &args("fix bound"))
+                    .unwrap();
+                for f in &files {
+                    env.write(f, "int a = 2;\n");
+                }
+
+                // The scan opens src/f00.c once; the copy into the revision is the second.
+                let (root, away) = (env.root.clone(), env.workspace.join("p1.away"));
+                let last = env.root.join("src/f09.c");
+                match case {
+                    "file deleted" => on_nth_open("src/f00.c", 2, move || {
+                        fs::remove_file(&last).unwrap();
+                    }),
+                    _ => on_nth_open("src/f00.c", 2, move || {
+                        fs::rename(&root, &away).unwrap();
+                    }),
+                }
+                let proposed = store.propose(&IrGraph::new(), &[], &args("fix bound"));
+                clear_scan_hook();
+                let err = proposed.unwrap_err();
+                if case == "root moved away" {
+                    assert_eq!((err.status, reason(&err)), (409, "root_missing"));
+                    fs::rename(env.workspace.join("p1.away"), &env.root).unwrap();
+                }
+                assert_eq!(store.latest_rev(), 1, "git={git} {case}");
+                assert_eq!(rev_dir_names(&env), ["rev-1"], "git={git} {case}");
+
+                let deleted = store.delete_last_revision().unwrap();
+                assert_eq!(deleted["deleted_revision"], 1, "git={git} {case}");
+                assert_eq!(store.latest_rev(), 0, "git={git} {case}");
+                assert!(rev_dir_names(&env).is_empty(), "git={git} {case}");
+            }
+        }
+    }
+
+    /// #825: a `rev-N` directory without a `rev.json` (left by an older build's failed
+    /// freeze) is not a revision: deleting the last revision deletes the real one.
+    #[test]
+    fn a_revision_directory_without_its_record_is_not_the_last_revision() {
+        let env = Env::new("review-825-stray-rev");
+        env.write("src/a.c", "int a;\n");
+        let mut store = env.signed_store();
+        store
+            .register_session("p1", &env.root, None, &IrGraph::new())
+            .unwrap();
+        env.write("src/a.c", "int a = 1;\n");
+        store
+            .propose(&IrGraph::new(), &[], &args("fix bound"))
+            .unwrap();
+        fs::create_dir_all(env.review.join("projects/p1/revs/rev-2/tree")).unwrap();
+        let deleted = store.delete_last_revision().unwrap();
+        assert_eq!(deleted["deleted_revision"], 1);
+        assert_eq!(store.latest_rev(), 0);
+        env.write("src/a.c", "int a = 2;\n");
+        store
+            .propose(&IrGraph::new(), &[], &args("fix bound"))
+            .unwrap();
+        assert_eq!(store.latest_rev(), 1);
     }
 
     /// #825: a base directory that does not exist is an error, never an empty tree.
