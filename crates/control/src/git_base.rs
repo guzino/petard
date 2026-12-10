@@ -33,7 +33,8 @@ const MAX_BASELINE_OBJECT_BYTES: usize = 512 * 1024 * 1024;
 /// A `git -C root` command that runs nothing `.git/config` (agent-writable) names and
 /// fetches nothing (#782): system and global config are not read, lazy fetch from a
 /// promisor remote and every transport protocol are off, the fsmonitor hook and replace
-/// objects are ignored, and `safe.directory` names only `root`.
+/// objects are ignored, `safe.directory` names only `root`, and no repository above
+/// `root` is looked for.
 pub fn git_command(root: &Path) -> Command {
     let root_path = std::fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
     let mut cmd = Command::new("git");
@@ -65,6 +66,12 @@ pub fn git_command(root: &Path) -> Command {
         .env_remove("GIT_CONFIG_PARAMETERS")
         .env_remove("GIT_CONFIG_COUNT")
         .env_remove("GIT_EXTERNAL_DIFF");
+    // Repository discovery stops at `root` (#782): a `.git` there that is not a
+    // repository (an empty directory) must not let git use a repository above the
+    // project, with its index and ignore rules.
+    if let Some(parent) = root_path.parent().filter(|p| p.is_absolute()) {
+        cmd.env("GIT_CEILING_DIRECTORIES", parent);
+    }
     cmd
 }
 

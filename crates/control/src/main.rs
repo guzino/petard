@@ -6,6 +6,7 @@
 // The MCP tool schema list is one large `json!` literal.
 #![recursion_limit = "256"]
 
+mod beneath;
 mod debug;
 #[cfg(test)]
 mod debug_tools_tests;

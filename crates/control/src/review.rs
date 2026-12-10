@@ -10,6 +10,7 @@
 //! `state.json`, `baseline/` + `baseline.json`, `revs/rev-<N>/{rev.json, tree/, DIFF.patch}`.
 //! Approve / reject are driven only by the HTTP surface, never by MCP tools.
 
+use crate::beneath;
 use crate::diff_engine::{self, DiffFile, DiffLine, DiffStats, PatchPiece};
 use crate::git_base::BaseFile;
 use crate::ir::{IrGraph, MemoryConstraintSpec, NodeKind};
@@ -19,6 +20,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs;
+use std::io::Read as _;
 use std::path::{Component, Path, PathBuf};
 #[cfg(test)]
 use std::process::Command;
@@ -2228,14 +2230,15 @@ fn read_tree_file(session: &Session, t: TreeRef, rel: &str) -> Option<Vec<u8>> {
     #[cfg(test)]
     TREE_READS.with(|r| r.borrow_mut().push((t, rel.to_string())));
     match t {
-        TreeRef::Baseline => fs::read(session.dir.join("baseline").join(rel)).ok(),
-        TreeRef::Live => fs::read(session.state.root.join(rel)).ok(),
+        // No symlink is followed on the way to the file (#782): see `crate::beneath`.
+        TreeRef::Baseline => beneath::read(&session.dir.join("baseline"), rel),
+        TreeRef::Live => beneath::read(&session.state.root, rel),
         TreeRef::Rev(n) => {
             let entry = session.revs.get(&n)?.manifest.get(rel)?;
             if session.baseline.get(rel) == Some(entry) {
-                fs::read(session.dir.join("baseline").join(rel)).ok()
+                beneath::read(&session.dir.join("baseline"), rel)
             } else {
-                fs::read(rev_dir(&session.dir, n).join("tree").join(rel)).ok()
+                beneath::read(&rev_dir(&session.dir, n).join("tree"), rel)
             }
         }
     }
@@ -2408,62 +2411,79 @@ fn capture_baseline(
 pub fn scan_tree(root: &Path) -> std::io::Result<Manifest> {
     let mut out = Manifest::new();
     if root.is_dir() {
-        scan_dir(root, "", &mut out)?;
+        scan_dir(root, root, "", &mut out)?;
     }
     Ok(out)
 }
 
-fn scan_dir(dir: &Path, prefix: &str, out: &mut Manifest) -> std::io::Result<()> {
-    for entry in fs::read_dir(dir)? {
-        let entry = entry?;
+fn scan_dir(root: &Path, dir: &Path, prefix: &str, out: &mut Manifest) -> std::io::Result<()> {
+    let shown = if prefix.is_empty() { "." } else { prefix };
+    for entry in fs::read_dir(dir).map_err(|e| cannot_read(shown, e))? {
+        let entry = entry.map_err(|e| cannot_read(shown, e))?;
         let name = entry.file_name().to_string_lossy().to_string();
-        let meta = entry.path().symlink_metadata()?;
         let rel = if prefix.is_empty() {
             name.clone()
         } else {
             format!("{prefix}/{name}")
         };
+        let meta = entry
+            .path()
+            .symlink_metadata()
+            .map_err(|e| cannot_read(&rel, e))?;
         if meta.is_dir() {
             if !IGNORED_DIRS.contains(&name.as_str()) {
-                scan_dir(&entry.path(), &rel, out)?;
+                scan_dir(root, &entry.path(), &rel, out)?;
             }
             continue;
         }
-        if let Some(file) = manifest_entry(&entry.path(), &name, &meta)? {
+        if !meta.is_file() {
+            continue;
+        }
+        // Opened from `root` with no symlink followed: a directory swapped for a symlink
+        // since `read_dir` listed it is not read through.
+        if let Some(file) = manifest_entry(root, &rel)? {
             out.insert(rel, file);
         }
     }
     Ok(())
 }
 
+/// An error reading the project tree, naming the path (#782): a file control may not
+/// read (mode 000) fails the scan, and the message says which one.
+fn cannot_read(rel: &str, e: std::io::Error) -> std::io::Error {
+    std::io::Error::new(e.kind(), format!("cannot read project file {rel}: {e}"))
+}
+
 /// Files the scans read, on any thread, for tests (#782); a test keeps its own project's.
 #[cfg(test)]
 static READ_FILES: std::sync::Mutex<Vec<PathBuf>> = std::sync::Mutex::new(Vec::new());
 
-/// Manifest entry for one non-directory path, or `None` when the scan skips it
-/// (symlink or special file, ignored extension, ELF binary).
-fn manifest_entry(
-    path: &Path,
-    name: &str,
-    meta: &fs::Metadata,
-) -> std::io::Result<Option<FileEntry>> {
-    if !meta.is_file() {
-        return Ok(None);
-    }
+/// Manifest entry for the repo-relative path `rel` under `root`, or `None` when the scan
+/// skips it: missing, not a regular file (a symlink, special file or directory), a
+/// symlink on any directory on the way, an ignored extension, an ELF binary. The file is
+/// opened with no symlink followed and read through that handle (`crate::beneath`).
+fn manifest_entry(root: &Path, rel: &str) -> std::io::Result<Option<FileEntry>> {
+    let name = rel.rsplit('/').next().unwrap_or(rel);
     let ext = name.rsplit_once('.').map(|(_, e)| e).unwrap_or("");
     if IGNORED_EXTS.contains(&ext) {
         return Ok(None);
     }
+    let (mut file, meta) = match beneath::open(root, rel).map_err(|e| cannot_read(rel, e))? {
+        beneath::Opened::File(file, meta) => (file, meta),
+        beneath::Opened::Missing | beneath::Opened::Other => return Ok(None),
+    };
     #[cfg(test)]
-    READ_FILES.lock().unwrap().push(path.to_path_buf());
-    let bytes = fs::read(path)?;
+    READ_FILES.lock().unwrap().push(root.join(rel));
+    let mut bytes = Vec::with_capacity(meta.len() as usize);
+    file.read_to_end(&mut bytes)
+        .map_err(|e| cannot_read(rel, e))?;
     if bytes.starts_with(b"\x7fELF") {
         return Ok(None);
     }
     Ok(Some(FileEntry {
         hash: diff_engine::fnv_hex16(&bytes),
         size: bytes.len() as u64,
-        exec: is_exec(meta),
+        exec: is_exec(&meta),
     }))
 }
 
@@ -2502,7 +2522,9 @@ fn git_live_manifest(session: &Session) -> Option<Manifest> {
             }
             Ok(None) => {
                 let skip_worktree = listed.get(rel).copied().unwrap_or(false);
-                let absent = root.join(rel).symlink_metadata().is_err();
+                // Absent, not merely unreadable: a path under a directory that is now
+                // a symlink is not kept (it shows as Deleted, as `scan_tree` sees it).
+                let absent = matches!(beneath::open(root, rel), Ok(beneath::Opened::Missing));
                 if skip_worktree && absent {
                     if let Some(entry) = session.baseline.get(rel) {
                         out.insert(rel.clone(), entry.clone());
@@ -2520,7 +2542,8 @@ fn git_live_manifest(session: &Session) -> Option<Manifest> {
 
 /// At most this many threads read and hash a view's files.
 const SCAN_THREADS: usize = 8;
-/// A view spreads its files over threads only when each gets at least this many.
+/// A view uses one more thread per this many paths (up to `SCAN_THREADS`); the paths are
+/// split evenly, so a thread gets at least about half this many.
 const SCAN_PATHS_PER_THREAD: usize = 256;
 
 /// [`scan_path`] for each of `paths`, in order. Every file is read on every view, and
@@ -2602,13 +2625,7 @@ fn scan_path(root: &Path, rel: &str) -> std::io::Result<Option<FileEntry>> {
     {
         return Ok(None);
     }
-    let path = root.join(rel);
-    let meta = match path.symlink_metadata() {
-        Ok(meta) => meta,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(e) => return Err(e),
-    };
-    manifest_entry(&path, name, &meta)
+    manifest_entry(root, rel)
 }
 
 #[cfg(unix)]
@@ -2874,12 +2891,29 @@ fn sha256_hex(data: &[u8]) -> String {
     h.iter().map(|word| format!("{word:08x}")).collect()
 }
 
+/// Copies the regular file `rel` of `src_root` to the same path under `dst_root`, opened
+/// with no symlink followed on the way (`crate::beneath`); a path that is no longer such
+/// a file is an error.
 fn copy_rel(src_root: &Path, dst_root: &Path, rel: &str) -> std::io::Result<()> {
+    let (mut from, meta) = match beneath::open(src_root, rel).map_err(|e| cannot_read(rel, e))? {
+        beneath::Opened::File(file, meta) => (file, meta),
+        beneath::Opened::Missing | beneath::Opened::Other => {
+            return Err(cannot_read(
+                rel,
+                std::io::Error::new(
+                    std::io::ErrorKind::NotFound,
+                    "no longer a regular file of the tree",
+                ),
+            ))
+        }
+    };
     let to = dst_root.join(rel);
     if let Some(parent) = to.parent() {
         fs::create_dir_all(parent)?;
     }
-    fs::copy(src_root.join(rel), to)?;
+    std::io::copy(&mut from, &mut fs::File::create(&to)?)?;
+    // As `fs::copy` did: the copy keeps the file's permission bits (the exec bit).
+    fs::set_permissions(&to, meta.permissions())?;
     Ok(())
 }
 
@@ -6231,6 +6265,157 @@ mod tests {
         plain.write("src/a.c", &c_source("<="));
         let v = live_view(&mut store);
         assert!(!v.git_unavailable && v.tree_sha256.len() == 64);
+    }
+
+    /// Whether any file of the review store holds `needle`.
+    fn store_holds(dir: &Path, needle: &[u8]) -> Option<PathBuf> {
+        for entry in fs::read_dir(dir).ok()?.flatten() {
+            let path = entry.path();
+            let meta = path.symlink_metadata().ok()?;
+            if meta.is_dir() {
+                if let Some(hit) = store_holds(&path, needle) {
+                    return Some(hit);
+                }
+            } else if meta.is_file()
+                && fs::read(&path).is_ok_and(|b| b.windows(needle.len()).any(|w| w == needle))
+            {
+                return Some(path);
+            }
+        }
+        None
+    }
+
+    /// Tester probe 786k: git still lists an index path whose directory was replaced by a
+    /// symlink to outside the project. The file is not read through the link: it shows
+    /// as Deleted, as the full scan (which never descends into a symlink) sees it, and
+    /// nothing from outside reaches a revision (#782).
+    #[cfg(unix)]
+    #[test]
+    fn a_parent_directory_symlinked_outside_the_root_is_not_read_through() {
+        let env = Env::new("review-782-parent-link");
+        env.write("src/a.c", "int a;\n");
+        env.write("d/x.c", "int x;\n");
+        let head = env.commit_all();
+        let mut store = env.signed_store();
+        store
+            .register_session("p1", &env.root, Some(&head), &IrGraph::new())
+            .unwrap();
+        let outside = env.workspace.join("outside");
+        fs::create_dir_all(&outside).unwrap();
+        fs::write(outside.join("x.c"), "OUTSIDE_SECRET_TEXT\n").unwrap();
+        fs::remove_dir_all(env.root.join("d")).unwrap();
+        std::os::unix::fs::symlink(&outside, env.root.join("d")).unwrap();
+        env.write("src/a.c", "int a = 1;\n");
+        let v = live_view(&mut store);
+        let shown = shown_paths(&v);
+        assert!(shown.contains(&"d/x.c:Deleted".to_string()), "{shown:?}");
+        assert!(shown.contains(&"src/a.c:Modified".to_string()), "{shown:?}");
+        store
+            .propose(&IrGraph::new(), &[], &args("fix bound"))
+            .unwrap();
+        assert_eq!(store_holds(&env.review, b"OUTSIDE_SECRET_TEXT"), None);
+    }
+
+    /// Tester probe 786k: an index path under a directory replaced by a symlink to
+    /// `/proc/self` would read control's own environment; it is not a file of the tree
+    /// (#782).
+    #[cfg(unix)]
+    #[test]
+    fn a_parent_directory_symlinked_to_proc_self_is_not_read_through() {
+        let env = Env::new("review-782-proc-self");
+        env.write("src/a.c", "int a;\n");
+        let head = env.commit_all();
+        let mut store = env.signed_store();
+        store
+            .register_session("p1", &env.root, Some(&head), &IrGraph::new())
+            .unwrap();
+        env.write("p/environ", "x\n");
+        git(&env.root, None, &["add", "p/environ"]).unwrap();
+        fs::remove_dir_all(env.root.join("p")).unwrap();
+        std::os::unix::fs::symlink("/proc/self", env.root.join("p")).unwrap();
+        env.write("src/a.c", "int a = 1;\n");
+        let v = live_view(&mut store);
+        assert_eq!(shown_paths(&v), ["src/a.c:Modified"]);
+        store
+            .propose(&IrGraph::new(), &[], &args("fix bound"))
+            .unwrap();
+        assert!(!env.review.join("projects/p1/revs/rev-1/tree/p").exists());
+    }
+
+    /// A directory swapped for a symlink between the scan listing a path and reading it
+    /// (here, after its directories were opened): the file is read from the directory
+    /// that was opened, never through the link; afterwards it is not a file of the tree
+    /// (#782).
+    #[cfg(unix)]
+    #[test]
+    fn a_parent_directory_swapped_for_a_symlink_mid_read_is_not_read_through() {
+        let env = Env::new("review-782-parent-swap");
+        env.write("d/x.c", "int inside;\n");
+        let outside = env.workspace.join("outside");
+        fs::create_dir_all(&outside).unwrap();
+        fs::write(outside.join("x.c"), "OUTSIDE_SECRET_TEXT\n").unwrap();
+        let root = env.root.clone();
+        crate::beneath::TEST_BEFORE_OPEN.with(|h| {
+            *h.borrow_mut() = Some(Box::new(move |rel: &str| {
+                if rel == "d/x.c" && !root.join("d.old").exists() {
+                    fs::rename(root.join("d"), root.join("d.old")).unwrap();
+                    std::os::unix::fs::symlink(&outside, root.join("d")).unwrap();
+                }
+            }));
+        });
+        let scanned = scan_path(&env.root, "d/x.c");
+        crate::beneath::TEST_BEFORE_OPEN.with(|h| *h.borrow_mut() = None);
+        assert!(env.root.join("d.old").is_dir(), "the swap ran");
+        let entry = scanned
+            .unwrap()
+            .expect("read from the directory opened before the swap");
+        assert_eq!(entry.hash, diff_engine::fnv_hex16(b"int inside;\n"));
+        assert!(scan_path(&env.root, "d/x.c").unwrap().is_none());
+    }
+
+    /// Tester probe 786k: a `.git` in the project that is not a repository (an empty
+    /// directory) must not make git use a repository above the project (#782).
+    #[test]
+    fn git_does_not_use_a_repository_above_the_project() {
+        let env = Env::new("review-782-ceiling");
+        env.write("src/a.c", "int a;\n");
+        git(&env.workspace, None, &["init", "-q"]).unwrap();
+        git(&env.workspace, None, &["add", "-A"]).unwrap();
+        git(&env.workspace, None, &["commit", "-q", "-m", "outer"]).unwrap();
+        fs::create_dir_all(env.root.join(".git")).unwrap();
+        assert_eq!(read_git_head(&env.root), None);
+        assert_eq!(git_listed_paths(&env.root), None);
+    }
+
+    /// A file control may not read fails the view with a message naming it (#782).
+    #[cfg(unix)]
+    #[test]
+    fn an_unreadable_project_file_is_named_in_the_error() {
+        use std::os::unix::fs::PermissionsExt;
+        let env = Env::new("review-782-mode000");
+        env.write("src/a.c", "int a;\n");
+        let head = env.commit_all();
+        let mut store = env.signed_store();
+        store
+            .register_session("p1", &env.root, Some(&head), &IrGraph::new())
+            .unwrap();
+        env.write("src/locked.c", "int l;\n");
+        let locked = env.root.join("src/locked.c");
+        fs::set_permissions(&locked, fs::Permissions::from_mode(0o000)).unwrap();
+        if fs::File::open(&locked).is_ok() {
+            // Permission checks do not apply here (CAP_DAC_OVERRIDE).
+            return;
+        }
+        store.mark_dirty();
+        let err = store
+            .view(&IrGraph::new(), Vec::new(), ViewQuery::default())
+            .unwrap_err();
+        fs::set_permissions(&locked, fs::Permissions::from_mode(0o644)).unwrap();
+        assert!(
+            err.body.to_string().contains("src/locked.c"),
+            "{}",
+            err.body
+        );
     }
 
     /// Tester perf case (run by hand, release build as shipped: `cargo test --release -p petard-control -- --ignored
