@@ -639,7 +639,7 @@ impl DebugSession {
         if let Ok(slot) = self.active_slot_mut() {
             for bp in slot.breakpoints.values() {
                 if let Some(original) = bp.original {
-                    if let Err(e) = write_proc_mem(c, bp.addr, &[original]) {
+                    if let Err(e) = restore_int3(c, bp.addr, original) {
                         tracing::warn!(addr = bp.addr, "lift for vfork child: {e:#}");
                     }
                 }
@@ -717,7 +717,7 @@ impl DebugSession {
         if let Ok(slot) = self.active_slot() {
             for bp in slot.breakpoints.values() {
                 if let Some(original) = bp.original.filter(|_| !shares_memory) {
-                    let _ = write_proc_mem(c, bp.addr, &[original]);
+                    let _ = restore_int3(c, bp.addr, original);
                 }
                 if let Some(hw) = bp.hw_slot {
                     let _ = clear_hw_breakpoint(c, hw);

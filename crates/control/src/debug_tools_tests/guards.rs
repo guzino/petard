@@ -88,7 +88,8 @@ async fn human_guard(
         region: None,
     };
     let mut app = state.lock().await;
-    app.session
+    let id = app
+        .session
         .ir
         .apply_constraint_with_memory(
             key,
@@ -101,7 +102,9 @@ async fn human_guard(
             Some("p1"),
         )
         .unwrap()
-        .0
+        .0;
+    app.session.guard_applied(&id);
+    id
 }
 
 /// The guard error of a refused call: its structured `data`.
@@ -388,4 +391,312 @@ async fn memory_guards_refuse_writes_and_report_invariant_violations() {
             .all(|g| g["stale"] == "exited"),
         "{listed}"
     );
+}
+
+/// `g_open` is unguarded data the program writes between checkpoints 1 and 2; `g_q`
+/// breaks `count == 1` from the start. Three checkpoints, then the exit.
+const BYPASS_FIXTURE: &str = r#"unsigned char g_key[16] = {1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16};
+unsigned char g_open[16];
+struct queue {
+    unsigned count;
+    unsigned cap;
+};
+struct queue g_q = {9, 4};
+
+__attribute__((noinline)) void checkpoint(int n) {
+    __asm__ volatile("" : : "r"(n) : "memory");
+}
+
+int main(void) {
+    checkpoint(1);
+    g_open[0] = 0x55;
+    checkpoint(2);
+    checkpoint(3);
+    checkpoint(4);
+    return 0;
+}
+"#;
+
+/// An agent guard over MCP, as `apply_constraint` makes it.
+async fn agent_guard(
+    state: &Arc<Mutex<AppState>>,
+    key: &str,
+    pid: i64,
+    addr: u64,
+    len: u64,
+    rule: &str,
+    expr: Option<&str>,
+) {
+    let mut memory =
+        json!({ "target_id": format!("pid:{pid}"), "addr": addr, "len": len, "rule": rule });
+    if let Some(expr) = expr {
+        memory["expr"] = expr.into();
+    }
+    tool(
+        state,
+        "apply_constraint",
+        json!({ "key": key, "text": key, "memory": memory }),
+    )
+    .await;
+}
+
+fn keys_of(rows: &[Value]) -> Vec<String> {
+    rows.iter()
+        .filter_map(|r| r["key"].as_str().map(str::to_string))
+        .collect()
+}
+
+// #845, the tester's blockers at dba8ff0:
+// 1. an int3 in guarded data is refused, and removing one from unguarded data the
+//    program wrote since leaves the program's byte;
+// 2. 32 agent invariants keyed before a person's value guard do not crowd it out;
+// 6. `run_to` from the current pc keeps the guard errors of its internal step;
+// 3. a person re-applying a guard key for the relaunched pid binds it again;
+// 4. `restore_snapshot` keeps the agent's guard and the violation evidence.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn memory_guards_hold_against_breakpoints_caps_reuse_and_restore() {
+    let _serial = crate::tracer::TEST_SERIAL.lock().await;
+    let (state, _root) = pthread_state("debug-guards-845", "bypass", BYPASS_FIXTURE).await;
+    let snap = tool(&state, "snapshot_sandbox", json!({ "id": "before-guards" })).await;
+    assert!(snap.get("id").is_some() || snap.is_object(), "{snap}");
+    let launched = tool(
+        &state,
+        "launch",
+        json!({ "binary": "bypass", "stop_at_exit": "never" }),
+    )
+    .await;
+    let pid = launched["pid"].as_i64().unwrap();
+    let bp = tool(&state, "set_breakpoint", json!({ "addr": "checkpoint" })).await;
+    stop_at(&state, 1).await;
+    let key = addr_of(&state, "g_key").await;
+    let open = addr_of(&state, "g_open").await;
+    let q = addr_of(&state, "g_q").await;
+    human_guard(&state, "key", pid, key, 16, "no_agent_write", None).await;
+
+    // 1. No int3 in guarded data; one in unguarded data never undoes the program.
+    let data = refused(&state, "set_breakpoint", json!({ "addr": key + 4 })).await;
+    assert_eq!(data["key"], "key", "{data}");
+    assert!(
+        data["why"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("not code"),
+        "{data}"
+    );
+    let before = tool(&state, "read_memory", json!({ "addr": key, "len": 16 })).await;
+    assert_eq!(
+        before["data_hex"], "0102030405060708090a0b0c0d0e0f10",
+        "{before}"
+    );
+    let data_bp = tool(&state, "set_breakpoint", json!({ "addr": open })).await;
+    stop_at(&state, 2).await;
+    let removed = tool(&state, "remove_breakpoint", json!({ "id": data_bp["id"] })).await;
+    assert_eq!(
+        removed["original_not_restored"]["found_hex"], "55",
+        "{removed}"
+    );
+    let now = tool(&state, "read_memory", json!({ "addr": open, "len": 1 })).await;
+    assert_eq!(now["data_hex"], "55", "the program's write stays: {now}");
+
+    // 2. A person's value guard is checked before 32 of the agent's.
+    for i in 0..32 {
+        agent_guard(
+            &state,
+            &format!("a{i:02}"),
+            pid,
+            open + 8,
+            4,
+            "invariant",
+            Some("1"),
+        )
+        .await;
+    }
+    human_guard(&state, "q-bound", pid, q, 4, "value_eq", Some("1".into())).await;
+    let third = stop_at(&state, 3).await;
+    let violated = keys_of(rows(&third, "guard_violations"));
+    assert_eq!(violated, ["q-bound"], "{third}");
+
+    // 6. A guard that cannot be evaluated is reported on the stop run_to hands back,
+    // though its internal step off the current pc saw it first.
+    human_guard(
+        &state,
+        "broken",
+        pid,
+        q,
+        4,
+        "invariant",
+        Some("*(u32)0x8".into()),
+    )
+    .await;
+    let ran = tool(&state, "run_to", json!({ "addr": "checkpoint" })).await;
+    let errors = keys_of(rows(&ran["stop_reason"], "guard_errors"));
+    assert_eq!(errors, ["broken"], "{ran}");
+
+    // 3. The exit makes the guards stale; the person applies "key" again for the new
+    // pid, and it binds that one.
+    tool(&state, "remove_breakpoint", json!({ "id": bp["id"] })).await;
+    let exit = cont(&state).await;
+    assert_eq!(exit["stop_reason"]["kind"], "exited", "{exit}");
+    let relaunched = tool(
+        &state,
+        "launch",
+        json!({ "binary": "bypass", "stop_at_exit": "never" }),
+    )
+    .await;
+    let pid2 = relaunched["pid"].as_i64().unwrap();
+    tool(&state, "set_breakpoint", json!({ "addr": "checkpoint" })).await;
+    stop_at(&state, 1).await;
+    human_guard(&state, "key", pid2, key, 16, "no_agent_write", None).await;
+    human_guard(&state, "q-bound", pid2, q, 4, "value_eq", Some("1".into())).await;
+    let data = refused(&state, "write_memory", json!({ "addr": key, "data": "00" })).await;
+    assert_eq!(data["target_id"], format!("pid:{pid2}"), "{data}");
+    assert!(data.get("stale").is_none(), "{data}");
+    let second = stop_at(&state, 2).await;
+    assert!(
+        keys_of(rows(&second, "guard_violations")).contains(&"q-bound".to_string()),
+        "{second}"
+    );
+
+    // 4. The agent's own guard and the violation evidence survive its rollback.
+    agent_guard(&state, "mine", pid2, open, 8, "no_agent_write", None).await;
+    tool(&state, "reset", json!({})).await;
+    let restored = tool(&state, "restore_snapshot", json!({ "id": "before-guards" })).await;
+    assert!(restored.is_object(), "{restored}");
+    let listed = tool(&state, "list_memory_guards", json!({})).await;
+    let keys = keys_of(listed["guards"].as_array().unwrap());
+    for k in ["key", "q-bound", "mine", "a00"] {
+        assert!(keys.contains(&k.to_string()), "{k} survives: {listed}");
+    }
+    let app = state.lock().await;
+    let evidence = app
+        .session
+        .ir
+        .edges
+        .values()
+        .filter(|e| e.kind == EdgeKind::Violates)
+        .count();
+    assert!(evidence >= 2, "violations kept: {evidence}");
+}
+
+/// Two `MAP_SHARED` views of one memfd page, and a `clone(CLONE_VM | SIGCHLD)` child
+/// that shares the address space and waits to be killed.
+const ALIAS_FIXTURE: &str = r#"#define _GNU_SOURCE
+#include <sched.h>
+#include <signal.h>
+#include <sys/mman.h>
+#include <sys/wait.h>
+#include <unistd.h>
+
+char *g_a;
+char *g_b;
+int g_child;
+static char stack[65536];
+
+static int child_fn(void *arg) {
+    for (;;) pause();
+    return 0;
+}
+
+__attribute__((noinline)) void checkpoint(int n) {
+    __asm__ volatile("" : : "r"(n) : "memory");
+}
+
+int main(void) {
+    int fd = memfd_create("guarded", 0);
+    ftruncate(fd, 4096);
+    g_a = mmap(0, 4096, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+    g_b = mmap(0, 4096, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+    g_child = clone(child_fn, stack + sizeof stack, CLONE_VM | SIGCHLD, 0);
+    usleep(100000);
+    checkpoint(1);
+    kill(g_child, SIGKILL);
+    waitpid(g_child, 0, 0);
+    return 0;
+}
+"#;
+
+async fn ptr_at(state: &Arc<Mutex<AppState>>, name: &str) -> u64 {
+    let read = tool(state, "read_memory", json!({ "addr": name, "len": 8 })).await;
+    let bytes = hex::decode(read["data_hex"].as_str().unwrap()).unwrap();
+    u64::from_le_bytes(bytes.try_into().unwrap())
+}
+
+// #845, 5: a guard holds through an alias. The other `MAP_SHARED` view of the guarded
+// memfd page is refused at the guarded file offsets (and not next to them), and so is a
+// write through a `CLONE_VM` child attached on its own.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn memory_guards_hold_through_shared_mappings_and_shared_address_spaces() {
+    let _serial = crate::tracer::TEST_SERIAL.lock().await;
+    let (state, _root) = pthread_state("debug-guards-alias", "alias", ALIAS_FIXTURE).await;
+    let launched = tool(
+        &state,
+        "launch",
+        json!({ "binary": "alias", "stop_at_exit": "never" }),
+    )
+    .await;
+    let pid = launched["pid"].as_i64().unwrap();
+    let bp = tool(&state, "set_breakpoint", json!({ "addr": "checkpoint" })).await;
+    stop_at(&state, 1).await;
+    let a = ptr_at(&state, "g_a").await;
+    let b = ptr_at(&state, "g_b").await;
+    let child = tool(
+        &state,
+        "read_memory",
+        json!({ "addr": "g_child", "len": 4 }),
+    )
+    .await;
+    let child = i64::from(u32::from_le_bytes(
+        hex::decode(child["data_hex"].as_str().unwrap())
+            .unwrap()
+            .try_into()
+            .unwrap(),
+    ));
+    assert!(child > 0, "clone failed");
+    human_guard(&state, "page", pid, a, 16, "no_agent_write", None).await;
+
+    // The other view of the same file pages.
+    let data = refused(
+        &state,
+        "write_memory",
+        json!({ "addr": b + 8, "data": "ff" }),
+    )
+    .await;
+    assert_eq!(data["key"], "page", "{data}");
+    assert!(
+        data["via"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("same file pages"),
+        "{data}"
+    );
+    tool(
+        &state,
+        "write_memory",
+        json!({ "addr": b + 64, "data": "ff" }),
+    )
+    .await;
+    let page = tool(&state, "read_memory", json!({ "addr": a, "len": 16 })).await;
+    assert_eq!(page["data_hex"], "00".repeat(16), "{page}");
+
+    // Through the child that shares the address space.
+    tool(&state, "attach", json!({ "pid": child })).await;
+    let data = refused(&state, "write_memory", json!({ "addr": a, "data": "ff" })).await;
+    assert!(
+        data["via"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("shares the address space")
+            || data["via"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("cannot tell"),
+        "{data}"
+    );
+    tool(&state, "detach", json!({})).await;
+    tool(&state, "select_target", json!({ "pid": pid })).await;
+    let page = tool(&state, "read_memory", json!({ "addr": a, "len": 16 })).await;
+    assert_eq!(page["data_hex"], "00".repeat(16), "{page}");
+    tool(&state, "remove_breakpoint", json!({ "id": bp["id"] })).await;
+    let exit = cont(&state).await;
+    assert_eq!(exit["stop_reason"]["kind"], "exited", "{exit}");
 }
