@@ -25,8 +25,11 @@
 //! the page too. Before each later Petard write to a page it already recorded, the page
 //! is read again: a program write in between shows as a byte that differs from what the
 //! record expects, and the page is never Petard's alone, even once Petard's new write
-//! covers that byte. A program write of the very value already there changes nothing that
-//! soft-dirty or a compare can see.
+//! covers that byte. Two program writes are invisible to Petard (#861): a write of the
+//! very value already there, and a write of a new value that the program restores to the
+//! original before Petard's next write to that page (or before the report). Soft-dirty
+//! cannot tell either from a page only Petard wrote: Petard's write already set the bit,
+//! and a compare finds the bytes it expects.
 //!
 //! A write through a `vfork` child, which shares the armed parent's address space, is
 //! recorded against the parent. A forked child's writes to `MAP_SHARED` pages set the
@@ -38,9 +41,11 @@
 //! [`vma_info`] reads those flags, and [`present_dirty_ranges`] keeps only the pages that
 //! are present or swapped, for the caller to tell written pages from new ones.
 //!
-//! Petard's int3 bytes go through [`before_petard_write`] too and count against the
-//! [`PETARD_PAGES`] cap; they land on code pages, which are not writable mappings and
-//! are never reported, so they only use up the cap.
+//! Petard's int3 bytes go through [`before_petard_write`] too. They land on code pages,
+//! which are not writable mappings and are never reported, so a write into a mapping
+//! without write permission is not recorded (#861): it would only use up the
+//! [`PETARD_PAGES`] cap and cost a page read on every breakpoint hit. Writable code
+//! (`rwx`, JIT) is still recorded, as it can be reported.
 
 use std::collections::{BTreeMap, HashMap};
 use std::fs::File;
@@ -93,6 +98,79 @@ struct PageRegion {
 /// `_IOWR('f', 16, struct pm_scan_arg)`.
 const PAGEMAP_SCAN: u64 =
     (3 << 30) | ((std::mem::size_of::<PmScanArg>() as u64) << 16) | ((b'f' as u64) << 8) | 16;
+
+/// `struct procmap_query` of the `PROCMAP_QUERY` ioctl on `/proc/<pid>/maps` (Linux 6.11+).
+#[repr(C)]
+#[derive(Default)]
+struct ProcmapQuery {
+    size: u64,
+    query_flags: u64,
+    query_addr: u64,
+    vma_start: u64,
+    vma_end: u64,
+    vma_flags: u64,
+    vma_page_size: u64,
+    vma_offset: u64,
+    inode: u64,
+    dev_major: u32,
+    dev_minor: u32,
+    vma_name_size: u32,
+    build_id_size: u32,
+    vma_name_addr: u64,
+    build_id_addr: u64,
+}
+
+/// `_IOWR('f', 17, struct procmap_query)`.
+const PROCMAP_QUERY: u64 =
+    (3 << 30) | ((std::mem::size_of::<ProcmapQuery>() as u64) << 16) | ((b'f' as u64) << 8) | 17;
+/// `PROCMAP_QUERY_VMA_WRITABLE`.
+const PROCMAP_VMA_WRITABLE: u64 = 0x2;
+
+/// Whether the mapping holding `addr` in `pid` is writable (#861): `PROCMAP_QUERY` when
+/// the kernel has it, else the `/proc/<pid>/maps` line covering it. `None` when it cannot
+/// be told (unreadable maps, no mapping there).
+fn writable_at(pid: i32, addr: u64) -> Option<bool> {
+    let f = File::open(format!("/proc/{pid}/maps")).ok()?;
+    let mut q = ProcmapQuery {
+        size: std::mem::size_of::<ProcmapQuery>() as u64,
+        query_addr: addr,
+        ..ProcmapQuery::default()
+    };
+    // SAFETY: PROCMAP_QUERY reads and fills `q`, sized by `q.size`; the name and build-id
+    // buffers are not asked for (sizes 0).
+    let n = unsafe { libc::ioctl(f.as_raw_fd(), PROCMAP_QUERY as _, &mut q) };
+    if n == 0 {
+        return Some(q.vma_flags & PROCMAP_VMA_WRITABLE != 0);
+    }
+    match io::Error::last_os_error().raw_os_error() {
+        // No mapping covers it.
+        Some(libc::ENOENT) => None,
+        // ENOTTY before Linux 6.11 (or anything else): read the text.
+        _ => {
+            use std::io::Read;
+            let mut text = String::new();
+            (&f).read_to_string(&mut text).ok()?;
+            writable_in_maps(&text, addr)
+        }
+    }
+}
+
+/// The `w` of the `/proc/<pid>/maps` line covering `addr`.
+fn writable_in_maps(maps: &str, addr: u64) -> Option<bool> {
+    maps.lines().find_map(|line| {
+        let mut parts = line.split_whitespace();
+        let (a, b) = parts.next()?.split_once('-')?;
+        let (start, end) = (
+            u64::from_str_radix(a, 16).ok()?,
+            u64::from_str_radix(b, 16).ok()?,
+        );
+        (start <= addr && addr < end).then(|| {
+            parts
+                .next()
+                .is_some_and(|p| p.as_bytes().get(1) == Some(&b'w'))
+        })
+    })
+}
 
 /// How the soft-dirty bits are read.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -458,6 +536,12 @@ pub fn before_petard_write(tid: i32, addr: u64, data: &[u8]) {
     while at < end {
         let page = at / PAGE * PAGE;
         let stop = end.min(page + PAGE);
+        // A page without write permission (code: int3 bytes) is never reported, so it is
+        // not recorded (#861). Unknown permissions keep the page recorded.
+        if writable_at(tgid, page) == Some(false) {
+            at = stop;
+            continue;
+        }
         if !pages.contains_key(&page) && pages.len() < PETARD_PAGES {
             let program_wrote = soft_dirty_now(tgid, page).unwrap_or(true);
             let before = read_page(tid, page);
@@ -553,6 +637,40 @@ mod tests {
         // _IOWR('f', 16, struct pm_scan_arg) with a 96-byte struct.
         assert_eq!(std::mem::size_of::<PmScanArg>(), 96);
         assert_eq!(PAGEMAP_SCAN, 0xc060_6610);
+    }
+
+    #[test]
+    fn procmap_query_ioctl_number_matches_the_kernel_header() {
+        // _IOWR('f', 17, struct procmap_query) with a 104-byte struct.
+        assert_eq!(std::mem::size_of::<ProcmapQuery>(), 104);
+        assert_eq!(PROCMAP_QUERY, 0xc068_6611);
+    }
+
+    #[test]
+    fn writable_comes_from_the_covering_maps_line() {
+        let maps = "\
+55d0a000-55d0b000 r--p 00000000 08:01 12 /bin/t
+55d0b000-55d0c000 r-xp 00001000 08:01 12 /bin/t
+55d0d000-55d0e000 rw-p 00003000 08:01 12 /bin/t
+7f000000-7f001000 rwxp 00000000 00:00 0
+";
+        assert_eq!(writable_in_maps(maps, 0x55d0_a010), Some(false));
+        assert_eq!(writable_in_maps(maps, 0x55d0_bfff), Some(false));
+        assert_eq!(writable_in_maps(maps, 0x55d0_d000), Some(true));
+        assert_eq!(writable_in_maps(maps, 0x7f00_0800), Some(true));
+        assert_eq!(writable_in_maps(maps, 0x55d0_c000), None);
+    }
+
+    /// #861: this process's own code page reads as not writable, a stack page as
+    /// writable, through whichever of `PROCMAP_QUERY` and the text the kernel offers.
+    #[test]
+    fn writable_at_tells_code_from_data_of_a_live_process() {
+        let me = std::process::id() as i32;
+        let code = writable_in_maps as *const () as u64;
+        let local = 0u64;
+        let stack = &local as *const u64 as u64;
+        assert_eq!(writable_at(me, code), Some(false));
+        assert_eq!(writable_at(me, stack), Some(true));
     }
 
     #[test]

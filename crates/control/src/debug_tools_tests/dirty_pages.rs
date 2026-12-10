@@ -25,6 +25,78 @@ int main(void) {
 
 const PAGE: u64 = 4096;
 
+/// #861: the int3 bytes a breakpoint and its step-over write into code after the arm are
+/// not recorded as Petard pages (code pages are never reported), while a Petard write into
+/// a writable page still is.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn dirty_pages_does_not_record_int3_writes_into_code() {
+    let _serial = crate::tracer::TEST_SERIAL.lock().await;
+    let base = scratch("dirty-pages-int3");
+    let workspace = base.join("workspace");
+    let root = workspace.join("projects").join("p1");
+    std::fs::create_dir_all(&root).unwrap();
+    std::fs::write(root.join("dirty.c"), DIRTY_FIXTURE).unwrap();
+    let status = std::process::Command::new("gcc")
+        .args(["-O0", "-g", "-o", "dirty", "dirty.c"])
+        .current_dir(&root)
+        .status()
+        .expect("gcc available (run in the Docker test container)");
+    assert!(status.success());
+    let state = Arc::new(Mutex::new(AppState::new(workspace, base.join("review"))));
+    let launched = tool(
+        &state,
+        "launch",
+        json!({ "binary": root.join("dirty"), "stop_at_exit": "never" }),
+    )
+    .await;
+    let pid = launched["pid"].as_i64().unwrap() as i32;
+    tool(&state, "set_breakpoint", json!({ "addr": "checkpoint" })).await;
+    let stop = tool(&state, "continue", json!({})).await;
+    assert_eq!(stop["stop_reason"]["kind"], "breakpoint", "{stop}");
+    let armed = tool(&state, "dirty_pages", json!({ "arm": true })).await;
+    if armed["supported"] == false {
+        eprintln!("soft-dirty unsupported on this kernel, skipped: {armed}");
+        return;
+    }
+    let addr_of = |v: &Value| v["addr"].as_u64().unwrap();
+    let checkpoint =
+        addr_of(&tool(&state, "lookup_symbol", json!({ "query": "checkpoint" })).await);
+    let touch = addr_of(&tool(&state, "lookup_symbol", json!({ "query": "touch" })).await);
+    let g_quiet = addr_of(&tool(&state, "lookup_symbol", json!({ "query": "g_quiet" })).await);
+    let quiet_page = (g_quiet + PAGE) / PAGE * PAGE;
+    // After the arm: a new breakpoint in code, a step-over of the one at checkpoint (its
+    // int3 is taken out and put back), and one Petard write into .bss.
+    tool(&state, "set_breakpoint", json!({ "addr": "touch" })).await;
+    tool(
+        &state,
+        "write_memory",
+        json!({ "addr": quiet_page + 16, "data": "ff" }),
+    )
+    .await;
+    let stop = tool(&state, "continue", json!({})).await;
+    assert_eq!(stop["stop_reason"]["kind"], "breakpoint", "{stop}");
+    let stop = tool(&state, "continue", json!({})).await;
+    assert_eq!(stop["stop_reason"]["kind"], "breakpoint", "{stop}");
+    let recorded: Vec<u64> = crate::memory::dirty::with_petard_pages(pid, |pages| {
+        pages
+            .map(|p| p.keys().copied().collect())
+            .unwrap_or_default()
+    });
+    for code in [checkpoint, touch] {
+        assert!(
+            !recorded.contains(&(code / PAGE * PAGE)),
+            "code page of 0x{code:x} recorded: {recorded:x?}"
+        );
+    }
+    assert!(
+        recorded.contains(&quiet_page),
+        "the .bss page Petard wrote is recorded: {recorded:x?}"
+    );
+    let report = tool(&state, "dirty_pages", json!({})).await;
+    assert!(range_at(&report, checkpoint).is_none(), "{report}");
+    assert!(range_at(&report, quiet_page).is_none(), "{report}");
+}
+
 fn ranges_of(report: &Value) -> Vec<(u64, u64)> {
     let parse = |v: &Value| u64::from_str_radix(text(v).trim_start_matches("0x"), 16).unwrap();
     report["regions"]
