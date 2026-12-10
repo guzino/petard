@@ -286,8 +286,21 @@ impl DebugSession {
         Some(bytes.iter().map(|b| format!("{b:02x}")).collect())
     }
 
-    /// Detach from the active target (restores soft-BP bytes).
+    /// Detach from the active target (restores soft-BP bytes), and stop the triggers its
+    /// `continue`s started that still run (#771).
     pub fn detach(&mut self) -> Result<serde_json::Value> {
+        let pid = self.active_pid;
+        let mut out = self.detach_active()?;
+        if let Some(pid) = pid {
+            let triggers = self.kill_triggers(Some(pid), "detach");
+            if !triggers.is_empty() {
+                out["triggers_killed"] = serde_json::json!(triggers);
+            }
+        }
+        Ok(out)
+    }
+
+    fn detach_active(&mut self) -> Result<serde_json::Value> {
         let mut still_running = Vec::new();
         if let Some(pid) = self.active_pid {
             // A running thread cannot be detached: give a timed-out `continue`'s SIGSTOP a

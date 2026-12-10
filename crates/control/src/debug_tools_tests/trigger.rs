@@ -63,7 +63,7 @@ fn free_port() -> u16 {
 }
 
 /// The server built and launched; with `serve`, run to its `accept` (an idle timeout).
-async fn server(name: &str, serve: bool) -> (Arc<Mutex<AppState>>, u16) {
+async fn server(name: &str, serve: bool) -> (Arc<Mutex<AppState>>, u16, i32) {
     let (state, root) = pthread_state(name, "server", SERVER_FIXTURE).await;
     std::fs::write(root.join("client.sh"), CLIENT).unwrap();
     let port = free_port();
@@ -71,18 +71,19 @@ async fn server(name: &str, serve: bool) -> (Arc<Mutex<AppState>>, u16) {
     if !serve {
         args.push("exit".into());
     }
-    tool(
+    let launched = tool(
         &state,
         "launch",
         json!({ "binary": "server", "args": args }),
     )
     .await;
+    let pid = launched["pid"].as_i64().expect("pid") as i32;
     if serve {
         let idle = tool(&state, "continue", json!({ "timeout_ms": 1500 })).await;
         assert_eq!(idle["stop_reason"]["kind"], "timeout", "{idle}");
         assert_eq!(idle["stop_reason"]["idle"], true, "in accept: {idle}");
     }
-    (state, port)
+    (state, port, pid)
 }
 
 /// pids whose process group is `pgid`, zombies included.
@@ -145,7 +146,7 @@ async fn ended_status(trigger: &Value) -> Value {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn continue_trigger_drives_an_idle_server_to_its_breakpoint() {
     let _serial = crate::tracer::TEST_SERIAL.lock().await;
-    let (state, port) = server("debug-continue-trigger-bp", true).await;
+    let (state, port, _pid) = server("debug-continue-trigger-bp", true).await;
     tool(
         &state,
         "set_breakpoint",
@@ -192,7 +193,7 @@ async fn continue_trigger_drives_an_idle_server_to_its_breakpoint() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn continue_trigger_that_exits_before_the_target_stops() {
     let _serial = crate::tracer::TEST_SERIAL.lock().await;
-    let (state, _port) = server("debug-continue-trigger-exits", true).await;
+    let (state, _port, _pid) = server("debug-continue-trigger-exits", true).await;
 
     for bad in [
         json!("echo hi"),
@@ -228,7 +229,7 @@ async fn continue_trigger_that_exits_before_the_target_stops() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn continue_trigger_timeout_kills_its_process_group() {
     let _serial = crate::tracer::TEST_SERIAL.lock().await;
-    let (state, _port) = server("debug-continue-trigger-timeout", true).await;
+    let (state, _port, _pid) = server("debug-continue-trigger-timeout", true).await;
 
     let (stop, elapsed) = timed(
         &state,
@@ -256,7 +257,7 @@ async fn continue_trigger_timeout_kills_its_process_group() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn continue_trigger_keeps_running_when_the_target_exits() {
     let _serial = crate::tracer::TEST_SERIAL.lock().await;
-    let (state, _port) = server("debug-continue-trigger-target-exits", false).await;
+    let (state, _port, _pid) = server("debug-continue-trigger-target-exits", false).await;
 
     let (stop, elapsed) = timed(
         &state,
@@ -292,7 +293,7 @@ async fn continue_trigger_keeps_running_when_the_target_exits() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn continue_trigger_output_is_capped_with_a_marker() {
     let _serial = crate::tracer::TEST_SERIAL.lock().await;
-    let (state, _port) = server("debug-continue-trigger-output", true).await;
+    let (state, _port, _pid) = server("debug-continue-trigger-output", true).await;
 
     let stop = tool(
         &state,
@@ -325,4 +326,79 @@ async fn continue_trigger_output_is_capped_with_a_marker() {
     );
     assert_no_leftovers(trigger).await;
     tool(&state, "reset", json!({})).await;
+}
+
+/// A `continue {trigger}` on an idle server whose trigger is still running when the call
+/// returns.
+async fn running_trigger(state: &Arc<Mutex<AppState>>) -> Value {
+    let stop = tool(
+        state,
+        "continue",
+        json!({ "timeout_ms": 1500, "trigger": { "command": "echo begin; sleep 60 & sleep 60" } }),
+    )
+    .await;
+    assert_eq!(stop["stop_reason"]["kind"], "timeout", "{stop}");
+    let trigger = stop["trigger"].clone();
+    assert_eq!(trigger["running"], true, "{stop}");
+    trigger
+}
+
+/// #771: `reset` and `detach` kill the process group of a trigger still running, and
+/// say so; the status file records why.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn continue_trigger_is_killed_by_reset_and_detach() {
+    let _serial = crate::tracer::TEST_SERIAL.lock().await;
+    let (state, _port, _pid) = server("debug-continue-trigger-reset", true).await;
+    let trigger = running_trigger(&state).await;
+    let reset = tool(&state, "reset", json!({})).await;
+    assert_eq!(reset["triggers_killed"], json!([trigger["id"]]), "{reset}");
+    let status = ended_status(&trigger).await;
+    assert_eq!(status["signal"], "SIGKILL", "{status}");
+    assert_eq!(status["stopped_by"], "reset", "{status}");
+    assert_eq!(status["timed_out"], false, "{status}");
+    assert_no_leftovers(&trigger).await;
+
+    let (state, _port, pid) = server("debug-continue-trigger-detach", true).await;
+    let trigger = running_trigger(&state).await;
+    let detach = tool(&state, "detach", json!({})).await;
+    // The detached server serves on: it is this test's child, so end and reap it here.
+    unsafe {
+        libc::kill(pid, libc::SIGKILL);
+        libc::waitpid(pid, std::ptr::null_mut(), 0);
+    }
+    assert_eq!(
+        detach["triggers_killed"],
+        json!([trigger["id"]]),
+        "{detach}"
+    );
+    let status = ended_status(&trigger).await;
+    assert_eq!(status["stopped_by"], "detach", "{status}");
+    assert_no_leftovers(&trigger).await;
+}
+
+/// #771: `continue {trigger}` that fails before resuming (the target has exited) says
+/// the trigger did not run, as a held stop does.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn continue_trigger_on_an_exited_target_reports_it_did_not_start() {
+    let _serial = crate::tracer::TEST_SERIAL.lock().await;
+    let (state, _port, _pid) = server("debug-continue-trigger-exited", false).await;
+    let exiting = tool(&state, "continue", json!({})).await;
+    assert_eq!(exiting["stop_reason"]["kind"], "exiting", "{exiting}");
+    let exited = tool(&state, "continue", json!({})).await;
+    assert_eq!(exited["stop_reason"]["kind"], "exited", "{exited}");
+
+    let marker = std::env::temp_dir().join(format!("petard-771-{}", std::process::id()));
+    let _ = std::fs::remove_file(&marker);
+    let err = call_tool(
+        "continue",
+        json!({ "trigger": { "command": format!("touch {}", marker.display()) } }),
+        &state,
+    )
+    .await
+    .expect_err("continue on an exited target fails");
+    let err = format!("{err:#}");
+    assert!(err.contains(r#""started":false"#), "{err}");
+    assert!(err.contains(r#""reason":"continue_failed""#), "{err}");
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    assert!(!marker.exists(), "the trigger ran: {err}");
 }
