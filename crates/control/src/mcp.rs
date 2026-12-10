@@ -688,7 +688,7 @@ pub fn tool_schemas() -> Value {
         },
         {
             "name": "backtrace",
-            "description": "Call stack of the stopped target, one line per frame: `#n pc symbol+off (file:line)`. Unwinds with .eh_frame rules, falling back to frame pointers. Pass detail=true for per-frame objects (pc, sp, symbol, file, line, unwind method).",
+            "description": "Call stack of the stopped target, one line per frame: `#n pc symbol+off (file:line)`. Unwinds with .eh_frame rules, falling back to frame pointers, and through kernel signal frames: a frame returning to an rt_sigreturn trampoline (glibc's __restore_rt, or a hand-written SA_RESTORER without CFI) continues into the interrupted code at its exact pc from the frame's ucontext (`[interrupted by SIGSEGV]`; with detail unwound_by signal_frame, signal_frame true and signal). Pass detail=true for per-frame objects (pc, sp, symbol, file, line, unwind method).",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -699,7 +699,7 @@ pub fn tool_schemas() -> Value {
         },
         {
             "name": "frame_locals",
-            "description": "Parameters and locals of a stack frame by name, from DWARF: one line per variable, `param p: int * @0x7ffe… = 0x7ffe…` (address and current scalar value) or `local n: long (in rbx) = 5`. frame 0 is the innermost (as numbered by backtrace). Stack and static variables work in every frame; register-held ones only in frame 0. Pass names to keep only matching variables, detail=true for per-variable objects with the DWARF location.",
+            "description": "Parameters and locals of a stack frame by name, from DWARF: one line per variable, `param p: int * @0x7ffe… = 0x7ffe…` (address and current scalar value) or `local n: long (in rbx) = 5`. frame 0 is the innermost (as numbered by backtrace). Stack and static variables work in every frame. Register-held ones: every register in frame 0 and in a frame a signal interrupted (from its ucontext); in callers the callee-saved registers the unwinder recovered (rbx, rbp, r12-r15, from the CFI's saved slots, detail via `unwound rbx`), while caller-saved ones (rax, rcx, rdx, rsi, rdi, r8-r11) say `caller-saved register, not preserved across the call`. Pass names to keep only matching variables, detail=true for per-variable objects with the DWARF location.",
             "inputSchema": {
                 "type": "object",
                 "properties": {

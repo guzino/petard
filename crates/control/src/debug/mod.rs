@@ -93,6 +93,7 @@ mod thread_scope;
 mod threads_info;
 mod type_layout;
 mod unwind;
+mod unwind_regs;
 #[cfg(test)]
 pub(crate) use self::attach::DETACH_FAILS_FOR_TEST;
 #[cfg(test)]
