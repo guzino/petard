@@ -43,7 +43,7 @@ impl DebugSession {
         Ok(out)
     }
 
-    fn output_for(&self, pid: i32) -> Option<Arc<OutputCapture>> {
+    pub(super) fn output_for(&self, pid: i32) -> Option<Arc<OutputCapture>> {
         if let Some(cap) = self.targets.get(&pid).and_then(|t| t.output.clone()) {
             return Some(cap);
         }
@@ -69,6 +69,15 @@ impl DebugSession {
     ) -> (StopReason, Option<Vec<memory::MemRegion>>) {
         let mut stop_regions = None;
         let gone = matches!(reason.kind.as_str(), "exited" | "signaled");
+        // The ASan report breakpoint hit, alone or at a site the agent also set one on.
+        let sanitizer_hit = reason.breakpoint_id.is_some_and(is_sanitizer_bp)
+            || reason
+                .also_hit
+                .as_ref()
+                .is_some_and(|ids| ids.iter().any(|&id| is_sanitizer_bp(id)));
+        if sanitizer_hit && !gone {
+            self.sanitizer_stop(&mut reason, pid);
+        }
         if !gone && self.targets.contains_key(&pid) {
             let tid = self.current_tid().unwrap_or(Pid::from_raw(pid));
             reason.syscall_entry = syscall_entry_of(tid.as_raw());
@@ -132,6 +141,7 @@ impl DebugSession {
             }
             reason.output = cap.take_new();
         }
+        self.sanitizer_abort(&mut reason, pid);
         self.drain_proc_events(&mut reason, pid);
         (reason, stop_regions)
     }
@@ -357,7 +367,14 @@ impl DebugSession {
         }
         slot.pending_rearm = None;
         slot.hw_slots = [None; HW_BREAKPOINT_SLOTS];
-        let mut old: Vec<Breakpoint> = slot.breakpoints.drain().map(|(_, bp)| bp).collect();
+        // The ASan report stop belongs to the old image's runtime (#499).
+        slot.sanitizer = None;
+        let mut old: Vec<Breakpoint> = slot
+            .breakpoints
+            .drain()
+            .map(|(_, bp)| bp)
+            .filter(|bp| !is_internal_bp(bp.id))
+            .collect();
         old.sort_by_key(|bp| bp.id);
         self.symbols.forget_process(pid);
         self.start_hit_log(pid, "exec");
@@ -365,11 +382,6 @@ impl DebugSession {
         let mut reresolved = Vec::new();
         let mut dropped = Vec::new();
         for bp in old {
-            // An operation's internal stop (#493) belonged to the old image: it goes
-            // unlisted, and the operation ends on this stop.
-            if bp.temp.is_some() {
-                continue;
-            }
             let (id, kind, old_addr) = (bp.id, bp.kind.name(), bp.addr);
             let spec = bp.origin.as_ref().map(|o| o.spec.clone());
             let planted = self

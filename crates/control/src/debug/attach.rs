@@ -236,6 +236,7 @@ impl DebugSession {
                 timeout_stop_unanswered: false,
                 output: None,
                 env_defaults: BTreeMap::new(),
+                sanitizer: None,
                 memory_profile: None,
                 stop_at_exit,
                 final_state: None,

@@ -176,7 +176,7 @@ impl DebugSession {
                 shadow.insert(bp.addr, original);
             }
             // Execution breakpoints only: a watchpoint's address is data, not this code.
-            if !matches!(bp.kind, BreakpointKind::Watch { .. }) {
+            if !matches!(bp.kind, BreakpointKind::Watch { .. }) && !is_internal_bp(bp.id) {
                 let id = bp_ids.entry(bp.addr).or_insert(bp.id);
                 *id = (*id).min(bp.id);
             }

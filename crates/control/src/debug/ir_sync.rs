@@ -132,7 +132,7 @@ impl DebugSession {
             .map(|s| {
                 s.breakpoints
                     .values()
-                    .filter(|b| b.temp.is_none())
+                    .filter(|b| !is_internal_bp(b.id))
                     .map(|b| {
                         let kind = b.kind.name().to_string();
                         (b.id, b.addr, b.enabled, b.hit_count, kind, b.hw_slot)

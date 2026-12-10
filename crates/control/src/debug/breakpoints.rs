@@ -443,7 +443,9 @@ impl DebugSession {
             "software" | "soft" | "" => {
                 // A second breakpoint on one address shares the first one's site: its
                 // int3 is no program text (#576).
-                let sharing = self.active_slot()?.software_ids_at(addr);
+                // The internal ASan report breakpoint (#499) is not the agent's to see.
+                let mut sharing = self.active_slot()?.software_ids_at(addr);
+                sharing.retain(|&id| !is_internal_bp(id));
                 let original = match self.active_slot()?.planted_original(addr) {
                     Some(o) => o,
                     None => {
@@ -558,7 +560,7 @@ impl DebugSession {
             .map(|s| {
                 s.breakpoints
                     .values()
-                    .filter(|b| matches!(b.kind, BreakpointKind::Software) && b.temp.is_none())
+                    .filter(|b| matches!(b.kind, BreakpointKind::Software) && !is_internal_bp(b.id))
                     .count()
             })
             .unwrap_or(0);
@@ -581,6 +583,16 @@ impl DebugSession {
     }
 
     pub fn remove_breakpoint(&mut self, id: u64) -> Result<serde_json::Value> {
+        // Petard's own breakpoints (ASan report stops, an operation's stop) are not the
+        // agent's to remove.
+        if is_internal_bp(id) {
+            bail!("unknown breakpoint id {id}");
+        }
+        self.remove_any_breakpoint(id)
+    }
+
+    /// `remove_breakpoint` without the agent's id check: also removes an internal one.
+    pub(super) fn remove_any_breakpoint(&mut self, id: u64) -> Result<serde_json::Value> {
         let via = self.mem_pid()?;
         let slot = self.active_slot_mut()?;
         let bp = slot

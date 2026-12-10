@@ -70,6 +70,7 @@ mod force_return;
 mod fp_regs;
 mod hit_log;
 mod hwdebug;
+mod internal_ids;
 mod ir_sync;
 mod launch;
 mod leftover;
@@ -80,6 +81,7 @@ mod proc_events;
 mod resume;
 mod run_to;
 mod runtime_info;
+mod sanitizer;
 mod signal_ops;
 mod step;
 mod step_off;
@@ -119,11 +121,14 @@ use self::resume::*;
 pub(crate) use self::resume::{
     InterruptAtTrap, InterruptAtTrapMode, InterruptAtTrapOutcome, INTERRUPT_AT_TRAP_FOR,
 };
+pub use self::sanitizer::SanitizerMode;
+use self::sanitizer::*;
 #[cfg(test)]
 pub(crate) use self::step_off::REPLANT_ESRCH_ONCE_FOR;
 /// Tests only: `resume::TIMEOUT_STOP_GRACE`, for the test helpers' deadlines (#707).
 #[cfg(test)]
 pub(crate) const TIMEOUT_STOP_GRACE_FOR_TEST: Duration = TIMEOUT_STOP_GRACE;
+use self::internal_ids::*;
 #[cfg(test)]
 use self::runtime_info::*;
 use self::signal_ops::*;
@@ -256,6 +261,13 @@ pub struct StopReason {
     /// effective_addr_note?, class?, where?, planted_breakpoint?, executed_insn?}`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fault: Option<Value>,
+    /// `kind: "sanitizer"` (#499): the bad access an ASan report is about, stopped in the
+    /// runtime before the report prints: `{tool, type, addr, addr_hex, size, access, pc,
+    /// pc_location, frame?, report_function, report_text_pending, note}`. On the SIGABRT
+    /// stop after it: the printed report parsed, `{tool, type, addr_hex, access, size, pc,
+    /// access_stack, alloc_stack?, free_stack?, summary, report_text}`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sanitizer: Option<Value>,
     /// The reported thread sits at the syscall-entry stop of a call it has not made yet
     /// (#636): `{abi, nr, name, args, at_entry, executed: false, state, note}`. Its rax
     /// reads -ENOSYS until the call runs on the next resume.
@@ -324,6 +336,8 @@ struct TargetSlot {
     output: Option<Arc<OutputCapture>>,
     /// Environment variables `launch` set or changed (sanitizer defaults, #473).
     env_defaults: BTreeMap<String, String>,
+    /// The armed ASan report stop (#499), its int3s under the internal ids (`is_sanitizer_bp`).
+    sanitizer: Option<SanitizerHook>,
     stop_at_exit: StopAtExit,
     /// Exit status, tid and pc recorded at the `exiting` stop (#490), kept on the IR
     /// process node through `exited`.
@@ -804,7 +818,7 @@ impl DebugSession {
                     "binary": t.binary,
                     "args": t.args,
                     "active": Some(t.pid.as_raw()) == self.active_pid,
-                    "breakpoints": t.breakpoints.len(),
+                    "breakpoints": t.breakpoints.keys().filter(|&&id| !is_internal_bp(id)).count(),
                 })
             })
             .collect();

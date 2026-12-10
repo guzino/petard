@@ -75,7 +75,7 @@ fn line(name: &str) -> String {
 
 /// `step` until the current instruction is a call (the line's only one, to `callee`);
 /// its address.
-async fn step_to_call(state: &Arc<Mutex<AppState>>, callee: &str) -> u64 {
+pub(super) async fn step_to_call(state: &Arc<Mutex<AppState>>, callee: &str) -> u64 {
     for _ in 0..16 {
         let here = tool(state, "disassemble", json!({ "addr": "$rip", "count": 1 })).await;
         let insn = &here["instructions"][0];

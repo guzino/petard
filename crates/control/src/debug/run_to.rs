@@ -14,9 +14,6 @@
 
 use super::*;
 
-/// The internal breakpoint's id: above any id `set_breakpoint` hands out.
-pub(super) const TEMP_BP_ID: u64 = u64::MAX - 1;
-
 impl DebugSession {
     /// `step_over`: a `call` (any form) or a `rep`-prefixed string instruction at the
     /// current thread's pc runs to the next instruction, in this frame; anything else is
@@ -196,12 +193,12 @@ impl DebugSession {
             .and_then(|s| s.breakpoints.get(&TEMP_BP_ID))
             .map(|b| b.hit_count);
         if passed.is_some() {
-            let _ = self.remove_breakpoint(TEMP_BP_ID);
+            let _ = self.remove_any_breakpoint(TEMP_BP_ID);
         }
         let mut out = out?;
         let reason = &mut out["stop_reason"];
         let mut completed = false;
-        if reason["breakpoint_id"].as_u64() == Some(TEMP_BP_ID) {
+        if reason["breakpoint_id"].as_u64().is_some_and(is_temp_bp) {
             completed = true;
             reason["kind"] = serde_json::json!(kind);
             if let Some(obj) = reason.as_object_mut() {
@@ -210,7 +207,7 @@ impl DebugSession {
         }
         if let Some(also) = reason["also_hit"].as_array_mut() {
             let before = also.len();
-            also.retain(|id| id.as_u64() != Some(TEMP_BP_ID));
+            also.retain(|id| !id.as_u64().is_some_and(is_temp_bp));
             // A user breakpoint on the same instruction stopped too: reached all the same.
             completed |= also.len() != before;
             if also.is_empty() {

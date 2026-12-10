@@ -104,7 +104,9 @@ async fn asan_target_runs_to_exit_under_launch() {
         return;
     }
     let launched = tool(&state, "launch", json!({ "binary": "leak", "env": clear })).await;
-    assert_eq!(launched["env_defaults"]["ASAN_OPTIONS"], "detect_leaks=0");
+    // #499 adds its stop options for an ASan binary after #473's default.
+    let asan_options = "detect_leaks=0:abort_on_error=1:halt_on_error=1";
+    assert_eq!(launched["env_defaults"]["ASAN_OPTIONS"], asan_options);
     let exit = cont_to_exit(&state).await;
     let reason = &exit["stop_reason"];
     assert_eq!(reason["kind"], "exited", "{exit}");
@@ -123,7 +125,7 @@ async fn asan_target_runs_to_exit_under_launch() {
         .find(|n| n.props.get("pid").map(|p| p.to_string()) == Some(pid.clone()))
         .expect("process node");
     assert_eq!(
-        node.props["env_defaults"]["ASAN_OPTIONS"], "detect_leaks=0",
+        node.props["env_defaults"]["ASAN_OPTIONS"], asan_options,
         "{:?}",
         node.props
     );
