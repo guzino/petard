@@ -40,6 +40,45 @@ impl DebugSession {
         let mut out = cap.snapshot(max_bytes);
         out["pid"] = serde_json::json!(pid);
         out["live"] = serde_json::json!(self.targets.contains_key(&pid));
+        // What reached the target's stdin so far (#495).
+        if let Some(input) = self.targets.get(&pid).and_then(|t| t.input.as_ref()) {
+            out["stdin"] = input.status();
+        }
+        Ok(out)
+    }
+
+    /// `write_stdin {data, eof}` (#495): queue bytes on the active target's pipe or pty
+    /// stdin. What fits is written now, the rest flushed as the target reads; nothing
+    /// here waits for it. Each write is recorded (`bytes`, `sha256`) on the launch's
+    /// `stdin` evidence and the IR process node.
+    pub fn write_stdin(&mut self, data: &[u8], eof: bool) -> Result<serde_json::Value> {
+        let pid = self.require_pid()?.as_raw();
+        let slot = self.active_slot_mut()?;
+        let mode = slot
+            .stdin
+            .as_ref()
+            .and_then(|s| s["mode"].as_str())
+            .unwrap_or("attached")
+            .to_string();
+        let Some(input) = slot
+            .input
+            .as_ref()
+            .filter(|i| matches!(i.mode(), "pipe" | "pty"))
+        else {
+            bail!(
+                "target {pid}'s stdin is {}: write_stdin needs a target launched with \
+                 stdin \"pipe\" or \"pty\"",
+                match mode.as_str() {
+                    "attached" => "not Petard's (attached, not launched)".to_string(),
+                    m => format!("\"{m}\""),
+                }
+            );
+        };
+        // The handle keeps the record (`{bytes, sha256, eof}`), also for writes made
+        // while a continue runs (`write_stdin_running`); `stdin_evidence` reads them.
+        let mut out = input.write(data, eof)?;
+        out["mode"] = serde_json::json!(mode);
+        self.sync_ir_process("stopped");
         Ok(out)
     }
 

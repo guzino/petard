@@ -29,6 +29,7 @@
 //! - `proc_events`: Fork, vfork, exec and clone events on stops.
 //! - `sanitizer`: AddressSanitizer targets stopped at the bad access.
 //! - `signals`: Siginfo on signal stops, signal policy and `send_signal`.
+//! - `stdin`: `launch {stdin}` from a text, a project file, a pipe (`write_stdin`) and a pty.
 //! - `sigstop`: Signal events and the user's SIGSTOP merged with Petard's own.
 //! - `step_off`: Stepping off a breakpoint with signals, faults and timers in flight.
 //! - `step_pc`: The stop pc on every stop and the instruction a step lands on.
@@ -80,6 +81,7 @@ mod proc_events;
 mod sanitizer;
 mod signals;
 mod sigstop;
+mod stdin;
 mod step_off;
 mod step_onto;
 mod step_pc;

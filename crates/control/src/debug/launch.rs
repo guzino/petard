@@ -89,6 +89,7 @@ impl DebugSession {
             stop_at_exit,
             profile,
             sanitizer,
+            StdinSpec::Null,
         )
     }
 
@@ -96,7 +97,8 @@ impl DebugSession {
     /// caller's values win), and it is echoed as `profile` and kept on the IR process
     /// node. `deterministic` keeps ASLR off, so it refuses `aslr`. With `sanitizer` auto
     /// an ASan binary is run to its entry point and armed to stop at the bad access of a
-    /// report (#499, `sanitizer.rs`).
+    /// report (#499, `sanitizer.rs`). `stdin` is the target's stdin (#495,
+    /// `target_input.rs`): `/dev/null`, a text, a project file, a pipe or a pty.
     #[allow(clippy::too_many_arguments)]
     pub fn launch_profiled(
         &mut self,
@@ -108,6 +110,7 @@ impl DebugSession {
         stop_at_exit: StopAtExit,
         profile: MemoryProfile,
         sanitizer: SanitizerMode,
+        stdin: StdinSpec,
     ) -> Result<serde_json::Value> {
         if profile.deterministic && aslr {
             bail!(
@@ -151,14 +154,20 @@ impl DebugSession {
 
         // Use Command::pre_exec (runs in the child after fork) so we never
         // call fork() directly from the multithreaded tokio runtime.
+        let mut input = Prepared::new(stdin)?;
+        let pty_slave = input.pty_slave.as_ref().map(AsRawFd::as_raw_fd);
         let mut cmd = Command::new(&binary);
         cmd.args(args)
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
+            .stdin(input.stdin.take().unwrap_or_else(Stdio::null))
             .envs(env.iter().map(|(k, v)| (k.as_str(), v.as_str())))
             .envs(profile_env.iter().map(|(k, v)| (k.as_str(), v.as_str())))
             .envs(env_defaults.iter().map(|(k, v)| (k.as_str(), v.as_str())));
+        // A pty is the target's stdin, stdout and stderr (`attach_pty_in_child`).
+        if pty_slave.is_some() {
+            cmd.stdout(Stdio::null()).stderr(Stdio::null());
+        } else {
+            cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
+        }
         if let Some(dir) = cwd {
             cmd.current_dir(dir);
         }
@@ -166,6 +175,9 @@ impl DebugSession {
         let report_fd = persona_pipe.child_fd();
         unsafe {
             cmd.pre_exec(move || {
+                if let Some(slave) = pty_slave {
+                    crate::target_input::attach_pty_in_child(slave)?;
+                }
                 ptrace::traceme().map_err(std::io::Error::other)?;
                 launch_env::apply_in_child(aslr, report_fd);
                 Ok(())
@@ -173,9 +185,17 @@ impl DebugSession {
         }
         let spawned = cmd.spawn();
         persona_pipe.close_write();
+        // The child has its copies: the parent's read end and pty slave go now, so end
+        // of input and the pty's hangup work.
+        drop(cmd);
+        input.pty_slave = None;
         let mut child_proc = spawned.context("spawn target under ptrace")?;
         let child = Pid::from_raw(child_proc.id() as i32);
-        let output = OutputCapture::spawn(child_proc.stdout.take(), child_proc.stderr.take());
+        let output = match input.pty_output.take() {
+            // The pty's output (stdout and stderr merged) is the target's stdout.
+            Some(master) => OutputCapture::spawn(Some(master), None::<OwnedFd>),
+            None => OutputCapture::spawn(child_proc.stdout.take(), child_proc.stderr.take()),
+        };
         // Drop Child without waiting; we own the process via ptrace.
         std::mem::forget(child_proc);
         let binary = binary.as_str();
@@ -299,6 +319,8 @@ impl DebugSession {
                 signal_events: Vec::new(),
                 faults: Vec::new(),
                 signal_policy: SignalPolicy::default(),
+                stdin: Some(input.evidence.clone()),
+                input: input.handle.take(),
             },
         );
         self.last_output = Some((raw, output));
@@ -325,6 +347,7 @@ impl DebugSession {
             "auxv_random": self.auxv_random(child),
             "env_digest": launch_env::env_digest(raw),
             "profile": profile_report,
+            "stdin": input.evidence,
         });
         if let Some(s) = sanitizer {
             result["sanitizer"] = s;

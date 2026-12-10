@@ -46,8 +46,9 @@ const IGNORED_DIRS: [&str; 9] = [
 const IGNORED_EXTS: [&str; 6] = ["o", "so", "a", "obj", "pyc", "d"];
 const MAX_EXPORT_FILES: usize = 200;
 const MAX_EXPORT_BYTES: u64 = 25 * 1024 * 1024;
-const EVIDENCE_TOOLS: [&str; 12] = [
+const EVIDENCE_TOOLS: [&str; 13] = [
     "write_memory",
+    "write_stdin",
     "set_regs",
     "force_return",
     "send_signal",
@@ -710,6 +711,27 @@ impl ReviewStore {
 
     pub fn project_root(&self) -> Option<&Path> {
         self.session.as_ref().map(|s| s.state.root.as_path())
+    }
+
+    /// Open the regular file at `rel` (relative, `/`-separated) of the active project, as
+    /// every project read is opened (#782): from the recorded root, no symlink anywhere
+    /// on the way, no `..`, no absolute path. For `launch {stdin: {file}}` (#495).
+    pub fn open_project_file(&self, rel: &str) -> anyhow::Result<fs::File> {
+        let Some(session) = self.session.as_ref() else {
+            anyhow::bail!("no active project: a stdin file is a path relative to the project root");
+        };
+        let clean = rel.strip_prefix("./").unwrap_or(rel);
+        match beneath::open(session.root_base(), clean)? {
+            beneath::Opened::File(file, _) => Ok(file),
+            beneath::Opened::Missing => anyhow::bail!(
+                "stdin file {rel} not found in the project ({})",
+                session.state.root.display()
+            ),
+            beneath::Opened::Other => anyhow::bail!(
+                "stdin file {rel} is not a regular file of the project: the path must be \
+                 relative to the project root, without `..`, and not through a symlink"
+            ),
+        }
     }
 
     pub fn active_project_id(&self) -> Option<&str> {
