@@ -516,8 +516,6 @@ pub struct ReviewStore {
     projects: PathBuf,
     session: Option<Session>,
     live: Option<LiveTree>,
-    /// What the live scan last read per path, keyed on the file's identity (#782).
-    stat_cache: StatCache,
     dirty: bool,
     touch_gen: u64,
     /// The desktop app's public key, to tell signed approvals from unsigned ones in the
@@ -544,7 +542,6 @@ impl ReviewStore {
             projects,
             session: None,
             live: None,
-            stat_cache: StatCache::new(),
             dirty: true,
             touch_gen: 0,
             human: crate::human_sig::Verifier::new(None),
@@ -824,13 +821,16 @@ impl ReviewStore {
             return Ok(());
         };
         let started = Instant::now();
-        let (manifest, git_unavailable) = match git_live_manifest(session, &mut self.stat_cache) {
+        let (manifest, git_unavailable) = match git_live_manifest(session) {
             Some(manifest) => (manifest, false),
             // A project without a repository has no ignore rules to apply (and nothing
-            // to commit onto); one whose git did not answer may hold ignored files.
+            // to commit onto). One whose git did not answer, or whose baseline came from
+            // git and whose `.git` is now gone or unreadable, may hold ignored files.
             None => (
                 scan_tree(&session.state.root)?,
-                session.state.git_head.is_some() && session.state.root.join(".git").exists(),
+                session.state.baseline_source == "git"
+                    || (session.state.git_head.is_some()
+                        && session.state.root.join(".git").exists()),
             ),
         };
         let scan_cost = started.elapsed();
@@ -2469,12 +2469,6 @@ fn manifest_entry(
     }))
 }
 
-/// Same rules as `scan_tree` for one repo-relative path; `None` when it is skipped or gone.
-#[cfg(test)]
-fn scan_path(root: &Path, rel: &str) -> std::io::Result<Option<FileEntry>> {
-    scan_path_cached(root, rel, &StatCache::new(), &mut StatCache::new())
-}
-
 /// Live manifest of a git project. `git ls-files` lists the paths a commit could carry
 /// (the index's, and untracked files no `.gitignore`, `.git/info/exclude` or nested
 /// ignore rule matches); with the base commit's paths (the baseline), those are the only
@@ -2488,21 +2482,22 @@ fn scan_path(root: &Path, rel: &str) -> std::io::Result<Option<FileEntry>> {
 /// A sparse-checkout or `--skip-worktree` file that is absent keeps its base entry: git
 /// leaves it as it is, and so does the commit; one that is present is read as it is.
 ///
-/// A file whose identity (device, inode, size, mode, mtime and ctime) has not changed
-/// since the last scan keeps its entry without being read again; see [`cached_entry`].
+/// Every listed and base file is read on every scan. No stat data proves a file
+/// unchanged: a write through a shared mapping (`mmap`) to a page that is already dirty
+/// sets neither mtime nor ctime, so a cache keyed on them could show, and freeze for
+/// signing, bytes the file no longer has.
 /// `None` means "fall back to a full `scan_tree`" (and, with a base commit, nothing is
 /// signable).
-fn git_live_manifest(session: &Session, cache: &mut StatCache) -> Option<Manifest> {
+fn git_live_manifest(session: &Session) -> Option<Manifest> {
     let root = &session.state.root;
     if !root.join(".git").exists() {
         return None;
     }
     let listed = git_listed_paths(root)?;
     let paths: BTreeSet<&String> = session.baseline.keys().chain(listed.keys()).collect();
-    let mut fresh = StatCache::new();
     let mut out = Manifest::new();
     for rel in paths {
-        match scan_path_cached(root, rel, cache, &mut fresh) {
+        match scan_path(root, rel) {
             Ok(Some(entry)) => {
                 out.insert(rel.clone(), entry);
             }
@@ -2521,13 +2516,13 @@ fn git_live_manifest(session: &Session, cache: &mut StatCache) -> Option<Manifes
             }
         }
     }
-    *cache = fresh;
     Some(out)
 }
 
 /// The index's paths and the untracked paths no ignore rule matches (`ls-files -t
 /// --cached --others --exclude-standard`), each with whether it is skip-worktree (`S`,
-/// sparse checkout included): names only, no file is hashed.
+/// or `s` when the entry is also assume-unchanged; sparse checkout included): names
+/// only, no file is hashed.
 fn git_listed_paths(root: &Path) -> Option<BTreeMap<String, bool>> {
     let stdout = crate::git_base::run(
         root,
@@ -2546,85 +2541,15 @@ fn git_listed_paths(root: &Path) -> Option<BTreeMap<String, bool>> {
             return None;
         }
         let path = String::from_utf8(record[2..].to_vec()).ok()?;
-        let skip = record[0] == b'S';
+        let skip = record[0].eq_ignore_ascii_case(&b'S');
         let entry = paths.entry(path).or_insert(false);
         *entry |= skip;
     }
     Some(paths)
 }
 
-/// What the live scan last read for a path: the file's identity then, when it was read,
-/// and the entry (`None`: the scan skips the file).
-#[derive(Clone)]
-struct CachedStat {
-    key: StatKey,
-    read_at_ns: i128,
-    entry: Option<FileEntry>,
-}
-
-#[derive(Clone, PartialEq, Eq)]
-struct StatKey {
-    dev: u64,
-    ino: u64,
-    size: u64,
-    mode: u32,
-    mtime_ns: i128,
-    ctime_ns: i128,
-}
-
-type StatCache = HashMap<String, CachedStat>;
-
-/// A file is read again unless its ctime is this much older than the last read, so a
-/// write in the same timestamp tick as that read is never missed ("racily clean").
-const RACY_NS: i128 = 2_000_000_000;
-
-#[cfg(unix)]
-fn stat_key(meta: &fs::Metadata) -> Option<StatKey> {
-    use std::os::unix::fs::MetadataExt;
-    Some(StatKey {
-        dev: meta.dev(),
-        ino: meta.ino(),
-        size: meta.size(),
-        mode: meta.mode(),
-        mtime_ns: i128::from(meta.mtime()) * 1_000_000_000 + i128::from(meta.mtime_nsec()),
-        ctime_ns: i128::from(meta.ctime()) * 1_000_000_000 + i128::from(meta.ctime_nsec()),
-    })
-}
-
-#[cfg(not(unix))]
-fn stat_key(_meta: &fs::Metadata) -> Option<StatKey> {
-    None
-}
-
-fn now_ns() -> i128 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_nanos() as i128)
-        .unwrap_or(0)
-}
-
-/// The previous scan's entry for a file, if the file is provably the one it read.
-///
-/// The agent can set a file's mtime (`touch -d`), but not its ctime: every write,
-/// truncate, chmod, rename into place or utime call sets ctime to the current time, and
-/// only a clock change (root, `CAP_SYS_TIME`, which the sandbox does not grant) moves
-/// it back. So a file with the same device, inode, size, mode, mtime and ctime has not
-/// been written since it was read, provided its ctime was already in the past when it
-/// was read (`RACY_NS`): otherwise a write in the same timestamp tick could keep ctime
-/// unchanged, and the file is read again. The cache lives only in control's memory.
-fn cached_entry(cache: &StatCache, rel: &str, key: &StatKey) -> Option<Option<FileEntry>> {
-    let hit = cache.get(rel)?;
-    (hit.key == *key && key.ctime_ns + RACY_NS <= hit.read_at_ns).then(|| hit.entry.clone())
-}
-
-/// [`scan_path`], reusing `cache`'s entry when the file is unchanged and recording what
-/// it read in `fresh`.
-fn scan_path_cached(
-    root: &Path,
-    rel: &str,
-    cache: &StatCache,
-    fresh: &mut StatCache,
-) -> std::io::Result<Option<FileEntry>> {
+/// Same rules as `scan_tree` for one repo-relative path; `None` when it is skipped or gone.
+fn scan_path(root: &Path, rel: &str) -> std::io::Result<Option<FileEntry>> {
     let mut parts: Vec<&str> = rel.split('/').collect();
     let Some(name) = parts.pop() else {
         return Ok(None);
@@ -2643,33 +2568,7 @@ fn scan_path_cached(
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(e) => return Err(e),
     };
-    let key = stat_key(&meta);
-    if let Some(entry) = key.as_ref().and_then(|k| cached_entry(cache, rel, k)) {
-        if let Some(k) = key {
-            fresh.insert(
-                rel.to_string(),
-                CachedStat {
-                    key: k,
-                    read_at_ns: cache[rel].read_at_ns,
-                    entry: entry.clone(),
-                },
-            );
-        }
-        return Ok(entry);
-    }
-    let read_at_ns = now_ns();
-    let entry = manifest_entry(&path, name, &meta)?;
-    if let Some(key) = key {
-        fresh.insert(
-            rel.to_string(),
-            CachedStat {
-                key,
-                read_at_ns,
-                entry: entry.clone(),
-            },
-        );
-    }
-    Ok(entry)
+    manifest_entry(&path, name, &meta)
 }
 
 #[cfg(unix)]
@@ -4055,7 +3954,7 @@ mod tests {
         fs::write(env.root.join(".git/info/exclude"), "notes/\n").unwrap();
 
         let session = store.session.as_ref().unwrap();
-        let live = git_live_manifest(session, &mut StatCache::new()).expect("git fast path");
+        let live = git_live_manifest(session).expect("git fast path");
         assert_eq!(
             live.keys().collect::<Vec<_>>(),
             vec![".gitignore", "src/a.c", "src/new file.c"]
@@ -4071,7 +3970,7 @@ mod tests {
         // HEAD moved under a frozen revision: the listing does not depend on HEAD.
         let mut moved = store.session.take().unwrap();
         moved.state.git_head = Some("0".repeat(40));
-        assert_eq!(git_live_manifest(&moved, &mut StatCache::new()), Some(live));
+        assert_eq!(git_live_manifest(&moved), Some(live));
     }
 
     #[test]
@@ -5800,7 +5699,7 @@ mod tests {
         }
 
         let session = store.session.as_ref().unwrap();
-        let live = git_live_manifest(session, &mut StatCache::new()).expect("git fast path");
+        let live = git_live_manifest(session).expect("git fast path");
         assert_eq!(live, status_live_manifest(session));
         let paths: Vec<&str> = live.keys().map(String::as_str).collect();
         for want in [
@@ -6019,10 +5918,10 @@ mod tests {
     }
 
     /// Tester probe 786h (perf): the live scan reads only the files git lists and the
-    /// base commit's, never an ignored one (a core dump, build output), and a file whose
-    /// identity has not changed since it was read is not read again (#782).
+    /// base commit's, never an ignored one (a core dump, build output); each of those is
+    /// read on every view, as no stat data proves a file unchanged (#782).
     #[test]
-    fn the_live_scan_reads_only_listed_files_and_unchanged_ones_once() {
+    fn the_live_scan_reads_only_listed_files() {
         let env = Env::new("review-782-reads");
         env.write(".gitignore", "core.*\nbuild/\n");
         for i in 0..40 {
@@ -6036,8 +5935,6 @@ mod tests {
         fs::write(env.root.join("core.1234"), vec![0u8; 4 << 20]).unwrap();
         env.write("build/out.txt", "generated");
         env.write("src/new.c", "int n;\n");
-        // Past the racy window: what the first view reads, the next ones may reuse.
-        std::thread::sleep(Duration::from_millis(2_200));
         let reads = |store: &mut ReviewStore| {
             READ_FILES.with(|r| r.borrow_mut().clear());
             let v = live_view(store);
@@ -6057,12 +5954,70 @@ mod tests {
                 .any(|p| p.starts_with("core.") || p.starts_with("build")),
             "ignored files were opened: {read:?}"
         );
-        let (_, read) = reads(&mut store);
-        assert!(read.is_empty(), "unchanged files were read again: {read:?}");
+        let mut expected: Vec<String> = (0..40).map(|i| format!("src/f{i}.c")).collect();
+        expected.extend([".gitignore".to_string(), "src/new.c".to_string()]);
+        expected.sort();
+        let sorted = |mut read: Vec<String>| {
+            read.sort();
+            read
+        };
+        assert_eq!(sorted(read), expected);
         env.write("src/f7.c", "int f7 = 7;\n");
         let (v, read) = reads(&mut store);
-        assert_eq!(read, ["src/f7.c"]);
+        assert_eq!(sorted(read), expected, "every listed file is read again");
         assert_eq!(shown_paths(&v), ["src/f7.c:Modified", "src/new.c:Added"]);
+    }
+
+    /// Tester probe 786i: a write through a shared mapping to a page that is already
+    /// dirty sets no timestamp (only the first write fault does), so a view keyed on stat
+    /// data would keep showing, and freeze, the old bytes. Every view reads the file (#782).
+    #[cfg(unix)]
+    #[test]
+    fn a_write_through_a_dirty_shared_mapping_is_seen() {
+        use std::os::unix::io::AsRawFd;
+        let env = Env::new("review-782-mmap");
+        env.write("src/a.c", &"A".repeat(4096));
+        env.write("src/b.c", "int b;\n");
+        let head = env.commit_all();
+        let mut store = env.signed_store();
+        store
+            .register_session("p1", &env.root, Some(&head), &IrGraph::new())
+            .unwrap();
+        let file = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(env.root.join("src/a.c"))
+            .unwrap();
+        // SAFETY: a shared mapping of this test's own 4096-byte file, unmapped below.
+        let map = unsafe {
+            libc::mmap(
+                std::ptr::null_mut(),
+                4096,
+                libc::PROT_READ | libc::PROT_WRITE,
+                libc::MAP_SHARED,
+                file.as_raw_fd(),
+                0,
+            )
+        };
+        assert_ne!(map, libc::MAP_FAILED);
+        let bytes = map.cast::<u8>();
+        // The first write faults the page dirty (timestamps set now), content unchanged.
+        // SAFETY: in bounds of the live mapping.
+        unsafe { bytes.write_volatile(b'A') };
+        // Past any "racily clean" margin a stat cache could apply.
+        std::thread::sleep(Duration::from_millis(2_600));
+        env.write("src/b.c", "int b = 1;\n");
+        assert_eq!(shown_paths(&live_view(&mut store)), ["src/b.c:Modified"]);
+        // The page is still dirty: this write changes no timestamp.
+        // SAFETY: in bounds of the live mapping.
+        unsafe { bytes.add(10).write_volatile(b'E') };
+        let v = live_view(&mut store);
+        // SAFETY: unmaps the mapping made above; `bytes` is not used again.
+        unsafe { libc::munmap(map, 4096) };
+        assert_eq!(shown_paths(&v), ["src/a.c:Modified", "src/b.c:Modified"]);
+        store.propose(&IrGraph::new(), &[], &args("b")).unwrap();
+        let frozen = fs::read(env.review.join("projects/p1/revs/rev-1/tree/src/a.c")).unwrap();
+        assert_eq!(frozen[10], b'E', "rev 1 froze the bytes on disk");
     }
 
     /// Tester probe 786h (FIFO): a git that hangs costs one view one timeout; the next
@@ -6161,6 +6116,74 @@ mod tests {
             .propose(&IrGraph::new(), &[], &args("stage it"))
             .unwrap_err();
         assert_eq!((err.status, reason(&err)), (409, "git_unavailable"));
+    }
+
+    /// Tester probe 786j: a project whose baseline came from git and whose `.git` was
+    /// moved away is read whole, gitignored files included, so it is not signable and
+    /// cannot be proposed; once `.git` is back, no revision holds the ignored file (#782).
+    #[test]
+    fn a_git_project_whose_git_dir_is_gone_is_not_signable() {
+        let env = Env::new("review-782-hidden-git");
+        env.write(".gitignore", "secret.env\n");
+        env.write("src/a.c", &c_source("<"));
+        let head = env.commit_all();
+        let mut store = env.signed_store();
+        store
+            .register_session("p1", &env.root, Some(&head), &IrGraph::new())
+            .unwrap();
+        assert_eq!(store.session.as_ref().unwrap().state.baseline_source, "git");
+        env.write("secret.env", "TOKEN=1\n");
+        env.write("src/a.c", &c_source("<="));
+        let hidden = env.workspace.join("dotgit");
+        fs::rename(env.root.join(".git"), &hidden).unwrap();
+        let v = live_view(&mut store);
+        assert!(
+            v.git_unavailable && v.tree_sha256.is_empty(),
+            "{:?}",
+            shown_paths(&v)
+        );
+        let err = store
+            .propose(&IrGraph::new(), &[], &args("stage it"))
+            .unwrap_err();
+        assert_eq!((err.status, reason(&err)), (409, "git_unavailable"));
+        assert_eq!(store.latest_rev(), 0, "nothing was frozen");
+
+        fs::rename(&hidden, env.root.join(".git")).unwrap();
+        let v = live_view(&mut store);
+        assert_eq!(shown_paths(&v), ["src/a.c:Modified"]);
+        assert_eq!(v.tree_sha256.len(), 64);
+        store
+            .propose(&IrGraph::new(), &[], &args("fix bound"))
+            .unwrap();
+        let revs = env.review.join("projects/p1/revs");
+        for rev in fs::read_dir(&revs).unwrap() {
+            let tree = rev.unwrap().path().join("tree");
+            assert!(!tree.join("secret.env").exists(), "{}", tree.display());
+        }
+        let rev1 = store
+            .view(
+                &IrGraph::new(),
+                Vec::new(),
+                ViewQuery {
+                    rev: Some(1),
+                    ..ViewQuery::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(rev1.tree_sha256.len(), 64);
+        assert!(!rev1.files.iter().any(|f| f.path == "secret.env"));
+
+        // A project that never had a repository stays signable.
+        let plain = Env::new("review-782-no-repo");
+        plain.write("src/a.c", &c_source("<"));
+        plain.write("secret.env", "TOKEN=1\n");
+        let mut store = plain.signed_store();
+        store
+            .register_session("p1", &plain.root, None, &IrGraph::new())
+            .unwrap();
+        plain.write("src/a.c", &c_source("<="));
+        let v = live_view(&mut store);
+        assert!(!v.git_unavailable && v.tree_sha256.len() == 64);
     }
 
     /// Tester perf case (run by hand, release build as shipped: `cargo test --release -p petard-control -- --ignored
