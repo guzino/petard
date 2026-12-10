@@ -2853,6 +2853,32 @@ impl Resolver {
         })
     }
 
+    /// Whether the `.eh_frame` FDE covering `pc` belongs to a signal trampoline (its
+    /// CIE has the `S` augmentation, as glibc's `__restore_rt` has); `None` when no FDE
+    /// covers `pc`.
+    pub fn fde_is_signal_frame(&self, pc: u64) -> Option<bool> {
+        use gimli::{EndianSlice, RunTimeEndian, UnwindSection};
+        let m = self.module_at(pc)?;
+        let (data, eh_addr) = m.info.eh_frame.as_ref()?;
+        let endian = if m.info.little_endian {
+            RunTimeEndian::Little
+        } else {
+            RunTimeEndian::Big
+        };
+        let eh = gimli::EhFrame::new(data, endian);
+        let bases = gimli::BaseAddresses::default()
+            .set_eh_frame(*eh_addr)
+            .set_text(m.info.text_addr);
+        let fde = eh
+            .fde_for_address(
+                &bases,
+                pc.wrapping_sub(m.bias()),
+                gimli::EhFrame::<EndianSlice<'_, RunTimeEndian>>::cie_from_offset,
+            )
+            .ok()?;
+        Some(fde.cie().is_signal_trampoline())
+    }
+
     /// The ELF path, module-relative address and load bias for runtime `addr`.
     pub fn module_of(&self, addr: u64) -> Option<(String, u64, u64)> {
         let m = self.module_at(addr)?;
@@ -12095,7 +12121,7 @@ struct OriginInfo {
     name: Option<String>,
     /// C name, byte size and scalar kind of the type.
     ty: Option<(String, Option<u64>, Option<ScalarKind>)>,
-    /// Where the type DIE is (for [`dwarf_types::graphs_at`]).
+    /// Where the type DIE is (for [`dwarf_types::frame_variables_with_graphs`]).
     ty_die: Option<dwarf_types::TypeDie>,
     /// How the Itanium C++ ABI passes and returns the type (see [`call_passing`]); filled
     /// only with [`OriginMode::ReturnPassing`].
@@ -13643,7 +13669,7 @@ pub struct FrameVar {
     /// expression (typical at -O0) holds only once the prologue has run.
     pub location_listed: bool,
     pub decl_line: Option<u64>,
-    /// Where the type DIE is: [`dwarf_types::graphs_at`] renders the value.
+    /// Where the type DIE is: [`dwarf_types::frame_variables_with_graphs`] builds its type graph.
     pub type_die: Option<dwarf_types::TypeDie>,
 }
 

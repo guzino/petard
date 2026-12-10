@@ -7,7 +7,8 @@ use super::*;
 
 impl DebugSession {
     /// Unwind the active thread's stack: `.eh_frame` rules where the module has them,
-    /// frame pointers otherwise.
+    /// frame pointers otherwise, and kernel signal frames through their `ucontext`
+    /// (#436, `unwind_regs`).
     ///
     /// Frames are one line each (`#3 0x55d0… array_construct+0x101 (py/objarray.c:164)`)
     /// so a deep stack fits the model's tool-result cap (#310); `detail` returns the full
@@ -17,23 +18,42 @@ impl DebugSession {
         let pid = self.require_pid()?;
         let tid = self.current_tid()?;
         let regs = get_user_regs(tid).map_err(|e| self.escalate_gone(e))?;
-        let reg = |k: &str| regs.get(k).and_then(Value::as_u64).unwrap_or(0);
-        let (mut pc, mut sp, mut bp) = (reg("rip"), reg("rsp"), reg("rbp"));
         let resolver = self.resolver()?;
         // Code is decoded through this too (`at_entry_frame`): planted int3s read back
         // as the original bytes (#631).
         let shadow = self.breakpoint_shadow();
         let read_u64 = |addr: u64| read_u64_unpatched(via, &shadow, addr);
+        let max = max_frames.clamp(1, 256);
+        let (mut walked, ended) = super::unwind_regs::unwind_frames(
+            &resolver,
+            &read_u64,
+            &regs,
+            max,
+            blocked_mask(tid.as_raw()),
+            &crate::signals::deliveries(tid.as_raw()),
+        );
+        let end = match ended {
+            Some(why) if walked.len() <= max => why,
+            _ => "max_frames",
+        };
+        walked.truncate(max);
         let mut frames = Vec::new();
-        let mut how = "registers";
-        let mut end = "max_frames";
-        for depth in 0..max_frames.clamp(1, 256) {
-            let loc = resolver.locate_frame(pc, depth);
+        for (depth, f) in walked.iter().enumerate() {
+            let (pc, sp) = (f.pc(), f.sp());
+            let loc = resolver.locate_frame(pc, f.locate_depth(depth));
+            let signal = f.signal.map(crate::siginfo::signal_name);
             if !detail {
                 let label = loc.as_ref().map_or_else(|| "??".to_string(), |l| l.label());
-                frames.push(serde_json::json!(format!("#{depth} 0x{pc:x} {label}")));
+                let mut line = format!("#{depth} 0x{pc:x} {label}");
+                if f.from_signal_frame {
+                    line.push_str(&format!(
+                        " [interrupted by {}]",
+                        signal.as_deref().unwrap_or("a signal")
+                    ));
+                }
+                frames.push(serde_json::json!(line));
             } else {
-                frames.push(serde_json::json!({
+                let mut row = serde_json::json!({
                 "frame": depth,
                 "pc": pc,
                 "pc_hex": format!("0x{pc:x}"),
@@ -42,29 +62,15 @@ impl DebugSession {
                 "file": loc.as_ref().and_then(|l| l.file.clone()),
                 "line": loc.as_ref().and_then(|l| l.line),
                 "sp": sp,
-                "unwound_by": how,
-                }));
+                "unwound_by": f.how,
+                });
+                if f.from_signal_frame {
+                    row["signal_frame"] = serde_json::json!(true);
+                    row["signal"] = serde_json::json!(signal);
+                    row["signal_source"] = serde_json::json!(f.signal_source);
+                }
+                frames.push(row);
             }
-            let (ra, new_sp, new_bp, method) =
-                match unwind_step(&resolver, &read_u64, depth, pc, sp, bp) {
-                    Ok(next) => next,
-                    Err(why) => {
-                        end = why;
-                        break;
-                    }
-                };
-            if ra < 0x1000 {
-                end = "outermost_frame";
-                break;
-            }
-            if new_sp <= sp {
-                end = "stack_not_advancing";
-                break;
-            }
-            pc = ra;
-            sp = new_sp;
-            bp = new_bp;
-            how = method;
         }
         Ok(serde_json::json!({
             "pid": pid.as_raw(),
@@ -129,8 +135,10 @@ impl DebugSession {
     /// `frame_locals`: parameters and locals of stack frame `frame` (0 = innermost) by name,
     /// from DWARF, with where each lives and, for scalars, its current value (#309).
     ///
-    /// Frame-base and stack-slot variables work in every frame; a variable held in a
-    /// register is read only in frame 0, since callee-saved registers are not unwound.
+    /// Frame-base and stack-slot variables work in every frame. A variable held in a
+    /// register is read in frame 0, in a caller from the callee-saved registers the
+    /// unwinder recovered (rbx, rbp, r12-r15; caller-saved ones are gone), and in a frame
+    /// a signal interrupted from its `ucontext` (#436).
     /// `names` keeps only these variables: the exact name if one matches, else names
     /// containing it (case ignored) (#478).
     pub fn frame_locals(
@@ -142,12 +150,6 @@ impl DebugSession {
         let via = self.mem_pid()?;
         let tid = self.current_tid()?;
         let regs = get_user_regs(tid).map_err(|e| self.escalate_gone(e))?;
-        let reg = |k: &str| regs.get(k).and_then(Value::as_u64);
-        let (mut pc, mut sp, mut bp) = (
-            reg("rip").unwrap_or(0),
-            reg("rsp").unwrap_or(0),
-            reg("rbp").unwrap_or(0),
-        );
         let resolver = self.resolver()?;
         // Code is decoded through this too (`at_entry_frame`): planted int3s read back
         // as the original bytes (#631).
@@ -159,22 +161,32 @@ impl DebugSession {
                 "frame {frame} is past the 256 frames backtrace numbers"
             ));
         }
-        for depth in 0..frame {
-            let (ra, new_sp, new_bp, _) = unwind_step(&resolver, &read_u64, depth, pc, sp, bp)
-                .map_err(|why| {
-                    anyhow!("frame {frame} is past the stack: {why} at frame {depth}")
-                })?;
-            if ra < 0x1000 || new_sp <= sp {
-                bail!("frame {frame} is past the stack: it ends at frame {depth}");
-            }
-            (pc, sp, bp) = (ra, new_sp, new_bp);
-        }
-        // This frame's CFA is the caller's sp after one more unwind step.
-        let cfa = unwind_step(&resolver, &read_u64, frame, pc, sp, bp)
-            .ok()
-            .map(|(_, new_sp, _, _)| new_sp);
-        // A caller's pc is a return address, past the call: look up the call itself.
-        let lookup = if frame == 0 { pc } else { pc.saturating_sub(1) };
+        // Frames 0..=frame with their registers (#436), and one more for this frame's CFA.
+        let (walked, ended) = super::unwind_regs::unwind_frames(
+            &resolver,
+            &read_u64,
+            &regs,
+            frame + 1,
+            blocked_mask(tid.as_raw()),
+            &crate::signals::deliveries(tid.as_raw()),
+        );
+        let Some(this) = walked.get(frame).cloned() else {
+            let depth = walked.len() - 1;
+            bail!(
+                "frame {frame} is past the stack: {} at frame {depth}",
+                ended.unwrap_or("it ends")
+            );
+        };
+        let pc = this.pc();
+        // This frame's CFA is the caller's sp after one more unwind step (not across a
+        // signal frame: the interrupted code's sp is not this frame's CFA).
+        let cfa = walked
+            .get(frame + 1)
+            .filter(|f| !f.from_signal_frame)
+            .map(super::unwind_regs::FrameRegs::sp);
+        // A caller's pc is a return address, past the call: look up the call itself
+        // (code a signal interrupted is looked up as is).
+        let lookup = this.lookup();
         let (path, rel, bias) = resolver
             .module_of(lookup)
             .ok_or_else(|| anyhow!("pc 0x{pc:x} is outside every mapped ELF file"))?;
@@ -199,7 +211,7 @@ impl DebugSession {
             Ok(found) => found,
             // A frame in a library without DWARF (libc's start code): name it, list nothing.
             Err(e) => {
-                let loc = resolver.locate_frame(pc, frame);
+                let loc = resolver.locate_frame(pc, this.locate_depth(frame));
                 let mut out = serde_json::json!({
                     "frame": frame,
                     "pc_hex": format!("0x{pc:x}"),
@@ -217,7 +229,7 @@ impl DebugSession {
         // stale data. Their values are withheld rather than shown wrong.
         // Before the body only stack slots are stale; a function whose variables all live in
         // registers or location lists (optimized code) reads fine at entry.
-        let in_prologue = frame == 0
+        let in_prologue = (frame == 0 || this.from_signal_frame)
             && scope.body_start.is_some_and(|b| rel < b)
             && scope.vars.iter().any(|v| {
                 !v.location_listed
@@ -227,24 +239,23 @@ impl DebugSession {
                             | crate::symbols::VarLocation::RegisterOffset(..)
                     )
             });
-        // Registers known in this frame: all of them in frame 0, else only sp, bp and pc.
-        let reg_value = |n: u16| -> Option<u64> {
-            match crate::symbols::dwarf_reg_name(n)? {
-                "rsp" => Some(sp),
-                "rbp" => Some(bp),
-                "rip" => Some(pc),
-                name if frame == 0 => reg(name),
-                _ => None,
-            }
-        };
+        // Registers known in this frame (#436): all of them in frame 0 and in a frame a
+        // signal interrupted; in a caller rsp, rip and the callee-saved registers the
+        // unwinder recovered.
+        let reg_value = |n: u16| -> Option<u64> { this.regs.get(n as usize).copied().flatten() };
         // Why a register variable has no value: vector / x87 registers (DWARF 17+) are not
-        // read at all; general registers are known only in frame 0 (and rsp/rbp/rip above).
-        let missing_reg = |n: u16| {
-            if crate::symbols::dwarf_reg_name(n).is_none() {
-                "register not readable (vector/FP)"
-            } else {
-                "register not unwound past frame 0"
-            }
+        // read at all; caller-saved ones are not preserved across a call.
+        let missing_reg = |n: u16| super::unwind_regs::missing_reg_reason(n, frame, &this);
+        // Where an outer frame's register value comes from, for `detail`.
+        let reg_source = |n: u16| -> Option<String> {
+            let name = crate::symbols::dwarf_reg_name(n)?;
+            (frame > 0 && reg_value(n).is_some()).then(|| {
+                if this.from_signal_frame {
+                    format!("signal frame {name}")
+                } else {
+                    format!("unwound {name}")
+                }
+            })
         };
         let frame_base = match scope.frame_base {
             crate::symbols::FrameBaseRule::Cfa => cfa,
@@ -266,6 +277,10 @@ impl DebugSession {
                         .map_or_else(|| format!("reg{n}"), str::to_string)
                 };
                 let stale = in_prologue && !v.location_listed;
+                let reg_via = match &v.location {
+                    L::Register(n) | L::RegisterOffset(n, _) => reg_source(*n),
+                    _ => None,
+                };
                 let (addr, raw, location, note): (Option<u64>, Option<u64>, String, Option<&str>) =
                     match &v.location {
                         L::FrameBase(off) if stale => (
@@ -359,6 +374,7 @@ impl DebugSession {
                         "truncated": rendered.as_ref().map(|r| !r.truncated_by.is_empty()),
                         "decl_line": v.decl_line,
                         "note": note,
+                        "via": reg_via,
                     })
                 } else {
                     let mut s = format!("{role} {}: {}", v.name, v.type_name);
@@ -375,7 +391,7 @@ impl DebugSession {
                 }
             })
             .collect();
-        let loc = resolver.locate_frame(pc, frame);
+        let loc = resolver.locate_frame(pc, this.locate_depth(frame));
         let mut out = serde_json::json!({
             "frame": frame,
             "pc_hex": format!("0x{pc:x}"),
@@ -385,7 +401,13 @@ impl DebugSession {
             "var_count": total,
             "vars": vars,
         });
-        mark_call_line(&mut out, frame, loc.as_ref());
+        if this.from_signal_frame {
+            out["signal_frame"] = serde_json::json!(true);
+            out["signal"] = serde_json::json!(this.signal.map(crate::siginfo::signal_name));
+            out["signal_source"] = serde_json::json!(this.signal_source);
+        } else if frame == 0 || !this.exact_pc {
+            mark_call_line(&mut out, frame, loc.as_ref());
+        }
         if in_prologue {
             let body = scope.body_start.map(|b| b.wrapping_add(bias));
             out["in_prologue"] = serde_json::json!(true);
