@@ -355,3 +355,92 @@ async fn dirty_pages_new_mappings_are_not_written_and_petard_cannot_hide_a_write
         libc::waitpid(pid, std::ptr::null_mut(), 0);
     }
 }
+
+/// Six page-aligned arrays set to 7 before the arm. After the arm the program writes
+/// `g_p4`; Petard then writes `[0]` of each; the program then rewrites Petard's bytes in
+/// `g_p1` (`+= 1`) and `g_p6` (a new value), and other bytes of `g_p2`.
+const ONTO_FIXTURE: &str = r#"__attribute__((aligned(4096))) volatile int g_p1[1024];
+__attribute__((aligned(4096))) volatile int g_p2[1024];
+__attribute__((aligned(4096))) volatile int g_p3[1024];
+__attribute__((aligned(4096))) volatile int g_p4[1024];
+__attribute__((aligned(4096))) volatile int g_p5[1024];
+__attribute__((aligned(4096))) volatile int g_p6[1024];
+
+__attribute__((noinline)) void checkpoint(int n) { __asm__ volatile("" ::: "memory"); }
+
+int main(void) {
+    for (int i = 0; i < 1024; i++) {
+        g_p1[i] = g_p2[i] = g_p3[i] = g_p4[i] = g_p5[i] = g_p6[i] = 7;
+    }
+    checkpoint(1);
+    g_p4[100] = 8;
+    checkpoint(2);
+    g_p1[0] += 1;
+    g_p2[100] = 9;
+    g_p6[0] = 1234;
+    checkpoint(3);
+    return 0;
+}
+"#;
+
+/// The tester's repro for e41ca61 (#841): a program write onto the very bytes Petard
+/// wrote (`g_p1[0] += 1` over Petard's 42, `g_p6[0] = 1234`) was dropped as Petard-only.
+/// Those pages are listed `also_petard`, as are `g_p2` (the program wrote other bytes)
+/// and `g_p4` (written before Petard's); only `g_p3` and `g_p5` are Petard's alone. The
+/// same with `diff: true`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn dirty_pages_keeps_a_program_write_onto_petards_bytes() {
+    let _serial = crate::tracer::TEST_SERIAL.lock().await;
+    let (state, root) = pthread_state("dirty-pages-onto", "onto", ONTO_FIXTURE).await;
+    for diff in [false, true] {
+        let launched = tool(
+            &state,
+            "launch",
+            json!({ "binary": root.join("onto"), "stop_at_exit": "never" }),
+        )
+        .await;
+        assert!(launched["pid"].as_i64().is_some(), "{launched}");
+        let bp = tool(&state, "set_breakpoint", json!({ "addr": "checkpoint" })).await;
+        let stop = tool(&state, "continue", json!({})).await;
+        assert_eq!(stop["stop_reason"]["kind"], "breakpoint", "{stop}");
+        let armed = tool(&state, "dirty_pages", json!({ "arm": true, "diff": diff })).await;
+        if armed["supported"] == false {
+            eprintln!("SKIP: soft-dirty unsupported here: {}", armed["reason"]);
+            return;
+        }
+        let mut at = std::collections::BTreeMap::new();
+        for name in ["g_p1", "g_p2", "g_p3", "g_p4", "g_p5", "g_p6"] {
+            let found = tool(&state, "lookup_symbol", json!({ "query": name })).await;
+            at.insert(name, found["addr"].as_u64().unwrap());
+        }
+        let stop = tool(&state, "continue", json!({})).await;
+        assert_eq!(stop["stop_reason"]["kind"], "breakpoint", "{stop}");
+        for addr in at.values() {
+            tool(
+                &state,
+                "write_memory",
+                json!({ "addr": addr, "data": "2a000000" }),
+            )
+            .await;
+        }
+        let stop = tool(&state, "continue", json!({})).await;
+        assert_eq!(stop["stop_reason"]["kind"], "breakpoint", "{stop}");
+        let report = tool(&state, "dirty_pages", json!({})).await;
+        for name in ["g_p1", "g_p2", "g_p4", "g_p6"] {
+            let row = range_at(&report, at[name])
+                .unwrap_or_else(|| panic!("diff {diff}: {name} dropped: {report}"));
+            assert_eq!(row["also_petard"], true, "diff {diff}: {name}: {report}");
+        }
+        for name in ["g_p3", "g_p5"] {
+            assert!(
+                range_at(&report, at[name]).is_none(),
+                "diff {diff}: {name} is Petard's alone: {report}"
+            );
+        }
+        assert_eq!(report["petard_only_pages"], 2, "diff {diff}: {report}");
+        assert!(report.get("petard_unknown_pages").is_none(), "{report}");
+        tool(&state, "remove_breakpoint", json!({ "id": bp["id"] })).await;
+        let exit = tool(&state, "continue", json!({})).await;
+        assert_eq!(exit["stop_reason"]["kind"], "exited", "{exit}");
+    }
+}

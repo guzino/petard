@@ -100,9 +100,12 @@ impl DirtyStore {
     }
 
     fn not_armed(&self, pid: i32) -> anyhow::Error {
-        match self.dropped.get(&pid) {
-            Some(why) => anyhow!(
+        match self.dropped.get(&pid).map(String::as_str) {
+            Some(why @ "exec'd") => anyhow!(
                 "target {pid} {why} since dirty_pages armed it: the old image's pages are gone; arm again with dirty_pages {{arm: true}}"
+            ),
+            Some(why) => anyhow!(
+                "target {pid} {why} since dirty_pages armed it, and the arm went with it; arm again with dirty_pages {{arm: true}}"
             ),
             None => anyhow!("not armed: call dirty_pages {{arm: true}} at a stop first"),
         }
@@ -320,6 +323,7 @@ impl DebugSession {
         let mut unchanged_pages = 0u64;
         let mut compared = 0u64;
         let mut petard_only = 0u64;
+        let mut petard_unknown = 0u64;
         let mut now = vec![0u8; PAGE as usize];
         for r in regions.iter().filter(|r| writable(r)) {
             if !include_large && r.size > LARGE_REGION {
@@ -417,8 +421,9 @@ impl DebugSession {
                 }
                 ranges = written;
             }
-            let (kept, only) = without_petard_only(pid, via, ranges);
+            let (kept, only, unknown) = without_petard_only(pid, via, ranges, flagged, copy);
             petard_only += only;
+            petard_unknown += unknown;
             if !kept.is_empty() {
                 found.push((r, kept));
             }
@@ -505,6 +510,11 @@ impl DebugSession {
         if petard_only > 0 {
             out["petard_only_pages"] = petard_only.into();
         }
+        if petard_unknown > 0 {
+            // Kept as also_petard rather than claimed for the program or for Petard.
+            out["petard_unknown_pages"] = petard_unknown.into();
+            out["petard_unknown_note"] = "pages Petard wrote whose other writer cannot be told (no copy from before Petard's first write or from the arm, or unreadable now): kept as also_petard, which may be Petard alone".into();
+        }
         if new_pages > 0 {
             out["new_or_grown_since_arm"] = new_rows.into();
             out["new_or_grown_pages"] = new_pages.into();
@@ -558,15 +568,51 @@ fn now_unix_ms() -> u64 {
         .unwrap_or(0)
 }
 
-/// `ranges` without the pages only Petard wrote: a page Petard wrote stays when its
-/// soft-dirty bit was already set before Petard's first write to it, when a byte Petard
-/// did not write differs from the page before that write (the program wrote it too:
-/// `also_petard`), or when that copy could not be taken. Returns the kept ranges and how
-/// many pages were left out.
-fn without_petard_only(pid: i32, via: Pid, ranges: Vec<(u64, u64)>) -> (Vec<KeptRange>, u64) {
+/// Whether the program wrote page `page` too, not Petard alone (`also_petard`), given
+/// the page `now`. It did when a byte Petard wrote no longer holds what Petard last
+/// wrote there (a program write onto Petard's bytes, e.g. `x += 1`), or when a byte
+/// Petard did not write differs from its baseline. In a mapping the kernel flagged
+/// soft-dirty whole (`flagged`), the page's own bit says nothing, so the baseline is the
+/// arm-time copy; elsewhere it is the page before Petard's first write, and the bit read
+/// then counts. `None` when there is no baseline to tell by.
+fn program_wrote_too(
+    rec: &sd::PetardPage,
+    now: &[u8],
+    flagged: bool,
+    arm_copy: Option<&[u8]>,
+) -> Option<bool> {
+    let onto_petard = (0..PAGE as usize).any(|i| rec.wrote(i) && now[i] != rec.petard[i]);
+    let base = if flagged {
+        arm_copy
+    } else {
+        if rec.program_wrote {
+            return Some(true);
+        }
+        rec.before.as_deref()
+    };
+    match base {
+        Some(base) => {
+            Some(onto_petard || (0..PAGE as usize).any(|i| !rec.wrote(i) && now[i] != base[i]))
+        }
+        None if onto_petard => Some(true),
+        None => None,
+    }
+}
+
+/// `ranges` without the pages only Petard wrote ([`program_wrote_too`]). A page that
+/// cannot be read or told is kept as `also_petard` and counted as unknown. Returns the
+/// kept ranges, how many pages were left out and how many could not be told.
+fn without_petard_only(
+    pid: i32,
+    via: Pid,
+    ranges: Vec<(u64, u64)>,
+    flagged: bool,
+    copy: Option<&[(u64, Vec<u8>)]>,
+) -> (Vec<KeptRange>, u64, u64) {
     sd::with_petard_pages(pid, |pages| {
         let mut kept = Vec::new();
         let mut only = 0u64;
+        let mut unknown = 0u64;
         let mut now = vec![0u8; PAGE as usize];
         for (s, e) in ranges {
             let Some(pages) = pages else {
@@ -576,14 +622,15 @@ fn without_petard_only(pid: i32, via: Pid, ranges: Vec<(u64, u64)>) -> (Vec<Kept
             let mut cur = s;
             let mut also = false;
             for (&page, rec) in pages.range(s..e) {
-                let program_too = rec.program_wrote
-                    || match &rec.before {
-                        Some(before) => {
-                            read_proc_mem(via, page, &mut now).is_err()
-                                || (0..PAGE as usize).any(|i| !rec.wrote(i) && now[i] != before[i])
-                        }
-                        None => true,
-                    };
+                let told = if read_proc_mem(via, page, &mut now).is_ok() {
+                    program_wrote_too(rec, &now, flagged, copied_page(copy, page))
+                } else {
+                    None
+                };
+                if told.is_none() {
+                    unknown += 1;
+                }
+                let program_too = told.unwrap_or(true);
                 if program_too {
                     also = true;
                     continue;
@@ -599,7 +646,7 @@ fn without_petard_only(pid: i32, via: Pid, ranges: Vec<(u64, u64)>) -> (Vec<Kept
                 kept.push((cur, e, also));
             }
         }
-        (kept, only)
+        (kept, only, unknown)
     })
 }
 
@@ -689,6 +736,68 @@ mod tests {
         // Forgetting a pid that was never armed changes nothing.
         store.forget(11, "exited");
         assert_eq!(store.last_gone.as_ref().map(|g| g.0), Some(9));
+    }
+
+    fn petard_wrote_7_at_0(before: Option<u8>, program_wrote: bool) -> sd::PetardPage {
+        let mut rec = sd::PetardPage {
+            before: before.map(|b| vec![b; PAGE as usize].into_boxed_slice()),
+            program_wrote,
+            written: Box::new([0; (PAGE / 64) as usize]),
+            petard: vec![0u8; PAGE as usize].into_boxed_slice(),
+        };
+        rec.written[0] = 1;
+        rec.petard[0] = 7;
+        rec
+    }
+
+    /// #841 re-test: who else wrote a page Petard wrote.
+    #[test]
+    fn a_program_write_onto_petards_bytes_is_the_programs() {
+        let page = |first: u8, rest: u8| {
+            let mut p = vec![rest; PAGE as usize];
+            p[0] = first;
+            p
+        };
+        let rec = petard_wrote_7_at_0(Some(1), false);
+        // Petard's 7 still there, the rest as before: Petard's alone.
+        assert_eq!(
+            program_wrote_too(&rec, &page(7, 1), false, None),
+            Some(false)
+        );
+        // The program wrote over Petard's byte (`+= 1`), or another byte.
+        assert_eq!(
+            program_wrote_too(&rec, &page(8, 1), false, None),
+            Some(true)
+        );
+        let mut other = page(7, 1);
+        other[100] = 9;
+        assert_eq!(program_wrote_too(&rec, &other, false, None), Some(true));
+        // Its soft-dirty bit was set before Petard's first write.
+        let early = petard_wrote_7_at_0(Some(1), true);
+        assert_eq!(
+            program_wrote_too(&early, &page(7, 1), false, None),
+            Some(true)
+        );
+        // No copy from before Petard's write: unknown, unless Petard's byte changed.
+        let blind = petard_wrote_7_at_0(None, false);
+        assert_eq!(program_wrote_too(&blind, &page(7, 1), false, None), None);
+        assert_eq!(
+            program_wrote_too(&blind, &page(8, 1), false, None),
+            Some(true)
+        );
+        // In a flagged mapping the page's bit is no evidence: the arm copy decides, and
+        // without one it is unknown rather than the program's.
+        let flagged = petard_wrote_7_at_0(Some(1), true);
+        let copy = page(1, 1);
+        assert_eq!(
+            program_wrote_too(&flagged, &page(7, 1), true, Some(&copy)),
+            Some(false)
+        );
+        assert_eq!(
+            program_wrote_too(&flagged, &other, true, Some(&copy)),
+            Some(true)
+        );
+        assert_eq!(program_wrote_too(&flagged, &page(7, 1), true, None), None);
     }
 
     #[test]

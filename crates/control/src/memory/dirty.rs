@@ -20,7 +20,10 @@
 //! Petard's first write to it and which bytes Petard wrote, so a page only Petard wrote
 //! can be told from one the program wrote as well. Before that first write it reads the
 //! page's soft-dirty bit (#841): already set, the program wrote the page since the arm,
-//! and the page is never Petard's alone.
+//! and the page is never Petard's alone. It also keeps the bytes Petard last wrote, so a
+//! program write onto those same bytes afterwards (`x += 1` over Petard's value) keeps
+//! the page too. A program write of the very value already there changes nothing that
+//! soft-dirty or a compare can see.
 //!
 //! The kernel marks a whole mapping soft-dirty (`VM_SOFTDIRTY`, `sd` in the smaps
 //! `VmFlags`) when it is created or grown after the clear (a new `mmap`, a thread stack,
@@ -362,6 +365,8 @@ pub struct PetardPage {
     pub program_wrote: bool,
     /// Which bytes Petard wrote, one bit per byte.
     pub written: Box<[u64; (PAGE / 64) as usize]>,
+    /// The values Petard last wrote, at the bytes `written` marks.
+    pub petard: Box<[u8]>,
 }
 
 impl PetardPage {
@@ -408,10 +413,11 @@ pub fn disarm_petard_writes(tgid: i32) {
     ANY_ARMED.store(!r.armed.is_empty(), Ordering::Release);
 }
 
-/// Before Petard writes `len` bytes at `addr` through task `tid`: when its process is
-/// armed, keep each page's bytes from before Petard's first write to it, and mark the
-/// bytes written. Nothing happens while no target is armed.
-pub fn before_petard_write(tid: i32, addr: u64, len: usize) {
+/// Before Petard writes `data` at `addr` through task `tid`: when its process is armed,
+/// keep each page's bytes from before Petard's first write to it, mark the bytes written
+/// and keep the values written. Nothing happens while no target is armed.
+pub fn before_petard_write(tid: i32, addr: u64, data: &[u8]) {
+    let len = data.len();
     if !ANY_ARMED.load(Ordering::Acquire) || len == 0 {
         return;
     }
@@ -443,12 +449,14 @@ pub fn before_petard_write(tid: i32, addr: u64, len: usize) {
                     before,
                     program_wrote,
                     written: Box::new([0; (PAGE / 64) as usize]),
+                    petard: vec![0u8; PAGE as usize].into_boxed_slice(),
                 },
             );
         }
         if let Some(p) = pages.get_mut(&page) {
             for off in (at - page) as usize..(stop - page) as usize {
                 p.written[off / 64] |= 1 << (off % 64);
+                p.petard[off] = data[(page + off as u64 - addr) as usize];
             }
         }
         at = stop;

@@ -383,7 +383,7 @@ pub(super) fn read_proc_mem(pid: Pid, addr: u64, buf: &mut [u8]) -> Result<()> {
 
 pub(super) fn write_proc_mem(pid: Pid, addr: u64, data: &[u8]) -> Result<()> {
     // Pages written by a run (#502): Petard's own writes are told apart from the program's.
-    crate::memory::dirty::before_petard_write(pid.as_raw(), addr, data.len());
+    crate::memory::dirty::before_petard_write(pid.as_raw(), addr, data);
     let local = IoSlice::new(data);
     let remote = nix::sys::uio::RemoteIoVec {
         base: addr as usize,

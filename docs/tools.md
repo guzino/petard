@@ -439,7 +439,7 @@ Which pages a run wrote (#502), for "what did this call touch" questions: you do
 - Pages that are neither present nor swapped are dropped: nothing was ever written there.
 - A present page that the arm-time copy (`diff: true`) holds counts as written only when its bytes changed; an unchanged one is counted in `unchanged_flagged_pages`.
 - Any other present page (a new mapping, the grown part, or no copy) is not counted as written. It is listed in `new_or_grown_since_arm: [{region, path, start_hex, end_hex, change, present_pages, ranges, label, class}]` (at most 50 mappings, 8 ranges each, `ranges_total` when cut), with `new_or_grown_pages` and `new_or_grown_note`. `change` is `new` (nothing was mapped there at arm), `grown` (it overlaps a mapping that was) or `flagged` (the same extent as at arm).
-- So without `diff: true`, a write into a mapping that grew or merged since the arm shows up only as a present page there, not in `regions`. Arm with `diff: true` to tell those writes apart.
+- So without `diff: true`, a write into a mapping that grew or merged since the arm shows up only as a present page there, not in `regions`. That includes an old mapping a later adjacent `mmap` merged into: by default its written pages are demoted to `grown`. Arm with `diff: true` to keep them listed as written.
 
 **Huge pages.** Soft-dirty is tracked per huge page: one write to a page backed by a transparent huge page marks all 512 of its 4 KiB pages. A region row says so with `thp_kib` (smaps `AnonHugePages`) or `page_kib` (hugetlb `KernelPageSize`) and `granularity_note`.
 
@@ -451,15 +451,19 @@ Which pages a run wrote (#502), for "what did this call touch" questions: you do
 | `ranges` | Coalesced page ranges `{start_hex, end_hex, pages, label, class, sections, symbols, also_petard}`. `label` and `class` come from `addr_info` for the range start. `sections` lists every module section the range overlaps. `symbols` names the sized data symbols in the range (up to 8) when it is in a module image, such as a global in `.data` or `.bss`. |
 | `total_pages`, `ranges_total` | Every written page and range; at most 50 ranges are listed (`truncated`) |
 | `petard_only_pages` | Pages left out because only Petard wrote them |
+| `petard_unknown_pages`, `petard_unknown_note` | Pages Petard wrote whose other writer cannot be told; kept as `also_petard` (see below) |
 | `new_or_grown_since_arm`, `new_or_grown_pages`, `unchanged_flagged_pages` | Present pages of mappings created or grown since the arm, not counted as written (see above) |
 | `since_epoch`, `armed_ms_ago` | Which arm the report is relative to |
 | `diff`, `diff_truncated`, `diff_note`, `diff_uncopied_pages` | Byte diffs, when the arm took a copy |
 
-**Petard's own writes.** These also set soft-dirty: `write_memory`, `write_memory` by field, and int3 bytes in writable (JIT) memory. While a target is armed, petard-control keeps each page it writes, as it was before its first write there, together with which bytes it wrote (up to 1024 pages).
+**Petard's own writes.** These also set soft-dirty: `write_memory`, `write_memory` by field, and int3 bytes in writable (JIT) memory. While a target is armed, petard-control keeps each page it writes, as it was before its first write there, together with which bytes it wrote and the values it last wrote there (up to 1024 pages).
 
-- A page where no other byte changed is left out and counted in `petard_only_pages`.
+- A page where no other byte changed, and Petard's bytes still hold what Petard wrote, is left out and counted in `petard_only_pages`.
 - A page where another byte changed was written by the program too. It is listed with `also_petard: true`.
+- So is a page where the program wrote over Petard's own bytes afterwards (`x += 1` over Petard's value, or a new value).
+- A program write of the very value already there is invisible: soft-dirty is already set by Petard's write, and no compare can see it. Such a page stays Petard-only.
 - Before its first write to a page, petard-control reads that page's soft-dirty bit. If it is already set, the program wrote the page since the arm: the page is never Petard's alone and is listed with `also_petard: true`, whatever Petard writes on it afterwards.
+- In a mapping the kernel flagged soft-dirty whole (`sd`), that bit is set on every page and proves nothing. There, the arm-time copy (`diff: true`) is the baseline. A page with no baseline to tell by (no copy, or unreadable now) is kept as `also_petard` and counted in `petard_unknown_pages`, rather than claimed for the program.
 - Petard's int3 bytes go through the same record and count against the 1024-page cap. They land on code pages, which are not writable mappings and never appear in a report, so they only use up the cap.
 
 **Byte diffs.** `arm: true, diff: true` copies the writable regions at arm time, at most 32 MiB; `diff_copy` says how much was copied and what was not. A later report then lists the changed byte spans of the written pages against that copy: `{addr_hex, span, old_hex, new_hex, bytes}`, the same rows `memory_diff` gives an untyped pin. At most 100 rows are listed, and only when at most 256 pages were written. Otherwise `diff_note` says why there is no diff. `diff: false` on a report skips the diff.
