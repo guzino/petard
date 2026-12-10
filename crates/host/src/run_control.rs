@@ -146,6 +146,8 @@ pub fn classify(tool: &str) -> ToolClass {
         | "heap_bins" => ("observe", false, false),
         // Memory scans (#505): they read the stopped target, never write it.
         "search_memory" | "who_points_to" | "telescope" => ("observe", false, false),
+        // Where each module's debug info comes from (#433): read-only.
+        "debug_info_status" => ("observe", false, false),
         // Pinned ranges (#501): they read the target and keep bytes, they never write it.
         "pin_memory" | "unpin_memory" | "list_pins" | "memory_diff" => ("observe", false, false),
         "continue" | "step" | "step_over" | "step_out" | "run_to" | "stop" => {
@@ -939,6 +941,7 @@ mod tests {
         "remove_breakpoint",
         "breakpoint_limits",
         "runtime_info",
+        "debug_info_status",
         "evaluate",
         "maps",
         "snapshot_ir",

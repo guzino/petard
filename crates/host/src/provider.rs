@@ -2174,6 +2174,7 @@ pub fn is_debugger_tool(name: &str) -> bool {
             | "maps"
             | "evaluate"
             | "runtime_info"
+            | "debug_info_status"
             | "backtrace"
             | "lookup_symbol"
             | "addr_info"

@@ -172,6 +172,15 @@ pub struct ElfInfo {
     lines: Vec<LineRow>,
     /// Why `lines` is empty: no `.debug_line`, or DWARF that failed to decompress or parse.
     dwarf_error: Option<DwarfProblem>,
+    build_id: Option<Vec<u8>>,
+    /// Where the DWARF behind `lines`, the static symbols and the types comes from (#433).
+    debug_source: DebugSource,
+    /// The separate debug file read, for a `build-id` or `debuglink` source.
+    debug_file: Option<String>,
+    /// The search for a separate debug file; `None` when the DWARF is inline.
+    debug_lookup: Option<Arc<DebugLookup>>,
+    /// Whether there is a `.debug_info` to read types and variables from.
+    has_types: bool,
     little_endian: bool,
     eh_frame: Option<(Vec<u8>, u64)>,
     text_addr: u64,
@@ -186,11 +195,30 @@ struct DwarfProblem {
 }
 
 impl ElfInfo {
+    #[cfg(test)]
     fn parse(path: &str, data: &[u8]) -> Result<Self> {
+        Self::parse_with_meta(path, data, None)
+    }
+
+    /// Parses `data`, the bytes of `path` (whose metadata is `meta`, when known to describe
+    /// them). Without `.debug_info` of its own, lines and static symbols come from its
+    /// separate debug file when one is found (#433).
+    fn parse_with_meta(path: &str, data: &[u8], meta: Option<&fs::Metadata>) -> Result<Self> {
         let file = object::File::parse(data).context("parse ELF")?;
         if file.format() != object::BinaryFormat::Elf {
             bail!("{path} is not an ELF file");
         }
+        let inline = file.section_by_name(".debug_info").is_some();
+        let (debug_lookup, debug) = if inline {
+            (None, None)
+        } else {
+            let (lookup, found) = debug_file::separate_debug_file(path, meta, &file);
+            (Some(lookup), found)
+        };
+        let debug_elf = match &debug {
+            Some(d) => Some(object::File::parse(&*d.data).context("parse debug file")?),
+            None => None,
+        };
         let segments = file
             .segments()
             .map(|s| (s.file_range().0 & !(PAGE - 1), s.address() & !(PAGE - 1)))
@@ -203,37 +231,15 @@ impl ElfInfo {
         let mut syms = Vec::new();
         let mut tls = HashSet::new();
         let dynamic = file.dynamic_symbols().map(|s| (true, s));
-        for (in_dynsym, sym) in file.symbols().map(|s| (false, s)).chain(dynamic) {
-            let func = match sym.kind() {
-                SymbolKind::Text => true,
-                SymbolKind::Data => false,
-                SymbolKind::Tls => {
-                    if let Ok(raw) = sym.name() {
-                        if !raw.is_empty() && !sym.is_undefined() {
-                            tls.insert(Sym::new(raw, 0, 0, false).name);
-                            tls.insert(raw.to_string());
-                        }
-                    }
-                    continue;
-                }
-                _ => continue,
-            };
-            if sym.address() == 0 || sym.is_undefined() {
-                continue;
-            }
-            let Ok(raw) = sym.name() else { continue };
-            if raw.is_empty() {
-                continue;
-            }
-            let mut s = Sym::new(raw, sym.address(), sym.size(), func);
-            s.local = sym.is_local();
-            let visibility = match sym.flags() {
-                object::SymbolFlags::Elf { st_other, .. } => Some(st_other.visibility()),
-                _ => None,
-            };
-            s.exported =
-                in_dynsym && !s.local && visibility.is_none_or(|v| v == object::elf::STV_DEFAULT);
-            syms.push(s);
+        add_symbols(
+            file.symbols().map(|s| (false, s)).chain(dynamic),
+            &mut syms,
+            &mut tls,
+        );
+        // A stripped library keeps only `.dynsym`; its debug file's `.symtab` names the
+        // static functions (`_int_free`).
+        if let Some(debug) = &debug_elf {
+            add_symbols(debug.symbols().map(|s| (false, s)), &mut syms, &mut tls);
         }
         syms.extend(plt_stubs(&file));
         // The raw name last, so the `.symtab` and `.dynsym` entries of one symbol are
@@ -273,25 +279,42 @@ impl ElfInfo {
             .collect();
         sections.sort();
         let little_endian = file.is_little_endian();
-        let (files, lines, dwarf_error) = if file.section_by_name(".debug_line").is_none() {
+        let dwarf_file = debug_elf.as_ref().unwrap_or(&file);
+        let (files, lines, dwarf_error) = if dwarf_file.section_by_name(".debug_line").is_none() {
+            let text = match (&debug_lookup, &debug) {
+                (Some(lookup), None) => lookup.missing_reason(".debug_line"),
+                (_, Some(d)) => format!("its debug file {} has no .debug_line section", d.path),
+                (None, None) => "no .debug_line section (stripped or built without -g)".into(),
+            };
             let missing = DwarfProblem {
                 missing: true,
-                text: no_dwarf_reason(&file, ".debug_line"),
+                text,
             };
             (Vec::new(), Vec::new(), Some(missing))
         } else {
-            match read_line_table(&file, little_endian) {
+            match read_line_table(dwarf_file, little_endian) {
                 Ok((files, lines)) => (files, lines, None),
                 Err(e) => {
                     tracing::debug!("{path}: no DWARF line table: {e:#}");
+                    let text = match &debug {
+                        Some(d) => format!("debug file {}: {e:#}", d.path),
+                        None => format!("{e:#}"),
+                    };
                     let unreadable = DwarfProblem {
                         missing: false,
-                        text: format!("{e:#}"),
+                        text,
                     };
                     (Vec::new(), Vec::new(), Some(unreadable))
                 }
             }
         };
+        let (debug_source, debug_file) = match &debug {
+            Some(d) => (d.via, Some(d.path.clone())),
+            None if inline => (DebugSource::Inline, None),
+            None => (DebugSource::None, None),
+        };
+        let has_types = inline || debug.is_some();
+        let build_id = file.build_id().ok().flatten().map(<[u8]>::to_vec);
         let eh_frame = file
             .section_by_name(".eh_frame")
             .and_then(|s| Some((s.data().ok()?.to_vec(), s.address())));
@@ -313,9 +336,52 @@ impl ElfInfo {
             files,
             lines,
             dwarf_error,
+            build_id,
+            debug_source,
+            debug_file,
+            debug_lookup,
+            has_types,
             little_endian,
             eh_frame,
             text_addr,
+        })
+    }
+
+    /// Whether a new parse would read the same debug file: no candidate it looked at
+    /// appeared, changed or went away since.
+    fn debug_still_current(&self) -> bool {
+        self.debug_lookup
+            .as_ref()
+            .is_none_or(|lookup| lookup.still_current())
+    }
+
+    /// `debug_info_status` row: where this module's DWARF comes from and what is missing.
+    fn debug_status(&self, main: bool) -> Value {
+        let lookup = self.debug_lookup.as_deref();
+        let rejected: Vec<Value> = lookup
+            .into_iter()
+            .flat_map(|l| l.rejected())
+            .map(|c| json!({ "path": c.path, "via": c.via.as_str(), "reason": c.rejected }))
+            .collect();
+        let has_lines = !self.lines.is_empty();
+        let note = match (&self.dwarf_error, lookup) {
+            (Some(p), _) if !p.missing => Some(p.text.clone()),
+            (_, Some(l)) if self.debug_source == DebugSource::None => {
+                Some(l.missing_reason(".debug_info"))
+            }
+            (Some(p), _) => Some(p.text.clone()),
+            _ => None,
+        };
+        json!({
+            "path": self.path,
+            "main": main,
+            "build_id": self.build_id.as_deref().map(hex::encode),
+            "debug_source": self.debug_source.as_str(),
+            "debug_file": self.debug_file,
+            "has_lines": has_lines,
+            "has_types": self.has_types,
+            "rejected": rejected,
+            "note": note,
         })
     }
 
@@ -620,6 +686,47 @@ fn binds_symbolically(file: &object::File<'_>) -> bool {
     false
 }
 
+/// Function and data symbols of `symbols` (`(in .dynsym, symbol)`) into `syms`, and the
+/// raw and demangled names of thread-local ones into `tls`.
+fn add_symbols<'d: 'f, 'f>(
+    symbols: impl Iterator<Item = (bool, object::Symbol<'d, 'f>)>,
+    syms: &mut Vec<Sym>,
+    tls: &mut HashSet<String>,
+) {
+    for (in_dynsym, sym) in symbols {
+        let func = match sym.kind() {
+            SymbolKind::Text => true,
+            SymbolKind::Data => false,
+            SymbolKind::Tls => {
+                if let Ok(raw) = sym.name() {
+                    if !raw.is_empty() && !sym.is_undefined() {
+                        tls.insert(Sym::new(raw, 0, 0, false).name);
+                        tls.insert(raw.to_string());
+                    }
+                }
+                continue;
+            }
+            _ => continue,
+        };
+        if sym.address() == 0 || sym.is_undefined() {
+            continue;
+        }
+        let Ok(raw) = sym.name() else { continue };
+        if raw.is_empty() {
+            continue;
+        }
+        let mut s = Sym::new(raw, sym.address(), sym.size(), func);
+        s.local = sym.is_local();
+        let visibility = match sym.flags() {
+            object::SymbolFlags::Elf { st_other, .. } => Some(st_other.visibility()),
+            _ => None,
+        };
+        s.exported =
+            in_dynsym && !s.local && visibility.is_none_or(|v| v == object::elf::STV_DEFAULT);
+        syms.push(s);
+    }
+}
+
 /// One `name@plt` symbol per x86-64 PLT stub (`.plt`, `.plt.sec`, `.plt.got`): each stub's
 /// `jmp [rip+GOT]` names the import whose JUMP_SLOT/GLOB_DAT relocation fills that slot.
 /// `.plt` entry 0 (the lazy resolver) jumps through an unrelocated slot and stays unnamed.
@@ -831,19 +938,6 @@ const MAX_DWARF_SECTION_BYTES: u64 = 256 << 20;
 /// Decompressed bytes allowed across all DWARF sections of one file.
 const MAX_DWARF_TOTAL_BYTES: u64 = 1 << 30;
 
-/// Why a DWARF tool has nothing to read in `file`: `no .debug_info section (stripped or built
-/// without -g)`, or where `.gnu_debuglink` says the debug info went.
-fn no_dwarf_reason(file: &object::File<'_>, section: &str) -> String {
-    match file.gnu_debuglink() {
-        Ok(Some((name, _crc))) => format!(
-            "no {section} section; its debug info is in `{}` (.gnu_debuglink), which Petard \
-             does not load",
-            String::from_utf8_lossy(name)
-        ),
-        _ => format!("no {section} section (stripped or built without -g)"),
-    }
-}
-
 /// The DWARF sections of `file` (all, or only `wanted`), decompressed when they are
 /// `SHF_COMPRESSED` (zlib or zstd) or GNU `.zdebug_*`. A missing section is empty.
 fn dwarf_sections<'d>(
@@ -1050,20 +1144,70 @@ fn with_identified_dwarf<T>(
     if let Some(e) = DWARF_FAILURES.lock().unwrap().get(&key) {
         bail!("{e}");
     }
+    let (data, unchanged) = read_unchanged(&mut handle, path, &meta, started)?;
+    let file = object::File::parse(&*data).context("parse ELF")?;
+    if file.section_by_name(".debug_info").is_none() {
+        let known = unchanged.then_some(&meta);
+        let (lookup, found) = debug_file::separate_debug_file(path, known, &file);
+        let Some(debug) = found else {
+            bail!(
+                "{path} has no DWARF: {}",
+                lookup.missing_reason(".debug_info")
+            );
+        };
+        let debug_file = object::File::parse(&*debug.data).context("parse debug file")?;
+        let key = (
+            debug.path.clone(),
+            (debug.meta.len(), debug.meta.modified().ok()),
+        );
+        if let Some(e) = DWARF_FAILURES.lock().unwrap().get(&key) {
+            bail!("{e}");
+        }
+        let id = (unchanged && debug.unchanged).then(|| {
+            DwarfFileId::new(
+                &debug.path,
+                &debug.meta,
+                debug_file.build_id().ok().flatten(),
+            )
+        });
+        let shown = format!("{path} (debug file {})", debug.path);
+        return dwarf_lookup(&shown, key, &debug_file, id, find);
+    }
+    let id = unchanged.then(|| DwarfFileId::new(path, &meta, file.build_id().ok().flatten()));
+    dwarf_lookup(path, key, &file, id, find)
+}
+
+/// The whole of `handle` (at `path`, whose metadata before the read is `meta`), and
+/// whether those bytes are known to be the ones `meta` describes: the file did not change
+/// while it was read and was left alone long enough before (#629).
+fn read_unchanged(
+    handle: &mut fs::File,
+    path: &str,
+    meta: &fs::Metadata,
+    started: SystemTime,
+) -> Result<(Vec<u8>, bool)> {
     let mut data = Vec::with_capacity(usize::try_from(meta.len()).unwrap_or(0));
     handle
         .read_to_end(&mut data)
         .with_context(|| format!("read {path}"))?;
-    let file = object::File::parse(&*data).context("parse ELF")?;
-    let read_after = handle.metadata().ok();
-    let id = read_after
-        .filter(|after| {
-            DwarfFileId::new(path, after, None) == DwarfFileId::new(path, &meta, None)
-                && after.len() == data.len() as u64
-                && settled(&meta, started)
-        })
-        .map(|_| DwarfFileId::new(path, &meta, file.build_id().ok().flatten()));
-    let sections = match open_dwarf(path, &file) {
+    let unchanged = handle.metadata().ok().is_some_and(|after| {
+        DwarfFileId::new(path, &after, None) == DwarfFileId::new(path, meta, None)
+            && after.len() == data.len() as u64
+            && settled(meta, started)
+    });
+    Ok((data, unchanged))
+}
+
+/// Runs `find` over the DWARF of `file` (named `path` in errors; `key` remembers a
+/// failure to load it), identified as `id`.
+fn dwarf_lookup<T>(
+    path: &str,
+    key: (String, Stamp),
+    file: &object::File<'_>,
+    id: Option<DwarfFileId>,
+    find: impl FnOnce(&gimli::Dwarf<Reader<'_>>, Option<&DwarfFileId>) -> Result<Option<T>>,
+) -> Result<Option<T>> {
+    let sections = match open_dwarf(path, file) {
         Ok(sections) => sections,
         Err(e) => {
             let mut failures = DWARF_FAILURES.lock().unwrap();
@@ -1087,7 +1231,7 @@ fn with_identified_dwarf<T>(
             );
         }
     }
-    found.with_context(|| format!("DWARF of {path} unreadable ({})", dwarf_storage(&file)))
+    found.with_context(|| format!("DWARF of {path} unreadable ({})", dwarf_storage(file)))
 }
 
 /// How long after its last change a file read at `started` must have been left alone for
@@ -1132,10 +1276,7 @@ fn open_dwarf<'d>(
     file: &object::File<'d>,
 ) -> Result<gimli::DwarfSections<Cow<'d, [u8]>>> {
     if file.section_by_name(".debug_info").is_none() {
-        bail!(
-            "{path} has no DWARF: {}",
-            no_dwarf_reason(file, ".debug_info")
-        );
+        bail!("{path} has no DWARF: no .debug_info section");
     }
     dwarf_sections(file, None).with_context(|| format!("DWARF of {path} unreadable"))
 }
@@ -1202,13 +1343,15 @@ impl SymbolCache {
         }
         let stamp: Stamp = (meta.len(), meta.modified().ok());
         if let Some((seen, info)) = self.files.get(path) {
-            if *seen == stamp {
+            // A debug file put in place (or replaced) since is read on the next load.
+            let debug_current = info.as_ref().map_or(true, |i| i.debug_still_current());
+            if *seen == stamp && debug_current {
                 return info.clone();
             }
         }
         let info = fs::read(path)
             .map_err(anyhow::Error::from)
-            .and_then(|data| ElfInfo::parse(path, &data))
+            .and_then(|data| ElfInfo::parse_with_meta(path, &data, Some(&meta)))
             .map(Arc::new)
             .map_err(|e| {
                 tracing::debug!("symbols: {path}: {e:#}");
@@ -2901,6 +3044,30 @@ impl Resolver {
     /// Number of modules with symbols (for diagnostics).
     pub fn module_count(&self) -> usize {
         self.modules.len()
+    }
+
+    /// `debug_info_status` rows, main module first: where each module's DWARF comes from,
+    /// then the mapped files whose ELF could not be read.
+    pub fn debug_info_status(&self) -> Vec<Value> {
+        let mut rows: Vec<Value> = self
+            .modules
+            .iter()
+            .map(|m| m.info.debug_status(m.is_main))
+            .collect();
+        rows.extend(self.unloadable.iter().map(|(path, why)| {
+            json!({
+                "path": path,
+                "main": false,
+                "build_id": null,
+                "debug_source": DebugSource::None.as_str(),
+                "debug_file": null,
+                "has_lines": false,
+                "has_types": false,
+                "rejected": [],
+                "note": format!("unreadable ELF: {why}"),
+            })
+        }));
+        rows
     }
 }
 
@@ -9380,7 +9547,10 @@ fn layout_target<'a>(
 
 type Reader<'a> = gimli::EndianSlice<'a, gimli::RunTimeEndian>;
 
+pub mod debug_file;
 pub mod dwarf_types;
+
+use debug_file::{DebugLookup, DebugSource};
 
 /// `DW_AT_data_member_location` of `m` in bytes: a constant, or the block holding a lone
 /// `DW_OP_plus_uconst N` that gcc and clang write at DWARF 2 (#638); any other expression
@@ -13105,31 +13275,51 @@ struct FileCache<T> {
     entries: Mutex<Vec<(DwarfFileId, Arc<T>)>>,
     /// Entries dropped to make room, so a test can tell a rebuild after one from a miss.
     evictions: AtomicUsize,
+    capacity: usize,
 }
 
 impl<T> FileCache<T> {
     const fn new() -> Self {
+        Self::with_capacity(MAX_INDEXED_FILES)
+    }
+
+    const fn with_capacity(capacity: usize) -> Self {
         Self {
             entries: Mutex::new(Vec::new()),
             evictions: AtomicUsize::new(0),
+            capacity,
         }
     }
 
     /// What is kept for `file`, made by `build` (from that file's bytes) when missing.
     fn get_or_build(&self, file: &DwarfFileId, build: impl FnOnce() -> T) -> Arc<T> {
-        {
+        self.get_checked_or_build(file, |_| true, build)
+    }
+
+    /// [`Self::get_or_build`] that also builds again when what is kept for `file` is no
+    /// longer `current`: it depends on more than the file's own bytes (#433).
+    fn get_checked_or_build(
+        &self,
+        file: &DwarfFileId,
+        current: impl FnOnce(&T) -> bool,
+        build: impl FnOnce() -> T,
+    ) -> Arc<T> {
+        let kept = {
             let mut entries = lock(&self.entries);
-            if let Some(i) = entries.iter().position(|(f, _)| f == file) {
+            entries.iter().position(|(f, _)| f == file).map(|i| {
                 let entry = entries.remove(i);
                 let kept = entry.1.clone();
                 entries.push(entry);
-                return kept;
-            }
+                kept
+            })
+        };
+        if let Some(kept) = kept.filter(|k| current(k)) {
+            return kept;
         }
         let built = Arc::new(build());
         let mut entries = lock(&self.entries);
         entries.retain(|(f, _)| f.path != file.path);
-        while entries.len() >= MAX_INDEXED_FILES {
+        while entries.len() >= self.capacity {
             entries.remove(0);
             self.evictions.fetch_add(1, Ordering::Relaxed);
         }

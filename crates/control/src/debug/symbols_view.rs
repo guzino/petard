@@ -17,6 +17,18 @@ impl DebugSession {
         Ok((regions, resolver))
     }
 
+    /// `debug_info_status`: where each mapped module's DWARF comes from (its own sections,
+    /// a separate file by build-id or `.gnu_debuglink`, or none) and the debug dirs searched.
+    pub fn debug_info_status(&mut self) -> Result<Value> {
+        let resolver = self
+            .resolver()
+            .context("debug_info_status needs a live target")?;
+        Ok(serde_json::json!({
+            "modules": resolver.debug_info_status(),
+            "debug_dirs": crate::symbols::debug_file::debug_dirs(),
+        }))
+    }
+
     /// `resolver` over the target's mappings already read.
     pub(super) fn resolver_in(&mut self, regions: &[memory::MemRegion]) -> Result<Resolver> {
         let slot = self.active_slot()?;

@@ -557,6 +557,7 @@ pub fn is_debugger_tool(name: &str) -> bool {
             | "maps"
             | "evaluate"
             | "runtime_info"
+            | "debug_info_status"
             | "restore_snapshot"
             | "backtrace"
             | "lookup_symbol"

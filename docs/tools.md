@@ -563,12 +563,37 @@ JIT code outside every mapped file is named from the target's perf map, `/tmp/pe
 
 When DWARF is missing or unusable the tools say why:
 - `frame_locals` gives a `note`, for example `no variables: /app/server has no DWARF: no .debug_info section (stripped or built without -g)`. `type_layout` returns the same text as an error.
-- A binary with `.gnu_debuglink` names the file that holds its debug info: ``no .debug_info section; its debug info is in `server.debug` (.gnu_debuglink), which Petard does not load``.
+- A binary without DWARF of its own reads it from a separate debug file when one is found (see [Separate debug files](#separate-debug-files-433)); otherwise the note says what was searched: ``no .debug_info section; its debug info is in `server.debug` (.gnu_debuglink), which was not found``, then any candidate rejected and why, then where to put the debug file (`/workspace/.debug/.build-id/ab/cdef.debug`).
 - A binary built with `-gsplit-dwarf` keeps its line table, so `file:line` works, but `frame_locals` and `type_layout` report `/app/server uses split DWARF (server.dwo), which is not supported`.
 - A read failure names the section that failed and how the DWARF sections are stored, for example `DWARF of /app/server unreadable (.debug_info, .debug_line compressed with zstd): .debug_line program: ...`.
 - A `file:line` that resolves nowhere lists, in its `lookup_symbol` note, an unreadable main binary first, then the main binary if it has no DWARF, then up to 4 modules whose DWARF is unreadable, then a count of the libraries without DWARF.
 
-Not yet supported: split DWARF (`.dwo` / `.dwp` files), debug info in a separate file named by `.gnu_debuglink` or a build ID, dwz supplementary files (`.gnu_debugaltlink`, `DW_FORM_GNU_ref_alt`) and `.debug_sup`.
+Not yet supported: split DWARF (`.dwo` / `.dwp` files), dwz supplementary files (`.gnu_debugaltlink`, `DW_FORM_GNU_ref_alt`), `.debug_sup`, MiniDebugInfo (`.gnu_debugdata`) and debuginfod.
+
+### Separate debug files (#433)
+
+A mapped ELF without `.debug_info` (a distro library, a binary stripped with `objcopy --strip-debug`) gets its DWARF from a separate debug file, searched in gdb's order, first match wins:
+
+1. By GNU build-id: `<dir>/.build-id/<xx>/<rest>.debug` for each debug dir. The candidate's own build-id must match.
+2. By `.gnu_debuglink` name: in the binary's directory, in `<bindir>/.debug/`, then `<dir><bindir>/` for each debug dir. The candidate's CRC32 must match the one the link records (and its build-id, when both have one).
+
+Debug dirs are `PETARD_DEBUG_DIRS` (colon-separated absolute paths), default `/workspace/.debug:/usr/lib/debug`. The sandbox root is read-only, so a debug file comes from the image (glibc's from `libc6-dbg`) or is put under `/workspace/.debug`. A candidate that is not an ELF file, has no `.debug_info`, or fails its build-id or CRC32 check is skipped, and the reason is kept for `debug_info_status` and the notes above. The debug file then serves everything the binary's own DWARF would: lines for `backtrace`, `lookup_symbol` and `file:line` breakpoints, static function names from its `.symtab` (a stripped library keeps only `.dynsym`, so `_int_free` is named only through it), and types and variables for `frame_locals`, `type_layout`, `print_value` and `force_return`. Compressed debug sections (Debian's `-dbg` files use `SHF_COMPRESSED` zlib) read as described above.
+
+Each search is kept by the binary's identity (path, inode, size, mtime, ctime, build-id) and is redone when a candidate it looked at appears, changes or goes away, or the debug dirs change, so a debug file put in place after a first miss is read at the next stop or DWARF call. The debug file is read again and checked on every DWARF load, like the binary itself.
+
+## debug_info_status
+
+`debug_info_status {}` lists every mapped ELF of the active target, main binary first, and where its debug info comes from:
+
+```json
+{"modules": [{"path": "/usr/lib/x86_64-linux-gnu/libc.so.6", "main": false,
+  "build_id": "f87f3a7b...", "debug_source": "build-id",
+  "debug_file": "/usr/lib/debug/.build-id/f8/7f3a7b....debug",
+  "has_lines": true, "has_types": true, "rejected": [], "note": null}],
+ "debug_dirs": ["/workspace/.debug", "/usr/lib/debug"]}
+```
+
+`debug_source` is `inline` (its own sections), `build-id`, `debuglink` or `none`. `rejected` lists the candidates skipped (`{path, via, reason}`, e.g. `CRC32 0x1234abcd does not match the 0x9f00aa11 .gnu_debuglink records`). `note` says why a module has no DWARF and where its debug file would be read from, so the agent can ask the human to install the debug package or copy the file instead of guessing. Mapped files whose ELF could not be read are listed last with `debug_source: "none"` and the reason. Read-only.
 
 ## addr_info
 
@@ -865,7 +890,7 @@ Evidence is tied to the build it was gathered on, not only to the source tree.
   - `sha256`: of the file's bytes.
   - `size` and `mtime_unix_ms`.
   - `producers`: the distinct `DW_AT_producer` strings of the first compile units (at most 4), e.g. `GNU C17 12.2.0 -mtune=generic -march=x86-64 -g -O0`.
-  - `debug_source`: `inline` when the file has DWARF sections, `none` otherwise.
+  - `debug_source`: `inline` when the file has DWARF sections, `none` otherwise. The IR keeps the file's own state; `debug_info_status` says whether a separate debug file supplies it (#433).
   - `identity_notes`: why a field is missing, e.g. `no build-id note (linked without --build-id); sha256 identifies it`, `no DWARF (.debug_info absent: stripped or built without -g)`, `compressed DWARF (.zdebug_info): producer not read`, or `sha256 not computed: the file is over 1024 MiB; the build-id identifies it`.
   - A stripped or build-id-less binary still launches normally; only the missing fields are absent.
 - **Cost.** Every read is bounded. The sha256 streams the file through one 64 KiB buffer, and files over 1 GiB are not hashed. The build-id comes from the note sections (or note segments when there are no section headers). Producers come from at most a 64 KiB prefix of each of the first 16 compile units and a bounded read of their abbreviations and strings. No file is read into memory whole. Identities are cached by `(dev, inode, mtime, ctime, size)` with nanoseconds, so a library shared by many targets is hashed once per change. A rewrite that puts the old mtime back (`touch -r`) still moves the ctime, which no user can set, so it is identified afresh. At most 256 distinct files are identified per process: past that, `runtime_info` reports `modules_truncated` (how many were left out) and `modules_note`. A stop whose mapped file set is unchanged does no identity work: the check is a hash over the mappings the stop already read for its own labels, with no extra `/proc` read. A stop with many libraries costs the same with or without it: 300 libraries (1571 map lines) took about 30 ms per stop both before and after binary identity, against 1.6 ms for a plain binary.

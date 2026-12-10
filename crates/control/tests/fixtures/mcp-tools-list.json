@@ -1156,6 +1156,14 @@
       "name": "runtime_info"
     },
     {
+      "description": "Where each mapped ELF's debug info comes from (#433), main binary first: modules [{path, main, build_id (hex or null), debug_source (inline: its own .debug_* sections; build-id: <dir>/.build-id/xx/rest.debug with the same build-id; debuglink: the file its .gnu_debuglink names, in its directory, <dir>/.debug/ or <debug dir><dir>/, with a matching CRC32; none), debug_file, has_lines, has_types, rejected [{path, via, reason}] (candidates skipped: wrong build-id, CRC32 mismatch, no .debug_info), note}] and debug_dirs (PETARD_DEBUG_DIRS, default /workspace/.debug:/usr/lib/debug). A separate debug file gives backtrace, lookup_symbol and file:line their lines and static function names (a stripped library's .symtab), and frame_locals, type_layout and print_value their types. note says why a module has none and where to put its debug file (e.g. /workspace/.debug/.build-id/ab/cdef.debug), so ask the human for it rather than guess. Read-only.",
+      "inputSchema": {
+        "properties": {},
+        "type": "object"
+      },
+      "name": "debug_info_status"
+    },
+    {
       "description": "Evaluate an expression on the current thread: $rip / regs, literals, globals by ELF symbol name (name, module!name such as libc.so.6!environ, `quoted name` for names with other characters; :: and . may appear in names), + - *, *(u8|u16|u32|u64)ADDR loads, comparisons == != < <= > >= (unsigned 64-bit) and && || ! (results 0 or 1, C precedence, short-circuit), with parentheses. A data symbol of 1, 2, 4 or 8 bytes is loaded at that size, zero-extended (an int -1 reads 0xffffffff: compare with 0xffffffff; a pointer global is its pointer value: *(u32)(globalL+16) reads a field), a function is its address, &name is any symbol's address; another size is refused (use &name or type_layout). Registers win over symbols of the same name; $name is always a register. Addresses are the live ones (PIE and library load bases applied); a name several modules define (always for a function; data means the program's copy only when the program exports it, no other defining module is -Bsymbolic, and every other defining module relocates the name with slots that, read live, hold the program's copy), a thread-local variable or a module not loaded is refused. A lone symbol returns kind symbol (its value) or symbol_addr with symbol, addr_hex, size and module; symbols lists every symbol used. Bitwise operators, shifts, / and % are not supported. The thread atoms of breakpoint conditions work on the current thread: tid, thread_name == \"name\" and caller(\"function\"[, N]).",
       "inputSchema": {
         "properties": {
