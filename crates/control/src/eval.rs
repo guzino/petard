@@ -41,6 +41,8 @@ pub fn normalize_expr(raw: &str) -> Result<String> {
     let mut quoted = false;
     let mut escaped = false;
     let mut gap = false;
+    // Inside a backticked name (`` `a"b` ``) a `"` starts no literal.
+    let mut ticked = false;
     for c in raw.trim().chars() {
         if quoted {
             out.push(c);
@@ -59,7 +61,10 @@ pub fn normalize_expr(raw: &str) -> Result<String> {
             }
             gap = false;
             out.push(c);
-            quoted = c == '"';
+            if c == '`' {
+                ticked = !ticked;
+            }
+            quoted = c == '"' && !ticked;
         }
     }
     Ok(out)
@@ -107,6 +112,11 @@ pub struct SymInfo {
 /// across modules, thread-local, module not loaded).
 pub type Lookup<'a> = &'a mut dyn FnMut(Option<&str>, &str) -> Result<Option<SymInfo>>;
 
+/// The module a [`Lookup`] is asked for when `caller("file.c:12")` names a source line
+/// (#458): the lookup answers with the sized function holding that line. No other
+/// symbol of an expression is looked up as a `file:line`.
+pub const FILE_LINE_MODULE: &str = "\0file:line";
+
 /// A [`Lookup`] that knows no symbols.
 pub fn no_symbols(_module: Option<&str>, _name: &str) -> Result<Option<SymInfo>> {
     Ok(None)
@@ -152,7 +162,7 @@ pub fn evaluate_expr(
     lookup: Lookup<'_>,
     read_mem: impl FnMut(u64, usize) -> Result<Vec<u8>>,
 ) -> Result<Value> {
-    compile(expr, regs, lookup)?.eval(regs, read_mem)
+    compile_in(expr, regs, lookup, true)?.eval(regs, read_mem)
 }
 
 /// Breakpoint condition: an [`evaluate_expr`] expression, true when non-zero. It takes
@@ -174,6 +184,17 @@ pub fn eval_condition(
 /// `regs` and resolve every symbol it names through `lookup`, short-circuited sides
 /// included: a name that does not resolve is an error now, not at evaluation.
 pub fn compile(expr: &str, regs: &Value, lookup: Lookup<'_>) -> Result<CompiledExpr> {
+    compile_in(expr, regs, lookup, false)
+}
+
+/// [`compile`]; `threadless`: no thread will be there to evaluate it (the HTTP route), so
+/// a `caller()` function nothing resolves says that `caller()` needs a thread.
+fn compile_in(
+    expr: &str,
+    regs: &Value,
+    lookup: Lookup<'_>,
+    threadless: bool,
+) -> Result<CompiledExpr> {
     let text = normalize_expr(expr)?;
     if text.is_empty() {
         bail!("expression required");
@@ -190,6 +211,7 @@ pub fn compile(expr: &str, regs: &Value, lookup: Lookup<'_>) -> Result<CompiledE
         loads: 0,
         depth: 0,
         last_op: None,
+        threadless,
     };
     let root = p.or()?;
     p.ws();
@@ -569,6 +591,8 @@ struct Parser<'a, 'l> {
     depth: usize,
     /// The last binary or unary operator consumed, for "expected ... after `&&`".
     last_op: Option<&'static str>,
+    /// See [`compile_in`].
+    threadless: bool,
 }
 
 /// A character that starts an identifier (a register or a symbol).
@@ -933,7 +957,14 @@ impl Parser<'_, '_> {
                 match name.as_str() {
                     "tid" => return Ok(Node::Tid),
                     "thread_name" => return self.thread_name(),
-                    "caller" if self.peek() == Some(b'(') => return self.caller(),
+                    "caller" => {
+                        // `peek` skips whitespace: put it back for the symbol `caller`.
+                        let end = self.i;
+                        if self.peek() == Some(b'(') {
+                            return self.caller();
+                        }
+                        self.i = end;
+                    }
                     _ => {}
                 }
             }
@@ -1049,7 +1080,16 @@ impl Parser<'_, '_> {
                 self.i += 1;
             }
             let tok = std::str::from_utf8(&self.s[start..self.i]).unwrap_or("");
-            let n = parse_int(tok).map_err(|e| anyhow!("caller(): frame count `{tok}`: {e}"))?;
+            let n = parse_int(tok).map_err(|e| {
+                // As written, up to the `)` or `,` after it (`-1`, `"3"`).
+                let rest = &self.s[start..];
+                let end = rest
+                    .iter()
+                    .position(|&c| c == b')' || c == b',')
+                    .unwrap_or(rest.len());
+                let arg = String::from_utf8_lossy(&rest[..end]);
+                anyhow!("caller(): frame count `{}`: {e}", arg.trim())
+            })?;
             if n == 0 || n > MAX_CALLER_FRAMES as u64 {
                 bail!("caller(): frame count {n} is out of range: 1 to {MAX_CALLER_FRAMES}");
             }
@@ -1060,23 +1100,34 @@ impl Parser<'_, '_> {
         if !self.eat(b')') {
             bail!("caller(): missing `)` at offset {}", self.i);
         }
-        let (module, name) = match target.split_once('!') {
-            Some((m, n)) if !m.is_empty() && !n.is_empty() => (Some(m), n),
-            _ => (None, target.as_str()),
+        let (module, name) = if crate::symbols::split_file_line(&target).is_some() {
+            (Some(FILE_LINE_MODULE), target.as_str())
+        } else {
+            match target.split_once('!') {
+                Some((m, n)) if !m.is_empty() && !n.is_empty() => (Some(m), n),
+                _ => (None, target.as_str()),
+            }
         };
+        // The argument as written, its escapes back: `caller("rec\"")`.
+        let shown = format!("caller({target:?})");
         let info = (self.lookup)(module, name)
-            .map_err(|e| anyhow!("caller(\"{target}\"): {e:#}"))?
-            .ok_or_else(|| anyhow!("caller(\"{target}\"): unknown function at offset {at}"))?;
+            .map_err(|e| anyhow!("{shown}: {e:#}"))?
+            .ok_or_else(|| {
+                if self.threadless {
+                    anyhow!(
+                        "`caller` needs a thread: it works in breakpoint conditions and evaluate"
+                    )
+                } else {
+                    anyhow!("{shown}: unknown function at offset {at}")
+                }
+            })?;
         if !info.func {
-            bail!("caller(\"{target}\"): `{target}` is data, not a function");
+            bail!("{shown}: {target:?} is data, not a function");
         }
         if info.size == 0 {
-            bail!(
-                "caller(\"{target}\"): `{target}` has no size in the symbol table, so its \
-                 range is unknown"
-            );
+            bail!("{shown}: {target:?} has no size in the symbol table, so its range is unknown");
         }
-        let written = format!("caller(\"{target}\")");
+        let written = shown;
         let i = match self.syms.iter().position(|b| b.written == written) {
             Some(i) => i,
             None => {
@@ -1526,6 +1577,14 @@ mod tests {
             },
             (Some("libc.so.6"), _) => return Ok(None),
             (Some("nope.so"), _) => bail!("module nope.so is not loaded"),
+            (Some(FILE_LINE_MODULE), "f.c:3") => SymInfo {
+                addr: 0x401000,
+                size: 30,
+                func: true,
+                module: Some("prog".into()),
+            },
+            (Some(FILE_LINE_MODULE), _) => return Ok(None),
+            (_, "caller") => data(0x1000, 8),
             (_, "g8" | "rip" | "operator+") => data(0x1000, 8),
             (_, "g4") => data(0x1000, 4),
             (_, "g2") => data(0x1000, 2),
@@ -1836,6 +1895,64 @@ mod tests {
         }
         // Short-circuited away, they need no thread.
         assert!(!eval_condition("rdi == 0 && tid == 1", &regs, &mut syms, mem).unwrap());
+    }
+
+    /// A symbol named `caller`, used as a value with whitespace around it, binds as
+    /// `caller` (no trailing space), once, as before the atom existed (#458).
+    #[test]
+    fn a_symbol_named_caller_keeps_its_written_form() {
+        let names = |expr: &str| -> Vec<String> {
+            let v = sym_eval(expr).unwrap();
+            v["symbols"]
+                .as_array()
+                .map(|a| {
+                    a.iter()
+                        .map(|s| s["symbol"].as_str().unwrap().to_string())
+                        .collect()
+                })
+                .unwrap_or_else(|| vec![v["symbol"].as_str().unwrap().to_string()])
+        };
+        assert_eq!(names("caller == &caller"), ["caller"]);
+        assert_eq!(names("  caller   ==   &caller  "), ["caller"]);
+        assert_eq!(names("caller + 1"), ["caller"]);
+        assert_eq!(names("caller"), ["caller"]);
+        let v = sym_eval("caller ").unwrap();
+        assert_eq!(v["symbol"], "caller", "{v}");
+        // Followed by `(`, even after whitespace, it is still the atom.
+        let e = compile("caller (main)", &json!({}), &mut syms).unwrap_err();
+        assert!(format!("{e:#}").contains("takes a string literal"), "{e:#}");
+    }
+
+    #[test]
+    fn caller_arguments_are_echoed_as_written() {
+        let err = |cond: &str| {
+            let e = compile(cond, &json!({ "rdi": 1u64 }), &mut syms)
+                .expect_err(&format!("{cond} refused"));
+            format!("{e:#}")
+        };
+        assert!(err("caller(\"main\", -1)").contains("frame count `-1`"));
+        assert!(err("caller(\"main\", \"3\")").contains("frame count `\"3\"`"));
+        let msg = err("caller(\"rec\\\"\")");
+        assert!(msg.contains(r#"caller("rec\"")"#), "{msg}");
+        // A file:line is looked up as one only for caller() (FILE_LINE_MODULE).
+        assert!(compile("caller(\"f.c:3\")", &json!({}), &mut syms).is_ok());
+        let e = sym_eval("`f.c:3`").unwrap_err();
+        assert!(format!("{e:#}").contains("unknown"), "{e:#}");
+        // The HTTP route has no symbols: caller() says it needs a thread.
+        let e = evaluate_expr("caller(\"main\")", &json!({}), &mut no_symbols, mem).unwrap_err();
+        assert!(
+            format!("{e:#}").contains("`caller` needs a thread"),
+            "{e:#}"
+        );
+    }
+
+    #[test]
+    fn a_quote_inside_backticks_starts_no_literal() {
+        assert_eq!(normalize_expr("`a\"b`  +  1").unwrap(), "`a\"b` + 1");
+        assert_eq!(
+            normalize_expr("thread_name == \"a  b\"").unwrap(),
+            "thread_name == \"a  b\""
+        );
     }
 
     trait AddRbp {

@@ -131,22 +131,22 @@ impl DebugSession {
                 Ok((r, via)) => {
                     let via = *via;
                     // `caller("file.c:12")` (#458): the sized function holding that line.
-                    // No expression symbol spells `file:line`, so only caller() asks.
-                    if let Some((file, line)) = crate::symbols::split_file_line(name) {
-                        if module.is_none() {
-                            let at = r.resolve_str(name)?;
-                            let (addr, size) = r.function_bounds(at).ok_or_else(|| {
-                                anyhow!("{file}:{line} is in no sized function symbol")
-                            })?;
-                            return Ok(Some(crate::eval::SymInfo {
-                                addr,
-                                size,
-                                func: true,
-                                module: r.module_of(addr).map(|(m, _, _)| {
-                                    m.rsplit('/').next().unwrap_or_default().to_string()
-                                }),
-                            }));
-                        }
+                    // Only caller() asks, through the marker module.
+                    if module == Some(crate::eval::FILE_LINE_MODULE) {
+                        let (file, line) = crate::symbols::split_file_line(name)
+                            .ok_or_else(|| anyhow!("`{name}` is not file:line"))?;
+                        let at = r.resolve_str(name)?;
+                        let (addr, size) = r.function_bounds(at).ok_or_else(|| {
+                            anyhow!("{file}:{line} is in no sized function symbol")
+                        })?;
+                        return Ok(Some(crate::eval::SymInfo {
+                            addr,
+                            size,
+                            func: true,
+                            module: r.module_of(addr).map(|(m, _, _)| {
+                                m.rsplit('/').next().unwrap_or_default().to_string()
+                            }),
+                        }));
                     }
                     let mut read_word = |addr: u64| {
                         let mut buf = [0u8; 8];
