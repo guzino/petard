@@ -297,19 +297,21 @@ impl DebugSession {
         let pid = self.active_pid;
         let detached = self.detach_active();
         // Even when the detach failed: the triggers go with the target (#807).
-        let triggers = pid.map_or_else(Vec::new, |pid| self.kill_triggers(Some(pid), "detach"));
+        let triggers = pid
+            .map(|pid| self.kill_triggers(Some(pid), "detach"))
+            .unwrap_or_default();
         let mut out = match detached {
             Ok(out) => out,
             Err(e) if triggers.is_empty() => return Err(e),
             Err(e) => {
+                let mut killed = serde_json::json!({});
+                triggers.add_to(&mut killed);
                 return Err(e.context(format!(
-                    "detach failed; the target's running triggers {triggers:?} were killed"
-                )))
+                    "detach failed; the target's running triggers were killed: {killed}"
+                )));
             }
         };
-        if !triggers.is_empty() {
-            out["triggers_killed"] = serde_json::json!(triggers);
-        }
+        triggers.add_to(&mut out);
         Ok(out)
     }
 

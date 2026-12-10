@@ -208,15 +208,70 @@ fn kill_all_live_shared(why: &'static str) -> Vec<Arc<Shared>> {
 /// lands before petard-control exits (#807). Returns the killed process groups.
 pub fn shutdown(wait: Duration) -> Vec<i32> {
     let killed = kill_all_live_shared("shutdown");
-    let deadline = Instant::now() + wait;
-    while Instant::now() < deadline
-        && killed
+    wait_until(wait, || {
+        killed
             .iter()
-            .any(|s| s.ended.lock().map(|e| e.is_none()).unwrap_or(false))
-    {
+            .all(|s| s.ended.lock().map(|e| e.is_some()).unwrap_or(true))
+    });
+    killed.iter().map(|s| s.pgid).collect()
+}
+
+/// Poll `done` every [`POLL`] until it holds or `wait` runs out. Returns `done()`.
+fn wait_until(wait: Duration, mut done: impl FnMut() -> bool) -> bool {
+    let deadline = Instant::now() + wait;
+    loop {
+        if done() {
+            return true;
+        }
+        if Instant::now() >= deadline {
+            return false;
+        }
         std::thread::sleep(POLL);
     }
-    killed.iter().map(|s| s.pgid).collect()
+}
+
+/// How long `detach` / `reset` wait, at most, to see the triggers they signalled reaped
+/// (#807).
+pub const KILL_CONFIRM_WAIT: Duration = Duration::from_millis(300);
+
+/// The triggers a `detach` / `reset` killed: `confirmed` died of its SIGKILL,
+/// `pending` were signalled but not reaped within [`KILL_CONFIRM_WAIT`]. A signalled
+/// trigger whose shell was already exiting ended by itself and is in neither (#807).
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct Killed {
+    pub confirmed: Vec<u64>,
+    pub pending: Vec<u64>,
+}
+
+impl Killed {
+    pub fn is_empty(&self) -> bool {
+        self.confirmed.is_empty() && self.pending.is_empty()
+    }
+
+    /// `triggers_killed` and `triggers_kill_pending` in `out`, each when not empty.
+    pub fn add_to(&self, out: &mut Value) {
+        if !self.confirmed.is_empty() {
+            out["triggers_killed"] = json!(self.confirmed);
+        }
+        if !self.pending.is_empty() {
+            out["triggers_kill_pending"] = json!(self.pending);
+        }
+    }
+}
+
+/// After [`Trigger::kill`] said it signalled each of `signalled`: wait up to `wait` for
+/// their reapers, then sort them by outcome.
+pub fn confirm_kills(signalled: &[Trigger], wait: Duration) -> Killed {
+    wait_until(wait, || signalled.iter().all(Trigger::ended));
+    let mut out = Killed::default();
+    for t in signalled {
+        match t.killed() {
+            Some(true) => out.confirmed.push(t.id),
+            Some(false) => {}
+            None => out.pending.push(t.id),
+        }
+    }
+    out
 }
 
 /// The pid in a trigger run's stem, `trigger-<pid>-<id>`.
@@ -462,6 +517,11 @@ fn reap(
         unsafe { libc::kill(-pgid, libc::SIGKILL) };
         let status = child.wait().ok();
         life.reaped = true;
+        // Killed by Petard only if the shell died of that SIGKILL: one already in its
+        // exit (not waitable yet, so `Shared::kill` cannot tell) ended by itself (#807).
+        if status.and_then(|s| s.signal()) != Some(libc::SIGKILL) {
+            life.stopped_by = None;
+        }
         (status, life.stopped_by)
     };
     // The rest of the output, now that the group is gone.
@@ -583,18 +643,22 @@ impl Trigger {
         out
     }
 
-    pub fn id(&self) -> u64 {
-        self.id
-    }
-
     /// The shell is reaped: nothing of the trigger is left to stop.
     pub fn ended(&self) -> bool {
         self.shared.life.lock().map(|l| l.reaped).unwrap_or(true)
     }
 
-    /// SIGKILL its process group if it still runs (`detach`, `reset`). True when it did.
+    /// SIGKILL its process group if it still runs (`detach`, `reset`). True when it
+    /// signalled it, which does not yet say the shell dies of it: see [`Self::killed`].
     pub fn kill(&self, why: &'static str) -> bool {
         self.shared.kill(why)
+    }
+
+    /// Once the shell is reaped: whether it died of Petard's SIGKILL (`stopped_by`).
+    /// `None` while it is not reaped.
+    pub fn killed(&self) -> Option<bool> {
+        let life = self.shared.life.lock().ok()?;
+        life.reaped.then_some(life.stopped_by.is_some())
     }
 }
 
@@ -827,6 +891,60 @@ mod tests {
         assert!(!killed, "an exited shell reported killed");
         assert_eq!(stopped_by, None);
         assert_eq!(status.code(), Some(0));
+    }
+
+    /// #807: a kill that races the shell's own exit (one in `exit_group`, not waitable
+    /// yet) is decided by the outcome: a shell that exited by itself never has
+    /// `stopped_by`, and every id `confirm_kills` reports killed died of SIGKILL. 300
+    /// short triggers, each killed after a few ms, three rounds.
+    #[test]
+    fn a_kill_racing_the_shells_exit_is_decided_by_how_it_died() {
+        let _serial = crate::tracer::TEST_SERIAL.blocking_lock();
+        let (mut confirmed, mut natural) = (0, 0);
+        for round in 0..3u64 {
+            for i in 0..300u64 {
+                let command = match i % 4 {
+                    0 => "true".to_string(),
+                    1 => "sleep 0.01".into(),
+                    2 => format!("sleep 0.00{}", i % 10),
+                    _ => "exit 3".into(),
+                };
+                let trigger = start(&spec(&command)).unwrap();
+                std::thread::sleep(Duration::from_micros(((i + round) % 7) * 1500));
+                let signalled: Vec<Trigger> = trigger
+                    .kill("reset")
+                    .then(|| trigger.clone())
+                    .into_iter()
+                    .collect();
+                let killed = confirm_kills(&signalled, KILL_CONFIRM_WAIT);
+                let report = wait_ended(&trigger);
+                assert_eq!(report["running"], false, "{report}");
+                let stopped = report.get("stopped_by").is_some();
+                assert!(
+                    !stopped || (report["signal"] == "SIGKILL" && report["exit_code"].is_null()),
+                    "stopped_by on a shell that did not die of SIGKILL: {report}"
+                );
+                if killed.confirmed.contains(&trigger.id) {
+                    assert!(stopped, "reported killed: {report}");
+                    confirmed += 1;
+                } else {
+                    assert!(killed.pending.is_empty(), "{killed:?}: {report}");
+                    assert!(!stopped, "killed but not reported: {report}");
+                    natural += 1;
+                }
+            }
+        }
+        // Still running ones are killed and confirmed.
+        for _ in 0..20 {
+            let trigger = start(&spec("sleep 5")).unwrap();
+            std::thread::sleep(Duration::from_millis(30));
+            assert!(trigger.kill("reset"));
+            let killed = confirm_kills(std::slice::from_ref(&trigger), KILL_CONFIRM_WAIT);
+            assert_eq!(killed.confirmed, [trigger.id], "{killed:?}");
+            let report = wait_ended(&trigger);
+            assert_eq!(report["stopped_by"], "reset", "{report}");
+        }
+        assert!(confirmed > 0 && natural > 0, "{confirmed} {natural}");
     }
 
     /// #807: at shutdown the killed triggers' status files are written before
