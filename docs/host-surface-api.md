@@ -484,6 +484,8 @@ Returns `ProjectionView` (checked-in fixtures: `fixtures/review/projection-rev3.
   "ir_version": 28,
   "tree_hash": "a94f1c2e7b08",
   "tree_sha256": "<64 hex: fingerprint of the change set shown; the app signs it on approve>",
+  "frozen": true,
+  "tree_tampered": false,
   "working_tree_dirty": false,
   "changed_since_proposed": [],
   "scope": "cumulative|delta|since_rev",
@@ -573,13 +575,13 @@ Returns `ProjectionView` (checked-in fixtures: `fixtures/review/projection-rev3.
     }
   ],
   "history": [
-    { "rev": 2, "status": "needs_revision", "summary": "…", "at_ms": 1764244800000, "additions": 2, "deletions": 2, "tree_sha256": "<64 hex>" },
-    { "rev": 1, "status": "approved", "summary": "…", "at_ms": 1764244700000, "additions": 1, "deletions": 1, "tree_sha256": "<64 hex>", "signed": false }
+    { "rev": 2, "status": "needs_revision", "summary": "…", "at_ms": 1764244800000, "additions": 2, "deletions": 2, "tree_sha256": "<64 hex, the shown revision only>" },
+    { "rev": 1, "status": "approved", "summary": "…", "at_ms": 1764244700000, "additions": 1, "deletions": 1, "signed": false }
   ]
 }
 ```
 
-`tree_sha256` (#782) is the fingerprint of the change set Commit would export: for a stored revision, computed when it was frozen (or, for a revision frozen before #782, from its frozen tree on the request); for the working tree at revision 0, computed on the request. `history[].signed` appears on approved revisions only and is derived on each request from the stored signed approval (never read from `state.json`): `false` means Commit and Create PR will refuse the revision until the person approves it.
+`tree_sha256` (#782) is the fingerprint of the change set Commit would export, computed on each response from the same bytes the response's `files` show (each read once); the value recorded in `rev.json` at freeze time is only a cross-check. `frozen` says the diff is a stored revision's frozen tree (not the working tree). `tree_tampered: true` means the computed value differs from the recorded one (the frozen files changed after freezing): `tree_sha256` is then empty. `history[].tree_sha256` is listed for the shown revision only. The `etag` includes the computed fingerprint. A file entry's `mode` is `100755` (executable) or `120000` (a symlink; its content is the target) when the change set gives it that mode or changes it; symlinks the export adds are listed as files. `history[].signed` appears on approved revisions only and is derived on each request from the stored signed approval (never read from `state.json`): `false` means Commit and Create PR will refuse the revision until the person approves it.
 
 **Content-hash `DiffHunk.id`:** Deterministic 12-char lowercase hex prefix of FNV-1a 64-bit (`offset = 0xcbf29ce484222325`, `prime = 0x0100000001b3`) over `path + "\0"` followed by each hunk line's kind prefix (`" "` for `ctx`, `"+"` for `add`, `"-"` for `del`) + `line.text` + `"\n"`. Hashing both sides keeps pure-deletion hunks distinct and preserves per-hunk reviewed checkmarks when unrelated hunks shift line numbers.
 
@@ -605,7 +607,7 @@ Body: `{ "project_id": "p1", "revision": 3, "tree_sha256": "<64 hex>", "note": "
 
 The signed body must also name the active project and the `tree_sha256` the app showed (`400` when either is missing, checked first; `409 wrong_project` for another project), and the fingerprint must be the revision's as it is now and as it was frozen (`409 tree_changed`). An approved revision with no valid stored approval can be approved this way. On success, control keeps the signed request as `revs/rev-N/approval.json`, marks `approved`, broadcasts `review_decided`, and forwards to host `POST /review/feedback`.
 
-`POST /api/review/force-approve` takes the same fields (`note` optional). For revision 0 the fingerprint is the working tree's on screen: control checks it before freezing revision 1 and again on revision 1, which stays proposed if they differ. For a stale revision N it is revision N's frozen fingerprint, which the app signs only from the `rev=N` view of that frozen diff: on the stale (live) view, Force approve first switches to it.
+`POST /api/review/force-approve` takes the same fields (`note` optional). For revision 0 the fingerprint is the working tree's on screen: control checks it before freezing revision 1 and again on revision 1, which stays proposed if they differ. For a stale revision N it is revision N's frozen fingerprint, which the app signs only from the `rev=N` view of that frozen diff: on the stale (live) view, Force approve first switches to it. The app signs either action only from a cumulative-scope view; from a delta view it first switches to cumulative.
 
 ### Signed approvals: Commit verifies the tree it exports (#782)
 

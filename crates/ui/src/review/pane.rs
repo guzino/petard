@@ -1321,6 +1321,7 @@ mod tests {
             revision: 3,
             status: ProjectionStatus::Proposed,
             scope: DiffScope::Cumulative,
+            frozen: true,
             provenance: ProjectionProvenanceDto {
                 summary: "Guard null pointer before read".into(),
                 ..Default::default()

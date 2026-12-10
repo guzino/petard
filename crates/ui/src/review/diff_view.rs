@@ -720,6 +720,12 @@ fn paint_file_banner(ui: &mut Ui, t: &Tokens, rect: Rect, file: &DiffFileDto) {
     } else {
         format!("+{} -{}", file.additions, file.deletions)
     };
+    // The mode is part of what an approval signs (#782): a symlink shows its target.
+    let badge = match file.mode.as_deref() {
+        Some("120000") => format!("symlink (mode 120000)  ·  {badge}"),
+        Some(mode) => format!("mode {mode}  ·  {badge}"),
+        None => badge,
+    };
     let text = format!("{}  ·  {badge}", file.path);
     let clipped = painter.with_clip_rect(rect.shrink2(Vec2::new(22.0, 0.0)));
     clipped.text(

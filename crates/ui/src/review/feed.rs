@@ -220,6 +220,10 @@ pub struct DiffFileDto {
     pub too_large: bool,
     #[serde(default)]
     pub hunks: Vec<DiffHunkDto>,
+    /// `100755` or `120000` (a symlink; its content shown is the target) when the change
+    /// set gives the path a mode other than a plain file's, or changes it (#782).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mode: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -342,9 +346,17 @@ pub struct ProjectionViewDto {
     pub ir_version: u32,
     #[serde(default)]
     pub tree_hash: String,
-    /// Fingerprint of the change set on screen (the working tree's at revision 0).
+    /// Fingerprint of the change set on screen (the working tree's at revision 0),
+    /// computed by control from the same bytes as this diff (#782).
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub tree_sha256: String,
+    /// The diff is a stored revision's frozen tree (`false`: the working tree).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub frozen: bool,
+    /// The revision's frozen files no longer match the fingerprint recorded when it was
+    /// proposed: nothing about it is signed.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub tree_tampered: bool,
     #[serde(default)]
     pub working_tree_dirty: bool,
     #[serde(default)]
@@ -689,14 +701,20 @@ fn push_outcome(
 /// What the person has on screen when they approve. The app signs the project, the
 /// revision and the fingerprint of that change set, and control keeps the signed request
 /// as the proof Commit checks against the tree it exports (#782).
+///
+/// It is taken from the very view the pane rendered (carried in the action), never from a
+/// newer poll result that may have replaced it since.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ShownTree {
     pub project_id: String,
     pub revision: u32,
     pub tree_hash: String,
     pub tree_sha256: String,
-    /// `(rev, frozen fingerprint)` for every stored revision.
-    pub frozen: Vec<(u32, Option<String>)>,
+    /// The diff is revision `revision`'s frozen tree (not the working tree).
+    pub frozen: bool,
+    /// The whole change set is on screen (cumulative scope), not a delta of it.
+    pub whole: bool,
+    pub tampered: bool,
 }
 
 impl ShownTree {
@@ -706,39 +724,36 @@ impl ShownTree {
             revision: view.revision,
             tree_hash: view.tree_hash.clone(),
             tree_sha256: view.tree_sha256.clone(),
-            frozen: view
-                .history
-                .iter()
-                .map(|h| (h.rev, h.tree_sha256.clone()))
-                .collect(),
+            frozen: view.frozen,
+            whole: view.scope == DiffScope::Cumulative,
+            tampered: view.tree_tampered,
         }
     }
 
-    /// The fingerprint to sign for `revision`, only while that tree is the one on screen:
-    /// the working tree at revision 0; else revision N's frozen tree, i.e. the view shows
-    /// revision N and its fingerprint is N's frozen one (not the live diff of a stale N).
-    /// `None` otherwise, or when control did not say: then nothing is signed.
+    /// The fingerprint to sign for `revision`, only while that whole change set is the
+    /// one on screen: the working tree at revision 0; else revision N's frozen tree (not
+    /// the live diff of a stale N), in cumulative scope. `None` otherwise, when control
+    /// did not report one, or when the revision was tampered with: nothing is signed.
     pub fn tree_sha256_for(&self, revision: u32) -> Option<String> {
-        if self.revision != revision || self.tree_sha256.len() != 64 {
+        let on_screen = self.revision == revision
+            && self.whole
+            && !self.tampered
+            && (revision == 0 || self.frozen)
+            && self.tree_sha256.len() == 64;
+        on_screen.then(|| self.tree_sha256.clone())
+    }
+
+    /// The screen to show before `revision` can be signed (`Some(rev query)`): its whole
+    /// change set, frozen for a stored revision. `None` when this screen is it, or when no
+    /// screen would do (another revision, tampered, no fingerprint).
+    pub fn signing_screen(&self, revision: u32) -> Option<Option<u32>> {
+        if self.revision != revision || self.tampered {
             return None;
         }
-        if revision > 0 {
-            let frozen = self
-                .frozen
-                .iter()
-                .find(|(rev, _)| *rev == revision)
-                .and_then(|(_, sha)| sha.as_deref());
-            if frozen != Some(self.tree_sha256.as_str()) {
-                return None;
-            }
+        if revision == 0 {
+            return (!self.whole).then_some(None);
         }
-        Some(self.tree_sha256.clone())
-    }
-
-    /// A stale revision N whose frozen tree is not the one on screen (the view shows the
-    /// live diff): Force approve must first show N's frozen diff (#782).
-    pub fn frozen_not_on_screen(&self, revision: u32) -> bool {
-        revision > 0 && self.tree_sha256_for(revision).is_none()
+        (!self.frozen || !self.whole).then_some(Some(revision))
     }
 
     /// Body of `POST /api/review/approve`.
@@ -764,10 +779,10 @@ impl ShownTree {
     }
 }
 
-/// Points the review pane at revision `rev`'s frozen tree, whole (cumulative), so a stale
-/// force-approve signs the diff on screen (#782).
-pub fn show_frozen_revision(feed: &mut ReviewFeedState, rev: u32) {
-    feed.query.rev = Some(rev);
+/// Points the review pane at the whole change set to be signed (cumulative scope): revision
+/// `rev`'s frozen tree, or the working tree for `None` (#782).
+pub fn show_full_change_set(feed: &mut ReviewFeedState, rev: Option<u32>) {
+    feed.query.rev = rev;
     feed.query.scope = DiffScope::Cumulative;
     feed.query.base = None;
     feed.query_dirty = true;
@@ -1863,6 +1878,7 @@ mod tests {
             status: ProjectionStatus::Proposed,
             tree_hash: "5fbd6dc6aa6b".into(),
             tree_sha256: frozen.clone(),
+            frozen: true,
             history: vec![RevisionBriefDto {
                 rev: 3,
                 status: ProjectionStatus::Proposed,
@@ -1901,25 +1917,27 @@ mod tests {
         // shows rev 3's frozen diff; on that screen it signs the frozen tree.
         view.status = ProjectionStatus::Evolving;
         view.working_tree_dirty = true;
+        view.frozen = false;
         view.tree_sha256 = live.clone();
         assert_eq!(ShownTree::of(&view).force_approve_body(3), None);
         assert_eq!(ShownTree::of(&view).approve_body(3, None), None);
-        assert!(crate::review::steer::force_needs_frozen_view(&view));
+        assert_eq!(crate::review::steer::signing_screen(&view), Some(Some(3)));
         assert!(crate::review::steer::force_approve_button_enabled(
             &view, false, false
         ));
         // The first click asks control for rev 3's frozen tree, whole.
         let mut feed = ReviewFeedState::default();
         feed.query.scope = DiffScope::Delta;
-        show_frozen_revision(&mut feed, 3);
+        show_full_change_set(&mut feed, Some(3));
         assert_eq!(
             (feed.query.rev, feed.query.scope, feed.query_dirty),
             (Some(3), DiffScope::Cumulative, true)
         );
         // Control answers with rev 3 as frozen: its status, its frozen fingerprint.
         view.status = ProjectionStatus::Proposed;
+        view.frozen = true;
         view.tree_sha256 = frozen.clone();
-        assert!(!crate::review::steer::force_needs_frozen_view(&view));
+        assert_eq!(crate::review::steer::signing_screen(&view), None);
         assert!(crate::review::steer::force_approve_button_enabled(
             &view, false, false
         ));
@@ -1964,6 +1982,77 @@ mod tests {
         };
         assert_eq!(ShownTree::of(&blind).approve_body(3, None), None);
         assert_eq!(ShownTree::of(&working).approve_body(3, None), None);
+    }
+
+    /// #782: only the whole change set is signed. A delta (or since-rev) screen shows part
+    /// of it, so Approve and Force approve first switch to cumulative scope; a revision
+    /// whose frozen files no longer match its recorded fingerprint is never signed.
+    #[test]
+    fn signing_needs_the_whole_change_set_on_screen() {
+        use crate::review::steer::signing_screen;
+        let sha = "c".repeat(64);
+        let mut view = ProjectionViewDto {
+            project_id: "p1".into(),
+            revision: 3,
+            status: ProjectionStatus::Proposed,
+            tree_sha256: sha.clone(),
+            frozen: true,
+            scope: DiffScope::Delta,
+            ..ProjectionViewDto::default()
+        };
+        for scope in [DiffScope::Delta, DiffScope::SinceRev] {
+            view.scope = scope;
+            assert_eq!(
+                ShownTree::of(&view).approve_body(3, None),
+                None,
+                "{scope:?}"
+            );
+            assert_eq!(
+                ShownTree::of(&view).force_approve_body(3),
+                None,
+                "{scope:?}"
+            );
+            assert_eq!(signing_screen(&view), Some(Some(3)), "{scope:?}");
+        }
+        let mut feed = ReviewFeedState::default();
+        feed.query.scope = DiffScope::Delta;
+        feed.query.base = Some(1);
+        show_full_change_set(&mut feed, Some(3));
+        assert_eq!(
+            (feed.query.rev, feed.query.scope, feed.query.base),
+            (Some(3), DiffScope::Cumulative, None)
+        );
+        view.scope = DiffScope::Cumulative;
+        assert_eq!(signing_screen(&view), None);
+        assert!(ShownTree::of(&view).approve_body(3, None).is_some());
+
+        // The working tree (revision 0) in delta scope: show it whole, still live.
+        let mut working = ProjectionViewDto {
+            revision: 0,
+            tree_sha256: sha.clone(),
+            scope: DiffScope::Delta,
+            ..ProjectionViewDto::default()
+        };
+        assert_eq!(ShownTree::of(&working).force_approve_body(0), None);
+        assert_eq!(signing_screen(&working), Some(None));
+        working.scope = DiffScope::Cumulative;
+        assert!(ShownTree::of(&working).force_approve_body(0).is_some());
+
+        // Tampered: nothing is signed, and no screen would make it signable.
+        view.tree_tampered = true;
+        assert_eq!(ShownTree::of(&view).approve_body(3, None), None);
+        assert_eq!(signing_screen(&view), None);
+
+        // Control's view JSON carries the fields the rule reads, and a file's mode.
+        let json = serde_json::json!({
+            "project_id": "p1", "revision": 3, "status": "proposed", "etag": "e",
+            "tree_hash": "h", "tree_sha256": sha, "frozen": true, "tree_tampered": true,
+            "scope": "cumulative",
+            "files": [{"path": "src/ln.c", "change_kind": "added", "mode": "120000"}],
+        });
+        let parsed: ProjectionViewDto = serde_json::from_value(json).unwrap();
+        assert!(parsed.frozen && parsed.tree_tampered);
+        assert_eq!(parsed.files[0].mode.as_deref(), Some("120000"));
     }
 
     /// #782 migration: an approval control cannot show as signed is offered for review and

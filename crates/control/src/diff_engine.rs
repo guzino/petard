@@ -88,6 +88,11 @@ pub struct DiffFile {
     pub is_binary: bool,
     pub too_large: bool,
     pub hunks: Vec<DiffHunk>,
+    /// The git mode the change set gives this path when it is not a plain `100644` file
+    /// or differs from the base: `100755` (executable) or `120000` (a symlink, whose
+    /// content shown is its target). What the approval fingerprint covers is shown (#782).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mode: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -251,6 +256,22 @@ fn change_kind(old: Option<&[u8]>, new: Option<&[u8]>) -> FileChangeKind {
 }
 
 /// Structured diff of one file. `None` side = absent (added / deleted). Returns `None` when equal.
+/// An entry for a path whose bytes are unchanged but whose git mode changed (#782).
+pub fn mode_change(path: &str, mode: &str) -> DiffFile {
+    DiffFile {
+        path: path.to_string(),
+        old_path: None,
+        change_kind: FileChangeKind::Modified,
+        language: language_for(path).into(),
+        additions: 0,
+        deletions: 0,
+        is_binary: false,
+        too_large: false,
+        hunks: Vec::new(),
+        mode: Some(mode.to_string()),
+    }
+}
+
 pub fn diff_file(path: &str, old: Option<&[u8]>, new: Option<&[u8]>) -> Option<DiffFile> {
     if old == new {
         return None;
@@ -271,6 +292,7 @@ pub fn diff_file(path: &str, old: Option<&[u8]>, new: Option<&[u8]>) -> Option<D
         is_binary: binary,
         too_large: false,
         hunks: Vec::new(),
+        mode: None,
     };
     if binary {
         return Some(file);

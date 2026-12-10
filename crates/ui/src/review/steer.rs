@@ -513,27 +513,36 @@ fn draw_force_button(
     actions: &mut Vec<ReviewAction>,
     busy: bool,
 ) {
-    let can_force = force_approve_button_enabled(view, state.stale_approve_error.is_some(), busy);
-    // A stale revision N shows the live diff; its frozen tree is what Force approve signs.
-    // So the first click shows N's frozen diff, and only a click on that screen signs (#782).
-    if can_force && force_needs_frozen_view(view) {
-        let label = format!("Show rev {} to force approve", view.revision);
+    let can_force = force_approve_button_enabled(view, state.stale_approve_error.is_some(), busy)
+        && !view.tree_tampered;
+    // Only the whole change set to be signed may be on screen when it is signed (#782): a
+    // stale revision N shows the live diff, and a delta hides part of it. The first click
+    // shows it; only a click on that screen signs.
+    if let Some(query) = can_force.then(|| signing_screen(view)).flatten() {
+        let label = if view.frozen || view.revision == 0 {
+            "Show full change set to force approve".to_string()
+        } else {
+            format!("Show rev {} to force approve", view.revision)
+        };
         let resp = shell::themed_secondary_button(ui, t, &label, true);
         if resp.clicked() {
-            actions.push(ReviewAction::ShowFrozenRevision(view.revision));
+            actions.push(ReviewAction::ShowFullChangeSet(query));
         }
-        resp.on_hover_text(FORCE_SHOWS_FROZEN_TIP);
+        resp.on_hover_text(SHOW_BEFORE_SIGNING_TIP);
         return;
     }
     let force_resp = shell::themed_secondary_button(ui, t, "Force approve", can_force);
     if force_resp.clicked() {
         actions.push(ReviewAction::ForceApprove {
             revision: view.revision,
+            shown: crate::review::feed::ShownTree::of(view),
         });
     }
     if !can_force {
         force_resp.on_hover_text(if busy {
             "Action in flight"
+        } else if view.tree_tampered {
+            TAMPERED_TIP
         } else if view.revision == 0 {
             "Nothing changed since the review baseline"
         } else {
@@ -564,7 +573,16 @@ fn draw_approve_button(
         view.working_tree_dirty,
         state.stale_approve_error.is_some(),
         busy,
-    );
+    ) && !view.tree_tampered;
+    if let Some(query) = can_approve.then(|| signing_screen(view)).flatten() {
+        let label = format!("{}  Show full change set to approve", icons::APPROVE);
+        let resp = shell::themed_primary_button(ui, t, &label, true);
+        if resp.clicked() {
+            actions.push(ReviewAction::ShowFullChangeSet(query));
+        }
+        resp.on_hover_text(SHOW_BEFORE_SIGNING_TIP);
+        return;
+    }
     let label = if view.revision > 0 {
         format!("{}  Approve rev {}", icons::APPROVE, view.revision)
     } else {
@@ -575,12 +593,15 @@ fn draw_approve_button(
         actions.push(ReviewAction::Approve {
             revision: view.revision,
             note: None,
+            shown: crate::review::feed::ShownTree::of(view),
         });
     }
     if can_approve && unsigned {
         resp.on_hover_text(UNSIGNED_APPROVAL_TIP);
     } else if !can_approve {
-        let tip = if view.working_tree_dirty || state.stale_approve_error.is_some() {
+        let tip = if view.tree_tampered {
+            TAMPERED_TIP
+        } else if view.working_tree_dirty || state.stale_approve_error.is_some() {
             "Working tree changed since proposed revision - review delta first"
         } else if view.status != ProjectionStatus::Proposed {
             "Only a Proposed revision can be approved"
@@ -617,16 +638,22 @@ pub fn approve_button_enabled(
         && !action_in_flight
 }
 
-/// Secondary override next to Approve. Enabled only for the cases the normal
-/// gate still rejects: a dirty Proposed revision, or a live diff with no revision yet.
-pub const FORCE_SHOWS_FROZEN_TIP: &str = "The diff on screen is the working tree, not rev N as frozen. Force approve signs the frozen revision, so it is shown first: review it, then click Force approve.";
+pub const SHOW_BEFORE_SIGNING_TIP: &str = "An approval signs the whole change set. The \
+screen shows part of it (a delta) or the working tree instead of the frozen revision, so the \
+whole change set is shown first: review it, then approve.";
 
-/// True when Force approve on this screen would sign a frozen revision other than the
-/// tree shown: a stale revision N whose view is the live diff (#782).
-pub fn force_needs_frozen_view(view: &ProjectionViewDto) -> bool {
-    crate::review::feed::ShownTree::of(view).frozen_not_on_screen(view.revision)
+pub const TAMPERED_TIP: &str = "This revision's frozen files no longer match the fingerprint \
+recorded when it was proposed: they changed afterwards, so it cannot be approved.";
+
+/// The query showing the whole change set to be signed, when the screen does not show it
+/// (#782): a stale revision N's frozen tree instead of the live diff, or cumulative scope
+/// instead of a delta. `None` when this screen can be signed as it is.
+pub fn signing_screen(view: &ProjectionViewDto) -> Option<Option<u32>> {
+    crate::review::feed::ShownTree::of(view).signing_screen(view.revision)
 }
 
+/// Secondary override next to Approve. Enabled only for the cases the normal
+/// gate still rejects: a dirty Proposed revision, or a live diff with no revision yet.
 pub fn force_approve_button_enabled(
     view: &ProjectionViewDto,
     has_stale_error: bool,
@@ -1695,6 +1722,88 @@ mod tests {
             status,
             ..Default::default()
         }
+    }
+
+    /// #782: the click carries the view the pane rendered (what gets signed), not whatever
+    /// the poller has put in the feed since. A delta screen first shows the whole set.
+    #[test]
+    fn approve_click_signs_the_view_it_rendered() {
+        fn accent_rects(shapes: &[egui::epaint::Shape], out: &mut Vec<Rect>) {
+            for shape in shapes {
+                match shape {
+                    egui::epaint::Shape::Rect(rs) if rs.fill == ACCENT => out.push(rs.rect),
+                    egui::epaint::Shape::Vec(v) => accent_rects(v, out),
+                    _ => {}
+                }
+            }
+        }
+        let t = Tokens::default();
+        let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(900.0, 600.0));
+        let click = |view: &ProjectionViewDto| {
+            let ctx = egui::Context::default();
+            crate::theme::apply(&ctx, &t);
+            let mut state = ReviewViewState::default();
+            let mut actions = Vec::new();
+            let mut run = |events: Vec<egui::Event>, actions: &mut Vec<ReviewAction>| {
+                let out = ctx.run(
+                    egui::RawInput {
+                        screen_rect: Some(screen),
+                        events,
+                        ..Default::default()
+                    },
+                    |ctx| {
+                        egui::CentralPanel::default().show(ctx, |ui| {
+                            draw_steer_action_row(ui, &t, view, &mut state, actions);
+                        });
+                    },
+                );
+                let shapes: Vec<_> = out.shapes.into_iter().map(|c| c.shape).collect();
+                let mut rects = Vec::new();
+                accent_rects(&shapes, &mut rects);
+                rects
+            };
+            let rects = run(Vec::new(), &mut actions);
+            assert_eq!(rects.len(), 1, "one primary button");
+            let pos = rects[0].center();
+            let ev = |pressed| egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers: egui::Modifiers::NONE,
+            };
+            run(vec![egui::Event::PointerMoved(pos), ev(true)], &mut actions);
+            run(vec![ev(false)], &mut actions);
+            actions
+        };
+
+        let mut rendered = view_at(2, ProjectionStatus::Proposed);
+        rendered.project_id = "p1".into();
+        rendered.frozen = true;
+        rendered.tree_sha256 = "c".repeat(64);
+        rendered.history = vec![brief(2, ProjectionStatus::Proposed)];
+        // The poller replaced the feed's view after this frame rendered: irrelevant now.
+        let feed = Arc::new(Mutex::new(ReviewFeedState::default()));
+        let mut newer = rendered.clone();
+        newer.tree_sha256 = "e".repeat(64);
+        feed.lock().unwrap().projection = Some(newer);
+
+        let actions = click(&rendered);
+        let [ReviewAction::Approve {
+            revision: 2,
+            note: None,
+            shown,
+        }] = actions.as_slice()
+        else {
+            panic!("{actions:?}");
+        };
+        assert_eq!(*shown, crate::review::feed::ShownTree::of(&rendered));
+        let body = shown.approve_body(2, None).unwrap();
+        assert_eq!(body["tree_sha256"], "c".repeat(64));
+
+        // In delta scope the click shows the whole change set instead of signing.
+        let mut delta = rendered.clone();
+        delta.scope = DiffScope::Delta;
+        assert_eq!(click(&delta), [ReviewAction::ShowFullChangeSet(Some(2))]);
     }
 
     #[test]

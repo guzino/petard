@@ -825,6 +825,7 @@ fn synthetic_large_file(line_count: usize) -> DiffFileDto {
         deletions: line_count / 5,
         is_binary: false,
         too_large: false,
+        mode: None,
         hunks: vec![DiffHunkDto {
             id: "deadbeef0001".into(),
             header: format!("@@ -1,{line_count} +1,{line_count} @@"),
