@@ -485,9 +485,7 @@ fn the_examples_python_signer_matches_the_verifier() {
         .expect("the Python signature verifies");
     // The same headers on another body, or for a server trusting another key, are refused.
     let fresh = human_sig::Verifier::new(Some(&s("public_key")));
-    assert!(fresh
-        .verify(&method, &targets, b"{}", header, ts)
-        .is_err());
+    assert!(fresh.verify(&method, &targets, b"{}", header, ts).is_err());
     let other = human_sig::public_key_hex(&test_keys::other());
     assert!(human_sig::Verifier::new(Some(&other))
         .verify(&method, &targets, body.as_bytes(), header, ts)
