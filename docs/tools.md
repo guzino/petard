@@ -94,6 +94,23 @@ The result reports the effective state, read from `/proc/<pid>/personality` at t
 - `auxv_random`: the 16 `AT_RANDOM` bytes (hex) from the auxiliary vector. They seed the stack canary and glibc's pointer guard and change on every run, with ASLR off too.
 - `env_digest`: sha256 of the target's environment (`/proc/<pid>/environ`, entries sorted and NUL-joined). With ASLR off, the initial stack still moves when the environment or arguments change size; equal digests and arguments mean the stack is where it was.
 
+### Memory profiles (#506)
+
+`launch {memory_profile}` relaunches the target under a known allocator and environment profile, without the agent having to know glibc's tunables. Pass one name, or an array to combine them (`["strict", "deterministic"]`). The default is `default`, which sets nothing.
+
+| Profile | Sets | Catches |
+|---|---|---|
+| `strict` | `GLIBC_TUNABLES=glibc.malloc.perturb=165:glibc.malloc.tcache_count=0:glibc.malloc.check=3`; `LD_PRELOAD` gets `libc_malloc_debug.so.0` when the image has it (glibc 2.34 moved `check` there); `MALLOC_PERTURB_=165` (older glibc) | Uninitialized heap reads (allocated memory is filled with `0x5a`) and stale reads after `free`, which see `0xa5` bytes instead of plausible old data. With the tcache off, a freed chunk is not handed straight back, so it keeps the fill. Heap corruption that glibc's checks detect aborts at the bad call. |
+| `deterministic` | `LC_ALL=C`, `TZ=UTC`; ASLR stays off | Bugs that depend on addresses, locale or time zone: every run sees the same load bases and the same formatting. It is refused with `aslr: true`, which would contradict it. CPU pinning is C-CON-13 and is not part of this profile. |
+| `asan` | not available yet | Comes with #499 (ASan reports at the bad access). |
+
+The profile's variables are merged with `env` and with the inherited environment, and the caller's values win on every conflict:
+- `GLIBC_TUNABLES` keeps every tunable the caller set and adds only the profile's other tunables, placed before the caller's.
+- `LD_PRELOAD` keeps the caller's libraries first and adds the debug library only when it is not already listed.
+- `MALLOC_PERTURB_`, `LC_ALL` and `TZ` are not set when the caller passed them.
+
+The result echoes `profile: { "name", "env_applied", "aslr" }`. `name` is, for example, `strict+deterministic`. `env_applied` holds each variable the profile set, with its full value. `aslr` is `"off"` or `"on"`. The same object is kept as `memory_profile` on the IR process node, so `project` and `record_test` evidence shows what it was gathered under. `attach` refuses `memory_profile`, because it cannot change the environment or the persona of a process that is already running.
+
 ### Sanitizers
 
 LeakSanitizer stops the world with its own ptrace, which fails while Petard is the tracer: an ASan target would end in a fatal LSan error at exit instead of its normal exit. So `launch` defaults `detect_leaks=0` in `ASAN_OPTIONS` and `LSAN_OPTIONS` (the `env` value, else the inherited one). An unset variable becomes `detect_leaks=0`; a value without `detect_leaks` gets `:detect_leaks=0` appended (`abort_on_error=1` becomes `abort_on_error=1:detect_leaks=0`); an explicit `detect_leaks` is kept. The result lists what Petard set or changed in `env_defaults` (also recorded on the IR process node). An explicit `detect_leaks=1` is kept and returns a `warnings` entry, since LSan will fail at exit. The variables are inherited, so ASan children of a harness are covered too. Add `abort_on_error=1` to `ASAN_OPTIONS` to turn an ASan report into a SIGABRT stop (`kind = "signal"`) with the process still live, instead of an exit.

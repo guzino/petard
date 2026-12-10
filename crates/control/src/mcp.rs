@@ -3,7 +3,7 @@
 
 //! Minimal MCP (JSON-RPC 2.0) server over TCP or stdio.
 
-use crate::debug::{AppliedSignal, DebugSession, InterruptGate, StopAtExit};
+use crate::debug::{AppliedSignal, DebugSession, InterruptGate, MemoryProfile, StopAtExit};
 use crate::events::{
     now_ms, press_on_end, press_on_start, summarize_args, EventBus, OpEnded, OpStarted,
 };
@@ -389,6 +389,7 @@ pub fn tool_schemas() -> Value {
                     "env": { "type": "object", "additionalProperties": { "type": "string" }, "default": {} },
                     "cwd": { "type": "string", "description": "Working directory; relative to the project root. Default: the project root" },
                     "aslr": { "type": "boolean", "default": false, "description": "Randomize the stack, heap, mmap and PIE base. Default false: launched with ADDR_NO_RANDOMIZE, so addresses from an earlier run still apply" },
+                    "memory_profile": { "description": "Allocator and environment profile, a name or an array of names to combine (#506). strict: glibc malloc fills freed memory with 0xa5, tcache off, heap checks (GLIBC_TUNABLES glibc.malloc.perturb=165, tcache_count=0, check=3; LD_PRELOAD libc_malloc_debug.so.0 when the image has it; MALLOC_PERTURB_=165). deterministic: LC_ALL=C and TZ=UTC, ASLR off (refused with aslr: true). Merged with env and the inherited environment: the caller's values win on conflicts. The result echoes profile {name, env_applied, aslr}, also kept on the IR process node. asan comes with #499", "oneOf": [ { "type": "string", "enum": ["default", "strict", "deterministic"] }, { "type": "array", "items": { "type": "string", "enum": ["default", "strict", "deterministic"] } } ], "default": "default" },
                     "stop_at_exit": { "type": "string", "enum": ["process", "threads", "never"], "default": "process", "description": "Stop at the process exit (kind=exiting, after atexit handlers ran; cannot be cancelled), also at each thread exit (threads: kind=thread_exiting), or never" }
                 },
                 "required": ["binary"]
@@ -1284,16 +1285,24 @@ pub(crate) async fn call_tool_with_meta(
                     args.get("stop_at_exit").and_then(|v| v.as_str()),
                     StopAtExit::Process,
                 )?;
-                app.session.launch(
+                let profile = MemoryProfile::parse(args.get("memory_profile"))?;
+                app.session.launch_profiled(
                     binary,
                     &arg_list,
                     &env_map,
                     cwd.as_deref(),
                     aslr,
                     stop_at_exit,
+                    profile,
                 )
             }
             "attach" => {
+                if args.get("memory_profile").is_some_and(|v| !v.is_null()) {
+                    anyhow::bail!(
+                        "memory_profile applies only to launch: attach cannot change the \
+                         environment or the persona of a process that is already running"
+                    );
+                }
                 let pid =
                     args.get("pid")
                         .and_then(|v| v.as_i64())
