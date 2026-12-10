@@ -53,7 +53,9 @@ None of these is an MCP tool, and no MCP tool or agent-side code holds the priva
 
 What the signature does not stop: a process of the agent's uid that stands in for a daemon on its port can capture a signed request in flight and replay it to the real daemon within the 60 s window, if that daemon has not already seen its nonce. For review feedback the decision stays bound to what the person signed; `note`, `hunk_ids`, `constraint_id` and `project_id` are not. The revision is bound too, except for a force-approve of revision 0: one that control refused (for example `409 stale` because revision 1 was proposed meanwhile) and never forwarded can be replayed to petard-host as feedback "approve revision 1, `forced`", whatever revision 1 is by then. If the agent's turn is running, that ends it and resumes any held pause, whatever paused it; otherwise petard-host only records the approval. Either way it posts a system chat line saying revision 1 was approved. It does not approve anything in the review store, so Commit and Create PR are unaffected. A same-uid `ptrace` of either daemon is refused: both are non-dumpable (#775), so standing in on the port is the remaining way to capture a request.
 
-Still open, tracked separately: the review store under `/review` is writable by the agent's uid, including the snapshots an agent `restore_snapshot` or a human restore reads back, so a doctored snapshot can bring back state (#782); `terminal` `git push` gets a host-minted write token and the agent can write `/workspace/.petard/github_installation.json` (#783; where VCS operations run is #779); and a process of the agent's uid can stand in for a daemon on its port.
+The review store under `/review` stays writable by the agent's uid, so an approval there is only a signature the app made: Commit and Create PR verify it against the tree they export ([Signed approvals](#signed-approvals-commit-verifies-the-tree-it-exports-782)). Snapshots are not signed: a doctored snapshot that the person restores brings in its IR, including constraints marked `author: human`, and its copy of the project files.
+
+Still open, tracked separately: `terminal` `git push` gets a host-minted write token and the agent can write `/workspace/.petard/github_installation.json` (#783; where VCS operations run is #779); and a process of the agent's uid can stand in for a daemon on its port (for petard-control, that includes showing the person one diff while reporting another tree's fingerprint).
 
 **Base URLs**
 
@@ -484,6 +486,9 @@ Returns `ProjectionView` (checked-in fixtures: `fixtures/review/projection-rev3.
   "updated_at_unix_ms": 1764245000000,
   "ir_version": 28,
   "tree_hash": "a94f1c2e7b08",
+  "tree_sha256": "<64 hex: fingerprint of the change set shown; the app signs it on approve>",
+  "frozen": true,
+  "tree_tampered": false,
   "working_tree_dirty": false,
   "changed_since_proposed": [],
   "scope": "cumulative|delta|since_rev",
@@ -573,10 +578,13 @@ Returns `ProjectionView` (checked-in fixtures: `fixtures/review/projection-rev3.
     }
   ],
   "history": [
-    { "rev": 2, "status": "needs_revision", "summary": "…", "at_ms": 1764244800000, "additions": 2, "deletions": 2 }
+    { "rev": 2, "status": "needs_revision", "summary": "…", "at_ms": 1764244800000, "additions": 2, "deletions": 2, "tree_sha256": "<64 hex, the shown revision only>" },
+    { "rev": 1, "status": "approved", "summary": "…", "at_ms": 1764244700000, "additions": 1, "deletions": 1, "signed": false }
   ]
 }
 ```
+
+`tree_sha256` (#782) is the fingerprint of the change set Commit would export, computed on each response from the same bytes the response's `files` show (each read once); the value recorded in `rev.json` at freeze time is only a cross-check. `frozen` says the diff is a stored revision's frozen tree (not the working tree). `tree_tampered: true` means the computed value differs from the recorded one (the frozen files changed after freezing): `tree_sha256` is then empty. `history[].tree_sha256` is listed for the shown revision only. The `etag` includes the computed fingerprint. In cumulative scope the old side is the base commit's tree read from the project's git objects, each verified against its id (never the review store's baseline copy); `base_unverified: true` means it could not be, and `tree_sha256` is then empty. `git_unavailable: true` means the working tree on screen was read without git's list of paths (git failed or timed out, or a project whose baseline came from git has lost its `.git`), so gitignored files may be in it: `tree_sha256` is then empty too, and `project` answers `409 git_unavailable`. When the project root was replaced since the review started (a symlink or another directory in its place), the view, patch, export and `project` answer `409 root_replaced` and nothing is read from it. `base_commit` is `{ "sha", "subject" }`: the commit the change set is committed onto (the project's git `HEAD` when the review started, followed until the first proposal) and the first line of its message from the verified commit object (empty when it could not be verified); the app shows it under the action row. Line text marks invisible differences (⇥ tab, ␍ CR, `⟦U+XXXX⟧`, `⟦BOM⟧`, `⟦no newline at end of file⟧`). A file is shown line by line whenever its changed lines fit the budget (4000), whatever its size; a binary or over-budget file carries `size` and `sha256` of its bytes. A file entry's `mode` is `100755` (executable) or `120000` (a symlink; its content is the target) when the change set gives it that mode or changes it; symlinks the export adds are listed as files. `history[].signed` appears on approved revisions only and is derived on each request from the stored signed approval (never read from `state.json`): `false` means Commit and Create PR will refuse the revision until the person approves it.
 
 **Content-hash `DiffHunk.id`:** Deterministic 12-char lowercase hex prefix of FNV-1a 64-bit (`offset = 0xcbf29ce484222325`, `prime = 0x0100000001b3`) over `path + "\0"` followed by each hunk line's kind prefix (`" "` for `ctx`, `"+"` for `add`, `"-"` for `del`) + `line.text` + `"\n"`. Hashing both sides keeps pure-deletion hunks distinct and preserves per-hunk reviewed checkmarks when unrelated hunks shift line numbers.
 
@@ -594,13 +602,27 @@ Query: `?scope=cumulative|delta&rev=<N>`. Returns `text/plain` `git apply`-compa
 
 ### `POST /api/review/approve` (surface only, human-only)
 
-Body: `{ "revision": 3, "note": "optional", "create_snapshot": false }`. Succeeds only if `revision` is the latest proposed revision **and** the current working tree hash matches the frozen revision's `tree_hash`. Otherwise returns `409 Conflict`:
+Body: `{ "project_id": "p1", "revision": 3, "tree_sha256": "<64 hex>", "note": "optional", "create_snapshot": false }`. Succeeds only if `revision` is the latest proposed revision **and** the current working tree hash matches the frozen revision's `tree_hash`. Otherwise returns `409 Conflict`:
 
 ```json
 { "reason": "stale", "current_rev": 3, "changed_files": ["src/bugsum.c"] }
 ```
 
-On success, marks `approved`, broadcasts `review_decided`, and forwards to host `POST /review/feedback`.
+The signed body must also name the active project and the `tree_sha256` the app showed (`400` when either is missing, checked first; `409 wrong_project` for another project), and the fingerprint must be the revision's as it is now and as it was frozen (`409 tree_changed`). An approved revision with no valid stored approval can be approved this way. On success, control keeps the signed request as `revs/rev-N/approval.json`, marks `approved`, broadcasts `review_decided`, and forwards to host `POST /review/feedback`.
+
+`POST /api/review/force-approve` takes the same fields (`note` optional). For revision 0 the fingerprint is the working tree's on screen: control checks it before freezing revision 1 and again on revision 1, which stays proposed if they differ. For a stale revision N it is revision N's frozen fingerprint, which the app signs only from the `rev=N` view of that frozen diff: on the stale (live) view, Force approve first switches to it. The app signs either action only from a cumulative-scope view; from a delta view it first switches to cumulative. Control cannot check the scope (the fingerprint is the same either way). When a file is not shown in full, the app asks for a second click naming those files before it signs.
+
+### Signed approvals: Commit verifies the tree it exports (#782)
+
+`state.json` and the frozen trees are agent-writable, so the git actions do not trust the `approved` status. `GET /review/revisions/:n/export-files` returns, with the files, `"approval"`: the stored signed request (`{ method, target, body, sig, ts, nonce }`) or `null`. Before it resolves a token, petard-host:
+
+1. hashes the change set it is about to commit from the export itself: `base_sha`, then each path in byte order as `F <mode> <sha256 of the decoded bytes> <len>:<path>` or `D <len>:<path>`, after the line `petard-approved-tree-v1` and `base <len>:<sha>` (SHA-256 over that text; `human_sig::approval_tree_hash`). File content must be canonical base64;
+2. verifies the stored request with `PETARD_HUMAN_PUBKEY`: a `POST` to `/api/review/approve` or `/api/review/force-approve`, signature over the canonical string with the stored `ts` and `nonce` (no 60 s window, no nonce cache: it is a record, not a live request);
+3. requires the signed body's `project_id` to be this project, `revision` this revision (a force-approve of revision 0 counts for revision 1 only), and `tree_sha256` the hash from step 1.
+
+Then, with its own token and before any blob is uploaded, petard-host asks GitHub for `GET /repos/:owner/:repo/compare/<target branch>...<base_sha>`, where the target branch is the request's `base_branch` (or, when it has none, the project's recorded branch `ProjectMeta.git_branch`, read from the agent-writable `.petard/meta.json`; the app prefills the Commit dialog's Base branch field from it, so the branch the person sees there is what they approve and its default can come from the agent), never a value from control. A branch name git's `check-ref-format` refuses, or one containing `#` or `%`, is `400 bad_branch`. In GitHub's answer the status must be `identical` (the base is the branch head) or `behind` (an ancestor), with `merge_base_commit.sha` equal to `base_sha`; it checks the sha, never `base_commit.subject`, which is agent-written text. Otherwise it answers `409 base_not_on_target_branch` with `base_sha`, `target_branch` and `compare_status` (`ahead`, `diverged`, `not_found`, ...) and logs it to the `petard_host::audit` target: the agent can move the project's `HEAD` before the first proposal, and a base commit that is not on the branch would carry changes the review never showed. A successful Commit or Create PR returns `base_sha` and `base_status`.
+
+Refusals are `409 {"ok": false, "reason": "...", "error": "..."}`: `approval_missing` (none stored: approved before signed approvals, or a forged status), `approval_invalid` (not signed by the app's key, edited, or not an approve request), `approval_mismatch` (another project, revision or tree), `approval_unverifiable` (the export cannot be hashed for sure). Without a usable key the answer is the `401` of every human-only route. Nothing reaches GitHub on a refusal.
 
 ### `POST /api/review/reject` (surface only, human-only)
 
@@ -608,7 +630,7 @@ Body: `{ "revision": 3, "reason": "Add NULL guard before dereference", "hunk_ids
 
 ### Leaving the review store: git actions only
 
-There is no export route. An approved revision leaves Petard only through the host's human-only git actions: Commit (`POST /projects/:id/github/commit`) and Commit and Create PR (`POST /projects/:id/github/pr`). Both read the frozen approved tree through `GET /review/revisions/:n/export-files` and refuse any revision that is not `approved` with a matching tree hash. Projection state saved earlier with `"status": "exported"` reads back as `approved`.
+There is no export route. An approved revision leaves Petard only through the host's human-only git actions: Commit (`POST /projects/:id/github/commit`) and Commit and Create PR (`POST /projects/:id/github/pr`). Both read the frozen approved tree through `GET /review/revisions/:n/export-files` and refuse any revision that is not `approved` with a matching tree hash, and any export whose files are not exactly the tree the person's stored signed approval names ([Signed approvals](#signed-approvals-commit-verifies-the-tree-it-exports-782)). Projection state saved earlier with `"status": "exported"` reads back as `approved`.
 
 ### `POST /api/review/session` and `POST /api/review/touch` (surface, host-only)
 
@@ -634,7 +656,7 @@ There is no export route. An approved revision leaves Petard only through the ho
 
 ### As built in control (Wave 1)
 
-- Errors are JSON `{ "reason": "...", "error": "..." }`. `409` reasons: `stale` (approve/reject; body as above), `not_proposed` (revision already decided), `not_approved` (export-files for a revision that is not approved), `no_session` (touch/approve/reject/patch/context before `POST /api/review/session`), `live_target_attached` (snapshot restore). `400` covers bad input; `404` covers unknown revisions, files, constraints, and snapshots.
+- Errors are JSON `{ "reason": "...", "error": "..." }`. `409` reasons: `stale` (approve/reject; body as above), `not_proposed` (revision already decided), `tree_changed` and `wrong_project` (a signed approve that does not name the tree or project as they are now), `not_approved` (export-files for a revision that is not approved), `no_session` (touch/approve/reject/patch/context before `POST /api/review/session`), `live_target_attached` (snapshot restore). `400` covers bad input; `404` covers unknown revisions, files, constraints, and snapshots.
 - Without a session, `GET /api/review` returns an empty `idle` view. The first MCP `project` call without a session registers the whole workspace as project `workspace`.
 - Baseline and live scans also skip `node_modules`, `__pycache__`, `.venv`, `*.a`, `*.obj`, `*.pyc`, `*.d`, ELF executables (in-place C build outputs), and symlinks.
 - `history[]` entries carry an optional `note` (approve note or reject reason); `snapshots[]` entries carry an optional `revision` (latest review revision when taken).

@@ -102,11 +102,17 @@ pub enum ReviewAction {
     Approve {
         revision: u32,
         note: Option<String>,
+        /// The view the pane rendered when the person clicked: what gets signed (#782).
+        shown: feed::ShownTree,
     },
     /// Human override of a stale proposal or an unproposed live diff.
     ForceApprove {
         revision: u32,
+        shown: feed::ShownTree,
     },
+    /// Show the whole change set to be signed (cumulative; revision N's frozen tree, or the
+    /// working tree for `None`) before Approve or Force approve signs it (#782).
+    ShowFullChangeSet(Option<u32>),
     /// Delete the newest revision directory in the review store. No revision id.
     DeleteLastRevision,
     Reject {
@@ -236,6 +242,9 @@ pub struct ReviewViewState {
     pub focused_evidence: Option<(u32, String)>,
     /// Scroll the focused chip into view on the next frame.
     pub scroll_to_evidence: bool,
+    /// The fingerprint of the change set whose files not shown in full the person has
+    /// acknowledged (the first Approve click); the next click signs it (#782).
+    pub partial_ack: Option<String>,
     /// The dock's Context tab (#266).
     pub context: crate::context_tab::ContextTabState,
     /// The dock's Terminal tab (#293).
@@ -295,6 +304,7 @@ impl Default for ReviewViewState {
             measured_upper_bottom_h: 96.0,
             focused_evidence: None,
             scroll_to_evidence: false,
+            partial_ack: None,
             context: Default::default(),
             terminal: Default::default(),
         }
@@ -636,21 +646,20 @@ impl ReviewViewState {
 
     /// Dispatches HTTP-backed review actions onto background threads and marks `dirty` on
     /// completion so the live poller refreshes immediately.
-    pub fn dispatch_http_action(
-        &mut self,
-        action: ReviewAction,
-        tree_hash: String,
-        dirty: &Arc<AtomicBool>,
-    ) {
+    pub fn dispatch_http_action(&mut self, action: ReviewAction, dirty: &Arc<AtomicBool>) {
         let inbox = Arc::clone(&self.pending_action_results);
         match action {
-            ReviewAction::Approve { revision, note } => {
+            ReviewAction::Approve {
+                revision,
+                note,
+                shown,
+            } => {
                 self.action_in_flight = true;
-                feed::post_approve_async(revision, tree_hash, note, Arc::clone(dirty), inbox);
+                feed::post_approve_async(revision, shown, note, Arc::clone(dirty), inbox);
             }
-            ReviewAction::ForceApprove { revision } => {
+            ReviewAction::ForceApprove { revision, shown } => {
                 self.action_in_flight = true;
-                feed::post_force_approve_async(revision, Arc::clone(dirty), inbox);
+                feed::post_force_approve_async(revision, shown, Arc::clone(dirty), inbox);
             }
             ReviewAction::DeleteLastRevision => {
                 self.action_in_flight = true;
@@ -743,7 +752,8 @@ impl ReviewViewState {
             | ReviewAction::RevealFile(_)
             | ReviewAction::AttachFileToChat(_)
             | ReviewAction::AskAgent(_)
-            | ReviewAction::AttachLinesToChat { .. } => {}
+            | ReviewAction::AttachLinesToChat { .. }
+            | ReviewAction::ShowFullChangeSet(_) => {}
         }
     }
 }

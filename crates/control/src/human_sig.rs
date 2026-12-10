@@ -188,6 +188,21 @@ impl Verifier {
         self.key.as_ref().ok().map(|k| to_hex(k))
     }
 
+    /// The configured key, or the refusal every human-only request gets without one.
+    fn usable_key(&self) -> Result<[u8; 32], Refusal> {
+        match self.key {
+            Ok(k) => Ok(k),
+            Err("human_key_invalid") => Err(Refusal::unauthorized(
+                "human_key_invalid",
+                format!("{PUBKEY_ENV} is not a usable Ed25519 public key (64 hex characters, not a small-order point); human-only routes are refused until the stack restarts with the desktop app's public key"),
+            )),
+            Err(_) => Err(Refusal::unauthorized(
+                "human_key_not_configured",
+                format!("{PUBKEY_ENV} is not set; human-only routes are refused until the stack restarts with the desktop app's public key (Settings > Connection)"),
+            )),
+        }
+    }
+
     /// Accepts the request when it is signed over `method`, one of `signed_targets` (the
     /// path-and-query forms that reach this same action, e.g. through a proxy prefix), the
     /// exact `body`, a timestamp inside the window and a nonce not seen before. `header`
@@ -200,21 +215,7 @@ impl Verifier {
         header: impl Fn(&str) -> Option<String>,
         now: u64,
     ) -> Result<(), Refusal> {
-        let key = match self.key {
-            Ok(k) => k,
-            Err("human_key_invalid") => {
-                return Err(Refusal::unauthorized(
-                    "human_key_invalid",
-                    format!("{PUBKEY_ENV} is not a usable Ed25519 public key (64 hex characters, not a small-order point); human-only routes are refused until the stack restarts with the desktop app's public key"),
-                ))
-            }
-            Err(_) => {
-                return Err(Refusal::unauthorized(
-                    "human_key_not_configured",
-                    format!("{PUBKEY_ENV} is not set; human-only routes are refused until the stack restarts with the desktop app's public key (Settings > Connection)"),
-                ))
-            }
-        };
+        let key = self.usable_key()?;
         let get = |name: &str| header(name).map(|v| v.trim().to_string());
         let (Some(sig), Some(ts), Some(nonce)) =
             (get(SIG_HEADER), get(TS_HEADER), get(NONCE_HEADER))
@@ -242,12 +243,7 @@ impl Verifier {
         let sig = from_hex(&sig)
             .filter(|s| s.len() == 64 && canonical_scalar(&s[32..]))
             .ok_or_else(|| Refusal::unauthorized("human_signature_invalid", "bad signature"))?;
-        let public = UnparsedPublicKey::new(&ED25519, key);
-        let signed = signed_targets.iter().any(|target| {
-            let msg = canonical(method, target, body, ts, &nonce);
-            public.verify(msg.as_bytes(), &sig).is_ok()
-        });
-        if !signed {
+        if !signed_by(&key, method, signed_targets, body, ts, &nonce, &sig) {
             return Err(Refusal::unauthorized(
                 "human_signature_invalid",
                 "signature does not match this method, path, body and key",
@@ -405,6 +401,304 @@ impl Verifier {
         }
         Ok(())
     }
+}
+
+/// Ed25519 check of one signed request against any of `targets`. No clock, no nonce cache.
+fn signed_by(
+    key: &[u8; 32],
+    method: &str,
+    targets: &[String],
+    body: &[u8],
+    ts: u64,
+    nonce: &str,
+    sig: &[u8],
+) -> bool {
+    let public = UnparsedPublicKey::new(&ED25519, key);
+    targets.iter().any(|target| {
+        let msg = canonical(method, target, body, ts, nonce);
+        public.verify(msg.as_bytes(), sig).is_ok()
+    })
+}
+
+// ---- Signed approvals in the review store (#782) -------------------------------------
+//
+// The review store under `/review` is writable by the agent's uid, so an "approved" flag
+// there proves nothing. Instead control keeps the person's signed approve (or
+// force-approve) request verbatim with the revision, and the body the app signs names the
+// project, the revision and the approved tree's fingerprint ([`approval_tree_hash`]).
+// petard-host recomputes the fingerprint from the files it is about to commit and checks
+// the stored signature before Commit / Create PR ([`Verifier::verify_export`]). A stored
+// approval is checked without the 60 s window and the nonce cache (it is evidence of a past
+// decision, not a live request); it is bound by what it names instead.
+
+/// The app's approve route; a stored approval must be a signed `POST` to it or to
+/// [`FORCE_APPROVE_TARGET`].
+pub const APPROVE_TARGET: &str = "/api/review/approve";
+pub const FORCE_APPROVE_TARGET: &str = "/api/review/force-approve";
+/// Domain tag of the tree fingerprint, so the hash cannot be confused with another one.
+const TREE_HASH_DOMAIN: &str = "petard-approved-tree-v1";
+
+/// One path of the change set Commit exports: a file with its git mode and the SHA-256 of
+/// its bytes, or a deletion (`file: None`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ChangeEntry {
+    pub path: String,
+    pub file: Option<(String, String)>,
+}
+
+/// Fingerprint of an approved revision as Commit exports it: the base commit, then every
+/// changed path sorted bytewise with its mode and the SHA-256 of its bytes, or a deletion.
+/// Everything is length-prefixed, so no two change sets share an encoding. `Err` for a path
+/// listed twice, an unknown mode or a malformed digest.
+pub fn approval_tree_hash(base_sha: &str, entries: &[ChangeEntry]) -> Result<String, String> {
+    let mut sorted: Vec<&ChangeEntry> = entries.iter().collect();
+    sorted.sort_by(|a, b| a.path.as_bytes().cmp(b.path.as_bytes()));
+    let mut buf = format!("{TREE_HASH_DOMAIN}\nbase {}:{base_sha}\n", base_sha.len());
+    for (i, e) in sorted.iter().enumerate() {
+        if i > 0 && sorted[i - 1].path == e.path {
+            return Err(format!("{} is listed twice", e.path));
+        }
+        match &e.file {
+            Some((mode, sha)) => {
+                if !matches!(mode.as_str(), "100644" | "100755" | "120000") {
+                    return Err(format!("{} has mode {mode}", e.path));
+                }
+                if sha.len() != 64 || !sha.bytes().all(is_lower_hex) {
+                    return Err(format!("{} has a malformed digest", e.path));
+                }
+                buf.push_str(&format!("F {mode} {sha} {}:{}\n", e.path.len(), e.path));
+            }
+            None => buf.push_str(&format!("D {}:{}\n", e.path.len(), e.path)),
+        }
+    }
+    Ok(sha256_hex(buf.as_bytes()))
+}
+
+pub fn sha256_hex(bytes: &[u8]) -> String {
+    to_hex(ring::digest::digest(&ring::digest::SHA256, bytes).as_ref())
+}
+
+/// The change set in an export snapshot (`base_sha`, `files[{path, mode, content_base64}]`,
+/// `deleted[]`), hashed from the bytes themselves. A file's content must be canonical
+/// base64, so the bytes hashed here are the bytes any decoder (GitHub's included) reads.
+pub fn export_tree_hash(snapshot: &serde_json::Value) -> Result<String, Refusal> {
+    let bad = |detail: String| Refusal::new(409, "approval_unverifiable", detail);
+    let base = snapshot["base_sha"].as_str().unwrap_or("");
+    let mut entries = Vec::new();
+    for f in snapshot["files"]
+        .as_array()
+        .map(Vec::as_slice)
+        .unwrap_or(&[])
+    {
+        let path = f["path"].as_str().unwrap_or("");
+        let mode = f["mode"].as_str().unwrap_or("");
+        let bytes = f["content_base64"]
+            .as_str()
+            .and_then(decode_base64_canonical)
+            .ok_or_else(|| bad(format!("{path}: content is not canonical base64")))?;
+        entries.push(ChangeEntry {
+            path: path.to_string(),
+            file: Some((mode.to_string(), sha256_hex(&bytes))),
+        });
+    }
+    for d in snapshot["deleted"]
+        .as_array()
+        .map(Vec::as_slice)
+        .unwrap_or(&[])
+    {
+        let path = d
+            .as_str()
+            .ok_or_else(|| bad("a deleted path is not a string".into()))?;
+        entries.push(ChangeEntry {
+            path: path.to_string(),
+            file: None,
+        });
+    }
+    approval_tree_hash(base, &entries).map_err(bad)
+}
+
+/// What control keeps in the review store for one approval: the app's signed request,
+/// verbatim (method, target, exact body, signature headers).
+pub fn stored_approval(
+    method: &str,
+    target: &str,
+    body: &str,
+    header: impl Fn(&str) -> Option<String>,
+) -> serde_json::Value {
+    let h = |name: &str| header(name).map(|v| v.trim().to_string());
+    serde_json::json!({
+        "method": method,
+        "target": target,
+        "body": body,
+        "sig": h(SIG_HEADER),
+        "ts": h(TS_HEADER),
+        "nonce": h(NONCE_HEADER),
+    })
+}
+
+/// The signed approval body the desktop app sends: what the person saw and approved.
+pub fn approval_body(
+    project_id: &str,
+    revision: u32,
+    tree_sha256: &str,
+    extra: serde_json::Value,
+) -> serde_json::Value {
+    let mut body = serde_json::json!({
+        "project_id": project_id,
+        "revision": revision,
+        "tree_sha256": tree_sha256,
+    });
+    if let (Some(out), serde_json::Value::Object(more)) = (body.as_object_mut(), extra) {
+        for (k, v) in more {
+            out.entry(k).or_insert(v);
+        }
+    }
+    body
+}
+
+impl Verifier {
+    /// Checks a stored approval (see [`stored_approval`]) for Commit: a valid signature by
+    /// the configured key over a `POST` to the approve or force-approve route, whose body
+    /// names `project_id`, `revision` and `tree_sha256`. A force-approve of revision 0 (the
+    /// working tree, which control freezes as revision 1) counts for revision 1 only. No
+    /// clock or nonce check: the binding to project, revision and tree is what stops a replay.
+    pub fn verify_stored_approval(
+        &self,
+        approval: &serde_json::Value,
+        project_id: &str,
+        revision: u32,
+        tree_sha256: &str,
+    ) -> Result<(), Refusal> {
+        let key = self.usable_key()?;
+        if approval.is_null() {
+            return Err(Refusal::new(
+                409,
+                "approval_missing",
+                format!("revision {revision} has no signed approval (it was approved before approvals were signed, or the record is gone); approve it again in the app"),
+            ));
+        }
+        let invalid = |detail: &str| Refusal::new(409, "approval_invalid", detail);
+        let field = |name: &str| approval[name].as_str().map(str::trim);
+        let (Some(method), Some(target), Some(body), Some(sig), Some(ts), Some(nonce)) = (
+            field("method"),
+            field("target"),
+            approval["body"].as_str(),
+            field("sig"),
+            field("ts"),
+            field("nonce"),
+        ) else {
+            return Err(invalid("the stored approval is incomplete"));
+        };
+        let forced = match (method, target) {
+            ("POST", APPROVE_TARGET) => false,
+            ("POST", FORCE_APPROVE_TARGET) => true,
+            _ => return Err(invalid("the stored approval is not an approve request")),
+        };
+        let ts: u64 = ts
+            .parse()
+            .map_err(|_| invalid("the stored approval has a bad timestamp"))?;
+        let sig = from_hex(sig)
+            .filter(|s| s.len() == 64 && canonical_scalar(&s[32..]))
+            .ok_or_else(|| invalid("the stored approval has a bad signature"))?;
+        if !signed_by(
+            &key,
+            method,
+            &[target.to_string()],
+            body.as_bytes(),
+            ts,
+            nonce,
+            &sig,
+        ) {
+            return Err(invalid(
+                "the stored approval is not signed by the desktop app's key",
+            ));
+        }
+        let signed: serde_json::Value = serde_json::from_str(body)
+            .map_err(|_| invalid("the signed approval body is not JSON"))?;
+        let mismatch = |detail: String| Refusal::new(409, "approval_mismatch", detail);
+        if signed["project_id"].as_str() != Some(project_id) {
+            return Err(mismatch(format!(
+                "the signed approval is for project {}, not {project_id}",
+                signed["project_id"]
+            )));
+        }
+        let signed_rev = signed["revision"].as_u64();
+        let covers = signed_rev == Some(u64::from(revision))
+            || (forced && signed_rev == Some(0) && revision == 1);
+        if !covers {
+            return Err(mismatch(format!(
+                "the signed approval is for revision {}, not {revision}",
+                signed["revision"]
+            )));
+        }
+        if signed["tree_sha256"].as_str() != Some(tree_sha256) {
+            return Err(mismatch(format!(
+                "the tree to export ({tree_sha256}) is not the one the person approved ({})",
+                signed["tree_sha256"].as_str().unwrap_or("none named")
+            )));
+        }
+        Ok(())
+    }
+
+    /// Commit's gate: the export snapshot's own change set, hashed here, must be the one
+    /// the stored approval in `snapshot["approval"]` signs for this project and revision.
+    /// Returns the fingerprint.
+    pub fn verify_export(
+        &self,
+        snapshot: &serde_json::Value,
+        project_id: &str,
+        revision: u32,
+    ) -> Result<String, Refusal> {
+        let hash = export_tree_hash(snapshot)?;
+        self.verify_stored_approval(&snapshot["approval"], project_id, revision, &hash)?;
+        Ok(hash)
+    }
+}
+
+const B64: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+
+pub fn encode_base64(data: &[u8]) -> String {
+    let mut out = String::with_capacity(data.len().div_ceil(3) * 4);
+    for chunk in data.chunks(3) {
+        let n = chunk
+            .iter()
+            .enumerate()
+            .fold(0u32, |n, (i, b)| n | (u32::from(*b) << (16 - 8 * i)));
+        for i in 0..4 {
+            if i <= chunk.len() {
+                out.push(B64[((n >> (18 - 6 * i)) & 63) as usize] as char);
+            } else {
+                out.push('=');
+            }
+        }
+    }
+    out
+}
+
+/// Standard padded base64, accepted only in its one canonical encoding.
+pub fn decode_base64_canonical(text: &str) -> Option<Vec<u8>> {
+    if !text.len().is_multiple_of(4) {
+        return None;
+    }
+    let mut out = Vec::with_capacity(text.len() / 4 * 3);
+    for quad in text.as_bytes().chunks(4) {
+        let pad = quad.iter().rev().take_while(|&&c| c == b'=').count();
+        if pad > 2 {
+            return None;
+        }
+        let mut n = 0u32;
+        for (i, &c) in quad.iter().enumerate() {
+            let v = if i >= 4 - pad {
+                0
+            } else {
+                B64.iter().position(|&b| b == c)? as u32
+            };
+            n |= v << (18 - 6 * i);
+        }
+        let bytes = [(n >> 16) as u8, (n >> 8) as u8, n as u8];
+        out.extend_from_slice(&bytes[..3 - pad]);
+    }
+    (encode_base64(&out) == text).then_some(out)
 }
 
 fn is_lower_hex(b: u8) -> bool {

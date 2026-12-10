@@ -2587,12 +2587,6 @@ impl PetardApp {
             &self.review_feed,
         );
         if !review_actions.is_empty() {
-            let tree_hash = self
-                .review_feed
-                .lock()
-                .ok()
-                .and_then(|g| g.projection.as_ref().map(|p| p.tree_hash.clone()))
-                .unwrap_or_default();
             for act in review_actions {
                 match act {
                     ReviewAction::Context(context_tab::ContextAction::Compact) => {
@@ -2720,12 +2714,14 @@ impl PetardApp {
                             );
                         }
                     }
+                    ReviewAction::ShowFullChangeSet(rev) => {
+                        if let Ok(mut g) = self.review_feed.lock() {
+                            review::feed::show_full_change_set(&mut g, rev);
+                        }
+                    }
                     other => {
-                        self.review_view.dispatch_http_action(
-                            other,
-                            tree_hash.clone(),
-                            &self.review_dirty,
-                        );
+                        self.review_view
+                            .dispatch_http_action(other, &self.review_dirty);
                     }
                 }
             }
