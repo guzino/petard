@@ -23,6 +23,7 @@
 //! - `mem_regs`: memory and register reads/writes.
 //! - `fp_regs`: x87, SSE and AVX registers (FXSAVE and XSAVE regsets).
 //! - `maps_query`: `maps` filters and paging.
+//! - `dirty`: `dirty_pages`, the pages a run wrote, from soft-dirty bits.
 //! - `force_return`: popping a frame with a typed return value.
 //! - `unwind`: backtraces and frame locals.
 //! - `symbols_view`: symbol/address lookups, address classes, disassembly.
@@ -71,6 +72,7 @@ mod attach_stop;
 mod blocked;
 mod breakpoints;
 mod census;
+mod dirty;
 mod fault;
 mod file_image;
 mod force_return;
@@ -794,6 +796,8 @@ pub struct DebugSession {
     memory: Arc<MemoryView>,
     pub ir: IrGraph,
     symbols: SymbolCache,
+    /// `dirty_pages` arms by target pid (#502).
+    dirty: dirty::DirtyStore,
     /// Output of the most recent launched target, kept after it exits for `read_output`.
     last_output: Option<(i32, Arc<OutputCapture>)>,
     hit_log: HitLog,
@@ -845,6 +849,7 @@ impl DebugSession {
             memory: Arc::new(MemoryView::default()),
             ir: IrGraph::new(),
             symbols: SymbolCache::default(),
+            dirty: dirty::DirtyStore::default(),
             last_output: None,
             hit_log: HitLog::default(),
             previous_hit_log: None,
@@ -1014,6 +1019,8 @@ impl DebugSession {
     }
 
     fn forget_pid(&mut self, pid: i32, state: &str) {
+        // Its dirty_pages arm and copy go with it (#841).
+        self.dirty.forget(pid, state);
         self.guards_forget(pid);
         self.ir_set_process(pid, state, "session_clear");
         self.memory.gone(pid, state, None);
