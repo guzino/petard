@@ -31,8 +31,12 @@ use std::time::Duration;
 pub const MAX_PENDING: usize = 64 * 1024 * 1024;
 /// `write_stdin` records kept as evidence; later ones are counted.
 pub const MAX_WRITE_RECORDS: usize = 256;
-/// Largest `stdin.file` hashed for the evidence record.
-const MAX_HASHED_FILE: u64 = 1024 * 1024 * 1024;
+/// Largest `stdin.file` hashed for the evidence record (streamed through a 64 KiB
+/// buffer, so memory stays flat; the cap bounds how long `launch` hashes). Above it the
+/// record has `sha256: null` and the reason.
+pub const MAX_HASHED_FILE: u64 = 256 * 1024 * 1024;
+/// The buffer a `stdin.file` is hashed through.
+const HASH_CHUNK: usize = 64 * 1024;
 
 /// What `launch {stdin}` asked for.
 pub enum StdinSpec {
@@ -117,18 +121,38 @@ impl Prepared {
                 });
             }
             StdinSpec::File(mut file, rel) => {
-                let size = file.metadata().map(|m| m.len()).unwrap_or(0);
+                let meta = file
+                    .metadata()
+                    .with_context(|| format!("stat stdin file {rel}"))?;
+                // Another name for the same inode may be outside the project: what the
+                // target reads would then not be (only) the project's file.
+                if std::os::unix::fs::MetadataExt::nlink(&meta) > 1 {
+                    bail!(
+                        "stdin file {rel} has {} hard links: a hard-linked file may be shared \
+                         with a path outside the project, so it is refused; copy it instead",
+                        std::os::unix::fs::MetadataExt::nlink(&meta)
+                    );
+                }
+                let size = meta.len();
                 let mut ev = json!({ "mode": "file", "file": rel, "bytes": size });
                 if size <= MAX_HASHED_FILE {
-                    let mut bytes = Vec::with_capacity(size as usize);
-                    file.read_to_end(&mut bytes)
+                    let (bytes, digest) = hash_stream(&mut file, MAX_HASHED_FILE)
                         .with_context(|| format!("read stdin file {rel}"))?;
                     file.seek(SeekFrom::Start(0))
                         .with_context(|| format!("rewind stdin file {rel}"))?;
-                    ev["bytes"] = bytes.len().into();
-                    ev["sha256"] = crate::memory::ledger::sha256_hex(&bytes).into();
+                    ev["bytes"] = bytes.into();
+                    ev["sha256"] = digest.map_or(Value::Null, Value::from);
+                    if ev["sha256"].is_null() {
+                        ev["note"] = format!(
+                            "grew past {} MiB while being hashed: not hashed",
+                            MAX_HASHED_FILE >> 20
+                        )
+                        .into();
+                    }
                 } else {
-                    ev["note"] = "larger than 1 GiB: not hashed".into();
+                    ev["sha256"] = Value::Null;
+                    ev["note"] =
+                        format!("larger than {} MiB: not hashed", MAX_HASHED_FILE >> 20).into();
                 }
                 out.stdin = Some(file.into());
                 out.evidence = ev;
@@ -150,6 +174,28 @@ impl Prepared {
         }
         Ok(out)
     }
+}
+
+/// Hash `file` from its current position as a stream: (bytes read, digest), the digest
+/// `None` when more than `cap` bytes come.
+fn hash_stream(file: &mut File, cap: u64) -> std::io::Result<(u64, Option<String>)> {
+    let mut hasher = crate::memory::ledger::Sha256::new();
+    let mut buf = vec![0u8; HASH_CHUNK];
+    let mut total = 0u64;
+    loop {
+        let n = match file.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => n,
+            Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        };
+        total += n as u64;
+        if total > cap {
+            return Ok((total, None));
+        }
+        hasher.update(&buf[..n]);
+    }
+    Ok((total, Some(hasher.finalize_hex())))
 }
 
 /// In the child, after fork and before exec: make the pty slave its controlling
@@ -231,6 +277,9 @@ struct State {
     error: Option<String>,
     accepted: u64,
     delivered: u64,
+    /// `write` records (`{bytes, sha256, eof}`), the first `MAX_WRITE_RECORDS`.
+    records: Vec<Value>,
+    not_recorded: u64,
 }
 
 struct Inner {
@@ -245,7 +294,16 @@ impl Inner {
 }
 
 /// The write side of a target's stdin (text, pipe or pty master), with its writer thread.
+/// The target slot owns it: dropping it closes the write end.
 pub struct InputHandle {
+    w: StdinWriter,
+}
+
+/// A writer onto an [`InputHandle`] that does not own it (#495): `write_stdin` while a
+/// `continue` runs goes through one kept outside the session lock. Once the handle is
+/// dropped, its writes fail with "stdin is closed".
+#[derive(Clone)]
+pub struct StdinWriter {
     mode: &'static str,
     inner: Arc<Inner>,
 }
@@ -272,10 +330,50 @@ impl InputHandle {
             .name(format!("target-stdin-{mode}"))
             .spawn(move || writer(&thread_inner))
             .context("stdin writer thread")?;
-        Ok(Self { mode, inner })
+        Ok(Self {
+            w: StdinWriter { mode, inner },
+        })
     }
 
     /// `text`, `pipe` or `pty`.
+    pub fn mode(&self) -> &'static str {
+        self.w.mode
+    }
+
+    /// A writer that does not keep the input open.
+    pub fn writer(&self) -> StdinWriter {
+        self.w.clone()
+    }
+
+    /// See [`StdinWriter::write`].
+    pub fn write(&self, data: &[u8], eof: bool) -> Result<Value> {
+        self.w.write(data, eof)
+    }
+
+    /// The `write` records so far and how many more were not recorded.
+    pub fn records(&self) -> (Vec<Value>, u64) {
+        let st = self.w.inner.lock();
+        (st.records.clone(), st.not_recorded)
+    }
+
+    /// `{mode, accepted, delivered, pending, closed, error?}`.
+    pub fn status(&self) -> Value {
+        let st = self.w.inner.lock();
+        let mut out = json!({
+            "mode": self.w.mode,
+            "accepted": st.accepted,
+            "delivered": st.delivered,
+            "pending": st.pending.len(),
+            "closed": st.fd.is_none(),
+        });
+        if let Some(e) = &st.error {
+            out["error"] = e.clone().into();
+        }
+        out
+    }
+}
+
+impl StdinWriter {
     pub fn mode(&self) -> &'static str {
         self.mode
     }
@@ -302,11 +400,19 @@ impl InputHandle {
                 st.pending.len()
             );
         }
-        st.accepted += data.len() as u64;
         let mut written = 0usize;
         if st.pending.is_empty() {
             written = write_some(&mut st, &data);
+            // The reader went away (EPIPE on this very write): nothing is queued.
+            if let Some(why) = &st.error {
+                let why = why.clone();
+                st.accepted += written as u64;
+                drop(st);
+                self.inner.wake.notify_all();
+                bail!("stdin is closed: {why}");
+            }
         }
+        st.accepted += data.len() as u64;
         st.pending.extend(&data[written..]);
         if eof && !pty_eof {
             st.eof = true;
@@ -314,41 +420,37 @@ impl InputHandle {
                 st.fd = None;
             }
         }
+        // The record is the evidence: a length and a digest, never the bytes.
+        let record = json!({
+            "bytes": data.len() - usize::from(pty_eof),
+            "sha256": crate::memory::ledger::sha256_hex(&data[..data.len() - usize::from(pty_eof)]),
+            "eof": eof,
+        });
+        if st.records.len() < MAX_WRITE_RECORDS {
+            st.records.push(record.clone());
+        } else {
+            st.not_recorded += 1;
+        }
         let out = json!({
             "written": written,
             "pending": st.pending.len(),
             "closed": st.fd.is_none(),
+            "record": record,
         });
         drop(st);
         self.inner.wake.notify_all();
         Ok(out)
     }
-
-    /// `{mode, accepted, delivered, pending, closed, error?}`.
-    pub fn status(&self) -> Value {
-        let st = self.inner.lock();
-        let mut out = json!({
-            "mode": self.mode,
-            "accepted": st.accepted,
-            "delivered": st.delivered,
-            "pending": st.pending.len(),
-            "closed": st.fd.is_none(),
-        });
-        if let Some(e) = &st.error {
-            out["error"] = e.clone().into();
-        }
-        out
-    }
 }
 
 impl Drop for InputHandle {
     fn drop(&mut self) {
-        let mut st = self.inner.lock();
+        let mut st = self.w.inner.lock();
         st.dropped = true;
         st.fd = None;
         st.pending.clear();
         drop(st);
-        self.inner.wake.notify_all();
+        self.w.inner.wake.notify_all();
     }
 }
 
@@ -460,6 +562,48 @@ mod tests {
     }
 
     // Dropping the handle closes the write end: a reader sees end of file.
+    // #495: a write after the reader closed its end fails and leaves nothing pending.
+    #[test]
+    fn write_after_the_reader_closed_is_refused_with_nothing_pending() {
+        // SAFETY: ignoring SIGPIPE, as petard-control does, so the write sees EPIPE.
+        unsafe { libc::signal(libc::SIGPIPE, libc::SIG_IGN) };
+        let (read, write) = pipe().unwrap();
+        let handle = InputHandle::new("pipe", write).unwrap();
+        drop(read);
+        let err = handle.write(b"x", false).unwrap_err().to_string();
+        assert!(err.contains("EPIPE"), "{err}");
+        let st = handle.status();
+        assert_eq!(st["pending"], 0, "{st}");
+        assert_eq!(st["closed"], true, "{st}");
+        assert!(handle.write(b"y", false).is_err());
+        assert_eq!(handle.status()["pending"], 0);
+    }
+
+    // #495: a stdin file is hashed as a stream; a hard-linked one is refused.
+    #[test]
+    fn stdin_file_is_hashed_streaming_and_hard_links_are_refused() {
+        let dir = std::env::temp_dir().join(format!("petard-stdin-file-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("in.bin");
+        let data: Vec<u8> = (0..200_000u32).map(|i| (i % 251) as u8).collect();
+        std::fs::write(&path, &data).unwrap();
+        let prepared =
+            Prepared::new(StdinSpec::File(File::open(&path).unwrap(), "in.bin".into())).unwrap();
+        assert_eq!(prepared.evidence["bytes"], 200_000);
+        assert_eq!(
+            prepared.evidence["sha256"],
+            crate::memory::ledger::sha256_hex(&data)
+        );
+        std::fs::hard_link(&path, dir.join("other.bin")).unwrap();
+        let err = Prepared::new(StdinSpec::File(File::open(&path).unwrap(), "in.bin".into()))
+            .err()
+            .expect("hard link refused")
+            .to_string();
+        assert!(err.contains("2 hard links"), "{err}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn drop_closes_the_write_end() {
         let (read, write) = pipe().unwrap();

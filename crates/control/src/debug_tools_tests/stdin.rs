@@ -292,3 +292,196 @@ async fn launch_stdin_text_file_pipe_and_pty() {
     assert_eq!(stop["stop_reason"]["signal"], "SIGINT", "{stop}");
     tool(&state, "reset", json!({})).await;
 }
+
+/// This process's peak RSS (`VmHWM`) in KiB.
+fn vm_hwm_kib() -> u64 {
+    std::fs::read_to_string("/proc/self/status")
+        .ok()
+        .and_then(|st| {
+            st.lines()
+                .find(|l| l.starts_with("VmHWM:"))
+                .and_then(|l| l.split_whitespace().nth(1)?.parse().ok())
+        })
+        .unwrap_or(0)
+}
+
+// #495: a large stdin file is hashed as a stream: launching it does not raise peak
+// memory by anything like its size (it used to read it whole, then copy it to hash).
+// Above the 256 MiB cap it is not hashed at all.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn large_stdin_file_is_hashed_without_holding_it() {
+    let _serial = crate::tracer::TEST_SERIAL.lock().await;
+    let (state, root) = pthread_state("debug-495-bigfile", "stdin_fx", STDIN_FIXTURE).await;
+    let size: u64 = 96 << 20;
+    std::fs::File::create(root.join("big.bin"))
+        .unwrap()
+        .set_len(size)
+        .unwrap();
+    // Reset the peak to now (clear_refs 5), so the launch's own peak is measured.
+    let _ = std::fs::write("/proc/self/clear_refs", "5");
+    let before = vm_hwm_kib();
+    let launched = tool(
+        &state,
+        "launch",
+        json!({ "binary": "stdin_fx", "args": ["count"], "stdin": { "file": "big.bin" } }),
+    )
+    .await;
+    let grew = vm_hwm_kib().saturating_sub(before);
+    assert_eq!(launched["stdin"]["bytes"], size, "{launched}");
+    assert_eq!(
+        launched["stdin"]["sha256"].as_str().map(str::len),
+        Some(64),
+        "{launched}"
+    );
+    assert!(
+        grew < 40 * 1024,
+        "peak RSS grew by {grew} KiB hashing a {} MiB file",
+        size >> 20
+    );
+    run_to_end(&state).await;
+    assert!(stdout_of(&output(&state).await).contains(&format!("count={size}")));
+
+    // Above the cap: no hash, a note, and the target still reads all of it.
+    let huge: u64 = 300 << 20;
+    std::fs::File::create(root.join("huge.bin"))
+        .unwrap()
+        .set_len(huge)
+        .unwrap();
+    let launched = tool(
+        &state,
+        "launch",
+        json!({ "binary": "stdin_fx", "args": ["count"], "stdin": { "file": "huge.bin" } }),
+    )
+    .await;
+    assert!(launched["stdin"]["sha256"].is_null(), "{launched}");
+    assert!(
+        text(&launched["stdin"]["note"]).contains("larger than 256 MiB"),
+        "{launched}"
+    );
+    run_to_end(&state).await;
+    assert!(stdout_of(&output(&state).await).contains(&format!("count={huge}")));
+}
+
+// #495: what write_stdin writes never reaches op events, the timeline or the recent
+// snapshot (review summaries read them): only its length.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn write_stdin_data_stays_out_of_events() {
+    let _serial = crate::tracer::TEST_SERIAL.lock().await;
+    let (state, _root) = pthread_state("debug-495-events", "stdin_fx", STDIN_FIXTURE).await;
+    tool(
+        &state,
+        "launch",
+        json!({ "binary": "stdin_fx", "args": ["lines"], "stdin": "pipe" }),
+    )
+    .await;
+    let marker = "PETARD-SECRET-MARKER-5c1e";
+    tool(
+        &state,
+        "write_stdin",
+        json!({ "data": format!("{marker}\n"), "eof": true }),
+    )
+    .await;
+    let hexed = hex::encode(marker);
+    tool(
+        &state,
+        "launch",
+        json!({ "binary": "stdin_fx", "args": ["lines"], "stdin": "pipe" }),
+    )
+    .await;
+    tool(&state, "write_stdin", json!({ "data": hexed, "hex": true })).await;
+    let app = state.lock().await;
+    let events = serde_json::to_string(&app.events.recent_events()).unwrap();
+    let snapshot = app.events.recent_snapshot().to_string();
+    for (what, s) in [("recent_events", &events), ("recent_snapshot", &snapshot)] {
+        assert!(!s.contains(marker), "{what} holds the data: {s}");
+        assert!(!s.contains(&hexed[..16]), "{what} holds the hex data: {s}");
+    }
+    assert!(events.contains("bytes=26 eof"), "{events}");
+    assert!(events.contains("bytes=25 hex"), "{events}");
+}
+
+/// The MCP server context over `state`, as `McpCtx::new` builds it.
+async fn mcp_ctx(state: &Arc<Mutex<AppState>>) -> crate::mcp::McpCtx {
+    let app = state.lock().await;
+    crate::mcp::McpCtx {
+        state: Arc::clone(state),
+        gate: app.session.interrupt_gate(),
+        events: app.events.clone(),
+        debugger_lease: Arc::clone(&app.debugger_lease),
+    }
+}
+
+// #495: a continue without a timeout on a target blocked in read(0): write_stdin from
+// another connection is not refused as target_running, feeds the target at once, and
+// the continue returns at the breakpoint after the read.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn write_stdin_feeds_a_target_while_continue_runs() {
+    use crate::mcp::test_client::{serve, Client};
+    use std::time::{Duration, Instant};
+    let _serial = crate::tracer::TEST_SERIAL.lock().await;
+    let (state, _root) = pthread_state("debug-495-running", "stdin_fx", STDIN_FIXTURE).await;
+    let ctx = mcp_ctx(&state).await;
+    let gate = Arc::clone(&ctx.gate);
+    let addr = serve(&ctx).await;
+    let within = Duration::from_secs(20);
+    let mut first = Client::connect(addr).await;
+    let args = json!({ "binary": "stdin_fx", "args": ["lines"], "stdin": "pipe" });
+    let pid = first.tool("launch", args, within).await["pid"]
+        .as_i64()
+        .expect("pid") as i32;
+    let bp = first
+        .tool("set_breakpoint", json!({ "addr": "got_line" }), within)
+        .await;
+    let cont = tokio::spawn(async move {
+        // No timeout_ms: the default bound (30 s) is far above the test's wait.
+        let stop = first
+            .tool("continue", json!({}), Duration::from_secs(40))
+            .await;
+        (first, stop)
+    });
+    let t = Instant::now();
+    while gate.running_pid() != Some(pid) {
+        assert!(
+            t.elapsed() < Duration::from_secs(5),
+            "continue never started"
+        );
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    // The target is in read(0) now.
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(
+        gate.running_pid(),
+        Some(pid),
+        "nothing to read: still running"
+    );
+    let mut second = Client::connect(addr).await;
+    let t = Instant::now();
+    let w = second
+        .tool(
+            "write_stdin",
+            json!({ "data": "fed\n" }),
+            Duration::from_secs(5),
+        )
+        .await;
+    assert!(
+        t.elapsed() < Duration::from_secs(2),
+        "write_stdin waited for the continue"
+    );
+    assert_eq!(w["while_running"], true, "{w}");
+    assert_eq!(w["written"], 4, "{w}");
+    assert_eq!(w["record"]["bytes"], 4, "{w}");
+    let (mut first, stop) = tokio::time::timeout(Duration::from_secs(20), cont)
+        .await
+        .expect("continue returned after the write")
+        .unwrap();
+    assert_eq!(stop["stop_reason"]["breakpoint_id"], bp["id"], "{stop}");
+    let out = first
+        .tool("read_output", json!({ "max_bytes": 4096 }), within)
+        .await;
+    assert_eq!(out["stdin"]["accepted"], 4, "{out}");
+    assert_eq!(out["stdin"]["delivered"], 4, "{out}");
+    // The write made during the continue is in the evidence like the others.
+    let prop = stdin_prop(&state, &json!(pid)).await;
+    assert_eq!(prop["writes"].as_array().map(Vec::len), Some(1), "{prop}");
+    first.tool("reset", json!({}), within).await;
+}

@@ -372,6 +372,20 @@ struct TargetSlot {
 }
 
 impl TargetSlot {
+    /// The `stdin` evidence record with `write_stdin`'s writes so far (#495), those made
+    /// while a continue ran included: the input handle keeps them.
+    pub(super) fn stdin_evidence(&self) -> Option<Value> {
+        let mut ev = self.stdin.clone()?;
+        if let (Some(input), true) = (&self.input, ev.get("writes").is_some()) {
+            let (writes, not_recorded) = input.records();
+            ev["writes"] = Value::Array(writes);
+            if not_recorded > 0 {
+                ev["writes_not_recorded"] = serde_json::json!(not_recorded);
+            }
+        }
+        Some(ev)
+    }
+
     /// True while a live thread waits on a vfork child that shares the memory.
     fn int3_lifted(&self) -> bool {
         self.vforking.iter().any(|&t| self.tasks.contains(t))
@@ -556,6 +570,9 @@ struct GateInner {
     /// set and cleared by [`ContinueExecuting`]. Not `running`: a timeout whose SIGSTOP
     /// went unanswered returns with the gate still armed, and the next call collects it.
     executing: Option<(i32, Instant)>,
+    /// The executing `continue`'s target stdin (pipe or pty), for `write_stdin` meanwhile
+    /// (#495): a writer onto the slot's handle, reachable without the session lock.
+    executing_stdin: Option<crate::target_input::StdinWriter>,
     pending: u32,
     stale: HashMap<i32, u32>,
 }
@@ -568,7 +585,9 @@ pub(crate) struct ContinueExecuting {
 
 impl Drop for ContinueExecuting {
     fn drop(&mut self) {
-        self.gate.lock().executing = None;
+        let mut g = self.gate.lock();
+        g.executing = None;
+        g.executing_stdin = None;
     }
 }
 
@@ -629,9 +648,23 @@ impl InterruptGate {
         self.lock().executing.map(|(pid, t)| (pid, t.elapsed()))
     }
 
+    /// The executing `continue`'s pid and its target's pipe or pty stdin writer (#495):
+    /// `write_stdin` goes straight to it while the continue holds the session.
+    pub fn running_stdin(&self) -> Option<(i32, Option<crate::target_input::StdinWriter>)> {
+        let g = self.lock();
+        g.executing.map(|(pid, _)| (pid, g.executing_stdin.clone()))
+    }
+
     /// Mark a `continue` on `pid` as executing until the guard drops, on every path out.
-    pub(crate) fn continue_executing(gate: &Arc<Self>, pid: i32) -> ContinueExecuting {
-        gate.lock().executing = Some((pid, Instant::now()));
+    pub(crate) fn continue_executing(
+        gate: &Arc<Self>,
+        pid: i32,
+        stdin: Option<crate::target_input::StdinWriter>,
+    ) -> ContinueExecuting {
+        let mut g = gate.lock();
+        g.executing = Some((pid, Instant::now()));
+        g.executing_stdin = stdin;
+        drop(g);
         ContinueExecuting {
             gate: Arc::clone(gate),
         }

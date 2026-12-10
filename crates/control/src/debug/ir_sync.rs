@@ -84,7 +84,7 @@ impl DebugSession {
                     t.forced_returns.clone(),
                     t.signal_events.clone(),
                     t.faults.clone(),
-                    t.stdin.clone(),
+                    t.stdin_evidence(),
                 )
             })
             .unwrap_or_default();

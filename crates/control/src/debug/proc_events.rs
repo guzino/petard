@@ -74,25 +74,10 @@ impl DebugSession {
                 }
             );
         };
+        // The handle keeps the record (`{bytes, sha256, eof}`), also for writes made
+        // while a continue runs (`write_stdin_running`); `stdin_evidence` reads them.
         let mut out = input.write(data, eof)?;
-        let record = serde_json::json!({
-            "bytes": data.len(),
-            "sha256": crate::memory::ledger::sha256_hex(data),
-            "eof": eof,
-        });
-        if let Some(ev) = slot.stdin.as_mut() {
-            let writes = ev["writes"].as_array().map_or(0, Vec::len);
-            if writes < crate::target_input::MAX_WRITE_RECORDS {
-                if let Some(list) = ev["writes"].as_array_mut() {
-                    list.push(record.clone());
-                }
-            } else {
-                let dropped = ev["writes_not_recorded"].as_u64().unwrap_or(0);
-                ev["writes_not_recorded"] = serde_json::json!(dropped + 1);
-            }
-        }
         out["mode"] = serde_json::json!(mode);
-        out["record"] = record;
         self.sync_ir_process("stopped");
         Ok(out)
     }
