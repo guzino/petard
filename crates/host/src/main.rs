@@ -15,6 +15,7 @@ mod fast_lane;
 mod github;
 mod github_auth;
 mod github_pr;
+mod host_ops;
 #[cfg(test)]
 mod human_routes_tests;
 // Shared with petard-control and petard-ui so all three build the same signed string (#778).

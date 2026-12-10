@@ -394,59 +394,12 @@ async fn handle_conn(
         .await?;
         return Ok(());
     }
-    // Host-local tools (workspace_*) emit op events without going through control MCP.
+    // Host-local tools (workspace_*, exec_*, external MCP tools, ...) emit op events
+    // without going through control MCP (`crate::host_op`, #855).
     if path == "/events/host_op" && method_of(&req) == "POST" {
         let body_bytes = body_of(&raw);
         let payload: Value = serde_json::from_slice(&body_bytes).unwrap_or(Value::Null);
-        let tool = payload
-            .get("tool")
-            .and_then(|v| v.as_str())
-            .unwrap_or("host_op")
-            .to_string();
-        let args_summary = payload
-            .get("args_summary")
-            .and_then(|v| v.as_str())
-            .unwrap_or("-")
-            .to_string();
-        let ok = payload.get("ok").and_then(|v| v.as_bool()).unwrap_or(true);
-        let error = payload
-            .get("error")
-            .and_then(|v| v.as_str())
-            .map(str::to_string);
-        let duration_ms = payload
-            .get("duration_ms")
-            .and_then(|v| v.as_u64())
-            .unwrap_or(0);
-        let agent_id = payload
-            .get("agent_id")
-            .and_then(|v| v.as_str())
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(str::to_string);
-        let op_id = bus.next_op_id();
-        let t0 = crate::events::now_ms();
-        bus.emit_started(crate::events::OpStarted {
-            op_id: op_id.clone(),
-            tool: tool.clone(),
-            args_summary,
-            target_pid: None,
-            press: None,
-            agent_id: agent_id.clone(),
-            t0_unix_ms: t0,
-        });
-        bus.emit_ended(crate::events::OpEnded {
-            op_id,
-            tool,
-            status: if ok { "done".into() } else { "error".into() },
-            duration_ms,
-            press: None,
-            stop_reason: None,
-            error,
-            target_pid: None,
-            links: Vec::new(),
-            agent_id,
-            t1_unix_ms: t0.saturating_add(duration_ms),
-        });
+        crate::host_op::handle(&bus, &payload);
         write_http(
             &mut stream,
             200,

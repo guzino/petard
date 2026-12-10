@@ -16,6 +16,7 @@ mod disasm;
 mod eval;
 mod events;
 mod git_base;
+mod host_op;
 mod host_routes;
 #[cfg(test)]
 mod human_routes_tests;
@@ -26,6 +27,7 @@ mod ir;
 mod launch_env;
 mod mcp;
 mod memory;
+mod op_focus;
 mod project;
 mod review;
 mod sandbox_env;

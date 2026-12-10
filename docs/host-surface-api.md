@@ -85,7 +85,7 @@ The desktop app and agents should prefer **surface** proxies (`/api/host/*`, `/a
 | GET/POST | `/api/project` | `/project` | Create / get project |
 | GET/POST | `/api/chat` | `/chat` | Chat history / send |
 | GET | `/events/recent` | — | Live op event bus snapshot (Debugger Console seed when WS is down) |
-| POST | `/events/host_op` | — | Host-local tool op (`workspace_*`, `exec_build`, `run_binary`); `{tool, args_summary, ok, error?, duration_ms?}` |
+| POST | `/events/host_op` | — | Op the host runs itself (`workspace_*`, `exec_build`, `facts_read`, external MCP tools, orchestration); phased `{phase: "started"\|"ended", host_op_id, tool, args_summary, agent_id, focus?, ok?, error?, duration_ms?}` or the one-shot `{tool, args_summary, ok, error?, duration_ms?, agent_id?}`. See [Op events](#op-events-op_started-op_ended) |
 | POST | `/events/agent_state` | — | Host-only (token guard): relay the host run state and optional `run_gate` audit record to `/ws` |
 | POST | `/api/debug/interrupt` | — | Host-only (token guard): SIGSTOP a target running under `continue`, without the session lock |
 | POST | `/api/debug/reset` | — | Host-only (token guard): interrupt, then kill and reap every target |
@@ -653,6 +653,30 @@ There is no export route. An approved revision leaves Petard only through the ho
 | `projection_updated` | `{ "type": "projection_updated", "revision": 3, "status": "proposed", "etag": "…", "stats": { … } }` |
 | `review_decided` | `{ "type": "review_decided", "revision": 3, "decision": "approve|reject", "note": "…" }` |
 | `constraint_changed` | `{ "type": "constraint_changed", "count": 2, "hash": "…" }` |
+
+### Op events (`op_started`, `op_ended`)
+
+Every tool call shows as `op_started` when it begins and `op_ended` (same `op_id`) when it ends, on `/ws` and in the recent ring. Fields: `op_id`, `tool`, `args_summary`, `target_pid`, `t0_unix_ms` / `t1_unix_ms`, and on the end `status`, `duration_ms`, `stop_reason`, `error`, `links`. Since #855 they also carry:
+
+- **`agent_id`**: the agent that called, the coordinator's session id or a worker's id (for example `w-debugger-1`). Control MCP calls take it from `_meta.agent_id`; host ops from the host's own record of which agent called, never from tool arguments. Absent for a human action (a build started from the app) and for an external MCP client without `_meta`.
+- **`focus`** (optional, omitted when empty): where the op acts, so a follower needs no `args_summary` parsing. Only addresses, ids, lengths and workspace-relative paths, never data, values or expressions.
+
+| `focus` field | On | From |
+|---------------|----|------|
+| `addr`, `addr_hex`, `len` | `op_started` and `op_ended` of `read_memory`, `write_memory`, `telescope` (`len` = `words` × 8), `who_points_to`, `pin_memory`, `heap_chunk`, `addr_info` | The arguments when they are a number or a `0x`/decimal string; the end adds the address a symbol or expression resolved to |
+| `pc`, `pc_hex`, `tid` | `op_ended` of a call that stopped the target | `stop_reason.pc`, `stop_reason.tid` |
+| `breakpoint_id` | `op_ended` of `set_breakpoint`, and of a stop at a breakpoint | The result's `id`, `stop_reason.breakpoint_id` |
+| `fault_addr`, `fault_addr_hex` | `op_ended` of a fault stop | `stop_reason.fault.addr` (else `siginfo.addr`) |
+| `ir_node_id` | `op_ended` of an op that made or updated a node: the breakpoint's node, the thread node of `select_thread`, a result's `node_id` | The IR graph |
+| `pin_id` | `unpin_memory`, `memory_diff` | The arguments |
+| `revision` | `op_ended` of `project` | `review.revision` |
+| `path` | Host ops of `workspace_*` | The `path` argument, workspace-relative (`./a/../b` becomes `b`); an absolute path or one leaving the project gives none |
+| `facts_id` | Host ops of `facts_read` | The `id` argument |
+| `worker_id` | Host ops of `spawn_agent` (the new worker), `wait_agents` (the first waited on), `cancel_agent`, `handoff_debugger_lease` (the agent handed to) | The result or the arguments |
+
+**Host ops** (`POST /events/host_op`, host to control): the host posts `phase: "started"` with a `host_op_id` (unique per host process), `tool`, `args_summary`, `agent_id` and `focus` before the tool runs, so a long build shows while it runs. Control emits `op_started` at once. The `phase: "ended"` post (`ok`, `error`, `duration_ms`, `focus`) emits `op_ended` with the started op's `op_id`, `tool` and `agent_id`. Control keeps at most 256 started host ops waiting for their end. An end whose start it never saw, and the one-shot form (no `phase`, posted after the tool finished, as older hosts and human-started builds do), emit both events back to back. A host `focus` keeps only the fields above (`path`, `facts_id`, `worker_id`, `ir_node_id`, `revision`, `addr`, `len`, `pid`, `tid`), each bounded; a `path` outside the project is dropped.
+
+External MCP tools (`mcp__<server>__<tool>`) post host ops too. Their `args_summary` is `key=value` pairs of the scalar arguments, redacted with the facts redaction (`[redacted]` for a secret-looking key, a token or JWT, a bearer header, a URL with credentials or a connection string with a password), each value cut at 48 characters and the whole at 200. Arrays and objects show only their size. They carry no `focus`.
 
 ### As built in control (Wave 1)
 
