@@ -10,6 +10,7 @@
 //! - `attach`: `attach`: descendants, exited leaders, vforking workers and queued signals.
 //! - `breakpoints`: Software breakpoint placement and several breakpoints at one site.
 //! - `census`: `thread_census`: lock owners, wait-for cycles and what each thread waits on.
+//! - `cond_atoms`: The `tid`, `thread_name` and `caller()` condition atoms.
 //! - `detach`: `detach`: held signals, late threads, watchpoints and the user's SIGSTOP.
 //! - `exec_churn`: Threads Petard was never told about: exec under thread creation.
 //! - `exec_vfork`: Breakpoints across vfork children and exec.
@@ -31,6 +32,7 @@
 //! - `step_onto`: Hardware and software breakpoints at one address, and steps landing on them.
 //! - `symbols`: Symbols, demangling, reverse lookups, perf maps and disassembly.
 //! - `syscall_stops`: Breakpoints at syscalls, syscall-entry state and real-time signals.
+//! - `thread_scope`: Breakpoints and watchpoints scoped to threads (`threads`).
 //! - `threads`: Breakpoints and steps in worker threads, thread listing and held traps.
 //! - `timeouts`: Continue timeouts, hung targets and writes refused at the exit stop.
 //! - `trigger`: `continue {trigger}`: a command run once the target is resumed.
@@ -52,6 +54,7 @@ mod blocked;
 mod breakpoints;
 mod census;
 mod clone_process;
+mod cond_atoms;
 mod detach;
 mod exec_churn;
 mod exec_vfork;
@@ -66,6 +69,7 @@ mod helpers;
 mod hit_log;
 mod launch;
 mod maps;
+mod memory_profile;
 mod memory_view;
 mod proc_events;
 mod signals;
@@ -75,6 +79,7 @@ mod step_onto;
 mod step_pc;
 mod symbols;
 mod syscall_stops;
+mod thread_scope;
 mod threads;
 mod timeouts;
 mod trigger;

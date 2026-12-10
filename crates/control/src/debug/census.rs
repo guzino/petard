@@ -52,7 +52,10 @@ impl Primitive {
 /// The primitive one frame's symbol names, if any.
 fn primitive_of_symbol(symbol: &str) -> Option<Primitive> {
     let s = symbol.trim_start_matches('_').to_ascii_lowercase();
-    if s.contains("pthread_mutex_") && s.contains("lock") {
+    // An unlock wakes waiters (FUTEX_WAKE, FUTEX_UNLOCK_PI): it waits on nothing.
+    if s.contains("unlock") {
+        None
+    } else if s.contains("pthread_mutex_") && s.contains("lock") {
         Some(Primitive::Mutex)
     } else if s.contains("pthread_cond_") && s.contains("wait") {
         Some(Primitive::Condvar)
@@ -71,6 +74,12 @@ fn primitive_of_symbol(symbol: &str) -> Option<Primitive> {
     } else {
         None
     }
+}
+
+/// A futex op that blocks the caller: `FUTEX_WAIT*` (`WAIT_BITSET`, `WAIT_REQUEUE_PI`)
+/// and `FUTEX_LOCK_PI*`. A wake, requeue or unlock waits on nothing.
+fn is_futex_wait(op_name: &str) -> bool {
+    op_name.starts_with("FUTEX_WAIT") || op_name.starts_with("FUTEX_LOCK_PI")
 }
 
 /// The primitive the innermost `frames` frames name. `__lll_lock_wait` is the lock
@@ -249,6 +258,9 @@ impl DebugSession {
             e["blocked_in"] = serde_json::json!(name);
             if let Some(uaddr) = sc["futex"]["uaddr"].as_u64() {
                 let op = sc["futex"]["op_name"].as_str().unwrap_or_default();
+                // Only a wait names a primitive and an owner: a thread in FUTEX_WAKE (an
+                // unlock) is not a waiter.
+                let waits = is_futex_wait(op);
                 let class = self.classify_with(uaddr, &regions, &resolver).ok();
                 let object = match &class {
                     Some(c) if c.class == "module" => {
@@ -270,6 +282,7 @@ impl DebugSession {
                 };
                 let owner = owner_word.map(|w| w as i32).filter(|w| *w > 0);
                 let kind = match named {
+                    _ if !waits => None,
                     Some(k) => Some(k),
                     None if joined.is_some() => Some(Primitive::Join),
                     None if pi || owner.is_some_and(|o| all.contains(&o)) => Some(Primitive::Mutex),
@@ -314,6 +327,12 @@ impl DebugSession {
                     }
                     None => {
                         e["on"] = serde_json::json!(format!("futex {object} (0x{uaddr:x})"));
+                        if !waits {
+                            e["futex_op"] = serde_json::json!(op);
+                            e["note"] = serde_json::json!(
+                                "not a futex wait (a wake or unlock): it waits on nothing and owns no edge"
+                            );
+                        }
                         None
                     }
                 };
@@ -464,5 +483,50 @@ mod tests {
             None,
             "past frames"
         );
+    }
+
+    // An unlock waking waiters is not a mutex wait, by its frames or by its futex op.
+    #[test]
+    fn unlocks_and_wakes_are_not_waits() {
+        for unlock in [
+            "pthread_mutex_unlock",
+            "___pthread_mutex_unlock",
+            "__pthread_mutex_unlock_usercnt",
+            "__pthread_mutex_unlock_full",
+            "pthread_rwlock_unlock",
+            "__lll_unlock_wake",
+        ] {
+            assert_eq!(primitive_of_symbol(unlock), None, "{unlock}");
+        }
+        let syms = |names: &[&str]| -> Vec<Option<String>> {
+            names.iter().map(|n| Some(n.to_string())).collect()
+        };
+        assert_eq!(
+            primitive_of_frames(
+                &syms(&["__lll_unlock_wake", "___pthread_mutex_unlock", "w"]),
+                4
+            ),
+            None
+        );
+        for wait in [
+            "FUTEX_WAIT",
+            "FUTEX_WAIT_PRIVATE",
+            "FUTEX_WAIT_BITSET_PRIVATE|FUTEX_CLOCK_REALTIME",
+            "FUTEX_WAIT_REQUEUE_PI_PRIVATE",
+            "FUTEX_LOCK_PI",
+            "FUTEX_LOCK_PI2_PRIVATE",
+        ] {
+            assert!(is_futex_wait(wait), "{wait}");
+        }
+        for other in [
+            "FUTEX_WAKE_PRIVATE",
+            "FUTEX_WAKE_OP_PRIVATE",
+            "FUTEX_UNLOCK_PI_PRIVATE",
+            "FUTEX_TRYLOCK_PI",
+            "FUTEX_CMP_REQUEUE_PRIVATE",
+            "",
+        ] {
+            assert!(!is_futex_wait(other), "{other}");
+        }
     }
 }

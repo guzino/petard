@@ -54,7 +54,7 @@ impl DebugSession {
     }
 
     /// Upsert the IR process node for `pid`, keeping what `launch` recorded on it
-    /// (`env_defaults`, `aslr_disabled`), the exiting stop's `final_state` and the
+    /// (`env_defaults`, `aslr_disabled`, `memory_profile`), the exiting stop's `final_state` and the
     /// `forced_returns`, `signal_events` and `faults` events and the `signal_policy` changes, so
     /// the evidence survives later state changes.
     pub(super) fn ir_set_process(&mut self, pid: i32, state: &str, source: &str) -> String {
@@ -63,6 +63,7 @@ impl DebugSession {
             args,
             env_defaults,
             aslr_disabled,
+            memory_profile,
             final_state,
             forced_returns,
             signal_events,
@@ -77,6 +78,7 @@ impl DebugSession {
                     t.args.clone(),
                     t.env_defaults.clone(),
                     t.aslr_disabled,
+                    t.memory_profile.clone(),
                     t.final_state.clone(),
                     t.forced_returns.clone(),
                     t.signal_events.clone(),
@@ -101,6 +103,9 @@ impl DebugSession {
             if let Some(disabled) = aslr_disabled {
                 node.props
                     .insert("aslr_disabled".into(), serde_json::json!(disabled));
+            }
+            if let Some(profile) = memory_profile {
+                node.props.insert("memory_profile".into(), profile);
             }
             if let Some(final_state) = final_state {
                 node.props.insert("final_state".into(), final_state);
@@ -136,6 +141,7 @@ impl DebugSession {
             .unwrap_or_default();
         self.ir
             .sync_breakpoints(bps.into_iter(), process_id.as_deref());
+        self.ir_scope_props();
         if let Ok(slot) = self.active_slot() {
             let shadow = self.breakpoint_shadow();
             self.memory.set_breakpoints(slot.pid.as_raw(), shadow);

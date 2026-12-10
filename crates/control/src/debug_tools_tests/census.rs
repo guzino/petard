@@ -187,5 +187,17 @@ async fn thread_census_finds_abba_cycle_and_names_waits() {
         .await
         .expect_err("unknown tid");
     assert!(format!("{err:#}").contains("999999999"), "{err:#}");
+    // frames: a non-integer or negative value is refused, a large one clamped.
+    for bad in [json!(-1), json!("x"), json!(2.5)] {
+        let err = call_tool("thread_census", json!({ "frames": bad }), &state)
+            .await
+            .expect_err("bad frames");
+        assert!(
+            format!("{err:#}").contains("frames must be"),
+            "{bad}: {err:#}"
+        );
+    }
+    let wide = tool(&state, "thread_census", json!({ "frames": 1000 })).await;
+    assert_eq!(wide["cycles"], json!([cycle]), "{wide}");
     tool(&state, "reset", json!({})).await;
 }

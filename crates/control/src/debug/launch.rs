@@ -65,7 +65,9 @@ fn detect_leaks_flag(options: &str) -> Option<bool> {
 impl DebugSession {
     /// Launch `binary` under ptrace in `cwd` (the project root when the caller has one).
     /// A relative `binary` resolves against `cwd`; stdout/stderr are captured. With
-    /// `aslr` false the target runs with `ADDR_NO_RANDOMIZE` (gdb's default).
+    /// `aslr` false the target runs with `ADDR_NO_RANDOMIZE` (gdb's default). Tests
+    /// launch directly; the `launch` tool goes through `launch_profiled`.
+    #[cfg(test)]
     pub fn launch(
         &mut self,
         binary: &str,
@@ -75,6 +77,30 @@ impl DebugSession {
         aslr: bool,
         stop_at_exit: StopAtExit,
     ) -> Result<serde_json::Value> {
+        let profile = MemoryProfile::default();
+        self.launch_profiled(binary, args, env, cwd, aslr, stop_at_exit, profile)
+    }
+
+    /// `launch` under `profile` (#506): its variables are merged with `env` (the
+    /// caller's values win), and it is echoed as `profile` and kept on the IR process
+    /// node. `deterministic` keeps ASLR off, so it refuses `aslr`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn launch_profiled(
+        &mut self,
+        binary: &str,
+        args: &[String],
+        env: &HashMap<String, String>,
+        cwd: Option<&Path>,
+        aslr: bool,
+        stop_at_exit: StopAtExit,
+        profile: MemoryProfile,
+    ) -> Result<serde_json::Value> {
+        if profile.deterministic && aslr {
+            bail!(
+                "memory_profile \"deterministic\" keeps ASLR off: it cannot be combined \
+                 with aslr: true"
+            );
+        }
         // Phase 3: allow multiple live targets; new launch becomes active.
         self.sweep_dead_targets();
         let resolved = match cwd {
@@ -91,6 +117,8 @@ impl DebugSession {
         }
         let binary = resolved.to_string_lossy().into_owned();
         let (env_defaults, warnings) = sanitizer_env_defaults(env, |k| std::env::var(k).ok());
+        let debug_lib = memory_profile::malloc_debug_lib();
+        let profile_env = profile.env(env, |k| std::env::var(k).ok(), debug_lib.as_deref());
 
         // Use Command::pre_exec (runs in the child after fork) so we never
         // call fork() directly from the multithreaded tokio runtime.
@@ -100,6 +128,7 @@ impl DebugSession {
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .envs(env.iter().map(|(k, v)| (k.as_str(), v.as_str())))
+            .envs(profile_env.iter().map(|(k, v)| (k.as_str(), v.as_str())))
             .envs(env_defaults.iter().map(|(k, v)| (k.as_str(), v.as_str())));
         if let Some(dir) = cwd {
             cmd.current_dir(dir);
@@ -150,6 +179,23 @@ impl DebugSession {
         let persona = launch_env::read_personality(raw);
         let aslr_fields = launch_env::aslr_report(aslr, persona, persona_pipe.failure());
         let aslr_disabled = aslr_fields.get("aslr_disabled").and_then(Value::as_bool);
+        // `deterministic` was asked for explicitly: a target with ASLR on is not that
+        // profile, so it is killed and the launch fails rather than warn.
+        if profile.deterministic && aslr_disabled != Some(true) {
+            let why = aslr_fields
+                .get("aslr_error")
+                .and_then(Value::as_str)
+                .unwrap_or("ASLR could not be turned off")
+                .to_string();
+            let _ = signals::kill(child, Signal::SIGKILL);
+            reap_killed(child);
+            self.forget_pid(raw, "launch_failed");
+            bail!(
+                "memory_profile \"deterministic\" needs ASLR off, but it could not be turned \
+                 off for this target, so the launch was abandoned (target killed): {why}"
+            );
+        }
+        let profile_report = profile.report(&profile_env, aslr_disabled.unwrap_or(!aslr));
         self.symbols.forget_process(raw);
         self.proc_events.remove(&raw);
         let mut tasks = Tasks::new(raw);
@@ -173,6 +219,7 @@ impl DebugSession {
                 final_state: None,
                 process_exit_claimed: false,
                 aslr_disabled,
+                memory_profile: Some(profile_report.clone()),
                 forced_returns: Vec::new(),
                 signal_events: Vec::new(),
                 faults: Vec::new(),
@@ -198,6 +245,7 @@ impl DebugSession {
             "stop_at_exit": stop_at_exit.name(),
             "auxv_random": self.auxv_random(child),
             "env_digest": launch_env::env_digest(raw),
+            "profile": profile_report,
         });
         let mut warnings = warnings;
         if let Some(err) = aslr_fields.get("aslr_error").and_then(Value::as_str) {
