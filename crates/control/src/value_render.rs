@@ -85,6 +85,7 @@ pub fn render(
         cuts: BTreeSet::new(),
         bytes_read: 0,
         path: Vec::new(),
+        holes: Vec::new(),
     };
     let size = g.size(ty);
     let bytes = match size {
@@ -125,6 +126,9 @@ struct Renderer<'g> {
     bytes_read: usize,
     /// Objects being rendered, outermost first: a pointer back to one is a cycle.
     path: Vec<(u64, TyId)>,
+    /// Unreadable `[start, end)` ranges inside objects read page by page: the values
+    /// there read `<unreadable>`, the rest of the object as usual.
+    holes: Vec<(u64, u64)>,
 }
 
 impl Renderer<'_> {
@@ -143,9 +147,42 @@ impl Renderer<'_> {
         if n == 0 {
             return Some(Vec::new());
         }
-        let bytes = self.t.read(addr, n)?;
-        self.bytes_read += n;
+        if let Some(bytes) = self.t.read(addr, n) {
+            self.bytes_read += n;
+            return Some(bytes);
+        }
+        // An object across an unmapped page (a struct at the end of a mapping): its
+        // readable pages are read, and the rest marked as holes.
+        let mut bytes = vec![0u8; n];
+        let mut any = false;
+        let holes_before = self.holes.len();
+        let mut at = 0usize;
+        while at < n {
+            let addr_at = addr.wrapping_add(at as u64);
+            let step = ((4096 - addr_at % 4096) as usize).min(n - at);
+            match self.t.read(addr_at, step) {
+                Some(b) if b.len() == step => {
+                    bytes[at..at + step].copy_from_slice(&b);
+                    self.bytes_read += step;
+                    any = true;
+                }
+                _ => self
+                    .holes
+                    .push((addr_at, addr_at.wrapping_add(step as u64))),
+            }
+            at += step;
+        }
+        if !any {
+            self.holes.truncate(holes_before);
+            return None;
+        }
         Some(bytes)
+    }
+
+    /// Whether any of `[addr, addr + len)` is in an unreadable hole.
+    fn in_hole(&self, addr: u64, len: u64) -> bool {
+        let end = addr.saturating_add(len.max(1));
+        self.holes.iter().any(|&(s, e)| addr < e && s < end)
     }
 
     /// The value of `ty` at `addr` from `bytes` (its first bytes; fewer than its size
@@ -163,14 +200,22 @@ impl Renderer<'_> {
             self.g.tys[id],
             Ty::Base { .. } | Ty::Enum { .. } | Ty::Pointer { .. }
         );
+        // Records and arrays read their readable members; anything else in a hole is
+        // unreadable as a whole.
+        let char_array = matches!(&self.g.tys[id], Ty::Array { elem, .. } if self.g.is_char(*elem));
+        let whole = scalar || char_array;
+        if whole && !self.holes.is_empty() && self.in_hole(addr, size as u64) {
+            self.out.push_str("<unreadable>");
+            return;
+        }
         if scalar && bytes.len() < size {
             self.out.push_str("<max_bytes>");
             self.cuts.insert("max_bytes");
             return;
         }
         match &self.g.tys[id] {
-            Ty::Base { size, enc, .. } => {
-                let s = base_text(&bytes[..*size as usize], *enc);
+            Ty::Base { size, enc, name } => {
+                let s = base_text(&bytes[..*size as usize], *enc, name);
                 self.out.push_str(&s);
             }
             Ty::Enum {
@@ -254,11 +299,21 @@ impl Renderer<'_> {
             let name = f.name.clone().unwrap_or_else(|| "<anon>".into());
             if f.base {
                 self.out.push_str(&format!("<{name}> = "));
+                // A base class subobject is part of the record: it takes no level.
+                if let Some(off) = f.offset.filter(|o| (*o as usize) < bytes.len()) {
+                    let off = off as usize;
+                    let rest = &bytes[off.min(bytes.len())..];
+                    self.value(f.ty, addr + off as u64, rest, depth + 1);
+                    continue;
+                }
             } else {
                 self.out.push_str(&format!("{name} = "));
             }
             if let Some(bits) = f.bit_size {
                 match f.bit_offset {
+                    Some(at) if self.in_hole(addr + at / 8, bits.div_ceil(8)) => {
+                        self.out.push_str("<unreadable>")
+                    }
                     Some(at) => self.bitfield(f.ty, bytes, at, bits),
                     None => self.out.push_str("<bitfield at an unknown position>"),
                 }
@@ -372,6 +427,7 @@ impl Renderer<'_> {
         let mut s = Vec::new();
         let mut at = p;
         let mut ended = false;
+        let mut unmapped = false;
         while s.len() < self.b.max_string {
             let want = STRING_STEP.min(self.b.max_string - s.len());
             // Never across a page end: the next page may be unmapped.
@@ -382,6 +438,7 @@ impl Renderer<'_> {
                     self.out.push_str("<unreadable>");
                     return;
                 }
+                unmapped = true;
                 break;
             };
             if chunk.is_empty() {
@@ -400,7 +457,11 @@ impl Renderer<'_> {
         self.out.push('"');
         self.out.push_str(&escape(&s, b'"'));
         self.out.push('"');
-        if !ended {
+        if unmapped {
+            // No NUL before unmapped memory: not a cut of the budget's.
+            self.out
+                .push_str(&format!(" <unreadable after {} bytes>", s.len()));
+        } else if !ended {
             self.out.push_str("...");
             self.cuts.insert("string");
         }
@@ -548,7 +609,9 @@ fn escape(bytes: &[u8], quote: u8) -> String {
     s
 }
 
-fn base_text(b: &[u8], enc: Enc) -> String {
+/// A base type's value as gdb prints it; `name` tells an x87 `long double` from a
+/// `_Float128` of the same size.
+fn base_text(b: &[u8], enc: Enc, name: &str) -> String {
     let raw = le(b);
     let n = b.len() as u64;
     match enc {
@@ -558,10 +621,19 @@ fn base_text(b: &[u8], enc: Enc) -> String {
             v => v.to_string(),
         },
         Enc::Float => match n {
-            4 => format!("{}", f32::from_bits(raw as u32)),
-            8 => format!("{}", f64::from_bits(raw)),
-            _ => format!("<{}-byte float>", n),
+            4 => float_text(
+                f64::from(f32::from_bits(raw as u32)),
+                9,
+                u64::from(raw as u32 & 0x7f_ffff),
+            ),
+            8 => float_text(f64::from_bits(raw), 17, raw & 0xf_ffff_ffff_ffff),
+            10 | 12 | 16 if name.contains("long double") => x87_text(b),
+            _ => format!("<{}-byte float 0x{}>", n, hex_be(b)),
         },
+        Enc::Signed if n == 16 => i128::from_le_bytes(b.try_into().unwrap_or([0; 16])).to_string(),
+        Enc::Unsigned if n == 16 => {
+            u128::from_le_bytes(b.try_into().unwrap_or([0; 16])).to_string()
+        }
         Enc::SChar | Enc::UChar if n == 1 => {
             let v = if enc == Enc::SChar {
                 i64::from(raw as u8 as i8)
@@ -587,8 +659,104 @@ fn base_text(b: &[u8], enc: Enc) -> String {
     }
 }
 
+/// A float as gdb's `%g` prints it with `digits` significant digits (17 for `double`, 9
+/// for `float`: enough to read back the same value): fixed notation for exponents from
+/// -4 to `digits - 1`, else scientific with at least two exponent digits, trailing zeros
+/// dropped; `inf`, `-inf`, and `nan(0x<mantissa>)` as gdb names them.
+fn float_text(v: f64, digits: usize, mantissa: u64) -> String {
+    let sign = if v.is_sign_negative() { "-" } else { "" };
+    if v.is_nan() {
+        return format!("{sign}nan(0x{mantissa:x})");
+    }
+    if v.is_infinite() {
+        return format!("{sign}inf");
+    }
+    if v == 0.0 {
+        return format!("{sign}0");
+    }
+    // The decimal exponent after rounding to `digits` significant digits.
+    let sci = format!("{:.*e}", digits - 1, v);
+    let (mant, exp) = sci.split_once('e').unwrap_or((&sci, "0"));
+    let exp: i32 = exp.parse().unwrap_or(0);
+    let trim = |s: &str| -> String {
+        if s.contains('.') {
+            s.trim_end_matches('0').trim_end_matches('.').to_string()
+        } else {
+            s.to_string()
+        }
+    };
+    if exp < -4 || exp >= digits as i32 {
+        let esign = if exp < 0 { '-' } else { '+' };
+        format!("{}e{esign}{:02}", trim(mant), exp.unsigned_abs())
+    } else {
+        let decimals = (digits as i32 - 1 - exp).max(0) as usize;
+        trim(&format!("{v:.decimals$}"))
+    }
+}
+
+/// An x87 80-bit extended `long double` (its first 10 bytes): exact when it fits a
+/// `double` (as gdb's 18 digits then read), else approximately, marked as such with its
+/// bytes.
+fn x87_text(b: &[u8]) -> String {
+    if b.len() < 10 {
+        return format!("<{}-byte long double>", b.len());
+    }
+    let mantissa = le(&b[..8]);
+    let se = u16::from_le_bytes([b[8], b[9]]);
+    let negative = se & 0x8000 != 0;
+    let exp = i32::from(se & 0x7fff);
+    let sign = if negative { "-" } else { "" };
+    if exp == 0x7fff {
+        return match mantissa << 1 {
+            0 => format!("{sign}inf"),
+            _ => format!("{sign}nan(0x{mantissa:x})"),
+        };
+    }
+    if mantissa == 0 {
+        return format!("{sign}0");
+    }
+    // value = mantissa * 2^(exp - 16383 - 63)
+    let unbiased = exp - 16383;
+    let exact = mantissa.trailing_zeros() >= 11 && (-1022..=1023).contains(&unbiased);
+    let v = (mantissa as f64) * 2f64.powi(unbiased - 63);
+    let v = if negative { -v } else { v };
+    if exact && v.is_finite() {
+        float_text(v, 18, 0)
+    } else {
+        format!(
+            "~{} <long double 0x{}>",
+            float_text(v, 17, 0),
+            hex_be(&b[..10])
+        )
+    }
+}
+
 fn hex_be(b: &[u8]) -> String {
     b.iter().rev().map(|x| format!("{x:02x}")).collect()
+}
+
+/// The value `raw` (as a register holds it) of `ty` when that is an enum: its
+/// enumerator's name or flag set, as [`render`] shows it.
+pub fn enum_value_text(g: &TypeGraph, ty: TyId, raw: u64) -> Option<String> {
+    let Ty::Enum {
+        size,
+        signed,
+        values,
+        ..
+    } = &g.tys[g.strip(ty)?]
+    else {
+        return None;
+    };
+    let raw = match *size {
+        1..=7 => raw & ((1u64 << (8 * size)) - 1),
+        _ => raw,
+    };
+    let v = if *signed {
+        sext(raw, *size)
+    } else {
+        raw as i64
+    };
+    Some(enum_text(v, values))
 }
 
 /// An enumerator's name; a flag enum's set bits as `(A | B)`, with `unknown: 0x..` for
@@ -615,12 +783,10 @@ fn enum_text(v: i64, values: &[(String, i64)]) -> String {
                 rest &= !*x;
             }
         }
-        if !names.is_empty() {
-            if rest != 0 {
-                names.push(format!("unknown: 0x{rest:x}"));
-            }
-            return format!("({})", names.join(" | "));
+        if rest != 0 {
+            names.push(format!("unknown: 0x{rest:x}"));
         }
+        return format!("({})", names.join(" | "));
     }
     v.to_string()
 }
@@ -756,7 +922,9 @@ mod tests {
         assert_eq!(enum_text(3, &flags), "(F_A | F_B)");
         assert_eq!(enum_text(9 | 16, &flags), "(F_A | F_C | unknown: 0x10)");
         assert_eq!(enum_text(0, &flags), "0");
-        assert_eq!(enum_text(4, &flags), "4");
+        // Only bits no enumerator names: still a flag set, as gdb prints it.
+        assert_eq!(enum_text(4, &flags), "(unknown: 0x4)");
+        assert_eq!(enum_text(0x40, &flags), "(unknown: 0x40)");
     }
 
     #[test]
@@ -890,5 +1058,221 @@ mod tests {
         let r = render(&g, 5, 0x10_0000, &tiny, &m);
         assert!(r.text.ends_with("... <max_output>"), "{}", r.text);
         assert!(r.truncated_by.contains(&"max_output"));
+    }
+
+    #[test]
+    fn floats_read_as_gdb_g_with_round_trip_digits() {
+        let d = |v: f64| float_text(v, 17, v.to_bits() & 0xf_ffff_ffff_ffff);
+        let f = |v: f32| base_text(&v.to_bits().to_le_bytes(), Enc::Float, "float");
+        // Expected strings are C's printf("%.17g") / printf("%.9g"), as gdb prints them.
+        assert_eq!(d(1e300), "1.0000000000000001e+300");
+        assert_eq!(d(1e-300), "1e-300");
+        assert_eq!(
+            d(5e-324),
+            "4.9406564584124654e-324",
+            "the smallest denormal"
+        );
+        assert_eq!(d(0.1), "0.10000000000000001");
+        assert_eq!(d(1.5), "1.5");
+        assert_eq!(d(100.0), "100");
+        assert_eq!(d(1e16), "10000000000000000");
+        assert_eq!(d(1e17), "1e+17");
+        assert_eq!(d(0.0001), "0.0001");
+        assert_eq!(d(1e-5), "1.0000000000000001e-05");
+        assert_eq!(d(-0.0), "-0");
+        assert_eq!(d(f64::INFINITY), "inf");
+        assert_eq!(d(f64::NEG_INFINITY), "-inf");
+        assert_eq!(d(f64::NAN), "nan(0x8000000000000)");
+        assert_eq!(f(0.1), "0.100000001");
+        assert_eq!(f(3.4e38), "3.39999995e+38");
+        assert_eq!(f(1e-45), "1.40129846e-45");
+        assert_eq!(f(16_777_216.0), "16777216");
+        assert_eq!(f(1e9), "1e+09");
+        assert_eq!(f(-f32::NAN), "-nan(0x400000)");
+        assert_eq!(f(f32::INFINITY), "inf");
+    }
+
+    #[test]
+    fn long_double_int128_and_odd_floats() {
+        let x87 = |mantissa: u64, se: u16| {
+            let mut b = mantissa.to_le_bytes().to_vec();
+            b.extend_from_slice(&se.to_le_bytes());
+            b.extend_from_slice(&[0; 6]);
+            base_text(&b, Enc::Float, "long double")
+        };
+        // 1.5 = 1.1b * 2^0: integer bit and the next one set.
+        assert_eq!(x87(0xc000_0000_0000_0000, 0x3fff), "1.5");
+        assert_eq!(x87(0xc000_0000_0000_0000, 0xbfff), "-1.5");
+        assert_eq!(x87(0x8000_0000_0000_0000, 0x3fff + 10), "1024");
+        assert_eq!(x87(0, 0), "0");
+        assert_eq!(x87(0x8000_0000_0000_0000, 0x7fff), "inf");
+        assert_eq!(
+            x87(0xc000_0000_0000_0000, 0xffff),
+            "-nan(0xc000000000000000)"
+        );
+        // More precision than a double holds: approximate, and says so with its bytes.
+        let t = x87(0x8000_0000_0000_0001, 0x3fff);
+        assert!(
+            t.starts_with("~1 <long double 0x3fff8000000000000001>"),
+            "{t}"
+        );
+        // __int128 in decimal, signed and unsigned.
+        let i = i128::MIN.to_le_bytes();
+        assert_eq!(
+            base_text(&i, Enc::Signed, "__int128"),
+            "-170141183460469231731687303715884105728"
+        );
+        let u = u128::MAX.to_le_bytes();
+        assert_eq!(
+            base_text(&u, Enc::Unsigned, "unsigned __int128"),
+            "340282366920938463463374607431768211455"
+        );
+        // _Float128 is not decoded: its bytes are shown, not a wrong number.
+        assert_eq!(
+            base_text(&[0; 16], Enc::Float, "_Float128"),
+            "<16-byte float 0x00000000000000000000000000000000>"
+        );
+    }
+
+    #[test]
+    fn a_struct_across_an_unmapped_page_keeps_its_readable_fields() {
+        // struct { int a; int b; char s[8]; struct inner { int x; } in; long z; } at the
+        // end of a page: a, b and s readable, in and z on the unmapped next page.
+        let g = graph(vec![
+            Ty::Record {
+                name: "struct edge".into(),
+                union: false,
+                size: Some(24),
+                fields: vec![
+                    field("a", 0, 1),
+                    field("b", 4, 1),
+                    field("s", 8, 2),
+                    field("in", 16, 4),
+                    field("z", 20, 1),
+                ],
+                declaration: false,
+                expanded: true,
+            },
+            base("int", 4, Enc::Signed),
+            Ty::Array {
+                name: "char[8]".into(),
+                elem: 3,
+                count: Some(8),
+            },
+            base("char", 1, Enc::SChar),
+            Ty::Record {
+                name: "struct inner".into(),
+                union: false,
+                size: Some(4),
+                fields: vec![field("x", 0, 1)],
+                declaration: false,
+                expanded: true,
+            },
+        ]);
+        let mut m = Mem::new();
+        let at = 0x2000 - 16;
+        m.put(at, &1i32.to_le_bytes());
+        m.put(at + 4, &2i32.to_le_bytes());
+        m.put(at + 8, b"abc\0\0\0\0\0");
+        let r = render(&g, 0, at, &Budget::DEFAULT, &m);
+        assert_eq!(
+            r.text,
+            r#"{a = 1, b = 2, s = "abc\000\000\000\000", in = {x = <unreadable>}, z = <unreadable>}"#
+        );
+        assert!(!r.unreadable);
+        assert_eq!(r.bytes_read, 16);
+        // Nothing readable at all is still unreadable as a whole.
+        let r = render(&g, 0, 0x9000, &Budget::DEFAULT, &m);
+        assert_eq!(r.text, "<unreadable at 0x9000>");
+        assert!(r.unreadable);
+    }
+
+    #[test]
+    fn a_string_into_unmapped_memory_says_where_it_stopped() {
+        let g = graph(vec![
+            Ty::Pointer {
+                name: "char *".into(),
+                target: Some(1),
+            },
+            base("char", 1, Enc::SChar),
+        ]);
+        let mut m = Mem::new();
+        // Five characters and no NUL before the page ends.
+        m.put(0x1000, &0x2ffbu64.to_le_bytes());
+        m.put(0x2ffb, b"hello");
+        let r = render(&g, 0, 0x1000, &Budget::DEFAULT, &m);
+        assert_eq!(r.text, r#"0x2ffb "hello" <unreadable after 5 bytes>"#);
+        assert!(r.truncated_by.is_empty(), "{:?}", r.truncated_by);
+        // The string budget is still the string budget.
+        m.put(0x3000 - 64, &[b'x'; 64]);
+        m.put(0x1100, &(0x3000u64 - 64).to_le_bytes());
+        let short = Budget {
+            max_string: 4,
+            ..Budget::DEFAULT
+        };
+        let r = render(&g, 0, 0x1100, &short, &m);
+        assert_eq!(r.text, r#"0x2fc0 "xxxx"..."#);
+        assert_eq!(r.truncated_by, vec!["string"]);
+    }
+
+    #[test]
+    fn base_classes_do_not_use_up_the_depth() {
+        // struct leaf : mid { int l; }; struct mid : base { int m; }; struct base { int b; }
+        let rec = |name: &str, size: u64, fields: Vec<Field>| Ty::Record {
+            name: name.into(),
+            union: false,
+            size: Some(size),
+            fields,
+            declaration: false,
+            expanded: true,
+        };
+        let based = |name: &str, ty: TyId| Field {
+            base: true,
+            ..field(name, 0, ty)
+        };
+        let g = graph(vec![
+            rec("leaf", 12, vec![based("mid", 1), field("l", 8, 3)]),
+            rec("mid", 8, vec![based("base", 2), field("m", 4, 3)]),
+            rec("base", 4, vec![field("b", 0, 3)]),
+            base("int", 4, Enc::Signed),
+        ]);
+        let mut m = Mem::new();
+        for (i, v) in [1i32, 2, 3].iter().enumerate() {
+            m.put(0x1000 + 4 * i as u64, &v.to_le_bytes());
+        }
+        let one = Budget {
+            depth: 1,
+            ..Budget::DEFAULT
+        };
+        let r = render(&g, 0, 0x1000, &one, &m);
+        assert_eq!(r.text, "{<mid> = {<base> = {b = 1}, m = 2}, l = 3}");
+        assert!(r.truncated_by.is_empty(), "{:?}", r.truncated_by);
+    }
+
+    #[test]
+    fn an_enum_held_in_a_register_reads_by_name() {
+        let vals = |v: &[(&str, i64)]| v.iter().map(|(n, x)| (n.to_string(), *x)).collect();
+        let g = graph(vec![
+            Ty::Enum {
+                name: "enum color".into(),
+                size: 4,
+                signed: false,
+                values: vals(&[("RED", 0), ("BLUE", 2)]),
+            },
+            Ty::Enum {
+                name: "enum delta".into(),
+                size: 1,
+                signed: true,
+                values: vals(&[("DOWN", -1), ("UP", 1)]),
+            },
+            base("int", 4, Enc::Signed),
+        ]);
+        // The register's upper bits are not the enum's.
+        assert_eq!(
+            enum_value_text(&g, 0, 0xdead_0000_0000_0002).as_deref(),
+            Some("BLUE")
+        );
+        assert_eq!(enum_value_text(&g, 1, 0xff).as_deref(), Some("DOWN"));
+        assert_eq!(enum_value_text(&g, 2, 5), None);
     }
 }

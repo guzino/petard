@@ -178,8 +178,25 @@ impl DebugSession {
         let (path, rel, bias) = resolver
             .module_of(lookup)
             .ok_or_else(|| anyhow!("pc 0x{pc:x} is outside every mapped ELF file"))?;
-        let scope = match crate::symbols::frame_variables(&path, rel) {
-            Ok(scope) => scope,
+        // The scope, and the types of the variables shown beyond a scalar (#445):
+        // aggregates, strings and enums, from one read of the DWARF.
+        let found = crate::symbols::dwarf_types::frame_variables_with_graphs(
+            &path,
+            rel,
+            crate::value_render::Budget::COMPACT.depth,
+            |scope| {
+                let wanted =
+                    NameFilter::new(names, scope.vars.iter().map(|v| v.name.as_str()), false);
+                scope
+                    .vars
+                    .iter()
+                    .filter(|v| wanted.keeps(&v.name))
+                    .filter_map(|v| v.type_die)
+                    .collect()
+            },
+        );
+        let (scope, graphs) = match found {
+            Ok(found) => found,
             // A frame in a library without DWARF (libc's start code): name it, list nothing.
             Err(e) => {
                 let loc = resolver.locate_frame(pc, frame);
@@ -238,19 +255,6 @@ impl DebugSession {
         };
         let wanted = NameFilter::new(names, scope.vars.iter().map(|v| v.name.as_str()), false);
         let total = scope.vars.len();
-        // Type graphs for values shown beyond a scalar (#445): aggregates, strings, enums.
-        let dies: Vec<_> = scope
-            .vars
-            .iter()
-            .filter(|v| wanted.keeps(&v.name))
-            .filter_map(|v| v.type_die)
-            .collect();
-        let graphs = crate::symbols::dwarf_types::graphs_at(
-            &path,
-            &dies,
-            crate::value_render::Budget::COMPACT.depth,
-        )
-        .unwrap_or_default();
         let vars: Vec<Value> = scope
             .vars
             .iter()
@@ -327,7 +331,18 @@ impl DebugSession {
                     }
                     _ => None,
                 };
-                let shown = rendered.as_ref().map(|r| r.text.clone()).or(shown);
+                // An enum held in a register (or a constant) by its name too.
+                let named = match (addr, raw, v.type_die.and_then(|d| graphs.get(&d))) {
+                    (None, Some(r), Some(g)) if note.is_none() => {
+                        crate::value_render::enum_value_text(g, g.root, r)
+                    }
+                    _ => None,
+                };
+                let shown = rendered
+                    .as_ref()
+                    .map(|r| r.text.clone())
+                    .or(named)
+                    .or(shown);
                 let role = if v.is_param { "param" } else { "local" };
                 if detail {
                     serde_json::json!({

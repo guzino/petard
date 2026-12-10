@@ -8,8 +8,9 @@
 //! `print_value` renders values over it (`crate::value_render`).
 
 use super::{
-    array_counts, data_bit_offset, describe_type, die_name, in_types, member_location, resolve_ref,
-    signature_target, unit_at, with_dwarf, Reader,
+    array_counts, base_type_key, data_bit_offset, describe_type, die_name, head_hash, in_types,
+    last_component, member_location, outside_arguments, qualified_name, resolve_ref,
+    signature_target, unit_at, with_dwarf, NamedTypeAt, OpenDwarf, Reader,
 };
 use anyhow::{anyhow, Result};
 use gimli::{Reader as _, Section as _};
@@ -208,12 +209,25 @@ impl TypeGraph {
         })
     }
 
-    /// `T[n]` over `elem`, added to the graph.
+    /// `T[n]` over `elem`, added to the graph. An array of arrays is named as C spells
+    /// it, the new (outer) bound first: `int[2][3]` is two `int[3]`.
     fn array_of(&mut self, elem: TyId, count: Option<u64>) -> TyId {
         let n = count.map(|c| c.to_string()).unwrap_or_default();
-        let name = format!("{}[{n}]", self.name(elem));
+        let name = array_name(self.name(elem), &n);
         self.push(Ty::Array { name, elem, count })
     }
+}
+
+/// `elem` with the bound `[n]` before its own trailing bounds (`int[3]` -> `int[n][3]`).
+fn array_name(elem: &str, n: &str) -> String {
+    let mut base = elem.trim_end();
+    while base.ends_with(']') {
+        match base.rfind('[') {
+            Some(open) => base = base[..open].trim_end(),
+            None => break,
+        }
+    }
+    format!("{base}[{n}]{}", &elem.trim_end()[base.len()..])
 }
 
 struct Builder<'d, 'a> {
@@ -447,10 +461,19 @@ impl<'d, 'a> Builder<'d, 'a> {
             {
                 continue;
             }
-            let Some(ty) = self.type_of(unit, &e, chain) else {
+            let base = e.tag() == gimli::DW_TAG_inheritance;
+            // A base class subobject is part of this record, not nested in it: it is
+            // built (and rendered) at the record's own level, so `std::vector`'s
+            // `_Vector_base` chain does not use up the depth.
+            let level = self.level;
+            if base {
+                self.level = self.level.saturating_sub(1);
+            }
+            let ty = self.type_of(unit, &e, chain);
+            self.level = level;
+            let Some(ty) = ty else {
                 continue;
             };
-            let base = e.tag() == gimli::DW_TAG_inheritance;
             let name = if base {
                 Some(self.g.name(ty).to_string())
             } else {
@@ -613,111 +636,312 @@ fn tag_matches(want: Option<&str>, tag: gimli::DwTag) -> bool {
     }
 }
 
-/// The type `spelling` names in the DWARF of `path`, as a graph with records expanded
-/// `depth` levels deep. A name defined with different sizes in several units is refused
-/// as ambiguous.
-pub fn graph_for_name(path: &str, spelling: &str, depth: usize) -> Result<TypeGraph> {
-    let sp = parse_spelling(spelling)?;
-    regular_file(path)?;
-    with_dwarf(path, |dwarf| {
-        let mut found: Option<(gimli::UnitHeader<Reader<'_>>, gimli::UnitOffset)> = None;
-        let mut sizes: Vec<Option<u64>> = Vec::new();
-        let mut headers = dwarf.units();
-        while let Some(h) = headers.next()? {
-            let unit = dwarf.unit(h)?;
-            let mut entries = unit.entries();
-            while let Some(e) = entries.next_dfs()? {
-                if !tag_matches(sp.tag, e.tag()) || e.attr_value(gimli::DW_AT_declaration).is_some()
-                {
-                    continue;
-                }
-                if die_name(dwarf, &unit, e).as_deref() != Some(sp.name.as_str()) {
-                    continue;
-                }
-                let size = e.attr_value(gimli::DW_AT_byte_size).and_then(|v| v.udata_value());
-                if !sizes.contains(&size) {
-                    sizes.push(size);
-                }
-                if found.is_none() {
-                    found = Some((h, e.offset()));
-                }
-            }
-        }
-        let Some((h, off)) = found else {
-            return Ok(None);
-        };
-        // Typedefs carry no size of their own: only differing sized definitions count.
-        let sized: Vec<u64> = sizes.iter().flatten().copied().collect();
-        if sized.len() > 1 {
-            return Ok(Some(Err(anyhow!(
-                "type `{spelling}` has {} definitions of different sizes ({}) in the DWARF of {path}",
-                sized.len(),
-                sized
-                    .iter()
-                    .map(|s| s.to_string())
-                    .collect::<Vec<_>>()
-                    .join(", ")
-            ))));
-        }
-        let unit = dwarf.unit(h)?;
-        let mut b = Builder::new(dwarf, depth);
-        let mut root = b.build(&unit, off, 0);
-        for _ in 0..sp.pointers {
-            root = b.g.pointer_to(root);
-        }
-        for d in sp.dims.iter().rev() {
-            root = b.g.array_of(root, *d);
-        }
-        b.g.root = root;
-        Ok(Some(Ok(b.g)))
-    })?
-    .ok_or_else(|| anyhow!("no type `{spelling}` in the DWARF of {path} (built with -g?)"))?
+/// One type DIE a spelled name may mean: where it is, its scoped name and byte size.
+struct Candidate {
+    in_types: bool,
+    unit: usize,
+    die: gimli::UnitOffset,
+    scoped: String,
+    size: Option<u64>,
 }
 
-/// The type of the global or static variable `name` in the DWARF of `path`, records
-/// expanded `depth` levels deep.
+/// Spaces dropped, for comparing names as gcc and clang space them (`a<int, 2>`).
+fn compact(s: &str) -> String {
+    s.chars().filter(|c| !c.is_whitespace()).collect()
+}
+
+/// Whether a DIE named `own` (scoped `scoped`) is the one `want` names: a scoped request
+/// (`ns::Derived`) by its scoped name, any other by its own; base types by
+/// [`base_type_key`].
+fn name_answers(want: &str, base: bool, own: &str, scoped: &str) -> bool {
+    if base {
+        return base_type_key(own) == base_type_key(want);
+    }
+    if outside_arguments(want).contains("::") {
+        compact(scoped) == compact(want)
+    } else {
+        compact(own) == compact(want)
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Lookups on this thread that walked every DIE, so a test can tell an indexed one.
+    static FULL_WALKS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+fn note_full_walk() {
+    #[cfg(test)]
+    FULL_WALKS.with(|n| n.set(n.get() + 1));
+}
+
+/// The type DIEs `sp` may mean: through the file's cached [`TypeNameIndex`] when the
+/// bytes read have a known identity (#445: a lookup then touches only the DIEs of that
+/// name), else by walking every unit.
+fn candidates(dwarf: &gimli::Dwarf<Reader<'_>>, sp: &Spelling) -> Result<Vec<Candidate>> {
+    let want = sp.name.trim_start_matches("::");
+    let index = OpenDwarf::type_names(dwarf).filter(|i| i.complete);
+    let Some(index) = index else {
+        note_full_walk();
+        return candidates_walked(dwarf, sp, want);
+    };
+    let head = head_hash(last_component(want));
+    let mut places: Vec<NamedTypeAt> = Vec::new();
+    if matches!(sp.tag, None | Some("struct" | "class" | "union")) {
+        places.extend_from_slice(index.named(last_component(want)));
+    }
+    if matches!(sp.tag, None | Some("enum")) {
+        places.extend(index.enums.get(&head).into_iter().flatten().copied());
+    }
+    if sp.tag.is_none() {
+        places.extend(index.bases.get(base_type_key(want).as_str()).copied());
+    }
+    places.sort_by_key(|a| (a.in_types, a.unit, a.die.0));
+    let mut units: HashMap<(bool, usize), Option<gimli::Unit<Reader<'_>>>> = HashMap::new();
+    let mut found = Vec::new();
+    for at in places {
+        let unit = units
+            .entry((at.in_types, at.unit))
+            .or_insert_with(|| index.unit_at(dwarf, at.in_types, at.unit));
+        let Some(unit) = unit.as_ref() else {
+            continue;
+        };
+        let Ok(e) = unit.entry(at.die) else {
+            continue;
+        };
+        if !tag_matches(sp.tag, e.tag()) {
+            continue;
+        }
+        let Some(own) = die_name(dwarf, unit, &e) else {
+            continue;
+        };
+        let base = e.tag() == gimli::DW_TAG_base_type;
+        let scoped = match base {
+            true => own.clone(),
+            false => index.full_name(at.step).unwrap_or_else(|| own.clone()),
+        };
+        if !name_answers(want, base, &own, &scoped) {
+            continue;
+        }
+        found.push(Candidate {
+            in_types: at.in_types,
+            unit: at.unit,
+            die: at.die,
+            scoped,
+            size: e
+                .attr_value(gimli::DW_AT_byte_size)
+                .and_then(|v| v.udata_value()),
+        });
+    }
+    Ok(found)
+}
+
+/// [`candidates`] by walking every unit of `.debug_info`.
+fn candidates_walked(
+    dwarf: &gimli::Dwarf<Reader<'_>>,
+    sp: &Spelling,
+    want: &str,
+) -> Result<Vec<Candidate>> {
+    let mut found = Vec::new();
+    let mut headers = dwarf.units();
+    while let Some(h) = headers.next()? {
+        let unit_off = h.offset().0;
+        let unit = dwarf.unit(h)?;
+        let mut entries = unit.entries();
+        while let Some(e) = entries.next_dfs()? {
+            if !tag_matches(sp.tag, e.tag()) || e.attr_value(gimli::DW_AT_declaration).is_some() {
+                continue;
+            }
+            let Some(own) = die_name(dwarf, &unit, e) else {
+                continue;
+            };
+            let base = e.tag() == gimli::DW_TAG_base_type;
+            // The scoped name only for a DIE whose own name is the request's last part.
+            if !base && compact(&own) != compact(last_component(want)) {
+                continue;
+            }
+            let scoped = match base {
+                true => own.clone(),
+                false => qualified_name(dwarf, &unit, e.offset())
+                    .map(|q| q.trim_start_matches("::").to_string())
+                    .unwrap_or_else(|| own.clone()),
+            };
+            if !name_answers(want, base, &own, &scoped) {
+                continue;
+            }
+            found.push(Candidate {
+                in_types: false,
+                unit: unit_off,
+                die: e.offset(),
+                scoped,
+                size: e
+                    .attr_value(gimli::DW_AT_byte_size)
+                    .and_then(|v| v.udata_value()),
+            });
+        }
+    }
+    Ok(found)
+}
+
+/// The type `spelling` names in the DWARF of `path`, as a graph with records expanded
+/// `depth` levels deep. A name several scoped types answer to (`Node` for `a::Node` and
+/// `b::Node`), or defined with different sizes in several units, is refused as
+/// ambiguous.
+pub fn graph_for_name(path: &str, spelling: &str, depth: usize) -> Result<TypeGraph> {
+    parse_spelling(spelling)?;
+    regular_file(path)?;
+    with_dwarf(path, |dwarf| graph_in(dwarf, spelling, depth))?
+        .ok_or_else(|| anyhow!("no type `{spelling}` in the DWARF of {path} (built with -g?)"))?
+        .map_err(|e| anyhow!("{e} in the DWARF of {path}"))
+}
+
+/// [`graph_for_name`] over an open DWARF: `Ok(None)` when no type has the name,
+/// `Ok(Some(Err))` when several do.
+pub(super) fn graph_in(
+    dwarf: &gimli::Dwarf<Reader<'_>>,
+    spelling: &str,
+    depth: usize,
+) -> Result<Option<std::result::Result<TypeGraph, String>>> {
+    let sp = parse_spelling(spelling)?;
+    let found = candidates(dwarf, &sp)?;
+    let Some(first) = found.first() else {
+        return Ok(None);
+    };
+    let mut scopes: Vec<&str> = Vec::new();
+    for c in &found {
+        if !scopes.contains(&c.scoped.as_str()) {
+            scopes.push(&c.scoped);
+        }
+    }
+    if scopes.len() > 1 {
+        let shown: Vec<&str> = scopes.iter().take(8).copied().collect();
+        let more = match scopes.len() > 8 {
+            true => format!(" and {} more", scopes.len() - 8),
+            false => String::new(),
+        };
+        return Ok(Some(Err(format!(
+            "type `{spelling}` is ambiguous: {}{more} (give the scoped name)",
+            shown.join(", ")
+        ))));
+    }
+    // Typedefs and type unit stubs carry no size of their own: only differing sized
+    // definitions count.
+    let mut sized: Vec<u64> = Vec::new();
+    for s in found.iter().filter_map(|c| c.size) {
+        if !sized.contains(&s) {
+            sized.push(s);
+        }
+    }
+    if sized.len() > 1 {
+        return Ok(Some(Err(format!(
+            "type `{spelling}` has {} definitions of different sizes ({})",
+            sized.len(),
+            sized
+                .iter()
+                .map(|s| s.to_string())
+                .collect::<Vec<_>>()
+                .join(", ")
+        ))));
+    }
+    let Some(unit) = unit_at(dwarf, first.in_types, first.unit) else {
+        return Ok(None);
+    };
+    let mut b = Builder::new(dwarf, depth);
+    let mut root = b.build(&unit, first.die, 0);
+    for _ in 0..sp.pointers {
+        root = b.g.pointer_to(root);
+    }
+    for d in sp.dims.iter().rev() {
+        root = b.g.array_of(root, *d);
+    }
+    b.g.root = root;
+    Ok(Some(Ok(b.g)))
+}
+
+/// The type of the global, static or namespace-scope variable `name` (`g_obj`,
+/// `ns::table`) in the DWARF of `path`, records expanded `depth` levels deep.
 pub fn graph_for_variable(path: &str, name: &str, depth: usize) -> Result<Option<TypeGraph>> {
     regular_file(path)?;
     with_dwarf(path, |dwarf| {
-        let mut headers = dwarf.units();
-        while let Some(h) = headers.next()? {
-            let unit = dwarf.unit(h)?;
-            let mut entries = unit.entries();
-            while let Some(e) = entries.next_dfs()? {
-                // Unit-level variables only: locals are frame_locals'.
-                if e.depth() != 1 || e.tag() != gimli::DW_TAG_variable {
-                    continue;
-                }
-                if e.attr_value(gimli::DW_AT_location).is_none() {
-                    continue;
-                }
-                let own = die_name(dwarf, &unit, e);
-                let (named, typed) = match e.attr_value(gimli::DW_AT_specification) {
-                    // A definition of a declared variable: name and type are on the
-                    // declaration.
-                    Some(v) => match resolve_ref(dwarf, &unit, v) {
-                        Some((None, o)) => match unit.entry(o) {
-                            Ok(d) => (own.or_else(|| die_name(dwarf, &unit, &d)), Some(d)),
-                            Err(_) => (own, None),
-                        },
-                        _ => (own, None),
-                    },
-                    None => (own, None),
-                };
-                if named.as_deref() != Some(name) {
-                    continue;
-                }
-                let source = typed.unwrap_or_else(|| e.clone());
-                let mut b = Builder::new(dwarf, depth);
-                let Some(root) = b.type_of(&unit, &source, 0) else {
-                    continue;
-                };
-                b.g.root = root;
-                return Ok(Some(b.g));
+        let want = name.trim().trim_start_matches("::");
+        let index = OpenDwarf::type_names(dwarf).filter(|i| i.complete);
+        let Some(index) = index else {
+            note_full_walk();
+            return variable_walked(dwarf, want, depth);
+        };
+        for at in index.variables.get(want).into_iter().flatten() {
+            let Some(unit) = index.unit_at(dwarf, at.in_types, at.unit) else {
+                continue;
+            };
+            let Ok(e) = unit.entry(at.die) else {
+                continue;
+            };
+            if let Some(g) = variable_type(dwarf, &unit, &e, depth) {
+                return Ok(Some(g));
             }
         }
         Ok(None)
     })
+}
+
+/// The type of the variable DIE `e`, from its declaration when it defines one.
+fn variable_type<'a>(
+    dwarf: &gimli::Dwarf<Reader<'a>>,
+    unit: &gimli::Unit<Reader<'a>>,
+    e: &gimli::DebuggingInformationEntry<Reader<'a>>,
+    depth: usize,
+) -> Option<TypeGraph> {
+    let declared = match e.attr_value(gimli::DW_AT_specification) {
+        Some(v) => match resolve_ref(dwarf, unit, v) {
+            Some((None, o)) => unit.entry(o).ok(),
+            _ => None,
+        },
+        None => None,
+    };
+    let source = match &declared {
+        Some(d) if e.attr_value(gimli::DW_AT_type).is_none() => d,
+        _ => e,
+    };
+    let mut b = Builder::new(dwarf, depth);
+    b.g.root = b.type_of(unit, source, 0)?;
+    Some(b.g)
+}
+
+/// [`graph_for_variable`] by walking every unit-level variable of `.debug_info`.
+fn variable_walked(
+    dwarf: &gimli::Dwarf<Reader<'_>>,
+    name: &str,
+    depth: usize,
+) -> Result<Option<TypeGraph>> {
+    let mut headers = dwarf.units();
+    while let Some(h) = headers.next()? {
+        let unit = dwarf.unit(h)?;
+        let mut entries = unit.entries();
+        while let Some(e) = entries.next_dfs()? {
+            // Unit-level variables only: locals are frame_locals'.
+            if e.depth() != 1 || e.tag() != gimli::DW_TAG_variable {
+                continue;
+            }
+            if e.attr_value(gimli::DW_AT_location).is_none() {
+                continue;
+            }
+            let own = die_name(dwarf, &unit, e);
+            let named = own.or_else(|| match e.attr_value(gimli::DW_AT_specification) {
+                Some(v) => match resolve_ref(dwarf, &unit, v) {
+                    Some((None, o)) => die_name(dwarf, &unit, &unit.entry(o).ok()?),
+                    _ => None,
+                },
+                None => None,
+            });
+            if named.as_deref() != Some(name) {
+                continue;
+            }
+            if let Some(g) = variable_type(dwarf, &unit, e, depth) {
+                return Ok(Some(g));
+            }
+        }
+    }
+    Ok(None)
 }
 
 /// Refuses a path that is no longer a regular file (a FIFO swapped in at a binary's
@@ -734,35 +958,46 @@ fn regular_file(path: &str) -> Result<()> {
 /// unit's offset in that section and its offset in the unit.
 pub type TypeDie = (bool, usize, usize);
 
-/// The types at `dies` ([`super::FrameVar::type_die`]), one graph each, from one read of
-/// the DWARF of `path`, records expanded `depth` levels deep; a place with no unit is
-/// left out.
-pub fn graphs_at(
+/// The variables in scope at `rel_pc` in `path` ([`super::find_frame_scope`]) and the
+/// types of those `pick` chooses, one graph each with records expanded `depth` levels
+/// deep, from one read of the DWARF (#445).
+pub fn frame_variables_with_graphs(
     path: &str,
+    rel_pc: u64,
+    depth: usize,
+    pick: impl FnOnce(&super::FrameScope) -> Vec<TypeDie>,
+) -> Result<(super::FrameScope, HashMap<TypeDie, TypeGraph>)> {
+    with_dwarf(path, |dwarf| {
+        let Some(scope) = super::find_frame_scope(dwarf, rel_pc)? else {
+            return Ok(None);
+        };
+        let dies = pick(&scope);
+        Ok(Some((scope, graphs_in(dwarf, &dies, depth))))
+    })?
+    .ok_or_else(|| anyhow!("no DWARF function covers pc 0x{rel_pc:x} in {path} (built with -g?)"))
+}
+
+/// The types at `dies` ([`super::FrameVar::type_die`]), one graph each; a place with no
+/// unit is left out.
+fn graphs_in(
+    dwarf: &gimli::Dwarf<Reader<'_>>,
     dies: &[TypeDie],
     depth: usize,
-) -> Result<HashMap<TypeDie, TypeGraph>> {
-    if dies.is_empty() {
-        return Ok(HashMap::new());
-    }
-    regular_file(path)?;
-    Ok(with_dwarf(path, |dwarf| {
-        let mut out = HashMap::new();
-        for &die in dies {
-            if out.contains_key(&die) {
-                continue;
-            }
-            let (types, unit_at_off, off) = die;
-            let Some(unit) = unit_at(dwarf, types, unit_at_off) else {
-                continue;
-            };
-            let mut b = Builder::new(dwarf, depth);
-            b.g.root = b.build(&unit, gimli::UnitOffset(off), 0);
-            out.insert(die, b.g);
+) -> HashMap<TypeDie, TypeGraph> {
+    let mut out = HashMap::new();
+    for &die in dies {
+        if out.contains_key(&die) {
+            continue;
         }
-        Ok(Some(out))
-    })?
-    .unwrap_or_default())
+        let (types, unit_at_off, off) = die;
+        let Some(unit) = unit_at(dwarf, types, unit_at_off) else {
+            continue;
+        };
+        let mut b = Builder::new(dwarf, depth);
+        b.g.root = b.build(&unit, gimli::UnitOffset(off), 0);
+        out.insert(die, b.g);
+    }
+    out
 }
 
 #[cfg(test)]
@@ -812,5 +1047,178 @@ mod tests {
         assert_eq!(g.size(p), Some(8));
         assert_eq!(g.name(p), "myint[3] *");
         assert_eq!(sign_extend(0xffff_fffe, 4), -2);
+    }
+
+    #[test]
+    fn nested_arrays_are_named_outer_bound_first() {
+        assert_eq!(array_name("int[3]", "2"), "int[2][3]");
+        assert_eq!(array_name("int", "4"), "int[4]");
+        assert_eq!(array_name("char *[3][5]", "2"), "char *[2][3][5]");
+        assert_eq!(array_name("int[]", ""), "int[][]");
+        let sp = parse_spelling("int[2][3]").unwrap();
+        let mut g = TypeGraph {
+            tys: vec![Ty::Base {
+                name: "int".into(),
+                size: 4,
+                enc: Enc::Signed,
+            }],
+            root: 0,
+            capped: false,
+        };
+        let mut root = 0;
+        for d in sp.dims.iter().rev() {
+            root = g.array_of(root, *d);
+        }
+        assert_eq!(g.name(root), "int[2][3]");
+        assert_eq!(g.size(root), Some(24));
+    }
+
+    #[test]
+    fn base_type_spellings_meet() {
+        for (a, b) in [
+            ("unsigned long", "long unsigned int"),
+            ("unsigned long int", "long unsigned int"),
+            ("unsigned", "unsigned int"),
+            ("signed int", "int"),
+            ("long long", "long long int"),
+            ("short unsigned int", "unsigned short"),
+            ("long double", "long double"),
+        ] {
+            assert_eq!(base_type_key(a), base_type_key(b), "{a} / {b}");
+        }
+        assert_ne!(base_type_key("signed char"), base_type_key("char"));
+        assert_ne!(base_type_key("unsigned char"), base_type_key("char"));
+        assert_ne!(base_type_key("long"), base_type_key("long long"));
+        assert_eq!(base_type_key("my_t"), "my_t");
+    }
+
+    const INDEX_FIXTURE: &str = r#"
+namespace a { struct Derived { int x; }; }
+namespace b { struct Derived { long y; long z; }; }
+namespace ns {
+struct Base { int b0; };
+struct Mid : Base { int m; };
+struct Leaf : Mid { int l; };
+int g_var = 7;
+}
+struct Plain { unsigned long u; int grid[2][3]; };
+enum Color { RED, GREEN };
+Plain g_plain;
+a::Derived g_a;
+b::Derived g_b;
+ns::Leaf g_leaf;
+Color g_color = GREEN;
+int main() {
+    static int local_static = 3;
+    return g_plain.grid[0][0] + g_a.x + (int)g_b.y + g_leaf.l + ns::g_var + g_color + local_static;
+}
+"#;
+
+    /// #445 review: a lookup by type or variable name reads the file's cached
+    /// [`super::super::TypeNameIndex`] (built once per file identity, as `type_layout`'s
+    /// lookups do) instead of walking every DIE on each call.
+    #[test]
+    fn lookups_reuse_the_cached_name_index() {
+        use std::sync::atomic::Ordering;
+        let dir = crate::review::test_support::scratch("dwarf-types-index");
+        std::fs::write(dir.join("t.cpp"), INDEX_FIXTURE).unwrap();
+        let status = std::process::Command::new("g++")
+            .args(["-O0", "-g", "-o", "t", "t.cpp"])
+            .current_dir(&dir)
+            .status()
+            .unwrap();
+        assert!(status.success());
+        let path = dir.join("t").to_string_lossy().into_owned();
+        // Only bytes left alone for a moment have an identity to cache under (#629).
+        std::thread::sleep(std::time::Duration::from_millis(2100));
+        let builds = || super::super::NAME_INDEX_BUILDS.with(|n| n.get());
+        let walks = || FULL_WALKS.with(|n| n.get());
+        let evictions = || {
+            super::super::TYPE_NAME_INDEXES
+                .evictions
+                .load(Ordering::Relaxed)
+        };
+        let (b0, w0, e0) = (builds(), walks(), evictions());
+
+        // Scoped names; a name two scopes answer to is refused, naming both.
+        let g = graph_for_name(&path, "a::Derived", 1).unwrap();
+        assert_eq!(g.size(g.root), Some(4));
+        let g = graph_for_name(&path, "::b::Derived", 1).unwrap();
+        assert_eq!(g.size(g.root), Some(16));
+        let e = format!("{:#}", graph_for_name(&path, "Derived", 1).unwrap_err());
+        assert!(
+            e.contains("ambiguous: a::Derived, b::Derived") && e.contains("scoped name"),
+            "{e}"
+        );
+        // gcc's base type spelling and a C programmer's.
+        for spelled in ["unsigned long", "long unsigned int", "unsigned long int"] {
+            let g = graph_for_name(&path, spelled, 1).unwrap();
+            assert_eq!(
+                (g.name(g.root), g.size(g.root)),
+                ("long unsigned int", Some(8))
+            );
+        }
+        let g = graph_for_name(&path, "Plain", 1).unwrap();
+        let grid = g.member_type(g.root, "grid").unwrap();
+        assert_eq!((g.name(grid), g.size(grid)), ("int[2][3]", Some(24)));
+        let g = graph_for_name(&path, "enum Color", 1).unwrap();
+        assert!(matches!(g.tys[g.root], Ty::Enum { .. }), "{g:?}");
+        assert!(graph_for_name(&path, "struct Color", 1).is_err());
+        // Base classes are expanded at the class's own level: depth 0 still shows them.
+        let g = graph_for_name(&path, "ns::Leaf", 0).unwrap();
+        let mid = g.member_type(g.root, "l").map(|_| ()).and_then(|_| {
+            let Ty::Record { fields, .. } = &g.tys[g.root] else {
+                return None;
+            };
+            fields.iter().find(|f| f.base).map(|f| f.ty)
+        });
+        let Some(Ty::Record {
+            expanded: true,
+            fields,
+            ..
+        }) = mid.map(|m| &g.tys[m])
+        else {
+            panic!("ns::Mid not expanded at depth 0: {g:?}");
+        };
+        assert!(fields.iter().any(|f| f.base), "{g:?}");
+        // Variables by name and scoped name; a function's static is not a global.
+        let g = graph_for_variable(&path, "ns::g_var", 1).unwrap().unwrap();
+        assert_eq!(g.name(g.root), "int");
+        assert!(graph_for_variable(&path, "g_var", 1).unwrap().is_some());
+        let g = graph_for_variable(&path, "g_color", 1).unwrap().unwrap();
+        assert!(matches!(g.tys[g.root], Ty::Enum { .. }), "{g:?}");
+        assert!(graph_for_variable(&path, "local_static", 1)
+            .unwrap()
+            .is_none());
+        // type_layout of an instance builds its graph in the same read, from the index.
+        let ((resolved, _, members), graph) =
+            super::super::type_layout_with_graph(&path, "Plain", 0, None, Some(1)).unwrap();
+        assert_eq!(resolved, "Plain");
+        assert!(!members.is_empty());
+        let graph = graph.expect("type_layout's graph");
+        assert_eq!(graph.size(graph.root), Some(32));
+
+        // Every lookup above after the first used the index the first one built (an
+        // eviction by a test running beside this one may cost one rebuild each).
+        let rebuilt = builds() - b0;
+        assert!(rebuilt >= 1, "the index was never built");
+        assert!(
+            rebuilt <= 1 + (evictions() - e0),
+            "{rebuilt} index builds for one file"
+        );
+        assert_eq!(walks(), w0, "a lookup walked every DIE");
+
+        // The walk (bytes of unknown identity) finds the same answers.
+        with_dwarf(&path, |dwarf| {
+            let sp = parse_spelling("Derived")?;
+            let found = candidates_walked(dwarf, &sp, "Derived")?;
+            let scopes: Vec<&str> = found.iter().map(|c| c.scoped.as_str()).collect();
+            assert_eq!(scopes, ["a::Derived", "b::Derived"]);
+            let sp = parse_spelling("unsigned long")?;
+            assert_eq!(candidates_walked(dwarf, &sp, "unsigned long")?.len(), 1);
+            assert!(variable_walked(dwarf, "g_plain", 1)?.is_some());
+            Ok(Some(()))
+        })
+        .unwrap();
     }
 }
