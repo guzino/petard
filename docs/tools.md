@@ -10,6 +10,8 @@ Same as prior phases. `launch` may keep prior targets (Phase 3). Soft-BP `contin
 
 While a `continue` runs, an MCP `tools/call` from another connection fails at once with `target_running`, `stop` included (#468). It no longer queues behind the `continue` until the target stops. The JSON-RPC error has code `-32001`, a message that starts with `target_running:`, and `data: { "error": "target_running", "pid", "running_ms" }`. A connection is served one request at a time, so a call sent after the `continue` on the same connection is not refused: it waits for the `continue`'s answer. Evidence and bookkeeping tools that never touch the target still queue and run once the `continue` returns: `record_test`, `record_trace`, `project`, `apply_constraint`, `list_memory_guards`, `snapshot_ir`, `snapshot_ir_delta`, `snapshot_sandbox` and `list_snapshots`. Every other tool, `list_targets` included, fails fast. Only a `continue` executing right now counts: after a `kind: "timeout"` stop with `stopped: false`, calls work, and the next `continue` or `stop` collects the stop. The agent cannot interrupt a running `continue`: `stop` only SIGSTOPs a target that is between tool calls. A human can pause it from the bottom bar (`POST /api/debug/interrupt`). Retry once the `continue` returns. `initialize`, `ping` and `tools/list` take no lock and answer as usual meanwhile, on a new connection too.
 
+A `continue` can never return when every thread of the target sleeps in a blocking `wait4` or `waitid` for a child that is another target of this session, held stopped between tool calls: the child runs only when the agent resumes it, and the agent waits on this `continue` (#468). Petard checks for that about once a second while a `continue` sees no event. When it finds it, Petard SIGSTOPs the target and returns `stop_reason.kind = "blocked_on_stopped_target"`, `signal: "SIGSTOP"`, the `tid` that took it, `blocked_on: { "child_pid", "syscall" }` (`wait4`, `waitid`, or `wait` when only the kernel's wait channel told) and a `note`: `select_target` the child and `continue` or `detach` it, then `select_target` the parent and `continue`; the wait goes on where it was. It does not fire while any thread runs or sleeps in anything else, when a wait is for a child that runs or that is not a target of the session, or when a wait for any child has one such child. It is not a timeout: a `continue` with no such deadlock still runs until its `timeout_ms`.
+
 Every stop whose thread's registers can be read carries `stop_reason.pc` and `pc_hex`: that thread's `rip`, where it resumes. For a software breakpoint hit it is the breakpoint's address (the `rip` after the rewind past `int3`). Exit stops (`exited`, `signaled`), a thread that ended (`thread_exited`) and a timeout whose thread did not stop have none. `location` (`symbol+off (file:line)`) is still given only when a symbol covers the pc, so in JIT or stripped code `pc` is the only position (#668).
 
 `step` and `step_over` also return `instruction`: `{addr_hex, bytes, text}` of the instruction at the new pc, decoded as `disassemble` does it, with planted breakpoints read as their original bytes. It is left out when the code there cannot be read or does not decode. Walking machine code one instruction at a time needs no `get_regs` or `evaluate("$rip")` after each step:
@@ -465,6 +467,42 @@ A data watchpoint stop's `watch.addr_location` falls back to this summary when t
 `get_regs` returns the current thread's general-purpose registers twice: `regs` as integers and `regs_hex` with the same keys as lowercase `"0x..."` strings (`"r14": "0x206100000000"`), so tag bits, alignment and a pointer-compression cage base read without an `evaluate`. It also has `tid`, `pc_location` (`symbol+off (file:line)` of `rip`) and, at a syscall-entry stop, `syscall_entry`.
 
 `set_regs` takes a partial or full `regs` object under the same names and writes those registers of the current thread; the others keep their values. Each value is an integer (`4096`), a negative integer written as its 64-bit two's complement (`-1` is `0xffffffffffffffff`), or a `"0x..."` string of at most 64 bits (case-insensitive, `0X` too), so both `regs` and `regs_hex` from `get_regs` can be passed back as they are. Anything else (another string, a float, a bool, a number or hex string wider than 64 bits, an unknown register name) is an error naming the register, and nothing is written: every entry is checked before any register changes (#681).
+
+### Float and vector registers (#491)
+
+`get_regs {set, view}` also reads the x87, SSE and AVX state. `set` is one of:
+
+| `set` | Keys | Source |
+|---|---|---|
+| `gp` (default) | `regs`, `regs_hex` (the output above, unchanged) | `NT_PRSTATUS` |
+| `fp` | `x87`, `mxcsr` | `NT_PRFPREG` (the 512-byte FXSAVE area) |
+| `sse` | `mxcsr`, `xmm` | `NT_PRFPREG` |
+| `avx` | `mxcsr`, `ymm`, `xstate` | `NT_X86_XSTATE` (the standard-format XSAVE area) |
+| `all` | `regs`, `regs_hex`, `x87`, `mxcsr`, `xmm`, and `ymm` and `xstate` when the CPU has AVX | both |
+
+`tid`, `pc_location` and `syscall_entry` are there for every set.
+
+- `x87`: `fcw`, `fsw`, `ftw` (the abridged 8-bit tag word), `fop`, `fip`, `fdp` as hex strings; `top`; `rounding` and `precision` from `fcw`; `raised` (exception flags in `fsw`) and `unmasked` (exceptions `fcw` does not mask) as names; `stack_fault`; and `st0`-`st7` in stack order, each `{hex, f64, empty}`: the 80 bits as 20 hex digits, the nearest f64, and whether its tag marks it empty.
+- `mxcsr`: `value`, `hex`, `rounding` (`nearest`, `down`, `up`, `toward_zero`), `flush_to_zero` (FZ), `denormals_are_zero` (DAZ), `raised` and `unmasked` (`invalid`, `denormal`, `divide_by_zero`, `overflow`, `underflow`, `precision`), and `mask` (`mxcsr_mask`).
+- `xmm`, `ymm`: `xmm0`-`xmm15` and `ymm0`-`ymm15`, each `{hex}`: the whole register as one number with every digit of its width (`"0x0000...3ff8000000000000"`). With `view` (`f32`, `f64`, `u32`, `u64`, `u8`; `hex` is the default) each also has the lanes under the view's name, lane 0 (the low bits) first: `xmm0: {hex, f64: [3.0, 0.0]}`. A NaN or infinite lane is the string `"nan"`, `"inf"` or `"-inf"`. `view` with `set: gp` or `fp` is an error (they have no vector registers).
+- `xstate` (AVX): `xstate_bv` (the XSAVE header's live components) and `xcr0` (the features the kernel enables) as hex, `components` (names of the `xstate_bv` bits), `size` (the regset's length), `cpuid_size` (CPUID 0xD.0 `ebx`) and `ymm_hi128_offset` (CPUID 0xD.2 `ebx`). Neither is hard-coded. When `xstate_bv` lacks the AVX bit the component is in its initial state and the upper halves read as zero. Without AVX, `set: avx` is an error and `set: all` gives `xstate: {avx: false, note}`.
+
+AVX-512 is out of scope: `k0`-`k7`, the upper halves of `zmm0`-`zmm15` and `zmm16`-`zmm31` are neither read nor written, and `xstate.note` says so when `xcr0` enables them. `get_regs` stops at AVX2.
+
+`set_regs` writes these registers too, in the same `regs` object as the general-purpose ones:
+
+| Name | Value |
+|---|---|
+| `xmm0`-`xmm15` | A `"0x..."` string of at most 32 hex digits (zero-extended), or one lane view with exactly its lane count: `{"f64": [42.0, 0]}`, `{"f32": [4 lanes]}`, `{"u64": [2]}`, `{"u32": [4]}`, `{"u8": [16]}`, `{"hex": "0x..."}`. Float lanes take numbers or `"nan"`, `"inf"`, `"-inf"`; integer lanes take unsigned integers that fit. The upper half of the matching `ymm` keeps its value. |
+| `ymm0`-`ymm15` | The same at 256 bits: at most 64 hex digits, twice the lanes. Needs AVX. Naming both `xmmN` and `ymmN` is an error. |
+| `st0`-`st7` | A number (converted exactly from f64 to the 80-bit format) or a `"0x..."` string of at most 20 hex digits (the 80 bits as `get_regs` gives them). |
+| `mxcsr` | An integer or `"0x..."` string with no bits outside `mxcsr_mask` (they would fault on restore). |
+| `fcw`, `fsw`, `fop` | 16-bit integers or `"0x..."` strings. |
+| `ftw` | The abridged 8-bit tag word (one valid bit per physical register). |
+
+The write is a read-modify-write of the same regset: `NT_PRFPREG` unless a `ymm` is named, else `NT_X86_XSTATE`, where the x87, SSE and AVX bits are set in `xstate_bv` (an AVX component in its initial state gets zero upper halves first). Every entry, general-purpose or not, is checked before anything is written: a wrong lane count, too many hex digits, a lane that does not fit, an unknown name (`xmm16`, `zmm0`, `k1`) or an mxcsr outside the mask is an error naming the register, and no register changes. The float state is written before the general-purpose registers. If the kernel then refuses the general-purpose write (`EIO` for a value it rejects, such as `cs: 0`), the float state is put back, but the general-purpose registers are not: the kernel stores them in order before it refuses one, so those before the rejected field may already have changed, the same as for a general-purpose-only `set_regs`.
+
+`frame_locals` does not yet read DWARF locals that live in `xmm` registers.
 
 ## maps / snapshot_ir / snapshot_ir_delta / project
 

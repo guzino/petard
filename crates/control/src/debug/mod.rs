@@ -21,6 +21,7 @@
 //! - `hwdebug`: debug registers, hardware breakpoints/watchpoints, SIGTRAP causes.
 //! - `hit_log`: hit counts, the hit log and the auto-resume loop.
 //! - `mem_regs`: memory and register reads/writes.
+//! - `fp_regs`: x87, SSE and AVX registers (FXSAVE and XSAVE regsets).
 //! - `maps_query`: `maps` filters and paging.
 //! - `force_return`: popping a frame with a typed return value.
 //! - `unwind`: backtraces and frame locals.
@@ -60,10 +61,12 @@ use std::time::{Duration, Instant};
 
 mod attach;
 mod attach_stop;
+mod blocked;
 mod breakpoints;
 mod fault;
 mod file_image;
 mod force_return;
+mod fp_regs;
 mod hit_log;
 mod hwdebug;
 mod ir_sync;
@@ -224,6 +227,10 @@ pub struct StopReason {
     /// the faulting instruction.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub note: Option<String>,
+    /// `kind: "blocked_on_stopped_target"` (#468): the child every thread of the target
+    /// waits for, a target this session holds stopped, and the wait call.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub blocked_on: Option<blocked::BlockedOn>,
     /// Fork, vfork and exec events the target went through since the previous stop,
     /// oldest first, at most `PROC_EVENTS_PER_STOP` (#485).
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -693,6 +700,9 @@ pub struct DebugSession {
     /// Triggers started by `continue`, with the target they drive, so `detach` and
     /// `reset` stop the ones still running (#771). Ended ones are dropped as new ones start.
     triggers: Vec<(i32, crate::trigger::Trigger)>,
+    /// The deadlock the running `continue` found and sent its SIGSTOP for (#468): the
+    /// stop that SIGSTOP brings is reported as `blocked_on_stopped_target`.
+    blocked_on: Option<blocked::BlockedOn>,
 }
 
 impl DebugSession {
@@ -715,6 +725,7 @@ impl DebugSession {
             trigger_armed: None,
             trigger_started: None,
             triggers: Vec::new(),
+            blocked_on: None,
         }
     }
 

@@ -516,6 +516,9 @@ impl DebugSession {
         let spin_until =
             std::mem::take(&mut self.watch_resumed).then(|| Instant::now() + WATCH_SPIN);
         let mut idle_since = None;
+        // A `continue` that sees no event looks for a deadlock on a stopped target about
+        // once a second (#468).
+        let mut blocked_check_due = Instant::now() + blocked::BLOCKED_CHECK_EVERY;
         loop {
             if deadline.is_some_and(|d| Instant::now() >= d) {
                 return Ok(None);
@@ -571,9 +574,29 @@ impl DebugSession {
                 std::thread::yield_now();
                 continue;
             }
+            if nap >= MAX_NAP && Instant::now() >= blocked_check_due {
+                blocked_check_due = Instant::now() + blocked::BLOCKED_CHECK_EVERY;
+                self.stop_if_blocked_on_session_target(leader)?;
+            }
             std::thread::sleep(nap);
-            nap = (nap * 2).min(Duration::from_millis(5));
+            nap = (nap * 2).min(MAX_NAP);
         }
+    }
+
+    /// Inside a `continue` of `leader` (the interrupt gate has it running), with no
+    /// SIGSTOP of this kind sent yet: when the target is blocked on a stopped target of
+    /// this session, SIGSTOP it through the gate, as a human interrupt does. The wait
+    /// loop then takes that stop, and `cont_inner` reports it with `blocked_on` (#468).
+    fn stop_if_blocked_on_session_target(&mut self, leader: i32) -> Result<()> {
+        if self.blocked_on.is_some() || self.gate.lock().running != Some(leader) {
+            return Ok(());
+        }
+        if let Some(blocked) = self.blocked_on_session_target() {
+            if self.gate.interrupt()?.was_running {
+                self.blocked_on = Some(blocked);
+            }
+        }
+        Ok(())
     }
 
     /// `wait_any_task` took `status` from `tid`: the next pass starts after it, and a
@@ -1271,6 +1294,9 @@ pub(super) enum Collected {
     /// The leader's PTRACE_EVENT_EXEC (tracked; the leader stays in that stop).
     Exec,
 }
+
+/// The longest nap between two `wait_any_task` passes.
+const MAX_NAP: Duration = Duration::from_millis(5);
 
 /// How long `wait_any_task` yields rather than naps after a watched thread was resumed
 /// to its next syscall stop (#734, #722).

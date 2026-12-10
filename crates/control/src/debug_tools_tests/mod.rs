@@ -16,6 +16,7 @@
 //! - `exit`: Exit stops (`stop_at_exit`) and process ends with other threads stopped.
 //! - `faults`: `stop_reason.fault`: SIGSEGV, SIGBUS, SIGILL and SIGFPE decoded and classified.
 //! - `force_return`: `force_return` across return types and ABIs.
+//! - `fp_regs`: x87, SSE and AVX registers through `get_regs` and `set_regs`.
 //! - `frames`: `frame_locals` and backtraces through PLT stubs and noreturn calls.
 //! - `go`: Go binaries: detection and function breakpoint placement.
 //! - `hit_log`: Log and conditional breakpoints and the hit log.
@@ -47,6 +48,7 @@ use tokio::sync::Mutex;
 
 mod addr_info;
 mod attach;
+mod blocked;
 mod breakpoints;
 mod clone_process;
 mod cond_atoms;
@@ -57,6 +59,7 @@ mod exit;
 mod faults;
 mod fixtures;
 mod force_return;
+mod fp_regs;
 mod frames;
 mod go;
 mod helpers;
