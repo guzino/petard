@@ -614,6 +614,60 @@ Each thread's tcache is its `tcache` TLS variable. Candidates are the words of i
 Cost: `heap_chunk` walks from the heap's first chunk, so it is O(position of `addr` in its heap), and it holds the debugger for the whole call: about 0.5 s per million chunks before `addr` in a debug build. Target memory is read through a 1 MiB page cache, so the control process's memory does not grow with the heap.
 
 `heap_bins` lists every non-empty free list. `tcache`: per thread `{tid, tcache, arena, bins}`, each bin with `count` (glibc's `counts[]`), `length` (walked) and `count_mismatch` when they differ. `arenas`: `main_arena` and every arena on its `next` list, with `top`, `fastbins`, `unsorted`, `smallbins` and `largebins`. Each list shows its first `max_chunks` chunk addresses (default 3, at most 64) in `chunks`. Walks are bounded (100000 nodes, `truncated: true` past that) and keep a visited set: a list that comes back to a chunk it passed has `cycle: true` and `cycle_at`, which is how a double free into a tcache (key check bypassed) or a fastbin shows. A link outside every heap or misaligned ends the walk with `corrupt`, as does a doubly linked bin whose `bk` does not point back. `thread` limits `tcache` to one thread; an unknown tid is an error.
+## search_memory / who_points_to / telescope
+
+These tools answer three questions in one call each, instead of decoding hex from repeated `read_memory` calls (#505). They only read the stopped target:
+- "where is this value or string";
+- "who still points at this object";
+- "what does this pointer chain look like".
+
+Bytes come through the same reader as the Memory tab:
+- `process_vm_readv` in 1 MiB chunks, falling back to `/proc/<pid>/mem` page by page;
+- software breakpoint bytes read as the original bytes, so a pattern over a planted `int3` still matches;
+- pages that fail to read are skipped and listed.
+
+Each hit is labelled with `addr_info`'s summary and class: `[heap] +0x3a10`, `scan .data g_table+0x18`, `stack of thread 1234 (sp+0x40)`. Each call is one memory ledger read op. The op records the regions covered and the hit count, not the bytes.
+
+`search_memory` and `who_points_to` share these bounds:
+- `regions` takes classes or explicit `"0xstart-0xend"` ranges, not both. The classes are:
+  - `heap`;
+  - `stack`;
+  - `anon` (anonymous mappings, thread stacks included);
+  - `data` (file-backed and not executable: `.data`, `.bss`, `.rodata`);
+  - `code` (file-backed executable, and `[vdso]`);
+  - `all`.
+- The default is `heap`, `stack`, `anon` and `data`.
+- Never read: mappings without `r` (guard pages, `---p` reservations), `[vvar]`, `[vsyscall]` and devices.
+- Anonymous mappings over 256 MiB (ASan shadow, `MAP_NORESERVE` arenas) are skipped even with `all`. Only a range that names them reads them.
+- A range reads the readable parts of the mappings it overlaps. Its unmapped and unreadable parts are listed, not errors.
+- `max_hits` defaults to 20, at most 1000. `max_bytes` is the read budget: 256 MiB by default, 2 GiB at most.
+- The result has `hits`, `hit_count`, `scanned_bytes`, `scanned_regions` and `skipped_regions [{start_hex, end_hex, len, path, reason}]`, plus `truncated`. When a bound cut the scan short, `truncated_by` is `max_hits` or `max_bytes`.
+
+`search_memory` takes exactly one of these:
+- `pattern_hex`: up to 4096 bytes, spaces allowed;
+- `string`: its UTF-8 bytes, without a NUL;
+- `value {int, size: 1|2|4|8, endian: little|big}`: `int` is a number, `"0x.."` or `"-3"`, and must fit `size`.
+
+Overlapping matches all count: `AAAA` is found at four places in `AAAAAAA`. `align` (1, 2, 4, 8 or 16) keeps only hits at multiples of it, and an unaligned match never hides an aligned one it overlaps. The result also has `pattern_hex`.
+
+A match is looked for inside one mapping at a time: one that spans two adjacent mappings (a mapping `mprotect` split in two, or two neighbouring anonymous mappings) is not found.
+
+Cost: a scan holds the session for its whole read, so other tool calls wait for it. In a release build a 2 GiB `max_bytes` scan holds it for about 280 ms, and a scan of about 200 MiB for about 40 ms.
+
+`who_points_to {addr, len = 1}` reads 8-byte aligned words whose value lies in `[addr, addr + len)`; pass an object's size to catch interior pointers. A range that starts unaligned is read from its first aligned word, and a word across the end of a 1 MiB read chunk is still read whole. Each hit adds `value_hex` and `target_offset`, and `target {addr_hex, len, where}` describes the range.
+
+`telescope {addr, words = 8 (max 64), depth = 3 (max 16)}` follows each word as a chain of up to `depth` dereferences. Each link is `{value_hex, label}`, where `label` is the addr_info summary, or empty for a value that is not a pointer. The chain's `end` says why it stopped:
+
+| `end` | When |
+|---|---|
+| `null` | the value is 0 (shown as `NULL`) |
+| `value` | the value points into no mapping, so it is plain data |
+| `string` | the memory it points at starts with 4 or more printable characters and is not itself a pointer; `string` has a preview of up to 48 characters |
+| `cycle` | the chain reached an address it already followed |
+| `depth` | the depth limit was reached |
+| `unreadable` | the memory it points at cannot be read |
+
+Each word also has a `line`, for example `+0x00: 0x4052a0 <[heap] +0x2a0> -> 0x4052e0 <[heap] +0x2e0> -> NULL`. If the words at `addr` cannot be read, the call is refused with the address's class.
 
 ## get_regs
 

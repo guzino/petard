@@ -90,6 +90,7 @@ mod resume;
 mod run_to;
 mod runtime_info;
 mod sanitizer;
+mod scan_tools;
 mod signal_ops;
 mod step;
 mod step_off;

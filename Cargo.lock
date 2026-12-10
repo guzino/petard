@@ -2862,6 +2862,7 @@ dependencies = [
  "hex",
  "iced-x86",
  "libc",
+ "memchr",
  "nix",
  "object",
  "ring",

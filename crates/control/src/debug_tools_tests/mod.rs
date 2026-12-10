@@ -30,6 +30,7 @@
 //! - `proc_events`: Fork, vfork, exec and clone events on stops.
 //! - `run_to`: `step_over`, `step_out` with the return value, and `run_to`.
 //! - `sanitizer`: AddressSanitizer targets stopped at the bad access.
+//! - `scan`: `search_memory`, `who_points_to` and `telescope`: patterns, dangling refs, chains.
 //! - `signals`: Siginfo on signal stops, signal policy and `send_signal`.
 //! - `stdin`: `launch {stdin}` from a text, a project file, a pipe (`write_stdin`) and a pty.
 //! - `sigstop`: Signal events and the user's SIGSTOP merged with Petard's own.
@@ -83,6 +84,7 @@ mod pins;
 mod proc_events;
 mod run_to;
 mod sanitizer;
+mod scan;
 mod signals;
 mod sigstop;
 mod stdin;
