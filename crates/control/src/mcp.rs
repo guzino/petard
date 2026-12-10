@@ -263,6 +263,7 @@ pub fn is_debugger_tool(name: &str) -> bool {
             | "unpin_memory"
             | "list_pins"
             | "memory_diff"
+            | "dirty_pages"
             | "get_regs"
             | "set_regs"
             | "force_return"
@@ -576,6 +577,20 @@ pub fn tool_schemas() -> Value {
                         "required": ["target"],
                         "description": "Compare with the same range in another target instead"
                     }
+                }
+            }
+        },
+        {
+            "name": "dirty_pages",
+            "description": "Which pages a run wrote (#502), from the kernel's soft-dirty bits. At a stop, arm: true clears the target's bits (writable regions over 256 MiB are skipped unless include_large; diff: true also copies writable memory, at most 32 MiB, to byte-diff against later). At a later stop, {} lists the writable pages written since: regions [{region, path, perms, start_hex, end_hex, pages, ranges: [{start_hex, end_hex, pages, label, class, sections, symbols, also_petard}]}] with coalesced ranges (at most 50; ranges_total, truncated), the addr_info label of each range and, in a module image, the data symbols it holds; total_pages, since_epoch, method (pagemap_scan on Linux 6.7+, else pagemap). Pages only Petard wrote (write_memory, breakpoints in writable memory) are left out and counted in petard_only_pages; a page the program wrote as well has also_petard. With an arm-time copy, diff lists changed byte spans [{addr_hex, span, old_hex, new_hex, bytes}] (at most 100, only when at most 256 pages were written). rearm: true arms again after the report. method: auto (default), pagemap or pagemap_scan. An exec drops the arm; after the target exits the report is an error. Without soft-dirty support (kernel without CONFIG_MEM_SOFT_DIRTY) the result is {supported: false, status: unsupported, reason}.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "arm": { "type": "boolean", "description": "Clear the soft-dirty bits now (start a new interval)" },
+                    "diff": { "type": "boolean", "description": "With arm: copy writable memory to diff against; with a report: false skips the diff" },
+                    "include_large": { "type": "boolean", "description": "With arm: also scan writable regions over 256 MiB" },
+                    "rearm": { "type": "boolean", "description": "After the report, arm again" },
+                    "method": { "type": "string", "enum": ["auto", "pagemap", "pagemap_scan"], "description": "How the bits are read (default auto: pagemap_scan when the kernel has it)" }
                 }
             }
         },
@@ -1575,6 +1590,7 @@ pub(crate) async fn call_tool_with_meta(
                 };
                 app.session.memory_diff(pin_id, since, against)
             }
+            "dirty_pages" => app.session.dirty_pages(&args),
             "write_memory" => {
                 let addr = app.session.resolve_addr(args.get("addr").unwrap_or(&Value::Null))?;
                 // By field name (#309): addr is the struct instance, type + field + value

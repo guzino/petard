@@ -360,6 +360,7 @@ impl DebugSession {
         let Some(pid) = self.active_pid else {
             return;
         };
+        self.dirty.exec(pid);
         let Ok(slot) = self.active_slot_mut() else {
             return;
         };

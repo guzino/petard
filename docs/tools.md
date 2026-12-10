@@ -384,6 +384,47 @@ Every stop that `continue` or `step` hands back re-reads each pin of that target
 
 `memory_diff {pin_id?, since?, against?}` compares now, on demand, without moving the snapshots: `since: "last_stop"` (default, what the next stop would report), `since: "pin"` (the bytes at pin time), or `against: {target: "pid:N"}`, the same addresses in another target of this session. After a `fork` the addresses are the same in parent and child: attach the child (its pid is in the stop's fork `events`), `select_target` the parent and `memory_diff {against: {target: "pid:<child>"}}`; rows then read `old` from the child and `new` from the parent. Rows are as in `changed`, at most 200 (`truncated`, `changed_total`), with `pins [{pin, live, changed, unreadable?, unreadable_in_other?, error?}]`.
 
+## dirty_pages
+
+Which pages a run wrote (#502), for "what did this call touch" questions: you do not need to know in advance where to look, as you do with pins. It uses the kernel's soft-dirty bits.
+
+**Arm and report.**
+
+- `dirty_pages {arm: true}` at a stop writes `4` to `/proc/<pid>/clear_refs`. This clears the soft-dirty bit of every page of the target.
+- `dirty_pages {}` at a later stop lists the writable pages written since, per mapping.
+
+**How the bits are read.**
+
+- On Linux 6.7+, one `PAGEMAP_SCAN` ioctl returns the ranges (`method: "pagemap_scan"`).
+- Otherwise, 8-byte `/proc/<pid>/pagemap` entries are read 4096 at a time through one fixed buffer, and bit 55 is tested (`method: "pagemap"`).
+- `method` picks one: `auto` (the default), `pagemap` or `pagemap_scan`. The report names the one it used.
+- Support is probed once, on a page of petard-control itself. On a kernel without `CONFIG_MEM_SOFT_DIRTY`, the result is `{supported: false, status: "unsupported", reason}` instead of an empty list.
+
+**Which regions are scanned.** Only writable regions. Regions over 256 MiB (ASan shadow, huge `MAP_NORESERVE` arenas) are listed in `skipped` unless you arm with `include_large: true`.
+
+**The report:**
+
+| Field | Meaning |
+|---|---|
+| `regions` | `[{region, path, perms, start_hex, end_hex, pages, ranges}]`, one per mapping with written pages |
+| `ranges` | Coalesced page ranges `{start_hex, end_hex, pages, label, class, sections, symbols, also_petard}`. `label` and `class` come from `addr_info` for the range start. `sections` lists every module section the range overlaps. `symbols` names the sized data symbols in the range (up to 8) when it is in a module image, such as a global in `.data` or `.bss`. |
+| `total_pages`, `ranges_total` | Every written page and range; at most 50 ranges are listed (`truncated`) |
+| `petard_only_pages` | Pages left out because only Petard wrote them |
+| `since_epoch`, `armed_ms_ago` | Which arm the report is relative to |
+| `diff`, `diff_truncated`, `diff_note`, `diff_uncopied_pages` | Byte diffs, when the arm took a copy |
+
+**Petard's own writes.** These also set soft-dirty: `write_memory`, `write_memory` by field, and int3 bytes in writable (JIT) memory. While a target is armed, petard-control keeps each page it writes, as it was before its first write there, together with which bytes it wrote (up to 1024 pages).
+
+- A page where no other byte changed is left out and counted in `petard_only_pages`.
+- A page where another byte changed was written by the program too. It is listed with `also_petard: true`.
+- If a write landed on a page the program had already changed since the arm, that page counts as Petard's alone. The program wrote its bytes before Petard's copy was taken.
+
+**Byte diffs.** `arm: true, diff: true` copies the writable regions at arm time, at most 32 MiB; `diff_copy` says how much was copied and what was not. A later report then lists the changed byte spans of the written pages against that copy: `{addr_hex, span, old_hex, new_hex, bytes}`, the same rows `memory_diff` gives an untyped pin. At most 100 rows are listed, and only when at most 256 pages were written. Otherwise `diff_note` says why there is no diff. `diff: false` on a report skips the diff.
+
+**Re-arming.** `rearm: true` on a report arms again right after it, so consecutive calls cover consecutive intervals. Clearing the bits costs one extra write fault per page on the next write.
+
+**Exec and exit.** An arm belongs to the target pid. An exec drops it, since the old address space is gone, and the next report says to arm again. After the target exits, the report is an error. A target held at its `exiting` stop (`stop_at_exit`) can still be reported.
+
 ## runtime_info
 
 Empty arguments. Returns language/runtime hints from the binary path, maps and loaded symbols, plus executable anonymous (JIT-like) regions. Tags the Process node and JIT-like MemoryRegion nodes in the IR.
