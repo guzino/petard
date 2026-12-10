@@ -150,6 +150,8 @@ pub fn classify(tool: &str) -> ToolClass {
         "pin_memory" | "unpin_memory" | "list_pins" | "memory_diff" => ("observe", false, false),
         // ASan shadow memory (#500): reading it observes; poisoning writes the target.
         "asan_shadow" => ("observe", false, false),
+        // The syscalls the sandbox denied the target (#492): evidence, read only.
+        "sandbox_denials" => ("observe", false, false),
         // Written pages (#502): arming clears the kernel's soft-dirty bits, never memory.
         "dirty_pages" => ("observe", false, false),
         "continue" | "step" | "step_over" | "step_out" | "run_to" | "stop" => {
@@ -162,6 +164,9 @@ pub fn classify(tool: &str) -> ToolClass {
         "set_breakpoint" | "remove_breakpoint" | "catch_syscall" | "signal_policy" => {
             ("breakpoints", true, true)
         }
+        // Stops every thread at each syscall from then on (#492): how the target runs
+        // changes, its state does not.
+        "sandbox_audit" => ("breakpoints", true, false),
         "write_memory" | "set_regs" | "force_return" | "send_signal" | "write_stdin"
         | "asan_poison" => ("mutate-live", true, true),
         "workspace_write" | "workspace_patch" => ("mutate-source", true, true),
@@ -958,6 +963,8 @@ mod tests {
         "list_targets",
         "select_target",
         "list_threads",
+        "sandbox_audit",
+        "sandbox_denials",
         "heap_chunk",
         "heap_bins",
         "asan_shadow",

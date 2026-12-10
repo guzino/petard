@@ -248,6 +248,7 @@ impl DebugSession {
                 syscall_catches: BTreeMap::new(),
                 signal_policy: SignalPolicy::default(),
                 stdin: None,
+                sandbox_audit: None,
                 input: None,
             },
         );

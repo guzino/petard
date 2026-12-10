@@ -583,6 +583,8 @@ pub fn is_debugger_tool(name: &str) -> bool {
             | "list_pins"
             | "memory_diff"
             | "thread_census"
+            | "sandbox_audit"
+            | "sandbox_denials"
     )
 }
 
@@ -1265,6 +1267,7 @@ fn changes_state(tool: &str) -> bool {
             | "signal_policy"
             | "send_signal"
             | "write_stdin"
+            | "sandbox_audit"
             | "restore_snapshot"
             | "workspace_write"
             | "workspace_patch"

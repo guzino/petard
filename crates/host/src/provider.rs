@@ -2193,6 +2193,8 @@ pub fn is_debugger_tool(name: &str) -> bool {
             | "list_pins"
             | "memory_diff"
             | "thread_census"
+            | "sandbox_audit"
+            | "sandbox_denials"
     )
 }
 
