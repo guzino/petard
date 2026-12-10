@@ -390,8 +390,20 @@ impl From<std::io::Error> for ReviewError {
         if beneath::is_replaced(&e) {
             return root_replaced(&e.to_string());
         }
+        if beneath::is_base_missing(&e) {
+            return root_missing(&e.to_string());
+        }
         Self::internal(e.to_string())
     }
+}
+
+/// A directory the review reads from is gone (#825): it is not an empty tree, and
+/// nothing is read, shown, proposed or signed from it until it is back.
+fn root_missing(what: &str) -> ReviewError {
+    ReviewError::conflict(json!({
+        "reason": "root_missing",
+        "error": format!("{what}; nothing is read from it until it is back"),
+    }))
 }
 
 /// A directory the review reads from was replaced by a symlink or another directory
@@ -504,6 +516,28 @@ struct Session {
     baseline: Manifest,
     baseline_hash: String,
     revs: BTreeMap<u32, RevisionRecord>,
+    /// While a revision is being frozen: its number and the store path (below the
+    /// session directory) of the tree it is staged in, read as that revision's tree until
+    /// the stage is renamed into place (#825).
+    staged: Option<(u32, String)>,
+}
+
+/// Removes a directory when dropped, unless disarmed: a revision being frozen leaves
+/// nothing behind when any step fails (#825).
+struct RemoveOnDrop(Option<PathBuf>);
+
+impl RemoveOnDrop {
+    fn disarm(&mut self) {
+        self.0 = None;
+    }
+}
+
+impl Drop for RemoveOnDrop {
+    fn drop(&mut self) {
+        if let Some(dir) = self.0.take() {
+            let _ = fs::remove_dir_all(dir);
+        }
+    }
 }
 
 impl Session {
@@ -538,9 +572,29 @@ fn store_read(dir: &Path, sub: &str, rel: &str) -> Option<Vec<u8>> {
     beneath::read(beneath::Base::store(&projects, &sub), rel)
 }
 
-/// Refuses a project root that a symlink or another directory replaced (#782).
+/// Refuses a project root that a symlink or another directory replaced (#782), or that
+/// is gone (#825): a vanished root is not an empty tree whose change set deletes
+/// everything, it is a root nothing can be read from.
 fn check_root(root: beneath::Base) -> ReviewResult<()> {
-    beneath::check(root).map_err(ReviewError::from)
+    match beneath::check(root) {
+        Ok(true) => Ok(()),
+        Ok(false) => Err(root_missing(&format!(
+            "the project root {} is gone",
+            root.path.display()
+        ))),
+        Err(e) => Err(e.into()),
+    }
+}
+
+/// Whether the session's baseline copy in the review store is in place (#825): a
+/// project without a base commit diffs against it, so without it the old side is not
+/// known.
+fn baseline_copy_present(session: &Session) -> bool {
+    let (projects, sub) = store_sub(&session.dir, "baseline");
+    matches!(
+        beneath::check(beneath::Base::store(&projects, &sub)),
+        Ok(true)
+    )
 }
 
 struct LiveTree {
@@ -679,6 +733,7 @@ impl ReviewStore {
             dir,
             baseline,
             revs,
+            staged: None,
         })
     }
 
@@ -751,6 +806,7 @@ impl ReviewStore {
                 dir,
                 baseline,
                 revs: BTreeMap::new(),
+                staged: None,
             }
         };
         write_json(&session.dir.join("state.json"), &session.state)?;
@@ -901,18 +957,26 @@ impl ReviewStore {
             return Ok(());
         };
         let started = Instant::now();
-        let (manifest, git_unavailable) = match git_live_manifest(session) {
+        // The scan reads every path through one handle on the root (#825): a root moved
+        // away mid-scan does not make the files read after it look deleted.
+        let held = beneath::hold(session.root_base())?;
+        let base = session.root_base().through(&held);
+        let (manifest, git_unavailable) = match git_live_manifest(session, base) {
             Some(manifest) => (manifest, false),
             // A project without a repository has no ignore rules to apply (and nothing
             // to commit onto). One whose git did not answer, or whose baseline came from
             // git and whose `.git` is now gone or unreadable, may hold ignored files.
             None => (
-                scan_tree(session.root_base())?,
+                scan_tree(base)?,
                 session.state.baseline_source == "git"
                     || (session.state.git_head.is_some()
                         && session.state.root.join(".git").exists()),
             ),
         };
+        // What was read is the registered root's; it stands only if the root is still in
+        // place, where git and the view's reads find it.
+        check_root(session.root_base())?;
+        drop(held);
         let scan_cost = started.elapsed();
         let hash = tree_hash(&manifest);
         let changed_at_ms = match &self.live {
@@ -1046,29 +1110,26 @@ impl ReviewStore {
         }
 
         let n = latest + 1;
-        let dir = rev_dir(&session.dir, n);
-        if dir.exists() {
-            fs::remove_dir_all(&dir)?;
+        // The revision is built in a stage directory and renamed to `rev-N` only when all
+        // of it is written; any failure on the way removes the stage, so no `rev-N` that
+        // was never proposed is left (#825). The root is held before anything is created,
+        // and the files are copied through that one handle, as the scan read them.
+        let held = beneath::hold(session.root_base())?;
+        let stage_name = format!(".rev-{n}.tmp-{}", std::process::id());
+        let stage = session.dir.join("revs").join(&stage_name);
+        if stage.exists() {
+            fs::remove_dir_all(&stage)?;
         }
-        let tree = dir.join("tree");
+        let mut stage_guard = RemoveOnDrop(Some(stage.clone()));
+        let tree = stage.join("tree");
         fs::create_dir_all(&tree)?;
         for path in changed_paths(&session.baseline, &live.manifest) {
             if live.manifest.contains_key(&path) {
-                copy_rel(session.root_base(), &tree, &path)?;
+                copy_rel(session.root_base().through(&held), &tree, &path)?;
             }
         }
-        let files = diff_trees(
-            session,
-            None,
-            TreeRef::Baseline,
-            TreeRef::Live,
-            &live.manifest,
-            None,
-            None,
-        );
-        let stats = DiffStats::of(&files);
-        let (patch, _) = patch_trees(session, TreeRef::Baseline, TreeRef::Live, &live.manifest);
-        fs::write(dir.join("DIFF.patch"), patch)?;
+        drop(held);
+        check_root(session.root_base())?;
         let since_ms = session
             .revs
             .get(&latest)
@@ -1111,20 +1172,30 @@ impl ReviewStore {
             tree_sha256: None,
             ir_version: ir.version,
             ir_nodes: ir_node_map(ir),
-            stats,
+            stats: DiffStats::default(),
         };
         apply_propose_args(&mut rec, args);
-        // The fingerprint the person will sign: read back from the frozen tree itself.
+        // The stats, DIFF.patch and the fingerprint the person will sign are all read
+        // back from the frozen tree itself, never from the root again.
         session.revs.insert(n, rec.clone());
-        rec.tree_sha256 = change_set_hash(session, TreeRef::Rev(n), &live.manifest);
-        if !rec.memory_ops.is_empty() {
-            write_json(&dir.join("memory_ops.json"), &rec.memory_ops)?;
+        session.staged = Some((n, format!("revs/{stage_name}/tree")));
+        let staged = write_staged_revision(session, &stage, &review_root, rec);
+        session.staged = None;
+        session.revs.remove(&n);
+        let rec = staged?;
+        let stats = rec.stats;
+        let dir = rev_dir(&session.dir, n);
+        if dir.exists() {
+            // Left by a build that froze in place; never a revision (it is past `latest_rev`).
+            fs::remove_dir_all(&dir)?;
         }
-        write_json(&dir.join("rev.json"), &rec)?;
-        snapshot_ir_artifacts(&review_root, &dir)?;
-        session.state.latest_rev = n;
-        session.state.status = ProjectionStatus::Proposed;
-        session.state.history.push(RevisionBrief {
+        fs::rename(&stage, &dir)?;
+        stage_guard.disarm();
+        let mut dir_guard = RemoveOnDrop(Some(dir.clone()));
+        let mut state = session.state.clone();
+        state.latest_rev = n;
+        state.status = ProjectionStatus::Proposed;
+        state.history.push(RevisionBrief {
             rev: n,
             status: ProjectionStatus::Proposed,
             summary: rec.summary.clone(),
@@ -1135,7 +1206,9 @@ impl ReviewStore {
             tree_sha256: rec.tree_sha256.clone(),
             signed: None,
         });
-        write_json(&session.dir.join("state.json"), &session.state)?;
+        write_json(&session.dir.join("state.json"), &state)?;
+        dir_guard.disarm();
+        session.state = state;
         let out = propose_summary(session, &rec, false);
         session.revs.insert(n, rec);
         Ok(out)
@@ -1261,9 +1334,14 @@ impl ReviewStore {
             }
             _ => Err(()),
         };
+        // Without a base commit the old side is the baseline copy in the review store; if
+        // that is gone or replaced, the diff would be against nothing (#825).
         let base_unverified = matches!(base, TreeRef::Baseline)
-            && session.state.git_head.is_some()
-            && git_old.is_err();
+            && if session.state.git_head.is_some() {
+                git_old.is_err()
+            } else {
+                !baseline_copy_present(session)
+            };
         let base_commit = session.state.git_head.as_ref().map(|sha| BaseCommit {
             sha: sha.clone(),
             subject: git_old
@@ -1694,7 +1772,8 @@ impl ReviewStore {
 
     /// `POST /api/review/revisions/last`: delete the newest revision directory.
     ///
-    /// The number is the highest `revs/rev-<N>` folder in the session store.
+    /// The number is the highest `revs/rev-<N>` folder in the session store that holds a
+    /// `rev.json`.
     /// Callers do not pass a revision id, and this does not use a counter only
     /// the current process minted. Earlier revisions, the session, the baseline,
     /// snapshots, and the working tree stay.
@@ -1812,6 +1891,9 @@ impl ReviewStore {
     pub fn patch(&mut self, scope: DiffScope, rev: Option<u32>) -> ReviewResult<String> {
         self.require_session()?;
         let session = self.session.as_ref().expect("session");
+        // It reads only frozen trees, but answers as the view does while the project
+        // root is gone or replaced (#825).
+        check_root(session.root_base())?;
         let n = rev.unwrap_or(session.state.latest_rev);
         let Some(rec) = session.revs.get(&n) else {
             return Err(ReviewError::not_found(
@@ -2202,11 +2284,36 @@ fn check_signed_tree(
     Ok(())
 }
 
+/// Writes the revision `rec` describes into `stage`, where its tree was copied and where
+/// `session.staged` points reads of it: stats and DIFF.patch from the frozen bytes, the
+/// fingerprint, `memory_ops.json`, `rev.json` and the IR snapshot (#825).
+fn write_staged_revision(
+    session: &Session,
+    stage: &Path,
+    review_root: &Path,
+    mut rec: RevisionRecord,
+) -> ReviewResult<RevisionRecord> {
+    let n = TreeRef::Rev(rec.rev);
+    let manifest = rec.manifest.clone();
+    let files = diff_trees(session, None, TreeRef::Baseline, n, &manifest, None, None);
+    rec.stats = DiffStats::of(&files);
+    let (patch, _) = patch_trees(session, TreeRef::Baseline, n, &manifest);
+    fs::write(stage.join("DIFF.patch"), patch)?;
+    rec.tree_sha256 = change_set_hash(session, n, &manifest);
+    if !rec.memory_ops.is_empty() {
+        write_json(&stage.join("memory_ops.json"), &rec.memory_ops)?;
+    }
+    write_json(&stage.join("rev.json"), &rec)?;
+    snapshot_ir_artifacts(review_root, stage)?;
+    Ok(rec)
+}
+
 fn rev_dir(session_dir: &Path, n: u32) -> PathBuf {
     session_dir.join("revs").join(format!("rev-{n}"))
 }
 
-/// Directory names under `revs/`, not `rev.json` and not an in-memory counter.
+/// Directory names under `revs/` that hold a `rev.json` (whether or not this build can
+/// parse it), not an in-memory counter.
 fn stored_revision_numbers(session_dir: &Path) -> ReviewResult<Vec<u32>> {
     let revs = session_dir.join("revs");
     if !revs.is_dir() {
@@ -2228,7 +2335,9 @@ fn stored_revision_numbers(session_dir: &Path) -> ReviewResult<Vec<u32>> {
         let Ok(n) = rest.parse::<u32>() else {
             continue;
         };
-        if n > 0 {
+        // A revision directory holds its `rev.json` (#825): one without it was never
+        // proposed. Stage directories (`.rev-N.tmp-<pid>`) do not match `rev-N` at all.
+        if n > 0 && entry.path().join("rev.json").is_file() {
             nums.push(n);
         }
     }
@@ -2318,6 +2427,8 @@ fn read_tree_file(session: &Session, t: TreeRef, rel: &str) -> Option<Vec<u8>> {
             let entry = session.revs.get(&n)?.manifest.get(rel)?;
             if session.baseline.get(rel) == Some(entry) {
                 store_read(&session.dir, "baseline", rel)
+            } else if let Some((_, stage)) = session.staged.as_ref().filter(|(s, _)| *s == n) {
+                store_read(&session.dir, stage, rel)
             } else {
                 store_read(&session.dir, &format!("revs/rev-{n}/tree"), rel)
             }
@@ -2492,10 +2603,14 @@ fn capture_baseline(
             }
         }
     }
-    let manifest = scan_tree(root_base)?;
+    // Scanned and copied through one handle on the root, then checked in place (#825).
+    let held = beneath::hold(root_base)?;
+    let manifest = scan_tree(root_base.through(&held))?;
     for path in manifest.keys() {
-        copy_rel(root_base, &base, path)?;
+        copy_rel(root_base.through(&held), &base, path)?;
     }
+    drop(held);
+    check_root(root_base)?;
     Ok((manifest, "tree".into()))
 }
 
@@ -2524,7 +2639,7 @@ pub fn scan_tree(base: beneath::Base) -> std::io::Result<Manifest> {
 /// An error reading the project tree, naming the path (#782): a file control may not
 /// read (mode 000) fails the scan, and the message says which one.
 fn cannot_read(rel: &str, e: std::io::Error) -> std::io::Error {
-    if beneath::is_replaced(&e) {
+    if beneath::is_replaced(&e) || beneath::is_base_missing(&e) {
         return e;
     }
     std::io::Error::new(e.kind(), format!("cannot read project file {rel}: {e}"))
@@ -2599,9 +2714,10 @@ fn file_entry(
 /// signing, bytes the file no longer has.
 /// `None` means "fall back to a full `scan_tree`" (and, with a base commit, nothing is
 /// signable).
-fn git_live_manifest(session: &Session) -> Option<Manifest> {
+///
+/// `base` is the session's root, held for the whole scan (#825).
+fn git_live_manifest(session: &Session, base: beneath::Base) -> Option<Manifest> {
     let root = &session.state.root;
-    let base = session.root_base();
     if !root.join(".git").exists() {
         return None;
     }
@@ -4122,7 +4238,7 @@ mod tests {
         fs::write(env.root.join(".git/info/exclude"), "notes/\n").unwrap();
 
         let session = store.session.as_ref().unwrap();
-        let live = git_live_manifest(session).expect("git fast path");
+        let live = git_live_manifest(session, session.root_base()).expect("git fast path");
         assert_eq!(
             live.keys().collect::<Vec<_>>(),
             vec![".gitignore", "src/a.c", "src/new file.c"]
@@ -4138,7 +4254,7 @@ mod tests {
         // HEAD moved under a frozen revision: the listing does not depend on HEAD.
         let mut moved = store.session.take().unwrap();
         moved.state.git_head = Some("0".repeat(40));
-        assert_eq!(git_live_manifest(&moved), Some(live));
+        assert_eq!(git_live_manifest(&moved, moved.root_base()), Some(live));
     }
 
     #[test]
@@ -5867,7 +5983,7 @@ mod tests {
         }
 
         let session = store.session.as_ref().unwrap();
-        let live = git_live_manifest(session).expect("git fast path");
+        let live = git_live_manifest(session, session.root_base()).expect("git fast path");
         assert_eq!(live, status_live_manifest(session));
         let paths: Vec<&str> = live.keys().map(String::as_str).collect();
         for want in [
@@ -6652,6 +6768,318 @@ mod tests {
                 assert!(!patch.contains("OUTSIDE_SECRET_TEXT"), "{which}");
             }
         }
+    }
+
+    /// #825: a project root that is gone is not an empty tree whose change set deletes
+    /// everything. The view, patch, export and `project` answer `409 root_missing`; with
+    /// the root back, the project works as before.
+    #[test]
+    fn a_missing_project_root_is_not_read_as_empty() {
+        for git in [false, true] {
+            let env = Env::new("review-825-root-missing");
+            env.write("src/a.c", "int a;\n");
+            let head = git.then(|| env.commit_all());
+            let mut store = env.signed_store();
+            store
+                .register_session("p1", &env.root, head.as_deref(), &IrGraph::new())
+                .unwrap();
+            env.write("src/a.c", "int a = 1;\n");
+            let before = live_view(&mut store);
+            assert_eq!(shown_paths(&before), ["src/a.c:Modified"], "git={git}");
+
+            let away = env.workspace.join("p1.away");
+            fs::rename(&env.root, &away).unwrap();
+            store.mark_dirty();
+            let got = |e: ReviewError| (e.status, reason(&e).to_string());
+            let want = (409, "root_missing".to_string());
+            let view = store.view(&IrGraph::new(), Vec::new(), ViewQuery::default());
+            assert_eq!(got(view.unwrap_err()), want, "git={git}");
+            let patch = store.patch(DiffScope::Cumulative, None);
+            assert_eq!(got(patch.unwrap_err()), want, "git={git}");
+            let export = store.export_files("p1", 1, "x");
+            assert_eq!(got(export.unwrap_err()), want, "git={git}");
+            let proposed = store.propose(&IrGraph::new(), &[], &args("fix bound"));
+            assert_eq!(got(proposed.unwrap_err()), want, "git={git}");
+            assert_eq!(store.latest_rev(), 0, "nothing was frozen");
+
+            fs::rename(&away, &env.root).unwrap();
+            let after = live_view(&mut store);
+            assert_eq!(shown_paths(&after), ["src/a.c:Modified"], "git={git}");
+            assert_eq!(after.tree_sha256, before.tree_sha256, "git={git}");
+            store
+                .propose(&IrGraph::new(), &[], &args("fix bound"))
+                .unwrap();
+        }
+    }
+
+    /// Moves `root` to `away` when the scan opens its `from`-th file under `src/`, and
+    /// back at the `to`-th (#825).
+    fn move_root_mid_scan(root: &Path, away: &Path, from: usize, to: Option<usize>) {
+        let (root, away) = (root.to_path_buf(), away.to_path_buf());
+        let seen = std::rc::Rc::new(std::cell::Cell::new(0usize));
+        crate::beneath::TEST_BEFORE_OPEN.with(|h| {
+            *h.borrow_mut() = Some(Box::new(move |rel: &str| {
+                if !rel.starts_with("src/") {
+                    return;
+                }
+                seen.set(seen.get() + 1);
+                if seen.get() == from {
+                    fs::rename(&root, &away).unwrap();
+                }
+                if Some(seen.get()) == to {
+                    fs::rename(&away, &root).unwrap();
+                }
+            }));
+        });
+    }
+
+    fn clear_scan_hook() {
+        crate::beneath::TEST_BEFORE_OPEN.with(|h| *h.borrow_mut() = None);
+    }
+
+    /// #825: a root moved away in the middle of a scan never gives a change set in which
+    /// the files read after the move are Deleted. Moved away and back, the scan read the
+    /// whole root and the view is the same as before; moved away and left there, the
+    /// view and `project` answer `409 root_missing` and nothing is frozen.
+    #[test]
+    fn a_root_moved_away_mid_scan_is_never_a_partial_deleted_set() {
+        for git in [false, true] {
+            let env = Env::new("review-825-mid-scan");
+            let files: Vec<String> = (0..20).map(|i| format!("src/f{i:02}.c")).collect();
+            for f in &files {
+                env.write(f, "int a;\n");
+            }
+            let head = git.then(|| env.commit_all());
+            let mut store = env.signed_store();
+            store
+                .register_session("p1", &env.root, head.as_deref(), &IrGraph::new())
+                .unwrap();
+            for f in &files {
+                env.write(f, "int a = 1;\n");
+            }
+            let before = live_view(&mut store);
+            let all: Vec<String> = files.iter().map(|f| format!("{f}:Modified")).collect();
+            assert_eq!(shown_paths(&before), all, "git={git}");
+            assert_eq!(before.tree_sha256.len(), 64, "git={git}");
+            let away = env.workspace.join("p1.away");
+
+            move_root_mid_scan(&env.root, &away, 5, Some(12));
+            store.mark_dirty();
+            let view = store.view(&IrGraph::new(), Vec::new(), ViewQuery::default());
+            clear_scan_hook();
+            let view = view.unwrap();
+            assert_eq!(shown_paths(&view), all, "git={git}");
+            assert_eq!(view.tree_sha256, before.tree_sha256, "git={git}");
+
+            let got = |e: ReviewError| (e.status, reason(&e).to_string());
+            let want = (409, "root_missing".to_string());
+            move_root_mid_scan(&env.root, &away, 5, None);
+            store.mark_dirty();
+            let view = store.view(&IrGraph::new(), Vec::new(), ViewQuery::default());
+            clear_scan_hook();
+            assert_eq!(got(view.unwrap_err()), want, "git={git}");
+            fs::rename(&away, &env.root).unwrap();
+
+            move_root_mid_scan(&env.root, &away, 5, None);
+            let proposed = store.propose(&IrGraph::new(), &[], &args("fix bound"));
+            clear_scan_hook();
+            assert_eq!(got(proposed.unwrap_err()), want, "git={git}");
+            assert_eq!(store.latest_rev(), 0, "nothing was frozen, git={git}");
+            fs::rename(&away, &env.root).unwrap();
+
+            store
+                .propose(&IrGraph::new(), &[], &args("fix bound"))
+                .unwrap();
+            store.mark_dirty();
+            let query = ViewQuery {
+                rev: Some(1),
+                ..ViewQuery::default()
+            };
+            let rev1 = store.view(&IrGraph::new(), Vec::new(), query).unwrap();
+            assert_eq!(shown_paths(&rev1), all, "git={git}");
+            assert_eq!(rev1.tree_sha256, before.tree_sha256, "git={git}");
+        }
+    }
+
+    /// Runs `act` once, when `rel` is opened for the `nth` time (#825).
+    fn on_nth_open(rel: &'static str, nth: usize, act: impl Fn() + 'static) {
+        let seen = std::rc::Rc::new(std::cell::Cell::new(0usize));
+        crate::beneath::TEST_BEFORE_OPEN.with(|h| {
+            *h.borrow_mut() = Some(Box::new(move |r: &str| {
+                if r == rel {
+                    seen.set(seen.get() + 1);
+                    if seen.get() == nth {
+                        act();
+                    }
+                }
+            }));
+        });
+    }
+
+    fn rev_dir_names(env: &Env) -> Vec<String> {
+        let mut names: Vec<String> = fs::read_dir(env.review.join("projects/p1/revs"))
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        names.sort();
+        names
+    }
+
+    /// #825: a `project` that fails while it copies the tree (a file deleted, or the
+    /// root moved away, in the middle of the copy) leaves no revision directory and no
+    /// stage behind, and deleting the last revision still deletes the real one.
+    #[test]
+    fn a_failed_freeze_leaves_no_revision_directory() {
+        for git in [false, true] {
+            for case in ["file deleted", "root moved away"] {
+                let env = Env::new("review-825-failed-freeze");
+                let files: Vec<String> = (0..10).map(|i| format!("src/f{i:02}.c")).collect();
+                for f in &files {
+                    env.write(f, "int a;\n");
+                }
+                let head = git.then(|| env.commit_all());
+                let mut store = env.signed_store();
+                store
+                    .register_session("p1", &env.root, head.as_deref(), &IrGraph::new())
+                    .unwrap();
+                env.write("src/f00.c", "int a = 1;\n");
+                store
+                    .propose(&IrGraph::new(), &[], &args("fix bound"))
+                    .unwrap();
+                for f in &files {
+                    env.write(f, "int a = 2;\n");
+                }
+
+                // The scan opens src/f00.c once; the copy into the revision is the second.
+                let (root, away) = (env.root.clone(), env.workspace.join("p1.away"));
+                let last = env.root.join("src/f09.c");
+                match case {
+                    "file deleted" => on_nth_open("src/f00.c", 2, move || {
+                        fs::remove_file(&last).unwrap();
+                    }),
+                    _ => on_nth_open("src/f00.c", 2, move || {
+                        fs::rename(&root, &away).unwrap();
+                    }),
+                }
+                let proposed = store.propose(&IrGraph::new(), &[], &args("fix bound"));
+                clear_scan_hook();
+                let err = proposed.unwrap_err();
+                if case == "root moved away" {
+                    assert_eq!((err.status, reason(&err)), (409, "root_missing"));
+                    fs::rename(env.workspace.join("p1.away"), &env.root).unwrap();
+                }
+                assert_eq!(store.latest_rev(), 1, "git={git} {case}");
+                assert_eq!(rev_dir_names(&env), ["rev-1"], "git={git} {case}");
+
+                let deleted = store.delete_last_revision().unwrap();
+                assert_eq!(deleted["deleted_revision"], 1, "git={git} {case}");
+                assert_eq!(store.latest_rev(), 0, "git={git} {case}");
+                assert!(rev_dir_names(&env).is_empty(), "git={git} {case}");
+            }
+        }
+    }
+
+    /// #825: a `rev-N` directory without a `rev.json` (left by an older build's failed
+    /// freeze) is not a revision: deleting the last revision deletes the real one.
+    #[test]
+    fn a_revision_directory_without_its_record_is_not_the_last_revision() {
+        let env = Env::new("review-825-stray-rev");
+        env.write("src/a.c", "int a;\n");
+        let mut store = env.signed_store();
+        store
+            .register_session("p1", &env.root, None, &IrGraph::new())
+            .unwrap();
+        env.write("src/a.c", "int a = 1;\n");
+        store
+            .propose(&IrGraph::new(), &[], &args("fix bound"))
+            .unwrap();
+        fs::create_dir_all(env.review.join("projects/p1/revs/rev-2/tree")).unwrap();
+        let deleted = store.delete_last_revision().unwrap();
+        assert_eq!(deleted["deleted_revision"], 1);
+        assert_eq!(store.latest_rev(), 0);
+        env.write("src/a.c", "int a = 2;\n");
+        store
+            .propose(&IrGraph::new(), &[], &args("fix bound"))
+            .unwrap();
+        assert_eq!(store.latest_rev(), 1);
+    }
+
+    /// #825: a base directory that does not exist is an error, never an empty tree.
+    #[test]
+    fn a_missing_base_is_an_error_not_an_empty_tree() {
+        let env = Env::new("review-825-missing-base");
+        let gone = env.workspace.join("gone");
+        let base = beneath::Base::plain(&gone);
+        assert!(beneath::is_base_missing(&scan_tree(base).unwrap_err()));
+        assert!(matches!(beneath::open(base, "a.c"), Err(e) if beneath::is_base_missing(&e)));
+        assert!(!beneath::check(base).unwrap());
+        assert!(beneath::hold(base).is_err());
+        let err: ReviewError = scan_tree(base).unwrap_err().into();
+        assert_eq!((err.status, reason(&err)), (409, "root_missing"));
+    }
+
+    /// #825: a baseline copy or frozen revision tree gone from the review store is never
+    /// shown as an empty change set that can be signed. A revision whose tree is gone is
+    /// tampered. Without a base commit, a view whose baseline copy is gone offers nothing
+    /// to sign. With one, the old side is read from git, never from the copy, so the view
+    /// is the same as before.
+    #[test]
+    fn a_missing_store_tree_is_not_signable_as_empty() {
+        let rev1 = |store: &mut ReviewStore| {
+            store.mark_dirty();
+            let query = ViewQuery {
+                rev: Some(1),
+                ..ViewQuery::default()
+            };
+            store.view(&IrGraph::new(), Vec::new(), query).unwrap()
+        };
+
+        let env = Env::new("review-825-rev-tree-gone");
+        env.write("src/a.c", &c_source("<"));
+        let head = env.commit_all();
+        let mut store = env.signed_store();
+        store
+            .register_session("p1", &env.root, Some(&head), &IrGraph::new())
+            .unwrap();
+        env.write("src/a.c", &c_source("<="));
+        store
+            .propose(&IrGraph::new(), &[], &args("fix bound"))
+            .unwrap();
+        assert_eq!(rev1(&mut store).tree_sha256.len(), 64);
+        fs::remove_dir_all(env.review.join("projects/p1/revs/rev-1/tree")).unwrap();
+        let v = rev1(&mut store);
+        assert!(v.tree_tampered && v.tree_sha256.is_empty());
+
+        let env = Env::new("review-825-git-baseline-gone");
+        env.write("src/a.c", &c_source("<"));
+        let head = env.commit_all();
+        let mut store = env.signed_store();
+        store
+            .register_session("p1", &env.root, Some(&head), &IrGraph::new())
+            .unwrap();
+        env.write("src/a.c", &c_source("<="));
+        let before = live_view(&mut store);
+        fs::remove_dir_all(env.review.join("projects/p1/baseline")).unwrap();
+        let after = live_view(&mut store);
+        assert_eq!(shown_paths(&after), shown_paths(&before));
+        assert_eq!(after.tree_sha256, before.tree_sha256);
+        assert_eq!(after.tree_sha256.len(), 64);
+
+        let env = Env::new("review-825-tree-baseline-gone");
+        env.write("src/a.c", &c_source("<"));
+        let mut store = env.signed_store();
+        store
+            .register_session("p1", &env.root, None, &IrGraph::new())
+            .unwrap();
+        env.write("src/a.c", &c_source("<="));
+        assert!(!live_view(&mut store).base_unverified);
+        fs::remove_dir_all(env.review.join("projects/p1/baseline")).unwrap();
+        let v = live_view(&mut store);
+        assert!(
+            v.base_unverified && v.tree_sha256.is_empty(),
+            "{:?}",
+            shown_paths(&v)
+        );
     }
 
     /// Tester perf case (run by hand, release build as shipped: `cargo test --release -p petard-control -- --ignored
