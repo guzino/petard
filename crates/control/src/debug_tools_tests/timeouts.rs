@@ -445,6 +445,44 @@ async fn continue_timeout_is_bounded_by_a_thread_in_uninterruptible_sleep() {
     tool(&state, "reset", json!({})).await;
 }
 
+// #468: only a `continue` executing right now makes MCP calls fail with
+// `target_running`. A timeout whose SIGSTOP went unanswered (`stopped: false`) returns
+// with the interrupt gate still armed; calls after it must work, `stop` and `continue`
+// among them, and the next `continue` collects the stop once the vfork child exits.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn mcp_calls_work_after_an_unanswered_timeout() {
+    use crate::mcp::test_client::{serve, Client};
+    use std::time::Duration;
+    let _serial = crate::tracer::TEST_SERIAL.lock().await;
+    let (state, _root) = pthread_state("debug-468-unanswered-timeout", "hang", HANG_FIXTURE).await;
+    let gate = state.lock().await.session.interrupt_gate();
+    let addr = serve(&crate::mcp::McpCtx {
+        state: Arc::clone(&state),
+        gate,
+    })
+    .await;
+    let mut client = Client::connect(addr).await;
+    let within = Duration::from_secs(20);
+    let args = json!({ "binary": "hang", "args": ["vfork", "9"] });
+    client.tool("launch", args, within).await;
+    let stop = client
+        .tool("continue", json!({ "timeout_ms": 100 }), within)
+        .await;
+    assert_eq!(stop["stop_reason"]["kind"], "timeout", "{stop}");
+    assert_eq!(stop["stop_reason"]["stopped"], false, "{stop}");
+
+    let stopped = client.tool("stop", json!({}), within).await;
+    assert_eq!(stopped["stop_reason"]["stopped"], false, "{stopped}");
+    client.tool("list_targets", json!({}), within).await;
+    let stop = client
+        .tool("continue", json!({ "timeout_ms": 15000 }), within)
+        .await;
+    assert_ne!(stop["stop_reason"]["stopped"], false, "collected: {stop}");
+    let regs = client.tool("get_regs", json!({}), within).await;
+    assert!(regs["regs"]["rip"].is_u64(), "{regs}");
+    client.tool("reset", json!({}), within).await;
+}
+
 // A target that never took the timeout SIGSTOP (`stopped: false`): `stop` gives up after
 // the grace period, and `detach` leaves it running untraced once it leaves `D`.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

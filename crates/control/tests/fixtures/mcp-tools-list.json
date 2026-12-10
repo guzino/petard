@@ -75,7 +75,7 @@
       "name": "attach"
     },
     {
-      "description": "SIGSTOP a target that is between tool calls. It cannot interrupt a running continue: while one runs, every tool call (this one too) fails at once with target_running; only a human can pause it, from the bottom bar. Clears the session if the target is already gone. Carries events, events_dropped, threads_created, breakpoints_reresolved and breakpoints_dropped like continue when any are pending.",
+      "description": "SIGSTOP a target that is between tool calls. It cannot interrupt a running continue: while one runs, a stop (like most tool calls) sent on another connection fails at once with target_running, and one sent after the continue on its own connection waits for it; only a human can pause it, from the bottom bar. Clears the session if the target is already gone. Carries events, events_dropped, threads_created, breakpoints_reresolved and breakpoints_dropped like continue when any are pending.",
       "inputSchema": {
         "properties": {},
         "type": "object"

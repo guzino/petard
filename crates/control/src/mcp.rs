@@ -408,7 +408,7 @@ pub fn tool_schemas() -> Value {
         },
         {
             "name": "stop",
-            "description": "SIGSTOP a target that is between tool calls. It cannot interrupt a running continue: while one runs, every tool call (this one too) fails at once with target_running; only a human can pause it, from the bottom bar. Clears the session if the target is already gone. Carries events, events_dropped, threads_created, breakpoints_reresolved and breakpoints_dropped like continue when any are pending.",
+            "description": "SIGSTOP a target that is between tool calls. It cannot interrupt a running continue: while one runs, a stop (like most tool calls) sent on another connection fails at once with target_running, and one sent after the continue on its own connection waits for it; only a human can pause it, from the bottom bar. Clears the session if the target is already gone. Carries events, events_dropped, threads_created, breakpoints_reresolved and breakpoints_dropped like continue when any are pending.",
             "inputSchema": { "type": "object", "properties": {} }
         },
         {
@@ -947,6 +947,26 @@ fn target_running(pid: i32, running: std::time::Duration) -> RpcError {
     }
 }
 
+/// Tools that still queue behind a running `continue` instead of failing with
+/// `target_running` (#468): evidence and bookkeeping that never touch the target, only
+/// the IR, the review store and the snapshots. The host records test runs and traces
+/// through them during an agent's `continue`; refused, that evidence would be lost.
+/// Every other tool, `list_targets` included (it reads the debugger's state), fails fast.
+pub(crate) fn queues_behind_continue(name: &str) -> bool {
+    matches!(
+        name,
+        "record_test"
+            | "record_trace"
+            | "project"
+            | "apply_constraint"
+            | "list_memory_guards"
+            | "snapshot_ir"
+            | "snapshot_ir_delta"
+            | "snapshot_sandbox"
+            | "list_snapshots"
+    )
+}
+
 pub async fn serve_tcp(bind: &str, ctx: McpCtx) -> Result<()> {
     let listener = TcpListener::bind(bind).await.context("bind MCP TCP")?;
     tracing::info!(%bind, "petard MCP listening (newline-delimited JSON-RPC)");
@@ -1143,7 +1163,9 @@ async fn dispatch(method: &str, params: Value, ctx: &McpCtx) -> Result<Value> {
             // Checked before the call is queued on the tracer, which a `continue` in
             // flight holds until the target stops (#468). A call that slips in between
             // this check and the queue still waits: the window is microseconds.
-            if let Some((pid, running)) = ctx.gate.running() {
+            if let Some((pid, running)) =
+                ctx.gate.running().filter(|_| !queues_behind_continue(name))
+            {
                 return Err(target_running(pid, running).into());
             }
             let value = call_tool_with_meta(name, args, meta, &ctx.state).await?;
@@ -1983,6 +2005,74 @@ pub(crate) fn sync_board_target(app: &AppState) {
     app.events.set_targets(app.session.list_targets());
 }
 
+/// An MCP client over TCP for tests that drive the server as an agent does (#468).
+#[cfg(test)]
+pub(crate) mod test_client {
+    use super::*;
+    use std::time::{Duration, Instant};
+
+    /// Serve `ctx` on a fresh local port, one task per connection, as `serve_tcp` does.
+    pub(crate) async fn serve(ctx: &McpCtx) -> std::net::SocketAddr {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let ctx = ctx.clone();
+        tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                tokio::spawn(handle_stream(stream, ctx.clone()));
+            }
+        });
+        addr
+    }
+
+    /// One connection.
+    pub(crate) struct Client {
+        writer: tokio::net::tcp::OwnedWriteHalf,
+        lines: tokio::io::Lines<BufReader<tokio::net::tcp::OwnedReadHalf>>,
+        id: u64,
+    }
+
+    impl Client {
+        pub(crate) async fn connect(addr: std::net::SocketAddr) -> Self {
+            let (reader, writer) = TcpStream::connect(addr).await.unwrap().into_split();
+            Client {
+                writer,
+                lines: BufReader::new(reader).lines(),
+                id: 0,
+            }
+        }
+
+        /// One request and its answer, which must come within `within`.
+        pub(crate) async fn rpc(
+            &mut self,
+            method: &str,
+            params: Value,
+            within: Duration,
+        ) -> (Value, Duration) {
+            self.id += 1;
+            let id = self.id;
+            let req = json!({ "jsonrpc": "2.0", "id": id, "method": method, "params": params });
+            let t = Instant::now();
+            write_msg(&mut self.writer, &req).await.unwrap();
+            let line = tokio::time::timeout(within, self.lines.next_line())
+                .await
+                .unwrap_or_else(|_| panic!("{method} {params}: no answer within {within:?}"))
+                .unwrap()
+                .expect("a response");
+            let resp: Value = serde_json::from_str(&line).unwrap();
+            assert_eq!(resp["id"], id, "{resp}");
+            (resp, t.elapsed())
+        }
+
+        /// A `tools/call` that must succeed: its `structuredContent`.
+        pub(crate) async fn tool(&mut self, name: &str, args: Value, within: Duration) -> Value {
+            let call = json!({ "name": name, "arguments": args });
+            let (resp, _) = self.rpc("tools/call", call, within).await;
+            assert!(resp.get("error").is_none(), "{name}: {resp}");
+            resp["result"]["structuredContent"].clone()
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2092,67 +2182,18 @@ mod tests {
     }
 
     /// #468: while a `continue` runs, a new connection's `tools/call` fails at once with
-    /// `target_running` instead of queueing behind the continue until the target stops.
-    /// `initialize` and `tools/list` answer meanwhile (B-27 reported a new connection
-    /// that could not initialize). Once the continue returns, calls work again.
+    /// `target_running` instead of queueing behind the continue until the target stops;
+    /// `record_test` (evidence, not the target) still queues and is recorded once it
+    /// returns. `initialize` and `tools/list` answer meanwhile (B-27 reported a new
+    /// connection that could not initialize). Once the continue returns, calls work again.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn mcp_calls_fail_fast_while_continue_runs() {
         use std::time::{Duration, Instant};
+        use test_client::{serve, Client};
         let _serial = crate::tracer::TEST_SERIAL.lock().await;
         let base = crate::review::test_support::scratch("mcp-468-fail-fast");
         let ctx = McpCtx::new(AppState::new(base.join("workspace"), base.join("review")));
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-        let server_ctx = ctx.clone();
-        tokio::spawn(async move {
-            while let Ok((stream, _)) = listener.accept().await {
-                tokio::spawn(handle_stream(stream, server_ctx.clone()));
-            }
-        });
-
-        struct Client {
-            writer: tokio::net::tcp::OwnedWriteHalf,
-            lines: tokio::io::Lines<BufReader<tokio::net::tcp::OwnedReadHalf>>,
-            id: u64,
-        }
-        impl Client {
-            async fn connect(addr: std::net::SocketAddr) -> Self {
-                let (reader, writer) = TcpStream::connect(addr).await.unwrap().into_split();
-                let lines = BufReader::new(reader).lines();
-                Client {
-                    writer,
-                    lines,
-                    id: 0,
-                }
-            }
-            /// One request and its answer, which must come within `within`.
-            async fn rpc(
-                &mut self,
-                method: &str,
-                params: Value,
-                within: Duration,
-            ) -> (Value, Duration) {
-                self.id += 1;
-                let id = self.id;
-                let req = json!({ "jsonrpc": "2.0", "id": id, "method": method, "params": params });
-                let t = Instant::now();
-                write_msg(&mut self.writer, &req).await.unwrap();
-                let line = tokio::time::timeout(within, self.lines.next_line())
-                    .await
-                    .unwrap_or_else(|_| panic!("{method} {params}: no answer within {within:?}"))
-                    .unwrap()
-                    .expect("a response");
-                let resp: Value = serde_json::from_str(&line).unwrap();
-                assert_eq!(resp["id"], id, "{resp}");
-                (resp, t.elapsed())
-            }
-            async fn tool(&mut self, name: &str, args: Value, within: Duration) -> Value {
-                let call = json!({ "name": name, "arguments": args });
-                let (resp, _) = self.rpc("tools/call", call, within).await;
-                assert!(resp.get("error").is_none(), "{name}: {resp}");
-                resp["result"]["structuredContent"].clone()
-            }
-        }
+        let addr = serve(&ctx).await;
         let second = Duration::from_secs(1);
 
         // The first client launches and continues: with nothing running, neither call
@@ -2187,7 +2228,7 @@ mod tests {
             "{listed}"
         );
         let mut running_ms = 0;
-        for tool in ["get_regs", "stop"] {
+        for tool in ["get_regs", "stop", "list_targets"] {
             let call = json!({ "name": tool, "arguments": {} });
             let (resp, took) = client.rpc("tools/call", call, second).await;
             let err = &resp["error"];
@@ -2203,17 +2244,38 @@ mod tests {
             running_ms = ms;
             eprintln!("{tool}: target_running after {took:?} (running {ms} ms)");
         }
-        // The calls neither stopped nor queued anything: the continue still runs.
+
+        // Evidence the host records meanwhile is not refused: it waits for the continue.
+        let mut recorder = Client::connect(addr).await;
+        let recorded = tokio::spawn(async move {
+            let args = json!({ "key": "t468", "name": "t468", "result": "pass" });
+            recorder
+                .tool("record_test", args, Duration::from_secs(15))
+                .await
+        });
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert!(
+            !recorded.is_finished(),
+            "record_test ran beside the continue"
+        );
+
+        // The calls neither stopped nor queued anything else: the continue still runs.
         assert_eq!(ctx.gate.running_pid(), Some(pid));
         assert!(!cont.is_finished(), "the continue returned early");
 
-        // A human pause ends it; then the second connection's calls work again.
+        // A human pause ends it; then the test is recorded, and the second connection's
+        // calls work again.
         assert!(ctx.gate.interrupt().unwrap().was_running);
         let stopped = tokio::time::timeout(Duration::from_secs(2), cont)
             .await
             .expect("continue returned")
             .unwrap();
         assert_eq!(stopped["stop_reason"]["kind"], "interrupted", "{stopped}");
+        let recorded = tokio::time::timeout(Duration::from_secs(2), recorded)
+            .await
+            .expect("record_test answered")
+            .unwrap();
+        assert_eq!(recorded["ok"], true, "{recorded}");
         let regs = client.tool("get_regs", json!({}), second).await;
         assert!(regs["regs"]["rip"].is_u64(), "{regs}");
         client.tool("reset", json!({}), second).await;
