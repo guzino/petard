@@ -5681,6 +5681,11 @@ template <class A, class B> struct Pr { A a; B b; };
 Box<Box<Pr<const int, int>>> bpr{};
 template <auto V> struct Gx { int x; };
 Box<Box<Gx<L'a'>>> bgx;
+template <> struct Gi<(__int128)1 << 100> { char b[200]; int x; };
+template <> struct Gi<(unsigned __int128)1 << 100> { char b[300]; int x; };
+Gi<(__int128)1 << 100> gh1; Box<Gi<(__int128)1 << 100>> bgh1;
+Gi<(unsigned __int128)1 << 100> gh2; Box<Gi<(unsigned __int128)1 << 100>> bgh2;
+Box<Box<Gi<(__int128)1 << 100>>> bgh3;
 int main() { return 0; }
 ";
         // (request, size; 0 when no class is so named).
@@ -5690,6 +5695,16 @@ int main() { return 0; }
             ("Box<Gs<-1>>", 104),
             ("Box<Box<Gs<-1>>>", 104),
             ("Box<Box<Pr<int const, int>>>", 8),
+            // 128-bit constants: gcc names them in hex, clang in decimal; the DWARF
+            // holds their 16 bytes.
+            ("Gi<(__int128)0x10000000000000000000000000>", 204),
+            ("Gi<(unsigned __int128)0x10000000000000000000000000>", 304),
+            ("Box<Gi<(__int128)0x10000000000000000000000000>>", 204),
+            ("Box<Gi<(__int128)1267650600228229401496703205376>>", 204),
+            ("Box<Gi<1267650600228229401496703205376>>", 204),
+            ("Box<Gi<(unsigned __int128)1267650600228229401496703205376>>", 304),
+            ("Box<Box<Gi<(__int128)0x10000000000000000000000000>>>", 204),
+            ("Box<Box<Gi<1267650600228229401496703205376>>>", 204),
             ("Box<Gw<L'a'>>", 604),
             ("Box<Gw<(wchar_t)97>>", 604),
             ("Box<Gu<(unsigned)-1>>", 604),
@@ -8027,7 +8042,12 @@ fn spelling_verified<'a>(
                 && !lc.contains('<')
                 && canonical_type_name(la) == canonical_type_name(lc));
     };
-    if spaced(ha) != spaced(hc) || ra.len() != rc.len() {
+    // Arguments with no class in them pass a check that counts the unreadable as
+    // passing at the top: there each constant is the lookup's (see `asks_for`).
+    if spaced(ha) != spaced(hc)
+        || ra.len() != rc.len()
+        || unknown && nest == 0 && !ra.iter().chain(&rc).any(|x| x.contains('<'))
+    {
         return unknown;
     }
     let alike = |a: &str, c: &str| check == Check::Differences && alike_spelling(a, c);
@@ -8059,6 +8079,8 @@ fn spelling_verified<'a>(
                 (Some(l), Param::Value(Some(h), _)) => {
                     nest == 0 || nested_constant(dwarf, asked, at, &l, h, check, instances)
                 }
+                // At the top the lookup read the constant (see `asks_for`).
+                (Some(_), Param::Value(None, _)) if nest == 0 => true,
                 (Some(_), _) => unknown,
                 // A constant not read as one (`(E)1`, `(unsigned __int128)-1`) is alike
                 // as spelled; below the top, one cast to a builtin type must have that
@@ -10721,6 +10743,23 @@ fn value_literal<'a>(
     let raw = match e.attr_value(gimli::DW_AT_const_value)? {
         gimli::AttributeValue::Sdata(v) => i128::from(v),
         gimli::AttributeValue::Flag(v) => i128::from(v),
+        // A 128-bit constant is a block (or `DW_FORM_data16`) of its bytes in the
+        // target's order; its type's width and signedness are applied below.
+        gimli::AttributeValue::Block(b) => {
+            let bytes = b.to_slice().ok()?;
+            if bytes.is_empty() || bytes.len() > 16 {
+                return None;
+            }
+            let mut v = 0u128;
+            for (i, x) in bytes.iter().enumerate() {
+                let at = match gimli::Reader::endian(&b).is_big_endian() {
+                    true => bytes.len() - 1 - i,
+                    false => i,
+                };
+                v |= u128::from(*x) << (8 * at);
+            }
+            v as i128
+        }
         v => i128::from(v.udata_value()?),
     };
     let (other, mut at) = resolve_ref(dwarf, unit, e.attr_value(gimli::DW_AT_type)?)?;
@@ -10744,6 +10783,11 @@ fn value_literal<'a>(
                     _ => return None,
                 };
                 let bits = u32::try_from(size.checked_mul(8)?).ok()?;
+                // An `unsigned __int128` past `__int128` is read by its spelling, as
+                // the request's is (see [`literal_arg`]).
+                if !signed && bits >= 128 && raw < 0 {
+                    return None;
+                }
                 // C's `_Bool` is C++'s `bool`.
                 let name = match name.as_str() {
                     "_Bool" => "bool".to_string(),
