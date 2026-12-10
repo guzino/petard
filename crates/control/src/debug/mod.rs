@@ -519,6 +519,8 @@ pub struct InterruptGate {
 #[derive(Default)]
 struct GateInner {
     running: Option<i32>,
+    /// When the pid in `running` was resumed (#468): `target_running` reports it.
+    since: Option<Instant>,
     pending: u32,
     stale: HashMap<i32, u32>,
 }
@@ -566,17 +568,29 @@ impl InterruptGate {
         }
     }
 
+    /// The pid inside `PTRACE_CONT` (a `continue` in flight), if any. The server reads
+    /// [`Self::running`], which adds how long it has run.
     #[cfg(test)]
     pub fn running_pid(&self) -> Option<i32> {
         self.lock().running
     }
 
+    /// The pid inside `PTRACE_CONT` and how long it has run (#468): an MCP tool call
+    /// made meanwhile fails with `target_running` instead of queueing behind it.
+    pub fn running(&self) -> Option<(i32, Duration)> {
+        let g = self.lock();
+        Some((g.running?, g.since.map(|t| t.elapsed()).unwrap_or_default()))
+    }
+
     fn enter(&self, pid: i32) {
-        self.lock().running = Some(pid);
+        let mut g = self.lock();
+        g.running = Some(pid);
+        g.since = Some(Instant::now());
     }
 
     fn leave_locked(g: &mut GateInner, pid: i32) {
         g.running = None;
+        g.since = None;
         if g.pending > 0 {
             *g.stale.entry(pid).or_default() += g.pending;
             g.pending = 0;
