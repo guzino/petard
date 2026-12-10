@@ -544,8 +544,12 @@ pub fn summarize_args(tool: &str, args: &Value) -> String {
             let len = |k: &str| args.get(k).and_then(|v| v.as_str()).map(str::len);
             let mut s = if let Some(n) = len("string") {
                 format!("string len={n}")
-            } else if let Some(n) = len("pattern_hex") {
-                format!("hex len={}", n / 2)
+            } else if let Some(h) = args.get("pattern_hex").and_then(|v| v.as_str()) {
+                // Counted as search_memory parses it: whitespace and a `0x` prefix are no
+                // bytes.
+                let clean: String = h.chars().filter(|c| !c.is_whitespace()).collect();
+                let digits = clean.strip_prefix("0x").unwrap_or(&clean).len();
+                format!("hex len={}", digits / 2)
             } else if let Some(v) = args.get("value").filter(|v| !v.is_null()) {
                 format!(
                     "value size={}",
@@ -574,6 +578,25 @@ pub fn summarize_args(tool: &str, args: &Value) -> String {
                 if let Some(n) = args.get(key).and_then(|v| v.as_u64()) {
                     s.push_str(&format!(" {key}={n}"));
                 }
+            }
+            s
+        }
+        // Never the data itself (#495): what reached stdin may be a secret or a payload;
+        // the evidence record has its length and digest.
+        "write_stdin" => {
+            let data = args.get("data").and_then(|v| v.as_str()).unwrap_or("");
+            let hex = args.get("hex").and_then(|v| v.as_bool()) == Some(true);
+            let bytes = if hex {
+                data.trim().len() / 2
+            } else {
+                data.len()
+            };
+            let mut s = format!("bytes={bytes}");
+            if hex {
+                s.push_str(" hex");
+            }
+            if args.get("eof").and_then(|v| v.as_bool()) == Some(true) {
+                s.push_str(" eof");
             }
             s
         }
@@ -718,6 +741,18 @@ mod tests {
             &serde_json::json!({ "pattern_hex": "deadbeef", "regions": ["0x1000-0x2000"] }),
         );
         assert_eq!(s, "hex len=4 ranges=1");
+        // A `0x` prefix and spaces are no bytes: 29 bytes, not 30.
+        let hex29 = format!("0x{}", "ab".repeat(29));
+        let s = summarize_args(
+            "search_memory",
+            &serde_json::json!({ "pattern_hex": hex29 }),
+        );
+        assert_eq!(s, "hex len=29");
+        let s = summarize_args(
+            "search_memory",
+            &serde_json::json!({ "pattern_hex": "0x de ad be ef 00" }),
+        );
+        assert_eq!(s, "hex len=5");
         let s = summarize_args(
             "search_memory",
             &serde_json::json!({ "value": { "int": 1234567, "size": 4 }, "align": 4, "max_bytes": 4096 }),

@@ -77,7 +77,14 @@ impl DebugSession {
     pub fn cont(&mut self, timeout: Option<Duration>) -> Result<serde_json::Value> {
         let pid = self.require_live_pid()?.as_raw();
         // MCP tool calls made while this runs fail fast with `target_running` (#468).
-        let _executing = InterruptGate::continue_executing(&self.gate, pid);
+        // `write_stdin` meanwhile goes to the target's pipe or pty directly (#495).
+        let stdin = self
+            .active_slot()?
+            .input
+            .as_ref()
+            .filter(|i| matches!(i.mode(), "pipe" | "pty"))
+            .map(|i| i.writer());
+        let _executing = InterruptGate::continue_executing(&self.gate, pid, stdin);
         self.memory.resumed(pid);
         let out = self.cont_auto(pid, timeout);
         self.mem_settle(pid, &out);

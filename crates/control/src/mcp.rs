@@ -259,11 +259,16 @@ pub fn is_debugger_tool(name: &str) -> bool {
             | "breakpoint_limits"
             | "read_memory"
             | "write_memory"
+            | "pin_memory"
+            | "unpin_memory"
+            | "list_pins"
+            | "memory_diff"
             | "get_regs"
             | "set_regs"
             | "force_return"
             | "signal_policy"
             | "send_signal"
+            | "write_stdin"
             | "maps"
             | "evaluate"
             | "runtime_info"
@@ -271,11 +276,117 @@ pub fn is_debugger_tool(name: &str) -> bool {
             | "backtrace"
             | "lookup_symbol"
             | "addr_info"
+            | "heap_chunk"
+            | "heap_bins"
             | "search_memory"
             | "who_points_to"
             | "telescope"
             | "read_output"
     )
+}
+
+/// Count one debugger op in flight, or refuse `name` when another agent holds the lease.
+fn take_lease(
+    lease_arc: &Arc<std::sync::Mutex<DebuggerLeaseState>>,
+    name: &str,
+    caller: Option<&str>,
+) -> Result<DebuggerOpGuard> {
+    let mut lg = lease_arc.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(cur) = lg.lease.as_ref() {
+        if caller != Some(cur.holder_agent_id.as_str()) {
+            anyhow::bail!(
+                "debugger_lease_denied: tool `{name}` requires the exclusive debugger lease (held by `{}` at epoch {}, caller={:?})",
+                cur.holder_agent_id,
+                cur.lease_epoch,
+                caller,
+            );
+        }
+    }
+    lg.in_flight = lg.in_flight.saturating_add(1);
+    Ok(DebuggerOpGuard {
+        lease: Arc::clone(lease_arc),
+    })
+}
+
+/// `write_stdin`'s `{data, hex?, eof?}`: the bytes and the end-of-input flag.
+fn write_stdin_args(args: &Value) -> Result<(Vec<u8>, bool)> {
+    let data = args
+        .get("data")
+        .and_then(Value::as_str)
+        .ok_or_else(|| anyhow::anyhow!("data required (a string)"))?;
+    let bytes = match args.get("hex") {
+        None | Some(Value::Null) | Some(Value::Bool(false)) => data.as_bytes().to_vec(),
+        Some(Value::Bool(true)) => {
+            hex::decode(data.trim()).map_err(|e| anyhow::anyhow!("data is not hex: {e}"))?
+        }
+        Some(v) => anyhow::bail!("hex must be a boolean, got {v}"),
+    };
+    let eof = match args.get("eof") {
+        None | Some(Value::Null) => false,
+        Some(Value::Bool(b)) => *b,
+        Some(v) => anyhow::bail!("eof must be a boolean, got {v}"),
+    };
+    Ok((bytes, eof))
+}
+
+/// `write_stdin` while a `continue` runs on `pid` (#495). The continue holds the tracer
+/// and the session lock; this touches neither: only the input handle's own lock, through
+/// the writer the continue published on the interrupt gate. Lease and op events as for
+/// any call; the write is recorded on the handle like the others.
+fn write_stdin_running(
+    ctx: &McpCtx,
+    pid: i32,
+    writer: Option<crate::target_input::StdinWriter>,
+    args: &Value,
+    meta: &OpMeta,
+) -> Result<Value> {
+    let name = "write_stdin";
+    let op_id = ctx.events.next_op_id();
+    let t0 = now_ms();
+    ctx.events.emit_started(OpStarted {
+        op_id: op_id.clone(),
+        tool: name.into(),
+        args_summary: summarize_args(name, args),
+        target_pid: Some(pid),
+        press: press_on_start(name),
+        agent_id: meta.agent_id.clone(),
+        t0_unix_ms: t0,
+    });
+    let result = (|| {
+        let _lease = take_lease(&ctx.debugger_lease, name, meta.agent_id.as_deref())?;
+        let (bytes, eof) = write_stdin_args(args)?;
+        let writer = writer.ok_or_else(|| {
+            anyhow::anyhow!(
+                "target {pid}'s stdin is not a pipe or pty: write_stdin needs a target \
+                 launched with stdin \"pipe\" or \"pty\""
+            )
+        })?;
+        let mut out = writer.write(&bytes, eof)?;
+        out["mode"] = json!(writer.mode());
+        // Written while the continue runs: the result of that continue comes on its own.
+        out["while_running"] = json!(true);
+        Ok(out)
+    })();
+    let t1 = now_ms();
+    let (status, error) = match &result {
+        Ok(v) => (crate::events::EventBus::status_from_result(name, v), None),
+        Err(e) => ("failed".to_string(), Some(format!("{e:#}"))),
+    };
+    let ok = result.is_ok();
+    ctx.events.emit_ended(OpEnded {
+        op_id,
+        tool: name.into(),
+        status,
+        duration_ms: t1.saturating_sub(t0),
+        press: press_on_end(name, ok),
+        stop_reason: None,
+        error,
+        target_pid: Some(pid),
+        links: Vec::new(),
+        agent_id: meta.agent_id.clone(),
+        t1_unix_ms: t1,
+    });
+    result
 }
 
 struct DebuggerOpGuard {
@@ -396,7 +507,8 @@ pub fn tool_schemas() -> Value {
                     "aslr": { "type": "boolean", "default": false, "description": "Randomize the stack, heap, mmap and PIE base. Default false: launched with ADDR_NO_RANDOMIZE, so addresses from an earlier run still apply" },
                     "memory_profile": { "description": "Allocator and environment profile, a name or an array of names to combine (#506). strict: glibc malloc fills freed memory with 0xa5, tcache off, heap checks (GLIBC_TUNABLES glibc.malloc.perturb=165, tcache_count=0, check=3; LD_PRELOAD libc_malloc_debug.so.0 when the image has it; MALLOC_PERTURB_=165). deterministic: LC_ALL=C and TZ=UTC, ASLR off (refused with aslr: true; the launch fails when ASLR cannot be turned off). Merged with env and the inherited environment: a value from either wins on conflicts, an empty one too (nothing is added to an empty GLIBC_TUNABLES or LD_PRELOAD), and a set MALLOC_PERTURB_ keeps the perturb tunable out. The result echoes profile {name, env_applied, aslr}, also kept on the IR process node. asan comes with #499", "oneOf": [ { "type": "string", "enum": ["default", "strict", "deterministic"] }, { "type": "array", "items": { "type": "string", "enum": ["default", "strict", "deterministic"] } } ], "default": "default" },
                     "stop_at_exit": { "type": "string", "enum": ["process", "threads", "never"], "default": "process", "description": "Stop at the process exit (kind=exiting, after atexit handlers ran; cannot be cancelled), also at each thread exit (threads: kind=thread_exiting), or never" },
-                    "sanitizer": { "type": "string", "enum": ["auto", "off"], "default": "auto", "description": "auto: detect AddressSanitizer and stop at the bad access of its report (kind=sanitizer). off: no abort_on_error/halt_on_error defaults, no run to the entry point, no internal breakpoint (detect_leaks=0 is still set)" }
+                    "sanitizer": { "type": "string", "enum": ["auto", "off"], "default": "auto", "description": "auto: detect AddressSanitizer and stop at the bad access of its report (kind=sanitizer). off: no abort_on_error/halt_on_error defaults, no run to the entry point, no internal breakpoint (detect_leaks=0 is still set)" },
+                    "stdin": { "type": ["string", "object"], "description": "The target's stdin (#495). Absent or \"null\": /dev/null. {\"text\": string}: the text through a pipe, then end of file (a large text is flushed as the target reads; launch never waits). {\"file\": path}: a regular file of the project, relative to the project root, opened read-only (seekable): no absolute path, no .., no symlink on the way, no hard-linked file (nlink > 1 is refused); hashed as a stream up to 256 MiB, above that sha256 is null with a note. \"pipe\": a pipe that write_stdin feeds. \"pty\": a new pseudo-terminal of the sandbox (never a host terminal) as the target's controlling terminal and its stdin, stdout and stderr (isatty is true; its output, echo included, is read_output's stdout and stderr is merged into it; write_stdin \"\\u0003\" sends SIGINT through the line discipline). The result's stdin {mode, bytes, sha256 (text and file), file, tty, writes} is also on the IR process node; write_stdin appends {bytes, sha256, eof} to writes." }
                 },
                 "required": ["binary"]
             }
@@ -492,6 +604,19 @@ pub fn tool_schemas() -> Value {
             }
         },
         {
+            "name": "write_stdin",
+            "description": "Write to the active target's stdin when it was launched with stdin \"pipe\" or \"pty\" (#495); any other target is refused. What the pipe (or the pty's input queue) has room for is written at once, the rest is kept and flushed by a writer thread as the target reads: the call never waits for the target, which may be stopped. Returns written (bytes in the pipe now), pending (bytes still waiting), closed, mode and record {bytes, sha256, eof}, also appended to the launch's stdin.writes and the IR process node (at most 256 records; writes_not_recorded counts the rest). eof: after data, close the pipe once it is flushed, so the target reads end of file (later writes fail); on a pty it sends the end-of-file character ^D instead. On a pty the line discipline applies: \"\\u0003\" (^C) sends SIGINT to the target, which stops continue as a signal under signal_policy, and input is echoed into the output. read_output's stdin {mode, accepted, delivered, pending, closed} shows the progress. reset and detach close the write end. A write after the target closed its end fails (EPIPE) and leaves nothing pending. While a continue runs, write_stdin is not refused as target_running: it goes straight to the pipe or pty (the tracer is not involved), with while_running true, so a target blocked in read(0) is fed and that continue returns at its next stop. Op events show only bytes=N [hex] [eof], never the data.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "data": { "type": "string", "description": "Bytes to write: the string's UTF-8, or with hex true its hex digits" },
+                    "hex": { "type": "boolean", "default": false, "description": "data is hex (\"0a00ff\"), for bytes that are not UTF-8" },
+                    "eof": { "type": "boolean", "default": false, "description": "End the input after data (pipe: close it once flushed; pty: send ^D)" }
+                },
+                "required": ["data"]
+            }
+        },
+        {
             "name": "send_signal",
             "description": "Queue a signal for the stopped target, sent from Petard's pid (SIGUSR1 to dump state, SIGTERM to exercise shutdown, SIGINT to a REPL). Nothing runs: the next continue sees it as signal_policy says; a stop signal is reported first as kind=signal with siginfo.sender_pid = Petard's pid, then continue delivers it (or continue {signal: \"suppress\"} drops it). Without tid it is process-directed (kill, SI_USER): any thread not blocking it takes it, and the stop names that thread. With tid it goes to that thread (tgkill, SI_TKILL). With value it is queued with SI_QUEUE and that si_value (rt_tgsigqueueinfo / rt_sigqueueinfo). SIGSTOP is refused (use stop) and SIGKILL too (it ends the target at once with nothing to report: use reset). Returns {queued, status (\"queued; delivered on next continue\", or why not), next, signal, tid, directed (thread|process), code_name, sender_pid, value, blocked (the target's signal mask holds it pending), policy {stop, pass}}. Recorded in signal_events on the IR process node.",
             "inputSchema": {
@@ -529,6 +654,53 @@ pub fn tool_schemas() -> Value {
                     "value": { "type": ["integer", "number", "string", "boolean"], "description": "With field: the new value (integer, \"0x..\", \"-3\", or a float for float fields)" }
                 },
                 "required": ["addr"]
+            }
+        },
+        {
+            "name": "pin_memory",
+            "description": "Pin a memory range of the active target (#501): its bytes are kept, and every stop continue or step hands back re-reads it and lists what changed since the target's previous stop in stop_reason.changed (absent when nothing did). With type (a struct, union or typedef in the main executable's DWARF) and no len, len is sizeof(type) and changes are named per field ({pin, label, field, addr_hex, old, new}; non-scalar fields as old_hex/new_hex), nested members dotted (hdr.len); without type, per span of changed bytes ({pin, addr_hex, span: \"+0x8..+0xf\", old_hex, new_hex}). Hex shows at most 32 bytes (bytes gives the full length); at most 20 rows per stop (changed_truncated, changed_total). A pin that cannot be read at a stop stays a pin: the stop reports {pin, unreadable, error} once, and the next readable stop is compared with the last bytes read. An exec drops the target's pins (stop_reason.pins_dropped). Pins of a target that exited keep their last snapshot until the next pin_memory or unpin_memory. At most 32 pins and 65536 pinned bytes per session. Cost: one process_vm_readv per pin per reported stop; auto-resumed hits (log breakpoints, false conditions) read nothing. Returns {pin_id, target, addr, addr_hex, len, type, fields, label, pins, pinned_bytes}.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "addr": { "type": ["integer", "string"], "description": "Address: integer, \"0x..\" hex, symbol, symbol+off, module!symbol, file:line, or a register expression ($rip, $rsp+0x20, *(u64)$rsp)" },
+                    "len": { "type": "integer", "minimum": 1, "description": "Bytes to pin; default sizeof(type)" },
+                    "type": { "type": "string", "description": "Struct/union/typedef of the object at addr: gives len and names changed fields" },
+                    "label": { "type": "string", "description": "Shown on every row of this pin" }
+                },
+                "required": ["addr"]
+            }
+        },
+        {
+            "name": "unpin_memory",
+            "description": "Remove a pin (#501), or every pin with pin_id \"all\". Returns {unpinned, pins, pinned_bytes}.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "pin_id": { "type": ["integer", "string"], "description": "A pin id from pin_memory, or \"all\"" }
+                },
+                "required": ["pin_id"]
+            }
+        },
+        {
+            "name": "list_pins",
+            "description": "The session's pins (#501): [{pin_id, target, live, addr, addr_hex, len, type, fields, label, unreadable, error}], count, pinned_bytes, max_pins (32), max_pinned_bytes (65536).",
+            "inputSchema": { "type": "object", "properties": {} }
+        },
+        {
+            "name": "memory_diff",
+            "description": "Compare pinned ranges now (#501), on demand, without moving their snapshots: since last_stop (default; what the next stop would report), since pin (the bytes when pinned), or against {target: \"pid:N\"}: the same addresses in another target of this session, e.g. a fork child after attach (the same addresses are valid after fork); rows then read old from that target and new from this one. Rows as in stop_reason.changed (per field with type, else per byte span), at most 200 (truncated, changed_total). pins: [{pin, live, changed, unreadable, unreadable_in_other, error}]. A pin of a target that exited compares its last snapshot.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "pin_id": { "type": "integer", "description": "One pin; default every pin of the active target" },
+                    "since": { "type": "string", "enum": ["last_stop", "pin"], "description": "Compare with the bytes at the previous stop (default) or at pin time" },
+                    "against": {
+                        "type": "object",
+                        "properties": { "target": { "type": "string", "description": "pid:N of another traced target" } },
+                        "required": ["target"],
+                        "description": "Compare with the same range in another target instead"
+                    }
+                }
             }
         },
         {
@@ -909,6 +1081,28 @@ pub fn tool_schemas() -> Value {
             }
         },
         {
+            "name": "heap_chunk",
+            "description": "glibc ptmalloc's view of one heap address in the stopped target (#497). Read-only: reads the target's memory, runs nothing in it. Walks the heap holding addr chunk by chunk from its first chunk and returns chunk, user, size, flags (PREV_INUSE, IS_MMAPPED, NON_MAIN_ARENA), offset_in_user, prev_chunk, next_chunk {chunk, size, flags}, prev_size (when PREV_INUSE is clear) and state: in_use, freed (with bin: tcache[0x50] / fastbin[0x30] / unsorted / smallbin[0x90] / largebin[N], position in the list, thread for a tcache, arena, fd decoded from safe-linking plus fd_stored, bk for doubly linked bins), top, mmapped (a chunk mmapped on its own, found by its own header, memalign's prev_size honoured), heap_metadata (a non-main heap's heap_info or malloc_state) or not_heap. A bad header on the way (size below 0x20, not 16-aligned, past the heap end, IS_MMAPPED inside a heap) ends the walk as state corrupt with corrupt_at, size_field, why and previous_chunk (the likely overflow source); nothing past it is read. A chunk on a list with a cycle (a double free) notes it. Also glibc (version), main_arena and main_arena_from (symbol with libc debug symbols, else scan: the one malloc_state in libc's data whose top runs to the end of [heap], whose next list closes and whose bins are consistent; two such are refused as ambiguous with main_arena_candidates). Cost: O(position of addr in its heap), about 0.5 s per million chunks before it in a debug build, holding the debugger; memory use is bounded (1 MiB page cache). Supports glibc 2.34..2.41 on x86_64 (the version is read from the mapped libc) and refuses others, a target with no libc.so.6 (static or musl) and a target with no [heap] yet, with the reason.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "addr": { "type": ["integer", "string"], "description": "Any address inside a chunk (header or user memory): integer, \"0x..\" hex, symbol, symbol+off, or a register expression ($rdi, *(u64)$rsp)" }
+                },
+                "required": ["addr"]
+            }
+        },
+        {
+            "name": "heap_bins",
+            "description": "Every non-empty glibc ptmalloc free list of the stopped target (#497). Read-only. tcache: per thread (tid, tcache struct, arena) its non-empty tcache bins with count (glibc's counts[]), length (walked), chunks (the first max_chunks chunk addresses) and count_mismatch when they differ. arenas: main_arena and every arena on its next list, each with top, fastbins, unsorted, smallbins and largebins. Walks are bounded (100000 nodes) and keep a visited set: a list that comes back to a chunk it passed has cycle: true and cycle_at (a double free into tcache or a fastbin shows here), a link outside every heap or misaligned ends the walk with corrupt, a doubly linked bin whose bk does not point back is corrupt too. Each thread's tcache is found from its static TLS (the tcache variable below fs_base: a 0x290-byte heap chunk whose entries are chunks of their bins' sizes, a heap's first chunk preferred). Same glibc support and refusals as heap_chunk; when main_arena cannot be found only the tcaches are listed, with a note.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "thread": { "type": "integer", "description": "Only this thread's tcache (arenas are still listed)" },
+                    "max_chunks": { "type": "integer", "minimum": 0, "maximum": 64, "default": 3, "description": "Chunk addresses listed per bin (the walk still counts all of them); values above 64 are clamped" }
+                }
+            }
+        },
+        {
             "name": "snapshot_ir_delta",
             "description": "Incremental IR change log since a prior version (needs_full if ring buffer missed).",
             "inputSchema": {
@@ -968,14 +1162,22 @@ pub fn tool_schemas() -> Value {
 pub struct McpCtx {
     pub state: Arc<Mutex<AppState>>,
     pub gate: Arc<InterruptGate>,
+    /// For `write_stdin` while a `continue` holds `state` (#495): its op events and its
+    /// lease check, without the session lock.
+    pub events: EventBus,
+    pub debugger_lease: Arc<std::sync::Mutex<DebuggerLeaseState>>,
 }
 
 impl McpCtx {
     pub fn new(app: AppState) -> Self {
         let gate = app.session.interrupt_gate();
+        let events = app.events.clone();
+        let debugger_lease = Arc::clone(&app.debugger_lease);
         Self {
             state: Arc::new(Mutex::new(app)),
             gate,
+            events,
+            debugger_lease,
         }
     }
 }
@@ -1229,6 +1431,19 @@ async fn dispatch(method: &str, params: Value, ctx: &McpCtx) -> Result<Value> {
                 .ok_or_else(|| anyhow::anyhow!("tools/call missing name"))?;
             let args = params.get("arguments").cloned().unwrap_or(json!({}));
             let meta = OpMeta::from_meta_value(params.get("_meta").or_else(|| args.get("_meta")));
+            // `write_stdin` during a `continue` (#495): straight to the target's pipe or
+            // pty, which the tracer never touches; feeding a target blocked in `read(0)`
+            // is what it is for. Not queued behind the continue, not refused.
+            if name == "write_stdin" {
+                if let Some((pid, writer)) = ctx.gate.running_stdin() {
+                    let value = write_stdin_running(ctx, pid, writer, &args, &meta)?;
+                    return Ok(json!({
+                        "content": [{ "type": "text", "text": serde_json::to_string_pretty(&value)? }],
+                        "structuredContent": value,
+                        "isError": false
+                    }));
+                }
+            }
             // Checked before the call is queued on the tracer, which a `continue` in
             // flight holds until the target stops (#468). A call that slips in between
             // this check and the queue still waits: the window is microseconds.
@@ -1283,26 +1498,7 @@ pub(crate) async fn call_tool_with_meta(
         });
 
         let lease_guard: Result<Option<DebuggerOpGuard>> = if is_debugger_tool(&name) {
-            let lease_arc = Arc::clone(&app.debugger_lease);
-            let mut lg = lease_arc.lock().unwrap_or_else(|e| e.into_inner());
-            if let Some(cur) = lg.lease.as_ref() {
-                if caller_agent_id.as_deref() != Some(cur.holder_agent_id.as_str()) {
-                    Err(anyhow::anyhow!(
-                        "debugger_lease_denied: tool `{name}` requires the exclusive debugger lease (held by `{}` at epoch {}, caller={:?})",
-                        cur.holder_agent_id,
-                        cur.lease_epoch,
-                        caller_agent_id,
-                    ))
-                } else {
-                    lg.in_flight = lg.in_flight.saturating_add(1);
-                    drop(lg);
-                    Ok(Some(DebuggerOpGuard { lease: lease_arc }))
-                }
-            } else {
-                lg.in_flight = lg.in_flight.saturating_add(1);
-                drop(lg);
-                Ok(Some(DebuggerOpGuard { lease: lease_arc }))
-            }
+            take_lease(&app.debugger_lease, &name, caller_agent_id.as_deref()).map(Some)
         } else {
             Ok(None)
         };
@@ -1355,6 +1551,10 @@ pub(crate) async fn call_tool_with_meta(
                 )?;
                 let profile = MemoryProfile::parse(args.get("memory_profile"))?;
                 let sanitizer = SanitizerMode::parse(args.get("sanitizer"))?;
+                let review = &app.review;
+                let stdin = crate::target_input::StdinSpec::parse(args.get("stdin"), |rel| {
+                    review.open_project_file(rel)
+                })?;
                 app.session.launch_profiled(
                     binary,
                     &arg_list,
@@ -1364,6 +1564,7 @@ pub(crate) async fn call_tool_with_meta(
                     stop_at_exit,
                     profile,
                     sanitizer,
+                    stdin,
                 )
             }
             "attach" => {
@@ -1472,6 +1673,10 @@ pub(crate) async fn call_tool_with_meta(
                 let (stop, pass) = (flag("stop")?, flag("pass")?);
                 app.session.signal_policy(&sigs, stop, pass)
             }
+            "write_stdin" => {
+                let (bytes, eof) = write_stdin_args(&args)?;
+                app.session.write_stdin(&bytes, eof)
+            }
             "send_signal" => {
                 let sig = match args.get("signal") {
                     Some(Value::String(s)) => crate::siginfo::parse_signal_name(s)?,
@@ -1530,6 +1735,46 @@ pub(crate) async fn call_tool_with_meta(
                     pending_memory_op = Some(rec.ws_summary());
                 }
                 Ok(val)
+            }
+            "pin_memory" => {
+                let len = match args.get("len") {
+                    None | Some(Value::Null) => None,
+                    Some(v) => Some(v.as_u64().ok_or_else(|| {
+                        anyhow::anyhow!("len must be a positive integer, got {v}")
+                    })?),
+                };
+                let text = |key: &str| args.get(key).and_then(Value::as_str);
+                app.session.pin_memory(
+                    args.get("addr").unwrap_or(&Value::Null),
+                    len,
+                    text("type"),
+                    text("label"),
+                )
+            }
+            "unpin_memory" => {
+                let which = args
+                    .get("pin_id")
+                    .filter(|v| !v.is_null())
+                    .ok_or_else(|| anyhow::anyhow!("pin_id required (a pin id or \"all\")"))?;
+                app.session.unpin_memory(which)
+            }
+            "list_pins" => Ok(app.session.list_pins()),
+            "memory_diff" => {
+                let pin_id = match args.get("pin_id") {
+                    None | Some(Value::Null) => None,
+                    Some(v) => Some(
+                        v.as_u64()
+                            .ok_or_else(|| anyhow::anyhow!("pin_id must be a pin id, got {v}"))?,
+                    ),
+                };
+                let since = args.get("since").and_then(Value::as_str);
+                let against = match args.get("against") {
+                    None | Some(Value::Null) => None,
+                    Some(v) => Some(v.get("target").and_then(Value::as_str).ok_or_else(|| {
+                        anyhow::anyhow!("against must be {{target: \"pid:N\"}}, got {v}")
+                    })?),
+                };
+                app.session.memory_diff(pin_id, since, against)
             }
             "write_memory" => {
                 let addr = app.session.resolve_addr(args.get("addr").unwrap_or(&Value::Null))?;
@@ -2022,6 +2267,30 @@ pub(crate) async fn call_tool_with_meta(
                     })? as usize,
                 };
                 app.session.thread_census(tids.as_deref(), frames)
+            }
+            "heap_chunk" => {
+                let addr = app
+                    .session
+                    .resolve_addr(args.get("addr").unwrap_or(&Value::Null))?;
+                app.session.heap_chunk(addr)
+            }
+            "heap_bins" => {
+                let thread = match args.get("thread") {
+                    None | Some(Value::Null) => None,
+                    Some(v) => Some(
+                        v.as_i64()
+                            .and_then(|t| i32::try_from(t).ok())
+                            .ok_or_else(|| anyhow::anyhow!("thread: {v} is not a thread id"))?,
+                    ),
+                };
+                let shown = match args.get("max_chunks") {
+                    None | Some(Value::Null) => 3,
+                    Some(v) => v.as_u64().ok_or_else(|| {
+                        anyhow::anyhow!("max_chunks must be a non-negative integer, got {v}")
+                    })?
+                    .min(64) as usize,
+                };
+                app.session.heap_bins(thread, shown)
             }
             "snapshot_ir_delta" => {
                 let since = args

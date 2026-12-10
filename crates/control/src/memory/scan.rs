@@ -57,6 +57,33 @@ pub enum Selection {
     Ranges(Vec<(u64, u64)>),
 }
 
+/// A `regions` entry as an error shows it: quoted when it reads as a range or a class
+/// name (hex digits, `x`, `-`, letters of a class, at most 40 characters), otherwise only
+/// its length. A mistyped argument may be the very secret being searched for.
+fn shown(s: &str) -> String {
+    let plain = s.len() <= 40
+        && s.chars()
+            .all(|c| c.is_ascii_hexdigit() || matches!(c, 'x' | 'X' | '-' | ' '))
+        || CLASSES.iter().any(|c| c.eq_ignore_ascii_case(s));
+    if plain {
+        format!("{s:?}")
+    } else {
+        format!("({} bytes, not shown)", s.len())
+    }
+}
+
+/// The JSON type of `v`, for an error that must not echo its value.
+fn json_kind(v: &Value) -> &'static str {
+    match v {
+        Value::Null => "null",
+        Value::Bool(_) => "a boolean",
+        Value::Number(_) => "a number",
+        Value::String(_) => "a string",
+        Value::Array(_) => "an array",
+        Value::Object(_) => "an object",
+    }
+}
+
 impl Selection {
     /// `regions`: absent for the default (`heap`, `stack`, `anon`, `data`), else an
     /// array of class names or of `"0xstart-0xend"` ranges (not mixed).
@@ -69,8 +96,9 @@ impl Selection {
             Some(other) => {
                 return Err(format!(
                     "regions must be a non-empty array of classes ({}) or \"0xstart-0xend\" \
-                     ranges, got {other}",
-                    CLASSES.join(", ")
+                     ranges, got {}",
+                    CLASSES.join(", "),
+                    json_kind(other)
                 ))
             }
         };
@@ -79,23 +107,25 @@ impl Selection {
         for item in items {
             let s = item
                 .as_str()
-                .ok_or_else(|| format!("regions entries are strings, got {item}"))?;
+                .ok_or_else(|| format!("regions entries are strings, got {}", json_kind(item)))?;
             if let Some(c) = CLASSES.iter().find(|c| **c == s) {
                 classes.push(*c);
             } else if let Some((a, b)) = s.split_once('-') {
                 let num = |t: &str| {
                     let t = t.trim();
                     let t = t.strip_prefix("0x").unwrap_or(t);
-                    u64::from_str_radix(t, 16).map_err(|_| format!("bad range {s:?}: hex expected"))
+                    u64::from_str_radix(t, 16)
+                        .map_err(|_| format!("bad range {}: hex expected", shown(s)))
                 };
                 let (start, end) = (num(a)?, num(b)?);
                 if end <= start {
-                    return Err(format!("bad range {s:?}: end must be above start"));
+                    return Err(format!("bad range {}: end must be above start", shown(s)));
                 }
                 ranges.push((start, end));
             } else {
                 return Err(format!(
-                    "unknown region {s:?}: use {} or \"0xstart-0xend\"",
+                    "unknown region {}: use {} or \"0xstart-0xend\"",
+                    shown(s),
                     CLASSES.join(", ")
                 ));
             }
@@ -459,6 +489,34 @@ mod tests {
         assert_eq!(plan(&maps(), &sel).0.len(), 1);
         assert!(Selection::parse(Some(&json!(["heap", "0x1-0x2"]))).is_err());
         assert!(Selection::parse(Some(&json!(["0x2-0x1"]))).is_err());
+    }
+
+    #[test]
+    fn region_errors_never_echo_what_could_be_a_secret() {
+        let err = |v: Value| match Selection::parse(Some(&v)) {
+            Err(e) => e,
+            Ok(_) => panic!("{v} accepted"),
+        };
+        // A mistyped range that reads as one is quoted, to fix it.
+        assert!(err(json!(["0x2-0x1"])).contains("\"0x2-0x1\""));
+        assert!(err(json!(["0x10-0xzz"])).contains("hex expected"));
+        // Anything else shows only its length.
+        for secret in ["SECRET-TOKEN-region", "hunter2", "pass-word-0x1"] {
+            let e = err(json!([secret]));
+            assert!(!e.contains(secret) && !e.contains("SECRET"), "{e}");
+            assert!(
+                e.contains(&format!("({} bytes, not shown)", secret.len())),
+                "{e}"
+            );
+        }
+        for v in [
+            json!("SECRET"),
+            json!({ "k": "SECRET" }),
+            json!([{ "k": "SECRET" }]),
+        ] {
+            let e = err(v);
+            assert!(!e.contains("SECRET"), "{e}");
+        }
         assert!(Selection::parse(Some(&json!(["bss"]))).is_err());
     }
 

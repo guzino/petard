@@ -20,14 +20,17 @@
 //! - `fp_regs`: x87, SSE and AVX registers through `get_regs` and `set_regs`.
 //! - `frames`: `frame_locals` and backtraces through PLT stubs and noreturn calls.
 //! - `go`: Go binaries: detection and function breakpoint placement.
+//! - `heap`: `heap_chunk` and `heap_bins`: glibc ptmalloc chunks, bins and tcaches.
 //! - `hit_log`: Log and conditional breakpoints and the hit log.
 //! - `launch`: `launch` options, sanitizers, runtime detection, ASLR and compressed DWARF.
 //! - `maps`: `maps` filters and paging over 2000 regions.
 //! - `memory_view`: The memory view across stops, exits and targets.
+//! - `pins`: Pinned ranges, `changed` and `maps_changed` at stops, `memory_diff`.
 //! - `proc_events`: Fork, vfork, exec and clone events on stops.
 //! - `sanitizer`: AddressSanitizer targets stopped at the bad access.
 //! - `scan`: `search_memory`, `who_points_to` and `telescope`: patterns, dangling refs, chains.
 //! - `signals`: Siginfo on signal stops, signal policy and `send_signal`.
+//! - `stdin`: `launch {stdin}` from a text, a project file, a pipe (`write_stdin`) and a pty.
 //! - `sigstop`: Signal events and the user's SIGSTOP merged with Petard's own.
 //! - `step_off`: Stepping off a breakpoint with signals, faults and timers in flight.
 //! - `step_pc`: The stop pc on every stop and the instruction a step lands on.
@@ -67,17 +70,20 @@ mod force_return;
 mod fp_regs;
 mod frames;
 mod go;
+mod heap;
 mod helpers;
 mod hit_log;
 mod launch;
 mod maps;
 mod memory_profile;
 mod memory_view;
+mod pins;
 mod proc_events;
 mod sanitizer;
 mod scan;
 mod signals;
 mod sigstop;
+mod stdin;
 mod step_off;
 mod step_onto;
 mod step_pc;
