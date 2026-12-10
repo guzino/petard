@@ -1701,6 +1701,86 @@ fn wait_thread_sigtrap_pending(tid: i64) {
     }
 }
 
+/// How many of the latest stops `storm_with_unfinished_step_offs` reports with an
+/// unexpected one.
+const RECENT_STOPS: usize = 20;
+
+/// An unexpected stop of `storm_with_unfinished_step_offs`, with what #812 needs to tell
+/// how the thread got there: the stops before it (oldest first, this one last; each
+/// ambiguous one with its rsp and whether the test rewound it as a hit), the
+/// stopped thread's rip, rsp and the two words at rsp, and `f`'s breakpoint address.
+/// Read while the thread is still stopped, before the next `continue` delivers the signal.
+async fn unexpected_stop_report(
+    state: &Arc<Mutex<AppState>>,
+    bp: &Value,
+    reason: &Value,
+    recent: &std::collections::VecDeque<String>,
+) -> String {
+    // `call_tool`, not `tool`: a failed read (no target, a target gone, an unreadable
+    // stack) goes into the report instead of panicking over the stop it is reporting.
+    let hex = |v: Option<u64>| v.map_or_else(|| "?".to_string(), |v| format!("{v:#x}"));
+    let (rip, rsp, stack) = match call_tool("get_regs", json!({}), state).await {
+        Err(e) => (None, None, format!("get_regs failed: {e:#}")),
+        Ok(regs) => {
+            let (rip, rsp) = (regs["regs"]["rip"].as_u64(), regs["regs"]["rsp"].as_u64());
+            let stack = match rsp {
+                None => format!("no rsp: {regs}"),
+                Some(sp) => {
+                    let args = json!({ "addr": sp, "len": 16 });
+                    match call_tool("read_memory", args, state).await {
+                        Err(e) => format!("[rsp] unreadable: {e:#}"),
+                        Ok(read) => match hex::decode(text(&read["data_hex"])) {
+                            Ok(b) if b.len() == 16 => {
+                                let word =
+                                    |i: usize| u64::from_le_bytes(b[i..i + 8].try_into().unwrap());
+                                format!("[rsp] {:#x}, [rsp+8] {:#x}", word(0), word(8))
+                            }
+                            _ => format!("[rsp] unreadable: {read}"),
+                        },
+                    }
+                }
+            };
+            (rip, rsp, stack)
+        }
+    };
+    let mut report = format!(
+        "unexpected stop {reason}\n  rip {}, rsp {}, {stack}; f's breakpoint at {}\n  \
+         last {} stops, oldest first:",
+        hex(rip),
+        hex(rsp),
+        hex(bp["addr"].as_u64()),
+        recent.len(),
+    );
+    for (i, r) in recent.iter().enumerate() {
+        report.push_str(&format!("\n  {i:2}: {r}"));
+    }
+    report
+}
+
+// #812: the unexpected-stop report keeps the stop and the stops before it when the
+// thread's registers cannot be read (here: no target at all) instead of panicking with
+// the read's error.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_unexpected_stop_report_survives_a_failed_register_read() {
+    let base = scratch("debug-812-report-no-target");
+    let root = base.join("workspace").join("projects").join("p1");
+    std::fs::create_dir_all(&root).unwrap();
+    let state = registered_state(&base, &root).await;
+    let reason = json!({ "kind": "signal", "signal": "SIGSEGV", "pc_hex": "0x7fffffffe4e8" });
+    let earlier = json!({ "kind": "breakpoint", "breakpoint_id": 1 }).to_string();
+    let recent = std::collections::VecDeque::from(vec![earlier.clone(), reason.to_string()]);
+    let report = unexpected_stop_report(&state, &json!({ "addr": 0x1234 }), &reason, &recent).await;
+    assert!(
+        report.starts_with(&format!("unexpected stop {reason}")),
+        "{report}"
+    );
+    assert!(report.contains("get_regs failed: "), "{report}");
+    assert!(report.contains("f's breakpoint at 0x1234"), "{report}");
+    assert!(report.contains("last 2 stops, oldest first:"), "{report}");
+    assert!(report.contains(&format!("\n   0: {earlier}")), "{report}");
+    assert!(report.contains(&format!("\n   1: {reason}")), "{report}");
+}
+
 /// What `storm_with_unfinished_step_offs` saw: the breakpoint's hits, the stops reported
 /// for unfinished step-offs, the ambiguous stops, and the final stop.
 struct UnfinishedRun {
@@ -1741,6 +1821,8 @@ async fn storm_with_unfinished_step_offs(
     let bp = tool(&state, "set_breakpoint", json!({ "addr": "f" })).await;
     let _await = RetriesAwaitingSigtrap::set(1);
     let (mut hits, mut unfinished, mut ambiguous, mut other) = (0u64, 0u64, 0u64, Vec::new());
+    // The last stops, for the report of an unexpected one (#812).
+    let mut recent = std::collections::VecDeque::with_capacity(RECENT_STOPS);
     let mut awaited = false;
     let mut stop = Value::Null;
     let mut args = json!({ "timeout_ms": 30000 });
@@ -1754,6 +1836,10 @@ async fn storm_with_unfinished_step_offs(
         .expect("continue returned");
         args = json!({ "timeout_ms": 30000 });
         let r = &stop["stop_reason"];
+        if recent.len() == RECENT_STOPS {
+            recent.pop_front();
+        }
+        recent.push_back(r.to_string());
         // The step-off after the first hit met a SIGTRAP on its attempt and its retry.
         assert!(
             !awaited || unfinished_step_off(r),
@@ -1775,16 +1861,26 @@ async fn storm_with_unfinished_step_offs(
             ambiguous += 1;
             let regs = tool(&state, "get_regs", json!({})).await;
             let (rip, rsp) = (regs["regs"]["rip"].as_u64(), regs["regs"]["rsp"].as_u64());
-            if rsp.is_some_and(|sp| sp % 16 == 8) {
+            let rewound = rsp.is_some_and(|sp| sp % 16 == 8);
+            if rewound {
                 let site = rip.expect("rip") - 1;
                 tool(&state, "set_regs", json!({ "regs": { "rip": site } })).await;
                 args = json!({ "timeout_ms": 30000, "signal": "suppress" });
             }
+            if let Some(last) = recent.back_mut() {
+                let rsp = rsp.map_or_else(|| "?".to_string(), |sp| format!("{sp:#x}"));
+                let action = if rewound {
+                    "the test rewound it to the breakpoint, signal suppressed"
+                } else {
+                    "the test delivered the SIGTRAP"
+                };
+                last.push_str(&format!(" (rsp {rsp}: {action})"));
+            }
         } else {
-            other.push(r.to_string());
+            other.push(unexpected_stop_report(&state, &bp, r, &recent).await);
         }
     }
-    assert!(other.is_empty(), "{name}: {other:?}");
+    assert!(other.is_empty(), "{name}: {}", other.join("\n"));
     assert_eq!(stop["stop_reason"]["exit_code"], 42, "{name}: {stop}");
     UnfinishedRun {
         state,
