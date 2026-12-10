@@ -572,6 +572,7 @@ pub fn is_debugger_tool(name: &str) -> bool {
             | "hit_summary"
             | "hit_log"
             | "type_layout"
+            | "print_value"
             | "frame_locals"
             | "pin_memory"
             | "unpin_memory"
