@@ -384,8 +384,20 @@ impl ReviewError {
 
 impl From<std::io::Error> for ReviewError {
     fn from(e: std::io::Error) -> Self {
+        if beneath::is_replaced(&e) {
+            return root_replaced(&e.to_string());
+        }
         Self::internal(e.to_string())
     }
+}
+
+/// A directory the review reads from was replaced by a symlink or another directory
+/// (#782): nothing is read or shown from it, and nothing can be proposed or signed.
+fn root_replaced(what: &str) -> ReviewError {
+    ReviewError::conflict(json!({
+        "reason": "root_replaced",
+        "error": format!("{what}; nothing is read from it until the original is back"),
+    }))
 }
 
 impl From<anyhow::Error> for ReviewError {
@@ -436,6 +448,11 @@ fn changed_paths(a: &Manifest, b: &Manifest) -> Vec<String> {
 struct SessionState {
     project_id: String,
     root: PathBuf,
+    /// The root directory's identity when the review was registered (#782): every read
+    /// of the project checks it, so a symlink or another directory put in the root's
+    /// place is never read.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    root_id: Option<beneath::DirId>,
     git_head: Option<String>,
     baseline_at_ms: u64,
     #[serde(default)]
@@ -484,6 +501,43 @@ struct Session {
     baseline: Manifest,
     baseline_hash: String,
     revs: BTreeMap<u32, RevisionRecord>,
+}
+
+impl Session {
+    /// The project root, where every read of the project starts (`crate::beneath`).
+    fn root_base(&self) -> beneath::Base<'_> {
+        beneath::Base::root(&self.state.root, self.state.root_id)
+    }
+}
+
+/// The review store's `projects/` directory and the path of `sub` below it for the
+/// session directory `dir` (`projects/<id>`): store reads start at `projects/` and follow
+/// no symlink below it (#782).
+fn store_sub(dir: &Path, sub: &str) -> (PathBuf, String) {
+    let projects = dir.parent().map(Path::to_path_buf).unwrap_or_default();
+    let id = dir
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let sub = if sub.is_empty() {
+        id
+    } else {
+        format!("{id}/{sub}")
+    };
+    (projects, sub)
+}
+
+/// The bytes of `rel` in `sub` (`baseline`, `revs/rev-N/tree`) of the session directory
+/// `dir`; `None` when it is not a regular file there or a directory on the way was
+/// replaced by a symlink.
+fn store_read(dir: &Path, sub: &str, rel: &str) -> Option<Vec<u8>> {
+    let (projects, sub) = store_sub(dir, sub);
+    beneath::read(beneath::Base::store(&projects, &sub), rel)
+}
+
+/// Refuses a project root that a symlink or another directory replaced (#782).
+fn check_root(root: beneath::Base) -> ReviewResult<()> {
+    beneath::check(root).map_err(ReviewError::from)
 }
 
 struct LiveTree {
@@ -634,7 +688,8 @@ impl ReviewStore {
         ir: &IrGraph,
     ) -> ReviewResult<Value> {
         let project_id = sanitize_project_id(project_id)?;
-        let root = self.validate_root(root)?;
+        let (root, root_id) = self.validate_root(root)?;
+        let root_base = beneath::Base::root(&root, Some(root_id));
         let git_head = git_head.map(str::trim).filter(|s| !s.is_empty());
         if let Some(head) = git_head {
             validate_git_rev(head)?;
@@ -648,6 +703,7 @@ impl ReviewStore {
                 .is_some_and(|s| s.state.root == root);
         let session = if existing_same_root {
             let mut s = self.load_session(&project_id)?;
+            s.state.root_id = Some(root_id);
             if s.state.git_head.is_none() {
                 s.state.git_head = git_head.map(str::to_string);
             }
@@ -657,7 +713,7 @@ impl ReviewStore {
                     .or_else(|| read_git_head(&root))
                 {
                     if s.state.git_head.as_deref() != Some(head.as_str()) {
-                        let (baseline, source) = capture_baseline(&dir, &root, Some(&head))?;
+                        let (baseline, source) = capture_baseline(&dir, root_base, Some(&head))?;
                         write_json(&dir.join("baseline.json"), &baseline)?;
                         s.baseline_hash = tree_hash(&baseline);
                         s.baseline = baseline;
@@ -673,13 +729,14 @@ impl ReviewStore {
                 let _ = fs::remove_dir_all(&dir);
             }
             fs::create_dir_all(&dir)?;
-            let (baseline, source) = capture_baseline(&dir, &root, git_head)?;
+            let (baseline, source) = capture_baseline(&dir, root_base, git_head)?;
             write_json(&dir.join("baseline.json"), &baseline)?;
             Session {
                 baseline_hash: tree_hash(&baseline),
                 state: SessionState {
                     project_id: project_id.clone(),
                     root: root.clone(),
+                    root_id: Some(root_id),
                     git_head: git_head.map(str::to_string),
                     baseline_at_ms: now_ms(),
                     baseline_source: source,
@@ -717,7 +774,10 @@ impl ReviewStore {
         Ok(summary)
     }
 
-    fn validate_root(&self, root: &Path) -> ReviewResult<PathBuf> {
+    /// The root and its identity. It must be an existing directory inside the workspace
+    /// reached with no symlink below the workspace (#782): a root that is, or passes
+    /// through, a symlink could stand for anything control can read.
+    fn validate_root(&self, root: &Path) -> ReviewResult<(PathBuf, beneath::DirId)> {
         if !root.is_absolute() || root.components().any(|c| matches!(c, Component::ParentDir)) {
             return Err(ReviewError::bad_request(
                 "root must be an absolute path without '..'",
@@ -735,7 +795,19 @@ impl ReviewStore {
                 root.display()
             )));
         }
-        Ok(root.to_path_buf())
+        let canonical = fs::canonicalize(root)?;
+        let workspace =
+            fs::canonicalize(&self.workspace).unwrap_or_else(|_| self.workspace.clone());
+        let below = root.strip_prefix(&self.workspace).unwrap_or(root);
+        if canonical != workspace.join(below) {
+            return Err(ReviewError::bad_request(format!(
+                "root must not be or pass through a symlink below the workspace: {} is {}",
+                root.display(),
+                canonical.display()
+            )));
+        }
+        let id = beneath::dir_id(root)?;
+        Ok((root.to_path_buf(), id))
     }
 
     fn status(&self) -> ProjectionStatus {
@@ -787,7 +859,7 @@ impl ReviewStore {
             return Ok(false);
         }
         let (baseline, source) =
-            capture_baseline(&session.dir, &session.state.root, Some(&live_head))?;
+            capture_baseline(&session.dir, session.root_base(), Some(&live_head))?;
         write_json(&session.dir.join("baseline.json"), &baseline)?;
         session.baseline_hash = tree_hash(&baseline);
         session.baseline = baseline;
@@ -802,9 +874,12 @@ impl ReviewStore {
 
     /// Rescan the live project tree (cached unless dirty, stale, or forced) and re-derive status.
     pub fn refresh_live(&mut self, force: bool) -> ReviewResult<()> {
-        if self.session.is_none() {
+        let Some(session) = self.session.as_ref() else {
             return Ok(());
-        }
+        };
+        // Before anything else (git included) touches the root, and on every call, cached
+        // or not: a replaced root fails every view, patch, export and proposal (#782).
+        check_root(session.root_base())?;
         let fresh = self
             .live
             .as_ref()
@@ -829,7 +904,7 @@ impl ReviewStore {
             // to commit onto). One whose git did not answer, or whose baseline came from
             // git and whose `.git` is now gone or unreadable, may hold ignored files.
             None => (
-                scan_tree(&session.state.root)?,
+                scan_tree(session.root_base())?,
                 session.state.baseline_source == "git"
                     || (session.state.git_head.is_some()
                         && session.state.root.join(".git").exists()),
@@ -976,7 +1051,7 @@ impl ReviewStore {
         fs::create_dir_all(&tree)?;
         for path in changed_paths(&session.baseline, &live.manifest) {
             if live.manifest.contains_key(&path) {
-                copy_rel(&session.state.root, &tree, &path)?;
+                copy_rel(session.root_base(), &tree, &path)?;
             }
         }
         let files = diff_trees(
@@ -1918,9 +1993,10 @@ const IR_ARTIFACTS: [&str; 2] = ["ir.json", "DIFF.ir.patch"];
 /// Keep a copy of the current IR artifacts with the revision they were projected for.
 fn snapshot_ir_artifacts(review_root: &Path, rev_dir: &Path) -> ReviewResult<()> {
     for name in IR_ARTIFACTS {
-        let src = review_root.join(name);
-        if src.is_file() {
-            fs::copy(&src, rev_dir.join(name))?;
+        // Read with no symlink followed (#782): the agent can write `review/`, and a link
+        // there (`ir.json -> /proc/self/environ`) must not be copied into a revision.
+        if let Some(bytes) = beneath::read(beneath::Base::plain(review_root), name) {
+            fs::write(rev_dir.join(name), bytes)?;
         }
     }
     Ok(())
@@ -1929,16 +2005,17 @@ fn snapshot_ir_artifacts(review_root: &Path, rev_dir: &Path) -> ReviewResult<()>
 /// After a delete, the top-level IR artifacts describe the revision that is now latest:
 /// its snapshot when it has one, otherwise nothing (never the deleted revision's graph).
 fn restore_ir_artifacts(review_root: &Path, session_dir: &Path, latest: u32) -> ReviewResult<()> {
-    let snapshot = (latest > 0).then(|| rev_dir(session_dir, latest));
     for name in IR_ARTIFACTS {
         let dst = review_root.join(name);
-        match snapshot
-            .as_ref()
-            .map(|d| d.join(name))
-            .filter(|p| p.is_file())
-        {
-            Some(src) => {
-                fs::copy(&src, &dst)?;
+        let snapshot = (latest > 0)
+            .then(|| store_read(session_dir, &format!("revs/rev-{latest}"), name))
+            .flatten();
+        match snapshot {
+            Some(bytes) => {
+                // Replace whatever is there (a symlink included) rather than write
+                // through it.
+                let _ = fs::remove_file(&dst);
+                fs::write(&dst, bytes)?;
             }
             None => {
                 if dst.is_file() {
@@ -2230,15 +2307,16 @@ fn read_tree_file(session: &Session, t: TreeRef, rel: &str) -> Option<Vec<u8>> {
     #[cfg(test)]
     TREE_READS.with(|r| r.borrow_mut().push((t, rel.to_string())));
     match t {
-        // No symlink is followed on the way to the file (#782): see `crate::beneath`.
-        TreeRef::Baseline => beneath::read(&session.dir.join("baseline"), rel),
-        TreeRef::Live => beneath::read(&session.state.root, rel),
+        // No symlink is followed from the checked root or the store's `projects/` to the
+        // file (#782): see `crate::beneath`.
+        TreeRef::Baseline => store_read(&session.dir, "baseline", rel),
+        TreeRef::Live => beneath::read(session.root_base(), rel),
         TreeRef::Rev(n) => {
             let entry = session.revs.get(&n)?.manifest.get(rel)?;
             if session.baseline.get(rel) == Some(entry) {
-                beneath::read(&session.dir.join("baseline"), rel)
+                store_read(&session.dir, "baseline", rel)
             } else {
-                beneath::read(&rev_dir(&session.dir, n).join("tree"), rel)
+                store_read(&session.dir, &format!("revs/rev-{n}/tree"), rel)
             }
         }
     }
@@ -2382,17 +2460,28 @@ fn git(root: &Path, index: Option<&Path>, args: &[&str]) -> anyhow::Result<Strin
 
 fn capture_baseline(
     dir: &Path,
-    root: &Path,
+    root_base: beneath::Base,
     git_head: Option<&str>,
 ) -> ReviewResult<(Manifest, String)> {
+    check_root(root_base)?;
+    let root = root_base.path;
     let base = dir.join("baseline");
     if base.exists() {
         fs::remove_dir_all(&base)?;
     }
     fs::create_dir_all(&base)?;
     if let Some(head) = git_head.filter(|_| root.join(".git").exists()) {
-        match crate::git_base::write_base_tree(root, head, &base) {
-            Some(()) => return Ok((scan_tree(&base)?, "git".into())),
+        let written = crate::git_base::write_base_tree(root, head, &base);
+        // Git ran on the root's path: it must still have been the registered root.
+        check_root(root_base)?;
+        match written {
+            Some(()) => {
+                let (projects, sub) = store_sub(dir, "baseline");
+                return Ok((
+                    scan_tree(beneath::Base::store(&projects, &sub))?,
+                    "git".into(),
+                ));
+            }
             None => {
                 tracing::warn!("baseline from git {head} failed, copying working tree");
                 fs::remove_dir_all(&base)?;
@@ -2400,57 +2489,41 @@ fn capture_baseline(
             }
         }
     }
-    let manifest = scan_tree(root)?;
+    let manifest = scan_tree(root_base)?;
     for path in manifest.keys() {
-        copy_rel(root, &base, path)?;
+        copy_rel(root_base, &base, path)?;
     }
     Ok((manifest, "tree".into()))
 }
 
-/// Project tree manifest. Skips VCS/toolchain output dirs, object files, ELF binaries, symlinks.
-pub fn scan_tree(root: &Path) -> std::io::Result<Manifest> {
+/// Tree manifest. Skips VCS/toolchain output dirs, object files, ELF binaries, symlinks.
+/// The tree is walked through directory handles from `base` (`crate::beneath`): a
+/// directory swapped for a symlink during the walk is not entered, and every file is read
+/// through the handle it was opened with.
+pub fn scan_tree(base: beneath::Base) -> std::io::Result<Manifest> {
     let mut out = Manifest::new();
-    if root.is_dir() {
-        scan_dir(root, root, "", &mut out)?;
-    }
-    Ok(out)
-}
-
-fn scan_dir(root: &Path, dir: &Path, prefix: &str, out: &mut Manifest) -> std::io::Result<()> {
-    let shown = if prefix.is_empty() { "." } else { prefix };
-    for entry in fs::read_dir(dir).map_err(|e| cannot_read(shown, e))? {
-        let entry = entry.map_err(|e| cannot_read(shown, e))?;
-        let name = entry.file_name().to_string_lossy().to_string();
-        let rel = if prefix.is_empty() {
-            name.clone()
-        } else {
-            format!("{prefix}/{name}")
-        };
-        let meta = entry
-            .path()
-            .symlink_metadata()
-            .map_err(|e| cannot_read(&rel, e))?;
-        if meta.is_dir() {
-            if !IGNORED_DIRS.contains(&name.as_str()) {
-                scan_dir(root, &entry.path(), &rel, out)?;
+    beneath::walk(
+        base,
+        &|name| IGNORED_DIRS.contains(&name),
+        &mut |rel, file, meta| {
+            if !ignored_ext(rel) {
+                if let Some(entry) = file_entry(base, rel, file, &meta)? {
+                    out.insert(rel.to_string(), entry);
+                }
             }
-            continue;
-        }
-        if !meta.is_file() {
-            continue;
-        }
-        // Opened from `root` with no symlink followed: a directory swapped for a symlink
-        // since `read_dir` listed it is not read through.
-        if let Some(file) = manifest_entry(root, &rel)? {
-            out.insert(rel, file);
-        }
-    }
-    Ok(())
+            Ok(())
+        },
+    )
+    .map_err(|(rel, e)| cannot_read(&rel, e))?;
+    Ok(out)
 }
 
 /// An error reading the project tree, naming the path (#782): a file control may not
 /// read (mode 000) fails the scan, and the message says which one.
 fn cannot_read(rel: &str, e: std::io::Error) -> std::io::Error {
+    if beneath::is_replaced(&e) {
+        return e;
+    }
     std::io::Error::new(e.kind(), format!("cannot read project file {rel}: {e}"))
 }
 
@@ -2462,18 +2535,35 @@ static READ_FILES: std::sync::Mutex<Vec<PathBuf>> = std::sync::Mutex::new(Vec::n
 /// skips it: missing, not a regular file (a symlink, special file or directory), a
 /// symlink on any directory on the way, an ignored extension, an ELF binary. The file is
 /// opened with no symlink followed and read through that handle (`crate::beneath`).
-fn manifest_entry(root: &Path, rel: &str) -> std::io::Result<Option<FileEntry>> {
-    let name = rel.rsplit('/').next().unwrap_or(rel);
-    let ext = name.rsplit_once('.').map(|(_, e)| e).unwrap_or("");
-    if IGNORED_EXTS.contains(&ext) {
+fn manifest_entry(base: beneath::Base, rel: &str) -> std::io::Result<Option<FileEntry>> {
+    if ignored_ext(rel) {
         return Ok(None);
     }
-    let (mut file, meta) = match beneath::open(root, rel).map_err(|e| cannot_read(rel, e))? {
-        beneath::Opened::File(file, meta) => (file, meta),
-        beneath::Opened::Missing | beneath::Opened::Other => return Ok(None),
-    };
+    match beneath::open(base, rel).map_err(|e| cannot_read(rel, e))? {
+        beneath::Opened::File(file, meta) => file_entry(base, rel, file, &meta),
+        beneath::Opened::Missing | beneath::Opened::Other => Ok(None),
+    }
+}
+
+/// Whether the scans leave `rel` out by its extension (object files and the like).
+fn ignored_ext(rel: &str) -> bool {
+    let name = rel.rsplit('/').next().unwrap_or(rel);
+    let ext = name.rsplit_once('.').map(|(_, e)| e).unwrap_or("");
+    IGNORED_EXTS.contains(&ext)
+}
+
+/// The manifest entry of `rel`, read through `file`, the handle it was opened with;
+/// `None` for an ELF binary.
+fn file_entry(
+    base: beneath::Base,
+    rel: &str,
+    mut file: fs::File,
+    meta: &fs::Metadata,
+) -> std::io::Result<Option<FileEntry>> {
     #[cfg(test)]
-    READ_FILES.lock().unwrap().push(root.join(rel));
+    READ_FILES.lock().unwrap().push(base.path.join(rel));
+    #[cfg(not(test))]
+    let _ = base;
     let mut bytes = Vec::with_capacity(meta.len() as usize);
     file.read_to_end(&mut bytes)
         .map_err(|e| cannot_read(rel, e))?;
@@ -2483,7 +2573,7 @@ fn manifest_entry(root: &Path, rel: &str) -> std::io::Result<Option<FileEntry>> 
     Ok(Some(FileEntry {
         hash: diff_engine::fnv_hex16(&bytes),
         size: bytes.len() as u64,
-        exec: is_exec(&meta),
+        exec: is_exec(meta),
     }))
 }
 
@@ -2508,6 +2598,7 @@ fn manifest_entry(root: &Path, rel: &str) -> std::io::Result<Option<FileEntry>> 
 /// signable).
 fn git_live_manifest(session: &Session) -> Option<Manifest> {
     let root = &session.state.root;
+    let base = session.root_base();
     if !root.join(".git").exists() {
         return None;
     }
@@ -2515,7 +2606,7 @@ fn git_live_manifest(session: &Session) -> Option<Manifest> {
     let paths: BTreeSet<&String> = session.baseline.keys().chain(listed.keys()).collect();
     let paths: Vec<&String> = paths.into_iter().collect();
     let mut out = Manifest::new();
-    for (rel, scanned) in scan_paths(root, &paths) {
+    for (rel, scanned) in scan_paths(base, &paths) {
         match scanned {
             Ok(Some(entry)) => {
                 out.insert(rel.clone(), entry);
@@ -2524,7 +2615,7 @@ fn git_live_manifest(session: &Session) -> Option<Manifest> {
                 let skip_worktree = listed.get(rel).copied().unwrap_or(false);
                 // Absent, not merely unreadable: a path under a directory that is now
                 // a symlink is not kept (it shows as Deleted, as `scan_tree` sees it).
-                let absent = matches!(beneath::open(root, rel), Ok(beneath::Opened::Missing));
+                let absent = matches!(beneath::open(base, rel), Ok(beneath::Opened::Missing));
                 if skip_worktree && absent {
                     if let Some(entry) = session.baseline.get(rel) {
                         out.insert(rel.clone(), entry.clone());
@@ -2550,7 +2641,7 @@ const SCAN_PATHS_PER_THREAD: usize = 256;
 /// hashing a large tree's bytes is most of a view's cost, so a large tree is split over
 /// up to [`SCAN_THREADS`] threads (#782).
 fn scan_paths<'a>(
-    root: &Path,
+    root: beneath::Base,
     paths: &[&'a String],
 ) -> Vec<(&'a String, std::io::Result<Option<FileEntry>>)> {
     let threads = std::thread::available_parallelism()
@@ -2612,7 +2703,7 @@ fn git_listed_paths(root: &Path) -> Option<BTreeMap<String, bool>> {
 }
 
 /// Same rules as `scan_tree` for one repo-relative path; `None` when it is skipped or gone.
-fn scan_path(root: &Path, rel: &str) -> std::io::Result<Option<FileEntry>> {
+fn scan_path(root: beneath::Base, rel: &str) -> std::io::Result<Option<FileEntry>> {
     let mut parts: Vec<&str> = rel.split('/').collect();
     let Some(name) = parts.pop() else {
         return Ok(None);
@@ -2894,7 +2985,7 @@ fn sha256_hex(data: &[u8]) -> String {
 /// Copies the regular file `rel` of `src_root` to the same path under `dst_root`, opened
 /// with no symlink followed on the way (`crate::beneath`); a path that is no longer such
 /// a file is an error.
-fn copy_rel(src_root: &Path, dst_root: &Path, rel: &str) -> std::io::Result<()> {
+fn copy_rel(src_root: beneath::Base, dst_root: &Path, rel: &str) -> std::io::Result<()> {
     let (mut from, meta) = match beneath::open(src_root, rel).map_err(|e| cannot_read(rel, e))? {
         beneath::Opened::File(file, meta) => (file, meta),
         beneath::Opened::Missing | beneath::Opened::Other => {
@@ -3995,7 +4086,7 @@ mod tests {
         env.write(".petard/obj/a.o", "x");
         env.write("src/a.o", "x");
         fs::write(env.root.join("bugsum"), b"\x7fELF\x02\x01\x01rest").unwrap();
-        let m = scan_tree(&env.root).unwrap();
+        let m = scan_tree(beneath::Base::plain(&env.root)).unwrap();
         assert_eq!(m.keys().collect::<Vec<_>>(), vec!["src/a.c"]);
     }
 
@@ -4033,7 +4124,7 @@ mod tests {
             live.keys().collect::<Vec<_>>(),
             vec![".gitignore", "src/a.c", "src/new file.c"]
         );
-        let full = scan_tree(&env.root).unwrap();
+        let full = scan_tree(beneath::Base::plain(&env.root)).unwrap();
         for (path, entry) in &live {
             assert_eq!(full.get(path), Some(entry), "{path}");
         }
@@ -5714,7 +5805,7 @@ mod tests {
         let mut manifest = session.baseline.clone();
         for record in out.split(|b| *b == 0).filter(|r| r.len() >= 4) {
             let rel = String::from_utf8(record[3..].to_vec()).unwrap();
-            match scan_path(&session.state.root, &rel).unwrap() {
+            match scan_path(session.root_base(), &rel).unwrap() {
                 Some(entry) => manifest.insert(rel, entry),
                 None => manifest.remove(&rel),
             };
@@ -6363,14 +6454,16 @@ mod tests {
                 }
             }));
         });
-        let scanned = scan_path(&env.root, "d/x.c");
+        let scanned = scan_path(beneath::Base::plain(&env.root), "d/x.c");
         crate::beneath::TEST_BEFORE_OPEN.with(|h| *h.borrow_mut() = None);
         assert!(env.root.join("d.old").is_dir(), "the swap ran");
         let entry = scanned
             .unwrap()
             .expect("read from the directory opened before the swap");
         assert_eq!(entry.hash, diff_engine::fnv_hex16(b"int inside;\n"));
-        assert!(scan_path(&env.root, "d/x.c").unwrap().is_none());
+        assert!(scan_path(beneath::Base::plain(&env.root), "d/x.c")
+            .unwrap()
+            .is_none());
     }
 
     /// Tester probe 786k: a `.git` in the project that is not a repository (an empty
@@ -6416,6 +6509,146 @@ mod tests {
             "{}",
             err.body
         );
+    }
+
+    /// Tester probe 786l: the project root replaced by a symlink after the review started
+    /// (to a tree outside the project, or to `/proc/self`), with a git baseline and with
+    /// none. Nothing is read from it: the view and `project` answer `409 root_replaced`
+    /// and nothing from outside reaches the store. With the original directory back, the
+    /// project works as before (#782).
+    #[cfg(unix)]
+    #[test]
+    fn a_project_root_replaced_by_a_symlink_is_not_read() {
+        for (git, target) in [(false, None), (true, None), (false, Some("/proc/self"))] {
+            let env = Env::new("review-782-root-swap");
+            env.write("src/a.c", "int a;\n");
+            let head = git.then(|| env.commit_all());
+            let mut store = env.signed_store();
+            store
+                .register_session("p1", &env.root, head.as_deref(), &IrGraph::new())
+                .unwrap();
+            env.write("src/a.c", "int a = 1;\n");
+            assert_eq!(shown_paths(&live_view(&mut store)), ["src/a.c:Modified"]);
+            let outside = env.workspace.join("outside");
+            fs::create_dir_all(outside.join("src")).unwrap();
+            fs::write(outside.join("src/a.c"), "OUTSIDE_SECRET_TEXT\n").unwrap();
+            let real = env.workspace.join("projects/p1.real");
+            fs::rename(&env.root, &real).unwrap();
+            let link_to = target.map(PathBuf::from).unwrap_or_else(|| outside.clone());
+            std::os::unix::fs::symlink(&link_to, &env.root).unwrap();
+            store.mark_dirty();
+            let err = store
+                .view(&IrGraph::new(), Vec::new(), ViewQuery::default())
+                .unwrap_err();
+            assert_eq!(
+                (err.status, reason(&err)),
+                (409, "root_replaced"),
+                "git={git}"
+            );
+            let err = store
+                .propose(&IrGraph::new(), &[], &args("fix bound"))
+                .unwrap_err();
+            assert_eq!(
+                (err.status, reason(&err)),
+                (409, "root_replaced"),
+                "git={git}"
+            );
+            assert_eq!(store_holds(&env.review, b"OUTSIDE_SECRET_TEXT"), None);
+
+            fs::remove_file(&env.root).unwrap();
+            fs::rename(&real, &env.root).unwrap();
+            let v = live_view(&mut store);
+            assert_eq!(shown_paths(&v), ["src/a.c:Modified"], "git={git}");
+            assert_eq!(v.tree_sha256.len(), 64);
+            store
+                .propose(&IrGraph::new(), &[], &args("fix bound"))
+                .unwrap();
+        }
+    }
+
+    /// Tester probe 786l: a root that is, or passes through, a symlink is refused when
+    /// the review is registered, wherever it points (#782).
+    #[cfg(unix)]
+    #[test]
+    fn a_symlinked_root_is_refused_at_registration() {
+        let env = Env::new("review-782-root-link");
+        env.write("src/a.c", "int a;\n");
+        let outside = env.workspace.parent().unwrap().join("outside_ws");
+        fs::create_dir_all(outside.join("src")).unwrap();
+        fs::write(outside.join("src/a.c"), "OUTSIDE_SECRET_TEXT\n").unwrap();
+        let projects = env.workspace.join("projects");
+        for (name, target) in [
+            ("to-outside", outside.clone()),
+            ("to-proc", PathBuf::from("/proc/self/net")),
+            ("to-p1", env.root.clone()),
+        ] {
+            std::os::unix::fs::symlink(&target, projects.join(name)).unwrap();
+        }
+        let mut store = env.signed_store();
+        for root in [
+            projects.join("to-outside"),
+            projects.join("to-outside/src"),
+            projects.join("to-proc"),
+            projects.join("to-p1"),
+        ] {
+            let err = store
+                .register_session("p1", &root, None, &IrGraph::new())
+                .unwrap_err();
+            assert_eq!(err.status, 400, "{}: {}", root.display(), err.body);
+        }
+        assert_eq!(store_holds(&env.review, b"OUTSIDE_SECRET_TEXT"), None);
+        store
+            .register_session("p1", &env.root, None, &IrGraph::new())
+            .unwrap();
+    }
+
+    /// Tester probe 786l: the agent can write the review store. `baseline/`, a
+    /// revision's `tree/` or a directory in it replaced by a symlink is not read: no
+    /// view or patch shows what it points to (#782).
+    #[cfg(unix)]
+    #[test]
+    fn store_directories_replaced_by_symlinks_are_not_read() {
+        for which in ["baseline", "revs/rev-1/tree", "revs/rev-1/tree/src"] {
+            let env = Env::new("review-782-store-link");
+            env.write("src/a.c", "int a;\n");
+            let head = env.commit_all();
+            let mut store = env.signed_store();
+            store
+                .register_session("p1", &env.root, Some(&head), &IrGraph::new())
+                .unwrap();
+            env.write("src/a.c", "int a = 1;\n");
+            store
+                .propose(&IrGraph::new(), &[], &args("fix bound"))
+                .unwrap();
+            let outside = env.workspace.join("outside");
+            fs::create_dir_all(outside.join("src")).unwrap();
+            fs::write(outside.join("src/a.c"), "OUTSIDE_SECRET_TEXT\n").unwrap();
+            let dir = env.review.join("projects/p1").join(which);
+            let target = if which.ends_with("src") {
+                outside.join("src")
+            } else {
+                outside.clone()
+            };
+            fs::rename(&dir, dir.with_extension("real")).unwrap();
+            std::os::unix::fs::symlink(&target, &dir).unwrap();
+            for rev in [None, Some(1)] {
+                store.mark_dirty();
+                let query = ViewQuery {
+                    rev,
+                    ..ViewQuery::default()
+                };
+                if let Ok(v) = store.view(&IrGraph::new(), Vec::new(), query) {
+                    let shown = serde_json::to_string(&v).unwrap();
+                    assert!(
+                        !shown.contains("OUTSIDE_SECRET_TEXT"),
+                        "{which} rev={rev:?}"
+                    );
+                }
+            }
+            if let Ok(patch) = store.patch(DiffScope::Cumulative, Some(1)) {
+                assert!(!patch.contains("OUTSIDE_SECRET_TEXT"), "{which}");
+            }
+        }
     }
 
     /// Tester perf case (run by hand, release build as shipped: `cargo test --release -p petard-control -- --ignored
