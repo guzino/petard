@@ -18,7 +18,19 @@
 //! `PTRACE_POKEDATA`) set soft-dirty too. While a target is armed, every Petard write
 //! goes through [`before_petard_write`], which keeps the page's bytes from before
 //! Petard's first write to it and which bytes Petard wrote, so a page only Petard wrote
-//! can be told from one the program wrote as well.
+//! can be told from one the program wrote as well. Before that first write it reads the
+//! page's soft-dirty bit (#841): already set, the program wrote the page since the arm,
+//! and the page is never Petard's alone.
+//!
+//! The kernel marks a whole mapping soft-dirty (`VM_SOFTDIRTY`, `sd` in the smaps
+//! `VmFlags`) when it is created or grown after the clear (a new `mmap`, a thread stack,
+//! `brk` growth), and pagemap then reports every page of it, untouched holes included.
+//! [`vma_info`] reads those flags, and [`present_dirty_ranges`] keeps only the pages that
+//! are present or swapped, for the caller to tell written pages from new ones.
+//!
+//! Petard's int3 bytes go through [`before_petard_write`] too and count against the
+//! [`PETARD_PAGES`] cap; they land on code pages, which are not writable mappings and
+//! are never reported, so they only use up the cap.
 
 use std::collections::{BTreeMap, HashMap};
 use std::fs::File;
@@ -30,6 +42,9 @@ use std::sync::{Mutex, OnceLock};
 
 pub const PAGE: u64 = 4096;
 const SOFT_DIRTY: u64 = 1 << 55;
+/// Pagemap: the page is present in RAM / swapped out.
+const PRESENT: u64 = 1 << 63;
+const SWAPPED: u64 = 1 << 62;
 /// Pagemap entries read per `pread` in the fallback (32 KiB).
 pub const PM_ENTRIES: usize = 4096;
 /// Ranges returned per `PAGEMAP_SCAN` call.
@@ -228,6 +243,17 @@ fn scan_ranges(f: &File, start: u64, end: u64, out: &mut Vec<(u64, u64)>) -> io:
 }
 
 fn pagemap_ranges(f: &File, start: u64, end: u64, out: &mut Vec<(u64, u64)>) -> io::Result<()> {
+    pagemap_matching(f, start, end, |e| e & SOFT_DIRTY != 0, out)
+}
+
+/// Pages of `[start, end)` whose pagemap entry `keep` accepts, coalesced into `out`.
+fn pagemap_matching(
+    f: &File,
+    start: u64,
+    end: u64,
+    keep: impl Fn(u64) -> bool,
+    out: &mut Vec<(u64, u64)>,
+) -> io::Result<()> {
     let mut buf = vec![0u8; PM_ENTRIES * 8];
     let mut page = start / PAGE;
     let last = end.div_ceil(PAGE);
@@ -235,7 +261,7 @@ fn pagemap_ranges(f: &File, start: u64, end: u64, out: &mut Vec<(u64, u64)>) -> 
         let n = ((last - page) as usize).min(PM_ENTRIES);
         f.read_exact_at(&mut buf[..n * 8], page * 8)?;
         for (i, e) in buf[..n * 8].chunks_exact(8).enumerate() {
-            if u64::from_le_bytes(e.try_into().unwrap()) & SOFT_DIRTY != 0 {
+            if keep(u64::from_le_bytes(e.try_into().unwrap())) {
                 let s = (page + i as u64) * PAGE;
                 push_range(out, s, s + PAGE);
             }
@@ -245,10 +271,95 @@ fn pagemap_ranges(f: &File, start: u64, end: u64, out: &mut Vec<(u64, u64)>) -> 
     Ok(())
 }
 
+/// The soft-dirty pages of `[start, end)` that are present or swapped: in a mapping the
+/// kernel flagged soft-dirty whole, the pages that exist at all (#841).
+pub fn present_dirty_ranges(
+    pid: i32,
+    start: u64,
+    end: u64,
+    out: &mut Vec<(u64, u64)>,
+) -> io::Result<()> {
+    let f = File::open(format!("/proc/{pid}/pagemap"))?;
+    pagemap_matching(
+        &f,
+        start,
+        end,
+        |e| e & SOFT_DIRTY != 0 && e & (PRESENT | SWAPPED) != 0,
+        out,
+    )
+}
+
+/// What smaps says about one mapping (#841).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct VmaInfo {
+    pub start: u64,
+    pub end: u64,
+    /// `sd` in `VmFlags`: the kernel marked the whole mapping soft-dirty.
+    pub soft_dirty: bool,
+    /// `AnonHugePages`, KiB: transparent huge pages back part of it.
+    pub anon_huge_kib: u64,
+    /// `KernelPageSize`, KiB (4 for ordinary pages, 2048 for hugetlb).
+    pub kernel_page_kib: u64,
+}
+
+/// Every mapping's [`VmaInfo`] from `/proc/<pid>/smaps`, read line by line.
+pub fn vma_info(pid: i32) -> io::Result<Vec<VmaInfo>> {
+    use std::io::BufRead;
+    let f = File::open(format!("/proc/{pid}/smaps"))?;
+    let mut out: Vec<VmaInfo> = Vec::new();
+    for line in io::BufReader::new(f).lines() {
+        let line = line?;
+        let kib = |rest: &str| {
+            rest.split_whitespace()
+                .next()
+                .and_then(|v| v.parse::<u64>().ok())
+                .unwrap_or(0)
+        };
+        if let Some(rest) = line.strip_prefix("VmFlags:") {
+            if let Some(v) = out.last_mut() {
+                v.soft_dirty = rest.split_whitespace().any(|f| f == "sd");
+            }
+        } else if let Some(rest) = line.strip_prefix("AnonHugePages:") {
+            if let Some(v) = out.last_mut() {
+                v.anon_huge_kib = kib(rest);
+            }
+        } else if let Some(rest) = line.strip_prefix("KernelPageSize:") {
+            if let Some(v) = out.last_mut() {
+                v.kernel_page_kib = kib(rest);
+            }
+        } else if let Some((range, _)) = line.split_once(' ') {
+            // A mapping's header: `start-end perms offset dev inode path`.
+            if let Some((a, b)) = range.split_once('-') {
+                if let (Ok(start), Ok(end)) =
+                    (u64::from_str_radix(a, 16), u64::from_str_radix(b, 16))
+                {
+                    out.push(VmaInfo {
+                        start,
+                        end,
+                        ..VmaInfo::default()
+                    });
+                }
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// Whether `page`'s soft-dirty bit is set in `pid` now; `None` when it cannot be read.
+fn soft_dirty_now(pid: i32, page: u64) -> Option<bool> {
+    let f = File::open(format!("/proc/{pid}/pagemap")).ok()?;
+    let mut e = [0u8; 8];
+    f.read_exact_at(&mut e, page / PAGE * 8).ok()?;
+    Some(u64::from_le_bytes(e) & SOFT_DIRTY != 0)
+}
+
 /// A page Petard wrote while its target was armed.
 pub struct PetardPage {
     /// The page's bytes before Petard's first write to it, when they could be read.
     pub before: Option<Box<[u8]>>,
+    /// Its soft-dirty bit was already set before Petard's first write (or could not be
+    /// read): the program wrote it since the arm, so it is never Petard's alone (#841).
+    pub program_wrote: bool,
     /// Which bytes Petard wrote, one bit per byte.
     pub written: Box<[u64; (PAGE / 64) as usize]>,
 }
@@ -324,11 +435,13 @@ pub fn before_petard_write(tid: i32, addr: u64, len: usize) {
         let page = at / PAGE * PAGE;
         let stop = end.min(page + PAGE);
         if !pages.contains_key(&page) && pages.len() < PETARD_PAGES {
+            let program_wrote = soft_dirty_now(tgid, page).unwrap_or(true);
             let before = read_page(tid, page);
             pages.insert(
                 page,
                 PetardPage {
                     before,
+                    program_wrote,
                     written: Box::new([0; (PAGE / 64) as usize]),
                 },
             );
@@ -385,6 +498,54 @@ mod tests {
         assert_eq!(out, vec![(0x1000, 0x3000), (0x5000, 0x6000)]);
     }
 
+    /// Tests that clear this process's own bits run one at a time.
+    static SELF_CLEAR: Mutex<()> = Mutex::new(());
+
+    /// A mapping made after the clear is soft-dirty whole (`sd` in smaps, every page in
+    /// pagemap, holes included); only its present pages are kept (#841).
+    #[test]
+    fn a_mapping_made_after_the_clear_is_soft_dirty_whole() {
+        if let Err(why) = &support().soft_dirty {
+            eprintln!("soft-dirty unsupported here, skipped: {why}");
+            return;
+        }
+        let pid = std::process::id() as i32;
+        let _one = SELF_CLEAR.lock().unwrap_or_else(|e| e.into_inner());
+        clear_refs(pid).unwrap();
+        let len = 8 * PAGE;
+        let p = unsafe {
+            libc::mmap(
+                std::ptr::null_mut(),
+                len as usize,
+                libc::PROT_READ | libc::PROT_WRITE,
+                libc::MAP_PRIVATE | libc::MAP_ANONYMOUS,
+                -1,
+                0,
+            )
+        };
+        assert_ne!(p, libc::MAP_FAILED);
+        let start = p as u64;
+        unsafe { std::ptr::write_volatile((p as *mut u8).add(2 * PAGE as usize), 1) };
+        let info = vma_info(pid).unwrap();
+        let v = info
+            .iter()
+            .find(|v| v.start <= start && start < v.end)
+            .expect("the new mapping in smaps");
+        assert!(v.soft_dirty, "{v:?}");
+        assert_eq!(v.kernel_page_kib, 4);
+        let mut all = Vec::new();
+        dirty_ranges(pid, start, start + len, Method::Pagemap, &mut all).unwrap();
+        assert_eq!(
+            all,
+            vec![(start, start + len)],
+            "every page, holes included"
+        );
+        let mut present = Vec::new();
+        present_dirty_ranges(pid, start, start + len, &mut present).unwrap();
+        assert_eq!(present, vec![(start + 2 * PAGE, start + 3 * PAGE)]);
+        unsafe { libc::munmap(p, len as usize) };
+    }
+
     /// This process's own pages: after a clear, only the page written since is
     /// soft-dirty, by both methods where the kernel has them.
     #[test]
@@ -402,6 +563,7 @@ mod tests {
             buf[off + (p * PAGE) as usize] = 1;
         }
         let pid = std::process::id() as i32;
+        let _one = SELF_CLEAR.lock().unwrap_or_else(|e| e.into_inner());
         clear_refs(pid).unwrap();
         unsafe { std::ptr::write_volatile(buf.as_mut_ptr().add(off + 5 * PAGE as usize), 9) };
         let mut methods = vec![Method::Pagemap];

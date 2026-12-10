@@ -966,6 +966,8 @@ impl DebugSession {
     }
 
     fn forget_pid(&mut self, pid: i32, state: &str) {
+        // Its dirty_pages arm and copy go with it (#841).
+        self.dirty.forget(pid, state);
         self.ir_set_process(pid, state, "session_clear");
         self.memory.gone(pid, state, None);
         self.gate.forget(pid);

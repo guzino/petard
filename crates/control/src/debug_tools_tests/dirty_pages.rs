@@ -191,3 +191,167 @@ async fn dirty_pages_finds_heap_and_global_writes_of_one_call() {
         .expect_err("target exited");
     assert!(err.to_string().contains("exited"), "{err:#}");
 }
+
+/// After the arm: one mmap left untouched, one written on page 0 only, two threads run
+/// and joined, `sbrk` growth, and one write to a `.data` global. Before the arm: three
+/// 8-page mappings between guard pages, whose page 7 the program writes after it.
+const NEW_FIXTURE: &str = r#"#include <pthread.h>
+#include <string.h>
+#include <sys/mman.h>
+#include <unistd.h>
+int g_x = 1;
+char *g_m1, *g_m2, *g_old[3];
+__attribute__((noinline)) void checkpoint(int n) { __asm__ volatile("" ::: "memory"); }
+static void *work(void *a) {
+    volatile char buf[256];
+    memset((char *)buf, 1, sizeof buf);
+    return a;
+}
+int main(void) {
+    for (int i = 0; i < 3; i++) {
+        /* Guard pages on both sides: a later mmap never merges into it. */
+        char *m = mmap(0, 10 * 4096, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        mprotect(m, 4096, PROT_NONE);
+        mprotect(m + 9 * 4096, 4096, PROT_NONE);
+        g_old[i] = m + 4096;
+        memset(g_old[i], 0, 8 * 4096);
+    }
+    checkpoint(1);
+    g_m1 = mmap(0, 8 * 4096, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    g_m2 = mmap(0, 8 * 4096, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    g_m2[0] = 7;
+    pthread_t t[2];
+    for (int i = 0; i < 2; i++) pthread_create(&t[i], 0, work, 0);
+    for (int i = 0; i < 2; i++) pthread_join(t[i], 0);
+    sbrk(64 * 4096);
+    for (int i = 0; i < 3; i++) g_old[i][7 * 4096] = 5;
+    g_x = 2;
+    checkpoint(2);
+    return 0;
+}
+"#;
+
+async fn ptr_at(state: &Arc<Mutex<AppState>>, addr: Value) -> u64 {
+    let read = tool(state, "read_memory", json!({ "addr": addr, "len": 8 })).await;
+    let bytes = hex::decode(text(&read["data_hex"])).unwrap();
+    u64::from_le_bytes(bytes.try_into().unwrap())
+}
+
+fn hex_of(v: &Value) -> u64 {
+    u64::from_str_radix(text(v).trim_start_matches("0x"), 16).unwrap()
+}
+
+/// #841: a mapping created or grown since the arm is flagged soft-dirty whole by the
+/// kernel. Its missing pages are never reported, its present ones are listed apart as
+/// `new_or_grown_since_arm` (not written), and thread stacks and `sbrk` growth do not
+/// swamp the report; real writes (`g_x`, page 7 of each older mapping) still are. Then
+/// the agent writes one byte on each page 7 the program wrote: the pages stay, as
+/// `also_petard`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn dirty_pages_new_mappings_are_not_written_and_petard_cannot_hide_a_write() {
+    let _serial = crate::tracer::TEST_SERIAL.lock().await;
+    let (state, root) = pthread_state("dirty-pages-new", "fresh", NEW_FIXTURE).await;
+    let launched = tool(
+        &state,
+        "launch",
+        json!({ "binary": root.join("fresh"), "stop_at_exit": "never" }),
+    )
+    .await;
+    let pid = launched["pid"].as_i64().unwrap() as i32;
+    tool(&state, "set_breakpoint", json!({ "addr": "checkpoint" })).await;
+    let stop = tool(&state, "continue", json!({})).await;
+    assert_eq!(stop["stop_reason"]["kind"], "breakpoint", "{stop}");
+    let armed = tool(&state, "dirty_pages", json!({ "arm": true })).await;
+    if armed["supported"] == false {
+        eprintln!("SKIP: soft-dirty unsupported here: {}", armed["reason"]);
+        return;
+    }
+    let stop = tool(&state, "continue", json!({})).await;
+    assert_eq!(stop["stop_reason"]["kind"], "breakpoint", "{stop}");
+
+    let m1 = ptr_at(&state, json!("g_m1")).await;
+    let m2 = ptr_at(&state, json!("g_m2")).await;
+    let report = tool(&state, "dirty_pages", json!({})).await;
+    // Nothing of either new mapping counts as written.
+    for (name, base) in [("m1", m1), ("m2", m2)] {
+        for p in 0..8 {
+            assert!(
+                range_at(&report, base + p * PAGE).is_none(),
+                "{name} page {p} reported written: {report}"
+            );
+        }
+    }
+    // m1 was never touched: nothing of it at all; m2 is new with its one present page.
+    let new_rows = report["new_or_grown_since_arm"]
+        .as_array()
+        .cloned()
+        .unwrap_or_default();
+    let in_new = |addr: u64| {
+        new_rows.iter().find(|r| {
+            r["ranges"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|g| hex_of(&g["start_hex"]) <= addr && addr < hex_of(&g["end_hex"]))
+        })
+    };
+    for p in 0..8 {
+        assert!(in_new(m1 + p * PAGE).is_none(), "m1 page {p}: {report}");
+    }
+    let row = in_new(m2).unwrap_or_else(|| panic!("m2 page 0 not listed as new: {report}"));
+    assert_eq!(row["change"], "new", "{report}");
+    for p in 1..8 {
+        assert!(in_new(m2 + p * PAGE).is_none(), "m2 page {p}: {report}");
+    }
+    // Thread stacks and the heap growth stay small: nowhere near 2 x 2048 pages.
+    let written = report["total_pages"].as_u64().unwrap();
+    let fresh = report["new_or_grown_pages"].as_u64().unwrap_or(0);
+    assert!(written < 64, "{written} pages written: {report}");
+    assert!(fresh < 256, "{fresh} new or grown pages: {report}");
+    // The program's real writes are there.
+    let g_x = tool(&state, "lookup_symbol", json!({ "query": "g_x" })).await["addr"]
+        .as_u64()
+        .unwrap();
+    assert!(range_at(&report, g_x).is_some(), "g_x: {report}");
+    let mut old = Vec::new();
+    for i in 0..3u64 {
+        let g_old = tool(&state, "lookup_symbol", json!({ "query": "g_old" })).await["addr"]
+            .as_u64()
+            .unwrap();
+        let base = ptr_at(&state, json!(g_old + 8 * i)).await;
+        let page7 = base + 7 * PAGE;
+        let row = range_at(&report, page7).unwrap_or_else(|| panic!("old {i}: {report}"));
+        assert!(row.get("also_petard").is_none(), "{report}");
+        old.push(page7);
+    }
+
+    // The agent writes one byte on each: still written, by both.
+    for &page7 in &old {
+        tool(
+            &state,
+            "write_memory",
+            json!({ "addr": page7 + 200, "data": "09" }),
+        )
+        .await;
+    }
+    let after = tool(&state, "dirty_pages", json!({})).await;
+    for &page7 in &old {
+        let row = range_at(&after, page7)
+            .unwrap_or_else(|| panic!("0x{page7:x} vanished after Petard's write: {after}"));
+        assert_eq!(row["also_petard"], true, "{after}");
+    }
+    assert!(after.get("petard_only_pages").is_none(), "{after}");
+
+    // Detach: the arm goes, and the call says detached, not exited.
+    tool(&state, "detach", json!({})).await;
+    let err = call_tool("dirty_pages", json!({}), &state)
+        .await
+        .expect_err("no live target");
+    assert!(format!("{err:#}").contains("detached"), "{err:#}");
+    // The detached program is still this test's child: kill and reap it, so no zombie
+    // is left for the reap tests in `surface`.
+    unsafe {
+        libc::kill(pid, libc::SIGKILL);
+        libc::waitpid(pid, std::ptr::null_mut(), 0);
+    }
+}

@@ -11,17 +11,27 @@
 //! `also_petard`. With `diff: true` at arm time, writable memory is copied (capped) and a
 //! later report byte-diffs the written pages against that copy (#501's span rows).
 //!
-//! An arm belongs to a target pid. An exec drops it (the old address space is gone); a
-//! report after the target exited says so.
+//! A mapping created or grown since the arm (a new `mmap`, a thread stack, `brk` growth)
+//! is one the kernel marks soft-dirty whole (#841): its pages that do not exist are
+//! dropped, and its present pages are written only when the arm-time copy shows they
+//! changed. Without a copy for them they are listed apart, in `new_or_grown_since_arm`,
+//! never as written.
+//!
+//! An arm belongs to a target pid. An exec drops it (the old address space is gone), and
+//! so do an exit, `detach` and `reset`: the next call says which.
 
 use super::*;
-use crate::memory::dirty::{self as sd, Method, PAGE};
+use crate::memory::dirty::{self as sd, Method, VmaInfo, PAGE};
 
 /// The report lists at most this many ranges; `ranges_total` counts them all.
 const MAX_RANGES: usize = 50;
 /// Writable regions larger than this are skipped unless `include_large` (ASan shadow,
 /// huge `MAP_NORESERVE` arenas).
 const LARGE_REGION: u64 = 256 << 20;
+/// With the pagemap fallback, at most this many bytes of one region are scanned, even
+/// with `include_large`: 8 bytes of pagemap per page make a TiB-scale reservation a
+/// minutes-long read (`PAGEMAP_SCAN` skips holes and has no such cap).
+const PAGEMAP_SCAN_CAP: u64 = 16 << 30;
 /// At most this many bytes of writable memory are copied at arm time for `diff`.
 const DIFF_COPY_CAP: u64 = 32 << 20;
 /// Diffs are made only when at most this many pages were written.
@@ -30,6 +40,13 @@ const DIFF_PAGES: u64 = 256;
 const DIFF_ROWS: usize = 100;
 /// Data symbols named per range.
 const SYMBOLS_PER_RANGE: usize = 8;
+/// Present pages of mappings flagged soft-dirty whole that are compared with the
+/// arm-time copy per report; the rest are listed as new or grown.
+const COMPARE_PAGES: u64 = 4096;
+/// `new_or_grown_since_arm` lists at most this many mappings, each with at most this many
+/// ranges.
+const NEW_ROWS: usize = 50;
+const NEW_RANGES: usize = 8;
 
 pub(super) struct Arm {
     epoch: u64,
@@ -38,29 +55,54 @@ pub(super) struct Arm {
     include_large: bool,
     /// Writable memory at arm time, by region start, for `diff`.
     copy: Option<Vec<(u64, Vec<u8>)>>,
+    /// Every mapping at arm time, to tell new and grown ones (#841).
+    vmas: Vec<(u64, u64)>,
 }
 
 #[derive(Default)]
 pub(super) struct DirtyStore {
     arms: HashMap<i32, Arm>,
     next_epoch: u64,
-    /// Why a pid's arm was dropped (`exec`), until it is armed again.
-    dropped: HashMap<i32, &'static str>,
+    /// Why a pid's arm was dropped (`exec'd`, `exited`, `detached`), until it is armed
+    /// again.
+    dropped: HashMap<i32, String>,
+    /// The last target whose arm went with it, for a call with no live target.
+    last_gone: Option<(i32, String)>,
 }
 
 impl DirtyStore {
     /// An exec in `pid`: its arm names the old address space, so it goes.
     pub(super) fn exec(&mut self, pid: i32) {
-        if self.arms.remove(&pid).is_some() {
-            sd::disarm_petard_writes(pid);
-            self.dropped.insert(pid, "exec");
+        self.drop_arm(pid, "exec'd");
+    }
+
+    /// `pid` left the session (`state`: `exited`, `signaled`, `detached`, `reset`, ...):
+    /// its arm and its copy go now, not at the next `dirty_pages`.
+    pub(super) fn forget(&mut self, pid: i32, state: &str) {
+        let why = match state {
+            "detached" => "detached",
+            "reset" => "was killed by reset",
+            "signaled" => "was killed by a signal",
+            _ => "exited",
+        };
+        if self.drop_arm(pid, why) {
+            self.last_gone = Some((pid, why.to_string()));
         }
+    }
+
+    fn drop_arm(&mut self, pid: i32, why: &str) -> bool {
+        if self.arms.remove(&pid).is_none() {
+            return false;
+        }
+        sd::disarm_petard_writes(pid);
+        self.dropped.insert(pid, why.to_string());
+        true
     }
 
     fn not_armed(&self, pid: i32) -> anyhow::Error {
         match self.dropped.get(&pid) {
             Some(why) => anyhow!(
-                "target {pid} {why}'d since dirty_pages armed it: the old image's pages are gone; arm again with dirty_pages {{arm: true}}"
+                "target {pid} {why} since dirty_pages armed it: the old image's pages are gone; arm again with dirty_pages {{arm: true}}"
             ),
             None => anyhow!("not armed: call dirty_pages {{arm: true}} at a stop first"),
         }
@@ -86,20 +128,43 @@ fn hex(v: u64) -> String {
     format!("0x{v:x}")
 }
 
+/// The arm-time copy's bytes of `page`, when it holds the whole page.
+fn copied_page(copy: Option<&[(u64, Vec<u8>)]>, page: u64) -> Option<&[u8]> {
+    copy?.iter().find_map(|(start, bytes)| {
+        (*start <= page && page + PAGE <= start + bytes.len() as u64).then(|| {
+            let off = (page - start) as usize;
+            &bytes[off..off + PAGE as usize]
+        })
+    })
+}
+
+/// How a mapping the kernel flagged soft-dirty whole came about, from the arm-time
+/// mappings: `new` (nothing there at arm), `grown` (it overlaps one but is not the same),
+/// `flagged` (the same extent: merged or re-flagged by the kernel).
+fn vma_change(vmas: &[(u64, u64)], r: &memory::MemRegion) -> &'static str {
+    if vmas.contains(&(r.start, r.end)) {
+        "flagged"
+    } else if vmas.iter().any(|&(s, e)| s < r.end && r.start < e) {
+        "grown"
+    } else {
+        "new"
+    }
+}
+
 impl DebugSession {
     /// MCP `dirty_pages`: arm (`arm: true`) or report the pages written since the arm.
     pub fn dirty_pages(&mut self, args: &Value) -> Result<Value> {
         let flag = |k: &str| args.get(k).and_then(Value::as_bool);
         let live = self.active_pid.filter(|p| self.targets.contains_key(p));
         let Some(pid) = live else {
+            // Arms whose target left without a word (it was not forgotten yet).
             let gone: Vec<i32> = self.dirty.arms.keys().copied().collect();
-            for p in &gone {
-                self.dirty.arms.remove(p);
-                sd::disarm_petard_writes(*p);
+            for p in gone {
+                self.dirty.forget(p, "exited");
             }
-            if let Some(p) = gone.first() {
+            if let Some((p, why)) = &self.dirty.last_gone {
                 bail!(
-                    "target {p} exited since dirty_pages armed it: its pages are gone with it; launch and arm again"
+                    "target {p} {why} since dirty_pages armed it: its pages are gone with it; launch or attach and arm again"
                 );
             }
             bail!("no live target: launch or attach first");
@@ -155,6 +220,8 @@ impl DebugSession {
     ) -> Result<Value> {
         let via = self.targets[&pid].mem_task();
         let regions = memory::read_regions(via.as_raw()).map_err(|e| self.escalate_gone(e))?;
+        // The previous arm's copy goes before a new one is taken.
+        self.dirty.arms.remove(&pid);
         let mut scanned = 0usize;
         let mut scanned_bytes = 0u64;
         let mut skipped = Vec::new();
@@ -174,10 +241,13 @@ impl DebugSession {
             scanned += 1;
             scanned_bytes += r.size;
             if let Some(copy) = copy.as_mut() {
-                let mut bytes = vec![0u8; r.size as usize];
+                // The cap is checked before anything is allocated.
                 if copied + r.size > DIFF_COPY_CAP {
                     not_copied.push(format!("{} (over the 32 MiB copy cap)", region_name(r)));
-                } else if read_proc_mem(via, r.start, &mut bytes).is_ok() {
+                    continue;
+                }
+                let mut bytes = vec![0u8; r.size as usize];
+                if read_proc_mem(via, r.start, &mut bytes).is_ok() {
                     copied += r.size;
                     copy.push((r.start, bytes));
                 } else {
@@ -199,6 +269,7 @@ impl DebugSession {
                 method,
                 include_large,
                 copy,
+                vmas: regions.iter().map(|r| (r.start, r.end)).collect(),
             },
         );
         let mut out = serde_json::json!({
@@ -236,10 +307,20 @@ impl DebugSession {
         let (regions, resolver) = self
             .regions_and_resolver()
             .map_err(|e| self.escalate_gone(e))?;
+        // Which mappings the kernel flagged soft-dirty whole, and which are THP-backed.
+        let vma_info: Vec<VmaInfo> = sd::vma_info(via.as_raw()).unwrap_or_default();
+        let info_of = |r: &memory::MemRegion| vma_info.iter().find(|v| v.start == r.start);
+        let arm = &self.dirty.arms[&pid];
+        let copy = arm.copy.as_deref();
         let mut skipped = Vec::new();
         // Per writable region: its kept ranges (start, end, also_petard).
         let mut found: Vec<(&memory::MemRegion, Vec<KeptRange>)> = Vec::new();
+        let mut new_rows = Vec::new();
+        let mut new_pages = 0u64;
+        let mut unchanged_pages = 0u64;
+        let mut compared = 0u64;
         let mut petard_only = 0u64;
+        let mut now = vec![0u8; PAGE as usize];
         for r in regions.iter().filter(|r| writable(r)) {
             if !include_large && r.size > LARGE_REGION {
                 skipped.push(serde_json::json!({
@@ -250,14 +331,91 @@ impl DebugSession {
                 }));
                 continue;
             }
+            let mut end = r.end;
+            if method == Method::Pagemap && r.size > PAGEMAP_SCAN_CAP {
+                end = r.start + PAGEMAP_SCAN_CAP;
+                skipped.push(serde_json::json!({
+                    "region": region_name(r),
+                    "start_hex": r.start_hex,
+                    "size": r.size,
+                    "scanned_bytes": PAGEMAP_SCAN_CAP,
+                    "reason": "only its first 16 GiB scanned: the pagemap fallback reads 8 bytes per page (PAGEMAP_SCAN, Linux 6.7+, has no cap)",
+                }));
+            }
+            let info = info_of(r);
+            let flagged = info.is_some_and(|v| v.soft_dirty);
             let mut ranges = Vec::new();
-            if let Err(e) = sd::dirty_ranges(via.as_raw(), r.start, r.end, method, &mut ranges) {
+            let read = if flagged {
+                sd::present_dirty_ranges(via.as_raw(), r.start, end, &mut ranges)
+            } else {
+                sd::dirty_ranges(via.as_raw(), r.start, end, method, &mut ranges)
+            };
+            if let Err(e) = read {
                 skipped.push(serde_json::json!({
                     "region": region_name(r),
                     "start_hex": r.start_hex,
                     "reason": format!("pagemap: {e}"),
                 }));
                 continue;
+            }
+            if flagged {
+                // Only pages the copy shows changed are written; the others are new.
+                let mut written = Vec::new();
+                let mut fresh: Vec<(u64, u64)> = Vec::new();
+                for &(s, e) in &ranges {
+                    let mut page = s;
+                    while page < e {
+                        let old = (compared < COMPARE_PAGES)
+                            .then(|| copied_page(copy, page))
+                            .flatten();
+                        match old {
+                            Some(old) if read_proc_mem(via, page, &mut now).is_ok() => {
+                                compared += 1;
+                                if old != now.as_slice() {
+                                    match written.last_mut() {
+                                        Some((_, last)) if *last == page => *last = page + PAGE,
+                                        _ => written.push((page, page + PAGE)),
+                                    }
+                                } else {
+                                    unchanged_pages += 1;
+                                }
+                            }
+                            _ => match fresh.last_mut() {
+                                Some((_, last)) if *last == page => *last = page + PAGE,
+                                _ => fresh.push((page, page + PAGE)),
+                            },
+                        }
+                        page += PAGE;
+                    }
+                }
+                if !fresh.is_empty() {
+                    let pages: u64 = fresh.iter().map(|(s, e)| (e - s) / PAGE).sum();
+                    new_pages += pages;
+                    if new_rows.len() < NEW_ROWS {
+                        let mut row = serde_json::json!({
+                            "region": region_name(r),
+                            "path": r.path,
+                            "start_hex": r.start_hex,
+                            "end_hex": r.end_hex,
+                            "change": vma_change(&arm.vmas, r),
+                            "present_pages": pages,
+                            "ranges": fresh.iter().take(NEW_RANGES).map(|&(s, e)| serde_json::json!({
+                                "start_hex": hex(s),
+                                "end_hex": hex(e),
+                                "pages": (e - s) / PAGE,
+                            })).collect::<Vec<_>>(),
+                        });
+                        if fresh.len() > NEW_RANGES {
+                            row["ranges_total"] = fresh.len().into();
+                        }
+                        if let Ok(class) = self.classify_with(r.start, &regions, &resolver) {
+                            row["label"] = class.summary.into();
+                            row["class"] = class.class.into();
+                        }
+                        new_rows.push(row);
+                    }
+                }
+                ranges = written;
             }
             let (kept, only) = without_petard_only(pid, via, ranges);
             petard_only += only;
@@ -306,7 +464,7 @@ impl DebugSession {
                 range_rows.push(row);
             }
             let pages: u64 = kept.iter().map(|(s, e, _)| (e - s) / PAGE).sum();
-            rows.push(serde_json::json!({
+            let mut region = serde_json::json!({
                 "region": region_name(r),
                 "path": r.path,
                 "perms": r.perms,
@@ -314,7 +472,23 @@ impl DebugSession {
                 "end_hex": r.end_hex,
                 "pages": pages,
                 "ranges": range_rows,
-            }));
+            });
+            match info_of(r) {
+                Some(v) if v.kernel_page_kib > 4 => {
+                    region["page_kib"] = v.kernel_page_kib.into();
+                    region["granularity_note"] = format!(
+                        "huge pages of {} KiB: soft-dirty is tracked per huge page, so one write marks all of its 4 KiB pages",
+                        v.kernel_page_kib
+                    )
+                    .into();
+                }
+                Some(v) if v.anon_huge_kib > 0 => {
+                    region["thp_kib"] = v.anon_huge_kib.into();
+                    region["granularity_note"] = "transparent huge pages back part of it: soft-dirty is tracked per 2 MiB huge page there, so one write marks all 512 of its pages".into();
+                }
+                _ => {}
+            }
+            rows.push(region);
         }
         let mut out = serde_json::json!({
             "pid": pid,
@@ -331,10 +505,22 @@ impl DebugSession {
         if petard_only > 0 {
             out["petard_only_pages"] = petard_only.into();
         }
+        if new_pages > 0 {
+            out["new_or_grown_since_arm"] = new_rows.into();
+            out["new_or_grown_pages"] = new_pages.into();
+            out["new_or_grown_note"] = if copy.is_some() {
+                "mappings created or grown since the arm: the kernel marks them soft-dirty whole, and these present pages have no arm-time copy to tell a write from a new page; they are not counted as written"
+            } else {
+                "mappings created or grown since the arm: the kernel marks them soft-dirty whole, so their present pages cannot be told written from new; they are not counted as written (arm with diff: true to compare the parts that existed at arm)"
+            }
+            .into();
+        }
+        if unchanged_pages > 0 {
+            out["unchanged_flagged_pages"] = unchanged_pages.into();
+        }
         if !skipped.is_empty() {
             out["skipped"] = skipped.into();
         }
-        let copy = self.dirty.arms.get(&pid).and_then(|a| a.copy.as_ref());
         match (diff, copy) {
             (Some(false), _) | (None, None) => {}
             (Some(true), None) => {
@@ -372,10 +558,11 @@ fn now_unix_ms() -> u64 {
         .unwrap_or(0)
 }
 
-/// `ranges` without the pages only Petard wrote: a page Petard wrote stays when a byte it
-/// did not write differs from the page before Petard's first write (the program wrote
-/// it too: `also_petard`), or when that copy could not be taken. Returns the kept ranges
-/// and how many pages were left out.
+/// `ranges` without the pages only Petard wrote: a page Petard wrote stays when its
+/// soft-dirty bit was already set before Petard's first write to it, when a byte Petard
+/// did not write differs from the page before that write (the program wrote it too:
+/// `also_petard`), or when that copy could not be taken. Returns the kept ranges and how
+/// many pages were left out.
 fn without_petard_only(pid: i32, via: Pid, ranges: Vec<(u64, u64)>) -> (Vec<KeptRange>, u64) {
     sd::with_petard_pages(pid, |pages| {
         let mut kept = Vec::new();
@@ -389,13 +576,14 @@ fn without_petard_only(pid: i32, via: Pid, ranges: Vec<(u64, u64)>) -> (Vec<Kept
             let mut cur = s;
             let mut also = false;
             for (&page, rec) in pages.range(s..e) {
-                let program_too = match &rec.before {
-                    Some(before) => {
-                        read_proc_mem(via, page, &mut now).is_err()
-                            || (0..PAGE as usize).any(|i| !rec.wrote(i) && now[i] != before[i])
-                    }
-                    None => true,
-                };
+                let program_too = rec.program_wrote
+                    || match &rec.before {
+                        Some(before) => {
+                            read_proc_mem(via, page, &mut now).is_err()
+                                || (0..PAGE as usize).any(|i| !rec.wrote(i) && now[i] != before[i])
+                        }
+                        None => true,
+                    };
                 if program_too {
                     also = true;
                     continue;
@@ -429,13 +617,8 @@ fn diff_against(
     for &(s, e) in ranges {
         let mut page = s;
         while page < e {
-            let held = copy
-                .iter()
-                .find(|(start, bytes)| *start <= page && page + PAGE <= start + bytes.len() as u64);
-            match held {
-                Some((start, bytes)) if read_proc_mem(via, page, &mut now).is_ok() => {
-                    let off = (page - start) as usize;
-                    let old = &bytes[off..off + PAGE as usize];
+            match copied_page(Some(copy), page) {
+                Some(old) if read_proc_mem(via, page, &mut now).is_ok() => {
                     for row in super::pins::byte_spans(page, old, &now) {
                         if rows.len() >= DIFF_ROWS {
                             truncated = true;
@@ -456,6 +639,17 @@ fn diff_against(
 mod tests {
     use super::*;
 
+    fn arm() -> Arm {
+        Arm {
+            epoch: 1,
+            at_ms: 0,
+            method: Method::Pagemap,
+            include_large: false,
+            copy: None,
+            vmas: Vec::new(),
+        }
+    }
+
     #[test]
     fn exec_drops_the_arm_and_says_so() {
         let mut store = DirtyStore::default();
@@ -463,16 +657,7 @@ mod tests {
             .not_armed(7)
             .to_string()
             .starts_with("not armed: call dirty_pages {arm: true}"));
-        store.arms.insert(
-            7,
-            Arm {
-                epoch: 1,
-                at_ms: 0,
-                method: Method::Pagemap,
-                include_large: false,
-                copy: None,
-            },
-        );
+        store.arms.insert(7, arm());
         store.exec(7);
         assert!(store.arms.is_empty());
         assert!(store
@@ -482,5 +667,50 @@ mod tests {
         // Another pid's exec drops nothing.
         store.exec(8);
         assert!(!store.dropped.contains_key(&8));
+    }
+
+    #[test]
+    fn detach_and_reset_drop_the_arm_and_say_which() {
+        let mut store = DirtyStore::default();
+        store.arms.insert(7, arm());
+        store.arms.insert(9, arm());
+        store.forget(7, "detached");
+        assert_eq!(store.last_gone, Some((7, "detached".to_string())));
+        assert!(store
+            .not_armed(7)
+            .to_string()
+            .starts_with("target 7 detached since"));
+        store.forget(9, "reset");
+        assert!(store.arms.is_empty());
+        assert!(store
+            .not_armed(9)
+            .to_string()
+            .starts_with("target 9 was killed by reset since"));
+        // Forgetting a pid that was never armed changes nothing.
+        store.forget(11, "exited");
+        assert_eq!(store.last_gone.as_ref().map(|g| g.0), Some(9));
+    }
+
+    #[test]
+    fn mappings_are_new_grown_or_flagged_against_the_arm() {
+        let region = |start: u64, end: u64| memory::MemRegion {
+            start,
+            end,
+            start_hex: hex(start),
+            end_hex: hex(end),
+            size: end - start,
+            perms: "rw-p".into(),
+            offset: 0,
+            dev: "00:00".into(),
+            inode: 0,
+            path: String::new(),
+            group: "anon".into(),
+            jit_like: false,
+            rwx: false,
+        };
+        let vmas = [(0x1000, 0x3000), (0x8000, 0x9000)];
+        assert_eq!(vma_change(&vmas, &region(0x1000, 0x3000)), "flagged");
+        assert_eq!(vma_change(&vmas, &region(0x1000, 0x5000)), "grown");
+        assert_eq!(vma_change(&vmas, &region(0x4000, 0x6000)), "new");
     }
 }
