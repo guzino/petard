@@ -2163,6 +2163,7 @@ pub fn is_debugger_tool(name: &str) -> bool {
             | "force_return"
             | "signal_policy"
             | "send_signal"
+            | "write_stdin"
             | "read_memory"
             | "write_memory"
             | "set_breakpoint"
