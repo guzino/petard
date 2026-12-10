@@ -6,9 +6,9 @@ Petard gives an AI agent a real debugger, memory writes and a shell inside a san
 
 Please report privately through GitHub's private vulnerability reporting: open the repository's **Security** tab and click **Report a vulnerability**. This opens a private advisory that only you and the maintainers can see.
 
-Until private vulnerability reporting is available, open an issue that says only that you have a security report to share — no details — and the maintainer will arrange a private channel. The **Private contact request** issue form is for this.
+Until private vulnerability reporting is available, open an issue that says only that you have a security report to share, with no details, and the maintainer will arrange a private channel. The **Private contact request** issue form is for this.
 
-Please do not open a public issue, pull request or discussion for a vulnerability.
+Please do not describe a vulnerability in a public issue, pull request or discussion.
 
 A useful report includes:
 

@@ -10,8 +10,11 @@ import sys
 import time
 import urllib.error
 import urllib.request
+from pathlib import Path
 
 SURFACE = "http://127.0.0.1:7410"
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from _human_sign import start_host  # noqa: E402  signs the human-only attach
 
 A_C = "int a(void){return 1;}\n"
 B_C = "int a(void); int main(void){return a();}\n"
@@ -38,7 +41,7 @@ def wait_idle(timeout: float = 60.0) -> dict:
 
 
 def main() -> int:
-    req("POST", "/api/host/start")
+    start_host(SURFACE)
     wait_idle()
 
     _, created = req(

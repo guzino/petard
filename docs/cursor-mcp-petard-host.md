@@ -38,6 +38,6 @@ Optional: keep the existing control-tool bridge as a second server (`examples/mc
 | `petard_workspace_read` | `GET /api/host/workspace/read` |
 | `petard_workspace_write` | `POST /api/host/workspace/write` |
 
-`petard_host_attach` and `petard_host_detach` call human-only routes (#778): without the desktop app's signature they get `401 human_signature_required`. Use the desktop app's run controls instead.
+`petard_host_attach` and `petard_host_detach` call human-only routes (#778), and this bridge does not sign: they get `401 human_signature_required`, or `401 human_key_not_configured` when the stack has no `PETARD_HUMAN_PUBKEY`. Stop a turn with the desktop app's run controls instead. The other tools work without attaching: once a project exists, `petard_chat` starts a turn on its own.
 
 Auth remains loopback-only. Never point `--base-url` at a non-loopback host without a separate auth plan.

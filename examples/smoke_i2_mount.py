@@ -16,6 +16,8 @@ from pathlib import Path
 
 
 SURFACE = "http://127.0.0.1:7410"
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from _human_sign import start_host  # noqa: E402  signs the human-only attach
 ROOT = Path(__file__).resolve().parents[1]
 WORKSPACE = ROOT / "workspace"
 
@@ -79,7 +81,7 @@ def main() -> int:
 
     # Ensure host is up (ignore if already warm).
     try:
-        post_json("/api/host/start", None)
+        start_host(SURFACE)
         wait_idle()
     except Exception:
         wait_idle()

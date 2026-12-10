@@ -10,9 +10,12 @@ import sys
 import urllib.error
 import urllib.parse
 import urllib.request
+from pathlib import Path
 
 
 SURFACE = "http://127.0.0.1:7410"
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from _human_sign import start_host  # noqa: E402  signs the human-only attach
 
 
 def request(
@@ -32,8 +35,11 @@ def request(
 
 
 def main() -> int:
-    code, started = request("POST", "/api/host/start")
-    assert code == 200, started
+    # Attach is human-only (#778): signed with a test key, or skipped without one.
+    attached = start_host(SURFACE)
+    if attached is not None:
+        code, started = attached
+        assert code == 200, started
     # Wait idle briefly
     import time
 

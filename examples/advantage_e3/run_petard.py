@@ -7,11 +7,14 @@ from __future__ import annotations
 
 import hashlib
 import json
+import sys
 import time
 import urllib.request
 from pathlib import Path
 
 SURFACE = "http://127.0.0.1:7410"
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from _human_sign import start_host  # noqa: E402  signs the human-only attach
 HERE = Path(__file__).resolve().parent
 ROOT = Path(__file__).resolve().parents[2]
 OUT = ROOT / "workspace" / "advantage-e3-playbook.json"
@@ -112,7 +115,7 @@ def main() -> int:
         "readme": before["readme"],
     }
 
-    req("POST", "/api/host/start")
+    start_host(SURFACE)
     wait_idle()
 
     t0 = time.perf_counter()
@@ -181,7 +184,7 @@ def main() -> int:
         dbg = sum(1 for t in tools if t in DBG)
 
     # Discard session: restart host + create a fresh empty project.
-    req("POST", "/api/host/start")
+    start_host(SURFACE)
     wait_idle()
     discarded = req(
         "POST",

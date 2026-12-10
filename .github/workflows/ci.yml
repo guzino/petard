@@ -3,7 +3,7 @@
 #
 # petard-control and petard-host tests, fmt and clippy inside the sandbox image (Dockerfile
 # target `ci`), with the same caps / seccomp profile / no-new-privileges / read-only rootfs
-# as docker-compose.yml. See docs/ci.md.
+# as docker-compose.yml, plus a gitleaks secret scan. See docs/ci.md.
 name: CI
 
 on:
@@ -36,6 +36,63 @@ defaults:
     shell: bash
 
 jobs:
+  # Secret scan with the official gitleaks release binary, pinned by version and sha256.
+  # A PR scans only its own commits (base..head); a push or manual run scans the full
+  # history of all fetched branches and tags (--all). -m also scans merge commits' diffs
+  # against each parent. Any finding fails the job. Allowances live in .gitleaks.toml.
+  # See docs/ci.md.
+  gitleaks:
+    name: gitleaks (secret scan)
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    env:
+      GITLEAKS_VERSION: "8.30.1"
+      # sha256 of gitleaks_8.30.1_linux_x64.tar.gz, as listed in the release's
+      # gitleaks_8.30.1_checksums.txt.
+      GITLEAKS_SHA256: "551f6fc83ea457d62a0d98237cbad105af8d557003051f41f3e7ca7b3f2470eb"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          # Full history: the PR range needs the base commit, a push scans everything.
+          fetch-depth: 0
+
+      - name: Install gitleaks (verified release binary)
+        run: |
+          asset="gitleaks_${GITLEAKS_VERSION}_linux_x64.tar.gz"
+          dir="$RUNNER_TEMP/gitleaks"
+          mkdir -p "$dir"
+          curl -sSfL -o "$dir/$asset" \
+            "https://github.com/gitleaks/gitleaks/releases/download/v${GITLEAKS_VERSION}/$asset"
+          echo "$GITLEAKS_SHA256  $dir/$asset" | sha256sum -c -
+          tar -xzf "$dir/$asset" -C "$dir" gitleaks
+          "$dir/gitleaks" version
+          echo "$dir" >> "$GITHUB_PATH"
+
+      - name: gitleaks (PR commits)
+        if: ${{ github.event_name == 'pull_request' }}
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        # gitleaks 8.30.1 exits 0 when `git log` fails ("0 commits scanned"), so a range
+        # with a missing commit (e.g. after a force-push of the base) would pass. Check
+        # both ends first (#802).
+        run: |
+          for ref in "BASE_SHA=$BASE_SHA" "HEAD_SHA=$HEAD_SHA"; do
+            if ! git cat-file -e "${ref#*=}^{commit}" 2>/dev/null; then
+              echo "::error::gitleaks PR range: ${ref%%=*} '${ref#*=}' is not a commit in this checkout; the scan range is invalid"
+              exit 1
+            fi
+          done
+          gitleaks git . --config .gitleaks.toml --redact --verbose --no-banner \
+            --exit-code 1 --log-opts="-m $BASE_SHA..$HEAD_SHA"
+
+      - name: gitleaks (full history)
+        if: ${{ github.event_name != 'pull_request' }}
+        run: >-
+          gitleaks git . --config .gitleaks.toml --redact --verbose --no-banner
+          --exit-code 1 --log-opts="--all --full-history -m"
+
   sandbox:
     name: petard-control tests, fmt, clippy (sandbox)
     runs-on: ubuntu-latest

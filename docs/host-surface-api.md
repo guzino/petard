@@ -51,7 +51,7 @@ Covered routes:
 
 None of these is an MCP tool, and no MCP tool or agent-side code holds the private key, so the agent cannot sign one. The agent's own MCP tools cannot overwrite a person's constraint (`apply_constraint` refuses its key) or drop or revive one with a rollback (`restore_snapshot` leaves the set of human-authored constraints as it was before the restore).
 
-What the signature does not stop: a process of the agent's uid that stands in for a daemon on its port, or ptraces one, can capture a signed request in flight and replay it to the real daemon within the 60 s window, if that daemon has not already seen its nonce. For review feedback the decision stays bound to what the person signed; `note`, `hunk_ids`, `constraint_id` and `project_id` are not. The revision is bound too, except for a force-approve of revision 0: one that control refused (for example `409 stale` because revision 1 was proposed meanwhile) and never forwarded can be replayed to petard-host as feedback "approve revision 1, `forced`", whatever revision 1 is by then. That ends the agent's turn; it does not approve anything in the review store, so Commit and Create PR are unaffected. #775's non-dumpable daemons narrow the ptrace path.
+What the signature does not stop: a process of the agent's uid that stands in for a daemon on its port can capture a signed request in flight and replay it to the real daemon within the 60 s window, if that daemon has not already seen its nonce. For review feedback the decision stays bound to what the person signed; `note`, `hunk_ids`, `constraint_id` and `project_id` are not. The revision is bound too, except for a force-approve of revision 0: one that control refused (for example `409 stale` because revision 1 was proposed meanwhile) and never forwarded can be replayed to petard-host as feedback "approve revision 1, `forced`", whatever revision 1 is by then. If the agent's turn is running, that ends it and resumes any held pause, whatever paused it; otherwise petard-host only records the approval. Either way it posts a system chat line saying revision 1 was approved. It does not approve anything in the review store, so Commit and Create PR are unaffected. A same-uid `ptrace` of either daemon is refused: both are non-dumpable (#775), so standing in on the port is the remaining way to capture a request.
 
 Still open, tracked separately: the review store under `/review` is writable by the agent's uid, including the snapshots an agent `restore_snapshot` or a human restore reads back, so a doctored snapshot can bring back state (#782); `terminal` `git push` gets a host-minted write token and the agent can write `/workspace/.petard/github_installation.json` (#783; where VCS operations run is #779); and a process of the agent's uid can stand in for a daemon on its port.
 
@@ -75,8 +75,8 @@ The desktop app and agents should prefer **surface** proxies (`/api/host/*`, `/a
 | GET | `/health` | — | `{ "ok": true, "host_guard": "on|off", "human_key": "<hex>|null", "version": "0.1.0", "sandbox_backend": "docker|strong-docker|..." }`; fixed per process, never waits on the debugger |
 | GET | `/api/host/status` | `GET /status` | Session snapshot |
 | GET | `/api/host/last_error` | `GET /last_error` | Same snapshot |
-| POST | `/api/host/start` | `POST /start` | Attach / stub turn |
-| POST | `/api/host/stop` | `POST /stop` | Cancel turn |
+| POST | `/api/host/start` | `POST /start` | Human-only, signed: attach / stub turn |
+| POST | `/api/host/stop` | `POST /stop` | Human-only, signed: cancel turn |
 | GET/POST | `/api/host/workspace/list` | `GET /workspace/list` | B4 (GET) |
 | GET | `/api/host/workspace/read` | `GET /workspace/read` | B4 |
 | POST | `/api/host/workspace/write` | `POST /workspace/write` | B4 |
