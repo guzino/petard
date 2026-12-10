@@ -88,6 +88,7 @@ mod mem_regs;
 mod memory_profile;
 mod modules;
 mod pins;
+mod print_value;
 mod proc_events;
 mod resume;
 mod run_to;
@@ -126,6 +127,7 @@ use self::launch::*;
 pub use self::leftover::detach_stopped_leftovers;
 use self::leftover::*;
 use self::mem_regs::*;
+pub use self::print_value::PrintValueArgs;
 use self::proc_events::*;
 #[cfg(test)]
 pub(crate) use self::proc_events::{BORN_AS_ADOPTED_FOR, CLONE_EVENTS_LOST_FOR};
