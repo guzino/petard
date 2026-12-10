@@ -277,7 +277,8 @@ async fn binary_identity_on_modules_and_stale_evidence_after_rebuild() {
         assert_eq!(live["provenance"]["verification"], "stale", "{live}");
         assert_eq!(
             live["provenance"]["verification_basis"],
-            "1 test ran on an older build of the binary (rebuilt since)"
+            "stale (rebuilt): 1 test ran on an older build of the binary; re-run on the \
+             current build"
         );
         let frozen = view(&mut app, Some(1));
         assert_eq!(frozen["binary_changed"], true, "{frozen}");
@@ -359,6 +360,345 @@ async fn binary_identity_degrades_without_build_id_or_dwarf() {
     assert_eq!(m["producers"], json!([]));
     assert_eq!(m["debug_source"], "none");
     assert!(m["identity_notes"].to_string().contains("no DWARF"), "{m}");
+    let stop = tool(&state, "continue", json!({})).await;
+    assert_eq!(stop["stop_reason"]["kind"], "exited", "{stop}");
+}
+
+/// Project `p1` at `root` over a fresh state, with `notes.txt` changed so there is
+/// something to propose.
+async fn project_state(base: &Path) -> (Arc<Mutex<AppState>>, std::path::PathBuf) {
+    let workspace = base.join("workspace");
+    let root = workspace.join("projects").join("p1");
+    std::fs::create_dir_all(&root).unwrap();
+    std::fs::write(root.join("notes.txt"), "v1\n").unwrap();
+    let state = Arc::new(Mutex::new(AppState::new(workspace, base.join("review"))));
+    {
+        let mut app = state.lock().await;
+        let AppState {
+            session, review, ..
+        } = &mut *app;
+        review
+            .register_session("p1", &root, None, &session.ir)
+            .expect("review session");
+    }
+    std::fs::write(root.join("notes.txt"), "v2\n").unwrap();
+    state.lock().await.review.mark_dirty();
+    (state, root)
+}
+
+/// `project` on `evidence`: `Ok(revision)` or the refusal's `reason`.
+async fn propose(state: &Arc<Mutex<AppState>>, evidence: &[&str]) -> Result<u64, String> {
+    let mut app = state.lock().await;
+    let AppState {
+        session, review, ..
+    } = &mut *app;
+    let args = ProposeArgs {
+        summary: Some("notes v2".into()),
+        evidence_node_ids: evidence.iter().map(|s| s.to_string()).collect(),
+        ..ProposeArgs::default()
+    };
+    match review.propose(&session.ir, &[], &args) {
+        Ok(v) => Ok(v["revision"].as_u64().unwrap_or(0)),
+        Err(e) => Err(text(&e.body["reason"]).to_string()),
+    }
+}
+
+async fn badge(state: &Arc<Mutex<AppState>>) -> (String, String) {
+    let mut app = state.lock().await;
+    let v = view(&mut app, None);
+    (
+        text(&v["provenance"]["verification"]).to_string(),
+        text(&v["provenance"]["verification_basis"]).to_string(),
+    )
+}
+
+/// The tree never changes. A failing test blocks `project`; rebuilding the same source
+/// with `-O1` (a new build-id), relaunching and making live proof do not clear it, and
+/// the badge stays `failing`. Re-run on the new build under the same name, failing, it
+/// still blocks; recorded passing on the new build, it unblocks.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_rebuild_never_clears_a_failing_test() {
+    let _serial = crate::tracer::TEST_SERIAL.lock().await;
+    let base = scratch("binary-identity-gate");
+    let (state, _root) = project_state(&base).await;
+    let build = base.join("build");
+    std::fs::create_dir_all(&build).unwrap();
+    std::fs::write(build.join("ident.c"), IDENT_SRC).unwrap();
+    gcc(&build, "ident", &["-DVARIANT=1"]);
+    let bin = std::fs::canonicalize(build.join("ident"))
+        .unwrap()
+        .display()
+        .to_string();
+
+    tool(
+        &state,
+        "launch",
+        json!({ "binary": bin, "stop_at_exit": "never" }),
+    )
+    .await;
+    let failed = tool(
+        &state,
+        "record_test",
+        json!({ "key": "regression", "name": "regression", "result": "fail" }),
+    )
+    .await;
+    let failed_id = text(&failed["node_id"]).to_string();
+    assert_eq!(
+        propose(&state, &[&failed_id]).await,
+        Err("failing_tests".into())
+    );
+    assert_eq!(badge(&state).await.0, "failing");
+    let stop = tool(&state, "continue", json!({})).await;
+    assert_eq!(stop["stop_reason"]["kind"], "exited", "{stop}");
+
+    // Same source, -O1: another build-id. The tree is unchanged.
+    let build_a = readelf_build_id(&bin).unwrap();
+    gcc(&build, "ident", &["-DVARIANT=1", "-O1"]);
+    assert_ne!(readelf_build_id(&bin).unwrap(), build_a);
+    let relaunched = tool(
+        &state,
+        "launch",
+        json!({ "binary": bin, "stop_at_exit": "never" }),
+    )
+    .await;
+    assert_eq!(relaunched["binary_changed"]["stale_evidence"], 1);
+    assert_eq!(
+        propose(&state, &[&failed_id]).await,
+        Err("failing_tests".into()),
+        "a rebuild alone"
+    );
+    assert_eq!(badge(&state).await.0, "failing");
+    tool(&state, "set_breakpoint", json!({ "addr": "main" })).await;
+    let stop = tool(&state, "continue", json!({})).await;
+    assert_eq!(stop["stop_reason"]["kind"], "breakpoint", "{stop}");
+    tool(
+        &state,
+        "write_memory",
+        json!({ "addr": "g_counter", "data": "05000000" }),
+    )
+    .await;
+    let (b, basis) = badge(&state).await;
+    assert_eq!(b, "failing", "live proof on a rebuild: {basis}");
+    assert_eq!(
+        propose(&state, &[&failed_id]).await,
+        Err("failing_tests".into()),
+        "a rebuild and live proof"
+    );
+
+    // Re-run on the new build under the same name: failing, it still blocks.
+    let rerun = tool(
+        &state,
+        "record_test",
+        json!({ "key": "regression-again", "name": "regression", "result": "fail" }),
+    )
+    .await;
+    assert_eq!(
+        propose(&state, &[&failed_id]).await,
+        Err("failing_tests".into())
+    );
+    assert_eq!(badge(&state).await.0, "failing");
+    // Recorded passing on the new build: the old failure is superseded.
+    let passed = tool(
+        &state,
+        "record_test",
+        json!({ "key": "regression-again", "name": "regression", "result": "pass" }),
+    )
+    .await;
+    assert_eq!(passed["node_id"], rerun["node_id"]);
+    let (b, basis) = badge(&state).await;
+    assert_eq!(b, "verified", "{basis}");
+    assert!(propose(&state, &[text(&passed["node_id"])]).await.is_ok());
+    let stop = tool(&state, "continue", json!({})).await;
+    assert_eq!(stop["stop_reason"]["kind"], "exited", "{stop}");
+}
+
+/// A binary that passed a test on build A and is then rebuilt is `stale (rebuilt)`, live
+/// proof or not, until the test is re-run on the current build.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_pass_on_an_older_build_never_counts_toward_verified() {
+    let _serial = crate::tracer::TEST_SERIAL.lock().await;
+    let base = scratch("binary-identity-stale-pass");
+    let (state, _root) = project_state(&base).await;
+    let build = base.join("build");
+    std::fs::create_dir_all(&build).unwrap();
+    std::fs::write(build.join("ident.c"), IDENT_SRC).unwrap();
+    gcc(&build, "ident", &["-DVARIANT=1"]);
+    let bin = std::fs::canonicalize(build.join("ident"))
+        .unwrap()
+        .display()
+        .to_string();
+    tool(
+        &state,
+        "launch",
+        json!({ "binary": bin, "stop_at_exit": "never" }),
+    )
+    .await;
+    tool(
+        &state,
+        "record_test",
+        json!({ "key": "smoke", "name": "smoke", "result": "pass" }),
+    )
+    .await;
+    assert_eq!(badge(&state).await.0, "verified");
+    tool(&state, "continue", json!({})).await;
+    gcc(&build, "ident", &["-DVARIANT=1", "-O1"]);
+    tool(
+        &state,
+        "launch",
+        json!({ "binary": bin, "stop_at_exit": "never" }),
+    )
+    .await;
+    tool(&state, "set_breakpoint", json!({ "addr": "main" })).await;
+    tool(&state, "continue", json!({})).await;
+    tool(
+        &state,
+        "write_memory",
+        json!({ "addr": "g_counter", "data": "05000000" }),
+    )
+    .await;
+    let (b, basis) = badge(&state).await;
+    assert_eq!(b, "stale", "{basis}");
+    assert!(basis.starts_with("stale (rebuilt)"), "{basis}");
+    tool(
+        &state,
+        "record_test",
+        json!({ "key": "smoke-2", "name": "smoke", "result": "pass" }),
+    )
+    .await;
+    assert_eq!(badge(&state).await.0, "verified");
+    tool(&state, "continue", json!({})).await;
+}
+
+/// Runs `argv[1]` through `fexecve` after unlinking it.
+const FEXECVE_SRC: &str = r#"#define _GNU_SOURCE
+#include <fcntl.h>
+#include <unistd.h>
+extern char **environ;
+int main(int argc, char **argv) {
+    if (argc < 2) return 2;
+    int fd = open(argv[1], O_RDONLY);
+    if (fd < 0) return 3;
+    unlink(argv[1]);
+    char *args[] = {argv[1], 0};
+    fexecve(fd, args, environ);
+    return 4;
+}
+"#;
+
+/// Stops itself with SIGUSR1 (handled), then exits.
+const PAYLOAD_SRC: &str = r#"#include <signal.h>
+static void on_usr1(int sig) { (void)sig; }
+int main(void) {
+    signal(SIGUSR1, on_usr1);
+    raise(SIGUSR1);
+    return 0;
+}
+"#;
+
+/// The main row `runtime_info` lists, and the binary `record_test` stamps now.
+async fn main_now(state: &Arc<Mutex<AppState>>, key: &str) -> (Value, Value) {
+    let info = tool(state, "runtime_info", json!({})).await;
+    let main = info["modules"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|m| m["main"] == true)
+        .cloned()
+        .unwrap_or_else(|| panic!("no main module: {info}"));
+    let rec = tool(
+        state,
+        "record_test",
+        json!({ "key": key, "name": key, "result": "pass" }),
+    )
+    .await;
+    (main, rec["binary"].clone())
+}
+
+/// The main binary is identified through `/proc/<pid>/exe` whatever happened to its
+/// path: an unlinked copy run with `fexecve`, a binary deleted while it runs, and one
+/// rebuilt in place while it runs. Each time `main` is present with the running build's
+/// identity, and evidence is stamped with it, never the wrapper's or the new file's.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_deleted_or_replaced_main_binary_keeps_its_identity() {
+    let _serial = crate::tracer::TEST_SERIAL.lock().await;
+    let base = scratch("binary-identity-deleted");
+    let (state, _root) = project_state(&base).await;
+    let build = base.join("build");
+    std::fs::create_dir_all(&build).unwrap();
+    std::fs::write(build.join("ident.c"), IDENT_SRC).unwrap();
+    std::fs::write(build.join("fx.c"), FEXECVE_SRC).unwrap();
+    std::fs::write(build.join("payload.c"), PAYLOAD_SRC).unwrap();
+    gcc(&build, "ident", &["-DVARIANT=1"]);
+    for (out, src) in [("fx", "fx.c"), ("payload", "payload.c")] {
+        let status = std::process::Command::new("gcc")
+            .args(["-O0", "-g", "-o", out, src])
+            .current_dir(&build)
+            .status()
+            .unwrap();
+        assert!(status.success());
+    }
+    let canon = |name: &str| {
+        std::fs::canonicalize(build.join(name))
+            .unwrap()
+            .display()
+            .to_string()
+    };
+    let ident = canon("ident");
+    let wrapper = canon("fx");
+    let build_ident = readelf_build_id(&ident).unwrap();
+    let build_wrapper = readelf_build_id(&wrapper).unwrap();
+
+    // fexecve of an unlinked copy: it stops itself with SIGUSR1 in the new image.
+    let payload = canon("payload");
+    let build_payload = readelf_build_id(&payload).unwrap();
+    std::fs::copy(&payload, build.join("copy")).unwrap();
+    let copy = canon("copy");
+    tool(
+        &state,
+        "launch",
+        json!({ "binary": wrapper, "args": [copy], "stop_at_exit": "never" }),
+    )
+    .await;
+    let stop = tool(&state, "continue", json!({})).await;
+    assert_eq!(
+        stop["stop_reason"]["signal"], "SIGUSR1",
+        "after exec: {stop}"
+    );
+    assert!(!build.join("copy").exists(), "the copy was unlinked");
+    let (main, stamp) = main_now(&state, "fexecve").await;
+    assert_eq!(main["path"], copy.as_str(), "{main}");
+    assert_eq!(main["build_id"], build_payload.as_str(), "{main}");
+    assert_eq!(stamp["build_id"], build_payload.as_str(), "{stamp}");
+    assert_ne!(stamp["build_id"], build_wrapper.as_str());
+    let stop = tool(&state, "continue", json!({})).await;
+    assert_eq!(stop["stop_reason"]["kind"], "exited", "{stop}");
+
+    // Deleted while running, then rebuilt in place while running.
+    std::fs::copy(&ident, build.join("running")).unwrap();
+    let running = canon("running");
+    let sha_running = sha256sum(&running);
+    tool(
+        &state,
+        "launch",
+        json!({ "binary": running, "stop_at_exit": "never" }),
+    )
+    .await;
+    tool(&state, "set_breakpoint", json!({ "addr": "main" })).await;
+    let stop = tool(&state, "continue", json!({})).await;
+    assert_eq!(stop["stop_reason"]["kind"], "breakpoint", "{stop}");
+    std::fs::remove_file(&running).unwrap();
+    let (main, stamp) = main_now(&state, "deleted").await;
+    assert_eq!(main["path"], running.as_str(), "{main}");
+    assert_eq!(main["build_id"], build_ident.as_str(), "{main}");
+    assert_eq!(main["sha256"], sha_running.as_str(), "{main}");
+    assert_eq!(stamp["build_id"], build_ident.as_str(), "{stamp}");
+    gcc(&build, "running", &["-DVARIANT=7"]);
+    let on_disk = readelf_build_id(&running).unwrap();
+    assert_ne!(on_disk, build_ident);
+    let (main, stamp) = main_now(&state, "rebuilt").await;
+    assert_eq!(main["build_id"], build_ident.as_str(), "{main}");
+    assert_eq!(stamp["build_id"], build_ident.as_str(), "{stamp}");
+    assert_eq!(stamp["sha256"], sha_running.as_str(), "{stamp}");
     let stop = tool(&state, "continue", json!({})).await;
     assert_eq!(stop["stop_reason"]["kind"], "exited", "{stop}");
 }

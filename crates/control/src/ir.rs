@@ -853,6 +853,9 @@ impl IrGraph {
     /// Returns what changed for the main binary when another build of its path was the
     /// current one: the old and new identity and how many tests were stamped with the old.
     pub fn sync_modules(&mut self, process_id: &str, modules: &[ModuleRecord]) -> Option<Value> {
+        // Every sync names the main binary afresh (an exec forces one): a process whose
+        // main is not found here has none, never the previous image's.
+        self.main_modules.remove(process_id);
         let mut keep: Vec<NodeId> = Vec::new();
         let mut spans: Vec<(u64, u64, NodeId)> = Vec::new();
         let mut change = None;
@@ -961,15 +964,73 @@ impl IrGraph {
     }
 
     /// The binary evidence recorded now is gathered on: the live process's main Module,
-    /// else the one synced last.
+    /// else (no live process) the one synced last. `None` when it is not known.
     pub fn binary_stamp(&self) -> Option<BinaryStamp> {
-        let live = self
-            .active_process_id
-            .as_ref()
-            .and_then(|p| self.main_modules.get(p));
-        live.or(self.last_main.as_ref())
-            .and_then(|id| self.nodes.get(id))
-            .and_then(BinaryStamp::of_node)
+        self.evidence_binary().ok().flatten()
+    }
+
+    /// [`Self::binary_stamp`], saying why it is unknown (#453): with a live process, only
+    /// its own main Module, identified, counts; never an earlier process's or image's.
+    /// `Ok(None)`: no process was ever seen.
+    pub fn evidence_binary(&self) -> Result<Option<BinaryStamp>, String> {
+        let Some(process) = self.active_process_id.as_ref() else {
+            return Ok(self
+                .last_main
+                .as_ref()
+                .and_then(|id| self.nodes.get(id))
+                .and_then(BinaryStamp::of_node));
+        };
+        let node = self
+            .main_modules
+            .get(process)
+            .and_then(|id| self.nodes.get(id));
+        let Some(node) = node else {
+            return Err(format!(
+                "the main binary of {process} is not identified (no main module synced)"
+            ));
+        };
+        match BinaryStamp::of_node(node) {
+            Some(b) if b.build_id.is_some() || b.sha256.is_some() => Ok(Some(b)),
+            _ => Err(format!(
+                "the main binary of {process} ({}) could not be identified{}",
+                prop_str(node, "path").unwrap_or("?"),
+                prop_str(node, "identity_error")
+                    .map(|e| format!(": {e}"))
+                    .unwrap_or_default()
+            )),
+        }
+    }
+
+    /// Stamp evidence `props` with the binary it is gathered on, or `binary_path:
+    /// "unknown"` and `binary_note` when that is not known (#453).
+    fn stamp_evidence(&self, props: &mut BTreeMap<String, Value>) {
+        match self.evidence_binary() {
+            Ok(Some(b)) => b.stamp_props(props),
+            Ok(None) => {}
+            Err(note) => {
+                props.insert("binary_path".into(), json!("unknown"));
+                props.insert("binary_note".into(), json!(note));
+            }
+        }
+    }
+
+    /// A process mapped more files than are identified (#453): how many were left out.
+    pub fn set_modules_truncated(&mut self, process_id: &str, left_out: usize, cap: usize) {
+        let Some(n) = self.nodes.get_mut(process_id) else {
+            return;
+        };
+        if left_out == 0 {
+            n.props.remove("modules_truncated");
+            n.props.remove("modules_note");
+        } else {
+            n.props.insert("modules_truncated".into(), json!(left_out));
+            n.props.insert(
+                "modules_note".into(),
+                json!(format!(
+                    "{left_out} more mapped files were not identified (at most {cap} per process)"
+                )),
+            );
+        }
     }
 
     /// Module nodes of a process (`Contains` edges), main first: `path`, `build_id`,
@@ -1231,9 +1292,7 @@ impl IrGraph {
             props.insert("tree_hash".into(), json!(h));
         }
         // The binary the test ran against (#453): a rebuild makes it `binary_stale`.
-        if let Some(b) = self.binary_stamp() {
-            b.stamp_props(&mut props);
-        }
+        self.stamp_evidence(&mut props);
         let mut node_key = String::new();
         if let Some(p) = project_id {
             node_key.push_str(p);
@@ -1292,9 +1351,7 @@ impl IrGraph {
         if let Some(ev) = events {
             props.insert("events".into(), ev);
         }
-        if let Some(b) = self.binary_stamp() {
-            b.stamp_props(&mut props);
-        }
+        self.stamp_evidence(&mut props);
         let node_id = self.upsert_node(
             NodeKind::Trace,
             key,

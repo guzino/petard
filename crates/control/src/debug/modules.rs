@@ -6,8 +6,16 @@
 //! At launch, attach and exec, and at a stop whose mapped file set changed (a library was
 //! loaded), each file-backed mapping's ELF is identified (`crate::binary_id`: build-id,
 //! streamed sha256, DWARF producers, cached by file stat) and its Module node synced. The
-//! main binary is read through `/proc/<pid>/exe`, so a binary rebuilt at the same path
-//! after the launch is never taken for the one running.
+//! main binary is always read through `/proc/<pid>/exe`, deleted or not (a binary
+//! rebuilt at its path while running, an unlinked copy run with `fexecve`), so another
+//! build at the same path is never taken for the one running. Another mapping whose file
+//! was deleted or replaced since it was mapped is read through
+//! `/proc/<pid>/map_files/<range>` when the kernel lets us (it needs
+//! `CAP_CHECKPOINT_RESTORE`); otherwise its identity is unknown, with a note, and never
+//! the bytes now at its path.
+//!
+//! Cost: the mapped-file signature is a hash over the regions the stop already read (no
+//! extra `/proc` read), so a stop that maps nothing new identifies nothing.
 
 use std::hash::{Hash, Hasher};
 use std::os::unix::fs::MetadataExt;
@@ -28,16 +36,17 @@ fn module_signature(regions: &[memory::MemRegion]) -> u64 {
     h.finish()
 }
 
-/// A mapping's file path when it names a regular file that can be opened: absolute, not a
-/// device, memfd or deleted file.
-fn module_path(r: &memory::MemRegion) -> Option<&str> {
+/// A mapping's file path, without the kernel's ` (deleted)` suffix, and whether it had
+/// one: absolute and file-backed, not a device.
+fn module_path(r: &memory::MemRegion) -> Option<(&str, bool)> {
     let p = r.path.as_str();
-    (r.inode != 0
-        && p.starts_with('/')
-        && !p.starts_with("/dev/")
-        && !p.starts_with("/memfd:")
-        && !p.ends_with(" (deleted)"))
-    .then_some(p)
+    if r.inode == 0 || !p.starts_with('/') || p.starts_with("/dev/") {
+        return None;
+    }
+    Some(match p.strip_suffix(" (deleted)") {
+        Some(p) => (p, true),
+        None => (p, false),
+    })
 }
 
 impl DebugSession {
@@ -80,32 +89,53 @@ impl DebugSession {
                 .to_string()
         });
         let mut records: Vec<ModuleRecord> = Vec::new();
+        // The mapped file of each record: its maps path as written and inode.
+        let mut files: Vec<(&str, u64)> = Vec::new();
+        let mut truncated: Vec<(&str, u64)> = Vec::new();
         for r in regions {
-            let Some(path) = module_path(r) else {
+            let Some((path, deleted)) = module_path(r) else {
                 continue;
             };
-            if let Some(m) = records.iter_mut().find(|m| m.path == path) {
-                m.ranges.push((r.start, r.end));
+            let file = (r.path.as_str(), r.inode);
+            if let Some(i) = files.iter().position(|f| *f == file) {
+                records[i].ranges.push((r.start, r.end));
                 continue;
             }
             if records.len() >= MAX_MODULES {
+                if !truncated.contains(&file) {
+                    truncated.push(file);
+                }
                 continue;
             }
+            files.push(file);
             let main = exe.as_deref() == Some(path);
-            let opened = if main {
-                fs::File::open(&exe_link)
-            } else {
-                fs::File::open(path)
+            let map_file = || {
+                let at = format!("/proc/{via}/map_files/{:x}-{:x}", r.start, r.end);
+                fs::File::open(at).map_err(|e| {
+                    format!(
+                        "{path} was {} since it was mapped and its mapping could not be \
+                         opened through /proc/<pid>/map_files ({e}): identity unknown",
+                        if deleted { "deleted" } else { "replaced" }
+                    )
+                })
             };
-            let identified = opened.map_err(|e| format!("{path}: {e}")).and_then(|f| {
-                // A library rebuilt at its path since it was mapped is not the mapped one.
+            let opened = if main {
+                // Deleted or not: the running executable itself.
+                fs::File::open(&exe_link).map_err(|e| format!("{exe_link}: {e}"))
+            } else if deleted {
+                map_file()
+            } else {
+                fs::File::open(path).map_err(|e| format!("{path}: {e}"))
+            };
+            let identified = opened.and_then(|f| {
+                // A library rebuilt at its path since it was mapped is not the mapped one:
+                // read the mapped one, or say it is unknown.
                 let ino = f.metadata().map_err(|e| e.to_string())?.ino();
-                if !main && ino != r.inode {
-                    return Err(format!(
-                        "{path} was replaced since it was mapped (inode {} -> {ino})",
-                        r.inode
-                    ));
-                }
+                let f = if !main && ino != r.inode {
+                    map_file()?
+                } else {
+                    f
+                };
                 self.binary_ids.identify(&f)
             });
             let (identity, error) = match identified {
@@ -122,6 +152,8 @@ impl DebugSession {
         }
         // The main module first, so a change of it is reported before its libraries.
         records.sort_by_key(|m| !m.main);
+        self.ir
+            .set_modules_truncated(&process_id, truncated.len(), MAX_MODULES);
         self.ir.sync_modules(&process_id, &records)
     }
 }

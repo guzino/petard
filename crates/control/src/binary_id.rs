@@ -53,6 +53,10 @@ pub struct FileKey {
     pub ino: u64,
     pub mtime: i64,
     pub mtime_nsec: i64,
+    /// Inode change time: a rewrite that puts the old mtime back (`touch -r`) still moves
+    /// it, and no user can set it, so a forged mtime does not hit the cache (#453).
+    pub ctime: i64,
+    pub ctime_nsec: i64,
     pub size: u64,
 }
 
@@ -63,6 +67,8 @@ impl FileKey {
             ino: meta.ino(),
             mtime: meta.mtime(),
             mtime_nsec: meta.mtime_nsec(),
+            ctime: meta.ctime(),
+            ctime_nsec: meta.ctime_nsec(),
             size: meta.size(),
         }
     }
@@ -589,6 +595,34 @@ mod tests {
         assert_eq!(cache.identified, 2);
         assert_ne!(a.sha256, c.sha256);
         assert_eq!(c.size, 1004);
+    }
+
+    /// Same inode, same size, other bytes, and the old mtime put back (`touch -r`): the
+    /// ctime moved, so the cache does not answer with the old bytes' identity.
+    #[test]
+    fn a_rewrite_with_its_mtime_restored_is_not_a_cache_hit() {
+        let path = scratch("forge").join("f.bin");
+        std::fs::write(&path, vec![1u8; 4096]).unwrap();
+        let p = path.to_str().unwrap();
+        let mut cache = IdentityCache::default();
+        let a = cache.identify_path(p).unwrap();
+        let before = std::fs::metadata(&path).unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        // Rewritten in place: same inode, same length.
+        let f = std::fs::OpenOptions::new().write(true).open(&path).unwrap();
+        f.write_at(&[2u8; 16], 100).unwrap();
+        f.set_modified(before.modified().unwrap()).unwrap();
+        drop(f);
+        let after = std::fs::metadata(&path).unwrap();
+        assert_eq!(after.ino(), before.ino());
+        assert_eq!(after.size(), before.size());
+        assert_eq!(
+            (after.mtime(), after.mtime_nsec()),
+            (before.mtime(), before.mtime_nsec())
+        );
+        let b = cache.identify_path(p).unwrap();
+        assert_eq!(cache.identified, 2, "the forged mtime hit the cache");
+        assert_ne!(a.sha256, b.sha256);
     }
 
     fn peak_rss_kib() -> u64 {
