@@ -238,6 +238,14 @@ impl DebugSession {
         };
         let wanted = NameFilter::new(names, scope.vars.iter().map(|v| v.name.as_str()), false);
         let total = scope.vars.len();
+        // Type graphs for values shown beyond a scalar (#445): aggregates, strings, enums.
+        let dies: Vec<u64> = scope
+            .vars
+            .iter()
+            .filter(|v| wanted.keeps(&v.name))
+            .filter_map(|v| v.type_die)
+            .collect();
+        let graphs = crate::symbols::dwarf_types::graphs_at(&path, &dies).unwrap_or_default();
         let vars: Vec<Value> = scope
             .vars
             .iter()
@@ -303,6 +311,18 @@ impl DebugSession {
                     (Some(r), _, _) => Some(format!("{}", r as i64)),
                     _ => None,
                 };
+                // Structs, arrays and strings compactly; an enum by its name.
+                let rendered = match (addr, v.type_die.and_then(|d| graphs.get(&d))) {
+                    (Some(at), Some(g))
+                        if note.is_none() && (shown.is_none() || g.reads_as_text(g.root)) =>
+                    {
+                        Some(super::print_value::render_compact(
+                            via, &resolver, g, g.root, at,
+                        ))
+                    }
+                    _ => None,
+                };
+                let shown = rendered.as_ref().map(|r| r.text.clone()).or(shown);
                 let role = if v.is_param { "param" } else { "local" };
                 if detail {
                     serde_json::json!({
@@ -316,6 +336,7 @@ impl DebugSession {
                         "addr_hex": addr.map(|a| format!("0x{a:x}")),
                         "value": shown,
                         "raw_hex": raw.map(|r| format!("0x{r:x}")),
+                        "truncated": rendered.as_ref().map(|r| !r.truncated_by.is_empty()),
                         "decl_line": v.decl_line,
                         "note": note,
                     })

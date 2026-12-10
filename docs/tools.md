@@ -453,6 +453,28 @@ In `type_layout` with `depth` >= 1, an exact match on a parent path (`hdr`) also
 
 For a caller frame (`frame` >= 1) the `frame_locals` `label` and that frame's `backtrace` row describe the call itself: function and line come from the byte before the return address, so a call to a noreturn function at the end of its caller still names the caller, and the offset is the return address's (`calls_bye+0x1b`). The `frame_locals` result carries `call_line: true` when that label has a line; `pc_hex` stays the return address. A pc has a line only inside one of its module's DWARF line-table sequences, so code without DWARF next to the program's own (crt's `_start`, placed right after an -O2 `main`) has no file:line and no `call_line`.
 
+Values beyond a scalar render with `print_value`'s renderer at a compact budget (depth 1, 4 elements, 64-character strings, 1024 bytes read, 320 characters): a `frame_locals` struct or array (a struct parameter passed by value included) shows its fields, `param o: struct obj @0x7ffe… = {len = 3, next = 0x55d0… <n1>, name = "GET", '\000' <repeats 12 times>, …}`, an enum its enumerator (`= BLUE`), and a `char *` its string after the pointer (`= 0x55d0… "hello\tworld"`); with `detail`, `truncated` says whether the value was cut. With `addr`, a `type_layout` member that is an enum, a character array or a `char *` reads the same way (`value_text` with `detail`). Both keep one line per variable or member.
+
+## print_value
+
+```json
+{ "addr": "&g_obj", "type": "struct obj", "depth": 2, "max_elems": 16, "max_bytes": 4096, "max_string": 256 }
+```
+
+```json
+{ "type": "struct obj", "addr_hex": "0x55d0c0de4060", "size": 264, "text": "{len = 3, next = 0x55d0c0de4010 <n1> -> {key = 3, next = 0x55d0c0de4020 <n2>}, name = \"GET\", '\\000' <repeats 12 times>, s = 0x55d0c0de2008 \"hello\\tworld\", color = BLUE, flags = (FLAG_A | FLAG_B), arr = {0, 1, 2, 3, 9 <repeats 26 times>, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39}, in = {x = 1, y = 2}, bits = {a = 5, b = -2, c = 1}, pun = {i = 1069547520, f = 1.5}, anon_x = 42, fn = 0x55d0c0de1189 <handler>, self = 0x55d0c0de4060 <g_obj> <cycle>, bad = 0x10 <unreadable>, raw = \"\\001\\002\\377\"}", "truncated": true, "truncated_by": ["depth"], "bytes_read": 296, "module": "/workspace/projects/p1/pv" }
+```
+
+Reads a typed value at an address and renders it as gdb would print it, within a budget; it reads target memory only. `addr` takes every address form, plus `&symbol`. `type` is a C spelling looked up in the DWARF of the module holding the address, then the main module: a `struct` / `union` / `enum` tag, a typedef or base type, followed by `*`s and then `[N]` bounds (`struct node *[4]` is an array of four pointers). Without `type`, `addr` must name a global variable, whose DWARF type is used. A name defined with different sizes in several units is refused as ambiguous.
+
+- **Structs and unions** show every member, nested to `depth` (default 2; each struct level and each pointer followed to a non-struct uses one level). A union shows all of its members, each read from the same bytes: which one is meant is not known. Anonymous struct and union members inline their fields; bitfields read their own bits (sign-extended for a signed type, by name for an enum); a C++ base class reads `<Base> = {...}`.
+- **Arrays** show up to `max_elems` (default 16) elements; a run of more than 10 equal elements is one element with `<repeats N times>`. A flexible array member reads `<flexible array at 0x…, length unknown>`.
+- **Strings**: arrays of `char`, `signed char` or `unsigned char` read as C strings: one trailing NUL is the terminator, long runs collapse (`'\000' <repeats 12 times>`), and `\n`, `\t`, `\\`, quotes and other non-printables (`\377`) are escaped. A `char *` reads its target up to a NUL or `max_string` (default 256) characters, never past a page it cannot read. A single `char` reads `71 'G'`.
+- **Enums** read by enumerator name. In a flag enum (non-zero enumerators with no shared bits), a combination reads `(FLAG_A | FLAG_B)` and bits no enumerator names add `unknown: 0x10`; any other unnamed value is a number.
+- **Pointers** read `0x…` with ` <symbol+off>` when they land on one, `0x0` for NULL. A pointer to a struct or other data is followed while `depth` allows (`-> {...}`); a pointer back to an object being printed reads `<cycle>`, and one whose target cannot be read reads `0x… <unreadable>`, without failing the call. Function pointers and `void *` read as their address and symbol.
+
+Every cut is marked where it happens and named in `truncated_by`: `{...}` for a struct past `depth` (or a pointer shown without `->`) is `depth`; `... (+N)` after the last element shown is `elements`; `...` after a string is `string`; `<max_bytes>` where the reads stopped is `max_bytes` (default 4096 target bytes read in all, so a million-element array reads 4096 bytes); `... <max_output>` at the end is `max_output`, the output text cap (8192 characters, or 4 × `max_bytes` when larger). `truncated` is true when any of them applied. An address that cannot be read at all gives `text` `<unreadable at 0x…>` and a `note`. Rendering a C expression (`expr`, `frame`) waits for the evaluator (#443).
+
 ## lookup_symbol
 
 ```json

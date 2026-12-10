@@ -9198,6 +9198,8 @@ fn layout_target<'a>(
 
 type Reader<'a> = gimli::EndianSlice<'a, gimli::RunTimeEndian>;
 
+pub mod dwarf_types;
+
 /// `DW_AT_data_member_location` of `m` in bytes: a constant, or the block holding a lone
 /// `DW_OP_plus_uconst N` that gcc and clang write at DWARF 2 (#638); any other expression
 /// is unknown (`None`). Without a location, a member that is not a bitfield but has a
@@ -11937,6 +11939,8 @@ struct OriginInfo {
     name: Option<String>,
     /// C name, byte size and scalar kind of the type.
     ty: Option<(String, Option<u64>, Option<ScalarKind>)>,
+    /// The type DIE's `.debug_info` offset (for [`dwarf_types::graphs_at`]).
+    ty_die: Option<u64>,
     /// How the Itanium C++ ABI passes and returns the type (see [`call_passing`]); filled
     /// only with [`OriginMode::ReturnPassing`].
     ty_passing: CallPassing,
@@ -12004,6 +12008,7 @@ fn origin_info_with<'a>(
             if let Some(v) = die.attr_value(gimli::DW_AT_type) {
                 info.ty = resolve_ref(dwarf, unit, v).map(|(other, o)| {
                     let u = other.as_ref().unwrap_or(unit);
+                    info.ty_die = o.to_debug_info_offset(&u.header).map(|d| d.0 as u64);
                     let (n, s) = describe_type(dwarf, u, o, 0);
                     if let OriginMode::ReturnPassing(definitions) = mode {
                         info.ty_passing = call_passing(dwarf, u, o, definitions);
@@ -13482,6 +13487,8 @@ pub struct FrameVar {
     /// expression (typical at -O0) holds only once the prologue has run.
     pub location_listed: bool,
     pub decl_line: Option<u64>,
+    /// The type DIE's `.debug_info` offset: [`dwarf_types::graphs_at`] renders the value.
+    pub type_die: Option<u64>,
 }
 
 /// A function's return type: name, byte size and scalar kind (`None` for aggregates);
@@ -13686,6 +13693,7 @@ fn collect_vars<'a>(
                         .attr_value(gimli::DW_AT_location)
                         .is_some_and(|a| !matches!(a, gimli::AttributeValue::Exprloc(_))),
                     decl_line: info.decl_line,
+                    type_die: info.ty_die,
                 });
             }
             gimli::DW_TAG_lexical_block => {

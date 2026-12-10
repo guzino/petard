@@ -38,6 +38,12 @@ impl DebugSession {
             .map(|_| &read as &crate::symbols::VbaseReader<'_>);
         let (resolved, size, members) = crate::symbols::type_layout_live(&path, name, depth, live)?;
         let total = members.len();
+        // With an instance, enums read by name and strings as text (#445).
+        let graph = addr.and(tid).and_then(|_| {
+            crate::symbols::dwarf_types::graph_for_name(&path, name)
+                .or_else(|_| crate::symbols::dwarf_types::graph_for_name(&path, &resolved))
+                .ok()
+        });
         let wanted = NameFilter::new(fields, members.iter().map(|m| m.name.as_str()), true);
         let members: Vec<Value> = members
             .into_iter()
@@ -90,6 +96,14 @@ impl DebugSession {
                                 }
                             }
                         }
+                    }
+                    let text_ty = graph.as_ref().and_then(|g| {
+                        let t = g.member_type(g.root, &m.name)?;
+                        g.reads_as_text(t).then_some((g, t))
+                    });
+                    if let (Some((g, t)), Some(via), None) = (text_ty, tid, m.bit_size) {
+                        let r = super::print_value::render_compact(via, &resolver, g, t, at);
+                        v["value_text"] = serde_json::json!(r.text);
                     }
                 }
                 if detail {
@@ -914,7 +928,9 @@ fn member_line(m: &Value) -> String {
     if let Some(at) = m["addr_hex"].as_str() {
         s.push_str(&format!(" @{at}"));
     }
-    if let (Some(v), Some(n)) = (m["value"].as_u64(), m["size"].as_u64()) {
+    if let Some(text) = m["value_text"].as_str() {
+        s.push_str(&format!(" = {text}"));
+    } else if let (Some(v), Some(n)) = (m["value"].as_u64(), m["size"].as_u64()) {
         s.push_str(&format!(
             " = {}",
             match m["kind"].as_str() {

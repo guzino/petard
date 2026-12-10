@@ -1,0 +1,149 @@
+// Copyright 2026 Guzino (https://github.com/guzino)
+// SPDX-License-Identifier: Apache-2.0
+
+//! `print_value` (#445): a typed value at an address, rendered gdb-like within a budget
+//! over the DWARF type graph. Read-only: it reads target memory and nothing else.
+
+use super::*;
+use crate::symbols::dwarf_types::{self, TyId, TypeGraph};
+use crate::value_render::{self, Budget, Rendered, Target};
+
+/// Live target memory and symbols for [`value_render`].
+pub(super) struct ProcTarget<'r> {
+    pub via: Pid,
+    pub resolver: &'r Resolver,
+}
+
+impl Target for ProcTarget<'_> {
+    fn read(&self, addr: u64, len: usize) -> Option<Vec<u8>> {
+        let mut buf = vec![0u8; len];
+        read_proc_mem(self.via, addr, &mut buf).ok()?;
+        Some(buf)
+    }
+
+    fn symbol(&self, addr: u64) -> Option<String> {
+        self.resolver.locate(addr)?.symbol_offset()
+    }
+}
+
+/// `ty` of `g` at `addr`, rendered compactly for `frame_locals` and `type_layout`.
+pub(super) fn render_compact(
+    via: Pid,
+    resolver: &Resolver,
+    g: &TypeGraph,
+    ty: TyId,
+    addr: u64,
+) -> Rendered {
+    value_render::render(g, ty, addr, &Budget::COMPACT, &ProcTarget { via, resolver })
+}
+
+/// Upper limits on what one call may ask for.
+const MAX_DEPTH: u64 = 8;
+const MAX_ELEMS: u64 = 1000;
+const MAX_STRING: u64 = 65536;
+const MAX_BYTES: u64 = 1 << 20;
+
+/// `print_value` arguments.
+pub struct PrintValueArgs<'a> {
+    pub addr: &'a Value,
+    pub ty: Option<&'a str>,
+    pub depth: Option<u64>,
+    pub max_elems: Option<u64>,
+    pub max_bytes: Option<u64>,
+    pub max_string: Option<u64>,
+}
+
+impl DebugSession {
+    /// `print_value`: the value of `ty` at `addr`, or of the global `addr` names when no
+    /// type is given.
+    pub fn print_value(&mut self, a: PrintValueArgs<'_>) -> Result<serde_json::Value> {
+        let via = self.mem_pid()?;
+        // `&g_obj` is the address of `g_obj`, as a C programmer writes it.
+        let stripped;
+        let addr_arg = match a.addr.as_str() {
+            Some(s) if s.trim_start().starts_with('&') => {
+                stripped = Value::from(s.trim_start()[1..].trim());
+                &stripped
+            }
+            _ => a.addr,
+        };
+        let addr = self.resolve_addr(addr_arg)?;
+        let resolver = self.resolver()?;
+        let main = resolver.main_module_path().map_err(|e| anyhow!(e))?;
+        // The type is looked up in the module holding the address first, then the main one.
+        let mut modules = Vec::new();
+        if let Some((path, _, _)) = resolver.module_of(addr) {
+            modules.push(path);
+        }
+        if !modules.contains(&main) {
+            modules.push(main);
+        }
+        let mut graph = None;
+        let mut why = Vec::new();
+        for m in &modules {
+            let found = match a.ty {
+                Some(t) => dwarf_types::graph_for_name(m, t).map(Some),
+                None => match addr_arg.as_str() {
+                    Some(name) => dwarf_types::graph_for_variable(m, name.trim()),
+                    None => Ok(None),
+                },
+            };
+            match found {
+                Ok(Some(g)) => {
+                    graph = Some((m.clone(), g));
+                    break;
+                }
+                Ok(None) => {}
+                Err(e) => why.push(format!("{e:#}")),
+            }
+        }
+        let Some((module, g)) = graph else {
+            if a.ty.is_none() {
+                bail!(
+                    "type required: no global variable named {} has DWARF type info (give type, e.g. \"struct obj\")",
+                    addr_arg
+                );
+            }
+            bail!("{}", why.join("; "));
+        };
+        let budget = Budget {
+            depth: a.depth.unwrap_or(2).min(MAX_DEPTH) as usize,
+            max_elems: a.max_elems.unwrap_or(16).clamp(1, MAX_ELEMS) as usize,
+            max_string: a.max_string.unwrap_or(256).clamp(1, MAX_STRING) as usize,
+            max_bytes: a.max_bytes.unwrap_or(4096).clamp(1, MAX_BYTES) as usize,
+            max_output: Budget::DEFAULT
+                .max_output
+                .max(a.max_bytes.unwrap_or(0) as usize * 4)
+                .min(1 << 20),
+        };
+        let r = value_render::render(
+            &g,
+            g.root,
+            addr,
+            &budget,
+            &ProcTarget {
+                via,
+                resolver: &resolver,
+            },
+        );
+        let mut out = serde_json::json!({
+            "type": g.name(g.root),
+            "addr": addr,
+            "addr_hex": format!("0x{addr:x}"),
+            "size": g.size(g.root),
+            "text": r.text,
+            "truncated": !r.truncated_by.is_empty(),
+            "truncated_by": r.truncated_by,
+            "bytes_read": r.bytes_read,
+            "module": module,
+        });
+        if r.unreadable {
+            out["note"] = Value::from(format!("0x{addr:x} is not readable in the target"));
+        }
+        if g.capped {
+            out["note"] =
+                Value::from("the type graph hit its node limit: some types read as opaque");
+        }
+        Ok(out)
+    }
+}
