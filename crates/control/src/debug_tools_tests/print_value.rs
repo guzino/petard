@@ -278,3 +278,108 @@ async fn print_value_renders_aggregates_strings_enums_within_budget() {
 
     cont_to_exit(&state).await;
 }
+
+/// The first type lookup in a binary builds its index (seconds on a large one, #852): on
+/// a worker thread with the session unlocked, so other tool calls go on meanwhile.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn first_type_index_build_leaves_other_tools_unblocked() {
+    let _serial = crate::tracer::TEST_SERIAL.lock().await;
+    let (state, root) = pthread_state("debug-print-value-slow-index", "pvslow", PV_FIXTURE).await;
+    tool(&state, "launch", json!({ "binary": "pvslow" })).await;
+    let line = PV_FIXTURE
+        .lines()
+        .position(|l| l.contains("/* STOP */"))
+        .unwrap()
+        + 1;
+    stop_at(&state, json!(format!("pvslow.c:{line}")), false).await;
+    let bin = root.join("pvslow").canonicalize().unwrap();
+    let bin = bin.to_str().unwrap().to_string();
+    let built = || {
+        crate::symbols::TEST_INDEX_BUILT_ON
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(p, _)| *p == bin)
+            .map(|(_, thread)| thread.clone())
+            .collect::<Vec<_>>()
+    };
+    assert!(built().is_empty(), "index of {bin} built before the lookup");
+    *crate::symbols::TEST_SLOW_INDEX.lock().unwrap() =
+        Some((bin.clone(), std::time::Duration::from_secs(4)));
+
+    let pv = tokio::spawn({
+        let state = state.clone();
+        async move {
+            tool(
+                &state,
+                "print_value",
+                json!({ "addr": "&g_obj", "type": "struct obj" }),
+            )
+            .await
+        }
+    });
+    let waited = std::time::Instant::now();
+    while built().is_empty() {
+        assert!(waited.elapsed().as_secs() < 20, "the index build never started");
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    // Another call while the index builds: answered at once, not after it.
+    let t0 = std::time::Instant::now();
+    let threads = tool(&state, "list_threads", json!({})).await;
+    let took = t0.elapsed();
+    let pending = !pv.is_finished();
+    *crate::symbols::TEST_SLOW_INDEX.lock().unwrap() = None;
+    let v = pv.await.unwrap();
+    assert!(
+        took < std::time::Duration::from_secs(2) && pending,
+        "list_threads took {took:?} behind the index build (print_value pending: {pending}): {threads}"
+    );
+    has(text(&v["text"]), "{len = 3, next = 0x");
+    let threads_built_on = built();
+    assert_eq!(threads_built_on.len(), 1, "{threads_built_on:?}");
+    assert_ne!(
+        threads_built_on[0].as_deref(),
+        Some("petard-tracer"),
+        "built on the tracer thread"
+    );
+
+    cont_to_exit(&state).await;
+}
+
+const ABI_TAG_FIXTURE: &str = r#"#include <map>
+#include <string>
+std::string g_str = "hello";
+std::map<int, std::string> g_map = {{1, "one"}};
+namespace app { std::string name = "ns"; }
+std::string make() { return g_str + app::name; }
+int main() { return (int)make().size() + (int)g_map.size(); }
+"#;
+
+/// Globals of types GCC tags `[abi:cxx11]` (`std::string`, `std::map`) are found by the
+/// names the source gives them (#852).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn print_value_finds_abi_tagged_globals() {
+    let _serial = crate::tracer::TEST_SERIAL.lock().await;
+    let state = cc_state(
+        "g++",
+        "cpp",
+        "debug-print-value-abi-tag",
+        "abitag",
+        ABI_TAG_FIXTURE,
+        &["-O0"],
+    )
+    .await;
+    tool(&state, "launch", json!({ "binary": "abitag" })).await;
+    stop_at(&state, json!("make"), false).await;
+
+    let v = tool(&state, "print_value", json!({ "addr": "g_str" })).await;
+    let t = text(&v["text"]);
+    has(t, "_M_string_length = 5");
+    has(t, r#""hello""#);
+    let v = tool(&state, "print_value", json!({ "addr": "app::name" })).await;
+    has(text(&v["text"]), "_M_string_length = 2");
+    let v = tool(&state, "print_value", json!({ "addr": "&g_map" })).await;
+    has(text(&v["text"]), "_M_node_count = 1");
+
+    cont_to_exit(&state).await;
+}

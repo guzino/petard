@@ -89,8 +89,12 @@ impl Sym {
                 sym.short = parsed
                     .demangle_with_options(&options)
                     .ok()
-                    .map(|s| strip_qualifiers(&s).to_string())
+                    .map(|s| strip_abi_tags(strip_qualifiers(&s)))
                     .filter(|s| *s != name);
+            } else if !func {
+                // `g_str[abi:cxx11]` (a global of a type with an ABI tag, #852) is found
+                // as `g_str`, the name the source and the DWARF give it.
+                sym.short = Some(strip_abi_tags(&name)).filter(|s| *s != name);
             }
             sym.name = name;
             sym.mangled = Some(raw.to_string());
@@ -109,6 +113,24 @@ impl Sym {
     fn raw(&self) -> &str {
         self.mangled.as_deref().unwrap_or(&self.name)
     }
+}
+
+/// `ns::name[abi:cxx11]` -> `ns::name`: GCC's ABI tags, which the source never spells.
+fn strip_abi_tags(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut rest = s;
+    while let Some(at) = rest.find("[abi:") {
+        out.push_str(&rest[..at]);
+        match rest[at..].find(']') {
+            Some(end) => rest = &rest[at + end + 1..],
+            None => {
+                rest = &rest[at..];
+                break;
+            }
+        }
+    }
+    out.push_str(rest);
+    out
 }
 
 /// `ns::Widget::operator() const` -> `ns::Widget::operator()`.
@@ -3379,6 +3401,26 @@ mod tests {
         assert_eq!(names("main"), ("main".to_string(), None, None, false));
         // Mach-O's extra underscore is not an ELF C++ name.
         assert_eq!(names("__Z1fv").0, "__Z1fv");
+        // GCC's ABI tags (#852): a function and globals of tagged types answer to the
+        // names the source gives them.
+        let (name, _, short, _) = names("_Z4makeB5cxx11v");
+        assert_eq!(name, "make[abi:cxx11]()");
+        assert_eq!(short.as_deref(), Some("make"));
+        let data = |raw: &str| {
+            let s = Sym::new(raw, 0x1000, 8, false);
+            (s.name, s.short)
+        };
+        assert_eq!(
+            data("_Z5g_strB5cxx11"),
+            ("g_str[abi:cxx11]".to_string(), Some("g_str".to_string()))
+        );
+        assert_eq!(
+            data("_ZN3app4nameB5cxx11E"),
+            ("app::name[abi:cxx11]".to_string(), Some("app::name".to_string()))
+        );
+        assert_eq!(data("_ZL7s_local"), ("s_local".to_string(), None));
+        assert_eq!(strip_abi_tags("a[abi:x]::b[abi:y]"), "a::b");
+        assert_eq!(strip_abi_tags("odd[abi:"), "odd[abi:");
     }
 
     const CPP_ALIAS_FIXTURE: &str = r#"#include <cstdio>
@@ -9083,6 +9125,26 @@ const MAX_INDEXED_NAMED_TYPES: usize = 1 << 22;
 
 static TYPE_NAME_INDEXES: FileCache<TypeNameIndex> = FileCache::new();
 
+/// A file whose [`TypeNameIndex`] takes this much longer to build, so a test can stand in
+/// for a binary whose index takes seconds (#852), and the thread each build ran on.
+#[cfg(test)]
+pub(crate) static TEST_SLOW_INDEX: Mutex<Option<(String, std::time::Duration)>> = Mutex::new(None);
+#[cfg(test)]
+pub(crate) static TEST_INDEX_BUILT_ON: Mutex<Vec<(String, Option<String>)>> = Mutex::new(Vec::new());
+
+#[cfg(test)]
+fn test_slow_index_build(path: &str) {
+    let thread = std::thread::current().name().map(str::to_string);
+    lock(&TEST_INDEX_BUILT_ON).push((path.to_string(), thread));
+    let delay = lock(&TEST_SLOW_INDEX)
+        .as_ref()
+        .filter(|(p, _)| p == path)
+        .map(|(_, d)| *d);
+    if let Some(d) = delay {
+        std::thread::sleep(d);
+    }
+}
+
 impl TypeNameIndex {
     /// One walk over every unit.
     fn build(dwarf: &gimli::Dwarf<Reader<'_>>) -> Self {
@@ -13326,7 +13388,14 @@ impl OpenDwarf {
         })?;
         let index = match known {
             Ok(index) => return Some(index),
-            Err(file) => TYPE_NAME_INDEXES.get_or_build(&file?, || TypeNameIndex::build(dwarf)),
+            Err(file) => {
+                let file = file?;
+                TYPE_NAME_INDEXES.get_or_build(&file, || {
+                    #[cfg(test)]
+                    test_slow_index_build(&file.path);
+                    TypeNameIndex::build(dwarf)
+                })
+            }
         };
         OPEN_DWARF.with_borrow_mut(|open| {
             if let Some(o) = open.iter_mut().rev().find(|o| o.at == at) {
