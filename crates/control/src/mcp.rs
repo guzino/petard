@@ -271,6 +271,8 @@ pub fn is_debugger_tool(name: &str) -> bool {
             | "backtrace"
             | "lookup_symbol"
             | "addr_info"
+            | "heap_chunk"
+            | "heap_bins"
             | "read_output"
     )
 }
@@ -858,6 +860,28 @@ pub fn tool_schemas() -> Value {
                 "properties": {
                     "tids": { "type": "array", "items": { "type": "integer" }, "description": "Only report these threads (cycles and owners are still computed over every thread)" },
                     "frames": { "type": "integer", "minimum": 1, "maximum": 16, "default": 4, "description": "Innermost frames searched for the glibc entry point that names a futex wait. A non-integer or negative value is an error; values above 16 are clamped to 16" }
+                }
+            }
+        },
+        {
+            "name": "heap_chunk",
+            "description": "glibc ptmalloc's view of one heap address in the stopped target (#497). Read-only: reads the target's memory, runs nothing in it. Walks the heap holding addr chunk by chunk from its first chunk and returns chunk, user, size, flags (PREV_INUSE, IS_MMAPPED, NON_MAIN_ARENA), offset_in_user, prev_chunk, next_chunk {chunk, size, flags}, prev_size (when PREV_INUSE is clear) and state: in_use, freed (with bin: tcache[0x50] / fastbin[0x30] / unsorted / smallbin[0x90] / largebin[N], position in the list, thread for a tcache, arena, fd decoded from safe-linking plus fd_stored, bk for doubly linked bins), top, mmapped (a chunk mmapped on its own), heap_metadata (a non-main heap's heap_info or malloc_state) or not_heap. A bad header on the way (size below 0x20, not 16-aligned, past the heap end, IS_MMAPPED inside a heap) ends the walk as state corrupt with corrupt_at, size_field, why and previous_chunk (the likely overflow source); nothing past it is read. A chunk on a list with a cycle (a double free) notes it. Also glibc (version), main_arena and main_arena_from (symbol with libc debug symbols, else scan: the malloc_state in libc's data whose top is in [heap] and whose bins are consistent). Supports glibc 2.34..2.41 on x86_64 (the version is read from the mapped libc) and refuses others, a target with no libc.so.6 (static or musl) and a target with no [heap] yet, with the reason.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "addr": { "type": ["integer", "string"], "description": "Any address inside a chunk (header or user memory): integer, \"0x..\" hex, symbol, symbol+off, or a register expression ($rdi, *(u64)$rsp)" }
+                },
+                "required": ["addr"]
+            }
+        },
+        {
+            "name": "heap_bins",
+            "description": "Every non-empty glibc ptmalloc free list of the stopped target (#497). Read-only. tcache: per thread (tid, tcache struct, arena) its non-empty tcache bins with count (glibc's counts[]), length (walked), chunks (the first max_chunks chunk addresses) and count_mismatch when they differ. arenas: main_arena and every arena on its next list, each with top, fastbins, unsorted, smallbins and largebins. Walks are bounded (100000 nodes) and keep a visited set: a list that comes back to a chunk it passed has cycle: true and cycle_at (a double free into tcache or a fastbin shows here), a link outside every heap or misaligned ends the walk with corrupt, a doubly linked bin whose bk does not point back is corrupt too. Each thread's tcache is found from its static TLS (the tcache variable below fs_base). Same glibc support and refusals as heap_chunk; when main_arena cannot be found only the tcaches are listed, with a note.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "thread": { "type": "integer", "description": "Only this thread's tcache (arenas are still listed)" },
+                    "max_chunks": { "type": "integer", "minimum": 0, "maximum": 64, "default": 3, "description": "Chunk addresses listed per bin (the walk still counts all of them); values above 64 are clamped" }
                 }
             }
         },
@@ -1926,6 +1950,30 @@ pub(crate) async fn call_tool_with_meta(
                     })? as usize,
                 };
                 app.session.thread_census(tids.as_deref(), frames)
+            }
+            "heap_chunk" => {
+                let addr = app
+                    .session
+                    .resolve_addr(args.get("addr").unwrap_or(&Value::Null))?;
+                app.session.heap_chunk(addr)
+            }
+            "heap_bins" => {
+                let thread = match args.get("thread") {
+                    None | Some(Value::Null) => None,
+                    Some(v) => Some(
+                        v.as_i64()
+                            .and_then(|t| i32::try_from(t).ok())
+                            .ok_or_else(|| anyhow::anyhow!("thread: {v} is not a thread id"))?,
+                    ),
+                };
+                let shown = match args.get("max_chunks") {
+                    None | Some(Value::Null) => 3,
+                    Some(v) => v.as_u64().ok_or_else(|| {
+                        anyhow::anyhow!("max_chunks must be a non-negative integer, got {v}")
+                    })?
+                    .min(64) as usize,
+                };
+                app.session.heap_bins(thread, shown)
             }
             "snapshot_ir_delta" => {
                 let since = args
