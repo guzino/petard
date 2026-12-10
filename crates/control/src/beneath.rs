@@ -16,6 +16,12 @@
 //! listed through their handles too. A swap after a directory was opened changes
 //! nothing, and one before it is seen. A path with a symlink on it is not a file of the
 //! tree, as the full scan (which never descends into a symlink) sees it.
+//!
+//! Unix only, with no fallback (#825): it needs `openat`, `O_NOFOLLOW` and `fdopendir`,
+//! and petard-control as a whole builds only on Linux (ptrace, `/proc`, process groups,
+//! `std::os::unix` in many modules), so a non-unix `cargo check -p petard-control` fails
+//! well before this module. Gate it with `#[cfg(unix)]` and add a fallback that keeps
+//! the same no-follow guarantee if control is ever built elsewhere.
 
 use serde::{Deserialize, Serialize};
 use std::ffi::{CStr, CString};
@@ -195,10 +201,11 @@ fn open_dir(base: &Base) -> io::Result<Option<OwnedFd>> {
     Ok(Some(dir))
 }
 
-/// Whether `base` can be read from: `Ok` when it is in place (or does not exist), a
-/// [`Replaced`] error when a symlink or another directory took its place.
-pub fn check(base: Base) -> io::Result<()> {
-    open_dir(&base).map(|_| ())
+/// Whether `base` can be read from: `Ok(true)` when it is in place, `Ok(false)` when it
+/// does not exist, a [`Replaced`] error when a symlink or another directory took its
+/// place.
+pub fn check(base: Base) -> io::Result<bool> {
+    open_dir(&base).map(|dir| dir.is_some())
 }
 
 /// Opens `base`'s directory: from its parent, with `O_NOFOLLOW`, checked against `id`.

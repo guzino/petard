@@ -535,9 +535,32 @@ fn store_read(dir: &Path, sub: &str, rel: &str) -> Option<Vec<u8>> {
     beneath::read(beneath::Base::store(&projects, &sub), rel)
 }
 
-/// Refuses a project root that a symlink or another directory replaced (#782).
+/// Refuses a project root that a symlink or another directory replaced (#782), or that
+/// is gone (#825): a vanished root is not an empty tree whose change set deletes
+/// everything, it is a root nothing can be read from.
 fn check_root(root: beneath::Base) -> ReviewResult<()> {
-    beneath::check(root).map_err(ReviewError::from)
+    match beneath::check(root) {
+        Ok(true) => Ok(()),
+        Ok(false) => Err(ReviewError::conflict(json!({
+            "reason": "root_missing",
+            "error": format!(
+                "the project root {} is gone; nothing is read from it until it is back",
+                root.path.display()
+            ),
+        }))),
+        Err(e) => Err(e.into()),
+    }
+}
+
+/// Whether the session's baseline copy in the review store is in place (#825): a
+/// project without a base commit diffs against it, so without it the old side is not
+/// known.
+fn baseline_copy_present(session: &Session) -> bool {
+    let (projects, sub) = store_sub(&session.dir, "baseline");
+    matches!(
+        beneath::check(beneath::Base::store(&projects, &sub)),
+        Ok(true)
+    )
 }
 
 struct LiveTree {
@@ -1258,9 +1281,14 @@ impl ReviewStore {
             }
             _ => Err(()),
         };
+        // Without a base commit the old side is the baseline copy in the review store; if
+        // that is gone or replaced, the diff would be against nothing (#825).
         let base_unverified = matches!(base, TreeRef::Baseline)
-            && session.state.git_head.is_some()
-            && git_old.is_err();
+            && if session.state.git_head.is_some() {
+                git_old.is_err()
+            } else {
+                !baseline_copy_present(session)
+            };
         let base_commit = session.state.git_head.as_ref().map(|sha| BaseCommit {
             sha: sha.clone(),
             subject: git_old
@@ -1809,6 +1837,9 @@ impl ReviewStore {
     pub fn patch(&mut self, scope: DiffScope, rev: Option<u32>) -> ReviewResult<String> {
         self.require_session()?;
         let session = self.session.as_ref().expect("session");
+        // It reads only frozen trees, but answers as the view does while the project
+        // root is gone or replaced (#825).
+        check_root(session.root_base())?;
         let n = rev.unwrap_or(session.state.latest_rev);
         let Some(rec) = session.revs.get(&n) else {
             return Err(ReviewError::not_found(
@@ -6649,6 +6680,112 @@ mod tests {
                 assert!(!patch.contains("OUTSIDE_SECRET_TEXT"), "{which}");
             }
         }
+    }
+
+    /// #825: a project root that is gone is not an empty tree whose change set deletes
+    /// everything. The view, patch, export and `project` answer `409 root_missing`; with
+    /// the root back, the project works as before.
+    #[test]
+    fn a_missing_project_root_is_not_read_as_empty() {
+        for git in [false, true] {
+            let env = Env::new("review-825-root-missing");
+            env.write("src/a.c", "int a;\n");
+            let head = git.then(|| env.commit_all());
+            let mut store = env.signed_store();
+            store
+                .register_session("p1", &env.root, head.as_deref(), &IrGraph::new())
+                .unwrap();
+            env.write("src/a.c", "int a = 1;\n");
+            let before = live_view(&mut store);
+            assert_eq!(shown_paths(&before), ["src/a.c:Modified"], "git={git}");
+
+            let away = env.workspace.join("p1.away");
+            fs::rename(&env.root, &away).unwrap();
+            store.mark_dirty();
+            let got = |e: ReviewError| (e.status, reason(&e).to_string());
+            let want = (409, "root_missing".to_string());
+            let view = store.view(&IrGraph::new(), Vec::new(), ViewQuery::default());
+            assert_eq!(got(view.unwrap_err()), want, "git={git}");
+            let patch = store.patch(DiffScope::Cumulative, None);
+            assert_eq!(got(patch.unwrap_err()), want, "git={git}");
+            let export = store.export_files("p1", 1, "x");
+            assert_eq!(got(export.unwrap_err()), want, "git={git}");
+            let proposed = store.propose(&IrGraph::new(), &[], &args("fix bound"));
+            assert_eq!(got(proposed.unwrap_err()), want, "git={git}");
+            assert_eq!(store.latest_rev(), 0, "nothing was frozen");
+
+            fs::rename(&away, &env.root).unwrap();
+            let after = live_view(&mut store);
+            assert_eq!(shown_paths(&after), ["src/a.c:Modified"], "git={git}");
+            assert_eq!(after.tree_sha256, before.tree_sha256, "git={git}");
+            store
+                .propose(&IrGraph::new(), &[], &args("fix bound"))
+                .unwrap();
+        }
+    }
+
+    /// #825: a baseline copy or frozen revision tree gone from the review store is never
+    /// shown as an empty change set that can be signed. A revision whose tree is gone is
+    /// tampered. Without a base commit, a view whose baseline copy is gone offers nothing
+    /// to sign. With one, the old side is read from git, never from the copy, so the view
+    /// is the same as before.
+    #[test]
+    fn a_missing_store_tree_is_not_signable_as_empty() {
+        let rev1 = |store: &mut ReviewStore| {
+            store.mark_dirty();
+            let query = ViewQuery {
+                rev: Some(1),
+                ..ViewQuery::default()
+            };
+            store.view(&IrGraph::new(), Vec::new(), query).unwrap()
+        };
+
+        let env = Env::new("review-825-rev-tree-gone");
+        env.write("src/a.c", &c_source("<"));
+        let head = env.commit_all();
+        let mut store = env.signed_store();
+        store
+            .register_session("p1", &env.root, Some(&head), &IrGraph::new())
+            .unwrap();
+        env.write("src/a.c", &c_source("<="));
+        store
+            .propose(&IrGraph::new(), &[], &args("fix bound"))
+            .unwrap();
+        assert_eq!(rev1(&mut store).tree_sha256.len(), 64);
+        fs::remove_dir_all(env.review.join("projects/p1/revs/rev-1/tree")).unwrap();
+        let v = rev1(&mut store);
+        assert!(v.tree_tampered && v.tree_sha256.is_empty());
+
+        let env = Env::new("review-825-git-baseline-gone");
+        env.write("src/a.c", &c_source("<"));
+        let head = env.commit_all();
+        let mut store = env.signed_store();
+        store
+            .register_session("p1", &env.root, Some(&head), &IrGraph::new())
+            .unwrap();
+        env.write("src/a.c", &c_source("<="));
+        let before = live_view(&mut store);
+        fs::remove_dir_all(env.review.join("projects/p1/baseline")).unwrap();
+        let after = live_view(&mut store);
+        assert_eq!(shown_paths(&after), shown_paths(&before));
+        assert_eq!(after.tree_sha256, before.tree_sha256);
+        assert_eq!(after.tree_sha256.len(), 64);
+
+        let env = Env::new("review-825-tree-baseline-gone");
+        env.write("src/a.c", &c_source("<"));
+        let mut store = env.signed_store();
+        store
+            .register_session("p1", &env.root, None, &IrGraph::new())
+            .unwrap();
+        env.write("src/a.c", &c_source("<="));
+        assert!(!live_view(&mut store).base_unverified);
+        fs::remove_dir_all(env.review.join("projects/p1/baseline")).unwrap();
+        let v = live_view(&mut store);
+        assert!(
+            v.base_unverified && v.tree_sha256.is_empty(),
+            "{:?}",
+            shown_paths(&v)
+        );
     }
 
     /// Tester perf case (run by hand, release build as shipped: `cargo test --release -p petard-control -- --ignored
