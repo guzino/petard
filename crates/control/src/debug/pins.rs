@@ -80,7 +80,7 @@ struct Pin {
 
 impl Pin {
     /// Whether the pin still names memory of a target of this session.
-    fn bound(&self, targets: &HashMap<i32, TargetSlot>) -> bool {
+    fn bound(&self, targets: &BTreeMap<i32, TargetSlot>) -> bool {
         self.ended.is_none() && targets.contains_key(&self.pid)
     }
 }
