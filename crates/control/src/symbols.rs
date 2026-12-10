@@ -2895,6 +2895,32 @@ impl Resolver {
         })
     }
 
+    /// Whether the `.eh_frame` FDE covering `pc` belongs to a signal trampoline (its
+    /// CIE has the `S` augmentation, as glibc's `__restore_rt` has); `None` when no FDE
+    /// covers `pc`.
+    pub fn fde_is_signal_frame(&self, pc: u64) -> Option<bool> {
+        use gimli::{EndianSlice, RunTimeEndian, UnwindSection};
+        let m = self.module_at(pc)?;
+        let (data, eh_addr) = m.info.eh_frame.as_ref()?;
+        let endian = if m.info.little_endian {
+            RunTimeEndian::Little
+        } else {
+            RunTimeEndian::Big
+        };
+        let eh = gimli::EhFrame::new(data, endian);
+        let bases = gimli::BaseAddresses::default()
+            .set_eh_frame(*eh_addr)
+            .set_text(m.info.text_addr);
+        let fde = eh
+            .fde_for_address(
+                &bases,
+                pc.wrapping_sub(m.bias()),
+                gimli::EhFrame::<EndianSlice<'_, RunTimeEndian>>::cie_from_offset,
+            )
+            .ok()?;
+        Some(fde.cie().is_signal_trampoline())
+    }
+
     /// The ELF path, module-relative address and load bias for runtime `addr`.
     pub fn module_of(&self, addr: u64) -> Option<(String, u64, u64)> {
         let m = self.module_at(addr)?;

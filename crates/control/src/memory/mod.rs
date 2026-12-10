@@ -11,6 +11,7 @@ pub mod classify;
 pub mod dirty;
 pub mod ledger;
 pub mod reads;
+pub mod scan;
 pub mod source;
 pub mod view;
 
