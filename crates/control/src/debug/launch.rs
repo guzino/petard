@@ -318,6 +318,7 @@ impl DebugSession {
                 forced_returns: Vec::new(),
                 signal_events: Vec::new(),
                 faults: Vec::new(),
+                syscall_catches: BTreeMap::new(),
                 signal_policy: SignalPolicy::default(),
                 stdin: Some(input.evidence.clone()),
                 input: input.handle.take(),

@@ -35,6 +35,7 @@ impl DebugSession {
         self.pins.forget(pid.as_raw(), state);
         self.gate.forget(pid.as_raw());
         self.symbols.forget_process(pid.as_raw());
+        self.dirty.forget(pid.as_raw(), state);
         self.module_sigs.remove(&pid.as_raw());
         self.targets.remove(&pid.as_raw());
         if self.active_pid == Some(pid.as_raw()) {

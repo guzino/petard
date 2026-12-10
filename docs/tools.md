@@ -306,11 +306,39 @@ All three take `timeout_ms` (as `continue`, default 30000) and `signal`, and ret
 { "addr": "set_state", "action": "log", "capture": ["rdi", "*(u64)(rdi+8)", "*(u32)(rsi+16)"] }
 ```
 
+## catch_syscall
+
+Stops (or logs) when the target makes chosen system calls, however it makes them: through a libc wrapper, a raw `syscall` instruction, a static or stripped binary, Go's own stubs, or `int 0x80` (#480). A breakpoint on a libc wrapper misses all but the first.
+
+```json
+{ "names": ["write"], "numbers": [], "when": "exit", "tid": null, "condition": "arg0 == 7 && errno == 32", "action": "stop" }
+```
+
+- `names` (x86_64 names, as in `asm/unistd_64.h`) and/or `numbers`: at least one call. An `int 0x80` call matches by name.
+- `when`: `"entry"`, `"exit"` (default) or `"both"`.
+- `tid`: only that thread's calls. The other threads run without syscall stops.
+- `condition`: the `set_breakpoint` grammar on the calling thread, with the call's variables `nr`, `arg0`..`arg5`, and at the exit stop `ret` (the raw 64-bit result) and `errno` (the error number of a failed call, else 0). Comparisons are unsigned: test a failure with `errno == 32` or `errno != 0`, not `ret < 0`. `ret` and `errno` are refused with `when: "entry"` and read 0 at the entry stop of a `"both"` catchpoint.
+- `action: "log"`: each hit records a `hit_log` row (with a `syscall` digest) and the thread resumes without a stop. `hit_summary.syscalls` counts the hits per digest: the call, its main operand (a path, an fd's path, a socket address) and at the exit its outcome, e.g. `openat "/etc/hosts" -> ENOENT` or `-> ok`. The run's `continue` counts them in `logged`.
+
+The result is `{id, kind: "syscall", syscalls: [{nr, name}], when, tid, condition, action, hit_count, note}`. The id is in the breakpoint id space: `remove_breakpoint` removes it (and drops a stop of it another thread holds), `hit_summary {breakpoint_id}` and `hit_log {breakpoint_id}` filter on it, and `breakpoint_limits.syscall_catches` lists the catchpoints. They survive an exec of the target.
+
+A stop is `stop_reason.kind: "syscall"`, with `breakpoint_id` (the lowest matching catchpoint, the others in `also_hit`), `tid` (the calling thread, now the current thread) and `syscall`:
+
+- `nr`, `name`, `abi` (`x86_64` or `i386`), `when` (`entry` or `exit`), `args` (the six raw arguments).
+- `decoded` for common calls (file, memory, socket, process and wait calls; an unknown call has `args` only, an i386 one is not decoded): fds with `<arg>_path` from `/proc/<pid>/fd` (`"pipe:[123]"`, a file path, `"socket:[..]"`), `AT_FDCWD`, path strings (up to 256 bytes, `<arg>_truncated` past that), `execve` `argv` (16 elements), socket addresses `{family, addr}` (`"127.0.0.1:80"`, `"[::1]:80"`, a Unix path, `"@name"` for an abstract one), and flags by name (`O_*`, `PROT_*`, `MAP_*`, `CLONE_*`, `SOCK_*`, futex ops, signals). A buffer the call reads or writes (`read`, `write`, `send*`, `recv*`, `getrandom`) shows only its address and length, never its bytes, so stop results and op events carry no payload. Strings are read at the entry stop, also for a catchpoint that only takes the exit: an `execve` exit reports the `argv` read before the old image was replaced.
+- At the exit: `ret` (signed) and `ret_hex`; a failed call has `errno` and `errno_name` (`"EPIPE"`). A call a signal interrupted shows the kernel's restart codes (`ERESTARTSYS`, `ERESTARTNOINTR`, `ERESTARTNOHAND`, `ERESTART_RESTARTBLOCK`) with a `note`: the program never sees them, the kernel runs the call again after the signal. A successful call that returns an fd adds `decoded.ret_fd_path`; `pipe`, `pipe2` and `socketpair` add `decoded.fds` and `fds_paths`; `mmap` adds `decoded.ret_hex`.
+- `restart_of: {nr, name}` on a `restart_syscall` entry: the call it continues (a `nanosleep` interrupted with `ERESTART_RESTARTBLOCK`). A catchpoint on that call matches its `restart_syscall` too.
+- `entry_seen: false` (with a `note`) on an exit whose entry stop was not seen: the thread was already inside the call when syscall stops began (a catchpoint set while it was blocked), or ran without them since. `nr` is then `orig_rax` and `args` the argument registers at the exit.
+
+Entry and exit stops are told apart with `PTRACE_GET_SYSCALL_INFO` (Linux 5.3+), so no parity is tracked. Each thread keeps the call its entry stop saw until its exit stop, across signal stops, Petard's own SIGSTOPs, a `vfork` waiting for its child, and `execve` (whose exit stop is the new image's first stop, `ret` 0, and is paired with the entry the old image made, by whichever thread exec'd). A thread that exits inside a call (`exit`, `exit_group`, killed by another thread's) has no exit stop. A `step` (single-step) over a syscall instruction reports no syscall stop.
+
+Cost: while a catchpoint exists, every thread it covers is resumed with `PTRACE_SYSCALL` and stops twice per system call, on any call; a stop no catchpoint takes, or whose condition is false, resumes that thread at once, without stopping the others. Without catchpoints, threads resume with `PTRACE_CONT` and pay nothing. Measured in the sandbox container on a loop of 100,000 `getppid` calls: about 15 ms without a catchpoint and about 9.6 s with one on a call the loop never makes (two syscall stops per call, roughly 95 µs per call), so expect a syscall-heavy target to run hundreds of times slower while a catchpoint covers it; scope it with `tid` and remove it when done. vDSO calls (`clock_gettime`, `gettimeofday`, `time`, `getcpu`) never enter the kernel and are never caught.
+
 ## hit_summary / hit_log
 
 Both read the hits of `action: "log"` breakpoints and watchpoints for the current launch/attach. Each launch or attach, and each exec of the target, starts a fresh log; the run before stays readable with `previous: true`.
 
-`hit_summary` groups the hits by breakpoint, source line and thread, with watched-value changes (`recent: true` adds the last 10 rows). Its counts cover every hit of the run.
+`hit_summary` groups the hits by breakpoint, source line and thread, with watched-value changes and, for logging syscall catchpoints, `syscalls: [{breakpoint_id, call, hits}]` per call digest (at most 1000 digests a run, the rest under `(other)`) (`recent: true` adds the last 10 rows). Its counts cover every hit of the run.
 
 `hit_log` lists the hits one row each, in sequence order across threads:
 
@@ -318,7 +346,7 @@ Both read the hits of `action: "log"` breakpoints and watchpoints for the curren
 { "since_n": 0, "limit": 50, "tid": 4242, "breakpoint_id": 2, "previous": false, "record": false }
 ```
 
-All arguments are optional. Each row is `{n, t_ns, dt_us_since_prev, tid, at, breakpoint_id}`, plus `captures` when the breakpoint has them, `old_hex`/`new_hex` for watchpoints, and `held: true` for a held stop.
+All arguments are optional. Each row is `{n, t_ns, dt_us_since_prev, tid, at, breakpoint_id}`, plus `captures` when the breakpoint has them, `old_hex`/`new_hex` for watchpoints, `syscall` (the call's digest) for a syscall catchpoint, and `held: true` for a held stop.
 
 - `n` is the run's sequence number. `t_ns` is `CLOCK_MONOTONIC` when the tracer's `waitpid` returned the stop. `dt_us_since_prev` is the gap to the previous row that matches the same filters, in microseconds; it is `null` for the first.
 - `held: true` marks a hit that another thread took before the tracer stopped it, collected while the threads were being stopped after the previous hit and reported on the next `continue`. Its `t_ns` is when it was collected, after the row before it, so `t_ns` still rises; the hit itself happened at or before that time, possibly before the previous row's hit.
@@ -416,6 +444,65 @@ Every stop that `continue` or `step` hands back re-reads each pin of that target
 `unpin_memory {pin_id}` removes one pin, `{pin_id: "all"}` every pin. `list_pins` lists them with `live`, `unreadable`, `ended` and the caps. `ended` is set only on a pin kept after its target ended, and says how: `"exited"` (it exited), `"signaled"` (a signal killed it), `"gone"` (a call found the process gone, ESRCH, with no exit status seen) or `"dead"` (a sweep of the held targets found it no longer alive). `pin_memory` refuses a `label` that is not a string.
 
 `memory_diff {pin_id?, since?, against?}` compares now, on demand, without moving the snapshots: `since: "last_stop"` (default, what the next stop would report), `since: "pin"` (the bytes at pin time), or `against: {target: "pid:N"}`, the same addresses in another target of this session. After a `fork` the addresses are the same in parent and child: attach the child (its pid is in the stop's fork `events`), `select_target` the parent and `memory_diff {against: {target: "pid:<child>"}}`; rows then read `old` from the child and `new` from the parent. Rows are as in `changed`, at most 200 (`truncated`, `changed_total`), with `pins [{pin, live, changed, unreadable?, unreadable_ranges?, unreadable_in_other?, error?}]`; pages in `unreadable_ranges` show no change.
+
+## dirty_pages
+
+Which pages a run wrote (#502), for "what did this call touch" questions: you do not need to know in advance where to look, as you do with pins. It uses the kernel's soft-dirty bits.
+
+**Arm and report.**
+
+- `dirty_pages {arm: true}` at a stop writes `4` to `/proc/<pid>/clear_refs`. This clears the soft-dirty bit of every page of the target.
+- `dirty_pages {}` at a later stop lists the writable pages written since, per mapping.
+
+**How the bits are read.**
+
+- On Linux 6.7+, one `PAGEMAP_SCAN` ioctl returns the ranges (`method: "pagemap_scan"`).
+- Otherwise, 8-byte `/proc/<pid>/pagemap` entries are read 4096 at a time through one fixed buffer, and bit 55 is tested (`method: "pagemap"`).
+- `method` picks one: `auto` (the default), `pagemap` or `pagemap_scan`. The report names the one it used.
+- Support is probed once, on a page of petard-control itself. On a kernel without `CONFIG_MEM_SOFT_DIRTY`, the result is `{supported: false, status: "unsupported", reason}` instead of an empty list.
+
+**Which regions are scanned.** Only writable regions. Regions over 256 MiB (ASan shadow, huge `MAP_NORESERVE` arenas) are listed in `skipped` unless you arm with `include_large: true`. Even then, the pagemap fallback scans at most the first 16 GiB of a region and lists the rest in `skipped` with `scanned_bytes`: it reads 8 bytes per page, so a TiB-scale reservation would hold the debugger for minutes (19 s for 1 TiB measured). `PAGEMAP_SCAN` skips holes and has no such cap.
+
+**Mappings created or grown since the arm.** The kernel marks a mapping created or grown after the clear soft-dirty as a whole (`sd` in the smaps `VmFlags`): a new `mmap`, a thread's stack, `brk` growth, or an older mapping a new one merged into. Pagemap then reports every page of it, untouched holes included. For such a mapping:
+
+- Pages that are neither present nor swapped are dropped: nothing was ever written there.
+- A present page that the arm-time copy (`diff: true`) holds counts as written only when its bytes changed; an unchanged one is counted in `unchanged_flagged_pages`.
+- Any other present page (a new mapping, the grown part, or no copy) is not counted as written. It is listed in `new_or_grown_since_arm: [{region, path, start_hex, end_hex, change, present_pages, ranges, label, class}]` (at most 50 mappings, 8 ranges each, `ranges_total` when cut), with `new_or_grown_pages` and `new_or_grown_note`. `change` is `new` (nothing was mapped there at arm), `grown` (it overlaps a mapping that was) or `flagged` (the same extent as at arm).
+- So without `diff: true`, a write into a mapping that grew or merged since the arm shows up only as a present page there, not in `regions`. That includes an old mapping a later adjacent `mmap` merged into: by default its written pages are demoted to `grown`. Arm with `diff: true` to keep them listed as written.
+
+**Huge pages.** Soft-dirty is tracked per huge page: one write to a page backed by a transparent huge page marks all 512 of its 4 KiB pages. A region row says so with `thp_kib` (smaps `AnonHugePages`) or `page_kib` (hugetlb `KernelPageSize`) and `granularity_note`.
+
+**The report:**
+
+| Field | Meaning |
+|---|---|
+| `regions` | `[{region, path, perms, start_hex, end_hex, pages, ranges}]`, one per mapping with written pages |
+| `ranges` | Coalesced page ranges `{start_hex, end_hex, pages, label, class, sections, symbols, also_petard}`. `label` and `class` come from `addr_info` for the range start. `sections` lists every module section the range overlaps. `symbols` names the sized data symbols in the range (up to 8) when it is in a module image, such as a global in `.data` or `.bss`. |
+| `total_pages`, `ranges_total` | Every written page and range; at most 50 ranges are listed (`truncated`) |
+| `petard_only_pages` | Pages left out because only Petard wrote them |
+| `petard_unknown_pages`, `petard_unknown_note` | Pages Petard wrote whose other writer cannot be told; kept as `also_petard` (see below) |
+| `new_or_grown_since_arm`, `new_or_grown_pages`, `unchanged_flagged_pages` | Present pages of mappings created or grown since the arm, not counted as written (see above) |
+| `since_epoch`, `armed_ms_ago` | Which arm the report is relative to |
+| `diff`, `diff_truncated`, `diff_note`, `diff_uncopied_pages` | Byte diffs, when the arm took a copy |
+
+**Petard's own writes.** These also set soft-dirty: `write_memory`, `write_memory` by field, and int3 bytes in writable (JIT) memory. While a target is armed, petard-control keeps each page it writes, as it was before its first write there, together with which bytes it wrote and the values it last wrote there (up to 1024 pages).
+
+- A page where no other byte changed, and Petard's bytes still hold what Petard wrote, is left out and counted in `petard_only_pages`.
+- A page where another byte changed was written by the program too. It is listed with `also_petard: true`.
+- So is a page where the program wrote over Petard's own bytes afterwards (`x += 1` over Petard's value, or a new value).
+- Before each later write to a page it already wrote, petard-control reads the page again. A byte that no longer holds Petard's value, or (elsewhere) what was there before, means the program wrote the page in between. The page then stays `also_petard`, even when Petard's new write covers or restores that byte.
+- Petard's writes through a `vfork` child, which shares its parent's address space until it execs or exits, are recorded against the armed parent.
+- A forked child's writes to `MAP_SHARED` pages are not reported for the parent: soft-dirty bits live in each process's own page tables, so only the child's are set.
+- A program write of the very value already there is invisible: soft-dirty is already set by Petard's write, and no compare can see it. Such a page stays Petard-only.
+- Before its first write to a page, petard-control reads that page's soft-dirty bit. If it is already set, the program wrote the page since the arm: the page is never Petard's alone and is listed with `also_petard: true`, whatever Petard writes on it afterwards.
+- In a mapping the kernel flagged soft-dirty whole (`sd`), that bit is set on every page and proves nothing. There, the arm-time copy (`diff: true`) is the baseline. A page with no baseline to tell by (no copy, or unreadable now) is kept as `also_petard` and counted in `petard_unknown_pages`, rather than claimed for the program.
+- Petard's int3 bytes go through the same record and count against the 1024-page cap. They land on code pages, which are not writable mappings and never appear in a report, so they only use up the cap.
+
+**Byte diffs.** `arm: true, diff: true` copies the writable regions at arm time, at most 32 MiB; `diff_copy` says how much was copied and what was not. A later report then lists the changed byte spans of the written pages against that copy: `{addr_hex, span, old_hex, new_hex, bytes}`, the same rows `memory_diff` gives an untyped pin. At most 100 rows are listed, and only when at most 256 pages were written. Otherwise `diff_note` says why there is no diff. `diff: false` on a report skips the diff.
+
+**Re-arming.** `rearm: true` on a report arms again right after it, so consecutive calls cover consecutive intervals. Clearing the bits costs one extra write fault per page on the next write.
+
+**Exec, exit, detach and reset.** An arm belongs to the target pid. An exec drops it, since the old address space is gone, and the next report says to arm again. An exit, `detach` or `reset` drops the arm and its copy at once (a relaunch keeps nothing of it), and the next call says which: `target N exited`, `detached`, `was killed by reset` or `was killed by a signal`. A target held at its `exiting` stop (`stop_at_exit`) can still be reported.
 
 ## runtime_info
 
