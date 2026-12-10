@@ -544,11 +544,13 @@ pub fn is_debugger_tool(name: &str) -> bool {
             | "select_target"
             | "list_threads"
             | "set_breakpoint"
+            | "catch_syscall"
             | "remove_breakpoint"
             | "breakpoint_limits"
             | "list_breakpoints"
             | "read_memory"
             | "write_memory"
+            | "dirty_pages"
             | "get_regs"
             | "set_regs"
             | "force_return"
@@ -564,13 +566,24 @@ pub fn is_debugger_tool(name: &str) -> bool {
             | "addr_info"
             | "heap_chunk"
             | "heap_bins"
+            | "search_memory"
+            | "who_points_to"
+            | "telescope"
             | "disassemble"
             | "read_output"
             | "select_thread"
             | "hit_summary"
             | "hit_log"
             | "type_layout"
+            | "print_value"
             | "frame_locals"
+            | "pin_memory"
+            | "unpin_memory"
+            | "list_pins"
+            | "memory_diff"
+            | "thread_census"
+            | "sandbox_audit"
+            | "sandbox_denials"
     )
 }
 
@@ -1253,6 +1266,7 @@ fn changes_state(tool: &str) -> bool {
             | "signal_policy"
             | "send_signal"
             | "write_stdin"
+            | "sandbox_audit"
             | "restore_snapshot"
             | "workspace_write"
             | "workspace_patch"
@@ -2057,6 +2071,73 @@ mod tests {
             "a.c:4-9"
         );
         assert_eq!(activity_target(&json!({})), "");
+    }
+
+    /// The names a `pub fn {name}(name: &str) -> bool { matches!(...) }` in `src` lists.
+    fn listed_names(src: &str, func: &str) -> std::collections::BTreeSet<String> {
+        let start = src
+            .find(&format!("pub fn {func}(name: &str) -> bool {{"))
+            .unwrap_or_else(|| panic!("no {func}"));
+        let body = &src[start..];
+        let body = &body[..body.find("\n}").expect("end of the function")];
+        body.split('"')
+            .skip(1)
+            .step_by(2)
+            .map(str::to_string)
+            .collect()
+    }
+
+    /// petard-control's `is_debugger_tool`, read from its source: the list the control
+    /// side enforces the lease with.
+    fn control_debugger_tools() -> std::collections::BTreeSet<String> {
+        listed_names(include_str!("../../control/src/mcp.rs"), "is_debugger_tool")
+    }
+
+    /// #837: the host's lists drifted from the control's (the pin tools and
+    /// `thread_census` were missing). The multi-agent list mirrors the control list
+    /// exactly; the provider's only names debugger tools; every debugger tool the host
+    /// runs in parallel is one the control side gates too.
+    #[test]
+    fn host_debugger_tool_lists_match_the_control_list() {
+        let control = control_debugger_tools();
+        for name in [
+            "pin_memory",
+            "unpin_memory",
+            "list_pins",
+            "memory_diff",
+            "thread_census",
+            "launch",
+        ] {
+            assert!(
+                control.contains(name),
+                "control list lacks {name}: {control:?}"
+            );
+            assert!(is_debugger_tool(name), "multiagent lacks {name}");
+            assert!(
+                crate::provider::is_debugger_tool(name),
+                "provider lacks {name}"
+            );
+        }
+        let host = listed_names(include_str!("multiagent.rs"), "is_debugger_tool");
+        assert_eq!(
+            host, control,
+            "multiagent is_debugger_tool mirrors control's"
+        );
+        for name in &control {
+            assert!(is_debugger_tool(name), "multiagent lacks {name}");
+        }
+        let provider = listed_names(include_str!("provider.rs"), "is_debugger_tool");
+        let extra: Vec<&String> = provider.difference(&control).collect();
+        assert!(
+            extra.is_empty(),
+            "provider names non-debugger tools: {extra:?}"
+        );
+        for name in ["list_pins", "memory_diff", "thread_census"] {
+            assert!(crate::provider::is_parallel_safe_tool(name), "{name}");
+        }
+        for name in ["pin_memory", "unpin_memory", "write_memory", "continue"] {
+            assert!(!crate::provider::is_parallel_safe_tool(name), "{name}");
+        }
     }
 
     #[test]

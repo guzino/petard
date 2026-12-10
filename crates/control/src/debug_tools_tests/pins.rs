@@ -324,6 +324,207 @@ async fn memory_diff_compares_parent_and_fork_child() {
     assert_eq!(exit["stop_reason"]["kind"], "exited", "{exit}");
 }
 
+/// Two pages are mapped; the second is unmapped before the program writes the first,
+/// then the first goes too.
+const HALF_FIXTURE: &str = r#"#include <sys/mman.h>
+
+char *g_two;
+
+__attribute__((noinline)) void checkpoint(int n) {
+    __asm__ volatile("" : : "r"(n) : "memory");
+}
+
+int main(void) {
+    g_two = mmap(0, 8192, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    checkpoint(1);
+    munmap(g_two + 4096, 4096);
+    g_two[8] = 7;
+    checkpoint(2);
+    g_two[9] = 5;
+    checkpoint(3);
+    munmap(g_two, 4096);
+    checkpoint(4);
+    return 0;
+}
+"#;
+
+/// Spins, changing `g_tick`, until killed.
+const SPIN_FIXTURE: &str = r#"#include <unistd.h>
+
+volatile long g_tick;
+
+int main(void) {
+    for (;;) {
+        g_tick++;
+        usleep(1000);
+    }
+}
+"#;
+
+/// The rows of `pin` in a stop's or a diff's `changed`.
+fn rows_of(changed: &Value, pin: u64) -> Vec<Value> {
+    changed
+        .as_array()
+        .map(|rows| rows.iter().filter(|r| r["pin"] == pin).cloned().collect())
+        .unwrap_or_default()
+}
+
+// #837: a label longer than 128 characters is refused (it is copied into every row);
+// with half of a pin unmapped, a write to the other half is still reported, and the
+// unmapped pages are named once in `unreadable_ranges`; when the rest goes, the pin is
+// reported unreadable as a whole.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_half_unmapped_pin_still_reports_the_other_half() {
+    let _serial = crate::tracer::TEST_SERIAL.lock().await;
+    let (state, _root) = pthread_state("debug-pins-half", "half", HALF_FIXTURE).await;
+    tool(
+        &state,
+        "launch",
+        json!({ "binary": "half", "stop_at_exit": "never" }),
+    )
+    .await;
+    let bp = tool(&state, "set_breakpoint", json!({ "addr": "checkpoint" })).await["id"].clone();
+    stop_at(&state, 1).await;
+    let ptr = tool(&state, "read_memory", json!({ "addr": "g_two", "len": 8 })).await;
+    let two = u64::from_le_bytes(
+        hex::decode(ptr["data_hex"].as_str().unwrap())
+            .unwrap()
+            .try_into()
+            .unwrap(),
+    );
+
+    let long = "L".repeat(129);
+    let err = call_tool(
+        "pin_memory",
+        json!({ "addr": two, "len": 8192, "label": long }),
+        &state,
+    )
+    .await
+    .expect_err("a 129-character label");
+    assert!(format!("{err:#}").contains("at most 128"), "{err:#}");
+    assert_eq!(tool(&state, "list_pins", json!({})).await["count"], 0);
+    let label = "L".repeat(128);
+    let pinned = tool(
+        &state,
+        "pin_memory",
+        json!({ "addr": two, "len": 8192, "label": label }),
+    )
+    .await;
+    let pin = pinned["pin_id"].as_u64().unwrap();
+
+    // Page 2 gone, page 1 written: the write is reported, the gap named once.
+    let second = stop_at(&state, 2).await;
+    let rows = rows_of(&second["changed"], pin);
+    let span = rows
+        .iter()
+        .find(|r| r.get("span").is_some())
+        .unwrap_or_else(|| panic!("the write to the mapped half: {second}"));
+    assert_eq!(span["span"], "+0x8..+0x8", "{second}");
+    assert_eq!(span["new_hex"], "07", "{second}");
+    assert_eq!(span["label"], label.as_str(), "{second}");
+    let gap = rows
+        .iter()
+        .find(|r| r["unreadable"] == true)
+        .unwrap_or_else(|| panic!("the unmapped half: {second}"));
+    assert_eq!(
+        gap["unreadable_ranges"],
+        json!(["+0x1000..+0x1fff"]),
+        "{second}"
+    );
+    let diff = tool(
+        &state,
+        "memory_diff",
+        json!({ "pin_id": pin, "since": "pin" }),
+    )
+    .await;
+    assert_eq!(
+        diff["pins"][0]["unreadable_ranges"],
+        json!(["+0x1000..+0x1fff"]),
+        "{diff}"
+    );
+    assert_eq!(diff["changed"][0]["span"], "+0x8..+0x8", "{diff}");
+    assert_eq!(diff["changed_total"], 1, "{diff}");
+
+    // Still half: the next write is reported, the gap is not repeated.
+    let third = stop_at(&state, 3).await;
+    let rows = rows_of(&third["changed"], pin);
+    assert_eq!(rows.len(), 1, "{third}");
+    assert_eq!(rows[0]["span"], "+0x9..+0x9", "{third}");
+    assert_eq!(rows[0]["new_hex"], "05", "{third}");
+
+    // All gone: unreadable as a whole, once.
+    let fourth = stop_at(&state, 4).await;
+    let rows = rows_of(&fourth["changed"], pin);
+    assert_eq!(rows.len(), 1, "{fourth}");
+    assert_eq!(rows[0]["unreadable"], true, "{fourth}");
+    assert!(rows[0].get("unreadable_ranges").is_none(), "{fourth}");
+    let listed = tool(&state, "list_pins", json!({})).await;
+    assert_eq!(listed["pins"][0]["unreadable"], true, "{listed}");
+
+    tool(&state, "remove_breakpoint", json!({ "id": bp })).await;
+    let exit = cont(&state).await;
+    assert_eq!(exit["stop_reason"]["kind"], "exited", "{exit}");
+    let listed = tool(&state, "list_pins", json!({})).await;
+    assert_eq!(listed["pins"][0]["ended"], "exited", "{listed}");
+    assert_eq!(listed["pins"][0]["live"], false, "{listed}");
+}
+
+// #837: pins were keyed by pid alone and survived detach: attaching the same pid again
+// brought the old pin back with its old bytes. Detach and reset now drop the target's
+// pins.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn detach_and_reset_drop_the_targets_pins() {
+    let _serial = crate::tracer::TEST_SERIAL.lock().await;
+    let (state, root) = pthread_state("debug-pins-detach", "spin", SPIN_FIXTURE).await;
+    let child = std::process::Command::new(root.join("spin"))
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .expect("spawn spin");
+    let child = KilledOnDrop(child);
+    let pid = child.0.id() as i64;
+
+    tool(&state, "attach", json!({ "pid": pid })).await;
+    tool(
+        &state,
+        "pin_memory",
+        json!({ "addr": "g_tick", "len": 8, "label": "tick" }),
+    )
+    .await;
+    assert_eq!(tool(&state, "list_pins", json!({})).await["count"], 1);
+    tool(&state, "detach", json!({})).await;
+    assert_eq!(
+        tool(&state, "list_pins", json!({})).await["count"],
+        0,
+        "detach drops the pins"
+    );
+    std::thread::sleep(std::time::Duration::from_millis(50));
+
+    // The same pid again: no pin comes back.
+    tool(&state, "attach", json!({ "pid": pid })).await;
+    let listed = tool(&state, "list_pins", json!({})).await;
+    assert_eq!(listed["count"], 0, "{listed}");
+    let err = call_tool("memory_diff", json!({}), &state)
+        .await
+        .expect_err("no pins");
+    assert!(format!("{err:#}").contains("no pins"), "{err:#}");
+    tool(&state, "detach", json!({})).await;
+    drop(child);
+
+    // Reset kills a launched target: its pins go too.
+    tool(
+        &state,
+        "launch",
+        json!({ "binary": "spin", "stop_at_exit": "never" }),
+    )
+    .await;
+    tool(&state, "pin_memory", json!({ "addr": "g_tick", "len": 8 })).await;
+    tool(&state, "reset", json!({})).await;
+    let listed = tool(&state, "list_pins", json!({})).await;
+    assert_eq!(listed["count"], 0, "reset drops the pins: {listed}");
+}
+
 /// Cost of the stop annotation with pins (#501), run by hand: `cargo test -p
 /// petard-control -- --ignored pins_cost_per_stop --nocapture`. 300 breakpoint stops
 /// with no pins, then 300 with 32 pins of 2048 bytes (the 64 KiB cap).

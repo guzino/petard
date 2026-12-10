@@ -32,8 +32,10 @@ impl DebugSession {
             }
         }
         self.memory.gone(pid.as_raw(), state, exit_code);
+        self.pins.forget(pid.as_raw(), state);
         self.gate.forget(pid.as_raw());
         self.symbols.forget_process(pid.as_raw());
+        self.dirty.forget(pid.as_raw(), state);
         self.module_sigs.remove(&pid.as_raw());
         self.plan_forget_pid(pid.as_raw());
         self.targets.remove(&pid.as_raw());

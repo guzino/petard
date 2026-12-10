@@ -414,6 +414,8 @@ impl DebugSession {
         let onto_int3 = self.int3_under_resume_pc(tid);
         // A syscall catchpoint covers it (#480): resumed to its next syscall stop.
         let catching = self.traces_syscalls(tid);
+        // So does the sandbox audit (#492): every thread then makes syscall stops.
+        let audit_on = self.sandbox_audit_on();
         // With no breakpoint or watchpoint of ours, no trap of ours can come before the
         // thread's next stop, and nothing reads SIGTRAP's state for the resume until
         // then: a thread inside the C library's block-all is not watched (#734). Every
@@ -427,7 +429,7 @@ impl DebugSession {
                 .get_mut(tid)
                 .ok_or_else(|| anyhow!("unknown thread {tid}"))?;
             task.stopped = false;
-            if !catching {
+            if !catching && !audit_on {
                 // Its exit stop goes unseen: no entry to pair with later (#480).
                 task.in_syscall = None;
             }
@@ -482,7 +484,9 @@ impl DebugSession {
         // A syscall catchpoint's thread too (#480): its next syscall stop is usually as
         // close.
         self.watch_resumed |= watch || restart_watch || catching;
-        let resumed = if watch || restart_watch || catching {
+        // With the sandbox audit on, every syscall stops too (#492); the wait does not
+        // spin for those stops.
+        let resumed = if watch || restart_watch || catching || audit_on {
             signals::syscall(Pid::from_raw(tid), sig)
         } else {
             signals::cont(Pid::from_raw(tid), sig)
@@ -694,6 +698,9 @@ impl DebugSession {
                 Ok(None)
             }
             WaitStatus::PtraceSyscall(_) => {
+                // Both on every syscall stop: the sandbox audit (#492) records even
+                // when a catchpoint (#480) takes the stop.
+                self.audit_syscall_stop(tid);
                 // A syscall catchpoint's stop (#480); any other is resumed at once,
                 // without an all-stop.
                 if self.take_syscall_stop(tid)? {
@@ -925,6 +932,10 @@ impl DebugSession {
     /// stop leaves the task stopped, a real signal held for the next `continue`.
     fn absorb_bystander(&mut self, tid: i32, status: WaitStatus) -> Result<Option<Collected>> {
         let leader = self.active_slot()?.pid.as_raw();
+        if matches!(status, WaitStatus::PtraceSyscall(_)) {
+            // A denied call entered while the threads were being stopped counts too.
+            self.audit_syscall_stop(tid);
+        }
         match status {
             WaitStatus::Exited(..) | WaitStatus::Signaled(..) => {
                 if let Some(end) = self.process_end(tid, status) {

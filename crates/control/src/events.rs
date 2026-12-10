@@ -587,6 +587,14 @@ pub fn summarize_args(tool: &str, args: &Value) -> String {
             args.get("id").and_then(|v| v.as_u64()).unwrap_or(0)
         ),
         "read_memory" => format!("addr={}", addr_arg(args)),
+        "sandbox_audit" => match args.get("enabled").and_then(|v| v.as_bool()) {
+            Some(on) => format!("enabled={on}"),
+            None => "read".into(),
+        },
+        "sandbox_denials" => match args.get("since_ms").and_then(|v| v.as_u64()) {
+            Some(ms) => format!("since_ms={ms}"),
+            None => "all".into(),
+        },
         // Scans: what kind of pattern and how much, never the searched bytes themselves.
         "search_memory" => {
             let len = |k: &str| args.get(k).and_then(|v| v.as_str()).map(str::len);

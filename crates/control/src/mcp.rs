@@ -213,6 +213,16 @@ fn opt_u64(args: &Value, key: &str) -> Result<Option<u64>> {
     }
 }
 
+/// An optional string argument: absent or null is `None`; any other non-string is refused,
+/// not ignored (#837: a numeric pin `label` was dropped silently).
+fn opt_str<'a>(args: &'a Value, key: &str) -> Result<Option<&'a str>> {
+    match args.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(s)) => Ok(Some(s)),
+        Some(v) => anyhow::bail!("{key} must be a string, got {v}"),
+    }
+}
+
 /// A resume result with what `signal` did to the pending signal (`signal_action`).
 /// A resume that failed undoes it, so the signal stays pending.
 fn with_signal_action(
@@ -268,6 +278,7 @@ pub fn is_debugger_tool(name: &str) -> bool {
             | "unpin_memory"
             | "list_pins"
             | "memory_diff"
+            | "dirty_pages"
             | "get_regs"
             | "set_regs"
             | "force_return"
@@ -287,6 +298,9 @@ pub fn is_debugger_tool(name: &str) -> bool {
             | "who_points_to"
             | "telescope"
             | "read_output"
+            | "thread_census"
+            | "sandbox_audit"
+            | "sandbox_denials"
     )
 }
 
@@ -514,7 +528,8 @@ pub fn tool_schemas() -> Value {
                     "stop_at_exit": { "type": "string", "enum": ["process", "threads", "never"], "default": "process", "description": "Stop at the process exit (kind=exiting, after atexit handlers ran; cannot be cancelled), also at each thread exit (threads: kind=thread_exiting), or never" },
                     "sanitizer": { "type": "string", "enum": ["auto", "off"], "default": "auto", "description": "auto: detect AddressSanitizer and stop at the bad access of its report (kind=sanitizer). off: no abort_on_error/halt_on_error defaults, no run to the entry point, no internal breakpoint (detect_leaks=0 is still set)" },
                     "breakpoints": { "type": "string", "enum": ["keep", "none"], "default": "keep", "description": "keep: plant the breakpoint specs kept for this binary (set by symbol, symbol+off, module!symbol or file:line, and syscall catchpoints) in earlier runs, with their kind, condition, action and capture, through set_breakpoint's own checks; the result lists each under breakpoints [{plan_id, spec, kind, status: planted|unresolved|refused|failed, id, addr_hex, location, runs, hits_total, error}]. unresolved: the spec does not resolve now (a shared library is not mapped yet at the exec stop); refused: a memory guard refused the int3. none: plant nothing and keep the specs for the next launch" },
-                    "stdin": { "type": ["string", "object"], "description": "The target's stdin (#495). Absent or \"null\": /dev/null. {\"text\": string}: the text through a pipe, then end of file (a large text is flushed as the target reads; launch never waits). {\"file\": path}: a regular file of the project, relative to the project root, opened read-only (seekable): no absolute path, no .., no symlink on the way, no hard-linked file (nlink > 1 is refused); hashed as a stream up to 256 MiB, above that sha256 is null with a note. \"pipe\": a pipe that write_stdin feeds. \"pty\": a new pseudo-terminal of the sandbox (never a host terminal) as the target's controlling terminal and its stdin, stdout and stderr (isatty is true; its output, echo included, is read_output's stdout and stderr is merged into it; write_stdin \"\\u0003\" sends SIGINT through the line discipline). The result's stdin {mode, bytes, sha256 (text and file), file, tty, writes} is also on the IR process node; write_stdin appends {bytes, sha256, eof} to writes." }
+                    "stdin": { "type": ["string", "object"], "description": "The target's stdin (#495). Absent or \"null\": /dev/null. {\"text\": string}: the text through a pipe, then end of file (a large text is flushed as the target reads; launch never waits). {\"file\": path}: a regular file of the project, relative to the project root, opened read-only (seekable): no absolute path, no .., no symlink on the way, no hard-linked file (nlink > 1 is refused); hashed as a stream up to 256 MiB, above that sha256 is null with a note. \"pipe\": a pipe that write_stdin feeds. \"pty\": a new pseudo-terminal of the sandbox (never a host terminal) as the target's controlling terminal and its stdin, stdout and stderr (isatty is true; its output, echo included, is read_output's stdout and stderr is merged into it; write_stdin \"\\u0003\" sends SIGINT through the line discipline). The result's stdin {mode, bytes, sha256 (text and file), file, tty, writes} is also on the IR process node; write_stdin appends {bytes, sha256, eof} to writes." },
+                    "audit_sandbox": { "type": "boolean", "default": false, "description": "Turn the sandbox audit on at the launch stop (#492; see sandbox_audit): record every syscall the container's seccomp profile denies the target from then on (calls made before the launch stop, such as the dynamic loader's before a sanitizer run to the entry point, are not seen). The result has sandbox_audit {enabled, profile_hash, seccomp_filters, ...}" }
                 },
                 "required": ["binary"]
             }
@@ -691,14 +706,14 @@ pub fn tool_schemas() -> Value {
         },
         {
             "name": "pin_memory",
-            "description": "Pin a memory range of the active target (#501): its bytes are kept, and every stop continue or step hands back re-reads it and lists what changed since the target's previous stop in stop_reason.changed (absent when nothing did). With type (a struct, union or typedef in the main executable's DWARF) and no len, len is sizeof(type) and changes are named per field ({pin, label, field, addr_hex, old, new}; non-scalar fields as old_hex/new_hex), nested members dotted (hdr.len); without type, per span of changed bytes ({pin, addr_hex, span: \"+0x8..+0xf\", old_hex, new_hex}). Hex shows at most 32 bytes (bytes gives the full length); at most 20 rows per stop (changed_truncated, changed_total). A pin that cannot be read at a stop stays a pin: the stop reports {pin, unreadable, error} once, and the next readable stop is compared with the last bytes read. An exec drops the target's pins (stop_reason.pins_dropped). Pins of a target that exited keep their last snapshot until the next pin_memory or unpin_memory. At most 32 pins and 65536 pinned bytes per session. Cost: one process_vm_readv per pin per reported stop; auto-resumed hits (log breakpoints, false conditions) read nothing. Returns {pin_id, target, addr, addr_hex, len, type, fields, label, pins, pinned_bytes}.",
+            "description": "Pin a memory range of the active target (#501): its bytes are kept, and every stop continue or step hands back re-reads it and lists what changed since the target's previous stop in stop_reason.changed (absent when nothing did). With type (a struct, union or typedef in the main executable's DWARF) and no len, len is sizeof(type) and changes are named per field ({pin, label, field, addr_hex, old, new}; non-scalar fields as old_hex/new_hex), nested members dotted (hdr.len); without type, per span of changed bytes ({pin, addr_hex, span: \"+0x8..+0xf\", old_hex, new_hex}). Hex shows at most 32 bytes (bytes gives the full length); at most 20 rows per stop (changed_truncated, changed_total). A pin that cannot be read at a stop stays a pin: the stop reports {pin, unreadable, error} once, and the next readable stop is compared with the last bytes read. When only some of its pages read (part unmapped), those pages are still compared and the row adds unreadable_ranges ([\"+0x1000..+0x1fff\"]), reported again when they change. An exec drops the target's pins (stop_reason.pins_dropped). Pins of a target that exited keep their last snapshot, marked ended, until the next pin_memory or unpin_memory; detach and reset drop the target's pins, so they never come back on a later target with the same pid. At most 32 pins and 65536 pinned bytes per session. Cost: one process_vm_readv per pin per reported stop; auto-resumed hits (log breakpoints, false conditions) read nothing. Returns {pin_id, target, addr, addr_hex, len, type, fields, label, pins, pinned_bytes}.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "addr": { "type": ["integer", "string"], "description": "Address: integer, \"0x..\" hex, symbol, symbol+off, module!symbol, file:line, or a register expression ($rip, $rsp+0x20, *(u64)$rsp)" },
                     "len": { "type": "integer", "minimum": 1, "description": "Bytes to pin; default sizeof(type)" },
                     "type": { "type": "string", "description": "Struct/union/typedef of the object at addr: gives len and names changed fields" },
-                    "label": { "type": "string", "description": "Shown on every row of this pin" }
+                    "label": { "type": "string", "maxLength": 128, "description": "Shown on every row of this pin; at most 128 characters" }
                 },
                 "required": ["addr"]
             }
@@ -716,12 +731,12 @@ pub fn tool_schemas() -> Value {
         },
         {
             "name": "list_pins",
-            "description": "The session's pins (#501): [{pin_id, target, live, addr, addr_hex, len, type, fields, label, unreadable, error}], count, pinned_bytes, max_pins (32), max_pinned_bytes (65536).",
+            "description": "The session's pins (#501): [{pin_id, target, live, addr, addr_hex, len, type, fields, label, unreadable, error, ended}] (ended: how its target left, exited or signaled), count, pinned_bytes, max_pins (32), max_pinned_bytes (65536).",
             "inputSchema": { "type": "object", "properties": {} }
         },
         {
             "name": "memory_diff",
-            "description": "Compare pinned ranges now (#501), on demand, without moving their snapshots: since last_stop (default; what the next stop would report), since pin (the bytes when pinned), or against {target: \"pid:N\"}: the same addresses in another target of this session, e.g. a fork child after attach (the same addresses are valid after fork); rows then read old from that target and new from this one. Rows as in stop_reason.changed (per field with type, else per byte span), at most 200 (truncated, changed_total). pins: [{pin, live, changed, unreadable, unreadable_in_other, error}]. A pin of a target that exited compares its last snapshot.",
+            "description": "Compare pinned ranges now (#501), on demand, without moving their snapshots: since last_stop (default; what the next stop would report), since pin (the bytes when pinned), or against {target: \"pid:N\"}: the same addresses in another target of this session, e.g. a fork child after attach (the same addresses are valid after fork); rows then read old from that target and new from this one. Rows as in stop_reason.changed (per field with type, else per byte span), at most 200 (truncated, changed_total). pins: [{pin, live, changed, unreadable, unreadable_ranges, unreadable_in_other, error}]; pages in unreadable_ranges show no change. A pin of a target that exited compares its last snapshot.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -733,6 +748,20 @@ pub fn tool_schemas() -> Value {
                         "required": ["target"],
                         "description": "Compare with the same range in another target instead"
                     }
+                }
+            }
+        },
+        {
+            "name": "dirty_pages",
+            "description": "Which pages a run wrote (#502), from the kernel's soft-dirty bits. At a stop, arm: true clears the target's bits (writable regions over 256 MiB are skipped unless include_large; diff: true also copies writable memory, at most 32 MiB, to byte-diff against later). At a later stop, {} lists the writable pages written since: regions [{region, path, perms, start_hex, end_hex, pages, ranges: [{start_hex, end_hex, pages, label, class, sections, symbols, also_petard}]}] with coalesced ranges (at most 50; ranges_total, truncated), the addr_info label of each range and, in a module image, the data symbols it holds; total_pages, since_epoch, method (pagemap_scan on Linux 6.7+, else pagemap). Pages only Petard wrote (write_memory, breakpoints in writable memory) are left out and counted in petard_only_pages; a page the program wrote as well, other bytes or over Petard's own, has also_petard; a page whose other writer cannot be told is kept as also_petard and counted in petard_unknown_pages. With an arm-time copy, diff lists changed byte spans [{addr_hex, span, old_hex, new_hex, bytes}] (at most 100, only when at most 256 pages were written). Mappings created or grown since the arm (new mmaps, thread stacks, brk growth), which the kernel marks soft-dirty whole, never count missing pages; their present pages count as written only when the arm-time copy shows a change, else they are listed apart in new_or_grown_since_arm [{region, start_hex, end_hex, change: new|grown|flagged, present_pages, ranges}] with new_or_grown_pages. Without diff, a later adjacent mmap that merges into an old mapping demotes that mapping's written pages to grown; arm with diff: true to keep them as written. A region backed by huge pages says so (thp_kib or page_kib, granularity_note). rearm: true arms again after the report. method: auto (default), pagemap or pagemap_scan; the pagemap fallback scans at most 16 GiB of one region even with include_large. An exec, exit, detach or reset drops the arm and its copy, and the next call says which. Without soft-dirty support (kernel without CONFIG_MEM_SOFT_DIRTY) the result is {supported: false, status: unsupported, reason}.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "arm": { "type": "boolean", "description": "Clear the soft-dirty bits now (start a new interval)" },
+                    "diff": { "type": "boolean", "description": "With arm: copy writable memory to diff against; with a report: false skips the diff" },
+                    "include_large": { "type": "boolean", "description": "With arm: also scan writable regions over 256 MiB" },
+                    "rearm": { "type": "boolean", "description": "After the report, arm again" },
+                    "method": { "type": "string", "enum": ["auto", "pagemap", "pagemap_scan"], "description": "How the bits are read (default auto: pagemap_scan when the kernel has it)" }
                 }
             }
         },
@@ -1146,6 +1175,26 @@ pub fn tool_schemas() -> Value {
                 "properties": {
                     "tids": { "type": "array", "items": { "type": "integer" }, "description": "Only report these threads (cycles and owners are still computed over every thread)" },
                     "frames": { "type": "integer", "minimum": 1, "maximum": 16, "default": 4, "description": "Innermost frames searched for the glibc entry point that names a futex wait. A non-integer or negative value is an error; values above 16 are clamped to 16" }
+                }
+            }
+        },
+        {
+            "name": "sandbox_audit",
+            "description": "Audit the syscalls the container's seccomp profile (seccomp/ptrace.json, embedded at build time) denies the active target (#492). enabled: true resumes every thread with PTRACE_SYSCALL: at each syscall-entry stop the call is named in the ABI it was made in (x86_64, i386 via int 0x80 or sysenter, x32) and checked against the profile, and the thread resumes at once (no stop, no agent round). A call the profile denies is recorded, with its name, nr, abi, args, tid, pc and pc_location, only once its exit stop shows the kernel refused it so: it returned the profile's errno (EPERM) or ENOSYS (runc's stub for newer calls; clone3). One the profile denies but the kernel ran is counted in unconfirmed; one with no name in its ABI that failed with EPERM or ENOSYS in unresolved; neither is a denial. A single step over a syscall, sysenter or int 0x80 instruction (step, step_over, step_out, run_to) is audited from the call and rax after it. Allowed calls cost two stops each: slower for syscall-heavy targets. Fork children are not audited. Each stop reports sandbox_denied_since_last_stop when calls were denied. enabled: false stops auditing and keeps the records; absent reads the state. The records are evidence only: nothing in MCP clears or writes them, and they reach the IR as the Trace node sandbox_denials:pid<pid>:<enabled_at_ms> with Petard's provenance (record_trace refuses that key prefix), linked from the process, so revisions freeze them and restore_snapshot keeps them. Returns {pid, enabled, total, intervals: [{on_ms, off_ms}], source: container, profile, profile_hash (sha256 of the parsed profile, canonical JSON; the kernel's loaded filter cannot be read back to compare), seccomp_filters (the filters on the control process, inherited by the target; 0 or null: no container profile), note}. Only the container profile is checked; a per-target policy (#483) is not.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "enabled": { "type": "boolean", "description": "true: audit from now on; false: stop auditing (the records stay). Absent: read the state" }
+                }
+            }
+        },
+        {
+            "name": "sandbox_denials",
+            "description": "The syscalls the container's seccomp profile denied the active target while the sandbox audit was on (#492; sandbox_audit, launch {audit_sandbox}). Read-only. Returns {pid, enabled, enabled_at_ms, total, by_syscall: [{name, count, confirmed, errno, errno_name, first_at_ms, first_pc_location, last_args}] most denied first (at most 256 names; denials of other names are counted in other, and those names in by_syscall_dropped), records: [{at_ms, name, nr, abi, args, tid, pc, pc_location, errno, errno_name, profile_errno}] (the latest 1024; records_dropped counts older ones), unconfirmed, last_unconfirmed, unresolved, last_unresolved {abi, nr, errno, tid}, intervals: [{on_ms, off_ms}], source: container, profile_hash}. since_ms keeps only the records at or after that time (ms since the Unix epoch) and adds since {total, by_syscall}. With the audit never on: total 0 and a note.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "since_ms": { "type": "integer", "minimum": 0, "description": "Only records at or after this time, in ms since the Unix epoch" }
                 }
             }
         },
@@ -1641,6 +1690,11 @@ pub(crate) async fn call_tool_with_meta(
                     review.open_project_file(rel)
                 })?;
                 let keep = crate::debug::launch_breakpoints_arg(args.get("breakpoints"))?;
+                let audit_sandbox = match args.get("audit_sandbox") {
+                    None | Some(Value::Null) => false,
+                    Some(Value::Bool(b)) => *b,
+                    Some(v) => anyhow::bail!("audit_sandbox must be a boolean, got {v}"),
+                };
                 let mut out = app.session.launch_profiled(
                     binary,
                     &arg_list,
@@ -1652,6 +1706,9 @@ pub(crate) async fn call_tool_with_meta(
                     sanitizer,
                     stdin,
                 )?;
+                if audit_sandbox {
+                    out["sandbox_audit"] = app.session.sandbox_audit(Some(true))?;
+                }
                 // The kept specs of this binary, planted again (#438).
                 if keep {
                     out["breakpoints"] = json!(app.session.replant_plan());
@@ -1878,7 +1935,7 @@ pub(crate) async fn call_tool_with_meta(
                     args.get("addr").unwrap_or(&Value::Null),
                     len,
                     text("type"),
-                    text("label"),
+                    opt_str(&args, "label")?,
                 )
             }
             "unpin_memory" => {
@@ -1906,6 +1963,7 @@ pub(crate) async fn call_tool_with_meta(
                 };
                 app.session.memory_diff(pin_id, since, against)
             }
+            "dirty_pages" => app.session.dirty_pages(&args),
             "write_memory" => {
                 let addr = app.session.resolve_addr(args.get("addr").unwrap_or(&Value::Null))?;
                 // By field name (#309): addr is the struct instance, type + field + value
@@ -2489,6 +2547,23 @@ pub(crate) async fn call_tool_with_meta(
                 };
                 app.session.thread_census(tids.as_deref(), frames)
             }
+            "sandbox_audit" => {
+                let enabled = match args.get("enabled") {
+                    None | Some(Value::Null) => None,
+                    Some(Value::Bool(b)) => Some(*b),
+                    Some(v) => anyhow::bail!("enabled must be a boolean, got {v}"),
+                };
+                app.session.sandbox_audit(enabled)
+            }
+            "sandbox_denials" => {
+                let since_ms = match args.get("since_ms") {
+                    None | Some(Value::Null) => None,
+                    Some(v) => Some(v.as_u64().ok_or_else(|| {
+                        anyhow::anyhow!("since_ms must be a non-negative integer, got {v}")
+                    })?),
+                };
+                app.session.sandbox_denials(since_ms)
+            }
             "heap_chunk" => {
                 let addr = app
                     .session
@@ -2943,6 +3018,17 @@ mod tests {
         client.tool("reset", json!({}), second).await;
     }
 
+    #[test]
+    fn a_pin_label_that_is_not_a_string_is_refused() {
+        let args = serde_json::json!({ "label": 7, "other": "x", "none": null });
+        let e = format!("{:#}", opt_str(&args, "label").unwrap_err());
+        assert_eq!(e, "label must be a string, got 7");
+        assert!(opt_str(&serde_json::json!({ "label": ["a"] }), "label").is_err());
+        assert!(opt_str(&serde_json::json!({ "label": true }), "label").is_err());
+        assert_eq!(opt_str(&args, "other").unwrap(), Some("x"));
+        assert_eq!(opt_str(&args, "none").unwrap(), None);
+        assert_eq!(opt_str(&args, "missing").unwrap(), None);
+    }
     #[test]
     fn human_only_review_actions_are_not_mcp_tools() {
         let schemas = tool_schemas();

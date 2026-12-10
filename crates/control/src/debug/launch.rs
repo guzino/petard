@@ -321,6 +321,7 @@ impl DebugSession {
                 syscall_catches: BTreeMap::new(),
                 signal_policy: SignalPolicy::default(),
                 stdin: Some(input.evidence.clone()),
+                sandbox_audit: None,
                 input: input.handle.take(),
             },
         );

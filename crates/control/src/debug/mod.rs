@@ -23,6 +23,7 @@
 //! - `mem_regs`: memory and register reads/writes.
 //! - `fp_regs`: x87, SSE and AVX registers (FXSAVE and XSAVE regsets).
 //! - `maps_query`: `maps` filters and paging.
+//! - `dirty`: `dirty_pages`, the pages a run wrote, from soft-dirty bits.
 //! - `force_return`: popping a frame with a typed return value.
 //! - `unwind`: backtraces and frame locals.
 //! - `symbols_view`: symbol/address lookups, address classes, disassembly.
@@ -73,6 +74,7 @@ mod blocked;
 mod bp_plan;
 mod breakpoints;
 mod census;
+mod dirty;
 mod fault;
 mod file_image;
 mod force_return;
@@ -95,6 +97,7 @@ mod proc_events;
 mod resume;
 mod run_to;
 mod runtime_info;
+mod sandbox_audit;
 mod sanitizer;
 mod scan_tools;
 mod signal_ops;
@@ -323,6 +326,11 @@ pub struct StopReason {
     /// removed, added_regions, removed_regions}`, at most 5 regions each.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub maps_changed: Option<Value>,
+    /// Syscalls the container's seccomp profile denied to the target since its previous
+    /// stop, with the sandbox audit on (#492; `sandbox_denials` has them). Absent when
+    /// none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sandbox_denied_since_last_stop: Option<u64>,
     /// Pins an exec dropped: `[{pin, label?, addr_hex, len, reason}]` (#501).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pins_dropped: Option<Vec<Value>>,
@@ -374,6 +382,9 @@ pub struct AppliedSignal {
 }
 
 struct TargetSlot {
+    /// The audit of the syscalls the container's seccomp profile denies it (#492): `None`
+    /// until first turned on. Evidence only; nothing in MCP clears it.
+    sandbox_audit: Option<sandbox_audit::SandboxAudit>,
     /// Launched with `stdin` (#495): the evidence record (`mode`, the text's or file's
     /// `bytes` and `sha256`, `write_stdin`'s `writes`), on the IR process node too.
     stdin: Option<Value>,
@@ -797,6 +808,8 @@ pub struct DebugSession {
     memory: Arc<MemoryView>,
     pub ir: IrGraph,
     symbols: SymbolCache,
+    /// `dirty_pages` arms by target pid (#502).
+    dirty: dirty::DirtyStore,
     /// Output of the most recent launched target, kept after it exits for `read_output`.
     last_output: Option<(i32, Arc<OutputCapture>)>,
     hit_log: HitLog,
@@ -850,6 +863,7 @@ impl DebugSession {
             memory: Arc::new(MemoryView::default()),
             ir: IrGraph::new(),
             symbols: SymbolCache::default(),
+            dirty: dirty::DirtyStore::default(),
             last_output: None,
             hit_log: HitLog::default(),
             previous_hit_log: None,
@@ -1020,6 +1034,10 @@ impl DebugSession {
     }
 
     fn forget_pid(&mut self, pid: i32, state: &str) {
+        // Its pins never bind to a later target with this pid (#837).
+        self.pins.forget(pid, state);
+        // Its dirty_pages arm and copy go with it (#841).
+        self.dirty.forget(pid, state);
         self.guards_forget(pid);
         self.ir_set_process(pid, state, "session_clear");
         self.memory.gone(pid, state, None);

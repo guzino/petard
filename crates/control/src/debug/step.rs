@@ -501,7 +501,23 @@ impl DebugSession {
 
     /// `single_step_task`, or with `StepHow::ToSyscallEntry` a PTRACE_SYSCALL that ends
     /// at the next syscall-entry stop (its `WaitStatus::PtraceSyscall`).
+    ///
+    /// A single-step makes no syscall stops, so with the sandbox audit on a system call
+    /// instruction it runs is audited here, from the call before the step and rax after
+    /// (#492): `step`, `step_over`, `step_out` and `run_to` all step through this.
     pub(super) fn step_task(&mut self, tid: i32, how: StepHow) -> Result<StepEnd> {
+        let audited = match how {
+            StepHow::Insn => self.audit_step_probe(tid),
+            StepHow::ToSyscallEntry => None,
+        };
+        let end = self.step_task_unaudited(tid, how)?;
+        if let Some(call) = audited {
+            self.audit_step_result(tid, call, &end);
+        }
+        Ok(end)
+    }
+
+    fn step_task_unaudited(&mut self, tid: i32, how: StepHow) -> Result<StepEnd> {
         self.note_restart_block(tid);
         let deliver = self.active_slot_mut()?.tasks.get_mut(tid).and_then(|task| {
             task.wchan_before_stop = None;
@@ -554,6 +570,9 @@ impl DebugSession {
                     self.track_ptrace_event(tid, event);
                 }
                 WaitStatus::PtraceSyscall(_) if how == StepHow::ToSyscallEntry => {
+                    // The call's entry, for the sandbox audit: its exit stop, after the
+                    // resume, judges it (#492).
+                    self.audit_syscall_stop(tid);
                     return Ok(StepEnd::Stopped(tid, status));
                 }
                 WaitStatus::PtraceSyscall(_) => {}
