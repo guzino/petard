@@ -653,6 +653,9 @@ pub struct DebugSession {
     /// then the one started (or why it could not start), until the call reports it.
     trigger_armed: Option<crate::trigger::TriggerSpec>,
     trigger_started: Option<std::result::Result<crate::trigger::Trigger, String>>,
+    /// Triggers started by `continue`, with the target they drive, so `detach` and
+    /// `reset` stop the ones still running (#771). Ended ones are dropped as new ones start.
+    triggers: Vec<(i32, crate::trigger::Trigger)>,
 }
 
 impl DebugSession {
@@ -674,6 +677,7 @@ impl DebugSession {
             watch_resumed: false,
             trigger_armed: None,
             trigger_started: None,
+            triggers: Vec::new(),
         }
     }
 
