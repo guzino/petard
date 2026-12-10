@@ -20,6 +20,8 @@ The `gitleaks` job runs in parallel with the sandbox job. It downloads the offic
 
 Both modes pass `-m`, so a merge commit's diff against each parent is scanned too.
 
+Before the PR scan, the job checks that `base.sha` and `head.sha` are both commits in the checkout, and fails if either is missing. Without this check, gitleaks 8.30.1 would pass an invalid range with "0 commits scanned" (#802).
+
 Any finding fails the job. Findings are printed with `--redact`, so the log shows the rule, file, line and commit but not the secret.
 
 The rules are gitleaks' defaults plus the allowances in [.gitleaks.toml](../.gitleaks.toml). There are two, from the history scan in #787:

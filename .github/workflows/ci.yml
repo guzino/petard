@@ -74,9 +74,18 @@ jobs:
         env:
           BASE_SHA: ${{ github.event.pull_request.base.sha }}
           HEAD_SHA: ${{ github.event.pull_request.head.sha }}
-        run: >-
-          gitleaks git . --config .gitleaks.toml --redact --verbose --no-banner
-          --exit-code 1 --log-opts="-m $BASE_SHA..$HEAD_SHA"
+        # gitleaks 8.30.1 exits 0 when `git log` fails ("0 commits scanned"), so a range
+        # with a missing commit (e.g. after a force-push of the base) would pass. Check
+        # both ends first (#802).
+        run: |
+          for ref in "BASE_SHA=$BASE_SHA" "HEAD_SHA=$HEAD_SHA"; do
+            if ! git cat-file -e "${ref#*=}^{commit}" 2>/dev/null; then
+              echo "::error::gitleaks PR range: ${ref%%=*} '${ref#*=}' is not a commit in this checkout; the scan range is invalid"
+              exit 1
+            fi
+          done
+          gitleaks git . --config .gitleaks.toml --redact --verbose --no-banner \
+            --exit-code 1 --log-opts="-m $BASE_SHA..$HEAD_SHA"
 
       - name: gitleaks (full history)
         if: ${{ github.event_name != 'pull_request' }}
