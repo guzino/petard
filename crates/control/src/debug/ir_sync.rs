@@ -32,6 +32,7 @@ impl DebugSession {
             }
         }
         self.memory.gone(pid.as_raw(), state, exit_code);
+        self.pins.forget(pid.as_raw(), state);
         self.gate.forget(pid.as_raw());
         self.symbols.forget_process(pid.as_raw());
         self.dirty.forget(pid.as_raw(), state);
