@@ -710,15 +710,26 @@ fn paint_file_banner(ui: &mut Ui, t: &Tokens, rect: Rect, file: &DiffFileDto) {
         }
     }
 
+    // A file not shown line by line names its size and SHA-256, so a swap shows (#782).
+    let held = match (file.size, file.sha256.as_deref()) {
+        (Some(size), Some(sha)) => format!("  ·  {size} bytes  ·  sha256 {sha}"),
+        _ => String::new(),
+    };
     let badge = if file.is_binary {
-        "Binary file - diff omitted".to_string()
+        format!("Binary file - diff omitted{held}")
     } else if file.too_large {
         format!(
-            "Large diff omitted (+{} -{})",
+            "Large diff omitted (+{} -{}){held}",
             file.additions, file.deletions
         )
     } else {
         format!("+{} -{}", file.additions, file.deletions)
+    };
+    // The mode is part of what an approval signs (#782): a symlink shows its target.
+    let badge = match file.mode.as_deref() {
+        Some("120000") => format!("symlink (mode 120000)  ·  {badge}"),
+        Some(mode) => format!("mode {mode}  ·  {badge}"),
+        None => badge,
     };
     let text = format!("{}  ·  {badge}", file.path);
     let clipped = painter.with_clip_rect(rect.shrink2(Vec2::new(22.0, 0.0)));

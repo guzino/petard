@@ -14,6 +14,9 @@ use similar::{
 use std::time::{Duration, Instant};
 
 pub const CONTEXT_LINES: usize = 3;
+/// A file this large used to be omitted whatever its change; tests keep it as the size
+/// past which a small change must still be shown (#782).
+#[cfg(test)]
 pub const MAX_FILE_BYTES: usize = 512 * 1024;
 pub const MAX_CHANGED_LINES: usize = 4000;
 const BINARY_SNIFF_BYTES: usize = 8 * 1024;
@@ -88,6 +91,18 @@ pub struct DiffFile {
     pub is_binary: bool,
     pub too_large: bool,
     pub hunks: Vec<DiffHunk>,
+    /// The git mode the change set gives this path when it is not a plain `100644` file
+    /// or differs from the base: `100755` (executable) or `120000` (a symlink, whose
+    /// content shown is its target). What the approval fingerprint covers is shown (#782).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mode: Option<String>,
+    /// For a file whose content is not shown line by line (binary, or over the changed-
+    /// line budget): the size and SHA-256 of the bytes the change set gives it (the new
+    /// side; the old side for a deletion), so a swap is visible (#782).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub size: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sha256: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -194,6 +209,62 @@ impl<'a> Line<'a> {
     fn display(&self) -> &'a str {
         self.raw.strip_suffix('\r').unwrap_or(self.raw)
     }
+
+    /// The line as the reviewer sees it: every byte difference between two lines is a
+    /// visible difference (#782). Tabs, a CR line end, other control characters, a BOM and
+    /// invisible or bidi format characters get a marker, and a last line without a newline
+    /// says so.
+    fn shown(&self) -> String {
+        let (body, cr) = match self.raw.strip_suffix('\r') {
+            Some(b) => (b, true),
+            None => (self.raw, false),
+        };
+        let mut out = visible(body);
+        if cr {
+            out.push('\u{240D}');
+        }
+        if !self.eol {
+            out.push_str(NO_EOL_MARK);
+        }
+        out
+    }
+}
+
+/// Marker appended to a file's last line when it has no trailing newline.
+pub const NO_EOL_MARK: &str = " \u{27E6}no newline at end of file\u{27E7}";
+
+/// `text` with every character that would not show, or could be confused with another,
+/// replaced by a visible marker. Injective: a literal marker character is itself escaped.
+pub fn visible(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for c in text.chars() {
+        match c {
+            '\t' => out.push('\u{21E5}'),
+            '\r' => out.push('\u{240D}'),
+            '\u{FEFF}' => out.push_str("\u{27E6}BOM\u{27E7}"),
+            c if needs_escape(c) => out.push_str(&format!("\u{27E6}U+{:04X}\u{27E7}", c as u32)),
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+fn needs_escape(c: char) -> bool {
+    let u = c as u32;
+    c.is_control()
+        // The markers themselves, so a literal one is never mistaken for a tab or CR.
+        || c == '\u{21E5}'
+        || c == '\u{240D}'
+        || c == '\u{27E6}'
+        || c == '\u{27E7}'
+        // Spaces other than U+0020, zero-width, bidi and other format characters.
+        || (c.is_whitespace() && c != ' ')
+        || matches!(u, 0x00AD | 0x034F | 0x061C | 0x115F | 0x1160 | 0x17B4 | 0x17B5 | 0x180E)
+        || (0x200B..=0x200F).contains(&u)
+        || (0x202A..=0x202E).contains(&u)
+        || (0x2060..=0x206F).contains(&u)
+        || (0xFFF0..=0xFFFB).contains(&u)
+        || (0xE0000..=0xE007F).contains(&u)
 }
 
 fn split_lines(s: &str) -> Vec<Line<'_>> {
@@ -251,6 +322,34 @@ fn change_kind(old: Option<&[u8]>, new: Option<&[u8]>) -> FileChangeKind {
 }
 
 /// Structured diff of one file. `None` side = absent (added / deleted). Returns `None` when equal.
+/// An entry for a path whose bytes are unchanged but whose git mode changed (#782).
+pub fn mode_change(path: &str, mode: &str) -> DiffFile {
+    DiffFile {
+        path: path.to_string(),
+        old_path: None,
+        change_kind: FileChangeKind::Modified,
+        language: language_for(path).into(),
+        additions: 0,
+        deletions: 0,
+        is_binary: false,
+        too_large: false,
+        hunks: Vec::new(),
+        mode: Some(mode.to_string()),
+        size: None,
+        sha256: None,
+    }
+}
+
+/// An entry for a changed path whose bytes and mode are what the base has: listed so
+/// every path the change set carries is on screen (#782).
+pub fn unchanged(path: &str, kind: FileChangeKind) -> DiffFile {
+    DiffFile {
+        mode: None,
+        change_kind: kind,
+        ..mode_change(path, "")
+    }
+}
+
 pub fn diff_file(path: &str, old: Option<&[u8]>, new: Option<&[u8]>) -> Option<DiffFile> {
     if old == new {
         return None;
@@ -271,6 +370,9 @@ pub fn diff_file(path: &str, old: Option<&[u8]>, new: Option<&[u8]>) -> Option<D
         is_binary: binary,
         too_large: false,
         hunks: Vec::new(),
+        mode: None,
+        size: None,
+        sha256: None,
     };
     if binary {
         return Some(file);
@@ -290,7 +392,9 @@ pub fn diff_file(path: &str, old: Option<&[u8]>, new: Option<&[u8]>) -> Option<D
     let (additions, deletions) = count_changes(&ops);
     file.additions = additions;
     file.deletions = deletions;
-    if biggest > MAX_FILE_BYTES || additions + deletions > MAX_CHANGED_LINES {
+    // Shown line by line whenever the changed lines fit the budget, whatever the file's
+    // size: a one-line change in a large file is never hidden (#782).
+    if additions + deletions > MAX_CHANGED_LINES {
         file.too_large = true;
         return Some(file);
     }
@@ -365,21 +469,21 @@ fn push_op_lines(op: &DiffOp, old: &[Line<'_>], new: &[Line<'_>], out: &mut Vec<
         kind: DiffLineKind::Ctx,
         old_line: Some(o as u32 + 1),
         new_line: Some(n as u32 + 1),
-        text: new[n].display().to_string(),
+        text: new[n].shown(),
         spans: Vec::new(),
     };
     let del = |o: usize| DiffLine {
         kind: DiffLineKind::Del,
         old_line: Some(o as u32 + 1),
         new_line: None,
-        text: old[o].display().to_string(),
+        text: old[o].shown(),
         spans: Vec::new(),
     };
     let add = |n: usize| DiffLine {
         kind: DiffLineKind::Add,
         old_line: None,
         new_line: Some(n as u32 + 1),
-        text: new[n].display().to_string(),
+        text: new[n].shown(),
         spans: Vec::new(),
     };
     match *op {
@@ -730,7 +834,7 @@ pub fn context_lines(old: Option<&[u8]>, new: &[u8], start: u32, end: u32) -> Ve
                 },
                 old_line,
                 new_line: Some(n as u32),
-                text: new_lines[n - 1].display().to_string(),
+                text: new_lines[n - 1].shown(),
                 spans: Vec::new(),
             }
         })
@@ -1007,9 +1111,43 @@ mod tests {
         assert!(f.too_large && f.hunks.is_empty());
         assert_eq!(f.additions, 5000);
 
+        // A large file with a small change is shown line by line (#782).
         let huge = "x".repeat(MAX_FILE_BYTES + 10);
         let f = diff_file("blob.txt", Some(b"x\n"), Some(huge.as_bytes())).unwrap();
-        assert!(f.too_large);
+        assert!(!f.too_large && f.hunks.len() == 1, "{}", f.too_large);
+    }
+
+    /// #782: every byte difference between two versions is a visible difference.
+    #[test]
+    fn invisible_byte_differences_are_shown() {
+        let shown = |old: &str, new: &str| -> (String, String) {
+            let f = diff_file("a.c", Some(old.as_bytes()), Some(new.as_bytes())).unwrap();
+            let line = |k| {
+                f.hunks[0]
+                    .lines
+                    .iter()
+                    .find(|l| l.kind == k)
+                    .map(|l| l.text.clone())
+                    .unwrap_or_default()
+            };
+            (line(DiffLineKind::Del), line(DiffLineKind::Add))
+        };
+        for (old, new) in [
+            ("int a;\n", "int a;\r\n"),
+            ("int a;\n", "int a;"),
+            ("int a;\n", "\u{FEFF}int a;\n"),
+            ("\tint a;\n", "    int a;\n"),
+            ("int a;\n", "int\u{00A0}a;\n"),
+            ("int a;\n", "int a;\u{200B}\n"),
+            ("x = \"\u{21E5}\";\n", "x = \"\t\";\n"),
+            ("x = 1;\n", "x = 1;\u{202E}\n"),
+        ] {
+            let (del, add) = shown(old, new);
+            assert_ne!(del, add, "{old:?} vs {new:?} look the same");
+        }
+        assert_eq!(visible("a\tb\r"), "a\u{21E5}b\u{240D}");
+        let (_, add) = shown("int a;\n", "int a;");
+        assert!(add.ends_with(NO_EOL_MARK), "{add}");
     }
 
     #[test]

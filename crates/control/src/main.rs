@@ -6,6 +6,7 @@
 // The MCP tool schema list is one large `json!` literal.
 #![recursion_limit = "256"]
 
+mod beneath;
 mod debug;
 #[cfg(test)]
 mod debug_tools_tests;
@@ -13,6 +14,7 @@ mod diff_engine;
 mod disasm;
 mod eval;
 mod events;
+mod git_base;
 mod host_routes;
 #[cfg(test)]
 mod human_routes_tests;
@@ -132,6 +134,8 @@ async fn main() -> Result<()> {
     // Human-only routes check the desktop app's signature against this key (#778). It is
     // not a secret, so the seal above leaves it in place.
     let human_key = std::env::var(human_sig::PUBKEY_ENV).ok();
+    // The review view tells signed approvals from unsigned ones with the same key (#782).
+    app.review.set_human_key(human_key.as_deref());
     let host_routes = Arc::new(
         host_routes::HostRoutes::new(app.session.interrupt_gate(), host_token)
             .with_human_key(human_key.as_deref()),
