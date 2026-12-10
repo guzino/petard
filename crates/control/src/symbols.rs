@@ -5972,6 +5972,82 @@ int other() { return s2.a + d2.v + t2.x + td2.x + m2.y; }
         }
     }
 
+    /// Needs g++. Pointer chains 63 stars long to anonymous classes nested 16 and 17 deep
+    /// are keyed on a 2 MB stack (#784): each hop took a call, so 16 levels of 63 hops
+    /// overflowed it. 16 deep is one class in two units, 17 deep is refused. Runs in a
+    /// child process, so an overflow fails this test rather than aborting the others.
+    #[test]
+    fn pointer_chains_to_nested_anonymous_classes_fit_a_small_stack() {
+        const NAME: &str = "pointer_chains_to_nested_anonymous_classes_fit_a_small_stack";
+        if std::env::var_os("PETARD_TEST_784_CHILD").is_none() {
+            let module = module_path!().split_once("::").map_or("", |(_, m)| m);
+            let out = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([&format!("{module}::{NAME}"), "--exact", "--nocapture"])
+                .env("PETARD_TEST_784_CHILD", "1")
+                .output()
+                .unwrap();
+            let said = format!(
+                "{}{}",
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr)
+            );
+            assert!(out.status.success(), "{:?}: {said}", out.status);
+            assert!(said.contains("1 passed"), "{said}");
+            return;
+        }
+        let stars = "*".repeat(63);
+        for (levels, merged) in [(16, true), (17, false)] {
+            let mut body = "int l0; int z;".to_string();
+            for i in 0..levels {
+                body = format!("int l{}; struct {{ {body} }} {stars}m{i};", i + 1);
+            }
+            let d = format!("struct S {{ {body} }};\n");
+            let dir = crate::review::test_support::scratch(&format!("784-chains-{levels}"));
+            fs::write(
+                dir.join("u1.cpp"),
+                format!(
+                    "{d}S *s1;\nint other();\nint main() {{ return other() + (int)sizeof(S); }}\n"
+                ),
+            )
+            .unwrap();
+            fs::write(
+                dir.join("u2.cpp"),
+                format!("{d}S *s2;\nint other() {{ return (int)sizeof(S); }}\n"),
+            )
+            .unwrap();
+            for (flags, file) in [
+                ("-gdwarf-5", "u1"),
+                ("-gdwarf-4 -fdebug-types-section", "u2"),
+            ] {
+                let mut args = vec!["-std=c++17", "-O0", "-g", "-c"];
+                args.extend(flags.split(' '));
+                let src = format!("{file}.cpp");
+                let obj = format!("{file}.o");
+                args.extend([src.as_str(), "-o", obj.as_str()]);
+                compile(&dir, "g++", &args);
+            }
+            compile(&dir, "g++", &["u1.o", "u2.o", "-o", "m"]);
+            let path = dir.join("m").to_str().unwrap().to_string();
+            let got = std::thread::Builder::new()
+                .stack_size(2 << 20)
+                .spawn(move || {
+                    type_layout(&path, "S", 0)
+                        .map(|(_, n, m)| (n, m.len()))
+                        .map_err(|e| e.to_string())
+                })
+                .unwrap()
+                .join()
+                .unwrap();
+            match merged {
+                true => assert_eq!(got, Ok((Some(16), 2)), "{levels} levels"),
+                false => {
+                    let e = got.expect_err("17 levels");
+                    assert!(e.contains("cannot be selected by name"), "{e}");
+                }
+            }
+        }
+    }
+
     /// Definitions of one shape are one class only when no two of their template value
     /// parameters disagree (#769): one that lists none bridges a `true` and a `false`,
     /// but merges with neither, in whatever order they are found.
@@ -9091,144 +9167,245 @@ fn shape_type_key<'a>(
     level: usize,
     hops: usize,
 ) -> String {
-    if hops > MAX_TYPE_HOPS {
-        return distinct_key();
-    }
-    if let Some((tu, to)) = signature_target(dwarf, unit, offset) {
-        return shape_type_key(dwarf, &tu, to, index, memo, level, hops + 1);
-    }
-    let Ok(die) = unit.entry(offset) else {
-        return distinct_key();
-    };
-    // The key of the type an attribute of `of` names.
-    let follow = |v: Option<gimli::AttributeValue<Reader<'a>>>| match v {
-        Some(v) => match resolve_ref(dwarf, unit, v) {
-            Some((None, o)) => shape_type_key(dwarf, unit, o, index, memo, level, hops + 1),
-            Some((Some(other), o)) => {
-                shape_type_key(dwarf, &other, o, index, memo, level, hops + 1)
+    // Typedef, qualifier, pointer, array and function type chains are walked with a
+    // stack of steps, not one call per hop (#784): the only recursion left is one
+    // anonymous class level ([`class_shape_at`]), so the stack a key takes is bounded by
+    // [`MAX_ANONYMOUS_LEVELS`], not by levels times [`MAX_TYPE_HOPS`]. Steps run in the
+    // order the calls did, so every key (and every [`distinct_key`]) is the same.
+    let mut steps = vec![KeyStep::Key(KeyUnit::Given(unit), offset, hops)];
+    let mut keys: Vec<String> = Vec::new();
+    while let Some(step) = steps.pop() {
+        let (unit, offset, hops) = match step {
+            KeyStep::Key(unit, offset, hops) => (unit, offset, hops),
+            KeyStep::Done(key) => {
+                keys.push(key.unwrap_or_else(distinct_key));
+                continue;
             }
-            None => distinct_key(),
-        },
-        None => "void".to_string(),
-    };
-    let inner = || follow(die.attr_value(gimli::DW_AT_type));
-    // The scoped name of this DIE, from the file's index when it has one.
-    let scoped = || {
-        let held = index
-            .filter(|i| i.complete)
-            .and_then(|i| i.scoped_at(in_types(unit), unit.header.offset().0, offset));
-        let name = held.or_else(|| qualified_name(dwarf, unit, offset))?;
-        let name = name.trim_start_matches("::");
-        (!name.is_empty()).then(|| canonical_type_name(name))
-    };
-    match die.tag() {
-        gimli::DW_TAG_typedef => {
-            let peeled = inner();
-            let anonymous = ["<anon>", "union <anon>", "enum <anon>"]
-                .iter()
-                .any(|a| peeled.starts_with(a));
-            match anonymous {
-                true => scoped().unwrap_or(peeled),
-                false => peeled,
+            KeyStep::Wrap(wrap) => {
+                let inner = keys.pop().unwrap_or_else(distinct_key);
+                let key = match wrap {
+                    KeyWrap::Typedef(unit, offset) => {
+                        let anonymous = ["<anon>", "union <anon>", "enum <anon>"]
+                            .iter()
+                            .any(|a| inner.starts_with(a));
+                        match anonymous {
+                            true => scoped_type_key(dwarf, &unit, offset, index).unwrap_or(inner),
+                            false => inner,
+                        }
+                    }
+                    KeyWrap::Prefix(prefix) => format!("{prefix}{inner}"),
+                    KeyWrap::Suffix(suffix) => format!("{inner}{suffix}"),
+                    KeyWrap::Member => {
+                        let class = keys.pop().unwrap_or_else(distinct_key);
+                        format!("{inner} {class}::*")
+                    }
+                    KeyWrap::Function(n) => {
+                        let params = keys.split_off(keys.len().saturating_sub(n));
+                        format!("{inner} ({})", params.join(", "))
+                    }
+                };
+                keys.push(key);
+                continue;
             }
+        };
+        if hops > MAX_TYPE_HOPS {
+            keys.push(distinct_key());
+            continue;
         }
-        gimli::DW_TAG_const_type
-        | gimli::DW_TAG_volatile_type
-        | gimli::DW_TAG_restrict_type
-        | gimli::DW_TAG_shared_type
-        | gimli::DW_TAG_immutable_type => inner(),
-        gimli::DW_TAG_atomic_type => format!("_Atomic {}", inner()),
-        gimli::DW_TAG_pointer_type => format!("{} *", inner()),
-        gimli::DW_TAG_reference_type => format!("{} &", inner()),
-        gimli::DW_TAG_rvalue_reference_type => format!("{} &&", inner()),
-        gimli::DW_TAG_ptr_to_member_type => {
-            let class = match die.attr_value(gimli::DW_AT_containing_type) {
-                Some(v) => follow(Some(v)),
-                None => distinct_key(),
-            };
-            format!("{} {class}::*", inner())
+        if let Some((tu, to)) = signature_target(dwarf, &unit, offset) {
+            steps.push(KeyStep::Key(
+                KeyUnit::Reached(std::rc::Rc::new(tu)),
+                to,
+                hops + 1,
+            ));
+            continue;
         }
-        gimli::DW_TAG_array_type => {
-            let bounds: String = array_counts(unit, offset)
-                .iter()
-                .map(|c| format!("[{}]", c.map(|c| c.to_string()).unwrap_or_default()))
-                .collect();
-            format!("{}{bounds}", inner())
-        }
-        gimli::DW_TAG_subroutine_type => {
-            let mut params = Vec::new();
-            if let Ok(mut tree) = unit.entries_tree(Some(offset)) {
-                if let Ok(root) = tree.root() {
-                    let mut kids = root.children();
-                    while let Ok(Some(k)) = kids.next() {
-                        let p = k.entry();
-                        match p.tag() {
-                            gimli::DW_TAG_formal_parameter => {
-                                params.push(match p.attr_value(gimli::DW_AT_type) {
-                                    Some(v) => follow(Some(v)),
-                                    None => distinct_key(),
-                                })
+        let Ok(die) = unit.entry(offset) else {
+            keys.push(distinct_key());
+            continue;
+        };
+        // The step working out the key of the type an attribute of `die` names.
+        let follow = |v: Option<gimli::AttributeValue<Reader<'a>>>| match v {
+            Some(v) => match resolve_ref(dwarf, &unit, v) {
+                Some((None, o)) => KeyStep::Key(unit.clone(), o, hops + 1),
+                Some((Some(other), o)) => {
+                    KeyStep::Key(KeyUnit::Reached(std::rc::Rc::new(other)), o, hops + 1)
+                }
+                None => KeyStep::Done(None),
+            },
+            None => KeyStep::Done(Some("void".to_string())),
+        };
+        // `die`'s key built by `wrap` from the keys of `firsts`, in order, then of the
+        // type it is built from.
+        let mut wrapped = |wrap, firsts: Vec<_>| {
+            let inner = follow(die.attr_value(gimli::DW_AT_type));
+            steps.push(KeyStep::Wrap(wrap));
+            steps.push(inner);
+            steps.extend(firsts.into_iter().rev());
+        };
+        match die.tag() {
+            gimli::DW_TAG_typedef => wrapped(KeyWrap::Typedef(unit.clone(), offset), vec![]),
+            gimli::DW_TAG_const_type
+            | gimli::DW_TAG_volatile_type
+            | gimli::DW_TAG_restrict_type
+            | gimli::DW_TAG_shared_type
+            | gimli::DW_TAG_immutable_type => steps.push(follow(die.attr_value(gimli::DW_AT_type))),
+            gimli::DW_TAG_atomic_type => wrapped(KeyWrap::Prefix("_Atomic "), vec![]),
+            gimli::DW_TAG_pointer_type => wrapped(KeyWrap::Suffix(" *".into()), vec![]),
+            gimli::DW_TAG_reference_type => wrapped(KeyWrap::Suffix(" &".into()), vec![]),
+            gimli::DW_TAG_rvalue_reference_type => wrapped(KeyWrap::Suffix(" &&".into()), vec![]),
+            gimli::DW_TAG_ptr_to_member_type => {
+                let class = match die.attr_value(gimli::DW_AT_containing_type) {
+                    Some(v) => follow(Some(v)),
+                    None => KeyStep::Done(None),
+                };
+                wrapped(KeyWrap::Member, vec![class])
+            }
+            gimli::DW_TAG_array_type => {
+                let bounds: String = array_counts(&unit, offset)
+                    .iter()
+                    .map(|c| format!("[{}]", c.map(|c| c.to_string()).unwrap_or_default()))
+                    .collect();
+                wrapped(KeyWrap::Suffix(bounds), vec![])
+            }
+            gimli::DW_TAG_subroutine_type => {
+                let mut params = Vec::new();
+                if let Ok(mut tree) = unit.entries_tree(Some(offset)) {
+                    if let Ok(root) = tree.root() {
+                        let mut kids = root.children();
+                        while let Ok(Some(k)) = kids.next() {
+                            let p = k.entry();
+                            match p.tag() {
+                                gimli::DW_TAG_formal_parameter => {
+                                    params.push(match p.attr_value(gimli::DW_AT_type) {
+                                        Some(v) => follow(Some(v)),
+                                        None => KeyStep::Done(None),
+                                    })
+                                }
+                                gimli::DW_TAG_unspecified_parameters => {
+                                    params.push(KeyStep::Done(Some("...".into())))
+                                }
+                                _ => {}
                             }
-                            gimli::DW_TAG_unspecified_parameters => params.push("...".into()),
-                            _ => {}
                         }
                     }
                 }
+                wrapped(KeyWrap::Function(params.len()), params)
             }
-            format!("{} ({})", inner(), params.join(", "))
-        }
-        gimli::DW_TAG_structure_type | gimli::DW_TAG_class_type | gimli::DW_TAG_union_type => {
-            let union = match die.tag() {
-                gimli::DW_TAG_union_type => "union ",
-                _ => "",
-            };
-            let named = match die.attr_value(gimli::DW_AT_name) {
-                Some(_) => scoped(),
-                None => None,
-            };
-            if let Some(name) = named {
-                return format!("{union}{name}");
-            }
-            // An anonymous one by what it holds, one level down.
-            if level >= MAX_ANONYMOUS_LEVELS {
-                return format!("{union}<anon>{}", distinct_key());
-            }
-            // Its shape depends on nothing but the DIE and `level` (its members start
-            // their own hops afresh), so it is worked out once per lookup (#769).
-            let at = (in_types(unit), unit.header.offset().0, offset.0, level);
-            let held = memo.0.borrow().get(&at).cloned();
-            let hashed = match held {
-                Some(hashed) => hashed,
-                None => {
-                    #[cfg(test)]
-                    ANONYMOUS_SHAPES.with(|n| n.set(n.get() + 1));
-                    let shape = class_shape_at(dwarf, unit, &die, index, memo, level + 1);
-                    // One holding a distinct key is never equal to another: kept as such,
-                    // not as a hash that a later use would share.
-                    let unread = shape
-                        .as_ref()
-                        .is_some_and(|(_, kids)| kids.iter().any(|k| k.5.contains('\u{1}')));
-                    use std::hash::{Hash, Hasher};
-                    let mut h = std::collections::hash_map::DefaultHasher::new();
-                    shape.hash(&mut h);
-                    let hashed = (!unread).then(|| format!("#{:016x}", h.finish()));
-                    memo.0.borrow_mut().insert(at, hashed.clone());
-                    hashed
+            gimli::DW_TAG_structure_type | gimli::DW_TAG_class_type | gimli::DW_TAG_union_type => {
+                let union = match die.tag() {
+                    gimli::DW_TAG_union_type => "union ",
+                    _ => "",
+                };
+                let named = match die.attr_value(gimli::DW_AT_name) {
+                    Some(_) => scoped_type_key(dwarf, &unit, offset, index),
+                    None => None,
+                };
+                if let Some(name) = named {
+                    keys.push(format!("{union}{name}"));
+                    continue;
                 }
-            };
-            match hashed {
-                Some(hash) => format!("{union}<anon>{hash}"),
-                None => format!("{union}<anon>{}", distinct_key()),
+                // An anonymous one by what it holds, one level down.
+                if level >= MAX_ANONYMOUS_LEVELS {
+                    keys.push(format!("{union}<anon>{}", distinct_key()));
+                    continue;
+                }
+                // Its shape depends on nothing but the DIE and `level` (its members start
+                // their own hops afresh), so it is worked out once per lookup (#769).
+                let at = (in_types(&unit), unit.header.offset().0, offset.0, level);
+                let held = memo.0.borrow().get(&at).cloned();
+                let hashed = match held {
+                    Some(hashed) => hashed,
+                    None => {
+                        #[cfg(test)]
+                        ANONYMOUS_SHAPES.with(|n| n.set(n.get() + 1));
+                        let shape = class_shape_at(dwarf, &unit, &die, index, memo, level + 1);
+                        // One holding a distinct key is never equal to another: kept as
+                        // such, not as a hash that a later use would share.
+                        let unread = shape
+                            .as_ref()
+                            .is_some_and(|(_, kids)| kids.iter().any(|k| k.5.contains('\u{1}')));
+                        use std::hash::{Hash, Hasher};
+                        let mut h = std::collections::hash_map::DefaultHasher::new();
+                        shape.hash(&mut h);
+                        let hashed = (!unread).then(|| format!("#{:016x}", h.finish()));
+                        memo.0.borrow_mut().insert(at, hashed.clone());
+                        hashed
+                    }
+                };
+                keys.push(match hashed {
+                    Some(hash) => format!("{union}<anon>{hash}"),
+                    None => format!("{union}<anon>{}", distinct_key()),
+                });
             }
+            gimli::DW_TAG_enumeration_type => keys.push(format!(
+                "enum {}",
+                scoped_type_key(dwarf, &unit, offset, index).unwrap_or_else(|| "<anon>".into())
+            )),
+            _ => keys.push(match die_name(dwarf, &unit, &die) {
+                Some(name) => canonical_type_name(&name),
+                None => distinct_key(),
+            }),
         }
-        gimli::DW_TAG_enumeration_type => {
-            format!("enum {}", scoped().unwrap_or_else(|| "<anon>".into()))
-        }
-        _ => match die_name(dwarf, unit, &die) {
-            Some(name) => canonical_type_name(&name),
-            None => distinct_key(),
-        },
     }
+    keys.pop().unwrap_or_else(distinct_key)
+}
+
+/// A unit [`shape_type_key`] walks: the one it was asked in, or one a reference reached.
+#[derive(Clone)]
+enum KeyUnit<'u, 'a> {
+    Given(&'u gimli::Unit<Reader<'a>>),
+    Reached(std::rc::Rc<gimli::Unit<Reader<'a>>>),
+}
+
+impl<'a> std::ops::Deref for KeyUnit<'_, 'a> {
+    type Target = gimli::Unit<Reader<'a>>;
+
+    fn deref(&self) -> &Self::Target {
+        match self {
+            KeyUnit::Given(unit) => unit,
+            KeyUnit::Reached(unit) => unit,
+        }
+    }
+}
+
+/// One step of [`shape_type_key`]'s walk.
+enum KeyStep<'u, 'a> {
+    /// The key of the type at a DIE, so many hops in.
+    Key(KeyUnit<'u, 'a>, gimli::UnitOffset, usize),
+    /// A key already known (`None`: a [`distinct_key`], made when the step is reached).
+    Done(Option<String>),
+    /// A key built from the keys last worked out.
+    Wrap(KeyWrap<'u, 'a>),
+}
+
+/// How [`shape_type_key`] builds a key from the key of the type it is built from (the
+/// last worked out) and, for some, the keys worked out before it.
+enum KeyWrap<'u, 'a> {
+    /// A typedef at a DIE: its scoped name when it names an anonymous type.
+    Typedef(KeyUnit<'u, 'a>, gimli::UnitOffset),
+    Prefix(&'static str),
+    Suffix(String),
+    /// A pointer to member, after the key of its class.
+    Member,
+    /// A function type, after the keys of its so many parameters.
+    Function(usize),
+}
+
+/// The scoped name of the type at `offset` as [`shape_type_key`] keys it, from the file's
+/// index when it has one.
+fn scoped_type_key<'a>(
+    dwarf: &gimli::Dwarf<Reader<'a>>,
+    unit: &gimli::Unit<Reader<'a>>,
+    offset: gimli::UnitOffset,
+    index: Option<&TypeNameIndex>,
+) -> Option<String> {
+    let held = index
+        .filter(|i| i.complete)
+        .and_then(|i| i.scoped_at(in_types(unit), unit.header.offset().0, offset));
+    let name = held.or_else(|| qualified_name(dwarf, unit, offset))?;
+    let name = name.trim_start_matches("::");
+    (!name.is_empty()).then(|| canonical_type_name(name))
 }
 
 /// The element counts of the array type at `offset`, outermost first (`int m[2][3]`:
