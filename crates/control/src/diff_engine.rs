@@ -14,6 +14,9 @@ use similar::{
 use std::time::{Duration, Instant};
 
 pub const CONTEXT_LINES: usize = 3;
+/// A file this large used to be omitted whatever its change; tests keep it as the size
+/// past which a small change must still be shown (#782).
+#[cfg(test)]
 pub const MAX_FILE_BYTES: usize = 512 * 1024;
 pub const MAX_CHANGED_LINES: usize = 4000;
 const BINARY_SNIFF_BYTES: usize = 8 * 1024;
