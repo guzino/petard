@@ -293,3 +293,239 @@ async fn heap_tools_refuse_a_static_binary() {
     }
     tool(&state, "stop", json!({})).await;
 }
+
+/// #836 fixture, one mode per run (`argv[1]`). Every mode first records `arena_truth`,
+/// the main arena: a 0x500 chunk freed into the unsorted bin has `fd` =
+/// `bin_at(main_arena, 1)`, 96 bytes in; the chunk is then taken back.
+/// - `shift`: ten 0x80 chunks freed (seven to the tcache, three to the fastbin) and a
+///   0x510 chunk sorted into a largebin.
+/// - `many`: 71 chunks of distinct sizes freed into 71 small and large bins (run with
+///   no tcache), then sorted.
+/// - `mmap`: three mmapped chunks (one merged mapping) and a memalign'ed one.
+/// - `tls`: 16 KiB of executable TLS and an executable `__thread` pointer to a zeroed
+///   0x290-byte object, in the main thread and in `worker` (its own arena), each with a
+///   chunk freed to its tcache.
+/// - `big`: 150000 chunks of 0x3f0 bytes (a heap of ~150 MB).
+const HEAP_836_FIXTURE: &str = r#"#include <pthread.h>
+#include <stdlib.h>
+#include <string.h>
+#include <unistd.h>
+
+__thread char bigtls[16384];
+__thread void *tls_obj;
+unsigned long arena_truth;
+void *fast[10];
+void *big;
+void *many[71];
+void *m1, *m2, *m3, *mpm;
+void *mainfreed, *workfreed, *worktls;
+void *last;
+pthread_barrier_t ready, done;
+
+__attribute__((noinline)) void checkpoint(void) { __asm__ volatile(""); }
+
+static void truth(void) {
+    void *p = malloc(0x4f8);
+    void *g = malloc(0x18);
+    free(p);
+    arena_truth = *(unsigned long *)p - 96;
+    p = malloc(0x4f8);
+    (void)g;
+}
+
+static void *worker(void *x) {
+    bigtls[0] = 2;
+    tls_obj = calloc(1, 0x288);
+    worktls = tls_obj;
+    workfreed = malloc(0x58);
+    free(workfreed);
+    pthread_barrier_wait(&ready);
+    pthread_barrier_wait(&done);
+    return x;
+}
+
+int main(int argc, char **argv) {
+    const char *m = argc > 1 ? argv[1] : "";
+    pthread_t w;
+    truth();
+    if (!strcmp(m, "shift")) {
+        for (int i = 0; i < 10; i++) fast[i] = malloc(0x78);
+        big = malloc(0x500);
+        malloc(0x18);
+        free(big);
+        malloc(0x600); /* sorts big into a largebin (before the fastbins fill: a large
+                          request would consolidate them) */
+        for (int i = 0; i < 10; i++) free(fast[i]);
+    } else if (!strcmp(m, "many")) {
+        for (int k = 0; k < 71; k++) {
+            size_t size = k < 55 ? 0x90 + 0x10 * k : 0x400 + 0x40 * (k - 55);
+            many[k] = malloc(size - 8);
+            malloc(0x18);
+        }
+        for (int k = 0; k < 71; k++) free(many[k]);
+        malloc(0x10000);
+    } else if (!strcmp(m, "mmap")) {
+        m1 = malloc(0x30000);
+        m2 = malloc(0x30000);
+        m3 = malloc(0x49000);
+        posix_memalign(&mpm, 65536, 300000);
+    } else if (!strcmp(m, "tls")) {
+        bigtls[0] = 1;
+        tls_obj = calloc(1, 0x288);
+        pthread_barrier_init(&ready, 0, 2);
+        pthread_barrier_init(&done, 0, 2);
+        pthread_create(&w, 0, worker, 0);
+        pthread_barrier_wait(&ready);
+        mainfreed = malloc(0x38);
+        free(mainfreed);
+    } else if (!strcmp(m, "big")) {
+        for (int i = 0; i < 150000; i++) last = malloc(0x3e8);
+    }
+    checkpoint();
+    if (!strcmp(m, "tls")) {
+        pthread_barrier_wait(&done);
+        pthread_join(w, 0);
+    }
+    _exit(0);
+}
+"#;
+
+/// Launch the #836 fixture in `mode` (with `env`) and stop at `checkpoint`: its pid.
+async fn at_836(state: &Arc<Mutex<AppState>>, mode: &str, env: Value) -> i64 {
+    let launched = tool(
+        state,
+        "launch",
+        json!({ "binary": "heap836", "args": [mode], "env": env }),
+    )
+    .await;
+    tool(state, "set_breakpoint", json!({ "addr": "checkpoint" })).await;
+    let stop = cont(state).await;
+    assert_eq!(stop["stop_reason"]["kind"], "breakpoint", "{mode}: {stop}");
+    launched["pid"].as_i64().unwrap()
+}
+
+// #836: with three 0x80 fastbin chunks and a largebin chunk, the malloc_state read 0x20
+// bytes early passes the bin checks; the scan must still take the real main arena, so
+// bins are named right and arenas counted right.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn heap_main_arena_scan_is_not_fooled_by_a_shifted_copy() {
+    let _serial = crate::tracer::TEST_SERIAL.lock().await;
+    let (state, _root) = pthread_state("debug-heap-836-shift", "heap836", HEAP_836_FIXTURE).await;
+    let pid = at_836(&state, "shift", json!({})).await;
+    let truth = ptr_at(&state, pid, "arena_truth", 0).await;
+    let bins = tool(&state, "heap_bins", json!({})).await;
+    assert_eq!(bins["main_arena"], hex(truth), "{bins}");
+    assert_eq!(bins["arenas"].as_array().map(Vec::len), Some(1), "{bins}");
+    let f9 = chunk(&state, ptr_at(&state, pid, "fast", 9).await).await;
+    assert_eq!(f9["bin"], "fastbin[0x80]", "{f9}");
+    let b = chunk(&state, ptr_at(&state, pid, "big", 0).await).await;
+    assert_eq!(b["state"], "freed", "{b}");
+    assert!(text(&b["bin"]).starts_with("largebin["), "{b}");
+    tool(&state, "stop", json!({})).await;
+}
+
+// #836: 71 of the 127 bins in use (no tcache) is no reason to reject main_arena.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn heap_main_arena_found_with_most_bins_in_use() {
+    let _serial = crate::tracer::TEST_SERIAL.lock().await;
+    let (state, _root) = pthread_state("debug-heap-836-many", "heap836", HEAP_836_FIXTURE).await;
+    let env = json!({ "GLIBC_TUNABLES": "glibc.malloc.tcache_count=0" });
+    let pid = at_836(&state, "many", env).await;
+    let truth = ptr_at(&state, pid, "arena_truth", 0).await;
+    let bins = tool(&state, "heap_bins", json!({})).await;
+    assert_eq!(bins["main_arena"], hex(truth), "{bins}");
+    let arena = &bins["arenas"][0];
+    let used = arena["smallbins"].as_array().map_or(0, Vec::len)
+        + arena["largebins"].as_array().map_or(0, Vec::len);
+    assert!(used >= 64, "{used} bins in use: {arena}");
+    let first = chunk(&state, ptr_at(&state, pid, "many", 0).await).await;
+    assert_eq!(first["bin"], "smallbin[0x90]", "{first}");
+    tool(&state, "stop", json!({})).await;
+}
+
+// #836: adjacent mmapped chunks merge into one mapping: each address is placed by its
+// own chunk's header, a memalign'ed one by the header memalign wrote.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn heap_chunk_places_mmapped_chunks_in_a_merged_mapping() {
+    let _serial = crate::tracer::TEST_SERIAL.lock().await;
+    let (state, _root) = pthread_state("debug-heap-836-mmap", "heap836", HEAP_836_FIXTURE).await;
+    let pid = at_836(&state, "mmap", json!({})).await;
+    for name in ["m1", "m2", "m3", "mpm"] {
+        let p = ptr_at(&state, pid, name, 0).await;
+        let sf = u64::from_le_bytes(
+            raw_target_bytes(pid, p - 8, 8)
+                .expect("size field")
+                .try_into()
+                .unwrap(),
+        );
+        assert_eq!(sf & 2, 2, "{name} is mmapped");
+        for addr in [p, p + 0x40, p + 0x2_0000] {
+            let c = chunk(&state, addr).await;
+            assert_eq!(c["state"], "mmapped", "{name} +0x{:x}: {c}", addr - p);
+            assert_eq!(c["chunk"], hex(p - 16), "{name} +0x{:x}: {c}", addr - p);
+            assert_eq!(c["size"], hex(sf & !7), "{name} +0x{:x}: {c}", addr - p);
+        }
+    }
+    tool(&state, "stop", json!({})).await;
+}
+
+// #836: with 16 KiB of executable TLS and an executable `__thread` pointer to a zeroed
+// 0x290-byte object, each thread's tcache is still libc's.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn heap_tcache_is_found_past_executable_tls() {
+    let _serial = crate::tracer::TEST_SERIAL.lock().await;
+    let (state, _root) = pthread_state("debug-heap-836-tls", "heap836", HEAP_836_FIXTURE).await;
+    let pid = at_836(&state, "tls", json!({})).await;
+    let bins = tool(&state, "heap_bins", json!({})).await;
+    let rows = bins["tcache"].as_array().cloned().unwrap_or_default();
+    assert_eq!(rows.len(), 2, "{bins}");
+    let worktls = ptr_at(&state, pid, "worktls", 0).await;
+    for row in &rows {
+        assert!(!row["tcache"].is_null(), "{row}");
+        assert_ne!(row["tcache"], hex(worktls - 16), "{row}");
+    }
+    let main = chunk(&state, ptr_at(&state, pid, "mainfreed", 0).await).await;
+    assert_eq!(
+        (main["bin"].clone(), main["thread"].as_i64()),
+        (json!("tcache[0x40]"), Some(pid)),
+        "{main}"
+    );
+    let work = chunk(&state, ptr_at(&state, pid, "workfreed", 0).await).await;
+    assert_eq!(work["bin"], "tcache[0x60]", "{work}");
+    assert!(work["thread"].as_i64().is_some_and(|t| t != pid), "{work}");
+    tool(&state, "stop", json!({})).await;
+}
+
+/// This process's peak resident set (`VmHWM`), in KiB.
+fn peak_rss_kib() -> u64 {
+    std::fs::read_to_string("/proc/self/status")
+        .ok()
+        .and_then(|s| {
+            s.lines()
+                .find_map(|l| l.strip_prefix("VmHWM:"))
+                .and_then(|v| v.trim().trim_end_matches("kB").trim().parse().ok())
+        })
+        .unwrap_or(0)
+}
+
+// #836: a heap_chunk at the end of a ~150 MB heap walks every chunk; the control
+// process's memory stays bounded (it cached every page read before).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn heap_chunk_on_a_large_heap_keeps_memory_bounded() {
+    let _serial = crate::tracer::TEST_SERIAL.lock().await;
+    let (state, _root) = pthread_state("debug-heap-836-big", "heap836", HEAP_836_FIXTURE).await;
+    let pid = at_836(&state, "big", json!({})).await;
+    let last = ptr_at(&state, pid, "last", 0).await;
+    // Reset the peak to the current RSS, then measure the call alone.
+    std::fs::write("/proc/self/clear_refs", "5").expect("reset VmHWM");
+    let before = peak_rss_kib();
+    let c = chunk(&state, last).await;
+    let grew = peak_rss_kib().saturating_sub(before);
+    assert_eq!(c["state"], "in_use", "{c}");
+    assert_eq!(c["chunk"], hex(last - 16), "{c}");
+    assert!(
+        grew < 48 * 1024,
+        "peak RSS grew {grew} KiB for one heap_chunk"
+    );
+    tool(&state, "stop", json!({})).await;
+}

@@ -12,12 +12,17 @@
 //! allocated is refused with the reason, never decoded by guess.
 //!
 //! - `main_arena` comes from libc's symbols when they are loaded (`libc6-dbg`), else from
-//!   a scan of libc's writable data for the one `malloc_state` whose `top` lies in
-//!   `[heap]`, whose arena list closes, and whose empty bins point at themselves.
+//!   a scan of libc's writable data (`scan_main_arena`): every 8-byte offset is checked,
+//!   and a candidate must have a `top` chunk that runs to the end of `[heap]` (brk), an
+//!   arena list that comes back to it, a `system_mem` that fits the heap, and bins
+//!   that are each empty (pointing at themselves) or link two aligned chunks. Two
+//!   survivors are refused as ambiguous rather than guessed between.
 //!   Other arenas follow `next`; their heaps are the 64 MiB-aligned `heap_info` blocks.
-//! - A thread's tcache is its `tcache` TLS variable: the word of its static TLS (below
+//! - A thread's tcache is its `tcache` TLS variable: a word of its static TLS (below
 //!   `fs_base`) that points at a `tcache_perthread_struct` chunk (0x290 bytes) of a
-//!   heap. Its arena is the word there that names a known arena (`thread_arena`).
+//!   heap whose every non-empty entry is a chunk of that bin's size. Of several, the
+//!   first chunk of a heap wins (where glibc allocates it), then the one nearest the
+//!   thread's `thread_arena` word (both are libc's TLS).
 //! - Chunks are found by walking a heap from its first chunk by size, every size checked
 //!   (alignment, minimum, inside the heap): the first bad header ends the walk as
 //!   `corrupt`, with the last good chunk before it (an overflow's usual source).
@@ -55,14 +60,28 @@ const MAX_WALK: usize = 2_000_000;
 const MAX_LIST: usize = 100_000;
 /// Arenas followed through `next` at most.
 const MAX_ARENAS: usize = 256;
-/// Bytes of a thread's static TLS (below `fs_base`) searched for `tcache`.
-const TLS_SCAN: u64 = 0x2000;
+/// Bytes of a thread's static TLS (below `fs_base`) searched for `tcache`: room for an
+/// executable and libraries with large `__thread` blocks before libc's.
+const TLS_SCAN: u64 = 0x10000;
+/// Pages the target memory cache holds (`Mem`): 1 MiB however large the heap.
+const CACHE_PAGES: usize = 256;
+/// Pages searched below an address for its mmapped chunk's header (1 GiB).
+const MMAP_SCAN_PAGES: u64 = 1 << 18;
+/// Bytes past an mmapped chunk's mapping start searched for a `memalign`ed chunk.
+const MEMALIGN_GAP: u64 = 1 << 20;
 
 /// Target memory, read through a page cache (a heap walk reads one word per chunk).
+/// The cache is direct-mapped, `CACHE_PAGES` pages, so a walk over a heap of any size
+/// holds 1 MiB at most; a read copies out of the cached page, never the page itself.
 pub(super) struct Mem<'a> {
     read: &'a dyn Fn(u64, &mut [u8]) -> bool,
-    pages: RefCell<HashMap<u64, Option<Vec<u8>>>>,
+    /// Slot `(page / PAGE) % CACHE_PAGES`: the page held, and its bytes (None when it
+    /// could not be read).
+    slots: RefCell<Vec<Option<CachedPage>>>,
 }
+
+/// A cached page: its address and its bytes (None when unreadable).
+type CachedPage = (u64, Option<Box<[u8]>>);
 
 const PAGE: u64 = 0x1000;
 
@@ -70,19 +89,31 @@ impl<'a> Mem<'a> {
     pub(super) fn new(read: &'a dyn Fn(u64, &mut [u8]) -> bool) -> Self {
         Self {
             read,
-            pages: RefCell::new(HashMap::new()),
+            slots: RefCell::new(vec![None; CACHE_PAGES]),
         }
     }
 
-    fn byte_page(&self, page: u64) -> Option<Vec<u8>> {
-        let mut pages = self.pages.borrow_mut();
-        pages
-            .entry(page)
-            .or_insert_with(|| {
-                let mut buf = vec![0u8; PAGE as usize];
-                (self.read)(page, &mut buf).then_some(buf)
-            })
-            .clone()
+    /// Copy `out.len()` bytes at `off` of `page` (all within it) out of the cache.
+    fn copy_from_page(&self, page: u64, off: usize, out: &mut [u8]) -> Option<()> {
+        let mut slots = self.slots.borrow_mut();
+        let slot = &mut slots[((page / PAGE) as usize) % CACHE_PAGES];
+        if !matches!(slot, Some((p, _)) if *p == page) {
+            let mut buf = match slot.take() {
+                Some((_, Some(b))) => b,
+                _ => vec![0u8; PAGE as usize].into_boxed_slice(),
+            };
+            let ok = (self.read)(page, &mut buf);
+            *slot = Some((page, ok.then_some(buf)));
+        }
+        let buf = slot.as_ref()?.1.as_ref()?;
+        out.copy_from_slice(&buf[off..off + out.len()]);
+        Some(())
+    }
+
+    /// Pages held now (at most `CACHE_PAGES`).
+    #[cfg(test)]
+    fn cached_pages(&self) -> usize {
+        self.slots.borrow().iter().filter(|s| s.is_some()).count()
     }
 
     fn bytes(&self, addr: u64, out: &mut [u8]) -> Option<()> {
@@ -91,9 +122,8 @@ impl<'a> Mem<'a> {
             let a = addr.checked_add(done as u64)?;
             let page = a & !(PAGE - 1);
             let off = (a - page) as usize;
-            let buf = self.byte_page(page)?;
             let n = (PAGE as usize - off).min(out.len() - done);
-            out[done..done + n].copy_from_slice(&buf[off..off + n]);
+            self.copy_from_page(page, off, &mut out[done..done + n])?;
             done += n;
         }
         Some(())
@@ -241,6 +271,8 @@ pub(super) struct Heap<'a> {
     pub regions: Vec<HeapRegion>,
     pub main_arena: Option<u64>,
     pub main_arena_from: &'static str,
+    /// With `main_arena_from` "ambiguous": every `malloc_state` the scan accepted.
+    pub main_arena_candidates: Vec<u64>,
     pub arenas: Vec<u64>,
     /// (tid, tcache struct user address or None, arena of the thread or None).
     pub threads: Vec<(i32, Option<u64>, Option<u64>)>,
@@ -519,89 +551,263 @@ pub(super) fn walk_to(mem: &Mem, region: &HeapRegion, top: Option<u64>, addr: u6
     }
 }
 
-/// `main_arena` in libc's writable data: the `malloc_state` whose `top` is in
-/// `heap`, whose `next` list closes within known arenas, whose `system_mem` is sane,
-/// and whose empty bins point at themselves.
-pub(super) fn scan_main_arena(mem: &Mem, data: &[(u64, u64)], heap: (u64, u64)) -> Option<u64> {
+/// What the scan of libc's data for `main_arena` found.
+#[derive(Debug, PartialEq)]
+pub(super) enum ArenaScan {
+    Found(u64),
+    /// More than one `malloc_state` passed every check: none is taken.
+    Ambiguous(Vec<u64>),
+    NotFound,
+}
+
+/// `main_arena` in libc's writable data `data`, for the main heap `heap` (the `[heap]`
+/// mapping): every 8-byte offset that passes `is_main_arena`. One is the arena; two or
+/// more are refused, never chosen between.
+pub(super) fn scan_main_arena(mem: &Mem, data: &[(u64, u64)], heap: (u64, u64)) -> ArenaScan {
+    let mut found = Vec::new();
     for &(start, end) in data {
         let mut a = start;
         while a + ARENA_SIZE <= end {
-            if looks_like_main_arena(mem, a, heap) {
-                return Some(a);
+            if is_main_arena(mem, a, heap) {
+                found.push(a);
             }
             a += 8;
         }
     }
+    match found.len() {
+        0 => ArenaScan::NotFound,
+        1 => ArenaScan::Found(found[0]),
+        _ => ArenaScan::Ambiguous(found),
+    }
+}
+
+/// `a` is the main arena of the heap `heap`:
+/// - `top` is an aligned chunk of `[heap]` with `PREV_INUSE` set (always so for top),
+///   and its size runs exactly to brk: the end of `[heap]`, which the kernel rounds up
+///   to a page. A `malloc_state` read at the wrong offset takes a fastbin or bin
+///   pointer for `top`, and a free chunk never ends there.
+/// - `system_mem` (the bytes sbrk gave the arena) is no more than `[heap]` and at
+///   least half of the heap up to brk (a foreign sbrk or a trim can make them differ).
+/// - `next` comes back to `a` within `MAX_ARENAS` arenas (itself for one arena), each
+///   with a readable `top`.
+/// - every fastbin is null or aligned, and every bin is empty (fd and bk both itself)
+///   or links two aligned chunks. How many bins are in use is not a criterion: a
+///   fragmented heap can fill most of them.
+fn is_main_arena(mem: &Mem, a: u64, heap: (u64, u64)) -> bool {
+    let check = || -> Option<bool> {
+        let top = mem.u64(a + OFF_TOP)?;
+        if top < heap.0 || top >= heap.1 || !top.is_multiple_of(16) {
+            return Some(false);
+        }
+        let top_sf = mem.u64(top + 8)?;
+        let brk = top.checked_add(top_sf & !SIZE_BITS)?;
+        if top_sf & (PREV_INUSE | IS_MMAPPED) != PREV_INUSE || brk > heap.1 || heap.1 - brk >= PAGE
+        {
+            return Some(false);
+        }
+        let sys = mem.u64(a + OFF_SYSTEM_MEM)?;
+        if sys > heap.1 - heap.0 || sys < (brk - heap.0) / 2 {
+            return Some(false);
+        }
+        let mut n = mem.u64(a + OFF_NEXT)?;
+        let mut closes = false;
+        for _ in 0..MAX_ARENAS {
+            if n == a {
+                closes = true;
+                break;
+            }
+            if n == 0 || !n.is_multiple_of(8) {
+                return Some(false);
+            }
+            mem.u64(n + OFF_TOP)?;
+            n = mem.u64(n + OFF_NEXT)?;
+        }
+        if !closes {
+            return Some(false);
+        }
+        for i in 0..NFASTBINS {
+            if !mem.u64(a + OFF_FASTBINS + 8 * i)?.is_multiple_of(16) {
+                return Some(false);
+            }
+        }
+        for i in 1..NBINS {
+            let bin = a + OFF_BINS + (i - 1) * 16 - 16;
+            let (fd, bk) = (mem.u64(bin + 16)?, mem.u64(bin + 24)?);
+            let empty = fd == bin && bk == bin;
+            let linked = fd != bin
+                && bk != bin
+                && fd != 0
+                && bk != 0
+                && fd.is_multiple_of(16)
+                && bk.is_multiple_of(16);
+            if !empty && !linked {
+                return Some(false);
+            }
+        }
+        Some(true)
+    };
+    check().unwrap_or(false)
+}
+
+/// The libc symbol `main_arena` taken as it is: only that it reads as memory.
+fn symbol_arena_readable(mem: &Mem, a: u64) -> bool {
+    mem.u64(a + OFF_TOP).is_some() && mem.u64(a + OFF_NEXT).is_some()
+}
+
+/// The mmapped chunk holding `addr` in the anonymous mapping `[lo, hi)` (adjacent
+/// anonymous mappings merge, so it is not the mapping's start): `(chunk, size field)`.
+/// An mmapped chunk's header has `IS_MMAPPED` alone, its size and `prev_size` (the
+/// offset from its mapping, nonzero after `memalign`) add up to whole pages, and that
+/// mapping starts on a page. `addr` as a user pointer is tried first (its header just
+/// below), then each page boundary below `addr` (a plain mmapped chunk starts on one),
+/// nearest first, up to `MMAP_SCAN_PAGES`. A header found there may be the stale one
+/// `memalign` left at its mapping's start: the chunk it made, up to `MEMALIGN_GAP`
+/// further, is taken when it covers `addr`.
+pub(super) fn find_mmapped(mem: &Mem, lo: u64, hi: u64, addr: u64) -> Option<(u64, u64)> {
+    let header = |c: u64| -> Option<(u64, u64)> {
+        let sf = mem.u64(c + 8)?;
+        let size = sf & !SIZE_BITS;
+        let prev = mem.u64(c)?;
+        let base = c.checked_sub(prev)?;
+        let ok = sf & SIZE_BITS == IS_MMAPPED
+            && size >= PAGE / 2
+            && base >= lo
+            && base.is_multiple_of(PAGE)
+            && (prev + size).is_multiple_of(PAGE)
+            && c.checked_add(size).is_some_and(|e| e <= hi);
+        ok.then_some((c, sf))
+    };
+    if addr.is_multiple_of(16) && addr >= lo + 16 {
+        if let Some((c, sf)) = header(addr - 16) {
+            return Some((c, sf));
+        }
+    }
+    let mut p = addr & !(PAGE - 1);
+    for _ in 0..MMAP_SCAN_PAGES {
+        if p < lo {
+            break;
+        }
+        if let Some((c, sf)) = header(p).filter(|_| mem.u64(p) == Some(0)) {
+            // The nearest header below: it holds `addr`, or `addr` is in no chunk.
+            let total = sf & !SIZE_BITS;
+            if addr >= c + total {
+                return None;
+            }
+            // `memalign` moved the chunk up its mapping and left this header stale: the
+            // real one, nearest below `addr`, has `prev_size` back to here and the rest.
+            let mut q = (addr & !15).min(p + MEMALIGN_GAP);
+            while q > p {
+                if let Some((c2, sf2)) = header(q) {
+                    if q - p + (sf2 & !SIZE_BITS) == total && mem.u64(q) == Some(q - p) {
+                        return Some((c2, sf2));
+                    }
+                }
+                q -= 16;
+            }
+            return Some((c, sf));
+        }
+        p = p.checked_sub(PAGE)?;
+    }
     None
 }
 
-fn looks_like_main_arena(mem: &Mem, a: u64, heap: (u64, u64)) -> bool {
-    let Some(top) = mem.u64(a + OFF_TOP) else {
-        return false;
-    };
-    if top < heap.0 || top >= heap.1 || !top.is_multiple_of(16) {
-        return false;
-    }
-    let Some(sys) = mem.u64(a + OFF_SYSTEM_MEM) else {
-        return false;
-    };
-    if sys == 0 || sys > heap.1 - heap.0 + (1 << 20) {
-        return false;
-    }
-    let Some(next) = mem.u64(a + OFF_NEXT) else {
-        return false;
-    };
-    if next == 0 {
-        return false;
-    }
-    // Every bin either empty (fd == bk == itself) or pointing into a heap-ish address.
-    let mut empty = 0;
-    for i in 1..NBINS {
-        let bin = a + OFF_BINS + (i - 1) * 16 - 16;
-        let (Some(fd), Some(bk)) = (mem.u64(bin + 16), mem.u64(bin + 24)) else {
-            return false;
-        };
-        if fd == bin && bk == bin {
-            empty += 1;
-        } else if fd == bin || bk == bin || !fd.is_multiple_of(16) || !bk.is_multiple_of(16) {
-            return false;
+/// `tc` (the user memory of a 0x290-byte chunk) reads as a `tcache_perthread_struct`:
+/// every non-null entry is the user memory of a heap chunk of that bin's size. Counts
+/// are not checked (a corrupted count is reported, not hidden). The number of non-empty
+/// entries, or None.
+fn tcache_entries_valid(mem: &Mem, tc: u64, in_heap: &dyn Fn(u64) -> bool) -> Option<u64> {
+    let mut used = 0;
+    for i in 0..TCACHE_BINS {
+        let e = mem.u64(tc + 2 * TCACHE_BINS + 8 * i)?;
+        if e == 0 {
+            continue;
         }
+        let size = mem.u64(e.checked_sub(8)?)? & !SIZE_BITS;
+        if !e.is_multiple_of(16) || !in_heap(e - 16) || size != MINSIZE + 16 * i {
+            return None;
+        }
+        used += 1;
     }
-    empty >= 64
+    Some(used)
 }
 
-/// A thread's `tcache` in its static TLS: the word below `fs_base` that points at the
-/// user memory of a 0x290-byte chunk of a heap. And its `thread_arena`: the word there
-/// equal to a known arena.
+/// A thread's `tcache` in its static TLS and its `thread_arena`.
+/// - `thread_arena`: the word nearest `fs_base` (below it) equal to a known arena.
+/// - `tcache`: of the words below `fs_base` that point at the user memory of a 0x290-byte
+///   heap chunk whose entries are valid (`tcache_entries_valid`), the first chunk of a
+///   heap (`is_first`: glibc allocates the struct first), then the nearest to the
+///   `thread_arena` word (both are libc's TLS; an executable's or another library's
+///   `__thread` pointer to a 0x290-byte object is elsewhere).
 pub(super) fn thread_tcache_and_arena(
     mem: &Mem,
     fs_base: u64,
     in_heap: &dyn Fn(u64) -> bool,
+    is_first: &dyn Fn(u64) -> bool,
     arenas: &[u64],
 ) -> (Option<u64>, Option<u64>) {
-    let mut tcache = None;
-    let mut arena = None;
+    let mut arena: Option<(u64, u64)> = None;
+    let mut candidates = Vec::new();
     let lo = fs_base.saturating_sub(TLS_SCAN);
     let mut a = fs_base;
-    while a > lo && (tcache.is_none() || arena.is_none()) {
+    while a > lo {
         a -= 8;
         let Some(v) = mem.u64(a) else { continue };
         if v == 0 {
             continue;
         }
-        if arena.is_none() && arenas.contains(&v) {
-            arena = Some(v);
+        if arenas.contains(&v) {
+            arena.get_or_insert((a, v));
             continue;
         }
-        if tcache.is_none()
-            && v.is_multiple_of(16)
+        if v.is_multiple_of(16)
             && in_heap(v - 16)
             && mem.u64(v - 8).map(|s| s & !SIZE_BITS) == Some(TCACHE_CHUNK)
+            && !candidates.iter().any(|&(_, c)| c == v)
+            && tcache_entries_valid(mem, v, in_heap).is_some()
         {
-            tcache = Some(v);
+            candidates.push((a, v));
         }
     }
-    (tcache, arena)
+    let near = |at: u64| arena.map_or(u64::MAX, |(w, _)| w.abs_diff(at));
+    let tcache = candidates
+        .iter()
+        .min_by_key(|&&(at, v)| (!is_first(v - 16), near(at)))
+        .map(|&(_, v)| v);
+    (tcache, arena.map(|(_, v)| v))
+}
+
+/// glibc's (major, minor) of the libc at `path` in the target's mount namespace
+/// (`/proc/<pid>/root`), read once per file: cached by device, inode, size and mtime.
+fn libc_version(pid: i32, path: &str) -> Result<(u32, u32)> {
+    use std::os::unix::fs::MetadataExt;
+    use std::sync::{Mutex, OnceLock};
+    /// (device, inode, size, mtime) of a libc file.
+    type FileId = (u64, u64, u64, i64);
+    static CACHE: OnceLock<Mutex<HashMap<FileId, (u32, u32)>>> = OnceLock::new();
+    let at = format!("/proc/{pid}/root{path}");
+    let meta = std::fs::metadata(&at).with_context(|| format!("stat {path}"))?;
+    let key = (meta.dev(), meta.ino(), meta.size(), meta.mtime());
+    let cache = CACHE.get_or_init(Default::default);
+    if let Some(v) = cache.lock().unwrap_or_else(|e| e.into_inner()).get(&key) {
+        return Ok(*v);
+    }
+    // libc is a few MiB; a file far larger is not one.
+    if meta.size() > 64 << 20 {
+        bail!(
+            "{path} is {} bytes: not a libc this tool reads",
+            meta.size()
+        );
+    }
+    let bytes = std::fs::read(&at).with_context(|| format!("read {path}"))?;
+    let v = glibc_version_in(&bytes).ok_or_else(|| {
+        anyhow!("{path} has no \"stable release version\" banner: not a glibc this tool knows")
+    })?;
+    let mut map = cache.lock().unwrap_or_else(|e| e.into_inner());
+    if map.len() > 64 {
+        map.clear();
+    }
+    map.insert(key, v);
+    Ok(v)
 }
 
 impl DebugSession {
@@ -623,10 +829,7 @@ impl DebugSession {
             })?
             .path
             .clone();
-        let bytes = std::fs::read(&libc).with_context(|| format!("read {libc}"))?;
-        let version = glibc_version_in(&bytes).ok_or_else(|| {
-            anyhow!("{libc} has no \"stable release version\" banner: not a glibc this tool knows")
-        })?;
+        let version = libc_version(self.require_pid()?.as_raw(), &libc)?;
         check_version(version)?;
         let heap = maps.iter().find(|m| m.path == "[heap]").ok_or_else(|| {
             anyhow!(
@@ -648,16 +851,21 @@ impl DebugSession {
                 }
             }
         }
+        let mut candidates = Vec::new();
         let (main_arena, from) = match self
             .resolver()
             .ok()
             .and_then(|r| r.resolve_str("main_arena").ok())
-            .filter(|&a| looks_like_main_arena(mem, a, heap_range))
+            .filter(|&a| symbol_arena_readable(mem, a))
         {
             Some(a) => (Some(a), "symbol"),
             None => match scan_main_arena(mem, &data, heap_range) {
-                Some(a) => (Some(a), "scan"),
-                None => (None, "not_found"),
+                ArenaScan::Found(a) => (Some(a), "scan"),
+                ArenaScan::Ambiguous(all) => {
+                    candidates = all;
+                    (None, "ambiguous")
+                }
+                ArenaScan::NotFound => (None, "not_found"),
             },
         };
         let mut arenas = Vec::new();
@@ -721,6 +929,7 @@ impl DebugSession {
         let mut threads = Vec::new();
         {
             let in_heap = |x: u64| regions.iter().any(|r| r.contains(x));
+            let is_first = |c: u64| regions.iter().any(|r| r.first == c);
             for tid in tids {
                 let fs = read_user_regs(Pid::from_raw(tid))
                     .map(|r| r.fs_base)
@@ -728,12 +937,13 @@ impl DebugSession {
                 let (mut tc, arena) = if fs == 0 {
                     (None, None)
                 } else {
-                    thread_tcache_and_arena(mem, fs, &in_heap, &arenas)
+                    thread_tcache_and_arena(mem, fs, &in_heap, &is_first, &arenas)
                 };
                 // The main thread's tcache is the first chunk of [heap].
                 if tc.is_none()
                     && tid == pid
                     && mem.u64(heap.start + 8).map(|s| s & !SIZE_BITS) == Some(TCACHE_CHUNK)
+                    && tcache_entries_valid(mem, heap.start + 16, &in_heap).is_some()
                 {
                     tc = Some(heap.start + 16);
                 }
@@ -746,18 +956,27 @@ impl DebugSession {
             regions,
             main_arena,
             main_arena_from: from,
+            main_arena_candidates: candidates,
             arenas,
             threads,
         })
     }
 
     fn heap_header(heap: &Heap) -> Value {
-        json!({
+        let mut out = json!({
             "allocator": "glibc ptmalloc",
             "glibc": format!("{}.{}", heap.version.0, heap.version.1),
             "main_arena": heap.main_arena.map(hex),
             "main_arena_from": heap.main_arena_from,
-        })
+        });
+        if !heap.main_arena_candidates.is_empty() {
+            out["main_arena_candidates"] = json!(heap
+                .main_arena_candidates
+                .iter()
+                .map(|a| hex(*a))
+                .collect::<Vec<_>>());
+        }
+        out
     }
 
     /// `heap_chunk {addr}`: the chunk holding `addr`, its header, state and bin.
@@ -771,23 +990,24 @@ impl DebugSession {
         let Some(region) = heap.region_of(addr).cloned() else {
             // An mmapped chunk: its own mapping, the chunk at its start.
             let maps = self.maps()?;
-            if let Some(m) = maps
+            if let Some((c, sf)) = maps
                 .iter()
                 .find(|m| m.start <= addr && addr < m.end && m.path.is_empty())
+                .and_then(|m| find_mmapped(&mem, m.start, m.end, addr))
             {
-                if let Some(sf) = mem.u64(m.start + 8).filter(|sf| sf & IS_MMAPPED != 0) {
-                    let size = sf & !SIZE_BITS;
-                    if size >= PAGE && size <= m.end - m.start + PAGE {
-                        out["state"] = "mmapped".into();
-                        out["chunk"] = hex(m.start).into();
-                        out["user"] = hex(m.start + 16).into();
-                        out["size"] = hex(size).into();
-                        out["flags"] = json!(flag_names(sf));
-                        out["offset_in_user"] = offset_in_user(addr, m.start).into();
-                        out["note"] = "a chunk malloc mmapped on its own (above the mmap threshold): in use while mapped; free unmaps it".into();
-                        return Ok(out);
-                    }
+                out["state"] = "mmapped".into();
+                out["chunk"] = hex(c).into();
+                out["user"] = hex(c + 16).into();
+                out["size"] = hex(sf & !SIZE_BITS).into();
+                out["flags"] = json!(flag_names(sf));
+                out["offset_in_user"] = offset_in_user(addr, c).into();
+                let prev = mem.u64(c).unwrap_or(0);
+                if prev != 0 {
+                    out["prev_size"] = hex(prev).into();
+                    out["mapping_start"] = hex(c - prev).into();
                 }
+                out["note"] = "a chunk malloc mmapped on its own (above the mmap threshold): in use while mapped; free unmaps it".into();
+                return Ok(out);
             }
             out["state"] = "not_heap".into();
             out["note"] =
@@ -958,7 +1178,9 @@ impl DebugSession {
             }));
         }
         out["arenas"] = arenas.into();
-        if heap.main_arena.is_none() {
+        if heap.main_arena_from == "ambiguous" {
+            out["note"] = "main_arena is ambiguous (no libc symbols, and more than one malloc_state in libc's data passed every check: main_arena_candidates): none is guessed, only the tcaches are listed".into();
+        } else if heap.main_arena.is_none() {
             out["note"] = "main_arena was not found (no libc symbols and no malloc_state in libc's data matched): only the tcaches are listed".into();
         }
         Ok(out)
@@ -1037,6 +1259,7 @@ mod tests {
             regions: vec![region()],
             main_arena: None,
             main_arena_from: "test",
+            main_arena_candidates: vec![],
             arenas: vec![],
             threads: vec![],
         };
@@ -1092,5 +1315,139 @@ mod tests {
         let w = single(&m, a);
         assert!(w.corrupt.is_some(), "{w:?}");
         assert_eq!(w.chunks.len(), 2);
+    }
+
+    /// A main arena at `a` over the heap `[H, H + 0x10000)`: every bin empty, `top` the
+    /// last 0x1000 bytes, one 0x80 fastbin chunk, the binmap in use.
+    fn arena_at(m: &mut Fake, a: u64) {
+        for i in 1..NBINS {
+            let bin = a + OFF_BINS + (i - 1) * 16 - 16;
+            m.put(bin + 16, bin);
+            m.put(bin + 24, bin);
+        }
+        m.put(a + OFF_FASTBINS + 8 * 6, H + 0x5000);
+        m.put(H + 0x5000 + 8, 0x81);
+        m.put(a + OFF_TOP, H + 0xf000);
+        m.put(H + 0xf000 + 8, 0x1001);
+        m.put(a + 2144, 1 << 40); // binmap
+        m.put(a + OFF_NEXT, a);
+        m.put(a + OFF_SYSTEM_MEM, 0x10000);
+    }
+
+    // #836: an empty bin points at itself, so the bins of a malloc_state read 0x20 bytes
+    // early look as good; its `top` (a fastbin chunk) does not run to brk.
+    #[test]
+    fn scan_takes_the_arena_not_a_shifted_copy() {
+        let mut m = Fake(BTreeMap::new());
+        let a = 0x7000_1060;
+        arena_at(&mut m, a);
+        let r = m.reader();
+        let mem = Mem::new(&r);
+        let data = [(0x7000_0000, 0x7000_4000)];
+        assert_eq!(
+            scan_main_arena(&mem, &data, (H, H + 0x10000)),
+            ArenaScan::Found(a)
+        );
+        // Most bins in use is no reason to refuse it.
+        let mut m2 = Fake(BTreeMap::new());
+        arena_at(&mut m2, a);
+        for i in 2..100 {
+            let bin = a + OFF_BINS + (i - 1) * 16 - 16;
+            m2.put(bin + 16, H + 0x100 * i);
+            m2.put(bin + 24, H + 0x100 * i);
+        }
+        let r2 = m2.reader();
+        let mem2 = Mem::new(&r2);
+        assert_eq!(
+            scan_main_arena(&mem2, &data, (H, H + 0x10000)),
+            ArenaScan::Found(a)
+        );
+        // Two that pass every check: neither is taken.
+        let mut m3 = Fake(BTreeMap::new());
+        arena_at(&mut m3, a);
+        arena_at(&mut m3, a + 0x1000);
+        let r3 = m3.reader();
+        let mem3 = Mem::new(&r3);
+        assert_eq!(
+            scan_main_arena(&mem3, &data, (H, H + 0x10000)),
+            ArenaScan::Ambiguous(vec![a, a + 0x1000])
+        );
+    }
+
+    // #836: the cache holds CACHE_PAGES pages however many are read.
+    #[test]
+    fn the_page_cache_is_bounded() {
+        let reads = std::cell::Cell::new(0u64);
+        let r = |a: u64, buf: &mut [u8]| {
+            reads.set(reads.get() + 1);
+            for (i, b) in buf.iter_mut().enumerate() {
+                *b = ((a + i as u64) >> 12) as u8;
+            }
+            true
+        };
+        let mem = Mem::new(&r);
+        for page in 0..10_000u64 {
+            assert_eq!(mem.u64(page * PAGE + 8).map(|v| v as u8), Some(page as u8));
+        }
+        assert!(mem.cached_pages() <= CACHE_PAGES, "{}", mem.cached_pages());
+        // A page read again while cached is not read from the target again.
+        let before = reads.get();
+        mem.u64(9_999 * PAGE + 16);
+        assert_eq!(reads.get(), before);
+    }
+
+    // #836: adjacent mmapped chunks share one merged mapping; a memalign'ed one leaves a
+    // stale header at its mapping's start.
+    #[test]
+    fn mmapped_chunks_are_found_by_their_own_headers() {
+        let mut m = Fake(BTreeMap::new());
+        let lo = 0x7f00_0000_0000u64;
+        m.put(lo + 8, 0x31002); // chunk 1: 0x31000
+        m.put(lo + 0x31000 + 8, 0x4a002); // chunk 2: 0x4a000
+                                          // memalign: mapping at 0x7b000 of 0x58000, chunk at +0xff0.
+        let base = lo + 0x7b000;
+        m.put(base + 8, 0x58002);
+        m.put(base + 0xff0, 0xff0);
+        m.put(base + 0xff0 + 8, 0x57012);
+        let r = m.reader();
+        let mem = Mem::new(&r);
+        let hi = lo + 0xd3000;
+        let at = |a| find_mmapped(&mem, lo, hi, a).map(|(c, sf)| (c, sf & !SIZE_BITS));
+        assert_eq!(at(lo + 0x40000), Some((lo + 0x31000, 0x4a000)));
+        assert_eq!(at(lo + 0x31010), Some((lo + 0x31000, 0x4a000)));
+        assert_eq!(at(lo + 0x100), Some((lo, 0x31000)));
+        assert_eq!(at(base + 0x1000), Some((base + 0xff0, 0x57010)));
+        assert_eq!(at(base + 0x20000), Some((base + 0xff0, 0x57010)));
+    }
+
+    // #836: an executable's `__thread` pointer to a zeroed 0x290-byte object is not the
+    // tcache; libc's, past 16 KiB of executable TLS, is.
+    #[test]
+    fn tcache_is_the_valid_first_chunk_not_an_executable_tls_pointer() {
+        let mut m = Fake(BTreeMap::new());
+        let fs = 0x7fff_0010_0000u64;
+        let arena = 0x7fff_f7fb_0c60u64;
+        m.put(H + 8, 0x291); // the tcache struct, first chunk
+        m.put(H + 0x290 + 8, 0x21);
+        m.put(H + 0x10 + 2 * TCACHE_BINS, H + 0x2a0); // entries[0]: the 0x20 chunk
+        m.put(H + 0x2000 + 8, 0x291); // the executable's object
+        m.put(fs - 8, H + 0x2010);
+        m.put(fs - 0x4010, arena);
+        m.put(fs - 0x4020, H + 0x10);
+        let in_heap = |a: u64| (H..H + 0x10000).contains(&a);
+        let is_first = |c: u64| c == H;
+        {
+            let r = m.reader();
+            let mem = Mem::new(&r);
+            assert_eq!(
+                thread_tcache_and_arena(&mem, fs, &in_heap, &is_first, &[arena]),
+                (Some(H + 0x10), Some(arena))
+            );
+        }
+        // An entry of the wrong size class: not a tcache.
+        m.put(H + 0x290 + 8, 0x31);
+        let r = m.reader();
+        let mem = Mem::new(&r);
+        assert_eq!(tcache_entries_valid(&mem, H + 0x10, &in_heap), None);
     }
 }
