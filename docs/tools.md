@@ -562,6 +562,47 @@ Every thread's TCB and static TLS are named first, wherever its sp is (the main 
 
 A data watchpoint stop's `watch.addr_location` falls back to this summary when the address has no symbol (heap, stack).
 
+## heap_chunk / heap_bins
+
+```json
+{ "addr": "$rdi" }
+{ "thread": 1235, "max_chunks": 3 }
+```
+
+`heap_chunk {addr}` and `heap_bins {thread?, max_chunks?}` (#497) read glibc ptmalloc's own state from the stopped target's memory: nothing is injected or run in the target, and nothing is written. Use them for "is this pointer in a live or freed chunk, which bin, how big", and for corrupted free lists.
+
+Support is deliberately narrow, and everything outside it is refused with the reason rather than decoded by guess:
+
+- glibc 2.34 to 2.41 on x86_64 (one layout: a 0x898-byte `malloc_state`, a 0x290-byte `tcache_perthread_struct` of 64 `u16` counts and 64 entries, safe-linked singly linked lists). The version is read from the mapped `libc.so.6`'s "stable release version" banner, through the target's own mount namespace (`/proc/<pid>/root`) and once per file (cached by device, inode, size and mtime); any other version gets `glibc 2.28 is not supported: ...`.
+- A target with no `libc.so.6` mapped (a static binary, musl) gets `no glibc (libc.so.6) is mapped in the target: a static or non-glibc ...`.
+- A target that has not allocated from the main thread yet (no `[heap]`) is refused too.
+
+`main_arena` comes from libc's symbols when they are loaded (`libc6-dbg`), taken as is; otherwise from a scan of libc's writable data, where every 8-byte offset is checked and a `malloc_state` is accepted only if:
+
+- its `top` is an aligned `[heap]` chunk with `PREV_INUSE` that runs exactly to brk (the end of `[heap]`, which the kernel rounds up to a page). Because an empty bin points at itself, a `malloc_state` read at the wrong offset also has plausible bins; its `top` is then a fastbin or bin pointer, which never ends at brk;
+- its `system_mem` is within `[heap]` and at least half the heap up to brk;
+- its `next` list comes back to it, each arena on the way readable;
+- every fastbin is null or aligned, and every bin is either empty (pointing at itself) or links two aligned chunks. How many bins are in use does not matter: a fragmented heap can fill most of them.
+
+One survivor is `main_arena`. Two or more are refused rather than guessed between: `main_arena_from: "ambiguous"`, with `main_arena_candidates`, and only the tcaches are listed. `main_arena_from` is `symbol`, `scan`, `ambiguous` or `not_found`. Other arenas follow `main_arena.next`; their heaps are the 64 MiB-aligned `heap_info` blocks (current and `prev`).
+
+Each thread's tcache is its `tcache` TLS variable. Candidates are the words of its static TLS (64 KiB below `fs_base`, room for large executable `__thread` blocks before libc's) that point at a 0x290-byte heap chunk. A candidate counts only if every non-null entry is a heap chunk of that bin's size; counts are not checked, so a corrupted count is still shown. Of the valid candidates, the first chunk of a heap wins (glibc allocates the struct first), then the one nearest the thread's `thread_arena` word (both are libc's TLS). This means an executable's `__thread` pointer to a zeroed 0x290-byte object is not taken. The main thread's tcache falls back to the first chunk of `[heap]` when it is valid.
+
+`heap_chunk` walks the heap holding `addr` chunk by chunk from its first chunk. Every size on the way is checked: at least 0x20, a multiple of 16, inside the heap, and no `IS_MMAPPED` inside a heap. The first bad header ends the walk with `state: "corrupt"`, `corrupt_at` (that header's chunk), `size_field`, `why` and `previous_chunk` (most likely the overflow's source); nothing past it is read. Otherwise the result has `chunk`, `user`, `size`, `flags` (`PREV_INUSE`, `IS_MMAPPED`, `NON_MAIN_ARENA`), `offset_in_user` (`+0x8`, or `header -0x8` for an address in the header), `prev_chunk`, `next_chunk {chunk, size, flags}`, `prev_size` when `PREV_INUSE` is clear, `heap {start, end, arena, main}` and `state`:
+
+| state | meaning |
+|---|---|
+| `in_use` | on no free list, and the next chunk's `PREV_INUSE` is set |
+| `freed` | `bin` (`tcache[0x50]`, `fastbin[0x30]`, `unsorted`, `smallbin[0x90]`, `largebin[N]`), `position` in that list (0 is the head), `thread` for a tcache, `arena` otherwise, `fd` (decoded from safe-linking for tcache and fastbins, with `fd_stored`) and `bk` for doubly linked bins. A tcache chunk notes that user bytes +0x0..+0x7 hold the next pointer and +0x8..+0xf the tcache key, and a chunk on a list with a cycle notes the double free. `bin: null` when the next chunk's `PREV_INUSE` says free but no walked list holds it (no `main_arena`, or a corrupt list) |
+| `top` | the arena's top chunk |
+| `mmapped` | a chunk mmapped on its own (above the mmap threshold). Adjacent anonymous mappings merge, so the mapping's start is not the chunk. The chunk is found by its own header: `addr`'s, if `addr` is the user pointer; otherwise the nearest page-aligned one below (up to 1 GiB). A header must have `IS_MMAPPED` alone, a page-aligned mapping start (`chunk - prev_size`), and `prev_size + size` in whole pages. After `memalign`, the chunk moved up its mapping: `prev_size` and `mapping_start` are shown, and the header `memalign` left stale at the mapping start is passed over |
+| `heap_metadata` | before a non-main heap's first chunk (`heap_info`, `malloc_state`) |
+| `not_heap` | in no heap of a known arena: see `addr_info` |
+
+Cost: `heap_chunk` walks from the heap's first chunk, so it is O(position of `addr` in its heap), and it holds the debugger for the whole call: about 0.5 s per million chunks before `addr` in a debug build. Target memory is read through a 1 MiB page cache, so the control process's memory does not grow with the heap.
+
+`heap_bins` lists every non-empty free list. `tcache`: per thread `{tid, tcache, arena, bins}`, each bin with `count` (glibc's `counts[]`), `length` (walked) and `count_mismatch` when they differ. `arenas`: `main_arena` and every arena on its `next` list, with `top`, `fastbins`, `unsorted`, `smallbins` and `largebins`. Each list shows its first `max_chunks` chunk addresses (default 3, at most 64) in `chunks`. Walks are bounded (100000 nodes, `truncated: true` past that) and keep a visited set: a list that comes back to a chunk it passed has `cycle: true` and `cycle_at`, which is how a double free into a tcache (key check bypassed) or a fastbin shows. A link outside every heap or misaligned ends the walk with `corrupt`, as does a doubly linked bin whose `bk` does not point back. `thread` limits `tcache` to one thread; an unknown tid is an error.
+
 ## get_regs
 
 `get_regs` returns the current thread's general-purpose registers twice: `regs` as integers and `regs_hex` with the same keys as lowercase `"0x..."` strings (`"r14": "0x206100000000"`), so tag bits, alignment and a pointer-compression cage base read without an `evaluate`. It also has `tid`, `pc_location` (`symbol+off (file:line)` of `rip`) and, at a syscall-entry stop, `syscall_entry`.

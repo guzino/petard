@@ -142,7 +142,8 @@ pub fn classify(tool: &str) -> ToolClass {
         "workspace_list" | "workspace_read" | "facts_read" | "get_regs" | "maps"
         | "read_memory" | "runtime_info" | "breakpoint_limits" | "snapshot_ir"
         | "snapshot_ir_delta" | "list_targets" | "list_threads" | "list_processes"
-        | "list_snapshots" | "evaluate" | "update_todos" | "ask_user" => ("observe", false, false),
+        | "list_snapshots" | "evaluate" | "update_todos" | "ask_user" | "heap_chunk"
+        | "heap_bins" => ("observe", false, false),
         // Pinned ranges (#501): they read the target and keep bytes, they never write it.
         "pin_memory" | "unpin_memory" | "list_pins" | "memory_diff" => ("observe", false, false),
         "continue" | "step" | "step_over" | "stop" => ("execute", true, false),
@@ -941,6 +942,8 @@ mod tests {
         "list_targets",
         "select_target",
         "list_threads",
+        "heap_chunk",
+        "heap_bins",
         "record_test",
         "record_trace",
         "workspace_list",
