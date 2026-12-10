@@ -357,6 +357,33 @@ The popped code does not run: its stores, `free`s, unlocks, destructors and clea
 
 `disassemble` without `addr` starts a few instructions before the current pc (decoded from the start of its symbol) and flags the pc row with `"pc": true`.
 
+## pin_memory / unpin_memory / list_pins / memory_diff
+
+"What changed between these two stops" without re-reading and diffing hex by hand (#501). `pin_memory {addr, len?, type?, label?}` pins a range of the active target and keeps its bytes; `addr` takes the address forms above. With `type` (a struct, union or typedef in the main executable's DWARF) and no `len`, `len` is `sizeof(type)` and changes are named per field. It returns `{pin_id, target, addr, addr_hex, len, type?, fields?, label?, pins, pinned_bytes}`.
+
+Every stop that `continue` or `step` hands back re-reads each pin of that target (one `process_vm_readv` per pin) and lists what differs from the target's previous stop in `stop_reason.changed`; a stop where nothing changed has no `changed`:
+
+```json
+"changed": [
+  {"pin": 1, "label": "st", "field": "pending", "addr_hex": "0x55..018", "old": "3", "new": "0"},
+  {"pin": 1, "label": "st", "field": "ratio", "addr_hex": "0x55..028", "old": "0.5", "new": "1.25"},
+  {"pin": 2, "addr_hex": "0x7f..008", "span": "+0x8..+0x8", "old_hex": "00", "new_hex": "07"}
+],
+"maps_changed": {"added": 1, "removed": 0, "added_regions": ["0x7f..000-0x7f..000 rw-p anon"], "removed_regions": []}
+```
+
+- Typed pins report one row per changed leaf member (nested members dotted, `hdr.len`; bitfields by their bits): scalars as `old`/`new` values, arrays and other aggregates as `old_hex`/`new_hex`. Changed bytes no member covers (padding) and untyped pins report spans of changed bytes, `+0xstart..+0xend` inclusive, nearby changes merged.
+- Hex shows at most 32 bytes (`bytes` gives the full length). At most 20 rows per stop: `changed_truncated` and `changed_total` say when there were more.
+- A pin that cannot be read at a stop (its mapping is gone) stays a pin: that stop reports `{pin, addr_hex, unreadable: true, error}` once, and the next stop that reads it compares with the last bytes read.
+- `maps_changed` lists the mappings added and removed since the target's previous reported stop (a `dlopen`, a large `mmap`, a grown heap), at most 5 regions each. It is there with or without pins.
+- An exec drops the target's pins (the old image's addresses name nothing in the new one): the next stop lists them in `pins_dropped [{pin, label?, addr_hex, len, reason: "exec"}]`. A relaunch is a new target with no pins. Pins of a target that exited keep their last snapshot (`list_pins` shows `live: false`) until the next `pin_memory` or `unpin_memory`.
+- Caps: 32 pins and 65536 pinned bytes per session; `pin_memory` beyond them is refused.
+- Cost: auto-resumed hits (log breakpoints, false conditions) are never annotated and read nothing; a reported stop reads each pin once.
+
+`unpin_memory {pin_id}` removes one pin, `{pin_id: "all"}` every pin. `list_pins` lists them with `live`, `unreadable` and the caps.
+
+`memory_diff {pin_id?, since?, against?}` compares now, on demand, without moving the snapshots: `since: "last_stop"` (default, what the next stop would report), `since: "pin"` (the bytes at pin time), or `against: {target: "pid:N"}`, the same addresses in another target of this session. After a `fork` the addresses are the same in parent and child: attach the child (its pid is in the stop's fork `events`), `select_target` the parent and `memory_diff {against: {target: "pid:<child>"}}`; rows then read `old` from the child and `new` from the parent. Rows are as in `changed`, at most 200 (`truncated`, `changed_total`), with `pins [{pin, live, changed, unreadable?, unreadable_in_other?, error?}]`.
+
 ## runtime_info
 
 Empty arguments. Returns language/runtime hints from the binary path, maps and loaded symbols, plus executable anonymous (JIT-like) regions. Tags the Process node and JIT-like MemoryRegion nodes in the IR.
