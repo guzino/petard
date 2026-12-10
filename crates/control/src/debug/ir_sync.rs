@@ -141,6 +141,7 @@ impl DebugSession {
             .unwrap_or_default();
         self.ir
             .sync_breakpoints(bps.into_iter(), process_id.as_deref());
+        self.ir_scope_props();
         if let Ok(slot) = self.active_slot() {
             let shadow = self.breakpoint_shadow();
             self.memory.set_breakpoints(slot.pid.as_raw(), shadow);

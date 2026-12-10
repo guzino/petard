@@ -67,6 +67,7 @@ impl DebugSession {
                 captures: None,
                 capture_exprs: None,
                 origin: None,
+                threads: None,
             },
         );
         self.sync_ir_breakpoints();
@@ -82,13 +83,18 @@ impl DebugSession {
     }
 
     /// Program every enabled hardware breakpoint and watchpoint into one task's DR slots
-    /// (debug registers are per thread; new threads start without them).
+    /// (debug registers are per thread; new threads start without them). One scoped to
+    /// other threads (#459) is left out: a new thread never gets it.
     pub(super) fn install_hw_on(&self, tid: i32) {
         let Ok(slot) = self.active_slot() else {
             return;
         };
         let t = Pid::from_raw(tid);
-        for bp in slot.breakpoints.values().filter(|b| b.enabled) {
+        for bp in slot
+            .breakpoints
+            .values()
+            .filter(|b| b.enabled && b.admits(tid))
+        {
             let Some(hw) = bp.hw_slot else { continue };
             let rw_len = match bp.kind {
                 BreakpointKind::Watch { rw, len } => dr7_rw_len(Some((rw, len))).unwrap_or(0),
@@ -218,9 +224,14 @@ pub(super) fn hw_exec_armed(dr7: u64, enables: u64) -> bool {
     dr7 & enables != 0
 }
 
-/// Program every enabled DR-slot breakpoint and watchpoint of `slot` into one thread.
+/// Program every enabled DR-slot breakpoint and watchpoint of `slot` into one thread,
+/// except those scoped to other threads (#459).
 pub(super) fn install_hw_all(tid: Pid, slot: &TargetSlot) -> Result<()> {
-    for bp in slot.breakpoints.values().filter(|b| b.enabled) {
+    for bp in slot
+        .breakpoints
+        .values()
+        .filter(|b| b.enabled && b.admits(tid.as_raw()))
+    {
         let Some(hw) = bp.hw_slot else { continue };
         match bp.kind {
             BreakpointKind::Software => {}
