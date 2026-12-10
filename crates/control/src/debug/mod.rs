@@ -95,6 +95,7 @@ mod proc_events;
 mod resume;
 mod run_to;
 mod runtime_info;
+mod sandbox_audit;
 mod sanitizer;
 mod scan_tools;
 mod signal_ops;
@@ -322,6 +323,11 @@ pub struct StopReason {
     /// removed, added_regions, removed_regions}`, at most 5 regions each.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub maps_changed: Option<Value>,
+    /// Syscalls the container's seccomp profile denied to the target since its previous
+    /// stop, with the sandbox audit on (#492; `sandbox_denials` has them). Absent when
+    /// none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sandbox_denied_since_last_stop: Option<u64>,
     /// Pins an exec dropped: `[{pin, label?, addr_hex, len, reason}]` (#501).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pins_dropped: Option<Vec<Value>>,
@@ -373,6 +379,9 @@ pub struct AppliedSignal {
 }
 
 struct TargetSlot {
+    /// The audit of the syscalls the container's seccomp profile denies it (#492): `None`
+    /// until first turned on. Evidence only; nothing in MCP clears it.
+    sandbox_audit: Option<sandbox_audit::SandboxAudit>,
     /// Launched with `stdin` (#495): the evidence record (`mode`, the text's or file's
     /// `bytes` and `sha256`, `write_stdin`'s `writes`), on the IR process node too.
     stdin: Option<Value>,

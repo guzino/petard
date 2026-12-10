@@ -32,6 +32,7 @@
 //! - `print_value`: `print_value` and the values `frame_locals` and `type_layout` render.
 //! - `proc_events`: Fork, vfork, exec and clone events on stops.
 //! - `run_to`: `step_over`, `step_out` with the return value, and `run_to`.
+//! - `sandbox_audit`: Syscalls the container's seccomp profile denied the target (#492).
 //! - `sanitizer`: AddressSanitizer targets stopped at the bad access.
 //! - `scan`: `search_memory`, `who_points_to` and `telescope`: patterns, dangling refs, chains.
 //! - `signals`: Siginfo on signal stops, signal policy and `send_signal`.
@@ -91,6 +92,7 @@ mod pins;
 mod print_value;
 mod proc_events;
 mod run_to;
+mod sandbox_audit;
 mod sanitizer;
 mod scan;
 mod signals;
