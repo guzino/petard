@@ -34,6 +34,7 @@ mod snapshot;
 mod surface;
 mod symbols;
 mod syscalls;
+mod target_input;
 mod target_output;
 mod threads;
 mod tracer;

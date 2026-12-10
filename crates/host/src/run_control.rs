@@ -148,7 +148,9 @@ pub fn classify(tool: &str) -> ToolClass {
         "select_target" => ("lifecycle", true, false),
         // Changes which signals stop `continue` and reach the target (#489).
         "set_breakpoint" | "remove_breakpoint" | "signal_policy" => ("breakpoints", true, true),
-        "write_memory" | "set_regs" | "force_return" | "send_signal" => ("mutate-live", true, true),
+        "write_memory" | "set_regs" | "force_return" | "send_signal" | "write_stdin" => {
+            ("mutate-live", true, true)
+        }
         "workspace_write" | "workspace_patch" => ("mutate-source", true, true),
         "exec_build" | "exec_test" | "run_binary" | "record_test" | "record_trace" => {
             ("verify", true, false)
@@ -920,6 +922,7 @@ mod tests {
         "force_return",
         "signal_policy",
         "send_signal",
+        "write_stdin",
         "set_breakpoint",
         "remove_breakpoint",
         "breakpoint_limits",

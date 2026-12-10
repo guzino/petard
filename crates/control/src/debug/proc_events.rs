@@ -40,6 +40,60 @@ impl DebugSession {
         let mut out = cap.snapshot(max_bytes);
         out["pid"] = serde_json::json!(pid);
         out["live"] = serde_json::json!(self.targets.contains_key(&pid));
+        // What reached the target's stdin so far (#495).
+        if let Some(input) = self.targets.get(&pid).and_then(|t| t.input.as_ref()) {
+            out["stdin"] = input.status();
+        }
+        Ok(out)
+    }
+
+    /// `write_stdin {data, eof}` (#495): queue bytes on the active target's pipe or pty
+    /// stdin. What fits is written now, the rest flushed as the target reads; nothing
+    /// here waits for it. Each write is recorded (`bytes`, `sha256`) on the launch's
+    /// `stdin` evidence and the IR process node.
+    pub fn write_stdin(&mut self, data: &[u8], eof: bool) -> Result<serde_json::Value> {
+        let pid = self.require_pid()?.as_raw();
+        let slot = self.active_slot_mut()?;
+        let mode = slot
+            .stdin
+            .as_ref()
+            .and_then(|s| s["mode"].as_str())
+            .unwrap_or("attached")
+            .to_string();
+        let Some(input) = slot
+            .input
+            .as_ref()
+            .filter(|i| matches!(i.mode(), "pipe" | "pty"))
+        else {
+            bail!(
+                "target {pid}'s stdin is {}: write_stdin needs a target launched with \
+                 stdin \"pipe\" or \"pty\"",
+                match mode.as_str() {
+                    "attached" => "not Petard's (attached, not launched)".to_string(),
+                    m => format!("\"{m}\""),
+                }
+            );
+        };
+        let mut out = input.write(data, eof)?;
+        let record = serde_json::json!({
+            "bytes": data.len(),
+            "sha256": crate::memory::ledger::sha256_hex(data),
+            "eof": eof,
+        });
+        if let Some(ev) = slot.stdin.as_mut() {
+            let writes = ev["writes"].as_array().map_or(0, Vec::len);
+            if writes < crate::target_input::MAX_WRITE_RECORDS {
+                if let Some(list) = ev["writes"].as_array_mut() {
+                    list.push(record.clone());
+                }
+            } else {
+                let dropped = ev["writes_not_recorded"].as_u64().unwrap_or(0);
+                ev["writes_not_recorded"] = serde_json::json!(dropped + 1);
+            }
+        }
+        out["mode"] = serde_json::json!(mode);
+        out["record"] = record;
+        self.sync_ir_process("stopped");
         Ok(out)
     }
 

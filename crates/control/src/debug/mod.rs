@@ -41,6 +41,7 @@ use crate::siginfo::{self, SigInfo, SignalAction};
 use crate::signals::{self, waitpid, Signal, WaitStatus};
 use crate::symbols::{CfaReg, Location, Resolver, ScalarKind, SymbolCache};
 use crate::syscalls::{self, Abi, SysRegs, SyscallCall};
+use crate::target_input::{Prepared, StdinSpec};
 use crate::target_output::OutputCapture;
 use crate::threads::{self, SignalPolicy, Tasks};
 use anyhow::{anyhow, bail, Context, Result};
@@ -53,6 +54,7 @@ use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::fs;
 use std::io::{IoSlice, IoSliceMut};
+use std::os::fd::{AsRawFd, OwnedFd};
 use std::os::unix::process::CommandExt;
 use std::path::Path;
 use std::process::{Command, Stdio};
@@ -311,6 +313,12 @@ pub struct AppliedSignal {
 }
 
 struct TargetSlot {
+    /// Launched with `stdin` (#495): the evidence record (`mode`, the text's or file's
+    /// `bytes` and `sha256`, `write_stdin`'s `writes`), on the IR process node too.
+    stdin: Option<Value>,
+    /// The write side of a text, pipe or pty stdin; dropping it closes it, so a target
+    /// in `read(0)` sees end of file on `reset` and `detach`.
+    input: Option<crate::target_input::InputHandle>,
     pid: Pid,
     binary: Option<String>,
     args: Vec<String>,

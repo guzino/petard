@@ -1,0 +1,496 @@
+// Copyright 2026 Guzino (https://github.com/guzino)
+// SPDX-License-Identifier: Apache-2.0
+
+//! A launched target's stdin (#495): `/dev/null` (the default), a text given in the
+//! call, a file of the project, a pipe that `write_stdin` feeds, or a new pseudo-terminal.
+//!
+//! Text, pipe and pty input go through an [`InputHandle`]: the write end is
+//! non-blocking, so a write takes what the pipe (or the pty's input queue) has room for
+//! at once, and a writer thread of its own flushes the rest as the target reads. Neither
+//! `launch` nor `write_stdin` (both on the tracer's side) ever waits for the target to
+//! read; a target stopped by Petard just leaves the rest pending. Dropping the handle
+//! (on `reset` and `detach`, when the target slot goes) closes the write end, so a
+//! target in `read(0)` sees end of file rather than hanging.
+//!
+//! The pty is allocated inside the sandbox (`posix_openpt`): it is a new terminal of the
+//! container, never the host's. The target is made a session leader with it as its
+//! controlling terminal and gets it as stdin, stdout and stderr; the master's output
+//! goes to `read_output` as stdout.
+
+use anyhow::{anyhow, bail, Context, Result};
+use serde_json::{json, Value};
+use std::collections::VecDeque;
+use std::ffi::CStr;
+use std::fs::File;
+use std::io::{ErrorKind, Read, Seek, SeekFrom};
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
+use std::sync::{Arc, Condvar, Mutex};
+use std::time::Duration;
+
+/// Bytes `write_stdin` may leave pending at once (beyond what the pipe holds).
+pub const MAX_PENDING: usize = 64 * 1024 * 1024;
+/// `write_stdin` records kept as evidence; later ones are counted.
+pub const MAX_WRITE_RECORDS: usize = 256;
+/// Largest `stdin.file` hashed for the evidence record.
+const MAX_HASHED_FILE: u64 = 1024 * 1024 * 1024;
+
+/// What `launch {stdin}` asked for.
+pub enum StdinSpec {
+    Null,
+    Text(Vec<u8>),
+    /// An open file of the project and its project-relative path.
+    File(File, String),
+    Pipe,
+    Pty,
+}
+
+impl StdinSpec {
+    /// `null` / absent, `"null"`, `"pipe"`, `"pty"`, `{text}` or `{file}`. `open` opens a
+    /// project file (the caller's path rules); it is called only for `{file}`.
+    pub fn parse(v: Option<&Value>, open: impl FnOnce(&str) -> Result<File>) -> Result<Self> {
+        match v {
+            None | Some(Value::Null) => Ok(Self::Null),
+            Some(Value::String(s)) => match s.as_str() {
+                "null" => Ok(Self::Null),
+                "pipe" => Ok(Self::Pipe),
+                "pty" => Ok(Self::Pty),
+                other => bail!(
+                    "stdin must be \"null\", \"pipe\", \"pty\", {{\"text\": ...}} or {{\"file\": ...}}, got \"{other}\""
+                ),
+            },
+            Some(Value::Object(o)) => match (o.get("text"), o.get("file")) {
+                (Some(t), None) if o.len() == 1 => match t.as_str() {
+                    Some(t) => Ok(Self::Text(t.as_bytes().to_vec())),
+                    None => bail!("stdin.text must be a string, got {t}"),
+                },
+                (None, Some(f)) if o.len() == 1 => {
+                    let rel = f
+                        .as_str()
+                        .ok_or_else(|| anyhow!("stdin.file must be a path string, got {f}"))?;
+                    Ok(Self::File(open(rel)?, rel.to_string()))
+                }
+                _ => bail!("stdin object must be exactly {{\"text\": string}} or {{\"file\": path}}"),
+            },
+            Some(other) => bail!("stdin must be a string or an object, got {other}"),
+        }
+    }
+}
+
+/// A [`StdinSpec`] made ready for the spawn: what the child gets as stdin, the pty
+/// slave to make its terminal, the handle Petard keeps, and the evidence record.
+pub struct Prepared {
+    /// The child's stdin (for a pty: `None`, the slave goes on 0, 1 and 2 instead).
+    pub stdin: Option<std::process::Stdio>,
+    /// The pty slave, for the child's `pre_exec` (close it in the parent after spawn).
+    pub pty_slave: Option<OwnedFd>,
+    /// The pty master's read side, for the output capture.
+    pub pty_output: Option<OwnedFd>,
+    pub handle: Option<InputHandle>,
+    pub evidence: Value,
+}
+
+impl Prepared {
+    pub fn new(spec: StdinSpec) -> Result<Self> {
+        let mut out = Self {
+            stdin: None,
+            pty_slave: None,
+            pty_output: None,
+            handle: None,
+            evidence: Value::Null,
+        };
+        match spec {
+            StdinSpec::Null => {
+                out.stdin = Some(std::process::Stdio::null());
+                out.evidence = json!({ "mode": "null" });
+            }
+            StdinSpec::Text(bytes) => {
+                let (read, write) = pipe().context("stdin pipe")?;
+                out.stdin = Some(read.into());
+                let handle = InputHandle::new("text", write)?;
+                // Large texts are flushed by the writer thread: launch never waits.
+                handle.write(&bytes, true)?;
+                out.handle = Some(handle);
+                out.evidence = json!({
+                    "mode": "text",
+                    "bytes": bytes.len(),
+                    "sha256": crate::memory::ledger::sha256_hex(&bytes),
+                });
+            }
+            StdinSpec::File(mut file, rel) => {
+                let size = file.metadata().map(|m| m.len()).unwrap_or(0);
+                let mut ev = json!({ "mode": "file", "file": rel, "bytes": size });
+                if size <= MAX_HASHED_FILE {
+                    let mut bytes = Vec::with_capacity(size as usize);
+                    file.read_to_end(&mut bytes)
+                        .with_context(|| format!("read stdin file {rel}"))?;
+                    file.seek(SeekFrom::Start(0))
+                        .with_context(|| format!("rewind stdin file {rel}"))?;
+                    ev["bytes"] = bytes.len().into();
+                    ev["sha256"] = crate::memory::ledger::sha256_hex(&bytes).into();
+                } else {
+                    ev["note"] = "larger than 1 GiB: not hashed".into();
+                }
+                out.stdin = Some(file.into());
+                out.evidence = ev;
+            }
+            StdinSpec::Pipe => {
+                let (read, write) = pipe().context("stdin pipe")?;
+                out.stdin = Some(read.into());
+                out.handle = Some(InputHandle::new("pipe", write)?);
+                out.evidence = json!({ "mode": "pipe", "writes": [] });
+            }
+            StdinSpec::Pty => {
+                let (master, slave, name) = open_pty()?;
+                let output = master.try_clone().context("dup pty master")?;
+                out.pty_slave = Some(slave);
+                out.pty_output = Some(output);
+                out.handle = Some(InputHandle::new("pty", master)?);
+                out.evidence = json!({ "mode": "pty", "tty": name, "writes": [] });
+            }
+        }
+        Ok(out)
+    }
+}
+
+/// In the child, after fork and before exec: make the pty slave its controlling
+/// terminal and its stdin, stdout and stderr. Async-signal-safe calls only.
+///
+/// # Safety
+/// Only in a `pre_exec` closure, with `slave` open in the child.
+pub unsafe fn attach_pty_in_child(slave: RawFd) -> std::io::Result<()> {
+    if libc::setsid() < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    if libc::ioctl(slave, libc::TIOCSCTTY as _, 0) < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    for fd in 0..3 {
+        if libc::dup2(slave, fd) < 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+    }
+    Ok(())
+}
+
+/// A close-on-exec pipe: (read end, write end).
+fn pipe() -> Result<(OwnedFd, OwnedFd)> {
+    let mut fds = [0 as RawFd; 2];
+    // SAFETY: `fds` has room for the two descriptors pipe2 writes.
+    if unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC) } != 0 {
+        return Err(std::io::Error::last_os_error().into());
+    }
+    // SAFETY: both descriptors were just created and are owned here.
+    Ok(unsafe { (OwnedFd::from_raw_fd(fds[0]), OwnedFd::from_raw_fd(fds[1])) })
+}
+
+/// A new pseudo-terminal of this (sandboxed) system: (master, slave, slave's name).
+fn open_pty() -> Result<(OwnedFd, OwnedFd, String)> {
+    // SAFETY: plain libc calls on descriptors created and owned here.
+    unsafe {
+        let m = libc::posix_openpt(libc::O_RDWR | libc::O_NOCTTY | libc::O_CLOEXEC);
+        if m < 0 {
+            bail!("posix_openpt: {}", std::io::Error::last_os_error());
+        }
+        let master = OwnedFd::from_raw_fd(m);
+        if libc::grantpt(m) != 0 || libc::unlockpt(m) != 0 {
+            bail!("grantpt/unlockpt: {}", std::io::Error::last_os_error());
+        }
+        let mut buf = [0 as libc::c_char; 128];
+        if libc::ptsname_r(m, buf.as_mut_ptr(), buf.len()) != 0 {
+            bail!("ptsname_r: {}", std::io::Error::last_os_error());
+        }
+        let name = CStr::from_ptr(buf.as_ptr()).to_owned();
+        let s = libc::open(
+            name.as_ptr(),
+            libc::O_RDWR | libc::O_NOCTTY | libc::O_CLOEXEC,
+        );
+        if s < 0 {
+            bail!(
+                "open {}: {}",
+                name.to_string_lossy(),
+                std::io::Error::last_os_error()
+            );
+        }
+        Ok((
+            master,
+            OwnedFd::from_raw_fd(s),
+            name.to_string_lossy().into_owned(),
+        ))
+    }
+}
+
+#[derive(Default)]
+struct State {
+    fd: Option<OwnedFd>,
+    pending: VecDeque<u8>,
+    /// Close the write end once `pending` is flushed.
+    eof: bool,
+    /// The handle was dropped: the writer thread ends.
+    dropped: bool,
+    /// Why the write end was closed early (the reader went away).
+    error: Option<String>,
+    accepted: u64,
+    delivered: u64,
+}
+
+struct Inner {
+    state: Mutex<State>,
+    wake: Condvar,
+}
+
+impl Inner {
+    fn lock(&self) -> std::sync::MutexGuard<'_, State> {
+        self.state.lock().unwrap_or_else(|e| e.into_inner())
+    }
+}
+
+/// The write side of a target's stdin (text, pipe or pty master), with its writer thread.
+pub struct InputHandle {
+    mode: &'static str,
+    inner: Arc<Inner>,
+}
+
+impl InputHandle {
+    fn new(mode: &'static str, fd: OwnedFd) -> Result<Self> {
+        let raw = fd.as_raw_fd();
+        // SAFETY: `raw` is open and owned by `fd`.
+        unsafe {
+            let flags = libc::fcntl(raw, libc::F_GETFL);
+            if flags < 0 || libc::fcntl(raw, libc::F_SETFL, flags | libc::O_NONBLOCK) < 0 {
+                bail!("stdin O_NONBLOCK: {}", std::io::Error::last_os_error());
+            }
+        }
+        let inner = Arc::new(Inner {
+            state: Mutex::new(State {
+                fd: Some(fd),
+                ..State::default()
+            }),
+            wake: Condvar::new(),
+        });
+        let thread_inner = Arc::clone(&inner);
+        std::thread::Builder::new()
+            .name(format!("target-stdin-{mode}"))
+            .spawn(move || writer(&thread_inner))
+            .context("stdin writer thread")?;
+        Ok(Self { mode, inner })
+    }
+
+    /// `text`, `pipe` or `pty`.
+    pub fn mode(&self) -> &'static str {
+        self.mode
+    }
+
+    /// Queue `data` (and, with `eof`, the end of input: the write end is closed once it
+    /// is flushed; a pty gets its end-of-file character, `^D`, instead). Writes what fits
+    /// now without blocking; the writer thread flushes the rest as the target reads.
+    pub fn write(&self, data: &[u8], eof: bool) -> Result<Value> {
+        let mut st = self.inner.lock();
+        if let Some(why) = &st.error {
+            bail!("stdin is closed: {why}");
+        }
+        if st.fd.is_none() || st.eof {
+            bail!("stdin is closed: end of input was already written (eof)");
+        }
+        let mut data = data.to_vec();
+        let pty_eof = eof && self.mode == "pty";
+        if pty_eof {
+            data.push(0x04);
+        }
+        if st.pending.len() + data.len() > MAX_PENDING {
+            bail!(
+                "{} bytes are still pending on stdin (the target is not reading): at most {MAX_PENDING} may wait",
+                st.pending.len()
+            );
+        }
+        st.accepted += data.len() as u64;
+        let mut written = 0usize;
+        if st.pending.is_empty() {
+            written = write_some(&mut st, &data);
+        }
+        st.pending.extend(&data[written..]);
+        if eof && !pty_eof {
+            st.eof = true;
+            if st.pending.is_empty() {
+                st.fd = None;
+            }
+        }
+        let out = json!({
+            "written": written,
+            "pending": st.pending.len(),
+            "closed": st.fd.is_none(),
+        });
+        drop(st);
+        self.inner.wake.notify_all();
+        Ok(out)
+    }
+
+    /// `{mode, accepted, delivered, pending, closed, error?}`.
+    pub fn status(&self) -> Value {
+        let st = self.inner.lock();
+        let mut out = json!({
+            "mode": self.mode,
+            "accepted": st.accepted,
+            "delivered": st.delivered,
+            "pending": st.pending.len(),
+            "closed": st.fd.is_none(),
+        });
+        if let Some(e) = &st.error {
+            out["error"] = e.clone().into();
+        }
+        out
+    }
+}
+
+impl Drop for InputHandle {
+    fn drop(&mut self) {
+        let mut st = self.inner.lock();
+        st.dropped = true;
+        st.fd = None;
+        st.pending.clear();
+        drop(st);
+        self.inner.wake.notify_all();
+    }
+}
+
+/// Write as much of `data` as the descriptor takes now (non-blocking). On a write
+/// error other than "full" the write end is closed and the error kept.
+fn write_some(st: &mut State, data: &[u8]) -> usize {
+    let Some(fd) = st.fd.as_ref() else {
+        return 0;
+    };
+    let raw = fd.as_raw_fd();
+    let mut done = 0;
+    while done < data.len() {
+        // SAFETY: `raw` is open while `st.fd` holds it; the slice is valid.
+        let n = unsafe { libc::write(raw, data[done..].as_ptr().cast(), data.len() - done) };
+        if n > 0 {
+            done += n as usize;
+            continue;
+        }
+        let e = std::io::Error::last_os_error();
+        match e.kind() {
+            ErrorKind::Interrupted => continue,
+            ErrorKind::WouldBlock => break,
+            _ => {
+                st.error = Some(if e.raw_os_error() == Some(libc::EPIPE) {
+                    "the target closed its stdin (EPIPE)".to_string()
+                } else {
+                    format!("write: {e}")
+                });
+                st.fd = None;
+                st.pending.clear();
+                break;
+            }
+        }
+    }
+    st.delivered += done as u64;
+    done
+}
+
+/// The writer thread: flushes `pending` when the target reads, closes the write end
+/// after it for `eof`, and ends when the handle is dropped or the write end closed.
+fn writer(inner: &Inner) {
+    loop {
+        let mut st = inner.lock();
+        while !st.dropped && st.fd.is_some() && st.pending.is_empty() && !st.eof {
+            st = inner.wake.wait(st).unwrap_or_else(|e| e.into_inner());
+        }
+        if st.dropped || st.fd.is_none() {
+            return;
+        }
+        if st.pending.is_empty() {
+            // eof with everything flushed.
+            st.fd = None;
+            return;
+        }
+        let chunk: Vec<u8> = st.pending.iter().take(64 * 1024).copied().collect();
+        let n = write_some(&mut st, &chunk);
+        let queued = st.pending.len();
+        st.pending.drain(..n.min(queued));
+        if n > 0 || st.fd.is_none() {
+            continue;
+        }
+        // Full: wait (unlocked) for room. The descriptor may be closed meanwhile by a
+        // drop; the short timeout and the re-check above end the loop then.
+        let raw = st.fd.as_ref().map(AsRawFd::as_raw_fd);
+        drop(st);
+        if let Some(raw) = raw {
+            let mut pfd = libc::pollfd {
+                fd: raw,
+                events: libc::POLLOUT,
+                revents: 0,
+            };
+            // SAFETY: one pollfd; a stale descriptor only makes poll return early.
+            unsafe { libc::poll(&mut pfd, 1, 20) };
+        } else {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn read_all(fd: OwnedFd) -> Vec<u8> {
+        let mut f = File::from(fd);
+        let mut out = Vec::new();
+        f.read_to_end(&mut out).unwrap();
+        out
+    }
+
+    // A payload many times the pipe's size is accepted without blocking, flushed by
+    // the writer thread as the reader drains it, and ends in EOF.
+    #[test]
+    fn large_text_is_flushed_and_closed_without_blocking() {
+        let (read, write) = pipe().unwrap();
+        let handle = InputHandle::new("text", write).unwrap();
+        let data: Vec<u8> = (0..4 * 1024 * 1024u32).map(|i| (i % 251) as u8).collect();
+        let started = std::time::Instant::now();
+        let out = handle.write(&data, true).unwrap();
+        assert!(started.elapsed() < Duration::from_secs(1), "write blocked");
+        assert!(out["pending"].as_u64().unwrap() > 0, "{out}");
+        let got = std::thread::spawn(move || read_all(read)).join().unwrap();
+        assert_eq!(got.len(), data.len());
+        assert!(got == data);
+        let st = handle.status();
+        assert_eq!(st["closed"], true, "{st}");
+        assert_eq!(st["delivered"], data.len() as u64, "{st}");
+        assert!(handle.write(b"x", false).is_err(), "written after eof");
+    }
+
+    // Dropping the handle closes the write end: a reader sees end of file.
+    #[test]
+    fn drop_closes_the_write_end() {
+        let (read, write) = pipe().unwrap();
+        let handle = InputHandle::new("pipe", write).unwrap();
+        handle.write(b"abc", false).unwrap();
+        drop(handle);
+        assert_eq!(read_all(read), b"abc");
+    }
+
+    #[test]
+    fn stdin_specs_parse() {
+        let none = |_: &str| -> Result<File> { panic!("no file") };
+        assert!(matches!(
+            StdinSpec::parse(None, none).unwrap(),
+            StdinSpec::Null
+        ));
+        assert!(matches!(
+            StdinSpec::parse(Some(&json!("pipe")), none).unwrap(),
+            StdinSpec::Pipe
+        ));
+        assert!(matches!(
+            StdinSpec::parse(Some(&json!({ "text": "1 2\n" })), none).unwrap(),
+            StdinSpec::Text(t) if t == b"1 2\n"
+        ));
+        for bad in [
+            json!("tty"),
+            json!(3),
+            json!({ "text": 1 }),
+            json!({ "text": "a", "file": "b" }),
+        ] {
+            assert!(StdinSpec::parse(Some(&bad), none).is_err(), "{bad}");
+        }
+    }
+}

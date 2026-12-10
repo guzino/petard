@@ -264,6 +264,7 @@ pub fn is_debugger_tool(name: &str) -> bool {
             | "force_return"
             | "signal_policy"
             | "send_signal"
+            | "write_stdin"
             | "maps"
             | "evaluate"
             | "runtime_info"
@@ -393,7 +394,8 @@ pub fn tool_schemas() -> Value {
                     "aslr": { "type": "boolean", "default": false, "description": "Randomize the stack, heap, mmap and PIE base. Default false: launched with ADDR_NO_RANDOMIZE, so addresses from an earlier run still apply" },
                     "memory_profile": { "description": "Allocator and environment profile, a name or an array of names to combine (#506). strict: glibc malloc fills freed memory with 0xa5, tcache off, heap checks (GLIBC_TUNABLES glibc.malloc.perturb=165, tcache_count=0, check=3; LD_PRELOAD libc_malloc_debug.so.0 when the image has it; MALLOC_PERTURB_=165). deterministic: LC_ALL=C and TZ=UTC, ASLR off (refused with aslr: true; the launch fails when ASLR cannot be turned off). Merged with env and the inherited environment: a value from either wins on conflicts, an empty one too (nothing is added to an empty GLIBC_TUNABLES or LD_PRELOAD), and a set MALLOC_PERTURB_ keeps the perturb tunable out. The result echoes profile {name, env_applied, aslr}, also kept on the IR process node. asan comes with #499", "oneOf": [ { "type": "string", "enum": ["default", "strict", "deterministic"] }, { "type": "array", "items": { "type": "string", "enum": ["default", "strict", "deterministic"] } } ], "default": "default" },
                     "stop_at_exit": { "type": "string", "enum": ["process", "threads", "never"], "default": "process", "description": "Stop at the process exit (kind=exiting, after atexit handlers ran; cannot be cancelled), also at each thread exit (threads: kind=thread_exiting), or never" },
-                    "sanitizer": { "type": "string", "enum": ["auto", "off"], "default": "auto", "description": "auto: detect AddressSanitizer and stop at the bad access of its report (kind=sanitizer). off: no abort_on_error/halt_on_error defaults, no run to the entry point, no internal breakpoint (detect_leaks=0 is still set)" }
+                    "sanitizer": { "type": "string", "enum": ["auto", "off"], "default": "auto", "description": "auto: detect AddressSanitizer and stop at the bad access of its report (kind=sanitizer). off: no abort_on_error/halt_on_error defaults, no run to the entry point, no internal breakpoint (detect_leaks=0 is still set)" },
+                    "stdin": { "type": ["string", "object"], "description": "The target's stdin (#495). Absent or \"null\": /dev/null. {\"text\": string}: the text through a pipe, then end of file (a large text is flushed as the target reads; launch never waits). {\"file\": path}: a regular file of the project, relative to the project root, opened read-only (seekable): no absolute path, no .., no symlink on the way. \"pipe\": a pipe that write_stdin feeds. \"pty\": a new pseudo-terminal of the sandbox (never a host terminal) as the target's controlling terminal and its stdin, stdout and stderr (isatty is true; its output, echo included, is read_output's stdout and stderr is merged into it; write_stdin \"\\u0003\" sends SIGINT through the line discipline). The result's stdin {mode, bytes, sha256 (text and file), file, tty, writes} is also on the IR process node; write_stdin appends {bytes, sha256, eof} to writes." }
                 },
                 "required": ["binary"]
             }
@@ -486,6 +488,19 @@ pub fn tool_schemas() -> Value {
                     "stop": { "type": "boolean", "description": "Stop continue and report the signal (kind=signal)." },
                     "pass": { "type": "boolean", "description": "Deliver the signal to the target on resume; false drops it." }
                 }
+            }
+        },
+        {
+            "name": "write_stdin",
+            "description": "Write to the active target's stdin when it was launched with stdin \"pipe\" or \"pty\" (#495); any other target is refused. What the pipe (or the pty's input queue) has room for is written at once, the rest is kept and flushed by a writer thread as the target reads: the call never waits for the target, which may be stopped. Returns written (bytes in the pipe now), pending (bytes still waiting), closed, mode and record {bytes, sha256, eof}, also appended to the launch's stdin.writes and the IR process node (at most 256 records; writes_not_recorded counts the rest). eof: after data, close the pipe once it is flushed, so the target reads end of file (later writes fail); on a pty it sends the end-of-file character ^D instead. On a pty the line discipline applies: \"\\u0003\" (^C) sends SIGINT to the target, which stops continue as a signal under signal_policy, and input is echoed into the output. read_output's stdin {mode, accepted, delivered, pending, closed} shows the progress. reset and detach close the write end.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "data": { "type": "string", "description": "Bytes to write: the string's UTF-8, or with hex true its hex digits" },
+                    "hex": { "type": "boolean", "default": false, "description": "data is hex (\"0a00ff\"), for bytes that are not UTF-8" },
+                    "eof": { "type": "boolean", "default": false, "description": "End the input after data (pipe: close it once flushed; pty: send ^D)" }
+                },
+                "required": ["data"]
             }
         },
         {
@@ -1308,6 +1323,10 @@ pub(crate) async fn call_tool_with_meta(
                 )?;
                 let profile = MemoryProfile::parse(args.get("memory_profile"))?;
                 let sanitizer = SanitizerMode::parse(args.get("sanitizer"))?;
+                let review = &app.review;
+                let stdin = crate::target_input::StdinSpec::parse(args.get("stdin"), |rel| {
+                    review.open_project_file(rel)
+                })?;
                 app.session.launch_profiled(
                     binary,
                     &arg_list,
@@ -1317,6 +1336,7 @@ pub(crate) async fn call_tool_with_meta(
                     stop_at_exit,
                     profile,
                     sanitizer,
+                    stdin,
                 )
             }
             "attach" => {
@@ -1424,6 +1444,24 @@ pub(crate) async fn call_tool_with_meta(
                 };
                 let (stop, pass) = (flag("stop")?, flag("pass")?);
                 app.session.signal_policy(&sigs, stop, pass)
+            }
+            "write_stdin" => {
+                let data = args
+                    .get("data")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| anyhow::anyhow!("data required (a string)"))?;
+                let bytes = match args.get("hex") {
+                    None | Some(Value::Null) | Some(Value::Bool(false)) => data.as_bytes().to_vec(),
+                    Some(Value::Bool(true)) => hex::decode(data.trim())
+                        .map_err(|e| anyhow::anyhow!("data is not hex: {e}"))?,
+                    Some(v) => anyhow::bail!("hex must be a boolean, got {v}"),
+                };
+                let eof = match args.get("eof") {
+                    None | Some(Value::Null) => false,
+                    Some(Value::Bool(b)) => *b,
+                    Some(v) => anyhow::bail!("eof must be a boolean, got {v}"),
+                };
+                app.session.write_stdin(&bytes, eof)
             }
             "send_signal" => {
                 let sig = match args.get("signal") {
