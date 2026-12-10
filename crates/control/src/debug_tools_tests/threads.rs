@@ -53,16 +53,31 @@ async fn breakpoints_survive_system_and_posix_spawn_vfork_children() {
     assert_eq!(out["stdout"]["text"], "ok=3\n", "{out}");
 }
 
+/// A child process killed and reaped when the test lets go of it, panicking or not.
+struct KillOnDrop(std::process::Child);
+
+impl Drop for KillOnDrop {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn attach_to_a_running_descendant_then_detach_leaves_it_running() {
     let _serial = crate::tracer::TEST_SERIAL.lock().await;
     let (state, root) = pthread_state("debug-attach", "spawner", SPAWNER_FIXTURE).await;
     // A descendant of this process, so Yama ptrace_scope=1 allows the attach.
-    let mut child = std::process::Command::new("sleep")
-        .arg("30")
-        .current_dir(&root)
-        .spawn()
-        .expect("spawn sleep");
+    // Killed and reaped on every way out, a failed assert's included: the `sleep 30` left
+    // with PPID 1 after one run (#807) was this child, abandoned by a panic.
+    let mut child = KillOnDrop(
+        std::process::Command::new("sleep")
+            .arg("30")
+            .current_dir(&root)
+            .spawn()
+            .expect("spawn sleep"),
+    );
+    let child = &mut child.0;
     let pid = child.id() as i64;
     let attached = tool(&state, "attach", json!({ "pid": pid })).await;
     assert_eq!(attached["pid"].as_i64(), Some(pid), "{attached}");

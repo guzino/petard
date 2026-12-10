@@ -84,6 +84,8 @@ mod threads_info;
 mod type_layout;
 mod unwind;
 #[cfg(test)]
+pub(crate) use self::attach::DETACH_FAILS_FOR_TEST;
+#[cfg(test)]
 use self::attach::*;
 #[cfg(test)]
 pub(crate) use self::attach_stop::ATTACH_STOP_LIMIT_FOR;
