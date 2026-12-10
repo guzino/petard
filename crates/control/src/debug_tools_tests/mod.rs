@@ -28,6 +28,7 @@
 //! - `maps`: `maps` filters and paging over 2000 regions.
 //! - `memory_view`: The memory view across stops, exits and targets.
 //! - `pins`: Pinned ranges, `changed` and `maps_changed` at stops, `memory_diff`.
+//! - `print_value`: `print_value` and the values `frame_locals` and `type_layout` render.
 //! - `proc_events`: Fork, vfork, exec and clone events on stops.
 //! - `run_to`: `step_over`, `step_out` with the return value, and `run_to`.
 //! - `sanitizer`: AddressSanitizer targets stopped at the bad access.
@@ -84,6 +85,7 @@ mod maps;
 mod memory_profile;
 mod memory_view;
 mod pins;
+mod print_value;
 mod proc_events;
 mod run_to;
 mod sanitizer;
