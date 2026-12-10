@@ -96,7 +96,32 @@ The result reports the effective state, read from `/proc/<pid>/personality` at t
 
 ### Sanitizers
 
-LeakSanitizer stops the world with its own ptrace, which fails while Petard is the tracer: an ASan target would end in a fatal LSan error at exit instead of its normal exit. So `launch` defaults `detect_leaks=0` in `ASAN_OPTIONS` and `LSAN_OPTIONS` (the `env` value, else the inherited one). An unset variable becomes `detect_leaks=0`; a value without `detect_leaks` gets `:detect_leaks=0` appended (`abort_on_error=1` becomes `abort_on_error=1:detect_leaks=0`); an explicit `detect_leaks` is kept. The result lists what Petard set or changed in `env_defaults` (also recorded on the IR process node). An explicit `detect_leaks=1` is kept and returns a `warnings` entry, since LSan will fail at exit. The variables are inherited, so ASan children of a harness are covered too. Add `abort_on_error=1` to `ASAN_OPTIONS` to turn an ASan report into a SIGABRT stop (`kind = "signal"`) with the process still live, instead of an exit.
+LeakSanitizer stops the world with its own ptrace, which fails while Petard is the tracer: an ASan target would end in a fatal LSan error at exit instead of its normal exit. So `launch` defaults `detect_leaks=0` in `ASAN_OPTIONS` and `LSAN_OPTIONS` (the `env` value, else the inherited one). An unset variable becomes `detect_leaks=0`; a value without `detect_leaks` gets `:detect_leaks=0` appended (`abort_on_error=1` becomes `abort_on_error=1:detect_leaks=0`); an explicit `detect_leaks` is kept. The result lists what Petard set or changed in `env_defaults` (also recorded on the IR process node). An explicit `detect_leaks=1` is kept and returns a `warnings` entry, since LSan will fail at exit. The variables are inherited, so ASan children of a harness are covered too.
+
+#### Sanitizer builds (#499)
+
+With `sanitizer: "auto"` (the default) `launch` looks for AddressSanitizer before it spawns the binary: an `__asan_init` symbol in it (clang and `-static-libasan` builds define it, gcc builds import it), or a `DT_NEEDED` `libasan.so` / `libclang_rt.asan`. For an ASan binary it:
+
+- adds `abort_on_error=1` and `halt_on_error=1` to `ASAN_OPTIONS`, each only when the effective value (the `env` value, else the inherited one) does not set that key, so a caller's `abort_on_error=0` wins. They are appended after `detect_leaks=0`, and `env_defaults` shows the result;
+- runs the new process to its ELF entry point, so the loader has mapped `libasan` and ASan has initialized, before `launch` returns (the target is stopped at `_start`, not in the loader);
+- plants an internal breakpoint on `__asan::ReportGenericError`, else `__asan_report_error`, else `__sanitizer::Die`. It is not an agent breakpoint: it has no id in `breakpoint_limits`, the IR or `remove_breakpoint`, and `disassemble` shows its site's original byte with no breakpoint mark.
+
+The result's `sanitizer` is `{tool: "asan", detected_by, asan_options_added, armed, report_function, report_function_addr_hex}` (`armed: false` with a `note` when no report function was found). `sanitizer: "off"` sets none of these options and plants nothing; the `detect_leaks=0` default above still applies.
+
+When ASan finds a bad access, `continue` stops in the report function before the report prints, with the process alive (`read_memory` on the freed or overflowed address works), as `kind = "sanitizer"`:
+
+```json
+"sanitizer": {
+  "tool": "asan", "type": "heap-use-after-free",
+  "addr": 105690555219988, "addr_hex": "0x602000000014", "size": 4, "access": "write",
+  "pc": "0x40140b", "pc_location": "main+0x214 (uaf.c:15)", "frame": 2,
+  "report_function": "__asan::ReportGenericError", "report_text_pending": true
+}
+```
+
+The fields are `ReportGenericError`'s arguments (`pc`=rdi, `addr`=rcx, `is_write`=r8, `access_size`=r9). `pc` is the return address ASan reports, in the user code; `pc_location` labels its call instruction (`pc - 1`), the line of the bad access. `type` comes from the shadow byte at `(addr >> 3) + 0x7fff8000`, read as ASan does (the next granule for a wide access whose first granule is addressable, or past a partially addressable granule): `fd` heap-use-after-free, `fa`/`fb` heap-buffer-overflow, `f1` stack-buffer-underflow, `f2`/`f3` stack-buffer-overflow, `f5` stack-use-after-return, `f8` stack-use-after-scope, `f9` global-buffer-overflow, `f6` initialization-order-fiasco, `f7` use-after-poison, `fc` container-overflow, `ca`/`cb` dynamic-stack-buffer-overflow, `bb` intra-object-overflow, anything else unknown-crash. `frame` is the number of the first backtrace frame whose pc is the report pc: the user frame to pass to `frame_locals`. With only `__sanitizer::Die` to plant on, the report has printed already: the fields come from its text and `report_text_pending` is false.
+
+The next `continue` lets ASan print its report and abort (`abort_on_error=1`): a `kind = "signal"` SIGABRT stop, the process still live, whose `sanitizer` is the report parsed from the captured stderr: `{tool, type, addr_hex, access, size, pc, access_stack, alloc_stack, free_stack, summary, report_text}`. Each stack is `[{frame, pc, location}]` (`location` as ASan prints it, `main /src/uaf.c:8`); `alloc_stack` and `free_stack` appear for heap reports. Because `detect_leaks=0` is set, no LeakSanitizer fatal error follows. An exec drops the internal breakpoint with the old image. MSan, HWASan, UBSan and TSan are not detected.
 
 On some kernels (seen with GCC 12 libasan on WSL2 6.6) PIE ASan binaries can crash or hang at startup, with or without Petard; rebuild with `-no-pie` if that happens.
 
@@ -316,6 +341,8 @@ Empty arguments. Returns language/runtime hints from the binary path, maps and l
 - `native_or_unknown`: only when nothing above matched.
 
 `evidence` maps each hint to what matched, e.g. `{"go": "symbols runtime.main and runtime.goexit", "lua": "symbol lua_newstate"}`.
+
+`sanitizers` lists the sanitizer runtimes in the process: `["asan"]` when `__asan_init` is defined in a loaded module (see [Sanitizer builds](#sanitizer-builds-499)), else `[]`.
 
 `perf_map` is `{path, entries, bytes, truncated, reading}` (`reading`: a large map is still being parsed in the background) when the target has a perf map (see [lookup_symbol](#lookup_symbol)), else `null`; each `jit_regions` row carries `perf_map_entries`, the entries starting in it. Without a perf map, executable anonymous regions add a note naming the switches that make each runtime write one.
 

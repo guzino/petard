@@ -531,7 +531,9 @@ impl DebugSession {
             .map(|s| {
                 s.breakpoints
                     .values()
-                    .filter(|b| matches!(b.kind, BreakpointKind::Software))
+                    .filter(|b| {
+                        matches!(b.kind, BreakpointKind::Software) && b.id != SANITIZER_BP_ID
+                    })
                     .count()
             })
             .unwrap_or(0);
@@ -566,6 +568,9 @@ impl DebugSession {
     }
 
     pub fn remove_breakpoint(&mut self, id: u64) -> Result<serde_json::Value> {
+        if id == SANITIZER_BP_ID {
+            bail!("unknown breakpoint id {id}");
+        }
         let via = self.mem_pid()?;
         let slot = self.active_slot_mut()?;
         let bp = slot

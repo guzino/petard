@@ -65,7 +65,10 @@ fn detect_leaks_flag(options: &str) -> Option<bool> {
 impl DebugSession {
     /// Launch `binary` under ptrace in `cwd` (the project root when the caller has one).
     /// A relative `binary` resolves against `cwd`; stdout/stderr are captured. With
-    /// `aslr` false the target runs with `ADDR_NO_RANDOMIZE` (gdb's default).
+    /// `aslr` false the target runs with `ADDR_NO_RANDOMIZE` (gdb's default). With
+    /// `sanitizer` auto an ASan binary is run to its entry point and armed to stop at
+    /// the bad access of a report (#499, `sanitizer.rs`).
+    #[allow(clippy::too_many_arguments)]
     pub fn launch(
         &mut self,
         binary: &str,
@@ -74,6 +77,7 @@ impl DebugSession {
         cwd: Option<&Path>,
         aslr: bool,
         stop_at_exit: StopAtExit,
+        sanitizer: SanitizerMode,
     ) -> Result<serde_json::Value> {
         // Phase 3: allow multiple live targets; new launch becomes active.
         self.sweep_dead_targets();
@@ -90,7 +94,15 @@ impl DebugSession {
             );
         }
         let binary = resolved.to_string_lossy().into_owned();
-        let (env_defaults, warnings) = sanitizer_env_defaults(env, |k| std::env::var(k).ok());
+        let (mut env_defaults, mut warnings) =
+            sanitizer_env_defaults(env, |k| std::env::var(k).ok());
+        let asan = match sanitizer {
+            SanitizerMode::Auto => asan_in_binary(&binary),
+            SanitizerMode::Off => None,
+        };
+        let asan_added = asan
+            .map(|_| asan_stop_defaults(&mut env_defaults, env, |k| std::env::var(k).ok()))
+            .unwrap_or_default();
 
         // Use Command::pre_exec (runs in the child after fork) so we never
         // call fork() directly from the multithreaded tokio runtime.
@@ -145,6 +157,16 @@ impl DebugSession {
             ),
         )
         .context("setoptions")?;
+        // libasan is mapped once the loader has run: arm at the entry point.
+        let asan = asan.filter(|_| match run_to_entry(child) {
+            Ok(_) => true,
+            Err(e) => {
+                warnings.push(format!(
+                    "ASan detected but the target did not reach its entry point, so no sanitizer stop is armed: {e:#}"
+                ));
+                false
+            }
+        });
 
         let raw = child.as_raw();
         let persona = launch_env::read_personality(raw);
@@ -169,6 +191,7 @@ impl DebugSession {
                 timeout_stop_unanswered: false,
                 output: Some(Arc::clone(&output)),
                 env_defaults: env_defaults.clone(),
+                sanitizer: None,
                 stop_at_exit,
                 final_state: None,
                 process_exit_claimed: false,
@@ -187,6 +210,7 @@ impl DebugSession {
         let maps = self.maps().map_err(|e| self.escalate_gone(e))?;
         self.sync_ir_maps(&maps, &process_id);
         let _ = self.refresh_threads_ir(&process_id);
+        let sanitizer = asan.map(|why| self.arm_sanitizer(why, &asan_added));
         let mut result = serde_json::json!({
             "pid": raw,
             "binary": binary,
@@ -199,7 +223,9 @@ impl DebugSession {
             "auxv_random": self.auxv_random(child),
             "env_digest": launch_env::env_digest(raw),
         });
-        let mut warnings = warnings;
+        if let Some(s) = sanitizer {
+            result["sanitizer"] = s;
+        }
         if let Some(err) = aslr_fields.get("aslr_error").and_then(Value::as_str) {
             warnings.push(err.to_string());
         }

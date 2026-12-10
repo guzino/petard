@@ -1,0 +1,231 @@
+// Copyright 2026 Guzino (https://github.com/guzino)
+// SPDX-License-Identifier: Apache-2.0
+
+//! AddressSanitizer targets stopped at the bad access (#499).
+
+use super::*;
+
+/// A heap-use-after-free write, or with `overflow` a heap-buffer-overflow read. Prints
+/// the heap pointer first so the test knows the bad address.
+const ASAN_FIXTURE: &str = r#"#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+int main(int argc, char **argv) {
+    int *p = malloc(4 * sizeof(int));
+    p[0] = 7;
+    printf("p=%p\n", (void *)p);
+    fflush(stdout);
+    if (argc > 1 && strcmp(argv[1], "overflow") == 0) {
+        volatile int v = p[4]; /* OVERFLOW */
+        printf("%d\n", v);
+        return 0;
+    }
+    free(p);
+    p[1] = 42; /* UAF */
+    printf("after\n");
+    return 0;
+}
+"#;
+
+/// 1-based line of `marker` in `ASAN_FIXTURE`.
+fn fixture_line(marker: &str) -> usize {
+    ASAN_FIXTURE
+        .lines()
+        .position(|l| l.contains(marker))
+        .expect("marker in fixture")
+        + 1
+}
+
+/// The `p=0x...` pointer the fixture printed, from the stop's and earlier output.
+async fn printed_pointer(state: &Arc<Mutex<AppState>>) -> u64 {
+    let out = tool(state, "read_output", json!({})).await;
+    let line = text(&out["stdout"]["text"])
+        .lines()
+        .find_map(|l| l.strip_prefix("p=0x"))
+        .unwrap_or_else(|| panic!("pointer line in {out}"));
+    u64::from_str_radix(line.trim(), 16).unwrap()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn asan_uaf_stops_alive_at_the_bad_access() {
+    let _serial = crate::tracer::TEST_SERIAL.lock().await;
+    let base = scratch("debug-asan-stop");
+    let workspace = base.join("workspace");
+    let root = workspace.join("projects").join("p1");
+    std::fs::create_dir_all(&root).unwrap();
+    let state = Arc::new(Mutex::new(AppState::new(workspace, base.join("review"))));
+    {
+        let mut app = state.lock().await;
+        let AppState {
+            session, review, ..
+        } = &mut *app;
+        review
+            .register_session("p1", &root, None, &session.ir)
+            .expect("review session");
+    }
+    std::fs::write(root.join("uaf.c"), ASAN_FIXTURE).unwrap();
+    // -no-pie: as in `asan_target_runs_to_exit_under_launch`, GCC 12's libasan can crash
+    // at startup of a PIE binary on kernels with 32-bit mmap ASLR (WSL2 6.6).
+    let built = std::process::Command::new("gcc")
+        .args(["-fsanitize=address", "-g", "-no-pie", "-o", "uaf", "uaf.c"])
+        .current_dir(&root)
+        .output()
+        .expect("gcc available (run in the Docker test container)");
+    if !built.status.success() {
+        eprintln!(
+            "skipping: -fsanitize=address does not link here (libasan missing?): {}",
+            String::from_utf8_lossy(&built.stderr)
+        );
+        return;
+    }
+    let clear = json!({ "ASAN_OPTIONS": "", "LSAN_OPTIONS": "" });
+
+    // Use after free: stopped in ASan's report function, before the report prints.
+    let launched = tool(&state, "launch", json!({ "binary": "uaf", "env": clear })).await;
+    let san = &launched["sanitizer"];
+    assert_eq!(san["tool"], "asan", "{launched}");
+    assert_eq!(san["armed"], true, "{launched}");
+    assert_eq!(
+        san["report_function"], "__asan::ReportGenericError",
+        "{launched}"
+    );
+    assert_eq!(
+        launched["env_defaults"]["ASAN_OPTIONS"], "detect_leaks=0:abort_on_error=1:halt_on_error=1",
+        "{launched}"
+    );
+    // The internal breakpoint is not the agent's.
+    let limits = tool(&state, "breakpoint_limits", json!({})).await;
+    assert_eq!(limits["software"]["used"], 0, "{limits}");
+    let info = tool(&state, "runtime_info", json!({})).await;
+    assert_eq!(info["sanitizers"], json!(["asan"]), "{info}");
+
+    let stop = cont(&state).await;
+    let reason = &stop["stop_reason"];
+    assert_eq!(reason["kind"], "sanitizer", "{stop}");
+    assert!(reason["breakpoint_id"].is_null(), "{stop}");
+    let s = &reason["sanitizer"];
+    let p = printed_pointer(&state).await;
+    assert_eq!(s["type"], "heap-use-after-free", "{stop}");
+    assert_eq!(s["addr"], p + 4, "p[1] of p={p:#x}: {stop}");
+    assert_eq!(s["access"], "write", "{stop}");
+    assert_eq!(s["size"], 4, "{stop}");
+    assert_eq!(s["report_text_pending"], true, "{stop}");
+    let uaf_line = format!("uaf.c:{})", fixture_line("/* UAF */"));
+    assert!(
+        text(&s["pc_location"]).starts_with("main+")
+            && text(&s["pc_location"]).ends_with(&uaf_line),
+        "{stop}"
+    );
+    // Alive: the freed object reads, and the user frame's locals are there.
+    let mem = tool(
+        &state,
+        "read_memory",
+        json!({ "addr": s["addr_hex"].clone(), "len": 4 }),
+    )
+    .await;
+    assert!(!mem.is_null(), "{mem}");
+    let frame = s["frame"]
+        .as_u64()
+        .unwrap_or_else(|| panic!("frame: {stop}"));
+    let locals = tool(&state, "frame_locals", json!({ "frame": frame })).await;
+    assert!(locals.to_string().contains("local p: int *"), "{locals}");
+    let out = tool(&state, "read_output", json!({})).await;
+    assert!(!out.to_string().contains("AddressSanitizer"), "{out}");
+
+    // Continuing prints the report and aborts: the SIGABRT stop parses it.
+    let stop = cont(&state).await;
+    let reason = &stop["stop_reason"];
+    assert_eq!(reason["kind"], "signal", "{stop}");
+    assert_eq!(reason["signal"], "SIGABRT", "{stop}");
+    let s = &reason["sanitizer"];
+    assert_eq!(s["type"], "heap-use-after-free", "{stop}");
+    assert_eq!(s["access"], "write", "{stop}");
+    let has_user_frame = |stack: &Value, line: usize| {
+        let want = format!("uaf.c:{line}");
+        stack.as_array().is_some_and(|frames| {
+            frames
+                .iter()
+                .any(|f| f["frame"].is_u64() && text(&f["location"]).contains(&want))
+        })
+    };
+    let alloc_line = fixture_line("malloc(");
+    let free_line = fixture_line("free(p)");
+    assert!(has_user_frame(&s["alloc_stack"], alloc_line), "{stop}");
+    assert!(has_user_frame(&s["free_stack"], free_line), "{stop}");
+    assert!(
+        has_user_frame(&s["access_stack"], fixture_line("/* UAF */")),
+        "{stop}"
+    );
+    let end = cont_to_exit(&state).await;
+    assert_eq!(end["stop_reason"]["kind"], "signaled", "{end}");
+    let out = tool(&state, "read_output", json!({})).await;
+    assert!(!out.to_string().contains("LeakSanitizer"), "{out}");
+    tool(&state, "reset", json!({})).await;
+
+    // Heap buffer overflow read.
+    let launched = tool(
+        &state,
+        "launch",
+        json!({ "binary": "uaf", "args": ["overflow"], "env": clear }),
+    )
+    .await;
+    assert_eq!(launched["sanitizer"]["armed"], true, "{launched}");
+    let stop = cont(&state).await;
+    let s = &stop["stop_reason"]["sanitizer"];
+    assert_eq!(stop["stop_reason"]["kind"], "sanitizer", "{stop}");
+    assert_eq!(s["type"], "heap-buffer-overflow", "{stop}");
+    assert_eq!(s["access"], "read", "{stop}");
+    assert_eq!(s["addr"], printed_pointer(&state).await + 16, "{stop}");
+    let overflow_line = format!("uaf.c:{})", fixture_line("/* OVERFLOW */"));
+    assert!(text(&s["pc_location"]).ends_with(&overflow_line), "{stop}");
+    tool(&state, "reset", json!({})).await;
+
+    // The caller's keys win.
+    let launched = tool(
+        &state,
+        "launch",
+        json!({ "binary": "uaf", "env": { "ASAN_OPTIONS": "abort_on_error=0", "LSAN_OPTIONS": "" } }),
+    )
+    .await;
+    assert_eq!(
+        launched["env_defaults"]["ASAN_OPTIONS"], "abort_on_error=0:detect_leaks=0:halt_on_error=1",
+        "{launched}"
+    );
+    assert_eq!(
+        launched["sanitizer"]["asan_options_added"],
+        json!(["halt_on_error=1"]),
+        "{launched}"
+    );
+    tool(&state, "reset", json!({})).await;
+
+    // sanitizer=off: no options beyond detect_leaks=0, nothing planted, ASan exits.
+    let launched = tool(
+        &state,
+        "launch",
+        json!({ "binary": "uaf", "env": clear, "sanitizer": "off" }),
+    )
+    .await;
+    assert!(launched.get("sanitizer").is_none(), "{launched}");
+    assert_eq!(
+        launched["env_defaults"]["ASAN_OPTIONS"], "detect_leaks=0",
+        "{launched}"
+    );
+    let end = cont_to_exit(&state).await;
+    assert_eq!(end["stop_reason"]["kind"], "exited", "{end}");
+    assert_eq!(end["stop_reason"]["exit_code"], 1, "{end}");
+    let out = tool(&state, "read_output", json!({})).await;
+    assert!(
+        text(&out["stderr"]["text"]).contains("heap-use-after-free"),
+        "{out}"
+    );
+    let bad = call_tool(
+        "launch",
+        json!({ "binary": "uaf", "sanitizer": "on" }),
+        &state,
+    )
+    .await;
+    assert!(
+        bad.is_err_and(|e| e.to_string().contains("sanitizer must be")),
+        "bad sanitizer value refused"
+    );
+}
