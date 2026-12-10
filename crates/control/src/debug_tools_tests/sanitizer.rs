@@ -530,7 +530,9 @@ async fn asan_shadow_names_freed_and_redzone_bytes_and_poison_traps_next_access(
     assert_eq!(poisoned["ok"], true, "{poisoned}");
     assert_eq!(poisoned["shadow_before"], "00", "{poisoned}");
     assert_eq!(poisoned["shadow_after"], "f7", "{poisoned}");
-    assert_eq!(poisoned["addr"], ((s + 8) >> 3) + 0x7fff_8000, "{poisoned}");
+    assert_eq!(poisoned["addr"], s + 8, "{poisoned}");
+    assert_eq!(poisoned["addr_hex"], format!("0x{:x}", s + 8), "{poisoned}");
+    assert_eq!(poisoned["shadow_addr"], ((s + 8) >> 3) + 0x7fff_8000, "{poisoned}");
     let shown = tool(&state, "asan_shadow", json!({ "addr": s, "len": 16 })).await;
     assert_eq!(shown["first_bad"], format!("0x{:x}", s + 8), "{shown}");
     assert_eq!(shown["reason"], "user poisoned (f7)", "{shown}");
@@ -593,6 +595,12 @@ async fn asan_shadow_names_freed_and_redzone_bytes_and_poison_traps_next_access(
     .await;
     assert_eq!(un["shadow_before"], "0000", "{un}");
     assert_eq!(un["shadow_after"], "0000", "{un}");
+    // `addr` and `addr_hex` name the same application address; the shadow's is apart.
+    assert_eq!(un["addr"].as_u64(), Some(b), "{un}");
+    assert_eq!(un["addr_hex"], format!("0x{b:x}"), "{un}");
+    let shadow = un["shadow_addr"].as_u64().expect("shadow_addr");
+    assert_eq!(un["shadow_addr_hex"], format!("0x{shadow:x}"), "{un}");
+    assert_eq!(shadow, (b >> 3) + 0x7fff_8000, "{un}");
     assert!(un.get("warning").is_none(), "{un}");
     let still = tool(&state, "asan_shadow", json!({ "addr": b, "len": 64 })).await;
     assert_eq!(still["addressable"], true, "{still}");

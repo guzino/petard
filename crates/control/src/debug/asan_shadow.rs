@@ -191,8 +191,13 @@ impl DebugSession {
             anyhow!("the shadow of 0x{addr:x} (at 0x{at:x}) is not readable: {e:#}")
         })?;
         let (new, note) = shadow::poison_bytes(len, &old, unpoison);
+        // `addr` / `addr_hex` are the application address asked for; the shadow write's
+        // own address is `shadow_addr` / `shadow_addr_hex` (#832 review: `addr` was the
+        // shadow address while `addr_hex` was the application one).
         let mut info = serde_json::json!({
+            "addr": addr,
             "addr_hex": format!("0x{addr:x}"),
+            "shadow_addr": at,
             "len": len,
             "unpoison": unpoison,
             "shadow_addr_hex": format!("0x{at:x}"),
@@ -204,7 +209,7 @@ impl DebugSession {
         if let Some(note) = note {
             info["tail_note"] = note.into();
         }
-        if let Some(w) = shadow::unpoison_warning(&old, &new) {
+        if let Some(w) = shadow::shadow_change_warning(&old, &new, unpoison) {
             info["warning"] = w.into();
         }
         Ok((at, hex::encode(&new), old, info))

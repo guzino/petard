@@ -1020,6 +1020,8 @@ impl DebugSession {
     }
 
     fn forget_pid(&mut self, pid: i32, state: &str) {
+        // Its pins never bind to a later target with this pid (#837).
+        self.pins.forget(pid, state);
         // Its dirty_pages arm and copy go with it (#841).
         self.dirty.forget(pid, state);
         self.guards_forget(pid);

@@ -33,14 +33,13 @@
           },
           "memory_profile": {
             "default": "default",
-            "description": "Allocator and environment profile, a name or an array of names to combine (#506). strict: glibc malloc fills freed memory with 0xa5, tcache off, heap checks (GLIBC_TUNABLES glibc.malloc.perturb=165, tcache_count=0, check=3; LD_PRELOAD libc_malloc_debug.so.0 when the image has it; MALLOC_PERTURB_=165). deterministic: LC_ALL=C and TZ=UTC, ASLR off (refused with aslr: true; the launch fails when ASLR cannot be turned off). Merged with env and the inherited environment: a value from either wins on conflicts, an empty one too (nothing is added to an empty GLIBC_TUNABLES or LD_PRELOAD), and a set MALLOC_PERTURB_ keeps the perturb tunable out. asan (AddressSanitizer builds only; refused for any other binary): ASAN_OPTIONS detect_leaks=0:abort_on_error=1:halt_on_error=1 and LSAN_OPTIONS detect_leaks=0, each key only when env or the inherited value does not set it (the options launch sets for a detected ASan build anyway, applied with sanitizer=off too), echoed in env_applied. With asan or a detected ASan build, strict leaves its glibc malloc settings out (skipped). The result echoes profile {name, env_applied, aslr, skipped?, note?}, also kept on the IR process node.",
+            "description": "Allocator and environment profile, a name or an array of names to combine (#506). strict: glibc malloc fills freed memory with 0xa5, tcache off, heap checks (GLIBC_TUNABLES glibc.malloc.perturb=165, tcache_count=0, check=3; LD_PRELOAD libc_malloc_debug.so.0 when the image has it; MALLOC_PERTURB_=165). deterministic: LC_ALL=C and TZ=UTC, ASLR off (refused with aslr: true; the launch fails when ASLR cannot be turned off). Merged with env and the inherited environment: a value from either wins on conflicts, an empty one too (nothing is added to an empty GLIBC_TUNABLES or LD_PRELOAD), and a set MALLOC_PERTURB_ keeps the perturb tunable out. The result echoes profile {name, env_applied, aslr}, also kept on the IR process node. asan comes with #499",
             "oneOf": [
               {
                 "enum": [
                   "default",
                   "strict",
-                  "deterministic",
-                  "asan"
+                  "deterministic"
                 ],
                 "type": "string"
               },
@@ -49,8 +48,7 @@
                   "enum": [
                     "default",
                     "strict",
-                    "deterministic",
-                    "asan"
+                    "deterministic"
                   ],
                   "type": "string"
                 },
@@ -418,64 +416,7 @@
       "name": "write_memory"
     },
     {
-      "description": "AddressSanitizer targets only (#500): read ASan's shadow memory for [addr, addr+len) of a stopped target and say whether every byte is addressable, and if not, why. Shadow address (addr >> 3) + offset; the offset is read from __asan_shadow_memory_dynamic_address, else the x86-64 default 0x7fff8000. Returns addressable (from the shadow only: it does not mean the address is mapped), first_bad (\"0x...\", the first unaddressable byte), reason (its granule's shadow byte named: addressable (00), partial: first N of 8 bytes addressable (0N), heap redzone (fa, ASan marks both sides of a chunk with it), heap right redzone (fb), freed heap (fd), stack left/mid/right redzone (f1/f2/f3), stack after return (f5), stack use after scope (f8), global redzone (f9), global init order (f6), user poisoned (f7), container overflow (fc), array cookie (ac), intra-object redzone (bb), left/right alloca redzone (ca/cb), ASan internal (fe), unknown poison), region {start, end, class, capped?} (the run of granules with that same shadow byte around first_bad, else around addr; a partially addressable granule is a run of one), map (up to 3 lines of 8 shadow bytes, 64 application bytes each, the granule of interest in brackets), shadow_addr_hex, shadow_offset_hex and shadow_offset_source. Refused on a target without the ASan runtime, and for addresses outside ASan's application memory (the shadow and the shadow gap).",
-      "inputSchema": {
-        "properties": {
-          "addr": {
-            "description": "Address: integer, \"0x..\" hex, symbol, symbol+off, module!symbol, file:line, or a register expression ($rip, $rsp+0x20, *(u64)$rsp)",
-            "type": [
-              "integer",
-              "string"
-            ]
-          },
-          "len": {
-            "default": 8,
-            "description": "Bytes from addr to check",
-            "maximum": 65536,
-            "minimum": 1,
-            "type": "integer"
-          }
-        },
-        "required": [
-          "addr"
-        ],
-        "type": "object"
-      },
-      "name": "asan_shadow"
-    },
-    {
-      "description": "AddressSanitizer targets only (#500): poison (or with unpoison: true, unpoison) [addr, addr+len) in ASan's shadow, as __asan_poison_memory_region / __asan_unpoison_memory_region would, so the target's next access to it stops continue with kind=sanitizer, type use-after-poison. addr must be 8-byte aligned (ASan poisons whole granules; an unaligned addr is refused with the aligned ranges to use instead). Whole granules become f7 (00 to unpoison); a last partial granule is poisoned only when none of its bytes past the range is addressable (else it is left, tail_note says why); unpoisoning widens a partially addressable or poisoned last granule to at least its first len % 8 bytes and leaves a fully addressable one (00) as it is. Unpoisoning over ASan's own markings (freed heap fd, heap redzones fa/fb, stack redzones f1/f2/f3, stack after return f5, use after scope f8, global redzone f9) returns a warning naming them: ASan no longer detects bad accesses there. The shadow write is a memory write like write_memory: recorded in the memory ledger (tool asan_poison, before and after bytes) and as an IR Patch node, refused at the exit stop. Returns ok, the shadow write's addr and len, addr_hex, len, unpoison, shadow_addr_hex, granules, shadow_before, shadow_after, tail_note and warning. Refused on a target without the ASan runtime and for addresses outside ASan's application memory.",
-      "inputSchema": {
-        "properties": {
-          "addr": {
-            "description": "Address: integer, \"0x..\" hex, symbol, symbol+off, module!symbol, file:line, or a register expression ($rip, $rsp+0x20, *(u64)$rsp)",
-            "type": [
-              "integer",
-              "string"
-            ]
-          },
-          "len": {
-            "description": "Bytes from addr",
-            "maximum": 1048576,
-            "minimum": 1,
-            "type": "integer"
-          },
-          "unpoison": {
-            "default": false,
-            "description": "Make the range addressable again instead",
-            "type": "boolean"
-          }
-        },
-        "required": [
-          "addr",
-          "len"
-        ],
-        "type": "object"
-      },
-      "name": "asan_poison"
-    },
-    {
-      "description": "Pin a memory range of the active target (#501): its bytes are kept, and every stop continue or step hands back re-reads it and lists what changed since the target's previous stop in stop_reason.changed (absent when nothing did). With type (a struct, union or typedef in the main executable's DWARF) and no len, len is sizeof(type) and changes are named per field ({pin, label, field, addr_hex, old, new}; non-scalar fields as old_hex/new_hex), nested members dotted (hdr.len); without type, per span of changed bytes ({pin, addr_hex, span: \"+0x8..+0xf\", old_hex, new_hex}). Hex shows at most 32 bytes (bytes gives the full length); at most 20 rows per stop (changed_truncated, changed_total). A pin that cannot be read at a stop stays a pin: the stop reports {pin, unreadable, error} once, and the next readable stop is compared with the last bytes read. An exec drops the target's pins (stop_reason.pins_dropped). Pins of a target that exited keep their last snapshot until the next pin_memory or unpin_memory. At most 32 pins and 65536 pinned bytes per session. Cost: one process_vm_readv per pin per reported stop; auto-resumed hits (log breakpoints, false conditions) read nothing. Returns {pin_id, target, addr, addr_hex, len, type, fields, label, pins, pinned_bytes}.",
+      "description": "Pin a memory range of the active target (#501): its bytes are kept, and every stop continue or step hands back re-reads it and lists what changed since the target's previous stop in stop_reason.changed (absent when nothing did). With type (a struct, union or typedef in the main executable's DWARF) and no len, len is sizeof(type) and changes are named per field ({pin, label, field, addr_hex, old, new}; non-scalar fields as old_hex/new_hex), nested members dotted (hdr.len); without type, per span of changed bytes ({pin, addr_hex, span: \"+0x8..+0xf\", old_hex, new_hex}). Hex shows at most 32 bytes (bytes gives the full length); at most 20 rows per stop (changed_truncated, changed_total). A pin that cannot be read at a stop stays a pin: the stop reports {pin, unreadable, error} once, and the next readable stop is compared with the last bytes read. When only some of its pages read (part unmapped), those pages are still compared and the row adds unreadable_ranges ([\"+0x1000..+0x1fff\"]), reported again when they change. An exec drops the target's pins (stop_reason.pins_dropped). Pins of a target that exited keep their last snapshot, marked ended, until the next pin_memory or unpin_memory; detach and reset drop the target's pins, so they never come back on a later target with the same pid. At most 32 pins and 65536 pinned bytes per session. Cost: one process_vm_readv per pin per reported stop; auto-resumed hits (log breakpoints, false conditions) read nothing. Returns {pin_id, target, addr, addr_hex, len, type, fields, label, pins, pinned_bytes}.",
       "inputSchema": {
         "properties": {
           "addr": {
@@ -486,7 +427,8 @@
             ]
           },
           "label": {
-            "description": "Shown on every row of this pin",
+            "description": "Shown on every row of this pin; at most 128 characters",
+            "maxLength": 128,
             "type": "string"
           },
           "len": {
@@ -526,7 +468,7 @@
       "name": "unpin_memory"
     },
     {
-      "description": "The session's pins (#501): [{pin_id, target, live, addr, addr_hex, len, type, fields, label, unreadable, error}], count, pinned_bytes, max_pins (32), max_pinned_bytes (65536).",
+      "description": "The session's pins (#501): [{pin_id, target, live, addr, addr_hex, len, type, fields, label, unreadable, error, ended}] (ended: how its target left, exited or signaled), count, pinned_bytes, max_pins (32), max_pinned_bytes (65536).",
       "inputSchema": {
         "properties": {},
         "type": "object"
@@ -534,7 +476,7 @@
       "name": "list_pins"
     },
     {
-      "description": "Compare pinned ranges now (#501), on demand, without moving their snapshots: since last_stop (default; what the next stop would report), since pin (the bytes when pinned), or against {target: \"pid:N\"}: the same addresses in another target of this session, e.g. a fork child after attach (the same addresses are valid after fork); rows then read old from that target and new from this one. Rows as in stop_reason.changed (per field with type, else per byte span), at most 200 (truncated, changed_total). pins: [{pin, live, changed, unreadable, unreadable_in_other, error}]. A pin of a target that exited compares its last snapshot.",
+      "description": "Compare pinned ranges now (#501), on demand, without moving their snapshots: since last_stop (default; what the next stop would report), since pin (the bytes when pinned), or against {target: \"pid:N\"}: the same addresses in another target of this session, e.g. a fork child after attach (the same addresses are valid after fork); rows then read old from that target and new from this one. Rows as in stop_reason.changed (per field with type, else per byte span), at most 200 (truncated, changed_total). pins: [{pin, live, changed, unreadable, unreadable_ranges, unreadable_in_other, error}]; pages in unreadable_ranges show no change. A pin of a target that exited compares its last snapshot.",
       "inputSchema": {
         "properties": {
           "against": {

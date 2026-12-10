@@ -138,10 +138,12 @@ pub fn poison_bytes(len: u64, old: &[u8], unpoison: bool) -> (Vec<u8>, Option<St
     (new, note)
 }
 
-/// When a shadow write turns ASan's own markings into addressable memory: freed heap,
-/// heap redzones, stack redzones and scopes, global redzones. Names each kind cleared
-/// (with its granule count), since ASan stops reporting bugs there.
-pub fn unpoison_warning(old: &[u8], new: &[u8]) -> Option<String> {
+/// When a shadow write changes ASan's own markings (freed heap, heap redzones, stack
+/// redzones and scopes, global redzones), naming each kind (with its granule count).
+/// Unpoisoning makes them addressable, so ASan stops reporting bugs there; poisoning
+/// replaces them with user poison (`f7`), so a bad access there is still caught but
+/// reported as use-after-poison instead of its own kind.
+pub fn shadow_change_warning(old: &[u8], new: &[u8], unpoison: bool) -> Option<String> {
     let mut cleared: Vec<(u8, usize)> = Vec::new();
     for (&o, &n) in old.iter().zip(new) {
         let asans_own = matches!(
@@ -162,11 +164,19 @@ pub fn unpoison_warning(old: &[u8], new: &[u8]) -> Option<String> {
         .iter()
         .map(|(b, n)| format!("{} x{n}", describe(*b)))
         .collect();
-    Some(format!(
-        "unpoisoning cleared ASan's own shadow ({}): ASan will no longer detect bad \
-         accesses there",
-        names.join(", ")
-    ))
+    let names = names.join(", ");
+    Some(if unpoison {
+        format!(
+            "unpoisoning cleared ASan's own shadow ({names}): ASan will no longer detect bad \
+             accesses there"
+        )
+    } else {
+        format!(
+            "poisoning replaced ASan's own shadow ({names}) with user poison (f7): bad \
+             accesses there are still detected, but reported as use-after-poison instead of \
+             their own kind, and unpoisoning these bytes later makes them addressable"
+        )
+    })
 }
 
 #[cfg(test)]
@@ -229,10 +239,18 @@ mod tests {
         assert_eq!(poison_bytes(4, &[0], true).0, [0]);
         assert_eq!(poison_bytes(4, &[0xfd], true).0, [4]);
         // Clearing ASan's own markings warns; clearing user poison does not.
-        let w = unpoison_warning(&[0xfd, 0xfd, 0xfa], &[0, 0, 0]).unwrap();
+        let w = shadow_change_warning(&[0xfd, 0xfd, 0xfa], &[0, 0, 0], true).unwrap();
+        assert!(w.starts_with("unpoisoning cleared"), "{w}");
         assert!(w.contains("freed heap (fd) x2"), "{w}");
         assert!(w.contains("heap redzone (fa) x1"), "{w}");
         assert!(w.contains("no longer detect"), "{w}");
-        assert_eq!(unpoison_warning(&[0xf7, 0], &[0, 0]), None);
+        assert_eq!(shadow_change_warning(&[0xf7, 0], &[0, 0], true), None);
+        // #832 review: poisoning over a redzone says what poisoning did, not unpoisoning.
+        let w = shadow_change_warning(&[0xfa, 0xfa, 0], &[0xf7, 0xf7, 0xf7], false).unwrap();
+        assert!(w.starts_with("poisoning replaced ASan's own shadow"), "{w}");
+        assert!(w.contains("heap redzone (fa) x2"), "{w}");
+        assert!(w.contains("use-after-poison"), "{w}");
+        assert!(!w.contains("unpoisoning cleared"), "{w}");
+        assert_eq!(shadow_change_warning(&[0, 0xf7], &[0xf7, 0xf7], false), None);
     }
 }
