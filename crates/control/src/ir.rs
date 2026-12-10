@@ -37,10 +37,12 @@ impl MemoryConstraintSpec {
     /// Whether `[addr, addr + len)` shares a byte with the guarded range (#503). An empty
     /// write overlaps nothing; ranges ending at `u64::MAX` do not wrap.
     pub fn overlaps(&self, addr: u64, len: u64) -> bool {
+        // Compare last bytes, inclusive, so a range that ends at the top of the address
+        // space still holds its final byte.
         len > 0
             && self.len > 0
-            && addr < self.addr.saturating_add(self.len)
-            && self.addr < addr.saturating_add(len)
+            && addr <= self.addr.saturating_add(self.len - 1)
+            && self.addr <= addr.saturating_add(len - 1)
     }
 
     pub fn validate(&self) -> Result<(), String> {
@@ -2177,9 +2179,6 @@ mod tests {
         assert_eq!(g.nodes[&human].props["active"], true);
     }
 
-    /// The review's probe: MCP `apply_constraint` with the key of a person's constraint used
-    /// to overwrite its text and author. It is refused and the constraint is untouched,
-    /// active or retired; the agent's own keys and other projects still work (#778).
     #[test]
     fn guard_overlap_counts_shared_bytes_only() {
         let g = MemoryConstraintSpec {
@@ -2314,6 +2313,9 @@ mod tests {
         assert!(g.write_guards_hit("pid:7", 0x1000, 1).is_empty());
     }
 
+    /// The review's probe: MCP `apply_constraint` with the key of a person's constraint used
+    /// to overwrite its text and author. It is refused and the constraint is untouched,
+    /// active or retired; the agent's own keys and other projects still work (#778).
     #[test]
     fn the_agent_cannot_overwrite_a_human_constraint() {
         let mut g = IrGraph::default();
