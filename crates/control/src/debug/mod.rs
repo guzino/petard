@@ -75,6 +75,7 @@ mod fp_regs;
 mod heap_glibc;
 mod hit_log;
 mod hwdebug;
+mod internal_ids;
 mod ir_sync;
 mod launch;
 mod leftover;
@@ -84,6 +85,7 @@ mod memory_profile;
 mod pins;
 mod proc_events;
 mod resume;
+mod run_to;
 mod runtime_info;
 mod sanitizer;
 mod signal_ops;
@@ -132,6 +134,7 @@ pub(crate) use self::step_off::REPLANT_ESRCH_ONCE_FOR;
 /// Tests only: `resume::TIMEOUT_STOP_GRACE`, for the test helpers' deadlines (#707).
 #[cfg(test)]
 pub(crate) const TIMEOUT_STOP_GRACE_FOR_TEST: Duration = TIMEOUT_STOP_GRACE;
+use self::internal_ids::*;
 #[cfg(test)]
 use self::runtime_info::*;
 use self::signal_ops::*;
@@ -882,7 +885,7 @@ impl DebugSession {
                     "binary": t.binary,
                     "args": t.args,
                     "active": Some(t.pid.as_raw()) == self.active_pid,
-                    "breakpoints": t.breakpoints.keys().filter(|&&id| !is_sanitizer_bp(id)).count(),
+                    "breakpoints": t.breakpoints.keys().filter(|&&id| !is_internal_bp(id)).count(),
                 })
             })
             .collect();

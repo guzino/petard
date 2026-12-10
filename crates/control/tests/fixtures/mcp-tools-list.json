@@ -198,17 +198,84 @@
       "name": "step"
     },
     {
-      "description": "Phase 0 naive step-over (currently single-step): returns stop_reason.pc/pc_hex and instruction as step does. signal: as for continue.",
+      "description": "Step over the current thread's instruction: a call (any form) or a rep-prefixed string instruction runs until the next instruction is reached in this frame (same thread, same rsp, so recursion inside the call does not end it); anything else is one step, as step does (operation.over false), and so is a system call (syscall, sysenter, int n), which may not return to the next instruction (rt_sigreturn, execve, exit). Other threads run meanwhile (all-stop: every thread resumes, as with continue). The internal breakpoint is never listed (breakpoint_limits, IR) and is removed however the operation ends; a user breakpoint, watchpoint, signal, ASan report (kind sanitizer), exit or the timeout that comes first ends it with that stop (operation.completed false), as does longjmp, an exception or exit that skips the return. Another thread reaching the internal breakpoint, or a deeper recursive call returning to it, is stepped past uncounted. The result is continue's, with operation {kind, target, target_hex, location, completed, passed (hits by other threads or deeper frames, stepped past)}; a stop at the internal breakpoint is stop_reason.kind step_over. signal: as for continue.",
       "inputSchema": {
         "properties": {
           "signal": {
             "description": "What to do with the signal the current thread stopped on (stop_reason kind=signal; a SIGTRAP only when the program sent it (any si_code <= 0: SI_USER, SI_TKILL, SI_QUEUE, SI_TIMER, ...), never a breakpoint's or step's). Absent: signal_policy decides (delivered, or dropped for a pass=false signal). \"deliver\" passes it to the target, a pass=false one too; \"suppress\" drops it; a signal name (\"SIGTERM\") delivers that signal instead, as SI_USER from Petard's pid (SIGTRAP and SIGSTOP are refused as replacements, at a SIGSTOP another process sent too). Suppressing a fault without moving rip past the faulting instruction (set_regs) faults again. A dropped or replaced SIGSEGV/SIGBUS/SIGILL/SIGFPE/SIGABRT is recorded on the IR process node (signal_events). Fails when the current thread has no pending signal.",
             "type": "string"
+          },
+          "timeout_ms": {
+            "default": 30000,
+            "description": "As for continue: the target is stopped and the call returns kind=timeout after this many milliseconds (default 30000)",
+            "maximum": 600000,
+            "minimum": 10,
+            "type": "integer"
           }
         },
         "type": "object"
       },
       "name": "step_over"
+    },
+    {
+      "description": "Run until the current function (or frame levels up) returns to its caller, stopping in the caller's frame (same thread, the caller's rsp: a recursive inner return to the same address does not end it). Fails before resuming anything when the stack does not unwind that far (no_unwind_info, outermost_frame). A caught C++ exception whose handler resumes exactly at the return address with the caller's rsp is indistinguishable from the return: it reports completed true with a meaningless return_value. Other threads run meanwhile (all-stop: every thread resumes, as with continue). The internal breakpoint is never listed (breakpoint_limits, IR) and is removed however the operation ends; a user breakpoint, watchpoint, signal, ASan report (kind sanitizer), exit or the timeout that comes first ends it with that stop (operation.completed false), as does longjmp, an exception or exit that skips the return. Another thread reaching the internal breakpoint, or a deeper recursive call returning to it, is stepped past uncounted. The result is continue's, with operation {kind, target, target_hex, location, completed, passed (hits by other threads or deeper frames, stepped past)}; a stop at the internal breakpoint is stop_reason.kind step_out, and the result adds return_value {rax, rax_hex, rax_i64, eax_i32, rdx, xmm0_f64, xmm0_f32, xmm0_hex} (SysV: integers and pointers in rax, rdx:rax for 128-bit, double/float in xmm0) and returned_from (the function exited). signal: as for continue.",
+      "inputSchema": {
+        "properties": {
+          "frame": {
+            "default": 0,
+            "description": "Frame whose return to stop at, as backtrace numbers them: 0 returns from the current function, 1 from its caller",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "signal": {
+            "description": "What to do with the signal the current thread stopped on (stop_reason kind=signal; a SIGTRAP only when the program sent it (any si_code <= 0: SI_USER, SI_TKILL, SI_QUEUE, SI_TIMER, ...), never a breakpoint's or step's). Absent: signal_policy decides (delivered, or dropped for a pass=false signal). \"deliver\" passes it to the target, a pass=false one too; \"suppress\" drops it; a signal name (\"SIGTERM\") delivers that signal instead, as SI_USER from Petard's pid (SIGTRAP and SIGSTOP are refused as replacements, at a SIGSTOP another process sent too). Suppressing a fault without moving rip past the faulting instruction (set_regs) faults again. A dropped or replaced SIGSEGV/SIGBUS/SIGILL/SIGFPE/SIGABRT is recorded on the IR process node (signal_events). Fails when the current thread has no pending signal.",
+            "type": "string"
+          },
+          "timeout_ms": {
+            "default": 30000,
+            "description": "As for continue: the target is stopped and the call returns kind=timeout after this many milliseconds (default 30000)",
+            "maximum": 600000,
+            "minimum": 10,
+            "type": "integer"
+          }
+        },
+        "type": "object"
+      },
+      "name": "step_out"
+    },
+    {
+      "description": "Run until addr is reached (an instruction start in an executable mapping: an address inside an instruction, in data or unmapped is refused before anything runs; without a sized symbol to decode from, the boundary is not checked and operation.boundary_check says skipped), by any thread or only tid. Started at addr itself (the current thread, or tid, is at addr), that thread's instruction is stepped first, so it stops at the next arrival (a recursion's next entry). Other threads run meanwhile (all-stop: every thread resumes, as with continue). The internal breakpoint is never listed (breakpoint_limits, IR) and is removed however the operation ends; a user breakpoint, watchpoint, signal, ASan report (kind sanitizer), exit or the timeout that comes first ends it with that stop (operation.completed false), as does longjmp, an exception or exit that skips the return. Another thread reaching the internal breakpoint, or a deeper recursive call returning to it, is stepped past uncounted. The result is continue's, with operation {kind, target, target_hex, location, completed, passed (hits by other threads or deeper frames, stepped past)}; a stop at the internal breakpoint is stop_reason.kind run_to. signal: as for continue.",
+      "inputSchema": {
+        "properties": {
+          "addr": {
+            "description": "Where to stop: integer, \"0x..\" hex, symbol, symbol+off, module!symbol or file:line, as set_breakpoint",
+            "type": [
+              "integer",
+              "string"
+            ]
+          },
+          "signal": {
+            "description": "What to do with the signal the current thread stopped on (stop_reason kind=signal; a SIGTRAP only when the program sent it (any si_code <= 0: SI_USER, SI_TKILL, SI_QUEUE, SI_TIMER, ...), never a breakpoint's or step's). Absent: signal_policy decides (delivered, or dropped for a pass=false signal). \"deliver\" passes it to the target, a pass=false one too; \"suppress\" drops it; a signal name (\"SIGTERM\") delivers that signal instead, as SI_USER from Petard's pid (SIGTRAP and SIGSTOP are refused as replacements, at a SIGSTOP another process sent too). Suppressing a fault without moving rip past the faulting instruction (set_regs) faults again. A dropped or replaced SIGSEGV/SIGBUS/SIGILL/SIGFPE/SIGABRT is recorded on the IR process node (signal_events). Fails when the current thread has no pending signal.",
+            "type": "string"
+          },
+          "tid": {
+            "description": "Only this thread ends the operation there (list_threads); others pass it",
+            "type": "integer"
+          },
+          "timeout_ms": {
+            "default": 30000,
+            "description": "As for continue: the target is stopped and the call returns kind=timeout after this many milliseconds (default 30000)",
+            "maximum": 600000,
+            "minimum": 10,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "addr"
+        ],
+        "type": "object"
+      },
+      "name": "run_to"
     },
     {
       "description": "Read or change which signals stop continue and which reach the target, for the active target (gdb handle). No arguments: read only. Returns table [{signal, signo, stop, pass, default, fixed?, note?}] for every signal and changes {SIG: {stop, pass}} (the differences from the defaults, also kept on the IR process node as signal_policy; each change is appended to signal_events). Defaults: every signal stops and is delivered, except SIGCHLD, SIGWINCH, SIGURG, SIGALRM, SIGPROF, SIGVTALRM, SIGIO and SIGPWR, which pass through without a stop. stop=false: passed through (pass=true) or dropped (pass=false) without a stop. stop=true: reported as kind=signal; the next resume delivers it (pass=true) or drops it (pass=false); continue/detach {signal} overrides that for the reported stop (\"deliver\" delivers a pass=false one). SIGKILL and SIGSTOP cannot be changed. SIGTRAP's stop and pass apply only to a SIGTRAP the program sends itself (si_code <= 0: raise, kill, sigqueue, a POSIX timer's SI_TIMER) that no breakpoint claims; stop=false lets a timer-driven SIGTRAP storm through without a stop. Breakpoints, watchpoints and steps always stop and are never delivered. A fault (SIGSEGV, SIGBUS, SIGILL, SIGFPE) cannot be both stop=false and pass=false. A new launch or attach starts from the defaults.",

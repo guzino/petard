@@ -246,6 +246,8 @@ pub fn is_debugger_tool(name: &str) -> bool {
             | "continue"
             | "step"
             | "step_over"
+            | "step_out"
+            | "run_to"
             | "select_target"
             | "list_threads"
             | "select_thread"
@@ -580,12 +582,39 @@ pub fn tool_schemas() -> Value {
         },
         {
             "name": "step_over",
-            "description": "Phase 0 naive step-over (currently single-step): returns stop_reason.pc/pc_hex and instruction as step does. signal: as for continue.",
+            "description": "Step over the current thread's instruction: a call (any form) or a rep-prefixed string instruction runs until the next instruction is reached in this frame (same thread, same rsp, so recursion inside the call does not end it); anything else is one step, as step does (operation.over false), and so is a system call (syscall, sysenter, int n), which may not return to the next instruction (rt_sigreturn, execve, exit). Other threads run meanwhile (all-stop: every thread resumes, as with continue). The internal breakpoint is never listed (breakpoint_limits, IR) and is removed however the operation ends; a user breakpoint, watchpoint, signal, ASan report (kind sanitizer), exit or the timeout that comes first ends it with that stop (operation.completed false), as does longjmp, an exception or exit that skips the return. Another thread reaching the internal breakpoint, or a deeper recursive call returning to it, is stepped past uncounted. The result is continue's, with operation {kind, target, target_hex, location, completed, passed (hits by other threads or deeper frames, stepped past)}; a stop at the internal breakpoint is stop_reason.kind step_over. signal: as for continue.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "signal": { "type": "string", "description": "What to do with the signal the current thread stopped on (stop_reason kind=signal; a SIGTRAP only when the program sent it (any si_code <= 0: SI_USER, SI_TKILL, SI_QUEUE, SI_TIMER, ...), never a breakpoint's or step's). Absent: signal_policy decides (delivered, or dropped for a pass=false signal). \"deliver\" passes it to the target, a pass=false one too; \"suppress\" drops it; a signal name (\"SIGTERM\") delivers that signal instead, as SI_USER from Petard's pid (SIGTRAP and SIGSTOP are refused as replacements, at a SIGSTOP another process sent too). Suppressing a fault without moving rip past the faulting instruction (set_regs) faults again. A dropped or replaced SIGSEGV/SIGBUS/SIGILL/SIGFPE/SIGABRT is recorded on the IR process node (signal_events). Fails when the current thread has no pending signal." }
+                    "signal": { "type": "string", "description": "What to do with the signal the current thread stopped on (stop_reason kind=signal; a SIGTRAP only when the program sent it (any si_code <= 0: SI_USER, SI_TKILL, SI_QUEUE, SI_TIMER, ...), never a breakpoint's or step's). Absent: signal_policy decides (delivered, or dropped for a pass=false signal). \"deliver\" passes it to the target, a pass=false one too; \"suppress\" drops it; a signal name (\"SIGTERM\") delivers that signal instead, as SI_USER from Petard's pid (SIGTRAP and SIGSTOP are refused as replacements, at a SIGSTOP another process sent too). Suppressing a fault without moving rip past the faulting instruction (set_regs) faults again. A dropped or replaced SIGSEGV/SIGBUS/SIGILL/SIGFPE/SIGABRT is recorded on the IR process node (signal_events). Fails when the current thread has no pending signal." },
+                    "timeout_ms": { "type": "integer", "minimum": 10, "maximum": 600000, "default": 30000, "description": "As for continue: the target is stopped and the call returns kind=timeout after this many milliseconds (default 30000)" }
                 }
+            }
+        },
+        {
+            "name": "step_out",
+            "description": "Run until the current function (or frame levels up) returns to its caller, stopping in the caller's frame (same thread, the caller's rsp: a recursive inner return to the same address does not end it). Fails before resuming anything when the stack does not unwind that far (no_unwind_info, outermost_frame). A caught C++ exception whose handler resumes exactly at the return address with the caller's rsp is indistinguishable from the return: it reports completed true with a meaningless return_value. Other threads run meanwhile (all-stop: every thread resumes, as with continue). The internal breakpoint is never listed (breakpoint_limits, IR) and is removed however the operation ends; a user breakpoint, watchpoint, signal, ASan report (kind sanitizer), exit or the timeout that comes first ends it with that stop (operation.completed false), as does longjmp, an exception or exit that skips the return. Another thread reaching the internal breakpoint, or a deeper recursive call returning to it, is stepped past uncounted. The result is continue's, with operation {kind, target, target_hex, location, completed, passed (hits by other threads or deeper frames, stepped past)}; a stop at the internal breakpoint is stop_reason.kind step_out, and the result adds return_value {rax, rax_hex, rax_i64, eax_i32, rdx, xmm0_f64, xmm0_f32, xmm0_hex} (SysV: integers and pointers in rax, rdx:rax for 128-bit, double/float in xmm0) and returned_from (the function exited). signal: as for continue.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "frame": { "type": "integer", "minimum": 0, "default": 0, "description": "Frame whose return to stop at, as backtrace numbers them: 0 returns from the current function, 1 from its caller" },
+                    "signal": { "type": "string", "description": "What to do with the signal the current thread stopped on (stop_reason kind=signal; a SIGTRAP only when the program sent it (any si_code <= 0: SI_USER, SI_TKILL, SI_QUEUE, SI_TIMER, ...), never a breakpoint's or step's). Absent: signal_policy decides (delivered, or dropped for a pass=false signal). \"deliver\" passes it to the target, a pass=false one too; \"suppress\" drops it; a signal name (\"SIGTERM\") delivers that signal instead, as SI_USER from Petard's pid (SIGTRAP and SIGSTOP are refused as replacements, at a SIGSTOP another process sent too). Suppressing a fault without moving rip past the faulting instruction (set_regs) faults again. A dropped or replaced SIGSEGV/SIGBUS/SIGILL/SIGFPE/SIGABRT is recorded on the IR process node (signal_events). Fails when the current thread has no pending signal." },
+                    "timeout_ms": { "type": "integer", "minimum": 10, "maximum": 600000, "default": 30000, "description": "As for continue: the target is stopped and the call returns kind=timeout after this many milliseconds (default 30000)" }
+                }
+            }
+        },
+        {
+            "name": "run_to",
+            "description": "Run until addr is reached (an instruction start in an executable mapping: an address inside an instruction, in data or unmapped is refused before anything runs; without a sized symbol to decode from, the boundary is not checked and operation.boundary_check says skipped), by any thread or only tid. Started at addr itself (the current thread, or tid, is at addr), that thread's instruction is stepped first, so it stops at the next arrival (a recursion's next entry). Other threads run meanwhile (all-stop: every thread resumes, as with continue). The internal breakpoint is never listed (breakpoint_limits, IR) and is removed however the operation ends; a user breakpoint, watchpoint, signal, ASan report (kind sanitizer), exit or the timeout that comes first ends it with that stop (operation.completed false), as does longjmp, an exception or exit that skips the return. Another thread reaching the internal breakpoint, or a deeper recursive call returning to it, is stepped past uncounted. The result is continue's, with operation {kind, target, target_hex, location, completed, passed (hits by other threads or deeper frames, stepped past)}; a stop at the internal breakpoint is stop_reason.kind run_to. signal: as for continue.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "addr": { "type": ["integer", "string"], "description": "Where to stop: integer, \"0x..\" hex, symbol, symbol+off, module!symbol or file:line, as set_breakpoint" },
+                    "tid": { "type": "integer", "description": "Only this thread ends the operation there (list_threads); others pass it" },
+                    "signal": { "type": "string", "description": "What to do with the signal the current thread stopped on (stop_reason kind=signal; a SIGTRAP only when the program sent it (any si_code <= 0: SI_USER, SI_TKILL, SI_QUEUE, SI_TIMER, ...), never a breakpoint's or step's). Absent: signal_policy decides (delivered, or dropped for a pass=false signal). \"deliver\" passes it to the target, a pass=false one too; \"suppress\" drops it; a signal name (\"SIGTERM\") delivers that signal instead, as SI_USER from Petard's pid (SIGTRAP and SIGSTOP are refused as replacements, at a SIGSTOP another process sent too). Suppressing a fault without moving rip past the faulting instruction (set_regs) faults again. A dropped or replaced SIGSEGV/SIGBUS/SIGILL/SIGFPE/SIGABRT is recorded on the IR process node (signal_events). Fails when the current thread has no pending signal." },
+                    "timeout_ms": { "type": "integer", "minimum": 10, "maximum": 600000, "default": 30000, "description": "As for continue: the target is stopped and the call returns kind=timeout after this many milliseconds (default 30000)" }
+                },
+                "required": ["addr"]
             }
         },
         {
@@ -1595,13 +1624,47 @@ pub(crate) async fn call_tool_with_meta(
                 };
                 with_signal_action(&mut app.session, out, applied)
             }
-            "step" | "step_over" => {
+            "step" | "step_over" | "step_out" | "run_to" => {
+                // Like `continue`, every operation that runs the target is bounded (#493).
+                let timeout = match args.get("timeout_ms") {
+                    None | Some(Value::Null) => app.continue_default_timeout,
+                    Some(v) => match v.as_u64() {
+                        Some(ms @ 10..=600_000) => std::time::Duration::from_millis(ms),
+                        _ => anyhow::bail!("timeout_ms must be an integer from 10 to 600000, got {v}"),
+                    },
+                };
+                // Checked before anything resumes.
+                let run_to = if name == "run_to" {
+                    let addr = app
+                        .session
+                        .resolve_addr(args.get("addr").unwrap_or(&Value::Null))?;
+                    let tid = match args.get("tid") {
+                        None | Some(Value::Null) => None,
+                        Some(v) => Some(
+                            v.as_i64()
+                                .and_then(|t| i32::try_from(t).ok())
+                                .ok_or_else(|| anyhow::anyhow!("tid must be a thread id, got {v}"))?,
+                        ),
+                    };
+                    Some((addr, tid))
+                } else {
+                    None
+                };
+                let frame = match args.get("frame") {
+                    None | Some(Value::Null) => 0,
+                    Some(v) => v
+                        .as_u64()
+                        .ok_or_else(|| anyhow::anyhow!("frame must be a frame number, got {v}"))?
+                        as usize,
+                };
                 let action = SignalAction::parse(args.get("signal"))?;
                 let applied = app.session.apply_signal_action(action)?;
-                let out = if name == "step" {
-                    app.session.step()
-                } else {
-                    app.session.step_over()
+                let out = match (name.as_str(), run_to) {
+                    ("step", _) => app.session.step(),
+                    ("step_over", _) => app.session.step_over(Some(timeout)),
+                    ("step_out", _) => app.session.step_out(frame, Some(timeout)),
+                    (_, Some((addr, tid))) => app.session.run_to(addr, tid, Some(timeout)),
+                    _ => unreachable!("run_to has its address"),
                 };
                 with_signal_action(&mut app.session, out, applied)
             }

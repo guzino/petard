@@ -2158,6 +2158,8 @@ pub fn is_debugger_tool(name: &str) -> bool {
             | "continue"
             | "step"
             | "step_over"
+            | "step_out"
+            | "run_to"
             | "get_regs"
             | "set_regs"
             | "force_return"

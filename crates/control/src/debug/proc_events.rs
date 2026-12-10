@@ -413,7 +413,7 @@ impl DebugSession {
             .breakpoints
             .drain()
             .map(|(_, bp)| bp)
-            .filter(|bp| !is_sanitizer_bp(bp.id))
+            .filter(|bp| !is_internal_bp(bp.id))
             .collect();
         old.sort_by_key(|bp| bp.id);
         self.symbols.forget_process(pid);
