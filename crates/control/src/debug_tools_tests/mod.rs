@@ -44,6 +44,7 @@
 //! - `timeouts`: Continue timeouts, hung targets and writes refused at the exit stop.
 //! - `trigger`: `continue {trigger}`: a command run once the target is resumed.
 //! - `types`: `type_layout`, type names and writes to fields by name.
+//! - `unwind_regs`: Register variables in caller frames and unwinding through signal frames.
 //! - `wait_loop`: The wait loop: exits, execs and external signals during steps and continues.
 //! - `watch`: Watchpoints hit by wide stores and beside hardware breakpoints.
 //! - `zombie_leader`: A launched target whose main thread called `pthread_exit`.
@@ -98,6 +99,7 @@ mod threads;
 mod timeouts;
 mod trigger;
 mod types;
+mod unwind_regs;
 mod wait_loop;
 mod watch;
 mod zombie_leader;
