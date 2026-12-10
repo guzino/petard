@@ -1,0 +1,263 @@
+// Copyright 2026 Guzino (https://github.com/guzino)
+// SPDX-License-Identifier: Apache-2.0
+
+//! A raw `clone()` that makes a process, not a thread (#777): with its own memory it is
+//! released as a fork, never written through; sharing the memory it stays a task.
+
+use super::*;
+
+/// `cl <mode>`: the parent clones a child on its own stack, calls `probe(1)`, lets the
+/// child go on, prints the bytes the child read at `probe` and `later` in the memory
+/// it runs, calls `later(1)` and reaps it.
+///
+/// Modes (clone flags): `own0` (exit signal 0), `ownusr1` (SIGUSR1): own memory, a
+/// clone event; `vm0`: `CLONE_VM`, exit signal 0, a clone event of a process sharing
+/// the memory; `vmchld`: `CLONE_VM | SIGCHLD`, a fork event sharing the memory. In all
+/// but `vmchld` the child calls `probe(2)` before and `later(2)` after its read.
+const CLONE_FIXTURE: &str = r#"#define _GNU_SOURCE
+#include <sched.h>
+#include <signal.h>
+#include <stdio.h>
+#include <string.h>
+#include <sys/wait.h>
+#include <unistd.h>
+
+volatile int hits;
+int go[2], done[2];
+static char stack[256 * 1024] __attribute__((aligned(16)));
+
+__attribute__((noinline)) void probe(int who) { hits += who; }
+__attribute__((noinline)) void later(int who) { hits += who; }
+
+static int child_main(void *arg) {
+    int calls = (int)(long)arg;
+    char c;
+    if (calls)
+        probe(2);
+    if (read(go[0], &c, 1) != 1)
+        return 3;
+    unsigned char own[2] = {*(volatile unsigned char *)probe, *(volatile unsigned char *)later};
+    if (calls)
+        later(2);
+    write(done[1], own, 2);
+    return 0;
+}
+
+static void on_usr1(int sig) { (void)sig; }
+
+int main(int argc, char **argv) {
+    const char *mode = argc > 1 ? argv[1] : "own0";
+    int flags = 0, calls = 1;
+    if (!strcmp(mode, "ownusr1"))
+        flags = SIGUSR1;
+    else if (!strcmp(mode, "vm0"))
+        flags = CLONE_VM;
+    else if (!strcmp(mode, "vmchld")) {
+        flags = CLONE_VM | SIGCHLD;
+        calls = 0;
+    }
+    struct sigaction sa;
+    memset(&sa, 0, sizeof sa);
+    sa.sa_handler = on_usr1;
+    sa.sa_flags = SA_RESTART;
+    sigaction(SIGUSR1, &sa, 0);
+    if (pipe(go) || pipe(done))
+        return 2;
+    int pid = clone(child_main, stack + sizeof stack, flags, (void *)(long)calls);
+    if (pid < 0) {
+        perror("clone");
+        return 2;
+    }
+    probe(1);
+    write(go[1], "x", 1);
+    unsigned char own[2] = {0, 0};
+    if (read(done[0], own, 2) != 2)
+        return 4;
+    printf("child read %02x %02x\n", own[0], own[1]);
+    fflush(stdout);
+    later(1);
+    int st = 0;
+    if (waitpid(pid, &st, __WALL) != pid || !WIFEXITED(st) || WEXITSTATUS(st))
+        printf("child status %x\n", st);
+    printf("hits %d\n", hits);
+    return 0;
+}
+"#;
+
+/// One run of `cl <mode>` with a breakpoint on `probe` from the start and one on
+/// `later` set at the first stop: every breakpoint hit (function, tid), the target's
+/// stdout, and the byte at `later` in the target's memory right after that plant.
+struct Run {
+    pid: i64,
+    hits: Vec<(String, i64)>,
+    stdout: String,
+    later_byte: Option<u8>,
+}
+
+async fn run(mode: &str) -> Run {
+    let (state, _root) = pthread_state(&format!("clone-process-{mode}"), "cl", CLONE_FIXTURE).await;
+    let launched = tool(&state, "launch", json!({ "binary": "cl", "args": [mode] })).await;
+    let pid = launched["pid"].as_i64().unwrap();
+    tool(&state, "set_breakpoint", json!({ "addr": "probe" })).await;
+    let mut run = Run {
+        pid,
+        hits: Vec::new(),
+        stdout: String::new(),
+        later_byte: None,
+    };
+    let mut later_set = false;
+    for _ in 0..20 {
+        let stop = cont(&state).await;
+        let reason = &stop["stop_reason"];
+        run.stdout
+            .push_str(text(&reason["output"]["stdout"]["text"]));
+        match text(&reason["kind"]) {
+            "breakpoint" => {
+                let func = text(&reason["location"])
+                    .split(['+', ' '])
+                    .next()
+                    .unwrap_or("")
+                    .to_string();
+                run.hits.push((func, reason["tid"].as_i64().unwrap_or(pid)));
+                if !later_set {
+                    later_set = true;
+                    let bp = tool(&state, "set_breakpoint", json!({ "addr": "later" })).await;
+                    let addr = bp["addr"].as_u64().unwrap();
+                    run.later_byte = raw_target_bytes(pid, addr, 1).map(|b| b[0]);
+                }
+            }
+            "signal" | "exiting" => {}
+            "exited" => return run,
+            _ => panic!("{mode}: unexpected stop {stop}"),
+        }
+    }
+    panic!("{mode}: no exit after 20 stops: {:?}", run.hits);
+}
+
+/// The two bytes the child read, as printed.
+fn child_read(run: &Run) -> Vec<String> {
+    let line = run
+        .stdout
+        .lines()
+        .find_map(|l| l.strip_prefix("child read "))
+        .unwrap_or_else(|| panic!("no child read line: {}", run.stdout));
+    line.split_whitespace().map(str::to_string).collect()
+}
+
+/// A process with its own memory is released like a fork: both breakpoints hit in the
+/// parent only, the one set after the clone went into the parent's memory, and the
+/// child's copy holds neither int3.
+async fn assert_released_as_fork(mode: &str) {
+    let run = run(mode).await;
+    let expected = vec![
+        ("probe".to_string(), run.pid),
+        ("later".to_string(), run.pid),
+    ];
+    assert_eq!(run.hits, expected, "{mode}: {}", run.stdout);
+    assert_eq!(run.later_byte, Some(0xCC), "{mode}: int3 not in the parent");
+    // Its copy: the int3 of `probe` taken out at the release, none ever put at `later`.
+    let read = child_read(&run);
+    assert!(read.iter().all(|b| b != "cc"), "{mode}: {}", run.stdout);
+    // The child's hits is its own copy: the parent counts only its own calls.
+    assert!(run.stdout.contains("hits 2"), "{mode}: {}", run.stdout);
+    assert!(
+        !run.stdout.contains("child status"),
+        "{mode}: {}",
+        run.stdout
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn clone_without_vm_exit_signal_0_is_released_as_a_fork() {
+    let _serial = crate::tracer::TEST_SERIAL.lock().await;
+    assert_released_as_fork("own0").await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn clone_without_vm_exit_signal_sigusr1_is_released_as_a_fork() {
+    let _serial = crate::tracer::TEST_SERIAL.lock().await;
+    assert_released_as_fork("ownusr1").await;
+}
+
+/// `CLONE_VM` without `CLONE_THREAD`: the child runs in the target's memory, so it stays
+/// a traced task and its hits are stepped off like a thread's; the parent's hits work.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn clone_vm_process_stays_a_task_and_both_hit() {
+    let _serial = crate::tracer::TEST_SERIAL.lock().await;
+    let run = run("vm0").await;
+    let by = |func: &str, parent: bool| {
+        run.hits
+            .iter()
+            .filter(|(f, t)| f == func && (*t == run.pid) == parent)
+            .count()
+    };
+    assert_eq!(by("probe", true), 1, "{:?} {}", run.hits, run.stdout);
+    assert_eq!(by("probe", false), 1, "{:?} {}", run.hits, run.stdout);
+    assert_eq!(by("later", true), 1, "{:?} {}", run.hits, run.stdout);
+    assert_eq!(by("later", false), 1, "{:?} {}", run.hits, run.stdout);
+    assert_eq!(run.later_byte, Some(0xCC));
+    // Shared memory: the child read the planted int3s.
+    assert_eq!(
+        child_read(&run),
+        ["cc", "cc"].map(String::from),
+        "{}",
+        run.stdout
+    );
+    assert!(run.stdout.contains("hits 6"), "{}", run.stdout);
+    assert!(!run.stdout.contains("child status"), "{}", run.stdout);
+}
+
+/// `clone(CLONE_VM | SIGCHLD)` is a fork event of a process in the target's memory:
+/// releasing it must not restore the original bytes there, or the parent's
+/// breakpoints are gone.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn clone_vm_sigchld_fork_keeps_the_parents_breakpoints() {
+    let _serial = crate::tracer::TEST_SERIAL.lock().await;
+    let run = run("vmchld").await;
+    let expected = vec![
+        ("probe".to_string(), run.pid),
+        ("later".to_string(), run.pid),
+    ];
+    assert_eq!(run.hits, expected, "{}", run.stdout);
+    assert_eq!(
+        child_read(&run),
+        ["cc", "cc"].map(String::from),
+        "{}",
+        run.stdout
+    );
+    assert!(run.stdout.contains("hits 2"), "{}", run.stdout);
+}
+
+/// #525 / #777: a step-off whose re-plant through `mem_task` gets ESRCH (that task just
+/// ended) plants through another stopped thread instead of reaping the group.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn step_off_replant_esrch_retries_through_another_stopped_thread() {
+    let _serial = crate::tracer::TEST_SERIAL.lock().await;
+    let (state, _root) = threads_state("step-off-replant-esrch").await;
+    let launched = tool(&state, "launch", json!({ "binary": "threads" })).await;
+    let pid = launched["pid"].as_i64().unwrap() as i32;
+    tool(&state, "set_breakpoint", json!({ "addr": "bump" })).await;
+    let first = cont(&state).await;
+    assert_eq!(first["stop_reason"]["kind"], "breakpoint", "{first}");
+    let hook = || {
+        *crate::debug::REPLANT_ESRCH_ONCE_FOR
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+    };
+    *crate::debug::REPLANT_ESRCH_ONCE_FOR.lock().unwrap() = Some(pid);
+    let second = cont(&state).await;
+    assert_eq!(hook(), None, "the step-off never re-planted: {second}");
+    assert_eq!(second["stop_reason"]["kind"], "breakpoint", "{second}");
+    assert_ne!(
+        second["stop_reason"]["tid"], first["stop_reason"]["tid"],
+        "{second}"
+    );
+    let mut end = cont(&state).await;
+    let mut stdout = text(&end["stop_reason"]["output"]["stdout"]["text"]).to_string();
+    if end["stop_reason"]["kind"] == "exiting" {
+        end = cont(&state).await;
+        stdout.push_str(text(&end["stop_reason"]["output"]["stdout"]["text"]));
+    }
+    assert_eq!(end["stop_reason"]["kind"], "exited", "{end}");
+    assert_eq!(stdout, "shared=3\n", "{end}");
+}

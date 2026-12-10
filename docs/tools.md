@@ -37,11 +37,13 @@ These events are not silent: the next `continue` or `step` result lists fork, vf
 
 | `kind` | Extra fields |
 |---|---|
-| `fork` | `child_pid`, released untraced |
+| `fork` | `child_pid`, released untraced; `clone: true` when a raw `clone()` without `CLONE_VM` made it; `shares_memory: true` for `clone(CLONE_VM \| SIGCHLD)` |
 | `vfork` | `child_pid`, released untraced (so its own exec is not reported) |
 | `exec` | `path` (`/proc/<pid>/exe` after the exec), `former_tid` when a non-leader thread exec'd; no `at` or `caller` |
 
-New threads (clone events) get no row, so a thread pool cannot push fork and exec rows out: `threads_created` counts them and `list_threads` lists them. A stop carries at most 32 rows; later ones are counted by kind in `events_dropped` (`{"fork": 8}`).
+New threads (clone events) get no row, so a thread pool cannot push fork and exec rows out: `threads_created` counts them and `list_threads` lists them.
+
+The kernel reports any `clone` whose exit signal is not SIGCHLD as a clone event, thread or not, so each one is checked (#777). A task in the target's thread group (`CLONE_THREAD`, which the kernel only accepts with `CLONE_VM`) is a thread. A process of its own is compared with the parent's address space (`kcmp(KCMP_VM)`, or `CLONE_VM` in the call's flags where `kcmp` is unavailable). One with its own memory (no `CLONE_VM`, exit signal 0 or SIGUSR1, say) is a fork: its copy's breakpoints are removed, it is released untraced and reported as a `fork` row with `clone: true`, and no breakpoint is ever planted or restored through it. One that shares the memory (`CLONE_VM` without `CLONE_THREAD`) stays traced as a task of the target, counted in `threads_created`, because every int3 is in the memory it runs; it can hit the target's breakpoints and is stepped off them like a thread. A `clone(CLONE_VM | SIGCHLD)` is reported by the kernel as a fork: it is released untraced as one, but its bytes are the target's, so nothing is restored through it (`shares_memory: true`); the target's breakpoints keep working, and the child, untraced, is ended by SIGTRAP if it executes one of them. A stop carries at most 32 rows; later ones are counted by kind in `events_dropped` (`{"fork": 8}`).
 
 An exec replaces the image, and every int3 planted in the old one goes with it, so nothing is restored; the kernel also clears the debug registers. At the exec stop each breakpoint is looked up again or removed (#543):
 
