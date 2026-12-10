@@ -64,6 +64,7 @@ mod helpers;
 mod hit_log;
 mod launch;
 mod maps;
+mod memory_profile;
 mod memory_view;
 mod proc_events;
 mod signals;
