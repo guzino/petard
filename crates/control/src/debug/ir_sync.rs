@@ -68,6 +68,7 @@ impl DebugSession {
             forced_returns,
             signal_events,
             faults,
+            stdin,
         ) = self
             .targets
             .get(&pid)
@@ -83,6 +84,7 @@ impl DebugSession {
                     t.forced_returns.clone(),
                     t.signal_events.clone(),
                     t.faults.clone(),
+                    t.stdin_evidence(),
                 )
             })
             .unwrap_or_default();
@@ -120,6 +122,9 @@ impl DebugSession {
             }
             if !faults.is_empty() {
                 node.props.insert("faults".into(), Value::Array(faults));
+            }
+            if let Some(stdin) = stdin {
+                node.props.insert("stdin".into(), stdin);
             }
         }
         process_id

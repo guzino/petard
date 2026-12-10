@@ -65,6 +65,13 @@
             ],
             "type": "string"
           },
+          "stdin": {
+            "description": "The target's stdin (#495). Absent or \"null\": /dev/null. {\"text\": string}: the text through a pipe, then end of file (a large text is flushed as the target reads; launch never waits). {\"file\": path}: a regular file of the project, relative to the project root, opened read-only (seekable): no absolute path, no .., no symlink on the way, no hard-linked file (nlink > 1 is refused); hashed as a stream up to 256 MiB, above that sha256 is null with a note. \"pipe\": a pipe that write_stdin feeds. \"pty\": a new pseudo-terminal of the sandbox (never a host terminal) as the target's controlling terminal and its stdin, stdout and stderr (isatty is true; its output, echo included, is read_output's stdout and stderr is merged into it; write_stdin \"\\u0003\" sends SIGINT through the line discipline). The result's stdin {mode, bytes, sha256 (text and file), file, tty, writes} is also on the IR process node; write_stdin appends {bytes, sha256, eof} to writes.",
+            "type": [
+              "string",
+              "object"
+            ]
+          },
           "stop_at_exit": {
             "default": "process",
             "description": "Stop at the process exit (kind=exiting, after atexit handlers ran; cannot be cancelled), also at each thread exit (threads: kind=thread_exiting), or never",
@@ -295,6 +302,32 @@
       "name": "signal_policy"
     },
     {
+      "description": "Write to the active target's stdin when it was launched with stdin \"pipe\" or \"pty\" (#495); any other target is refused. What the pipe (or the pty's input queue) has room for is written at once, the rest is kept and flushed by a writer thread as the target reads: the call never waits for the target, which may be stopped. Returns written (bytes in the pipe now), pending (bytes still waiting), closed, mode and record {bytes, sha256, eof}, also appended to the launch's stdin.writes and the IR process node (at most 256 records; writes_not_recorded counts the rest). eof: after data, close the pipe once it is flushed, so the target reads end of file (later writes fail); on a pty it sends the end-of-file character ^D instead. On a pty the line discipline applies: \"\\u0003\" (^C) sends SIGINT to the target, which stops continue as a signal under signal_policy, and input is echoed into the output. read_output's stdin {mode, accepted, delivered, pending, closed} shows the progress. reset and detach close the write end. A write after the target closed its end fails (EPIPE) and leaves nothing pending. While a continue runs, write_stdin is not refused as target_running: it goes straight to the pipe or pty (the tracer is not involved), with while_running true, so a target blocked in read(0) is fed and that continue returns at its next stop. Op events show only bytes=N [hex] [eof], never the data.",
+      "inputSchema": {
+        "properties": {
+          "data": {
+            "description": "Bytes to write: the string's UTF-8, or with hex true its hex digits",
+            "type": "string"
+          },
+          "eof": {
+            "default": false,
+            "description": "End the input after data (pipe: close it once flushed; pty: send ^D)",
+            "type": "boolean"
+          },
+          "hex": {
+            "default": false,
+            "description": "data is hex (\"0a00ff\"), for bytes that are not UTF-8",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "data"
+        ],
+        "type": "object"
+      },
+      "name": "write_stdin"
+    },
+    {
       "description": "Queue a signal for the stopped target, sent from Petard's pid (SIGUSR1 to dump state, SIGTERM to exercise shutdown, SIGINT to a REPL). Nothing runs: the next continue sees it as signal_policy says; a stop signal is reported first as kind=signal with siginfo.sender_pid = Petard's pid, then continue delivers it (or continue {signal: \"suppress\"} drops it). Without tid it is process-directed (kill, SI_USER): any thread not blocking it takes it, and the stop names that thread. With tid it goes to that thread (tgkill, SI_TKILL). With value it is queued with SI_QUEUE and that si_value (rt_tgsigqueueinfo / rt_sigqueueinfo). SIGSTOP is refused (use stop) and SIGKILL too (it ends the target at once with nothing to report: use reset). Returns {queued, status (\"queued; delivered on next continue\", or why not), next, signal, tid, directed (thread|process), code_name, sender_pid, value, blocked (the target's signal mask holds it pending), policy {stop, pass}}. Recorded in signal_events on the IR process node.",
       "inputSchema": {
         "properties": {
@@ -381,6 +414,99 @@
         "type": "object"
       },
       "name": "write_memory"
+    },
+    {
+      "description": "Pin a memory range of the active target (#501): its bytes are kept, and every stop continue or step hands back re-reads it and lists what changed since the target's previous stop in stop_reason.changed (absent when nothing did). With type (a struct, union or typedef in the main executable's DWARF) and no len, len is sizeof(type) and changes are named per field ({pin, label, field, addr_hex, old, new}; non-scalar fields as old_hex/new_hex), nested members dotted (hdr.len); without type, per span of changed bytes ({pin, addr_hex, span: \"+0x8..+0xf\", old_hex, new_hex}). Hex shows at most 32 bytes (bytes gives the full length); at most 20 rows per stop (changed_truncated, changed_total). A pin that cannot be read at a stop stays a pin: the stop reports {pin, unreadable, error} once, and the next readable stop is compared with the last bytes read. An exec drops the target's pins (stop_reason.pins_dropped). Pins of a target that exited keep their last snapshot until the next pin_memory or unpin_memory. At most 32 pins and 65536 pinned bytes per session. Cost: one process_vm_readv per pin per reported stop; auto-resumed hits (log breakpoints, false conditions) read nothing. Returns {pin_id, target, addr, addr_hex, len, type, fields, label, pins, pinned_bytes}.",
+      "inputSchema": {
+        "properties": {
+          "addr": {
+            "description": "Address: integer, \"0x..\" hex, symbol, symbol+off, module!symbol, file:line, or a register expression ($rip, $rsp+0x20, *(u64)$rsp)",
+            "type": [
+              "integer",
+              "string"
+            ]
+          },
+          "label": {
+            "description": "Shown on every row of this pin",
+            "type": "string"
+          },
+          "len": {
+            "description": "Bytes to pin; default sizeof(type)",
+            "minimum": 1,
+            "type": "integer"
+          },
+          "type": {
+            "description": "Struct/union/typedef of the object at addr: gives len and names changed fields",
+            "type": "string"
+          }
+        },
+        "required": [
+          "addr"
+        ],
+        "type": "object"
+      },
+      "name": "pin_memory"
+    },
+    {
+      "description": "Remove a pin (#501), or every pin with pin_id \"all\". Returns {unpinned, pins, pinned_bytes}.",
+      "inputSchema": {
+        "properties": {
+          "pin_id": {
+            "description": "A pin id from pin_memory, or \"all\"",
+            "type": [
+              "integer",
+              "string"
+            ]
+          }
+        },
+        "required": [
+          "pin_id"
+        ],
+        "type": "object"
+      },
+      "name": "unpin_memory"
+    },
+    {
+      "description": "The session's pins (#501): [{pin_id, target, live, addr, addr_hex, len, type, fields, label, unreadable, error}], count, pinned_bytes, max_pins (32), max_pinned_bytes (65536).",
+      "inputSchema": {
+        "properties": {},
+        "type": "object"
+      },
+      "name": "list_pins"
+    },
+    {
+      "description": "Compare pinned ranges now (#501), on demand, without moving their snapshots: since last_stop (default; what the next stop would report), since pin (the bytes when pinned), or against {target: \"pid:N\"}: the same addresses in another target of this session, e.g. a fork child after attach (the same addresses are valid after fork); rows then read old from that target and new from this one. Rows as in stop_reason.changed (per field with type, else per byte span), at most 200 (truncated, changed_total). pins: [{pin, live, changed, unreadable, unreadable_in_other, error}]. A pin of a target that exited compares its last snapshot.",
+      "inputSchema": {
+        "properties": {
+          "against": {
+            "description": "Compare with the same range in another target instead",
+            "properties": {
+              "target": {
+                "description": "pid:N of another traced target",
+                "type": "string"
+              }
+            },
+            "required": [
+              "target"
+            ],
+            "type": "object"
+          },
+          "pin_id": {
+            "description": "One pin; default every pin of the active target",
+            "type": "integer"
+          },
+          "since": {
+            "description": "Compare with the bytes at the previous stop (default) or at pin time",
+            "enum": [
+              "last_stop",
+              "pin"
+            ],
+            "type": "string"
+          }
+        },
+        "type": "object"
+      },
+      "name": "memory_diff"
     },
     {
       "description": "Get registers (x86_64) of the current thread and pc_location (symbol+off (file:line) of rip). set gp (default): regs holds the general-purpose values as integers (pass them back to set_regs); regs_hex has the same keys as lowercase \"0x...\" strings, for tag bits, alignment and pointer-compression cage bases. set fp: x87 (fcw/fsw/ftw/fop/fip/fdp, top, rounding, precision, raised/unmasked exceptions, st0-st7 as 80-bit hex plus an f64 approximation) and mxcsr (value, hex, rounding, flush_to_zero, denormals_are_zero, raised, unmasked, mask). set sse: mxcsr and xmm0-xmm15. set avx: mxcsr, ymm0-ymm15 and xstate (xstate_bv, xcr0, components, sizes); an error when the CPU has no AVX. set all: regs, regs_hex, x87, mxcsr, xmm, and ymm and xstate when AVX is there. Vector registers are {hex} plus, with view, lanes from lane 0 up. AVX-512 (k0-k7, zmm) is not read.",

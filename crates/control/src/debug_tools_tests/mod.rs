@@ -24,10 +24,12 @@
 //! - `launch`: `launch` options, sanitizers, runtime detection, ASLR and compressed DWARF.
 //! - `maps`: `maps` filters and paging over 2000 regions.
 //! - `memory_view`: The memory view across stops, exits and targets.
+//! - `pins`: Pinned ranges, `changed` and `maps_changed` at stops, `memory_diff`.
 //! - `proc_events`: Fork, vfork, exec and clone events on stops.
 //! - `run_to`: `step_over`, `step_out` with the return value, and `run_to`.
 //! - `sanitizer`: AddressSanitizer targets stopped at the bad access.
 //! - `signals`: Siginfo on signal stops, signal policy and `send_signal`.
+//! - `stdin`: `launch {stdin}` from a text, a project file, a pipe (`write_stdin`) and a pty.
 //! - `sigstop`: Signal events and the user's SIGSTOP merged with Petard's own.
 //! - `step_off`: Stepping off a breakpoint with signals, faults and timers in flight.
 //! - `step_pc`: The stop pc on every stop and the instruction a step lands on.
@@ -73,11 +75,13 @@ mod launch;
 mod maps;
 mod memory_profile;
 mod memory_view;
+mod pins;
 mod proc_events;
 mod run_to;
 mod sanitizer;
 mod signals;
 mod sigstop;
+mod stdin;
 mod step_off;
 mod step_onto;
 mod step_pc;

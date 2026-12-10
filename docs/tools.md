@@ -223,6 +223,28 @@ A resume hands a thread one signal. When a thread holds two to deliver (a pass-t
 - A signal a thread took more than once in its attach wait (several sends of one real-time signal) is held, and queued again, once.
 - A signal a thread dequeues at the moment Petard resumes it from a held trap or signal stop to take its own queued SIGSTOP (#676) is queued to it again with its sender kept: the sender's pid, uid and value stay, but a `kill` (`SI_USER`) or `tgkill` (`SI_TKILL`) goes as `SI_QUEUE` with value 0, since the kernel refuses those codes, like any positive one, from another process; a kernel-raised one (positive `si_code`) goes as Petard's `SI_TKILL`.
 
+### Target stdin: launch {stdin} / write_stdin (#495)
+
+By default a launched target reads `/dev/null`. `launch {stdin}` gives it real input, so there is no `sh -c '... < file'` shell between Petard and the target:
+
+| `stdin` | The target gets | Evidence (`launch` result `stdin`, IR process node) |
+|---|---|---|
+| absent, `"null"` | `/dev/null` | `{mode: "null"}` |
+| `{"text": "1 2\n"}` | a pipe with the text, then end of file | `{mode, bytes, sha256}` |
+| `{"file": "crash.bin"}` | the project file, opened read-only (seekable: `lseek` works) | `{mode, file, bytes, sha256}` |
+| `"pipe"` | a pipe that `write_stdin` feeds | `{mode, writes: [{bytes, sha256, eof}]}` |
+| `"pty"` | a new pseudo-terminal as its controlling terminal and stdin, stdout and stderr | `{mode, tty, writes}` |
+
+- A `file` path is relative to the project root and opened as every project read is (#782): no absolute path, no `..`, no symlink anywhere on the way, a regular file only. A file with more than one hard link is refused too: another name for it may be outside the project. Anything else fails the launch with the reason.
+- A `file` is hashed as a stream through a 64 KiB buffer, so memory stays flat whatever its size. Files up to 256 MiB get `sha256`; a larger one gets `sha256: null` and a `note`, so `launch` (which holds the debugger meanwhile) stays quick. The target still reads the whole file.
+- `text` and `write_stdin` never wait for the target: the write end is non-blocking, what does not fit in the pipe stays pending and a writer thread flushes it as the target reads, so a payload of megabytes neither blocks `launch` nor a stopped target.
+- `write_stdin {data, hex?, eof?}` works only on a `pipe` or `pty` target (others are refused, with the mode they have). It returns `written` (in the pipe now), `pending`, `closed`, and the `record` it appended to `stdin.writes` (at most 256; `writes_not_recorded` counts the rest). `eof: true` closes the pipe once everything is flushed, so the target reads end of file; later writes fail. The target may be stopped anywhere, at a breakpoint after a read or blocked in `read(0)` after a `continue {timeout_ms}`: the bytes are there when it runs. A write after the target closed its end of the pipe fails with `EPIPE` and leaves nothing pending.
+- While a `continue` runs, `write_stdin` is the one target call that is not refused with `target_running` (#468): it goes straight to the pipe or pty, which the tracer never touches, without waiting for the session the `continue` holds. Its result has `while_running: true`, and the `continue` returns as usual at the target's next stop (a breakpoint after it read, its exit). This is how a target blocked in `read(0)` under a `continue` without a timeout is fed.
+- The data never appears in op events, the timeline or review summaries: their `args_summary` is `bytes=N` plus `hex` and `eof` when given. The evidence keeps its length and SHA-256 only.
+- `read_output` adds `stdin {mode, accepted, delivered, pending, closed, error?}` while the target lives. `reset` and `detach` close the write end, so a detached target in `read(0)` sees end of file instead of hanging.
+- `pty` limits: the line discipline is in canonical mode, so a line longer than 4096 bytes (the kernel's `N_TTY` buffer) is cut there, the rest of it discarded until the newline; send long binary data through a `pipe`. The window size is 0x0 (no `TIOCSWINSZ`): programs that ask `ioctl(TIOCGWINSZ)` see 0 rows and 0 columns.
+- `pty`: allocated inside the sandbox with `posix_openpt`, never a host terminal. The target becomes a session leader with the pty as its controlling terminal, so `isatty(0)` is true and stdio is line-buffered. Its output (stdout and stderr merged, and the terminal's echo of the input) is `read_output`'s `stdout`. The line discipline applies to `write_stdin`: `"\u0003"` (^C) sends SIGINT to the target, which stops `continue` as a `signal` stop under `signal_policy`; `eof: true` sends ^D. Job-control signals (SIGTTIN, SIGTTOU) and SIGHUP when Petard lets go of the terminal follow from the terminal as for any session leader.
+
 ### Stop at exit
 
 `launch` and `attach` take `stop_at_exit` (`"process"`, `"threads"` or `"never"`; default `"process"` for `launch`, `"never"` for `attach`), echoed in the result. With `"process"`, when the target ends (`exit`, a raw `exit_group`, `return` from `main`, a fatal signal, or the last thread ending) `continue` stops once more with `kind = "exiting"`, the `tid` of the thread that ended it, and `exit_code` (masked to 8 bits, as the parent sees it) or `signal` (`"SIGABRT"`). A thread that ends alone (`pthread_exit`, the main thread's too), threads killed by another thread's `exit_group`, and threads an `execve` replaces never make this stop. A `step` that runs `exit_group` reports it too. The process is still there: `get_regs`, `backtrace`, `read_memory`, `frame_locals`, `list_threads` and `hit_summary` work, and the stop pc is inside the exit path (`_exit` <- `exit` <- caller). The exit cannot be cancelled, so `write_memory`, `set_regs` and `force_return` are refused there with an error saying so (breakpoints can still be set and removed), and `atexit` handlers and destructors have already run: set a breakpoint on `exit` to stop before them. The next `continue` (or `step`) lets the exit finish and reports `exited` / `signaled` as before. Other threads ending with the process do not add stops. `"threads"` also stops whenever a single thread ends by itself (`pthread_exit`) or by the fatal signal that ends the process, as `kind = "thread_exiting"` with that `tid` (one seen while the other threads are being stopped is held and reported next); threads killed by another thread's `exit_group` still make no stop, even the last one to go. `step` from there reports `thread_exited`, except on the main thread, where it continues. At a `thread_exiting` stop `set_regs` and `force_return` on that thread are refused; `write_memory` still works, since the other threads live on. `reset` and `detach` work at either stop; a detached process finishes its exit with its own status. `exit_group` and `exit` are recognised in the ABI the thread called them with: an ia32 (`-m32`) target, or a 64-bit one using `int 0x80`, ends the process with `exit_group` 252, not 231. The exiting stop records `final_state` (`tid`, `pc`, `exit_code`, `signal`) on the IR process node, kept after the exit. A fatal signal is first reported as `kind = "signal"`, then as `exiting`, then as `signaled`. A SIGKILL from outside (which no stop can show first) while the target is stopped is picked up by the next `continue` or `step`: `exiting` with `signal: "SIGKILL"` and then `signaled` under `"process"` and `"threads"` (plus a `thread_exiting` stop per other thread under `"threads"`), `signaled` at once under `"never"`.
@@ -366,6 +388,33 @@ The popped code does not run: its stores, `free`s, unlocks, destructors and clea
 `addr` takes an integer, `"0x..."` hex, `symbol`, `symbol+off`, `module!symbol`, `file:symbol` (the symbol defined in that source file), `file:line`, or a register expression in the `evaluate` grammar: `"$rip"`, `"$rsp+0x20"`, `"*(u64)$rsp"` (at a function entry, the return address). Registers are frame 0 of the current thread (`select_thread`). Symbols are tried first, so only an explicit `$` or a `*(` load is evaluated as an expression; an address that is neither fails with `unknown symbol or expression`.
 
 `disassemble` without `addr` starts a few instructions before the current pc (decoded from the start of its symbol) and flags the pc row with `"pc": true`.
+
+## pin_memory / unpin_memory / list_pins / memory_diff
+
+"What changed between these two stops" without re-reading and diffing hex by hand (#501). `pin_memory {addr, len?, type?, label?}` pins a range of the active target and keeps its bytes; `addr` takes the address forms above. With `type` (a struct, union or typedef in the main executable's DWARF) and no `len`, `len` is `sizeof(type)` and changes are named per field. It returns `{pin_id, target, addr, addr_hex, len, type?, fields?, label?, pins, pinned_bytes}`.
+
+Every stop that `continue` or `step` hands back re-reads each pin of that target (one `process_vm_readv` per pin) and lists what differs from the target's previous stop in `stop_reason.changed`; a stop where nothing changed has no `changed`:
+
+```json
+"changed": [
+  {"pin": 1, "label": "st", "field": "pending", "addr_hex": "0x55..018", "old": "3", "new": "0"},
+  {"pin": 1, "label": "st", "field": "ratio", "addr_hex": "0x55..028", "old": "0.5", "new": "1.25"},
+  {"pin": 2, "addr_hex": "0x7f..008", "span": "+0x8..+0x8", "old_hex": "00", "new_hex": "07"}
+],
+"maps_changed": {"added": 1, "removed": 0, "added_regions": ["0x7f..000-0x7f..000 rw-p anon"], "removed_regions": []}
+```
+
+- Typed pins report one row per changed leaf member (nested members dotted, `hdr.len`; bitfields by their bits): scalars as `old`/`new` values, arrays and other aggregates as `old_hex`/`new_hex`. Changed bytes no member covers (padding) and untyped pins report spans of changed bytes, `+0xstart..+0xend` inclusive, nearby changes merged.
+- Hex shows at most 32 bytes (`bytes` gives the full length). At most 20 rows per stop: `changed_truncated` and `changed_total` say when there were more.
+- A pin that cannot be read at a stop (its mapping is gone) stays a pin: that stop reports `{pin, addr_hex, unreadable: true, error}` once, and the next stop that reads it compares with the last bytes read.
+- `maps_changed` lists the mappings added and removed since the target's previous reported stop (a `dlopen`, a large `mmap`, a grown heap), at most 5 regions each. It is there with or without pins.
+- An exec drops the target's pins (the old image's addresses name nothing in the new one): the next stop lists them in `pins_dropped [{pin, label?, addr_hex, len, reason: "exec"}]`. A relaunch is a new target with no pins. Pins of a target that exited keep their last snapshot (`list_pins` shows `live: false`) until the next `pin_memory` or `unpin_memory`.
+- Caps: 32 pins and 65536 pinned bytes per session; `pin_memory` beyond them is refused.
+- Cost: auto-resumed hits (log breakpoints, false conditions) are never annotated and read nothing; a reported stop reads each pin once.
+
+`unpin_memory {pin_id}` removes one pin, `{pin_id: "all"}` every pin. `list_pins` lists them with `live`, `unreadable` and the caps.
+
+`memory_diff {pin_id?, since?, against?}` compares now, on demand, without moving the snapshots: `since: "last_stop"` (default, what the next stop would report), `since: "pin"` (the bytes at pin time), or `against: {target: "pid:N"}`, the same addresses in another target of this session. After a `fork` the addresses are the same in parent and child: attach the child (its pid is in the stop's fork `events`), `select_target` the parent and `memory_diff {against: {target: "pid:<child>"}}`; rows then read `old` from the child and `new` from the parent. Rows are as in `changed`, at most 200 (`truncated`, `changed_total`), with `pins [{pin, live, changed, unreadable?, unreadable_in_other?, error?}]`.
 
 ## runtime_info
 
