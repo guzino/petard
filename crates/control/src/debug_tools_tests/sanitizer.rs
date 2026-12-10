@@ -532,7 +532,11 @@ async fn asan_shadow_names_freed_and_redzone_bytes_and_poison_traps_next_access(
     assert_eq!(poisoned["shadow_after"], "f7", "{poisoned}");
     assert_eq!(poisoned["addr"], s + 8, "{poisoned}");
     assert_eq!(poisoned["addr_hex"], format!("0x{:x}", s + 8), "{poisoned}");
-    assert_eq!(poisoned["shadow_addr"], ((s + 8) >> 3) + 0x7fff_8000, "{poisoned}");
+    assert_eq!(
+        poisoned["shadow_addr"],
+        ((s + 8) >> 3) + 0x7fff_8000,
+        "{poisoned}"
+    );
     let shown = tool(&state, "asan_shadow", json!({ "addr": s, "len": 16 })).await;
     assert_eq!(shown["first_bad"], format!("0x{:x}", s + 8), "{shown}");
     assert_eq!(shown["reason"], "user poisoned (f7)", "{shown}");

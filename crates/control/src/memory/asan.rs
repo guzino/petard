@@ -251,6 +251,9 @@ mod tests {
         assert!(w.contains("heap redzone (fa) x2"), "{w}");
         assert!(w.contains("use-after-poison"), "{w}");
         assert!(!w.contains("unpoisoning cleared"), "{w}");
-        assert_eq!(shadow_change_warning(&[0, 0xf7], &[0xf7, 0xf7], false), None);
+        assert_eq!(
+            shadow_change_warning(&[0, 0xf7], &[0xf7, 0xf7], false),
+            None
+        );
     }
 }
