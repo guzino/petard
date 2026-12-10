@@ -1706,7 +1706,8 @@ fn wait_thread_sigtrap_pending(tid: i64) {
 const RECENT_STOPS: usize = 20;
 
 /// An unexpected stop of `storm_with_unfinished_step_offs`, with what #812 needs to tell
-/// how the thread got there: the stops before it (oldest first, this one last), the
+/// how the thread got there: the stops before it (oldest first, this one last; each
+/// ambiguous one with its rsp and whether the test rewound it as a hit), the
 /// stopped thread's rip, rsp and the two words at rsp, and `f`'s breakpoint address.
 /// Read while the thread is still stopped, before the next `continue` delivers the signal.
 async fn unexpected_stop_report(
@@ -1825,10 +1826,20 @@ async fn storm_with_unfinished_step_offs(
             ambiguous += 1;
             let regs = tool(&state, "get_regs", json!({})).await;
             let (rip, rsp) = (regs["regs"]["rip"].as_u64(), regs["regs"]["rsp"].as_u64());
-            if rsp.is_some_and(|sp| sp % 16 == 8) {
+            let rewound = rsp.is_some_and(|sp| sp % 16 == 8);
+            if rewound {
                 let site = rip.expect("rip") - 1;
                 tool(&state, "set_regs", json!({ "regs": { "rip": site } })).await;
                 args = json!({ "timeout_ms": 30000, "signal": "suppress" });
+            }
+            if let Some(last) = recent.back_mut() {
+                let rsp = rsp.map_or_else(|| "?".to_string(), |sp| format!("{sp:#x}"));
+                let action = if rewound {
+                    "the test rewound it to the breakpoint, signal suppressed"
+                } else {
+                    "the test delivered the SIGTRAP"
+                };
+                last.push_str(&format!(" (rsp {rsp}: {action})"));
             }
         } else {
             other.push(unexpected_stop_report(&state, &bp, r, &recent).await);
