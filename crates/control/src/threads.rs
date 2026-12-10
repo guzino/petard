@@ -406,6 +406,7 @@ pub struct Tasks {
 impl Tasks {
     /// A freshly launched or attached leader, stopped.
     pub fn new(leader: i32) -> Self {
+        crate::signals::forget_deliveries(leader);
         let mut map = BTreeMap::new();
         map.insert(
             leader,
@@ -487,6 +488,9 @@ impl Tasks {
 
     /// Thread announced by PTRACE_EVENT_CLONE: running until its start-up SIGSTOP.
     pub fn add_new_thread(&mut self, tid: i32) {
+        if !self.map.contains_key(&tid) {
+            crate::signals::forget_deliveries(tid);
+        }
         self.map.entry(tid).or_insert(Task {
             awaiting_initial_stop: true,
             ..Task::default()
@@ -495,6 +499,7 @@ impl Tasks {
 
     /// An existing thread attached with PTRACE_ATTACH (already stopped).
     pub fn add_stopped(&mut self, tid: i32) {
+        crate::signals::forget_deliveries(tid);
         self.map.insert(
             tid,
             Task {

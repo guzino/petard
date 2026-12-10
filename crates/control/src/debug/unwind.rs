@@ -30,6 +30,7 @@ impl DebugSession {
             &regs,
             max,
             blocked_mask(tid.as_raw()),
+            &crate::signals::deliveries(tid.as_raw()),
         );
         let end = match ended {
             Some(why) if walked.len() <= max => why,
@@ -66,6 +67,7 @@ impl DebugSession {
                 if f.from_signal_frame {
                     row["signal_frame"] = serde_json::json!(true);
                     row["signal"] = serde_json::json!(signal);
+                    row["signal_source"] = serde_json::json!(f.signal_source);
                 }
                 frames.push(row);
             }
@@ -166,6 +168,7 @@ impl DebugSession {
             &regs,
             frame + 1,
             blocked_mask(tid.as_raw()),
+            &crate::signals::deliveries(tid.as_raw()),
         );
         let Some(this) = walked.get(frame).cloned() else {
             let depth = walked.len() - 1;
@@ -360,6 +363,7 @@ impl DebugSession {
         if this.from_signal_frame {
             out["signal_frame"] = serde_json::json!(true);
             out["signal"] = serde_json::json!(this.signal.map(crate::siginfo::signal_name));
+            out["signal_source"] = serde_json::json!(this.signal_source);
         } else if frame == 0 || !this.exact_pc {
             mark_call_line(&mut out, frame, loc.as_ref());
         }

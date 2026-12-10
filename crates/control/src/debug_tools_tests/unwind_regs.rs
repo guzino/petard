@@ -8,21 +8,27 @@ use super::*;
 /// `-O2`: `top` keeps its loop counter `i` in a callee-saved register across the call to
 /// `middle`, which uses callee-saved registers for its own loop (saving `top`'s on the
 /// stack) and calls `bottom`. `noipa`: without it gcc sees which registers the callees
-/// clobber (IPA-RA) and may keep `i` in a caller-saved one across the call.
-const OPT_FIXTURE: &str = r#"volatile long sink;
+/// clobber (IPA-RA) and may keep `i` in a caller-saved one across the call. clang has no
+/// `noipa` (it ignores it) and no IPA-RA by default: `noinline` there.
+const OPT_FIXTURE: &str = r#"#ifdef __clang__
+#define NOIPA __attribute__((noinline))
+#else
+#define NOIPA __attribute__((noipa))
+#endif
+volatile long sink;
 volatile long seen;
 volatile long lim = 3;
 
-__attribute__((noipa)) void bottom(long x) { sink = x; }
+NOIPA void bottom(long x) { sink = x; }
 
-__attribute__((noipa)) void middle(long n) {
+NOIPA void middle(long n) {
     for (long j = 0; j < lim; j++) {
         bottom(j);
         seen ^= n;
     }
 }
 
-__attribute__((noipa)) long top(long count) {
+NOIPA long top(long count) {
     long total = 0;
     for (long i = 0; i < count; i++) {
         middle(i);
@@ -47,21 +53,31 @@ fn var<'a>(locals: &'a Value, name: &str) -> &'a Value {
 
 // #436: at -O2 a caller's register-held counter reads correctly two frames up, from the
 // slot the frame in between saved it to (never the innermost frame's register), and is
-// marked as unwound.
+// marked as unwound. gcc and, when installed, clang.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn frame_locals_reads_callee_saved_registers_in_caller_frames() {
     let _serial = crate::tracer::TEST_SERIAL.lock().await;
-    let state = cc_state("gcc", "c", "debug-436-o2", "opt", OPT_FIXTURE, &["-O2"]).await;
+    for cc in compilers("gcc", "clang") {
+        caller_frame_registers(cc).await;
+    }
+}
+
+async fn caller_frame_registers(cc: &str) {
+    let name = format!("debug-436-o2-{cc}");
+    let state = cc_state(cc, "c", &name, "opt", OPT_FIXTURE, &["-O2"]).await;
     tool(&state, "launch", json!({ "binary": "opt" })).await;
     let bp = tool(&state, "set_breakpoint", json!({ "addr": "bottom" })).await;
     // Hit k: top's i = k / 3, middle's j = k % 3. Hit 7: i = 2, j = 1.
     for _ in 0..8 {
         let stop = cont(&state).await;
-        assert_eq!(stop["stop_reason"]["breakpoint_id"], bp["id"], "{stop}");
+        assert_eq!(
+            stop["stop_reason"]["breakpoint_id"], bp["id"],
+            "{cc}: {stop}"
+        );
     }
     let bt = tool(&state, "backtrace", json!({ "detail": true })).await;
-    assert_eq!(bt["frames"][1]["symbol"], "middle", "{bt}");
-    assert_eq!(bt["frames"][2]["symbol"], "top", "{bt}");
+    assert_eq!(bt["frames"][1]["symbol"], "middle", "{cc}: {bt}");
+    assert_eq!(bt["frames"][2]["symbol"], "top", "{cc}: {bt}");
 
     let top = tool(
         &state,
@@ -70,12 +86,13 @@ async fn frame_locals_reads_callee_saved_registers_in_caller_frames() {
     )
     .await;
     let i = var(&top, "i");
-    assert!(
-        text(&i["location"]).starts_with("in "),
-        "i is register-held at -O2: {top}"
-    );
-    assert_eq!(i["value"], "2", "{top}");
-    assert!(text(&i["via"]).starts_with("unwound "), "{top}");
+    // gcc keeps it in a callee-saved register; clang may too (checked when it does).
+    let in_reg = text(&i["location"]).starts_with("in ");
+    assert!(in_reg || cc == "clang", "i is register-held at -O2: {top}");
+    assert_eq!(i["value"], "2", "{cc}: {top}");
+    if in_reg {
+        assert!(text(&i["via"]).starts_with("unwound "), "{cc}: {top}");
+    }
 
     let mid = tool(
         &state,
@@ -120,8 +137,14 @@ async fn frame_locals_reads_callee_saved_registers_in_caller_frames() {
 /// `segv`: SIGSEGV in `victim`, handled with a hand-written restorer without CFI
 /// installed by a raw `rt_sigaction` with `SA_RESTORER`. `alrm`: SIGALRM interrupts
 /// `spinner` (glibc's `__restore_rt`). `nested`: SIGUSR1's handler raises SIGUSR2.
-/// Every handler calls `in_handler`.
+/// `mask`: a SIGSEGV handler unblocks SIGSEGV and blocks SIGTERM (as before a
+/// `siglongjmp`). `nodefer`: SIGUSR1 with `SA_NODEFER` and `sa_mask` {SIGINT}. `jmp`:
+/// SIGUSR1's handler `siglongjmp`s out of `kicker`, which then takes SIGUSR2 at the same
+/// place. `fake`: CFI-less `fake_tramp` calls `stopper`, the sigreturn bytes after the
+/// call. `fakecfi`: the same bytes after a call in a function with CFI. Every handler
+/// that is not jumped out of calls `in_handler`.
 const SIG_FIXTURE: &str = r#"#define _GNU_SOURCE
+#include <setjmp.h>
 #include <signal.h>
 #include <string.h>
 #include <sys/syscall.h>
@@ -145,6 +168,42 @@ static void on_segv(int s) { in_handler(s); _exit(0); }
 static void on_alrm(int s) { in_handler(s); }
 static void on_usr2(int s) { in_handler(s); }
 static void on_usr1(int s) { (void)s; raise(SIGUSR2); }
+static void on_segv_mask(int s) {
+    sigset_t m;
+    sigemptyset(&m);
+    sigaddset(&m, SIGSEGV);
+    sigprocmask(SIG_UNBLOCK, &m, 0);
+    sigemptyset(&m);
+    sigaddset(&m, SIGTERM);
+    sigprocmask(SIG_BLOCK, &m, 0);
+    in_handler(s);
+    _exit(0);
+}
+static sigjmp_buf env;
+__attribute__((noinline)) void jumper(int s) { got += s & 0; siglongjmp(env, 1); }
+static void on_jmp(int s) { jumper(s); }
+__attribute__((noinline)) void kicker(int s) {
+    raise(s); // L:kick
+}
+__attribute__((noinline)) void stopper(void) { __asm__ volatile("nop" ::: "memory"); got++; }
+__asm__(".text\n.globl fake_tramp\n.type fake_tramp,@function\nfake_tramp:\n"
+        "\tsub $8,%rsp\n\tcall stopper\n\tmov $15,%eax\n\tsyscall\n\tadd $8,%rsp\n\tret\n"
+        "\t.size fake_tramp, .-fake_tramp\n");
+void fake_tramp(void);
+__attribute__((noinline)) void fake_cfi(void) {
+    stopper();
+    if (got > 0) return;
+    __asm__ volatile("mov $15,%%eax\n\tsyscall" ::: "rax", "rcx", "r11", "memory");
+}
+static void install(int sig, void (*h)(int), int flags, int extra) {
+    struct sigaction sa;
+    memset(&sa, 0, sizeof sa);
+    sa.sa_handler = h;
+    sa.sa_flags = flags;
+    sigemptyset(&sa.sa_mask);
+    if (extra) sigaddset(&sa.sa_mask, extra);
+    sigaction(sig, &sa, 0);
+}
 
 __attribute__((noinline)) void victim(volatile int *p) {
     *p = 1; // L:fault
@@ -162,6 +221,22 @@ int main(int argc, char **argv) {
         struct ksa sa = { on_segv, 0x04000000UL, my_restorer, 0 };
         syscall(SYS_rt_sigaction, SIGSEGV, &sa, 0, 8);
         victim(0);
+    } else if (!strcmp(m, "mask")) {
+        install(SIGSEGV, on_segv_mask, 0, 0);
+        victim(0);
+    } else if (!strcmp(m, "nodefer")) {
+        install(SIGUSR1, on_alrm, SA_NODEFER, SIGINT);
+        raise(SIGUSR1);
+    } else if (!strcmp(m, "jmp")) {
+        install(SIGUSR1, on_jmp, 0, 0);
+        install(SIGUSR2, on_usr2, 0, 0);
+        for (int i = 0; i < 2; i++) {
+            if (!sigsetjmp(env, 1)) kicker(i ? SIGUSR2 : SIGUSR1);
+        }
+    } else if (!strcmp(m, "fake")) {
+        fake_tramp();
+    } else if (!strcmp(m, "fakecfi")) {
+        fake_cfi();
     } else if (!strcmp(m, "alrm")) {
         signal(SIGALRM, on_alrm);
         struct itimerval it = { { 0, 0 }, { 0, 20000 } };
@@ -187,8 +262,13 @@ fn sig_line(name: &str) -> i64 {
 
 /// Launch `mode` and continue (passing its signals) until `in_handler`'s breakpoint.
 async fn to_handler(state: &Arc<Mutex<AppState>>, mode: &str) {
+    to_breakpoint(state, mode, "in_handler").await;
+}
+
+/// Launch `mode` and continue (passing its signals) until the breakpoint at `at`.
+async fn to_breakpoint(state: &Arc<Mutex<AppState>>, mode: &str, at: &str) {
     tool(state, "launch", json!({ "binary": "sigs", "args": [mode] })).await;
-    let bp = tool(state, "set_breakpoint", json!({ "addr": "in_handler" })).await;
+    let bp = tool(state, "set_breakpoint", json!({ "addr": at })).await;
     for _ in 0..8 {
         let stop = cont(state).await;
         if stop["stop_reason"]["breakpoint_id"] == bp["id"] {
@@ -285,5 +365,115 @@ async fn unwind_through_signal_frame_without_cfi() {
     );
     let n = &fs[nester.unwrap()];
     assert_eq!(n["line"], sig_line("nest"), "{n}");
+    // Each one from Petard's own record of the delivery.
+    for f in fs.iter().filter(|f| f["signal_frame"] == true) {
+        assert_eq!(f["signal_source"], "delivery", "{f}");
+    }
     tool(&state, "stop", json!({})).await;
+}
+
+/// The signal frames of the current backtrace: (symbol, signal, signal_source).
+fn signal_frames(fs: &[Value]) -> Vec<(String, Value, Value)> {
+    fs.iter()
+        .filter(|f| f["signal_frame"] == true)
+        .map(|f| {
+            (
+                text(&f["symbol"]).to_string(),
+                f["signal"].clone(),
+                f["signal_source"].clone(),
+            )
+        })
+        .collect()
+}
+
+// #436 (PR #840 review): the signal a frame names is the one delivered there, never
+// mask arithmetic a handler can defeat: a SIGSEGV handler that unblocks SIGSEGV and
+// blocks SIGTERM is SIGSEGV, an SA_NODEFER SIGUSR1 whose sa_mask holds SIGINT is
+// SIGUSR1, and after a siglongjmp out of a SIGUSR1 handler a SIGUSR2 taken at the same
+// place is SIGUSR2.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn signal_frames_name_the_delivered_signal() {
+    let _serial = crate::tracer::TEST_SERIAL.lock().await;
+    let (state, _root) = pthread_state("debug-436-sigsrc", "sigs", SIG_FIXTURE).await;
+
+    to_handler(&state, "mask").await;
+    let fs = frames(&state).await;
+    let sf = signal_frames(&fs);
+    assert_eq!(sf.len(), 1, "{fs:?}");
+    assert_eq!(sf[0].0, "victim", "{fs:?}");
+    assert_eq!(sf[0].1, "SIGSEGV", "{fs:?}");
+    assert_eq!(sf[0].2, "delivery", "{fs:?}");
+    let compact = tool(&state, "backtrace", json!({})).await;
+    let lines = compact["frames"].as_array().cloned().unwrap_or_default();
+    assert!(
+        lines
+            .iter()
+            .any(|l| text(l).ends_with("[interrupted by SIGSEGV]")),
+        "{compact}"
+    );
+    assert!(!compact.to_string().contains("SIGTERM"), "{compact}");
+    let at = fs.iter().position(|f| f["symbol"] == "victim").unwrap();
+    let locals = tool(&state, "frame_locals", json!({ "frame": at })).await;
+    assert_eq!(locals["signal"], "SIGSEGV", "{locals}");
+    assert_eq!(locals["signal_source"], "delivery", "{locals}");
+    tool(&state, "stop", json!({})).await;
+
+    to_handler(&state, "nodefer").await;
+    let fs = frames(&state).await;
+    let sf = signal_frames(&fs);
+    assert_eq!(sf.len(), 1, "{fs:?}");
+    assert_eq!(sf[0].1, "SIGUSR1", "not SIGINT: {fs:?}");
+    assert_eq!(sf[0].2, "delivery", "{fs:?}");
+    tool(&state, "stop", json!({})).await;
+
+    // SIGUSR1 at kicker's raise, jumped out of; then SIGUSR2 at the same place.
+    to_breakpoint(&state, "jmp", "jumper").await;
+    let first = signal_frames(&frames(&state).await);
+    assert_eq!(first.len(), 1, "{first:?}");
+    assert_eq!(first[0].1, "SIGUSR1", "{first:?}");
+    let bp = tool(&state, "set_breakpoint", json!({ "addr": "in_handler" })).await;
+    let mut reached = false;
+    for _ in 0..8 {
+        let stop = cont(&state).await;
+        if stop["stop_reason"]["breakpoint_id"] == bp["id"] {
+            reached = true;
+            break;
+        }
+        assert_eq!(stop["stop_reason"]["kind"], "signal", "{stop}");
+    }
+    assert!(reached, "SIGUSR2's handler never ran");
+    let fs = frames(&state).await;
+    let sf = signal_frames(&fs);
+    assert_eq!(sf.len(), 1, "{fs:?}");
+    assert_eq!(
+        sf[0].1, "SIGUSR2",
+        "the later delivery, not the stale one: {fs:?}"
+    );
+    assert_eq!(sf[0].2, "delivery", "{fs:?}");
+    let kicker = fs.iter().position(|f| f["symbol"] == "kicker");
+    assert!(kicker.is_some(), "{fs:?}");
+    tool(&state, "stop", json!({})).await;
+}
+
+// #436 (PR #840 review): the sigreturn bytes after a `call` are not a trampoline, in
+// CFI-less asm and in a function with CFI alike: no signal frame, and the walk goes on
+// through the caller.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn sigreturn_bytes_after_a_call_are_not_a_signal_frame() {
+    let _serial = crate::tracer::TEST_SERIAL.lock().await;
+    let (state, _root) = pthread_state("debug-436-fake", "sigs", SIG_FIXTURE).await;
+    for (mode, caller) in [("fake", "fake_tramp"), ("fakecfi", "fake_cfi")] {
+        to_breakpoint(&state, mode, "stopper").await;
+        let fs = frames(&state).await;
+        assert!(signal_frames(&fs).is_empty(), "{mode}: {fs:?}");
+        assert_eq!(fs[1]["symbol"], caller, "{mode}: {fs:?}");
+        assert!(
+            fs[1]["signal_frame"].is_null() && fs[1]["unwound_by"] != "signal_frame",
+            "{mode}: {fs:?}"
+        );
+        if mode == "fakecfi" {
+            assert_eq!(fs[2]["symbol"], "main", "{mode}: {fs:?}");
+        }
+        tool(&state, "stop", json!({})).await;
+    }
 }

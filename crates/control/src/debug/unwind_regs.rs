@@ -15,6 +15,12 @@
 //!   `__restore_rt`, or a hand-written `SA_RESTORER` without CFI) sits on the kernel's
 //!   `struct rt_sigframe`: its `ucontext`'s `uc_mcontext` holds every register of the
 //!   interrupted code, which is the next frame, with its exact pc (not a return address).
+//!   The code is a trampoline only when its FDE says so (`S` augmentation) or, with no
+//!   FDE, when a symbol starts there: the same bytes after a `call` are not one.
+//! - Its signal is the one Petard delivered to the thread there (`signals::deliveries`,
+//!   matched on the interrupted rsp and rip). Without that record (a frame from before
+//!   an attach), the masks name it only when they are unambiguous and the frame's
+//!   `siginfo` agrees; otherwise it is unknown (`signal: null`), never a guess.
 
 use super::*;
 
@@ -34,8 +40,11 @@ pub(super) struct FrameRegs {
     pub exact_pc: bool,
     /// How this frame was reached from the one below.
     pub how: &'static str,
-    /// Set on the frame a signal interrupted: its number (`signal_of`).
+    /// Set on the frame a signal interrupted: its number (`name_signals`).
     pub signal: Option<i32>,
+    /// Where `signal` comes from: `delivery` (Petard delivered it there) or
+    /// `sigmask_and_siginfo`.
+    pub signal_source: Option<&'static str>,
     /// A signal frame's `uc_sigmask` (the mask before delivery) and `siginfo.si_signo`
     /// (written only for an `SA_SIGINFO` handler: may be stale).
     pub sigmask: Option<u64>,
@@ -84,6 +93,7 @@ impl FrameRegs {
             exact_pc: true,
             how: "registers",
             signal: None,
+            signal_source: None,
             sigmask: None,
             siginfo_signo: None,
             from_signal_frame: false,
@@ -92,7 +102,7 @@ impl FrameRegs {
 }
 
 /// `mov $15, %rax; syscall` (glibc's `__restore_rt`) or `mov $15, %eax; syscall`.
-fn is_sigreturn_trampoline(read_u64: &dyn Fn(u64) -> Option<u64>, pc: u64) -> bool {
+fn sigreturn_code_at(read_u64: &dyn Fn(u64) -> Option<u64>, pc: u64) -> bool {
     let (Some(a), Some(b)) = (read_u64(pc), read_u64(pc + 8)) else {
         return false;
     };
@@ -101,6 +111,33 @@ fn is_sigreturn_trampoline(read_u64: &dyn Fn(u64) -> Option<u64>, pc: u64) -> bo
     code[8..].copy_from_slice(&b.to_le_bytes());
     code.starts_with(&[0x48, 0xc7, 0xc0, 0x0f, 0x00, 0x00, 0x00, 0x0f, 0x05])
         || code.starts_with(&[0xb8, 0x0f, 0x00, 0x00, 0x00, 0x0f, 0x05])
+}
+
+/// `pc` is an `rt_sigreturn` trampoline: its code, and either an FDE marked as a
+/// signal frame (`S`) or, with no FDE, a symbol starting at `pc` (a hand-written
+/// `SA_RESTORER`). The same bytes after a `call` in CFI-less code are not one.
+fn is_sigreturn_trampoline(
+    resolver: &crate::symbols::Resolver,
+    read_u64: &dyn Fn(u64) -> Option<u64>,
+    pc: u64,
+) -> bool {
+    if !sigreturn_code_at(read_u64, pc) {
+        return false;
+    }
+    trampoline_by_unwind_info(resolver.fde_is_signal_frame(pc), || {
+        resolver
+            .locate(pc)
+            .is_some_and(|l| l.symbol.is_some() && l.offset == 0)
+    })
+}
+
+/// `fde`: whether the FDE at the pc is a signal frame's (`None`: no FDE);
+/// `symbol_starts`: a symbol starts at the pc.
+fn trampoline_by_unwind_info(fde: Option<bool>, symbol_starts: impl FnOnce() -> bool) -> bool {
+    match fde {
+        Some(signal) => signal,
+        None => symbol_starts(),
+    }
 }
 
 /// `struct rt_sigframe` past its `pretcode` (the trampoline's sp): `ucontext` at 0, its
@@ -128,23 +165,39 @@ fn signal_frame(read_u64: &dyn Fn(u64) -> Option<u64>, sp: u64) -> Option<FrameR
         exact_pc: true,
         how: "signal_frame",
         signal: None,
+        signal_source: None,
         sigmask: read_u64(sp.wrapping_add(UC_SIGMASK)),
         siginfo_signo: signo,
         from_signal_frame: true,
     })
 }
 
-/// The signal a handler runs for, from the mask it runs with (`running`) and the mask
-/// before delivery (`before`, its frame's `uc_sigmask`): the kernel adds the signal (and
-/// the handler's `sa_mask`; not without `SA_NODEFER`) to the mask. One new bit is the
-/// signal; with several (an `sa_mask`) the frame's `siginfo` picks one only when it is
-/// among them, since the kernel writes `siginfo` only for an `SA_SIGINFO` handler.
+/// The signal a handler runs for, without a delivery record: from the mask it runs with
+/// (`running`) and the mask before delivery (`before`, its frame's `uc_sigmask`). The
+/// kernel adds the signal and the handler's `sa_mask` (the signal itself not with
+/// `SA_NODEFER`), and a handler may change its mask (unblock its signal before a
+/// `siglongjmp`, block another), so the masks alone prove nothing. A signal is named only
+/// when the handler removed nothing, exactly one bit was added, and the frame's `siginfo`
+/// (written only for an `SA_SIGINFO` handler, else stale stack) is that same signal.
 fn signal_of(running: u64, before: u64, siginfo: Option<i32>) -> Option<i32> {
     let added = running & !before;
-    if added.count_ones() == 1 {
-        return Some(added.trailing_zeros() as i32 + 1);
+    if before & !running != 0 || added.count_ones() != 1 {
+        return None;
     }
-    siginfo.filter(|&s| (1..=64).contains(&s) && added & (1u64 << (s - 1)) != 0)
+    let s = added.trailing_zeros() as i32 + 1;
+    (siginfo == Some(s)).then_some(s)
+}
+
+/// The latest delivery whose registers are the ones `frame` (interrupted code, from a
+/// signal frame) was interrupted with: the same rsp, and the same rip or the `syscall`
+/// before it (a restarted call is rewound by its 2 bytes when the handler is set up).
+fn delivered_signal(deliveries: &[crate::signals::Delivery], frame: &FrameRegs) -> Option<i32> {
+    let (sp, pc) = (frame.sp(), frame.pc());
+    deliveries
+        .iter()
+        .rev()
+        .find(|d| d.rsp == sp && (d.rip == pc || d.rip == pc.wrapping_add(2)))
+        .map(|d| d.signo)
 }
 
 /// One step from `cur` (frame `depth`) to its caller, or why the walk ends.
@@ -157,7 +210,7 @@ pub(super) fn step_regs(
     use crate::symbols::SavedRule;
     let (pc, sp) = (cur.pc(), cur.sp());
     // A signal frame: the trampoline the handler returns to, on the kernel's frame.
-    if is_sigreturn_trampoline(read_u64, pc) {
+    if is_sigreturn_trampoline(resolver, read_u64, pc) {
         return signal_frame(read_u64, sp).ok_or("unreadable_frame");
     }
     let mut next = [None; 17];
@@ -191,10 +244,11 @@ pub(super) fn step_regs(
                     .or(cur.regs[6]);
             }
             Ok(FrameRegs {
-                exact_pc: is_sigreturn_trampoline(read_u64, ra),
+                exact_pc: is_sigreturn_trampoline(resolver, read_u64, ra),
                 regs: next,
                 how: "cfi",
                 signal: None,
+                signal_source: None,
                 sigmask: None,
                 siginfo_signo: None,
                 from_signal_frame: false,
@@ -213,10 +267,11 @@ pub(super) fn step_regs(
             next[RIP] = Some(ra);
             next[RSP] = Some(sp.wrapping_add(8));
             Ok(FrameRegs {
-                exact_pc: is_sigreturn_trampoline(read_u64, ra),
+                exact_pc: is_sigreturn_trampoline(resolver, read_u64, ra),
                 regs: next,
                 how: "entry",
                 signal: None,
+                signal_source: None,
                 sigmask: None,
                 siginfo_signo: None,
                 from_signal_frame: false,
@@ -231,10 +286,11 @@ pub(super) fn step_regs(
                     next[RSP] = Some(bp.wrapping_add(16));
                     next[6] = Some(saved);
                     Ok(FrameRegs {
-                        exact_pc: is_sigreturn_trampoline(read_u64, ra),
+                        exact_pc: is_sigreturn_trampoline(resolver, read_u64, ra),
                         regs: next,
                         how: "frame_pointer",
                         signal: None,
+                        signal_source: None,
                         sigmask: None,
                         siginfo_signo: None,
                         from_signal_frame: false,
@@ -248,14 +304,15 @@ pub(super) fn step_regs(
 }
 
 /// Frames 0..=`upto` (fewer when the walk ends), and why it ended (`None`: it reached
-/// `upto`). `blocked` is the thread's signal mask now (`SigBlk`): the innermost
-/// handler's, which names its signal (`signal_of`).
+/// `upto`). `blocked` is the thread's signal mask now (`SigBlk`, the innermost
+/// handler's) and `deliveries` the signals Petard delivered to it (`name_signals`).
 pub(super) fn unwind_frames(
     resolver: &crate::symbols::Resolver,
     read_u64: &dyn Fn(u64) -> Option<u64>,
     regs: &Value,
     upto: usize,
     blocked: u64,
+    deliveries: &[crate::signals::Delivery],
 ) -> (Vec<FrameRegs>, Option<&'static str>) {
     let mut frames = vec![FrameRegs::innermost(regs)];
     let mut end = None;
@@ -280,14 +337,25 @@ pub(super) fn unwind_frames(
         }
         frames.push(next);
     }
-    // Each handler runs with the mask the next signal frame inward saved (the innermost
-    // with the thread's own).
+    name_signals(&mut frames, blocked, deliveries);
+    (frames, end)
+}
+
+/// Each signal frame's signal: the one Petard delivered there (`delivered_signal`), else
+/// `signal_of` from the masks: each handler runs with the mask the next signal frame
+/// inward saved (the innermost with the thread's own, `blocked`).
+fn name_signals(frames: &mut [FrameRegs], blocked: u64, deliveries: &[crate::signals::Delivery]) {
     let mut running = Some(blocked);
     for f in frames.iter_mut().filter(|f| f.from_signal_frame) {
-        f.signal = running.and_then(|r| signal_of(r, f.sigmask?, f.siginfo_signo));
+        if let Some(s) = delivered_signal(deliveries, f) {
+            f.signal = Some(s);
+            f.signal_source = Some("delivery");
+        } else {
+            f.signal = running.and_then(|r| signal_of(r, f.sigmask?, f.siginfo_signo));
+            f.signal_source = f.signal.map(|_| "sigmask_and_siginfo");
+        }
         running = f.sigmask;
     }
-    (frames, end)
 }
 
 /// Why register `n` has no value in frame `frame` reached `how`.
@@ -330,26 +398,99 @@ mod tests {
     }
 
     #[test]
-    fn the_signal_is_the_bit_the_handler_added_to_the_mask() {
+    fn masks_name_a_signal_only_when_unambiguous_and_siginfo_agrees() {
         let bit = |s: i32| 1u64 << (s - 1);
-        // SIGSEGV (11) added to a mask holding SIGUSR1 (10); stale siginfo ignored.
-        assert_eq!(signal_of(bit(10) | bit(11), bit(10), Some(1)), Some(11));
-        // An sa_mask adds SIGINT (2) too: siginfo decides, if it is among them.
-        assert_eq!(signal_of(bit(2) | bit(14), 0, Some(14)), Some(14));
-        assert_eq!(signal_of(bit(2) | bit(14), 0, Some(1)), None);
+        // SIGSEGV (11) added to a mask holding SIGUSR1 (10), siginfo agreeing.
+        assert_eq!(signal_of(bit(10) | bit(11), bit(10), Some(11)), Some(11));
+        // The same masks with a stale siginfo (no SA_SIGINFO): unknown.
+        assert_eq!(signal_of(bit(10) | bit(11), bit(10), Some(1)), None);
+        assert_eq!(signal_of(bit(10) | bit(11), bit(10), None), None);
+        // An sa_mask adds SIGINT (2) too: two bits, unknown whatever siginfo says.
+        assert_eq!(signal_of(bit(2) | bit(14), 0, Some(14)), None);
+        // A SIGSEGV handler that unblocked SIGSEGV and blocked SIGTERM (15): not SIGTERM.
+        assert_eq!(signal_of(bit(15), bit(11), Some(15)), None);
+        // SA_NODEFER with sa_mask {SIGINT} for SIGUSR1: only SIGINT added, siginfo says
+        // SIGUSR1: unknown, never SIGINT.
+        assert_eq!(signal_of(bit(2), 0, Some(10)), None);
         // SA_NODEFER and no sa_mask: nothing added, unknown.
         assert_eq!(signal_of(bit(10), bit(10), Some(10)), None);
     }
 
+    fn frame_at(sp: u64, pc: u64, sigmask: u64, siginfo: Option<i32>) -> FrameRegs {
+        let mut regs = [None; 17];
+        regs[RSP] = Some(sp);
+        regs[RIP] = Some(pc);
+        FrameRegs {
+            regs,
+            exact_pc: true,
+            how: "signal_frame",
+            signal: None,
+            signal_source: None,
+            sigmask: Some(sigmask),
+            siginfo_signo: siginfo,
+            from_signal_frame: true,
+        }
+    }
+
     #[test]
-    fn trampolines_are_recognised() {
+    fn a_delivery_names_the_signal_over_the_masks() {
+        use crate::signals::Delivery;
+        let bit = |s: i32| 1u64 << (s - 1);
+        let d = |rsp, rip, signo| Delivery { rsp, rip, signo };
+        // The handler unblocked SIGSEGV and blocked SIGTERM; Petard delivered SIGSEGV.
+        let mut frames = vec![frame_at(0x7000, 0x401000, 0, Some(15))];
+        name_signals(&mut frames, bit(15), &[d(0x7000, 0x401000, 11)]);
+        assert_eq!(frames[0].signal, Some(11));
+        assert_eq!(frames[0].signal_source, Some("delivery"));
+        // The latest delivery at those registers wins (a frame left by siglongjmp, then
+        // another signal at the same place); another place's does not match.
+        let mut frames = vec![frame_at(0x7000, 0x401000, 0, None)];
+        let log = [
+            d(0x7000, 0x401000, 10),
+            d(0x7100, 0x401000, 2),
+            d(0x7000, 0x401000, 12),
+        ];
+        name_signals(&mut frames, bit(12), &log);
+        assert_eq!(frames[0].signal, Some(12));
+        // A restarted call is rewound by 2 bytes when the handler is set up.
+        let mut frames = vec![frame_at(0x7000, 0x401000, 0, None)];
+        name_signals(&mut frames, bit(10), &[d(0x7000, 0x401002, 10)]);
+        assert_eq!(frames[0].signal, Some(10));
+        // No record anywhere near: the masks, which here prove nothing.
+        let mut frames = vec![frame_at(0x7000, 0x401000, 0, None)];
+        name_signals(&mut frames, bit(2), &[d(0x7008, 0x401000, 10)]);
+        assert_eq!((frames[0].signal, frames[0].signal_source), (None, None));
+        // Nested: each frame its own record; the outer one's running mask is the inner
+        // frame's saved mask.
+        let mut frames = vec![
+            frame_at(0x6000, 0x402000, bit(10), None),
+            frame_at(0x7000, 0x401000, 0, Some(10)),
+        ];
+        name_signals(&mut frames, bit(10) | bit(14), &[d(0x6000, 0x402000, 14)]);
+        assert_eq!(frames[0].signal, Some(14));
+        assert_eq!(frames[1].signal, Some(10));
+        assert_eq!(frames[1].signal_source, Some("sigmask_and_siginfo"));
+    }
+
+    #[test]
+    fn trampoline_code_is_recognised() {
         let glibc = u64::from_le_bytes([0x48, 0xc7, 0xc0, 0x0f, 0, 0, 0, 0x0f]);
         let raw = u64::from_le_bytes([0xb8, 0x0f, 0, 0, 0, 0x0f, 0x05, 0x90]);
         let mem = [(0x100u64, glibc), (0x108, 0x05), (0x200, raw), (0x208, 0)];
         let read = |a: u64| mem.iter().find(|m| m.0 == a).map(|m| m.1);
-        assert!(is_sigreturn_trampoline(&read, 0x100));
-        assert!(is_sigreturn_trampoline(&read, 0x200));
-        assert!(!is_sigreturn_trampoline(&read, 0x108));
+        assert!(sigreturn_code_at(&read, 0x100));
+        assert!(sigreturn_code_at(&read, 0x200));
+        assert!(!sigreturn_code_at(&read, 0x108));
+    }
+
+    #[test]
+    fn trampoline_needs_a_signal_fde_or_a_symbol_start() {
+        // An FDE decides: `S` or not, whatever symbol is there.
+        assert!(trampoline_by_unwind_info(Some(true), || false));
+        assert!(!trampoline_by_unwind_info(Some(false), || true));
+        // No FDE: a hand-written restorer is a symbol; bytes after a call are not.
+        assert!(trampoline_by_unwind_info(None, || true));
+        assert!(!trampoline_by_unwind_info(None, || false));
     }
 
     #[test]
@@ -359,6 +500,7 @@ mod tests {
             exact_pc: false,
             how: "cfi",
             signal: None,
+            signal_source: None,
             sigmask: None,
             siginfo_signo: None,
             from_signal_frame: false,
