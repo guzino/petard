@@ -446,6 +446,9 @@ impl DebugSession {
                 // The internal ASan report breakpoint (#499) is not the agent's to see.
                 let mut sharing = self.active_slot()?.software_ids_at(addr);
                 sharing.retain(|&id| !is_internal_bp(id));
+                // Not into data a memory guard protects (#845).
+                let pid = self.require_pid()?.as_raw();
+                self.refuse_guarded_int3(pid, addr, "set_breakpoint")?;
                 let original = match self.active_slot()?.planted_original(addr) {
                     Some(o) => o,
                     None => {
@@ -605,6 +608,7 @@ impl DebugSession {
             .ok_or_else(|| anyhow!("unknown breakpoint id {id}"))?;
         // Another software breakpoint at this address keeps the int3, and the step-off
         // and any held traps there pass to it (#576).
+        let mut left = None;
         let heir = if bp.original.is_some() {
             slot.software_ids_at(bp.addr).first().copied()
         } else {
@@ -626,7 +630,7 @@ impl DebugSession {
             }
             clear_hw_breakpoint(via, hw).map_err(|e| self.escalate_gone(e))?;
         } else if let (Some(original), None) = (bp.original, heir) {
-            write_proc_mem(via, bp.addr, &[original]).map_err(|e| self.escalate_gone(e))?;
+            left = restore_int3(via, bp.addr, original).map_err(|e| self.escalate_gone(e))?;
         }
         let rewound = if bp.original.is_some() && heir.is_none() {
             self.rewind_held_traps(bp.addr)
@@ -644,6 +648,14 @@ impl DebugSession {
         }
         if !dropped.is_empty() {
             out["dropped_held_stops"] = serde_json::json!(dropped);
+        }
+        if let Some(found) = left {
+            // The program wrote over the int3 since it was planted (#845).
+            out["original_not_restored"] = serde_json::json!({
+                "addr_hex": format!("0x{:x}", bp.addr),
+                "found_hex": format!("{found:02x}"),
+                "note": "the site no longer held 0xCC: the program wrote it since, so its byte was left as it is",
+            });
         }
         Ok(out)
     }
@@ -769,7 +781,7 @@ pub(super) fn restore_slot_originals(slot: &TargetSlot) {
     let via = slot.mem_task();
     for bp in slot.breakpoints.values() {
         if let Some(original) = bp.original {
-            let _ = write_proc_mem(via, bp.addr, &[original]);
+            let _ = restore_int3(via, bp.addr, original);
         }
         if let Some(hw) = bp.hw_slot {
             for tid in slot.tasks.tids() {

@@ -162,6 +162,7 @@ impl DebugSession {
         // the current thread for that one step.
         let current = self.current_tid()?;
         let tid = temp.tid.map(Pid::from_raw).unwrap_or(current);
+        let mut carried: Option<Value> = None;
         if read_user_regs(tid).map_err(|e| self.escalate_gone(e))?.rip == addr {
             self.active_slot_mut()?.tasks.current = tid.as_raw();
             let first = self.step();
@@ -180,6 +181,10 @@ impl DebugSession {
                 }
             }
             let mut first = first?;
+            if first["stop_reason"]["kind"] == "step" {
+                // Discarded below: its once-only guard notices go on the stop reported.
+                carried = Some(first["stop_reason"].clone());
+            }
             if first["stop_reason"]["kind"] != "step" {
                 first["operation"] = serde_json::json!({
                     "kind": kind,
@@ -237,6 +242,9 @@ impl DebugSession {
             let _ = self.remove_any_breakpoint(TEMP_BP_ID);
         }
         let mut out = out?;
+        if let Some(first) = &carried {
+            super::guards::carry_guard_notices(first, &mut out["stop_reason"]);
+        }
         let reason = &mut out["stop_reason"];
         let mut completed = false;
         if reason["breakpoint_id"].as_u64().is_some_and(is_temp_bp) {

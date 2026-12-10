@@ -1,0 +1,811 @@
+// Copyright 2026 Guzino (https://github.com/guzino)
+// SPDX-License-Identifier: Apache-2.0
+
+//! Memory guards, enforced (#503).
+//!
+//! Guards are IR constraints with a `memory` block (`apply_constraint` for the agent,
+//! `POST /api/constraints` for a person), keyed by target `pid:N`. This module makes
+//! them bind:
+//!
+//! - `no_agent_write`: an agent memory write (`write_memory`, by bytes or by field, and
+//!   every tool that writes through `write_memory_for_op`) that reaches a guarded byte is
+//!   refused before anything is written, with a `guarded` error naming the guard; nothing
+//!   reaches the ledger. Writes next to the range go through. A write reaches a guarded
+//!   byte (#845) when it shares one by address in the guarded target, by address in
+//!   another target that shares its address space (`clone(CLONE_VM)`, told by
+//!   `kcmp(KCMP_VM)`), or through another mapping of the same file pages (a `MAP_SHARED`
+//!   memfd, shm or file mapped twice, told by device, inode and file offset). What
+//!   cannot be told is refused, saying why. A guard binds whoever set it: the agent
+//!   cannot move, drop or retire one (`ir.rs`), only a person can, over HTTP.
+//! - Software breakpoints: an int3 in a guarded range is refused unless the address is
+//!   in an executable mapping (#845): in data it would change what the program reads.
+//!   One in guarded code is allowed and listed: `list_memory_guards` shows
+//!   `petard_int3_sites` per guard. Removing an int3 restores the saved byte only while
+//!   the site still holds 0xCC, so it never undoes a later program write.
+//! - `value_eq`, `value_in`, `invariant`: checked at every stop handed back to the
+//!   agent, never on auto-resumed hits, so `continue` over log breakpoints stays fast. A
+//!   failed check is a `stop_reason.guard_violations` row and a `violates` IR edge from
+//!   the guard to the process. A person's guards are checked first, at most
+//!   [`MAX_HUMAN_CHECKS`] per stop, and the agent's have their own [`MAX_CHECKS`], so the
+//!   agent cannot crowd a person's guard out (#845). Each has at most [`MAX_VALUES`]
+//!   expressions, each bounded by the evaluator's load cap.
+//!
+//! An exec makes a target's guards stale: they name the old image's memory. Their value
+//! checks stop; `no_agent_write` keeps refusing (failing closed: a person retires it). An
+//! exit makes them stale for good: a later process that reuses the pid is not bound by
+//! them. Both are listed once, on the next stop handed back to the agent, in
+//! `guards_stale`. Staleness belongs to the target the guard named when it went stale:
+//! applying the guard again (for a new pid, or after the exec) makes it bind (#845).
+
+use super::*;
+use std::collections::HashSet;
+
+/// At most this many of the agent's value guards are checked per stop; the rest are
+/// counted.
+const MAX_CHECKS: usize = 32;
+/// At most this many of a person's value guards are checked per stop, before the agent's.
+const MAX_HUMAN_CHECKS: usize = 64;
+/// `value_in` takes at most this many values.
+const MAX_VALUES: usize = 16;
+/// `observed_hex` shows at most this many bytes of the range.
+const OBSERVED_BYTES: usize = 64;
+/// JSON-RPC code of a `guarded` refusal, next to `target_running`'s -32001.
+pub const GUARDED_CODE: i64 = -32002;
+/// `kcmp` type comparing two processes' address spaces.
+const KCMP_VM: libc::c_long = 1;
+
+/// A write refused by a `no_agent_write` guard. `data` is the structured error:
+/// `{error: "guarded", tool, guard_id, key, rule, author, range, write, via, guards}`.
+#[derive(Debug)]
+pub struct GuardedWrite {
+    pub message: String,
+    pub data: Value,
+}
+
+impl std::fmt::Display for GuardedWrite {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+impl std::error::Error for GuardedWrite {}
+
+/// Why a guard went stale, and for which target.
+struct Stale {
+    why: &'static str,
+    /// The guard's `target_id` then: applied again for another target, it binds.
+    target_id: String,
+}
+
+/// What the session knows about guards beyond the IR: which went stale and why, what the
+/// next stop still has to say, and which guards' checks already failed to evaluate.
+#[derive(Default)]
+pub(super) struct GuardStore {
+    /// Guard node id -> why and for which target it went stale (`exec` or `exited`).
+    stale: HashMap<String, Stale>,
+    /// Guards gone stale, by pid, for the next stop's `guards_stale`.
+    notices: HashMap<i32, Vec<Value>>,
+    /// Guards whose check could not be evaluated, reported once.
+    errored: HashSet<String>,
+}
+
+impl GuardStore {
+    /// Why guard `g` (an `active_memory_guards` row) is stale, if it is: only for the
+    /// target it named when it went stale.
+    fn stale_why(&self, g: &Value) -> Option<&'static str> {
+        let id = g["id"].as_str().unwrap_or_default();
+        self.stale
+            .get(id)
+            .filter(|s| g["target_id"].as_str() == Some(s.target_id.as_str()))
+            .map(|s| s.why)
+    }
+
+    /// Guard `id` was applied (again) by the agent or a person: it binds its target as
+    /// named now (#845).
+    pub(super) fn applied(&mut self, id: &str) {
+        self.stale.remove(id);
+        self.errored.remove(id);
+    }
+}
+
+fn range_of(g: &Value) -> (u64, u64) {
+    (
+        g["addr"].as_u64().unwrap_or(0),
+        g["len"].as_u64().unwrap_or(0),
+    )
+}
+
+fn hex(v: u64) -> String {
+    format!("0x{v:x}")
+}
+
+fn pid_of(g: &Value) -> Option<i32> {
+    g["target_id"]
+        .as_str()
+        .and_then(|t| t.strip_prefix("pid:"))
+        .and_then(|p| p.parse().ok())
+}
+
+/// Whether `[a, a + alen)` and `[b, b + blen)` share a byte (no wrap at the top).
+fn overlaps(a: u64, alen: u64, b: u64, blen: u64) -> bool {
+    crate::ir::MemoryConstraintSpec {
+        target_id: String::new(),
+        addr: b,
+        len: blen,
+        rule: String::new(),
+        expr: None,
+        region: None,
+    }
+    .overlaps(a, alen)
+}
+
+/// Whether two processes share one address space: `kcmp(KCMP_VM)`.
+fn same_mm(a: i32, b: i32) -> std::result::Result<bool, String> {
+    // SAFETY: kcmp takes two pids, a type and two unused indices; it reads nothing of ours.
+    let r = unsafe { libc::syscall(libc::SYS_kcmp, a, b, KCMP_VM, 0usize, 0usize) };
+    if r == 0 {
+        Ok(true)
+    } else if r > 0 {
+        Ok(false)
+    } else {
+        Err(format!("kcmp: {}", std::io::Error::last_os_error()))
+    }
+}
+
+/// The file pages `[addr, addr + len)` covers in `maps`: `(dev, inode, offset, len)` per
+/// file-backed mapping, keeping only shared (`s`) ones when `shared_only`.
+fn file_spans(
+    maps: &[memory::MemRegion],
+    addr: u64,
+    len: u64,
+    shared_only: bool,
+) -> Vec<(String, u64, u64, u64)> {
+    maps.iter()
+        .filter(|m| m.inode != 0)
+        .filter(|m| !shared_only || m.perms.as_bytes().get(3) == Some(&b's'))
+        .filter(|m| overlaps(m.start, m.end - m.start, addr, len))
+        .map(|m| {
+            let s = addr.max(m.start);
+            let e = addr.saturating_add(len).min(m.end);
+            (m.dev.clone(), m.inode, m.offset + (s - m.start), e - s)
+        })
+        .collect()
+}
+
+/// `value_in`'s values: `expr` split at top-level commas (not inside parentheses or a
+/// string literal).
+fn split_values(expr: &str) -> Vec<&str> {
+    let (mut depth, mut quoted, mut start) = (0i32, false, 0usize);
+    let mut out = Vec::new();
+    for (i, c) in expr.char_indices() {
+        match c {
+            '"' => quoted = !quoted,
+            '(' if !quoted => depth += 1,
+            ')' if !quoted => depth -= 1,
+            ',' if !quoted && depth == 0 => {
+                out.push(expr[start..i].trim());
+                start = i + 1;
+            }
+            _ => {}
+        }
+    }
+    out.push(expr[start..].trim());
+    out
+}
+
+/// The range read as an unsigned little-endian integer (`value_eq` and `value_in`).
+fn le_value(bytes: &[u8]) -> u64 {
+    bytes
+        .iter()
+        .rev()
+        .fold(0u64, |acc, &b| (acc << 8) | u64::from(b))
+}
+
+/// `v` cut to the width of a `len`-byte range.
+fn truncate(v: u64, len: usize) -> u64 {
+    if len >= 8 {
+        v
+    } else {
+        v & ((1u64 << (len * 8)) - 1)
+    }
+}
+
+/// The value guards to check at a stop, a person's first: at most [`MAX_HUMAN_CHECKS`]
+/// of theirs and [`MAX_CHECKS`] of the agent's. Also how many were left out.
+fn checks_in_order(mut checks: Vec<Value>) -> (Vec<Value>, usize) {
+    checks.sort_by_key(|g| g["author"] != "human");
+    let humans = checks.iter().filter(|g| g["author"] == "human").count();
+    let total = checks.len();
+    let agents: Vec<Value> = checks.split_off(humans);
+    checks.truncate(MAX_HUMAN_CHECKS);
+    checks.extend(agents.into_iter().take(MAX_CHECKS));
+    let skipped = total - checks.len();
+    (checks, skipped)
+}
+
+impl DebugSession {
+    /// Every active `no_agent_write` guard that a write of `len` bytes at `addr` into
+    /// target `pid` reaches, with how (#845): by address in that target, by address in
+    /// a guarded target that shares its address space, or through the same file pages.
+    /// A guard whose reach cannot be told is listed too, saying why (fail closed).
+    fn write_guard_hits(&self, pid: i32, addr: u64, len: u64) -> Vec<(Value, String)> {
+        let guards: Vec<Value> = self
+            .ir
+            .active_memory_guards(None)
+            .into_iter()
+            .filter(|g| g["rule"] == "no_agent_write")
+            .filter(|g| self.guards.stale_why(g) != Some("exited"))
+            .collect();
+        if guards.is_empty() || len == 0 {
+            return Vec::new();
+        }
+        // The writer's shared file-backed pages: read once, only when guards exist.
+        let mine = memory::read_regions(pid);
+        let written = match &mine {
+            Ok(maps) => Ok(file_spans(maps, addr, len, true)),
+            Err(e) => Err(format!("{e:#}")),
+        };
+        let mut theirs: HashMap<i32, Option<Vec<memory::MemRegion>>> = HashMap::new();
+        // By address in the target itself.
+        let mut hits: Vec<(Value, String)> = self
+            .ir
+            .write_guards_hit(&memory::target_id(pid), addr, len)
+            .into_iter()
+            .filter(|g| self.guards.stale_why(g) != Some("exited"))
+            .map(|g| (g, "address".to_string()))
+            .collect();
+        for g in guards {
+            let Some(gpid) = pid_of(&g) else {
+                continue;
+            };
+            let (gaddr, glen) = range_of(&g);
+            let by_addr = overlaps(addr, len, gaddr, glen);
+            if gpid == pid && by_addr {
+                // Already listed by the IR's own lookup above.
+                continue;
+            }
+            if gpid != pid && by_addr {
+                match same_mm(pid, gpid) {
+                    Ok(true) => {
+                        hits.push((
+                            g,
+                            format!("address: pid {pid} shares the address space of pid {gpid}"),
+                        ));
+                        continue;
+                    }
+                    Ok(false) => {}
+                    // The guarded process is gone: nothing of it to reach.
+                    Err(_) if !process_alive(Pid::from_raw(gpid)) => {}
+                    Err(why) => {
+                        hits.push((
+                            g,
+                            format!(
+                                "cannot tell whether pid {pid} shares the address space of guarded pid {gpid} ({why}); refused"
+                            ),
+                        ));
+                        continue;
+                    }
+                }
+            }
+            let spans = match &written {
+                Ok(s) if s.is_empty() => continue,
+                Ok(s) => s,
+                Err(why) => {
+                    hits.push((
+                        g,
+                        format!("cannot read the maps of pid {pid} to tell which file pages the write reaches ({why}); refused"),
+                    ));
+                    continue;
+                }
+            };
+            let maps = theirs
+                .entry(gpid)
+                .or_insert_with(|| memory::read_regions(gpid).ok());
+            let Some(maps) = maps else {
+                continue;
+            };
+            let guarded = file_spans(maps, gaddr, glen, false);
+            let shared = spans.iter().find(|(dev, ino, off, n)| {
+                guarded.iter().any(|(gdev, gino, goff, gn)| {
+                    dev == gdev && ino == gino && overlaps(*off, *n, *goff, *gn)
+                })
+            });
+            if let Some((dev, ino, off, _)) = shared {
+                hits.push((
+                    g,
+                    format!(
+                        "the same file pages (dev {dev}, inode {ino}, offset 0x{off:x}) as the guarded range of pid {gpid}"
+                    ),
+                ));
+            }
+        }
+        hits
+    }
+
+    /// Refuse an agent write of `len` bytes at `addr` into `pid` that reaches a byte of
+    /// an active `no_agent_write` guard ([`Self::write_guard_hits`]). Called before
+    /// anything is written.
+    pub(super) fn refuse_guarded_write(
+        &self,
+        pid: i32,
+        addr: u64,
+        len: usize,
+        tool: &str,
+    ) -> Result<()> {
+        let hits = self.write_guard_hits(pid, addr, len as u64);
+        self.guarded_error(hits, addr, len, tool, None)
+    }
+
+    /// Refuse a software breakpoint at `addr` in `pid` inside a `no_agent_write` range
+    /// unless `addr` is in an executable mapping (#845): an int3 in data changes what
+    /// the program reads. In code it is allowed, and listed by `list_memory_guards`.
+    pub(super) fn refuse_guarded_int3(&self, pid: i32, addr: u64, tool: &str) -> Result<()> {
+        let hits = self.write_guard_hits(pid, addr, 1);
+        if hits.is_empty() {
+            return Ok(());
+        }
+        let exec = memory::read_regions(pid).ok().and_then(|maps| {
+            maps.iter()
+                .find(|m| m.start <= addr && addr < m.end)
+                .map(|m| m.perms.as_bytes().get(2) == Some(&b'x'))
+        });
+        if exec == Some(true) {
+            return Ok(());
+        }
+        let why = match exec {
+            Some(_) => "a software breakpoint writes 0xCC there, and it is not code",
+            None => "a software breakpoint writes 0xCC there, and no mapping shows it is code",
+        };
+        self.guarded_error(hits, addr, 1, tool, Some(why))
+    }
+
+    fn guarded_error(
+        &self,
+        hits: Vec<(Value, String)>,
+        addr: u64,
+        len: usize,
+        tool: &str,
+        why: Option<&str>,
+    ) -> Result<()> {
+        let Some((g, via)) = hits.first() else {
+            return Ok(());
+        };
+        let (gaddr, glen) = range_of(g);
+        let key = g["key"].as_str().unwrap_or_default();
+        let id = g["id"].as_str().unwrap_or_default();
+        let author = g["author"].as_str().unwrap_or_default();
+        let end = addr.saturating_add(len as u64);
+        let mut data = serde_json::json!({
+            "error": "guarded",
+            "tool": tool,
+            "guard_id": id,
+            "key": key,
+            "rule": "no_agent_write",
+            "author": author,
+            "target_id": g["target_id"],
+            "range": {
+                "addr_hex": hex(gaddr),
+                "end_hex": hex(gaddr.saturating_add(glen)),
+                "len": glen,
+            },
+            "write": { "addr_hex": hex(addr), "end_hex": hex(end), "len": len },
+            "via": via,
+            "guards": hits.len(),
+        });
+        if let Some(why) = self.guards.stale_why(g) {
+            data["stale"] = why.into();
+        }
+        if let Some(why) = why {
+            data["why"] = why.into();
+        }
+        Err(GuardedWrite {
+            message: format!(
+                "guarded: {tool} of [{}, {}) reaches memory guard `{key}` ({id}, \
+                 no_agent_write, set by {author}) on [{}, {}) of {} by {via}{}; refused, \
+                 nothing was written. Write outside the range; only a person can retire a \
+                 guard",
+                hex(addr),
+                hex(end),
+                hex(gaddr),
+                hex(gaddr.saturating_add(glen)),
+                g["target_id"].as_str().unwrap_or_default(),
+                why.map(|w| format!(" ({w})")).unwrap_or_default(),
+            ),
+            data,
+        }
+        .into())
+    }
+
+    /// A guard was applied (again) over MCP or HTTP: it binds as named now (#845).
+    pub fn guard_applied(&mut self, id: &str) {
+        self.guards.applied(id);
+    }
+
+    /// Mark `pid`'s active guards stale (`exec` or `exited`), each once, and queue them
+    /// for the next stop's `guards_stale`.
+    pub(super) fn guards_stale(&mut self, pid: i32, why: &'static str) {
+        let target_id = memory::target_id(pid);
+        for g in self.ir.active_memory_guards(Some(&target_id)) {
+            let id = g["id"].as_str().unwrap_or_default().to_string();
+            match self.guards.stale_why(&g) {
+                Some("exited") => continue,
+                Some(old) if old == why => continue,
+                _ => {}
+            }
+            self.guards.stale.insert(
+                id.clone(),
+                Stale {
+                    why,
+                    target_id: target_id.clone(),
+                },
+            );
+            let (addr, len) = range_of(&g);
+            let effect = match (why, g["rule"].as_str()) {
+                ("exec", Some("no_agent_write")) => {
+                    "the guard names the old image's memory; it still refuses agent writes \
+                     there until a person retires it or it is applied again"
+                }
+                ("exec", _) => {
+                    "the guard names the old image's memory; its value check has stopped until \
+                     it is applied again"
+                }
+                _ => "the target is gone; the guard no longer binds anything under this pid",
+            };
+            self.guards
+                .notices
+                .entry(pid)
+                .or_default()
+                .push(serde_json::json!({
+                    "guard_id": id,
+                    "key": g["key"],
+                    "rule": g["rule"],
+                    "addr_hex": hex(addr),
+                    "len": len,
+                    "reason": why,
+                    "effect": effect,
+                }));
+        }
+    }
+
+    /// A target leaves the session (`forget_pid`): if its process is gone, its guards
+    /// are stale for good. A detached target that still runs keeps them.
+    pub(super) fn guards_forget(&mut self, pid: i32) {
+        if !process_alive(Pid::from_raw(pid)) {
+            self.guards_stale(pid, "exited");
+        }
+    }
+
+    /// At a stop handed back to the agent: check `pid`'s value guards against its memory
+    /// and registers now (`guard_violations`, `guard_errors`), and list the guards that
+    /// went stale since its previous stop (`guards_stale`).
+    pub(super) fn guards_at_stop(&mut self, reason: &mut StopReason, pid: i32, gone: bool) {
+        if gone {
+            self.guards_stale(pid, "exited");
+        }
+        if let Some(stale) = self.guards.notices.remove(&pid) {
+            reason.guards_stale = Some(stale);
+        }
+        if gone || !self.targets.contains_key(&pid) {
+            return;
+        }
+        let checks: Vec<Value> = self
+            .ir
+            .active_memory_guards(Some(&memory::target_id(pid)))
+            .into_iter()
+            .filter(|g| g["rule"] != "no_agent_write")
+            .filter(|g| self.guards.stale_why(g).is_none())
+            .collect();
+        if checks.is_empty() {
+            return;
+        }
+        let (checks, skipped) = checks_in_order(checks);
+        if skipped > 0 {
+            reason.guard_checks_skipped = Some(skipped);
+        }
+        let Some(via) = self.targets.get(&pid).map(TargetSlot::mem_task) else {
+            return;
+        };
+        let tid = reason
+            .tid
+            .map(Pid::from_raw)
+            .or_else(|| self.current_tid().ok())
+            .unwrap_or(Pid::from_raw(pid));
+        let Ok(regs) = get_user_regs(tid) else {
+            return;
+        };
+        // Compile every expression first (one maps read for all of their symbols), then
+        // evaluate against this stop.
+        let compiled: Vec<(Value, Result<Vec<crate::eval::CompiledExpr>>)> = {
+            let mut lookup = self.symbol_lookup();
+            checks
+                .into_iter()
+                .map(|g| {
+                    let expr = g["expr"].as_str().unwrap_or_default().to_string();
+                    let parts = if g["rule"] == "value_in" {
+                        split_values(&expr)
+                    } else {
+                        vec![expr.as_str()]
+                    };
+                    let out = if parts.len() > MAX_VALUES {
+                        Err(anyhow!("value_in takes at most {MAX_VALUES} values"))
+                    } else {
+                        parts
+                            .iter()
+                            .map(|p| crate::eval::compile(p, &regs, &mut lookup))
+                            .collect()
+                    };
+                    (g, out)
+                })
+                .collect()
+        };
+        let read = |addr: u64, len: usize| -> Result<Vec<u8>> {
+            let mut buf = vec![0u8; len];
+            read_proc_mem(via, addr, &mut buf)?;
+            Ok(buf)
+        };
+        let mut violations = Vec::new();
+        let mut errors = Vec::new();
+        for (g, exprs) in compiled {
+            let id = g["id"].as_str().unwrap_or_default().to_string();
+            match self.check_guard(&g, exprs, &regs, read) {
+                Ok(None) => {
+                    self.guards.errored.remove(&id);
+                }
+                Ok(Some(row)) => violations.push((g, row)),
+                Err(e) => {
+                    // Reported once until it evaluates again.
+                    if self.guards.errored.insert(id.clone()) {
+                        errors.push(serde_json::json!({
+                            "guard_id": id,
+                            "key": g["key"],
+                            "rule": g["rule"],
+                            "expr": g["expr"],
+                            "error": format!("{e:#}"),
+                        }));
+                    }
+                }
+            }
+        }
+        if !errors.is_empty() {
+            reason.guard_errors = Some(errors);
+        }
+        if violations.is_empty() {
+            return;
+        }
+        let process = self.ir.process_node_id();
+        let mut rows = Vec::new();
+        for (g, row) in violations {
+            if let Some(process) = &process {
+                let mut props = BTreeMap::new();
+                for k in [
+                    "rule",
+                    "expr",
+                    "observed_hex",
+                    "observed",
+                    "expected",
+                    "value",
+                ] {
+                    if !row[k].is_null() {
+                        props.insert(k.to_string(), row[k].clone());
+                    }
+                }
+                props.insert("pc".into(), serde_json::json!(reason.pc_hex));
+                let now = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map_or(0, |d| d.as_millis() as u64);
+                props.insert("at_unix_ms".into(), serde_json::json!(now));
+                self.ir.upsert_edge(
+                    crate::ir::EdgeKind::Violates,
+                    g["id"].as_str().unwrap_or_default(),
+                    process,
+                    props,
+                    crate::ir::Provenance::system("guard_check"),
+                );
+            }
+            rows.push(row);
+        }
+        reason.guard_violations = Some(rows);
+    }
+
+    /// One value guard at this stop: `Ok(Some(row))` when it fails, `Ok(None)` when it
+    /// holds, `Err` when it cannot be evaluated (unreadable range, bad expression).
+    fn check_guard(
+        &self,
+        g: &Value,
+        exprs: Result<Vec<crate::eval::CompiledExpr>>,
+        regs: &Value,
+        mut read: impl FnMut(u64, usize) -> Result<Vec<u8>> + Copy,
+    ) -> Result<Option<Value>> {
+        let exprs = exprs?;
+        let rule = g["rule"].as_str().unwrap_or_default();
+        let (addr, len) = range_of(g);
+        let len = usize::try_from(len).unwrap_or(usize::MAX);
+        let shown = len.min(OBSERVED_BYTES);
+        let bytes = read(addr, shown).context("read the guarded range")?;
+        let mut row = serde_json::json!({
+            "guard_id": g["id"],
+            "key": g["key"],
+            "rule": rule,
+            "expr": g["expr"],
+            "author": g["author"],
+            "addr_hex": hex(addr),
+            "len": len,
+            "observed_hex": hex::encode(&bytes),
+        });
+        if len > OBSERVED_BYTES {
+            row["observed_truncated"] = true.into();
+        }
+        let value_of = |e: &crate::eval::CompiledExpr| -> Result<u64> {
+            e.eval(regs, read)?["value"]
+                .as_u64()
+                .ok_or_else(|| anyhow!("`{}` has no integer value", e.text()))
+        };
+        let failed = match rule {
+            "invariant" => {
+                let v = value_of(&exprs[0])?;
+                row["value"] = v.into();
+                v == 0
+            }
+            "value_eq" | "value_in" => {
+                if len > 8 {
+                    bail!(
+                        "{rule} reads the range as an integer of at most 8 bytes; this guard \
+                         covers {len} (use invariant with loads instead)"
+                    );
+                }
+                let observed = le_value(&bytes);
+                row["observed"] = observed.into();
+                let wanted = exprs
+                    .iter()
+                    .map(|e| value_of(e).map(|v| truncate(v, len)))
+                    .collect::<Result<Vec<u64>>>()?;
+                let holds = wanted.contains(&observed);
+                row["expected"] = if rule == "value_eq" {
+                    wanted[0].into()
+                } else {
+                    wanted.into()
+                };
+                !holds
+            }
+            other => bail!("unknown guard rule {other}"),
+        };
+        Ok(failed.then_some(row))
+    }
+
+    /// For `list_memory_guards`: each row of an active target gets `stale` (why) when it
+    /// went stale, and `petard_int3_sites`, the software breakpoints Petard keeps planted
+    /// inside the range (allowed in code only, and listed here).
+    pub fn annotate_memory_guards(&self, guards: &mut [Value]) {
+        for g in guards.iter_mut() {
+            if let Some(why) = self.guards.stale_why(g) {
+                g["stale"] = why.into();
+            }
+            let Some(slot) = pid_of(g).and_then(|p| self.targets.get(&p)) else {
+                continue;
+            };
+            let (addr, len) = range_of(g);
+            let end = addr.saturating_add(len);
+            let mut sites: Vec<(u64, u64)> = slot
+                .breakpoints
+                .values()
+                .filter(|bp| bp.original.is_some() && bp.addr >= addr && bp.addr < end)
+                .map(|bp| (bp.id, bp.addr))
+                .collect();
+            sites.sort_unstable();
+            if !sites.is_empty() {
+                g["petard_int3_sites"] = sites
+                    .into_iter()
+                    .map(|(id, at)| serde_json::json!({ "breakpoint": id, "addr_hex": hex(at) }))
+                    .collect::<Vec<_>>()
+                    .into();
+            }
+        }
+    }
+}
+
+/// Carry the once-only guard notices of a stop an operation discards (`run_to`'s step
+/// off the current pc, #845) into the stop it reports: `guards_stale` and `guard_errors`.
+pub(super) fn carry_guard_notices(from: &Value, into: &mut Value) {
+    for key in ["guards_stale", "guard_errors"] {
+        let Some(earlier) = from[key].as_array().filter(|a| !a.is_empty()) else {
+            continue;
+        };
+        let mut rows = earlier.clone();
+        if let Some(later) = into[key].as_array() {
+            rows.extend(later.iter().cloned());
+        }
+        if let Some(obj) = into.as_object_mut() {
+            obj.insert(key.into(), rows.into());
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn value_in_splits_at_top_level_commas_only() {
+        assert_eq!(split_values("1, 2,3"), vec!["1", "2", "3"]);
+        assert_eq!(
+            split_values("caller(\"f,g\", 2), *(u32)(rsp+8)"),
+            vec!["caller(\"f,g\", 2)", "*(u32)(rsp+8)"]
+        );
+        assert_eq!(split_values("7"), vec!["7"]);
+    }
+
+    #[test]
+    fn range_values_are_little_endian_and_cut_to_width() {
+        assert_eq!(le_value(&[0x2a, 0, 0, 0]), 42);
+        assert_eq!(le_value(&[0x01, 0x02]), 0x0201);
+        assert_eq!(truncate(0x1_0000_0005, 4), 5);
+        assert_eq!(truncate(u64::MAX, 8), u64::MAX);
+        assert_eq!(truncate(0x1ff, 1), 0xff);
+    }
+
+    /// #845: 32 agent guards keyed before a person's (`a00`..`a31` < `q-bound`) used to
+    /// fill the cap; a person's guards come first and have their own cap.
+    #[test]
+    fn a_persons_guards_are_checked_before_the_agents() {
+        let row = |key: &str, author: &str| serde_json::json!({ "key": key, "author": author });
+        let mut checks: Vec<Value> = (0..40).map(|i| row(&format!("a{i:02}"), "agent")).collect();
+        checks.push(row("q-bound", "human"));
+        let (order, skipped) = checks_in_order(checks);
+        assert_eq!(order[0]["key"], "q-bound");
+        assert_eq!(order.len(), 1 + MAX_CHECKS);
+        assert_eq!(skipped, 40 - MAX_CHECKS);
+        let humans: Vec<Value> = (0..70).map(|i| row(&format!("h{i}"), "human")).collect();
+        let (order, skipped) = checks_in_order(humans);
+        assert_eq!(
+            (order.len(), skipped),
+            (MAX_HUMAN_CHECKS, 70 - MAX_HUMAN_CHECKS)
+        );
+    }
+
+    #[test]
+    fn staleness_belongs_to_the_target_it_was_for() {
+        let mut store = GuardStore::default();
+        store.stale.insert(
+            "c1".into(),
+            Stale {
+                why: "exited",
+                target_id: "pid:7".into(),
+            },
+        );
+        let at = |t: &str| serde_json::json!({ "id": "c1", "target_id": t });
+        assert_eq!(store.stale_why(&at("pid:7")), Some("exited"));
+        // The person applied the key again for the new process: it binds.
+        assert_eq!(store.stale_why(&at("pid:9")), None);
+        store.applied("c1");
+        assert_eq!(store.stale_why(&at("pid:7")), None);
+    }
+
+    #[test]
+    fn file_spans_name_the_file_pages_a_range_covers() {
+        let maps = memory::parse_maps_text(
+            "7f0000000000-7f0000002000 rw-s 00001000 00:01 4242 /memfd:g (deleted)\n\
+             7f0000010000-7f0000011000 rw-p 00000000 00:00 0 \n\
+             7f0000020000-7f0000022000 rw-p 00000000 00:01 4242 /memfd:g (deleted)\n",
+        );
+        let s = file_spans(&maps, 0x7f0000001ff0, 0x20, false);
+        assert_eq!(s, vec![("00:01".to_string(), 4242, 0x2ff0, 0x10)]);
+        assert!(file_spans(&maps, 0x7f0000010000, 8, false).is_empty());
+        // A private mapping is no alias for a writer.
+        assert!(file_spans(&maps, 0x7f0000020000, 8, true).is_empty());
+        assert_eq!(file_spans(&maps, 0x7f0000020000, 8, false).len(), 1);
+    }
+
+    #[test]
+    fn noted_stops_carry_their_once_only_notices() {
+        let first = serde_json::json!({ "guards_stale": [{"guard_id": "c1"}] });
+        let mut last = serde_json::json!({ "kind": "run_to" });
+        carry_guard_notices(&first, &mut last);
+        assert_eq!(last["guards_stale"][0]["guard_id"], "c1");
+        let mut both = serde_json::json!({ "guard_errors": [{"guard_id": "c2"}] });
+        carry_guard_notices(
+            &serde_json::json!({ "guard_errors": [{"guard_id": "c1"}] }),
+            &mut both,
+        );
+        assert_eq!(both["guard_errors"].as_array().unwrap().len(), 2);
+    }
+}

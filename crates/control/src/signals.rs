@@ -361,9 +361,77 @@ fn sigtrap_at_resume_pc_for_test(request: libc::c_uint, pid: Pid, sig: Option<Si
     }
 }
 
+/// A signal a resume handed to a thread (#436), and where the thread was then: a
+/// handler's signal frame keeps those registers in its `uc_mcontext`, so `backtrace` names
+/// the signal of a frame from this record, not from guesses. The tracer sees every
+/// delivery (each one is a signal-delivery-stop it resumes from).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Delivery {
+    pub rsp: u64,
+    pub rip: u64,
+    pub signo: i32,
+}
+
+/// Deliveries kept per thread, the latest last.
+const DELIVERIES_KEPT: usize = 64;
+
+static DELIVERIES: std::sync::Mutex<
+    std::collections::BTreeMap<i32, std::collections::VecDeque<Delivery>>,
+> = std::sync::Mutex::new(std::collections::BTreeMap::new());
+
+fn note_delivery(pid: Pid, sig: Signal) {
+    let mut regs = std::mem::MaybeUninit::<libc::user_regs_struct>::zeroed();
+    // SAFETY: PTRACE_GETREGS writes one `user_regs_struct` into `regs`.
+    let rc = unsafe {
+        libc::ptrace(
+            libc::PTRACE_GETREGS,
+            pid.as_raw(),
+            std::ptr::null_mut::<libc::c_void>(),
+            regs.as_mut_ptr(),
+        )
+    };
+    if rc != 0 {
+        return;
+    }
+    // SAFETY: the call succeeded, so the struct is written.
+    let regs = unsafe { regs.assume_init() };
+    let mut all = DELIVERIES.lock().unwrap_or_else(|e| e.into_inner());
+    let kept = all.entry(pid.as_raw()).or_default();
+    if kept.len() >= DELIVERIES_KEPT {
+        kept.pop_front();
+    }
+    kept.push_back(Delivery {
+        rsp: regs.rsp,
+        rip: regs.rip,
+        signo: sig.as_i32(),
+    });
+}
+
+/// The signals resumes handed to thread `tid` since it became a task, the latest last.
+pub fn deliveries(tid: i32) -> Vec<Delivery> {
+    DELIVERIES
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(&tid)
+        .map(|d| d.iter().copied().collect())
+        .unwrap_or_default()
+}
+
+/// Thread `tid` is a new task (launched, attached or born): records of an earlier
+/// thread with its number are not its.
+pub fn forget_deliveries(tid: i32) {
+    DELIVERIES
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .remove(&tid);
+}
+
 fn resume(request: libc::c_uint, pid: Pid, sig: Option<Signal>) -> Result<(), Errno> {
     #[cfg(test)]
     sigtrap_at_resume_pc_for_test(request, pid, sig);
+    if let Some(sig) = sig.filter(|_| request != libc::PTRACE_DETACH) {
+        note_delivery(pid, sig);
+    }
     let data = sig.map_or(0, Signal::as_i32) as libc::c_long;
     // SAFETY: a ptrace resume request takes plain integers.
     let res = unsafe {
