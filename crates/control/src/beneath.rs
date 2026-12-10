@@ -17,6 +17,12 @@
 //! nothing, and one before it is seen. A path with a symlink on it is not a file of the
 //! tree, as the full scan (which never descends into a symlink) sees it.
 //!
+//! A base that does not exist is an error ([`BaseMissing`]), never an empty tree (#825).
+//! A scan that reads many paths [`hold`]s its base once and reads every path through
+//! that handle ([`Base::through`]): if the directory is renamed away or replaced
+//! meanwhile, the scan still reads the one directory it held, and the caller checks the
+//! path again afterwards.
+//!
 //! Unix only, with no fallback (#825): it needs `openat`, `O_NOFOLLOW` and `fdopendir`,
 //! and petard-control as a whole builds only on Linux (ptrace, `/proc`, process groups,
 //! `std::os::unix` in many modules), so a non-unix `cargo check -p petard-control` fails
@@ -59,6 +65,19 @@ pub struct Base<'a> {
     pub path: &'a Path,
     pub id: Option<DirId>,
     pub sub: &'a str,
+    /// The directory `path` and `sub` named when it was [`hold`]ed: reads start from it,
+    /// not from the path.
+    held: Option<&'a Held>,
+}
+
+/// A base directory held open, so many reads see the same directory whatever happens to
+/// its path meanwhile (#825).
+#[derive(Debug)]
+pub struct Held(OwnedFd);
+
+/// Opens `base` (checked as every read checks it) and keeps it open.
+pub fn hold(base: Base) -> io::Result<Held> {
+    open_dir(&base).map(Held)
 }
 
 impl<'a> Base<'a> {
@@ -68,12 +87,18 @@ impl<'a> Base<'a> {
             path,
             id: None,
             sub: "",
+            held: None,
         }
     }
 
     /// The project root, which must still be the directory `id` names.
     pub fn root(path: &'a Path, id: Option<DirId>) -> Self {
-        Self { path, id, sub: "" }
+        Self {
+            path,
+            id,
+            sub: "",
+            held: None,
+        }
     }
 
     /// `sub` below the review store's `path` (its `projects/` directory).
@@ -82,6 +107,15 @@ impl<'a> Base<'a> {
             path,
             id: None,
             sub,
+            held: None,
+        }
+    }
+
+    /// This base, read through `held` (from [`hold`] on this base) instead of its path.
+    pub fn through(self, held: &'a Held) -> Self {
+        Self {
+            held: Some(held),
+            ..self
         }
     }
 }
@@ -108,15 +142,43 @@ pub fn is_replaced(e: &io::Error) -> bool {
     e.get_ref().is_some_and(|inner| inner.is::<Replaced>())
 }
 
+/// The base directory does not exist (#825). Nothing is read from it: it is not an
+/// empty tree.
+#[derive(Debug)]
+pub struct BaseMissing(pub String);
+
+impl std::fmt::Display for BaseMissing {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{} does not exist", self.0)
+    }
+}
+
+impl std::error::Error for BaseMissing {}
+
+/// Whether `e` is (or wraps) a [`BaseMissing`] base.
+pub fn is_base_missing(e: &io::Error) -> bool {
+    e.get_ref().is_some_and(|inner| inner.is::<BaseMissing>())
+}
+
 #[cfg(test)]
 pub type BeforeOpenHook = Box<dyn Fn(&str)>;
 
 #[cfg(test)]
 thread_local! {
-    /// Called with `rel` after its directories were opened, before the file is: tests
-    /// swap a directory for a symlink there (#782).
+    /// Called with `rel` after its directories were opened, before the file is (by
+    /// [`open`] and by [`walk`]): tests swap a directory for a symlink there (#782), or
+    /// move the root away (#825).
     pub static TEST_BEFORE_OPEN: std::cell::RefCell<Option<BeforeOpenHook>> =
         const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+fn before_open(rel: &str) {
+    TEST_BEFORE_OPEN.with(|h| {
+        if let Some(hook) = h.borrow().as_ref() {
+            hook(rel);
+        }
+    });
 }
 
 fn openat(dir: Option<&OwnedFd>, name: &[u8], flags: libc::c_int) -> io::Result<OwnedFd> {
@@ -168,21 +230,36 @@ fn classify(e: io::Error) -> io::Result<Opened> {
     }
 }
 
-fn replaced(base: &Base) -> io::Error {
-    let what = if base.sub.is_empty() {
+fn shown(base: &Base) -> String {
+    if base.sub.is_empty() {
         base.path.display().to_string()
     } else {
         format!("{}/{}", base.path.display(), base.sub)
-    };
-    io::Error::other(Replaced(what))
+    }
 }
 
-/// Opens `base`'s directory and then `base.sub` below it. `Ok(None)` when it does not
-/// exist; a symlink on the way is a [`Replaced`] error.
-fn open_dir(base: &Base) -> io::Result<Option<OwnedFd>> {
-    let Some(mut dir) = open_base(base)? else {
-        return Ok(None);
-    };
+fn replaced(base: &Base) -> io::Error {
+    io::Error::other(Replaced(shown(base)))
+}
+
+fn missing(base: &Base) -> io::Error {
+    io::Error::new(io::ErrorKind::NotFound, BaseMissing(shown(base)))
+}
+
+/// Opens `base`'s directory and then `base.sub` below it, or reopens the directory it
+/// holds. A [`BaseMissing`] error when it does not exist; a symlink on the way is a
+/// [`Replaced`] error.
+fn open_dir(base: &Base) -> io::Result<OwnedFd> {
+    if let Some(held) = base.held {
+        // A new open file description, so listings on two threads never share an
+        // offset. "." of a directory that was removed is ENOENT.
+        return match openat(Some(&held.0), b".", libc::O_RDONLY | libc::O_DIRECTORY) {
+            Ok(fd) => Ok(fd),
+            Err(e) if e.raw_os_error() == Some(libc::ENOENT) => Err(missing(base)),
+            Err(e) => Err(e),
+        };
+    }
+    let mut dir = open_base(base)?;
     for comp in base.sub.split('/').filter(|c| !c.is_empty()) {
         if comp == "." || comp == ".." {
             return Err(replaced(base));
@@ -193,24 +270,28 @@ fn open_dir(base: &Base) -> io::Result<Option<OwnedFd>> {
             libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW,
         ) {
             Ok(fd) => fd,
-            Err(e) if e.raw_os_error() == Some(libc::ENOENT) => return Ok(None),
+            Err(e) if e.raw_os_error() == Some(libc::ENOENT) => return Err(missing(base)),
             Err(e) if is_gone(&e) => return Err(replaced(base)),
             Err(e) => return Err(e),
         };
     }
-    Ok(Some(dir))
+    Ok(dir)
 }
 
 /// Whether `base` can be read from: `Ok(true)` when it is in place, `Ok(false)` when it
 /// does not exist, a [`Replaced`] error when a symlink or another directory took its
 /// place.
 pub fn check(base: Base) -> io::Result<bool> {
-    open_dir(&base).map(|dir| dir.is_some())
+    match open_dir(&base) {
+        Ok(_) => Ok(true),
+        Err(e) if is_base_missing(&e) => Ok(false),
+        Err(e) => Err(e),
+    }
 }
 
 /// Opens `base`'s directory: from its parent, with `O_NOFOLLOW`, checked against `id`.
-/// `Ok(None)` when it does not exist.
-fn open_base(base: &Base) -> io::Result<Option<OwnedFd>> {
+/// A [`BaseMissing`] error when it does not exist.
+fn open_base(base: &Base) -> io::Result<OwnedFd> {
     let (Some(parent), Some(name)) = (base.path.parent(), base.path.file_name()) else {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
@@ -223,7 +304,7 @@ fn open_base(base: &Base) -> io::Result<Option<OwnedFd>> {
         libc::O_RDONLY | libc::O_DIRECTORY,
     ) {
         Ok(fd) => fd,
-        Err(e) if e.raw_os_error() == Some(libc::ENOENT) => return Ok(None),
+        Err(e) if e.raw_os_error() == Some(libc::ENOENT) => return Err(missing(base)),
         Err(e) => return Err(e),
     };
     let dir = match openat(
@@ -232,7 +313,7 @@ fn open_base(base: &Base) -> io::Result<Option<OwnedFd>> {
         libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW,
     ) {
         Ok(fd) => fd,
-        Err(e) if e.raw_os_error() == Some(libc::ENOENT) => return Ok(None),
+        Err(e) if e.raw_os_error() == Some(libc::ENOENT) => return Err(missing(base)),
         Err(e) if is_gone(&e) => return Err(replaced(base)),
         Err(e) => return Err(e),
     };
@@ -246,18 +327,12 @@ fn open_base(base: &Base) -> io::Result<Option<OwnedFd>> {
             return Err(replaced(base));
         }
     }
-    Ok(Some(dir))
+    Ok(dir)
 }
 
 /// The identity of the directory at `path`, opened as a [`Base`] is (`O_NOFOLLOW`).
 pub fn dir_id(path: &Path) -> io::Result<DirId> {
-    let base = Base::plain(path);
-    let dir = open_base(&base)?.ok_or_else(|| {
-        io::Error::new(
-            io::ErrorKind::NotFound,
-            format!("{} does not exist", path.display()),
-        )
-    })?;
+    let dir = open_base(&Base::plain(path))?;
     let meta = File::from(dir).metadata()?;
     Ok(DirId {
         dev: meta.dev(),
@@ -292,7 +367,8 @@ fn open_file_at(dir: &OwnedFd, name: &[u8]) -> io::Result<Opened> {
 }
 
 /// Opens `rel` (components separated by `/`) under `base`. Errors are those other than
-/// "missing" or "not a file of the tree": a permission denied, or a [`Replaced`] base.
+/// "missing" or "not a file of the tree": a permission denied, or a [`Replaced`] or
+/// [`BaseMissing`] base.
 pub fn open(base: Base, rel: &str) -> io::Result<Opened> {
     let parts: Vec<&str> = rel.split('/').collect();
     if parts
@@ -304,9 +380,7 @@ pub fn open(base: Base, rel: &str) -> io::Result<Opened> {
     let Some((name, dirs)) = parts.split_last() else {
         return Ok(Opened::Other);
     };
-    let Some(mut dir) = open_dir(&base)? else {
-        return Ok(Opened::Missing);
-    };
+    let mut dir = open_dir(&base)?;
     for comp in dirs {
         dir = match openat(
             Some(&dir),
@@ -318,16 +392,12 @@ pub fn open(base: Base, rel: &str) -> io::Result<Opened> {
         };
     }
     #[cfg(test)]
-    TEST_BEFORE_OPEN.with(|h| {
-        if let Some(hook) = h.borrow().as_ref() {
-            hook(rel);
-        }
-    });
+    before_open(rel);
     open_file_at(&dir, name.as_bytes())
 }
 
 /// The bytes of the regular file at `rel` under `base`; `None` when there is none (see
-/// [`open`]), it cannot be read, or the base was replaced.
+/// [`open`]), it cannot be read, or the base was replaced or is missing.
 pub fn read(base: Base, rel: &str) -> Option<Vec<u8>> {
     match open(base, rel) {
         Ok(Opened::File(mut file, meta)) => {
@@ -387,17 +457,13 @@ fn list(dir: &OwnedFd) -> io::Result<Vec<(Vec<u8>, libc::mode_t)>> {
 /// Walks the tree under `base` through directory handles: `visit` gets each regular
 /// file (repo-relative path, lossy UTF-8) opened; directories `skip_dir` names are not
 /// entered, and symlinks and special files are left out. An error comes with the path
-/// it concerns. A base that does not exist is an empty tree.
+/// it concerns. A base that does not exist is a [`BaseMissing`] error, not an empty tree.
 pub fn walk(
     base: Base,
     skip_dir: &dyn Fn(&str) -> bool,
     visit: &mut dyn FnMut(&str, File, Metadata) -> io::Result<()>,
 ) -> Result<(), (String, io::Error)> {
-    let dir = match open_dir(&base) {
-        Ok(Some(dir)) => dir,
-        Ok(None) => return Ok(()),
-        Err(e) => return Err((".".into(), e)),
-    };
+    let dir = open_dir(&base).map_err(|e| (".".to_string(), e))?;
     walk_dir(&dir, "", skip_dir, visit)
 }
 
@@ -433,11 +499,17 @@ fn walk_dir(
                 };
                 walk_dir(&sub, &rel, skip_dir, visit)?;
             }
-            libc::S_IFREG => match open_file_at(dir, &name) {
-                Ok(Opened::File(file, meta)) => visit(&rel, file, meta).map_err(|e| (rel, e))?,
-                Ok(Opened::Missing | Opened::Other) => {}
-                Err(e) => return Err((rel, e)),
-            },
+            libc::S_IFREG => {
+                #[cfg(test)]
+                before_open(&rel);
+                match open_file_at(dir, &name) {
+                    Ok(Opened::File(file, meta)) => {
+                        visit(&rel, file, meta).map_err(|e| (rel, e))?
+                    }
+                    Ok(Opened::Missing | Opened::Other) => {}
+                    Err(e) => return Err((rel, e)),
+                }
+            }
             _ => {}
         }
     }
