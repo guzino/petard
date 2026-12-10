@@ -251,7 +251,9 @@ impl DebugSession {
             .regions_and_resolver()
             .map_err(|e| self.escalate_gone(e))?;
         let (spans, skipped) = scan::plan(&regions, &a.sel);
-        let mut s = self.scan_spans(via, &regions, &spans, &a, (0, 8), &|hay, base, limit| {
+        // 7 bytes of overlap: a word that starts before a chunk's end (chunks start
+        // unaligned when the range does) is read whole with the chunk it starts in.
+        let mut s = self.scan_spans(via, &regions, &spans, &a, (7, 8), &|hay, base, limit| {
             scan::words_in(hay, base, addr, hi)
                 .into_iter()
                 .filter(|w| *w < limit)
@@ -311,7 +313,7 @@ impl DebugSession {
         let base = read(addr, words * 8).ok_or_else(|| {
             anyhow!(
                 "0x{addr:x}..0x{:x} is not readable: {}",
-                addr + words * 8,
+                addr.saturating_add(words * 8),
                 self.classify_with(addr, &regions, &resolver)
                     .map(|c| c.summary)
                     .unwrap_or_default()

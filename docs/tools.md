@@ -547,9 +547,13 @@ Each hit is labelled with `addr_info`'s summary and class: `[heap] +0x3a10`, `sc
 - `string`: its UTF-8 bytes, without a NUL;
 - `value {int, size: 1|2|4|8, endian: little|big}`: `int` is a number, `"0x.."` or `"-3"`, and must fit `size`.
 
-`align` (1, 2, 4, 8 or 16) keeps only hits at multiples of it. The result also has `pattern_hex`.
+Overlapping matches all count: `AAAA` is found at four places in `AAAAAAA`. `align` (1, 2, 4, 8 or 16) keeps only hits at multiples of it, and an unaligned match never hides an aligned one it overlaps. The result also has `pattern_hex`.
 
-`who_points_to {addr, len = 1}` reads 8-byte aligned words whose value lies in `[addr, addr + len)`; pass an object's size to catch interior pointers. Each hit adds `value_hex` and `target_offset`, and `target {addr_hex, len, where}` describes the range.
+A match is looked for inside one mapping at a time: one that spans two adjacent mappings (a mapping `mprotect` split in two, or two neighbouring anonymous mappings) is not found.
+
+Cost: a scan holds the session for its whole read, so other tool calls wait for it. In a release build a 2 GiB `max_bytes` scan holds it for about 280 ms, and a scan of about 200 MiB for about 40 ms.
+
+`who_points_to {addr, len = 1}` reads 8-byte aligned words whose value lies in `[addr, addr + len)`; pass an object's size to catch interior pointers. A range that starts unaligned is read from its first aligned word, and a word across the end of a 1 MiB read chunk is still read whole. Each hit adds `value_hex` and `target_offset`, and `target {addr_hex, len, where}` describes the range.
 
 `telescope {addr, words = 8 (max 64), depth = 3 (max 16)}` follows each word as a chain of up to `depth` dereferences. Each link is `{value_hex, label}`, where `label` is the addr_info summary, or empty for a value that is not a pointer. The chain's `end` says why it stopped:
 

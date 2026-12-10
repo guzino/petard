@@ -538,7 +538,45 @@ pub fn summarize_args(tool: &str, args: &Value) -> String {
             "id={}",
             args.get("id").and_then(|v| v.as_u64()).unwrap_or(0)
         ),
-        "read_memory" | "who_points_to" | "telescope" => format!("addr={}", addr_arg(args)),
+        "read_memory" => format!("addr={}", addr_arg(args)),
+        // Scans: what kind of pattern and how much, never the searched bytes themselves.
+        "search_memory" => {
+            let len = |k: &str| args.get(k).and_then(|v| v.as_str()).map(str::len);
+            let mut s = if let Some(n) = len("string") {
+                format!("string len={n}")
+            } else if let Some(n) = len("pattern_hex") {
+                format!("hex len={}", n / 2)
+            } else if let Some(v) = args.get("value").filter(|v| !v.is_null()) {
+                format!(
+                    "value size={}",
+                    v.get("size").and_then(|n| n.as_u64()).unwrap_or(8)
+                )
+            } else {
+                "pattern=?".into()
+            };
+            if let Some(a) = args.get("align").and_then(|v| v.as_u64()) {
+                s.push_str(&format!(" align={a}"));
+            }
+            s.push_str(&scan_bounds(args));
+            truncate(&s, 64)
+        }
+        "who_points_to" => {
+            let mut s = format!("addr={}", addr_arg(args));
+            if let Some(n) = args.get("len").and_then(|v| v.as_u64()) {
+                s.push_str(&format!(" len={n}"));
+            }
+            s.push_str(&scan_bounds(args));
+            truncate(&s, 64)
+        }
+        "telescope" => {
+            let mut s = format!("addr={}", addr_arg(args));
+            for key in ["words", "depth"] {
+                if let Some(n) = args.get(key).and_then(|v| v.as_u64()) {
+                    s.push_str(&format!(" {key}={n}"));
+                }
+            }
+            s
+        }
         // A by-name field write shows which field it set.
         "write_memory" => match args.get("field").and_then(|v| v.as_str()) {
             Some(field) => truncate(
@@ -621,6 +659,26 @@ pub fn summarize_args(tool: &str, args: &Value) -> String {
     }
 }
 
+/// A scan's regions (class names, or how many ranges) and limits, each with a leading
+/// space; empty for the defaults.
+fn scan_bounds(args: &Value) -> String {
+    let mut s = String::new();
+    if let Some(regions) = args.get("regions").and_then(|v| v.as_array()) {
+        let names: Vec<&str> = regions.iter().filter_map(|v| v.as_str()).collect();
+        if names.iter().all(|n| !n.contains('-')) {
+            s.push_str(&format!(" regions={}", names.join(",")));
+        } else {
+            s.push_str(&format!(" ranges={}", names.len()));
+        }
+    }
+    for key in ["max_hits", "max_bytes"] {
+        if let Some(n) = args.get(key).and_then(|v| v.as_u64()) {
+            s.push_str(&format!(" {key}={n}"));
+        }
+    }
+    s
+}
+
 /// `addr` as hex when numeric, otherwise the symbol / `file:line` text the agent passed.
 fn addr_arg(args: &Value) -> String {
     match args.get("addr") {
@@ -647,6 +705,36 @@ fn truncate(s: &str, max: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn scan_summaries_leave_out_the_searched_bytes() {
+        let s = summarize_args(
+            "search_memory",
+            &serde_json::json!({ "string": "hunter2-secret", "regions": ["heap", "stack"], "max_hits": 5 }),
+        );
+        assert_eq!(s, "string len=14 regions=heap,stack max_hits=5");
+        let s = summarize_args(
+            "search_memory",
+            &serde_json::json!({ "pattern_hex": "deadbeef", "regions": ["0x1000-0x2000"] }),
+        );
+        assert_eq!(s, "hex len=4 ranges=1");
+        let s = summarize_args(
+            "search_memory",
+            &serde_json::json!({ "value": { "int": 1234567, "size": 4 }, "align": 4, "max_bytes": 4096 }),
+        );
+        assert_eq!(s, "value size=4 align=4 max_bytes=4096");
+        assert!(!s.contains("1234567"));
+        let s = summarize_args(
+            "who_points_to",
+            &serde_json::json!({ "addr": 4096, "len": 48, "regions": ["heap"] }),
+        );
+        assert_eq!(s, "addr=0x1000 len=48 regions=heap");
+        let s = summarize_args(
+            "telescope",
+            &serde_json::json!({ "addr": "$rsp", "words": 8, "depth": 3 }),
+        );
+        assert_eq!(s, "addr=$rsp words=8 depth=3");
+    }
 
     #[test]
     fn press_timeline_emitted_for_launch_and_reset() {

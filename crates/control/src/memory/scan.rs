@@ -324,14 +324,26 @@ pub fn in_hole(holes: &[super::source::Hole], addr: u64, len: u64) -> bool {
         .any(|h| h.addr < addr + len && addr < h.addr + h.len)
 }
 
-/// Offsets in `hay` where `needle` starts, at addresses (`base + offset`) that are
-/// multiples of `align` and below `limit`.
+/// Addresses (`base + offset`) in `hay` where `needle` starts, below `limit` and
+/// multiples of `align`. Overlapping matches all count (`AAAA` is at four places in
+/// `AAAAAAA`): each search resumes one byte past the last match, so a match that the
+/// alignment rejects never hides an aligned one inside it.
 pub fn find_at(hay: &[u8], needle: &[u8], base: u64, align: u64, limit: u64) -> Vec<u64> {
-    memchr::memmem::find_iter(hay, needle)
-        .map(|off| base + off as u64)
-        .take_while(|&a| a < limit)
-        .filter(|a| a % align == 0)
-        .collect()
+    let finder = memchr::memmem::Finder::new(needle);
+    let mut out = Vec::new();
+    let mut from = 0;
+    while let Some(i) = hay.get(from..).and_then(|rest| finder.find(rest)) {
+        let off = from + i;
+        let at = base + off as u64;
+        if at >= limit {
+            break;
+        }
+        if at.is_multiple_of(align) {
+            out.push(at);
+        }
+        from = off + 1;
+    }
+    out
 }
 
 /// Addresses of the 8-aligned words in `hay` (read at `base`) whose value is in
@@ -485,6 +497,35 @@ mod tests {
         );
         assert_eq!(find_at(hay, b"needle", 0x1000, 2, u64::MAX), [0x1002]);
         assert_eq!(find_at(hay, b"needle", 0x1000, 1, 0x1009), [0x1002]);
+        // Overlapping matches are all found.
+        assert_eq!(
+            find_at(b"AAAAAAA", b"AAAA", 0x100, 1, u64::MAX),
+            [0x100, 0x101, 0x102, 0x103]
+        );
+        // An unaligned match does not hide the aligned ones it overlaps.
+        let mut zeros = vec![0u8; 33];
+        zeros[0] = 0x11;
+        zeros[32] = 0x22;
+        assert_eq!(find_at(&zeros, &[0; 8], 200, 8, u64::MAX), [208, 216, 224]);
+        assert_eq!(find_at(&zeros, &[0; 8], 200, 1, u64::MAX).len(), 24);
+        // A periodic pattern, as pointer-sized words repeat: every period, then aligned.
+        let periodic = b"abababababab";
+        assert_eq!(
+            find_at(periodic, b"abab", 0x40, 1, u64::MAX),
+            [0x40, 0x42, 0x44, 0x46, 0x48]
+        );
+        assert_eq!(
+            find_at(periodic, b"abab", 0x40, 4, u64::MAX),
+            [0x40, 0x44, 0x48]
+        );
+        let mut ptrs = Vec::new();
+        for _ in 0..3 {
+            ptrs.extend_from_slice(&0x7000u64.to_le_bytes());
+        }
+        assert_eq!(
+            find_at(&ptrs, &0x7000u64.to_le_bytes(), 0x3000, 8, u64::MAX),
+            [0x3000, 0x3008, 0x3010]
+        );
         let mut words = vec![0u8; 32];
         words[8..16].copy_from_slice(&0x5010u64.to_le_bytes());
         words[24..32].copy_from_slice(&0x6000u64.to_le_bytes());

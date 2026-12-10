@@ -377,3 +377,93 @@ async fn scan_tools_find_dangling_refs_strings_and_chains() {
     }
     tool(&state, "reset", json!({})).await;
 }
+
+const EDGES_FIXTURE: &str = r#"#include <stdint.h>
+#include <string.h>
+#include <sys/mman.h>
+
+unsigned char *volatile g_area;
+unsigned char *volatile g_ptrs;
+
+__attribute__((noinline)) void parked(void) { __asm__ volatile("" ::: "memory"); }
+
+int main(void) {
+    g_area = mmap(NULL, 4096, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    memcpy(g_area + 100, "AAAAAAA", 7);
+    g_area[200] = 0x11;
+    g_area[232] = 0x22;
+    g_ptrs = mmap(NULL, 4UL << 20, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    uint64_t self = (uint64_t)g_ptrs;
+    memcpy(g_ptrs + 64, &self, 8);
+    memcpy(g_ptrs + (1UL << 20), &self, 8);
+    memcpy(g_ptrs + (2UL << 20), &self, 8);
+    parked();
+    return 0;
+}
+"#;
+
+/// Overlapping and aligned matches (#835), pointer words straddling the end of a chunk
+/// when the named range starts unaligned, and a telescope at the top of the address space.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn scans_find_overlapping_matches_and_words_across_unaligned_chunks() {
+    let _serial = crate::tracer::TEST_SERIAL.lock().await;
+    let (state, _root) = pthread_state("debug-scan-edges", "edges", EDGES_FIXTURE).await;
+    tool(&state, "launch", json!({ "binary": "edges" })).await;
+    stop_at(&state, json!("parked"), false).await;
+    let area = read_u64_at(&state, "g_area").await;
+    let ptrs = read_u64_at(&state, "g_ptrs").await;
+    let range = |from: u64, to: u64| json!([format!("0x{from:x}-0x{to:x}")]);
+    let offsets =
+        |v: &Value, base: u64| -> Vec<u64> { hit_addrs(v).into_iter().map(|a| a - base).collect() };
+
+    let r = tool(
+        &state,
+        "search_memory",
+        json!({ "string": "AAAA", "regions": range(area + 100, area + 107) }),
+    )
+    .await;
+    assert_eq!(offsets(&r, area), [100, 101, 102, 103], "{r}");
+    let r = tool(
+        &state,
+        "search_memory",
+        json!({ "value": { "int": 0, "size": 8 }, "align": 8, "regions": range(area + 200, area + 240) }),
+    )
+    .await;
+    assert_eq!(offsets(&r, area), [208, 216, 224], "{r}");
+    let r = tool(
+        &state,
+        "search_memory",
+        json!({ "value": { "int": 0, "size": 8 }, "regions": range(area + 200, area + 240), "max_hits": 100 }),
+    )
+    .await;
+    assert_eq!(
+        offsets(&r, area),
+        (1..=24).map(|o| 200 + o).collect::<Vec<_>>(),
+        "{r}"
+    );
+
+    // 1 MiB chunks from ptrs+3: the words at +1 MiB and +2 MiB straddle chunk ends.
+    for start in [0, 3] {
+        let r = tool(
+            &state,
+            "who_points_to",
+            json!({ "addr": ptrs, "regions": range(ptrs + start, ptrs + (4 << 20)), "max_hits": 100 }),
+        )
+        .await;
+        assert_eq!(
+            offsets(&r, ptrs),
+            [64, 1 << 20, 2 << 20],
+            "range from +{start}: {r}"
+        );
+    }
+
+    // Past the end of the address space: refused with a message, not a panic.
+    let e = refused(
+        &state,
+        "telescope",
+        json!({ "addr": "0xfffffffffffffff8", "words": 4 }),
+    )
+    .await;
+    assert!(e.contains("is not readable"), "{e}");
+    tool(&state, "reset", json!({})).await;
+}
