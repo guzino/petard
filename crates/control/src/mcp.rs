@@ -259,6 +259,7 @@ pub fn is_debugger_tool(name: &str) -> bool {
             | "disassemble"
             | "set_breakpoint"
             | "remove_breakpoint"
+            | "catch_syscall"
             | "breakpoint_limits"
             | "read_memory"
             | "write_memory"
@@ -971,7 +972,7 @@ pub fn tool_schemas() -> Value {
         },
         {
             "name": "remove_breakpoint",
-            "description": "Remove a software or hardware breakpoint by id.",
+            "description": "Remove a software or hardware breakpoint, a watchpoint or a syscall catchpoint (catch_syscall) by id.",
             "inputSchema": {
                 "type": "object",
                 "properties": { "id": { "type": "integer" } },
@@ -979,8 +980,23 @@ pub fn tool_schemas() -> Value {
             }
         },
         {
+            "name": "catch_syscall",
+            "description": "Stop (or log) when the target makes chosen system calls, at their entry, exit or both (default exit), whichever way they are made: libc wrappers, raw syscall instructions, static or Go binaries, int 0x80. Returns {id} in the breakpoint id space: remove_breakpoint removes it, hit_summary and hit_log show its logged hits, breakpoint_limits lists it under syscall_catches. A stop has stop_reason.kind \"syscall\", breakpoint_id the catchpoint (also_hit others), tid the calling thread (the current thread), and syscall {nr, name, abi, when, args (raw, 6), decoded?, ret?, ret_hex?, errno?, errno_name?, restart_of?, entry_seen?, note?}. decoded names the arguments of common calls (read/write/open/openat/close/stat/mmap/mprotect/munmap/ioctl/pipe/dup/socket/connect/bind/accept/send*/recv*/clone/execve/exit/kill/futex/poll/epoll/unlink/mkdir/rename/...): fds with fd_path (from /proc/<pid>/fd: \"pipe:[123]\", a file path, \"socket:[..]\"), path strings (up to 256 bytes, <name>_truncated past that), execve argv (16 elements), socket addresses {family, addr}, and flags by name (O_*, PROT_*, MAP_*, CLONE_*, signals); buffers a call reads or writes show only their address and length, never their bytes. At exit, ret is the signed result; a failed call has errno and errno_name (\"EPIPE\"; the kernel's ERESTARTSYS etc. for a call a signal interrupted, which the kernel restarts), a new fd its ret_fd_path, pipe/pipe2/socketpair their fds. Unknown calls show raw args only; i386 (int 0x80) calls are named but not decoded. condition sees the registers plus nr, arg0..arg5 and, at the exit stop, ret (raw 64-bit) and errno (0 unless the call failed); comparisons are unsigned, so test failures with errno == 32 rather than ret < 0. action \"log\" resumes past each hit without a stop and records a hit_log row, and hit_summary.syscalls counts hits per call digest (the call, its path, fd path or address, and its outcome). A hit that does not stop resumes the thread at once, without stopping the other threads. Cost: every thread the catchpoint covers (tid limits it to one) runs with syscall stops (PTRACE_SYSCALL) while it exists, two stops per system call; with no catchpoint, threads resume with PTRACE_CONT. vDSO calls (clock_gettime, gettimeofday, time, getcpu) never enter the kernel and are never caught. A step (single-step) over a syscall instruction does not report the call.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "names": { "type": "array", "items": { "type": "string" }, "description": "x86_64 system call names: write, openat, connect, ..." },
+                    "numbers": { "type": "array", "items": { "type": "integer" }, "description": "x86_64 system call numbers (1 for write)." },
+                    "when": { "type": "string", "enum": ["entry", "exit", "both"], "default": "exit" },
+                    "tid": { "type": "integer", "description": "Only this thread's calls; the other threads run without syscall stops." },
+                    "condition": { "type": "string", "description": "Stop or log only when it holds: registers, nr, arg0..arg5, ret, errno, symbols and the thread atoms, as in set_breakpoint. ret and errno need when exit or both (0 at an entry)." },
+                    "action": { "type": "string", "enum": ["stop", "log"], "default": "stop" }
+                }
+            }
+        },
+        {
             "name": "breakpoint_limits",
-            "description": "Report software vs hardware breakpoint capacity and current usage for the active target. hardware.slots lists each DR slot's breakpoint_id and, when used, threads (the breakpoint's thread scope, null for every thread) and armed_tids (the threads whose DR7 enables the slot, read back from the registers; a scoped slot stays free on every other thread). thread_scoped lists every breakpoint set with threads: {id, kind, threads, live_threads, orphaned (all its threads exited), traps_other_threads}.",
+            "description": "Report software vs hardware breakpoint capacity and current usage for the active target. hardware.slots lists each DR slot's breakpoint_id and, when used, threads (the breakpoint's thread scope, null for every thread) and armed_tids (the threads whose DR7 enables the slot, read back from the registers; a scoped slot stays free on every other thread). thread_scoped lists every breakpoint set with threads: {id, kind, threads, live_threads, orphaned (all its threads exited), traps_other_threads}. syscall_catches lists the catch_syscall catchpoints: {id, kind, syscalls, when, tid, condition, action, hit_count}.",
             "inputSchema": { "type": "object", "properties": {} }
         },
         {
@@ -2270,6 +2286,44 @@ pub(crate) async fn call_tool_with_meta(
                     .and_then(|v| v.as_u64())
                     .ok_or_else(|| anyhow::anyhow!("id required"))?;
                 app.session.remove_breakpoint(id)
+            }
+            "catch_syscall" => {
+                let names = args
+                    .get("names")
+                    .and_then(|v| v.as_array())
+                    .map(|a| {
+                        a.iter()
+                            .map(|n| {
+                                n.as_str()
+                                    .map(str::to_string)
+                                    .ok_or_else(|| anyhow::anyhow!("names must be strings"))
+                            })
+                            .collect::<Result<Vec<_>>>()
+                    })
+                    .transpose()?
+                    .unwrap_or_default();
+                let numbers = args
+                    .get("numbers")
+                    .and_then(|v| v.as_array())
+                    .map(|a| {
+                        a.iter()
+                            .map(|n| {
+                                n.as_u64()
+                                    .ok_or_else(|| anyhow::anyhow!("numbers must be integers"))
+                            })
+                            .collect::<Result<Vec<_>>>()
+                    })
+                    .transpose()?
+                    .unwrap_or_default();
+                let text = |k: &str| args.get(k).and_then(|v| v.as_str()).map(str::to_string);
+                app.session.catch_syscall(crate::debug::CatchSyscallArgs {
+                    names,
+                    numbers,
+                    tid: args.get("tid").and_then(|v| v.as_i64()).map(|t| t as i32),
+                    when: text("when"),
+                    condition: text("condition"),
+                    action: text("action"),
+                })
             }
             "breakpoint_limits" => app.session.breakpoint_limits(),
             "runtime_info" => app.session.runtime_info(),

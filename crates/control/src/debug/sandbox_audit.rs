@@ -339,6 +339,15 @@ fn syscall_info(tid: i32) -> Option<SyscallInfo> {
     })
 }
 
+/// Whether orig_rax `orig` at an exit stop names the call `nr` entered (an i386 call's
+/// number is in the low 32 bits).
+fn same_nr(abi: CallAbi, orig: u64, nr: u64) -> bool {
+    match abi {
+        CallAbi::I386 => orig as u32 == nr as u32,
+        _ => orig == nr,
+    }
+}
+
 /// `AUDIT_ARCH_I386`: a 32-bit call (`int 0x80`, `sysenter`, or a 32-bit process).
 const AUDIT_ARCH_I386: u32 = 0x4000_0003;
 
@@ -388,7 +397,15 @@ impl DebugSession {
                 };
             }
         } else if info.op == threads_info::SYSCALL_INFO_EXIT {
-            let call = self.audit_mut().and_then(|a| a.pending.remove(&tid));
+            // Paired as syscall catchpoints pair it (`Task::in_syscall`, #480): the exit
+            // of the call its entry stop saw, by orig_rax. An exit with no entry (a call
+            // entered before the audit was on, or while the thread ran without syscall
+            // stops) is not judged.
+            let orig = read_user_regs(Pid::from_raw(tid)).ok().map(|r| r.orig_rax);
+            let call = self
+                .audit_mut()
+                .and_then(|a| a.pending.remove(&tid))
+                .filter(|c| orig.is_none_or(|o| same_nr(c.abi, o, c.nr)));
             if let Some(call) = call {
                 self.audit_result(tid, call, info.nr_or_rval as i64);
             }

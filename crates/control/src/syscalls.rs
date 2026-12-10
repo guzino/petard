@@ -1179,6 +1179,14 @@ pub fn x32_syscall_name(nr: u64) -> Option<&'static str> {
     lookup(X32_SYSCALL_NAMES, nr).or_else(|| (nr > 450).then(|| syscall_name(nr)).flatten())
 }
 
+/// The x86_64 number of the syscall `name` (`write`, `openat`).
+pub fn syscall_number(name: &str) -> Option<u64> {
+    SYSCALL_NAMES
+        .iter()
+        .find(|(_, n)| *n == name)
+        .map(|(nr, _)| *nr)
+}
+
 fn lookup(table: &[(u64, &'static str)], nr: u64) -> Option<&'static str> {
     table
         .binary_search_by_key(&nr, |(n, _)| *n)

@@ -535,6 +535,47 @@ pub fn summarize_args(tool: &str, args: &Value) -> String {
                 .and_then(|v| v.as_str())
                 .unwrap_or("software")
         ),
+        // The calls and options only (#480): a condition's text is not logged here.
+        "catch_syscall" => {
+            let list = |k: &str| {
+                args.get(k)
+                    .and_then(|v| v.as_array())
+                    .map(|a| {
+                        a.iter()
+                            .take(8)
+                            .map(|v| match v {
+                                Value::String(s) => truncate(s, 32),
+                                other => other.to_string(),
+                            })
+                            .collect::<Vec<_>>()
+                            .join(",")
+                    })
+                    .unwrap_or_default()
+            };
+            let mut s = format!(
+                "syscalls={}{} when={} action={}",
+                list("names"),
+                {
+                    let n = list("numbers");
+                    if n.is_empty() {
+                        n
+                    } else {
+                        format!(" numbers={n}")
+                    }
+                },
+                args.get("when").and_then(|v| v.as_str()).unwrap_or("exit"),
+                args.get("action")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("stop"),
+            );
+            if let Some(t) = args.get("tid").and_then(|v| v.as_i64()) {
+                s.push_str(&format!(" tid={t}"));
+            }
+            if args.get("condition").is_some_and(|c| !c.is_null()) {
+                s.push_str(" condition");
+            }
+            s
+        }
         "remove_breakpoint" => format!(
             "id={}",
             args.get("id").and_then(|v| v.as_u64()).unwrap_or(0)
@@ -867,5 +908,23 @@ mod tests {
             ]
         );
         assert_eq!(bus.recent_events().len(), 3);
+    }
+
+    #[test]
+    fn catch_syscall_summary_names_the_calls_not_the_condition() {
+        let s = summarize_args(
+            "catch_syscall",
+            &json!({ "names": ["write", "connect"], "numbers": [39], "when": "both",
+                     "tid": 12, "condition": "arg0 == 0x5345435245540000", "action": "log" }),
+        );
+        assert_eq!(
+            s,
+            "syscalls=write,connect numbers=39 when=both action=log tid=12 condition"
+        );
+        assert!(!s.contains("0x5345"));
+        assert_eq!(
+            summarize_args("catch_syscall", &json!({ "names": ["openat"] })),
+            "syscalls=openat when=exit action=stop"
+        );
     }
 }

@@ -414,6 +414,88 @@ async fn sandbox_denials_under_single_steps() {
     assert_eq!(end["stop_reason"]["kind"], "exited", "{end}");
 }
 
+/// The audit and a syscall catchpoint (#480) on together: both see every syscall stop.
+/// A catch stop at a denied call's exit still records the denial; a `step` from a catch
+/// stop at its entry audits the call the step completes; neither counts a call twice.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn sandbox_audit_with_a_syscall_catchpoint() {
+    let _serial = crate::tracer::TEST_SERIAL.lock().await;
+    let (state, _root) = pthread_state("debug-492-audit-catch", "audit_fx", AUDIT_FIXTURE).await;
+
+    // A catch at the exit of the denied call: the stop is the catchpoint's, and the
+    // audit has recorded the call by then.
+    let Some(_) = launch_audited(&state, json!(["deny"])).await else {
+        return;
+    };
+    let catch = tool(
+        &state,
+        "catch_syscall",
+        json!({ "names": ["unshare"], "when": "exit" }),
+    )
+    .await;
+    let stop = cont(&state).await;
+    let r = &stop["stop_reason"];
+    assert_eq!(r["kind"], "syscall", "{stop}");
+    assert_eq!(r["breakpoint_id"], catch["id"], "{stop}");
+    assert_eq!(r["syscall"]["name"], "unshare", "{stop}");
+    assert_eq!(r["syscall"]["errno"], libc::EPERM, "{stop}");
+    assert_eq!(r["sandbox_denied_since_last_stop"], 1, "{stop}");
+    let denials = tool(&state, "sandbox_denials", json!({})).await;
+    assert_eq!(denials["total"], 1, "{denials}");
+    tool(&state, "set_breakpoint", json!({ "addr": "after" })).await;
+    let stop = cont(&state).await;
+    assert_eq!(stop["stop_reason"]["kind"], "breakpoint", "{stop}");
+    assert!(
+        stop["stop_reason"]
+            .get("sandbox_denied_since_last_stop")
+            .is_none(),
+        "not counted again: {stop}"
+    );
+    let denials = tool(&state, "sandbox_denials", json!({})).await;
+    assert_eq!(denials["total"], 1, "{denials}");
+    tool(&state, "reset", json!({})).await;
+
+    // A catch at the entry: a `step` from it completes the call (no exit stop) and is
+    // audited; the next call is audited from its own stops.
+    let Some(_) = launch_audited(&state, json!(["many", "2"])).await else {
+        return;
+    };
+    tool(
+        &state,
+        "catch_syscall",
+        json!({ "names": ["unshare"], "when": "entry" }),
+    )
+    .await;
+    tool(&state, "set_breakpoint", json!({ "addr": "after" })).await;
+    let stop = cont(&state).await;
+    assert_eq!(stop["stop_reason"]["kind"], "syscall", "{stop}");
+    assert_eq!(stop["stop_reason"]["syscall"]["when"], "entry", "{stop}");
+    let denials = tool(&state, "sandbox_denials", json!({})).await;
+    assert_eq!(denials["total"], 0, "entered, not yet refused: {denials}");
+    tool(&state, "step", json!({})).await;
+    let regs = tool(&state, "get_regs", json!({})).await;
+    assert_eq!(
+        regs["regs"]["rax"].as_u64().map(|v| v as i64),
+        Some(-(libc::EPERM as i64)),
+        "{regs}"
+    );
+    let denials = tool(&state, "sandbox_denials", json!({})).await;
+    assert_eq!(denials["total"], 1, "the stepped call: {denials}");
+    let stop = cont(&state).await;
+    assert_eq!(stop["stop_reason"]["kind"], "syscall", "{stop}");
+    let stop = cont(&state).await;
+    assert_eq!(stop["stop_reason"]["kind"], "breakpoint", "{stop}");
+    assert_eq!(
+        stop["stop_reason"]["sandbox_denied_since_last_stop"], 1,
+        "{stop}"
+    );
+    let denials = tool(&state, "sandbox_denials", json!({})).await;
+    assert_eq!(denials["total"], 2, "{denials}");
+    assert_eq!(denials["by_syscall"][0]["count"], 2, "{denials}");
+    let end = cont_to_exit(&state).await;
+    assert_eq!(end["stop_reason"]["kind"], "exited", "{end}");
+}
+
 /// The agent's `restore_snapshot` cannot erase the audit's evidence: the trace node and
 /// its edge from the process survive a rollback to a snapshot taken before them.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
