@@ -2,23 +2,30 @@
 // SPDX-License-Identifier: Apache-2.0
 
 //! AddressSanitizer targets (#499): detection before spawn, the `ASAN_OPTIONS` that make
-//! a report stop the process, an internal breakpoint on the runtime's report function,
-//! and the `kind: "sanitizer"` stop and report parsing built on it.
+//! a report stop the process, internal breakpoints on the runtime's report functions,
+//! and the `kind: "sanitizer"` stop and report parsing built on them.
 //!
 //! Flow: `launch` with `sanitizer: "auto"` finds ASan in the binary ([`asan_in_binary`]),
 //! adds `abort_on_error=1:halt_on_error=1` to the caller's `ASAN_OPTIONS`
 //! ([`asan_stop_defaults`]), runs the new process to its ELF entry point so `libasan`
-//! is mapped ([`run_to_entry`]), and plants an internal int3 on `__asan::ReportGenericError`
-//! ([`DebugSession::arm_sanitizer`]). A hit there is reported as `kind: "sanitizer"` with
-//! the fields read from the function's arguments, before the report prints
+//! is mapped ([`run_to_entry`]), and plants internal int3s on `__asan::ReportGenericError`
+//! (bad accesses), `__asan::ReportDoubleFree` and `__asan::ReportFreeNotMalloced`
+//! ([`DebugSession::arm_sanitizer`]). A hit there is reported as `kind: "sanitizer"`
+//! with the fields read from the function's arguments, before the report prints
 //! ([`DebugSession::sanitizer_stop`]); the SIGABRT after the report carries the parsed
 //! report ([`parse_asan_report`]).
 
 use super::*;
 
-/// Id of the internal report breakpoint: no agent id reaches it, and the agent-facing
-/// lists (`breakpoint_limits`, the IR, `remove_breakpoint`, exec rows) leave it out.
-pub(super) const SANITIZER_BP_ID: u64 = u64::MAX;
+/// Ids of the internal report breakpoints, from [`SANITIZER_BP_FIRST`] up to `u64::MAX`:
+/// no agent id reaches them, and the agent-facing lists (`breakpoint_limits`, the IR,
+/// `remove_breakpoint`, `shares_site_with`, `also_hit`, exec rows) leave them out.
+pub(super) const SANITIZER_BP_FIRST: u64 = u64::MAX - 7;
+
+/// Whether `id` is an internal ASan report breakpoint.
+pub(super) fn is_sanitizer_bp(id: u64) -> bool {
+    id >= SANITIZER_BP_FIRST
+}
 
 /// x86-64 Linux ASan shadow: `(addr >> 3) + 0x7fff8000`.
 const ASAN_SHADOW_OFFSET: u64 = 0x7fff_8000;
@@ -43,27 +50,40 @@ impl SanitizerMode {
     }
 }
 
-/// Which report function the internal breakpoint sits on.
+/// Which report function an internal breakpoint sits on.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum ReportFn {
     /// `__asan::ReportGenericError(pc, bp, sp, addr, is_write, access_size, ...)` or
     /// `__asan_report_error` (same first six arguments): fields from the registers.
     Generic,
-    /// `__sanitizer::Die()`: the report has printed; fields from its text.
+    /// `__asan::ReportDoubleFree(addr, stack)`: `free` of a freed chunk.
+    DoubleFree,
+    /// `__asan::ReportFreeNotMalloced(addr, stack)`: `free` of a pointer malloc never
+    /// returned.
+    FreeNotMalloced,
+    /// `__sanitizer::Die()`, only when no report function above is defined: the report
+    /// has printed; fields from its text.
     Die,
 }
 
-/// The armed ASan stop of a target.
+/// One internal report breakpoint.
 #[derive(Debug, Clone)]
-pub(super) struct SanitizerHook {
+pub(super) struct SanitizerSite {
+    pub(super) id: u64,
     pub(super) function: &'static str,
     pub(super) report_fn: ReportFn,
+}
+
+/// The armed ASan stops of a target.
+#[derive(Debug, Clone)]
+pub(super) struct SanitizerHook {
+    pub(super) sites: Vec<SanitizerSite>,
 }
 
 /// Why the binary at `path` is ASan-instrumented: the `__asan_init` symbol (defined in
 /// a `-static-libasan` or clang binary, imported otherwise) or a `DT_NEEDED`
 /// `libasan.so` / `libclang_rt.asan` in `.dynstr`. `None` when it is not, or cannot be
-/// read.
+/// read. A binary that only `dlopen`s an ASan library is not detected.
 pub(super) fn asan_in_binary(path: &str) -> Option<&'static str> {
     use object::{Object, ObjectSection, ObjectSymbol};
     let data = fs::read(path).ok()?;
@@ -133,11 +153,19 @@ fn auxv_entry(pid: i32) -> Option<u64> {
     })
 }
 
+/// How [`run_to_entry`] ended.
+pub(super) enum Entry {
+    /// Stopped at the entry point.
+    Reached,
+    /// The process ended first (reaped): ASan refused to start, for one.
+    Ended(WaitStatus),
+}
+
 /// Run a just-launched process (stopped at its exec) to its ELF entry point, so the
 /// dynamic loader has mapped its libraries (`libasan.so`) and ASan's preinit has run,
-/// and leave it stopped there with the entry byte restored. An exec on the way (ASan
-/// re-executing itself) starts over in the new image; other signals are delivered.
-pub(super) fn run_to_entry(pid: Pid) -> Result<u64> {
+/// and leave it stopped there with the entry byte restored. An exec on the way starts
+/// over in the new image; other signals are delivered.
+pub(super) fn run_to_entry(pid: Pid) -> Result<Entry> {
     let raw = pid.as_raw();
     'image: for _ in 0..3 {
         let entry = auxv_entry(raw).ok_or_else(|| anyhow!("no AT_ENTRY in /proc/{raw}/auxv"))?;
@@ -156,14 +184,14 @@ pub(super) fn run_to_entry(pid: Pid) -> Result<u64> {
                         bail!("unexpected SIGTRAP at 0x{rip:x} before the entry point");
                     }
                     set_user_regs(pid, &serde_json::json!({ "rip": entry }))?;
-                    return Ok(entry);
+                    return Ok(Entry::Reached);
                 }
                 WaitStatus::PtraceEvent(_, _, ev) if ev == libc::PTRACE_EVENT_EXEC => {
                     continue 'image;
                 }
                 WaitStatus::Stopped(_, sig) => deliver = Some(sig),
                 status @ (WaitStatus::Exited(..) | WaitStatus::Signaled(..)) => {
-                    bail!("target ended before its entry point: {status:?}")
+                    return Ok(Entry::Ended(status));
                 }
                 _ => {}
             }
@@ -172,56 +200,121 @@ pub(super) fn run_to_entry(pid: Pid) -> Result<u64> {
     bail!("target exec'd again and again before its entry point")
 }
 
+/// `exit code N` / `killed by SIGX` for a launch error.
+pub(super) fn describe_end(status: &WaitStatus) -> String {
+    match status {
+        WaitStatus::Exited(_, code) => format!("exit code {code}"),
+        WaitStatus::Signaled(_, sig, _) => format!("killed by {sig:?}"),
+        other => format!("{other:?}"),
+    }
+}
+
+/// Whether `pc` is in the ASan runtime rather than the program: a `libasan` /
+/// `libclang_rt.asan` module, or (static runtimes) a runtime function name.
+fn in_asan_runtime(resolver: &crate::symbols::Resolver, pc: u64) -> bool {
+    let module = resolver
+        .module_of(pc)
+        .map(|(path, _, _)| path.rsplit('/').next().unwrap_or_default().to_string())
+        .unwrap_or_default();
+    if module.starts_with("libasan") || module.starts_with("libclang_rt.asan") {
+        return true;
+    }
+    let label = resolver.label(pc).unwrap_or_default();
+    ["__asan", "__interceptor", "__sanitizer", "___interceptor"]
+        .iter()
+        .any(|p| label.starts_with(p))
+}
+
 impl DebugSession {
-    /// Plant the internal report breakpoint on the first ASan report function the
-    /// loaded modules define: `__asan::ReportGenericError`, `__asan_report_error`, then
-    /// `__sanitizer::Die`. The `sanitizer` field of `launch`'s result.
+    /// Plant the internal report breakpoints on the ASan report functions the loaded
+    /// modules define: the bad-access one (`__asan::ReportGenericError`, else
+    /// `__asan_report_error`), `__asan::ReportDoubleFree` and
+    /// `__asan::ReportFreeNotMalloced`; `__sanitizer::Die` only when none of them is
+    /// defined. The `sanitizer` field of `launch`'s result.
     pub(super) fn arm_sanitizer(&mut self, detected_by: &str, added: &[&str]) -> Value {
         let mut out = serde_json::json!({
             "tool": "asan",
             "detected_by": detected_by,
             "asan_options_added": added,
         });
-        let candidates = [
-            ("__asan::ReportGenericError", ReportFn::Generic),
-            ("__asan_report_error", ReportFn::Generic),
-            ("__sanitizer::Die", ReportFn::Die),
+        let groups: [&[(&'static str, ReportFn)]; 3] = [
+            &[
+                ("__asan::ReportGenericError", ReportFn::Generic),
+                ("__asan_report_error", ReportFn::Generic),
+            ],
+            &[("__asan::ReportDoubleFree", ReportFn::DoubleFree)],
+            &[("__asan::ReportFreeNotMalloced", ReportFn::FreeNotMalloced)],
         ];
-        let found = self.resolver().ok().and_then(|r| {
-            candidates
-                .iter()
-                .find_map(|&(name, kind)| Some((name, kind, r.resolve_str(name).ok()?)))
-        });
-        let Some((function, report_fn, addr)) = found else {
+        let mut wanted: Vec<(&'static str, ReportFn, u64)> = Vec::new();
+        if let Ok(r) = self.resolver() {
+            for group in groups {
+                if let Some(found) = group
+                    .iter()
+                    .find_map(|&(name, kind)| Some((name, kind, r.resolve_str(name).ok()?)))
+                {
+                    wanted.push(found);
+                }
+            }
+            if wanted.is_empty() {
+                if let Ok(addr) = r.resolve_str("__sanitizer::Die") {
+                    wanted.push(("__sanitizer::Die", ReportFn::Die, addr));
+                }
+            }
+        }
+        if wanted.is_empty() {
             out["armed"] = false.into();
             out["note"] = "no ASan report function (__asan::ReportGenericError, \
                            __asan_report_error, __sanitizer::Die) is defined in the loaded \
                            modules: reports end in SIGABRT without a sanitizer stop"
                 .into();
             return out;
-        };
-        match self.plant_internal(addr) {
-            Ok(()) => {
-                if let Ok(slot) = self.active_slot_mut() {
-                    slot.sanitizer = Some(SanitizerHook {
+        }
+        let mut sites = Vec::new();
+        let mut errors = Vec::new();
+        for (k, (function, report_fn, addr)) in wanted.into_iter().enumerate() {
+            let id = u64::MAX - k as u64;
+            match self.plant_internal(id, addr) {
+                Ok(()) => sites.push((
+                    SanitizerSite {
+                        id,
                         function,
                         report_fn,
-                    });
-                }
-                out["armed"] = true.into();
-                out["report_function"] = function.into();
-                out["report_function_addr_hex"] = format!("0x{addr:x}").into();
+                    },
+                    addr,
+                )),
+                Err(e) => errors.push(format!("{function}: {e:#}")),
             }
-            Err(e) => {
-                out["armed"] = false.into();
-                out["note"] = format!("could not plant the report breakpoint: {e:#}").into();
+        }
+        if let Some((first, addr)) = sites.first() {
+            out["armed"] = true.into();
+            out["report_function"] = first.function.into();
+            out["report_function_addr_hex"] = format!("0x{addr:x}").into();
+            out["report_functions"] = sites
+                .iter()
+                .map(|(s, _)| Value::from(s.function))
+                .collect::<Vec<_>>()
+                .into();
+        } else {
+            out["armed"] = false.into();
+        }
+        if !errors.is_empty() {
+            out["note"] = format!(
+                "could not plant the report breakpoint: {}",
+                errors.join("; ")
+            )
+            .into();
+        }
+        let sites: Vec<SanitizerSite> = sites.into_iter().map(|(s, _)| s).collect();
+        if !sites.is_empty() {
+            if let Ok(slot) = self.active_slot_mut() {
+                slot.sanitizer = Some(SanitizerHook { sites });
             }
         }
         out
     }
 
-    /// An int3 at `addr` under [`SANITIZER_BP_ID`], planted as a software breakpoint is.
-    fn plant_internal(&mut self, addr: u64) -> Result<()> {
+    /// An int3 at `addr` under the internal id `id`, planted as a software breakpoint is.
+    fn plant_internal(&mut self, id: u64, addr: u64) -> Result<()> {
         let via = self.mem_pid()?;
         let original = match self.active_slot()?.planted_original(addr) {
             Some(o) => o,
@@ -235,9 +328,9 @@ impl DebugSession {
             write_proc_mem(via, addr, &[0xCCu8])?;
         }
         self.active_slot_mut()?.breakpoints.insert(
-            SANITIZER_BP_ID,
+            id,
             Breakpoint {
-                id: SANITIZER_BP_ID,
+                id,
                 addr,
                 original: Some(original),
                 hw_slot: None,
@@ -250,38 +343,49 @@ impl DebugSession {
                 captures: None,
                 capture_exprs: None,
                 origin: None,
+                threads: None,
             },
         );
         self.sync_ir_breakpoints();
         Ok(())
     }
 
-    /// A hit of the internal report breakpoint, as `kind: "sanitizer"`: the bad access
+    /// A hit of an internal report breakpoint, as `kind: "sanitizer"`: the bad access
     /// (`type`, `addr`, `size`, `access`, `pc`, `pc_location`) and `frame`, the first
-    /// stack frame whose pc is the report's (the user code, for `frame_locals`). The
-    /// process is alive and the report is not printed yet.
+    /// stack frame in the program (the user code, for `frame_locals`). The process is
+    /// alive and the report is not printed yet. An agent breakpoint on the same site
+    /// stays reported as `breakpoint_id`.
     pub(super) fn sanitizer_stop(&mut self, reason: &mut StopReason, pid: i32) {
         let Some(hook) = self.targets.get(&pid).and_then(|s| s.sanitizer.clone()) else {
             return;
         };
+        let hit: Vec<u64> = reason
+            .breakpoint_id
+            .into_iter()
+            .chain(reason.also_hit.iter().flatten().copied())
+            .collect();
+        let Some(site) = hook.sites.iter().find(|s| hit.contains(&s.id)) else {
+            return;
+        };
         reason.kind = "sanitizer".into();
-        reason.breakpoint_id = None;
-        if let Some(rest) = reason.also_hit.take() {
-            let rest: Vec<u64> = rest.into_iter().filter(|&i| i != SANITIZER_BP_ID).collect();
-            reason.also_hit = (!rest.is_empty()).then_some(rest);
-        }
+        let mut user_ids: Vec<u64> = hit.into_iter().filter(|&i| !is_sanitizer_bp(i)).collect();
+        user_ids.sort_unstable();
+        reason.breakpoint_id = user_ids.first().copied();
+        reason.also_hit = (user_ids.len() > 1).then(|| user_ids[1..].to_vec());
         let tid = reason
             .tid
             .map(Pid::from_raw)
             .unwrap_or_else(|| self.current_tid().unwrap_or(Pid::from_raw(pid)));
         let mut out = serde_json::json!({
             "tool": "asan",
-            "report_function": hook.function,
+            "report_function": site.function,
         });
         let regs = get_user_regs(tid).unwrap_or(Value::Null);
         let reg = |k: &str| regs.get(k).and_then(Value::as_u64).unwrap_or(0);
+        let resolver = self.resolver().ok();
+        // The user frame: the one whose pc ASan reports, else the first in the program.
         let mut report_pc = None;
-        match hook.report_fn {
+        match site.report_fn {
             ReportFn::Generic => {
                 let (pc, addr, size) = (reg("rdi"), reg("rcx"), reg("r9"));
                 report_pc = Some(pc);
@@ -294,8 +398,20 @@ impl DebugSession {
                     "read"
                 }
                 .into();
-                out["pc"] = format!("0x{pc:x}").into();
                 out["type"] = asan_bug_type(tid, addr, size).into();
+                out["report_text_pending"] = true.into();
+            }
+            ReportFn::DoubleFree | ReportFn::FreeNotMalloced => {
+                let addr = reg("rdi");
+                out["type"] = if site.report_fn == ReportFn::DoubleFree {
+                    "double-free"
+                } else {
+                    "bad-free"
+                }
+                .into();
+                out["addr"] = addr.into();
+                out["addr_hex"] = format!("0x{addr:x}").into();
+                out["access"] = "free".into();
                 out["report_text_pending"] = true.into();
             }
             ReportFn::Die => {
@@ -315,15 +431,22 @@ impl DebugSession {
                 out["report_text_pending"] = false.into();
             }
         }
-        if let Some(pc) = report_pc {
-            if let Ok(resolver) = self.resolver() {
-                // The report pc is a return address: its call is at pc - 1, as ASan
-                // symbolizes it.
-                out["pc_location"] = resolver.label(pc.saturating_sub(1)).into();
-                if let Some(frame) = self.frame_of_pc(&resolver, &regs, pc) {
-                    out["frame"] = frame.into();
-                }
+        if let Some(resolver) = resolver {
+            let frame = match report_pc {
+                Some(want) => self.find_frame(&resolver, &regs, |pc| pc == want),
+                None => self.find_frame(&resolver, &regs, |pc| !in_asan_runtime(&resolver, pc)),
+            };
+            if let Some((depth, pc)) = frame {
+                out["frame"] = depth.into();
+                report_pc = Some(pc);
             }
+            if let Some(pc) = report_pc {
+                out["pc"] = format!("0x{pc:x}").into();
+                // A return address: its call is at pc - 1, as ASan symbolizes it.
+                out["pc_location"] = resolver.label(pc.saturating_sub(1)).into();
+            }
+        } else if let Some(pc) = report_pc {
+            out["pc"] = format!("0x{pc:x}").into();
         }
         out["note"] = "the process is alive at the bad access, before ASan prints its report; \
                        frame is the user frame for frame_locals; continue prints the report \
@@ -333,22 +456,22 @@ impl DebugSession {
         reason.sanitizer = Some(out);
     }
 
-    /// The frame number of the first frame of the thread with registers `regs` whose
-    /// pc is `pc`, unwound as `backtrace` does, at most 32 frames deep.
-    fn frame_of_pc(
+    /// The first frame (number and pc) of the thread with registers `regs` whose pc
+    /// matches `want`, frame 0 excluded, unwound as `backtrace` does, at most 32 deep.
+    fn find_frame(
         &mut self,
         resolver: &crate::symbols::Resolver,
         regs: &Value,
-        want: u64,
-    ) -> Option<usize> {
+        want: impl Fn(u64) -> bool,
+    ) -> Option<(usize, u64)> {
         let via = self.mem_pid().ok()?;
         let shadow = self.breakpoint_shadow();
         let read_u64 = |addr: u64| read_u64_unpatched(via, &shadow, addr);
         let reg = |k: &str| regs.get(k).and_then(Value::as_u64).unwrap_or(0);
         let (mut pc, mut sp, mut bp) = (reg("rip"), reg("rsp"), reg("rbp"));
         for depth in 0..32 {
-            if pc == want {
-                return Some(depth);
+            if depth > 0 && want(pc) {
+                return Some((depth, pc));
             }
             let (ra, new_sp, new_bp, _) =
                 unwind_step(resolver, &read_u64, depth, pc, sp, bp).ok()?;
@@ -444,9 +567,18 @@ fn hex_after<'a>(line: &'a str, key: &str) -> Option<&'a str> {
 
 /// `(type, addr_hex?, pc_hex?)` of a `...ERROR: AddressSanitizer: <type> on address
 /// <addr> at pc <pc> ...` line.
+/// `attempting double-free on <addr>` is `double-free`, `attempting free on address
+/// which was not malloc()-ed: <addr>` is `bad-free`, as in ASan's summary line.
 fn error_line(line: &str) -> Option<(&str, Option<&str>, Option<&str>)> {
     let at = line.find("ERROR: AddressSanitizer: ")? + "ERROR: AddressSanitizer: ".len();
-    let kind = line[at..].split_whitespace().next()?;
+    let rest = &line[at..];
+    if rest.starts_with("attempting double-free") {
+        return Some(("double-free", hex_after(line, "double-free on "), None));
+    }
+    if rest.starts_with("attempting free on address which was not malloc()-ed") {
+        return Some(("bad-free", hex_after(line, "malloc()-ed: "), None));
+    }
+    let kind = rest.split_whitespace().next()?;
     Some((
         kind,
         hex_after(line, "address "),
@@ -495,7 +627,9 @@ pub(super) fn parse_asan_report(text: &str) -> Option<Value> {
     if let Some(p) = pc {
         out["pc"] = p.into();
     }
-    let mut section: Option<&'static str> = None;
+    // A free report's first stack is the bad `free` call's.
+    let mut section: Option<&'static str> =
+        matches!(kind, "double-free" | "bad-free").then_some("access_stack");
     let mut stacks: BTreeMap<&'static str, Vec<Value>> = BTreeMap::new();
     for line in lines {
         if let Some((access, size, addr)) = access_line(line) {
@@ -579,6 +713,23 @@ Shadow bytes around the buggy address:\n";
         assert!(text.starts_with("==42==ERROR"), "{text}");
         assert!(text.ends_with("in main"), "{text}");
         assert!(parse_asan_report("no report here").is_none());
+    }
+
+    #[test]
+    fn free_reports_name_their_type_and_address() {
+        let df = "==7==ERROR: AddressSanitizer: attempting double-free on 0x602000000010 in thread T0:\n\
+    #0 0x7ffff7cb4537 in __interceptor_free asan_malloc_linux.cpp:52\n\
+    #1 0x401186 in main /p/df.c:6\n\
+\n\
+SUMMARY: AddressSanitizer: double-free asan_malloc_linux.cpp:52 in __interceptor_free\n";
+        let r = parse_asan_report(df).unwrap();
+        assert_eq!(r["type"], "double-free", "{r}");
+        assert_eq!(r["addr_hex"], "0x602000000010", "{r}");
+        assert_eq!(r["access_stack"][1]["location"], "main /p/df.c:6", "{r}");
+        let bf = "==7==ERROR: AddressSanitizer: attempting free on address which was not malloc()-ed: 0x7fffffffe3a0 in thread T0\n";
+        let r = parse_asan_report(bf).unwrap();
+        assert_eq!(r["type"], "bad-free", "{r}");
+        assert_eq!(r["addr_hex"], "0x7fffffffe3a0", "{r}");
     }
 
     #[test]

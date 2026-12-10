@@ -50,7 +50,7 @@ use nix::sys::wait::WaitPidFlag;
 use nix::unistd::Pid;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::fs;
 use std::io::{IoSlice, IoSliceMut};
 use std::os::unix::process::CommandExt;
@@ -59,6 +59,7 @@ use std::process::{Command, Stdio};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+pub use memory_profile::MemoryProfile;
 mod attach;
 mod attach_stop;
 mod blocked;
@@ -74,6 +75,7 @@ mod launch;
 mod leftover;
 mod maps_query;
 mod mem_regs;
+mod memory_profile;
 mod proc_events;
 mod resume;
 mod runtime_info;
@@ -84,6 +86,7 @@ mod step_off;
 mod stop_report;
 mod symbols_view;
 mod tasks;
+mod thread_scope;
 mod threads_info;
 mod type_layout;
 mod unwind;
@@ -330,7 +333,7 @@ struct TargetSlot {
     output: Option<Arc<OutputCapture>>,
     /// Environment variables `launch` set or changed (sanitizer defaults, #473).
     env_defaults: BTreeMap<String, String>,
-    /// The armed ASan report stop (#499), its int3 under `SANITIZER_BP_ID`.
+    /// The armed ASan report stop (#499), its int3s under the internal ids (`is_sanitizer_bp`).
     sanitizer: Option<SanitizerHook>,
     stop_at_exit: StopAtExit,
     /// Exit status, tid and pc recorded at the `exiting` stop (#490), kept on the IR
@@ -341,6 +344,8 @@ struct TargetSlot {
     process_exit_claimed: bool,
     /// `ADDR_NO_RANDOMIZE` in the target's persona at launch/attach (#496).
     aslr_disabled: Option<bool>,
+    /// The `memory_profile` the target was launched under, as echoed (#506).
+    memory_profile: Option<Value>,
     /// `force_return` calls on this target (#481), kept on the IR process node as evidence
     /// (the last `MAX_PROCESS_EVENTS`).
     forced_returns: Vec<Value>,
@@ -810,7 +815,7 @@ impl DebugSession {
                     "binary": t.binary,
                     "args": t.args,
                     "active": Some(t.pid.as_raw()) == self.active_pid,
-                    "breakpoints": t.breakpoints.keys().filter(|&&id| id != SANITIZER_BP_ID).count(),
+                    "breakpoints": t.breakpoints.keys().filter(|&&id| !is_sanitizer_bp(id)).count(),
                 })
             })
             .collect();

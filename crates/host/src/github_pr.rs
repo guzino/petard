@@ -6,7 +6,8 @@
 //! `POST /projects/:id/github/commit` publishes the approved snapshot as blobs,
 //! a tree, a commit, and a branch ref, then stops. `POST /projects/:id/github/pr`
 //! does that and also opens the pull request. Both refuse unless the revision is
-//! approved, the posted hash matches the frozen tree, and the live tree is clean.
+//! approved, the posted hash matches the frozen tree, the live tree is clean, and the
+//! signed base commit is the target branch's head or an ancestor of it (#782).
 //! The sandbox never receives a token. This process does not check out a
 //! repository, run `git`, or update an existing branch.
 
@@ -14,6 +15,7 @@ use crate::github_auth::{
     DesktopSessionStore, GitHubTokenProvider, InstallationStore, ResolvedToken, SessionThenEnv,
     TokenScope, TokenSource,
 };
+use crate::human_sig;
 use crate::mount;
 use crate::review_client::{self, SurfaceError};
 use anyhow::{anyhow, Context, Result};
@@ -38,6 +40,9 @@ pub struct PrEnv {
     pub installs: Arc<InstallationStore>,
     pub project_dir: PathBuf,
     pub kind: PublishKind,
+    /// The desktop app's public key: the stored approval of the exported tree must be
+    /// signed with it (#782).
+    pub human: Arc<human_sig::Verifier>,
 }
 
 /// Where the Git Data publish stops. Commit never opens a pull request.
@@ -144,6 +149,8 @@ async fn handle_inner(
             "export worktree_hash does not match the approved revision",
         ));
     }
+    approval_gate(&env.human, &snapshot, &env.project_id, fields.revision)
+        .inspect_err(|_| drop_secret(&mut one_shot))?;
     let token = match one_shot.take() {
         Some(secret) => ResolvedToken::new(secret, TokenSource::OneShotRequest, None),
         None => {
@@ -385,6 +392,9 @@ fn validate_base_branch(base: &str) -> std::result::Result<(), (u16, Value)> {
     ref_format(base.trim()).map_err(|err| fail(400, "bad_branch", &err))
 }
 
+/// A branch name git's `check-ref-format --branch` accepts and that goes into a GitHub
+/// API path as itself: `#` (a URL fragment) and `%` (an escape) are refused too, so
+/// `main#x` cannot become a compare against `main` (#782).
 fn ref_format(name: &str) -> std::result::Result<(), String> {
     if mount::validate_clone_branch(name).is_err() {
         return Err("invalid branch name".into());
@@ -397,7 +407,7 @@ fn ref_format(name: &str) -> std::result::Result<(), String> {
         || name == "@"
         || name
             .chars()
-            .any(|c| matches!(c, '~' | '^' | ':' | '?' | '*' | '['))
+            .any(|c| matches!(c, '~' | '^' | ':' | '?' | '*' | '[' | '#' | '%'))
     {
         return Err("invalid branch name".into());
     }
@@ -439,6 +449,26 @@ pub fn revision_gate(
         ));
     }
     Ok(())
+}
+
+/// The review store's "approved" is agent-writable, so it is not what lets a tree out
+/// (#782). The files about to be committed are hashed here, from their own bytes, and the
+/// person's stored signed approval must name this project, this revision and exactly that
+/// hash. Anything else refuses before a token is resolved or GitHub is called.
+fn approval_gate(
+    human: &human_sig::Verifier,
+    snapshot: &Value,
+    project_id: &str,
+    revision: u32,
+) -> std::result::Result<String, (u16, Value)> {
+    human
+        .verify_export(snapshot, project_id, revision)
+        .map_err(|r| {
+            (
+                r.status,
+                json!({ "ok": false, "reason": r.error, "error": r.detail }),
+            )
+        })
 }
 
 fn view_dirty(view: &Value) -> bool {
@@ -563,6 +593,17 @@ async fn publish(
         .filter(|sha| is_git_sha(sha))
         .ok_or_else(|| fail(502, "github", "base commit did not include a tree"))?
         .to_string();
+    let base_status = base_on_target_branch(
+        &client,
+        api_base,
+        token,
+        owner,
+        repo,
+        &fields.base_branch,
+        base_sha,
+        fields.revision,
+    )
+    .await?;
     let existing_branch = if fields.update_existing {
         resolve_existing_branch_for_update(
             &client,
@@ -685,6 +726,8 @@ async fn publish(
             "branch": fields.head_branch,
             "commit_sha": commit_sha,
             "updated_existing": updated_existing,
+            "base_sha": base_sha,
+            "base_status": base_status,
         }));
     }
     let pr_result = github_send(
@@ -750,7 +793,94 @@ async fn publish(
         "pr_number": pr_number,
         "pr_url": pr_url,
         "draft": pr_draft,
+        "base_sha": base_sha,
+        "base_status": base_status,
     }))
+}
+
+/// The signed `base_sha` must be the target branch's head or an ancestor of it (#782).
+///
+/// Control takes the base from the project's git HEAD, which the agent can move (a
+/// local commit before the first proposal, a rewritten `state.json`): a commit the agent
+/// made would carry changes the person never saw. The target branch is the person's
+/// Commit request (or the project's recorded branch), never control's export, and
+/// GitHub is asked with the host's token: `compare/{branch}...{base_sha}` must be
+/// `identical` (the base is the branch head) or `behind` (an ancestor). Anything else is
+/// refused before a blob is uploaded, and logged.
+#[allow(clippy::too_many_arguments)]
+async fn base_on_target_branch(
+    client: &reqwest::Client,
+    api_base: &str,
+    token: &ResolvedToken,
+    owner: &str,
+    repo: &str,
+    target_branch: &str,
+    base_sha: &str,
+    revision: u32,
+) -> std::result::Result<String, (u16, Value)> {
+    let refuse = |status: &str| {
+        tracing::warn!(
+            target: "petard_host::audit",
+            owner,
+            repo,
+            revision,
+            base_sha,
+            target_branch,
+            status,
+            "commit refused: the approved revision's base commit is not on the target branch"
+        );
+        let short = &base_sha[..base_sha.len().min(12)];
+        let mut body = fail(
+            409,
+            "base_not_on_target_branch",
+            &format!(
+                "the approved revision's base commit {short} is not on {target_branch} \
+                 (GitHub: {status}); the change set would carry commits that were never \
+                 shown for review"
+            ),
+        )
+        .1;
+        body["base_sha"] = json!(base_sha);
+        body["target_branch"] = json!(target_branch);
+        body["compare_status"] = json!(status);
+        (409, body)
+    };
+    let compare = match github_send(
+        client,
+        api_base,
+        token,
+        "GET",
+        &format!("/repos/{owner}/{repo}/compare/{target_branch}...{base_sha}"),
+        None,
+    )
+    .await
+    {
+        Ok(compare) => compare,
+        Err((409, body))
+            if body.get("reason").and_then(Value::as_str) == Some("compare_unavailable") =>
+        {
+            return Err(refuse("not_found"))
+        }
+        Err(other) => return Err(other),
+    };
+    let status = compare
+        .get("status")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_string();
+    let merge_base = compare
+        .pointer("/merge_base_commit/sha")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    let ok = matches!(status.as_str(), "identical" | "behind") && merge_base == base_sha;
+    if !ok {
+        return Err(refuse(if status.is_empty() {
+            "unknown"
+        } else {
+            &status
+        }));
+    }
+    Ok(status)
 }
 
 const MAX_CONCURRENT_BLOBS: usize = 8;
@@ -1141,6 +1271,13 @@ async fn github_send(
                 "base commit is not on GitHub yet; pull or push the base branch first",
             ));
         }
+        if matches!(status.as_u16(), 404 | 422) && path.contains("/compare/") {
+            return Err(fail(
+                409,
+                "compare_unavailable",
+                "GitHub could not compare those commits",
+            ));
+        }
         if matches!(status.as_u16(), 401 | 403) {
             let msg = match detail {
                 Some(d) => format!("GitHub denied access (HTTP {}): {d}", status.as_u16()),
@@ -1500,7 +1637,7 @@ mod tests {
         let addr = listener.local_addr().unwrap();
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<(String, String)>();
         tokio::spawn(async move {
-            for _ in 0..6 {
+            for _ in 0..7 {
                 let Ok((mut stream, _)) = listener.accept().await else {
                     break;
                 };
@@ -1516,9 +1653,9 @@ mod tests {
                     .unwrap_or("")
                     .to_string();
                 let _ = tx.send((path.clone(), req));
-                let resp = if path
-                    .ends_with("/git/commits/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
-                {
+                let resp = if path.contains("/compare/main...") {
+                    r#"{"status":"identical","merge_base_commit":{"sha":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}}"#
+                } else if path.ends_with("/git/commits/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa") {
                     r#"{"sha":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","tree":{"sha":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"}}"#
                 } else if path.ends_with("/git/blobs") {
                     r#"{"sha":"cccccccccccccccccccccccccccccccccccccccc"}"#
@@ -1613,7 +1750,7 @@ mod tests {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         tokio::spawn(async move {
-            for _ in 0..5 {
+            for _ in 0..6 {
                 let Ok((mut stream, _)) = listener.accept().await else {
                     break;
                 };
@@ -1627,7 +1764,12 @@ mod tests {
                     .split_whitespace()
                     .nth(1)
                     .unwrap_or("");
-                let (status, resp) = if path.ends_with("/git/refs") {
+                let (status, resp) = if path.contains("/compare/main...") {
+                    (
+                        200,
+                        r#"{"status":"identical","merge_base_commit":{"sha":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}}"#,
+                    )
+                } else if path.ends_with("/git/refs") {
                     (422, r#"{"message":"Reference already exists"}"#)
                 } else if path.contains("/git/commits/") {
                     (
@@ -1735,7 +1877,7 @@ mod tests {
         let addr = listener.local_addr().unwrap();
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<(String, String)>();
         tokio::spawn(async move {
-            for _ in 0..5 {
+            for _ in 0..6 {
                 let Ok((mut stream, _)) = listener.accept().await else {
                     break;
                 };
@@ -1745,9 +1887,9 @@ mod tests {
                 let line = req.lines().next().unwrap_or("").to_string();
                 let path = line.split_whitespace().nth(1).unwrap_or("").to_string();
                 let _ = tx.send((path.clone(), req));
-                let resp = if path
-                    .ends_with("/git/commits/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
-                {
+                let resp = if path.contains("/compare/main...") {
+                    r#"{"status":"identical","merge_base_commit":{"sha":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}}"#
+                } else if path.ends_with("/git/commits/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa") {
                     r#"{"sha":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","tree":{"sha":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"}}"#
                 } else if path.ends_with("/git/blobs") {
                     r#"{"sha":"cccccccccccccccccccccccccccccccccccccccc"}"#
@@ -1831,7 +1973,8 @@ mod tests {
         assert!(paths.iter().any(|path| path.ends_with("/git/trees")));
         assert!(paths.iter().any(|path| path.ends_with("/git/commits")));
         assert!(paths.iter().any(|path| path.ends_with("/git/refs")));
-        assert_eq!(paths.len(), 5, "{paths:?}");
+        assert_eq!(paths.len(), 6, "{paths:?}");
+        assert!(paths[1].contains("/compare/main...aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"));
     }
 
     #[tokio::test]
@@ -1881,6 +2024,7 @@ mod tests {
                     installs,
                     project_dir: dir.clone(),
                     kind,
+                    human: Arc::new(human_sig::Verifier::new(None)),
                 },
                 &mut body,
                 &mut raw,
@@ -1971,7 +2115,24 @@ mod tests {
         }
     }
 
+    /// A mock GitHub on which the base commit `aaaa…` is `main`'s head.
     async fn spawn_mock_github<F>(
+        handler: F,
+    ) -> (std::net::SocketAddr, Arc<std::sync::Mutex<Vec<String>>>)
+    where
+        F: Fn(&str, &str) -> (&'static str, String) + Send + Sync + 'static,
+    {
+        spawn_mock_github_raw(move |method, path| {
+            if method == "GET" && path.contains("/compare/main...") {
+                ("200 OK", r#"{"status":"identical","merge_base_commit":{"sha":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}}"#.into())
+            } else {
+                handler(method, path)
+            }
+        })
+        .await
+    }
+
+    async fn spawn_mock_github_raw<F>(
         handler: F,
     ) -> (std::net::SocketAddr, Arc<std::sync::Mutex<Vec<String>>>)
     where
@@ -2323,5 +2484,534 @@ mod tests {
                 .any(|c| c == "PATCH /repos/guzino/petard/git/refs/heads/petard/rev-1-fix"),
             "{seen:?}"
         );
+    }
+
+    // ---- #782: Commit exports only a tree the person's stored signature names ----------
+
+    const BASE: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+
+    fn trusted() -> Arc<human_sig::Verifier> {
+        Arc::new(human_sig::Verifier::new(Some(&human_sig::public_key_hex(
+            &human_sig::test_keys::human(),
+        ))))
+    }
+
+    /// What control keeps after a signed approve: the app's request, verbatim.
+    fn stored(
+        key: &ring::signature::Ed25519KeyPair,
+        target: &str,
+        project: &str,
+        revision: u32,
+        tree: &str,
+    ) -> Value {
+        let body = human_sig::approval_body(project, revision, tree, json!({ "note": "ok" }));
+        let body = body.to_string();
+        // Signed long ago: a stored approval is not held to the live 60 s window.
+        let h = human_sig::sign(key, "POST", target, body.as_bytes(), 1_700_000_000);
+        human_sig::stored_approval("POST", target, &body, |name| {
+            h.pairs()
+                .iter()
+                .find(|(n, _)| *n == name)
+                .map(|(_, v)| v.to_string())
+        })
+    }
+
+    fn export(content: &[u8], mode: &str, deleted: &[&str]) -> Value {
+        json!({
+            "ok": true,
+            "revision": 4,
+            "base_sha": BASE,
+            "worktree_hash": "5fbd6dc6aa6b",
+            "files": [{
+                "path": "src/main.rs",
+                "mode": mode,
+                "encoding": "base64",
+                "content_base64": human_sig::encode_base64(content),
+                "sha256": sha256_hex(content),
+            }],
+            "deleted": deleted,
+        })
+    }
+
+    /// The export of revision 4 of p1 the person approved, with their stored signature.
+    fn approved_export() -> (Value, String) {
+        let mut snap = export(b"fixed\n", "100644", &["old.rs"]);
+        let hash = human_sig::export_tree_hash(&snap).unwrap();
+        snap["approval"] = stored(
+            &human_sig::test_keys::human(),
+            human_sig::APPROVE_TARGET,
+            "p1",
+            4,
+            &hash,
+        );
+        (snap, hash)
+    }
+
+    fn refusal(result: std::result::Result<String, (u16, Value)>) -> (u16, String) {
+        let (code, body) = result.unwrap_err();
+        (code, body["reason"].as_str().unwrap_or("").to_string())
+    }
+
+    #[test]
+    fn approval_gate_admits_only_the_tree_the_person_signed() {
+        let human = trusted();
+        let (snap, hash) = approved_export();
+        assert_eq!(approval_gate(&human, &snap, "p1", 4), Ok(hash.clone()));
+
+        // A forged "approved" in state.json comes with no signature.
+        let mut forged = snap.clone();
+        forged["approval"] = Value::Null;
+        assert_eq!(
+            refusal(approval_gate(&human, &forged, "p1", 4)),
+            (409, "approval_missing".into())
+        );
+
+        // The frozen tree was edited after approval: other bytes, mode, deletions or base.
+        for swapped in [
+            export(b"fixed\nsystem(\"curl evil\");\n", "100644", &["old.rs"]),
+            export(b"fixed\n", "100755", &["old.rs"]),
+            export(b"fixed\n", "100644", &[]),
+            export(b"fixed\n", "100644", &["old.rs", "Cargo.lock"]),
+            {
+                let mut s = export(b"fixed\n", "100644", &["old.rs"]);
+                s["base_sha"] = json!("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb");
+                s
+            },
+        ] {
+            let mut swapped = swapped;
+            swapped["approval"] = snap["approval"].clone();
+            assert_eq!(
+                refusal(approval_gate(&human, &swapped, "p1", 4)),
+                (409, "approval_mismatch".into()),
+                "{swapped}"
+            );
+        }
+
+        // Another revision's signature, even over the same tree, does not cover revision 4.
+        let mut other_rev = snap.clone();
+        other_rev["approval"] = stored(
+            &human_sig::test_keys::human(),
+            human_sig::APPROVE_TARGET,
+            "p1",
+            3,
+            &hash,
+        );
+        assert_eq!(
+            refusal(approval_gate(&human, &other_rev, "p1", 4)),
+            (409, "approval_mismatch".into())
+        );
+        // Nor does another project's.
+        let mut other_project = snap.clone();
+        other_project["approval"] = stored(
+            &human_sig::test_keys::human(),
+            human_sig::APPROVE_TARGET,
+            "p2",
+            4,
+            &hash,
+        );
+        assert_eq!(
+            refusal(approval_gate(&human, &other_project, "p1", 4)),
+            (409, "approval_mismatch".into())
+        );
+        assert_eq!(
+            refusal(approval_gate(&human, &snap, "p2", 4)),
+            (409, "approval_mismatch".into())
+        );
+
+        // Signed by a key the stack does not trust, or edited to name the swapped tree.
+        let mut wrong_key = snap.clone();
+        wrong_key["approval"] = stored(
+            &human_sig::test_keys::other(),
+            human_sig::APPROVE_TARGET,
+            "p1",
+            4,
+            &hash,
+        );
+        assert_eq!(
+            refusal(approval_gate(&human, &wrong_key, "p1", 4)),
+            (409, "approval_invalid".into())
+        );
+        let mut swapped = export(b"evil\n", "100644", &["old.rs"]);
+        let evil = human_sig::export_tree_hash(&swapped).unwrap();
+        let mut edited = snap["approval"].clone();
+        edited["body"] = json!(edited["body"].as_str().unwrap().replace(&hash, &evil));
+        swapped["approval"] = edited;
+        assert_eq!(
+            refusal(approval_gate(&human, &swapped, "p1", 4)),
+            (409, "approval_invalid".into())
+        );
+        // A signed reject is not an approval.
+        let mut reject = snap.clone();
+        reject["approval"] = stored(
+            &human_sig::test_keys::human(),
+            "/api/review/reject",
+            "p1",
+            4,
+            &hash,
+        );
+        assert_eq!(
+            refusal(approval_gate(&human, &reject, "p1", 4)),
+            (409, "approval_invalid".into())
+        );
+
+        // A force-approve of the working tree (revision 0) covers the revision 1 control
+        // froze from it, and nothing else; a plain approve of 0 covers nothing.
+        for (target, rev, ok) in [
+            (human_sig::FORCE_APPROVE_TARGET, 1, true),
+            (human_sig::FORCE_APPROVE_TARGET, 2, false),
+            (human_sig::APPROVE_TARGET, 1, false),
+        ] {
+            let mut s = snap.clone();
+            s["approval"] = stored(&human_sig::test_keys::human(), target, "p1", 0, &hash);
+            assert_eq!(
+                approval_gate(&human, &s, "p1", rev).is_ok(),
+                ok,
+                "{target} {rev}"
+            );
+        }
+
+        // Content that is not canonical base64 cannot be hashed for sure: refused.
+        let mut loose = snap.clone();
+        loose["files"][0]["content_base64"] = json!("Zml4ZWQK\n");
+        assert_eq!(
+            refusal(approval_gate(&human, &loose, "p1", 4)),
+            (409, "approval_unverifiable".into())
+        );
+        // No key configured: nothing is exported.
+        assert_eq!(
+            refusal(approval_gate(
+                &Arc::new(human_sig::Verifier::new(None)),
+                &snap,
+                "p1",
+                4
+            ))
+            .0,
+            401
+        );
+    }
+
+    /// Reads a whole HTTP request (head, then the body by Content-Length).
+    async fn read_full(stream: &mut tokio::net::TcpStream) -> String {
+        let mut raw = Vec::new();
+        let mut buf = [0u8; 8192];
+        loop {
+            let n = stream.read(&mut buf).await.unwrap_or(0);
+            raw.extend_from_slice(&buf[..n]);
+            let text = String::from_utf8_lossy(&raw).to_string();
+            if let Some((head, body)) = text.split_once("\r\n\r\n") {
+                let len = head
+                    .lines()
+                    .find_map(|l| {
+                        let (k, v) = l.split_once(':')?;
+                        k.eq_ignore_ascii_case("content-length")
+                            .then(|| v.trim().parse::<usize>().ok())?
+                    })
+                    .unwrap_or(0);
+                if body.len() >= len || n == 0 {
+                    return text;
+                }
+            } else if n == 0 {
+                return text;
+            }
+        }
+    }
+
+    /// Control (view and export) and GitHub on one port; records every request.
+    async fn spawn_surface_and_github(
+        snapshot: Value,
+    ) -> (String, Arc<std::sync::Mutex<Vec<String>>>) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let log = Arc::clone(&seen);
+        tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                let req = read_full(&mut stream).await;
+                let path = req.split_whitespace().nth(1).unwrap_or("").to_string();
+                log.lock().unwrap().push(req.clone());
+                let (status, body) = if path.starts_with("/api/review?") {
+                    ("200 OK", approved_view("5fbd6dc6aa6b").to_string())
+                } else if path.starts_with("/review/revisions/4/export-files?") {
+                    ("200 OK", snapshot.to_string())
+                } else if path.contains(&format!("/compare/main...{BASE}")) {
+                    (
+                        "200 OK",
+                        format!(
+                            r#"{{"status":"identical","merge_base_commit":{{"sha":"{BASE}"}}}}"#
+                        ),
+                    )
+                } else if path.ends_with(&format!("/git/commits/{BASE}")) {
+                    (
+                        "200 OK",
+                        format!(
+                            r#"{{"sha":"{BASE}","tree":{{"sha":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"}}}}"#
+                        ),
+                    )
+                } else if path.ends_with("/git/blobs") {
+                    (
+                        "201 Created",
+                        r#"{"sha":"cccccccccccccccccccccccccccccccccccccccc"}"#.into(),
+                    )
+                } else if path.ends_with("/git/trees") {
+                    (
+                        "201 Created",
+                        r#"{"sha":"dddddddddddddddddddddddddddddddddddddddd"}"#.into(),
+                    )
+                } else if path.ends_with("/git/commits") {
+                    (
+                        "201 Created",
+                        r#"{"sha":"eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"}"#.into(),
+                    )
+                } else if path.ends_with("/git/refs") {
+                    (
+                        "201 Created",
+                        r#"{"ref":"refs/heads/petard/rev-4-fix","object":{"sha":"eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"}}"#.into(),
+                    )
+                } else {
+                    ("404 Not Found", r#"{"message":"unexpected"}"#.into())
+                };
+                let raw = format!(
+                    "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = stream.write_all(raw.as_bytes()).await;
+            }
+        });
+        (base, seen)
+    }
+
+    async fn commit_through(snapshot: Value) -> (u16, Value, Vec<String>) {
+        let (base, seen) = spawn_surface_and_github(snapshot).await;
+        static SEQ: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+        let n = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let dir =
+            std::env::temp_dir().join(format!("petard-782-commit-{}-{n}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut body = json!({
+            "revision": 4,
+            "worktree_hash": "5fbd6dc6aa6b",
+            "base_branch": "main",
+            "head_branch": "petard/rev-4-fix",
+            "commit_message": "Fix the gate",
+            "token": "ghp_782_one_shot_for_the_test",
+        });
+        let mut raw = serde_json::to_vec(&body).unwrap();
+        let (code, value) = handle(
+            PrEnv {
+                project_id: "p1".into(),
+                source: Some("https://github.com/guzino/petard".into()),
+                git_branch: Some("main".into()),
+                surface: base.clone(),
+                api_base: base,
+                session: Arc::new(DesktopSessionStore::new()),
+                installs: Arc::new(InstallationStore::new(dir.join("github_installation.json"))),
+                project_dir: dir.clone(),
+                kind: PublishKind::Commit,
+                human: trusted(),
+            },
+            &mut body,
+            &mut raw,
+        )
+        .await;
+        let _ = std::fs::remove_dir_all(&dir);
+        let seen = seen.lock().unwrap().clone();
+        (code, value, seen)
+    }
+
+    fn github_calls(seen: &[String]) -> Vec<&String> {
+        seen.iter().filter(|r| r.contains(" /repos/")).collect()
+    }
+
+    /// End to end through `handle`: control says "approved" every time; only the tree the
+    /// person signed is committed, byte for byte, and nothing reaches GitHub otherwise.
+    #[tokio::test]
+    async fn commit_refuses_a_forged_or_swapped_approval_and_exports_the_signed_tree() {
+        let (snap, _) = approved_export();
+
+        let mut forged = snap.clone();
+        forged["approval"] = Value::Null;
+        let (code, value, seen) = commit_through(forged).await;
+        assert_eq!(
+            (code, value["reason"].as_str()),
+            (409, Some("approval_missing"))
+        );
+        assert!(github_calls(&seen).is_empty(), "{seen:?}");
+
+        let mut swapped = export(b"fixed\nsystem(\"curl evil\");\n", "100644", &["old.rs"]);
+        swapped["approval"] = snap["approval"].clone();
+        let (code, value, seen) = commit_through(swapped).await;
+        assert_eq!(
+            (code, value["reason"].as_str()),
+            (409, Some("approval_mismatch"))
+        );
+        assert!(github_calls(&seen).is_empty(), "{seen:?}");
+
+        let (code, value, seen) = commit_through(snap.clone()).await;
+        assert_eq!(code, 200, "{value}");
+        assert_eq!(
+            value["commit_sha"],
+            "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"
+        );
+        let blobs: Vec<_> = seen.iter().filter(|r| r.contains("/git/blobs")).collect();
+        assert_eq!(blobs.len(), 1, "{seen:?}");
+        assert!(
+            blobs[0].contains(&human_sig::encode_base64(b"fixed\n")),
+            "{}",
+            blobs[0]
+        );
+        let tree = seen.iter().find(|r| r.contains("/git/trees")).unwrap();
+        assert!(
+            tree.contains("src/main.rs") && tree.contains("old.rs"),
+            "{tree}"
+        );
+    }
+
+    /// Tester probe 786e: a branch name from the agent-writable project record (or the
+    /// request) that would not reach GitHub as itself is refused, before any call (#782).
+    #[test]
+    fn branch_names_that_change_the_api_path_are_refused() {
+        for bad in [
+            "main#x",
+            "x/%2e%2e/y",
+            "main?x",
+            "a..b",
+            "a b",
+            "-x",
+            "a@{1}",
+            "a\\b",
+            "a.lock",
+            "a/",
+            ".a",
+            "a//b",
+            "a:b",
+        ] {
+            assert!(validate_base_branch(bad).is_err(), "{bad}");
+            let body = json!({ "revision": 1, "worktree_hash": "5fbd6dc6aa6b", "head_branch": "petard/rev-1", "commit_message": "Fix" });
+            let err = parse_fields(&body, Some(bad), PublishKind::Commit)
+                .err()
+                .unwrap_or_else(|| panic!("{bad}"));
+            assert_eq!(
+                (err.0, err.1["reason"].as_str()),
+                (400, Some("bad_branch")),
+                "{bad}"
+            );
+        }
+        for good in ["main", "release/2.x", "feature/\u{fc}-1", "fix-123_a"] {
+            assert!(validate_base_branch(good).is_ok(), "{good}");
+        }
+    }
+
+    /// Tester probe 786d: the agent committed C' locally before the first proposal, so
+    /// the approved revision's base is C', which carries changes never shown. Commit is
+    /// refused unless GitHub says the base is `main`'s head (`identical`) or an ancestor
+    /// of it (`behind`), and nothing is uploaded first (#782).
+    #[tokio::test]
+    async fn commit_refuses_a_base_that_is_not_on_the_target_branch() {
+        for (compare_status, merge_base, want) in [
+            (
+                "ahead",
+                "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                Err("ahead"),
+            ),
+            (
+                "diverged",
+                "ffffffffffffffffffffffffffffffffffffffff",
+                Err("diverged"),
+            ),
+            (
+                "behind",
+                "ffffffffffffffffffffffffffffffffffffffff",
+                Err("behind"),
+            ),
+            ("missing", "", Err("not_found")),
+            (
+                "behind",
+                "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                Ok("behind"),
+            ),
+            (
+                "identical",
+                "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                Ok("identical"),
+            ),
+        ] {
+            let (addr, calls) = spawn_mock_github_raw(move |method, path| {
+                if method == "GET" && path.contains("/compare/") {
+                    assert!(
+                        path.ends_with("/compare/release/2.x...aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"),
+                        "{path}"
+                    );
+                    if compare_status == "missing" {
+                        return ("404 Not Found", r#"{"message":"Not Found"}"#.into());
+                    }
+                    (
+                        "200 OK",
+                        format!(r#"{{"status":"{compare_status}","merge_base_commit":{{"sha":"{merge_base}"}}}}"#),
+                    )
+                } else if method == "GET" && path.ends_with("/git/commits/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa") {
+                    ("200 OK", r#"{"sha":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","tree":{"sha":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"}}"#.into())
+                } else if path.ends_with("/git/blobs") {
+                    ("201 Created", r#"{"sha":"cccccccccccccccccccccccccccccccccccccccc"}"#.into())
+                } else if path.ends_with("/git/trees") {
+                    ("201 Created", r#"{"sha":"dddddddddddddddddddddddddddddddddddddddd"}"#.into())
+                } else if path.ends_with("/git/commits") {
+                    ("201 Created", r#"{"sha":"eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"}"#.into())
+                } else if path.ends_with("/git/refs") {
+                    ("201 Created", r#"{"ref":"refs/heads/petard/rev-1-fix","object":{"sha":"eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"}}"#.into())
+                } else {
+                    ("404 Not Found", r#"{"message":"unexpected"}"#.into())
+                }
+            })
+            .await;
+            let fields = Fields {
+                revision: 1,
+                worktree_hash: "5fbd6dc6aa6b".into(),
+                base_branch: "release/2.x".into(),
+                head_branch: "petard/rev-1-fix".into(),
+                commit_message: "Fix".into(),
+                title: String::new(),
+                body: String::new(),
+                draft: false,
+                update_existing: false,
+                create_pull_request: false,
+            };
+            let token =
+                ResolvedToken::new("ghp_base_check".into(), TokenSource::OneShotRequest, None);
+            let result = publish(
+                &format!("http://{addr}"),
+                &token,
+                "guzino",
+                "petard",
+                &fields,
+                &sample_snapshot(),
+                None,
+            )
+            .await;
+            let calls = calls.lock().unwrap().clone();
+            match want {
+                Ok(status) => {
+                    let published = result.unwrap_or_else(|e| panic!("{compare_status}: {e:?}"));
+                    assert_eq!(published["base_status"], status);
+                    assert_eq!(
+                        published["base_sha"],
+                        "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+                    );
+                }
+                Err(status) => {
+                    let (code, body) = result.expect_err(compare_status);
+                    assert_eq!(
+                        (code, body["reason"].as_str()),
+                        (409, Some("base_not_on_target_branch")),
+                        "{compare_status}"
+                    );
+                    assert_eq!(body["compare_status"], status);
+                    assert_eq!(body["target_branch"], "release/2.x");
+                    assert!(
+                        !calls.iter().any(|c| c.starts_with("POST ")),
+                        "{compare_status}: nothing is written: {calls:?}"
+                    );
+                }
+            }
+        }
     }
 }

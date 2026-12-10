@@ -74,6 +74,58 @@ impl DebugSession {
         }))
     }
 
+    /// The return addresses of frames 1..=n of the thread whose registers are `regs`,
+    /// with the unwinder `backtrace` uses (#458): what `caller()` compares. Fewer when the
+    /// unwind ends first.
+    pub(super) fn caller_pcs(&mut self, regs: &Value, n: usize) -> Result<Vec<u64>> {
+        let via = self.mem_pid()?;
+        let resolver = self.resolver()?;
+        let shadow = self.breakpoint_shadow();
+        let read_u64 = |addr: u64| read_u64_unpatched(via, &shadow, addr);
+        let reg = |k: &str| regs.get(k).and_then(Value::as_u64).unwrap_or(0);
+        let (mut pc, mut sp, mut bp) = (reg("rip"), reg("rsp"), reg("rbp"));
+        let mut out = Vec::with_capacity(n);
+        for depth in 0..n {
+            let Ok((ra, new_sp, new_bp, _)) = unwind_step(&resolver, &read_u64, depth, pc, sp, bp)
+            else {
+                break;
+            };
+            if ra < 0x1000 || new_sp <= sp {
+                break;
+            }
+            out.push(ra);
+            (pc, sp, bp) = (ra, new_sp, new_bp);
+        }
+        Ok(out)
+    }
+
+    /// The thread atoms of a condition or `evaluate` (#458) for thread `tid` (registers
+    /// `regs`): `f` runs with its [`crate::eval::CondCtx`] and a memory reader.
+    pub(super) fn with_cond_ctx<T>(
+        &mut self,
+        tid: Pid,
+        regs: &Value,
+        f: impl FnOnce(
+            &mut crate::eval::CondCtx<'_>,
+            &mut dyn FnMut(u64, usize) -> Result<Vec<u8>>,
+        ) -> T,
+    ) -> T {
+        let pid = self.active_pid().unwrap_or(tid.as_raw());
+        let mut name = || thread_comm(pid, tid.as_raw());
+        let mut callers = |n: usize| self.caller_pcs(regs, n);
+        let mut ctx = crate::eval::CondCtx {
+            tid: tid.as_raw() as u64,
+            thread_name: &mut name,
+            caller_pcs: &mut callers,
+        };
+        let mut read = |a: u64, l: usize| -> Result<Vec<u8>> {
+            let mut buf = vec![0u8; l];
+            read_proc_mem(tid, a, &mut buf)?;
+            Ok(buf)
+        };
+        f(&mut ctx, &mut read)
+    }
+
     /// `frame_locals`: parameters and locals of stack frame `frame` (0 = innermost) by name,
     /// from DWARF, with where each lives and, for scalars, its current value (#309).
     ///
@@ -311,6 +363,13 @@ impl DebugSession {
         }
         Ok(out)
     }
+}
+
+/// Thread `tid`'s name: `/proc/<pid>/task/<tid>/comm` without its newline.
+pub(super) fn thread_comm(pid: i32, tid: i32) -> Result<String> {
+    let comm = fs::read_to_string(format!("/proc/{pid}/task/{tid}/comm"))
+        .map_err(|e| anyhow!("thread {tid}'s name (comm): {e}"))?;
+    Ok(comm.trim_end_matches('\n').to_string())
 }
 
 /// One unwind step from frame `depth` at (pc, sp, bp): the caller's pc, sp and bp (that sp

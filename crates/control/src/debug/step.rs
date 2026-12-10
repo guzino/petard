@@ -302,6 +302,7 @@ impl DebugSession {
         let mut rows = 0u64;
         let verdict = self.auto_resume(reason, &mut rows)?;
         let skipped = matches!(verdict, AutoResume::Skipped);
+        let scoped = matches!(verdict, AutoResume::ScopedOut);
         if !matches!(verdict, AutoResume::Stop) {
             reason.kind = "signal".into();
             reason.breakpoint_id = None;
@@ -314,12 +315,16 @@ impl DebugSession {
                 .and_then(|t| t.siginfo)
                 .map(|si| si.to_json());
         }
-        if rows > 0 || skipped {
-            reason.logged = Some(serde_json::json!({
+        if rows > 0 || skipped || scoped {
+            let mut info = serde_json::json!({
                 "logged_hits": rows,
                 "condition_false_hits": u64::from(skipped),
                 "details": "hit_summary",
-            }));
+            });
+            if scoped {
+                info["scoped_skips"] = serde_json::json!(1);
+            }
+            reason.logged = Some(info);
         }
         Ok(())
     }

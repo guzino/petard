@@ -961,10 +961,11 @@ fn schedule_live_refresh(state: Arc<Mutex<AppState>>, generation: u64) {
 async fn post_approve(body: &[u8], state: &Arc<Mutex<AppState>>, signed: Signed<'_>) -> Routed {
     let req: ApproveReq = parse_body(body)?;
     let revision = req.revision;
+    let approval = stored_approval(signed);
     let (feedback, snapshot) = with_app(state, move |app| {
         let feedback = app
             .review
-            .approve(req.revision, req.note.as_deref())
+            .approve(req.revision, req.note.as_deref(), approval.as_ref())
             .map_err(Reply::error)?;
         let snapshot = req.create_snapshot.then(|| {
             let note = format!("approved rev {}", req.revision);
@@ -998,11 +999,17 @@ async fn post_force_approve(
     signed: Signed<'_>,
 ) -> Routed {
     let req: ForceApproveReq = parse_body(body)?;
+    let approval = stored_approval(signed);
     let feedback = with_app(state, move |app| {
         let ir = app.session.ir.clone();
         let feedback = app
             .review
-            .force_approve(&ir, Some(req.revision), req.note.as_deref())
+            .force_approve(
+                &ir,
+                Some(req.revision),
+                req.note.as_deref(),
+                approval.as_ref(),
+            )
             .map_err(Reply::error)?;
         let decided = feedback["revision"].as_u64().unwrap_or(0) as u32;
         app.events
@@ -1023,6 +1030,25 @@ async fn post_force_approve(
         "feedback": feedback,
         "host_feedback": host_feedback,
     })))
+}
+
+/// The person's verified approve request as the review store keeps it: Commit checks this
+/// signature against the tree it exports (#782). `None` off HTTP (no signature to keep).
+fn stored_approval(signed: Signed<'_>) -> Option<Value> {
+    let (evidence, body) = signed?;
+    let header = |name: &str| {
+        evidence
+            .headers
+            .iter()
+            .find(|(n, _)| *n == name)
+            .map(|(_, v)| v.clone())
+    };
+    Some(crate::human_sig::stored_approval(
+        &evidence.method,
+        &evidence.target,
+        &String::from_utf8_lossy(body),
+        header,
+    ))
 }
 
 async fn post_delete_last_revision(state: &Arc<Mutex<AppState>>) -> Routed {
@@ -1224,23 +1250,29 @@ fn parse_query(query: &str) -> std::collections::BTreeMap<String, String> {
 
 async fn serve_review_file(stream: &mut TcpStream, review: &Path, rel: &str) -> Result<()> {
     let rel = percent_decode(rel);
-    let joined = match safe_join(review, &rel) {
-        Some(p) => p,
-        None => {
-            write_http(stream, 404, "text/plain; charset=utf-8", b"not found").await?;
-            return Ok(());
-        }
-    };
-    match std::fs::read(&joined) {
-        Ok(bytes) => {
+    match (safe_join(review, &rel), review_file_bytes(review, &rel)) {
+        (Some(joined), Some(bytes)) => {
             let ct = content_type(&joined);
             write_http(stream, 200, ct, &bytes).await?;
         }
-        Err(_) => {
+        _ => {
             write_http(stream, 404, "text/plain; charset=utf-8", b"not found").await?;
         }
     }
     Ok(())
+}
+
+/// The bytes of the regular file `rel` under the review store `review`, read with no
+/// symlink followed below it (#782): the agent can write the whole store, and a link
+/// there must not serve a file from elsewhere.
+fn review_file_bytes(review: &Path, rel: &str) -> Option<Vec<u8>> {
+    let joined = safe_join(review, rel)?;
+    let clean = joined
+        .strip_prefix(review)
+        .ok()?
+        .to_str()?
+        .replace('\\', "/");
+    crate::beneath::read(crate::beneath::Base::plain(review), &clean)
 }
 
 fn percent_decode(s: &str) -> String {
@@ -1718,6 +1750,31 @@ mod tests {
     use super::*;
     use crate::debug::InterruptGate;
     use crate::review::test_support::scratch;
+
+    /// Tester probe 786l: the agent can write the whole review store; a symlink planted
+    /// in it (a file, or a directory on the way) is not served (#782).
+    #[test]
+    fn review_files_are_not_served_through_a_symlink() {
+        let base = scratch("surface-782-review-link");
+        let review = base.join("review");
+        let outside = base.join("outside");
+        std::fs::create_dir_all(review.join("projects/p1/revs/rev-1")).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::write(outside.join("secret.txt"), "OUTSIDE_SECRET_TEXT").unwrap();
+        std::fs::write(review.join("ir.json"), "{}").unwrap();
+        assert_eq!(
+            review_file_bytes(&review, "ir.json").as_deref(),
+            Some(&b"{}"[..])
+        );
+        std::os::unix::fs::symlink(outside.join("secret.txt"), review.join("DIFF.ir.patch"))
+            .unwrap();
+        std::os::unix::fs::symlink(&outside, review.join("projects/p1/revs/rev-1/tree")).unwrap();
+        assert_eq!(review_file_bytes(&review, "DIFF.ir.patch"), None);
+        assert_eq!(
+            review_file_bytes(&review, "projects/p1/revs/rev-1/tree/secret.txt"),
+            None
+        );
+    }
 
     /// One-shot fake host: answers the next request with `status` and returns what it received.
     async fn fake_host(status: u16) -> (String, tokio::task::JoinHandle<String>) {

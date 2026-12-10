@@ -102,10 +102,18 @@ impl DebugSession {
         let tid = self.current_tid()?;
         let regs = get_user_regs(tid).map_err(|e| self.escalate_gone(e))?;
         let compiled = crate::eval::compile(expr, &regs, &mut self.symbol_lookup())?;
-        compiled.eval(&regs, |addr, len| {
-            let mut buf = vec![0u8; len];
-            read_proc_mem(via, addr, &mut buf)?;
-            Ok(buf)
+        // `tid`, `thread_name` and `caller()` are the current thread's (#458); memory is
+        // read through the process.
+        self.with_cond_ctx(tid, &regs, |ctx, _| {
+            compiled.eval_in(
+                &regs,
+                |addr, len| {
+                    let mut buf = vec![0u8; len];
+                    read_proc_mem(via, addr, &mut buf)?;
+                    Ok(buf)
+                },
+                ctx,
+            )
         })
     }
 
@@ -125,6 +133,24 @@ impl DebugSession {
             match r {
                 Ok((r, via)) => {
                     let via = *via;
+                    // `caller("file.c:12")` (#458): the sized function holding that line.
+                    // Only caller() asks, through the marker module.
+                    if module == Some(crate::eval::FILE_LINE_MODULE) {
+                        let (file, line) = crate::symbols::split_file_line(name)
+                            .ok_or_else(|| anyhow!("`{name}` is not file:line"))?;
+                        let at = r.resolve_str(name)?;
+                        let (addr, size) = r.function_bounds(at).ok_or_else(|| {
+                            anyhow!("{file}:{line} is in no sized function symbol")
+                        })?;
+                        return Ok(Some(crate::eval::SymInfo {
+                            addr,
+                            size,
+                            func: true,
+                            module: r.module_of(addr).map(|(m, _, _)| {
+                                m.rsplit('/').next().unwrap_or_default().to_string()
+                            }),
+                        }));
+                    }
                     let mut read_word = |addr: u64| {
                         let mut buf = [0u8; 8];
                         read_proc_mem(via, addr, &mut buf).ok()?;

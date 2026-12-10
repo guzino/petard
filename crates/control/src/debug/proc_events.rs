@@ -69,7 +69,13 @@ impl DebugSession {
     ) -> (StopReason, Option<Vec<memory::MemRegion>>) {
         let mut stop_regions = None;
         let gone = matches!(reason.kind.as_str(), "exited" | "signaled");
-        if reason.breakpoint_id == Some(SANITIZER_BP_ID) && !gone {
+        // The ASan report breakpoint hit, alone or at a site the agent also set one on.
+        let sanitizer_hit = reason.breakpoint_id.is_some_and(is_sanitizer_bp)
+            || reason
+                .also_hit
+                .as_ref()
+                .is_some_and(|ids| ids.iter().any(|&id| is_sanitizer_bp(id)));
+        if sanitizer_hit && !gone {
             self.sanitizer_stop(&mut reason, pid);
         }
         if !gone && self.targets.contains_key(&pid) {
@@ -367,7 +373,7 @@ impl DebugSession {
             .breakpoints
             .drain()
             .map(|(_, bp)| bp)
-            .filter(|bp| bp.id != SANITIZER_BP_ID)
+            .filter(|bp| !is_sanitizer_bp(bp.id))
             .collect();
         old.sort_by_key(|bp| bp.id);
         self.symbols.forget_process(pid);
@@ -417,6 +423,12 @@ impl DebugSession {
 
     /// Where `bp` goes in the image just exec'd, or why it has no place there.
     fn exec_address_of(&mut self, bp: &Breakpoint) -> Result<u64, String> {
+        if bp.threads.is_some() {
+            return Err(
+                "scoped to threads (threads), which the exec ended; set it again for the new image's threads"
+                    .into(),
+            );
+        }
         if matches!(bp.kind, BreakpointKind::Watch { .. }) {
             return Err("watchpoint: the data it watched belonged to the old image".into());
         }

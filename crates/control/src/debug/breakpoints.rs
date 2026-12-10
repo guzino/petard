@@ -63,6 +63,9 @@ pub(super) struct Breakpoint {
     pub(super) capture_exprs: Option<Arc<[crate::eval::CompiledExpr]>>,
     /// Set by symbol or file:line: looked up again when the target execs.
     pub(super) origin: Option<SymbolicOrigin>,
+    /// `threads` (#459): only these tids hit it. A DR slot is programmed on them only;
+    /// an int3 traps every thread, and the others are stepped past it uncounted.
+    pub(super) threads: Option<BTreeSet<i32>>,
 }
 
 /// The symbolic address a breakpoint was set with (#543).
@@ -421,7 +424,9 @@ impl DebugSession {
             "software" | "soft" | "" => {
                 // A second breakpoint on one address shares the first one's site: its
                 // int3 is no program text (#576).
-                let sharing = self.active_slot()?.software_ids_at(addr);
+                // The internal ASan report breakpoint (#499) is not the agent's to see.
+                let mut sharing = self.active_slot()?.software_ids_at(addr);
+                sharing.retain(|&id| !is_sanitizer_bp(id));
                 let original = match self.active_slot()?.planted_original(addr) {
                     Some(o) => o,
                     None => {
@@ -453,6 +458,7 @@ impl DebugSession {
                         captures: None,
                         capture_exprs: None,
                         origin: None,
+                        threads: None,
                     },
                 );
                 self.sync_ir_breakpoints();
@@ -501,6 +507,7 @@ impl DebugSession {
                         captures: None,
                         capture_exprs: None,
                         origin: None,
+                        threads: None,
                     },
                 );
                 self.sync_ir_breakpoints();
@@ -524,6 +531,7 @@ impl DebugSession {
 
     pub fn breakpoint_limits(&self) -> Result<serde_json::Value> {
         let slot = self.active_slot().ok();
+        let (scoped, slots) = self.scope_limits();
         let hw_used = slot
             .map(|s| s.hw_slots.iter().filter(|x| x.is_some()).count())
             .unwrap_or(0);
@@ -532,7 +540,7 @@ impl DebugSession {
                 s.breakpoints
                     .values()
                     .filter(|b| {
-                        matches!(b.kind, BreakpointKind::Software) && b.id != SANITIZER_BP_ID
+                        matches!(b.kind, BreakpointKind::Software) && !is_sanitizer_bp(b.id)
                     })
                     .count()
             })
@@ -548,27 +556,15 @@ impl DebugSession {
                 "limit": HW_BREAKPOINT_SLOTS,
                 "used": hw_used,
                 "remaining": HW_BREAKPOINT_SLOTS.saturating_sub(hw_used),
-                "slots": slot
-                    .map(|s| {
-                        s.hw_slots
-                            .iter()
-                            .enumerate()
-                            .map(|(i, id)| {
-                                serde_json::json!({
-                                    "slot": i,
-                                    "breakpoint_id": id,
-                                })
-                            })
-                            .collect::<Vec<_>>()
-                    })
-                    .unwrap_or_default(),
-                "note": "DR0..DR3 shared by hardware breakpoints (execute) and data watchpoints (kind=watch_write or watch_rw, len 1/2/4/8, address aligned to len)"
-            }
+                "slots": slots,
+                "note": "DR0..DR3 shared by hardware breakpoints (execute) and data watchpoints (kind=watch_write or watch_rw, len 1/2/4/8, address aligned to len). A used slot lists threads (its breakpoint's thread scope, null for every thread) and armed_tids (the threads whose DR7 enables it, read back)"
+            },
+            "thread_scoped": scoped,
         }))
     }
 
     pub fn remove_breakpoint(&mut self, id: u64) -> Result<serde_json::Value> {
-        if id == SANITIZER_BP_ID {
+        if is_sanitizer_bp(id) {
             bail!("unknown breakpoint id {id}");
         }
         let via = self.mem_pid()?;

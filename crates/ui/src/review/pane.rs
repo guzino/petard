@@ -596,8 +596,10 @@ fn draw_open_review_body(
     let avail_h = ui.available_height();
     let usable_h = (avail_h - gutter_y - bottom_margin.sum().y).max(0.0);
     let bottom_inner_w = (body_w - bottom_margin.sum().x).max(1.0);
-    let approved = matches!(view.status, ProjectionStatus::Approved);
-    let show_github = crate::review::steer::offers_github_publish(state.github_backed, view.status);
+    let approved = matches!(view.status, ProjectionStatus::Approved)
+        && !crate::review::steer::approval_unsigned(view);
+    let show_github =
+        approved && crate::review::steer::offers_github_publish(state.github_backed, view.status);
     let action_need = steer_action_row_height(bottom_inner_w, approved, show_github);
     let (body_outer_h, upper_cap_h, action_h) =
         split_review_vertical_budget(usable_h, state.measured_upper_bottom_h, action_need);
@@ -900,15 +902,23 @@ fn draw_header(
         ui.spacing_mut().item_spacing.x = HEADER_GAP;
         // The dock tab strip above names the tab and carries Expand / Collapse, so this row
         // is just the revision selector and Delete.
-        let badge_text = if rev > 0 {
+        // Approved without a signature Commit accepts (#782): say so, never show the check.
+        let unsigned = projection.is_some_and(crate::review::steer::approval_unsigned);
+        let badge_text = if unsigned {
+            format!("NO VALID SIGNATURE · rev {rev}")
+        } else if rev > 0 {
             format!("{} · rev {rev}", status_label(status))
         } else {
             status_label(status).to_string()
         };
-        let badge_color = status_color(t, status);
+        let badge_color = if unsigned {
+            t.danger
+        } else {
+            status_color(t, status)
+        };
 
         if let Some(view) = projection.filter(|v| !v.history.is_empty()) {
-            if status == ProjectionStatus::Approved {
+            if status == ProjectionStatus::Approved && !unsigned {
                 approved_check(ui, t, view.revision);
             } else {
                 icons::status_dot(ui, badge_color);
@@ -1192,9 +1202,14 @@ fn revision_selector_entries(
             (
                 h.rev.to_string(),
                 format!(
-                    "rev {} · {} (+{} -{})",
+                    "rev {} · {}{} (+{} -{})",
                     h.rev,
                     status_label(h.status),
+                    if h.signed == Some(false) {
+                        ", no valid signature"
+                    } else {
+                        ""
+                    },
                     h.additions,
                     h.deletions
                 ),
@@ -1306,6 +1321,7 @@ mod tests {
             revision: 3,
             status: ProjectionStatus::Proposed,
             scope: DiffScope::Cumulative,
+            frozen: true,
             provenance: ProjectionProvenanceDto {
                 summary: "Guard null pointer before read".into(),
                 ..Default::default()

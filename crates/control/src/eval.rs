@@ -23,9 +23,10 @@ pub const MAX_EXPR_RAW_LEN: usize = 64 * 1024;
 /// The text an expression is parsed, stored and echoed as: at most
 /// [`MAX_EXPR_RAW_LEN`] raw bytes, leading and trailing whitespace dropped (Unicode
 /// whitespace, as `str::trim`) and every other ASCII whitespace run collapsed to one
-/// space. The grammar has no string literals, so this never changes what an expression
-/// means (other whitespace inside stays, and stays an error); the result is at most
-/// about twice [`MAX_EXPR_LEN`] once that cap holds.
+/// space, except inside the string literals of `thread_name == "..."` and
+/// `caller("...")` (#458), which are kept as written. So this never changes what an
+/// expression means (other whitespace inside stays, and stays an error); the result is
+/// at most about twice [`MAX_EXPR_LEN`] once that cap holds.
 pub fn normalize_expr(raw: &str) -> Result<String> {
     if raw.len() > MAX_EXPR_RAW_LEN {
         bail!(
@@ -35,13 +36,58 @@ pub fn normalize_expr(raw: &str) -> Result<String> {
         );
     }
     let mut out = String::with_capacity(raw.len().min(2 * MAX_EXPR_LEN + 1));
-    for word in raw.trim().split_ascii_whitespace() {
-        if !out.is_empty() {
-            out.push(' ');
+    // Outside literals: words joined by one space. A literal (with `\"` and `\\`
+    // escapes) is copied whole into the word it starts in.
+    let mut quoted = false;
+    let mut escaped = false;
+    let mut gap = false;
+    // Inside a backticked name (`` `a"b` ``) a `"` starts no literal.
+    let mut ticked = false;
+    for c in raw.trim().chars() {
+        if quoted {
+            out.push(c);
+            if escaped {
+                escaped = false;
+            } else if c == '\\' {
+                escaped = true;
+            } else if c == '"' {
+                quoted = false;
+            }
+        } else if c.is_ascii_whitespace() {
+            gap = true;
+        } else {
+            if gap && !out.is_empty() {
+                out.push(' ');
+            }
+            gap = false;
+            out.push(c);
+            if c == '`' {
+                ticked = !ticked;
+            }
+            quoted = c == '"' && !ticked;
         }
-        out.push_str(word);
     }
     Ok(out)
+}
+
+/// The longest thread name: `/proc/<pid>/task/<tid>/comm` holds at most 15 bytes.
+pub const MAX_THREAD_NAME: usize = 15;
+/// `caller("sym")` looks this many frames above frame 0 by default, and at most
+/// [`MAX_CALLER_FRAMES`].
+pub const DEFAULT_CALLER_FRAMES: usize = 8;
+pub const MAX_CALLER_FRAMES: usize = 32;
+
+/// The hitting thread, for the atoms that are not registers or memory (#458): `tid`,
+/// `thread_name` and `caller()`. Each callback runs only when evaluation reaches its
+/// atom (`&&` / `||` short-circuit), so a `caller()` after a false `&&` side costs no
+/// unwind.
+pub struct CondCtx<'a> {
+    /// The thread id.
+    pub tid: u64,
+    /// Its name (`comm`).
+    pub thread_name: &'a mut dyn FnMut() -> Result<String>,
+    /// The return addresses of frames 1..=n of its stack (fewer when the unwind ends).
+    pub caller_pcs: &'a mut dyn FnMut(usize) -> Result<Vec<u64>>,
 }
 /// Cap on the loads written in one expression. 32 keeps every condition the former
 /// `lhs OP rhs` split accepted (16 loads per side) valid as one expression.
@@ -66,6 +112,11 @@ pub struct SymInfo {
 /// across modules, thread-local, module not loaded).
 pub type Lookup<'a> = &'a mut dyn FnMut(Option<&str>, &str) -> Result<Option<SymInfo>>;
 
+/// The module a [`Lookup`] is asked for when `caller("file.c:12")` names a source line
+/// (#458): the lookup answers with the sized function holding that line. No other
+/// symbol of an expression is looked up as a `file:line`.
+pub const FILE_LINE_MODULE: &str = "\0file:line";
+
 /// A [`Lookup`] that knows no symbols.
 pub fn no_symbols(_module: Option<&str>, _name: &str) -> Result<Option<SymInfo>> {
     Ok(None)
@@ -87,9 +138,17 @@ pub fn no_symbols(_module: Option<&str>, _name: &str) -> Result<Option<SymInfo>>
 ///   bytes is loaded at that width (C semantics: a pointer global's value is the
 ///   pointer), a function is its address; `&name` is any symbol's address
 /// - `*expr` loads a u64; `*(u8|u16|u32|u64|ptr)expr` and `*(u32*)expr` pick the width
+/// - thread atoms (#458), evaluated through a [`CondCtx`]: `tid` / `$tid` (the thread
+///   id), `thread_name == "name"` / `!= "name"` (its comm; the only place, with
+///   `caller`, a string literal is allowed), and `caller("function"[, n])`: 1 when the
+///   function (a name, `module!name` or a `file:line` in it, resolved at compile time)
+///   holds one of the return addresses of frames 1..=n (default
+///   [`DEFAULT_CALLER_FRAMES`], at most [`MAX_CALLER_FRAMES`]); one unwind per
+///   evaluation, skipped when `&&` / `||` short-circuits it
 ///
-/// Registers win over symbols of the same name; `$name` is always a register and a
-/// backticked name always a symbol. As in C, `!` binds tighter than comparisons:
+/// Registers win over symbols of the same name, and so do `tid`, `thread_name` and
+/// `caller(`; `$name` is always a register (or `$tid`) and a backticked name always a
+/// symbol. As in C, `!` binds tighter than comparisons:
 /// `!rdi == 0` is `(!rdi) == 0`. A dereference binds tighter than `+`/`-`:
 /// `*(u64)$rbp-8` is `(*(u64)$rbp) - 8`; write `*(u64)($rbp-8)` to load from
 /// `rbp - 8`. At most [`MAX_DEREFS`] loads (counted as written, skipped ones and
@@ -103,7 +162,7 @@ pub fn evaluate_expr(
     lookup: Lookup<'_>,
     read_mem: impl FnMut(u64, usize) -> Result<Vec<u8>>,
 ) -> Result<Value> {
-    compile(expr, regs, lookup)?.eval(regs, read_mem)
+    compile_in(expr, regs, lookup, true)?.eval(regs, read_mem)
 }
 
 /// Breakpoint condition: an [`evaluate_expr`] expression, true when non-zero. It takes
@@ -125,6 +184,17 @@ pub fn eval_condition(
 /// `regs` and resolve every symbol it names through `lookup`, short-circuited sides
 /// included: a name that does not resolve is an error now, not at evaluation.
 pub fn compile(expr: &str, regs: &Value, lookup: Lookup<'_>) -> Result<CompiledExpr> {
+    compile_in(expr, regs, lookup, false)
+}
+
+/// [`compile`]; `threadless`: no thread will be there to evaluate it (the HTTP route), so
+/// a `caller()` function nothing resolves says that `caller()` needs a thread.
+fn compile_in(
+    expr: &str,
+    regs: &Value,
+    lookup: Lookup<'_>,
+    threadless: bool,
+) -> Result<CompiledExpr> {
     let text = normalize_expr(expr)?;
     if text.is_empty() {
         bail!("expression required");
@@ -141,6 +211,7 @@ pub fn compile(expr: &str, regs: &Value, lookup: Lookup<'_>) -> Result<CompiledE
         loads: 0,
         depth: 0,
         last_op: None,
+        threadless,
     };
     let root = p.or()?;
     p.ws();
@@ -198,6 +269,12 @@ enum Node {
     Bin(Box<Node>, Vec<(BinOp, Node)>),
     /// `a && b && ...` (`and`) or `a || b || ...`: 0 or 1, short-circuit.
     Logic(bool, Vec<Node>),
+    /// `tid` / `$tid`: the hitting thread's id (#458).
+    Tid,
+    /// `thread_name == "name"` (`true`) or `!=` (`false`).
+    ThreadName(bool, String),
+    /// `caller("sym", n)`: whether `syms[i]`'s function is among frames 1..=n.
+    Caller(usize, usize),
 }
 
 impl CompiledExpr {
@@ -207,16 +284,37 @@ impl CompiledExpr {
     }
 
     /// Evaluate against `regs` and `read_mem`: `{expr, kind, value, value_hex, ...}`.
+    /// `tid`, `thread_name` and `caller()` are errors here: see [`Self::eval_in`].
     pub fn eval(
         &self,
         regs: &Value,
         read_mem: impl FnMut(u64, usize) -> Result<Vec<u8>>,
+    ) -> Result<Value> {
+        self.eval_with(regs, read_mem, None)
+    }
+
+    /// [`Self::eval`] on the thread `ctx` describes (#458).
+    pub fn eval_in(
+        &self,
+        regs: &Value,
+        read_mem: impl FnMut(u64, usize) -> Result<Vec<u8>>,
+        ctx: &mut CondCtx<'_>,
+    ) -> Result<Value> {
+        self.eval_with(regs, read_mem, Some(ctx))
+    }
+
+    fn eval_with(
+        &self,
+        regs: &Value,
+        read_mem: impl FnMut(u64, usize) -> Result<Vec<u8>>,
+        ctx: Option<&mut CondCtx<'_>>,
     ) -> Result<Value> {
         let mut ev = Eval {
             regs,
             read_mem,
             syms: &self.syms,
             derefs: 0,
+            ctx,
         };
         let v = ev.eval(&self.root)?;
         let expr = self.text.as_str();
@@ -283,16 +381,38 @@ impl CompiledExpr {
     }
 
     /// As a condition: whether it is non-zero.
+    #[cfg(test)]
     pub fn holds(
         &self,
         regs: &Value,
         read_mem: impl FnMut(u64, usize) -> Result<Vec<u8>>,
+    ) -> Result<bool> {
+        self.holds_with(regs, read_mem, None)
+    }
+
+    /// As a breakpoint condition on the hitting thread `ctx` (#458): whether it is
+    /// non-zero.
+    pub fn holds_in(
+        &self,
+        regs: &Value,
+        read_mem: impl FnMut(u64, usize) -> Result<Vec<u8>>,
+        ctx: &mut CondCtx<'_>,
+    ) -> Result<bool> {
+        self.holds_with(regs, read_mem, Some(ctx))
+    }
+
+    fn holds_with(
+        &self,
+        regs: &Value,
+        read_mem: impl FnMut(u64, usize) -> Result<Vec<u8>>,
+        ctx: Option<&mut CondCtx<'_>>,
     ) -> Result<bool> {
         let mut ev = Eval {
             regs,
             read_mem,
             syms: &self.syms,
             derefs: 0,
+            ctx,
         };
         Ok(ev.eval(&self.root)?.v != 0)
     }
@@ -332,15 +452,26 @@ impl Val {
     }
 }
 
-struct Eval<'a, F> {
+struct Eval<'a, 'c, F> {
     regs: &'a Value,
     read_mem: F,
     syms: &'a [Bound],
     /// Loads actually read.
     derefs: usize,
+    /// The hitting thread, for `tid`, `thread_name` and `caller()`.
+    ctx: Option<&'a mut CondCtx<'c>>,
 }
 
-impl<F: FnMut(u64, usize) -> Result<Vec<u8>>> Eval<'_, F> {
+impl<'c, F: FnMut(u64, usize) -> Result<Vec<u8>>> Eval<'_, 'c, F> {
+    fn ctx(&mut self, atom: &str) -> Result<&mut CondCtx<'c>> {
+        match self.ctx.as_deref_mut() {
+            Some(c) => Ok(c),
+            None => {
+                bail!("`{atom}` needs a thread: it works in breakpoint conditions and evaluate")
+            }
+        }
+    }
+
     fn eval(&mut self, n: &Node) -> Result<Val> {
         Ok(match n {
             Node::Int(v) => Val {
@@ -416,6 +547,24 @@ impl<F: FnMut(u64, usize) -> Result<Vec<u8>>> Eval<'_, F> {
                 }
                 Val::truth(acc)
             }
+            Node::Tid => Val {
+                v: self.ctx("tid")?.tid,
+                origin: Origin::Atom,
+            },
+            Node::ThreadName(eq, want) => {
+                let name = (self.ctx("thread_name")?.thread_name)()?;
+                Val::truth((name == *want) == *eq)
+            }
+            Node::Caller(i, n) => {
+                let (start, size) = (self.syms[*i].info.addr, self.syms[*i].info.size);
+                let pcs = (self.ctx("caller")?.caller_pcs)(*n)?;
+                // A return address follows the call: the call is at pc - 1, which stays
+                // in the caller even after a call that ends it (noreturn).
+                Val::truth(
+                    pcs.iter()
+                        .any(|pc| pc.wrapping_sub(1).wrapping_sub(start) < size),
+                )
+            }
         })
     }
 
@@ -442,6 +591,8 @@ struct Parser<'a, 'l> {
     depth: usize,
     /// The last binary or unary operator consumed, for "expected ... after `&&`".
     last_op: Option<&'static str>,
+    /// See [`compile_in`].
+    threadless: bool,
 }
 
 /// A character that starts an identifier (a register or a symbol).
@@ -780,8 +931,13 @@ impl Parser<'_, '_> {
             if tok.is_empty() {
                 bail!("expected a register name after `$` at offset {start}");
             }
-            let key = reg_key(self.regs, tok).ok_or_else(|| anyhow!("unknown register `{tok}`"))?;
-            return Ok(Node::Reg(key));
+            if let Some(key) = reg_key(self.regs, tok) {
+                return Ok(Node::Reg(key));
+            }
+            if tok == "tid" {
+                return Ok(Node::Tid);
+            }
+            bail!("unknown register `{tok}`");
         }
         if first.is_some_and(|c| c.is_ascii_digit()) {
             while self.s.get(self.i).copied().is_some_and(ident_char) {
@@ -796,6 +952,20 @@ impl Parser<'_, '_> {
                 // Registers win over symbols of the same name.
                 if let Some(key) = reg_key(self.regs, &name) {
                     return Ok(Node::Reg(key));
+                }
+                // The thread atoms (#458) win too; `` `tid` `` is a symbol of that name.
+                match name.as_str() {
+                    "tid" => return Ok(Node::Tid),
+                    "thread_name" => return self.thread_name(),
+                    "caller" => {
+                        // `peek` skips whitespace: put it back for the symbol `caller`.
+                        let end = self.i;
+                        if self.peek() == Some(b'(') {
+                            return self.caller();
+                        }
+                        self.i = end;
+                    }
+                    _ => {}
                 }
             }
             let written = std::str::from_utf8(&self.s[start..self.i])
@@ -825,6 +995,12 @@ impl Parser<'_, '_> {
         if first == Some(b'~') {
             bail!("bitwise `~` is not supported at offset {start}");
         }
+        if first == Some(b'"') {
+            bail!(
+                "a string literal at offset {start}: strings are only for \
+                 `thread_name == \"name\"` (or `!=`) and `caller(\"function\")`"
+            );
+        }
         let after = self
             .last_op
             .map(|op| format!(" after `{op}`"))
@@ -833,6 +1009,133 @@ impl Parser<'_, '_> {
             bail!("expected a register, symbol or integer{after} at end of expression");
         }
         bail!("expected a register, symbol or integer{after} at offset {start}");
+    }
+}
+
+impl Parser<'_, '_> {
+    /// `"..."` with `\"` and `\\` escapes, for `thread_name` and `caller()`.
+    fn string(&mut self, what: &str) -> Result<String> {
+        self.ws();
+        let start = self.i;
+        if self.s.get(start) != Some(&b'"') {
+            bail!("{what} takes a string literal (\"...\") at offset {start}");
+        }
+        let mut out = Vec::new();
+        let mut i = start + 1;
+        loop {
+            match self.s.get(i) {
+                None => bail!("unterminated string literal at offset {start}"),
+                Some(b'"') => break,
+                Some(b'\\') => match self.s.get(i + 1) {
+                    Some(&c @ (b'"' | b'\\')) => {
+                        out.push(c);
+                        i += 2;
+                    }
+                    _ => bail!(
+                        "unknown escape in the string literal at offset {i}: only \\\" and \\\\"
+                    ),
+                },
+                Some(&c) => {
+                    out.push(c);
+                    i += 1;
+                }
+            }
+        }
+        self.i = i + 1;
+        String::from_utf8(out).map_err(|_| anyhow!("string literal at offset {start} is not UTF-8"))
+    }
+
+    /// `thread_name == "name"` or `!=` (after `thread_name`): the only comparison a
+    /// string takes.
+    fn thread_name(&mut self) -> Result<Node> {
+        let eq = if self.op("==", &[]) {
+            true
+        } else if self.op("!=", &[]) {
+            false
+        } else {
+            let at = self.i;
+            bail!("`thread_name` takes `== \"name\"` or `!= \"name\"` at offset {at}");
+        };
+        let name = self.string("`thread_name ==`")?;
+        if name.len() > MAX_THREAD_NAME {
+            bail!(
+                "thread name \"{name}\" is {} bytes: Linux thread names (comm) are at most \
+                 {MAX_THREAD_NAME}, so it never matches",
+                name.len()
+            );
+        }
+        Ok(Node::ThreadName(eq, name))
+    }
+
+    /// `caller("function")` or `caller("function", n)` (after `caller`): the function,
+    /// a symbol name, `module!name` or a `file:line` in it, is resolved now.
+    fn caller(&mut self) -> Result<Node> {
+        self.eat(b'(');
+        let at = self.i;
+        let target = self.string("`caller(`")?;
+        let n = if self.eat(b',') {
+            self.ws();
+            let start = self.i;
+            while self.s.get(self.i).copied().is_some_and(ident_char) {
+                self.i += 1;
+            }
+            let tok = std::str::from_utf8(&self.s[start..self.i]).unwrap_or("");
+            let n = parse_int(tok).map_err(|e| {
+                // As written, up to the `)` or `,` after it (`-1`, `"3"`).
+                let rest = &self.s[start..];
+                let end = rest
+                    .iter()
+                    .position(|&c| c == b')' || c == b',')
+                    .unwrap_or(rest.len());
+                let arg = String::from_utf8_lossy(&rest[..end]);
+                anyhow!("caller(): frame count `{}`: {e}", arg.trim())
+            })?;
+            if n == 0 || n > MAX_CALLER_FRAMES as u64 {
+                bail!("caller(): frame count {n} is out of range: 1 to {MAX_CALLER_FRAMES}");
+            }
+            n as usize
+        } else {
+            DEFAULT_CALLER_FRAMES
+        };
+        if !self.eat(b')') {
+            bail!("caller(): missing `)` at offset {}", self.i);
+        }
+        let (module, name) = if crate::symbols::split_file_line(&target).is_some() {
+            (Some(FILE_LINE_MODULE), target.as_str())
+        } else {
+            match target.split_once('!') {
+                Some((m, n)) if !m.is_empty() && !n.is_empty() => (Some(m), n),
+                _ => (None, target.as_str()),
+            }
+        };
+        // The argument as written, its escapes back: `caller("rec\"")`.
+        let shown = format!("caller({target:?})");
+        let info = (self.lookup)(module, name)
+            .map_err(|e| anyhow!("{shown}: {e:#}"))?
+            .ok_or_else(|| {
+                if self.threadless {
+                    anyhow!(
+                        "`caller` needs a thread: it works in breakpoint conditions and evaluate"
+                    )
+                } else {
+                    anyhow!("{shown}: unknown function at offset {at}")
+                }
+            })?;
+        if !info.func {
+            bail!("{shown}: {target:?} is data, not a function");
+        }
+        if info.size == 0 {
+            bail!("{shown}: {target:?} has no size in the symbol table, so its range is unknown");
+        }
+        let written = shown;
+        let i = match self.syms.iter().position(|b| b.written == written) {
+            Some(i) => i,
+            None => {
+                self.syms.push(Bound { written, info });
+                self.syms.len() - 1
+            }
+        };
+        Ok(Node::Caller(i, n))
     }
 }
 
@@ -1274,6 +1577,14 @@ mod tests {
             },
             (Some("libc.so.6"), _) => return Ok(None),
             (Some("nope.so"), _) => bail!("module nope.so is not loaded"),
+            (Some(FILE_LINE_MODULE), "f.c:3") => SymInfo {
+                addr: 0x401000,
+                size: 30,
+                func: true,
+                module: Some("prog".into()),
+            },
+            (Some(FILE_LINE_MODULE), _) => return Ok(None),
+            (_, "caller") => data(0x1000, 8),
             (_, "g8" | "rip" | "operator+") => data(0x1000, 8),
             (_, "g4") => data(0x1000, 4),
             (_, "g2") => data(0x1000, 2),
@@ -1456,6 +1767,192 @@ mod tests {
         // A program without symbols: the same text, the names unknown.
         let err = compile("g8 == 0", &regs, &mut no_symbols).unwrap_err();
         assert!(format!("{err:#}").contains("unknown register or symbol `g8`"));
+    }
+
+    /// `cond` on thread 42 named `name`, whose return addresses are `pcs`: the result
+    /// and how many unwinds (`caller_pcs` calls) it took.
+    fn on_thread(cond: &str, name: &str, pcs: &[u64]) -> Result<(bool, usize)> {
+        let regs = json!({ "rdi": 7u64, "rcx": 0u64 });
+        let c = compile(cond, &regs, &mut syms)?;
+        let mut unwinds = 0;
+        let mut thread_name = || -> Result<String> { Ok(name.to_string()) };
+        let mut caller_pcs = |n: usize| -> Result<Vec<u64>> {
+            unwinds += 1;
+            Ok(pcs.iter().copied().take(n).collect())
+        };
+        let mut ctx = CondCtx {
+            tid: 42,
+            thread_name: &mut thread_name,
+            caller_pcs: &mut caller_pcs,
+        };
+        let holds = c.holds_in(&regs, mem, &mut ctx)?;
+        Ok((holds, unwinds))
+    }
+
+    /// `main` is 0x401000..0x40101e in [`syms`]: a return address just past a call in
+    /// it is inside, one just past its end (a noreturn call at its last byte) too.
+    #[test]
+    fn thread_atoms_tid_thread_name_and_caller() {
+        let in_main = [0x500000, 0x401010];
+        for (cond, name, pcs, want) in [
+            ("tid == 42", "w", &in_main[..], true),
+            ("$tid == 42 && tid != 41", "w", &in_main[..], true),
+            ("tid", "w", &in_main[..], true),
+            ("thread_name == \"worker\"", "worker", &in_main[..], true),
+            ("thread_name == \"worker\"", "main", &in_main[..], false),
+            ("thread_name != \"worker\"", "main", &in_main[..], true),
+            ("!(thread_name == \"a b\")", "a b", &in_main[..], false),
+            ("thread_name == \"q\\\"\\\\\"", "q\"\\", &in_main[..], true),
+            ("caller(\"main\")", "w", &in_main[..], true),
+            ("caller(\"main\", 1)", "w", &in_main[..], false),
+            ("caller(\"main\", 2)", "w", &in_main[..], true),
+            ("caller(\"main\", 32)", "w", &[0x40101e][..], true),
+            ("caller(\"main\")", "w", &[0x401000][..], false),
+            ("caller(\"main\")", "w", &[][..], false),
+            (
+                "rdi == 7 && caller(\"main\") && thread_name != \"x\"",
+                "w",
+                &in_main[..],
+                true,
+            ),
+        ] {
+            let (holds, _) = on_thread(cond, name, pcs).unwrap_or_else(|e| panic!("{cond}: {e:#}"));
+            assert_eq!(holds, want, "{cond} on {name} {pcs:x?}");
+        }
+        // Whitespace inside a literal is kept; outside it is collapsed.
+        let c = compile("thread_name  ==  \"a  b\"", &json!({}), &mut syms).unwrap();
+        assert_eq!(c.text(), "thread_name == \"a  b\"");
+        // The caller() symbol is listed with what it bound to.
+        let c = compile("caller(\"main\", 4)", &json!({}), &mut syms).unwrap();
+        assert_eq!(c.symbols_json().unwrap()[0]["symbol"], "caller(\"main\")");
+        // `` `tid` `` is a symbol, `tid` the atom.
+        let err = compile("`tid` == 1", &json!({}), &mut syms).unwrap_err();
+        assert!(
+            format!("{err:#}").contains("unknown register or symbol ``tid``"),
+            "{err:#}"
+        );
+    }
+
+    /// `caller()` unwinds only when evaluation reaches it: never after a false `&&`
+    /// side or a true `||` side, once otherwise.
+    #[test]
+    fn caller_is_lazy_and_short_circuited() {
+        for (cond, unwinds) in [
+            ("rdi == 0 && caller(\"main\")", 0),
+            ("rdi == 7 || caller(\"main\")", 0),
+            ("thread_name == \"other\" && caller(\"main\", 32)", 0),
+            ("rdi == 7 && caller(\"main\")", 1),
+            ("rcx != 0 && caller(\"main\")", 0),
+            ("caller(\"main\") || caller(\"main\", 2)", 1),
+            ("!caller(\"main\", 1) && caller(\"main\", 2)", 2),
+        ] {
+            let (_, n) = on_thread(cond, "w", &[0x500000, 0x401010]).unwrap();
+            assert_eq!(n, unwinds, "{cond}");
+        }
+    }
+
+    #[test]
+    fn thread_atom_syntax_is_checked_at_compile_time() {
+        let err = |cond: &str| {
+            let e = compile(cond, &json!({ "rdi": 1u64 }), &mut syms)
+                .expect_err(&format!("{cond} refused"));
+            format!("{e:#}")
+        };
+        for (cond, why) in [
+            // String literals only for thread_name and caller().
+            ("rdi == \"x\"", "strings are only for `thread_name"),
+            (
+                "\"worker\" == thread_name",
+                "strings are only for `thread_name",
+            ),
+            ("thread_name", "`thread_name` takes `== \"name\"`"),
+            ("thread_name > \"a\"", "`thread_name` takes `== \"name\"`"),
+            ("thread_name == worker", "takes a string literal"),
+            (
+                "thread_name == \"unterminated",
+                "unterminated string literal",
+            ),
+            ("thread_name == \"a\\n\"", "unknown escape"),
+            ("thread_name == \"sixteen-bytes-xx\"", "at most 15"),
+            // caller(): N in 1..=32, a known sized function.
+            ("caller(\"main\", 0)", "out of range: 1 to 32"),
+            ("caller(\"main\", 33)", "out of range: 1 to 32"),
+            ("caller(\"main\", x)", "frame count `x`"),
+            ("caller(\"main\" 4)", "missing `)`"),
+            ("caller(main)", "takes a string literal"),
+            ("caller(\"nosuch\")", "caller(\"nosuch\"): unknown function"),
+            ("caller(\"g8\")", "is data, not a function"),
+            ("caller(\"nope.so!f\")", "module nope.so is not loaded"),
+        ] {
+            let msg = err(cond);
+            assert!(msg.contains(why), "{cond}: {msg}");
+        }
+        // Without a thread (the HTTP evaluate route), the atoms are errors, not 0.
+        let regs = json!({ "rdi": 1u64 });
+        for cond in ["tid", "thread_name == \"a\"", "caller(\"main\")"] {
+            let e = evaluate_expr(cond, &regs, &mut syms, mem).unwrap_err();
+            assert!(format!("{e:#}").contains("needs a thread"), "{cond}: {e:#}");
+        }
+        // Short-circuited away, they need no thread.
+        assert!(!eval_condition("rdi == 0 && tid == 1", &regs, &mut syms, mem).unwrap());
+    }
+
+    /// A symbol named `caller`, used as a value with whitespace around it, binds as
+    /// `caller` (no trailing space), once, as before the atom existed (#458).
+    #[test]
+    fn a_symbol_named_caller_keeps_its_written_form() {
+        let names = |expr: &str| -> Vec<String> {
+            let v = sym_eval(expr).unwrap();
+            v["symbols"]
+                .as_array()
+                .map(|a| {
+                    a.iter()
+                        .map(|s| s["symbol"].as_str().unwrap().to_string())
+                        .collect()
+                })
+                .unwrap_or_else(|| vec![v["symbol"].as_str().unwrap().to_string()])
+        };
+        assert_eq!(names("caller == &caller"), ["caller"]);
+        assert_eq!(names("  caller   ==   &caller  "), ["caller"]);
+        assert_eq!(names("caller + 1"), ["caller"]);
+        assert_eq!(names("caller"), ["caller"]);
+        let v = sym_eval("caller ").unwrap();
+        assert_eq!(v["symbol"], "caller", "{v}");
+        // Followed by `(`, even after whitespace, it is still the atom.
+        let e = compile("caller (main)", &json!({}), &mut syms).unwrap_err();
+        assert!(format!("{e:#}").contains("takes a string literal"), "{e:#}");
+    }
+
+    #[test]
+    fn caller_arguments_are_echoed_as_written() {
+        let err = |cond: &str| {
+            let e = compile(cond, &json!({ "rdi": 1u64 }), &mut syms)
+                .expect_err(&format!("{cond} refused"));
+            format!("{e:#}")
+        };
+        assert!(err("caller(\"main\", -1)").contains("frame count `-1`"));
+        assert!(err("caller(\"main\", \"3\")").contains("frame count `\"3\"`"));
+        let msg = err("caller(\"rec\\\"\")");
+        assert!(msg.contains(r#"caller("rec\"")"#), "{msg}");
+        // A file:line is looked up as one only for caller() (FILE_LINE_MODULE).
+        assert!(compile("caller(\"f.c:3\")", &json!({}), &mut syms).is_ok());
+        let e = sym_eval("`f.c:3`").unwrap_err();
+        assert!(format!("{e:#}").contains("unknown"), "{e:#}");
+        // The HTTP route has no symbols: caller() says it needs a thread.
+        let e = evaluate_expr("caller(\"main\")", &json!({}), &mut no_symbols, mem).unwrap_err();
+        assert!(
+            format!("{e:#}").contains("`caller` needs a thread"),
+            "{e:#}"
+        );
+    }
+
+    #[test]
+    fn a_quote_inside_backticks_starts_no_literal() {
+        assert_eq!(normalize_expr("`a\"b`  +  1").unwrap(), "`a\"b` + 1");
+        assert_eq!(
+            normalize_expr("thread_name == \"a  b\"").unwrap(),
+            "thread_name == \"a  b\""
+        );
     }
 
     trait AddRbp {

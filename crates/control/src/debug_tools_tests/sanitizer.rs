@@ -20,7 +20,16 @@ int main(int argc, char **argv) {
         printf("%d\n", v);
         return 0;
     }
-    free(p);
+    if (argc > 1 && strcmp(argv[1], "double") == 0) {
+        free(p);
+        free(p); /* DOUBLE */
+        return 0;
+    }
+    if (argc > 1 && strcmp(argv[1], "badfree") == 0) {
+        free(p + 1); /* BADFREE */
+        return 0;
+    }
+    free(p); /* FREE */
     p[1] = 42; /* UAF */
     printf("after\n");
     return 0;
@@ -149,7 +158,7 @@ async fn asan_uaf_stops_alive_at_the_bad_access() {
         })
     };
     let alloc_line = fixture_line("malloc(");
-    let free_line = fixture_line("free(p)");
+    let free_line = fixture_line("/* FREE */");
     assert!(has_user_frame(&s["alloc_stack"], alloc_line), "{stop}");
     assert!(has_user_frame(&s["free_stack"], free_line), "{stop}");
     assert!(
@@ -228,4 +237,186 @@ async fn asan_uaf_stops_alive_at_the_bad_access() {
         bad.is_err_and(|e| e.to_string().contains("sanitizer must be")),
         "bad sanitizer value refused"
     );
+}
+
+/// A session with the ASan fixture built as `uaf` in its project root, or `None` (with
+/// a message) when `-fsanitize=address` does not link here.
+async fn asan_session(name: &str) -> Option<Arc<Mutex<AppState>>> {
+    let base = scratch(name);
+    let workspace = base.join("workspace");
+    let root = workspace.join("projects").join("p1");
+    std::fs::create_dir_all(&root).unwrap();
+    let state = Arc::new(Mutex::new(AppState::new(workspace, base.join("review"))));
+    {
+        let mut app = state.lock().await;
+        let AppState {
+            session, review, ..
+        } = &mut *app;
+        review
+            .register_session("p1", &root, None, &session.ir)
+            .expect("review session");
+    }
+    std::fs::write(root.join("uaf.c"), ASAN_FIXTURE).unwrap();
+    let built = std::process::Command::new("gcc")
+        .args(["-fsanitize=address", "-g", "-no-pie", "-o", "uaf", "uaf.c"])
+        .current_dir(&root)
+        .output()
+        .expect("gcc available (run in the Docker test container)");
+    if !built.status.success() {
+        eprintln!(
+            "skipping: -fsanitize=address does not link here (libasan missing?): {}",
+            String::from_utf8_lossy(&built.stderr)
+        );
+        return None;
+    }
+    Some(state)
+}
+
+/// `continue` until the target is gone, through any stop at exit.
+async fn cont_until_gone(state: &Arc<Mutex<AppState>>) -> Value {
+    for _ in 0..4 {
+        let stop = cont(state).await;
+        if matches!(text(&stop["stop_reason"]["kind"]), "exited" | "signaled") {
+            return stop;
+        }
+    }
+    panic!("target did not end");
+}
+
+/// #499 review: double and bad frees stop live; an agent breakpoint on the report
+/// function keeps its hit and hides the internal one; an ASan binary that does not
+/// start fails the launch with ASan's reason; `strict` leaves glibc's malloc settings
+/// out for an ASan binary.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn asan_free_errors_breakpoints_and_profiles() {
+    let _serial = crate::tracer::TEST_SERIAL.lock().await;
+    let Some(state) = asan_session("debug-asan-more").await else {
+        return;
+    };
+    let clear = json!({ "ASAN_OPTIONS": "", "LSAN_OPTIONS": "" });
+
+    // Double free: a live stop at the second free, then the parsed report.
+    let launched = tool(
+        &state,
+        "launch",
+        json!({ "binary": "uaf", "args": ["double"], "env": clear }),
+    )
+    .await;
+    let functions = launched["sanitizer"]["report_functions"].to_string();
+    assert!(functions.contains("__asan::ReportDoubleFree"), "{launched}");
+    let stop = cont(&state).await;
+    let r = &stop["stop_reason"];
+    assert_eq!(r["kind"], "sanitizer", "{stop}");
+    let s = &r["sanitizer"];
+    assert_eq!(s["type"], "double-free", "{stop}");
+    assert_eq!(s["access"], "free", "{stop}");
+    assert_eq!(s["addr"], printed_pointer(&state).await, "{stop}");
+    let double_line = format!("uaf.c:{})", fixture_line("/* DOUBLE */"));
+    assert!(text(&s["pc_location"]).ends_with(&double_line), "{stop}");
+    assert!(s["frame"].is_u64(), "{stop}");
+    let stop = cont(&state).await;
+    assert_eq!(stop["stop_reason"]["signal"], "SIGABRT", "{stop}");
+    let s = &stop["stop_reason"]["sanitizer"];
+    assert_eq!(s["type"], "double-free", "{stop}");
+    assert!(s["addr_hex"].is_string(), "{stop}");
+    tool(&state, "reset", json!({})).await;
+
+    // Free of a pointer malloc never returned.
+    tool(
+        &state,
+        "launch",
+        json!({ "binary": "uaf", "args": ["badfree"], "env": clear }),
+    )
+    .await;
+    let stop = cont(&state).await;
+    let s = &stop["stop_reason"]["sanitizer"];
+    assert_eq!(stop["stop_reason"]["kind"], "sanitizer", "{stop}");
+    assert_eq!(s["type"], "bad-free", "{stop}");
+    assert_eq!(s["addr"], printed_pointer(&state).await + 4, "{stop}");
+    let stop = cont(&state).await;
+    assert_eq!(
+        stop["stop_reason"]["sanitizer"]["type"], "bad-free",
+        "{stop}"
+    );
+    tool(&state, "reset", json!({})).await;
+
+    // An agent breakpoint on the report function: the internal one stays hidden, the
+    // agent's is hit and reported, and the stop is still the sanitizer stop.
+    tool(&state, "launch", json!({ "binary": "uaf", "env": clear })).await;
+    let set = tool(
+        &state,
+        "set_breakpoint",
+        json!({ "addr": "__asan::ReportGenericError" }),
+    )
+    .await;
+    assert!(set.get("shares_site_with").is_none(), "{set}");
+    assert!(!set.to_string().contains(&u64::MAX.to_string()), "{set}");
+    let id = set["id"].as_u64().unwrap();
+    let limits = tool(&state, "breakpoint_limits", json!({})).await;
+    assert_eq!(limits["software"]["used"], 1, "{limits}");
+    let stop = cont(&state).await;
+    let r = &stop["stop_reason"];
+    assert_eq!(r["kind"], "sanitizer", "{stop}");
+    assert_eq!(r["breakpoint_id"], id, "{stop}");
+    assert!(r.get("also_hit").is_none(), "{stop}");
+    assert_eq!(r["sanitizer"]["type"], "heap-use-after-free", "{stop}");
+    assert!(!stop.to_string().contains(&u64::MAX.to_string()), "{stop}");
+    tool(&state, "reset", json!({})).await;
+
+    // ASan refuses to start: the launch fails with its reason, and read_output has it.
+    let err = call_tool(
+        "launch",
+        json!({ "binary": "uaf", "env": { "ASAN_OPTIONS": "verbosity=notanumber", "LSAN_OPTIONS": "" } }),
+        &state,
+    )
+    .await
+    .expect_err("an ASan binary that does not start fails the launch");
+    let msg = format!("{err:#}");
+    assert!(msg.contains("ended before its entry point"), "{msg}");
+    assert!(msg.contains("notanumber"), "{msg}");
+    let out = tool(&state, "read_output", json!({})).await;
+    assert!(text(&out["stderr"]["text"]).contains("notanumber"), "{out}");
+
+    // strict on an ASan binary: glibc's malloc settings are left out, and it stops.
+    let launched = tool(
+        &state,
+        "launch",
+        json!({ "binary": "uaf", "env": clear, "memory_profile": "strict" }),
+    )
+    .await;
+    let profile = &launched["profile"];
+    assert_eq!(profile["name"], "strict", "{launched}");
+    assert!(profile["skipped"].is_array(), "{launched}");
+    assert!(
+        profile["env_applied"].get("LD_PRELOAD").is_none(),
+        "{launched}"
+    );
+    assert!(
+        profile["env_applied"].get("GLIBC_TUNABLES").is_none(),
+        "{launched}"
+    );
+    let stop = cont(&state).await;
+    assert_eq!(stop["stop_reason"]["kind"], "sanitizer", "{stop}");
+    tool(&state, "reset", json!({})).await;
+
+    // strict with sanitizer=off: strict applies as on main; when it preloads
+    // libc_malloc_debug, ASan refuses to start and the process exit shows why.
+    let launched = tool(
+        &state,
+        "launch",
+        json!({ "binary": "uaf", "env": clear, "memory_profile": "strict", "sanitizer": "off" }),
+    )
+    .await;
+    assert!(launched["profile"].get("skipped").is_none(), "{launched}");
+    let end = cont_until_gone(&state).await;
+    let out = tool(&state, "read_output", json!({})).await;
+    if launched["profile"]["env_applied"]
+        .get("LD_PRELOAD")
+        .is_some()
+    {
+        assert!(
+            text(&out["stderr"]["text"]).contains("ASan runtime does not come first"),
+            "{end} {out}"
+        );
+    }
 }
