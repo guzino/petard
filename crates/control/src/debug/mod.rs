@@ -60,6 +60,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 pub use memory_profile::MemoryProfile;
+mod asan_shadow;
 mod attach;
 mod attach_stop;
 mod blocked;

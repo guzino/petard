@@ -33,13 +33,14 @@
           },
           "memory_profile": {
             "default": "default",
-            "description": "Allocator and environment profile, a name or an array of names to combine (#506). strict: glibc malloc fills freed memory with 0xa5, tcache off, heap checks (GLIBC_TUNABLES glibc.malloc.perturb=165, tcache_count=0, check=3; LD_PRELOAD libc_malloc_debug.so.0 when the image has it; MALLOC_PERTURB_=165). deterministic: LC_ALL=C and TZ=UTC, ASLR off (refused with aslr: true; the launch fails when ASLR cannot be turned off). Merged with env and the inherited environment: a value from either wins on conflicts, an empty one too (nothing is added to an empty GLIBC_TUNABLES or LD_PRELOAD), and a set MALLOC_PERTURB_ keeps the perturb tunable out. The result echoes profile {name, env_applied, aslr}, also kept on the IR process node. asan comes with #499",
+            "description": "Allocator and environment profile, a name or an array of names to combine (#506). strict: glibc malloc fills freed memory with 0xa5, tcache off, heap checks (GLIBC_TUNABLES glibc.malloc.perturb=165, tcache_count=0, check=3; LD_PRELOAD libc_malloc_debug.so.0 when the image has it; MALLOC_PERTURB_=165). deterministic: LC_ALL=C and TZ=UTC, ASLR off (refused with aslr: true; the launch fails when ASLR cannot be turned off). Merged with env and the inherited environment: a value from either wins on conflicts, an empty one too (nothing is added to an empty GLIBC_TUNABLES or LD_PRELOAD), and a set MALLOC_PERTURB_ keeps the perturb tunable out. asan (AddressSanitizer builds only; refused for any other binary): ASAN_OPTIONS detect_leaks=0:abort_on_error=1:halt_on_error=1 and LSAN_OPTIONS detect_leaks=0, each key only when env or the inherited value does not set it (the options launch sets for a detected ASan build anyway, applied with sanitizer=off too), echoed in env_applied. With asan or a detected ASan build, strict leaves its glibc malloc settings out (skipped). The result echoes profile {name, env_applied, aslr, skipped?, note?}, also kept on the IR process node.",
             "oneOf": [
               {
                 "enum": [
                   "default",
                   "strict",
-                  "deterministic"
+                  "deterministic",
+                  "asan"
                 ],
                 "type": "string"
               },
@@ -48,7 +49,8 @@
                   "enum": [
                     "default",
                     "strict",
-                    "deterministic"
+                    "deterministic",
+                    "asan"
                   ],
                   "type": "string"
                 },
@@ -314,6 +316,63 @@
         "type": "object"
       },
       "name": "write_memory"
+    },
+    {
+      "description": "AddressSanitizer targets only (#500): read ASan's shadow memory for [addr, addr+len) of a stopped target and say whether every byte is addressable, and if not, why. Shadow address (addr >> 3) + offset; the offset is read from __asan_shadow_memory_dynamic_address, else the x86-64 default 0x7fff8000. Returns addressable, first_bad (\"0x...\", the first unaddressable byte), reason (its granule's shadow byte named: addressable (00), partial: first N of 8 bytes addressable (0N), heap left redzone (fa), heap right redzone (fb), freed heap (fd), stack left/mid/right redzone (f1/f2/f3), stack after return (f5), stack use after scope (f8), global redzone (f9), global init order (f6), user poisoned (f7), container overflow (fc), array cookie (ac), intra-object redzone (bb), left/right alloca redzone (ca/cb), ASan internal (fe), unknown poison), region {start, end, class, capped?} (the run of granules with that same shadow byte around first_bad, else around addr; a partially addressable granule is a run of one), map (up to 3 lines of 8 shadow bytes, 64 application bytes each, the granule of interest in brackets), shadow_addr_hex, shadow_offset_hex and shadow_offset_source. Refused on a target without the ASan runtime, and for addresses outside ASan's application memory (the shadow and the shadow gap).",
+      "inputSchema": {
+        "properties": {
+          "addr": {
+            "description": "Address: integer, \"0x..\" hex, symbol, symbol+off, module!symbol, file:line, or a register expression ($rip, $rsp+0x20, *(u64)$rsp)",
+            "type": [
+              "integer",
+              "string"
+            ]
+          },
+          "len": {
+            "default": 8,
+            "description": "Bytes from addr to check",
+            "maximum": 65536,
+            "minimum": 1,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "addr"
+        ],
+        "type": "object"
+      },
+      "name": "asan_shadow"
+    },
+    {
+      "description": "AddressSanitizer targets only (#500): poison (or with unpoison: true, unpoison) [addr, addr+len) in ASan's shadow, as __asan_poison_memory_region / __asan_unpoison_memory_region would, so the target's next access to it stops continue with kind=sanitizer, type use-after-poison. addr must be 8-byte aligned (ASan poisons whole granules; an unaligned addr is refused with the aligned ranges to use instead). Whole granules become f7 (00 to unpoison); a last partial granule is poisoned only when none of its bytes past the range is addressable (else it is left, tail_note says why), and unpoisoned to its first len % 8 bytes. The shadow write is a memory write like write_memory: recorded in the memory ledger (tool asan_poison, before and after bytes) and as an IR Patch node, refused at the exit stop. Returns ok, the shadow write's addr and len, addr_hex, len, unpoison, shadow_addr_hex, granules, shadow_before, shadow_after and tail_note. Refused on a target without the ASan runtime and for addresses outside ASan's application memory.",
+      "inputSchema": {
+        "properties": {
+          "addr": {
+            "description": "Address: integer, \"0x..\" hex, symbol, symbol+off, module!symbol, file:line, or a register expression ($rip, $rsp+0x20, *(u64)$rsp)",
+            "type": [
+              "integer",
+              "string"
+            ]
+          },
+          "len": {
+            "description": "Bytes from addr",
+            "maximum": 1048576,
+            "minimum": 1,
+            "type": "integer"
+          },
+          "unpoison": {
+            "default": false,
+            "description": "Make the range addressable again instead",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "addr",
+          "len"
+        ],
+        "type": "object"
+      },
+      "name": "asan_poison"
     },
     {
       "description": "Get registers (x86_64) of the current thread and pc_location (symbol+off (file:line) of rip). set gp (default): regs holds the general-purpose values as integers (pass them back to set_regs); regs_hex has the same keys as lowercase \"0x...\" strings, for tag bits, alignment and pointer-compression cage bases. set fp: x87 (fcw/fsw/ftw/fop/fip/fdp, top, rounding, precision, raised/unmasked exceptions, st0-st7 as 80-bit hex plus an f64 approximation) and mxcsr (value, hex, rounding, flush_to_zero, denormals_are_zero, raised, unmasked, mask). set sse: mxcsr and xmm0-xmm15. set avx: mxcsr, ymm0-ymm15 and xstate (xstate_bv, xcr0, components, sizes); an error when the CPU has no AVX. set all: regs, regs_hex, x87, mxcsr, xmm, and ymm and xstate when AVX is there. Vector registers are {hex} plus, with view, lanes from lane 0 up. AVX-512 (k0-k7, zmm) is not read.",

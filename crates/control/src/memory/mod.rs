@@ -7,6 +7,7 @@
 //! Route handlers read only the registry and never take the `AppState` lock,
 //! which an MCP `continue` holds while the debuggee runs.
 
+pub mod asan;
 pub mod classify;
 pub mod ledger;
 pub mod reads;

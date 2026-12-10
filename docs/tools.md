@@ -102,7 +102,7 @@ The result reports the effective state, read from `/proc/<pid>/personality` at t
 |---|---|---|
 | `strict` | `GLIBC_TUNABLES=glibc.malloc.perturb=165:glibc.malloc.tcache_count=0:glibc.malloc.check=3`; `LD_PRELOAD` gets `libc_malloc_debug.so.0` when the image has it (glibc 2.34 moved `check` there); `MALLOC_PERTURB_=165` (older glibc) | Uninitialized heap reads (allocated memory is filled with `0x5a`) and stale reads after `free`, which see `0xa5` bytes instead of plausible old data. With the tcache off, a freed chunk is not handed straight back, so it keeps the fill. Heap corruption that glibc's checks detect aborts at the bad call. |
 | `deterministic` | `LC_ALL=C`, `TZ=UTC`; ASLR stays off | Bugs that depend on addresses, locale or time zone: every run sees the same load bases and the same formatting. It is refused with `aslr: true`, which would contradict it. When the persona cannot be changed (a sandbox that refuses `personality`), the launch fails with an error naming the reason and the target is killed: a run with ASLR on would not be deterministic. CPU pinning is C-CON-13 and is not part of this profile. |
-| `asan` | not available yet | Comes with #499 (ASan reports at the bad access). |
+| `asan` | `ASAN_OPTIONS=detect_leaks=0:abort_on_error=1:halt_on_error=1`, `LSAN_OPTIONS=detect_leaks=0` (each key only when the caller's value does not set it) | Memory errors in an AddressSanitizer build, stopped at the bad access with a structured report (#499; see Sanitizers below). These are the options `launch` already sets for a detected ASan build; naming the profile states the intent, records them under `profile.env_applied`, and applies them with `sanitizer: "off"` too. It is refused for a binary without ASan, where these options would do nothing: the error names the detection rule. |
 
 The profile's variables are merged with what the target would get anyway, by one rule: a variable's value from `env`, or else inherited from Petard's environment, wins on every conflict, and an empty value counts as set:
 - `GLIBC_TUNABLES` keeps every tunable already there and adds only the profile's other tunables, placed before them. An empty `GLIBC_TUNABLES` gets nothing added.
@@ -126,7 +126,25 @@ With `sanitizer: "auto"` (the default) `launch` looks for AddressSanitizer befor
 
 The result's `sanitizer` is `{tool: "asan", detected_by, asan_options_added, armed, report_function, report_function_addr_hex, report_functions}` (`armed: false` with a `note` when no report function was found). `sanitizer: "off"` sets none of these options and plants nothing; the `detect_leaks=0` default above still applies.
 
-With `memory_profile: "strict"`, a detected ASan binary does not get strict's glibc malloc settings (the `glibc.malloc.*` tunables, the `libc_malloc_debug.so.0` preload and `MALLOC_PERTURB_`): ASan's allocator replaces glibc's malloc, and ASan refuses to start with that library preloaded ahead of libasan. `profile.skipped` lists them, with a `note`. With `sanitizer: "off"` strict applies them as for any binary, and ASan's refusal shows as the process's exit.
+With `memory_profile: "strict"`, a detected ASan binary does not get strict's glibc malloc settings (the `glibc.malloc.*` tunables, the `libc_malloc_debug.so.0` preload and `MALLOC_PERTURB_`): ASan's allocator replaces glibc's malloc, and ASan refuses to start with that library preloaded ahead of libasan. `profile.skipped` lists them, with a `note`. With `sanitizer: "off"` strict applies them as for any binary, and ASan's refusal shows as the process's exit, unless `asan` is also named (`["strict", "asan"]`), which leaves them out the same way.
+
+#### asan_shadow / asan_poison (#500)
+
+ASan's shadow memory answers "is this pointer still valid, and if not, why" at any stop. Both tools take `addr` in any address form. On x86-64 Linux the shadow byte of `addr` is at `(addr >> 3) + offset`, and each shadow byte describes an 8-byte granule. The offset is read from the target's `__asan_shadow_memory_dynamic_address`; when that is missing or not set yet, the default `0x7fff8000` is used. `shadow_offset_source` says which one applied. Both tools are refused on a target that has no ASan runtime (no `__asan_init` in a loaded module), and for addresses outside ASan's application memory (the shadow itself and the shadow gap).
+
+`asan_shadow {addr, len = 8}` (up to 64 KiB) returns:
+- `addressable`: whether every byte in the range is addressable;
+- `first_bad`: the first byte that is not;
+- `reason`: that byte's shadow byte, named, such as `freed heap (fd)`, `heap left redzone (fa)`, `partial: first 5 of 8 bytes addressable (05)` or `user poisoned (f7)`, with the full ASan legend;
+- `region {start, end, class}`: the run of granules around it that have the same shadow byte, looked for up to 4 KiB each side (`capped: true` when the run reaches that limit);
+- `map`: up to 3 lines of 8 shadow bytes (64 application bytes per line), with the granule of interest in brackets.
+
+`asan_poison {addr, len, unpoison = false}` writes the shadow the same way ASan's `__asan_poison_memory_region` / `__asan_unpoison_memory_region` would. The next access by the target then stops `continue` with `kind: "sanitizer"`, `type: "use-after-poison"`.
+- `addr` must be 8-byte aligned. An unaligned `addr` is refused, and the error names the two aligned ranges to use instead.
+- Whole granules become `f7` when poisoning and `00` when unpoisoning.
+- A last partial granule (`len % 8` bytes) is poisoned only when none of its later bytes is addressable now. Otherwise it is left as it is, because shadow cannot mark the start of a granule bad while its end stays good; `tail_note` says so. Unpoisoning makes its first `len % 8` bytes addressable.
+- The shadow write is a memory write and is gated and recorded like `write_memory`. It is refused at the exit stop, recorded in the memory ledger as tool `asan_poison` with its before and after bytes, recorded as an IR `Patch` node, and counted as review evidence.
+- The result has the shadow write's `addr` and `len`, plus `shadow_addr_hex`, `granules`, `shadow_before` and `shadow_after`.
 
 When ASan finds a bad access, `continue` stops in the report function before the report prints, with the process alive (`read_memory` on the freed or overflowed address works), as `kind = "sanitizer"`:
 
