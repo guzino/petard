@@ -10,6 +10,7 @@ import urllib.error
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+from _host_turn import assert_stub_turn_done  # noqa: E402
 from _human_sign import start_host  # noqa: E402  signs the human-only attach
 from petard_mcp import SurfaceClient  # noqa: E402
 
@@ -28,8 +29,10 @@ def main() -> int:
         code, started = attached
         assert code == 200, started
         idle = client.wait_idle()
-        assert idle.get("status") == "idle", idle
-        assert int(idle.get("turns_completed") or 0) >= 1, idle
+        # The stub turn's `project` is refused by the review gate (#801): that ends it
+        # too; any other error fails.
+        if assert_stub_turn_done(idle) == "idle":
+            assert int(idle.get("turns_completed") or 0) >= 1, idle
 
     _, before = client.request("GET", "/events/recent")
     before_ops = len(
@@ -53,7 +56,7 @@ def main() -> int:
     )
     assert code == 200, chat
     after = client.wait_idle()
-    assert after.get("status") == "idle", after
+    chat_turn = assert_stub_turn_done(after)
 
     _, events = client.request("GET", "/events/recent")
     after_ops = len(
@@ -68,6 +71,7 @@ def main() -> int:
         "PETARD MCP DRIVE SMOKE OK",
         {
             "project": project.get("id"),
+            "chat_turn": chat_turn,
             "ops_before": before_ops,
             "ops_after": after_ops,
             "provider": after.get("provider"),

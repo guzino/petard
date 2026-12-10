@@ -254,10 +254,7 @@ impl DebugSession {
         self.ir.clear_session_runtime();
         let mut out = serde_json::json!({ "ok": true, "killed": pids });
         // A trigger still driving a target that is gone now (#771).
-        let triggers = self.kill_triggers(None, "reset");
-        if !triggers.is_empty() {
-            out["triggers_killed"] = serde_json::json!(triggers);
-        }
+        self.kill_triggers(None, "reset").add_to(&mut out);
         Ok(out)
     }
 }

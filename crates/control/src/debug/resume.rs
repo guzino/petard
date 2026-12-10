@@ -127,19 +127,24 @@ impl DebugSession {
     }
 
     /// SIGKILL the process group of each trigger still running that a `continue` of
-    /// `pid` (every target when `None`) started (#771). Returns their ids.
-    pub(super) fn kill_triggers(&mut self, pid: Option<i32>, why: &'static str) -> Vec<u64> {
-        let mut killed = Vec::new();
+    /// `pid` (every target when `None`) started (#771), and wait briefly for their
+    /// reapers: only the ids that died of it are reported killed (#807).
+    pub(super) fn kill_triggers(
+        &mut self,
+        pid: Option<i32>,
+        why: &'static str,
+    ) -> crate::trigger::Killed {
+        let mut signalled = Vec::new();
         self.triggers.retain(|(owner, trigger)| {
             if pid.is_some_and(|p| p != *owner) {
                 return !trigger.ended();
             }
             if trigger.kill(why) {
-                killed.push(trigger.id());
+                signalled.push(trigger.clone());
             }
             false
         });
-        killed
+        crate::trigger::confirm_kills(&signalled, crate::trigger::KILL_CONFIRM_WAIT)
     }
 
     /// `continue`, resuming by itself past false conditions and logging breakpoints.
