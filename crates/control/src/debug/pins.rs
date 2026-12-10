@@ -1,0 +1,731 @@
+// Copyright 2026 Guzino (https://github.com/guzino)
+// SPDX-License-Identifier: Apache-2.0
+
+//! Pinned memory ranges and what changed in them between stops (#501).
+//!
+//! `pin_memory` records a range (by address, or by a DWARF type's size) and its bytes.
+//! Every stop handed back to the agent (`continue`, `step`) re-reads each pin of that
+//! target with one `process_vm_readv` and lists in `stop_reason.changed` what differs
+//! from the previous stop: per field when the pin has a type, else per byte span. The
+//! stop also carries `maps_changed`, the mappings added and removed since the previous
+//! stop. Auto-resumed hits (log breakpoints, false conditions) are never annotated, so
+//! they read nothing. `memory_diff` compares on demand: against the previous stop, the
+//! bytes at pin time, or the same range in another traced target (a fork child).
+//!
+//! Pins belong to a target pid. An exec drops them (the old image's addresses name
+//! nothing in the new one; the stop lists them in `pins_dropped`); a pin whose range
+//! cannot be read stays a pin and reports `unreadable`. Pins of a target that exited
+//! keep their last snapshot until the next `pin_memory` or `unpin_memory`. The caps are
+//! per session.
+
+use super::type_layout::kind_value;
+use super::*;
+
+/// At most this many pins in the session.
+pub(super) const MAX_PINS: usize = 32;
+/// At most this many pinned bytes in the session.
+pub(super) const MAX_PIN_BYTES: usize = 64 * 1024;
+/// `stop_reason.changed` lists at most this many rows; `changed_total` counts them all.
+const STOP_ROWS: usize = 20;
+/// `memory_diff` lists at most this many rows.
+const DIFF_ROWS: usize = 200;
+/// `maps_changed` names at most this many added and this many removed regions.
+const MAPS_ROWS: usize = 5;
+/// Old and new bytes are shown up to this many bytes per row.
+const HEX_BYTES: usize = 32;
+/// Changed bytes this close (fewer equal bytes between them) are one span.
+const SPAN_GAP: usize = 4;
+/// Nested members are expanded this deep for field attribution.
+const TYPE_DEPTH: usize = 8;
+
+/// One leaf member of a pin's type: where its bytes are and how they read.
+#[derive(Debug, Clone)]
+struct Field {
+    name: String,
+    offset: usize,
+    size: usize,
+    /// `signed`, `unsigned`, `float` or `pointer` for scalars.
+    kind: Option<&'static str>,
+    /// `(bit_offset, bit_size)` from the start of the pin, for a bitfield.
+    bits: Option<(u64, u64)>,
+}
+
+#[derive(Debug, Clone)]
+struct Pin {
+    id: u64,
+    pid: i32,
+    addr: u64,
+    len: usize,
+    type_name: Option<String>,
+    label: Option<String>,
+    fields: Vec<Field>,
+    /// The bytes when it was pinned.
+    pinned: Vec<u8>,
+    /// The bytes at the last stop reported (or at pin time).
+    last: Vec<u8>,
+    /// Why the range could not be read at the last stop, until it can be again.
+    unreadable: Option<String>,
+}
+
+/// The session's pins and each target's mappings at its last reported stop.
+#[derive(Default)]
+pub(super) struct PinStore {
+    pins: BTreeMap<u64, Pin>,
+    next_id: u64,
+    /// Region identities (`start-end perms offset inode path`) at the last stop, by pid.
+    maps: HashMap<i32, Vec<String>>,
+    /// Pins an exec dropped, by pid, for the next stop's `pins_dropped`.
+    dropped: HashMap<i32, Vec<Value>>,
+}
+
+impl PinStore {
+    fn bytes(&self) -> usize {
+        self.pins.values().map(|p| p.len).sum()
+    }
+
+    /// An exec in `pid`: its pins name the old image's memory, so they go, and the next
+    /// stop lists them; its mappings start over.
+    pub(super) fn exec(&mut self, pid: i32) {
+        let gone: Vec<u64> = self
+            .pins
+            .values()
+            .filter(|p| p.pid == pid)
+            .map(|p| p.id)
+            .collect();
+        for id in gone {
+            if let Some(p) = self.pins.remove(&id) {
+                let mut row = serde_json::json!({
+                    "pin": p.id,
+                    "addr_hex": format!("0x{:x}", p.addr),
+                    "len": p.len,
+                    "reason": "exec",
+                });
+                if let Some(label) = &p.label {
+                    row["label"] = label.clone().into();
+                }
+                self.dropped.entry(pid).or_default().push(row);
+            }
+        }
+        self.maps.remove(&pid);
+    }
+}
+
+fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// `bytes` as hex, at most `HEX_BYTES` of them.
+fn hex_capped(bytes: &[u8]) -> String {
+    hex(&bytes[..bytes.len().min(HEX_BYTES)])
+}
+
+fn region_key(r: &memory::MemRegion) -> String {
+    format!(
+        "0x{:x}-0x{:x} {} {:x} {} {}",
+        r.start, r.end, r.perms, r.offset, r.inode, r.path
+    )
+}
+
+/// A region as the agent reads it: `0x..-0x.. perms path` (`anon` when it has none).
+fn region_line(key: &str) -> String {
+    let mut parts = key.splitn(5, ' ');
+    let range = parts.next().unwrap_or_default();
+    let perms = parts.next().unwrap_or_default();
+    let path = parts.nth(2).filter(|p| !p.is_empty()).unwrap_or("anon");
+    format!("{range} {perms} {path}")
+}
+
+/// The value of `field` in `bytes` (the whole pin), or `None` when it is not a scalar.
+fn field_value(field: &Field, bytes: &[u8]) -> Option<String> {
+    let at = |off: usize, n: usize| -> Option<u64> {
+        let slice = bytes.get(off..off + n)?;
+        let mut word = [0u8; 8];
+        word[..n].copy_from_slice(slice);
+        Some(u64::from_le_bytes(word))
+    };
+    if let Some((bit_offset, bit_size)) = field.bits {
+        if bit_size == 0 || bit_size > 56 {
+            return None;
+        }
+        let first = (bit_offset / 8) as usize;
+        let shift = bit_offset % 8;
+        let n = ((shift + bit_size).div_ceil(8) as usize).min(8);
+        let raw = at(first, n)? >> shift;
+        return Some(format!("{}", raw & ((1u64 << bit_size) - 1)));
+    }
+    match (field.kind, field.size) {
+        (Some(kind), n @ 1..=8) => Some(kind_value(at(field.offset, n)?, n as u64, kind)),
+        _ => None,
+    }
+}
+
+/// The byte range of `field` inside a pin of `len` bytes.
+fn field_bytes(field: &Field, len: usize) -> std::ops::Range<usize> {
+    let (start, end) = match field.bits {
+        Some((bit_offset, bit_size)) => (
+            (bit_offset / 8) as usize,
+            (bit_offset + bit_size).div_ceil(8) as usize,
+        ),
+        None => (field.offset, field.offset + field.size),
+    };
+    start.min(len)..end.min(len)
+}
+
+/// What differs between `old` and `new` (the same pin's bytes): one row per changed
+/// field when the pin has a type (bytes no field covers, padding, as spans), else one
+/// row per span of changed bytes.
+fn diff_rows(pin: &Pin, old: &[u8], new: &[u8]) -> Vec<Value> {
+    let len = old.len().min(new.len());
+    let mut rows = Vec::new();
+    // The common case, one compare: nothing changed.
+    if old[..len] == new[..len] {
+        return rows;
+    }
+    let mut covered = vec![false; len];
+    let base = |row: &mut Value| {
+        row["pin"] = pin.id.into();
+        if let Some(label) = &pin.label {
+            row["label"] = label.clone().into();
+        }
+    };
+    for field in &pin.fields {
+        let range = field_bytes(field, len);
+        if range.is_empty() {
+            continue;
+        }
+        let changed = old[range.clone()] != new[range.clone()];
+        let bits_changed = field
+            .bits
+            .is_some_and(|_| field_value(field, old) != field_value(field, new));
+        for c in &mut covered[range.clone()] {
+            *c = true;
+        }
+        if !(changed && (field.bits.is_none() || bits_changed)) {
+            continue;
+        }
+        let mut row = serde_json::json!({});
+        base(&mut row);
+        row["field"] = field.name.clone().into();
+        row["addr_hex"] = format!("0x{:x}", pin.addr + range.start as u64).into();
+        match (field_value(field, old), field_value(field, new)) {
+            (Some(o), Some(n)) => {
+                row["old"] = o.into();
+                row["new"] = n.into();
+            }
+            _ => {
+                row["old_hex"] = hex_capped(&old[range.clone()]).into();
+                row["new_hex"] = hex_capped(&new[range.clone()]).into();
+                if range.len() > HEX_BYTES {
+                    row["bytes"] = range.len().into();
+                }
+            }
+        }
+        rows.push(row);
+    }
+    let mut i = 0;
+    while i < len {
+        if covered[i] || old[i] == new[i] {
+            i += 1;
+            continue;
+        }
+        let start = i;
+        let mut end = i;
+        let mut j = i + 1;
+        while j < len && j - end <= SPAN_GAP {
+            if !covered[j] && old[j] != new[j] {
+                end = j;
+            }
+            j += 1;
+        }
+        let mut row = serde_json::json!({});
+        base(&mut row);
+        row["addr_hex"] = format!("0x{:x}", pin.addr + start as u64).into();
+        row["span"] = format!("+0x{start:x}..+0x{end:x}").into();
+        row["old_hex"] = hex_capped(&old[start..=end]).into();
+        row["new_hex"] = hex_capped(&new[start..=end]).into();
+        if end + 1 - start > HEX_BYTES {
+            row["bytes"] = (end + 1 - start).into();
+        }
+        rows.push(row);
+        i = end + 1;
+    }
+    rows
+}
+
+/// The leaf members of a type layout, for field attribution: members that have members
+/// of their own (`hdr` of `hdr.len`, a base class) are covered by those.
+fn leaf_fields(members: &[crate::symbols::Member]) -> Vec<Field> {
+    let parent = |name: &str| {
+        members.iter().any(|m| {
+            m.name.len() > name.len()
+                && m.name.starts_with(name)
+                && matches!(m.name.as_bytes()[name.len()], b'.' | b'[')
+        })
+    };
+    members
+        .iter()
+        .filter(|m| !parent(&m.name))
+        .filter_map(|m| {
+            let offset = m.offset? as usize;
+            let bits = m.bit_size.zip(m.bit_offset).map(|(size, off)| (off, size));
+            let size = match bits {
+                Some(_) => 0,
+                None => m.size? as usize,
+            };
+            Some(Field {
+                name: m.name.clone(),
+                offset,
+                size,
+                kind: m.kind.map(|k| k.as_str()),
+                bits,
+            })
+        })
+        .collect()
+}
+
+impl DebugSession {
+    /// The bytes of `len` at `addr` in target `pid`, read through a task that can reach
+    /// its memory.
+    fn read_pin_range(&self, pid: i32, addr: u64, len: usize) -> Result<Vec<u8>> {
+        let slot = self
+            .targets
+            .get(&pid)
+            .ok_or_else(|| anyhow!("pid {pid} is not a target of this session"))?;
+        let mut buf = vec![0u8; len];
+        read_proc_mem(slot.mem_task(), addr, &mut buf)?;
+        Ok(buf)
+    }
+
+    /// Pins of targets that are gone keep their snapshot until the agent pins or unpins
+    /// again.
+    fn prune_pins_of_gone_targets(&mut self) {
+        let targets = &self.targets;
+        self.pins.pins.retain(|_, p| targets.contains_key(&p.pid));
+        self.pins.maps.retain(|pid, _| targets.contains_key(pid));
+        self.pins.dropped.retain(|pid, _| targets.contains_key(pid));
+    }
+
+    fn pin_json(&self, p: &Pin) -> Value {
+        let mut v = serde_json::json!({
+            "pin_id": p.id,
+            "target": memory::target_id(p.pid),
+            "live": self.targets.contains_key(&p.pid),
+            "addr": p.addr,
+            "addr_hex": format!("0x{:x}", p.addr),
+            "len": p.len,
+        });
+        if let Some(t) = &p.type_name {
+            v["type"] = t.clone().into();
+            v["fields"] = p.fields.len().into();
+        }
+        if let Some(label) = &p.label {
+            v["label"] = label.clone().into();
+        }
+        if let Some(why) = &p.unreadable {
+            v["unreadable"] = true.into();
+            v["error"] = why.clone().into();
+        }
+        v
+    }
+
+    /// `pin_memory`: pin `len` bytes at `addr` of the active target, or `sizeof(type)`
+    /// when only `type` is given, and keep their bytes.
+    pub fn pin_memory(
+        &mut self,
+        addr_arg: &Value,
+        len: Option<u64>,
+        type_name: Option<&str>,
+        label: Option<&str>,
+    ) -> Result<Value> {
+        let pid = self.require_live_pid()?.as_raw();
+        self.prune_pins_of_gone_targets();
+        let addr = self.resolve_addr(addr_arg)?;
+        let type_name = type_name.map(str::trim).filter(|t| !t.is_empty());
+        let (resolved, fields, type_size) = match type_name {
+            Some(name) => {
+                let path = self
+                    .resolver()?
+                    .main_module_path()
+                    .map_err(|e| anyhow!(e))?;
+                let (resolved, size, members) =
+                    crate::symbols::type_layout_live(&path, name, TYPE_DEPTH, None)?;
+                (Some(resolved), leaf_fields(&members), size)
+            }
+            None => (None, Vec::new(), None),
+        };
+        let len = match (len, type_size) {
+            (Some(n), _) => n,
+            (None, Some(n)) => n,
+            (None, None) if resolved.is_some() => {
+                bail!(
+                    "type {} has no size in DWARF; pass len",
+                    resolved.unwrap_or_default()
+                )
+            }
+            (None, None) => bail!("len required (or a type whose size gives it)"),
+        };
+        if len == 0 {
+            bail!("len must be at least 1");
+        }
+        let len = usize::try_from(len).unwrap_or(usize::MAX);
+        if self.pins.pins.len() >= MAX_PINS {
+            bail!("at most {MAX_PINS} pins per session; unpin_memory one first");
+        }
+        let used = self.pins.bytes();
+        if len > MAX_PIN_BYTES.saturating_sub(used) {
+            bail!(
+                "at most {MAX_PIN_BYTES} pinned bytes per session: {used} are pinned, \
+                 {len} more do not fit; unpin_memory or pin fewer bytes"
+            );
+        }
+        let bytes = self
+            .read_pin_range(pid, addr, len)
+            .with_context(|| format!("cannot read {len} bytes at 0x{addr:x} to pin them"))?;
+        self.pins.next_id += 1;
+        let id = self.pins.next_id;
+        let pin = Pin {
+            id,
+            pid,
+            addr,
+            len,
+            type_name: resolved,
+            label: label.map(str::to_string).filter(|l| !l.is_empty()),
+            fields,
+            pinned: bytes.clone(),
+            last: bytes,
+            unreadable: None,
+        };
+        let mut out = self.pin_json(&pin);
+        out["pins"] = (self.pins.pins.len() + 1).into();
+        out["pinned_bytes"] = (used + len).into();
+        self.pins.pins.insert(id, pin);
+        Ok(out)
+    }
+
+    /// `unpin_memory {pin_id}` or `{pin_id: "all"}`.
+    pub fn unpin_memory(&mut self, which: &Value) -> Result<Value> {
+        let removed: Vec<u64> = match which {
+            Value::String(s) if s == "all" => {
+                let ids = self.pins.pins.keys().copied().collect();
+                self.pins.pins.clear();
+                ids
+            }
+            v => {
+                let id = v
+                    .as_u64()
+                    .ok_or_else(|| anyhow!("pin_id must be a pin id or \"all\", got {v}"))?;
+                self.pins
+                    .pins
+                    .remove(&id)
+                    .ok_or_else(|| anyhow!("no pin {id}; list_pins shows the pins"))?;
+                vec![id]
+            }
+        };
+        self.prune_pins_of_gone_targets();
+        Ok(serde_json::json!({
+            "unpinned": removed,
+            "pins": self.pins.pins.len(),
+            "pinned_bytes": self.pins.bytes(),
+        }))
+    }
+
+    /// `list_pins`: every pin of the session, with the caps.
+    pub fn list_pins(&self) -> Value {
+        let pins: Vec<Value> = self.pins.pins.values().map(|p| self.pin_json(p)).collect();
+        serde_json::json!({
+            "pins": pins,
+            "count": self.pins.pins.len(),
+            "pinned_bytes": self.pins.bytes(),
+            "max_pins": MAX_PINS,
+            "max_pinned_bytes": MAX_PIN_BYTES,
+        })
+    }
+
+    /// `memory_diff`: pins of the active target (or `pin_id`) now against the last
+    /// stop, the bytes at pin time, or the same range in another traced target.
+    pub fn memory_diff(
+        &mut self,
+        pin_id: Option<u64>,
+        since: Option<&str>,
+        against: Option<&str>,
+    ) -> Result<Value> {
+        let pins: Vec<Pin> = match pin_id {
+            Some(id) => vec![self
+                .pins
+                .pins
+                .get(&id)
+                .cloned()
+                .ok_or_else(|| anyhow!("no pin {id}; list_pins shows the pins"))?],
+            None => {
+                let pid = self
+                    .active_pid
+                    .ok_or_else(|| anyhow!("no target process; call launch or attach first"))?;
+                self.pins
+                    .pins
+                    .values()
+                    .filter(|p| p.pid == pid)
+                    .cloned()
+                    .collect()
+            }
+        };
+        if pins.is_empty() {
+            bail!("no pins on this target; pin_memory first");
+        }
+        let other = match against {
+            Some(target) => {
+                let pid = memory::parse_target(target)
+                    .ok_or_else(|| anyhow!("against.target must be pid:<N>, got {target}"))?;
+                if !self.targets.contains_key(&pid) {
+                    bail!(
+                        "pid {pid} is not a target of this session: attach it (a fork child) \
+                         or launch it first"
+                    );
+                }
+                Some(pid)
+            }
+            None => None,
+        };
+        let since = match (since, other) {
+            (_, Some(_)) => "against",
+            (None | Some("last_stop"), None) => "last_stop",
+            (Some("pin"), None) => "pin",
+            (Some(s), None) => bail!("since must be \"last_stop\" or \"pin\", got {s}"),
+        };
+        let mut rows = Vec::new();
+        let mut per_pin = Vec::new();
+        for pin in &pins {
+            let live = self.targets.contains_key(&pin.pid);
+            let now = if live {
+                self.read_pin_range(pin.pid, pin.addr, pin.len)
+            } else {
+                Ok(pin.last.clone())
+            };
+            let mut summary = serde_json::json!({ "pin": pin.id, "live": live });
+            let now = match now {
+                Ok(b) => b,
+                Err(e) => {
+                    summary["unreadable"] = true.into();
+                    summary["error"] = format!("{e:#}").into();
+                    per_pin.push(summary);
+                    continue;
+                }
+            };
+            let old = match other {
+                Some(pid) => match self.read_pin_range(pid, pin.addr, pin.len) {
+                    Ok(b) => b,
+                    Err(e) => {
+                        summary["unreadable_in_other"] = true.into();
+                        summary["error"] = format!("{e:#}").into();
+                        per_pin.push(summary);
+                        continue;
+                    }
+                },
+                None if since == "pin" => pin.pinned.clone(),
+                None => pin.last.clone(),
+            };
+            let found = diff_rows(pin, &old, &now);
+            summary["changed"] = found.len().into();
+            per_pin.push(summary);
+            rows.extend(found);
+        }
+        let total = rows.len();
+        rows.truncate(DIFF_ROWS);
+        let mut out = serde_json::json!({
+            "since": since,
+            "pins": per_pin,
+            "changed": rows,
+            "changed_total": total,
+        });
+        if let Some(pid) = other {
+            // Rows read `old` from that target and `new` from this one.
+            out["against"] = memory::target_id(pid).into();
+        }
+        if total > DIFF_ROWS {
+            out["truncated"] = true.into();
+        }
+        Ok(out)
+    }
+
+    /// At a stop handed back to the agent: what changed in `pid`'s pins since its
+    /// previous stop (`changed`), the mappings added and removed (`maps_changed`), and
+    /// the pins an exec dropped (`pins_dropped`). Each pin's snapshot moves to now.
+    pub(super) fn pins_at_stop(
+        &mut self,
+        reason: &mut StopReason,
+        pid: i32,
+        gone: bool,
+        regions: Option<&[memory::MemRegion]>,
+    ) {
+        if let Some(dropped) = self.pins.dropped.remove(&pid) {
+            reason.pins_dropped = Some(dropped);
+        }
+        if gone || !self.targets.contains_key(&pid) {
+            return;
+        }
+        if let Some(regions) = regions {
+            let now: Vec<String> = regions.iter().map(region_key).collect();
+            if let Some(before) = self.pins.maps.get(&pid) {
+                let old: BTreeSet<&String> = before.iter().collect();
+                let new: BTreeSet<&String> = now.iter().collect();
+                let added: Vec<&&String> = new.difference(&old).collect();
+                let removed: Vec<&&String> = old.difference(&new).collect();
+                if !added.is_empty() || !removed.is_empty() {
+                    let lines = |list: &[&&String]| -> Vec<String> {
+                        list.iter()
+                            .take(MAPS_ROWS)
+                            .map(|k| region_line(k))
+                            .collect()
+                    };
+                    reason.maps_changed = Some(serde_json::json!({
+                        "added": added.len(),
+                        "removed": removed.len(),
+                        "added_regions": lines(&added),
+                        "removed_regions": lines(&removed),
+                    }));
+                }
+            }
+            self.pins.maps.insert(pid, now);
+        }
+        // The task to read through, picked once per stop (it looks at /proc).
+        let Some(via) = self.targets.get(&pid).map(TargetSlot::mem_task) else {
+            return;
+        };
+        let mut rows = Vec::new();
+        for pin in self.pins.pins.values_mut().filter(|p| p.pid == pid) {
+            let mut now = vec![0u8; pin.len];
+            let read = read_proc_mem(via, pin.addr, &mut now).map(|()| now);
+            match read {
+                Ok(now) => {
+                    rows.extend(diff_rows(pin, &pin.last, &now));
+                    pin.last = now;
+                    pin.unreadable = None;
+                }
+                Err(e) => {
+                    // Reported when it becomes unreadable; it stays a pin, and the next
+                    // readable stop is diffed against the last bytes read.
+                    if pin.unreadable.is_none() {
+                        let mut row = serde_json::json!({
+                            "pin": pin.id,
+                            "addr_hex": format!("0x{:x}", pin.addr),
+                            "unreadable": true,
+                            "error": format!("{e:#}"),
+                        });
+                        if let Some(label) = &pin.label {
+                            row["label"] = label.clone().into();
+                        }
+                        rows.push(row);
+                    }
+                    pin.unreadable = Some(format!("{e:#}"));
+                }
+            }
+        }
+        if !rows.is_empty() {
+            let total = rows.len();
+            rows.truncate(STOP_ROWS);
+            if total > STOP_ROWS {
+                reason.changed_truncated = Some(true);
+                reason.changed_total = Some(total);
+            }
+            reason.changed = Some(rows);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn pin(fields: Vec<Field>, len: usize) -> Pin {
+        Pin {
+            id: 1,
+            pid: 1,
+            addr: 0x1000,
+            len,
+            type_name: None,
+            label: None,
+            fields,
+            pinned: vec![0; len],
+            last: vec![0; len],
+            unreadable: None,
+        }
+    }
+
+    fn field(name: &str, offset: usize, size: usize, kind: Option<&'static str>) -> Field {
+        Field {
+            name: name.into(),
+            offset,
+            size,
+            kind,
+            bits: None,
+        }
+    }
+
+    #[test]
+    fn untyped_pins_report_merged_byte_spans() {
+        let p = pin(Vec::new(), 32);
+        let old = vec![0u8; 32];
+        let mut new = old.clone();
+        new[8] = 1;
+        new[11] = 2;
+        new[20] = 3;
+        let rows = diff_rows(&p, &old, &new);
+        assert_eq!(rows.len(), 2, "{rows:?}");
+        assert_eq!(rows[0]["span"], "+0x8..+0xb");
+        assert_eq!(rows[0]["old_hex"], "00000000");
+        assert_eq!(rows[0]["new_hex"], "01000002");
+        assert_eq!(rows[0]["addr_hex"], "0x1008");
+        assert_eq!(rows[1]["span"], "+0x14..+0x14");
+        assert!(diff_rows(&p, &old, &old).is_empty());
+    }
+
+    #[test]
+    fn typed_pins_report_fields_with_values_and_padding_as_spans() {
+        let mut bits = field("flag", 0, 0, Some("unsigned"));
+        bits.bits = Some((12 * 8 + 1, 3));
+        let p = pin(
+            vec![
+                field("a", 0, 4, Some("signed")),
+                field("b", 8, 4, Some("unsigned")),
+                field("name", 16, 8, None),
+                bits,
+            ],
+            24,
+        );
+        let mut old = vec![0u8; 24];
+        old[0..4].copy_from_slice(&5i32.to_le_bytes());
+        let mut new = old.clone();
+        new[0..4].copy_from_slice(&(-3i32).to_le_bytes());
+        new[5] = 9; // padding
+        new[16] = b'x';
+        new[12] = 0b0000_1010; // flag = 0b101
+        let rows = diff_rows(&p, &old, &new);
+        let fields: Vec<&str> = rows.iter().filter_map(|r| r["field"].as_str()).collect();
+        assert_eq!(fields, ["a", "name", "flag"], "{rows:?}");
+        assert_eq!(rows[0]["old"], "5");
+        assert_eq!(rows[0]["new"], "-3");
+        assert_eq!(rows[1]["new_hex"], "7800000000000000");
+        assert_eq!(rows[2]["old"], "0");
+        assert_eq!(rows[2]["new"], "5");
+        assert_eq!(rows[3]["span"], "+0x5..+0x5", "{rows:?}");
+    }
+
+    #[test]
+    fn long_changes_are_capped_and_counted() {
+        let p = pin(Vec::new(), 100);
+        let old = vec![0u8; 100];
+        let new = vec![1u8; 100];
+        let rows = diff_rows(&p, &old, &new);
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0]["old_hex"].as_str().unwrap().len(), HEX_BYTES * 2);
+        assert_eq!(rows[0]["bytes"], 100);
+    }
+
+    #[test]
+    fn region_lines_name_range_perms_and_path() {
+        assert_eq!(region_line("0x10-0x20 rw-p 0 0 "), "0x10-0x20 rw-p anon");
+        assert_eq!(
+            region_line("0x10-0x20 r-xp 1000 77 /usr/lib/libm.so.6"),
+            "0x10-0x20 r-xp /usr/lib/libm.so.6"
+        );
+    }
+}

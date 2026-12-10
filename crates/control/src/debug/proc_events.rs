@@ -143,6 +143,7 @@ impl DebugSession {
         }
         self.sanitizer_abort(&mut reason, pid);
         self.drain_proc_events(&mut reason, pid);
+        self.pins_at_stop(&mut reason, pid, gone, stop_regions.as_deref());
         (reason, stop_regions)
     }
 
@@ -378,6 +379,8 @@ impl DebugSession {
         old.sort_by_key(|bp| bp.id);
         self.symbols.forget_process(pid);
         self.start_hit_log(pid, "exec");
+        // Pins name the old image's memory (#501): dropped, listed on the next stop.
+        self.pins.exec(pid);
         let t = Pid::from_raw(tid);
         let mut reresolved = Vec::new();
         let mut dropped = Vec::new();
