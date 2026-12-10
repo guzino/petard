@@ -424,7 +424,9 @@ impl DebugSession {
             "software" | "soft" | "" => {
                 // A second breakpoint on one address shares the first one's site: its
                 // int3 is no program text (#576).
-                let sharing = self.active_slot()?.software_ids_at(addr);
+                // The internal ASan report breakpoint (#499) is not the agent's to see.
+                let mut sharing = self.active_slot()?.software_ids_at(addr);
+                sharing.retain(|&id| !is_sanitizer_bp(id));
                 let original = match self.active_slot()?.planted_original(addr) {
                     Some(o) => o,
                     None => {
@@ -537,7 +539,9 @@ impl DebugSession {
             .map(|s| {
                 s.breakpoints
                     .values()
-                    .filter(|b| matches!(b.kind, BreakpointKind::Software))
+                    .filter(|b| {
+                        matches!(b.kind, BreakpointKind::Software) && !is_sanitizer_bp(b.id)
+                    })
                     .count()
             })
             .unwrap_or(0);
@@ -560,6 +564,9 @@ impl DebugSession {
     }
 
     pub fn remove_breakpoint(&mut self, id: u64) -> Result<serde_json::Value> {
+        if is_sanitizer_bp(id) {
+            bail!("unknown breakpoint id {id}");
+        }
         let via = self.mem_pid()?;
         let slot = self.active_slot_mut()?;
         let bp = slot

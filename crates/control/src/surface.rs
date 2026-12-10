@@ -2038,6 +2038,7 @@ mod tests {
                     None,
                     false,
                     crate::debug::StopAtExit::Never,
+                    crate::debug::SanitizerMode::Auto,
                 )
                 .unwrap()["pid"]
                 .as_i64()

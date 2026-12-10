@@ -515,6 +515,7 @@ fn refused_personality_is_reported_and_the_launch_goes_on() {
                 None,
                 false,
                 StopAtExit::Process,
+                SanitizerMode::Auto,
             )
             .expect("launch goes on");
         let _ = s.reset();
@@ -562,6 +563,7 @@ impl Owner {
                     None,
                     false,
                     StopAtExit::Process,
+                    SanitizerMode::Auto,
                 )
                 .expect("launch")["pid"]
                 .as_i64()
