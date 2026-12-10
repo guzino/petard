@@ -992,6 +992,29 @@
       "name": "list_threads"
     },
     {
+      "description": "What every thread of the stopped target waits on and who holds it, with the wait-for cycles (deadlocks), in one call (#456). Read-only. Per thread: tid, state, blocked_in (the syscall it is blocked in, null when it was running), primitive for futex waits (mutex, condvar, rwlock, pthread_join, semaphore, lll_lock (a glibc-internal lock), futex), on (the object named: mutex g_a (0x...), condvar, thread 1234 for a join, fd 3 (pipe:[..]) for fd waits), object_addr, owner_tid (a mutex's __data.__owner, a PI futex word's TID bits, the joined thread), at (the first frame outside libc: where the program waits), frames (the innermost labels the primitive was matched on). The primitive comes from glibc entry points among the innermost frames, else from memory: a futex word inside a thread's TCB whose value is that tid is a join, a word whose owner field names a thread of the target a mutex. owner_exited: the mutex owner is no longer a thread. running: true when the thread was stopped in user space (busy-spin candidate, at its location). cycles: [[tid, ...]] the wait-for cycles (Tarjan SCC over waiter -> owner edges, a thread waiting on itself included); deadlocked: cycles is non-empty; waits_on_running: waiters whose owner is running (a long critical section or a livelock, not a deadlock). mutex_owner_offset(_from): dwarf when the program's DWARF has pthread_mutex_t, else glibc_x86_64 (+8). Condvars and semaphores have no owner (waiters only); rwlock owners are not derived. runtime: native, or go with a note (OS-thread census is not meaningful for Go). Stop the target first (continue {timeout_ms} or stop).",
+      "inputSchema": {
+        "properties": {
+          "frames": {
+            "default": 4,
+            "description": "Innermost frames searched for the glibc entry point that names a futex wait",
+            "maximum": 16,
+            "minimum": 1,
+            "type": "integer"
+          },
+          "tids": {
+            "description": "Only report these threads (cycles and owners are still computed over every thread)",
+            "items": {
+              "type": "integer"
+            },
+            "type": "array"
+          }
+        },
+        "type": "object"
+      },
+      "name": "thread_census"
+    },
+    {
       "description": "Incremental IR change log since a prior version (needs_full if ring buffer missed).",
       "inputSchema": {
         "properties": {

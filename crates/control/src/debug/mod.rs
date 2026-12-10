@@ -63,6 +63,7 @@ mod attach;
 mod attach_stop;
 mod blocked;
 mod breakpoints;
+mod census;
 mod fault;
 mod file_image;
 mod force_return;
