@@ -376,6 +376,32 @@ async fn continue_trigger_is_killed_by_reset_and_detach() {
     assert_no_leftovers(&trigger).await;
 }
 
+/// #807: a `detach` that fails still kills the target's running triggers, and says so.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn continue_trigger_is_killed_by_a_failed_detach() {
+    let _serial = crate::tracer::TEST_SERIAL.lock().await;
+    let (state, _port, pid) = server("debug-continue-trigger-detach-fails", true).await;
+    let trigger = running_trigger(&state).await;
+    *crate::debug::DETACH_FAILS_FOR_TEST.lock().unwrap() = Some(pid);
+    let err = call_tool("detach", json!({}), &state)
+        .await
+        .expect_err("the forced detach failure");
+    let err = format!("{err:#}");
+    assert!(
+        crate::debug::DETACH_FAILS_FOR_TEST
+            .lock()
+            .unwrap()
+            .is_none(),
+        "hook unused: {err}"
+    );
+    let status = ended_status(&trigger).await;
+    assert_eq!(status["stopped_by"], "detach", "{status}");
+    assert_no_leftovers(&trigger).await;
+    assert!(err.contains(&format!("[{}]", trigger["id"])), "{err}");
+    // Still attached: reset ends it.
+    tool(&state, "reset", json!({})).await;
+}
+
 /// #771: `continue {trigger}` that fails before resuming (the target has exited) says
 /// the trigger did not run, as a held stop does.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

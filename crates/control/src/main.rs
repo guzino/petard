@@ -186,12 +186,13 @@ async fn main() -> Result<()> {
     Ok(())
 }
 
-/// Kills the process group of every trigger still running when dropped.
+/// Kills the process group of every trigger still running when dropped, and gives
+/// their reapers up to [`trigger::SHUTDOWN_WAIT`] to write the status files (#807).
 struct KillTriggersOnExit;
 
 impl Drop for KillTriggersOnExit {
     fn drop(&mut self) {
-        let killed = trigger::kill_all_live("shutdown");
+        let killed = trigger::shutdown(trigger::SHUTDOWN_WAIT);
         if !killed.is_empty() {
             tracing::info!(?killed, "killed running triggers at shutdown");
         }
