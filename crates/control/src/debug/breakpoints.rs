@@ -582,6 +582,7 @@ impl DebugSession {
                 "note": "DR0..DR3 shared by hardware breakpoints (execute) and data watchpoints (kind=watch_write or watch_rw, len 1/2/4/8, address aligned to len). A used slot lists threads (its breakpoint's thread scope, null for every thread) and armed_tids (the threads whose DR7 enables it, read back)"
             },
             "thread_scoped": scoped,
+            "syscall_catches": self.syscall_catch_list(),
         }))
     }
 
@@ -596,6 +597,9 @@ impl DebugSession {
 
     /// `remove_breakpoint` without the agent's id check: also removes an internal one.
     pub(super) fn remove_any_breakpoint(&mut self, id: u64) -> Result<serde_json::Value> {
+        if let Some(out) = self.remove_syscall_catch(id) {
+            return out;
+        }
         let via = self.mem_pid()?;
         let slot = self.active_slot_mut()?;
         let bp = slot

@@ -100,6 +100,7 @@ mod step;
 mod step_off;
 mod stop_report;
 mod symbols_view;
+mod syscall_catch;
 mod tasks;
 mod thread_scope;
 mod threads_info;
@@ -140,6 +141,7 @@ pub use self::sanitizer::SanitizerMode;
 use self::sanitizer::*;
 #[cfg(test)]
 pub(crate) use self::step_off::REPLANT_ESRCH_ONCE_FOR;
+pub use self::syscall_catch::CatchSyscallArgs;
 /// Tests only: `resume::TIMEOUT_STOP_GRACE`, for the test helpers' deadlines (#707).
 #[cfg(test)]
 pub(crate) const TIMEOUT_STOP_GRACE_FOR_TEST: Duration = TIMEOUT_STOP_GRACE;
@@ -155,6 +157,7 @@ pub(crate) use self::step_off::{
     STEP_OFF_PASSES_FOR_TEST, STEP_OFF_RETRIES_AWAITING_SIGTRAP_FOR_TEST,
 };
 use self::stop_report::PastSite;
+use self::syscall_catch::*;
 #[cfg(test)]
 pub(crate) use self::tasks::ABANDON_WAIT;
 #[cfg(test)]
@@ -288,6 +291,11 @@ pub struct StopReason {
     /// reads -ENOSYS until the call runs on the next resume.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub syscall_entry: Option<Value>,
+    /// `kind: "syscall"` (#480): the call a syscall catchpoint stopped at, `{nr, name,
+    /// abi, when, args, decoded?, ret?, ret_hex?, errno?, errno_name?, restart_of?,
+    /// entry_seen?, note?}`. `breakpoint_id` is the catchpoint's id.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub syscall: Option<Value>,
     /// Breakpoints an exec in the target looked up again and planted in the new image
     /// (same id): `[{id, kind, spec, old_addr_hex, addr, addr_hex, location}]` (#543).
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -419,6 +427,9 @@ struct TargetSlot {
     /// Which signals stop `continue` and which are delivered (`signal_policy`, #489).
     /// Every launch or attach starts from the defaults.
     signal_policy: SignalPolicy,
+    /// Syscall catchpoints (`catch_syscall`, #480) by id, in the breakpoint id space.
+    /// While any is enabled for a thread, that thread is resumed with `PTRACE_SYSCALL`.
+    syscall_catches: BTreeMap<u64, SyscallCatch>,
 }
 
 impl TargetSlot {
@@ -818,6 +829,9 @@ pub struct DebugSession {
     blocked_on: Option<blocked::BlockedOn>,
     /// Pinned memory ranges and each target's mappings at its last stop (#501).
     pins: pins::PinStore,
+    /// Syscall catchpoint hits the running `continue` logged and resumed past without a
+    /// stop, and those whose condition was false (#480): added to its `logged`.
+    syscall_auto: (u64, u64),
     /// Memory guards' session state: stale ones, pending notices (#503).
     guards: guards::GuardStore,
 }
@@ -846,6 +860,7 @@ impl DebugSession {
             triggers: Vec::new(),
             blocked_on: None,
             pins: pins::PinStore::default(),
+            syscall_auto: (0, 0),
             guards: guards::GuardStore::default(),
         }
     }

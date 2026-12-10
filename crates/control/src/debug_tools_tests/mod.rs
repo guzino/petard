@@ -40,6 +40,7 @@
 //! - `step_pc`: The stop pc on every stop and the instruction a step lands on.
 //! - `step_onto`: Hardware and software breakpoints at one address, and steps landing on them.
 //! - `symbols`: Symbols, demangling, reverse lookups, perf maps and disassembly.
+//! - `syscall_catch`: Syscall catchpoints: decoded entry and exit stops, filters, logging, exec.
 //! - `syscall_stops`: Breakpoints at syscalls, syscall-entry state and real-time signals.
 //! - `thread_scope`: Breakpoints and watchpoints scoped to threads (`threads`).
 //! - `threads`: Breakpoints and steps in worker threads, thread listing and held traps.
@@ -97,6 +98,7 @@ mod step_off;
 mod step_onto;
 mod step_pc;
 mod symbols;
+mod syscall_catch;
 mod syscall_stops;
 mod thread_scope;
 mod threads;

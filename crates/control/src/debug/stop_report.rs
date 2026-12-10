@@ -369,6 +369,18 @@ impl DebugSession {
             WaitStatus::PtraceEvent(_, _, libc::PTRACE_EVENT_EXIT) => {
                 return self.report_exiting(tid);
             }
+            // A syscall catchpoint's stop (#480).
+            WaitStatus::PtraceSyscall(_) if self.has_syscall_hit(tid) => {
+                if let Some(reason) = self.syscall_catch_reason(tid) {
+                    return Ok(reason);
+                }
+                self.sync_ir_process("stopped");
+                return Ok(StopReason {
+                    kind: format!("other:{status:?}"),
+                    tid: Some(tid),
+                    ..Default::default()
+                });
+            }
             other => {
                 self.sync_ir_process("stopped");
                 return Ok(StopReason {

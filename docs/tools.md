@@ -306,11 +306,39 @@ All three take `timeout_ms` (as `continue`, default 30000) and `signal`, and ret
 { "addr": "set_state", "action": "log", "capture": ["rdi", "*(u64)(rdi+8)", "*(u32)(rsi+16)"] }
 ```
 
+## catch_syscall
+
+Stops (or logs) when the target makes chosen system calls, however it makes them: through a libc wrapper, a raw `syscall` instruction, a static or stripped binary, Go's own stubs, or `int 0x80` (#480). A breakpoint on a libc wrapper misses all but the first.
+
+```json
+{ "names": ["write"], "numbers": [], "when": "exit", "tid": null, "condition": "arg0 == 7 && errno == 32", "action": "stop" }
+```
+
+- `names` (x86_64 names, as in `asm/unistd_64.h`) and/or `numbers`: at least one call. An `int 0x80` call matches by name.
+- `when`: `"entry"`, `"exit"` (default) or `"both"`.
+- `tid`: only that thread's calls. The other threads run without syscall stops.
+- `condition`: the `set_breakpoint` grammar on the calling thread, with the call's variables `nr`, `arg0`..`arg5`, and at the exit stop `ret` (the raw 64-bit result) and `errno` (the error number of a failed call, else 0). Comparisons are unsigned: test a failure with `errno == 32` or `errno != 0`, not `ret < 0`. `ret` and `errno` are refused with `when: "entry"` and read 0 at the entry stop of a `"both"` catchpoint.
+- `action: "log"`: each hit records a `hit_log` row (with a `syscall` digest) and the thread resumes without a stop. `hit_summary.syscalls` counts the hits per digest: the call, its main operand (a path, an fd's path, a socket address) and at the exit its outcome, e.g. `openat "/etc/hosts" -> ENOENT` or `-> ok`. The run's `continue` counts them in `logged`.
+
+The result is `{id, kind: "syscall", syscalls: [{nr, name}], when, tid, condition, action, hit_count, note}`. The id is in the breakpoint id space: `remove_breakpoint` removes it (and drops a stop of it another thread holds), `hit_summary {breakpoint_id}` and `hit_log {breakpoint_id}` filter on it, and `breakpoint_limits.syscall_catches` lists the catchpoints. They survive an exec of the target.
+
+A stop is `stop_reason.kind: "syscall"`, with `breakpoint_id` (the lowest matching catchpoint, the others in `also_hit`), `tid` (the calling thread, now the current thread) and `syscall`:
+
+- `nr`, `name`, `abi` (`x86_64` or `i386`), `when` (`entry` or `exit`), `args` (the six raw arguments).
+- `decoded` for common calls (file, memory, socket, process and wait calls; an unknown call has `args` only, an i386 one is not decoded): fds with `<arg>_path` from `/proc/<pid>/fd` (`"pipe:[123]"`, a file path, `"socket:[..]"`), `AT_FDCWD`, path strings (up to 256 bytes, `<arg>_truncated` past that), `execve` `argv` (16 elements), socket addresses `{family, addr}` (`"127.0.0.1:80"`, `"[::1]:80"`, a Unix path, `"@name"` for an abstract one), and flags by name (`O_*`, `PROT_*`, `MAP_*`, `CLONE_*`, `SOCK_*`, futex ops, signals). A buffer the call reads or writes (`read`, `write`, `send*`, `recv*`, `getrandom`) shows only its address and length, never its bytes, so stop results and op events carry no payload. Strings are read at the entry stop, also for a catchpoint that only takes the exit: an `execve` exit reports the `argv` read before the old image was replaced.
+- At the exit: `ret` (signed) and `ret_hex`; a failed call has `errno` and `errno_name` (`"EPIPE"`). A call a signal interrupted shows the kernel's restart codes (`ERESTARTSYS`, `ERESTARTNOINTR`, `ERESTARTNOHAND`, `ERESTART_RESTARTBLOCK`) with a `note`: the program never sees them, the kernel runs the call again after the signal. A successful call that returns an fd adds `decoded.ret_fd_path`; `pipe`, `pipe2` and `socketpair` add `decoded.fds` and `fds_paths`; `mmap` adds `decoded.ret_hex`.
+- `restart_of: {nr, name}` on a `restart_syscall` entry: the call it continues (a `nanosleep` interrupted with `ERESTART_RESTARTBLOCK`). A catchpoint on that call matches its `restart_syscall` too.
+- `entry_seen: false` (with a `note`) on an exit whose entry stop was not seen: the thread was already inside the call when syscall stops began (a catchpoint set while it was blocked), or ran without them since. `nr` is then `orig_rax` and `args` the argument registers at the exit.
+
+Entry and exit stops are told apart with `PTRACE_GET_SYSCALL_INFO` (Linux 5.3+), so no parity is tracked. Each thread keeps the call its entry stop saw until its exit stop, across signal stops, Petard's own SIGSTOPs, a `vfork` waiting for its child, and `execve` (whose exit stop is the new image's first stop, `ret` 0, and is paired with the entry the old image made, by whichever thread exec'd). A thread that exits inside a call (`exit`, `exit_group`, killed by another thread's) has no exit stop. A `step` (single-step) over a syscall instruction reports no syscall stop.
+
+Cost: while a catchpoint exists, every thread it covers is resumed with `PTRACE_SYSCALL` and stops twice per system call, on any call; a stop no catchpoint takes, or whose condition is false, resumes that thread at once, without stopping the others. Without catchpoints, threads resume with `PTRACE_CONT` and pay nothing. Measured in the sandbox container on a loop of 100,000 `getppid` calls: about 15 ms without a catchpoint and about 9.6 s with one on a call the loop never makes (two syscall stops per call, roughly 95 µs per call), so expect a syscall-heavy target to run hundreds of times slower while a catchpoint covers it; scope it with `tid` and remove it when done. vDSO calls (`clock_gettime`, `gettimeofday`, `time`, `getcpu`) never enter the kernel and are never caught.
+
 ## hit_summary / hit_log
 
 Both read the hits of `action: "log"` breakpoints and watchpoints for the current launch/attach. Each launch or attach, and each exec of the target, starts a fresh log; the run before stays readable with `previous: true`.
 
-`hit_summary` groups the hits by breakpoint, source line and thread, with watched-value changes (`recent: true` adds the last 10 rows). Its counts cover every hit of the run.
+`hit_summary` groups the hits by breakpoint, source line and thread, with watched-value changes and, for logging syscall catchpoints, `syscalls: [{breakpoint_id, call, hits}]` per call digest (at most 1000 digests a run, the rest under `(other)`) (`recent: true` adds the last 10 rows). Its counts cover every hit of the run.
 
 `hit_log` lists the hits one row each, in sequence order across threads:
 
@@ -318,7 +346,7 @@ Both read the hits of `action: "log"` breakpoints and watchpoints for the curren
 { "since_n": 0, "limit": 50, "tid": 4242, "breakpoint_id": 2, "previous": false, "record": false }
 ```
 
-All arguments are optional. Each row is `{n, t_ns, dt_us_since_prev, tid, at, breakpoint_id}`, plus `captures` when the breakpoint has them, `old_hex`/`new_hex` for watchpoints, and `held: true` for a held stop.
+All arguments are optional. Each row is `{n, t_ns, dt_us_since_prev, tid, at, breakpoint_id}`, plus `captures` when the breakpoint has them, `old_hex`/`new_hex` for watchpoints, `syscall` (the call's digest) for a syscall catchpoint, and `held: true` for a held stop.
 
 - `n` is the run's sequence number. `t_ns` is `CLOCK_MONOTONIC` when the tracer's `waitpid` returned the stop. `dt_us_since_prev` is the gap to the previous row that matches the same filters, in microseconds; it is `null` for the first.
 - `held: true` marks a hit that another thread took before the tracer stopped it, collected while the threads were being stopped after the previous hit and reported on the next `continue`. Its `t_ns` is when it was collected, after the row before it, so `t_ns` still rises; the hit itself happened at or before that time, possibly before the previous row's hit.

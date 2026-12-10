@@ -369,7 +369,11 @@ impl DebugSession {
                     t.restart_block = None;
                     t.restart_onto = None;
                     t.restart_watch = None;
+                    t.restartable = None;
+                    t.syscall_hit = None;
                     if let Some(former) = former {
+                        // Its execve's entry, for the exit stop that follows (#480).
+                        t.in_syscall = former.in_syscall;
                         t.sigstop_pending = former.sigstop_pending;
                         t.held = None;
                         t.deliver = None;
