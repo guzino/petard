@@ -165,9 +165,18 @@ impl DebugSession {
         if read_user_regs(tid).map_err(|e| self.escalate_gone(e))?.rip == addr {
             self.active_slot_mut()?.tasks.current = tid.as_raw();
             let first = self.step();
-            if let Some(slot) = self.targets.get_mut(&pid) {
-                if slot.tasks.contains(current.as_raw()) {
-                    slot.tasks.current = current.as_raw();
+            // The previous current thread comes back only after a plain step: a step that
+            // stopped on anything else (a breakpoint, watchpoint, signal, a thread's exit)
+            // is reported on the thread that stopped, which the stop made current, and
+            // stays so: what follows (`get_regs`, `step`, `backtrace`) acts on it (#831).
+            let plain_step = first
+                .as_ref()
+                .map_or(true, |f| f["stop_reason"]["kind"] == "step");
+            if plain_step {
+                if let Some(slot) = self.targets.get_mut(&pid) {
+                    if slot.tasks.contains(current.as_raw()) {
+                        slot.tasks.current = current.as_raw();
+                    }
                 }
             }
             let mut first = first?;

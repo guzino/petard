@@ -430,3 +430,53 @@ async fn step_over_steps_syscalls() {
     );
     assert_eq!(reason(&end)["exit_code"], 0, "{end}");
 }
+
+// #831: run_to {tid: x} from main as current thread, with x on the target: the step off
+// it hits a user breakpoint on the next instruction. The stop is x's, and x stays the
+// current thread, so get_regs reads x, not main.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn run_to_step_off_stop_leaves_its_thread_current() {
+    let _serial = crate::tracer::TEST_SERIAL.lock().await;
+    let (state, _root) = pthread_state("debug-run-to-tid-current", "steps", STEPS_FIXTURE).await;
+    let pid = tool(&state, "launch", json!({ "binary": "steps" })).await["pid"]
+        .as_i64()
+        .unwrap();
+    let bp = tool(&state, "set_breakpoint", json!({ "addr": "shared" })).await;
+    let mut x = pid;
+    for _ in 0..200 {
+        let stop = cont(&state).await;
+        // The fixture raises SIGUSR1 once before its threads start: delivered next.
+        if reason(&stop)["kind"] == "signal" {
+            continue;
+        }
+        assert_eq!(reason(&stop)["kind"], "breakpoint", "{stop}");
+        x = reason(&stop)["tid"].as_i64().unwrap();
+        if x != pid {
+            break;
+        }
+    }
+    assert_ne!(x, pid, "no spinner reached shared");
+    tool(&state, "remove_breakpoint", json!({ "id": bp["id"] })).await;
+    tool(&state, "select_thread", json!({ "tid": pid })).await;
+    let d = tool(
+        &state,
+        "disassemble",
+        json!({ "addr": "shared", "count": 2 }),
+    )
+    .await;
+    let second = d["instructions"][1]["addr_hex"]
+        .as_str()
+        .and_then(|h| u64::from_str_radix(h.trim_start_matches("0x"), 16).ok())
+        .unwrap_or_else(|| panic!("{d}"));
+    tool(&state, "set_breakpoint", json!({ "addr": second })).await;
+    let out = tool(&state, "run_to", json!({ "addr": "shared", "tid": x })).await;
+    assert_eq!(reason(&out)["kind"], "breakpoint", "{out}");
+    assert_eq!(reason(&out)["tid"].as_i64(), Some(x), "{out}");
+    assert_eq!(out["operation"]["completed"], false, "{out}");
+    let threads = tool(&state, "list_threads", json!({})).await;
+    assert_eq!(threads["current_tid"].as_i64(), Some(x), "{threads}");
+    let regs = tool(&state, "get_regs", json!({})).await;
+    assert_eq!(regs["tid"].as_i64(), Some(x), "{regs}");
+    assert_eq!(regs["regs"]["rip"].as_u64(), Some(second), "{regs}");
+    tool(&state, "stop", json!({})).await;
+}
