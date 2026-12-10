@@ -7,6 +7,7 @@
 #![recursion_limit = "256"]
 
 mod beneath;
+mod binary_id;
 mod debug;
 #[cfg(test)]
 mod debug_tools_tests;
@@ -34,6 +35,7 @@ mod snapshot;
 mod surface;
 mod symbols;
 mod syscalls;
+mod target_input;
 mod target_output;
 mod threads;
 mod tracer;

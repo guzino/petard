@@ -17,16 +17,6 @@
 
 use super::*;
 
-/// Ids of the internal report breakpoints, from [`SANITIZER_BP_FIRST`] up to `u64::MAX`:
-/// no agent id reaches them, and the agent-facing lists (`breakpoint_limits`, the IR,
-/// `remove_breakpoint`, `shares_site_with`, `also_hit`, exec rows) leave them out.
-pub(super) const SANITIZER_BP_FIRST: u64 = u64::MAX - 7;
-
-/// Whether `id` is an internal ASan report breakpoint.
-pub(super) fn is_sanitizer_bp(id: u64) -> bool {
-    id >= SANITIZER_BP_FIRST
-}
-
 /// x86-64 Linux ASan shadow: `(addr >> 3) + 0x7fff8000`.
 const ASAN_SHADOW_OFFSET: u64 = 0x7fff_8000;
 
@@ -344,6 +334,7 @@ impl DebugSession {
                 capture_exprs: None,
                 origin: None,
                 threads: None,
+                temp: None,
             },
         );
         self.sync_ir_breakpoints();
@@ -368,7 +359,7 @@ impl DebugSession {
             return;
         };
         reason.kind = "sanitizer".into();
-        let mut user_ids: Vec<u64> = hit.into_iter().filter(|&i| !is_sanitizer_bp(i)).collect();
+        let mut user_ids: Vec<u64> = hit.into_iter().filter(|&i| !is_internal_bp(i)).collect();
         user_ids.sort_unstable();
         reason.breakpoint_id = user_ids.first().copied();
         reason.also_hit = (user_ids.len() > 1).then(|| user_ids[1..].to_vec());

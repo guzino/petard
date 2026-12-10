@@ -696,3 +696,77 @@ async fn asan_memory_profile_sets_the_asan_options_and_the_caller_wins() {
     let msg = format!("{err:#}");
     assert!(msg.contains("needs an AddressSanitizer build"), "{msg}");
 }
+
+/// #493 with #499: an ASan report inside a stepped-over call ends the step_over as a
+/// `kind: "sanitizer"` stop (`completed: false`), and a run_to whose internal
+/// breakpoint is planted still gets the sanitizer stop; neither leaves its int3 or
+/// shows it, and the report stops keep working after the operation.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn asan_reports_end_step_operations() {
+    let _serial = crate::tracer::TEST_SERIAL.lock().await;
+    let Some(state) = asan_session("debug-asan-steps").await else {
+        return;
+    };
+    let clear = json!({ "ASAN_OPTIONS": "", "LSAN_OPTIONS": "" });
+
+    // step_over `free(p)` the second time: the double free is reported inside it.
+    let launched = tool(
+        &state,
+        "launch",
+        json!({ "binary": "uaf", "args": ["double"], "env": clear }),
+    )
+    .await;
+    assert_eq!(launched["sanitizer"]["armed"], true, "{launched}");
+    let pid = launched["pid"].as_i64().unwrap();
+    let double = format!("uaf.c:{}", fixture_line("/* DOUBLE */"));
+    let out = tool(&state, "run_to", json!({ "addr": double })).await;
+    assert_eq!(out["stop_reason"]["kind"], "run_to", "{out}");
+    assert_eq!(out["operation"]["completed"], true, "{out}");
+    super::run_to::step_to_call(&state, "free").await;
+    let out = tool(&state, "step_over", json!({})).await;
+    let r = &out["stop_reason"];
+    assert_eq!(r["kind"], "sanitizer", "{out}");
+    assert_eq!(r["sanitizer"]["type"], "double-free", "{out}");
+    assert!(r["breakpoint_id"].is_null(), "{out}");
+    assert!(r["also_hit"].is_null(), "{out}");
+    assert_eq!(out["operation"]["kind"], "step_over", "{out}");
+    assert_eq!(out["operation"]["completed"], false, "{out}");
+    let target = out["operation"]["target"].as_u64().unwrap();
+    let byte = raw_target_bytes(pid, target, 1).expect("readable");
+    assert_ne!(byte[0], 0xCC, "internal int3 left: {out}");
+    let limits = tool(&state, "breakpoint_limits", json!({})).await;
+    assert_eq!(limits["software"]["used"], 0, "{limits}");
+    let stop = cont(&state).await;
+    assert_eq!(stop["stop_reason"]["signal"], "SIGABRT", "{stop}");
+    assert_eq!(
+        stop["stop_reason"]["sanitizer"]["type"], "double-free",
+        "{stop}"
+    );
+    tool(&state, "reset", json!({})).await;
+
+    // run_to past the use after free: the sanitizer stop comes first.
+    let launched = tool(&state, "launch", json!({ "binary": "uaf", "env": clear })).await;
+    let pid = launched["pid"].as_i64().unwrap();
+    let after = format!("uaf.c:{}", fixture_line(r#"printf("after"#));
+    let out = tool(&state, "run_to", json!({ "addr": after })).await;
+    let r = &out["stop_reason"];
+    assert_eq!(r["kind"], "sanitizer", "{out}");
+    assert_eq!(r["sanitizer"]["type"], "heap-use-after-free", "{out}");
+    assert!(r["breakpoint_id"].is_null(), "{out}");
+    assert_eq!(out["operation"]["kind"], "run_to", "{out}");
+    assert_eq!(out["operation"]["completed"], false, "{out}");
+    let target = out["operation"]["target"].as_u64().unwrap();
+    let byte = raw_target_bytes(pid, target, 1).expect("readable");
+    assert_ne!(byte[0], 0xCC, "internal int3 left: {out}");
+    // The operation's internal id is no more the agent's than ASan's are.
+    let removed = call_tool("remove_breakpoint", json!({ "id": u64::MAX - 8 }), &state)
+        .await
+        .expect_err("internal ids are not the agent's");
+    assert!(
+        format!("{removed:#}").contains("unknown breakpoint id"),
+        "{removed:#}"
+    );
+    let stop = cont(&state).await;
+    assert_eq!(stop["stop_reason"]["signal"], "SIGABRT", "{stop}");
+    tool(&state, "reset", json!({})).await;
+}

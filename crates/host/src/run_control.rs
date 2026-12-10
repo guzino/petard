@@ -142,15 +142,21 @@ pub fn classify(tool: &str) -> ToolClass {
         "workspace_list" | "workspace_read" | "facts_read" | "get_regs" | "maps"
         | "read_memory" | "runtime_info" | "breakpoint_limits" | "snapshot_ir"
         | "snapshot_ir_delta" | "list_targets" | "list_threads" | "list_processes"
-        | "list_snapshots" | "evaluate" | "update_todos" | "ask_user" => ("observe", false, false),
+        | "list_snapshots" | "evaluate" | "update_todos" | "ask_user" | "heap_chunk"
+        | "heap_bins" => ("observe", false, false),
         // Pinned ranges (#501): they read the target and keep bytes, they never write it.
         "pin_memory" | "unpin_memory" | "list_pins" | "memory_diff" => ("observe", false, false),
-        "continue" | "step" | "step_over" | "stop" => ("execute", true, false),
+        // ASan shadow memory (#500): reading it observes; poisoning writes the target.
+        "asan_shadow" => ("observe", false, false),
+        "continue" | "step" | "step_over" | "step_out" | "run_to" | "stop" => {
+            ("execute", true, false)
+        }
         "launch" | "attach" | "detach" | "reset" => ("lifecycle", true, true),
         "select_target" => ("lifecycle", true, false),
         // Changes which signals stop `continue` and reach the target (#489).
         "set_breakpoint" | "remove_breakpoint" | "signal_policy" => ("breakpoints", true, true),
-        "write_memory" | "set_regs" | "force_return" | "send_signal" => ("mutate-live", true, true),
+        "write_memory" | "set_regs" | "force_return" | "send_signal" | "write_stdin"
+        | "asan_poison" => ("mutate-live", true, true),
         "workspace_write" | "workspace_patch" => ("mutate-source", true, true),
         "exec_build" | "exec_test" | "run_binary" | "record_test" | "record_trace" => {
             ("verify", true, false)
@@ -172,7 +178,10 @@ pub fn classify(tool: &str) -> ToolClass {
 
 /// Tools that resume the debuggee; a Pause while one runs asks control to interrupt it.
 pub fn resumes_target(tool: &str) -> bool {
-    matches!(tool, "continue" | "step" | "step_over")
+    matches!(
+        tool,
+        "continue" | "step" | "step_over" | "step_out" | "run_to"
+    )
 }
 
 /// Fault-safe structured preview of a gated `write_memory` call (M1.4).
@@ -915,6 +924,8 @@ mod tests {
         "continue",
         "step",
         "step_over",
+        "step_out",
+        "run_to",
         "read_memory",
         "write_memory",
         "get_regs",
@@ -922,6 +933,7 @@ mod tests {
         "force_return",
         "signal_policy",
         "send_signal",
+        "write_stdin",
         "set_breakpoint",
         "remove_breakpoint",
         "breakpoint_limits",
@@ -938,6 +950,10 @@ mod tests {
         "list_targets",
         "select_target",
         "list_threads",
+        "heap_chunk",
+        "heap_bins",
+        "asan_shadow",
+        "asan_poison",
         "record_test",
         "record_trace",
         "workspace_list",
@@ -994,6 +1010,9 @@ mod tests {
                 intrusive: true
             }
         );
+        // #500: reading ASan shadow observes; poisoning writes the target's shadow.
+        assert_eq!(classify("asan_shadow").class, "observe");
+        assert_eq!(classify("asan_poison"), classify("write_memory"));
         assert_eq!(
             classify("send_signal"),
             ToolClass {

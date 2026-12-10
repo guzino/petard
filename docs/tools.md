@@ -194,7 +194,7 @@ Each `fault` is also appended, with its `tid`, `pc` and `location`, to `faults` 
 { "kind": "signal", "signal": "SIGSEGV", "fault": { "code": 1, "code_name": "SEGV_MAPERR", "addr": 24, "addr_hex": "0x18", "insn": "mov dword ptr [rax+0x18],0x5", "access": "write", "size": 4, "operand": "dword ptr [rax+0x18]", "base_reg": "rax", "base_value": "0x0", "effective_addr": "0x18", "class": "null_page", "where": "NULL+0x18" } }
 ```
 
-`continue`, `step` and `step_over` take an optional `signal` that decides what happens to the current thread's pending signal (the one its last `signal` stop reported; a SIGTRAP only when the program sent it, see above) when it resumes:
+`continue`, `step`, `step_over`, `step_out` and `run_to` take an optional `signal` that decides what happens to the current thread's pending signal (the one its last `signal` stop reported; a SIGTRAP only when the program sent it, see above) when it resumes:
 
 - Absent: `signal_policy` decides: delivered, or dropped for a `pass: false` signal.
 - `"deliver"`: the target receives it, a `pass: false` one too (the result then has `signal_action` `{kind: "signal_delivered", policy_pass: false, ...}`).
@@ -242,9 +242,41 @@ A resume hands a thread one signal. When a thread holds two to deliver (a pass-t
 - A signal a thread took more than once in its attach wait (several sends of one real-time signal) is held, and queued again, once.
 - A signal a thread dequeues at the moment Petard resumes it from a held trap or signal stop to take its own queued SIGSTOP (#676) is queued to it again with its sender kept: the sender's pid, uid and value stay, but a `kill` (`SI_USER`) or `tgkill` (`SI_TKILL`) goes as `SI_QUEUE` with value 0, since the kernel refuses those codes, like any positive one, from another process; a kernel-raised one (positive `si_code`) goes as Petard's `SI_TKILL`.
 
+### Target stdin: launch {stdin} / write_stdin (#495)
+
+By default a launched target reads `/dev/null`. `launch {stdin}` gives it real input, so there is no `sh -c '... < file'` shell between Petard and the target:
+
+| `stdin` | The target gets | Evidence (`launch` result `stdin`, IR process node) |
+|---|---|---|
+| absent, `"null"` | `/dev/null` | `{mode: "null"}` |
+| `{"text": "1 2\n"}` | a pipe with the text, then end of file | `{mode, bytes, sha256}` |
+| `{"file": "crash.bin"}` | the project file, opened read-only (seekable: `lseek` works) | `{mode, file, bytes, sha256}` |
+| `"pipe"` | a pipe that `write_stdin` feeds | `{mode, writes: [{bytes, sha256, eof}]}` |
+| `"pty"` | a new pseudo-terminal as its controlling terminal and stdin, stdout and stderr | `{mode, tty, writes}` |
+
+- A `file` path is relative to the project root and opened as every project read is (#782): no absolute path, no `..`, no symlink anywhere on the way, a regular file only. A file with more than one hard link is refused too: another name for it may be outside the project. Anything else fails the launch with the reason.
+- A `file` is hashed as a stream through a 64 KiB buffer, so memory stays flat whatever its size. Files up to 256 MiB get `sha256`; a larger one gets `sha256: null` and a `note`, so `launch` (which holds the debugger meanwhile) stays quick. The target still reads the whole file.
+- `text` and `write_stdin` never wait for the target: the write end is non-blocking, what does not fit in the pipe stays pending and a writer thread flushes it as the target reads, so a payload of megabytes neither blocks `launch` nor a stopped target.
+- `write_stdin {data, hex?, eof?}` works only on a `pipe` or `pty` target (others are refused, with the mode they have). It returns `written` (in the pipe now), `pending`, `closed`, and the `record` it appended to `stdin.writes` (at most 256; `writes_not_recorded` counts the rest). `eof: true` closes the pipe once everything is flushed, so the target reads end of file; later writes fail. The target may be stopped anywhere, at a breakpoint after a read or blocked in `read(0)` after a `continue {timeout_ms}`: the bytes are there when it runs. A write after the target closed its end of the pipe fails with `EPIPE` and leaves nothing pending.
+- While a `continue` runs, `write_stdin` is the one target call that is not refused with `target_running` (#468): it goes straight to the pipe or pty, which the tracer never touches, without waiting for the session the `continue` holds. Its result has `while_running: true`, and the `continue` returns as usual at the target's next stop (a breakpoint after it read, its exit). This is how a target blocked in `read(0)` under a `continue` without a timeout is fed.
+- The data never appears in op events, the timeline or review summaries: their `args_summary` is `bytes=N` plus `hex` and `eof` when given. The evidence keeps its length and SHA-256 only.
+- `read_output` adds `stdin {mode, accepted, delivered, pending, closed, error?}` while the target lives. `reset` and `detach` close the write end, so a detached target in `read(0)` sees end of file instead of hanging.
+- `pty` limits: the line discipline is in canonical mode, so a line longer than 4096 bytes (the kernel's `N_TTY` buffer) is cut there, the rest of it discarded until the newline; send long binary data through a `pipe`. The window size is 0x0 (no `TIOCSWINSZ`): programs that ask `ioctl(TIOCGWINSZ)` see 0 rows and 0 columns.
+- `pty`: allocated inside the sandbox with `posix_openpt`, never a host terminal. The target becomes a session leader with the pty as its controlling terminal, so `isatty(0)` is true and stdio is line-buffered. Its output (stdout and stderr merged, and the terminal's echo of the input) is `read_output`'s `stdout`. The line discipline applies to `write_stdin`: `"\u0003"` (^C) sends SIGINT to the target, which stops `continue` as a `signal` stop under `signal_policy`; `eof: true` sends ^D. Job-control signals (SIGTTIN, SIGTTOU) and SIGHUP when Petard lets go of the terminal follow from the terminal as for any session leader.
+
 ### Stop at exit
 
 `launch` and `attach` take `stop_at_exit` (`"process"`, `"threads"` or `"never"`; default `"process"` for `launch`, `"never"` for `attach`), echoed in the result. With `"process"`, when the target ends (`exit`, a raw `exit_group`, `return` from `main`, a fatal signal, or the last thread ending) `continue` stops once more with `kind = "exiting"`, the `tid` of the thread that ended it, and `exit_code` (masked to 8 bits, as the parent sees it) or `signal` (`"SIGABRT"`). A thread that ends alone (`pthread_exit`, the main thread's too), threads killed by another thread's `exit_group`, and threads an `execve` replaces never make this stop. A `step` that runs `exit_group` reports it too. The process is still there: `get_regs`, `backtrace`, `read_memory`, `frame_locals`, `list_threads` and `hit_summary` work, and the stop pc is inside the exit path (`_exit` <- `exit` <- caller). The exit cannot be cancelled, so `write_memory`, `set_regs` and `force_return` are refused there with an error saying so (breakpoints can still be set and removed), and `atexit` handlers and destructors have already run: set a breakpoint on `exit` to stop before them. The next `continue` (or `step`) lets the exit finish and reports `exited` / `signaled` as before. Other threads ending with the process do not add stops. `"threads"` also stops whenever a single thread ends by itself (`pthread_exit`) or by the fatal signal that ends the process, as `kind = "thread_exiting"` with that `tid` (one seen while the other threads are being stopped is held and reported next); threads killed by another thread's `exit_group` still make no stop, even the last one to go. `step` from there reports `thread_exited`, except on the main thread, where it continues. At a `thread_exiting` stop `set_regs` and `force_return` on that thread are refused; `write_memory` still works, since the other threads live on. `reset` and `detach` work at either stop; a detached process finishes its exit with its own status. `exit_group` and `exit` are recognised in the ABI the thread called them with: an ia32 (`-m32`) target, or a 64-bit one using `int 0x80`, ends the process with `exit_group` 252, not 231. The exiting stop records `final_state` (`tid`, `pc`, `exit_code`, `signal`) on the IR process node, kept after the exit. A fatal signal is first reported as `kind = "signal"`, then as `exiting`, then as `signaled`. A SIGKILL from outside (which no stop can show first) while the target is stopped is picked up by the next `continue` or `step`: `exiting` with `signal: "SIGKILL"` and then `signaled` under `"process"` and `"threads"` (plus a `thread_exiting` stop per other thread under `"threads"`), `signaled` at once under `"never"`.
+
+### step_over / step_out / run_to (#493)
+
+These run the target to an internal breakpoint and remove it again, in one call:
+
+- `step_over`: a `call` (any form) or a `rep`-prefixed string instruction at the current thread's pc runs until the next instruction is reached by the same thread with the same `rsp`, so a recursive call inside does not end it early. Any other instruction is one `step` (the result is `step`'s, `instruction` included, with `operation.over: false`), and so is a system call (`syscall`, `sysenter`, `int n`): it may never come back to the next instruction (`rt_sigreturn` resumes the interrupted code, `execve` and `exit` do not return).
+- `step_out {frame?: 0}`: the return address and the caller's `rsp` come from the unwinder `backtrace` uses (frame 0 returns from the current function, 1 from its caller). When the stack does not unwind that far (`no_unwind_info`, `outermost_frame`) it fails before anything runs. At the stop, `return_value` holds the SysV return registers: `rax` (`rax_hex`, `rax_i64`, `eax_i32`), `rdx` (the high half of a 128-bit value), and `xmm0` as `xmm0_f64`, `xmm0_f32` and `xmm0_hex` for floating-point returns; `returned_from` names the function that returned. A caught C++ exception whose handler resumes exactly at the return address with the caller's `rsp` cannot be told from the return (gdb's `finish` cannot either): it reports `completed: true`, and `return_value` is then meaningless.
+- `run_to {addr, tid?}`: `addr` takes every form `set_breakpoint` does (symbol, `symbol+off`, `file:line`, number) and must be an instruction start in an executable mapping: an address inside an instruction, in data (a global, the heap, a stack) or unmapped is refused before anything runs, since an `int3` there would corrupt live data. When no sized symbol covers `addr` the boundary cannot be decoded; the operation runs and `operation.boundary_check` says `skipped: <reason>`, as `set_breakpoint` does. With `tid`, only that thread ends the operation there. Started at `addr` itself (the current thread's pc, or with `tid` that thread's, e.g. a function's entry in a recursion), that thread's instruction is stepped first, so it stops at the next arrival rather than in place. If that step stops on something else first (a breakpoint, watchpoint, signal or a thread's exit), that stop is returned with `operation.completed: false`, nothing is planted, and the thread that stopped is the current thread afterwards, as after every stop (#831). A JIT page that is still writable and not executable (`rw-`) is refused like data: to arm a JIT entry before the code is made executable, use `set_breakpoint`.
+
+All three take `timeout_ms` (as `continue`, default 30000) and `signal`, and return `continue`'s result. A stop at the internal breakpoint has `stop_reason.kind` `"step_over"`, `"step_out"` or `"run_to"` and no `breakpoint_id`. `operation` is `{kind, target, target_hex, location, completed, passed}` (`passed`: hits of the internal breakpoint by other threads or deeper frames, stepped past; when they alone reach the auto-resume cap, the `log_limit` hand-back's `logged` block counts them as `internal_passes`) plus `over` (step_over), `frame` and `returned_from` (step_out) or `tid` (run_to). Every thread runs meanwhile (all-stop, as `continue`): another thread reaching the internal breakpoint, or a deeper recursive call returning to the same address with a lower `rsp`, is stepped past without counting or stopping. A user breakpoint, watchpoint, signal, ASan report (`kind: "sanitizer"`, #499), exit or the timeout that comes first ends the operation with that stop and `completed: false`; so do `longjmp`, a C++ exception and `exit`, which skip the return (except an exception caught so that execution resumes exactly at the return address with the caller's `rsp`, see `step_out`). A user breakpoint on the same instruction stops as itself with `completed: true`. The internal breakpoint is an `int3` like a software breakpoint (shared sites, step-off, held hits of other threads rewound on removal), only ever at a decoded instruction start; it is never listed by `breakpoint_limits` or in the IR and is removed however the operation ends. Its id is one of Petard's internal ids at the top of the id space, below ASan's report breakpoints; `remove_breakpoint` refuses every internal id.
 
 ## set_breakpoint / remove_breakpoint / breakpoint_limits
 
@@ -419,6 +451,8 @@ Empty arguments. Returns language/runtime hints from the binary path, maps and l
 
 `evidence` maps each hint to what matched, e.g. `{"go": "symbols runtime.main and runtime.goexit", "lua": "symbol lua_newstate"}`.
 
+`modules` lists every mapped ELF, main binary first, as `{node_id, path, main, build_id, sha256, producer}` (`producer` is its first `DW_AT_producer`, `null` without DWARF); see [Binary identity](#binary-identity-453).
+
 `sanitizers` lists the sanitizer runtimes in the process: `["asan"]` when `__asan_init` is defined in a loaded module (see [Sanitizer builds](#sanitizer-builds-499)), else `[]`.
 
 `perf_map` is `{path, entries, bytes, truncated, reading}` (`reading`: a large map is still being parsed in the background) when the target has a perf map (see [lookup_symbol](#lookup_symbol)), else `null`; each `jit_regions` row carries `perf_map_entries`, the entries starting in it. Without a perf map, executable anonymous regions add a note naming the switches that make each runtime write one.
@@ -559,6 +593,47 @@ Every thread's TCB and static TLS are named first, wherever its sp is (the main 
 
 A data watchpoint stop's `watch.addr_location` falls back to this summary when the address has no symbol (heap, stack).
 
+## heap_chunk / heap_bins
+
+```json
+{ "addr": "$rdi" }
+{ "thread": 1235, "max_chunks": 3 }
+```
+
+`heap_chunk {addr}` and `heap_bins {thread?, max_chunks?}` (#497) read glibc ptmalloc's own state from the stopped target's memory: nothing is injected or run in the target, and nothing is written. Use them for "is this pointer in a live or freed chunk, which bin, how big", and for corrupted free lists.
+
+Support is deliberately narrow, and everything outside it is refused with the reason rather than decoded by guess:
+
+- glibc 2.34 to 2.41 on x86_64 (one layout: a 0x898-byte `malloc_state`, a 0x290-byte `tcache_perthread_struct` of 64 `u16` counts and 64 entries, safe-linked singly linked lists). The version is read from the mapped `libc.so.6`'s "stable release version" banner, through the target's own mount namespace (`/proc/<pid>/root`) and once per file (cached by device, inode, size and mtime); any other version gets `glibc 2.28 is not supported: ...`.
+- A target with no `libc.so.6` mapped (a static binary, musl) gets `no glibc (libc.so.6) is mapped in the target: a static or non-glibc ...`.
+- A target that has not allocated from the main thread yet (no `[heap]`) is refused too.
+
+`main_arena` comes from libc's symbols when they are loaded (`libc6-dbg`), taken as is; otherwise from a scan of libc's writable data, where every 8-byte offset is checked and a `malloc_state` is accepted only if:
+
+- its `top` is an aligned `[heap]` chunk with `PREV_INUSE` that runs exactly to brk (the end of `[heap]`, which the kernel rounds up to a page). Because an empty bin points at itself, a `malloc_state` read at the wrong offset also has plausible bins; its `top` is then a fastbin or bin pointer, which never ends at brk;
+- its `system_mem` is within `[heap]` and at least half the heap up to brk;
+- its `next` list comes back to it, each arena on the way readable;
+- every fastbin is null or aligned, and every bin is either empty (pointing at itself) or links two aligned chunks. How many bins are in use does not matter: a fragmented heap can fill most of them.
+
+One survivor is `main_arena`. Two or more are refused rather than guessed between: `main_arena_from: "ambiguous"`, with `main_arena_candidates`, and only the tcaches are listed. `main_arena_from` is `symbol`, `scan`, `ambiguous` or `not_found`. Other arenas follow `main_arena.next`; their heaps are the 64 MiB-aligned `heap_info` blocks (current and `prev`).
+
+Each thread's tcache is its `tcache` TLS variable. Candidates are the words of its static TLS (64 KiB below `fs_base`, room for large executable `__thread` blocks before libc's) that point at a 0x290-byte heap chunk. A candidate counts only if every non-null entry is a heap chunk of that bin's size; counts are not checked, so a corrupted count is still shown. Of the valid candidates, the first chunk of a heap wins (glibc allocates the struct first), then the one nearest the thread's `thread_arena` word (both are libc's TLS). This means an executable's `__thread` pointer to a zeroed 0x290-byte object is not taken. The main thread's tcache falls back to the first chunk of `[heap]` when it is valid.
+
+`heap_chunk` walks the heap holding `addr` chunk by chunk from its first chunk. Every size on the way is checked: at least 0x20, a multiple of 16, inside the heap, and no `IS_MMAPPED` inside a heap. The first bad header ends the walk with `state: "corrupt"`, `corrupt_at` (that header's chunk), `size_field`, `why` and `previous_chunk` (most likely the overflow's source); nothing past it is read. Otherwise the result has `chunk`, `user`, `size`, `flags` (`PREV_INUSE`, `IS_MMAPPED`, `NON_MAIN_ARENA`), `offset_in_user` (`+0x8`, or `header -0x8` for an address in the header), `prev_chunk`, `next_chunk {chunk, size, flags}`, `prev_size` when `PREV_INUSE` is clear, `heap {start, end, arena, main}` and `state`:
+
+| state | meaning |
+|---|---|
+| `in_use` | on no free list, and the next chunk's `PREV_INUSE` is set |
+| `freed` | `bin` (`tcache[0x50]`, `fastbin[0x30]`, `unsorted`, `smallbin[0x90]`, `largebin[N]`), `position` in that list (0 is the head), `thread` for a tcache, `arena` otherwise, `fd` (decoded from safe-linking for tcache and fastbins, with `fd_stored`) and `bk` for doubly linked bins. A tcache chunk notes that user bytes +0x0..+0x7 hold the next pointer and +0x8..+0xf the tcache key, and a chunk on a list with a cycle notes the double free. `bin: null` when the next chunk's `PREV_INUSE` says free but no walked list holds it (no `main_arena`, or a corrupt list) |
+| `top` | the arena's top chunk |
+| `mmapped` | a chunk mmapped on its own (above the mmap threshold). Adjacent anonymous mappings merge, so the mapping's start is not the chunk. The chunk is found by its own header: `addr`'s, if `addr` is the user pointer; otherwise the nearest page-aligned one below (up to 1 GiB). A header must have `IS_MMAPPED` alone, a page-aligned mapping start (`chunk - prev_size`), and `prev_size + size` in whole pages. After `memalign`, the chunk moved up its mapping: `prev_size` and `mapping_start` are shown, and the header `memalign` left stale at the mapping start is passed over |
+| `heap_metadata` | before a non-main heap's first chunk (`heap_info`, `malloc_state`) |
+| `not_heap` | in no heap of a known arena: see `addr_info` |
+
+Cost: `heap_chunk` walks from the heap's first chunk, so it is O(position of `addr` in its heap), and it holds the debugger for the whole call: about 0.5 s per million chunks before `addr` in a debug build. Target memory is read through a 1 MiB page cache, so the control process's memory does not grow with the heap.
+
+`heap_bins` lists every non-empty free list. `tcache`: per thread `{tid, tcache, arena, bins}`, each bin with `count` (glibc's `counts[]`), `length` (walked) and `count_mismatch` when they differ. `arenas`: `main_arena` and every arena on its `next` list, with `top`, `fastbins`, `unsorted`, `smallbins` and `largebins`. Each list shows its first `max_chunks` chunk addresses (default 3, at most 64) in `chunks`. Walks are bounded (100000 nodes, `truncated: true` past that) and keep a visited set: a list that comes back to a chunk it passed has `cycle: true` and `cycle_at`, which is how a double free into a tcache (key check bypassed) or a fastbin shows. A link outside every heap or misaligned ends the walk with `corrupt`, as does a doubly linked bin whose `bk` does not point back. `thread` limits `tcache` to one thread; an unknown tid is an error.
+
 ## get_regs
 
 `get_regs` returns the current thread's general-purpose registers twice: `regs` as integers and `regs_hex` with the same keys as lowercase `"0x..."` strings (`"r14": "0x206100000000"`), so tag bits, alignment and a pointer-compression cage base read without an `evaluate`. It also has `tid`, `pc_location` (`symbol+off (file:line)` of `rip`) and, at a syscall-entry stop, `syscall_entry`.
@@ -684,7 +759,7 @@ A thread stopped in user space (spinning, on a breakpoint) has `orig_rax` = -1, 
 
 ## apply_constraint / record_test / record_trace / snapshot_sandbox
 
-Agent-authored constraints (`author = "agent"`) and evidence. `record_test` stamps the result with the current revision and tree hash, so Human Review can mark it stale on later revisions. Human constraints are added and retired over HTTP only, and `apply_constraint` refuses a key that names one: the agent cannot rewrite, re-author or reactivate a person's constraint.
+Agent-authored constraints (`author = "agent"`) and evidence. `record_test` stamps the result with the current revision and tree hash, so Human Review can mark it stale on later revisions. It also stamps the binary the test ran against (see [Binary identity](#binary-identity-453)), and the result's `binary` repeats the stamp. Human constraints are added and retired over HTTP only, and `apply_constraint` refuses a key that names one: the agent cannot rewrite, re-author or reactivate a person's constraint.
 
 `apply_constraint` also takes an optional `memory` block that guards an address range in a live target:
 
@@ -698,6 +773,31 @@ Agent-authored constraints (`author = "agent"`) and evidence. `record_test` stam
 | `region` | string | Optional label, such as a symbol or struct field |
 
 Memory guards are **advisory**: they are recorded in the IR, listed by `list_memory_guards` and shown to the human, but nothing enforces them yet (`write_memory` does not refuse writes into a `no_agent_write` range, and value rules are not checked at stops).
+
+### Binary identity (#453)
+
+Evidence is tied to the build it was gathered on, not only to the source tree.
+
+- **Module nodes.** Every ELF a target maps gets an IR `Module` node. The node is keyed by the file's GNU build-id (`module:<build-id>`), or by `module:sha256:<hex>` when the file was linked without `--build-id`. Two builds at one path are therefore two nodes, and a `Contains` edge goes from the process to each module it maps. The main binary's node has `main: true`.
+- **When modules are synced.** At `launch`, `attach` and exec, and at the first stop after the set of mapped files changes. A library loaded by `ld.so` or `dlopen` gets its node at the stop after it is mapped. The main binary is always read through `/proc/<pid>/exe`, whether its path still exists or not: a binary deleted or rebuilt at its path while it runs, or an unlinked copy run with `fexecve`, keeps `main: true` and the running build's identity, and its node's `path` is the path without the kernel's ` (deleted)` suffix. Another mapping whose file was deleted or replaced since it was mapped (other inode) is read through `/proc/<pid>/map_files/<start>-<end>` when the kernel allows it (that needs `CAP_CHECKPOINT_RESTORE`, which the sandbox does not grant); otherwise it gets `identity_error` and no identity. The bytes now at its path never stand in for the mapped ones. Every sync names the main binary afresh, so after an exec the previous image's identity is never used.
+- **Node props.**
+  - `path`.
+  - `build_id`: hex, from the `NT_GNU_BUILD_ID` note.
+  - `sha256`: of the file's bytes.
+  - `size` and `mtime_unix_ms`.
+  - `producers`: the distinct `DW_AT_producer` strings of the first compile units (at most 4), e.g. `GNU C17 12.2.0 -mtune=generic -march=x86-64 -g -O0`.
+  - `debug_source`: `inline` when the file has DWARF sections, `none` otherwise.
+  - `identity_notes`: why a field is missing, e.g. `no build-id note (linked without --build-id); sha256 identifies it`, `no DWARF (.debug_info absent: stripped or built without -g)`, `compressed DWARF (.zdebug_info): producer not read`, or `sha256 not computed: the file is over 1024 MiB; the build-id identifies it`.
+  - A stripped or build-id-less binary still launches normally; only the missing fields are absent.
+- **Cost.** Every read is bounded. The sha256 streams the file through one 64 KiB buffer, and files over 1 GiB are not hashed. The build-id comes from the note sections (or note segments when there are no section headers). Producers come from at most a 64 KiB prefix of each of the first 16 compile units and a bounded read of their abbreviations and strings. No file is read into memory whole. Identities are cached by `(dev, inode, mtime, ctime, size)` with nanoseconds, so a library shared by many targets is hashed once per change. A rewrite that puts the old mtime back (`touch -r`) still moves the ctime, which no user can set, so it is identified afresh. At most 256 distinct files are identified per process: past that, `runtime_info` reports `modules_truncated` (how many were left out) and `modules_note`. A stop whose mapped file set is unchanged does no identity work: the check is a hash over the mappings the stop already read for its own labels, with no extra `/proc` read. A stop with many libraries costs the same with or without it: 300 libraries (1571 map lines) took about 30 ms per stop both before and after binary identity, against 1.6 ms for a plain binary.
+- **Evidence.**
+  - `record_test` and `record_trace` stamp `binary_path`, `binary_build_id` and `binary_sha256` of the live process's main module; with no live process, of the main module synced last. When the live process's main binary is not identified, the stamp is `binary_path: "unknown"` with a `binary_note` saying why, never an earlier process's or image's identity.
+  - A `read_memory` or `write_memory` node gets a `MapsTo` edge to the module that holds its address.
+  - `runtime_info` returns `modules: [{node_id, path, main, build_id, sha256, producer}]`, main binary first.
+- **A rebuilt binary.** When `launch` or `attach` sees a main binary whose path was last seen as another build, the result carries `binary_changed: {path, old, new, stale_evidence, note}` and the same `note`. For example: `binary changed since 3 recorded tests and traces (build-id 3f2a1b2c.. -> 9c01d4e5..): /work/app`. Here `old` and `new` are `{path, build_id, sha256}`, and `stale_evidence` counts tests and traces stamped with another build. "Current" means the build of that path synced last, so launching the old build again makes its evidence current again.
+- **Review.**
+  - In `GET /api/review`, each test has `binary` (its stamp) and `binary_stale: true` when its binary was rebuilt since. A rebuild never relaxes a gate. A failure on an older build still blocks `project` (`failing_tests`) and keeps the badge `failing`, until the same test (same name, same binary path) is recorded on the current build or the tree changes. A pass on an older build never counts toward `verified`: until the test is re-run on the current build the badge is `stale` with `stale (rebuilt): 1 test ran on an older build of the binary; re-run on the current build`, live proof and other passes notwithstanding. A re-run on the current build supersedes the older one: its result, pass or fail, is the one that counts.
+  - The view lists `binaries`: the binaries its evidence came from. For a stored revision, this is what `project` recorded when it froze it (the current tests' stamps, the cited nodes' stamps and modules, and the live binary when there is live proof). For the working tree, it is the current tests' stamps. Each entry is `{path, build_id, sha256, current, changed}`, where `current` is that path's identity now. `binary_changed: true` says one was rebuilt, and the etag changes with it.
 
 ## list_snapshots / restore_snapshot
 

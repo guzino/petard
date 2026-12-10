@@ -497,7 +497,7 @@ pub fn now_ms() -> u64 {
 pub fn press_on_start(tool: &str) -> Option<&'static str> {
     match tool {
         "set_breakpoint" | "stop" | "attach" | "launch" | "write_memory" | "asan_poison"
-        | "step" | "step_over" => Some("pressed"),
+        | "step" | "step_over" | "step_out" | "run_to" => Some("pressed"),
         "remove_breakpoint" | "continue" | "detach" | "reset" => Some("released"),
         _ => None,
     }
@@ -508,9 +508,8 @@ pub fn press_on_end(tool: &str, ok: bool) -> Option<&'static str> {
         return None;
     }
     match tool {
-        "write_memory" | "asan_poison" | "step" | "step_over" | "evaluate" | "continue" => {
-            Some("released")
-        }
+        "write_memory" | "asan_poison" | "step" | "step_over" | "step_out" | "run_to"
+        | "evaluate" | "continue" => Some("released"),
         "set_breakpoint" | "stop" | "attach" | "launch" => Some("pressed"),
         "remove_breakpoint" | "detach" | "reset" => Some("released"),
         _ => None,
@@ -540,6 +539,25 @@ pub fn summarize_args(tool: &str, args: &Value) -> String {
             args.get("id").and_then(|v| v.as_u64()).unwrap_or(0)
         ),
         "read_memory" | "asan_shadow" | "asan_poison" => format!("addr={}", addr_arg(args)),
+        // Never the data itself (#495): what reached stdin may be a secret or a payload;
+        // the evidence record has its length and digest.
+        "write_stdin" => {
+            let data = args.get("data").and_then(|v| v.as_str()).unwrap_or("");
+            let hex = args.get("hex").and_then(|v| v.as_bool()) == Some(true);
+            let bytes = if hex {
+                data.trim().len() / 2
+            } else {
+                data.len()
+            };
+            let mut s = format!("bytes={bytes}");
+            if hex {
+                s.push_str(" hex");
+            }
+            if args.get("eof").and_then(|v| v.as_bool()) == Some(true) {
+                s.push_str(" eof");
+            }
+            s
+        }
         // A by-name field write shows which field it set.
         "write_memory" => match args.get("field").and_then(|v| v.as_str()) {
             Some(field) => truncate(
