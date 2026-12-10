@@ -8127,6 +8127,16 @@ fn spelling_verified<'a>(
         return unknown;
     }
     let alike = |a: &str, c: &str| check == Check::Differences && alike_spelling(a, c);
+    // At the top, constants spelled otherwise are the lookup's to read: nothing in
+    // the parameters is needed when the rest is spelled alike.
+    if nest == 0
+        && ra
+            .iter()
+            .zip(&rc)
+            .all(|(a, c)| literal_arg(a).is_some() && literal_arg(c).is_some() || alike(a, c))
+    {
+        return true;
+    }
     let params = template_params(dwarf, unit, offset, 0).filter(|p| p.len() == ra.len());
     // Without the parameters, constants are as the lookup read them at the top (see
     // `asks_for`) and spelled alike below it.
@@ -10923,13 +10933,13 @@ fn value_literal<'a>(
         // A 128-bit constant is a block (or `DW_FORM_data16`) of its bytes in the
         // target's order; its type's width and signedness are applied below.
         gimli::AttributeValue::Block(b) => {
-            let bytes = b.to_slice().ok()?;
+            let bytes = b.slice();
             if bytes.is_empty() || bytes.len() > 16 {
                 return None;
             }
             let mut v = 0u128;
             for (i, x) in bytes.iter().enumerate() {
-                let at = match gimli::Reader::endian(&b).is_big_endian() {
+                let at = match gimli::Reader::endian(&b) == gimli::RunTimeEndian::Big {
                     true => bytes.len() - 1 - i,
                     false => i,
                 };
