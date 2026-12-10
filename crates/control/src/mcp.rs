@@ -260,6 +260,10 @@ pub fn is_debugger_tool(name: &str) -> bool {
             | "breakpoint_limits"
             | "read_memory"
             | "write_memory"
+            | "pin_memory"
+            | "unpin_memory"
+            | "list_pins"
+            | "memory_diff"
             | "get_regs"
             | "set_regs"
             | "force_return"
@@ -527,6 +531,53 @@ pub fn tool_schemas() -> Value {
                     "value": { "type": ["integer", "number", "string", "boolean"], "description": "With field: the new value (integer, \"0x..\", \"-3\", or a float for float fields)" }
                 },
                 "required": ["addr"]
+            }
+        },
+        {
+            "name": "pin_memory",
+            "description": "Pin a memory range of the active target (#501): its bytes are kept, and every stop continue or step hands back re-reads it and lists what changed since the target's previous stop in stop_reason.changed (absent when nothing did). With type (a struct, union or typedef in the main executable's DWARF) and no len, len is sizeof(type) and changes are named per field ({pin, label, field, addr_hex, old, new}; non-scalar fields as old_hex/new_hex), nested members dotted (hdr.len); without type, per span of changed bytes ({pin, addr_hex, span: \"+0x8..+0xf\", old_hex, new_hex}). Hex shows at most 32 bytes (bytes gives the full length); at most 20 rows per stop (changed_truncated, changed_total). A pin that cannot be read at a stop stays a pin: the stop reports {pin, unreadable, error} once, and the next readable stop is compared with the last bytes read. An exec drops the target's pins (stop_reason.pins_dropped). Pins of a target that exited keep their last snapshot until the next pin_memory or unpin_memory. At most 32 pins and 65536 pinned bytes per session. Cost: one process_vm_readv per pin per reported stop; auto-resumed hits (log breakpoints, false conditions) read nothing. Returns {pin_id, target, addr, addr_hex, len, type, fields, label, pins, pinned_bytes}.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "addr": { "type": ["integer", "string"], "description": "Address: integer, \"0x..\" hex, symbol, symbol+off, module!symbol, file:line, or a register expression ($rip, $rsp+0x20, *(u64)$rsp)" },
+                    "len": { "type": "integer", "minimum": 1, "description": "Bytes to pin; default sizeof(type)" },
+                    "type": { "type": "string", "description": "Struct/union/typedef of the object at addr: gives len and names changed fields" },
+                    "label": { "type": "string", "description": "Shown on every row of this pin" }
+                },
+                "required": ["addr"]
+            }
+        },
+        {
+            "name": "unpin_memory",
+            "description": "Remove a pin (#501), or every pin with pin_id \"all\". Returns {unpinned, pins, pinned_bytes}.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "pin_id": { "type": ["integer", "string"], "description": "A pin id from pin_memory, or \"all\"" }
+                },
+                "required": ["pin_id"]
+            }
+        },
+        {
+            "name": "list_pins",
+            "description": "The session's pins (#501): [{pin_id, target, live, addr, addr_hex, len, type, fields, label, unreadable, error}], count, pinned_bytes, max_pins (32), max_pinned_bytes (65536).",
+            "inputSchema": { "type": "object", "properties": {} }
+        },
+        {
+            "name": "memory_diff",
+            "description": "Compare pinned ranges now (#501), on demand, without moving their snapshots: since last_stop (default; what the next stop would report), since pin (the bytes when pinned), or against {target: \"pid:N\"}: the same addresses in another target of this session, e.g. a fork child after attach (the same addresses are valid after fork); rows then read old from that target and new from this one. Rows as in stop_reason.changed (per field with type, else per byte span), at most 200 (truncated, changed_total). pins: [{pin, live, changed, unreadable, unreadable_in_other, error}]. A pin of a target that exited compares its last snapshot.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "pin_id": { "type": "integer", "description": "One pin; default every pin of the active target" },
+                    "since": { "type": "string", "enum": ["last_stop", "pin"], "description": "Compare with the bytes at the previous stop (default) or at pin time" },
+                    "against": {
+                        "type": "object",
+                        "properties": { "target": { "type": "string", "description": "pid:N of another traced target" } },
+                        "required": ["target"],
+                        "description": "Compare with the same range in another target instead"
+                    }
+                }
             }
         },
         {
@@ -1500,6 +1551,46 @@ pub(crate) async fn call_tool_with_meta(
                     pending_memory_op = Some(rec.ws_summary());
                 }
                 Ok(val)
+            }
+            "pin_memory" => {
+                let len = match args.get("len") {
+                    None | Some(Value::Null) => None,
+                    Some(v) => Some(v.as_u64().ok_or_else(|| {
+                        anyhow::anyhow!("len must be a positive integer, got {v}")
+                    })?),
+                };
+                let text = |key: &str| args.get(key).and_then(Value::as_str);
+                app.session.pin_memory(
+                    args.get("addr").unwrap_or(&Value::Null),
+                    len,
+                    text("type"),
+                    text("label"),
+                )
+            }
+            "unpin_memory" => {
+                let which = args
+                    .get("pin_id")
+                    .filter(|v| !v.is_null())
+                    .ok_or_else(|| anyhow::anyhow!("pin_id required (a pin id or \"all\")"))?;
+                app.session.unpin_memory(which)
+            }
+            "list_pins" => Ok(app.session.list_pins()),
+            "memory_diff" => {
+                let pin_id = match args.get("pin_id") {
+                    None | Some(Value::Null) => None,
+                    Some(v) => Some(
+                        v.as_u64()
+                            .ok_or_else(|| anyhow::anyhow!("pin_id must be a pin id, got {v}"))?,
+                    ),
+                };
+                let since = args.get("since").and_then(Value::as_str);
+                let against = match args.get("against") {
+                    None | Some(Value::Null) => None,
+                    Some(v) => Some(v.get("target").and_then(Value::as_str).ok_or_else(|| {
+                        anyhow::anyhow!("against must be {{target: \"pid:N\"}}, got {v}")
+                    })?),
+                };
+                app.session.memory_diff(pin_id, since, against)
             }
             "write_memory" => {
                 let addr = app.session.resolve_addr(args.get("addr").unwrap_or(&Value::Null))?;
