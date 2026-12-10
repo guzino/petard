@@ -455,6 +455,42 @@ A data watchpoint stop's `watch.addr_location` falls back to this summary when t
 
 `set_regs` takes a partial or full `regs` object under the same names and writes those registers of the current thread; the others keep their values. Each value is an integer (`4096`), a negative integer written as its 64-bit two's complement (`-1` is `0xffffffffffffffff`), or a `"0x..."` string of at most 64 bits (case-insensitive, `0X` too), so both `regs` and `regs_hex` from `get_regs` can be passed back as they are. Anything else (another string, a float, a bool, a number or hex string wider than 64 bits, an unknown register name) is an error naming the register, and nothing is written: every entry is checked before any register changes (#681).
 
+### Float and vector registers (#491)
+
+`get_regs {set, view}` also reads the x87, SSE and AVX state. `set` is one of:
+
+| `set` | Keys | Source |
+|---|---|---|
+| `gp` (default) | `regs`, `regs_hex` (the output above, unchanged) | `NT_PRSTATUS` |
+| `fp` | `x87`, `mxcsr` | `NT_PRFPREG` (the 512-byte FXSAVE area) |
+| `sse` | `mxcsr`, `xmm` | `NT_PRFPREG` |
+| `avx` | `mxcsr`, `ymm`, `xstate` | `NT_X86_XSTATE` (the standard-format XSAVE area) |
+| `all` | `regs`, `regs_hex`, `x87`, `mxcsr`, `xmm`, and `ymm` and `xstate` when the CPU has AVX | both |
+
+`tid`, `pc_location` and `syscall_entry` are there for every set.
+
+- `x87`: `fcw`, `fsw`, `ftw` (the abridged 8-bit tag word), `fop`, `fip`, `fdp` as hex strings; `top`; `rounding` and `precision` from `fcw`; `raised` (exception flags in `fsw`) and `unmasked` (exceptions `fcw` does not mask) as names; `stack_fault`; and `st0`-`st7` in stack order, each `{hex, f64, empty}`: the 80 bits as 20 hex digits, the nearest f64, and whether its tag marks it empty.
+- `mxcsr`: `value`, `hex`, `rounding` (`nearest`, `down`, `up`, `toward_zero`), `flush_to_zero` (FZ), `denormals_are_zero` (DAZ), `raised` and `unmasked` (`invalid`, `denormal`, `divide_by_zero`, `overflow`, `underflow`, `precision`), and `mask` (`mxcsr_mask`).
+- `xmm`, `ymm`: `xmm0`-`xmm15` and `ymm0`-`ymm15`, each `{hex}`: the whole register as one number with every digit of its width (`"0x0000...3ff8000000000000"`). With `view` (`f32`, `f64`, `u32`, `u64`, `u8`; `hex` is the default) each also has the lanes under the view's name, lane 0 (the low bits) first: `xmm0: {hex, f64: [3.0, 0.0]}`. A NaN or infinite lane is the string `"nan"`, `"inf"` or `"-inf"`. `view` with `set: gp` or `fp` is an error (they have no vector registers).
+- `xstate` (AVX): `xstate_bv` (the XSAVE header's live components) and `xcr0` (the features the kernel enables) as hex, `components` (names of the `xstate_bv` bits), `size` (the regset's length), `cpuid_size` (CPUID 0xD.0 `ebx`) and `ymm_hi128_offset` (CPUID 0xD.2 `ebx`). Neither is hard-coded. When `xstate_bv` lacks the AVX bit the component is in its initial state and the upper halves read as zero. Without AVX, `set: avx` is an error and `set: all` gives `xstate: {avx: false, note}`.
+
+AVX-512 is out of scope: `k0`-`k7`, the upper halves of `zmm0`-`zmm15` and `zmm16`-`zmm31` are neither read nor written, and `xstate.note` says so when `xcr0` enables them. `get_regs` stops at AVX2.
+
+`set_regs` writes these registers too, in the same `regs` object as the general-purpose ones:
+
+| Name | Value |
+|---|---|
+| `xmm0`-`xmm15` | A `"0x..."` string of at most 32 hex digits (zero-extended), or one lane view with exactly its lane count: `{"f64": [42.0, 0]}`, `{"f32": [4 lanes]}`, `{"u64": [2]}`, `{"u32": [4]}`, `{"u8": [16]}`, `{"hex": "0x..."}`. Float lanes take numbers or `"nan"`, `"inf"`, `"-inf"`; integer lanes take unsigned integers that fit. The upper half of the matching `ymm` keeps its value. |
+| `ymm0`-`ymm15` | The same at 256 bits: at most 64 hex digits, twice the lanes. Needs AVX. Naming both `xmmN` and `ymmN` is an error. |
+| `st0`-`st7` | A number (converted exactly from f64 to the 80-bit format) or a `"0x..."` string of at most 20 hex digits (the 80 bits as `get_regs` gives them). |
+| `mxcsr` | An integer or `"0x..."` string with no bits outside `mxcsr_mask` (they would fault on restore). |
+| `fcw`, `fsw`, `fop` | 16-bit integers or `"0x..."` strings. |
+| `ftw` | The abridged 8-bit tag word (one valid bit per physical register). |
+
+The write is a read-modify-write of the same regset: `NT_PRFPREG` unless a `ymm` is named, else `NT_X86_XSTATE`, where the x87, SSE and AVX bits are set in `xstate_bv` (an AVX component in its initial state gets zero upper halves first). Every entry, general-purpose or not, is checked before anything is written: a wrong lane count, too many hex digits, a lane that does not fit, an unknown name (`xmm16`, `zmm0`, `k1`) or an mxcsr outside the mask is an error naming the register, and no register changes. The float state is written before the general-purpose registers; if that second write fails the float state is put back.
+
+`frame_locals` does not yet read DWARF locals that live in `xmm` registers.
+
 ## maps / snapshot_ir / snapshot_ir_delta / project
 
 `maps` returns `/proc/<pid>/maps` rows as `{start, end, start_hex, end_hex, perms, path}`: the bounds as integers and as `"0x..."` strings, in address order. `launch` returns its initial `maps` in the same row shape.

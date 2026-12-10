@@ -21,6 +21,7 @@
 //! - `hwdebug`: debug registers, hardware breakpoints/watchpoints, SIGTRAP causes.
 //! - `hit_log`: hit counts, the hit log and the auto-resume loop.
 //! - `mem_regs`: memory and register reads/writes.
+//! - `fp_regs`: x87, SSE and AVX registers (FXSAVE and XSAVE regsets).
 //! - `maps_query`: `maps` filters and paging.
 //! - `force_return`: popping a frame with a typed return value.
 //! - `unwind`: backtraces and frame locals.
@@ -64,6 +65,7 @@ mod breakpoints;
 mod fault;
 mod file_image;
 mod force_return;
+mod fp_regs;
 mod hit_log;
 mod hwdebug;
 mod ir_sync;

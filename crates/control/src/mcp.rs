@@ -526,12 +526,18 @@ pub fn tool_schemas() -> Value {
         },
         {
             "name": "get_regs",
-            "description": "Get general-purpose registers (x86_64) and pc_location (symbol+off (file:line) of rip). regs holds the values as integers (pass them back to set_regs); regs_hex has the same keys as lowercase \"0x...\" strings, for tag bits, alignment and pointer-compression cage bases.",
-            "inputSchema": { "type": "object", "properties": {} }
+            "description": "Get registers (x86_64) of the current thread and pc_location (symbol+off (file:line) of rip). set gp (default): regs holds the general-purpose values as integers (pass them back to set_regs); regs_hex has the same keys as lowercase \"0x...\" strings, for tag bits, alignment and pointer-compression cage bases. set fp: x87 (fcw/fsw/ftw/fop/fip/fdp, top, rounding, precision, raised/unmasked exceptions, st0-st7 as 80-bit hex plus an f64 approximation) and mxcsr (value, hex, rounding, flush_to_zero, denormals_are_zero, raised, unmasked, mask). set sse: mxcsr and xmm0-xmm15. set avx: mxcsr, ymm0-ymm15 and xstate (xstate_bv, xcr0, components, sizes); an error when the CPU has no AVX. set all: regs, regs_hex, x87, mxcsr, xmm, and ymm and xstate when AVX is there. Vector registers are {hex} plus, with view, lanes from lane 0 up. AVX-512 (k0-k7, zmm) is not read.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "set": { "type": "string", "enum": ["gp", "fp", "sse", "avx", "all"], "description": "Register set (default gp: the general-purpose registers only)" },
+                    "view": { "type": "string", "enum": ["hex", "f32", "f64", "u32", "u64", "u8"], "description": "With set sse, avx or all: also show xmm/ymm as lanes of this type (default hex only); non-finite floats are \"nan\", \"inf\", \"-inf\"" }
+                }
+            }
         },
         {
             "name": "set_regs",
-            "description": "Set registers from a partial or full regs object, under the names get_regs returns. Each value is an integer (a negative one as its 64-bit two's complement: -1 is 0xffffffffffffffff) or a \"0x...\" string of at most 64 bits, so get_regs' regs and regs_hex both pass back as they are. Any other value or an unknown name is an error naming the register, and then no register is written. A write that moves rip clears EFLAGS.RF unless it changes RF itself, so a hardware breakpoint at the new rip fires. Refused at an exit stop (kind=exiting, or the thread's own thread_exiting): the exit cannot be cancelled.",
+            "description": "Set registers from a partial or full regs object, under the names get_regs returns. Each value is an integer (a negative one as its 64-bit two's complement: -1 is 0xffffffffffffffff) or a \"0x...\" string of at most 64 bits, so get_regs' regs and regs_hex both pass back as they are. Any other value or an unknown name is an error naming the register, and then no register is written. A write that moves rip clears EFLAGS.RF unless it changes RF itself, so a hardware breakpoint at the new rip fires. Float and vector registers: xmm0-xmm15 (128 bits) and ymm0-ymm15 (256 bits, needs AVX) take a \"0x...\" string of at most 32 or 64 hex digits or one lane view with exactly its lane count ({\"f64\": [42.0, 0]}, f32, u64, u32, u8); an xmm write keeps the ymm upper half. st0-st7 take a number or a \"0x...\" string of at most 20 hex digits (80 bits); mxcsr (within mxcsr_mask), fcw, fsw, fop and ftw (the abridged 8-bit tag word) take integers or \"0x...\" strings. Refused at an exit stop (kind=exiting, or the thread's own thread_exiting): the exit cannot be cancelled.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -1440,7 +1446,7 @@ pub(crate) async fn call_tool_with_meta(
                 }
                 Ok(val)
             }
-            "get_regs" => app.session.get_regs(),
+            "get_regs" => app.session.get_regs_in(args.get("set"), args.get("view")),
             "set_regs" => {
                 let regs = args
                     .get("regs")
