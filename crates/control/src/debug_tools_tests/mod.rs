@@ -24,6 +24,7 @@
 //! - `launch`: `launch` options, sanitizers, runtime detection, ASLR and compressed DWARF.
 //! - `maps`: `maps` filters and paging over 2000 regions.
 //! - `memory_view`: The memory view across stops, exits and targets.
+//! - `pins`: Pinned ranges, `changed` and `maps_changed` at stops, `memory_diff`.
 //! - `proc_events`: Fork, vfork, exec and clone events on stops.
 //! - `sanitizer`: AddressSanitizer targets stopped at the bad access.
 //! - `signals`: Siginfo on signal stops, signal policy and `send_signal`.
@@ -72,6 +73,7 @@ mod launch;
 mod maps;
 mod memory_profile;
 mod memory_view;
+mod pins;
 mod proc_events;
 mod sanitizer;
 mod signals;
