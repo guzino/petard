@@ -63,6 +63,49 @@ pub fn git_command(root: &Path) -> Command {
     cmd
 }
 
+/// `-c` arguments that switch off every filter driver `.git/config` defines (#782):
+/// `git status` runs a driver's `clean` (or `process`) command to hash a tracked file
+/// whose stat data changed. Each `filter.<name>` gets empty `clean`, `smudge` and
+/// `process` commands (git then applies none) and `required=false`. Reading the config
+/// runs nothing. `None` when it cannot be read or a driver name cannot be overridden
+/// with `-c` (the caller then does not run git).
+pub fn filter_driver_overrides(root: &Path) -> Option<Vec<String>> {
+    let out = git_command(root)
+        .args([
+            "config",
+            "--null",
+            "--name-only",
+            "--get-regexp",
+            r"^filter\.",
+        ])
+        .stdin(Stdio::null())
+        .output()
+        .ok()?;
+    // Exit 1 with no output: no filter driver is configured.
+    let none_configured = out.status.code() == Some(1) && out.stdout.is_empty();
+    if !out.status.success() && !none_configured {
+        return None;
+    }
+    let mut names = std::collections::BTreeSet::new();
+    for record in out.stdout.split(|b| *b == 0).filter(|r| !r.is_empty()) {
+        let key = std::str::from_utf8(record).ok()?;
+        let rest = key.strip_prefix("filter.")?;
+        let (name, _) = rest.rsplit_once('.')?;
+        if name.is_empty() || name.contains(['=', '\n', '\0']) {
+            return None;
+        }
+        names.insert(name.to_string());
+    }
+    let mut args = Vec::new();
+    for name in names {
+        for setting in ["clean=", "smudge=", "process=", "required=false"] {
+            args.push("-c".to_string());
+            args.push(format!("filter.{name}.{setting}"));
+        }
+    }
+    Some(args)
+}
+
 #[cfg(unix)]
 const NULL_DEVICE: &str = "/dev/null";
 #[cfg(not(unix))]

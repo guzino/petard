@@ -392,6 +392,9 @@ fn validate_base_branch(base: &str) -> std::result::Result<(), (u16, Value)> {
     ref_format(base.trim()).map_err(|err| fail(400, "bad_branch", &err))
 }
 
+/// A branch name git's `check-ref-format --branch` accepts and that goes into a GitHub
+/// API path as itself: `#` (a URL fragment) and `%` (an escape) are refused too, so
+/// `main#x` cannot become a compare against `main` (#782).
 fn ref_format(name: &str) -> std::result::Result<(), String> {
     if mount::validate_clone_branch(name).is_err() {
         return Err("invalid branch name".into());
@@ -404,7 +407,7 @@ fn ref_format(name: &str) -> std::result::Result<(), String> {
         || name == "@"
         || name
             .chars()
-            .any(|c| matches!(c, '~' | '^' | ':' | '?' | '*' | '['))
+            .any(|c| matches!(c, '~' | '^' | ':' | '?' | '*' | '[' | '#' | '%'))
     {
         return Err("invalid branch name".into());
     }
@@ -2861,6 +2864,41 @@ mod tests {
             tree.contains("src/main.rs") && tree.contains("old.rs"),
             "{tree}"
         );
+    }
+
+    /// Tester probe 786e: a branch name from the agent-writable project record (or the
+    /// request) that would not reach GitHub as itself is refused, before any call (#782).
+    #[test]
+    fn branch_names_that_change_the_api_path_are_refused() {
+        for bad in [
+            "main#x",
+            "x/%2e%2e/y",
+            "main?x",
+            "a..b",
+            "a b",
+            "-x",
+            "a@{1}",
+            "a\\b",
+            "a.lock",
+            "a/",
+            ".a",
+            "a//b",
+            "a:b",
+        ] {
+            assert!(validate_base_branch(bad).is_err(), "{bad}");
+            let body = json!({ "revision": 1, "worktree_hash": "5fbd6dc6aa6b", "head_branch": "petard/rev-1", "commit_message": "Fix" });
+            let err = parse_fields(&body, Some(bad), PublishKind::Commit)
+                .err()
+                .unwrap_or_else(|| panic!("{bad}"));
+            assert_eq!(
+                (err.0, err.1["reason"].as_str()),
+                (400, Some("bad_branch")),
+                "{bad}"
+            );
+        }
+        for good in ["main", "release/2.x", "feature/\u{fc}-1", "fix-123_a"] {
+            assert!(validate_base_branch(good).is_ok(), "{good}");
+        }
     }
 
     /// Tester probe 786d: the agent committed C' locally before the first proposal, so

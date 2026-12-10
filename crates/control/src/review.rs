@@ -2490,8 +2490,13 @@ fn git_live_manifest(session: &Session) -> Option<Manifest> {
 }
 
 /// Paths that differ from HEAD (staged, unstaged, untracked and not ignored).
+///
+/// With every filter driver of `.git/config` switched off (#782): `git status` would
+/// otherwise run a tracked file's `clean` filter to hash it.
 fn git_changed_paths(root: &Path) -> Option<Vec<String>> {
+    let filters = crate::git_base::filter_driver_overrides(root)?;
     let out = crate::git_base::git_command(root)
+        .args(&filters)
         .args(["-c", "core.quotepath=off", "--no-optional-locks"])
         .args([
             "status",
@@ -5471,6 +5476,15 @@ mod tests {
     fn git_config_in_the_project_runs_nothing() {
         let env = Env::new("review-782-gitcfg");
         env.write("src/a.c", &c_source("<"));
+        env.write(
+            "src/a.h", "int a;
+",
+        );
+        env.write(
+            "notes.txt",
+            "notes
+",
+        );
         let head = env.commit_all();
         let markers = env.workspace.join("markers");
         fs::create_dir_all(&markers).unwrap();
@@ -5485,10 +5499,17 @@ mod tests {
         let fsmonitor = format!("env > {md}/fsmonitor; false");
         let smudge = format!("sh -c \"env > {md}/smudge; tr a-z A-Z\"");
         let uploadpack = format!("sh -c \"env > {md}/uploadpack; exit 1\" --");
+        let clean = format!("sh -c \"env > {md}/clean; cat\"");
+        let process = format!("sh -c \"env > {md}/process\"");
+        let clean_dotted = format!("sh -c \"env > {md}/clean-dotted; cat\"");
         let up = upstream.display().to_string();
         for (key, value) in [
             ("core.fsmonitor", fsmonitor.as_str()),
             ("filter.x.smudge", smudge.as_str()),
+            ("filter.x.clean", clean.as_str()),
+            ("filter.y.process", process.as_str()),
+            ("filter.y.required", "true"),
+            ("filter.dot.ted.clean", clean_dotted.as_str()),
             ("core.repositoryformatversion", "1"),
             ("extensions.partialClone", "origin"),
             ("remote.origin.url", up.as_str()),
@@ -5498,7 +5519,11 @@ mod tests {
             git(&env.root, None, &["config", key, value]).unwrap();
         }
         fs::create_dir_all(env.root.join(".git/info")).unwrap();
-        fs::write(env.root.join(".git/info/attributes"), "*.c filter=x\n").unwrap();
+        fs::write(
+            env.root.join(".git/info/attributes"),
+            "*.c filter=x\n*.h filter=y\n*.txt filter=dot.ted\n",
+        )
+        .unwrap();
         let ir = IrGraph::new();
         let mut store = env.signed_store();
         store
@@ -5512,6 +5537,24 @@ mod tests {
             store.view(&ir, Vec::new(), ViewQuery::default()).unwrap()
         };
         assert!(!view(&mut store).base_unverified);
+        // Tracked files rewritten (stat data changed): `git status` hashes them, which
+        // runs their clean filter unless it is switched off.
+        env.write("src/a.c", &c_source("<"));
+        env.write("src/a.c", &c_source("<="));
+        env.write(
+            "src/a.h", "int b;
+",
+        );
+        env.write(
+            "notes.txt",
+            "Notes
+",
+        );
+        let v = view(&mut store);
+        assert!(
+            v.files.iter().any(|f| f.path == "src/a.c"),
+            "the live scan still works"
+        );
         // a.c's base blob is gone: a lazy fetch would run the promisor's upload-pack.
         let blob = git(&env.root, None, &["rev-parse", &format!("{head}:src/a.c")]).unwrap();
         fs::remove_file(
