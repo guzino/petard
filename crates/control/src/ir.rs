@@ -1362,12 +1362,9 @@ impl IrGraph {
             return Err("trace key required".into());
         }
         // The sandbox audit's records are Petard's evidence, never the agent's (#492).
-        if key
-            .to_ascii_lowercase()
-            .starts_with(SANDBOX_DENIALS_KEY_PREFIX)
-        {
+        if looks_like_sandbox_denials(key) {
             return Err(format!(
-                "trace keys starting with {SANDBOX_DENIALS_KEY_PREFIX} are reserved for the sandbox audit"
+                "trace keys naming sandbox denials ({SANDBOX_DENIALS_KEY_PREFIX}...) are reserved for the sandbox audit"
             ));
         }
         let mut props = BTreeMap::new();
@@ -2125,6 +2122,36 @@ impl Default for IrGraph {
 /// Trace keys only the sandbox audit writes (#492).
 pub(crate) const SANDBOX_DENIALS_KEY_PREFIX: &str = "sandbox_denials";
 
+/// Whether a trace key names the sandbox audit's evidence, however it is spelled: after
+/// folding (lowercase; fullwidth forms, long s and Cyrillic or Greek lookalikes to ASCII;
+/// everything but letters and digits dropped, so separators, zero-width and format
+/// characters and a `trace:` prefix go), it contains both `sandbox` and `denial`.
+pub(crate) fn looks_like_sandbox_denials(key: &str) -> bool {
+    let folded: String = key
+        .chars()
+        .flat_map(char::to_lowercase)
+        .map(|c| match c {
+            // Fullwidth ASCII (U+FF01..=U+FF5E).
+            '\u{ff01}'..='\u{ff5e}' => char::from_u32(c as u32 - 0xfee0).unwrap_or(c),
+            '\u{17f}' => 's',
+            'а' | 'α' => 'a',
+            'ѕ' => 's',
+            'о' | 'ο' => 'o',
+            'е' | 'ε' => 'e',
+            'х' | 'χ' => 'x',
+            'і' | 'ı' | 'ι' => 'i',
+            'ԁ' => 'd',
+            'ь' | 'β' => 'b',
+            'п' | 'η' => 'n',
+            'ӏ' => 'l',
+            other => other,
+        })
+        .flat_map(char::to_lowercase)
+        .filter(char::is_ascii_alphanumeric)
+        .collect();
+    folded.contains("sandbox") && folded.contains("denial")
+}
+
 pub(crate) fn now_ms() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -2135,6 +2162,26 @@ pub(crate) fn now_ms() -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sandbox_denial_keys_are_told_however_spelled() {
+        for k in [
+            "sandbox_denials:pid1:1",
+            "trace:sandbox_denials",
+            "SANDBOX-DENIALS",
+            "sandbox\u{2011}denials",
+            "sand\u{200b}box\u{2060}_denials",
+            "\u{ff53}\u{ff41}ndbox_denials",
+            "\u{17f}andbox_denials",
+            "s\u{430}ndbox_d\u{435}nials",
+            "my/sandbox/denial/log",
+        ] {
+            assert!(looks_like_sandbox_denials(k), "{k:?}");
+        }
+        for k in ["sandbox_setup", "denial_of_service", "trace:run1", "sandboxing"] {
+            assert!(!looks_like_sandbox_denials(k), "{k:?}");
+        }
+    }
 
     #[test]
     fn ui_view_classifies_logic_and_memory() {

@@ -9,7 +9,14 @@
 //! rule's own `errnoRet`, ENOSYS for `clone3`).
 //!
 //! The embedded profile can drift from the one Docker loaded: `hash` (sha256 of the
-//! embedded file) is reported with every audit so a reviewer can compare.
+//! parsed profile, re-serialised with sorted keys and no whitespace, so line endings and
+//! formatting do not change it) is reported with every audit so a reviewer can compare
+//! it with the profile file. It cannot be checked against the filter the kernel loaded:
+//! that is compiled BPF, which the target cannot read back.
+//!
+//! Rules hold for every ABI: the profile lists names and no `arches`, and libseccomp
+//! resolves each name in each architecture of its `archMap` (x86_64, x86, x32), as the
+//! audit names each call in the ABI it was made in.
 
 use anyhow::{anyhow, bail, Result};
 use serde_json::Value;
@@ -82,7 +89,8 @@ impl Profile {
             conditional: HashMap::new(),
             errno: HashMap::new(),
             default_errno,
-            hash: crate::human_sig::sha256_hex(text.as_bytes()),
+            // serde_json's maps are sorted, so this is canonical.
+            hash: crate::human_sig::sha256_hex(v.to_string().as_bytes()),
         };
         let rules = v["syscalls"]
             .as_array()
@@ -229,6 +237,16 @@ mod tests {
         assert!(!p.allows("clone", &args0(libc::CLONE_NEWUSER as u64)));
         assert!(!p.allows("clone", &args0(libc::CLONE_NEWNET as u64 | 17)));
         assert_eq!(p.hash().len(), 64);
+        // Line endings, whitespace and key order do not change it.
+        let crlf = PROFILE_JSON.replace("\r\n", "\n").replace('\n', "\r\n");
+        assert_eq!(Profile::parse(&crlf).unwrap().hash(), p.hash());
+        let v: Value = serde_json::from_str(PROFILE_JSON).unwrap();
+        let compact = serde_json::to_string(&v).unwrap();
+        assert_eq!(Profile::parse(&compact).unwrap().hash(), p.hash());
+        // A changed rule does.
+        let changed = compact.replacen("\"accept\",", "", 1);
+        assert_ne!(changed, compact);
+        assert_ne!(Profile::parse(&changed).unwrap().hash(), p.hash());
     }
 
     #[test]
