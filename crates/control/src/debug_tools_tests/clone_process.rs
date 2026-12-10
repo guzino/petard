@@ -12,9 +12,15 @@ use super::*;
 ///
 /// Modes (clone flags): `own0` (exit signal 0), `ownusr1` (SIGUSR1): own memory, a
 /// clone event; `vm0`: `CLONE_VM`, exit signal 0, a clone event of a process sharing
-/// the memory; `vmchld`: `CLONE_VM | SIGCHLD`, a fork event of a process sharing the
-/// memory; `threadchld`: a thread (`CLONE_THREAD`) with exit signal SIGCHLD, a fork
-/// event. The child calls `probe(2)` before and `later(2)` after its read.
+/// the memory; `vmchld`: `CLONE_VM | SIGCHLD`, a fork event sharing the memory;
+/// `threadchld`: a real thread (`CLONE_THREAD`) with exit signal SIGCHLD, a fork event.
+/// In all but `vmchld` the child calls `probe(2)` before and `later(2)` after its read.
+///
+/// Other children, each a fork or vfork event the target keeps no task for (#777):
+/// `vmexec` (`CLONE_VM | SIGCHLD`) execs `/bin/true` at once; `vmspin` (the same flags)
+/// spins until the parent, past `probe(1)`, lets it end; `vforkthread`
+/// (`CLONE_VM | CLONE_VFORK | CLONE_THREAD | CLONE_SIGHAND`) calls `probe(2)`, reads the
+/// two bytes and calls `later(2)` while the parent waits in the vfork.
 const CLONE_FIXTURE: &str = r#"#define _GNU_SOURCE
 #include <sched.h>
 #include <signal.h>
@@ -23,8 +29,9 @@ const CLONE_FIXTURE: &str = r#"#define _GNU_SOURCE
 #include <sys/wait.h>
 #include <unistd.h>
 
-volatile int hits;
+volatile int hits, stop_spin;
 int go[2], done[2];
+unsigned char vfork_read[2];
 static char stack[256 * 1024] __attribute__((aligned(16)));
 
 __attribute__((noinline)) void probe(int who) { hits += who; }
@@ -44,21 +51,54 @@ static int child_main(void *arg) {
     return 0;
 }
 
+static int exec_main(void *arg) {
+    (void)arg;
+    execl("/bin/true", "true", (char *)0);
+    return 9;
+}
+
+static int spin_main(void *arg) {
+    (void)arg;
+    while (!stop_spin)
+        ;
+    return 0;
+}
+
+static int vfork_main(void *arg) {
+    (void)arg;
+    probe(2);
+    vfork_read[0] = *(volatile unsigned char *)probe;
+    vfork_read[1] = *(volatile unsigned char *)later;
+    later(2);
+    return 0;
+}
+
 static void on_usr1(int sig) { (void)sig; }
 
 int main(int argc, char **argv) {
     const char *mode = argc > 1 ? argv[1] : "own0";
-    int flags = 0;
-    long calls = 1;
+    int flags = 0, calls = 1;
+    int (*fn)(void *) = child_main;
     if (!strcmp(mode, "ownusr1"))
         flags = SIGUSR1;
     else if (!strcmp(mode, "vm0"))
         flags = CLONE_VM;
-    else if (!strcmp(mode, "vmchld"))
+    else if (!strcmp(mode, "vmchld")) {
         flags = CLONE_VM | SIGCHLD;
-    else if (!strcmp(mode, "threadchld"))
+        calls = 0;
+    } else if (!strcmp(mode, "threadchld"))
         flags = CLONE_VM | CLONE_FS | CLONE_FILES | CLONE_SIGHAND | CLONE_THREAD |
                 CLONE_SYSVSEM | SIGCHLD;
+    else if (!strcmp(mode, "vmexec")) {
+        flags = CLONE_VM | SIGCHLD;
+        fn = exec_main;
+    } else if (!strcmp(mode, "vmspin")) {
+        flags = CLONE_VM | SIGCHLD;
+        fn = spin_main;
+    } else if (!strcmp(mode, "vforkthread")) {
+        flags = CLONE_VM | CLONE_VFORK | CLONE_THREAD | CLONE_SIGHAND;
+        fn = vfork_main;
+    }
     struct sigaction sa;
     memset(&sa, 0, sizeof sa);
     sa.sa_handler = on_usr1;
@@ -66,21 +106,28 @@ int main(int argc, char **argv) {
     sigaction(SIGUSR1, &sa, 0);
     if (pipe(go) || pipe(done))
         return 2;
-    int pid = clone(child_main, stack + sizeof stack, flags, (void *)calls);
+    int pid = clone(fn, stack + sizeof stack, flags, (void *)(long)calls);
     if (pid < 0) {
         perror("clone");
         return 2;
     }
+    printf("child pid %d\n", pid);
+    fflush(stdout);
     probe(1);
-    write(go[1], "x", 1);
-    unsigned char own[2] = {0, 0};
-    if (read(done[0], own, 2) != 2)
-        return 4;
-    printf("child read %02x %02x\n", own[0], own[1]);
+    if (fn == child_main) {
+        write(go[1], "x", 1);
+        unsigned char own[2] = {0, 0};
+        if (read(done[0], own, 2) != 2)
+            return 4;
+        printf("child read %02x %02x\n", own[0], own[1]);
+    } else if (fn == vfork_main)
+        printf("child read %02x %02x\n", vfork_read[0], vfork_read[1]);
+    else if (fn == spin_main)
+        stop_spin = 1;
     fflush(stdout);
     later(1);
     int st = 0;
-    /* A thread is not waited for: it has written its bytes and ends with the process. */
+    /* A thread is not waited for: it ends with the process (or has ended, vfork). */
     if (!(flags & CLONE_THREAD) &&
         (waitpid(pid, &st, __WALL) != pid || !WIFEXITED(st) || WEXITSTATUS(st)))
         printf("child status %x\n", st);
@@ -97,6 +144,8 @@ struct Run {
     hits: Vec<(String, i64)>,
     stdout: String,
     later_byte: Option<u8>,
+    /// Every `stop_reason`, in order.
+    stops: Vec<Value>,
 }
 
 async fn run(mode: &str) -> Run {
@@ -109,11 +158,13 @@ async fn run(mode: &str) -> Run {
         hits: Vec::new(),
         stdout: String::new(),
         later_byte: None,
+        stops: Vec::new(),
     };
     let mut later_set = false;
     for _ in 0..20 {
         let stop = cont(&state).await;
         let reason = &stop["stop_reason"];
+        run.stops.push(reason.clone());
         run.stdout
             .push_str(text(&reason["output"]["stdout"]["text"]));
         match text(&reason["kind"]) {
@@ -184,10 +235,9 @@ async fn clone_without_vm_exit_signal_sigusr1_is_released_as_a_fork() {
     assert_released_as_fork("ownusr1").await;
 }
 
-/// A child in the target's memory stays a traced task: parent and child each hit both
-/// breakpoints (the child's stepped off like a thread's), the child read the planted
-/// int3s, and the target runs to a normal exit.
-async fn assert_traced_in_shared_memory(mode: &str) {
+/// A child kept as a traced task: parent and child each hit both breakpoints (the
+/// child's stepped off like a thread's), and the child read the planted int3s.
+async fn assert_both_hit(mode: &str) {
     let run = run(mode).await;
     let by = |func: &str, parent: bool| {
         run.hits
@@ -210,6 +260,7 @@ async fn assert_traced_in_shared_memory(mode: &str) {
         );
     }
     assert_eq!(run.later_byte, Some(0xCC), "{mode}");
+    // Shared memory: the child read the planted int3s.
     assert_eq!(
         child_read(&run),
         ["cc", "cc"].map(String::from),
@@ -224,20 +275,12 @@ async fn assert_traced_in_shared_memory(mode: &str) {
     );
 }
 
-/// `CLONE_VM` without `CLONE_THREAD`, exit signal 0: a clone event.
+/// `CLONE_VM` without `CLONE_THREAD`: the child runs in the target's memory, so it stays
+/// a traced task and its hits are stepped off like a thread's; the parent's hits work.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn clone_vm_process_stays_a_task_and_both_hit() {
     let _serial = crate::tracer::TEST_SERIAL.lock().await;
-    assert_traced_in_shared_memory("vm0").await;
-}
-
-/// `clone(CLONE_VM | SIGCHLD)` is a fork event of a process in the target's memory: it
-/// stays traced too. Released, restoring its bytes would strip the parent's
-/// breakpoints, and keeping them would let it die of the first int3 it ran.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn clone_vm_sigchld_fork_stays_a_task_and_both_hit() {
-    let _serial = crate::tracer::TEST_SERIAL.lock().await;
-    assert_traced_in_shared_memory("vmchld").await;
+    assert_both_hit("vm0").await;
 }
 
 /// A real thread made with exit signal SIGCHLD is a fork event: it must stay a task, or
@@ -245,7 +288,108 @@ async fn clone_vm_sigchld_fork_stays_a_task_and_both_hit() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn clone_thread_with_sigchld_is_a_thread() {
     let _serial = crate::tracer::TEST_SERIAL.lock().await;
-    assert_traced_in_shared_memory("threadchld").await;
+    assert_both_hit("threadchld").await;
+}
+
+/// The pid the fixture printed for its child.
+fn child_pid(run: &Run) -> i32 {
+    run.stdout
+        .lines()
+        .find_map(|l| l.strip_prefix("child pid "))
+        .and_then(|p| p.trim().parse().ok())
+        .unwrap_or_else(|| panic!("no child pid line: {}", run.stdout))
+}
+
+/// A fork or vfork event's child the target keeps no task for: only the parent hits, no
+/// stop waits on the child, the target exits 0 with its child reaped (#777, round 3).
+async fn assert_parent_only(mode: &str, total_hits: u32) -> Run {
+    let run = run(mode).await;
+    let expected = vec![
+        ("probe".to_string(), run.pid),
+        ("later".to_string(), run.pid),
+    ];
+    assert_eq!(run.hits, expected, "{mode}: {}", run.stdout);
+    for stop in &run.stops {
+        assert!(
+            stop.get("unstopped_tids").is_none(),
+            "{mode}: a stop waited on the child: {stop}"
+        );
+    }
+    let last = run.stops.last().unwrap();
+    assert_eq!(last["exit_code"], 0, "{mode}: {last}");
+    assert!(
+        run.stdout.contains(&format!("hits {total_hits}")),
+        "{mode}: {}",
+        run.stdout
+    );
+    assert!(
+        !run.stdout.contains("child status"),
+        "{mode}: {}",
+        run.stdout
+    );
+    let child = child_pid(&run);
+    let gone = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while Path::new(&format!("/proc/{child}")).exists() {
+        assert!(
+            std::time::Instant::now() < gone,
+            "{mode}: child {child} left: {:?}",
+            std::fs::read_to_string(format!("/proc/{child}/status"))
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    run
+}
+
+/// A `CLONE_VM | SIGCHLD` child that execs is released: its exec is not the target's,
+/// so no breakpoint is re-planted from the new image.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn clone_vm_sigchld_child_that_execs_is_released() {
+    let _serial = crate::tracer::TEST_SERIAL.lock().await;
+    let run = assert_parent_only("vmexec", 2).await;
+    for stop in &run.stops {
+        assert!(
+            !stop.to_string().contains("\"exec\""),
+            "the child's exec reported as the target's: {stop}"
+        );
+    }
+}
+
+/// A spinning `CLONE_VM | SIGCHLD` child is released: stops do not wait to stop it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn clone_vm_sigchld_spinning_child_is_released() {
+    let _serial = crate::tracer::TEST_SERIAL.lock().await;
+    assert_parent_only("vmspin", 2).await;
+}
+
+/// `CLONE_VFORK | CLONE_THREAD` keeps the vfork path: the child runs with the int3s
+/// lifted while the parent waits, and nothing wedges.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn clone_vfork_thread_keeps_the_vfork_path() {
+    let _serial = crate::tracer::TEST_SERIAL.lock().await;
+    let run = assert_parent_only("vforkthread", 6).await;
+    let read = child_read(&run);
+    assert!(read.iter().all(|b| b != "cc"), "{}", run.stdout);
+}
+
+/// `clone(CLONE_VM | SIGCHLD)` is a fork event of a process in the target's memory:
+/// releasing it must not restore the original bytes there, or the parent's
+/// breakpoints are gone.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn clone_vm_sigchld_fork_keeps_the_parents_breakpoints() {
+    let _serial = crate::tracer::TEST_SERIAL.lock().await;
+    let run = run("vmchld").await;
+    let expected = vec![
+        ("probe".to_string(), run.pid),
+        ("later".to_string(), run.pid),
+    ];
+    assert_eq!(run.hits, expected, "{}", run.stdout);
+    assert_eq!(
+        child_read(&run),
+        ["cc", "cc"].map(String::from),
+        "{}",
+        run.stdout
+    );
+    assert!(run.stdout.contains("hits 2"), "{}", run.stdout);
 }
 
 /// #525 / #777: a step-off whose re-plant through `mem_task` gets ESRCH (that task just
