@@ -1425,7 +1425,10 @@ mod tests {
         assert_eq!(Abi::I386.name(222), None);
         assert!(X32_SYSCALL_NAMES.windows(2).all(|w| w[0].0 < w[1].0));
         assert_eq!(x32_syscall_name(X32_SYSCALL_BIT | 39), Some("getpid"));
-        assert_eq!(x32_syscall_name(X32_SYSCALL_BIT | 512), Some("rt_sigaction"));
+        assert_eq!(
+            x32_syscall_name(X32_SYSCALL_BIT | 512),
+            Some("rt_sigaction")
+        );
         assert_eq!(x32_syscall_name(X32_SYSCALL_BIT | 13), None, "64-bit only");
         assert_eq!(x32_syscall_name(X32_SYSCALL_BIT | 462), Some("mseal"));
     }

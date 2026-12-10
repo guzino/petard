@@ -333,7 +333,11 @@ async fn sandbox_denials_per_abi() {
     assert_eq!(stop["stop_reason"]["kind"], "breakpoint", "{stop}");
     let regs = tool(&state, "get_regs", json!({})).await;
     let rc = regs["regs"]["rdi"].as_u64().map(|v| v as u32 as i32);
-    assert_eq!(rc, Some(-libc::EPERM), "the i386 unshare was refused: {regs}");
+    assert_eq!(
+        rc,
+        Some(-libc::EPERM),
+        "the i386 unshare was refused: {regs}"
+    );
     let denials = tool(&state, "sandbox_denials", json!({})).await;
     let names: Vec<&str> = denials["by_syscall"]
         .as_array()
@@ -385,7 +389,11 @@ async fn sandbox_denials_under_single_steps() {
         assert_eq!(step["stop_reason"]["kind"], "step", "{label}: {step}");
         let regs = tool(&state, "get_regs", json!({})).await;
         let rax = regs["regs"]["rax"].as_u64().unwrap_or(0);
-        let rax = if abi == "i386" { rax as u32 as i32 as i64 } else { rax as i64 };
+        let rax = if abi == "i386" {
+            rax as u32 as i32 as i64
+        } else {
+            rax as i64
+        };
         assert_eq!(rax, -(libc::EPERM as i64), "{label}: {regs}");
         let after = tool(&state, "sandbox_denials", json!({})).await;
         assert_eq!(after["total"], n + 1, "{label}: the stepped call: {after}");
@@ -522,11 +530,17 @@ async fn sandbox_denials_survive_restore_snapshot() {
     assert_eq!(traces.len(), 1, "the evidence survives: {traces:?}");
     let (kept, author, source, props) = &traces[0];
     assert_eq!(kept, &id);
-    assert_eq!((author.as_str(), source.as_str()), ("system", "sandbox_audit"));
+    assert_eq!(
+        (author.as_str(), source.as_str()),
+        ("system", "sandbox_audit")
+    );
     assert_eq!(props["total"], 15, "{props}");
     let app = state.lock().await;
     let process = crate::ir::IrGraph::stable_id(crate::ir::NodeKind::Process, &pid.to_string());
-    assert!(app.session.ir.nodes.contains_key(&process), "the process it names");
+    assert!(
+        app.session.ir.nodes.contains_key(&process),
+        "the process it names"
+    );
     assert!(
         app.session
             .ir

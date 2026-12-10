@@ -2178,7 +2178,12 @@ mod tests {
         ] {
             assert!(looks_like_sandbox_denials(k), "{k:?}");
         }
-        for k in ["sandbox_setup", "denial_of_service", "trace:run1", "sandboxing"] {
+        for k in [
+            "sandbox_setup",
+            "denial_of_service",
+            "trace:run1",
+            "sandboxing",
+        ] {
             assert!(!looks_like_sandbox_denials(k), "{k:?}");
         }
     }

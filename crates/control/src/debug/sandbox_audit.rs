@@ -270,7 +270,14 @@ impl SandboxAudit {
     }
 
     /// Count a denial of `name` in `by_name`, or in `other` past `MAX_BY_SYSCALL` names.
-    fn tally(&mut self, name: &str, errno: i64, now: u64, pc_location: &Option<String>, args: [u64; 6]) {
+    fn tally(
+        &mut self,
+        name: &str,
+        errno: i64,
+        now: u64,
+        pc_location: &Option<String>,
+        args: [u64; 6],
+    ) {
         if !self.by_name.contains_key(name) && self.by_name.len() >= MAX_BY_SYSCALL {
             self.other += 1;
             if self.other_names.len() < MAX_BY_SYSCALL * 4 {
@@ -278,11 +285,14 @@ impl SandboxAudit {
             }
             return;
         }
-        let t = self.by_name.entry(name.to_string()).or_insert_with(|| Tally {
-            first_at_ms: now,
-            first_pc_location: pc_location.clone(),
-            ..Default::default()
-        });
+        let t = self
+            .by_name
+            .entry(name.to_string())
+            .or_insert_with(|| Tally {
+                first_at_ms: now,
+                first_pc_location: pc_location.clone(),
+                ..Default::default()
+            });
         t.count += 1;
         t.errno = errno;
         t.last_args = args;
@@ -637,11 +647,20 @@ mod tests {
     fn a_denial_is_recorded_only_when_the_kernel_refused_it_so() {
         // Denied with EPERM: EPERM, or ENOSYS (runc's stub, clone3's rule).
         assert_eq!(classify(Some(EPERM), true, -EPERM), Verdict::Denied(EPERM));
-        assert_eq!(classify(Some(EPERM), true, -ENOSYS), Verdict::Denied(ENOSYS));
-        assert_eq!(classify(Some(ENOSYS), true, -ENOSYS), Verdict::Denied(ENOSYS));
+        assert_eq!(
+            classify(Some(EPERM), true, -ENOSYS),
+            Verdict::Denied(ENOSYS)
+        );
+        assert_eq!(
+            classify(Some(ENOSYS), true, -ENOSYS),
+            Verdict::Denied(ENOSYS)
+        );
         // The profile denies it but the kernel ran it: not a denial.
         assert_eq!(classify(Some(EPERM), true, 0), Verdict::Unconfirmed);
-        assert_eq!(classify(Some(EPERM), true, -(libc::EBADF as i64)), Verdict::Unconfirmed);
+        assert_eq!(
+            classify(Some(EPERM), true, -(libc::EBADF as i64)),
+            Verdict::Unconfirmed
+        );
         // No name: never a denial, counted apart when it failed so.
         assert_eq!(classify(None, false, -EPERM), Verdict::Unresolved(EPERM));
         assert_eq!(classify(None, false, 0), Verdict::Nothing);
@@ -688,7 +707,10 @@ mod tests {
         assert_eq!(a.other, 80);
         assert_eq!(a.other_names.len(), 40);
         let ir = a.counts(IR_BY_SYSCALL);
-        assert_eq!(ir["by_syscall"].as_array().map(Vec::len), Some(IR_BY_SYSCALL));
+        assert_eq!(
+            ir["by_syscall"].as_array().map(Vec::len),
+            Some(IR_BY_SYSCALL)
+        );
         assert_eq!(ir["by_syscall_dropped"], 40);
         assert!(ir.to_string().len() < 16 * 1024, "{}", ir.to_string().len());
     }
