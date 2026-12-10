@@ -988,9 +988,8 @@ pub(crate) fn post_host_json(
     let urls = crate::endpoints::current().candidates(surface_path, host_path);
     let mut last_err = "unreachable".to_string();
     for (_, url) in urls {
-        match ureq::post(&url)
-            .timeout(Duration::from_secs(10))
-            .send_json(body.clone())
+        // Model settings are human-only (#778); signing the other host posts is harmless.
+        match crate::human_key::send_json(ureq::post(&url).timeout(Duration::from_secs(10)), &body)
         {
             Ok(resp) => {
                 let status = resp.status();
@@ -1267,7 +1266,7 @@ pub fn dispatch_reset_and_restore_async(
             }
             let encoded = percent_encode_segment(&snapshot_id);
             let url = crate::endpoints::surface(&format!("/api/snapshots/{encoded}/restore"));
-            match ureq::post(&url).timeout(Duration::from_secs(6)).call() {
+            match crate::human_key::call(ureq::post(&url).timeout(Duration::from_secs(6))) {
                 Ok(_) => {
                     if let Ok(mut g) = store.lock() {
                         g.set_notice(format!("Reset and restored snapshot {snapshot_id}"), false);

@@ -45,6 +45,11 @@ services:
       PETARD_REASONING_EFFORT: ${PETARD_REASONING_EFFORT:-}
       PETARD_MODEL_MAX_ROUNDS: ${PETARD_MODEL_MAX_ROUNDS:-}
       PETARD_HOST_TOKEN: ${PETARD_HOST_TOKEN:-}
+      # No `init: true`: an init as PID 1 keeps these secrets readable at /proc/1/environ
+      # for every agent command; the entrypoint drops them itself (#772).
+      # The desktop app's public signing key (Settings > Connection > Human signing key).
+      # Without it approve, reject, restore, git and model settings are refused (#778).
+      PETARD_HUMAN_PUBKEY: ${PETARD_HUMAN_PUBKEY:-}
       # Rust/Cargo build & test timeouts (seconds) and optional parallelism cap.
       PETARD_BUILD_TIMEOUT_SECS: ${PETARD_BUILD_TIMEOUT_SECS:-600}
       PETARD_TEST_TIMEOUT_SECS: ${PETARD_TEST_TIMEOUT_SECS:-900}

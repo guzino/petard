@@ -441,7 +441,7 @@ pub fn tool_schemas() -> Value {
                     },
                     "trigger": {
                         "type": "object",
-                        "description": "A shell command to start once every thread of the target is resumed (#655). It runs in the sandbox as terminal runs a command: /bin/sh -c in the project root, the sandbox's environment, stdin from /dev/null, its own process group. Absent: nothing runs.",
+                        "description": "A shell command to start once every thread of the target is resumed (#655). It runs in the sandbox as terminal runs a command: /bin/sh -c in the project root, terminal's allowlisted environment (toolchain variables; no secrets or Petard configuration), stdin from /dev/null, its own process group. Absent: nothing runs.",
                         "properties": {
                             "command": { "type": "string", "description": "Shell command, for example a client that connects and sends a request to the server under test." },
                             "timeout_secs": { "type": "integer", "minimum": 1, "maximum": 600, "default": 120, "description": "Seconds from its start after which its process group is killed (timed_out=true), whether or not continue has returned. Default 120." }
@@ -767,7 +767,7 @@ pub fn tool_schemas() -> Value {
         },
         {
             "name": "apply_constraint",
-            "description": "Record an agent-authored constraint in the IR as a Contract or IntentNote with a ConstrainedBy edge, optionally with a memory guard (advisory, see list_memory_guards).",
+            "description": "Record an agent-authored constraint in the IR as a Contract or IntentNote with a ConstrainedBy edge, optionally with a memory guard (advisory, see list_memory_guards). A key that names a human-authored constraint is refused.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -811,7 +811,7 @@ pub fn tool_schemas() -> Value {
         },
         {
             "name": "restore_snapshot",
-            "description": "Restore IR from a sandbox snapshot. Requires no live target. Does not reattach a process.",
+            "description": "Restore IR from a sandbox snapshot. Requires no live target. Does not reattach a process. Human-authored constraints in the current IR are kept as they are.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -1742,7 +1742,7 @@ pub(crate) async fn call_tool_with_meta(
                 let AppState {
                     session, snapshots, ..
                 } = &mut *app;
-                snapshots.restore(&mut session.ir, id)
+                snapshots.restore_keeping_human_constraints(&mut session.ir, id)
             }
             "list_targets" => Ok(app.session.list_targets()),
             "select_target" => {

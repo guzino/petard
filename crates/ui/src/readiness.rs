@@ -212,6 +212,7 @@ pub(crate) mod tests {
             surface_latency_ms: Some(3),
             health_version: Some("0.1.0".into()),
             health_sandbox_backend: Some("gvisor".into()),
+            health_human_key: None,
         }
     }
 

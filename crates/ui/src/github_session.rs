@@ -142,11 +142,9 @@ pub fn run_session_status() -> Result<SessionView, String> {
 /// `DELETE /api/github/session`. Closing the app calls this too.
 pub fn delete_github_session() -> Result<Value, String> {
     let url = first_url("/api/github/session", "/github/session")?;
-    session_http(
-        ureq::delete(&url)
-            .timeout(std::time::Duration::from_millis(2000))
-            .call(),
-    )
+    session_http(crate::human_key::call(
+        ureq::delete(&url).timeout(std::time::Duration::from_millis(2000)),
+    ))
 }
 
 /// `GET /api/github/status`.

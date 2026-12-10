@@ -88,9 +88,10 @@ impl FactsApi for UreqFactsApi {
         finish(req.call())
     }
 
+    /// Signed: starting or stopping an MCP server is human-only (#778).
     fn post(&self, path: &str, body: &Value) -> Result<(u16, String), String> {
         let req = ureq::post(&crate::endpoints::surface(path)).timeout(REQUEST_TIMEOUT);
-        finish(req.send_json(body.clone()))
+        finish(crate::human_key::send_json(req, body))
     }
 
     fn post_slow(&self, path: &str, body: &Value) -> Result<(u16, String), String> {

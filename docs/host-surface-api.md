@@ -5,8 +5,55 @@
 **Network exposure (SEC-0).** Both compose files publish MCP `:7400` and surface `:7410` on `127.0.0.1` only (`127.0.0.1:7400:7400`, `127.0.0.1:7410:7410`), so other machines on the LAN cannot reach them. Inside the container both still listen on `0.0.0.0` so Docker port forwarding works. Any local process on the Docker host can still call them:
 
 - **MCP `:7400` is outside the host Mutation Gate.** It is unauthenticated JSON-RPC. A client that connects to it directly bypasses host run control (step modes, gate pauses, Stop). Only `petard-host` should connect to it.
-- **Surface `:7410` routes are open to local callers**, except the host-only routes guarded by `PETARD_HOST_TOKEN` ([Bottom bar run control](#bottom-bar-run-control-surface-7410)). The desktop app holds no host token, so human routes such as `GET/POST /api/constraints` and read-only routes stay unguarded on purpose.
-- A unified human-session token for human-mutating routes, and MCP auth on `:7400`, are deferred to Memory tab phase M5.
+- **Surface `:7410` routes are open to local callers**, except the host-only routes guarded by `PETARD_HOST_TOKEN` ([Bottom bar run control](#bottom-bar-run-control-surface-7410)) and the human-only routes, which must be signed by the desktop app ([Human-only routes](#human-only-routes-signed-by-the-desktop-app-778)). Read-only routes and routes the agent may also take (`POST /api/snapshots`) stay unguarded on purpose.
+- MCP auth on `:7400` is deferred to Memory tab phase M5.
+- **Secrets and the agent's shell.** Agent commands do not find the host token, the model keys or other credentials in their environment or in the daemons' `/proc` files (#772); see [isolation.md](isolation.md#secrets-and-the-agents-shell-772).
+
+### Human-only routes: signed by the desktop app (#778)
+
+The agent's `terminal` commands and `continue` triggers run in the same container, as the same uid, as petard-control and petard-host, so they can reach every listener over `127.0.0.1`. Human-only actions are therefore checked by signature, not by where the caller is.
+
+- **Key.** On first run the desktop app creates an Ed25519 key pair in the user's config directory on the host: `%APPDATA%\Petard\human-signing-key.pk8` on Windows (next to `settings.json`), the app's data directory elsewhere (`~/.local/share/petard/`, `~/Library/Application Support/Petard/`), created owner-only (the file `0600`, a directory it creates `0700`; on Windows the user profile's ACL). The private key never enters the container, the workspace or any mounted folder.
+- **Public key.** The stack gets only the public key, as `PETARD_HUMAN_PUBKEY` (64 hex chars) from `.env` through both compose files. Settings > Connection > Human signing key shows the line to copy, and whether the running stack trusts this app's key (`GET /health` reports it as `human_key`, `null` when none is set). The app also writes it to `human-signing-key.pub`. Both daemons read it once at startup; the sandbox cannot change a running daemon's environment.
+- **Rotation.** Delete `human-signing-key.pk8` and restart the app: it creates a new pair. Put the new public key in `.env` and restart the stack. A key file that does not parse is reported in Settings and left alone.
+- **Signature.** Each human-only request carries three headers: `X-Petard-Human-Ts` (unix seconds), `X-Petard-Human-Nonce` (32 lowercase hex chars) and `X-Petard-Human-Sig` (128 hex chars), the Ed25519 signature over
+
+  ```text
+  METHOD\nPATH?QUERY\nhex(sha256(body))\nTS\nNONCE
+  ```
+
+  where `PATH?QUERY` is the request target exactly as sent (`PATH` alone without a query). The same code (`crates/control/src/human_sig.rs`) builds the string in the app and checks it in both daemons.
+- **Checks.** The service that performs the action verifies it before routing: the signature against the configured key, the timestamp within 60 s of its own clock, and the nonce not seen in that window (a bounded cache that only signed requests enter). petard-control passes the three headers through its host proxy unchanged; petard-host verifies them and accepts the prefixed target the app signed (`/api/host/model`, `/api/projects/:id/...`, `/api/github/...`, `/api/facts/...`), which names the same action.
+- **Refusals** are `401 {"ok": false, "error": "...", "detail": "..."}`: `human_signature_required` (a header is missing), `human_signature_invalid` (wrong key, or the method, target or body differ from what was signed), `human_signature_stale` (timestamp outside the window), `human_signature_replayed` (nonce already used), `human_key_not_configured` / `human_key_invalid` (no usable `PETARD_HUMAN_PUBKEY`: every human-only request is refused, never let through; a key that is not 64 hex chars, a small-order point such as the identity, or a non-canonical encoding is `human_key_invalid`). A signature whose scalar half is not canonical (`S >= L`) is `human_signature_invalid`.
+- **Tests** sign with a fixed test key (`human_sig::test_keys`, test builds only). There is no bypass switch.
+
+Covered routes:
+
+| Listener | Method | Path | Also reached as |
+|----------|--------|------|-----------------|
+| Surface `:7410` | POST | `/api/review/approve`, `/api/review/force-approve`, `/api/review/reject` | - |
+| Surface `:7410` | POST | `/api/review/revisions/last` (delete the newest revision) | - |
+| Surface `:7410` | POST | `/api/constraints` (records a human-authored constraint) | - |
+| Surface `:7410` | DELETE | `/api/constraints/:id` | - |
+| Surface `:7410` | POST | `/api/snapshots/:id/restore` | - |
+| Host `:7420` | POST | `/model`, `/model/key`, `/model/test` (`/model` can point `base_url` anywhere the stored key is then sent) | `/api/host/model*` |
+| Host `:7420` | POST | `/projects/:id/github/commit`, `/projects/:id/github/pr` | `/api/projects/:id/github/*`, `/api/host/projects/...` |
+| Host `:7420` | any but GET | `/github/session`, `/github/installation` | `/api/github/*` |
+| Host `:7420` | POST | `/facts/mcp/servers/{name}` (start or stop an external MCP server) | `/api/facts/mcp/servers/{name}` |
+| Host `:7420` | POST | `/run/control`, `/run/mode`, `/run/policy` (pause, stop and step the agent; step mode; turn policy) | `/api/host/run/*` |
+| Host `:7420` | POST | `/start`, `/stop` (attach a stub turn; cancel the turn, as `/run/control` stop does) | `/api/host/start`, `/api/host/stop` |
+| Host `:7420` | POST | `/chat/clear` | `/api/chat/clear` |
+| Host `:7420` | POST | `/chat/answer` (the person's answer to the agent's `ask_user` question) | `/api/chat/answer` |
+| Host `:7420` | DELETE | `/projects/:id` | `/api/projects/:id` |
+| Host `:7420` | POST | `/review/feedback` (see below) | - |
+
+`POST /review/feedback` is how petard-control tells petard-host a person approved or rejected a revision. It is not signed by the app directly: control forwards the app's signed approve, force-approve or reject request with it (`human_request: {method, target, body}` in the body, the three signature headers on the request). petard-host verifies that signature against the same key and nonce window, and requires the feedback's `decision` and `revision` to be the ones in the signed request; otherwise `401`. The signed body must name a `revision` (force-approve included). A force-approve of revision 0 is the working tree with no revision yet: control freezes it as revision 1, so that feedback must say revision 1 and `forced: true`. control reports a refused or failed delivery as `host_feedback.delivered: false` with the host's status, and the desktop app says the agent was not told.
+
+None of these is an MCP tool, and no MCP tool or agent-side code holds the private key, so the agent cannot sign one. The agent's own MCP tools cannot overwrite a person's constraint (`apply_constraint` refuses its key) or drop or revive one with a rollback (`restore_snapshot` leaves the set of human-authored constraints as it was before the restore).
+
+What the signature does not stop: a process of the agent's uid that stands in for a daemon on its port, or ptraces one, can capture a signed request in flight and replay it to the real daemon within the 60 s window, if that daemon has not already seen its nonce. For review feedback the decision stays bound to what the person signed; `note`, `hunk_ids`, `constraint_id` and `project_id` are not. The revision is bound too, except for a force-approve of revision 0: one that control refused (for example `409 stale` because revision 1 was proposed meanwhile) and never forwarded can be replayed to petard-host as feedback "approve revision 1, `forced`", whatever revision 1 is by then. That ends the agent's turn; it does not approve anything in the review store, so Commit and Create PR are unaffected. #775's non-dumpable daemons narrow the ptrace path.
+
+Still open, tracked separately: the review store under `/review` is writable by the agent's uid, including the snapshots an agent `restore_snapshot` or a human restore reads back, so a doctored snapshot can bring back state (#782); `terminal` `git push` gets a host-minted write token and the agent can write `/workspace/.petard/github_installation.json` (#783; where VCS operations run is #779); and a process of the agent's uid can stand in for a daemon on its port.
 
 **Base URLs**
 
@@ -25,7 +72,7 @@ The desktop app and agents should prefer **surface** proxies (`/api/host/*`, `/a
 
 | Method | Path | Proxies to host | Notes |
 |--------|------|-----------------|-------|
-| GET | `/health` | — | `{ "ok": true, "host_guard": "on|off", "version": "0.1.0", "sandbox_backend": "docker|strong-docker|..." }`; fixed per process, never waits on the debugger |
+| GET | `/health` | — | `{ "ok": true, "host_guard": "on|off", "human_key": "<hex>|null", "version": "0.1.0", "sandbox_backend": "docker|strong-docker|..." }`; fixed per process, never waits on the debugger |
 | GET | `/api/host/status` | `GET /status` | Session snapshot |
 | GET | `/api/host/last_error` | `GET /last_error` | Same snapshot |
 | POST | `/api/host/start` | `POST /start` | Attach / stub turn |
@@ -52,14 +99,14 @@ The desktop app and agents should prefer **surface** proxies (`/api/host/*`, `/a
 | GET | `/api/review` | — | Projected source/IR review (`ProjectionView`, supports `scope`, `rev`, `base`, `etag` -> `304`) |
 | GET | `/api/review/context` | — | Expand folded context lines from frozen revision (or live tree when `evolving`) |
 | GET | `/api/review/patch` | — | Clean `text/plain` `git apply`-compatible patch (`a/<path>`, `b/<path>`) |
-| POST | `/api/review/approve` | — | Human-only approve (`409 Conflict` if stale); forwards to host `/review/feedback` |
-| POST | `/api/review/reject` | — | Human-only reject with note (+ optional constraint); forwards to host `/review/feedback` |
+| POST | `/api/review/approve` | — | Human-only, signed: approve (`409 Conflict` if stale); forwards to host `/review/feedback` |
+| POST | `/api/review/reject` | — | Human-only, signed: reject with note (+ optional constraint); forwards to host `/review/feedback` |
 | POST | `/api/review/session` | — | Host-only: register active project root & capture per-project baseline |
 | POST | `/api/review/touch` | — | Host-only: notify `workspace_write` for 400 ms debounced live diff |
-| GET/POST | `/api/constraints` | — | List active constraints (+ `hash`) / add human-authored `contract` or `intent` |
-| DELETE | `/api/constraints/:id` | — | Human-only: retire constraint (`active: false` in IR, audit trail kept) |
+| GET/POST | `/api/constraints` | — | List active constraints (+ `hash`) / add human-authored `contract` or `intent` (POST is human-only, signed) |
+| DELETE | `/api/constraints/:id` | — | Human-only, signed: retire constraint (`active: false` in IR, audit trail kept) |
 | GET/POST | `/api/snapshots` | — | List or create IR + workspace snapshot |
-| POST | `/api/snapshots/:id/restore` | — | Human-only: restore snapshot (`409` if live target attached) |
+| POST | `/api/snapshots/:id/restore` | — | Human-only, signed: restore snapshot (`409` if live target attached) |
 | GET | `/review/*` | — | Review files: `ir.json`, `DIFF.ir.patch` (written by `project`) |
 | WS | `/ws` | — | Live op, target, and review events |
 
@@ -95,11 +142,11 @@ Any `/api/host/<rest>` is forwarded to host `/<rest>` (including query string).
 
 #### `POST /start`
 
-Starts an offline **stub** MCP turn (attach). Returns status snapshot (`starting`/`running`/`idle`).
+Human-only, signed (#778). Starts an offline **stub** MCP turn (attach). Returns status snapshot (`starting`/`running`/`idle`).
 
 #### `POST /stop`
 
-Cancels an in-flight turn; returns snapshot.
+Human-only, signed (#778). Cancels an in-flight turn; returns snapshot.
 
 #### `POST /run/mode`
 
@@ -132,6 +179,8 @@ and changes nothing, including fields listed before the bad one. Values set here
 environment while the host runs; on a restart the host starts from the environment and the
 desktop app re-sends its saved values automatically, once model settings have been applied in
 the app.
+
+**The model key and `base_url` (#772, #778).** `POST /model` can point `base_url` anywhere, and the host then sends the stored key there as `Authorization: Bearer <key>`. That is why `/model`, `/model/key` and `/model/test` are human-only routes that must be signed by the desktop app ([Human-only routes](#human-only-routes-signed-by-the-desktop-app-778)); agent commands cannot read the key from their environment or the daemons' `/proc` files either ([isolation.md](isolation.md#secrets-and-the-agents-shell-772)).
 
 #### `POST /model/key`
 
@@ -413,7 +462,7 @@ MCP `project` freezes the active session's working tree as the next `proposed` r
 - `POST /api/review/approve`, `POST /api/review/reject`, `DELETE /api/constraints/:id`, and `POST /api/snapshots/:id/restore` are **HTTP-only** and are never exposed as MCP tools to the agent.
 - MCP `restore_snapshot` is the deliberate exception for IR: it restores the snapshot's IR only and never writes the workspace, refuses while a live target is attached, and is offered to the coordinator only (debugger workers never get it). Restoring files on disk stays the human HTTP route above.
 - Optional `project` MCP args (`summary`, `rationale`, `confidence`, `confidence_note`, `evidence_node_ids`) cannot advance status past `proposed`.
-- HTTP `POST /api/constraints` records `author = "human"`; MCP `apply_constraint` stays `author = "agent"`.
+- HTTP `POST /api/constraints` (signed by the desktop app) records `author = "human"`; MCP `apply_constraint` stays `author = "agent"` and refuses the key of a human-authored constraint.
 - All routes remain loopback-only (`127.0.0.1:7410` / `127.0.0.1:7420`).
 
 ### `GET /api/review` (surface only)
@@ -591,11 +640,11 @@ There is no export route. An approved revision leaves Petard only through the ho
 - `history[]` entries carry an optional `note` (approve note or reject reason); `snapshots[]` entries carry an optional `revision` (latest review revision when taken).
 - Approve and reject reply `{ "ok", "revision", "status", "feedback", "host_feedback" }`, where `feedback` is the body sent to host `POST /review/feedback` and `host_feedback` is `{ "delivered": bool, "status": <http code> }` or `{ "delivered": false, "error": "..." }`. The decision is recorded before forwarding (2 s timeout), so a missing endpoint (`404`) or an unreachable host is reported, never an error. Approve with `create_snapshot: true` adds `snapshot`. Reject with `constraint` validates it first, applies it as a `human` constraint after the rejection is recorded, and sets `feedback.constraint_id`.
 - `POST /api/snapshots/:id/restore` restores the IR and mirrors the snapshot's copy of the active project root back onto disk (`workspace.files_written`, `workspace.paths_removed`; dotfiles, `.git`, and `target` are left alone). MCP `restore_snapshot` stays IR-only.
-- MCP `record_test` accepts optional `source` and is stamped with the latest `rev` and the live `tree_hash`. `DELETE /api/constraints/:id` keeps the node with `active: false`; re-applying the same key reactivates it.
+- MCP `record_test` accepts optional `source` and is stamped with the latest `rev` and the live `tree_hash`. `DELETE /api/constraints/:id` keeps the node with `active: false`; re-applying the same key over HTTP reactivates it (MCP `apply_constraint` cannot touch a human-authored one).
 
 ### `POST /review/feedback` (host `:7420`, control-only)
 
-Body: `{ "decision": "approve|reject", "revision": 3, "note": "optional", "hunk_ids": [], "constraint_id": null }`.
+Body: `{ "decision": "approve|reject", "revision": 3, "note": "optional", "hunk_ids": [], "constraint_id": null, "forced": true?, "human_request": { "method", "target", "body" } }` plus the person's three signature headers; see [Human-only routes](#human-only-routes-signed-by-the-desktop-app-778).
 - On `reject`: injects `[Human Review - Rejected rev N]` into the running turn at the next round, or starts a revision turn automatically when idle.
 - On `approve`: injects `"approved rev N; stop editing"` and ends the active turn.
 

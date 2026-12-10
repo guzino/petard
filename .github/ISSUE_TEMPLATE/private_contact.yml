@@ -1,0 +1,24 @@
+name: Private contact request
+description: Ask the maintainer for a private channel, for a security report or a Code of Conduct matter. Put no details here.
+title: "Private contact request"
+body:
+  - type: markdown
+    attributes:
+      value: |
+        This issue is public. Do not describe the vulnerability or the incident here: no steps, logs, names or affected components. Say only what kind of matter it is, and the maintainer will arrange a private channel and follow up.
+  - type: dropdown
+    id: kind
+    attributes:
+      label: What is it about?
+      options:
+        - A security report
+        - A Code of Conduct matter
+    validations:
+      required: true
+  - type: checkboxes
+    id: no_details
+    attributes:
+      label: Confirmation
+      options:
+        - label: This issue contains no details of the report.
+          required: true

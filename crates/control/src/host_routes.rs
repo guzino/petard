@@ -4,9 +4,14 @@
 //! Host-only surface routes for bottom-bar run control: interrupt and reset the
 //! debuggee on the human path, and relay the host's run state onto `/ws`.
 //! None of these are MCP tools; the agent cannot reach them through tool calls.
+//!
+//! Also holds the check for the human-only review routes (#778): approve, force-approve,
+//! reject, delete-last-revision, constraint retirement and snapshot restore must be signed
+//! with the desktop app's key ([`crate::human_sig`]).
 
 use crate::debug::InterruptGate;
 use crate::events::EventBus;
+use crate::human_sig;
 use crate::mcp::{sync_board_target, AppState};
 use serde_json::{json, Value};
 use std::sync::Arc;
@@ -17,6 +22,7 @@ pub const TOKEN_HEADER: &str = "x-petard-host-token";
 pub struct HostRoutes {
     gate: Arc<InterruptGate>,
     token: Option<String>,
+    human: human_sig::Verifier,
 }
 
 #[derive(Debug, PartialEq)]
@@ -42,15 +48,66 @@ impl HostReply {
 }
 
 impl HostRoutes {
+    /// No human key: every human-only route is refused until [`Self::with_human_key`].
     pub fn new(gate: Arc<InterruptGate>, token: Option<String>) -> Self {
         Self {
             gate,
             token: token.filter(|t| !t.is_empty()),
+            human: human_sig::Verifier::new(None),
         }
     }
 
-    pub fn from_env(gate: Arc<InterruptGate>) -> Self {
-        Self::new(gate, std::env::var("PETARD_HOST_TOKEN").ok())
+    /// The desktop app's public key (`PETARD_HUMAN_PUBKEY`). `main` passes it explicitly,
+    /// next to the host token, so it does not depend on how the token is read.
+    pub fn with_human_key(mut self, pubkey_hex: Option<&str>) -> Self {
+        self.human = human_sig::Verifier::new(pubkey_hex);
+        if let Some(reason) = self.human.unconfigured_reason() {
+            tracing::warn!(
+                "{} {reason}: approve, reject, constraint add/retire, snapshot restore and review feedback refuse every request",
+                human_sig::PUBKEY_ENV
+            );
+        }
+        self
+    }
+
+    /// The desktop app's public key (hex) when one is configured, for `/health`.
+    pub fn human_key(&self) -> Option<String> {
+        self.human.public_key_hex()
+    }
+
+    /// Human-only review routes on this surface. Matches `review_api`'s routing exactly, so
+    /// no spelling of one of these actions reaches it unchecked.
+    pub fn is_human_route(method: &str, path: &str) -> bool {
+        match method {
+            "POST" => {
+                matches!(
+                    path,
+                    "/api/review/approve"
+                        | "/api/review/force-approve"
+                        | "/api/review/reject"
+                        | "/api/review/revisions/last"
+                        // Records the constraint as human-authored.
+                        | "/api/constraints"
+                ) || (path.starts_with("/api/snapshots/") && path.ends_with("/restore"))
+            }
+            "DELETE" => path.starts_with("/api/constraints/"),
+            _ => false,
+        }
+    }
+
+    /// Checks the desktop app's signature on a route [`Self::is_human_route`] names.
+    pub fn authorize_human(
+        &self,
+        method: &str,
+        path: &str,
+        query: &str,
+        body: &[u8],
+        header: impl Fn(&str) -> Option<String>,
+    ) -> Result<(), HostReply> {
+        let target = human_sig::path_and_query(path, query);
+        self.human
+            .verify(method, &[target], body, header, human_sig::now_secs())
+            .map_err(|r| HostReply::json(r.status, r.json()))
     }
 
     /// `on` when `PETARD_HOST_TOKEN` is set, so callers must present it.

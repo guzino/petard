@@ -32,6 +32,8 @@ iced-x86 = { version = "=1.21.0", default-features = false, features = ["std", "
 libc = "0.2"
 nix = { version = "0.29", features = ["process", "ptrace", "signal", "uio"] }
 object = { version = "=0.40.0", default-features = false, features = ["read_core", "elf", "std", "compression"] }
+# Ed25519 checks on human-only routes (#778); petard-host already pins it.
+ring = "=0.17.14"
 rustc-demangle = "=0.1.28"
 ruzstd = "=0.9.1"
 serde = { version = "1", features = ["derive"] }

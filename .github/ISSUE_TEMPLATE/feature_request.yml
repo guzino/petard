@@ -1,0 +1,48 @@
+name: Feature request
+description: Propose a workflow or capability for Petard.
+labels: ["enhancement"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Petard is an agent-native debugging workspace for six target domains, not a general file-centric editor. See docs/use-cases.md and AGENTS.md.
+  - type: dropdown
+    id: domains
+    attributes:
+      label: Target domains
+      description: Which of Petard's target domains does this serve?
+      multiple: true
+      options:
+        - Systems / low-level code (kernels, drivers, runtimes, compilers, databases)
+        - Security-sensitive / memory-unsafe code
+        - Hard-to-reproduce / state-dependent bugs
+        - Regulated / high-accountability environments
+        - Performance / concurrency debugging
+        - Binary / reverse-engineering assisted work
+        - None of these (please explain below)
+    validations:
+      required: true
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem
+      description: What are you trying to do, and where does Petard fall short today?
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed workflow
+      description: What should the agent or the person be able to do? Mention the runtime state, Semantic IR, tools or review steps involved.
+    validations:
+      required: true
+  - type: textarea
+    id: comparison
+    attributes:
+      label: Why this beats a file-centric workflow
+      description: How does this outperform a traditional IDE or coding agent for the domain above?
+  - type: textarea
+    id: gates
+    attributes:
+      label: Human gate and sandbox impact
+      description: Does this touch human-only actions (approve, reject, constraints, snapshot restore, Commit / Create PR) or the sandbox boundary? Those stay HTTP-only, signed human actions.

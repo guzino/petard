@@ -385,24 +385,15 @@ async fn invalid_actions_are_409_with_allowed_over_http() {
         handle_run_control(&r.state, &json!({ "action": "stop", "request_id": rid() })).await;
     assert_eq!((code, out["noop"].as_bool()), (200, Some(true)));
 
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = listener.local_addr().unwrap();
-    let st = Arc::clone(&r.state);
-    tokio::spawn(async move {
-        let (mut sock, _) = listener.accept().await.unwrap();
-        handle_http(&mut sock, st).await.unwrap();
-    });
+    // `/run/control` is human-only, so this is signed as the desktop app signs it (#778).
     let body = json!({ "action": "resume", "request_id": "h1", "turn_id": "t-1", "pause_id": 1 })
         .to_string();
-    let mut sock = TcpStream::connect(addr).await.unwrap();
-    let req = format!(
-        "POST /run/control HTTP/1.1\r\nHost: x\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
-        body.len()
-    );
-    sock.write_all(req.as_bytes()).await.unwrap();
-    let mut raw = String::new();
-    sock.read_to_string(&mut raw).await.unwrap();
-    assert!(raw.starts_with("HTTP/1.1 409 Conflict"), "{raw}");
+    r.state.lock().await.human = Arc::new(crate::human_sig::Verifier::new(Some(
+        &crate::human_sig::public_key_hex(&crate::human_sig::test_keys::human()),
+    )));
+    let (code, reply) =
+        crate::human_routes_tests::send_signed(&r.state, "POST", "/run/control", &body).await;
+    assert_eq!(code, 409, "{reply}");
     let snapshot = r.state.lock().await.snapshot();
     assert_eq!(snapshot["status"], "idle", "legacy status keeps its enum");
     assert_eq!(snapshot["run"]["guard"], "off");
