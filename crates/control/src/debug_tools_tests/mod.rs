@@ -9,6 +9,7 @@
 //! - `addr_info`: `addr_info` address classification: globals, heap, stacks, TLS.
 //! - `attach`: `attach`: descendants, exited leaders, vforking workers and queued signals.
 //! - `breakpoints`: Software breakpoint placement and several breakpoints at one site.
+//! - `cond_atoms`: The `tid`, `thread_name` and `caller()` condition atoms.
 //! - `detach`: `detach`: held signals, late threads, watchpoints and the user's SIGSTOP.
 //! - `exec_churn`: Threads Petard was never told about: exec under thread creation.
 //! - `exec_vfork`: Breakpoints across vfork children and exec.
@@ -50,6 +51,7 @@ mod attach;
 mod blocked;
 mod breakpoints;
 mod clone_process;
+mod cond_atoms;
 mod detach;
 mod exec_churn;
 mod exec_vfork;
