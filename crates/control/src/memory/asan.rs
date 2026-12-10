@@ -120,6 +120,12 @@ pub fn poison_bytes(len: u64, old: &[u8], unpoison: bool) -> (Vec<u8>, Option<St
                 }
             } else if (1..=tail).contains(&cur) {
                 *b = 0xf7;
+            } else if (cur as i8) < 0 {
+                // Already poisoned or a redzone: its bytes are unaddressable as asked.
+                note = Some(format!(
+                    "the last {tail} byte(s) are already unaddressable (their granule's shadow \
+                     is {cur:02x}) and were left as they were"
+                ));
             } else {
                 note = Some(format!(
                     "the last {tail} byte(s) were left as they were: their granule's shadow is \
@@ -202,7 +208,15 @@ mod tests {
         // 12 bytes over addressable memory: the tail granule stays addressable.
         let (b, note) = poison_bytes(12, &[0, 0], false);
         assert_eq!(b, [0xf7, 0]);
-        assert!(note.unwrap().contains("left as they were"));
+        assert!(note.unwrap().contains("cannot mark the first 4 bytes"));
+        // #832 nit: a tail granule already poisoned is not reported as un-markable.
+        let (b, note) = poison_bytes(9, &[0, 0xf7], false);
+        assert_eq!(b, [0xf7, 0xf7]);
+        let note = note.unwrap();
+        assert!(note.contains("already unaddressable"), "{note}");
+        assert!(!note.contains("cannot mark"), "{note}");
+        let (_, note) = poison_bytes(9, &[0, 0xfa], false);
+        assert!(note.unwrap().contains("already unaddressable"));
         // 12 bytes when only 3 of the tail granule are addressable: it is poisoned.
         assert_eq!(poison_bytes(12, &[0, 3], false).0, [0xf7, 0xf7]);
         // Unpoison: whole granules 00, the tail r over poison, kept when wider.
