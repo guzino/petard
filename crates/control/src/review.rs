@@ -826,9 +826,11 @@ impl ReviewStore {
         let started = Instant::now();
         let (manifest, git_unavailable) = match git_live_manifest(session, &mut self.stat_cache) {
             Some(manifest) => (manifest, false),
+            // A project without a repository has no ignore rules to apply (and nothing
+            // to commit onto); one whose git did not answer may hold ignored files.
             None => (
                 scan_tree(&session.state.root)?,
-                session.state.git_head.is_some(),
+                session.state.git_head.is_some() && session.state.root.join(".git").exists(),
             ),
         };
         let scan_cost = started.elapsed();
@@ -2434,14 +2436,14 @@ fn scan_dir(dir: &Path, prefix: &str, out: &mut Manifest) -> std::io::Result<()>
     Ok(())
 }
 
-/// Manifest entry for one non-directory path, or `None` when the scan skips it
-/// (symlink or special file, ignored extension, ELF binary).
 #[cfg(test)]
 thread_local! {
     /// Files the scans of this thread read, for tests (#782).
     static READ_FILES: std::cell::RefCell<Vec<PathBuf>> = const { std::cell::RefCell::new(Vec::new()) };
 }
 
+/// Manifest entry for one non-directory path, or `None` when the scan skips it
+/// (symlink or special file, ignored extension, ELF binary).
 fn manifest_entry(
     path: &Path,
     name: &str,
@@ -6161,7 +6163,7 @@ mod tests {
         assert_eq!((err.status, reason(&err)), (409, "git_unavailable"));
     }
 
-    /// Tester perf case (run by hand: `cargo test -p petard-control -- --ignored
+    /// Tester perf case (run by hand, release build as shipped: `cargo test --release -p petard-control -- --ignored
     /// large_repo_timings --nocapture`): 20k files / 500 MB, then a 1 GB ignored core file.
     #[test]
     #[ignore]
