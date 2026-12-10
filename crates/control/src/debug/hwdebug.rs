@@ -68,6 +68,7 @@ impl DebugSession {
                 capture_exprs: None,
                 origin: None,
                 threads: None,
+                temp: None,
             },
         );
         self.sync_ir_breakpoints();
