@@ -31,6 +31,31 @@
             "default": {},
             "type": "object"
           },
+          "memory_profile": {
+            "default": "default",
+            "description": "Allocator and environment profile, a name or an array of names to combine (#506). strict: glibc malloc fills freed memory with 0xa5, tcache off, heap checks (GLIBC_TUNABLES glibc.malloc.perturb=165, tcache_count=0, check=3; LD_PRELOAD libc_malloc_debug.so.0 when the image has it; MALLOC_PERTURB_=165). deterministic: LC_ALL=C and TZ=UTC, ASLR off (refused with aslr: true; the launch fails when ASLR cannot be turned off). Merged with env and the inherited environment: a value from either wins on conflicts, an empty one too (nothing is added to an empty GLIBC_TUNABLES or LD_PRELOAD), and a set MALLOC_PERTURB_ keeps the perturb tunable out. The result echoes profile {name, env_applied, aslr}, also kept on the IR process node. asan comes with #499",
+            "oneOf": [
+              {
+                "enum": [
+                  "default",
+                  "strict",
+                  "deterministic"
+                ],
+                "type": "string"
+              },
+              {
+                "items": {
+                  "enum": [
+                    "default",
+                    "strict",
+                    "deterministic"
+                  ],
+                  "type": "string"
+                },
+                "type": "array"
+              }
+            ]
+          },
           "stop_at_exit": {
             "default": "process",
             "description": "Stop at the process exit (kind=exiting, after atexit handlers ran; cannot be cancelled), also at each thread exit (threads: kind=thread_exiting), or never",
