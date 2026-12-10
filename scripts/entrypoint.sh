@@ -87,7 +87,8 @@ CONTROL_ADDR="${PETARD_CONTROL:-127.0.0.1:7400}"
   --sandbox-backend "${PETARD_SANDBOX:-docker}" &
 CONTROL_PID=$!
 
-# Host connects to MCP on /start; no startup wait needed.
+# Host connects to control's MCP per turn (a chat turn, or the human-only, signed
+# /start attach); no startup wait needed.
 "${BIN}/petard-host" \
   --control "${CONTROL_ADDR}" \
   --bind "${HOST_BIND}" \

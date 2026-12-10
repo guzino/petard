@@ -10,6 +10,7 @@ import urllib.error
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+from _human_sign import start_host  # noqa: E402  signs the human-only attach
 from petard_mcp import SurfaceClient  # noqa: E402
 
 
@@ -21,11 +22,14 @@ def main() -> int:
     code, st0 = client.request("GET", "/api/host/status")
     assert code == 200 and "provider" in st0, st0
 
-    code, started = client.request("POST", "/api/host/start")
-    assert code == 200, started
-    idle = client.wait_idle()
-    assert idle.get("status") == "idle", idle
-    assert int(idle.get("turns_completed") or 0) >= 1, idle
+    # Attach is human-only (#778): signed with a test key, or skipped without one.
+    attached = start_host(client.base)
+    if attached is not None:
+        code, started = attached
+        assert code == 200, started
+        idle = client.wait_idle()
+        assert idle.get("status") == "idle", idle
+        assert int(idle.get("turns_completed") or 0) >= 1, idle
 
     _, before = client.request("GET", "/events/recent")
     before_ops = len(

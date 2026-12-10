@@ -6,11 +6,14 @@
 from __future__ import annotations
 
 import json
+import sys
 import time
 import urllib.request
 from pathlib import Path
 
 SURFACE = "http://127.0.0.1:7410"
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from _human_sign import start_host  # noqa: E402  signs the human-only attach
 HERE = Path(__file__).resolve().parent
 SEED = HERE / "seed_buggy"
 OUT = Path(__file__).resolve().parents[2] / "workspace" / "capability-bench-baseline.json"
@@ -93,7 +96,7 @@ def run_script() -> str:
 
 def main() -> int:
     t0 = time.perf_counter()
-    req("POST", "/api/host/start")
+    start_host(SURFACE)
     wait_idle()
     created = req(
         "POST",
