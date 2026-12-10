@@ -123,6 +123,8 @@ impl DebugSession {
         if data.is_empty() || data.len() > 1024 * 1024 {
             bail!("data length must be 1..=1048576");
         }
+        // Memory guards (#503): refused before a byte is written.
+        self.refuse_guarded_write(pid.as_raw(), addr, data.len(), "write_memory")?;
         write_proc_mem(via, addr, &data).map_err(|e| self.escalate_gone(e))?;
         let rearmed = self.keep_breakpoints_armed(via, addr, &data)?;
         self.memory.wrote(pid.as_raw(), None);

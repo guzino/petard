@@ -519,7 +519,7 @@ pub fn tool_schemas() -> Value {
         },
         {
             "name": "write_memory",
-            "description": "Write target memory from hex-encoded bytes, or one struct field by name: addr = the instance, type + field (dotted for nested, e.g. hdr.len) + value, and the bytes are encoded from DWARF (scalars only; out-of-range values are refused). For wrong live values / traps: call this to prove the fix under the debugger BEFORE editing source. A live patch proves a fix only for this process; you must still promote it to source (workspace_patch or workspace_write), build and test, and call project before ending the turn.",
+            "description": "Write target memory from hex-encoded bytes, or one struct field by name: addr = the instance, type + field (dotted for nested, e.g. hdr.len) + value, and the bytes are encoded from DWARF (scalars only; out-of-range values are refused). For wrong live values / traps: call this to prove the fix under the debugger BEFORE editing source. A live patch proves a fix only for this process; you must still promote it to source (workspace_patch or workspace_write), build and test, and call project before ending the turn. A write that shares a byte with a no_agent_write memory guard of the target (list_memory_guards) is refused before anything is written, with error guarded naming the guard; writes next to the range go through.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -829,7 +829,7 @@ pub fn tool_schemas() -> Value {
         },
         {
             "name": "apply_constraint",
-            "description": "Record an agent-authored constraint in the IR as a Contract or IntentNote with a ConstrainedBy edge, optionally with a memory guard (advisory, see list_memory_guards). A key that names a human-authored constraint is refused.",
+            "description": "Record an agent-authored constraint in the IR as a Contract or IntentNote with a ConstrainedBy edge, optionally with a memory guard (enforced, see list_memory_guards). A key that names a human-authored constraint is refused, and so is re-applying a key that carries a memory guard with a different, no, or a revived guard: a guard binds the agent that set it too, and only a person retires one (HTTP).",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -840,7 +840,7 @@ pub fn tool_schemas() -> Value {
                     "expression": { "type": "string", "description": "Optional machine-oriented expression" },
                     "memory": {
                         "type": "object",
-                        "description": "Optional memory guard on a live target's address range. Advisory: recorded in the IR, listed by list_memory_guards and shown to the human; not enforced on write_memory or at stops yet.",
+                        "description": "Optional memory guard on a live target's address range, enforced: no_agent_write refuses write_memory (and every agent memory write) that shares a byte with the range, with error guarded; value_eq / value_in compare the range (at most 8 bytes, unsigned little-endian) to expr's value / to one of expr's comma-separated values, and invariant requires expr (an evaluate expression, e.g. *(u32)0x4010 <= *(u32)0x4014) to be non-zero, at every stop handed back to the agent; failures are stop_reason.guard_violations. Keyed by pid: an exec or exit makes the guard stale (guards_stale).",
                         "properties": {
                             "target_id": { "type": "string", "description": "pid:<n> of the target" },
                             "addr": { "type": ["integer", "string"], "description": "Start address, integer or \"0x..\" hex" },
@@ -954,7 +954,7 @@ pub fn tool_schemas() -> Value {
         },
         {
             "name": "list_memory_guards",
-            "description": "List active constraints that carry a memory guard (target_id, addr, len, rule, kind, note).",
+            "description": "List active constraints that carry a memory guard (target_id, addr, len, rule, kind, note, author). Guards are enforced: see apply_constraint. Per guard: stale (exec or exited) when its target exec'd or exited, and petard_int3_sites, the software breakpoints Petard keeps planted inside the range (Petard's own int3 bytes are allowed in a guarded range, and listed here).",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -1130,6 +1130,19 @@ where
                     "id": id,
                     "error": { "code": e.code, "message": e.message, "data": e.data }
                 }),
+                // A write a memory guard refused (#503): `data` names the guard.
+                None if err.downcast_ref::<crate::debug::GuardedWrite>().is_some() => {
+                    let e = err.downcast_ref::<crate::debug::GuardedWrite>().unwrap();
+                    json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "error": {
+                            "code": crate::debug::GUARDED_CODE,
+                            "message": e.message,
+                            "data": e.data
+                        }
+                    })
+                }
                 None => json!({
                     "jsonrpc": "2.0",
                     "id": id,
@@ -1957,7 +1970,8 @@ pub(crate) async fn call_tool_with_meta(
             }
             "list_memory_guards" => {
                 let target = args.get("target").and_then(|v| v.as_str());
-                let guards = app.session.ir.active_memory_guards(target);
+                let mut guards = app.session.ir.active_memory_guards(target);
+                app.session.annotate_memory_guards(&mut guards);
                 Ok(json!({
                     "guards": guards,
                     "count": guards.len(),

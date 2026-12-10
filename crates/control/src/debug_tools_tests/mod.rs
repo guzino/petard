@@ -20,6 +20,7 @@
 //! - `fp_regs`: x87, SSE and AVX registers through `get_regs` and `set_regs`.
 //! - `frames`: `frame_locals` and backtraces through PLT stubs and noreturn calls.
 //! - `go`: Go binaries: detection and function breakpoint placement.
+//! - `guards`: Memory guards enforced: guarded writes refused, value checks at stops.
 //! - `hit_log`: Log and conditional breakpoints and the hit log.
 //! - `launch`: `launch` options, sanitizers, runtime detection, ASLR and compressed DWARF.
 //! - `maps`: `maps` filters and paging over 2000 regions.
@@ -67,6 +68,7 @@ mod force_return;
 mod fp_regs;
 mod frames;
 mod go;
+mod guards;
 mod helpers;
 mod hit_log;
 mod launch;
