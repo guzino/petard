@@ -144,6 +144,8 @@ pub fn classify(tool: &str) -> ToolClass {
         | "snapshot_ir_delta" | "list_targets" | "list_threads" | "list_processes"
         | "list_snapshots" | "evaluate" | "update_todos" | "ask_user" | "heap_chunk"
         | "heap_bins" => ("observe", false, false),
+        // Memory scans (#505): they read the stopped target, never write it.
+        "search_memory" | "who_points_to" | "telescope" => ("observe", false, false),
         // Pinned ranges (#501): they read the target and keep bytes, they never write it.
         "pin_memory" | "unpin_memory" | "list_pins" | "memory_diff" => ("observe", false, false),
         // ASan shadow memory (#500): reading it observes; poisoning writes the target.
@@ -954,6 +956,9 @@ mod tests {
         "heap_bins",
         "asan_shadow",
         "asan_poison",
+        "search_memory",
+        "who_points_to",
+        "telescope",
         "record_test",
         "record_trace",
         "workspace_list",

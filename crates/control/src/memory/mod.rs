@@ -11,6 +11,7 @@ pub mod asan;
 pub mod classify;
 pub mod ledger;
 pub mod reads;
+pub mod scan;
 pub mod source;
 pub mod view;
 

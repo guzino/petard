@@ -282,6 +282,9 @@ pub fn is_debugger_tool(name: &str) -> bool {
             | "addr_info"
             | "heap_chunk"
             | "heap_bins"
+            | "search_memory"
+            | "who_points_to"
+            | "telescope"
             | "read_output"
     )
 }
@@ -865,7 +868,7 @@ pub fn tool_schemas() -> Value {
         },
         {
             "name": "backtrace",
-            "description": "Call stack of the stopped target, one line per frame: `#n pc symbol+off (file:line)`. Unwinds with .eh_frame rules, falling back to frame pointers. Pass detail=true for per-frame objects (pc, sp, symbol, file, line, unwind method).",
+            "description": "Call stack of the stopped target, one line per frame: `#n pc symbol+off (file:line)`. Unwinds with .eh_frame rules, falling back to frame pointers, and through kernel signal frames: a frame returning to an rt_sigreturn trampoline (glibc's __restore_rt, or a hand-written SA_RESTORER without CFI) continues into the interrupted code at its exact pc from the frame's ucontext (`[interrupted by SIGSEGV]`; with detail unwound_by signal_frame, signal_frame true, signal and signal_source). The trampoline is code an FDE marks as a signal frame, or, with no FDE, a symbol starting with the sigreturn code (the same bytes after a call are not one). signal is the one Petard delivered to the thread there (signal_source delivery); without that record (a frame from before an attach) the masks name it only when unambiguous and the frame's siginfo agrees (sigmask_and_siginfo), else null (`[interrupted by a signal]`). Pass detail=true for per-frame objects (pc, sp, symbol, file, line, unwind method).",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -876,7 +879,7 @@ pub fn tool_schemas() -> Value {
         },
         {
             "name": "frame_locals",
-            "description": "Parameters and locals of a stack frame by name, from DWARF: one line per variable, `param p: int * @0x7ffe… = 0x7ffe…` (address and current scalar value) or `local n: long (in rbx) = 5`. frame 0 is the innermost (as numbered by backtrace). Stack and static variables work in every frame; register-held ones only in frame 0. Pass names to keep only matching variables, detail=true for per-variable objects with the DWARF location.",
+            "description": "Parameters and locals of a stack frame by name, from DWARF: one line per variable, `param p: int * @0x7ffe… = 0x7ffe…` (address and current scalar value) or `local n: long (in rbx) = 5`. frame 0 is the innermost (as numbered by backtrace). Stack and static variables work in every frame. Register-held ones: every register in frame 0 and in a frame a signal interrupted (from its ucontext); in callers the callee-saved registers the unwinder recovered (rbx, rbp, r12-r15, from the CFI's saved slots, detail via `unwound rbx`), while caller-saved ones (rax, rcx, rdx, rsi, rdi, r8-r11) say `caller-saved register, not preserved across the call`. Pass names to keep only matching variables, detail=true for per-variable objects with the DWARF location.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -905,6 +908,50 @@ pub fn tool_schemas() -> Value {
                 "type": "object",
                 "properties": {
                     "addr": { "type": ["integer", "string"], "description": "Address: integer, \"0x..\" hex, symbol, symbol+off, module!symbol, file:line, or a register expression ($rsp, *(u64)$rdi)" }
+                },
+                "required": ["addr"]
+            }
+        },
+        {
+            "name": "search_memory",
+            "description": "Find bytes, a string or an integer anywhere in the stopped target's memory (#505), instead of reading hex word by word: \"where is this magic value / string / byte pattern\". Pass exactly one of pattern_hex, string (its bytes, no NUL) or value {int, size, endian}. Returns hits [{addr, addr_hex, where (addr_info summary, e.g. \"[heap] +0x3a10\", \"t .data g_table+0x18\", \"stack of thread N (sp+0x..)\"), class}], hit_count, scanned_bytes, scanned_regions, skipped_regions [{start_hex, end_hex, len, path, reason}] (left out by the region rules, unmapped parts of a range, pages that failed to read), max_hits, max_bytes, truncated and truncated_by. Reads in 1 MiB chunks through process_vm_readv (then /proc/pid/mem per page); planted software breakpoint bytes read as the original bytes. One memory ledger read op per call, with the regions and hit count, not the bytes.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "pattern_hex": { "type": "string", "description": "Bytes as hex (spaces allowed), up to 4096 bytes" },
+                    "string": { "type": "string", "description": "Text to find, as its UTF-8 bytes (no terminating NUL)" },
+                    "value": { "type": "object", "description": "An integer: int (number, \"0x..\" or \"-3\"), size 1, 2, 4 or 8 (default 8), endian little (default) or big", "properties": { "int": { "type": ["integer", "string"] }, "size": { "type": "integer", "enum": [1, 2, 4, 8], "default": 8 }, "endian": { "type": "string", "enum": ["little", "big"], "default": "little" } }, "required": ["int"] },
+                    "align": { "type": "integer", "enum": [1, 2, 4, 8, 16], "default": 1, "description": "Only hits at addresses that are multiples of this" },
+                    "regions": { "type": "array", "items": { "type": "string" }, "description": "Region classes heap, stack, anon (anonymous mappings, thread stacks included), data (file-backed, not executable: .data, .bss, .rodata), code (file-backed executable, [vdso]) or all; or explicit \"0xstart-0xend\" ranges (not mixed with classes). Default: heap, stack, anon and data. Never read: mappings without r (guards, ---p), [vvar], [vsyscall], devices. Anonymous mappings over 256 MiB (ASan shadow, MAP_NORESERVE arenas) are read only through a range." },
+                    "max_hits": { "type": "integer", "minimum": 1, "maximum": 1000, "default": 20, "description": "Hits returned at most; more sets truncated (truncated_by max_hits)" },
+                    "max_bytes": { "type": "integer", "minimum": 1, "maximum": 2147483648_u64, "default": 268435456, "description": "Bytes read at most (256 MiB default, 2 GiB max); reaching it sets truncated (truncated_by max_bytes)" }
+                }
+            }
+        },
+        {
+            "name": "who_points_to",
+            "description": "Find every 8-byte aligned word whose value points into [addr, addr+len) (#505): \"who still points at this freed object\". Same regions and bounds as search_memory. Returns hits [{addr, addr_hex, where (addr_info summary, e.g. \"[heap] +0x3a10\", \"t .data g_table+0x18\", \"stack of thread N (sp+0x..)\"), class}], hit_count, scanned_bytes, scanned_regions, skipped_regions [{start_hex, end_hex, len, path, reason}] (left out by the region rules, unmapped parts of a range, pages that failed to read), max_hits, max_bytes, truncated and truncated_by. Reads in 1 MiB chunks through process_vm_readv (then /proc/pid/mem per page); planted software breakpoint bytes read as the original bytes. One memory ledger read op per call, with the regions and hit count, not the bytes. Each hit also has value_hex and target_offset (which byte of the range it points at); target {addr_hex, len, where} describes the range.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "addr": { "type": ["integer", "string"], "description": "Address: integer, \"0x..\" hex, symbol, symbol+off, module!symbol, file:line, or a register expression ($rsp, *(u64)$rdi)" },
+                    "len": { "type": "integer", "minimum": 1, "default": 1, "description": "Bytes from addr a pointer may point at (an object's size)" },
+                    "regions": { "type": "array", "items": { "type": "string" }, "description": "Region classes heap, stack, anon (anonymous mappings, thread stacks included), data (file-backed, not executable: .data, .bss, .rodata), code (file-backed executable, [vdso]) or all; or explicit \"0xstart-0xend\" ranges (not mixed with classes). Default: heap, stack, anon and data. Never read: mappings without r (guards, ---p), [vvar], [vsyscall], devices. Anonymous mappings over 256 MiB (ASan shadow, MAP_NORESERVE arenas) are read only through a range." },
+                    "max_hits": { "type": "integer", "minimum": 1, "maximum": 1000, "default": 20, "description": "Hits returned at most; more sets truncated (truncated_by max_hits)" },
+                    "max_bytes": { "type": "integer", "minimum": 1, "maximum": 2147483648_u64, "default": 268435456, "description": "Bytes read at most (256 MiB default, 2 GiB max); reaching it sets truncated (truncated_by max_bytes)" }
+                },
+                "required": ["addr"]
+            }
+        },
+        {
+            "name": "telescope",
+            "description": "Show words of memory from addr as labelled pointer chains (#505), one line per word, e.g. \"+0x08: 0x4052a0 <[heap] +0x2a0> -> 0x4052c0 <[heap] +0x2c0> -> NULL\". Each word is dereferenced up to depth times; a chain ends at NULL (end null), a value that points at no mapping (value), memory that cannot be read (unreadable), printable bytes (string, with a preview in string), an address already visited (cycle) or the depth limit (depth). Labels are addr_info summaries. Returns addr_hex, where and words [{offset, addr_hex, chain [{value_hex, label}], end, string?, line}].",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "addr": { "type": ["integer", "string"], "description": "Address: integer, \"0x..\" hex, symbol, symbol+off, module!symbol, file:line, or a register expression ($rsp, *(u64)$rdi)" },
+                    "words": { "type": "integer", "minimum": 1, "maximum": 64, "default": 8, "description": "8-byte words from addr" },
+                    "depth": { "type": "integer", "minimum": 1, "maximum": 16, "default": 3, "description": "Dereferences per word" }
                 },
                 "required": ["addr"]
             }
@@ -2155,6 +2202,55 @@ pub(crate) async fn call_tool_with_meta(
                     .ok_or_else(|| anyhow::anyhow!("query required"))?;
                 let limit = args.get("limit").and_then(|v| v.as_u64()).unwrap_or(20) as usize;
                 app.session.lookup_symbol(query, limit)
+            }
+            "search_memory" | "who_points_to" | "telescope" => {
+                let (val, scanned) = match name.as_str() {
+                    "search_memory" => app.session.search_memory(&args)?,
+                    "who_points_to" => {
+                        let addr = app
+                            .session
+                            .resolve_addr(args.get("addr").unwrap_or(&Value::Null))?;
+                        app.session.who_points_to(addr, &args)?
+                    }
+                    _ => {
+                        let addr = app
+                            .session
+                            .resolve_addr(args.get("addr").unwrap_or(&Value::Null))?;
+                        let count = |key: &str, default: u64| match args.get(key) {
+                            None | Some(Value::Null) => Ok(default),
+                            Some(v) => v.as_u64().ok_or_else(|| {
+                                anyhow::anyhow!("{key} must be a positive integer, got {v}")
+                            }),
+                        };
+                        let words = count("words", 8)?;
+                        let depth = count("depth", 3)?;
+                        app.session.telescope(addr, words, depth)?
+                    }
+                };
+                // A scan is a read: one ledger op with what was covered, not the bytes.
+                if let Some(pid) = app.session.active_pid() {
+                    let mv = app.session.memory_view();
+                    let (epoch, write_seq) = mv.epoch_and_write_seq(pid);
+                    let rec = mv.ledger().record(RecordOpInput {
+                        op_id: &op_id,
+                        kind: MemOpKind::Read,
+                        tool: name.as_str(),
+                        meta: &meta,
+                        pid,
+                        epoch,
+                        write_seq,
+                        addr: scanned.addr,
+                        len: scanned.len,
+                        region: Some(scanned.label),
+                        read_bytes: None,
+                        before_bytes: None,
+                        after_bytes: None,
+                        ir_node_id: "",
+                        t_ms: now_ms(),
+                    });
+                    pending_memory_op = Some(rec.ws_summary());
+                }
+                Ok(val)
             }
             "addr_info" => {
                 let addr = app

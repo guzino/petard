@@ -722,7 +722,8 @@ mod tests {
                 entry.scope
             );
         }
-        assert!(!SHORTCUTS.is_empty());
+        // The loop checked something: an empty table would pass it vacuously.
+        assert!(!seen.is_empty(), "the shortcut table is empty");
     }
 
     #[test]

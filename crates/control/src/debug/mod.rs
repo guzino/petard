@@ -91,6 +91,7 @@ mod resume;
 mod run_to;
 mod runtime_info;
 mod sanitizer;
+mod scan_tools;
 mod signal_ops;
 mod step;
 mod step_off;
@@ -101,6 +102,7 @@ mod thread_scope;
 mod threads_info;
 mod type_layout;
 mod unwind;
+mod unwind_regs;
 #[cfg(test)]
 pub(crate) use self::attach::DETACH_FAILS_FOR_TEST;
 #[cfg(test)]
