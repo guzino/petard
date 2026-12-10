@@ -311,9 +311,12 @@ All three take `timeout_ms` (as `continue`, default 30000) and `signal`, and ret
 A breakpoint or watchpoint is also kept as a spec when `addr` names something that the next run can look up again: `symbol`, `symbol+off`, `module!symbol` or `file:line`. The same holds for a syscall catchpoint, which names calls, not addresses. This saves redoing every `set_breakpoint` (with its condition and action) on each rerun of a hard-to-reproduce bug, where ASLR moves the PIE and library bases.
 
 - **What is kept.** The spec, kind, `len`, `condition` (normalized), `action`, `capture` and `force`, per project and per binary (its canonical path).
-  - The result of `set_breakpoint` and `catch_syscall` says `spec`, `portable: true` and `plan_id`.
+  - The result of `set_breakpoint` and `catch_syscall` says `spec`, `portable: true` and `plan_id`, a string `"plan:N"` that is never a runtime id (#865).
+  - Setting the same spec again in the same project and binary (same kind, `len`, condition, action, capture and `force`) is the same entry, so setting it each run keeps one entry and one IR node; `runs` counts each target it is planted in once. A changed condition, action, capture or kind is a different spec and adds an entry: drop the old one by its `plan_id`.
   - Not kept, and reported `portable: false` with a `portable_note`: a numeric address or register expression (it names nothing in the next run), a breakpoint scoped to `threads`, or a catchpoint scoped to a `tid` (those threads end with the target).
 - **How long.** Specs live in petard-control's memory for the session, not across a restart. A target's exit, `detach` and `reset` keep them. `remove_breakpoint` drops the spec too (`spec_dropped`).
+  - `remove_breakpoint {plan_id: "plan:N"}` drops a kept spec by its own id, also one that is not planted (an `unresolved` spec has no runtime id), with the active target's breakpoints planted from it: `{plan_id, spec_dropped, removed: [ids]}`. An `id` given as `"plan:N"` is taken the same way; a number is always a runtime id.
+  - Specs are per project: a project never claims (below) or drops another project's spec. Removing a breakpoint planted from another project's spec keeps the spec and says `spec_kept`; `plan_id` of another project's spec is an error.
 - **Relaunch.** `launch` (with `breakpoints: "keep"`, the default) plants the kept specs of the binary, oldest first.
   - Each spec goes through `set_breakpoint`'s or `catch_syscall`'s own path, so its checks apply again: placement, instruction boundaries, the Go stack check, condition compilation, and memory guards.
   - The result lists each under `breakpoints: [{plan_id, spec, kind, condition, action, status, id, addr_hex, location, runs, hits_total, error}]`. `status` is one of:
@@ -321,6 +324,7 @@ A breakpoint or watchpoint is also kept as a spec when `addr` names something th
     - `unresolved`: the spec does not resolve now. A shared library is not mapped yet at the exec stop, so `libc.so.6!getpid` is unresolved there; pending breakpoints are #447.
     - `refused`: a memory guard refused the `int3` (#845);
     - `failed`: any other error, such as no free debug-register slot.
+  - A row has `binary_changed: true` (and a `binary_note`) when the binary's size or mtime changed since the spec was last planted: it was rebuilt, and the spec resolves in the new build, maybe somewhere else.
   - `breakpoints: "none"` plants nothing and keeps the specs for the next launch.
   - Setting a breakpoint again after the relaunch, exactly as it was kept (same spec, kind, `len`, condition, action, capture and `force`, not scoped), returns the breakpoint the launch planted, with `replanted_by_launch: true`, instead of planting a second one at the same site. This happens once per planted spec; a further identical `set_breakpoint` plants a new breakpoint as before. The same holds for `catch_syscall`. So an agent that redoes its `set_breakpoint` calls after each launch gets each breakpoint once.
 - **list_breakpoints.** It lists:
@@ -329,7 +333,7 @@ A breakpoint or watchpoint is also kept as a spec when `addr` names something th
   - `plan_only`: the kept specs of its binary that are not planted in it. Without a target, every kept spec of the project is listed there.
 - **IR.** A kept spec's breakpoint node is keyed by the spec (`breakpoint:spec:<project>:<binary>:<spec>`), not the address. Every run of the spec shares that node, so evidence from run 1 and run 7 points at the same node.
   - Its `addr` and `addr_hex` are updated each run.
-  - `runs` counts the launches it was planted in, and `hits_total` the hits over all of them.
+  - `runs` counts the launches it was planted in, and `hits_total` the hits over all of them, summed over every live target of the binary. `project_id` names the project it is kept for.
   - `reset` and the end of the target keep the node; `remove_breakpoint` drops it.
   - It carries agent provenance, as every breakpoint node does.
 

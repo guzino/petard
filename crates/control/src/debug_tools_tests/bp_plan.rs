@@ -70,7 +70,7 @@ async fn breakpoint_specs_replant_after_relaunch_with_new_aslr_base() {
     .await;
     assert_eq!(set["spec"], "plan.c:5", "{set}");
     assert_eq!(set["portable"], true, "{set}");
-    assert!(set["plan_id"].as_u64().is_some(), "{set}");
+    assert!(text(&set["plan_id"]).starts_with("plan:"), "{set}");
     let addr1 = set["addr_hex"].as_str().unwrap().to_string();
     assert!(text(&set["location"]).contains("plan.c:5"), "{set}");
 
@@ -198,19 +198,186 @@ async fn launch_without_breakpoints_keeps_the_specs_and_remove_drops_one() {
     let second = tool(&state, "set_breakpoint", json!({ "addr": "work" })).await;
     assert_ne!(second["id"], work["id"], "{second}");
     assert!(second.get("replanted_by_launch").is_none(), "{second}");
-    let removed = tool(&state, "remove_breakpoint", json!({ "id": second["id"] })).await;
-    assert_eq!(removed["spec_dropped"], "work", "{removed}");
+    // The same spec: the same entry (#865).
+    assert_eq!(second["plan_id"], work["plan_id"], "{second}");
     let stop = tool(&state, "continue", json!({})).await;
     assert_eq!(stop["stop_reason"]["kind"], "breakpoint", "{stop}");
-    assert_eq!(stop["stop_reason"]["breakpoint_id"], work["id"], "{stop}");
-
-    let removed = tool(&state, "remove_breakpoint", json!({ "id": work["id"] })).await;
+    let removed = tool(&state, "remove_breakpoint", json!({ "id": second["id"] })).await;
     assert_eq!(removed["spec_dropped"], "work", "{removed}");
+    let removed = tool(&state, "remove_breakpoint", json!({ "id": work["id"] })).await;
+    assert!(
+        removed.get("spec_dropped").is_none(),
+        "already dropped: {removed}"
+    );
     assert!(spec_nodes(&state, "work").await.is_empty());
     tool(&state, "reset", json!({})).await;
     let last = tool(&state, "launch", launch).await;
     let rows = launch_rows(&last);
     assert_eq!(rows.len(), 1, "only the library spec is left: {last}");
     assert_eq!(rows[0]["spec"], "libc.so.6!getpid", "{last}");
+    tool(&state, "reset", json!({})).await;
+}
+
+/// #865, 1 and 2: a spec set again each run, here a library one the launch cannot
+/// resolve at the exec stop, stays one entry and one IR node, `runs` counting each run.
+/// `remove_breakpoint {plan_id}` drops it though it is not planted, and a plan id never
+/// removes a runtime breakpoint. A rebuilt binary is said (`binary_changed`).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_spec_set_each_run_is_one_entry_and_plan_ids_drop_only_specs() {
+    let _serial = crate::tracer::TEST_SERIAL.lock().await;
+    let (state, root) = pthread_state("bp-plan-865", "plan", PLAN_FIXTURE).await;
+    let launch = json!({ "binary": root.join("plan") });
+    tool(&state, "launch", launch.clone()).await;
+    tool(&state, "set_breakpoint", json!({ "addr": "work" })).await;
+    let stop = tool(&state, "continue", json!({})).await;
+    assert_eq!(stop["stop_reason"]["kind"], "breakpoint", "{stop}");
+    let lib = tool(
+        &state,
+        "set_breakpoint",
+        json!({ "addr": "libc.so.6!getpid" }),
+    )
+    .await;
+    let plan = lib["plan_id"].clone();
+    tool(&state, "reset", json!({})).await;
+    for run in 2..=4 {
+        let launched = tool(&state, "launch", launch.clone()).await;
+        let rows = launch_rows(&launched);
+        assert_eq!(rows.len(), 2, "run {run}: {launched}");
+        assert_eq!(
+            row_of(&rows, "libc.so.6!getpid")["status"],
+            "unresolved",
+            "{launched}"
+        );
+        let stop = tool(&state, "continue", json!({})).await;
+        assert_eq!(stop["stop_reason"]["kind"], "breakpoint", "{stop}");
+        let again = tool(
+            &state,
+            "set_breakpoint",
+            json!({ "addr": "libc.so.6!getpid" }),
+        )
+        .await;
+        assert_eq!(again["plan_id"], plan, "run {run}: the same entry: {again}");
+        tool(&state, "reset", json!({})).await;
+    }
+    let listed = tool(&state, "list_breakpoints", json!({})).await;
+    let kept = listed["plan_only"].as_array().unwrap();
+    assert_eq!(kept.len(), 2, "{listed}");
+    assert_eq!(row_of(kept, "libc.so.6!getpid")["runs"], 4, "{listed}");
+    assert_eq!(spec_nodes(&state, "libc.so.6!getpid").await.len(), 1);
+
+    // Plan ids are their own: "plan:N".
+    let plan = plan.as_str().expect("plan_id is a string").to_string();
+    assert!(plan.starts_with("plan:"), "{plan}");
+    let n: u64 = plan["plan:".len()..].parse().unwrap();
+
+    // Dropped by plan id while it is unresolved, with a target whose breakpoints stay,
+    // one of them with the plan id's number as its runtime id.
+    let launched = tool(&state, "launch", launch.clone()).await;
+    let main = symbol_addr(&state, "main").await;
+    let mut ids = vec![row_of(&launch_rows(&launched), "work")["id"]
+        .as_u64()
+        .unwrap()];
+    let mut off = 0;
+    while !ids.contains(&n) && ids.len() < 8 {
+        off += 1;
+        let bp = tool(&state, "set_breakpoint", json!({ "addr": main + off })).await;
+        ids.push(bp["id"].as_u64().unwrap());
+    }
+    assert!(ids.contains(&n), "a runtime id {n} exists: {ids:?}");
+    let dropped = tool(&state, "remove_breakpoint", json!({ "plan_id": plan })).await;
+    assert_eq!(dropped["spec_dropped"], "libc.so.6!getpid", "{dropped}");
+    assert_eq!(dropped["removed"], json!([]), "{dropped}");
+    let err = call_tool("remove_breakpoint", json!({ "id": plan }), &state)
+        .await
+        .expect_err("a dropped plan id is not found again");
+    assert!(format!("{err:#}").contains("no kept spec"), "{err:#}");
+    let listed = tool(&state, "list_breakpoints", json!({})).await;
+    let mut live: Vec<u64> = listed["breakpoints"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|b| b["id"].as_u64())
+        .collect();
+    live.sort_unstable();
+    ids.sort_unstable();
+    assert_eq!(live, ids, "no runtime breakpoint went: {listed}");
+    assert!(spec_nodes(&state, "libc.so.6!getpid").await.is_empty());
+    tool(&state, "reset", json!({})).await;
+
+    // A rebuild of the binary is said on the spec's row.
+    let src = root.join("plan.c");
+    let text = std::fs::read_to_string(&src).unwrap();
+    std::fs::write(
+        &src,
+        text.replace("g_flag;\n", "g_flag;\nvolatile int g_pad;\n"),
+    )
+    .unwrap();
+    let status = std::process::Command::new("gcc")
+        .args(["-O0", "-g", "-pthread", "-o", "plan", "plan.c"])
+        .current_dir(&root)
+        .status()
+        .unwrap();
+    assert!(status.success());
+    let rebuilt = tool(&state, "launch", launch).await;
+    let work = row_of(&launch_rows(&rebuilt), "work").clone();
+    assert_eq!(work["status"], "planted", "{rebuilt}");
+    assert_eq!(work["binary_changed"], true, "{rebuilt}");
+    tool(&state, "reset", json!({})).await;
+}
+
+/// #865, 3: a project never claims nor drops another project's spec.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_project_never_claims_or_drops_another_projects_spec() {
+    let _serial = crate::tracer::TEST_SERIAL.lock().await;
+    let (state, root) = pthread_state("bp-plan-865-proj", "plan", PLAN_FIXTURE).await;
+    let root2 = root.parent().unwrap().join("p2");
+    std::fs::create_dir_all(&root2).unwrap();
+    let activate = |p: &'static str, r: std::path::PathBuf| {
+        let state = state.clone();
+        async move {
+            let mut app = state.lock().await;
+            let AppState {
+                session, review, ..
+            } = &mut *app;
+            review
+                .register_session(p, &r, None, &session.ir)
+                .expect("review session");
+        }
+    };
+    let launch = json!({ "binary": root.join("plan") });
+    tool(&state, "launch", launch.clone()).await;
+    let set = tool(&state, "set_breakpoint", json!({ "addr": "work" })).await;
+    let p1_plan = set["plan_id"].clone();
+    tool(&state, "reset", json!({})).await;
+    let launched = tool(&state, "launch", launch.clone()).await;
+    let planted = row_of(&launch_rows(&launched), "work").clone();
+    assert_eq!(planted["status"], "planted", "{launched}");
+
+    // p2, on the target p1 launched: its set_breakpoint does not claim p1's breakpoint.
+    activate("p2", root2).await;
+    let p2_set = tool(&state, "set_breakpoint", json!({ "addr": "work" })).await;
+    assert!(
+        p2_set.get("replanted_by_launch").is_none(),
+        "p2 claimed p1's breakpoint: {p2_set}"
+    );
+    assert_ne!(p2_set["id"], planted["id"], "{p2_set}");
+    assert_ne!(p2_set["plan_id"], p1_plan, "{p2_set}");
+    // Removing p1's breakpoint from p2 keeps p1's spec; its plan id is not p2's to drop.
+    let removed = tool(&state, "remove_breakpoint", json!({ "id": planted["id"] })).await;
+    assert!(removed.get("spec_dropped").is_none(), "{removed}");
+    assert!(removed["spec_kept"].is_string(), "{removed}");
+    let err = call_tool("remove_breakpoint", json!({ "plan_id": p1_plan }), &state)
+        .await
+        .expect_err("p1's spec is not p2's to drop");
+    assert!(format!("{err:#}").contains("no kept spec"), "{err:#}");
+    tool(&state, "reset", json!({})).await;
+
+    // p1's spec is still there for p1's next launch.
+    activate("p1", root.clone()).await;
+    let last = tool(&state, "launch", launch).await;
+    let rows = launch_rows(&last);
+    assert_eq!(rows.len(), 1, "{last}");
+    assert_eq!(rows[0]["plan_id"], p1_plan, "{last}");
+    assert_eq!(rows[0]["status"], "planted", "{last}");
     tool(&state, "reset", json!({})).await;
 }

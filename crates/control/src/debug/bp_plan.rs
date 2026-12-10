@@ -6,17 +6,23 @@
 //! A breakpoint set by `symbol`, `symbol+off`, `module!symbol` or `file:line`, and a
 //! syscall catchpoint (it names calls, not addresses), is kept as a spec: per project and
 //! binary, for the whole session. A target's exit, `detach` and `reset` keep it;
-//! `remove_breakpoint` drops it. A `launch` of the same binary plants the specs again
+//! `remove_breakpoint` drops it, by its breakpoint's id or by its own `plan_id`
+//! (`"plan:N"`, never a runtime id: an unplanted spec has no breakpoint, #865). Setting
+//! the same spec again (same kind, `len`, condition, action, capture and `force`) in the
+//! same project and binary is the same entry; a changed condition or action is another.
+//! Plans are per project: another project's spec is neither claimed nor dropped. A
+//! `launch` of the same binary plants the specs again
 //! through `set_breakpoint`'s and `catch_syscall`'s own paths, so every check they make
 //! (placement, memory guards) applies again, and reports each one `planted`,
 //! `unresolved`, `refused` (a memory guard) or `failed`. An address or register
 //! expression names nothing in the next run, whose bases ASLR moves: such a breakpoint is
 //! `portable: false` and is not kept. The IR keeps one node per spec across runs, with
-//! `runs` and `hits_total`.
+//! `runs`, `hits_total` (summed over every target of the binary) and `project_id`.
 
 use super::*;
 
 /// What a plan entry plants.
+#[derive(PartialEq)]
 pub(super) enum PlanWhat {
     Breakpoint {
         spec: String,
@@ -41,15 +47,41 @@ pub(super) struct PlanEntry {
     ir_key: Option<String>,
     /// Launches it was planted in, the first `set_breakpoint` included.
     runs: u64,
-    /// Hits of the runs before the current one.
+    /// Hits of the targets that are gone.
     hits_prior: u64,
-    /// Hits of the current run, as last seen.
-    last_hits: u64,
+    /// Hits of each live target (pid) planted from it, as last seen.
+    live_hits: BTreeMap<i32, u64>,
+    /// The binary's size and mtime when it was last planted: a rebuild changes them.
+    stamp: Option<(u64, u128)>,
+}
+
+/// A plan id as the agent sees it: `"plan:N"`, never mistaken for a runtime id.
+pub(super) fn plan_ref(id: u64) -> String {
+    format!("plan:{id}")
+}
+
+/// `"plan:N"` -> N.
+fn parse_plan_ref(v: &str) -> Result<u64> {
+    v.strip_prefix("plan:")
+        .and_then(|n| n.parse().ok())
+        .ok_or_else(|| anyhow!("plan_id is a kept spec's id like \"plan:3\", got {v:?}"))
+}
+
+/// The size and mtime of `binary`, to tell a rebuild.
+fn binary_stamp(binary: &str) -> Option<(u64, u128)> {
+    let m = std::fs::metadata(binary).ok()?;
+    let mtime = m
+        .modified()
+        .ok()?
+        .duration_since(std::time::UNIX_EPOCH)
+        .ok()?
+        .as_nanos();
+    Some((m.len(), mtime))
 }
 
 impl PlanEntry {
     fn hits_total(&self) -> u64 {
-        self.hits_prior + self.last_hits
+        self.hits_prior + self.live_hits.values().sum::<u64>()
     }
 
     fn spec_text(&self) -> String {
@@ -66,7 +98,7 @@ impl PlanEntry {
     /// The fields every row about this entry carries.
     fn fields(&self, plan_id: u64) -> Value {
         let mut row = serde_json::json!({
-            "plan_id": plan_id,
+            "plan_id": plan_ref(plan_id),
             "spec": self.spec_text(),
             "binary": self.binary,
             "runs": self.runs,
@@ -112,6 +144,8 @@ pub(super) struct BreakpointPlan {
     /// (pid, plan id) -> the breakpoint or catchpoint id a launch planted again and no
     /// `set_breakpoint` or `catch_syscall` has claimed yet.
     unclaimed: BTreeMap<(i32, u64), u64>,
+    /// Targets whose hits moved to `hits_prior`: later folds of them are ignored.
+    retired: BTreeSet<i32>,
 }
 
 impl BreakpointPlan {
@@ -129,15 +163,33 @@ impl BreakpointPlan {
             key: e.ir_key.clone()?,
             spec: e.spec_text(),
             binary: e.binary.clone(),
+            project: e.project.clone(),
             runs: e.runs,
             hits_total: e.hits_total(),
         })
     }
 
-    /// The hit count of `plan_id`'s breakpoint in the current run.
-    pub(super) fn saw_hits(&mut self, plan_id: u64, hits: u64) {
-        if let Some(e) = self.entries.get_mut(&plan_id) {
-            e.last_hits = hits;
+    /// `pid`'s hits of each plan entry now: the sum over its breakpoints planted from it.
+    fn saw_hits(&mut self, pid: i32, hits: BTreeMap<u64, u64>) {
+        if self.retired.contains(&pid) {
+            return;
+        }
+        for (plan_id, n) in hits {
+            if let Some(e) = self.entries.get_mut(&plan_id) {
+                e.live_hits.insert(pid, n);
+            }
+        }
+    }
+
+    /// `pid` is gone: its hits are history.
+    fn retire(&mut self, pid: i32) {
+        if !self.retired.insert(pid) {
+            return;
+        }
+        for e in self.entries.values_mut() {
+            if let Some(n) = e.live_hits.remove(&pid) {
+                e.hits_prior += n;
+            }
         }
     }
 
@@ -145,14 +197,34 @@ impl BreakpointPlan {
     fn planted_again(&mut self, plan_id: u64) {
         if let Some(e) = self.entries.get_mut(&plan_id) {
             e.runs += 1;
-            e.hits_prior += e.last_hits;
-            e.last_hits = 0;
         }
     }
 
-    /// Drop `plan_id`: its spec when it was kept.
-    pub(super) fn remove(&mut self, plan_id: Option<u64>) -> Option<String> {
-        self.entries.remove(&plan_id?).map(|e| e.spec_text())
+    /// Whether `plan_id` is a kept spec of the active project.
+    fn ours(&self, plan_id: u64) -> bool {
+        self.entries
+            .get(&plan_id)
+            .is_some_and(|e| e.project == self.project)
+    }
+
+    /// A breakpoint or catchpoint planted from `plan_id` was removed: drop its spec, said
+    /// on `out` (`spec_dropped`). Another project's spec is never dropped (#865): kept,
+    /// and said so (`spec_kept`).
+    pub(super) fn drop_spec(&mut self, plan_id: Option<u64>, out: &mut Value) {
+        let Some(plan_id) = plan_id.filter(|p| self.entries.contains_key(p)) else {
+            return;
+        };
+        if !self.ours(plan_id) {
+            out["spec_kept"] = serde_json::json!(format!(
+                "{} is a kept spec of another project: only that project drops it",
+                plan_ref(plan_id)
+            ));
+            return;
+        }
+        if let Some(e) = self.entries.remove(&plan_id) {
+            out["spec_dropped"] = e.spec_text().into();
+            self.unclaimed.retain(|(_, p), _| *p != plan_id);
+        }
     }
 }
 
@@ -183,7 +255,40 @@ impl DebugSession {
         )
     }
 
-    fn add_plan(&mut self, binary: String, what: PlanWhat) -> u64 {
+    /// The entry for `what` in `binary`: an identical one of the project if kept already
+    /// (#865: setting a spec again each run is one entry and one IR node), else a new
+    /// one. Planted anew in this target, an existing entry counts one more run.
+    fn add_plan(&mut self, binary: String, what: PlanWhat, runtime_id: u64) -> u64 {
+        let pid = self.active_pid;
+        if let Some(p) = pid {
+            self.bp_plan.retired.remove(&p);
+        }
+        let found = self
+            .bp_plan
+            .entries
+            .iter()
+            .find(|(_, e)| {
+                e.project == self.bp_plan.project && e.binary == binary && e.what == what
+            })
+            .map(|(id, _)| *id);
+        if let Some(id) = found {
+            let live_here = self.active_slot().is_ok_and(|s| {
+                s.breakpoints
+                    .values()
+                    .any(|b| b.id != runtime_id && b.plan_id == Some(id))
+                    || s.syscall_catches
+                        .values()
+                        .any(|c| c.id != runtime_id && c.plan_id == Some(id))
+            });
+            if !live_here {
+                self.bp_plan.planted_again(id);
+            }
+            if let Some(e) = self.bp_plan.entries.get_mut(&id) {
+                e.stamp = binary_stamp(&binary);
+            }
+            return id;
+        }
+        let stamp = binary_stamp(&binary);
         let plan = &mut self.bp_plan;
         plan.next_id += 1;
         let id = plan.next_id;
@@ -210,7 +315,8 @@ impl DebugSession {
                 ir_key,
                 runs: 1,
                 hits_prior: 0,
-                last_hits: 0,
+                live_hits: BTreeMap::new(),
+                stamp,
             },
         );
         id
@@ -254,10 +360,11 @@ impl DebugSession {
             .iter()
             .filter(|((p, _), _)| *p == pid)
             .find(|((_, plan_id), id)| {
+                // Only this project's specs (#865).
                 self.bp_plan
                     .entries
                     .get(plan_id)
-                    .is_some_and(|e| same(&e.what))
+                    .is_some_and(|e| e.project == self.bp_plan.project && same(&e.what))
                     && self.active_slot().is_ok_and(|s| {
                         s.breakpoints
                             .get(id)
@@ -276,7 +383,7 @@ impl DebugSession {
             "hw_slot": bp.hw_slot,
             "spec": spec,
             "portable": true,
-            "plan_id": key.1,
+            "plan_id": plan_ref(key.1),
             "action": if log { "log" } else { "stop" },
             "replanted_by_launch": true,
             "note": "launch already planted this kept spec: this is that breakpoint, not a second one",
@@ -307,7 +414,8 @@ impl DebugSession {
             .filter(|((p, _), _)| *p == pid)
             .find(|((_, plan_id), id)| {
                 self.bp_plan.entries.get(plan_id).is_some_and(|e| {
-                    matches!(&e.what, PlanWhat::Catch(a)
+                    e.project == self.bp_plan.project
+                        && matches!(&e.what, PlanWhat::Catch(a)
                         if a.names == args.names
                             && a.numbers == args.numbers
                             && a.when == args.when
@@ -323,7 +431,7 @@ impl DebugSession {
         self.bp_plan.unclaimed.remove(&key);
         let mut out = self.active_slot().ok()?.syscall_catches.get(&id)?.to_json();
         out["portable"] = true.into();
-        out["plan_id"] = key.1.into();
+        out["plan_id"] = plan_ref(key.1).into();
         out["replanted_by_launch"] = true.into();
         out["note"] =
             "launch already set this kept catchpoint: this is that catchpoint, not a second one"
@@ -376,6 +484,7 @@ impl DebugSession {
                 capture: capture.to_vec(),
                 force,
             },
+            id,
         );
         if let Some(bp) = self
             .active_slot_mut()
@@ -384,7 +493,7 @@ impl DebugSession {
         {
             bp.plan_id = Some(plan_id);
         }
-        out["plan_id"] = plan_id.into();
+        out["plan_id"] = plan_ref(plan_id).into();
         self.sync_ir_breakpoints();
     }
 
@@ -411,7 +520,7 @@ impl DebugSession {
             tid: None,
             ..args.clone()
         };
-        let plan_id = self.add_plan(binary, PlanWhat::Catch(kept));
+        let plan_id = self.add_plan(binary, PlanWhat::Catch(kept), id);
         if let Some(c) = self
             .active_slot_mut()
             .ok()
@@ -419,7 +528,7 @@ impl DebugSession {
         {
             c.plan_id = Some(plan_id);
         }
-        out["plan_id"] = plan_id.into();
+        out["plan_id"] = plan_ref(plan_id).into();
     }
 
     /// The current run's hit counts of `pid`'s planned breakpoints and catchpoints, kept
@@ -428,7 +537,8 @@ impl DebugSession {
         let Some(slot) = self.targets.get(&pid) else {
             return;
         };
-        let seen: Vec<(u64, u64)> = slot
+        let mut seen: BTreeMap<u64, u64> = BTreeMap::new();
+        let all = slot
             .breakpoints
             .values()
             .filter_map(|b| Some((b.plan_id?, b.hit_count)))
@@ -436,17 +546,69 @@ impl DebugSession {
                 slot.syscall_catches
                     .values()
                     .filter_map(|c| Some((c.plan_id?, c.hit_count))),
-            )
-            .collect();
-        for (plan_id, hits) in seen {
-            self.bp_plan.saw_hits(plan_id, hits);
+            );
+        for (plan_id, hits) in all {
+            *seen.entry(plan_id).or_default() += hits;
         }
+        self.bp_plan.saw_hits(pid, seen);
     }
 
     /// `pid`'s slot is going: keep its hit counts, drop what it left unclaimed.
     pub(super) fn plan_forget_pid(&mut self, pid: i32) {
         self.fold_plan_hits(pid);
+        self.bp_plan.retire(pid);
         self.bp_plan.unclaimed.retain(|(p, _), _| *p != pid);
+    }
+
+    /// `remove_breakpoint {plan_id}`: drop a kept spec of this project by its own id
+    /// (#865), planted or not, with the breakpoints and catchpoints the active target
+    /// has from it. Another project's spec, or an unknown id, is an error.
+    pub fn forget_breakpoint_spec(&mut self, plan_id: &str) -> Result<Value> {
+        let id = parse_plan_ref(plan_id)?;
+        if !self.bp_plan.ours(id) {
+            bail!("no kept spec {plan_id} in this project (list_breakpoints lists them)");
+        }
+        let live: Vec<u64> = self
+            .active_slot()
+            .map(|s| {
+                s.breakpoints
+                    .values()
+                    .filter(|b| b.plan_id == Some(id))
+                    .map(|b| b.id)
+                    .chain(
+                        s.syscall_catches
+                            .values()
+                            .filter(|c| c.plan_id == Some(id))
+                            .map(|c| c.id),
+                    )
+                    .collect()
+            })
+            .unwrap_or_default();
+        let mut out = serde_json::json!({ "ok": true, "plan_id": plan_id });
+        let spec = self.bp_plan.entries.get(&id).map(PlanEntry::spec_text);
+        let mut removed = Vec::new();
+        for bp in live {
+            self.remove_breakpoint(bp)?;
+            removed.push(bp);
+        }
+        self.bp_plan.drop_spec(Some(id), &mut out);
+        out["spec_dropped"] = spec.into();
+        out["removed"] = serde_json::json!(removed);
+        // Other targets' breakpoints from it stay, no longer kept.
+        for slot in self.targets.values_mut() {
+            for b in slot.breakpoints.values_mut() {
+                if b.plan_id == Some(id) {
+                    b.plan_id = None;
+                }
+            }
+            for c in slot.syscall_catches.values_mut() {
+                if c.plan_id == Some(id) {
+                    c.plan_id = None;
+                }
+            }
+        }
+        self.sync_ir_breakpoints();
+        Ok(out)
     }
 
     /// `launch` with `breakpoints: "keep"`: plant the kept specs of the new target's
@@ -456,6 +618,9 @@ impl DebugSession {
             return Vec::new();
         };
         let project = self.bp_plan.project.clone();
+        if let Some(pid) = self.active_pid {
+            self.bp_plan.retired.remove(&pid);
+        }
         let ids: Vec<u64> = self
             .bp_plan
             .entries
@@ -463,12 +628,22 @@ impl DebugSession {
             .filter(|(_, e)| e.binary == binary && e.project == project)
             .map(|(id, _)| *id)
             .collect();
+        let stamp = binary_stamp(&binary);
         let mut rows = Vec::new();
         for plan_id in ids {
-            let Some(entry) = self.bp_plan.entries.get(&plan_id) else {
+            let Some(entry) = self.bp_plan.entries.get_mut(&plan_id) else {
                 continue;
             };
+            let changed = entry.stamp.is_some() && stamp.is_some() && entry.stamp != stamp;
+            entry.stamp = stamp;
             let mut row = entry.fields(plan_id);
+            if changed {
+                // The spec resolves in the new build, maybe elsewhere (#865).
+                row["binary_changed"] = true.into();
+                row["binary_note"] = "the binary was rebuilt since this spec was last planted: \
+                     it resolves in the new build, maybe somewhere else"
+                    .into();
+            }
             let what = match &entry.what {
                 PlanWhat::Breakpoint {
                     spec,
@@ -573,6 +748,9 @@ impl DebugSession {
     /// specs, and the kept specs not planted in it (`plan_only`). Without a target,
     /// every kept spec of the project is `plan_only`.
     pub fn list_breakpoints(&mut self) -> Result<Value> {
+        if let Some(pid) = self.active_pid {
+            self.fold_plan_hits(pid);
+        }
         let binary = self.plan_binary();
         let project = self.bp_plan.project.clone();
         let mut planted_plans = BTreeSet::new();
@@ -606,9 +784,9 @@ impl DebugSession {
                 }
                 if let Some(e) = b.plan_id.and_then(|p| self.bp_plan.entries.get(&p)) {
                     planted_plans.insert(b.plan_id.unwrap_or_default());
-                    row["plan_id"] = b.plan_id.into();
+                    row["plan_id"] = b.plan_id.map(plan_ref).into();
                     row["runs"] = e.runs.into();
-                    row["hits_total"] = (e.hits_prior + b.hit_count).into();
+                    row["hits_total"] = e.hits_total().into();
                 }
                 rows.push(row);
             }
@@ -620,7 +798,7 @@ impl DebugSession {
                     .into();
                 if let Some(p) = c.plan_id.filter(|p| self.bp_plan.entries.contains_key(p)) {
                     planted_plans.insert(p);
-                    row["plan_id"] = p.into();
+                    row["plan_id"] = plan_ref(p).into();
                 }
                 catches.push(row);
             }
@@ -656,5 +834,45 @@ impl DebugSession {
             "plan_only": plan_only,
             "binary": binary,
         }))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// #865: `hits_total` adds the live targets of a binary, and a target's hits move to
+    /// history once, however often its slot is forgotten.
+    #[test]
+    fn hits_add_across_live_targets_and_retire_once() {
+        let mut plan = BreakpointPlan::default();
+        plan.entries.insert(
+            1,
+            PlanEntry {
+                project: None,
+                binary: "/p/plan".into(),
+                what: PlanWhat::Catch(CatchSyscallArgs::default()),
+                ir_key: None,
+                runs: 2,
+                hits_prior: 0,
+                live_hits: BTreeMap::new(),
+                stamp: None,
+            },
+        );
+        let total = |p: &BreakpointPlan| p.entries[&1].hits_total();
+        plan.saw_hits(10, BTreeMap::from([(1, 3)]));
+        plan.saw_hits(11, BTreeMap::from([(1, 4)]));
+        assert_eq!(total(&plan), 7);
+        plan.saw_hits(10, BTreeMap::from([(1, 5)]));
+        assert_eq!(total(&plan), 9);
+        plan.retire(10);
+        plan.retire(10);
+        plan.saw_hits(10, BTreeMap::from([(1, 50)]));
+        assert_eq!(total(&plan), 9);
+        plan.retire(11);
+        assert_eq!(total(&plan), 9);
+        assert_eq!(plan_ref(3), "plan:3");
+        assert_eq!(parse_plan_ref("plan:3").unwrap(), 3);
+        assert!(parse_plan_ref("3").is_err());
     }
 }

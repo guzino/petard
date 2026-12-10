@@ -553,7 +553,7 @@ pub fn tool_schemas() -> Value {
         },
         {
             "name": "detach",
-            "description": "Detach from the live target (restores soft-BP bytes) and clear the session so launch can run again. Every thread takes the signal held for its next resume with it, as continue would deliver it (signal_policy pass=false signals are dropped, a SIGTRAP the program sent is delivered): at a kind=signal stop (a SIGSEGV too) the target receives that signal unless signal says otherwise: a SIGSEGV kills it even with rip moved past the fault. signal acts on the current thread only; other threads keep their own held signals. A SIGSTOP someone else sent (a user's kill -STOP), reported at the stop or queued while the target was stopped, is kept: the target is left stopped until its SIGCONT. One sent to a single thread (tgkill) while a SIGSTOP of Petard's is still queued for that thread merges into it and is lost at detach, as the kernel queues one SIGSTOP per thread: common with multi-threaded targets.",
+            "description": "Detach from the live target (restores soft-BP bytes) and clear the session so launch can run again. Every thread takes the signal held for its next resume with it, as continue would deliver it (signal_policy pass=false signals are dropped, a SIGTRAP the program sent is delivered): at a kind=signal stop (a SIGSEGV too) the target receives that signal unless signal says otherwise: a SIGSEGV kills it even with rip moved past the fault. signal acts on the current thread only; other threads keep their own held signals. A SIGSTOP someone else sent (a user's kill -STOP), reported at the stop or queued while the target was stopped, is kept: the target is left stopped until its SIGCONT. One sent to a single thread (tgkill) while a SIGSTOP of Petard's is still queued for that thread merges into it and is lost at detach, as the kernel queues one SIGSTOP per thread: common with multi-threaded targets. Kept breakpoint specs survive it (list_breakpoints; the next launch plants them).",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -563,7 +563,7 @@ pub fn tool_schemas() -> Value {
         },
         {
             "name": "reset",
-            "description": "SIGKILL the target if alive and clear the session. Use after a wedged/dead target.",
+            "description": "SIGKILL the target if alive and clear the session. Use after a wedged/dead target. Kept breakpoint specs survive it (list_breakpoints; the next launch plants them).",
             "inputSchema": { "type": "object", "properties": {} }
         },
         {
@@ -1000,11 +1000,13 @@ pub fn tool_schemas() -> Value {
         },
         {
             "name": "remove_breakpoint",
-            "description": "Remove a software or hardware breakpoint, a watchpoint or a syscall catchpoint (catch_syscall) by id. Its kept spec goes too (spec_dropped): later launches no longer plant it.",
+            "description": "Remove a software or hardware breakpoint, a watchpoint or a syscall catchpoint (catch_syscall) by id. Its kept spec goes too (spec_dropped): later launches no longer plant it; another project's spec is kept (spec_kept). With plan_id instead (\"plan:N\", from launch or list_breakpoints), drop a kept spec of this project, planted or not (an unresolved one has no id), with the active target's breakpoints from it: {plan_id, spec_dropped, removed: [ids]}.",
             "inputSchema": {
                 "type": "object",
-                "properties": { "id": { "type": "integer" } },
-                "required": ["id"]
+                "properties": {
+                    "id": { "type": "integer", "description": "A breakpoint's, watchpoint's or catchpoint's runtime id" },
+                    "plan_id": { "type": "string", "description": "A kept spec's id, \"plan:N\" (never a runtime id)" }
+                }
             }
         },
         {
@@ -2353,10 +2355,22 @@ pub(crate) async fn call_tool_with_meta(
                 app.session.read_output(max)
             }
             "remove_breakpoint" => {
-                let id = args
-                    .get("id")
-                    .and_then(|v| v.as_u64())
-                    .ok_or_else(|| anyhow::anyhow!("id required"))?;
+                // A kept spec by its own id, "plan:N" (#865): never a runtime id.
+                let plan = args
+                    .get("plan_id")
+                    .filter(|v| !v.is_null())
+                    .or_else(|| args.get("id").filter(|v| v.is_string()));
+                if let Some(plan) = plan {
+                    let plan = plan.as_str().ok_or_else(|| {
+                        anyhow::anyhow!("plan_id is a kept spec's id like \"plan:3\", got {plan}")
+                    })?;
+                    return app.session.forget_breakpoint_spec(plan);
+                }
+                let id = args.get("id").and_then(|v| v.as_u64()).ok_or_else(|| {
+                    anyhow::anyhow!(
+                        "id (a breakpoint's runtime id) or plan_id (a kept spec, \"plan:N\") required"
+                    )
+                })?;
                 app.session.remove_breakpoint(id)
             }
             "catch_syscall" => {

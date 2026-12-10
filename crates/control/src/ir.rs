@@ -716,6 +716,7 @@ impl IrGraph {
             if let Some(s) = spec {
                 props.insert("spec".into(), json!(s.spec));
                 props.insert("binary".into(), json!(s.binary));
+                props.insert("project_id".into(), json!(s.project));
                 props.insert("runs".into(), json!(s.runs));
                 props.insert("hits_total".into(), json!(s.hits_total));
             }
@@ -2198,6 +2199,8 @@ pub struct BreakpointSpecNode {
     pub key: String,
     pub spec: String,
     pub binary: String,
+    /// The project it is kept for.
+    pub project: Option<String>,
     /// Launches it was planted in.
     pub runs: u64,
     /// Hits over every run.
@@ -3101,6 +3104,7 @@ mod tests {
             key: key.clone(),
             spec: "plan.c:5".into(),
             binary: "/p/plan".into(),
+            project: Some("p1".into()),
             runs,
             hits_total: 4 * runs,
         };
@@ -3130,6 +3134,7 @@ mod tests {
         assert_eq!(nodes[0].id, node_id);
         assert_eq!(nodes[0].props["runs"], 2);
         assert_eq!(nodes[0].props["hits_total"], 8);
+        assert_eq!(nodes[0].props["project_id"], "p1");
         assert_eq!(nodes[0].props["addr_hex"], "0x777700001139");
         assert_eq!(nodes[0].provenance.author, "agent", "never human evidence");
         // A plain runtime node next to it is dropped by a clear, as before.

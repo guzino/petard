@@ -109,7 +109,7 @@ impl SyscallCatch {
 }
 
 /// Arguments of `catch_syscall`.
-#[derive(Debug, Default, Clone)]
+#[derive(Debug, Default, Clone, PartialEq)]
 pub struct CatchSyscallArgs {
     pub names: Vec<String>,
     pub numbers: Vec<u64>,
@@ -324,10 +324,8 @@ impl DebugSession {
         if !dropped.is_empty() {
             out["dropped_held_stops"] = serde_json::json!(dropped);
         }
-        // Removing it drops its kept spec too (#438).
-        if let Some(spec) = self.bp_plan.remove(removed.plan_id) {
-            out["spec_dropped"] = spec.into();
-        }
+        // Removing it drops its kept spec too (#438), only this project's (#865).
+        self.bp_plan.drop_spec(removed.plan_id, &mut out);
         Some(Ok(out))
     }
 

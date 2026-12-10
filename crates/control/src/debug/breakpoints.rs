@@ -645,13 +645,10 @@ impl DebugSession {
             Some(hw) if (hw as usize) < HW_BREAKPOINT_SLOTS => self.drop_held_dr_stops(hw),
             _ => Vec::new(),
         };
-        // Removing it drops its kept spec too (#438).
-        let unplanned = self.bp_plan.remove(bp.plan_id);
-        self.sync_ir_breakpoints();
         let mut out = serde_json::json!({ "ok": true, "kind": bp.kind.name() });
-        if let Some(spec) = unplanned {
-            out["spec_dropped"] = spec.into();
-        }
+        // Removing it drops its kept spec too (#438), only this project's (#865).
+        self.bp_plan.drop_spec(bp.plan_id, &mut out);
+        self.sync_ir_breakpoints();
         if !rewound.is_empty() {
             out["rewound_threads"] = serde_json::json!(rewound);
         }
