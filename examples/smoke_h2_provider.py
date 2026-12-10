@@ -16,6 +16,7 @@ from pathlib import Path
 
 SURFACE = "http://127.0.0.1:7410"
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+from _host_turn import assert_stub_turn_done, wait_turn_end  # noqa: E402
 from _human_sign import start_host  # noqa: E402  signs the human-only attach
 
 
@@ -51,6 +52,12 @@ def wait_idle(timeout: float = 90.0) -> dict:
     raise AssertionError(f"host did not idle: {final}")
 
 
+def wait_stub_turn() -> None:
+    """The attach's stub turn has ended idle, or in the review gate's refusal of its
+    `project` (#801); any other error fails."""
+    assert_stub_turn_done(wait_turn_end(lambda: json.loads(get("/api/host/status")[1])))
+
+
 def main() -> int:
     code, raw = get("/api/host/status")
     assert code == 200, raw
@@ -68,7 +75,7 @@ def main() -> int:
         if attached is not None:
             code, started = attached
             assert code == 200, started
-            wait_idle()
+            wait_stub_turn()
         print(
             "H2 PROVIDER SMOKE OK (stub)",
             {"provider": provider, "provider_ready": ready},
@@ -93,7 +100,7 @@ def main() -> int:
     if attached is not None:
         code, started = attached
         assert code == 200, started
-        wait_idle()
+        wait_stub_turn()
 
     before = json.load(
         urllib.request.urlopen(SURFACE + "/events/recent", timeout=10)

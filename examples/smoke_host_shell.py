@@ -7,7 +7,6 @@ from __future__ import annotations
 
 import json
 import sys
-import time
 import urllib.error
 import urllib.request
 from pathlib import Path
@@ -15,6 +14,7 @@ from pathlib import Path
 
 SURFACE = "http://127.0.0.1:7410"
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+from _host_turn import assert_stub_turn_done, wait_turn_end  # noqa: E402
 from _human_sign import start_host  # noqa: E402  signs the human-only attach
 
 
@@ -51,19 +51,12 @@ def main() -> int:
     assert code == 200, (code, started)
     assert started.get("status") in ("starting", "running", "idle"), started
 
-    # Wait for stub turn to finish (launch/get_regs/project/reset).
-    deadline = time.time() + 45
-    final = started
-    while time.time() < deadline:
-        time.sleep(0.4)
-        _, raw = get("/api/host/status")
-        final = json.loads(raw)
-        if final.get("status") == "error":
-            raise AssertionError(final)
-        if final.get("status") == "idle" and int(final.get("turns_completed") or 0) >= 1:
-            break
-    else:
-        raise AssertionError(f"host turn did not complete: {final}")
+    # Wait for stub turn to finish (launch/get_regs/project/reset). Its `project` is
+    # refused by the review gate (#801): that ends it too, any other error fails.
+    final = wait_turn_end(lambda: json.loads(get("/api/host/status")[1]))
+    ended = assert_stub_turn_done(final)
+    if ended == "idle":
+        assert int(final.get("turns_completed") or 0) >= 1, final
 
     after = json.load(
         urllib.request.urlopen(SURFACE + "/events/recent", timeout=10)
@@ -84,6 +77,7 @@ def main() -> int:
     print(
         "HOST SHELL SMOKE OK",
         {
+            "stub_turn": ended,
             "turns_completed": final.get("turns_completed"),
             "ops_started": final.get("ops_started"),
             "event_ops": len(ops),
