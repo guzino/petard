@@ -60,6 +60,7 @@ use std::time::{Duration, Instant};
 
 mod attach;
 mod attach_stop;
+mod blocked;
 mod breakpoints;
 mod fault;
 mod file_image;
@@ -224,6 +225,10 @@ pub struct StopReason {
     /// the faulting instruction.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub note: Option<String>,
+    /// `kind: "blocked_on_stopped_target"` (#468): the child every thread of the target
+    /// waits for, a target this session holds stopped, and the wait call.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub blocked_on: Option<blocked::BlockedOn>,
     /// Fork, vfork and exec events the target went through since the previous stop,
     /// oldest first, at most `PROC_EVENTS_PER_STOP` (#485).
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -693,6 +698,9 @@ pub struct DebugSession {
     /// Triggers started by `continue`, with the target they drive, so `detach` and
     /// `reset` stop the ones still running (#771). Ended ones are dropped as new ones start.
     triggers: Vec<(i32, crate::trigger::Trigger)>,
+    /// The deadlock the running `continue` found and sent its SIGSTOP for (#468): the
+    /// stop that SIGSTOP brings is reported as `blocked_on_stopped_target`.
+    blocked_on: Option<blocked::BlockedOn>,
 }
 
 impl DebugSession {
@@ -715,6 +723,7 @@ impl DebugSession {
             trigger_armed: None,
             trigger_started: None,
             triggers: Vec::new(),
+            blocked_on: None,
         }
     }
 
