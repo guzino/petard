@@ -13,12 +13,17 @@
 //! `.git/config` is agent-writable too. Every git child control runs is built by
 //! [`git_command`]: no system or global config, no lazy fetch from a promisor remote, no
 //! network protocol, no fsmonitor hook, no replace objects, and `safe.directory` only for
-//! the project root. `cat-file --batch` applies no filter, smudge or textconv driver.
+//! the project root, and each is killed after [`GIT_TIMEOUT`]. Control runs only git
+//! commands that hash no working-tree file (`cat-file --batch`, `ls-files`, `rev-parse`),
+//! so no filter, smudge or textconv driver runs.
 
 use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::path::Path;
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{mpsc, Arc};
+use std::time::Duration;
 
 /// Larger objects are not read (nothing in a reviewable change set needs one).
 const MAX_OBJECT_BYTES: usize = 64 * 1024 * 1024;
@@ -63,47 +68,94 @@ pub fn git_command(root: &Path) -> Command {
     cmd
 }
 
-/// `-c` arguments that switch off every filter driver `.git/config` defines (#782):
-/// `git status` runs a driver's `clean` (or `process`) command to hash a tracked file
-/// whose stat data changed. Each `filter.<name>` gets empty `clean`, `smudge` and
-/// `process` commands (git then applies none) and `required=false`. Reading the config
-/// runs nothing. `None` when it cannot be read or a driver name cannot be overridden
-/// with `-c` (the caller then does not run git).
-pub fn filter_driver_overrides(root: &Path) -> Option<Vec<String>> {
-    let out = git_command(root)
-        .args([
-            "config",
-            "--null",
-            "--name-only",
-            "--get-regexp",
-            r"^filter\.",
-        ])
+/// How long any git child control runs may take (#782). `.git/config` can make git wait
+/// forever (an `include.path` naming a FIFO): past this, the child is killed and its
+/// answer treated as missing (the base is then unverified, the live scan reads the tree).
+pub const GIT_TIMEOUT: Duration = Duration::from_secs(30);
+
+#[cfg(test)]
+thread_local! {
+    pub static TEST_GIT_TIMEOUT: std::cell::Cell<Option<Duration>> =
+        const { std::cell::Cell::new(None) };
+}
+
+fn git_timeout() -> Duration {
+    #[cfg(test)]
+    if let Some(t) = TEST_GIT_TIMEOUT.with(|t| t.get()) {
+        return t;
+    }
+    GIT_TIMEOUT
+}
+
+/// Kills process `pid` when it is still running after [`git_timeout`], unless dropped
+/// first.
+struct Watchdog {
+    cancel: Option<mpsc::Sender<()>>,
+    thread: Option<std::thread::JoinHandle<()>>,
+    fired: Arc<AtomicBool>,
+}
+
+impl Watchdog {
+    fn arm(pid: u32) -> Self {
+        let (cancel, rx) = mpsc::channel::<()>();
+        let fired = Arc::new(AtomicBool::new(false));
+        let flag = Arc::clone(&fired);
+        let timeout = git_timeout();
+        let thread = std::thread::spawn(move || {
+            if let Err(mpsc::RecvTimeoutError::Timeout) = rx.recv_timeout(timeout) {
+                flag.store(true, Ordering::SeqCst);
+                kill(pid);
+            }
+        });
+        Self {
+            cancel: Some(cancel),
+            thread: Some(thread),
+            fired,
+        }
+    }
+
+    fn fired(&self) -> bool {
+        self.fired.load(Ordering::SeqCst)
+    }
+}
+
+impl Drop for Watchdog {
+    fn drop(&mut self) {
+        drop(self.cancel.take());
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+    }
+}
+
+#[cfg(unix)]
+fn kill(pid: u32) {
+    if let Ok(pid) = i32::try_from(pid) {
+        // SAFETY: plain kill(2) on the git child this process spawned.
+        unsafe {
+            libc::kill(pid, libc::SIGKILL);
+        }
+    }
+}
+
+#[cfg(not(unix))]
+fn kill(_pid: u32) {}
+
+/// Runs a git command built by [`git_command`] with no stdin, killed after
+/// [`GIT_TIMEOUT`]. `None` when it cannot start, times out or fails.
+pub fn output(mut cmd: Command) -> Option<Vec<u8>> {
+    let child = cmd
         .stdin(Stdio::null())
-        .output()
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
         .ok()?;
-    // Exit 1 with no output: no filter driver is configured.
-    let none_configured = out.status.code() == Some(1) && out.stdout.is_empty();
-    if !out.status.success() && !none_configured {
-        return None;
-    }
-    let mut names = std::collections::BTreeSet::new();
-    for record in out.stdout.split(|b| *b == 0).filter(|r| !r.is_empty()) {
-        let key = std::str::from_utf8(record).ok()?;
-        let rest = key.strip_prefix("filter.")?;
-        let (name, _) = rest.rsplit_once('.')?;
-        if name.is_empty() || name.contains(['=', '\n', '\0']) {
-            return None;
-        }
-        names.insert(name.to_string());
-    }
-    let mut args = Vec::new();
-    for name in names {
-        for setting in ["clean=", "smudge=", "process=", "required=false"] {
-            args.push("-c".to_string());
-            args.push(format!("filter.{name}.{setting}"));
-        }
-    }
-    Some(args)
+    let watchdog = Watchdog::arm(child.id());
+    let out = child.wait_with_output().ok();
+    let fired = watchdog.fired();
+    drop(watchdog);
+    let out = out?;
+    (!fired && out.status.success()).then_some(out.stdout)
 }
 
 #[cfg(unix)]
@@ -122,6 +174,7 @@ pub struct GitBase {
     root_tree: String,
     subject: String,
     trees: HashMap<String, Vec<TreeEntry>>,
+    watchdog: Option<Watchdog>,
 }
 
 #[derive(Clone)]
@@ -145,6 +198,7 @@ impl GitBase {
             .stderr(Stdio::null())
             .spawn()
             .ok()?;
+        let watchdog = Some(Watchdog::arm(child.id()));
         let stdin = child.stdin.take()?;
         let stdout = BufReader::new(child.stdout.take()?);
         let mut base = Self {
@@ -154,6 +208,7 @@ impl GitBase {
             root_tree: String::new(),
             subject: String::new(),
             trees: HashMap::new(),
+            watchdog,
         };
         let body = base.object(commit, "commit", MAX_OBJECT_BYTES)?;
         let first = body.split(|b| *b == b'\n').next()?;
@@ -293,6 +348,8 @@ impl GitBase {
 
 impl Drop for GitBase {
     fn drop(&mut self) {
+        // Disarmed before the child is reaped, so the watchdog never kills a reused pid.
+        drop(self.watchdog.take());
         let _ = self.child.kill();
         let _ = self.child.wait();
     }

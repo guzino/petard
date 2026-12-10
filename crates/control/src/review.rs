@@ -2432,6 +2432,7 @@ fn manifest_entry(
 }
 
 /// Same rules as `scan_tree` for one repo-relative path; `None` when it is skipped or gone.
+#[cfg(test)]
 fn scan_path(root: &Path, rel: &str) -> std::io::Result<Option<FileEntry>> {
     let mut parts: Vec<&str> = rel.split('/').collect();
     let Some(name) = parts.pop() else {
@@ -2454,12 +2455,16 @@ fn scan_path(root: &Path, rel: &str) -> std::io::Result<Option<FileEntry>> {
     manifest_entry(&path, name, &meta)
 }
 
-/// Live manifest from the git baseline plus `git status`, reading only changed files.
+/// Live manifest of a git project: the tree as `scan_tree` reads it, keeping the paths a
+/// commit could carry: those of the base commit (the baseline), of the index, and
+/// untracked files that no `.gitignore`, `.git/info/exclude` or nested ignore rule
+/// matches. Untracked ignored files (build outputs, local notes) stay out of the review
+/// diff, as they stay out of a commit.
 ///
-/// Used when the baseline came from `git archive` of the current HEAD. Unchanged tracked
-/// files keep their baseline entry; modified and untracked-but-not-ignored files are read;
-/// deleted ones are dropped. Untracked files matched by `.gitignore` or `.git/info/exclude`
-/// (build outputs, local notes) stay out of the review diff, as they stay out of a commit.
+/// It runs no `git status` (#782): status hashes a tracked file whose stat data changed
+/// through that file's `clean` filter, a command `.git/config` (agent-writable) names,
+/// and the config can change between any check and the status run. `ls-files` lists
+/// names only, so no filter driver runs; control reads and hashes the bytes itself.
 /// `None` means "fall back to a full `scan_tree`".
 fn git_live_manifest(session: &Session) -> Option<Manifest> {
     if session.state.baseline_source != "git" {
@@ -2470,54 +2475,27 @@ fn git_live_manifest(session: &Session) -> Option<Manifest> {
     if session.state.git_head.as_deref() != Some(head.as_str()) {
         return None;
     }
-    let changed = git_changed_paths(root)?;
-    let mut out = session.baseline.clone();
-    for rel in changed {
-        match scan_path(root, &rel) {
-            Ok(Some(entry)) => {
-                out.insert(rel, entry);
-            }
-            Ok(None) => {
-                out.remove(&rel);
-            }
-            Err(e) => {
-                tracing::warn!("git live scan: {rel}: {e}; falling back to a full scan");
-                return None;
-            }
-        }
-    }
+    let listed = git_listed_paths(root)?;
+    let mut out = scan_tree(root).ok()?;
+    out.retain(|path, _| session.baseline.contains_key(path) || listed.contains(path));
     Some(out)
 }
 
-/// Paths that differ from HEAD (staged, unstaged, untracked and not ignored).
-///
-/// With every filter driver of `.git/config` switched off (#782): `git status` would
-/// otherwise run a tracked file's `clean` filter to hash it.
-fn git_changed_paths(root: &Path) -> Option<Vec<String>> {
-    let filters = crate::git_base::filter_driver_overrides(root)?;
-    let out = crate::git_base::git_command(root)
-        .args(&filters)
-        .args(["-c", "core.quotepath=off", "--no-optional-locks"])
-        .args([
-            "status",
-            "--porcelain=v1",
-            "-z",
-            "--untracked-files=all",
-            "--no-renames",
-            "--ignore-submodules=all",
-        ])
-        .output()
-        .ok()?;
-    if !out.status.success() {
-        return None;
-    }
-    let mut paths = Vec::new();
-    for record in out.stdout.split(|b| *b == 0) {
-        if record.len() < 4 {
-            continue;
-        }
-        let path = String::from_utf8(record[3..].to_vec()).ok()?;
-        paths.push(path);
+/// The index's paths and the untracked paths no ignore rule matches (`ls-files --cached
+/// --others --exclude-standard`): names only, no file is hashed.
+fn git_listed_paths(root: &Path) -> Option<BTreeSet<String>> {
+    let mut cmd = crate::git_base::git_command(root);
+    cmd.args([
+        "ls-files",
+        "-z",
+        "--cached",
+        "--others",
+        "--exclude-standard",
+    ]);
+    let stdout = crate::git_base::output(cmd)?;
+    let mut paths = BTreeSet::new();
+    for record in stdout.split(|b| *b == 0).filter(|r| !r.is_empty()) {
+        paths.insert(String::from_utf8(record.to_vec()).ok()?);
     }
     Some(paths)
 }
@@ -2549,14 +2527,10 @@ fn read_git_head(root: &Path) -> Option<String> {
     if !root.join(".git").exists() {
         return None;
     }
-    let out = crate::git_base::git_command(root)
-        .args(["rev-parse", "--verify", "--end-of-options", "HEAD^{commit}"])
-        .output()
-        .ok()?;
-    if !out.status.success() {
-        return None;
-    }
-    let sha = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    let mut cmd = crate::git_base::git_command(root);
+    cmd.args(["rev-parse", "--verify", "--end-of-options", "HEAD^{commit}"]);
+    let stdout = crate::git_base::output(cmd)?;
+    let sha = String::from_utf8_lossy(&stdout).trim().to_string();
     validate_git_rev(&sha).ok()?;
     Some(sha)
 }
@@ -5571,6 +5545,223 @@ mod tests {
             .map(|e| e.file_name().to_string_lossy().to_string())
             .collect();
         assert!(fired.is_empty(), "git config ran: {fired:?}");
+    }
+
+    /// The live manifest as the `git status` path built it before #782 round 7 (kept
+    /// here only to check the new scan against it): the baseline plus every path status
+    /// lists, read from disk.
+    fn status_live_manifest(session: &Session) -> Manifest {
+        let out = git_raw(
+            &session.state.root,
+            None,
+            &[
+                "status",
+                "--porcelain=v1",
+                "-z",
+                "--untracked-files=all",
+                "--no-renames",
+                "--ignore-submodules=all",
+            ],
+        )
+        .unwrap();
+        let mut manifest = session.baseline.clone();
+        for record in out.split(|b| *b == 0).filter(|r| r.len() >= 4) {
+            let rel = String::from_utf8(record[3..].to_vec()).unwrap();
+            match scan_path(&session.state.root, &rel).unwrap() {
+                Some(entry) => manifest.insert(rel, entry),
+                None => manifest.remove(&rel),
+            };
+        }
+        manifest
+    }
+
+    /// #782 round 7: the live scan runs no `git status`, and on a mixed tree it finds
+    /// exactly what the status path found: modified, staged, deleted, untracked (ignored
+    /// or not, nested), a tracked file under an ignore rule, a mode change, a symlink.
+    #[test]
+    fn live_scan_without_git_status_matches_the_status_path() {
+        let env = Env::new("review-782-live-equiv");
+        env.write(".gitignore", "out/\n*.log\nsecret.txt\n");
+        env.write("src/a.c", "int a;\n");
+        env.write("src/b.c", "int b;\n");
+        env.write("src/c.c", "int c;\n");
+        env.write("src/run.sh", "echo\n");
+        env.write("keep.log", "tracked though ignored\n");
+        env.write("src/unstaged.c", "int u;\n");
+        git(&env.root, None, &["init", "-q"]).unwrap();
+        git(&env.root, None, &["add", "-A"]).unwrap();
+        git(&env.root, None, &["add", "-f", "keep.log"]).unwrap();
+        git(&env.root, None, &["commit", "-q", "-m", "base"]).unwrap();
+        let head = env.head();
+        let ir = IrGraph::new();
+        let mut store = env.store();
+        store
+            .register_session("p1", &env.root, Some(&head), &ir)
+            .unwrap();
+        assert_eq!(store.session.as_ref().unwrap().state.baseline_source, "git");
+
+        env.write("src/a.c", "int a = 1;\n");
+        env.write("src/c.c", "int z;\n");
+        fs::remove_file(env.root.join("src/b.c")).unwrap();
+        env.write("src/staged.c", "int s;\n");
+        git(&env.root, None, &["add", "src/staged.c"]).unwrap();
+        git(&env.root, None, &["rm", "-q", "--cached", "src/unstaged.c"]).unwrap();
+        env.write("src/new file.c", "int n;\n");
+        env.write("deep/er/x.c", "int x;\n");
+        env.write("out/gen.h", "generated");
+        env.write("run.log", "log");
+        env.write("keep.log", "still tracked\n");
+        env.write("secret.txt", "ignored\n");
+        env.write("notes/local.md", "local");
+        fs::write(env.root.join(".git/info/exclude"), "notes/\n").unwrap();
+        env.write("src/sub/.gitignore", "*.tmp\n");
+        env.write("src/sub/t.tmp", "tmp");
+        env.write("src/sub/t.c", "int t;\n");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let run = env.root.join("src/run.sh");
+            fs::set_permissions(&run, fs::Permissions::from_mode(0o755)).unwrap();
+            std::os::unix::fs::symlink("a.c", env.root.join("src/link.c")).unwrap();
+        }
+
+        let session = store.session.as_ref().unwrap();
+        let live = git_live_manifest(session).expect("git fast path");
+        assert_eq!(live, status_live_manifest(session));
+        let paths: Vec<&str> = live.keys().map(String::as_str).collect();
+        for want in [
+            "keep.log",
+            "src/a.c",
+            "src/staged.c",
+            "src/unstaged.c",
+            "src/new file.c",
+            "deep/er/x.c",
+            "src/sub/t.c",
+            "src/sub/.gitignore",
+        ] {
+            assert!(paths.contains(&want), "{want}: {paths:?}");
+        }
+        for gone in [
+            "src/b.c",
+            "out/gen.h",
+            "run.log",
+            "secret.txt",
+            "notes/local.md",
+            "src/sub/t.tmp",
+        ] {
+            assert!(!paths.contains(&gone), "{gone}: {paths:?}");
+        }
+        #[cfg(unix)]
+        assert_eq!(git_mode(&live["src/run.sh"]), "100755");
+    }
+
+    /// Tester probe 786g (TOCTOU): the agent toggles a `clean` filter in `.git/config` in
+    /// a loop while control scans. No git control runs hashes a working-tree file, so the
+    /// filter never runs, whatever the config says at any moment (#782).
+    #[test]
+    fn a_clean_filter_toggled_in_git_config_never_runs() {
+        let env = Env::new("review-782-race");
+        for i in 0..200 {
+            env.write(&format!("src/f{i}.c"), &format!("int f{i};\n"));
+        }
+        let head = env.commit_all();
+        let markers = env.workspace.join("markers");
+        fs::create_dir_all(&markers).unwrap();
+        let md = markers.display().to_string();
+        fs::create_dir_all(env.root.join(".git/info")).unwrap();
+        fs::write(env.root.join(".git/info/attributes"), "*.c filter=z\n").unwrap();
+        let cfg = env.root.join(".git/config");
+        let plain = fs::read_to_string(&cfg).unwrap();
+        let with = format!("{plain}[filter \"z\"]\n\tclean = touch {md}/won; cat\n");
+        let ir = IrGraph::new();
+        let mut store = env.signed_store();
+        store
+            .register_session("p1", &env.root, Some(&head), &ir)
+            .unwrap();
+        // The filter is in the config before the scan, too, and the files are stat-dirty.
+        fs::write(&cfg, &with).unwrap();
+        for k in 0..200 {
+            env.write(&format!("src/f{k}.c"), &format!("int f{k};\n"));
+        }
+        store.mark_dirty();
+        store.view(&ir, Vec::new(), ViewQuery::default()).unwrap();
+        let fired = || fs::read_dir(&markers).unwrap().count();
+        assert_eq!(
+            fired(),
+            0,
+            "the clean filter ran with the config set before the scan"
+        );
+
+        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let toggler = {
+            let stop = std::sync::Arc::clone(&stop);
+            let (cfg, root) = (cfg.clone(), env.root.clone());
+            std::thread::spawn(move || {
+                let mut i = 0u64;
+                while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+                    let tmp = cfg.with_extension("tmp");
+                    fs::write(&tmp, if i.is_multiple_of(2) { &plain } else { &with }).unwrap();
+                    fs::rename(&tmp, &cfg).unwrap();
+                    if i.is_multiple_of(50) {
+                        for k in 0..200 {
+                            let _ =
+                                fs::write(root.join(format!("src/f{k}.c")), format!("int f{k};\n"));
+                        }
+                    }
+                    i += 1;
+                }
+            })
+        };
+        let started = Instant::now();
+        let mut views = 0;
+        while started.elapsed() < Duration::from_secs(8) && fired() == 0 {
+            store.mark_dirty();
+            let _ = store.view(&ir, Vec::new(), ViewQuery::default());
+            views += 1;
+        }
+        stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        toggler.join().unwrap();
+        assert_eq!(
+            fired(),
+            0,
+            "a git child of control ran the clean filter after {views} views"
+        );
+        assert!(views > 3, "{views} views");
+    }
+
+    /// #782: `.git/config` can make git wait forever (`include.path` naming a FIFO). Each
+    /// git child control runs is killed after the timeout: the view answers, with the base
+    /// unverified and nothing to sign.
+    #[cfg(unix)]
+    #[test]
+    fn a_git_child_that_hangs_is_killed_and_the_base_is_unverified() {
+        let env = Env::new("review-782-fifo");
+        env.write("src/a.c", &c_source("<"));
+        let head = env.commit_all();
+        let ir = IrGraph::new();
+        let mut store = env.signed_store();
+        store
+            .register_session("p1", &env.root, Some(&head), &ir)
+            .unwrap();
+        let fifo = env.workspace.join("fifo.cfg");
+        let made = Command::new("mkfifo").arg(&fifo).status().unwrap();
+        assert!(made.success());
+        let cfg = env.root.join(".git/config");
+        let mut text = fs::read_to_string(&cfg).unwrap();
+        text.push_str(&format!("[include]\n\tpath = {}\n", fifo.display()));
+        fs::write(&cfg, text).unwrap();
+        env.write("src/a.c", &c_source("<="));
+        crate::git_base::TEST_GIT_TIMEOUT.with(|t| t.set(Some(Duration::from_secs(1))));
+        let started = Instant::now();
+        store.mark_dirty();
+        let v = store.view(&ir, Vec::new(), ViewQuery::default()).unwrap();
+        crate::git_base::TEST_GIT_TIMEOUT.with(|t| t.set(None));
+        assert!(
+            started.elapsed() < Duration::from_secs(20),
+            "{:?}",
+            started.elapsed()
+        );
+        assert!(v.base_unverified && v.tree_sha256.is_empty());
     }
 
     /// A file not shown line by line (binary, or over the line budget) shows its size and
