@@ -11,12 +11,13 @@
 //! Approve / reject are driven only by the HTTP surface, never by MCP tools.
 
 use crate::diff_engine::{self, DiffFile, DiffLine, DiffStats, PatchPiece};
+use crate::git_base::BaseFile;
 use crate::ir::{IrGraph, MemoryConstraintSpec, NodeKind};
 use crate::memory::{MemOpRecord, MemoryLedger};
 use crate::snapshot::SnapshotMeta;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs;
 use std::io::Write;
 use std::path::{Component, Path, PathBuf};
@@ -287,6 +288,11 @@ pub struct ProjectionView {
     /// proposed: they changed afterwards. The app offers no signing for it (#782).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub tree_tampered: bool,
+    /// The old side could not be read from the base commit's git objects and verified,
+    /// so the diff cannot be shown as "base commit -> this tree": nothing is offered for
+    /// signing (#782).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub base_unverified: bool,
     pub working_tree_dirty: bool,
     pub changed_since_proposed: Vec<String>,
     pub scope: DiffScope,
@@ -938,6 +944,7 @@ impl ReviewStore {
             TreeRef::Live,
             &live.manifest,
             None,
+            None,
         );
         let stats = DiffStats::of(&files);
         let (patch, _) = patch_trees(session, TreeRef::Baseline, TreeRef::Live, &live.manifest);
@@ -1110,6 +1117,34 @@ impl ReviewStore {
             return Ok(None);
         }
 
+        // The old side of the whole change set is the base commit's tree, read from git
+        // and verified, never the agent-writable baseline copy: the diff is exactly
+        // "base commit -> signed tree", which is what Commit creates (#782). Without a
+        // base commit nothing can be committed; if it cannot be read and verified, the
+        // view offers nothing to sign.
+        let git_old = match (base, session.state.git_head.as_deref()) {
+            (TreeRef::Baseline, Some(head)) => {
+                let link_paths: Vec<String> = exported_links(session, target_manifest, &links)
+                    .map(|l| l.rel.clone())
+                    .collect();
+                crate::git_base::read_base_files(
+                    &session.state.root,
+                    head,
+                    shown_paths.iter().chain(link_paths.iter()),
+                )
+                .ok_or(())
+            }
+            _ => Err(()),
+        };
+        let base_unverified = matches!(base, TreeRef::Baseline)
+            && session.state.git_head.is_some()
+            && git_old.is_err();
+        let git_old = git_old.ok();
+        let tree_sha256 = if base_unverified {
+            String::new()
+        } else {
+            tree_sha256
+        };
         let mut files = diff_trees(
             session,
             Some(&live.manifest),
@@ -1117,8 +1152,14 @@ impl ReviewStore {
             target,
             target_manifest,
             Some(&target_bytes),
+            git_old.as_ref(),
         );
-        files.extend(symlink_files(session, target_manifest, &links));
+        files.extend(symlink_files(
+            session,
+            target_manifest,
+            &links,
+            git_old.as_ref(),
+        ));
         let stats = DiffStats::of(&files);
         let latest_rec = session.revs.get(&latest);
         let working_tree_dirty = latest_rec.is_some_and(|r| r.tree_hash != live.tree_hash);
@@ -1163,6 +1204,7 @@ impl ReviewStore {
             tree_sha256,
             frozen,
             tree_tampered,
+            base_unverified,
             working_tree_dirty,
             changed_since_proposed,
             scope: q.scope,
@@ -1942,12 +1984,27 @@ fn exported_links<'a>(
 
 /// The symlinks the fingerprint and export carry, shown as files whose content is the
 /// link target (as git stores them), mode `120000` (#782).
-fn symlink_files(session: &Session, manifest: &Manifest, links: &[ExportLink]) -> Vec<DiffFile> {
+fn symlink_files(
+    session: &Session,
+    manifest: &Manifest,
+    links: &[ExportLink],
+    git_old: Option<&HashMap<String, BaseFile>>,
+) -> Vec<DiffFile> {
     exported_links(session, manifest, links)
-        .filter_map(|link| {
-            let mut f = diff_engine::diff_file(&link.rel, None, Some(link.target.as_bytes()))?;
+        .map(|link| {
+            let old = git_old.and_then(|g| g.get(&link.rel).cloned().flatten());
+            let new = link.target.as_bytes();
+            let mut f = match &old {
+                Some((mode, bytes)) if mode == "120000" && bytes.as_slice() == new => {
+                    diff_engine::unchanged(&link.rel, diff_engine::FileChangeKind::Modified)
+                }
+                Some((_, bytes)) => diff_engine::diff_file(&link.rel, Some(bytes), Some(new))
+                    .unwrap_or_else(|| diff_engine::mode_change(&link.rel, "120000")),
+                None => diff_engine::diff_file(&link.rel, None, Some(new))
+                    .unwrap_or_else(|| diff_engine::mode_change(&link.rel, "120000")),
+            };
             f.mode = Some("120000".to_string());
-            Some(f)
+            f
         })
         .collect()
 }
@@ -2132,6 +2189,9 @@ fn read_tree_file(session: &Session, t: TreeRef, rel: &str) -> Option<Vec<u8>> {
 
 /// `target_bytes`, when given, is the one copy of the target's bytes the caller also
 /// fingerprints; the target is then not read again.
+///
+/// `git_old`, when given, is the old side: the base commit's files read from git and
+/// verified (#782), used instead of the review store's baseline copy.
 fn diff_trees(
     session: &Session,
     live: Option<&Manifest>,
@@ -2139,15 +2199,25 @@ fn diff_trees(
     target: TreeRef,
     target_manifest: &Manifest,
     target_bytes: Option<&BTreeMap<String, Vec<u8>>>,
+    git_old: Option<&HashMap<String, BaseFile>>,
 ) -> Vec<DiffFile> {
     let empty = Manifest::new();
     let base_manifest = manifest_of(session, base, live.unwrap_or(&empty));
     let mut files = Vec::new();
     for path in changed_paths(base_manifest, target_manifest) {
-        let old = base_manifest
-            .contains_key(&path)
-            .then(|| read_tree_file(session, base, &path))
-            .flatten();
+        let (old, base_mode) = match git_old {
+            Some(git) => match git.get(&path).cloned().flatten() {
+                Some((mode, bytes)) => (Some(bytes), Some(mode)),
+                None => (None, None),
+            },
+            None => (
+                base_manifest
+                    .contains_key(&path)
+                    .then(|| read_tree_file(session, base, &path))
+                    .flatten(),
+                base_manifest.get(&path).map(|b| git_mode(b).to_string()),
+            ),
+        };
         let new = match target_bytes {
             Some(bytes) => bytes.get(&path).cloned(),
             None => target_manifest
@@ -2155,26 +2225,35 @@ fn diff_trees(
                 .then(|| read_tree_file(session, target, &path))
                 .flatten(),
         };
-        let base_entry = base_manifest.get(&path);
-        let target_entry = target_manifest.get(&path);
+        let target_mode = target_manifest.get(&path).map(git_mode);
         // The mode the change set gives the path, when it is not a plain file's or it
         // changed: the fingerprint covers it, so the diff shows it (#782).
-        let mode = target_entry
-            .map(git_mode)
-            .filter(|m| *m != "100644" || base_entry.is_some_and(|b| git_mode(b) != *m));
-        match diff_engine::diff_file(&path, old.as_deref(), new.as_deref()) {
-            Some(mut f) => {
-                f.mode = mode.map(str::to_string);
-                files.push(f);
-            }
-            None => {
-                if let (Some(b), Some(t)) = (base_entry, target_entry) {
-                    if b.exec != t.exec {
-                        files.push(diff_engine::mode_change(&path, git_mode(t)));
-                    }
-                }
+        let mode =
+            target_mode.filter(|m| *m != "100644" || base_mode.as_deref().is_some_and(|b| b != *m));
+        let kind = match (&old, &new) {
+            (None, Some(_)) => diff_engine::FileChangeKind::Added,
+            (Some(_), None) | (None, None) => diff_engine::FileChangeKind::Deleted,
+            _ => diff_engine::FileChangeKind::Modified,
+        };
+        let mut f = match diff_engine::diff_file(&path, old.as_deref(), new.as_deref()) {
+            Some(f) => f,
+            None => match (base_mode.as_deref(), target_mode) {
+                (Some(b), Some(t)) if b != t => diff_engine::mode_change(&path, t),
+                // Every path the change set carries is listed, even with no visible change.
+                _ => diff_engine::unchanged(&path, kind),
+            },
+        };
+        if f.mode.is_none() {
+            f.mode = mode.map(str::to_string);
+        }
+        // A file not shown line by line shows its size and SHA-256 instead.
+        if f.is_binary || f.too_large {
+            if let Some(bytes) = new.as_deref().or(old.as_deref()) {
+                f.size = Some(bytes.len() as u64);
+                f.sha256 = Some(sha256_hex(bytes));
             }
         }
+        files.push(f);
     }
     files
 }
@@ -3167,6 +3246,7 @@ fn empty_view(ir: &IrGraph, snapshots: Vec<SnapshotMeta>, scope: DiffScope) -> P
         tree_sha256: String::new(),
         frozen: false,
         tree_tampered: false,
+        base_unverified: false,
         working_tree_dirty: false,
         changed_since_proposed: Vec::new(),
         scope,
@@ -4678,17 +4758,35 @@ mod tests {
             fs::write(&path, state.to_string()).unwrap();
         }
 
+        /// Makes the project a git repository with everything committed: the base commit
+        /// the review diff's old side is read from (#782). Returns its id.
+        fn commit_all(&self) -> String {
+            if !self.root.join(".git").exists() {
+                git(&self.root, None, &["init", "-q"]).unwrap();
+            }
+            git(&self.root, None, &["add", "-A"]).unwrap();
+            git(
+                &self.root,
+                None,
+                &["commit", "-q", "--allow-empty", "-m", "base"],
+            )
+            .unwrap();
+            self.head()
+        }
+
+        fn head(&self) -> String {
+            git(&self.root, None, &["rev-parse", "HEAD"]).unwrap()
+        }
+
         /// A fresh store loading the session from disk, as after a restart or re-open.
         fn reload(&self) -> ReviewStore {
             let mut store = self.signed_store();
             store
-                .register_session("p1", &self.root, Some(BASE_SHA), &IrGraph::new())
+                .register_session("p1", &self.root, Some(&self.head()), &IrGraph::new())
                 .unwrap();
             store
         }
     }
-
-    const BASE_SHA: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
 
     /// The app's signed approve (or force-approve) request, as surface.rs stores it.
     fn signed(
@@ -4748,7 +4846,7 @@ mod tests {
         env.write("src/gone.c", "int gone;\n");
         let mut store = env.signed_store();
         store
-            .register_session("p1", &env.root, Some(BASE_SHA), &IrGraph::new())
+            .register_session("p1", &env.root, Some(&env.commit_all()), &IrGraph::new())
             .unwrap();
         env.write("src/a.c", &c_source("<"));
         fs::remove_file(env.root.join("src/gone.c")).unwrap();
@@ -4890,7 +4988,7 @@ mod tests {
         let ir = IrGraph::new();
         let mut store = env.signed_store();
         store
-            .register_session("p1", &env.root, Some(BASE_SHA), &ir)
+            .register_session("p1", &env.root, Some(&env.commit_all()), &ir)
             .unwrap();
         env.write("src/a.c", &c_source("<"));
         let tree = shown(&mut store, 0);
@@ -5146,7 +5244,7 @@ mod tests {
         let ir = IrGraph::new();
         let mut store = env.signed_store();
         store
-            .register_session("p1", &env.root, Some(BASE_SHA), &ir)
+            .register_session("p1", &env.root, Some(&env.commit_all()), &ir)
             .unwrap();
         env.write("src/a.c", &c_source("<"));
         std::os::unix::fs::symlink("a.c", env.root.join("src/ln.c")).unwrap();
@@ -5193,6 +5291,176 @@ mod tests {
             exported,
             ["run.sh 100755", "src/a.c 100644", "src/ln.c 120000"]
         );
+    }
+
+    fn exported_paths(export: &Value) -> Vec<String> {
+        let files = export["files"].as_array().unwrap().iter();
+        let deleted = export["deleted"].as_array().unwrap().iter();
+        files
+            .map(|f| f["path"].as_str().unwrap().to_string())
+            .chain(deleted.map(|d| d.as_str().unwrap().to_string()))
+            .collect()
+    }
+
+    /// BLOCKING (#782 round 4): the review store's baseline copy is agent-writable. The
+    /// agent makes the real change (a.c `<` -> `<=`, check.c deleted) plus a decoy, and
+    /// rewrites the baseline copies to match. The diff's old side is the base commit's
+    /// tree read from git, so the real change and the deletion are on screen, and every
+    /// path Commit exports is listed.
+    #[test]
+    fn a_rewritten_baseline_copy_does_not_hide_a_change() {
+        for rev0 in [false, true] {
+            let env = Env::new(&format!("review-782-basecopy-{rev0}"));
+            env.write("src/a.c", &c_source("<"));
+            env.write("src/b.c", "int b;\n");
+            env.write("src/check.c", "int bounds_check(void) { return 1; }\n");
+            let ir = IrGraph::new();
+            let mut store = env.signed_store();
+            store
+                .register_session("p1", &env.root, Some(&env.commit_all()), &ir)
+                .unwrap();
+            let copy = env.review.join("projects/p1/baseline");
+            assert!(copy.join("src/a.c").is_file());
+            env.write("src/a.c", &c_source("<="));
+            fs::remove_file(env.root.join("src/check.c")).unwrap();
+            env.write("src/b.c", "int b; /* tidy */\n");
+            if rev0 {
+                // Shown as a comment edit instead: the copy holds the evil bytes minus it.
+                let decoy = c_source("<=").replace("int total = 0;", "int total = 0; /* x */");
+                fs::write(copy.join("src/a.c"), decoy).unwrap();
+            } else {
+                fs::write(copy.join("src/a.c"), c_source("<=")).unwrap();
+                fs::remove_file(copy.join("src/check.c")).unwrap();
+            }
+            store.mark_dirty();
+            let rev = if rev0 {
+                0
+            } else {
+                store.propose(&ir, &[], &args("tidy b")).unwrap();
+                1
+            };
+            let view = store.view(&ir, Vec::new(), ViewQuery::default()).unwrap();
+            assert!(!view.base_unverified && !view.tree_tampered, "rev0={rev0}");
+            assert_eq!(view.tree_sha256.len(), 64);
+            let a = view
+                .files
+                .iter()
+                .find(|f| f.path == "src/a.c")
+                .expect("a.c on screen");
+            let a_text = serde_json::to_string(&a.hunks).unwrap();
+            assert!(
+                a_text.contains("i < n") && a_text.contains("i <= n"),
+                "{a_text}"
+            );
+            assert!(
+                !a_text.contains("/* x */"),
+                "the old side is the base commit's"
+            );
+            if !rev0 {
+                let check = view.files.iter().find(|f| f.path == "src/check.c");
+                assert_eq!(
+                    check.map(|f| f.change_kind),
+                    Some(diff_engine::FileChangeKind::Deleted)
+                );
+            }
+            let target = if rev0 {
+                FORCE_APPROVE_TARGET
+            } else {
+                APPROVE_TARGET
+            };
+            let approval = signed(&test_keys::human(), target, "p1", rev, &view.tree_sha256);
+            if rev0 {
+                store
+                    .force_approve(&ir, Some(0), None, Some(&approval))
+                    .unwrap();
+            } else {
+                store.approve(1, None, Some(&approval)).unwrap();
+            }
+            let export = commit_check(&mut store, 1).unwrap();
+            let on_screen: Vec<_> = view.files.iter().map(|f| f.path.clone()).collect();
+            let hidden: Vec<_> = exported_paths(&export)
+                .into_iter()
+                .filter(|p| !on_screen.contains(p))
+                .collect();
+            assert!(hidden.is_empty(), "exported but not on screen: {hidden:?}");
+        }
+    }
+
+    /// The old side is read from git objects checked against their ids: a rewritten
+    /// object (or no base commit in the repository) is refused, and nothing is offered
+    /// for signing.
+    #[test]
+    fn a_base_that_cannot_be_verified_offers_nothing_to_sign() {
+        let env = Env::new("review-782-base-object");
+        env.write("src/a.c", &c_source("<"));
+        let head = env.commit_all();
+        let ir = IrGraph::new();
+        let mut store = env.signed_store();
+        store
+            .register_session("p1", &env.root, Some(&head), &ir)
+            .unwrap();
+        env.write("src/a.c", &c_source("<="));
+        let view = |store: &mut ReviewStore| {
+            store.mark_dirty();
+            store.view(&ir, Vec::new(), ViewQuery::default()).unwrap()
+        };
+        assert!(!view(&mut store).base_unverified);
+
+        // The agent rewrites the base blob of a.c in .git to other bytes, same object id.
+        let blob = git(&env.root, None, &["rev-parse", &format!("{head}:src/a.c")]).unwrap();
+        let other_path = env.root.join("other.c");
+        fs::write(&other_path, c_source("<=")).unwrap();
+        let other = git(&env.root, None, &["hash-object", "-w", "other.c"]).unwrap();
+        fs::remove_file(&other_path).unwrap();
+        let obj = |id: &str| env.root.join(".git/objects").join(&id[..2]).join(&id[2..]);
+        let target = obj(&blob);
+        let mut perms = fs::metadata(&target).unwrap().permissions();
+        #[allow(clippy::permissions_set_readonly_false)]
+        perms.set_readonly(false);
+        fs::set_permissions(&target, perms).unwrap();
+        fs::write(&target, fs::read(obj(&other)).unwrap()).unwrap();
+        let v = view(&mut store);
+        assert!(v.base_unverified, "a rewritten base object is not trusted");
+        assert_eq!(v.tree_sha256, "");
+
+        // No repository to read the base commit from (the session still names one).
+        fs::rename(env.root.join(".git"), env.root.join("git-gone")).unwrap();
+        let v = view(&mut store);
+        assert!(v.base_unverified && v.tree_sha256.is_empty());
+    }
+
+    /// A file not shown line by line (binary, or over the line budget) shows its size and
+    /// SHA-256; a one-line change in a large file is shown line by line.
+    #[test]
+    fn large_and_binary_files_show_what_they_hold() {
+        let env = Env::new("review-782-large");
+        let big: String = (0..30_000)
+            .map(|i| format!("int v{i} = {i}; /* pad */\n"))
+            .collect();
+        env.write("src/big.c", &big);
+        fs::write(env.root.join("img.bin"), [0u8, 1, 2, 3]).unwrap();
+        let ir = IrGraph::new();
+        let mut store = env.signed_store();
+        store
+            .register_session("p1", &env.root, Some(&env.commit_all()), &ir)
+            .unwrap();
+        assert!(big.len() > diff_engine::MAX_FILE_BYTES);
+        env.write(
+            "src/big.c",
+            &big.replace("int v777 = 777;", "int v777 = 778;"),
+        );
+        fs::write(env.root.join("img.bin"), [0u8, 9, 9]).unwrap();
+        store.mark_dirty();
+        let view = store.view(&ir, Vec::new(), ViewQuery::default()).unwrap();
+        let big_f = view.files.iter().find(|f| f.path == "src/big.c").unwrap();
+        assert!(!big_f.too_large, "a one-line change is shown");
+        assert!(serde_json::to_string(&big_f.hunks)
+            .unwrap()
+            .contains("v777 = 778"));
+        let bin = view.files.iter().find(|f| f.path == "img.bin").unwrap();
+        assert!(bin.is_binary);
+        assert_eq!(bin.size, Some(3));
+        assert_eq!(bin.sha256.as_deref(), Some(sha256_hex(&[0, 9, 9]).as_str()));
     }
 
     #[test]

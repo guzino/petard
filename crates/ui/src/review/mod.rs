@@ -242,6 +242,9 @@ pub struct ReviewViewState {
     pub focused_evidence: Option<(u32, String)>,
     /// Scroll the focused chip into view on the next frame.
     pub scroll_to_evidence: bool,
+    /// The fingerprint of the change set whose files not shown in full the person has
+    /// acknowledged (the first Approve click); the next click signs it (#782).
+    pub partial_ack: Option<String>,
     /// The dock's Context tab (#266).
     pub context: crate::context_tab::ContextTabState,
     /// The dock's Terminal tab (#293).
@@ -301,6 +304,7 @@ impl Default for ReviewViewState {
             measured_upper_bottom_h: 96.0,
             focused_evidence: None,
             scroll_to_evidence: false,
+            partial_ack: None,
             context: Default::default(),
             terminal: Default::default(),
         }

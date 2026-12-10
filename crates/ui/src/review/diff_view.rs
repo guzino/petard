@@ -710,11 +710,16 @@ fn paint_file_banner(ui: &mut Ui, t: &Tokens, rect: Rect, file: &DiffFileDto) {
         }
     }
 
+    // A file not shown line by line names its size and SHA-256, so a swap shows (#782).
+    let held = match (file.size, file.sha256.as_deref()) {
+        (Some(size), Some(sha)) => format!("  ·  {size} bytes  ·  sha256 {sha}"),
+        _ => String::new(),
+    };
     let badge = if file.is_binary {
-        "Binary file - diff omitted".to_string()
+        format!("Binary file - diff omitted{held}")
     } else if file.too_large {
         format!(
-            "Large diff omitted (+{} -{})",
+            "Large diff omitted (+{} -{}){held}",
             file.additions, file.deletions
         )
     } else {

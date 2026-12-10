@@ -13,6 +13,7 @@ mod diff_engine;
 mod disasm;
 mod eval;
 mod events;
+mod git_base;
 mod host_routes;
 #[cfg(test)]
 mod human_routes_tests;

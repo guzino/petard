@@ -514,7 +514,7 @@ fn draw_force_button(
     busy: bool,
 ) {
     let can_force = force_approve_button_enabled(view, state.stale_approve_error.is_some(), busy)
-        && !view.tree_tampered;
+        && !no_signing(view);
     // Only the whole change set to be signed may be on screen when it is signed (#782): a
     // stale revision N shows the live diff, and a delta hides part of it. The first click
     // shows it; only a click on that screen signs.
@@ -531,18 +531,30 @@ fn draw_force_button(
         resp.on_hover_text(SHOW_BEFORE_SIGNING_TIP);
         return;
     }
-    let force_resp = shell::themed_secondary_button(ui, t, "Force approve", can_force);
+    let partial = not_shown_in_full(view);
+    let label = match (partial.len(), partial_ack_pending(view, state)) {
+        (0, _) => "Force approve".to_string(),
+        (n, true) => format!("Force approve: {n} file(s) not shown in full"),
+        (n, false) => format!("I force approve {n} file(s) not shown in full"),
+    };
+    let force_resp = shell::themed_secondary_button(ui, t, &label, can_force);
     if force_resp.clicked() {
-        actions.push(ReviewAction::ForceApprove {
-            revision: view.revision,
-            shown: crate::review::feed::ShownTree::of(view),
-        });
+        if partial_ack_pending(view, state) {
+            state.partial_ack = Some(view.tree_sha256.clone());
+        } else {
+            actions.push(ReviewAction::ForceApprove {
+                revision: view.revision,
+                shown: crate::review::feed::ShownTree::of(view),
+            });
+        }
     }
-    if !can_force {
+    if can_force && !partial.is_empty() {
+        force_resp.on_hover_text(partial_files_tip(&partial));
+    } else if !can_force {
         force_resp.on_hover_text(if busy {
             "Action in flight"
-        } else if view.tree_tampered {
-            TAMPERED_TIP
+        } else if no_signing(view) {
+            no_signing_tip(view)
         } else if view.revision == 0 {
             "Nothing changed since the review baseline"
         } else {
@@ -573,7 +585,7 @@ fn draw_approve_button(
         view.working_tree_dirty,
         state.stale_approve_error.is_some(),
         busy,
-    ) && !view.tree_tampered;
+    ) && !no_signing(view);
     if let Some(query) = can_approve.then(|| signing_screen(view)).flatten() {
         let label = format!("{}  Show full change set to approve", icons::APPROVE);
         let resp = shell::themed_primary_button(ui, t, &label, true);
@@ -583,24 +595,38 @@ fn draw_approve_button(
         resp.on_hover_text(SHOW_BEFORE_SIGNING_TIP);
         return;
     }
-    let label = if view.revision > 0 {
-        format!("{}  Approve rev {}", icons::APPROVE, view.revision)
-    } else {
-        format!("{}  Approve", icons::APPROVE)
+    // Files the screen does not show line by line need an explicit second click (#782).
+    let partial = not_shown_in_full(view);
+    let label = match (partial.len(), partial_ack_pending(view, state)) {
+        (0, _) if view.revision > 0 => {
+            format!("{}  Approve rev {}", icons::APPROVE, view.revision)
+        }
+        (0, _) => format!("{}  Approve", icons::APPROVE),
+        (n, true) => format!("{}  Approve: {n} file(s) not shown in full", icons::APPROVE),
+        (n, false) => format!(
+            "{}  I approve {n} file(s) not shown in full",
+            icons::APPROVE
+        ),
     };
     let resp = shell::themed_primary_button(ui, t, &label, can_approve);
     if resp.clicked() {
-        actions.push(ReviewAction::Approve {
-            revision: view.revision,
-            note: None,
-            shown: crate::review::feed::ShownTree::of(view),
-        });
+        if partial_ack_pending(view, state) {
+            state.partial_ack = Some(view.tree_sha256.clone());
+        } else {
+            actions.push(ReviewAction::Approve {
+                revision: view.revision,
+                note: None,
+                shown: crate::review::feed::ShownTree::of(view),
+            });
+        }
     }
-    if can_approve && unsigned {
+    if can_approve && !partial.is_empty() {
+        resp.on_hover_text(partial_files_tip(&partial));
+    } else if can_approve && unsigned {
         resp.on_hover_text(UNSIGNED_APPROVAL_TIP);
     } else if !can_approve {
-        let tip = if view.tree_tampered {
-            TAMPERED_TIP
+        let tip = if no_signing(view) {
+            no_signing_tip(view)
         } else if view.working_tree_dirty || state.stale_approve_error.is_some() {
             "Working tree changed since proposed revision - review delta first"
         } else if view.status != ProjectionStatus::Proposed {
@@ -641,6 +667,53 @@ pub fn approve_button_enabled(
 pub const SHOW_BEFORE_SIGNING_TIP: &str = "An approval signs the whole change set. The \
 screen shows part of it (a delta) or the working tree instead of the frozen revision, so the \
 whole change set is shown first: review it, then approve.";
+
+pub const BASE_UNVERIFIED_TIP: &str = "The base commit's files could not be read from git \
+and verified, so this diff cannot be shown as the change Commit would make: it cannot be \
+approved.";
+
+/// Nothing on this screen may be signed: its files or its base do not verify (#782).
+pub fn no_signing(view: &ProjectionViewDto) -> bool {
+    view.tree_tampered || view.base_unverified
+}
+
+fn no_signing_tip(view: &ProjectionViewDto) -> &'static str {
+    if view.tree_tampered {
+        TAMPERED_TIP
+    } else {
+        BASE_UNVERIFIED_TIP
+    }
+}
+
+/// Files of the change set the screen does not show line by line: binary, or over the
+/// changed-line budget (#782).
+pub fn not_shown_in_full(view: &ProjectionViewDto) -> Vec<&crate::review::feed::DiffFileDto> {
+    view.files
+        .iter()
+        .filter(|f| f.is_binary || f.too_large)
+        .collect()
+}
+
+/// The first Approve click on a change set with files not shown in full acknowledges
+/// them; only the next click (on the same change set) signs.
+pub fn partial_ack_pending(view: &ProjectionViewDto, state: &ReviewViewState) -> bool {
+    !not_shown_in_full(view).is_empty()
+        && state.partial_ack.as_deref() != Some(view.tree_sha256.as_str())
+}
+
+fn partial_files_tip(files: &[&crate::review::feed::DiffFileDto]) -> String {
+    let mut tip = String::from(
+        "Not shown line by line; approving signs them as they are (check size and SHA-256):",
+    );
+    for f in files {
+        let what = match (f.size, f.sha256.as_deref()) {
+            (Some(size), Some(sha)) => format!("{size} bytes, sha256 {sha}"),
+            _ => "deleted".to_string(),
+        };
+        tip.push_str(&format!("\n{}: {what}", f.path));
+    }
+    tip
+}
 
 pub const TAMPERED_TIP: &str = "This revision's frozen files no longer match the fingerprint \
 recorded when it was proposed: they changed afterwards, so it cannot be approved.";
@@ -1724,10 +1797,8 @@ mod tests {
         }
     }
 
-    /// #782: the click carries the view the pane rendered (what gets signed), not whatever
-    /// the poller has put in the feed since. A delta screen first shows the whole set.
-    #[test]
-    fn approve_click_signs_the_view_it_rendered() {
+    /// Renders the steer row for `view` and clicks its primary (Approve) button once.
+    fn click_primary(view: &ProjectionViewDto, state: &mut ReviewViewState) -> Vec<ReviewAction> {
         fn accent_rects(shapes: &[egui::epaint::Shape], out: &mut Vec<Rect>) {
             for shape in shapes {
                 match shape {
@@ -1739,48 +1810,101 @@ mod tests {
         }
         let t = Tokens::default();
         let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(900.0, 600.0));
-        let click = |view: &ProjectionViewDto| {
-            let ctx = egui::Context::default();
-            crate::theme::apply(&ctx, &t);
-            let mut state = ReviewViewState::default();
-            let mut actions = Vec::new();
-            let mut run = |events: Vec<egui::Event>, actions: &mut Vec<ReviewAction>| {
-                let out = ctx.run(
-                    egui::RawInput {
-                        screen_rect: Some(screen),
-                        events,
-                        ..Default::default()
-                    },
-                    |ctx| {
-                        egui::CentralPanel::default().show(ctx, |ui| {
-                            draw_steer_action_row(ui, &t, view, &mut state, actions);
-                        });
-                    },
-                );
-                let shapes: Vec<_> = out.shapes.into_iter().map(|c| c.shape).collect();
-                let mut rects = Vec::new();
-                accent_rects(&shapes, &mut rects);
-                rects
-            };
-            let rects = run(Vec::new(), &mut actions);
-            assert_eq!(rects.len(), 1, "one primary button");
-            let pos = rects[0].center();
-            let ev = |pressed| egui::Event::PointerButton {
-                pos,
-                button: egui::PointerButton::Primary,
-                pressed,
-                modifiers: egui::Modifiers::NONE,
-            };
-            run(vec![egui::Event::PointerMoved(pos), ev(true)], &mut actions);
-            run(vec![ev(false)], &mut actions);
-            actions
+        let ctx = egui::Context::default();
+        crate::theme::apply(&ctx, &t);
+        let mut actions = Vec::new();
+        let mut run = |events: Vec<egui::Event>, actions: &mut Vec<ReviewAction>| {
+            let out = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    events,
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        draw_steer_action_row(ui, &t, view, state, actions);
+                    });
+                },
+            );
+            let shapes: Vec<_> = out.shapes.into_iter().map(|c| c.shape).collect();
+            let mut rects = Vec::new();
+            accent_rects(&shapes, &mut rects);
+            rects
         };
+        let rects = run(Vec::new(), &mut actions);
+        assert_eq!(rects.len(), 1, "one primary button");
+        let pos = rects[0].center();
+        let ev = |pressed| egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        run(vec![egui::Event::PointerMoved(pos), ev(true)], &mut actions);
+        run(vec![ev(false)], &mut actions);
+        actions
+    }
 
-        let mut rendered = view_at(2, ProjectionStatus::Proposed);
-        rendered.project_id = "p1".into();
-        rendered.frozen = true;
-        rendered.tree_sha256 = "c".repeat(64);
-        rendered.history = vec![brief(2, ProjectionStatus::Proposed)];
+    fn signable_view() -> ProjectionViewDto {
+        let mut view = view_at(2, ProjectionStatus::Proposed);
+        view.project_id = "p1".into();
+        view.frozen = true;
+        view.tree_sha256 = "c".repeat(64);
+        view.history = vec![brief(2, ProjectionStatus::Proposed)];
+        view
+    }
+
+    /// #782: a change set with files not shown line by line (binary, over the budget) is
+    /// signed only after an explicit acknowledgement naming them; a view whose base does
+    /// not verify signs nothing.
+    #[test]
+    fn files_not_shown_in_full_need_an_explicit_second_click() {
+        let mut view = signable_view();
+        view.files = vec![crate::review::feed::DiffFileDto {
+            path: "img.bin".into(),
+            is_binary: true,
+            size: Some(3),
+            sha256: Some("d".repeat(64)),
+            ..Default::default()
+        }];
+        let mut state = ReviewViewState::default();
+        assert!(
+            click_primary(&view, &mut state).is_empty(),
+            "first click only acknowledges"
+        );
+        assert_eq!(
+            state.partial_ack.as_deref(),
+            Some(view.tree_sha256.as_str())
+        );
+        let tip = partial_files_tip(&not_shown_in_full(&view));
+        assert!(tip.contains("img.bin: 3 bytes, sha256 dddd"), "{tip}");
+        let actions = click_primary(&view, &mut state);
+        assert!(matches!(
+            actions.as_slice(),
+            [ReviewAction::Approve { revision: 2, .. }]
+        ));
+
+        // Another change set (new fingerprint) needs its own acknowledgement.
+        view.tree_sha256 = "e".repeat(64);
+        assert!(click_primary(&view, &mut state).is_empty());
+
+        // A base that does not verify: Approve is disabled, nothing is signed.
+        let mut unverified = signable_view();
+        unverified.base_unverified = true;
+        assert!(no_signing(&unverified));
+        assert_eq!(
+            crate::review::feed::ShownTree::of(&unverified).approve_body(2, None),
+            None
+        );
+    }
+
+    /// #782: the click carries the view the pane rendered (what gets signed), not whatever
+    /// the poller has put in the feed since. A delta screen first shows the whole set.
+    #[test]
+    fn approve_click_signs_the_view_it_rendered() {
+        let click = |view: &ProjectionViewDto| click_primary(view, &mut ReviewViewState::default());
+
+        let rendered = signable_view();
         // The poller replaced the feed's view after this frame rendered: irrelevant now.
         let feed = Arc::new(Mutex::new(ReviewFeedState::default()));
         let mut newer = rendered.clone();

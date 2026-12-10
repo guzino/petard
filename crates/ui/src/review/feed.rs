@@ -224,6 +224,11 @@ pub struct DiffFileDto {
     /// set gives the path a mode other than a plain file's, or changes it (#782).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mode: Option<String>,
+    /// Size and SHA-256 of a file not shown line by line (binary or over the line budget).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub size: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sha256: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -357,6 +362,10 @@ pub struct ProjectionViewDto {
     /// proposed: nothing about it is signed.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub tree_tampered: bool,
+    /// The old side could not be read from the base commit's verified git objects:
+    /// nothing is signed.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub base_unverified: bool,
     #[serde(default)]
     pub working_tree_dirty: bool,
     #[serde(default)]
@@ -726,7 +735,7 @@ impl ShownTree {
             tree_sha256: view.tree_sha256.clone(),
             frozen: view.frozen,
             whole: view.scope == DiffScope::Cumulative,
-            tampered: view.tree_tampered,
+            tampered: view.tree_tampered || view.base_unverified,
         }
     }
 
