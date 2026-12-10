@@ -109,6 +109,11 @@ impl DebugSession {
     }
 
     /// Writes memory and records a single `op_id`-keyed IR `Patch` node with before/after digests.
+    ///
+    /// Every agent write to target memory must go through this or `write_memory_as`: they
+    /// enforce the exit-stop refusal and the `no_agent_write` memory guards (#503), keep
+    /// planted breakpoints armed, and record the write (memory view, IR `Patch` node). A
+    /// new tool that writes target memory calls `write_memory_as` with its own name.
     pub fn write_memory_for_op(
         &mut self,
         addr: u64,
@@ -119,8 +124,9 @@ impl DebugSession {
         self.write_memory_as("write_memory", addr, data_hex, op_id, before_bytes)
     }
 
-    /// `write_memory_for_op` for another tool's memory write (`asan_poison`): refusals and
-    /// the IR `Patch` node name `tool`.
+    /// `write_memory_for_op` for another tool's memory write (`asan_poison`): refusals (the
+    /// exit stop's and a memory guard's) and the IR `Patch` node name `tool`. Every agent
+    /// write path must go through here (`write_memory_for_op`).
     pub fn write_memory_as(
         &mut self,
         tool: &str,
@@ -137,7 +143,7 @@ impl DebugSession {
             bail!("data length must be 1..=1048576");
         }
         // Memory guards (#503): refused before a byte is written.
-        self.refuse_guarded_write(pid.as_raw(), addr, data.len(), "write_memory")?;
+        self.refuse_guarded_write(pid.as_raw(), addr, data.len(), tool)?;
         write_proc_mem(via, addr, &data).map_err(|e| self.escalate_gone(e))?;
         let rearmed = self.keep_breakpoints_armed(via, addr, &data)?;
         self.memory.wrote(pid.as_raw(), None);

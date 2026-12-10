@@ -629,6 +629,98 @@ async fn asan_shadow_names_freed_and_redzone_bytes_and_poison_traps_next_access(
     tool(&state, "reset", json!({})).await;
 }
 
+/// #850 item 6: a `no_agent_write` guard over ASan shadow bytes refuses `asan_poison`
+/// there (nothing written), and the refusal names `asan_poison`, not `write_memory`;
+/// poisoning a granule whose shadow byte is outside the guard goes through.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn asan_poison_is_refused_by_a_guard_over_the_shadow_and_names_itself() {
+    let _serial = crate::tracer::TEST_SERIAL.lock().await;
+    let Some(state) = asan_session("debug-asan-guard").await else {
+        return;
+    };
+    let clear = json!({ "ASAN_OPTIONS": "", "LSAN_OPTIONS": "" });
+    let launched = tool(
+        &state,
+        "launch",
+        json!({ "binary": "uaf", "args": ["shadow"], "env": clear }),
+    )
+    .await;
+    let pid = launched["pid"].as_i64().unwrap();
+    let at = format!("uaf.c:{}", fixture_line("/* SHADOW */"));
+    tool(&state, "set_breakpoint", json!({ "addr": at })).await;
+    let stop = cont(&state).await;
+    assert_eq!(stop["stop_reason"]["kind"], "breakpoint", "{stop}");
+    let s = printed_named(&state, "s").await;
+    // The shadow byte of s->b's granule (x86-64 default offset, as the poison result
+    // reports it in the test above).
+    let shadow = ((s + 8) >> 3) + 0x7fff_8000;
+    let fence = tool(
+        &state,
+        "apply_constraint",
+        json!({
+            "key": "shadow-fence",
+            "text": "Leave s->b's shadow alone",
+            "memory": {
+                "target_id": format!("pid:{pid}"),
+                "addr": shadow,
+                "len": 1,
+                "rule": "no_agent_write",
+            },
+        }),
+    )
+    .await;
+    assert!(fence["node_id"].is_string(), "{fence}");
+
+    let err = call_tool(
+        "asan_poison",
+        json!({ "addr": format!("0x{:x}", s + 8), "len": 8 }),
+        &state,
+    )
+    .await
+    .expect_err("asan_poison into a guarded shadow byte must be refused");
+    let guarded = err
+        .downcast_ref::<crate::debug::GuardedWrite>()
+        .unwrap_or_else(|| panic!("not a guarded refusal: {err:#}"));
+    assert!(
+        guarded.message.starts_with("guarded: asan_poison of "),
+        "{}",
+        guarded.message
+    );
+    assert_eq!(guarded.data["tool"], "asan_poison", "{}", guarded.data);
+    assert_eq!(guarded.data["key"], "shadow-fence", "{}", guarded.data);
+    assert_eq!(
+        guarded.data["write"]["addr_hex"],
+        format!("0x{shadow:x}"),
+        "{}",
+        guarded.data
+    );
+    // Nothing was written: s->b is still addressable.
+    let shown = tool(&state, "asan_shadow", json!({ "addr": s, "len": 16 })).await;
+    assert_eq!(shown["addressable"], true, "{shown}");
+    // A direct write to the same byte is refused as write_memory's.
+    let err = call_tool(
+        "write_memory",
+        json!({ "addr": shadow, "data": "f7" }),
+        &state,
+    )
+    .await
+    .expect_err("write_memory into the guard");
+    let guarded = err
+        .downcast_ref::<crate::debug::GuardedWrite>()
+        .unwrap_or_else(|| panic!("not a guarded refusal: {err:#}"));
+    assert_eq!(guarded.data["tool"], "write_memory", "{}", guarded.data);
+    // s->a's granule has its own shadow byte, outside the guard.
+    let ok = tool(
+        &state,
+        "asan_poison",
+        json!({ "addr": format!("0x{s:x}"), "len": 8 }),
+    )
+    .await;
+    assert_eq!(ok["ok"], true, "{ok}");
+    assert_eq!(ok["shadow_after"], "f7", "{ok}");
+    tool(&state, "reset", json!({})).await;
+}
+
 /// #506: `memory_profile: "asan"` sets exactly #473's and #499's ASan options, the
 /// caller's keys winning, also with `sanitizer: "off"`, and refuses a non-ASan binary.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
