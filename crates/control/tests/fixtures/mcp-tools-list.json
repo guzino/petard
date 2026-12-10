@@ -16,6 +16,11 @@
             "description": "Randomize the stack, heap, mmap and PIE base. Default false: launched with ADDR_NO_RANDOMIZE, so addresses from an earlier run still apply",
             "type": "boolean"
           },
+          "audit_sandbox": {
+            "default": false,
+            "description": "Turn the sandbox audit on at the launch stop (#492; see sandbox_audit): record every syscall the container's seccomp profile denies the target from then on (calls made before the launch stop, such as the dynamic loader's before a sanitizer run to the entry point, are not seen). The result has sandbox_audit {enabled, profile_hash, seccomp_filters, ...}",
+            "type": "boolean"
+          },
           "binary": {
             "description": "Executable path inside the sandbox; relative to cwd when not absolute",
             "type": "string"
@@ -1181,6 +1186,33 @@
         "type": "object"
       },
       "name": "thread_census"
+    },
+    {
+      "description": "Audit the syscalls the container's seccomp profile (seccomp/ptrace.json, embedded at build time) denies the active target (#492). enabled: true resumes every thread with PTRACE_SYSCALL: at each syscall-entry stop the call is checked against the profile and, when denied, recorded with its name, nr, abi, args, tid, pc and pc_location, then the thread resumes at once (no stop, no agent round); the program still gets the profile's errno (EPERM; ENOSYS for clone3), which the exit stop confirms (confirmed). Allowed calls cost two stops each: slower for syscall-heavy targets. Each stop reports sandbox_denied_since_last_stop when calls were denied. enabled: false stops auditing and keeps the records; absent reads the state. The records are evidence only: nothing in MCP clears or writes them, and they reach the IR as the Trace node sandbox_denials:pid<pid>:<enabled_at_ms> with Petard's provenance (record_trace refuses that key prefix), linked from the process, so revisions freeze them. Returns {pid, enabled, total, source: container, profile, profile_hash (sha256 of the profile), seccomp_filters (the filters on the control process, inherited by the target; 0 or null: no container profile), note}. Only the container profile is checked; a per-target policy (#483) is not.",
+      "inputSchema": {
+        "properties": {
+          "enabled": {
+            "description": "true: audit from now on; false: stop auditing (the records stay). Absent: read the state",
+            "type": "boolean"
+          }
+        },
+        "type": "object"
+      },
+      "name": "sandbox_audit"
+    },
+    {
+      "description": "The syscalls the container's seccomp profile denied the active target while the sandbox audit was on (#492; sandbox_audit, launch {audit_sandbox}). Read-only. Returns {pid, enabled, enabled_at_ms, total, by_syscall: [{name, count, errno, errno_name, confirmed (exit stops that saw -errno), first_at_ms, first_pc_location, last_args}] most denied first, records: [{at_ms, name, nr, abi, args, tid, pc, pc_location, errno, errno_name}] (the latest 1024; records_dropped counts older ones), source: container, profile_hash}. since_ms keeps only the records at or after that time (ms since the Unix epoch) and adds since {total, by_syscall}. With the audit never on: total 0 and a note.",
+      "inputSchema": {
+        "properties": {
+          "since_ms": {
+            "description": "Only records at or after this time, in ms since the Unix epoch",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "type": "object"
+      },
+      "name": "sandbox_denials"
     },
     {
       "description": "Incremental IR change log since a prior version (needs_full if ring buffer missed).",

@@ -277,6 +277,8 @@ pub fn is_debugger_tool(name: &str) -> bool {
             | "lookup_symbol"
             | "addr_info"
             | "read_output"
+            | "sandbox_audit"
+            | "sandbox_denials"
     )
 }
 
@@ -503,7 +505,8 @@ pub fn tool_schemas() -> Value {
                     "memory_profile": { "description": "Allocator and environment profile, a name or an array of names to combine (#506). strict: glibc malloc fills freed memory with 0xa5, tcache off, heap checks (GLIBC_TUNABLES glibc.malloc.perturb=165, tcache_count=0, check=3; LD_PRELOAD libc_malloc_debug.so.0 when the image has it; MALLOC_PERTURB_=165). deterministic: LC_ALL=C and TZ=UTC, ASLR off (refused with aslr: true; the launch fails when ASLR cannot be turned off). Merged with env and the inherited environment: a value from either wins on conflicts, an empty one too (nothing is added to an empty GLIBC_TUNABLES or LD_PRELOAD), and a set MALLOC_PERTURB_ keeps the perturb tunable out. The result echoes profile {name, env_applied, aslr}, also kept on the IR process node. asan comes with #499", "oneOf": [ { "type": "string", "enum": ["default", "strict", "deterministic"] }, { "type": "array", "items": { "type": "string", "enum": ["default", "strict", "deterministic"] } } ], "default": "default" },
                     "stop_at_exit": { "type": "string", "enum": ["process", "threads", "never"], "default": "process", "description": "Stop at the process exit (kind=exiting, after atexit handlers ran; cannot be cancelled), also at each thread exit (threads: kind=thread_exiting), or never" },
                     "sanitizer": { "type": "string", "enum": ["auto", "off"], "default": "auto", "description": "auto: detect AddressSanitizer and stop at the bad access of its report (kind=sanitizer). off: no abort_on_error/halt_on_error defaults, no run to the entry point, no internal breakpoint (detect_leaks=0 is still set)" },
-                    "stdin": { "type": ["string", "object"], "description": "The target's stdin (#495). Absent or \"null\": /dev/null. {\"text\": string}: the text through a pipe, then end of file (a large text is flushed as the target reads; launch never waits). {\"file\": path}: a regular file of the project, relative to the project root, opened read-only (seekable): no absolute path, no .., no symlink on the way, no hard-linked file (nlink > 1 is refused); hashed as a stream up to 256 MiB, above that sha256 is null with a note. \"pipe\": a pipe that write_stdin feeds. \"pty\": a new pseudo-terminal of the sandbox (never a host terminal) as the target's controlling terminal and its stdin, stdout and stderr (isatty is true; its output, echo included, is read_output's stdout and stderr is merged into it; write_stdin \"\\u0003\" sends SIGINT through the line discipline). The result's stdin {mode, bytes, sha256 (text and file), file, tty, writes} is also on the IR process node; write_stdin appends {bytes, sha256, eof} to writes." }
+                    "stdin": { "type": ["string", "object"], "description": "The target's stdin (#495). Absent or \"null\": /dev/null. {\"text\": string}: the text through a pipe, then end of file (a large text is flushed as the target reads; launch never waits). {\"file\": path}: a regular file of the project, relative to the project root, opened read-only (seekable): no absolute path, no .., no symlink on the way, no hard-linked file (nlink > 1 is refused); hashed as a stream up to 256 MiB, above that sha256 is null with a note. \"pipe\": a pipe that write_stdin feeds. \"pty\": a new pseudo-terminal of the sandbox (never a host terminal) as the target's controlling terminal and its stdin, stdout and stderr (isatty is true; its output, echo included, is read_output's stdout and stderr is merged into it; write_stdin \"\\u0003\" sends SIGINT through the line discipline). The result's stdin {mode, bytes, sha256 (text and file), file, tty, writes} is also on the IR process node; write_stdin appends {bytes, sha256, eof} to writes." },
+                    "audit_sandbox": { "type": "boolean", "default": false, "description": "Turn the sandbox audit on at the launch stop (#492; see sandbox_audit): record every syscall the container's seccomp profile denies the target from then on (calls made before the launch stop, such as the dynamic loader's before a sanitizer run to the entry point, are not seen). The result has sandbox_audit {enabled, profile_hash, seccomp_filters, ...}" }
                 },
                 "required": ["binary"]
             }
@@ -1032,6 +1035,26 @@ pub fn tool_schemas() -> Value {
             }
         },
         {
+            "name": "sandbox_audit",
+            "description": "Audit the syscalls the container's seccomp profile (seccomp/ptrace.json, embedded at build time) denies the active target (#492). enabled: true resumes every thread with PTRACE_SYSCALL: at each syscall-entry stop the call is checked against the profile and, when denied, recorded with its name, nr, abi, args, tid, pc and pc_location, then the thread resumes at once (no stop, no agent round); the program still gets the profile's errno (EPERM; ENOSYS for clone3), which the exit stop confirms (confirmed). Allowed calls cost two stops each: slower for syscall-heavy targets. Each stop reports sandbox_denied_since_last_stop when calls were denied. enabled: false stops auditing and keeps the records; absent reads the state. The records are evidence only: nothing in MCP clears or writes them, and they reach the IR as the Trace node sandbox_denials:pid<pid>:<enabled_at_ms> with Petard's provenance (record_trace refuses that key prefix), linked from the process, so revisions freeze them. Returns {pid, enabled, total, source: container, profile, profile_hash (sha256 of the profile), seccomp_filters (the filters on the control process, inherited by the target; 0 or null: no container profile), note}. Only the container profile is checked; a per-target policy (#483) is not.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "enabled": { "type": "boolean", "description": "true: audit from now on; false: stop auditing (the records stay). Absent: read the state" }
+                }
+            }
+        },
+        {
+            "name": "sandbox_denials",
+            "description": "The syscalls the container's seccomp profile denied the active target while the sandbox audit was on (#492; sandbox_audit, launch {audit_sandbox}). Read-only. Returns {pid, enabled, enabled_at_ms, total, by_syscall: [{name, count, errno, errno_name, confirmed (exit stops that saw -errno), first_at_ms, first_pc_location, last_args}] most denied first, records: [{at_ms, name, nr, abi, args, tid, pc, pc_location, errno, errno_name}] (the latest 1024; records_dropped counts older ones), source: container, profile_hash}. since_ms keeps only the records at or after that time (ms since the Unix epoch) and adds since {total, by_syscall}. With the audit never on: total 0 and a note.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "since_ms": { "type": "integer", "minimum": 0, "description": "Only records at or after this time, in ms since the Unix epoch" }
+                }
+            }
+        },
+        {
             "name": "snapshot_ir_delta",
             "description": "Incremental IR change log since a prior version (needs_full if ring buffer missed).",
             "inputSchema": {
@@ -1484,7 +1507,12 @@ pub(crate) async fn call_tool_with_meta(
                 let stdin = crate::target_input::StdinSpec::parse(args.get("stdin"), |rel| {
                     review.open_project_file(rel)
                 })?;
-                app.session.launch_profiled(
+                let audit_sandbox = match args.get("audit_sandbox") {
+                    None | Some(Value::Null) => false,
+                    Some(Value::Bool(b)) => *b,
+                    Some(v) => anyhow::bail!("audit_sandbox must be a boolean, got {v}"),
+                };
+                let mut out = app.session.launch_profiled(
                     binary,
                     &arg_list,
                     &env_map,
@@ -1494,7 +1522,11 @@ pub(crate) async fn call_tool_with_meta(
                     profile,
                     sanitizer,
                     stdin,
-                )
+                )?;
+                if audit_sandbox {
+                    out["sandbox_audit"] = app.session.sandbox_audit(Some(true))?;
+                }
+                Ok(out)
             }
             "attach" => {
                 if args.get("memory_profile").is_some_and(|v| !v.is_null()) {
@@ -2147,6 +2179,23 @@ pub(crate) async fn call_tool_with_meta(
                     })? as usize,
                 };
                 app.session.thread_census(tids.as_deref(), frames)
+            }
+            "sandbox_audit" => {
+                let enabled = match args.get("enabled") {
+                    None | Some(Value::Null) => None,
+                    Some(Value::Bool(b)) => Some(*b),
+                    Some(v) => anyhow::bail!("enabled must be a boolean, got {v}"),
+                };
+                app.session.sandbox_audit(enabled)
+            }
+            "sandbox_denials" => {
+                let since_ms = match args.get("since_ms") {
+                    None | Some(Value::Null) => None,
+                    Some(v) => Some(v.as_u64().ok_or_else(|| {
+                        anyhow::anyhow!("since_ms must be a non-negative integer, got {v}")
+                    })?),
+                };
+                app.session.sandbox_denials(since_ms)
             }
             "snapshot_ir_delta" => {
                 let since = args

@@ -145,11 +145,16 @@ pub fn classify(tool: &str) -> ToolClass {
         | "list_snapshots" | "evaluate" | "update_todos" | "ask_user" => ("observe", false, false),
         // Pinned ranges (#501): they read the target and keep bytes, they never write it.
         "pin_memory" | "unpin_memory" | "list_pins" | "memory_diff" => ("observe", false, false),
+        // The syscalls the sandbox denied the target (#492): evidence, read only.
+        "sandbox_denials" => ("observe", false, false),
         "continue" | "step" | "step_over" | "stop" => ("execute", true, false),
         "launch" | "attach" | "detach" | "reset" => ("lifecycle", true, true),
         "select_target" => ("lifecycle", true, false),
         // Changes which signals stop `continue` and reach the target (#489).
         "set_breakpoint" | "remove_breakpoint" | "signal_policy" => ("breakpoints", true, true),
+        // Stops every thread at each syscall from then on (#492): how the target runs
+        // changes, its state does not.
+        "sandbox_audit" => ("breakpoints", true, false),
         "write_memory" | "set_regs" | "force_return" | "send_signal" | "write_stdin" => {
             ("mutate-live", true, true)
         }
@@ -941,6 +946,8 @@ mod tests {
         "list_targets",
         "select_target",
         "list_threads",
+        "sandbox_audit",
+        "sandbox_denials",
         "record_test",
         "record_trace",
         "workspace_list",

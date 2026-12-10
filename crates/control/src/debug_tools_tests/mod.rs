@@ -26,6 +26,7 @@
 //! - `memory_view`: The memory view across stops, exits and targets.
 //! - `pins`: Pinned ranges, `changed` and `maps_changed` at stops, `memory_diff`.
 //! - `proc_events`: Fork, vfork, exec and clone events on stops.
+//! - `sandbox_audit`: Syscalls the container's seccomp profile denied the target (#492).
 //! - `sanitizer`: AddressSanitizer targets stopped at the bad access.
 //! - `signals`: Siginfo on signal stops, signal policy and `send_signal`.
 //! - `stdin`: `launch {stdin}` from a text, a project file, a pipe (`write_stdin`) and a pty.
@@ -76,6 +77,7 @@ mod memory_profile;
 mod memory_view;
 mod pins;
 mod proc_events;
+mod sandbox_audit;
 mod sanitizer;
 mod signals;
 mod sigstop;

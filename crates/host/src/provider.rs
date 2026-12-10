@@ -2182,6 +2182,8 @@ pub fn is_debugger_tool(name: &str) -> bool {
             | "hit_log"
             | "type_layout"
             | "frame_locals"
+            | "sandbox_audit"
+            | "sandbox_denials"
     )
 }
 

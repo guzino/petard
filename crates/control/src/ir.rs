@@ -956,6 +956,15 @@ impl IrGraph {
         if key.is_empty() {
             return Err("trace key required".into());
         }
+        // The sandbox audit's records are Petard's evidence, never the agent's (#492).
+        if key
+            .to_ascii_lowercase()
+            .starts_with(SANDBOX_DENIALS_KEY_PREFIX)
+        {
+            return Err(format!(
+                "trace keys starting with {SANDBOX_DENIALS_KEY_PREFIX} are reserved for the sandbox audit"
+            ));
+        }
         let mut props = BTreeMap::new();
         props.insert("summary".into(), json!(summary));
         if let Some(ev) = events {
@@ -987,6 +996,34 @@ impl IrGraph {
             )
         });
         Ok((node_id, edge_id))
+    }
+
+    /// The sandbox audit's trace (#492): the syscalls the container's seccomp profile
+    /// denied to the target, with Petard's provenance, linked from the live process.
+    /// `record_trace` refuses these keys, so the agent can neither forge nor rewrite it.
+    pub fn record_sandbox_denials(&mut self, key: &str, summary: &str, props: Value) -> NodeId {
+        let mut fields: BTreeMap<String, Value> = match props {
+            Value::Object(m) => m.into_iter().collect(),
+            _ => BTreeMap::new(),
+        };
+        fields.insert("summary".into(), json!(summary));
+        let node_id = self.upsert_node(
+            NodeKind::Trace,
+            key,
+            format!("trace:{key}"),
+            fields,
+            Provenance::system("sandbox_audit"),
+        );
+        if let Some(process) = self.active_process_id.clone() {
+            self.upsert_edge(
+                EdgeKind::EvidencedBy,
+                &process,
+                &node_id,
+                BTreeMap::new(),
+                Provenance::system("sandbox_audit"),
+            );
+        }
+        node_id
     }
 
     /// Live Process only. Historical Process nodes are never returned here.
@@ -1635,7 +1672,10 @@ impl Default for IrGraph {
     }
 }
 
-fn now_ms() -> u64 {
+/// Trace keys only the sandbox audit writes (#492).
+pub(crate) const SANDBOX_DENIALS_KEY_PREFIX: &str = "sandbox_denials";
+
+pub(crate) fn now_ms() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_millis() as u64)

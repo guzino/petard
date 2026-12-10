@@ -474,7 +474,9 @@ impl DebugSession {
         // for a handler's return watched for a restart (#722): a handler that returns
         // at once makes its `rt_sigreturn` stops within microseconds too.
         self.watch_resumed |= watch || restart_watch;
-        let resumed = if watch || restart_watch {
+        // With the sandbox audit on, every syscall stops (#492); the wait does not spin
+        // for those stops.
+        let resumed = if watch || restart_watch || self.sandbox_audit_on() {
             signals::syscall(Pid::from_raw(tid), sig)
         } else {
             signals::cont(Pid::from_raw(tid), sig)
@@ -686,6 +688,7 @@ impl DebugSession {
                 Ok(None)
             }
             WaitStatus::PtraceSyscall(_) => {
+                self.audit_syscall_stop(tid);
                 self.resume_task(tid)?;
                 Ok(None)
             }
@@ -911,6 +914,10 @@ impl DebugSession {
     /// stop leaves the task stopped, a real signal held for the next `continue`.
     fn absorb_bystander(&mut self, tid: i32, status: WaitStatus) -> Result<Option<Collected>> {
         let leader = self.active_slot()?.pid.as_raw();
+        if matches!(status, WaitStatus::PtraceSyscall(_)) {
+            // A denied call entered while the threads were being stopped counts too.
+            self.audit_syscall_stop(tid);
+        }
         match status {
             WaitStatus::Exited(..) | WaitStatus::Signaled(..) => {
                 if let Some(end) = self.process_end(tid, status) {

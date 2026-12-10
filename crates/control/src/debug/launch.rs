@@ -320,6 +320,7 @@ impl DebugSession {
                 faults: Vec::new(),
                 signal_policy: SignalPolicy::default(),
                 stdin: Some(input.evidence.clone()),
+                sandbox_audit: None,
                 input: input.handle.take(),
             },
         );

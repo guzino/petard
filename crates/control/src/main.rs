@@ -28,6 +28,7 @@ mod memory;
 mod project;
 mod review;
 mod sandbox_env;
+mod sandbox_profile;
 mod siginfo;
 mod signals;
 mod snapshot;

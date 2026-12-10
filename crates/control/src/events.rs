@@ -539,6 +539,14 @@ pub fn summarize_args(tool: &str, args: &Value) -> String {
             args.get("id").and_then(|v| v.as_u64()).unwrap_or(0)
         ),
         "read_memory" => format!("addr={}", addr_arg(args)),
+        "sandbox_audit" => match args.get("enabled").and_then(|v| v.as_bool()) {
+            Some(on) => format!("enabled={on}"),
+            None => "read".into(),
+        },
+        "sandbox_denials" => match args.get("since_ms").and_then(|v| v.as_u64()) {
+            Some(ms) => format!("since_ms={ms}"),
+            None => "all".into(),
+        },
         // Never the data itself (#495): what reached stdin may be a secret or a payload;
         // the evidence record has its length and digest.
         "write_stdin" => {
