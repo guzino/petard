@@ -9,6 +9,7 @@
 //! - `addr_info`: `addr_info` address classification: globals, heap, stacks, TLS.
 //! - `attach`: `attach`: descendants, exited leaders, vforking workers and queued signals.
 //! - `breakpoints`: Software breakpoint placement and several breakpoints at one site.
+//! - `census`: `thread_census`: lock owners, wait-for cycles and what each thread waits on.
 //! - `cond_atoms`: The `tid`, `thread_name` and `caller()` condition atoms.
 //! - `detach`: `detach`: held signals, late threads, watchpoints and the user's SIGSTOP.
 //! - `exec_churn`: Threads Petard was never told about: exec under thread creation.
@@ -52,6 +53,7 @@ mod addr_info;
 mod attach;
 mod blocked;
 mod breakpoints;
+mod census;
 mod clone_process;
 mod cond_atoms;
 mod detach;

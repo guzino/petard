@@ -851,6 +851,17 @@ pub fn tool_schemas() -> Value {
             "inputSchema": { "type": "object", "properties": {} }
         },
         {
+            "name": "thread_census",
+            "description": "What every thread of the stopped target waits on and who holds it, with the wait-for cycles (deadlocks), in one call (#456). Read-only. Per thread: tid, state, blocked_in (the syscall it is blocked in, null when it was running), primitive for futex waits (mutex, condvar, rwlock, pthread_join, semaphore, lll_lock (a glibc-internal lock), futex), on (the object named: mutex g_a (0x...), condvar, thread 1234 for a join, fd 3 (pipe:[..]) for fd waits), object_addr, owner_tid (a mutex's __data.__owner, a PI futex word's TID bits, the joined thread), at (the first frame outside libc: where the program waits), frames (the innermost labels the primitive was matched on). The primitive comes from glibc entry points among the innermost frames, else from memory: a futex word inside a thread's TCB whose value is that tid is a join, a word whose owner field names a thread of the target a mutex. owner_exited: the mutex owner is no longer a thread. running: true when the thread was stopped in user space (busy-spin candidate, at its location). cycles: [[tid, ...]] the wait-for cycles (Tarjan SCC over waiter -> owner edges, a thread waiting on itself included); deadlocked: cycles is non-empty; waits_on_running: waiters whose owner is running (a long critical section or a livelock, not a deadlock). mutex_owner_offset(_from): dwarf when the program's DWARF has pthread_mutex_t, else glibc_x86_64 (+8). Condvars and semaphores have no owner (waiters only); rwlock owners are not derived. runtime: native, or go with a note (OS-thread census is not meaningful for Go). Only futex waits (FUTEX_WAIT*, FUTEX_LOCK_PI*) name a primitive: a thread waking waiters in an unlock is a plain futex row with futex_op and no edge. Limits: owner_exited means the owner is not among the target's current threads, so a process-shared mutex owned by another process, or a reused tid, is misread; a PI-mutex ABBA deadlock is not found as a cycle (after EDEADLK glibc parks the second waiter on a futex on its own stack). Cost: about 16 ms per thread (roughly 4 s for 260 threads). Stop the target first (continue {timeout_ms} or stop).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "tids": { "type": "array", "items": { "type": "integer" }, "description": "Only report these threads (cycles and owners are still computed over every thread)" },
+                    "frames": { "type": "integer", "minimum": 1, "maximum": 16, "default": 4, "description": "Innermost frames searched for the glibc entry point that names a futex wait. A non-integer or negative value is an error; values above 16 are clamped to 16" }
+                }
+            }
+        },
+        {
             "name": "snapshot_ir_delta",
             "description": "Incremental IR change log since a prior version (needs_full if ring buffer missed).",
             "inputSchema": {
@@ -1893,6 +1904,29 @@ pub(crate) async fn call_tool_with_meta(
                 app.session.select_target(pid)
             }
             "list_threads" => app.session.list_threads(),
+            "thread_census" => {
+                let tids = match args.get("tids") {
+                    None | Some(Value::Null) => None,
+                    Some(Value::Array(list)) => Some(
+                        list.iter()
+                            .map(|v| {
+                                v.as_i64()
+                                    .and_then(|t| i32::try_from(t).ok())
+                                    .ok_or_else(|| anyhow::anyhow!("tids: {v} is not a thread id"))
+                            })
+                            .collect::<Result<Vec<i32>>>()?,
+                    ),
+                    Some(_) => anyhow::bail!("tids must be an array of thread ids"),
+                };
+                // A non-integer or negative count is refused; a large one is clamped.
+                let frames = match args.get("frames") {
+                    None | Some(Value::Null) => 4,
+                    Some(v) => v.as_u64().ok_or_else(|| {
+                        anyhow::anyhow!("frames must be a non-negative integer, got {v}")
+                    })? as usize,
+                };
+                app.session.thread_census(tids.as_deref(), frames)
+            }
             "snapshot_ir_delta" => {
                 let since = args
                     .get("since_version")
