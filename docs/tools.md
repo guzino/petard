@@ -631,6 +631,29 @@ A thread stopped in user space (spinning, on a breakpoint) has `orig_rax` = -1, 
 
 `list_threads` also sets `syscall` (name) and, for a futex, `futex_uaddr` on each Thread IR node.
 
+## thread_census
+
+`thread_census {tids?, frames?}` (#456) answers "what is every thread blocked on, and who holds it" in one read-only call, for a stopped target (stop it with `continue {timeout_ms}` or `stop` first). It builds on the `list_threads` facts above and adds the wait-for graph:
+
+```json
+{"threads": [
+  {"tid": 2793, "state": "t", "blocked_in": "futex", "primitive": "mutex", "on": "mutex g_a (0x55..040)", "owner_tid": 2794, "at": "worker_a+0x2c (abba.c:14)"},
+  {"tid": 2794, "state": "t", "blocked_in": "futex", "primitive": "mutex", "on": "mutex g_b (0x55..080)", "owner_tid": 2793, "at": "worker_b+0x2c (abba.c:24)"},
+  {"tid": 2790, "state": "t", "blocked_in": "futex", "primitive": "pthread_join", "on": "thread 2793", "owner_tid": 2793}
+ ],
+ "cycles": [[2793, 2794]], "deadlocked": true, "waits_on_running": [], "runtime": "native"}
+```
+
+- `blocked_in`: the system call the thread is blocked in, `null` when it was stopped in user space; those threads have `running: true` and `at` their location (a busy-spin candidate). A thread left at its syscall-entry stop is `running` with `about_to_call`.
+- `primitive` (futex waits): `mutex`, `condvar`, `rwlock`, `pthread_join`, `semaphore`, `lll_lock` (a glibc-internal lock) or `futex`. It is named by the glibc entry point among the innermost `frames` frames (default 4, at most 16): `__lll_lock_wait` / `pthread_mutex_*lock`, `pthread_cond_*wait`, `pthread_rwlock_*`, `pthread_join` / `__pthread_clockjoin_ex`, `sem_*wait`. A condvar waiter re-taking its mutex (`__lll_lock_wait` under `pthread_cond_wait`) waits on the mutex. Without a matching frame (a stripped libc), the memory decides: a futex word inside a thread's TCB whose value is that thread's tid is a join (glibc waits on `struct pthread.tid`), and a word whose owner field names a thread of the target is a mutex.
+- `on` names the object: `mutex g_a (0x...)` for a global (its symbol), the `addr_info` summary otherwise (`[heap] +0x40`, `stack of thread N`), `thread N` for a join, `fd 3 (pipe:[...])` for a wait on a file descriptor. `object_addr` is the futex word.
+- `owner_tid`: a mutex's `__data.__owner` (offset from the program's DWARF when it describes `pthread_mutex_t`, else glibc x86_64's `+8`; `mutex_owner_offset` and `mutex_owner_offset_from` say which), a PI mutex's futex word `& FUTEX_TID_MASK`, a join's joined thread. Condvars and semaphores have no owner (waiters only); rwlock owners are not derived (`note`). `owner_exited: true`: the owner is no longer a thread of the target (a lock abandoned by a thread that exited holding it).
+- `cycles`: the wait-for cycles, by Tarjan's strongly connected components over the waiter -> owner edges (a thread relocking a mutex it holds is a cycle of one); `deadlocked` is true when there is one. `waits_on_running` lists waiters whose owner was running: a long critical section or a livelock, not a deadlock.
+- `tids` limits the rows; owners and cycles are still computed over every thread. `frames` lists the labels the primitive was matched on.
+- Only a futex wait (`FUTEX_WAIT*`, `FUTEX_LOCK_PI*`) names a primitive and an owner, and unlock entry points (`pthread_mutex_unlock`, `__lll_unlock_wake`) name none: a thread waking waiters inside an unlock is a plain `futex` row with `futex_op` and a `note`, never a mutex waiter or an edge. `frames` must be a non-negative integer (anything else is an error); values above 16 are clamped.
+- Limits. `owner_exited` means only that the owner tid is not among the target's current threads: a process-shared mutex held by another process, or a tid the kernel has reused for a new thread, is misread. A PI-mutex ABBA deadlock is not found as a cycle: after `FUTEX_LOCK_PI` returns `EDEADLK`, glibc parks the second waiter on a futex on its own stack, which names no owner. Cost: about 16 ms per thread (each thread's stack is unwound and its futex word read), so roughly 4 s for 260 threads.
+- `runtime: "go"` (a `runtime.main` symbol) comes with a `note`: Go's OS threads are idle Ms parked in `futex` or `epoll`, so the OS-thread census says nothing about goroutines (not implemented).
+
 ## apply_constraint / record_test / record_trace / snapshot_sandbox
 
 Agent-authored constraints (`author = "agent"`) and evidence. `record_test` stamps the result with the current revision and tree hash, so Human Review can mark it stale on later revisions. Human constraints are added and retired over HTTP only, and `apply_constraint` refuses a key that names one: the agent cannot rewrite, re-author or reactivate a person's constraint.
