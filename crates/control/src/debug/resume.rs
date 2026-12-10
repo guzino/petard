@@ -95,14 +95,18 @@ impl DebugSession {
         let armed = self.trigger_armed.take();
         match self.trigger_started.take() {
             Some(Ok(trigger)) => Some(trigger.report()),
-            Some(Err(e)) => Some(serde_json::json!({
-                "started": false,
-                "running": false,
-                "error": e,
-            })),
+            Some(Err(e)) => {
+                let mut out =
+                    crate::trigger::not_started("spawn_failed", "the trigger could not start");
+                out["error"] = serde_json::json!(e);
+                Some(out)
+            }
             None => armed.map(|_| {
                 crate::trigger::not_started(
-                    "the target was not resumed: this continue reported a stop (or end) it                      already held before any thread ran, so the trigger did not run; call                      continue {trigger} again",
+                    "target_not_resumed",
+                    "the target was not resumed: this continue reported a stop (or end) it \
+                     already held before any thread ran, so the trigger did not run; call \
+                     continue {trigger} again",
                 )
             }),
         }
@@ -111,8 +115,31 @@ impl DebugSession {
     /// Every thread runs: start the armed trigger, if any (once per `continue`).
     fn start_armed_trigger(&mut self) {
         if let Some(spec) = self.trigger_armed.take() {
-            self.trigger_started = Some(crate::trigger::start(&spec).map_err(|e| format!("{e:#}")));
+            let started = crate::trigger::start(&spec);
+            if let Ok(trigger) = &started {
+                // Kept so `detach` / `reset` of this target can stop it (#771).
+                let pid = self.active_pid.unwrap_or(0);
+                self.triggers.retain(|(_, t)| !t.ended());
+                self.triggers.push((pid, trigger.clone()));
+            }
+            self.trigger_started = Some(started.map_err(|e| format!("{e:#}")));
         }
+    }
+
+    /// SIGKILL the process group of each trigger still running that a `continue` of
+    /// `pid` (every target when `None`) started (#771). Returns their ids.
+    pub(super) fn kill_triggers(&mut self, pid: Option<i32>, why: &'static str) -> Vec<u64> {
+        let mut killed = Vec::new();
+        self.triggers.retain(|(owner, trigger)| {
+            if pid.is_some_and(|p| p != *owner) {
+                return !trigger.ended();
+            }
+            if trigger.kill(why) {
+                killed.push(trigger.id());
+            }
+            false
+        });
+        killed
     }
 
     /// `continue`, resuming by itself past false conditions and logging breakpoints.
