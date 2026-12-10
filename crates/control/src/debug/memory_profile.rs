@@ -89,12 +89,16 @@ impl MemoryProfile {
         }
     }
 
-    /// The variables the profile sets, with their full values, merged with the caller's
-    /// `env` (else the inherited value, `inherited`): the caller's value wins on every
-    /// conflict. `GLIBC_TUNABLES` keeps the caller's tunables and adds only the profile's
+    /// The variables the profile sets, with their full values. One rule for every
+    /// variable: a value the target would get anyway, from the caller's `env` or else
+    /// inherited from Petard's environment (`inherited`), wins, and an empty one counts
+    /// as set. `GLIBC_TUNABLES` keeps the caller's tunables and adds only the profile's
     /// others; `LD_PRELOAD` keeps the caller's libraries first and adds the malloc debug
-    /// library (`debug_lib`) when it is not listed; `MALLOC_PERTURB_` (older glibc),
-    /// `LC_ALL` and `TZ` are set only when the caller did not set them.
+    /// library (`debug_lib`) unless one with that file name is listed; an empty
+    /// `GLIBC_TUNABLES` or `LD_PRELOAD` gets nothing added. A set `MALLOC_PERTURB_`
+    /// keeps `glibc.malloc.perturb` out of the tunables (the tunable would beat it in
+    /// glibc 2.36), and a perturb tunable keeps `MALLOC_PERTURB_` unset. `LC_ALL` and
+    /// `TZ` are set only when neither gives them a value.
     pub fn env(
         &self,
         env: &HashMap<String, String>,
@@ -104,44 +108,49 @@ impl MemoryProfile {
         let current = |key: &str| env.get(key).cloned().or_else(|| inherited(key));
         let mut out = BTreeMap::new();
         if self.strict {
-            let theirs = current("GLIBC_TUNABLES").unwrap_or_default();
+            let theirs = current("GLIBC_TUNABLES");
             let set: Vec<&str> = theirs
-                .split(':')
+                .iter()
+                .flat_map(|t| t.split(':'))
                 .filter_map(|t| t.split_once('=').map(|(k, _)| k))
                 .collect();
-            let mut tunables: Vec<String> = STRICT_TUNABLES
-                .iter()
-                .filter(|(k, _)| !set.contains(k))
-                .map(|(k, v)| format!("{k}={v}"))
-                .collect();
-            if !theirs.is_empty() {
-                tunables.push(theirs.clone());
-            }
-            let tunables = tunables.join(":");
-            if tunables != theirs {
-                out.insert("GLIBC_TUNABLES".into(), tunables);
-            }
-            if let Some(lib) = debug_lib {
-                let preload = current("LD_PRELOAD").unwrap_or_default();
-                let listed = preload
-                    .split([':', ' '])
-                    .any(|l| l == lib || l.ends_with(&format!("/{MALLOC_DEBUG_LIB}")));
-                if !listed {
-                    let merged = if preload.trim().is_empty() {
-                        lib.to_string()
-                    } else {
-                        format!("{preload}:{lib}")
-                    };
-                    out.insert("LD_PRELOAD".into(), merged);
+            let perturb_env = current("MALLOC_PERTURB_").is_some();
+            if theirs.as_deref() != Some("") {
+                let mut tunables: Vec<String> = STRICT_TUNABLES
+                    .iter()
+                    .filter(|(k, _)| !set.contains(k))
+                    .filter(|(k, _)| !(perturb_env && *k == "glibc.malloc.perturb"))
+                    .map(|(k, v)| format!("{k}={v}"))
+                    .collect();
+                if !tunables.is_empty() {
+                    tunables.extend(theirs.clone());
+                    out.insert("GLIBC_TUNABLES".into(), tunables.join(":"));
                 }
             }
-            if !env.contains_key("MALLOC_PERTURB_") {
+            if let Some(lib) = debug_lib {
+                let preload = current("LD_PRELOAD");
+                let listed = preload
+                    .iter()
+                    .flat_map(|p| p.split([':', ' ']))
+                    .any(|l| l.rsplit('/').next() == Some(MALLOC_DEBUG_LIB));
+                match preload {
+                    _ if listed => {}
+                    Some(p) if p.is_empty() => {}
+                    Some(p) => {
+                        out.insert("LD_PRELOAD".into(), format!("{p}:{lib}"));
+                    }
+                    None => {
+                        out.insert("LD_PRELOAD".into(), lib.to_string());
+                    }
+                }
+            }
+            if !perturb_env && !set.contains(&"glibc.malloc.perturb") {
                 out.insert("MALLOC_PERTURB_".into(), "165".into());
             }
         }
         if self.deterministic {
             for (key, value) in [("LC_ALL", "C"), ("TZ", "UTC")] {
-                if !env.contains_key(key) {
+                if current(key).is_none() {
                     out.insert(key.into(), value.into());
                 }
             }
@@ -210,7 +219,6 @@ mod tests {
         let caller = env(&[
             ("GLIBC_TUNABLES", "glibc.malloc.perturb=1:glibc.rtld.x=2"),
             ("LD_PRELOAD", "/opt/libmine.so"),
-            ("MALLOC_PERTURB_", "7"),
         ]);
         let set = strict.env(&caller, none, Some(LIB));
         assert_eq!(
@@ -218,12 +226,43 @@ mod tests {
             "glibc.malloc.tcache_count=0:glibc.malloc.check=3:glibc.malloc.perturb=1:glibc.rtld.x=2"
         );
         assert_eq!(set["LD_PRELOAD"], format!("/opt/libmine.so:{LIB}"));
+        assert!(
+            !set.contains_key("MALLOC_PERTURB_"),
+            "perturb tunable set: {set:?}"
+        );
+
+        // The caller's MALLOC_PERTURB_ keeps the perturb tunable out (it would win).
+        let set = strict.env(&env(&[("MALLOC_PERTURB_", "7")]), none, Some(LIB));
+        assert_eq!(
+            set["GLIBC_TUNABLES"],
+            "glibc.malloc.tcache_count=0:glibc.malloc.check=3"
+        );
         assert!(!set.contains_key("MALLOC_PERTURB_"), "{set:?}");
 
-        // Inherited values are merged as the caller's are; no debug library, no preload.
-        let inherited = |k: &str| (k == "LD_PRELOAD").then(|| LIB.to_string());
+        // Empty explicit values win: nothing is added to them.
+        let caller = env(&[
+            ("GLIBC_TUNABLES", ""),
+            ("LD_PRELOAD", ""),
+            ("MALLOC_PERTURB_", ""),
+        ]);
+        let set = strict.env(&caller, none, Some(LIB));
+        assert!(set.is_empty(), "{set:?}");
+
+        // A bare library name counts as listed.
+        let caller = env(&[("LD_PRELOAD", "libc_malloc_debug.so.0")]);
+        let set = strict.env(&caller, none, Some(LIB));
+        assert!(!set.contains_key("LD_PRELOAD"), "{set:?}");
+
+        // Inherited values win as the caller's do; no debug library, no preload.
+        let inherited = |k: &str| match k {
+            "LD_PRELOAD" => Some(LIB.to_string()),
+            "MALLOC_PERTURB_" => Some("9".to_string()),
+            _ => None,
+        };
         let set = strict.env(&env(&[]), inherited, Some(LIB));
         assert!(!set.contains_key("LD_PRELOAD"), "already listed: {set:?}");
+        assert!(!set.contains_key("MALLOC_PERTURB_"), "inherited: {set:?}");
+        assert!(!set["GLIBC_TUNABLES"].contains("perturb"), "{set:?}");
         let set = strict.env(&env(&[]), none, None);
         assert!(!set.contains_key("LD_PRELOAD"), "{set:?}");
     }
@@ -242,5 +281,9 @@ mod tests {
         let set = det.env(&env(&[("TZ", "Europe/Paris")]), none, None);
         assert!(!set.contains_key("TZ"), "{set:?}");
         assert_eq!(set["LC_ALL"], "C");
+        // Inherited and empty values win too.
+        let inherited = |k: &str| (k == "LC_ALL").then(|| "de_DE.UTF-8".to_string());
+        let set = det.env(&env(&[("TZ", "")]), inherited, None);
+        assert!(set.is_empty(), "{set:?}");
     }
 }

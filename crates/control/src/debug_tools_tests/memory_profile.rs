@@ -150,6 +150,25 @@ async fn memory_profiles_disable_aslr_and_perturb_freed_memory() {
     assert!(out.starts_with("freed: a5 a5 a5 a5 a5 a5 a5 a5"), "{out}");
     assert!(out.contains("KEEP=1"), "{out}");
 
+    // A caller's MALLOC_PERTURB_ wins over strict's fill: the freed bytes read back as
+    // its 0x07, not 0xa5 (a perturb tunable would beat the variable in glibc 2.36).
+    let own = json!({
+        "binary": "pmem",
+        "env": { "MALLOC_PERTURB_": "7" },
+        "memory_profile": "strict",
+    });
+    let (launched, out) = run(&state, own).await;
+    assert!(out.starts_with("freed: 07 07 07 07 07 07 07 07"), "{out}");
+    let applied = &launched["profile"]["env_applied"];
+    assert!(applied.get("MALLOC_PERTURB_").is_none(), "{launched}");
+    assert!(
+        !applied["GLIBC_TUNABLES"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("perturb"),
+        "{launched}"
+    );
+
     // attach cannot apply a profile.
     let me = std::process::id();
     let err = call_tool(

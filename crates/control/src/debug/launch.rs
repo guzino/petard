@@ -179,6 +179,22 @@ impl DebugSession {
         let persona = launch_env::read_personality(raw);
         let aslr_fields = launch_env::aslr_report(aslr, persona, persona_pipe.failure());
         let aslr_disabled = aslr_fields.get("aslr_disabled").and_then(Value::as_bool);
+        // `deterministic` was asked for explicitly: a target with ASLR on is not that
+        // profile, so it is killed and the launch fails rather than warn.
+        if profile.deterministic && aslr_disabled != Some(true) {
+            let why = aslr_fields
+                .get("aslr_error")
+                .and_then(Value::as_str)
+                .unwrap_or("ASLR could not be turned off")
+                .to_string();
+            let _ = signals::kill(child, Signal::SIGKILL);
+            reap_killed(child);
+            self.forget_pid(raw, "launch_failed");
+            bail!(
+                "memory_profile \"deterministic\" needs ASLR off, but it could not be turned \
+                 off for this target, so the launch was abandoned (target killed): {why}"
+            );
+        }
         let profile_report = profile.report(&profile_env, aslr_disabled.unwrap_or(!aslr));
         self.symbols.forget_process(raw);
         self.proc_events.remove(&raw);

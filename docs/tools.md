@@ -101,13 +101,14 @@ The result reports the effective state, read from `/proc/<pid>/personality` at t
 | Profile | Sets | Catches |
 |---|---|---|
 | `strict` | `GLIBC_TUNABLES=glibc.malloc.perturb=165:glibc.malloc.tcache_count=0:glibc.malloc.check=3`; `LD_PRELOAD` gets `libc_malloc_debug.so.0` when the image has it (glibc 2.34 moved `check` there); `MALLOC_PERTURB_=165` (older glibc) | Uninitialized heap reads (allocated memory is filled with `0x5a`) and stale reads after `free`, which see `0xa5` bytes instead of plausible old data. With the tcache off, a freed chunk is not handed straight back, so it keeps the fill. Heap corruption that glibc's checks detect aborts at the bad call. |
-| `deterministic` | `LC_ALL=C`, `TZ=UTC`; ASLR stays off | Bugs that depend on addresses, locale or time zone: every run sees the same load bases and the same formatting. It is refused with `aslr: true`, which would contradict it. CPU pinning is C-CON-13 and is not part of this profile. |
+| `deterministic` | `LC_ALL=C`, `TZ=UTC`; ASLR stays off | Bugs that depend on addresses, locale or time zone: every run sees the same load bases and the same formatting. It is refused with `aslr: true`, which would contradict it. When the persona cannot be changed (a sandbox that refuses `personality`), the launch fails with an error naming the reason and the target is killed: a run with ASLR on would not be deterministic. CPU pinning is C-CON-13 and is not part of this profile. |
 | `asan` | not available yet | Comes with #499 (ASan reports at the bad access). |
 
-The profile's variables are merged with `env` and with the inherited environment, and the caller's values win on every conflict:
-- `GLIBC_TUNABLES` keeps every tunable the caller set and adds only the profile's other tunables, placed before the caller's.
-- `LD_PRELOAD` keeps the caller's libraries first and adds the debug library only when it is not already listed.
-- `MALLOC_PERTURB_`, `LC_ALL` and `TZ` are not set when the caller passed them.
+The profile's variables are merged with what the target would get anyway, by one rule: a variable's value from `env`, or else inherited from Petard's environment, wins on every conflict, and an empty value counts as set:
+- `GLIBC_TUNABLES` keeps every tunable already there and adds only the profile's other tunables, placed before them. An empty `GLIBC_TUNABLES` gets nothing added.
+- `LD_PRELOAD` keeps the libraries already there first and adds the debug library unless one with the file name `libc_malloc_debug.so.0` is listed (a bare name or any path). An empty `LD_PRELOAD` gets nothing added.
+- A set `MALLOC_PERTURB_` keeps `glibc.malloc.perturb` out of the profile's tunables, since in glibc 2.36 the tunable beats the variable: `env: {"MALLOC_PERTURB_": "7"}` with `strict` fills freed memory with `0x07`. A `glibc.malloc.perturb` tunable already set keeps the profile from setting `MALLOC_PERTURB_`.
+- `MALLOC_PERTURB_`, `LC_ALL` and `TZ` are set only when neither `env` nor the inherited environment has them.
 
 The result echoes `profile: { "name", "env_applied", "aslr" }`. `name` is, for example, `strict+deterministic`. `env_applied` holds each variable the profile set, with its full value. `aslr` is `"off"` or `"on"`. The same object is kept as `memory_profile` on the IR process node, so `project` and `record_test` evidence shows what it was gathered under. `attach` refuses `memory_profile`, because it cannot change the environment or the persona of a process that is already running.
 
