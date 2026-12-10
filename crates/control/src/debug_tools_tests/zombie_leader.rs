@@ -81,7 +81,8 @@ async fn launch_zleader(state: &Arc<Mutex<AppState>>, how: &str, stop_at_exit: &
     let launched = tool(
         state,
         "launch",
-        json!({ "binary": "zleader", "args": [how], "stop_at_exit": stop_at_exit }),
+        // Each case sets its own breakpoints: none kept from the one before (#438).
+        json!({ "binary": "zleader", "args": [how], "stop_at_exit": stop_at_exit, "breakpoints": "none" }),
     )
     .await;
     launched["pid"].as_i64().expect("pid")

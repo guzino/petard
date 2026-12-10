@@ -71,6 +71,8 @@ pub(super) struct SyscallCatch {
     condition_text: Option<String>,
     log: bool,
     pub(super) hit_count: u64,
+    /// Its kept spec (#438): planted again by the next launch of the binary.
+    pub(super) plan_id: Option<u64>,
 }
 
 impl SyscallCatch {
@@ -107,7 +109,7 @@ impl SyscallCatch {
 }
 
 /// Arguments of `catch_syscall`.
-#[derive(Debug, Default)]
+#[derive(Debug, Default, Clone)]
 pub struct CatchSyscallArgs {
     pub names: Vec<String>,
     pub numbers: Vec<u64>,
@@ -282,6 +284,7 @@ impl DebugSession {
             condition_text: condition,
             log,
             hit_count: 0,
+            plan_id: None,
         };
         let mut out = catch.to_json();
         slot.syscall_catches.insert(id, catch);
@@ -298,7 +301,7 @@ impl DebugSession {
     /// left.
     pub(super) fn remove_syscall_catch(&mut self, id: u64) -> Option<Result<Value>> {
         let slot = self.active_slot_mut().ok()?;
-        slot.syscall_catches.remove(&id)?;
+        let removed = slot.syscall_catches.remove(&id)?;
         let catches: BTreeSet<u64> = slot.syscall_catches.keys().copied().collect();
         let mut dropped = Vec::new();
         for tid in slot.tasks.tids() {
@@ -320,6 +323,10 @@ impl DebugSession {
         let mut out = serde_json::json!({ "ok": true, "kind": "syscall" });
         if !dropped.is_empty() {
             out["dropped_held_stops"] = serde_json::json!(dropped);
+        }
+        // Removing it drops its kept spec too (#438).
+        if let Some(spec) = self.bp_plan.remove(removed.plan_id) {
+            out["spec_dropped"] = spec.into();
         }
         Some(Ok(out))
     }

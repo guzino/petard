@@ -346,7 +346,13 @@ async fn aslr_run(
     aslr: bool,
     ready_addr: Option<u64>,
 ) -> (Value, [Option<u64>; 4], u64) {
-    let launched = tool(state, "launch", json!({ "binary": "aslr", "aslr": aslr })).await;
+    // A fresh breakpoint table: the specs kept by the run before (#438) are not this test's.
+    let launched = tool(
+        state,
+        "launch",
+        json!({ "binary": "aslr", "aslr": aslr, "breakpoints": "none" }),
+    )
+    .await;
     let pid = launched["pid"].as_i64().unwrap();
     let persona = std::fs::read_to_string(format!("/proc/{pid}/personality")).unwrap();
     let want = if aslr { "00000000" } else { "00040000" };

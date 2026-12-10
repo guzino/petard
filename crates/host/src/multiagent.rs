@@ -546,6 +546,7 @@ pub fn is_debugger_tool(name: &str) -> bool {
             | "set_breakpoint"
             | "remove_breakpoint"
             | "breakpoint_limits"
+            | "list_breakpoints"
             | "read_memory"
             | "write_memory"
             | "get_regs"
