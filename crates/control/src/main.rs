@@ -41,6 +41,7 @@ mod target_output;
 mod threads;
 mod tracer;
 mod trigger;
+mod value_render;
 
 use anyhow::Result;
 use clap::{Parser, ValueEnum};

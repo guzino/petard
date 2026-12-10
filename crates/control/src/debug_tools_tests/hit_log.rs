@@ -294,7 +294,8 @@ async fn type_layout_values_follow_typedefs_qualifiers_and_enums() {
     assert_eq!(value("vi"), "-12", "{lines:?}");
     assert_eq!(value("cd"), "1.5", "{lines:?}");
     assert_eq!(value("pid"), "-7", "{lines:?}");
-    assert_eq!(value("m"), "-2", "{lines:?}");
+    // An enum member reads by enumerator name (#445): SAD is -2.
+    assert_eq!(value("m"), "SAD", "{lines:?}");
     let union_line = lines.iter().find(|l| l.contains(" u: ")).unwrap();
     assert!(
         !union_line.contains(" = "),
