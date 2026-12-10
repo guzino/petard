@@ -213,6 +213,16 @@ fn opt_u64(args: &Value, key: &str) -> Result<Option<u64>> {
     }
 }
 
+/// An optional string argument: absent or null is `None`; any other non-string is refused,
+/// not ignored (#837: a numeric pin `label` was dropped silently).
+fn opt_str<'a>(args: &'a Value, key: &str) -> Result<Option<&'a str>> {
+    match args.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(s)) => Ok(Some(s)),
+        Some(v) => anyhow::bail!("{key} must be a string, got {v}"),
+    }
+}
+
 /// A resume result with what `signal` did to the pending signal (`signal_action`).
 /// A resume that failed undoes it, so the signal stays pending.
 fn with_signal_action(
@@ -287,6 +297,7 @@ pub fn is_debugger_tool(name: &str) -> bool {
             | "who_points_to"
             | "telescope"
             | "read_output"
+            | "thread_census"
     )
 }
 
@@ -690,14 +701,14 @@ pub fn tool_schemas() -> Value {
         },
         {
             "name": "pin_memory",
-            "description": "Pin a memory range of the active target (#501): its bytes are kept, and every stop continue or step hands back re-reads it and lists what changed since the target's previous stop in stop_reason.changed (absent when nothing did). With type (a struct, union or typedef in the main executable's DWARF) and no len, len is sizeof(type) and changes are named per field ({pin, label, field, addr_hex, old, new}; non-scalar fields as old_hex/new_hex), nested members dotted (hdr.len); without type, per span of changed bytes ({pin, addr_hex, span: \"+0x8..+0xf\", old_hex, new_hex}). Hex shows at most 32 bytes (bytes gives the full length); at most 20 rows per stop (changed_truncated, changed_total). A pin that cannot be read at a stop stays a pin: the stop reports {pin, unreadable, error} once, and the next readable stop is compared with the last bytes read. An exec drops the target's pins (stop_reason.pins_dropped). Pins of a target that exited keep their last snapshot until the next pin_memory or unpin_memory. At most 32 pins and 65536 pinned bytes per session. Cost: one process_vm_readv per pin per reported stop; auto-resumed hits (log breakpoints, false conditions) read nothing. Returns {pin_id, target, addr, addr_hex, len, type, fields, label, pins, pinned_bytes}.",
+            "description": "Pin a memory range of the active target (#501): its bytes are kept, and every stop continue or step hands back re-reads it and lists what changed since the target's previous stop in stop_reason.changed (absent when nothing did). With type (a struct, union or typedef in the main executable's DWARF) and no len, len is sizeof(type) and changes are named per field ({pin, label, field, addr_hex, old, new}; non-scalar fields as old_hex/new_hex), nested members dotted (hdr.len); without type, per span of changed bytes ({pin, addr_hex, span: \"+0x8..+0xf\", old_hex, new_hex}). Hex shows at most 32 bytes (bytes gives the full length); at most 20 rows per stop (changed_truncated, changed_total). A pin that cannot be read at a stop stays a pin: the stop reports {pin, unreadable, error} once, and the next readable stop is compared with the last bytes read. When only some of its pages read (part unmapped), those pages are still compared and the row adds unreadable_ranges ([\"+0x1000..+0x1fff\"]), reported again when they change. An exec drops the target's pins (stop_reason.pins_dropped). Pins of a target that exited keep their last snapshot, marked ended, until the next pin_memory or unpin_memory; detach and reset drop the target's pins, so they never come back on a later target with the same pid. At most 32 pins and 65536 pinned bytes per session. Cost: one process_vm_readv per pin per reported stop; auto-resumed hits (log breakpoints, false conditions) read nothing. Returns {pin_id, target, addr, addr_hex, len, type, fields, label, pins, pinned_bytes}.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "addr": { "type": ["integer", "string"], "description": "Address: integer, \"0x..\" hex, symbol, symbol+off, module!symbol, file:line, or a register expression ($rip, $rsp+0x20, *(u64)$rsp)" },
                     "len": { "type": "integer", "minimum": 1, "description": "Bytes to pin; default sizeof(type)" },
                     "type": { "type": "string", "description": "Struct/union/typedef of the object at addr: gives len and names changed fields" },
-                    "label": { "type": "string", "description": "Shown on every row of this pin" }
+                    "label": { "type": "string", "maxLength": 128, "description": "Shown on every row of this pin; at most 128 characters" }
                 },
                 "required": ["addr"]
             }
@@ -715,12 +726,12 @@ pub fn tool_schemas() -> Value {
         },
         {
             "name": "list_pins",
-            "description": "The session's pins (#501): [{pin_id, target, live, addr, addr_hex, len, type, fields, label, unreadable, error}], count, pinned_bytes, max_pins (32), max_pinned_bytes (65536).",
+            "description": "The session's pins (#501): [{pin_id, target, live, addr, addr_hex, len, type, fields, label, unreadable, error, ended}] (ended: how its target left, exited or signaled), count, pinned_bytes, max_pins (32), max_pinned_bytes (65536).",
             "inputSchema": { "type": "object", "properties": {} }
         },
         {
             "name": "memory_diff",
-            "description": "Compare pinned ranges now (#501), on demand, without moving their snapshots: since last_stop (default; what the next stop would report), since pin (the bytes when pinned), or against {target: \"pid:N\"}: the same addresses in another target of this session, e.g. a fork child after attach (the same addresses are valid after fork); rows then read old from that target and new from this one. Rows as in stop_reason.changed (per field with type, else per byte span), at most 200 (truncated, changed_total). pins: [{pin, live, changed, unreadable, unreadable_in_other, error}]. A pin of a target that exited compares its last snapshot.",
+            "description": "Compare pinned ranges now (#501), on demand, without moving their snapshots: since last_stop (default; what the next stop would report), since pin (the bytes when pinned), or against {target: \"pid:N\"}: the same addresses in another target of this session, e.g. a fork child after attach (the same addresses are valid after fork); rows then read old from that target and new from this one. Rows as in stop_reason.changed (per field with type, else per byte span), at most 200 (truncated, changed_total). pins: [{pin, live, changed, unreadable, unreadable_ranges, unreadable_in_other, error}]; pages in unreadable_ranges show no change. A pin of a target that exited compares its last snapshot.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -1872,7 +1883,7 @@ pub(crate) async fn call_tool_with_meta(
                     args.get("addr").unwrap_or(&Value::Null),
                     len,
                     text("type"),
-                    text("label"),
+                    opt_str(&args, "label")?,
                 )
             }
             "unpin_memory" => {
@@ -2905,6 +2916,17 @@ mod tests {
         client.tool("reset", json!({}), second).await;
     }
 
+    #[test]
+    fn a_pin_label_that_is_not_a_string_is_refused() {
+        let args = serde_json::json!({ "label": 7, "other": "x", "none": null });
+        let e = format!("{:#}", opt_str(&args, "label").unwrap_err());
+        assert_eq!(e, "label must be a string, got 7");
+        assert!(opt_str(&serde_json::json!({ "label": ["a"] }), "label").is_err());
+        assert!(opt_str(&serde_json::json!({ "label": true }), "label").is_err());
+        assert_eq!(opt_str(&args, "other").unwrap(), Some("x"));
+        assert_eq!(opt_str(&args, "none").unwrap(), None);
+        assert_eq!(opt_str(&args, "missing").unwrap(), None);
+    }
     #[test]
     fn human_only_review_actions_are_not_mcp_tools() {
         let schemas = tool_schemas();
