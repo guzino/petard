@@ -87,6 +87,9 @@ impl DebugSession {
             "jit_regions": jit_regions,
             "perf_map": perf_map,
             "notes": notes,
+            // ASan's runtime is in the process (#499): its init symbol, from libasan or
+            // linked in statically.
+            "sanitizers": if has_symbol("__asan_init") { vec!["asan"] } else { Vec::new() },
         });
         if let Some(v) = go_version {
             out["go_version"] = v.into();

@@ -68,6 +68,7 @@ impl DebugSession {
     /// `aslr` false the target runs with `ADDR_NO_RANDOMIZE` (gdb's default). Tests
     /// launch directly; the `launch` tool goes through `launch_profiled`.
     #[cfg(test)]
+    #[allow(clippy::too_many_arguments)]
     pub fn launch(
         &mut self,
         binary: &str,
@@ -76,14 +77,26 @@ impl DebugSession {
         cwd: Option<&Path>,
         aslr: bool,
         stop_at_exit: StopAtExit,
+        sanitizer: SanitizerMode,
     ) -> Result<serde_json::Value> {
         let profile = MemoryProfile::default();
-        self.launch_profiled(binary, args, env, cwd, aslr, stop_at_exit, profile)
+        self.launch_profiled(
+            binary,
+            args,
+            env,
+            cwd,
+            aslr,
+            stop_at_exit,
+            profile,
+            sanitizer,
+        )
     }
 
     /// `launch` under `profile` (#506): its variables are merged with `env` (the
     /// caller's values win), and it is echoed as `profile` and kept on the IR process
-    /// node. `deterministic` keeps ASLR off, so it refuses `aslr`.
+    /// node. `deterministic` keeps ASLR off, so it refuses `aslr`. With `sanitizer` auto
+    /// an ASan binary is run to its entry point and armed to stop at the bad access of a
+    /// report (#499, `sanitizer.rs`).
     #[allow(clippy::too_many_arguments)]
     pub fn launch_profiled(
         &mut self,
@@ -94,6 +107,7 @@ impl DebugSession {
         aslr: bool,
         stop_at_exit: StopAtExit,
         profile: MemoryProfile,
+        sanitizer: SanitizerMode,
     ) -> Result<serde_json::Value> {
         if profile.deterministic && aslr {
             bail!(
@@ -116,9 +130,24 @@ impl DebugSession {
             );
         }
         let binary = resolved.to_string_lossy().into_owned();
-        let (env_defaults, warnings) = sanitizer_env_defaults(env, |k| std::env::var(k).ok());
+        let (mut env_defaults, mut warnings) =
+            sanitizer_env_defaults(env, |k| std::env::var(k).ok());
+        let asan = match sanitizer {
+            SanitizerMode::Auto => asan_in_binary(&binary),
+            SanitizerMode::Off => None,
+        };
+        let asan_added = asan
+            .map(|_| asan_stop_defaults(&mut env_defaults, env, |k| std::env::var(k).ok()))
+            .unwrap_or_default();
+        // ASan replaces malloc: strict's glibc malloc variables are moot, and its
+        // libc_malloc_debug preload ahead of libasan makes ASan refuse to start (#499).
+        let strict_skipped = asan.is_some() && profile.strict;
+        let env_profile = MemoryProfile {
+            strict: profile.strict && !strict_skipped,
+            ..profile
+        };
         let debug_lib = memory_profile::malloc_debug_lib();
-        let profile_env = profile.env(env, |k| std::env::var(k).ok(), debug_lib.as_deref());
+        let profile_env = env_profile.env(env, |k| std::env::var(k).ok(), debug_lib.as_deref());
 
         // Use Command::pre_exec (runs in the child after fork) so we never
         // call fork() directly from the multithreaded tokio runtime.
@@ -174,6 +203,40 @@ impl DebugSession {
             ),
         )
         .context("setoptions")?;
+        // libasan is mapped once the loader has run: arm at the entry point.
+        let asan = match asan.map(|why| (why, run_to_entry(child))) {
+            None => None,
+            Some((why, Ok(Entry::Reached))) => Some(why),
+            // ASan refused to start (a bad ASAN_OPTIONS value, a library preloaded ahead
+            // of libasan): the process is gone, so say why, with what it printed.
+            Some((_, Ok(Entry::Ended(status)))) => {
+                output.settle(Duration::from_millis(500));
+                let stderr = output.snapshot(8192)["stderr"]["text"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .trim_end()
+                    .to_string();
+                self.note_process_gone(child, &status);
+                self.last_output = Some((child.as_raw(), Arc::clone(&output)));
+                bail!(
+                    "target ended before its entry point ({}): an AddressSanitizer binary \
+                     that does not start, so nothing was armed; read_output has its output. \
+                     stderr: {}",
+                    describe_end(&status),
+                    if stderr.is_empty() {
+                        "(empty)"
+                    } else {
+                        &stderr
+                    }
+                );
+            }
+            Some((_, Err(e))) => {
+                warnings.push(format!(
+                    "ASan detected but the target did not reach its entry point, so no sanitizer stop is armed: {e:#}"
+                ));
+                None
+            }
+        };
 
         let raw = child.as_raw();
         let persona = launch_env::read_personality(raw);
@@ -195,7 +258,18 @@ impl DebugSession {
                  off for this target, so the launch was abandoned (target killed): {why}"
             );
         }
-        let profile_report = profile.report(&profile_env, aslr_disabled.unwrap_or(!aslr));
+        let mut profile_report = profile.report(&profile_env, aslr_disabled.unwrap_or(!aslr));
+        if strict_skipped {
+            profile_report["skipped"] = serde_json::json!([
+                "GLIBC_TUNABLES glibc.malloc.*",
+                "LD_PRELOAD libc_malloc_debug.so.0",
+                "MALLOC_PERTURB_"
+            ]);
+            profile_report["note"] = "strict's glibc malloc settings were left out: this is an \
+                 AddressSanitizer build, whose allocator replaces glibc's malloc (and ASan \
+                 refuses to start with libc_malloc_debug preloaded ahead of libasan)"
+                .into();
+        }
         self.symbols.forget_process(raw);
         self.proc_events.remove(&raw);
         let mut tasks = Tasks::new(raw);
@@ -215,6 +289,7 @@ impl DebugSession {
                 timeout_stop_unanswered: false,
                 output: Some(Arc::clone(&output)),
                 env_defaults: env_defaults.clone(),
+                sanitizer: None,
                 stop_at_exit,
                 final_state: None,
                 process_exit_claimed: false,
@@ -234,6 +309,7 @@ impl DebugSession {
         let maps = self.maps().map_err(|e| self.escalate_gone(e))?;
         self.sync_ir_maps(&maps, &process_id);
         let _ = self.refresh_threads_ir(&process_id);
+        let sanitizer = asan.map(|why| self.arm_sanitizer(why, &asan_added));
         let mut result = serde_json::json!({
             "pid": raw,
             "binary": binary,
@@ -247,7 +323,9 @@ impl DebugSession {
             "env_digest": launch_env::env_digest(raw),
             "profile": profile_report,
         });
-        let mut warnings = warnings;
+        if let Some(s) = sanitizer {
+            result["sanitizer"] = s;
+        }
         if let Some(err) = aslr_fields.get("aslr_error").and_then(Value::as_str) {
             warnings.push(err.to_string());
         }
