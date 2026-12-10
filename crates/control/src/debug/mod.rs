@@ -973,6 +973,8 @@ impl DebugSession {
     }
 
     fn forget_pid(&mut self, pid: i32, state: &str) {
+        // Its pins never bind to a later target with this pid (#837).
+        self.pins.forget(pid, state);
         self.ir_set_process(pid, state, "session_clear");
         self.memory.gone(pid, state, None);
         self.gate.forget(pid);

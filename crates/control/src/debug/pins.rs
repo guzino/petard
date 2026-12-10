@@ -14,9 +14,12 @@
 //!
 //! Pins belong to a target pid. An exec drops them (the old image's addresses name
 //! nothing in the new one; the stop lists them in `pins_dropped`); a pin whose range
-//! cannot be read stays a pin and reports `unreadable`. Pins of a target that exited
-//! keep their last snapshot until the next `pin_memory` or `unpin_memory`. The caps are
-//! per session.
+//! cannot be read stays a pin and reports `unreadable`. When only some of its pages
+//! read (half of it unmapped), the pages that do are still compared, and the others
+//! are named in `unreadable_ranges` (#837). Pins of a target that exited keep their
+//! last snapshot, marked `ended`, until the next `pin_memory` or `unpin_memory`; detach
+//! and reset drop them. Either way they never bind to a later target that reuses the
+//! pid (#837). The caps are per session.
 
 use super::type_layout::kind_value;
 use super::*;
@@ -37,6 +40,10 @@ const HEX_BYTES: usize = 32;
 const SPAN_GAP: usize = 4;
 /// Nested members are expanded this deep for field attribution.
 const TYPE_DEPTH: usize = 8;
+/// A label is at most this many characters: it is copied into every changed row (#837).
+pub(super) const MAX_LABEL_CHARS: usize = 128;
+/// Pages of a pin that cannot be read whole are read one by one, at this size.
+const PAGE: u64 = 4096;
 
 /// One leaf member of a pin's type: where its bytes are and how they read.
 #[derive(Debug, Clone)]
@@ -63,8 +70,115 @@ struct Pin {
     pinned: Vec<u8>,
     /// The bytes at the last stop reported (or at pin time).
     last: Vec<u8>,
-    /// Why the range could not be read at the last stop, until it can be again.
+    /// Why the range (or part of it) could not be read at the last stop, until it can be
+    /// again.
     unreadable: Option<String>,
+    /// Why its target left the session (`exited`, `signaled`, ...): the pin keeps its
+    /// snapshot but never binds to a later target with the same pid (#837).
+    ended: Option<String>,
+}
+
+impl Pin {
+    /// Whether the pin still names memory of a target of this session.
+    fn bound(&self, targets: &HashMap<i32, TargetSlot>) -> bool {
+        self.ended.is_none() && targets.contains_key(&self.pid)
+    }
+}
+
+/// A pin's range read now: whole, or page by page when that fails (#837).
+struct PinRead {
+    /// The bytes; a page that could not be read keeps the previous bytes (`fallback`), so
+    /// it shows no change.
+    bytes: Vec<u8>,
+    /// Pin offsets of the pages that could not be read, `[start, end)`, merged.
+    unreadable: Vec<(usize, usize)>,
+    /// The first error.
+    error: Option<String>,
+}
+
+impl PinRead {
+    /// Nothing of the range could be read.
+    fn none(&self) -> bool {
+        self.unreadable.len() == 1 && self.unreadable[0] == (0, self.bytes.len())
+    }
+
+    /// `["+0x1000..+0x1fff"]`, inclusive like `span`.
+    fn ranges(&self) -> Vec<String> {
+        self.unreadable
+            .iter()
+            .map(|(s, e)| format!("+0x{s:x}..+0x{:x}", e - 1))
+            .collect()
+    }
+
+    /// What the stop and `list_pins` say about it, `None` when all of it read.
+    fn why(&self) -> Option<String> {
+        let error = self.error.as_deref().unwrap_or("unreadable");
+        if self.unreadable.is_empty() {
+            None
+        } else if self.none() {
+            Some(error.to_string())
+        } else {
+            Some(format!("{} unreadable: {error}", self.ranges().join(", ")))
+        }
+    }
+}
+
+/// Read `len` bytes at `addr` through `read`: whole when it can, else each page alone,
+/// with the pages that fail taken from `fallback` (#837).
+fn read_pin_pages(
+    addr: u64,
+    fallback: &[u8],
+    mut read: impl FnMut(u64, &mut [u8]) -> Result<()>,
+) -> PinRead {
+    let len = fallback.len();
+    let mut bytes = vec![0u8; len];
+    let error = match read(addr, &mut bytes) {
+        Ok(()) => {
+            return PinRead {
+                bytes,
+                unreadable: Vec::new(),
+                error: None,
+            }
+        }
+        Err(e) => format!("{e:#}"),
+    };
+    let mut unreadable: Vec<(usize, usize)> = Vec::new();
+    let mut at = 0usize;
+    while at < len {
+        let page_end = (addr.wrapping_add(at as u64) / PAGE + 1).wrapping_mul(PAGE);
+        let take = (page_end.wrapping_sub(addr.wrapping_add(at as u64)) as usize).min(len - at);
+        let take = if take == 0 { len - at } else { take };
+        let chunk = &mut bytes[at..at + take];
+        if read(addr.wrapping_add(at as u64), chunk).is_err() {
+            chunk.copy_from_slice(&fallback[at..at + take]);
+            match unreadable.last_mut() {
+                Some((_, end)) if *end == at => *end = at + take,
+                _ => unreadable.push((at, at + take)),
+            }
+        }
+        at += take;
+    }
+    PinRead {
+        bytes,
+        unreadable,
+        error: Some(error),
+    }
+}
+
+/// A label as stored: empty is none, and one longer than [`MAX_LABEL_CHARS`] is refused
+/// (#837).
+fn pin_label(label: Option<&str>) -> Result<Option<String>> {
+    let Some(label) = label.filter(|l| !l.is_empty()) else {
+        return Ok(None);
+    };
+    let chars = label.chars().count();
+    if chars > MAX_LABEL_CHARS {
+        bail!(
+            "label is {chars} characters; at most {MAX_LABEL_CHARS} (it is copied into every \
+             changed row)"
+        );
+    }
+    Ok(Some(label.to_string()))
 }
 
 /// The session's pins and each target's mappings at its last reported stop.
@@ -107,6 +221,25 @@ impl PinStore {
             }
         }
         self.maps.remove(&pid);
+    }
+
+    /// Target `pid` left the session as `state` (#837). Its pins never bind to a later
+    /// target with the same pid: after an exit (or a kill the session did not do) they
+    /// keep their snapshot as `ended`; on detach, reset and the rest they go, with any
+    /// `pins_dropped` not yet reported. Its mappings baseline goes either way.
+    pub(super) fn forget(&mut self, pid: i32, state: &str) {
+        let keep = matches!(state, "exited" | "signaled" | "gone" | "dead");
+        self.pins
+            .retain(|_, p| p.pid != pid || p.ended.is_some() || keep);
+        for p in self.pins.values_mut() {
+            if p.pid == pid && p.ended.is_none() {
+                p.ended = Some(state.to_string());
+            }
+        }
+        self.maps.remove(&pid);
+        if !keep {
+            self.dropped.remove(&pid);
+        }
     }
 }
 
@@ -300,7 +433,7 @@ impl DebugSession {
     /// again.
     fn prune_pins_of_gone_targets(&mut self) {
         let targets = &self.targets;
-        self.pins.pins.retain(|_, p| targets.contains_key(&p.pid));
+        self.pins.pins.retain(|_, p| p.bound(targets));
         self.pins.maps.retain(|pid, _| targets.contains_key(pid));
         self.pins.dropped.retain(|pid, _| targets.contains_key(pid));
     }
@@ -309,7 +442,7 @@ impl DebugSession {
         let mut v = serde_json::json!({
             "pin_id": p.id,
             "target": memory::target_id(p.pid),
-            "live": self.targets.contains_key(&p.pid),
+            "live": p.bound(&self.targets),
             "addr": p.addr,
             "addr_hex": format!("0x{:x}", p.addr),
             "len": p.len,
@@ -325,6 +458,9 @@ impl DebugSession {
             v["unreadable"] = true.into();
             v["error"] = why.clone().into();
         }
+        if let Some(state) = &p.ended {
+            v["ended"] = state.clone().into();
+        }
         v
     }
 
@@ -338,6 +474,7 @@ impl DebugSession {
         label: Option<&str>,
     ) -> Result<Value> {
         let pid = self.require_live_pid()?.as_raw();
+        let label = pin_label(label)?;
         self.prune_pins_of_gone_targets();
         let addr = self.resolve_addr(addr_arg)?;
         let type_name = type_name.map(str::trim).filter(|t| !t.is_empty());
@@ -389,11 +526,12 @@ impl DebugSession {
             addr,
             len,
             type_name: resolved,
-            label: label.map(str::to_string).filter(|l| !l.is_empty()),
+            label,
             fields,
             pinned: bytes.clone(),
             last: bytes,
             unreadable: None,
+            ended: None,
         };
         let mut out = self.pin_json(&pin);
         out["pins"] = (self.pins.pins.len() + 1).into();
@@ -463,7 +601,7 @@ impl DebugSession {
                 self.pins
                     .pins
                     .values()
-                    .filter(|p| p.pid == pid)
+                    .filter(|p| p.pid == pid && p.ended.is_none())
                     .cloned()
                     .collect()
             }
@@ -494,21 +632,30 @@ impl DebugSession {
         let mut rows = Vec::new();
         let mut per_pin = Vec::new();
         for pin in &pins {
-            let live = self.targets.contains_key(&pin.pid);
-            let now = if live {
-                self.read_pin_range(pin.pid, pin.addr, pin.len)
-            } else {
-                Ok(pin.last.clone())
-            };
+            let live = pin.bound(&self.targets);
             let mut summary = serde_json::json!({ "pin": pin.id, "live": live });
-            let now = match now {
-                Ok(b) => b,
-                Err(e) => {
-                    summary["unreadable"] = true.into();
-                    summary["error"] = format!("{e:#}").into();
-                    per_pin.push(summary);
-                    continue;
+            let mut skipped = Vec::new();
+            let mut now = match self.targets.get(&pin.pid).filter(|_| live) {
+                Some(slot) => {
+                    let via = slot.mem_task();
+                    let read = read_pin_pages(pin.addr, &pin.last, |addr, buf| {
+                        read_proc_mem(via, addr, buf)
+                    });
+                    if read.none() {
+                        summary["unreadable"] = true.into();
+                        summary["error"] = read.error.unwrap_or_default().into();
+                        per_pin.push(summary);
+                        continue;
+                    }
+                    if !read.unreadable.is_empty() {
+                        // Half unmapped: the pages that read are compared (#837).
+                        summary["unreadable_ranges"] = read.ranges().into();
+                        summary["error"] = read.error.clone().unwrap_or_default().into();
+                    }
+                    skipped = read.unreadable;
+                    read.bytes
                 }
+                None => pin.last.clone(),
             };
             let old = match other {
                 Some(pid) => match self.read_pin_range(pid, pin.addr, pin.len) {
@@ -523,6 +670,13 @@ impl DebugSession {
                 None if since == "pin" => pin.pinned.clone(),
                 None => pin.last.clone(),
             };
+            // Pages that did not read show no change, whatever they are compared with.
+            for &(start, end) in &skipped {
+                let end = end.min(old.len()).min(now.len());
+                if start < end {
+                    now[start..end].copy_from_slice(&old[start..end]);
+                }
+            }
             let found = diff_rows(pin, &old, &now);
             summary["changed"] = found.len().into();
             per_pin.push(summary);
@@ -591,33 +745,39 @@ impl DebugSession {
             return;
         };
         let mut rows = Vec::new();
-        for pin in self.pins.pins.values_mut().filter(|p| p.pid == pid) {
-            let mut now = vec![0u8; pin.len];
-            let read = read_proc_mem(via, pin.addr, &mut now).map(|()| now);
-            match read {
-                Ok(now) => {
-                    rows.extend(diff_rows(pin, &pin.last, &now));
-                    pin.last = now;
-                    pin.unreadable = None;
+        for pin in self
+            .pins
+            .pins
+            .values_mut()
+            .filter(|p| p.pid == pid && p.ended.is_none())
+        {
+            let read = read_pin_pages(pin.addr, &pin.last, |addr, buf| {
+                read_proc_mem(via, addr, buf)
+            });
+            let why = read.why();
+            // Reported when it becomes (partly) unreadable or which pages changes; it stays
+            // a pin. Pages that read are diffed now (#837); the others keep their last
+            // bytes, and the next stop that reads them is diffed against those.
+            if why.is_some() && why != pin.unreadable {
+                let mut row = serde_json::json!({
+                    "pin": pin.id,
+                    "addr_hex": format!("0x{:x}", pin.addr),
+                    "unreadable": true,
+                    "error": read.error.clone().unwrap_or_default(),
+                });
+                if !read.none() {
+                    row["unreadable_ranges"] = read.ranges().into();
                 }
-                Err(e) => {
-                    // Reported when it becomes unreadable; it stays a pin, and the next
-                    // readable stop is diffed against the last bytes read.
-                    if pin.unreadable.is_none() {
-                        let mut row = serde_json::json!({
-                            "pin": pin.id,
-                            "addr_hex": format!("0x{:x}", pin.addr),
-                            "unreadable": true,
-                            "error": format!("{e:#}"),
-                        });
-                        if let Some(label) = &pin.label {
-                            row["label"] = label.clone().into();
-                        }
-                        rows.push(row);
-                    }
-                    pin.unreadable = Some(format!("{e:#}"));
+                if let Some(label) = &pin.label {
+                    row["label"] = label.clone().into();
                 }
+                rows.push(row);
             }
+            if !read.none() {
+                rows.extend(diff_rows(pin, &pin.last, &read.bytes));
+                pin.last = read.bytes;
+            }
+            pin.unreadable = why;
         }
         if !rows.is_empty() {
             let total = rows.len();
@@ -647,6 +807,7 @@ mod tests {
             pinned: vec![0; len],
             last: vec![0; len],
             unreadable: None,
+            ended: None,
         }
     }
 
@@ -718,6 +879,105 @@ mod tests {
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0]["old_hex"].as_str().unwrap().len(), HEX_BYTES * 2);
         assert_eq!(rows[0]["bytes"], 100);
+    }
+
+    /// A fake address space: pages `mapped` (by page index from 0) read as 0x10 + index.
+    fn fake_read(mapped: &'static [u64]) -> impl FnMut(u64, &mut [u8]) -> Result<()> {
+        move |addr, buf| {
+            let first = addr / PAGE;
+            let last = (addr + buf.len() as u64 - 1) / PAGE;
+            if (first..=last).all(|p| mapped.contains(&p)) {
+                for (i, b) in buf.iter_mut().enumerate() {
+                    *b = ((addr + i as u64) / PAGE) as u8 + 0x10;
+                }
+                Ok(())
+            } else {
+                bail!("EFAULT")
+            }
+        }
+    }
+
+    #[test]
+    fn a_half_unmapped_pin_reads_the_pages_that_are_there() {
+        // From 0x800: [0x800, 0x1000) of page 0, page 1, [0x2000, 0x2800) of page 2.
+        let last = vec![0xaa; 0x2000];
+        let whole = read_pin_pages(0x800, &last, fake_read(&[0, 1, 2]));
+        assert!(whole.unreadable.is_empty() && whole.why().is_none());
+        assert_eq!(whole.bytes[0], 0x10);
+        assert_eq!(whole.bytes[0x1fff], 0x12);
+
+        // Page 1 gone: its bytes keep the last ones, the others read.
+        let mid = read_pin_pages(0x800, &last, fake_read(&[0, 2]));
+        assert_eq!(mid.unreadable, vec![(0x800, 0x1800)]);
+        assert_eq!(mid.ranges(), vec!["+0x800..+0x17ff"]);
+        assert!(!mid.none());
+        assert_eq!(mid.bytes[0x7ff], 0x10);
+        assert_eq!(mid.bytes[0x800], 0xaa);
+        assert_eq!(mid.bytes[0x17ff], 0xaa);
+        assert_eq!(mid.bytes[0x1800], 0x12);
+        let why = mid.why().unwrap();
+        assert!(
+            why.starts_with("+0x800..+0x17ff unreadable: EFAULT"),
+            "{why}"
+        );
+
+        // Neighbouring pages gone merge into one range; all gone is `none`.
+        let tail = read_pin_pages(0x800, &last, fake_read(&[0]));
+        assert_eq!(tail.unreadable, vec![(0x800, 0x2000)]);
+        let gone = read_pin_pages(0x800, &last, fake_read(&[]));
+        assert!(gone.none());
+        assert_eq!(gone.why().as_deref(), Some("EFAULT"));
+        assert_eq!(gone.bytes, last);
+
+        // A pin inside one page that is gone.
+        let small = read_pin_pages(0x1010, &[1, 2, 3], fake_read(&[0]));
+        assert!(small.none());
+        assert_eq!(small.bytes, vec![1, 2, 3]);
+    }
+
+    #[test]
+    fn labels_are_capped() {
+        assert_eq!(pin_label(None).unwrap(), None);
+        assert_eq!(pin_label(Some("")).unwrap(), None);
+        // Characters, not bytes: 128 two-byte characters fit.
+        let at_cap = "\u{e9}".repeat(MAX_LABEL_CHARS);
+        assert_eq!(
+            pin_label(Some(&at_cap)).unwrap().as_deref(),
+            Some(at_cap.as_str())
+        );
+        let err = pin_label(Some(&"x".repeat(MAX_LABEL_CHARS + 1))).unwrap_err();
+        assert!(format!("{err:#}").contains("at most 128"), "{err:#}");
+    }
+
+    #[test]
+    fn a_target_leaving_unbinds_its_pins_and_drops_them_unless_it_exited() {
+        let mut store = PinStore::default();
+        for (id, pid) in [(1, 7), (2, 7), (3, 8), (4, 9)] {
+            let mut p = pin(Vec::new(), 4);
+            p.id = id;
+            p.pid = pid;
+            store.pins.insert(id, p);
+        }
+        store.maps.insert(7, vec!["a".into()]);
+        store.maps.insert(8, vec!["b".into()]);
+        store.dropped.insert(7, vec![Value::Null]);
+        store.dropped.insert(8, vec![Value::Null]);
+        store.forget(7, "exited");
+        store.forget(8, "detached");
+        // Exited: kept and ended; detached: gone with its baseline and pending notices.
+        assert_eq!(
+            store.pins.keys().copied().collect::<Vec<_>>(),
+            vec![1, 2, 4]
+        );
+        assert_eq!(store.pins[&1].ended.as_deref(), Some("exited"));
+        assert_eq!(store.pins[&4].ended, None);
+        assert!(store.maps.is_empty());
+        assert!(store.dropped.contains_key(&7) && !store.dropped.contains_key(&8));
+        // A later target with pid 7 that is reset leaves the ended pins as they were.
+        store.forget(7, "reset");
+        assert_eq!(store.pins[&2].ended.as_deref(), Some("exited"));
+        store.forget(9, "reset");
+        assert!(!store.pins.contains_key(&4));
     }
 
     #[test]
