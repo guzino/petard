@@ -550,8 +550,9 @@ impl DebugSession {
                             let ids = slot.software_ids_at(hit_addr);
                             let first = *ids.first()?;
                             for id in &ids {
+                                // Not for a thread it is scoped away from (#459).
                                 if let Some(b) = slot.breakpoints.get_mut(id) {
-                                    b.hit_count += 1;
+                                    b.hit_count += u64::from(b.admits(tp.as_raw()));
                                 }
                             }
                             let b = slot.breakpoints.get(&first)?;
@@ -936,7 +937,7 @@ impl DebugSession {
         };
         for id in &ids {
             if let Some(b) = slot.breakpoints.get_mut(id) {
-                b.hit_count += 1;
+                b.hit_count += u64::from(b.admits(tp.as_raw()));
             }
         }
         slot.pending_rearm = Some((ids[0], tp.as_raw()));

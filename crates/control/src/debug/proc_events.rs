@@ -406,6 +406,12 @@ impl DebugSession {
 
     /// Where `bp` goes in the image just exec'd, or why it has no place there.
     fn exec_address_of(&mut self, bp: &Breakpoint) -> Result<u64, String> {
+        if bp.threads.is_some() {
+            return Err(
+                "scoped to threads (threads), which the exec ended; set it again for the new image's threads"
+                    .into(),
+            );
+        }
         if matches!(bp.kind, BreakpointKind::Watch { .. }) {
             return Err("watchpoint: the data it watched belonged to the old image".into());
         }

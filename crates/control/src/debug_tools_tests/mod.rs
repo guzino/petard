@@ -31,6 +31,7 @@
 //! - `step_onto`: Hardware and software breakpoints at one address, and steps landing on them.
 //! - `symbols`: Symbols, demangling, reverse lookups, perf maps and disassembly.
 //! - `syscall_stops`: Breakpoints at syscalls, syscall-entry state and real-time signals.
+//! - `thread_scope`: Breakpoints and watchpoints scoped to threads (`threads`).
 //! - `threads`: Breakpoints and steps in worker threads, thread listing and held traps.
 //! - `timeouts`: Continue timeouts, hung targets and writes refused at the exit stop.
 //! - `trigger`: `continue {trigger}`: a command run once the target is resumed.
@@ -76,6 +77,7 @@ mod step_onto;
 mod step_pc;
 mod symbols;
 mod syscall_stops;
+mod thread_scope;
 mod threads;
 mod timeouts;
 mod trigger;
