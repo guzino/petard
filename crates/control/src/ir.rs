@@ -17,7 +17,9 @@ pub const MAX_MEMORY_CONSTRAINT_LEN: u64 = 64 * 1024 * 1024;
 /// Rules a `memory` guard may carry. The `apply_constraint` MCP schema enum is built from this.
 pub const MEMORY_GUARD_RULES: [&str; 4] = ["no_agent_write", "value_eq", "value_in", "invariant"];
 
-/// Validated `memory` block attached to a human or agent constraint (advisory in v1, C3).
+/// Validated `memory` block attached to a human or agent constraint (C3). Enforced (#503):
+/// `no_agent_write` refuses the agent's memory writes into the range, and `value_eq`,
+/// `value_in` and `invariant` are checked at every stop handed back to the agent.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MemoryConstraintSpec {
     pub target_id: String,
@@ -32,6 +34,17 @@ pub struct MemoryConstraintSpec {
 }
 
 impl MemoryConstraintSpec {
+    /// Whether `[addr, addr + len)` shares a byte with the guarded range (#503). An empty
+    /// write overlaps nothing; ranges ending at `u64::MAX` do not wrap.
+    pub fn overlaps(&self, addr: u64, len: u64) -> bool {
+        // Compare last bytes, inclusive, so a range that ends at the top of the address
+        // space still holds its final byte.
+        len > 0
+            && self.len > 0
+            && addr <= self.addr.saturating_add(self.len - 1)
+            && self.addr <= addr.saturating_add(len - 1)
+    }
+
     pub fn validate(&self) -> Result<(), String> {
         let tid = self.target_id.trim();
         let valid_target = tid
@@ -138,6 +151,8 @@ pub enum EdgeKind {
     ConstrainedBy,
     DerivedFrom,
     EvidencedBy,
+    /// A memory guard's value check failed at a stop: guard node -> process node (#503).
+    Violates,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1489,6 +1504,25 @@ impl IrGraph {
                     "constraint {id} was written by a person; the agent cannot change it (use another key)"
                 ));
             }
+            // A memory guard binds the agent that set it too (#503): re-applying the key
+            // may not move, change or drop the guard, or revive a retired one; only a
+            // person retires a guard (HTTP).
+            if let Some(n) = self.nodes.get(&id) {
+                let old = n
+                    .props
+                    .get("memory")
+                    .and_then(|m| serde_json::from_value::<MemoryConstraintSpec>(m.clone()).ok());
+                let active = n.props.get("active").and_then(Value::as_bool) != Some(false);
+                if let Some(old) = old {
+                    if !active || memory != Some(&old) {
+                        return Err(format!(
+                            "constraint {id} carries a memory guard; the agent cannot move, \
+                             change, drop or revive it (a person retires guards over HTTP; \
+                             use another key for a new guard)"
+                        ));
+                    }
+                }
+            }
         }
         let node_id = self.upsert_node(
             node_kind,
@@ -1620,6 +1654,26 @@ impl IrGraph {
             out.push(row);
         }
         out
+    }
+
+    /// Active `no_agent_write` guards of `target_id` (`pid:N`) that `[addr, addr + len)`
+    /// overlaps (#503), as [`Self::active_memory_guards`] rows.
+    pub fn write_guards_hit(&self, target_id: &str, addr: u64, len: u64) -> Vec<Value> {
+        self.active_memory_guards(Some(target_id))
+            .into_iter()
+            .filter(|g| g["rule"] == "no_agent_write")
+            .filter(|g| {
+                let spec = MemoryConstraintSpec {
+                    target_id: target_id.into(),
+                    addr: g["addr"].as_u64().unwrap_or(0),
+                    len: g["len"].as_u64().unwrap_or(0),
+                    rule: String::new(),
+                    expr: None,
+                    region: None,
+                };
+                spec.overlaps(addr, len)
+            })
+            .collect()
     }
 
     /// Canonical pretty JSON (BTreeMap keys already sorted) for stable diffs.
@@ -2524,6 +2578,140 @@ mod tests {
         )
         .unwrap();
         assert_eq!(g.nodes[&human].props["active"], true);
+    }
+
+    #[test]
+    fn guard_overlap_counts_shared_bytes_only() {
+        let g = MemoryConstraintSpec {
+            target_id: "pid:7".into(),
+            addr: 0x1000,
+            len: 0x10,
+            rule: "no_agent_write".into(),
+            expr: None,
+            region: None,
+        };
+        // Inside, straddling either edge, covering it all.
+        assert!(g.overlaps(0x1000, 1));
+        assert!(g.overlaps(0x100f, 1));
+        assert!(g.overlaps(0xff8, 9));
+        assert!(g.overlaps(0x100f, 8));
+        assert!(g.overlaps(0x0, 0x2000));
+        // Right next to it, and empty writes.
+        assert!(!g.overlaps(0xff8, 8));
+        assert!(!g.overlaps(0x1010, 8));
+        assert!(!g.overlaps(0x1004, 0));
+        // At the top of the address space nothing wraps.
+        let top = MemoryConstraintSpec {
+            addr: u64::MAX - 3,
+            len: 4,
+            ..g.clone()
+        };
+        assert!(top.overlaps(u64::MAX, 1));
+        assert!(!top.overlaps(0, 4));
+        assert!(!g.overlaps(u64::MAX - 1, 8));
+    }
+
+    #[test]
+    fn write_guards_hit_lists_only_active_no_agent_write_guards_of_the_target() {
+        let mut g = IrGraph::default();
+        let spec = |target: &str, addr: u64, rule: &str| MemoryConstraintSpec {
+            target_id: target.into(),
+            addr,
+            len: 8,
+            rule: rule.into(),
+            expr: (rule != "no_agent_write").then(|| "1".into()),
+            region: None,
+        };
+        let add = |g: &mut IrGraph, key: &str, s: MemoryConstraintSpec, src| {
+            g.apply_constraint_with_memory(key, "contract", key, None, None, Some(&s), src, None)
+                .unwrap()
+                .0
+        };
+        let key = add(
+            &mut g,
+            "key",
+            spec("pid:7", 0x1000, "no_agent_write"),
+            ConstraintSource::Human,
+        );
+        add(
+            &mut g,
+            "inv",
+            spec("pid:7", 0x1000, "invariant"),
+            ConstraintSource::Human,
+        );
+        add(
+            &mut g,
+            "other",
+            spec("pid:8", 0x1000, "no_agent_write"),
+            ConstraintSource::Agent,
+        );
+        let mine = add(
+            &mut g,
+            "mine",
+            spec("pid:7", 0x2000, "no_agent_write"),
+            ConstraintSource::Agent,
+        );
+        let ids = |rows: Vec<Value>| -> Vec<String> {
+            rows.iter()
+                .map(|r| r["id"].as_str().unwrap().to_string())
+                .collect()
+        };
+        assert_eq!(
+            ids(g.write_guards_hit("pid:7", 0x1004, 2)),
+            vec![key.clone()]
+        );
+        assert_eq!(
+            ids(g.write_guards_hit("pid:7", 0x2007, 1)),
+            vec![mine.clone()]
+        );
+        assert!(g.write_guards_hit("pid:7", 0x1008, 8).is_empty());
+        assert!(g.write_guards_hit("pid:9", 0x1000, 8).is_empty());
+        let mut both = ids(g.write_guards_hit("pid:7", 0x0, 0x3000));
+        both.sort();
+        let mut want = vec![key.clone(), mine];
+        want.sort();
+        assert_eq!(both, want);
+        g.retire_constraint(&key).unwrap();
+        assert!(g.write_guards_hit("pid:7", 0x1004, 2).is_empty());
+    }
+
+    #[test]
+    fn the_agent_cannot_move_drop_or_revive_its_own_guard() {
+        let mut g = IrGraph::default();
+        let spec = |addr: u64| MemoryConstraintSpec {
+            target_id: "pid:7".into(),
+            addr,
+            len: 8,
+            rule: "no_agent_write".into(),
+            expr: None,
+            region: None,
+        };
+        let apply = |g: &mut IrGraph, text: &str, mem: Option<&MemoryConstraintSpec>| {
+            g.apply_constraint_with_memory(
+                "fence",
+                "contract",
+                text,
+                None,
+                None,
+                mem,
+                ConstraintSource::Agent,
+                None,
+            )
+        };
+        let (id, _) = apply(&mut g, "fence", Some(&spec(0x1000))).unwrap();
+        // Same guard, new words: fine.
+        apply(&mut g, "fence, reworded", Some(&spec(0x1000))).unwrap();
+        for err in [
+            apply(&mut g, "moved", Some(&spec(0x2000))).unwrap_err(),
+            apply(&mut g, "dropped", None).unwrap_err(),
+        ] {
+            assert!(err.contains("memory guard"), "{err}");
+        }
+        assert_eq!(g.write_guards_hit("pid:7", 0x1000, 1).len(), 1);
+        g.retire_constraint(&id).unwrap();
+        let err = apply(&mut g, "revived", Some(&spec(0x1000))).unwrap_err();
+        assert!(err.contains("revive"), "{err}");
+        assert!(g.write_guards_hit("pid:7", 0x1000, 1).is_empty());
     }
 
     /// The review's probe: MCP `apply_constraint` with the key of a person's constraint used

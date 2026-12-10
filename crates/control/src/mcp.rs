@@ -674,7 +674,7 @@ pub fn tool_schemas() -> Value {
         },
         {
             "name": "write_memory",
-            "description": "Write target memory from hex-encoded bytes, or one struct field by name: addr = the instance, type + field (dotted for nested, e.g. hdr.len) + value, and the bytes are encoded from DWARF (scalars only; out-of-range values are refused). For wrong live values / traps: call this to prove the fix under the debugger BEFORE editing source. A live patch proves a fix only for this process; you must still promote it to source (workspace_patch or workspace_write), build and test, and call project before ending the turn.",
+            "description": "Write target memory from hex-encoded bytes, or one struct field by name: addr = the instance, type + field (dotted for nested, e.g. hdr.len) + value, and the bytes are encoded from DWARF (scalars only; out-of-range values are refused). For wrong live values / traps: call this to prove the fix under the debugger BEFORE editing source. A live patch proves a fix only for this process; you must still promote it to source (workspace_patch or workspace_write), build and test, and call project before ending the turn. A write that reaches a byte of a no_agent_write memory guard (list_memory_guards) is refused before anything is written, with error guarded naming the guard and how it was reached (via): by address, through a target sharing the guarded address space, or through another mapping of the same file pages; what cannot be told is refused. Writes next to the range go through.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -797,7 +797,7 @@ pub fn tool_schemas() -> Value {
         },
         {
             "name": "set_breakpoint",
-            "description": "Plant a breakpoint or data watchpoint at addr (a symbol, file:line, address or register expression; *(u64)$rsp at a function entry is the return address). A bare Go function name (main.main) is placed right after its stack check (cmp [r14+0x10]; jbe to runtime.morestack), so a goroutine that grows its stack or is preempted at the check does not stop twice for one call; the frame there is still the entry's (*(u64)$rsp is the return address, arguments in registers) and the result adds function_entry_hex and placement. name+0 stops at the entry itself; a Go function without the check (optimized leaf, nosplit) stays at its entry. kind=software (int3, default), hardware (execute, DR slot), watch_write (stop after a write of len bytes) or watch_rw (after a read or write). Watchpoints share the 4 DR slots with hardware breakpoints; addr must be aligned to len. The stop reports old/new bytes and the instruction after the access. An address inside an instruction of its function is refused for software (pass force) and warned for hardware. Software breakpoints at one address share one int3 (the result lists shares_site_with): a hit raises hit_count of every id there (raw hits, also for an id whose condition is false), each id's condition and action is evaluated, and the stop reports the lowest stopping id as breakpoint_id with the others in also_hit. A hardware and a software breakpoint at one address work the same way: one stop per pass, counted for each id. One instruction that hits several watchpoints is one stop: the lowest stopping id as breakpoint_id, the others in also_hit, and watches with each one's old/new bytes. A hardware execute breakpoint on the instruction after a watched access is folded into that same stop (counted, its condition and action evaluated, its id in also_hit or breakpoint_id). When the target execs, a breakpoint set by symbol or file:line in the main executable is looked up in the new image and planted there; any other breakpoint or watchpoint is removed (the next stop lists both).",
+            "description": "Plant a breakpoint or data watchpoint at addr (a symbol, file:line, address or register expression; *(u64)$rsp at a function entry is the return address). A bare Go function name (main.main) is placed right after its stack check (cmp [r14+0x10]; jbe to runtime.morestack), so a goroutine that grows its stack or is preempted at the check does not stop twice for one call; the frame there is still the entry's (*(u64)$rsp is the return address, arguments in registers) and the result adds function_entry_hex and placement. name+0 stops at the entry itself; a Go function without the check (optimized leaf, nosplit) stays at its entry. kind=software (int3, default), hardware (execute, DR slot), watch_write (stop after a write of len bytes) or watch_rw (after a read or write). Watchpoints share the 4 DR slots with hardware breakpoints; addr must be aligned to len. The stop reports old/new bytes and the instruction after the access. An address inside an instruction of its function is refused for software (pass force) and warned for hardware. Software breakpoints at one address share one int3 (the result lists shares_site_with): a hit raises hit_count of every id there (raw hits, also for an id whose condition is false), each id's condition and action is evaluated, and the stop reports the lowest stopping id as breakpoint_id with the others in also_hit. A hardware and a software breakpoint at one address work the same way: one stop per pass, counted for each id. One instruction that hits several watchpoints is one stop: the lowest stopping id as breakpoint_id, the others in also_hit, and watches with each one's old/new bytes. A hardware execute breakpoint on the instruction after a watched access is folded into that same stop (counted, its condition and action evaluated, its id in also_hit or breakpoint_id). When the target execs, a breakpoint set by symbol or file:line in the main executable is looked up in the new image and planted there; any other breakpoint or watchpoint is removed (the next stop lists both). A software breakpoint inside a no_agent_write memory guard is refused unless the address is in an executable mapping (error guarded); removing one restores the saved byte only while the site still holds 0xCC (original_not_restored otherwise).",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -1053,7 +1053,7 @@ pub fn tool_schemas() -> Value {
         },
         {
             "name": "apply_constraint",
-            "description": "Record an agent-authored constraint in the IR as a Contract or IntentNote with a ConstrainedBy edge, optionally with a memory guard (advisory, see list_memory_guards). A key that names a human-authored constraint is refused.",
+            "description": "Record an agent-authored constraint in the IR as a Contract or IntentNote with a ConstrainedBy edge, optionally with a memory guard (enforced, see list_memory_guards). A key that names a human-authored constraint is refused, and so is re-applying a key that carries a memory guard with a different, no, or a revived guard: a guard binds the agent that set it too, and only a person retires one (HTTP).",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -1064,7 +1064,7 @@ pub fn tool_schemas() -> Value {
                     "expression": { "type": "string", "description": "Optional machine-oriented expression" },
                     "memory": {
                         "type": "object",
-                        "description": "Optional memory guard on a live target's address range. Advisory: recorded in the IR, listed by list_memory_guards and shown to the human; not enforced on write_memory or at stops yet.",
+                        "description": "Optional memory guard on a live target's address range, enforced: no_agent_write refuses write_memory (and every agent memory write) that shares a byte with the range, with error guarded; value_eq / value_in compare the range (at most 8 bytes, unsigned little-endian) to expr's value / to one of expr's comma-separated values, and invariant requires expr (an evaluate expression, e.g. *(u32)0x4010 <= *(u32)0x4014) to be non-zero, at every stop handed back to the agent; failures are stop_reason.guard_violations. Keyed by pid: an exec or exit makes the guard stale (guards_stale).",
                         "properties": {
                             "target_id": { "type": "string", "description": "pid:<n> of the target" },
                             "addr": { "type": ["integer", "string"], "description": "Start address, integer or \"0x..\" hex" },
@@ -1200,7 +1200,7 @@ pub fn tool_schemas() -> Value {
         },
         {
             "name": "list_memory_guards",
-            "description": "List active constraints that carry a memory guard (target_id, addr, len, rule, kind, note).",
+            "description": "List active constraints that carry a memory guard (target_id, addr, len, rule, kind, note, author). Guards are enforced: see apply_constraint. Per guard: stale (exec or exited) when its target exec'd or exited, and petard_int3_sites, the software breakpoints Petard keeps planted inside the range (Petard's own int3 bytes are allowed in a guarded range, and listed here).",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -1384,6 +1384,19 @@ where
                     "id": id,
                     "error": { "code": e.code, "message": e.message, "data": e.data }
                 }),
+                // A write a memory guard refused (#503): `data` names the guard.
+                None if err.downcast_ref::<crate::debug::GuardedWrite>().is_some() => {
+                    let e = err.downcast_ref::<crate::debug::GuardedWrite>().unwrap();
+                    json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "error": {
+                            "code": crate::debug::GUARDED_CODE,
+                            "message": e.message,
+                            "data": e.data
+                        }
+                    })
+                }
                 None => json!({
                     "jsonrpc": "2.0",
                     "id": id,
@@ -2347,6 +2360,10 @@ pub(crate) async fn call_tool_with_meta(
                         project_id.as_deref(),
                     )
                     .map_err(|e| anyhow::anyhow!(e))?;
+                if memory.is_some() {
+                    // Applied again: it binds the target it names now (#845).
+                    app.session.guard_applied(&node_id);
+                }
                 app.emit_constraints();
                 Ok(json!({
                     "ok": true,
@@ -2357,7 +2374,8 @@ pub(crate) async fn call_tool_with_meta(
             }
             "list_memory_guards" => {
                 let target = args.get("target").and_then(|v| v.as_str());
-                let guards = app.session.ir.active_memory_guards(target);
+                let mut guards = app.session.ir.active_memory_guards(target);
+                app.session.annotate_memory_guards(&mut guards);
                 Ok(json!({
                     "guards": guards,
                     "count": guards.len(),
