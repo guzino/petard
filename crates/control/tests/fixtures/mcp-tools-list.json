@@ -65,6 +65,13 @@
             ],
             "type": "string"
           },
+          "stdin": {
+            "description": "The target's stdin (#495). Absent or \"null\": /dev/null. {\"text\": string}: the text through a pipe, then end of file (a large text is flushed as the target reads; launch never waits). {\"file\": path}: a regular file of the project, relative to the project root, opened read-only (seekable): no absolute path, no .., no symlink on the way, no hard-linked file (nlink > 1 is refused); hashed as a stream up to 256 MiB, above that sha256 is null with a note. \"pipe\": a pipe that write_stdin feeds. \"pty\": a new pseudo-terminal of the sandbox (never a host terminal) as the target's controlling terminal and its stdin, stdout and stderr (isatty is true; its output, echo included, is read_output's stdout and stderr is merged into it; write_stdin \"\\u0003\" sends SIGINT through the line discipline). The result's stdin {mode, bytes, sha256 (text and file), file, tty, writes} is also on the IR process node; write_stdin appends {bytes, sha256, eof} to writes.",
+            "type": [
+              "string",
+              "object"
+            ]
+          },
           "stop_at_exit": {
             "default": "process",
             "description": "Stop at the process exit (kind=exiting, after atexit handlers ran; cannot be cancelled), also at each thread exit (threads: kind=thread_exiting), or never",
@@ -226,6 +233,32 @@
         "type": "object"
       },
       "name": "signal_policy"
+    },
+    {
+      "description": "Write to the active target's stdin when it was launched with stdin \"pipe\" or \"pty\" (#495); any other target is refused. What the pipe (or the pty's input queue) has room for is written at once, the rest is kept and flushed by a writer thread as the target reads: the call never waits for the target, which may be stopped. Returns written (bytes in the pipe now), pending (bytes still waiting), closed, mode and record {bytes, sha256, eof}, also appended to the launch's stdin.writes and the IR process node (at most 256 records; writes_not_recorded counts the rest). eof: after data, close the pipe once it is flushed, so the target reads end of file (later writes fail); on a pty it sends the end-of-file character ^D instead. On a pty the line discipline applies: \"\\u0003\" (^C) sends SIGINT to the target, which stops continue as a signal under signal_policy, and input is echoed into the output. read_output's stdin {mode, accepted, delivered, pending, closed} shows the progress. reset and detach close the write end. A write after the target closed its end fails (EPIPE) and leaves nothing pending. While a continue runs, write_stdin is not refused as target_running: it goes straight to the pipe or pty (the tracer is not involved), with while_running true, so a target blocked in read(0) is fed and that continue returns at its next stop. Op events show only bytes=N [hex] [eof], never the data.",
+      "inputSchema": {
+        "properties": {
+          "data": {
+            "description": "Bytes to write: the string's UTF-8, or with hex true its hex digits",
+            "type": "string"
+          },
+          "eof": {
+            "default": false,
+            "description": "End the input after data (pipe: close it once flushed; pty: send ^D)",
+            "type": "boolean"
+          },
+          "hex": {
+            "default": false,
+            "description": "data is hex (\"0a00ff\"), for bytes that are not UTF-8",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "data"
+        ],
+        "type": "object"
+      },
+      "name": "write_stdin"
     },
     {
       "description": "Queue a signal for the stopped target, sent from Petard's pid (SIGUSR1 to dump state, SIGTERM to exercise shutdown, SIGINT to a REPL). Nothing runs: the next continue sees it as signal_policy says; a stop signal is reported first as kind=signal with siginfo.sender_pid = Petard's pid, then continue delivers it (or continue {signal: \"suppress\"} drops it). Without tid it is process-directed (kill, SI_USER): any thread not blocking it takes it, and the stop names that thread. With tid it goes to that thread (tgkill, SI_TKILL). With value it is queued with SI_QUEUE and that si_value (rt_tgsigqueueinfo / rt_sigqueueinfo). SIGSTOP is refused (use stop) and SIGKILL too (it ends the target at once with nothing to report: use reset). Returns {queued, status (\"queued; delivered on next continue\", or why not), next, signal, tid, directed (thread|process), code_name, sender_pid, value, blocked (the target's signal mask holds it pending), policy {stop, pass}}. Recorded in signal_events on the IR process node.",

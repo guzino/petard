@@ -455,10 +455,19 @@ async fn mcp_calls_work_after_an_unanswered_timeout() {
     use std::time::Duration;
     let _serial = crate::tracer::TEST_SERIAL.lock().await;
     let (state, _root) = pthread_state("debug-468-unanswered-timeout", "hang", HANG_FIXTURE).await;
-    let gate = state.lock().await.session.interrupt_gate();
+    let (gate, events, debugger_lease) = {
+        let app = state.lock().await;
+        (
+            app.session.interrupt_gate(),
+            app.events.clone(),
+            Arc::clone(&app.debugger_lease),
+        )
+    };
     let addr = serve(&crate::mcp::McpCtx {
         state: Arc::clone(&state),
         gate,
+        events,
+        debugger_lease,
     })
     .await;
     let mut client = Client::connect(addr).await;
