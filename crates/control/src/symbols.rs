@@ -168,10 +168,11 @@ pub struct ElfInfo {
     tls: HashSet<String>,
     /// Loaded sections as `(link-time start, size, name)`, sorted by start.
     sections: Vec<(u64, u64, String)>,
-    files: Vec<String>,
-    lines: Vec<LineRow>,
-    /// Why `lines` is empty: no `.debug_line`, or DWARF that failed to decompress or parse.
-    dwarf_error: Option<DwarfProblem>,
+    /// Read at parse time from the file's own DWARF; from a separate debug file at first use,
+    /// through [`DEBUG_LINE_TABLES`].
+    line_table: std::sync::OnceLock<Arc<LineTable>>,
+    /// The separate debug file's bytes and identity until its line table is read.
+    pending_lines: Mutex<Option<(Vec<u8>, Option<DwarfFileId>)>>,
     build_id: Option<Vec<u8>>,
     /// Where the DWARF behind `lines`, the static symbols and the types comes from (#433).
     debug_source: DebugSource,
@@ -194,7 +195,89 @@ struct DwarfProblem {
     text: String,
 }
 
+/// Line tables of separate debug files by the debug file's identity, shared by every
+/// session: glibc's has about 290k rows, read once rather than at each launch (#433).
+static DEBUG_LINE_TABLES: FileCache<LineTable> = FileCache::with_capacity(8);
+
+/// One module's DWARF line table.
+#[derive(Default)]
+struct LineTable {
+    files: Vec<String>,
+    lines: Vec<LineRow>,
+    /// Why `lines` is empty: no `.debug_line`, or DWARF that failed to decompress or parse.
+    dwarf_error: Option<DwarfProblem>,
+}
+
+impl LineTable {
+    /// The line table of `file` (module `path`; `debug_path` when `file` is its separate
+    /// debug file). `missing` says why there is none when `file` has no `.debug_line`.
+    fn read(
+        path: &str,
+        file: &object::File<'_>,
+        debug_path: Option<&str>,
+        missing: String,
+    ) -> Self {
+        if file.section_by_name(".debug_line").is_none() {
+            let missing = DwarfProblem {
+                missing: true,
+                text: missing,
+            };
+            return Self {
+                dwarf_error: Some(missing),
+                ..Self::default()
+            };
+        }
+        match read_line_table(file, file.is_little_endian()) {
+            Ok((files, lines)) => Self {
+                files,
+                lines,
+                dwarf_error: None,
+            },
+            Err(e) => {
+                tracing::debug!("{path}: no DWARF line table: {e:#}");
+                let text = match debug_path {
+                    Some(d) => format!("debug file {d}: {e:#}"),
+                    None => format!("{e:#}"),
+                };
+                let unreadable = DwarfProblem {
+                    missing: false,
+                    text,
+                };
+                Self {
+                    dwarf_error: Some(unreadable),
+                    ..Self::default()
+                }
+            }
+        }
+    }
+}
+
 impl ElfInfo {
+    /// The line table, read from the separate debug file on first use.
+    fn line_table(&self) -> &LineTable {
+        self.line_table.get_or_init(|| {
+            let (data, id) = lock(&self.pending_lines).take().unwrap_or_default();
+            let debug_path = self.debug_file.as_deref().unwrap_or_default();
+            let build = || match object::File::parse(&*data) {
+                Ok(file) => {
+                    let missing = format!("its debug file {debug_path} has no .debug_line section");
+                    LineTable::read(&self.path, &file, Some(debug_path), missing)
+                }
+                Err(e) => LineTable {
+                    dwarf_error: Some(DwarfProblem {
+                        missing: false,
+                        text: format!("debug file {debug_path}: parse ELF: {e}"),
+                    }),
+                    ..LineTable::default()
+                },
+            };
+            match id {
+                Some(id) => DEBUG_LINE_TABLES.get_or_build(&id, build),
+                None => Arc::new(build()),
+            }
+        })
+    }
+
     #[cfg(test)]
     fn parse(path: &str, data: &[u8]) -> Result<Self> {
         Self::parse_with_meta(path, data, None)
@@ -215,6 +298,7 @@ impl ElfInfo {
             let (lookup, found) = debug_file::separate_debug_file(path, meta, &file);
             (Some(lookup), found)
         };
+        let mut debug = debug;
         let debug_elf = match &debug {
             Some(d) => Some(object::File::parse(&*d.data).context("parse debug file")?),
             None => None,
@@ -237,9 +321,11 @@ impl ElfInfo {
             &mut tls,
         );
         // A stripped library keeps only `.dynsym`; its debug file's `.symtab` names the
-        // static functions (`_int_free`).
+        // static functions (`_int_free`). Only functions: its file-local data (ld.so's own
+        // `environ`) would make names the program and libc define ambiguous.
         if let Some(debug) = &debug_elf {
-            add_symbols(debug.symbols().map(|s| (false, s)), &mut syms, &mut tls);
+            let functions = debug.symbols().filter(|s| s.kind() == SymbolKind::Text);
+            add_symbols(functions.map(|s| (false, s)), &mut syms, &mut tls);
         }
         syms.extend(plt_stubs(&file));
         // The raw name last, so the `.symtab` and `.dynsym` entries of one symbol are
@@ -279,35 +365,26 @@ impl ElfInfo {
             .collect();
         sections.sort();
         let little_endian = file.is_little_endian();
-        let dwarf_file = debug_elf.as_ref().unwrap_or(&file);
-        let (files, lines, dwarf_error) = if dwarf_file.section_by_name(".debug_line").is_none() {
-            let text = match (&debug_lookup, &debug) {
-                (Some(lookup), None) => lookup.missing_reason(".debug_line"),
-                (_, Some(d)) => format!("its debug file {} has no .debug_line section", d.path),
-                (None, None) => "no .debug_line section (stripped or built without -g)".into(),
+        // A separate debug file's line table is read at its first use, not here: glibc's
+        // is large, and a stop that never shows a libc frame should not pay for it.
+        let debug_id = debug.as_ref().zip(debug_elf.as_ref()).and_then(|(d, elf)| {
+            d.unchanged
+                .then(|| DwarfFileId::new(&d.path, &d.meta, elf.build_id().ok().flatten()))
+        });
+        drop(debug_elf);
+        let line_table = std::sync::OnceLock::new();
+        let pending_lines = Mutex::new(
+            debug
+                .as_mut()
+                .map(|d| (std::mem::take(&mut d.data), debug_id)),
+        );
+        if debug.is_none() {
+            let missing = match &debug_lookup {
+                Some(lookup) => lookup.missing_reason(".debug_line"),
+                None => "no .debug_line section (stripped or built without -g)".into(),
             };
-            let missing = DwarfProblem {
-                missing: true,
-                text,
-            };
-            (Vec::new(), Vec::new(), Some(missing))
-        } else {
-            match read_line_table(dwarf_file, little_endian) {
-                Ok((files, lines)) => (files, lines, None),
-                Err(e) => {
-                    tracing::debug!("{path}: no DWARF line table: {e:#}");
-                    let text = match &debug {
-                        Some(d) => format!("debug file {}: {e:#}", d.path),
-                        None => format!("{e:#}"),
-                    };
-                    let unreadable = DwarfProblem {
-                        missing: false,
-                        text,
-                    };
-                    (Vec::new(), Vec::new(), Some(unreadable))
-                }
-            }
-        };
+            let _ = line_table.set(Arc::new(LineTable::read(path, &file, None, missing)));
+        }
         let (debug_source, debug_file) = match &debug {
             Some(d) => (d.via, Some(d.path.clone())),
             None if inline => (DebugSource::Inline, None),
@@ -333,9 +410,8 @@ impl ElfInfo {
             data_relocs: data_relocations(&file),
             symbolic: binds_symbolically(&file),
             sections,
-            files,
-            lines,
-            dwarf_error,
+            line_table,
+            pending_lines,
             build_id,
             debug_source,
             debug_file,
@@ -363,8 +439,8 @@ impl ElfInfo {
             .flat_map(|l| l.rejected())
             .map(|c| json!({ "path": c.path, "via": c.via.as_str(), "reason": c.rejected }))
             .collect();
-        let has_lines = !self.lines.is_empty();
-        let note = match (&self.dwarf_error, lookup) {
+        let has_lines = !self.line_table().lines.is_empty();
+        let note = match (&self.line_table().dwarf_error, lookup) {
             (Some(p), _) if !p.missing => Some(p.text.clone()),
             (_, Some(l)) if self.debug_source == DebugSource::None => {
                 Some(l.missing_reason(".debug_info"))
@@ -414,8 +490,8 @@ impl ElfInfo {
             .rev()
             .find(|s| s.func)
             .map(|s| s.addr);
-        let idx = self.lines.partition_point(|r| r.addr <= addr);
-        let row = self.lines[..idx]
+        let idx = self.line_table().lines.partition_point(|r| r.addr <= addr);
+        let row = self.line_table().lines[..idx]
             .iter()
             .rev()
             .find(|r| !r.end_sequence)
@@ -425,8 +501,11 @@ impl ElfInfo {
 
     /// `(file, line)` for a link-time address from the DWARF line table.
     fn line_at(&self, addr: u64) -> Option<(&str, u32)> {
-        let row = line_row_at(&self.lines, addr)?;
-        Some((self.files.get(row.file as usize)?.as_str(), row.line))
+        let row = line_row_at(&self.line_table().lines, addr)?;
+        Some((
+            self.line_table().files.get(row.file as usize)?.as_str(),
+            row.line,
+        ))
     }
 
     /// Index of the symbol named `name`: demangled, mangled, or a C++ name without
@@ -474,21 +553,25 @@ impl ElfInfo {
             !row.end_sequence
                 && row.line != 0
                 && self
+                    .line_table()
                     .files
                     .get(row.file as usize)
                     .is_some_and(|path| path_matches(path, file))
         };
-        let first = self.lines.partition_point(|r| r.addr < addr);
-        self.lines[first..]
+        let first = self.line_table().lines.partition_point(|r| r.addr < addr);
+        self.line_table().lines[first..]
             .iter()
             .take_while(|r| r.addr == addr)
             .any(in_file)
-            || line_row_at(&self.lines, addr).is_some_and(in_file)
+            || line_row_at(&self.line_table().lines, addr).is_some_and(in_file)
     }
 
     /// Whether the line table names source file `file` (matched by path suffix).
     fn has_source_file(&self, file: &str) -> bool {
-        self.files.iter().any(|path| path_matches(path, file))
+        self.line_table()
+            .files
+            .iter()
+            .any(|path| path_matches(path, file))
     }
 
     /// One row per address of the symbols named `name`, as [`Self::find_by_name`] matches
@@ -593,6 +676,7 @@ impl ElfInfo {
     /// Lowest statement address for `file:line`, matching the file by path suffix.
     fn addr_for_line(&self, file: &str, line: u32) -> Option<u64> {
         let file_ids: Vec<u32> = self
+            .line_table()
             .files
             .iter()
             .enumerate()
@@ -603,7 +687,8 @@ impl ElfInfo {
             return None;
         }
         let pick = |stmt_only: bool| {
-            self.lines
+            self.line_table()
+                .lines
                 .iter()
                 .filter(|r| {
                     !r.end_sequence
@@ -826,6 +911,9 @@ fn read_line_table(
 }
 
 /// `.debug_line` rows of every unit, with file names interned.
+/// File indexes past this (a corrupt line program) are looked up again on every row.
+const MAX_CACHED_FILE_INDEX: usize = 1 << 16;
+
 fn read_line_rows(dwarf: &gimli::Dwarf<Reader<'_>>) -> Result<(Vec<String>, Vec<LineRow>)> {
     let mut files: Vec<String> = Vec::new();
     let mut interned: HashMap<String, u32> = HashMap::new();
@@ -840,12 +928,15 @@ fn read_line_rows(dwarf: &gimli::Dwarf<Reader<'_>>) -> Result<(Vec<String>, Vec<
             .comp_dir
             .map(|d| d.to_string_lossy().into_owned())
             .unwrap_or_default();
-        let mut file_cache: HashMap<u64, u32> = HashMap::new();
+        // By file index (small and dense): a hash lookup per row dominated reading glibc's
+        // 290k rows (#433).
+        let mut file_cache: Vec<Option<u32>> = Vec::new();
         let mut sequence = Vec::new();
         let mut rows = program.rows();
         while let Some((header, row)) = rows.next_row().context(".debug_line program")? {
-            let file_id = match file_cache.get(&row.file_index()) {
-                Some(id) => *id,
+            let index = usize::try_from(row.file_index()).unwrap_or(usize::MAX);
+            let file_id = match file_cache.get(index).copied().flatten() {
+                Some(id) => id,
                 None => {
                     let Some(entry) = row.file(header) else {
                         // The end row still closes its sequence; its file is never read.
@@ -881,7 +972,12 @@ fn read_line_rows(dwarf: &gimli::Dwarf<Reader<'_>>) -> Result<(Vec<String>, Vec<
                         files.push(path);
                         next
                     });
-                    file_cache.insert(row.file_index(), id);
+                    if index < MAX_CACHED_FILE_INDEX {
+                        if file_cache.len() <= index {
+                            file_cache.resize(index + 1, None);
+                        }
+                        file_cache[index] = Some(id);
+                    }
                     id
                 }
             };
@@ -2444,7 +2540,7 @@ impl Resolver {
         }
         let mut without_dwarf = 0;
         for m in &self.modules {
-            match &m.info.dwarf_error {
+            match &m.info.line_table().dwarf_error {
                 Some(p) if m.is_main || !p.missing => {
                     notes.push(format!("{}: {}", m.info.path, p.text))
                 }
@@ -3419,8 +3515,8 @@ mod tests {
     fn undecompressable_line_table_is_kept_as_the_dwarf_error() {
         let data = elf_with_compressed_section(".debug_line", ELFCOMPRESS_ZLIB, 64, b"junk");
         let info = ElfInfo::parse("/t/bad", &data).unwrap();
-        assert!(info.lines.is_empty());
-        let problem = info.dwarf_error.unwrap();
+        assert!(info.line_table().lines.is_empty());
+        let problem = info.line_table().dwarf_error.clone().unwrap();
         assert!(!problem.missing);
         assert!(
             problem
@@ -3431,7 +3527,7 @@ mod tests {
         );
         let plain = elf_with_compressed_section(".comment", ELFCOMPRESS_ZLIB, 64, b"junk");
         let info = ElfInfo::parse("/t/stripped", &plain).unwrap();
-        let problem = info.dwarf_error.unwrap();
+        let problem = info.line_table().dwarf_error.clone().unwrap();
         assert!(problem.missing);
         assert_eq!(
             problem.text,
