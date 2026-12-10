@@ -142,7 +142,7 @@ def main() -> int:
             "upload_path": up_proj.get("id"),
             "upload_b64": up2["project"]["id"],
             "github": gh_proj.get("id"),
-            "github_path": str(dest),
+            "github_path": gh_proj.get("workspace_path"),
             "files_upload": len(list(host_dest.rglob("*"))),
             "files_github": len(list(host_gh.rglob("*"))),
         },

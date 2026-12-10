@@ -10,7 +10,11 @@ import urllib.error
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from _host_turn import assert_stub_turn_done  # noqa: E402
+from _host_turn import (  # noqa: E402
+    assert_chat_turn_done,
+    assert_stub_turn_done,
+    live_provider,
+)
 from _human_sign import start_host  # noqa: E402  signs the human-only attach
 from petard_mcp import SurfaceClient  # noqa: E402
 
@@ -22,6 +26,8 @@ def main() -> int:
 
     code, st0 = client.request("GET", "/api/host/status")
     assert code == 200 and "provider" in st0, st0
+    # A live provider's chat turn must end idle; the stub's may end in the gate's refusal.
+    live = live_provider(st0)
 
     # Attach is human-only (#778): signed with a test key, or skipped without one.
     attached = start_host(client.base)
@@ -56,7 +62,7 @@ def main() -> int:
     )
     assert code == 200, chat
     after = client.wait_idle()
-    chat_turn = assert_stub_turn_done(after)
+    chat_turn = assert_chat_turn_done(after, live)
 
     _, events = client.request("GET", "/events/recent")
     after_ops = len(
