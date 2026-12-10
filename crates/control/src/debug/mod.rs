@@ -72,6 +72,7 @@ mod fault;
 mod file_image;
 mod force_return;
 mod fp_regs;
+mod heap_glibc;
 mod hit_log;
 mod hwdebug;
 mod ir_sync;
