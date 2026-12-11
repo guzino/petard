@@ -94,7 +94,15 @@ pub(super) struct Pending {
 }
 
 impl Pending {
+    /// An i386 call's number and arguments are their low 32 bits, as the kernel and the
+    /// profile's 32-bit rules read them, wherever they come from (#866): an entry stop
+    /// reports the full registers, and `int 0x80` from 64-bit code may leave garbage in
+    /// their upper halves.
     fn new(abi: CallAbi, nr: u64, args: [u64; 6], ip: u64) -> Option<Self> {
+        let (nr, args) = match abi {
+            CallAbi::I386 => (nr & 0xffff_ffff, args.map(|a| a & 0xffff_ffff)),
+            _ => (nr, args),
+        };
         let name = abi.name(nr);
         let profile = crate::sandbox_profile::container().ok()?;
         let denied = name
@@ -436,7 +444,7 @@ impl DebugSession {
         let via = self.active_slot().ok()?.mem_task();
         let mut code = [0u8; 2];
         read_proc_mem(via, regs.rip, &mut code).ok()?;
-        let lo = |r: u64| r & 0xffff_ffff;
+        // `Pending::new` masks an i386 call's number and arguments to 32 bits.
         let (abi, args) = match code {
             [0x0f, 0x05] => (
                 call_abi(0, regs.rax),
@@ -444,16 +452,11 @@ impl DebugSession {
             ),
             [0xcd, 0x80] | [0x0f, 0x34] => (
                 CallAbi::I386,
-                [regs.rbx, regs.rcx, regs.rdx, regs.rsi, regs.rdi, regs.rbp].map(lo),
+                [regs.rbx, regs.rcx, regs.rdx, regs.rsi, regs.rdi, regs.rbp],
             ),
             _ => return None,
         };
-        let nr = if abi == CallAbi::I386 {
-            lo(regs.rax)
-        } else {
-            regs.rax
-        };
-        Pending::new(abi, nr, args, regs.rip + 2)
+        Pending::new(abi, regs.rax, args, regs.rip + 2)
     }
 
     /// After the step `audit_step_probe` saw run a call: judge it by rax, when the
@@ -694,6 +697,24 @@ mod tests {
         let c = Pending::new(CallAbi::I386, 310, [0x1000_0000, 0, 0, 0, 0, 0], 0).unwrap();
         assert_eq!((c.name, c.denied), (Some("unshare"), Some(EPERM)));
         assert!(p.allows("getppid", &[0; 6]));
+    }
+
+    // #866: an i386 call's upper register halves are not its arguments.
+    #[test]
+    fn i386_arguments_are_their_low_32_bits() {
+        let garbage = 0xdead_beef_0000_0000u64;
+        let c = Pending::new(CallAbi::I386, garbage | 136, [garbage | 0xffff_ffff; 6], 0).unwrap();
+        assert_eq!((c.nr, c.name), (136, Some("personality")));
+        assert_eq!(c.args, [0xffff_ffff; 6]);
+        assert_eq!(c.denied, None, "personality(0xffffffff) is allowed");
+        let x64 = Pending::new(CallAbi::X86_64, 135, [garbage | 0xffff_ffff; 6], 0).unwrap();
+        assert_eq!(x64.name, Some("personality"));
+        assert_eq!(
+            x64.args[0],
+            garbage | 0xffff_ffff,
+            "x86_64 keeps all 64 bits"
+        );
+        assert!(x64.denied.is_some());
     }
 
     #[test]
