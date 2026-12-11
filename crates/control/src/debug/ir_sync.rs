@@ -37,6 +37,7 @@ impl DebugSession {
         self.symbols.forget_process(pid.as_raw());
         self.dirty.forget(pid.as_raw(), state);
         self.module_sigs.remove(&pid.as_raw());
+        self.plan_forget_pid(pid.as_raw());
         self.targets.remove(&pid.as_raw());
         if self.active_pid == Some(pid.as_raw()) {
             self.active_pid = self.targets.keys().next().copied();
@@ -135,6 +136,10 @@ impl DebugSession {
 
     pub(super) fn sync_ir_breakpoints(&mut self) {
         let process_id = self.ir.process_node_id();
+        if let Some(pid) = self.active_pid {
+            self.fold_plan_hits(pid);
+        }
+        let mut specs = BTreeMap::new();
         let bps: Vec<_> = self
             .active_slot()
             .map(|s| {
@@ -142,14 +147,19 @@ impl DebugSession {
                     .values()
                     .filter(|b| !is_internal_bp(b.id))
                     .map(|b| {
+                        // A kept spec's node is the same in every run (#438).
+                        if let Some(n) = b.plan_id.and_then(|p| self.bp_plan.node(p)) {
+                            specs.insert(b.id, n);
+                        }
                         let kind = b.kind.name().to_string();
                         (b.id, b.addr, b.enabled, b.hit_count, kind, b.hw_slot)
                     })
                     .collect()
             })
             .unwrap_or_default();
+        let kept = self.bp_plan.ir_keys();
         self.ir
-            .sync_breakpoints(bps.into_iter(), process_id.as_deref());
+            .sync_breakpoints_with_specs(bps.into_iter(), &specs, &kept, process_id.as_deref());
         self.ir_scope_props();
         if let Ok(slot) = self.active_slot() {
             let shadow = self.breakpoint_shadow();

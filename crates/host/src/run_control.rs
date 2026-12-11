@@ -140,10 +140,10 @@ pub struct ToolClass {
 pub fn classify(tool: &str) -> ToolClass {
     let (class, checkpoint, intrusive) = match tool {
         "workspace_list" | "workspace_read" | "facts_read" | "get_regs" | "maps"
-        | "read_memory" | "runtime_info" | "breakpoint_limits" | "snapshot_ir"
-        | "snapshot_ir_delta" | "list_targets" | "list_threads" | "list_processes"
-        | "list_snapshots" | "evaluate" | "update_todos" | "ask_user" | "heap_chunk"
-        | "heap_bins" => ("observe", false, false),
+        | "read_memory" | "runtime_info" | "breakpoint_limits" | "list_breakpoints"
+        | "snapshot_ir" | "snapshot_ir_delta" | "list_targets" | "list_threads"
+        | "list_processes" | "list_snapshots" | "evaluate" | "update_todos" | "ask_user"
+        | "heap_chunk" | "heap_bins" => ("observe", false, false),
         // Memory scans (#505): they read the stopped target, never write it.
         "search_memory" | "who_points_to" | "telescope" => ("observe", false, false),
         // Where each module's debug info comes from (#433): read-only.
@@ -952,6 +952,7 @@ mod tests {
         "remove_breakpoint",
         "catch_syscall",
         "breakpoint_limits",
+        "list_breakpoints",
         "runtime_info",
         "debug_info_status",
         "evaluate",
