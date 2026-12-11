@@ -130,8 +130,10 @@ struct ProcmapQuery {
 /// `_IOWR('f', 17, struct procmap_query)`.
 const PROCMAP_QUERY: u64 =
     (3 << 30) | ((std::mem::size_of::<ProcmapQuery>() as u64) << 16) | ((b'f' as u64) << 8) | 17;
+/// `PROCMAP_QUERY_VMA_READABLE`.
+pub const PROCMAP_VMA_READABLE: u64 = 0x1;
 /// `PROCMAP_QUERY_VMA_WRITABLE`.
-const PROCMAP_VMA_WRITABLE: u64 = 0x2;
+pub const PROCMAP_VMA_WRITABLE: u64 = 0x2;
 
 /// `PROCMAP_QUERY` answered `ENOTTY` (before Linux 6.11): not asked again.
 static NO_PROCMAP_QUERY: AtomicBool = AtomicBool::new(false);
@@ -140,10 +142,19 @@ static NO_PROCMAP_QUERY: AtomicBool = AtomicBool::new(false);
 /// `None` when it cannot be told: no mapping there, unreadable maps, or a kernel without
 /// the ioctl (the caller then assumes the page may be written).
 fn writable_at(pid: i32, addr: u64) -> Option<bool> {
+    let (_, flags) = vma_at(pid, addr).ok()??;
+    Some(flags & PROCMAP_VMA_WRITABLE != 0)
+}
+
+/// The mapping of `pid` (a process or one of its threads) holding `addr`, from
+/// `PROCMAP_QUERY`: `Ok(Some((end, flags)))` (`PROCMAP_VMA_*` flags), `Ok(None)` when no
+/// mapping holds it, `Err(())` when it cannot be asked (a kernel without the ioctl, before
+/// Linux 6.11, or unreadable maps).
+pub fn vma_at(pid: i32, addr: u64) -> Result<Option<(u64, u64)>, ()> {
     if NO_PROCMAP_QUERY.load(Ordering::Relaxed) {
-        return None;
+        return Err(());
     }
-    let f = File::open(format!("/proc/{pid}/maps")).ok()?;
+    let f = File::open(format!("/proc/{pid}/maps")).map_err(|_| ())?;
     let mut q = ProcmapQuery {
         size: std::mem::size_of::<ProcmapQuery>() as u64,
         query_addr: addr,
@@ -153,15 +164,16 @@ fn writable_at(pid: i32, addr: u64) -> Option<bool> {
     // buffers are not asked for (sizes 0).
     let n = unsafe { libc::ioctl(f.as_raw_fd(), PROCMAP_QUERY as _, &mut q) };
     if n == 0 {
-        return Some(q.vma_flags & PROCMAP_VMA_WRITABLE != 0);
+        return Ok(Some((q.vma_end, q.vma_flags)));
     }
-    if matches!(
-        io::Error::last_os_error().raw_os_error(),
-        Some(libc::ENOTTY | libc::EINVAL)
-    ) {
-        NO_PROCMAP_QUERY.store(true, Ordering::Relaxed);
+    match io::Error::last_os_error().raw_os_error() {
+        Some(libc::ENOENT) => Ok(None),
+        Some(libc::ENOTTY | libc::EINVAL) => {
+            NO_PROCMAP_QUERY.store(true, Ordering::Relaxed);
+            Err(())
+        }
+        _ => Err(()),
     }
-    None
 }
 
 /// How the soft-dirty bits are read.

@@ -893,9 +893,27 @@ impl Parser<'_, '_> {
         if self.s.get(self.i) == Some(&b'!') && next.is_some_and(|c| ident_start(c) || c == b'`') {
             self.i += 1;
             let (name, quoted) = self.name_part()?;
-            return Ok((Some(first), name, quoted));
+            return Ok((Some(first), self.file_qualified(name, quoted)?, quoted));
         }
-        Ok((None, first, quoted))
+        let name = self.file_qualified(first, quoted)?;
+        Ok((None, name, quoted))
+    }
+
+    /// `file.c:name` (#881), as symbol lookups write a file-qualified name: `name` read
+    /// so far is the file when it holds a `.` and one `:` (not `::`) follows, then a name.
+    /// The grammar has no other single `:`, so this takes nothing else.
+    fn file_qualified(&mut self, name: String, quoted: bool) -> Result<String> {
+        let colon = self.s.get(self.i) == Some(&b':');
+        let next = self.s.get(self.i + 1).copied();
+        if quoted || !colon || !name.contains('.') || next == Some(b':') {
+            return Ok(name);
+        }
+        if !next.is_some_and(|c| ident_start(c) || c == b'`') {
+            return Ok(name);
+        }
+        self.i += 1;
+        let (rest, _) = self.name_part()?;
+        Ok(format!("{name}:{rest}"))
     }
 
     /// Resolve `module!name` (written as `written`) once per expression: its index in
@@ -1585,7 +1603,7 @@ mod tests {
             },
             (Some(FILE_LINE_MODULE), _) => return Ok(None),
             (_, "caller") => data(0x1000, 8),
-            (_, "g8" | "rip" | "operator+") => data(0x1000, 8),
+            (_, "g8" | "rip" | "operator+" | "f.c:g8") => data(0x1000, 8),
             (_, "g4") => data(0x1000, 4),
             (_, "g2") => data(0x1000, 2),
             (_, "g1") => data(0x1000, 1),
@@ -1638,6 +1656,10 @@ mod tests {
         assert_eq!(v("ns::count"), 0xC3C3_C3C3);
         assert_eq!(v("runtime.allgs"), 0xC3C3_C3C3);
         assert_eq!(v("type..eq.T"), 0xC3C3_C3C3);
+        // `file.c:name`, as the resolver suggests for a name several units define (#881).
+        assert_eq!(v("&f.c:g8"), 0x1000);
+        assert_eq!(v("f.c:g8+1"), 0x2001);
+        assert_eq!(v("&prog!f.c:g8"), 0x1000);
         assert_eq!(v("`operator+`"), 0x2000, "backticks quote any name");
         // Registers win; `$` forces a register, backticks a symbol.
         assert_eq!(v("rip"), 0x401000);

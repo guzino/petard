@@ -201,3 +201,184 @@ async fn thread_census_finds_abba_cycle_and_names_waits() {
     assert_eq!(wide["cycles"], json!([cycle]), "{wide}");
     tool(&state, "reset", json!({})).await;
 }
+
+/// 260 threads wait on `g_m`, which `main` holds while it sleeps.
+const MANY_FIXTURE: &str = r#"#include <pthread.h>
+#include <unistd.h>
+
+pthread_mutex_t g_m = PTHREAD_MUTEX_INITIALIZER;
+
+static void *waiter(void *x) {
+    pthread_mutex_lock(&g_m);
+    return x;
+}
+
+int main(void) {
+    pthread_t t[260];
+    pthread_mutex_lock(&g_m);
+    for (int i = 0; i < 260; i++) pthread_create(&t[i], 0, waiter, 0);
+    sleep(100);
+    return 0;
+}
+"#;
+
+// #830, 1: a census of 261 threads costs about one list_threads, not 16 ms a thread.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn thread_census_of_261_threads_is_fast() {
+    let _serial = crate::tracer::TEST_SERIAL.lock().await;
+    let (state, _root) = pthread_state("debug-thread-census-many", "many", MANY_FIXTURE).await;
+    let launched = tool(&state, "launch", json!({ "binary": "many" })).await;
+    let pid = launched["pid"].as_i64().unwrap();
+    let stop = tool(&state, "continue", json!({ "timeout_ms": 1500 })).await;
+    assert_eq!(stop["stop_reason"]["kind"], "timeout", "{stop}");
+
+    let t0 = std::time::Instant::now();
+    let census = tool(&state, "thread_census", json!({ "frames": 16 })).await;
+    let took = t0.elapsed();
+    eprintln!("thread_census of 261 threads: {took:?}");
+    let rows = census["threads"].as_array().expect("threads");
+    assert_eq!(rows.len(), 261, "{census}");
+    let waiting = rows
+        .iter()
+        .filter(|r| r["primitive"] == "mutex" && r["owner_tid"].as_i64() == Some(pid))
+        .count();
+    assert_eq!(waiting, 260, "every waiter names main as the owner");
+    // Generous: about 4 s before #830, about 60 ms after.
+    assert!(
+        took < std::time::Duration::from_millis(1000),
+        "took {took:?}"
+    );
+    tool(&state, "reset", json!({})).await;
+}
+
+/// Owners `thread_census` must not overstate (#830, 3):
+/// - `main` waits on `g_x`, locked by `quitter`, which exited holding it;
+/// - `shared_waiter` waits on a process-shared mutex a forked child holds;
+/// - `fake_waiter` waits (raw futex, no glibc frame) on a word of `g_fake` whose +8 names
+///   the `holder` thread, but which is no locked mutex;
+/// - `raw_waiter` waits (raw futex) on `g_held`, which `holder` really holds.
+const OWNERS_FIXTURE: &str = r#"#define _GNU_SOURCE
+#include <linux/futex.h>
+#include <pthread.h>
+#include <sys/mman.h>
+#include <sys/syscall.h>
+#include <unistd.h>
+
+pthread_mutex_t g_x = PTHREAD_MUTEX_INITIALIZER;
+pthread_mutex_t g_held = PTHREAD_MUTEX_INITIALIZER;
+struct { int word; int pad; int owner; int rest[7]; } g_fake;
+pthread_mutex_t *g_shared;
+volatile int holder_tid;
+
+static void *quitter(void *x) {
+    pthread_mutex_lock(&g_x);
+    return x;
+}
+
+static void *holder(void *x) {
+    pthread_mutex_lock(&g_held);
+    holder_tid = syscall(SYS_gettid);
+    for (;;) sleep(1);
+    return x;
+}
+
+static void *fake_waiter(void *x) {
+    while (!holder_tid) usleep(1000);
+    g_fake.owner = holder_tid;
+    syscall(SYS_futex, &g_fake.word, FUTEX_WAIT_PRIVATE, 0, 0, 0, 0);
+    return x;
+}
+
+static void *raw_waiter(void *x) {
+    while (!holder_tid) usleep(1000);
+    syscall(SYS_futex, &g_held.__data.__lock, FUTEX_WAIT_PRIVATE, 1, 0, 0, 0);
+    return x;
+}
+
+static void *shared_waiter(void *x) {
+    pthread_mutex_lock(g_shared);
+    return x;
+}
+
+int main(void) {
+    pthread_t q, h, f, r, s;
+    int ready[2];
+    pipe(ready);
+    g_shared = mmap(0, 4096, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS, -1, 0);
+    pthread_mutexattr_t attr;
+    pthread_mutexattr_init(&attr);
+    pthread_mutexattr_setpshared(&attr, PTHREAD_PROCESS_SHARED);
+    pthread_mutex_init(g_shared, &attr);
+    if (fork() == 0) {
+        pthread_mutex_lock(g_shared);
+        write(ready[1], "x", 1);
+        for (;;) sleep(1);
+    }
+    char c;
+    read(ready[0], &c, 1);
+    pthread_create(&q, 0, quitter, 0);
+    pthread_join(q, 0);
+    pthread_create(&h, 0, holder, 0);
+    pthread_create(&f, 0, fake_waiter, 0);
+    pthread_create(&r, 0, raw_waiter, 0);
+    pthread_create(&s, 0, shared_waiter, 0);
+    usleep(200000);
+    pthread_mutex_lock(&g_x);
+    return 0;
+}
+"#;
+
+// #830, 3: an owner missing from the target is "not among the target's threads", never
+// an exit, and a process-shared mutex says its owner may be another process's thread.
+// A word that only looks like an owner field is an `owner_guess`, without an edge; a
+// really locked mutex waited on without glibc frames still names its owner.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn thread_census_owners_are_not_overstated() {
+    let _serial = crate::tracer::TEST_SERIAL.lock().await;
+    let (state, _root) =
+        pthread_state("debug-thread-census-owners", "owners", OWNERS_FIXTURE).await;
+    let launched = tool(&state, "launch", json!({ "binary": "owners" })).await;
+    let pid = launched["pid"].as_i64().unwrap();
+    let stop = tool(&state, "continue", json!({ "timeout_ms": 1500 })).await;
+    assert_eq!(stop["stop_reason"]["kind"], "timeout", "{stop}");
+    let census = tool(&state, "thread_census", json!({})).await;
+    assert_eq!(census["mutex_owner_offset_from"], "dwarf", "{census}");
+
+    let main = census["threads"]
+        .as_array()
+        .and_then(|rows| rows.iter().find(|r| r["tid"].as_i64() == Some(pid)))
+        .unwrap_or_else(|| panic!("main thread: {census}"));
+    assert_eq!(main["primitive"], "mutex", "{census}");
+    assert!(
+        main["on"]
+            .as_str()
+            .is_some_and(|on| on.starts_with("mutex g_x ")),
+        "{census}"
+    );
+    assert_eq!(main["owner_not_in_target"], true, "{census}");
+    assert!(main.get("owner_exited").is_none(), "{census}");
+    assert!(main.get("process_shared").is_none(), "{census}");
+    assert!(
+        text(&main["note"]).contains("not among the target's threads"),
+        "{census}"
+    );
+
+    let shared = row_in(&census, "shared_waiter");
+    assert_eq!(shared["primitive"], "mutex", "{census}");
+    assert_eq!(shared["process_shared"], true, "{census}");
+    assert_eq!(shared["owner_not_in_target"], true, "{census}");
+    assert!(shared.get("owner_exited").is_none(), "{census}");
+    assert!(text(&shared["note"]).contains("process-shared"), "{census}");
+
+    let holder = tid_of(row_in(&census, "holder"));
+    let fake = row_in(&census, "fake_waiter");
+    assert_eq!(fake["primitive"], "futex", "{census}");
+    assert!(fake["owner_tid"].is_null(), "{census}");
+    assert_eq!(fake["owner_guess"].as_i64(), Some(holder), "{census}");
+    let raw = row_in(&census, "raw_waiter");
+    assert_eq!(raw["primitive"], "mutex", "{census}");
+    assert_eq!(raw["owner_tid"].as_i64(), Some(holder), "{census}");
+    assert!(raw.get("owner_guess").is_none(), "{census}");
+    assert_eq!(census["cycles"], json!([]), "{census}");
+    tool(&state, "reset", json!({})).await;
+}

@@ -381,3 +381,214 @@ async fn a_project_never_claims_or_drops_another_projects_spec() {
     assert_eq!(rows[0]["status"], "planted", "{last}");
     tool(&state, "reset", json!({})).await;
 }
+
+/// #874, 1 and 2: a relaunch that plants kept specs says so up front in one
+/// `breakpoints_note`, counting the breakpoints and naming each syscall catchpoint,
+/// which stays kept by default. No note when nothing was planted.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_relaunch_notes_its_kept_specs_and_names_catchpoints() {
+    let _serial = crate::tracer::TEST_SERIAL.lock().await;
+    let (state, root) = pthread_state("bp-plan-874-note", "plan", PLAN_FIXTURE).await;
+    let launch = json!({ "binary": root.join("plan") });
+    let first = tool(&state, "launch", launch.clone()).await;
+    assert!(
+        first.get("breakpoints_note").is_none(),
+        "nothing kept yet: {first}"
+    );
+    tool(&state, "set_breakpoint", json!({ "addr": "work" })).await;
+    // libc is mapped once the target runs.
+    let stop = tool(&state, "continue", json!({})).await;
+    assert_eq!(stop["stop_reason"]["kind"], "breakpoint", "{stop}");
+    tool(
+        &state,
+        "set_breakpoint",
+        json!({ "addr": "libc.so.6!getpid" }),
+    )
+    .await;
+    let catch = tool(
+        &state,
+        "catch_syscall",
+        json!({ "names": ["write"], "action": "log" }),
+    )
+    .await;
+    tool(&state, "reset", json!({})).await;
+
+    let second = tool(&state, "launch", launch.clone()).await;
+    assert_eq!(launch_rows(&second).len(), 3, "{second}");
+    let note = text(&second["breakpoints_note"]);
+    // The library spec is unresolved at the exec stop: not counted as planted.
+    let want = format!(
+        "2 kept specs from earlier runs planted: 1 breakpoint and 1 syscall catchpoint ({} syscall:write)",
+        text(&catch["plan_id"])
+    );
+    assert!(note.starts_with(&want), "{second}");
+    assert!(note.contains("breakpoints:\"none\""), "{note}");
+    assert!(note.contains("remove_breakpoint {plan_id}"), "{note}");
+    // Kept by default: the catchpoint logs this run's write.
+    let write = row_of(&launch_rows(&second), "syscall:write").clone();
+    assert_eq!(write["status"], "planted", "{second}");
+    let work = row_of(&launch_rows(&second), "work").clone();
+    tool(&state, "remove_breakpoint", json!({ "id": work["id"] })).await;
+    let exiting = tool(&state, "continue", json!({})).await;
+    assert_eq!(exiting["stop_reason"]["kind"], "exiting", "{exiting}");
+    let log = tool(&state, "hit_log", json!({ "breakpoint_id": write["id"] })).await;
+    assert!(!log["rows"].as_array().unwrap().is_empty(), "{log}");
+    tool(&state, "reset", json!({})).await;
+
+    let none = tool(
+        &state,
+        "launch",
+        json!({ "binary": root.join("plan"), "breakpoints": "none" }),
+    )
+    .await;
+    assert!(none.get("breakpoints_note").is_none(), "{none}");
+    tool(&state, "reset", json!({})).await;
+}
+
+/// #874, 3: a condition set again with other spacing is the same spec: one entry, one
+/// breakpoint planted by the relaunch, one log row per matching hit. The same for a
+/// catchpoint's condition.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_condition_spaced_differently_is_one_spec() {
+    let _serial = crate::tracer::TEST_SERIAL.lock().await;
+    let (state, root) = pthread_state("bp-plan-874-cond", "plan", PLAN_FIXTURE).await;
+    let launch = json!({ "binary": root.join("plan") });
+    tool(&state, "launch", launch.clone()).await;
+    let a = tool(
+        &state,
+        "set_breakpoint",
+        json!({ "addr": "work", "condition": "rdi==1", "action": "log" }),
+    )
+    .await;
+    let b = tool(
+        &state,
+        "set_breakpoint",
+        json!({ "addr": "work", "condition": "  rdi  ==  1 ", "action": "log" }),
+    )
+    .await;
+    assert_eq!(a["plan_id"], b["plan_id"], "one spec: {a} {b}");
+    let c = tool(
+        &state,
+        "catch_syscall",
+        json!({ "names": ["write"], "condition": "arg0==1", "action": "log" }),
+    )
+    .await;
+    let d = tool(
+        &state,
+        "catch_syscall",
+        json!({ "names": ["write"], "condition": " arg0 == 1 ", "action": "log" }),
+    )
+    .await;
+    assert_eq!(c["plan_id"], d["plan_id"], "one spec: {c} {d}");
+    // A different condition is still another spec.
+    let other = tool(
+        &state,
+        "set_breakpoint",
+        json!({ "addr": "work", "condition": "rdi == 2", "action": "log" }),
+    )
+    .await;
+    assert_ne!(other["plan_id"], a["plan_id"], "{other}");
+    tool(&state, "remove_breakpoint", json!({ "id": other["id"] })).await;
+    tool(&state, "reset", json!({})).await;
+
+    let second = tool(&state, "launch", launch.clone()).await;
+    let rows = launch_rows(&second);
+    assert_eq!(rows.len(), 2, "{second}");
+    let work = row_of(&rows, "work").clone();
+    assert_eq!(work["status"], "planted", "{second}");
+    let exiting = tool(&state, "continue", json!({})).await;
+    assert_eq!(exiting["stop_reason"]["kind"], "exiting", "{exiting}");
+    let listed = tool(&state, "list_breakpoints", json!({})).await;
+    assert_eq!(
+        listed["breakpoints"].as_array().map(Vec::len),
+        Some(1),
+        "{listed}"
+    );
+    // work(1) is the one call with rdi == 1: logged once, not once per entry.
+    let log = tool(&state, "hit_log", json!({ "breakpoint_id": work["id"] })).await;
+    assert_eq!(log["rows"].as_array().map(Vec::len), Some(1), "{log}");
+    tool(&state, "reset", json!({})).await;
+}
+
+/// #874, 4: a plan id is `plan:` and plain digits, as `plan_id` or as an `id` string;
+/// a signed or zero-padded one drops nothing.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn plan_ids_are_plain_digits_only() {
+    let _serial = crate::tracer::TEST_SERIAL.lock().await;
+    let (state, root) = pthread_state("bp-plan-874-ids", "plan", PLAN_FIXTURE).await;
+    tool(&state, "launch", json!({ "binary": root.join("plan") })).await;
+    let set = tool(&state, "set_breakpoint", json!({ "addr": "work" })).await;
+    let plan = text(&set["plan_id"]).to_string();
+    let n = &plan["plan:".len()..];
+    for bad in [
+        format!("plan:+{n}"),
+        format!("plan:0{n}"),
+        format!("plan: {n}"),
+    ] {
+        for key in ["plan_id", "id"] {
+            let err = call_tool("remove_breakpoint", json!({ key: bad }), &state)
+                .await
+                .expect_err("not a plan id");
+            assert!(
+                format!("{err:#}").contains("plan_id is a kept spec's id"),
+                "{key} {bad}: {err:#}"
+            );
+        }
+    }
+    let listed = tool(&state, "list_breakpoints", json!({})).await;
+    assert_eq!(
+        listed["breakpoints"][0]["plan_id"],
+        plan.as_str(),
+        "kept: {listed}"
+    );
+    let dropped = tool(&state, "remove_breakpoint", json!({ "plan_id": plan })).await;
+    assert_eq!(dropped["spec_dropped"], "work", "{dropped}");
+    tool(&state, "reset", json!({})).await;
+}
+
+/// #874, 5: `id` and `plan_id` together are refused and neither is acted on; a null
+/// beside the other is no value.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn remove_breakpoint_refuses_id_and_plan_id_together() {
+    let _serial = crate::tracer::TEST_SERIAL.lock().await;
+    let (state, root) = pthread_state("bp-plan-874-both", "plan", PLAN_FIXTURE).await;
+    tool(&state, "launch", json!({ "binary": root.join("plan") })).await;
+    let set = tool(&state, "set_breakpoint", json!({ "addr": "work" })).await;
+    let plan = text(&set["plan_id"]).to_string();
+    let err = call_tool(
+        "remove_breakpoint",
+        json!({ "plan_id": plan, "id": set["id"] }),
+        &state,
+    )
+    .await
+    .expect_err("both refused");
+    assert!(format!("{err:#}").contains("not both"), "{err:#}");
+    let listed = tool(&state, "list_breakpoints", json!({})).await;
+    assert_eq!(
+        listed["breakpoints"].as_array().map(Vec::len),
+        Some(1),
+        "nothing removed: {listed}"
+    );
+    assert_eq!(
+        listed["breakpoints"][0]["plan_id"],
+        plan.as_str(),
+        "{listed}"
+    );
+    let err = call_tool(
+        "remove_breakpoint",
+        json!({ "plan_id": "plan:999", "id": set["id"] }),
+        &state,
+    )
+    .await
+    .expect_err("both refused, whichever is wrong");
+    assert!(format!("{err:#}").contains("not both"), "{err:#}");
+    let dropped = tool(
+        &state,
+        "remove_breakpoint",
+        json!({ "plan_id": plan, "id": null }),
+    )
+    .await;
+    assert_eq!(dropped["spec_dropped"], "work", "{dropped}");
+    assert_eq!(dropped["removed"], json!([set["id"]]), "{dropped}");
+    tool(&state, "reset", json!({})).await;
+}
