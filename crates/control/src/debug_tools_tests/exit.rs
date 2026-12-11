@@ -331,20 +331,9 @@ async fn step_detach_and_attach_around_the_exiting_stop() {
     let stop = cont(&state).await;
     assert_eq!(stop["stop_reason"]["kind"], "exiting", "{stop}");
     tool(&state, "detach", json!({})).await;
-    let started = std::time::Instant::now();
-    let mut status = 0;
-    loop {
-        let r = unsafe { libc::waitpid(pid as i32, &mut status, libc::WNOHANG) };
-        if r == pid as i32 {
-            break;
-        }
-        assert!(r == 0, "waitpid {pid}: {r}");
-        assert!(
-            started.elapsed() < std::time::Duration::from_secs(5),
-            "detached process never ended"
-        );
-        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
-    }
+    let status = detached_exit_status(pid as i32, std::time::Duration::from_secs(5))
+        .await
+        .expect("detached process never ended");
     assert!(
         libc::WIFEXITED(status) && libc::WEXITSTATUS(status) == 3,
         "{status:#x}"

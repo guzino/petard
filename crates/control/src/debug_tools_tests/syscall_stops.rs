@@ -908,8 +908,9 @@ async fn a_forced_step_trap_timeout_leaves_no_sigstop_behind() {
             if st.starts_with('T') {
                 unsafe { libc::kill(pid as i32, libc::SIGKILL) };
             }
-            let mut status = 0;
-            unsafe { libc::waitpid(pid as i32, &mut status, libc::__WALL) };
+            let status = detached_exit_status(pid as i32, std::time::Duration::from_secs(10))
+                .await
+                .unwrap_or(-1);
             assert!(!st.starts_with('T'), "detached target left stopped: {st}");
             assert!(
                 libc::WIFEXITED(status) && libc::WEXITSTATUS(status) == 42,

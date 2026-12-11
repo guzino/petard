@@ -165,19 +165,61 @@ fn read_pin_pages(
     }
 }
 
-/// A label as stored. Refused: one longer than [`MAX_LABEL_CHARS`] (#837), an empty or
-/// whitespace-only one, and one with a C0 control character other than tab (#864): it
-/// is shown on every row, where it would only read as escapes or blank.
+/// A character a label may not hold (#864): a control character but tab (C0, DEL, C1),
+/// a line or paragraph separator, and the bidi controls, which reorder the text around
+/// them (an override can make a label read backwards).
+fn label_refuses(c: char) -> bool {
+    (c.is_control() && c != '\t')
+        || matches!(
+            c,
+            '\u{2028}'
+                | '\u{2029}'
+                | '\u{061C}'
+                | '\u{200E}'
+                | '\u{200F}'
+                | '\u{202A}'..='\u{202E}'
+                | '\u{2066}'..='\u{2069}'
+        )
+}
+
+/// A character that renders as nothing (#864): whitespace, and the zero-width and
+/// invisible format characters. A label made only of these shows as blank.
+fn renders_blank(c: char) -> bool {
+    c.is_whitespace()
+        || matches!(
+            c,
+            '\u{00AD}'
+                | '\u{034F}'
+                | '\u{115F}'
+                | '\u{1160}'
+                | '\u{180E}'
+                | '\u{200B}'..='\u{200D}'
+                | '\u{2060}'..='\u{2064}'
+                | '\u{3164}'
+                | '\u{FE00}'..='\u{FE0F}'
+                | '\u{FEFF}'
+                | '\u{FFA0}'
+        )
+}
+
+/// A label as stored. Refused: one longer than [`MAX_LABEL_CHARS`] (#837), one that
+/// renders blank (empty, whitespace or invisible characters only), and one with a
+/// control, separator or bidi control character (#864): it is shown on every row, where
+/// it would only read as escapes, blank or reordered.
 fn pin_label(label: Option<&str>) -> Result<Option<String>> {
     let Some(label) = label else {
         return Ok(None);
     };
-    if label.trim().is_empty() {
-        bail!("label is empty or only whitespace: give some text, or leave label out");
-    }
-    if let Some(c) = label.chars().find(|c| (*c as u32) < 0x20 && *c != '\t') {
+    if label.chars().all(renders_blank) {
         bail!(
-            "label has the control character U+{:04X}: only tab is allowed among them",
+            "label is empty or only whitespace or invisible characters: give some text, or \
+             leave label out"
+        );
+    }
+    if let Some(c) = label.chars().find(|&c| label_refuses(c)) {
+        bail!(
+            "label has the control character U+{:04X}: no control, line separator or bidi \
+             control characters (tab is allowed)",
             c as u32
         );
     }
@@ -1012,6 +1054,47 @@ mod tests {
         assert_eq!(
             pin_label(Some("caf\u{e9}")).unwrap().as_deref(),
             Some("caf\u{e9}")
+        );
+    }
+
+    /// #864 (from #877's testing): DEL, C1 controls, line separators and bidi controls
+    /// are refused too, and a label of invisible characters only is blank. Invisible
+    /// characters inside text (an emoji's zero-width joiner) are kept.
+    #[test]
+    fn pin_labels_refuse_c1_bidi_and_invisible_only_text() {
+        for (bad, code) in [
+            ("del\u{7f}", "U+007F"),
+            ("nel\u{85}", "U+0085"),
+            ("\u{9b}31m", "U+009B"),
+            ("a\u{2028}b", "U+2028"),
+            ("a\u{2029}b", "U+2029"),
+            ("evil\u{202e}txt.exe", "U+202E"),
+            ("\u{2066}iso", "U+2066"),
+            ("mark\u{200f}", "U+200F"),
+        ] {
+            let err = pin_label(Some(bad)).unwrap_err();
+            assert!(format!("{err:#}").contains(code), "{bad:?}: {err:#}");
+        }
+        for blank in [
+            "\u{200b}",
+            "\u{feff}",
+            "\u{2060}",
+            " \u{200b}\u{200d} ",
+            "\u{ad}",
+        ] {
+            let err = pin_label(Some(blank)).unwrap_err();
+            assert!(
+                format!("{err:#}").contains("invisible"),
+                "{blank:?}: {err:#}"
+            );
+        }
+        let family = "\u{1f468}\u{200d}\u{1f469}";
+        assert_eq!(pin_label(Some(family)).unwrap().as_deref(), Some(family));
+        assert_eq!(
+            pin_label(Some("\u{5e9}\u{5dc}\u{5d5}\u{5dd}"))
+                .unwrap()
+                .as_deref(),
+            Some("\u{5e9}\u{5dc}\u{5d5}\u{5dd}")
         );
     }
 

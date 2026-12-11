@@ -485,3 +485,84 @@ async fn write_stdin_feeds_a_target_while_continue_runs() {
     assert_eq!(prop["writes"].as_array().map(Vec::len), Some(1), "{prop}");
     first.tool("reset", json!({}), within).await;
 }
+
+// #842: a stdin file is hashed before `launch` takes the session: while its hash is
+// held, another tool call is answered, and the launch then uses the digest.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+// The hash hold is meant to stay held across the awaits: it is what keeps the hash going.
+#[allow(clippy::await_holding_lock)]
+async fn stdin_file_hash_does_not_hold_the_session() {
+    use std::time::Duration;
+    let _serial = crate::tracer::TEST_SERIAL.lock().await;
+    let (state, root) = pthread_state("debug-842-hash", "stdin_fx", STDIN_FIXTURE).await;
+    let data: Vec<u8> = (0..(4u32 << 20)).map(|i| (i % 253) as u8).collect();
+    std::fs::write(root.join("mid.bin"), &data).unwrap();
+    let hold = crate::target_input::HASH_HOLD.lock().unwrap();
+    let launching = {
+        let state = Arc::clone(&state);
+        tokio::spawn(async move {
+            let args =
+                json!({ "binary": "stdin_fx", "args": ["count"], "stdin": { "file": "mid.bin" } });
+            call_tool("launch", args, &state).await
+        })
+    };
+    // The launch is at its hash now.
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let other = tokio::time::timeout(
+        Duration::from_secs(5),
+        call_tool("list_breakpoints", json!({}), &state),
+    )
+    .await;
+    let finished_before_release = launching.is_finished();
+    drop(hold);
+    let launched = launching.await.unwrap().expect("launch");
+    assert!(
+        other.is_ok(),
+        "list_breakpoints waited for the stdin file's hash"
+    );
+    assert!(!finished_before_release, "the launch waited for the hash");
+    assert_eq!(
+        launched["stdin"]["sha256"],
+        crate::memory::ledger::sha256_hex(&data),
+        "{launched}"
+    );
+    run_to_end(&state).await;
+    assert!(stdout_of(&output(&state).await).contains(&format!("count={}", data.len())));
+}
+
+/// `pid`'s state letter and parent, from /proc.
+fn state_and_parent(pid: i32) -> Option<(char, i32)> {
+    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    let mut rest = stat.rsplit_once(')')?.1.split_whitespace();
+    let state = rest.next()?.chars().next()?;
+    Some((state, rest.next()?.parse().ok()?))
+}
+
+// #842: a launched target that exits after `detach` (here at once: detach closes its
+// stdin pipe, so its read sees end of file) is reaped, not left a zombie of Petard.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_detached_launched_target_that_exits_is_reaped() {
+    use std::time::{Duration, Instant};
+    let _serial = crate::tracer::TEST_SERIAL.lock().await;
+    let (state, _root) = pthread_state("debug-842-reap", "stdin_fx", STDIN_FIXTURE).await;
+    let launched = tool(
+        &state,
+        "launch",
+        json!({ "binary": "stdin_fx", "args": ["lines"], "stdin": "pipe" }),
+    )
+    .await;
+    let pid = launched["pid"].as_i64().expect("pid") as i32;
+    tool(&state, "detach", json!({})).await;
+    let me = std::process::id() as i32;
+    let t = Instant::now();
+    let left = loop {
+        match state_and_parent(pid) {
+            // Gone (reaped), or no longer ours.
+            None => break None,
+            Some((_, ppid)) if ppid != me => break None,
+            Some(other) if t.elapsed() > Duration::from_secs(3) => break Some(other),
+            Some(_) => tokio::time::sleep(Duration::from_millis(20)).await,
+        }
+    };
+    assert_eq!(left, None, "target {pid} after detach and exit");
+}

@@ -619,9 +619,12 @@ fn kind(v: &serde_json::Value) -> &str {
 }
 
 /// How long an interrupt may take in the normal test: generous, as the busy-looping
-/// target and this test share 4 vCPUs with the whole parallel suite on CI, where the
-/// SIGSTOP waits for the target to be scheduled (#885). A real hang still fails: an
-/// interrupt that never stops the target times out in `Owner::wait`.
+/// target and this test share 4 vCPUs with the whole parallel suite on CI (#885). The
+/// SIGSTOP itself reaches the target in well under a millisecond; what the reply waits
+/// for is the tracer's stop report (#892), which takes tens of milliseconds for the
+/// first stop of a session (reading the target's modules) and stretches with the load.
+/// A real hang still fails: an interrupt that never stops the target times out in
+/// `Owner::wait`.
 pub(crate) const INTERRUPT_BOUND: Duration = Duration::from_secs(3);
 
 /// How long an interrupt may take on an idle machine (about 17 ms when measured):

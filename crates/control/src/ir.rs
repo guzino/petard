@@ -449,6 +449,34 @@ impl IrGraph {
         format!("{kind_s}:{from}->{to}")
     }
 
+    /// Change the `key` property of `pid`'s process node in place with `change`, which
+    /// says whether it changed anything; a change is versioned and recorded like an
+    /// upsert, with `source` as the node's provenance source. False when there is no
+    /// such node or property.
+    pub fn update_process_prop(
+        &mut self,
+        pid: i32,
+        key: &str,
+        source: &str,
+        change: impl FnOnce(&mut Value) -> bool,
+    ) -> bool {
+        let id = Self::stable_id(NodeKind::Process, &pid.to_string());
+        let changed = self
+            .nodes
+            .get_mut(&id)
+            .and_then(|n| n.props.get_mut(key))
+            .is_some_and(change);
+        if changed {
+            if let Some(n) = self.nodes.get_mut(&id) {
+                n.provenance.source = source.into();
+                n.provenance.touch();
+            }
+            self.touch();
+            self.record_change(IrChangeOp::UpsertNode, &id, Some("process"));
+        }
+        changed
+    }
+
     pub fn upsert_node(
         &mut self,
         kind: NodeKind,

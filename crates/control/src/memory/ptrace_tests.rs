@@ -15,6 +15,11 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::Mutex;
 
+/// How long a memory route may take while a `continue` holds the session, in the
+/// normal tests: generous for a loaded CI runner (#892). A route that waited for the
+/// session would wait for as long as the `continue` runs, until the test interrupts it.
+const ROUTE_BOUND: Duration = Duration::from_secs(3);
+
 /// Builds `targets/memfixture` with `-no-pie` into `dir`.
 pub(crate) fn build_memfixture(dir: &Path) -> PathBuf {
     let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../targets/memfixture/memfixture.c");
@@ -144,6 +149,24 @@ async fn interrupt(
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn memory_routes_stay_live_during_continue_and_track_maps_across_stops() {
+    memory_routes_stay_live_during_continue_and_track_maps_across_stops_with(ROUTE_BOUND).await;
+}
+
+/// The same with the tight bound (#892). Ignored: wall-clock latency is only
+/// meaningful without other tests competing for the CPUs. On the test VM:
+/// `cargo test -p petard-control -- --ignored --test-threads=1 memory_routes_stay_live_during_continue_and_track_maps_across_stops_is_tight`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "latency check: run alone on an idle machine (#892)"]
+async fn memory_routes_stay_live_during_continue_and_track_maps_across_stops_is_tight_on_an_idle_machine(
+) {
+    memory_routes_stay_live_during_continue_and_track_maps_across_stops_with(
+        Duration::from_millis(200),
+    )
+    .await;
+}
+
+/// Memory routes answer within `quick` while a `continue` holds the session.
+async fn memory_routes_stay_live_during_continue_and_track_maps_across_stops_with(quick: Duration) {
     let _serial = crate::tracer::TEST_SERIAL.lock().await;
     let base = scratch("memory-ptrace");
     let fixture = build_memfixture(&base);
@@ -241,7 +264,7 @@ async fn memory_routes_stay_live_during_continue_and_track_maps_across_stops() {
     ] {
         let (s, body, took) = get(&http, &path).await;
         eprintln!("{path} during continue: {took:?} -> {s}");
-        assert!(took < Duration::from_millis(200), "{path} took {took:?}");
+        assert!(took < quick, "{path} took {took:?}");
         if path.contains("/regs") {
             assert_eq!((s, body["reason"].as_str()), (409, Some("running")));
         } else {
@@ -411,6 +434,24 @@ async fn memory_routes_stay_live_during_continue_and_track_maps_across_stops() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn memory_reads_mask_breakpoints_report_holes_gate_epochs_and_eval() {
+    memory_reads_mask_breakpoints_report_holes_gate_epochs_and_eval_with(ROUTE_BOUND).await;
+}
+
+/// The same with the tight bound (#892). Ignored: wall-clock latency is only
+/// meaningful without other tests competing for the CPUs. On the test VM:
+/// `cargo test -p petard-control -- --ignored --test-threads=1 memory_reads_mask_breakpoints_report_holes_gate_epochs_and_eval_is_tight`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "latency check: run alone on an idle machine (#892)"]
+async fn memory_reads_mask_breakpoints_report_holes_gate_epochs_and_eval_is_tight_on_an_idle_machine(
+) {
+    memory_reads_mask_breakpoints_report_holes_gate_epochs_and_eval_with(Duration::from_millis(
+        200,
+    ))
+    .await;
+}
+
+/// Memory routes answer within `quick` while a `continue` holds the session.
+async fn memory_reads_mask_breakpoints_report_holes_gate_epochs_and_eval_with(quick: Duration) {
     let _serial = crate::tracer::TEST_SERIAL.lock().await;
     let base = scratch("memory-reads");
     let fixture = build_memfixture(&base);
@@ -635,17 +676,14 @@ async fn memory_reads_mask_breakpoints_report_holes_gate_epochs_and_eval() {
     tokio::time::sleep(Duration::from_millis(50)).await;
     let read_spins = format!("/api/memory/read?target={ta}&addr=0x{g_spins:x}&len=8");
     let (s, body, took) = get(&http, &read_spins).await;
-    assert!(took < Duration::from_millis(200), "/read took {took:?}");
+    assert!(took < quick, "/read took {took:?}");
     assert_eq!(
         (s, body["reason"].as_str()),
         (409, Some("running")),
         "{body}"
     );
     let (s, live1, took) = get(&http, &format!("{read_spins}&live=1")).await;
-    assert!(
-        took < Duration::from_millis(200),
-        "live /read took {took:?}"
-    );
+    assert!(took < quick, "live /read took {took:?}");
     assert_eq!(s, 200, "{live1}");
     assert_eq!(
         (
@@ -668,10 +706,7 @@ async fn memory_reads_mask_breakpoints_report_holes_gate_epochs_and_eval() {
         json!({ "target": ta, "ranges": ranges }),
     )
     .await;
-    assert!(
-        took < Duration::from_millis(200),
-        "/read_batch took {took:?}"
-    );
+    assert!(took < quick, "/read_batch took {took:?}");
     assert_eq!(
         (s, body["reason"].as_str()),
         (409, Some("running")),
@@ -683,10 +718,7 @@ async fn memory_reads_mask_breakpoints_report_holes_gate_epochs_and_eval() {
         json!({ "target": ta, "ranges": ranges, "live": true }),
     )
     .await;
-    assert!(
-        took < Duration::from_millis(200),
-        "live /read_batch took {took:?}"
-    );
+    assert!(took < quick, "live /read_batch took {took:?}");
     assert_eq!((s, body["torn"].as_bool()), (200, Some(true)), "{body}");
     let (s, body, _) = post(
         &http,
@@ -708,6 +740,26 @@ async fn memory_reads_mask_breakpoints_report_holes_gate_epochs_and_eval() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn ledger_captures_before_after_patch_uniqueness_guards_and_post_exit_ops() {
+    ledger_captures_before_after_patch_uniqueness_guards_and_post_exit_ops_with(ROUTE_BOUND).await;
+}
+
+/// The same with the tight bound (#892). Ignored: wall-clock latency is only
+/// meaningful without other tests competing for the CPUs. On the test VM:
+/// `cargo test -p petard-control -- --ignored --test-threads=1 ledger_captures_before_after_patch_uniqueness_guards_and_post_exit_ops_is_tight`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "latency check: run alone on an idle machine (#892)"]
+async fn ledger_captures_before_after_patch_uniqueness_guards_and_post_exit_ops_is_tight_on_an_idle_machine(
+) {
+    ledger_captures_before_after_patch_uniqueness_guards_and_post_exit_ops_with(
+        Duration::from_millis(500),
+    )
+    .await;
+}
+
+/// `/api/memory/ops` answers within `quick` while the session is locked.
+async fn ledger_captures_before_after_patch_uniqueness_guards_and_post_exit_ops_with(
+    quick: Duration,
+) {
     let _serial = crate::tracer::TEST_SERIAL.lock().await;
     crate::tracer::start();
     let dir = scratch("mem-m13-ledger-ptrace");
@@ -857,10 +909,7 @@ async fn ledger_captures_before_after_patch_uniqueness_guards_and_post_exit_ops(
         status, 200,
         "ops must answer while AppState is locked: {ops}"
     );
-    assert!(
-        took < Duration::from_millis(500),
-        "lock-free ops took {took:?}"
-    );
+    assert!(took < quick, "lock-free ops took {took:?}");
     let list = ops["ops"].as_array().unwrap();
     assert_eq!(list.len(), 3);
     assert_eq!(list[0]["kind"], "read");

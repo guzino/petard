@@ -37,6 +37,65 @@ pub const MAX_WRITE_RECORDS: usize = 256;
 pub const MAX_HASHED_FILE: u64 = 256 * 1024 * 1024;
 /// The buffer a `stdin.file` is hashed through.
 const HASH_CHUNK: usize = 64 * 1024;
+/// Digests [`prehash_file`] made, kept for the launch that follows it.
+const MAX_PREHASHED: usize = 8;
+
+/// The identity of a file's bytes as `fstat` sees them: device, inode, size, mtime and
+/// ctime (to the nanosecond). A write changes the mtime and ctime.
+type FileStamp = (u64, u64, u64, (i64, i64), (i64, i64));
+
+fn file_stamp(meta: &std::fs::Metadata) -> FileStamp {
+    use std::os::unix::fs::MetadataExt;
+    (
+        meta.dev(),
+        meta.ino(),
+        meta.len(),
+        (meta.mtime(), meta.mtime_nsec()),
+        (meta.ctime(), meta.ctime_nsec()),
+    )
+}
+
+/// `stdin.file` digests made before `launch` took the session lock (#842): (stamp,
+/// bytes, sha256).
+static PREHASHED: Mutex<Vec<(FileStamp, u64, String)>> = Mutex::new(Vec::new());
+
+/// Holds every `stdin.file` hash at its start while a test keeps it locked.
+#[cfg(test)]
+pub static HASH_HOLD: Mutex<()> = Mutex::new(());
+
+/// Hashes a `stdin.file` ahead of its `launch` (#842), on a worker thread with the session
+/// unlocked: at the 256 MiB cap that takes seconds, which no other tool call should wait
+/// for. The digest is kept by the file's stamp; the launch, under the lock, uses it only
+/// if the file it opens has the same stamp, and hashes again otherwise. A file that
+/// changed while it was hashed is not kept.
+pub fn prehash_file(mut file: File) {
+    let Ok(before) = file.metadata() else { return };
+    if !before.is_file() || before.len() > MAX_HASHED_FILE {
+        return;
+    }
+    let Ok((bytes, Some(digest))) = hash_stream(&mut file, MAX_HASHED_FILE) else {
+        return;
+    };
+    let Ok(after) = file.metadata() else { return };
+    let stamp = file_stamp(&before);
+    if file_stamp(&after) != stamp || bytes != before.len() {
+        return;
+    }
+    let mut kept = PREHASHED.lock().unwrap_or_else(|e| e.into_inner());
+    kept.retain(|(s, ..)| *s != stamp);
+    if kept.len() >= MAX_PREHASHED {
+        kept.remove(0);
+    }
+    kept.push((stamp, bytes, digest));
+}
+
+/// The digest [`prehash_file`] made of a file with this stamp, taken off the list.
+fn take_prehashed(stamp: &FileStamp) -> Option<(u64, String)> {
+    let mut kept = PREHASHED.lock().unwrap_or_else(|e| e.into_inner());
+    let at = kept.iter().position(|(s, ..)| s == stamp)?;
+    let (_, bytes, digest) = kept.remove(at);
+    Some((bytes, digest))
+}
 
 /// What `launch {stdin}` asked for.
 pub enum StdinSpec {
@@ -135,7 +194,11 @@ impl Prepared {
                 }
                 let size = meta.len();
                 let mut ev = json!({ "mode": "file", "file": rel, "bytes": size });
-                if size <= MAX_HASHED_FILE {
+                // Hashed before the session lock was taken, and the file is unchanged.
+                if let Some((bytes, digest)) = take_prehashed(&file_stamp(&meta)) {
+                    ev["bytes"] = bytes.into();
+                    ev["sha256"] = digest.into();
+                } else if size <= MAX_HASHED_FILE {
                     let (bytes, digest) = hash_stream(&mut file, MAX_HASHED_FILE)
                         .with_context(|| format!("read stdin file {rel}"))?;
                     file.seek(SeekFrom::Start(0))
@@ -179,6 +242,8 @@ impl Prepared {
 /// Hash `file` from its current position as a stream: (bytes read, digest), the digest
 /// `None` when more than `cap` bytes come.
 fn hash_stream(file: &mut File, cap: u64) -> std::io::Result<(u64, Option<String>)> {
+    #[cfg(test)]
+    drop(HASH_HOLD.lock().unwrap_or_else(|e| e.into_inner()));
     let mut hasher = crate::memory::ledger::Sha256::new();
     let mut buf = vec![0u8; HASH_CHUNK];
     let mut total = 0u64;
@@ -601,6 +666,41 @@ mod tests {
             .expect("hard link refused")
             .to_string();
         assert!(err.contains("2 hard links"), "{err}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // #842: a digest made before the launch is used only while the file is unchanged.
+    #[test]
+    fn a_prehashed_digest_is_used_only_for_the_same_bytes() {
+        let dir = std::env::temp_dir().join(format!("petard-prehash-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("in.bin");
+        let prepare = || {
+            Prepared::new(StdinSpec::File(File::open(&path).unwrap(), "in.bin".into()))
+                .unwrap()
+                .evidence
+        };
+        std::fs::write(&path, b"first").unwrap();
+        prehash_file(File::open(&path).unwrap());
+        let stamp = file_stamp(&std::fs::metadata(&path).unwrap());
+        assert!(PREHASHED.lock().unwrap().iter().any(|(s, ..)| *s == stamp));
+        let ev = prepare();
+        assert_eq!(ev["sha256"], crate::memory::ledger::sha256_hex(b"first"));
+        assert!(
+            !PREHASHED.lock().unwrap().iter().any(|(s, ..)| *s == stamp),
+            "the launch took the digest"
+        );
+
+        // Rewritten between the hash and the launch: hashed again under the lock.
+        prehash_file(File::open(&path).unwrap());
+        std::fs::write(&path, b"second, longer").unwrap();
+        let ev = prepare();
+        assert_eq!(ev["bytes"], 14);
+        assert_eq!(
+            ev["sha256"],
+            crate::memory::ledger::sha256_hex(b"second, longer")
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 

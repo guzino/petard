@@ -307,6 +307,18 @@ pub fn is_debugger_tool(name: &str) -> bool {
     )
 }
 
+/// Whether another agent than `caller` holds the debugger lease: [`take_lease`] would
+/// refuse a debugger tool.
+fn lease_denied(
+    lease_arc: &Arc<std::sync::Mutex<DebuggerLeaseState>>,
+    caller: Option<&str>,
+) -> bool {
+    let lg = lease_arc.lock().unwrap_or_else(|e| e.into_inner());
+    lg.lease
+        .as_ref()
+        .is_some_and(|cur| caller != Some(cur.holder_agent_id.as_str()))
+}
+
 /// Count one debugger op in flight, or refuse `name` when another agent holds the lease.
 fn take_lease(
     lease_arc: &Arc<std::sync::Mutex<DebuggerLeaseState>>,
@@ -571,7 +583,7 @@ pub fn tool_schemas() -> Value {
         },
         {
             "name": "continue",
-            "description": "Continue execution until next stop. Steps past a soft-BP hit before re-arming. Returns stop_reason with pc/pc_hex (the stopped thread's rip, where it resumes: a breakpoint hit's address), the stop location (symbol+off (file:line)), watchpoint old/new bytes, and target output printed since the last stop. A kind=signal stop carries siginfo {signo, name, code, code_name (SEGV_MAPERR, SEGV_ACCERR, BUS_ADRALN, SI_USER, SI_TKILL, ...), addr/addr_hex (faults other than SI_KERNEL, hardware traps), sender_pid/sender_uid (sent signals, PTRACE_NOTIFY traps), timer_id, value (sigqueue, timers), errno}. A SIGSEGV/SIGBUS/SIGILL/SIGFPE the instruction raised also carries fault {code_name, addr (si_addr; absent for SI_KERNEL, BUS_ADRALN and SEGV_CPERR, whose si_addr is not the data address: class and where then come from effective_addr), insn (planted breakpoints read as their original bytes), access (read, write, read_write, exec: si_addr within the instruction's own bytes on a non-executable or unmapped page; no operand fields then, insn when readable), size, operand, base_reg/base_value, index_reg/index_value/scale, effective_addr (computed from the registers; addr stays the kernel's si_addr, effective_addr_note when they differ, alignment_note when misalignment caused the fault: BUS_ADRALN, or an SI_KERNEL #GP of an aligned SSE/AVX move, fxsave or cmpxchg16b at a canonical misaligned address), class (null_page, unmapped, guard_page, stack_overflow, read_only, no_exec, no_access, non_canonical, heap, stack, image, file, anon), where (NULL+0x18, [heap] +0x3a10, module .rodata symbol+off, guard page, 0x18 below the stack of thread N), planted_breakpoint {id, addr, offset} and executed_insn when a software breakpoint's int3 sits inside the instruction}, also kept on the IR process node as faults; the next resume delivers that signal unless signal says otherwise (the result then has signal_action). When log or false-condition hits were resumed past, or the stopping hit also logged, stop_reason.logged has logged_hits (hit_log rows written by this continue, one per logging id whose condition held, the stopping hit's rows included) and condition_false_hits (hits resumed past because no id's condition held), plus scoped_skips when other threads hit software breakpoints scoped by threads and were resumed past. Hits resumed past do not end the call: it usually ends at timeout_ms as kind=timeout with logged.cap=\"timeout\" (call continue again to keep logging), and earlier as kind=log_limit (no breakpoint fired; breakpoint_id null, no watch) only once 100000 hits were resumed past or, with a timeout_ms above 120000, after 120 s. Every continue is bounded: timeout_ms, default 30000 (30 s), there is no unbounded wait. A target idle in a blocking call (a server in epoll_wait or accept that no client reaches) does not stop by itself: it comes back as kind=timeout, so drive it (send it input) before calling continue again. When timeout_ms elapses the target is stopped (all threads) and handed back with kind=timeout, tid, timeout_ms, elapsed_ms and thread_summary [{tid, state, pc_location, syscall (the call the thread was blocked in, when the stop interrupted one), wakes_by_itself (true when that call has a timeout: nanosleep, clock_nanosleep, a timed poll/ppoll/select/epoll_wait or futex wait)}]; idle=true means every thread was blocked in a system call with no timeout (waiting for input, a signal, a peer, or deadlocked): continuing again changes nothing until something drives it; wakes_by_itself=true instead means every thread was blocked but at least one call has a timeout: the target runs on by itself when it expires, so continue with a longer timeout_ms; stopped=false (whole target) or unstopped_tids (some threads) means they did not take the stop within 2 s (uninterruptible sleep) and still run; any other stop carries unstopped_tids (and thread_summary) the same way when a thread did not stop within 2 s; register and memory tools on them fail (ESRCH) until continue {timeout_ms} or stop collects the stop. events lists the fork/vfork/exec events absorbed since the last stop, oldest first: [{kind, tid, at (pc in libc), caller (first frame outside libc), child_pid (fork, vfork), clone (true when a raw clone() without CLONE_VM made the child: a fork with its own memory, whatever the call), shares_memory (true for clone(CLONE_VM|SIGCHLD): a fork that runs in the target's memory, over its breakpoints, untraced), path and former_tid (exec)}]; fork and vfork children were released untraced. At most 32 per stop; events_dropped counts the rest by kind ({fork: n, ...}). threads_created counts new threads (see list_threads). After an exec, breakpoints_reresolved [{id, kind, spec, old_addr_hex, addr, addr_hex, location}] lists the breakpoints set by symbol or file:line in the main executable that were planted in the new image under the same id, and breakpoints_dropped [{id, kind, addr_hex, spec, reason}] the ones removed (raw addresses, register expressions, watchpoints, shared-library symbols, names the new image lacks). trigger {command, timeout_secs} runs a shell command that drives the target (a client to connect and send, a stats-socket command) right after every thread is resumed, in the same call: no model round between the resume and the trigger, so a trigger with a short retry or receive timeout cannot give up while the target is still stopped. The result's trigger has started, pgid, running, exit_code, signal, timed_out, output (stdout and stderr together, at most 32000 bytes: head and tail around a truncation marker when longer; output_truncated, output_bytes), log_path (the output, at most 1048576 bytes: log_capped=true when cut there; output_bytes counts all of it) and duration_ms. continue never waits for the trigger: when the target stops (or exits, or times out) while it still runs, running=true and it keeps running in the background until it exits, timeout_secs runs out, or the target is detached or reset, when its process group is killed (status_path then holds its exit status; stopped_by=detach or reset); read log_path and status_path with terminal, and stop it early with kill -KILL -- -<pgid>. When the call reports a stop it already held without resuming anything, the trigger does not run (started=false, reason=target_not_resumed); a continue that fails before resuming (for example on a target that exited) fails with trigger {started: false, reason: continue_failed} in its error. kind=blocked_on_stopped_target (#468): every thread of the target sleeps in a wait (wait4/waitid) for a child that is another target of this session held stopped, so the continue could never return; Petard SIGSTOPs it (found within about a second) and reports blocked_on {child_pid, syscall} and a note: select_target the child and continue or detach it, then continue this target. kind=sanitizer (launch sanitizer=auto, an ASan build): the target is stopped inside ASan's report function before the report prints, the process alive, with sanitizer {tool: \"asan\", type (from the shadow byte of addr: heap-use-after-free, heap-buffer-overflow, stack-buffer-overflow, stack-buffer-underflow, stack-use-after-return, stack-use-after-scope, global-buffer-overflow, initialization-order-fiasco, use-after-poison, container-overflow, dynamic-stack-buffer-overflow, intra-object-overflow, unknown-crash), addr/addr_hex, size, access (read, write), pc (the bad access's return address in user code), pc_location (its symbol+off (file:line)), frame (the backtrace frame of that pc, for frame_locals), report_function, report_text_pending: true}; read_memory on addr works. A double free or a free of a pointer malloc never returned stops the same way with type double-free or bad-free, addr the freed pointer, access free, and frame/pc/pc_location the first frame outside the ASan runtime. An agent breakpoint on a report function stays the stop's breakpoint_id. Continuing prints the report and ends in SIGABRT (abort_on_error=1): that kind=signal stop carries sanitizer {tool, type, addr_hex, access, size, pc, access_stack, alloc_stack, free_stack (each [{frame, pc, location}], heap reports), summary, report_text} parsed from the captured stderr.",
+            "description": "Continue execution until next stop. Steps past a soft-BP hit before re-arming. Returns stop_reason with pc/pc_hex (the stopped thread's rip, where it resumes: a breakpoint hit's address), the stop location (symbol+off (file:line)), watchpoint old/new bytes, and target output printed since the last stop. A kind=signal stop carries siginfo {signo, name, code, code_name (SEGV_MAPERR, SEGV_ACCERR, BUS_ADRALN, SI_USER, SI_TKILL, ...), addr/addr_hex (faults other than SI_KERNEL, hardware traps), sender_pid/sender_uid (sent signals, PTRACE_NOTIFY traps), timer_id, value (sigqueue, timers), errno}. A SIGSEGV/SIGBUS/SIGILL/SIGFPE the instruction raised also carries fault {code_name, addr (si_addr; absent for SI_KERNEL, BUS_ADRALN and SEGV_CPERR, whose si_addr is not the data address: class and where then come from effective_addr), insn (planted breakpoints read as their original bytes), access (read, write, read_write, exec: si_addr within the instruction's own bytes on a non-executable or unmapped page; no operand fields then, insn when readable), size, operand, base_reg/base_value, index_reg/index_value/scale, effective_addr (computed from the registers; addr stays the kernel's si_addr, effective_addr_note when they differ, alignment_note when misalignment caused the fault: BUS_ADRALN, or an SI_KERNEL #GP of an aligned SSE/AVX move, fxsave or cmpxchg16b at a canonical misaligned address), class (null_page, unmapped, guard_page, stack_overflow, read_only, no_exec, no_access, non_canonical, heap, stack, image, file, anon), where (NULL+0x18, [heap] +0x3a10, module .rodata symbol+off, guard page, 0x18 below the stack of thread N), planted_breakpoint {id, addr, offset} and executed_insn when a software breakpoint's int3 sits inside the instruction}, also kept on the IR process node as faults; the next resume delivers that signal unless signal says otherwise (the result then has signal_action). When log or false-condition hits were resumed past, or the stopping hit also logged, stop_reason.logged has logged_hits (hit_log rows written by this continue, one per logging id whose condition held, the stopping hit's rows included) and condition_false_hits (hits resumed past because no id's condition held), plus scoped_skips when other threads hit software breakpoints scoped by threads and were resumed past. Hits resumed past do not end the call: it usually ends at timeout_ms as kind=timeout with logged.cap=\"timeout\" (call continue again to keep logging), and earlier as kind=log_limit (no breakpoint fired; breakpoint_id null, no watch) only once 100000 hits were resumed past or, with a timeout_ms above 120000, after 120 s. Every continue is bounded: timeout_ms, default 30000 (30 s), there is no unbounded wait. A target idle in a blocking call (a server in epoll_wait or accept that no client reaches) does not stop by itself: it comes back as kind=timeout, so drive it (send it input) before calling continue again. When timeout_ms elapses the target is stopped (all threads) and handed back with kind=timeout, tid, timeout_ms, elapsed_ms and thread_summary [{tid, state, pc_location, syscall (the call the thread was blocked in, when the stop interrupted one), wakes_by_itself (true when that call has a timeout: nanosleep, clock_nanosleep, a timed poll/ppoll/select/epoll_wait or futex wait)}]; idle=true means every thread was blocked in a system call with no timeout (waiting for input, a signal, a peer, or deadlocked): continuing again changes nothing until something drives it; wakes_by_itself=true instead means every thread was blocked but at least one call has a timeout: the target runs on by itself when it expires, so continue with a longer timeout_ms; stopped=false (whole target) or unstopped_tids (some threads) means they did not take the stop within 2 s (uninterruptible sleep) and still run; any other stop carries unstopped_tids (and thread_summary) the same way when a thread did not stop within 2 s; register and memory tools on them fail (ESRCH) until continue {timeout_ms} or stop collects the stop. events lists the fork/vfork/exec events absorbed since the last stop, oldest first: [{kind, tid, at (pc in libc), caller (first frame outside libc), child_pid (fork, vfork), clone (true when a raw clone() without CLONE_VM made the child: a fork with its own memory, whatever the call), shares_memory (true for clone(CLONE_VM|SIGCHLD): a fork that runs in the target's memory, over its breakpoints, untraced), path and former_tid (exec)}]; fork and vfork children were released untraced. At most 32 per stop; events_dropped counts the rest by kind ({fork: n, ...}). threads_created counts new threads (see list_threads). After an exec, breakpoints_reresolved [{id, kind, spec, old_addr_hex, addr, addr_hex, location}] lists the breakpoints set by symbol or file:line in the main executable that were planted in the new image under the same id, and breakpoints_dropped [{id, kind, addr_hex, spec, reason}] the ones removed (raw addresses, register expressions, watchpoints, shared-library symbols, names the new image lacks). trigger {command, timeout_secs} runs a shell command that drives the target (a client to connect and send, a stats-socket command) right after every thread is resumed, in the same call: no model round between the resume and the trigger, so a trigger with a short retry or receive timeout cannot give up while the target is still stopped. The result's trigger has started, pgid, running, exit_code, signal, timed_out, output (stdout and stderr together, at most 32000 bytes: head and tail around a truncation marker when longer; output_truncated, output_bytes), log_path (the output, at most 1048576 bytes: log_capped=true when cut there; output_bytes counts all of it) and duration_ms. continue never waits for the trigger: when the target stops (or exits, or times out) while it still runs, running=true and it keeps running in the background until it exits, timeout_secs runs out, or the target is detached or reset, when its process group is killed (status_path then holds its exit status; stopped_by=detach or reset); read log_path and status_path with terminal, and stop it early with kill -KILL -- -<pgid>. When the call reports a stop it already held without resuming anything, the trigger does not run (started=false, reason=target_not_resumed); a continue that fails before resuming (for example on a target that exited) fails with trigger {started: false, reason: continue_failed} in its error. kind=blocked_on_stopped_target (#468): every thread of the target sleeps in a wait (wait4/waitpid/waitid, x86_64 or i386) for a child that is another target of this session held stopped, so the continue would not return unless a signal (alarm, timer, kill) ends the wait; Petard SIGSTOPs it (found within about a second) and reports blocked_on {child_pid, syscall, children (every held child waited for)} and a note: select_target the child and continue or detach it, then continue this target. kind=sanitizer (launch sanitizer=auto, an ASan build): the target is stopped inside ASan's report function before the report prints, the process alive, with sanitizer {tool: \"asan\", type (from the shadow byte of addr: heap-use-after-free, heap-buffer-overflow, stack-buffer-overflow, stack-buffer-underflow, stack-use-after-return, stack-use-after-scope, global-buffer-overflow, initialization-order-fiasco, use-after-poison, container-overflow, dynamic-stack-buffer-overflow, intra-object-overflow, unknown-crash), addr/addr_hex, size, access (read, write), pc (the bad access's return address in user code), pc_location (its symbol+off (file:line)), frame (the backtrace frame of that pc, for frame_locals), report_function, report_text_pending: true}; read_memory on addr works. A double free or a free of a pointer malloc never returned stops the same way with type double-free or bad-free, addr the freed pointer, access free, and frame/pc/pc_location the first frame outside the ASan runtime. An agent breakpoint on a report function stays the stop's breakpoint_id. Continuing prints the report and ends in SIGABRT (abort_on_error=1): that kind=signal stop carries sanitizer {tool, type, addr_hex, access, size, pc, access_stack, alloc_stack, free_stack (each [{frame, pc, location}], heap reports), summary, report_text} parsed from the captured stderr.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -656,7 +668,7 @@ pub fn tool_schemas() -> Value {
         },
         {
             "name": "write_stdin",
-            "description": "Write to the active target's stdin when it was launched with stdin \"pipe\" or \"pty\" (#495); any other target is refused. What the pipe (or the pty's input queue) has room for is written at once, the rest is kept and flushed by a writer thread as the target reads: the call never waits for the target, which may be stopped. Returns written (bytes in the pipe now), pending (bytes still waiting), closed, mode and record {bytes, sha256, eof}, also appended to the launch's stdin.writes and the IR process node (at most 256 records; writes_not_recorded counts the rest). eof: after data, close the pipe once it is flushed, so the target reads end of file (later writes fail); on a pty it sends the end-of-file character ^D instead. On a pty the line discipline applies: \"\\u0003\" (^C) sends SIGINT to the target, which stops continue as a signal under signal_policy, and input is echoed into the output. read_output's stdin {mode, accepted, delivered, pending, closed} shows the progress. reset and detach close the write end. A write after the target closed its end fails (EPIPE) and leaves nothing pending. While a continue runs, write_stdin is not refused as target_running: it goes straight to the pipe or pty (the tracer is not involved), with while_running true, so a target blocked in read(0) is fed and that continue returns at its next stop. Op events show only bytes=N [hex] [eof], never the data.",
+            "description": "Write to the active target's stdin when it was launched with stdin \"pipe\" or \"pty\" (#495); any other target is refused. What the pipe (or the pty's input queue) has room for is written at once, the rest is kept and flushed by a writer thread as the target reads: the call never waits for the target, which may be stopped. Returns written (bytes in the pipe now), pending (bytes still waiting), closed, mode and record {bytes, sha256, eof}, also appended to the launch's stdin.writes and the IR process node (at most 256 records; writes_not_recorded counts the rest). eof: after data, close the pipe once it is flushed, so the target reads end of file (later writes fail); on a pty it sends the end-of-file character ^D instead. On a pty the line discipline applies: \"\\u0003\" (^C) sends SIGINT to the target, which stops continue as a signal under signal_policy, and input is echoed into the output. read_output's stdin {mode, accepted, delivered, pending, closed} shows the progress. reset and detach close the write end. A write after the target closed its end fails (EPIPE) and leaves nothing pending. While a continue runs, write_stdin is not refused as target_running: it goes straight to the pipe or pty (the tracer is not involved), with while_running true, so a target blocked in read(0) is fed and that continue returns at its next stop. Op events show only bytes=N [hex] [eof], never the data. One request is at most 4 MiB (the MCP request limit), so one call carries at most about 4 MB of data (about 2 MB as hex, less where JSON escapes it): split a larger input across calls, eof on the last.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -741,7 +753,7 @@ pub fn tool_schemas() -> Value {
                     "addr": { "type": ["integer", "string"], "description": "Address: integer, \"0x..\" hex, symbol, symbol+off, module!symbol, file:line, or a register expression ($rip, $rsp+0x20, *(u64)$rsp)" },
                     "len": { "type": "integer", "minimum": 1, "description": "Bytes to pin; default sizeof(type)" },
                     "type": { "type": "string", "description": "Struct/union/typedef of the object at addr: gives len and names changed fields" },
-                    "label": { "type": "string", "maxLength": 128, "description": "Shown on every row of this pin; at most 128 characters, not empty or only whitespace, no control characters other than tab" }
+                    "label": { "type": "string", "maxLength": 128, "description": "Shown on every row of this pin; at most 128 characters, not empty or only whitespace or invisible characters, no control characters other than tab (C0, DEL, C1), line separators or bidi controls" }
                 },
                 "required": ["addr"]
             }
@@ -1069,7 +1081,7 @@ pub fn tool_schemas() -> Value {
         },
         {
             "name": "debug_info_status",
-            "description": "Where each mapped ELF's debug info comes from (#433), main binary first: modules [{path, main, build_id (hex or null), debug_source (inline: its own .debug_* sections; build-id: <dir>/.build-id/xx/rest.debug with the same build-id; debuglink: the file its .gnu_debuglink names, in its directory, <dir>/.debug/ or <debug dir><dir>/, with a matching CRC32; none), debug_file, has_lines, has_types, rejected [{path, via, reason}] (candidates skipped: wrong build-id, CRC32 mismatch, no .debug_info), note}] and debug_dirs (PETARD_DEBUG_DIRS, default /workspace/.debug:/usr/lib/debug). A separate debug file gives backtrace, lookup_symbol and file:line their lines and static function names (a stripped library's .symtab), and frame_locals, type_layout and print_value their types. note says why a module has none and where to put its debug file (e.g. /workspace/.debug/.build-id/ab/cdef.debug), so ask the human for it rather than guess. Read-only.",
+            "description": "Where each mapped ELF's debug info comes from (#433), main binary first: modules [{path, main, build_id (hex or null), debug_source (inline: its own .debug_* sections; build-id: <dir>/.build-id/xx/rest.debug with the same build-id; debuglink: the file its .gnu_debuglink names, in its directory, <dir>/.debug/ or <debug dir><dir>/, with a matching CRC32; none), debug_file, has_lines, has_types, dwz_alt (the dwz shared file its .gnu_debugaltlink names, not loaded, so types moved there are missed; or null), rejected [{path, via, reason}] (candidates skipped: wrong build-id, CRC32 mismatch, no .debug_info), note}] and debug_dirs (PETARD_DEBUG_DIRS, default /workspace/.debug:/usr/lib/debug). A separate debug file gives backtrace, lookup_symbol and file:line their lines and static function names (a stripped library's .symtab), and frame_locals, type_layout and print_value their types. note says why a module has none and where to put its debug file (e.g. /workspace/.debug/.build-id/ab/cdef.debug), so ask the human for it rather than guess. Read-only.",
             "inputSchema": { "type": "object", "properties": {} }
         },
         {
@@ -1641,15 +1653,23 @@ pub(crate) async fn call_tool(
 
 /// Builds the type indexes a `print_value` or `type_layout` call is about to read, on a
 /// worker thread with the session unlocked (#852): the first lookup in a large binary
-/// takes seconds, and only this call waits for it, not every other tool call.
-async fn warm_type_indexes(args: &Value, state: &Arc<Mutex<AppState>>) {
+/// takes seconds, and only this call waits for it, not every other tool call. Not for a
+/// caller the debugger lease will refuse (#875): it would start that build for nothing.
+async fn warm_type_indexes(
+    name: &str,
+    args: &Value,
+    caller: Option<String>,
+    state: &Arc<Mutex<AppState>>,
+) {
     let addr = args.get("addr").cloned();
     let state = Arc::clone(state);
+    let debugger_tool = is_debugger_tool(name);
     let paths = crate::tracer::run(move || {
-        state
-            .blocking_lock()
-            .session
-            .type_index_paths(addr.as_ref())
+        let mut app = state.blocking_lock();
+        if debugger_tool && lease_denied(&app.debugger_lease, caller.as_deref()) {
+            return Vec::new();
+        }
+        app.session.type_index_paths(addr.as_ref())
     })
     .await
     .unwrap_or_default();
@@ -1663,6 +1683,21 @@ async fn warm_type_indexes(args: &Value, state: &Arc<Mutex<AppState>>) {
     }
 }
 
+/// Hashes the `stdin.file` a `launch` is about to read, on a worker thread with the
+/// session unlocked (#842): a large file takes seconds, and only this call waits for it,
+/// not every other tool call. The lock is held only to open the file under the project's
+/// path rules; the launch checks the file is unchanged before it uses the digest. Any
+/// error is left to the launch, which opens the file again and reports it.
+async fn prehash_stdin_file(args: &Value, state: &Arc<Mutex<AppState>>) {
+    let Some(rel) = args.pointer("/stdin/file").and_then(Value::as_str) else {
+        return;
+    };
+    let Ok(file) = state.lock().await.review.open_project_file(rel) else {
+        return;
+    };
+    let _ = tokio::task::spawn_blocking(move || crate::target_input::prehash_file(file)).await;
+}
+
 pub(crate) async fn call_tool_with_meta(
     name: &str,
     args: Value,
@@ -1670,7 +1705,10 @@ pub(crate) async fn call_tool_with_meta(
     state: &Arc<Mutex<AppState>>,
 ) -> Result<Value> {
     if matches!(name, "print_value" | "type_layout") {
-        warm_type_indexes(&args, state).await;
+        warm_type_indexes(name, &args, meta.agent_id.clone(), state).await;
+    }
+    if name == "launch" {
+        prehash_stdin_file(&args, state).await;
     }
     let state = Arc::clone(state);
     let name = name.to_string();
@@ -1703,6 +1741,10 @@ pub(crate) async fn call_tool_with_meta(
         // Kept breakpoint specs are per project (#438).
         let project = app.review.active_project_id().map(str::to_string);
         app.session.set_plan_project(project);
+        // Fault evidence recorded without its line gets it (#892); before evidence is
+        // frozen, waiting for the line table.
+        app.session
+            .fill_pending_lines(matches!(name.as_str(), "project" | "snapshot_sandbox"));
 
         let result = match lease_guard {
             Err(e) => Err(e),
@@ -2268,7 +2310,7 @@ pub(crate) async fn call_tool_with_meta(
                     &capture,
                     force,
                     scoped,
-                ) {
+                )? {
                     return Ok(out);
                 }
                 let mut out = app.session.set_breakpoint(
@@ -2501,11 +2543,18 @@ pub(crate) async fn call_tool_with_meta(
                     })?;
                     return app.session.forget_breakpoint_spec(plan);
                 }
-                let id = args.get("id").and_then(|v| v.as_u64()).ok_or_else(|| {
-                    anyhow::anyhow!(
+                // A given id that is no runtime id (-1, 1.5, true) is invalid, not missing (#891).
+                let id = match args.get("id").filter(|v| !v.is_null()) {
+                    None => anyhow::bail!(
                         "id (a breakpoint's runtime id) or plan_id (a kept spec, \"plan:N\") required"
-                    )
-                })?;
+                    ),
+                    Some(v) => v.as_u64().ok_or_else(|| {
+                        anyhow::anyhow!(
+                            "invalid id {v}: a breakpoint's runtime id is a non-negative integer \
+                             (list_breakpoints), a kept spec's is \"plan:N\""
+                        )
+                    })?,
+                };
                 app.session.remove_breakpoint(id)
             }
             "catch_syscall" => {
@@ -2545,7 +2594,7 @@ pub(crate) async fn call_tool_with_meta(
                     condition: text("condition"),
                     action: text("action"),
                 };
-                if let Some(out) = app.session.claim_replanted_catch(&catch) {
+                if let Some(out) = app.session.claim_replanted_catch(&catch)? {
                     return Ok(out);
                 }
                 let mut out = app.session.catch_syscall(catch.clone())?;
@@ -2878,6 +2927,7 @@ pub(crate) async fn call_tool_with_meta(
                 });
             }
         }
+        app.session.fill_pending_lines(false);
         let events = app.events.clone();
         drop(app);
         if let Some(mem_op_event) = pending_memory_op {
@@ -3277,6 +3327,22 @@ mod tests {
             current == expected,
             "tools/list changed; MCP tools are agent-visible, so update the snapshot only on purpose"
         );
+    }
+
+    /// #842: `write_stdin` says how much one call can carry, from the request limit.
+    #[test]
+    fn write_stdin_description_says_to_split_large_inputs() {
+        let schemas = tool_schemas();
+        let tool = schemas
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|t| t["name"] == "write_stdin")
+            .unwrap();
+        let text = tool["description"].as_str().unwrap();
+        let limit = format!("{} MiB", MAX_MCP_LINE_BYTES >> 20);
+        assert!(text.contains(&limit), "{text}");
+        assert!(text.contains("split a larger input across calls"), "{text}");
     }
 
     /// The schema's `memory.rule` enum is exactly the set `MemoryConstraintSpec::validate` accepts.
