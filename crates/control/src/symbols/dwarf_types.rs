@@ -1374,7 +1374,10 @@ int main() {
             let g = graph_for_name(&path, "::b::Derived", 1).unwrap();
             assert_eq!(g.size(g.root), Some(16));
             assert_eq!(builds() - b0, 1, "the slow build is the kept index");
-            assert!(t0.elapsed() > super::super::UNSETTLED_INDEX_TTL, "the build was slow");
+            assert!(
+                t0.elapsed() > super::super::UNSETTLED_INDEX_TTL,
+                "the build was slow"
+            );
             return;
         }
         panic!("the file's index kept being evicted");
