@@ -14,7 +14,8 @@
 //!
 //! External MCP tools show only their argument names (and booleans, and short numbers
 //! under keys that name no secret), never a string value, and get no focus; their errors
-//! are redacted and capped. Every summary and focus string is cleaned of hidden
+//! show no free text either: a fixed form with the length, maybe a status code and a
+//! short plain prefix (`external_error`). Every summary and focus string is cleaned of hidden
 //! characters (`text_guard`).
 
 use crate::text_guard::{clean_text, is_hidden_char, names_secret, redact_text, token_shaped};
@@ -88,6 +89,61 @@ pub(crate) fn external_summary(args: &Value) -> String {
         return "-".into();
     }
     clean_text(&parts.join(", "), MAX_SUMMARY)
+}
+
+/// The longest plain prefix an external MCP error shows.
+const MAX_EXTERNAL_PREFIX: usize = 40;
+
+/// An external MCP server's error for an op event: no free text, as its summary has
+/// none. `external tool error (N chars)`, with a leading HTTP-like status code
+/// (`^\d{3}\b`) and a plain prefix: the words up to the first character outside
+/// `[A-Za-z ]`, at most 40 characters, none naming a secret. When unsure, left out.
+pub(crate) fn external_error(error: &str) -> String {
+    let n = error.chars().count();
+    let t = error.trim_start();
+    let code = t.get(..3).filter(|c| {
+        c.bytes().all(|b| b.is_ascii_digit())
+            && t[3..]
+                .chars()
+                .next()
+                .is_none_or(|c| !c.is_alphanumeric() && c != '_')
+    });
+    let rest = match code {
+        Some(_) => t[3..].trim_start_matches([':', ' ', '-']),
+        None => t,
+    };
+    let plain: String = rest
+        .chars()
+        .take_while(|c| c.is_ascii_alphabetic() || *c == ' ')
+        .collect();
+    // Whole words only: a word the cut ran into (`apikey2`) is dropped.
+    let next = rest[plain.len()..].chars().next();
+    let mut words: Vec<&str> = plain.split(' ').filter(|w| !w.is_empty()).collect();
+    if !plain.ends_with(' ') && next.is_some_and(|c| c.is_alphanumeric() || c == '_') {
+        words.pop();
+    }
+    let mut prefix = String::new();
+    for w in words {
+        if prefix.len() + w.len() + 1 > MAX_EXTERNAL_PREFIX {
+            break;
+        }
+        if !prefix.is_empty() {
+            prefix.push(' ');
+        }
+        prefix.push_str(w);
+    }
+    let safe = !prefix.is_empty() && !prefix.split(' ').any(names_secret);
+    let mut out = String::from("external tool error");
+    if let Some(c) = code {
+        out.push(' ');
+        out.push_str(c);
+    }
+    if safe {
+        out.push_str(": ");
+        out.push_str(&prefix);
+    }
+    out.push_str(&format!(" ({n} chars)"));
+    out
 }
 
 /// An error for an op event: redacted (the host's `redact_args` per word, then the shared
@@ -232,7 +288,11 @@ fn ended_body(
         "host_op_id": op.id,
         "tool": op.tool,
         "ok": ok,
-        "error": error.map(redact_error),
+        "error": error.map(|e| if crate::mcp_ext::is_external(&op.tool) {
+            external_error(e)
+        } else {
+            redact_error(e)
+        }),
         "duration_ms": duration_ms,
         "agent_id": op.agent_id,
     });
@@ -599,7 +659,7 @@ mod tests {
         assert_eq!(ws("ünï"), Some(json!({ "path": "ünï" })));
     }
 
-    /// An external server's error, with a token in it, reaches the end redacted and capped.
+    /// An external server's error reaches the end as a fixed form: no free text.
     #[tokio::test]
     async fn errors_are_redacted_before_they_are_posted() {
         let gh = format!("gh{}_{}", "p", "aBcD1234".repeat(5));
@@ -626,11 +686,92 @@ mod tests {
             assert!(!b.to_string().contains(&gh), "{b}");
         }
         let e = posted[1]["error"].as_str().unwrap();
-        assert!(e.starts_with("401: bad credentials"), "{e}");
-        assert!(
-            e.chars().count() <= MAX_ERROR + 3 && !e.contains('\n'),
-            "{e}"
+        assert_eq!(
+            e,
+            format!("external tool error 401 ({} chars)", err.chars().count())
         );
+
+        // A host-local tool's error keeps its redacted text.
+        let op = start("exec_build", &json!({}), Some("err-855-local".into())).await;
+        let err = format!("cc failed: password = {}", "hunter2pw");
+        op.end(&json!({}), &json!({ "ok": false }), false, Some(&err))
+            .await;
+        let posted = posted_by("err-855-local");
+        assert_eq!(
+            posted[1]["error"], "cc failed: password = [redacted]",
+            "{posted:?}"
+        );
+    }
+
+    /// External errors: a status code and a short plain prefix at most, never a value.
+    #[test]
+    fn external_errors_show_no_free_text() {
+        let s = format!("hunter{}pw", 2);
+        let long = format!("gh{}_{}", "p", "aBcD1234".repeat(5));
+        let n = |e: &str| e.chars().count();
+        let cases: Vec<(String, String)> = vec![
+            (format!("401: bad credentials for token {long}"), "external tool error 401".into()),
+            (
+                format!("{{\"error\":{{\"message\":\"invalid api key\",\"key\":\"{s}\"}}}}"),
+                "external tool error".into(),
+            ),
+            (format!("connection refused by db at {s}.internal"), "external tool error: connection refused by db at".into()),
+            (format!("my password is {s}"), "external tool error".into()),
+            (format!("hunter two {s}"), "external tool error: hunter two".into()),
+            (format!("{s} is wrong"), "external tool error".into()),
+            ("503 Service Unavailable".into(), "external tool error 503: Service Unavailable".into()),
+            ("4040 things".into(), "external tool error".into()),
+            (format!("500x {s}"), "external tool error".into()),
+            ("timeout".into(), "external tool error: timeout".into()),
+            (
+                "the quick brown fox jumps over the lazy dog again and again".into(),
+                "external tool error: the quick brown fox jumps over the lazy".into(),
+            ),
+            (format!("invalid apikey{s}"), "external tool error: invalid".into()),
+            ("".into(), "external tool error".into()),
+        ];
+        for (input, head) in cases {
+            let out = external_error(&input);
+            assert_eq!(out, format!("{head} ({} chars)", n(&input)), "{input:?}");
+            assert!(!out.contains(&s) && !out.contains(&long), "{out}");
+        }
+    }
+
+    /// The tester's table for host-local errors (#855 re-test): `redact_error`, then
+    /// control's second pass, keeps no value.
+    #[test]
+    fn host_local_errors_lose_common_secret_shapes() {
+        let s = format!("hunter{}pw", 2);
+        let long = format!("gh{}_{}", "p", "aBcD1234".repeat(5));
+        let short_basic = ["dXNlcjpw", "YXNz"].concat();
+        let short_bearer = format!("abc{}def456", 123);
+        let cases: Vec<(String, String)> = vec![
+            (format!("401: bad credentials for token {long}"), long.clone()),
+            (format!("password = {s}"), s.clone()),
+            (format!("\"password\" : \"{s}\""), s.clone()),
+            (format!("access_token%3D{s}"), s.clone()),
+            (format!("Authorization: Basic {short_basic}"), short_basic.clone()),
+            (format!("Authorization: Bearer {short_bearer}"), short_bearer.clone()),
+            (format!("DB_PASSPHRASE={s}"), s.clone()),
+            (format!("my password is {s}"), s.clone()),
+            (format!("{}{long}", "y".repeat(190)), long.clone()),
+            (format!("{}{long}", "x ".repeat(95)), long.clone()),
+            (
+                format!("traceback: env={{'API_KEY': '{s}', 'HOME': '/root'}}"),
+                s.clone(),
+            ),
+            (
+                format!("{{\"error\":{{\"message\":\"invalid api key\",\"key\":\"{s}\"}}}}"),
+                s.clone(),
+            ),
+            (format!("GET /cb?code=x&access_token={s} failed"), s.clone()),
+        ];
+        for (input, secret) in cases {
+            let out = redact_error(&input);
+            assert!(!out.contains(&secret), "{input:?} -> {out:?}");
+            let out = crate::text_guard::redact_text(&out, 200);
+            assert!(!out.contains(&secret), "{input:?} -> {out:?}");
+        }
     }
 
     #[tokio::test]
@@ -728,6 +869,21 @@ mod tests {
                 json!({ "command": "echo \u{202e}hi\u{1b}[31m" }),
                 vec!["\u{202e}".into(), "\u{1b}".into()],
             ),
+            (
+                "terminal",
+                json!({ "command": format!("curl -H 'Authorization: Bearer {}' https://u:pw9x@x/?token=zz", format!("abc{}def456", 123)) }),
+                vec!["abc123def456".into(), "pw9x".into(), "zz".into()],
+            ),
+            (
+                "sweep",
+                json!({ "command": format!("PGPASSWORD={} psql -h db", "hunter2pw") }),
+                vec!["hunter2pw".into()],
+            ),
+            (
+                "web_fetch",
+                json!({ "url": format!("https://api.example/v1?api_key={}&q=1", "hunter2pw") }),
+                vec!["hunter2pw".into()],
+            ),
         ];
         for (tool, args, absent) in cases {
             for s in [
@@ -739,6 +895,12 @@ mod tests {
                 }
             }
         }
+        // The op's summary (what is posted) of a test filter that holds a secret.
+        let s = summary(
+            "exec_test",
+            &json!({ "kind": "test", "filter": format!("password={}", "hunter2pw") }),
+        );
+        assert_eq!(s, "kind=test, filter=password=[redacted]");
         assert_eq!(
             crate::turn::host_local_args_summary(
                 "web_fetch",
