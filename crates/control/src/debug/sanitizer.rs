@@ -461,16 +461,17 @@ impl DebugSession {
         let read_u64 = |addr: u64| read_u64_unpatched(via, &shadow, addr);
         let reg = |k: &str| regs.get(k).and_then(Value::as_u64).unwrap_or(0);
         let (mut pc, mut sp, mut bp) = (reg("rip"), reg("rsp"), reg("rbp"));
-        let compat = super::unwind::runs_32_bit(regs);
+        let mut compat = super::unwind::runs_32_bit(regs);
         for depth in 0..32 {
             if depth > 0 && want(pc) {
                 return Some((depth, pc));
             }
-            let (ra, new_sp, new_bp, _) =
+            let (ra, new_sp, new_bp, how) =
                 unwind_step(resolver, &read_u64, depth, pc, sp, bp, compat).ok()?;
             if ra < 0x1000 || new_sp <= sp {
                 return None;
             }
+            compat |= how == super::unwind::FAR_CALL;
             (pc, sp, bp) = (ra, new_sp, new_bp);
         }
         None

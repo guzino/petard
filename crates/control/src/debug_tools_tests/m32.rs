@@ -274,3 +274,389 @@ async fn m32_fp_and_xmm_registers_read_and_write() {
     let end = cont_to_exit(&state).await;
     assert_eq!(end["stop_reason"]["exit_code"], 61, "{end}");
 }
+
+/// #902: 32-bit code entering 64-bit code by a far call (`lcall $0x33`), and coming back
+/// by `lretl`. `fn64` adds 100 to ebx; the program exits with ebx (7 + 35 + 100).
+const FAR_FIXTURE: &str = r#"    .bss
+    .balign 16
+stack32:
+    .skip 8192
+stack32_top:
+    .text
+    .globl _start
+    .type _start, @function
+_start:
+    lea stack32_top(%rip), %rsp
+    xor %ebp, %ebp
+    mov $7, %ebx
+    lea in32(%rip), %rax
+    push $0x23
+    push %rax
+    lretq
+    .size _start, .-_start
+    .code32
+    .globl in32
+    .type in32, @function
+in32:
+    push %ebp
+    mov %esp, %ebp
+    call f32
+    lcall $0x33, $fn64
+    pop %ebp
+    ljmp $0x33, $back64
+    .size in32, .-in32
+    .globl f32
+    .type f32, @function
+f32:
+    push %ebp
+    mov %esp, %ebp
+    addl $35, %ebx
+    pop %ebp
+    ret
+    .size f32, .-f32
+    .code64
+    .globl fn64
+    .type fn64, @function
+fn64:
+    push %rbp
+    mov %rsp, %rbp
+    nop
+    addl $100, %ebx
+    pop %rbp
+    lretl
+    .size fn64, .-fn64
+    .globl back64
+    .type back64, @function
+back64:
+    mov %ebx, %edi
+    mov $60, %eax
+    syscall
+    .size back64, .-back64
+"#;
+
+/// #902, 2: a 64-bit function entered by a far call from 32-bit code. Its return slot
+/// (EIP, then CS 0x23) is no 8-byte return address: `backtrace` crosses it into in32 as
+/// 32-bit code (`far_call`) and never shows a pc outside executable memory; `step_out`
+/// returns to in32 in 32-bit mode.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn far_call_from_32_bit_code_unwinds_into_the_caller() {
+    let _serial = crate::tracer::TEST_SERIAL.lock().await;
+    let base = build(
+        "debug-902-far",
+        "far.S",
+        FAR_FIXTURE,
+        &["-static", "-nostdlib", "-no-pie", "-g", "-o", "far"],
+    );
+    let root = base.join("workspace").join("projects").join("p1");
+    let state = registered_state(&base, &root).await;
+    tool(
+        &state,
+        "launch",
+        json!({ "binary": "far", "breakpoints": "none" }),
+    )
+    .await;
+    stop_at(&state, json!("fn64+4"), false).await;
+    let regs = tool(&state, "get_regs", json!({})).await;
+    assert_eq!(regs["regs"]["cs"], 0x33, "stopped in 64-bit code: {regs}");
+    let bt = tool(&state, "backtrace", json!({ "detail": true })).await;
+    let frames = bt["frames"].as_array().unwrap();
+    assert!(frames.len() >= 2, "{bt}");
+    assert!(label(&frames[0]).starts_with("fn64"), "{bt}");
+    assert!(label(&frames[1]).starts_with("in32"), "{bt}");
+    assert_eq!(frames[1]["unwound_by"], "far_call", "{bt}");
+    assert!(
+        frames.iter().all(|f| !f["label"].is_null()),
+        "every frame is in mapped code: {bt}"
+    );
+
+    let out = tool(&state, "step_out", json!({})).await;
+    assert_eq!(out["operation"]["completed"], true, "{out}");
+    let regs = tool(&state, "get_regs", json!({})).await;
+    assert_eq!(regs["regs"]["rip"], frames[1]["pc"], "{regs}");
+    assert_eq!(regs["regs"]["cs"], 0x23, "back in 32-bit code: {regs}");
+    let end = cont_to_exit(&state).await;
+    assert_eq!(end["stop_reason"]["exit_code"], 142, "{end}");
+
+    // force_return pops near frames only.
+    tool(
+        &state,
+        "launch",
+        json!({ "binary": "far", "breakpoints": "none" }),
+    )
+    .await;
+    stop_at(&state, json!("fn64+4"), false).await;
+    let err = call_tool("force_return", json!({ "value": 1, "force": true }), &state)
+        .await
+        .expect_err("no force_return across a far call");
+    assert!(format!("{err:#}").contains("far call"), "{err:#}");
+    tool(&state, "reset", json!({})).await;
+}
+
+/// #902, 3: `leaf` and `mid` set up no frame pointer and have no CFI; `top` does. At
+/// `leaf_bp` rbp is top's, so its chain skips mid. `backtrace` marks the frame
+/// `frame_pointer (unverified)`; `step_out` and `force_return` refuse (before: step_out
+/// ran mid and top to completion and said it returned from leaf). In 32-bit and 64-bit
+/// code; the program exits 79 either way.
+const NOFP_32: &str = r#"    .text
+    .globl _start
+_start:
+    and $-16, %esp
+    xor %ebp, %ebp
+    call top
+    mov %eax, %ebx
+    mov $1, %eax
+    int $0x80
+    .globl top
+    .type top, @function
+top:
+    push %ebp
+    mov %esp, %ebp
+    call mid
+    add $1, %eax
+    pop %ebp
+    ret
+    .size top, .-top
+    .globl mid
+    .type mid, @function
+mid:
+    push %esi
+    push %edi
+    mov $33, %esi
+    mov $44, %edi
+    call leaf
+    add %esi, %eax
+    add %edi, %eax
+    pop %edi
+    pop %esi
+    ret
+    .size mid, .-mid
+    .globl leaf
+    .type leaf, @function
+leaf:
+    push %esi
+    mov $5, %esi
+    .globl leaf_bp
+leaf_bp:
+    nop
+    mov $1, %eax
+    pop %esi
+    ret
+    .size leaf, .-leaf
+"#;
+
+const NOFP_64: &str = r#"    .text
+    .globl _start
+_start:
+    and $-16, %rsp
+    xor %ebp, %ebp
+    call top
+    mov %eax, %edi
+    mov $60, %eax
+    syscall
+    .globl top
+    .type top, @function
+top:
+    push %rbp
+    mov %rsp, %rbp
+    call mid
+    add $1, %eax
+    pop %rbp
+    ret
+    .size top, .-top
+    .globl mid
+    .type mid, @function
+mid:
+    push %rbx
+    push %r12
+    sub $8, %rsp
+    mov $33, %ebx
+    mov $44, %r12d
+    call leaf
+    add %ebx, %eax
+    add %r12d, %eax
+    add $8, %rsp
+    pop %r12
+    pop %rbx
+    ret
+    .size mid, .-mid
+    .globl leaf
+    .type leaf, @function
+leaf:
+    push %rbx
+    mov $5, %ebx
+    .globl leaf_bp
+leaf_bp:
+    nop
+    mov $1, %eax
+    pop %rbx
+    ret
+    .size leaf, .-leaf
+"#;
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn frames_without_cfi_or_frame_pointer_are_not_stepped_out_of() {
+    let _serial = crate::tracer::TEST_SERIAL.lock().await;
+    for (bits, src) in [(32, NOFP_32), (64, NOFP_64)] {
+        let mut args = vec!["-static", "-nostdlib", "-no-pie", "-o", "nofp"];
+        if bits == 32 {
+            args.insert(0, "-m32");
+        }
+        let base = build(&format!("debug-902-nofp-{bits}"), "nofp.S", src, &args);
+        let root = base.join("workspace").join("projects").join("p1");
+        let state = registered_state(&base, &root).await;
+        tool(
+            &state,
+            "launch",
+            json!({ "binary": "nofp", "breakpoints": "none" }),
+        )
+        .await;
+        stop_at(&state, json!("leaf+6"), false).await;
+        let bt = tool(&state, "backtrace", json!({ "detail": true })).await;
+        let frames = bt["frames"].as_array().unwrap();
+        assert_eq!(
+            frames[1]["unwound_by"], "frame_pointer (unverified)",
+            "{bits}: {bt}"
+        );
+        let err = call_tool("step_out", json!({}), &state)
+            .await
+            .expect_err("step_out refuses an unverified frame-pointer unwind");
+        let err = format!("{err:#}");
+        assert!(
+            err.contains("does not set up a frame pointer") && err.contains("nothing was resumed"),
+            "{bits}: {err}"
+        );
+        for force in [false, true] {
+            let err = call_tool(
+                "force_return",
+                json!({ "value": 100, "force": force }),
+                &state,
+            )
+            .await
+            .expect_err("force_return refuses an unverified frame-pointer unwind");
+            let err = format!("{err:#}");
+            assert!(
+                err.contains("does not set up a frame pointer"),
+                "{bits} force {force}: {err}"
+            );
+        }
+        // Nothing moved: the program still runs to its own end.
+        let regs = tool(&state, "get_regs", json!({})).await;
+        assert_eq!(
+            regs["regs"]["rip"], frames[0]["pc"],
+            "{bits}: nothing ran: {regs}"
+        );
+        let end = cont_to_exit(&state).await;
+        assert_eq!(end["stop_reason"]["exit_code"], 79, "{bits}: {end}");
+        tool(&state, "reset", json!({})).await;
+    }
+}
+
+/// #902, 4: a 32-bit function whose return type is unknown (assembly: no DWARF type).
+/// `force_return` says so and that `force: true` writes eax only, not that it returns
+/// through a hidden pointer; forced, it pops leaf by its CFI, writes eax and says the
+/// return is not exact. mid then adds its esi and edi (33 + 44), top 1: exit 178.
+const CFI_32: &str = r#"    .text
+    .globl _start
+_start:
+    and $-16, %esp
+    xor %ebp, %ebp
+    call top
+    mov %eax, %ebx
+    mov $1, %eax
+    int $0x80
+    .globl top
+    .type top, @function
+top: .cfi_startproc
+    push %ebp
+    .cfi_def_cfa_offset 8
+    .cfi_offset %ebp, -8
+    mov %esp, %ebp
+    .cfi_def_cfa_register %ebp
+    call mid
+    add $1, %eax
+    pop %ebp
+    .cfi_def_cfa %esp, 4
+    ret
+    .cfi_endproc
+    .size top, .-top
+    .globl mid
+    .type mid, @function
+mid: .cfi_startproc
+    push %esi
+    .cfi_def_cfa_offset 8
+    .cfi_offset %esi, -8
+    push %edi
+    .cfi_def_cfa_offset 12
+    .cfi_offset %edi, -12
+    mov $33, %esi
+    mov $44, %edi
+    call leaf
+    add %esi, %eax
+    add %edi, %eax
+    pop %edi
+    .cfi_def_cfa_offset 8
+    pop %esi
+    .cfi_def_cfa_offset 4
+    ret
+    .cfi_endproc
+    .size mid, .-mid
+    .globl leaf
+    .type leaf, @function
+leaf: .cfi_startproc
+    push %esi
+    .cfi_def_cfa_offset 8
+    .cfi_offset %esi, -8
+    mov $5, %esi
+    .globl leaf_bp
+leaf_bp:
+    nop
+    mov $1, %eax
+    pop %esi
+    .cfi_def_cfa_offset 4
+    ret
+    .cfi_endproc
+    .size leaf, .-leaf
+"#;
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn m32_force_return_of_an_unknown_return_type_says_so() {
+    let _serial = crate::tracer::TEST_SERIAL.lock().await;
+    let base = build(
+        "debug-902-unknown-ret",
+        "cfi.S",
+        CFI_32,
+        &["-m32", "-static", "-nostdlib", "-g", "-o", "cfi32"],
+    );
+    let root = base.join("workspace").join("projects").join("p1");
+    let state = registered_state(&base, &root).await;
+    tool(
+        &state,
+        "launch",
+        json!({ "binary": "cfi32", "breakpoints": "none" }),
+    )
+    .await;
+    stop_at(&state, json!("leaf+6"), false).await;
+    let err = call_tool("force_return", json!({ "value": 100 }), &state)
+        .await
+        .expect_err("an unknown return type is refused without force");
+    let err = format!("{err:#}");
+    assert!(
+        err.contains("return type of leaf unknown") && err.contains("writes eax only"),
+        "{err}"
+    );
+    assert!(!err.contains("hidden pointer"), "{err}");
+    let ret = tool(
+        &state,
+        "force_return",
+        json!({ "value": 100, "force": true }),
+    )
+    .await;
+    assert_eq!(ret["exact"], false, "{ret}");
+    assert_eq!(ret["popped"][0]["unwound_by"], "cfi", "{ret}");
+    assert!(
+        ret["warnings"].to_string().contains("writes eax only"),
+        "{ret}"
+    );
+    let end = cont_to_exit(&state).await;
+    assert_eq!(end["stop_reason"]["exit_code"], 178, "{end}");
+}

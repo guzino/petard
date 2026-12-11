@@ -64,16 +64,31 @@ impl DebugSession {
         let shadow = self.breakpoint_shadow();
         let read_u64 = |addr: u64| read_u64_unpatched(via, &shadow, addr);
         let (mut pc, mut sp, mut bp) = (regs.rip, regs.rsp, regs.rbp);
-        let compat = regs.cs == super::unwind::USER32_CS;
+        let mut compat = regs.cs == super::unwind::USER32_CS;
         let mut depth = 0;
         let (ret, caller_sp) = loop {
-            let (ra, new_sp, new_bp, _) =
+            let (ra, new_sp, new_bp, how) =
                 unwind_step(&resolver, &read_u64, depth, pc, sp, bp, compat).map_err(|why| {
                     anyhow!("step_out: frame {depth} does not unwind ({why}); nothing was resumed")
                 })?;
             if ra < 0x1000 || new_sp <= sp {
                 bail!("step_out: frame {depth} is the outermost_frame; nothing was resumed");
             }
+            if how == super::unwind::FP_UNVERIFIED {
+                // rbp is an outer frame's: its chain would skip frames and run them to
+                // completion (#902).
+                let name = resolver
+                    .locate_frame(pc, depth)
+                    .map_or_else(|| format!("0x{pc:x}"), |l| l.label());
+                bail!(
+                    "step_out: frame {depth} ({name}) has no CFI and its function does not \
+                     set up a frame pointer (or the pc is before it does), so where it \
+                     returns is unknown: the frame-pointer chain is an outer frame's; \
+                     nothing was resumed. Use run_to on the caller's return address, or \
+                     step until the function returns"
+                );
+            }
+            compat |= how == super::unwind::FAR_CALL;
             if depth == frame {
                 break (ra, new_sp);
             }

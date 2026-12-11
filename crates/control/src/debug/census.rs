@@ -573,7 +573,7 @@ fn census_stack(tid: i32, walk: &mut Walk<'_>, shadow: &BTreeMap<u64, u8>, frame
     let read_u64 = |addr: u64| read_u64_unpatched(t, shadow, addr);
     let resolver = walk.resolver;
     let (mut pc, mut sp, mut bp) = (regs.rip, regs.rsp, regs.rbp);
-    let compat = regs.cs == super::unwind::USER32_CS;
+    let mut compat = regs.cs == super::unwind::USER32_CS;
     // The pc is where execution is (frame 0, code a signal interrupted, a trampoline
     // nothing called), not a return address: looked up as is.
     let mut exact = true;
@@ -614,7 +614,7 @@ fn census_stack(tid: i32, walk: &mut Walk<'_>, shadow: &BTreeMap<u64, u8>, frame
                 .entry(at)
                 .or_insert_with(|| resolver.frame_rule(at))
         };
-        let Ok((ra, new_sp, new_bp, _)) = super::unwind::unwind_step_with(
+        let Ok((ra, new_sp, new_bp, how)) = super::unwind::unwind_step_with(
             resolver, &rule_at, &read_u64, depth, pc, sp, bp, compat,
         ) else {
             break;
@@ -622,6 +622,7 @@ fn census_stack(tid: i32, walk: &mut Walk<'_>, shadow: &BTreeMap<u64, u8>, frame
         if ra < 0x1000 || new_sp <= sp {
             break;
         }
+        compat |= how == super::unwind::FAR_CALL;
         exact = walk.trampoline(ra, &read_u64);
         (pc, sp, bp) = (ra, new_sp, new_bp);
     }

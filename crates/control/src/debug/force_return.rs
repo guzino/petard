@@ -470,6 +470,16 @@ fn plan_frame_pop(
                 let bp = callee[1];
                 // `no CFI`, or CFI whose CFA this unwinder cannot evaluate.
                 let why = why.unwrap_or("no CFI");
+                // rbp must be this frame's own: else its chain is an outer frame's and
+                // the pop would skip frames (#902).
+                if !super::unwind::frame_pointer_verified(resolver, read_u64, lookup) {
+                    return Err(format!(
+                        "{why} for frame {depth} ({name}) and its function does not set up a \
+                         frame pointer (or the pc is before it does): the frame-pointer chain \
+                         is an outer frame's, so where it returns is unknown (force cannot \
+                         override this)"
+                    ));
+                }
                 let saved = if word == 4 {
                     "ebx, esi, edi"
                 } else {
@@ -500,6 +510,13 @@ fn plan_frame_pop(
                 "frame {depth} ({name}) is the outermost frame: no caller to return to"
             ));
         }
+        let word_read = if how == "cfi" { 8 } else { word };
+        if super::unwind::far_call_eip(ra, word_read, compat).is_some() {
+            return Err(format!(
+                "frame {depth} ({name}) was entered by a far call from 32-bit code (lcall): \
+                 force_return pops near frames only (force cannot override this)"
+            ));
+        }
         if cfa <= sp {
             return Err(format!(
                 "the stack does not advance past frame {depth} ({name})"
@@ -513,6 +530,16 @@ fn plan_frame_pop(
     out.rsp = sp;
     out.callee = callee;
     Ok(out)
+}
+
+/// A 32-bit function whose return type is unknown (#902): `force: true` writes eax
+/// only, which is right for an integer or pointer return, not for a float (x87 st(0)) or
+/// a struct (through a hidden pointer the callee pops).
+fn unknown_i386_return(func: &str) -> ReturnIssue {
+    ReturnIssue::Unsafe(format!(
+        "return type of {func} unknown (no DWARF type): force: true writes eax only, which \
+         is right for an integer or pointer return, not for a float (x87 st(0)) or a struct"
+    ))
 }
 
 /// Why a forced return value may not reach the caller: `Unsafe` is refused unless
@@ -564,6 +591,9 @@ fn return_type_issue(
         .module_of(lookup)
         .and_then(|(path, rel, _)| crate::symbols::return_passing(&path, rel).ok());
     let Some((return_type, passing)) = found else {
+        if i386 {
+            return (Some(unknown_i386_return(&func)), given_width);
+        }
         return (
             Some(ReturnIssue::Warn(format!(
                 "return type of {func} unknown (no DWARF): an sret struct or long double \
@@ -582,6 +612,8 @@ fn return_type_issue(
                 "{func} is 32-bit code and returns {name}{s} in x87 st(0), which force_return \
                  does not set"
             ))),
+            // A type with no size (no DWARF type for it): unknown, not an aggregate.
+            None if size.is_none() => Some(unknown_i386_return(&func)),
             None => Some(ReturnIssue::Unsafe(format!(
                 "{func} is 32-bit code and returns {name}{s} through a hidden pointer it pops \
                  on return (i386 ABI): the caller's buffer would not be filled"
