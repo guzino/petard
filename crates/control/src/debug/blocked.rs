@@ -22,7 +22,8 @@ pub struct BlockedOn {
     /// so).
     pub syscall: String,
     /// Every held child the waits are for, sorted (#821): one for a wait on a pid, all
-    /// of them for a wait on any child.
+    /// of them for a wait on any child, those of the group for a wait on a process
+    /// group.
     #[serde(default)]
     pub children: Vec<i32>,
 }
@@ -32,9 +33,22 @@ pub struct BlockedOn {
 enum WaitsFor {
     /// One child (`wait4(pid > 0)`, `waitid(P_PID)`).
     Pid(i32),
-    /// Any child, or a process group of them: every child must be held stopped.
+    /// Any child (`wait4(-1)`, `waitid(P_ALL)`): every child must be held stopped.
     AnyChild,
+    /// Any child in process group `pgid` (`wait4(-pgid)`, `waitid(P_PGID, pgid)`); 0: the
+    /// caller's own group (`wait4(0)`, `waitid(P_PGID, 0)`). Every child in it must be
+    /// held stopped; children in other groups do not matter.
+    Group(i32),
+    /// The child a pidfd refers to (`waitid(P_PIDFD, fd)`), resolved through the
+    /// waiting thread's `fdinfo`.
+    PidFd(i32),
 }
+
+/// `waitid` id types (`include/uapi/linux/wait.h`).
+const P_ALL: u32 = 0;
+const P_PID: u32 = 1;
+const P_PGID: u32 = 2;
+const P_PIDFD: u32 = 3;
 
 /// i386 numbers of the wait calls (`arch/x86/entry/syscalls/syscall_32.tbl`).
 const I386_WAITPID: i64 = 7;
@@ -126,10 +140,11 @@ fn parse_wait_syscall(line: &str, i386: bool) -> Option<(&'static str, WaitsFor)
         let pid = args[0] as i32;
         return Some((
             name,
-            if pid > 0 {
-                WaitsFor::Pid(pid)
-            } else {
-                WaitsFor::AnyChild
+            match pid {
+                1.. => WaitsFor::Pid(pid),
+                -1 => WaitsFor::AnyChild,
+                // 0: the caller's group; -pgid: that group (#897).
+                _ => WaitsFor::Group(pid.wrapping_neg()),
             },
         ));
     }
@@ -138,10 +153,14 @@ fn parse_wait_syscall(line: &str, i386: bool) -> Option<(&'static str, WaitsFor)
         if args[3] as i32 & libc::WNOHANG != 0 {
             return None;
         }
-        let waits = if args[0] as u32 == libc::P_PID {
-            WaitsFor::Pid(args[1] as i32)
-        } else {
-            WaitsFor::AnyChild
+        let id = args[1] as i32;
+        let waits = match args[0] as u32 {
+            P_PID => WaitsFor::Pid(id),
+            P_ALL => WaitsFor::AnyChild,
+            P_PGID => WaitsFor::Group(id),
+            P_PIDFD => WaitsFor::PidFd(id),
+            // An id type the kernel refuses (EINVAL): it does not wait.
+            _ => return None,
         };
         return Some(("waitid", waits));
     }
@@ -157,6 +176,29 @@ fn parent_of(pid: i32) -> Option<i32> {
         .nth(1)?
         .parse()
         .ok()
+}
+
+/// The process group of `pid` (field 5 of `/proc/<pid>/stat`).
+fn pgrp_of(pid: i32) -> Option<i32> {
+    let stat = fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    stat.rsplit_once(')')?
+        .1
+        .split_whitespace()
+        .nth(2)?
+        .parse()
+        .ok()
+}
+
+/// The pid that pidfd `fd` of thread `tid` of `pid` refers to (`Pid:` of its
+/// `fdinfo`). `None` when it cannot be read, or the process is gone (`-1`).
+fn pidfd_target(pid: i32, tid: i32, fd: i32) -> Option<i32> {
+    let info = fs::read_to_string(format!("/proc/{pid}/task/{tid}/fdinfo/{fd}")).ok()?;
+    info.lines()
+        .find_map(|l| l.strip_prefix("Pid:"))?
+        .trim()
+        .parse()
+        .ok()
+        .filter(|&p: &i32| p > 0)
 }
 
 /// Every child of `pid`, from each thread's `children` list. `None` when the kernel
@@ -202,19 +244,34 @@ impl DebugSession {
         for entry in fs::read_dir(format!("/proc/{leader}/task")).ok()? {
             let tid: i32 = entry.ok()?.file_name().to_string_lossy().parse().ok()?;
             let (syscall, waits) = thread_wait(leader, tid)?;
+            let mut all = || -> Option<Vec<i32>> {
+                Some(match &children {
+                    Some(all) => all.clone(),
+                    None => children.insert(children_of(leader)?).clone(),
+                })
+            };
             let waited: Vec<i32> = match waits {
-                WaitsFor::Pid(child) => vec![held(child).then_some(child)?],
-                WaitsFor::AnyChild => {
-                    let all = match &children {
-                        Some(all) => all,
-                        None => children.insert(children_of(leader)?),
+                WaitsFor::Pid(child) => vec![child],
+                // An unreadable pidfd: which child it waits for is not known, so no
+                // deadlock is claimed.
+                WaitsFor::PidFd(fd) => vec![pidfd_target(leader, tid, fd)?],
+                WaitsFor::AnyChild => all()?,
+                WaitsFor::Group(pgid) => {
+                    let pgid = match pgid {
+                        0 => pgrp_of(leader)?,
+                        g => g,
                     };
-                    if all.is_empty() || !all.iter().all(|&c| held(c)) {
-                        return None;
-                    }
-                    all.clone()
+                    all()?
+                        .into_iter()
+                        .filter(|&c| pgrp_of(c) == Some(pgid))
+                        .collect()
                 }
             };
+            // No child to wait for fails at once (ECHILD); one Petard does not hold may
+            // end the wait any time.
+            if waited.is_empty() || !waited.iter().all(|&c| held(c)) {
+                return None;
+            }
             let b = found.get_or_insert_with(|| BlockedOn {
                 child_pid: waited[0],
                 syscall: syscall.into(),
@@ -259,6 +316,35 @@ mod tests {
             parse_wait_syscall(&line(libc::SYS_waitid, [p_all, 0, 0x10, 4, 0, 0]), false),
             Some(("waitid", WaitsFor::AnyChild))
         );
+        // #897: a process group is no "any child": wait4(0) and waitid(P_PGID, 0) are
+        // the caller's group, wait4(-pgid) and waitid(P_PGID, pgid) that one.
+        assert_eq!(
+            parse_wait_syscall(&line(libc::SYS_wait4, [0, 0x10, 0, 0, 0, 0]), false),
+            Some(("wait4", WaitsFor::Group(0)))
+        );
+        assert_eq!(
+            parse_wait_syscall(
+                &line(libc::SYS_wait4, [(-77i64) as u64, 0, 0, 0, 0, 0]),
+                false
+            ),
+            Some(("wait4", WaitsFor::Group(77)))
+        );
+        assert_eq!(
+            parse_wait_syscall(&line(libc::SYS_waitid, [2, 77, 0x10, 4, 0, 0]), false),
+            Some(("waitid", WaitsFor::Group(77)))
+        );
+        assert_eq!(
+            parse_wait_syscall(&line(libc::SYS_waitid, [2, 0, 0x10, 4, 0, 0]), false),
+            Some(("waitid", WaitsFor::Group(0)))
+        );
+        assert_eq!(
+            parse_wait_syscall(&line(libc::SYS_waitid, [3, 5, 0x10, 4, 0, 0]), false),
+            Some(("waitid", WaitsFor::PidFd(5)))
+        );
+        assert_eq!(
+            parse_wait_syscall(&line(libc::SYS_waitid, [9, 5, 0x10, 4, 0, 0]), false),
+            None
+        );
         // WNOHANG never blocks; other calls, a running thread, garbage: no wait.
         let nohang = libc::WNOHANG as u64;
         assert_eq!(
@@ -291,6 +377,10 @@ mod tests {
         assert_eq!(
             parse_wait_syscall(&line(7, [0xffff_ffff, 0, 0, 0, 0, 0]), true),
             Some(("waitpid", WaitsFor::AnyChild))
+        );
+        assert_eq!(
+            parse_wait_syscall(&line(7, [high | 0xffff_ffb3, 0, 0, 0, 0, 0]), true),
+            Some(("waitpid", WaitsFor::Group(77)))
         );
         let p_pid = libc::P_PID as u64;
         assert_eq!(

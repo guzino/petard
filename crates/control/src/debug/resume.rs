@@ -686,7 +686,11 @@ fn blocked_reason(pid: i32, tid: i32, blocked: blocked::BlockedOn) -> StopReason
     let held = match &blocked.children[..] {
         [] | [_] => format!("pid {child}, which Petard holds"),
         many => {
-            let pids: Vec<String> = many.iter().map(i32::to_string).collect();
+            // At most 8 named; `blocked_on.children` lists them all (#897).
+            let mut pids: Vec<String> = many.iter().take(8).map(i32::to_string).collect();
+            if many.len() > 8 {
+                pids.push(format!("and {} more", many.len() - 8));
+            }
             format!("any of pids {}, which Petard all holds", pids.join(", "))
         }
     };
@@ -826,5 +830,32 @@ impl DebugSession {
             });
         }
         Ok(reached)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // #897: the note names at most 8 children; `blocked_on.children` keeps them all.
+    #[test]
+    fn blocked_note_caps_the_children_it_names() {
+        let children: Vec<i32> = (100..150).collect();
+        let reason = blocked_reason(
+            10,
+            10,
+            blocked::BlockedOn {
+                child_pid: 100,
+                syscall: "wait4".into(),
+                children: children.clone(),
+            },
+        );
+        let note = reason.note.unwrap();
+        assert!(
+            note.contains("any of pids 100, 101, 102, 103, 104, 105, 106, 107, and 42 more,"),
+            "{note}"
+        );
+        assert!(!note.contains("108"), "{note}");
+        assert_eq!(reason.blocked_on.unwrap().children, children);
     }
 }
