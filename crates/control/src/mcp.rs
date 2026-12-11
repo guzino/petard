@@ -307,6 +307,18 @@ pub fn is_debugger_tool(name: &str) -> bool {
     )
 }
 
+/// Whether another agent than `caller` holds the debugger lease: [`take_lease`] would
+/// refuse a debugger tool.
+fn lease_denied(
+    lease_arc: &Arc<std::sync::Mutex<DebuggerLeaseState>>,
+    caller: Option<&str>,
+) -> bool {
+    let lg = lease_arc.lock().unwrap_or_else(|e| e.into_inner());
+    lg.lease
+        .as_ref()
+        .is_some_and(|cur| caller != Some(cur.holder_agent_id.as_str()))
+}
+
 /// Count one debugger op in flight, or refuse `name` when another agent holds the lease.
 fn take_lease(
     lease_arc: &Arc<std::sync::Mutex<DebuggerLeaseState>>,
@@ -1641,15 +1653,23 @@ pub(crate) async fn call_tool(
 
 /// Builds the type indexes a `print_value` or `type_layout` call is about to read, on a
 /// worker thread with the session unlocked (#852): the first lookup in a large binary
-/// takes seconds, and only this call waits for it, not every other tool call.
-async fn warm_type_indexes(args: &Value, state: &Arc<Mutex<AppState>>) {
+/// takes seconds, and only this call waits for it, not every other tool call. Not for a
+/// caller the debugger lease will refuse (#875): it would start that build for nothing.
+async fn warm_type_indexes(
+    name: &str,
+    args: &Value,
+    caller: Option<String>,
+    state: &Arc<Mutex<AppState>>,
+) {
     let addr = args.get("addr").cloned();
     let state = Arc::clone(state);
+    let debugger_tool = is_debugger_tool(name);
     let paths = crate::tracer::run(move || {
-        state
-            .blocking_lock()
-            .session
-            .type_index_paths(addr.as_ref())
+        let mut app = state.blocking_lock();
+        if debugger_tool && lease_denied(&app.debugger_lease, caller.as_deref()) {
+            return Vec::new();
+        }
+        app.session.type_index_paths(addr.as_ref())
     })
     .await
     .unwrap_or_default();
@@ -1670,7 +1690,7 @@ pub(crate) async fn call_tool_with_meta(
     state: &Arc<Mutex<AppState>>,
 ) -> Result<Value> {
     if matches!(name, "print_value" | "type_layout") {
-        warm_type_indexes(&args, state).await;
+        warm_type_indexes(name, &args, meta.agent_id.clone(), state).await;
     }
     let state = Arc::clone(state);
     let name = name.to_string();
@@ -2268,7 +2288,7 @@ pub(crate) async fn call_tool_with_meta(
                     &capture,
                     force,
                     scoped,
-                ) {
+                )? {
                     return Ok(out);
                 }
                 let mut out = app.session.set_breakpoint(
@@ -2501,11 +2521,18 @@ pub(crate) async fn call_tool_with_meta(
                     })?;
                     return app.session.forget_breakpoint_spec(plan);
                 }
-                let id = args.get("id").and_then(|v| v.as_u64()).ok_or_else(|| {
-                    anyhow::anyhow!(
+                // A given id that is no runtime id (-1, 1.5, true) is invalid, not missing (#891).
+                let id = match args.get("id").filter(|v| !v.is_null()) {
+                    None => anyhow::bail!(
                         "id (a breakpoint's runtime id) or plan_id (a kept spec, \"plan:N\") required"
-                    )
-                })?;
+                    ),
+                    Some(v) => v.as_u64().ok_or_else(|| {
+                        anyhow::anyhow!(
+                            "invalid id {v}: a breakpoint's runtime id is a non-negative integer \
+                             (list_breakpoints), a kept spec's is \"plan:N\""
+                        )
+                    })?,
+                };
                 app.session.remove_breakpoint(id)
             }
             "catch_syscall" => {
@@ -2545,7 +2572,7 @@ pub(crate) async fn call_tool_with_meta(
                     condition: text("condition"),
                     action: text("action"),
                 };
-                if let Some(out) = app.session.claim_replanted_catch(&catch) {
+                if let Some(out) = app.session.claim_replanted_catch(&catch)? {
                     return Ok(out);
                 }
                 let mut out = app.session.catch_syscall(catch.clone())?;

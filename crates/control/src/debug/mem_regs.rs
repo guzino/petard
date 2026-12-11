@@ -492,9 +492,31 @@ pub(super) fn get_user_regs(pid: Pid) -> Result<serde_json::Value> {
     }))
 }
 
+/// `NT_PRSTATUS` is the tracee's own layout: a 32-bit process's (`-m32`) is the 68-byte
+/// i386 `user_regs_struct`, and the kernel shortens the read to it. `PTRACE_GETREGS` and
+/// `PTRACE_SETREGS` always use the tracer's 64-bit layout, so they are used for such a
+/// process (#866): reading its regset as 64-bit registers gave garbage (rip 0, orig_rax
+/// 0), and writing a 64-bit layout into it would scramble its registers.
+fn regset_is_short(pid: Pid) -> bool {
+    let mut probe: libc::user_regs_struct = unsafe { std::mem::zeroed() };
+    let mut iov = libc::iovec {
+        iov_base: &mut probe as *mut _ as *mut libc::c_void,
+        iov_len: std::mem::size_of_val(&probe),
+    };
+    let ret = unsafe {
+        libc::ptrace(
+            libc::PTRACE_GETREGSET,
+            pid.as_raw(),
+            libc::NT_PRSTATUS as *const libc::c_void,
+            &mut iov as *mut _ as *mut libc::c_void,
+        )
+    };
+    ret != -1 && iov.iov_len < std::mem::size_of_val(&probe)
+}
+
 pub(super) fn read_user_regs(pid: Pid) -> Result<libc::user_regs_struct> {
     let mut regs: libc::user_regs_struct = unsafe { std::mem::zeroed() };
-    let iov = libc::iovec {
+    let mut iov = libc::iovec {
         iov_base: &mut regs as *mut _ as *mut libc::c_void,
         iov_len: std::mem::size_of_val(&regs),
     };
@@ -503,10 +525,12 @@ pub(super) fn read_user_regs(pid: Pid) -> Result<libc::user_regs_struct> {
             libc::PTRACE_GETREGSET,
             pid.as_raw(),
             libc::NT_PRSTATUS as *const libc::c_void,
-            &iov as *const _ as *const libc::c_void,
+            &mut iov as *mut _ as *mut libc::c_void,
         )
     };
-    if ret == -1 {
+    // A 32-bit process's regset came back short (see `regset_is_short`).
+    if ret == -1 || iov.iov_len < std::mem::size_of_val(&regs) {
+        regs = unsafe { std::mem::zeroed() };
         let ret2 = unsafe {
             libc::ptrace(
                 libc::PTRACE_GETREGS,
@@ -671,13 +695,18 @@ fn write_user_regs(pid: Pid, regs: &libc::user_regs_struct) -> Result<()> {
         iov_base: regs as *const libc::user_regs_struct as *mut libc::c_void,
         iov_len: std::mem::size_of_val(regs),
     };
-    let ret = unsafe {
-        libc::ptrace(
-            libc::PTRACE_SETREGSET,
-            pid.as_raw(),
-            libc::NT_PRSTATUS as *const libc::c_void,
-            &iov as *const _ as *const libc::c_void,
-        )
+    // A 32-bit process's regset has the i386 layout: write the 64-bit one with SETREGS.
+    let ret = if regset_is_short(pid) {
+        -1
+    } else {
+        unsafe {
+            libc::ptrace(
+                libc::PTRACE_SETREGSET,
+                pid.as_raw(),
+                libc::NT_PRSTATUS as *const libc::c_void,
+                &iov as *const _ as *const libc::c_void,
+            )
+        }
     };
     if ret == -1 {
         let ret2 = unsafe {
