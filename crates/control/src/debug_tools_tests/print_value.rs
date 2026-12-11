@@ -292,6 +292,15 @@ async fn first_type_index_build_leaves_other_tools_unblocked() {
         .unwrap()
         + 1;
     stop_at(&state, json!(format!("pvslow.c:{line}")), false).await;
+    // The index is cached (and so built through the hook) only for a file whose stamps
+    // tell its bytes apart: one changed over 2 s ago on any filesystem.
+    let built_at = std::fs::metadata(root.join("pvslow"))
+        .unwrap()
+        .modified()
+        .unwrap();
+    while built_at.elapsed().unwrap_or_default() < std::time::Duration::from_millis(2100) {
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
     let bin = root.join("pvslow").canonicalize().unwrap();
     let bin = bin.to_str().unwrap().to_string();
     let built = || {
@@ -299,13 +308,13 @@ async fn first_type_index_build_leaves_other_tools_unblocked() {
             .lock()
             .unwrap()
             .iter()
-            .filter(|(p, _)| *p == bin)
+            .filter(|(p, _)| p.ends_with("/pvslow"))
             .map(|(_, thread)| thread.clone())
             .collect::<Vec<_>>()
     };
     assert!(built().is_empty(), "index of {bin} built before the lookup");
     *crate::symbols::TEST_SLOW_INDEX.lock().unwrap() =
-        Some((bin.clone(), std::time::Duration::from_secs(4)));
+        Some(("/pvslow".into(), std::time::Duration::from_secs(4)));
 
     let pv = tokio::spawn({
         let state = state.clone();
@@ -320,6 +329,13 @@ async fn first_type_index_build_leaves_other_tools_unblocked() {
     });
     let waited = std::time::Instant::now();
     while built().is_empty() {
+        if pv.is_finished() {
+            let v = pv.await.unwrap();
+            let seen = crate::symbols::TEST_INDEX_BUILT_ON.lock().unwrap().clone();
+            panic!(
+                "print_value returned without building the index of {bin}: {v}; built: {seen:?}"
+            );
+        }
         assert!(
             waited.elapsed().as_secs() < 20,
             "the index build never started"

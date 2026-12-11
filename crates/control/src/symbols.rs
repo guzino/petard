@@ -9128,7 +9128,7 @@ const MAX_INDEXED_NAMED_TYPES: usize = 1 << 22;
 
 static TYPE_NAME_INDEXES: FileCache<TypeNameIndex> = FileCache::new();
 
-/// A file whose [`TypeNameIndex`] takes this much longer to build, so a test can stand in
+/// Files whose path ends so have a [`TypeNameIndex`] that takes this much longer to build, so a test can stand in
 /// for a binary whose index takes seconds (#852), and the thread each build ran on.
 #[cfg(test)]
 pub(crate) static TEST_SLOW_INDEX: Mutex<Option<(String, std::time::Duration)>> = Mutex::new(None);
@@ -9142,7 +9142,7 @@ fn test_slow_index_build(path: &str) {
     lock(&TEST_INDEX_BUILT_ON).push((path.to_string(), thread));
     let delay = lock(&TEST_SLOW_INDEX)
         .as_ref()
-        .filter(|(p, _)| p == path)
+        .filter(|(suffix, _)| path.ends_with(suffix.as_str()))
         .map(|(_, d)| *d);
     if let Some(d) = delay {
         std::thread::sleep(d);
