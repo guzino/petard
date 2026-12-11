@@ -618,8 +618,37 @@ fn kind(v: &serde_json::Value) -> &str {
     v["stop_reason"]["kind"].as_str().unwrap_or("")
 }
 
+/// How long an interrupt may take in the normal test: generous, as the busy-looping
+/// target and this test share 4 vCPUs with the whole parallel suite on CI, where the
+/// SIGSTOP waits for the target to be scheduled (#885). A real hang still fails: an
+/// interrupt that never stops the target times out in `Owner::wait`.
+pub(crate) const INTERRUPT_BOUND: Duration = Duration::from_secs(3);
+
+/// How long an interrupt may take on an idle machine (about 17 ms when measured):
+/// `interrupt_latency_is_tight_on_an_idle_machine`, run on the test VM.
+const INTERRUPT_BOUND_IDLE: Duration = Duration::from_millis(300);
+
 #[test]
 fn interrupt_stops_runaway_continue_and_resume_has_no_stray_stop() {
+    interrupt_and_resume(INTERRUPT_BOUND);
+}
+
+/// The same with the tight latency bound (#885). Ignored: wall-clock latency is only
+/// meaningful without other tests competing for the CPUs. On the test VM:
+/// `cargo test -p petard-control -- --ignored --test-threads=1 interrupt_latency`.
+#[test]
+#[ignore = "latency check: run alone on an idle machine (#885)"]
+fn interrupt_latency_is_tight_on_an_idle_machine() {
+    for _ in 0..5 {
+        interrupt_and_resume(INTERRUPT_BOUND_IDLE);
+    }
+}
+
+/// Interrupt stops a runaway `continue` within `bound`, and the resume after it has no
+/// stray stop; a second interrupt stops it again within `bound`.
+fn interrupt_and_resume(bound: Duration) {
+    // Room past `bound`, so a slow stop fails on the bound with its latency said.
+    let wait = bound + Duration::from_secs(2);
     let o = Owner::busy_loop();
     o.send("cont");
     std::thread::sleep(Duration::from_millis(150));
@@ -635,12 +664,12 @@ fn interrupt_stops_runaway_continue_and_resume_has_no_stray_stop() {
             was_running: true
         }
     );
-    let stopped = o.wait(Duration::from_secs(2));
+    let stopped = o.wait(wait);
     let latency = t0.elapsed();
     eprintln!("interrupt latency: {latency:?}");
     assert!(
-        latency < Duration::from_millis(300),
-        "interrupt took {latency:?}"
+        latency < bound,
+        "interrupt took {latency:?}, over {bound:?}"
     );
     assert_eq!(kind(&stopped), "interrupted");
     assert_eq!(stopped["stop_reason"]["signal"], "SIGSTOP");
@@ -661,8 +690,12 @@ fn interrupt_stops_runaway_continue_and_resume_has_no_stray_stop() {
     assert_eq!(proc_state(o.pid), Some('R'));
     let t1 = Instant::now();
     assert!(o.gate.interrupt().unwrap().was_running);
-    assert_eq!(kind(&o.wait(Duration::from_secs(2))), "interrupted");
-    assert!(t1.elapsed() < Duration::from_millis(300));
+    assert_eq!(kind(&o.wait(wait)), "interrupted");
+    let latency = t1.elapsed();
+    assert!(
+        latency < bound,
+        "second interrupt took {latency:?}, over {bound:?}"
+    );
 
     o.send("reset");
     let reset = o.wait(Duration::from_secs(3));
