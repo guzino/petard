@@ -28,6 +28,7 @@
 //! - `launch`: `launch` options, sanitizers, runtime detection, ASLR and compressed DWARF.
 //! - `maps`: `maps` filters and paging over 2000 regions.
 //! - `memory_view`: The memory view across stops, exits and targets.
+//! - `op_focus`: `focus` on op events: memory, breakpoints, breakpoint and fault stops.
 //! - `pins`: Pinned ranges, `changed` and `maps_changed` at stops, `memory_diff`.
 //! - `print_value`: `print_value` and the values `frame_locals` and `type_layout` render.
 //! - `proc_events`: Fork, vfork, exec and clone events on stops.
@@ -89,6 +90,7 @@ mod launch;
 mod maps;
 mod memory_profile;
 mod memory_view;
+mod op_focus;
 mod pins;
 mod print_value;
 mod proc_events;
