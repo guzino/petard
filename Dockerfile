@@ -98,6 +98,7 @@ RUN apt-get update \
         gcc \
         git \
         libc6-dev \
+        libc6-dbg \
         make \
         nodejs \
         npm \

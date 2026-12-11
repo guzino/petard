@@ -289,6 +289,7 @@ pub fn is_debugger_tool(name: &str) -> bool {
             | "maps"
             | "evaluate"
             | "runtime_info"
+            | "debug_info_status"
             | "restore_snapshot"
             | "backtrace"
             | "lookup_symbol"
@@ -1055,6 +1056,11 @@ pub fn tool_schemas() -> Value {
         {
             "name": "runtime_info",
             "description": "Language/runtime hints (python, javascript/node, go, luajit, lua, jit_or_anon_executable, native_or_unknown) from the binary path, maps and loaded symbols, with evidence per hint and go_version for Go; lists executable anon (JIT-like) regions with how many /tmp/perf-<pid>.map entries name each, and perf_map {path, entries, bytes, truncated, reading} or null (reading: a large map is still being parsed in the background). sanitizers lists the sanitizer runtimes in the process ([\"asan\"] when __asan_init is loaded). modules lists every mapped ELF, main binary first: {node_id, path, main, build_id, sha256, producer} (producer: its first DW_AT_producer, null without DWARF).",
+            "inputSchema": { "type": "object", "properties": {} }
+        },
+        {
+            "name": "debug_info_status",
+            "description": "Where each mapped ELF's debug info comes from (#433), main binary first: modules [{path, main, build_id (hex or null), debug_source (inline: its own .debug_* sections; build-id: <dir>/.build-id/xx/rest.debug with the same build-id; debuglink: the file its .gnu_debuglink names, in its directory, <dir>/.debug/ or <debug dir><dir>/, with a matching CRC32; none), debug_file, has_lines, has_types, rejected [{path, via, reason}] (candidates skipped: wrong build-id, CRC32 mismatch, no .debug_info), note}] and debug_dirs (PETARD_DEBUG_DIRS, default /workspace/.debug:/usr/lib/debug). A separate debug file gives backtrace, lookup_symbol and file:line their lines and static function names (a stripped library's .symtab), and frame_locals, type_layout and print_value their types. note says why a module has none and where to put its debug file (e.g. /workspace/.debug/.build-id/ab/cdef.debug), so ask the human for it rather than guess. Read-only.",
             "inputSchema": { "type": "object", "properties": {} }
         },
         {
@@ -2441,6 +2447,7 @@ pub(crate) async fn call_tool_with_meta(
             }
             "breakpoint_limits" => app.session.breakpoint_limits(),
             "runtime_info" => app.session.runtime_info(),
+            "debug_info_status" => app.session.debug_info_status(),
             "evaluate" => {
                 let expr = args
                     .get("expr")
