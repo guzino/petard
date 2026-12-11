@@ -120,7 +120,7 @@ use self::attach::*;
 #[cfg(test)]
 pub(crate) use self::attach_stop::ATTACH_STOP_LIMIT_FOR;
 use self::attach_stop::*;
-pub use self::bp_plan::launch_breakpoints_arg;
+pub use self::bp_plan::{launch_breakpoints_arg, launch_breakpoints_note};
 pub use self::breakpoints::symbolic_spec;
 use self::breakpoints::*;
 pub(crate) use self::file_image::is_mapped_file;

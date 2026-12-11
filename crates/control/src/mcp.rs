@@ -530,7 +530,7 @@ pub fn tool_schemas() -> Value {
                     "memory_profile": { "description": "Allocator and environment profile, a name or an array of names to combine (#506). strict: glibc malloc fills freed memory with 0xa5, tcache off, heap checks (GLIBC_TUNABLES glibc.malloc.perturb=165, tcache_count=0, check=3; LD_PRELOAD libc_malloc_debug.so.0 when the image has it; MALLOC_PERTURB_=165). deterministic: LC_ALL=C and TZ=UTC, ASLR off (refused with aslr: true; the launch fails when ASLR cannot be turned off). Merged with env and the inherited environment: a value from either wins on conflicts, an empty one too (nothing is added to an empty GLIBC_TUNABLES or LD_PRELOAD), and a set MALLOC_PERTURB_ keeps the perturb tunable out. asan (AddressSanitizer builds only; refused for any other binary): ASAN_OPTIONS detect_leaks=0:abort_on_error=1:halt_on_error=1 and LSAN_OPTIONS detect_leaks=0, each key only when env or the inherited value does not set it (the options launch sets for a detected ASan build anyway, applied with sanitizer=off too), echoed in env_applied. With asan or a detected ASan build, strict leaves its glibc malloc settings out (skipped). The result echoes profile {name, env_applied, aslr, skipped?, note?}, also kept on the IR process node.", "oneOf": [ { "type": "string", "enum": ["default", "strict", "deterministic", "asan"] }, { "type": "array", "items": { "type": "string", "enum": ["default", "strict", "deterministic", "asan"] } } ], "default": "default" },
                     "stop_at_exit": { "type": "string", "enum": ["process", "threads", "never"], "default": "process", "description": "Stop at the process exit (kind=exiting, after atexit handlers ran; cannot be cancelled), also at each thread exit (threads: kind=thread_exiting), or never" },
                     "sanitizer": { "type": "string", "enum": ["auto", "off"], "default": "auto", "description": "auto: detect AddressSanitizer and stop at the bad access of its report (kind=sanitizer). off: no abort_on_error/halt_on_error defaults, no run to the entry point, no internal breakpoint (detect_leaks=0 is still set)" },
-                    "breakpoints": { "type": "string", "enum": ["keep", "none"], "default": "keep", "description": "keep: plant the breakpoint specs kept for this binary (set by symbol, symbol+off, module!symbol or file:line, and syscall catchpoints) in earlier runs, with their kind, condition, action and capture, through set_breakpoint's own checks; the result lists each under breakpoints [{plan_id, spec, kind, status: planted|unresolved|refused|failed, id, addr_hex, location, runs, hits_total, error}]. unresolved: the spec does not resolve now (a shared library is not mapped yet at the exec stop); refused: a memory guard refused the int3. none: plant nothing and keep the specs for the next launch" },
+                    "breakpoints": { "type": "string", "enum": ["keep", "none"], "default": "keep", "description": "keep: plant the breakpoint specs kept for this binary (set by symbol, symbol+off, module!symbol or file:line, and syscall catchpoints) in earlier runs, with their kind, condition, action and capture, through set_breakpoint's own checks; the result lists each under breakpoints [{plan_id, spec, kind, status: planted|unresolved|refused|failed, id, addr_hex, location, runs, hits_total, error}], and breakpoints_note says how many were planted, naming the syscall catchpoints among them. unresolved: the spec does not resolve now (a shared library is not mapped yet at the exec stop); refused: a memory guard refused the int3. none: plant nothing and keep the specs for the next launch" },
                     "stdin": { "type": ["string", "object"], "description": "The target's stdin (#495). Absent or \"null\": /dev/null. {\"text\": string}: the text through a pipe, then end of file (a large text is flushed as the target reads; launch never waits). {\"file\": path}: a regular file of the project, relative to the project root, opened read-only (seekable): no absolute path, no .., no symlink on the way, no hard-linked file (nlink > 1 is refused); hashed as a stream up to 256 MiB, above that sha256 is null with a note. \"pipe\": a pipe that write_stdin feeds. \"pty\": a new pseudo-terminal of the sandbox (never a host terminal) as the target's controlling terminal and its stdin, stdout and stderr (isatty is true; its output, echo included, is read_output's stdout and stderr is merged into it; write_stdin \"\\u0003\" sends SIGINT through the line discipline). The result's stdin {mode, bytes, sha256 (text and file), file, tty, writes} is also on the IR process node; write_stdin appends {bytes, sha256, eof} to writes." },
                     "audit_sandbox": { "type": "boolean", "default": false, "description": "Turn the sandbox audit on at the launch stop (#492; see sandbox_audit): record every syscall the container's seccomp profile denies the target from then on (calls made before the launch stop, such as the dynamic loader's before a sanitizer run to the entry point, are not seen). The result has sandbox_audit {enabled, profile_hash, seccomp_filters, ...}" }
                 },
@@ -1028,7 +1028,7 @@ pub fn tool_schemas() -> Value {
         },
         {
             "name": "remove_breakpoint",
-            "description": "Remove a software or hardware breakpoint, a watchpoint or a syscall catchpoint (catch_syscall) by id. Its kept spec goes too (spec_dropped): later launches no longer plant it; another project's spec is kept (spec_kept). With plan_id instead (\"plan:N\", from launch or list_breakpoints), drop a kept spec of this project, planted or not (an unresolved one has no id), with the active target's breakpoints from it: {plan_id, spec_dropped, removed: [ids]}.",
+            "description": "Remove a software or hardware breakpoint, a watchpoint or a syscall catchpoint (catch_syscall) by id. Its kept spec goes too (spec_dropped): later launches no longer plant it; another project's spec is kept (spec_kept). With plan_id instead of id (\"plan:N\", from launch or list_breakpoints; not both), drop a kept spec of this project, planted or not (an unresolved one has no id), with the active target's breakpoints from it: {plan_id, spec_dropped, removed: [ids]}.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -1773,7 +1773,12 @@ pub(crate) async fn call_tool_with_meta(
                 }
                 // The kept specs of this binary, planted again (#438).
                 if keep {
-                    out["breakpoints"] = json!(app.session.replant_plan());
+                    let rows = app.session.replant_plan();
+                    // Said up front, so a run meant to start clean sees it (#874).
+                    if let Some(note) = crate::debug::launch_breakpoints_note(&rows) {
+                        out["breakpoints_note"] = json!(note);
+                    }
+                    out["breakpoints"] = json!(rows);
                 } else {
                     out["breakpoints"] = json!([]);
                     out["breakpoints_kept"] = json!(
@@ -2475,6 +2480,13 @@ pub(crate) async fn call_tool_with_meta(
                 app.session.read_output(max)
             }
             "remove_breakpoint" => {
+                // One or the other: an `id` beside a `plan_id` was ignored (#874).
+                let given = |k: &str| args.get(k).is_some_and(|v| !v.is_null());
+                if given("plan_id") && given("id") {
+                    anyhow::bail!(
+                        "pass id (a breakpoint's runtime id) or plan_id (a kept spec, \"plan:N\"), not both"
+                    );
+                }
                 // A kept spec by its own id, "plan:N" (#865): never a runtime id.
                 let plan = args
                     .get("plan_id")
