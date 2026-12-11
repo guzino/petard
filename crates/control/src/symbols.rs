@@ -550,14 +550,15 @@ impl ElfInfo {
         // A file stamped in the future (#913) settles by Petard's clock: say so.
         let ahead = std::iter::once(self.path.as_str())
             .chain(self.debug_file.as_deref())
-            .find_map(|p| mtime_ahead(p).map(|d| (p, d)));
+            .find_map(|p| stamp_ahead(p).map(|a| (p, a)));
         let note = match (ahead, note) {
-            (Some((p, d)), n) => {
+            (Some((p, (which, d))), n) => {
                 let future = format!(
-                    "{p} has an mtime {}s ahead of this host's clock: type lookups take its \
+                    "{p} has a {which} {}s ahead of this host's clock: type lookups take its \
                      bytes as settled once its size, mtime and ctime have stayed the same \
-                     for {}s by Petard's clock (until then each lookup reads it afresh, \
-                     reusing a type index for up to {}s)",
+                     for {}s by Petard's clock, counted from the first lookup after every \
+                     stamp not in the future has settled (until then each lookup reads it \
+                     afresh, reusing a type index for up to {}s after it was built)",
                     d.as_secs(),
                     SETTLE_WHOLE_SECONDS.as_secs(),
                     UNSETTLED_INDEX_TTL.as_secs()
@@ -1627,18 +1628,22 @@ fn with_identified_dwarf<T>(
         let debug_same = debug.unchanged
             || fs::File::open(&debug.path)
                 .is_ok_and(|h| read_whole(&h, &debug.meta, debug.data.len()));
-        let unsettled = (!settled && same && debug_same).then(|| {
-            let only_future = (unchanged || only_future_unsettled(&meta, started))
-                && (debug.unchanged || only_future_unsettled(&debug.meta, started));
-            (debug_id.clone(), only_future)
+        let unsettled = (!settled && same && debug_same).then(|| Unsettled {
+            file: debug_id.clone(),
+            only_future: (unchanged || only_future_unsettled(&meta, started))
+                && (debug.unchanged || only_future_unsettled(&debug.meta, started)),
+            read_past_tick: read_past_tick(&meta, started) && read_past_tick(&debug.meta, started),
         });
         let id = settled.then_some(debug_id);
         let shown = format!("{path} (debug file {})", debug.path);
         return dwarf_lookup(&shown, key, &debug_file, id, unsettled, find);
     }
     let file_id = DwarfFileId::new(path, &meta, file.build_id().ok().flatten());
-    let unsettled =
-        (!unchanged && same).then(|| (file_id.clone(), only_future_unsettled(&meta, started)));
+    let unsettled = (!unchanged && same).then(|| Unsettled {
+        file: file_id.clone(),
+        only_future: only_future_unsettled(&meta, started),
+        read_past_tick: read_past_tick(&meta, started),
+    });
     let id = unchanged.then_some(file_id);
     dwarf_lookup(path, key, &file, id, unsettled, find)
 }
@@ -1680,7 +1685,7 @@ fn dwarf_lookup<T>(
     key: (String, Stamp),
     file: &object::File<'_>,
     id: Option<DwarfFileId>,
-    unsettled: Option<(DwarfFileId, bool)>,
+    unsettled: Option<Unsettled>,
     find: impl FnOnce(&gimli::Dwarf<Reader<'_>>, Option<&DwarfFileId>) -> Result<Option<T>>,
 ) -> Result<Option<T>> {
     let sections = match open_dwarf(path, file) {
@@ -1794,6 +1799,37 @@ fn future_stamps_settled(meta: &fs::Metadata, started: SystemTime) -> bool {
     false
 }
 
+/// The identity of bytes read whole from a file that had not settled (#913).
+#[derive(Debug, Clone)]
+struct Unsettled {
+    file: DwarfFileId,
+    /// Only a stamp in the future kept the file from settling.
+    only_future: bool,
+    /// The read began at least a clock tick after every stamp not in the future, so no
+    /// write after it could have kept them ([`read_past_tick`]).
+    read_past_tick: bool,
+}
+
+/// Whether a read that began at `started` began a whole clock tick (10 ms; 2 s for a
+/// whole-second stamp) after each stamp of `meta` that is not in the future: a write
+/// after that read changes the stamps, so once they are seen settled with the same
+/// identity, those bytes are the settled ones.
+fn read_past_tick(meta: &fs::Metadata, started: SystemTime) -> bool {
+    [
+        (meta.mtime(), meta.mtime_nsec()),
+        (meta.ctime(), meta.ctime_nsec()),
+    ]
+    .into_iter()
+    .all(|(s, n)| {
+        let tick = if n == 0 {
+            SETTLE_WHOLE_SECONDS
+        } else {
+            std::time::Duration::from_millis(10)
+        };
+        stamp_time(s, n).is_some_and(|t| t > started || t + tick <= started)
+    })
+}
+
 /// Whether `meta` (read at `started`) is unsettled only because a stamp is in the future:
 /// every other stamp is settled.
 fn only_future_unsettled(meta: &fs::Metadata, started: SystemTime) -> bool {
@@ -1823,12 +1859,17 @@ static FUTURE_STAMPS: Mutex<Vec<(FutureStamps, std::time::Instant)>> = Mutex::ne
 /// Most files stamped in the future watched at once; the oldest goes first.
 const MAX_FUTURE_STAMPS: usize = 64;
 
-/// How far `path`'s mtime is ahead of this host's clock, for `debug_info_status` (#913).
-fn mtime_ahead(path: &str) -> Option<std::time::Duration> {
+/// Which of `path`'s stamps (`mtime`, then `ctime`) is ahead of this host's clock, and
+/// by how much, for `debug_info_status` (#913).
+fn stamp_ahead(path: &str) -> Option<(&'static str, std::time::Duration)> {
     let meta = fs::metadata(path).ok()?;
-    stamp_time(meta.mtime(), meta.mtime_nsec())?
-        .duration_since(SystemTime::now())
-        .ok()
+    let now = SystemTime::now();
+    [
+        ("mtime", meta.mtime(), meta.mtime_nsec()),
+        ("ctime", meta.ctime(), meta.ctime_nsec()),
+    ]
+    .into_iter()
+    .find_map(|(which, s, n)| Some((which, stamp_time(s, n)?.duration_since(now).ok()?)))
 }
 
 /// A stamp (`secs`, `nsec`) as a time.
@@ -10378,14 +10419,16 @@ const MAX_INDEXED_NAMED_TYPES: usize = 1 << 22;
 static TYPE_NAME_INDEXES: FileCache<TypeNameIndex> = FileCache::new();
 
 /// A [`TypeNameIndex`] of bytes read from a file that had not settled (#913), by their
-/// identity: kept for [`UNSETTLED_INDEX_TTL`] from the read, so lookups repeated while
-/// the file settles (or forever, for a stamp in the future) do not each build one.
+/// identity: reused for [`UNSETTLED_INDEX_TTL`] after it was built, so lookups repeated
+/// while the file settles (or forever, for a stamp in the future) do not each build one.
 struct UnsettledIndex {
     file: DwarfFileId,
-    read_at: std::time::Instant,
-    /// Only a stamp in the future kept the file from settling: once it settles the
-    /// index is the kept one.
+    built_at: std::time::Instant,
+    /// Only a stamp in the future kept the file from settling (also when a later lookup
+    /// found so and the read was past every other stamp's tick): once it settles the
+    /// index is the kept one, whatever its age.
     only_future: bool,
+    read_past_tick: bool,
     index: Arc<TypeNameIndex>,
 }
 
@@ -10404,21 +10447,24 @@ fn unsettled_index_held(path: &str) -> bool {
         .any(|u| u.file.path == path)
 }
 
-/// The index of the unsettled bytes `file`, built by `build` unless one younger than
-/// [`UNSETTLED_INDEX_TTL`] is kept.
+/// The index of the unsettled bytes `unsettled`, built by `build` unless one built less
+/// than [`UNSETTLED_INDEX_TTL`] ago is kept. An entry of a file that only a future stamp
+/// keeps unsettled is kept past that, for [`promote_unsettled_type_names`].
 fn unsettled_type_names(
-    file: &DwarfFileId,
-    only_future: bool,
+    unsettled: &Unsettled,
     build: impl FnOnce() -> TypeNameIndex,
 ) -> Arc<TypeNameIndex> {
+    let file = &unsettled.file;
     {
         let mut kept = lock(&UNSETTLED_TYPE_NAMES);
-        kept.retain(|u| u.read_at.elapsed() < UNSETTLED_INDEX_TTL);
-        if let Some(u) = kept.iter().find(|u| u.file == *file) {
+        let fresh = |u: &UnsettledIndex| u.built_at.elapsed() < UNSETTLED_INDEX_TTL;
+        kept.retain(|u| fresh(u) || u.only_future);
+        if let Some(u) = kept.iter_mut().find(|u| u.file == *file && fresh(u)) {
+            // The other stamps have settled since; the bytes read are the same ones.
+            u.only_future |= unsettled.only_future && u.read_past_tick;
             return u.index.clone();
         }
     }
-    let read_at = std::time::Instant::now();
     let index = Arc::new(build());
     let mut kept = lock(&UNSETTLED_TYPE_NAMES);
     kept.retain(|u| u.file.path != file.path);
@@ -10427,19 +10473,19 @@ fn unsettled_type_names(
     }
     kept.push(UnsettledIndex {
         file: file.clone(),
-        read_at,
-        only_future,
+        built_at: std::time::Instant::now(),
+        only_future: unsettled.only_future,
+        read_past_tick: unsettled.read_past_tick,
         index: index.clone(),
     });
     index
 }
 
 /// The unsettled index of the now settled `file`, kept from here on, when only a stamp
-/// in the future held it back and it is still within [`UNSETTLED_INDEX_TTL`].
+/// in the future held it back, whatever its age: its identity is the settled one.
 fn promote_unsettled_type_names(file: &DwarfFileId) -> Option<Arc<TypeNameIndex>> {
     let index = {
         let mut kept = lock(&UNSETTLED_TYPE_NAMES);
-        kept.retain(|u| u.read_at.elapsed() < UNSETTLED_INDEX_TTL);
         let i = kept.iter().position(|u| u.file == *file && u.only_future)?;
         kept.remove(i).index
     };
@@ -10454,6 +10500,23 @@ pub(crate) static TEST_SLOW_INDEX: Mutex<Option<(String, std::time::Duration)>> 
 #[cfg(test)]
 pub(crate) static TEST_INDEX_BUILT_ON: Mutex<Vec<(String, Option<String>)>> =
     Mutex::new(Vec::new());
+
+/// Files whose path ends so have an unsettled [`TypeNameIndex`] that takes this much
+/// longer to build (#913): a build slower than [`UNSETTLED_INDEX_TTL`].
+#[cfg(test)]
+pub(crate) static TEST_SLOW_UNSETTLED_INDEX: Mutex<Option<(String, std::time::Duration)>> =
+    Mutex::new(None);
+
+#[cfg(test)]
+fn test_slow_unsettled_build(path: &str) {
+    let delay = lock(&TEST_SLOW_UNSETTLED_INDEX)
+        .as_ref()
+        .filter(|(suffix, _)| path.ends_with(suffix.as_str()))
+        .map(|(_, d)| *d);
+    if let Some(d) = delay {
+        std::thread::sleep(d);
+    }
+}
 
 #[cfg(test)]
 fn test_slow_index_build(path: &str) {
@@ -14746,8 +14809,8 @@ struct OpenDwarf {
     /// The dwz alt file the DWARF names (`.gnu_debugaltlink`), if any.
     alt_link: Option<String>,
     /// When `file` is `None`: the identity of bytes read whole from a file that has not
-    /// settled, and whether only a stamp in the future kept it from settling (#913).
-    unsettled: Option<(DwarfFileId, bool)>,
+    /// settled (#913).
+    unsettled: Option<Unsettled>,
 }
 
 /// The dwz alt file `file` names in `.gnu_debugaltlink` (#873): its path, NUL, then
@@ -14814,7 +14877,7 @@ impl OpenDwarf {
     }
 
     /// Notes the identity of the unsettled bytes of the lookup over `dwarf` (#913).
-    fn set_unsettled(dwarf: &gimli::Dwarf<Reader<'_>>, unsettled: Option<(DwarfFileId, bool)>) {
+    fn set_unsettled(dwarf: &gimli::Dwarf<Reader<'_>>, unsettled: Option<Unsettled>) {
         let at = Self::address(dwarf);
         OPEN_DWARF.with_borrow_mut(|open| {
             if let Some(o) = open.iter_mut().rev().find(|o| o.at == at) {
@@ -14864,9 +14927,11 @@ impl OpenDwarf {
                         TypeNameIndex::build(dwarf)
                     })
                 }),
-            Err((None, Some((file, only_future)))) => {
-                unsettled_type_names(&file, only_future, || TypeNameIndex::build(dwarf))
-            }
+            Err((None, Some(unsettled))) => unsettled_type_names(&unsettled, || {
+                #[cfg(test)]
+                test_slow_unsettled_build(&unsettled.file.path);
+                TypeNameIndex::build(dwarf)
+            }),
             Err((None, None)) => Arc::new(TypeNameIndex::build(dwarf)),
         };
         OPEN_DWARF.with_borrow_mut(|open| {
