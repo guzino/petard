@@ -13,7 +13,8 @@ use super::*;
 /// `spin`: 100000 getppid calls. `efault`: an openat of a path that runs into a
 /// PROT_NONE page (#851), which fails with EFAULT. `wonly`: an openat of a missing path in
 /// a write-only page. `sleep32`: `sleep` as an i386 call (`int 0x80`). `openloop N M`:
-/// M single-page mappings, then N openat calls of a missing file.
+/// M single-page mappings, then N openat calls of a missing file (`openloop N M bad`: of
+/// the bad pointer 1, which fails with EFAULT).
 const CATCH_FIXTURE: &str = r#"#define _GNU_SOURCE
 #include <fcntl.h>
 #include <pthread.h>
@@ -123,8 +124,9 @@ int main(int argc, char **argv) {
                               MAP_PRIVATE | MAP_ANONYMOUS, -1, 0) : 0;
         if (m == MAP_FAILED) return 4;
         for (int i = 1; i < maps; i += 2) mprotect(m + 4096L * i, 4096, PROT_READ);
+        const char *path = argc > 4 && !strcmp(argv[4], "bad") ? (const char *)1 : "missing.txt";
         for (int i = 0; i < n; i++) {
-            int fd = open("missing.txt", O_RDONLY);
+            int fd = open(path, O_RDONLY);
             if (fd >= 0) close(fd);
         }
         printf("looped %d\n", n);
@@ -667,13 +669,18 @@ async fn catch_syscall_decodes_a_path_in_a_write_only_page() {
     assert_eq!(end["stop_reason"]["kind"], "exited", "{end}");
 }
 
-/// The time `continue` takes to run `openloop CALLS maps` to its exit with a logging
-/// catchpoint on openat, every call decoded.
-async fn logged_openat_loop(state: &Arc<Mutex<AppState>>, maps: u32) -> std::time::Duration {
+/// The time `continue` takes to run `openloop CALLS maps` (with the bad pointer when
+/// `bad`) to its exit with a logging catchpoint on openat, every call decoded.
+async fn logged_openat_loop(
+    state: &Arc<Mutex<AppState>>,
+    maps: u32,
+    bad: bool,
+) -> std::time::Duration {
     const CALLS: u32 = 2000;
+    let path = if bad { "bad" } else { "good" };
     at_main_with(
         state,
-        json!(["openloop", CALLS.to_string(), maps.to_string()]),
+        json!(["openloop", CALLS.to_string(), maps.to_string(), path]),
     )
     .await;
     tool(
@@ -688,13 +695,13 @@ async fn logged_openat_loop(state: &Arc<Mutex<AppState>>, maps: u32) -> std::tim
     assert_eq!(end["stop_reason"]["kind"], "exited", "{end}");
     // Every call was decoded: its path is in the digest.
     let summary = tool(state, "hit_summary", json!({ "recent": true })).await;
+    let call = |c: &&Value| match bad {
+        true => text(&c["call"]).ends_with("-> EFAULT"),
+        false => c["call"] == "openat \"missing.txt\" -> ENOENT",
+    };
     let decoded = summary["syscalls"]
         .as_array()
-        .and_then(|calls| {
-            calls
-                .iter()
-                .find(|c| c["call"] == "openat \"missing.txt\" -> ENOENT")
-        })
+        .and_then(|calls| calls.iter().find(call))
         .and_then(|c| c["hits"].as_u64());
     assert_eq!(decoded, Some(u64::from(CALLS)), "{summary}");
     tool(state, "reset", json!({})).await;
@@ -708,11 +715,27 @@ async fn logged_openat_loop(state: &Arc<Mutex<AppState>>, maps: u32) -> std::tim
 async fn catch_syscall_decode_cost_does_not_grow_with_the_mappings() {
     let _serial = crate::tracer::TEST_SERIAL.lock().await;
     let (state, _root) = pthread_state("debug-871-perf", "catch_fx", CATCH_FIXTURE).await;
-    let few = logged_openat_loop(&state, 0).await;
-    let many = logged_openat_loop(&state, 4000).await;
+    let few = logged_openat_loop(&state, 0, false).await;
+    let many = logged_openat_loop(&state, 4000, false).await;
     eprintln!("871 perf: no mappings {few:?}, 4000 mappings {many:?}");
     assert!(
         many < few * 4 + std::time::Duration::from_secs(2),
         "decoding grows with the mappings: {few:?} without, {many:?} with 4000"
+    );
+}
+
+/// #871 perf guard for a bad pointer: process_vm_readv fails with EFAULT on every such
+/// call, and settling it must not read the maps either. 2000 logged `openat((char *)1)`
+/// with 4000 mappings stay within the same bound of the loop with none (it was 50x).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn catch_syscall_bad_pointer_cost_does_not_grow_with_the_mappings() {
+    let _serial = crate::tracer::TEST_SERIAL.lock().await;
+    let (state, _root) = pthread_state("debug-871-efault", "catch_fx", CATCH_FIXTURE).await;
+    let few = logged_openat_loop(&state, 0, true).await;
+    let many = logged_openat_loop(&state, 4000, true).await;
+    eprintln!("871 bad-pointer perf: no mappings {few:?}, 4000 mappings {many:?}");
+    assert!(
+        many < few * 4 + std::time::Duration::from_secs(2),
+        "a bad pointer's decode grows with the mappings: {few:?} without, {many:?} with 4000"
     );
 }

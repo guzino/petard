@@ -201,14 +201,16 @@ fn syscall_info(tid: i32) -> Option<SysInfo> {
 /// pages the program cannot.
 ///
 /// `process_vm_readv` also refuses a write-only mapping, which the kernel's copy reads on
-/// x86 (a writable page is readable in the page tables). So only when it fails, which a
-/// call with a good pointer never makes it, the maps are read (once per decode) and a
-/// range whose every page is mapped readable or writable is read through
-/// `/proc/<pid>/mem` instead.
+/// x86 (a writable page is readable in the page tables). So when it fails, the range is
+/// read through `/proc/<pid>/mem`: an unmapped address (a bad pointer) fails there too and
+/// costs nothing more (#871). Only when that read succeeds (a `PROT_NONE` or write-only
+/// page) is each page's mapping asked for, with `PROCMAP_QUERY` (Linux 6.11+), or from the
+/// maps (read once per decode) on an older kernel; the read counts when every page is
+/// mapped readable or writable.
 struct TaskProbe {
     tid: i32,
     /// `/proc/<tid>/maps` as `(start, end, the kernel can read it)`, read at the first
-    /// failed read. `None` inside: it could not be read.
+    /// check `PROCMAP_QUERY` cannot answer. `None` inside: it could not be read.
     maps: Option<Option<Vec<(u64, u64, bool)>>>,
 }
 
@@ -220,24 +222,37 @@ impl TaskProbe {
     /// Whether every page of `[addr, addr + len)` is mapped readable or writable: the
     /// kernel's copy reads it on x86 though `process_vm_readv` refuses a write-only one.
     fn kernel_readable(&mut self, addr: u64, len: usize) -> bool {
+        let end = addr.saturating_add(len as u64);
+        let mut at = addr;
+        while at < end {
+            match self.mapping_at(at) {
+                Some((e, true)) if e > at => at = e,
+                _ => return false,
+            }
+        }
+        true
+    }
+
+    /// The end of the mapping holding `at` and whether the kernel can read it.
+    fn mapping_at(&mut self, at: u64) -> Option<(u64, bool)> {
+        use crate::memory::dirty::{vma_at, PROCMAP_VMA_READABLE, PROCMAP_VMA_WRITABLE};
+        if self.maps.is_none() {
+            if let Ok(found) = vma_at(self.tid, at) {
+                let readable =
+                    |flags: u64| flags & (PROCMAP_VMA_READABLE | PROCMAP_VMA_WRITABLE) != 0;
+                return found.map(|(end, flags)| (end, readable(flags)));
+            }
+        }
         let tid = self.tid;
         let maps = self.maps.get_or_insert_with(|| {
             fs::read_to_string(format!("/proc/{tid}/maps"))
                 .ok()
                 .map(|t| kernel_readable_mappings(&t))
         });
-        let Some(maps) = maps else {
-            return false;
-        };
-        let end = addr.saturating_add(len as u64);
-        let mut at = addr;
-        while at < end {
-            match maps.iter().find(|(s, e, _)| *s <= at && at < *e) {
-                Some(&(_, e, true)) => at = e,
-                _ => return false,
-            }
-        }
-        true
+        let maps = maps.as_ref()?;
+        maps.iter()
+            .find(|(s, e, _)| *s <= at && at < *e)
+            .map(|&(_, e, readable)| (e, readable))
     }
 }
 
@@ -267,14 +282,12 @@ impl Probe for TaskProbe {
         let pid = Pid::from_raw(self.tid);
         match nix::sys::uio::process_vm_readv(pid, &mut [local], &[remote]) {
             Ok(n) if n == len => Some(buf),
-            // A page it refuses: PROT_NONE (the kernel's copy fails there too) or
-            // write-only (the kernel's copy reads it).
+            // A page it refuses: unmapped or PROT_NONE (the kernel's copy fails there
+            // too) or write-only (the kernel's copy reads it). /proc/<pid>/mem fails on
+            // an unmapped one, so a bad pointer is settled without asking for mappings.
             Ok(_) | Err(nix::errno::Errno::EFAULT) => {
-                if !self.kernel_readable(addr, len) {
-                    return None;
-                }
                 read_proc_mem(pid, addr, &mut buf).ok()?;
-                Some(buf)
+                self.kernel_readable(addr, len).then_some(buf)
             }
             // Not allowed in this sandbox (EPERM, ENOSYS): read through /proc/<pid>/mem
             // instead, as before #851. A string that runs into a page the program cannot
