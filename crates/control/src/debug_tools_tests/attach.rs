@@ -884,10 +884,11 @@ async fn detach_right_after_attach_delivers_the_held_signal() {
 }
 
 /// Built as `xl` (the launcher) and `xn` (`-DNEW`, the image it execs). `xl <MiB>
-/// <path>` dirties that much memory, writes one byte to stdout and execs `path`: the
-/// old image's teardown in `execve` holds `cred_guard_mutex` long enough that an
-/// attach sent on that byte waits on the mutex and lands once the new image is mapped,
-/// before the exec is reported.
+/// <delay_us> <path>` dirties that much memory, writes one byte to stdout, waits
+/// `delay_us` and execs `path`: the old image's teardown in `execve` holds
+/// `cred_guard_mutex` long enough that an attach sent on that byte, arriving while it
+/// is held, waits on the mutex and lands once the new image is mapped, before the exec
+/// is reported. The delay lets the test move the exec onto its attach (#906).
 const EXEC_ATTACH_FIXTURE: &str = r#"#include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
@@ -900,14 +901,15 @@ int main(int argc, char **argv) {
     usleep(300000);
     return after_exec();
 #else
-    if (argc < 3) return 1;
+    if (argc < 4) return 1;
     size_t len = (size_t)atoi(argv[1]) << 20;
     char *p = mmap(0, len, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
     if (p == MAP_FAILED) return 1;
     madvise(p, len, MADV_NOHUGEPAGE);
     memset(p, 1, len);
     if (write(1, "r", 1) != 1) return 1;
-    execv(argv[2], argv + 2);
+    usleep((useconds_t)atoi(argv[2]));
+    execv(argv[3], argv + 3);
     return 1;
 #endif
 }
@@ -918,10 +920,16 @@ int main(int argc, char **argv) {
 /// `continue` runs to the next breakpoint with no SIGSTOP stop. Every attempt that
 /// attached once the exec had begun checks that; attempts that attached before it are
 /// dropped. At least one must have attached mid-exec (`exec_during_attach`).
+///
+/// Where the window falls against the attach depends on load (#906: under the suite on
+/// a 16-vCPU VM every attach came after the exec). So each attempt moves the exec onto
+/// the attach: an attach that came before the exec delays the next exec less, one that
+/// came after it delays the next more (doubling, then halving the step), until one
+/// lands inside.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn attach_mid_exec_absorbs_the_exec_sigtrap_and_its_own_sigstop() {
     use std::io::Read;
-    const ATTEMPTS: usize = 16;
+    const ATTEMPTS: usize = 40;
     let _serial = crate::tracer::TEST_SERIAL.lock().await;
     let (state, root) = pthread_state("debug-attach-mid-exec", "xl", EXEC_ATTACH_FIXTURE).await;
     let status = std::process::Command::new("gcc")
@@ -931,10 +939,15 @@ async fn attach_mid_exec_absorbs_the_exec_sigtrap_and_its_own_sigstop() {
         .expect("gcc available (run in the Docker test container)");
     assert!(status.success(), "xn fixture build failed");
     let new_image = root.join("xn");
-    let (mut mid_exec, mut after_exec) = (0, 0);
+    let (mut mid_exec, mut after_exec, mut before_exec) = (0, 0, 0);
+    // The exec's delay after the byte, in microseconds, and how far the next one moves.
+    let (mut delay, mut step): (u64, u64) = (0, 1000);
+    let mut tried = Vec::new();
     for attempt in 0..ATTEMPTS {
+        tried.push(delay);
         let mut child = std::process::Command::new(root.join("xl"))
             .arg("384")
+            .arg(delay.to_string())
             .arg(&new_image)
             .current_dir(&root)
             .stdout(std::process::Stdio::piped())
@@ -942,11 +955,13 @@ async fn attach_mid_exec_absorbs_the_exec_sigtrap_and_its_own_sigstop() {
             .expect("spawn xl");
         let mut ready = [0u8; 1];
         child.stdout.take().unwrap().read_exact(&mut ready).unwrap();
-        std::thread::sleep(std::time::Duration::from_millis(1));
         let attached = tool(&state, "attach", json!({ "pid": child.id() as i64 })).await;
-        let exe = std::fs::read_link(format!("/proc/{}/exe", child.id())).unwrap_or_default();
-        if !exe.ends_with("xn") {
-            // Attached before the exec began: not this case.
+        // Read at the attach stop: the image it stopped in.
+        if !Path::new(text(&attached["binary"])).ends_with("xn") {
+            // Attached before the exec began: not this case. Exec sooner next time.
+            before_exec += 1;
+            step = (step / 2).max(100);
+            delay = delay.saturating_sub(step);
             tool(&state, "reset", json!({})).await;
             let _ = child.wait();
             continue;
@@ -954,6 +969,10 @@ async fn attach_mid_exec_absorbs_the_exec_sigtrap_and_its_own_sigstop() {
         after_exec += 1;
         if attached["exec_during_attach"] == true {
             mid_exec += 1;
+        } else {
+            // Attached after the exec was over: exec later next time.
+            delay += step;
+            step = (step * 2).min(200_000);
         }
         tool(&state, "set_breakpoint", json!({ "addr": "after_exec" })).await;
         let stop = cont(&state).await;
@@ -976,9 +995,13 @@ async fn attach_mid_exec_absorbs_the_exec_sigtrap_and_its_own_sigstop() {
             break;
         }
     }
-    eprintln!("attach mid-exec: {mid_exec} of {after_exec} attaches after the exec began");
+    eprintln!(
+        "attach mid-exec: {mid_exec} of {after_exec} attaches after the exec began, \
+         {before_exec} before it; exec delays (us) {tried:?}"
+    );
     assert!(
         mid_exec > 0,
-        "no attach landed mid-exec in {ATTEMPTS} attempts ({after_exec} after the exec)"
+        "no attach landed mid-exec in {ATTEMPTS} attempts ({after_exec} after the exec, \
+         {before_exec} before it; exec delays (us) {tried:?})"
     );
 }
