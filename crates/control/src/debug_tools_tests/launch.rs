@@ -1100,6 +1100,119 @@ async fn debug_info_status_reads_every_unit_and_keeps_its_answer() {
     assert_eq!(rewritten["has_types"], false, "{rewritten}");
 }
 
+/// `debug_info_status` of `bin`'s main binary, then `type_layout` of `pair` and of a type
+/// the fixture does not have (its error).
+async fn dwz_report(base: &Path, root: &Path, bin: &str) -> (Value, Value, String) {
+    let status = main_debug_status(base, root, bin).await;
+    let state = &fresh_state(base, &format!("{bin}-types"));
+    let cwd = root.display().to_string();
+    tool(state, "launch", json!({ "binary": bin, "cwd": cwd })).await;
+    let pair = call_tool("type_layout", json!({ "type": "pair" }), state).await;
+    let pair = pair.unwrap_or_else(|e| json!({ "error": format!("{e:#}") }));
+    let missing = call_tool("type_layout", json!({ "type": "only_in_shared" }), state).await;
+    let missing = format!(
+        "{:#}",
+        missing.expect_err("the fixture has no only_in_shared")
+    );
+    tool(state, "stop", json!({})).await;
+    (status, pair, missing)
+}
+
+/// #873: a dwz-compressed binary, whose `.gnu_debugaltlink` names the shared file dwz
+/// moved common DWARF to, shows that file in `debug_info_status`, and a type that is not
+/// in the binary is reported as possibly in the shared file, which is not loaded, rather
+/// than as missing. dwz is not in the image, so the link is added with objcopy;
+/// `dwz_output_names_its_shared_file` runs dwz itself where it is installed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn dwz_alt_link_is_shown_and_explains_misses() {
+    let _serial = crate::tracer::TEST_SERIAL.lock().await;
+    let base = scratch("debug-873-dwz-link");
+    let root = base.join("workspace").join("projects").join("p1");
+    std::fs::create_dir_all(&root).unwrap();
+    build_fixture(&root);
+    let alt = "/usr/lib/debug/.dwz/x86_64-linux-gnu/fixture.debug";
+    let mut link = format!("{alt}\0").into_bytes();
+    link.extend([0x5a; 20]);
+    std::fs::write(root.join("altlink"), link).unwrap();
+    let section = ".gnu_debugaltlink=altlink";
+    let args = ["--add-section", section, "fixture", "dwzlinked"];
+    assert!(try_run(&root, "objcopy", &args));
+    let shared = format!("{alt} (build-id {})", "5a".repeat(20));
+
+    let (status, pair, missing) = dwz_report(&base, &root, "dwzlinked").await;
+    assert_eq!(status["dwz_alt"], json!(shared), "{status}");
+    assert_eq!(status["has_types"], true, "{status}");
+    let note = text(&status["note"]);
+    assert!(
+        note.contains(&format!(
+            "dwz-compressed: types and names moved to the shared file {shared}"
+        )),
+        "{status}"
+    );
+    // What the binary holds itself still reads.
+    assert_eq!(pair["size"], 24, "{pair}");
+    assert!(
+        missing.contains("/p1/dwzlinked uses dwz, which is not supported")
+            && missing.contains(&format!("shared file {shared} (.gnu_debugaltlink)")),
+        "{missing}"
+    );
+
+    // The same binary without the link: no dwz field, note or wording.
+    let (status, pair, missing) = dwz_report(&base, &root, "fixture").await;
+    assert_eq!(status["dwz_alt"], Value::Null, "{status}");
+    assert!(
+        !text(&status["note"]).contains("dwz-compressed"),
+        "{status}"
+    );
+    assert_eq!(pair["size"], 24, "{pair}");
+    assert!(
+        missing.starts_with("no struct, union or typedef `only_in_shared`")
+            && !missing.contains("uses dwz"),
+        "{missing}"
+    );
+}
+
+/// #873: real dwz output (`dwz -m` over two copies of the fixture moves their common
+/// DWARF to a shared file, referenced with `DW_FORM_GNU_ref_alt` / `DW_FORM_GNU_strp_alt`)
+/// reads, names its shared file, and what moved there is reported as not loaded.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs dwz, which the test image does not install and the test does not \
+            download; run with --ignored where dwz is on PATH"]
+async fn dwz_output_names_its_shared_file() {
+    let have_dwz = std::process::Command::new("dwz")
+        .arg("--version")
+        .output()
+        .is_ok();
+    if !have_dwz {
+        eprintln!("skipping: dwz is not installed");
+        return;
+    }
+    let _serial = crate::tracer::TEST_SERIAL.lock().await;
+    let base = scratch("debug-873-dwz");
+    let root = base.join("workspace").join("projects").join("p1");
+    std::fs::create_dir_all(&root).unwrap();
+    build_fixture(&root);
+    for copy in ["one", "two"] {
+        std::fs::copy(root.join("fixture"), root.join(copy)).unwrap();
+    }
+    let common = root.join("common.debug").display().to_string();
+    let args = ["-m", "common.debug", "-M", &common, "one", "two"];
+    assert!(try_run(&root, "dwz", &args), "dwz -m");
+
+    let (status, pair, missing) = dwz_report(&base, &root, "one").await;
+    assert!(
+        text(&status["dwz_alt"]).starts_with(&format!("{common} (build-id ")),
+        "{status}"
+    );
+    assert!(text(&status["note"]).contains("dwz-compressed"), "{status}");
+    // `struct pair` is common to both copies, so dwz may have moved it.
+    assert!(
+        pair["size"] == 24 || text(&pair["error"]).contains("/p1/one uses dwz"),
+        "{pair}"
+    );
+    assert!(missing.contains("/p1/one uses dwz"), "{missing}");
+}
+
 /// #873: glibc's debug file (libc6-dbg) is decompressed for the readability check once;
 /// a second `debug_info_status` reuses the answer and is much faster.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
