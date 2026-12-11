@@ -444,14 +444,18 @@ impl DebugSession {
         {
             bp.enabled = false;
         }
-        self.guards.disabled.entry(pid).or_default().push(serde_json::json!({
-            "id": bp_id,
-            "addr_hex": hex(addr),
-            "why": format!(
-                "in memory guarded by no_agent_write, and {not_code}; not re-planted, the \
-                 original byte stays. Use kind: hardware to stop there"
-            ),
-        }));
+        self.guards
+            .disabled
+            .entry(pid)
+            .or_default()
+            .push(serde_json::json!({
+                "id": bp_id,
+                "addr_hex": hex(addr),
+                "why": format!(
+                    "in memory guarded by no_agent_write, and {not_code}; not re-planted, the \
+                     original byte stays. Use kind: hardware to stop there"
+                ),
+            }));
         false
     }
 
