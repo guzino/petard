@@ -399,6 +399,22 @@ pub struct VmaInfo {
     pub anon_huge_kib: u64,
     /// `KernelPageSize`, KiB (4 for ordinary pages, 2048 for hugetlb).
     pub kernel_page_kib: u64,
+    /// `Rss`, `Swap`, `Private_Hugetlb` and `Shared_Hugetlb` together, KiB: the pages it
+    /// holds, present or swapped (#878); `None` without an `Rss` line.
+    pub held_kib: Option<u64>,
+    /// `pf`, `io` or `mm` in `VmFlags`: raw page frames, which `Rss` does not count.
+    pub raw_frames: bool,
+}
+
+impl VmaInfo {
+    /// It holds no page whose soft-dirty bit could be set: nothing present or swapped
+    /// and no raw page frames, so pagemap has nothing to say for it unless the kernel
+    /// flagged it whole, and then only about pages it holds (#878). A page the program
+    /// wrote since the arm stays present or swapped until it is unmapped, and an
+    /// unmapped page has lost its bit to any read.
+    pub fn holds_no_pages(&self) -> bool {
+        self.held_kib == Some(0) && !self.raw_frames
+    }
 }
 
 /// Every mapping's [`VmaInfo`] from `/proc/<pid>/smaps`, read line by line.
@@ -417,6 +433,21 @@ pub fn vma_info(pid: i32) -> io::Result<Vec<VmaInfo>> {
         if let Some(rest) = line.strip_prefix("VmFlags:") {
             if let Some(v) = out.last_mut() {
                 v.soft_dirty = rest.split_whitespace().any(|f| f == "sd");
+                v.raw_frames = rest
+                    .split_whitespace()
+                    .any(|f| matches!(f, "pf" | "io" | "mm"));
+            }
+        } else if let Some(rest) = line.strip_prefix("Rss:") {
+            if let Some(v) = out.last_mut() {
+                v.held_kib = Some(v.held_kib.unwrap_or(0) + kib(rest));
+            }
+        } else if let Some(rest) = ["Swap:", "Private_Hugetlb:", "Shared_Hugetlb:"]
+            .iter()
+            .find_map(|k| line.strip_prefix(k))
+        {
+            // Never below `Rss`, which every kernel prints first.
+            if let Some(held) = out.last_mut().and_then(|v| v.held_kib.as_mut()) {
+                *held += kib(rest);
             }
         } else if let Some(rest) = line.strip_prefix("AnonHugePages:") {
             if let Some(v) = out.last_mut() {
@@ -1136,6 +1167,44 @@ mod tests {
         let mut present = Vec::new();
         present_dirty_ranges(pid, start, start + len, &mut present).unwrap();
         assert_eq!(present, vec![(start + 2 * PAGE, start + 3 * PAGE)]);
+        unsafe { libc::munmap(p, len as usize) };
+    }
+
+    /// smaps counts the pages a mapping holds (#878): none for a fresh `PROT_NONE`
+    /// reservation, so the fold may skip it; a page written before `PROT_NONE` stays held.
+    #[test]
+    fn vma_info_counts_held_pages_whatever_the_protection() {
+        let len = 64 * PAGE;
+        let p = unsafe {
+            libc::mmap(
+                std::ptr::null_mut(),
+                len as usize,
+                libc::PROT_NONE,
+                libc::MAP_PRIVATE | libc::MAP_ANONYMOUS | libc::MAP_NORESERVE,
+                -1,
+                0,
+            )
+        };
+        assert_ne!(p, libc::MAP_FAILED);
+        let start = p as u64;
+        let info_of = |start: u64| {
+            vma_info(std::process::id() as i32)
+                .unwrap()
+                .into_iter()
+                .find(|v| v.start <= start && start < v.end)
+                .expect("the mapping in smaps")
+        };
+        let v = info_of(start);
+        assert_eq!(v.held_kib, Some(0), "{v:?}");
+        assert!(v.holds_no_pages(), "{v:?}");
+        unsafe {
+            assert_eq!(libc::mprotect(p, len as usize, libc::PROT_READ | libc::PROT_WRITE), 0);
+            std::ptr::write_volatile((p as *mut u8).add(3 * PAGE as usize), 1);
+            assert_eq!(libc::mprotect(p, len as usize, libc::PROT_NONE), 0);
+        }
+        let v = info_of(start);
+        assert_eq!(v.held_kib, Some(4), "{v:?}");
+        assert!(!v.holds_no_pages(), "{v:?}");
         unsafe { libc::munmap(p, len as usize) };
     }
 

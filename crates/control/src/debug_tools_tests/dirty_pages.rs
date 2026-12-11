@@ -395,6 +395,125 @@ async fn dirty_pages_fold_covers_every_mapping_and_follows_it() {
     }
 }
 
+/// `res`, a 20 GiB `PROT_NONE` reservation (as ASan, Go and V8 make) that holds no
+/// page, and `w`, 8 pages written once before checkpoint 1 and on page 1 after it, then
+/// made `PROT_NONE`; both at fixed addresses far from any other mapping, so neither
+/// merges with a neighbour. At checkpoint 2 the test plants a guarded breakpoint on
+/// `f0`, called next. Then both are made writable again, and `res` is read (not
+/// written) at 1 GiB and 18 GiB; checkpoint 3.
+const RESERVE_FIXTURE: &str = r#"#define _GNU_SOURCE
+#include <sys/mman.h>
+#define PG 4096UL
+#define GB (1024UL * 1024 * 1024)
+#define RW (PROT_READ | PROT_WRITE)
+#define FLAGS (MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE | MAP_FIXED_NOREPLACE)
+char *g_res, *g_w;
+volatile char g_sink;
+__attribute__((noinline)) void checkpoint(int n) { __asm__ volatile("" : : "r"(n) : "memory"); }
+__attribute__((noinline, aligned(4096))) int f0(int n) { return n + 1; }
+int main(void) {
+    g_res = mmap((void *)0x300000000000UL, 20 * GB, PROT_NONE, FLAGS, -1, 0);
+    g_w = mmap((void *)0x340000000000UL, 8 * PG, RW, FLAGS, -1, 0);
+    if (g_res == MAP_FAILED || g_w == MAP_FAILED) return 2;
+    g_w[0] = 9;
+    checkpoint(1);
+    g_w[PG] = 1;
+    mprotect(g_w, 8 * PG, PROT_NONE);
+    checkpoint(2);
+    f0(1);
+    mprotect(g_w, 8 * PG, RW);
+    mprotect(g_res, 20 * GB, RW);
+    g_sink = ((volatile char *)g_res)[GB];
+    g_sink = ((volatile char *)g_res)[18 * GB];
+    checkpoint(3);
+    return 0;
+}
+"#;
+
+/// #878: the fold before a plant pass's clear reads no bit of an anonymous mapping that
+/// holds no page, so a large `PROT_NONE` reservation costs nothing with the pagemap
+/// method (before: its first 16 GiB read page by page, the rest marked unread). Its
+/// pages read after the clear are not written (before: the present one past 16 GiB was
+/// counted as written, `fold_unread_pages`). A page written before it was made
+/// `PROT_NONE` is still held, so still read and still reported: the skip is by held
+/// pages, not by protection. Both fold methods.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn dirty_pages_fold_skips_reservations_that_hold_no_page() {
+    let _serial = crate::tracer::TEST_SERIAL.lock().await;
+    let (state, root) = pthread_state("dirty-pages-reserve", "reserve", RESERVE_FIXTURE).await;
+    for method in ["pagemap", "auto"] {
+        let launched = tool(
+            &state,
+            "launch",
+            json!({ "binary": root.join("reserve"), "stop_at_exit": "never" }),
+        )
+        .await;
+        let pid = launched["pid"].as_i64().unwrap();
+        tool(&state, "set_breakpoint", json!({ "addr": "checkpoint" })).await;
+        let stop = tool(&state, "continue", json!({})).await;
+        assert_eq!(stop["stop_reason"]["kind"], "breakpoint", "{stop}");
+        let armed = tool(
+            &state,
+            "dirty_pages",
+            json!({ "arm": true, "method": method, "include_large": true }),
+        )
+        .await;
+        if armed["supported"] == false {
+            eprintln!("SKIP: soft-dirty unsupported here: {}", armed["reason"]);
+            return;
+        }
+        let stop = tool(&state, "continue", json!({})).await;
+        assert_eq!(stop["stop_reason"]["kind"], "breakpoint", "{stop}");
+        let (res, w) = (
+            ptr_at(&state, json!("g_res")).await,
+            ptr_at(&state, json!("g_w")).await,
+        );
+        let f0 = tool(&state, "lookup_symbol", json!({ "query": "f0" })).await["addr"]
+            .as_u64()
+            .unwrap();
+        let key = format!("f0-{method}");
+        super::guards::human_guard(&state, &key, pid, f0, 16, "no_agent_write", None).await;
+        tool(&state, "set_breakpoint", json!({ "addr": f0 })).await;
+        let clears = crate::debug::int3_soft_dirty_clears();
+        let stop = tool(&state, "continue", json!({})).await;
+        assert_eq!(stop["stop_reason"]["kind"], "breakpoint", "{method}: {stop}");
+        assert_eq!(
+            crate::debug::int3_soft_dirty_clears() - clears,
+            1,
+            "{method}: the plant pass folded and cleared the bits"
+        );
+        let stop = tool(&state, "continue", json!({})).await;
+        let regs = tool(&state, "get_regs", json!({})).await;
+        assert_eq!(regs["regs"]["rdi"].as_i64(), Some(3), "{method}: {stop}");
+
+        let gb = 1u64 << 30;
+        // Read with PAGEMAP_SCAN where the kernel has it: the pagemap method's report
+        // stops at 16 GiB, short of `res`'s page at 18 GiB.
+        let report = match call_tool("dirty_pages", json!({ "method": "pagemap_scan" }), &state)
+            .await
+        {
+            Ok(r) => r,
+            Err(_) => tool(&state, "dirty_pages", json!({})).await,
+        };
+        let written = |addr: u64| range_at(&report, addr).is_some();
+        assert!(written(w + PAGE), "{method}: w page 1 lost: {report}");
+        assert!(!written(w), "{method}: w page 0 (before the arm): {report}");
+        assert!(!written(w + 2 * PAGE), "{method}: w page 2: {report}");
+        for at in [gb, 18 * gb] {
+            assert!(
+                !written(res + at),
+                "{method}: res page at {} GiB only read: {report}",
+                at / gb
+            );
+        }
+        assert!(
+            report.get("fold_unread_pages").is_none(),
+            "{method}: nothing of res was unread: {report}"
+        );
+        let _ = call_tool("reset", json!({}), &state).await;
+    }
+}
+
 /// The range row holding `addr`.
 fn range_at(report: &Value, addr: u64) -> Option<Value> {
     let parse = |v: &Value| u64::from_str_radix(text(v).trim_start_matches("0x"), 16).unwrap();
