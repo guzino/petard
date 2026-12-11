@@ -214,28 +214,73 @@ fn is_format(c: char) -> bool {
     )
 }
 
+/// Whether `c` is Default_Ignorable_Code_Point (Unicode 15.1), assigned or not: a
+/// renderer shows nothing for it, even for one it does not know.
+fn is_default_ignorable(c: char) -> bool {
+    matches!(
+        c,
+        '\u{00AD}'
+            | '\u{034F}'
+            | '\u{061C}'
+            | '\u{115F}'..='\u{1160}'
+            | '\u{17B4}'..='\u{17B5}'
+            | '\u{180B}'..='\u{180F}'
+            | '\u{200B}'..='\u{200F}'
+            | '\u{202A}'..='\u{202E}'
+            | '\u{2060}'..='\u{206F}'
+            | '\u{3164}'
+            | '\u{FE00}'..='\u{FE0F}'
+            | '\u{FEFF}'
+            | '\u{FFA0}'
+            | '\u{FFF0}'..='\u{FFF8}'
+            | '\u{1BCA0}'..='\u{1BCA3}'
+            | '\u{1D173}'..='\u{1D17A}'
+            | '\u{E0000}'..='\u{E0FFF}'
+    )
+}
+
+/// Whether `c` is a noncharacter: U+FDD0..U+FDEF and the last two code points of every
+/// plane (U+FFFE, U+FFFF, .. U+10FFFF). Never text; shown as nothing or a box.
+fn is_noncharacter(c: char) -> bool {
+    let u = c as u32;
+    (0xFDD0..=0xFDEF).contains(&u) || u & 0xFFFE == 0xFFFE
+}
+
 /// A character that renders as nothing (#864): whitespace, every format character
-/// ([`is_format`]), and the blank letters and marks: the combining grapheme joiner,
-/// Hangul fillers, Khmer inherent vowels, Mongolian free variation selectors, variation
-/// selectors, the braille blank. A label made only of these shows as blank.
+/// ([`is_format`]), every default-ignorable code point, assigned or not
+/// ([`is_default_ignorable`]: the combining grapheme joiner, Hangul fillers, Khmer
+/// inherent vowels, Mongolian free variation selectors, variation selectors, ...), the
+/// noncharacters, the braille blank and the Khitan small script filler. A label made
+/// only of these shows as blank.
 fn renders_blank(c: char) -> bool {
     c.is_whitespace()
         || is_format(c)
-        || matches!(
-            c,
-            '\u{034F}'
-                | '\u{115F}'
-                | '\u{1160}'
-                | '\u{17B4}'
-                | '\u{17B5}'
-                | '\u{180B}'..='\u{180D}'
-                | '\u{180F}'
-                | '\u{2800}'
-                | '\u{3164}'
-                | '\u{FE00}'..='\u{FE0F}'
-                | '\u{FFA0}'
-                | '\u{E0100}'..='\u{E01EF}'
-        )
+        || is_default_ignorable(c)
+        || is_noncharacter(c)
+        || matches!(c, '\u{2800}' | '\u{16FE4}')
+}
+
+/// Whether `label` shows as blank: every character renders as nothing
+/// ([`renders_blank`]), except that a Hangul vowel or final jamo right after the vowel
+/// filler U+1160 (no leading consonant) is part of that empty syllable too.
+fn label_blank(label: &str) -> bool {
+    let mut after_filler = false;
+    label.chars().all(|c| {
+        let jamo = matches!(c, '\u{1160}'..='\u{11FF}' | '\u{D7B0}'..='\u{D7FF}');
+        let blank = renders_blank(c) || (after_filler && jamo);
+        after_filler = (c == '\u{1160}' || after_filler) && jamo;
+        blank
+    })
+}
+
+/// A variation selector: the standardized ones, the Mongolian free ones and the
+/// supplement. Each picks a glyph for the character before it; a second one in a row
+/// selects nothing and only carries data (#864).
+fn is_variation_selector(c: char) -> bool {
+    matches!(
+        c,
+        '\u{180B}'..='\u{180D}' | '\u{180F}' | '\u{FE00}'..='\u{FE0F}' | '\u{E0100}'..='\u{E01EF}'
+    )
 }
 
 /// A label as stored. Refused: one longer than [`MAX_LABEL_CHARS`] (#837), one that
@@ -249,19 +294,41 @@ fn pin_label(label: Option<&str>) -> Result<Option<String>> {
     // Refused characters first: a label of tag characters only is named as such, not
     // as blank.
     if let Some(c) = label.chars().find(|&c| label_refuses(c)) {
+        if ('\u{E0000}'..='\u{E007F}').contains(&c) {
+            bail!(
+                "label has the tag character U+{:04X}: tag characters render as nothing and \
+                 can carry hidden text, so none are allowed; that includes the subdivision \
+                 flags (England, Scotland, Wales), which are built from them: name the place \
+                 instead",
+                c as u32
+            );
+        }
         bail!(
             "label has the control character U+{:04X}: no control, line separator, bidi \
              control or tag characters (tab is allowed)",
             c as u32
         );
     }
-    if label.chars().all(renders_blank) {
+    if label_blank(label) {
         bail!(
             "label is empty or only whitespace or invisible characters: give some text, or \
              leave label out"
         );
     }
-    let chars = label.chars().count();
+    let chars: Vec<char> = label.chars().collect();
+    if let Some(w) = chars
+        .windows(2)
+        .find(|w| is_variation_selector(w[0]) && is_variation_selector(w[1]))
+    {
+        bail!(
+            "label has the variation selector U+{:04X} right after another (U+{:04X}): one \
+             selects a glyph for the character before it, a second selects nothing and can \
+             carry hidden text",
+            w[1] as u32,
+            w[0] as u32
+        );
+    }
+    let chars = chars.len();
     if chars > MAX_LABEL_CHARS {
         bail!(
             "label is {chars} characters; at most {MAX_LABEL_CHARS} (it is copied into every \
@@ -1182,6 +1249,66 @@ mod tests {
             "\u{627}\u{644}\u{639}\u{631}\u{628}\u{64a}\u{629}",
             "\u{2800}\u{2801}",
             "a\u{200b}b",
+        ] {
+            assert_eq!(
+                pin_label(Some(kept)).unwrap().as_deref(),
+                Some(kept),
+                "{kept:?}"
+            );
+        }
+    }
+
+    /// #864 (from #911's testing): a variation selector after another carries data, not a
+    /// glyph choice; unassigned default-ignorable code points, noncharacters, the Khitan
+    /// filler and jamo after the Hangul vowel filler render blank; a tag is named as one.
+    #[test]
+    fn pin_labels_refuse_stacked_variation_selectors_and_ignorable_only_text() {
+        let channel = format!("x{}", "\u{E0100}".repeat(100));
+        for bad in [
+            channel.as_str(),
+            "a\u{FE0F}\u{FE0E}",
+            "\u{845B}\u{E0100}\u{E0101}",
+        ] {
+            let err = format!("{:#}", pin_label(Some(bad)).unwrap_err());
+            assert!(err.contains("right after another"), "{bad:?}: {err}");
+        }
+        for blank in [
+            "\u{E0080}",
+            "\u{E01F0}",
+            "\u{E0FFF}",
+            "\u{2065}",
+            "\u{FFF0}",
+            "\u{FFF8}",
+            "\u{FDD0}\u{FDEF}",
+            "\u{FFFE}",
+            "\u{FFFF}",
+            "\u{1FFFE}",
+            "\u{10FFFF}",
+            "\u{16FE4}",
+            "\u{1160}\u{1161}",
+            "\u{1160}\u{1161}\u{11A8}",
+        ] {
+            let err = format!("{:#}", pin_label(Some(blank)).unwrap_err());
+            assert!(err.contains("invisible"), "{blank:?}: {err}");
+        }
+        // England's flag: a waving black flag and tags.
+        let england = "\u{1F3F4}\u{E0067}\u{E0062}\u{E0065}\u{E006E}\u{E0067}\u{E007F}";
+        for tagged in [england, "\u{E0041}"] {
+            let err = format!("{:#}", pin_label(Some(tagged)).unwrap_err());
+            assert!(
+                err.contains("the tag character U+E00")
+                    && err.contains("subdivision flags")
+                    && !err.contains("control character"),
+                "{tagged:?}: {err}"
+            );
+        }
+        for kept in [
+            "\u{2764}\u{FE0F}",
+            "\u{845B}\u{E0100}",
+            "\u{1820}\u{180B}",
+            "\u{1100}\u{1161}",
+            "\u{115F}\u{1161}",
+            "x\u{FE0F}y\u{FE0F}",
         ] {
             assert_eq!(
                 pin_label(Some(kept)).unwrap().as_deref(),
