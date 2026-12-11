@@ -429,10 +429,18 @@ fn redact_word(w: &str, st: &mut WordState, quoted: bool) -> String {
         }
         return w.to_string();
     }
-    if d.split(['=', ':']).any(token_shaped) || d.split('.').filter(|p| p.len() >= 8).count() >= 3 {
+    if d.split(['=', ':']).any(token_shaped) || jwt_shaped(&d) {
         return REDACTED.into();
     }
     w.to_string()
+}
+
+/// Three dot-joined runs of 8+ base64url characters (a JWT) inside `w`, at the start or
+/// after a character outside base64url (`x/eyJ...`). A path's dots (`go-cmp@v0.6.0`,
+/// `github.com/a/b`) are not one: its runs hold `/` or `@` (#887).
+fn jwt_shaped(w: &str) -> bool {
+    w.split(|c: char| !(c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.')))
+        .any(|run| run.split('.').filter(|p| p.len() >= 8).count() >= 3)
 }
 
 /// `s` cut to at most `n` characters, back to the last whitespace or word end (a
@@ -675,14 +683,44 @@ fn is_location(loc: &str) -> bool {
         && path.contains(['.', '/'])
         && path
             .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'/' | b'-'))
-        && !path.split(['/', '.']).any(token_shaped)
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'/' | b'-' | b'@'))
+        && !path.split(['/', '.', '@']).any(token_part)
         // A token split across directories (`aws/AKIAIOSFO/DNN7EXAMPLE.rs`).
         && !split_token_in_path(path)
-        // A directory named for a secret (`password/x.rs`): its file names may be values.
-        && !path.rsplit_once('/').is_some_and(|(dirs, _)| dirs.split('/').any(is_secret_dir))
+        // A directory named for a secret (`password/x.rs`, `pin/482913.rs`): its file
+        // names may be values.
+        && !secret_file(path)
         && workspace_relative(path).as_deref() == Some(path)
         && redact_text(path, MAX_LOCATION) == path
+}
+
+/// A part of a location that is a token (`sk_live_4eC39HqLyjWDarjtT1zdp7dc`), not words
+/// joined by `-` or `_` that are letters or short (`liftoff-assembler-x64`,
+/// `aws-sdk-go-v2`) (#887).
+fn token_part(p: &str) -> bool {
+    token_shaped(p)
+        && !p
+            .split(['-', '_'])
+            .all(|w| w.len() <= 4 || w.chars().all(|c| c.is_ascii_alphabetic()))
+}
+
+/// A file a location names under a directory named for a secret: any under a strong
+/// one (`password/x.rs`, `secrets/`, `private_keys/`); under an API-key or weak one
+/// (`api_keys/`, `tokens/`, `pin/`, `otp/`) one whose name may be a value: a run of
+/// 4+ numerals or 6+ characters with a numeral (`482913.rs`, `hunter2pw.rs`), while
+/// `api_key/mod.rs` and `token/mod.rs` are modules (#887).
+fn secret_file(path: &str) -> bool {
+    let Some((dirs, file)) = path.rsplit_once('/') else {
+        return false;
+    };
+    let stem = file.split('.').next().unwrap_or("");
+    let value_like = (stem.len() >= 4 && stem.bytes().all(|b| b.is_ascii_digit()))
+        || (stem.len() >= 6 && stem.bytes().any(|b| b.is_ascii_digit()));
+    dirs.split('/').any(|d| match secret_dir(d) {
+        Some(true) => true,
+        Some(false) => value_like,
+        None => false,
+    })
 }
 
 /// How well-known credentials begin (AWS key ids, GitHub, GitLab, Slack, Stripe, Google,
@@ -712,6 +750,7 @@ const TOKEN_PREFIXES: &[&str] = &[
     "ya29",
     "npm_",
     "pypi-",
+    "eyJ",
 ];
 
 /// Whether adjacent parts of `path` (split at `/` and `.`) join into a token cut up by
@@ -724,15 +763,46 @@ fn split_token_in_path(path: &str) -> bool {
     let parts: Vec<&str> = path.split(['/', '.']).filter(|p| !p.is_empty()).collect();
     (0..parts.len()).any(|i| {
         let mut join = String::from(parts[i]);
+        let mut shortest = parts[i].len();
         parts[i + 1..].iter().any(|p| {
             join.push_str(p);
-            joined_token(&join)
+            shortest = shortest.min(p.len());
+            joined_token(&join, shortest >= 4)
         })
     })
 }
 
+/// How a run of characters changes class, the camel-case step from an upper-case letter
+/// to a lower-case one aside, per character, in hundredths: words and camel case
+/// (`X86ISelLowering`, `MD5HashSHA256DigestX509v3Ext`) change little, a random token
+/// (`Zq3xY7kPw2Rt9LmN`, `zq3xy7kpw2rt9lmn`) at most characters (#887).
+fn class_changes(s: &str) -> usize {
+    let class = |c: char| {
+        if c.is_ascii_uppercase() {
+            0
+        } else if c.is_ascii_lowercase() {
+            1
+        } else if c.is_ascii_digit() {
+            2
+        } else {
+            3
+        }
+    };
+    let b: Vec<char> = s.chars().collect();
+    let changes = b
+        .windows(2)
+        .filter(|w| {
+            let (x, y) = (class(w[0]), class(w[1]));
+            x != y && !(x == 0 && y == 1) && x != 3 && y != 3
+        })
+        .count();
+    changes * 100 / b.len().max(1)
+}
+
 /// [`split_token_in_path`]'s test of one join.
-fn joined_token(s: &str) -> bool {
+/// `pieces`: every part joined has 4+ characters; a build hash after a short name
+/// (`out/0a1b2c3d4e5f6a7b`) is no token cut in pieces.
+fn joined_token(s: &str, pieces: bool) -> bool {
     if !s
         .chars()
         .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-'))
@@ -753,24 +823,44 @@ fn joined_token(s: &str) -> bool {
             }
     });
     let digits = s.chars().filter(char::is_ascii_digit).count();
-    let mixed = s.len() >= 20
+    // Letters and numerals mixed at random, in any case.
+    let mixed = pieces
+        && s.len() >= 16
         && digits >= 3
-        && s.chars().any(|c| c.is_ascii_uppercase())
-        && s.chars().any(|c| c.is_ascii_lowercase());
-    prefixed || mixed
+        && s.chars().any(|c| c.is_ascii_alphabetic())
+        && class_changes(s) >= MIXED_CHANGES;
+    // Hex split up (`9f86d081884c7d65/9a2feaa0c55ad015`).
+    let hex = s.len() >= 32
+        && digits > 0
+        && s.chars().all(|c| c.is_ascii_hexdigit())
+        && s.chars().any(|c| c.is_ascii_alphabetic());
+    prefixed || mixed || hex
 }
 
-/// A directory named for a secret: a strong secret word alone or plural, `-` and `_`
-/// aside (`password`, `secrets`, `Credentials`, `private_key`), not a name that only
-/// holds one (`password_reset`) or a weak word (`token`, `auth`, `session`) (#887).
-fn is_secret_dir(dir: &str) -> bool {
+/// The [`class_changes`] at which a join of path parts is taken for a token.
+const MIXED_CHANGES: usize = 42;
+
+/// A directory named for a secret, `-` and `_` aside, alone or plural, or with a `.d`
+/// or `.es`: `Some(true)` for a strong word (`password`, `secrets`, `Credentials`,
+/// `private_key`, `password.d`), `Some(false)` for an API key or a weak word (`api_key`,
+/// `apikeys`, `tokens`, `pw`, `pin`, `otp`), `None` for any other name, also one that
+/// only holds one (`password_reset`, `auth_token`) (#887).
+fn secret_dir(dir: &str) -> Option<bool> {
     let n: String = key_form(dir)
         .chars()
         .filter(|c| !matches!(c, '-' | '_'))
         .collect();
-    STRONG_SECRET_WORDS
-        .iter()
-        .any(|s| n == *s || n.strip_suffix('s') == Some(s))
+    let n = n.strip_suffix(".d").unwrap_or(&n);
+    let is = |s: &str| n == s || n.strip_suffix('s') == Some(s) || n.strip_suffix("es") == Some(s);
+    if is("apikey") {
+        Some(false)
+    } else if STRONG_SECRET_WORDS.iter().any(|s| is(s)) {
+        Some(true)
+    } else if WEAK_SECRET_WORDS.iter().any(|s| is(s)) || is("pw") {
+        Some(false)
+    } else {
+        None
+    }
 }
 
 /// The first source location in an error's first characters (`src/lib.rs:12:5`).
@@ -1535,6 +1625,9 @@ mod tests {
     /// plural), still drop the place.
     #[test]
     fn ordinary_locations_are_kept_and_split_tokens_are_not() {
+        // A path's dots are no JWT (#887 re-test).
+        let p = "pkg/mod/github.com/google/go-cmp@v0.6.0/cmp/compare.go";
+        assert_eq!(redact_text(p, 200), p);
         for loc in [
             "crates/control/src/debug/v2/mod.rs:12",
             "crates/control/src/session/store.rs:10",
@@ -1547,6 +1640,19 @@ mod tests {
             "drivers/gpu/drm/amd/amdgpu/gfx_v11_0_3.c:1234",
             "lib/Foo2/BarBaz/Qux.java:5",
             "sk-learn/sklearn/linear_model.py:7",
+            // #887 re-test: camel case with numerals, hyphenated words, `@`, API-key
+            // modules, a build hash after a short name.
+            "llvm/lib/Target/X86/X86ISelLowering.cpp:5",
+            "llvm/lib/Target/AArch64/AArch64ISelDAGToDAG.cpp:5",
+            "src/MD5Hash/SHA256Digest/X509v3Ext.c:3",
+            "Assets/Scripts/Player2D/Controller3D/Input4X.cs:2",
+            "third_party/v8/src/wasm/baseline/x64/liftoff-assembler-x64.h:9",
+            "pkg/mod/github.com/google/go-cmp@v0.6.0/cmp/compare.go:9",
+            "node_modules/@babel/core/lib/index.js:3",
+            "src/api_key/mod.rs:2",
+            "src/apikeys/mod.rs:2",
+            "src/tokens/mod.rs:2",
+            "build/out/0a1b2c3d4e5f6a7b/gen.rs:2",
         ] {
             assert!(is_location(loc), "{loc}");
             let input = format!("cannot build at {loc}: E0308 mismatched types");
@@ -1569,6 +1675,21 @@ mod tests {
             format!("src/private_key/{s}.rs:1"),
             format!("config/credentials/{s}.rs:1"),
             format!("a/passwds/{s}.rs:1"),
+            // #887 re-test: lower case, hex and a short JWT header cut up, values under
+            // API-key and weak-word directories.
+            format!("x/{}/{}/{}/m.rs:1", "zq3xy7kp", "w2rt9lmn", "4vb8kq"),
+            format!(
+                "x/{}/{}/{}/m.rs:1",
+                "9f86d081884c7d65", "9a2feaa0c55ad015", "a3bf4f1b2b0b822c"
+            ),
+            format!("x/{}/{}/{}.rs:1", "eyJhbGci", "OiJIUzI1", "NiJ9"),
+            "src/pin/482913.rs:12".to_string(),
+            "src/otp/482913.rs:12".to_string(),
+            format!("src/tokens/{s}.rs:12"),
+            format!("src/pw/{s}.rs:12"),
+            format!("src/api_keys/{s}.rs:12"),
+            format!("src/password.d/{s}.rs:12"),
+            format!("src/passwordes/{s}.rs:12"),
         ] {
             assert!(!is_location(&loc), "{loc}");
             let out = error_form(false, &format!("failed at {loc}"));
