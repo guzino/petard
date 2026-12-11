@@ -10,11 +10,12 @@
 use super::{
     array_counts, base_type_key, data_bit_offset, describe_type, die_name, head_hash, in_types,
     last_component, member_location, outside_arguments, qualified_name, resolve_ref,
-    signature_target, unit_at, with_dwarf, NamedTypeAt, OpenDwarf, Reader,
+    signature_target, unit_at, var_location, with_dwarf, NamedTypeAt, OpenDwarf, Reader,
+    VarLocation,
 };
 use anyhow::{anyhow, Result};
 use gimli::{Reader as _, Section as _};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 /// Index of a type in [`TypeGraph::tys`].
 pub type TyId = usize;
@@ -871,28 +872,112 @@ pub fn warm_type_index(path: &str) {
 
 /// The type of the global, static or namespace-scope variable `name` (`g_obj`,
 /// `ns::table`) in the DWARF of `path`, records expanded `depth` levels deep.
+#[cfg(test)]
 pub fn graph_for_variable(path: &str, name: &str, depth: usize) -> Result<Option<TypeGraph>> {
+    graph_for_variable_at(path, name, None, depth)
+}
+
+/// [`graph_for_variable`] for the variable whose storage is at link-time address `addr`
+/// when given (#876): the type comes from the DIE of the very object the address is, never
+/// from another translation unit's variable of the same name. `name` is tried first; a
+/// name the DWARF does not spell that way (mangled, `[abi:cxx11]`-tagged, file-qualified)
+/// still finds its variable by address.
+pub fn graph_for_variable_at(
+    path: &str,
+    name: &str,
+    addr: Option<u64>,
+    depth: usize,
+) -> Result<Option<TypeGraph>> {
     regular_file(path)?;
     with_dwarf(path, |dwarf| {
         let want = name.trim().trim_start_matches("::");
-        let index = OpenDwarf::type_names(dwarf).filter(|i| i.complete);
-        let Some(index) = index else {
-            note_full_walk();
-            return variable_walked(dwarf, want, depth);
-        };
-        for at in index.variables.get(want).into_iter().flatten() {
-            let Some(unit) = index.unit_at(dwarf, at.in_types, at.unit) else {
-                continue;
-            };
-            let Ok(e) = unit.entry(at.die) else {
-                continue;
-            };
-            if let Some(g) = variable_type(dwarf, &unit, &e, depth) {
-                return Ok(Some(g));
+        variable_at(dwarf, want, addr, &mut |unit, e| {
+            variable_type(dwarf, unit, e, depth)
+        })
+    })
+}
+
+/// The name of the compilation unit defining the variable at link-time address `addr`
+/// (`DW_AT_name` of its unit, as the compiler was given the source file), for a
+/// file-qualified data symbol (`b.c:g_dup`, #876).
+pub fn variable_unit_at(path: &str, addr: u64) -> Option<String> {
+    regular_file(path).ok()?;
+    with_dwarf(path, |dwarf| {
+        variable_at(dwarf, "", Some(addr), &mut |unit, _| {
+            let name = unit.name.as_ref()?.to_string_lossy().into_owned();
+            Some(name)
+        })
+    })
+    .ok()
+    .flatten()
+}
+
+/// The link-time address of a variable DIE's storage: a location of one `DW_OP_addr`
+/// (or `DW_OP_addrx`).
+fn static_address<'a>(
+    dwarf: &gimli::Dwarf<Reader<'a>>,
+    unit: &gimli::Unit<Reader<'a>>,
+    e: &gimli::DebuggingInformationEntry<Reader<'a>>,
+) -> Option<u64> {
+    match var_location(dwarf, unit, e, 0).ok()? {
+        VarLocation::Static(a) => Some(a),
+        _ => None,
+    }
+}
+
+/// What [`variable_at`] makes of the variable DIE it finds.
+type VarFound<'f, 'a, T> = &'f mut dyn FnMut(
+    &gimli::Unit<Reader<'a>>,
+    &gimli::DebuggingInformationEntry<Reader<'a>>,
+) -> Option<T>;
+
+/// Whether a variable DIE is at the address looked for.
+type VarAtAddr<'f, 'a> =
+    &'f dyn Fn(&gimli::Unit<Reader<'a>>, &gimli::DebuggingInformationEntry<Reader<'a>>) -> bool;
+
+/// `found` of the first unit-level variable DIE named `want` (when `addr` is given, only
+/// one at that address), or else of any at `addr`: through the file's index, else by
+/// walking every unit.
+fn variable_at<'a, T>(
+    dwarf: &gimli::Dwarf<Reader<'a>>,
+    want: &str,
+    addr: Option<u64>,
+    found: VarFound<'_, 'a, T>,
+) -> Result<Option<T>> {
+    let at_addr = |unit: &gimli::Unit<Reader<'a>>,
+                   e: &gimli::DebuggingInformationEntry<Reader<'a>>| {
+        addr.is_none_or(|a| static_address(dwarf, unit, e) == Some(a))
+    };
+    let index = OpenDwarf::type_names(dwarf).filter(|i| i.complete);
+    let Some(index) = index else {
+        note_full_walk();
+        return variable_walked(dwarf, want, addr, &at_addr, found);
+    };
+    let mut try_at = |at: &NamedTypeAt| -> Option<T> {
+        let unit = index.unit_at(dwarf, at.in_types, at.unit)?;
+        let e = unit.entry(at.die).ok()?;
+        if !at_addr(&unit, &e) {
+            return None;
+        }
+        found(&unit, &e)
+    };
+    for at in index.variables.get(want).into_iter().flatten() {
+        if let Some(t) = try_at(at) {
+            return Ok(Some(t));
+        }
+    }
+    if addr.is_some() {
+        // By address only: every variable, each DIE once (indexed by name and scoped name).
+        let mut seen = HashSet::new();
+        for at in index.variables.values().flatten() {
+            if seen.insert((at.in_types, at.unit, at.die)) {
+                if let Some(t) = try_at(at) {
+                    return Ok(Some(t));
+                }
             }
         }
-        Ok(None)
-    })
+    }
+    Ok(None)
 }
 
 /// The type of the variable DIE `e`, from its declaration when it defines one.
@@ -918,12 +1003,16 @@ fn variable_type<'a>(
     Some(b.g)
 }
 
-/// [`graph_for_variable`] by walking every unit-level variable of `.debug_info`.
-fn variable_walked(
-    dwarf: &gimli::Dwarf<Reader<'_>>,
+/// [`variable_at`] by walking every unit-level variable of `.debug_info`: one named
+/// `name` at `addr`, else (with `addr`) any at `addr`.
+fn variable_walked<'a, T>(
+    dwarf: &gimli::Dwarf<Reader<'a>>,
     name: &str,
-    depth: usize,
-) -> Result<Option<TypeGraph>> {
+    addr: Option<u64>,
+    at_addr: VarAtAddr<'_, 'a>,
+    found: VarFound<'_, 'a, T>,
+) -> Result<Option<T>> {
+    let mut by_addr = None;
     let mut headers = dwarf.units();
     while let Some(h) = headers.next()? {
         let unit = dwarf.unit(h)?;
@@ -944,15 +1033,19 @@ fn variable_walked(
                 },
                 None => None,
             });
-            if named.as_deref() != Some(name) {
+            if !at_addr(&unit, e) {
                 continue;
             }
-            if let Some(g) = variable_type(dwarf, &unit, e, depth) {
-                return Ok(Some(g));
+            if named.as_deref() == Some(name) {
+                if let Some(t) = found(&unit, e) {
+                    return Ok(Some(t));
+                }
+            } else if addr.is_some() && by_addr.is_none() {
+                by_addr = found(&unit, e);
             }
         }
     }
-    Ok(None)
+    Ok(by_addr)
 }
 
 /// Refuses a path that is no longer a regular file (a FIFO swapped in at a binary's
@@ -1227,7 +1320,10 @@ int main() {
             assert_eq!(scopes, ["a::Derived", "b::Derived"]);
             let sp = parse_spelling("unsigned long")?;
             assert_eq!(candidates_walked(dwarf, &sp, "unsigned long")?.len(), 1);
-            assert!(variable_walked(dwarf, "g_plain", 1)?.is_some());
+            let found = variable_walked(dwarf, "g_plain", None, &|_, _| true, &mut |u, e| {
+                variable_type(dwarf, u, e, 1)
+            })?;
+            assert!(found.is_some());
             Ok(Some(()))
         })
         .unwrap();
