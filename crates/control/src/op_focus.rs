@@ -61,9 +61,27 @@ fn finish(out: Map<String, Value>) -> Option<Value> {
     (!out.is_empty()).then_some(Value::Object(out))
 }
 
+/// A kept breakpoint spec's id (`plan:N`, #438), and nothing else.
+fn plan_id(v: Option<&Value>) -> Option<String> {
+    let s = v?.as_str()?;
+    let n = s.strip_prefix("plan:")?;
+    (!n.is_empty() && n.len() <= 20 && n.bytes().all(|b| b.is_ascii_digit())).then(|| s.to_string())
+}
+
+/// Tools that take or report a kept breakpoint spec.
+const PLAN_TOOLS: &[&str] = &["set_breakpoint", "remove_breakpoint", "catch_syscall"];
+
 /// The focus of `tool` called with `args`, for `op_started`.
 pub fn on_start(tool: &str, args: &Value) -> Option<Value> {
     let mut out = Map::new();
+    if tool == "remove_breakpoint" {
+        if let Some(id) = args.get("id").and_then(Value::as_u64) {
+            out.insert("breakpoint_id".into(), json!(id));
+        }
+        if let Some(p) = plan_id(args.get("plan_id")) {
+            out.insert("plan_id".into(), json!(p));
+        }
+    }
     if MEMORY_TOOLS.contains(&tool) {
         if let Some(addr) = number(args.get("addr")) {
             put_addr(&mut out, "addr", addr);
@@ -129,6 +147,11 @@ pub fn on_end(tool: &str, args: &Value, result: &Value, ir: &IrGraph) -> Option<
         }
     }
     match tool {
+        "remove_breakpoint" => {
+            if let Some(id) = args.get("id").and_then(Value::as_u64) {
+                out.insert("breakpoint_id".into(), json!(id));
+            }
+        }
         "set_breakpoint" => {
             if let Some(id) = result.get("id").and_then(Value::as_u64) {
                 out.insert("breakpoint_id".into(), json!(id));
@@ -160,6 +183,11 @@ pub fn on_end(tool: &str, args: &Value, result: &Value, ir: &IrGraph) -> Option<
             }
         }
         _ => {}
+    }
+    if PLAN_TOOLS.contains(&tool) {
+        if let Some(p) = plan_id(result.get("plan_id")).or_else(|| plan_id(args.get("plan_id"))) {
+            out.insert("plan_id".into(), json!(p));
+        }
     }
     if !out.contains_key("ir_node_id") {
         if let Some(node) = result
@@ -240,6 +268,42 @@ mod tests {
             None
         );
         assert_eq!(on_start("continue", &json!({})), None);
+    }
+
+    #[test]
+    fn breakpoint_plans_are_focus() {
+        let ir = IrGraph::new();
+        assert_eq!(
+            on_start("remove_breakpoint", &json!({ "plan_id": "plan:3" })),
+            Some(json!({ "plan_id": "plan:3" }))
+        );
+        assert_eq!(
+            on_start("remove_breakpoint", &json!({ "id": 7 })),
+            Some(json!({ "breakpoint_id": 7 }))
+        );
+        let f = on_end(
+            "remove_breakpoint",
+            &json!({ "plan_id": "plan:3" }),
+            &json!({ "plan_id": "plan:3", "spec_dropped": true, "removed": [7] }),
+            &ir,
+        );
+        assert_eq!(f, Some(json!({ "plan_id": "plan:3" })));
+        let f = on_end(
+            "set_breakpoint",
+            &json!({ "addr": "main" }),
+            &json!({ "id": 2, "plan_id": "plan:12" }),
+            &ir,
+        )
+        .unwrap();
+        assert_eq!(f["plan_id"], "plan:12");
+        assert_eq!(f["breakpoint_id"], 2);
+        for bad in ["plan:", "plan:x", "3", "plan:1 ; rm", "PLAN:1"] {
+            assert_eq!(
+                on_start("remove_breakpoint", &json!({ "plan_id": bad })),
+                None,
+                "{bad}"
+            );
+        }
     }
 
     #[test]

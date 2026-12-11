@@ -665,7 +665,8 @@ Every tool call shows as `op_started` when it begins and `op_ended` (same `op_id
 |---------------|----|------|
 | `addr`, `addr_hex`, `len` | `op_started` and `op_ended` of `read_memory`, `write_memory`, `telescope` (`len` = `words` × 8), `who_points_to`, `pin_memory`, `heap_chunk`, `addr_info` | The arguments when they are a number or a `0x`/decimal string; the end adds the address a symbol or expression resolved to |
 | `pc`, `pc_hex`, `tid` | `op_ended` of a call that stopped the target | `stop_reason.pc`, `stop_reason.tid` |
-| `breakpoint_id` | `op_ended` of `set_breakpoint`, and of a stop at a breakpoint | The result's `id`, `stop_reason.breakpoint_id` |
+| `breakpoint_id` | `op_ended` of `set_breakpoint`, and of a stop at a breakpoint; both events of `remove_breakpoint` by `id` | The result's `id`, `stop_reason.breakpoint_id`, the `id` argument |
+| `plan_id` | `set_breakpoint`, `catch_syscall` and `remove_breakpoint` with a kept spec (#438) | The result's or the arguments' `plan_id`, only in the form `plan:N` |
 | `fault_addr`, `fault_addr_hex` | `op_ended` of a fault stop | `stop_reason.fault.addr` (else `siginfo.addr`) |
 | `ir_node_id` | `op_ended` of an op that made or updated a node: the breakpoint's node, the thread node of `select_thread`, a result's `node_id` | The IR graph |
 | `pin_id` | `unpin_memory`, `memory_diff` | The arguments |
