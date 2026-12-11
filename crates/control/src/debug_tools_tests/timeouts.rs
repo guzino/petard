@@ -1405,8 +1405,11 @@ async fn step_over_a_blocking_syscall_is_bounded() {
 /// One call through `raw_sc`'s `syscall` that waits for a byte on a pipe
 /// only the test writes to (`wfd`), by `argv[1]`: `epoll` (`epoll_wait(-1)`), `poll`
 /// (`poll(-1)`), `select` (no timeout) or `read`. `alarm`: an `epoll_wait(-1)` that a
-/// SIGALRM 300 ms on interrupts, its handler installed without `SA_RESTART`. `pwait`:
-/// glibc's `epoll_pwait(-1)` (#907), its result or -errno. The raw
+/// SIGALRM 300 ms on interrupts, its handler installed without `SA_RESTART`
+/// (`readalarm`: the same around a `read`, which the kernel restarts). `pwait`:
+/// glibc's `epoll_pwait(-1)` (#907), its result or -errno. `pwait2000`: one
+/// `epoll_pwait(2000)` nothing wakes, exit 20 for its 0 (21 EINTR); `epoll5x300`: five
+/// `epoll_wait(300)`, exit 55 when all five return 0 (57 for any EINTR). The raw
 /// return goes to `result`; exit 7 when it is 1 (one fd ready, one byte read), 4 for
 /// -EINTR, 3 otherwise (#722). With a SIGUSR1 handler (no `SA_RESTART`) counting in
 /// `hits`: `usr1` (`epoll_wait(-1)`) and `pause` exit 8 for -EINTR after one handler
@@ -1436,7 +1439,7 @@ int main(int argc, char **argv) {
     long r;
     if (pipe(p) != 0) return 1;
     wfd = (unsigned long)p[1];
-    if (!strcmp(mode, "alarm")) {
+    if (!strcmp(mode, "alarm") || !strcmp(mode, "readalarm")) {
         struct sigaction sa;
         memset(&sa, 0, sizeof sa);
         sa.sa_handler = on_alarm;
@@ -1470,8 +1473,24 @@ int main(int argc, char **argv) {
         FD_ZERO(&s);
         FD_SET(p[0], &s);
         r = raw_sc(23, p[0] + 1, (long)&s, 0, 0);
-    } else if (!strcmp(mode, "read")) {
+    } else if (!strcmp(mode, "read") || !strcmp(mode, "readalarm")) {
         r = raw_sc(0, p[0], (long)&c, 1, 0);
+    } else if (!strcmp(mode, "pwait2000") || !strcmp(mode, "epoll5x300")) {
+        int ep = epoll_create1(0);
+        struct epoll_event ev = {EPOLLIN, {.fd = p[0]}}, out;
+        epoll_ctl(ep, EPOLL_CTL_ADD, p[0], &ev);
+        if (mode[0] == 'p') {
+            int n = epoll_pwait(ep, &out, 1, 2000, 0);
+            r = n < 0 ? -errno : n;
+            return r == 0 ? 20 : r == -4 ? 21 : 22;
+        }
+        int zeros = 0, eintrs = 0;
+        for (int i = 0; i < 5; i++) {
+            long x = raw_sc(232, ep, (long)&out, 1, 300);
+            zeros += x == 0;
+            eintrs += x == -4;
+        }
+        return eintrs ? 57 : zeros == 5 ? 55 : 56;
     } else if (!strcmp(mode, "pwait")) {
         int ep = epoll_create1(0);
         struct epoll_event ev = {EPOLLIN, {.fd = p[0]}}, out;
@@ -1950,4 +1969,186 @@ async fn a_program_signal_after_a_continue_timeout_still_ends_the_call_with_eint
         exit["stop_reason"]["exit_code"], 8,
         "EINTR after one handler run: {exit}"
     );
+}
+
+/// #901 (B3): a program signal sent while a thread is stopped in a call that a timeout
+/// interrupted, with a breakpoint (`kind`) on its `syscall`: the `step` that follows
+/// (`first` the timed-out command) reports that signal once, the restart is no second
+/// hit, and the handler runs once (exit 8: EINTR after one handler run).
+async fn a_signal_before_a_restart_is_reported_once(first: &str, kind: &str) {
+    let name = format!("debug-step-sig-901-{first}-{kind}");
+    let (state, _root) = pthread_state(&name, "stepintr", STEP_EINTR_FIXTURE).await;
+    let launched = tool(
+        &state,
+        "launch",
+        json!({ "binary": "stepintr", "args": ["usr1"] }),
+    )
+    .await;
+    let pid = launched["pid"].as_i64().unwrap() as i32;
+    let site = symbol_addr(&state, "raw_sc").await + 15;
+    let bp = tool(
+        &state,
+        "set_breakpoint",
+        json!({ "addr": format!("{site:#x}"), "kind": kind }),
+    )
+    .await;
+    let id = bp["id"].as_u64().unwrap();
+    let stop = cont(&state).await;
+    assert_eq!(stop["stop_reason"]["breakpoint_id"], bp["id"], "{stop}");
+    if first == "continue" {
+        // Off the site first, so the continue's own timeout interrupts the call.
+        let stop = tool(&state, "step", json!({ "timeout_ms": 200 })).await;
+        assert_eq!(stop["stop_reason"]["kind"], "timeout", "{stop}");
+    }
+    let stop = tool(&state, first, json!({ "timeout_ms": 300 })).await;
+    assert_eq!(
+        stop["stop_reason"]["kind"], "timeout",
+        "{first}/{kind}: {stop}"
+    );
+    unsafe {
+        libc::kill(pid, libc::SIGUSR1);
+    }
+    std::thread::sleep(std::time::Duration::from_millis(50));
+    let stop = tool(&state, "step", json!({ "timeout_ms": 5000 })).await;
+    let reason = &stop["stop_reason"];
+    assert_eq!(
+        (reason["kind"].as_str(), reason["signal"].as_str()),
+        (Some("signal"), Some("SIGUSR1")),
+        "{first}/{kind}: {stop}"
+    );
+    assert_eq!(
+        state.lock().await.session.hit_count(id),
+        Some(1),
+        "{first}/{kind}"
+    );
+    let exit = cont_to_exit(&state).await;
+    assert_eq!(
+        exit["stop_reason"]["exit_code"], 8,
+        "{first}/{kind}: one signal stop, one handler run: {exit}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_signal_before_a_restart_onto_a_breakpoint_is_reported_once() {
+    let _serial = crate::tracer::TEST_SERIAL.lock().await;
+    for first in ["step", "continue"] {
+        for kind in ["software", "hardware"] {
+            a_signal_before_a_restart_is_reported_once(first, kind).await;
+        }
+    }
+}
+
+/// #901: a pass-through signal (SIGALRM) that interrupts a `read` stepped from a
+/// breakpoint on its `syscall` is still reported as a `signal` stop by a step, as
+/// before the restart was stepped into first, and the handler then ends the call with
+/// EINTR (exit 4).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_passed_signal_during_a_restart_is_still_a_signal_stop() {
+    let _serial = crate::tracer::TEST_SERIAL.lock().await;
+    let (state, _root) =
+        pthread_state("debug-step-alarm-901", "stepintr", STEP_EINTR_FIXTURE).await;
+    tool(
+        &state,
+        "launch",
+        json!({ "binary": "stepintr", "args": ["readalarm"] }),
+    )
+    .await;
+    let site = symbol_addr(&state, "raw_sc").await + 15;
+    let bp = tool(
+        &state,
+        "set_breakpoint",
+        json!({ "addr": format!("{site:#x}") }),
+    )
+    .await;
+    let stop = cont(&state).await;
+    assert_eq!(stop["stop_reason"]["breakpoint_id"], bp["id"], "{stop}");
+    let mut kinds = vec![];
+    for _ in 0..2 {
+        let stop = tool(&state, "step", json!({ "timeout_ms": 5000 })).await;
+        let reason = &stop["stop_reason"];
+        kinds.push(format!("{}/{}", reason["kind"], reason["signal"]));
+        if reason["kind"] == "signal" {
+            break;
+        }
+    }
+    assert_eq!(
+        kinds.last().map(String::as_str),
+        Some(r#""signal"/"SIGALRM""#),
+        "{kinds:?}"
+    );
+    let id = bp["id"].as_u64().unwrap();
+    assert_eq!(state.lock().await.session.hit_count(id), Some(1));
+    let exit = cont_to_exit(&state).await;
+    assert_eq!(exit["stop_reason"]["exit_code"], 4, "{exit}");
+}
+
+/// `continue {timeout_ms}` until the target is exiting (at most `max` times): the
+/// number of timeouts and the `exiting` stop.
+async fn continue_until_exiting(
+    state: &Arc<Mutex<AppState>>,
+    timeout_ms: u64,
+    max: usize,
+) -> (usize, Value) {
+    let mut timeouts = 0;
+    for _ in 0..max {
+        let stop = tool(state, "continue", json!({ "timeout_ms": timeout_ms })).await;
+        match stop["stop_reason"]["kind"].as_str() {
+            Some("timeout") => timeouts += 1,
+            _ => return (timeouts, stop),
+        }
+    }
+    panic!("still running after {max} continues of {timeout_ms} ms");
+}
+
+/// #907 (B4): a call made anew after Petard's own stop starts its timeout again, so an
+/// `epoll_pwait(2000)` under `continue {300}` never returned. Its timeout is measured
+/// from Petard's first stop of it: it returns 0 (exit 20, never EINTR) after about
+/// 2 s of running.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_timed_epoll_pwait_returns_under_repeated_continue_timeouts() {
+    let _serial = crate::tracer::TEST_SERIAL.lock().await;
+    let (state, _root) =
+        pthread_state("debug-continue-pwait-907", "stepintr", STEP_EINTR_FIXTURE).await;
+    tool(
+        &state,
+        "launch",
+        json!({ "binary": "stepintr", "args": ["pwait2000"] }),
+    )
+    .await;
+    let started = std::time::Instant::now();
+    let (timeouts, exiting) = continue_until_exiting(&state, 300, 40).await;
+    let took = started.elapsed();
+    assert_eq!(exiting["stop_reason"]["kind"], "exiting", "{exiting}");
+    assert_eq!(exiting["stop_reason"]["exit_code"], 20, "{exiting}");
+    assert!(
+        (2..=12).contains(&timeouts),
+        "{timeouts} timeouts in {took:?}"
+    );
+    assert!(
+        took >= std::time::Duration::from_millis(1900),
+        "{timeouts} timeouts in {took:?}"
+    );
+    cont(&state).await;
+}
+
+/// #907 (B4): five `epoll_wait(300)` under `continue {70}` each time out once their
+/// 300 ms have passed since Petard first stopped them, and none sees EINTR (exit 55).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn repeated_timed_epoll_waits_complete_under_short_continue_timeouts() {
+    let _serial = crate::tracer::TEST_SERIAL.lock().await;
+    let (state, _root) =
+        pthread_state("debug-continue-epoll5-907", "stepintr", STEP_EINTR_FIXTURE).await;
+    tool(
+        &state,
+        "launch",
+        json!({ "binary": "stepintr", "args": ["epoll5x300"] }),
+    )
+    .await;
+    let (timeouts, exiting) = continue_until_exiting(&state, 70, 200).await;
+    assert_eq!(exiting["stop_reason"]["kind"], "exiting", "{exiting}");
+    assert_eq!(
+        exiting["stop_reason"]["exit_code"], 55,
+        "after {timeouts} timeouts: {exiting}"
+    );
+    cont(&state).await;
 }

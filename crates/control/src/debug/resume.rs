@@ -524,6 +524,7 @@ impl DebugSession {
             // every thread is killed (#540) or a thread made the process's exit stop,
             // none runs target code again and the dying ones take no ptrace writes: no
             // step-off, no re-plant.
+            self.guards.clear_fresh_gate();
             if self.group_ending() {
                 self.active_slot_mut()?.pending_rearm = None;
             } else if let Some(reason) = self.step_past_pending_rearm()? {
