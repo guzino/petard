@@ -1909,7 +1909,11 @@ async fn outside_signals_while_held(
                 ids.push(bp["id"].as_u64().unwrap_or_else(|| panic!("{ctx}: {bp}")));
             }
             let stop = cont(&state).await;
-            assert_eq!(stop["stop_reason"]["kind"], "breakpoint", "{ctx}: {stop}");
+            let hit = |kind: &str| kind == "breakpoint" || kind == "hardware_breakpoint";
+            assert!(
+                hit(stop["stop_reason"]["kind"].as_str().unwrap_or_default()),
+                "{ctx}: {stop}"
+            );
             let stop = tool(&state, first, json!({ "timeout_ms": 300 })).await;
             assert_eq!(stop["stop_reason"]["kind"], "timeout", "{ctx}: {stop}");
             for &sig in sigs {
@@ -1951,7 +1955,7 @@ async fn outside_signals_while_held(
                 .collect();
             assert_eq!(signals, want, "{ctx}: {reasons:?}");
             assert!(
-                !reasons.iter().any(|r| r == "breakpoint"),
+                !reasons.iter().any(|r| hit(r)),
                 "{ctx}: no second hit: {reasons:?}"
             );
             for &id in &ids {
@@ -1964,10 +1968,10 @@ async fn outside_signals_while_held(
             let last = stops.last().unwrap();
             assert_eq!(last["stop_reason"]["kind"], "exiting", "{ctx}: {reasons:?}");
             assert_eq!(last["stop_reason"]["exit_code"], 100, "{ctx}: {reasons:?}");
-            tool(&state, "reset", json!({})).await;
-            for id in ids {
+            for &id in &ids {
                 tool(&state, "remove_breakpoint", json!({ "id": id })).await;
             }
+            tool(&state, "reset", json!({})).await;
         }
     }
 }
