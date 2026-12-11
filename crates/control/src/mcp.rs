@@ -213,6 +213,16 @@ fn opt_u64(args: &Value, key: &str) -> Result<Option<u64>> {
     }
 }
 
+/// An optional string argument: absent or null is `None`; any other non-string is refused,
+/// not ignored (#837: a numeric pin `label` was dropped silently).
+fn opt_str<'a>(args: &'a Value, key: &str) -> Result<Option<&'a str>> {
+    match args.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(s)) => Ok(Some(s)),
+        Some(v) => anyhow::bail!("{key} must be a string, got {v}"),
+    }
+}
+
 /// A resume result with what `signal` did to the pending signal (`signal_action`).
 /// A resume that failed undoes it, so the signal stays pending.
 fn with_signal_action(
@@ -259,13 +269,17 @@ pub fn is_debugger_tool(name: &str) -> bool {
             | "disassemble"
             | "set_breakpoint"
             | "remove_breakpoint"
+            | "catch_syscall"
             | "breakpoint_limits"
             | "read_memory"
             | "write_memory"
+            | "asan_shadow"
+            | "asan_poison"
             | "pin_memory"
             | "unpin_memory"
             | "list_pins"
             | "memory_diff"
+            | "dirty_pages"
             | "get_regs"
             | "set_regs"
             | "force_return"
@@ -286,6 +300,9 @@ pub fn is_debugger_tool(name: &str) -> bool {
             | "who_points_to"
             | "telescope"
             | "read_output"
+            | "thread_census"
+            | "sandbox_audit"
+            | "sandbox_denials"
     )
 }
 
@@ -509,10 +526,11 @@ pub fn tool_schemas() -> Value {
                     "env": { "type": "object", "additionalProperties": { "type": "string" }, "default": {} },
                     "cwd": { "type": "string", "description": "Working directory; relative to the project root. Default: the project root" },
                     "aslr": { "type": "boolean", "default": false, "description": "Randomize the stack, heap, mmap and PIE base. Default false: launched with ADDR_NO_RANDOMIZE, so addresses from an earlier run still apply" },
-                    "memory_profile": { "description": "Allocator and environment profile, a name or an array of names to combine (#506). strict: glibc malloc fills freed memory with 0xa5, tcache off, heap checks (GLIBC_TUNABLES glibc.malloc.perturb=165, tcache_count=0, check=3; LD_PRELOAD libc_malloc_debug.so.0 when the image has it; MALLOC_PERTURB_=165). deterministic: LC_ALL=C and TZ=UTC, ASLR off (refused with aslr: true; the launch fails when ASLR cannot be turned off). Merged with env and the inherited environment: a value from either wins on conflicts, an empty one too (nothing is added to an empty GLIBC_TUNABLES or LD_PRELOAD), and a set MALLOC_PERTURB_ keeps the perturb tunable out. The result echoes profile {name, env_applied, aslr}, also kept on the IR process node. asan comes with #499", "oneOf": [ { "type": "string", "enum": ["default", "strict", "deterministic"] }, { "type": "array", "items": { "type": "string", "enum": ["default", "strict", "deterministic"] } } ], "default": "default" },
+                    "memory_profile": { "description": "Allocator and environment profile, a name or an array of names to combine (#506). strict: glibc malloc fills freed memory with 0xa5, tcache off, heap checks (GLIBC_TUNABLES glibc.malloc.perturb=165, tcache_count=0, check=3; LD_PRELOAD libc_malloc_debug.so.0 when the image has it; MALLOC_PERTURB_=165). deterministic: LC_ALL=C and TZ=UTC, ASLR off (refused with aslr: true; the launch fails when ASLR cannot be turned off). Merged with env and the inherited environment: a value from either wins on conflicts, an empty one too (nothing is added to an empty GLIBC_TUNABLES or LD_PRELOAD), and a set MALLOC_PERTURB_ keeps the perturb tunable out. asan (AddressSanitizer builds only; refused for any other binary): ASAN_OPTIONS detect_leaks=0:abort_on_error=1:halt_on_error=1 and LSAN_OPTIONS detect_leaks=0, each key only when env or the inherited value does not set it (the options launch sets for a detected ASan build anyway, applied with sanitizer=off too), echoed in env_applied. With asan or a detected ASan build, strict leaves its glibc malloc settings out (skipped). The result echoes profile {name, env_applied, aslr, skipped?, note?}, also kept on the IR process node.", "oneOf": [ { "type": "string", "enum": ["default", "strict", "deterministic", "asan"] }, { "type": "array", "items": { "type": "string", "enum": ["default", "strict", "deterministic", "asan"] } } ], "default": "default" },
                     "stop_at_exit": { "type": "string", "enum": ["process", "threads", "never"], "default": "process", "description": "Stop at the process exit (kind=exiting, after atexit handlers ran; cannot be cancelled), also at each thread exit (threads: kind=thread_exiting), or never" },
                     "sanitizer": { "type": "string", "enum": ["auto", "off"], "default": "auto", "description": "auto: detect AddressSanitizer and stop at the bad access of its report (kind=sanitizer). off: no abort_on_error/halt_on_error defaults, no run to the entry point, no internal breakpoint (detect_leaks=0 is still set)" },
-                    "stdin": { "type": ["string", "object"], "description": "The target's stdin (#495). Absent or \"null\": /dev/null. {\"text\": string}: the text through a pipe, then end of file (a large text is flushed as the target reads; launch never waits). {\"file\": path}: a regular file of the project, relative to the project root, opened read-only (seekable): no absolute path, no .., no symlink on the way, no hard-linked file (nlink > 1 is refused); hashed as a stream up to 256 MiB, above that sha256 is null with a note. \"pipe\": a pipe that write_stdin feeds. \"pty\": a new pseudo-terminal of the sandbox (never a host terminal) as the target's controlling terminal and its stdin, stdout and stderr (isatty is true; its output, echo included, is read_output's stdout and stderr is merged into it; write_stdin \"\\u0003\" sends SIGINT through the line discipline). The result's stdin {mode, bytes, sha256 (text and file), file, tty, writes} is also on the IR process node; write_stdin appends {bytes, sha256, eof} to writes." }
+                    "stdin": { "type": ["string", "object"], "description": "The target's stdin (#495). Absent or \"null\": /dev/null. {\"text\": string}: the text through a pipe, then end of file (a large text is flushed as the target reads; launch never waits). {\"file\": path}: a regular file of the project, relative to the project root, opened read-only (seekable): no absolute path, no .., no symlink on the way, no hard-linked file (nlink > 1 is refused); hashed as a stream up to 256 MiB, above that sha256 is null with a note. \"pipe\": a pipe that write_stdin feeds. \"pty\": a new pseudo-terminal of the sandbox (never a host terminal) as the target's controlling terminal and its stdin, stdout and stderr (isatty is true; its output, echo included, is read_output's stdout and stderr is merged into it; write_stdin \"\\u0003\" sends SIGINT through the line discipline). The result's stdin {mode, bytes, sha256 (text and file), file, tty, writes} is also on the IR process node; write_stdin appends {bytes, sha256, eof} to writes." },
+                    "audit_sandbox": { "type": "boolean", "default": false, "description": "Turn the sandbox audit on at the launch stop (#492; see sandbox_audit): record every syscall the container's seccomp profile denies the target from then on (calls made before the launch stop, such as the dynamic loader's before a sanitizer run to the entry point, are not seen). The result has sandbox_audit {enabled, profile_hash, seccomp_filters, ...}" }
                 },
                 "required": ["binary"]
             }
@@ -688,15 +706,40 @@ pub fn tool_schemas() -> Value {
             }
         },
         {
+            "name": "asan_shadow",
+            "description": "AddressSanitizer targets only (#500): read ASan's shadow memory for [addr, addr+len) of a stopped target and say whether every byte is addressable, and if not, why. Shadow address (addr >> 3) + offset; the offset is read from __asan_shadow_memory_dynamic_address, else the x86-64 default 0x7fff8000. Returns addressable (from the shadow only: it does not mean the address is mapped), first_bad (\"0x...\", the first unaddressable byte), reason (its granule's shadow byte named: addressable (00), partial: first N of 8 bytes addressable (0N), heap redzone (fa, ASan marks both sides of a chunk with it), heap right redzone (fb), freed heap (fd), stack left/mid/right redzone (f1/f2/f3), stack after return (f5), stack use after scope (f8), global redzone (f9), global init order (f6), user poisoned (f7), container overflow (fc), array cookie (ac), intra-object redzone (bb), left/right alloca redzone (ca/cb), ASan internal (fe), unknown poison), region {start, end, class, capped?} (the run of granules with that same shadow byte around first_bad, else around addr; a partially addressable granule is a run of one), map (up to 3 lines of 8 shadow bytes, 64 application bytes each, the granule of interest in brackets), shadow_addr_hex, shadow_offset_hex and shadow_offset_source. Refused on a target without the ASan runtime, and for addresses outside ASan's application memory (the shadow and the shadow gap).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "addr": { "type": ["integer", "string"], "description": "Address: integer, \"0x..\" hex, symbol, symbol+off, module!symbol, file:line, or a register expression ($rip, $rsp+0x20, *(u64)$rsp)" },
+                    "len": { "type": "integer", "minimum": 1, "maximum": 65536, "default": 8, "description": "Bytes from addr to check" }
+                },
+                "required": ["addr"]
+            }
+        },
+        {
+            "name": "asan_poison",
+            "description": "AddressSanitizer targets only (#500): poison (or with unpoison: true, unpoison) [addr, addr+len) in ASan's shadow, as __asan_poison_memory_region / __asan_unpoison_memory_region would, so the target's next access to it stops continue with kind=sanitizer, type use-after-poison. addr must be 8-byte aligned (ASan poisons whole granules; an unaligned addr is refused with the aligned ranges to use instead). Whole granules become f7 (00 to unpoison); a last partial granule is poisoned only when none of its bytes past the range is addressable (else it is left, tail_note says why); unpoisoning widens a partially addressable or poisoned last granule to at least its first len % 8 bytes and leaves a fully addressable one (00) as it is. Unpoisoning over ASan's own markings (freed heap fd, heap redzones fa/fb, stack redzones f1/f2/f3, stack after return f5, use after scope f8, global redzone f9) returns a warning naming them: ASan no longer detects bad accesses there. The shadow write is a memory write like write_memory: recorded in the memory ledger (tool asan_poison, before and after bytes) and as an IR Patch node, refused at the exit stop. Returns ok, the shadow write's addr and len, addr_hex, len, unpoison, shadow_addr_hex, granules, shadow_before, shadow_after, tail_note and warning. Refused on a target without the ASan runtime and for addresses outside ASan's application memory.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "addr": { "type": ["integer", "string"], "description": "Address: integer, \"0x..\" hex, symbol, symbol+off, module!symbol, file:line, or a register expression ($rip, $rsp+0x20, *(u64)$rsp)" },
+                    "len": { "type": "integer", "minimum": 1, "maximum": 1048576, "description": "Bytes from addr" },
+                    "unpoison": { "type": "boolean", "default": false, "description": "Make the range addressable again instead" }
+                },
+                "required": ["addr", "len"]
+            }
+        },
+        {
             "name": "pin_memory",
-            "description": "Pin a memory range of the active target (#501): its bytes are kept, and every stop continue or step hands back re-reads it and lists what changed since the target's previous stop in stop_reason.changed (absent when nothing did). With type (a struct, union or typedef in the main executable's DWARF) and no len, len is sizeof(type) and changes are named per field ({pin, label, field, addr_hex, old, new}; non-scalar fields as old_hex/new_hex), nested members dotted (hdr.len); without type, per span of changed bytes ({pin, addr_hex, span: \"+0x8..+0xf\", old_hex, new_hex}). Hex shows at most 32 bytes (bytes gives the full length); at most 20 rows per stop (changed_truncated, changed_total). A pin that cannot be read at a stop stays a pin: the stop reports {pin, unreadable, error} once, and the next readable stop is compared with the last bytes read. An exec drops the target's pins (stop_reason.pins_dropped). Pins of a target that exited keep their last snapshot until the next pin_memory or unpin_memory. At most 32 pins and 65536 pinned bytes per session. Cost: one process_vm_readv per pin per reported stop; auto-resumed hits (log breakpoints, false conditions) read nothing. Returns {pin_id, target, addr, addr_hex, len, type, fields, label, pins, pinned_bytes}.",
+            "description": "Pin a memory range of the active target (#501): its bytes are kept, and every stop continue or step hands back re-reads it and lists what changed since the target's previous stop in stop_reason.changed (absent when nothing did). With type (a struct, union or typedef in the main executable's DWARF) and no len, len is sizeof(type) and changes are named per field ({pin, label, field, addr_hex, old, new}; non-scalar fields as old_hex/new_hex), nested members dotted (hdr.len); without type, per span of changed bytes ({pin, addr_hex, span: \"+0x8..+0xf\", old_hex, new_hex}). Hex shows at most 32 bytes (bytes gives the full length); at most 20 rows per stop (changed_truncated, changed_total). A pin that cannot be read at a stop stays a pin: the stop reports {pin, unreadable, error} once, and the next readable stop is compared with the last bytes read. When only some of its pages read (part unmapped), those pages are still compared and the row adds unreadable_ranges ([\"+0x1000..+0x1fff\"]), reported again when they change. An exec drops the target's pins (stop_reason.pins_dropped). Pins of a target that exited keep their last snapshot, marked ended, until the next pin_memory or unpin_memory; detach and reset drop the target's pins, so they never come back on a later target with the same pid. At most 32 pins and 65536 pinned bytes per session. Cost: one process_vm_readv per pin per reported stop; auto-resumed hits (log breakpoints, false conditions) read nothing. Returns {pin_id, target, addr, addr_hex, len, type, fields, label, pins, pinned_bytes}.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "addr": { "type": ["integer", "string"], "description": "Address: integer, \"0x..\" hex, symbol, symbol+off, module!symbol, file:line, or a register expression ($rip, $rsp+0x20, *(u64)$rsp)" },
                     "len": { "type": "integer", "minimum": 1, "description": "Bytes to pin; default sizeof(type)" },
                     "type": { "type": "string", "description": "Struct/union/typedef of the object at addr: gives len and names changed fields" },
-                    "label": { "type": "string", "description": "Shown on every row of this pin" }
+                    "label": { "type": "string", "maxLength": 128, "description": "Shown on every row of this pin; at most 128 characters" }
                 },
                 "required": ["addr"]
             }
@@ -714,12 +757,12 @@ pub fn tool_schemas() -> Value {
         },
         {
             "name": "list_pins",
-            "description": "The session's pins (#501): [{pin_id, target, live, addr, addr_hex, len, type, fields, label, unreadable, error}], count, pinned_bytes, max_pins (32), max_pinned_bytes (65536).",
+            "description": "The session's pins (#501): [{pin_id, target, live, addr, addr_hex, len, type, fields, label, unreadable, error, ended}] (ended: how its target left, exited or signaled), count, pinned_bytes, max_pins (32), max_pinned_bytes (65536).",
             "inputSchema": { "type": "object", "properties": {} }
         },
         {
             "name": "memory_diff",
-            "description": "Compare pinned ranges now (#501), on demand, without moving their snapshots: since last_stop (default; what the next stop would report), since pin (the bytes when pinned), or against {target: \"pid:N\"}: the same addresses in another target of this session, e.g. a fork child after attach (the same addresses are valid after fork); rows then read old from that target and new from this one. Rows as in stop_reason.changed (per field with type, else per byte span), at most 200 (truncated, changed_total). pins: [{pin, live, changed, unreadable, unreadable_in_other, error}]. A pin of a target that exited compares its last snapshot.",
+            "description": "Compare pinned ranges now (#501), on demand, without moving their snapshots: since last_stop (default; what the next stop would report), since pin (the bytes when pinned), or against {target: \"pid:N\"}: the same addresses in another target of this session, e.g. a fork child after attach (the same addresses are valid after fork); rows then read old from that target and new from this one. Rows as in stop_reason.changed (per field with type, else per byte span), at most 200 (truncated, changed_total). pins: [{pin, live, changed, unreadable, unreadable_ranges, unreadable_in_other, error}]; pages in unreadable_ranges show no change. A pin of a target that exited compares its last snapshot.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -731,6 +774,20 @@ pub fn tool_schemas() -> Value {
                         "required": ["target"],
                         "description": "Compare with the same range in another target instead"
                     }
+                }
+            }
+        },
+        {
+            "name": "dirty_pages",
+            "description": "Which pages a run wrote (#502), from the kernel's soft-dirty bits. At a stop, arm: true clears the target's bits (writable regions over 256 MiB are skipped unless include_large; diff: true also copies writable memory, at most 32 MiB, to byte-diff against later). At a later stop, {} lists the writable pages written since: regions [{region, path, perms, start_hex, end_hex, pages, ranges: [{start_hex, end_hex, pages, label, class, sections, symbols, also_petard}]}] with coalesced ranges (at most 50; ranges_total, truncated), the addr_info label of each range and, in a module image, the data symbols it holds; total_pages, since_epoch, method (pagemap_scan on Linux 6.7+, else pagemap). Pages only Petard wrote (write_memory, breakpoints in writable memory) are left out and counted in petard_only_pages; a page the program wrote as well, other bytes or over Petard's own, has also_petard; a page whose other writer cannot be told is kept as also_petard and counted in petard_unknown_pages. With an arm-time copy, diff lists changed byte spans [{addr_hex, span, old_hex, new_hex, bytes}] (at most 100, only when at most 256 pages were written). Mappings created or grown since the arm (new mmaps, thread stacks, brk growth), which the kernel marks soft-dirty whole, never count missing pages; their present pages count as written only when the arm-time copy shows a change, else they are listed apart in new_or_grown_since_arm [{region, start_hex, end_hex, change: new|grown|flagged, present_pages, ranges}] with new_or_grown_pages. Without diff, a later adjacent mmap that merges into an old mapping demotes that mapping's written pages to grown; arm with diff: true to keep them as written. A region backed by huge pages says so (thp_kib or page_kib, granularity_note). rearm: true arms again after the report. method: auto (default), pagemap or pagemap_scan; the pagemap fallback scans at most 16 GiB of one region even with include_large. An exec, exit, detach or reset drops the arm and its copy, and the next call says which. Without soft-dirty support (kernel without CONFIG_MEM_SOFT_DIRTY) the result is {supported: false, status: unsupported, reason}.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "arm": { "type": "boolean", "description": "Clear the soft-dirty bits now (start a new interval)" },
+                    "diff": { "type": "boolean", "description": "With arm: copy writable memory to diff against; with a report: false skips the diff" },
+                    "include_large": { "type": "boolean", "description": "With arm: also scan writable regions over 256 MiB" },
+                    "rearm": { "type": "boolean", "description": "After the report, arm again" },
+                    "method": { "type": "string", "enum": ["auto", "pagemap", "pagemap_scan"], "description": "How the bits are read (default auto: pagemap_scan when the kernel has it)" }
                 }
             }
         },
@@ -969,7 +1026,7 @@ pub fn tool_schemas() -> Value {
         },
         {
             "name": "remove_breakpoint",
-            "description": "Remove a software or hardware breakpoint by id.",
+            "description": "Remove a software or hardware breakpoint, a watchpoint or a syscall catchpoint (catch_syscall) by id.",
             "inputSchema": {
                 "type": "object",
                 "properties": { "id": { "type": "integer" } },
@@ -977,8 +1034,23 @@ pub fn tool_schemas() -> Value {
             }
         },
         {
+            "name": "catch_syscall",
+            "description": "Stop (or log) when the target makes chosen system calls, at their entry, exit or both (default exit), whichever way they are made: libc wrappers, raw syscall instructions, static or Go binaries, int 0x80. Returns {id} in the breakpoint id space: remove_breakpoint removes it, hit_summary and hit_log show its logged hits, breakpoint_limits lists it under syscall_catches. A stop has stop_reason.kind \"syscall\", breakpoint_id the catchpoint (also_hit others), tid the calling thread (the current thread), and syscall {nr, name, abi, when, args (raw, 6), decoded?, ret?, ret_hex?, errno?, errno_name?, restart_of?, entry_seen?, note?}. decoded names the arguments of common calls (read/write/open/openat/close/stat/mmap/mprotect/munmap/ioctl/pipe/dup/socket/connect/bind/accept/send*/recv*/clone/execve/exit/kill/futex/poll/epoll/unlink/mkdir/rename/...): fds with fd_path (from /proc/<pid>/fd: \"pipe:[123]\", a file path, \"socket:[..]\"), path strings (up to 256 bytes, <name>_truncated past that), execve argv (16 elements), socket addresses {family, addr}, and flags by name (O_*, PROT_*, MAP_*, CLONE_*, signals); buffers a call reads or writes show only their address and length, never their bytes. At exit, ret is the signed result; a failed call has errno and errno_name (\"EPIPE\"; the kernel's ERESTARTSYS etc. for a call a signal interrupted, which the kernel restarts), a new fd its ret_fd_path, pipe/pipe2/socketpair their fds. Unknown calls show raw args only; i386 (int 0x80) calls are named but not decoded. condition sees the registers plus nr, arg0..arg5 and, at the exit stop, ret (raw 64-bit) and errno (0 unless the call failed); comparisons are unsigned, so test failures with errno == 32 rather than ret < 0. action \"log\" resumes past each hit without a stop and records a hit_log row, and hit_summary.syscalls counts hits per call digest (the call, its path, fd path or address, and its outcome). A hit that does not stop resumes the thread at once, without stopping the other threads. Cost: every thread the catchpoint covers (tid limits it to one) runs with syscall stops (PTRACE_SYSCALL) while it exists, two stops per system call; with no catchpoint, threads resume with PTRACE_CONT. vDSO calls (clock_gettime, gettimeofday, time, getcpu) never enter the kernel and are never caught. A step (single-step) over a syscall instruction does not report the call.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "names": { "type": "array", "items": { "type": "string" }, "description": "x86_64 system call names: write, openat, connect, ..." },
+                    "numbers": { "type": "array", "items": { "type": "integer" }, "description": "x86_64 system call numbers (1 for write)." },
+                    "when": { "type": "string", "enum": ["entry", "exit", "both"], "default": "exit" },
+                    "tid": { "type": "integer", "description": "Only this thread's calls; the other threads run without syscall stops." },
+                    "condition": { "type": "string", "description": "Stop or log only when it holds: registers, nr, arg0..arg5, ret, errno, symbols and the thread atoms, as in set_breakpoint. ret and errno need when exit or both (0 at an entry)." },
+                    "action": { "type": "string", "enum": ["stop", "log"], "default": "stop" }
+                }
+            }
+        },
+        {
             "name": "breakpoint_limits",
-            "description": "Report software vs hardware breakpoint capacity and current usage for the active target. hardware.slots lists each DR slot's breakpoint_id and, when used, threads (the breakpoint's thread scope, null for every thread) and armed_tids (the threads whose DR7 enables the slot, read back from the registers; a scoped slot stays free on every other thread). thread_scoped lists every breakpoint set with threads: {id, kind, threads, live_threads, orphaned (all its threads exited), traps_other_threads}.",
+            "description": "Report software vs hardware breakpoint capacity and current usage for the active target. hardware.slots lists each DR slot's breakpoint_id and, when used, threads (the breakpoint's thread scope, null for every thread) and armed_tids (the threads whose DR7 enables the slot, read back from the registers; a scoped slot stays free on every other thread). thread_scoped lists every breakpoint set with threads: {id, kind, threads, live_threads, orphaned (all its threads exited), traps_other_threads}. syscall_catches lists the catch_syscall catchpoints: {id, kind, syscalls, when, tid, condition, action, hit_count}.",
             "inputSchema": { "type": "object", "properties": {} }
         },
         {
@@ -1129,6 +1201,26 @@ pub fn tool_schemas() -> Value {
                 "properties": {
                     "tids": { "type": "array", "items": { "type": "integer" }, "description": "Only report these threads (cycles and owners are still computed over every thread)" },
                     "frames": { "type": "integer", "minimum": 1, "maximum": 16, "default": 4, "description": "Innermost frames searched for the glibc entry point that names a futex wait. A non-integer or negative value is an error; values above 16 are clamped to 16" }
+                }
+            }
+        },
+        {
+            "name": "sandbox_audit",
+            "description": "Audit the syscalls the container's seccomp profile (seccomp/ptrace.json, embedded at build time) denies the active target (#492). enabled: true resumes every thread with PTRACE_SYSCALL: at each syscall-entry stop the call is named in the ABI it was made in (x86_64, i386 via int 0x80 or sysenter, x32) and checked against the profile, and the thread resumes at once (no stop, no agent round). A call the profile denies is recorded, with its name, nr, abi, args, tid, pc and pc_location, only once its exit stop shows the kernel refused it so: it returned the profile's errno (EPERM) or ENOSYS (runc's stub for newer calls; clone3). One the profile denies but the kernel ran is counted in unconfirmed; one with no name in its ABI that failed with EPERM or ENOSYS in unresolved; neither is a denial. A single step over a syscall, sysenter or int 0x80 instruction (step, step_over, step_out, run_to) is audited from the call and rax after it. Allowed calls cost two stops each: slower for syscall-heavy targets. Fork children are not audited. Each stop reports sandbox_denied_since_last_stop when calls were denied. enabled: false stops auditing and keeps the records; absent reads the state. The records are evidence only: nothing in MCP clears or writes them, and they reach the IR as the Trace node sandbox_denials:pid<pid>:<enabled_at_ms> with Petard's provenance (record_trace refuses that key prefix), linked from the process, so revisions freeze them and restore_snapshot keeps them. Returns {pid, enabled, total, intervals: [{on_ms, off_ms}], source: container, profile, profile_hash (sha256 of the parsed profile, canonical JSON; the kernel's loaded filter cannot be read back to compare), seccomp_filters (the filters on the control process, inherited by the target; 0 or null: no container profile), note}. Only the container profile is checked; a per-target policy (#483) is not.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "enabled": { "type": "boolean", "description": "true: audit from now on; false: stop auditing (the records stay). Absent: read the state" }
+                }
+            }
+        },
+        {
+            "name": "sandbox_denials",
+            "description": "The syscalls the container's seccomp profile denied the active target while the sandbox audit was on (#492; sandbox_audit, launch {audit_sandbox}). Read-only. Returns {pid, enabled, enabled_at_ms, total, by_syscall: [{name, count, confirmed, errno, errno_name, first_at_ms, first_pc_location, last_args}] most denied first (at most 256 names; denials of other names are counted in other, and those names in by_syscall_dropped), records: [{at_ms, name, nr, abi, args, tid, pc, pc_location, errno, errno_name, profile_errno}] (the latest 1024; records_dropped counts older ones), unconfirmed, last_unconfirmed, unresolved, last_unresolved {abi, nr, errno, tid}, intervals: [{on_ms, off_ms}], source: container, profile_hash}. since_ms keeps only the records at or after that time (ms since the Unix epoch) and adds since {total, by_syscall}. With the audit never on: total 0 and a note.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "since_ms": { "type": "integer", "minimum": 0, "description": "Only records at or after this time, in ms since the Unix epoch" }
                 }
             }
         },
@@ -1620,7 +1712,12 @@ pub(crate) async fn call_tool_with_meta(
                 let stdin = crate::target_input::StdinSpec::parse(args.get("stdin"), |rel| {
                     review.open_project_file(rel)
                 })?;
-                app.session.launch_profiled(
+                let audit_sandbox = match args.get("audit_sandbox") {
+                    None | Some(Value::Null) => false,
+                    Some(Value::Bool(b)) => *b,
+                    Some(v) => anyhow::bail!("audit_sandbox must be a boolean, got {v}"),
+                };
+                let mut out = app.session.launch_profiled(
                     binary,
                     &arg_list,
                     &env_map,
@@ -1630,7 +1727,11 @@ pub(crate) async fn call_tool_with_meta(
                     profile,
                     sanitizer,
                     stdin,
-                )
+                )?;
+                if audit_sandbox {
+                    out["sandbox_audit"] = app.session.sandbox_audit(Some(true))?;
+                }
+                Ok(out)
             }
             "attach" => {
                 if args.get("memory_profile").is_some_and(|v| !v.is_null()) {
@@ -1847,7 +1948,7 @@ pub(crate) async fn call_tool_with_meta(
                     args.get("addr").unwrap_or(&Value::Null),
                     len,
                     text("type"),
-                    text("label"),
+                    opt_str(&args, "label")?,
                 )
             }
             "unpin_memory" => {
@@ -1875,6 +1976,7 @@ pub(crate) async fn call_tool_with_meta(
                 };
                 app.session.memory_diff(pin_id, since, against)
             }
+            "dirty_pages" => app.session.dirty_pages(&args),
             "write_memory" => {
                 let addr = app.session.resolve_addr(args.get("addr").unwrap_or(&Value::Null))?;
                 // By field name (#309): addr is the struct instance, type + field + value
@@ -1946,6 +2048,66 @@ pub(crate) async fn call_tool_with_meta(
                 let mut val = val;
                 if let Some(note) = field_note {
                     val["field"] = note;
+                }
+                Ok(val)
+            }
+            "asan_shadow" => {
+                let addr = app.session.resolve_addr(args.get("addr").unwrap_or(&Value::Null))?;
+                let len = match args.get("len") {
+                    None | Some(Value::Null) => 8,
+                    Some(v) => v
+                        .as_u64()
+                        .ok_or_else(|| anyhow::anyhow!("len must be a positive integer, got {v}"))?,
+                };
+                app.session.asan_shadow(addr, len)
+            }
+            "asan_poison" => {
+                let addr = app.session.resolve_addr(args.get("addr").unwrap_or(&Value::Null))?;
+                let len = args
+                    .get("len")
+                    .and_then(|v| v.as_u64())
+                    .ok_or_else(|| anyhow::anyhow!("len required: a positive integer"))?;
+                let unpoison = match args.get("unpoison") {
+                    None | Some(Value::Null) => false,
+                    Some(Value::Bool(b)) => *b,
+                    Some(v) => anyhow::bail!("unpoison must be a boolean, got {v}"),
+                };
+                let (at, data, before, info) = app.session.plan_asan_poison(addr, len, unpoison)?;
+                // The shadow bytes are target memory: written and recorded as write_memory
+                // writes are (ledger op, IR Patch node).
+                let (val, after_bytes, ir_node_id) = app.session.write_memory_as(
+                    "asan_poison",
+                    at,
+                    &data,
+                    Some(&op_id),
+                    Some(&before),
+                )?;
+                if let Some(pid) = app.session.active_pid() {
+                    let mv = app.session.memory_view();
+                    let (epoch, write_seq) = mv.epoch_and_write_seq(pid);
+                    let region = mv.region_label_at(pid, at);
+                    let rec = mv.ledger().record(RecordOpInput {
+                        op_id: &op_id,
+                        kind: MemOpKind::Write,
+                        tool: "asan_poison",
+                        meta: &meta,
+                        pid,
+                        epoch,
+                        write_seq,
+                        addr: at,
+                        len: after_bytes.len(),
+                        region,
+                        read_bytes: None,
+                        before_bytes: Some(&before),
+                        after_bytes: Some(&after_bytes),
+                        ir_node_id: &ir_node_id,
+                        t_ms: now_ms(),
+                    });
+                    pending_memory_op = Some(rec.ws_summary());
+                }
+                let mut val = val;
+                if let (Some(out), Value::Object(extra)) = (val.as_object_mut(), info) {
+                    out.extend(extra);
                 }
                 Ok(val)
             }
@@ -2245,6 +2407,44 @@ pub(crate) async fn call_tool_with_meta(
                     .ok_or_else(|| anyhow::anyhow!("id required"))?;
                 app.session.remove_breakpoint(id)
             }
+            "catch_syscall" => {
+                let names = args
+                    .get("names")
+                    .and_then(|v| v.as_array())
+                    .map(|a| {
+                        a.iter()
+                            .map(|n| {
+                                n.as_str()
+                                    .map(str::to_string)
+                                    .ok_or_else(|| anyhow::anyhow!("names must be strings"))
+                            })
+                            .collect::<Result<Vec<_>>>()
+                    })
+                    .transpose()?
+                    .unwrap_or_default();
+                let numbers = args
+                    .get("numbers")
+                    .and_then(|v| v.as_array())
+                    .map(|a| {
+                        a.iter()
+                            .map(|n| {
+                                n.as_u64()
+                                    .ok_or_else(|| anyhow::anyhow!("numbers must be integers"))
+                            })
+                            .collect::<Result<Vec<_>>>()
+                    })
+                    .transpose()?
+                    .unwrap_or_default();
+                let text = |k: &str| args.get(k).and_then(|v| v.as_str()).map(str::to_string);
+                app.session.catch_syscall(crate::debug::CatchSyscallArgs {
+                    names,
+                    numbers,
+                    tid: args.get("tid").and_then(|v| v.as_i64()).map(|t| t as i32),
+                    when: text("when"),
+                    condition: text("condition"),
+                    action: text("action"),
+                })
+            }
             "breakpoint_limits" => app.session.breakpoint_limits(),
             "runtime_info" => app.session.runtime_info(),
             "debug_info_status" => app.session.debug_info_status(),
@@ -2387,6 +2587,23 @@ pub(crate) async fn call_tool_with_meta(
                     })? as usize,
                 };
                 app.session.thread_census(tids.as_deref(), frames)
+            }
+            "sandbox_audit" => {
+                let enabled = match args.get("enabled") {
+                    None | Some(Value::Null) => None,
+                    Some(Value::Bool(b)) => Some(*b),
+                    Some(v) => anyhow::bail!("enabled must be a boolean, got {v}"),
+                };
+                app.session.sandbox_audit(enabled)
+            }
+            "sandbox_denials" => {
+                let since_ms = match args.get("since_ms") {
+                    None | Some(Value::Null) => None,
+                    Some(v) => Some(v.as_u64().ok_or_else(|| {
+                        anyhow::anyhow!("since_ms must be a non-negative integer, got {v}")
+                    })?),
+                };
+                app.session.sandbox_denials(since_ms)
             }
             "heap_chunk" => {
                 let addr = app
@@ -2842,6 +3059,17 @@ mod tests {
         client.tool("reset", json!({}), second).await;
     }
 
+    #[test]
+    fn a_pin_label_that_is_not_a_string_is_refused() {
+        let args = serde_json::json!({ "label": 7, "other": "x", "none": null });
+        let e = format!("{:#}", opt_str(&args, "label").unwrap_err());
+        assert_eq!(e, "label must be a string, got 7");
+        assert!(opt_str(&serde_json::json!({ "label": ["a"] }), "label").is_err());
+        assert!(opt_str(&serde_json::json!({ "label": true }), "label").is_err());
+        assert_eq!(opt_str(&args, "other").unwrap(), Some("x"));
+        assert_eq!(opt_str(&args, "none").unwrap(), None);
+        assert_eq!(opt_str(&args, "missing").unwrap(), None);
+    }
     #[test]
     fn human_only_review_actions_are_not_mcp_tools() {
         let schemas = tool_schemas();

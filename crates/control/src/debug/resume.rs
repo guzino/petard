@@ -174,6 +174,7 @@ impl DebugSession {
         // thread or frame (#493); reported here only when they reached the cap.
         let mut internal = 0u64;
         let mut capped: Option<(&'static str, Option<u64>)> = None;
+        self.syscall_auto = (0, 0);
         let mut reason = loop {
             let mut reason = self.cont_inner(deadline)?;
             match self.auto_resume(&mut reason, &mut logged)? {
@@ -211,6 +212,10 @@ impl DebugSession {
                 break reason;
             }
         };
+        // Syscall catchpoint hits logged or skipped without a stop (#480).
+        let (sys_logged, sys_skipped) = std::mem::take(&mut self.syscall_auto);
+        logged += sys_logged;
+        skipped += sys_skipped;
         if logged + skipped + scoped > 0 || (internal > 0 && capped.is_some()) {
             let mut info = serde_json::json!({
                 "logged_hits": logged,

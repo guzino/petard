@@ -2441,6 +2441,48 @@ impl Resolver {
             .map(str::to_string)
     }
 
+    /// Sized data (non-function) symbols overlapping runtime `[start, end)` of one module,
+    /// at most `cap` distinct names, in address order (#502: which globals a written page
+    /// holds).
+    pub fn data_symbols_in(&self, start: u64, end: u64, cap: usize) -> Vec<String> {
+        let Some(m) = self.module_at(start) else {
+            return Vec::new();
+        };
+        let (lo, hi) = (start.wrapping_sub(m.bias()), end.wrapping_sub(m.bias()));
+        // Symbols starting a little before `lo` (a large array) may still cover it.
+        let from = m
+            .info
+            .syms
+            .partition_point(|s| s.addr < lo)
+            .saturating_sub(8);
+        let mut out: Vec<String> = Vec::new();
+        for s in &m.info.syms[from..] {
+            if s.addr >= hi || out.len() >= cap {
+                break;
+            }
+            if s.func || s.size == 0 || s.addr + s.size <= lo || out.contains(&s.name) {
+                continue;
+            }
+            out.push(s.name.clone());
+        }
+        out
+    }
+
+    /// Loaded sections overlapping runtime `[start, end)` of one module, in address order
+    /// (#502).
+    pub fn sections_in(&self, start: u64, end: u64) -> Vec<String> {
+        let Some(m) = self.module_at(start) else {
+            return Vec::new();
+        };
+        let (lo, hi) = (start.wrapping_sub(m.bias()), end.wrapping_sub(m.bias()));
+        m.info
+            .sections
+            .iter()
+            .filter(|(s, size, _)| *s < hi && s + size > lo)
+            .map(|(_, _, name)| name.clone())
+            .collect()
+    }
+
     /// Runtime start and size of the sized function symbol covering `addr`.
     pub fn function_bounds(&self, addr: u64) -> Option<(u64, u64)> {
         let m = self.module_at(addr)?;

@@ -2168,6 +2168,8 @@ pub fn is_debugger_tool(name: &str) -> bool {
             | "write_stdin"
             | "read_memory"
             | "write_memory"
+            | "asan_shadow"
+            | "asan_poison"
             | "set_breakpoint"
             | "remove_breakpoint"
             | "breakpoint_limits"
@@ -2187,6 +2189,13 @@ pub fn is_debugger_tool(name: &str) -> bool {
             | "hit_log"
             | "type_layout"
             | "frame_locals"
+            | "pin_memory"
+            | "unpin_memory"
+            | "list_pins"
+            | "memory_diff"
+            | "thread_census"
+            | "sandbox_audit"
+            | "sandbox_denials"
     )
 }
 
@@ -2219,6 +2228,9 @@ pub fn is_parallel_safe_tool(name: &str) -> bool {
             | "list_processes"
             | "list_threads"
             | "list_snapshots"
+            | "list_pins"
+            | "memory_diff"
+            | "thread_census"
     )
 }
 

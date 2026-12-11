@@ -496,8 +496,8 @@ pub fn now_ms() -> u64 {
 /// Pressed / released language for the op timeline.
 pub fn press_on_start(tool: &str) -> Option<&'static str> {
     match tool {
-        "set_breakpoint" | "stop" | "attach" | "launch" | "write_memory" | "step" | "step_over"
-        | "step_out" | "run_to" => Some("pressed"),
+        "set_breakpoint" | "stop" | "attach" | "launch" | "write_memory" | "asan_poison"
+        | "step" | "step_over" | "step_out" | "run_to" => Some("pressed"),
         "remove_breakpoint" | "continue" | "detach" | "reset" => Some("released"),
         _ => None,
     }
@@ -508,9 +508,8 @@ pub fn press_on_end(tool: &str, ok: bool) -> Option<&'static str> {
         return None;
     }
     match tool {
-        "write_memory" | "step" | "step_over" | "step_out" | "run_to" | "evaluate" | "continue" => {
-            Some("released")
-        }
+        "write_memory" | "asan_poison" | "step" | "step_over" | "step_out" | "run_to"
+        | "evaluate" | "continue" => Some("released"),
         "set_breakpoint" | "stop" | "attach" | "launch" => Some("pressed"),
         "remove_breakpoint" | "detach" | "reset" => Some("released"),
         _ => None,
@@ -535,11 +534,60 @@ pub fn summarize_args(tool: &str, args: &Value) -> String {
                 .and_then(|v| v.as_str())
                 .unwrap_or("software")
         ),
+        // The calls and options only (#480): a condition's text is not logged here.
+        "catch_syscall" => {
+            let list = |k: &str| {
+                args.get(k)
+                    .and_then(|v| v.as_array())
+                    .map(|a| {
+                        a.iter()
+                            .take(8)
+                            .map(|v| match v {
+                                Value::String(s) => truncate(s, 32),
+                                other => other.to_string(),
+                            })
+                            .collect::<Vec<_>>()
+                            .join(",")
+                    })
+                    .unwrap_or_default()
+            };
+            let mut s = format!(
+                "syscalls={}{} when={} action={}",
+                list("names"),
+                {
+                    let n = list("numbers");
+                    if n.is_empty() {
+                        n
+                    } else {
+                        format!(" numbers={n}")
+                    }
+                },
+                args.get("when").and_then(|v| v.as_str()).unwrap_or("exit"),
+                args.get("action")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("stop"),
+            );
+            if let Some(t) = args.get("tid").and_then(|v| v.as_i64()) {
+                s.push_str(&format!(" tid={t}"));
+            }
+            if args.get("condition").is_some_and(|c| !c.is_null()) {
+                s.push_str(" condition");
+            }
+            s
+        }
         "remove_breakpoint" => format!(
             "id={}",
             args.get("id").and_then(|v| v.as_u64()).unwrap_or(0)
         ),
-        "read_memory" => format!("addr={}", addr_arg(args)),
+        "read_memory" | "asan_shadow" | "asan_poison" => format!("addr={}", addr_arg(args)),
+        "sandbox_audit" => match args.get("enabled").and_then(|v| v.as_bool()) {
+            Some(on) => format!("enabled={on}"),
+            None => "read".into(),
+        },
+        "sandbox_denials" => match args.get("since_ms").and_then(|v| v.as_u64()) {
+            Some(ms) => format!("since_ms={ms}"),
+            None => "all".into(),
+        },
         // Scans: what kind of pattern and how much, never the searched bytes themselves.
         "search_memory" => {
             let len = |k: &str| args.get(k).and_then(|v| v.as_str()).map(str::len);
@@ -859,5 +907,23 @@ mod tests {
             ]
         );
         assert_eq!(bus.recent_events().len(), 3);
+    }
+
+    #[test]
+    fn catch_syscall_summary_names_the_calls_not_the_condition() {
+        let s = summarize_args(
+            "catch_syscall",
+            &json!({ "names": ["write", "connect"], "numbers": [39], "when": "both",
+                     "tid": 12, "condition": "arg0 == 0x5345435245540000", "action": "log" }),
+        );
+        assert_eq!(
+            s,
+            "syscalls=write,connect numbers=39 when=both action=log tid=12 condition"
+        );
+        assert!(!s.contains("0x5345"));
+        assert_eq!(
+            summarize_args("catch_syscall", &json!({ "names": ["openat"] })),
+            "syscalls=openat when=exit action=stop"
+        );
     }
 }

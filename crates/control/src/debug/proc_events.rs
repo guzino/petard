@@ -204,6 +204,7 @@ impl DebugSession {
                 "threads_created",
                 "breakpoints_reresolved",
                 "breakpoints_dropped",
+                "sandbox_denied_since_last_stop",
             ] {
                 if let Some(v) = fields.get(key) {
                     obj.insert(key.into(), v.clone());
@@ -214,6 +215,7 @@ impl DebugSession {
 
     /// Move the process events queued for `pid` into `reason`.
     fn drain_proc_events(&mut self, reason: &mut StopReason, pid: i32) {
+        reason.sandbox_denied_since_last_stop = self.take_sandbox_denials(pid);
         let Some(q) = self.proc_events.remove(&pid) else {
             return;
         };
@@ -369,7 +371,11 @@ impl DebugSession {
                     t.restart_block = None;
                     t.restart_onto = None;
                     t.restart_watch = None;
+                    t.restartable = None;
+                    t.syscall_hit = None;
                     if let Some(former) = former {
+                        // Its execve's entry, for the exit stop that follows (#480).
+                        t.in_syscall = former.in_syscall;
                         t.sigstop_pending = former.sigstop_pending;
                         t.held = None;
                         t.deliver = None;
@@ -402,6 +408,7 @@ impl DebugSession {
         let Some(pid) = self.active_pid else {
             return;
         };
+        self.dirty.exec(pid);
         let Ok(slot) = self.active_slot_mut() else {
             return;
         };

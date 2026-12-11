@@ -268,6 +268,28 @@ impl SnapshotStore {
             .filter(|n| violations.iter().any(|e| e.to == n.id))
             .cloned()
             .collect();
+        // So does the sandbox audit's evidence (#492): Petard's own record of the syscalls
+        // the sandbox denied, with the edges to it and the processes they come from. A
+        // rollback by the agent must not be a way to erase it.
+        let denials: Vec<_> = ir
+            .nodes
+            .values()
+            .filter(|n| is_sandbox_denials(n))
+            .cloned()
+            .collect();
+        let denial_edges: Vec<_> = ir
+            .edges
+            .values()
+            .filter(|e| denials.iter().any(|n| n.id == e.to || n.id == e.from))
+            .cloned()
+            .collect();
+        let denial_ends: Vec<_> = ir
+            .nodes
+            .values()
+            .filter(|n| denial_edges.iter().any(|e| e.from == n.id || e.to == n.id))
+            .filter(|n| !is_sandbox_denials(n))
+            .cloned()
+            .collect();
         let mut out = self.restore(ir, id)?;
         let kept = human.len();
         // A human constraint the snapshot holds but the graph no longer does (the person
@@ -290,8 +312,16 @@ impl SnapshotStore {
         for node in violated {
             ir.nodes.entry(node.id.clone()).or_insert(node);
         }
+        let denials_kept = denials.len();
+        // The live record is the latest: it replaces the snapshot's older copy.
+        for node in denials {
+            ir.nodes.insert(node.id.clone(), node);
+        }
+        for node in denial_ends {
+            ir.nodes.entry(node.id.clone()).or_insert(node);
+        }
         let violations_kept = violations.len();
-        for edge in edges.into_iter().chain(violations) {
+        for edge in edges.into_iter().chain(violations).chain(denial_edges) {
             if ir.nodes.contains_key(&edge.from) && ir.nodes.contains_key(&edge.to) {
                 ir.edges.insert(edge.id.clone(), edge);
             }
@@ -300,6 +330,7 @@ impl SnapshotStore {
         out["human_constraints_kept"] = json!(kept - agent_guards);
         out["agent_guards_kept"] = json!(agent_guards);
         out["guard_violations_kept"] = json!(violations_kept);
+        out["sandbox_denials_kept"] = json!(denials_kept);
         Ok(out)
     }
 
@@ -327,6 +358,15 @@ impl SnapshotStore {
             "paths_removed": stats.removed,
         }))
     }
+}
+
+/// The sandbox audit's evidence node (#492): a `Trace` Petard wrote (`system`,
+/// `sandbox_audit`) under the audit's reserved key.
+fn is_sandbox_denials(n: &crate::ir::Node) -> bool {
+    n.kind == NodeKind::Trace
+        && n.provenance.author == "system"
+        && n.provenance.source == "sandbox_audit"
+        && n.id.starts_with("trace:sandbox_denials")
 }
 
 fn sanitize_id(id: &str) -> Result<String> {

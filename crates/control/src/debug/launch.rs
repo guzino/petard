@@ -135,16 +135,27 @@ impl DebugSession {
         let binary = resolved.to_string_lossy().into_owned();
         let (mut env_defaults, mut warnings) =
             sanitizer_env_defaults(env, |k| std::env::var(k).ok());
+        let asan_build = asan_in_binary(&binary);
+        // `memory_profile: "asan"` (#506) is #499's options, asked for by name: refused for
+        // a binary they would do nothing for, and applied with `sanitizer: "off"` too.
+        if profile.asan && asan_build.is_none() {
+            bail!(
+                "memory_profile \"asan\" needs an AddressSanitizer build, and {binary} is not \
+                 one (no __asan_init symbol, no DT_NEEDED libasan / libclang_rt.asan); \
+                 build with -fsanitize=address, or leave asan out"
+            );
+        }
         let asan = match sanitizer {
-            SanitizerMode::Auto => asan_in_binary(&binary),
+            SanitizerMode::Auto => asan_build,
             SanitizerMode::Off => None,
         };
         let asan_added = asan
+            .or(asan_build.filter(|_| profile.asan))
             .map(|_| asan_stop_defaults(&mut env_defaults, env, |k| std::env::var(k).ok()))
             .unwrap_or_default();
         // ASan replaces malloc: strict's glibc malloc variables are moot, and its
         // libc_malloc_debug preload ahead of libasan makes ASan refuse to start (#499).
-        let strict_skipped = asan.is_some() && profile.strict;
+        let strict_skipped = profile.strict && (asan.is_some() || profile.asan);
         let env_profile = MemoryProfile {
             strict: profile.strict && !strict_skipped,
             ..profile
@@ -279,6 +290,15 @@ impl DebugSession {
             );
         }
         let mut profile_report = profile.report(&profile_env, aslr_disabled.unwrap_or(!aslr));
+        if profile.asan {
+            // What the asan profile set: the ASAN_OPTIONS / LSAN_OPTIONS `launch` gave the
+            // target (the caller's keys kept), also in `env_defaults`.
+            for key in ["ASAN_OPTIONS", "LSAN_OPTIONS"] {
+                if let Some(v) = env_defaults.get(key) {
+                    profile_report["env_applied"][key] = v.clone().into();
+                }
+            }
+        }
         if strict_skipped {
             profile_report["skipped"] = serde_json::json!([
                 "GLIBC_TUNABLES glibc.malloc.*",
@@ -318,8 +338,10 @@ impl DebugSession {
                 forced_returns: Vec::new(),
                 signal_events: Vec::new(),
                 faults: Vec::new(),
+                syscall_catches: BTreeMap::new(),
                 signal_policy: SignalPolicy::default(),
                 stdin: Some(input.evidence.clone()),
+                sandbox_audit: None,
                 input: input.handle.take(),
             },
         );

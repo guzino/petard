@@ -16,6 +16,11 @@
             "description": "Randomize the stack, heap, mmap and PIE base. Default false: launched with ADDR_NO_RANDOMIZE, so addresses from an earlier run still apply",
             "type": "boolean"
           },
+          "audit_sandbox": {
+            "default": false,
+            "description": "Turn the sandbox audit on at the launch stop (#492; see sandbox_audit): record every syscall the container's seccomp profile denies the target from then on (calls made before the launch stop, such as the dynamic loader's before a sanitizer run to the entry point, are not seen). The result has sandbox_audit {enabled, profile_hash, seccomp_filters, ...}",
+            "type": "boolean"
+          },
           "binary": {
             "description": "Executable path inside the sandbox; relative to cwd when not absolute",
             "type": "string"
@@ -33,13 +38,14 @@
           },
           "memory_profile": {
             "default": "default",
-            "description": "Allocator and environment profile, a name or an array of names to combine (#506). strict: glibc malloc fills freed memory with 0xa5, tcache off, heap checks (GLIBC_TUNABLES glibc.malloc.perturb=165, tcache_count=0, check=3; LD_PRELOAD libc_malloc_debug.so.0 when the image has it; MALLOC_PERTURB_=165). deterministic: LC_ALL=C and TZ=UTC, ASLR off (refused with aslr: true; the launch fails when ASLR cannot be turned off). Merged with env and the inherited environment: a value from either wins on conflicts, an empty one too (nothing is added to an empty GLIBC_TUNABLES or LD_PRELOAD), and a set MALLOC_PERTURB_ keeps the perturb tunable out. The result echoes profile {name, env_applied, aslr}, also kept on the IR process node. asan comes with #499",
+            "description": "Allocator and environment profile, a name or an array of names to combine (#506). strict: glibc malloc fills freed memory with 0xa5, tcache off, heap checks (GLIBC_TUNABLES glibc.malloc.perturb=165, tcache_count=0, check=3; LD_PRELOAD libc_malloc_debug.so.0 when the image has it; MALLOC_PERTURB_=165). deterministic: LC_ALL=C and TZ=UTC, ASLR off (refused with aslr: true; the launch fails when ASLR cannot be turned off). Merged with env and the inherited environment: a value from either wins on conflicts, an empty one too (nothing is added to an empty GLIBC_TUNABLES or LD_PRELOAD), and a set MALLOC_PERTURB_ keeps the perturb tunable out. asan (AddressSanitizer builds only; refused for any other binary): ASAN_OPTIONS detect_leaks=0:abort_on_error=1:halt_on_error=1 and LSAN_OPTIONS detect_leaks=0, each key only when env or the inherited value does not set it (the options launch sets for a detected ASan build anyway, applied with sanitizer=off too), echoed in env_applied. With asan or a detected ASan build, strict leaves its glibc malloc settings out (skipped). The result echoes profile {name, env_applied, aslr, skipped?, note?}, also kept on the IR process node.",
             "oneOf": [
               {
                 "enum": [
                   "default",
                   "strict",
-                  "deterministic"
+                  "deterministic",
+                  "asan"
                 ],
                 "type": "string"
               },
@@ -48,7 +54,8 @@
                   "enum": [
                     "default",
                     "strict",
-                    "deterministic"
+                    "deterministic",
+                    "asan"
                   ],
                   "type": "string"
                 },
@@ -416,7 +423,64 @@
       "name": "write_memory"
     },
     {
-      "description": "Pin a memory range of the active target (#501): its bytes are kept, and every stop continue or step hands back re-reads it and lists what changed since the target's previous stop in stop_reason.changed (absent when nothing did). With type (a struct, union or typedef in the main executable's DWARF) and no len, len is sizeof(type) and changes are named per field ({pin, label, field, addr_hex, old, new}; non-scalar fields as old_hex/new_hex), nested members dotted (hdr.len); without type, per span of changed bytes ({pin, addr_hex, span: \"+0x8..+0xf\", old_hex, new_hex}). Hex shows at most 32 bytes (bytes gives the full length); at most 20 rows per stop (changed_truncated, changed_total). A pin that cannot be read at a stop stays a pin: the stop reports {pin, unreadable, error} once, and the next readable stop is compared with the last bytes read. An exec drops the target's pins (stop_reason.pins_dropped). Pins of a target that exited keep their last snapshot until the next pin_memory or unpin_memory. At most 32 pins and 65536 pinned bytes per session. Cost: one process_vm_readv per pin per reported stop; auto-resumed hits (log breakpoints, false conditions) read nothing. Returns {pin_id, target, addr, addr_hex, len, type, fields, label, pins, pinned_bytes}.",
+      "description": "AddressSanitizer targets only (#500): read ASan's shadow memory for [addr, addr+len) of a stopped target and say whether every byte is addressable, and if not, why. Shadow address (addr >> 3) + offset; the offset is read from __asan_shadow_memory_dynamic_address, else the x86-64 default 0x7fff8000. Returns addressable (from the shadow only: it does not mean the address is mapped), first_bad (\"0x...\", the first unaddressable byte), reason (its granule's shadow byte named: addressable (00), partial: first N of 8 bytes addressable (0N), heap redzone (fa, ASan marks both sides of a chunk with it), heap right redzone (fb), freed heap (fd), stack left/mid/right redzone (f1/f2/f3), stack after return (f5), stack use after scope (f8), global redzone (f9), global init order (f6), user poisoned (f7), container overflow (fc), array cookie (ac), intra-object redzone (bb), left/right alloca redzone (ca/cb), ASan internal (fe), unknown poison), region {start, end, class, capped?} (the run of granules with that same shadow byte around first_bad, else around addr; a partially addressable granule is a run of one), map (up to 3 lines of 8 shadow bytes, 64 application bytes each, the granule of interest in brackets), shadow_addr_hex, shadow_offset_hex and shadow_offset_source. Refused on a target without the ASan runtime, and for addresses outside ASan's application memory (the shadow and the shadow gap).",
+      "inputSchema": {
+        "properties": {
+          "addr": {
+            "description": "Address: integer, \"0x..\" hex, symbol, symbol+off, module!symbol, file:line, or a register expression ($rip, $rsp+0x20, *(u64)$rsp)",
+            "type": [
+              "integer",
+              "string"
+            ]
+          },
+          "len": {
+            "default": 8,
+            "description": "Bytes from addr to check",
+            "maximum": 65536,
+            "minimum": 1,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "addr"
+        ],
+        "type": "object"
+      },
+      "name": "asan_shadow"
+    },
+    {
+      "description": "AddressSanitizer targets only (#500): poison (or with unpoison: true, unpoison) [addr, addr+len) in ASan's shadow, as __asan_poison_memory_region / __asan_unpoison_memory_region would, so the target's next access to it stops continue with kind=sanitizer, type use-after-poison. addr must be 8-byte aligned (ASan poisons whole granules; an unaligned addr is refused with the aligned ranges to use instead). Whole granules become f7 (00 to unpoison); a last partial granule is poisoned only when none of its bytes past the range is addressable (else it is left, tail_note says why); unpoisoning widens a partially addressable or poisoned last granule to at least its first len % 8 bytes and leaves a fully addressable one (00) as it is. Unpoisoning over ASan's own markings (freed heap fd, heap redzones fa/fb, stack redzones f1/f2/f3, stack after return f5, use after scope f8, global redzone f9) returns a warning naming them: ASan no longer detects bad accesses there. The shadow write is a memory write like write_memory: recorded in the memory ledger (tool asan_poison, before and after bytes) and as an IR Patch node, refused at the exit stop. Returns ok, the shadow write's addr and len, addr_hex, len, unpoison, shadow_addr_hex, granules, shadow_before, shadow_after, tail_note and warning. Refused on a target without the ASan runtime and for addresses outside ASan's application memory.",
+      "inputSchema": {
+        "properties": {
+          "addr": {
+            "description": "Address: integer, \"0x..\" hex, symbol, symbol+off, module!symbol, file:line, or a register expression ($rip, $rsp+0x20, *(u64)$rsp)",
+            "type": [
+              "integer",
+              "string"
+            ]
+          },
+          "len": {
+            "description": "Bytes from addr",
+            "maximum": 1048576,
+            "minimum": 1,
+            "type": "integer"
+          },
+          "unpoison": {
+            "default": false,
+            "description": "Make the range addressable again instead",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "addr",
+          "len"
+        ],
+        "type": "object"
+      },
+      "name": "asan_poison"
+    },
+    {
+      "description": "Pin a memory range of the active target (#501): its bytes are kept, and every stop continue or step hands back re-reads it and lists what changed since the target's previous stop in stop_reason.changed (absent when nothing did). With type (a struct, union or typedef in the main executable's DWARF) and no len, len is sizeof(type) and changes are named per field ({pin, label, field, addr_hex, old, new}; non-scalar fields as old_hex/new_hex), nested members dotted (hdr.len); without type, per span of changed bytes ({pin, addr_hex, span: \"+0x8..+0xf\", old_hex, new_hex}). Hex shows at most 32 bytes (bytes gives the full length); at most 20 rows per stop (changed_truncated, changed_total). A pin that cannot be read at a stop stays a pin: the stop reports {pin, unreadable, error} once, and the next readable stop is compared with the last bytes read. When only some of its pages read (part unmapped), those pages are still compared and the row adds unreadable_ranges ([\"+0x1000..+0x1fff\"]), reported again when they change. An exec drops the target's pins (stop_reason.pins_dropped). Pins of a target that exited keep their last snapshot, marked ended, until the next pin_memory or unpin_memory; detach and reset drop the target's pins, so they never come back on a later target with the same pid. At most 32 pins and 65536 pinned bytes per session. Cost: one process_vm_readv per pin per reported stop; auto-resumed hits (log breakpoints, false conditions) read nothing. Returns {pin_id, target, addr, addr_hex, len, type, fields, label, pins, pinned_bytes}.",
       "inputSchema": {
         "properties": {
           "addr": {
@@ -427,7 +491,8 @@
             ]
           },
           "label": {
-            "description": "Shown on every row of this pin",
+            "description": "Shown on every row of this pin; at most 128 characters",
+            "maxLength": 128,
             "type": "string"
           },
           "len": {
@@ -467,7 +532,7 @@
       "name": "unpin_memory"
     },
     {
-      "description": "The session's pins (#501): [{pin_id, target, live, addr, addr_hex, len, type, fields, label, unreadable, error}], count, pinned_bytes, max_pins (32), max_pinned_bytes (65536).",
+      "description": "The session's pins (#501): [{pin_id, target, live, addr, addr_hex, len, type, fields, label, unreadable, error, ended}] (ended: how its target left, exited or signaled), count, pinned_bytes, max_pins (32), max_pinned_bytes (65536).",
       "inputSchema": {
         "properties": {},
         "type": "object"
@@ -475,7 +540,7 @@
       "name": "list_pins"
     },
     {
-      "description": "Compare pinned ranges now (#501), on demand, without moving their snapshots: since last_stop (default; what the next stop would report), since pin (the bytes when pinned), or against {target: \"pid:N\"}: the same addresses in another target of this session, e.g. a fork child after attach (the same addresses are valid after fork); rows then read old from that target and new from this one. Rows as in stop_reason.changed (per field with type, else per byte span), at most 200 (truncated, changed_total). pins: [{pin, live, changed, unreadable, unreadable_in_other, error}]. A pin of a target that exited compares its last snapshot.",
+      "description": "Compare pinned ranges now (#501), on demand, without moving their snapshots: since last_stop (default; what the next stop would report), since pin (the bytes when pinned), or against {target: \"pid:N\"}: the same addresses in another target of this session, e.g. a fork child after attach (the same addresses are valid after fork); rows then read old from that target and new from this one. Rows as in stop_reason.changed (per field with type, else per byte span), at most 200 (truncated, changed_total). pins: [{pin, live, changed, unreadable, unreadable_ranges, unreadable_in_other, error}]; pages in unreadable_ranges show no change. A pin of a target that exited compares its last snapshot.",
       "inputSchema": {
         "properties": {
           "against": {
@@ -507,6 +572,40 @@
         "type": "object"
       },
       "name": "memory_diff"
+    },
+    {
+      "description": "Which pages a run wrote (#502), from the kernel's soft-dirty bits. At a stop, arm: true clears the target's bits (writable regions over 256 MiB are skipped unless include_large; diff: true also copies writable memory, at most 32 MiB, to byte-diff against later). At a later stop, {} lists the writable pages written since: regions [{region, path, perms, start_hex, end_hex, pages, ranges: [{start_hex, end_hex, pages, label, class, sections, symbols, also_petard}]}] with coalesced ranges (at most 50; ranges_total, truncated), the addr_info label of each range and, in a module image, the data symbols it holds; total_pages, since_epoch, method (pagemap_scan on Linux 6.7+, else pagemap). Pages only Petard wrote (write_memory, breakpoints in writable memory) are left out and counted in petard_only_pages; a page the program wrote as well, other bytes or over Petard's own, has also_petard; a page whose other writer cannot be told is kept as also_petard and counted in petard_unknown_pages. With an arm-time copy, diff lists changed byte spans [{addr_hex, span, old_hex, new_hex, bytes}] (at most 100, only when at most 256 pages were written). Mappings created or grown since the arm (new mmaps, thread stacks, brk growth), which the kernel marks soft-dirty whole, never count missing pages; their present pages count as written only when the arm-time copy shows a change, else they are listed apart in new_or_grown_since_arm [{region, start_hex, end_hex, change: new|grown|flagged, present_pages, ranges}] with new_or_grown_pages. Without diff, a later adjacent mmap that merges into an old mapping demotes that mapping's written pages to grown; arm with diff: true to keep them as written. A region backed by huge pages says so (thp_kib or page_kib, granularity_note). rearm: true arms again after the report. method: auto (default), pagemap or pagemap_scan; the pagemap fallback scans at most 16 GiB of one region even with include_large. An exec, exit, detach or reset drops the arm and its copy, and the next call says which. Without soft-dirty support (kernel without CONFIG_MEM_SOFT_DIRTY) the result is {supported: false, status: unsupported, reason}.",
+      "inputSchema": {
+        "properties": {
+          "arm": {
+            "description": "Clear the soft-dirty bits now (start a new interval)",
+            "type": "boolean"
+          },
+          "diff": {
+            "description": "With arm: copy writable memory to diff against; with a report: false skips the diff",
+            "type": "boolean"
+          },
+          "include_large": {
+            "description": "With arm: also scan writable regions over 256 MiB",
+            "type": "boolean"
+          },
+          "method": {
+            "description": "How the bits are read (default auto: pagemap_scan when the kernel has it)",
+            "enum": [
+              "auto",
+              "pagemap",
+              "pagemap_scan"
+            ],
+            "type": "string"
+          },
+          "rearm": {
+            "description": "After the report, arm again",
+            "type": "boolean"
+          }
+        },
+        "type": "object"
+      },
+      "name": "dirty_pages"
     },
     {
       "description": "Get registers (x86_64) of the current thread and pc_location (symbol+off (file:line) of rip). set gp (default): regs holds the general-purpose values as integers (pass them back to set_regs); regs_hex has the same keys as lowercase \"0x...\" strings, for tag bits, alignment and pointer-compression cage bases. set fp: x87 (fcw/fsw/ftw/fop/fip/fdp, top, rounding, precision, raised/unmasked exceptions, st0-st7 as 80-bit hex plus an f64 approximation) and mxcsr (value, hex, rounding, flush_to_zero, denormals_are_zero, raised, unmasked, mask). set sse: mxcsr and xmm0-xmm15. set avx: mxcsr, ymm0-ymm15 and xstate (xstate_bv, xcr0, components, sizes); an error when the CPU has no AVX. set all: regs, regs_hex, x87, mxcsr, xmm, and ymm and xstate when AVX is there. Vector registers are {hex} plus, with view, lanes from lane 0 up. AVX-512 (k0-k7, zmm) is not read.",
@@ -1125,7 +1224,7 @@
       "name": "read_output"
     },
     {
-      "description": "Remove a software or hardware breakpoint by id.",
+      "description": "Remove a software or hardware breakpoint, a watchpoint or a syscall catchpoint (catch_syscall) by id.",
       "inputSchema": {
         "properties": {
           "id": {
@@ -1140,7 +1239,55 @@
       "name": "remove_breakpoint"
     },
     {
-      "description": "Report software vs hardware breakpoint capacity and current usage for the active target. hardware.slots lists each DR slot's breakpoint_id and, when used, threads (the breakpoint's thread scope, null for every thread) and armed_tids (the threads whose DR7 enables the slot, read back from the registers; a scoped slot stays free on every other thread). thread_scoped lists every breakpoint set with threads: {id, kind, threads, live_threads, orphaned (all its threads exited), traps_other_threads}.",
+      "description": "Stop (or log) when the target makes chosen system calls, at their entry, exit or both (default exit), whichever way they are made: libc wrappers, raw syscall instructions, static or Go binaries, int 0x80. Returns {id} in the breakpoint id space: remove_breakpoint removes it, hit_summary and hit_log show its logged hits, breakpoint_limits lists it under syscall_catches. A stop has stop_reason.kind \"syscall\", breakpoint_id the catchpoint (also_hit others), tid the calling thread (the current thread), and syscall {nr, name, abi, when, args (raw, 6), decoded?, ret?, ret_hex?, errno?, errno_name?, restart_of?, entry_seen?, note?}. decoded names the arguments of common calls (read/write/open/openat/close/stat/mmap/mprotect/munmap/ioctl/pipe/dup/socket/connect/bind/accept/send*/recv*/clone/execve/exit/kill/futex/poll/epoll/unlink/mkdir/rename/...): fds with fd_path (from /proc/<pid>/fd: \"pipe:[123]\", a file path, \"socket:[..]\"), path strings (up to 256 bytes, <name>_truncated past that), execve argv (16 elements), socket addresses {family, addr}, and flags by name (O_*, PROT_*, MAP_*, CLONE_*, signals); buffers a call reads or writes show only their address and length, never their bytes. At exit, ret is the signed result; a failed call has errno and errno_name (\"EPIPE\"; the kernel's ERESTARTSYS etc. for a call a signal interrupted, which the kernel restarts), a new fd its ret_fd_path, pipe/pipe2/socketpair their fds. Unknown calls show raw args only; i386 (int 0x80) calls are named but not decoded. condition sees the registers plus nr, arg0..arg5 and, at the exit stop, ret (raw 64-bit) and errno (0 unless the call failed); comparisons are unsigned, so test failures with errno == 32 rather than ret < 0. action \"log\" resumes past each hit without a stop and records a hit_log row, and hit_summary.syscalls counts hits per call digest (the call, its path, fd path or address, and its outcome). A hit that does not stop resumes the thread at once, without stopping the other threads. Cost: every thread the catchpoint covers (tid limits it to one) runs with syscall stops (PTRACE_SYSCALL) while it exists, two stops per system call; with no catchpoint, threads resume with PTRACE_CONT. vDSO calls (clock_gettime, gettimeofday, time, getcpu) never enter the kernel and are never caught. A step (single-step) over a syscall instruction does not report the call.",
+      "inputSchema": {
+        "properties": {
+          "action": {
+            "default": "stop",
+            "enum": [
+              "stop",
+              "log"
+            ],
+            "type": "string"
+          },
+          "condition": {
+            "description": "Stop or log only when it holds: registers, nr, arg0..arg5, ret, errno, symbols and the thread atoms, as in set_breakpoint. ret and errno need when exit or both (0 at an entry).",
+            "type": "string"
+          },
+          "names": {
+            "description": "x86_64 system call names: write, openat, connect, ...",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "numbers": {
+            "description": "x86_64 system call numbers (1 for write).",
+            "items": {
+              "type": "integer"
+            },
+            "type": "array"
+          },
+          "tid": {
+            "description": "Only this thread's calls; the other threads run without syscall stops.",
+            "type": "integer"
+          },
+          "when": {
+            "default": "exit",
+            "enum": [
+              "entry",
+              "exit",
+              "both"
+            ],
+            "type": "string"
+          }
+        },
+        "type": "object"
+      },
+      "name": "catch_syscall"
+    },
+    {
+      "description": "Report software vs hardware breakpoint capacity and current usage for the active target. hardware.slots lists each DR slot's breakpoint_id and, when used, threads (the breakpoint's thread scope, null for every thread) and armed_tids (the threads whose DR7 enables the slot, read back from the registers; a scoped slot stays free on every other thread). thread_scoped lists every breakpoint set with threads: {id, kind, threads, live_threads, orphaned (all its threads exited), traps_other_threads}. syscall_catches lists the catch_syscall catchpoints: {id, kind, syscalls, when, tid, condition, action, hit_count}.",
       "inputSchema": {
         "properties": {},
         "type": "object"
@@ -1469,6 +1616,33 @@
         "type": "object"
       },
       "name": "thread_census"
+    },
+    {
+      "description": "Audit the syscalls the container's seccomp profile (seccomp/ptrace.json, embedded at build time) denies the active target (#492). enabled: true resumes every thread with PTRACE_SYSCALL: at each syscall-entry stop the call is named in the ABI it was made in (x86_64, i386 via int 0x80 or sysenter, x32) and checked against the profile, and the thread resumes at once (no stop, no agent round). A call the profile denies is recorded, with its name, nr, abi, args, tid, pc and pc_location, only once its exit stop shows the kernel refused it so: it returned the profile's errno (EPERM) or ENOSYS (runc's stub for newer calls; clone3). One the profile denies but the kernel ran is counted in unconfirmed; one with no name in its ABI that failed with EPERM or ENOSYS in unresolved; neither is a denial. A single step over a syscall, sysenter or int 0x80 instruction (step, step_over, step_out, run_to) is audited from the call and rax after it. Allowed calls cost two stops each: slower for syscall-heavy targets. Fork children are not audited. Each stop reports sandbox_denied_since_last_stop when calls were denied. enabled: false stops auditing and keeps the records; absent reads the state. The records are evidence only: nothing in MCP clears or writes them, and they reach the IR as the Trace node sandbox_denials:pid<pid>:<enabled_at_ms> with Petard's provenance (record_trace refuses that key prefix), linked from the process, so revisions freeze them and restore_snapshot keeps them. Returns {pid, enabled, total, intervals: [{on_ms, off_ms}], source: container, profile, profile_hash (sha256 of the parsed profile, canonical JSON; the kernel's loaded filter cannot be read back to compare), seccomp_filters (the filters on the control process, inherited by the target; 0 or null: no container profile), note}. Only the container profile is checked; a per-target policy (#483) is not.",
+      "inputSchema": {
+        "properties": {
+          "enabled": {
+            "description": "true: audit from now on; false: stop auditing (the records stay). Absent: read the state",
+            "type": "boolean"
+          }
+        },
+        "type": "object"
+      },
+      "name": "sandbox_audit"
+    },
+    {
+      "description": "The syscalls the container's seccomp profile denied the active target while the sandbox audit was on (#492; sandbox_audit, launch {audit_sandbox}). Read-only. Returns {pid, enabled, enabled_at_ms, total, by_syscall: [{name, count, confirmed, errno, errno_name, first_at_ms, first_pc_location, last_args}] most denied first (at most 256 names; denials of other names are counted in other, and those names in by_syscall_dropped), records: [{at_ms, name, nr, abi, args, tid, pc, pc_location, errno, errno_name, profile_errno}] (the latest 1024; records_dropped counts older ones), unconfirmed, last_unconfirmed, unresolved, last_unresolved {abi, nr, errno, tid}, intervals: [{on_ms, off_ms}], source: container, profile_hash}. since_ms keeps only the records at or after that time (ms since the Unix epoch) and adds since {total, by_syscall}. With the audit never on: total 0 and a note.",
+      "inputSchema": {
+        "properties": {
+          "since_ms": {
+            "description": "Only records at or after this time, in ms since the Unix epoch",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "type": "object"
+      },
+      "name": "sandbox_denials"
     },
     {
       "description": "glibc ptmalloc's view of one heap address in the stopped target (#497). Read-only: reads the target's memory, runs nothing in it. Walks the heap holding addr chunk by chunk from its first chunk and returns chunk, user, size, flags (PREV_INUSE, IS_MMAPPED, NON_MAIN_ARENA), offset_in_user, prev_chunk, next_chunk {chunk, size, flags}, prev_size (when PREV_INUSE is clear) and state: in_use, freed (with bin: tcache[0x50] / fastbin[0x30] / unsorted / smallbin[0x90] / largebin[N], position in the list, thread for a tcache, arena, fd decoded from safe-linking plus fd_stored, bk for doubly linked bins), top, mmapped (a chunk mmapped on its own, found by its own header, memalign's prev_size honoured), heap_metadata (a non-main heap's heap_info or malloc_state) or not_heap. A bad header on the way (size below 0x20, not 16-aligned, past the heap end, IS_MMAPPED inside a heap) ends the walk as state corrupt with corrupt_at, size_field, why and previous_chunk (the likely overflow source); nothing past it is read. A chunk on a list with a cycle (a double free) notes it. Also glibc (version), main_arena and main_arena_from (symbol with libc debug symbols, else scan: the one malloc_state in libc's data whose top runs to the end of [heap], whose next list closes and whose bins are consistent; two such are refused as ambiguous with main_arena_candidates). Cost: O(position of addr in its heap), about 0.5 s per million chunks before it in a debug build, holding the debugger; memory use is bounded (1 MiB page cache). Supports glibc 2.34..2.41 on x86_64 (the version is read from the mapped libc) and refuses others, a target with no libc.so.6 (static or musl) and a target with no [heap] yet, with the reason.",

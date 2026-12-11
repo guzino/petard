@@ -46,9 +46,11 @@ const IGNORED_DIRS: [&str; 9] = [
 const IGNORED_EXTS: [&str; 6] = ["o", "so", "a", "obj", "pyc", "d"];
 const MAX_EXPORT_FILES: usize = 200;
 const MAX_EXPORT_BYTES: u64 = 25 * 1024 * 1024;
-const EVIDENCE_TOOLS: [&str; 16] = [
+const EVIDENCE_TOOLS: [&str; 21] = [
     "write_memory",
     "write_stdin",
+    "asan_poison",
+    "asan_shadow",
     "search_memory",
     "who_points_to",
     "telescope",
@@ -57,12 +59,16 @@ const EVIDENCE_TOOLS: [&str; 16] = [
     "send_signal",
     "read_memory",
     "set_breakpoint",
+    "catch_syscall",
     "evaluate",
     "step",
     "run_binary",
     "exec_build",
     "record_test",
     "record_trace",
+    // The syscalls the container's seccomp profile denied the target (#492).
+    "sandbox_audit",
+    "sandbox_denials",
 ];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]

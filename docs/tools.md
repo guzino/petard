@@ -102,7 +102,7 @@ The result reports the effective state, read from `/proc/<pid>/personality` at t
 |---|---|---|
 | `strict` | `GLIBC_TUNABLES=glibc.malloc.perturb=165:glibc.malloc.tcache_count=0:glibc.malloc.check=3`; `LD_PRELOAD` gets `libc_malloc_debug.so.0` when the image has it (glibc 2.34 moved `check` there); `MALLOC_PERTURB_=165` (older glibc) | Uninitialized heap reads (allocated memory is filled with `0x5a`) and stale reads after `free`, which see `0xa5` bytes instead of plausible old data. With the tcache off, a freed chunk is not handed straight back, so it keeps the fill. Heap corruption that glibc's checks detect aborts at the bad call. |
 | `deterministic` | `LC_ALL=C`, `TZ=UTC`; ASLR stays off | Bugs that depend on addresses, locale or time zone: every run sees the same load bases and the same formatting. It is refused with `aslr: true`, which would contradict it. When the persona cannot be changed (a sandbox that refuses `personality`), the launch fails with an error naming the reason and the target is killed: a run with ASLR on would not be deterministic. CPU pinning is C-CON-13 and is not part of this profile. |
-| `asan` | not available yet | Comes with #499 (ASan reports at the bad access). |
+| `asan` | `ASAN_OPTIONS=detect_leaks=0:abort_on_error=1:halt_on_error=1`, `LSAN_OPTIONS=detect_leaks=0` (each key only when the caller's value does not set it) | Memory errors in an AddressSanitizer build, stopped at the bad access with a structured report (#499; see Sanitizers below). These are the options `launch` already sets for a detected ASan build; naming the profile states the intent, records them under `profile.env_applied`, and applies them with `sanitizer: "off"` too. It is refused for a binary without ASan, where these options would do nothing: the error names the detection rule. |
 
 The profile's variables are merged with what the target would get anyway, by one rule: a variable's value from `env`, or else inherited from Petard's environment, wins on every conflict, and an empty value counts as set:
 - `GLIBC_TUNABLES` keeps every tunable already there and adds only the profile's other tunables, placed before them. An empty `GLIBC_TUNABLES` gets nothing added.
@@ -126,7 +126,26 @@ With `sanitizer: "auto"` (the default) `launch` looks for AddressSanitizer befor
 
 The result's `sanitizer` is `{tool: "asan", detected_by, asan_options_added, armed, report_function, report_function_addr_hex, report_functions}` (`armed: false` with a `note` when no report function was found). `sanitizer: "off"` sets none of these options and plants nothing; the `detect_leaks=0` default above still applies.
 
-With `memory_profile: "strict"`, a detected ASan binary does not get strict's glibc malloc settings (the `glibc.malloc.*` tunables, the `libc_malloc_debug.so.0` preload and `MALLOC_PERTURB_`): ASan's allocator replaces glibc's malloc, and ASan refuses to start with that library preloaded ahead of libasan. `profile.skipped` lists them, with a `note`. With `sanitizer: "off"` strict applies them as for any binary, and ASan's refusal shows as the process's exit.
+With `memory_profile: "strict"`, a detected ASan binary does not get strict's glibc malloc settings (the `glibc.malloc.*` tunables, the `libc_malloc_debug.so.0` preload and `MALLOC_PERTURB_`): ASan's allocator replaces glibc's malloc, and ASan refuses to start with that library preloaded ahead of libasan. `profile.skipped` lists them, with a `note`. With `sanitizer: "off"` strict applies them as for any binary, and ASan's refusal shows as the process's exit, unless `asan` is also named (`["strict", "asan"]`), which leaves them out the same way.
+
+#### asan_shadow / asan_poison (#500)
+
+ASan's shadow memory answers "is this pointer still valid, and if not, why" at any stop. Both tools take `addr` in any address form. On x86-64 Linux the shadow byte of `addr` is at `(addr >> 3) + offset`, and each shadow byte describes an 8-byte granule. The offset is read from the target's `__asan_shadow_memory_dynamic_address`; when that is missing or not set yet, the default `0x7fff8000` is used. `shadow_offset_source` says which one applied. Both tools are refused on a target that has no ASan runtime (no `__asan_init` in a loaded module), and for addresses outside ASan's application memory (the shadow itself and the shadow gap).
+
+`asan_shadow {addr, len = 8}` (up to 64 KiB) returns:
+- `addressable`: whether every byte in the range is addressable according to the shadow. This describes the shadow only and does not mean the address is mapped;
+- `first_bad`: the first byte that is not;
+- `reason`: that byte's shadow byte, named, such as `freed heap (fd)`, `heap redzone (fa)` (ASan marks both sides of a heap chunk with `fa`), `partial: first 5 of 8 bytes addressable (05)` or `user poisoned (f7)`, with the full ASan legend;
+- `region {start, end, class}`: the run of granules around it that have the same shadow byte, looked for up to 4 KiB each side (`capped: true` when the run reaches that limit);
+- `map`: up to 3 lines of 8 shadow bytes (64 application bytes per line), with the granule of interest in brackets.
+
+`asan_poison {addr, len, unpoison = false}` writes the shadow the same way ASan's `__asan_poison_memory_region` / `__asan_unpoison_memory_region` would. The next access by the target then stops `continue` with `kind: "sanitizer"`, `type: "use-after-poison"`.
+- `addr` must be 8-byte aligned. An unaligned `addr` is refused, and the error names the two aligned ranges to use instead.
+- Whole granules become `f7` when poisoning and `00` when unpoisoning.
+- A last partial granule (`len % 8` bytes) is poisoned only when none of its later bytes is addressable now. Otherwise it is left as it is, because shadow cannot mark the start of a granule bad while its end stays good; `tail_note` says so. When its bytes are already unaddressable (poisoned, or an ASan redzone), `tail_note` says that instead. Unpoisoning makes at least its first `len % 8` bytes addressable, and leaves a fully addressable granule (`00`) unchanged, as `__asan_unpoison_memory_region` does.
+- Unpoisoning over ASan's own markings (freed heap `fd`, heap redzones `fa` / `fb`, stack redzones `f1`-`f3`, `f5`, `f8`, global redzone `f9`) returns a `warning` that names them: ASan no longer detects bad accesses there. Poisoning over them returns a `warning` too: they become user poison (`f7`), so a bad access there is still detected but reported as use-after-poison instead of its own kind.
+- The shadow write is a memory write and is gated and recorded like `write_memory`. It is refused at the exit stop, recorded in the memory ledger as tool `asan_poison` with its before and after bytes, recorded as an IR `Patch` node named `asan_poison@0x...`, and counted as review evidence.
+- The result has the application `addr` / `addr_hex` and `len` asked for, the shadow write's address as `shadow_addr` / `shadow_addr_hex`, plus `granules`, `shadow_before`, `shadow_after`, `tail_note` and `warning`.
 
 When ASan finds a bad access, `continue` stops in the report function before the report prints, with the process alive (`read_memory` on the freed or overflowed address works), as `kind = "sanitizer"`:
 
@@ -306,11 +325,39 @@ All three take `timeout_ms` (as `continue`, default 30000) and `signal`, and ret
 { "addr": "set_state", "action": "log", "capture": ["rdi", "*(u64)(rdi+8)", "*(u32)(rsi+16)"] }
 ```
 
+## catch_syscall
+
+Stops (or logs) when the target makes chosen system calls, however it makes them: through a libc wrapper, a raw `syscall` instruction, a static or stripped binary, Go's own stubs, or `int 0x80` (#480). A breakpoint on a libc wrapper misses all but the first.
+
+```json
+{ "names": ["write"], "numbers": [], "when": "exit", "tid": null, "condition": "arg0 == 7 && errno == 32", "action": "stop" }
+```
+
+- `names` (x86_64 names, as in `asm/unistd_64.h`) and/or `numbers`: at least one call. An `int 0x80` call matches by name.
+- `when`: `"entry"`, `"exit"` (default) or `"both"`.
+- `tid`: only that thread's calls. The other threads run without syscall stops.
+- `condition`: the `set_breakpoint` grammar on the calling thread, with the call's variables `nr`, `arg0`..`arg5`, and at the exit stop `ret` (the raw 64-bit result) and `errno` (the error number of a failed call, else 0). Comparisons are unsigned: test a failure with `errno == 32` or `errno != 0`, not `ret < 0`. `ret` and `errno` are refused with `when: "entry"` and read 0 at the entry stop of a `"both"` catchpoint.
+- `action: "log"`: each hit records a `hit_log` row (with a `syscall` digest) and the thread resumes without a stop. `hit_summary.syscalls` counts the hits per digest: the call, its main operand (a path, an fd's path, a socket address) and at the exit its outcome, e.g. `openat "/etc/hosts" -> ENOENT` or `-> ok`. The run's `continue` counts them in `logged`.
+
+The result is `{id, kind: "syscall", syscalls: [{nr, name}], when, tid, condition, action, hit_count, note}`. The id is in the breakpoint id space: `remove_breakpoint` removes it (and drops a stop of it another thread holds), `hit_summary {breakpoint_id}` and `hit_log {breakpoint_id}` filter on it, and `breakpoint_limits.syscall_catches` lists the catchpoints. They survive an exec of the target.
+
+A stop is `stop_reason.kind: "syscall"`, with `breakpoint_id` (the lowest matching catchpoint, the others in `also_hit`), `tid` (the calling thread, now the current thread) and `syscall`:
+
+- `nr`, `name`, `abi` (`x86_64` or `i386`), `when` (`entry` or `exit`), `args` (the six raw arguments).
+- `decoded` for common calls (file, memory, socket, process and wait calls; an unknown call has `args` only, an i386 one is not decoded): fds with `<arg>_path` from `/proc/<pid>/fd` (`"pipe:[123]"`, a file path, `"socket:[..]"`), `AT_FDCWD`, path strings (up to 256 bytes, `<arg>_truncated` past that), `execve` `argv` (16 elements), socket addresses `{family, addr}` (`"127.0.0.1:80"`, `"[::1]:80"`, a Unix path, `"@name"` for an abstract one), and flags by name (`O_*`, `PROT_*`, `MAP_*`, `CLONE_*`, `SOCK_*`, futex ops, signals). A buffer the call reads or writes (`read`, `write`, `send*`, `recv*`, `getrandom`) shows only its address and length, never its bytes, so stop results and op events carry no payload. Strings are read at the entry stop, also for a catchpoint that only takes the exit: an `execve` exit reports the `argv` read before the old image was replaced.
+- At the exit: `ret` (signed) and `ret_hex`; a failed call has `errno` and `errno_name` (`"EPIPE"`). A call a signal interrupted shows the kernel's restart codes (`ERESTARTSYS`, `ERESTARTNOINTR`, `ERESTARTNOHAND`, `ERESTART_RESTARTBLOCK`) with a `note`: the program never sees them, the kernel runs the call again after the signal. A successful call that returns an fd adds `decoded.ret_fd_path`; `pipe`, `pipe2` and `socketpair` add `decoded.fds` and `fds_paths`; `mmap` adds `decoded.ret_hex`.
+- `restart_of: {nr, name}` on a `restart_syscall` entry: the call it continues (a `nanosleep` interrupted with `ERESTART_RESTARTBLOCK`). A catchpoint on that call matches its `restart_syscall` too.
+- `entry_seen: false` (with a `note`) on an exit whose entry stop was not seen: the thread was already inside the call when syscall stops began (a catchpoint set while it was blocked), or ran without them since. `nr` is then `orig_rax` and `args` the argument registers at the exit.
+
+Entry and exit stops are told apart with `PTRACE_GET_SYSCALL_INFO` (Linux 5.3+), so no parity is tracked. Each thread keeps the call its entry stop saw until its exit stop, across signal stops, Petard's own SIGSTOPs, a `vfork` waiting for its child, and `execve` (whose exit stop is the new image's first stop, `ret` 0, and is paired with the entry the old image made, by whichever thread exec'd). A thread that exits inside a call (`exit`, `exit_group`, killed by another thread's) has no exit stop. A `step` (single-step) over a syscall instruction reports no syscall stop.
+
+Cost: while a catchpoint exists, every thread it covers is resumed with `PTRACE_SYSCALL` and stops twice per system call, on any call; a stop no catchpoint takes, or whose condition is false, resumes that thread at once, without stopping the others. Without catchpoints, threads resume with `PTRACE_CONT` and pay nothing. Measured in the sandbox container on a loop of 100,000 `getppid` calls: about 15 ms without a catchpoint and about 9.6 s with one on a call the loop never makes (two syscall stops per call, roughly 95 µs per call), so expect a syscall-heavy target to run hundreds of times slower while a catchpoint covers it; scope it with `tid` and remove it when done. vDSO calls (`clock_gettime`, `gettimeofday`, `time`, `getcpu`) never enter the kernel and are never caught.
+
 ## hit_summary / hit_log
 
 Both read the hits of `action: "log"` breakpoints and watchpoints for the current launch/attach. Each launch or attach, and each exec of the target, starts a fresh log; the run before stays readable with `previous: true`.
 
-`hit_summary` groups the hits by breakpoint, source line and thread, with watched-value changes (`recent: true` adds the last 10 rows). Its counts cover every hit of the run.
+`hit_summary` groups the hits by breakpoint, source line and thread, with watched-value changes and, for logging syscall catchpoints, `syscalls: [{breakpoint_id, call, hits}]` per call digest (at most 1000 digests a run, the rest under `(other)`) (`recent: true` adds the last 10 rows). Its counts cover every hit of the run.
 
 `hit_log` lists the hits one row each, in sequence order across threads:
 
@@ -318,7 +365,7 @@ Both read the hits of `action: "log"` breakpoints and watchpoints for the curren
 { "since_n": 0, "limit": 50, "tid": 4242, "breakpoint_id": 2, "previous": false, "record": false }
 ```
 
-All arguments are optional. Each row is `{n, t_ns, dt_us_since_prev, tid, at, breakpoint_id}`, plus `captures` when the breakpoint has them, `old_hex`/`new_hex` for watchpoints, and `held: true` for a held stop.
+All arguments are optional. Each row is `{n, t_ns, dt_us_since_prev, tid, at, breakpoint_id}`, plus `captures` when the breakpoint has them, `old_hex`/`new_hex` for watchpoints, `syscall` (the call's digest) for a syscall catchpoint, and `held: true` for a held stop.
 
 - `n` is the run's sequence number. `t_ns` is `CLOCK_MONOTONIC` when the tracer's `waitpid` returned the stop. `dt_us_since_prev` is the gap to the previous row that matches the same filters, in microseconds; it is `null` for the first.
 - `held: true` marks a hit that another thread took before the tracer stopped it, collected while the threads were being stopped after the previous hit and reported on the next `continue`. Its `t_ns` is when it was collected, after the row before it, so `t_ns` still rises; the hit itself happened at or before that time, possibly before the previous row's hit.
@@ -391,7 +438,7 @@ The popped code does not run: its stores, `free`s, unlocks, destructors and clea
 
 ## pin_memory / unpin_memory / list_pins / memory_diff
 
-"What changed between these two stops" without re-reading and diffing hex by hand (#501). `pin_memory {addr, len?, type?, label?}` pins a range of the active target and keeps its bytes; `addr` takes the address forms above. With `type` (a struct, union or typedef in the main executable's DWARF) and no `len`, `len` is `sizeof(type)` and changes are named per field. It returns `{pin_id, target, addr, addr_hex, len, type?, fields?, label?, pins, pinned_bytes}`.
+"What changed between these two stops" without re-reading and diffing hex by hand (#501). `pin_memory {addr, len?, type?, label?}` pins a range of the active target and keeps its bytes; `addr` takes the address forms above. With `type` (a struct, union or typedef in the main executable's DWARF) and no `len`, `len` is `sizeof(type)` and changes are named per field. It returns `{pin_id, target, addr, addr_hex, len, type?, fields?, label?, pins, pinned_bytes}`. A `label` is at most 128 characters, since it is copied into every changed row; a longer one is refused (#837). Types come from the main executable's DWARF only: a type that only a shared library defines cannot name a pin's fields yet (pin it by `len`).
 
 Every stop that `continue` or `step` hands back re-reads each pin of that target (one `process_vm_readv` per pin) and lists what differs from the target's previous stop in `stop_reason.changed`; a stop where nothing changed has no `changed`:
 
@@ -407,14 +454,74 @@ Every stop that `continue` or `step` hands back re-reads each pin of that target
 - Typed pins report one row per changed leaf member (nested members dotted, `hdr.len`; bitfields by their bits): scalars as `old`/`new` values, arrays and other aggregates as `old_hex`/`new_hex`. Changed bytes no member covers (padding) and untyped pins report spans of changed bytes, `+0xstart..+0xend` inclusive, nearby changes merged.
 - Hex shows at most 32 bytes (`bytes` gives the full length). At most 20 rows per stop: `changed_truncated` and `changed_total` say when there were more.
 - A pin that cannot be read at a stop (its mapping is gone) stays a pin: that stop reports `{pin, addr_hex, unreadable: true, error}` once, and the next stop that reads it compares with the last bytes read.
+- When only part of a pin reads (half of it unmapped), it is read page by page (#837): the pages that read are compared as usual, and the stop adds `unreadable_ranges: ["+0x1000..+0x1fff"]` (pin offsets, inclusive like `span`) to the `unreadable` row. That row comes again only when the set of unreadable pages changes. Pages that do not read keep their last bytes and show no change.
 - `maps_changed` lists the mappings added and removed since the target's previous reported stop (a `dlopen`, a large `mmap`, a grown heap), at most 5 regions each. It is there with or without pins.
-- An exec drops the target's pins (the old image's addresses name nothing in the new one): the next stop lists them in `pins_dropped [{pin, label?, addr_hex, len, reason: "exec"}]`. A relaunch is a new target with no pins. Pins of a target that exited keep their last snapshot (`list_pins` shows `live: false`) until the next `pin_memory` or `unpin_memory`.
+- An exec drops the target's pins (the old image's addresses name nothing in the new one): the next stop lists them in `pins_dropped [{pin, label?, addr_hex, len, reason: "exec"}]`. A relaunch is a new target with no pins. Pins of a target that exited keep their last snapshot (`list_pins` shows `live: false` and `ended`: `"exited"`, `"signaled"`, `"gone"` or `"dead"`, below) until the next `pin_memory` or `unpin_memory`. `detach` and `reset` drop the target's pins. Either way a pin never binds to a later target that reuses the pid, so attaching the same pid again starts with no pins (#837).
 - Caps: 32 pins and 65536 pinned bytes per session; `pin_memory` beyond them is refused.
 - Cost: auto-resumed hits (log breakpoints, false conditions) are never annotated and read nothing; a reported stop reads each pin once.
 
-`unpin_memory {pin_id}` removes one pin, `{pin_id: "all"}` every pin. `list_pins` lists them with `live`, `unreadable` and the caps.
+`unpin_memory {pin_id}` removes one pin, `{pin_id: "all"}` every pin. `list_pins` lists them with `live`, `unreadable`, `ended` and the caps. `ended` is set only on a pin kept after its target ended, and says how: `"exited"` (it exited), `"signaled"` (a signal killed it), `"gone"` (a call found the process gone, ESRCH, with no exit status seen) or `"dead"` (a sweep of the held targets found it no longer alive). `pin_memory` refuses a `label` that is not a string.
 
-`memory_diff {pin_id?, since?, against?}` compares now, on demand, without moving the snapshots: `since: "last_stop"` (default, what the next stop would report), `since: "pin"` (the bytes at pin time), or `against: {target: "pid:N"}`, the same addresses in another target of this session. After a `fork` the addresses are the same in parent and child: attach the child (its pid is in the stop's fork `events`), `select_target` the parent and `memory_diff {against: {target: "pid:<child>"}}`; rows then read `old` from the child and `new` from the parent. Rows are as in `changed`, at most 200 (`truncated`, `changed_total`), with `pins [{pin, live, changed, unreadable?, unreadable_in_other?, error?}]`.
+`memory_diff {pin_id?, since?, against?}` compares now, on demand, without moving the snapshots: `since: "last_stop"` (default, what the next stop would report), `since: "pin"` (the bytes at pin time), or `against: {target: "pid:N"}`, the same addresses in another target of this session. After a `fork` the addresses are the same in parent and child: attach the child (its pid is in the stop's fork `events`), `select_target` the parent and `memory_diff {against: {target: "pid:<child>"}}`; rows then read `old` from the child and `new` from the parent. Rows are as in `changed`, at most 200 (`truncated`, `changed_total`), with `pins [{pin, live, changed, unreadable?, unreadable_ranges?, unreadable_in_other?, error?}]`; pages in `unreadable_ranges` show no change.
+
+## dirty_pages
+
+Which pages a run wrote (#502), for "what did this call touch" questions: you do not need to know in advance where to look, as you do with pins. It uses the kernel's soft-dirty bits.
+
+**Arm and report.**
+
+- `dirty_pages {arm: true}` at a stop writes `4` to `/proc/<pid>/clear_refs`. This clears the soft-dirty bit of every page of the target.
+- `dirty_pages {}` at a later stop lists the writable pages written since, per mapping.
+
+**How the bits are read.**
+
+- On Linux 6.7+, one `PAGEMAP_SCAN` ioctl returns the ranges (`method: "pagemap_scan"`).
+- Otherwise, 8-byte `/proc/<pid>/pagemap` entries are read 4096 at a time through one fixed buffer, and bit 55 is tested (`method: "pagemap"`).
+- `method` picks one: `auto` (the default), `pagemap` or `pagemap_scan`. The report names the one it used.
+- Support is probed once, on a page of petard-control itself. On a kernel without `CONFIG_MEM_SOFT_DIRTY`, the result is `{supported: false, status: "unsupported", reason}` instead of an empty list.
+
+**Which regions are scanned.** Only writable regions. Regions over 256 MiB (ASan shadow, huge `MAP_NORESERVE` arenas) are listed in `skipped` unless you arm with `include_large: true`. Even then, the pagemap fallback scans at most the first 16 GiB of a region and lists the rest in `skipped` with `scanned_bytes`: it reads 8 bytes per page, so a TiB-scale reservation would hold the debugger for minutes (19 s for 1 TiB measured). `PAGEMAP_SCAN` skips holes and has no such cap.
+
+**Mappings created or grown since the arm.** The kernel marks a mapping created or grown after the clear soft-dirty as a whole (`sd` in the smaps `VmFlags`): a new `mmap`, a thread's stack, `brk` growth, or an older mapping a new one merged into. Pagemap then reports every page of it, untouched holes included. For such a mapping:
+
+- Pages that are neither present nor swapped are dropped: nothing was ever written there.
+- A present page that the arm-time copy (`diff: true`) holds counts as written only when its bytes changed; an unchanged one is counted in `unchanged_flagged_pages`.
+- Any other present page (a new mapping, the grown part, or no copy) is not counted as written. It is listed in `new_or_grown_since_arm: [{region, path, start_hex, end_hex, change, present_pages, ranges, label, class}]` (at most 50 mappings, 8 ranges each, `ranges_total` when cut), with `new_or_grown_pages` and `new_or_grown_note`. `change` is `new` (nothing was mapped there at arm), `grown` (it overlaps a mapping that was) or `flagged` (the same extent as at arm).
+- So without `diff: true`, a write into a mapping that grew or merged since the arm shows up only as a present page there, not in `regions`. That includes an old mapping a later adjacent `mmap` merged into: by default its written pages are demoted to `grown`. Arm with `diff: true` to keep them listed as written.
+
+**Huge pages.** Soft-dirty is tracked per huge page: one write to a page backed by a transparent huge page marks all 512 of its 4 KiB pages. A region row says so with `thp_kib` (smaps `AnonHugePages`) or `page_kib` (hugetlb `KernelPageSize`) and `granularity_note`.
+
+**The report:**
+
+| Field | Meaning |
+|---|---|
+| `regions` | `[{region, path, perms, start_hex, end_hex, pages, ranges}]`, one per mapping with written pages |
+| `ranges` | Coalesced page ranges `{start_hex, end_hex, pages, label, class, sections, symbols, also_petard}`. `label` and `class` come from `addr_info` for the range start. `sections` lists every module section the range overlaps. `symbols` names the sized data symbols in the range (up to 8) when it is in a module image, such as a global in `.data` or `.bss`. |
+| `total_pages`, `ranges_total` | Every written page and range; at most 50 ranges are listed (`truncated`) |
+| `petard_only_pages` | Pages left out because only Petard wrote them |
+| `petard_unknown_pages`, `petard_unknown_note` | Pages Petard wrote whose other writer cannot be told; kept as `also_petard` (see below) |
+| `new_or_grown_since_arm`, `new_or_grown_pages`, `unchanged_flagged_pages` | Present pages of mappings created or grown since the arm, not counted as written (see above) |
+| `since_epoch`, `armed_ms_ago` | Which arm the report is relative to |
+| `diff`, `diff_truncated`, `diff_note`, `diff_uncopied_pages` | Byte diffs, when the arm took a copy |
+
+**Petard's own writes.** These also set soft-dirty: `write_memory`, `write_memory` by field, and int3 bytes in writable (JIT) memory. While a target is armed, petard-control keeps each page it writes, as it was before its first write there, together with which bytes it wrote and the values it last wrote there (up to 1024 pages).
+
+- A page where no other byte changed, and Petard's bytes still hold what Petard wrote, is left out and counted in `petard_only_pages`.
+- A page where another byte changed was written by the program too. It is listed with `also_petard: true`.
+- So is a page where the program wrote over Petard's own bytes afterwards (`x += 1` over Petard's value, or a new value).
+- Before each later write to a page it already wrote, petard-control reads the page again. A byte that no longer holds Petard's value, or (elsewhere) what was there before, means the program wrote the page in between. The page then stays `also_petard`, even when Petard's new write covers or restores that byte.
+- Petard's writes through a `vfork` child, which shares its parent's address space until it execs or exits, are recorded against the armed parent.
+- A forked child's writes to `MAP_SHARED` pages are not reported for the parent: soft-dirty bits live in each process's own page tables, so only the child's are set.
+- A program write of the very value already there is invisible: soft-dirty is already set by Petard's write, and no compare can see it. Such a page stays Petard-only.
+- Before its first write to a page, petard-control reads that page's soft-dirty bit. If it is already set, the program wrote the page since the arm: the page is never Petard's alone and is listed with `also_petard: true`, whatever Petard writes on it afterwards.
+- In a mapping the kernel flagged soft-dirty whole (`sd`), that bit is set on every page and proves nothing. There, the arm-time copy (`diff: true`) is the baseline. A page with no baseline to tell by (no copy, or unreadable now) is kept as `also_petard` and counted in `petard_unknown_pages`, rather than claimed for the program.
+- Petard's int3 bytes go through the same record and count against the 1024-page cap. They land on code pages, which are not writable mappings and never appear in a report, so they only use up the cap.
+
+**Byte diffs.** `arm: true, diff: true` copies the writable regions at arm time, at most 32 MiB; `diff_copy` says how much was copied and what was not. A later report then lists the changed byte spans of the written pages against that copy: `{addr_hex, span, old_hex, new_hex, bytes}`, the same rows `memory_diff` gives an untyped pin. At most 100 rows are listed, and only when at most 256 pages were written. Otherwise `diff_note` says why there is no diff. `diff: false` on a report skips the diff.
+
+**Re-arming.** `rearm: true` on a report arms again right after it, so consecutive calls cover consecutive intervals. Clearing the bits costs one extra write fault per page on the next write.
+
+**Exec, exit, detach and reset.** An arm belongs to the target pid. An exec drops it, since the old address space is gone, and the next report says to arm again. An exit, `detach` or `reset` drops the arm and its copy at once (a relaunch keeps nothing of it), and the next call says which: `target N exited`, `detached`, `was killed by reset` or `was killed by a signal`. A target held at its `exiting` stop (`stop_at_exit`) can still be reported.
 
 ## runtime_info
 
@@ -846,6 +953,20 @@ A thread stopped in user space (spinning, on a breakpoint) has `orig_rax` = -1, 
 - Limits. `owner_exited` means only that the owner tid is not among the target's current threads: a process-shared mutex held by another process, or a tid the kernel has reused for a new thread, is misread. A PI-mutex ABBA deadlock is not found as a cycle: after `FUTEX_LOCK_PI` returns `EDEADLK`, glibc parks the second waiter on a futex on its own stack, which names no owner. Cost: about 16 ms per thread (each thread's stack is unwound and its futex word read), so roughly 4 s for 260 threads.
 - `runtime: "go"` (a `runtime.main` symbol) comes with a `note`: Go's OS threads are idle Ms parked in `futex` or `epoll`, so the OS-thread census says nothing about goroutines (not implemented).
 
+## sandbox_audit / sandbox_denials
+
+`sandbox_audit {enabled?}` and `sandbox_denials {since_ms?}` (#492) record the syscalls the container's seccomp profile (`seccomp/ptrace.json`, embedded in petard-control at build time) denies the target, as review evidence: "the fix works" also means "nothing it needed was being silently refused".
+
+- `sandbox_audit {enabled: true}`, or `launch {audit_sandbox: true}` from the launch stop on, resumes every thread with `PTRACE_SYSCALL`. At each syscall-entry stop the call is named in the ABI it was made in and checked against the profile (the conditional `personality` and `clone` rules included), and the thread resumed at once: no stop, no agent round.
+  - ABIs: x86_64 (`syscall`), i386 (`int 0x80` or `sysenter`, from a 64-bit process too) and x32 (`syscall` with `__X32_SYSCALL_BIT`), each with the kernel's full table for it (Linux 6.1 UAPI headers; numbers from 424 on are shared). The profile names calls, without `arches`, and libseccomp resolves each name in each architecture of its `archMap`, so a name is allowed or denied alike in every ABI.
+  - Recorded only when sure. A call the profile denies is recorded at its exit stop, and only when the kernel refused it the way the profile does: it returned the profile's errno (`EPERM`), or `ENOSYS` (runc's stub for calls newer than the profile, and `clone3`'s rule, which glibc then retries as `clone`). A call the profile denies but the kernel ran is counted in `unconfirmed` (the loaded filter is not this profile), and a number with no name in its ABI that failed with `EPERM` or `ENOSYS` in `unresolved`, with the last one's `{abi, nr, errno, tid}`; neither is ever a denial.
+  - Single steps. A `step` over a `syscall`, `sysenter` or `int 0x80` instruction makes no syscall stops; the call is audited from the instruction and registers before the step and rax after it. `step_over`, `step_out` and `run_to` step through the same path.
+  - With syscall catchpoints (`catch_syscall`, #480). Either one resumes threads with `PTRACE_SYSCALL`, and every syscall stop goes to both: the audit first, so a catch stop at a denied call's exit already has the denial counted (`sandbox_denied_since_last_stop`). Entries and exits are paired as the catchpoints pair them, by `orig_rax`; a `step` from a catch stop at a call's entry is audited by its result. Allowed calls cost two stops each, so a syscall-heavy target runs slower while the audit is on. `enabled: false` stops auditing and keeps the records; no argument reads the state. The result has `pid`, `enabled`, `total`, `intervals: [{on_ms, off_ms}]` (when the audit was on, the latest 64), `source: "container"`, `profile_hash`, and `seccomp_filters`, the filters on the control process that the target inherits (`0` or `null`: Petard is not running under the container profile, and no call is refused, so none is recorded). `profile_hash` is the SHA-256 of the parsed profile re-serialised as canonical JSON (sorted keys, no whitespace), so line endings do not change it. It identifies the profile file; the filter the kernel loaded is compiled BPF and cannot be read back to compare.
+- Each stop has `sandbox_denied_since_last_stop: n` when calls were denied since the previous one.
+- `sandbox_denials` returns `total`, `by_syscall: [{name, count, confirmed, errno, errno_name, first_at_ms, first_pc_location, last_args}]` (most denied first; at most 256 names, denials of other names counted in `other` and those names in `by_syscall_dropped`), `records: [{at_ms, name, nr, abi, args, tid, pc, pc_location, errno, errno_name, profile_errno}]` (the latest 1024; `records_dropped` counts older ones), `unconfirmed`, `unresolved` and `intervals`. `since_ms` keeps the records at or after that time and adds `since {total, by_syscall}`.
+- Evidence only. Nothing in MCP clears or writes the records. They reach the IR as the `Trace` node `sandbox_denials:pid<pid>:<enabled_at_ms>`, with Petard's provenance (`system`, `sandbox_audit`), linked from the process by `evidenced_by`; `record_trace` refuses any key that, folded (lowercase; fullwidth forms, long s and Cyrillic or Greek lookalikes to ASCII; separators, zero-width and format characters dropped), contains both `sandbox` and `denial`, so the agent can neither forge nor rewrite them. The node stays small whatever the run: totals and the 32 most denied names; the records stay in `sandbox_denials`. The IR is per project, and a revision freezes the trace with the rest of its IR. `restore_snapshot` keeps the trace nodes and their edges, with the process nodes they link, as it keeps guard violations.
+- Limits: only the container profile is checked. A per-target policy with `on_deny: "trace"` (EXE-10) needs #483. Calls made before the audit is turned on (before the launch stop) are not seen. Fork children are not audited: the audit is per traced target.
+
 ## apply_constraint / record_test / record_trace / snapshot_sandbox
 
 Agent-authored constraints (`author = "agent"`) and evidence. `record_test` stamps the result with the current revision and tree hash, so Human Review can mark it stale on later revisions. It also stamps the binary the test ran against (see [Binary identity](#binary-identity-453)), and the result's `binary` repeats the stamp. Human constraints are added and retired over HTTP only, and `apply_constraint` refuses a key that names one: the agent cannot rewrite, re-author or reactivate a person's constraint.
@@ -875,7 +996,7 @@ Memory guards are **enforced** (#503). A person sets them over HTTP (`POST /api/
 - **`value_eq`**, **`value_in`**, **`invariant`** are checked at every stop handed back to the agent (`continue`, `step`), never on auto-resumed hits (log breakpoints, false conditions), so `continue` stays fast. `expr` is an `evaluate` expression (registers, symbols, `*(u32)addr` loads, comparisons, `&&`, `||`), evaluated against the stopped thread's registers and the target's memory now. `invariant` fails when `expr` is 0, e.g. `*(u32)0x4010 <= *(u32)0x4014` or `q_count <= q_cap`. `value_eq` reads the range (at most 8 bytes) as an unsigned little-endian integer and fails when it differs from `expr`'s value cut to the range's width; `value_in` takes `expr` as comma-separated values (`0, 1, 2`, at most 16) and fails when the range holds none of them. A failure is a row of `stop_reason.guard_violations: [{guard_id, key, rule, expr, author, addr_hex, len, observed_hex, observed?, expected?, value?}]` (`observed_hex`: at most 64 bytes of the range) and a `violates` IR edge from the guard to the process node, carrying the same values, the stop's `pc` and `at_unix_ms`. Every failing stop reports it again; there is no edge-triggering. A guard whose check cannot be evaluated (unreadable range, a name that does not resolve, `value_eq` over more than 8 bytes) is a `guard_errors: [{guard_id, key, rule, expr, error}]` row once, until it evaluates again. A person's value guards are checked first, at most 64 per stop. The agent's have their own 32, so the agent cannot crowd a person's guard out (#845). `guard_checks_skipped` counts the rest. Notices from an internal stop an operation does not hand back are carried onto the stop it reports: `run_to` from the current pc steps off it first, and its `guards_stale` and `guard_errors` are not lost.
 - **Exec and exit.** Guards are keyed by `pid:<n>`. An exec makes the target's guards stale (they name the old image's memory): value checks stop, while `no_agent_write` keeps refusing until a person retires it. An exit makes them stale for good, so a later process that reuses the pid is not bound by them. The next stop lists them once in `guards_stale: [{guard_id, key, rule, addr_hex, len, reason: "exec" | "exited", effect}]`, and `list_memory_guards` shows `stale`. Staleness belongs to the target the guard named when it went stale. Applying the key again, by a person over HTTP or by the agent with the same guard, makes it bind as named now: for the new pid after a relaunch, or for the new image after an exec (#845). A relaunch is a new pid, so guards do not follow it: set them again (re-targeting guards by symbol is a follow-up).
 - Guards do not stop the program from writing its own memory: its writes are evidence (`guard_violations`), the agent's writes are gated.
-- **`restore_snapshot`** keeps every memory guard, the agent's included, as it keeps a person's constraints. It also keeps the `violates` evidence and the process nodes it names, so the agent's rollback can neither drop a guard nor erase a violation (#845). The result counts them in `agent_guards_kept` and `guard_violations_kept`.
+- **`restore_snapshot`** keeps every memory guard, the agent's included, as it keeps a person's constraints. It also keeps the `violates` evidence and the process nodes it names, so the agent's rollback can neither drop a guard nor erase a violation (#845). The result counts them in `agent_guards_kept` and `guard_violations_kept`. The sandbox audit's evidence is kept the same way (`sandbox_denials_kept`, #492).
 - **Per target, not per project.** A guard binds its target pid whichever project is active. It keeps refusing after another project becomes active, which fails closed.
 
 ### Binary identity (#453)
