@@ -201,6 +201,8 @@ pub struct ElfInfo {
     line_table: std::sync::OnceLock<Arc<LineTable>>,
     /// The separate debug file's bytes and identity until its line table is read.
     pending_lines: Mutex<Option<(Vec<u8>, Option<DwarfFileId>)>>,
+    /// A worker thread was started to read that line table (#892).
+    lines_warming: AtomicBool,
     build_id: Option<Vec<u8>>,
     /// Where the DWARF behind `lines`, the static symbols and the types comes from (#433).
     debug_source: DebugSource,
@@ -299,24 +301,62 @@ impl ElfInfo {
         self.line_table.get_or_init(|| {
             let (data, id) = lock(&self.pending_lines).take().unwrap_or_default();
             let debug_path = self.debug_file.as_deref().unwrap_or_default();
-            let build = || match object::File::parse(&*data) {
-                Ok(file) => {
-                    let missing = format!("its debug file {debug_path} has no .debug_line section");
-                    LineTable::read(&self.path, &file, Some(debug_path), missing)
-                }
-                Err(e) => LineTable {
-                    dwarf_error: Some(DwarfProblem {
-                        missing: false,
-                        text: format!("debug file {debug_path}: parse ELF: {e}"),
-                    }),
-                    ..LineTable::default()
-                },
+            let build = || {
+                #[cfg(test)]
+                drop(lock(&LINE_TABLE_HOLD));
+                self.read_debug_lines(&data, debug_path)
             };
             match id {
                 Some(id) => DEBUG_LINE_TABLES.get_or_build(&id, build),
                 None => Arc::new(build()),
             }
         })
+    }
+
+    /// The line table when it is at hand without reading a separate debug file now
+    /// (#892): read already, the file's own (read at parse), or kept for this debug file
+    /// by [`DEBUG_LINE_TABLES`]. Otherwise `None`, and a worker thread reads it, so a stop
+    /// report does not wait for it: glibc's takes about 225 ms to inflate and parse.
+    fn line_table_now(self: &Arc<Self>) -> Option<&LineTable> {
+        if let Some(table) = self.line_table.get() {
+            return Some(table);
+        }
+        let kept = lock(&self.pending_lines)
+            .as_ref()
+            .and_then(|(_, id)| id.as_ref())
+            .is_some_and(|id| DEBUG_LINE_TABLES.contains(id));
+        if kept {
+            return Some(self.line_table());
+        }
+        if !self.lines_warming.swap(true, Ordering::Relaxed) {
+            let info = Arc::clone(self);
+            let spawned = std::thread::Builder::new()
+                .name("petard-lines".into())
+                .spawn(move || {
+                    info.line_table();
+                });
+            if spawned.is_err() {
+                self.lines_warming.store(false, Ordering::Relaxed);
+            }
+        }
+        None
+    }
+
+    /// The line table of the separate debug file whose bytes are `data`.
+    fn read_debug_lines(&self, data: &[u8], debug_path: &str) -> LineTable {
+        match object::File::parse(data) {
+            Ok(file) => {
+                let missing = format!("its debug file {debug_path} has no .debug_line section");
+                LineTable::read(&self.path, &file, Some(debug_path), missing)
+            }
+            Err(e) => LineTable {
+                dwarf_error: Some(DwarfProblem {
+                    missing: false,
+                    text: format!("debug file {debug_path}: parse ELF: {e}"),
+                }),
+                ..LineTable::default()
+            },
+        }
     }
 
     #[cfg(test)]
@@ -456,6 +496,7 @@ impl ElfInfo {
             sections,
             line_table,
             pending_lines,
+            lines_warming: AtomicBool::new(false),
             build_id,
             debug_source,
             debug_file,
@@ -495,16 +536,26 @@ impl ElfInfo {
         // A `.debug_info` section only counts once every unit's header and root DIE
         // parse: a debug file whose CRC matches can still hold corrupt DWARF. Kept per
         // file while the debug lookup would find the same files (#873).
-        let types_error = match self.has_types {
-            true => {
-                let current = lookup.is_none_or(DebugLookup::still_current);
-                readable_debug_info(&self.path, current).err()
-            }
-            false => None,
-        };
+        let readable = self.has_types.then(|| {
+            let current = lookup.is_none_or(DebugLookup::still_current);
+            readable_debug_info(&self.path, current)
+        });
+        let types_error = readable.as_ref().and_then(|r| r.result.clone().err());
+        let dwz_alt = readable.and_then(|r| r.dwz_alt);
         let note = match (&types_error, note) {
             (Some(e), None) => Some(format!("debug info present but unreadable: {e}")),
             (Some(e), Some(n)) => Some(format!("{n}; debug info present but unreadable: {e}")),
+            (None, n) => n,
+        };
+        // dwz (#873): what it moved to the shared file is not loaded, so say so.
+        let note = match (&dwz_alt, note) {
+            (Some(alt), n) => {
+                let dwz = format!(
+                    "dwz-compressed: types and names moved to the shared file {alt} \
+                     (.gnu_debugaltlink) are not loaded, so lookups can miss them"
+                );
+                Some(n.map_or(dwz.clone(), |n| format!("{n}; {dwz}")))
+            }
             (None, n) => n,
         };
         json!({
@@ -515,6 +566,7 @@ impl ElfInfo {
             "debug_file": self.debug_file,
             "has_lines": has_lines,
             "has_types": self.has_types && types_error.is_none(),
+            "dwz_alt": dwz_alt,
             "rejected": rejected,
             "note": note,
         })
@@ -560,11 +612,7 @@ impl ElfInfo {
 
     /// `(file, line)` for a link-time address from the DWARF line table.
     fn line_at(&self, addr: u64) -> Option<(&str, u32)> {
-        let row = line_row_at(&self.line_table().lines, addr)?;
-        Some((
-            self.line_table().files.get(row.file as usize)?.as_str(),
-            row.line,
-        ))
+        line_in(self.line_table(), addr)
     }
 
     /// Index of the symbol named `name`: demangled, mangled, or a C++ name without
@@ -1326,12 +1374,73 @@ fn dwarf_storage(file: &object::File<'_>) -> String {
     parts.join("; ")
 }
 
+/// `(file, line)` of a link-time address in `table`.
+fn line_in(table: &LineTable, addr: u64) -> Option<(&str, u32)> {
+    let row = line_row_at(&table.lines, addr)?;
+    Some((table.files.get(row.file as usize)?.as_str(), row.line))
+}
+
+/// Holds every separate debug file's line table read at its start while a test keeps
+/// it locked (#892).
+#[cfg(test)]
+pub static LINE_TABLE_HOLD: Mutex<()> = Mutex::new(());
+
 /// Files whose DWARF failed to load, by path and stamp, so a broken file is not
 /// decompressed again on every `frame_locals` or `type_layout` call.
-type FailedDwarf = HashMap<(String, Stamp), String>;
+type FailedDwarf = LruMap<(String, Stamp), String>;
 static DWARF_FAILURES: std::sync::LazyLock<std::sync::Mutex<FailedDwarf>> =
-    std::sync::LazyLock::new(Default::default);
+    std::sync::LazyLock::new(|| Mutex::new(LruMap::new(MAX_REMEMBERED_FAILURES)));
 const MAX_REMEMBERED_FAILURES: usize = 256;
+
+/// A map of at most `cap` entries that, when full, drops the one used longest ago
+/// (#873): a process with more modules than fit keeps the ones in use instead of losing
+/// them all at once on the next insert.
+pub(crate) struct LruMap<K, V> {
+    map: HashMap<K, (V, u64)>,
+    tick: u64,
+    cap: usize,
+}
+
+impl<K: std::hash::Hash + Eq + Clone, V> LruMap<K, V> {
+    pub(crate) fn new(cap: usize) -> Self {
+        Self {
+            map: HashMap::new(),
+            tick: 0,
+            cap: cap.max(1),
+        }
+    }
+
+    /// The entry for `key`, now the most recently used.
+    pub(crate) fn get(&mut self, key: &K) -> Option<&V> {
+        self.tick += 1;
+        let tick = self.tick;
+        let (v, used) = self.map.get_mut(key)?;
+        *used = tick;
+        Some(v)
+    }
+
+    /// Sets `key`; when the map is full and `key` is new, the least recently used entry
+    /// goes first.
+    pub(crate) fn insert(&mut self, key: K, value: V) {
+        self.tick += 1;
+        if self.map.len() >= self.cap && !self.map.contains_key(&key) {
+            let oldest = self
+                .map
+                .iter()
+                .min_by_key(|(_, (_, used))| *used)
+                .map(|(k, _)| k.clone());
+            if let Some(k) = oldest {
+                self.map.remove(&k);
+            }
+        }
+        self.map.insert(key, (value, self.tick));
+    }
+
+    #[cfg(test)]
+    pub(crate) fn len(&self) -> usize {
+        self.map.len()
+    }
+}
 
 /// Runs `find` over the decompressed DWARF of `path`. `Ok(None)` is "not there"; when the
 /// file uses split DWARF that becomes an error naming the `.dwo` file.
@@ -1347,13 +1456,21 @@ fn with_dwarf<T>(
 struct ReadableDwarf {
     module: DwarfFileId,
     dwarf: DwarfFileId,
+    result: Readable,
+}
+
+/// What [`readable_debug_info`] found: whether every unit reads, and the dwz alt file the
+/// DWARF names (`.gnu_debugaltlink`), whose shared types and strings are not loaded.
+#[derive(Clone)]
+struct Readable {
     result: std::result::Result<(), String>,
+    dwz_alt: Option<String>,
 }
 
 /// [`readable_debug_info`] answers by module path: a check decompresses the whole DWARF
 /// (~110 ms for glibc's debug file), and `debug_info_status` asks on every call.
-static READABLE_DWARF: std::sync::LazyLock<Mutex<HashMap<String, ReadableDwarf>>> =
-    std::sync::LazyLock::new(Default::default);
+static READABLE_DWARF: std::sync::LazyLock<Mutex<LruMap<String, ReadableDwarf>>> =
+    std::sync::LazyLock::new(|| Mutex::new(LruMap::new(MAX_REMEMBERED_FAILURES)));
 /// Answers [`readable_debug_info`] took from [`READABLE_DWARF`], for tests.
 static READABLE_DWARF_HITS: AtomicU64 = AtomicU64::new(0);
 
@@ -1366,12 +1483,9 @@ pub fn readable_dwarf_hits() -> u64 {
 /// The remembered answer for `path`, while the module file and the DWARF file it read
 /// are the same bytes (inode, size, mtime, ctime; the debug file's build-id was read with
 /// it).
-fn remembered_readable(
-    path: &str,
-    module: &DwarfFileId,
-) -> Option<std::result::Result<(), String>> {
-    let cache = READABLE_DWARF.lock().unwrap();
-    let r = cache.get(path)?;
+fn remembered_readable(path: &str, module: &DwarfFileId) -> Option<Readable> {
+    let mut cache = READABLE_DWARF.lock().unwrap();
+    let r = cache.get(&path.to_string())?;
     if r.module != *module {
         return None;
     }
@@ -1384,7 +1498,7 @@ fn remembered_readable(
 /// unit header parses, and so do every unit's abbreviations and root DIE (#873), so DWARF
 /// corrupted past the first unit is not claimed as types. The answer is kept while the
 /// files are unchanged and `lookup_current` (the debug lookup would find the same files).
-fn readable_debug_info(path: &str, lookup_current: bool) -> std::result::Result<(), String> {
+fn readable_debug_info(path: &str, lookup_current: bool) -> Readable {
     let module = fs::metadata(path)
         .ok()
         .map(|meta| DwarfFileId::new(path, &meta, None));
@@ -1395,8 +1509,10 @@ fn readable_debug_info(path: &str, lookup_current: bool) -> std::result::Result<
         }
     }
     let mut read_from: Option<DwarfFileId> = None;
+    let mut dwz_alt = None;
     let read = with_identified_dwarf(path, |dwarf, id| {
         read_from = id.cloned();
+        dwz_alt = OpenDwarf::alt_link(dwarf);
         let mut units = dwarf.units();
         let mut count = 0usize;
         while let Some(header) = units.next()? {
@@ -1407,18 +1523,17 @@ fn readable_debug_info(path: &str, lookup_current: bool) -> std::result::Result<
         }
         Ok(Some(count))
     });
-    let result = match read {
-        Ok(Some(0)) => Err("no compilation units".into()),
-        Ok(_) => Ok(()),
-        Err(e) => Err(format!("{e:#}")),
+    let result = Readable {
+        result: match read {
+            Ok(Some(0)) => Err("no compilation units".into()),
+            Ok(_) => Ok(()),
+            Err(e) => Err(format!("{e:#}")),
+        },
+        dwz_alt,
     };
     // Only bytes known to be the ones stat describes are remembered.
     if let (Some(module), Some(dwarf), true) = (module, read_from, lookup_current) {
-        let mut cache = READABLE_DWARF.lock().unwrap();
-        if cache.len() >= MAX_REMEMBERED_FAILURES {
-            cache.clear();
-        }
-        cache.insert(
+        READABLE_DWARF.lock().unwrap().insert(
             path.to_string(),
             ReadableDwarf {
                 module,
@@ -1459,7 +1574,7 @@ fn with_identified_dwarf<T>(
     let started = SystemTime::now();
     let (mut handle, meta) = open_regular(path).with_context(|| format!("read {path}"))?;
     let key = (path.to_string(), (meta.len(), meta.modified().ok()));
-    if let Some(e) = DWARF_FAILURES.lock().unwrap().get(&key) {
+    if let Some(e) = DWARF_FAILURES.lock().unwrap().get(&key).cloned() {
         bail!("{e}");
     }
     let (data, unchanged) = read_unchanged(&mut handle, path, &meta, started)?;
@@ -1478,7 +1593,7 @@ fn with_identified_dwarf<T>(
             debug.path.clone(),
             (debug.meta.len(), debug.meta.modified().ok()),
         );
-        if let Some(e) = DWARF_FAILURES.lock().unwrap().get(&key) {
+        if let Some(e) = DWARF_FAILURES.lock().unwrap().get(&key).cloned() {
             bail!("{e}");
         }
         let id = (unchanged && debug.unchanged).then(|| {
@@ -1528,17 +1643,13 @@ fn dwarf_lookup<T>(
     let sections = match open_dwarf(path, file) {
         Ok(sections) => sections,
         Err(e) => {
-            let mut failures = DWARF_FAILURES.lock().unwrap();
-            if failures.len() >= MAX_REMEMBERED_FAILURES {
-                failures.clear();
-            }
-            failures.insert(key, format!("{e:#}"));
+            DWARF_FAILURES.lock().unwrap().insert(key, format!("{e:#}"));
             return Err(e);
         }
     };
     let dwarf = borrow_dwarf(&sections, file.is_little_endian());
     let found = {
-        let _open = OpenDwarf::enter(&dwarf, id.as_ref());
+        let _open = OpenDwarf::enter(&dwarf, id.as_ref(), dwz_alt_link(file));
         find(&dwarf, id.as_ref())
     };
     if !matches!(found, Ok(Some(_))) {
@@ -1549,7 +1660,25 @@ fn dwarf_lookup<T>(
             );
         }
     }
-    found.with_context(|| format!("DWARF of {path} unreadable ({})", dwarf_storage(file)))
+    let missed = !matches!(found, Ok(Some(_)));
+    let found =
+        found.with_context(|| format!("DWARF of {path} unreadable ({})", dwarf_storage(file)));
+    // dwz (#873): a miss may be in the shared file, which is not loaded; say so.
+    match dwz_alt_link(file).filter(|_| missed) {
+        Some(alt) => Err(match found {
+            Ok(_) => anyhow!(dwz_miss(path, &alt)),
+            Err(e) => e.context(dwz_miss(path, &alt)),
+        }),
+        None => found,
+    }
+}
+
+/// Why a lookup in a dwz-compressed file can miss what is there.
+fn dwz_miss(path: &str, alt: &str) -> String {
+    format!(
+        "{path} uses dwz, which is not supported: types and names it moved to the shared \
+         file {alt} (.gnu_debugaltlink) are not loaded, so they are not found"
+    )
 }
 
 /// Waits until `path` has been left alone long enough for its stamps to tell its bytes
@@ -2468,6 +2597,7 @@ fn extend_to_image_end(modules: &mut [Module]) {
     }
 }
 
+#[derive(Clone)]
 struct Module {
     info: Arc<ElfInfo>,
     bias: Option<u64>,
@@ -2643,6 +2773,39 @@ impl Resolver {
 
     /// Runtime address → symbol, offset and source line.
     pub fn locate(&self, addr: u64) -> Option<Location> {
+        self.locate_with(addr, true)
+    }
+
+    /// The module holding `addr` alone, as a resolver of its own (#892): kept with a
+    /// fault recorded before that module's line table was read, it labels the fault
+    /// later whichever target is active then, and after the fault's own is gone.
+    pub fn for_addr(&self, addr: u64) -> Option<Resolver> {
+        Some(Resolver {
+            modules: vec![self.module_at(addr)?.clone()],
+            main_missing: None,
+            unloadable: Vec::new(),
+            perf_map: None,
+        })
+    }
+
+    /// The line table of the module holding `addr` is read (or `addr` is in no module):
+    /// [`Self::label_now`] has the line [`Self::label`] would have. False while a
+    /// worker thread is still reading a separate debug file's table (#892).
+    pub fn lines_ready(&self, addr: u64) -> bool {
+        self.module_at(addr)
+            .is_none_or(|m| m.info.line_table.get().is_some())
+    }
+
+    /// [`Self::label`] for a stop report (#892): the source line only when the module's
+    /// line table is at hand. A separate debug file's that is not read yet is read on a
+    /// worker thread, for the next stop, `backtrace` or `file:line`, while this label has
+    /// the symbol and offset only.
+    pub fn label_now(&self, addr: u64) -> Option<String> {
+        self.locate_with(addr, false).map(|l| l.label())
+    }
+
+    /// [`Self::locate`]; without `wait_for_lines`, as [`Self::label_now`] reads lines.
+    fn locate_with(&self, addr: u64, wait_for_lines: bool) -> Option<Location> {
         let Some(m) = self.module_at(addr) else {
             let (start, name) = self.perf_map_at(addr)?;
             return Some(Location {
@@ -2660,7 +2823,11 @@ impl Resolver {
             Some((s, off)) => (Some(s.name.clone()), s.mangled.clone(), off),
             None => (None, None, addr - m.start),
         };
-        let (file, line) = match m.info.line_at(rel) {
+        let table = match wait_for_lines {
+            true => Some(m.info.line_table()),
+            false => m.info.line_table_now(),
+        };
+        let (file, line) = match table.and_then(|t| line_in(t, rel)) {
             Some((f, l)) => (Some(f.to_string()), Some(l)),
             None => (None, None),
         };
@@ -3739,6 +3906,277 @@ mod tests {
         let strtab_name = 2 + name.len() as u32;
         shdr(strtab_name, 3, 0, strtab_off, shstrtab.len() as u64);
         elf
+    }
+
+    /// A relocatable x86-64 ELF64 holding `sections` (name, bytes), uncompressed.
+    fn elf_with_sections(sections: &[(&str, Vec<u8>)]) -> Vec<u8> {
+        let mut shstrtab = vec![0u8];
+        let mut names = Vec::new();
+        for (name, _) in sections {
+            names.push(shstrtab.len() as u32);
+            shstrtab.extend(name.as_bytes());
+            shstrtab.push(0);
+        }
+        let shstrtab_name = shstrtab.len() as u32;
+        shstrtab.extend(b".shstrtab\0");
+        let mut body = Vec::new();
+        let mut offsets = Vec::new();
+        for (_, data) in sections {
+            offsets.push(64 + body.len() as u64);
+            body.extend(data);
+        }
+        let shstrtab_off = 64 + body.len() as u64;
+        body.extend(&shstrtab);
+        let shoff = (64 + body.len() as u64).next_multiple_of(8);
+        let shnum = sections.len() as u16 + 2;
+
+        let mut elf = Vec::new();
+        elf.extend(*b"\x7fELF\x02\x01\x01\0\0\0\0\0\0\0\0\0");
+        elf.extend(1u16.to_le_bytes()); // e_type: ET_REL
+        elf.extend(62u16.to_le_bytes()); // e_machine: x86-64
+        elf.extend(1u32.to_le_bytes());
+        elf.extend(0u64.to_le_bytes()); // e_entry
+        elf.extend(0u64.to_le_bytes()); // e_phoff
+        elf.extend(shoff.to_le_bytes());
+        elf.extend(0u32.to_le_bytes()); // e_flags
+        for half in [64u16, 0, 0, 64, shnum, shnum - 1] {
+            // ehsize, phentsize, phnum, shentsize, shnum, shstrndx
+            elf.extend(half.to_le_bytes());
+        }
+        elf.extend(&body);
+        elf.resize(shoff as usize, 0);
+        let mut shdr = |name: u32, kind: u32, off: u64, size: u64| {
+            elf.extend(name.to_le_bytes());
+            elf.extend(kind.to_le_bytes());
+            elf.extend(0u64.to_le_bytes()); // sh_flags
+            elf.extend(0u64.to_le_bytes()); // sh_addr
+            elf.extend(off.to_le_bytes());
+            elf.extend(size.to_le_bytes());
+            elf.extend([0u8; 8]); // sh_link, sh_info
+            elf.extend(1u64.to_le_bytes()); // sh_addralign
+            elf.extend(0u64.to_le_bytes()); // sh_entsize
+        };
+        shdr(0, 0, 0, 0);
+        for (i, (_, data)) in sections.iter().enumerate() {
+            shdr(names[i], 1, offsets[i], data.len() as u64);
+        }
+        shdr(shstrtab_name, 3, shstrtab_off, shstrtab.len() as u64);
+        elf
+    }
+
+    /// The `.debug_*` sections of one unit holding `int` and `struct local_t`. With `dwz`, the unit's own name
+    /// is a reference into a supplementary file's strings (`DW_FORM_strp_sup`, which
+    /// reads as dwz's `DW_FORM_GNU_strp_alt` does) and `int` refers to a type there
+    /// (`DW_FORM_ref_sup4`, read as `DW_FORM_GNU_ref_alt`).
+    fn one_unit_dwarf(dwz: bool) -> Vec<(&'static str, Vec<u8>)> {
+        use gimli::write::{self, AttributeValue as V, LineProgram};
+        let encoding = gimli::Encoding {
+            format: gimli::Format::Dwarf32,
+            version: 4,
+            address_size: 8,
+        };
+        let mut out = write::Dwarf::new();
+        let id = out
+            .units
+            .add(write::Unit::new(encoding, LineProgram::none()));
+        let unit = out.units.get_mut(id);
+        let root = unit.root();
+        let name = match dwz {
+            true => V::DebugStrRefSup(gimli::DebugStrOffset(0x10)),
+            false => V::String(b"one.c".to_vec()),
+        };
+        unit.get_mut(root).set(gimli::DW_AT_name, name);
+        let int = unit.add(root, gimli::DW_TAG_base_type);
+        let die = unit.get_mut(int);
+        die.set(gimli::DW_AT_name, V::String(b"int".to_vec()));
+        die.set(gimli::DW_AT_byte_size, V::Udata(4));
+        die.set(gimli::DW_AT_encoding, V::Encoding(gimli::DW_ATE_signed));
+        let local = unit.add(root, gimli::DW_TAG_structure_type);
+        let die = unit.get_mut(local);
+        die.set(gimli::DW_AT_name, V::String(b"local_t".to_vec()));
+        die.set(gimli::DW_AT_byte_size, V::Udata(8));
+        if dwz {
+            let var = unit.add(root, gimli::DW_TAG_variable);
+            let die = unit.get_mut(var);
+            die.set(gimli::DW_AT_name, V::String(b"shared".to_vec()));
+            die.set(
+                gimli::DW_AT_type,
+                V::DebugInfoRefSup(gimli::DebugInfoOffset(0x2d)),
+            );
+        }
+        let mut sections =
+            write::Sections::new(write::EndianVec::new(gimli::RunTimeEndian::Little));
+        out.write(&mut sections).unwrap();
+        [gimli::SectionId::DebugInfo, gimli::SectionId::DebugAbbrev]
+            .into_iter()
+            .filter_map(|id| {
+                let bytes = sections.get(id)?.slice().to_vec();
+                (!bytes.is_empty()).then_some((id.name(), bytes))
+            })
+            .collect()
+    }
+
+    /// `.gnu_debugaltlink` contents: the alt file's path, NUL, its build-id.
+    fn alt_link(path: &str, build_id: &[u8]) -> Vec<u8> {
+        let mut link = path.as_bytes().to_vec();
+        link.push(0);
+        link.extend(build_id);
+        link
+    }
+
+    /// #873: the least recently used entry goes when the map is full, so one in use
+    /// stays however many others pass through; replacing a key evicts nothing.
+    #[test]
+    fn lru_map_evicts_the_entry_used_longest_ago() {
+        let mut map = LruMap::new(3);
+        map.insert("hot", 0);
+        for i in 0..100 {
+            map.insert(if i % 2 == 0 { "a" } else { "b" }, i);
+            map.insert(["c", "d", "e"][i % 3], i);
+            assert_eq!(map.get(&"hot"), Some(&0), "step {i}");
+            assert!(map.len() <= 3, "step {i}");
+        }
+        // Full: "hot" and the two most recent. Setting a key held again keeps the rest.
+        let mut map = LruMap::new(2);
+        map.insert("x", 1);
+        map.insert("y", 2);
+        map.insert("x", 3);
+        assert_eq!(
+            (map.get(&"x").copied(), map.get(&"y").copied()),
+            (Some(3), Some(2))
+        );
+        // Without a use since, the older of two goes first.
+        map.insert("z", 4);
+        assert_eq!(map.get(&"x"), None);
+        assert_eq!(
+            (map.get(&"y").copied(), map.get(&"z").copied()),
+            (Some(2), Some(4))
+        );
+        // A cap of 0 still holds one entry.
+        let mut one = LruMap::new(0);
+        one.insert(1, ());
+        one.insert(2, ());
+        assert_eq!(
+            (one.get(&1).copied(), one.get(&2).copied(), one.len()),
+            (None, Some(()), 1)
+        );
+    }
+
+    /// #873: the readability answer of a module in use survives a process mapping more
+    /// files than the cache holds; the cache used to clear itself on overflow, so every
+    /// module was checked again from scratch on each pass.
+    #[test]
+    fn readable_answer_in_use_survives_cache_overflow() {
+        // Alone: the overflow would drop the answers other tests just took.
+        let _serial = crate::tracer::TEST_SERIAL.blocking_lock();
+        let dir = crate::review::test_support::scratch("readable-lru");
+        let elf = elf_with_sections(&one_unit_dwarf(false));
+        let path = |i: usize| dir.join(format!("m{i}.o")).display().to_string();
+        let count = MAX_REMEMBERED_FAILURES * 2;
+        for i in 0..=count {
+            fs::write(path(i), &elf).unwrap();
+        }
+        // Read only once settled, so their answers are remembered.
+        std::thread::sleep(SETTLE_FINE * 3);
+        let hot = path(0);
+        let module = DwarfFileId::new(&hot, &fs::metadata(&hot).unwrap(), None);
+        assert!(readable_debug_info(&hot, true).result.is_ok());
+        for i in 1..=count {
+            let cold = path(i);
+            assert!(readable_debug_info(&cold, true).result.is_ok(), "{cold}");
+            assert!(
+                remembered_readable(&hot, &module).is_some(),
+                "the module in use was dropped after {i} others"
+            );
+        }
+        let cold = path(1);
+        let first = DwarfFileId::new(&cold, &fs::metadata(&cold).unwrap(), None);
+        assert!(
+            remembered_readable(&cold, &first).is_none(),
+            "the least recently used answer goes"
+        );
+        // Answers for files that fail to load are bounded the same way.
+        assert!(DWARF_FAILURES.lock().unwrap().len() <= MAX_REMEMBERED_FAILURES);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// #873: a dwz-compressed file (`.gnu_debugaltlink`, with `DW_FORM_GNU_strp_alt` and
+    /// `DW_FORM_GNU_ref_alt` references into the shared file) reads, names its shared
+    /// file, and a lookup that misses or fails says the shared file is not loaded rather
+    /// than claiming the name is not there.
+    #[test]
+    fn dwz_shared_file_is_named_and_misses_say_why() {
+        let dir = crate::review::test_support::scratch("dwz-alt");
+        let mut sections = one_unit_dwarf(true);
+        let id = [0xab, 0x12, 0x00, 0xff];
+        sections.push((
+            ".gnu_debugaltlink",
+            alt_link("/usr/lib/debug/.dwz/x86_64-linux-gnu/fix.debug", &id),
+        ));
+        let dwz = dir.join("dwz.o").display().to_string();
+        fs::write(&dwz, elf_with_sections(&sections)).unwrap();
+        let plain = dir.join("plain.o").display().to_string();
+        fs::write(&plain, elf_with_sections(&one_unit_dwarf(false))).unwrap();
+        let shared = "/usr/lib/debug/.dwz/x86_64-linux-gnu/fix.debug (build-id ab1200ff)";
+
+        let readable = readable_debug_info(&dwz, false);
+        assert_eq!(readable.result, Ok(()));
+        assert_eq!(readable.dwz_alt.as_deref(), Some(shared));
+        assert_eq!(readable_debug_info(&plain, false).dwz_alt, None);
+
+        // A miss names the shared file; so does a failure, keeping its cause.
+        let miss = format!("{:#}", with_dwarf(&dwz, |_| Ok(None::<()>)).unwrap_err());
+        assert!(
+            miss.contains(&format!("{dwz} uses dwz, which is not supported"))
+                && miss.contains(&format!("shared file {shared} (.gnu_debugaltlink)")),
+            "{miss}"
+        );
+        let failed = with_dwarf(&dwz, |_| -> Result<Option<()>> { bail!("bad DIE") });
+        let failed = format!("{:#}", failed.unwrap_err());
+        assert!(
+            failed.contains("uses dwz") && failed.ends_with("bad DIE"),
+            "{failed}"
+        );
+        // A hit is a hit, and a file without dwz still misses quietly.
+        assert_eq!(with_dwarf(&dwz, |_| Ok(Some(7))).unwrap(), Some(7));
+        assert_eq!(with_dwarf(&plain, |_| Ok(None::<()>)).unwrap(), None);
+
+        // A type in the unit itself reads; one only in the shared file is a miss that
+        // says why.
+        assert_eq!(type_size_in(&dwz, "local_t"), Ok(Some(8)));
+        assert_eq!(type_size_in(&plain, "local_t"), Ok(Some(8)));
+        assert_eq!(type_size_in(&plain, "shared_t"), Err("not found".into()));
+        let missing = type_size_in(&dwz, "shared_t").unwrap_err();
+        assert!(missing.contains("uses dwz"), "{missing}");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// `.gnu_debugaltlink` contents read leniently: a path without a build-id, control
+    /// characters dropped, nothing without a NUL or a path.
+    #[test]
+    fn dwz_alt_link_parsing() {
+        assert_eq!(
+            parse_alt_link(b"/a/b.debug\0").as_deref(),
+            Some("/a/b.debug")
+        );
+        assert_eq!(
+            parse_alt_link(b"/a/\x1b[2Jb\0\x01\x02").as_deref(),
+            Some("/a/[2Jb (build-id 0102)")
+        );
+        assert_eq!(parse_alt_link(b"/a/b.debug"), None);
+        assert_eq!(parse_alt_link(b"\0\x01"), None);
+        assert_eq!(parse_alt_link(b""), None);
+    }
+
+    /// The size of type `name` as `type_layout` reads it from the DWARF of `path`, or
+    /// the error.
+    fn type_size_in(path: &str, name: &str) -> std::result::Result<Option<u64>, String> {
+        match with_dwarf(path, |dwarf| find_type_layout(dwarf, name, 0, None)) {
+            Ok(Some(Ok((_, size, _)))) => Ok(size),
+            Ok(Some(Err(e))) => Err(e),
+            Ok(None) => Err("not found".into()),
+            Err(e) => Err(format!("{e:#}")),
+        }
     }
 
     #[test]
@@ -14010,6 +14448,11 @@ impl<T> FileCache<T> {
         built
     }
 
+    /// Whether something is kept for `file`.
+    fn contains(&self, file: &DwarfFileId) -> bool {
+        lock(&self.entries).iter().any(|(f, _)| f == file)
+    }
+
     /// What is kept for `file`, made the most recently used.
     fn kept(&self, file: &DwarfFileId) -> Option<Arc<T>> {
         let mut entries = lock(&self.entries);
@@ -14115,6 +14558,31 @@ struct OpenDwarf {
     file: Option<DwarfFileId>,
     type_units: Option<Arc<TypeUnitIndex>>,
     type_names: Option<Arc<TypeNameIndex>>,
+    /// The dwz alt file the DWARF names (`.gnu_debugaltlink`), if any.
+    alt_link: Option<String>,
+}
+
+/// The dwz alt file `file` names in `.gnu_debugaltlink` (#873): its path, NUL, then
+/// the alt file's build-id, shown as `path (build-id <hex>)`.
+fn dwz_alt_link(file: &object::File<'_>) -> Option<String> {
+    use object::{Object, ObjectSection};
+    let data = file.section_by_name(".gnu_debugaltlink")?.data().ok()?;
+    parse_alt_link(data)
+}
+
+fn parse_alt_link(data: &[u8]) -> Option<String> {
+    let nul = data.iter().position(|b| *b == 0)?;
+    let path = String::from_utf8_lossy(&data[..nul]);
+    let path: String = path.chars().filter(|c| !c.is_control()).take(512).collect();
+    if path.is_empty() {
+        return None;
+    }
+    let id = &data[nul + 1..];
+    Some(if id.is_empty() {
+        path
+    } else {
+        format!("{path} (build-id {})", hex::encode(&id[..id.len().min(64)]))
+    })
 }
 
 thread_local! {
@@ -14139,16 +14607,32 @@ impl OpenDwarf {
     }
 
     #[must_use]
-    fn enter(dwarf: &gimli::Dwarf<Reader<'_>>, file: Option<&DwarfFileId>) -> OpenDwarfGuard {
+    fn enter(
+        dwarf: &gimli::Dwarf<Reader<'_>>,
+        file: Option<&DwarfFileId>,
+        alt_link: Option<String>,
+    ) -> OpenDwarfGuard {
         OPEN_DWARF.with_borrow_mut(|open| {
             open.push(OpenDwarf {
                 at: Self::address(dwarf),
                 file: file.cloned(),
                 type_units: None,
                 type_names: None,
+                alt_link,
             });
         });
         OpenDwarfGuard
+    }
+
+    /// The dwz alt file of `dwarf` when a lookup over it is running on this thread.
+    fn alt_link(dwarf: &gimli::Dwarf<Reader<'_>>) -> Option<String> {
+        let at = Self::address(dwarf);
+        OPEN_DWARF.with_borrow(|open| {
+            open.iter()
+                .rev()
+                .find(|o| o.at == at)
+                .and_then(|o| o.alt_link.clone())
+        })
     }
 
     /// The [`TypeUnitIndex`] of `dwarf` when a lookup over it is running on this thread,

@@ -5395,12 +5395,22 @@ pub(crate) fn host_local_args_summary(name: &str, args: &Value) -> String {
         }
         "terminal" | "sweep" => {
             let cmd = args.get("command").and_then(|v| v.as_str()).unwrap_or("-");
-            let words: Vec<String> = cmd.split_whitespace().map(str::to_string).collect();
-            let red = crate::facts::index::redact_args(&words).join(" ");
-            crate::host_ops::clean_summary(&format!(
-                "command={}",
-                crate::text_guard::clean_text(&red, 80)
-            ))
+            // The shared text redaction (it sees `Bearer x` whole, and leaves
+            // `--max_tokens=4096` alone), and the argument one for what only it knows:
+            // an attached password (`mysql -pX`). A second pass changes nothing (#887).
+            let cmd = crate::text_guard::redact_text(cmd, 80);
+            let red: Vec<String> = cmd
+                .split_whitespace()
+                .map(|w| {
+                    let w = w.to_string();
+                    if w.starts_with("-p") {
+                        crate::facts::index::redact_args(std::slice::from_ref(&w)).remove(0)
+                    } else {
+                        w
+                    }
+                })
+                .collect();
+            crate::host_ops::clean_summary(&format!("command={}", red.join(" ")))
         }
         _ => {
             let path = args.get("path").and_then(|v| v.as_str()).unwrap_or(".");
@@ -5707,7 +5717,7 @@ async fn emit_host_op_as(
         "tool": tool,
         "args_summary": crate::host_ops::clean_summary(args_summary),
         "ok": ok,
-        "error": error.map(crate::host_ops::redact_error),
+        "error": error.map(crate::host_ops::local_error),
         "duration_ms": duration_ms,
     });
     if let Some(a) = agent_id {
