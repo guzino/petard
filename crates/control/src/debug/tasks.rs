@@ -429,7 +429,6 @@ impl DebugSession {
                 .get_mut(tid)
                 .ok_or_else(|| anyhow!("unknown thread {tid}"))?;
             task.stopped = false;
-            task.eintr_rewound_to = None;
             if !catching && !audit_on {
                 // Its exit stop goes unseen: no entry to pair with later (#480).
                 task.in_syscall = None;
